@@ -1,0 +1,88 @@
+# GitHub Actions CI for the zmbv.tv Rust workspace.
+#
+# Step ordering (fail-fast on cheap checks first):
+#   1. clippy --all-targets -- -D warnings  (lints, ~5s)
+#   2. cargo fmt --all -- --check          (formatting, ~1s)
+#   3. cargo build --workspace --all-targets (compiles lib + bin + tests, ~3min)
+#   4. cargo test --workspace               (runs every test, ~1min)
+#
+# Why clippy and fmt run BEFORE build: a lint or formatting regression
+# is cheap to detect and should block CI before we spend 3 minutes
+# compiling. A test compile error is caught by the build step (because
+# `--all-targets` includes cfg(test) modules), so a broken test helper
+# still blocks before the test step runs.
+#
+# Caching uses Swatinem/rust-cache, which fingerprints Cargo.lock +
+# rust-toolchain* and warms both the registry and the target/ dir.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: cargo test --workspace
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        # zmbv-desktop pulls in eframe 0.31 + cpal + winit, which on
+        # Linux need X11/Wayland/ALSA/GTK dev headers at build time.
+        # Without these, the workspace `cargo build` step fails on
+        # zmbv-desktop before any tests can run. ffmpeg is needed
+        # by the zmbv-pack tests that exercise the `--from-video`
+        # path (most pack tests use the flat-binary `--input` path
+        # and don't need ffmpeg, but a few are gated behind
+        # `ffmpeg_probe_available()` so installing it keeps the test
+        # surface complete).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libx11-dev libxkbcommon-dev libwayland-dev \
+            libfontconfig1-dev libfreetype-dev libssl-dev \
+            libgtk-3-dev libasound2-dev \
+            ffmpeg
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run clippy with warnings as errors
+        # Enforces zero clippy warnings on every workspace target
+        # (lib + bin + tests + examples + benches). Blocks any
+        # regression that introduces dead fields, unused imports,
+        # or `too_many_arguments` on public codec primitives.
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check rustfmt
+        # Enforces a single canonical formatting across the workspace.
+        # Runs after clippy so a formatting regression doesn't mask
+        # a real lint failure.
+        run: cargo fmt --all -- --check
+
+      - name: Build every workspace target (catches test compile errors)
+        # `--all-targets` compiles lib, bin, examples, tests, benches
+        # for every workspace member. This is the gate that catches a
+        # regression in a cfg(test) module even when no test in that
+        # crate is being modified — the failure surfaces here as a
+        # compile error, not as a mysterious test-suite skip downstream.
+        run: cargo build --workspace --all-targets
+
+      - name: Run the full test suite
+        # The user's primary ask. `cargo test --workspace` builds and
+        # runs every test target that the build step just compiled,
+        # so a green run here means: every crate compiles, every test
+        # target compiles, and every test passes.
+        run: cargo test --workspace
