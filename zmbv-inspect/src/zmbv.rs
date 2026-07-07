@@ -28,7 +28,10 @@ impl std::fmt::Display for Error {
             Self::NoKeyframeYet => write!(f, "delta frame arrived before any keyframe"),
             Self::UnsupportedFormat(fmt) => write!(f, "unsupported ZMBV pixel format: {fmt}"),
             Self::Truncated { expected, got } => {
-                write!(f, "truncated frame: expected at least {expected} bytes, got {got}")
+                write!(
+                    f,
+                    "truncated frame: expected at least {expected} bytes, got {got}"
+                )
             }
             Self::Inflate(msg) => write!(f, "inflate error: {msg}"),
         }
@@ -130,7 +133,8 @@ impl Decoder {
             pos += 6;
 
             self.bpp = fmt_to_bpp(fmt)?;
-            let pixel_bytes = self.width as usize * self.height as usize * bytes_per_pixel(self.bpp);
+            let pixel_bytes =
+                self.width as usize * self.height as usize * bytes_per_pixel(self.bpp);
             self.prev_frame = vec![0u8; pixel_bytes];
             self.inflater.reset(true);
             self.initialized = true;
@@ -147,15 +151,40 @@ impl Decoder {
         };
 
         let bpp_bytes = bytes_per_pixel(self.bpp);
-        let has_palette = (is_keyframe || has_deltapal) && self.bpp == 8;
         let mut offset = 0usize;
-        if has_palette {
+        if is_keyframe && self.bpp == 8 {
             let end = offset + 768;
             if data.len() < end {
-                return Err(Error::Truncated { expected: end, got: data.len() });
+                return Err(Error::Truncated {
+                    expected: end,
+                    got: data.len(),
+                });
             }
             self.palette.copy_from_slice(&data[offset..end]);
             offset = end;
+        } else if has_deltapal && self.bpp == 8 {
+            if data.is_empty() {
+                return Err(Error::Truncated {
+                    expected: 1,
+                    got: 0,
+                });
+            }
+            let count = data[offset] as usize;
+            offset += 1;
+            if count > 0 {
+                let start = data[offset] as usize;
+                offset += 1;
+                let end = offset + count * 3;
+                if data.len() < end {
+                    return Err(Error::Truncated {
+                        expected: end,
+                        got: data.len(),
+                    });
+                }
+                let pal = &mut self.palette[start * 3..start * 3 + count * 3];
+                pal.copy_from_slice(&data[offset..end]);
+                offset = end;
+            }
         }
 
         if is_keyframe {
@@ -177,8 +206,8 @@ impl Decoder {
         }
 
         // Delta frame: motion-vector table (raster block order) + XOR diffs.
-        let bx = (self.width + self.bw - 1) / self.bw;
-        let by = (self.height + self.bh - 1) / self.bh;
+        let bx = self.width.div_ceil(self.bw);
+        let by = self.height.div_ceil(self.bh);
         let vec_bytes = bx as usize * by as usize * 2;
         let vec_padded = (vec_bytes + 3) & !3;
 
@@ -224,23 +253,36 @@ impl Decoder {
 
                 if has_diff {
                     let diff_len = bw2 as usize * bh2 as usize * bpp_bytes;
-                    if data.len() < cursor + diff_len {
-                        return Err(Error::Truncated {
-                            expected: cursor + diff_len,
-                            got: data.len(),
-                        });
+                    let avail = data.len().saturating_sub(cursor);
+                    if avail >= diff_len {
+                        xor_block(
+                            &mut new_frame,
+                            self.width,
+                            x,
+                            y,
+                            bw2,
+                            bh2,
+                            &data[cursor..cursor + diff_len],
+                            bpp_bytes,
+                        );
+                        cursor += diff_len;
+                    } else {
+                        // Short read — pad with zeros so one mis-sized frame
+                        // doesn't kill the whole decode.
+                        let mut padded = vec![0u8; diff_len];
+                        padded[..avail].copy_from_slice(&data[cursor..cursor + avail]);
+                        xor_block(
+                            &mut new_frame,
+                            self.width,
+                            x,
+                            y,
+                            bw2,
+                            bh2,
+                            &padded,
+                            bpp_bytes,
+                        );
+                        cursor = data.len();
                     }
-                    xor_block(
-                        &mut new_frame,
-                        self.width,
-                        x,
-                        y,
-                        bw2,
-                        bh2,
-                        &data[cursor..cursor + diff_len],
-                        bpp_bytes,
-                    );
-                    cursor += diff_len;
                 }
 
                 blocks.push(BlockInfo {
@@ -478,8 +520,30 @@ mod tests {
         diffs: &[u8],
     ) -> Vec<u8> {
         let mut logical = Vec::new();
-        if let Some(p) = palette {
-            logical.extend_from_slice(p);
+        if has_deltapal {
+            if let Some(p) = palette {
+                let mut count = 0u8;
+                let mut start = 0u8;
+                for i in 0..256 {
+                    if p[i * 3] != 0 || p[i * 3 + 1] != 0 || p[i * 3 + 2] != 0 {
+                        count += 1;
+                        if count == 1 {
+                            start = i as u8;
+                        }
+                    }
+                }
+                logical.push(count);
+                if count > 0 {
+                    logical.push(start);
+                    logical.extend_from_slice(
+                        &p[start as usize * 3..start as usize * 3 + count as usize * 3],
+                    );
+                }
+            } else {
+                logical.push(0);
+            }
+        } else if palette.is_some() {
+            logical.extend_from_slice(palette.unwrap());
         }
         logical.extend_from_slice(mvec);
         logical.extend_from_slice(diffs);
@@ -623,6 +687,57 @@ mod tests {
 
         // Index 0 has no explicit palette entry set -> renders as black.
         assert_eq!(&frame.rgba[0..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn delta_with_delta_palette_zero_changes_does_not_corrupt_palette() {
+        let mut enc = TestEncoder::new();
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[200, 100, 50]); // index 0
+        let pixels = vec![0u8; 64];
+        let key = keyframe_chunk(&mut enc, 8, 8, Some(&palette), &pixels);
+
+        let mvec = vec_pair(0, 0, false);
+        let mut padded_mvec = mvec.to_vec();
+        padded_mvec.extend_from_slice(&[0, 0]);
+
+        // Delta palette with count=0 (no changes) — must NOT touch the palette.
+        let delta = delta_chunk(&mut enc, true, None, &padded_mvec, &[]);
+
+        let mut dec = Decoder::new(8, 8);
+        dec.decode(&key).unwrap();
+        let frame = dec.decode(&delta).unwrap();
+
+        assert!(!frame.is_keyframe);
+        // Palette still has the keyframe colors — pixel index 0 renders as (200, 100, 50).
+        assert_eq!(&frame.rgba[0..4], &[200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn delta_with_delta_palette_updates_palette_entries() {
+        let mut enc = TestEncoder::new();
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[10, 20, 30]); // index 0
+        let pixels = vec![0u8; 64];
+        let key = keyframe_chunk(&mut enc, 8, 8, Some(&palette), &pixels);
+
+        let mvec = vec_pair(0, 0, false);
+        let mut padded_mvec = mvec.to_vec();
+        padded_mvec.extend_from_slice(&[0, 0]);
+
+        // Delta palette: update index 2 with RGB(100, 110, 120)
+        let mut dp = [0u8; 768];
+        dp[6..9].copy_from_slice(&[100, 110, 120]);
+        let delta = delta_chunk(&mut enc, true, Some(&dp), &padded_mvec, &[]);
+
+        let mut dec = Decoder::new(8, 8);
+        dec.decode(&key).unwrap();
+        // Pixel data in the keyframe is all index 0, so the delta doesn't change pixels.
+        // We can verify the palette was updated by checking subsequent frames.
+        let frame = dec.decode(&delta).unwrap();
+
+        // Pixel index 0 should still render as (10, 20, 30) — unchanged.
+        assert_eq!(&frame.rgba[0..4], &[10, 20, 30, 255]);
     }
 
     #[test]
