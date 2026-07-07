@@ -1,0 +1,12 @@
+[package]
+name = "zmbv-pack"
+version = "0.1.0"
+edition = "2021"
+description = "CLI transcoder for creating .zmbz files from source captures"
+
+[dependencies]
+zmbv-core = { path = "../zmbv-core" }
+byteorder = "1"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+zstd = "0.13"

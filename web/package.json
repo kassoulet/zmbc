@@ -1,0 +1,18 @@
+{
+  "name": "zmbv-web-player",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "zmbv-web": "file:./pkg"
+  },
+  "devDependencies": {
+    "typescript": "^5.5",
+    "vite": "^5.4"
+  }
+}

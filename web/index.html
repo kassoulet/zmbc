@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>zmbv.tv — PixelPerfect Player</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <div id="app">
+    <div id="viewport">
+      <canvas id="canvas"></canvas>
+    </div>
+    <div id="controls">
+      <div id="control-bar">
+        <button id="btn-play">▶ Play</button>
+        <button id="btn-prev">◀</button>
+        <button id="btn-next">▶</button>
+        <input type="range" id="scrubber" min="0" max="100" value="0" />
+        <span id="frame-info">Frame 0 / 0</span>
+        <span id="res-info"></span>
+      </div>
+      <div id="status">
+        <span id="status-text">Drop a .zmbz file or load via URL</span>
+      </div>
+      <div id="load-section">
+        <input type="file" id="file-input" accept=".zmbz" />
+        <label for="file-input" id="file-label">Choose .zmbz file</label>
+        <input type="text" id="url-input" placeholder="https://example.com/demo.zmbz" />
+        <button id="btn-load-url">Load URL</button>
+        <label class="toggle">
+          <input type="checkbox" id="chk-crt" />
+          CRT overlay
+        </label>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

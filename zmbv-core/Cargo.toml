@@ -1,0 +1,10 @@
+[package]
+name = "zmbv-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared core library for the zmbv.tv pipeline — ZMBZ format types, header parsing, and frame iteration"
+
+[dependencies]
+byteorder = "1"
+flate2 = "1"
+zstd = { version = "0.13", features = ["wasm"] }

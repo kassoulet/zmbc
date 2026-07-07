@@ -1,0 +1,8 @@
+[workspace]
+members = [
+    "zmbv-core",
+    "zmbv-pack",
+    "zmbv-desktop",
+    "zmbv-web",
+]
+resolver = "2"
