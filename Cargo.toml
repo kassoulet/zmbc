@@ -4,5 +4,6 @@ members = [
     "zmbv-pack",
     "zmbv-desktop",
     "zmbv-web",
+    "zmbv-inspect",
 ]
 resolver = "2"

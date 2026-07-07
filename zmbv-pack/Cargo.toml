@@ -10,3 +10,4 @@ byteorder = "1"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
 zstd = "0.13"
+flacenc = "0.5.1"
