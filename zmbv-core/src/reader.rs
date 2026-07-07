@@ -1,13 +1,21 @@
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use crate::error::ZmbzError;
+use crate::footer::{INDEX_ENTRY_SIZE, TRAILER_SIZE};
 use crate::frame::{FrameBlock, FrameFlags};
-use crate::header::ZmbzHeader;
+use crate::header::{ZmbzHeader, HEADER_SIZE};
 
 /// A streaming reader for `.zmbz` files.
 ///
 /// Wraps a buffered byte source, parses the header on construction, and
 /// provides an iterator-like interface for reading successive [`FrameBlock`]s.
+///
+/// **Footer-aware:** if the header's `FLAG_FOOTER_INDEX_PRESENT` bit is
+/// set, the reader stops at the start of the Index Array and never reads
+/// the Trailer bytes as a frame block. This requires `R: Read + Seek`
+/// so the constructor can determine the file size and compute the
+/// footer boundary from `header.frame_count`. All real sources
+/// (`File`, `Cursor`) implement both traits.
 ///
 /// # Example
 ///
@@ -22,19 +30,62 @@ use crate::header::ZmbzHeader;
 ///     // decode frame.video_payload / frame.audio_payload
 /// }
 /// ```
-pub struct ZmbzReader<R: Read> {
+pub struct ZmbzReader<R: Read + Seek> {
     header: ZmbzHeader,
     source: BufReader<R>,
     frame_index: u64,
+    /// Number of bytes consumed from the stream by successful
+    /// `FrameBlock::read` calls plus the 32-byte header. Tracked
+    /// manually (not via `seek(SeekFrom::Current(0))`) so the
+    /// BufReader's internal 8KB buffer is preserved across frame
+    /// reads — `seek(Current(0))` would discard the buffer and force
+    /// a re-fill from the inner reader on every call.
+    bytes_read: u64,
+    /// If `Some`, stop reading frame blocks when `bytes_read`
+    /// reaches or exceeds this byte offset, or when fewer than 13
+    /// bytes remain (the min FrameBlock lead-in size). Set when the
+    /// header's `FLAG_FOOTER_INDEX_PRESENT` is set, so the Index
+    /// Array + Trailer bytes are not misread as frame blocks.
+    stream_end: Option<u64>,
 }
 
-impl<R: Read> ZmbzReader<R> {
+impl<R: Read + Seek> ZmbzReader<R> {
     /// Construct a new `ZmbzReader` by reading and validating the header from
     /// `source`.
-    pub fn new(source: R) -> Result<Self, ZmbzError> {
+    pub fn new(mut source: R) -> Result<Self, ZmbzError> {
+        // Seek to EOF to get the total file size, then back to 0 so
+        // the BufReader can re-read the header. This is the only way
+        // to compute the footer boundary without a `Read` adapter.
+        let file_size = source.seek(SeekFrom::End(0))?;
+        source.seek(SeekFrom::Start(0))?;
         let mut buf_reader = BufReader::new(source);
         let header = ZmbzHeader::read(&mut buf_reader)?;
-        Ok(Self { header, source: buf_reader, frame_index: 0 })
+
+        // If the header advertises a footer, compute where the frame
+        // block stream ends. The footer is `frame_count * 9` bytes of
+        // Index Array + 16 bytes of Trailer, sitting at the very end
+        // of the file. We use `saturating_sub` for malformed files
+        // where the declared footer size exceeds the actual file
+        // size — in that case `stream_end` clamps to `HEADER_SIZE` so
+        // the reader reports zero frame blocks cleanly.
+        let stream_end = if header.flags.has_footer_index() {
+            let footer_size = header.frame_count as u64
+                * INDEX_ENTRY_SIZE as u64
+                + TRAILER_SIZE as u64;
+            let end = file_size.saturating_sub(footer_size);
+            Some(end.max(HEADER_SIZE as u64))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            header,
+            source: buf_reader,
+            frame_index: 0,
+            // Header is already consumed by the time we get here.
+            bytes_read: HEADER_SIZE as u64,
+            stream_end,
+        })
     }
 
     /// Borrow the parsed header.
@@ -42,11 +93,30 @@ impl<R: Read> ZmbzReader<R> {
 
     /// Read the next [`FrameBlock`] from the stream.
     ///
-    /// Returns `Ok(None)` when the end of the stream is reached cleanly.
+    /// Returns `Ok(None)` when the end of the stream is reached
+    /// cleanly. When the header advertises a footer, the reader also
+    /// returns `Ok(None)` when it reaches the Index Array boundary so
+    /// the footer bytes are never misread as a frame block.
     pub fn next_frame(&mut self) -> Result<Option<FrameBlock>, ZmbzError> {
+        // Footer-awareness guard. Check `bytes_read` (tracked
+        // manually) rather than calling `seek(SeekFrom::Current(0))`,
+        // which would discard the BufReader's internal buffer and
+        // force a re-fill on every frame.
+        if let Some(end) = self.stream_end {
+            // Stop if we're at/past the boundary, or if fewer than 13
+            // bytes remain (the min FrameBlock lead-in: 1 flags + 4
+            // video_size + 4 audio_size + 4 CRC).
+            if self.bytes_read >= end || end.saturating_sub(self.bytes_read) < 13 {
+                return Ok(None);
+            }
+        }
+
         let idx = self.frame_index;
         let block = FrameBlock::read(&mut self.source, idx)?;
-        if block.is_some() { self.frame_index += 1; }
+        if let Some(ref b) = block {
+            self.frame_index += 1;
+            self.bytes_read += b.on_wire_len() as u64;
+        }
         Ok(block)
     }
 
@@ -144,5 +214,90 @@ mod tests {
         let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
         let err = reader.next_frame().unwrap_err();
         assert!(matches!(err, ZmbzError::FrameChecksumMismatch { frame_index: 0, .. }));
+    }
+
+    #[test]
+    fn footer_aware_reader_stops_at_index_array_boundary() {
+        // Pin the footer-awareness contract: when the header
+        // advertises FLAG_FOOTER_INDEX_PRESENT and `frame_count`
+        // matches the actual number of frame blocks, the reader must
+        // stop after the last frame block and return `Ok(None)` \u2014
+        // NOT an error from trying to parse the Index Array /
+        // Trailer bytes as a frame block. Before this test, the
+        // reader would surface "read error at frame N: failed to
+        // fill whole buffer" on the third call.
+        use crate::footer::{IndexEntry, Trailer};
+        use crate::header::HeaderFlags;
+
+        let mut buf = Vec::new();
+        let mut header = sample_header();
+        header.frame_count = 2;
+        header.flags = HeaderFlags::FOOTER_PRESENT;
+        header.write(&mut buf).unwrap();
+
+        let block1 = FrameBlock {
+            flags: FrameFlags::KEYFRAME,
+            video_payload: vec![1, 2],
+            audio_payload: vec![3],
+        };
+        let block2 = FrameBlock {
+            flags: FrameFlags::EMPTY,
+            video_payload: vec![4, 5, 6],
+            audio_payload: vec![],
+        };
+        let block1_start = buf.len() as u64;
+        block1.write(&mut buf).unwrap();
+        let block2_start = buf.len() as u64;
+        block2.write(&mut buf).unwrap();
+
+        // Write the footer: 2 index entries + 16-byte trailer.
+        let index_start = buf.len() as u64;
+        IndexEntry { offset: block1_start, is_keyframe: true }
+            .write(&mut buf).unwrap();
+        IndexEntry { offset: block2_start, is_keyframe: false }
+            .write(&mut buf).unwrap();
+        Trailer::new(index_start, 0).write(&mut buf).unwrap();
+
+        let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
+        assert!(reader.header().flags.has_footer_index());
+        assert_eq!(reader.header().frame_count, 2);
+
+        let fr1 = reader.next_frame().unwrap().unwrap();
+        assert_eq!(fr1.video_payload, vec![1, 2]);
+        assert!(fr1.is_keyframe());
+
+        let fr2 = reader.next_frame().unwrap().unwrap();
+        assert_eq!(fr2.video_payload, vec![4, 5, 6]);
+        assert!(!fr2.is_keyframe());
+
+        // The critical assertion: the third call must return
+        // `Ok(None)`, not an `UnexpectedEof` error from trying to
+        // read the Index Array's offset bytes as a frame-block
+        // lead-in.
+        assert!(reader.next_frame().unwrap().is_none());
+        // Idempotent: a second call after EOF also returns `Ok(None)`.
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn footer_aware_reader_handles_empty_frame_list_with_footer_only() {
+        // Edge case: `frame_count = 0` but the header still has the
+        // footer flag set. The footer is then just the 16-byte
+        // Trailer (no Index Array). The reader should report zero
+        // frame blocks cleanly.
+        use crate::footer::Trailer;
+        use crate::header::HeaderFlags;
+
+        let mut buf = Vec::new();
+        let mut header = sample_header();
+        header.frame_count = 0;
+        header.flags = HeaderFlags::FOOTER_PRESENT;
+        header.write(&mut buf).unwrap();
+        // No frame blocks — just the trailer.
+        let index_start = buf.len() as u64;
+        Trailer::new(index_start, 0).write(&mut buf).unwrap();
+
+        let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
+        assert!(reader.next_frame().unwrap().is_none());
     }
 }

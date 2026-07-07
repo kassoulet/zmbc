@@ -1029,12 +1029,7 @@ fn run_pack_from_flat(
         _ => return Err(format!("invalid mode: {mode} (must be 0 or 1)")),
     };
 
-    let out_file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(output_path)
+    let out_file = File::create(output_path)
         .map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
 
@@ -1310,12 +1305,7 @@ fn write_zmbz_from_avi(
         .map_err(|e| format!("open temp avi '{}': {e}", avi_path.display()))?;
     let mut avi = AviChunkReader::new(BufReader::new(f))?;
 
-    let out_file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(output_path)
+    let out_file = File::create(output_path)
         .map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
 

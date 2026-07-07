@@ -147,9 +147,9 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{FRAME_FLAG_KEYFRAME, FrameFlags};
+    use crate::frame::FrameFlags;
     use crate::header::{
-        AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat,
+        AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, HEADER_SIZE,
     };
     use std::io::{Cursor, Write};
 
@@ -349,11 +349,11 @@ mod tests {
         let mut reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
         // First frame is a keyframe per the index.
         let f0 = reader.next_frame().unwrap().unwrap();
-        assert_ne!(f0.flags.as_byte() & FRAME_FLAG_KEYFRAME, 0);
+        assert_ne!(f0.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
         let f1 = reader.next_frame().unwrap().unwrap();
-        assert_eq!(f1.flags.as_byte() & FRAME_FLAG_KEYFRAME, 0);
+        assert_eq!(f1.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
         let f2 = reader.next_frame().unwrap().unwrap();
-        assert_ne!(f2.flags.as_byte() & FRAME_FLAG_KEYFRAME, 0);
+        assert_ne!(f2.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
         assert!(reader.next_frame().unwrap().is_none());
     }
 }

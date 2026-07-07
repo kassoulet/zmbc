@@ -192,17 +192,6 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn build(buf: &mut Vec<u8>, frames: &[(u16, u64, bool)]) {
-        buf.extend(std::iter::repeat(0u8).take(HEADER_SIZE));
-        for (i, (size_lo, _expected_offset, _is_kf)) in frames.iter().enumerate() {
-            for s in 0..*size_lo { buf.push((i as u8).wrapping_add(s as u8)); }
-        }
-        let index_start = buf.len() as u64;
-        for (off, _exp, kf) in frames {
-            IndexEntry { offset: *off, is_keyframe: *kf }.write(&mut *buf).unwrap();
-        }
-        Trailer::new(index_start, 0).write(&mut buf).unwrap();
-    }
 
     #[test]
     fn footer_magic_constants_are_canonical() {
@@ -218,7 +207,7 @@ mod tests {
         entry.write(&mut buf).unwrap();
         assert_eq!(buf.len(), INDEX_ENTRY_SIZE);
         assert_eq!(buf[8], 1);
-        let parsed = IndexEntry::read(Cursor::new(&buf)).unwrap();
+        let parsed = IndexEntry::read(&mut Cursor::new(&buf)).unwrap();
         assert_eq!(parsed, entry);
     }
 
@@ -228,7 +217,7 @@ mod tests {
         let mut buf = Vec::new();
         entry.write(&mut buf).unwrap();
         assert_eq!(buf[8], 0);
-        let parsed = IndexEntry::read(Cursor::new(&buf)).unwrap();
+        let parsed = IndexEntry::read(&mut Cursor::new(&buf)).unwrap();
         assert!(!parsed.is_keyframe);
     }
 
@@ -239,7 +228,7 @@ mod tests {
         t.write(&mut buf).unwrap();
         assert_eq!(buf.len(), TRAILER_SIZE);
         assert_eq!(&buf[TRAILER_SIZE - 4..], b"ZIDX");
-        let parsed = Trailer::read(Cursor::new(&buf)).unwrap();
+        let parsed = Trailer::read(&mut Cursor::new(&buf)).unwrap();
         assert_eq!(parsed.index_start, 42);
         assert_eq!(parsed.stream_crc32c, 0xDEAD_BEEF);
     }
@@ -251,7 +240,7 @@ mod tests {
         buf[TRAILER_SIZE - 4] = b'X';
         buf[TRAILER_SIZE - 3] = b'Y';
         assert!(matches!(
-            Trailer::read(Cursor::new(&buf)),
+            Trailer::read(&mut Cursor::new(&buf)),
             Err(ZmbzError::BadFooterMagic(_))
         ));
     }
