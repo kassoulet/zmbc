@@ -53,6 +53,30 @@ jobs:
             libgtk-3-dev libasound2-dev \
             ffmpeg
 
+      - name: Validate prek config
+        # Catches a broken `.pre-commit-config.yaml` BEFORE any Rust
+        # tooling is installed or compiled. `prek validate-config`
+        # is a pure-config check (no repo cloning, no hook execution)
+        # so it adds ~1s to the pipeline and fails fast on a syntax
+        # error, a missing required field, or a bad repo URL in the
+        # config. Prek is the Rust-native pre-commit hook manager
+        # that mirrors the fmt + clippy gates locally; if its config
+        # is invalid, the local pre-commit hook silently does
+        # nothing and a developer only finds out via CI — which is
+        # what this step prevents.
+        #
+        # The prek version is pinned to match the locally-tested
+        # version (0.4.1) so a future upstream release can't silently
+        # change the config schema and break this step without a
+        # corresponding code change. Bump the pin alongside any
+        # prek-related config change. The explicit config path is
+        # passed because prek's auto-discovery returns "No configs
+        # to check" when run without arguments from the repo root
+        # in some environments.
+        run: |
+          pip install prek==0.4.1
+          prek validate-config .pre-commit-config.yaml
+
       - name: Install Rust toolchain (stable)
         uses: dtolnay/rust-toolchain@stable
 
