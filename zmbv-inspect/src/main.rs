@@ -13,7 +13,7 @@ use clap::Parser;
 
 use avi::AviReader;
 use report::Snapshot;
-use stats::{largest_delta_frames, summarize, FrameRecord, MotionStats};
+use stats::{evenly_spaced_frames, largest_delta_frames, summarize, FrameRecord, MotionStats};
 
 const SNAPSHOT_SCALE: u32 = 4;
 
@@ -30,9 +30,13 @@ struct Cli {
     #[arg(short, long)]
     output: Option<String>,
 
-    /// Number of largest delta-frame snapshots to render.
+    /// Number of snapshots to render.
     #[arg(short = 'n', long, default_value_t = 5)]
     frames: usize,
+
+    /// Frame selection mode: "largest" (by compressed size) or "spaced" (evenly spaced).
+    #[arg(long, default_value = "largest")]
+    select: String,
 }
 
 fn main() {
@@ -78,7 +82,10 @@ fn run(cli: &Cli) -> Result<(), String> {
         return Err("no video frames found in AVI".to_string());
     }
 
-    let snapshot_indices = largest_delta_frames(&records, cli.frames);
+    let snapshot_indices = match cli.select.as_str() {
+        "spaced" => evenly_spaced_frames(&records, cli.frames),
+        _ => largest_delta_frames(&records, cli.frames),
+    };
     let snapshot_set: HashSet<usize> = snapshot_indices.iter().copied().collect();
 
     // Pass 2: full sequential decode — required for correct motion-reference

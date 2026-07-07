@@ -164,6 +164,20 @@ pub fn largest_delta_frames(records: &[FrameRecord], n: usize) -> Vec<usize> {
     delta.into_iter().take(n).map(|r| r.index).collect()
 }
 
+/// Pick the indices of N frames evenly spaced throughout the video.
+pub fn evenly_spaced_frames(records: &[FrameRecord], n: usize) -> Vec<usize> {
+    if records.is_empty() || n == 0 {
+        return vec![];
+    }
+    let total = records.len();
+    if n >= total {
+        return (0..total).collect();
+    }
+    (0..n)
+        .map(|i| (i * (total - 1)) / (n - 1))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +202,44 @@ mod tests {
     fn largest_delta_frames_caps_at_available_count() {
         let records = vec![rec(0, 10, true), rec(1, 50, false)];
         assert_eq!(largest_delta_frames(&records, 5), vec![1]);
+    }
+
+    #[test]
+    fn evenly_spaced_picks_first_and_last() {
+        let records: Vec<FrameRecord> = (0..100).map(|i| rec(i, 100, false)).collect();
+        let indices = evenly_spaced_frames(&records, 5);
+        assert_eq!(indices[0], 0);
+        assert_eq!(indices[indices.len() - 1], 99);
+    }
+
+    #[test]
+    fn evenly_spaced_with_n_equal_to_total() {
+        let records: Vec<FrameRecord> = (0..5).map(|i| rec(i, 100, false)).collect();
+        assert_eq!(evenly_spaced_frames(&records, 5), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn evenly_spaced_empty_records() {
+        let records = vec![];
+        assert!(evenly_spaced_frames(&records, 3).is_empty());
+    }
+
+    #[test]
+    fn evenly_spaced_n_is_zero() {
+        let records: Vec<FrameRecord> = (0..10).map(|i| rec(i, 100, false)).collect();
+        assert!(evenly_spaced_frames(&records, 0).is_empty());
+    }
+
+    #[test]
+    fn evenly_spaced_single_frame() {
+        let records = vec![rec(0, 100, false)];
+        assert_eq!(evenly_spaced_frames(&records, 3), vec![0]);
+    }
+
+    #[test]
+    fn evenly_spaced_three_frames_out_of_ten() {
+        let records: Vec<FrameRecord> = (0..10).map(|i| rec(i, 100, false)).collect();
+        assert_eq!(evenly_spaced_frames(&records, 3), vec![0, 4, 9]);
     }
 
     fn block(dx: i8, dy: i8, has_diff: bool) -> BlockInfo {
