@@ -888,41 +888,25 @@ fn pixel_format_to_ffmpeg_pix_arg(pf: PixelFormat) -> &'static str {
     }
 }
 
-fn can_copy_zmbv_to_avi(pf: PixelFormat) -> bool {
-    !matches!(pf, PixelFormat::Pal8)
-}
-
 fn spawn_ffmpeg_video_only(
     video_path: &str,
     avi_path: &Path,
     pixel_format: PixelFormat,
 ) -> Result<(), String> {
     let pix_arg = pixel_format_to_ffmpeg_pix_arg(pixel_format);
-    let use_copy = can_copy_zmbv_to_avi(pixel_format);
-    if use_copy {
-        eprintln!(
-            "[zmbv-pack] ffmpeg -i {} -c:v copy -an -f avi {}",
-            video_path,
-            avi_path.display()
-        );
-    } else {
-        eprintln!(
-            "[zmbv-pack] ffmpeg -i {} -c:v zmbv -pix_fmt {} -an -f avi {}",
-            video_path,
-            pix_arg,
-            avi_path.display()
-        );
-    }
+    eprintln!(
+        "[zmbv-pack] ffmpeg -i {} -c:v zmbv -pix_fmt {} -an -f avi {}",
+        video_path,
+        pix_arg,
+        avi_path.display()
+    );
     let mut cmd = Command::new("ffmpeg");
     cmd.arg("-y")
         .args(["-hide_banner", "-loglevel", "error", "-nostats"])
-        .args(["-i", video_path]);
-    if use_copy {
-        cmd.args(["-c:v", "copy"]);
-    } else {
-        cmd.args(["-c:v", "zmbv", "-pix_fmt", pix_arg]);
-    }
-    cmd.args(["-an", "-f", "avi"]).arg(avi_path);
+        .args(["-i", video_path])
+        .args(["-c:v", "zmbv", "-pix_fmt", pix_arg])
+        .args(["-an", "-f", "avi"])
+        .arg(avi_path);
 
     let output = cmd.stdin(Stdio::null()).output().map_err(|e| {
         format!(

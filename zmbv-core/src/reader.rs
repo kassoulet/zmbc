@@ -1,8 +1,8 @@
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use crate::error::ZmbzError;
-use crate::footer::{INDEX_ENTRY_SIZE, TRAILER_SIZE};
 use crate::footer::Trailer;
+use crate::footer::{INDEX_ENTRY_SIZE, TRAILER_SIZE};
 use crate::frame::FrameBlock;
 use crate::header::{ZmbzHeader, HEADER_SIZE};
 
@@ -69,7 +69,9 @@ impl<R: Read + Seek> ZmbzReader<R> {
         // fall back to reading the trailer to get `index_start` directly.
         let stream_end = if header.flags.has_footer_index() {
             if header.frame_count == 0 && file_size >= HEADER_SIZE as u64 + TRAILER_SIZE as u64 {
-                buf_reader.seek(SeekFrom::Start(file_size.saturating_sub(TRAILER_SIZE as u64)))?;
+                buf_reader.seek(SeekFrom::Start(
+                    file_size.saturating_sub(TRAILER_SIZE as u64),
+                ))?;
                 let trailer = Trailer::read(&mut buf_reader)?;
                 buf_reader.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
                 Some(trailer.index_start.max(HEADER_SIZE as u64))
