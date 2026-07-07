@@ -9,7 +9,7 @@ use claxon::FlacReader;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 use eframe::egui::{ColorImage, Color32, TextureHandle, TextureOptions};
-use zmbv_core::{AudioCodec, CompressionType, ZmbvDecoder, ZmbzReader};
+use zmbv_core::{AudioCodec, CompressionType, Framerate, ZmbvDecoder, ZmbzHeader, ZmbzReader};
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -19,18 +19,23 @@ fn main() -> Result<(), eframe::Error> {
     let args: Vec<String> = std::env::args().collect();
 
     if args.len() < 2 {
-        eprintln!("Usage: zmbv-desktop <file.zmbz> [bpp]");
-        eprintln!("  bpp  bits per pixel: 8, 15, 16, 32 (default: 16)");
+        eprintln!("Usage: zmbv-desktop <file.zmbz>");
+        eprintln!("  bpp is read from the .zmbz self-describing header (no CLI override).");
         std::process::exit(1);
     }
 
     let path = args[1].clone();
-    let bpp: u8 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(16);
 
-    if ![8, 15, 16, 32].contains(&bpp) {
-        eprintln!("Invalid bpp: {bpp}. Must be 8, 15, 16, or 32.");
-        std::process::exit(1);
-    }
+    // Probe the header up-front so we know bpp and framerate before
+    // building the egui context. The reader verifies the per-frame
+    // CRC-32C as it walks.
+    let probe_header = {
+        let file = File::open(Path::new(&path))
+            .unwrap_or_else(|e| panic!("cannot open '{path}': {e}"));
+        let reader = ZmbzReader::new(file).expect("invalid .zmbz file");
+        reader.header().clone()
+    };
+    let bpp = probe_header.pixel_format.bpp();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 640.0]),
@@ -40,7 +45,7 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "zmbv-desktop — PixelPerfect Player",
         options,
-        Box::new(move |cc| Ok(Box::new(PlayerApp::new(path, bpp, cc)))),
+        Box::new(move |cc| Ok(Box::new(PlayerApp::new(path, bpp, probe_header, cc)))),
     )
 }
 
@@ -181,7 +186,7 @@ struct PlayerApp {
     width: u16,
     height: u16,
     bpp: u8,
-    framerate: u16,
+    framerate: Framerate,
     compression: CompressionType,
     frame_count: u64,
     current_idx: u64,
@@ -203,11 +208,14 @@ struct PlayerApp {
 }
 
 impl PlayerApp {
-    fn new(path: String, bpp: u8, cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(path: String, bpp: u8, header: ZmbzHeader, cc: &eframe::CreationContext<'_>) -> Self {
+        // Walk the file to preload frames; the reader verifies CRC-32C on
+        // every block and surfaces ChecksumMismatch as a hard read error
+        // here. (A future build can switch to streaming ram-resident
+        // decoding.)
         let file = File::open(Path::new(&path))
             .unwrap_or_else(|e| panic!("cannot open '{path}': {e}"));
         let mut reader = ZmbzReader::new(file).expect("invalid .zmbz file");
-        let header = reader.header().clone();
 
         let mut frames = Vec::new();
         loop {
@@ -280,8 +288,12 @@ impl PlayerApp {
     }
 
     fn frame_interval(&self) -> Duration {
-        let fps = self.framerate as f64 / 100.0;
-        Duration::from_secs_f64(1.0 / fps)
+        // Exact rational frame interval via integer nanoseconds:
+        //   1_000_000_000 ns/s * den / num  (zero-denominator is rejected
+        // by ZmbzHeader::read, so num/den must be > 0 here).
+        debug_assert!(self.framerate.num > 0 && self.framerate.den > 0);
+        let nanos = (1_000_000_000u64 * self.framerate.den as u64) / self.framerate.num as u64;
+        Duration::from_nanos(nanos)
     }
 
     fn advance(&mut self, ctx: &egui::Context) -> bool {
@@ -391,8 +403,9 @@ impl PlayerApp {
                 ));
                 ui.label(format!("Resolution:       {}×{}", self.width, self.height));
                 ui.label(format!(
-                    "Framerate:        {:.02} Hz",
-                    self.framerate as f64 / 100.0
+                    "Framerate:        {} ({:.4} Hz, exact rational)",
+                    self.framerate,
+                    self.framerate.hz()
                 ));
                 ui.label(format!("BPP:              {}", self.bpp));
                 ui.label(format!(
@@ -458,8 +471,9 @@ impl PlayerApp {
                         let scale = if max > 0.0 { h / max as f32 } else { 0.0 };
                         let step = w / TIMING_WINDOW as f32;
 
-                        // Target frametime line
-                        let target_ms = 1000.0 / (self.framerate as f64 / 100.0);
+                        // Target frametime line (rational num/den → ms)
+                        let target_ms = (1000.0 * self.framerate.den as f64)
+                            / self.framerate.num as f64;
                         let target_y = rect.bottom() - (target_ms as f32 * scale).min(h);
                         painter.line_segment(
                             [
@@ -704,13 +718,14 @@ impl eframe::App for PlayerApp {
                 let audio_str = if self.audio.is_some() { " +FLAC" } else { "" };
                 let debug_str = if self.show_debug { "  [F1 debug ON]" } else { "" };
                 ui.label(format!(
-                    "Frame {}/{}  |  {}×{}  |  bpp={}  |  {:.02} Hz{}  |  decode {:.1} ms{}",
+                    "Frame {}/{}  |  {}×{}  |  bpp={}  |  {} ({:.4} Hz){}  |  decode {:.1} ms{}",
                     self.current_idx.saturating_add(1),
                     self.frame_count,
                     self.width,
                     self.height,
                     self.bpp,
-                    self.framerate as f64 / 100.0,
+                    self.framerate,
+                    self.framerate.hz(),
                     audio_str,
                     self.last_decode_ms,
                     debug_str,

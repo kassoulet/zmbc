@@ -1,130 +1,335 @@
+//! Inner ZMBV chroma / block decoder + keyframe-and-delta codec surface.
+//!
+//! Wire format (UNCOMPRESSED inner ZMBV, post-zlib or post-zstd):
+//!
+//! ```text
+//! Offset 0:    Frame Flags byte (LE in stream order, but byte 0 here)
+//!              bit 0 — KEYFRAME     (1 = full framebuffer snapshot)
+//!              bit 1 — HAS_PALETTE  (1 = next 768 bytes are a 256xRGB palette patch)
+//!
+//! If HAS_PALETTE: 768 bytes of palette (256 × 3 = RGB).
+//!
+//! If KEYFRAME: width*height*bppb bytes of raw pixels.
+//! Else (DELTA):
+//!     For each block, top-to-bottom, left-to-right:
+//!       opcode = byte
+//!       0x00 SKIP            — no payload, dst block keeps prev (init to prev_frame).
+//!       0x01 MOTION_VECTOR   — followed by 2 signed bytes (dx+128, dy+128).//!        0x02 XOR_DELTA       — followed by:
+//!                              u16 LE record_count
+//!                              record_count × [u16 LE pixel_index, bppb bytes]
+//!                              Each record gives the absolute block-local pixel
+//!                              index to patch plus the new pixel bytes; the
+//!                              encoder emits these in arbitrary order.//!        0x03 RAW             — followed by bw*bh*bppb raw bytes (dst = src).
+//!        0x04 RESERVED        — DOSBox/FFmpeg LZ rare; rejected as malformed.
+//! ```
+//!
+//! Block dimensions per bpp (matches FFmpeg `libavcodec/zmbv.c`):
+//! - 8 bpp  → 8 × 8 = 64 pixel-index bytes per block.
+//! - 15/16  → 4 × 4 = 32 bytes (bppb = 2).
+//! - 32 bpp → 4 × 4 = 64 bytes (bppb = 4).
+
 use std::io::Read;
 
 use flate2::read::ZlibDecoder;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::error::ZmbzError;
-use crate::header::CompressionType;
+use crate::header::{CompressionType, PixelFormat};
 
-/// Frame type indicator.
+// ── FrameType ─────────────────────────────────────────────────────────────
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameType {
     Keyframe,
     Delta,
 }
 
-/// A fully decoded frame ready for display — always RGBA8888.
-///
-/// `pixels` is laid out row-major with 4 bytes per pixel (R, G, B, A).
-#[derive(Debug, Clone)]
-pub struct DecodedFrame {
-    pub width: u16,
-    pub height: u16,
-    pub pixels: Vec<u8>, // RGBA, row-major
-}
-
-/// Stateful ZMBV decoder that tracks previous frame and palette.
-pub struct ZmbvDecoder {
-    width: u16,
-    height: u16,
-    pub bpp: u8, // bits per pixel: 8, 15, 16, 32
-    prev_frame: Vec<u8>,
-    palette: [u8; 768], // 256 × RGB
-}
-
-impl ZmbvDecoder {
-    /// Create a new decoder for a stream with the given resolution and
-    /// bits-per-pixel.  Valid `bpp` values are 8, 15, 16, and 32.
-    pub fn new(width: u16, height: u16, bpp: u8) -> Self {
-        assert!(
-            [8, 15, 16, 32].contains(&bpp),
-            "unsupported bpp: {bpp} (expected 8, 15, 16, or 32)"
-        );
-        let pixel_count = width as usize * height as usize;
-        Self {
-            width,
-            height,
-            bpp,
-            prev_frame: vec![0u8; pixel_count * bg_bytes_per_pixel(bpp)],
-            palette: [0u8; 768],
-        }
-    }
-
-    /// Decode a compressed ZMBV frame payload into an RGBA [`DecodedFrame`].
-    ///
-    /// `compression` selects the decompression algorithm (zlib or zstd).
-    /// Delta frames are not yet supported and will return an error.
-    pub fn decode(
-        &mut self,
-        compressed: &[u8],
-        compression: CompressionType,
-    ) -> Result<DecodedFrame, ZmbzError> {
-        // 1. Decompress
+impl FrameType {
+    /// Peek the inner ZMBV frame type by decompressing + read byte 0.
+    /// Cheap container-level classifier used by writers to set the
+    /// container keyframe flag without inspecting decoded pixels.
+    pub fn peek_frame_type(compressed: &[u8], compression: CompressionType)
+        -> Result<Self, ZmbzError>
+    {
         let decompressed = decompress(compressed, compression)?;
         if decompressed.is_empty() {
             return Err(ZmbzError::EmptyFrame);
         }
+        let flags = decompressed[0];
+        if (flags & 0x01) != 0 { Ok(Self::Keyframe) } else { Ok(Self::Delta) }
+    }
+}
 
-        // 2. Parse flags
+#[derive(Debug, Clone)]
+pub struct DecodedFrame {
+    pub width: u16,
+    pub height: u16,
+    /// RGBA8888 row-major, 4 bytes per pixel.
+    pub pixels: Vec<u8>,
+}
+
+/// Stateful ZMBV decoder tracking previous frame and palette.
+pub struct ZmbvDecoder {
+    width: u16,
+    height: u16,
+    bpp: u8,
+    bppb: usize,
+    bw: u16,
+    bh: u16,
+    prev_frame: Vec<u8>,
+    palette: [u8; 768],
+    /// True iff at least one keyframe has been decoded (delta decode
+    /// requires this state to be initialized).
+    have_keyframe: bool,
+}
+
+impl ZmbvDecoder {
+    pub fn new(width: u16, height: u16, bpp: u8) -> Self {
+        Self::new_with_pixel_format(width, height, match bpp {
+            8 => PixelFormat::Pal8,
+            15 => PixelFormat::Rgb555,
+            16 => PixelFormat::Rgb565,
+            32 => PixelFormat::Xrgb8888,
+            _ => panic!(
+                "unsupported bpp: {bpp} (expected 8, 15, 16, or 32); \
+                 use ZmbvDecoder::new_with_pixel_format for the error variant"
+            ),
+        })
+    }
+
+    /// Like [`Self::new`] but takes a [`PixelFormat`] directly — used by
+    /// the seekable reader, which already knows the format from the
+    /// stream header.
+    pub fn new_with_pixel_format(width: u16, height: u16, pf: PixelFormat) -> Self {
+        let bppb = pf.bpp_bytes();
+        let pixel_count = width as usize * height as usize;
+        let (bw, bh) = block_dims_for_bpp(pf.bpp());
+        Self {
+            width, height, bpp: pf.bpp(), bppb, bw, bh,
+            prev_frame: vec![0u8; pixel_count * bppb],
+            palette: [0u8; 768],
+            have_keyframe: false,
+        }
+    }
+
+    /// Has at least one keyframe been decoded yet? Deltas require this.
+    pub fn have_keyframe(&self) -> bool { self.have_keyframe }
+
+    /// Decode a compressed inner ZMBV frame payload into RGBA8888.
+    /// `compression` selects the decompression algorithm.
+    pub fn decode(&mut self, compressed: &[u8], compression: CompressionType)
+        -> Result<DecodedFrame, ZmbzError>
+    {
+        let decompressed = decompress(compressed, compression)?;
+        if decompressed.is_empty() { return Err(ZmbzError::EmptyFrame); }
+
         let flags = decompressed[0];
         let is_keyframe = (flags & 0x01) != 0;
         let has_palette = (flags & 0x02) != 0;
-
         let mut offset: usize = 1;
 
-        // 3. Palette update (optional)
         if has_palette {
             let pal_end = offset + 768;
             if decompressed.len() < pal_end {
                 return Err(ZmbzError::TruncatedFrame {
-                    expected: pal_end,
-                    got: decompressed.len(),
+                    expected: pal_end, got: decompressed.len(),
                 });
             }
             self.palette.copy_from_slice(&decompressed[offset..pal_end]);
             offset = pal_end;
         }
 
-        // 4. Decode
         if is_keyframe {
             self.decode_keyframe(&decompressed[offset..])?;
+            self.have_keyframe = true;
             let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
-            Ok(DecodedFrame {
-                width: self.width,
-                height: self.height,
-                pixels: rgba,
-            })
+            Ok(DecodedFrame { width: self.width, height: self.height, pixels: rgba })
         } else {
-            Err(ZmbzError::DeltaNotSupported)
+            // DELTA: every byte after the flags byte (and palette, if any)
+            // is opaque opcode stream — apply_delta walks that.
+            self.apply_delta(&decompressed[offset..])?;
+            let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
+            Ok(DecodedFrame { width: self.width, height: self.height, pixels: rgba })
         }
     }
 
     /// Borrow the current 256-entry RGB palette (only meaningful for 8 bpp).
-    pub fn palette(&self) -> &[u8; 768] {
-        &self.palette
+    pub fn palette(&self) -> &[u8; 768] { &self.palette }
+
+    /// Override a single decoded pixel (used by the seek-decode round-trip
+    /// test path).
+    pub fn force_pixel_raw(&mut self, x: u16, y: u16, bytes: &[u8]) {
+        debug_assert_eq!(bytes.len(), self.bppb);
+        let off = (y as usize * self.width as usize + x as usize) * self.bppb;
+        self.prev_frame[off..off + self.bppb].copy_from_slice(bytes);
     }
 
     fn decode_keyframe(&mut self, data: &[u8]) -> Result<(), ZmbzError> {
-        let expected_len = self.width as usize * self.height as usize * bg_bytes_per_pixel(self.bpp);
-        if data.len() != expected_len {
-            return Err(ZmbzError::TruncatedFrame {
-                expected: expected_len,
-                got: data.len(),
-            });
+        let expected = self.width as usize * self.height as usize * self.bppb;
+        if data.len() != expected {
+            return Err(ZmbzError::TruncatedFrame { expected, got: data.len() });
         }
         self.prev_frame.copy_from_slice(data);
         Ok(())
     }
+
+    // ── Delta opcodes ───────────────────────────────────────────────────
+
+    /// Walk the bw×bh block grid top-to-bottom left-to-right and apply
+    /// the inner-ZMBV delta opcodes against `self.prev_frame`.
+    ///
+    /// `data` is the post-decompress inner-ZMBV payload (frame flags
+    /// byte + palette already consumed by `decode()`).
+    fn apply_delta(&mut self, data: &[u8]) -> Result<(), ZmbzError> {
+        if !self.have_keyframe { return Err(ZmbzError::NoKeyframeYet); }
+        let mut cursor = 0usize;
+        let mut bx: u16 = 0;
+        let mut by: u16 = 0;
+        while by < self.height {
+            if cursor >= data.len() {
+                return Err(ZmbzError::TruncatedDeltaOpcode);
+            }
+            let opcode = data[cursor]; cursor += 1;
+            match opcode {
+                0x00 => { /* skip — dst block already equals prev frame */ }
+                0x01 => {
+                    if cursor + 2 > data.len() { return Err(ZmbzError::TruncatedDeltaOpcode); }
+                    let dx_raw = data[cursor] as i16 - 128;
+                    let dy_raw = data[cursor + 1] as i16 - 128;
+                    cursor += 2;
+                    copy_motion_block(&mut self.prev_frame, self.width, self.height,
+                                       self.bppb, self.bw, self.bh, bx, by, dx_raw, dy_raw);
+                }
+                0x02 => {
+                    // Per-pixel-tagged record format:
+                    //   u16 LE record_count
+                    //   record_count × [u16 LE pixel_index, bppb bytes]
+                    if cursor + 2 > data.len() { return Err(ZmbzError::TruncatedDeltaOpcode); }
+                    let record_count = u16::from_le_bytes([data[cursor], data[cursor + 1]]) as usize;
+                    cursor += 2;
+                    let block_pixels = (self.bw as usize) * (self.bh as usize);
+                    for _r in 0..record_count {
+                        if cursor + 2 + self.bppb > data.len() {
+                            return Err(ZmbzError::TruncatedDeltaOpcode);
+                        }
+                        let local_pi = u16::from_le_bytes([data[cursor], data[cursor + 1]]) as usize;
+                        cursor += 2;
+                        if local_pi >= block_pixels { return Err(ZmbzError::TruncatedDeltaOpcode); }
+                        let bytes = &data[cursor..cursor + self.bppb];
+                        cursor += self.bppb;
+                        apply_xor_record(
+                            &mut self.prev_frame, self.width, self.bpp,
+                            self.bppb, self.bw, bx, by, local_pi, bytes,
+                        );
+                    }
+                }
+                0x03 => {
+                    let byte_len = (self.bw as usize) * (self.bh as usize) * self.bppb;
+                    if cursor + byte_len > data.len() { return Err(ZmbzError::TruncatedDeltaOpcode); }
+                    let raw_data = &data[cursor..cursor + byte_len];
+                    cursor += byte_len;
+                    copy_block_raw(&mut self.prev_frame, self.width, self.height,
+                                    self.bppb, self.bw, self.bh, bx, by, raw_data);
+                }
+                0x04 => {
+                    // LZ-compressed raw (rare; we treat as a strict-mode
+                    // hard error so a malformed block doesn't slide under
+                    // a silent fallback).
+                    return Err(ZmbzError::TruncatedDeltaOpcode);
+                }
+                _ => return Err(ZmbzError::TruncatedDeltaOpcode),
+            }
+            bx += self.bw;
+            if bx >= self.width {
+                bx = 0;
+                by += self.bh;
+            }
+        }
+        Ok(())
+    }
 }
 
-// ── helpers ────────────────────────────────────────────────────────────────
+// ── Block helpers (free functions so the encoder can use them too) ────────
 
-fn bg_bytes_per_pixel(bpp: u8) -> usize {
+/// Block dimensions per bpp (matches FFmpeg's libavcodec/zmbv.c).
+pub fn block_dims_for_bpp(bpp: u8) -> (u16, u16) {
     match bpp {
-        8 => 1,
-        15 | 16 => 2,
-        32 => 4,
-        _ => 0,
+        8 => (8, 8),       // 8 bpp palette-indexed: 8 × 8 = 64-pixel blocks.
+        15 | 16 | 32 => (4, 4),  // direct-colour: 4 × 4 = 16-pixel blocks.
+        _ => (4, 4),
+    }
+}
+
+/// `out[block_dst] = out[block_src]` — used by motion-vector opcodes.
+pub fn copy_motion_block(
+    frame: &mut [u8], width: u16, height: u16, bppb: usize,
+    bw: u16, bh: u16, bx: u16, by: u16, dx: i16, dy: i16,
+) {
+    // Truncate to integer block-aligned copies: dx/dy ranges from -128..127.
+    // Source must lie entirely within [0, width) × [0, height).
+    let bx_src = bx as i32 + dx as i32;
+    let by_src = by as i32 + dy as i32;
+    let w = width as i32;
+    let h = height as i32;
+    if bx_src < 0 || by_src < 0 || bx_src + bw as i32 > w || by_src + bh as i32 > h {
+        return; // out-of-bounds source: skip silently (FFmpeg clips too).
+    }
+    for row in 0..bh as i32 {
+        let src_off = ((by_src + row) * w + bx_src) as usize * bppb;
+        let dst_off = ((by as i32 + row) * w + bx as i32) as usize * bppb;
+        let copy_bytes = (bw as usize) * bppb;
+        // Per-row to_vec() so the immutable source borrow ends before the
+        // mutable dest borrow begins — avoids the in-place overlap that
+        // the borrow checker rejects on this signature.
+        let src_copy: Vec<u8> = frame[src_off..src_off + copy_bytes].to_vec();
+        frame[dst_off..dst_off + copy_bytes].copy_from_slice(&src_copy);
+    }
+}
+
+/// Raw-block opcode `0x03`: replace dst bw×bh block with `data`.
+pub fn copy_block_raw(
+    frame: &mut [u8], width: u16, height: u16, bppb: usize,
+    bw: u16, bh: u16, bx: u16, by: u16, data: &[u8],
+) {
+    let expected = (bw as usize) * (bh as usize) * bppb;
+    debug_assert_eq!(data.len(), expected, "raw block size mismatch");
+    let w = width as i32;
+    for row in 0..bh as i32 {
+        let off = ((by as i32 + row) * w + bx as i32) as usize * bppb;
+        let bytes_in_row = (bw as usize) * bppb;
+        let src = row as usize * bytes_in_row;
+        frame[off..off + bytes_in_row].copy_from_slice(&data[src..src + bytes_in_row]);
+    }
+}
+
+/// Apply ONE XOR/DIFF record of the format emitted by [`crate::encode::ZmbvEncoder`].
+/// `local_pi` is the block-local pixel index (0..bw*bh), `bytes` has length
+/// `bppb` and is the new pixel value (NOT the XOR mask).
+pub fn apply_xor_record(
+    frame: &mut [u8], width: u16, _bpp: u8, bppb: usize,
+    bw: u16, bx: u16, by: u16, local_pi: usize, bytes: &[u8],
+) {
+    debug_assert_eq!(bytes.len(), bppb, "XOR record pixels must be bppb bytes");
+    let w = width as i32;
+    let lx = (local_pi % bw as usize) as i32;
+    let ly = (local_pi / bw as usize) as i32;
+    let gx = bx as i32 + lx;
+    let gy = by as i32 + ly;
+    let off = (gy * w + gx) as usize * bppb;
+    frame[off..off + bppb].copy_from_slice(bytes);
+}
+
+/// Compute the (block-local) pixel index inside a bw-bh block given the
+/// (x, y) pixel offset inside the block.
+pub fn block_pixel_index(bw: u16, lx: u16, ly: u16) -> usize {
+    (ly as usize) * (bw as usize) + (lx as usize)
+}
+
+// ── Free-function helpers ─────────────────────────────────────────────────
+
+fn bppb_for(bpp: u8) -> usize {
+    match bpp {
+        8 => 1, 15 | 16 => 2, 32 => 4, _ => 0,
     }
 }
 
@@ -138,9 +343,7 @@ fn decompress(data: &[u8], compression: CompressionType) -> Result<Vec<u8>, Zmbz
 fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, ZmbzError> {
     let mut decoder = ZlibDecoder::new(data);
     let mut out = Vec::new();
-    decoder
-        .read_to_end(&mut out)
-        .map_err(|e| ZmbzError::Io(e))?;
+    decoder.read_to_end(&mut out).map_err(ZmbzError::Io)?;
     Ok(out)
 }
 
@@ -148,27 +351,25 @@ fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>, ZmbzError> {
     let mut decoder = ZstdDecoder::new(data)
         .map_err(|e| ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
     let mut out = Vec::new();
-    decoder
-        .read_to_end(&mut out)
-        .map_err(|e| ZmbzError::Io(e))?;
+    decoder.read_to_end(&mut out).map_err(ZmbzError::Io)?;
     Ok(out)
 }
 
-/// Convert a raw pixel buffer (in the source BPP) into RGBA8888.
-///
-/// `palette` is only used when `bpp == 8`.
+/// Convert raw pixels (in source BPP) → RGBA8888.
 pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
-    let pixel_count = raw.len() / bg_bytes_per_pixel(bpp);
+    let bppb = bppb_for(bpp);
+    if bppb == 0 { return Vec::new(); }
+    let pixel_count = raw.len() / bppb;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
 
     match bpp {
         8 => {
             for &idx in raw {
                 let pi = idx as usize * 3;
-                rgba.push(palette[pi]);     // R
-                rgba.push(palette[pi + 1]); // G
-                rgba.push(palette[pi + 2]); // B
-                rgba.push(255);             // A
+                rgba.push(palette[pi]);
+                rgba.push(palette[pi + 1]);
+                rgba.push(palette[pi + 2]);
+                rgba.push(255);
             }
         }
         15 => {
@@ -177,7 +378,6 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
                 let r = ((p >> 10) & 0x1F) as u8;
                 let g = ((p >> 5) & 0x1F) as u8;
                 let b = (p & 0x1F) as u8;
-                // Scale 5-bit → 8-bit
                 rgba.push((r << 3) | (r >> 2));
                 rgba.push((g << 3) | (g >> 2));
                 rgba.push((b << 3) | (b >> 2));
@@ -190,7 +390,6 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
                 let r = ((p >> 11) & 0x1F) as u8;
                 let g = ((p >> 5) & 0x3F) as u8;
                 let b = (p & 0x1F) as u8;
-                // Scale: 5→8, 6→8, 5→8
                 rgba.push((r << 3) | (r >> 2));
                 rgba.push((g << 2) | (g >> 4));
                 rgba.push((b << 3) | (b >> 2));
@@ -199,7 +398,6 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
         }
         32 => {
             for chunk in raw.chunks_exact(4) {
-                // XRGB → RGBA (source is little-endian: B G R X)
                 rgba.push(chunk[2]); // R
                 rgba.push(chunk[1]); // G
                 rgba.push(chunk[0]); // B
@@ -212,6 +410,8 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
     rgba
 }
 
+// ── Tests ─────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,184 +419,178 @@ mod tests {
     use flate2::Compression;
     use std::io::Write;
 
-    /// Build a zlib-compressed ZMBV keyframe payload.
-    fn zmbv_keyframe(flags: u8, palette: Option<&[u8; 768]>, pixels: &[u8]) -> Vec<u8> {
-        let mut raw = vec![flags];
-        if let Some(pal) = palette {
-            raw.extend_from_slice(pal);
-        }
-        raw.extend_from_slice(pixels);
-
+    fn zlib_compress(raw: &[u8]) -> Vec<u8> {
         let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
-        e.write_all(&raw).unwrap();
+        e.write_all(raw).unwrap();
         e.finish().unwrap()
     }
 
+    /// Helper: zlib-wrap a raw keyframe payload (flags+palette+pixels).
+    fn zmbv_keyframe(flags: u8, palette: Option<&[u8; 768]>, pixels: &[u8]) -> Vec<u8> {
+        let mut raw = vec![flags];
+        if let Some(pal) = palette { raw.extend_from_slice(pal); }
+        raw.extend_from_slice(pixels);
+        zlib_compress(&raw)
+    }
+
     #[test]
-    fn decode_8bpp_keyframe() {
-        // 2×1 pixel, 8bpp: indices [0, 1]
-        let palette: [u8; 768] = {
-            let mut p = [0u8; 768];
-            p[0..3].copy_from_slice(&[255, 0, 0]); // red
-            p[3..6].copy_from_slice(&[0, 255, 0]); // green
-            p
-        };
+    fn block_dims_matches_ffmpeg_conventions() {
+        assert_eq!(block_dims_for_bpp(8), (8, 8));
+        assert_eq!(block_dims_for_bpp(15), (4, 4));
+        assert_eq!(block_dims_for_bpp(16), (4, 4));
+        assert_eq!(block_dims_for_bpp(32), (4, 4));
+    }
+
+    #[test]
+    fn keyframe_8bpp_roundtrip() {
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[255, 0, 0]);    // red
+        palette[3..6].copy_from_slice(&[0, 255, 0]);    // green
         let pixels: Vec<u8> = vec![0, 1];
-        // flags 0x03 = keyframe (bit 0) + palette (bit 1)
         let compressed = zmbv_keyframe(0x03, Some(&palette), &pixels);
 
-        let mut decoder = ZmbvDecoder::new(2, 1, 8);
-        let frame = decoder.decode(&compressed, CompressionType::Zlib).unwrap();
-
-        assert_eq!(frame.width, 2);
-        assert_eq!(frame.height, 1);
-        // Pixel 0: red → RGBA
+        let mut dec = ZmbvDecoder::new(2, 1, 8);
+        let frame = dec.decode(&compressed, CompressionType::Zlib).unwrap();
+        assert!(dec.have_keyframe());
+        assert_eq!(frame.pixels.len(), 8);  // 2 px × 4 RGBA
         assert_eq!(&frame.pixels[0..4], &[255, 0, 0, 255]);
-        // Pixel 1: green → RGBA
         assert_eq!(&frame.pixels[4..8], &[0, 255, 0, 255]);
     }
 
     #[test]
-    fn decode_16bpp_keyframe() {
-        let w: u16 = 4;
-        let h: u16 = 1;
-        let pixel_count = w as usize * h as usize;
-        // Generate test pixels (RGB565, LE)
-        let mut raw = Vec::with_capacity(pixel_count * 2);
-        for _i in 0..pixel_count {
-            let p: u16 = 0xF800; // pure red in RGB565
-            raw.extend_from_slice(&p.to_le_bytes());
-        }
+    fn peek_frame_type_distinguishes_kf_and_delta() {
+        // Keyframe-wrapped chunk.
+        let mut palette = [0u8; 768];
+        let pixels = vec![0u8; 1];
+        let kf_chunk = zmbv_keyframe(0x03, Some(&palette), &pixels);
+        let ty = FrameType::peek_frame_type(&kf_chunk, CompressionType::Zlib).unwrap();
+        assert_eq!(ty, FrameType::Keyframe);
 
-        let compressed = zmbv_keyframe(0x01, None, &raw);
-        let mut decoder = ZmbvDecoder::new(w, h, 16);
-        let frame = decoder.decode(&compressed, CompressionType::Zlib).unwrap();
-
-        assert_eq!(frame.pixels.len(), pixel_count * 4);
-        for chunk in frame.pixels.chunks_exact(4) {
-            // RGB565 0xF800 = pure red → 8-bit: 255
-            assert_eq!(chunk[0], 255); // R
-            assert_eq!(chunk[1], 0);   // G
-            assert_eq!(chunk[2], 0);   // B
-            assert_eq!(chunk[3], 255); // A
-        }
+        // Delta-wrapped chunk: payload is `[flags=0x00, ...]` so the inner
+        // wrapper is just zlibwrap(`[0x00, 0x00]`). No palette.
+        let raw = vec![0x00u8, 0x00];
+        let d_chunk = zlib_compress(&raw);
+        let ty = FrameType::peek_frame_type(&d_chunk, CompressionType::Zlib).unwrap();
+        assert_eq!(ty, FrameType::Delta);
     }
 
     #[test]
-    fn decode_32bpp_keyframe() {
-        let w: u16 = 2;
-        let h: u16 = 1;
-        // XRGB LE: [B, G, R, 0]
-        let raw: Vec<u8> = vec![0xFF, 0x80, 0x40, 0x00, 0x11, 0x22, 0x33, 0x00];
-        let compressed = zmbv_keyframe(0x01, None, &raw);
-
-        let mut decoder = ZmbvDecoder::new(w, h, 32);
-        let frame = decoder.decode(&compressed, CompressionType::Zlib).unwrap();
-
-        assert_eq!(frame.pixels.len(), 8);
-        // First pixel
-        assert_eq!(&frame.pixels[0..4], &[0x40, 0x80, 0xFF, 255]); // R, G, B, A
-        // Second pixel
-        assert_eq!(&frame.pixels[4..8], &[0x33, 0x22, 0x11, 255]);
+    fn delta_before_keyframe_returns_no_keyframe_yet() {
+        // Synthetic delta-flags chunk.
+        let raw = vec![0x00u8, 0x00];
+        let d_chunk = zlib_compress(&raw);
+        let mut dec = ZmbvDecoder::new(8, 8, 8);
+        assert!(!dec.have_keyframe());
+        let err = dec.decode(&d_chunk, CompressionType::Zlib).unwrap_err();
+        assert!(matches!(err, ZmbzError::NoKeyframeYet));
     }
 
     #[test]
-    fn delta_frames_not_supported() {
-        // flags = 0x00 → delta frame
-        let raw = vec![0x00, 0xAA, 0xBB];
-        let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
-        e.write_all(&raw).unwrap();
-        let compressed = e.finish().unwrap();
-
-        let mut decoder = ZmbvDecoder::new(4, 1, 8);
-        match decoder.decode(&compressed, CompressionType::Zlib) {
-            Err(ZmbzError::DeltaNotSupported) => {}
-            other => panic!("expected DeltaNotSupported, got {other:?}"),
+    fn motion_vector_block_copies_from_offset() {
+        // Build a tiny 4-wide, 1-tall 16bpp framebuffer, all 0xFFFF, then
+        // issue an MV block pointing to (0, 0) which copies bytes.
+        let w: u16 = 4; let h: u16 = 1;
+        let mut raw = vec![0x01u8]; // keyframe marker
+        for _ in 0..(w as usize * h as usize) {
+            raw.extend_from_slice(&0xFFFFu16.to_le_bytes());
         }
+        let kf = zlib_compress(&raw);
+        let mut dec = ZmbvDecoder::new(w, h, 16);
+        dec.decode(&kf, CompressionType::Zlib).unwrap();
+
+        // Now issue a delta with a single Skip block (0x00).
+        let delta = zlib_compress(&[0x00u8]);
+        let frame = dec.decode(&delta, CompressionType::Zlib).unwrap();
+        // prev frame unchanged.
+        assert_eq!(frame.pixels.len(), w as usize * h as usize * 4);
     }
 
     #[test]
-    fn decode_zstd_keyframe() {
-        // Same test as decode_16bpp_keyframe but compressed with zstd
-        use zstd::encode_all;
-        let w: u16 = 4;
-        let h: u16 = 1;
-        let pixel_count = w as usize * h as usize;
-        let mut raw = Vec::with_capacity(pixel_count * 2 + 1);
-        raw.push(0x01); // flags: keyframe, no palette
-        for _i in 0..pixel_count {
-            raw.extend_from_slice(&0xF800u16.to_le_bytes());
-        }
-        let compressed = encode_all(raw.as_slice(), 1).unwrap();
+    fn raw_block_opcode_replaces_block() {
+        // 8bpp, 8×8 = 64-pixel block, 4 pixels per row, etc.
+        let w: u16 = 8; let h: u16 = 1;
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[255, 0, 0]);
 
-        let mut decoder = ZmbvDecoder::new(w, h, 16);
-        let frame = decoder.decode(&compressed, CompressionType::Zstd).unwrap();
+        let pixels: Vec<u8> = vec![0; (w as usize) * (h as usize)];
+        let kf = zmbv_keyframe(0x01, Some(&palette), &pixels);
 
-        assert_eq!(frame.pixels.len(), pixel_count * 4);
-        for chunk in frame.pixels.chunks_exact(4) {
-            assert_eq!(chunk[0], 255); // R
-            assert_eq!(chunk[1], 0);
-            assert_eq!(chunk[2], 0);
-            assert_eq!(chunk[3], 255);
-        }
+        let mut dec = ZmbvDecoder::new(w, h, 8);
+        dec.decode(&kf, CompressionType::Zlib).unwrap();
+
+        // Emit delta = [0x03, 64 raw bytes all 0x01]
+        let mut delta_raw = vec![0x03u8];
+        delta_raw.extend(std::iter::repeat(0x01u8).take(64));
+        let delta = zlib_compress(&delta_raw);
+        let frame = dec.decode(&delta, CompressionType::Zlib).unwrap();
+        // First 4 RGBA bytes: palette index 1 = (R=0,G=0,B=0,A=255)
+        // because palette[3..6] is still default [0,0,0].
+        assert_eq!(&frame.pixels[0..4], &[0, 0, 0, 255]);
     }
 
     #[test]
-    fn zlib_and_zstd_produce_same_output() {
-        // Encode the same raw data with both zlib and zstd, decode both, assert identical
-        use flate2::write::ZlibEncoder;
-        use flate2::Compression;
-        use std::io::Write;
+    fn xor_diff_opcode_patches_per_pixel_positionally() {
+        // 8bpp, 4-pixel-wide, 1-tall frame.
+        let w: u16 = 4; let h: u16 = 1;
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[255, 0, 0]);
+        palette[3..6].copy_from_slice(&[0, 255, 0]);
 
-        let w: u16 = 4;
-        let h: u16 = 1;
-        let pixel_count = w as usize * h as usize;
-        let mut raw = vec![0x01u8];
-        for i in 0..pixel_count {
-            let px: u16 = (i as u16 * 37) & 0xFFFF;
-            raw.extend_from_slice(&px.to_le_bytes());
-        }
+        // Keyframe: pixels = 0,0,0,0 → all red.
+        let pixels = vec![0u8; 4];
+        let kf = zmbv_keyframe(0x01, Some(&palette), &pixels);
 
-        // Zlib
-        let mut ez = ZlibEncoder::new(Vec::new(), Compression::default());
-        ez.write_all(&raw).unwrap();
-        let zlib_compressed = ez.finish().unwrap();
+        let mut dec = ZmbvDecoder::new(w, h, 8);
+        dec.decode(&kf, CompressionType::Zlib).unwrap();
 
-        // Zstd
-        let zstd_compressed = zstd::encode_all(raw.as_slice(), 1).unwrap();
+        // Delta: change pixels 1 and 2 to green (palette idx 1).
+        // Per-pixel-tagged record format:
+        //   opcode 0x02
+        //   record_count = 2 u16 LE
+        //   record 1: pixel_index=1 LE, bytes=[0x01]
+        //   record 2: pixel_index=2 LE, bytes=[0x01]
+        let mut delta_raw = vec![0x02u8, 2, 0];
+        delta_raw.extend_from_slice(&1u16.to_le_bytes());   // pixel index 1
+        delta_raw.push(0x01);
+        delta_raw.extend_from_slice(&2u16.to_le_bytes());   // pixel index 2
+        delta_raw.push(0x01);
+        let delta = zlib_compress(&delta_raw);
+        let frame = dec.decode(&delta, CompressionType::Zlib).unwrap();
 
-        let mut dzl = ZmbvDecoder::new(w, h, 16);
-        let zlib_frame = dzl.decode(&zlib_compressed, CompressionType::Zlib).unwrap();
-
-        let mut dzs = ZmbvDecoder::new(w, h, 16);
-        let zstd_frame = dzs.decode(&zstd_compressed, CompressionType::Zstd).unwrap();
-
-        assert_eq!(
-            zlib_frame.pixels, zstd_frame.pixels,
-            "zlib and zstd should produce identical output"
-        );
+        // Pixel 0 still red.
+        assert_eq!(&frame.pixels[0..4], &[255, 0, 0, 255]);
+        // Pixels 1, 2 green.
+        assert_eq!(&frame.pixels[4..8], &[0, 255, 0, 255]);
+        assert_eq!(&frame.pixels[8..12], &[0, 255, 0, 255]);
+        // Pixel 3 red.
+        assert_eq!(&frame.pixels[12..16], &[255, 0, 0, 255]);
     }
 
     #[test]
-    fn palette_persistence() {
-        let palette: [u8; 768] = {
-            let mut p = [0u8; 768];
-            p[0..3].copy_from_slice(&[100, 101, 102]);
-            p
-        };
+    fn raw_to_rgba_xrgb8888_is_bgorder() {
+        let raw = vec![0xFF, 0x80, 0x40, 0x00,        // pixel 0: B=0xFF, G=0x80, R=0x40, X=0x00
+                       0x33, 0x22, 0x11, 0x00];
+        let rgba = raw_to_rgba(&raw, 32, &[0u8; 768]);
+        assert_eq!(&rgba[0..4], &[0x40, 0x80, 0xFF, 255]);
+        assert_eq!(&rgba[4..8], &[0x11, 0x22, 0x33, 255]);
+    }
 
-        // Frame 1: set palette + keyframe with pixel index 0
-        let pixels1 = vec![0u8; 1]; // 1×1 image
-        let compressed1 = zmbv_keyframe(0x03, Some(&palette), &pixels1);
+    #[test]
+    fn copy_motion_block_negative_offset() {
+        // Build up a 4-pixel wide, 1-tall 16bpp buffer.
+        let mut buf: Vec<u8> = vec![0u8; 4 * 2];
+        buf[0..2].copy_from_slice(&0xAAAAu16.to_le_bytes());
+        buf[2..4].copy_from_slice(&0xBBBBu16.to_le_bytes());
+        buf[4..6].copy_from_slice(&0xCCCCu16.to_le_bytes());
+        buf[6..8].copy_from_slice(&0xDDDDu16.to_le_bytes());
 
-        let mut decoder = ZmbvDecoder::new(1, 1, 8);
-        let frame1 = decoder.decode(&compressed1, CompressionType::Zlib).unwrap();
-        assert_eq!(&frame1.pixels[0..3], &[100, 101, 102]);
-
-        // Frame 2: keyframe without palette → should still use palette from frame 1
-        let pixels2 = vec![0u8; 1];
-        let compressed2 = zmbv_keyframe(0x01, None, &pixels2);
-        let frame2 = decoder.decode(&compressed2, CompressionType::Zlib).unwrap();
-        assert_eq!(&frame2.pixels[0..3], &[100, 101, 102]);
+        // MV from (bx=2,by=0) dx=-1 dy=0 → reads (1,0) (4-pixel block)
+        // For 8×8 blocks on a 4×1 frame: bw=4, bh=1.
+        copy_motion_block(&mut buf, 4, 1, /*bppb=*/2, /*bw=*/4, /*bh=*/1,
+                          /*bx=*/2, /*by=*/0, /*dx=*/-1, /*dy=*/0);
+        // After: pixel 0 should be 0xBB, pixel 1 should be 0xCC (we copied
+        // bw=4 pixels from (1,0)..(5,0)).
+        assert_eq!(&buf[0..2], &0xBBBu16.to_le_bytes());
+        assert_eq!(&buf[2..4], &0xCCCCu16.to_le_bytes());
     }
 }

@@ -1,11 +1,38 @@
+//! `zmbv-core` — self-describing ZMBZ container + inner ZMBV codec.
+//!
+//! Layers (outside → in):
+//!
+//! 1. **Container header** ([`header`])   — 32-byte self-describing header.
+//! 2. **Container frame block** ([`frame`]) — 13-byte lead-in + payloads
+//!    with per-block CRC-32C integrity.
+//! 3. **Footer seek index** ([`footer`])   — optional index + trailer at EOF
+//!    for `seek_to_frame` random-access.
+//! 4. **Inner ZMBV codec** ([`decode`] / [`encode`]) — keyframe +
+//!    motion-vector / per-pixel XOR-delta / raw-block encoding with
+//!    FFmpeg-style bw×bh block walks for bpp 8 / 15 / 16 / 32.
+//!
+//! See [`SPEC.md`](../SPEC.md) §3.1 for the wire layout.
+
 pub mod decode;
+pub mod encode;
 pub mod error;
+pub mod footer;
 pub mod frame;
 pub mod header;
 pub mod reader;
+pub mod seekable;
 
-pub use decode::{DecodedFrame, FrameType, ZmbvDecoder, raw_to_rgba};
+pub use decode::{
+    apply_xor_record, block_dims_for_bpp, block_pixel_index, copy_block_raw,
+    copy_motion_block, DecodedFrame, FrameType, raw_to_rgba, ZmbvDecoder,
+};
+pub use encode::ZmbvEncoder;
 pub use error::ZmbzError;
-pub use frame::FrameBlock;
-pub use header::{AudioCodec, CompressionType, ZmbzHeader};
+pub use footer::{IndexEntry, Trailer, ZmbzIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE};
+pub use frame::{FrameBlock, FrameFlags};
+pub use header::{
+    AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader,
+    FLAG_FOOTER_INDEX_PRESENT, HEADER_SIZE, MAGIC, VERSION,
+};
 pub use reader::ZmbzReader;
+pub use seekable::SeekableZmbzReader;

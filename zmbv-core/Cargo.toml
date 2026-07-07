@@ -6,5 +6,6 @@ description = "Shared core library for the zmbv.tv pipeline — ZMBZ format type
 
 [dependencies]
 byteorder = "1"
+crc32c = "0.6"
 flate2 = "1"
 zstd = { version = "0.13", features = ["wasm"] }

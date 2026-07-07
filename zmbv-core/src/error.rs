@@ -1,45 +1,139 @@
-/// Error type for ZMBZ parsing, decoding, and I/O operations.
+//! Error type for ZMBZ parsing, decoding, encoding, and I/O operations.
+
+/// All error variants the FH.2 / FH.3 work added, plus the historical
+/// decoding/IO errors. Display impls render a one-line message suitable
+/// for log output; tests assert against `format!("{err}")`.
 #[derive(Debug)]
 pub enum ZmbzError {
+    // ── Low-level IO ────────────────────────────────────────────────────
     /// Underlying I/O error (read/write failures, EOF, etc.)
     Io(std::io::Error),
-    /// The file does not start with the expected "ZMBZ" magic bytes.
+
+    // ── Header / version ────────────────────────────────────────────────
+    /// The file does not start with the expected `"ZMBZ"` magic bytes.
     BadMagic([u8; 4]),
     /// The version field is not supported by this parser.
     UnsupportedVersion(u16),
-    /// The compression type byte was not recognised.
+    /// The `PixelFormat` byte was not recognised (`0x00` reserved).
+    UnknownPixelFormat(u8),
+    /// The `CompressionType` byte was not recognised.
     UnknownCompressionType(u8),
-    /// The audio codec byte was not recognised.
+    /// The `AudioCodec` byte was not recognised.
     UnknownAudioCodec(u8),
-    /// A zlib-decompressed frame payload was empty.
+
+    // ── Per-frame decoding ──────────────────────────────────────────────
+    /// A decompressed frame payload was empty (zero bytes after compress).
     EmptyFrame,
-    /// Frame payload was truncated (expected vs actual length).
+    /// Frame decompressed length is inconsistent with what the header asserts.
     TruncatedFrame { expected: usize, got: usize },
-    /// Delta (inter) frames are not yet supported by this decoder.
-    DeltaNotSupported,
+    /// Frame lead-in declares a video/audio size that overruns the remaining
+    /// file bytes (paranoia bound — see SPEC §3.2).
+    BlockSizeExceedsFile { declared: u64, remaining: u64 },
+    /// Decoder was asked to apply a delta before seeing a keyframe.
+    NoKeyframeYet,
+    /// Frame lead-in CRC-32C did not match (corruption / bitrot).
+    FrameChecksumMismatch { frame_index: u64, expected: u32, got: u32 },
+    /// Inner-ZMBV delta opcode stream ran out of bytes mid-block.
+    TruncatedDeltaOpcode,
+
+    // ── Footer / seek index ─────────────────────────────────────────────
+    /// No footer index is present on this file (header bit clear).
+    NoFooterIndex,
+    /// Footer trailer's magic bytes do not match `b"ZIDX"`.
+    BadFooterMagic([u8; 4]),
+    /// Footer file ended before a full trailer/index block could be read.
+    FooterIndexTruncated { expected_bytes: usize, got_bytes: usize },
+    /// Footer index points outside `[HEADER_SIZE, index_start)` (corruption).
+    FooterIndexOutOfBounds { offset: u64, index_start: u64 },
+    /// Footer index entries are not strictly monotonically increasing.
+    FooterIndexNotMonotonic { prev: u64, next: u64, frame: usize },
+    /// Footer index entry-count disagrees with header's `frame_count`.
+    FooterIndexWrongCount { header_count: u32, trailer_count: usize },
+    /// `seek_to_frame(target)` was called with `target >= index.len()`.
+    FrameOutOfRange { target: u64, count: u64 },
+    /// `nearest_prior_keyframe` returned `None` (no keyframe at or before target).
+    NoKeyframeInIndex { target: u64 },
+    /// Stream CRC-32C over header + frame blocks did not match the trailer.
+    StreamChecksumMismatch { header_crc: u32, footer_crc: u32 },
+
+    // ── Encoder ─────────────────────────────────────────────────────────
+    /// Encoder/decoder `bpp` mismatch on `new` / `encode` call.
+    BadBpp { requested: u8, supported: &'static [u8] },
+    /// Encoded RGBA frame dimensions disagree with the encoder's header.
+    DimensionMismatch { encoder: (u16, u16), input: (u16, u16) },
 }
 
 impl std::fmt::Display for ZmbzError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            // ── IO ──
             Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::BadMagic(bytes) => {
-                write!(f, "bad magic bytes: {bytes:02X?} (expected ZMBZ)")
-            }
+
+            // ── Header ──
+            Self::BadMagic(b) => write!(f, "bad magic bytes: {b:02X?} (expected ZMBZ)"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported version: {v}"),
-            Self::UnknownCompressionType(b) => {
-                write!(f, "unknown compression type: 0x{b:02X}")
-            }
-            Self::UnknownAudioCodec(b) => {
-                write!(f, "unknown audio codec: 0x{b:02X}")
-            }
+            Self::UnknownPixelFormat(b) => write!(f, "unknown pixel format: 0x{b:02X}"),
+            Self::UnknownCompressionType(b) => write!(f, "unknown compression type: 0x{b:02X}"),
+            Self::UnknownAudioCodec(b) => write!(f, "unknown audio codec: 0x{b:02X}"),
+
+            // ── Per-frame ──
             Self::EmptyFrame => write!(f, "empty frame payload"),
             Self::TruncatedFrame { expected, got } => {
                 write!(f, "truncated frame: expected {expected} bytes, got {got}")
             }
-            Self::DeltaNotSupported => {
-                write!(f, "delta frames are not yet supported")
+            Self::BlockSizeExceedsFile { declared, remaining } => write!(
+                f,
+                "frame block size {declared} exceeds remaining file bytes {remaining}"
+            ),
+            Self::NoKeyframeYet => {
+                write!(f, "delta frame before keyframe (decoder still initialising)")
             }
+            Self::FrameChecksumMismatch { frame_index, expected, got } => write!(
+                f,
+                "frame {frame_index} CRC-32C mismatch (expected 0x{expected:08X}, got 0x{got:08X})"
+            ),
+            Self::TruncatedDeltaOpcode => write!(f, "delta frame ran out of bytes mid-block"),
+
+            // ── Footer ──
+            Self::NoFooterIndex => write!(f, "file has no footer index"),
+            Self::BadFooterMagic(b) => write!(f, "bad footer magic: {b:02X?} (expected ZIDX)"),
+            Self::FooterIndexTruncated { expected_bytes, got_bytes } => write!(
+                f,
+                "footer truncated: expected {expected_bytes} index-entry bytes, got {got_bytes}"
+            ),
+            Self::FooterIndexOutOfBounds { offset, index_start } => write!(
+                f,
+                "footer index offset {offset} out of bounds [HEADER_SIZE, {index_start})"
+            ),
+            Self::FooterIndexNotMonotonic { prev, next, frame } => write!(
+                f,
+                "footer index non-monotonic at frame {frame}: prev {prev} >= next {next}"
+            ),
+            Self::FooterIndexWrongCount { header_count, trailer_count } => write!(
+                f,
+                "footer index count {trailer_count} disagrees with header count {header_count}"
+            ),
+            Self::FrameOutOfRange { target, count } => {
+                write!(f, "frame {target} out of range (only {count} frames indexed)")
+            }
+            Self::NoKeyframeInIndex { target } => {
+                write!(f, "no keyframe at or before frame {target} in index")
+            }
+            Self::StreamChecksumMismatch { header_crc, footer_crc } => write!(
+                f,
+                "stream CRC-32C mismatch (computed 0x{header_crc:08X}, footer 0x{footer_crc:08X})"
+            ),
+
+            // ── Encoder ──
+            Self::BadBpp { requested, supported } => write!(
+                f,
+                "unsupported bpp {requested} (supported: {supported:?})"
+            ),
+            Self::DimensionMismatch { encoder, input } => write!(
+                f,
+                "input frame dimensions {}x{} disagree with encoder {}x{}",
+                input.0, input.1, encoder.0, encoder.1
+            ),
         }
     }
 }
@@ -56,5 +150,58 @@ impl std::error::Error for ZmbzError {
 impl From<std::io::Error> for ZmbzError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    /// `Display` should render a clean one-liner for every variant. This
+    /// guard prevents dead variants from accumulating error-message drift.
+    #[test]
+    fn every_variant_has_a_meaningful_display() {
+        let samples: Vec<ZmbzError> = vec![
+            ZmbzError::Io(io::Error::new(io::ErrorKind::Other, "boom")),
+            ZmbzError::BadMagic(*b"XXXX"),
+            ZmbzError::UnsupportedVersion(7),
+            ZmbzError::UnknownPixelFormat(0x77),
+            ZmbzError::UnknownCompressionType(0x99),
+            ZmbzError::UnknownAudioCodec(0xAB),
+            ZmbzError::EmptyFrame,
+            ZmbzError::TruncatedFrame { expected: 100, got: 50 },
+            ZmbzError::BlockSizeExceedsFile { declared: 200, remaining: 100 },
+            ZmbzError::NoKeyframeYet,
+            ZmbzError::FrameChecksumMismatch { frame_index: 3, expected: 1, got: 2 },
+            ZmbzError::TruncatedDeltaOpcode,
+            ZmbzError::NoFooterIndex,
+            ZmbzError::BadFooterMagic(*b"BADM"),
+            ZmbzError::FooterIndexTruncated { expected_bytes: 90, got_bytes: 18 },
+            ZmbzError::FooterIndexOutOfBounds { offset: 100, index_start: 200 },
+            ZmbzError::FooterIndexNotMonotonic { prev: 200, next: 100, frame: 5 },
+            ZmbzError::FooterIndexWrongCount { header_count: 10, trailer_count: 9 },
+            ZmbzError::FrameOutOfRange { target: 100, count: 50 },
+            ZmbzError::NoKeyframeInIndex { target: 7 },
+            ZmbzError::StreamChecksumMismatch { header_crc: 1, footer_crc: 2 },
+            ZmbzError::BadBpp { requested: 24, supported: &[8, 15, 16, 32] },
+            ZmbzError::DimensionMismatch { encoder: (320, 200), input: (640, 200) },
+        ];
+        for e in samples {
+            let s = format!("{e}");
+            assert!(!s.is_empty(), "Display produced empty string for {e:?}");
+        }
+    }
+
+    #[test]
+    fn io_error_carries_through_source_chain() {
+        let inner = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let err: ZmbzError = inner.into();
+        match err {
+            ZmbzError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied),
+            _ => unreachable!(),
+        }
     }
 }

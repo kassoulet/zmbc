@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 #
 # xmbv-prepack — re-pack a DOSBox-generated ZMBV+PCM AVI into a more-packed
-# ZMBV (zlib level 9) + FLAC AVI via ffmpeg. The DOSBox capture codec writes a
-# ZMBV bitstream at the default zlib level (typically 6); this script bumps
-# that to 9 (max) so the per-frame blocks compress tighter, and swaps the PCM
-# audio track for FLAC at level 8 (matches `flac --best`). Container is
-# preserved as AVI for tooling that walks RIFF/list chunks downstream.
+# ZMBV (zlib level 9) + FLAC Matroska via ffmpeg. The DOSBox capture codec
+# writes a ZMBV bitstream at the default zlib level (typically 6); this script
+# bumps that to 9 (max) so the per-frame blocks compress tighter, and swaps
+# the PCM audio track for FLAC at level 8 (matches `flac --best`).
+# Matroska is used instead of AVI because FLAC in AVI is non-standard and
+# causes GStreamer's avidemux to fail (audio/x-avi-unknown).
 #
 # Usage:
-#   scripts/xmbv-prepack.sh <input.avi> [<output.avi>]
+#   scripts/xmbv-prepack.sh <input.avi> [<output.mkv>]
 #
 # Exit codes:
 #   64  — usage error (wrong argc)
@@ -24,13 +25,13 @@ set -euo pipefail
 # ── Argument parsing ─────────────────────────────────────────────────────
 if [[ $# -lt 1 || $# -gt 2 ]]; then
     cat >&2 <<'EOF'
-xmbv-prepack: usage: xmbv-prepack.sh <input.avi> [<output.avi>]
+xmbv-prepack: usage: xmbv-prepack.sh <input.avi> [<output.mkv>]
 
   Re-packs a DOSBox-generated ZMBV+PCM AVI into a maximally-compressed
-  ZMBV (zlib level 9) + FLAC AVI using ffmpeg.
+  ZMBV (zlib level 9) + FLAC Matroska using ffmpeg.
 
-  If <output.avi> is omitted, the result is written to
-  <input-dir>/<input-stem>.prepacked.avi.
+  If <output.mkv> is omitted, the result is written to
+  <input-dir>/<input-stem>.mkv.
 EOF
     exit 64
 fi
@@ -60,7 +61,7 @@ fi
 # so we fail fast with a clear message instead of dying deep inside libavcodec
 # mid-encode. `-w` keeps `zmbv` from accidentally matching a future codec
 # `zmbvfoo` that shares the prefix.
-if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -qw zmbv; then
+if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -w zmbv >/dev/null; then
     cat >&2 <<'EOF'
 xmbv-prepack: the installed ffmpeg does not advertise a zmbv encoder.
 
@@ -73,11 +74,12 @@ EOF
     exit 70
 fi
 
-# Default output filename: <stem>.prepacked.avi alongside the input.
+# Default output filename: <stem>.mkv alongside the input.
 if [[ -z "$output" ]]; then
     input_dir=$(dirname -- "$input")
     stem=$(basename -- "$input" .avi)
-    output="${input_dir}/${stem}.prepacked.avi"
+    stem=${stem%.*}
+    output="${input_dir}/${stem}.mkv"
 fi
 
 # Warn before ffmpeg -y clobbers an existing file.
@@ -113,11 +115,13 @@ echo "xmbv-prepack: detected audio stream: $has_audio" >&2
 # Codecs:
 #   - zmbv -compression_level 9   → tightest ZMBV packing
 #   - flac -compression_level 8   → matches `flac --best`
+# Container: Matroska (FLAC natively supported, unlike AVI).
 echo "xmbv-prepack: $input → $output" >&2
 ffmpeg -hide_banner -loglevel error -stats -y \
     -i "$input" \
     -map 0:v:0 -c:v zmbv -compression_level 9 \
     -map 0:a:0? -c:a flac -compression_level 8 \
+    -f matroska \
     "$output"
 
 in_bytes=$(wc -c < "$input")

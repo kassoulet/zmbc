@@ -130,7 +130,7 @@ export class Player {
     this.currentFrame = 0;
     this.scrubber.max = String(this.header.frame_count - 1);
     this.scrubber.value = "0";
-    this.resInfo.textContent = `${this.header.width}×${this.header.height} | ${(this.header.framerate / 100).toFixed(2)} Hz | ${this.header.frame_count} fr`;
+    this.resInfo.textContent = `${this.header.width}×${this.header.height} | ${this.header.framerate_num}/${this.header.framerate_den} Hz (${(this.header.framerate_num / this.header.framerate_den).toFixed(4)} Hz) | ${this.header.frame_count} fr`;
     this.setStatus("Loaded");
     this.showFrame(0);
     this.renderer.resize();
@@ -152,10 +152,14 @@ export class Player {
   }
 
   private playLoop(): void {
-    if (!this.playing) return;
+    if (!this.playing || !this.header) return;
 
-    const fps = (this.header?.framerate ?? 6000) / 100;
-    const intervalMs = 1000 / fps;
+    // Exact rational frame interval: 1000ms * den / num.
+    // The wasm ZmbzHeader::read rejects zero denominator at boundary,
+    // so `framerate_den` must be > 0 here.
+    const fNum = this.header.framerate_num;
+    const fDen = this.header.framerate_den;
+    const intervalMs = (1000 * fDen) / fNum;
     const now = performance.now();
     const elapsed = now - this.lastFrameTime;
 

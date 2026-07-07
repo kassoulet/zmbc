@@ -5,9 +5,21 @@
 export interface HeaderInfo {
   width: number;
   height: number;
-  framerate: number;
+  /** Exact rational framerate: `framerate_num / framerate_den` (e.g. `30000/1001` for NTSC). */
+  framerate_num: number;
+  framerate_den: number;
+  /** Pixel format byte (see SPEC §3.1: 0x08 pal8, 0x0F rgb555, 0x10 rgb565, 0x20 xrgb8888). */
+  pixel_format: number;
+  /** Compression byte (0 = zlib, 1 = zstd). */
   compression: number;
+  /** Audio codec byte (0 = none, 1 = FLAC). */
   audio_codec: number;
+  audio_channels: number;
+  audio_sample_rate: number;
+  audio_bits_per_sample: number;
+  /** Header flags byte (bit 0 = footer-index present). */
+  flags: number;
+  /** Frame count if pre-declared by the header (0 = streaming). */
   frame_count: number;
 }
 

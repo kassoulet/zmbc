@@ -1,8 +1,10 @@
 //! WebAssembly bindings for the zmbv.tv decoder pipeline.
 //!
 //! This crate exposes a minimal JS API for loading .zmbz files, parsing their
-//! header, and decoding individual frames to RGBA pixel data that can be
-//! blitted directly into a WebGL canvas or ImageData buffer.
+//! self-describing 32-byte header (FH.1.1), and decoding individual frames to
+//! RGBA pixel data that can be blitted directly into a WebGL canvas or
+//! ImageData buffer. Per-frame integrity is enforced by [`ZmbzReader`]:
+//! [`decode_frame`] surfaces CRC-32C mismatches as a hard JS error.
 
 use std::io::Cursor;
 
@@ -12,21 +14,35 @@ use zmbv_core::{ZmbvDecoder, ZmbzReader};
 
 // ── public API ──────────────────────────────────────────────────────────────
 
-/// Parsed header metadata returned by [`init`].
+/// Parsed self-describing header metadata returned by [`init`].
+///
+/// Mirrors the 32-byte ZMBZ header laid out in SPEC §3.1. `framerate_num`
+/// and `framerate_den` together form an exact rational frame interval
+/// (`1000 * framerate_den / framerate_num` gives frame duration in ms).
+/// `flags` is a bitfield — bit 0 is the footer-index-present flag (reserved
+/// for FH.4); all other bits are currently zero.
 #[wasm_bindgen]
 pub struct HeaderInfo {
     pub width: u16,
     pub height: u16,
-    pub framerate: u16,
+    pub pixel_format: u8,
     pub compression: u8,
     pub audio_codec: u8,
+    pub audio_channels: u8,
+    pub audio_sample_rate: u32,
+    pub framerate_num: u32,
+    pub framerate_den: u32,
+    pub flags: u8,
+    pub audio_bits_per_sample: u8,
     pub frame_count: u32,
 }
 
 /// Initialise the decoder from a `.zmbz` byte buffer.
 ///
 /// Returns [`HeaderInfo`] so the caller can set up canvas dimensions,
-/// playback timing, and call [`decode_frame`] per frame.
+/// playback timing, and call [`decode_frame`] per frame. The walk also
+/// counts frames; that count is exposed as `HeaderInfo.frame_count` when
+/// the header doesn't pre-declare one.
 #[wasm_bindgen]
 pub fn init(buffer: &[u8]) -> Result<HeaderInfo, JsValue> {
     let mut reader = ZmbzReader::new(Cursor::new(buffer)).map_err(|e| e.to_string())?;
@@ -43,9 +59,15 @@ pub fn init(buffer: &[u8]) -> Result<HeaderInfo, JsValue> {
     Ok(HeaderInfo {
         width: header.width,
         height: header.height,
-        framerate: header.framerate,
+        pixel_format: u8::from(header.pixel_format),
         compression: u8::from(header.compression),
         audio_codec: u8::from(header.audio_codec),
+        audio_channels: header.audio_channels,
+        audio_sample_rate: header.audio_sample_rate,
+        framerate_num: header.framerate.num,
+        framerate_den: header.framerate.den,
+        flags: header.flags.as_byte(),
+        audio_bits_per_sample: header.audio_bits_per_sample,
         frame_count,
     })
 }
@@ -54,6 +76,8 @@ pub fn init(buffer: &[u8]) -> Result<HeaderInfo, JsValue> {
 ///
 /// Returns the decoded RGBA pixel data as a `Uint8Array` (width × height × 4
 /// bytes, row-major). Frame dimensions are obtained from [`init`] beforehand.
+/// Per-frame CRC-32C is verified before decoding — a mismatch surfaces as
+/// a JS error string.
 #[wasm_bindgen]
 pub fn decode_frame(
     buffer: &[u8],
@@ -65,7 +89,7 @@ pub fn decode_frame(
 
     let mut decoder = ZmbvDecoder::new(header.width, header.height, bpp);
 
-    // Seek to the requested frame
+    // Seek to the requested frame, verifying CRC on the frames we skip over.
     for _ in 0..frame_index {
         reader.next_frame().map_err(|e| e.to_string())?;
     }
@@ -73,7 +97,7 @@ pub fn decode_frame(
     let block = reader
         .next_frame()
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "frame index out of range")?;
+        .ok_or_else(|| "frame index out of range".to_string())?;
 
     let decoded = decoder
         .decode(&block.video_payload, header.compression)
@@ -92,12 +116,15 @@ mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    /// Build a minimal .zmbz in memory for testing.
+    /// Build a minimal valid .zmbz in memory for testing.
     fn build_test_zmbz() -> Vec<u8> {
         use flate2::write::ZlibEncoder;
         use flate2::Compression;
         use std::io::Write;
-        use zmbv_core::{AudioCodec, CompressionType, FrameBlock, ZmbzHeader};
+        use zmbv_core::{
+            AudioCodec, CompressionType, FrameBlock, FrameFlags, Framerate, HeaderFlags,
+            PixelFormat, ZmbzHeader,
+        };
 
         let w: u16 = 4;
         let h: u16 = 1;
@@ -118,14 +145,21 @@ mod tests {
         let header = ZmbzHeader {
             width: w,
             height: h,
-            framerate: 6000,
+            pixel_format: PixelFormat::Rgb565,
             compression: CompressionType::Zlib,
             audio_codec: AudioCodec::None,
+            audio_channels: 0,
+            audio_sample_rate: 0,
+            framerate: Framerate { num: 6000, den: 100 },
+            frame_count: 2,
+            flags: HeaderFlags::EMPTY,
+            audio_bits_per_sample: 0,
         };
         header.write(&mut buf).unwrap();
 
         for payload in &frames {
             FrameBlock {
+                flags: FrameFlags::EMPTY.with_keyframe(true),
                 video_payload: payload.clone(),
                 audio_payload: Vec::new(),
             }
@@ -142,9 +176,13 @@ mod tests {
         let info = init(&data).unwrap();
         assert_eq!(info.width, 4);
         assert_eq!(info.height, 1);
-        assert_eq!(info.framerate, 6000);
+        assert_eq!(info.pixel_format, 0x10); // Rgb565
+        assert_eq!(info.framerate_num, 6000);
+        assert_eq!(info.framerate_den, 100);
         assert_eq!(info.compression, 0x00);
         assert_eq!(info.audio_codec, 0x00);
+        assert_eq!(info.audio_channels, 0);
+        assert_eq!(info.flags, 0);
         assert_eq!(info.frame_count, 2);
     }
 
