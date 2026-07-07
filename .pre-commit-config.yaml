@@ -1,0 +1,52 @@
+# Prek (Rust-native pre-commit hook manager) configuration.
+#
+# Why these hooks: the same fmt + clippy gates already run in CI
+# (.github/workflows/ci.yml). Mirroring them as a pre-commit hook
+# catches the same regressions locally before push, so a developer
+# doesn't wait for CI to find out they left a dead field behind.
+#
+# Deliberately NOT included:
+#   - `cargo test --workspace`       — too slow for a pre-commit hook (~1 min)
+#   - `cargo build --workspace --all-targets` — too slow (~3 min)
+# These run in CI; the pre-commit hook only needs the cheap gates.
+#
+# Setup (one-time per clone):
+#   1. Install prek:   `cargo install --locked prek`
+#                      (or `uv tool install prek`, `brew install prek`, etc.)
+#   2. Install hooks:  `prek install`
+#   3. Run on demand:  `prek run --all-files`
+#   4. Skip a hook:    `SKIP=cargo-clippy git commit ...`
+#
+# Prek is a drop-in replacement for the Python `pre-commit` framework:
+# https://github.com/j178/prek
+#
+# To verify the config without committing:
+#   prek validate-config
+#   prek run --all-files --hook-stage pre-commit
+
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt -- --check
+        # `--all` checks every workspace member, not just the crate
+        # containing the staged file. `pass_filenames: false` is
+        # required because cargo fmt is a workspace-level command,
+        # not a per-file one.
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+        # Only run if at least one Rust file is staged — avoids
+        # burning seconds on a docs-only commit.
+        require_serial: false
+
+      - id: cargo-clippy
+        name: cargo clippy --workspace --all-targets -- -D warnings
+        # Same flags as the CI clippy step. Catches dead fields,
+        # unused imports, and `too_many_arguments` on public codec
+        # primitives before the code leaves the developer's machine.
+        entry: cargo clippy --workspace --all-targets -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
