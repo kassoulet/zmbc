@@ -163,3 +163,51 @@ pub fn largest_delta_frames(records: &[FrameRecord], n: usize) -> Vec<usize> {
     delta.sort_by(|a, b| b.compressed_size.cmp(&a.compressed_size));
     delta.into_iter().take(n).map(|r| r.index).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zmbv::BlockInfo;
+
+    fn rec(index: usize, size: u32, is_keyframe: bool) -> FrameRecord {
+        FrameRecord { index, compressed_size: size, is_keyframe }
+    }
+
+    #[test]
+    fn largest_delta_frames_ignores_keyframes_and_sorts_descending() {
+        let records = vec![
+            rec(0, 5000, true),  // keyframe, excluded regardless of size
+            rec(1, 100, false),
+            rec(2, 900, false),
+            rec(3, 300, false),
+        ];
+        assert_eq!(largest_delta_frames(&records, 2), vec![2, 3]);
+    }
+
+    #[test]
+    fn largest_delta_frames_caps_at_available_count() {
+        let records = vec![rec(0, 10, true), rec(1, 50, false)];
+        assert_eq!(largest_delta_frames(&records, 5), vec![1]);
+    }
+
+    fn block(dx: i8, dy: i8, has_diff: bool) -> BlockInfo {
+        BlockInfo { x: 0, y: 0, w: 8, h: 8, dx, dy, has_diff }
+    }
+
+    #[test]
+    fn motion_stats_categorizes_and_averages_magnitude() {
+        let mut m = MotionStats::default();
+        m.accumulate(&[
+            block(0, 0, false),  // static
+            block(3, 0, false),  // moved, magnitude 3
+            block(0, 4, true),   // diff (magnitude ignored for pct but counted in avg)
+        ]);
+        assert_eq!(m.total_blocks, 3);
+        assert_eq!(m.static_blocks, 1);
+        assert_eq!(m.moved_blocks, 1);
+        assert_eq!(m.diff_blocks, 1);
+        assert!((m.pct_static() - 33.333).abs() < 0.01);
+        // avg magnitude averages over moved+diff blocks with nonzero vectors: (3 + 4) / 2
+        assert!((m.avg_magnitude() - 3.5).abs() < 0.01);
+    }
+}

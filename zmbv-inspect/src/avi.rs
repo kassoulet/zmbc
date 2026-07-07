@@ -301,3 +301,104 @@ fn parse_strl<R: Read + Seek>(inner: &mut R, list_len: u64) -> Result<Option<Avi
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn list(list_type: &[u8; 4], content: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(list_type);
+        payload.extend_from_slice(content);
+        chunk(b"LIST", &payload)
+    }
+
+    /// Builds a minimal but structurally valid AVI: RIFF/AVI -> LIST hdrl
+    /// (avih + LIST strl (strh vids + strf BITMAPINFOHEADER)) -> LIST movi
+    /// with the supplied (fourcc, payload) chunks.
+    fn build_avi(width: i32, height: i32, dw_rate: u32, dw_scale: u32, video_chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&25_000u32.to_le_bytes()); // dwMicroSecPerFrame (fallback, unused here)
+
+        let mut strh = vec![0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"ZMBV");
+        strh[20..24].copy_from_slice(&dw_scale.to_le_bytes());
+        strh[24..28].copy_from_slice(&dw_rate.to_le_bytes());
+
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        strf[4..8].copy_from_slice(&width.to_le_bytes());
+        strf[8..12].copy_from_slice(&height.to_le_bytes());
+        strf[14..16].copy_from_slice(&8u16.to_le_bytes()); // biBitCount
+        strf[16..20].copy_from_slice(b"ZMBV"); // biCompression
+
+        let strl = list(b"strl", &[chunk(b"strh", &strh), chunk(b"strf", &strf)].concat());
+        let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), strl].concat());
+
+        let mut movi_content = Vec::new();
+        for (fourcc, payload) in video_chunks {
+            movi_content.extend_from_slice(&chunk(fourcc, payload));
+        }
+        let movi = list(b"movi", &movi_content);
+
+        let mut form = Vec::new();
+        form.extend_from_slice(b"AVI ");
+        form.extend_from_slice(&hdrl);
+        form.extend_from_slice(&movi);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(form.len() as u32).to_le_bytes());
+        out.extend_from_slice(&form);
+        out
+    }
+
+    #[test]
+    fn parses_header_and_streams_video_chunks_in_order() {
+        let chunks: Vec<(&[u8; 4], &[u8])> = vec![
+            (b"00dc", b"frame0"),
+            (b"01wb", b"audio-slice"),
+            (b"00dc", b"frame1"),
+            (b"01wb", b"audio-slice"),
+        ];
+        let avi = build_avi(384, 272, 5012, 100, &chunks);
+
+        let (mut reader, info) = AviReader::open(Cursor::new(avi)).unwrap();
+        assert_eq!(info.width, 384);
+        assert_eq!(info.height, 272);
+        assert!((info.fps - 50.12).abs() < 1e-6);
+        assert_eq!(&info.codec_fourcc, b"ZMBV");
+
+        assert_eq!(reader.next_video_chunk().unwrap(), Some(b"frame0".to_vec()));
+        assert_eq!(reader.next_video_chunk().unwrap(), Some(b"frame1".to_vec()));
+        assert_eq!(reader.next_video_chunk().unwrap(), None);
+    }
+
+    #[test]
+    fn negative_biheight_is_treated_as_top_down_and_made_positive() {
+        let avi = build_avi(320, -200, 6000, 100, &[]);
+        let (_reader, info) = AviReader::open(Cursor::new(avi)).unwrap();
+        assert_eq!(info.height, 200);
+    }
+
+    #[test]
+    fn rejects_non_avi_input() {
+        match AviReader::open(Cursor::new(b"not an avi file at all".to_vec())) {
+            Err(e) => assert!(e.contains("RIFF")),
+            Ok(_) => panic!("expected an error"),
+        }
+    }
+}

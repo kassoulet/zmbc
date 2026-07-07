@@ -49,6 +49,7 @@ pub struct BlockInfo {
     pub has_diff: bool,
 }
 
+#[derive(Debug)]
 pub struct DecodedFrame {
     pub is_keyframe: bool,
     /// RGBA8888, row-major.
@@ -400,4 +401,257 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
         return rgba;
     }
     zmbv_core::raw_to_rgba(raw, bpp, palette)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compress, Compression, FlushCompress};
+
+    /// Mirrors the real ZMBV encoder: one continuous zlib stream, flushed
+    /// at each frame boundary with Sync flush, reset only on keyframes.
+    struct TestEncoder {
+        compressor: Compress,
+    }
+
+    impl TestEncoder {
+        fn new() -> Self {
+            Self {
+                compressor: Compress::new(Compression::default(), true),
+            }
+        }
+
+        fn reset(&mut self) {
+            self.compressor.reset();
+        }
+
+        fn compress_sync(&mut self, input: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut scratch = vec![0u8; 1 << 16];
+            let mut consumed = 0usize;
+            loop {
+                let in_before = self.compressor.total_in();
+                let out_before = self.compressor.total_out();
+                self.compressor
+                    .compress(&input[consumed..], &mut scratch, FlushCompress::Sync)
+                    .unwrap();
+                let in_used = (self.compressor.total_in() - in_before) as usize;
+                let out_used = (self.compressor.total_out() - out_before) as usize;
+                out.extend_from_slice(&scratch[..out_used]);
+                consumed += in_used;
+                if consumed >= input.len() {
+                    break;
+                }
+                if in_used == 0 && out_used == 0 {
+                    break;
+                }
+            }
+            out
+        }
+    }
+
+    fn keyframe_chunk(
+        enc: &mut TestEncoder,
+        bw: u8,
+        bh: u8,
+        palette: Option<&[u8; 768]>,
+        pixels: &[u8],
+    ) -> Vec<u8> {
+        enc.reset();
+        let mut logical = Vec::new();
+        if let Some(p) = palette {
+            logical.extend_from_slice(p);
+        }
+        logical.extend_from_slice(pixels);
+        let compressed = enc.compress_sync(&logical);
+
+        let mut chunk = vec![0x01u8, 0, 1, 1, 4, bw, bh]; // keyframe, v0.1, comp=zlib, fmt=8bpp
+        chunk.extend_from_slice(&compressed);
+        chunk
+    }
+
+    fn delta_chunk(
+        enc: &mut TestEncoder,
+        has_deltapal: bool,
+        palette: Option<&[u8; 768]>,
+        mvec: &[u8],
+        diffs: &[u8],
+    ) -> Vec<u8> {
+        let mut logical = Vec::new();
+        if let Some(p) = palette {
+            logical.extend_from_slice(p);
+        }
+        logical.extend_from_slice(mvec);
+        logical.extend_from_slice(diffs);
+        let compressed = enc.compress_sync(&logical);
+
+        let flags: u8 = if has_deltapal { 0x02 } else { 0x00 };
+        let mut chunk = vec![flags];
+        chunk.extend_from_slice(&compressed);
+        chunk
+    }
+
+    fn vec_pair(dx: i8, dy: i8, has_diff: bool) -> [u8; 2] {
+        let v0 = ((dx as i32) << 1) as u8 | (has_diff as u8);
+        let v1 = ((dy as i32) << 1) as u8;
+        [v0, v1]
+    }
+
+    #[test]
+    fn decode_keyframe_8bpp() {
+        let mut enc = TestEncoder::new();
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[255, 0, 0]); // index 0 -> red
+        palette[3..6].copy_from_slice(&[0, 255, 0]); // index 1 -> green
+        let pixels = vec![0u8, 1, 1, 0]; // 4x1 image (matches bw below being irrelevant for keyframes)
+        let chunk = keyframe_chunk(&mut enc, 8, 8, Some(&palette), &pixels);
+
+        let mut dec = Decoder::new(4, 1);
+        let frame = dec.decode(&chunk).unwrap();
+        assert!(frame.is_keyframe);
+        assert!(frame.blocks.is_empty());
+        assert_eq!(&frame.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&frame.rgba[4..8], &[0, 255, 0, 255]);
+        assert_eq!(&frame.rgba[8..12], &[0, 255, 0, 255]);
+        assert_eq!(&frame.rgba[12..16], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn peek_is_keyframe_reads_raw_flags_byte() {
+        assert!(Decoder::peek_is_keyframe(&[0x01, 0xFF]).unwrap());
+        assert!(Decoder::peek_is_keyframe(&[0x03, 0xFF]).unwrap());
+        assert!(!Decoder::peek_is_keyframe(&[0x00, 0xFF]).unwrap());
+        assert!(!Decoder::peek_is_keyframe(&[0x02, 0xFF]).unwrap());
+        assert!(matches!(
+            Decoder::peek_is_keyframe(&[]),
+            Err(Error::EmptyFrame)
+        ));
+    }
+
+    #[test]
+    fn delta_with_zero_vectors_is_a_no_op() {
+        // 8x8 image, one 8x8 block -> bx=by=1, vec table = 2 bytes padded to 4.
+        let mut enc = TestEncoder::new();
+        let mut palette = [0u8; 768];
+        palette[3..6].copy_from_slice(&[10, 20, 30]); // index 1
+        let pixels = vec![1u8; 64];
+        let key = keyframe_chunk(&mut enc, 8, 8, Some(&palette), &pixels);
+
+        let mvec = vec_pair(0, 0, false);
+        let mut padded_mvec = mvec.to_vec();
+        padded_mvec.extend_from_slice(&[0, 0]); // pad to 4 bytes
+        let delta = delta_chunk(&mut enc, false, None, &padded_mvec, &[]);
+
+        let mut dec = Decoder::new(8, 8);
+        let key_frame = dec.decode(&key).unwrap();
+        let delta_frame = dec.decode(&delta).unwrap();
+
+        assert!(!delta_frame.is_keyframe);
+        assert_eq!(delta_frame.blocks.len(), 1);
+        let b = delta_frame.blocks[0];
+        assert_eq!((b.dx, b.dy, b.has_diff), (0, 0, false));
+        assert_eq!(delta_frame.rgba, key_frame.rgba);
+    }
+
+    #[test]
+    fn delta_with_diff_xors_pixel_data() {
+        let mut enc = TestEncoder::new();
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[1, 2, 3]); // index 0
+        palette[3..6].copy_from_slice(&[4, 5, 6]); // index 1 (0 ^ 1)
+        let pixels = vec![0u8; 64];
+        let key = keyframe_chunk(&mut enc, 8, 8, Some(&palette), &pixels);
+
+        let mvec = vec_pair(0, 0, true);
+        let mut padded_mvec = mvec.to_vec();
+        padded_mvec.extend_from_slice(&[0, 0]);
+        let mut diff = vec![0u8; 64];
+        diff[0] = 1; // flip the top-left pixel's index from 0 -> 1
+        let delta = delta_chunk(&mut enc, false, None, &padded_mvec, &diff);
+
+        let mut dec = Decoder::new(8, 8);
+        dec.decode(&key).unwrap();
+        let frame = dec.decode(&delta).unwrap();
+
+        assert!(frame.blocks[0].has_diff);
+        assert_eq!(&frame.rgba[0..4], &[4, 5, 6, 255]);
+        assert_eq!(&frame.rgba[4..8], &[1, 2, 3, 255]); // untouched pixel
+    }
+
+    #[test]
+    fn delta_with_motion_copies_from_previous_frame() {
+        // 16x8 image, two 8x8 blocks side by side. Block 1 (x=8) motion-
+        // copies from block 0's region (dx=-8) with no diff.
+        let mut enc = TestEncoder::new();
+        let mut palette = [0u8; 768];
+        palette[3..6].copy_from_slice(&[9, 9, 9]); // index 1
+        let mut pixels = vec![0u8; 128];
+        for p in pixels[0..64].iter_mut() {
+            *p = 1; // left block is all index 1
+        }
+        let key = keyframe_chunk(&mut enc, 8, 8, Some(&palette), &pixels);
+
+        let mut mvec = Vec::new();
+        mvec.extend_from_slice(&vec_pair(0, 0, false)); // block 0: static
+        mvec.extend_from_slice(&vec_pair(-8, 0, false)); // block 1: copy from block 0
+        let delta = delta_chunk(&mut enc, false, None, &mvec, &[]);
+
+        let mut dec = Decoder::new(16, 8);
+        dec.decode(&key).unwrap();
+        let frame = dec.decode(&delta).unwrap();
+
+        assert_eq!(frame.blocks[1].dx, -8);
+        // Right block should now match the left block's original content.
+        assert_eq!(&frame.rgba[8 * 4..8 * 4 + 4], &[9, 9, 9, 255]);
+    }
+
+    #[test]
+    fn out_of_bounds_motion_vector_zero_fills() {
+        let mut enc = TestEncoder::new();
+        let mut palette = [0u8; 768];
+        palette[3..6].copy_from_slice(&[7, 7, 7]);
+        let pixels = vec![1u8; 64];
+        let key = keyframe_chunk(&mut enc, 8, 8, Some(&palette), &pixels);
+
+        let mut padded_mvec = vec_pair(20, 0, false).to_vec(); // way out of bounds
+        padded_mvec.extend_from_slice(&[0, 0]);
+        let delta = delta_chunk(&mut enc, false, None, &padded_mvec, &[]);
+
+        let mut dec = Decoder::new(8, 8);
+        dec.decode(&key).unwrap();
+        let frame = dec.decode(&delta).unwrap();
+
+        // Index 0 has no explicit palette entry set -> renders as black.
+        assert_eq!(&frame.rgba[0..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn delta_before_any_keyframe_errors() {
+        let mut dec = Decoder::new(8, 8);
+        let err = dec.decode(&[0x00, 0xAA, 0xBB]).unwrap_err();
+        assert!(matches!(err, Error::NoKeyframeYet));
+    }
+
+    #[test]
+    fn block_grid_handles_non_multiple_dimensions() {
+        // 10x10 image with 8x8 blocks -> bx=by=2 (edge blocks clipped to 2px).
+        let mut enc = TestEncoder::new();
+        let palette = [0u8; 768];
+        let pixels = vec![0u8; 100];
+        let key = keyframe_chunk(&mut enc, 8, 8, Some(&palette), &pixels);
+
+        let mut mvec = Vec::new();
+        for _ in 0..4 {
+            mvec.extend_from_slice(&vec_pair(0, 0, false));
+        }
+        let delta = delta_chunk(&mut enc, false, None, &mvec, &[]);
+
+        let mut dec = Decoder::new(10, 10);
+        dec.decode(&key).unwrap();
+        let frame = dec.decode(&delta).unwrap();
+
+        assert_eq!(frame.blocks.len(), 4);
+        let sizes: Vec<(u16, u16)> = frame.blocks.iter().map(|b| (b.w, b.h)).collect();
+        assert_eq!(sizes, vec![(8, 8), (2, 8), (8, 2), (2, 2)]);
+    }
 }
