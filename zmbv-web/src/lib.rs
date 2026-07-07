@@ -49,11 +49,8 @@ pub fn init(buffer: &[u8]) -> Result<HeaderInfo, JsValue> {
     let header = reader.header().clone();
 
     let mut frame_count: u32 = 0;
-    loop {
-        match reader.next_frame().map_err(|e| e.to_string())? {
-            Some(_) => frame_count += 1,
-            None => break,
-        }
+    while reader.next_frame().map_err(|e| e.to_string())?.is_some() {
+        frame_count += 1;
     }
 
     Ok(HeaderInfo {
@@ -79,11 +76,7 @@ pub fn init(buffer: &[u8]) -> Result<HeaderInfo, JsValue> {
 /// Per-frame CRC-32C is verified before decoding — a mismatch surfaces as
 /// a JS error string.
 #[wasm_bindgen]
-pub fn decode_frame(
-    buffer: &[u8],
-    frame_index: u32,
-    bpp: u8,
-) -> Result<Uint8Array, JsValue> {
+pub fn decode_frame(buffer: &[u8], frame_index: u32, bpp: u8) -> Result<Uint8Array, JsValue> {
     let mut reader = ZmbzReader::new(Cursor::new(buffer)).map_err(|e| e.to_string())?;
     let header = reader.header().clone();
 
@@ -133,7 +126,7 @@ mod tests {
         for f in 0..2u8 {
             let mut raw = vec![0x01u8];
             for i in 0..(w as usize * h as usize) {
-                let px: u16 = ((f as u16 * 100 + i as u16 * 17) & 0xFFFF);
+                let px: u16 = f as u16 * 100 + i as u16 * 17;
                 raw.extend_from_slice(&px.to_le_bytes());
             }
             let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -150,7 +143,10 @@ mod tests {
             audio_codec: AudioCodec::None,
             audio_channels: 0,
             audio_sample_rate: 0,
-            framerate: Framerate { num: 6000, den: 100 },
+            framerate: Framerate {
+                num: 6000,
+                den: 100,
+            },
             frame_count: 2,
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,

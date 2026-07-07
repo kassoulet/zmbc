@@ -12,11 +12,19 @@ pub struct Snapshot {
     pub diff_blocks: u64,
 }
 
-pub fn render_html(input_name: &str, summary: &Summary, records: &[FrameRecord], snapshots: &[Snapshot]) -> String {
+pub fn render_html(
+    input_name: &str,
+    summary: &Summary,
+    records: &[FrameRecord],
+    snapshots: &[Snapshot],
+) -> String {
     let mut html = String::new();
 
     html.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n");
-    html.push_str(&format!("<title>ZMBV Inspection Report — {}</title>\n", escape(input_name)));
+    html.push_str(&format!(
+        "<title>ZMBV Inspection Report — {}</title>\n",
+        escape(input_name)
+    ));
     html.push_str(STYLE);
     html.push_str("</head><body>\n");
 
@@ -37,27 +45,46 @@ fn render_summary_table(s: &Summary) -> String {
     let mut out = String::new();
     out.push_str("<h2>Summary</h2>\n<table class=\"summary\">\n");
 
-    let row = |label: &str, value: String| format!("<tr><th>{}</th><td>{}</td></tr>\n", escape(label), value);
+    let row = |label: &str, value: String| {
+        format!("<tr><th>{}</th><td>{}</td></tr>\n", escape(label), value)
+    };
 
-    out.push_str(&row("Resolution", format!("{}x{} @ {}bpp", s.width, s.height, s.bpp)));
-    out.push_str(&row("Block size", format!("{}x{}", s.block_size.0, s.block_size.1)));
+    out.push_str(&row(
+        "Resolution",
+        format!("{}x{} @ {}bpp", s.width, s.height, s.bpp),
+    ));
+    out.push_str(&row(
+        "Block size",
+        format!("{}x{}", s.block_size.0, s.block_size.1),
+    ));
     out.push_str(&row("Frame rate", format!("{:.2} fps", s.fps)));
     out.push_str(&row("Duration", format!("{:.2} s", s.duration_secs)));
     out.push_str(&row("Frame count", format!("{}", s.frame_count)));
     out.push_str(&row(
         "Total compressed size",
-        format!("{} ({:.2} MiB)", s.total_compressed, s.total_compressed as f64 / (1024.0 * 1024.0)),
+        format!(
+            "{} ({:.2} MiB)",
+            s.total_compressed,
+            s.total_compressed as f64 / (1024.0 * 1024.0)
+        ),
     ));
     out.push_str(&row(
         "Frame size (avg / min / max)",
-        format!("{:.0} / {} / {} bytes", s.avg_frame_size, s.min_frame_size, s.max_frame_size),
+        format!(
+            "{:.0} / {} / {} bytes",
+            s.avg_frame_size, s.min_frame_size, s.max_frame_size
+        ),
     ));
     out.push_str(&row(
         "Keyframes",
         format!(
             "{} frames, {:.0} bytes avg, {} bytes total",
             s.keyframe_count,
-            if s.keyframe_count > 0 { s.keyframe_total as f64 / s.keyframe_count as f64 } else { 0.0 },
+            if s.keyframe_count > 0 {
+                s.keyframe_total as f64 / s.keyframe_count as f64
+            } else {
+                0.0
+            },
             s.keyframe_total
         ),
     ));
@@ -66,11 +93,18 @@ fn render_summary_table(s: &Summary) -> String {
         format!(
             "{} frames, {:.0} bytes avg, {} bytes total",
             s.delta_count,
-            if s.delta_count > 0 { s.delta_total as f64 / s.delta_count as f64 } else { 0.0 },
+            if s.delta_count > 0 {
+                s.delta_total as f64 / s.delta_count as f64
+            } else {
+                0.0
+            },
             s.delta_total
         ),
     ));
-    out.push_str(&row("Compression ratio", format!("{:.2}x (raw / compressed)", s.compression_ratio)));
+    out.push_str(&row(
+        "Compression ratio",
+        format!("{:.2}x (raw / compressed)", s.compression_ratio),
+    ));
     out.push_str(&row(
         "Motion blocks",
         format!(
@@ -104,15 +138,31 @@ fn render_size_chart(records: &[FrameRecord]) -> String {
     let plot_h = height - pad_t - pad_b;
 
     let n = records.len();
-    let max_size = records.iter().map(|r| r.compressed_size).max().unwrap_or(1).max(1) as f64;
+    let max_size = records
+        .iter()
+        .map(|r| r.compressed_size)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f64;
 
-    let x_of = |i: usize| pad_l + if n > 1 { i as f64 / (n - 1) as f64 * plot_w } else { 0.0 };
+    let x_of = |i: usize| {
+        pad_l
+            + if n > 1 {
+                i as f64 / (n - 1) as f64 * plot_w
+            } else {
+                0.0
+            }
+    };
     let y_of = |size: u32| pad_t + (1.0 - size as f64 / max_size) * plot_h;
 
     // Frame-size polyline.
     let mut points = String::new();
     for r in records {
-        points.push_str(&format!("{:.2},{:.2} ", x_of(r.index), y_of(r.compressed_size)));
+        points.push_str(&format!(
+            "{:.2},{:.2} ",
+            x_of(r.index),
+            y_of(r.compressed_size)
+        ));
     }
 
     // Rolling-average bitrate trend.
@@ -123,7 +173,11 @@ fn render_size_chart(records: &[FrameRecord]) -> String {
         let hi = (i + window / 2).min(n - 1);
         let slice = &records[lo..=hi];
         let avg = slice.iter().map(|r| r.compressed_size as f64).sum::<f64>() / slice.len() as f64;
-        avg_points.push_str(&format!("{:.2},{:.2} ", x_of(i), pad_t + (1.0 - avg / max_size) * plot_h));
+        avg_points.push_str(&format!(
+            "{:.2},{:.2} ",
+            x_of(i),
+            pad_t + (1.0 - avg / max_size) * plot_h
+        ));
     }
 
     // Keyframe markers.

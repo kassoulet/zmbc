@@ -102,8 +102,14 @@ fn run(cli: &Cli) -> Result<(), String> {
             motion.accumulate(&frame.blocks);
         }
         if snapshot_set.contains(&i) {
-            let png = render::render_snapshot(&frame.rgba, info.width, info.height, &frame.blocks, SNAPSHOT_SCALE)
-                .map_err(|e| format!("render snapshot {i}: {e}"))?;
+            let png = render::render_snapshot(
+                &frame.rgba,
+                info.width,
+                info.height,
+                &frame.blocks,
+                SNAPSHOT_SCALE,
+            )
+            .map_err(|e| format!("render snapshot {i}: {e}"))?;
 
             let (mut static_blocks, mut moved_blocks, mut diff_blocks) = (0u64, 0u64, 0u64);
             for b in &frame.blocks {

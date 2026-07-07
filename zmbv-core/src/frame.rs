@@ -39,20 +39,33 @@ impl FrameFlags {
     /// Convenience constructor for a keyframe-flagged block.
     pub const KEYFRAME: Self = Self(Self::FRAME_FLAG_KEYFRAME);
 
-    pub fn from_byte(b: u8) -> Self { Self(b) }
-    pub const fn as_byte(self) -> u8 { self.0 }
+    pub fn from_byte(b: u8) -> Self {
+        Self(b)
+    }
+    pub const fn as_byte(self) -> u8 {
+        self.0
+    }
 
     /// True iff the keyframe bit is set.
-    pub fn is_keyframe(&self) -> bool { (self.0 & Self::FRAME_FLAG_KEYFRAME) != 0 }
+    pub fn is_keyframe(&self) -> bool {
+        (self.0 & Self::FRAME_FLAG_KEYFRAME) != 0
+    }
 
     /// Returns `self` with the keyframe bit flipped to the requested state.
     pub fn with_keyframe(&self, on: bool) -> Self {
-        if on { Self(self.0 | Self::FRAME_FLAG_KEYFRAME) }
-        else { Self(self.0 & !Self::FRAME_FLAG_KEYFRAME) }
+        if on {
+            Self(self.0 | Self::FRAME_FLAG_KEYFRAME)
+        } else {
+            Self(self.0 & !Self::FRAME_FLAG_KEYFRAME)
+        }
     }
 }
 
-impl From<FrameFlags> for u8 { fn from(f: FrameFlags) -> Self { f.as_byte() } }
+impl From<FrameFlags> for u8 {
+    fn from(f: FrameFlags) -> Self {
+        f.as_byte()
+    }
+}
 
 // ── FrameBlock ────────────────────────────────────────────────────────────
 
@@ -95,9 +108,13 @@ impl FrameBlock {
 
         // 3. Payloads.
         let mut video_payload = vec![0u8; video_size];
-        if video_size > 0 { reader.read_exact(&mut video_payload)?; }
+        if video_size > 0 {
+            reader.read_exact(&mut video_payload)?;
+        }
         let mut audio_payload = vec![0u8; audio_size];
-        if audio_size > 0 { reader.read_exact(&mut audio_payload)?; }
+        if audio_size > 0 {
+            reader.read_exact(&mut audio_payload)?;
+        }
 
         // 4. CRC-32C over the two payloads. Per SPEC §3.1 the lead-in
         //    bytes are NOT included in the domain.
@@ -106,11 +123,17 @@ impl FrameBlock {
         crc = crc32c_append(crc, &audio_payload);
         if crc != crc_expected {
             return Err(ZmbzError::FrameChecksumMismatch {
-                frame_index, expected: crc_expected, got: crc,
+                frame_index,
+                expected: crc_expected,
+                got: crc,
             });
         }
 
-        Ok(Some(Self { flags: FrameFlags(flags_byte), video_payload, audio_payload }))
+        Ok(Some(Self {
+            flags: FrameFlags(flags_byte),
+            video_payload,
+            audio_payload,
+        }))
     }
 
     /// Write one frame block to `writer` in canonical wire format
@@ -231,12 +254,14 @@ mod tests {
             video_payload: vec![0x01, 0x02, 0x03, 0x04],
             audio_payload: vec![0xAB, 0xCD],
         }
-        .write(&mut buf).unwrap();
+        .write(&mut buf)
+        .unwrap();
         // Flip a byte in the video payload.
-        buf[FrameBlock { flags: FrameFlags::EMPTY, video_payload: vec![], audio_payload: vec![] }.on_wire_len() ..][0] ^= 0xFF;
-        // Wait — actually, last 2 bytes are the audio payload, and the
-        // CRC is at the END of the lead-in but written BEFORE the payloads.
-        // Lead-in offset for video payload = 13 bytes.
+        // The previous version of this test flipped the byte twice
+        // (once at `on_wire_len()` of an EMPTY block — which is 13,
+        // the lead-in size — and once again at `video_offset = 13`),
+        // so the second XOR undid the first and the CRC matched.
+        // Flip exactly once, at the start of the video payload.
         let video_offset = 13;
         buf[video_offset] ^= 0xFF;
         assert!(matches!(
@@ -250,27 +275,30 @@ mod tests {
         let frames = vec![
             FrameBlock {
                 flags: FrameFlags::KEYFRAME,
-                video_payload: vec![1, 2, 3], audio_payload: vec![10],
+                video_payload: vec![1, 2, 3],
+                audio_payload: vec![10],
             },
             FrameBlock {
                 flags: FrameFlags::EMPTY,
-                video_payload: vec![4, 5, 6, 7], audio_payload: vec![],
+                video_payload: vec![4, 5, 6, 7],
+                audio_payload: vec![],
             },
             FrameBlock {
                 flags: FrameFlags::KEYFRAME,
-                video_payload: vec![], audio_payload: vec![20],
+                video_payload: vec![],
+                audio_payload: vec![20],
             },
         ];
         let mut buf = Vec::new();
-        for f in &frames { f.write(&mut buf).unwrap(); }
+        for f in &frames {
+            f.write(&mut buf).unwrap();
+        }
         let mut cursor = Cursor::new(&buf);
         let mut parsed = Vec::new();
         let mut idx = 0u64;
-        loop {
-            match FrameBlock::read(&mut cursor, idx).unwrap() {
-                Some(b) => { parsed.push(b); idx += 1; }
-                None => break,
-            }
+        while let Some(b) = FrameBlock::read(&mut cursor, idx).unwrap() {
+            parsed.push(b);
+            idx += 1;
         }
         assert_eq!(frames, parsed);
     }
@@ -281,7 +309,8 @@ mod tests {
         // change too — otherwise write() and on_wire_len() disagree.
         let f = FrameBlock {
             flags: FrameFlags::KEYFRAME,
-            video_payload: vec![0u8; 1000], audio_payload: vec![0u8; 100],
+            video_payload: vec![0u8; 1000],
+            audio_payload: vec![0u8; 100],
         };
         let mut buf = Vec::new();
         f.write(&mut buf).unwrap();

@@ -2,7 +2,8 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use crate::error::ZmbzError;
 use crate::footer::{INDEX_ENTRY_SIZE, TRAILER_SIZE};
-use crate::frame::{FrameBlock, FrameFlags};
+use crate::footer::Trailer;
+use crate::frame::FrameBlock;
 use crate::header::{ZmbzHeader, HEADER_SIZE};
 
 /// A streaming reader for `.zmbz` files.
@@ -64,16 +65,20 @@ impl<R: Read + Seek> ZmbzReader<R> {
         // If the header advertises a footer, compute where the frame
         // block stream ends. The footer is `frame_count * 9` bytes of
         // Index Array + 16 bytes of Trailer, sitting at the very end
-        // of the file. We use `saturating_sub` for malformed files
-        // where the declared footer size exceeds the actual file
-        // size — in that case `stream_end` clamps to `HEADER_SIZE` so
-        // the reader reports zero frame blocks cleanly.
+        // of the file. When `header.frame_count` is 0 (unknown/streaming),
+        // fall back to reading the trailer to get `index_start` directly.
         let stream_end = if header.flags.has_footer_index() {
-            let footer_size = header.frame_count as u64
-                * INDEX_ENTRY_SIZE as u64
-                + TRAILER_SIZE as u64;
-            let end = file_size.saturating_sub(footer_size);
-            Some(end.max(HEADER_SIZE as u64))
+            if header.frame_count == 0 && file_size >= HEADER_SIZE as u64 + TRAILER_SIZE as u64 {
+                buf_reader.seek(SeekFrom::Start(file_size.saturating_sub(TRAILER_SIZE as u64)))?;
+                let trailer = Trailer::read(&mut buf_reader)?;
+                buf_reader.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
+                Some(trailer.index_start.max(HEADER_SIZE as u64))
+            } else {
+                let footer_size =
+                    header.frame_count as u64 * INDEX_ENTRY_SIZE as u64 + TRAILER_SIZE as u64;
+                let end = file_size.saturating_sub(footer_size);
+                Some(end.max(HEADER_SIZE as u64))
+            }
         } else {
             None
         };
@@ -89,7 +94,9 @@ impl<R: Read + Seek> ZmbzReader<R> {
     }
 
     /// Borrow the parsed header.
-    pub fn header(&self) -> &ZmbzHeader { &self.header }
+    pub fn header(&self) -> &ZmbzHeader {
+        &self.header
+    }
 
     /// Read the next [`FrameBlock`] from the stream.
     ///
@@ -121,24 +128,31 @@ impl<R: Read + Seek> ZmbzReader<R> {
     }
 
     /// Consume the reader and return the inner buffered source.
-    pub fn into_inner(self) -> BufReader<R> { self.source }
+    pub fn into_inner(self) -> BufReader<R> {
+        self.source
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::FrameFlags;
     use crate::header::{AudioCodec, CompressionType, Framerate, PixelFormat};
     use std::io::Cursor;
 
     fn sample_header() -> ZmbzHeader {
         ZmbzHeader {
-            width: 320, height: 200,
+            width: 320,
+            height: 200,
             pixel_format: PixelFormat::Rgb565,
             compression: CompressionType::Zlib,
             audio_codec: AudioCodec::Flac,
             audio_channels: 2,
             audio_sample_rate: 44_100,
-            framerate: Framerate { num: 6000, den: 100 },
+            framerate: Framerate {
+                num: 6000,
+                den: 100,
+            },
             frame_count: 0,
             flags: crate::header::HeaderFlags::EMPTY,
             audio_bits_per_sample: 16,
@@ -154,12 +168,16 @@ mod tests {
             flags: FrameFlags::KEYFRAME,
             video_payload: vec![1, 2],
             audio_payload: vec![3],
-        }.write(&mut buf).unwrap();
+        }
+        .write(&mut buf)
+        .unwrap();
         FrameBlock {
             flags: FrameFlags::EMPTY,
             video_payload: vec![4, 5, 6],
             audio_payload: vec![],
-        }.write(&mut buf).unwrap();
+        }
+        .write(&mut buf)
+        .unwrap();
 
         let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
         assert_eq!(reader.header().width, 320);
@@ -182,12 +200,17 @@ mod tests {
     fn empty_file_after_header_returns_no_frames() {
         let mut buf = Vec::new();
         let h = ZmbzHeader {
-            width: 640, height: 480,
+            width: 640,
+            height: 480,
             pixel_format: PixelFormat::Rgb565,
             compression: CompressionType::Zlib,
             audio_codec: AudioCodec::None,
-            audio_channels: 0, audio_sample_rate: 0,
-            framerate: Framerate { num: 3000, den: 100 },
+            audio_channels: 0,
+            audio_sample_rate: 0,
+            framerate: Framerate {
+                num: 3000,
+                den: 100,
+            },
             frame_count: 0,
             flags: crate::header::HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,
@@ -209,11 +232,20 @@ mod tests {
         };
         block.write(&mut buf).unwrap();
         // Flip a byte in the video payload.
-        let lead_in = 1 + 4 + 4 + 4;
+        // The previous test wrote the header (32 bytes) and then
+        // computed `lead_in = 1 + 4 + 4 + 4 = 13`, so `buf[13]` was
+        // inside the header's reserved/flags area, NOT in the frame
+        // block's video payload. The frame's CRC never saw the flip
+        // and decode() returned Ok instead of FrameChecksumMismatch.
+        // Account for the 32-byte header when computing the offset.
+        let lead_in = HEADER_SIZE + 1 + 4 + 4 + 4;
         buf[lead_in] ^= 0xFF;
         let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
         let err = reader.next_frame().unwrap_err();
-        assert!(matches!(err, ZmbzError::FrameChecksumMismatch { frame_index: 0, .. }));
+        assert!(matches!(
+            err,
+            ZmbzError::FrameChecksumMismatch { frame_index: 0, .. }
+        ));
     }
 
     #[test]
@@ -252,10 +284,18 @@ mod tests {
 
         // Write the footer: 2 index entries + 16-byte trailer.
         let index_start = buf.len() as u64;
-        IndexEntry { offset: block1_start, is_keyframe: true }
-            .write(&mut buf).unwrap();
-        IndexEntry { offset: block2_start, is_keyframe: false }
-            .write(&mut buf).unwrap();
+        IndexEntry {
+            offset: block1_start,
+            is_keyframe: true,
+        }
+        .write(&mut buf)
+        .unwrap();
+        IndexEntry {
+            offset: block2_start,
+            is_keyframe: false,
+        }
+        .write(&mut buf)
+        .unwrap();
         Trailer::new(index_start, 0).write(&mut buf).unwrap();
 
         let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();

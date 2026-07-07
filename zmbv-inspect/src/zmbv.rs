@@ -110,6 +110,27 @@ impl Decoder {
         (self.bw, self.bh)
     }
 
+    /// Snapshot the decoder's current per-frame context (width, height,
+    /// bytes-per-pixel) for passing into per-block helpers like
+    /// `copy_motion_block` and `xor_block`. The bytes-per-pixel is
+    /// derived from `self.bpp` (set on the first keyframe). Must only
+    /// be called after at least one keyframe has been decoded — the
+    /// `decode` loop rejects deltas before the first keyframe with
+    /// `NoKeyframeYet` before any helper sees the context, so a
+    /// `bpp_bytes == 0` context can never reach a block helper in
+    /// practice; the `debug_assert!` locks that invariant.
+    fn frame_ctx(&self) -> FrameCtx {
+        debug_assert!(
+            self.initialized,
+            "frame_ctx() called before any keyframe; helpers would no-op"
+        );
+        FrameCtx {
+            width: self.width,
+            height: self.height,
+            bpp_bytes: bytes_per_pixel(self.bpp),
+        }
+    }
+
     /// Fully decode one frame. Must be called on every frame of the video,
     /// in order — even frames whose pixel output the caller doesn't need —
     /// to keep the motion-reference and zlib inflate state correct.
@@ -224,12 +245,25 @@ impl Decoder {
         let mut blocks = Vec::with_capacity(bx as usize * by as usize);
         let mut block_idx = 0usize;
 
+        // Hoist the per-frame context out of the block loop: width,
+        // height, and bpp_bytes are constant for the whole delta frame,
+        // so recomputing `self.frame_ctx()` 3x per block (once for
+        // `copy_motion_block`, up to twice for `xor_block`) is pure
+        // waste. A `FrameCtx` is `Copy` so this is free.
+        let ctx = self.frame_ctx();
+
         let mut y = 0u16;
         while y < self.height {
             let bh2 = self.bh.min(self.height - y);
             let mut x = 0u16;
             while x < self.width {
                 let bw2 = self.bw.min(self.width - x);
+                let block = BlockRect {
+                    x,
+                    y,
+                    w: bw2,
+                    h: bh2,
+                };
 
                 let v0 = mvec[block_idx * 2] as i8;
                 let v1 = mvec[block_idx * 2 + 1] as i8;
@@ -237,50 +271,20 @@ impl Decoder {
                 let dx = v0 >> 1;
                 let dy = v1 >> 1;
 
-                copy_motion_block(
-                    &self.prev_frame,
-                    &mut new_frame,
-                    self.width,
-                    self.height,
-                    x,
-                    y,
-                    bw2,
-                    bh2,
-                    dx,
-                    dy,
-                    bpp_bytes,
-                );
+                copy_motion_block(&self.prev_frame, &mut new_frame, ctx, block, dx, dy);
 
                 if has_diff {
                     let diff_len = bw2 as usize * bh2 as usize * bpp_bytes;
                     let avail = data.len().saturating_sub(cursor);
                     if avail >= diff_len {
-                        xor_block(
-                            &mut new_frame,
-                            self.width,
-                            x,
-                            y,
-                            bw2,
-                            bh2,
-                            &data[cursor..cursor + diff_len],
-                            bpp_bytes,
-                        );
+                        xor_block(&mut new_frame, ctx, block, &data[cursor..cursor + diff_len]);
                         cursor += diff_len;
                     } else {
                         // Short read — pad with zeros so one mis-sized frame
                         // doesn't kill the whole decode.
                         let mut padded = vec![0u8; diff_len];
                         padded[..avail].copy_from_slice(&data[cursor..cursor + avail]);
-                        xor_block(
-                            &mut new_frame,
-                            self.width,
-                            x,
-                            y,
-                            bw2,
-                            bh2,
-                            &padded,
-                            bpp_bytes,
-                        );
+                        xor_block(&mut new_frame, ctx, block, &padded);
                         cursor = data.len();
                     }
                 }
@@ -367,19 +371,37 @@ fn bytes_per_pixel(bpp: u8) -> usize {
     }
 }
 
-fn copy_motion_block(
-    prev: &[u8],
-    out: &mut [u8],
+/// Per-frame context (width / height / bytes-per-pixel) shared by every
+/// per-block helper in this module. Groups the frame state so individual
+/// block functions stay under clippy's `too_many_arguments` threshold
+/// without an `#[allow(...)]`.
+#[derive(Debug, Clone, Copy)]
+struct FrameCtx {
     width: u16,
     height: u16,
+    bpp_bytes: usize,
+}
+
+/// A single ZMBV block identified by its top-left corner + dimensions.
+/// Groups the four coordinates that travel together through every
+/// per-block helper. Named `BlockRect` to avoid confusion with the
+/// public `BlockInfo` struct in this module (which carries the same
+/// dimensions plus per-frame motion/diff metadata).
+#[derive(Debug, Clone, Copy)]
+struct BlockRect {
     x: u16,
     y: u16,
     w: u16,
     h: u16,
-    dx: i8,
-    dy: i8,
-    bpp_bytes: usize,
-) {
+}
+
+fn copy_motion_block(prev: &[u8], out: &mut [u8], ctx: FrameCtx, block: BlockRect, dx: i8, dy: i8) {
+    let FrameCtx {
+        width,
+        height,
+        bpp_bytes,
+    } = ctx;
+    let BlockRect { x, y, w, h } = block;
     let stride = width as usize * bpp_bytes;
     for row in 0..h {
         let dst_y = y + row;
@@ -403,16 +425,11 @@ fn copy_motion_block(
     }
 }
 
-fn xor_block(
-    frame: &mut [u8],
-    width: u16,
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-    diff: &[u8],
-    bpp_bytes: usize,
-) {
+fn xor_block(frame: &mut [u8], ctx: FrameCtx, block: BlockRect, diff: &[u8]) {
+    let FrameCtx {
+        width, bpp_bytes, ..
+    } = ctx;
+    let BlockRect { x, y, w, h } = block;
     let stride = width as usize * bpp_bytes;
     let mut di = 0usize;
     for row in 0..h {

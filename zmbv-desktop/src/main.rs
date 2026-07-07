@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use claxon::FlacReader;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
-use eframe::egui::{ColorImage, Color32, TextureHandle, TextureOptions};
+use eframe::egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use zmbv_core::{AudioCodec, CompressionType, Framerate, ZmbvDecoder, ZmbzHeader, ZmbzReader};
 
 // ---------------------------------------------------------------------------
@@ -30,8 +30,8 @@ fn main() -> Result<(), eframe::Error> {
     // building the egui context. The reader verifies the per-frame
     // CRC-32C as it walks.
     let probe_header = {
-        let file = File::open(Path::new(&path))
-            .unwrap_or_else(|e| panic!("cannot open '{path}': {e}"));
+        let file =
+            File::open(Path::new(&path)).unwrap_or_else(|e| panic!("cannot open '{path}': {e}"));
         let reader = ZmbzReader::new(file).expect("invalid .zmbz file");
         reader.header().clone()
     };
@@ -161,8 +161,7 @@ impl AudioEngine {
 }
 
 fn decode_flac_slice(data: &[u8]) -> Result<(Vec<i16>, u32, u16), String> {
-    let mut reader =
-        FlacReader::new(Cursor::new(data)).map_err(|e| format!("FLAC open: {e}"))?;
+    let mut reader = FlacReader::new(Cursor::new(data)).map_err(|e| format!("FLAC open: {e}"))?;
     let info = reader.streaminfo();
     let samples: Vec<i16> = reader
         .samples()
@@ -213,16 +212,13 @@ impl PlayerApp {
         // every block and surfaces ChecksumMismatch as a hard read error
         // here. (A future build can switch to streaming ram-resident
         // decoding.)
-        let file = File::open(Path::new(&path))
-            .unwrap_or_else(|e| panic!("cannot open '{path}': {e}"));
+        let file =
+            File::open(Path::new(&path)).unwrap_or_else(|e| panic!("cannot open '{path}': {e}"));
         let mut reader = ZmbzReader::new(file).expect("invalid .zmbz file");
 
         let mut frames = Vec::new();
-        loop {
-            match reader.next_frame().expect("read error") {
-                Some(block) => frames.push(block),
-                None => break,
-            }
+        while let Some(block) = reader.next_frame().expect("read error") {
+            frames.push(block);
         }
 
         let frame_count = frames.len() as u64;
@@ -411,7 +407,7 @@ impl PlayerApp {
                 ui.label(format!(
                     "Video payload:    {} bytes ({}:1)",
                     frame.video_payload.len(),
-                    if frame.video_payload.len() > 0 {
+                    if !frame.video_payload.is_empty() {
                         let raw = self.width as usize
                             * self.height as usize
                             * match self.bpp {
@@ -450,10 +446,7 @@ impl PlayerApp {
                         .decode_times
                         .iter()
                         .fold(f64::INFINITY, |a, &b| a.min(b));
-                    let max = self
-                        .decode_times
-                        .iter()
-                        .fold(0.0f64, |a, &b| a.max(b));
+                    let max = self.decode_times.iter().fold(0.0f64, |a, &b| a.max(b));
 
                     ui.label(format!("Last:             {:.2} ms", self.last_decode_ms));
                     ui.label(format!(
@@ -462,8 +455,7 @@ impl PlayerApp {
 
                     // Sparkline histogram
                     let desired = egui::vec2(ui.available_width(), 40.0);
-                    let (_resp, painter) =
-                        ui.allocate_painter(desired, egui::Sense::hover());
+                    let (_resp, painter) = ui.allocate_painter(desired, egui::Sense::hover());
                     {
                         let rect = painter.clip_rect();
                         let w = rect.width();
@@ -472,8 +464,8 @@ impl PlayerApp {
                         let step = w / TIMING_WINDOW as f32;
 
                         // Target frametime line (rational num/den → ms)
-                        let target_ms = (1000.0 * self.framerate.den as f64)
-                            / self.framerate.num as f64;
+                        let target_ms =
+                            (1000.0 * self.framerate.den as f64) / self.framerate.num as f64;
                         let target_y = rect.bottom() - (target_ms as f32 * scale).min(h);
                         painter.line_segment(
                             [
@@ -524,8 +516,7 @@ impl PlayerApp {
                     let cols = 16;
                     let rows = 16;
                     let desired = egui::vec2(cell * cols as f32, cell * rows as f32);
-                    let (_resp, painter) =
-                        ui.allocate_painter(desired, egui::Sense::hover());
+                    let (_resp, painter) = ui.allocate_painter(desired, egui::Sense::hover());
                     {
                         let base = painter.clip_rect().left_top();
                         for i in 0..256 {
@@ -549,16 +540,8 @@ impl PlayerApp {
                 // ── bitstream stats ──
                 ui.separator();
                 ui.heading("Bitstream Summary");
-                let total_video: usize = self
-                    .frames
-                    .iter()
-                    .map(|f| f.video_payload.len())
-                    .sum();
-                let total_audio: usize = self
-                    .frames
-                    .iter()
-                    .map(|f| f.audio_payload.len())
-                    .sum();
+                let total_video: usize = self.frames.iter().map(|f| f.video_payload.len()).sum();
+                let total_audio: usize = self.frames.iter().map(|f| f.audio_payload.len()).sum();
                 let total = total_video + total_audio;
                 let raw_per_frame = self.width as usize
                     * self.height as usize
@@ -570,7 +553,11 @@ impl PlayerApp {
                 let total_raw = raw_per_frame * self.frame_count as usize;
 
                 ui.label(format!("Total frames:     {}", self.frame_count));
-                ui.label(format!("Total bytes:      {} ({:.1} KiB)", total, total as f64 / 1024.0));
+                ui.label(format!(
+                    "Total bytes:      {} ({:.1} KiB)",
+                    total,
+                    total as f64 / 1024.0
+                ));
                 ui.label(format!(
                     "Video data:       {} ({:.1} KiB)",
                     total_video,
@@ -636,27 +623,25 @@ impl eframe::App for PlayerApp {
             let interval = self.frame_interval();
             let elapsed = self.last_frame_time.elapsed();
 
-            if elapsed >= interval {
-                if !self.advance(ctx) {
-                    self.current_idx = 0;
-                    let compression = self.compression;
-                    self.decoder = ZmbvDecoder::new(self.width, self.height, self.bpp);
-                    let t0 = Instant::now();
-                    let frame = self
-                        .decoder
-                        .decode(&self.frames[0].video_payload, compression)
-                        .expect("decode error on loop");
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    self.current_rgba = frame.pixels;
-                    self.last_frame_time = Instant::now();
-                    self.last_decode_ms = ms;
-                    self.record_decode_time(ms);
-                    if let Some(ref audio) = self.audio {
-                        audio.clear();
-                        audio.push_frame(0);
-                    }
-                    self.upload(ctx);
+            if elapsed >= interval && !self.advance(ctx) {
+                self.current_idx = 0;
+                let compression = self.compression;
+                self.decoder = ZmbvDecoder::new(self.width, self.height, self.bpp);
+                let t0 = Instant::now();
+                let frame = self
+                    .decoder
+                    .decode(&self.frames[0].video_payload, compression)
+                    .expect("decode error on loop");
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.current_rgba = frame.pixels;
+                self.last_frame_time = Instant::now();
+                self.last_decode_ms = ms;
+                self.record_decode_time(ms);
+                if let Some(ref audio) = self.audio {
+                    audio.clear();
+                    audio.push_frame(0);
                 }
+                self.upload(ctx);
             }
 
             let remaining = interval.saturating_sub(elapsed);
@@ -682,15 +667,20 @@ impl eframe::App for PlayerApp {
 
                 ui.vertical_centered(|ui| {
                     ui.add_space(((available.y - h) / 2.0).max(0.0));
-                    ui.image(egui::ImageSource::Texture(
-                        egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h)),
-                    ));
+                    ui.image(egui::ImageSource::Texture(egui::load::SizedTexture::new(
+                        tex.id(),
+                        egui::vec2(w, h),
+                    )));
                 });
             }
 
             ui.separator();
             ui.horizontal(|ui| {
-                let play_label = if self.playing { "⏸ Pause" } else { "▶ Play" };
+                let play_label = if self.playing {
+                    "⏸ Pause"
+                } else {
+                    "▶ Play"
+                };
                 if ui.button(play_label).clicked() {
                     self.playing = !self.playing;
                     self.last_frame_time = Instant::now();
@@ -716,7 +706,11 @@ impl eframe::App for PlayerApp {
                 ui.separator();
 
                 let audio_str = if self.audio.is_some() { " +FLAC" } else { "" };
-                let debug_str = if self.show_debug { "  [F1 debug ON]" } else { "" };
+                let debug_str = if self.show_debug {
+                    "  [F1 debug ON]"
+                } else {
+                    ""
+                };
                 ui.label(format!(
                     "Frame {}/{}  |  {}×{}  |  bpp={}  |  {} ({:.4} Hz){}  |  decode {:.1} ms{}",
                     self.current_idx.saturating_add(1),

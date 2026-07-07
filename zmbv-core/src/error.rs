@@ -32,7 +32,11 @@ pub enum ZmbzError {
     /// Decoder was asked to apply a delta before seeing a keyframe.
     NoKeyframeYet,
     /// Frame lead-in CRC-32C did not match (corruption / bitrot).
-    FrameChecksumMismatch { frame_index: u64, expected: u32, got: u32 },
+    FrameChecksumMismatch {
+        frame_index: u64,
+        expected: u32,
+        got: u32,
+    },
     /// Inner-ZMBV delta opcode stream ran out of bytes mid-block.
     TruncatedDeltaOpcode,
 
@@ -42,13 +46,19 @@ pub enum ZmbzError {
     /// Footer trailer's magic bytes do not match `b"ZIDX"`.
     BadFooterMagic([u8; 4]),
     /// Footer file ended before a full trailer/index block could be read.
-    FooterIndexTruncated { expected_bytes: usize, got_bytes: usize },
+    FooterIndexTruncated {
+        expected_bytes: usize,
+        got_bytes: usize,
+    },
     /// Footer index points outside `[HEADER_SIZE, index_start)` (corruption).
     FooterIndexOutOfBounds { offset: u64, index_start: u64 },
     /// Footer index entries are not strictly monotonically increasing.
     FooterIndexNotMonotonic { prev: u64, next: u64, frame: usize },
     /// Footer index entry-count disagrees with header's `frame_count`.
-    FooterIndexWrongCount { header_count: u32, trailer_count: usize },
+    FooterIndexWrongCount {
+        header_count: u32,
+        trailer_count: usize,
+    },
     /// `seek_to_frame(target)` was called with `target >= index.len()`.
     FrameOutOfRange { target: u64, count: u64 },
     /// `nearest_prior_keyframe` returned `None` (no keyframe at or before target).
@@ -58,9 +68,15 @@ pub enum ZmbzError {
 
     // ── Encoder ─────────────────────────────────────────────────────────
     /// Encoder/decoder `bpp` mismatch on `new` / `encode` call.
-    BadBpp { requested: u8, supported: &'static [u8] },
+    BadBpp {
+        requested: u8,
+        supported: &'static [u8],
+    },
     /// Encoded RGBA frame dimensions disagree with the encoder's header.
-    DimensionMismatch { encoder: (u16, u16), input: (u16, u16) },
+    DimensionMismatch {
+        encoder: (u16, u16),
+        input: (u16, u16),
+    },
 }
 
 impl std::fmt::Display for ZmbzError {
@@ -81,14 +97,24 @@ impl std::fmt::Display for ZmbzError {
             Self::TruncatedFrame { expected, got } => {
                 write!(f, "truncated frame: expected {expected} bytes, got {got}")
             }
-            Self::BlockSizeExceedsFile { declared, remaining } => write!(
+            Self::BlockSizeExceedsFile {
+                declared,
+                remaining,
+            } => write!(
                 f,
                 "frame block size {declared} exceeds remaining file bytes {remaining}"
             ),
             Self::NoKeyframeYet => {
-                write!(f, "delta frame before keyframe (decoder still initialising)")
+                write!(
+                    f,
+                    "delta frame before keyframe (decoder still initialising)"
+                )
             }
-            Self::FrameChecksumMismatch { frame_index, expected, got } => write!(
+            Self::FrameChecksumMismatch {
+                frame_index,
+                expected,
+                got,
+            } => write!(
                 f,
                 "frame {frame_index} CRC-32C mismatch (expected 0x{expected:08X}, got 0x{got:08X})"
             ),
@@ -97,11 +123,17 @@ impl std::fmt::Display for ZmbzError {
             // ── Footer ──
             Self::NoFooterIndex => write!(f, "file has no footer index"),
             Self::BadFooterMagic(b) => write!(f, "bad footer magic: {b:02X?} (expected ZIDX)"),
-            Self::FooterIndexTruncated { expected_bytes, got_bytes } => write!(
+            Self::FooterIndexTruncated {
+                expected_bytes,
+                got_bytes,
+            } => write!(
                 f,
                 "footer truncated: expected {expected_bytes} index-entry bytes, got {got_bytes}"
             ),
-            Self::FooterIndexOutOfBounds { offset, index_start } => write!(
+            Self::FooterIndexOutOfBounds {
+                offset,
+                index_start,
+            } => write!(
                 f,
                 "footer index offset {offset} out of bounds [HEADER_SIZE, {index_start})"
             ),
@@ -109,26 +141,35 @@ impl std::fmt::Display for ZmbzError {
                 f,
                 "footer index non-monotonic at frame {frame}: prev {prev} >= next {next}"
             ),
-            Self::FooterIndexWrongCount { header_count, trailer_count } => write!(
+            Self::FooterIndexWrongCount {
+                header_count,
+                trailer_count,
+            } => write!(
                 f,
                 "footer index count {trailer_count} disagrees with header count {header_count}"
             ),
             Self::FrameOutOfRange { target, count } => {
-                write!(f, "frame {target} out of range (only {count} frames indexed)")
+                write!(
+                    f,
+                    "frame {target} out of range (only {count} frames indexed)"
+                )
             }
             Self::NoKeyframeInIndex { target } => {
                 write!(f, "no keyframe at or before frame {target} in index")
             }
-            Self::StreamChecksumMismatch { header_crc, footer_crc } => write!(
+            Self::StreamChecksumMismatch {
+                header_crc,
+                footer_crc,
+            } => write!(
                 f,
                 "stream CRC-32C mismatch (computed 0x{header_crc:08X}, footer 0x{footer_crc:08X})"
             ),
 
             // ── Encoder ──
-            Self::BadBpp { requested, supported } => write!(
-                f,
-                "unsupported bpp {requested} (supported: {supported:?})"
-            ),
+            Self::BadBpp {
+                requested,
+                supported,
+            } => write!(f, "unsupported bpp {requested} (supported: {supported:?})"),
             Self::DimensionMismatch { encoder, input } => write!(
                 f,
                 "input frame dimensions {}x{} disagree with encoder {}x{}",
@@ -165,29 +206,64 @@ mod tests {
     #[test]
     fn every_variant_has_a_meaningful_display() {
         let samples: Vec<ZmbzError> = vec![
-            ZmbzError::Io(io::Error::new(io::ErrorKind::Other, "boom")),
+            ZmbzError::Io(io::Error::other("boom")),
             ZmbzError::BadMagic(*b"XXXX"),
             ZmbzError::UnsupportedVersion(7),
             ZmbzError::UnknownPixelFormat(0x77),
             ZmbzError::UnknownCompressionType(0x99),
             ZmbzError::UnknownAudioCodec(0xAB),
             ZmbzError::EmptyFrame,
-            ZmbzError::TruncatedFrame { expected: 100, got: 50 },
-            ZmbzError::BlockSizeExceedsFile { declared: 200, remaining: 100 },
+            ZmbzError::TruncatedFrame {
+                expected: 100,
+                got: 50,
+            },
+            ZmbzError::BlockSizeExceedsFile {
+                declared: 200,
+                remaining: 100,
+            },
             ZmbzError::NoKeyframeYet,
-            ZmbzError::FrameChecksumMismatch { frame_index: 3, expected: 1, got: 2 },
+            ZmbzError::FrameChecksumMismatch {
+                frame_index: 3,
+                expected: 1,
+                got: 2,
+            },
             ZmbzError::TruncatedDeltaOpcode,
             ZmbzError::NoFooterIndex,
             ZmbzError::BadFooterMagic(*b"BADM"),
-            ZmbzError::FooterIndexTruncated { expected_bytes: 90, got_bytes: 18 },
-            ZmbzError::FooterIndexOutOfBounds { offset: 100, index_start: 200 },
-            ZmbzError::FooterIndexNotMonotonic { prev: 200, next: 100, frame: 5 },
-            ZmbzError::FooterIndexWrongCount { header_count: 10, trailer_count: 9 },
-            ZmbzError::FrameOutOfRange { target: 100, count: 50 },
+            ZmbzError::FooterIndexTruncated {
+                expected_bytes: 90,
+                got_bytes: 18,
+            },
+            ZmbzError::FooterIndexOutOfBounds {
+                offset: 100,
+                index_start: 200,
+            },
+            ZmbzError::FooterIndexNotMonotonic {
+                prev: 200,
+                next: 100,
+                frame: 5,
+            },
+            ZmbzError::FooterIndexWrongCount {
+                header_count: 10,
+                trailer_count: 9,
+            },
+            ZmbzError::FrameOutOfRange {
+                target: 100,
+                count: 50,
+            },
             ZmbzError::NoKeyframeInIndex { target: 7 },
-            ZmbzError::StreamChecksumMismatch { header_crc: 1, footer_crc: 2 },
-            ZmbzError::BadBpp { requested: 24, supported: &[8, 15, 16, 32] },
-            ZmbzError::DimensionMismatch { encoder: (320, 200), input: (640, 200) },
+            ZmbzError::StreamChecksumMismatch {
+                header_crc: 1,
+                footer_crc: 2,
+            },
+            ZmbzError::BadBpp {
+                requested: 24,
+                supported: &[8, 15, 16, 32],
+            },
+            ZmbzError::DimensionMismatch {
+                encoder: (320, 200),
+                input: (640, 200),
+            },
         ];
         for e in samples {
             let s = format!("{e}");

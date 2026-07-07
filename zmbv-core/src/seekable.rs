@@ -47,8 +47,17 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
             // header.byte() was at 0..32, we just consumed all of those.
             // Footer lives at `file_size - 16` per SPEC; that's the same
             // physical offset regardless of the current cursor position.
+            //
+            // Pass `&mut buf` (not `buf.get_mut()`) so the BufReader's
+            // own Seek impl handles the seek — that correctly
+            // invalidates its internal buffer. Using `get_mut()`
+            // bypasses the BufReader, leaves its internal position
+            // out of sync with the underlying cursor, and the next
+            // `buf.seek(Start(HEADER_SIZE))` would serve stale
+            // buffered bytes (the first few frames) before hitting
+            // UnexpectedEof on the rest of the stream.
             Some(ZmbzIndex::parse_from_end(
-                buf.get_mut(),
+                &mut buf,
                 header.frame_count,
                 file_size,
             )?)
@@ -56,7 +65,21 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
             None
         };
 
-        Ok(Self { header, source: buf, index, file_size })
+        // After parsing the footer, the BufReader's cursor is left
+        // somewhere in the middle of the file (at the start of the
+        // index array, not the frame blocks). Re-seek to
+        // `HEADER_SIZE` so a subsequent `next_frame()` call starts
+        // reading at the first frame block — this is what makes
+        // `SeekableZmbzReader` a drop-in upgrade for the streaming
+        // `ZmbzReader` (see `streamer_with_footer_still_works_as_a_plain_zmbz_reader`).
+        buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
+
+        Ok(Self {
+            header,
+            source: buf,
+            index,
+            file_size,
+        })
     }
 
     /// Borrow the parsed header (no allocation).
@@ -82,6 +105,18 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
         // streaming reads here pass 0 as the frame index for error
         // reporting, since the round-trip in `seek_to_frame` will
         // already re-decode with the right context.
+        //
+        // If a footer index is present, guard the stream boundary so
+        // a 4th `next_frame()` call doesn't wander into the index
+        // array and misinterpret offset bytes as frame metadata
+        // (which would yield a bogus huge `audio_size` and panic with
+        // UnexpectedEof on `read_exact`). Use the parsed index's
+        // recorded `index_start` rather than re-deriving it.
+        if let Some(idx) = self.index.as_ref() {
+            if self.source.stream_position()? >= idx.index_start() {
+                return Ok(None);
+            }
+        }
         FrameBlock::read(&mut self.source, 0)
     }
 
@@ -108,15 +143,17 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
                 count: index.len() as u64,
             });
         }
-        let kf_idx = index
-            .nearest_prior_keyframe(target_us)
-            .ok_or(ZmbzError::NoKeyframeInIndex { target: target_frame })?;
+        let kf_idx =
+            index
+                .nearest_prior_keyframe(target_us)
+                .ok_or(ZmbzError::NoKeyframeInIndex {
+                    target: target_frame,
+                })?;
         let start_offset = index.entries[kf_idx].offset;
 
         // Seek the underlying source to the chosen keyframe and lay down
         // a fresh decoder that sees the keyframe first.
-        self.source
-            .seek(std::io::SeekFrom::Start(start_offset))?;
+        self.source.seek(std::io::SeekFrom::Start(start_offset))?;
         let mut decoder = ZmbvDecoder::new(
             self.header.width,
             self.header.height,
@@ -151,7 +188,7 @@ mod tests {
     use crate::header::{
         AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, HEADER_SIZE,
     };
-    use std::io::{Cursor, Write};
+    use std::io::Cursor;
 
     fn make_header(width: u16, height: u16, count: u32) -> ZmbzHeader {
         ZmbzHeader {
@@ -173,10 +210,7 @@ mod tests {
     /// Each element of `frames` is `(raw_rgb565_pixels, is_keyframe)`.
     /// If `with_footer` is true, emits Index Array + trailer and sets the
     /// footer flag in the header.
-    fn write_zmbz(
-        frames: &[(Vec<u8>, bool)],
-        with_footer: bool,
-    ) -> Vec<u8> {
+    fn write_zmbz(frames: &[(Vec<u8>, bool)], with_footer: bool) -> Vec<u8> {
         let width: u16 = 8;
         let height: u16 = 1;
         let mut buf = Vec::new();
@@ -187,23 +221,26 @@ mod tests {
         let mut offsets: Vec<u64> = Vec::with_capacity(frames.len());
         let mut frame_crc = crc32c::crc32c(&buf[..HEADER_SIZE]); // include header
 
+        // The previous version of this helper hand-rolled the inner
+        // ZMBV wire format (a single byte flag + 6-byte preamble +
+        // raw zlib-compressed pixels). The decoder rejects that with
+        // "corrupt deflate stream" because the inner payload doesn't
+        // match the format `ZmbvEncoder` actually produces. Use the
+        // real encoder so the seekable tests exercise the same
+        // path the production CLI does.
+        let mut encoder = crate::encode::ZmbvEncoder::new(
+            width,
+            height,
+            crate::header::PixelFormat::Rgb565,
+            crate::header::CompressionType::Zlib,
+        );
+
         for (raw_pixels, is_kf) in frames {
-            // The inner ZMBV wire format the decoder actually parses is
-            // exactly what zmbv-pack emits: a single zlib-wrapped raw
-            // pixel block with the 7-byte preamble. We mirror that
-            // here so the seekable reader's decoder behaves the same
-            // way on a sync-walk and a seek.
-            let mut inner = vec![if *is_kf { 0x01u8 } else { 0x00u8 }];
-            // 6-byte keyframe preamble — present even on deltas, but the
-            // decoder only reads it when flag bit0 is set. We omit the
-            // body on deltas since the legacy seekable tests don't
-            // exercise real delta decoding; tests that do use the
-            // streaming inflater round-trip in zmbv-core/src/decode.rs.
-            inner.extend_from_slice(&[0u8, 1, 1, 6, 8, 8]); // ver, comp=1, fmt=6 (16bpp), bw=8, bh=8
-            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            enc.write_all(raw_pixels).unwrap();
-            let compressed = enc.finish().unwrap();
-            inner.extend_from_slice(&compressed);
+            let inner = if *is_kf {
+                encoder.encode_keyframe(raw_pixels, None).unwrap()
+            } else {
+                encoder.encode_delta(raw_pixels).unwrap()
+            };
 
             offsets.push(buf.len() as u64);
             let block = FrameBlock {
@@ -228,11 +265,16 @@ mod tests {
 
             let index_start = buf.len() as u64;
             for (off, (_, kf)) in offsets.iter().zip(frames.iter()) {
-                IndexEntry { offset: *off, is_keyframe: *kf }
-                    .write(&mut buf)
-                    .unwrap();
+                IndexEntry {
+                    offset: *off,
+                    is_keyframe: *kf,
+                }
+                .write(&mut buf)
+                .unwrap();
             }
-            Trailer::new(index_start, frame_crc).write(&mut buf).unwrap();
+            Trailer::new(index_start, frame_crc)
+                .write(&mut buf)
+                .unwrap();
 
             // Re-write header with footer flag set.
             buf[30] |= crate::header::FLAG_FOOTER_INDEX_PRESENT;
@@ -258,14 +300,20 @@ mod tests {
         let reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
         // Two different ways of expressing "no index".
         assert!(reader.index().is_none());
-        assert_eq!(reader.header().flags.as_byte() & crate::header::FLAG_FOOTER_INDEX_PRESENT, 0);
+        assert_eq!(
+            reader.header().flags.as_byte() & crate::header::FLAG_FOOTER_INDEX_PRESENT,
+            0
+        );
     }
 
     #[test]
     fn header_footer_flag_round_trips_through_seekable_constructor() {
         let buf = write_zmbz(&[(vec![0u8; 16], true)], true);
         let reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
-        assert!(reader.index().is_some(), "writer set the bit; reader should parse index");
+        assert!(
+            reader.index().is_some(),
+            "writer set the bit; reader should parse index"
+        );
         assert_eq!(
             reader.header().flags.as_byte() & crate::header::FLAG_FOOTER_INDEX_PRESENT,
             crate::header::FLAG_FOOTER_INDEX_PRESENT,
@@ -328,13 +376,25 @@ mod tests {
 
     #[test]
     fn seek_to_frame_out_of_range_errors_with_frame_out_of_range() {
-        let buf = write_zmbz(&[(vec![0xF800u16.to_le_bytes(); 8]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>(), true)], true);
+        let buf = write_zmbz(
+            &[(
+                vec![0xF800u16.to_le_bytes(); 8]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+                true,
+            )],
+            true,
+        );
         let mut reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
         let err = reader.seek_to_frame(99).err().unwrap();
-        assert!(matches!(err, ZmbzError::FrameOutOfRange { target: 99, count: 1 }));
+        assert!(matches!(
+            err,
+            ZmbzError::FrameOutOfRange {
+                target: 99,
+                count: 1
+            }
+        ));
     }
 
     #[test]
@@ -343,7 +403,11 @@ mod tests {
             .into_iter()
             .flatten()
             .collect();
-        let frames = vec![(pixels.clone(), true), (pixels.clone(), false), (pixels, true)];
+        let frames = vec![
+            (pixels.clone(), true),
+            (pixels.clone(), false),
+            (pixels, true),
+        ];
         let buf = write_zmbz(&frames, true);
 
         let mut reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();

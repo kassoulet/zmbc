@@ -8,14 +8,31 @@
 # By default processes every .avi in avi-raw/.  Explicit paths skip that.
 #
 # Each input file is:
-#   1. Repacked via xmbv-prepack.sh → avi-repack/<stem>.mkv
-#   2. Analysed via zmbv-inspect    → reports/<stem>.report.html
+#   1. Analysed via zmbv-inspect on the original AVI  → reports/<stem>.report.html
+#   2. Repacked via xmbv-prepack.sh                   → avi-repack/<stem>.mkv
 #
 # Requirements: ffmpeg with zmbv encoder, zmbv-inspect built.
 
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
+
+# Locate zmbv-inspect: check PATH first, then common target dirs.
+find_zmbv_inspect() {
+    if command -v zmbv-inspect >/dev/null 2>&1; then
+        echo "zmbv-inspect"
+        return
+    fi
+    for dir in "$script_dir/../target/debug" "$script_dir/../target/release" \
+               /home/gautier/target/debug /home/gautier/target/release; do
+        if [[ -x "$dir/zmbv-inspect" ]]; then
+            echo "$dir/zmbv-inspect"
+            return
+        fi
+    done
+    echo ""
+}
+ZMBV_INSPECT=$(find_zmbv_inspect)
 
 # ── inspect option passthrough ─────────────────────────────────────────────
 inspect_opts=()
@@ -34,11 +51,16 @@ while [[ $# -gt 0 ]]; do
             cat >&2 <<'EOF'
 xmbv-pipeline: usage: xmbv-pipeline.sh [options] [<input.avi> ...]
 
+For each file:
+  1. inspect on the original AVI  → reports/<stem>.report.html
+  2. prepack                       → avi-repack/<stem>.mkv
+
 Options forwarded to zmbv-inspect:
   --select <largest|spaced>   frame selection mode  (default: largest)
   --frames  <N>               number of snapshots   (default: 5)
   -n <N>                      alias for --frames
 
+zmbv-inspect is searched for on PATH, then target/debug/, target/release/.
 If no input files are given, all avi-raw/*.avi are processed.
 EOF
             exit 0
@@ -79,11 +101,16 @@ for input in "${inputs[@]}"; do
     report="reports/${stem}.report.html"
 
     echo "=== $stem ==="
+
+    if [[ -n "$ZMBV_INSPECT" ]]; then
+        echo "  inspect: $input → $report"
+        "$ZMBV_INSPECT" "$input" -o "$report" "${inspect_opts[@]}" || \
+            echo "  inspect: zmbv-inspect failed (exit $?)" >&2
+    else
+        echo "  inspect skipped (zmbv-inspect not found on PATH or target/)"
+    fi
+
     echo "  prepack: $input → $repacked"
     "$script_dir/xmbv-prepack.sh" "$input" "$repacked"
-
-    echo "  inspect: $repacked → $report"
-    zmbv-inspect "$repacked" -o "$report" "${inspect_opts[@]}" 2>/dev/null || \
-        echo "  inspect skipped (zmbv-inspect not on PATH or failed)" >&2
     echo
 done

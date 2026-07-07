@@ -140,6 +140,43 @@ A lightweight native desktop engine built to solidify the codec core without bro
 * **Streaming & Seeking:** Range-requests the header, then the 16-byte trailer, then the footer index — and only then the frame blocks it needs. Scrubbing seeks via the index (nearest prior keyframe → decode forward). Untrusted `.zmbz` from R2 is parsed under the §3.2 safety bounds.
 * **Display Engine:** Connects to a canvas via custom WebGL fragment shader targets, enabling 1:1 pixel array blitting with structural switches for integer scaling rules and native CRT/scanline overlay behaviors.
 
+### 4.4 Development Infrastructure
+
+The pipeline is gated by a fail-fast toolchain that catches regressions
+*before* they reach `main` and *before* CI wastes minutes compiling:
+
+* **GitHub Actions CI (`.github/workflows/ci.yml`)** — runs on every push to
+  `main` and every pull request. Step order is deliberately cheap-first so a
+  lint or formatting regression blocks the run before the slow compilation
+  steps even start:
+  1. `cargo clippy --workspace --all-targets -- -D warnings` — every
+     workspace target (lib + bin + tests + examples + benches) must be
+     clippy-clean. A dead field, unused import, or new public codec
+     primitive with `too_many_arguments` is caught here, not at code review.
+  2. `cargo fmt --all -- --check` — every workspace member must be
+     rustfmt-clean. A formatting regression is caught here, not in a
+     noisy diff at review time.
+  3. `cargo build --workspace --all-targets` — compiles every target so a
+     broken `#[cfg(test)]` helper surfaces as a compile error, not a
+     mysterious test-suite skip downstream.
+  4. `cargo test --workspace` — runs every test target the build step
+     just compiled.
+* **Prek precommit hooks (`.pre-commit-config.yaml`)** — mirrors the
+  cheap CI gates locally so the same regressions are caught before `git
+  push`. Prek (a Rust-native, drop-in replacement for the Python
+  `pre-commit` framework) runs two local hooks on every commit:
+  * `cargo fmt --all -- --check`
+  * `cargo clippy --workspace --all-targets -- -D warnings`
+
+  Hooks for `cargo test` and `cargo build` are deliberately **excluded**
+  from the precommit set because they are too slow for a commit-time
+  gate; those continue to run in CI only. Setup is one-time per clone:
+  `cargo install --locked prek && prek install`.
+
+The rule is symmetric: a lint or format regression that would fail in
+CI must also fail locally before the commit lands, so the developer
+loop and the CI loop agree on what “clean” means.
+
 ---
 
 ## 5. Implementation Roadmap

@@ -71,8 +71,8 @@ impl<R: Read + Seek> AviReader<R> {
                         info = Some(parse_hdrl(&mut inner, content_len)?);
                     }
                     b"movi" => {
-                        let info = info
-                            .ok_or_else(|| "AVI: 'movi' found before 'hdrl'".to_string())?;
+                        let info =
+                            info.ok_or_else(|| "AVI: 'movi' found before 'hdrl'".to_string())?;
                         return Ok((
                             Self {
                                 inner,
@@ -202,7 +202,8 @@ fn parse_hdrl<R: Read + Seek>(inner: &mut R, list_len: u64) -> Result<AviInfo, S
         }
     }
 
-    let mut info = video.ok_or_else(|| "AVI: no video ('vids') stream found in hdrl".to_string())?;
+    let mut info =
+        video.ok_or_else(|| "AVI: no video ('vids') stream found in hdrl".to_string())?;
     if info.fps <= 0.0 && microsec_per_frame > 0 {
         info.fps = 1_000_000.0 / microsec_per_frame as f64;
     }
@@ -328,7 +329,13 @@ mod tests {
     /// Builds a minimal but structurally valid AVI: RIFF/AVI -> LIST hdrl
     /// (avih + LIST strl (strh vids + strf BITMAPINFOHEADER)) -> LIST movi
     /// with the supplied (fourcc, payload) chunks.
-    fn build_avi(width: i32, height: i32, dw_rate: u32, dw_scale: u32, video_chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    fn build_avi(
+        width: i32,
+        height: i32,
+        dw_rate: u32,
+        dw_scale: u32,
+        video_chunks: &[(&[u8; 4], &[u8])],
+    ) -> Vec<u8> {
         let mut avih = vec![0u8; 56];
         avih[0..4].copy_from_slice(&25_000u32.to_le_bytes()); // dwMicroSecPerFrame (fallback, unused here)
 
@@ -345,7 +352,10 @@ mod tests {
         strf[14..16].copy_from_slice(&8u16.to_le_bytes()); // biBitCount
         strf[16..20].copy_from_slice(b"ZMBV"); // biCompression
 
-        let strl = list(b"strl", &[chunk(b"strh", &strh), chunk(b"strf", &strf)].concat());
+        let strl = list(
+            b"strl",
+            &[chunk(b"strh", &strh), chunk(b"strf", &strf)].concat(),
+        );
         let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), strl].concat());
 
         let mut movi_content = Vec::new();

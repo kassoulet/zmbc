@@ -170,12 +170,10 @@ pub fn evenly_spaced_frames(records: &[FrameRecord], n: usize) -> Vec<usize> {
         return vec![];
     }
     let total = records.len();
-    if n >= total {
-        return (0..total).collect();
+    if n == 1 || n >= total {
+        return (0..total.min(n)).collect();
     }
-    (0..n)
-        .map(|i| (i * (total - 1)) / (n - 1))
-        .collect()
+    (0..n).map(|i| (i * (total - 1)) / (n - 1)).collect()
 }
 
 #[cfg(test)]
@@ -184,13 +182,17 @@ mod tests {
     use crate::zmbv::BlockInfo;
 
     fn rec(index: usize, size: u32, is_keyframe: bool) -> FrameRecord {
-        FrameRecord { index, compressed_size: size, is_keyframe }
+        FrameRecord {
+            index,
+            compressed_size: size,
+            is_keyframe,
+        }
     }
 
     #[test]
     fn largest_delta_frames_ignores_keyframes_and_sorts_descending() {
         let records = vec![
-            rec(0, 5000, true),  // keyframe, excluded regardless of size
+            rec(0, 5000, true), // keyframe, excluded regardless of size
             rec(1, 100, false),
             rec(2, 900, false),
             rec(3, 300, false),
@@ -242,17 +244,31 @@ mod tests {
         assert_eq!(evenly_spaced_frames(&records, 3), vec![0, 4, 9]);
     }
 
+    #[test]
+    fn evenly_spaced_single_frame_returns_frame_zero() {
+        let records: Vec<FrameRecord> = (0..100).map(|i| rec(i, 100, false)).collect();
+        assert_eq!(evenly_spaced_frames(&records, 1), vec![0]);
+    }
+
     fn block(dx: i8, dy: i8, has_diff: bool) -> BlockInfo {
-        BlockInfo { x: 0, y: 0, w: 8, h: 8, dx, dy, has_diff }
+        BlockInfo {
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+            dx,
+            dy,
+            has_diff,
+        }
     }
 
     #[test]
     fn motion_stats_categorizes_and_averages_magnitude() {
         let mut m = MotionStats::default();
         m.accumulate(&[
-            block(0, 0, false),  // static
-            block(3, 0, false),  // moved, magnitude 3
-            block(0, 4, true),   // diff (magnitude ignored for pct but counted in avg)
+            block(0, 0, false), // static
+            block(3, 0, false), // moved, magnitude 3
+            block(0, 4, true),  // diff (magnitude ignored for pct but counted in avg)
         ]);
         assert_eq!(m.total_blocks, 3);
         assert_eq!(m.static_blocks, 1);

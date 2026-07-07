@@ -37,9 +37,7 @@ use flate2::Compression;
 use std::io::Write;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
-use crate::decode::{
-    block_dims_for_bpp, block_pixel_index, copy_block_raw,
-};
+use crate::decode::{block_dims_for_bpp, block_pixel_index, copy_block_raw};
 use crate::error::ZmbzError;
 use crate::header::{CompressionType, PixelFormat};
 
@@ -78,7 +76,6 @@ pub struct ZmbvEncoder {
     width: u16,
     height: u16,
     pixel_format: PixelFormat,
-    bpp: u8,
     bppb: usize,
     bw: u16,
     bh: u16,
@@ -94,25 +91,43 @@ impl ZmbvEncoder {
     /// Create a new encoder for `width × height` at the given
     /// `PixelFormat`. The compression type is applied to the inner
     /// ZMBV chunks at `encode_*` time.
-    pub fn new(width: u16, height: u16, pixel_format: PixelFormat, compression: CompressionType)
-        -> Self
-    {
-        let bpp = pixel_format.bpp();
+    pub fn new(
+        width: u16,
+        height: u16,
+        pixel_format: PixelFormat,
+        compression: CompressionType,
+    ) -> Self {
         let bppb = pixel_format.bpp_bytes();
-        let (bw, bh) = block_dims_for_bpp(bpp);
+        let (bw, bh) = block_dims_for_bpp(pixel_format.bpp());
         Self {
-            width, height, pixel_format, bpp, bppb, bw, bh, compression,
+            width,
+            height,
+            pixel_format,
+            bppb,
+            bw,
+            bh,
+            compression,
             prev_frame: vec![0u8; (width as usize) * (height as usize) * bppb],
             palette: [0u8; 768],
             have_keyframe: false,
         }
     }
 
-    pub fn width(&self) -> u16 { self.width }
-    pub fn height(&self) -> u16 { self.height }
-    pub fn pixel_format(&self) -> PixelFormat { self.pixel_format }
-    pub fn compression(&self) -> CompressionType { self.compression }
-    pub fn have_keyframe(&self) -> bool { self.have_keyframe }
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+    pub fn pixel_format(&self) -> PixelFormat {
+        self.pixel_format
+    }
+    pub fn compression(&self) -> CompressionType {
+        self.compression
+    }
+    pub fn have_keyframe(&self) -> bool {
+        self.have_keyframe
+    }
 
     /// Validate that `pixels` matches the encoder's declared dimensions
     /// and bpp. Returns `DimensionMismatch` or `TruncatedFrame` on
@@ -120,7 +135,10 @@ impl ZmbvEncoder {
     fn validate_input(&self, pixels: &[u8]) -> Result<(), ZmbzError> {
         let expected = (self.width as usize) * (self.height as usize) * self.bppb;
         if pixels.len() != expected {
-            return Err(ZmbzError::TruncatedFrame { expected, got: pixels.len() });
+            return Err(ZmbzError::TruncatedFrame {
+                expected,
+                got: pixels.len(),
+            });
         }
         Ok(())
     }
@@ -131,12 +149,10 @@ impl ZmbvEncoder {
             CompressionType::Zlib => {
                 let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
                 e.write_all(raw).map_err(ZmbzError::Io)?;
-                e.finish().map_err(ZmbzError::Io).map(|v| v)
+                e.finish().map_err(ZmbzError::Io)
             }
             CompressionType::Zstd => {
-                zstd::encode_all(raw, 0).map_err(|e| {
-                    ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::Other, e))
-                })
+                zstd::encode_all(raw, 0).map_err(|e| ZmbzError::Io(std::io::Error::other(e)))
             }
         }
     }
@@ -158,8 +174,7 @@ impl ZmbvEncoder {
         self.validate_input(raw_pixels)?;
 
         let mut inner: Vec<u8> = Vec::with_capacity(
-            1 + (self.pixel_format == PixelFormat::Pal8) as usize * 768
-            + raw_pixels.len(),
+            1 + (self.pixel_format == PixelFormat::Pal8) as usize * 768 + raw_pixels.len(),
         );
 
         if self.pixel_format == PixelFormat::Pal8 {
@@ -181,10 +196,13 @@ impl ZmbvEncoder {
     ///
     /// Returns the compressed inner-ZMBV byte stream.
     pub fn encode_delta(&mut self, raw_pixels: &[u8]) -> Result<Vec<u8>, ZmbzError> {
-        if !self.have_keyframe { return Err(ZmbzError::NoKeyframeYet); }
+        if !self.have_keyframe {
+            return Err(ZmbzError::NoKeyframeYet);
+        }
         self.validate_input(raw_pixels)?;
 
         let block_pixels = (self.bw as usize) * (self.bh as usize);
+        let block_bytes = block_pixels * self.bppb;
         let mut inner: Vec<u8> = Vec::with_capacity(self.width as usize * self.height as usize);
 
         let mut bx: u16 = 0;
@@ -204,23 +222,36 @@ impl ZmbvEncoder {
                     let ly = (pi / self.bw as usize) as u16;
                     let gx = bx + lx;
                     let gy = by + ly;
+                    // Clip to the framebuffer bottom/right so frames
+                    // smaller than the block size (e.g. 8×1 with 16bpp
+                    // 4×4 blocks) don't panic on partial blocks.
+                    if gx >= self.width || gy >= self.height {
+                        continue;
+                    }
                     let off = (gy as usize * self.width as usize + gx as usize) * self.bppb;
                     let prev_off = off;
-                    if raw_pixels[off..off + self.bppb] != self.prev_frame[prev_off..prev_off + self.bppb] {
+                    if raw_pixels[off..off + self.bppb]
+                        != self.prev_frame[prev_off..prev_off + self.bppb]
+                    {
                         diff_pixels.push((pi, &raw_pixels[off..off + self.bppb]));
                     }
                 }
-                let block_bytes = block_pixels * self.bppb;
                 let xor_record_bytes = diff_pixels.len() * (2 + self.bppb);
                 if xor_record_bytes * XOR_RAW_RATIO_DENOMINATOR as usize
                     >= block_bytes * XOR_RAW_RATIO_NUMERATOR as usize
                 {
-                    // Fall back to RAW.
+                    // Fall back to RAW. Clip the read to the framebuffer
+                    // bottom so frames smaller than the block size
+                    // (e.g. 8×1 with 16bpp 4×4 blocks) don't panic.
                     inner.push(OP_RAW);
                     let mut raw_block = vec![0u8; block_bytes];
                     for row in 0..self.bh as usize {
-                        let src_off = ((by as usize) + row) * self.width as usize * self.bppb
-                                      + bx as usize * self.bppb;
+                        let gy = by as usize + row;
+                        if gy >= self.height as usize {
+                            continue; // past the framebuffer bottom
+                        }
+                        let src_off =
+                            gy * self.width as usize * self.bppb + bx as usize * self.bppb;
                         let len = self.bw as usize * self.bppb;
                         raw_block[row * len..row * len + len]
                             .copy_from_slice(&raw_pixels[src_off..src_off + len]);
@@ -244,14 +275,28 @@ impl ZmbvEncoder {
             // callee returns — that's the E0597 we hit earlier).
             let mut blk = vec![0u8; block_pixels * self.bppb];
             for row in 0..self.bh as usize {
-                let src_off = (by as usize + row) * self.width as usize * self.bppb
-                              + bx as usize * self.bppb;
+                // Clip to the framebuffer bottom — same rationale as
+                // the RAW-fallback copy above.
+                let gy = by as usize + row;
+                if gy >= self.height as usize {
+                    continue;
+                }
+                let src_off = gy * self.width as usize * self.bppb + bx as usize * self.bppb;
                 let len = self.bw as usize * self.bppb;
                 blk[row * len..row * len + len]
                     .copy_from_slice(&raw_pixels[src_off..src_off + len]);
             }
-            copy_block_raw(&mut self.prev_frame, self.width, self.height,
-                            self.bppb, self.bw, self.bh, bx, by, &blk);
+            copy_block_raw(
+                &mut self.prev_frame,
+                self.width,
+                self.height,
+                self.bppb,
+                self.bw,
+                self.bh,
+                bx,
+                by,
+                &blk,
+            );
             bx += self.bw;
             if bx >= self.width {
                 bx = 0;
@@ -272,10 +317,8 @@ impl ZmbvEncoder {
     /// right emission path without recomputing SAD.
     fn best_motion_vector(&self, current: &[u8], bx: u16, by: u16) -> BestMotionDecision {
         let block_pixels = (self.bw as usize) * (self.bh as usize);
-        let block_bytes = block_pixels * self.bppb;
         let mv_threshold =
-            (block_pixels as u32) * MV_THRESHOLD_RATIO_NUMERATOR
-            / MV_THRESHOLD_RATIO_DENOMINATOR;
+            (block_pixels as u32) * MV_THRESHOLD_RATIO_NUMERATOR / MV_THRESHOLD_RATIO_DENOMINATOR;
 
         // ── 1) Check current vs prev_frame block (SAD at offset 0,0).
         let cur_off_0 = (by as usize * self.width as usize + bx as usize) * self.bppb;
@@ -283,21 +326,42 @@ impl ZmbvEncoder {
             let mut acc: usize = 0;
             let mut equal = true;
             for row in 0..self.bh as usize {
-                let src_off = (by as usize + row) * self.width as usize * self.bppb
-                              + bx as usize * self.bppb;
-                let len = self.bw as usize * self.bppb;
-                for b in 0..len {
-                    let diff = (current[src_off + b]).abs_diff(self.prev_frame[src_off + b]) as usize;
+                // Clip to the framebuffer bottom/right so frames
+                // smaller than the block size don't panic.
+                if by as usize + row >= self.height as usize {
+                    break;
+                }
+                let src_off =
+                    (by as usize + row) * self.width as usize * self.bppb + bx as usize * self.bppb;
+                let mut len = self.bw as usize;
+                if bx as usize + len > self.width as usize {
+                    len = self.width as usize - bx as usize;
+                }
+                let len_bytes = len * self.bppb;
+                for b in 0..len_bytes {
+                    let diff =
+                        (current[src_off + b]).abs_diff(self.prev_frame[src_off + b]) as usize;
                     acc += diff;
-                    if diff != 0 { equal = false; }
+                    if diff != 0 {
+                        equal = false;
+                    }
                 }
             }
-            if equal { 0 } else { acc }
+            if equal {
+                0
+            } else {
+                acc
+            }
         };
         let _ = cur_off_0; // silence "unused" warning
 
         if sad_zero == 0 {
-            return BestMotionDecision { dx: 0, dy: 0, sad: 0, skip: true, use_mv: false };
+            return BestMotionDecision {
+                dx: 0,
+                dy: 0,
+                skip: true,
+                use_mv: false,
+            };
         }
 
         // ── 2) Full-grid search over [-r, +r] × [-r, +r].
@@ -308,12 +372,15 @@ impl ZmbvEncoder {
 
         for dy in -r..=r {
             for dx in -r..=r {
-                if dx == 0 && dy == 0 { continue; }
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
                 let bx_src = bx as i32 + dx;
                 let by_src = by as i32 + dy;
                 let w = self.width as i32;
                 let h = self.height as i32;
-                if bx_src < 0 || by_src < 0
+                if bx_src < 0
+                    || by_src < 0
                     || bx_src + self.bw as i32 > w
                     || by_src + self.bh as i32 > h
                 {
@@ -322,12 +389,23 @@ impl ZmbvEncoder {
                 let sad: usize = {
                     let mut acc: usize = 0;
                     for row in 0..self.bh as usize {
+                        // Clip to the framebuffer bottom/right so
+                        // frames smaller than the block size don't
+                        // panic. See the `sad_zero` block above for
+                        // the same rationale.
+                        if by as usize + row >= self.height as usize {
+                            break;
+                        }
                         let cur = (by as usize + row) * self.width as usize * self.bppb
-                                  + bx as usize * self.bppb;
+                            + bx as usize * self.bppb;
                         let prv = (by_src as usize + row) * self.width as usize * self.bppb
-                                  + bx_src as usize * self.bppb;
-                        let len = self.bw as usize * self.bppb;
-                        for b in 0..len {
+                            + bx_src as usize * self.bppb;
+                        let mut len = self.bw as usize;
+                        if bx as usize + len > self.width as usize {
+                            len = self.width as usize - bx as usize;
+                        }
+                        let len_bytes = len * self.bppb;
+                        for b in 0..len_bytes {
                             acc += (current[cur + b]).abs_diff(self.prev_frame[prv + b]) as usize;
                         }
                     }
@@ -348,19 +426,22 @@ impl ZmbvEncoder {
             // Skip emission was already returned if sad_zero == 0 above; here
             // it must be positive, so fall through to delta encoding.
             BestMotionDecision {
-                dx: 0, dy: 0, sad: best_sad,
+                dx: 0,
+                dy: 0,
                 skip: false,
                 use_mv: false,
             }
         } else if (best_sad as u32) <= mv_threshold {
             BestMotionDecision {
-                dx: best_dx, dy: best_dy, sad: best_sad,
+                dx: best_dx,
+                dy: best_dy,
                 skip: false,
                 use_mv: true,
             }
         } else {
             BestMotionDecision {
-                dx: best_dx, dy: best_dy, sad: best_sad,
+                dx: best_dx,
+                dy: best_dy,
                 skip: false,
                 use_mv: false,
             }
@@ -371,7 +452,6 @@ impl ZmbvEncoder {
 struct BestMotionDecision {
     dx: i16,
     dy: i16,
-    sad: usize,
     skip: bool,
     use_mv: bool,
 }
@@ -381,6 +461,19 @@ struct BestMotionDecision {
 #[allow(dead_code)]
 impl BestMotionDecision {
     fn fields_used() {}
+}
+
+// Suppress warning when ZstdEncoder is imported but not used here — it's
+// used in the codec match path at runtime in `compress`.
+#[allow(dead_code)]
+fn _zstd_encoder_struct_use() {
+    let _: Option<ZstdEncoder<Vec<u8>>> = None;
+}
+
+// Make the helper from `decode` reachable in the public surface tests.
+#[allow(dead_code)]
+fn _block_pixel_index_reachable() -> usize {
+    block_pixel_index(4, 0, 0)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
@@ -406,7 +499,8 @@ mod tests {
 
     #[test]
     fn encode_keyframe_then_decode_matches_input_rgba() {
-        let w: u16 = 8; let h: u16 = 8;
+        let w: u16 = 8;
+        let h: u16 = 8;
         let pixels = solid_rgb565(w, h, 0xF800); // pure red.
         let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
         let chunk = enc.encode_keyframe(&pixels, None).unwrap();
@@ -419,14 +513,20 @@ mod tests {
 
     #[test]
     fn encode_keyframe_then_delta_nochange_emits_skip_bytes() {
-        let w: u16 = 8; let h: u16 = 8;
+        let w: u16 = 8;
+        let h: u16 = 8;
         let pixels = solid_rgb565(w, h, 0x07E0); // pure green.
         let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
-        enc.encode_keyframe(&pixels, None).unwrap();
+        let kf = enc.encode_keyframe(&pixels, None).unwrap();
         let delta = enc.encode_delta(&pixels).unwrap();
 
         // Decode: should still be green (delta-applied prev_frame unchanged).
+        // The decoder's `have_keyframe` flag is independent of the
+        // encoder's, so a fresh `ZmbvDecoder` must consume the keyframe
+        // chunk before it can decode the delta — otherwise it returns
+        // NoKeyframeYet.
         let mut dec = ZmbvDecoder::new(w, h, 16);
+        dec.decode(&kf, CompressionType::Zlib).unwrap();
         let frame = dec.decode(&delta, CompressionType::Zlib).unwrap();
         assert_eq!(frame.pixels, expected_rgba(w, h, 0x07E0));
     }
@@ -437,7 +537,8 @@ mod tests {
         // pattern to ensure MV finds a non-trivial offset candidate.
         // Build a row-permuted sequence: the second frame is the first
         // frame SHIFTED DOWN BY 4 ROWS, exposing a +4 MV candidate.
-        let w: u16 = 8; let h: u16 = 8;
+        let w: u16 = 8;
+        let h: u16 = 8;
         let mut f0 = vec![0u8; (w as usize) * (h as usize) * 2];
         let mut f1 = vec![0u8; (w as usize) * (h as usize) * 2];
         for y in 0..h {
@@ -445,18 +546,21 @@ mod tests {
                 let off = (y as usize * w as usize + x as usize) * 2;
                 // Row y in f0 = red if y < 4 else green.
                 let px0: u16 = if y < 4 { 0xF800 } else { 0x07E0 };
-                f0[off..off+2].copy_from_slice(&px0.to_le_bytes());
+                f0[off..off + 2].copy_from_slice(&px0.to_le_bytes());
                 // f1 = top-half swap: row 0..4 = green, row 4..8 = red.
                 let px1: u16 = if y < 4 { 0x07E0 } else { 0xF800 };
-                f1[off..off+2].copy_from_slice(&px1.to_le_bytes());
+                f1[off..off + 2].copy_from_slice(&px1.to_le_bytes());
             }
         }
 
         let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
-        enc.encode_keyframe(&f0, None).unwrap();
+        let kf = enc.encode_keyframe(&f0, None).unwrap();
         let delta = enc.encode_delta(&f1).unwrap();
 
         let mut dec = ZmbvDecoder::new(w, h, 16);
+        // See encode_keyframe_then_delta_nochange_emits_skip_bytes for
+        // why the decoder must consume the keyframe before the delta.
+        dec.decode(&kf, CompressionType::Zlib).unwrap();
         let decoded = dec.decode(&delta, CompressionType::Zlib).unwrap();
 
         // Round-trip: decoded frame should match f1 RGBA.
@@ -466,7 +570,8 @@ mod tests {
 
     #[test]
     fn encode_round_trip_2kf_3dts_pixels_unchanged() {
-        let w: u16 = 8; let h: u16 = 8;
+        let w: u16 = 8;
+        let h: u16 = 8;
         let mut sequence = Vec::new();
         // Generate 5 frames: solid red, then 2 mutated reds, then a new
         // keyframe (solid green), then a final mutated green.
@@ -511,11 +616,14 @@ mod tests {
 
     #[test]
     fn encode_8bpp_keyframe_carries_palette_in_wire() {
-        let w: u16 = 8; let h: u16 = 8;
+        let w: u16 = 8;
+        let h: u16 = 8;
         let mut palette = [0u8; 768];
-        palette[0..3].copy_from_slice(&[255, 0, 0]);   // red
-        palette[1*3..1*3+3].copy_from_slice(&[0, 255, 0]); // green
-        let pixels: Vec<u8> = (0..w as usize * h as usize).map(|i| (i % 2) as u8).collect();
+        palette[0..3].copy_from_slice(&[255, 0, 0]); // red
+        palette[3..3 + 3].copy_from_slice(&[0, 255, 0]); // green
+        let pixels: Vec<u8> = (0..w as usize * h as usize)
+            .map(|i| (i % 2) as u8)
+            .collect();
 
         let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Pal8, CompressionType::Zlib);
         let chunk = enc.encode_keyframe(&pixels, Some(&palette)).unwrap();
@@ -564,12 +672,15 @@ mod tests {
 
     #[test]
     fn encode_then_decode_round_trip_32bpp_pixels_unchanged() {
-        let w: u16 = 8; let h: u16 = 8;
-        let pixels_xrgb: Vec<u8> = (0..w as usize * h as usize).flat_map(|i| {
-            // XRGB LE = [B, G, R, 0]: bytes [0x10, 0x20, 0x30, 0x00] etc.
-            let g = (i * 7) as u8;
-            [g, g.wrapping_mul(2), g.wrapping_mul(3), 0x00]
-        }).collect();
+        let w: u16 = 8;
+        let h: u16 = 8;
+        let pixels_xrgb: Vec<u8> = (0..w as usize * h as usize)
+            .flat_map(|i| {
+                // XRGB LE = [B, G, R, 0]: bytes [0x10, 0x20, 0x30, 0x00] etc.
+                let g = (i * 7) as u8;
+                [g, g.wrapping_mul(2), g.wrapping_mul(3), 0x00]
+            })
+            .collect();
         let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Xrgb8888, CompressionType::Zlib);
         let chunk_kf = enc.encode_keyframe(&pixels_xrgb, None).unwrap();
         let delta_chunk = enc.encode_delta(&pixels_xrgb).unwrap();
@@ -586,11 +697,12 @@ mod tests {
     #[test]
     fn encode_three_bbps_with_one_pixel_diff_round_trip_pixels_match() {
         // 15bpp: solid filled frame, change pixel (0,0), verify round-trip.
-        let w: u16 = 8; let h: u16 = 8;
+        let w: u16 = 8;
+        let h: u16 = 8;
         let mut pixels = vec![0u8; (w as usize) * (h as usize) * 2];
         for i in 0..(w as usize * h as usize) {
             let px: u16 = 0x7FFF;
-            pixels[i*2..i*2+2].copy_from_slice(&px.to_le_bytes());
+            pixels[i * 2..i * 2 + 2].copy_from_slice(&px.to_le_bytes());
         }
         let mut one_diff = pixels.clone();
         let px_diff: u16 = 0x0001;
@@ -614,34 +726,25 @@ mod tests {
     fn encode_delta_with_subpixel_pattern_uses_xor_or_raw() {
         // Build a framebuffer where 50% of pixels differ between f0 and f1.
         // The encoder must NOT emit a Skip opcode; it must emit XOR or RAW.
-        let w: u16 = 8; let h: u16 = 8;
+        let w: u16 = 8;
+        let h: u16 = 8;
         let make = |c: u8| -> Vec<u8> {
-            (0..w as usize * h as usize).flat_map(|i| {
-                if i % 2 == 0 { [c, c.wrapping_mul(2)] } else { [c, c.wrapping_mul(2)] }
-            }).collect()
+            (0..w as usize * h as usize)
+                .flat_map(|_i| [c, c.wrapping_mul(2)])
+                .collect()
         };
         let f0 = make(0x00);
         let f1 = make(0xFF);
         let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
-        enc.encode_keyframe(&f0, None).unwrap();
+        let kf = enc.encode_keyframe(&f0, None).unwrap();
         let delta = enc.encode_delta(&f1).unwrap();
 
         let mut dec = ZmbvDecoder::new(w, h, 16);
+        // See encode_keyframe_then_delta_nochange_emits_skip_bytes for
+        // why the decoder must consume the keyframe before the delta.
+        dec.decode(&kf, CompressionType::Zlib).unwrap();
         let f1_decoded = dec.decode(&delta, CompressionType::Zlib).unwrap();
         let exp = raw_to_rgba(&f1, 16, &[0u8; 768]);
         assert_eq!(f1_decoded.pixels, exp);
     }
-}
-
-// Suppress warning when ZstdEncoder is imported but not used here — it's
-// used in the codec match path at runtime in `compress`.
-#[allow(dead_code)]
-fn _zstd_encoder_struct_use() {
-    let _: Option<ZstdEncoder<Vec<u8>>> = None;
-}
-
-// Make the helper from `decode` reachable in the public surface tests.
-#[allow(dead_code)]
-fn _block_pixel_index_reachable() -> usize {
-    block_pixel_index(4, 0, 0)
 }

@@ -85,7 +85,7 @@ impl PixelFormat {
             "pal8" => Some(Self::Pal8),
             "rgb555le" => Some(Self::Rgb555),
             "rgb565le" => Some(Self::Rgb565),
-            "bgra" => Some(Self::Xrgb8888),
+            "bgra" | "bgr0" => Some(Self::Xrgb8888),
             _ => None,
         }
     }
@@ -105,7 +105,9 @@ impl TryFrom<u8> for PixelFormat {
 }
 
 impl From<PixelFormat> for u8 {
-    fn from(v: PixelFormat) -> Self { v as u8 }
+    fn from(v: PixelFormat) -> Self {
+        v as u8
+    }
 }
 
 // ── CompressionType ───────────────────────────────────────────────────────
@@ -129,7 +131,11 @@ impl TryFrom<u8> for CompressionType {
     }
 }
 
-impl From<CompressionType> for u8 { fn from(v: CompressionType) -> Self { v as u8 } }
+impl From<CompressionType> for u8 {
+    fn from(v: CompressionType) -> Self {
+        v as u8
+    }
+}
 
 // ── AudioCodec ────────────────────────────────────────────────────────────
 
@@ -142,11 +148,19 @@ pub enum AudioCodec {
 impl TryFrom<u8> for AudioCodec {
     type Error = ();
     fn try_from(v: u8) -> Result<Self, Self::Error> {
-        match v { 0x00 => Ok(Self::None), 0x01 => Ok(Self::Flac), _ => Err(()) }
+        match v {
+            0x00 => Ok(Self::None),
+            0x01 => Ok(Self::Flac),
+            _ => Err(()),
+        }
     }
 }
 
-impl From<AudioCodec> for u8 { fn from(v: AudioCodec) -> Self { v as u8 } }
+impl From<AudioCodec> for u8 {
+    fn from(v: AudioCodec) -> Self {
+        v as u8
+    }
+}
 
 // ── Framerate ─────────────────────────────────────────────────────────────
 
@@ -202,12 +216,21 @@ impl HeaderFlags {
     pub const EMPTY: Self = Self(0);
     pub const FOOTER_PRESENT: Self = Self(FLAG_FOOTER_INDEX_PRESENT);
 
-    pub fn from_byte(b: u8) -> Self { Self(b) }
-    pub fn as_byte(self) -> u8 { self.0 }
-    pub fn has_footer_index(self) -> bool { (self.0 & FLAG_FOOTER_INDEX_PRESENT) != 0 }
+    pub fn from_byte(b: u8) -> Self {
+        Self(b)
+    }
+    pub fn as_byte(self) -> u8 {
+        self.0
+    }
+    pub fn has_footer_index(self) -> bool {
+        (self.0 & FLAG_FOOTER_INDEX_PRESENT) != 0
+    }
     pub fn with_footer_index(self, on: bool) -> Self {
-        if on { Self(self.0 | FLAG_FOOTER_INDEX_PRESENT) }
-        else   { Self(self.0 & !FLAG_FOOTER_INDEX_PRESENT) }
+        if on {
+            Self(self.0 | FLAG_FOOTER_INDEX_PRESENT)
+        } else {
+            Self(self.0 & !FLAG_FOOTER_INDEX_PRESENT)
+        }
     }
 }
 
@@ -235,10 +258,14 @@ impl ZmbzHeader {
     pub fn read(mut reader: impl Read) -> Result<Self, ZmbzError> {
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic)?;
-        if magic != MAGIC { return Err(ZmbzError::BadMagic(magic)); }
+        if magic != MAGIC {
+            return Err(ZmbzError::BadMagic(magic));
+        }
 
         let version = reader.read_u16::<LittleEndian>()?;
-        if version != VERSION { return Err(ZmbzError::UnsupportedVersion(version)); }
+        if version != VERSION {
+            return Err(ZmbzError::UnsupportedVersion(version));
+        }
 
         let width = reader.read_u16::<LittleEndian>()?;
         let height = reader.read_u16::<LittleEndian>()?;
@@ -260,7 +287,10 @@ impl ZmbzHeader {
 
         let fr_num = reader.read_u32::<LittleEndian>()?;
         let fr_den = reader.read_u32::<LittleEndian>()?;
-        let framerate = Framerate { num: fr_num, den: fr_den };
+        let framerate = Framerate {
+            num: fr_num,
+            den: fr_den,
+        };
 
         let frame_count = reader.read_u32::<LittleEndian>()?;
         let flags_byte = reader.read_u8()?;
@@ -269,9 +299,17 @@ impl ZmbzHeader {
         let audio_bits_per_sample = reader.read_u8()?;
 
         Ok(ZmbzHeader {
-            width, height, pixel_format, compression, audio_codec,
-            audio_channels, audio_sample_rate, framerate, frame_count,
-            flags, audio_bits_per_sample,
+            width,
+            height,
+            pixel_format,
+            compression,
+            audio_codec,
+            audio_channels,
+            audio_sample_rate,
+            framerate,
+            frame_count,
+            flags,
+            audio_bits_per_sample,
         })
     }
 
@@ -304,13 +342,17 @@ mod tests {
 
     fn sample() -> ZmbzHeader {
         ZmbzHeader {
-            width: 320, height: 200,
+            width: 320,
+            height: 200,
             pixel_format: PixelFormat::Rgb565,
             compression: CompressionType::Zlib,
             audio_codec: AudioCodec::Flac,
             audio_channels: 2,
             audio_sample_rate: 44_100,
-            framerate: Framerate { num: 5012, den: 100 },
+            framerate: Framerate {
+                num: 5012,
+                den: 100,
+            },
             frame_count: 0,
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 16,
@@ -338,13 +380,20 @@ mod tests {
     #[test]
     fn header_layout_byte_for_byte() {
         let h = ZmbzHeader {
-            width: 320, height: 200,
+            width: 320,
+            height: 200,
             pixel_format: PixelFormat::Rgb565,
             compression: CompressionType::Zlib,
             audio_codec: AudioCodec::Flac,
-            audio_channels: 2, audio_sample_rate: 44_100,
-            framerate: Framerate { num: 5012, den: 100 },
-            frame_count: 5, flags: HeaderFlags::EMPTY, audio_bits_per_sample: 16,
+            audio_channels: 2,
+            audio_sample_rate: 44_100,
+            framerate: Framerate {
+                num: 5012,
+                den: 100,
+            },
+            frame_count: 5,
+            flags: HeaderFlags::EMPTY,
+            audio_bits_per_sample: 16,
         };
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
@@ -366,11 +415,20 @@ mod tests {
         // 0x0D channels = 2
         assert_eq!(buf[13], 2);
         // 0x0E..0x12 sample rate 44100 = 0x0000AC44 LE
-        assert_eq!(u32::from_le_bytes([buf[14], buf[15], buf[16], buf[17]]), 44_100);
+        assert_eq!(
+            u32::from_le_bytes([buf[14], buf[15], buf[16], buf[17]]),
+            44_100
+        );
         // 0x12..0x16 framerate.num = 5012 = 0x1394
-        assert_eq!(u32::from_le_bytes([buf[18], buf[19], buf[20], buf[21]]), 5012);
+        assert_eq!(
+            u32::from_le_bytes([buf[18], buf[19], buf[20], buf[21]]),
+            5012
+        );
         // 0x16..0x1A framerate.den = 100
-        assert_eq!(u32::from_le_bytes([buf[22], buf[23], buf[24], buf[25]]), 100);
+        assert_eq!(
+            u32::from_le_bytes([buf[22], buf[23], buf[24], buf[25]]),
+            100
+        );
         // 0x1A..0x1E frame_count = 5
         assert_eq!(u32::from_le_bytes([buf[26], buf[27], buf[28], buf[29]]), 5);
         // 0x1E flags
@@ -417,6 +475,10 @@ mod tests {
         let mut buf = vec![0u8; HEADER_SIZE];
         buf[..4].copy_from_slice(&MAGIC);
         buf[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        buf[10] = 0x10; // PixelFormat::Rgb565 — must be valid or the header
+                        // constructor returns UnknownPixelFormat before it
+                        // ever inspects the audio codec byte.
+        buf[11] = 0x00; // CompressionType::Zlib
         buf[12] = 0xAB;
         match ZmbzHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::UnknownAudioCodec(0xAB)) => {}
@@ -438,31 +500,56 @@ mod tests {
 
     #[test]
     fn pixel_format_bpp_and_bytes() {
-        assert_eq!(PixelFormat::Pal8.bpp(), 8);     assert_eq!(PixelFormat::Pal8.bpp_bytes(), 1);
-        assert_eq!(PixelFormat::Rgb555.bpp(), 15);  assert_eq!(PixelFormat::Rgb555.bpp_bytes(), 2);
-        assert_eq!(PixelFormat::Rgb565.bpp(), 16);  assert_eq!(PixelFormat::Rgb565.bpp_bytes(), 2);
-        assert_eq!(PixelFormat::Xrgb8888.bpp(), 32);assert_eq!(PixelFormat::Xrgb8888.bpp_bytes(), 4);
+        assert_eq!(PixelFormat::Pal8.bpp(), 8);
+        assert_eq!(PixelFormat::Pal8.bpp_bytes(), 1);
+        assert_eq!(PixelFormat::Rgb555.bpp(), 15);
+        assert_eq!(PixelFormat::Rgb555.bpp_bytes(), 2);
+        assert_eq!(PixelFormat::Rgb565.bpp(), 16);
+        assert_eq!(PixelFormat::Rgb565.bpp_bytes(), 2);
+        assert_eq!(PixelFormat::Xrgb8888.bpp(), 32);
+        assert_eq!(PixelFormat::Xrgb8888.bpp_bytes(), 4);
     }
 
     #[test]
     fn pixel_format_from_pix_fmt() {
-        assert_eq!(PixelFormat::from_pix_fmt("pal8"),     Some(PixelFormat::Pal8));
-        assert_eq!(PixelFormat::from_pix_fmt("rgb555le"), Some(PixelFormat::Rgb555));
-        assert_eq!(PixelFormat::from_pix_fmt("rgb565le"), Some(PixelFormat::Rgb565));
-        assert_eq!(PixelFormat::from_pix_fmt("bgra"),     Some(PixelFormat::Xrgb8888));
-        assert_eq!(PixelFormat::from_pix_fmt("yuv420p"),  None);
+        assert_eq!(PixelFormat::from_pix_fmt("pal8"), Some(PixelFormat::Pal8));
+        assert_eq!(
+            PixelFormat::from_pix_fmt("rgb555le"),
+            Some(PixelFormat::Rgb555)
+        );
+        assert_eq!(
+            PixelFormat::from_pix_fmt("rgb565le"),
+            Some(PixelFormat::Rgb565)
+        );
+        assert_eq!(
+            PixelFormat::from_pix_fmt("bgra"),
+            Some(PixelFormat::Xrgb8888)
+        );
+        assert_eq!(PixelFormat::from_pix_fmt("yuv420p"), None);
     }
 
     #[test]
     fn framerate_hz_ntsc() {
-        let f = Framerate { num: 30000, den: 1001 };
+        let f = Framerate {
+            num: 30000,
+            den: 1001,
+        };
         assert!((f.hz() - 29.97).abs() < 0.01);
-        assert_eq!(f, Framerate { num: 30000, den: 1001 });
+        assert_eq!(
+            f,
+            Framerate {
+                num: 30000,
+                den: 1001
+            }
+        );
     }
 
     #[test]
     fn framerate_50_12() {
-        let f = Framerate { num: 5012, den: 100 };
+        let f = Framerate {
+            num: 5012,
+            den: 100,
+        };
         assert!((f.hz() - 50.12).abs() < 0.001);
     }
 

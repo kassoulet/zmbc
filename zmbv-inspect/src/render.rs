@@ -49,6 +49,11 @@ fn upscale_nn(rgba: &[u8], width: u32, height: u32, scale: u32) -> (Vec<u8>, u32
 
 fn draw_overlay(buf: &mut [u8], out_w: u32, out_h: u32, blocks: &[BlockInfo], scale: u32) {
     let scale = scale as i64;
+    let mut canvas = Canvas {
+        buf,
+        w: out_w,
+        h: out_h,
+    };
     for b in blocks {
         let moved = b.dx != 0 || b.dy != 0;
         let color = if b.has_diff {
@@ -63,30 +68,39 @@ fn draw_overlay(buf: &mut [u8], out_w: u32, out_h: u32, blocks: &[BlockInfo], sc
         let y0 = b.y as i64 * scale;
         let rw = b.w as i64 * scale;
         let rh = b.h as i64 * scale;
-        draw_rect_outline(buf, out_w, out_h, x0, y0, rw, rh, OUTLINE_THICKNESS, color);
+        draw_rect_outline(&mut canvas, x0, y0, rw, rh, OUTLINE_THICKNESS, color);
 
         if moved {
             let cx = x0 + rw / 2;
             let cy = y0 + rh / 2;
             let ex = cx + b.dx as i64 * scale;
             let ey = cy + b.dy as i64 * scale;
-            draw_line(buf, out_w, out_h, cx, cy, ex, ey, VECTOR_COLOR);
+            draw_line(&mut canvas, cx, cy, ex, ey, VECTOR_COLOR);
         }
     }
 }
 
-fn set_px(buf: &mut [u8], w: u32, h: u32, x: i64, y: i64, color: [u8; 4]) {
-    if x < 0 || y < 0 || x as u32 >= w || y as u32 >= h {
-        return;
+/// Pixel-buffer + dimensions context shared by every draw helper in this
+/// module. Groups the canvas state so individual draw functions stay under
+/// clippy's `too_many_arguments` threshold without an `#[allow(...)]`.
+struct Canvas<'a> {
+    buf: &'a mut [u8],
+    w: u32,
+    h: u32,
+}
+
+impl Canvas<'_> {
+    fn set_px(&mut self, x: i64, y: i64, color: [u8; 4]) {
+        if x < 0 || y < 0 || x as u32 >= self.w || y as u32 >= self.h {
+            return;
+        }
+        let idx = (y as u32 * self.w + x as u32) as usize * 4;
+        self.buf[idx..idx + 4].copy_from_slice(&color);
     }
-    let idx = (y as u32 * w + x as u32) as usize * 4;
-    buf[idx..idx + 4].copy_from_slice(&color);
 }
 
 fn draw_rect_outline(
-    buf: &mut [u8],
-    w: u32,
-    h: u32,
+    canvas: &mut Canvas<'_>,
     x0: i64,
     y0: i64,
     rw: i64,
@@ -99,20 +113,20 @@ fn draw_rect_outline(
     }
     for t in 0..thickness.min(rh) {
         for x in x0..x0 + rw {
-            set_px(buf, w, h, x, y0 + t, color);
-            set_px(buf, w, h, x, y0 + rh - 1 - t, color);
+            canvas.set_px(x, y0 + t, color);
+            canvas.set_px(x, y0 + rh - 1 - t, color);
         }
     }
     for t in 0..thickness.min(rw) {
         for y in y0..y0 + rh {
-            set_px(buf, w, h, x0 + t, y, color);
-            set_px(buf, w, h, x0 + rw - 1 - t, y, color);
+            canvas.set_px(x0 + t, y, color);
+            canvas.set_px(x0 + rw - 1 - t, y, color);
         }
     }
 }
 
 /// Bresenham line, used to sketch each moved block's motion vector.
-fn draw_line(buf: &mut [u8], w: u32, h: u32, x0: i64, y0: i64, x1: i64, y1: i64, color: [u8; 4]) {
+fn draw_line(canvas: &mut Canvas<'_>, x0: i64, y0: i64, x1: i64, y1: i64, color: [u8; 4]) {
     let (mut x0, mut y0) = (x0, y0);
     let dx = (x1 - x0).abs();
     let dy = (y1 - y0).abs();
@@ -121,7 +135,7 @@ fn draw_line(buf: &mut [u8], w: u32, h: u32, x0: i64, y0: i64, x1: i64, y1: i64,
     let mut err = dx - dy;
 
     loop {
-        set_px(buf, w, h, x0, y0, color);
+        canvas.set_px(x0, y0, color);
         if x0 == x1 && y0 == y1 {
             break;
         }
