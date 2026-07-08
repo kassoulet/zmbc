@@ -1,19 +1,20 @@
 /**
- * WebGL renderer with nearest-neighbor sampling and optional CRT overlay.
+ * WebGL renderer with nearest-neighbor sampling and CRT preset passthrough.
  */
-import { CRT_FRAGMENT, CRT_VERTEX, NEAREST_FRAGMENT, NEAREST_VERTEX } from "./shaders";
+import { CRTPreset, CRT_VERTEX, crtFragmentShader, NEAREST_FRAGMENT, NEAREST_VERTEX } from "./shaders";
 
 export class Renderer {
   private gl: WebGL2RenderingContext;
   private mainProgram: WebGLProgram;
-  private crtProgram: WebGLProgram;
+  /** CRT programs keyed by preset name. */
+  private crtPrograms: Map<string, WebGLProgram> = new Map();
   private texture: WebGLTexture;
   private vao: WebGLVertexArrayObject;
   private canvas: HTMLCanvasElement;
   private videoW = 0;
   private videoH = 0;
 
-  public crtEnabled = false;
+  public crtPreset: CRTPreset = "off";
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", { antialias: false, preserveDrawingBuffer: false });
@@ -22,7 +23,15 @@ export class Renderer {
     this.canvas = canvas;
 
     this.mainProgram = compileProgram(gl, NEAREST_VERTEX, NEAREST_FRAGMENT);
-    this.crtProgram = compileProgram(gl, CRT_VERTEX, CRT_FRAGMENT);
+
+    // Compile all CRT preset programs at load time.
+    for (const preset of ["scanline", "shadow-mask", "aperture-grille", "phosphor-rgb"] as CRTPreset[]) {
+      const fs = crtFragmentShader(preset);
+      if (fs) {
+        const prog = compileProgram(gl, CRT_VERTEX, fs);
+        this.crtPrograms.set(preset, prog);
+      }
+    }
 
     // VAO for fullscreen quad
     this.vao = gl.createVertexArray()!;
@@ -112,10 +121,10 @@ export class Renderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
 
-    if (this.crtEnabled) {
-      gl.useProgram(this.crtProgram);
-      gl.uniform2f(gl.getUniformLocation(this.crtProgram, "u_resolution")!, cw, ch);
-      gl.uniform1i(gl.getUniformLocation(this.crtProgram, "u_texture")!, 0);
+    const crtProg = this.crtPrograms.get(this.crtPreset);
+    if (crtProg) {
+      gl.useProgram(crtProg);
+      gl.uniform1i(gl.getUniformLocation(crtProg, "u_texture")!, 0);
     } else {
       gl.useProgram(this.mainProgram);
       gl.uniform1i(gl.getUniformLocation(this.mainProgram, "u_texture")!, 0);

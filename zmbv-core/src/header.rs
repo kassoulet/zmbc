@@ -12,10 +12,10 @@ pub const MAGIC: [u8; 4] = *b"ZMBZ";
 
 /// Current file-format version encoded as a little-endian u16.
 ///
-/// Byte layout is `[0x00, 0x01]` → LE value `0x0100` = version 1.
+/// Byte layout is `[0x01, 0x00]` → u16 LE value `1` = version 1.
 /// SPEC §3.1 mandates `Version` stays at 1 — there are no
 /// back-compatibility shims for older `.zmbz` files.
-pub const VERSION: u16 = 0x0100;
+pub const VERSION: u16 = 1;
 
 /// Size of the fixed ZMBZ header in bytes (SPEC §3.1).
 ///
@@ -56,6 +56,8 @@ pub enum PixelFormat {
     Rgb555 = 0x0F,
     /// 16-bit RGB565 (R=5, G=6, B=5).
     Rgb565 = 0x10,
+    /// 24-bit RGB888 (BGR byte order on disk; A filled to `0xFF` on read).
+    Rgb888 = 0x18,
     /// 32-bit XRGB (BGRA LE on disk; A filled in to `0xFF` on read).
     Xrgb8888 = 0x20,
 }
@@ -67,6 +69,7 @@ impl PixelFormat {
             Self::Pal8 => 8,
             Self::Rgb555 => 15,
             Self::Rgb565 => 16,
+            Self::Rgb888 => 24,
             Self::Xrgb8888 => 32,
         }
     }
@@ -75,6 +78,7 @@ impl PixelFormat {
         match self {
             Self::Pal8 => 1,
             Self::Rgb555 | Self::Rgb565 => 2,
+            Self::Rgb888 => 3,
             Self::Xrgb8888 => 4,
         }
     }
@@ -85,6 +89,7 @@ impl PixelFormat {
             "pal8" => Some(Self::Pal8),
             "rgb555le" => Some(Self::Rgb555),
             "rgb565le" => Some(Self::Rgb565),
+            "bgr24" => Some(Self::Rgb888),
             "bgra" | "bgr0" => Some(Self::Xrgb8888),
             _ => None,
         }
@@ -98,6 +103,7 @@ impl TryFrom<u8> for PixelFormat {
             0x08 => Ok(Self::Pal8),
             0x0F => Ok(Self::Rgb555),
             0x10 => Ok(Self::Rgb565),
+            0x18 => Ok(Self::Rgb888),
             0x20 => Ok(Self::Xrgb8888),
             _ => Err(()),
         }
@@ -143,6 +149,8 @@ impl From<CompressionType> for u8 {
 pub enum AudioCodec {
     None = 0x00,
     Flac = 0x01,
+    Pcm = 0x02,
+    Opus = 0x03,
 }
 
 impl TryFrom<u8> for AudioCodec {
@@ -151,6 +159,8 @@ impl TryFrom<u8> for AudioCodec {
         match v {
             0x00 => Ok(Self::None),
             0x01 => Ok(Self::Flac),
+            0x02 => Ok(Self::Pcm),
+            0x03 => Ok(Self::Opus),
             _ => Err(()),
         }
     }
@@ -188,11 +198,12 @@ impl Framerate {
     }
 
     /// Returns Err if `num == 0 || den == 0` (illegal framerate).
-    /// Most callers (CLI parser, write paths) already reject zero before
-    /// reaching this; it's here for completeness on read-side validation.
     pub fn validate(self) -> Result<(), ZmbzError> {
         if self.num == 0 || self.den == 0 {
-            return Err(ZmbzError::UnsupportedVersion(0));
+            return Err(ZmbzError::InvalidFramerate {
+                num: self.num,
+                den: self.den,
+            });
         }
         Ok(())
     }
@@ -298,6 +309,30 @@ impl ZmbzHeader {
 
         let audio_bits_per_sample = reader.read_u8()?;
 
+        // ── §3.2 validation: reject zero dimensions, bad framerate, and
+        //    mismatched audio params before returning the header.
+        if width == 0 || height == 0 {
+            return Err(ZmbzError::InvalidDimensions { width, height });
+        }
+        framerate.validate()?;
+        if audio_codec == AudioCodec::None
+            && (audio_channels != 0 || audio_sample_rate != 0 || audio_bits_per_sample != 0)
+        {
+            return Err(ZmbzError::InvalidAudioParams {
+                channels: audio_channels,
+                sample_rate: audio_sample_rate,
+                bits: audio_bits_per_sample,
+            });
+        }
+        // PCM requires bits-per-sample > 0 (typically 8, 16, 24, or 32).
+        if audio_codec == AudioCodec::Pcm && audio_bits_per_sample == 0 {
+            return Err(ZmbzError::InvalidAudioParams {
+                channels: audio_channels,
+                sample_rate: audio_sample_rate,
+                bits: audio_bits_per_sample,
+            });
+        }
+
         Ok(ZmbzHeader {
             width,
             height,
@@ -363,7 +398,7 @@ mod tests {
     fn header_size_is_32() {
         assert_eq!(HEADER_SIZE, 32);
         assert_eq!(MAGIC, *b"ZMBZ");
-        assert_eq!(VERSION, 0x0100);
+        assert_eq!(VERSION, 1);
         assert_eq!(FLAG_FOOTER_INDEX_PRESENT, 0x01);
     }
 
@@ -375,6 +410,18 @@ mod tests {
         assert_eq!(buf.len(), HEADER_SIZE);
         let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
         assert_eq!(parsed, h);
+    }
+
+    #[test]
+    fn pixel_format_rgb888_round_trips() {
+        assert_eq!(PixelFormat::Rgb888 as u8, 0x18);
+        assert_eq!(PixelFormat::Rgb888.bpp(), 24);
+        assert_eq!(PixelFormat::Rgb888.bpp_bytes(), 3);
+        assert_eq!(PixelFormat::try_from(0x18u8), Ok(PixelFormat::Rgb888));
+        assert_eq!(
+            PixelFormat::from_pix_fmt("bgr24"),
+            Some(PixelFormat::Rgb888)
+        );
     }
 
     #[test]
@@ -400,8 +447,8 @@ mod tests {
 
         // 0x00..0x04 magic
         assert_eq!(&buf[0..4], b"ZMBZ");
-        // 0x04..0x06 version: 0x0100 LE → [0x00, 0x01]
-        assert_eq!(u16::from_le_bytes([buf[4], buf[5]]), 0x0100);
+        // 0x04..0x06 version: 1 LE → [0x01, 0x00]
+        assert_eq!(u16::from_le_bytes([buf[4], buf[5]]), 1);
         // 0x06..0x08 width 320
         assert_eq!(u16::from_le_bytes([buf[6], buf[7]]), 320);
         // 0x08..0x0A height 200
@@ -459,6 +506,84 @@ mod tests {
     }
 
     #[test]
+    fn header_zero_width_rejected() {
+        let mut h = sample();
+        h.width = 0;
+        let mut buf = Vec::new();
+        h.write(&mut buf).unwrap();
+        match ZmbzHeader::read(Cursor::new(&buf)) {
+            Err(ZmbzError::InvalidDimensions {
+                width: 0,
+                height: _,
+            }) => {}
+            other => panic!("expected InvalidDimensions, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_zero_height_rejected() {
+        let mut h = sample();
+        h.height = 0;
+        let mut buf = Vec::new();
+        h.write(&mut buf).unwrap();
+        match ZmbzHeader::read(Cursor::new(&buf)) {
+            Err(ZmbzError::InvalidDimensions {
+                width: _,
+                height: 0,
+            }) => {}
+            other => panic!("expected InvalidDimensions, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_zero_framerate_rejected() {
+        // num = 0
+        let mut h = sample();
+        h.framerate.num = 0;
+        let mut buf = Vec::new();
+        h.write(&mut buf).unwrap();
+        match ZmbzHeader::read(Cursor::new(&buf)) {
+            Err(ZmbzError::InvalidFramerate { num: 0, den: _ }) => {}
+            other => panic!("expected InvalidFramerate, got {other:?}"),
+        }
+
+        // den = 0
+        let mut h = sample();
+        h.framerate.den = 0;
+        let mut buf = Vec::new();
+        h.write(&mut buf).unwrap();
+        match ZmbzHeader::read(Cursor::new(&buf)) {
+            Err(ZmbzError::InvalidFramerate { num: _, den: 0 }) => {}
+            other => panic!("expected InvalidFramerate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_audio_params_must_be_zero_when_codec_none() {
+        let mut h = sample();
+        h.audio_codec = AudioCodec::None;
+        // audio_channels is 2 from sample() — should be rejected.
+        let mut buf = Vec::new();
+        h.write(&mut buf).unwrap();
+        match ZmbzHeader::read(Cursor::new(&buf)) {
+            Err(ZmbzError::InvalidAudioParams { .. }) => {}
+            other => panic!("expected InvalidAudioParams, got {other:?}"),
+        }
+
+        // Now zero out audio params — should be accepted.
+        h.audio_channels = 0;
+        h.audio_sample_rate = 0;
+        h.audio_bits_per_sample = 0;
+        let mut buf2 = Vec::new();
+        h.write(&mut buf2).unwrap();
+        let parsed = ZmbzHeader::read(Cursor::new(&buf2)).unwrap();
+        assert_eq!(parsed.audio_codec, AudioCodec::None);
+        assert_eq!(parsed.audio_channels, 0);
+        assert_eq!(parsed.audio_sample_rate, 0);
+        assert_eq!(parsed.audio_bits_per_sample, 0);
+    }
+
+    #[test]
     fn header_unknown_pixel_format() {
         let mut buf = vec![0u8; HEADER_SIZE];
         buf[..4].copy_from_slice(&MAGIC);
@@ -496,6 +621,27 @@ mod tests {
         let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
         assert!(parsed.flags.has_footer_index());
         assert_eq!(parsed.flags, HeaderFlags::FOOTER_PRESENT);
+    }
+
+    #[test]
+    fn header_pcm_requires_bits_per_sample() {
+        let mut h = sample();
+        h.audio_codec = AudioCodec::Pcm;
+        h.audio_bits_per_sample = 0;
+        let mut buf = Vec::new();
+        h.write(&mut buf).unwrap();
+        match ZmbzHeader::read(Cursor::new(&buf)) {
+            Err(ZmbzError::InvalidAudioParams { bits: 0, .. }) => {}
+            other => panic!("expected InvalidAudioParams for PCM with bits=0, got {other:?}"),
+        }
+
+        // PCM with bits=16 should be accepted.
+        h.audio_bits_per_sample = 16;
+        let mut buf2 = Vec::new();
+        h.write(&mut buf2).unwrap();
+        let parsed = ZmbzHeader::read(Cursor::new(&buf2)).unwrap();
+        assert_eq!(parsed.audio_codec, AudioCodec::Pcm);
+        assert_eq!(parsed.audio_bits_per_sample, 16);
     }
 
     #[test]

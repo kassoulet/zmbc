@@ -14,19 +14,67 @@
 //!     For each block, top-to-bottom, left-to-right:
 //!       opcode = byte
 //!       0x00 SKIP            — no payload, dst block keeps prev (init to prev_frame).
-//!       0x01 MOTION_VECTOR   — followed by 2 signed bytes (dx+128, dy+128).//!        0x02 XOR_DELTA       — followed by:
-//!                              u16 LE record_count
-//!                              record_count × [u16 LE pixel_index, bppb bytes]
-//!                              Each record gives the absolute block-local pixel
-//!                              index to patch plus the new pixel bytes; the
-//!                              encoder emits these in arbitrary order.//!        0x03 RAW             — followed by bw*bh*bppb raw bytes (dst = src).
-//!        0x04 RESERVED        — DOSBox/FFmpeg LZ rare; rejected as malformed.
+//!       0x01 MOTION_VECTOR   — followed by 2 signed bytes (dx+128, dy+128).
+//!       0x02 XOR_DELTA       — followed by:
+//!                             u16 LE record_count
+//!                             record_count × [u16 LE pixel_index, bppb bytes]
+//!                             Each record gives the absolute block-local pixel
+//!                             index to patch plus the new pixel bytes; the
+//!                             encoder emits these in arbitrary order.
+//!       0x03 RAW             — followed by bw*bh*bppb raw bytes (dst = src).
+//!       0x04 RESERVED        — LZ-compressed raw (rejected as malformed).
 //! ```
 //!
-//! Block dimensions per bpp (matches FFmpeg `libavcodec/zmbv.c`):
+//! Block dimensions per bpp:
 //! - 8 bpp  → 8 × 8 = 64 pixel-index bytes per block.
 //! - 15/16  → 4 × 4 = 32 bytes (bppb = 2).
 //! - 32 bpp → 4 × 4 = 64 bytes (bppb = 4).
+//!
+//! ## Planar keyframe layout (FH.6)
+//!
+//! For byte-per-channel formats (RGB888, XRGB8888), keyframe bodies are stored
+//! as separate R, G, B planes. If flags bit 2 (`SUB_FILTER_FLAG`) is set, each
+//! plane is PNG-Sub filtered (per-row `diff = byte − left`). The decoder
+//! reverses the filter and de-planarizes before writing `prev_frame`.
+//! Packed formats (RGB555, RGB565) and all delta frames are unaffected.
+
+/// Bit 2 of the inner keyframe flags byte — planar body is PNG-Sub filtered.
+pub const SUB_FILTER_FLAG: u8 = 0x04;
+
+/// Reverse the PNG-Sub filter on a single plane of `width` pixels.
+/// raw[0] = filtered[0]; raw[i] = filtered[i] + raw[i−1] (wrapping u8).
+pub fn reverse_sub_filter_plane(plane: &mut [u8], width: usize, height: usize) {
+    for row in 0..height {
+        let start = row * width;
+        let row_slice = &mut plane[start..start + width];
+        for i in 1..width {
+            row_slice[i] = row_slice[i].wrapping_add(row_slice[i - 1]);
+        }
+    }
+}
+
+/// De-planarize R,G,B planes into interleaved pixel format.
+/// For RGB888 (bppb=3): dest = [B₀,G₀,R₀, B₁,G₁,R₁, ...]
+/// For XRGB8888 (bppb=4): dest = [B₀,G₀,R₀,0x00, B₁,G₁,R₁,0x00, ...]
+pub fn deplanarize_pixels(planes: &[u8], n: usize, bppb: usize) -> Vec<u8> {
+    let mut dest = vec![0u8; n * bppb];
+    for i in 0..n {
+        let r = planes[i];
+        let g = planes[n + i];
+        let b = planes[2 * n + i];
+        let off = i * bppb;
+        dest[off] = b;
+        dest[off + 1] = g;
+        dest[off + 2] = r;
+        // X channel (offset 3) stays 0 for XRGB8888; RGB888 doesn't have it.
+    }
+    dest
+}
+
+/// Pixel formats that use planar layout for keyframes.
+pub fn uses_planar_layout(bpp: u8) -> bool {
+    matches!(bpp, 24 | 32)
+}
 
 use std::io::Read;
 
@@ -52,7 +100,9 @@ impl FrameType {
         compressed: &[u8],
         compression: CompressionType,
     ) -> Result<Self, ZmbzError> {
-        let decompressed = decompress(compressed, compression)?;
+        // Peek only needs the first byte — 64 KiB is generous for a flags
+        // byte and avoids a decompression bomb.
+        let decompressed = decompress(compressed, compression, 64 * 1024)?;
         if decompressed.is_empty() {
             return Err(ZmbzError::EmptyFrame);
         }
@@ -86,24 +136,36 @@ pub struct ZmbvDecoder {
     /// True iff at least one keyframe has been decoded (delta decode
     /// requires this state to be initialized).
     have_keyframe: bool,
+    /// Whether the most recent keyframe had the SUB_FILTER_FLAG set (bit 2).
+    /// Used by `decode_keyframe` to decide whether to reverse the sub filter.
+    keyframe_has_sub: bool,
 }
 
 impl ZmbvDecoder {
     pub fn new(width: u16, height: u16, bpp: u8) -> Self {
-        Self::new_with_pixel_format(
-            width,
-            height,
-            match bpp {
-                8 => PixelFormat::Pal8,
-                15 => PixelFormat::Rgb555,
-                16 => PixelFormat::Rgb565,
-                32 => PixelFormat::Xrgb8888,
-                _ => panic!(
-                    "unsupported bpp: {bpp} (expected 8, 15, 16, or 32); \
-                 use ZmbvDecoder::new_with_pixel_format for the error variant"
-                ),
-            },
-        )
+        match Self::try_new(width, height, bpp) {
+            Some(decoder) => decoder,
+            None => panic!(
+                "unsupported bpp: {bpp} (expected 8, 15, 16, 24, or 32); \
+                 use ZmbvDecoder::try_new for the fallible variant"
+            ),
+        }
+    }
+
+    /// Fallible variant of [`Self::new`] — returns `None` when `bpp`
+    /// is not a recognised value. This is the safe path for untrusted
+    /// callers such as the wasm JS boundary, where an invalid bpp must
+    /// not panic.
+    pub fn try_new(width: u16, height: u16, bpp: u8) -> Option<Self> {
+        let pf = match bpp {
+            8 => PixelFormat::Pal8,
+            15 => PixelFormat::Rgb555,
+            16 => PixelFormat::Rgb565,
+            24 => PixelFormat::Rgb888,
+            32 => PixelFormat::Xrgb8888,
+            _ => return None,
+        };
+        Some(Self::new_with_pixel_format(width, height, pf))
     }
 
     /// Like [`Self::new`] but takes a [`PixelFormat`] directly — used by
@@ -123,6 +185,7 @@ impl ZmbvDecoder {
             prev_frame: vec![0u8; pixel_count * bppb],
             palette: [0u8; 768],
             have_keyframe: false,
+            keyframe_has_sub: false,
         }
     }
 
@@ -133,12 +196,21 @@ impl ZmbvDecoder {
 
     /// Decode a compressed inner ZMBV frame payload into RGBA8888.
     /// `compression` selects the decompression algorithm.
+    ///
+    /// §3.2 parser safety: decompression is capped to
+    /// `width × height × bytes_per_pixel × 4 (delta worst-case) +
+    /// 1 (flag byte) + 768 (palette)`, rounded up to 512 MiB.
+    /// A decompression bomb (payload that decompresses beyond the cap)
+    /// returns [`ZmbzError::Io`] with "decompressed output exceeds …".
     pub fn decode(
         &mut self,
         compressed: &[u8],
         compression: CompressionType,
     ) -> Result<DecodedFrame, ZmbzError> {
-        let decompressed = decompress(compressed, compression)?;
+        // §3.2 cap: framebuffer + flag + palette, bounded by MAX_FRAME_DECOMPRESSED.
+        let max_decompressed =
+            (self.width as usize * self.height as usize * self.bppb).max(1) * 4 + 1 + 768;
+        let decompressed = decompress(compressed, compression, max_decompressed)?;
         if decompressed.is_empty() {
             return Err(ZmbzError::EmptyFrame);
         }
@@ -161,6 +233,7 @@ impl ZmbvDecoder {
         }
 
         if is_keyframe {
+            self.keyframe_has_sub = (flags & SUB_FILTER_FLAG) != 0;
             self.decode_keyframe(&decompressed[offset..])?;
             self.have_keyframe = true;
             let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
@@ -187,6 +260,14 @@ impl ZmbvDecoder {
         &self.palette
     }
 
+    /// Borrow the raw pixel buffer in source BPP (the decoded `prev_frame`).
+    /// This is `width × height × bpp_bytes` bytes and can be fed directly
+    /// to [`crate::encode::ZmbvEncoder::encode_keyframe`] or
+    /// [`crate::encode::ZmbvEncoder::encode_delta`].
+    pub fn raw_pixels(&self) -> &[u8] {
+        &self.prev_frame
+    }
+
     /// Override a single decoded pixel (used by the seek-decode round-trip
     /// test path).
     pub fn force_pixel_raw(&mut self, x: u16, y: u16, bytes: &[u8]) {
@@ -196,14 +277,52 @@ impl ZmbvDecoder {
     }
 
     fn decode_keyframe(&mut self, data: &[u8]) -> Result<(), ZmbzError> {
-        let expected = self.width as usize * self.height as usize * self.bppb;
-        if data.len() != expected {
-            return Err(ZmbzError::TruncatedFrame {
-                expected,
-                got: data.len(),
-            });
+        let planar = uses_planar_layout(self.bpp);
+        if planar {
+            // RGB888: body is 3*n bytes (R+G+B planes).
+            // XRGB8888: body is 3*n bytes (R+G+B, X dropped). prev_frame is 4*n.
+            let n = self.width as usize * self.height as usize;
+            let expected_planar = n * 3;
+            if data.len() != expected_planar {
+                return Err(ZmbzError::TruncatedFrame {
+                    expected: expected_planar,
+                    got: data.len(),
+                });
+            }
+            let mut planes = data.to_vec();
+            if self.keyframe_has_sub {
+                let w = self.width as usize;
+                let h = self.height as usize;
+                // Each plane is n bytes; reverse sub on R, G, B planes.
+                reverse_sub_filter_plane(&mut planes[0..n], w, h);
+                reverse_sub_filter_plane(&mut planes[n..2 * n], w, h);
+                reverse_sub_filter_plane(&mut planes[2 * n..3 * n], w, h);
+            }
+            let interleaved = deplanarize_pixels(&planes, n, self.bppb);
+            self.prev_frame.copy_from_slice(&interleaved);
+        } else if self.bpp == 8 && self.keyframe_has_sub {
+            // pal8: single plane with sub filter.
+            let expected = self.width as usize * self.height as usize * self.bppb;
+            if data.len() != expected {
+                return Err(ZmbzError::TruncatedFrame {
+                    expected,
+                    got: data.len(),
+                });
+            }
+            let mut body = data.to_vec();
+            reverse_sub_filter_plane(&mut body, self.width as usize, self.height as usize);
+            self.prev_frame.copy_from_slice(&body);
+        } else {
+            // Packed formats or pal8 without sub: direct copy.
+            let expected = self.width as usize * self.height as usize * self.bppb;
+            if data.len() != expected {
+                return Err(ZmbzError::TruncatedFrame {
+                    expected,
+                    got: data.len(),
+                });
+            }
+            self.prev_frame.copy_from_slice(data);
         }
-        self.prev_frame.copy_from_slice(data);
         Ok(())
     }
 
@@ -275,6 +394,7 @@ impl ZmbvDecoder {
                         apply_xor_record(
                             &mut self.prev_frame,
                             self.width,
+                            self.height,
                             self.bpp,
                             self.bppb,
                             self.bw,
@@ -305,12 +425,13 @@ impl ZmbvDecoder {
                     );
                 }
                 0x04 => {
-                    // LZ-compressed raw (rare; we treat as a strict-mode
-                    // hard error so a malformed block doesn't slide under
-                    // a silent fallback).
-                    return Err(ZmbzError::TruncatedDeltaOpcode);
+                    // LZ-compressed raw (rejected as malformed — use
+                    // `UnknownDeltaOpcode` so the error message carries
+                    // the actual byte rather than the generic
+                    // "ran out of bytes" from `TruncatedDeltaOpcode`).
+                    return Err(ZmbzError::UnknownDeltaOpcode(opcode));
                 }
-                _ => return Err(ZmbzError::TruncatedDeltaOpcode),
+                _ => return Err(ZmbzError::UnknownDeltaOpcode(opcode)),
             }
             bx += self.bw;
             if bx >= self.width {
@@ -324,16 +445,19 @@ impl ZmbvDecoder {
 
 // ── Block helpers (free functions so the encoder can use them too) ────────
 
-/// Block dimensions per bpp (matches FFmpeg's libavcodec/zmbv.c).
+/// Block dimensions per bpp.
 pub fn block_dims_for_bpp(bpp: u8) -> (u16, u16) {
     match bpp {
-        8 => (8, 8),            // 8 bpp palette-indexed: 8 × 8 = 64-pixel blocks.
-        15 | 16 | 32 => (4, 4), // direct-colour: 4 × 4 = 16-pixel blocks.
+        8 => (8, 8),                 // 8 bpp palette-indexed: 8 × 8 = 64-pixel blocks.
+        15 | 16 | 24 | 32 => (4, 4), // direct-colour: 4 × 4 = 16-pixel blocks.
         _ => (4, 4),
     }
 }
 
 /// `out[block_dst] = out[block_src]` — used by motion-vector opcodes.
+///
+/// §3.2 / R.6: clips the destination write on the right and bottom edges
+/// so a partial edge block doesn't overflow the row boundary.
 #[allow(clippy::too_many_arguments)]
 pub fn copy_motion_block(
     frame: &mut [u8],
@@ -356,10 +480,16 @@ pub fn copy_motion_block(
     if bx_src < 0 || by_src < 0 || bx_src + bw as i32 > w || by_src + bh as i32 > h {
         return; // out-of-bounds source: skip silently (FFmpeg clips too).
     }
-    for row in 0..bh as i32 {
+    // §3.2 / R.6: clip the destination write on the right/bottom edges.
+    let bw_clipped = (bw as i32).min(w - bx as i32).max(0) as usize;
+    let bh_clipped = (bh as i32).min(h - by as i32).max(0) as usize;
+    if bw_clipped == 0 || bh_clipped == 0 {
+        return;
+    }
+    let copy_bytes = bw_clipped * bppb;
+    for row in 0..bh_clipped as i32 {
         let src_off = ((by_src + row) * w + bx_src) as usize * bppb;
         let dst_off = ((by as i32 + row) * w + bx as i32) as usize * bppb;
-        let copy_bytes = (bw as usize) * bppb;
         // Per-row to_vec() so the immutable source borrow ends before the
         // mutable dest borrow begins — avoids the in-place overlap that
         // the borrow checker rejects on this signature.
@@ -385,6 +515,14 @@ pub fn copy_block_raw(
     debug_assert_eq!(data.len(), expected, "raw block size mismatch");
     let w = width as i32;
     let h = height as i32;
+    // §3.2 / R.6: clip at the right edge so a partial end-of-row block
+    // doesn't write past the row boundary (width % bw != 0).
+    let bw_clipped = (bw as i32).min(w - bx as i32).max(0) as usize;
+    if bw_clipped == 0 {
+        return;
+    }
+    let clipped_row_bytes = bw_clipped * bppb;
+    let full_row_bytes = (bw as usize) * bppb;
     for row in 0..bh as i32 {
         // Clip the write to the framebuffer bottom so frames smaller
         // than the block size (e.g. 8×1 with 16bpp 4×4 blocks) don't
@@ -394,19 +532,22 @@ pub fn copy_block_raw(
             continue;
         }
         let off = (gy * w + bx as i32) as usize * bppb;
-        let bytes_in_row = (bw as usize) * bppb;
-        let src = row as usize * bytes_in_row;
-        frame[off..off + bytes_in_row].copy_from_slice(&data[src..src + bytes_in_row]);
+        let src = row as usize * full_row_bytes;
+        frame[off..off + clipped_row_bytes].copy_from_slice(&data[src..src + clipped_row_bytes]);
     }
 }
 
 /// Apply ONE XOR/DIFF record of the format emitted by [`crate::encode::ZmbvEncoder`].
 /// `local_pi` is the block-local pixel index (0..bw*bh), `bytes` has length
 /// `bppb` and is the new pixel value (NOT the XOR mask).
+///
+/// §3.2 / R.6: silently skips records whose global pixel coordinates fall
+/// outside the framebuffer (crafted delta targeting an OOB partial edge block).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_xor_record(
     frame: &mut [u8],
     width: u16,
+    height: u16,
     _bpp: u8,
     bppb: usize,
     bw: u16,
@@ -417,10 +558,16 @@ pub fn apply_xor_record(
 ) {
     debug_assert_eq!(bytes.len(), bppb, "XOR record pixels must be bppb bytes");
     let w = width as i32;
+    let h = height as i32;
     let lx = (local_pi % bw as usize) as i32;
     let ly = (local_pi / bw as usize) as i32;
     let gx = bx as i32 + lx;
     let gy = by as i32 + ly;
+    // §3.2: a crafted delta can target a local pixel within bw×bh whose
+    // global coordinate lies beyond the right/bottom edges (partial block).
+    if gx < 0 || gy < 0 || gx >= w || gy >= h {
+        return;
+    }
     let off = (gy * w + gx) as usize * bppb;
     frame[off..off + bppb].copy_from_slice(bytes);
 }
@@ -437,30 +584,68 @@ fn bppb_for(bpp: u8) -> usize {
     match bpp {
         8 => 1,
         15 | 16 => 2,
+        24 => 3,
         32 => 4,
         _ => 0,
     }
 }
 
-fn decompress(data: &[u8], compression: CompressionType) -> Result<Vec<u8>, ZmbzError> {
+fn decompress(
+    data: &[u8],
+    compression: CompressionType,
+    max_output: usize,
+) -> Result<Vec<u8>, ZmbzError> {
     match compression {
-        CompressionType::Zlib => zlib_decompress(data),
-        CompressionType::Zstd => zstd_decompress(data),
+        CompressionType::Zlib => zlib_decompress(data, max_output),
+        CompressionType::Zstd => zstd_decompress(data, max_output),
     }
 }
 
-fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, ZmbzError> {
-    let mut decoder = ZlibDecoder::new(data);
+fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError> {
+    if max_output == 0 {
+        let mut decoder = ZlibDecoder::new(data);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).map_err(ZmbzError::Io)?;
+        return Ok(out);
+    }
+    // Read at most max_output+1 bytes — if we get more than max_output,
+    // the decompressed stream exceeds the cap.
+    let decoder = ZlibDecoder::new(data);
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out).map_err(ZmbzError::Io)?;
+    decoder
+        .take(max_output as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(ZmbzError::Io)?;
+    if out.len() > max_output {
+        return Err(ZmbzError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("decompressed output exceeds {max_output} byte limit"),
+        )));
+    }
     Ok(out)
 }
 
-fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>, ZmbzError> {
-    let mut decoder = ZstdDecoder::new(data)
+fn zstd_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError> {
+    if max_output == 0 {
+        let mut decoder = ZstdDecoder::new(data)
+            .map_err(|e| ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).map_err(ZmbzError::Io)?;
+        return Ok(out);
+    }
+    let decoder = ZstdDecoder::new(data)
         .map_err(|e| ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out).map_err(ZmbzError::Io)?;
+    decoder
+        .take(max_output as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(ZmbzError::Io)?;
+    if out.len() > max_output {
+        return Err(ZmbzError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("decompressed output exceeds {max_output} byte limit"),
+        )));
+    }
     Ok(out)
 }
 
@@ -472,7 +657,6 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
     }
     let pixel_count = raw.len() / bppb;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-
     match bpp {
         8 => {
             for &idx in raw {
@@ -504,6 +688,14 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
                 rgba.push((r << 3) | (r >> 2));
                 rgba.push((g << 2) | (g >> 4));
                 rgba.push((b << 3) | (b >> 2));
+                rgba.push(255);
+            }
+        }
+        24 => {
+            for chunk in raw.chunks_exact(3) {
+                rgba.push(chunk[2]); // R
+                rgba.push(chunk[1]); // G
+                rgba.push(chunk[0]); // B
                 rgba.push(255);
             }
         }
@@ -551,7 +743,16 @@ mod tests {
         assert_eq!(block_dims_for_bpp(8), (8, 8));
         assert_eq!(block_dims_for_bpp(15), (4, 4));
         assert_eq!(block_dims_for_bpp(16), (4, 4));
+        assert_eq!(block_dims_for_bpp(24), (4, 4));
         assert_eq!(block_dims_for_bpp(32), (4, 4));
+    }
+
+    #[test]
+    fn raw_to_rgba_24bpp_bgr_to_rgba() {
+        // Two pixels, BGR order in memory: (B,G,R) = (10,20,30) and (40,50,60).
+        let raw = [10u8, 20, 30, 40, 50, 60];
+        let out = raw_to_rgba(&raw, 24, &[0u8; 768]);
+        assert_eq!(out, vec![30, 20, 10, 255, 60, 50, 40, 255]);
     }
 
     #[test]
@@ -737,5 +938,72 @@ mod tests {
         assert_eq!(&buf[2..4], &0xBBBBu16.to_le_bytes()); // was 0xBB, now 0xBB (src[1])
         assert_eq!(&buf[4..6], &0xBBBBu16.to_le_bytes()); // was 0xCC, now 0xBB (src[2])
         assert_eq!(&buf[6..8], &0xCCCCu16.to_le_bytes()); // unchanged
+    }
+
+    #[test]
+    fn non_block_aligned_width_raw_block_does_not_panic() {
+        // 10-wide frame with 8bpp (bw=8). Edge block at bx=8 has 2 visible pixels.
+        // copy_block_raw must clip the write to those 2 pixels and not overflow.
+        let w: u16 = 10;
+        let h: u16 = 4;
+        let bppb = 1;
+        let bw = 8u16;
+        let bh = 8u16;
+        let expected_size = (w as usize) * (h as usize) * bppb;
+        let mut frame = vec![0u8; expected_size];
+        let raw_data = vec![0xAAu8; (bw as usize) * (bh as usize) * bppb];
+
+        // Writes to bx=8, by=0 with bw=8, bh=8 — only 2 columns and 4 rows
+        // should be written. Previously this would panic with an out-of-bounds
+        // index because the full 8 × bppb bytes per row overflowed.
+        copy_block_raw(&mut frame, w, h, bppb, bw, bh, 8, 0, &raw_data);
+
+        // Verify only the rightmost 2 columns were written.
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * (w as usize) + x;
+                if x >= 8 {
+                    assert_eq!(frame[off], 0xAA, "expected 0xAA at ({x},{y})");
+                } else {
+                    assert_eq!(frame[off], 0x00, "expected 0x00 at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_block_aligned_motion_block_does_not_panic() {
+        // 10-wide × 8-tall frame, 8bpp (bw=8,bh=8). MV from (bx=8) with dx=-8.
+        // Source at (0,0) is fully in-bounds (0+8 ≤ 10, 0+8 ≤ 8).
+        // Destination 8→10 clips to 2 visible columns at the right edge.
+        let w: u16 = 10;
+        let h: u16 = 8;
+        let bppb = 1;
+        let bw = 8;
+        let bh = 8;
+        let mut frame = vec![0u8; (w as usize) * (h as usize) * bppb];
+        // Fill left block with 0xBB, leave right columns (8-9) at 0x00.
+        for y in 0..h as usize {
+            for x in 0..8 {
+                frame[y * (w as usize) + x] = 0xBB;
+            }
+        }
+
+        // Copy from (0,0) to (8,0). The destination is only 2 columns wide.
+        copy_motion_block(&mut frame, w, h, bppb, bw, bh, 8, 0, -8, 0);
+
+        // Verify right edge was copied from left edge (2 columns clipped).
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * (w as usize) + x;
+                if x < 2 {
+                    // Left columns unchanged.
+                    assert_eq!(frame[off], 0xBB);
+                } else if x >= 8 {
+                    // Right edge: copied from left columns, should be 0xBB.
+                    assert_eq!(frame[off], 0xBB, "expected copied 0xBB at ({x},{y})");
+                }
+            }
+        }
     }
 }

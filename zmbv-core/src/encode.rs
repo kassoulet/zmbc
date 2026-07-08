@@ -1,4 +1,4 @@
-//! Real ZMBV delta-frame encoder — produces wire-format byte streams
+//! ZMBV delta-frame encoder — produces wire-format byte streams
 //! that round-trip byte-for-byte against [`crate::decode::ZmbvDecoder`].
 //!
 //! ## Algorithm (FFmpeg-style full-grid search)
@@ -35,9 +35,8 @@ use byteorder::{LittleEndian, WriteBytesExt};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::io::Write;
-use zstd::stream::write::Encoder as ZstdEncoder;
 
-use crate::decode::{block_dims_for_bpp, block_pixel_index, copy_block_raw};
+use crate::decode::{block_dims_for_bpp, copy_block_raw};
 use crate::error::ZmbzError;
 use crate::header::{CompressionType, PixelFormat};
 
@@ -68,6 +67,94 @@ pub const OP_RAW: u8 = 0x03;
 pub const KEYFRAME_MARKER: u8 = 0x01;
 pub const KEYFRAME_PLUS_PALETTE_MARKER: u8 = 0x03;
 pub const DELTA_MARKER: u8 = 0x00;
+/// Bit 2 of the inner keyframe flags byte — the planar body is PNG-Sub filtered
+/// (per-row `diff = byte − left`). The decoder reverses this before de-planarizing.
+pub const SUB_FILTER_FLAG: u8 = 0x04;
+
+/// Pixel formats that use planar layout for keyframes (byte-per-channel:
+/// R, G, B planes). Packed formats (RGB555, RGB565) and pal8 are unchanged;
+/// pal8 is already a single plane.
+pub fn uses_planar_layout(pf: PixelFormat) -> bool {
+    matches!(pf, PixelFormat::Rgb888 | PixelFormat::Xrgb8888)
+}
+
+/// Deinterleave interleaved BGR/BGRX pixels into separate R, G, B planes.
+/// For RGB888: src is [B,G,R, B,G,R, ...], out is [R₀R₁...Rₙ][G₀G₁...Gₙ][B₀Bₙ...Bₙ]
+/// For XRGB8888: src is [B,G,R,X, B,G,R,X, ...], X channel is dropped.
+pub fn planarize_pixels(src: &[u8], bppb: usize) -> Vec<u8> {
+    let n = src.len() / bppb;
+    let mut planes = vec![0u8; n * 3];
+    for i in 0..n {
+        planes[i] = src[i * bppb + 2]; // R
+        planes[n + i] = src[i * bppb + 1]; // G
+        planes[2 * n + i] = src[i * bppb]; // B
+    }
+    planes
+}
+
+/// Apply PNG-Sub filter per-row to a single plane of `width` pixels.
+/// filtered[0] = raw[0]; filtered[i] = raw[i] − raw[i−1] (wrapping u8).
+pub fn sub_filter_plane(plane: &mut [u8], width: usize, height: usize) {
+    for row in 0..height {
+        let start = row * width;
+        let row_slice = &mut plane[start..start + width];
+        for i in (1..width).rev() {
+            row_slice[i] = row_slice[i].wrapping_sub(row_slice[i - 1]);
+        }
+        // row_slice[0] stays unchanged.
+    }
+}
+
+/// Sort palette entries by luma and remap pixel indices through the
+/// permutation. Lossless relabelling — each palette entry keeps its RGB
+/// values but moves to a new index. The sorted palette and remapped
+/// indices compress better with the Sub filter because nearby luma values
+/// appear at adjacent palette indices.
+///
+/// Returns `(sorted_palette, remapped_indices)` or `None` if the
+/// pixel data is empty.
+pub fn sort_palette_by_luma(palette: &[u8; 768], indices: &[u8]) -> Option<([u8; 768], Vec<u8>)> {
+    if indices.is_empty() {
+        return None;
+    }
+
+    // Compute luma for each palette entry.
+    let luma: Vec<(usize, u32)> = (0..256)
+        .map(|i| {
+            let r = palette[i * 3] as u32;
+            let g = palette[i * 3 + 1] as u32;
+            let b = palette[i * 3 + 2] as u32;
+            // ITU-R BT.601 luma: 0.299*R + 0.587*G + 0.114*B, scaled by 1000.
+            let y = 299 * r + 587 * g + 114 * b;
+            (i, y)
+        })
+        .collect();
+
+    // Sort by luma ascending.
+    let mut sorted = luma.clone();
+    sorted.sort_by_key(|(_, y)| *y);
+
+    // Build old → new index mapping.
+    let mut old_to_new = [0u8; 256];
+    for (new_idx, (old_idx, _)) in sorted.iter().enumerate() {
+        old_to_new[*old_idx] = new_idx as u8;
+    }
+
+    // Build sorted palette.
+    let mut new_palette = [0u8; 768];
+    for (new_idx, (old_idx, _)) in sorted.iter().enumerate() {
+        new_palette[new_idx * 3..new_idx * 3 + 3]
+            .copy_from_slice(&palette[old_idx * 3..old_idx * 3 + 3]);
+    }
+
+    // Remap indices.
+    let remapped: Vec<u8> = indices
+        .iter()
+        .map(|&idx| old_to_new[idx as usize])
+        .collect();
+
+    Some((new_palette, remapped))
+}
 
 // ── ZmbvEncoder ───────────────────────────────────────────────────────────
 
@@ -85,6 +172,8 @@ pub struct ZmbvEncoder {
     /// 256 × RGB palette (8 bpp only).
     palette: [u8; 768],
     have_keyframe: bool,
+    /// Optional pre-trained Zstd dictionary bytes for Mode 1 compression.
+    zstd_dict: Option<Vec<u8>>,
 }
 
 impl ZmbvEncoder {
@@ -110,6 +199,7 @@ impl ZmbvEncoder {
             prev_frame: vec![0u8; (width as usize) * (height as usize) * bppb],
             palette: [0u8; 768],
             have_keyframe: false,
+            zstd_dict: None,
         }
     }
 
@@ -129,9 +219,15 @@ impl ZmbvEncoder {
         self.have_keyframe
     }
 
+    /// Attach a pre-trained Zstd dictionary for Mode 1 compression.
+    /// When set, the encoder uses `zstd::stream::write::Encoder::with_dictionary`
+    /// instead of the one-shot `zstd::encode_all` for better compression.
+    pub fn set_zstd_dictionary(&mut self, dict: Vec<u8>) {
+        self.zstd_dict = Some(dict);
+    }
+
     /// Validate that `pixels` matches the encoder's declared dimensions
-    /// and bpp. Returns `DimensionMismatch` or `TruncatedFrame` on
-    /// disagreeing sizes; called by `encode_keyframe` and `encode_delta`.
+    /// and bpp.
     fn validate_input(&self, pixels: &[u8]) -> Result<(), ZmbzError> {
         let expected = (self.width as usize) * (self.height as usize) * self.bppb;
         if pixels.len() != expected {
@@ -152,7 +248,18 @@ impl ZmbvEncoder {
                 e.finish().map_err(ZmbzError::Io)
             }
             CompressionType::Zstd => {
-                zstd::encode_all(raw, 0).map_err(|e| ZmbzError::Io(std::io::Error::other(e)))
+                if let Some(ref dict) = self.zstd_dict {
+                    // Use dictionary-aware streaming encoder for better
+                    // compression on small payloads (individual frames).
+                    let mut enc =
+                        zstd::stream::write::Encoder::with_dictionary(Vec::new(), 0, dict)
+                            .map_err(|e| ZmbzError::Io(std::io::Error::other(e)))?;
+                    enc.write_all(raw).map_err(ZmbzError::Io)?;
+                    enc.finish()
+                        .map_err(|e| ZmbzError::Io(std::io::Error::other(e)))
+                } else {
+                    zstd::encode_all(raw, 0).map_err(|e| ZmbzError::Io(std::io::Error::other(e)))
+                }
             }
         }
     }
@@ -164,6 +271,12 @@ impl ZmbvEncoder {
     /// keyframe time even when it has not changed — this keeps the
     /// decoder simple and matches DOSBox's behaviour.
     ///
+    /// For byte-per-channel formats (RGB888, XRGB8888), the keyframe
+    /// body is planar (R, G, B planes). For pal8, the identity plane
+    /// is used. The encoder tries both with and without PNG-Sub
+    /// per-row filtering and emits whichever compresses smaller,
+    /// setting flags bit 2 (`SUB_FILTER_FLAG`) when sub is used.
+    ///
     /// Returns a compressed inner-ZMBV byte stream ready to drop into
     /// a [`crate::frame::FrameBlock`]'s `video_payload`.
     pub fn encode_keyframe(
@@ -173,23 +286,75 @@ impl ZmbvEncoder {
     ) -> Result<Vec<u8>, ZmbzError> {
         self.validate_input(raw_pixels)?;
 
-        let mut inner: Vec<u8> = Vec::with_capacity(
-            1 + (self.pixel_format == PixelFormat::Pal8) as usize * 768 + raw_pixels.len(),
-        );
+        let planar = uses_planar_layout(self.pixel_format);
+        let n = self.width as usize * self.height as usize;
 
         if self.pixel_format == PixelFormat::Pal8 {
             let pal = palette.ok_or(ZmbzError::EmptyFrame)?; // 8 bpp keyframe needs palette.
-            inner.push(KEYFRAME_PLUS_PALETTE_MARKER);
-            inner.extend_from_slice(pal);
             self.palette.copy_from_slice(pal);
-        } else {
-            inner.push(KEYFRAME_MARKER);
-        }
 
-        inner.extend_from_slice(raw_pixels);
-        self.prev_frame.copy_from_slice(raw_pixels);
-        self.have_keyframe = true;
-        self.compress(&inner)
+            // pal8: single plane (identity), try sub on/off.
+            let body = raw_pixels.to_vec();
+            let mut body_sub = raw_pixels.to_vec();
+            sub_filter_plane(&mut body_sub, self.width as usize, self.height as usize);
+
+            let chunk_no_sub = {
+                let mut inner = Vec::with_capacity(1 + 768 + n);
+                inner.push(KEYFRAME_PLUS_PALETTE_MARKER);
+                inner.extend_from_slice(pal);
+                inner.extend_from_slice(&body);
+                self.compress(&inner)?
+            };
+            let chunk_sub = {
+                let mut inner = Vec::with_capacity(1 + 768 + n);
+                inner.push(KEYFRAME_PLUS_PALETTE_MARKER | SUB_FILTER_FLAG);
+                inner.extend_from_slice(pal);
+                inner.extend_from_slice(&body_sub);
+                self.compress(&inner)?
+            };
+
+            self.prev_frame.copy_from_slice(raw_pixels);
+            self.have_keyframe = true;
+            Ok(if chunk_sub.len() < chunk_no_sub.len() {
+                chunk_sub
+            } else {
+                chunk_no_sub
+            })
+        } else if planar {
+            // RGB888 or XRGB8888: planarize R,G,B, then try sub on/off.
+            let body = planarize_pixels(raw_pixels, self.bppb);
+            let mut body_sub = body.clone();
+            sub_filter_plane(&mut body_sub, self.width as usize, self.height as usize);
+
+            let chunk_no_sub = {
+                let mut inner = Vec::with_capacity(1 + body.len());
+                inner.push(KEYFRAME_MARKER);
+                inner.extend_from_slice(&body);
+                self.compress(&inner)?
+            };
+            let chunk_sub = {
+                let mut inner = Vec::with_capacity(1 + body_sub.len());
+                inner.push(KEYFRAME_MARKER | SUB_FILTER_FLAG);
+                inner.extend_from_slice(&body_sub);
+                self.compress(&inner)?
+            };
+
+            self.prev_frame.copy_from_slice(raw_pixels);
+            self.have_keyframe = true;
+            Ok(if chunk_sub.len() < chunk_no_sub.len() {
+                chunk_sub
+            } else {
+                chunk_no_sub
+            })
+        } else {
+            // Packed formats (RGB555, RGB565): no planar, no sub.
+            let mut inner = Vec::with_capacity(1 + raw_pixels.len());
+            inner.push(KEYFRAME_MARKER);
+            inner.extend_from_slice(raw_pixels);
+            self.prev_frame.copy_from_slice(raw_pixels);
+            self.have_keyframe = true;
+            self.compress(&inner)
+        }
     }
 
     /// Emit a delta frame against the most-recently-decoded `prev_frame`.
@@ -241,10 +406,14 @@ impl ZmbvEncoder {
                     >= block_bytes * XOR_RAW_RATIO_NUMERATOR as usize
                 {
                     // Fall back to RAW. Clip the read to the framebuffer
-                    // bottom so frames smaller than the block size
+                    // bottom/right so frames smaller than the block size
                     // (e.g. 8×1 with 16bpp 4×4 blocks) don't panic.
                     inner.push(OP_RAW);
                     let mut raw_block = vec![0u8; block_bytes];
+                    // §3.2 / R.6: clip right edge for non-block-aligned widths.
+                    let row_bytes =
+                        (self.bw as usize).min(self.width as usize - bx as usize) * self.bppb;
+                    let full_row = (self.bw as usize) * self.bppb;
                     for row in 0..self.bh as usize {
                         let gy = by as usize + row;
                         if gy >= self.height as usize {
@@ -252,9 +421,8 @@ impl ZmbvEncoder {
                         }
                         let src_off =
                             gy * self.width as usize * self.bppb + bx as usize * self.bppb;
-                        let len = self.bw as usize * self.bppb;
-                        raw_block[row * len..row * len + len]
-                            .copy_from_slice(&raw_pixels[src_off..src_off + len]);
+                        raw_block[row * full_row..row * full_row + row_bytes]
+                            .copy_from_slice(&raw_pixels[src_off..src_off + row_bytes]);
                     }
                     inner.extend_from_slice(&raw_block);
                 } else {
@@ -274,6 +442,9 @@ impl ZmbvEncoder {
             // `&blk` inside a block expression would drop it before the
             // callee returns — that's the E0597 we hit earlier).
             let mut blk = vec![0u8; block_pixels * self.bppb];
+            // §3.2 / R.6: clip right edge for non-block-aligned widths.
+            let row_bytes = (self.bw as usize).min(self.width as usize - bx as usize) * self.bppb;
+            let full_row = (self.bw as usize) * self.bppb;
             for row in 0..self.bh as usize {
                 // Clip to the framebuffer bottom — same rationale as
                 // the RAW-fallback copy above.
@@ -282,9 +453,8 @@ impl ZmbvEncoder {
                     continue;
                 }
                 let src_off = gy * self.width as usize * self.bppb + bx as usize * self.bppb;
-                let len = self.bw as usize * self.bppb;
-                blk[row * len..row * len + len]
-                    .copy_from_slice(&raw_pixels[src_off..src_off + len]);
+                blk[row * full_row..row * full_row + row_bytes]
+                    .copy_from_slice(&raw_pixels[src_off..src_off + row_bytes]);
             }
             copy_block_raw(
                 &mut self.prev_frame,
@@ -454,26 +624,6 @@ struct BestMotionDecision {
     dy: i16,
     skip: bool,
     use_mv: bool,
-}
-
-// Suppress dead_code — the field-by-field reads are only used in
-// Decision emission (skip/use_mv); dx,dy,sad are diagnostic.
-#[allow(dead_code)]
-impl BestMotionDecision {
-    fn fields_used() {}
-}
-
-// Suppress warning when ZstdEncoder is imported but not used here — it's
-// used in the codec match path at runtime in `compress`.
-#[allow(dead_code)]
-fn _zstd_encoder_struct_use() {
-    let _: Option<ZstdEncoder<Vec<u8>>> = None;
-}
-
-// Make the helper from `decode` reachable in the public surface tests.
-#[allow(dead_code)]
-fn _block_pixel_index_reachable() -> usize {
-    block_pixel_index(4, 0, 0)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
@@ -746,5 +896,265 @@ mod tests {
         let f1_decoded = dec.decode(&delta, CompressionType::Zlib).unwrap();
         let exp = raw_to_rgba(&f1, 16, &[0u8; 768]);
         assert_eq!(f1_decoded.pixels, exp);
+    }
+
+    #[test]
+    fn rgb888_keyframe_then_delta_round_trips() {
+        let (w, h) = (16u16, 16u16);
+        let bppb = 3usize;
+        let n = w as usize * h as usize * bppb;
+
+        // Frame 0: deterministic gradient. Frame 1: same but +1 on every byte.
+        let f0: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        let f1: Vec<u8> = f0.iter().map(|b| b.wrapping_add(1)).collect();
+
+        let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Rgb888, CompressionType::Zlib);
+        let kf = enc.encode_keyframe(&f0, None).unwrap();
+        let df = enc.encode_delta(&f1).unwrap();
+
+        let mut dec = ZmbvDecoder::new(w, h, 24);
+        let d0 = dec.decode(&kf, CompressionType::Zlib).unwrap();
+        let d1 = dec.decode(&df, CompressionType::Zlib).unwrap();
+        assert_eq!(
+            d0.pixels,
+            raw_to_rgba(&f0, 24, &[0u8; 768]),
+            "keyframe must round-trip pixel-exact"
+        );
+        assert_eq!(
+            d1.pixels,
+            raw_to_rgba(&f1, 24, &[0u8; 768]),
+            "delta must round-trip pixel-exact"
+        );
+    }
+
+    #[test]
+    fn non_block_aligned_width_round_trips_without_panic() {
+        // 10-wide × 4-tall frame, 8bpp (bw=8). The right-edge block clips
+        // to 2 columns. This panicked before R.6.
+        let w: u16 = 10;
+        let h: u16 = 4;
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[255, 0, 0]); // index 0 → red
+        palette[3..6].copy_from_slice(&[0, 255, 0]); // index 1 → green
+
+        // f0: all index 0 (red). f1: all index 1 (green).
+        let f0: Vec<u8> = vec![0u8; w as usize * h as usize];
+        let f1: Vec<u8> = vec![1u8; w as usize * h as usize];
+
+        let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Pal8, CompressionType::Zlib);
+        let kf = enc.encode_keyframe(&f0, Some(&palette)).unwrap();
+        let delta = enc.encode_delta(&f1).unwrap();
+
+        let mut dec = ZmbvDecoder::new(w, h, 8);
+        let d0 = dec.decode(&kf, CompressionType::Zlib).unwrap();
+        let d1 = dec.decode(&delta, CompressionType::Zlib).unwrap();
+
+        // Verify: frame 0 should be all red, frame 1 all green.
+        let expected_red = raw_to_rgba(&f0, 8, &palette);
+        let expected_green = raw_to_rgba(&f1, 8, &palette);
+        assert_eq!(d0.pixels, expected_red, "keyframe must be all red");
+        assert_eq!(d1.pixels, expected_green, "delta must be all green");
+    }
+
+    // ── FH.6: planar + sub keyframe round-trip tests ────────────────────
+
+    #[test]
+    fn rgb888_planar_keyframe_round_trips_pixel_exact() {
+        // RGB888 now stores keyframes planar (R,G,B planes). Round-trip
+        // through encoder → decoder must yield pixel-exact RGBA.
+        let (w, h) = (16u16, 16u16);
+        let bppb = 3usize;
+        let n = w as usize * h as usize * bppb;
+        let f0: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+
+        let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Rgb888, CompressionType::Zlib);
+        let kf = enc.encode_keyframe(&f0, None).unwrap();
+        let mut dec = ZmbvDecoder::new(w, h, 24);
+        let d0 = dec.decode(&kf, CompressionType::Zlib).unwrap();
+
+        let expected = raw_to_rgba(&f0, 24, &[0u8; 768]);
+        assert_eq!(
+            d0.pixels, expected,
+            "RGB888 planar keyframe must round-trip pixel-exact"
+        );
+    }
+
+    #[test]
+    fn xrgb8888_planar_keyframe_round_trips_pixel_exact() {
+        // XRGB8888: planar body is 3×n (X channel dropped). Round-trip
+        // must yield pixel-exact RGBA with X re-filled as 0.
+        let w: u16 = 8;
+        let h: u16 = 8;
+        let pixels_xrgb: Vec<u8> = (0..w as usize * h as usize)
+            .flat_map(|i| {
+                let g = (i * 7) as u8;
+                [g, g.wrapping_mul(2), g.wrapping_mul(3), 0x00]
+            })
+            .collect();
+
+        let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Xrgb8888, CompressionType::Zlib);
+        let kf = enc.encode_keyframe(&pixels_xrgb, None).unwrap();
+        let mut dec = ZmbvDecoder::new(w, h, 32);
+        let d0 = dec.decode(&kf, CompressionType::Zlib).unwrap();
+
+        let expected = raw_to_rgba(&pixels_xrgb, 32, &[0u8; 768]);
+        assert_eq!(
+            d0.pixels, expected,
+            "XRGB8888 planar keyframe must round-trip pixel-exact"
+        );
+    }
+
+    #[test]
+    fn pal8_keyframe_sub_filter_round_trips() {
+        // pal8 with a smooth gradient: sub filter should compress well.
+        // Round-trip must still produce pixel-exact RGBA.
+        let w: u16 = 16;
+        let h: u16 = 16;
+        let mut palette = [0u8; 768];
+        // Build a simple grayscale palette: 256 shades from dark to light.
+        for i in 0u8..=255 {
+            let o = i as usize * 3;
+            palette[o] = i;
+            palette[o + 1] = i;
+            palette[o + 2] = i;
+        }
+        // Horizontal gradient: each row goes 0..15, wrapping.
+        let pixels: Vec<u8> = (0..w as usize * h as usize)
+            .map(|i| (i % 256) as u8)
+            .collect();
+
+        let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Pal8, CompressionType::Zlib);
+        let kf = enc.encode_keyframe(&pixels, Some(&palette)).unwrap();
+        let mut dec = ZmbvDecoder::new(w, h, 8);
+        let d0 = dec.decode(&kf, CompressionType::Zlib).unwrap();
+
+        let expected = raw_to_rgba(&pixels, 8, &palette);
+        assert_eq!(
+            d0.pixels, expected,
+            "pal8 sub-filtered keyframe must round-trip pixel-exact"
+        );
+    }
+
+    #[test]
+    fn sort_palette_by_luma_preserves_pixel_colors() {
+        // Build a palette with out-of-order luma: entry 0 = bright (255,255,255),
+        // entry 1 = dark (0,0,0). After sorting by luma, the dark entry should
+        // move to index 0 and bright to index 1. The remapped indices must
+        // produce the same decoded colors.
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[255, 255, 255]); // index 0 = white (high luma)
+        palette[3..6].copy_from_slice(&[0, 0, 0]); // index 1 = black (low luma)
+
+        let indices = vec![0u8, 1, 0, 1];
+
+        let (sorted_palette, remapped) = sort_palette_by_luma(&palette, &indices)
+            .expect("non-empty indices must produce result");
+
+        // After luma sort: black (lowest luma among all 256 entries) moves
+        // to index 0. White (highest luma) ends up at the last index (255).
+        assert_eq!(
+            &sorted_palette[0..3],
+            &[0, 0, 0],
+            "darkest entry must move to index 0"
+        );
+        assert_eq!(
+            &sorted_palette[255 * 3..255 * 3 + 3],
+            &[255, 255, 255],
+            "brightest entry must move to last index"
+        );
+
+        // Remapped indices: white (was 0, now 255) → [0→255, 1→0, 0→255, 1→0] = [255, 0, 255, 0].
+        assert_eq!(remapped, vec![255, 0, 255, 0]);
+
+        // Round-trip: decoding the remapped indices with the sorted palette
+        // must produce the same RGBA as the original indices + palette.
+        let original_rgba = raw_to_rgba(&indices, 8, &palette);
+        let remapped_rgba = raw_to_rgba(&remapped, 8, &sorted_palette);
+        assert_eq!(
+            original_rgba, remapped_rgba,
+            "palette relabelling must be lossless"
+        );
+    }
+
+    #[test]
+    fn sort_palette_by_luma_empty_indices_returns_none() {
+        let palette = [0u8; 768];
+        assert!(sort_palette_by_luma(&palette, &[]).is_none());
+    }
+
+    // ── Non-standard resolution round-trip tests ───────────────────────
+
+    /// Build a deterministic pixel payload at 16bpp: each pixel gets a
+    /// unique colour derived from its (x, y) position so we can verify
+    /// pixel-exact round-trips at arbitrary resolutions.
+    fn gradient_rgb565(w: u16, h: u16) -> Vec<u8> {
+        let n = w as usize * h as usize;
+        let mut raw = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let x = (i % w as usize) as u16;
+            let y = (i / w as usize) as u16;
+            // RGB565: pack (x & 0x1F, y & 0x3F, (x^y) & 0x1F) so every pixel is unique.
+            let r = x & 0x1F;
+            let g = y & 0x3F;
+            let b = (x ^ y) & 0x1F;
+            let px: u16 = (r << 11) | (g << 5) | b;
+            raw.extend_from_slice(&px.to_le_bytes());
+        }
+        raw
+    }
+
+    /// Shift every pixel by +1 (wrapping) to create a delta frame.
+    fn mutate_rgb565(pixels: &[u8]) -> Vec<u8> {
+        let mut out = pixels.to_vec();
+        for pair in out.chunks_exact_mut(2) {
+            let px = u16::from_le_bytes([pair[0], pair[1]]);
+            let new_px = px.wrapping_add(0x0821); // add 1 to each channel
+            pair.copy_from_slice(&new_px.to_le_bytes());
+        }
+        out
+    }
+
+    fn round_trip_resolution(w: u16, h: u16, label: &str) {
+        let f0 = gradient_rgb565(w, h);
+        let f1 = mutate_rgb565(&f0);
+
+        let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let kf = enc.encode_keyframe(&f0, None).expect("keyframe encode");
+        let delta = enc.encode_delta(&f1).expect("delta encode");
+
+        let mut dec = ZmbvDecoder::new(w, h, 16);
+        let d0 = dec.decode(&kf, CompressionType::Zlib).unwrap();
+        let d1 = dec.decode(&delta, CompressionType::Zlib).unwrap();
+
+        let expected_f0 = raw_to_rgba(&f0, 16, &[0u8; 768]);
+        let expected_f1 = raw_to_rgba(&f1, 16, &[0u8; 768]);
+        assert_eq!(
+            d0.pixels.len(),
+            expected_f0.len(),
+            "{label}: keyframe RGBA length matches {w}×{h}×4"
+        );
+        assert_eq!(
+            d0.pixels, expected_f0,
+            "{label}: keyframe round-trips pixel-exact at {w}×{h}"
+        );
+        assert_eq!(
+            d1.pixels, expected_f1,
+            "{label}: delta round-trips pixel-exact at {w}×{h}"
+        );
+    }
+
+    #[test]
+    fn round_trip_320x200_rgb565() {
+        round_trip_resolution(320, 200, "320×200");
+    }
+
+    #[test]
+    fn round_trip_320x240_rgb565() {
+        round_trip_resolution(320, 240, "320×240");
+    }
+
+    #[test]
+    fn round_trip_384x272_rgb565() {
+        round_trip_resolution(384, 272, "384×272");
     }
 }

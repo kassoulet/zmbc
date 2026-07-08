@@ -121,7 +121,12 @@ impl<R: Read + Seek> ZmbzReader<R> {
         }
 
         let idx = self.frame_index;
-        let block = FrameBlock::read(&mut self.source, idx)?;
+        // §3.2 cap: 4× framebuffer covers worst-case delta.
+        let max_payload = self.header.width as usize
+            * self.header.height as usize
+            * self.header.pixel_format.bpp_bytes()
+            * 4;
+        let block = FrameBlock::read(&mut self.source, idx, max_payload)?;
         if let Some(ref b) = block {
             self.frame_index += 1;
             self.bytes_read += b.on_wire_len() as u64;

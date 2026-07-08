@@ -120,7 +120,11 @@ pub struct ZmbzIndex {
 impl ZmbzIndex {
     /// Parse the trailer + index off the end of `source`.
     ///
-    /// `declared_count` must equal the header's `frame_count` field.
+    /// `declared_count` should equal the header's `frame_count` field.
+    /// If fewer entries are available than declared (e.g. the writer
+    /// back-patched the header after dropping frames), the parser reads
+    /// only what is actually present — it never over-reads into the
+    /// Index Array / Trailer region.
     /// `total_file_size` lets the parser reject any offset that points
     /// at or past the start of the index array itself.
     pub fn parse_from_end<R: Read + Seek>(
@@ -137,16 +141,6 @@ impl ZmbzIndex {
         source.seek(SeekFrom::End(-(TRAILER_SIZE as i64)))?;
         let trailer = Trailer::read(&mut *source)?;
 
-        let expected_bytes = declared_count as usize * INDEX_ENTRY_SIZE;
-        let avail = total_file_size
-            .saturating_sub(TRAILER_SIZE as u64)
-            .saturating_sub(trailer.index_start);
-        if avail < expected_bytes as u64 {
-            return Err(ZmbzError::FooterIndexTruncated {
-                expected_bytes,
-                got_bytes: avail as usize,
-            });
-        }
         if trailer.index_start < HEADER_SIZE as u64
             || trailer.index_start > total_file_size.saturating_sub(TRAILER_SIZE as u64)
         {
@@ -156,9 +150,29 @@ impl ZmbzIndex {
             });
         }
 
+        let avail = total_file_size
+            .saturating_sub(TRAILER_SIZE as u64)
+            .saturating_sub(trailer.index_start);
+        let max_entries = (avail as usize) / INDEX_ENTRY_SIZE;
+        // Use the smaller of declared vs actually present so the
+        // parser never over-reads into the Index Array / Trailer
+        // region. A later mismatch between declared and read count
+        // is surfaced as FooterIndexWrongCount.
+        let read_count = if declared_count == 0 {
+            max_entries as u32
+        } else {
+            (declared_count as usize).min(max_entries) as u32
+        };
+        if read_count == 0 && declared_count > 0 {
+            return Err(ZmbzError::FooterIndexTruncated {
+                expected_bytes: declared_count as usize * INDEX_ENTRY_SIZE,
+                got_bytes: avail as usize,
+            });
+        }
+
         source.seek(SeekFrom::Start(trailer.index_start))?;
-        let mut entries: Vec<IndexEntry> = Vec::with_capacity(declared_count as usize);
-        for i in 0..declared_count {
+        let mut entries: Vec<IndexEntry> = Vec::with_capacity(read_count as usize);
+        for i in 0..read_count {
             let entry = IndexEntry::read(&mut *source)?;
             if entry.offset < HEADER_SIZE as u64 || entry.offset >= trailer.index_start {
                 return Err(ZmbzError::FooterIndexOutOfBounds {
@@ -177,7 +191,12 @@ impl ZmbzIndex {
             }
             entries.push(entry);
         }
-        if entries.len() as u32 != declared_count {
+        if entries.len() as u32 != declared_count && declared_count > 0 {
+            // The header's frame_count disagrees with the actual index
+            // entries on disk. This is recoverable — the index reflects
+            // what was really written — but the mismatch means either
+            // the writer back-patched the header after dropping frames,
+            // or the file has been truncated post-write.
             return Err(ZmbzError::FooterIndexWrongCount {
                 header_count: declared_count,
                 trailer_count: entries.len(),
@@ -405,6 +424,10 @@ mod tests {
 
     #[test]
     fn parse_rejects_wrong_count() {
+        // One entry on disk, but the header declares 5. The parser
+        // reads the single entry it finds (no over-read into trailer)
+        // and surfaces FooterIndexWrongCount because the counts
+        // disagree.
         let mut buf = Vec::new();
         buf.extend(std::iter::repeat_n(0u8, HEADER_SIZE));
         buf.push(0xAA);
@@ -420,8 +443,39 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
             ZmbzIndex::parse_from_end(&mut cursor, 5, total),
-            Err(ZmbzError::FooterIndexTruncated { .. })
+            Err(ZmbzError::FooterIndexWrongCount {
+                header_count: 5,
+                trailer_count: 1,
+            })
         ));
+    }
+
+    #[test]
+    fn parse_streaming_frame_count_zero_reads_all_available_entries() {
+        // declared_count=0 means "streaming / unknown" — accept
+        // whatever is on disk.
+        let mut buf = Vec::new();
+        buf.extend(std::iter::repeat_n(0u8, HEADER_SIZE));
+        // Three frame blocks, 8 bytes each.
+        for _ in 0..3 {
+            buf.extend(std::iter::repeat_n(0xAAu8, 8));
+        }
+        let index_start = buf.len() as u64;
+        for i in 0..3u8 {
+            IndexEntry {
+                offset: HEADER_SIZE as u64 + i as u64 * 8,
+                is_keyframe: i == 0,
+            }
+            .write(&mut buf)
+            .unwrap();
+        }
+        Trailer::new(index_start, 0).write(&mut buf).unwrap();
+        let total = buf.len() as u64;
+        let mut cursor = Cursor::new(buf);
+        let idx = ZmbzIndex::parse_from_end(&mut cursor, 0, total).unwrap();
+        assert_eq!(idx.len(), 3);
+        assert!(idx.entries[0].is_keyframe);
+        assert!(!idx.entries[1].is_keyframe);
     }
 
     #[test]

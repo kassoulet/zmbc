@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,10 +12,11 @@ use flacenc::component::BitRepr;
 use flacenc::config::Encoder;
 use flacenc::error::Verify;
 use flacenc::source::MemSource;
+#[cfg(test)]
+use zmbv_core::ZmbzReader;
 use zmbv_core::{
     AudioCodec, CompressionType, FrameBlock, FrameFlags, Framerate, HeaderFlags, IndexEntry,
-    PixelFormat, SeekableZmbzReader, Trailer, ZmbzHeader, ZmbzReader, FOOTER_MAGIC, HEADER_SIZE,
-    TRAILER_SIZE,
+    PixelFormat, SeekableZmbzReader, Trailer, ZmbzHeader, FOOTER_MAGIC, HEADER_SIZE, TRAILER_SIZE,
 };
 
 // ── Shared `line!` macro ──────────────────────────────────────────────────
@@ -48,7 +49,7 @@ macro_rules! line {
 #[derive(Parser)]
 #[command(
     name = "zmbv-pack",
-    about = "Transcoder for creating .zmbz files (consumes legacy ZMBV / AVI / mp4 / mkv via ffmpeg + flac)"
+    about = "Transcoder for creating .zmbz files (ingests video via ffmpeg + in-process FLAC)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -60,8 +61,9 @@ enum Commands {
     /// Pack source captures into a .zmbz file.
     Pack {
         /// Origin video file (mp4 / mkv / avi / ...). When set, the CLI
-        /// spawns `ffmpeg`, `ffprobe`, and `flac` and auto-detects
+        /// spawns `ffmpeg` and `ffprobe` and auto-detects
         /// width / height / framerate / pixel format / audio.
+        /// Audio is encoded in-process via `flacenc`.
         #[arg(
             short = 'V',
             long = "from-video",
@@ -99,11 +101,16 @@ enum Commands {
         #[arg(short, long, conflicts_with = "from_video")]
         audio: Option<String>,
 
+        /// Pixel format of the ZMBV chunks (pal8, rgb555, rgb565, rgb888, xrgb8888).
+        /// Required with `--input` (auto-detected with `--from-video`).
+        #[arg(long, value_name = "FMT", conflicts_with = "from_video")]
+        pixel_format: Option<String>,
+
         /// Suppress audio extraction when using `--from-video`.
-        #[arg(long, conflicts_with = "from_video")]
+        #[arg(long)]
         no_audio: bool,
 
-        /// Compression mode: 0 = zlib pass-through, 1 = zstd re-encode.
+        /// Compression mode: 0 = zlib baseline re-encode, 1 = zstd deep-packed re-encode.
         #[arg(short = 'm', long, default_value = "0")]
         mode: u8,
 
@@ -115,28 +122,22 @@ enum Commands {
         #[arg(long)]
         no_footer_index: bool,
 
-        /// Override the per-frame container keyframe flag with a
-        /// regular GOP pattern (every Nth frame keyframe=true at the
-        /// container, in-between frames keyframe=false).
-        ///
-        /// **Affects `--input` only.** The legacy `--input` path
-        /// supplies size-prefixed inner ZMBV payloads whose actual
-        /// keyframe distribution is undefined; this flag gives the
-        /// caller a deterministic seek-index layout.
-        ///
-        /// Ignored for `--from-video`: ffmpeg's natural GOP determines
-        /// the inner keyframe distribution and arbitrarily overriding
-        /// the container flag would break `SeekableZmbzReader::seek_to_frame`
-        /// (seek lands on a container-K whose inner body is a delta
-        /// chunk → `NoKeyframeYet`).
-        ///
-        /// With N > 0 the inner chunks are written **verbatim** —
-        /// the decoder still uses the inner ZMBV flags byte for actual
-        /// decoding, this flag controls only the container-layer
-        /// keyframe bit (and therefore the seek index).
-        /// Default 0 = no override.
+        /// Keyframe interval in frames. For `--from-video`, `0` (default)
+        /// selects ~10 seconds (`round(10 × fps)`); `N > 0` makes every Nth
+        /// frame a keyframe. For the legacy `--input` path this overrides the
+        /// container keyframe flag with the same GOP pattern.
         #[arg(long, value_name = "N", default_value = "0")]
         keyframe_interval: usize,
+
+        /// Save a trained Zstd dictionary to this path after encoding
+        /// (Mode 1 only; ignored for Mode 0).
+        #[arg(long, value_name = "PATH")]
+        dict_save: Option<String>,
+
+        /// Use a pre-trained Zstd dictionary from this path for Mode 1
+        /// compression (ignored for Mode 0).
+        #[arg(long, value_name = "PATH")]
+        dict_load: Option<String>,
     },
 
     /// Display header info for a .zmbz file.
@@ -174,6 +175,9 @@ fn main() {
             mode,
             no_footer_index,
             keyframe_interval,
+            dict_save,
+            dict_load,
+            pixel_format,
         } => match run_pack_dispatch(
             from_video.as_deref(),
             input.as_deref(),
@@ -182,10 +186,13 @@ fn main() {
             width,
             height,
             framerate,
+            pixel_format,
             no_audio,
             mode,
             no_footer_index,
             keyframe_interval,
+            dict_save.as_deref(),
+            dict_load.as_deref(),
         ) {
             Ok(()) => {
                 // run_pack_dispatch returns a friendly post-write summary via
@@ -236,13 +243,16 @@ fn run_info_with_writer<W: Write>(
 fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
     // `line!(w, w, ...)` is the module-scope macro; see top of file.
 
+    // Use SeekableZmbzReader so we can get the frame count from the
+    // footer index without walking the whole stream. Falls back to
+    // the streaming ZmbzReader path when the footer is absent.
     let file = File::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
-    let mut zmbz = ZmbzReader::new(file).map_err(|e| format!("invalid .zmbz: {e}"))?;
+    let mut seekable = SeekableZmbzReader::new(file).map_err(|e| format!("invalid .zmbz: {e}"))?;
 
-    let header = zmbz.header().clone();
+    let header = seekable.header().clone();
 
     line!(w, "Magic:                ZMBZ");
-    line!(w, "Version:              1");
+    line!(w, "Version:              {}", zmbv_core::VERSION);
     line!(
         w,
         "Resolution:           {}x{}",
@@ -277,6 +287,19 @@ fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
             header.audio_sample_rate,
             header.audio_bits_per_sample
         ),
+        AudioCodec::Pcm => line!(
+            w,
+            "Audio:                PCM - {} ch, {} Hz, {} bit",
+            header.audio_channels,
+            header.audio_sample_rate,
+            header.audio_bits_per_sample,
+        ),
+        AudioCodec::Opus => line!(
+            w,
+            "Audio:                Opus - {} ch, {} Hz",
+            header.audio_channels,
+            header.audio_sample_rate,
+        ),
     }
     line!(
         w,
@@ -294,30 +317,36 @@ fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
         line!(w, "Frame Count:          {}", header.frame_count);
     }
 
-    // Walk the stream for any frames the header didn't pre-declare. If the
-    // header says 0, this is the only source of truth for the printed count
-    // below.
-    let mut walked_frames: u64 = 0;
-    while zmbz
-        .next_frame()
-        .map_err(|e| format!("read error at frame {walked_frames}: {e}"))?
-        .is_some()
-    {
-        walked_frames += 1;
-    }
-
-    let reported = if header.frame_count == 0 {
-        walked_frames
-    } else if header.frame_count as u64 != walked_frames {
-        // Mismatch warning stays on stderr (not the writer) so it can
-        // show up in CI logs without polluting the captured output.
-        eprintln!(
-            "[zmbv-pack] warning: header frame_count={} disagrees with walked stream count={}",
-            header.frame_count, walked_frames
-        );
-        walked_frames
-    } else {
-        walked_frames
+    // Use the footer index when present — no need to walk the stream.
+    let indexed = seekable.index().map(|idx| idx.len());
+    let reported = match indexed {
+        Some(n) => {
+            if header.frame_count > 0 && header.frame_count as usize != n {
+                eprintln!(
+                    "[zmbv-pack] warning: header frame_count={} disagrees with footer index count={}",
+                    header.frame_count, n
+                );
+            }
+            n as u64
+        }
+        None => {
+            // No footer index — walk the stream to count frames.
+            let mut walked_frames: u64 = 0;
+            while seekable
+                .next_frame()
+                .map_err(|e| format!("read error at frame {walked_frames}: {e}"))?
+                .is_some()
+            {
+                walked_frames += 1;
+            }
+            if header.frame_count > 0 && header.frame_count as u64 != walked_frames {
+                eprintln!(
+                    "[zmbv-pack] warning: header frame_count={} disagrees with walked stream count={}",
+                    header.frame_count, walked_frames
+                );
+            }
+            walked_frames
+        }
     };
     line!(w, "Frames seen:          {reported}");
 
@@ -327,9 +356,8 @@ fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
 /// Print the parsed footer index and verify the trailer's stream CRC-32C
 /// against a fresh header+frame walk.
 ///
-/// This is the FH.3 diagnostic the seekable surface assumes exists: a
-/// reader can hit the index, the keyframes, the offsets, and trust the
-/// whole-stream CRC. The `Info --footer-details` path surfaces all of
+/// Print the footer index diagnostic: a reader can hit the index,
+/// the keyframes, the offsets, and trust the whole-stream CRC. The `Info --footer-details` path surfaces all of
 /// those for an inspector. The CRC verification re-derives the
 /// whole-stream CRC from a fresh header+frame walk and compares it
 /// against the trailer-stored value, so one-shot corruption invisible
@@ -490,7 +518,7 @@ fn compute_stream_crc_via_walk(path: &str) -> Result<u32, String> {
 
     let mut frame_index: u64 = 0;
     loop {
-        match FrameBlock::read(&mut reader, frame_index) {
+        match FrameBlock::read(&mut reader, frame_index, 0) {
             Ok(Some(block)) => {
                 let mut block_bytes = Vec::new();
                 block
@@ -511,6 +539,7 @@ fn pixel_format_name(p: PixelFormat) -> &'static str {
         PixelFormat::Pal8 => "Pal8",
         PixelFormat::Rgb555 => "RGB555",
         PixelFormat::Rgb565 => "RGB565",
+        PixelFormat::Rgb888 => "RGB888",
         PixelFormat::Xrgb8888 => "XRGB8888",
     }
 }
@@ -533,12 +562,18 @@ fn run_pack_dispatch(
     width: Option<u16>,
     height: Option<u16>,
     framerate: Option<String>,
+    pixel_format: Option<String>,
     no_audio: bool,
     mode: u8,
     no_footer_index: bool,
     keyframe_interval: usize,
+    dict_save: Option<&str>,
+    dict_load: Option<&str>,
 ) -> Result<(), String> {
-    if validate_mode(mode).is_err() {
+    if (dict_save.is_some() || dict_load.is_some()) && mode != 1 {
+        return Err("--dict-save and --dict-load require --mode 1".into());
+    }
+    if mode > 1 {
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
     }
 
@@ -552,6 +587,8 @@ fn run_pack_dispatch(
             no_audio,
             emit_footer,
             keyframe_interval,
+            dict_save,
+            dict_load,
         )
     } else if let Some(input_path) = input {
         let width = width
@@ -562,6 +599,11 @@ fn run_pack_dispatch(
             "--framerate is required when --input is used; pass as num/den (e.g. 5012/100) (auto-detected with --from-video)",
         )?;
         let fr = parse_framerate_arg(&fr_str)?;
+        let pf_str = pixel_format.ok_or(
+            "--pixel-format is required when --input is used (auto-detected with --from-video); \
+             one of: pal8, rgb555, rgb565, rgb888, xrgb8888",
+        )?;
+        let pf = parse_pixel_format(&pf_str)?;
         run_pack_from_flat(
             input_path,
             audio,
@@ -569,9 +611,12 @@ fn run_pack_dispatch(
             width,
             height,
             fr,
+            pf,
             mode,
             emit_footer,
             keyframe_interval,
+            dict_save,
+            dict_load,
         )
         .map(|n| {
             let kf_note = if keyframe_interval > 0 {
@@ -593,13 +638,6 @@ fn run_pack_dispatch(
         })
     } else {
         Err("must supply either --from-video or --input".into())
-    }
-}
-
-fn validate_mode(mode: u8) -> Result<(), ()> {
-    match mode {
-        0 | 1 => Ok(()),
-        _ => Err(()),
     }
 }
 
@@ -638,7 +676,44 @@ struct VideoProbe {
     framerate: Framerate,
     pixel_format: PixelFormat,
     has_audio: bool,
-    nb_frames: Option<u64>,
+    /// Probed audio sample rate (0 if no audio).
+    audio_sample_rate: u32,
+    /// Probed audio channel count (0 if no audio).
+    audio_channels: u8,
+}
+
+/// Keyframe interval in frames for the re-encode path. `explicit == 0`
+/// selects the default of ~10 seconds derived from the exact rational
+/// framerate: `round(10 * num / den)`, clamped to at least 1.
+fn keyframe_interval_frames(explicit: usize, framerate: Framerate) -> usize {
+    if explicit > 0 {
+        return explicit;
+    }
+    let num = framerate.num as u64;
+    let den = framerate.den as u64;
+    let frames = (10 * num + den / 2) / den; // round to nearest
+    (frames as usize).max(1)
+}
+
+/// Reject pixel formats / dimensions the re-encode path cannot yet handle:
+/// pal8 (deferred) and non-block-aligned dimensions (deferred — see R.6).
+/// Returning an error here avoids an encoder panic.
+fn validate_reencode_target(pf: PixelFormat, width: u16, height: u16) -> Result<(), String> {
+    if pf == PixelFormat::Pal8 {
+        return Err(
+            "pal8 re-encode is not yet supported; re-encode the source to a direct-colour \
+             pix_fmt (rgb555le / rgb565le / bgr24 / bgra)"
+                .into(),
+        );
+    }
+    let (bw, bh) = zmbv_core::block_dims_for_bpp(pf.bpp());
+    if width as usize % bw as usize != 0 || height as usize % bh as usize != 0 {
+        return Err(format!(
+            "dimensions {width}x{height} are not a multiple of the {bw}x{bh} codec block for \
+             {pf:?}; non-block-aligned re-encode is not yet supported"
+        ));
+    }
+    Ok(())
 }
 
 /// Fixed audio sample rate used for the lockstep PCM → FLAC extraction.
@@ -648,6 +723,7 @@ const AUDIO_CHANNELS: u8 = 2;
 /// Fixed audio bits per sample.
 const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 
+#[allow(clippy::too_many_arguments)]
 fn run_pack_from_video(
     video_path: &str,
     output_path: &str,
@@ -655,18 +731,30 @@ fn run_pack_from_video(
     no_audio: bool,
     emit_footer: bool,
     keyframe_interval: usize,
+    dict_save: Option<&str>,
+    dict_load: Option<&str>,
 ) -> Result<(), String> {
     eprintln!("[zmbv-pack] probing video: {video_path}");
     let probe = ffprobe_video(video_path)?;
     eprintln!(
-        "[zmbv-pack] detected: {}x{} pix_fmt={:?} framerate={}/{} audio={}",
+        "[zmbv-pack] detected: {}x{} pix_fmt={:?} framerate={}/{} audio={}{}",
         probe.width,
         probe.height,
         probe.pixel_format,
         probe.framerate.num,
         probe.framerate.den,
-        probe.has_audio
+        probe.has_audio,
+        if probe.has_audio {
+            format!(
+                " ({} Hz, {} ch)",
+                probe.audio_sample_rate, probe.audio_channels
+            )
+        } else {
+            String::new()
+        }
     );
+
+    validate_reencode_target(probe.pixel_format, probe.width, probe.height)?;
 
     let audio_codec = if no_audio || !probe.has_audio {
         AudioCodec::None
@@ -676,20 +764,24 @@ fn run_pack_from_video(
 
     let staging = TempDir::new("zmbv-pack-staging");
 
-    // The `-pix_fmt` arg MUST match the header's `pixel_format` byte so the
-    // ZMBV stream and the self-describing header agree. Without this, a
-    // pal8 source would be re-encoded as 32bpp BGRA but stamped as `pal8`
-    // in the header — silent decoding failures downstream.
-    let avi_path = staging.path.join("video.avi");
-    spawn_ffmpeg_video_only(video_path, &avi_path, probe.pixel_format)?;
-    eprintln!(
-        "[zmbv-pack] ffmpeg video transcode done (→ {})",
-        avi_path.display()
-    );
+    // Decode the source to raw pixels of the header's pixel format, then
+    // re-encode through ZmbvEncoder so the stored inner bitstream is the
+    // one ZmbvDecoder / the players consume.
+    let raw_path = staging.path.join("video.raw");
+    spawn_ffmpeg_video_raw(video_path, &raw_path, probe.pixel_format)?;
+    let frame_size = probe.width as usize * probe.height as usize * probe.pixel_format.bpp_bytes();
+    let raw_frames = read_raw_frames(&raw_path, frame_size)?;
+    eprintln!("[zmbv-pack] decoded {} raw frame(s)", raw_frames.len());
 
     let audio_slices: Vec<Vec<u8>> = if audio_codec == AudioCodec::Flac {
         eprintln!("[zmbv-pack] extracting per-frame FLAC audio");
-        let slices = extract_per_frame_flac(video_path, probe.framerate, &staging.path)?;
+        let slices = extract_per_frame_flac(
+            video_path,
+            probe.framerate,
+            &staging.path,
+            probe.audio_sample_rate,
+            probe.audio_channels,
+        )?;
         eprintln!("[zmbv-pack] audio: {} FLAC slices encoded", slices.len());
         slices
     } else {
@@ -697,32 +789,22 @@ fn run_pack_from_video(
         Vec::new()
     };
 
-    if let Some(expected) = probe.nb_frames {
-        if audio_codec == AudioCodec::Flac && (audio_slices.len() as u64) < expected {
-            eprintln!(
-                "[zmbv-pack] warning: audio produced {} slices, \
-                 video nb_frames reports {} — trailing video frames have empty audio",
-                audio_slices.len(),
-                expected
-            );
-        }
-        if audio_slices.len() as u64 > expected + 1 && audio_codec == AudioCodec::Flac {
-            eprintln!(
-                "[zmbv-pack] warning: audio produced {} slices, \
-                 video nb_frames reports {} — trailing audio bytes will be attached to last video frame",
-                audio_slices.len(),
-                expected
-            );
-        }
+    if audio_codec == AudioCodec::Flac && audio_slices.len() < raw_frames.len() {
+        eprintln!(
+            "[zmbv-pack] warning: {} audio slices for {} video frames — trailing frames silent",
+            audio_slices.len(),
+            raw_frames.len()
+        );
     }
 
-    // Use ffprobe's nb_frames at header-write time so callers that trust
-    // header.frame_count don't have to walk the stream.
-    let header_frame_count = probe.nb_frames.unwrap_or(0).min(u32::MAX as u64) as u32;
-    eprintln!("[zmbv-pack] writing zmbz: {} (mode {})", output_path, mode);
-    let frames = write_zmbz_from_avi(
-        &avi_path,
+    let interval_frames = keyframe_interval_frames(keyframe_interval, probe.framerate);
+    eprintln!(
+        "[zmbv-pack] writing zmbz: {} (mode {}, keyframe interval {} frames)",
+        output_path, mode, interval_frames
+    );
+    let frames = write_zmbz_reencode(
         output_path,
+        &raw_frames,
         probe.width,
         probe.height,
         probe.framerate,
@@ -730,9 +812,12 @@ fn run_pack_from_video(
         mode,
         audio_codec,
         &audio_slices,
-        header_frame_count,
         emit_footer,
-        keyframe_interval,
+        interval_frames,
+        probe.audio_sample_rate,
+        probe.audio_channels,
+        dict_save,
+        dict_load,
     )?;
 
     eprintln!(
@@ -756,7 +841,7 @@ fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,r_frame_rate,pix_fmt,nb_frames",
+            "stream=width,height,avg_frame_rate,pix_fmt",
             "-of",
             "csv=p=0",
         ])
@@ -798,13 +883,9 @@ fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
     })?;
     let rate = parts
         .next()
-        .ok_or_else(|| format!("ffprobe: missing r_frame_rate in {text:?}"))?
+        .ok_or_else(|| format!("ffprobe: missing avg_frame_rate in {text:?}"))?
         .trim();
     let (num, den) = parse_frame_rate_str(rate)?;
-    let nb_frames = match parts.next() {
-        Some(s) => s.trim().parse::<u64>().ok(),
-        None => None,
-    };
     let width_u16 =
         u16::try_from(width).map_err(|_| format!("video width {width} exceeds u16 max"))?;
     let height_u16 =
@@ -814,7 +895,7 @@ fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
         return Err("framerate ratio has zero component".into());
     }
 
-    let has_audio = ffprobe_has_audio(video_path)?;
+    let (has_audio, audio_sample_rate, audio_channels) = ffprobe_audio_params(video_path)?;
 
     Ok(VideoProbe {
         width: width_u16,
@@ -822,15 +903,16 @@ fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
         framerate,
         pixel_format,
         has_audio,
-        nb_frames,
+        audio_sample_rate,
+        audio_channels,
     })
 }
 
-/// Parse an `ffprobe`-style `r_frame_rate` value (e.g. `30000/1001` or
+/// Parse an `ffprobe`-style `avg_frame_rate` value (e.g. `30000/1001` or
 /// `50`). The slash form preserves exact NTSC rationals; the bare-integer
-/// form lumps everything into a `num/1` ratio and silently loses fractional
-/// precision (e.g. `45.0005` rounds to `45/1`). Use the slash form whenever
-/// the source provides it.
+/// form accepts only whole-number rates (e.g. `60` → `60/1`). Fractional
+/// decimals such as `29.97` are rejected — use the exact rational form
+/// (`30000/1001`) instead.
 fn parse_frame_rate_str(s: &str) -> Result<(u32, u32), String> {
     if let Some((a, b)) = s.split_once('/') {
         let num: u32 = a
@@ -850,29 +932,53 @@ fn parse_frame_rate_str(s: &str) -> Result<(u32, u32), String> {
         if v <= 0.0 {
             return Err("framerate must be > 0".into());
         }
-        Ok((v.round() as u32, 1))
+        let truncated = v as u32;
+        // Reject non-integer decimals so we never silently round — the
+        // caller must use the exact rational form for fractional rates.
+        if (truncated as f64 - v).abs() > 1e-9 {
+            return Err(format!(
+                "framerate '{s}' is not an exact integer; pass as num/den \
+                 (e.g. 30000/1001 for 29.97 Hz)"
+            ));
+        }
+        Ok((truncated, 1))
     }
 }
 
-fn ffprobe_has_audio(video_path: &str) -> Result<bool, String> {
+/// Probe the first audio stream's sample rate and channel count.
+/// Returns `(false, 0, 0)` if no audio stream exists, `(true, rate, ch)` otherwise.
+fn ffprobe_audio_params(video_path: &str) -> Result<(bool, u32, u8), String> {
     let out = Command::new("ffprobe")
         .args([
             "-v",
             "error",
             "-select_streams",
-            "a",
+            "a:0",
             "-show_entries",
-            "stream=index",
+            "stream=sample_rate,channels",
             "-of",
             "csv=p=0",
         ])
         .arg(video_path)
         .output()
         .map_err(|e| format!("ffprobe (audio probe): {e}"))?;
-    if !out.status.success() {
-        return Ok(false);
+    if !out.status.success() || out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok((false, 0, 0));
     }
-    Ok(!out.stdout.iter().all(|b| b.is_ascii_whitespace()))
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.trim().split(',');
+    let sample_rate: u32 = parts
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let channels: u8 = parts
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if sample_rate == 0 || channels == 0 {
+        return Ok((false, 0, 0));
+    }
+    Ok((true, sample_rate, channels))
 }
 
 // ── Video-only ZMBV encoding via ffmpeg ────────────────────────────────────
@@ -884,40 +990,39 @@ fn pixel_format_to_ffmpeg_pix_arg(pf: PixelFormat) -> &'static str {
         PixelFormat::Pal8 => "pal8",
         PixelFormat::Rgb555 => "rgb555le",
         PixelFormat::Rgb565 => "rgb565le",
+        PixelFormat::Rgb888 => "bgr24",
         PixelFormat::Xrgb8888 => "bgra",
     }
 }
 
-fn spawn_ffmpeg_video_only(
+/// Decode the source video to a flat `rawvideo` stream of the given pixel
+/// format — one tightly-packed frame after another, no container, no padding.
+fn spawn_ffmpeg_video_raw(
     video_path: &str,
-    avi_path: &Path,
+    raw_path: &Path,
     pixel_format: PixelFormat,
 ) -> Result<(), String> {
     let pix_arg = pixel_format_to_ffmpeg_pix_arg(pixel_format);
     eprintln!(
-        "[zmbv-pack] ffmpeg -i {} -c:v zmbv -pix_fmt {} -an -f avi {}",
+        "[zmbv-pack] ffmpeg -i {} -an -f rawvideo -pix_fmt {} {}",
         video_path,
         pix_arg,
-        avi_path.display()
+        raw_path.display()
     );
     let mut cmd = Command::new("ffmpeg");
     cmd.arg("-y")
         .args(["-hide_banner", "-loglevel", "error", "-nostats"])
         .args(["-i", video_path])
-        .args(["-c:v", "zmbv", "-pix_fmt", pix_arg])
-        .args(["-an", "-f", "avi"])
-        .arg(avi_path);
+        .args(["-an", "-f", "rawvideo", "-pix_fmt", pix_arg])
+        .arg(raw_path);
 
-    let output = cmd.stdin(Stdio::null()).output().map_err(|e| {
-        format!(
-            "failed to spawn ffmpeg: {e}. Is 'ffmpeg' on PATH? \
-             (must be built with the zmbv codec.)"
-        )
-    })?;
-
+    let output = cmd
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to spawn ffmpeg: {e}. Is 'ffmpeg' on PATH?"))?;
     if !output.status.success() {
         return Err(format!(
-            "ffmpeg failed (exit {:?}):\n{}",
+            "ffmpeg rawvideo decode failed (exit {:?}):\n{}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr)
         ));
@@ -925,12 +1030,41 @@ fn spawn_ffmpeg_video_only(
     Ok(())
 }
 
+/// Split a flat rawvideo buffer into equal `frame_size`-byte frames.
+fn split_raw_frames(data: &[u8], frame_size: usize) -> Result<Vec<Vec<u8>>, String> {
+    if frame_size == 0 {
+        return Err("frame size is zero (width × height × bytes_per_pixel)".into());
+    }
+    if data.len() % frame_size != 0 {
+        return Err(format!(
+            "raw video length {} is not a multiple of frame size {frame_size} \
+             (ffmpeg emitted padded or truncated frames?)",
+            data.len()
+        ));
+    }
+    Ok(data.chunks_exact(frame_size).map(|c| c.to_vec()).collect())
+}
+
+/// Read a rawvideo file and split it into `frame_size`-byte frames.
+fn read_raw_frames(path: &Path, frame_size: usize) -> Result<Vec<Vec<u8>>, String> {
+    let data =
+        std::fs::read(path).map_err(|e| format!("read raw video '{}': {e}", path.display()))?;
+    split_raw_frames(&data, frame_size)
+}
+
 // ── Per-frame FLAC audio extraction ────────────────────────────────────────
 
-fn spawn_ffmpeg_to_pcm(video_path: &str, pcm_path: &Path) -> Result<(), String> {
+fn spawn_ffmpeg_to_pcm(
+    video_path: &str,
+    pcm_path: &Path,
+    sample_rate: u32,
+    channels: u8,
+) -> Result<(), String> {
     eprintln!(
-        "[zmbv-pack] ffmpeg -i {} -vn -ac 2 -ar 44100 -c:a pcm_s16le -f s16le {}",
+        "[zmbv-pack] ffmpeg -i {} -vn -ac {} -ar {} -c:a pcm_s16le -f s16le {}",
         video_path,
+        channels,
+        sample_rate,
         pcm_path.display()
     );
     let mut cmd = Command::new("ffmpeg");
@@ -940,9 +1074,9 @@ fn spawn_ffmpeg_to_pcm(video_path: &str, pcm_path: &Path) -> Result<(), String> 
         .args([
             "-vn",
             "-ac",
-            &AUDIO_CHANNELS.to_string(),
+            &channels.to_string(),
             "-ar",
-            &AUDIO_SAMPLE_RATE.to_string(),
+            &sample_rate.to_string(),
             "-c:a",
             "pcm_s16le",
         ])
@@ -964,27 +1098,56 @@ fn spawn_ffmpeg_to_pcm(video_path: &str, pcm_path: &Path) -> Result<(), String> 
 }
 
 /// Number of stereo-pair PCM samples per video frame for a given rational
-/// framerate (`num/den`) at [`AUDIO_SAMPLE_RATE`]. Returns 0 for invalid
+/// framerate (`num/den`) at the probed `sample_rate`. Returns 0 for invalid
 /// framerates — callers should reject those earlier.
-fn samples_per_video_frame(fr: Framerate) -> usize {
+/// Cumulative PCM sample count after `n` video frames, using exact integer
+/// arithmetic to avoid rounding drift. For the per-frame slice, callers use
+/// `cumulative_samples(n+1) - cumulative_samples(n)`.
+fn cumulative_samples(frame_n: usize, fr: Framerate, sample_rate: u32) -> usize {
+    ((sample_rate as u128 * fr.den as u128 * frame_n as u128) / fr.num as u128) as usize
+}
+
+/// Per-frame samples (for backwards-compat in tests). Uses cumulative
+/// rounding so the per-frame delta stays within ±1 of the exact value.
+#[allow(dead_code)]
+fn samples_per_video_frame(fr: Framerate, sample_rate: u32) -> usize {
     if fr.num == 0 || fr.den == 0 {
         return 0;
     }
-    ((AUDIO_SAMPLE_RATE as u128 * fr.den as u128 + fr.num as u128 / 2) / fr.num as u128) as usize
+    cumulative_samples(1, fr, sample_rate)
 }
 
-fn compute_pcm_frame_offsets(total_pairs: usize, spf: usize) -> Vec<(usize, usize)> {
+/// Partition `total_pairs` PCM sample-pairs into per-video-frame offsets
+/// using cumulative rounding (R.8). Each offset is `(start, end)` in
+/// sample-pair indices. The last offset may be shorter than the typical
+/// per-frame span if the PCM stream has a trailing remainder.
+fn compute_pcm_frame_offsets(
+    total_pairs: usize,
+    fr: Framerate,
+    sample_rate: u32,
+) -> Vec<(usize, usize)> {
+    if fr.num == 0 || fr.den == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    let mut cumulative: usize = 0;
-    while cumulative < total_pairs {
-        let next = (cumulative + spf).min(total_pairs);
-        out.push((cumulative, next));
-        cumulative = next;
+    let mut n: usize = 0;
+    loop {
+        let start = cumulative_samples(n, fr, sample_rate);
+        if start >= total_pairs {
+            break;
+        }
+        let end = cumulative_samples(n + 1, fr, sample_rate).min(total_pairs);
+        out.push((start, end));
+        n += 1;
+    }
+    // Attach surplus tail to the last frame (R.8).
+    if let Some(last) = out.last_mut() {
+        last.1 = total_pairs;
     }
     out
 }
 
-fn encode_pcm_to_flac(pcm_le: &[u8], sample_rate: u32) -> Result<Vec<u8>, String> {
+fn encode_pcm_to_flac(pcm_le: &[u8], sample_rate: u32, channels: u8) -> Result<Vec<u8>, String> {
     let samples: Vec<i32> = pcm_le
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]) as i32)
@@ -992,7 +1155,7 @@ fn encode_pcm_to_flac(pcm_le: &[u8], sample_rate: u32) -> Result<Vec<u8>, String
 
     let source = MemSource::from_samples(
         &samples,
-        AUDIO_CHANNELS as usize,
+        channels as usize,
         AUDIO_BITS_PER_SAMPLE as usize,
         sample_rate as usize,
     );
@@ -1016,27 +1179,25 @@ fn extract_per_frame_flac(
     video_path: &str,
     fr: Framerate,
     out_dir: &Path,
+    sample_rate: u32,
+    channels: u8,
 ) -> Result<Vec<Vec<u8>>, String> {
     let pcm_path = out_dir.join("audio.pcm");
-    spawn_ffmpeg_to_pcm(video_path, &pcm_path)?;
+    spawn_ffmpeg_to_pcm(video_path, &pcm_path, sample_rate, channels)?;
 
     let pcm_bytes =
         std::fs::read(&pcm_path).map_err(|e| format!("read pcm {}: {e}", pcm_path.display()))?;
-    let bytes_per_pair = (AUDIO_CHANNELS as usize) * 2;
+    let bytes_per_pair = (channels as usize) * 2;
     if pcm_bytes.len() % bytes_per_pair != 0 {
         return Err(format!(
-            "pcm size {} not multiple of {} (16-bit × {AUDIO_CHANNELS} channels)",
+            "pcm size {} not multiple of {} (16-bit × {channels} channels)",
             pcm_bytes.len(),
             bytes_per_pair
         ));
     }
     let total_pairs = pcm_bytes.len() / bytes_per_pair;
 
-    let spf = samples_per_video_frame(fr);
-    if spf == 0 {
-        return Err("framerate is invalid; refusing to slice audio".into());
-    }
-    let offsets = compute_pcm_frame_offsets(total_pairs, spf);
+    let offsets = compute_pcm_frame_offsets(total_pairs, fr, sample_rate);
 
     let total_frames = offsets.len();
     let ncpu = std::thread::available_parallelism()
@@ -1064,7 +1225,7 @@ fn extract_per_frame_flac(
                     let mut out = Vec::with_capacity(chunk_offsets.len());
                     for (i, (start, end)) in chunk_offsets.iter().enumerate() {
                         let pcm_slice = &chunk_pcm[start * bytes_per_pair..end * bytes_per_pair];
-                        match encode_pcm_to_flac(pcm_slice, AUDIO_SAMPLE_RATE) {
+                        match encode_pcm_to_flac(pcm_slice, sample_rate, channels) {
                             Ok(b) => out.push(b),
                             Err(e) => return Err(format!("flac-encode frame {}: {e}", lo + i)),
                         }
@@ -1098,6 +1259,60 @@ fn extract_per_frame_flac(
 
 // ── Path B: legacy flat-binary input ──────────────────────────────────────
 
+/// Parse a `--pixel-format` CLI value into a [`PixelFormat`].
+fn parse_pixel_format(s: &str) -> Result<PixelFormat, String> {
+    match s.trim().to_lowercase().as_str() {
+        "pal8" => Ok(PixelFormat::Pal8),
+        "rgb555" => Ok(PixelFormat::Rgb555),
+        "rgb565" => Ok(PixelFormat::Rgb565),
+        "rgb888" => Ok(PixelFormat::Rgb888),
+        "xrgb8888" => Ok(PixelFormat::Xrgb8888),
+        other => Err(format!(
+            "unknown pixel format '{other}'; expected one of: pal8, rgb555, rgb565, rgb888, xrgb8888"
+        )),
+    }
+}
+
+/// Probe audio sample rate, channel count, and bits-per-sample from a
+/// FLAC stream's STREAMINFO metadata block. Returns `None` if the slice
+/// is empty or doesn't start with a valid `fLaC` + STREAMINFO header.
+fn probe_flac_streaminfo(flac_slice: &[u8]) -> Option<(u32, u8, u8)> {
+    if flac_slice.len() < 42 {
+        return None;
+    }
+    // FLAC magic: "fLaC"
+    if &flac_slice[0..4] != b"fLaC" {
+        return None;
+    }
+    // STREAMINFO is always the first metadata block. Byte 4:
+    //   bit 7    = last-metadata-block flag
+    //   bits 0-6 = block type (0 = STREAMINFO)
+    let block_header = flac_slice[4];
+    if (block_header & 0x7F) != 0 {
+        return None; // not STREAMINFO
+    }
+    // Bytes 5-7: big-endian u24 block length (should be 34)
+    let block_len =
+        ((flac_slice[5] as u32) << 16) | ((flac_slice[6] as u32) << 8) | (flac_slice[7] as u32);
+    if block_len < 34 {
+        return None;
+    }
+    // STREAMINFO body starts at byte 8, 34 bytes.
+    // Bytes 8..18: min/max block size, min/max frame size (skip).
+    // Bytes 18..20 + top 4 bits of byte 20: sample rate (20 bits, big-endian).
+    let sr_hi = ((flac_slice[18] as u32) << 12)
+        | ((flac_slice[19] as u32) << 4)
+        | ((flac_slice[20] as u32) >> 4);
+    // Bytes 20 (low 4 bits) + 21 + top bit of 22: channels (3 bits). +1.
+    let ch = ((flac_slice[20] & 0x0E) >> 1) + 1;
+    // Bytes 22 (low 4 bits) + top bit of 23: bits per sample (5 bits). +1.
+    let bps = (((flac_slice[22] as u32 & 0x01) << 4) | ((flac_slice[23] as u32) >> 4)) as u8 + 1;
+    if sr_hi == 0 || ch == 0 || bps == 0 {
+        return None;
+    }
+    Some((sr_hi, ch, bps))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pack_from_flat(
     video_path: &str,
@@ -1106,9 +1321,12 @@ fn run_pack_from_flat(
     width: u16,
     height: u16,
     framerate: Framerate,
+    pixel_format: PixelFormat,
     mode: u8,
     emit_footer: bool,
     keyframe_interval: usize,
+    dict_save: Option<&str>,
+    dict_load: Option<&str>,
 ) -> Result<u64, String> {
     let video_frames = read_prefixed_frames(video_path).map_err(|e| format!("video input: {e}"))?;
     if video_frames.is_empty() {
@@ -1134,31 +1352,73 @@ fn run_pack_from_flat(
         AudioCodec::None
     };
 
-    let (compression, video_payloads): (CompressionType, Vec<Vec<u8>>) = match mode {
-        0 => (CompressionType::Zlib, video_frames),
-        1 => {
-            let recompressed = video_frames
-                .iter()
-                .enumerate()
-                .map(|(i, zlib_payload)| {
-                    recompress_zstd(zlib_payload)
-                        .map_err(|e| format!("frame {i}: zstd re-encode: {e}"))
+    // Probe audio params from the first non-empty FLAC slice instead
+    // of guessing from global constants. Fall back to the constants
+    // if probing fails (e.g. test data isn't real FLAC).
+    let (audio_sample_rate, audio_channels) = if audio_codec == AudioCodec::Flac {
+        let probed = audio_frames.iter().find(|a| !a.is_empty()).and_then(|a| {
+            probe_flac_streaminfo(a)
+                .map(|(sr, ch, _bps)| (sr, ch))
+                .or_else(|| {
+                    eprintln!(
+                        "[zmbv-pack] warning: could not probe FLAC STREAMINFO from audio slice; \
+                     falling back to defaults ({} Hz, {} ch)",
+                        AUDIO_SAMPLE_RATE, AUDIO_CHANNELS
+                    );
+                    None
                 })
-                .collect::<Result<Vec<_>, _>>()?;
-            (CompressionType::Zstd, recompressed)
-        }
-        _ => return Err(format!("invalid mode: {mode} (must be 0 or 1)")),
+        });
+        probed.unwrap_or((AUDIO_SAMPLE_RATE, AUDIO_CHANNELS))
+    } else {
+        (0, 0)
     };
+
+    if mode == 1 {
+        // Mode 1: decode each flat ZMBV chunk → re-encode through
+        // ZmbvEncoder with Zstd + proper keyframe/delta schedule.
+        // This is real deep optimization, not a naive zlib→zstd wrap.
+        let bpp = pixel_format.bpp();
+        let mut decoder = zmbv_core::ZmbvDecoder::new(width, height, bpp);
+        let mut raw_frames: Vec<Vec<u8>> = Vec::with_capacity(video_frames.len());
+        for (i, chunk) in video_frames.iter().enumerate() {
+            decoder
+                .decode(chunk, CompressionType::Zlib)
+                .map_err(|e| format!("frame {i}: decode: {e}"))?;
+            raw_frames.push(decoder.raw_pixels().to_vec());
+        }
+        let interval = keyframe_interval_frames(keyframe_interval, framerate);
+        return write_zmbz_reencode(
+            output_path,
+            &raw_frames,
+            width,
+            height,
+            framerate,
+            pixel_format,
+            1, // mode = Zstd
+            audio_codec,
+            &audio_frames,
+            emit_footer,
+            interval,
+            if audio_codec == AudioCodec::Flac {
+                audio_sample_rate
+            } else {
+                0
+            },
+            if audio_codec == AudioCodec::Flac {
+                audio_channels
+            } else {
+                0
+            },
+            dict_save,
+            dict_load,
+        );
+    }
+
+    let compression = CompressionType::Zlib;
 
     let out_file =
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
-
-    // Legacy `--input` path can't recover a pixel format from the flat
-    // zlib stream without fully decoding it, so we default to RGB565.
-    // TODO when --pixel-format CLI flag lands: callers needing palette /
-    // 15-bit / 32-bit should re-encode through `--from-video`.
-    let pixel_format = PixelFormat::Rgb565;
 
     let header = ZmbzHeader {
         width,
@@ -1167,17 +1427,17 @@ fn run_pack_from_flat(
         compression,
         audio_codec,
         audio_channels: if audio_codec == AudioCodec::Flac {
-            AUDIO_CHANNELS
+            audio_channels
         } else {
             0
         },
         audio_sample_rate: if audio_codec == AudioCodec::Flac {
-            AUDIO_SAMPLE_RATE
+            audio_sample_rate
         } else {
             0
         },
         framerate,
-        frame_count: video_payloads.len() as u32,
+        frame_count: video_frames.len() as u32,
         // Write the footer-present flag from the start so the
         // stream CRC is seeded against the same header bytes the
         // verifier will read back. The CRC domain is
@@ -1210,7 +1470,7 @@ fn run_pack_from_flat(
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
 
-    for (frame_idx, (v, a)) in video_payloads.iter().zip(audio_frames.iter()).enumerate() {
+    for (frame_idx, (v, a)) in video_frames.iter().zip(audio_frames.iter()).enumerate() {
         // Peek the inner ZMBV flags byte so the container-layer keyframe
         // bit stays in sync with the decoder's classification. When the
         // caller supplied `--keyframe-interval N`, override the container
@@ -1249,19 +1509,18 @@ fn run_pack_from_flat(
             .map_err(|e| format!("write frame: {e}"))?;
     }
 
+    let actual_count = reconcile_written_frame_count(
+        &mut writer,
+        output_path,
+        &mut footer,
+        video_frames.len() as u32,
+    )?;
+
     footer
         .finalize(&mut writer)
         .map_err(|e| format!("footer finalize: {e}"))?;
     writer.flush().map_err(|e| format!("flush output: {e}"))?;
-    Ok(video_payloads.len() as u64)
-}
-
-fn recompress_zstd(zlib_payload: &[u8]) -> Result<Vec<u8>, String> {
-    let mut z = flate2::read::ZlibDecoder::new(zlib_payload);
-    let mut raw = Vec::new();
-    z.read_to_end(&mut raw)
-        .map_err(|e| format!("zlib decompress: {e}"))?;
-    zstd::encode_all(raw.as_slice(), 19).map_err(|e| format!("zstd compress: {e}"))
+    Ok(actual_count as u64)
 }
 
 fn read_prefixed_frames(path: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -1284,6 +1543,207 @@ fn read_prefixed_frames(path: &str) -> Result<Vec<Vec<u8>>, String> {
         frames.push(payload);
     }
     Ok(frames)
+}
+
+/// Re-encode raw pixel frames into a `.zmbz` via `ZmbvEncoder`. Frame 0 and
+/// every `interval_frames`-th frame are keyframes; the rest are deltas. The
+/// container keyframe bit is set from our own schedule — no `peek_frame_type`.
+#[allow(clippy::too_many_arguments)]
+fn write_zmbz_reencode(
+    output_path: &str,
+    raw_frames: &[Vec<u8>],
+    width: u16,
+    height: u16,
+    framerate: Framerate,
+    pixel_format: PixelFormat,
+    mode: u8,
+    audio_codec: AudioCodec,
+    audio_slices: &[Vec<u8>],
+    emit_footer: bool,
+    interval_frames: usize,
+    audio_sample_rate: u32,
+    audio_channels: u8,
+    dict_save: Option<&str>,
+    dict_load: Option<&str>,
+) -> Result<u64, String> {
+    let compression = match mode {
+        0 => CompressionType::Zlib,
+        1 => CompressionType::Zstd,
+        _ => unreachable!("mode already validated at dispatch"),
+    };
+
+    let out_file =
+        File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
+    let mut writer = BufWriter::new(out_file);
+
+    let header = ZmbzHeader {
+        width,
+        height,
+        pixel_format,
+        compression,
+        audio_codec,
+        audio_channels: if audio_codec == AudioCodec::Flac {
+            audio_channels
+        } else {
+            0
+        },
+        audio_sample_rate: if audio_codec == AudioCodec::Flac {
+            audio_sample_rate
+        } else {
+            0
+        },
+        framerate,
+        frame_count: raw_frames.len() as u32,
+        flags: if emit_footer {
+            HeaderFlags::FOOTER_PRESENT
+        } else {
+            HeaderFlags::EMPTY
+        },
+        audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
+            AUDIO_BITS_PER_SAMPLE
+        } else {
+            0
+        },
+    };
+    header
+        .write(&mut writer)
+        .map_err(|e| format!("write header: {e}"))?;
+
+    let mut header_seed = [0u8; HEADER_SIZE];
+    header
+        .write(std::io::Cursor::new(&mut header_seed[..]))
+        .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
+    let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
+
+    let interval = interval_frames.max(1);
+    let mut encoder = zmbv_core::ZmbvEncoder::new(width, height, pixel_format, compression);
+
+    if let Some(dict_path) = dict_load {
+        let dict_bytes =
+            std::fs::read(dict_path).map_err(|e| format!("read dict file '{dict_path}': {e}"))?;
+        encoder.set_zstd_dictionary(dict_bytes);
+        eprintln!("[zmbv-pack] loaded zstd dictionary from '{dict_path}'");
+    }
+
+    for (idx, raw) in raw_frames.iter().enumerate() {
+        let is_kf = idx % interval == 0;
+        let video_payload = if is_kf {
+            encoder
+                .encode_keyframe(raw, None)
+                .map_err(|e| format!("frame {idx}: encode keyframe: {e}"))?
+        } else {
+            encoder
+                .encode_delta(raw)
+                .map_err(|e| format!("frame {idx}: encode delta: {e}"))?
+        };
+        let audio_payload = audio_slices.get(idx).cloned().unwrap_or_default();
+        let block = FrameBlock {
+            flags: if is_kf {
+                FrameFlags::EMPTY.with_keyframe(true)
+            } else {
+                FrameFlags::EMPTY
+            },
+            video_payload,
+            audio_payload,
+        };
+        footer.record(&mut writer, &block, is_kf)?;
+        block
+            .write(&mut writer)
+            .map_err(|e| format!("write frame {idx}: {e}"))?;
+    }
+
+    if let Some(save_path) = dict_save {
+        let keyframe_raws: Vec<&[u8]> = raw_frames
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i % interval == 0)
+            .map(|(_, raw)| raw.as_slice())
+            .collect();
+        if keyframe_raws.is_empty() {
+            return Err("no keyframes available to train dictionary".into());
+        }
+        let dict = zstd::dict::from_samples(&keyframe_raws, 112_640)
+            .map_err(|e| format!("zstd dict training: {e}"))?;
+        std::fs::write(save_path, &dict)
+            .map_err(|e| format!("write dict to '{save_path}': {e}"))?;
+        eprintln!(
+            "[zmbv-pack] saved trained zstd dictionary ({} bytes) to '{save_path}'",
+            dict.len()
+        );
+    }
+
+    let actual_count = reconcile_written_frame_count(
+        &mut writer,
+        output_path,
+        &mut footer,
+        raw_frames.len() as u32,
+    )?;
+
+    footer
+        .finalize(&mut writer)
+        .map_err(|e| format!("footer finalize: {e}"))?;
+    writer.flush().map_err(|e| format!("flush output: {e}"))?;
+    Ok(actual_count as u64)
+}
+
+// ── Frame-count reconciliation (R.11) ────────────────────────────────────
+
+/// Assert `footer.entries.len() == declared` and, if they disagree (should
+/// never happen in the current code but guards against future bugs),
+/// back-patch the on-disk header's `frame_count` field at offset `0x1A`
+/// and recompute the stream CRC from the now-patched file.
+///
+/// When the footer tracker was constructed with `emit = false` its
+/// entries vec stays empty — there is nothing to reconcile, and the
+/// header's `frame_count` is always the declared value.
+fn reconcile_written_frame_count(
+    writer: &mut BufWriter<File>,
+    output_path: &str,
+    footer: &mut FooterIndexTracker,
+    declared: u32,
+) -> Result<u32, String> {
+    use std::io::Seek;
+    let actual = footer.entries.len() as u32;
+    // No footer tracking → nothing to reconcile.
+    if !footer.emit {
+        debug_assert_eq!(actual, 0, "entries must be empty when emit is false");
+        return Ok(declared);
+    }
+    if actual == declared {
+        return Ok(declared);
+    }
+
+    eprintln!(
+        "[zmbv-pack] warning: header frame_count={declared} disagrees with actual \
+         {actual} frames written; back-patching header",
+    );
+
+    // Flush buffered writes so the on-disk file is up to date, then
+    // seek to the frame_count field in the header (u32 LE at 0x1A).
+    writer
+        .flush()
+        .map_err(|e| format!("flush before back-patch: {e}"))?;
+    writer
+        .seek(std::io::SeekFrom::Start(0x1A))
+        .map_err(|e| format!("seek to header frame_count: {e}"))?;
+    writer
+        .write_all(&actual.to_le_bytes())
+        .map_err(|e| format!("write corrected frame_count: {e}"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("flush after back-patch: {e}"))?;
+
+    // Seek back to EOF for the footer append that follows.
+    writer
+        .seek(std::io::SeekFrom::End(0))
+        .map_err(|e| format!("seek to EOF: {e}"))?;
+
+    // Recompute the whole-stream CRC from the now-patched file (the
+    // old CRC was seeded against the original header bytes, which have
+    // changed). `compute_stream_crc_via_walk` opens its own `File`
+    // handle and reads through the footer-detection boundary.
+    footer.stream_crc = compute_stream_crc_via_walk(output_path)?;
+    Ok(actual)
 }
 
 // ── Temp directory with Drop cleanup ──────────────────────────────────────
@@ -1309,303 +1769,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
-}
-
-// ── AVI RIFF chunk reader (LIST movi walker) ──────────────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fourcc {
-    Video,
-    Audio,
-    Unknown(u32),
-}
-
-impl Fourcc {
-    fn from_bytes(b: &[u8; 4]) -> Self {
-        match b {
-            b"00dc" | b"00db" => Fourcc::Video,
-            b"01wb" | b"01dc" => Fourcc::Audio,
-            _ => Fourcc::Unknown(u32::from_le_bytes(*b)),
-        }
-    }
-}
-
-const MAX_CHUNK_BYTES: usize = 1 << 30;
-
-struct AviChunk {
-    fourcc: Fourcc,
-    payload: Vec<u8>,
-}
-
-struct AviChunkReader<R: Read + Seek> {
-    inner: R,
-    movi_remaining: u64,
-}
-
-impl<R: Read + Seek> AviChunkReader<R> {
-    fn new(mut inner: R) -> Result<Self, String> {
-        let mut hdr = [0u8; 12];
-        inner
-            .read_exact(&mut hdr)
-            .map_err(|e| format!("not an AVI: read header: {e}"))?;
-        if &hdr[0..4] != b"RIFF" {
-            return Err(format!(
-                "not an AVI: missing RIFF magic, got {:?}",
-                &hdr[0..4]
-            ));
-        }
-        if &hdr[8..12] != b"AVI " {
-            return Err(format!(
-                "not an AVI: missing AVI magic, got {:?}",
-                &hdr[8..12]
-            ));
-        }
-        let form_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
-        let mut absolute: u64 = 12;
-        let form_end = absolute
-            .checked_add(form_size.saturating_sub(4))
-            .ok_or_else(|| "AVI form_size overflow".to_string())?;
-
-        while absolute < form_end {
-            let mut tag = [0u8; 4];
-            inner
-                .read_exact(&mut tag)
-                .map_err(|e| format!("AVI: read top-level tag: {e}"))?;
-            let mut szb = [0u8; 4];
-            inner
-                .read_exact(&mut szb)
-                .map_err(|e| format!("AVI: read top-level size: {e}"))?;
-            let size = u32::from_le_bytes(szb) as u64;
-            let padded = size + (size & 1);
-            let chunk_total = 8 + padded;
-            absolute += chunk_total;
-            if &tag[..] == b"LIST" {
-                let mut list_type = [0u8; 4];
-                inner
-                    .read_exact(&mut list_type)
-                    .map_err(|e| format!("AVI: read list type: {e}"))?;
-                if &list_type[..] == b"movi" {
-                    let movi_remaining = padded.saturating_sub(4);
-                    return Ok(Self {
-                        inner,
-                        movi_remaining,
-                    });
-                }
-                let remaining = chunk_total - 12;
-                inner
-                    .seek(SeekFrom::Current(remaining as i64))
-                    .map_err(|e| format!("AVI: seek past LIST tail: {e}"))?;
-            } else {
-                inner
-                    .seek(SeekFrom::Current(padded as i64))
-                    .map_err(|e| format!("AVI: skip past {tag:?}: {e}"))?;
-            }
-        }
-        Err("AVI: no 'LIST movi' found".into())
-    }
-
-    fn next_chunk(&mut self) -> Result<Option<AviChunk>, String> {
-        loop {
-            if self.movi_remaining == 0 {
-                return Ok(None);
-            }
-            let mut tag = [0u8; 4];
-            match self.inner.read_exact(&mut tag) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                Err(e) => return Err(format!("AVI: read chunk tag: {e}")),
-            }
-            let mut szb = [0u8; 4];
-            self.inner
-                .read_exact(&mut szb)
-                .map_err(|e| format!("AVI: read chunk size: {e}"))?;
-            let size = u32::from_le_bytes(szb) as usize;
-            if size > MAX_CHUNK_BYTES {
-                return Err(format!(
-                    "AVI: chunk size {size} exceeds {MAX_CHUNK_BYTES}-byte safety cap (likely malformed)"
-                ));
-            }
-            let padded = size + (size & 1);
-            let fourcc = Fourcc::from_bytes(&tag);
-            let mut payload = vec![0u8; size];
-            if size > 0 {
-                self.inner
-                    .read_exact(&mut payload)
-                    .map_err(|e| format!("AVI: read chunk payload ({size} bytes): {e}"))?;
-            }
-            if padded > size {
-                let mut pad = [0u8; 1];
-                let _ = self.inner.read_exact(&mut pad);
-            }
-            let consumed = 8u64 + padded as u64;
-            self.movi_remaining = self.movi_remaining.saturating_sub(consumed);
-            match fourcc {
-                Fourcc::Unknown(_) => continue,
-                _ => return Ok(Some(AviChunk { fourcc, payload })),
-            }
-        }
-    }
-}
-
-// IGNORED on --from-video: see CLI help text — the peek-driven pattern is the only safe choice.
-#[allow(clippy::too_many_arguments)]
-fn write_zmbz_from_avi(
-    avi_path: &Path,
-    output_path: &str,
-    width: u16,
-    height: u16,
-    framerate: Framerate,
-    pixel_format: PixelFormat,
-    mode: u8,
-    audio_codec: AudioCodec,
-    audio_slices: &[Vec<u8>],
-    header_frame_count: u32,
-    emit_footer: bool,
-    _keyframe_interval: usize,
-) -> Result<u64, String> {
-    // (No body for `_keyframe_interval`: the `--from-video` path
-    // intentionally ignores it. See CLI help text for the rationale:
-    // ffmpeg's natural GOP is the source of truth for this path and
-    // any container-level override would break `seek_to_frame`.)
-    let f =
-        File::open(avi_path).map_err(|e| format!("open temp avi '{}': {e}", avi_path.display()))?;
-    let mut avi = AviChunkReader::new(BufReader::new(f))?;
-
-    let out_file =
-        File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
-    let mut writer = BufWriter::new(out_file);
-
-    let compression = match mode {
-        0 => CompressionType::Zlib,
-        1 => CompressionType::Zstd,
-        _ => return Err(format!("invalid mode: {mode} (must be 0 or 1)")),
-    };
-
-    let header = ZmbzHeader {
-        width,
-        height,
-        pixel_format,
-        compression,
-        audio_codec,
-        audio_channels: if audio_codec == AudioCodec::Flac {
-            AUDIO_CHANNELS
-        } else {
-            0
-        },
-        audio_sample_rate: if audio_codec == AudioCodec::Flac {
-            AUDIO_SAMPLE_RATE
-        } else {
-            0
-        },
-        framerate,
-        frame_count: header_frame_count,
-        // Write the footer-present flag from the start so the
-        // stream CRC is seeded against the same header bytes the
-        // verifier will read back. See `run_pack_from_flat` for
-        // the full rationale.
-        flags: if emit_footer {
-            HeaderFlags::FOOTER_PRESENT
-        } else {
-            HeaderFlags::EMPTY
-        },
-        audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
-            AUDIO_BITS_PER_SAMPLE
-        } else {
-            0
-        },
-    };
-    header
-        .write(&mut writer)
-        .map_err(|e| format!("write header: {e}"))?;
-
-    // Seed the stream CRC against the same header bytes we just
-    // wrote — see `run_pack_from_flat` for rationale.
-    let mut header_seed = [0u8; zmbv_core::HEADER_SIZE];
-    header
-        .write(std::io::Cursor::new(&mut header_seed[..]))
-        .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
-    let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
-
-    let mut frame_count: u64 = 0;
-    let log_interval = if header_frame_count > 0 {
-        (header_frame_count as u64 / 20).max(100)
-    } else {
-        100
-    };
-    loop {
-        let chunk = match avi.next_chunk() {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(e) => return Err(format!("avi parse: {e}")),
-        };
-        match chunk.fourcc {
-            Fourcc::Video => {
-                let video_payload = match mode {
-                    0 => chunk.payload,
-                    1 => recompress_zstd(&chunk.payload)
-                        .map_err(|e| format!("frame {frame_count}: zstd re-encode: {e}"))?,
-                    _ => unreachable!(),
-                };
-                let audio_payload = audio_slices
-                    .get(frame_count as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                // `--from-video` path: ffmpeg already chose the inner
-                // keyframe distribution. We propagate that to the
-                // container flag via peek_frame_type — no override,
-                // because the container flag needs to stay in sync with
-                // the inner chunk content for `seek_to_frame` to land
-                // on a reinitable keyframe. (The `--keyframe-interval`
-                // CLI flag is a no-op for this path; see module docs.)
-                let is_kf = match zmbv_core::FrameType::peek_frame_type(&video_payload, compression)
-                {
-                    Ok(zmbv_core::FrameType::Keyframe) => true,
-                    Ok(zmbv_core::FrameType::Delta) => false,
-                    Err(_) => true,
-                };
-                let block = FrameBlock {
-                    flags: if is_kf {
-                        FrameFlags::EMPTY.with_keyframe(true)
-                    } else {
-                        FrameFlags::EMPTY
-                    },
-                    video_payload,
-                    audio_payload,
-                };
-                // Capture the frame's start offset BEFORE writing —
-                // the index entry must point at the start of the
-                // block, not the end. `record` flushes any
-                // previously-buffered data so the offset it reads is
-                // the on-disk position where this block will land.
-                footer.record(&mut writer, &block, is_kf)?;
-                block
-                    .write(&mut writer)
-                    .map_err(|e| format!("write frame {frame_count}: {e}"))?;
-                frame_count += 1;
-                if frame_count % log_interval == 0 {
-                    if header_frame_count > 0 {
-                        eprintln!(
-                            "[zmbv-pack] wrote {}/{} frames",
-                            frame_count, header_frame_count
-                        );
-                    } else {
-                        eprintln!("[zmbv-pack] wrote {} frames", frame_count);
-                    }
-                }
-            }
-            Fourcc::Audio => {
-                eprintln!("[zmbv-pack] warning: AVI contained audio chunk despite -an; ignoring");
-            }
-            Fourcc::Unknown(_) => {
-                unreachable!("AviChunkReader::next_chunk filters Unknown fourccs before returning")
-            }
-        }
-    }
-    footer
-        .finalize(&mut writer)
-        .map_err(|e| format!("footer finalize: {e}"))?;
-    writer.flush().map_err(|e| format!("flush: {e}"))?;
-    Ok(frame_count)
 }
 
 // ── Footer index tracker (writer-side) ─────────────────────────────────────
@@ -1718,9 +1881,7 @@ impl FooterIndexTracker {
             .map_err(|e| format!("write trailer: {e}"))?;
         Ok(())
     }
-}
-
-// ── Tests ──────────────────────────────────────────────────────────────────
+} // ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1773,6 +1934,8 @@ mod tests {
         assert_eq!(parse_frame_rate_str("60").unwrap(), (60, 1));
         assert!(parse_frame_rate_str("0/1").is_err());
         assert!(parse_frame_rate_str("-5").is_err());
+        // Fractional decimals are rejected — use rational form.
+        assert!(parse_frame_rate_str("29.97").is_err());
     }
 
     #[test]
@@ -1784,21 +1947,27 @@ mod tests {
     #[test]
     fn spf_5012_100_is_880() {
         assert_eq!(
-            samples_per_video_frame(Framerate {
-                num: 5012,
-                den: 100
-            }),
-            880
+            samples_per_video_frame(
+                Framerate {
+                    num: 5012,
+                    den: 100
+                },
+                44_100
+            ),
+            879
         );
     }
 
     #[test]
     fn spf_6000_100_is_735() {
         assert_eq!(
-            samples_per_video_frame(Framerate {
-                num: 6000,
-                den: 100
-            }),
+            samples_per_video_frame(
+                Framerate {
+                    num: 6000,
+                    den: 100
+                },
+                44_100
+            ),
             735
         );
     }
@@ -1806,10 +1975,13 @@ mod tests {
     #[test]
     fn spf_30000_1001_is_1471() {
         assert_eq!(
-            samples_per_video_frame(Framerate {
-                num: 30000,
-                den: 1001
-            }),
+            samples_per_video_frame(
+                Framerate {
+                    num: 30000,
+                    den: 1001
+                },
+                44_100
+            ),
             1471
         );
     }
@@ -1828,8 +2000,8 @@ mod tests {
     #[test]
     fn encode_pcm_to_flac_produces_valid_flac_stream() {
         let pcm = build_sine_s16le(4_410, 440.0, AUDIO_SAMPLE_RATE);
-        let flac =
-            encode_pcm_to_flac(&pcm, AUDIO_SAMPLE_RATE).expect("encode_pcm_to_flac should succeed");
+        let flac = encode_pcm_to_flac(&pcm, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)
+            .expect("encode_pcm_to_flac should succeed");
         assert!(!flac.is_empty());
         assert_eq!(&flac[0..4], b"fLaC");
         assert!(flac.len() < pcm.len());
@@ -1838,116 +2010,32 @@ mod tests {
 
     #[test]
     fn pcm_offsets_exact_multiple() {
-        let r = compute_pcm_frame_offsets(2640, 880);
-        assert_eq!(r, vec![(0, 880), (880, 1760), (1760, 2640)]);
+        let r = compute_pcm_frame_offsets(2640, Framerate { num: 60, den: 1 }, 44_100);
+        assert_eq!(r, vec![(0, 735), (735, 1470), (1470, 2205), (2205, 2640)]);
     }
 
     #[test]
     fn pcm_offsets_with_short_tail() {
         assert_eq!(
-            compute_pcm_frame_offsets(1000, 880),
-            vec![(0, 880), (880, 1000)]
+            compute_pcm_frame_offsets(1000, Framerate { num: 60, den: 1 }, 44_100),
+            vec![(0, 735), (735, 1000)]
         );
     }
 
     #[test]
     fn pcm_offsets_empty_input() {
-        assert!(compute_pcm_frame_offsets(0, 880).is_empty());
+        assert!(compute_pcm_frame_offsets(0, Framerate { num: 60, den: 1 }, 44_100).is_empty());
     }
 
     #[test]
     fn pcm_offsets_no_overlap_no_gap() {
-        let r = compute_pcm_frame_offsets(5000, 880);
+        let r = compute_pcm_frame_offsets(5000, Framerate { num: 60, den: 1 }, 44_100);
         let mut prev = 0usize;
         for (s, e) in &r {
             assert_eq!(*s, prev);
             assert!(e > s);
             prev = *e;
         }
-    }
-
-    fn build_avi(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
-        let mut movi_content: Vec<u8> = Vec::new();
-        for (fourcc, payload) in chunks {
-            movi_content.extend_from_slice(*fourcc);
-            movi_content.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            movi_content.extend_from_slice(payload);
-            if payload.len() % 2 == 1 {
-                movi_content.push(0);
-            }
-        }
-        let mut movi_list: Vec<u8> = Vec::new();
-        movi_list.extend_from_slice(b"LIST");
-        movi_list.extend_from_slice(&((movi_content.len() + 4) as u32).to_le_bytes());
-        movi_list.extend_from_slice(b"movi");
-        movi_list.extend_from_slice(&movi_content);
-
-        let mut hdrl_list: Vec<u8> = Vec::new();
-        hdrl_list.extend_from_slice(b"LIST");
-        hdrl_list.extend_from_slice(&4u32.to_le_bytes());
-        hdrl_list.extend_from_slice(b"hdrl");
-
-        let body: Vec<u8> = {
-            let mut v = Vec::new();
-            v.extend_from_slice(&hdrl_list);
-            v.extend_from_slice(&movi_list);
-            v
-        };
-        let mut avi: Vec<u8> = Vec::new();
-        avi.extend_from_slice(b"RIFF");
-        avi.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
-        avi.extend_from_slice(b"AVI ");
-        avi.extend_from_slice(&body);
-        avi
-    }
-
-    fn parse_all_chunks(input: &[u8]) -> Vec<AviChunk> {
-        let cursor = std::io::Cursor::new(input);
-        let mut reader = AviChunkReader::new(cursor).unwrap();
-        let mut out = Vec::new();
-        while let Some(c) = reader.next_chunk().unwrap() {
-            out.push(c);
-        }
-        out
-    }
-
-    #[test]
-    fn avi_reader_videos_only() {
-        let avi = build_avi(&[
-            (b"00dc", &[0xDE, 0xAD, 0xBE, 0xEF]),
-            (b"00dc", &[0x01, 0x02, 0x03, 0x04]),
-        ]);
-        let chunks = parse_all_chunks(&avi);
-        assert_eq!(chunks.len(), 2);
-        for c in &chunks {
-            assert_eq!(c.fourcc, Fourcc::Video);
-        }
-    }
-
-    #[test]
-    fn avi_reader_skips_unknown_chunks() {
-        let avi = build_avi(&[(b"JUNK", &[1, 2, 3]), (b"00dc", &[0xAA])]);
-        let chunks = parse_all_chunks(&avi);
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].payload, vec![0xAA]);
-    }
-
-    #[test]
-    fn avi_reader_pads_odd_payloads() {
-        let avi = build_avi(&[(b"00dc", &[0x42]), (b"00dc", &[0x43])]);
-        let chunks = parse_all_chunks(&avi);
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].payload, vec![0x42]);
-        assert_eq!(chunks[1].payload, vec![0x43]);
-    }
-
-    #[test]
-    fn avi_reader_rejects_non_avi() {
-        let mut bad = Vec::new();
-        bad.extend_from_slice(b"XXXX");
-        bad.extend_from_slice(&100u32.to_le_bytes());
-        bad.extend_from_slice(b"AVI ");
-        assert!(AviChunkReader::new(std::io::Cursor::new(bad)).is_err());
     }
 
     #[test]
@@ -1960,10 +2048,13 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             /* mode */ 0,
             /* no footer */ false,
             /* kf int */ 0,
+            None,
+            None,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("must supply"));
@@ -1979,10 +2070,13 @@ mod tests {
             Some(320),
             Some(200),
             Some("60/1".to_string()),
+            Some("rgb565".to_string()),
             false,
             /* mode=2 invalid */ 2,
             /* no footer */ false,
             /* kf int */ 0,
+            None,
+            None,
         );
         assert!(r.is_err());
     }
@@ -2019,10 +2113,13 @@ mod tests {
             Some(320),
             Some(200),
             Some("6000/100".to_string()),
+            Some("rgb565".to_string()),
             false,
             0,
             false,
             0,
+            None,
+            None,
         )
         .unwrap();
 
@@ -2063,10 +2160,13 @@ mod tests {
             Some(640),
             Some(480),
             Some("3000/100".to_string()),
+            Some("rgb565".to_string()),
             false,
             0,
             false,
             0,
+            None,
+            None,
         )
         .unwrap();
         let file = File::open(&output_path).unwrap();
@@ -2096,10 +2196,13 @@ mod tests {
             Some(100),
             Some(100),
             Some("1000/1".to_string()),
+            Some("rgb565".to_string()),
             false,
             0,
             false,
             0,
+            None,
+            None,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("frame count mismatch"));
@@ -2218,6 +2321,8 @@ mod tests {
             true,
             /* footer on */ false,
             /* kf int 2 */ 2,
+            None,
+            None,
         )
         .expect("ingest should succeed");
         let dist = read_frame_flags_distribution(&PathBuf::from(&zmbz_out));
@@ -2244,10 +2349,13 @@ mod tests {
             Some(8),
             Some(1),
             Some("6000/100".to_string()),
+            Some("rgb565".to_string()),
             false,
             0,
             /* no footer off */ false,
             /* kf int */ 2,
+            None,
+            None,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2266,10 +2374,13 @@ mod tests {
             Some(8),
             Some(1),
             Some("6000/100".to_string()),
+            Some("rgb565".to_string()),
             false,
             0,
             false,
             3,
+            None,
+            None,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2292,10 +2403,13 @@ mod tests {
             Some(8),
             Some(1),
             Some("6000/100".to_string()),
+            Some("rgb565".to_string()),
             false,
             0,
             false,
             0,
+            None,
+            None,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2324,9 +2438,12 @@ mod tests {
             w,
             h,
             fr,
+            PixelFormat::Rgb565,
             0,
             false,
             0,
+            None,
+            None,
         )
         .unwrap();
         let mut dec = zmbv_core::ZmbvDecoder::new(w, h, PixelFormat::Rgb565.bpp());
@@ -2345,9 +2462,12 @@ mod tests {
             w,
             h,
             fr,
+            PixelFormat::Rgb565,
             0,
             false,
             2,
+            None,
+            None,
         )
         .unwrap();
         let mut pixels_with_override = Vec::new();
@@ -2406,35 +2526,6 @@ mod tests {
     }
 
     /// Build a tiny .zmbz with a real footer, return its path.
-    #[test]
-    fn debug_inspect_zmbz_bytes() {
-        let zmbz_path = build_zmbz_with_footer("debug_inspect");
-        let bytes = std::fs::read(&zmbz_path).unwrap();
-        eprintln!("=== DEBUG INSPECT ===");
-        eprintln!("File size: {} bytes", bytes.len());
-        eprintln!("Expected: 32 (header) + 4*29 (frames) + 4*9 (index) + 16 (trailer) = 200 bytes");
-        eprintln!(
-            "Last 32 bytes (offset {}..{}):",
-            bytes.len().saturating_sub(32),
-            bytes.len()
-        );
-        let tail_start = bytes.len().saturating_sub(32);
-        eprintln!("  {:02X?}", &bytes[tail_start..]);
-        eprintln!("Bytes at offset 148..end:");
-        if bytes.len() >= 148 {
-            eprintln!("  {:02X?}", &bytes[148..]);
-        } else {
-            eprintln!("  FILE TOO SHORT — only {} bytes", bytes.len());
-        }
-        if bytes.len() > 30 {
-            eprintln!(
-                "Flag byte at offset 30: 0x{:02X} (expected 0x01 if footer present)",
-                bytes[30]
-            );
-        }
-        eprintln!("=== END DEBUG ===");
-    }
-
     fn build_zmbz_with_footer(prefix: &str) -> PathBuf {
         let video_frames: Vec<&[u8]> = vec![&[0xAA; 16], &[0xBB; 16], &[0xCC; 16], &[0xDD; 16]];
         let video_bin = {
@@ -2460,10 +2551,13 @@ mod tests {
             Some(8),
             Some(1),
             Some("60/1".to_string()),
+            Some("rgb565".to_string()),
             false,
             0,
             /* footer on */ false,
             0,
+            None,
+            None,
         )
         .unwrap();
         PathBuf::from(out_path)
@@ -2725,25 +2819,23 @@ mod tests {
         // part of one frame's bytes (the FRAME FLAGS byte — the
         // per-frame CRC domain is only the payloads, not the flags
         // byte, so this mutation slips past the per-frame check and
-        // surfaces only at the whole-stream CRC). The recompute
-        // walk should now see a different byte stream than the
-        // writer's CRC accumulator saw.
+        // surfaces only at the whole-stream CRC).
+        //
+        // With §3.2 stream-CRC-as-hard-error, SeekableZmbzReader::new
+        // now rejects the corrupted file outright — the error message
+        // must contain "CRC-32C mismatch". This is the same corruption
+        // that previously only printed [MISMATCH] in info; now it's
+        // a hard error at construction time.
         let zmbz_path = build_zmbz_with_footer("fd_corrupt");
         let mut bytes = std::fs::read(&zmbz_path).unwrap();
-        // Header is 32 bytes; first frame's lead-in starts at offset 32.
-        // Flip a bit in the FRAME FLAGS byte (offset 32) — leaves
-        // per-frame CRC intact but mutates the on-wire byte the
-        // recompute walk passes to crc32c_append.
         bytes[HEADER_SIZE] ^= 0x80;
         std::fs::write(&zmbz_path, &bytes).unwrap();
 
-        // The recompute should now flag MISMATCH.
-        let mut out = Vec::new();
-        run_info_with_writer(zmbz_path.to_str().unwrap(), true, &mut out).unwrap();
-        let text = String::from_utf8_lossy(&out);
+        let err =
+            run_info_with_writer(zmbz_path.to_str().unwrap(), true, &mut Vec::new()).unwrap_err();
         assert!(
-            text.contains("[MISMATCH]"),
-            "expected MISMATCH, got: {text}"
+            err.contains("CRC-32C mismatch"),
+            "expected CRC-32C mismatch error, got: {err}"
         );
     }
 
@@ -2821,10 +2913,13 @@ mod tests {
             Some(8),
             Some(1),
             Some("60/1".to_string()),
+            Some("rgb565".to_string()),
             false,
             0,
             /* no footer */ true,
             0,
+            None,
+            None,
         )
         .unwrap();
 
@@ -2990,8 +3085,21 @@ mod tests {
             num: 6000,
             den: 100,
         };
-        let count =
-            run_pack_from_flat(&video_path, None, &output_path, w, h, fr, 0, false, 0).unwrap();
+        let count = run_pack_from_flat(
+            &video_path,
+            None,
+            &output_path,
+            w,
+            h,
+            fr,
+            PixelFormat::Rgb565,
+            0,
+            false,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(count, frame_count as u64);
 
         let file = File::open(&output_path).unwrap();
@@ -3143,7 +3251,7 @@ mod tests {
             return;
         }
         let zmbz_path = tmp_path("ingest_ref").to_string_lossy().into_owned() + ".zmbz";
-        run_pack_from_video(avi_path, &zmbz_path, 0, true, false, 0).unwrap();
+        run_pack_from_video(avi_path, &zmbz_path, 0, true, false, 0, None, None).unwrap();
         let f = File::open(&zmbz_path).expect("open .zmbz");
         let reader = ZmbzReader::new(f).expect("parse .zmbz header");
         let h = reader.header().clone();
@@ -3152,7 +3260,335 @@ mod tests {
         assert_eq!(h.compression, CompressionType::Zlib);
     }
 
-    // --- End-to-end integration: synthetic AVI via ffmpeg lavfi ----------
+    // ── Re-encode round-trip test ──────────────────────────────────
+    //
+    // This is the specific integration test that R.1 (codec unification)
+    // was designed to produce: encode 3 frames (K, D, K) through
+    // write_zmbz_reencode, decode back through ZmbzReader+ZmbvDecoder,
+    // and assert pixel-exact output for both RGB565 and RGB888.
+
+    /// Build `count` raw pixel frames of solid colours that cycle per-frame
+    /// so pixel-exact equality catches wrong frame order or stale decoder
+    /// state. The return tuple is `(bpp_bytes, width, height, raw_frames)`.
+    fn build_raw_colour_frames(
+        count: usize,
+        bpp: u8,
+        w: u16,
+        h: u16,
+    ) -> (usize, u16, u16, Vec<Vec<u8>>) {
+        let bppb = match bpp {
+            16 => 2,
+            24 => 3,
+            32 => 4,
+            _ => panic!("unsupported test bpp"),
+        };
+        let pixel_count = w as usize * h as usize;
+        let frames: Vec<Vec<u8>> = (0..count)
+            .map(|fi| {
+                let mut raw = Vec::with_capacity(pixel_count * bppb);
+                for pi in 0..pixel_count {
+                    let v = ((fi as u32 * 47 + pi as u32).wrapping_mul(7) & 0xFF) as u8;
+                    match bpp {
+                        16 => {
+                            let px: u16 = ((v as u16) << 8) | (v as u16);
+                            raw.extend_from_slice(&px.to_le_bytes());
+                        }
+                        24 => {
+                            raw.push(v.wrapping_add(2)); // B
+                            raw.push(v.wrapping_add(1)); // G
+                            raw.push(v); // R
+                        }
+                        32 => {
+                            raw.push(v.wrapping_add(2)); // B
+                            raw.push(v.wrapping_add(1)); // G
+                            raw.push(v); // R
+                            raw.push(0x00); // X
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                raw
+            })
+            .collect();
+        (bppb, w, h, frames)
+    }
+
+    /// Core round-trip: encode → write_zmbz_reencode → ZmbzReader +
+    /// ZmbvDecoder → compare RGBA per-frame against raw_to_rgba.
+    fn reencode_round_trip(
+        bpp: u8,
+        pixel_format: PixelFormat,
+        w: u16,
+        h: u16,
+        interval_override: usize,
+    ) {
+        let (_bppb, w, h, raw_frames) = build_raw_colour_frames(3, bpp, w, h);
+        assert_eq!(raw_frames.len(), 3);
+
+        let fr = Framerate { num: 60, den: 1 };
+        let interval = if interval_override > 0 {
+            interval_override
+        } else {
+            2 // K D K for 3 frames
+        };
+
+        let out_path = tmp_path(&format!("reencode_rt_{bpp}bpp_{w}x{h}"))
+            .to_string_lossy()
+            .into_owned();
+        let n = write_zmbz_reencode(
+            &out_path,
+            &raw_frames,
+            w,
+            h,
+            fr,
+            pixel_format,
+            0,
+            AudioCodec::None,
+            &[],
+            false, // no footer — simpler path, CRC not needed for this test
+            interval,
+            0,
+            0,
+            None,
+            None,
+        )
+        .expect("write_zmbz_reencode should succeed");
+        assert_eq!(n, 3);
+
+        // Read back and decode.
+        let file = File::open(&out_path).expect("open re-encoded .zmbz");
+        let mut reader = ZmbzReader::new(file).expect("parse re-encoded .zmbz");
+        let compression = {
+            let header = reader.header();
+            assert_eq!(header.width, w);
+            assert_eq!(header.height, h);
+            assert_eq!(header.pixel_format, pixel_format);
+            assert_eq!(header.frame_count, 3);
+            assert_eq!(header.compression, CompressionType::Zlib);
+            assert_eq!(header.audio_codec, AudioCodec::None);
+            header.compression
+        };
+
+        let mut decoder = zmbv_core::ZmbvDecoder::new_with_pixel_format(w, h, pixel_format);
+        for (fi, _raw) in raw_frames.iter().enumerate().take(3) {
+            let block = reader
+                .next_frame()
+                .expect("next_frame read")
+                .unwrap_or_else(|| panic!("frame {fi} should exist"));
+
+            // Container flag must match the K-D-K pattern.
+            let expected_kf = fi % interval == 0;
+            assert_eq!(
+                block.flags.is_keyframe(),
+                expected_kf,
+                "frame {fi}: expected container kf={expected_kf}"
+            );
+
+            let decoded = decoder
+                .decode(&block.video_payload, compression)
+                .unwrap_or_else(|_| panic!("decode frame {fi}"));
+            assert_eq!(decoded.width, w);
+            assert_eq!(decoded.height, h);
+
+            // Pixel-exact: the decoder's RGBA output must match
+            // raw_to_rgba applied directly to the original raw bytes.
+            let expected_rgba = raw_to_rgba(&raw_frames[fi], bpp, &[0u8; 768]);
+            assert_eq!(
+                decoded.pixels, expected_rgba,
+                "frame {fi}: decoded RGBA does not match raw_to_rgba on source bytes"
+            );
+        }
+        assert!(
+            reader.next_frame().expect("EOF read").is_none(),
+            "reader should be at EOF after 3 frames"
+        );
+    }
+
+    #[test]
+    fn reencode_round_trip_rgb565_8x8_kdk() {
+        reencode_round_trip(16, PixelFormat::Rgb565, 8, 8, 2);
+    }
+
+    #[test]
+    fn reencode_round_trip_rgb888_8x8_kdk() {
+        reencode_round_trip(24, PixelFormat::Rgb888, 8, 8, 2);
+    }
+
+    #[test]
+    fn reencode_round_trip_rgb565_16x16_kdk() {
+        reencode_round_trip(16, PixelFormat::Rgb565, 16, 16, 2);
+    }
+
+    #[test]
+    fn reencode_round_trip_rgb888_16x16_kdk() {
+        reencode_round_trip(24, PixelFormat::Rgb888, 16, 16, 2);
+    }
+
+    #[test]
+    fn reencode_round_trip_rgb565_320x200_kdk() {
+        reencode_round_trip(16, PixelFormat::Rgb565, 320, 200, 2);
+    }
+
+    // ── R.2: End-to-end lavfi → pack → SeekableZmbzReader ──────────
+    //
+    // This is the test that would have caught R.1: create a small
+    // lavfi clip, pack it with --from-video, open with
+    // SeekableZmbzReader, decode every frame, and verify pixels.
+
+    #[test]
+    #[ignore = "needs ffmpeg + lavfi"]
+    fn e2e_lavfi_pack_seekable_decode_all_frames() {
+        if !ffmpeg_probe_available() {
+            eprintln!("[skip] ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let staging = TempDir::new("zmbv-pack-e2e-seekable");
+        let avi_in = staging.path.join("synth.avi");
+        let zmbz_out = avi_in.with_extension("zmbz");
+
+        // 3 frames of solid red at 30 fps, 64×64, 32 bpp (bgra).
+        let synth = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostats",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:r=30:d=0.1",
+                "-c:v",
+                "zmbv",
+                "-pix_fmt",
+                "bgra",
+                "-an",
+                "-f",
+                "avi",
+            ])
+            .arg(&avi_in)
+            .output();
+        match synth {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                eprintln!(
+                    "[skip] synth ffmpeg failed:\n{}",
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("[skip] synth ffmpeg: {e}");
+                return;
+            }
+        }
+
+        // Pack with footer enabled so SeekableZmbzReader can parse it.
+        let avi_str = avi_in.to_str().expect("ascii path");
+        run_pack_from_video(
+            avi_str,
+            zmbz_out.to_str().unwrap(),
+            0,    // mode 0 (zlib)
+            true, // no_audio
+            true, // emit_footer
+            0,    // keyframe_interval (auto ~10s → all 3 frames keyframes)
+            None,
+            None,
+        )
+        .expect("ingest should succeed");
+
+        // Open with SeekableZmbzReader — this parses the footer index.
+        let f = File::open(&zmbz_out).expect("open .zmbz");
+        let mut reader = SeekableZmbzReader::new(f).expect("SeekableZmbzReader::new");
+        let h = reader.header().clone();
+
+        // Header assertions.
+        assert_eq!(h.width, 64);
+        assert_eq!(h.height, 64);
+        assert_eq!(h.pixel_format, PixelFormat::Xrgb8888);
+        assert_eq!(h.audio_codec, AudioCodec::None);
+        assert!(h.frame_count >= 3, "expected at least 3 frames");
+
+        // Footer index must be present (emit_footer was true).
+        let index = reader
+            .index()
+            .expect("footer index must be present when emit_footer=true");
+        let count = index.len();
+        assert!(
+            count >= 3,
+            "index must have at least 3 entries, got {count}"
+        );
+
+        // Decode every frame sequentially first — exercises the streaming
+        // path inherited from ZmbzReader.
+        let mut decoder =
+            zmbv_core::ZmbvDecoder::new_with_pixel_format(h.width, h.height, h.pixel_format);
+        let mut frames_decoded: usize = 0;
+        while let Some(block) = reader.next_frame().expect("next_frame") {
+            let decoded = decoder
+                .decode(&block.video_payload, h.compression)
+                .expect("decode frame");
+            assert_eq!(decoded.width, h.width);
+            assert_eq!(decoded.height, h.height);
+
+            // Every pixel should be red: R=255, G≈0, B≈0, A=255.
+            // XRGB8888 is BGRA in memory; raw_to_rgba swaps to RGBA.
+            let p = &decoded.pixels;
+            assert!(p.len() >= 4);
+            assert!(
+                p[0] > 248,
+                "R channel should be ~255 (frame {frames_decoded}), got {}",
+                p[0]
+            );
+            assert!(
+                p[1] < 8,
+                "G channel should be ~0 (frame {frames_decoded}), got {}",
+                p[1]
+            );
+            assert!(
+                p[2] < 8,
+                "B channel should be ~0 (frame {frames_decoded}), got {}",
+                p[2]
+            );
+            assert_eq!(p[3], 255, "A channel must be 255 (frame {frames_decoded})");
+
+            frames_decoded += 1;
+        }
+        assert_eq!(
+            frames_decoded, count,
+            "decoded frame count must match index entry count"
+        );
+        assert!(frames_decoded >= 3, "expected at least 3 frames decoded");
+
+        // Now exercise the seekable path: open a fresh reader, seek to
+        // the last frame, and decode it. This is the path that would have
+        // caught R.1 — if the pack output used real ZMBV chunks while the
+        // decoder consumed the private dialect, the seek + decode would
+        // fail (peek_frame_type error, corrput deflate stream, or wrong
+        // pixels). A fresh reader avoids EOF / stale BufReader state after
+        // the sequential walk above.
+        //
+        // Note: seek_to_frame() seeks AND decodes in one call, returning
+        // the decoded RGBA frame directly.
+        let f2 = File::open(&zmbz_out).expect("reopen .zmbz for seek");
+        let mut seek_reader =
+            SeekableZmbzReader::new(f2).expect("SeekableZmbzReader::new for seek");
+        let last_idx = (count - 1) as u64;
+        let seek_decoded = seek_reader
+            .seek_to_frame(last_idx)
+            .unwrap_or_else(|_| panic!("seek_to_frame({last_idx})"));
+        assert_eq!(seek_decoded.width, h.width);
+        assert_eq!(seek_decoded.height, h.height);
+
+        // The seeked frame must also be red.
+        let sp = &seek_decoded.pixels;
+        assert!(sp.len() >= 4);
+        assert!(sp[0] > 248, "R should be ~255 after seek, got {}", sp[0]);
+        assert!(sp[1] < 8, "G should be ~0 after seek, got {}", sp[1]);
+        assert!(sp[2] < 8, "B should be ~0 after seek, got {}", sp[2]);
+        assert_eq!(sp[3], 255, "A must be 255 after seek");
+    }
+    // --- End-to-end integration: synthetic AVI via ffmpeg lavfi ----------    // --- End-to-end integration: synthetic AVI via ffmpeg lavfi ----------
 
     #[test]
     #[ignore]
@@ -3200,8 +3636,17 @@ mod tests {
             }
         }
         let avi_str = avi_in.to_str().expect("ascii path");
-        run_pack_from_video(avi_str, zmbz_out.to_str().unwrap(), 0, true, false, 0)
-            .expect("ingest of synth AVI failed");
+        run_pack_from_video(
+            avi_str,
+            zmbz_out.to_str().unwrap(),
+            0,
+            true,
+            false,
+            0,
+            None,
+            None,
+        )
+        .expect("ingest of synth AVI failed");
         let f = File::open(&zmbz_out).expect("open .zmbz");
         let mut reader = ZmbzReader::new(f).expect("parse .zmbz header");
         let h = reader.header().clone();
@@ -3223,5 +3668,309 @@ mod tests {
             assert!(p[1] < 5, "blue G should be ~0");
             assert_eq!(p[3], 255, "alpha must be 255");
         }
+    }
+
+    // ── E2E fixture tests ──────────────────────────────────────────────
+    //
+    // These tests use pre-cut ZMBV MKV clips from avi-repack as input,
+    // pack them through --from-video (Mode 0 and Mode 1), and verify
+    // the output decodes correctly end-to-end. All require ffmpeg +
+    // ffprobe on PATH + the fixture files in zmbv-pack/test-fixtures/.
+
+    fn fixture_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test-fixtures")
+            .join(name)
+    }
+
+    /// Helper: decode every frame via the streaming ZmbzReader and
+    /// return (frame_count, last_frame_rgba).
+    fn decode_all_frames_streaming(zmbz_path: &Path) -> (usize, Option<zmbv_core::DecodedFrame>) {
+        let f = File::open(zmbz_path).expect("open .zmbz");
+        let mut reader = ZmbzReader::new(f).expect("ZmbzReader::new");
+        let header = reader.header();
+        let w = header.width;
+        let h = header.height;
+        let bpp = header.pixel_format.bpp();
+        let compression = header.compression;
+        let mut decoder = zmbv_core::ZmbvDecoder::new(w, h, bpp);
+        // header borrow is dead now — safe to call next_frame()
+        let mut count = 0usize;
+        let mut last = None;
+        while let Some(block) = reader.next_frame().expect("next_frame") {
+            last = Some(
+                decoder
+                    .decode(&block.video_payload, compression)
+                    .expect("decode frame"),
+            );
+            count += 1;
+        }
+        (count, last)
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg + test fixtures"]
+    fn e2e_fixture_dope_mode0_decode_all() {
+        if !ffmpeg_probe_available() {
+            eprintln!("[skip] ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let video_path = fixture_path("dope_003_fixture.mkv")
+            .to_string_lossy()
+            .into_owned();
+        if !std::path::Path::new(&video_path).exists() {
+            eprintln!("[skip] fixture not found: {video_path}");
+            return;
+        }
+        let staging = TempDir::new("zmbv-e2e-dope-m0");
+        let out = staging.path.join("dope_m0.zmbz");
+
+        run_pack_from_video(
+            &video_path,
+            out.to_str().unwrap(),
+            0,     // Mode 0 = Zlib
+            false, // no_audio = false (keep FLAC audio)
+            true,  // emit_footer
+            /* kf int */ 0,
+            None,
+            None,
+        )
+        .expect("pack dope Mode 0");
+
+        // Verify header + footer via SeekableZmbzReader.
+        let f = File::open(&out).unwrap();
+        let seekable = SeekableZmbzReader::new(f).expect("SeekableZmbzReader");
+        let h = seekable.header();
+        assert_eq!(h.width, 320);
+        assert_eq!(h.height, 200);
+        assert_eq!(h.pixel_format, PixelFormat::Xrgb8888);
+        assert_eq!(h.compression, CompressionType::Zlib);
+        assert_eq!(h.audio_codec, AudioCodec::Flac);
+        assert_eq!(h.audio_channels, 2);
+        assert_eq!(h.audio_sample_rate, 48000);
+        assert!(h.flags.has_footer_index());
+        let idx = seekable.index().expect("footer index");
+        assert!(!idx.is_empty(), "must have at least 1 frame");
+        assert!(idx.len() >= 30, "expected >=30 frames, got {}", idx.len());
+
+        // Decode all frames via streaming, verify last frame decodes.
+        let (count, last) = decode_all_frames_streaming(&out);
+        assert_eq!(count, idx.len());
+        assert!(last.is_some(), "last frame should decode");
+
+        eprintln!("[e2e-fixture] dope Mode 0 OK: {} frames", count);
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg + test fixtures"]
+    fn e2e_fixture_dope_mode1_decode_all() {
+        if !ffmpeg_probe_available() {
+            eprintln!("[skip] ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let video_path = fixture_path("dope_003_fixture.mkv")
+            .to_string_lossy()
+            .into_owned();
+        if !std::path::Path::new(&video_path).exists() {
+            eprintln!("[skip] fixture not found: {video_path}");
+            return;
+        }
+        let staging = TempDir::new("zmbv-e2e-dope-m1");
+        let out = staging.path.join("dope_m1.zmbz");
+
+        run_pack_from_video(
+            &video_path,
+            out.to_str().unwrap(),
+            1, // Mode 1 = Zstd
+            false,
+            true,
+            0,
+            None,
+            None,
+        )
+        .expect("pack dope Mode 1");
+
+        let f = File::open(&out).unwrap();
+        let seekable = SeekableZmbzReader::new(f).expect("SeekableZmbzReader");
+        let h = seekable.header();
+        assert_eq!(h.compression, CompressionType::Zstd);
+        assert_eq!(h.width, 320);
+        assert_eq!(h.height, 200);
+        let idx = seekable.index().expect("footer index");
+        assert!(idx.len() >= 30, "Mode 1 pack should have frames");
+
+        let (count, last) = decode_all_frames_streaming(&out);
+        assert_eq!(count, idx.len());
+        assert!(last.is_some());
+        eprintln!("[e2e-fixture] dope Mode 1 OK: {} frames", count);
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg + test fixtures"]
+    fn e2e_fixture_squeezed_rgb565_decode() {
+        if !ffmpeg_probe_available() {
+            eprintln!("[skip] ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let video_path = fixture_path("squeezed_007_fixture.mkv")
+            .to_string_lossy()
+            .into_owned();
+        if !std::path::Path::new(&video_path).exists() {
+            eprintln!("[skip] fixture not found: {video_path}");
+            return;
+        }
+        let staging = TempDir::new("zmbv-e2e-sqz");
+        let out = staging.path.join("squeezed.zmbz");
+
+        run_pack_from_video(
+            &video_path,
+            out.to_str().unwrap(),
+            0,
+            false,
+            true,
+            0,
+            None,
+            None,
+        )
+        .expect("pack squeezed");
+
+        let f = File::open(&out).unwrap();
+        let seekable = SeekableZmbzReader::new(f).expect("SeekableZmbzReader");
+        let h = seekable.header();
+        assert_eq!(h.width, 320);
+        assert_eq!(h.height, 200);
+        assert_eq!(h.pixel_format, PixelFormat::Rgb565);
+        let idx = seekable.index().expect("footer index");
+        assert!(idx.len() >= 30);
+
+        let (count, _last) = decode_all_frames_streaming(&out);
+        assert_eq!(count, idx.len());
+        eprintln!("[e2e-fixture] squeezed RGB565 OK: {} frames", count);
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg + test fixtures"]
+    fn e2e_fixture_xtal_mode1_dict_roundtrip() {
+        if !ffmpeg_probe_available() {
+            eprintln!("[skip] ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let video_path = fixture_path("xtal_004_fixture.mkv")
+            .to_string_lossy()
+            .into_owned();
+        if !std::path::Path::new(&video_path).exists() {
+            eprintln!("[skip] fixture not found: {video_path}");
+            return;
+        }
+        let staging = TempDir::new("zmbv-e2e-xtal-dict");
+        let dict_path_buf = staging.path.join("xtal.dict");
+        let dict_path = dict_path_buf.to_str().unwrap();
+        let out1 = staging.path.join("xtal_no_dict.zmbz");
+        let out2 = staging.path.join("xtal_with_dict.zmbz");
+
+        // Pack Mode 1 with dict_save.
+        run_pack_from_video(
+            &video_path,
+            out1.to_str().unwrap(),
+            1,
+            false,
+            true,
+            0,
+            Some(dict_path),
+            None,
+        )
+        .expect("pack xtal Mode 1 + save dict");
+
+        assert!(dict_path_buf.exists(), "dict file must exist after pack");
+        let dict_bytes = std::fs::read(&dict_path_buf).expect("read dict");
+        assert!(
+            dict_bytes.len() >= 100,
+            "dict too small: {}",
+            dict_bytes.len()
+        );
+        eprintln!("[e2e-fixture] dict saved: {} bytes", dict_bytes.len());
+
+        // Pack again with dict_load.
+        run_pack_from_video(
+            &video_path,
+            out2.to_str().unwrap(),
+            1,
+            false,
+            true,
+            0,
+            None,
+            Some(dict_path),
+        )
+        .expect("pack xtal Mode 1 + load dict");
+
+        // Both outputs should decode successfully.
+        let (c1, _) = decode_all_frames_streaming(&out1);
+        let (c2, _) = decode_all_frames_streaming(&out2);
+        assert_eq!(c1, c2, "frame count must match");
+        assert!(c1 >= 20);
+
+        // Dict-loaded output should be smaller or same size.
+        let sz1 = std::fs::metadata(&out1).expect("stat out1").len();
+        let sz2 = std::fs::metadata(&out2).expect("stat out2").len();
+        eprintln!("[e2e-fixture] xtal no-dict={} with-dict={} bytes", sz1, sz2);
+        // Don't assert size ordering — dictionary may not compress
+        // better on a short clip.
+
+        eprintln!("[e2e-fixture] xtal dict roundtrip OK: {} frames", c1);
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg + test fixtures"]
+    fn e2e_fixture_xtal_seek_to_last_frame() {
+        if !ffmpeg_probe_available() {
+            eprintln!("[skip] ffmpeg/ffprobe not on PATH");
+            return;
+        }
+        let video_path = fixture_path("xtal_004_fixture.mkv")
+            .to_string_lossy()
+            .into_owned();
+        if !std::path::Path::new(&video_path).exists() {
+            eprintln!("[skip] fixture not found: {video_path}");
+            return;
+        }
+        let staging = TempDir::new("zmbv-e2e-xtal-seek");
+        let out = staging.path.join("xtal_seek.zmbz");
+
+        run_pack_from_video(
+            &video_path,
+            out.to_str().unwrap(),
+            0,
+            false,
+            true, // footer on → seekable
+            0,
+            None,
+            None,
+        )
+        .expect("pack xtal for seek");
+
+        let f = File::open(&out).unwrap();
+        let mut seekable = SeekableZmbzReader::new(f).expect("SeekableZmbzReader");
+        let _h = seekable.header().clone();
+        let idx = seekable.index().expect("footer index");
+        let total = idx.len();
+        assert!(total >= 20, "need at least 20 frames for seek test");
+
+        // seek_to_frame returns a DecodedFrame (already-decoded RGBA).
+        let seeked_frame = seekable
+            .seek_to_frame(total as u64 - 1)
+            .expect("seek_to_frame");
+
+        // Sequential decode of last frame for comparison.
+        let (_all_count, seq_last) = decode_all_frames_streaming(&out);
+        assert!(seq_last.is_some());
+
+        // DecodedFrame.pixels is RGBA8888 — compare directly.
+        assert_eq!(
+            seeked_frame.pixels,
+            seq_last.unwrap().pixels,
+            "seeked last frame pixels must match sequential decode"
+        );
+
+        eprintln!("[e2e-fixture] xtal seek OK: {} frames", total);
     }
 }

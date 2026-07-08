@@ -1,77 +1,475 @@
 /**
- * Wasm decoder wrapper — fetches .zmbz via range requests and decodes frames.
+ * Wasm decoder wrapper — loads .zmbz and decodes frames via stateful API.
+ *
+ * Supports two loading modes:
+ * 1. **Full-file** (`load()` / `loadFromArrayBuffer()`): fetches the entire
+ *    `.zmbz` file, then decodes with O(1) sequential access.
+ * 2. **Streaming** (`loadStreaming()`): fetches the 32-byte header and footer
+ *    index first, then fetches individual frame blocks on demand via HTTP
+ *    `Range` / `Content-Range` headers (Phase 3.2).
  */
 
 export interface HeaderInfo {
   width: number;
   height: number;
-  /** Exact rational framerate: `framerate_num / framerate_den` (e.g. `30000/1001` for NTSC). */
   framerate_num: number;
   framerate_den: number;
-  /** Pixel format byte (see SPEC §3.1: 0x08 pal8, 0x0F rgb555, 0x10 rgb565, 0x20 xrgb8888). */
   pixel_format: number;
-  /** Compression byte (0 = zlib, 1 = zstd). */
   compression: number;
-  /** Audio codec byte (0 = none, 1 = FLAC). */
   audio_codec: number;
   audio_channels: number;
   audio_sample_rate: number;
   audio_bits_per_sample: number;
-  /** Header flags byte (bit 0 = footer-index present). */
   flags: number;
-  /** Frame count if pre-declared by the header (0 = streaming). */
   frame_count: number;
 }
 
-export interface WasmAPI {
+export interface FooterIndexEntry {
+  offset: number;
+  is_keyframe: boolean;
+}
+
+interface ZmbvWasmDecoder {
+  /** Full-file constructor. */
+  new(buffer: Uint8Array): ZmbvWasmDecoder;
+  /** Streaming constructor: header bytes + index entries. */
+  newStreaming(headerBuf: Uint8Array, indexEntries: FooterIndexEntry[]): ZmbvWasmDecoder;
+  readonly header: HeaderInfo;
+  readonly frameCount: number;
+  readonly bpp: number;
+  readonly footerIndex: FooterIndexEntry[] | null;
+  decode_frame(index: number): Uint8Array;
+  /** Decode a single frame block's raw bytes (streaming mode). */
+  decode_frame_block(blockBytes: Uint8Array): Uint8Array;
+}
+
+/** Legacy free-function API (fallback when stateful decoder isn't available). */
+interface WasmFallback {
   init(buffer: Uint8Array): HeaderInfo;
   decode_frame(buffer: Uint8Array, index: number, bpp: number): Uint8Array;
+  parse_footer_index(buffer: Uint8Array): FooterIndexEntry[] | null;
+  decode_range(buffer: Uint8Array, byte_offset: number, max_frames: number, bpp: number): Uint8Array;
 }
+
+type WasmAPI = {
+  ZmbvWasmDecoder: ZmbvWasmDecoder & { new(buffer: Uint8Array): ZmbvWasmDecoder };
+} & WasmFallback;
+
+// ── Constants ───────────────────────────────────────────────────────────────
+
+const HEADER_SIZE = 32;
+const TRAILER_SIZE = 16;
+const FOOTER_FLAG_OFFSET = 0x1E;
+const FOOTER_FLAG_MASK = 0x80;
+
+// ── Range-request helper ────────────────────────────────────────────────────
+
+/**
+ * Fetches a byte range from a URL via `Range` header.
+ * Returns the response body as a `Uint8Array`.
+ */
+async function fetchRange(url: string, start: number, end?: number): Promise<Uint8Array> {
+  const headers: Record<string, string> = {};
+  if (end !== undefined) {
+    headers["Range"] = `bytes=${start}-${end}`;
+  } else {
+    headers["Range"] = `bytes=${start}-`;
+  }
+  const resp = await fetch(url, { headers });
+  if (!resp.ok && resp.status !== 206) {
+    throw new Error(`Range request failed: HTTP ${resp.status}`);
+  }
+  const buf = await resp.arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+// ── Remote file: range-request streaming ────────────────────────────────────
+
+/**
+ * Manages lazy, on-demand loading of a `.zmbz` file from a URL via HTTP
+ * Range requests. Fetches the header and footer index eagerly, then
+ * individual frame blocks as needed.
+ */
+export class ZmbzRemoteFile {
+  readonly url: string;
+  /** Total file size (from Content-Range or Content-Length). */
+  fileSize: number = 0;
+  /** Parsed header metadata. */
+  header: HeaderInfo | null = null;
+  /** Raw 32 header bytes. */
+  headerBytes: Uint8Array | null = null;
+  /** Footer index entries (empty if no footer present). */
+  indexEntries: FooterIndexEntry[] = [];
+  /** Whether the server supports Range requests. */
+  supportsRange: boolean = true;
+
+  private constructor(url: string) {
+    this.url = url;
+  }
+
+  /** Create and initialise: fetch header + footer index. */
+  static async open(url: string): Promise<ZmbzRemoteFile> {
+    const rf = new ZmbzRemoteFile(url);
+
+    // Probe: fetch first HEADER_SIZE bytes to get the header.
+    try {
+      rf.headerBytes = await fetchRange(url, 0, HEADER_SIZE - 1);
+      rf.supportsRange = true;
+    } catch {
+      // Server may not support Range — fall back to full-file fetch.
+      rf.supportsRange = false;
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const buf = await resp.arrayBuffer();
+      const all = new Uint8Array(buf);
+      rf.headerBytes = all.slice(0, HEADER_SIZE);
+      rf.fileSize = all.length;
+      // Can't parse footer without full file; caller falls back to full-file mode.
+      return rf;
+    }
+
+    // Determine file size.
+    rf.fileSize = await rf.probeFileSize();
+
+    // Parse the header from the first 32 bytes.
+    rf.header = rf.parseHeader(rf.headerBytes);
+
+    // Try to fetch the footer trailer (last TRAILER_SIZE bytes) and index.
+    await rf.fetchFooterIndex();
+    return rf;
+  }
+
+  /** Probe total file size from Content-Range response. */
+  private async probeFileSize(): Promise<number> {
+    try {
+      const resp = await fetch(this.url, {
+        headers: { Range: "bytes=0-0" },
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const cr = resp.headers.get("Content-Range");
+      if (cr) {
+        const m = cr.match(/bytes \d+-\d+\/(\d+)/);
+        if (m) return parseInt(m[1], 10);
+      }
+      // Fallback: full file fetch to get Content-Length.
+      const resp2 = await fetch(this.url, { method: "HEAD" });
+      const cl = resp2.headers.get("Content-Length");
+      if (cl) return parseInt(cl, 10);
+    } catch {
+      // Ignore — fileSize stays 0.
+    }
+    return 0;
+  }
+
+  /** Parse header metadata from raw bytes. */
+  private parseHeader(buf: Uint8Array): HeaderInfo {
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    // Little-endian fields per SPEC §3.1 layout.
+    const pixel_format = dv.getUint8(10);
+    return {
+      width: dv.getUint16(4, true),
+      height: dv.getUint16(6, true),
+      framerate_num: dv.getUint32(20, true),
+      framerate_den: dv.getUint32(24, true),
+      pixel_format,
+      compression: dv.getUint8(11),
+      audio_codec: dv.getUint8(12),
+      audio_channels: dv.getUint8(13),
+      audio_sample_rate: dv.getUint32(14, true),
+      audio_bits_per_sample: dv.getUint8(18),
+      flags: dv.getUint8(30),
+      frame_count: dv.getUint32(28, true),
+    };
+  }
+
+  /** Fetch and parse the footer trailer + index entries. */
+  private async fetchFooterIndex(): Promise<void> {
+    if (this.fileSize < HEADER_SIZE + TRAILER_SIZE) return;
+
+    // Check the header flags byte for footer index presence.
+    const flags = this.headerBytes![FOOTER_FLAG_OFFSET];
+    if (!(flags & FOOTER_FLAG_MASK)) return;
+
+    // Fetch trailer (last TRAILER_SIZE bytes).
+    let trailerBytes: Uint8Array;
+    try {
+      trailerBytes = await fetchRange(this.url, this.fileSize - TRAILER_SIZE);
+    } catch {
+      return;
+    }
+
+    // Parse trailer to get index_start.
+    const tdv = new DataView(trailerBytes.buffer, trailerBytes.byteOffset, trailerBytes.byteLength);
+    const indexStart = tdv.getBigUint64(0, true);
+    if (indexStart < BigInt(HEADER_SIZE) || indexStart >= BigInt(this.fileSize - TRAILER_SIZE)) return;
+
+    const indexEnd = this.fileSize - TRAILER_SIZE;
+    const indexSize = indexEnd - Number(indexStart);
+
+    // Fetch the index entries.
+    let indexBytes: Uint8Array;
+    try {
+      indexBytes = await fetchRange(this.url, Number(indexStart), indexEnd - 1);
+    } catch {
+      return;
+    }
+
+    // Parse index entries: each is 9 bytes (8 offset LE + 1 is_keyframe flag).
+    const ENTRY_SIZE = 9;
+    this.indexEntries = [];
+    for (let pos = 0; pos + ENTRY_SIZE <= indexSize; pos += ENTRY_SIZE) {
+      const idv = new DataView(indexBytes.buffer, indexBytes.byteOffset + pos, ENTRY_SIZE);
+      const offset = idv.getBigUint64(0, true);
+      const is_keyframe = idv.getUint8(8) !== 0;
+      this.indexEntries.push({ offset: Number(offset), is_keyframe });
+    }
+  }
+
+  /**
+   * Fetch the raw frame-block bytes for frame `index`.
+   *
+   * Returns the bytes between `indexEntries[index].offset` and
+   * `indexEntries[index+1].offset` (or EOF for the last frame).
+   */
+  async fetchFrameBlock(index: number): Promise<Uint8Array> {
+    if (index >= this.indexEntries.length) {
+      throw new Error(`frame ${index} out of range (${this.indexEntries.length} frames)`);
+    }
+    const start = this.indexEntries[index].offset;
+    const end = index + 1 < this.indexEntries.length
+      ? this.indexEntries[index + 1].offset - 1
+      : this.fileSize - 1;
+    return fetchRange(this.url, start, end);
+  }
+
+  /**
+   * Fetch the range covering frames [startIdx, endIdx] (inclusive).
+   * Useful for seek-and-replay: fetch from the nearest keyframe to the target.
+   */
+  async fetchFrameRange(startIdx: number, endIdx: number): Promise<Uint8Array> {
+    if (startIdx >= this.indexEntries.length || endIdx >= this.indexEntries.length) {
+      throw new Error("index out of range");
+    }
+    const start = this.indexEntries[startIdx].offset;
+    const end = endIdx + 1 < this.indexEntries.length
+      ? this.indexEntries[endIdx + 1].offset - 1
+      : this.fileSize - 1;
+    return fetchRange(this.url, start, end);
+  }
+}
+
+// ── Decoder ─────────────────────────────────────────────────────────────────
 
 export class Decoder {
   private wasm: WasmAPI | null = null;
+  /** Stateful decoder (Phase 3.1). Null if using legacy fallback. */
+  private stateful: ZmbvWasmDecoder | null = null;
+  /** Fallback: full buffer for legacy free-function API. */
   private buffer: ArrayBuffer | null = null;
-  private header: HeaderInfo | null = null;
-  bpp = 16;
+  private _header: HeaderInfo | null = null;
+  /** Remote file handle for streaming mode. */
+  private remote: ZmbzRemoteFile | null = null;
+  /** Whether we're in streaming mode. */
+  private _streaming: boolean = false;
+  /** Last decoded frame index (tracked for streaming O(1) sequential). */
+  private _currentFrame: number = -1;
 
-  /** Import the wasm module once. Safe to call multiple times. */
   async initWasm(): Promise<void> {
     if (this.wasm) return;
     const mod = await import("zmbv-web");
     this.wasm = mod as unknown as WasmAPI;
   }
 
-  /** Load a .zmbz from a URL (fetches full file — MVP; range requests TBD). */
+  /** Load a .zmbz from a URL (full-file fetch). */
   async load(url: string): Promise<HeaderInfo> {
     await this.initWasm();
-
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     this.buffer = await resp.arrayBuffer();
-
-    const bytes = new Uint8Array(this.buffer);
-    this.header = this.wasm!.init(bytes);
-    return this.header;
+    return this.loadFromArrayBuffer(this.buffer);
   }
 
-  /** Load from an ArrayBuffer (e.g., from a FileReader). */
+  /**
+   * Load a .zmbz from a URL using range-request streaming.
+   *
+   * Fetches only the 32-byte header and footer index eagerly; individual
+   * frame blocks are fetched on demand during playback (Phase 3.2).
+   *
+   * Falls back to full-file mode if the server doesn't support Range
+   * requests or if the file lacks a footer index.
+   */
+  async loadStreaming(url: string): Promise<HeaderInfo> {
+    await this.initWasm();
+    this._streaming = true;
+    this._currentFrame = -1;
+
+    this.remote = await ZmbzRemoteFile.open(url);
+
+    // Fall back to full-file mode if no range support or no index.
+    if (!this.remote.supportsRange || this.remote.indexEntries.length === 0) {
+      console.warn("Range-request streaming unavailable — falling back to full-file fetch");
+      this._streaming = false;
+      this.remote = null;
+      return this.load(url);
+    }
+
+    // Build a streaming decoder from header + index entries.
+    this._header = this.remote.header || this.remote.parseHeader(this.remote.headerBytes!);
+
+    if (this.wasm) {
+      try {
+        this.stateful = this.wasm.ZmbvWasmDecoder.newStreaming(
+          this.remote.headerBytes!,
+          this.remote.indexEntries,
+        );
+      } catch (e) {
+        console.warn("Streaming decoder unavailable — falling back to full-file:", e);
+        this._streaming = false;
+        this.stateful = null;
+        this.remote = null;
+        return this.load(url);
+      }
+    }
+
+    return this._header;
+  }
+
+  /** Load from an ArrayBuffer (e.g., FileReader). */
   loadFromArrayBuffer(buf: ArrayBuffer): HeaderInfo {
     this.buffer = buf;
+    this._currentFrame = -1;
     if (!this.wasm) throw new Error("Wasm not initialized. Call initWasm() first.");
-    this.header = this.wasm.init(new Uint8Array(this.buffer));
-    return this.header;
+
+    // Try stateful decoder first (Phase 3.1).
+    try {
+      this.stateful = new this.wasm.ZmbvWasmDecoder(new Uint8Array(buf));
+      this._header = this.stateful.header;
+      return this._header;
+    } catch {
+      // Fall back to legacy free-function API.
+      this.stateful = null;
+      this._header = this.wasm.init(new Uint8Array(buf));
+      return this._header;
+    }
   }
 
-  decodeFrame(index: number): Uint8Array {
-    if (!this.wasm || !this.buffer) throw new Error("Not loaded");
-    return this.wasm.decode_frame(new Uint8Array(this.buffer), index, this.bpp);
+  /** BPP derived from header at construction time. */
+  get bpp(): number {
+    if (this.stateful) return this.stateful.bpp;
+    return this._header ? bppFromPixelFormat(this._header.pixel_format) : 16;
+  }
+
+  /**
+   * Decode frame N.
+   *
+   * In full-file mode: O(1) sequential, index-based seek.
+   * In streaming mode: fetches the frame block bytes on demand via
+   * `Content-Range`, then calls `decode_frame_block` for O(1)
+   * sequential playback or fetches the keyframe range for seeks.
+   */
+  async decodeFrame(index: number): Promise<Uint8Array> {
+    // ── Streaming mode ────────────────────────────────────────────────
+    if (this._streaming && this.remote && this.stateful) {
+      // 1. Cached path: already at this frame.
+      if (index === this._currentFrame) {
+        return this.stateful.decode_frame(index);
+      }
+
+      // 2. Sequential path: next frame → fetch just one block.
+      if (index === this._currentFrame + 1) {
+        const blockBytes = await this.remote.fetchFrameBlock(index);
+        const result = this.stateful.decode_frame_block(blockBytes);
+        this._currentFrame = index;
+        return result;
+      }
+
+      // 3. Seek path: fetch keyframe→target range, rebuild decoder.
+      const entries = this.remote.indexEntries;
+      if (entries.length === 0) {
+        throw new Error("streaming seek not available: no footer index");
+      }
+
+      let kfIdx = index;
+      while (kfIdx > 0 && !entries[kfIdx].is_keyframe) kfIdx--;
+
+      const rangeBytes = await this.remote.fetchFrameRange(kfIdx, index);
+
+      const dec = this.wasm!.ZmbvWasmDecoder.newStreaming(
+        this.remote.headerBytes!,
+        entries,
+      );
+
+      const baseOffset = entries[kfIdx].offset;
+      for (let i = kfIdx; i <= index; i++) {
+        const frameStart = entries[i].offset - baseOffset;
+        let frameEnd: number;
+        if (i + 1 < entries.length && entries[i + 1].offset > entries[i].offset) {
+          frameEnd = entries[i + 1].offset - baseOffset;
+        } else {
+          frameEnd = rangeBytes.length;
+        }
+        const blockBytes = rangeBytes.slice(frameStart, frameEnd);
+        if (i === index) {
+          const result = dec.decode_frame_block(blockBytes);
+          this.stateful = dec;
+          this._currentFrame = index;
+          return result;
+        }
+        dec.decode_frame_block(blockBytes);
+      }
+      throw new Error("unreachable: streaming decode");
+    }
+
+    // ── Full-file mode (stateful) ────────────────────────────────────
+    if (this.stateful) {
+      const result = this.stateful.decode_frame(index);
+      this._currentFrame = index;
+      return result;
+    }
+
+    // ── Legacy fallback ──────────────────────────────────────────────
+    if (!this.wasm || !this.buffer || !this._header) throw new Error("Not loaded");
+    const bytes = new Uint8Array(this.buffer);
+    const footerIndex = this.wasm.parse_footer_index(bytes);
+    if (footerIndex && index < footerIndex.length) {
+      let kfIdx = index;
+      while (kfIdx > 0 && !footerIndex[kfIdx].is_keyframe) kfIdx--;
+      const startOffset = footerIndex[kfIdx].offset;
+      return this.wasm.decode_range(bytes, startOffset, index - kfIdx + 1, this.bpp);
+    }
+    return this.wasm.decode_frame(bytes, index, this.bpp);
   }
 
   getHeader(): HeaderInfo | null {
-    return this.header;
+    return this._header;
   }
 
   get frameCount(): number {
-    return this.header?.frame_count ?? 0;
+    if (this.stateful) return this.stateful.frameCount;
+    if (this._header) return this._header.frame_count;
+    return 0;
+  }
+
+  get footerIndex(): FooterIndexEntry[] {
+    if (this.stateful) return this.stateful.footerIndex ?? [];
+    if (this.remote) return this.remote.indexEntries;
+    if (!this.wasm || !this.buffer) return [];
+    return this.wasm.parse_footer_index(new Uint8Array(this.buffer)) ?? [];
+  }
+
+  /** Whether this decoder is using range-request streaming. */
+  get streaming(): boolean {
+    return this._streaming;
+  }
+}
+
+function bppFromPixelFormat(pixel_format: number): number {
+  switch (pixel_format) {
+    case 0x08: return 8;
+    case 0x0F: return 15;
+    case 0x10: return 16;
+    case 0x18: return 24;
+    case 0x20: return 32;
+    default: return 32;
   }
 }

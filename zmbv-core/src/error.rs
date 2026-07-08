@@ -1,8 +1,8 @@
-//! Error type for ZMBZ parsing, decoding, encoding, and I/O operations.
+//! Error types for ZMBZ parsing, decoding, encoding, and I/O operations.
 
-/// All error variants the FH.2 / FH.3 work added, plus the historical
-/// decoding/IO errors. Display impls render a one-line message suitable
-/// for log output; tests assert against `format!("{err}")`.
+// All error variants for the `.zmbz` format plus historical
+// decoding / I/O errors. Display impls render a one-line
+// message suitable for log output; tests assert against `format!("{err}")`.
 #[derive(Debug)]
 pub enum ZmbzError {
     // ── Low-level IO ────────────────────────────────────────────────────
@@ -14,6 +14,16 @@ pub enum ZmbzError {
     BadMagic([u8; 4]),
     /// The version field is not supported by this parser.
     UnsupportedVersion(u16),
+    /// Framerate numerator or denominator is zero (illegal — would cause div‑0).
+    InvalidFramerate { num: u32, den: u32 },
+    /// Width or height is zero (must each be ≥ 1).
+    InvalidDimensions { width: u16, height: u16 },
+    /// Audio fields are nonzero but audio codec is None.
+    InvalidAudioParams {
+        channels: u8,
+        sample_rate: u32,
+        bits: u8,
+    },
     /// The `PixelFormat` byte was not recognised (`0x00` reserved).
     UnknownPixelFormat(u8),
     /// The `CompressionType` byte was not recognised.
@@ -26,8 +36,8 @@ pub enum ZmbzError {
     EmptyFrame,
     /// Frame decompressed length is inconsistent with what the header asserts.
     TruncatedFrame { expected: usize, got: usize },
-    /// Frame lead-in declares a video/audio size that overruns the remaining
-    /// file bytes (paranoia bound — see SPEC §3.2).
+    /// Frame lead-in declares a video/audio size that exceeds the max allowed
+    /// payload bytes (framebuffer cap — see SPEC §3.2).
     BlockSizeExceedsFile { declared: u64, remaining: u64 },
     /// Decoder was asked to apply a delta before seeing a keyframe.
     NoKeyframeYet,
@@ -66,17 +76,9 @@ pub enum ZmbzError {
     /// Stream CRC-32C over header + frame blocks did not match the trailer.
     StreamChecksumMismatch { header_crc: u32, footer_crc: u32 },
 
-    // ── Encoder ─────────────────────────────────────────────────────────
-    /// Encoder/decoder `bpp` mismatch on `new` / `encode` call.
-    BadBpp {
-        requested: u8,
-        supported: &'static [u8],
-    },
-    /// Encoded RGBA frame dimensions disagree with the encoder's header.
-    DimensionMismatch {
-        encoder: (u16, u16),
-        input: (u16, u16),
-    },
+    // ── Decoder (delta opcode) ─────────────────────────────────────────
+    /// Inner-ZMBV delta opcode stream contained an unrecognised opcode byte.
+    UnknownDeltaOpcode(u8),
 }
 
 impl std::fmt::Display for ZmbzError {
@@ -88,6 +90,20 @@ impl std::fmt::Display for ZmbzError {
             // ── Header ──
             Self::BadMagic(b) => write!(f, "bad magic bytes: {b:02X?} (expected ZMBZ)"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported version: {v}"),
+            Self::InvalidFramerate { num, den } => {
+                write!(f, "invalid framerate: {num}/{den} (num and den must be > 0)")
+            }
+            Self::InvalidDimensions { width, height } => {
+                write!(f, "invalid dimensions: {width}×{height} (must each be ≥ 1)")
+            }
+            Self::InvalidAudioParams {
+                channels,
+                sample_rate,
+                bits,
+            } => write!(
+                f,
+                "audio codec is None, but audio params are nonzero: {channels} ch, {sample_rate} Hz, {bits} bit"
+            ),
             Self::UnknownPixelFormat(b) => write!(f, "unknown pixel format: 0x{b:02X}"),
             Self::UnknownCompressionType(b) => write!(f, "unknown compression type: 0x{b:02X}"),
             Self::UnknownAudioCodec(b) => write!(f, "unknown audio codec: 0x{b:02X}"),
@@ -102,7 +118,7 @@ impl std::fmt::Display for ZmbzError {
                 remaining,
             } => write!(
                 f,
-                "frame block size {declared} exceeds remaining file bytes {remaining}"
+                "frame block size {declared} exceeds max allowed payload {remaining} bytes"
             ),
             Self::NoKeyframeYet => {
                 write!(
@@ -165,16 +181,8 @@ impl std::fmt::Display for ZmbzError {
                 "stream CRC-32C mismatch (computed 0x{header_crc:08X}, footer 0x{footer_crc:08X})"
             ),
 
-            // ── Encoder ──
-            Self::BadBpp {
-                requested,
-                supported,
-            } => write!(f, "unsupported bpp {requested} (supported: {supported:?})"),
-            Self::DimensionMismatch { encoder, input } => write!(
-                f,
-                "input frame dimensions {}x{} disagree with encoder {}x{}",
-                input.0, input.1, encoder.0, encoder.1
-            ),
+            // ── Decoder ──
+            Self::UnknownDeltaOpcode(b) => write!(f, "unknown delta opcode: 0x{b:02X}"),
         }
     }
 }
@@ -209,6 +217,16 @@ mod tests {
             ZmbzError::Io(io::Error::other("boom")),
             ZmbzError::BadMagic(*b"XXXX"),
             ZmbzError::UnsupportedVersion(7),
+            ZmbzError::InvalidFramerate { num: 0, den: 1 },
+            ZmbzError::InvalidDimensions {
+                width: 0,
+                height: 200,
+            },
+            ZmbzError::InvalidAudioParams {
+                channels: 2,
+                sample_rate: 44100,
+                bits: 16,
+            },
             ZmbzError::UnknownPixelFormat(0x77),
             ZmbzError::UnknownCompressionType(0x99),
             ZmbzError::UnknownAudioCodec(0xAB),
@@ -256,14 +274,7 @@ mod tests {
                 header_crc: 1,
                 footer_crc: 2,
             },
-            ZmbzError::BadBpp {
-                requested: 24,
-                supported: &[8, 15, 16, 32],
-            },
-            ZmbzError::DimensionMismatch {
-                encoder: (320, 200),
-                input: (640, 200),
-            },
+            ZmbzError::UnknownDeltaOpcode(0x04),
         ];
         for e in samples {
             let s = format!("{e}");

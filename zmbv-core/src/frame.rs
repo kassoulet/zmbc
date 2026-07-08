@@ -93,7 +93,18 @@ impl FrameBlock {
     /// [`ZmbzError::FrameChecksumMismatch`]. Pass `frame_index = 0` if the
     /// caller doesn't track it — the value only appears in the error
     /// message.
-    pub fn read(mut reader: impl Read, frame_index: u64) -> Result<Option<Self>, ZmbzError> {
+    ///
+    /// `max_payload_bytes` (0 = no cap) enforces §3.2 parser safety:
+    /// video and audio sizes must each be ≤ this value, otherwise
+    /// [`ZmbzError::BlockSizeExceedsFile`] is returned. Callers should set
+    /// this to `width × height × bytes_per_pixel` (keyframe size) × 4
+    /// (reasonable delta worst-case) to prevent a 4 GiB allocation from
+    /// a malformed or hostile file.
+    pub fn read(
+        mut reader: impl Read,
+        frame_index: u64,
+        max_payload_bytes: usize,
+    ) -> Result<Option<Self>, ZmbzError> {
         // 1. Frame flags byte. EOF on this byte = end of stream.
         let flags_byte = match reader.read_u8() {
             Ok(b) => b,
@@ -106,7 +117,23 @@ impl FrameBlock {
         let audio_size = reader.read_u32::<LittleEndian>()? as usize;
         let crc_expected = reader.read_u32::<LittleEndian>()?;
 
-        // 3. Payloads.
+        // 3. §3.2 parser safety: reject sizes beyond the declared cap.
+        if max_payload_bytes > 0 {
+            if video_size > max_payload_bytes {
+                return Err(ZmbzError::BlockSizeExceedsFile {
+                    declared: video_size as u64,
+                    remaining: max_payload_bytes as u64,
+                });
+            }
+            if audio_size > max_payload_bytes {
+                return Err(ZmbzError::BlockSizeExceedsFile {
+                    declared: audio_size as u64,
+                    remaining: max_payload_bytes as u64,
+                });
+            }
+        }
+
+        // 4. Payloads.
         let mut video_payload = vec![0u8; video_size];
         if video_size > 0 {
             reader.read_exact(&mut video_payload)?;
@@ -116,7 +143,7 @@ impl FrameBlock {
             reader.read_exact(&mut audio_payload)?;
         }
 
-        // 4. CRC-32C over the two payloads. Per SPEC §3.1 the lead-in
+        // 5. CRC-32C over the two payloads. Per SPEC §3.1 the lead-in
         //    bytes are NOT included in the domain.
         let mut crc = 0u32;
         crc = crc32c_append(crc, &video_payload);
@@ -205,7 +232,7 @@ mod tests {
         assert_eq!(buf.len(), original.on_wire_len());
         assert_eq!(buf.len(), 19);
 
-        let parsed = FrameBlock::read(Cursor::new(&buf), 0).unwrap().unwrap();
+        let parsed = FrameBlock::read(Cursor::new(&buf), 0, 0).unwrap().unwrap();
         assert_eq!(parsed, original);
         assert!(parsed.is_keyframe());
     }
@@ -221,7 +248,7 @@ mod tests {
         original.write(&mut buf).unwrap();
         // Only the 13-byte lead-in when neither payload is present.
         assert_eq!(buf.len(), 13);
-        let parsed = FrameBlock::read(Cursor::new(&buf), 0).unwrap().unwrap();
+        let parsed = FrameBlock::read(Cursor::new(&buf), 0, 0).unwrap().unwrap();
         assert_eq!(parsed, original);
         assert!(!parsed.is_keyframe());
     }
@@ -229,7 +256,7 @@ mod tests {
     #[test]
     fn eof_returns_none() {
         let buf: Vec<u8> = vec![];
-        let result = FrameBlock::read(Cursor::new(&buf), 0).unwrap();
+        let result = FrameBlock::read(Cursor::new(&buf), 0, 0).unwrap();
         assert!(result.is_none());
     }
 
@@ -240,7 +267,7 @@ mod tests {
         // We map UnexpectedEof to ZmbzError::Io here because the lead-in
         // body is mid-read — the caller can't usefully act on partial
         // blocks; an error is appropriate.
-        match FrameBlock::read(Cursor::new(&buf), 0) {
+        match FrameBlock::read(Cursor::new(&buf), 0, 0) {
             Err(ZmbzError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
             other => panic!("expected Io(UnexpectedEof), got {other:?}"),
         }
@@ -265,7 +292,7 @@ mod tests {
         let video_offset = 13;
         buf[video_offset] ^= 0xFF;
         assert!(matches!(
-            FrameBlock::read(Cursor::new(&buf), 7),
+            FrameBlock::read(Cursor::new(&buf), 7, 0),
             Err(ZmbzError::FrameChecksumMismatch { frame_index: 7, .. })
         ));
     }
@@ -296,7 +323,7 @@ mod tests {
         let mut cursor = Cursor::new(&buf);
         let mut parsed = Vec::new();
         let mut idx = 0u64;
-        while let Some(b) = FrameBlock::read(&mut cursor, idx).unwrap() {
+        while let Some(b) = FrameBlock::read(&mut cursor, idx, 0).unwrap() {
             parsed.push(b);
             idx += 1;
         }

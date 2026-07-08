@@ -4,6 +4,18 @@
 
 import { Decoder, HeaderInfo } from "./decoder";
 import { Renderer } from "./renderer";
+import { CRTPreset } from "./shaders";
+import JSZip from "jszip";
+
+// ── Playlist types ──────────────────────────────────────────────────────
+
+interface PlaylistTrack {
+  name: string;
+  source: File | string; // File for local, string for URL
+  type: "file" | "url";
+}
+
+// ── Player ──────────────────────────────────────────────────────────────
 
 export class Player {
   private decoder = new Decoder();
@@ -14,6 +26,14 @@ export class Player {
   private currentFrame = 0;
   private lastFrameTime = 0;
   private animId = 0;
+
+  /** Prevents overlapping showFrame calls during seeks (streaming mode). */
+  private pendingShowFrame: Promise<void> = Promise.resolve();
+
+  // ── Playlist state ──────────────────────────────────────────────────
+
+  private playlist: PlaylistTrack[] = [];
+  private currentTrackIdx = -1;
 
   // UI elements
   private btnPlay: HTMLButtonElement;
@@ -26,7 +46,10 @@ export class Player {
   private fileInput: HTMLInputElement;
   private urlInput: HTMLInputElement;
   private btnLoadUrl: HTMLButtonElement;
-  private chkCrt: HTMLInputElement;
+  private selCrt: HTMLSelectElement;
+  private playlistEl: HTMLElement;
+  private btnClearPlaylist: HTMLButtonElement;
+  private btnExportPng: HTMLButtonElement;
 
   constructor() {
     const canvas = document.getElementById("canvas") as HTMLCanvasElement;
@@ -43,10 +66,15 @@ export class Player {
     this.fileInput = document.getElementById("file-input") as HTMLInputElement;
     this.urlInput = document.getElementById("url-input") as HTMLInputElement;
     this.btnLoadUrl = document.getElementById("btn-load-url") as HTMLButtonElement;
-    this.chkCrt = document.getElementById("chk-crt") as HTMLInputElement;
+    this.selCrt = document.getElementById("sel-crt") as HTMLSelectElement;
+    this.playlistEl = document.getElementById("playlist-items") as HTMLElement;
+    this.btnClearPlaylist = document.getElementById("btn-clear-playlist") as HTMLButtonElement;
+    this.btnExportPng = document.getElementById("btn-export-png") as HTMLButtonElement;
 
     this.bindEvents();
     window.addEventListener("resize", () => this.renderer.resize());
+    this.bindDragDrop();
+    this.renderPlaylist();
   }
 
   // ── events ────────────────────────────────────────────────────────────
@@ -56,12 +84,21 @@ export class Player {
     this.btnPrev.addEventListener("click", () => {
       this.playing = false;
       this.updatePlayButton();
-      this.seekTo(Math.max(0, this.currentFrame - 1));
+      if (this.playlist.length > 1) {
+        this.prevTrack();
+      } else {
+        this.seekTo(Math.max(0, this.currentFrame - 1));
+      }
     });
     this.btnNext.addEventListener("click", () => {
       this.playing = false;
       this.updatePlayButton();
-      this.seekTo(Math.min((this.header?.frame_count ?? 1) - 1, this.currentFrame + 1));
+      if (this.playlist.length > 1) {
+        this.nextTrack();
+      } else {
+        const max = this.decoder.frameCount;
+        this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1));
+      }
     });
 
     this.scrubber.addEventListener("input", () => {
@@ -70,26 +107,95 @@ export class Player {
     });
 
     this.fileInput.addEventListener("change", () => {
-      const file = this.fileInput.files?.[0];
-      if (file) this.loadFromFile(file);
+      const files = this.fileInput.files;
+      if (files) {
+        for (let i = 0; i < files.length; i++) {
+          this.addToPlaylist(files[i]);
+        }
+      }
+      this.fileInput.value = ""; // allow re-selecting the same file
     });
 
     this.btnLoadUrl.addEventListener("click", () => {
       const url = this.urlInput.value.trim();
-      if (url) this.loadFromURL(url);
+      if (url) {
+        this.addUrlToPlaylist(url);
+        this.urlInput.value = "";
+      }
     });
 
-    this.chkCrt.addEventListener("change", () => {
-      this.renderer.crtEnabled = this.chkCrt.checked;
+    // Enter key in URL input
+    this.urlInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        const url = this.urlInput.value.trim();
+        if (url) {
+          this.addUrlToPlaylist(url);
+          this.urlInput.value = "";
+        }
+      }
+    });
+
+    this.btnClearPlaylist.addEventListener("click", () => {
+      this.clearPlaylist();
+    });
+
+    this.btnExportPng.addEventListener("click", () => {
+      this.exportPngSequence();
+    });
+
+    this.selCrt.addEventListener("change", () => {
+      this.renderer.crtPreset = this.selCrt.value as CRTPreset;
       this.showFrame(this.currentFrame);
     });
 
     // Keyboard shortcuts
     document.addEventListener("keydown", (e) => {
+      const max = this.decoder.frameCount;
       switch (e.key) {
         case " ": e.preventDefault(); this.togglePlay(); break;
-        case "ArrowRight": this.playing = false; this.updatePlayButton(); this.seekTo(this.currentFrame + 1); break;
+        case "ArrowRight": this.playing = false; this.updatePlayButton(); this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1)); break;
         case "ArrowLeft": this.playing = false; this.updatePlayButton(); this.seekTo(Math.max(0, this.currentFrame - 1)); break;
+      }
+    });
+  }
+
+  // ── drag-and-drop ──────────────────────────────────────────────────
+
+  private dragDepth = 0;
+
+  private bindDragDrop(): void {
+    document.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      this.dragDepth++;
+      document.body.classList.add("drag-over");
+    });
+    document.addEventListener("dragover", (e) => {
+      e.preventDefault();
+    });
+    document.addEventListener("dragleave", (e) => {
+      this.dragDepth--;
+      if (this.dragDepth <= 0) {
+        this.dragDepth = 0;
+        document.body.classList.remove("drag-over");
+      }
+    });
+    document.addEventListener("drop", (e) => {
+      e.preventDefault();
+      this.dragDepth = 0;
+      document.body.classList.remove("drag-over");
+
+      const files = e.dataTransfer?.files;
+      if (files && files.length > 0) {
+        let added = 0;
+        for (let i = 0; i < files.length; i++) {
+          if (files[i].name.toLowerCase().endsWith(".zmbz")) {
+            this.addToPlaylist(files[i]);
+            added++;
+          }
+        }
+        if (added === 0) {
+          this.setStatus("Only .zmbz files are supported");
+        }
       }
     });
   }
@@ -97,7 +203,7 @@ export class Player {
   // ── loading ───────────────────────────────────────────────────────────
 
   private async loadFromFile(file: File): Promise<void> {
-    this.setStatus("Loading...");
+    this.setStatus(`Loading ${file.name}...`);
     this.playing = false;
     this.updatePlayButton();
 
@@ -105,7 +211,7 @@ export class Player {
       await this.decoder.initWasm();
       const buf = await file.arrayBuffer();
       this.header = this.decoder.loadFromArrayBuffer(buf);
-      this.onLoaded();
+      await this.onLoaded();
     } catch (e: any) {
       this.setStatus(`Error: ${e.message}`);
     }
@@ -117,23 +223,188 @@ export class Player {
     this.updatePlayButton();
 
     try {
-      this.header = await this.decoder.load(url);
-      this.onLoaded();
+      await this.decoder.initWasm();
+      this.header = await this.decoder.loadStreaming(url);
+      await this.onLoaded();
+      this.setStatus(
+        this.decoder.streaming ? "Streaming (range-request)" : "Loaded"
+      );
     } catch (e: any) {
       this.setStatus(`Error: ${e.message}`);
     }
   }
 
-  private onLoaded(): void {
+  private async onLoaded(): Promise<void> {
     if (!this.header) return;
 
     this.currentFrame = 0;
-    this.scrubber.max = String(this.header.frame_count - 1);
+    const fc = this.decoder.frameCount;
+    this.scrubber.max = String(fc > 0 ? fc - 1 : 0);
     this.scrubber.value = "0";
-    this.resInfo.textContent = `${this.header.width}×${this.header.height} | ${this.header.framerate_num}/${this.header.framerate_den} Hz (${(this.header.framerate_num / this.header.framerate_den).toFixed(4)} Hz) | ${this.header.frame_count} fr`;
+    this.resInfo.textContent = `${this.header.width}×${this.header.height} | ${this.header.framerate_num}/${this.header.framerate_den} Hz (${(this.header.framerate_num / this.header.framerate_den).toFixed(4)} Hz) | ${fc} fr`;
     this.setStatus("Loaded");
-    this.showFrame(0);
+    await this.showFrame(0);
     this.renderer.resize();
+  }
+
+  // ── playlist ──────────────────────────────────────────────────────────
+
+  /** Add a file to the playlist. If it's the first track, start playing. */
+  private addToPlaylist(file: File): void {
+    // Deduplicate by name.
+    if (this.playlist.some((t) => t.type === "file" && (t.source as File).name === file.name)) return;
+    this.playlist.push({ name: file.name, source: file, type: "file" });
+    this.renderPlaylist();
+    // If this is the first track, play it immediately.
+    if (this.playlist.length === 1) {
+      this.playTrack(0);
+    } else {
+      this.setStatus(`Added "${file.name}" to playlist (${this.playlist.length} tracks)`);
+    }
+  }
+
+  /** Add a URL to the playlist. */
+  private addUrlToPlaylist(url: string): void {
+    // Deduplicate by URL.
+    if (this.playlist.some((t) => t.type === "url" && t.source === url)) return;
+    // Derive name from URL path.
+    let name = url.split("/").pop() || url;
+    // Remove query params.
+    const q = name.indexOf("?");
+    if (q !== -1) name = name.slice(0, q);
+    if (!name) name = url;
+
+    this.playlist.push({ name, source: url, type: "url" });
+    this.renderPlaylist();
+    if (this.playlist.length === 1) {
+      this.playTrack(0);
+    } else {
+      this.setStatus(`Added "${name}" to playlist (${this.playlist.length} tracks)`);
+    }
+  }
+
+  /** Play a specific track by index. */
+  private async playTrack(index: number): Promise<void> {
+    if (index < 0 || index >= this.playlist.length) return;
+
+    this.currentTrackIdx = index;
+    const track = this.playlist[index];
+    this.renderPlaylist();
+
+    if (track.type === "file") {
+      await this.loadFromFile(track.source as File);
+    } else {
+      await this.loadFromURL(track.source as string);
+    }
+  }
+
+  /** Remove a track from the playlist by index. */
+  private removeTrack(index: number, e: MouseEvent): void {
+    e.stopPropagation();
+    if (index < 0 || index >= this.playlist.length) return;
+
+    const removed = this.playlist.splice(index, 1)[0];
+
+    if (index === this.currentTrackIdx) {
+      // Currently playing track removed.
+      if (this.playlist.length === 0) {
+        this.currentTrackIdx = -1;
+        this.setStatus("Playlist empty");
+      } else {
+        // Play the next track (or last if we removed the final one).
+        const nextIdx = index < this.playlist.length ? index : index - 1;
+      this.currentTrackIdx = nextIdx;
+      this.playTrack(nextIdx).catch((e) => {
+        this.setStatus(`Error loading track: ${e.message}`);
+      });
+    }
+  } else if (index < this.currentTrackIdx) {
+      this.currentTrackIdx--;
+    }
+
+    this.renderPlaylist();
+    this.setStatus(`Removed "${removed.name}"`);
+  }
+
+  /** Clear the entire playlist. */
+  private clearPlaylist(): void {
+    this.playlist = [];
+    this.currentTrackIdx = -1;
+    this.renderPlaylist();
+    this.setStatus("Playlist cleared");
+  }
+
+  /** Re-render the playlist UI. */
+  private renderPlaylist(): void {
+    this.playlistEl.innerHTML = "";
+
+    if (this.playlist.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "playlist-empty";
+      empty.textContent = "Drop .zmbz files or add URLs to build a playlist";
+      this.playlistEl.appendChild(empty);
+      return;
+    }
+
+    for (let i = 0; i < this.playlist.length; i++) {
+      const t = this.playlist[i];
+      const item = document.createElement("div");
+      item.className = "playlist-item";
+      if (i === this.currentTrackIdx) item.classList.add("active");
+
+      const icon = document.createElement("span");
+      icon.textContent = t.type === "url" ? "🔗" : "📁";
+      icon.style.cssText = "font-size:11px;flex-shrink:0;";
+
+      const name = document.createElement("span");
+      name.className = "track-name";
+      name.textContent = t.name;
+      name.title = t.name;
+
+      const remove = document.createElement("span");
+      remove.className = "track-remove";
+      remove.textContent = "✕";
+      remove.addEventListener("click", (e) => this.removeTrack(i, e));
+
+      item.appendChild(icon);
+      item.appendChild(name);
+      item.appendChild(remove);
+
+      // Click to play this track.
+      item.addEventListener("click", () => {
+        if (i !== this.currentTrackIdx) {
+          this.playing = false;
+          this.updatePlayButton();
+          this.playTrack(i).catch((e) => {
+            this.setStatus(`Error loading track: ${e.message}`);
+          });
+        }
+      });
+
+      this.playlistEl.appendChild(item);
+    }
+  }
+
+  /** Advance to the next track in the playlist. */
+  private async nextTrack(): Promise<void> {
+    if (this.playlist.length === 0) return;
+    const nextIdx = this.currentTrackIdx + 1;
+    if (nextIdx < this.playlist.length) {
+      await this.playTrack(nextIdx);
+    } else {
+      await this.playTrack(0);
+    }
+  }
+
+  /** Advance to the previous track. */
+  private prevTrack(): void {
+    if (this.playlist.length === 0) return;
+    const prevIdx = this.currentTrackIdx - 1;
+    if (prevIdx >= 0) {
+      this.playTrack(prevIdx);
+    } else {
+      this.playTrack(this.playlist.length - 1);
+    }
   }
 
   // ── playback ──────────────────────────────────────────────────────────
@@ -151,12 +422,9 @@ export class Player {
     this.btnPlay.textContent = this.playing ? "⏸ Pause" : "▶ Play";
   }
 
-  private playLoop(): void {
+  private async playLoop(): Promise<void> {
     if (!this.playing || !this.header) return;
 
-    // Exact rational frame interval: 1000ms * den / num.
-    // The wasm ZmbzHeader::read rejects zero denominator at boundary,
-    // so `framerate_den` must be > 0 here.
     const fNum = this.header.framerate_num;
     const fDen = this.header.framerate_den;
     const intervalMs = (1000 * fDen) / fNum;
@@ -164,37 +432,134 @@ export class Player {
     const elapsed = now - this.lastFrameTime;
 
     if (elapsed >= intervalMs) {
+      const max = this.decoder.frameCount;
       const next = this.currentFrame + 1;
-      if (next >= (this.header?.frame_count ?? 0)) {
-        // Loop to start
+      if (next >= max) {
+        // End of file reached.
+        if (this.playlist.length > 1) {
+          // Auto-advance to next track (loadFromFile/loadFromURL set playing=false).
+          await this.nextTrack();
+          this.playing = true;
+          this.updatePlayButton();
+          this.lastFrameTime = performance.now();
+          this.animId = requestAnimationFrame(() => this.playLoop());
+          return;
+        }
+        // No playlist: loop to start.
         this.currentFrame = 0;
       } else {
         this.currentFrame = next;
       }
       this.lastFrameTime = now - (elapsed % intervalMs);
-      this.showFrame(this.currentFrame);
+      this.pendingShowFrame = this.pendingShowFrame.then(() =>
+        this.showFrame(this.currentFrame).catch((e) => {
+          this.setStatus(`Decode error: ${e.message}`);
+        })
+      );
     }
 
     this.animId = requestAnimationFrame(() => this.playLoop());
   }
 
   private seekTo(frame: number): void {
-    frame = Math.max(0, Math.min((this.header?.frame_count ?? 1) - 1, frame));
+    const max = this.decoder.frameCount;
+    frame = Math.max(0, Math.min(max > 0 ? max - 1 : 0, frame));
     if (frame === this.currentFrame) return;
     this.currentFrame = frame;
-    this.showFrame(frame);
+    this.pendingShowFrame = this.pendingShowFrame.then(() =>
+      this.showFrame(frame).catch((e) => {
+        this.setStatus(`Decode error: ${e.message}`);
+      })
+    );
   }
 
-  private showFrame(index: number): void {
+  private async showFrame(index: number): Promise<void> {
     if (!this.header) return;
 
     try {
-      const pixels = this.decoder.decodeFrame(index);
+      const pixels = await this.decoder.decodeFrame(index);
       this.renderer.uploadFrame(pixels, this.header.width, this.header.height);
       this.scrubber.value = String(index);
-      this.frameInfo.textContent = `Frame ${index + 1} / ${this.header.frame_count}`;
+      this.frameInfo.textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
     } catch (e: any) {
       this.setStatus(`Decode error: ${e.message}`);
+    }
+  }
+
+  // ── PNG export ──────────────────────────────────────────────────────
+
+  /** Export all frames as a ZIP of PNG images. */
+  private async exportPngSequence(): Promise<void> {
+    if (!this.header || this.decoder.frameCount === 0) {
+      this.setStatus("No frames to export");
+      return;
+    }
+
+    const fc = this.decoder.frameCount;
+    const w = this.header.width;
+    const h = this.header.height;
+    const btn = this.btnExportPng;
+    btn.disabled = true;
+    btn.textContent = "Exporting...";
+
+    try {
+      // Create offscreen canvas for rendering frames.
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d")!;
+
+      const zip = new JSZip();
+      // Pad frame number to match frame count width.
+      const digits = String(fc).length;
+
+      for (let i = 0; i < fc; i++) {
+        // Decode frame to RGBA pixels.
+        const pixels = await this.decoder.decodeFrame(i);
+
+        // Create ImageData — copy from WASM buffer to avoid detachment risk.
+        const imgData = new ImageData(new Uint8ClampedArray(pixels), w, h);
+        ctx.putImageData(imgData, 0, 0);
+
+        // Convert canvas to PNG blob.
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, "image/png")
+        );
+        if (!blob) throw new Error("Failed to create PNG blob");
+
+        // Add to ZIP.
+        const frameName = `frame_${String(i).padStart(digits, "0")}.png`;
+        zip.file(frameName, blob);
+
+        // Update progress every 10 frames.
+        if (i % 10 === 0 || i === fc - 1) {
+          btn.textContent = `Exporting ${i + 1}/${fc}…`;
+          this.setStatus(`Exporting frame ${i + 1} / ${fc}`);
+          // Yield to keep the UI responsive.
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      // Generate ZIP and trigger download.
+      this.setStatus("Generating ZIP...");
+      btn.textContent = "Generating ZIP...";
+      const zipBlob = await zip.generateAsync({ type: "blob", compression: "DEFLATE" });
+
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "zmbv_frames.zip";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      this.setStatus(`Exported ${fc} frames as PNGs`);
+    } catch (e: any) {
+      this.setStatus(`Export error: ${e.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "📦 Export PNGs";
     }
   }
 

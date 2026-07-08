@@ -10,6 +10,10 @@
   <div id="app">
     <div id="viewport">
       <canvas id="canvas"></canvas>
+      <div id="drop-zone">
+        <div id="drop-icon">⬇</div>
+        <div>Drop .zmbz file here</div>
+      </div>
     </div>
     <div id="controls">
       <div id="control-bar">
@@ -24,15 +28,27 @@
         <span id="status-text">Drop a .zmbz file or load via URL</span>
       </div>
       <div id="load-section">
-        <input type="file" id="file-input" accept=".zmbz" />
+        <input type="file" id="file-input" accept=".zmbz" multiple />
         <label for="file-input" id="file-label">Choose .zmbz file</label>
         <input type="text" id="url-input" placeholder="https://example.com/demo.zmbz" />
         <button id="btn-load-url">Load URL</button>
-        <label class="toggle">
-          <input type="checkbox" id="chk-crt" />
-          CRT overlay
-        </label>
+        <button id="btn-export-png" title="Export all frames as ZIP of PNGs">📦 Export PNGs</button>
+        <label class="crt-label" for="sel-crt">CRT:</label>
+        <select id="sel-crt">
+          <option value="off">Off</option>
+          <option value="scanline">Scanlines</option>
+          <option value="shadow-mask">Shadow Mask</option>
+          <option value="aperture-grille">Aperture Grille</option>
+          <option value="phosphor-rgb">Phosphor RGB</option>
+        </select>
       </div>
+    </div>
+    <div id="playlist">
+      <div id="playlist-header">
+        <span>Playlist</span>
+        <button id="btn-clear-playlist" title="Clear playlist">✕</button>
+      </div>
+      <div id="playlist-items"></div>
     </div>
   </div>
   <script type="module" src="/src/main.ts"></script>
