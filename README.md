@@ -3,6 +3,7 @@
 A 1:1-pixel preservation playback engine for legacy demoscene captures.
 
 Full specification: [`SPEC.md`](./SPEC.md) &nbsp;·&nbsp;
+Format: [`docs/FORMAT.md`](docs/FORMAT.md) &nbsp;·&nbsp;
 Roadmap: [`TASKS.md`](./TASKS.md) &nbsp;·&nbsp;
 Crate layout: [Reference](#reference) below.
 
