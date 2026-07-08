@@ -115,19 +115,23 @@ cargo run -p zmbv-pack --release -- pack \
 
 If you have a **DOSBox-generated** AVI (raw ZMBV + PCM, the default the
 emulator writes), the [`scripts/zmbv-prepack.sh`](./scripts/zmbv-prepack.sh)
-helper re-packs it into a tighter ZMBV (zlib level 9) + FLAC AVI in a
-single `ffmpeg` call. No Rust build required — just `ffmpeg ≥ 4.x` with
-the `zmbv` encoder on `PATH`:
+helper re-packs it into a tighter ZMBV (zlib level 9) + FLAC Matroska
+file in a single `ffmpeg` call. No Rust build required — just
+`ffmpeg ≥ 4.x` with the `zmbv` encoder on `PATH`:
 
 ```bash
-scripts/zmbv-prepack.sh capture.avi              # → capture.prepacked.avi
-scripts/zmbv-prepack.sh capture.avi tight.avi    # → tight.avi
+scripts/zmbv-prepack.sh capture.avi              # → capture.mkv
+scripts/zmbv-prepack.sh capture.avi tight.mkv    # → tight.mkv
 ```
 
 Pick this when you'd rather skip the `.zmbz` round-trip and just want a
-leaner DOSBox AVI to keep around. For full `.zmbz` ingestion (with
-ZMBZ framing, the exact rational framerate, and the lockstep audio math)
-use [`pack --from-video`](#ingest--capture--zmbz) above.
+leaner DOSBox Matroska file to keep around. For batch processing, use
+[`scripts/zmbv-pipeline.sh`](./scripts/zmbv-pipeline.sh) which runs
+prepack + `zmbv-inspect` on every `.avi` in `avi-raw/`, writing
+results to `avi-repack/` and `reports/` respectively. For full `.zmbz`
+ingestion (with ZMBZ framing, the exact rational framerate, and the
+lockstep audio math) use [`pack --from-video`](#ingest--capture--zmbz)
+above.
 
 ### Verify — the `.zmbz` is well-formed and plays back cleanly
 
@@ -177,8 +181,9 @@ ratio tells you whether you're I/O bound or CPU bound.
 cargo test -p zmbv-pack -- --ignored --nocapture
 ```
 
-If you don't have `dope_003.avi` / `squeezed_007.avi` / `xtal_004.avi`
-on disk yet, the reference tests will cleanly `[skip]` themselves and
+If you don't have the `avi-repack/` reference captures on disk yet,
+run `scripts/zmbv-pipeline.sh` to produce them, or the
+reference tests will cleanly `[skip]` themselves and
 the synthetic `lavfi` test still runs end-to-end.
 
 ---

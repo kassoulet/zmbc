@@ -105,20 +105,20 @@ loop and the CI loop agree on what “clean” means.
 
 ## 5. Implementation Roadmap
 
-### Phase 1: Native Prototyping & Bootstrap (Current Target)
+### Phase 1: Native Prototyping & Bootstrap ✅
 
 1. Stand up the **ffmpeg-based ingestion** pipeline in `zmbv-pack` (NEW — see `TASKS.md` §1.3.1): detect `ffmpeg`/`ffprobe` at runtime, accept arbitrary origin containers, re-encode through the ZMBV codec, slice FLAC audio per frame, and feed both streams into the existing `.zmbz` lockstep writer. This makes `zmbv-pack` self-contained for Phase 1 and removes the manual flat-binary step.
 2. Write the initial `zmbv-pack` parser to generate `.zmbz` files using `Compression Type 0x00` (Zlib pass-through) and frame-locked FLAC audio streams.
 3. Build the desktop player in `egui`, handling native flat-binary block reading, video block decoding, and direct texture array allocation.
 4. Verify perfect reproduction against reference files for non-standard screens (e.g., 320x200, 320x240, 384x272) ensuring zero screen tearing, interleaving anomalies, or timing drift.
 
-### Phase 2: High-Density Packaging
+### Phase 2: High-Density Packaging ✅
 
 1. Integrate the `zstd` engine into `zmbv-pack` to write optimized `0x01` payloads.
 2. Update the `egui` decoder logic to process code forks based on the header's compression flag.
 3. Profile and optimize the memory lifecycle.
 
-### Phase 3: Web Infrastructure Deployment
+### Phase 3: Web Infrastructure Deployment ✅
 
 1. Port the validated decoder engine to a pure Rust-Wasm target.
 2. Construct the Vite TypeScript shell architecture to manage asset indexing, stream fetching via range requests, and WebGL nearest-neighbor canvas drawing.
