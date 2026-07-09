@@ -1,0 +1,14 @@
+[package]
+name = "zmbc-encoder"
+version = "0.1.0"
+edition = "2021"
+description = "CLI transcoder for creating .zmbc files from source captures"
+
+[dependencies]
+zmbv-core = { path = "../zmbv-core" }
+byteorder = "1"
+crc32c = "0.6"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+zstd = "0.13"
+flacenc = "0.5.1"
