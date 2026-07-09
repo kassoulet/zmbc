@@ -36,3 +36,15 @@ pub use header::{
 };
 pub use reader::ZmbzReader;
 pub use seekable::SeekableZmbzReader;
+
+// ── Renamed exports (ZMBZ → ZMBC) ─────────────────────────────────────────
+
+pub use decode::ZmbvDecoder as ZmbzDecoder;
+pub use encode::ZmbvEncoder as ZmbzEncoder;
+pub use header::ZmbzHeader as ZmbcHeader;
+pub use reader::ZmbzReader as ZmbcReader;
+pub use seekable::SeekableZmbzReader as SeekableZmbcReader;
+
+/// Trailer magic for zstd-compressed indexes (same value as FOOTER_MAGIC
+/// in the current format; reserved for future format evolution).
+pub const FOOTER_MAGIC_ZSTD: [u8; 4] = FOOTER_MAGIC;

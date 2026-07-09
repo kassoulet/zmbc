@@ -539,7 +539,7 @@ fn compute_stream_crc_via_walk(path: &str) -> Result<u32, String> {
 
     let mut frame_index: u64 = 0;
     loop {
-        match FrameBlock::read(&mut reader, frame_index, u64::MAX, u64::MAX) {
+        match FrameBlock::read(&mut reader, frame_index, u64::MAX as usize) {
             Ok(Some(block)) => {
                 let mut block_bytes = Vec::new();
                 block
@@ -1326,7 +1326,12 @@ fn detect_raw_frame_layout(
         .args(["-hide_banner", "-loglevel", "error", "-nostats"])
         .args(["-i", video_path])
         .args(["-an", "-frames:v", "1"])
-        .args(["-f", "rawvideo", "-pix_fmt", &pixel_format_to_ffmpeg_pix_arg(target_pf)])
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            pixel_format_to_ffmpeg_pix_arg(target_pf),
+        ])
         .arg(&probe_path)
         .stdin(Stdio::null())
         .output()

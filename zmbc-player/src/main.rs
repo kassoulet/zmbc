@@ -11,8 +11,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 use eframe::egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use zmbv_core::{
-    AudioCodec, CompressionType, Framerate, PixelFormat, SeekableZmbzReader, ZmbvDecoder,
-    ZmbzHeader, ZmbzReader,
+    AudioCodec, CompressionType, Framerate, PixelFormat, SeekableZmbcReader, ZmbcHeader,
+    ZmbcReader, ZmbzDecoder,
 };
 
 // ---------------------------------------------------------------------------
@@ -23,8 +23,8 @@ fn main() -> Result<(), eframe::Error> {
     let args: Vec<String> = std::env::args().collect();
 
     if args.len() < 2 {
-        eprintln!("Usage: zmbv-desktop <file.zmbz>");
-        eprintln!("  bpp is read from the .zmbz self-describing header (no CLI override).");
+        eprintln!("Usage: zmbc-player <file.zmbc>");
+        eprintln!("  bpp is read from the .zmbc self-describing header (no CLI override).");
         std::process::exit(1);
     }
 
@@ -34,10 +34,10 @@ fn main() -> Result<(), eframe::Error> {
     // building the egui context. The reader verifies the per-frame
     // CRC-32C as it walks.
     let probe_header = match File::open(Path::new(&path)) {
-        Ok(file) => match ZmbzReader::new(file) {
+        Ok(file) => match ZmbcReader::new(file) {
             Ok(reader) => reader.header().clone(),
             Err(e) => {
-                eprintln!("invalid .zmbz file: {e}");
+                eprintln!("invalid .zmbc file: {e}");
                 std::process::exit(1);
             }
         },
@@ -54,7 +54,7 @@ fn main() -> Result<(), eframe::Error> {
     };
 
     eframe::run_native(
-        "zmbv-desktop — PixelPerfect Player",
+        "zmbc-player — PixelPerfect Player",
         options,
         Box::new(
             move |cc| match PlayerApp::new(path, bpp, probe_header, cc) {
@@ -324,7 +324,7 @@ struct PlayerApp {
     frame_count: u64,
     current_idx: u64,
     current_rgba: Vec<u8>,
-    decoder: ZmbvDecoder,
+    decoder: ZmbzDecoder,
     texture: Option<TextureHandle>,
 
     // ── playback ──
@@ -345,6 +345,12 @@ struct PlayerApp {
     decode_times: VecDeque<f64>, // millisecond per decode, most recent last
     last_decode_ms: f64,
 
+    // ── playback options ──
+    /// Playback speed multiplier (0.5, 1.0, 2.0, 4.0).
+    speed_multiplier: f64,
+    /// Whether the player loops back to frame 0 at end-of-stream.
+    loop_enabled: bool,
+
     // ── error state ──
     /// Set when a decode error occurs during playback; cleared on
     /// successful decode or seek. Displayed in the status bar.
@@ -355,7 +361,7 @@ impl PlayerApp {
     fn new(
         path: String,
         bpp: u8,
-        header: ZmbzHeader,
+        header: ZmbcHeader,
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, String> {
         // Walk the file to preload frames using the seekable reader so
@@ -365,7 +371,7 @@ impl PlayerApp {
         let file =
             File::open(Path::new(&path)).map_err(|e| format!("cannot open '{path}': {e}"))?;
         let mut reader =
-            SeekableZmbzReader::new(file).map_err(|e| format!("invalid .zmbz file: {e}"))?;
+            SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc file: {e}"))?;
 
         let mut frames = Vec::new();
         while let Some(block) = reader
@@ -409,7 +415,7 @@ impl PlayerApp {
 
         let compression = header.compression;
         let mut decoder =
-            ZmbvDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+            ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
 
         let t0 = Instant::now();
         let first_rgba = decoder
@@ -455,25 +461,28 @@ impl PlayerApp {
             decode_times,
             last_decode_ms: first_ms,
             error_message: None,
+            speed_multiplier: 1.0,
+            loop_enabled: true,
         })
     }
 
     fn frame_interval(&self) -> Duration {
         // Exact rational frame interval via integer nanoseconds
-        // with rounding to nearest. num/den are validated as
-        // nonzero by ZmbzHeader::read; this assert is a
-        // belt-and-suspenders guard against programmatic
-        // construction bypassing validation.
-        assert!(
-            self.framerate.num > 0 && self.framerate.den > 0,
-            "framerate must be nonzero"
-        );
+        // with rounding to nearest, scaled by playback speed.
+        // num/den are already validated as nonzero by ZmbcHeader::read;
+        // only programmatic construction bypassing validation could
+        // produce zero here, so clamp.
+        if self.framerate.num == 0 || self.framerate.den == 0 {
+            return Duration::from_secs_f64(1.0 / 30.0 / self.speed_multiplier);
+        }
         let num = self.framerate.num as u64;
         let den = self.framerate.den as u64;
         // Round to nearest ns: (1e9 * den + num / 2) / num.
         // 30000/1001 → 33,366,667 ns (was 33,366,666 truncated).
-        let nanos = (1_000_000_000u64 * den + num / 2) / num;
-        Duration::from_nanos(nanos)
+        let base_nanos = (1_000_000_000u64 * den + num / 2) / num;
+        let scaled_nanos =
+            (base_nanos as f64 / self.speed_multiplier.clamp(0.125, 8.0)).round() as u64;
+        Duration::from_nanos(scaled_nanos.max(1))
     }
 
     fn advance(&mut self, ctx: &egui::Context) -> bool {
@@ -537,7 +546,7 @@ impl PlayerApp {
 
         let compression = self.compression;
         self.decoder =
-            ZmbvDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
+            ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
         let mut final_ms = 0.0;
         for i in start..=target as usize {
             let t0 = Instant::now();
@@ -593,7 +602,7 @@ impl PlayerApp {
             .unwrap_or(0);
 
         self.decoder =
-            ZmbvDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
+            ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
         let mut final_ms = 0.0;
         for i in start..=target as usize {
             let t0 = Instant::now();
@@ -686,6 +695,7 @@ impl PlayerApp {
                             * match self.bpp {
                                 8 => 1,
                                 15 | 16 => 2,
+                                24 => 3,
                                 _ => 4,
                             };
                         format!("{:.1}", raw as f64 / frame.video_payload.len() as f64)
@@ -821,6 +831,7 @@ impl PlayerApp {
                     * match self.bpp {
                         8 => 1,
                         15 | 16 => 2,
+                        24 => 3,
                         _ => 4,
                     };
                 let total_raw = raw_per_frame * self.frame_count as usize;
@@ -889,6 +900,10 @@ impl eframe::App for PlayerApp {
             if i.key_pressed(egui::Key::F1) {
                 self.show_debug = !self.show_debug;
             }
+            if i.key_pressed(egui::Key::F11) || i.key_pressed(egui::Key::F) {
+                let fs = ctx.input(|inp| inp.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+            }
             if i.key_pressed(egui::Key::Space) {
                 self.playing = !self.playing;
                 self.last_frame_time = Instant::now();
@@ -909,6 +924,33 @@ impl eframe::App for PlayerApp {
                 self.playing = false;
                 self.retreat(ctx);
             }
+            if i.key_pressed(egui::Key::Home) {
+                self.playing = false;
+                self.seek_to(0, ctx);
+            }
+            if i.key_pressed(egui::Key::End) {
+                self.playing = false;
+                self.seek_to(self.frame_count.saturating_sub(1), ctx);
+            }
+            if i.key_pressed(egui::Key::L) {
+                self.loop_enabled = !self.loop_enabled;
+            }
+            if i.key_pressed(egui::Key::Num1) {
+                self.speed_multiplier = 0.5;
+                self.last_frame_time = Instant::now();
+            }
+            if i.key_pressed(egui::Key::Num2) {
+                self.speed_multiplier = 1.0;
+                self.last_frame_time = Instant::now();
+            }
+            if i.key_pressed(egui::Key::Num3) {
+                self.speed_multiplier = 2.0;
+                self.last_frame_time = Instant::now();
+            }
+            if i.key_pressed(egui::Key::Num4) {
+                self.speed_multiplier = 4.0;
+                self.last_frame_time = Instant::now();
+            }
         });
 
         // ── auto-playback ──
@@ -923,35 +965,39 @@ impl eframe::App for PlayerApp {
             // one frame interval.
             while self.playing && self.last_frame_time.elapsed() >= interval {
                 if !self.advance(ctx) {
-                    self.current_idx = 0;
-                    let compression = self.compression;
-                    self.decoder = ZmbvDecoder::new_with_pixel_format(
-                        self.width,
-                        self.height,
-                        self.pixel_format,
-                    );
-                    let t0 = Instant::now();
-                    let frame = match self
-                        .decoder
-                        .decode(&self.frames[0].video_payload, compression)
-                    {
-                        Ok(f) => f,
-                        Err(e) => {
-                            self.error_message = Some(format!("decode error on loop: {e}"));
-                            self.playing = false;
-                            return;
+                    if self.loop_enabled {
+                        self.current_idx = 0;
+                        let compression = self.compression;
+                        self.decoder = ZmbzDecoder::new_with_pixel_format(
+                            self.width,
+                            self.height,
+                            self.pixel_format,
+                        );
+                        let t0 = Instant::now();
+                        let frame = match self
+                            .decoder
+                            .decode(&self.frames[0].video_payload, compression)
+                        {
+                            Ok(f) => f,
+                            Err(e) => {
+                                self.error_message = Some(format!("decode error on loop: {e}"));
+                                self.playing = false;
+                                return;
+                            }
+                        };
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        self.current_rgba = frame.pixels;
+                        self.last_frame_time = Instant::now();
+                        self.last_decode_ms = ms;
+                        self.record_decode_time(ms);
+                        if let Some(ref audio) = self.audio {
+                            audio.clear();
+                            audio.push_frame(0);
                         }
-                    };
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    self.current_rgba = frame.pixels;
-                    self.last_frame_time = Instant::now();
-                    self.last_decode_ms = ms;
-                    self.record_decode_time(ms);
-                    if let Some(ref audio) = self.audio {
-                        audio.clear();
-                        audio.push_frame(0);
+                        self.upload(ctx);
+                    } else {
+                        self.playing = false;
                     }
-                    self.upload(ctx);
                     break;
                 }
             }
@@ -1052,8 +1098,18 @@ impl eframe::App for PlayerApp {
                     .as_deref()
                     .map(|e| format!("  ⚠ {e}"))
                     .unwrap_or_default();
+                let loop_str = if self.loop_enabled {
+                    " 🔁"
+                } else {
+                    ""
+                };
+                let speed_str = if (self.speed_multiplier - 1.0).abs() > 0.01 {
+                    format!(" {:.1}x", self.speed_multiplier)
+                } else {
+                    String::new()
+                };
                 ui.label(format!(
-                    "Frame {}/{}  |  {}×{}  |  bpp={}  |  {} ({:.4} Hz){}  |  decode {:.1} ms{}{}",
+                    "Frame {}/{}  |  {}×{}  |  bpp={}  |  {} ({:.4} Hz){}  |  decode {:.1} ms{}{}{}{}",
                     self.current_idx.saturating_add(1),
                     self.frame_count,
                     self.width,
@@ -1063,6 +1119,8 @@ impl eframe::App for PlayerApp {
                     self.framerate.hz(),
                     audio_str,
                     self.last_decode_ms,
+                    loop_str,
+                    speed_str,
                     debug_str,
                     error_str,
                 ));

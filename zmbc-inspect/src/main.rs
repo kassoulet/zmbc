@@ -1,29 +1,26 @@
-mod avi;
 mod render;
 mod report;
 mod stats;
-mod zmbv;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
 use clap::Parser;
+use zmbv_core::*;
 
-use avi::AviReader;
 use report::Snapshot;
-use stats::{evenly_spaced_frames, largest_delta_frames, summarize, FrameRecord, MotionStats};
+use stats::{evenly_spaced_frames, largest_delta_frames, summarize, FrameRecord};
 
 const SNAPSHOT_SCALE: u32 = 4;
 
 #[derive(Parser)]
 #[command(
-    name = "zmbv-inspect",
-    about = "Inspect a ZMBV-encoded AVI capture and emit an HTML analysis report"
+    name = "zmbc-inspect",
+    about = "Inspect a .zmbc container file and emit an HTML analysis report"
 )]
 struct Cli {
-    /// Input .avi file with a ZMBV video stream.
+    /// Input .zmbc file.
     input: String,
 
     /// Output HTML report path. Defaults to `<input-stem>.report.html`.
@@ -53,33 +50,27 @@ fn run(cli: &Cli) -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| default_output_path(&cli.input));
 
+    // Pass 1: cheap scan — read header and collect frame sizes/keyframe flags.
     let file = File::open(&cli.input).map_err(|e| format!("open {}: {e}", cli.input))?;
-    let (mut reader, info) = AviReader::open(BufReader::new(file))?;
+    let mut reader = ZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
+    let header = reader.header().clone();
 
-    if !is_zmbv(&info.codec_fourcc) {
-        return Err(format!(
-            "not a ZMBV stream: video codec fourcc is {:?}",
-            String::from_utf8_lossy(&info.codec_fourcc)
-        ));
-    }
-
-    // Pass 1: cheap scan — collect every chunk's size + keyframe flag.
-    let mut records = Vec::new();
+    let mut records: Vec<FrameRecord> = Vec::new();
     let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut idx = 0usize;
-    while let Some(chunk) = reader.next_video_chunk()? {
-        let is_keyframe = zmbv::Decoder::peek_is_keyframe(&chunk).map_err(|e| e.to_string())?;
+    while let Some(block) = reader
+        .next_frame()
+        .map_err(|e| format!("read frame {}: {e}", records.len()))?
+    {
         records.push(FrameRecord {
-            index: idx,
-            compressed_size: chunk.len() as u32,
-            is_keyframe,
+            index: records.len(),
+            compressed_size: block.video_payload.len() as u32,
+            is_keyframe: block.is_keyframe(),
         });
-        chunks.push(chunk);
-        idx += 1;
+        chunks.push(block.video_payload);
     }
 
     if records.is_empty() {
-        return Err("no video frames found in AVI".to_string());
+        return Err("no video frames found".to_string());
     }
 
     let snapshot_indices = match cli.select.as_str() {
@@ -88,39 +79,24 @@ fn run(cli: &Cli) -> Result<(), String> {
     };
     let snapshot_set: HashSet<usize> = snapshot_indices.iter().copied().collect();
 
-    // Pass 2: full sequential decode — required for correct motion-reference
-    // state, even for frames we don't need pixels from.
-    let mut decoder = zmbv::Decoder::new(info.width, info.height);
-    let mut motion = MotionStats::default();
+    // Pass 2: decode stored chunks for snapshots.
+    let mut decoder =
+        ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
     let mut snapshots_by_index: HashMap<usize, Snapshot> = HashMap::new();
 
     for (i, chunk) in chunks.iter().enumerate() {
-        let frame = decoder
-            .decode(chunk)
+        let decoded = decoder
+            .decode(chunk, header.compression)
             .map_err(|e| format!("decode frame {i}: {e}"))?;
-        if !frame.is_keyframe {
-            motion.accumulate(&frame.blocks);
-        }
+
         if snapshot_set.contains(&i) {
             let png = render::render_snapshot(
-                &frame.rgba,
-                info.width,
-                info.height,
-                &frame.blocks,
+                &decoded.pixels,
+                header.width,
+                header.height,
                 SNAPSHOT_SCALE,
             )
             .map_err(|e| format!("render snapshot {i}: {e}"))?;
-
-            let (mut static_blocks, mut moved_blocks, mut diff_blocks) = (0u64, 0u64, 0u64);
-            for b in &frame.blocks {
-                if b.has_diff {
-                    diff_blocks += 1;
-                } else if b.dx != 0 || b.dy != 0 {
-                    moved_blocks += 1;
-                } else {
-                    static_blocks += 1;
-                }
-            }
 
             snapshots_by_index.insert(
                 i,
@@ -128,9 +104,6 @@ fn run(cli: &Cli) -> Result<(), String> {
                     index: i,
                     compressed_size: records[i].compressed_size,
                     png_base64: png,
-                    static_blocks,
-                    moved_blocks,
-                    diff_blocks,
                 },
             );
         }
@@ -144,31 +117,25 @@ fn run(cli: &Cli) -> Result<(), String> {
 
     let summary = summarize(
         &records,
-        info.width,
-        info.height,
-        decoder.bpp(),
-        decoder.block_size(),
-        info.fps,
-        motion,
+        header.width,
+        header.height,
+        header.pixel_format.bpp(),
+        block_dims_for_bpp(header.pixel_format.bpp()),
+        header.framerate.hz(),
     );
-    let html = report::render_html(&cli.input, &summary, &records, &snapshots);
+    let html = report::render_html(&cli.input, &summary, &records, &snapshots, &header);
 
     std::fs::write(&output, html).map_err(|e| format!("write {output}: {e}"))?;
     eprintln!(
         "Wrote {output} ({} frames, {}x{} @ {}bpp, {:.2} fps, {} snapshot(s))",
         records.len(),
-        info.width,
-        info.height,
-        decoder.bpp(),
-        info.fps,
+        header.width,
+        header.height,
+        header.pixel_format.bpp(),
+        header.framerate.hz(),
         snapshots.len()
     );
     Ok(())
-}
-
-fn is_zmbv(fourcc: &[u8; 4]) -> bool {
-    let upper: Vec<u8> = fourcc.iter().map(|b| b.to_ascii_uppercase()).collect();
-    upper.as_slice() == b"ZMBV"
 }
 
 fn default_output_path(input: &str) -> String {

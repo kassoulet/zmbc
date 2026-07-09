@@ -1,11 +1,11 @@
 [package]
-name = "zmbv-desktop"
+name = "zmbc-player"
 version = "0.1.0"
 edition = "2021"
-description = "Native desktop player for .zmbz files with egui/eframe viewport"
+description = "Desktop .zmbc player with F1 debug dashboard"
 
 [dependencies]
 zmbv-core = { path = "../zmbv-core" }
 claxon = "0.4"
-eframe = "0.31"
 cpal = "0.15"
+eframe = "0.31"

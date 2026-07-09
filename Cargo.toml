@@ -1,9 +1,9 @@
 [workspace]
 members = [
     "zmbv-core",
-    "zmbv-pack",
-    "zmbv-desktop",
-    "zmbv-web",
-    "zmbv-inspect",
+    "zmbc-encoder",
+    "zmbc-player",
+    "zmbc-server",
+    "zmbc-inspect",
 ]
 resolver = "2"

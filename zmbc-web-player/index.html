@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>zmbv.tv — PixelPerfect Player</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <div id="app">
+    <div id="viewport">
+      <canvas id="canvas"></canvas>
+      <div id="drop-zone">
+        <div id="drop-icon">⬇</div>
+        <div>Drop .zmbc file here</div>
+      </div>
+    </div>
+    <div id="controls">
+      <div id="control-bar">
+        <button id="btn-play">▶ Play</button>
+        <button id="btn-prev">◀</button>
+        <button id="btn-next">▶</button>
+        <input type="range" id="scrubber" min="0" max="100" value="0" />
+        <span id="frame-info">Frame 0 / 0</span>
+        <span id="res-info"></span>
+      </div>
+      <div id="status">
+        <span id="status-text">Drop a .zmbc file or load via URL</span>
+      </div>
+      <div id="load-section">
+        <input type="file" id="file-input" accept=".zmbc" multiple />
+        <label for="file-input" id="file-label">Choose .zmbc file</label>
+        <input type="text" id="url-input" placeholder="https://example.com/demo.zmbc" />
+        <button id="btn-load-url">Load URL</button>
+        <button id="btn-export-png" title="Export all frames as ZIP of PNGs">📦 Export PNGs</button>
+        <label class="crt-label" for="sel-crt">CRT:</label>
+        <select id="sel-crt">
+          <option value="off">Off</option>
+          <option value="scanline">Scanlines</option>
+          <option value="shadow-mask">Shadow Mask</option>
+          <option value="aperture-grille">Aperture Grille</option>
+          <option value="phosphor-rgb">Phosphor RGB</option>
+        </select>
+      </div>
+    </div>
+    <div id="playlist">
+      <div id="playlist-header">
+        <span>Playlist</span>
+        <button id="btn-clear-playlist" title="Clear playlist">✕</button>
+      </div>
+      <div id="playlist-items"></div>
+    </div>
+  </div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

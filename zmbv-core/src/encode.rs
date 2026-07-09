@@ -156,6 +156,15 @@ pub fn sort_palette_by_luma(palette: &[u8; 768], indices: &[u8]) -> Option<([u8;
     Some((new_palette, remapped))
 }
 
+pub fn sort_palette_by_luma_with_map(palette: &[u8; 768]) -> ([u8; 768], [u8; 256]) {
+    let indices: Vec<u8> = (0u8..=255).collect();
+    let (sorted, map) = sort_palette_by_luma(palette, &indices)
+        .expect("sort_palette_by_luma_with_map: indices 0..255 always non-empty");
+    let mut map_arr = [0u8; 256];
+    map_arr.copy_from_slice(&map);
+    (sorted, map_arr)
+}
+
 // ── ZmbvEncoder ───────────────────────────────────────────────────────────
 
 /// Stateful ZMBV encoder tracking previous frame + 8 bpp palette.
@@ -174,6 +183,8 @@ pub struct ZmbvEncoder {
     have_keyframe: bool,
     /// Optional pre-trained Zstd dictionary bytes for Mode 1 compression.
     zstd_dict: Option<Vec<u8>>,
+    /// Zstd compression level (0 = default).
+    zstd_level: i32,
 }
 
 impl ZmbvEncoder {
@@ -200,6 +211,7 @@ impl ZmbvEncoder {
             palette: [0u8; 768],
             have_keyframe: false,
             zstd_dict: None,
+            zstd_level: 0,
         }
     }
 
@@ -225,6 +237,15 @@ impl ZmbvEncoder {
     pub fn set_zstd_dictionary(&mut self, dict: Vec<u8>) {
         self.zstd_dict = Some(dict);
     }
+
+    pub fn set_zstd_level(&mut self, level: i32) {
+        self.zstd_level = level;
+    }
+
+    /// Begin a new Group of Pictures (GOP). In the current one-shot
+    /// compression approach this is a no-op; future streaming zstd
+    /// compressors will reset their state here.
+    pub fn begin_gop(&mut self) {}
 
     /// Validate that `pixels` matches the encoder's declared dimensions
     /// and bpp.
