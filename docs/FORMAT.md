@@ -427,3 +427,90 @@ compression), distinct from the container Frame Block's Frame Flags:
 | 0 | Keyframe (`1`) vs delta (`0`) |
 | 1 | Palette present (pal8 keyframes only) |
 | 2 | Sub filter applied to the pixel body (pre-filtered keyframes — RGB888 / XRGB8888 / pal8; `0` otherwise) |
+
+---
+
+## Spec Notes (contract-level)
+
+A small set of contract-level notes that complement the byte-layout and
+wire-format sections above. Each note is anchored against the actual code;
+each is small enough to re-read on first encounter then look up again later.
+
+**E2 — Reserved flag bits are not forward-compatible.** Reserved bits in
+any flag byte (Header.Flags at offset `0x1E`; Inner Frame Flags at
+offset 0 of every decompressed video payload, bits 3–7) carry no
+semantic meaning under Format Version 1 (`zmbv-core/src/header.rs::VERSION = 1`).
+Adding a new flag bit's meaning in a future format is a breaking change
+because readers strictly require `Header.Version == 1` and do not
+validate reserved bits to `0`; otherwise existing readers will silently
+misinterpret the new feature. **Decoders:** treat any nonzero reserved bit
+as "unknown extension under a later format version" — do not assume bit
+positions are forward-compatible. **Writers:** MUST emit `0` for
+currently reserved bits so a re-encoded file uses exactly the documented
+shape. **Current implementation gap:** the project's readers do NOT
+validate every reserved bit to `0`. The `PixelFormat` (offset `0x0A`),
+`CompressionType` (offset `0x0B`), and `AudioCodec` (offset `0x0C`) enum
+bytes ARE hard-rejected via the `UnknownPixelFormat`,
+`UnknownCompressionType`, and `UnknownAudioCodec` errors in
+`zmbv-core/src/header.rs::ZmbzHeader::read`; but reserved bits in
+`HeaderFlags` (offset `0x1E`) and Inner Frame Flags (bits 3–7) are
+silently allowed. The spec contract stated here is the intent;
+tightening the validation is a follow-up hardening task.
+
+**E3 — FLAC per-slice framing overhead.** Each Frame Block's audio
+payload is a complete, standalone FLAC stream (see the Audio-Slice
+Semantics (FLAC) section above) carrying the `fLaC` magic (4 bytes) +
+the mandatory STREAMINFO metadata block (4-byte block header + 34 bytes
+of payload = 38 bytes) + its own per-stream frame headers. The fixed
+cost is **42 bytes per audio slice minimum**, producing ~2.0–2.5 KiB/s
+of constant-rate overhead at 50–60 fps. This overhead is accepted by
+design because standalone FLAC slices are independently decodable —
+the trade-off keeps seek-to-frame-N simple at the cost of ~2 KiB/s of
+constant bitrate. **Methodology to reproduce the number:** sum every
+audio payload size in a captured `.zmbz` file's Frame Blocks and subtract
+an estimate of the actual compressed audio bytes; the residual is
+per-frame overhead. Measured variance comes from any optional Vorbis
+comment block in the FLAC stream, the per-frame CRC-16 (2 bytes/frame),
+and the FLAC fixed-header STREAMINFO's total_samples/total_frames fields.
+
+**E4 — Audio-only / per-stream-disable is a non-goal.** The format
+always couples audio and video at the Frame Block level (see the Frame
+Block section above). There is no per-stream-disable flag, no audio-less
+frame block, no separate "audio_track = none" header field. Audio-codec-
+absent is signalled solely at the header byte `0x0C`: `AudioCodec = None`
+(`0x00`) means no audio. Per `zmbv-core/src/header.rs::ZmbzHeader::read`,
+audio_channels / audio_sample_rate / audio_bits_per_sample MUST be `0`
+when `AudioCodec` is None, or the header is rejected via
+`InvalidAudioParams`. Once the header is parsed, every Frame Block MUST
+carry its audio slice — readers do not have a per-frame audio-disable
+path. The exact rational framerate carried at `Header.Framerate.num/den`
+(offset `0x12`–`0x1A`, u32 + u32 LE) is what makes the lockstep model
+viable: with one audio slice per video frame at a known framerate, A/V
+sync is drift-proof by construction (see § 1.1 in
+[`SPEC.md`](../SPEC.md)).
+
+**E5 — `frame_count` u32 overflow + `0` streaming sentinel.** The
+`Header.FrameCount` field (offset `0x1A`–`0x1E`, u32 LE) maxes out at
+4,294,967,295 frames (~4.29G). At 50 fps that's ~85M seconds (~2.4
+years) of continuous capture — far beyond any practical archive, but the
+u32 boundary is real: a writer bug that exceeds u32 produces
+undefined-looking parsing downstream. Two interpretations of the field,
+both verified in `zmbv-core/src/footer.rs::parse_from_end`:
+
+* **`0`** — still-streaming. The writer does not yet know the final
+  count; the parser reads every entry actually on disk via its
+  `if declared_count == 0 { max_entries as u32 }` branch
+  (`zmbv-core/src/footer.rs:117`). Readers prefer the
+  footer-index-derived count over the header field when they disagree.
+* **`> 0`** — an explicit finite frame count. The parser uses
+  `(declared_count as usize).min(max_entries)` to clamp to what's on
+  disk and surfaces `FooterIndexWrongCount` if `declared ≠ entries-read`
+  (`zmbv-core/src/footer.rs:143`).
+
+**Authority rule:** the footer-index count is authoritative; the header
+field is informational (covers the case where the writer back-patched
+the header after dropping frames). **Writer guidance:** if your actual
+frame count is at or near `u32::MAX`, use the streaming sentinel `0`
+instead of overflowing — the parser's non-zero branch makes no attempt
+to recover from a near-max declared count, while the `0` branch
+degrades gracefully regardless of file size.
