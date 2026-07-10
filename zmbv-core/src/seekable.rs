@@ -25,8 +25,13 @@ pub struct SeekableZmbzReader<R: Read + Seek> {
     header: ZmbzHeader,
     source: BufReader<R>,
     /// `Some(idx)` iff the footer was parsed successfully —
-    /// `None` for files without `FLAG_FOOTER_INDEX_PRESENT`.
+    /// `None` for files without `FLAG_FOOTER_INDEX_PRESENT` or
+    /// when the footer is corrupt/unreadable.
     index: Option<ZmbzIndex>,
+    /// Byte offset where frame blocks end. When a footer index
+    /// was parsed this is `index.index_start()`; otherwise it is
+    /// computed from `header.frame_count` (fallback).
+    stream_end: u64,
     /// Total file size, captured at construction time so the parser
     /// can validate offset bounds without re-seeking today.
     file_size: u64,
@@ -54,88 +59,89 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
         let mut buf = BufReader::new(source);
 
         let header = ZmbzHeader::read(&mut buf)?;
-        let index = if header.flags.has_footer_index() {
-            // header.byte() was at 0..32, we just consumed all of those.
-            // Footer lives at `file_size - 16` per SPEC; that's the same
-            // physical offset regardless of the current cursor position.
-            //
-            // Pass `&mut buf` (not `buf.get_mut()`) so the BufReader's
-            // own Seek impl handles the seek — that correctly
-            // invalidates its internal buffer. Using `get_mut()`
-            // bypasses the BufReader, leaves its internal position
-            // out of sync with the underlying cursor, and the next
-            // `buf.seek(Start(HEADER_SIZE))` would serve stale
-            // buffered bytes (the first few frames) before hitting
-            // UnexpectedEof on the rest of the stream.
-            Some(ZmbzIndex::parse_from_end(
-                &mut buf,
-                header.frame_count,
-                file_size,
-            )?)
-        } else {
-            None
-        };
 
-        // After parsing the footer, the BufReader's cursor is left
-        // somewhere in the middle of the file (at the start of the
-        // index array, not the frame blocks). Re-seek to
-        // `HEADER_SIZE` so a subsequent `next_frame()` call starts
-        // reading at the first frame block — this is what makes
-        // `SeekableZmbzReader` a drop-in upgrade for the streaming
-        // `ZmbzReader` (see `streamer_with_footer_still_works_as_a_plain_zmbz_reader`).
-        buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
+        // ── Footer index parsing (best-effort) ──
+        //
+        // If the header advertises a footer index, try to parse it.
+        // When the footer is corrupt or unreadable, set `index = None`
+        // and fall back to a computed `stream_end` based on
+        // `header.frame_count` — the player can still stream frames
+        // sequentially, just without random-access seeking.
+        let (index, stream_end) = if header.flags.has_footer_index() {
+            match ZmbzIndex::parse_from_end(&mut buf, header.frame_count, file_size) {
+                Ok(idx) => {
+                    buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
 
-        // §3.2: verify the whole-stream CRC-32C. Walk every frame block
-        // and compute CRC over [header || each frame block]. Mismatch is
-        // a hard error — the reader refuses to open a corrupted file.
-        if let Some(ref idx) = index {
-            let stored_crc = idx.trailer.stream_crc32c;
-            let payload_cap = header.width as usize
-                * header.height as usize
-                * header.pixel_format.bpp_bytes()
-                * 4;
+                    // Verify the whole-stream CRC-32C.
+                    let stored_crc = idx.trailer.stream_crc32c;
+                    let payload_cap = header.width as usize
+                        * header.height as usize
+                        * header.pixel_format.bpp_bytes()
+                        * 4;
 
-            // Re-read header bytes for CRC seeding.
-            buf.seek(std::io::SeekFrom::Start(0))?;
-            let mut header_bytes = [0u8; crate::header::HEADER_SIZE];
-            std::io::Read::read_exact(&mut buf, &mut header_bytes)?;
-            let mut crc = crc32c::crc32c(&header_bytes);
+                    buf.seek(std::io::SeekFrom::Start(0))?;
+                    let mut header_bytes = [0u8; crate::header::HEADER_SIZE];
+                    std::io::Read::read_exact(&mut buf, &mut header_bytes)?;
+                    let mut crc = crc32c::crc32c(&header_bytes);
 
-            // Walk frame blocks up to index_start.
-            buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
-            let stream_end = idx.index_start();
-            let frame_bytes = stream_end.saturating_sub(crate::header::HEADER_SIZE as u64);
-            {
-                let mut limited = (&mut buf).take(frame_bytes);
-                let mut fi: u64 = 0;
-                while let Some(block) = FrameBlock::read(&mut limited, fi, payload_cap)? {
-                    let mut block_bytes = Vec::new();
-                    block.write(&mut block_bytes).map_err(|e| {
-                        ZmbzError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("serialize block {fi} for CRC: {e}"),
-                        ))
-                    })?;
-                    crc = crc32c::crc32c_append(crc, &block_bytes);
-                    fi += 1;
+                    buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
+                    let frame_bytes = idx
+                        .index_start()
+                        .saturating_sub(crate::header::HEADER_SIZE as u64);
+                    {
+                        let mut limited = (&mut buf).take(frame_bytes);
+                        let mut fi: u64 = 0;
+                        while let Some(block) = FrameBlock::read(&mut limited, fi, payload_cap)? {
+                            let mut block_bytes = Vec::new();
+                            block.write(&mut block_bytes).map_err(|e| {
+                                ZmbzError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!("serialize block {fi} for CRC: {e}"),
+                                ))
+                            })?;
+                            crc = crc32c::crc32c_append(crc, &block_bytes);
+                            fi += 1;
+                        }
+                    }
+
+                    if crc != stored_crc {
+                        return Err(ZmbzError::StreamChecksumMismatch {
+                            header_crc: crc,
+                            footer_crc: stored_crc,
+                        });
+                    }
+
+                    buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
+
+                    let index_start = idx.index_start();
+                    (Some(idx), index_start)
+                }
+                Err(_) => {
+                    // Footer corrupt or missing — degrade gracefully.
+                    let end = if header.frame_count > 0 {
+                        let footer_size = header.frame_count as u64
+                            * crate::footer::INDEX_ENTRY_SIZE as u64
+                            + crate::footer::TRAILER_SIZE as u64;
+                        file_size
+                            .saturating_sub(footer_size)
+                            .max(crate::header::HEADER_SIZE as u64)
+                    } else {
+                        file_size
+                    };
+                    buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
+                    (None, end)
                 }
             }
-
-            if crc != stored_crc {
-                return Err(ZmbzError::StreamChecksumMismatch {
-                    header_crc: crc,
-                    footer_crc: stored_crc,
-                });
-            }
-
-            // Re-seek to frame blocks for subsequent reads.
+        } else {
             buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
-        }
+            (None, file_size)
+        };
 
         Ok(Self {
             header,
             source: buf,
             index,
+            stream_end,
             file_size,
             next_frame_index: 0,
         })
@@ -160,16 +166,12 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
     /// Sequential read compatibility — mirrors [`crate::ZmbzReader::next_frame`]
     /// so the seekable reader is a drop-in upgrade.
     pub fn next_frame(&mut self) -> Result<Option<FrameBlock>, ZmbzError> {
-        // If a footer index is present, guard the stream boundary so
-        // a 4th `next_frame()` call doesn't wander into the index
-        // array and misinterpret offset bytes as frame metadata
-        // (which would yield a bogus huge `audio_size` and panic with
-        // UnexpectedEof on `read_exact`). Use the parsed index's
-        // recorded `index_start` rather than re-deriving it.
-        if let Some(idx) = self.index.as_ref() {
-            if self.source.stream_position()? >= idx.index_start() {
-                return Ok(None);
-            }
+        // Guard the stream boundary so we never wander into the index
+        // array / trailer and misinterpret footer bytes as frame
+        // metadata (which would yield a bogus huge `audio_size` and
+        // panic with UnexpectedEof on `read_exact`).
+        if self.source.stream_position()? >= self.stream_end {
+            return Ok(None);
         }
         // §3.2 cap from header dimensions.
         let max_payload = self.header.width as usize
