@@ -1,0 +1,6 @@
+{
+  "name": "zmbc-server",
+  "version": "0.1.0",
+  "main": "zmbv_web.js",
+  "types": "zmbv_web.d.ts"
+}
