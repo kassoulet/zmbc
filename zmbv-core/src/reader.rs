@@ -1,9 +1,9 @@
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
+use crate::container_block::{read_container_block, ContainerBlock};
 use crate::error::ZmbzError;
 use crate::footer::Trailer;
 use crate::footer::{INDEX_ENTRY_SIZE, TRAILER_SIZE};
-use crate::frame::FrameBlock;
 use crate::header::{ZmbzHeader, HEADER_SIZE};
 
 /// A streaming reader for `.zmbc` files.
@@ -100,33 +100,54 @@ impl<R: Read + Seek> ZmbzReader<R> {
         &self.header
     }
 
-    /// Read the next [`FrameBlock`] from the stream.
+    /// Read the next [`ContainerBlock`] from the stream.
+    ///
+    /// Each call returns one container unit on disk — either a
+    /// pre-O.9b [`crate::FrameBlock`] (13-byte lead-in + video/audio
+    /// payloads) or an O.9b [`crate::GopBlock`] (29-byte lead-in +
+    /// per-GOP video/audio blobs). Dispatch happens inside
+    /// [`read_container_block`] based on bit 2 of byte 0.
     ///
     /// Returns `Ok(None)` when the end of the stream is reached
     /// cleanly. When the header advertises a footer, the reader also
     /// returns `Ok(None)` when it reaches the Index Array boundary so
-    /// the footer bytes are never misread as a frame block.
-    pub fn next_frame(&mut self) -> Result<Option<FrameBlock>, ZmbzError> {
+    /// the footer bytes are never misread as a frame/block lead-in.
+    pub fn next_frame(&mut self) -> Result<Option<ContainerBlock>, ZmbzError> {
         // Footer-awareness guard. Check `bytes_read` (tracked
         // manually) rather than calling `seek(SeekFrom::Current(0))`,
         // which would discard the BufReader's internal buffer and
         // force a re-fill on every frame.
         if let Some(end) = self.stream_end {
-            // Stop if we're at/past the boundary, or if fewer than 13
-            // bytes remain (the min FrameBlock lead-in: 1 flags + 4
-            // video_size + 4 audio_size + 4 CRC).
+            // Stop when we have walked past the declared stream-end.
+            //
+            // The minimum FrameBlock lead-in is 13 bytes; the GopBlock
+            // lead-in is 29 bytes. If FEWER than 13 bytes remain
+            // between our cursor and `end`, those are footer /
+            // index-array / trailer bytes — not a (partial) frame
+            // block. Without this low-water-mark check, the
+            // dispatcher's chosen reader would try to consume
+            // 13+payload bytes when only 12-or-less remain, and
+            // surface `Io(UnexpectedEof)` (the previous pre-O.9b
+            // reader had this exact guard for the per-frame path).
+            //
+            // 13 is the correct threshold (smaller of the two
+            // minimums): it covers BOTH Frame- and Gop-leading
+            // blocks while still allowing a partial-index byte
+            // arena to surface as a clean `Ok(None)` end-of-stream.
             if self.bytes_read >= end || end.saturating_sub(self.bytes_read) < 13 {
                 return Ok(None);
             }
         }
 
         let idx = self.frame_index;
-        // §3.2 cap: 4× framebuffer covers worst-case delta.
+        // §3.2 cap: 4× framebuffer covers worst-case delta. Only the
+        // FrameBlock branch consumes this — the GopBlock branch has
+        // its own internal validation.
         let max_payload = self.header.width as usize
             * self.header.height as usize
             * self.header.pixel_format.bpp_bytes()
             * 4;
-        let block = FrameBlock::read(&mut self.source, idx, max_payload)?;
+        let block = read_container_block(&mut self.source, idx, max_payload)?;
         if let Some(ref b) = block {
             self.frame_index += 1;
             self.bytes_read += b.on_wire_len() as u64;
@@ -143,7 +164,9 @@ impl<R: Read + Seek> ZmbzReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::FrameFlags;
+    use crate::container_block::ContainerBlock;
+    use crate::frame::{FrameBlock, FrameFlags};
+    use crate::gop_block::{GopAudioStream, GopBlock, GopVideoStream};
     use crate::header::{AudioCodec, CompressionType, Framerate, PixelFormat};
     use std::io::Cursor;
 
@@ -190,15 +213,27 @@ mod tests {
         assert_eq!(reader.header().width, 320);
         assert_eq!(reader.header().height, 200);
 
+        // ContainerBlock dispatch — pre-O.9b files come back as
+        // `Frame` variants; O.9b files come back as `Gop`.
         let fr1 = reader.next_frame().unwrap().unwrap();
-        assert_eq!(fr1.video_payload, vec![1, 2]);
-        assert_eq!(fr1.audio_payload, vec![3]);
-        assert!(fr1.is_keyframe());
+        match &fr1 {
+            ContainerBlock::Frame(f) => {
+                assert_eq!(f.video_payload, vec![1, 2]);
+                assert_eq!(f.audio_payload, vec![3]);
+                assert!(f.is_keyframe());
+            }
+            other => panic!("expected Frame variant, got {other:?}"),
+        }
 
         let fr2 = reader.next_frame().unwrap().unwrap();
-        assert_eq!(fr2.video_payload, vec![4, 5, 6]);
-        assert_eq!(fr2.audio_payload, vec![]);
-        assert!(!fr2.is_keyframe());
+        match &fr2 {
+            ContainerBlock::Frame(f) => {
+                assert_eq!(f.video_payload, vec![4, 5, 6]);
+                assert_eq!(f.audio_payload, vec![]);
+                assert!(!f.is_keyframe());
+            }
+            other => panic!("expected Frame variant, got {other:?}"),
+        }
 
         assert!(reader.next_frame().unwrap().is_none());
     }
@@ -256,6 +291,48 @@ mod tests {
     }
 
     #[test]
+    fn read_header_then_one_o9b_gop_block_dispatches_via_container_block() {
+        // Pin the O.9b path: when bit 2 of byte 0 is set, the reader
+        // must dispatch to read_gop_block and return a `Gop` variant
+        // — not try to interpret the 29-byte lead-in as a 13-byte
+        // FrameBlock. Pre-migration this surfaced as a garbled
+        // Io(`UnexpectedEof`).
+        let mut buf = Vec::new();
+        let mut header = sample_header();
+        header.frame_count = 1;
+        header.audio_codec = AudioCodec::None;
+        header.audio_channels = 0;
+        header.audio_sample_rate = 0;
+        header.audio_bits_per_sample = 0;
+        header.write(&mut buf).unwrap();
+
+        let video = GopVideoStream {
+            gop_video_compressed: 4,
+            gop_video_uncompressed: 4,
+            keyframe_decompressed: 4,
+            gop_video_payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        };
+        let block = GopBlock::with_audio(1, video, GopAudioStream::default());
+        block.write(&mut buf).unwrap();
+
+        let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
+        let parsed = reader
+            .next_frame()
+            .unwrap()
+            .expect("O.9b GOP must dispatch through ContainerBlock");
+        match &parsed {
+            ContainerBlock::Gop(g) => {
+                assert!(g.is_keyframe());
+                assert!(g.flags.is_gop_block());
+                assert_eq!(g.frame_count, 1);
+                assert_eq!(g.video.gop_video_payload, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+            }
+            other => panic!("expected Gop variant, got {other:?}"),
+        }
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+
+    #[test]
     fn footer_aware_reader_stops_at_index_array_boundary() {
         // Pin the footer-awareness contract: when the header
         // advertises FLAG_FOOTER_INDEX_PRESENT and `frame_count`
@@ -310,13 +387,27 @@ mod tests {
         assert!(reader.header().flags.has_footer_index());
         assert_eq!(reader.header().frame_count, 2);
 
+        // The container dispatcher picks `Frame` here (no GOP_BLOCK
+        // bit set on these test blocks). Match into `Frame` to access
+        // the inner payload fields without breaking the polymorphic
+        // return type.
         let fr1 = reader.next_frame().unwrap().unwrap();
-        assert_eq!(fr1.video_payload, vec![1, 2]);
-        assert!(fr1.is_keyframe());
+        match &fr1 {
+            ContainerBlock::Frame(f) => {
+                assert_eq!(f.video_payload, vec![1, 2]);
+                assert!(f.is_keyframe());
+            }
+            other => panic!("expected Frame variant, got {other:?}"),
+        }
 
         let fr2 = reader.next_frame().unwrap().unwrap();
-        assert_eq!(fr2.video_payload, vec![4, 5, 6]);
-        assert!(!fr2.is_keyframe());
+        match &fr2 {
+            ContainerBlock::Frame(f) => {
+                assert_eq!(f.video_payload, vec![4, 5, 6]);
+                assert!(!f.is_keyframe());
+            }
+            other => panic!("expected Frame variant, got {other:?}"),
+        }
 
         // The critical assertion: the third call must return
         // `Ok(None)`, not an `UnexpectedEof` error from trying to

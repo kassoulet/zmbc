@@ -11,7 +11,7 @@ The project follows a localized, phased approach: launching with a native deskto
 ## 2. Core Architecture Concept
 To eliminate container layer overhead, browser engine scaling degradation, and the compilation bloat of external EBML/Matroska parsers in WebAssembly, `zmbv.tv` discards standard media wrappers. It utilizes a custom flat-binary stream format (`.zmbc`). 
 
-To eliminate audio-video sync drift entirely without cross-clock interpolation, files are completely self-contained via a lockstep frame architecture. Every atomic frame block encapsulates its accompanying time-slice of audio data inline.
+To eliminate audio-video sync drift entirely without cross-clock interpolation, files are completely self-contained via a lockstep GOP architecture. Each GOP block encapsulates its accompanying time-window of audio data inline as one continuous FLAC stream per GOP; per-frame PCM boundaries are derived mathematically from the header's exact rational framerate.
 
 * **Phase 1 Stack (Desktop Prototyping Bedrock):** Local Rust CLI encoder (`zmbv-pack`, which shells out to `ffmpeg` for source ingest) + `zmbv-desktop` native desktop player using `egui`/`eframe` for hardware-accelerated viewport development, palette register simulation, and layout validation.
 * **Phase 2 Stack (Web Scale-Out Deployment):** Cloudflare Pages + Cloudflare R2 + Client-Side Wasm Decoder Engine + WebGL nearest-neighbor fragment viewport.
@@ -20,23 +20,42 @@ To eliminate audio-video sync drift entirely without cross-clock interpolation, 
 
 ## 3. The Custom Format: ZMBC (Flat Binary)
 
-**As of v1 O.9 (2026-07-10), the `.zmbc` format is per-GOP-atomic.**
-Frame blocks are grouped into GOPs of one `KeyframeFrameBlock` + `N − 1`
-`DeltaFrameBlock`s, with **one CRC-32C per GOP** covering the GOP video
-stream plus every GOP audio slice (`gop_crc32c`) and **one zlib/zstd
-stream per GOP** amortising the compressor dictionary across the GOP's
-K frames (typically 12–25% tighter than per-frame compression on
-screencast content). The per-frame lead-in / per-frame CRC / per-frame
-compressor-reset shape described in older revisions is
-**superseded**. See [task O.9](./TASKS.md#o9) in `TASKS.md` for the
+**As of v1 O.9b (2026-07-10), the `.zmbc` format is per-GOP-atomic
+with exactly one `GOPBlock` per GOP.** Frame blocks are a single
+`GOPBlock` per GOP, with **one CRC-32C per GOP** covering the unified
+byte domain `gop_video_payload ‖ gop_audio_payload` (`gop_crc32c`) and
+**one zlib/zstd stream per GOP** amortising the compressor dictionary
+across the GOP's K frames (typically 12–25% tighter than per-frame
+compression on screencast content). The per-frame lead-in / per-frame
+CRC / per-frame compressor-reset shape described in older revisions is
+**superseded**. See [task O.9b](./TASKS.md#o9b) in `TASKS.md` for the
 breaking-change rationale and the encoder-buffer trade-off.
+
+The O.9 `KeyframeFrameBlock + N − 1 DeltaFrameBlock` intermediate shape is
+**superseded**: the layout consolidates to one `GOPBlock` per GOP — the per-Δ audio slice in
+each `DeltaFrameBlock` is **eliminated entirely**, replaced by **one
+continuous FLAC stream per GOP** (one `fLaC` magic + one STREAMINFO
+per GOP instead of one per frame). The `KeyframeFrameBlock` +
+`N − 1 DeltaFrameBlock` inter-frame pair is **superseded** in favor of
+a single `GOPBlock` per GOP, with `frame_count` carried in the
+GOPBlock's lead-in so the reader learns each GOP's frame count from
+the block itself (no need to count inter-block units). Per-frame
+audio boundaries are computed at decode time from the header's exact
+rational framerate (`num/den`) and the `AudioSampleRate` via the
+deterministic floor math `floor((n+1) · R) − floor(n · R)` (locked at
+task R.8); **no on-disk audio-offset table is needed**. CRC-32C is
+computed over `(gop_video_payload ‖ gop_audio_payload)` — one uniform
+CRC per GOP. FLAC-per-frame header overhead (~2.0–2.5 KiB/s at 50–60
+fps) drops to ~70 B/s at the default GOP interval (`round(10 × fps)`,
+K = 600 at 60 fps). See [task O.9b](./TASKS.md#o9b) in `TASKS.md` for
+the breaking-change rationale and the decoder-simplicity gain.
 
 The `.zmbc` format is **self-describing** (pixel format, audio parameters, and exact
 rational framerate all live in the header — nothing is guessed or passed out-of-band),
 **seekable** (an optional footer index maps every GOP to its keyframe-block size so
 a single HTTP range request fetches exactly one GOP), and **integrity-checked** (a
-mandatory per-GOP CRC-32C over the byte domain `gop_video_payload ‖ keyframe_audio ‖
-δ₁_audio ‖ … ‖ δₙ_audio`, plus a whole-stream CRC-32C in the footer trailer). It features a compression type identifier
+mandatory per-GOP CRC-32C over the byte domain `gop_video_payload ‖ gop_audio_payload`,
+plus a whole-stream CRC-32C in the footer trailer). It features a compression type identifier
 at the container level so the pipeline can initially bypass the modern transcode
 overhead, deferring `zstd` deep packing tuning until the core frame processing
 mechanics are stable.
@@ -48,7 +67,7 @@ production data is at risk because the format is unreleased WIP per the rational
 above and [`TASKS.md` §O.9](./TASKS.md#o9).
 
 > **Full format specification** — header layout, **GOP block layout**
-> (1 `KeyframeFrameBlock` + N − 1 `DeltaFrameBlock` per GOP), per-GOP
+> (exactly one `GOPBlock` per GOP), per-GOP
 > footer index with the ~`9·K/4` byte-footprint savings versus the prior
 > per-frame index, parser-safety rules (incl. the `gop_video_uncompressed`
 > cap refactor), the inner video bitstream dialect, and the keyframe

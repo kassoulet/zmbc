@@ -105,124 +105,160 @@ never guess `bpp` from a CLI argument or a filename heuristic. The framerate is
 an exact numerator/denominator pair, so NTSC-derived rates (`30000/1001`,
 `24000/1001`) are preserved bit-for-bit rather than quantized to a decimal.
 
-### GOP Block Layout — `1 KeyframeFrameBlock + N DeltaFrameBlock` per GOP
+### GOP Block Layout — exactly one `GOPBlock` per GOP
 
-The `.zmbc` v1 container groups frame blocks into **GOPs** of one
-`KeyframeFrameBlock` followed by `N − 1` `DeltaFrameBlock`s. A single
-compressed **video stream** spans the GOP's keyframe + every nested delta
-(one zlib/zstd stream per GOP), and a single **CRC-32C** covers that video
-stream plus all of the GOP's per-frame audio slices.
+A `.zmbz` v1 frame block is **exactly one `GOPBlock` per GOP**. The per-GOP
+video stream spanning keyframe + `N − 1` deltas (introduced at O.9) is
+extended at **O.9b** to also consolidate the per-frame audio into a single
+GOP-locked FLAC stream, eliminating `DeltaFrameBlock` as a separate on-disk
+block. A reader parses the file as a strict
+`Header -> GOPBlock[] -> Footer Index` sequence with no per-frame block units
+between one GOPBlock and the next.
 
-**Atomicity was per-frame in earlier WIP. The v1 layout is per-GOP, by
-user demand — the user explicitly accepts**
+The trade-off accepted: per-frame `fLaC`+STREAMINFO overhead (42 bytes per
+mini-stream) is replaced by one `fLaC`+STREAMINFO per GOP. At the default
+GOP interval `round(10 × fps)` (`K = 600` at 60 fps, `K = 500` at 50 fps),
+that's ~`42 * (K - 1)` bytes saved per GOP — about **2.0 KiB/s** of constant
+bitrate at 60 fps. This change is **breaking** — the per-frame
+`KeyframeFrameBlock + N - 1 DeltaFrameBlock` shape described in earlier
+revisions is superseded. `Version` stays `1`
+(`zmbv-core/src/header.rs::VERSION = 1`) because the format is unreleased
+WIP and no production data is at risk (see [task O.9b](./TASKS.md#o9b)).
 
-- one larger CRC field (one per GOP instead of one per frame);
-- intra-GOP video compression that is one stream per GOP (instead of one
-  per frame) so the compressor dictionary amortises across many similar
-  frames — typically 12–25 % tighter on screencast content;
-- the encoder buffering one full GOP in RAM before writing (encoder memory
-  cost is bounded by GOP size × `(w · h · bppb)` plus motion / XOR deltas,
-  same order of magnitude as the prior per-frame model but covering longer
-  temporal context).
+#### `GOPBlock` — one per GOP
 
-This change is **breaking** — the per-Frame-Block layout described in this
-section supersedes any earlier per-frame CRC / per-frame compressor-reset
-description in older revisions. `Version` stays `1` (`zmbv-core/src/header.rs::VERSION = 1`)
-because the format is unreleased WIP and no production data is at risk
-(see [task O.9](./TASKS.md#o9)).
+The `GOPBlock` is a **fixed 27-byte lead-in** followed by two back-to-back
+compressed payloads. The lead-in is the same 27 bytes whether or not audio
+is present (when `AudioCodec = None` in the header, the two audio fields are
+both `0` and the audio payload is empty):
 
-#### KeyframeFrameBlock — start of a GOP
+| Size | Field                    | Notes |
+|------|--------------------------|-------|
+| 1   | `flags`                    | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bits 1–7 reserved (see E2) |
+| 4   | `gop_crc32c`               | u32 LE — CRC-32C over `(gop_video_payload ‖ gop_audio_payload)`. Verified at GOP boundary as a hard error. |
+| 4   | `gop_video_compressed`     | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
+| 4   | `gop_video_uncompressed`   | u32 LE — pre-compression video size; required by Zstd, also caps the decompressed output for the §3.2 bomb check |
+| 4   | `keyframe_decompressed`    | u32 LE — within the decompressed `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body. Tells the decoder where delta 1's opcode stream starts. |
+| 2   | `frame_count`              | u16 LE — number of video frames in this GOP. Typically `K` (= `--keyframe-interval`), but the **last** GOP in the file may carry `frame_count <= K` for a non-multiple-of-`K` total frame count. u16 caps at 65,535 — far above the practical max (~600 at 10s GOP, 60 fps). |
+| 4   | `gop_audio_compressed`     | u32 LE — bytes of the zlib/zstd-compressed GOP audio stream. **`0` iff `AudioCodec = None`.** |
+| 4   | `gop_audio_uncompressed`   | u32 LE — PCM bytes of the decoded GOP audio stream. **`0` iff `AudioCodec = None`.** Caps the post-decompression PCM size for the bomb check. |
 
-| Size | Field | Notes |
-|------|-------|-------|
-| 1   | `flags`                              | u8 bit 0 = keyframe (1); bits 1–7 reserved (see E2) |
-| 4   | `gop_crc32c`                         | u32 LE — CRC-32C over `(gop_video_payload ‖ keyframe_audio_payload ‖ delta₁_audio_payload ‖…‖ deltaₙ_audio_payload)`. Verified at GOP boundary as a hard error. |
-| 4   | `gop_video_compressed`               | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
-| 4   | `gop_video_uncompressed`             | u32 LE — pre-compression video size; required by Zstd, also caps the decompressed output for the § 3.2 bomb check |
-| 4   | `keyframe_decompressed`              | u32 LE — within the decompressed `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body. Tells the decoder where delta ₁'s opcode stream starts. |
-| 4   | `keyframe_audio`                     | u32 LE — bytes of FLAC slice for this GOP's K audio |
-| `gop_video_compressed` | `gop_video_payload`   | One zlib or zstd stream spanning `keyframe ++ delta₁ ++ … ++ deltaₙ₋₁` concatenated uncompressed-byte-for-byte |
-| `keyframe_audio` | `keyframe_audio_payload` | FLAC stream (this frame's K-audio slice) |
+After the lead-in, in declared order:
 
-**Total lead-in** before the two payloads: `1 + 4 + 4 + 4 + 4 + 4 = 21` bytes.
-The net `+8` bytes over the prior per-frame layout's 13-byte lead-in
-breaks down as: **+16 added** (the four new GOP-level fields
-`gop_crc32c`, `gop_video_compressed`, `gop_video_uncompressed`,
-`keyframe_decompressed` — 4 × 4 = 16 bytes) **− 8 dropped** (`audio_size`,
-moved to per-DeltaFrameBlock — 4 bytes; per-frame `crc32c`, moved to GOP
-scope as `gop_crc32c` — 4 bytes).
+| Size                          | Field                | Notes |
+|-------------------------------|----------------------|-------|
+| `gop_video_compressed`        | `gop_video_payload`  | One zlib or zstd stream spanning `keyframe ++ delta_1 ++ ... ++ delta_{frame_count - 1}` concatenated uncompressed-byte-for-byte. |
+| `gop_audio_compressed`        | `gop_audio_payload`  | One zlib or zstd stream wrapping **one continuous FLAC stream** spanning the GOP's audio. The total uncompressed PCM is exactly the sum of `floor((n+1) * R) - floor(n * R)` samples for `n in 0..frame_count - 1` (with `R = audio_sample_rate * denominator / numerator` from the header rational framerate — see R.8 / [task O.9b](./TASKS.md#o9b)). Per-frame audio boundaries are recovered at decode time from that math; **they are not stored on disk.** |
+
+**CRC domain — exactly `gop_video_payload ++ gop_audio_payload`.**
+
+The O.9b layout eliminates the per-delta audio slices (and their per-delta
+CRC contributions under the prior O.9 domain) in favor of one uniform CRC
+over the GOP's two concatenated compressed blobs. Verifying is therefore a
+single linear pass over the two payload ranges; the CRC-32C polynomial is
+CRC-32C (Castagnoli) — single-instruction on x86-64 (SSE4.2) and ARMv8, so
+per-GOP verification is effectively free.
 
 **Inner decompressed video layout.** Decompressing `gop_video_payload`
 yields exactly `gop_video_uncompressed` bytes. The decoder splits them at
 the `keyframe_decompressed` boundary:
 
-- Bytes `[0 .. keyframe_decompressed]` — keyframe body: flags byte (`KEYFRAME`
-  always set here), optionally a 768-byte pal8 palette, then raw planar
-  pixel layout. Decoded as a full snapshot (sets `prev_frame`).
-- Bytes `[keyframe_decompressed .. gop_video_uncompressed]` — the `N − 1`
-  concatenated delta opcode streams for this GOP, one per
-  `DeltaFrameBlock`. Boundaries between deltas are inferred by walking
+* Bytes `[0 .. keyframe_decompressed]` — keyframe body: flags byte
+  (`KEYFRAME` always set here), optionally a 768-byte pal8 palette, then
+  raw planar pixel layout. Decoded as a full snapshot (sets
+  `prev_frame`).
+* Bytes `[keyframe_decompressed .. gop_video_uncompressed]` — the
+  `frame_count - 1` concatenated delta opcode streams for this GOP, one
+  per intra-GOP frame. Boundaries between deltas are inferred by walking
   opcodes — SKIP (1 byte) / MV (3 bytes) / XOR (`2 + entries`) / RAW
-  (`1 + bw·bh·bppb`) — per [Delta Opcode Stream](#delta-opcode-stream).
+  (`1 + bw * bh * bppb`) — per
+  [Delta Opcode Stream](#delta-opcode-stream). The walk is bounded by
+  `gop_video_uncompressed`: after that many bytes consumed, exactly
+  `frame_count - 1` deltas have been parsed.
 
-#### DeltaFrameBlock — `N − 1` of these follow the KeyframeFrameBlock
+**GOP size decoder-side.** Each GOPBlock's `frame_count` is the
+authoritative count of frames in this GOP. The decoder reads it directly
+from the lead-in — there is no need to count DeltaFrameBlocks (they don't
+exist on disk). For varying-K files (rare — e.g. last-GOP padding for a
+non-multiple-of-`K` total frame count), the reader honors each GOPBlock's
+own `frame_count`; the reader's `N / K`-based GOP lookup is replaced
+by an O(N/K) cumulative scan when `K` varies (matching the O.9a fallback
+path for seek-to-frame).
 
-| Size | Field | Notes |
-|------|-------|-------|
-| 1   | `flags`                              | u8 bit 0 = keyframe (0); bits 1–7 reserved (see E2) |
-| 4   | `audio_size`                         | u32 LE — bytes of the FLAC slice for this delta's audio |
-| `audio_size` | `audio_payload`                | FLAC stream slice for this delta's audio tick |
+**Encoder buffering (writer-side).** The encoder buffers at least one
+full GOP's frames (keyframe + `frame_count - 1` deltas) plus the GOP's
+full PCM audio block before writing the GOPBlock. Memory cost is bounded
+by GOP size times `(w * h * bppb)` for the keyframe, the per-delta motion
+/ XOR bounds, the per-delta FLAC-decoded PCM (
+`frame_count * samples_per_frame * channels * bytes_per_sample`), and the
+GOP FLAC encoder's working set — same order of magnitude as the prior O.9
+in-RAM model but with the FLAC overhead now paid once per GOP instead of
+`frame_count` times.
 
-**Total lead-in:** 5 bytes per delta block. There is **no** video payload
-in a DeltaFrameBlock — the delta's compressed video bytes live entirely
-inside the previous KeyframeFrameBlock's `gop_video_payload` (the
-decompressed GOP stream).
+Exposing `flags & 0x01 = 1` on every GOPBlock still lets the reader and
+the footer index classify a GOP's beginning **without decompressing its
+payload** — the basis for fast seeking — even though `DeltaFrameBlock`s
+are gone.
+### Audio-Slice Semantics (FLAC — Per-GOP)
 
-**Why split audio.** Lockstep requires each video frame to carry its own
-audio slice for drift-proof A/V sync (see [Rationale § 3](#3-lockstep-av-eliminates-sync-drift-by-construction)
-and [E4](#e4--audio-only--per-stream-disable-is-a-non-goal)). Audio stays
-per-frame on disk; only video coalesces per-GOP. A decoder reads the
-keyframe's video once, then walks `N − 1` deltas through the GOP stream
-concurrently with `N − 1` DeltaFrameBlocks — audio for delta `i` is the
-`i`-th audio bytes consumed after the K-flac slice. The CRC update order
-is `gop_video_payload ++ keyframe_audio ++ delta₁_audio ++ … ++ deltaₙ_audio`;
-the final value is compared to `gop_crc32c` after the last delta's audio
-is consumed.
+`gop_audio_payload` is a **complete, standalone FLAC stream** spanning
+the GOP's full audio segment — `fLaC` magic bytes, STREAMINFO metadata
+block, and all compressed audio frames for the GOP's frames, decoded into
+one continuous PCM stream when the FLAC decoder finishes the GOP. There
+is exactly **one such stream per GOP** (post-O.9b) — no per-frame
+mini-FLAC streams, no per-frame STREAMINFO repeats.
 
-**GOP size decoder-side.** The writer commits `K` frames per GOP. The
-decoder learns `K` implicitly by counting `DeltaFrameBlock`s until the
-next `IndexEntry` with `is_keyframe = 1` (or EOF for the last GOP).
+**Per-GOP overhead.** A standalone FLAC stream carries a ~42-byte fixed
+header (`fLaC` + STREAMINFO block). At the default GOP interval
+`round(10 × fps)` (`K = 600` at 60 fps), that's **~70 bytes/s** of
+constant-rate overhead — down from ~2.0–2.5 KiB/s under the prior
+per-frame layout (`E3` below). The savings are exactly
+`42 * (K - 1)` bytes per GOP not paid in repeated `fLaC` magic +
+STREAMINFO headers.
 
-**Encoder buffering (writer-side).** The encoder buffers one full GOP
-before writing the keyframe block. Memory cost is bounded by GOP size ×
-`(w · h · bppb)` for the keyframe plus motion / XOR deltas for the rest.
-At the default `round(10 × fps)` frames-per-GOP and 60 fps, that's 600
-frames × 320 × 200 × 2 ≈ 75 MiB — same order of magnitude as the prior
-per-frame in-RAM model but with longer temporal context for the
-compressor dictionary.
+**Per-frame PCM slicing (decoder-side).** A reader slices the decoded
+GOP PCM into per-frame audio chunks using the header's exact rational
+framerate `num/den` and the `audio_sample_rate` field, via the
+deterministic floor math `floor((n+1) * R) - floor(n * R)` where
+`R = audio_sample_rate * denominator / numerator` is the exact
+samples-per-frame ratio (locked at task R.8). The math gives:
 
-Exposing the keyframe bit at the container layer still lets the reader
-and the footer index classify a GOP's start **without decompressing its
-payload** — the basis for fast seeking.
+* **Per-frame PCM sample count** for the `n`-th GOP-relative frame —
+  returned to the caller on `next_frame()`. With one minor exception:
+  the **last frame in the file** may carry any residual samples (the
+  R.8 surplus-tail attachment rule).
+* **Boundary consistency** — the sum of decoded PCM samples for the GOP
+  must match `gop_audio_uncompressed` exactly. If a reader computes
+  `sum_{n=0..frame_count-1} floor((n+1)*R) - floor(n*R)
+   < gop_audio_uncompressed / bytes_per_sample`,
+  the residual is attached to the last GOP frame by the R.8
+  surplus-tail rule.
 
-### Audio-Slice Semantics (FLAC)
+**STREAMINFO vs header.** The GOP's FLAC stream's STREAMINFO block may
+disagree with the container header's `AudioSampleRate` /
+`AudioChannels` / `AudioBitsPerSample`. The STREAMINFO inside the GOP's
+FLAC stream is **normative** — the container header's audio fields are
+metadata hints for quick inspection. Decoders MUST use the STREAMINFO
+from the GOP's decoded audio for sample-rate / channels / bits (and not
+invent a third truth from the header field if the FLAC stream
+disagrees).
 
-Each audio payload is a **complete, standalone FLAC stream** — `fLaC` magic
-bytes, STREAMINFO metadata block, and all compressed audio frames — not a bare
-FLAC frame. This makes every slice independently decodable: a seek to frame N
-can decode the audio for that frame without knowledge of any prior frame.
+**Seeking inside a GOP.** The O.9b layout does not store per-frame
+audio boundaries on disk. A reader seeking to the `n`-th frame of a GOP
+must **decode the GOP audio from sample 0 up to frame `n`** (linear seek
+within the GOP). This matches the existing O.9 video seek behavior
+(decoding forward from the GOP's keyframe) — audio rides along. For
+seeks to a new GOP entirely, the new GOPBlock is fetched and decoded
+from its start.
 
-**Per-slice overhead.** A standalone FLAC stream carries a ~42-byte fixed header
-(`fLaC` + STREAMINFO block). At 50-60 fps this adds ~2.0-2.5 KiB/s of overhead —
-tiny relative to the audio payload itself (~2-4 KiB/frame at 44.1 kHz stereo).
-
-**STREAMINFO vs header.** A FLAC slice's STREAMINFO block may disagree with the
-container header's `AudioSampleRate` / `AudioChannels` / `AudioBitsPerSample`.
-The STREAMINFO inside each slice is **normative** — the container header's audio
-fields are metadata hints for quick inspection. Decoders MUST use the STREAMINFO
-from the first decoded slice (or, for seeking, the STREAMINFO of the seek-target
-slice) and treat the header's audio fields as informational only.
-
+**Audio codec absent.** When the header's `AudioCodec = None`
+(`0x00`), **every** GOPBlock writes `gop_audio_compressed = 0`,
+`gop_audio_uncompressed = 0`, and `gop_audio_payload` is empty.
+`frame_count` is still meaningful — the GOP carries `frame_count`
+keyframes-only video frames. The header enforces audio_channels /
+audio_sample_rate / audio_bits_per_sample = 0 — readers treat empty
+audio fields uniformly via `InvalidAudioParams` rejection at open time
+(`zmbv-core/src/header.rs::ZmbzHeader::read`).
 ### Footer Index — optional, at EOF, present iff header Flags bit0
 
 Written after encoding, once every GOP's keyframe-block size is known.
@@ -240,9 +276,9 @@ narration live at [task O.9a](./TASKS.md#o9a).
 
 ```text
 [Index Array: Number-of-GOPs entries × 4 bytes]
-  u32 LE  Size of this GOP's keyframe block (in bytes, including the
-          21-byte keyframe lead-in + gop_video_compressed + keyframe_audio
-          payload + sum over Δ=1..N-1 of (5-byte delta lead-in + Δ_audio))
+  u32 LE  Size of this GOP's GOPBlock (in bytes, including the
+          27-byte GOPBlock lead-in + gop_video_compressed payload +
+          gop_audio_compressed payload)
 
 [Trailer: 16 bytes, at the very end of the file]
   u64 LE  index_start  (absolute offset where the Index Array begins)
@@ -306,21 +342,35 @@ uploads), so readers **must not trust size fields blindly**:
 
 * Reject any Video/Audio Block Size that exceeds the remaining file bytes, and
   cap the video size to a sane multiple of `width × height × bytes_per_pixel`.
-* Cap decompressed output (per-GOP, post-O.9): a single GOP's decompressed
+* Cap decompressed output (per-GOP, post-O.9b): a single GOP's decompressed
   video stream is bounded by `gop_video_uncompressed` (declared by the
-  keyframe block and verified against the byte count Zlib/Zstd actually
+  GOPBlock lead-in and verified against the byte count Zlib/Zstd actually
   inflated to); a single keyframe's body is bounded by
   `keyframe_decompressed ≤ framebuffer_size` (the keyframe body + optional
-  768-byte pal8 palette + 1-byte flags prefix); each delta's decompressed
-  opcode-stream is bounded by **`framebuffer_size × 4`** — the worst-case
-  delta at 8 bpp using 0x02 (per-pixel XOR) records costs `2 + bppb` bytes
-  per changed pixel, which at `bppb = 1` with every pixel changed reaches
-  `framebuffer_size × (1 + 2) = framebuffer_size × 3`. The ×4 multiplier
-  adds headroom for the flags byte, palette, motion vectors, and raw-block
-  fallbacks. Audio caps: `keyframe_audio` and each `audio_size` are each
-  capped by the header's `max_audio_payload_bytes()` (one constant per
-  format — see O.4 follow-up in [TASKS.md](./TASKS.md)). Never
-  `read_to_end` into an unbounded buffer (guards against decompression
+  768-byte pal8 palette + 1-byte flags prefix); the GOP's full set of delta
+  opcode streams combined is bounded by
+  `gop_video_uncompressed − keyframe_decompressed ≤ (frame_count − 1) × framebuffer_size × 4`
+  — the worst-case delta at 8 bpp using 0x02 (per-pixel XOR) records costs
+  `2 + bppb` bytes per changed pixel, which at `bppb = 1` with every pixel
+  changed reaches `framebuffer_size × (1 + 2) = framebuffer_size × 3`. The
+  ×4 multiplier adds headroom for the flags byte, palette, motion vectors,
+  and raw-block fallbacks. **Audio cap (post-O.9b):** the GOP's decoded
+  PCM stream is bounded by `gop_audio_uncompressed` (declared by the
+  GOPBlock lead-in and verified against the byte count the FLAC decoder
+  actually produces). The decoded PCM size is bounded above by
+  `gop_audio_compressed × 64` (a generous but finite headroom for
+  compressed-vs-uncompressed ratios) and below by the lockstep math
+  `Σ floor((n+1)·R) − floor(n·R)` cumulative-minimum the header's rational
+  framerate derives (the sum MUST equal `gop_audio_uncompressed / bytes_per_sample`
+  for a non-codec-None file — the R.8 surplus-tail rule applies to the
+  last frame of the file if a single-sample residual remains). **Frame-count
+  sanity:** the GOPBlock's `frame_count` MUST be > 0 (an empty GOP is
+  malformed) and is bounded above by the encoder's reported `--keyframe-interval`
+  (or, for the trailing GOP, by the remainder when the total frame count
+  isn't a multiple of `K`). **Audio codec = None:** when `AudioCodec` is
+  `0x00` in the header, `gop_audio_compressed` and `gop_audio_uncompressed`
+  MUST both be `0` in every GOPBlock, and `gop_audio_payload` is absent.
+  Never `read_to_end` into an unbounded buffer (guards against decompression
   bombs).
 * Validate footer index offsets are in-bounds and monotonically increasing before
   trusting them.
@@ -598,39 +648,46 @@ bytes ARE hard-rejected via the `UnknownPixelFormat`,
 silently allowed. The spec contract stated here is the intent;
 tightening the validation is a follow-up hardening task.
 
-**E3 — FLAC per-slice framing overhead.** Each Frame Block's audio
-payload is a complete, standalone FLAC stream (see the Audio-Slice
-Semantics (FLAC) section above) carrying the `fLaC` magic (4 bytes) +
-the mandatory STREAMINFO metadata block (4-byte block header + 34 bytes
-of payload = 38 bytes) + its own per-stream frame headers. The fixed
-cost is **42 bytes per audio slice minimum**, producing ~2.0–2.5 KiB/s
-of constant-rate overhead at 50–60 fps. This overhead is accepted by
-design because standalone FLAC slices are independently decodable —
-the trade-off keeps seek-to-frame-N simple at the cost of ~2 KiB/s of
-constant bitrate. **Methodology to reproduce the number:** sum every
-audio payload size in a captured `.zmbc` file's Frame Blocks and subtract
-an estimate of the actual compressed audio bytes; the residual is
-per-frame overhead. Measured variance comes from any optional Vorbis
-comment block in the FLAC stream, the per-frame CRC-16 (2 bytes/frame),
-and the FLAC fixed-header STREAMINFO's total_samples/total_frames fields.
-
+**E3 — FLAC per-GOP framing overhead (post-O.9b).** Each GOPBlock's
+`gop_audio_payload` carries exactly one FLAC stream (see the Audio-Slice
+Semantics section above) with a single `fLaC` magic (4 bytes) + mandatory
+STREAMINFO metadata block (~38 bytes payload) + its own per-stream frame
+headers. The fixed per-GOP cost is **~42 bytes** — down from
+~`42 * frame_count` bytes under the pre-O.9b per-frame layout. At the
+default 60 fps / `K = 600` GOP interval, that’s **~70 bytes/s** of
+constant-rate overhead — rather than the **~2.0–2.5 KiB/s** that
+the prior per-frame layout paid at the same `K = 600`. This per-GOP
+per-GOP overhead is accepted by design because (a) the FLAC stream is
+self-contained per GOP, so a reader can decode any GOP's audio in
+isolation after loading that GOP, and (b) per-frame PCM boundaries are
+mathematically derivable from the header's rational framerate (task R.8
+/ `floor((n+1)*R) - floor(n*R)`), so no audio-offset table needs to be
+stored on disk. **Trade-off kept by design:** the savings compound
+directly with `K` — a 10-second GOP amortises the FLAC header across
+~500–600 frames, while a 1-second GOP amortises across ~50–60 frames.
+Per-GOP STREAMINFO blocks encode total_samples / total_frames which
+are not used by the on-disk lockstep; the rational framerate math
+remains the single source of truth.
 **E4 — Audio-only / per-stream-disable is a non-goal.** The format
-always couples audio and video at the Frame Block level (see the
-[GOP Block Layout](#gop-block-layout--1-keyframeframeblock--n-deltaframeblock-per-gop)
-section above). There is no per-stream-disable flag, no audio-less frame
-block, no separate "audio_track = none" header field. Audio-codec-
-absent is signalled solely at the header byte `0x0C`: `AudioCodec = None`
-(`0x00`) means no audio. Per `zmbv-core/src/header.rs::ZmbcHeader::read`,
-audio_channels / audio_sample_rate / audio_bits_per_sample MUST be `0`
-when `AudioCodec` is None, or the header is rejected via
-`InvalidAudioParams`. Once the header is parsed, every Frame Block MUST
-carry its audio slice — readers do not have a per-frame audio-disable
-path. The exact rational framerate carried at `Header.Framerate.num/den`
-(offset `0x12`–`0x1A`, u32 + u32 LE) is what makes the lockstep model
-viable: with one audio slice per video frame at a known framerate, A/V
-sync is drift-proof by construction (see § 1.1 in
+always couples audio and video at the GOPBlock level (see the
+[GOP Block Layout](#gop-block-layout--exactly-one-gopblock-per-gop)
+section above). There is no per-stream-disable flag, no audio-less GOP
+block, no separate `audio_track = none` header field beyond
+`AudioCodec = None` (header byte `0x0C`). When `AudioCodec = None`, the
+GOPBlock's audio fields are zeroed uniformly and `gop_audio_payload` is
+absent; `frame_count` still describes the GOP's video frames.
+Per `zmbv-core/src/header.rs::ZmbzHeader::read`, `audio_channels` /
+`audio_sample_rate` / `audio_bits_per_sample` MUST be `0` when
+`AudioCodec` is `None`, or the header is rejected via
+`InvalidAudioParams`. The lockstep invariant is preserved intra-GOP:
+per-frame PCM boundaries are the deterministic
+`floor((n+1)*R) - floor(n*R)` math from the header's rational framerate
+(post-O.9b; per-frame audio slices are no longer on disk, so no need for
+per-frame A/V coupling). The exact rational framerate carried at
+`Header.Framerate.num/den` (offset `0x12`–`0x1A`, u32 + u32 LE) is what
+makes the lockstep model viable: with the header math, A/V sync is
+drift-proof by construction (see § 1.1 in
 [`SPEC.md`](../SPEC.md)).
-
 **E5 — `frame_count` u32 overflow + `0` streaming sentinel.** The
 `Header.FrameCount` field (offset `0x1A`–`0x1E`, u32 LE) maxes out at
 4,294,967,295 frames (~4.29G). At 50 fps that's ~85M seconds (~2.4

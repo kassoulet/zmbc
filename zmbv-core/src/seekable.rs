@@ -6,13 +6,51 @@
 //! footer seek index. Use [`SeekableZmbcReader::seek_to_frame`] to jump
 //! straight to a target frame without re-decoding from frame 0.
 
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
+use crate::container_block::{read_container_block, ContainerBlock};
 use crate::decode::{DecodedFrame, ZmbvDecoder};
 use crate::error::ZmbzError;
 use crate::footer::ZmbzIndex;
-use crate::frame::FrameBlock;
+use crate::frame::FrameFlags;
+use crate::gop_block::read_gop_block;
 use crate::header::ZmbzHeader;
+use crate::FrameBlock;
+
+/// Serialize any `ContainerBlock` back to its canonical wire bytes.
+/// Used by the stream-CRC walker so the same integrity calculation
+/// runs against pre-O.9b `Frame` and O.9b `Gop` variants uniformly.
+///
+/// **CRC-domain clarification (the asymmetry easy to flip).** The
+/// per-GopBlock [`crate::GopBlock::gop_crc32c`] field has its CRC
+/// taken over `(gop_video_payload ‖ gop_audio_payload)` ONLY — it
+/// does NOT cover the 29-byte GopBlock lead-in. The per-file
+/// `stream_crc32c` stamped in the trailer (and the value the walker
+/// here recomputes) DOES cover every on-disk byte: the lead-in +
+/// every gop_video_payload + every gop_audio_payload, in declared
+/// order. The two CRCs live at different granularities; both are
+/// required. A future maintainer touching this fn must keep the
+/// walker domain equal to `[header || every block.write() bytes]`,
+/// not `[header || every payload-only region]`, or every footer
+/// `StreamChecksumMismatch` check will start red-lighting valid
+/// files. Mirror of [`crate::gop_block::GopBlock::with_audio`]'s
+/// CRC computation confirms the per-GopBlock `gop_crc32c` domain.
+///
+/// Inner errors are surfaced so the caller can return them as
+/// [`ZmbzError::Io`] contexts to the user.
+fn serialize_container_block_for_crc(
+    block: &ContainerBlock,
+    out: &mut Vec<u8>,
+) -> Result<(), std::io::Error> {
+    match block {
+        ContainerBlock::Frame(f) => f.write(out),
+        ContainerBlock::Gop(g) => g.write(out),
+    }
+    .map_err(|e| match e {
+        ZmbzError::Io(inner) => inner,
+        other => std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{other}")),
+    })
+}
 
 /// Random-access `.zmbc` reader backed by `Read + Seek`.
 ///
@@ -21,6 +59,13 @@ use crate::header::ZmbzHeader;
 /// the header, also parses the footer index by seeking to the end of
 /// the file. If the flag is clear, [`Self::index`] returns `None` and
 /// [`Self::seek_to_frame`] returns [`ZmbzError::NoFooterIndex`].
+///
+/// O.9b support: `next_frame` and `seek_to_frame` dispatch on the
+/// GOP_BLOCK bit of byte 0, so pre-O.9b files (per-frame) and O.9b
+/// files (per-GOP-atomic) share the same interface. The CRC walker
+/// in `new` and `seek_to_frame` walk the polymorphic
+/// [`ContainerBlock`] enum and serialize each variant back to its
+/// canonical wire bytes for the CRC calculation.
 pub struct SeekableZmbcReader<R: Read + Seek> {
     header: ZmbzHeader,
     source: BufReader<R>,
@@ -35,10 +80,12 @@ pub struct SeekableZmbcReader<R: Read + Seek> {
     /// Total file size, captured at construction time so the parser
     /// can validate offset bounds without re-seeking today.
     file_size: u64,
-    /// Monotonically-increasing frame counter for `next_frame()`
-    /// diagnostics — so CRC mismatches blame the correct frame
-    /// instead of always reporting frame 0.
-    next_frame_index: u64,
+    /// Monotonically-increasing block counter for `next_frame()`
+    /// diagnostics — so CRC mismatches blame the correct unit
+    /// instead of always reporting unit 0. (Numbered per
+    /// container-block, not per-frame — the O.9b case where one
+    /// container holds multiple frames.)
+    next_block_index: u64,
 }
 
 impl<R: Read + Seek> SeekableZmbcReader<R> {
@@ -95,14 +142,17 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                     {
                         let mut limited = (&mut buf).take(frame_bytes);
                         let mut fi: u64 = 0;
-                        while let Some(block) = FrameBlock::read(&mut limited, fi, payload_cap)? {
+                        while let Some(block) = read_container_block(&mut limited, fi, payload_cap)?
+                        {
                             let mut block_bytes = Vec::new();
-                            block.write(&mut block_bytes).map_err(|e| {
-                                ZmbzError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    format!("serialize block {fi} for CRC: {e}"),
-                                ))
-                            })?;
+                            serialize_container_block_for_crc(&block, &mut block_bytes).map_err(
+                                |e| {
+                                    ZmbzError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!("serialize block {fi} for CRC: {e}"),
+                                    ))
+                                },
+                            )?;
                             crc = crc32c::crc32c_append(crc, &block_bytes);
                             fi += 1;
                         }
@@ -147,7 +197,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             index,
             stream_end,
             file_size,
-            next_frame_index: 0,
+            next_block_index: 0,
         })
     }
 
@@ -168,12 +218,18 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
     }
 
     /// Sequential read compatibility — mirrors [`crate::ZmbzReader::next_frame`]
-    /// so the seekable reader is a drop-in upgrade.
-    pub fn next_frame(&mut self) -> Result<Option<FrameBlock>, ZmbzError> {
+    /// so the seekable reader is a drop-in upgrade. Returns the
+    /// polymorphic [`ContainerBlock`] enum: pre-O.9b files yield
+    /// `Frame`, O.9b files yield `Gop`.
+    pub fn next_frame(&mut self) -> Result<Option<ContainerBlock>, ZmbzError> {
         // Guard the stream boundary so we never wander into the index
-        // array / trailer and misinterpret footer bytes as frame
-        // metadata (which would yield a bogus huge `audio_size` and
-        // panic with UnexpectedEof on `read_exact`).
+        // array / trailer and misinterpret footer bytes as a frame
+        // lead-in (which would yield a bogus huge `audio_size` and
+        // panic with UnexpectedEof on `read_exact`). Note we use
+        // `stream_position()` which discards the BufReader's internal
+        // 8 KiB buffer — that's the trade-off the seekable reader
+        // makes for random-access support; the streaming reader above
+        // tracks `bytes_read` manually to avoid this cost.
         if self.source.stream_position()? >= self.stream_end {
             return Ok(None);
         }
@@ -182,10 +238,10 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             * self.header.height as usize
             * self.header.pixel_format.bpp_bytes()
             * 4;
-        let idx = self.next_frame_index;
-        let result = FrameBlock::read(&mut self.source, idx, max_payload);
+        let idx = self.next_block_index;
+        let result = read_container_block(&mut self.source, idx, max_payload);
         if result.is_ok() {
-            self.next_frame_index += 1;
+            self.next_block_index += 1;
         }
         result
     }
@@ -197,7 +253,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
     /// footer. The streaming [`Self::next_frame`] path remains usable
     /// when seek is not.
     ///
-    /// Algorithm:
+    /// Algorithm (pre-O.9b / per-frame GOP layout):
     /// 1. Validate `target_frame` is in range and the footer index is parsed.
     /// 2. Find the nearest prior keyframe (linear walk backwards — keyed
     ///    frames in DOSBox-style ZMBV are typically a few blocks apart).
@@ -206,6 +262,16 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
     ///    `prev_frame` must match the keyframe that initializes them.
     /// 5. Walk forward, decoding each frame, until `target_frame` is reached.
     ///    Return the decoded RGBA framebuffer.
+    ///
+    /// Algorithm (O.9b / per-GOP-atomic layout):
+    /// 1–4 are identical up to the seek step.
+    /// 5. Decode the entire GOP via [`ZmbvDecoder::decode_gop_atomic`].
+    ///    Pick the decoded RGBA framebuffer at `target_frame`'s
+    ///    `offset_in_gop`.
+    ///
+    /// The dispatch between the two layouts is on bit 2 of byte 0 at
+    /// `start_offset`. Pre-O.9b writers never set this bit — so the
+    /// dispatch is unambiguous.
     ///
     /// This is the fast path the SPEC §3.1 web player uses: range-requests
     /// only the trailer + index + keyframe + deltas-in-between.
@@ -231,7 +297,9 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             })?;
 
         // Seek the underlying source to the chosen keyframe and lay down
-        // a fresh decoder that sees the keyframe first.
+        // a fresh decoder that sees the keyframe first. We then peek
+        // byte 0 to decide between O.9b (GOP-atomic) and pre-O.9b
+        // (per-frame).
         self.source.seek(std::io::SeekFrom::Start(start_offset))?;
         let mut decoder = ZmbvDecoder::new(
             self.header.width,
@@ -239,14 +307,50 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             self.header.pixel_format.bpp(),
         );
 
-        // The decoder will panic on a width/height / bpp mismatch with the
-        // first keyframe — but the inner keyframe header carries the
-        // authoritative `bpp`, so any disagreement is real corruption.
-        // Decode the keyframe first (frame offset 0 within the GOP).
-        let max_payload = self.header.width as usize
-            * self.header.height as usize
-            * self.header.pixel_format.bpp_bytes()
-            * 4;
+        let max_payload = self.height_bpp4_payload_cap();
+
+        // Peek byte 0 to dispatch on the GOP_BLOCK bit. Restore the
+        // cursor via SeekFrom::Current(-1) so the chosen reader's
+        // read_u8 sees the byte at byte 0.
+        let mut peek = [0u8; 1];
+        let n = self.source.read(&mut peek)?;
+        if n == 0 {
+            return Err(ZmbzError::EmptyFrame);
+        }
+        self.source.seek(SeekFrom::Current(-1))?;
+        let is_gop = peek[0] & FrameFlags::FRAME_FLAG_GOP_BLOCK != 0;
+
+        if is_gop {
+            // O.9b per-GOP path. Read one GopBlock and decode all K
+            // frames; pick the one at `target_frame`'s offset_in_gop.
+            // The `gop_frame_count` from declared_frames may differ
+            // from the on-disk `gop.frame_count` — the on-disk value
+            // is authoritative (it's stamped in the GOP lead-in and
+            // validated by `read_gop_block`).
+            let gop =
+                read_gop_block(&mut self.source, kf_idx as u64)?.ok_or(ZmbzError::EmptyFrame)?;
+            let k = gop.frame_count as usize;
+            let gop_start_frame = kf_idx * k;
+            let offset_in_gop = target_us
+                .saturating_sub(gop_start_frame)
+                .min(k.saturating_sub(1));
+            let frames = decoder.decode_gop_atomic(
+                &gop.video.gop_video_payload,
+                self.header.compression,
+                gop.video.gop_video_uncompressed,
+                gop.video.keyframe_decompressed,
+                k.saturating_sub(1) as u32,
+            )?;
+            return Ok(frames
+                .get(offset_in_gop)
+                .cloned()
+                .unwrap_or_else(|| frames.last().cloned().unwrap()));
+        }
+
+        // Pre-O.9b per-frame path (legacy). The decoder will panic on
+        // a width/height / bpp mismatch with the first keyframe — but
+        // the inner keyframe header carries the authoritative `bpp`,
+        // so any disagreement is real corruption.
         let gop_sz = if index.declared_frames > 0 {
             index.gop_frame_count()
         } else {
@@ -272,12 +376,22 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         }
         Ok(decoded)
     }
+
+    /// §3.2 payload cap reused by `seek_to_frame` for the per-frame
+    /// path. Returns `width × height × bpp_bytes × 4`; the GopBlock
+    /// path has its own internal validation.
+    fn height_bpp4_payload_cap(&self) -> usize {
+        self.header.width as usize
+            * self.header.height as usize
+            * self.header.pixel_format.bpp_bytes()
+            * 4
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::FrameFlags;
+    use crate::frame::{FrameBlock, FrameFlags};
     use crate::header::{
         AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, HEADER_SIZE,
     };
@@ -528,13 +642,31 @@ mod tests {
         let buf = write_zmbc(&frames, true);
 
         let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
-        // First frame is a keyframe per the index.
+        // First frame is a keyframe per the index. The container
+        // dispatcher picks `Frame` here (no GOP_BLOCK bit set on these
+        // test blocks); match into Frame{..} to access the inner flag
+        // byte without breaking the polymorphic return type.
         let f0 = reader.next_frame().unwrap().unwrap();
-        assert_ne!(f0.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
+        match &f0 {
+            ContainerBlock::Frame(f) => {
+                assert_ne!(f.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
+            }
+            other => panic!("expected Frame variant, got {other:?}"),
+        }
         let f1 = reader.next_frame().unwrap().unwrap();
-        assert_eq!(f1.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
+        match &f1 {
+            ContainerBlock::Frame(f) => {
+                assert_eq!(f.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
+            }
+            other => panic!("expected Frame variant, got {other:?}"),
+        }
         let f2 = reader.next_frame().unwrap().unwrap();
-        assert_ne!(f2.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
+        match &f2 {
+            ContainerBlock::Frame(f) => {
+                assert_ne!(f.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
+            }
+            other => panic!("expected Frame variant, got {other:?}"),
+        }
         assert!(reader.next_frame().unwrap().is_none());
     }
 

@@ -33,11 +33,47 @@ pub struct FrameFlags(u8);
 
 impl FrameFlags {
     /// Bit 0 — frame is a keyframe (full framebuffer snapshot).
+    ///
+    /// For [`crate::FrameBlock`]s, this is the only meaningful bit
+    /// and every keyframe is its own block. For [`crate::GopBlock`]s,
+    /// this bit is always set on the lead-in (each GOP opens with a
+    /// keyframe).
     pub const FRAME_FLAG_KEYFRAME: u8 = 0x01;
+    /// Bit 2 — block uses the O.9b GOP-atomic layout ([`crate::GopBlock`])
+    /// rather than the pre-O.9 per-frame [`crate::FrameBlock`] layout.
+    ///
+    /// Used by [`crate::ContainerBlock`] dispatch on a peeked byte 0.
+    /// Pre-O.9 writers never set this bit (their flags byte is in
+    /// `{0x00, 0x01}`), so it's collision-free for forward evolution.
+    ///
+    /// **Bit-namespace split — intentional, do not "consolidate".**
+    /// The same physical bit value (`0x04`) is also used inside the
+    /// inner-ZMBV payload as [`crate::decode::SUB_FILTER_FLAG`]
+    /// (PNG-Sub per-row filter flag on keyframe bodies), but the
+    /// two flags live at **different byte offsets** in the wire
+    /// stream and are interpreted by **different decoders**:
+    ///
+    /// | Flag | Layer | Byte offset of the flag byte |
+    /// |------|-------|------------------------------|
+    /// | `FRAME_FLAG_GOP_BLOCK (0x04)` | Container (lead-in) | byte 0 of the 13-byte FrameBlock / 27-byte GopBlock lead-in |
+    /// | `SUB_FILTER_FLAG (0x04)`      | Inner-ZMBV body    | byte 0 of the inner per-frame payload (i.e. first decompressed byte after the container lead-in) |
+    ///
+    /// A future maintainer who tries to "consolidate" these into a
+    /// single flag value by reading byte 0 of the whole stream as
+    /// both flags simultaneously will create an instant collision
+    /// the moment any inner-ZMBV keyframe sets `SUB_FILTER_FLAG`
+    /// for planar byte-per-channel formats (RGB888 / XRGB8888) or
+    /// for pal8 sub-filtered keyframes. The byte-offset split is
+    /// structural — keep it.
+    pub const FRAME_FLAG_GOP_BLOCK: u8 = 0x04;
     /// All flag bits undefined; the per-frame bit defaults to `false`.
     pub const EMPTY: Self = Self(0);
     /// Convenience constructor for a keyframe-flagged block.
     pub const KEYFRAME: Self = Self(Self::FRAME_FLAG_KEYFRAME);
+    /// Keyframe + GOP-atomic block — the canonical flag byte for a
+    /// [`crate::GopBlock`] (every GOP opens with a keyframe, and the
+    /// block layout is per-GOP).
+    pub const KEYFRAME_GOP: Self = Self(Self::FRAME_FLAG_KEYFRAME | Self::FRAME_FLAG_GOP_BLOCK);
 
     pub fn from_byte(b: u8) -> Self {
         Self(b)
@@ -51,12 +87,29 @@ impl FrameFlags {
         (self.0 & Self::FRAME_FLAG_KEYFRAME) != 0
     }
 
+    /// True iff the GOP-atomic block bit is set (O.9b [`crate::GopBlock`]
+    /// layout). Pre-O.9 [`crate::FrameBlock`]s never set this.
+    pub fn is_gop_block(&self) -> bool {
+        (self.0 & Self::FRAME_FLAG_GOP_BLOCK) != 0
+    }
+
     /// Returns `self` with the keyframe bit flipped to the requested state.
     pub fn with_keyframe(&self, on: bool) -> Self {
         if on {
             Self(self.0 | Self::FRAME_FLAG_KEYFRAME)
         } else {
             Self(self.0 & !Self::FRAME_FLAG_KEYFRAME)
+        }
+    }
+
+    /// Returns `self` with the GOP-atomic block bit flipped to the
+    /// requested state. Used to upgrade a [`crate::FrameBlock`]-shaped
+    /// flags slice into a [`crate::GopBlock`] on construction.
+    pub fn with_gop_block(&self, on: bool) -> Self {
+        if on {
+            Self(self.0 | Self::FRAME_FLAG_GOP_BLOCK)
+        } else {
+            Self(self.0 & !Self::FRAME_FLAG_GOP_BLOCK)
         }
     }
 }
@@ -71,11 +124,10 @@ impl From<FrameFlags> for u8 {
 
 /// One `(video, audio)` lockstep frame block.
 ///
-/// **DEPRECATED (O.9 GOP-atomic redefinition — pending migration).**
-/// New code should use [`crate::KeyframeFrameBlock`] and
-/// [`crate::DeltaFrameBlock`] (and the [`crate::read_gop`] free
-/// function) instead. This struct is retained for one migration turn
-/// so the existing test suite stays green while callers transition.
+/// **Retained for pre-O.9b file compatibility.**
+/// New code should use [`crate::GopBlock`] (and the
+/// [`crate::read_gop_block`] free function) instead. This struct is
+/// retained for backwards compatibility with pre-O.9b files.
 ///
 /// ⚠ Not marked `#[deprecated]` because the `deprecated` lint
 /// cascades into the existing test suite (the project's CI runs with

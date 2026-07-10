@@ -32,9 +32,11 @@
 //! [`CompressionType`] (Zlib or Zstd) before emission.
 
 use byteorder::{LittleEndian, WriteBytesExt};
+use flate2::read::ZlibDecoder as ReadZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use std::io::Write;
+use std::io::{Read, Write};
+use zstd::stream::read::Decoder as ReadZstdDecoder;
 
 use crate::decode::{block_dims_for_bpp, copy_block_raw};
 use crate::error::ZmbzError;
@@ -165,6 +167,64 @@ pub fn sort_palette_by_luma_with_map(palette: &[u8; 768]) -> ([u8; 768], [u8; 25
     (sorted, map_arr)
 }
 
+/// Inverse of [`ZmbvEncoder::compress`] (the `compress` impl method
+/// below): decompress a single inner-ZMBV chunk — the compressed
+/// output of `encode_keyframe` or `encode_delta` — back into its raw
+/// inner bytes. Used by [`ZmbvEncoder::encode_gop_atomic_video`] to
+/// gather per-frame compressed chunks, decompress them, concatenate
+/// uncompressed-byte-for-byte, then re-compress the whole GOP
+/// sequence with one shared zlib/zstd dictionary (per O.9b
+/// [`docs/FORMAT.md`] GOP Block Layout).
+///
+/// Caps the decompressed output at `max_output` bytes: this is the
+/// §3.2 decompression-bomb guard. Any output strictly larger than
+/// the cap is rejected as `InvalidData` (the caller — usually
+/// `encode_gop_atomic_video` — picks the cap to cover the
+/// worst-case `keyframe_decompressed + (K − 1) × framebuffer × 4`,
+/// or some smaller bound such as `chunk.len() × 64`).
+fn decompress_inner_zmbv_chunk(
+    data: &[u8],
+    compression: CompressionType,
+    max_output: usize,
+) -> Result<Vec<u8>, ZmbzError> {
+    match compression {
+        CompressionType::Zlib => {
+            // Read at most max_output+1 bytes so we can detect a
+            // decompression bomb cleanly (output > max_output → reject).
+            let decoder = ReadZlibDecoder::new(data);
+            let mut out = Vec::new();
+            decoder
+                .take(max_output as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(ZmbzError::Io)?;
+            if out.len() > max_output {
+                return Err(ZmbzError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("decompressed output exceeds {max_output} byte limit"),
+                )));
+            }
+            Ok(out)
+        }
+        CompressionType::Zstd => {
+            let decoder = ReadZstdDecoder::new(data).map_err(|e| {
+                ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
+            let mut out = Vec::new();
+            decoder
+                .take(max_output as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(ZmbzError::Io)?;
+            if out.len() > max_output {
+                return Err(ZmbzError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("decompressed output exceeds {max_output} byte limit"),
+                )));
+            }
+            Ok(out)
+        }
+    }
+}
+
 // ── ZmbvEncoder ───────────────────────────────────────────────────────────
 
 /// Stateful ZMBV encoder tracking previous frame + 8 bpp palette.
@@ -252,6 +312,106 @@ impl ZmbvEncoder {
             });
         }
         Ok(())
+    }
+
+    /// One GOP's worth of compressed video bytes — the inner-ZMBV
+    /// per-frame chunks (1 keyframe + `K − 1` deltas) are decompressed,
+    /// concatenated uncompressed-byte-for-byte, and re-compressed with
+    /// the encoder's [`CompressionType`] so the entire GOP shares one
+    /// zlib/zstd dictionary — typically 12–25% tighter than per-frame
+    /// compression on screencast content (see [`docs/FORMAT.md`](../docs/FORMAT.md)
+    /// GOP Block Layout per O.9b).
+    ///
+    /// `frames[0]` is encoded as a keyframe (passing `palette` for the
+    /// 8 bpp case) and `frames[1..K]` as deltas against the keyframe
+    /// running state on `self.prev_frame`. `frames.len()` must be
+    /// `≥ 1`; an empty `frames` slice returns [`ZmbzError::EmptyFrame`].
+    ///
+    /// The returned [`GopVideoStream`] exposes the on-disk payload
+    /// (`gop_video_payload`), the keyboard-boundary split
+    /// (`keyframe_decompressed` = bytes within `gop_video_uncompressed`
+    /// consumed by the keyframe body), and the §3.2 bomb caps
+    /// (`gop_video_compressed` and `gop_video_uncompressed`). The
+    /// caller combines this video side with the audio side
+    /// ([`crate::gop_block::GopAudioStream`]) to build a
+    /// [`crate::gop_block::GopBlock`] — audio tooling lives outside
+    /// `zmbv-core` (the core lib has no FLAC encoder/decoder
+    /// dependency).
+    ///
+    /// The encoder's `prev_frame` is left in the state that frame
+    /// `K − 1`'s delta applied — i.e. ready to start the next GOP
+    /// `encode_keyframe` call without re-decoding from frame `0`.
+    ///
+    /// §3.2 parser-safety: the produced `gop_video_uncompressed`
+    /// equals `Σ raw_per_frame_chunk.len()`; the encoder does NOT
+    /// cap the GOP's video size, that's the caller's job (it must
+    /// cover the worst-case `keyframe_decompressed + (K − 1) × framebuffer × 4`).
+    pub fn encode_gop_atomic_video(
+        &mut self,
+        frames: &[&[u8]],
+        palette: Option<&[u8; 768]>,
+    ) -> Result<crate::gop_block::GopVideoStream, ZmbzError> {
+        if frames.is_empty() {
+            return Err(ZmbzError::EmptyFrame);
+        }
+
+        // 1. Encode each frame individually via the existing per-frame
+        //    pipeline; collect the compressed inner-ZMBV chunks.
+        let mut compressed_chunks: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
+        for (i, frame) in frames.iter().enumerate() {
+            let chunk = if i == 0 {
+                self.encode_keyframe(frame, palette)?
+            } else {
+                self.encode_delta(frame)?
+            };
+            compressed_chunks.push(chunk);
+        }
+
+        // 2. Decompress each chunk back to its raw inner bytes. The
+        //    decompressed bytes ARE the per-frame inner-ZMBV body
+        //    (keyframe body has flags + optional palette + pixels;
+        //    delta body has flags + opcode stream). Boundaries
+        //    between adjacent frames' bodies are subsequently walked
+        //    by [`crate::ZmbvDecoder::decode_gop_atomic`].
+        let mut raw_frames: Vec<Vec<u8>> = Vec::with_capacity(compressed_chunks.len());
+        for chunk in &compressed_chunks {
+            // §3.2 bomb cap: docs-declared worst-case per inner-ZMBV chunk is
+            // `framebuffer × 4` (a delta with raw-block fallbacks or a pal8 planar
+            // keyframe body). Anything strictly larger than the cap is rejected
+            // as `InvalidData`. The previous cap (`chunk.len() × 64.max(1 MB)`)
+            // was the LEGACY per-FrameBlock cap — it rejected valid high-res
+            // deltas (e.g. 1920×1080 pal8 → ~8 MB).
+            let max_output =
+                ((self.width as usize) * (self.height as usize) * self.bppb).saturating_mul(4);
+            raw_frames.push(decompress_inner_zmbv_chunk(
+                chunk,
+                self.compression,
+                max_output,
+            )?);
+        }
+
+        // 3. Compute keyframe_decompressed + concatenate uncompressed-
+        //    byte-for-byte into the GOP-atomic raw buffer.
+        let keyframe_decompressed = raw_frames[0].len() as u32;
+        let total_uncompressed: usize = raw_frames.iter().map(|v| v.len()).sum();
+        let mut raw_gop = Vec::with_capacity(total_uncompressed);
+        for raw in &raw_frames {
+            raw_gop.extend_from_slice(raw);
+        }
+        let gop_video_uncompressed = raw_gop.len() as u32;
+
+        // 4. Re-compress the concatenation with the encoder's
+        //    [`CompressionType`] so the entire GOP shares one
+        //    zlib/zstd dictionary.
+        let gop_video_payload = self.compress(&raw_gop)?;
+        let gop_video_compressed = gop_video_payload.len() as u32;
+
+        Ok(crate::gop_block::GopVideoStream {
+            gop_video_compressed,
+            gop_video_uncompressed,
+            keyframe_decompressed,
+            gop_video_payload,
+        })
     }
 
     /// Emit a compressed inner ZMBV payload.

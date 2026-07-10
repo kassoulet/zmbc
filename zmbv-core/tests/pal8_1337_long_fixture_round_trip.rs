@@ -47,7 +47,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crc32c::crc32c;
-use zmbv_core::{PixelFormat, SeekableZmbcReader, ZmbvDecoder};
+use zmbv_core::{ContainerBlock, PixelFormat, SeekableZmbcReader, ZmbvDecoder};
 
 // ── layout ───────────────────────────────────────────────────────────────
 //
@@ -127,9 +127,25 @@ fn encoder_run() -> Command {
 }
 
 // ── Temp-dir with Drop cleanup ──────────────────────────────────────────
+//
+// Mirrors `zmbc-encoder::TempDir` but does NOT install a signal
+// handler or hold a cross-process registry — tests run in their own
+// process and never see SIGINT-induced concurrent Drops. The
+// `Option<PathBuf>` + `take()` pattern is retained for double-Drop
+// safety against concurrent unwinding during panics.
+//
+// The prefix uses `zmbv_test_` instead of `zmbv_` so the encoder's
+// startup sweep (which matches BOTH prefixes) cleans test orphans
+// alongside encoder orphans.
 
 struct TestTempDir {
-    path: PathBuf,
+    /// `Some` until `Drop` fires; `take()` defends against
+    /// double-Drop from concurrent unwinding during panics. The
+    /// encoder's `TempDir::path: Option<PathBuf>` pairs this with a
+    /// process-global registry so SIGINT can't double-clean; tests
+    /// don't install a signal handler so the take() alone is
+    /// sufficient symmetry.
+    path: Option<PathBuf>,
     keep: bool,
 }
 
@@ -137,7 +153,7 @@ impl TestTempDir {
     fn new(prefix: &str) -> Self {
         let pid = std::process::id();
         let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("zmbv_{prefix}_{pid}_{counter}"));
+        let path = std::env::temp_dir().join(format!("zmbv_test_{prefix}_{pid}_{counter}"));
         let keep = std::env::var_os("ZMBV_KEEP_TMP").is_some();
         std::fs::create_dir_all(&path).expect("create test temp dir");
         if keep {
@@ -146,7 +162,19 @@ impl TestTempDir {
                 path.display()
             );
         }
-        Self { path, keep }
+        Self {
+            path: Some(path),
+            keep,
+        }
+    }
+
+    /// Reference to the directory path. Mirrors `TempDir::path` for
+    /// symmetry; panics on post-Drop access (debug builds surface
+    /// the bug, release builds return `&Path::new("")`).
+    fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("TestTempDir::path() called after drop")
     }
 }
 
@@ -155,10 +183,13 @@ impl Drop for TestTempDir {
         if self.keep {
             return;
         }
-        if let Err(e) = std::fs::remove_dir_all(&self.path) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        if let Err(e) = std::fs::remove_dir_all(&path) {
             eprintln!(
                 "[zmbv-test] warning: failed to clean temp dir {}: {e}",
-                self.path.display()
+                path.display()
             );
         }
     }
@@ -333,16 +364,54 @@ fn decode_frame0_rgba(path: &Path, expected_frames: u32) -> Vec<u8> {
         .expect("frame 0 present despite header.frame_count > 0");
     let mut decoder =
         ZmbvDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
-    let frame = decoder
-        .decode(&block.video_payload, header.compression)
-        .expect("decode frame 0 payload");
+    // O.9b polymorphic dispatch: a `Frame` variant decodes via
+    // `block.video_payload` directly; a `Gop` variant decodes the
+    // entire GOP and returns the first frame's RGBA. The producer
+    // (CLI Mode 0/1) writes one of the two layouts — the dispatcher
+    // here matches whichever landed on disk.
+    let frame_pixels = match &block {
+        ContainerBlock::Frame(fb) => {
+            decoder
+                .decode(&fb.video_payload, header.compression)
+                .expect("decode frame 0 payload (FrameBlock path)")
+                .pixels
+        }
+        ContainerBlock::Gop(gb) => {
+            let mut dec = ZmbvDecoder::new_with_pixel_format(
+                header.width,
+                header.height,
+                header.pixel_format,
+            );
+            let frames = dec
+                .decode_gop_atomic(
+                    &gb.video.gop_video_payload,
+                    header.compression,
+                    gb.video.gop_video_uncompressed,
+                    gb.video.keyframe_decompressed,
+                    gb.frame_count.saturating_sub(1) as u32,
+                )
+                .expect("decode frame 0 payload (GopBlock path)");
+            frames[0].pixels.clone()
+        }
+        // `ContainerBlock` is `#[non_exhaustive]` to reserve the right
+        // to add new wire layouts in a forward-compatible way
+        // (e.g. a B-frame GOP shape). Today's writer only emits
+        // `Frame` or `Gop`, so the wildcard is dead weight in
+        // practice — but we keep it explicit rather than
+        // `unreachable!()` so adding a new variant doesn't blow up
+        // the integration test prematurely.
+        _ => panic!(
+            "decode_frame0_rgba: unknown ContainerBlock variant — \
+                 forward-incompatible writer?"
+        ),
+    };
     assert_eq!(
-        frame.pixels.len(),
+        frame_pixels.len(),
         EXPECTED_RGBA_BYTES,
         "decoded RGBA size = {}, want {EXPECTED_RGBA_BYTES} ({EXPECTED_W}x{EXPECTED_H}x4)",
-        frame.pixels.len()
+        frame_pixels.len()
     );
-    frame.pixels
+    frame_pixels
 }
 
 /// Find the index of the first byte that differs between two equal-
@@ -426,7 +495,7 @@ fn pal8_1337_long_fixture_round_trip_byte_matches_golden_in_both_modes() {
     // round-trip continues to validate against the same ffmpeg-derived
     // golden generated from the source's frame 0.
     let tmp = TestTempDir::new("pal8_roundtrip");
-    let clipped = tmp.path.join("1337_30f.mkv");
+    let clipped = tmp.path().join("1337_30f.mkv");
     // Fail fast if the committed fixture is shorter than WINDOW_FRAMES
     // — e.g. someone commits a 25-frame `1337_long_fixture.mkv` and
     // would otherwise silently produce a 25-frame clip, falsifying
@@ -445,7 +514,7 @@ fn pal8_1337_long_fixture_round_trip_byte_matches_golden_in_both_modes() {
     // (instead of mid-encode).
     let expected_frames = fixture_frame_count(&clipped);
     for mode in [0u8, 1u8] {
-        let out = tmp.path.join(format!("1337_long_m{mode}.zmbc"));
+        let out = tmp.path().join(format!("1337_long_m{mode}.zmbc"));
         run_encoder_pack(&clipped, &out, mode);
         let decoded = decode_frame0_rgba(&out, expected_frames);
         let decoded_crc = crc32c(&decoded);

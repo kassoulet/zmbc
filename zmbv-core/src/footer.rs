@@ -6,10 +6,9 @@
 //!
 //! ```text
 //! [Index Array: M entries × 4 bytes]
-//!   u32 LE  Size of this GOP's keyframe block (in bytes, including the
-//!           21-byte KeyframeFrameBlock lead-in + gop_video_compressed +
-//!           keyframe_audio payload + sum over Δ=1..N-1 of (5-byte
-//!           DeltaFrameBlock lead-in + Δ_audio_payload))
+//!   u32 LE  Size of this GOP's GOPBlock (in bytes, including the
+//!           27-byte GopBlock lead-in + gop_video_compressed payload +
+//!           gop_audio_compressed payload)
 //!
 //! [Trailer: 16 bytes, at the very end of the file]
 //!   u64 LE  index_start  (absolute offset where the Index Array begins)
@@ -17,15 +16,14 @@
 //!   u32     Footer Magic  (ASCII "ZIDX")
 //! ```
 //!
-//! With the post-O.9/O.9a per-GOP-atomic format, every index entry is the
-//! on-disk byte size of an entire GOP unit (1 `KeyframeFrameBlock` +
-//! `N − 1` `DeltaFrameBlock`s). The reader computes each GOP's on-disk
-//! byte offset by cumulative-sum of preceding sizes; there is no per-entry
-//! `offset` or `is_keyframe` field on disk. The request
-//! `nearest_prior_keyframe(frame N)` has moved up to the higher-level
-//! [`crate::seekable::SeekableZmbcReader`] because the answer depends on
-//! the implied GOP size in frames (derived from `header.frame_count` and
-//! `index.entries.len()` per O.9a).
+//! With the post-O.9b per-GOP-atomic format, every index entry is the
+//! on-disk byte size of an entire GOP unit (one [`crate::GopBlock`]).
+//! The reader computes each GOP's on-disk byte offset by cumulative-sum
+//! of preceding sizes; there is no per-entry `offset` or `is_keyframe`
+//! field on disk. The request `nearest_prior_keyframe(frame N)` has
+//! moved up to the higher-level [`crate::seekable::SeekableZmbcReader`]
+//! because the answer depends on the implied GOP size in frames (derived
+//! from `header.frame_count` and `index.entries.len()` per O.9a).
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -55,11 +53,10 @@ pub const TRAILER_SIZE: usize = 16;
 /// One row of the per-GOP footer index.
 ///
 /// `keyframe_block_size` is the on-disk byte size of an entire GOP unit:
-/// the `KeyframeFrameBlock` (21-byte lead-in + `gop_video_compressed`
-/// bytes + `keyframe_audio` bytes) plus each of the GOP's `N − 1`
-/// `DeltaFrameBlock`s (5-byte lead-in + `audio_size` bytes each).
-/// Reader computes the on-disk offset of GOP `j` as
-/// `HEADER_SIZE + Σ entries[i].keyframe_block_size` for `i in 0..j`.
+/// the `GopBlock` (27-byte lead-in + `gop_video_compressed` bytes +
+/// `gop_audio_compressed` bytes). The reader computes the on-disk offset
+/// of GOP `j` as `HEADER_SIZE + Σ entries[i].keyframe_block_size` for
+/// `i in 0..j`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexEntry {
     pub keyframe_block_size: u32,

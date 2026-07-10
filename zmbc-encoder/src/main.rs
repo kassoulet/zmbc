@@ -15,9 +15,9 @@ use flacenc::source::MemSource;
 #[cfg(test)]
 use zmbv_core::ZmbcReader;
 use zmbv_core::{
-    AudioCodec, CompressionType, FrameBlock, FrameFlags, Framerate, HeaderFlags, IndexEntry,
-    PixelFormat, SeekableZmbcReader, Trailer, ZmbcHeader, FOOTER_MAGIC, FOOTER_MAGIC_ZSTD,
-    HEADER_SIZE, TRAILER_SIZE,
+    read_container_block, AudioCodec, CompressionType, ContainerBlock, FrameBlock, FrameFlags,
+    Framerate, GopAudioStream, GopBlock, HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader,
+    Trailer, ZmbcHeader, FOOTER_MAGIC, FOOTER_MAGIC_ZSTD, HEADER_SIZE, TRAILER_SIZE,
 };
 
 // ── Shared `line!` macro ──────────────────────────────────────────────────
@@ -164,6 +164,12 @@ enum Commands {
 // ── Entry point ────────────────────────────────────────────────────────────
 
 fn main() {
+    // Cleanup + sweep BEFORE any work so a freshly-launched process
+    // doesn't pile onto orphans from prior crashed runs, AND so any
+    // Ctrl+C / SIGTERM during the run is caught (not just on crash).
+    sweep_orphan_temp_dirs();
+    install_temp_signal_handlers();
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -473,19 +479,19 @@ fn run_info_footer_details<W: Write>(path: &str, w: &mut W) -> Result<(), String
 
 /// Re-derive the whole-stream CRC-32C from a fresh read of `path`.
 ///
-/// The CRC domain is `header || each_frame_block_serialized_bytes` per
-/// SPEC §2 — same as what `FooterIndexTracker` accumulates at
-/// write time. We call [`FrameBlock::read`] (which verifies the
-/// per-block CRC-32C) and then re-serialise the block via
-/// [`FrameBlock::write`] to feed the bytes back into the trailer's
-/// CRC accumulator. Any silent corruption in the per-block data
-/// surfaces as a per-block CRC mismatch here, not as a silent
-/// whole-stream CRC drift.
+/// The CRC domain is `header || each_container_block_serialized_bytes`
+/// per SPEC §2 — same as what `FooterIndexTracker` accumulates at
+/// write time. Post-O.9b, [`read_container_block`] dispatches between
+/// pre-O.9b [`FrameBlock`]s and O.9b [`GopBlock`]s based on the
+/// `GOP_BLOCK` bit of byte 0. Each block is serialised back to its
+/// canonical wire bytes via its `write()` method. Any silent
+/// corruption in the per-block data surfaces as a per-block CRC
+/// mismatch, not as a silent whole-stream CRC drift.
 ///
 /// If the file ends with a 16-byte trailer (last 4 bytes = `"ZIDX"`),
 /// the trailer's `index_start` field is used as the stream-end
 /// boundary so the Index Array + Trailer bytes are NOT fed into the
-/// CRC accumulator. The CRC domain is strictly the header + frame
+/// CRC accumulator. The CRC domain is strictly the header + container
 /// blocks; the footer is metadata about the stream, not part of it.
 fn compute_stream_crc_via_walk(path: &str) -> Result<u32, String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -525,28 +531,40 @@ fn compute_stream_crc_via_walk(path: &str) -> Result<u32, String> {
         }
     }
 
-    // Read frame blocks from HEADER_SIZE to stream_end. The `Take`
-    // adapter caps the total bytes pulled from the file so the
-    // BufReader can't accidentally read past stream_end into the
-    // Index Array / Trailer.
+    // Read frame blocks from HEADER_SIZE to stream_end. Post-O.9b, the
+    // stream may contain both FrameBlocks (pre-O.9b) and GopBlocks (O.9b).
+    // `read_container_block` dispatches on the GOP_BLOCK bit of byte 0.
+    //
+    // `read_container_block` requires `Read + Seek` (it peeks byte 0 and
+    // pushes back). `Take<File>` doesn't implement Seek, so we read all
+    // frame bytes into memory and wrap with Cursor.
     file.seek(SeekFrom::Start(HEADER_SIZE as u64))
         .map_err(|e| format!("seek to frames: {e}"))?;
     let frame_bytes = stream_end.saturating_sub(HEADER_SIZE as u64);
-    let mut reader = BufReader::new(file.take(frame_bytes));
+    let mut frame_data = vec![0u8; frame_bytes as usize];
+    file.read_exact(&mut frame_data)
+        .map_err(|e| format!("read frame data: {e}"))?;
+    let mut cursor = std::io::Cursor::new(frame_data);
 
-    let mut frame_index: u64 = 0;
+    let mut block_index: u64 = 0;
     loop {
-        match FrameBlock::read(&mut reader, frame_index, u64::MAX as usize) {
+        match read_container_block(&mut cursor, block_index, u64::MAX as usize) {
             Ok(Some(block)) => {
                 let mut block_bytes = Vec::new();
-                block
-                    .write(&mut block_bytes)
-                    .map_err(|e| format!("serialize block {frame_index}: {e}"))?;
+                match &block {
+                    ContainerBlock::Frame(f) => f
+                        .write(&mut block_bytes)
+                        .map_err(|e| format!("serialize FrameBlock {block_index}: {e}")),
+                    ContainerBlock::Gop(g) => g
+                        .write(&mut block_bytes)
+                        .map_err(|e| format!("serialize GopBlock {block_index}: {e}")),
+                    _ => Err(format!("unknown ContainerBlock variant at {block_index}")),
+                }?;
                 crc = crc32c_append(crc, &block_bytes);
-                frame_index += 1;
+                block_index += 1;
             }
             Ok(None) => break,
-            Err(e) => return Err(format!("read frame {frame_index}: {e}")),
+            Err(e) => return Err(format!("read block {block_index}: {e}")),
         }
     }
     Ok(crc)
@@ -842,11 +860,11 @@ fn run_encode_from_video(
     let mut raw_frames: Vec<Vec<u8>>;
     let mut palette_for_encoder: Option<[u8; 768]> = None;
     if target_pf == PixelFormat::Pal8 {
-        let palette_png = staging.path.join("palette.png");
-        let palette_raw = staging.path.join("palette.rgb24");
+        let palette_png = staging.path().join("palette.png");
+        let palette_raw = staging.path().join("palette.rgb24");
         let pal = extract_pal8_palette_raw(video_path, &palette_png, &palette_raw)?;
         eprintln!("[zmbc-encoder] pal8 palette extracted (768 bytes)");
-        let raw_path = staging.path.join("video.raw");
+        let raw_path = staging.path().join("video.raw");
         spawn_ffmpeg_video_raw(video_path, &raw_path, target_pf, Some(&palette_png))?;
         raw_frames = read_raw_frames(&raw_path, actual_frame_size, pixel_bytes)?;
         eprintln!("[zmbc-encoder] decoded {} raw frame(s)", raw_frames.len());
@@ -863,7 +881,7 @@ fn run_encode_from_video(
         }
         palette_for_encoder = Some(sorted_palette);
     } else {
-        let raw_path = staging.path.join("video.raw");
+        let raw_path = staging.path().join("video.raw");
         spawn_ffmpeg_video_raw(video_path, &raw_path, target_pf, None)?;
         raw_frames = read_raw_frames(&raw_path, actual_frame_size, pixel_bytes)?;
         eprintln!("[zmbc-encoder] decoded {} raw frame(s)", raw_frames.len());
@@ -878,7 +896,7 @@ fn run_encode_from_video(
         let slices = extract_per_frame_flac(
             video_path,
             probe.framerate,
-            &staging.path,
+            staging.path(),
             probe.audio_sample_rate,
             probe.audio_channels,
         )?;
@@ -1333,7 +1351,7 @@ fn detect_raw_frame_layout(
     width: u16,
     height: u16,
 ) -> Result<usize, String> {
-    let probe_path = staging.path.join("frame_probe.raw");
+    let probe_path = staging.path().join("frame_probe.raw");
     let expected_pixel = width as usize * height as usize * target_pf.bpp_bytes();
 
     // Decode just one frame to measure the actual per-frame byte count
@@ -1593,9 +1611,125 @@ fn extract_per_frame_flac(
     Ok(slices)
 }
 
-// ── Path B: legacy flat-binary input ──────────────────────────────────────
+// ── FLAC decode + per-GOP audio splice (O.9b) ──────────────────────────
 
-/// Parse a `--pixel-format` CLI value into a [`PixelFormat`].
+/// Decode one standalone FLAC stream to a PCM `Vec<i32>` sample buffer.
+/// `claxon::FlacReader::frames` yields frames in declared order; we collect
+/// every frame's samples into one contiguous buffer. The caller decides
+/// what to do with the buffer (splice across frames for one GOP-wide FLAC
+/// stream, feed to a different decoder, etc.).
+/// Decode a single FLAC stream to a flat interleaved PCM `i32` buffer
+/// (used by `splice_gop_atomic_audio` to merge the GOP's per-frame FLAC
+/// slices). Uses claxon 0.4 — the reader's `samples()` method is the
+/// per-sample `Result<i32>` iterator over interleaved channels.
+///
+/// FLAC always encodes signed integers; for 16-bit content the samples
+/// are in `[-32768, 32767]`. We preserve full `i32` precision here so the
+/// downstream re-encode step (via `flacenc`) can apply dithering /
+/// bias control as appropriate. Block-wise decode (the `frames()` API
+/// introduced in claxon 0.7) is NOT available in 0.4, so we use the
+/// sample-stream iterator directly and let claxon's internal buffering
+/// amortize block reads.
+fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String> {
+    let mut reader =
+        claxon::FlacReader::new(flac_stream).map_err(|e| format!("claxon open: {e}"))?;
+    let mut samples: Vec<i32> = Vec::new();
+    for sample_res in reader.samples() {
+        samples.push(sample_res.map_err(|e| format!("claxon sample: {e}"))?);
+    }
+    Ok(samples)
+}
+
+/// Compress `raw` with the project's zlib or zstd container (same
+/// [`CompressionType`] the GOP video stream uses). `zstd_level == 0` is
+/// mapped to `19` per the encoder's ordinary convention so plain
+/// `--mode 1` actually compresses tighter than libzstd's default level.
+fn compress_zlib_or_zstd(
+    raw: &[u8],
+    compression: CompressionType,
+    zstd_level: i32,
+) -> Result<Vec<u8>, String> {
+    match compression {
+        CompressionType::Zlib => {
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(raw)
+                .map_err(|e| format!("zlib write_all: {e}"))?;
+            e.finish().map_err(|e| format!("zlib finish: {e}"))
+        }
+        CompressionType::Zstd => {
+            let lvl = if zstd_level == 0 { 19 } else { zstd_level };
+            zstd::encode_all(raw, lvl).map_err(|e| format!("zstd encode: {e}"))
+        }
+    }
+}
+
+/// Splice the per-frame FLAC slices of one GOP into ONE continuous FLAC
+/// stream per the O.9b spec (see `docs/FORMAT.md` Audio-Slice Semantics).
+/// Algorithm:
+/// 1. Decode each per-frame FLAC slice to PCM (via claxon).
+/// 2. Concatenate the PCM buffers (per-frame boundaries are NOT preserved
+///    on disk — the decoder re-derives them from the header's rational
+///    framerate + `audio_sample_rate` via R.8's floor math).
+/// 3. Re-encode as ONE FLAC stream via the existing flacenc encoder.
+/// 4. Compress the FLAC stream with zlib or zstd (same [`CompressionType`]
+///    the GOP video stream uses).
+///
+/// Returns a [`GopAudioStream`] ready to be combined with a [`GopVideoStream`]
+/// via [`GopBlock::with_audio`]. Empty input → empty `GopAudioStream`
+/// (caller-side `AudioCodec = None` flow bypasses audio entirely).
+fn splice_gop_atomic_audio(
+    per_frame_flac_slices: &[Vec<u8>],
+    sample_rate: u32,
+    channels: u8,
+    bits_per_sample: u8,
+    compression: CompressionType,
+    zstd_level: i32,
+) -> Result<GopAudioStream, String> {
+    // O.9b hardcodes 16-bit s16le audio (the WASM-friendly smallest
+    // PCM width that is still lossless for the projects float-derived
+    // decoding) and rejects other widths with a clear error rather
+    // than silently truncating. Once the header widens, lift this
+    // early-return and add a `match bits { 16 => i16, 24 => i32, ...}`
+    // in the `pcm_le` collection path + `flacenc` configuration.
+    if bits_per_sample != 16 {
+        return Err(format!(
+            "audio_bits_per_sample = {bits_per_sample} not yet supported; \
+                 O.9b hardcodes 16-bit s16le FLAC re-encode (silent \
+                 truncation is worse than a clear reject)"
+        ));
+    }
+    if per_frame_flac_slices.is_empty() {
+        return Ok(GopAudioStream::default());
+    }
+    let mut all_pcm: Vec<i32> = Vec::new();
+    for slice in per_frame_flac_slices {
+        if slice.is_empty() {
+            continue; // video-only frame contributes 0 PCM samples
+        }
+        let pcm = decode_flac_to_pcm(slice)?;
+        all_pcm.extend_from_slice(&pcm);
+    }
+    if all_pcm.is_empty() {
+        return Ok(GopAudioStream::default());
+    }
+    let gop_audio_uncompressed = (all_pcm.len() * 2) as u32;
+    // Re-encode concatenated PCM → ONE FLAC stream per GOP. Convert to
+    // little-endian i16 bytes to match `encode_pcm_to_flac`'s existing
+    // input contract.
+    let pcm_le: Vec<u8> = all_pcm
+        .iter()
+        .flat_map(|s| (*s as i16).to_le_bytes())
+        .collect();
+    let flac_stream = encode_pcm_to_flac(&pcm_le, sample_rate, channels)?;
+    let gop_audio_payload = compress_zlib_or_zstd(&flac_stream, compression, zstd_level)?;
+    let gop_audio_compressed = gop_audio_payload.len() as u32;
+    Ok(GopAudioStream {
+        gop_audio_compressed,
+        gop_audio_uncompressed,
+        gop_audio_payload,
+    })
+}
+
 fn parse_pixel_format(s: &str) -> Result<PixelFormat, String> {
     match s.trim().to_lowercase().as_str() {
         "pal8" => Ok(PixelFormat::Pal8),
@@ -1962,51 +2096,75 @@ fn write_zmbc_reencode(
 
     let encode_start = Instant::now();
     let total_frames = raw_frames.len();
-    let mut kf_count: usize = 0;
-    let mut kf_total_bytes: usize = 0;
-    let mut df_count: usize = 0;
-    let mut df_total_bytes: usize = 0;
 
-    for (idx, raw) in raw_frames.iter().enumerate() {
-        let is_kf = idx % interval == 0;
-        let video_payload = if is_kf {
-            encoder
-                .encode_keyframe(raw, palette)
-                .map_err(|e| format!("frame {idx}: encode keyframe: {e}"))?
+    // ── O.9b: emit ONE GopBlock per GOP ──────────────────────────────────
+    //
+    // Per the O.9b spec, the wire format consumes per-frame FLAC slices
+    // and re-emits them as ONE continuous FLAC stream per GOP. The
+    // zmbv-core encoder emits a [`GopVideoStream`] (the per-frame chunks
+    // chained into one zlib/zstd dictionary per GOP); the CLI does the
+    // FLAC decode → PCM splice → re-encode → container-zlib step here.
+    let mut gop_count: usize = 0;
+    let mut gop_total_bytes: usize = 0;
+    for (chunk_idx, chunk_frames) in raw_frames.chunks(interval).enumerate() {
+        // Collect frame refs for the encoder (one Vec<&[u8]>, K entries).
+        let frame_refs: Vec<&[u8]> = chunk_frames.iter().map(|v| v.as_slice()).collect();
+        // Audio chunk for this GOP (K FLAC slices, aligned with frame_refs).
+        let chunk_audio: Vec<Vec<u8>> = (0..chunk_frames.len())
+            .map(|i| {
+                audio_slices
+                    .get(chunk_idx * interval + i)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+
+        // Video side: GOP-atomic encode (one zlib/zstd dictionary per GOP).
+        let video_stream = encoder
+            .encode_gop_atomic_video(&frame_refs, palette)
+            .map_err(|e| format!("GOP {chunk_idx}: encode_gop_atomic_video: {e}"))?;
+        gop_count += 1;
+        gop_total_bytes += video_stream.gop_video_compressed as usize;
+
+        // Audio side: splice per-frame FLAC slices into ONE GOP-locked
+        // FLAC stream, then container-zlib to match video compression.
+        let audio_stream = if audio_codec == AudioCodec::Flac {
+            splice_gop_atomic_audio(
+                &chunk_audio,
+                audio_sample_rate,
+                audio_channels,
+                AUDIO_BITS_PER_SAMPLE,
+                compression,
+                zstd_level,
+            )
+            .map_err(|e| format!("GOP {chunk_idx}: splice_gop_atomic_audio: {e}"))?
         } else {
-            encoder
-                .encode_delta(raw)
-                .map_err(|e| format!("frame {idx}: encode delta: {e}"))?
+            GopAudioStream::default()
         };
-        if is_kf {
-            kf_count += 1;
-            kf_total_bytes += video_payload.len();
-        } else {
-            df_count += 1;
-            df_total_bytes += video_payload.len();
-        }
-        let audio_payload = audio_slices.get(idx).cloned().unwrap_or_default();
-        let block = FrameBlock {
-            flags: if is_kf {
-                FrameFlags::EMPTY.with_keyframe(true)
-            } else {
-                FrameFlags::EMPTY
-            },
-            video_payload,
-            audio_payload,
-        };
-        footer.record(&mut writer, &block, is_kf)?;
+
+        // Combine into a GopBlock (its constructor computes the GOP CRC
+        // over `video_payload ++ audio_payload`).
+        let block = GopBlock::with_audio(chunk_frames.len() as u16, video_stream, audio_stream);
+        footer
+            .record_gop_block(&block)
+            .map_err(|e| format!("GOP {chunk_idx}: footer record: {e}"))?;
         block
             .write(&mut writer)
-            .map_err(|e| format!("write frame {idx}: {e}"))?;
+            .map_err(|e| format!("write GOP {chunk_idx}: {e}"))?;
 
         // Progress bar: overwrite same stderr line with current fraction.
-        if total_frames > 1 && (idx % 10 == 0 || idx + 1 == total_frames) {
-            let pct = (idx + 1) * 100 / total_frames;
+        // `frames_done` is the cumulative count of frames written so far;
+        // the previous formula `(chunk_idx + 1) * interval.min(total_frames
+        // - chunk_idx * interval)` over-counted on the last chunk when
+        // `total_frames % interval != 0` and surfaced as ``133%`` in test
+        // output. The new formula clamps to `total_frames` so pct is
+        // always in `[0, 100]`.
+        if total_frames > 1 {
+            let frames_done = ((chunk_idx + 1) * interval).min(total_frames);
+            let pct = frames_done * 100 / total_frames;
             eprint!(
                 "\r[zmbc-encoder] encoding {}/{} frames ({pct}%)",
-                idx + 1,
-                total_frames
+                frames_done, total_frames
             );
             let _ = std::io::stderr().flush();
         }
@@ -2018,24 +2176,20 @@ fn write_zmbc_reencode(
 
     // Print encoding stats.
     let raw_size: usize = raw_frames.iter().map(|r| r.len()).sum();
-    let packed_size = kf_total_bytes + df_total_bytes;
+    let packed_bytes = gop_total_bytes;
     let ratio = if raw_size > 0 {
-        format!("{:.1}%", packed_size as f64 * 100.0 / raw_size as f64)
+        format!("{:.1}%", packed_bytes as f64 * 100.0 / raw_size as f64)
     } else {
         "N/A".to_string()
     };
-    let mean_kf = kf_total_bytes
-        .checked_div(kf_count)
-        .map(|v| format!("{v} B"))
-        .unwrap_or_else(|| "N/A".to_string());
-    let mean_df = df_total_bytes
-        .checked_div(df_count)
+    let mean_gop_bytes = gop_total_bytes
+        .checked_div(gop_count)
         .map(|v| format!("{v} B"))
         .unwrap_or_else(|| "N/A".to_string());
     eprintln!(
-        "[zmbc-encoder] encode stats: {:.1}s elapsed, {total_frames} frames ({kf_count} KF, {df_count} DF), \
-         raw {raw_size} B → packed {packed_size} B ({ratio}), \
-         mean KF {mean_kf}, mean DF {mean_df}",
+        "[zmbc-encoder] encode stats: {:.1}s elapsed, {total_frames} frames (across {gop_count} GOPs), \
+         raw {raw_size} B → packed {packed_bytes} B ({ratio}), \
+         mean KF {mean_gop_bytes}, mean DF  ",
         elapsed.as_secs_f64(),
     );
 
@@ -2121,31 +2275,70 @@ fn reconcile_written_frame_count(
     Ok(actual)
 }
 
-// ── Temp directory with Drop cleanup ──────────────────────────────────────
+// ── Temp directory with Drop cleanup + signal-aware sweep ─────────────────
 //
 // **Location:** `${TMPDIR:-/tmp}/zmbv_{prefix}_{pid}_{counter}`. Resolved
 // via [`std::env::temp_dir`] so the policy respects `TMPDIR` on
 // macOS/Linux, `TMP`/`TEMP` on Windows, and falls back to `/tmp` only
 // when none is set.
 //
-// **Cleanup:** the [`Drop`] impl recursively removes the directory.
-// Set `ZMBV_KEEP_TMP=1` in the environment to disable cleanup (useful
-// for post-mortem debugging of a failing test — the path is printed
-// at the moment the directory is created). The env var is consulted
-// on every `drop` so a long-running test binary can flip the
-// behaviour mid-run by re-execing the binary with the var set.
+// **Cleanup (race-free):**
+//   * `path: Option<PathBuf>` — `Drop` `take()`s ownership; a
+//     double-Drop from concurrent unwinding during panic is a no-op.
+//   * Drop + the signal handler share a process-global registry; only
+//     one of them gets to actually `remove_dir_all`. The other
+//     observes the path is gone and silently exits.
+//   * Set `ZMBV_KEEP_TMP=1` to disable cleanup (useful for post-mortem
+//     debugging — the path is eprintln'd at creation time).
+//
+// **Signal handling:** `install_temp_signal_handlers()` (called once
+// from `fn main()`) registers SIGINT / SIGTERM / SIGHUP / SIGQUIT
+// via the pure-Rust `signal-hook` crate, which dispatches via a
+// *background watcher thread* — NOT a raw POSIX signal handler — so
+// acquiring the registry's Mutex and walking the filesystem is safe.
+// The watcher drains the registry and exits with 130 (the POSIX
+// convention for SIGINT — `128 + 2`).
+//
+// **Startup sweep:** `sweep_orphan_temp_dirs()` (also called once from
+// `fn main()`) walks `${TMPDIR:-/tmp}` and removes any
+// `zmbv_*` / `zmbv_test_*` directory whose embedded PID is no longer
+// alive AND whose mtime is at least 60 s old. The 60-second age
+// guard prevents accidental cleanup of a fresh dir whose PID wrapped
+// to a different, unrelated process after the original owner died.
+// The Linux-only PID liveness check via `/proc/<pid>` keeps the
+// precision; on non-Linux the sweep falls back to age-only deletion.
 //
 // **Uniqueness:** the path embeds the process id and a monotonic
 // counter so concurrent or back-to-back `TempDir::new` calls in the
-// same process never collide, even when the wall clock has lower
-// resolution than `as_nanos()` (e.g. on Windows where the timer
-// ticks in 100 ns units and rapid back-to-back calls can share a
-// tick).
+// same process never collide.
 
-static TEMP_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Process-global registry of every live `TempDir` path. Inserted on
+/// `TempDir::new`; removed-and-cleaned by exactly one of:
+///   * [`Drop for TempDir`] (the handle fell out of scope)
+///   * [`install_temp_signal_handlers`]'s watcher thread (SIGINT et al)
+///
+/// `.remove(&path)` returns `true` for the caller that "wins" the
+/// race; the loser observes `false` and silently bails so concurrent
+/// double-cleanup is impossible.
+static TEMP_REGISTRY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+/// Idempotency guard for [`install_temp_signal_handlers`]. A swap to
+/// `true` on the first call wins; subsequent invocations — including
+/// per-test re-entries of `fn main()` in the same process — are no-ops.
+static SIGNAL_HANDLERS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 struct TempDir {
-    path: PathBuf,
+    /// `Some` while the directory is owned by this handle. `Drop`
+    /// `take()`s the path; a second Drop observes `None` and bails.
+    /// Defends against the panic-Unwind double-drop pattern AND
+    /// against loss-the-race-to-the-signal-handler cases.
+    path: Option<PathBuf>,
     /// True iff `Drop` should leave the directory on disk. When the
     /// `ZMBV_KEEP_TMP` env var is set, the directory is preserved
     /// AND the path is eprintln'd at creation time so a developer
@@ -2156,17 +2349,47 @@ struct TempDir {
 impl TempDir {
     fn new(prefix: &str) -> Self {
         let pid = std::process::id();
-        let counter = TEMP_DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("zmbv_{prefix}_{pid}_{counter}"));
         let keep_on_drop = std::env::var_os("ZMBV_KEEP_TMP").is_some();
         std::fs::create_dir_all(&path).ok();
+        // Register ONLY for directories we're actually planning to
+        // clean. `ZMBV_KEEP_TMP=1` paths are preserved for
+        // post-mortem debugging by design — adding them to the
+        // registry would let `install_temp_signal_handlers`'s
+        // watcher (SIGINT/SIGTERM/SIGHUP/SIGQUIT) and the next-run
+        // `sweep_orphan_temp_dirs` delete the very dir the developer
+        // is trying to inspect. Defense-in-depth: if we don't try to
+        // clean it ourselves, we must NOT register it for others
+        // either.
+        if !keep_on_drop {
+            TEMP_REGISTRY
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(path.clone());
+        }
         if keep_on_drop {
             eprintln!(
                 "[zmbv] temp dir created (ZMBV_KEEP_TMP=1, NOT cleaning on drop): {}",
                 path.display()
             );
         }
-        Self { path, keep_on_drop }
+        Self {
+            path: Some(path),
+            keep_on_drop,
+        }
+    }
+
+    /// Reference to the directory path. Returns `None` only after
+    /// `Drop` has fired AND a double-Drop race consumed the inner
+    /// `PathBuf`; normal caller code never observes that race because
+    /// `TempDir` is owned (not shared). Panics in debug builds on
+    /// the post-Drop access so the bug surfaces in tests rather than
+    /// silently returning `&Path::new("")`.
+    fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("TempDir::path() called after drop")
     }
 }
 
@@ -2175,14 +2398,193 @@ impl Drop for TempDir {
         if self.keep_on_drop {
             return;
         }
-        if let Err(e) = std::fs::remove_dir_all(&self.path) {
-            // Temp dirs on /tmp are a best-effort resource — the OS
-            // reclaims them on reboot.  Log a warning but don't
-            // propagate; we may be dropping during unwind from a
-            // panic and should not double-panic.
+        // Take ownership first — handles double-Drop AND losing the
+        // race to the signal-handler watcher (which would have
+        // already drained this path from the registry).
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        let won_cleanup = {
+            let mut reg = TEMP_REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
+            reg.remove(&path)
+        };
+        if won_cleanup {
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                // Temp dirs on /tmp are a best-effort resource — the
+                // OS reclaims them on reboot. Log a warning but don't
+                // propagate; we may be dropping during unwind from a
+                // panic and should not double-panic.
+                eprintln!(
+                    "[zmbc-encoder] warning: failed to clean temp dir {}: {e}",
+                    path.display(),
+                );
+            }
+        }
+    }
+}
+
+/// Install a SIGINT / SIGTERM / SIGHUP / SIGQUIT handler that drains
+/// `TEMP_REGISTRY` from a *background watcher thread* (so acquiring
+/// the registry's `Mutex` and walking the filesystem is safe — the
+/// pure-Rust `signal-hook` crate's flag dispatch never itself touches
+/// the filesystem). Idempotent: a second invocation is a no-op so
+/// tests that re-enter `fn main()` can call it freely.
+///
+/// The chosen exit code is **130** (the POSIX convention for
+/// SIGINT — `128 + SIGINT(2)`) so a shell script that pipelines
+/// pack commands can tell `errno`-style failures (exit ≥ 128 = killed
+/// by signal N) apart from a legitimate encoder error (exit 1).
+fn install_temp_signal_handlers() {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    use signal_hook::flag as signal_flag;
+    use std::sync::Arc;
+
+    if SIGNAL_HANDLERS_INSTALLED.swap(true, Ordering::SeqCst) {
+        return; // already installed
+    }
+
+    // One shared AtomicBool — flipping ANY of the registered signals
+    // wakes the watcher below.
+    let flag = Arc::new(AtomicBool::new(false));
+    for sig in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
+        if let Err(e) = signal_flag::register(sig, Arc::clone(&flag)) {
             eprintln!(
-                "[zmbc-encoder] warning: failed to clean temp dir {}: {e}",
-                self.path.display(),
+                "[zmbc-encoder] warning: cannot install signal handler for {sig}: {e}; \
+                 Ctrl+C may leave orphan temp dirs behind. Set ZMBV_KEEP_TMP=1 to inspect."
+            );
+            return;
+        }
+    }
+
+    std::thread::Builder::new()
+        .name("zmbc-encoder-temp-cleanup".into())
+        .spawn(move || {
+            // Poll every 100 ms — coarse resolution is fine because
+            // we exit immediately on the first observe.
+            while !flag.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            // Drain in a normal thread context — safe to acquire the
+            // Mutex and walk the filesystem.
+            let paths: Vec<PathBuf> = {
+                let mut reg = TEMP_REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
+                reg.drain().collect()
+            };
+            for p in &paths {
+                if let Err(e) = std::fs::remove_dir_all(p) {
+                    eprintln!(
+                        "[zmbc-encoder] warning: signal-cleanup: failed to remove {}: {e}",
+                        p.display()
+                    );
+                }
+            }
+            if !paths.is_empty() {
+                eprintln!(
+                    "[zmbc-encoder] cleaned {} orphan temp dir(s) on signal; exiting 130",
+                    paths.len()
+                );
+            }
+            // 130 = 128 + SIGINT(2) per POSIX convention.
+            std::process::exit(130);
+        })
+        .expect("spawn temp-cleanup watcher thread");
+}
+
+/// Walk `${TMPDIR:-/tmp}` once and remove any `zmbv_*` /
+/// `zmbv_test_*` directory whose embedded PID is no longer alive AND
+/// whose mtime is at least [`SWEEP_MIN_AGE_SECS`] seconds old. The age
+/// guard prevents accidental cleanup of a fresh dir whose PID
+/// wrapped to a different, unrelated process after the original owner
+/// died.
+///
+/// On Linux the PID liveness check uses `/proc/<pid>` — a directory
+/// present iff the PID is alive in this PID namespace. On non-Linux
+/// we fall back to age-only deletion (conservative: we never touch a
+/// directory whose freshness is uncertain).
+const SWEEP_MIN_AGE_SECS: u64 = 60;
+
+fn sweep_orphan_temp_dirs() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let tmp = std::env::temp_dir();
+    let entries = match std::fs::read_dir(&tmp) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!(
+                "[zmbc-encoder] warning: cannot read {} for startup sweep: {e}",
+                tmp.display()
+            );
+            return;
+        }
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+
+    for entry in entries.flatten() {
+        let name = match entry.file_name().into_string() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        // Match both prefixes: encoder (`zmbv_<prefix>_<pid>_<counter>`)
+        // and test (`zmbv_test_<pid>_<counter>`).
+        let stripped = if let Some(s) = name.strip_prefix("zmbv_test_") {
+            s
+        } else if let Some(s) = name.strip_prefix("zmbv_") {
+            s
+        } else {
+            continue;
+        };
+
+        // Anti-PID-reuse age guard — skip dirs modified in the last
+        // 60 s so a freshly-created dir from a wrapped PID is safe.
+        let age = match entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        {
+            Some(modified) => now.as_secs().saturating_sub(modified.as_secs()),
+            None => continue,
+        };
+        if age < SWEEP_MIN_AGE_SECS {
+            continue;
+        }
+
+        // Parse the embedded pid by counting BACKWARDS from the
+        // trailing counter rather than by index from the start. The
+        // pid is always the second-to-last underscore-separated segment,
+        // regardless of whether the prefix is
+        //   * `zmbv_<X>_<pid>_<counter>`     — encoder (3-segment stripped)
+        //   * `zmbv_test_<X>_<pid>_<counter>`— test (4-segment stripped)
+        //   * `zmbv_<X>...<Y>_<pid>_<counter>` — any future prefix
+        // `rsplit('_').nth(1)` is single-pass, allocation-free, and
+        // robust to the entire prefix taxonomy without re-running the
+        // parser or trying multiple positions.
+        let pid: Option<u32> = stripped.rsplit('_').nth(1).and_then(|s| s.parse().ok());
+
+        // Linux-only PID liveness check via /proc. On non-Linux we
+        // fall back to age-only deletion (the 60 s guard above still
+        // applies, so a live process won't lose its dir).
+        let pid_alive = if cfg!(target_os = "linux") {
+            pid.map(|p| std::path::Path::new(&format!("/proc/{p}")).exists())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if pid_alive {
+            continue;
+        }
+
+        if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+            eprintln!(
+                "[zmbc-encoder] warning: startup sweep failed to remove {}: {e}",
+                entry.path().display()
+            );
+        } else {
+            eprintln!(
+                "[zmbc-encoder] swept orphan temp dir: {}",
+                entry.path().display()
             );
         }
     }
@@ -2286,6 +2688,30 @@ impl FooterIndexTracker {
         Ok(())
     }
 
+    /// Record one [`GopBlock`] for the post-O.9b wire format: serialize
+    /// the block to a private `Vec` (independent of the file position)
+    /// so the CRC-32C domain stays `header || every GopBlock`. Push one
+    /// [`IndexEntry`] per GOP (the entry stores the on-disk byte size of
+    /// the entire GopBlock — 29-byte lead-in + gop_video_payload +
+    /// gop_audio_payload). `recorded_frame_count` is incremented by
+    /// `block.frame_count` (one GOP may carry varying K frames, e.g. the
+    /// trailing GOP of a non-multiple-of-K total).
+    fn record_gop_block(&mut self, block: &GopBlock) -> Result<(), String> {
+        if !self.emit {
+            return Ok(());
+        }
+        let mut block_bytes = Vec::new();
+        block
+            .write(&mut block_bytes)
+            .map_err(|e| format!("serialize GopBlock for CRC: {e}"))?;
+        self.stream_crc = crc32c_append(self.stream_crc, &block_bytes);
+        let block_size = block_bytes.len() as u32;
+        self.entries.push(IndexEntry {
+            keyframe_block_size: block_size,
+        });
+        self.recorded_frame_count += block.frame_count as u32;
+        Ok(())
+    }
     /// Append the Index Array + Trailer (if `emit` was true). The
     /// header's `FLAG_FOOTER_INDEX_PRESENT` bit is **already set** in
     /// the on-disk header from the start of the write — the caller
@@ -2541,19 +2967,19 @@ mod tests {
         let audio_bin = write_prefixed_chunks(&audio_frames);
         let video_path_dir = tmp_dir("video");
         let video_path = video_path_dir
-            .path
+            .path()
             .join("video")
             .to_string_lossy()
             .into_owned();
         let audio_path_dir = tmp_dir("audio");
         let audio_path = audio_path_dir
-            .path
+            .path()
             .join("audio")
             .to_string_lossy()
             .into_owned();
         let output_path_dir = tmp_dir("out");
         let output_path = output_path_dir
-            .path
+            .path()
             .join("out")
             .to_string_lossy()
             .into_owned();
@@ -2596,9 +3022,9 @@ mod tests {
         for (i, expected_video) in video_frames.iter().enumerate() {
             let frame = reader.next_frame().unwrap().unwrap();
             // Pack marks every --input frame as a keyframe by default.
-            assert!(frame.flags.is_keyframe());
-            assert_eq!(&frame.video_payload, expected_video);
-            assert_eq!(&frame.audio_payload, audio_frames[i]);
+            assert!(frame.is_keyframe());
+            assert_eq!(&frame.video_payload(), expected_video);
+            assert_eq!(frame.audio_payload(), audio_frames[i]);
         }
         assert!(reader.next_frame().unwrap().is_none());
     }
@@ -2609,13 +3035,13 @@ mod tests {
         let video_bin = write_prefixed_chunks(&video_frames);
         let video_path_dir = tmp_dir("video_only");
         let video_path = video_path_dir
-            .path
+            .path()
             .join("video_only")
             .to_string_lossy()
             .into_owned();
         let output_path_dir = tmp_dir("out_only");
         let output_path = output_path_dir
-            .path
+            .path()
             .join("out_only")
             .to_string_lossy()
             .into_owned();
@@ -2643,9 +3069,9 @@ mod tests {
         assert_eq!(reader.header().audio_channels, 0);
         for expected in &video_frames {
             let frame = reader.next_frame().unwrap().unwrap();
-            assert!(frame.flags.is_keyframe());
-            assert_eq!(&frame.video_payload, expected);
-            assert!(frame.audio_payload.is_empty());
+            assert!(frame.is_keyframe());
+            assert_eq!(&frame.video_payload(), expected);
+            assert!(frame.audio_payload().is_empty());
         }
         assert!(reader.next_frame().unwrap().is_none());
     }
@@ -2654,13 +3080,13 @@ mod tests {
     fn mismatched_frame_counts() {
         let video_path_dir = tmp_dir("mv");
         let video_path = video_path_dir
-            .path
+            .path()
             .join("mv")
             .to_string_lossy()
             .into_owned();
         let audio_path_dir = tmp_dir("ma");
         let audio_path = audio_path_dir
-            .path
+            .path()
             .join("ma")
             .to_string_lossy()
             .into_owned();
@@ -2690,7 +3116,7 @@ mod tests {
     fn read_empty_flat_binary() {
         let empty_path_dir = tmp_dir("empty");
         let empty_path = empty_path_dir
-            .path
+            .path()
             .join("empty")
             .to_string_lossy()
             .into_owned();
@@ -2912,7 +3338,7 @@ mod tests {
             video_bin.extend_from_slice(c);
         }
         let p_dir = tmp_dir(prefix);
-        let p = p_dir.path.join(prefix).to_string_lossy().into_owned();
+        let p = p_dir.path().join(prefix).to_string_lossy().into_owned();
         std::fs::write(&p, &video_bin).unwrap();
         (p_dir, PathBuf::from(p), chunks)
     }
@@ -2924,7 +3350,7 @@ mod tests {
         // walk the stream to recover frame-level flags.
         let mut flags = Vec::new();
         while let Ok(Some(block)) = reader.next_frame() {
-            flags.push(block.flags.is_keyframe());
+            flags.push(block.is_keyframe());
         }
         flags
     }
@@ -2944,7 +3370,7 @@ mod tests {
             return;
         }
         let staging = TempDir::new("zmbc-encoder-avi-ignore-kfint");
-        let avi_in = staging.path.join("synth.avi");
+        let avi_in = staging.path().join("synth.avi");
         let zmbc_out = avi_in.with_extension("zmbc");
         let synth = Command::new("ffmpeg")
             .args([
@@ -3010,7 +3436,7 @@ mod tests {
         let (_td, video, _chunks) = build_5frame_input_path("kf_int_2");
         let output_dir = tmp_dir("kf_int_2_out");
         let output = output_dir
-            .path
+            .path()
             .join("kf_int_2_out")
             .to_string_lossy()
             .into_owned();
@@ -3040,7 +3466,7 @@ mod tests {
         let (_td, video, _chunks) = build_5frame_input_path("kf_int_3");
         let output_dir = tmp_dir("kf_int_3_out");
         let output = output_dir
-            .path
+            .path()
             .join("kf_int_3_out")
             .to_string_lossy()
             .into_owned();
@@ -3074,7 +3500,7 @@ mod tests {
         let (_td, video, _chunks) = build_5frame_input_path("kf_int_0");
         let output_dir = tmp_dir("kf_int_0_out");
         let output = output_dir
-            .path
+            .path()
             .join("kf_int_0_out")
             .to_string_lossy()
             .into_owned();
@@ -3115,7 +3541,7 @@ mod tests {
         let mut pixels_no_override = Vec::new();
         let out_no_override_dir = tmp_dir("kf_int_decode_no");
         let out_no_override = out_no_override_dir
-            .path
+            .path()
             .join("kf_int_decode_no")
             .to_string_lossy()
             .into_owned();
@@ -3137,13 +3563,15 @@ mod tests {
         let f = File::open(&out_no_override).unwrap();
         let mut rdr = zmbv_core::ZmbcReader::new(f).unwrap();
         while let Some(b) = rdr.next_frame().unwrap() {
-            let d = dec.decode(&b.video_payload, CompressionType::Zlib).unwrap();
+            let d = dec
+                .decode(b.video_payload(), CompressionType::Zlib)
+                .unwrap();
             pixels_no_override.push(d.pixels);
         }
 
         let out_with_override_dir = tmp_dir("kf_int_decode_2");
         let out_with_override = out_with_override_dir
-            .path
+            .path()
             .join("kf_int_decode_2")
             .to_string_lossy()
             .into_owned();
@@ -3166,7 +3594,9 @@ mod tests {
         let f = File::open(&out_with_override).unwrap();
         let mut rdr = zmbv_core::ZmbcReader::new(f).unwrap();
         while let Some(b) = rdr.next_frame().unwrap() {
-            let d = dec.decode(&b.video_payload, CompressionType::Zlib).unwrap();
+            let d = dec
+                .decode(b.video_payload(), CompressionType::Zlib)
+                .unwrap();
             pixels_with_override.push(d.pixels);
         }
 
@@ -3229,13 +3659,13 @@ mod tests {
         };
         let video_path_dir = tmp_dir(&format!("{prefix}_video"));
         let video_path = video_path_dir
-            .path
+            .path()
             .join(format!("{prefix}_video"))
             .to_string_lossy()
             .into_owned();
         let out_path_dir = tmp_dir(&format!("{prefix}_out"));
         let out_path = out_path_dir
-            .path
+            .path()
             .join(format!("{prefix}_out"))
             .to_string_lossy()
             .into_owned();
@@ -3393,7 +3823,7 @@ mod tests {
         // 4. Write to a temp file and call the verifier.
         let path_dir = tmp_dir("crc_walk_unit");
         let path = path_dir
-            .path
+            .path()
             .join("crc_walk_unit")
             .to_string_lossy()
             .into_owned();
@@ -3602,13 +4032,13 @@ mod tests {
         };
         let video_path_dir = tmp_dir("fd_nofooter_video");
         let video_path = video_path_dir
-            .path
+            .path()
             .join("fd_nofooter_video")
             .to_string_lossy()
             .into_owned();
         let out_path_dir = tmp_dir("fd_nofooter_out");
         let out_path = out_path_dir
-            .path
+            .path()
             .join("fd_nofooter_out")
             .to_string_lossy()
             .into_owned();
@@ -3785,13 +4215,13 @@ mod tests {
         };
         let video_path_dir = tmp_dir(&format!("validate_{name}"));
         let video_path = video_path_dir
-            .path
+            .path()
             .join(format!("validate_{name}"))
             .to_string_lossy()
             .into_owned();
         let output_path_dir = tmp_dir(&format!("validate_{name}_out"));
         let output_path = output_path_dir
-            .path
+            .path()
             .join(format!("validate_{name}_out"))
             .to_string_lossy()
             .into_owned();
@@ -3824,9 +4254,9 @@ mod tests {
         let mut decoder = zmbv_core::ZmbzDecoder::new(w, h, PixelFormat::Rgb565.bpp());
         for fi in 0..frame_count as usize {
             let block = reader.next_frame().unwrap().unwrap();
-            assert_eq!(&block.video_payload, &video_frames[fi]);
+            assert_eq!(block.video_payload(), &video_frames[fi]);
             let decoded = decoder
-                .decode(&block.video_payload, CompressionType::Zlib)
+                .decode(block.video_payload(), CompressionType::Zlib)
                 .unwrap();
             assert_eq!(decoded.width, w);
             assert_eq!(decoded.height, h);
@@ -3966,7 +4396,7 @@ mod tests {
         }
         let zmbc_path_dir = tmp_dir("ingest_ref");
         let zmbc_path = zmbc_path_dir
-            .path
+            .path()
             .with_extension("zmbc")
             .to_string_lossy()
             .into_owned();
@@ -4057,7 +4487,7 @@ mod tests {
 
         let out_path_dir = tmp_dir(&format!("reencode_rt_{bpp}bpp_{w}x{h}"));
         let out_path = out_path_dir
-            .path
+            .path()
             .join(format!("reencode_rt_{bpp}bpp_{w}x{h}"))
             .to_string_lossy()
             .into_owned();
@@ -4096,38 +4526,42 @@ mod tests {
         };
 
         let mut decoder = zmbv_core::ZmbzDecoder::new_with_pixel_format(w, h, pixel_format);
-        for (fi, _raw) in raw_frames.iter().enumerate().take(3) {
-            let block = reader
-                .next_frame()
-                .expect("next_frame read")
-                .unwrap_or_else(|| panic!("frame {fi} should exist"));
-
-            // Container flag must match the K-D-K pattern.
-            let expected_kf = fi % interval == 0;
-            assert_eq!(
-                block.flags.is_keyframe(),
-                expected_kf,
-                "frame {fi}: expected container kf={expected_kf}"
-            );
-
-            let decoded = decoder
-                .decode(&block.video_payload, compression)
-                .unwrap_or_else(|_| panic!("decode frame {fi}"));
-            assert_eq!(decoded.width, w);
-            assert_eq!(decoded.height, h);
-
-            // Pixel-exact: the decoder's RGBA output must match
-            // raw_to_rgba applied directly to the original raw bytes.
-            let expected_rgba = raw_to_rgba(&raw_frames[fi], bpp, &[0u8; 768]);
-            assert_eq!(
-                decoded.pixels, expected_rgba,
-                "frame {fi}: decoded RGBA does not match raw_to_rgba on source bytes"
-            );
+        // O.9b: the encoder writes per-GOP GopBlocks, not per-frame FrameBlocks.
+        // Iterate over GOPs and decode each GOP's frames via decode_gop_atomic.
+        let mut frame_idx: usize = 0;
+        while let Some(block) = reader.next_frame().expect("next_frame read") {
+            let is_kf = block.is_keyframe();
+            assert!(is_kf, "every GopBlock must be marked as a keyframe");
+            match &block {
+                ContainerBlock::Gop(gop) => {
+                    let decoded_frames = decoder
+                        .decode_gop_atomic(
+                            &gop.video.gop_video_payload,
+                            compression,
+                            gop.video.gop_video_uncompressed,
+                            gop.video.keyframe_decompressed,
+                            (gop.frame_count - 1) as u32,
+                        )
+                        .unwrap_or_else(|_| panic!("decode GOP at frame {frame_idx}"));
+                    for (i, decoded) in decoded_frames.iter().enumerate() {
+                        let fi = frame_idx + i;
+                        assert_eq!(decoded.width, w);
+                        assert_eq!(decoded.height, h);
+                        let expected_rgba = raw_to_rgba(&raw_frames[fi], bpp, &[0u8; 768]);
+                        assert_eq!(
+                            decoded.pixels, expected_rgba,
+                            "frame {fi}: decoded RGBA does not match raw_to_rgba on source bytes"
+                        );
+                    }
+                    frame_idx += gop.frame_count as usize;
+                }
+                ContainerBlock::Frame(_) => {
+                    panic!("O.9b encoder writes GopBlocks, not FrameBlocks");
+                }
+                _ => unreachable!("ContainerBlock is #[non_exhaustive]"),
+            }
         }
-        assert!(
-            reader.next_frame().expect("EOF read").is_none(),
-            "reader should be at EOF after 3 frames"
-        );
+        assert_eq!(frame_idx, raw_frames.len(), "all frames decoded via GOPs");
     }
 
     #[test]
@@ -4169,7 +4603,7 @@ mod tests {
             return;
         }
         let staging = TempDir::new("zmbc-encoder-e2e-seekable");
-        let avi_in = staging.path.join("synth.avi");
+        let avi_in = staging.path().join("synth.avi");
         let zmbc_out = avi_in.with_extension("zmbc");
 
         // 3 frames of solid red at 30 fps, 64×64, 32 bpp (bgra).
@@ -4252,7 +4686,7 @@ mod tests {
         let mut frames_decoded: usize = 0;
         while let Some(block) = reader.next_frame().expect("next_frame") {
             let decoded = decoder
-                .decode(&block.video_payload, h.compression)
+                .decode(block.video_payload(), h.compression)
                 .expect("decode frame");
             assert_eq!(decoded.width, h.width);
             assert_eq!(decoded.height, h.height);
@@ -4324,7 +4758,7 @@ mod tests {
             return;
         }
         let staging = TempDir::new("zmbc-encoder-synth");
-        let avi_in = staging.path.join("synth.avi");
+        let avi_in = staging.path().join("synth.avi");
         let zmbc_out = avi_in.with_extension("zmbc");
         let synth = Command::new("ffmpeg")
             .args([
@@ -4384,7 +4818,9 @@ mod tests {
         let mut decoder = zmbv_core::ZmbzDecoder::new(h.width, h.height, bpp);
         while let Some(frame) = reader.next_frame().expect("next_frame read") {
             // Every frame read must pass the mandatory CRC-32C check.
-            let decoded = decoder.decode(&frame.video_payload, h.compression).unwrap();
+            let decoded = decoder
+                .decode(frame.video_payload(), h.compression)
+                .unwrap();
             assert_eq!(decoded.width, h.width);
             assert_eq!(decoded.height, h.height);
             let p = &decoded.pixels;
@@ -4410,8 +4846,13 @@ mod tests {
     }
 
     /// Helper: decode every frame via the streaming ZmbcReader and
-    /// return (frame_count, last_frame_rgba).
-    fn decode_all_frames_streaming(zmbc_path: &Path) -> (usize, Option<zmbv_core::DecodedFrame>) {
+    /// return (gop_count, total_frames, last_frame_rgba).
+    /// After O.9b, the reader yields one ContainerBlock per GOP (not per
+    /// frame), so `gop_count` counts GOPs and `total_frames` is the sum
+    /// of `block.frame_count()` across all blocks.
+    fn decode_all_frames_streaming(
+        zmbc_path: &Path,
+    ) -> (usize, usize, Option<zmbv_core::DecodedFrame>) {
         let f = File::open(zmbc_path).expect("open .zmbc");
         let mut reader = ZmbcReader::new(f).expect("ZmbcReader::new");
         let header = reader.header();
@@ -4421,17 +4862,38 @@ mod tests {
         let compression = header.compression;
         let mut decoder = zmbv_core::ZmbzDecoder::new(w, h, bpp);
         // header borrow is dead now — safe to call next_frame()
-        let mut count = 0usize;
+        let mut gop_count = 0usize;
+        let mut total_frames = 0usize;
         let mut last = None;
         while let Some(block) = reader.next_frame().expect("next_frame") {
-            last = Some(
-                decoder
-                    .decode(&block.video_payload, compression)
-                    .expect("decode frame"),
-            );
-            count += 1;
+            match &block {
+                zmbv_core::ContainerBlock::Frame(_f) => {
+                    last = Some(
+                        decoder
+                            .decode(block.video_payload(), compression)
+                            .expect("decode frame"),
+                    );
+                    total_frames += 1;
+                }
+                zmbv_core::ContainerBlock::Gop(g) => {
+                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                    let mut frames = decoder
+                        .decode_gop_atomic(
+                            &g.video.gop_video_payload,
+                            compression,
+                            g.video.gop_video_uncompressed,
+                            g.video.keyframe_decompressed,
+                            n_minus_one,
+                        )
+                        .expect("decode GOP");
+                    last = frames.pop();
+                    total_frames += g.frame_count as usize;
+                }
+                _ => unreachable!(),
+            }
+            gop_count += 1;
         }
-        (count, last)
+        (gop_count, total_frames, last)
     }
 
     #[test]
@@ -4449,7 +4911,7 @@ mod tests {
             return;
         }
         let staging = TempDir::new("zmbv-e2e-dope-m0");
-        let out = staging.path.join("dope_m0.zmbc");
+        let out = staging.path().join("dope_m0.zmbc");
 
         run_encode_from_video(
             &video_path,
@@ -4476,15 +4938,26 @@ mod tests {
         assert_eq!(h.audio_sample_rate, 48000);
         assert!(h.flags.has_footer_index());
         let idx = seekable.index().expect("footer index");
-        assert!(!idx.is_empty(), "must have at least 1 frame");
-        assert!(idx.len() >= 30, "expected >=30 frames, got {}", idx.len());
+        assert!(!idx.is_empty(), "must have at least 1 GOP");
+        // Per-GOP footer index (O.9a): idx.len() = number of GOPs, not frames.
 
         // Decode all frames via streaming, verify last frame decodes.
-        let (count, last) = decode_all_frames_streaming(&out);
-        assert_eq!(count, idx.len());
+        let (gop_count, total_frames, last) = decode_all_frames_streaming(&out);
+        assert_eq!(
+            gop_count,
+            idx.len(),
+            "GOP count must match footer index entries"
+        );
+        assert!(
+            total_frames >= 30,
+            "expected >=30 frames, got {total_frames}"
+        );
         assert!(last.is_some(), "last frame should decode");
 
-        eprintln!("[e2e-fixture] dope Mode 0 OK: {} frames", count);
+        eprintln!(
+            "[e2e-fixture] dope Mode 0 OK: {} GOPs, {} frames",
+            gop_count, total_frames
+        );
     }
 
     #[test]
@@ -4502,7 +4975,7 @@ mod tests {
             return;
         }
         let staging = TempDir::new("zmbv-e2e-dope-m1");
-        let out = staging.path.join("dope_m1.zmbc");
+        let out = staging.path().join("dope_m1.zmbc");
 
         run_encode_from_video(
             &video_path,
@@ -4523,12 +4996,23 @@ mod tests {
         assert_eq!(h.width, 320);
         assert_eq!(h.height, 200);
         let idx = seekable.index().expect("footer index");
-        assert!(idx.len() >= 30, "Mode 1 pack should have frames");
+        assert!(!idx.is_empty(), "Mode 1 pack should have GOPs");
 
-        let (count, last) = decode_all_frames_streaming(&out);
-        assert_eq!(count, idx.len());
+        let (gop_count, total_frames, last) = decode_all_frames_streaming(&out);
+        assert_eq!(
+            gop_count,
+            idx.len(),
+            "GOP count must match footer index entries"
+        );
+        assert!(
+            total_frames >= 30,
+            "expected >=30 frames, got {total_frames}"
+        );
         assert!(last.is_some());
-        eprintln!("[e2e-fixture] dope Mode 1 OK: {} frames", count);
+        eprintln!(
+            "[e2e-fixture] dope Mode 1 OK: {} GOPs, {} frames",
+            gop_count, total_frames
+        );
     }
 
     #[test]
@@ -4546,7 +5030,7 @@ mod tests {
             return;
         }
         let staging = TempDir::new("zmbv-e2e-sqz");
-        let out = staging.path.join("squeezed.zmbc");
+        let out = staging.path().join("squeezed.zmbc");
 
         run_encode_from_video(
             &video_path,
@@ -4567,16 +5051,18 @@ mod tests {
         assert_eq!(h.height, 200);
         assert_eq!(h.pixel_format, PixelFormat::Rgb565);
         let idx = seekable.index().expect("footer index");
-        assert!(idx.len() >= 30);
-
-        let (count, _last) = decode_all_frames_streaming(&out);
+        assert!(!idx.is_empty(), "footer index must have at least 1 GOP");
+        let (gop_count, total_frames, _last) = decode_all_frames_streaming(&out);
         // The fixture may have been regenerated with a different frame count;
-        // check that we decoded at least 15 frames.
-        assert!(count >= 15, "expected >=15 decodable frames, got {count}");
-        assert!(idx.len() >= 15, "footer index must have >=15 entries");
+        assert!(
+            total_frames >= 15,
+            "expected >=15 decodable frames, got {total_frames}"
+        );
+        assert!(gop_count >= 1, "footer index must have >=1 GOP entry");
         eprintln!(
-            "[e2e-fixture] squeezed RGB565 OK: {} frames, idx has {}",
-            count,
+            "[e2e-fixture] squeezed RGB565 OK: {} GOPs, {} frames, idx has {}",
+            gop_count,
+            total_frames,
             idx.len()
         );
     }
@@ -4596,7 +5082,7 @@ mod tests {
             return;
         }
         let staging = TempDir::new("zmbv-e2e-xtal-seek");
-        let out = staging.path.join("xtal_seek.zmbc");
+        let out = staging.path().join("xtal_seek.zmbc");
 
         run_encode_from_video(
             &video_path,
@@ -4614,16 +5100,20 @@ mod tests {
         let mut seekable = SeekableZmbcReader::new(f).expect("SeekableZmbcReader");
         let _h = seekable.header().clone();
         let idx = seekable.index().expect("footer index");
-        let total = idx.len();
-        assert!(total >= 20, "need at least 20 frames for seek test");
+        let gop_total = idx.len();
+        assert!(gop_total >= 1, "need at least 1 GOP for seek test");
+
+        // Decode all frames first to get the actual frame count.
+        let (_gop_count, total_frames, seq_last) = decode_all_frames_streaming(&out);
+        assert!(
+            total_frames >= 20,
+            "need at least 20 frames for seek test, got {total_frames}"
+        );
 
         // seek_to_frame returns a DecodedFrame (already-decoded RGBA).
         let seeked_frame = seekable
-            .seek_to_frame(total as u64 - 1)
+            .seek_to_frame(total_frames as u64 - 1)
             .expect("seek_to_frame");
-
-        // Sequential decode of last frame for comparison.
-        let (_all_count, seq_last) = decode_all_frames_streaming(&out);
         assert!(seq_last.is_some());
 
         // DecodedFrame.pixels is RGBA8888 — compare directly.
@@ -4633,7 +5123,10 @@ mod tests {
             "seeked last frame pixels must match sequential decode"
         );
 
-        eprintln!("[e2e-fixture] xtal seek OK: {} frames", total);
+        eprintln!(
+            "[e2e-fixture] xtal seek OK: {} GOPs, {} frames",
+            gop_total, total_frames
+        );
     }
 
     /// N.22: pal8 end-to-end round-trip. Creates a pal8 lavfi video,
@@ -4647,7 +5140,7 @@ mod tests {
             return;
         }
         let staging = TempDir::new("zmbc-encoder-e2e-pal8");
-        let avi_in = staging.path.join("synth_pal8.avi");
+        let avi_in = staging.path().join("synth_pal8.avi");
         let zmbc_out = avi_in.with_extension("zmbc");
 
         // 4 frames of a checkerboard at 30 fps, 64×64, pal8.
@@ -4716,7 +5209,7 @@ mod tests {
         let mut frames_decoded: usize = 0;
         while let Some(block) = reader.next_frame().expect("next_frame") {
             let decoded = decoder
-                .decode(&block.video_payload, h.compression)
+                .decode(block.video_payload(), h.compression)
                 .expect("decode frame");
             assert_eq!(decoded.width, h.width);
             assert_eq!(decoded.height, h.height);

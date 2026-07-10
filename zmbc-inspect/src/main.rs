@@ -17,7 +17,7 @@ use report::{
 };
 use stats::{summarize, FrameRecord, MotionStats};
 use zmbv::Decoder;
-use zmbv_core::{ZmbcReader, ZmbzDecoder};
+use zmbv_core::{ContainerBlock, ZmbcReader, ZmbzDecoder};
 
 const SNAPSHOT_SCALE: u32 = 4;
 
@@ -251,18 +251,31 @@ fn scan_zmbc(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, St
     let mut reader = ZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
     let header = reader.header().clone();
 
+    // Pass 1: collect one FrameRecord per video frame, expanding each
+    // `ContainerBlock` by its `frame_count()`. A GOP unit contributes
+    // `frame_count` records (the first is a keyframe; the rest are deltas
+    // within the GOP). The on-disk `compressed_size` is split evenly across
+    // the unit's frames for HTML-report purposes — this is a coarse
+    // approximation that's well-defined for the inspector's summary.
     let mut records: Vec<FrameRecord> = Vec::new();
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut blocks: Vec<ContainerBlock> = Vec::new();
     while let Some(block) = reader
         .next_frame()
         .map_err(|e| format!("read frame {}: {e}", records.len()))?
     {
-        records.push(FrameRecord {
-            index: records.len(),
-            compressed_size: block.video_payload.len() as u32,
-            is_keyframe: block.is_keyframe(),
-        });
-        chunks.push(block.video_payload);
+        let k = block.frame_count() as usize;
+        // Defensive: `block.frame_count()` is 1 for Frame and `gop.frame_count`
+        // for Gop; both are guaranteed >= 1 by the readers.
+        let per_frame_size = block.video_payload().len() / k.max(1);
+        let is_kf = block.is_keyframe();
+        for offset in 0..k {
+            records.push(FrameRecord {
+                index: records.len(),
+                compressed_size: per_frame_size as u32,
+                is_keyframe: offset == 0 && is_kf,
+            });
+        }
+        blocks.push(block);
     }
 
     if records.is_empty() {
@@ -278,33 +291,65 @@ fn scan_zmbc(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, St
         ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
     let mut snapshots_by_index: HashMap<usize, Snapshot> = HashMap::new();
 
-    for (i, chunk) in chunks.iter().enumerate() {
-        let decoded = decoder
-            .decode(chunk, header.compression)
-            .map_err(|e| format!("decode frame {i}: {e}"))?;
+    // Pass 2: walk `blocks`, dispatch each to either the per-frame decoder
+    // or the GOP-atomic decoder, and emit one snapshot per *frame*
+    // (expanding GOPs to their contained frames). The decoder state is
+    // preserved across blocks because every GOP starts with a keyframe.
+    let mut frame_idx = 0usize;
+    for block in blocks {
+        let decoded_frames: Vec<zmbv_core::DecodedFrame> = match &block {
+            ContainerBlock::Frame(f) => {
+                // FrameBlock exposes `video_payload: Vec<u8>` as a FIELD.
+                let df = decoder
+                    .decode(&f.video_payload, header.compression)
+                    .map_err(|e| format!("decode frame {frame_idx}: {e}"))?;
+                vec![df]
+            }
+            ContainerBlock::Gop(g) => {
+                // Pre-O.9b FrameBlock path uses `ZmbvDecoder::decode`; the GOP
+                // path uses `decode_gop_atomic` to unwrap the shared-zlib /
+                // shared-zstd dictionary without misinterpreting it as a
+                // single oversized per-frame chunk.
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                decoder
+                    .decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        header.compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    )
+                    .map_err(|e| format!("decode GOP at frame {frame_idx}: {e}"))?
+            }
+            // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
+            // would land here. Today only Frame and Gop are defined.
+            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+        };
+        for df in decoded_frames {
+            if snapshot_set.contains(&frame_idx) {
+                let png = render::render_snapshot(
+                    &df.pixels,
+                    header.width,
+                    header.height,
+                    None,
+                    SNAPSHOT_SCALE,
+                )
+                .map_err(|e| format!("render snapshot {frame_idx}: {e}"))?;
 
-        if snapshot_set.contains(&i) {
-            let png = render::render_snapshot(
-                &decoded.pixels,
-                header.width,
-                header.height,
-                None,
-                SNAPSHOT_SCALE,
-            )
-            .map_err(|e| format!("render snapshot {i}: {e}"))?;
-
-            snapshots_by_index.insert(
-                i,
-                Snapshot {
-                    index: i,
-                    compressed_size: records[i].compressed_size,
-                    png_base64: png,
-                    // ZMBC doesn't carry per-block motion metadata.
-                    static_blocks: 0,
-                    moved_blocks: 0,
-                    diff_blocks: 0,
-                },
-            );
+                snapshots_by_index.insert(
+                    frame_idx,
+                    Snapshot {
+                        index: frame_idx,
+                        compressed_size: records[frame_idx].compressed_size,
+                        png_base64: png,
+                        // ZMBC doesn't carry per-block motion metadata.
+                        static_blocks: 0,
+                        moved_blocks: 0,
+                        diff_blocks: 0,
+                    },
+                );
+            }
+            frame_idx += 1;
         }
     }
 

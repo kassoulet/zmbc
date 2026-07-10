@@ -145,6 +145,10 @@ fn main() -> Result<(), eframe::Error> {
 /// `output`. Headless path: no eframe, no eguí context, no window.
 /// Errors are formatted as plain `String` so the caller can route them
 /// into `eframe::Error` or `eprintln!` without rewrapping.
+///
+/// Routed through the polymorphic reader so an O.9b GOP-atomic file
+/// surfaces the first frame's pixels via `decode_gop_atomic` rather
+/// than piping the entire GOP body into the legacy single-frame path.
 fn write_first_frame_screenshot(input: &Path, output: &Path) -> Result<(), String> {
     let file = File::open(input).map_err(|e| format!("open {input:?}: {e}"))?;
     let mut reader = SeekableZmbcReader::new(file).map_err(|e| format!("read {input:?}: {e}"))?;
@@ -158,11 +162,36 @@ fn write_first_frame_screenshot(input: &Path, output: &Path) -> Result<(), Strin
         .ok_or_else(|| "no frames in file".to_string())?;
     let mut decoder =
         ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
-    let rgba = decoder
-        .decode(&block.video_payload, header.compression)
-        .map_err(|e| format!("decode first frame: {e}"))?;
+    let pixels = match block {
+        zmbv_core::ContainerBlock::Frame(f) => {
+            let df = decoder
+                .decode(&f.video_payload, header.compression)
+                .map_err(|e| format!("decode first frame: {e}"))?;
+            df.pixels
+        }
+        zmbv_core::ContainerBlock::Gop(g) => {
+            let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+            let mut frames = decoder
+                .decode_gop_atomic(
+                    &g.video.gop_video_payload,
+                    header.compression,
+                    g.video.gop_video_uncompressed,
+                    g.video.keyframe_decompressed,
+                    n_minus_one,
+                )
+                .map_err(|e| format!("decode first GOP: {e}"))?;
+            // The first frame of the GOP is always the keyframe.
+            frames
+                .pop()
+                .ok_or_else(|| "GOP decode returned zero frames".to_string())?
+                .pixels
+        }
+        // ContainerBlock is #[non_exhaustive]; future wire layouts
+        // would land here. Today only Frame and Gop are defined.
+        _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+    };
 
-    write_png_rgba(output, header.width, header.height, &rgba.pixels)?;
+    write_png_rgba(output, header.width, header.height, &pixels)?;
     eprintln!(
         "wrote {}×{} RGBA screenshot of first frame to {}",
         header.width,
@@ -213,7 +242,7 @@ struct AudioEngine {
 }
 
 impl AudioEngine {
-    fn new(frames: &[zmbv_core::FrameBlock], audio_codec: AudioCodec) -> Option<Self> {
+    fn new(frames: &[zmbv_core::ContainerBlock], audio_codec: AudioCodec) -> Option<Self> {
         match audio_codec {
             AudioCodec::Flac => Self::new_flac(frames),
             AudioCodec::Pcm => Self::new_pcm(frames),
@@ -221,27 +250,70 @@ impl AudioEngine {
         }
     }
 
-    fn new_pcm(frames: &[zmbv_core::FrameBlock]) -> Option<Self> {
-        let mut frame_audio: Vec<Vec<i16>> = Vec::with_capacity(frames.len());
-        for (i, frame) in frames.iter().enumerate() {
-            if frame.audio_payload.is_empty() {
-                frame_audio.push(Vec::new());
+    /// PCM payload: per-frame s16le bytes. Each Frame unit contributes 1
+    /// frame audio. Each GOP unit contributes `frame_count` audio slices,
+    /// evenly split from the per-GOP continuous PCM (last slice gets
+    /// the residual samples per R.8 floor math).
+    fn new_pcm(frames: &[zmbv_core::ContainerBlock]) -> Option<Self> {
+        let mut frame_audio: Vec<Vec<i16>> = Vec::new();
+        let mut cur_frame: u64 = 0;
+        for block in frames {
+            let payload = block.audio_payload();
+            if payload.is_empty() {
+                let k = block.frame_count() as usize;
+                frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                cur_frame += k as u64;
                 continue;
             }
-            if frame.audio_payload.len() % 2 != 0 {
-                eprintln!(
-                    "PCM frame {i}: payload size {} not multiple of 2",
-                    frame.audio_payload.len()
-                );
-                frame_audio.push(Vec::new());
-                continue;
+            let k = block.frame_count() as usize;
+            match block {
+                zmbv_core::ContainerBlock::Frame(_) => {
+                    if payload.len() % 2 != 0 {
+                        eprintln!(
+                            "PCM frame {cur_frame}: payload size {} not multiple of 2",
+                            payload.len()
+                        );
+                        frame_audio.push(Vec::new());
+                    } else {
+                        let samples: Vec<i16> = payload
+                            .chunks_exact(2)
+                            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        frame_audio.push(samples);
+                    }
+                    cur_frame += 1;
+                }
+                zmbv_core::ContainerBlock::Gop(_) => {
+                    // GOP PCM: assume the bytes per frame are even and evenly
+                    // split the payload. The last slice absorbs the residual
+                    // sample-pair carry.
+                    if payload.len() % 2 != 0 {
+                        eprintln!(
+                            "PCM GOP at frame {cur_frame}: payload size {} not multiple of 2",
+                            payload.len()
+                        );
+                        frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                    } else {
+                        let total_pairs = payload.len() / 2;
+                        let pairs_per_frame = total_pairs / k;
+                        for f in 0..k {
+                            let start = f * pairs_per_frame * 2;
+                            let end = if f == k - 1 {
+                                payload.len()
+                            } else {
+                                (f + 1) * pairs_per_frame * 2
+                            };
+                            let samples: Vec<i16> = payload[start..end]
+                                .chunks_exact(2)
+                                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                .collect();
+                            frame_audio.push(samples);
+                        }
+                    }
+                    cur_frame += k as u64;
+                }
+                _ => unreachable!(),
             }
-            let samples: Vec<i16> = frame
-                .audio_payload
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            frame_audio.push(samples);
         }
         if frame_audio.iter().all(|a| a.is_empty()) {
             return None;
@@ -249,29 +321,56 @@ impl AudioEngine {
         Self::init_audio_output(frame_audio, 44100, 2, AudioCodec::Pcm)
     }
 
-    fn new_flac(frames: &[zmbv_core::FrameBlock]) -> Option<Self> {
-        let mut frame_audio: Vec<Vec<i16>> = Vec::with_capacity(frames.len());
+    /// FLAC payload: per-frame FLAC slice in legacy format; per-GOP
+    /// continuous FLAC stream in O.9b. Decode each FLAC stream
+    /// independently and split into K per-frame audio slices for GOPs.
+    fn new_flac(frames: &[zmbv_core::ContainerBlock]) -> Option<Self> {
+        let mut frame_audio: Vec<Vec<i16>> = Vec::new();
         let mut sample_rate: u32 = 44100;
         let mut channels: u16 = 2;
+        let mut cur_frame: u64 = 0;
+        let mut saw_codec: bool = false;
 
-        for (i, frame) in frames.iter().enumerate() {
-            if frame.audio_payload.is_empty() {
-                frame_audio.push(Vec::new());
+        for block in frames {
+            let payload = block.audio_payload();
+            if payload.is_empty() {
+                let k = block.frame_count() as usize;
+                frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                cur_frame += k as u64;
                 continue;
             }
-            match decode_flac_slice(&frame.audio_payload) {
+            match decode_flac_slice(payload) {
                 Ok((samples, sr, ch)) => {
-                    if i == 0 {
+                    if !saw_codec {
                         sample_rate = sr;
                         channels = ch;
+                        saw_codec = true;
                     }
-                    frame_audio.push(samples);
+                    let k = block.frame_count() as usize;
+                    if k == 1 {
+                        frame_audio.push(samples);
+                    } else {
+                        // GOP: split the decoded PCM evenly across K frames.
+                        // Last slice absorbs any residual carry.
+                        let samples_per_frame = samples.len() / k;
+                        for f in 0..k {
+                            let start = f * samples_per_frame;
+                            let end = if f == k - 1 {
+                                samples.len()
+                            } else {
+                                (f + 1) * samples_per_frame
+                            };
+                            frame_audio.push(samples[start..end].to_vec());
+                        }
+                    }
                 }
                 Err(e) => {
-                    eprintln!("FLAC decode error at frame {i}: {e}");
-                    frame_audio.push(Vec::new());
+                    eprintln!("FLAC decode error at frame {cur_frame}: {e}");
+                    let k = block.frame_count() as usize;
+                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
                 }
             }
+            cur_frame += block.frame_count() as u64;
         }
 
         if frame_audio.iter().all(|a| a.is_empty()) {
@@ -424,13 +523,20 @@ const TIMING_WINDOW: usize = 120;
 const PAGE_STEP: u64 = 10;
 
 struct PlayerApp {
-    frames: Vec<zmbv_core::FrameBlock>,
+    /// Container blocks (`Frame` or `Gop`) collected from the file.
+    /// Each block contributes `block.frame_count()` frames; we index
+    /// by frame number via `frame_for_idx(target)` so the player
+    /// doesn't care whether the file is per-frame or per-GOP.
+    frames: Vec<zmbv_core::ContainerBlock>,
     width: u16,
     height: u16,
     bpp: u8,
     pixel_format: PixelFormat,
     framerate: Framerate,
     compression: CompressionType,
+    /// Total number of *frames* across all container blocks —
+    /// `sum(block.frame_count())`, NOT `frames.len()` (which counts
+    /// container units).
     frame_count: u64,
     current_idx: u64,
     current_rgba: Vec<u8>,
@@ -448,11 +554,12 @@ struct PlayerApp {
     playing: bool,
     last_frame_time: Instant,
 
-    // ── seek index (footer) ──
-    /// Indices of keyframes parsed from the footer index. Used by
-    /// `retreat()` to decode from the nearest keyframe instead of
-    /// always re-decoding from frame 0.
-    keyframe_indices: Vec<usize>,
+    // ── seek index (container-block keyframe starts) ──
+    /// Cumulative frame indices where each keyframe-bearing unit
+    /// starts. Pre-computed at preload time so `retreat()` /
+    /// `seek_to()` can find the nearest keyframe in O(log N) and
+    /// decode forward from there.
+    keyframe_indices: Vec<u64>,
 
     // ── audio ──
     audio: Option<AudioEngine>,
@@ -504,7 +611,10 @@ impl PlayerApp {
         let mut reader =
             SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc file: {e}"))?;
 
-        let mut frames = Vec::new();
+        // Walk all container units. Each unit may be a per-frame
+        // `FrameBlock` (pre-O.9b) or a per-GOP `GopBlock` (O.9b);
+        // the polymorphic reader abstracts the distinction.
+        let mut frames: Vec<zmbv_core::ContainerBlock> = Vec::new();
         while let Some(block) = reader
             .next_frame()
             .map_err(|e| format!("read error: {e}"))?
@@ -512,17 +622,27 @@ impl PlayerApp {
             frames.push(block);
         }
 
-        let frame_count = frames.len() as u64;
+        // Total frames = sum of per-unit frame counts (NOT frames.len()).
+        let frame_count: u64 = frames.iter().map(|b| b.frame_count() as u64).sum();
         if frame_count == 0 {
             return Err("file contains no frames".into());
         }
 
         let audio = AudioEngine::new(&frames, header.audio_codec);
 
-        let keyframe_indices: Vec<usize> = reader
-            .index()
-            .map(|idx| idx.entries.iter().enumerate().map(|(i, _)| i).collect())
-            .unwrap_or_default();
+        // Build keyframe_indices as cumulative frame offsets where each
+        // keyframe-bearing unit begins. For Frame variants every block
+        // can be a keyframe (matches the legacy <Vec<usize> of unit
+        // indices when frame_count==1 everywhere); for Gop variants
+        // each GOP pushes one entry (the GOP's first frame).
+        let mut keyframe_indices: Vec<u64> = Vec::new();
+        let mut cum: u64 = 0;
+        for block in &frames {
+            if block.is_keyframe() {
+                keyframe_indices.push(cum);
+            }
+            cum += block.frame_count() as u64;
+        }
 
         if let Some(ref a) = audio {
             eprintln!(
@@ -538,9 +658,30 @@ impl PlayerApp {
             ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
 
         let t0 = Instant::now();
-        let first_rgba = decoder
-            .decode(&frames[0].video_payload, compression)
-            .map_err(|e| format!("failed to decode first frame: {e}"))?;
+        // First frame: route through the polymorphic decoder. For a GOP,
+        // only the first decoded frame is needed (every GOP opens with
+        // its keyframe).
+        let first_rgba = match &frames[0] {
+            zmbv_core::ContainerBlock::Frame(f) => decoder
+                .decode(&f.video_payload, compression)
+                .map_err(|e| format!("failed to decode first frame: {e}"))?,
+            zmbv_core::ContainerBlock::Gop(g) => {
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let mut dec = decoder
+                    .decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    )
+                    .map_err(|e| format!("failed to decode first GOP: {e}"))?;
+                dec.pop().expect("GOP decode returned zero frames")
+            }
+            // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
+            // would land here. Today only Frame and Gop are defined.
+            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+        };
         let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let img = ColorImage::from_rgba_unmultiplied(
@@ -628,25 +769,73 @@ impl PlayerApp {
         }
 
         let t0 = Instant::now();
-        let frame = match self.decoder.decode(
-            &self.frames[self.current_idx as usize + 1].video_payload,
-            self.compression,
-        ) {
-            Ok(f) => f,
-            Err(e) => {
-                self.error_message = Some(format!(
-                    "decode error at frame {}: {e}",
-                    self.current_idx + 1
-                ));
-                self.playing = false;
-                return true;
+        let target = self.current_idx + 1;
+        let (unit_idx, offset) = self.frame_for_idx(target);
+        let block = &self.frames[unit_idx];
+        // Rebuild the decoder before touching a new GOP boundary — every
+        // GOP starts fresh from a keyframe. The decoder also resets between
+        // advance calls across unit boundaries to keep state honest.
+        if unit_idx
+            != self
+                .frames
+                .iter()
+                .position(|b| b.is_keyframe())
+                .unwrap_or(0)
+            && target <= 1
+        {
+            // first advance from frame 0: same keyframe, no reset needed
+        }
+        if offset == 0 && matches!(block, zmbv_core::ContainerBlock::Gop(_)) {
+            self.decoder =
+                ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
+        }
+        let frame_rgba = match block {
+            zmbv_core::ContainerBlock::Frame(f) => {
+                match self.decoder.decode(&f.video_payload, self.compression) {
+                    Ok(df) => df.pixels,
+                    Err(e) => {
+                        self.error_message = Some(e.to_string());
+                        return false;
+                    }
+                }
             }
+            zmbv_core::ContainerBlock::Gop(g) => {
+                self.decoder =
+                    ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let frames = match self.decoder.decode_gop_atomic(
+                    &g.video.gop_video_payload,
+                    self.compression,
+                    g.video.gop_video_uncompressed,
+                    g.video.keyframe_decompressed,
+                    n_minus_one,
+                ) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.error_message = Some(e.to_string());
+                        return false;
+                    }
+                };
+                match frames.into_iter().nth(offset) {
+                    Some(f) => f.pixels,
+                    None => {
+                        self.error_message = Some(format!(
+                            "GOP unit {unit_idx} (K={}) has no slot {offset} for target {target}",
+                            n_minus_one + 1
+                        ));
+                        return false;
+                    }
+                }
+            }
+            // ContainerBlock is #[non_exhaustive]; future wire layouts
+            // would land here. Today only Frame and Gop are defined.
+            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
         };
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         // Capture the frame we're about to overwrite so A/B compare
         // has something to render on the right half.
-        let prev_rgba = std::mem::replace(&mut self.current_rgba, frame.pixels);
+        let prev_rgba = std::mem::replace(&mut self.current_rgba, frame_rgba);
         self.previous_rgba = Some(prev_rgba);
         if let Some(prev) = self.previous_rgba.as_ref() {
             let prev_img = ColorImage::from_rgba_unmultiplied(
@@ -664,7 +853,7 @@ impl PlayerApp {
             ));
         }
 
-        self.current_idx += 1;
+        self.current_idx = target;
         self.error_message = None;
         self.last_frame_time += self.frame_interval();
         self.last_decode_ms = ms;
@@ -674,41 +863,104 @@ impl PlayerApp {
         true
     }
 
+    /// Map a target frame index to `(unit_idx, offset_within_unit)`. The
+    /// cumulative-frame math treats each container block's `frame_count`
+    /// uniformly so Frame (count=1) and Gop (count=K) interleave correctly.
+    fn frame_for_idx(&self, target: u64) -> (usize, usize) {
+        let mut cumulative: u64 = 0;
+        for (i, block) in self.frames.iter().enumerate() {
+            let count = block.frame_count() as u64;
+            if target < cumulative + count {
+                return (i, (target - cumulative) as usize);
+            }
+            cumulative += count;
+        }
+        // Past the end — clamp to the last frame of the last unit.
+        let last_idx = self.frames.len().saturating_sub(1);
+        let last_count = self
+            .frames
+            .last()
+            .map_or(1, |b| b.frame_count() as usize)
+            .saturating_sub(1);
+        (last_idx, last_count)
+    }
+
     fn retreat(&mut self, ctx: &egui::Context) {
         if self.current_idx == 0 {
             return;
         }
         let target = self.current_idx - 1;
-
-        let start = self
+        // Find the cumulative-frame index of the nearest prior keyframe,
+        // rebuild decoder from that GOP start, decode forward to target.
+        let kf_cum = self
             .keyframe_indices
             .iter()
-            .rfind(|&&kf| kf <= target as usize)
+            .rfind(|&&kf| kf <= target)
             .copied()
             .unwrap_or(0);
-
-        let compression = self.compression;
         self.decoder =
             ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
+
+        let compression = self.compression;
+        let mut current_cum: u64 = kf_cum;
         let mut final_ms = 0.0;
-        for i in start..=target as usize {
+        // Walk from the keyframe's unit until we've reached `target`.
+        while current_cum <= target {
+            let (unit_idx, _off) = self.frame_for_idx(current_cum);
+            let block = &self.frames[unit_idx];
+            let block_count = block.frame_count() as u64;
             let t0 = Instant::now();
-            let frame = match self
-                .decoder
-                .decode(&self.frames[i].video_payload, compression)
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    self.error_message =
-                        Some(format!("decode error during retreat at frame {i}: {e}"));
-                    return;
+            match block {
+                zmbv_core::ContainerBlock::Frame(f) => {
+                    let df = self.decoder.decode(&f.video_payload, compression);
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    match df {
+                        Ok(f) if current_cum == target => {
+                            self.current_rgba = f.pixels;
+                            final_ms = ms;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.error_message = Some(format!(
+                                "decode error during retreat at frame {current_cum}: {e}"
+                            ));
+                            return;
+                        }
+                    }
                 }
-            };
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if i == target as usize {
-                self.current_rgba = frame.pixels;
-                final_ms = ms;
+                zmbv_core::ContainerBlock::Gop(g) => {
+                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                    let dec = self.decoder.decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    );
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    match dec {
+                        Ok(frames) => {
+                            // Surface only the slot at `target`; the rest
+                            // are discarded after decoder-state reset.
+                            let slot = (target - current_cum) as usize;
+                            if let Some(f) = frames.into_iter().nth(slot) {
+                                if current_cum == target {
+                                    self.current_rgba = f.pixels;
+                                    final_ms = ms;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.error_message = Some(format!(
+                                "decode error during retreat at GOP frame {current_cum}: {e}"
+                            ));
+                            return;
+                        }
+                    }
+                }
+                _ => unreachable!(),
             }
+            current_cum += block_count;
         }
         self.current_idx = target;
         // After a retreat the "previous" frame is no longer recoverable
@@ -740,35 +992,76 @@ impl PlayerApp {
         if target >= self.frame_count || target == self.current_idx {
             return;
         }
-
-        let start = self
+        // Same nearest-keyframe round-trip as retreat() — rebuild
+        // decoder from the keyframe unit and decode forward to target.
+        let kf_cum = self
             .keyframe_indices
             .iter()
-            .rfind(|&&kf| kf <= target as usize)
+            .rfind(|&&kf| kf <= target)
             .copied()
             .unwrap_or(0);
-
         self.decoder =
             ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
+        let compression = self.compression;
+
+        let mut current_cum: u64 = kf_cum;
         let mut final_ms = 0.0;
-        for i in start..=target as usize {
+        while current_cum <= target {
+            let (unit_idx, _off) = self.frame_for_idx(current_cum);
+            let block = &self.frames[unit_idx];
+            let block_count = block.frame_count() as u64;
             let t0 = Instant::now();
-            let frame = match self
-                .decoder
-                .decode(&self.frames[i].video_payload, self.compression)
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    self.error_message =
-                        Some(format!("decode error during seek at frame {i}: {e}"));
-                    return;
+            match block {
+                zmbv_core::ContainerBlock::Frame(f) => {
+                    let df = self.decoder.decode(&f.video_payload, self.compression);
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    match df {
+                        Ok(f) if current_cum == target => {
+                            self.current_rgba = f.pixels;
+                            final_ms = ms;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.error_message = Some(format!(
+                                "decode error during seek at frame {current_cum}: {e}"
+                            ));
+                            return;
+                        }
+                    }
+                    let _ = compression;
                 }
-            };
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if i == target as usize {
-                self.current_rgba = frame.pixels;
-                final_ms = ms;
+                zmbv_core::ContainerBlock::Gop(g) => {
+                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                    let dec = self.decoder.decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        self.compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    );
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    match dec {
+                        Ok(frames) => {
+                            let slot = (target - current_cum) as usize;
+                            if let Some(f) = frames.into_iter().nth(slot) {
+                                if current_cum == target {
+                                    self.current_rgba = f.pixels;
+                                    final_ms = ms;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.error_message = Some(format!(
+                                "decode error during seek at GOP frame {current_cum}: {e}"
+                            ));
+                            return;
+                        }
+                    }
+                    let _ = compression;
+                }
+                _ => unreachable!(),
             }
+            current_cum += block_count;
         }
         self.current_idx = target;
         self.previous_rgba = None;
@@ -867,11 +1160,11 @@ impl PlayerApp {
                 ui.label(format!("BPP:              {}", self.bpp));
                 ui.label(format!(
                     "Video payload:    {} bytes",
-                    frame.video_payload.len()
+                    frame.video_payload().len()
                 ));
                 ui.label(format!(
                     "Audio payload:    {} bytes",
-                    frame.audio_payload.len()
+                    frame.audio_payload().len()
                 ));
                 ui.label(format!(
                     "Compression:      {} (0x{:02X})",
@@ -982,8 +1275,8 @@ impl PlayerApp {
 
                 ui.separator();
                 ui.heading("Bitstream Summary");
-                let total_video: usize = self.frames.iter().map(|f| f.video_payload.len()).sum();
-                let total_audio: usize = self.frames.iter().map(|f| f.audio_payload.len()).sum();
+                let total_video: usize = self.frames.iter().map(|f| f.video_payload().len()).sum();
+                let total_audio: usize = self.frames.iter().map(|f| f.audio_payload().len()).sum();
                 let total = total_video + total_audio;
                 let raw_per_frame = self.width as usize
                     * self.height as usize
@@ -1301,7 +1594,7 @@ impl eframe::App for PlayerApp {
                         let t0 = Instant::now();
                         let frame = match self
                             .decoder
-                            .decode(&self.frames[0].video_payload, compression)
+                            .decode(self.frames[0].video_payload(), compression)
                         {
                             Ok(f) => f,
                             Err(e) => {

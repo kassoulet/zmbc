@@ -13,16 +13,18 @@
 //!
 //! See [`SPEC.md`](../SPEC.md) §3.1 for the wire layout.
 
+pub mod container_block;
 pub mod decode;
 pub mod encode;
 pub mod error;
 pub mod footer;
 pub mod frame;
-pub mod gop_frame;
+pub mod gop_block;
 pub mod header;
 pub mod reader;
 pub mod seekable;
 
+pub use container_block::{read_container_block, ContainerBlock};
 pub use decode::{
     apply_xor_record, block_dims_for_bpp, block_pixel_index, copy_block_raw, copy_motion_block,
     raw_to_rgba, DecodedFrame, FrameType, ZmbvDecoder,
@@ -31,7 +33,7 @@ pub use encode::ZmbvEncoder;
 pub use error::ZmbzError;
 pub use footer::{IndexEntry, Trailer, ZmbzIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE};
 pub use frame::{FrameBlock, FrameFlags};
-pub use gop_frame::{read_gop, DeltaFrameBlock, GopUnit, KeyframeFrameBlock};
+pub use gop_block::{read_gop_block, GopAudioStream, GopBlock, GopVideoStream};
 pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader,
     FLAG_FOOTER_INDEX_PRESENT, HEADER_SIZE, MAGIC, VERSION,

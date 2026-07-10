@@ -466,7 +466,7 @@ impl ZmbvDecoder {
     ///
     /// Returns a `Vec<DecodedFrame>` of length `n_minus_one + 1`.
     /// Each frame's RGBA is the post-frame state of `prev_frame`.
-    /// See [`crate::gop_frame::read_gop`] for the on-disk reader.
+    /// See [`crate::gop_block::read_gop_block`] for the on-disk reader.
     pub fn decode_gop_atomic(
         &mut self,
         compressed_gop_video: &[u8],

@@ -32,11 +32,14 @@ captures losslessly:
 
 `zmbv.tv` rejects those compromises. `.zmbc` files are self-describing
 (pixel format + dimensions + audio parameters live in a 32-byte header), the
-framerate is stored as an **exact rational** (`num/den`), every frame block
-carries an **inline FLAC audio slice** that matches its exact time slice, and
+framerate is stored as an **exact rational** (`num/den`), every GOP block
+carries an **inline continuous FLAC audio stream** that matches its exact
+time window, with per-frame PCM boundaries derived mathematically from
+the header's exact rational framerate, and
 every frame is verified by a **CRC-32C**. Playback is bit-identical to the
-source every time. The web player streams individual frame blocks over
-`Content-Range`, so the full file is never downloaded.
+source every time. The web player streams individual GOP blocks over
+`Content-Range` (using the footer seek index), so the full file is
+never downloaded.
 
 The build is small, the browser build is **zero-dependency** (Rust → wasm32
 with no Matroska / EBML parser shipped), and a single `ffmpeg` call is the
@@ -170,9 +173,9 @@ Shared library at the bottom of the dependency graph. Exposes:
 - `.zmbc` container header parsing + writing (`ZmbcHeader` re-exported from
   the implementation struct), with `MAGIC`, `VERSION`, the pixel-format /
   compression / audio enum types.
-- Frame block iterator + raw-bytes write path (`ZmbcReader`, `FrameBlock`).
+- GOP block iterator + raw-bytes write path (`ZmbcReader`, `ContainerBlock` / `GopBlock`).
 - Random-access reader over the **footer seek index** (`SeekableZmbcReader`)
-  — given a target frame, jumps to the nearest prior keyframe, decodes
+  — given a target frame, jumps to the nearest prior GOP's keyframe, decodes
   forward, never from frame 0.
 - The new planar+zstd **codec** (encoder + decoder). Stateful across a
   stream so delta frames motion-reference the previous one and the zlib/zstd
@@ -190,7 +193,7 @@ CLI transcoder. Subcommands:
 - `pack` — ingest a source video + audio and emit a `.zmbc`.
   - `--from-video` runs the full pipeline: `ffprobe` for header fields,
     `ffmpeg ... -c:v zmbv` (DOSBox-style legacy envelope) or directly into
-    the new planar+zstd codec; per-frame FLAC slices via in-process encoder.
+    the new planar+zstd codec;    per-GOP FLAC streams via in-process encoder.
   - `--input` (advanced) reads a hand-built flat binary of zlib chunk
     payloads.
   - Mode `0` (zlib pass-through) and Mode `1` (zstd deep re-encode).
@@ -221,7 +224,7 @@ from the self-describing header — there is no `bpp` command-line argument.
 
 `wasm-bindgen` bindings for the browser decoder (`target: wasm32-unknown-unknown`).
 Exposes a stateful `ZmbcWasmDecoder` that keeps `zmbv-core`'s decoder warm
-across calls so each range-requested frame block decodes without a full
+across calls so each range-requested GOP block decodes without a full
 re-init. **Currently the web shell still full-file-fetches the `.zmbc`**
 (`bpp` is hardcoded to 16 in `web/src/decoder.ts`); the design target is
 `Content-Range` trailer → footer index → nearest prior keyframe →

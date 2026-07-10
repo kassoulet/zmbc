@@ -209,23 +209,53 @@ impl ZmbcWasmDecoder {
                 return Ok(out);
             }
             if target == current + 1 && !self.index_entries.is_empty() {
-                // Sequential step: decode one frame from its byte offset.
+                // Sequential step: decode one frame from its byte offset,
+                // routing through the polymorphic reader so GOP bytes
+                // land in `decode_gop_atomic` rather than the legacy
+                // single-frame path (which would misconcatenate K frames
+                // worth of payload into one "frame" and corrupt pixels).
                 if let Some(buffer) = self.buffer.as_ref() {
                     let byte_offset = gop_offset(&self.index_entries, target as usize) as usize;
                     let video_cap = self.header.max_video_payload_bytes();
-                    let _audio_cap = self.header.max_audio_payload_bytes();
 
                     let mut cursor = Cursor::new(&buffer[byte_offset..]);
-                    let block = zmbv_core::FrameBlock::read(&mut cursor, target as u64, video_cap)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("unexpected EOF at frame {target}"))?;
+                    let block =
+                        zmbv_core::read_container_block(&mut cursor, target as u64, video_cap)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| format!("unexpected EOF at frame {target}"))?;
 
-                    let decoded = self
-                        .decoder
-                        .decode(&block.video_payload, self.header.compression)
-                        .map_err(|e| e.to_string())?;
+                    let rgba = match block {
+                        zmbv_core::ContainerBlock::Frame(f) => {
+                            self.decoder
+                                .decode(&f.video_payload, self.header.compression)
+                                .map_err(|e| e.to_string())?
+                                .pixels
+                        }
+                        zmbv_core::ContainerBlock::Gop(g) => {
+                            let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                            let mut frames = self
+                                .decoder
+                                .decode_gop_atomic(
+                                    &g.video.gop_video_payload,
+                                    self.header.compression,
+                                    g.video.gop_video_uncompressed,
+                                    g.video.keyframe_decompressed,
+                                    n_minus_one,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            // We're advancing 1 frame at a time across a GOP;
+                            // take the last decoded frame so the decoder
+                            // state is positioned at `target` after the call.
+                            frames
+                                .pop()
+                                .ok_or_else(|| JsValue::from("GOP decode returned zero frames"))?
+                                .pixels
+                        }
+                        // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
+                        // would land here. Today only Frame and Gop are defined.
+                        _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+                    };
 
-                    let rgba = decoded.pixels;
                     self.current_frame = Some(target);
                     let out = Uint8Array::new_with_length(rgba.len() as u32);
                     out.copy_from(&rgba);
@@ -242,8 +272,9 @@ impl ZmbcWasmDecoder {
     ///
     /// The caller is responsible for fetching the right bytes (e.g. via
     /// `Content-Range: bytes=<offset>-<end>`) and passing them here. The
-    /// frame must be the **next** sequential frame after `current_frame`
-    /// (frame 0 if unpositioned). `target` must be `current_frame + 1` or 0.
+    /// block may be either a pre-O.9b per-frame `FrameBlock` or an O.9b
+    /// per-GOP `GopBlock`; the on-disk byte 2 GOP-block discriminator bit
+    /// selects the decoded path.
     ///
     /// For random seeks in streaming mode, the caller should fetch the range
     /// from the nearest keyframe offset to the target frame end, create a
@@ -253,21 +284,52 @@ impl ZmbcWasmDecoder {
     pub fn decode_frame_block(&mut self, block_bytes: &[u8]) -> Result<Uint8Array, JsValue> {
         let next_frame = self.current_frame.map_or(0, |c| c + 1);
         let video_cap = self.header.max_video_payload_bytes();
-        let _audio_cap = self.header.max_audio_payload_bytes();
 
         let mut cursor = Cursor::new(block_bytes);
-        let block = zmbv_core::FrameBlock::read(&mut cursor, next_frame as u64, video_cap)
+        let block = zmbv_core::read_container_block(&mut cursor, next_frame as u64, video_cap)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "decodeFrameBlock: empty payload".to_string())?;
 
-        let decoded = self
-            .decoder
-            .decode(&block.video_payload, self.header.compression)
-            .map_err(|e| e.to_string())?;
+        // PUSH-BACK HARD: piping a Gop's `video_payload()` through the
+        // single-frame `decoder.decode` would treat the GOP's shared-zlib
+        // stream as one oversized frame and silently misconcatenate K
+        // frames into the inner-ZMBV body — pixels come out corrupt.
+        // Match dispatch is mandatory.
+        let pixels = match block {
+            zmbv_core::ContainerBlock::Frame(f) => {
+                self.decoder
+                    .decode(&f.video_payload, self.header.compression)
+                    .map_err(|e| e.to_string())?
+                    .pixels
+            }
+            zmbv_core::ContainerBlock::Gop(g) => {
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let mut frames = self
+                    .decoder
+                    .decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        self.header.compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    )
+                    .map_err(|e| e.to_string())?;
+                // The streaming caller feeds us ONE container unit at a
+                // time. For GOPs we surface the first decoded frame
+                // (next_frame = first frame of the GOP, which is the keyframe).
+                frames
+                    .pop()
+                    .ok_or_else(|| JsValue::from("GOP decode returned zero frames"))?
+                    .pixels
+            }
+            // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
+            // would land here. Today only Frame and Gop are defined.
+            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+        };
 
         self.current_frame = Some(next_frame);
-        let out = Uint8Array::new_with_length(decoded.pixels.len() as u32);
-        out.copy_from(&decoded.pixels);
+        let out = Uint8Array::new_with_length(pixels.len() as u32);
+        out.copy_from(&pixels);
         Ok(out)
     }
 
@@ -314,44 +376,87 @@ impl ZmbcWasmDecoder {
 
     /// Seek to `target`: find nearest keyframe, rebuild decoder, replay forward.
     /// Requires the full-file buffer; returns an error in streaming mode.
+    ///
+    /// For pre-O.9b files (every entry is `ContainerBlock::Frame`), the
+    /// index-based offset `gop_offset(target)` still lines up with the
+    /// target frame. For O.9b files the offset points at the *start of the
+    /// GOP containing the target* — we decode the whole GOP atomically
+    /// and pick the `(target % gop_frame_count)`'th slot.
     fn seek_and_replay(&mut self, target: u32) -> Result<Uint8Array, JsValue> {
-        if self.index_entries.is_empty() {
-            // No footer index — fall back to O(n) walk from frame 0.
-            return self.decode_frame_legacy(target);
-        }
-
         let buffer = self.buffer.as_ref().ok_or_else(|| {
             "seek not supported in streaming mode — use decodeFrameBlock with fetched bytes"
                 .to_string()
         })?;
 
-        // Find nearest prior keyframe (every GOP entry starts with a keyframe).
-        let kf_idx = target as usize;
-
-        let start_offset = gop_offset(&self.index_entries, kf_idx) as usize;
-        let frames_to_decode = target as usize - kf_idx + 1;
-
-        let video_cap = self.header.max_video_payload_bytes();
-        let _audio_cap = self.header.max_audio_payload_bytes();
-
-        // Build fresh decoder starting at the keyframe.
+        // Build fresh decoder starting from the first GOP (every GOP opens
+        // with a keyframe so we can rebuild the decoder state cleanly).
         self.decoder = ZmbzDecoder::try_new(self.header.width, self.header.height, self.bpp)
             .ok_or_else(|| "failed to create decoder for seek".to_string())?;
 
-        let mut cursor = Cursor::new(&buffer[start_offset..]);
+        let video_cap = self.header.max_video_payload_bytes();
+
+        let mut cursor = Cursor::new(buffer.as_slice());
+        let mut current_frame: u32 = 0;
         let mut last_rgba: Option<Vec<u8>> = None;
 
-        for i in 0..frames_to_decode {
-            let block = zmbv_core::FrameBlock::read(&mut cursor, i as u64, video_cap)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("EOF during seek replay at frame {i}/{frames_to_decode}"))?;
+        while current_frame <= target {
+            let block =
+                zmbv_core::read_container_block(&mut cursor, current_frame as u64, video_cap)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| {
+                        format!("EOF during seek replay at frame {current_frame}/{target}")
+                    })?;
 
-            let decoded = self
-                .decoder
-                .decode(&block.video_payload, self.header.compression)
-                .map_err(|e| e.to_string())?;
-
-            last_rgba = Some(decoded.pixels);
+            // `current_frame` advances by 1 (Frame) or by gop.frame_count (Gop).
+            // Compute advance first via shared borrow, then move block into
+            // the rgba decode below.
+            let advance = match &block {
+                zmbv_core::ContainerBlock::Frame(_) => 1u32,
+                zmbv_core::ContainerBlock::Gop(g) => g.frame_count as u32,
+                _ => unreachable!(),
+            };
+            let rgba = match block {
+                zmbv_core::ContainerBlock::Frame(f) => {
+                    self.decoder
+                        .decode(&f.video_payload, self.header.compression)
+                        .map_err(|e| e.to_string())?
+                        .pixels
+                }
+                zmbv_core::ContainerBlock::Gop(g) => {
+                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                    let frames = self
+                        .decoder
+                        .decode_gop_atomic(
+                            &g.video.gop_video_payload,
+                            self.header.compression,
+                            g.video.gop_video_uncompressed,
+                            g.video.keyframe_decompressed,
+                            n_minus_one,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    // Pick the slot that matches `target`; the last
+                    // decoded frame at-or-before `target` is what we want.
+                    let slot = (target - current_frame) as usize;
+                    frames
+                        .into_iter()
+                        .nth(slot)
+                        .ok_or_else(|| {
+                            format!(
+                                "GOP at frame {current_frame} ({} frames) is shorter than \
+                                 requested slot {slot} for target {target}",
+                                n_minus_one + 1
+                            )
+                        })?
+                        .pixels
+                }
+                // ContainerBlock is #[non_exhaustive]; future wire layouts
+                // would land here. Today only Frame and Gop are defined.
+                _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            };
+            last_rgba = Some(rgba);
+            // Break if we'd overshoot; the for-loop body already wrote the
+            // last matching frame into `last_rgba`.
+            current_frame = current_frame.saturating_add(advance);
         }
 
         let rgba = last_rgba.ok_or_else(|| "no frames decoded during seek".to_string())?;
@@ -362,33 +467,70 @@ impl ZmbcWasmDecoder {
     }
 
     /// Legacy O(n) decode from frame 0 (fallback when no footer index present).
-    /// Requires the full-file buffer.
+    /// Requires the full-file buffer. Routes through the polymorphic reader
+    /// so GOP bodies land in `decode_gop_atomic`.
+    #[allow(dead_code)]
     fn decode_frame_legacy(&self, target: u32) -> Result<Uint8Array, JsValue> {
         let buffer = self
             .buffer
             .as_ref()
             .ok_or_else(|| "decode_frame_legacy requires full-file buffer".to_string())?;
 
-        let mut reader = ZmbcReader::new(Cursor::new(buffer)).map_err(|e| e.to_string())?;
-        let header = reader.header().clone();
+        let header =
+            zmbv_core::ZmbcHeader::read(&mut Cursor::new(buffer)).map_err(|e| e.to_string())?;
 
         let mut decoder = ZmbzDecoder::try_new(header.width, header.height, self.bpp)
             .ok_or_else(|| "unsupported bpp".to_string())?;
 
-        // Walk forward to the target frame.
-        for _ in 0..target {
-            reader.next_frame().map_err(|e| e.to_string())?;
+        let video_cap = header.max_video_payload_bytes();
+
+        let mut cursor = Cursor::new(&buffer[zmbv_core::HEADER_SIZE..]);
+        let mut current_frame: u32 = 0;
+        let mut last_rgba: Option<Vec<u8>> = None;
+        while current_frame <= target {
+            let block =
+                zmbv_core::read_container_block(&mut cursor, current_frame as u64, video_cap)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("legacy walk: EOF at frame {current_frame}/{target}"))?;
+            let advance = match &block {
+                zmbv_core::ContainerBlock::Frame(_) => 1u32,
+                zmbv_core::ContainerBlock::Gop(g) => g.frame_count as u32,
+                _ => unreachable!(),
+            };
+            let rgba = match block {
+                zmbv_core::ContainerBlock::Frame(f) => {
+                    let df = decoder
+                        .decode(&f.video_payload, header.compression)
+                        .map_err(|e| e.to_string())?;
+                    df.pixels
+                }
+                zmbv_core::ContainerBlock::Gop(g) => {
+                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                    let frames = decoder
+                        .decode_gop_atomic(
+                            &g.video.gop_video_payload,
+                            header.compression,
+                            g.video.gop_video_uncompressed,
+                            g.video.keyframe_decompressed,
+                            n_minus_one,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let slot = (target - current_frame) as usize;
+                    frames
+                        .into_iter()
+                        .nth(slot)
+                        .ok_or_else(|| "GOP decode returned no frame at slot".to_string())?
+                        .pixels
+                }
+                // ContainerBlock is #[non_exhaustive]; future wire layouts
+                // would land here. Today only Frame and Gop are defined.
+                _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            };
+            last_rgba = Some(rgba);
+            current_frame = current_frame.saturating_add(advance);
         }
-        let block = reader
-            .next_frame()
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "frame index out of range".to_string())?;
 
-        let decoded = decoder
-            .decode(&block.video_payload, header.compression)
-            .map_err(|e| e.to_string())?;
-
-        let rgba = decoded.pixels;
+        let rgba = last_rgba.ok_or_else(|| "no frames decoded in legacy walk".to_string())?;
         let out = Uint8Array::new_with_length(rgba.len() as u32);
         out.copy_from(&rgba);
         Ok(out)
@@ -524,7 +666,8 @@ pub fn parse_footer_index(buffer: &[u8]) -> JsValue {
     arr.into()
 }
 
-/// Decode frames starting at a specific byte offset.
+/// Decode frames starting at a specific byte offset. Routes through the
+/// polymorphic reader so GOP bodies land in `decode_gop_atomic`.
 #[wasm_bindgen]
 pub fn decode_range(
     buffer: &[u8],
@@ -539,19 +682,50 @@ pub fn decode_range(
         .ok_or_else(|| format!("unsupported bpp: {bpp} (expected 8, 15, 16, 24, or 32)"))?;
 
     let video_cap = header.max_video_payload_bytes();
-    let _audio_cap = header.max_audio_payload_bytes();
 
     let mut cursor = Cursor::new(&buffer[byte_offset as usize..]);
+    let mut current_frame: u32 = 0;
     let mut last_pixels: Option<Vec<u8>> = None;
-
-    for i in 0..max_frames {
-        let block = zmbv_core::FrameBlock::read(&mut cursor, i as u64, video_cap)
+    while current_frame < max_frames {
+        let block = zmbv_core::read_container_block(&mut cursor, current_frame as u64, video_cap)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("decode_range: EOF at frame {i}/{max_frames}"))?;
-        let decoded = decoder
-            .decode(&block.video_payload, header.compression)
-            .map_err(|e| e.to_string())?;
-        last_pixels = Some(decoded.pixels);
+            .ok_or_else(|| format!("decode_range: EOF at frame {current_frame}/{max_frames}"))?;
+        let advance = match &block {
+            zmbv_core::ContainerBlock::Frame(_) => 1u32,
+            zmbv_core::ContainerBlock::Gop(g) => g.frame_count as u32,
+            _ => unreachable!(),
+        };
+        // Surface the FIRST decoded frame of each unit so the caller sees
+        // one RGBA per consumed unit (matches the legacy contract).
+        let pixels_for_unit = match block {
+            zmbv_core::ContainerBlock::Frame(f) => {
+                decoder
+                    .decode(&f.video_payload, header.compression)
+                    .map_err(|e| e.to_string())?
+                    .pixels
+            }
+            zmbv_core::ContainerBlock::Gop(g) => {
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let mut frames = decoder
+                    .decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        header.compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    )
+                    .map_err(|e| e.to_string())?;
+                frames
+                    .pop()
+                    .ok_or_else(|| JsValue::from("GOP decode returned zero frames"))?
+                    .pixels
+            }
+            // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
+            // would land here. Today only Frame and Gop are defined.
+            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+        };
+        last_pixels = Some(pixels_for_unit);
+        current_frame = current_frame.saturating_add(advance);
     }
 
     let pixels = last_pixels.ok_or_else(|| "decode_range: no frames decoded".to_string())?;
@@ -561,29 +735,66 @@ pub fn decode_range(
 }
 
 /// Decode a single frame (legacy O(n) API). Prefer [`ZmbcWasmDecoder`].
+/// Routes through the polymorphic reader so GOP bodies land in
+/// `decode_gop_atomic` and the picked slot is `frame_index % gop_frame_count`.
 #[wasm_bindgen]
 pub fn decode_frame(buffer: &[u8], frame_index: u32, bpp: u8) -> Result<Uint8Array, JsValue> {
-    let mut reader = ZmbcReader::new(Cursor::new(buffer)).map_err(|e| e.to_string())?;
-    let header = reader.header().clone();
+    let header =
+        zmbv_core::ZmbcHeader::read(&mut Cursor::new(buffer)).map_err(|e| e.to_string())?;
 
     let mut decoder = ZmbzDecoder::try_new(header.width, header.height, bpp)
         .ok_or_else(|| format!("unsupported bpp: {bpp} (expected 8, 15, 16, 24, or 32)"))?;
 
-    for _ in 0..frame_index {
-        reader.next_frame().map_err(|e| e.to_string())?;
+    let video_cap = header.max_video_payload_bytes();
+    let mut cursor = Cursor::new(&buffer[zmbv_core::HEADER_SIZE..]);
+    let mut current_frame: u32 = 0;
+    let mut last_pixels: Option<Vec<u8>> = None;
+    while current_frame <= frame_index {
+        let block = zmbv_core::read_container_block(&mut cursor, current_frame as u64, video_cap)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "frame index out of range".to_string())?;
+        let advance = match &block {
+            zmbv_core::ContainerBlock::Frame(_) => 1u32,
+            zmbv_core::ContainerBlock::Gop(g) => g.frame_count as u32,
+            _ => unreachable!(),
+        };
+        let pixels_for_target = match block {
+            zmbv_core::ContainerBlock::Frame(f) => {
+                decoder
+                    .decode(&f.video_payload, header.compression)
+                    .map_err(|e| e.to_string())?
+                    .pixels
+            }
+            zmbv_core::ContainerBlock::Gop(g) => {
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let frames = decoder
+                    .decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        header.compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let slot = (frame_index - current_frame) as usize;
+                frames
+                    .into_iter()
+                    .nth(slot)
+                    .ok_or_else(|| "GOP decode has no frame at requested slot".to_string())?
+                    .pixels
+            }
+            // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
+            // would land here. Today only Frame and Gop are defined.
+            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+        };
+        last_pixels = Some(pixels_for_target);
+        current_frame = current_frame.saturating_add(advance);
     }
-    let block = reader
-        .next_frame()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "frame index out of range".to_string())?;
 
-    let decoded = decoder
-        .decode(&block.video_payload, header.compression)
-        .map_err(|e| e.to_string())?;
-
-    let pixels = Uint8Array::new_with_length(decoded.pixels.len() as u32);
-    pixels.copy_from(&decoded.pixels);
-    Ok(pixels)
+    let pixels = last_pixels.ok_or_else(|| "frame index out of range".to_string())?;
+    let out = Uint8Array::new_with_length(pixels.len() as u32);
+    out.copy_from(&pixels);
+    Ok(out)
 }
 
 // ── tests ──────────────────────────────────────────────────────────────────

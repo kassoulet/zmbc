@@ -9,6 +9,8 @@ zmbv-core = { path = "../zmbv-core" }
 byteorder = "1"
 crc32c = "0.6"
 clap = { version = "4", features = ["derive"] }
+claxon = "0.4"
 flate2 = "1"
 zstd = "0.13"
 flacenc = "0.5.1"
+signal-hook = "0.3"

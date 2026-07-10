@@ -23,8 +23,8 @@ The architecture is intentionally narrow:
 | A workspace of small native Rust crates + one wasm crate | Churn media into a different format on the way through |
 | A self-describing 32-byte container header | Make the consumer pass `bpp` / `framerate` as out-of-band args |
 | An exact rational framerate (`num`/`den`, never decimal) | Quantize `5012/100` to `50.000` and cause cumulative drift |
-| A per-frame FLAC audio slice inline with the video frame | Store audio and video in independent tracks and rely on the consumer to interpolate |
-| A CRC-32C per frame + a whole-stream CRC-32C | Trust TCP / TLS / external `.sha256` sidecars for integrity |
+| A per-GOP continuous FLAC audio stream inline in the GOPBlock | Store audio and video in independent tracks and rely on the consumer to interpolate |
+| A CRC-32C per GOP + a whole-stream CRC-32C | Trust TCP / TLS / external `.sha256` sidecars for integrity |
 | A seekable footer index for range-request streaming | Charge consumers a full-file download |
 | Range-request streaming in the browser player | Run a server at point of decode |
 | Native Rust + `wasm-bindgen` for the web player | Ship a Matroska / EBML parser to Wasm |
@@ -118,7 +118,7 @@ Per-crate one-liner, in build-dependency order:
 | Crate | Outputs | Purpose |
 |---|---|---|
 | `zmbv-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
-| `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-frame FLAC encoding in-process (no `flac` binary required). |
+| `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC encoding in-process (no `flac` binary required). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode. |
 | `zmbc-server` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
 | `zmbc-inspect` | native CLI binary | Multiformat analyzer. Three subcommands: `zmbc` (modern) → `SeekableZmbcReader` + `ZmbzDecoder` + snapshot HTML; `avi` (legacy) → `avi::AviReader` + `zmbv::Decoder` + motion-overlay HTML; `compare` (both) → side-by-side HTML with a top-of-page diff table. The only crate that holds the legacy zmbv decoder, in `src/zmbv.rs`. |
@@ -128,11 +128,13 @@ Per-crate one-liner, in build-dependency order:
 ## 4. The `.zmbc` container at the architecture level
 
 A `.zmbc` file is a **flat-binary stream**: 32-byte header, then a
-sequence of GOP units (each = 1 keyframe + N − 1 deltas), then an
-optional per-GOP footer seek index. No chunks, no boxes, no matryoshka
-layers. The full byte layout is in [`docs/FORMAT.md`](docs/FORMAT.md)
-under **GOP Block Layout — `1 KeyframeFrameBlock + N DeltaFrameBlock`
-per GOP**; at the architecture level only the **boundaries** matter:
+sequence of `GOPBlock`s (one per GOP, each carrying keyframe + N − 1
+deltas inside a single 27-byte-lead-in container with one continuous
+FLAC audio stream), then an optional per-GOP footer seek index. No
+chunks, no boxes, no matryoshka layers. The full byte layout is in
+[`docs/FORMAT.md`](docs/FORMAT.md) under **GOP Block Layout — exactly
+one `GOPBlock` per GOP**; at the architecture level only the
+**boundaries** matter:
 
 ```text
 ┌─────────────────────────┐
@@ -141,22 +143,20 @@ per GOP**; at the architecture level only the **boundaries** matter:
 │                         │   + sample rate + (num,den) Framerate + count
 │                         │   + flags (footer present?) + audio bits
 ├─────────────────────────┤
-│ GOP Unit                ┌── KeyframeFrameBlock (21-byte lead-in)
-│ (1 keyframe +           │    · flags(bit0=1) + gop_crc32c (u32 LE)
-│  N − 1 deltas)          │    · gop_video_compressed (u32 LE)
+│ GOPBlock (one per GOP)  ┌── 27-byte lead-in
+│                         │    · flags(bit0=1) + gop_crc32c (u32 LE)
+│                         │    · gop_video_compressed (u32 LE)
 │                         │    · gop_video_uncompressed (u32 LE)
 │                         │    · keyframe_decompressed (u32 LE)
-│                         │    · keyframe_audio (u32 LE)
+│                         │    · frame_count (u16 LE)
+│                         │    · gop_audio_compressed (u32 LE)
+│                         │    · gop_audio_uncompressed (u32 LE)
 │                         │   ── gop_video_payload (ONE zlib | zstd
 │                         │       stream amortised across K frames)
-│                         │   ── keyframe_audio_payload (1 FLAC slice)
-│                         ├── DeltaFrameBlock #1 (5-byte lead-in)
-│                         │    · flags(bit0=0) + audio_size (u32 LE)
-│                         │   ── audio_payload (1 FLAC slice)
-│                         ├── ... (N − 2 more DeltaFrameBlocks)
-│                         └── DeltaFrameBlock #N − 1 (5-byte lead-in)
+│                         │   ── gop_audio_payload (ONE continuous
+│                         │       FLAC stream spanning the GOP)
 ├─────────────────────────┤
-│ ...more GOP units (M total, each ~K frames; total frames ≈ M · K)
+│ ...more GOPBlocks (M total, each ~K frames; total frames ≈ Σ frame_count)
 ├─────────────────────────┤
 │ Footer Index (optional, iff header.flags & 0x01)             ┌── M entries × 4 bytes
 │  (per-GOP — O.9a)       ──► u32 LE keyframe-block size
@@ -167,17 +167,19 @@ per GOP**; at the architecture level only the **boundaries** matter:
 
 Two things are worth flagging that don't show in the diagram:
 
-1. **No track IDs, no presentation timestamps.** Audio is glued to its
-   video frame by position in the file — frame N carries audio for the
-   N-th video slice, and every delta's audio lives in the same per-GOP
-   CRC domain as the GOP's keyframe. A/V sync is impossible to lose.
-2. **One compression stream per GOP.** Each GOP's video is **one** zlib
-   or zstd stream (selected by the header's `CompressionType` byte)
-   spanning the K-frame GOP, so the compressor's dictionary amortises
-   across the GOP. A seek to a GOP boundary is one decompression;
-   intra-GOP seek walks bytes from the per-GOP stream rather than from
-   frame 0. This is what lets the seekable reader jump to an arbitrary
-   GOP without a session setup.
+1. **No track IDs, no presentation timestamps.** Audio is locked to its
+   video frame by the deterministic floor math `floor((n+1)·R) − floor(n·R)`
+   from the header's exact rational framerate (task R.8). The GOP's audio
+   is one continuous FLAC stream inside the same GOPBlock as its video;
+   per-frame PCM boundaries are mathematically derived, not stored on disk.
+   A/V sync is impossible to lose.
+2. **One compression stream per GOP.** Each GOP's video + audio are each
+   **one** zlib or zstd stream (selected by the header's `CompressionType`
+   byte). Video spans the K-frame GOP so the compressor's dictionary
+   amortises across the GOP; audio spans the GOP's full PCM. A seek to a
+   GOP boundary is one decompression of each; intra-GOP seek walks bytes
+   from the per-GOP stream rather than from frame 0. This is what lets
+   the seekable reader jump to an arbitrary GOP without a session setup.
 
 ---
 
@@ -343,12 +345,11 @@ definition a bug, not a style issue.
 
 ### 7.2 Integrity invariants
 
-- **Per-GOP CRC-32C** is mandatory (added in O.9, supersedes the
-  prior per-frame CRC). It is verified at the GOP boundary — i.e.
-  after consuming the GOP video stream plus the K audio slices of
-  that GOP — over the byte domain `gop_video_payload ‖ keyframe_audio
-  ‖ δ₁_audio ‖ … ‖ δₙ_audio` (see [`docs/FORMAT.md`](docs/FORMAT.md)
-  §Parser Safety). A mismatch is a hard read error, never a warning.
+- **Per-GOP CRC-32C** is mandatory (added in O.9, refined in O.9b).
+  It is verified at the GOP boundary over the byte domain
+  `gop_video_payload ‖ gop_audio_payload` — one uniform CRC per GOP
+  (see [`docs/FORMAT.md`](docs/FORMAT.md) §Parser Safety). A mismatch
+  is a hard read error, never a warning.
 - **Whole-stream CRC-32C** is mandatory when the footer is present.
   `SeekableZmbcReader::new` recomputes and rejects on mismatch.
 - **No unbounded decompress.** Per-GOP decompression is bounded by
@@ -362,18 +363,21 @@ definition a bug, not a style issue.
   XOR plus 1× headroom for raw-block fallbacks (see
   [`docs/FORMAT.md`](docs/FORMAT.md) §Parser Safety for the formal
   derivation). Both the legacy `FrameBlock::read` path and the new
-  `GopUnit`-via-`read_gop` path (`zmbv-core/src/gop_frame.rs`)
+  `GopUnit`-via-`read_gop` path (removed in O.9b cleanup — superseded by `GopBlock`)
   reject sizes exceeding remaining file bytes.
 
 ### 7.3 Audio invariants
 
-- **Lockstep by file position.** Every frame carries exactly the audio
-  slice for its time window. There is no separate audio track; A/V sync
-  drift is impossible by construction.
-- **Standalone FLAC slices.** Each audio payload is a complete
-  `fLaC` stream (with `STREAMINFO` metadata block) — not a bare FLAC
-  frame. A seek to frame N can decode the audio without state from
-  frame 0.
+- **Lockstep by deterministic math.** Per-frame audio boundaries are
+  derived from the header's exact rational framerate via
+  `floor((n+1)·R) − floor(n·R)`. The GOP's audio is one continuous FLAC
+  stream in the same GOPBlock. No separate audio track; A/V sync is
+  impossible by construction.
+- **Standalone FLAC stream per GOP.** Each GOPBlock's `gop_audio_payload`
+  is a complete `fLaC` stream (with one `STREAMINFO` metadata block per
+  GOP) spanning the GOP's full audio. A seek to a new GOP decodes its
+  audio in isolation; intra-GOP seek decodes forward from the GOP's
+  audio start.
 
 ### 7.4 Codec-stack invariants
 
