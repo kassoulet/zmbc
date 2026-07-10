@@ -77,8 +77,13 @@ jobs:
           pip install prek==0.4.1
           prek validate-config .pre-commit-config.yaml
 
-      - name: Install Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (pinned to rust-toolchain.toml)
+        # The exact toolchain version is governed by `rust-toolchain.toml`
+        # at the repo root (`channel = "1.97.0"`). Pinning to `@1.97.0`
+        # here mirrors that file — when you bump the toolchain, update
+        # both files in lockstep so local and CI clippy cannot silently
+        # diverge on a new stable release.
+        uses: dtolnay/rust-toolchain@1.97.0
 
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2

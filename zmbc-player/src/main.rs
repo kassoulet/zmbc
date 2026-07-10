@@ -925,7 +925,7 @@ impl PlayerApp {
                                 egui::pos2(rect.left(), target_y),
                                 egui::pos2(rect.right(), target_y),
                             ],
-                            egui::Stroke::new(1.0, Color32::from_rgb(0, 180, 0)),
+                            egui::Stroke::new(1.0_f32, Color32::from_rgb(0, 180, 0)),
                         );
 
                         let mut x = rect.right() - (self.decode_times.len() as f32 * step).min(w);

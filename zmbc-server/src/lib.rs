@@ -208,28 +208,29 @@ impl ZmbzWasmDecoder {
                 out.copy_from(&rgba);
                 return Ok(out);
             }
-            if target == current + 1 && !self.index_entries.is_empty() && self.buffer.is_some() {
+            if target == current + 1 && !self.index_entries.is_empty() {
                 // Sequential step: decode one frame from its byte offset.
-                let buffer = self.buffer.as_ref().unwrap();
-                let byte_offset = self.index_entries[target as usize].offset as usize;
-                let video_cap = self.header.max_video_payload_bytes();
-                let _audio_cap = self.header.max_audio_payload_bytes();
+                if let Some(buffer) = self.buffer.as_ref() {
+                    let byte_offset = self.index_entries[target as usize].offset as usize;
+                    let video_cap = self.header.max_video_payload_bytes();
+                    let _audio_cap = self.header.max_audio_payload_bytes();
 
-                let mut cursor = Cursor::new(&buffer[byte_offset..]);
-                let block = zmbv_core::FrameBlock::read(&mut cursor, target as u64, video_cap)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("unexpected EOF at frame {target}"))?;
+                    let mut cursor = Cursor::new(&buffer[byte_offset..]);
+                    let block = zmbv_core::FrameBlock::read(&mut cursor, target as u64, video_cap)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("unexpected EOF at frame {target}"))?;
 
-                let decoded = self
-                    .decoder
-                    .decode(&block.video_payload, self.header.compression)
-                    .map_err(|e| e.to_string())?;
+                    let decoded = self
+                        .decoder
+                        .decode(&block.video_payload, self.header.compression)
+                        .map_err(|e| e.to_string())?;
 
-                let rgba = decoded.pixels;
-                self.current_frame = Some(target);
-                let out = Uint8Array::new_with_length(rgba.len() as u32);
-                out.copy_from(&rgba);
-                return Ok(out);
+                    let rgba = decoded.pixels;
+                    self.current_frame = Some(target);
+                    let out = Uint8Array::new_with_length(rgba.len() as u32);
+                    out.copy_from(&rgba);
+                    return Ok(out);
+                }
             }
         }
 

@@ -715,7 +715,7 @@ fn warn_if_zoomed(width: u16, height: u16) {
         (640, 480),
     ];
     for (bw, bh) in DOS_RES {
-        if width % bw == 0 && height % bh == 0 && width / bw == height / bh {
+        if width.is_multiple_of(bw) && height.is_multiple_of(bh) && width / bw == height / bh {
             let scale = width / bw;
             if scale == 1 {
                 // Exact match to a known DOS resolution — not zoomed.
@@ -739,7 +739,9 @@ fn warn_if_zoomed(width: u16, height: u16) {
 /// an encoder panic on non-aligned sources.
 fn validate_reencode_target(pf: PixelFormat, width: u16, height: u16) -> Result<(), String> {
     let (bw, bh) = zmbv_core::block_dims_for_bpp(pf.bpp());
-    if width as usize % bw as usize != 0 || height as usize % bh as usize != 0 {
+    if !(width as usize).is_multiple_of(bw as usize)
+        || !(height as usize).is_multiple_of(bh as usize)
+    {
         return Err(format!(
             "dimensions {width}x{height} are not a multiple of the {bw}x{bh} codec block for \
              {pf:?}; non-block-aligned re-encode is not yet supported"
@@ -1289,7 +1291,7 @@ fn split_raw_frames(
              the suffix-dropping slice would underflow"
         ));
     }
-    if data.len() % frame_size != 0 {
+    if !data.len().is_multiple_of(frame_size) {
         return Err(format!(
             "raw video length {} is not a multiple of frame size {frame_size} \
              (ffmpeg emitted padded or truncated frames?)",
@@ -1803,7 +1805,7 @@ fn run_encode_from_flat(
         // decode semantics. The override primarily controls the seek
         // index stored by `FooterIndexTracker`.
         let is_kf = if keyframe_interval > 0 {
-            frame_idx as u64 % keyframe_interval as u64 == 0
+            (frame_idx as u64).is_multiple_of(keyframe_interval as u64)
         } else {
             match zmbv_core::FrameType::peek_frame_type(v, compression) {
                 Ok(zmbv_core::FrameType::Keyframe) => true,
@@ -2012,16 +2014,14 @@ fn write_zmbz_reencode(
     } else {
         "N/A".to_string()
     };
-    let mean_kf = if kf_count == 0 {
-        "N/A".to_string()
-    } else {
-        format!("{} B", kf_total_bytes / kf_count)
-    };
-    let mean_df = if df_count == 0 {
-        "N/A".to_string()
-    } else {
-        format!("{} B", df_total_bytes / df_count)
-    };
+    let mean_kf = kf_total_bytes
+        .checked_div(kf_count)
+        .map(|v| format!("{v} B"))
+        .unwrap_or_else(|| "N/A".to_string());
+    let mean_df = df_total_bytes
+        .checked_div(df_count)
+        .map(|v| format!("{v} B"))
+        .unwrap_or_else(|| "N/A".to_string());
     eprintln!(
         "[zmbc-encoder] encode stats: {:.1}s elapsed, {total_frames} frames ({kf_count} KF, {df_count} DF), \
          raw {raw_size} B → packed {packed_size} B ({ratio}), \
