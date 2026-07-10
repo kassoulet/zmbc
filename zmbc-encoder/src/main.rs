@@ -2134,9 +2134,6 @@ fn write_zmbc_reencode(
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
 
     let interval = interval_frames.max(1);
-    let mut encoder = zmbv_core::ZmbzEncoder::new(width, height, pixel_format, compression);
-
-    encoder.set_zstd_level(zstd_level);
 
     let encode_start = Instant::now();
     let total_frames = raw_frames.len();
@@ -2148,61 +2145,140 @@ fn write_zmbc_reencode(
     // zmbv-core encoder emits a [`GopVideoStream`] (the per-frame chunks
     // chained into one zlib/zstd dictionary per GOP); the CLI does the
     // FLAC decode → PCM splice → re-encode → container-zlib step here.
-    let mut gop_count: usize = 0;
-    let mut gop_total_bytes: usize = 0;
-    for (chunk_idx, chunk_frames) in raw_frames.chunks(interval).enumerate() {
-        // Collect frame refs for the encoder (one Vec<&[u8]>, K entries).
-        let frame_refs: Vec<&[u8]> = chunk_frames.iter().map(|v| v.as_slice()).collect();
-        // Audio chunk for this GOP (K FLAC slices, aligned with frame_refs).
-        let chunk_audio: Vec<Vec<u8>> = (0..chunk_frames.len())
-            .map(|i| {
-                audio_slices
-                    .get(chunk_idx * interval + i)
-                    .cloned()
-                    .unwrap_or_default()
+    // ── Parallel GOP encode (O.9b + threading) ──────────────────────────
+    //
+    // Each GOP is independent (starts with a keyframe resetting prev_frame),
+    // so we spread GOPs across threads via `std::thread::scope`. Each thread
+    // creates a fresh `ZmbvEncoder` and encodes its assigned GOPs, returning
+    // `(gop_idx, GopBlock)` pairs. The main thread sorts by index and writes
+    // sequentially (FooterIndexTracker requires ordered writes for the
+    // stream-CRC accumulation).
+
+    // Pre-compute GOP chunk metadata: each entry is (frame_refs, chunk_audio, frame_count).
+    type GopChunk = (Vec<Vec<u8>>, Vec<Vec<u8>>, usize);
+    let mut abs_frame: usize = 0;
+    let gop_chunks: Vec<GopChunk> = raw_frames
+        .chunks(interval)
+        .map(|chunk_frames| {
+            let frame_count = chunk_frames.len();
+            let frame_refs: Vec<Vec<u8>> = chunk_frames.to_vec();
+            let chunk_audio: Vec<Vec<u8>> = audio_slices
+                .get(abs_frame..abs_frame + frame_count)
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| vec![Vec::new(); frame_count]);
+            let chunk = (frame_refs, chunk_audio, frame_count);
+            abs_frame += frame_count;
+            chunk
+        })
+        .collect();
+
+    let gop_count = gop_chunks.len();
+    eprintln!("[zmbc-encoder] encoding {total_frames} frames across {gop_count} GOPs in parallel");
+
+    let ncpu = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let n_workers = ncpu.min(gop_count.max(1)).max(1);
+
+    // Each worker returns Vec<(gop_idx, GopBlock)> for its assigned GOPs.
+    type GopWorkerResult = Result<Vec<(usize, GopBlock)>, String>;
+    let worker_results: Vec<GopWorkerResult> = std::thread::scope(|scope| {
+        let chunk_size = gop_count.div_ceil(n_workers).max(1);
+        let mut handles: Vec<std::thread::ScopedJoinHandle<'_, GopWorkerResult>> =
+            Vec::with_capacity(n_workers);
+
+        for worker_idx in 0..n_workers {
+            let start = worker_idx * chunk_size;
+            let end = (start + chunk_size).min(gop_count);
+            if start >= end {
+                break;
+            }
+
+            type WorkerChunk = (usize, Vec<Vec<u8>>, Vec<Vec<u8>>, usize);
+            let worker_chunks: Vec<WorkerChunk> = (start..end)
+                .map(|i| {
+                    let (ref r, ref a, fc) = gop_chunks[i];
+                    (i, r.clone(), a.clone(), fc)
+                })
+                .collect();
+
+            let has_audio = audio_codec == AudioCodec::Flac;
+            let palette_copy = palette.copied();
+
+            handles.push(scope.spawn(move || -> GopWorkerResult {
+                let mut enc = zmbv_core::ZmbzEncoder::new(width, height, pixel_format, compression);
+                enc.set_zstd_level(zstd_level);
+
+                let mut blocks = Vec::with_capacity(worker_chunks.len());
+                for (gop_idx, frame_data, audio_data, frame_count) in &worker_chunks {
+                    let frame_refs: Vec<&[u8]> = frame_data.iter().map(|v| v.as_slice()).collect();
+
+                    let video_stream = enc
+                        .encode_gop_atomic_video(&frame_refs, palette_copy.as_ref())
+                        .map_err(|e| format!("GOP {gop_idx}: encode_gop_atomic_video: {e}"))?;
+
+                    let audio_stream = if has_audio {
+                        splice_gop_atomic_audio(
+                            audio_data,
+                            audio_sample_rate,
+                            audio_channels,
+                            AUDIO_BITS_PER_SAMPLE,
+                            compression,
+                            zstd_level,
+                        )
+                        .map_err(|e| format!("GOP {gop_idx}: splice_gop_atomic_audio: {e}"))?
+                    } else {
+                        GopAudioStream::default()
+                    };
+
+                    blocks.push((
+                        *gop_idx,
+                        GopBlock::with_audio(*frame_count as u16, video_stream, audio_stream),
+                    ));
+                }
+                Ok(blocks)
+            }));
+        }
+
+        // Join all handles and collect results.
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("GOP worker thread panicked".to_string()))
             })
-            .collect();
+            .collect()
+    });
 
-        // Video side: GOP-atomic encode (one zlib/zstd dictionary per GOP).
-        let video_stream = encoder
-            .encode_gop_atomic_video(&frame_refs, palette)
-            .map_err(|e| format!("GOP {chunk_idx}: encode_gop_atomic_video: {e}"))?;
-        gop_count += 1;
-        gop_total_bytes += video_stream.gop_video_compressed as usize;
+    // Flatten and sort results by GOP index (they may arrive out of order
+    // when threads finish at different times).
+    let mut gop_blocks: Vec<(usize, GopBlock)> = Vec::with_capacity(gop_count);
+    for result in &worker_results {
+        match result {
+            Ok(blocks) => gop_blocks.extend_from_slice(blocks),
+            Err(e) => return Err(e.clone()),
+        }
+    }
+    gop_blocks.sort_by_key(|(idx, _)| *idx);
 
-        // Audio side: splice per-frame FLAC slices into ONE GOP-locked
-        // FLAC stream, then container-zlib to match video compression.
-        let audio_stream = if audio_codec == AudioCodec::Flac {
-            splice_gop_atomic_audio(
-                &chunk_audio,
-                audio_sample_rate,
-                audio_channels,
-                AUDIO_BITS_PER_SAMPLE,
-                compression,
-                zstd_level,
-            )
-            .map_err(|e| format!("GOP {chunk_idx}: splice_gop_atomic_audio: {e}"))?
-        } else {
-            GopAudioStream::default()
-        };
-
-        // Combine into a GopBlock (its constructor computes the GOP CRC
-        // over `video_payload ++ audio_payload`).
-        let block = GopBlock::with_audio(chunk_frames.len() as u16, video_stream, audio_stream);
+    // ── Sequential write phase ────────────────────────────────────────
+    //
+    // FooterIndexTracker accumulates stream CRC and GOP sizes in file
+    // order. After O.9b, the CRC domain is header + each GopBlock's
+    // serialised bytes. Writing out-of-order would corrupt the index
+    // and the stream CRC, so we collect all blocks first and write
+    // them in index order here.
+    let mut gop_total_bytes: usize = 0;
+    for (chunk_idx, (_, block)) in gop_blocks.iter().enumerate() {
         footer
-            .record_gop_block(&block)
+            .record_gop_block(block)
             .map_err(|e| format!("GOP {chunk_idx}: footer record: {e}"))?;
         block
             .write(&mut writer)
             .map_err(|e| format!("write GOP {chunk_idx}: {e}"))?;
+        gop_total_bytes += block.video.gop_video_compressed as usize;
 
-        // Progress bar: overwrite same stderr line with current fraction.
-        // `frames_done` is the cumulative count of frames written so far;
-        // the previous formula `(chunk_idx + 1) * interval.min(total_frames
-        // - chunk_idx * interval)` over-counted on the last chunk when
-        // `total_frames % interval != 0` and surfaced as ``133%`` in test
-        // output. The new formula clamps to `total_frames` so pct is
-        // always in `[0, 100]`.
+        // Progress bar.
         if total_frames > 1 {
             let frames_done = ((chunk_idx + 1) * interval).min(total_frames);
             let pct = frames_done * 100 / total_frames;
