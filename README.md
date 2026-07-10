@@ -258,6 +258,11 @@ reflects the **actual** state of the tree.
 
 ### Recently landed
 
+- `fde2ad7` — **O.9b GOP-block consolidation**: wire format collapses to
+  one `GopBlock` per GOP (27-byte lead-in), audio consolidated into one
+  continuous FLAC stream per GOP, `DeltaFrameBlock` removed. Encoder/writer
+  side complete; reader migrated to `read_container_block` dispatch.
+  Clippy-clean, all 218 tests passing.
 - `6935de3` — `zmbc-inspect` resurrected as a multiformat binary
   (`.zmbc` + ZMBV-in-AVI + `compare` subcommand); recovered the AVI/ZMBV
   decoders that had been deleted in the `zmbv-* → zmbc-*` rename.
@@ -273,11 +278,7 @@ reflects the **actual** state of the tree.
   [`TASKS.md`](./TASKS.md) as the #1 priority. The CLI dump (intermediate
   video frame buffer + audio dump) is also held in memory; both should
   become streaming / temp-file-backed.
-- **`docs/FORMAT.md` sync conflict** (`TASKS.md O.8`) — the tracked
-  `docs/FORMAT.md` is the stale pre-rename version; the in-progress
-  §-numbered rewrite exists only as an untracked conflict file in
-  `docs/`. Reconcile before landing the O.2 / O.7 follow-ups that depend
-  on a single source of truth for the format.
+
 - **[Critical — affects `seek_to_frame` correctness]** **`peek_frame_type` misclassification** (`O.1`) — a delta
   frame inflating past a hard-coded 64 KiB cap returns `Err`; the
   encoder falls through to "keyframe", stamping every frame as a

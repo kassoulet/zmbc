@@ -433,14 +433,13 @@ applied, an in-the-loop reader has to track which prefix means what on
 each line. See the audit (40+ findings) for the canonical mapping
 suggestion and the per-class action list.
 
-### 8.5 FORMAT.md sync (`TASKS.md` O.8)
+### 8.5 FORMAT.md sync (`TASKS.md` O.8) — RESOLVED
 
-`docs/FORMAT.md` is the stale pre-rename "ZMBZ" version; the in-progress
-§-numbered rewrite exists only as the untracked
-`docs/FORMAT_gautier-…-Conflict.md`. The rewrite cites identifiers
-(`ZmbcHeader`, `MAX_AUDIO_SECONDS_PER_FRAME`, claimed "§7.5
-resolved") that don't match the shipped code. Reconcile against the
-tree before merging into the tracked `docs/FORMAT.md`.
+The untracked conflict file was dropped per O.8 (the rewrite was
+factually mixed — fabricated identifiers, wrong §7.5 claim, stale
+naming). The tracked `docs/FORMAT.md` is now the single source of
+truth, synced with the O.9b GopBlock layout, per-GOP footer index,
+and Pixel Sample Layout (O.2a) + Spec Notes E2–E5 (O.7a).
 
 ### 8.6 Cloudflare deployment (Phase 3.3)
 
