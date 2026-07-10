@@ -2,10 +2,12 @@
 name = "zmbc-inspect"
 version = "0.1.0"
 edition = "2021"
-description = "Inspects .zmbc container files and emits an HTML analysis report (frame-size stats, snapshots, format details)"
+description = "Multiformat inspection tool — ZMBC, legacy ZMBV-in-AVI, and side-by-side compare across formats. Emits HTML reports with frame-size stats, decoded snapshots, and motion-block overlays."
 
 [dependencies]
 zmbv-core = { path = "../zmbv-core" }
 clap = { version = "4", features = ["derive"] }
 png = "0.17"
 base64 = "0.22"
+flate2 = "1"
+byteorder = "1.5"

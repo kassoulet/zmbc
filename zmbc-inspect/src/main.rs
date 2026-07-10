@@ -1,39 +1,77 @@
+mod avi;
 mod render;
 mod report;
 mod stats;
+mod zmbv;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
-use clap::Parser;
-use zmbv_core::*;
+use clap::{Parser, Subcommand};
 
-use report::Snapshot;
-use stats::{evenly_spaced_frames, largest_delta_frames, summarize, FrameRecord};
+use avi::AviReader;
+use report::{
+    render_compare_html, render_html, ComparisonSide, FormatKind, OwnedFormatKind, Snapshot,
+};
+use stats::{summarize, FrameRecord, MotionStats};
+use zmbv::Decoder;
+use zmbv_core::{ZmbcReader, ZmbzDecoder};
 
 const SNAPSHOT_SCALE: u32 = 4;
 
 #[derive(Parser)]
 #[command(
     name = "zmbc-inspect",
-    about = "Inspect a .zmbc container file and emit an HTML analysis report"
+    version,
+    about = "Multiformat inspection tool — ZMBC containers, legacy ZMBV-in-AVI captures, and side-by-side compare across formats. Emits HTML reports with frame-size stats, decoded snapshots, and motion-block overlays."
 )]
 struct Cli {
-    /// Input .zmbc file.
-    input: String,
+    #[command(subcommand)]
+    command: Commands,
+}
 
-    /// Output HTML report path. Defaults to `<input-stem>.report.html`.
-    #[arg(short, long)]
-    output: Option<String>,
-
-    /// Number of snapshots to render.
-    #[arg(short = 'n', long, default_value_t = 5)]
-    frames: usize,
-
-    /// Frame selection mode: "largest" (by compressed size) or "spaced" (evenly spaced).
-    #[arg(long, default_value = "largest")]
-    select: String,
+#[derive(Subcommand)]
+enum Commands {
+    /// Inspect a .zmbc container file (modern ZMBC dialect).
+    Zmbc {
+        /// Input .zmbc file.
+        input: String,
+        /// Output HTML report path. Defaults to `<input-stem>.report.html`.
+        #[arg(short, long)]
+        output: Option<String>,
+        /// Number of snapshots to render.
+        #[arg(short = 'n', long, default_value_t = 5)]
+        frames: usize,
+        /// Frame selection mode: "largest" (by compressed size) or "spaced" (evenly).
+        #[arg(long, default_value = "largest")]
+        select: String,
+    },
+    /// Inspect a ZMBV-encoded AVI capture (legacy DOSBox/FFmpeg dialect).
+    Avi {
+        /// Input .avi file with a ZMBV video stream.
+        input: String,
+        /// Output HTML report path. Defaults to `<input-stem>.report.html`.
+        #[arg(short, long)]
+        output: Option<String>,
+        /// Number of snapshots to render.
+        #[arg(short = 'n', long, default_value_t = 5)]
+        frames: usize,
+        /// Frame selection mode: "largest" (by compressed size) or "spaced" (evenly).
+        #[arg(long, default_value = "largest")]
+        select: String,
+    },
+    /// Side-by-side compare of a .zmbc container against a ZMBV-in-AVI capture.
+    Compare {
+        /// Modern .zmbc input.
+        modern: String,
+        /// Legacy .avi (ZMBV encoded) input.
+        legacy: String,
+        /// Output HTML report path. Defaults to `<modern-stem>-<legacy-stem>.compare.html`.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
 }
 
 fn main() {
@@ -45,13 +83,171 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> Result<(), String> {
-    let output = cli
-        .output
-        .clone()
-        .unwrap_or_else(|| default_output_path(&cli.input));
+    match &cli.command {
+        Commands::Zmbc {
+            input,
+            output,
+            frames,
+            select,
+        } => inspect_zmbc(input, output.as_deref(), *frames, select),
+        Commands::Avi {
+            input,
+            output,
+            frames,
+            select,
+        } => inspect_avi(input, output.as_deref(), *frames, select),
+        Commands::Compare {
+            modern,
+            legacy,
+            output,
+        } => inspect_compare(modern, legacy, output.as_deref()),
+    }
+}
 
-    // Pass 1: cheap scan — read header and collect frame sizes/keyframe flags.
-    let file = File::open(&cli.input).map_err(|e| format!("open {}: {e}", cli.input))?;
+// ── subcommand: zmbc ───────────────────────────────────────────────────────
+
+fn inspect_zmbc(
+    input: &str,
+    output: Option<&str>,
+    frames_n: usize,
+    select: &str,
+) -> Result<(), String> {
+    let output_path = output
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_output_path(input));
+
+    let data = scan_zmbc(input, frames_n, select)?;
+    let html = render_html(
+        input,
+        data.fmt(),
+        &data.summary,
+        &data.records,
+        &data.snapshots,
+    );
+    std::fs::write(&output_path, html).map_err(|e| format!("write {output_path}: {e}"))?;
+    eprintln!(
+        "Wrote {output_path} (ZMBC, {} frames, {}x{} @ {}bpp, {:.2} fps, {} snapshot(s))",
+        data.records.len(),
+        data.summary.width,
+        data.summary.height,
+        data.summary.bpp,
+        data.summary.fps,
+        data.snapshots.len(),
+    );
+    Ok(())
+}
+
+// ── subcommand: avi ────────────────────────────────────────────────────────
+
+fn inspect_avi(
+    input: &str,
+    output: Option<&str>,
+    frames_n: usize,
+    select: &str,
+) -> Result<(), String> {
+    let output_path = output
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_output_path(input));
+
+    let data = scan_avi(input, frames_n, select)?;
+    let html = render_html(
+        input,
+        data.fmt(),
+        &data.summary,
+        &data.records,
+        &data.snapshots,
+    );
+    std::fs::write(&output_path, html).map_err(|e| format!("write {output_path}: {e}"))?;
+    eprintln!(
+        "Wrote {output_path} (ZMBV-in-AVI, {} frames, {}x{} @ {}bpp, {:.2} fps, {} snapshot(s))",
+        data.records.len(),
+        data.summary.width,
+        data.summary.height,
+        data.summary.bpp,
+        data.summary.fps,
+        data.snapshots.len(),
+    );
+    Ok(())
+}
+
+// ── subcommand: compare ─────────────────────────────────────────────────────
+
+fn inspect_compare(
+    modern_path: &str,
+    legacy_path: &str,
+    output: Option<&str>,
+) -> Result<(), String> {
+    let output_path = output.map(str::to_owned).unwrap_or_else(|| {
+        let modern_stem = Path::new(modern_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("modern");
+        let legacy_stem = Path::new(legacy_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("legacy");
+        format!("{modern_stem}-{legacy_stem}.compare.html")
+    });
+
+    // Scan both files end-to-end (no skipping — the zmbv decoder needs every
+    // frame in order to keep its inflate + motion-reference state correct).
+    let left = scan_zmbc(modern_path, 5, "largest")?;
+    let right = scan_avi(legacy_path, 5, "largest")?;
+    let title = format!("Compare: {modern_path} (ZMBC) vs {legacy_path} (ZMBV-in-AVI)");
+
+    let left_input = format!("Modern ZMBC: {modern_path}");
+    let right_input = format!("Legacy ZMBV-in-AVI: {legacy_path}");
+
+    let left_side = ComparisonSide {
+        label: "Modern (.zmbc)",
+        input: &left_input,
+        fmt: left.fmt(),
+        summary: &left.summary,
+        records: &left.records,
+        snapshots: &left.snapshots,
+    };
+    let right_side = ComparisonSide {
+        label: "Legacy (ZMBV-in-AVI)",
+        input: &right_input,
+        fmt: right.fmt(),
+        summary: &right.summary,
+        records: &right.records,
+        snapshots: &right.snapshots,
+    };
+
+    let html = render_compare_html(&title, &left_side, &right_side);
+    std::fs::write(&output_path, html).map_err(|e| format!("write {output_path}: {e}"))?;
+    eprintln!(
+        "Wrote {output_path} (compare: {} vs {}, {} + {} snapshots)",
+        modern_path,
+        legacy_path,
+        left.snapshots.len(),
+        right.snapshots.len(),
+    );
+    Ok(())
+}
+
+// ── scan helpers (shared by zmbc / compare) ─────────────────────────────────
+
+/// Self-contained scan result for a single input file. Owns the header /
+/// info (so it can outlive the reader) and pre-computes the pre-rendered
+/// snapshots so a second consumer (compare / write-to-disk) doesn't need
+/// to re-decode.
+struct OwnedSide {
+    fmt: OwnedFormatKind,
+    summary: stats::Summary,
+    records: Vec<FrameRecord>,
+    snapshots: Vec<Snapshot>,
+}
+
+impl OwnedSide {
+    fn fmt(&self) -> FormatKind<'_> {
+        self.fmt.as_borrow()
+    }
+}
+
+fn scan_zmbc(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, String> {
+    let file = File::open(input).map_err(|e| format!("open {input}: {e}"))?;
     let mut reader = ZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
     let header = reader.header().clone();
 
@@ -73,13 +269,11 @@ fn run(cli: &Cli) -> Result<(), String> {
         return Err("no video frames found".to_string());
     }
 
-    let snapshot_indices = match cli.select.as_str() {
-        "spaced" => evenly_spaced_frames(&records, cli.frames),
-        _ => largest_delta_frames(&records, cli.frames),
-    };
+    let snapshot_indices = pick_snapshots(&records, frames_n, select);
     let snapshot_set: HashSet<usize> = snapshot_indices.iter().copied().collect();
 
-    // Pass 2: decode stored chunks for snapshots.
+    let bpp = header.pixel_format.bpp();
+
     let mut decoder =
         ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
     let mut snapshots_by_index: HashMap<usize, Snapshot> = HashMap::new();
@@ -94,6 +288,7 @@ fn run(cli: &Cli) -> Result<(), String> {
                 &decoded.pixels,
                 header.width,
                 header.height,
+                None,
                 SNAPSHOT_SCALE,
             )
             .map_err(|e| format!("render snapshot {i}: {e}"))?;
@@ -104,6 +299,10 @@ fn run(cli: &Cli) -> Result<(), String> {
                     index: i,
                     compressed_size: records[i].compressed_size,
                     png_base64: png,
+                    // ZMBC doesn't carry per-block motion metadata.
+                    static_blocks: 0,
+                    moved_blocks: 0,
+                    diff_blocks: 0,
                 },
             );
         }
@@ -119,24 +318,140 @@ fn run(cli: &Cli) -> Result<(), String> {
         &records,
         header.width,
         header.height,
-        header.pixel_format.bpp(),
-        block_dims_for_bpp(header.pixel_format.bpp()),
+        bpp,
+        BLOCK_DIMS_ZMBC,
         header.framerate.hz(),
+        MotionStats::default(),
     );
-    let html = report::render_html(&cli.input, &summary, &records, &snapshots, &header);
 
-    std::fs::write(&output, html).map_err(|e| format!("write {output}: {e}"))?;
-    eprintln!(
-        "Wrote {output} ({} frames, {}x{} @ {}bpp, {:.2} fps, {} snapshot(s))",
-        records.len(),
-        header.width,
-        header.height,
-        header.pixel_format.bpp(),
-        header.framerate.hz(),
-        snapshots.len()
-    );
-    Ok(())
+    Ok(OwnedSide {
+        fmt: OwnedFormatKind::Zmbc { header },
+        summary,
+        records,
+        snapshots,
+    })
 }
+
+fn scan_avi(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, String> {
+    let file = File::open(input).map_err(|e| format!("open {input}: {e}"))?;
+    let (mut reader, info) = AviReader::open(BufReader::new(file))?;
+
+    if !avi::is_zmbv_fourcc(&info.codec_fourcc) {
+        return Err(format!(
+            "not a ZMBV stream: video codec fourcc is {:?}",
+            String::from_utf8_lossy(&info.codec_fourcc)
+        ));
+    }
+
+    // Pass 1: scan chunks + peek keyframe flag without touching inflate state.
+    let mut records: Vec<FrameRecord> = Vec::new();
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(chunk) = reader.next_video_chunk()? {
+        let is_keyframe = Decoder::peek_is_keyframe(&chunk).map_err(|e| e.to_string())?;
+        records.push(FrameRecord {
+            index: idx,
+            compressed_size: chunk.len() as u32,
+            is_keyframe,
+        });
+        chunks.push(chunk);
+        idx += 1;
+    }
+
+    if records.is_empty() {
+        return Err("no video frames found in AVI".to_string());
+    }
+
+    let snapshot_indices = pick_snapshots(&records, frames_n, select);
+    let snapshot_set: HashSet<usize> = snapshot_indices.iter().copied().collect();
+
+    // Pass 2: decode in order — required, even for non-snapshot frames, so
+    // the zlib inflate window + motion-reference state stays consistent.
+    let mut decoder = Decoder::new(info.width, info.height);
+    let mut motion = MotionStats::default();
+    let mut snapshots_by_index: HashMap<usize, Snapshot> = HashMap::new();
+
+    for (i, chunk) in chunks.iter().enumerate() {
+        let frame = decoder
+            .decode(chunk)
+            .map_err(|e| format!("decode frame {i}: {e}"))?;
+
+        if !frame.is_keyframe {
+            motion.accumulate(&frame.blocks);
+        }
+        if snapshot_set.contains(&i) {
+            let png = render::render_snapshot(
+                &frame.rgba,
+                info.width,
+                info.height,
+                Some(&frame.blocks),
+                SNAPSHOT_SCALE,
+            )
+            .map_err(|e| format!("render snapshot {i}: {e}"))?;
+
+            let (mut static_blocks, mut moved_blocks, mut diff_blocks) = (0u64, 0u64, 0u64);
+            for b in &frame.blocks {
+                if b.has_diff {
+                    diff_blocks += 1;
+                } else if b.dx != 0 || b.dy != 0 {
+                    moved_blocks += 1;
+                } else {
+                    static_blocks += 1;
+                }
+            }
+
+            snapshots_by_index.insert(
+                i,
+                Snapshot {
+                    index: i,
+                    compressed_size: records[i].compressed_size,
+                    png_base64: png,
+                    static_blocks,
+                    moved_blocks,
+                    diff_blocks,
+                },
+            );
+        }
+    }
+
+    let mut snapshots: Vec<Snapshot> = snapshot_indices
+        .iter()
+        .filter_map(|i| snapshots_by_index.remove(i))
+        .collect();
+    snapshots.sort_by_key(|s| s.index);
+
+    let bpp = decoder.bpp();
+    let block_size = decoder.block_size();
+    let summary = summarize(
+        &records,
+        info.width,
+        info.height,
+        bpp,
+        block_size,
+        info.fps,
+        motion,
+    );
+
+    Ok(OwnedSide {
+        fmt: OwnedFormatKind::Avi { info },
+        summary,
+        records,
+        snapshots,
+    })
+}
+
+// ── misc helpers ────────────────────────────────────────────────────────────
+
+fn pick_snapshots(records: &[FrameRecord], n: usize, select: &str) -> Vec<usize> {
+    match select {
+        "spaced" => stats::evenly_spaced_frames(records, n),
+        _ => stats::largest_delta_frames(records, n),
+    }
+}
+
+/// ZMBC uses a fixed 16x16 block grid regardless of bit depth — the codec
+/// pads raw pixels to multiples of these dims before deltacompressing.
+const BLOCK_DIMS_ZMBC: (u16, u16) = (16, 16);
 
 fn default_output_path(input: &str) -> String {
     let stem = Path::new(input)

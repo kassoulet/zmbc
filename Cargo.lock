@@ -4679,7 +4679,9 @@ name = "zmbc-inspect"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "byteorder",
  "clap",
+ "flate2",
  "png 0.17.16",
  "zmbv-core",
 ]
@@ -4691,6 +4693,7 @@ dependencies = [
  "claxon",
  "cpal",
  "eframe",
+ "png 0.17.16",
  "zmbv-core",
 ]
 
