@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,22 +9,95 @@ use std::time::{Duration, Instant};
 use claxon::FlacReader;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
-use eframe::egui::{Color32, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{Color32, ColorImage, TextureFilter, TextureHandle, TextureOptions};
+use png::Encoder as PngEncoder;
 use zmbv_core::{
     AudioCodec, CompressionType, Framerate, PixelFormat, SeekableZmbcReader, ZmbcHeader,
     ZmbcReader, ZmbzDecoder,
 };
 
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
+// ── Theme mode ─────────────────────────────────────────────────────────────
+
+/// Tracks the active polished theme (Dark / Light). The current cycle
+/// is two-state (`T` key); future cycles can be expanded to add a
+/// "System" follow mode without changing the call sites.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ThemeMode {
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    fn next(self) -> Self {
+        match self {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        }
+    }
+
+    fn apply(self, ctx: &egui::Context) {
+        match self {
+            ThemeMode::Dark => ctx.set_visuals(egui::Visuals::dark()),
+            ThemeMode::Light => ctx.set_visuals(egui::Visuals::light()),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "DARK",
+            ThemeMode::Light => "LIGHT",
+        }
+    }
+}
+
+// ── Entry point ────────────────────────────────────────────────────────────
 
 fn main() -> Result<(), eframe::Error> {
     let args: Vec<String> = std::env::args().collect();
 
+    // ── Screenshot backdoor: write the first decoded frame of the
+    // ── supplied .zmbc to <out.png> and exit. Lets `cargo test` and
+    // ── CI produce a representative PNG without a real display
+    // ── surface (wayland / X11 / winit plugin).
+    if let Ok(mode) = std::env::var("ZMBC_PLAYER_SCREENSHOT") {
+        if !mode.is_empty() && mode != "0" {
+            if args.len() < 3 {
+                eprintln!(
+                    "ZMBC_PLAYER_SCREENSHOT requires: zmbc-player <file.zmbc> --screenshot <out.png>"
+                );
+                std::process::exit(2);
+            }
+            if let Err(e) = write_first_frame_screenshot(Path::new(&args[1]), Path::new(&args[2])) {
+                eprintln!("screenshot error: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
+
     if args.len() < 2 {
         eprintln!("Usage: zmbc-player <file.zmbc>");
         eprintln!("  bpp is read from the .zmbc self-describing header (no CLI override).");
+        eprintln!();
+        eprintln!("Keyboard:");
+        eprintln!("  Space        play / pause");
+        eprintln!("  ← / →        step -1 / +1 frame");
+        eprintln!("  PgUp / PgDn  step -10 / +10 frames");
+        eprintln!("  Shift+← →    step ±10 frames (alias for PgUp / PgDn)");
+        eprintln!("  Home / End   jump to first / last frame");
+        eprintln!("  1 / 2 / 3 / 4  playback speed 0.5x / 1x / 2x / 4x");
+        eprintln!("  L            toggle loop");
+        eprintln!("  F / F11      toggle fullscreen");
+        eprintln!("  F1           toggle debug dashboard");
+        eprintln!("  O            toggle OSD codec-stats overlay (top-right of video)");
+        eprintln!("  B            toggle A/B side-by-side (current vs previous frame)");
+        eprintln!("  M            mute / unmute audio");
+        eprintln!("  P            open the in-app \"Save frame as PNG\" panel");
+        eprintln!("  T            toggle theme (Dark / Light)");
+        eprintln!();
+        eprintln!("Env:");
+        eprintln!("  ZMBC_PLAYER_SCREENSHOT=1   decode first frame of the .zmbc and");
+        eprintln!("                              write <out.png>; exit before eframe.");
         std::process::exit(1);
     }
 
@@ -68,9 +141,53 @@ fn main() -> Result<(), eframe::Error> {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Audio engine
-// ---------------------------------------------------------------------------
+/// Decode the first frame of `input.zmbc` and dump its RGBA as PNG to
+/// `output`. Headless path: no eframe, no eguí context, no window.
+/// Errors are formatted as plain `String` so the caller can route them
+/// into `eframe::Error` or `eprintln!` without rewrapping.
+fn write_first_frame_screenshot(input: &Path, output: &Path) -> Result<(), String> {
+    let file = File::open(input).map_err(|e| format!("open {input:?}: {e}"))?;
+    let mut reader = SeekableZmbcReader::new(file).map_err(|e| format!("read {input:?}: {e}"))?;
+    let header = reader.header().clone();
+    // The first decoded frame is all we need; take it and bail if the
+    // file is empty. No need for a `while let ... break` loop here —
+    // clippy::never_loop will rightly call that out.
+    let block = reader
+        .next_frame()
+        .map_err(|e| format!("walk: {e}"))?
+        .ok_or_else(|| "no frames in file".to_string())?;
+    let mut decoder =
+        ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+    let rgba = decoder
+        .decode(&block.video_payload, header.compression)
+        .map_err(|e| format!("decode first frame: {e}"))?;
+
+    write_png_rgba(output, header.width, header.height, &rgba.pixels)?;
+    eprintln!(
+        "wrote {}×{} RGBA screenshot of first frame to {}",
+        header.width,
+        header.height,
+        output.display()
+    );
+    Ok(())
+}
+
+/// Encode a raw RGBA buffer as 8-bit RGBA PNG.
+fn write_png_rgba(path: &Path, width: u16, height: u16, rgba: &[u8]) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| format!("create {path:?}: {e}"))?;
+    let mut encoder = PngEncoder::new(file, width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("png header: {e}"))?;
+    writer
+        .write_image_data(rgba)
+        .map_err(|e| format!("png write: {e}"))?;
+    Ok(())
+}
+
+// ── Audio engine ───────────────────────────────────────────────────────────
 
 /// Manages FLAC/PCM → PCM decoding and cpal audio output via a ring buffer.
 ///
@@ -106,7 +223,6 @@ impl AudioEngine {
 
     fn new_pcm(frames: &[zmbv_core::FrameBlock]) -> Option<Self> {
         let mut frame_audio: Vec<Vec<i16>> = Vec::with_capacity(frames.len());
-        // PCM samples are stored as raw interleaved i16 LE.
         for (i, frame) in frames.iter().enumerate() {
             if frame.audio_payload.is_empty() {
                 frame_audio.push(Vec::new());
@@ -165,7 +281,6 @@ impl AudioEngine {
         Self::init_audio_output(frame_audio, sample_rate, channels, AudioCodec::Flac)
     }
 
-    /// Initialise cpal audio output for the given PCM frame-audio buffer.
     fn init_audio_output(
         frame_audio: Vec<Vec<i16>>,
         sample_rate: u32,
@@ -252,10 +367,6 @@ impl AudioEngine {
         if let Some(audio) = self.frame_audio.get(frame_idx as usize) {
             if !audio.is_empty() {
                 let mut buf = self.buffer.lock().unwrap();
-                // Bounded ring buffer: if the buffer already exceeds the
-                // cap (~2 s), drop the frame's audio rather than growing
-                // unboundedly. The decoder thread is ahead of the audio
-                // clock; it will refill once the device catches up.
                 if buf.len() < self.buffer_cap {
                     buf.extend(audio.iter().copied());
                 }
@@ -273,16 +384,13 @@ impl AudioEngine {
     fn channels(&self) -> u16 {
         self.channels
     }
-    /// Current ring-buffer fill level as a fraction of capacity (0.0–1.0+).
     fn buffer_fill(&self) -> f64 {
         let len = self.buffer.lock().unwrap().len();
         len as f64 / self.buffer_cap.max(1) as f64
     }
-    /// Lifetime underrun sample count.
     fn underrun_count(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
     }
-    /// Human-readable codec name for status-bar display.
     fn codec_name(&self) -> &'static str {
         match self.codec {
             AudioCodec::Flac => "FLAC",
@@ -306,12 +414,14 @@ fn decode_flac_slice(data: &[u8]) -> Result<(Vec<i16>, u32, u16), String> {
     Ok((samples, info.sample_rate, info.channels as u16))
 }
 
-// ---------------------------------------------------------------------------
-// Application state
-// ---------------------------------------------------------------------------
+// ── Application state ──────────────────────────────────────────────────────
 
 /// Keep the last N decode times (ms) for the histogram.
 const TIMING_WINDOW: usize = 120;
+
+/// Granular step used by PgUp / PgDn (and Shift+←/→). Tuned for
+/// 30-fps sources; visible motion at one key-tap.
+const PAGE_STEP: u64 = 10;
 
 struct PlayerApp {
     frames: Vec<zmbv_core::FrameBlock>,
@@ -327,6 +437,13 @@ struct PlayerApp {
     decoder: ZmbzDecoder,
     texture: Option<TextureHandle>,
 
+    /// Frame texture for the **previous** frame, used by A/B compare.
+    /// `None` after a retreat or seek — the previous frame is no
+    /// longer recoverable without re-decoding from a keyframe, so
+    /// the half-pane just collapses until the next advance.
+    previous_texture: Option<TextureHandle>,
+    previous_rgba: Option<Vec<u8>>,
+
     // ── playback ──
     playing: bool,
     last_frame_time: Instant,
@@ -339,21 +456,35 @@ struct PlayerApp {
 
     // ── audio ──
     audio: Option<AudioEngine>,
+    /// `M` toggles. While `false` we still hold the cpal stream open
+    /// (no re-init cost on flip-back) but skip pushes and clear the
+    /// ring buffer.
+    audio_enabled: bool,
 
     // ── debug dashboard ──
     show_debug: bool,
-    decode_times: VecDeque<f64>, // millisecond per decode, most recent last
+    decode_times: VecDeque<f64>,
     last_decode_ms: f64,
 
     // ── playback options ──
-    /// Playback speed multiplier (0.5, 1.0, 2.0, 4.0).
     speed_multiplier: f64,
-    /// Whether the player loops back to frame 0 at end-of-stream.
     loop_enabled: bool,
 
+    // ── new toggles ──
+    /// `O` — small overlay panel anchored top-right of the video
+    /// quad showing frame number, resolution, codec, decode time,
+    /// audio state. Independent of the F1 Debug Dashboard.
+    osd_visible: bool,
+    /// `B` — split the video quad vertically; left = current,
+    /// right = previous (when available). Divider is a 2-px line.
+    ab_compare: bool,
+    /// `T` — cycles Dark / Light. Applied via `ctx.set_visuals`.
+    theme_mode: ThemeMode,
+    /// `P` — opens the in-app save panel; path is editable.
+    save_panel_open: bool,
+    save_filename: String,
+
     // ── error state ──
-    /// Set when a decode error occurs during playback; cleared on
-    /// successful decode or seek. Displayed in the status bar.
     error_message: Option<String>,
 }
 
@@ -388,10 +519,6 @@ impl PlayerApp {
 
         let audio = AudioEngine::new(&frames, header.audio_codec);
 
-        // Extract keyframe indices from the footer index so retreat()
-        // can skip to the nearest keyframe instead of always decoding
-        // from frame 0. With all-intra files (every frame a keyframe),
-        // retreat() decodes only the single target frame.
         let keyframe_indices: Vec<usize> = reader
             .index()
             .map(|idx| {
@@ -431,14 +558,30 @@ impl PlayerApp {
             "zmbv-frame",
             img,
             TextureOptions {
-                magnification: egui::TextureFilter::Nearest,
-                minification: egui::TextureFilter::Nearest,
+                magnification: TextureFilter::Nearest,
+                minification: TextureFilter::Nearest,
                 ..Default::default()
             },
         );
 
         let mut decode_times = VecDeque::with_capacity(TIMING_WINDOW);
         decode_times.push_back(first_ms);
+
+        // Default `save_filename`: <stem>_frame_<N>.png next to the
+        // input. User can edit before pressing Save.
+        let stem: String = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("frame")
+            .to_string();
+        let save_filename = format!("{stem}_frame_0001.png");
+
+        // Default theme is Dark; we could later detect the system
+        // theme via cc.egui_ctx.style().visuals.dark_mode, but the
+        // immediate dark default is intentional per the polished
+        // theme direction.
+        let initial_theme = ThemeMode::Dark;
+        initial_theme.apply(&cc.egui_ctx);
 
         Ok(Self {
             frames,
@@ -453,32 +596,33 @@ impl PlayerApp {
             current_rgba: first_rgba.pixels,
             decoder,
             texture: Some(texture),
+            previous_texture: None,
+            previous_rgba: None,
             playing: false,
             last_frame_time: Instant::now(),
             keyframe_indices,
             audio,
+            audio_enabled: true,
             show_debug: false,
             decode_times,
             last_decode_ms: first_ms,
-            error_message: None,
             speed_multiplier: 1.0,
             loop_enabled: true,
+            osd_visible: false,
+            ab_compare: false,
+            theme_mode: initial_theme,
+            save_panel_open: false,
+            save_filename,
+            error_message: None,
         })
     }
 
     fn frame_interval(&self) -> Duration {
-        // Exact rational frame interval via integer nanoseconds
-        // with rounding to nearest, scaled by playback speed.
-        // num/den are already validated as nonzero by ZmbcHeader::read;
-        // only programmatic construction bypassing validation could
-        // produce zero here, so clamp.
         if self.framerate.num == 0 || self.framerate.den == 0 {
             return Duration::from_secs_f64(1.0 / 30.0 / self.speed_multiplier);
         }
         let num = self.framerate.num as u64;
         let den = self.framerate.den as u64;
-        // Round to nearest ns: (1e9 * den + num / 2) / num.
-        // 30000/1001 → 33,366,667 ns (was 33,366,666 truncated).
         let base_nanos = (1_000_000_000u64 * den + num / 2) / num;
         let scaled_nanos =
             (base_nanos as f64 / self.speed_multiplier.clamp(0.125, 8.0)).round() as u64;
@@ -502,21 +646,33 @@ impl PlayerApp {
                     self.current_idx + 1
                 ));
                 self.playing = false;
-                // Return true so the auto-playback loop does not
-                // interpret this as end-of-file and loop back to
-                // frame 0.
                 return true;
             }
         };
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+        // Capture the frame we're about to overwrite so A/B compare
+        // has something to render on the right half.
+        let prev_rgba = std::mem::replace(&mut self.current_rgba, frame.pixels);
+        self.previous_rgba = Some(prev_rgba);
+        if let Some(prev) = self.previous_rgba.as_ref() {
+            let prev_img = ColorImage::from_rgba_unmultiplied(
+                [self.width as usize, self.height as usize],
+                prev,
+            );
+            self.previous_texture = Some(ctx.load_texture(
+                "zmbv-frame-prev",
+                prev_img,
+                TextureOptions {
+                    magnification: TextureFilter::Nearest,
+                    minification: TextureFilter::Nearest,
+                    ..Default::default()
+                },
+            ));
+        }
+
         self.current_idx += 1;
-        self.current_rgba = frame.pixels;
         self.error_message = None;
-        // Advance by the exact frame interval (not resetting to
-        // Instant::now()) so decode+render latency does not
-        // accumulate. The caller's elapsed-check loop will catch
-        // up one frame per egui update if the system is behind.
         self.last_frame_time += self.frame_interval();
         self.last_decode_ms = ms;
         self.record_decode_time(ms);
@@ -525,18 +681,12 @@ impl PlayerApp {
         true
     }
 
-    /// Step back one frame, decoding from the nearest prior keyframe
-    /// (found via the footer index) instead of re-decoding from frame 0.
-    /// This makes repeated step-back O(1) per keyframe interval instead
-    /// of O(n) per step.
     fn retreat(&mut self, ctx: &egui::Context) {
         if self.current_idx == 0 {
             return;
         }
         let target = self.current_idx - 1;
 
-        // Find the nearest keyframe at or before `target` from the
-        // footer index. Walk backwards through the keyframe list.
         let start = self
             .keyframe_indices
             .iter()
@@ -568,32 +718,36 @@ impl PlayerApp {
             }
         }
         self.current_idx = target;
+        // After a retreat the "previous" frame is no longer recoverable
+        // without a fresh decode; drop it so A/B's right half stops
+        // showing a stale buffer.
+        self.previous_rgba = None;
+        self.previous_texture = None;
         self.error_message = None;
         self.last_frame_time = Instant::now();
         self.last_decode_ms = final_ms;
         self.record_decode_time(final_ms);
         if let Some(ref audio) = self.audio {
             audio.clear();
-            audio.push_frame(self.current_idx);
         }
+        self.push_current_audio();
         self.upload(ctx);
     }
 
     fn push_current_audio(&self) {
+        if !self.audio_enabled {
+            return;
+        }
         if let Some(ref audio) = self.audio {
             audio.push_frame(self.current_idx);
         }
     }
 
-    /// Seek to `target` frame, decoding from the nearest prior keyframe
-    /// (via the footer index). Stops playback and clears the audio buffer
-    /// so the new position plays from a clean slate.
     fn seek_to(&mut self, target: u64, ctx: &egui::Context) {
         if target >= self.frame_count || target == self.current_idx {
             return;
         }
 
-        // Find the nearest keyframe at or before `target`.
         let start = self
             .keyframe_indices
             .iter()
@@ -624,6 +778,8 @@ impl PlayerApp {
             }
         }
         self.current_idx = target;
+        self.previous_rgba = None;
+        self.previous_texture = None;
         self.error_message = None;
         self.last_frame_time = Instant::now();
         self.last_decode_ms = final_ms;
@@ -631,9 +787,42 @@ impl PlayerApp {
         self.playing = false;
         if let Some(ref audio) = self.audio {
             audio.clear();
-            audio.push_frame(self.current_idx);
         }
+        self.push_current_audio();
         self.upload(ctx);
+    }
+
+    /// Step ±`n` frames. `n > 0` = forward, `n < 0` = backward. Bails
+    /// at the stream boundaries without error. Pauses auto-playback
+    /// since stepping is a manual interaction.
+    fn step_n(&mut self, n: i64, ctx: &egui::Context) {
+        if n == 0 {
+            return;
+        }
+        self.playing = false;
+        if self.audio_enabled {
+            if let Some(ref audio) = self.audio {
+                audio.clear();
+            }
+        }
+        if n > 0 {
+            // advance() bails at end-of-stream, so no extra cap here —
+            // capping would only mask how the eframe catch-up loop
+            // chains.
+            for _ in 0..(n as u64) {
+                if !self.advance(ctx) {
+                    break;
+                }
+            }
+        } else {
+            let abs = n.unsigned_abs().min(self.current_idx);
+            for _ in 0..abs {
+                if self.current_idx == 0 {
+                    break;
+                }
+                self.retreat(ctx);
+            }
+        }
     }
 
     fn record_decode_time(&mut self, ms: f64) {
@@ -652,8 +841,8 @@ impl PlayerApp {
             "zmbv-frame",
             img,
             TextureOptions {
-                magnification: egui::TextureFilter::Nearest,
-                minification: egui::TextureFilter::Nearest,
+                magnification: TextureFilter::Nearest,
+                minification: TextureFilter::Nearest,
                 ..Default::default()
             },
         );
@@ -661,9 +850,7 @@ impl PlayerApp {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Debug dashboard rendering
-// ---------------------------------------------------------------------------
+// ── Debug dashboard rendering (F1) ────────────────────────────────────────
 
 impl PlayerApp {
     fn render_debug(&self, ctx: &egui::Context) {
@@ -671,7 +858,6 @@ impl PlayerApp {
             .resizable(true)
             .default_width(320.0)
             .show(ctx, |ui| {
-                // ── frame info ──
                 ui.heading("Frame Info");
                 let frame = &self.frames[self.current_idx as usize];
                 ui.label(format!(
@@ -687,21 +873,8 @@ impl PlayerApp {
                 ));
                 ui.label(format!("BPP:              {}", self.bpp));
                 ui.label(format!(
-                    "Video payload:    {} bytes ({}:1)",
-                    frame.video_payload.len(),
-                    if !frame.video_payload.is_empty() {
-                        let raw = self.width as usize
-                            * self.height as usize
-                            * match self.bpp {
-                                8 => 1,
-                                15 | 16 => 2,
-                                24 => 3,
-                                _ => 4,
-                            };
-                        format!("{:.1}", raw as f64 / frame.video_payload.len() as f64)
-                    } else {
-                        "N/A".into()
-                    }
+                    "Video payload:    {} bytes",
+                    frame.video_payload.len()
                 ));
                 ui.label(format!(
                     "Audio payload:    {} bytes",
@@ -716,7 +889,6 @@ impl PlayerApp {
                     u8::from(self.compression),
                 ));
 
-                // ── decode timing ──
                 ui.separator();
                 ui.heading("Decode Timing");
                 if self.decode_times.is_empty() {
@@ -736,7 +908,6 @@ impl PlayerApp {
                         "Window ({count:.0}):  avg {avg:.2}  |  min {min:.2}  |  max {max:.2} ms"
                     ));
 
-                    // Sparkline histogram
                     let desired = egui::vec2(ui.available_width(), 40.0);
                     let (_resp, painter) = ui.allocate_painter(desired, egui::Sense::hover());
                     {
@@ -746,7 +917,6 @@ impl PlayerApp {
                         let scale = if max > 0.0 { h / max as f32 } else { 0.0 };
                         let step = w / TIMING_WINDOW as f32;
 
-                        // Target frametime line (rational num/den → ms)
                         let target_ms =
                             (1000.0 * self.framerate.den as f64) / self.framerate.num as f64;
                         let target_y = rect.bottom() - (target_ms as f32 * scale).min(h);
@@ -758,7 +928,6 @@ impl PlayerApp {
                             egui::Stroke::new(1.0, Color32::from_rgb(0, 180, 0)),
                         );
 
-                        // Draw bars
                         let mut x = rect.right() - (self.decode_times.len() as f32 * step).min(w);
                         for &ms in self.decode_times.iter() {
                             let bar_h = (ms as f32 * scale).min(h).max(1.0);
@@ -778,7 +947,6 @@ impl PlayerApp {
                             x += step;
                         }
 
-                        // Legend
                         painter.text(
                             egui::pos2(rect.left() + 4.0, rect.top() + 2.0),
                             egui::Align2::LEFT_TOP,
@@ -789,7 +957,6 @@ impl PlayerApp {
                     }
                 }
 
-                // ── palette dump (8 bpp only) ──
                 if self.bpp == 8 {
                     ui.separator();
                     ui.heading("Palette (256 colors)");
@@ -820,7 +987,6 @@ impl PlayerApp {
                     }
                 }
 
-                // ── bitstream stats ──
                 ui.separator();
                 ui.heading("Bitstream Summary");
                 let total_video: usize = self.frames.iter().map(|f| f.video_payload.len()).sum();
@@ -866,7 +1032,6 @@ impl PlayerApp {
                     }
                 ));
 
-                // ── audio stats ──
                 if let Some(ref audio) = self.audio {
                     ui.separator();
                     ui.heading("Audio Output");
@@ -876,6 +1041,10 @@ impl PlayerApp {
                     ui.label(format!("Buffer fill:      {:.0}%", fill_pct));
                     ui.label(format!("Sample rate:      {} Hz", audio.sample_rate()));
                     ui.label(format!("Channels:         {}", audio.channels()));
+                    ui.label(format!(
+                        "Mute state:       {}",
+                        if self.audio_enabled { "ON" } else { "OFF (M)" }
+                    ));
                     if underruns > 0 {
                         ui.colored_label(
                             Color32::from_rgb(220, 50, 50),
@@ -887,16 +1056,136 @@ impl PlayerApp {
                 }
             });
     }
+
+    /// Small overlay panel anchored top-right of the video quad.
+    /// Independent of the F1 Debug Dashboard — designed to coexist
+    /// with playback so you can see live state without a modal.
+    fn render_osd(&self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::new("osd_overlay"))
+            .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 180))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        // Use monospace-friendly sizing — egui uses
+                        // proportional by default; we lean on
+                        // FontId::monospace for col alignment.
+                        let frame_text =
+                            format!("Frame {:>5}/{}", self.current_idx + 1, self.frame_count);
+                        ui.label(egui::RichText::new(frame_text).monospace());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}×{} bpp={}",
+                                self.width, self.height, self.bpp
+                            ))
+                            .monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} ({:.2} Hz)",
+                                self.framerate,
+                                self.framerate.hz()
+                            ))
+                            .monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "codec={} decode={:.1}ms",
+                                match self.compression {
+                                    CompressionType::Zlib => "Zlib",
+                                    CompressionType::Zstd => "Zstd",
+                                },
+                                self.last_decode_ms
+                            ))
+                            .monospace(),
+                        );
+                        let audio_line = match &self.audio {
+                            Some(a) => format!(
+                                "audio={}{} {}Hz",
+                                a.codec_name(),
+                                if self.audio_enabled { "" } else { "(M)" },
+                                a.sample_rate()
+                            ),
+                            None => "audio=none".to_string(),
+                        };
+                        ui.label(egui::RichText::new(audio_line).monospace());
+                    });
+            });
+    }
+
+    /// In-app "Save Frame as PNG" panel.
+    fn render_save_panel(&mut self, ctx: &egui::Context) {
+        let mut open = self.save_panel_open;
+        egui::Window::new("Save Frame as PNG")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(360.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("File:");
+                    ui.text_edit_singleline(&mut self.save_filename);
+                });
+                if self.save_filename.trim().is_empty() {
+                    ui.colored_label(Color32::from_rgb(220, 80, 80), "Filename is empty.");
+                    return;
+                }
+                // Append .png if the user did not.
+                let target = ensure_png_ext(&self.save_filename);
+                let path = PathBuf::from(&target);
+
+                ui.horizontal(|ui| {
+                    if ui.button(format!("💾 Save → {}", path.display())).clicked() {
+                        match write_png_rgba(&path, self.width, self.height, &self.current_rgba) {
+                            Ok(()) => {
+                                self.error_message = Some(format!("💾 saved {}", path.display()));
+                                self.save_panel_open = false;
+                            }
+                            Err(e) => {
+                                self.error_message = Some(format!("💾 save failed: {e}"));
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.save_panel_open = false;
+                    }
+                });
+
+                if let Some(p) = path.parent() {
+                    if !p.as_os_str().is_empty() && !p.exists() {
+                        ui.colored_label(
+                            Color32::from_rgb(220, 140, 60),
+                            format!("⚠ directory {} does not exist", p.display()),
+                        );
+                    }
+                }
+            });
+        self.save_panel_open = open;
+    }
 }
 
-// ---------------------------------------------------------------------------
-// egui integration
-// ---------------------------------------------------------------------------
+fn ensure_png_ext(s: &str) -> String {
+    if s.to_ascii_lowercase().ends_with(".png") {
+        s.to_string()
+    } else {
+        format!("{s}.png")
+    }
+}
+
+// ── egui integration ───────────────────────────────────────────────────────
 
 impl eframe::App for PlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // ── keyboard ──
         ctx.input(|i| {
+            // Mutually-exclusive modifiers handled per key. Holding
+            // Shift makes ←/→ step ±PAGE_STEP instead of ±1.
+            let shift = i.modifiers.shift;
+
             if i.key_pressed(egui::Key::F1) {
                 self.show_debug = !self.show_debug;
             }
@@ -907,22 +1196,38 @@ impl eframe::App for PlayerApp {
             if i.key_pressed(egui::Key::Space) {
                 self.playing = !self.playing;
                 self.last_frame_time = Instant::now();
-                if !self.playing {
+                if !self.playing && self.audio_enabled {
                     if let Some(ref audio) = self.audio {
                         audio.clear();
                     }
                 }
             }
             if i.key_pressed(egui::Key::ArrowRight) {
-                self.playing = false;
-                if let Some(ref audio) = self.audio {
-                    audio.clear();
+                if shift {
+                    self.step_n(PAGE_STEP as i64, ctx);
+                } else {
+                    self.playing = false;
+                    if self.audio_enabled {
+                        if let Some(ref audio) = self.audio {
+                            audio.clear();
+                        }
+                    }
+                    self.advance(ctx);
                 }
-                self.advance(ctx);
             }
             if i.key_pressed(egui::Key::ArrowLeft) && !self.keyframe_indices.is_empty() {
-                self.playing = false;
-                self.retreat(ctx);
+                if shift {
+                    self.step_n(-(PAGE_STEP as i64), ctx);
+                } else {
+                    self.playing = false;
+                    self.retreat(ctx);
+                }
+            }
+            if i.key_pressed(egui::Key::PageUp) {
+                self.step_n(PAGE_STEP as i64, ctx);
+            }
+            if i.key_pressed(egui::Key::PageDown) && !self.keyframe_indices.is_empty() {
+                self.step_n(-(PAGE_STEP as i64), ctx);
             }
             if i.key_pressed(egui::Key::Home) && !self.keyframe_indices.is_empty() {
                 self.playing = false;
@@ -951,22 +1256,49 @@ impl eframe::App for PlayerApp {
                 self.speed_multiplier = 4.0;
                 self.last_frame_time = Instant::now();
             }
+
+            // ── new toggles ──
+            if i.key_pressed(egui::Key::M) {
+                self.audio_enabled = !self.audio_enabled;
+                if !self.audio_enabled {
+                    if let Some(ref audio) = self.audio {
+                        audio.clear();
+                    }
+                }
+            }
+            if i.key_pressed(egui::Key::O) {
+                self.osd_visible = !self.osd_visible;
+            }
+            if i.key_pressed(egui::Key::B) {
+                self.ab_compare = !self.ab_compare;
+                if !self.ab_compare {
+                    // Free the GL texture when leaving A/B mode so
+                    // the right pane collapses on the next draw.
+                    self.previous_texture = None;
+                    self.previous_rgba = None;
+                }
+            }
+            if i.key_pressed(egui::Key::T) {
+                self.theme_mode = self.theme_mode.next();
+                self.theme_mode.apply(ctx);
+            }
+            if i.key_pressed(egui::Key::P) {
+                self.save_panel_open = true;
+            }
         });
 
         // ── auto-playback ──
         if self.playing {
             let interval = self.frame_interval();
 
-            // Catch-up loop: if rendering falls behind (e.g. system
-            // sleep, heavy CPU), advance multiple frames in one egui
-            // update rather than drifting one frame per cycle.
-            // advance() already does += interval on last_frame_time,
-            // so each iteration moves the clock forward by exactly
-            // one frame interval.
             while self.playing && self.last_frame_time.elapsed() >= interval {
                 if !self.advance(ctx) {
                     if self.loop_enabled {
                         self.current_idx = 0;
+                        // After a loop-wrap, drop the "previous" —
+                        // it referred to the tail of the prior pass.
+                        self.previous_rgba = None;
+                        self.previous_texture = None;
                         let compression = self.compression;
                         self.decoder = ZmbzDecoder::new_with_pixel_format(
                             self.width,
@@ -990,9 +1322,11 @@ impl eframe::App for PlayerApp {
                         self.last_frame_time = Instant::now();
                         self.last_decode_ms = ms;
                         self.record_decode_time(ms);
-                        if let Some(ref audio) = self.audio {
-                            audio.clear();
-                            audio.push_frame(0);
+                        if self.audio_enabled {
+                            if let Some(ref audio) = self.audio {
+                                audio.clear();
+                                audio.push_frame(0);
+                            }
                         }
                         self.upload(ctx);
                     } else {
@@ -1006,30 +1340,104 @@ impl eframe::App for PlayerApp {
             ctx.request_repaint_after(remaining);
         }
 
-        // ── debug overlay ──
+        // ── overlays ──
         if self.show_debug {
             self.render_debug(ctx);
         }
+        if self.osd_visible {
+            self.render_osd(ctx);
+        }
+        if self.save_panel_open {
+            self.render_save_panel(ctx);
+        }
 
-        // ── UI ──
+        // ── main UI ──
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(ref tex) = self.texture {
-                let available = ui.available_size();
-                let scale = (available.x / self.width as f32)
-                    .min(available.y / self.height as f32)
-                    .floor()
-                    .max(1.0);
-
-                let w = self.width as f32 * scale;
-                let h = self.height as f32 * scale;
-
-                ui.vertical_centered(|ui| {
-                    ui.add_space(((available.y - h) / 2.0).max(0.0));
-                    ui.image(egui::ImageSource::Texture(egui::load::SizedTexture::new(
-                        tex.id(),
-                        egui::vec2(w, h),
-                    )));
-                });
+            // ── video quad (optionally split A/B) ──
+            match (self.ab_compare, self.texture.as_ref(), self.previous_texture.as_ref()) {
+                (true, Some(cur), Some(prev)) => {
+                    let available = ui.available_size_before_wrap();
+                    let total_w = available.x;
+                    let total_h = available.y - 32.0 - 30.0; // reserve status + scrub rows
+                    let scale = (total_w * 0.5 / self.width as f32)
+                        .min(total_h / self.height as f32)
+                        .floor()
+                        .max(1.0);
+                    let pane_w = self.width as f32 * scale;
+                    let pane_h = self.height as f32 * scale;
+                    let gap = 2.0;
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((total_h - pane_h) / 2.0).max(0.0));
+                        ui.horizontal(|ui| {
+                            ui.image(egui::ImageSource::Texture(
+                                egui::load::SizedTexture::new(
+                                    cur.id(),
+                                    egui::vec2(pane_w, pane_h),
+                                ),
+                            ));
+                            // Vertical divider
+                            let (_id, painter) = ui.allocate_painter(
+                                egui::vec2(gap, pane_h),
+                                egui::Sense::hover(),
+                            );
+                            let rect = painter.clip_rect();
+                            painter.rect_filled(
+                                rect,
+                                0.0,
+                                Color32::from_rgb(120, 180, 240),
+                            );
+                            ui.image(egui::ImageSource::Texture(
+                                egui::load::SizedTexture::new(
+                                    prev.id(),
+                                    egui::vec2(pane_w, pane_h),
+                                ),
+                            ));
+                        });
+                        // Tiny labels under each half
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("A  (frame {})", self.current_idx + 1))
+                                    .color(Color32::from_rgb(110, 190, 240))
+                                    .monospace(),
+                            );
+                            ui.add_space(pane_w - 60.0);
+                            ui.label(
+                                egui::RichText::new("B  (previous)".to_string())
+                                    .color(Color32::from_rgb(110, 190, 240))
+                                    .monospace(),
+                            );
+                        });
+                    });
+                }
+                _ => {
+                    // Single-pane render (default + the A/B-with-no-previous path)
+                    if let Some(ref tex) = self.texture {
+                        let available = ui.available_size();
+                        let reserve_h = if self.ab_compare { 16.0 } else { 0.0 };
+                        let total_h = available.y - 32.0 - 30.0 - reserve_h;
+                        let scale = (available.x / self.width as f32)
+                            .min(total_h / self.height as f32)
+                            .floor()
+                            .max(1.0);
+                        let w = self.width as f32 * scale;
+                        let h = self.height as f32 * scale;
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(((total_h - h) / 2.0).max(0.0));
+                            ui.image(egui::ImageSource::Texture(
+                                egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h)),
+                            ));
+                            if self.ab_compare {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "A = current;  B = previous (waiting for next step)",
+                                    )
+                                    .italics()
+                                    .color(Color32::from_rgb(160, 160, 170)),
+                                );
+                            }
+                        });
+                    }
+                }
             }
 
             ui.separator();
@@ -1060,6 +1468,7 @@ impl eframe::App for PlayerApp {
                 ));
             });
 
+            // ── control row + polished status bar ──
             ui.horizontal(|ui| {
                 let play_label = if self.playing {
                     "⏸ Pause"
@@ -1069,7 +1478,7 @@ impl eframe::App for PlayerApp {
                 if ui.button(play_label).clicked() {
                     self.playing = !self.playing;
                     self.last_frame_time = Instant::now();
-                    if !self.playing {
+                    if !self.playing && self.audio_enabled {
                         if let Some(ref audio) = self.audio {
                             audio.clear();
                         }
@@ -1082,16 +1491,54 @@ impl eframe::App for PlayerApp {
                 }
                 if ui.button("Next ▶").clicked() {
                     self.playing = false;
-                    if let Some(ref audio) = self.audio {
-                        audio.clear();
+                    if self.audio_enabled {
+                        if let Some(ref audio) = self.audio {
+                            audio.clear();
+                        }
                     }
                     self.advance(ctx);
+                }
+                if ui.button(format!("−{PAGE_STEP}")).clicked() {
+                    self.step_n(-(PAGE_STEP as i64), ctx);
+                }
+                if ui.button(format!("+{PAGE_STEP}")).clicked() {
+                    self.step_n(PAGE_STEP as i64, ctx);
+                }
+                if ui.button(if self.audio_enabled { "🔊" } else { "🔇" }).clicked() {
+                    self.audio_enabled = !self.audio_enabled;
+                    if !self.audio_enabled {
+                        if let Some(ref audio) = self.audio {
+                            audio.clear();
+                        }
+                    }
+                }
+                if ui.button(if self.osd_visible { "OSD ✓" } else { "OSD" }).clicked() {
+                    self.osd_visible = !self.osd_visible;
+                }
+                if ui.button(if self.ab_compare { "A/B ✓" } else { "A/B" }).clicked() {
+                    self.ab_compare = !self.ab_compare;
+                    if !self.ab_compare {
+                        self.previous_texture = None;
+                        self.previous_rgba = None;
+                    }
+                }
+                if ui.button("💾 PNG").clicked() {
+                    // The panel was initialised with `<stem>_frame_NNNN.png`
+                    // in `PlayerApp::new()`; do not clobber whatever the
+                    // user has already typed. If the user wants the
+                    // frame-number convention refreshed they can edit
+                    // the field.
+                    self.save_panel_open = true;
                 }
 
                 ui.separator();
 
                 let audio_str = if let Some(ref a) = self.audio {
-                    format!(" +{}", a.codec_name())
+                    format!(
+                        " {}{}",
+                        a.codec_name(),
+                        if self.audio_enabled { "" } else { " (muted)" }
+                    )
                 } else {
                     String::new()
                 };
@@ -1103,20 +1550,16 @@ impl eframe::App for PlayerApp {
                 let error_str = self
                     .error_message
                     .as_deref()
-                    .map(|e| format!("  ⚠ {e}"))
+                    .map(|e| format!("  {e}"))
                     .unwrap_or_default();
-                let loop_str = if self.loop_enabled {
-                    " 🔁"
-                } else {
-                    ""
-                };
+                let loop_str = if self.loop_enabled { " 🔁" } else { "" };
                 let speed_str = if (self.speed_multiplier - 1.0).abs() > 0.01 {
                     format!(" {:.1}x", self.speed_multiplier)
                 } else {
                     String::new()
                 };
                 ui.label(format!(
-                    "Frame {}/{}  |  {}×{}  |  bpp={}  |  {} ({:.4} Hz){}  |  decode {:.1} ms{}{}{}{}",
+                    "Frame {}/{}  |  {}×{}  |  bpp={}  |  {} ({:.4} Hz){}  |  decode {:.1} ms{}{}{}{}  ·  [{}]",
                     self.current_idx.saturating_add(1),
                     self.frame_count,
                     self.width,
@@ -1130,8 +1573,25 @@ impl eframe::App for PlayerApp {
                     speed_str,
                     debug_str,
                     error_str,
+                    self.theme_mode.label(),
                 ));
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Empty input filename should be valid (caller decides later).
+    /// The `ensure_png_ext` helper escapes `.png`-only intent —
+    /// verify both branches.
+    #[test]
+    fn ensure_png_ext_appends_only_when_missing() {
+        assert_eq!(ensure_png_ext("a"), "a.png");
+        assert_eq!(ensure_png_ext("a.png"), "a.png");
+        assert_eq!(ensure_png_ext("a.PNG"), "a.PNG"); // case-insensitive match keeps input
+        assert_eq!(ensure_png_ext("/tmp/path.bmp"), "/tmp/path.bmp.png");
     }
 }

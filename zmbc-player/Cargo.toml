@@ -2,10 +2,11 @@
 name = "zmbc-player"
 version = "0.1.0"
 edition = "2021"
-description = "Desktop .zmbc player with F1 debug dashboard"
+description = "Desktop .zmbc player with F1 debug dashboard, OSD, A/B compare, PNG export"
 
 [dependencies]
 zmbv-core = { path = "../zmbv-core" }
 claxon = "0.4"
 cpal = "0.15"
 eframe = "0.31"
+png = "0.17"
