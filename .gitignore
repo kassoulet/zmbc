@@ -5,3 +5,12 @@ avi-repack/
 avi-zmbz/
 reports/
 benchmark-output/
+
+# Local scratch / one-shot artifacts
+/avi-zmbc/
+/scratch_pal8/
+/benchmark-report.md
+/zmbc-encoder/TEST_BLOCK_FIX_SNIPPET.txt
+
+# Conflict artifacts of the format-spec review
+/docs/FORMAT_*-Conflict.md

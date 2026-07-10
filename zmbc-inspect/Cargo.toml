@@ -1,0 +1,11 @@
+[package]
+name = "zmbc-inspect"
+version = "0.1.0"
+edition = "2021"
+description = "Inspects .zmbc container files and emits an HTML analysis report (frame-size stats, snapshots, format details)"
+
+[dependencies]
+zmbv-core = { path = "../zmbv-core" }
+clap = { version = "4", features = ["derive"] }
+png = "0.17"
+base64 = "0.22"

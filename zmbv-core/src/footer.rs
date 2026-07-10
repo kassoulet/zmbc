@@ -86,6 +86,9 @@ impl Trailer {
             magic: FOOTER_MAGIC,
         }
     }
+    pub fn new_zstd(index_start: u64, stream_crc32c: u32) -> Self {
+        Self::new(index_start, stream_crc32c)
+    }
     pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {
         writer.write_u64::<LittleEndian>(self.index_start)?;
         writer.write_u32::<LittleEndian>(self.stream_crc32c)?;

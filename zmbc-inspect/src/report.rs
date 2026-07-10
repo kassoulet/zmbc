@@ -1,5 +1,4 @@
-//! Self-contained single-file HTML report: summary tables, an inline SVG
-//! frame-size/bitrate chart, and embedded base64 PNG motion-block snapshots.
+use zmbv_core::{AudioCodec, CompressionType, PixelFormat, ZmbcHeader};
 
 use crate::stats::{FrameRecord, Summary};
 
@@ -7,9 +6,6 @@ pub struct Snapshot {
     pub index: usize,
     pub compressed_size: u32,
     pub png_base64: String,
-    pub static_blocks: u64,
-    pub moved_blocks: u64,
-    pub diff_blocks: u64,
 }
 
 pub fn render_html(
@@ -17,28 +13,108 @@ pub fn render_html(
     summary: &Summary,
     records: &[FrameRecord],
     snapshots: &[Snapshot],
+    header: &ZmbcHeader,
 ) -> String {
     let mut html = String::new();
 
     html.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n");
     html.push_str(&format!(
-        "<title>ZMBV Inspection Report — {}</title>\n",
+        "<title>ZMBC Inspection Report — {}</title>\n",
         escape(input_name)
     ));
     html.push_str(STYLE);
     html.push_str("</head><body>\n");
 
     html.push_str(&format!(
-        "<h1>ZMBV Inspection Report</h1>\n<p class=\"subtitle\">{}</p>\n",
+        "<h1>ZMBC Inspection Report</h1>\n<p class=\"subtitle\">{}</p>\n",
         escape(input_name)
     ));
 
+    html.push_str(&render_format_table(header));
     html.push_str(&render_summary_table(summary));
     html.push_str(&render_size_chart(records));
-    html.push_str(&render_snapshots(snapshots));
+    if !snapshots.is_empty() {
+        html.push_str(&render_snapshots(snapshots));
+    }
 
     html.push_str("</body></html>\n");
     html
+}
+
+fn render_format_table(header: &ZmbcHeader) -> String {
+    let mut out = String::new();
+    out.push_str("<h2>Format</h2>\n<table class=\"summary\">\n");
+
+    let row = |label: &str, value: String| {
+        format!("<tr><th>{}</th><td>{}</td></tr>\n", escape(label), value)
+    };
+
+    out.push_str(&row("Magic", "ZMBC".to_string()));
+    out.push_str(&row("Version", format!("{}", zmbv_core::VERSION)));
+    out.push_str(&row(
+        "Resolution",
+        format!("{}x{}", header.width, header.height),
+    ));
+    out.push_str(&row(
+        "Pixel Format",
+        format!(
+            "{} (0x{:02X}, {} bpp)",
+            pixel_format_name(header.pixel_format),
+            u8::from(header.pixel_format),
+            header.pixel_format.bpp()
+        ),
+    ));
+    out.push_str(&row(
+        "Framerate",
+        format!("{}  ({:.4} Hz)", header.framerate, header.framerate.hz()),
+    ));
+    out.push_str(&row(
+        "Compression",
+        format!(
+            "{} (0x{:02X})",
+            compression_name(header.compression),
+            u8::from(header.compression)
+        ),
+    ));
+    match header.audio_codec {
+        AudioCodec::None => out.push_str(&row("Audio", "None (video only)".to_string())),
+        AudioCodec::Flac => out.push_str(&row(
+            "Audio",
+            format!(
+                "FLAC — {} ch, {} Hz, {} bit",
+                header.audio_channels, header.audio_sample_rate, header.audio_bits_per_sample
+            ),
+        )),
+        AudioCodec::Pcm => out.push_str(&row(
+            "Audio",
+            format!(
+                "PCM — {} ch, {} Hz, {} bit",
+                header.audio_channels, header.audio_sample_rate, header.audio_bits_per_sample
+            ),
+        )),
+        AudioCodec::Opus => out.push_str(&row(
+            "Audio",
+            format!(
+                "Opus — {} ch, {} Hz",
+                header.audio_channels, header.audio_sample_rate
+            ),
+        )),
+    }
+    out.push_str(&row(
+        "Flags",
+        format!(
+            "0x{:02X}{}",
+            header.flags.as_byte(),
+            if header.flags.has_footer_index() {
+                " (footer index present)"
+            } else {
+                ""
+            }
+        ),
+    ));
+
+    out.push_str("</table>\n");
+    out
 }
 
 fn render_summary_table(s: &Summary) -> String {
@@ -105,16 +181,6 @@ fn render_summary_table(s: &Summary) -> String {
         "Compression ratio",
         format!("{:.2}x (raw / compressed)", s.compression_ratio),
     ));
-    out.push_str(&row(
-        "Motion blocks",
-        format!(
-            "{:.1}% static, {:.1}% moved (no diff), {:.1}% diff — avg magnitude {:.2}px",
-            s.motion.pct_static(),
-            s.motion.pct_moved(),
-            s.motion.pct_diff(),
-            s.motion.avg_magnitude()
-        ),
-    ));
 
     out.push_str("</table>\n");
     out
@@ -155,7 +221,6 @@ fn render_size_chart(records: &[FrameRecord]) -> String {
     };
     let y_of = |size: u32| pad_t + (1.0 - size as f64 / max_size) * plot_h;
 
-    // Frame-size polyline.
     let mut points = String::new();
     for r in records {
         points.push_str(&format!(
@@ -165,7 +230,6 @@ fn render_size_chart(records: &[FrameRecord]) -> String {
         ));
     }
 
-    // Rolling-average bitrate trend.
     let window = (n / 50).clamp(5, 60);
     let mut avg_points = String::new();
     for i in 0..n {
@@ -180,7 +244,6 @@ fn render_size_chart(records: &[FrameRecord]) -> String {
         ));
     }
 
-    // Keyframe markers.
     let mut markers = String::new();
     for r in records.iter().filter(|r| r.is_keyframe) {
         markers.push_str(&format!(
@@ -225,31 +288,21 @@ fn render_size_chart(records: &[FrameRecord]) -> String {
 
 fn render_snapshots(snapshots: &[Snapshot]) -> String {
     let mut out = String::new();
-    out.push_str("<h2>Motion-heavy frame snapshots</h2>\n");
+    out.push_str("<h2>Frame snapshots</h2>\n");
     if snapshots.is_empty() {
-        out.push_str("<p>No delta frames to show.</p>\n");
+        out.push_str("<p>No frames to show.</p>\n");
         return out;
     }
-    out.push_str(
-        "<p class=\"legend\"><span class=\"swatch block-static\"></span> static \
-        <span class=\"swatch block-moved\"></span> moved (motion-compensated copy) \
-        <span class=\"swatch block-diff\"></span> diff (pixel change) \
-        <span class=\"swatch block-vector\"></span> motion vector</p>\n",
-    );
     out.push_str("<div class=\"snapshots\">\n");
     for s in snapshots {
         out.push_str(&format!(
             "<figure class=\"snapshot\">\n\
             <img src=\"data:image/png;base64,{png}\" alt=\"frame {index}\">\n\
-            <figcaption>frame #{index} — {size} bytes — \
-            {sb} static / {mb} moved / {db} diff blocks</figcaption>\n\
+            <figcaption>frame #{index} — {size} bytes</figcaption>\n\
             </figure>\n",
             png = s.png_base64,
             index = s.index,
             size = s.compressed_size,
-            sb = s.static_blocks,
-            mb = s.moved_blocks,
-            db = s.diff_blocks,
         ));
     }
     out.push_str("</div>\n");
@@ -261,6 +314,23 @@ fn escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn pixel_format_name(p: PixelFormat) -> &'static str {
+    match p {
+        PixelFormat::Pal8 => "Pal8",
+        PixelFormat::Rgb555 => "RGB555",
+        PixelFormat::Rgb565 => "RGB565",
+        PixelFormat::Rgb888 => "RGB888",
+        PixelFormat::Xrgb8888 => "XRGB8888",
+    }
+}
+
+fn compression_name(c: CompressionType) -> &'static str {
+    match c {
+        CompressionType::Zlib => "Zlib",
+        CompressionType::Zstd => "Zstd",
+    }
 }
 
 const STYLE: &str = r#"<style>
@@ -287,10 +357,6 @@ table.summary th { width: 260px; font-weight: 600; color: #666; }
 .swatch.keyframe-dot { border-radius: 50%; background: #d94a4a; }
 .swatch.size-line { background: #4a90d9; }
 .swatch.avg-line { background: #e08a2e; }
-.swatch.block-static { background: rgb(90,90,90); }
-.swatch.block-moved { background: rgb(255,214,0); }
-.swatch.block-diff { background: rgb(255,45,45); }
-.swatch.block-vector { background: rgb(0,220,255); }
 .snapshots { display: flex; flex-wrap: wrap; gap: 1.2rem; }
 .snapshot { margin: 0; max-width: 100%; }
 .snapshot img { max-width: 100%; height: auto; border: 1px solid #8884; image-rendering: pixelated; }

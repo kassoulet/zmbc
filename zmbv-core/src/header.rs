@@ -349,6 +349,18 @@ impl ZmbzHeader {
     }
 
     /// Write the header in canonical 32-byte ZMBZ binary layout to `writer`.
+    /// Maximum bytes a single video payload should ever occupy.
+    /// Used as a parser-safety cap: `width × height × bpp × 4`.
+    pub fn max_video_payload_bytes(&self) -> usize {
+        (self.width as usize) * (self.height as usize) * (self.pixel_format.bpp_bytes()) * 4
+    }
+
+    /// Maximum bytes a single audio payload should ever occupy.
+    /// Used as a parser-safety cap.
+    pub fn max_audio_payload_bytes(&self) -> usize {
+        1024 * 1024 // 1 MB
+    }
+
     pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {
         writer.write_all(&MAGIC)?;
         writer.write_u16::<LittleEndian>(VERSION)?;
