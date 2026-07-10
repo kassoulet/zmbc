@@ -41,7 +41,7 @@ pedestrian, and the user's captures stay bit-identical every time.
 The most important architectural fact about this project is that **two
 different codecs live in it** and they are NEVER to be confused:
 
-### 2.1 `zmv` — the legacy DOSBox codec (decode-only here)
+### 2.1 `zbmv` — the legacy DOSBox codec (decode-only here)
 
 - Lives in **`zmbc-inspect/src/zmbv.rs`** — recovered from the pre-rename
   `zmbv-inspect` commit `f623abb~10`.
@@ -128,10 +128,11 @@ Per-crate one-liner, in build-dependency order:
 ## 4. The `.zmbc` container at the architecture level
 
 A `.zmbc` file is a **flat-binary stream**: 32-byte header, then a
-sequence of frame blocks, then an optional footer seek index. No
-chunks, no boxes, no matryoshka layers. The full byte layout is in
-[`docs/FORMAT.md`](docs/FORMAT.md); at the architecture level only the
-**boundaries** matter:
+sequence of GOP units (each = 1 keyframe + N − 1 deltas), then an
+optional per-GOP footer seek index. No chunks, no boxes, no matryoshka
+layers. The full byte layout is in [`docs/FORMAT.md`](docs/FORMAT.md)
+under **GOP Block Layout — `1 KeyframeFrameBlock + N DeltaFrameBlock`
+per GOP**; at the architecture level only the **boundaries** matter:
 
 ```text
 ┌─────────────────────────┐
@@ -140,20 +141,25 @@ chunks, no boxes, no matryoshka layers. The full byte layout is in
 │                         │   + sample rate + (num,den) Framerate + count
 │                         │   + flags (footer present?) + audio bits
 ├─────────────────────────┤
-│ Frame Block N           ┌── FrameFlags byte (bit0=keyframe)
-│                         ├── Video Block Size (u32 LE)
-│                         ├── Audio Block Size (u32 LE) — 0 if silent
-│                         ├── CRC-32C (u32 LE, over video ‖ audio payload)
-│                         ├── Video Payload (independently-compressed
-│                         │     ZmbzDecoder-compressed chunk)
-│                         └── Audio Payload (per-frame standalone
-│                               FLAC stream slice, or empty)
+│ GOP Unit                ┌── KeyframeFrameBlock (21-byte lead-in)
+│ (1 keyframe +           │    · flags(bit0=1) + gop_crc32c (u32 LE)
+│  N − 1 deltas)          │    · gop_video_compressed (u32 LE)
+│                         │    · gop_video_uncompressed (u32 LE)
+│                         │    · keyframe_decompressed (u32 LE)
+│                         │    · keyframe_audio (u32 LE)
+│                         │   ── gop_video_payload (ONE zlib | zstd
+│                         │       stream amortised across K frames)
+│                         │   ── keyframe_audio_payload (1 FLAC slice)
+│                         ├── DeltaFrameBlock #1 (5-byte lead-in)
+│                         │    · flags(bit0=0) + audio_size (u32 LE)
+│                         │   ── audio_payload (1 FLAC slice)
+│                         ├── ... (N − 2 more DeltaFrameBlocks)
+│                         └── DeltaFrameBlock #N − 1 (5-byte lead-in)
 ├─────────────────────────┤
-│ ...more frame blocks (one per VFR-equivalent at fixed framerate)
+│ ...more GOP units (M total, each ~K frames; total frames ≈ M · K)
 ├─────────────────────────┤
-│ Footer Index (optional, iff header.flags & 0x01)             ┌── (frame_count entries × 9 bytes)
-│                                                          ──► ├── u64 LE byte offset
-│                                                          └── u8 keyframe flag
+│ Footer Index (optional, iff header.flags & 0x01)             ┌── M entries × 4 bytes
+│  (per-GOP — O.9a)       ──► u32 LE keyframe-block size
 ├─────────────────────────┤
 │ Trailer (16 bytes, EOF)     u64 LE index_start | u32 stream CRC | u32 trailer magic
 └─────────────────────────┘
@@ -163,11 +169,15 @@ Two things are worth flagging that don't show in the diagram:
 
 1. **No track IDs, no presentation timestamps.** Audio is glued to its
    video frame by position in the file — frame N carries audio for the
-   N-th video slice. A/V sync is impossible to lose.
-2. **Independent per-frame compression.** Each frame is zlib / zstd
-   compressed depending on the header's `CompressionType` byte; there is
-   no cross-frame zlib state. This is what lets the seekable reader jump
-   to an arbitrary frame without a session setup.
+   N-th video slice, and every delta's audio lives in the same per-GOP
+   CRC domain as the GOP's keyframe. A/V sync is impossible to lose.
+2. **One compression stream per GOP.** Each GOP's video is **one** zlib
+   or zstd stream (selected by the header's `CompressionType` byte)
+   spanning the K-frame GOP, so the compressor's dictionary amortises
+   across the GOP. A seek to a GOP boundary is one decompression;
+   intra-GOP seek walks bytes from the per-GOP stream rather than from
+   frame 0. This is what lets the seekable reader jump to an arbitrary
+   GOP without a session setup.
 
 ---
 
@@ -333,13 +343,27 @@ definition a bug, not a style issue.
 
 ### 7.2 Integrity invariants
 
-- **Per-frame CRC-32C** is mandatory. It is verified on every read; a
-  mismatch is a hard error, not a warning.
+- **Per-GOP CRC-32C** is mandatory (added in O.9, supersedes the
+  prior per-frame CRC). It is verified at the GOP boundary — i.e.
+  after consuming the GOP video stream plus the K audio slices of
+  that GOP — over the byte domain `gop_video_payload ‖ keyframe_audio
+  ‖ δ₁_audio ‖ … ‖ δₙ_audio` (see [`docs/FORMAT.md`](docs/FORMAT.md)
+  §Parser Safety). A mismatch is a hard read error, never a warning.
 - **Whole-stream CRC-32C** is mandatory when the footer is present.
   `SeekableZmbcReader::new` recomputes and rejects on mismatch.
-- **No unbounded decompress.** `decode.rs` caps decompression output
-  at `framebuffer_size × 4 + 769`. `FrameBlock::read` rejects sizes
-  exceeding remaining file bytes.
+- **No unbounded decompress.** Per-GOP decompression is bounded by
+  `gop_video_uncompressed` (declared by the keyframe block, hard
+  error on mismatch). Per-keyframe body bytes are bounded by
+  `keyframe_decompressed ≤ framebuffer_size + 769` — the 769 is
+  the 1-byte inner flags prefix + the optional 768-byte pal8 palette
+  picked up only when the inner keyframe's HAS_PALETTE bit is set
+  (pal8 keyframes only). Per-delta opcode-stream bytes are bounded
+  by **`framebuffer_size × 4`** — the worst-case ~3× bppb=1 per-pixel
+  XOR plus 1× headroom for raw-block fallbacks (see
+  [`docs/FORMAT.md`](docs/FORMAT.md) §Parser Safety for the formal
+  derivation). Both the legacy `FrameBlock::read` path and the new
+  `GopUnit`-via-`read_gop` path (`zmbv-core/src/gop_frame.rs`)
+  reject sizes exceeding remaining file bytes.
 
 ### 7.3 Audio invariants
 

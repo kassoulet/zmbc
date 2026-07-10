@@ -20,23 +20,42 @@ To eliminate audio-video sync drift entirely without cross-clock interpolation, 
 
 ## 3. The Custom Format: ZMBZ (Flat Binary)
 
+**As of v1 O.9 (2026-07-10), the `.zmbz` format is per-GOP-atomic.**
+Frame blocks are grouped into GOPs of one `KeyframeFrameBlock` + `N − 1`
+`DeltaFrameBlock`s, with **one CRC-32C per GOP** covering the GOP video
+stream plus every GOP audio slice (`gop_crc32c`) and **one zlib/zstd
+stream per GOP** amortising the compressor dictionary across the GOP's
+K frames (typically 12–25% tighter than per-frame compression on
+screencast content). The per-frame lead-in / per-frame CRC / per-frame
+compressor-reset shape described in older revisions is
+**superseded**. See [task O.9](./TASKS.md#o9) in `TASKS.md` for the
+breaking-change rationale and the encoder-buffer trade-off.
+
 The `.zmbz` format is **self-describing** (pixel format, audio parameters, and exact
 rational framerate all live in the header — nothing is guessed or passed out-of-band),
-**seekable** (an optional footer index maps every frame to its byte offset and marks
-keyframes), and **integrity-checked** (a mandatory per-frame CRC-32C plus a whole-stream
-checksum). It features a compression type identifier so the pipeline can initially
-bypass the modern transcode overhead, writing raw, extracted legacy ZMBV payload blocks
-(zlib/DEFLATE) straight into the stream wrapper, deferring `zstd` deep packing tuning
-until the core frame processing mechanics are stable.
+**seekable** (an optional footer index maps every GOP to its keyframe-block size so
+a single HTTP range request fetches exactly one GOP), and **integrity-checked** (a
+mandatory per-GOP CRC-32C over the byte domain `gop_video_payload ‖ keyframe_audio ‖
+δ₁_audio ‖ … ‖ δₙ_audio`, plus a whole-stream CRC-32C in the footer trailer). It features a compression type identifier
+at the container level so the pipeline can initially bypass the modern transcode
+overhead, deferring `zstd` deep packing tuning until the core frame processing
+mechanics are stable.
 
 The format is **unreleased WIP**: it is redefined in place and the `Version` field
-stays `1`. There are no back-compatibility shims for older `.zmbz` files.
+stays `1`. There are no back-compatibility shims for older `.zmbz` files —
+per-GOP atomicity is a breaking change for any older-tool-produced files, but no
+production data is at risk because the format is unreleased WIP per the rationale
+above and [`TASKS.md` §O.9](./TASKS.md#o9).
 
-> **Full format specification** — header layout, frame block structure, footer index,
-> parser-safety rules, inner video bitstream dialect, and the keyframe pre-filter
-> (planar + conditional Sub) — is documented in **[`docs/FORMAT.md`](docs/FORMAT.md)**,
-> including a rationale section explaining why a custom container was needed over
-> existing alternatives (Matroska, AVI, MP4).
+> **Full format specification** — header layout, **GOP block layout**
+> (1 `KeyframeFrameBlock` + N − 1 `DeltaFrameBlock` per GOP), per-GOP
+> footer index with the ~`9·K/4` byte-footprint savings versus the prior
+> per-frame index, parser-safety rules (incl. the `gop_video_uncompressed`
+> cap refactor), the inner video bitstream dialect, and the keyframe
+> pre-filter (planar + conditional Sub) — is documented in
+> **[`docs/FORMAT.md`](docs/FORMAT.md)**, including a rationale
+> section explaining why a custom container was needed over existing
+> alternatives (Matroska, AVI, MP4).
 
 ---
 ## 4. Technical Component Specifications
