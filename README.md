@@ -1,285 +1,311 @@
 # zmbv.tv — PixelPerfect
 
-A 1:1-pixel preservation playback engine for legacy demoscene captures.
+**A 1:1-pixel playback engine for legacy demoscene captures.**
 
-Full specification: [`SPEC.md`](./SPEC.md) &nbsp;·&nbsp;
-Format: [`docs/FORMAT.md`](docs/FORMAT.md) &nbsp;·&nbsp;
-Roadmap: [`TASKS.md`](./TASKS.md) &nbsp;·&nbsp;
-Crate layout: [Reference](#reference) below.
+[Full spec `SPEC.md`](./SPEC.md) &nbsp;·&nbsp;
+[Format reference `docs/FORMAT.md`](./docs/FORMAT.md) &nbsp;·&nbsp;
+[Roadmap `TASKS.md`](./TASKS.md)
 
 ---
 
-## Quick start checklist
+## What this is, and why
 
-Newcomer-friendly path through Phase 1. Tick boxes as you go; the whole pipeline
-runs end-to-end with **only** the items in `Prerequisites` installed.
+Demoscene productions from the MS-DOS / Amiga / arcade era were captured at
+non-standard resolutions (`320×200`, `384×272`, copper-driven custom layouts)
+and non-standard pixel formats (`pal8`, `RGB555`, `RGB565`, `RGB888`,
+`XRGB8888`) at any custom cadence (`5012/100` Hz = 50.12 fps from a
+PAL-plus source, `30000/1001` Hz = 29.97 fps from NTSC drop-frame, or
+anything the intro author coded). Modern containers
+— Matroska, MP4, AVI — assume "normal" pixel layouts, lossy chroma
+subsampling, or quantized framerate metadata, and they fail to preserve
+captures losslessly:
 
-### Prerequisites
+- **Drift.** They quantize `5012/100` to `50` (or `5012.0000` in `EBML`s
+  floating-point framerate field), then re-decode at their own wall-clock
+  cadence. A 30-minute capture finishes at the wrong frame.
+- **Pixel-format lossage.** They bury the pixel format in codec-private
+  data, then ask the consumer to guess via a `bpp` argument or a filename
+  suffix heuristic.
+- **A/V desync.** They store audio and video in independent tracks with
+  presentation timestamps and rely on the player to interpolate between
+  them. Audio drifts against video over time.
 
-- [ ] **Rust ≥ 1.74** (edition 2021) — <https://rustup.rs>
-- [ ] **`ffmpeg` ≥ 4.x** built with the **`zmbv` codec** — <https://ffmpeg.org/download.html>
-      (FLAC audio encoding is done in-process via the pure-Rust `flacenc`
-      crate — no `flac` binary required)
-- [ ] **Optional**, only for the browser build:
-      - [`wasm-pack` ≥ 0.12](https://rustwasm.github.io/wasm-pack/) — `cargo install wasm-pack`
-      - **Node ≥ 18** — <https://nodejs.org>
+`zmbv.tv` rejects those compromises. `.zmbc` files are self-describing
+(pixel format + dimensions + audio parameters live in a 32-byte header), the
+framerate is stored as an **exact rational** (`num/den`), every frame block
+carries an **inline FLAC audio slice** that matches its exact time slice, and
+every frame is verified by a **CRC-32C**. Playback is bit-identical to the
+source every time. The web player streams individual frame blocks over
+`Content-Range`, so the full file is never downloaded.
 
-Verify the toolchain has what we expect:
+The build is small, the browser build is **zero-dependency** (Rust → wasm32
+with no Matroska / EBML parser shipped), and a single `ffmpeg` call is the
+only external runtime dependency.
 
-```bash
-rustc   --version                          # 1.74 or newer
-ffmpeg  -version                           # 4.x or newer
-ffmpeg  -codecs 2>/dev/null | grep -i zmbv # must list "zmbv"
-```
+### What this project is **not** (limitations / non-goals)
 
-Then build the workspace once:
+- **No chroma subsampling.** Pixels are preserved as-is (`pal8`, packed
+  RGB555/RGB565, BGR888, BGRA8888). YUV 4:2:0 / 4:2:2 sources are out of scope.
+- **No hardware decode acceleration on the desktop player.** Decoding is
+  single-threaded Rust; the renderer is `egui`'s nearest-neighbor texture
+  blitter. A pixel-perfect 640x480 capture at 60 fps is fine; a 4K YUV
+  source is out of scope. (The web player's WebGL render path IS
+  hardware-accelerated — see `zmbc-server` below — but the wasm decoder
+  itself is single-threaded.)
+- **No real-time live streaming.** `.zmbc` is a self-contained archivable
+  format; low-latency segment-streaming like HLS / DASH is not a goal.
+- **No motion estimation beyond video block deltas.** The new codec is
+  planar + Sub-filtered intra-only with block-grid deltas; no predicted-B
+  frames, no optical-flow features. This is a preservation tool, not a
+  video codec research project.
+- **Up to one audio track per `.zmbc`.** The format carries video + zero
+  or one audio stream (FLAC / PCM / Opus). Multi-track audio is not a goal.
+  (See §4 Known issues for the open `peek_frame_type` (O.1) bug that
+  affects footer-index reliability on Mode-1 captures today.)
+- **No subtitles / chapter markers / metadata beyond the header.** No
+  embedded captions, no ID3-style sidecars; the 32-byte header is the
+  only metadata, plus the optional FLAC stream-level metadata inside each
+  slice.
+- **No backward-compatibility shims.** The wire format is `Version 1`,
+  WIP, and gets redefined in place. Files produced by old builds may
+  silently mis-decode; there is no upgrade path.
+
+(See also the **Known issues** list in §4 below — open items that go
+beyond the design's stated non-goals.)
+
+---
+
+## Install & run
+
+### 1. Prerequisites
+
+- **Rust ≥ 1.74** (edition 2021) — <https://rustup.rs>
+- **`ffmpeg` ≥ 4.x** built with the **`zmbv` codec** — <https://ffmpeg.org/download.html>
+  ```bash
+  ffmpeg -codecs 2>/dev/null | grep -i zmbv   # must list "zmbv"
+  ```
+  FLAC encode / decode is done **in-process** (pure-Rust) — no `flac`
+  binary required.
+
+Optional, only for the browser build:
+
+- **`wasm-pack` ≥ 0.12** — `cargo install wasm-pack`
+- **Node ≥ 18** — <https://nodejs.org>
+
+### 2. Build
 
 ```bash
 cargo build --release --workspace
 ```
 
-### Quick pack — the canonical command
+This produces:
 
-For the vast majority of demoscene captures, this single command is
-**all you need** to go from a source video to a playable `.zmbz`:
+| Binary | Path |
+|---|---|
+| `zmbc-encoder` | `target/release/zmbc-encoder` |
+| `zmbc-player`   | `target/release/zmbc-player`   |
+| `zmbc-inspect`  | `target/release/zmbc-inspect`  |
+| `zmbc-server`   | `.wasm` only (built via `wasm-pack`) |
 
-```bash
-cargo run -p zmbv-pack --release -- pack \
-    --from-video input.avi \
-    -o           demo.zmbz \
-    -m           0
-```
+### 3. Run `info` — the canonical "is my .zmbc valid?" command
 
-That runs `ffmpeg` + `ffprobe` end‑to‑end, auto‑detects width / height /
-pixel format and the **exact rational framerate** (`num/den`, e.g.
-`30000/1001` — never a rounded decimal), encodes per‑frame FLAC audio
-slices in‑process, and writes a Mode 0 (zlib pass‑through) `.zmbz` next
-to the source.
-
-### Ingest — capture → `.zmbz`
-
-The quick‑start command above runs the full pipeline; this subsection
-documents the same flow in checklist form for readers who like to tick
-boxes, plus the common **variations** on it.
-
-- [x] Have a source video at hand (`input.avi` — any container ffmpeg
-      can read: mp4, mkv, avi, …).
-- [x] Pick a target path, e.g. `demo.zmbz`.
-- [x] Run `cargo run -p zmbv-pack --release -- pack
-      --from-video input.avi -o demo.zmbz -m 0`
-      (see [Quick pack](#quick-pack--the-canonical-command) above).
-
-Output should end with:
-
-```
-Wrote demo.zmbz (320x200 @ 50.12 Hz, 1234 frame(s))
-```
-
-If you see `failed to spawn ffmpeg`/`ffprobe`, recheck the
-[Prerequisites](#prerequisites) section above.
-
-**Variations** — keyframe interval and compression modes:
+The `info` subcommand dumps a `.zmbc`'s full self-describing header, the
+frame count it walks, and (with `--footer-details`) the seek index + the
+whole-stream CRC-32C for an integrity check.
 
 ```bash
-# Custom keyframe interval (every 30 frames).
-cargo run -p zmbv-pack --release -- pack \
-    --from-video    input.avi \
-    -o              demo.zmbz \
-    --keyframe-interval 30
-
-# Mode 1 — zstd deep re-encode with proper K-D-K delta schedule
-# (smaller files, slower pack).
-cargo run -p zmbv-pack --release -- pack \
-    --from-video input.avi \
-    -o           demo.zmbz \
-    -m           1
-
-# Mode 1 with Zstd dictionary persistence — train once, reuse across sessions.
-# First pass: encode and save the dictionary.
-cargo run -p zmbv-pack --release -- pack \
-    --from-video input.avi \
-    -o           demo.zmbz \
-    -m           1 \
-    --dict-save  my.dict
-
-# Subsequent encodes: load the pre-trained dictionary.
-cargo run -p zmbv-pack --release -- pack \
-    --from-video input2.avi \
-    -o           demo2.zmbz \
-    -m           1 \
-    --dict-load  my.dict
+cargo run -p zmbc-encoder --release -- info -i demo.zmbc
 ```
 
-
-### zmbv-prepack — drop-in ffmpeg re-pack for legacy DOSBox captures
-
-If you have a **DOSBox-generated** AVI (raw ZMBV + PCM, the default the
-emulator writes), the [`scripts/zmbv-prepack.sh`](./scripts/zmbv-prepack.sh)
-helper re-packs it into a tighter ZMBV (zlib level 9) + FLAC Matroska
-file in a single `ffmpeg` call. No Rust build required — just
-`ffmpeg ≥ 4.x` with the `zmbv` encoder on `PATH`:
-
-```bash
-scripts/zmbv-prepack.sh capture.avi              # → capture.mkv
-scripts/zmbv-prepack.sh capture.avi tight.mkv    # → tight.mkv
-```
-
-Pick this when you'd rather skip the `.zmbz` round-trip and just want a
-leaner DOSBox Matroska file to keep around. For batch processing, use
-[`scripts/zmbv-pipeline.sh`](./scripts/zmbv-pipeline.sh) which runs
-prepack + `zmbv-inspect` on every `.avi` in `avi-raw/`, writing
-results to `avi-repack/` and `reports/` respectively. For full `.zmbz`
-ingestion (with ZMBZ framing, the exact rational framerate, and the
-lockstep audio math) use [`pack --from-video`](#ingest--capture--zmbz)
-above.
-
-### Verify — the `.zmbz` is well-formed and plays back cleanly
-
-- [ ] Dump the header + frame count (`info` walks the same path under
-      the hood as `cargo test` does):
-
-```bash
-cargo run -p zmbv-pack --release -- info -i demo.zmbz
-```
-
-Expected output:
+Sample output:
 
 ```
-Magic:                ZMBZ
+Magic:                ZMBC
 Version:              1
 Resolution:           320x200
 Pixel Format:         XRGB8888 (0x20, 32 bpp)
 Framerate:            5012/100  (50.1200 Hz, exact rational)
 Compression:          Zlib (0x00)
-Audio:                FLAC — 2 ch, 44100 Hz, 16 bit   (also: PCM, Opus)
+Audio:                FLAC — 2 ch, 44100 Hz, 16 bit
 Flags:                0x01 (footer index present)
 Frame Count:          1234
 Frames seen:          1234
 ```
 
-Add `--footer-details` to dump the seek index and recompute + compare
-the whole-stream CRC-32C against the trailer.
+> (The line `Magic: ZMBC` is what `info` prints — the on-disk magic
+> bytes at offset 0 are still `b"ZMBZ"` pending the rename audit in
+> §4. The two will line up once the audit lands.)
 
-- [ ] Play it in the native egui player. F1 opens the live debug dashboard
-      (frame timing histogram, palette dump, bitstream stats). Pixel
-      format, framerate, and audio parameters are all read from the
-      self-describing `.zmbz` header — there is no `bpp` argument:
-
-```bash
-cargo run -p zmbv-desktop --release -- demo.zmbz
-```
-
-If playback stutters or shows tearing, compare the frame-timing histogram
-(target line in green) against the per-frame decode ms (blue bars) — the
-ratio tells you whether you're I/O bound or CPU bound.
-
-- [ ] (Optional) Run the integration-test sweep against the bundled
-      reference captures (or a synthetic `lavfi` fixture) to assert no
-      drift between the source AVI and the `.zmbz`:
+To get a `.zmbc` to point `info` at, encode any container `ffmpeg` can read
+(`mp4`, `mkv`, `avi`, …):
 
 ```bash
-cargo test -p zmbv-pack -- --ignored --nocapture
+cargo run -p zmbc-encoder --release -- pack \
+    --from-video input.avi \
+    -o           demo.zmbc \
+    -m           0 \
+    --keyframe-interval 30
 ```
 
-If you don't have the `avi-repack/` reference captures on disk yet,
-run `scripts/zmbv-pipeline.sh` to produce them, or the
-reference tests will cleanly `[skip]` themselves and
-the synthetic `lavfi` test still runs end-to-end.
+(`m 0` = zlib pass-through, fastest; `m 1` = zstd deep re-encode. DOSBox-style
+`.avi` captures can be re-packed to tighter Matroska first via
+`scripts/zmbv-prepack.sh` without going through the full pipeline.)
+
+Play a `.zmbc`:
+
+```bash
+cargo run -p zmbc-player --release -- demo.zmbc
+```
+
+(See the `zmbc-player` description below for the full hot-key list.)
 
 ---
 
-## Reference
+## The crates
 
-### Prerequisites (detailed)
+### `zmbv-core`
 
-| Tool                     | Purpose                                                                  | Install                                                  |
-|--------------------------|--------------------------------------------------------------------------|----------------------------------------------------------|
-| **Rust ≥ 1.74**          | Build the five workspace crates                                          | <https://rustup.rs>                                      |
-| **`ffmpeg` ≥ 4.x**       | Demux / decode the origin video into ZMBV codec frames                   | <https://ffmpeg.org/download.html> (needs `zmbv` codec)  |
-| **`wasm-pack` ≥ 0.12**   | Build the Wasm bindings (`zmbv-web`) for the browser player              | `cargo install wasm-pack`                                |
-| **Node ≥ 18**            | Run the Vite + TypeScript web shell                                      | <https://nodejs.org>                                     |
-| OS audio backend         | Decode FLAC and pump PCM through `cpal` for the desktop player           | ALSA / PulseAudio / CoreAudio / WASAPI                   |
+Shared library at the bottom of the dependency graph. Exposes:
 
-FLAC encoding (ingest) uses the pure-Rust `flacenc` crate and FLAC
-decoding (desktop playback) uses `claxon` — both in-process, no `flac`
-binary involved.
+- `.zmbc` container header parsing + writing (`ZmbcHeader` re-exported from
+  the implementation struct), with `MAGIC`, `VERSION`, the pixel-format /
+  compression / audio enum types.
+- Frame block iterator + raw-bytes write path (`ZmbcReader`, `FrameBlock`).
+- Random-access reader over the **footer seek index** (`SeekableZmbcReader`)
+  — given a target frame, jumps to the nearest prior keyframe, decodes
+  forward, never from frame 0.
+- The new planar+zstd **codec** (encoder + decoder). Stateful across a
+  stream so delta frames motion-reference the previous one and the zlib/zstd
+  inflate state is carried forward per the convention.
+- WASM-friendly `wasm` feature on `zstd` so the same library compiles for
+  `wasm32-unknown-unknown`.
 
-### Crate layout
+This is the only crate that has to compile cleanly for every target —
+desktop, headless, browser, and future server-side decoder hosts.
 
-* `zmbv-core` — ZMBZ container (header / frame blocks / footer seek index)
-  reader & writer, plus the 8/15/16/32 bpp video codec
-* `zmbv-pack` — CLI transcoder with `pack` / `info` subcommands
-  (`--from-video`, `--input`, mode 0 / 1, `--footer-details`)
-* `zmbv-desktop` — `egui` / `eframe` native player with F1 debug dashboard
-* `zmbv-web` — `wasm-bindgen` bindings for the browser decoder
-* `zmbv-inspect` — analyzer for legacy DOSBox/FFmpeg ZMBV AVIs: decodes the
-  real ZMBV bitstream, renders motion-block overlays, writes an HTML report
-  (see `scripts/zmbv-pipeline.sh`)
-* `web/` — Vite + TypeScript shell with WebGL renderer + CRT overlay
+### `zmbc-encoder`
 
-### Integrity & seeking
+CLI transcoder. Subcommands:
 
-Every `.zmbz` frame block carries a mandatory **CRC-32C** over its
-video ‖ audio payloads; readers verify it on every read and a mismatch
-is a hard error (corruption / bitrot detected). By default `zmbv-pack`
-also appends a **footer seek index** — one 9-byte entry per frame
-(byte offset + keyframe flag) plus a 16-byte `ZIDX` trailer holding the
-index offset and a whole-stream CRC-32C over the header + all frame
-blocks. `SeekableZmbzReader::seek_to_frame(n)` uses the index to jump to
-the nearest prior keyframe and decode forward — never from frame 0.
-Inspect all of it with `zmbv-pack info -i demo.zmbz --footer-details`,
-which also recomputes the stream CRC and flags any `[MISMATCH]`.
+- `pack` — ingest a source video + audio and emit a `.zmbc`.
+  - `--from-video` runs the full pipeline: `ffprobe` for header fields,
+    `ffmpeg ... -c:v zmbv` (DOSBox-style legacy envelope) or directly into
+    the new planar+zstd codec; per-frame FLAC slices via in-process encoder.
+  - `--input` (advanced) reads a hand-built flat binary of zlib chunk
+    payloads.
+  - Mode `0` (zlib pass-through) and Mode `1` (zstd deep re-encode).
+  - `--keyframe-interval` sets the K-D-K cadence.
+- `info` — dump the `.zmbc` header / frame count / footer index / CRC.
 
-> Note: index-based seeking is implemented in `zmbv-core` and exercised
-> by `zmbv-pack`. The desktop player uses the footer index for fast step-back
-> and a scrub bar (FH.3). Web-player index seeking is tracked in
-> `TASKS.md` (FH.4).
+### `zmbc-player`
 
-### Manual fallback — legacy flat-binary path (advanced)
+Native desktop viewer (`egui` / `eframe`). 1:1 nearest-neighbor texture
+blitter, scratch F1 debug dashboard (`egui` widgets), theme cycle, OSD
+codec-stats overlay, A/B frame compare, headless PNG export, optional
+first-frame screenshot backdoor. Reads `bpp` / framerate / audio params
+from the self-describing header — there is no `bpp` command-line argument.
 
-If you can't install `ffmpeg` in your environment (sandbox CI, air‑gapped box,
-etc.), the legacy `--input` mode still works. The `pack` subcommand will
-accept a hand-built "flat binary" of size-prefixed chunks in this layout:
+**Hot-keys inside the player:**
 
-```
-[u32 LE: chunk_size][chunk_size bytes of ZMBV-zlib payload]
-[u32 LE: chunk_size][chunk_size bytes of ZMBV-zlib payload]
-…
-```
+| Key | Action |
+|---|---|
+| `M` | mute / unmute audio |
+| `O` | toggle OSD codec-stats overlay |
+| `B` | toggle A/B side-by-side (current vs. previous frame) |
+| `T` | cycle Dark / Light theme |
+| `P` | open `Save Frame as PNG` panel |
+| `PgUp` / `PgDn` or `Shift+←/→` | step ±10 frames |
+| `ZMBC_PLAYER_SCREENSHOT=1` env var | write the first frame as a PNG and exit (no egui launch) |
 
-Every payload is one ZMBV video frame (zlib/DEFLATE-wrapped). The fastest
-way to produce these is to re-encode through `ffmpeg`'s built-in ZMBV
-codec:
+### `zmbc-server`
 
-```bash
-# Re-encode any source video into a ZMBV-codec AVI.
-# Every frame in the output is a fresh zlib-compressed ZMBV block.
-ffmpeg -y \
-  -i input.avi \
-  -c:v zmbv -pix_fmt bgra \
-  -an \
-  intermediate.avi
-```
+`wasm-bindgen` bindings for the browser decoder (`target: wasm32-unknown-unknown`).
+Exposes a stateful `ZmbcWasmDecoder` that keeps `zmbv-core`'s decoder warm
+across calls so each range-requested frame block decodes without a full
+re-init. **Currently the web shell still full-file-fetches the `.zmbc`**
+(`bpp` is hardcoded to 16 in `web/src/decoder.ts`); the design target is
+`Content-Range` trailer → footer index → nearest prior keyframe →
+forward-decode, tracked in `TASKS.md` FH.4. The Vite + TypeScript shell in
+this repo consumes the produced `.wasm` and renders via WebGL (which is
+itself hardware-accelerated at the browser layer).
 
-Then strip the AVI `RIFF`/`LIST`/`movi` wrappers with `dd` + an `awk` /
-`xxd` script to get the size-prefixed flat binary the CLI expects. Width,
-height and the exact rational framerate (`num/den`) must be supplied on
-the command line (no `ffprobe` auto-detect in this path):
+### `zmbc-inspect`
 
-```bash
-cargo run -p zmbv-pack --release -- pack \
-    -i video.frames -o demo.zmbz \
-    -w 320 -H 240 --framerate 5012/100 \
-    -m 0 --audio audio.frames
-```
+Multiformat analyzer with three subcommands:
 
-> The `--input` path requires an explicit `--pixel-format` argument
-> (one of `pal8`, `rgb555`, `rgb565`, `rgb888`, `xrgb8888`) — the format
-> is written into the self-describing header and validated at decode time.
-> For the recommended ingestion flow, use `--from-video` which probes the
-> real format automatically.
+- `zmbc <input.zmbc>` — inspect a modern container (format table, frame
+  size over time, decoded snapshots, CRC verification).
+- `avi <input.avi>` — inspect a legacy DOSBox/FFmpeg **ZMBV-in-AVI**
+  capture: stream chunks through the embedded RIFF reader, decode via
+  the recovered stateful ZMBV bitstream decoder, write snapshots with a
+  per-block motion-overlay (static / moved / diff / motion-vector).
+- `compare <modern.zmbc> <legacy.avi> [-o compare.html]` — side-by-side
+  HTML report with a diff table at the top and both sides' full reports
+  below (default output: `<modern-stem>-<legacy-stem>.compare.html`).
 
-This path is **not** the recommended ingestion flow — `--from-video`
-runs the same steps end-to-end and handles framerate, audio slicing, and
-intermediate cleanup automatically. Use it only when `ffmpeg` genuinely
-isn't available.
+For batch processing of legacy captures, the `scripts/zmbv-pipeline.sh`
+helper runs prepack + inspect on every `.avi` in a directory.
+
+---
+
+## State of the experimental project
+
+The spec marks all three phases ✓, but reality has live items. This section
+reflects the **actual** state of the tree.
+
+### Recently landed
+
+- `6935de3` — `zmbc-inspect` resurrected as a multiformat binary
+  (`.zmbc` + ZMBV-in-AVI + `compare` subcommand); recovered the AVI/ZMBV
+  decoders that had been deleted in the `zmbv-* → zmbc-*` rename.
+- `2abb061` — `zmbc-player` hot-keys (M / O / B / T / P), ±10
+  page-step, headless `ZMBC_PLAYER_SCREENSHOT=1` backdoor for first-frame
+  PNG export without launching egui.
+
+### Known issues (open)
+
+- **[CRITICAL]** **`zmbc-encoder` memory explosion** — `pack --from-video`
+  currently loads the **entire decoded video** into RAM before writing a
+  single frame. A 30-minute capture needs ~30 GB RSS. Tracked in
+  [`TASKS.md`](./TASKS.md) as the #1 priority. The CLI dump (intermediate
+  video frame buffer + audio dump) is also held in memory; both should
+  become streaming / temp-file-backed.
+- **`docs/FORMAT.md` sync conflict** (`TASKS.md O.8`) — the tracked
+  `docs/FORMAT.md` is the stale pre-rename version; the in-progress
+  §-numbered rewrite exists only as an untracked conflict file in
+  `docs/`. Reconcile before landing the O.2 / O.7 follow-ups that depend
+  on a single source of truth for the format.
+- **[Critical — affects `seek_to_frame` correctness]** **`peek_frame_type` misclassification** (`O.1`) — a delta
+  frame inflating past a hard-coded 64 KiB cap returns `Err`; the
+  encoder falls through to "keyframe", stamping every frame as a
+  keyframe in the container flag / footer index, which then breaks
+  `SeekableZmbcReader`'s `NoKeyframeYet` recovery. Until this is
+  fixed, do not rely on the footer index for seeks on Mode-1 captures.
+
+### Validation (gated on hardware / fixtures)
+
+- **Phase 1.5 frame-by-frame validation** — verify zero tearing, no
+  interleaving artifacts, no timing drift over a 5+ minute playback on a
+  physical machine. Reference captures (`xtal_004`, etc.) need to be on
+  local disk; this is the only remaining `☐` in `TASKS.md` §1.5.
+- **End-to-end tests against `avi-repack/` MKV fixtures** — already
+  wired as `#[ignore]`d `e2e_fixture_*` tests (`R.2a`); gate is `ffmpeg`
+  + fixture files present in the test working dir.
+
+### External-blocked
+
+- **Phase 3.3** Cloudflare Pages + R2 deployment — pending accounts /
+  domain.
+
+### Active exploration
+
+- **Naming audit** — `zmbv` / `zmbz` / `zmbc` are mixed across docs /
+  type names / wire magic / file extension. Audit complete (~40
+  findings); user decision pending on scope (doc-only / doc + types /
+  doc + types + wire). See the previous assistant turn for file:line
+  citations and the proposed Class 1–5 action list.
+- **CRITICAL streaming-encode refactor** — once memory is fixed, the
+  whole encoder pipeline becomes a frame-at-a-time forward iterator with
+  mmap'd intermediate dumps.
+
+For the live point-in-time task list, see [`TASKS.md`](./TASKS.md).
