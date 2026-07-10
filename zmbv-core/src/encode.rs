@@ -156,6 +156,15 @@ pub fn sort_palette_by_luma(palette: &[u8; 768], indices: &[u8]) -> Option<([u8;
     Some((new_palette, remapped))
 }
 
+pub fn sort_palette_by_luma_with_map(palette: &[u8; 768]) -> ([u8; 768], [u8; 256]) {
+    let indices: Vec<u8> = (0u8..=255).collect();
+    let (sorted, map) = sort_palette_by_luma(palette, &indices)
+        .expect("sort_palette_by_luma_with_map: indices 0..255 always non-empty");
+    let mut map_arr = [0u8; 256];
+    map_arr.copy_from_slice(&map);
+    (sorted, map_arr)
+}
+
 // ── ZmbvEncoder ───────────────────────────────────────────────────────────
 
 /// Stateful ZMBV encoder tracking previous frame + 8 bpp palette.
@@ -174,6 +183,8 @@ pub struct ZmbvEncoder {
     have_keyframe: bool,
     /// Optional pre-trained Zstd dictionary bytes for Mode 1 compression.
     zstd_dict: Option<Vec<u8>>,
+    /// Zstd compression level (0 = default).
+    zstd_level: i32,
 }
 
 impl ZmbvEncoder {
@@ -200,6 +211,7 @@ impl ZmbvEncoder {
             palette: [0u8; 768],
             have_keyframe: false,
             zstd_dict: None,
+            zstd_level: 0,
         }
     }
 
@@ -225,6 +237,15 @@ impl ZmbvEncoder {
     pub fn set_zstd_dictionary(&mut self, dict: Vec<u8>) {
         self.zstd_dict = Some(dict);
     }
+
+    pub fn set_zstd_level(&mut self, level: i32) {
+        self.zstd_level = level;
+    }
+
+    /// Begin a new Group of Pictures (GOP). In the current one-shot
+    /// compression approach this is a no-op; future streaming zstd
+    /// compressors will reset their state here.
+    pub fn begin_gop(&mut self) {}
 
     /// Validate that `pixels` matches the encoder's declared dimensions
     /// and bpp.
@@ -324,7 +345,30 @@ impl ZmbvEncoder {
             // RGB888 or XRGB8888: planarize R,G,B, then try sub on/off.
             let body = planarize_pixels(raw_pixels, self.bppb);
             let mut body_sub = body.clone();
-            sub_filter_plane(&mut body_sub, self.width as usize, self.height as usize);
+            // PNG-Sub per-row on EACH plane separately — each plane
+            // is `n = width × height` bytes and walks `height` rows of
+            // `width` bytes, so `sub_filter_plane` cannot be called on
+            // the concatenated 3*n buffer (it would only filter the
+            // first n bytes — the R plane — and the decoder's
+            // reverse-sub on planes 2 and 3 would garble G and B).
+            // The decoder reverses sub on R, G, B individually
+            // (`decode.rs::decode_keyframe`), so the encoder must
+            // match that and produce sub-filtered planes consistently.
+            sub_filter_plane(
+                &mut body_sub[0..n],
+                self.width as usize,
+                self.height as usize,
+            );
+            sub_filter_plane(
+                &mut body_sub[n..2 * n],
+                self.width as usize,
+                self.height as usize,
+            );
+            sub_filter_plane(
+                &mut body_sub[2 * n..3 * n],
+                self.width as usize,
+                self.height as usize,
+            );
 
             let chunk_no_sub = {
                 let mut inner = Vec::with_capacity(1 + body.len());
@@ -954,6 +998,69 @@ mod tests {
         let expected_green = raw_to_rgba(&f1, 8, &palette);
         assert_eq!(d0.pixels, expected_red, "keyframe must be all red");
         assert_eq!(d1.pixels, expected_green, "delta must be all green");
+    }
+
+    // ── FH.6: sub-filter MUST be applied to every plane, not just R ─
+    //
+    // These tests use a smoothly-monotonic pixel byte sequence so
+    // `chunk_sub` is unambiguously the smaller of the two candidates the
+    // encoder trials — without this, the existing
+    // `rgb888_planar_keyframe_round_trips_pixel_exact` test happens to
+    // land on the no-sub branch for its `% 251` data, leaving the
+    // sub-on-multiplane bug unobserved. With a strict-gradient input,
+    // byte[i] − byte[i−1] = 1 for every plane, sub compresses far
+    // smaller than no-sub, so the encoder *must* emit the
+    // SUB_FILTER_FLAG chunk — and the round-trip must come back
+    // pixel-exact across all three planes.
+
+    #[test]
+    fn rgb888_sub_filter_round_trips_pixel_exact() {
+        // 32×32 RGB888 with a strict-gradient (byte[i] mod 256). Per
+        // plane every adjacent diff is exactly 1 (mod 256), so the
+        // sub-filtered payload compresses to a tiny constant, far
+        // smaller than the no-sub variant — guaranteeing the encoder
+        // emits chunk_sub and the SUB_FILTER_FLAG bit is set.
+        let (w, h) = (32u16, 32u16);
+        let bppb = 3usize;
+        let n = w as usize * h as usize * bppb;
+        let f0: Vec<u8> = (0..n).map(|i| (i & 0xFF) as u8).collect();
+
+        let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Rgb888, CompressionType::Zlib);
+        let kf = enc.encode_keyframe(&f0, None).unwrap();
+        let mut dec = ZmbvDecoder::new(w, h, 24);
+        let d0 = dec.decode(&kf, CompressionType::Zlib).unwrap();
+
+        let expected = raw_to_rgba(&f0, 24, &[0u8; 768]);
+        assert_eq!(
+            d0.pixels, expected,
+            "RGB888 sub-filtered keyframe must round-trip pixel-exact (forces sub on every plane)"
+        );
+    }
+
+    #[test]
+    fn xrgb8888_sub_filter_round_trips_pixel_exact() {
+        // Same strict-gradient input for XRGB8888; forces sub-emission
+        // and ensures the encoder sub-filters all three planes (the
+        // previous implementation only sub-filtered the first plane,
+        // garbling G and B on every decoded keyframe).
+        let (w, h) = (32u16, 32u16);
+        let pixels_xrgb: Vec<u8> = (0..w as usize * h as usize)
+            .flat_map(|i| {
+                let g = (i & 0xFF) as u8;
+                [g, g.wrapping_add(1), g.wrapping_add(2), 0x00]
+            })
+            .collect();
+
+        let mut enc = ZmbvEncoder::new(w, h, PixelFormat::Xrgb8888, CompressionType::Zlib);
+        let kf = enc.encode_keyframe(&pixels_xrgb, None).unwrap();
+        let mut dec = ZmbvDecoder::new(w, h, 32);
+        let d0 = dec.decode(&kf, CompressionType::Zlib).unwrap();
+
+        let expected = raw_to_rgba(&pixels_xrgb, 32, &[0u8; 768]);
+        assert_eq!(
+            d0.pixels, expected,
+            "XRGB8888 sub-filtered keyframe must round-trip pixel-exact (forces sub on every plane)"
+        );
     }
 
     // ── FH.6: planar + sub keyframe round-trip tests ────────────────────
