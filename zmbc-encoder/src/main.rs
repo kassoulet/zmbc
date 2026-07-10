@@ -137,19 +137,10 @@ enum Commands {
         #[arg(long, value_name = "N", default_value = "0")]
         keyframe_interval: usize,
 
-        /// Save a trained Zstd dictionary to this path after encoding
-        /// (Mode 1 only; ignored for Mode 0).
-        #[arg(long, value_name = "PATH")]
-        dict_save: Option<String>,
-
-        /// Use a pre-trained Zstd dictionary from this path for Mode 1
-        /// compression (ignored for Mode 0).
-        #[arg(long, value_name = "PATH")]
-        dict_load: Option<String>,
-
-        /// Zstd compression level (0–22, default 3). 0 = library default.
-        /// Only used with --mode 1.
-        #[arg(long, default_value = "3")]
+        /// Zstd compression level (0–22, default 19). 0 is mapped to 19
+        /// inside the encoder so plain `--mode 1` actually compresses tighter
+        /// than libzstd's default (level 3). Only used with --mode 1.
+        #[arg(long, default_value = "19")]
         zstd_level: i32,
     },
 
@@ -188,8 +179,6 @@ fn main() {
             mode,
             no_footer_index,
             keyframe_interval,
-            dict_save,
-            dict_load,
             pixel_format,
             force_pal8,
             zstd_level,
@@ -206,8 +195,6 @@ fn main() {
             mode,
             no_footer_index,
             keyframe_interval,
-            dict_save.as_deref(),
-            dict_load.as_deref(),
             force_pal8,
             zstd_level,
         ) {
@@ -587,14 +574,9 @@ fn run_encode_dispatch(
     mode: u8,
     no_footer_index: bool,
     keyframe_interval: usize,
-    dict_save: Option<&str>,
-    dict_load: Option<&str>,
     force_pal8: bool,
     zstd_level: i32,
 ) -> Result<(), String> {
-    if (dict_save.is_some() || dict_load.is_some()) && mode != 1 {
-        return Err("--dict-save and --dict-load require --mode 1".into());
-    }
     if mode > 1 {
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
     }
@@ -609,8 +591,6 @@ fn run_encode_dispatch(
             no_audio,
             emit_footer,
             keyframe_interval,
-            dict_save,
-            dict_load,
             force_pal8,
             zstd_level,
         )
@@ -639,8 +619,6 @@ fn run_encode_dispatch(
             mode,
             emit_footer,
             keyframe_interval,
-            dict_save,
-            dict_load,
             zstd_level,
         )
         .map(|n| {
@@ -785,8 +763,6 @@ fn run_encode_from_video(
     no_audio: bool,
     emit_footer: bool,
     keyframe_interval: usize,
-    dict_save: Option<&str>,
-    dict_load: Option<&str>,
     force_pal8: bool,
     zstd_level: i32,
 ) -> Result<(), String> {
@@ -928,8 +904,6 @@ fn run_encode_from_video(
         interval_frames,
         probe.audio_sample_rate,
         probe.audio_channels,
-        dict_save,
-        dict_load,
         palette_for_encoder.as_ref(),
         zstd_level,
     )?;
@@ -1675,8 +1649,6 @@ fn run_encode_from_flat(
     mode: u8,
     emit_footer: bool,
     keyframe_interval: usize,
-    dict_save: Option<&str>,
-    dict_load: Option<&str>,
     zstd_level: i32,
 ) -> Result<u64, String> {
     let video_frames = read_prefixed_frames(video_path).map_err(|e| format!("video input: {e}"))?;
@@ -1759,8 +1731,6 @@ fn run_encode_from_flat(
             } else {
                 0
             },
-            dict_save,
-            dict_load,
             /* palette */ None,
             zstd_level,
         );
@@ -1921,8 +1891,6 @@ fn write_zmbz_reencode(
     interval_frames: usize,
     audio_sample_rate: u32,
     audio_channels: u8,
-    dict_save: Option<&str>,
-    dict_load: Option<&str>,
     palette: Option<&[u8; 768]>,
     zstd_level: i32,
 ) -> Result<u64, String> {
@@ -1978,12 +1946,6 @@ fn write_zmbz_reencode(
     let interval = interval_frames.max(1);
     let mut encoder = zmbv_core::ZmbzEncoder::new(width, height, pixel_format, compression);
 
-    if let Some(dict_path) = dict_load {
-        let dict_bytes =
-            std::fs::read(dict_path).map_err(|e| format!("read dict file '{dict_path}': {e}"))?;
-        encoder.set_zstd_dictionary(dict_bytes);
-        eprintln!("[zmbc-encoder] loaded zstd dictionary from '{dict_path}'");
-    }
     encoder.set_zstd_level(zstd_level);
 
     let encode_start = Instant::now();
@@ -2004,11 +1966,7 @@ fn write_zmbz_reencode(
                 .encode_delta(raw)
                 .map_err(|e| format!("frame {idx}: encode delta: {e}"))?
         };
-        // After each keyframe, start a new GOP — creates a fresh zstd
-        // bulk compressor that subsequent delta frames reuse, improving
-        // cross-frame compression via zstd's internal dictionary/LDM.
         if is_kf {
-            encoder.begin_gop();
             kf_count += 1;
             kf_total_bytes += video_payload.len();
         } else {
@@ -2070,31 +2028,6 @@ fn write_zmbz_reencode(
          mean KF {mean_kf}, mean DF {mean_df}",
         elapsed.as_secs_f64(),
     );
-
-    if let Some(save_path) = dict_save {
-        let keyframe_raws: Vec<&[u8]> = raw_frames
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i % interval == 0)
-            .map(|(_, raw)| raw.as_slice())
-            .collect();
-        if keyframe_raws.is_empty() {
-            return Err("no keyframes available to train dictionary".into());
-        }
-        if keyframe_raws.len() < 2 {
-            eprintln!("[zmbc-encoder] warning: only {} keyframe(s) — insufficient for dict training, skipping",
-                keyframe_raws.len());
-        } else {
-            let dict = zstd::dict::from_samples(&keyframe_raws, 112_640)
-                .map_err(|e| format!("zstd dict training: {e}"))?;
-            std::fs::write(save_path, &dict)
-                .map_err(|e| format!("write dict to '{save_path}': {e}"))?;
-            eprintln!(
-                "[zmbc-encoder] saved trained zstd dictionary ({} bytes) to '{save_path}'",
-                dict.len()
-            );
-        }
-    }
 
     let actual_count = reconcile_written_frame_count(
         &mut writer,
@@ -2524,10 +2457,8 @@ mod tests {
             /* mode */ 0,
             /* no footer */ false,
             /* kf int */ 0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("must supply"));
@@ -2548,10 +2479,8 @@ mod tests {
             /* mode=2 invalid */ 2,
             /* no footer */ false,
             /* kf int */ 0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         );
         assert!(r.is_err());
     }
@@ -2608,10 +2537,8 @@ mod tests {
             0,
             false,
             0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .unwrap();
 
@@ -2667,10 +2594,8 @@ mod tests {
             0,
             false,
             0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .unwrap();
         let file = File::open(&output_path).unwrap();
@@ -2715,10 +2640,8 @@ mod tests {
             0,
             false,
             0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("frame count mismatch"));
@@ -3032,10 +2955,8 @@ mod tests {
             true,
             /* footer on */ false,
             /* kf int 2 */ 2,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .expect("ingest should succeed");
         let dist = read_frame_flags_distribution(&PathBuf::from(&zmbz_out));
@@ -3071,10 +2992,8 @@ mod tests {
             0,
             /* no footer off */ false,
             /* kf int */ 2,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -3103,10 +3022,8 @@ mod tests {
             0,
             false,
             3,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -3139,10 +3056,8 @@ mod tests {
             0,
             false,
             0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -3180,9 +3095,7 @@ mod tests {
             0,
             false,
             0,
-            None,
-            None,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .unwrap();
         let mut dec = zmbv_core::ZmbzDecoder::new(w, h, PixelFormat::Rgb565.bpp());
@@ -3210,9 +3123,7 @@ mod tests {
             0,
             false,
             2,
-            None,
-            None,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .unwrap();
         let mut pixels_with_override = Vec::new();
@@ -3307,10 +3218,8 @@ mod tests {
             0,
             /* footer on */ false,
             0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .unwrap();
         (video_path_dir, out_path_dir, PathBuf::from(out_path))
@@ -3686,10 +3595,8 @@ mod tests {
             0,
             /* no footer */ true,
             0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .unwrap();
 
@@ -3872,9 +3779,7 @@ mod tests {
             0,
             false,
             0,
-            None,
-            None,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .unwrap();
         assert_eq!(count, frame_count as u64);
@@ -4034,8 +3939,8 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         run_encode_from_video(
-            avi_path, &zmbz_path, 0, true, false, 0, None, None, /* force_pal8 */ false,
-            3, // zstd_level
+            avi_path, &zmbz_path, 0, true, false, 0, /* force_pal8 */ false,
+            /* zstd_level */ 19,
         )
         .unwrap();
         let f = File::open(&zmbz_path).expect("open .zmbc");
@@ -4138,10 +4043,8 @@ mod tests {
             interval,
             0,
             0,
-            None,
-            None,
             /* palette */ None,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .expect("write_zmbz_reencode should succeed");
         assert_eq!(n, 3);
@@ -4283,10 +4186,8 @@ mod tests {
             true, // no_audio
             true, // emit_footer
             0,    // keyframe_interval (auto ~10s → all 3 frames keyframes)
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .expect("ingest should succeed");
 
@@ -4436,10 +4337,8 @@ mod tests {
             true,
             false,
             0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .expect("ingest of synth AVI failed");
         let f = File::open(&zmbz_out).expect("open .zmbc");
@@ -4527,10 +4426,8 @@ mod tests {
             false, // no_audio = false (keep FLAC audio)
             true,  // emit_footer
             /* kf int */ 0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .expect("pack dope Mode 0");
 
@@ -4582,10 +4479,8 @@ mod tests {
             false,
             true,
             0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .expect("pack dope Mode 1");
 
@@ -4628,10 +4523,8 @@ mod tests {
             false,
             true,
             0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .expect("pack squeezed");
 
@@ -4658,80 +4551,6 @@ mod tests {
 
     #[test]
     #[ignore = "needs ffmpeg + test fixtures"]
-    fn e2e_fixture_xtal_mode1_dict_roundtrip() {
-        if !ffmpeg_probe_available() {
-            eprintln!("[skip] ffmpeg/ffprobe not on PATH");
-            return;
-        }
-        let video_path = fixture_path("xtal_004_fixture.mkv")
-            .to_string_lossy()
-            .into_owned();
-        if !std::path::Path::new(&video_path).exists() {
-            eprintln!("[skip] fixture not found: {video_path}");
-            return;
-        }
-        let staging = TempDir::new("zmbv-e2e-xtal-dict");
-        let dict_path_buf = staging.path.join("xtal.dict");
-        let dict_path = dict_path_buf.to_str().unwrap();
-        let out1 = staging.path.join("xtal_no_dict.zmbc");
-        let out2 = staging.path.join("xtal_with_dict.zmbc");
-
-        // Pack Mode 1 with dict_save.
-        run_encode_from_video(
-            &video_path,
-            out1.to_str().unwrap(),
-            1,
-            false,
-            true,
-            0,
-            Some(dict_path),
-            None,
-            /* force_pal8 */ false,
-            3, // zstd_level
-        )
-        .expect("pack xtal Mode 1 + save dict");
-
-        if dict_path_buf.exists() {
-            let dict_bytes = std::fs::read(&dict_path_buf).expect("read dict");
-            assert!(!dict_bytes.is_empty(), "dict must not be empty");
-            eprintln!("[e2e-fixture] dict saved: {} bytes", dict_bytes.len());
-
-            // Pack again with dict_load.
-            run_encode_from_video(
-                &video_path,
-                out2.to_str().unwrap(),
-                1,
-                false,
-                true,
-                0,
-                None,
-                Some(dict_path),
-                /* force_pal8 */ false,
-                3, // zstd_level
-            )
-            .expect("pack xtal Mode 1 + load dict");
-
-            // Both outputs should decode successfully.
-            let (c1, _) = decode_all_frames_streaming(&out1);
-            let (c2, _) = decode_all_frames_streaming(&out2);
-            assert_eq!(c1, c2, "frame count must match");
-            assert!(c1 >= 20);
-
-            // Dict-loaded output should be smaller or same size.
-            let sz1 = std::fs::metadata(&out1).expect("stat out1").len();
-            let sz2 = std::fs::metadata(&out2).expect("stat out2").len();
-            eprintln!("[e2e-fixture] xtal no-dict={} with-dict={} bytes", sz1, sz2);
-            eprintln!("[e2e-fixture] xtal dict roundtrip OK: {} frames", c1);
-        } else {
-            eprintln!("[e2e-fixture] dict not saved (insufficient keyframes for training); verifying Mode 1 without dict still works");
-            let (c1, _) = decode_all_frames_streaming(&out1);
-            assert!(c1 >= 20);
-            eprintln!("[e2e-fixture] xtal Mode 1 (no dict) OK: {} frames", c1);
-        }
-    }
-
-    #[test]
-    #[ignore = "needs ffmpeg + test fixtures"]
     fn e2e_fixture_xtal_seek_to_last_frame() {
         if !ffmpeg_probe_available() {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
@@ -4754,10 +4573,8 @@ mod tests {
             false,
             true, // footer on → seekable
             0,
-            None,
-            None,
             /* force_pal8 */ false,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .expect("pack xtal for seek");
 
@@ -4848,10 +4665,8 @@ mod tests {
             true,
             true,
             0,
-            None,
-            None,
             /* force_pal8 */ true,
-            3, // zstd_level
+            /* zstd_level */ 19,
         )
         .expect("pal8 pack should succeed");
 

@@ -181,9 +181,10 @@ pub struct ZmbvEncoder {
     /// 256 × RGB palette (8 bpp only).
     palette: [u8; 768],
     have_keyframe: bool,
-    /// Optional pre-trained Zstd dictionary bytes for Mode 1 compression.
-    zstd_dict: Option<Vec<u8>>,
-    /// Zstd compression level (0 = default).
+    /// Zstd compression level. `0` is mapped to `19` inside `compress()`
+    /// so that a plain `--mode 1` encoder actually compresses tighter
+    /// than `CompressionType::Zlib`, instead of silently falling back
+    /// to libzstd's default of level 3.
     zstd_level: i32,
 }
 
@@ -210,8 +211,7 @@ impl ZmbvEncoder {
             prev_frame: vec![0u8; (width as usize) * (height as usize) * bppb],
             palette: [0u8; 768],
             have_keyframe: false,
-            zstd_dict: None,
-            zstd_level: 0,
+            zstd_level: 19,
         }
     }
 
@@ -231,21 +231,15 @@ impl ZmbvEncoder {
         self.have_keyframe
     }
 
-    /// Attach a pre-trained Zstd dictionary for Mode 1 compression.
-    /// When set, the encoder uses `zstd::stream::write::Encoder::with_dictionary`
-    /// instead of the one-shot `zstd::encode_all` for better compression.
-    pub fn set_zstd_dictionary(&mut self, dict: Vec<u8>) {
-        self.zstd_dict = Some(dict);
-    }
-
+    /// Set the zstd compression level used by `compress()` when this
+    /// encoder is in `CompressionType::Zstd` mode. A value of `0`
+    /// selects the project-chosen default (19) — see `compress()` for
+    /// the rationale. The level is honored on every `encode_*` call;
+    /// there is no caching of a streaming zstd state, so calls are
+    /// independent and side-effect-free.
     pub fn set_zstd_level(&mut self, level: i32) {
         self.zstd_level = level;
     }
-
-    /// Begin a new Group of Pictures (GOP). In the current one-shot
-    /// compression approach this is a no-op; future streaming zstd
-    /// compressors will reset their state here.
-    pub fn begin_gop(&mut self) {}
 
     /// Validate that `pixels` matches the encoder's declared dimensions
     /// and bpp.
@@ -261,6 +255,16 @@ impl ZmbvEncoder {
     }
 
     /// Emit a compressed inner ZMBV payload.
+    ///
+    /// For `CompressionType::Zstd` the level is taken from
+    /// `self.zstd_level`; a value of `0` is mapped to 19 (the
+    /// project-chosen "deep" level) so that a plain
+    /// `CompressionType::Zstd` encoder actually compresses tighter
+    /// than `CompressionType::Zlib`, instead of silently falling back
+    /// to libzstd's default of level 3. The previous version hardcoded
+    /// `0` (= level 3) at both call sites, which made Mode 1 files
+    /// 12–25% larger than Mode 0 on real captures (see ZSTD.md,
+    /// since replaced by the OPUS.md-removal follow-ups in TASKS.md).
     fn compress(&self, raw: &[u8]) -> Result<Vec<u8>, ZmbzError> {
         match self.compression {
             CompressionType::Zlib => {
@@ -269,18 +273,12 @@ impl ZmbvEncoder {
                 e.finish().map_err(ZmbzError::Io)
             }
             CompressionType::Zstd => {
-                if let Some(ref dict) = self.zstd_dict {
-                    // Use dictionary-aware streaming encoder for better
-                    // compression on small payloads (individual frames).
-                    let mut enc =
-                        zstd::stream::write::Encoder::with_dictionary(Vec::new(), 0, dict)
-                            .map_err(|e| ZmbzError::Io(std::io::Error::other(e)))?;
-                    enc.write_all(raw).map_err(ZmbzError::Io)?;
-                    enc.finish()
-                        .map_err(|e| ZmbzError::Io(std::io::Error::other(e)))
+                let lvl = if self.zstd_level == 0 {
+                    19
                 } else {
-                    zstd::encode_all(raw, 0).map_err(|e| ZmbzError::Io(std::io::Error::other(e)))
-                }
+                    self.zstd_level
+                };
+                zstd::encode_all(raw, lvl).map_err(|e| ZmbzError::Io(std::io::Error::other(e)))
             }
         }
     }
