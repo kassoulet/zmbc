@@ -325,10 +325,15 @@ fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
     }
     line!(
         w,
-        "Flags:                0x{:02X}{}",
+        "Flags:                0x{:02X}{}{}",
         header.flags.as_byte(),
         if header.flags.has_footer_index() {
             " (footer index present)"
+        } else {
+            ""
+        },
+        if header.flags.has_par_4_3() {
+            " (PAR 4:3)"
         } else {
             ""
         }
@@ -1956,10 +1961,17 @@ fn run_encode_from_flat(
         // `header || all frame blocks` per FORMAT §2, and the
         // header must be the FINAL on-disk header (not a
         // post-patched version).
-        flags: if emit_footer {
-            HeaderFlags::FOOTER_PRESENT
-        } else {
-            HeaderFlags::EMPTY
+        flags: {
+            let mut f = if emit_footer {
+                HeaderFlags::FOOTER_PRESENT
+            } else {
+                HeaderFlags::EMPTY
+            };
+            // T.8: auto-detect DOS 320×200 / 640×400 — set 4:3 PAR flag.
+            if (width == 320 && height == 200) || (width == 640 && height == 400) {
+                f = f.with_par_4_3(true);
+            }
+            f
         },
         audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
             AUDIO_BITS_PER_SAMPLE
@@ -2112,10 +2124,17 @@ fn write_zmbc_reencode(
         },
         framerate,
         frame_count: raw_frames.len() as u32,
-        flags: if emit_footer {
-            HeaderFlags::FOOTER_PRESENT
-        } else {
-            HeaderFlags::EMPTY
+        flags: {
+            let mut f = if emit_footer {
+                HeaderFlags::FOOTER_PRESENT
+            } else {
+                HeaderFlags::EMPTY
+            };
+            // T.8: auto-detect DOS 320×200 / 640×400 — set 4:3 PAR flag.
+            if (width == 320 && height == 200) || (width == 640 && height == 400) {
+                f = f.with_par_4_3(true);
+            }
+            f
         },
         audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
             AUDIO_BITS_PER_SAMPLE

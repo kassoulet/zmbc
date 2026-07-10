@@ -35,12 +35,15 @@ pub const VERSION: u16 = 1;
 /// | `0x12` | 4    | Framerate.num (LE u32)           |
 /// | `0x16` | 4    | Framerate.den (LE u32)           |
 /// | `0x1A` | 4    | FrameCount (LE u32; 0=streaming) |
-/// | `0x1E` | 1    | HeaderFlags (bit0=footer present)|
+/// | `0x1E` | 1    | HeaderFlags (bit0=footer, bit1=4:3 PAR)|
 /// | `0x1F` | 1    | AudioBitsPerSample               |
 pub const HEADER_SIZE: usize = 32;
 
 /// Header flag bit 0 — emit a footer index at EOF.
 pub const FLAG_FOOTER_INDEX_PRESENT: u8 = 0x01;
+/// Header flag bit 1 — display aspect ratio is 4:3 (stretched).
+/// When clear, pixels are square (1:1). Set on DOS 320×200 captures.
+pub const FLAG_PAR_4_3: u8 = 0x02;
 
 // ── PixelFormat ───────────────────────────────────────────────────────────
 
@@ -219,7 +222,8 @@ impl std::fmt::Display for Framerate {
 
 // ── HeaderFlags ───────────────────────────────────────────────────────────
 
-/// Header literal byte at offset `0x1E` — bit 0 = footer-index present.
+/// Header literal byte at offset `0x1E` — bit 0 = footer-index present,
+/// bit 1 = 4:3 pixel aspect ratio (set on DOS 320×200).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderFlags(u8);
 
@@ -241,6 +245,18 @@ impl HeaderFlags {
             Self(self.0 | FLAG_FOOTER_INDEX_PRESENT)
         } else {
             Self(self.0 & !FLAG_FOOTER_INDEX_PRESENT)
+        }
+    }
+    /// True when the display aspect ratio is 4:3 (non-square pixels).
+    /// Set on DOS 320×200 captures; clear = square 1:1 pixels.
+    pub fn has_par_4_3(self) -> bool {
+        (self.0 & FLAG_PAR_4_3) != 0
+    }
+    pub fn with_par_4_3(self, on: bool) -> Self {
+        if on {
+            Self(self.0 | FLAG_PAR_4_3)
+        } else {
+            Self(self.0 & !FLAG_PAR_4_3)
         }
     }
 }
@@ -715,11 +731,24 @@ mod tests {
     fn header_flags_helper_methods() {
         let f = HeaderFlags::EMPTY;
         assert!(!f.has_footer_index());
+        assert!(!f.has_par_4_3());
         let f = f.with_footer_index(true);
         assert!(f.has_footer_index());
         assert_eq!(f.as_byte(), FLAG_FOOTER_INDEX_PRESENT);
         let f = f.with_footer_index(false);
         assert!(!f.has_footer_index());
+        let f = f.with_par_4_3(true);
+        assert!(f.has_par_4_3());
+        assert_eq!(f.as_byte(), FLAG_PAR_4_3);
+        let f = f.with_par_4_3(false);
+        assert!(!f.has_par_4_3());
+        // Footer + PAR combined.
+        let f = HeaderFlags::EMPTY
+            .with_footer_index(true)
+            .with_par_4_3(true);
+        assert!(f.has_footer_index());
+        assert!(f.has_par_4_3());
+        assert_eq!(f.as_byte(), FLAG_FOOTER_INDEX_PRESENT | FLAG_PAR_4_3);
         let f = HeaderFlags::FOOTER_PRESENT;
         assert!(f.has_footer_index());
     }
