@@ -15,9 +15,10 @@ use flacenc::source::MemSource;
 #[cfg(test)]
 use zmbv_core::ZmbcReader;
 use zmbv_core::{
-    read_container_block, AudioCodec, CompressionType, ContainerBlock, FrameBlock, FrameFlags,
-    Framerate, GopAudioStream, GopBlock, HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader,
-    Trailer, ZmbcHeader, FOOTER_MAGIC, FOOTER_MAGIC_ZSTD, HEADER_SIZE, TRAILER_SIZE,
+    compute_pcm_frame_offsets, cumulative_samples, read_container_block, AudioCodec,
+    CompressionType, ContainerBlock, FrameBlock, FrameFlags, Framerate, GopAudioStream, GopBlock,
+    HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader, Trailer, ZmbcHeader, FOOTER_MAGIC,
+    FOOTER_MAGIC_ZSTD, HEADER_SIZE, TRAILER_SIZE,
 };
 
 // ── Shared `line!` macro ──────────────────────────────────────────────────
@@ -1454,51 +1455,13 @@ fn spawn_ffmpeg_to_pcm(
 /// Number of stereo-pair PCM samples per video frame for a given rational
 /// framerate (`num/den`) at the probed `sample_rate`. Returns 0 for invalid
 /// framerates — callers should reject those earlier.
-/// Cumulative PCM sample count after `n` video frames, using exact integer
-/// arithmetic to avoid rounding drift. For the per-frame slice, callers use
-/// `cumulative_samples(n+1) - cumulative_samples(n)`.
-fn cumulative_samples(frame_n: usize, fr: Framerate, sample_rate: u32) -> usize {
-    ((sample_rate as u128 * fr.den as u128 * frame_n as u128) / fr.num as u128) as usize
-}
-
 /// Per-frame samples (for backwards-compat in tests). Uses cumulative
 /// rounding so the per-frame delta stays within ±1 of the exact value.
+// Thin wrapper for the test helpers below — `cumulative_samples` is
+// now in `zmbv_core` (moved as part of the O.9b R.8 reader migration).
 #[allow(dead_code)]
 fn samples_per_video_frame(fr: Framerate, sample_rate: u32) -> usize {
-    if fr.num == 0 || fr.den == 0 {
-        return 0;
-    }
     cumulative_samples(1, fr, sample_rate)
-}
-
-/// Partition `total_pairs` PCM sample-pairs into per-video-frame offsets
-/// using cumulative rounding (R.8). Each offset is `(start, end)` in
-/// sample-pair indices. The last offset may be shorter than the typical
-/// per-frame span if the PCM stream has a trailing remainder.
-fn compute_pcm_frame_offsets(
-    total_pairs: usize,
-    fr: Framerate,
-    sample_rate: u32,
-) -> Vec<(usize, usize)> {
-    if fr.num == 0 || fr.den == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut n: usize = 0;
-    loop {
-        let start = cumulative_samples(n, fr, sample_rate);
-        if start >= total_pairs {
-            break;
-        }
-        let end = cumulative_samples(n + 1, fr, sample_rate).min(total_pairs);
-        out.push((start, end));
-        n += 1;
-    }
-    // Attach surplus tail to the last frame (R.8).
-    if let Some(last) = out.last_mut() {
-        last.1 = total_pairs;
-    }
-    out
 }
 
 fn encode_pcm_to_flac(pcm_le: &[u8], sample_rate: u32, channels: u8) -> Result<Vec<u8>, String> {

@@ -242,10 +242,14 @@ struct AudioEngine {
 }
 
 impl AudioEngine {
-    fn new(frames: &[zmbv_core::ContainerBlock], audio_codec: AudioCodec) -> Option<Self> {
+    fn new(
+        frames: &[zmbv_core::ContainerBlock],
+        audio_codec: AudioCodec,
+        framerate: zmbv_core::Framerate,
+    ) -> Option<Self> {
         match audio_codec {
-            AudioCodec::Flac => Self::new_flac(frames),
-            AudioCodec::Pcm => Self::new_pcm(frames),
+            AudioCodec::Flac => Self::new_flac(frames, framerate),
+            AudioCodec::Pcm => Self::new_pcm(frames, framerate),
             _ => None,
         }
     }
@@ -254,7 +258,10 @@ impl AudioEngine {
     /// frame audio. Each GOP unit contributes `frame_count` audio slices,
     /// evenly split from the per-GOP continuous PCM (last slice gets
     /// the residual samples per R.8 floor math).
-    fn new_pcm(frames: &[zmbv_core::ContainerBlock]) -> Option<Self> {
+    fn new_pcm(
+        frames: &[zmbv_core::ContainerBlock],
+        _framerate: zmbv_core::Framerate,
+    ) -> Option<Self> {
         let mut frame_audio: Vec<Vec<i16>> = Vec::new();
         let mut cur_frame: u64 = 0;
         for block in frames {
@@ -284,9 +291,9 @@ impl AudioEngine {
                     cur_frame += 1;
                 }
                 zmbv_core::ContainerBlock::Gop(_) => {
-                    // GOP PCM: assume the bytes per frame are even and evenly
-                    // split the payload. The last slice absorbs the residual
-                    // sample-pair carry.
+                    // GOP PCM: even-split (R.8 floor math requires
+                    // the sample rate which isn't available in the
+                    // PCM codec path; PCM GOPs are uncommon).
                     if payload.len() % 2 != 0 {
                         eprintln!(
                             "PCM GOP at frame {cur_frame}: payload size {} not multiple of 2",
@@ -324,7 +331,10 @@ impl AudioEngine {
     /// FLAC payload: per-frame FLAC slice in legacy format; per-GOP
     /// continuous FLAC stream in O.9b. Decode each FLAC stream
     /// independently and split into K per-frame audio slices for GOPs.
-    fn new_flac(frames: &[zmbv_core::ContainerBlock]) -> Option<Self> {
+    fn new_flac(
+        frames: &[zmbv_core::ContainerBlock],
+        framerate: zmbv_core::Framerate,
+    ) -> Option<Self> {
         let mut frame_audio: Vec<Vec<i16>> = Vec::new();
         let mut sample_rate: u32 = 44100;
         let mut channels: u16 = 2;
@@ -350,15 +360,25 @@ impl AudioEngine {
                     if k == 1 {
                         frame_audio.push(samples);
                     } else {
-                        // GOP: split the decoded PCM evenly across K frames.
-                        // Last slice absorbs any residual carry.
-                        let samples_per_frame = samples.len() / k;
+                        // GOP: use R.8 floor math to derive per-frame
+                        // sample boundaries from the header's exact rational
+                        // framerate instead of a naive even-split.
                         for f in 0..k {
-                            let start = f * samples_per_frame;
+                            let start_samples = zmbv_core::cumulative_samples(
+                                cur_frame as usize + f,
+                                framerate,
+                                sr,
+                            );
+                            let end_samples = zmbv_core::cumulative_samples(
+                                cur_frame as usize + f + 1,
+                                framerate,
+                                sr,
+                            );
+                            let start = (start_samples * ch as usize).min(samples.len());
                             let end = if f == k - 1 {
                                 samples.len()
                             } else {
-                                (f + 1) * samples_per_frame
+                                (end_samples * ch as usize).min(samples.len())
                             };
                             frame_audio.push(samples[start..end].to_vec());
                         }
@@ -628,7 +648,7 @@ impl PlayerApp {
             return Err("file contains no frames".into());
         }
 
-        let audio = AudioEngine::new(&frames, header.audio_codec);
+        let audio = AudioEngine::new(&frames, header.audio_codec, header.framerate);
 
         // Build keyframe_indices as cumulative frame offsets where each
         // keyframe-bearing unit begins. For Frame variants every block

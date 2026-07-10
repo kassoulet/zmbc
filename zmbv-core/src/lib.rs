@@ -52,3 +52,51 @@ pub use seekable::SeekableZmbcReader as SeekableZmbzReader;
 /// Trailer magic for zstd-compressed indexes (same value as FOOTER_MAGIC
 /// in the current format; reserved for future format evolution).
 pub const FOOTER_MAGIC_ZSTD: [u8; 4] = FOOTER_MAGIC;
+
+// ── R.8 Lockstep audio math ─────────────────────────────────────────────
+
+/// Cumulative PCM sample count after `frame_n` video frames, using exact
+/// integer arithmetic to avoid rounding drift (R.8 floor math).
+///
+/// For the per-frame slice, callers use
+/// `cumulative_samples(n+1, fr, sample_rate) - cumulative_samples(n, fr, sample_rate)`.
+///
+/// Returns 0 for invalid framerates (num == 0 or den == 0).
+pub fn cumulative_samples(frame_n: usize, fr: Framerate, sample_rate: u32) -> usize {
+    if fr.num == 0 || fr.den == 0 {
+        return 0;
+    }
+    ((sample_rate as u128 * fr.den as u128 * frame_n as u128) / fr.num as u128) as usize
+}
+
+/// Partition `total_samples` interleaved PCM samples into per-video-frame
+/// offsets using cumulative rounding (R.8). Each offset is `(start, end)`
+/// in sample indices. The last offset may be shorter than the typical
+/// per-frame span if the PCM stream has a trailing remainder.
+///
+/// Use [`cumulative_samples`] for the per-frame sample count directly.
+pub fn compute_pcm_frame_offsets(
+    total_samples: usize,
+    fr: Framerate,
+    sample_rate: u32,
+) -> Vec<(usize, usize)> {
+    if fr.num == 0 || fr.den == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut n: usize = 0;
+    loop {
+        let start = cumulative_samples(n, fr, sample_rate);
+        if start >= total_samples {
+            break;
+        }
+        let end = cumulative_samples(n + 1, fr, sample_rate).min(total_samples);
+        out.push((start, end));
+        n += 1;
+    }
+    // Attach surplus tail to the last frame (R.8).
+    if let Some(last) = out.last_mut() {
+        last.1 = total_samples;
+    }
+    out
+}
