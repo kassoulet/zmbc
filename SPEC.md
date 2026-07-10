@@ -1,13 +1,15 @@
 
-# Specification: Project zmbv.tv (Codename: PixelPerfect)
+# Specification: Project zmbv.tv
 
 ## 1. Project Objective
-Build a sovereign, high-fidelity preservation archive and playback engine for classic demoscene captures. The platform guarantees 1:1 pixel purity, zero lossy artifacts, and native hardware timing reconstruction (e.g., 50.12Hz). It explicitly targets arbitrary legacy low-resolution video outputs—spanning irregular MS-DOS modes, Amiga custom copper/playfield dimensions, and arcade layouts—under a strict mandate: **100% pixel-perfect, non-interleaved framebuffers.** Timing is reconstructed from the source's **exact rational framerate** (numerator/denominator, e.g. `30000/1001` for 29.97 Hz or `5012/100` for 50.12 Hz) — never a rounded decimal — so playback drift is provably zero even for NTSC-derived rates.
+Build a high-fidelity playback engine for classic 90s demoscene captures. The platform guarantees 1:1 pixel purity, zero lossy artifacts, and native hardware timing reconstruction (e.g., 50.12Hz). It explicitly targets arbitrary legacy low-resolution video outputs—spanning irregular MS-DOS modes, Amiga custom copper/playfield dimensions, and arcade layouts—under a strict mandate: **100% pixel-perfect, non-interleaved framebuffers.** Timing is reconstructed from the source's **exact rational framerate** (numerator/denominator, e.g. `30000/1001` for 29.97 Hz or `5012/100` for 50.12 Hz) — never a rounded decimal — so playback drift is provably zero even for NTSC-derived rates.
+
+The final platform will be a zero-dependency WebAssembly/WebGL deployment pipeline that supports arbitrary legacy video outputs via a custom flat-binary stream format (`.zmbc`). A web-based player will be available via Cloudflare Pages.
 
 The project follows a localized, phased approach: launching with a native desktop prototyping environment before cross-compiling the stable core decoder logic into a zero-dependency WebAssembly/WebGL deployment pipeline.
 
 ## 2. Core Architecture Concept
-To eliminate container layer overhead, browser engine scaling degradation, and the compilation bloat of external EBML/Matroska parsers in WebAssembly, `zmbv.tv` discards standard media wrappers. It utilizes a custom flat-binary stream format (`.zmbz`). 
+To eliminate container layer overhead, browser engine scaling degradation, and the compilation bloat of external EBML/Matroska parsers in WebAssembly, `zmbv.tv` discards standard media wrappers. It utilizes a custom flat-binary stream format (`.zmbc`). 
 
 To eliminate audio-video sync drift entirely without cross-clock interpolation, files are completely self-contained via a lockstep frame architecture. Every atomic frame block encapsulates its accompanying time-slice of audio data inline.
 
@@ -122,7 +124,3 @@ loop and the CI loop agree on what “clean” means.
 
 1. Port the validated decoder engine to a pure Rust-Wasm target.
 2. Construct the Vite TypeScript shell architecture to manage asset indexing, stream fetching via range requests, and WebGL nearest-neighbor canvas drawing.
-
-
-
-
