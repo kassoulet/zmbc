@@ -1760,7 +1760,7 @@ impl eframe::App for PlayerApp {
                 .text("frame")
                 .trailing_fill(true);
                 let response = if can_seek {
-                    ui.add(slider)
+                    ui.add_sized([ui.available_width() - 80.0, 28.0], slider)
                 } else {
                     ui.add_enabled(false, slider)
                 };
