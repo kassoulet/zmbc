@@ -43,7 +43,7 @@ framerate evenly. `.zmbz` places audio **inline in every frame block**: each
 frame carries exactly its time-slice of FLAC audio. There is no separate audio
 track, no timestamp interpolation, and therefore no possible A/V sync drift.
 
-### 4. Per-frame + whole-stream integrity is mandatory for archival
+### 4. Per-GOP + whole-stream integrity is mandatory for archival
 
 A bit-flipped byte in a decade-old capture is data loss. `.zmbz` carries a
 **CRC-32C over every GOP's video compressed stream + every per-frame audio
@@ -71,7 +71,7 @@ position relative to EOF — no parsing needed to locate it.
 | Self-describing (pix fmt, exact rational fps) | Partial | No | Partial | ✓ |
 | Flat-binary, zero-dependency Wasm parse | No | Partial | No | ✓ |
 | Lockstep A/V (drift-proof) | No | No | No | ✓ |
-| Per-frame + stream CRC-32C integrity | No | No | No | ✓ |
+| Per-GOP + stream CRC-32C integrity | No | No | No | ✓ |
 | Footer index at fixed EOF offset | Cues (EBML parse) | No | Moov (at start) | ✓ |
 | Web range-request friendly | Partial | No | Partial | ✓ |
 
@@ -129,7 +129,7 @@ This change is **breaking** — the per-Frame-Block layout described in this
 section supersedes any earlier per-frame CRC / per-frame compressor-reset
 description in older revisions. `Version` stays `1` (`zmbv-core/src/header.rs::VERSION = 1`)
 because the format is unreleased WIP and no production data is at risk
-(see [task O.9](#o9--gop-atomic-frame-block-redefines-v1-block-layout)).
+(see [task O.9](./TASKS.md#o9)).
 
 #### KeyframeFrameBlock — start of a GOP
 
@@ -225,35 +225,77 @@ slice) and treat the header's audio fields as informational only.
 
 ### Footer Index — optional, at EOF, present iff header Flags bit0
 
-Written after encoding, once every frame's byte offset is known:
+Written after encoding, once every GOP's keyframe-block size is known.
+
+The post-O.9 spec uses **per-GOP keyframe-block sizes** (4 bytes/entry,
+one entry per GOP) instead of the pre-O.9 per-frame offset+flag pairs
+(9 bytes/entry, one entry per frame). Total index footprint is now
+`4 × M` bytes (M = number of GOPs) instead of `9 × N` bytes (N = number
+of frames) — roughly **a `9·K/4` reduction** at GOP size `K`. At the
+encoder's default GOP interval `round(10 × fps)` (i.e. `K = 600` at 60 fps,
+`K = 500` at 50 fps), the index shrinks by ~1125×–1350× for typical
+captures (exact ratio `9·K/4`, where `K` is the GOP size). Rationale,
+savings calculation, and the rewritten discovery
+narration live at [task O.9a](./TASKS.md#o9a).
 
 ```text
-[Index Array: Frame Count entries × 9 bytes]
-  u64 LE  File-absolute offset to the frame block
-  u8      Keyframe flag (1 = keyframe)
+[Index Array: Number-of-GOPs entries × 4 bytes]
+  u32 LE  Size of this GOP's keyframe block (in bytes, including the
+          21-byte keyframe lead-in + gop_video_compressed + keyframe_audio
+          payload + sum over Δ=1..N-1 of (5-byte delta lead-in + Δ_audio))
 
 [Trailer: 16 bytes, at the very end of the file]
   u64 LE  index_start  (absolute offset where the Index Array begins)
-  u32 LE  Stream CRC-32C (over the header + all frame blocks)
+  u32 LE  Stream CRC-32C (over the header + every GOP unit, in declared order)
   u32     Footer Magic  (ASCII "ZIDX")
 ```
 
-**Discovery & seeking:** a reader seeks to `EOF-16`, reads the trailer, follows
-`index_start` to the Index Array, then walks it linearly backwards from the
-target frame to find the nearest **prior keyframe** and decodes forward to the
-target frame. The web player fetches only the last 16 bytes, then the index,
-then the individual frame blocks it needs — no full-file download required.
+**Number of GOPs:** `M = (file_size - TRAILER_SIZE - index_start) / 4`.
+This is the authoritative count of GOPs in the file. The header's
+`frame_count` is interpreted as `M × typical_gop_size` only as a hint;
+the footer index is authoritative for the GOP count.
 
-**Streaming files** (`frame_count = 0`): when the header's frame count is
-unknown, the reader reads the 16-byte trailer to obtain `index_start` and then
-determines the number of index entries from the available bytes:
-`(file_size - TRAILER_SIZE - index_start) / INDEX_ENTRY_SIZE`. The number of
-entries inferred this way, not any header field, is authoritative for the index.
+**Discovery.** A reader seeks to `EOF - TRAILER_SIZE`, reads the trailer's
+`index_start` field, and reads the `M` size entries into a small in-memory
+array (`4 × M` bytes — about 720 bytes per hour at 60 fps with 10-second
+GOPs). To fetch any GOP in a single HTTP range request, the reader
+computes the offset by summing preceding sizes: the start of GOP `K` is
+`HEADER_SIZE + Σ size[i] for i in 0..K-1`. End of GOP `K` = `HEADER_SIZE
++ Σ size[i] for i in 0..K` (the next GOP's keyframe block begins there).
 
-**Authority:** the footer index is authoritative for the actual number of frames
-in the file. The header's `frame_count` is an informational hint for quick-scan /
-streaming and may disagree with the index (e.g. when the writer back-patched it
-after dropping frames). Decoders that need the exact count should read the index.
+**Seek to GOP K.** Linear-scan the cumulative sum (`K` iterations worst
+case) until reaching GOP `K`'s offset and size, then issue a single range
+request for `[offset_K, offset_K + size_K)`. The GOP's `N − 1` audio-only
+`DeltaFrameBlock`s come right after the keyframe payload and are
+encompassed by the same range.
+
+**Seek to absolute frame N.** Two practical paths:
+
+* *Constant GOP size `K`* (the typical case — the user
+  `--keyframe-interval N` flag, or the default `round(10 × fps)` derived
+  from the header's framerate pair): the GOP containing frame `N` is
+  `N / K`. The reader fetches GOP `N / K`, walks its deltas via block
+  count, and decodes up to the target.
+* *Varying GOP size* (rare — encoder override on specific frame ranges):
+  the reader iterates GOPs starting from GOP 0, fetching each one until
+  the cumulative frame count covers `N`. O(N/K) HTTP requests — slow
+  but correct.
+
+Both paths work without per-GOP Δ-count metadata in the index. The
+simpler `N / K` path is what the web player uses by default because the
+encoder's default `K` is a function of the framerate stored in the
+header.
+
+**Streaming files** (`frame_count = 0`): the reader reads the 16-byte
+trailer to obtain `index_start` and then determines `M` from the
+available bytes: `M = (file_size - TRAILER_SIZE - index_start) / 4`. The
+reader then computes GOP offsets by summing size entries without
+trusting the header.
+
+**Authority:** the footer index is authoritative for the actual number
+of GOPs in the file. The header's `frame_count` is an informational hint
+and may disagree with `M × typical_gop_size` (e.g. after a writer
+back-patch). Decoders that need the exact count should read the index.
 
 ---
 
