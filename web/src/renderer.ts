@@ -13,6 +13,8 @@ export class Renderer {
   private canvas: HTMLCanvasElement;
   private videoW = 0;
   private videoH = 0;
+  /** Display aspect ratio from header: 0 = square, 1 = 4:3 (non-square pixels). */
+  private displayAspectRatio = 0;
 
   public crtPreset: CRTPreset = "off";
 
@@ -44,13 +46,8 @@ export class Renderer {
       -1, -1,  1,  1, -1,  1,
     ]), gl.STATIC_DRAW);
 
-    // Position attribute for both programs
-    const aPosMain = gl.getAttribLocation(this.mainProgram, "a_pos");
-    const aPosCrt = gl.getAttribLocation(this.crtProgram, "a_pos");
-    // Only one can be enabled per VAO, but since both programs use the same
-    // layout (a_pos at location 0), we just set it once and whichever program
-    // is active will use it. Actually, we need to bind the buffer to both.
-    // For simplicity, we'll set attribute 0 (both shaders use location 0).
+    // Position attribute — both programs use a_pos at location 0.
+    // We just set attribute 0 (both shaders use location 0).
 
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
@@ -79,6 +76,19 @@ export class Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
+  /** Set the display aspect ratio for non-square pixel correction. */
+  setDisplayAspectRatio(ratio: number): void {
+    this.displayAspectRatio = ratio;
+    this.resize();
+  }
+
+  /** Compute pixel aspect ratio correction factor.
+   *  PAR 4:3 means display stretches to 4:3 — for 320x200 this gives 5/6. */
+  private get pixelWidthFactor(): number {
+    if (this.displayAspectRatio !== 1) return 1;
+    return (4 / 3) / (this.videoW / this.videoH);
+  }
+
   /** Upload RGBA pixel data and draw. */
   uploadFrame(pixels: Uint8Array, width: number, height: number): void {
     const gl = this.gl;
@@ -92,18 +102,22 @@ export class Renderer {
     this.draw();
   }
 
-  /** Resize canvas to fit parent while preserving integer scale. */
+  /** Resize canvas to fit parent while preserving integer scale and PAR. */
   resize(): void {
     if (this.videoW === 0 || this.videoH === 0) return;
 
     const parent = this.canvas.parentElement!;
     const maxW = parent.clientWidth;
     const maxH = Math.min(parent.clientHeight, window.innerHeight * 0.75);
-    let scale = Math.floor(Math.min(maxW / this.videoW, maxH / this.videoH));
+
+    const displayW = this.videoW * this.pixelWidthFactor;
+    const displayH = this.videoH;
+
+    let scale = Math.floor(Math.min(maxW / displayW, maxH / displayH));
     if (scale < 1) scale = 1;
 
-    this.canvas.width = this.videoW * scale;
-    this.canvas.height = this.videoH * scale;
+    this.canvas.width = Math.round(displayW * scale);
+    this.canvas.height = displayH * scale;
     this.canvas.style.width = `${this.canvas.width}px`;
     this.canvas.style.height = `${this.canvas.height}px`;
 
@@ -133,14 +147,16 @@ export class Renderer {
     gl.drawArrays(gl.TRIANGLES, 0, 6);
     gl.bindVertexArray(null);
 
-    // Auto-resize canvas for integer scaling
+    // Auto-resize canvas for integer scaling with PAR correction.
     const parent = this.canvas.parentElement!;
     const maxW = parent.clientWidth;
     const maxH = Math.min(parent.clientHeight, window.innerHeight * 0.75);
-    let scale = Math.floor(Math.min(maxW / this.videoW, maxH / this.videoH));
+    const displayW = this.videoW * this.pixelWidthFactor;
+    const displayH = this.videoH;
+    let scale = Math.floor(Math.min(maxW / displayW, maxH / displayH));
     if (scale < 1) scale = 1;
-    const w = this.videoW * scale;
-    const h = this.videoH * scale;
+    const w = Math.round(displayW * scale);
+    const h = displayH * scale;
     if (cw !== w || ch !== h) {
       this.canvas.width = w;
       this.canvas.height = h;

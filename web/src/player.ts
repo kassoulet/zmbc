@@ -241,7 +241,9 @@ export class Player {
     const fc = this.decoder.frameCount;
     this.scrubber.max = String(fc > 0 ? fc - 1 : 0);
     this.scrubber.value = "0";
-    this.resInfo.textContent = `${this.header.width}×${this.header.height} | ${this.header.framerate_num}/${this.header.framerate_den} Hz (${(this.header.framerate_num / this.header.framerate_den).toFixed(4)} Hz) | ${fc} fr`;
+    const parNote = this.header.display_aspect_ratio === 1 ? " PAR 4:3" : "";
+    this.resInfo.textContent = `${this.header.width}×${this.header.height}${parNote} | ${this.header.framerate_num}/${this.header.framerate_den} Hz (${(this.header.framerate_num / this.header.framerate_den).toFixed(4)} Hz) | ${fc} fr`;
+    this.renderer.setDisplayAspectRatio(this.header.display_aspect_ratio);
     this.setStatus("Loaded");
     await this.showFrame(0);
     this.renderer.resize();

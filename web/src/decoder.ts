@@ -22,6 +22,8 @@ export interface HeaderInfo {
   audio_bits_per_sample: number;
   flags: number;
   frame_count: number;
+  /** Display aspect ratio: 0 = square 1:1 pixels, 1 = 4:3 stretched (DOS tall pixels). */
+  display_aspect_ratio: number;
 }
 
 export interface FooterIndexEntry {
@@ -57,10 +59,10 @@ type WasmAPI = {
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
-const HEADER_SIZE = 32;
+const HEADER_SIZE = 40;
 const TRAILER_SIZE = 16;
 const FOOTER_FLAG_OFFSET = 0x1E;
-const FOOTER_FLAG_MASK = 0x80;
+const FOOTER_FLAG_MASK = 0x01;
 
 // ── Range-request helper ────────────────────────────────────────────────────
 
@@ -96,7 +98,7 @@ export class ZmbcRemoteFile {
   fileSize: number = 0;
   /** Parsed header metadata. */
   header: HeaderInfo | null = null;
-  /** Raw 32 header bytes. */
+  /** Raw 40 header bytes. */
   headerBytes: Uint8Array | null = null;
   /** Footer index entries (empty if no footer present). */
   indexEntries: FooterIndexEntry[] = [];
@@ -161,24 +163,25 @@ export class ZmbcRemoteFile {
     return 0;
   }
 
-  /** Parse header metadata from raw bytes. */
-  private parseHeader(buf: Uint8Array): HeaderInfo {
+  /** Parse header metadata from raw bytes (public for streaming fallback). */
+  parseHeader(buf: Uint8Array): HeaderInfo {
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    // Little-endian fields per SPEC §3.1 layout.
+    // Little-endian fields per SPEC §3.1 layout (40-byte header).
     const pixel_format = dv.getUint8(10);
     return {
       width: dv.getUint16(4, true),
       height: dv.getUint16(6, true),
-      framerate_num: dv.getUint32(20, true),
-      framerate_den: dv.getUint32(24, true),
+      framerate_num: dv.getUint32(18, true),
+      framerate_den: dv.getUint32(22, true),
       pixel_format,
       compression: dv.getUint8(11),
       audio_codec: dv.getUint8(12),
       audio_channels: dv.getUint8(13),
       audio_sample_rate: dv.getUint32(14, true),
-      audio_bits_per_sample: dv.getUint8(18),
+      audio_bits_per_sample: dv.getUint8(31),
       flags: dv.getUint8(30),
-      frame_count: dv.getUint32(28, true),
+      frame_count: dv.getUint32(26, true),
+      display_aspect_ratio: dv.getUint8(32),
     };
   }
 
