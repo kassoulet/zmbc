@@ -81,6 +81,7 @@ use std::io::Read;
 use flate2::read::ZlibDecoder;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
+use crate::encode::DELTA_MARKER;
 use crate::error::ZmbzError;
 use crate::header::{CompressionType, PixelFormat};
 
@@ -244,8 +245,12 @@ impl ZmbvDecoder {
             })
         } else {
             // DELTA: every byte after the flags byte (and palette, if any)
-            // is opaque opcode stream — apply_delta walks that.
-            self.apply_delta(&decompressed[offset..])?;
+            // is opaque opcode stream — apply_delta walks that. The
+            // returned cursor is discarded for the single-frame path
+            // (we've consumed all of `decompressed`); the GOP-atomic
+            // path re-uses the same walker and chain-appends cursors
+            // across N-1 delta streams (see `decode_gop_atomic`).
+            let _gop_unused = self.apply_delta(&decompressed[offset..])?;
             let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
             Ok(DecodedFrame {
                 width: self.width,
@@ -333,7 +338,7 @@ impl ZmbvDecoder {
     ///
     /// `data` is the post-decompress inner-ZMBV payload (frame flags
     /// byte + palette already consumed by `decode()`).
-    fn apply_delta(&mut self, data: &[u8]) -> Result<(), ZmbzError> {
+    fn apply_delta(&mut self, data: &[u8]) -> Result<usize, ZmbzError> {
         if !self.have_keyframe {
             return Err(ZmbzError::NoKeyframeYet);
         }
@@ -439,7 +444,166 @@ impl ZmbvDecoder {
                 by += self.bh;
             }
         }
-        Ok(())
+        Ok(cursor)
+    }
+
+    /// Decode a GOP-atomic inner ZMBV stream — one compressed
+    /// stream covering a keyframe + N-1 deltas.
+    ///
+    /// The decompressed stream layout is the inner-ZMBV per-frame
+    /// layout, concatenated uncompressed-byte-for-byte:
+    /// `[keyframe body · delta_1 body · … · delta_N body]`.
+    /// `keyframe_decompressed` is the byte count within the
+    /// decompressed stream consumed by the keyframe body; the rest
+    /// is N-1 concatenated delta opcode streams whose boundaries
+    /// are inferred by walking opcodes (SKIP 1B / MV 3B / XOR
+    /// 2+entries / RAW 1+bw·bh·bppb) per [`Self::apply_delta`].
+    ///
+    /// `compressed_gop_video` is the on-disk keyframe block's
+    /// `gop_video_payload` (one zlib or zstd stream per GOP).
+    /// `gop_video_uncompressed` is the declared uncompressed byte
+    /// count and the §3.2 bomb cap. `n_minus_one` is `N - 1`.
+    ///
+    /// Returns a `Vec<DecodedFrame>` of length `n_minus_one + 1`.
+    /// Each frame's RGBA is the post-frame state of `prev_frame`.
+    /// See [`crate::gop_frame::read_gop`] for the on-disk reader.
+    pub fn decode_gop_atomic(
+        &mut self,
+        compressed_gop_video: &[u8],
+        compression: CompressionType,
+        gop_video_uncompressed: u32,
+        keyframe_decompressed: u32,
+        n_minus_one: u32,
+    ) -> Result<Vec<DecodedFrame>, ZmbzError> {
+        // Step 1: decompress the GOP stream once.
+        let decompressed = decompress(
+            compressed_gop_video,
+            compression,
+            gop_video_uncompressed as usize,
+        )?;
+        if decompressed.len() != gop_video_uncompressed as usize {
+            return Err(ZmbzError::TruncatedFrame {
+                expected: gop_video_uncompressed as usize,
+                got: decompressed.len(),
+            });
+        }
+        if (keyframe_decompressed as usize) > decompressed.len() {
+            return Err(ZmbzError::GopInnerByteRangeInvalid {
+                keyframe_decompressed,
+                gop_video_uncompressed,
+            });
+        }
+
+        let mut frames = Vec::with_capacity(n_minus_one as usize + 1);
+
+        // Step 2: decode the keyframe body (slice 0..keyframe_decompressed).
+        let kf_slice = &decompressed[..keyframe_decompressed as usize];
+        let kf_rgba = self.apply_inner_keyframe_body(kf_slice)?;
+        frames.push(DecodedFrame {
+            width: self.width,
+            height: self.height,
+            pixels: kf_rgba,
+        });
+
+        // Step 3: walk N-1 delta opcode streams. Each delta's
+        // first byte in inner-ZMBV format is `DELTA_MARKER (0x00)`
+        // — a frame-flag byte that the encoder prefixes (see
+        // `crate::encode::ZmbvEncoder::encode_delta`'s `framed`
+        // construction). The shared `apply_delta` walker reads
+        // opcodes directly off its input slice (it does NOT
+        // consume a leading flags byte; `decode()` does that
+        // before calling it). So the GOP path passes the post-
+        // flag slice (`&decompressed[cursor + 1..]`) and
+        // increments cursor by `consumed + 1` per delta.
+        //
+        // We hard-reject any byte at `cursor` that isn't
+        // `DELTA_MARKER` — a future-format evolution might drop the
+        // marker, but the O.9 wire format mandates it and catching
+        // this at decode time surfaces the mismatch loudly.
+        let mut cursor = keyframe_decompressed as usize;
+        for _ in 0..n_minus_one {
+            if cursor >= decompressed.len() {
+                return Err(ZmbzError::TruncatedFrame {
+                    expected: cursor,
+                    got: decompressed.len(),
+                });
+            }
+            if decompressed[cursor] != DELTA_MARKER {
+                return Err(ZmbzError::UnknownDeltaOpcode(decompressed[cursor]));
+            }
+            let consumed = self.apply_delta(&decompressed[cursor + 1..])?;
+            cursor += consumed + 1; // +1 for the leading DELTA_MARKER
+            let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
+            frames.push(DecodedFrame {
+                width: self.width,
+                height: self.height,
+                pixels: rgba,
+            });
+        }
+        if cursor != decompressed.len() {
+            return Err(ZmbzError::TruncatedFrame {
+                expected: cursor,
+                got: decompressed.len(),
+            });
+        }
+        Ok(frames)
+    }
+
+    /// Decode ONE inner-ZMBV keyframe body from
+    /// `decompressed_slice[0..]`. The slice starts with a flags
+    /// byte [+ 768-byte palette if `flags.bit1`] + raw planar
+    /// pixel body. Updates `prev_frame`, `palette`,
+    /// `keyframe_has_sub`, and `have_keyframe`. Returns the
+    /// post-decode RGBA framebuffer for that keyframe.
+    ///
+    /// Refactored out of the original single-frame `decode()` and
+    /// shared with the new `decode_gop_atomic()` so both paths
+    /// agree on the keyframe body shape (sub-filter reversal,
+    /// planar de-planarize, palette copy).
+    fn apply_inner_keyframe_body(
+        &mut self,
+        decompressed_slice: &[u8],
+    ) -> Result<Vec<u8>, ZmbzError> {
+        if decompressed_slice.is_empty() {
+            return Err(ZmbzError::EmptyFrame);
+        }
+        let flags = decompressed_slice[0];
+        let is_keyframe = (flags & 0x01) != 0;
+        let has_palette = (flags & 0x02) != 0;
+        let mut offset: usize = 1;
+        if has_palette {
+            let pal_end = offset + 768;
+            if decompressed_slice.len() < pal_end {
+                return Err(ZmbzError::TruncatedFrame {
+                    expected: pal_end,
+                    got: decompressed_slice.len(),
+                });
+            }
+            self.palette
+                .copy_from_slice(&decompressed_slice[offset..pal_end]);
+            offset = pal_end;
+        }
+        if !is_keyframe {
+            return Err(ZmbzError::UnknownDeltaOpcode(flags));
+        }
+        self.keyframe_has_sub = (flags & SUB_FILTER_FLAG) != 0;
+        let n = self.width as usize * self.height as usize;
+        let body_size = if uses_planar_layout(self.bpp) {
+            3 * n
+        } else {
+            n * self.bppb
+        };
+        let body_end = offset + body_size;
+        if decompressed_slice.len() < body_end {
+            return Err(ZmbzError::TruncatedFrame {
+                expected: body_end,
+                got: decompressed_slice.len(),
+            });
+        }
+        self.decode_keyframe(&decompressed_slice[offset..body_end])?;
+        self.have_keyframe = true;
+        let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
+        Ok(rgba)
     }
 }
 

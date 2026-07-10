@@ -70,6 +70,19 @@ impl From<FrameFlags> for u8 {
 // ── FrameBlock ────────────────────────────────────────────────────────────
 
 /// One `(video, audio)` lockstep frame block.
+///
+/// **DEPRECATED (O.9 GOP-atomic redefinition — pending migration).**
+/// New code should use [`crate::KeyframeFrameBlock`] and
+/// [`crate::DeltaFrameBlock`] (and the [`crate::read_gop`] free
+/// function) instead. This struct is retained for one migration turn
+/// so the existing test suite stays green while callers transition.
+///
+/// ⚠ Not marked `#[deprecated]` because the `deprecated` lint
+/// cascades into the existing test suite (the project's CI runs with
+/// `-D warnings`, so a `#[deprecated]` attribute would be treated
+/// as a build error in `frame.rs`, `reader.rs`, `seekable.rs`'s
+/// tests). The doc comment + the O.9 spec section in [`docs/FORMAT.md`]
+/// carry the migration intent for the follow-on turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameBlock {
     /// Container-level flags (currently just bit 0 = keyframe).

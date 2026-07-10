@@ -79,6 +79,32 @@ pub enum ZmbzError {
     // ── Decoder (delta opcode) ─────────────────────────────────────────
     /// Inner-ZMBV delta opcode stream contained an unrecognised opcode byte.
     UnknownDeltaOpcode(u8),
+
+    // ── GOP-atomic (O.9) ────────────────────────────────────────────────
+    /// Per-GOP CRC-32C computed at GOP boundary did not match the
+    /// `gop_crc32c` field stored in the keyframe block.
+    ///
+    /// Domain (in declared order): gop_video_payload ‖
+    /// keyframe_audio_payload ‖ delta_1_audio_payload ‖ ... ‖
+    /// delta_n_audio_payload. Mismatch is a hard read error.
+    GopChecksumMismatch {
+        gop_index: u64,
+        expected: u32,
+        got: u32,
+    },
+    /// `read_gop_atomic` hit EOF mid-keyframe-lead-in (no full 21-byte
+    /// lead-in consumed) — clean end-of-stream; surfaces as `Ok(None)`
+    /// at the API layer.
+    GopTruncatedLeadIn,
+    /// The keyframe block's `gop_video_uncompressed` and
+    /// `keyframe_decompressed` fields are inconsistent: the
+    /// keyframe body claims more bytes than the GOP stream can
+    /// hold. Surfaces before the inner deplanarize/decode walk
+    /// begins, so a parser-safety failure does not decode.
+    GopInnerByteRangeInvalid {
+        keyframe_decompressed: u32,
+        gop_video_uncompressed: u32,
+    },
 }
 
 impl std::fmt::Display for ZmbzError {
@@ -183,6 +209,22 @@ impl std::fmt::Display for ZmbzError {
 
             // ── Decoder ──
             Self::UnknownDeltaOpcode(b) => write!(f, "unknown delta opcode: 0x{b:02X}"),
+
+            // ── GOP-atomic (O.9) ──
+            Self::GopChecksumMismatch { gop_index, expected, got } => write!(
+                f,
+                "GOP {gop_index} CRC-32C mismatch (expected 0x{expected:08X}, got 0x{got:08X})"
+            ),
+            Self::GopTruncatedLeadIn => {
+                write!(f, "GOP keyframe lead-in truncated (clean EOF mid-read)")
+            }
+            Self::GopInnerByteRangeInvalid {
+                keyframe_decompressed,
+                gop_video_uncompressed,
+            } => write!(
+                f,
+                "GOP inner byte range invalid: keyframe_decompressed={keyframe_decompressed} > gop_video_uncompressed={gop_video_uncompressed}"
+            ),
         }
     }
 }
@@ -275,6 +317,16 @@ mod tests {
                 footer_crc: 2,
             },
             ZmbzError::UnknownDeltaOpcode(0x04),
+            ZmbzError::GopChecksumMismatch {
+                gop_index: 0,
+                expected: 1,
+                got: 2,
+            },
+            ZmbzError::GopTruncatedLeadIn,
+            ZmbzError::GopInnerByteRangeInvalid {
+                keyframe_decompressed: 8000,
+                gop_video_uncompressed: 1000,
+            },
         ];
         for e in samples {
             let s = format!("{e}");

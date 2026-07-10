@@ -18,6 +18,7 @@ pub mod encode;
 pub mod error;
 pub mod footer;
 pub mod frame;
+pub mod gop_frame;
 pub mod header;
 pub mod reader;
 pub mod seekable;
@@ -30,6 +31,7 @@ pub use encode::ZmbvEncoder;
 pub use error::ZmbzError;
 pub use footer::{IndexEntry, Trailer, ZmbzIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE};
 pub use frame::{FrameBlock, FrameFlags};
+pub use gop_frame::{read_gop, DeltaFrameBlock, GopUnit, KeyframeFrameBlock};
 pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader,
     FLAG_FOOTER_INDEX_PRESENT, HEADER_SIZE, MAGIC, VERSION,
