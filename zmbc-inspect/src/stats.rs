@@ -169,7 +169,7 @@ fn bytes_per_pixel(bpp: u8) -> usize {
 /// Pick the indices of the N largest delta frames by compressed size.
 pub fn largest_delta_frames(records: &[FrameRecord], n: usize) -> Vec<usize> {
     let mut delta: Vec<&FrameRecord> = records.iter().filter(|r| !r.is_keyframe).collect();
-    delta.sort_by(|a, b| b.compressed_size.cmp(&a.compressed_size));
+    delta.sort_by_key(|b| std::cmp::Reverse(b.compressed_size));
     delta.into_iter().take(n).map(|r| r.index).collect()
 }
 
