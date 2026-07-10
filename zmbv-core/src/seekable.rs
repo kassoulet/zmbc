@@ -158,7 +158,7 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
         self.index.as_ref()
     }
 
-    /// Total file size in bytes (snapshottaken at construction time).
+    /// Total file size in bytes (snapshot taken at construction time).
     pub fn file_size(&self) -> u64 {
         self.file_size
     }
@@ -187,6 +187,11 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
     }
 
     /// Seek to `target_frame` and decode it.
+    ///
+    /// Returns [`ZmbzError::NoFooterIndex`] if the footer was corrupt at
+    /// open time (see [`Self::new`]) — random-access requires a valid
+    /// footer. The streaming [`Self::next_frame`] path remains usable
+    /// when seek is not.
     ///
     /// Algorithm:
     /// 1. Validate `target_frame` is in range and the footer index is parsed.
@@ -492,5 +497,60 @@ mod tests {
         let f2 = reader.next_frame().unwrap().unwrap();
         assert_ne!(f2.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
         assert!(reader.next_frame().unwrap().is_none());
+    }
+
+    /// Regression test for the graceful corrupt-footer fallback:
+    /// when `FLAG_FOOTER_INDEX_PRESENT` is set but the trailer bytes are
+    /// unreadable, `SeekableZmbzReader::new` must still succeed and expose
+    /// a streaming-only reader (`index() == None`). Sequential
+    /// `next_frame()` must walk every intact frame block without panic.
+    #[test]
+    fn corrupt_footer_falls_back_to_streaming_only() {
+        let pixels: Vec<u8> = vec![0xF800u16.to_le_bytes(); 8]
+            .into_iter()
+            .flatten()
+            .collect();
+        let frames: Vec<(Vec<u8>, bool)> = vec![
+            (pixels.clone(), true),  // 0 K
+            (pixels.clone(), false), // 1 D
+            (pixels.clone(), true),  // 2 K
+        ];
+        let mut buf = write_zmbz(&frames, true);
+
+        // Stomp the trailer (last TRAILER_SIZE bytes) so
+        // `ZmbzIndex::parse_from_end` fails on magic / CRC, while the
+        // frame blocks themselves stay intact.
+        let stomp_off = buf.len() - crate::footer::TRAILER_SIZE;
+        for b in &mut buf[stomp_off..] {
+            *b ^= 0xFF;
+        }
+
+        let mut reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
+        assert!(reader.index().is_none(), "corrupt footer → index is None");
+        assert_ne!(
+            reader.header().flags.as_byte() & crate::header::FLAG_FOOTER_INDEX_PRESENT,
+            0,
+            "header bit still set — we degrade, we don't lie about it"
+        );
+
+        let mut decoded = 0;
+        while let Some(_block) = reader
+            .next_frame()
+            .expect("frame block must decode despite corrupt trailer")
+        {
+            decoded += 1;
+        }
+        assert_eq!(
+            decoded,
+            frames.len(),
+            "streamed every frame; corrupt trailer did not prevent sequential reads"
+        );
+
+        // Random-access should be unavailable, but cleanly — not a panic.
+        // The corrupt-footer contract is: we degrade to streaming-only.
+        assert!(
+            matches!(reader.seek_to_frame(0), Err(ZmbzError::NoFooterIndex)),
+            "seek_to_frame must report NoFooterIndex when footer is corrupt"
+        );
     }
 }
