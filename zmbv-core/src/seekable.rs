@@ -410,6 +410,7 @@ mod tests {
             frame_count: count,
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,
+            display_aspect_ratio: crate::header::PAR_SQUARE,
         }
     }
 

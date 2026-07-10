@@ -19,7 +19,7 @@ pub const VERSION: u16 = 1;
 
 /// Size of the fixed ZMBZ header in bytes (SPEC §3.1).
 ///
-/// Layout, 32-byte total:
+/// Layout, 40-byte total:
 ///
 /// | Offset | Size | Field                            |
 /// |--------|------|----------------------------------|
@@ -35,15 +35,19 @@ pub const VERSION: u16 = 1;
 /// | `0x12` | 4    | Framerate.num (LE u32)           |
 /// | `0x16` | 4    | Framerate.den (LE u32)           |
 /// | `0x1A` | 4    | FrameCount (LE u32; 0=streaming) |
-/// | `0x1E` | 1    | HeaderFlags (bit0=footer, bit1=4:3 PAR)|
+/// | `0x1E` | 1    | HeaderFlags (bit0=footer)        |
 /// | `0x1F` | 1    | AudioBitsPerSample               |
-pub const HEADER_SIZE: usize = 32;
+/// | `0x20` | 1    | DisplayAspectRatio (0=square,1=4:3)|
+/// | `0x21` | 7    | Reserved (ignored on read)  |
+pub const HEADER_SIZE: usize = 40;
 
 /// Header flag bit 0 — emit a footer index at EOF.
 pub const FLAG_FOOTER_INDEX_PRESENT: u8 = 0x01;
-/// Header flag bit 1 — display aspect ratio is 4:3 (stretched).
-/// When clear, pixels are square (1:1). Set on DOS 320×200 captures.
-pub const FLAG_PAR_4_3: u8 = 0x02;
+
+/// Display aspect ratio: square 1:1 pixels (default).
+pub const PAR_SQUARE: u8 = 0x00;
+/// Display aspect ratio: 4:3 stretched (non-square pixels, e.g. DOS 320×200).
+pub const PAR_4_3: u8 = 0x01;
 
 // ── PixelFormat ───────────────────────────────────────────────────────────
 
@@ -222,8 +226,7 @@ impl std::fmt::Display for Framerate {
 
 // ── HeaderFlags ───────────────────────────────────────────────────────────
 
-/// Header literal byte at offset `0x1E` — bit 0 = footer-index present,
-/// bit 1 = 4:3 pixel aspect ratio (set on DOS 320×200).
+/// Header literal byte at offset `0x1E` — bit 0 = footer-index present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderFlags(u8);
 
@@ -247,18 +250,6 @@ impl HeaderFlags {
             Self(self.0 & !FLAG_FOOTER_INDEX_PRESENT)
         }
     }
-    /// True when the display aspect ratio is 4:3 (non-square pixels).
-    /// Set on DOS 320×200 captures; clear = square 1:1 pixels.
-    pub fn has_par_4_3(self) -> bool {
-        (self.0 & FLAG_PAR_4_3) != 0
-    }
-    pub fn with_par_4_3(self, on: bool) -> Self {
-        if on {
-            Self(self.0 | FLAG_PAR_4_3)
-        } else {
-            Self(self.0 & !FLAG_PAR_4_3)
-        }
-    }
 }
 
 // ── ZmbzHeader ────────────────────────────────────────────────────────────
@@ -276,6 +267,9 @@ pub struct ZmbzHeader {
     pub frame_count: u32,
     pub flags: HeaderFlags,
     pub audio_bits_per_sample: u8,
+    /// Display aspect ratio: `PAR_SQUARE` (0x00) for square 1:1 pixels,
+    /// `PAR_4_3` (0x01) for 4:3 stretched (DOS 320×200 / 640×400).
+    pub display_aspect_ratio: u8,
 }
 
 impl ZmbzHeader {
@@ -324,6 +318,11 @@ impl ZmbzHeader {
         let flags = HeaderFlags(flags_byte);
 
         let audio_bits_per_sample = reader.read_u8()?;
+        let display_aspect_ratio = reader.read_u8()?;
+
+        // Skip 7 reserved bytes (offset 0x21..0x28).
+        let mut reserved = [0u8; 7];
+        reader.read_exact(&mut reserved)?;
 
         // ── §3.2 validation: reject zero dimensions, bad framerate, and
         //    mismatched audio params before returning the header.
@@ -361,10 +360,11 @@ impl ZmbzHeader {
             frame_count,
             flags,
             audio_bits_per_sample,
+            display_aspect_ratio,
         })
     }
 
-    /// Write the header in canonical 32-byte ZMBZ binary layout to `writer`.
+    /// Write the header in canonical 40-byte ZMBZ binary layout to `writer`.
     /// Maximum bytes a single video payload should ever occupy.
     /// Used as a parser-safety cap: `width × height × bpp × 4`.
     pub fn max_video_payload_bytes(&self) -> usize {
@@ -392,6 +392,8 @@ impl ZmbzHeader {
         writer.write_u32::<LittleEndian>(self.frame_count)?;
         writer.write_u8(self.flags.as_byte())?;
         writer.write_u8(self.audio_bits_per_sample)?;
+        writer.write_u8(self.display_aspect_ratio)?;
+        writer.write_all(&[0u8; 7])?; // reserved
         Ok(())
     }
 }
@@ -419,12 +421,13 @@ mod tests {
             frame_count: 0,
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 16,
+            display_aspect_ratio: PAR_SQUARE,
         }
     }
 
     #[test]
-    fn header_size_is_32() {
-        assert_eq!(HEADER_SIZE, 32);
+    fn header_size_is_40() {
+        assert_eq!(HEADER_SIZE, 40);
         assert_eq!(MAGIC, *b"ZMBZ");
         assert_eq!(VERSION, 1);
         assert_eq!(FLAG_FOOTER_INDEX_PRESENT, 0x01);
@@ -469,6 +472,7 @@ mod tests {
             frame_count: 5,
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 16,
+            display_aspect_ratio: PAR_SQUARE,
         };
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
@@ -510,6 +514,10 @@ mod tests {
         assert_eq!(buf[30], 0x00);
         // 0x1F audio bits/sample = 16
         assert_eq!(buf[31], 16);
+        // 0x20 display_aspect_ratio = 0 (square)
+        assert_eq!(buf[32], PAR_SQUARE);
+        // 0x21..0x28 reserved = 7 zero bytes
+        assert_eq!(&buf[33..40], &[0u8; 7]);
     }
 
     #[test]
@@ -731,24 +739,11 @@ mod tests {
     fn header_flags_helper_methods() {
         let f = HeaderFlags::EMPTY;
         assert!(!f.has_footer_index());
-        assert!(!f.has_par_4_3());
         let f = f.with_footer_index(true);
         assert!(f.has_footer_index());
         assert_eq!(f.as_byte(), FLAG_FOOTER_INDEX_PRESENT);
         let f = f.with_footer_index(false);
         assert!(!f.has_footer_index());
-        let f = f.with_par_4_3(true);
-        assert!(f.has_par_4_3());
-        assert_eq!(f.as_byte(), FLAG_PAR_4_3);
-        let f = f.with_par_4_3(false);
-        assert!(!f.has_par_4_3());
-        // Footer + PAR combined.
-        let f = HeaderFlags::EMPTY
-            .with_footer_index(true)
-            .with_par_4_3(true);
-        assert!(f.has_footer_index());
-        assert!(f.has_par_4_3());
-        assert_eq!(f.as_byte(), FLAG_FOOTER_INDEX_PRESENT | FLAG_PAR_4_3);
         let f = HeaderFlags::FOOTER_PRESENT;
         assert!(f.has_footer_index());
     }

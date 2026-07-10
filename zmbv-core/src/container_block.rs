@@ -263,6 +263,7 @@ mod tests {
             frame_count: 2,
             flags: crate::header::HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,
+            display_aspect_ratio: crate::header::PAR_SQUARE,
         }
         .write(&mut buf)
         .unwrap();

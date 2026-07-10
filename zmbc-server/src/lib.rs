@@ -811,7 +811,7 @@ mod tests {
         use std::io::Write;
         use zmbv_core::{
             AudioCodec, CompressionType, FrameBlock, FrameFlags, Framerate, HeaderFlags,
-            IndexEntry, PixelFormat, Trailer, ZmbcHeader,
+            IndexEntry, PixelFormat, Trailer, ZmbcHeader, PAR_SQUARE,
         };
 
         let w: u16 = 4;
@@ -845,6 +845,7 @@ mod tests {
             frame_count: 3,
             flags: HeaderFlags::FOOTER_PRESENT,
             audio_bits_per_sample: 0,
+            display_aspect_ratio: PAR_SQUARE,
         };
         header.write(&mut buf).unwrap();
 
@@ -886,7 +887,7 @@ mod tests {
         use std::io::Write;
         use zmbv_core::{
             AudioCodec, CompressionType, FrameBlock, FrameFlags, Framerate, HeaderFlags,
-            PixelFormat, ZmbcHeader,
+            PixelFormat, ZmbcHeader, PAR_SQUARE,
         };
 
         let w: u16 = 4;
@@ -920,6 +921,7 @@ mod tests {
             frame_count: 2,
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,
+            display_aspect_ratio: PAR_SQUARE,
         };
         header.write(&mut buf).unwrap();
 

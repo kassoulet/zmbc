@@ -18,7 +18,7 @@ use zmbv_core::{
     compute_pcm_frame_offsets, cumulative_samples, read_container_block, AudioCodec,
     CompressionType, ContainerBlock, FrameBlock, FrameFlags, Framerate, GopAudioStream, GopBlock,
     HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader, Trailer, ZmbcHeader, FOOTER_MAGIC,
-    FOOTER_MAGIC_ZSTD, HEADER_SIZE, TRAILER_SIZE,
+    FOOTER_MAGIC_ZSTD, HEADER_SIZE, PAR_4_3, PAR_SQUARE, TRAILER_SIZE,
 };
 
 // ── Shared `line!` macro ──────────────────────────────────────────────────
@@ -332,7 +332,7 @@ fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
         } else {
             ""
         },
-        if header.flags.has_par_4_3() {
+        if header.display_aspect_ratio == PAR_4_3 {
             " (PAR 4:3)"
         } else {
             ""
@@ -1961,22 +1961,21 @@ fn run_encode_from_flat(
         // `header || all frame blocks` per FORMAT §2, and the
         // header must be the FINAL on-disk header (not a
         // post-patched version).
-        flags: {
-            let mut f = if emit_footer {
-                HeaderFlags::FOOTER_PRESENT
-            } else {
-                HeaderFlags::EMPTY
-            };
-            // T.8: auto-detect DOS 320×200 / 640×400 — set 4:3 PAR flag.
-            if (width == 320 && height == 200) || (width == 640 && height == 400) {
-                f = f.with_par_4_3(true);
-            }
-            f
+        flags: if emit_footer {
+            HeaderFlags::FOOTER_PRESENT
+        } else {
+            HeaderFlags::EMPTY
         },
         audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
             AUDIO_BITS_PER_SAMPLE
         } else {
             0
+        },
+        display_aspect_ratio: if (width == 320 && height == 200) || (width == 640 && height == 400)
+        {
+            PAR_4_3
+        } else {
+            PAR_SQUARE
         },
     };
     header
@@ -2124,22 +2123,21 @@ fn write_zmbc_reencode(
         },
         framerate,
         frame_count: raw_frames.len() as u32,
-        flags: {
-            let mut f = if emit_footer {
-                HeaderFlags::FOOTER_PRESENT
-            } else {
-                HeaderFlags::EMPTY
-            };
-            // T.8: auto-detect DOS 320×200 / 640×400 — set 4:3 PAR flag.
-            if (width == 320 && height == 200) || (width == 640 && height == 400) {
-                f = f.with_par_4_3(true);
-            }
-            f
+        flags: if emit_footer {
+            HeaderFlags::FOOTER_PRESENT
+        } else {
+            HeaderFlags::EMPTY
         },
         audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
             AUDIO_BITS_PER_SAMPLE
         } else {
             0
+        },
+        display_aspect_ratio: if (width == 320 && height == 200) || (width == 640 && height == 400)
+        {
+            PAR_4_3
+        } else {
+            PAR_SQUARE
         },
     };
     header
@@ -3928,6 +3926,7 @@ mod tests {
             frame_count: 2,
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,
+            display_aspect_ratio: PAR_SQUARE,
         };
 
         // 2. Concatenate the header and 2 frame blocks into a byte
