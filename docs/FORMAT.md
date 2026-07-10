@@ -205,6 +205,107 @@ decoder. It is NOT the real FFmpeg/DOSBox ZMBV codec (which uses a continuous
 zlib stream with `Z_SYNC_FLUSH`). Every frame — keyframe or delta — is
 independently compressed with Zlib or Zstd per the header's `CompressionType`.
 
+### Pixel Sample Layout (normative)
+
+A pixel sample — the unit of in-memory pixel storage — has a fully defined
+byte and bit layout for every supported `PixelFormat`. This section is the
+byte-level definition an independent decoder needs to reproduce pixels
+exactly; nothing here is implied by the `PixelFormat` byte alone. The
+succeeding sections below — `### Decompressed Wire Format`, `### Delta
+Opcode Stream`, and the `## Keyframe Pixel Pre-Filter` group — build on this
+byte-level foundation; an independent decoder author reading in order should
+hit this section first.
+
+**Endianness and scan order.** Multi-byte packed samples are **little-endian**:
+byte 0 is the LSB, byte 1 is the MSB (per `u16::from_le_bytes` and the
+`LittleEndian` writes in `zmbv-core/src/{decode,encode}.rs`). Every format
+uses **row-major, top-to-bottom, left-to-right** scan order — pixel index
+`i = y * width + x`, regardless of pixel format.
+
+**Per-format layout.**
+
+| `PixelFormat` | Format byte (`0x0A`) | `bpp` | bytes / pixel | Keyframe body shape (post-decompression, post-flags byte, post-palette if any) |
+|---|---|---|---|---|
+| `Pal8`        | `0x08` | 8  | 1 | `[n index bytes]` — single plane (planar step is the identity); conditional PNG-Sub filter (see below). |
+| `Rgb555`      | `0x0F` | 15 | 2 | `[n × 2 bytes]` — packed; never planar, never Sub. |
+| `Rgb565`      | `0x10` | 16 | 2 | `[n × 2 bytes]` — packed; never planar, never Sub. |
+| `Rgb888`      | `0x18` | 24 | 3 | `[R plane][G plane][B plane]` — each plane `width × height` bytes, row-major; conditional PNG-Sub per plane. |
+| `Xrgb8888`    | `0x20` | 32 | 4 | `[R plane][G plane][B plane]` — **X channel dropped**: body is `3n` bytes, **not** `4n`. |
+
+The `Rgb888` / `Xrgb8888` planar layout and the conditional `Sub` pre-filter
+apply to **keyframes only** and are governed by the inner keyframe flags byte
+bit 2 (`SUB_FILTER_FLAG = 0x04`, defined in `zmbv-core/src/decode.rs`).
+Delta frames keep their block / motion-vector / XOR structure unchanged; see
+[the Delta Opcode Stream section](#delta-opcode-stream) below for byte layout.
+The `Rgb555` / `Rgb565` packed formats are never pre-filtered because their
+R/G/B channels share the same 2-byte pixel word and cannot be Sub-filtered
+byte-wise.
+
+**Bit layouts for the packed formats.** Both `Rgb555` and `Rgb565` are 16-bit
+little-endian words. Bits are numbered from the **LSB** (the first byte on
+disk), not from the MSB — so on disk `[byte0, byte1] = [LSB, MSB]`.
+
+**RGB555** (`PixelFormat::Rgb555 = 0x0F`, 15 bits used, bit 15 ignored):
+
+| Bits   | Channel | Levels |
+|--------|---------|--------|
+| 0..4   | Blue    | 32     |
+| 5..9   | Green   | 32     |
+| 10..14 | Red     | 32     |
+| 15     | unused  | n/a    |
+
+Channel extraction reads `u16 = u16::from_le_bytes([chunk[0], chunk[1]])`
+then computes `((p >> 10) & 0x1F)` for red, `((p >> 5) & 0x1F)` for green,
+and `(p & 0x1F)` for blue (see `zmbv-core/src/decode.rs::raw_to_rgba`, the
+`15 =>` arm). Bit 15 sits at mask `0x8000` and is silently dropped on read —
+an encoder SHOULD emit `0` on writes so the field's ignored-bit contract
+stays deterministic across decoders (`header.rs::PixelFormat::Rgb555` doc
+comment calls it `bit 15 ignored`).
+
+**RGB565** (`PixelFormat::Rgb565 = 0x10`, all 16 bits used):
+
+| Bits   | Channel | Levels |
+|--------|---------|--------|
+| 0..4   | Blue    | 32     |
+| 5..10  | Green   | 64     |
+| 11..15 | Red     | 32     |
+
+Channel extraction: `((p >> 11) & 0x1F)` for red, `((p >> 5) & 0x3F)` for
+green, `(p & 0x1F)` for blue (`zmbv-core/src/decode.rs::raw_to_rgba`, the
+`16 =>` arm). Green occupies 6 bits because the human visual system is most
+sensitive to luminance, which green-channel fidelity dominates — this is
+why `header.rs::PixelFormat::Rgb565` calls itself `R=5, G=6, B=5`.
+
+**Channel upscaling on RGBA output (`raw_to_rgba`).** Native and Wasm decoders
+both export frames as **RGBA8888 row-major, 4 bytes / pixel**. Channel
+upscaling preserves MSB-anchor fidelity via bit replication
+(`zmbv-core/src/decode.rs::raw_to_rgba`):
+
+* `Pal8`: R/G/B come from `palette[idx * 3]`, `palette[idx * 3 + 1]`,
+  `palette[idx * 3 + 2]`. Alpha = `0xFF`.
+* `RGB555`: each 5-bit channel `c` expands to `(c << 3) | (c >> 2)`.
+  Replicates the top 3 bits onto the bottom 3, so the 32 levels spread
+  across all 256 with stride 8 — 5→8 expansion is bit-perfect.
+* `RGB565`: red and blue use the same `(c << 3) | (c >> 2)` (5→8); green
+  uses `(c << 2) | (c >> 4)` (6→8).
+* `RGB888`: keyframe body is planar-RGB; `deplanarize_pixels` writes BGR
+  output to `prev_frame`, and `raw_to_rgba` swaps to RGBA on export.
+  Alpha = `0xFF`.
+* `XRGB8888`: same as RGB888, except `prev_frame` byte 3 (the X slot) is
+  always `0` on write and is dropped — alpha on output is `0xFF`, X is
+  discarded. `raw_to_rgba`'s 32-bit arm's `// A (discard X)` comment
+  documents the contract.
+
+**Why "5 → 6 → 8" (informative only).** The naming progression
+`RGB555 → RGB565 → RGB888` represents direct-colour **depth**: RGB555 stores
+three channels at 5-bit precision in 2 bytes (15 + 1 unused bit), RGB565
+gives green one extra bit at no extra bytes (16), and RGB888 dedicates one
+full byte per channel (24). It is **NOT** chroma subsampling: each step is
+a strict superset of the previous luminance depth, all sharing the same
+blue-LSB byte order. Independent-decoder authors should not conflate
+5→6→8 with the 4:2:2 / 4:2:0 patterns from other codecs — those refer to
+chroma plane decimation, not per-channel bit depth.
+
 ### Decompressed Wire Format
 
 After decompression, the inner byte stream is:
