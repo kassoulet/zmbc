@@ -727,14 +727,17 @@ fn keyframe_interval_frames(explicit: usize, framerate: Framerate) -> usize {
     (frames as usize).max(1)
 }
 
-/// Warn if the source dimensions appear to be an integer-scaled (zoomed)
-/// version of a common DOS resolution. Zoomed captures waste space and
-/// lose pixel-perfect quality — they should be captured at native
-/// resolution instead. Only warns on scale factors ≥ 2 (1× is native).
+/// Detect if the source dimensions are an integer-scaled (zoomed)
+/// version of a common DOS resolution, and return the native
+/// (base_w, base_h) to rescale back to.
+///
+/// Returns `None` when the source is already at native resolution
+/// or doesn't match any known DOS resolution. Only detects scale
+/// factors ≥ 2 (1× is native).
 ///
 /// Common DOS resolutions checked:
 ///   320×200, 320×240, 320×400, 360×240, 640×400, 640×480
-fn warn_if_zoomed(width: u16, height: u16) {
+fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
     const DOS_RES: [(u16, u16); 6] = [
         (320, 200),
         (320, 240),
@@ -746,20 +749,12 @@ fn warn_if_zoomed(width: u16, height: u16) {
     for (bw, bh) in DOS_RES {
         if width.is_multiple_of(bw) && height.is_multiple_of(bh) && width / bw == height / bh {
             let scale = width / bw;
-            if scale == 1 {
-                // Exact match to a known DOS resolution — not zoomed.
-                return;
-            }
             if scale >= 2 {
-                eprintln!(
-                    "[zmbc-encoder] warning: {width}x{height} is {scale}× {bw}x{bh} — \
-                     likely a zoomed capture. Re-capture at native resolution \
-                     for pixel-perfect quality and smaller files."
-                );
-                return;
+                return Some((bw, bh));
             }
         }
     }
+    None
 }
 
 /// Reject dimensions the re-encode path cannot yet handle. pal8 is now
@@ -833,8 +828,24 @@ fn run_encode_from_video(
         probe.pixel_format
     };
 
-    validate_reencode_target(target_pf, probe.width, probe.height)?;
-    warn_if_zoomed(probe.width, probe.height);
+    // T.7: detect integer-scaled (zoomed) DOS captures and auto-rescale
+    // to native resolution (e.g. 1280x800 → 320x200). The scale filter
+    // uses nearest-neighbour (`flags=neighbor`) so integer-zoom
+    // descaling is pixel-perfect — no bilinear blurring.
+    let scale_target = detect_zoom(probe.width, probe.height);
+    let (encode_width, encode_height) = scale_target.unwrap_or((probe.width, probe.height));
+    if let Some((bw, bh)) = scale_target {
+        eprintln!(
+            "[zmbc-encoder] auto-rescale: {}x{} → {}x{} ({}× zoom, nearest-neighbour)",
+            probe.width,
+            probe.height,
+            bw,
+            bh,
+            probe.width / bw
+        );
+    }
+
+    validate_reencode_target(target_pf, encode_width, encode_height)?;
 
     let audio_codec = if no_audio || !probe.has_audio {
         AudioCodec::None
@@ -854,9 +865,15 @@ fn run_encode_from_video(
     // data) AFTER the pixel data in every frame. The splitting code slices
     // pixels from offset 0 and discards the trailing suffix; the suffix
     // size is reported only for diagnostics.
-    let pixel_bytes = probe.width as usize * probe.height as usize * target_pf.bpp_bytes();
-    let actual_frame_size =
-        detect_raw_frame_layout(video_path, target_pf, &staging, probe.width, probe.height)?;
+    let pixel_bytes = encode_width as usize * encode_height as usize * target_pf.bpp_bytes();
+    let actual_frame_size = detect_raw_frame_layout(
+        video_path,
+        target_pf,
+        &staging,
+        probe.width,
+        probe.height,
+        scale_target,
+    )?;
 
     let mut raw_frames: Vec<Vec<u8>>;
     let mut palette_for_encoder: Option<[u8; 768]> = None;
@@ -866,7 +883,13 @@ fn run_encode_from_video(
         let pal = extract_pal8_palette_raw(video_path, &palette_png, &palette_raw)?;
         eprintln!("[zmbc-encoder] pal8 palette extracted (768 bytes)");
         let raw_path = staging.path().join("video.raw");
-        spawn_ffmpeg_video_raw(video_path, &raw_path, target_pf, Some(&palette_png))?;
+        spawn_ffmpeg_video_raw(
+            video_path,
+            &raw_path,
+            target_pf,
+            Some(&palette_png),
+            scale_target,
+        )?;
         raw_frames = read_raw_frames(&raw_path, actual_frame_size, pixel_bytes)?;
         eprintln!("[zmbc-encoder] decoded {} raw frame(s)", raw_frames.len());
 
@@ -883,11 +906,13 @@ fn run_encode_from_video(
         palette_for_encoder = Some(sorted_palette);
     } else {
         let raw_path = staging.path().join("video.raw");
-        spawn_ffmpeg_video_raw(video_path, &raw_path, target_pf, None)?;
+        spawn_ffmpeg_video_raw(video_path, &raw_path, target_pf, None, scale_target)?;
         raw_frames = read_raw_frames(&raw_path, actual_frame_size, pixel_bytes)?;
         eprintln!("[zmbc-encoder] decoded {} raw frame(s)", raw_frames.len());
     }
     let probe = VideoProbe {
+        width: encode_width,
+        height: encode_height,
         pixel_format: target_pf,
         ..probe
     };
@@ -1117,6 +1142,11 @@ fn pixel_format_to_ffmpeg_pix_arg(pf: PixelFormat) -> &'static str {
 /// Decode the source video to a flat `rawvideo` stream of the given pixel
 /// format — one tightly-packed frame after another, no container, no padding.
 ///
+/// When `scale_target` is `Some((w, h))`, ffmpeg's `scale` filter is applied
+/// (`flags=neighbor` for nearest-neighbour, preserving pixel-perfect sharpness
+/// for integer-zoomed captures). The output frame dimensions will be `(w, h)`
+/// regardless of the source dimensions.
+///
 /// For `pal8`, `palette_raw_path` must point to a 768-byte raw RGB palette
 /// previously written by [`extract_pal8_palette_raw`]. ffmpeg's `paletteuse`
 /// filter is then applied to re-quantize the source into EXACTLY those 256
@@ -1127,6 +1157,7 @@ fn spawn_ffmpeg_video_raw(
     raw_path: &Path,
     pixel_format: PixelFormat,
     palette_raw_path: Option<&Path>,
+    scale_target: Option<(u16, u16)>,
 ) -> Result<(), String> {
     let pix_arg = pixel_format_to_ffmpeg_pix_arg(pixel_format);
     let mut cmd = Command::new("ffmpeg");
@@ -1140,35 +1171,74 @@ fn spawn_ffmpeg_video_raw(
         let palette_path = palette_raw_path.ok_or_else(|| {
             "pal8 requires a palette raw path (call extract_pal8_palette_raw first)".to_string()
         })?;
-        eprintln!(
-            "[zmbc-encoder] ffmpeg -i {} -i {} -an -filter_complex \"[0:v][1:v]paletteuse=dither=none[out]\" -map \"[out]\" -f rawvideo -pix_fmt {} {}",
-            video_path,
-            palette_path.display(),
-            pix_arg,
-            raw_path.display()
-        );
-        cmd.args(["-i", &palette_path.to_string_lossy()])
-            .args([
+        if let Some((sw, sh)) = scale_target {
+            // Scale BEFORE paletteuse so the palette is applied to the
+            // downscaled pixels (nearest-neighbour for pixel-perfect
+            // integer-zoomed DOS captures).
+            let filter = format!(
+                "[0:v]scale={sw}:{sh}:flags=neighbor[scaled];[scaled][1:v]paletteuse=dither=none[out]"
+            );
+            eprintln!(
+                "[zmbc-encoder] ffmpeg -i {} -i {} -filter_complex \"{filter}\" -map \"[out]\" -f rawvideo -pix_fmt {} {} (scale to {}x{})",
+                video_path,
+                palette_path.display(),
+                pix_arg,
+                raw_path.display(),
+                sw, sh
+            );
+            cmd.args(["-i", &palette_path.to_string_lossy()])
+                .args(["-an", "-filter_complex", &filter, "-map", "[out]"])
+                .args(["-f", "rawvideo", "-pix_fmt", pix_arg])
+                .arg(raw_path);
+        } else {
+            eprintln!(
+                "[zmbc-encoder] ffmpeg -i {} -i {} -an -filter_complex \"[0:v][1:v]paletteuse=dither=none[out]\" -map \"[out]\" -f rawvideo -pix_fmt {} {}",
+                video_path,
+                palette_path.display(),
+                pix_arg,
+                raw_path.display()
+            );
+            cmd.args(["-i", &palette_path.to_string_lossy()])
+                .args([
+                    "-filter_complex",
+                    "[0:v][1:v]paletteuse=dither=none[out]",
+                    "-map",
+                    "[out]",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    pix_arg,
+                ])
+                .arg(raw_path);
+        }
+    } else {
+        if let Some((sw, sh)) = scale_target {
+            eprintln!(
+                "[zmbc-encoder] ffmpeg -i {} -vf scale={sw}:{sh}:flags=neighbor -an -f rawvideo -pix_fmt {} {}",
+                video_path,
+                pix_arg,
+                raw_path.display()
+            );
+            cmd.args([
+                "-vf",
+                &format!("scale={sw}:{sh}:flags=neighbor"),
                 "-an",
-                "-filter_complex",
-                "[0:v][1:v]paletteuse=dither=none[out]",
-                "-map",
-                "[out]",
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
                 pix_arg,
             ])
             .arg(raw_path);
-    } else {
-        eprintln!(
-            "[zmbc-encoder] ffmpeg -i {} -an -f rawvideo -pix_fmt {} {}",
-            video_path,
-            pix_arg,
-            raw_path.display()
-        );
-        cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", pix_arg])
-            .arg(raw_path);
+        } else {
+            eprintln!(
+                "[zmbc-encoder] ffmpeg -i {} -an -f rawvideo -pix_fmt {} {}",
+                video_path,
+                pix_arg,
+                raw_path.display()
+            );
+            cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", pix_arg])
+                .arg(raw_path);
+        }
     }
 
     let output = cmd
@@ -1336,6 +1406,11 @@ fn split_raw_frames(
 /// Detect the true per-frame output size from ffmpeg rawvideo by running a
 /// 1-frame decode and measuring the result.
 ///
+/// When `scale_target` is `Some((w, h))`, the expected pixel count is
+/// computed against the scaled (base) dimensions rather than the source
+/// dimensions, because ffmpeg's scale filter will have already resized
+/// the output before it reaches the rawvideo muxer.
+///
 /// On a pal8 source with `paletteuse`, ffmpeg emits each rawvideo
 /// frame as `[pixel-plane || 256×4-byte palette plane]` (1024-byte
 /// suffix per frame). On non-pal8 sources the per-frame size is
@@ -1351,17 +1426,23 @@ fn detect_raw_frame_layout(
     staging: &TempDir,
     width: u16,
     height: u16,
+    scale_target: Option<(u16, u16)>,
 ) -> Result<usize, String> {
+    let (out_w, out_h) = scale_target.unwrap_or((width, height));
     let probe_path = staging.path().join("frame_probe.raw");
-    let expected_pixel = width as usize * height as usize * target_pf.bpp_bytes();
+    let expected_pixel = out_w as usize * out_h as usize * target_pf.bpp_bytes();
 
     // Decode just one frame to measure the actual per-frame byte count
-    // that ffmpeg's decoder emits for this file.
+    // that ffmpeg's decoder emits for this file. Apply the same scale
+    // filter as the main decode so we probe the actual per-frame size.
     let mut cmd = Command::new("ffmpeg");
     cmd.arg("-y")
         .args(["-hide_banner", "-loglevel", "error", "-nostats"])
-        .args(["-i", video_path])
-        .args(["-an", "-frames:v", "1"])
+        .args(["-i", video_path]);
+    if let Some((sw, sh)) = scale_target {
+        cmd.args(["-vf", &format!("scale={sw}:{sh}:flags=neighbor")]);
+    }
+    cmd.args(["-an", "-frames:v", "1"])
         .args([
             "-f",
             "rawvideo",
