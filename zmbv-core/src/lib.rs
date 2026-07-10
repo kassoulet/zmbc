@@ -1,4 +1,4 @@
-//! `zmbv-core` — self-describing ZMBZ container + inner ZMBV codec.
+//! `zmbv-core` — self-describing ZMBC container + inner ZMBV codec.
 //!
 //! Layers (outside → in):
 //!
@@ -37,7 +37,7 @@ pub use header::{
     FLAG_FOOTER_INDEX_PRESENT, HEADER_SIZE, MAGIC, VERSION,
 };
 pub use reader::ZmbzReader;
-pub use seekable::SeekableZmbzReader;
+pub use seekable::SeekableZmbcReader;
 
 // ── Renamed exports (ZMBZ → ZMBC) ─────────────────────────────────────────
 
@@ -45,7 +45,7 @@ pub use decode::ZmbvDecoder as ZmbzDecoder;
 pub use encode::ZmbvEncoder as ZmbzEncoder;
 pub use header::ZmbzHeader as ZmbcHeader;
 pub use reader::ZmbzReader as ZmbcReader;
-pub use seekable::SeekableZmbzReader as SeekableZmbcReader;
+pub use seekable::SeekableZmbcReader as SeekableZmbzReader;
 
 /// Trailer magic for zstd-compressed indexes (same value as FOOTER_MAGIC
 /// in the current format; reserved for future format evolution).

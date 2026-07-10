@@ -1,9 +1,9 @@
 /**
- * Wasm decoder wrapper — loads .zmbz and decodes frames via stateful API.
+ * Wasm decoder wrapper — loads .zmbc and decodes frames via stateful API.
  *
  * Supports two loading modes:
  * 1. **Full-file** (`load()` / `loadFromArrayBuffer()`): fetches the entire
- *    `.zmbz` file, then decodes with O(1) sequential access.
+ *    `.zmbc` file, then decodes with O(1) sequential access.
  * 2. **Streaming** (`loadStreaming()`): fetches the 32-byte header and footer
  *    index first, then fetches individual frame blocks on demand via HTTP
  *    `Range` / `Content-Range` headers (Phase 3.2).
@@ -86,11 +86,11 @@ async function fetchRange(url: string, start: number, end?: number): Promise<Uin
 // ── Remote file: range-request streaming ────────────────────────────────────
 
 /**
- * Manages lazy, on-demand loading of a `.zmbz` file from a URL via HTTP
+ * Manages lazy, on-demand loading of a `.zmbc` file from a URL via HTTP
  * Range requests. Fetches the header and footer index eagerly, then
  * individual frame blocks as needed.
  */
-export class ZmbzRemoteFile {
+export class ZmbcRemoteFile {
   readonly url: string;
   /** Total file size (from Content-Range or Content-Length). */
   fileSize: number = 0;
@@ -108,8 +108,8 @@ export class ZmbzRemoteFile {
   }
 
   /** Create and initialise: fetch header + footer index. */
-  static async open(url: string): Promise<ZmbzRemoteFile> {
-    const rf = new ZmbzRemoteFile(url);
+  static async open(url: string): Promise<ZmbcRemoteFile> {
+    const rf = new ZmbcRemoteFile(url);
 
     // Probe: fetch first HEADER_SIZE bytes to get the header.
     try {
@@ -268,7 +268,7 @@ export class Decoder {
   private buffer: ArrayBuffer | null = null;
   private _header: HeaderInfo | null = null;
   /** Remote file handle for streaming mode. */
-  private remote: ZmbzRemoteFile | null = null;
+  private remote: ZmbcRemoteFile | null = null;
   /** Whether we're in streaming mode. */
   private _streaming: boolean = false;
   /** Last decoded frame index (tracked for streaming O(1) sequential). */
@@ -280,7 +280,7 @@ export class Decoder {
     this.wasm = mod as unknown as WasmAPI;
   }
 
-  /** Load a .zmbz from a URL (full-file fetch). */
+  /** Load a .zmbc from a URL (full-file fetch). */
   async load(url: string): Promise<HeaderInfo> {
     await this.initWasm();
     const resp = await fetch(url);
@@ -290,7 +290,7 @@ export class Decoder {
   }
 
   /**
-   * Load a .zmbz from a URL using range-request streaming.
+   * Load a .zmbc from a URL using range-request streaming.
    *
    * Fetches only the 32-byte header and footer index eagerly; individual
    * frame blocks are fetched on demand during playback (Phase 3.2).
@@ -303,7 +303,7 @@ export class Decoder {
     this._streaming = true;
     this._currentFrame = -1;
 
-    this.remote = await ZmbzRemoteFile.open(url);
+    this.remote = await ZmbcRemoteFile.open(url);
 
     // Fall back to full-file mode if no range support or no index.
     if (!this.remote.supportsRange || this.remote.indexEntries.length === 0) {

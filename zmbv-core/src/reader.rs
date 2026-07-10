@@ -6,7 +6,7 @@ use crate::footer::{INDEX_ENTRY_SIZE, TRAILER_SIZE};
 use crate::frame::FrameBlock;
 use crate::header::{ZmbzHeader, HEADER_SIZE};
 
-/// A streaming reader for `.zmbz` files.
+/// A streaming reader for `.zmbc` files.
 ///
 /// Wraps a buffered byte source, parses the header on construction, and
 /// provides an iterator-like interface for reading successive [`FrameBlock`]s.
@@ -22,9 +22,9 @@ use crate::header::{ZmbzHeader, HEADER_SIZE};
 ///
 /// ```no_run
 /// # use std::fs::File;
-/// # use zmbv_core::ZmbzReader;
-/// let file = File::open("demo.zmbz").unwrap();
-/// let mut reader = ZmbzReader::new(file).unwrap();
+/// # use zmbv_core::ZmbcReader;
+/// let file = File::open("demo.zmbc").unwrap();
+/// let mut reader = ZmbcReader::new(file).unwrap();
 /// println!("{}×{} @ {:.4} Hz", reader.header().width, reader.header().height,
 ///          reader.header().framerate.hz());
 /// while let Some(frame) = reader.next_frame().unwrap() {
@@ -51,7 +51,7 @@ pub struct ZmbzReader<R: Read + Seek> {
 }
 
 impl<R: Read + Seek> ZmbzReader<R> {
-    /// Construct a new `ZmbzReader` by reading and validating the header from
+    /// Construct a new `ZmbcReader` by reading and validating the header from
     /// `source`.
     pub fn new(mut source: R) -> Result<Self, ZmbzError> {
         // Seek to EOF to get the total file size, then back to 0 so
@@ -289,17 +289,18 @@ mod tests {
         let block2_start = buf.len() as u64;
         block2.write(&mut buf).unwrap();
 
-        // Write the footer: 2 index entries + 16-byte trailer.
+        // Write the footer: 2 GOP index entries + 16-byte trailer.
+        // Each frame is its own GOP (1 frame per GOP).
+        let gop0_size = (block2_start - block1_start) as u32;
+        let gop1_size = (buf.len() as u64 - block2_start) as u32;
         let index_start = buf.len() as u64;
         IndexEntry {
-            offset: block1_start,
-            is_keyframe: true,
+            keyframe_block_size: gop0_size,
         }
         .write(&mut buf)
         .unwrap();
         IndexEntry {
-            offset: block2_start,
-            is_keyframe: false,
+            keyframe_block_size: gop1_size,
         }
         .write(&mut buf)
         .unwrap();

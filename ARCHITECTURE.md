@@ -191,7 +191,7 @@ bugs / cleanup work belong.
 
 ```
                              ffmpeg                             flacenc
-   source video  ──────►  (deinterleave +  ──────►  ZmbzEncoder  ──────► ZmbzFrameBlock
+   source video  ──────►  (deinterleave +  ──────►  ZmbzEncoder  ──────► ZmbcFrameBlock
    (.avi / .mp4 /         probe: width /                      │
     .mkv / ...)            height / fps /                  compression:
                           pixel fmt / audio)                  zlib | zstd
@@ -210,7 +210,7 @@ bugs / cleanup work belong.
 Key facts:
 
 - ffmpeg runs **outside** the Rust process; the encoder shells out.
-- The Zmbz re-encode is mandatory — see `TASKS.md` R.1 — the codec on
+- The ZMBC re-encode is mandatory — see `TASKS.md` R.1 — the codec on
   disk is always the project's own, never a verbatim DOSBox bitstream.
 - Audio frames are sliced per VFR step exactly (`floor((n+1)·R) − floor(n·R)`
   per `TASKS.md` R.8) — never the header's sample rate.
@@ -243,9 +243,9 @@ frame 0, never based on `frame_count` alone.
                               ▼
    Range: index     ─►  parse IndexArray → nearest prior keyframe
                               ▼
-   Range: keyframe  ─►  ZmbzWasmDecoder.decode_into_state
+   Range: keyframe  ─►  ZmbcWasmDecoder.decode_into_state
                               ▼
-   Range: deltas    ─►  ZmbzWasmDecoder.decode_block per frame
+   Range: deltas    ─►  ZmbcWasmDecoder.decode_block per frame
                               ▼
                           RGBA8888 stuffed into Uint8Array
                               ▼

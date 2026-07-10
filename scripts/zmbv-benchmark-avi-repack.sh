@@ -22,6 +22,7 @@
 #
 # Requirements:
 #   - cargo (Rust toolchain) with zmbc-encoder built (release preferred)
+#   - zmbc-inspect built (release preferred)
 #   - ffmpeg / ffprobe on PATH
 #   - avi-repack/*.mkv files present (produced by zmbv-repack.sh)
 
@@ -92,6 +93,25 @@ ZMBV_PACK=$(find_zmbv_pack)
 if [[ -z "$ZMBV_PACK" ]]; then
     echo "ERROR: zmbc-encoder binary not found. Build the workspace first:" >&2
     echo "  cargo build --release --workspace" >&2
+    exit 1
+fi
+
+# ── Locate zmbc-inspect binary ────────────────────────────────────────────
+find_zmbc_inspect() {
+    if [[ -x "$project_root/target/release/zmbc-inspect" ]]; then
+        echo "$project_root/target/release/zmbc-inspect"
+    elif [[ -x "$project_root/target/debug/zmbc-inspect" ]]; then
+        echo "$project_root/target/debug/zmbc-inspect"
+    elif command -v zmbc-inspect >/dev/null 2>&1; then
+        echo "zmbc-inspect"
+    else
+        echo ""
+    fi
+}
+ZMBV_INSPECT=$(find_zmbc_inspect)
+if [[ -z "$ZMBV_INSPECT" ]]; then
+    echo "ERROR: zmbc-inspect binary not found. Build the workspace first:" >&2
+    echo "  cargo build --release -p zmbc-inspect" >&2
     exit 1
 fi
 
@@ -217,6 +237,13 @@ pack_one() {
     fi
 }
 
+# ── Inspect one ZMBC via zmbc-inspect ────────────────────────────────────
+inspect_one() {
+    local input=$1 output=$2 label=$3
+    echo "  → inspect $label ..." >&2
+    "$ZMBV_INSPECT" zmbc "$input" -o "$output" 2>/dev/null && echo "ok" || echo "FAIL"
+}
+
 # ── Probe source info ─────────────────────────────────────────────────────
 probe_source() {
     local file=$1
@@ -254,13 +281,21 @@ benchmark_one() {
 
     # ── Mode 0 (zlib) ─────────────────────────────────────────────────
     local m0_out="$OUTPUT_DIR/${stem}_m0.zmbc"
+    local m0_report="$OUTPUT_DIR/${stem}_m0.report.html"
     IFS='|' read -r m0_size m0_time <<< "$(pack_one "$input" "$m0_out" 0 "Mode 0")"
+    if [[ -n "$m0_size" && "$m0_size" != "FAIL" ]]; then
+        inspect_one "$m0_out" "$m0_report" "Mode 0 report"
+    fi
 
     # ── Mode 1 (zstd) ─────────────────────────────────────────────────
     local m1_size="" m1_time=""
     if ! $SKIP_M1; then
         local m1_out="$OUTPUT_DIR/${stem}_m1.zmbc"
+        local m1_report="$OUTPUT_DIR/${stem}_m1.report.html"
         IFS='|' read -r m1_size m1_time <<< "$(pack_one "$input" "$m1_out" 1 "Mode 1")"
+        if [[ -n "$m1_size" && "$m1_size" != "FAIL" ]]; then
+            inspect_one "$m1_out" "$m1_report" "Mode 1 report"
+        fi
     fi
 
     # ── Compute percentages ───────────────────────────────────────────
@@ -346,6 +381,7 @@ HEADER
     echo "" >&"$out_fd"
     echo "Generated on $(date '+%Y-%m-%d %H:%M:%S')" >&"$out_fd"
     echo "zmbc-encoder: $ZMBV_PACK" >&"$out_fd"
+    echo "zmbc-inspect: $ZMBV_INSPECT" >&"$out_fd"
     echo "ffmpeg: $(ffmpeg -version 2>&1 | head -1)" >&"$out_fd"
 }
 
@@ -355,9 +391,11 @@ HEADER
 
 echo "zmbv-benchmark-avi-repack: packing ${#INPUTS[@]} input(s) into $OUTPUT_DIR" >&2
 echo "  zmbc-encoder: $ZMBV_PACK" >&2
+echo "  zmbc-inspect: $ZMBV_INSPECT" >&2
 if $SKIP_M1; then
     echo "  Mode 1 (zstd): SKIPPED" >&2
 fi
+echo "  HTML inspection reports will be written per .zmbc file" >&2
 echo >&2
 
 for input in "${INPUTS[@]}"; do

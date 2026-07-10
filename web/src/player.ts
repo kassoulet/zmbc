@@ -188,13 +188,13 @@ export class Player {
       if (files && files.length > 0) {
         let added = 0;
         for (let i = 0; i < files.length; i++) {
-          if (files[i].name.toLowerCase().endsWith(".zmbz")) {
+          if (files[i].name.toLowerCase().endsWith(".zmbc")) {
             this.addToPlaylist(files[i]);
             added++;
           }
         }
         if (added === 0) {
-          this.setStatus("Only .zmbz files are supported");
+          this.setStatus("Only .zmbc files are supported");
         }
       }
     });
@@ -341,7 +341,7 @@ export class Player {
     if (this.playlist.length === 0) {
       const empty = document.createElement("div");
       empty.className = "playlist-empty";
-      empty.textContent = "Drop .zmbz files or add URLs to build a playlist";
+      empty.textContent = "Drop .zmbc files or add URLs to build a playlist";
       this.playlistEl.appendChild(empty);
       return;
     }

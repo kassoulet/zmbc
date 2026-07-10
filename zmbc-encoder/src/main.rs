@@ -219,6 +219,17 @@ fn main() {
     }
 }
 
+/// Compute the cumulative byte offset of GOP entry `idx` in the post-O.9
+/// per-GOP index.  Each entry stores the on-disk size of one GOP unit;
+/// the absolute offset is `HEADER_SIZE + sum of preceding entry sizes`.
+fn gop_offset(entries: &[IndexEntry], idx: usize) -> u64 {
+    zmbv_core::header::HEADER_SIZE as u64
+        + entries[..idx]
+            .iter()
+            .map(|e| e.keyframe_block_size as u64)
+            .sum::<u64>()
+}
+
 // ── Info subcommand ────────────────────────────────────────────────────────
 
 fn run_info(path: &str, footer_details: bool) -> Result<(), String> {
@@ -437,25 +448,24 @@ fn run_info_footer_details<W: Write>(path: &str, w: &mut W) -> Result<(), String
         }
     }
 
-    // Keyframe indices.
-    let keyframe_indices: Vec<usize> = index
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.is_keyframe)
-        .map(|(i, _)| i)
-        .collect();
+    // In the post-O.9 per-GOP index every entry corresponds to a keyframe
+    // (the first frame of each GOP), so all entries are keyframes.
+    let keyframe_indices: Vec<usize> = (0..index.entries.len()).collect();
     line!(
         w,
         "Keyframe Indices:    {keyframe_indices:?}  ({} total)",
         keyframe_indices.len()
     );
 
-    // Per-frame offsets.
-    line!(w, "Frame Offsets:");
+    // GOP offsets (computed cumulatively from keyframe_block_size).
+    line!(w, "GOP Offsets:");
     for (i, entry) in index.entries.iter().enumerate() {
-        let tag = if entry.is_keyframe { "K" } else { "D" };
-        line!(w, "  #{i:<3} {tag}   @  {}", entry.offset);
+        let offset = gop_offset(&index.entries, i);
+        line!(
+            w,
+            "  #{i:<3} K   @  {offset}  (size {})",
+            entry.keyframe_block_size
+        );
     }
     line!(w, "=== END ===");
     Ok(())
@@ -889,10 +899,10 @@ fn run_encode_from_video(
 
     let interval_frames = keyframe_interval_frames(keyframe_interval, probe.framerate);
     eprintln!(
-        "[zmbc-encoder] writing zmbz: {} (mode {}, keyframe interval {} frames)",
+        "[zmbc-encoder] writing zmbc: {} (mode {}, keyframe interval {} frames)",
         output_path, mode, interval_frames
     );
-    let frames = write_zmbz_reencode(
+    let frames = write_zmbc_reencode(
         output_path,
         &raw_frames,
         probe.width,
@@ -1711,7 +1721,7 @@ fn run_encode_from_flat(
             raw_frames.push(decoder.raw_pixels().to_vec());
         }
         let interval = keyframe_interval_frames(keyframe_interval, framerate);
-        return write_zmbz_reencode(
+        return write_zmbc_reencode(
             output_path,
             &raw_frames,
             width,
@@ -1879,7 +1889,7 @@ fn read_prefixed_frames(path: &str) -> Result<Vec<Vec<u8>>, String> {
 /// For all other pixel formats `palette` is `None` and the encoder emits
 /// no palette in the keyframe body.
 #[allow(clippy::too_many_arguments)]
-fn write_zmbz_reencode(
+fn write_zmbc_reencode(
     output_path: &str,
     raw_frames: &[Vec<u8>],
     width: u16,
@@ -2060,10 +2070,18 @@ fn reconcile_written_frame_count(
     declared: u32,
 ) -> Result<u32, String> {
     use std::io::Seek;
-    let actual = footer.entries.len() as u32;
+    // Flush any in-flight GOP so the CRC table is in its final state
+    // (the CRC domain is header + all frame blocks; the index array
+    // and trailer come later).
+    footer.flush_pending_gop();
+    let actual = footer.recorded_frame_count;
     // No footer tracking → nothing to reconcile.
     if !footer.emit {
-        debug_assert_eq!(actual, 0, "entries must be empty when emit is false");
+        debug_assert_eq!(
+            footer.entries.len(),
+            0,
+            "entries must be empty when emit is false"
+        );
         return Ok(declared);
     }
     if actual == declared {
@@ -2187,6 +2205,16 @@ struct FooterIndexTracker {
     stream_crc: u32,
     /// True iff the user passed `--no-footer-index`.
     emit: bool,
+    /// Accumulated `keyframe_block_size` for the current GOP (in bytes).
+    /// Pushed into `entries` when the next GOP begins.
+    current_gop_size: u32,
+    /// True once we have recorded at least one frame (so there is a GOP to
+    /// flush on the next keyframe boundary or in `finalize`).
+    has_pending: bool,
+    /// Number of `record` calls made (equals the number of frames written).
+    /// Used by `reconcile_written_frame_count` instead of `entries.len()`
+    /// because entries are now per-GOP, not per-frame.
+    recorded_frame_count: u32,
 }
 
 impl FooterIndexTracker {
@@ -2199,6 +2227,9 @@ impl FooterIndexTracker {
                 0
             },
             emit,
+            current_gop_size: 0,
+            has_pending: false,
+            recorded_frame_count: 0,
         }
     }
 
@@ -2212,37 +2243,46 @@ impl FooterIndexTracker {
     /// The CRC computation serialises the block to a private `Vec` —
     /// independent of the file position — so the CRC domain is
     /// `header || each_frame_block_bytes` regardless of call order.
+    /// Push the in-flight GOP accumulation into `self.entries` (if any).
+    fn flush_pending_gop(&mut self) {
+        if self.has_pending {
+            self.entries.push(IndexEntry {
+                keyframe_block_size: self.current_gop_size,
+            });
+            self.current_gop_size = 0;
+            self.has_pending = false;
+        }
+    }
+
     fn record(
         &mut self,
-        buf: &mut BufWriter<File>,
+        _buf: &mut BufWriter<File>,
         block: &FrameBlock,
         is_keyframe: bool,
     ) -> Result<(), String> {
         if !self.emit {
             return Ok(());
         }
-        buf.flush()
-            .map_err(|e| format!("flush before footer record: {e}"))?;
-        let pos = buf
-            .get_ref()
-            .metadata()
-            .map_err(|e| format!("metadata: {e}"))?
-            .len();
-        // pos is the file-absolute offset where the next frame block
-        // will be written. For the first frame after the header this
-        // is HEADER_SIZE; for subsequent frames it's the previous
-        // block's end. This is the offset the index entry must record.
-        let entry = IndexEntry {
-            offset: pos,
-            is_keyframe,
-        };
-        // CRC domain: header || serialized frame block bytes.
+        // Serialise the block to measure its byte size (for the GOP
+        // accumulator) and to update the stream CRC.  We do this
+        // independently of the output writer because the caller will
+        // also call `block.write` later.
         let mut block_bytes = Vec::new();
         block
             .write(&mut block_bytes)
             .map_err(|e| format!("serialize block for CRC: {e}"))?;
+        let block_size = block_bytes.len() as u32;
         self.stream_crc = crc32c_append(self.stream_crc, &block_bytes);
-        self.entries.push(entry);
+
+        // On a keyframe boundary, flush the completed GOP into the index.
+        if is_keyframe && self.has_pending {
+            self.flush_pending_gop();
+        }
+
+        self.current_gop_size += block_size;
+        self.has_pending = true;
+        self.recorded_frame_count += 1;
+
         Ok(())
     }
 
@@ -2259,10 +2299,12 @@ impl FooterIndexTracker {
     /// against the unpatched header) from the verifier's CRC (read
     /// against the patched header). See `verify_against_trailer`
     /// for the regression test.
-    fn finalize(&self, buf: &mut BufWriter<File>) -> Result<(), String> {
+    fn finalize(&mut self, buf: &mut BufWriter<File>) -> Result<(), String> {
         if !self.emit {
             return Ok(());
         }
+        self.flush_pending_gop();
+
         buf.flush()
             .map_err(|e| format!("flush before footer finalize: {e}"))?;
         let index_start = buf
@@ -2271,9 +2313,6 @@ impl FooterIndexTracker {
             .map_err(|e| format!("metadata: {e}"))?
             .len();
 
-        // Serialize all entries to a contiguous buffer, compress
-        // with zstd at level 3, and write the compressed blob.
-        // Magic "ZIDZ" signals compression to the reader.
         for entry in &self.entries {
             entry
                 .write(&mut *buf)
@@ -2878,20 +2917,16 @@ mod tests {
         (p_dir, PathBuf::from(p), chunks)
     }
 
-    fn read_frame_flags_distribution(zmbz_path: &Path) -> Vec<bool> {
-        let f = File::open(zmbz_path).unwrap();
+    fn read_frame_flags_distribution(zmbc_path: &Path) -> Vec<bool> {
+        let f = File::open(zmbc_path).unwrap();
         let mut reader = zmbv_core::SeekableZmbcReader::new(f).unwrap();
-        match reader.index() {
-            Some(idx) => idx.entries.iter().map(|e| e.is_keyframe).collect(),
-            // No footer index — walk the stream to recover flags from frame blocks.
-            None => {
-                let mut flags = Vec::new();
-                while let Ok(Some(block)) = reader.next_frame() {
-                    flags.push(block.flags.is_keyframe());
-                }
-                flags
-            }
+        // The per-GOP index no longer stores per-frame `is_keyframe` data;
+        // walk the stream to recover frame-level flags.
+        let mut flags = Vec::new();
+        while let Ok(Some(block)) = reader.next_frame() {
+            flags.push(block.flags.is_keyframe());
         }
+        flags
     }
 
     /// Regression guard: prevents a future refactor from accidentally
@@ -2903,14 +2938,14 @@ mod tests {
     /// into this path, this test will fail.
     #[test]
     #[ignore = "needs ffmpeg + lavfi; see synth_avi_pack_round_trip_no_drift for synthesis prep"]
-    fn write_zmbz_from_avi_ignores_keyframe_interval() {
+    fn write_zmbc_from_avi_ignores_keyframe_interval() {
         if !ffmpeg_probe_available() {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
             return;
         }
         let staging = TempDir::new("zmbc-encoder-avi-ignore-kfint");
         let avi_in = staging.path.join("synth.avi");
-        let zmbz_out = avi_in.with_extension("zmbz");
+        let zmbc_out = avi_in.with_extension("zmbc");
         let synth = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -2950,7 +2985,7 @@ mod tests {
         // so kf_interval=2 produces [K, D, K, D, K] even on --from-video.
         run_encode_from_video(
             avi_in.to_str().unwrap(),
-            zmbz_out.to_str().unwrap(),
+            zmbc_out.to_str().unwrap(),
             0,
             true,
             /* footer on */ false,
@@ -2959,7 +2994,7 @@ mod tests {
             /* zstd_level */ 19,
         )
         .expect("ingest should succeed");
-        let dist = read_frame_flags_distribution(&PathBuf::from(&zmbz_out));
+        let dist = read_frame_flags_distribution(&PathBuf::from(&zmbc_out));
         assert_eq!(
             dist,
             vec![true, false, true, false, true],
@@ -3182,7 +3217,7 @@ mod tests {
     }
 
     /// Build a tiny .zmbc with a real footer, return its path.
-    fn build_zmbz_with_footer(prefix: &str) -> (TempDir, TempDir, PathBuf) {
+    fn build_zmbc_with_footer(prefix: &str) -> (TempDir, TempDir, PathBuf) {
         let video_frames: Vec<&[u8]> = vec![&[0xAA; 16], &[0xBB; 16], &[0xCC; 16], &[0xDD; 16]];
         let video_bin = {
             let mut buf = Vec::new();
@@ -3232,9 +3267,9 @@ mod tests {
         // keyframe indices, and per-frame byte offsets. Kept separate
         // from the CRC-formatting test so a single failure points to
         // a single concern.
-        let (_tdv, _tdo, zmbz_path) = build_zmbz_with_footer("fd_struct");
+        let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("fd_struct");
         let mut out = Vec::new();
-        run_info_with_writer(zmbz_path.to_str().unwrap(), true, &mut out)
+        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut out)
             .expect("run_info_with_writer should succeed");
 
         let text = String::from_utf8_lossy(&out);
@@ -3252,10 +3287,7 @@ mod tests {
             text.contains("Keyframe Indices:    [0, 1, 2, 3]"),
             "keyframe indices wrong: {text}"
         );
-        assert!(
-            text.contains("Frame Offsets:"),
-            "missing per-frame offsets: {text}"
-        );
+        assert!(text.contains("GOP Offsets:"), "missing GOP offsets: {text}");
         for i in 0..4 {
             assert!(
                 text.contains(&format!("#{i:<3}")),
@@ -3275,9 +3307,9 @@ mod tests {
         // test. The `verifies_stream_crc` and `detects_corrupted_crc`
         // tests already cover the comparison semantics; this is just
         // the printed-shape contract.
-        let (_tdv, _tdo, zmbz_path) = build_zmbz_with_footer("fd_crc_fmt");
+        let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("fd_crc_fmt");
         let mut out = Vec::new();
-        run_info_with_writer(zmbz_path.to_str().unwrap(), true, &mut out)
+        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut out)
             .expect("run_info_with_writer should succeed");
 
         let text = String::from_utf8_lossy(&out);
@@ -3383,7 +3415,7 @@ mod tests {
         // Closes the original "with trailer" deviation: the
         // verifier should match the trailer's stored
         // `stream_crc32c` byte-for-byte when reading a real
-        // .zmbc produced by `build_zmbz_with_footer`. The
+        // .zmbc produced by `build_zmbc_with_footer`. The
         // footer's `index_start` is used as the stream-end
         // boundary so the Index Array + Trailer bytes are NOT
         // fed into the CRC accumulator.
@@ -3397,14 +3429,14 @@ mod tests {
         //      on a real file and uses `index_start` as the
         //      stream-end boundary (otherwise the index array
         //      bytes would corrupt the recomputed CRC).
-        let (_tdv, _tdo, zmbz_path) = build_zmbz_with_footer("verify_trailer");
+        let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("verify_trailer");
 
         // Read the trailer directly to get the stored CRC. Layout:
         //   [0..8]   index_start (u64 LE) — not used here
         //   [8..12]  stream_crc32c (u32 LE) — the value to assert against
         //   [12..16] magic "ZIDX" — not used here
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = File::open(&zmbz_path).expect("open built .zmbc");
+        let mut file = File::open(&zmbc_path).expect("open built .zmbc");
         let file_size = file.metadata().expect("metadata").len();
         file.seek(SeekFrom::End(-(TRAILER_SIZE as i64)))
             .expect("seek to trailer");
@@ -3429,7 +3461,7 @@ mod tests {
 
         // Run the footer-aware verifier and assert the recomputed
         // CRC matches the trailer's stored value.
-        let computed_crc = compute_stream_crc_via_walk(zmbz_path.to_str().unwrap())
+        let computed_crc = compute_stream_crc_via_walk(zmbc_path.to_str().unwrap())
             .expect("compute_stream_crc_via_walk should succeed on a real .zmbc");
 
         assert_eq!(
@@ -3440,9 +3472,9 @@ mod tests {
 
     #[test]
     fn info_footer_details_verifies_stream_crc() {
-        let (_tdv, _tdo, zmbz_path) = build_zmbz_with_footer("fd_crc");
+        let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("fd_crc");
         let mut out = Vec::new();
-        run_info_with_writer(zmbz_path.to_str().unwrap(), true, &mut out).unwrap();
+        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut out).unwrap();
         let text = String::from_utf8_lossy(&out);
 
         // Extract trailer CRC and recompute CRC from the printed
@@ -3493,13 +3525,13 @@ mod tests {
         // must contain "CRC-32C mismatch". This is the same corruption
         // that previously only printed [MISMATCH] in info; now it's
         // a hard error at construction time.
-        let (_tdv, _tdo, zmbz_path) = build_zmbz_with_footer("fd_corrupt");
-        let mut bytes = std::fs::read(&zmbz_path).unwrap();
+        let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("fd_corrupt");
+        let mut bytes = std::fs::read(&zmbc_path).unwrap();
         bytes[HEADER_SIZE + 5] ^= 0x01;
-        std::fs::write(&zmbz_path, &bytes).unwrap();
+        std::fs::write(&zmbc_path, &bytes).unwrap();
 
         let err =
-            run_info_with_writer(zmbz_path.to_str().unwrap(), true, &mut Vec::new()).unwrap_err();
+            run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut Vec::new()).unwrap_err();
         assert!(
             err.contains("CRC-32C mismatch"),
             "expected CRC-32C mismatch error, got: {err}"
@@ -3514,9 +3546,9 @@ mod tests {
         // should surface here. The mismatch warning (eprintln!) goes to
         // stderr and is intentionally NOT captured by this Vec<u8>
         // writer, so this test focuses on the happy path only.
-        let (_tdv, _tdo, zmbz_path) = build_zmbz_with_footer("basic_substr");
+        let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("basic_substr");
         let mut out = Vec::new();
-        run_info_basic(zmbz_path.to_str().unwrap(), &mut out)
+        run_info_basic(zmbc_path.to_str().unwrap(), &mut out)
             .expect("run_info_basic should succeed");
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("Magic:"), "missing Magic: label: {text}");
@@ -3932,18 +3964,18 @@ mod tests {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
             return;
         }
-        let zmbz_path_dir = tmp_dir("ingest_ref");
-        let zmbz_path = zmbz_path_dir
+        let zmbc_path_dir = tmp_dir("ingest_ref");
+        let zmbc_path = zmbc_path_dir
             .path
-            .with_extension("zmbz")
+            .with_extension("zmbc")
             .to_string_lossy()
             .into_owned();
         run_encode_from_video(
-            avi_path, &zmbz_path, 0, true, false, 0, /* force_pal8 */ false,
+            avi_path, &zmbc_path, 0, true, false, 0, /* force_pal8 */ false,
             /* zstd_level */ 19,
         )
         .unwrap();
-        let f = File::open(&zmbz_path).expect("open .zmbc");
+        let f = File::open(&zmbc_path).expect("open .zmbc");
         let reader = ZmbcReader::new(f).expect("parse .zmbc header");
         let h = reader.header().clone();
         assert!(h.width > 0 && h.height > 0);
@@ -3955,7 +3987,7 @@ mod tests {
     //
     // This is the specific integration test that R.1 (codec unification)
     // was designed to produce: encode 3 frames (K, D, K) through
-    // write_zmbz_reencode, decode back through ZmbcReader+ZmbzDecoder,
+    // write_zmbc_reencode, decode back through ZmbcReader+ZmbzDecoder,
     // and assert pixel-exact output for both RGB565 and RGB888.
 
     /// Build `count` raw pixel frames of solid colours that cycle per-frame
@@ -4004,7 +4036,7 @@ mod tests {
         (bppb, w, h, frames)
     }
 
-    /// Core round-trip: encode → write_zmbz_reencode → ZmbcReader +
+    /// Core round-trip: encode → write_zmbc_reencode → ZmbcReader +
     /// ZmbzDecoder → compare RGBA per-frame against raw_to_rgba.
     fn reencode_round_trip(
         bpp: u8,
@@ -4029,7 +4061,7 @@ mod tests {
             .join(format!("reencode_rt_{bpp}bpp_{w}x{h}"))
             .to_string_lossy()
             .into_owned();
-        let n = write_zmbz_reencode(
+        let n = write_zmbc_reencode(
             &out_path,
             &raw_frames,
             w,
@@ -4046,7 +4078,7 @@ mod tests {
             /* palette */ None,
             /* zstd_level */ 19,
         )
-        .expect("write_zmbz_reencode should succeed");
+        .expect("write_zmbc_reencode should succeed");
         assert_eq!(n, 3);
 
         // Read back and decode.
@@ -4138,7 +4170,7 @@ mod tests {
         }
         let staging = TempDir::new("zmbc-encoder-e2e-seekable");
         let avi_in = staging.path.join("synth.avi");
-        let zmbz_out = avi_in.with_extension("zmbz");
+        let zmbc_out = avi_in.with_extension("zmbc");
 
         // 3 frames of solid red at 30 fps, 64×64, 32 bpp (bgra).
         let synth = Command::new("ffmpeg")
@@ -4181,7 +4213,7 @@ mod tests {
         let avi_str = avi_in.to_str().expect("ascii path");
         run_encode_from_video(
             avi_str,
-            zmbz_out.to_str().unwrap(),
+            zmbc_out.to_str().unwrap(),
             0,    // mode 0 (zlib)
             true, // no_audio
             true, // emit_footer
@@ -4192,7 +4224,7 @@ mod tests {
         .expect("ingest should succeed");
 
         // Open with SeekableZmbcReader — this parses the footer index.
-        let f = File::open(&zmbz_out).expect("open .zmbc");
+        let f = File::open(&zmbc_out).expect("open .zmbc");
         let mut reader = SeekableZmbcReader::new(f).expect("SeekableZmbcReader::new");
         let h = reader.header().clone();
 
@@ -4264,7 +4296,7 @@ mod tests {
         //
         // Note: seek_to_frame() seeks AND decodes in one call, returning
         // the decoded RGBA frame directly.
-        let f2 = File::open(&zmbz_out).expect("reopen .zmbc for seek");
+        let f2 = File::open(&zmbc_out).expect("reopen .zmbc for seek");
         let mut seek_reader =
             SeekableZmbcReader::new(f2).expect("SeekableZmbcReader::new for seek");
         let last_idx = (count - 1) as u64;
@@ -4293,7 +4325,7 @@ mod tests {
         }
         let staging = TempDir::new("zmbc-encoder-synth");
         let avi_in = staging.path.join("synth.avi");
-        let zmbz_out = avi_in.with_extension("zmbz");
+        let zmbc_out = avi_in.with_extension("zmbc");
         let synth = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -4332,7 +4364,7 @@ mod tests {
         let avi_str = avi_in.to_str().expect("ascii path");
         run_encode_from_video(
             avi_str,
-            zmbz_out.to_str().unwrap(),
+            zmbc_out.to_str().unwrap(),
             0,
             true,
             false,
@@ -4341,7 +4373,7 @@ mod tests {
             /* zstd_level */ 19,
         )
         .expect("ingest of synth AVI failed");
-        let f = File::open(&zmbz_out).expect("open .zmbc");
+        let f = File::open(&zmbc_out).expect("open .zmbc");
         let mut reader = ZmbcReader::new(f).expect("parse .zmbc header");
         let h = reader.header().clone();
         assert_eq!(h.pixel_format, PixelFormat::Xrgb8888);
@@ -4379,8 +4411,8 @@ mod tests {
 
     /// Helper: decode every frame via the streaming ZmbcReader and
     /// return (frame_count, last_frame_rgba).
-    fn decode_all_frames_streaming(zmbz_path: &Path) -> (usize, Option<zmbv_core::DecodedFrame>) {
-        let f = File::open(zmbz_path).expect("open .zmbc");
+    fn decode_all_frames_streaming(zmbc_path: &Path) -> (usize, Option<zmbv_core::DecodedFrame>) {
+        let f = File::open(zmbc_path).expect("open .zmbc");
         let mut reader = ZmbcReader::new(f).expect("ZmbcReader::new");
         let header = reader.header();
         let w = header.width;
@@ -4616,7 +4648,7 @@ mod tests {
         }
         let staging = TempDir::new("zmbc-encoder-e2e-pal8");
         let avi_in = staging.path.join("synth_pal8.avi");
-        let zmbz_out = avi_in.with_extension("zmbz");
+        let zmbc_out = avi_in.with_extension("zmbc");
 
         // 4 frames of a checkerboard at 30 fps, 64×64, pal8.
         // The lavfi "palettegen=stats_mode=full:max_colors=256" wraps
@@ -4660,7 +4692,7 @@ mod tests {
         let avi_str = avi_in.to_str().expect("ascii path");
         run_encode_from_video(
             avi_str,
-            zmbz_out.to_str().unwrap(),
+            zmbc_out.to_str().unwrap(),
             0,
             true,
             true,
@@ -4670,7 +4702,7 @@ mod tests {
         )
         .expect("pal8 pack should succeed");
 
-        let f = File::open(&zmbz_out).expect("open .zmbc");
+        let f = File::open(&zmbc_out).expect("open .zmbc");
         let mut reader = SeekableZmbcReader::new(f).expect("SeekableZmbcReader::new");
         let h = reader.header().clone();
 

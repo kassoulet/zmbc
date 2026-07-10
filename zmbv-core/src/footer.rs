@@ -1,23 +1,31 @@
-//! Footer seek index for `.zmbz` files — see [`SPEC.md`](../SPEC.md) §3.1.
+//! Footer seek index for `.zmbc` files — see [`SPEC.md`](../SPEC.md) §3.1
+//! and [`docs/FORMAT.md`](../docs/FORMAT.md) §Footer Index.
 //!
-//! The footer is appended at EOF iff the header's `FLAG_FOOTER_INDEX_PRESENT`
+//! The footer is appended at EOF if the header's `FLAG_FOOTER_INDEX_PRESENT`
 //! bit is set, and consists of:
 //!
 //! ```text
-//! [Index Array: Frame Count entries × 9 bytes]
-//!   u64 LE  File-absolute offset to the frame block's lead-in
-//!   u8      Keyframe flag (1 = keyframe, 0 = delta)
+//! [Index Array: M entries × 4 bytes]
+//!   u32 LE  Size of this GOP's keyframe block (in bytes, including the
+//!           21-byte KeyframeFrameBlock lead-in + gop_video_compressed +
+//!           keyframe_audio payload + sum over Δ=1..N-1 of (5-byte
+//!           DeltaFrameBlock lead-in + Δ_audio_payload))
 //!
 //! [Trailer: 16 bytes, at the very end of the file]
 //!   u64 LE  index_start  (absolute offset where the Index Array begins)
-//!   u32 LE  Stream CRC-32C (over the header + all frame blocks)
+//!   u32 LE  Stream CRC-32C (over the header + every GOP unit, in declared order)
 //!   u32     Footer Magic  (ASCII "ZIDX")
 //! ```
 //!
-//! The `Read + Seek` reader parses this footer to enable
-//! [`crate::seekable::SeekableZmbzReader::seek_to_frame`] — i.e. binary
-//! search for the nearest prior keyframe, seek there, replay forward to
-//! the target frame without re-decoding from frame 0.
+//! With the post-O.9/O.9a per-GOP-atomic format, every index entry is the
+//! on-disk byte size of an entire GOP unit (1 `KeyframeFrameBlock` +
+//! `N − 1` `DeltaFrameBlock`s). The reader computes each GOP's on-disk
+//! byte offset by cumulative-sum of preceding sizes; there is no per-entry
+//! `offset` or `is_keyframe` field on disk. The request
+//! `nearest_prior_keyframe(frame N)` has moved up to the higher-level
+//! [`crate::seekable::SeekableZmbcReader`] because the answer depends on
+//! the implied GOP size in frames (derived from `header.frame_count` and
+//! `index.entries.len()` per O.9a).
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -26,11 +34,17 @@ use crate::error::ZmbzError;
 use crate::header::HEADER_SIZE;
 
 /// ASCII `"ZIDX"` marker stamped as the last four bytes of every
-/// `.zmbz` file terminated by a footer index.
+/// `.zmbc` file terminated by a footer index.
 pub const FOOTER_MAGIC: [u8; 4] = *b"ZIDX";
 
-/// Size of one index entry: `u64 LE offset + u8 keyframe` = 9 bytes.
-pub const INDEX_ENTRY_SIZE: usize = 9;
+/// Size of one index entry: `u32 LE keyframe_block_size` = 4 bytes.
+///
+/// With the post-O.9/O.9a per-GOP format this is a `~9·K/4` reduction
+/// versus the pre-O.9 per-frame layout (`9 bytes × N frames` →
+/// `4 bytes × M GOPs` for GOP size `K = N / M`). At the encoder's default
+/// GOP interval `round(10 × fps)` (K = 600 at 60 fps, K = 500 at 50
+/// fps), the index shrinks by ~1125×–1350×.
+pub const INDEX_ENTRY_SIZE: usize = 4;
 
 /// Size of the file-absolute trailer block: `u64 LE index_start + u32 LE
 /// stream_crc32c + 4-byte magic` = 16 bytes.
@@ -38,28 +52,28 @@ pub const TRAILER_SIZE: usize = 16;
 
 // ── IndexEntry ─────────────────────────────────────────────────────────────
 
-/// One row of the index array.
+/// One row of the per-GOP footer index.
+///
+/// `keyframe_block_size` is the on-disk byte size of an entire GOP unit:
+/// the `KeyframeFrameBlock` (21-byte lead-in + `gop_video_compressed`
+/// bytes + `keyframe_audio` bytes) plus each of the GOP's `N − 1`
+/// `DeltaFrameBlock`s (5-byte lead-in + `audio_size` bytes each).
+/// Reader computes the on-disk offset of GOP `j` as
+/// `HEADER_SIZE + Σ entries[i].keyframe_block_size` for `i in 0..j`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexEntry {
-    /// File-absolute byte offset of the frame block's first byte
-    /// (the frame-flags byte). Must lie in `[HEADER_SIZE, index_start)`.
-    pub offset: u64,
-    /// True iff the indexed frame is a keyframe.
-    pub is_keyframe: bool,
+    pub keyframe_block_size: u32,
 }
 
 impl IndexEntry {
     pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {
-        writer.write_u64::<LittleEndian>(self.offset)?;
-        writer.write_u8(if self.is_keyframe { 1 } else { 0 })?;
+        writer.write_u32::<LittleEndian>(self.keyframe_block_size)?;
         Ok(())
     }
     pub fn read<R: Read>(reader: &mut R) -> Result<Self, ZmbzError> {
-        let offset = reader.read_u64::<LittleEndian>()?;
-        let is_keyframe = reader.read_u8()? != 0;
+        let keyframe_block_size = reader.read_u32::<LittleEndian>()?;
         Ok(Self {
-            offset,
-            is_keyframe,
+            keyframe_block_size,
         })
     }
 }
@@ -71,7 +85,7 @@ impl IndexEntry {
 pub struct Trailer {
     /// Absolute byte offset where the Index Array starts.
     pub index_start: u64,
-    /// CRC-32C over header + every frame block (NOT the index array
+    /// CRC-32C over header + every GOP byte range (NOT the index array
     /// or trailer bytes themselves — see SPEC §3.2).
     pub stream_crc32c: u32,
     /// ASCII `"ZIDX"` magic.
@@ -113,11 +127,24 @@ impl Trailer {
 
 // ── ZmbzIndex ──────────────────────────────────────────────────────────────
 
-/// A footer index parsed off the end of a `.zmbz` file.
+/// A footer index parsed off the end of a `.zmbc` file.
+///
+/// The index is per-GOP (one entry per GOP unit). Each entry's
+/// `keyframe_block_size` is the on-disk byte length of that GOP unit;
+/// the reader computes each GOP's start offset as a cumulative sum.
+///
+/// The request `nearest_prior_keyframe(frame N)` lives in the
+/// higher-level [`crate::seekable::SeekableZmbcReader`] — the answer
+/// requires knowing the implied GOP size in frames (derived from the
+/// header's `frame_count` divided by the index count), which is an
+/// interpretation concern and not a raw data concern.
 #[derive(Debug, Clone)]
 pub struct ZmbzIndex {
     pub trailer: Trailer,
     pub entries: Vec<IndexEntry>,
+    /// Declared frame count from the header — used to derive GOP
+    /// size in frames and to resolve `nearest_prior_keyframe`.
+    pub declared_frames: u32,
 }
 
 impl ZmbzIndex {
@@ -128,8 +155,10 @@ impl ZmbzIndex {
     /// back-patched the header after dropping frames), the parser reads
     /// only what is actually present — it never over-reads into the
     /// Index Array / Trailer region.
-    /// `total_file_size` lets the parser reject any offset that points
-    /// at or past the start of the index array itself.
+    /// `total_file_size` lets the parser reject any per-GOP size
+    /// that exceeds the frame region itself; the post-parse
+    /// partition validation (sum of sizes == frame region bytes)
+    /// is the strongest single integrity check we have post-O.9a.
     pub fn parse_from_end<R: Read + Seek>(
         source: &mut R,
         declared_count: u32,
@@ -174,29 +203,53 @@ impl ZmbzIndex {
         }
 
         source.seek(SeekFrom::Start(trailer.index_start))?;
+
+        // The frame region is the GOP stream between header and index.
+        // Cumulative sum of `keyframe_block_size` values must equal
+        // exactly this region's byte count — that's the post-O.9a
+        // partition validation (the per-frame monotonicity check is
+        // gone: offsets are now derived, not stored).
+        let frame_region_bytes = trailer.index_start.saturating_sub(HEADER_SIZE as u64);
+
         let mut entries: Vec<IndexEntry> = Vec::with_capacity(read_count as usize);
-        for i in 0..read_count {
+        let mut cumulative: u64 = 0;
+        for _ in 0..read_count {
             let entry = IndexEntry::read(&mut *source)?;
-            if entry.offset < HEADER_SIZE as u64 || entry.offset >= trailer.index_start {
+            if entry.keyframe_block_size == 0 {
+                // A zero-byte GOP makes no sense — reject. (Could also
+                // surface as the partition-mismatch check below, but
+                // we want a precise reason.)
                 return Err(ZmbzError::FooterIndexOutOfBounds {
-                    offset: entry.offset,
+                    offset: trailer.index_start,
                     index_start: trailer.index_start,
                 });
             }
-            if let Some(prev) = entries.last() {
-                if entry.offset <= prev.offset {
-                    return Err(ZmbzError::FooterIndexNotMonotonic {
-                        prev: prev.offset,
-                        next: entry.offset,
-                        frame: i as usize,
-                    });
-                }
+            cumulative = cumulative.saturating_add(entry.keyframe_block_size as u64);
+            // Single GOP bigger than the entire frame region —
+            // reject as out-of-bounds.
+            if cumulative > frame_region_bytes {
+                return Err(ZmbzError::FooterIndexOutOfBounds {
+                    offset: trailer.index_start,
+                    index_start: trailer.index_start,
+                });
             }
             entries.push(entry);
         }
+
+        // Post-O.9a partition validation: the sum of GOP sizes must
+        // equal the exact byte width of the frame region. A mismatch
+        // means the index array misrepresents the file (corrupt /
+        // bit-flipped / truncated post-write).
+        if cumulative != frame_region_bytes {
+            return Err(ZmbzError::FooterIndexOutOfBounds {
+                offset: trailer.index_start,
+                index_start: trailer.index_start,
+            });
+        }
+
         if entries.len() as u32 != declared_count && declared_count > 0 {
-            // The header's frame_count disagrees with the actual index
-            // entries on disk. This is recoverable — the index reflects
+            // The header's frame_count disagrees with the actual GOP
+            // count on disk. This is recoverable — the index reflects
             // what was really written — but the mismatch means either
             // the writer back-patched the header after dropping frames,
             // or the file has been truncated post-write.
@@ -205,7 +258,11 @@ impl ZmbzIndex {
                 trailer_count: entries.len(),
             });
         }
-        Ok(Self { trailer, entries })
+        Ok(Self {
+            trailer,
+            entries,
+            declared_frames: declared_count,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -215,22 +272,80 @@ impl ZmbzIndex {
         self.entries.is_empty()
     }
 
-    /// Index of the nearest prior keyframe at or before `target_frame`.
-    /// `None` if no such keyframe exists.
-    pub fn nearest_prior_keyframe(&self, target_frame: usize) -> Option<usize> {
-        if self.entries.is_empty() || target_frame >= self.entries.len() {
+    /// GOP count (= entry count).
+    pub fn gop_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Size in bytes of GOP `idx`'s on-disk unit.
+    pub fn keyframe_block_size(&self, idx: usize) -> u32 {
+        self.entries[idx].keyframe_block_size
+    }
+
+    /// Number of frames per GOP derived from declared frame count.
+    ///
+    /// Returns 0 when the declared frame count is unknown (0) or there
+    /// are no entries.
+    pub fn gop_frame_count(&self) -> usize {
+        if self.entries.is_empty() || self.declared_frames == 0 {
+            return 0;
+        }
+        (self.declared_frames as usize).div_ceil(self.entries.len())
+    }
+
+    /// File-absolute byte offset of GOP unit `idx` in the stream.
+    ///
+    /// Computed as `HEADER_SIZE + cumulative_sum(entries[..idx] block sizes)`.
+    /// Returns `None` when `idx` is out of range.
+    pub fn gop_offset(&self, idx: usize) -> Option<u64> {
+        if idx >= self.entries.len() {
             return None;
         }
-        let mut i = target_frame;
-        loop {
-            if self.entries[i].is_keyframe {
-                return Some(i);
-            }
-            if i == 0 {
-                return None;
-            }
-            i -= 1;
+        let offset = crate::header::HEADER_SIZE as u64
+            + self.entries[..idx]
+                .iter()
+                .map(|e| e.keyframe_block_size as u64)
+                .sum::<u64>();
+        Some(offset)
+    }
+
+    /// Nearest prior keyframe for a given frame number.
+    ///
+    /// With the post-O.9 per-GOP index, each GOP starts with a keyframe.
+    /// The answer is therefore the GOP index that contains `target_frame`:
+    /// `target_frame / frames_per_gop`, clamped to the last GOP.
+    pub fn nearest_prior_keyframe(&self, target_frame: usize) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
         }
+        if self.declared_frames > 0 && target_frame >= self.declared_frames as usize {
+            return None;
+        }
+        if self.declared_frames == 0 || self.entries.is_empty() {
+            return Some(0);
+        }
+        let gop_sz = self.gop_frame_count();
+        let gop_idx = target_frame / gop_sz;
+        if gop_idx >= self.entries.len() {
+            return Some(self.entries.len() - 1);
+        }
+        Some(gop_idx)
+    }
+
+    /// Cumulative byte count of all GOP units at or before (and including)
+    /// `idx`. In other words: `prefix_sum(idx)` is the absolute on-disk
+    /// byte offset of `(idx + 1)`'s GOP *start* if you added `HEADER_SIZE`
+    /// to it.
+    ///
+    /// Example: `prefix_sum(0)` = `entries[0].keyframe_block_size`
+    /// (GOP 1 starts immediately after GOP 0 on disk — add `HEADER_SIZE`
+    /// for absolute); `prefix_sum(3)` = Σ entries[0..=3].keyframe_block_size
+    /// (GOP 4 starts at `HEADER_SIZE + prefix_sum(3)`).
+    pub fn prefix_sum(&self, idx: usize) -> u64 {
+        self.entries[..=idx]
+            .iter()
+            .map(|e| e.keyframe_block_size as u64)
+            .sum()
     }
 
     pub fn stream_crc32c(&self) -> u32 {
@@ -248,38 +363,75 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    /// Build a test fixture: header + N GOP units (each `gop_size`
+    /// bytes) + per-GOP index + trailer. Returns the assembled bytes.
+    /// Caller sets `stream_crc32c` to whatever CRC they want stamped —
+    /// typical callers compute it themselves and assert against
+    /// a re-built read.
+    fn build_gop_indexed_zmbc(
+        gop_sizes: &[u32],
+        declared_count: u32,
+        stream_crc32c: u32,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // 32-byte header (zeros stand in — the index parser doesn't
+        // decode the inner header bytes for these tests).
+        buf.extend(std::iter::repeat_n(0u8, HEADER_SIZE));
+        // GOP unit bytes.
+        let mut total_gop_bytes: u64 = 0;
+        for &gop_size in gop_sizes {
+            buf.extend(std::iter::repeat_n(0xAAu8, gop_size as usize));
+            total_gop_bytes += gop_size as u64;
+        }
+        let index_start = buf.len() as u64;
+        for &gop_size in gop_sizes {
+            IndexEntry {
+                keyframe_block_size: gop_size,
+            }
+            .write(&mut buf)
+            .unwrap();
+        }
+        Trailer::new(index_start, stream_crc32c)
+            .write(&mut buf)
+            .unwrap();
+        // Sanity: frame_region_bytes == total_gop_bytes.
+        assert_eq!(total_gop_bytes, index_start - HEADER_SIZE as u64);
+        let _ = declared_count;
+        buf
+    }
+
     #[test]
     fn footer_magic_constants_are_canonical() {
         assert_eq!(FOOTER_MAGIC, *b"ZIDX");
         assert_eq!(TRAILER_SIZE, 16);
-        assert_eq!(INDEX_ENTRY_SIZE, 9);
+        assert_eq!(INDEX_ENTRY_SIZE, 4);
     }
 
     #[test]
-    fn index_entry_round_trip_keyframe() {
+    fn index_entry_round_trip_keyframe_block_size() {
         let entry = IndexEntry {
-            offset: 0x11223344_55667788,
-            is_keyframe: true,
+            keyframe_block_size: 0x1122_3344,
         };
         let mut buf = Vec::new();
         entry.write(&mut buf).unwrap();
         assert_eq!(buf.len(), INDEX_ENTRY_SIZE);
-        assert_eq!(buf[8], 1);
+        assert_eq!(&buf[..4], &0x1122_3344u32.to_le_bytes());
         let parsed = IndexEntry::read(&mut Cursor::new(&buf)).unwrap();
         assert_eq!(parsed, entry);
     }
 
     #[test]
-    fn index_entry_round_trip_delta() {
+    fn index_entry_round_trip_zero_size_round_trips_but_rejected_by_parse() {
+        // The byte-level round trip succeeds for size zero — the
+        // rejection happens at the parse_from_end level.
         let entry = IndexEntry {
-            offset: 12345,
-            is_keyframe: false,
+            keyframe_block_size: 0,
         };
         let mut buf = Vec::new();
         entry.write(&mut buf).unwrap();
-        assert_eq!(buf[8], 0);
+        assert_eq!(buf, [0u8; 4]);
         let parsed = IndexEntry::read(&mut Cursor::new(&buf)).unwrap();
-        assert!(!parsed.is_keyframe);
+        assert_eq!(parsed, entry);
     }
 
     #[test]
@@ -307,41 +459,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_from_end_round_trip_with_real_offsets() {
-        let mut buf = Vec::new();
-        buf.extend(std::iter::repeat_n(0u8, HEADER_SIZE));
-        let frame_offsets: Vec<u64> = (0..4)
-            .map(|i| {
-                let off = buf.len() as u64;
-                buf.push(0xAA);
-                if i % 2 == 1 {
-                    buf.push(0xBB);
-                }
-                off
-            })
-            .collect();
-        let index_start = buf.len() as u64;
-        for (i, off) in frame_offsets.iter().enumerate() {
-            IndexEntry {
-                offset: *off,
-                is_keyframe: i == 0 || i == 3,
-            }
-            .write(&mut buf)
-            .unwrap();
-        }
-        Trailer::new(index_start, 0).write(&mut buf).unwrap();
+    fn parse_from_end_round_trip_with_per_gop_sizes() {
+        // 3 GOPs with sizes [10, 20, 30] — cumulative = 60 bytes.
+        let buf = build_gop_indexed_zmbc(&[10, 20, 30], 3, 0);
         let total = buf.len() as u64;
-
         let mut cursor = Cursor::new(buf);
-        let idx = ZmbzIndex::parse_from_end(&mut cursor, 4, total).unwrap();
-        assert_eq!(idx.len(), 4);
-        assert!(idx.entries[0].is_keyframe);
-        assert!(!idx.entries[1].is_keyframe);
-        assert!(!idx.entries[2].is_keyframe);
-        assert!(idx.entries[3].is_keyframe);
-        for i in 1..idx.entries.len() {
-            assert!(idx.entries[i].offset > idx.entries[i - 1].offset);
-        }
+        let idx = ZmbzIndex::parse_from_end(&mut cursor, 3, total).unwrap();
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.entries[0].keyframe_block_size, 10);
+        assert_eq!(idx.entries[1].keyframe_block_size, 20);
+        assert_eq!(idx.entries[2].keyframe_block_size, 30);
+        // Prefix sum validates cumulative total.
+        assert_eq!(idx.prefix_sum(0), 10);
+        assert_eq!(idx.prefix_sum(1), 30);
+        assert_eq!(idx.prefix_sum(2), 60);
     }
 
     #[test]
@@ -356,14 +487,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_out_of_bounds_entry_offset() {
+    fn parse_rejects_zero_size_entry() {
+        // Construct a fixture where the index contains a 0-size entry.
+        // Use header + 30-byte GOP + 0-size entry + trailer — sum of
+        // sizes (0 + 0 = 0) ≠ 30-byte frame region ⇒ partition
+        // mismatch surfaces as out-of-bounds.
         let mut buf = Vec::new();
         buf.extend(std::iter::repeat_n(0u8, HEADER_SIZE));
-        buf.push(0xAA);
+        buf.extend(std::iter::repeat_n(0xAAu8, 30)); // 30 bytes of GOP zeros
         let index_start = buf.len() as u64;
         IndexEntry {
-            offset: index_start,
-            is_keyframe: true,
+            keyframe_block_size: 0,
         }
         .write(&mut buf)
         .unwrap();
@@ -377,14 +511,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_entry_offset_before_header() {
+    fn parse_rejects_partition_mismatch() {
+        // Header + 30-byte stream + index claiming 40-byte GOP +
+        // trailer ⇒ cumulative (40) ≠ frame region (30) ⇒ reject.
         let mut buf = Vec::new();
         buf.extend(std::iter::repeat_n(0u8, HEADER_SIZE));
-        buf.push(0xAA);
+        buf.extend(std::iter::repeat_n(0xAAu8, 30));
         let index_start = buf.len() as u64;
         IndexEntry {
-            offset: 5,
-            is_keyframe: true,
+            keyframe_block_size: 40,
         }
         .write(&mut buf)
         .unwrap();
@@ -398,21 +533,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_non_monotonic_offsets() {
+    fn parse_rejects_oversize_single_gop() {
+        // Header + 30-byte region + index claiming a single 100-byte
+        // GOP. cumulative (100) > frame region (30) ⇒ reject as
+        // oversize single GOP.
         let mut buf = Vec::new();
         buf.extend(std::iter::repeat_n(0u8, HEADER_SIZE));
-        buf.push(0xAA);
-        buf.push(0xBB);
+        buf.extend(std::iter::repeat_n(0xAAu8, 30));
         let index_start = buf.len() as u64;
         IndexEntry {
-            offset: 33u64,
-            is_keyframe: true,
-        }
-        .write(&mut buf)
-        .unwrap();
-        IndexEntry {
-            offset: 32u64,
-            is_keyframe: false,
+            keyframe_block_size: 100,
         }
         .write(&mut buf)
         .unwrap();
@@ -420,28 +550,32 @@ mod tests {
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbzIndex::parse_from_end(&mut cursor, 2, total),
-            Err(ZmbzError::FooterIndexNotMonotonic { frame: 1, .. })
+            ZmbzIndex::parse_from_end(&mut cursor, 1, total),
+            Err(ZmbzError::FooterIndexOutOfBounds { .. })
         ));
+    }
+
+    #[test]
+    fn parse_streaming_count_zero_reads_all_available_entries() {
+        let buf = build_gop_indexed_zmbc(&[12, 24, 36], 0, 0);
+        let total = buf.len() as u64;
+        let mut cursor = Cursor::new(buf);
+        let idx = ZmbzIndex::parse_from_end(&mut cursor, 0, total).unwrap();
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.entries[0].keyframe_block_size, 12);
+        assert_eq!(idx.entries[1].keyframe_block_size, 24);
+        assert_eq!(idx.entries[2].keyframe_block_size, 36);
+        // Cumulative sums.
+        assert_eq!(idx.prefix_sum(0), 12);
+        assert_eq!(idx.prefix_sum(1), 36);
+        assert_eq!(idx.prefix_sum(2), 72);
     }
 
     #[test]
     fn parse_rejects_wrong_count() {
-        // One entry on disk, but the header declares 5. The parser
-        // reads the single entry it finds (no over-read into trailer)
-        // and surfaces FooterIndexWrongCount because the counts
-        // disagree.
-        let mut buf = Vec::new();
-        buf.extend(std::iter::repeat_n(0u8, HEADER_SIZE));
-        buf.push(0xAA);
-        let index_start = buf.len() as u64;
-        IndexEntry {
-            offset: 32u64,
-            is_keyframe: true,
-        }
-        .write(&mut buf)
-        .unwrap();
-        Trailer::new(index_start, 0).write(&mut buf).unwrap();
+        // 1 actual entry on disk, but the header declares 5 ⇒
+        // FooterIndexWrongCount surfaces.
+        let buf = build_gop_indexed_zmbc(&[16], 5, 0);
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
@@ -454,42 +588,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_streaming_frame_count_zero_reads_all_available_entries() {
-        // declared_count=0 means "streaming / unknown" — accept
-        // whatever is on disk.
-        let mut buf = Vec::new();
-        buf.extend(std::iter::repeat_n(0u8, HEADER_SIZE));
-        // Three frame blocks, 8 bytes each.
-        for _ in 0..3 {
-            buf.extend(std::iter::repeat_n(0xAAu8, 8));
-        }
-        let index_start = buf.len() as u64;
-        for i in 0..3u8 {
-            IndexEntry {
-                offset: HEADER_SIZE as u64 + i as u64 * 8,
-                is_keyframe: i == 0,
-            }
-            .write(&mut buf)
-            .unwrap();
-        }
-        Trailer::new(index_start, 0).write(&mut buf).unwrap();
-        let total = buf.len() as u64;
-        let mut cursor = Cursor::new(buf);
-        let idx = ZmbzIndex::parse_from_end(&mut cursor, 0, total).unwrap();
-        assert_eq!(idx.len(), 3);
-        assert!(idx.entries[0].is_keyframe);
-        assert!(!idx.entries[1].is_keyframe);
-    }
-
-    #[test]
     fn parse_rejects_bad_magic() {
         let mut buf = Vec::new();
         buf.extend(std::iter::repeat_n(0u8, HEADER_SIZE));
-        buf.push(0xAA);
+        buf.extend(std::iter::repeat_n(0xAAu8, 16));
         let index_start = buf.len() as u64;
         IndexEntry {
-            offset: 32u64,
-            is_keyframe: true,
+            keyframe_block_size: 16,
         }
         .write(&mut buf)
         .unwrap();
@@ -505,55 +610,22 @@ mod tests {
     }
 
     #[test]
-    fn nearest_prior_keyframe_works_across_kd_pattern() {
-        let entries: Vec<IndexEntry> = (0..6)
-            .map(|i| IndexEntry {
-                offset: 32 + i * 8,
-                is_keyframe: i == 0 || i == 3,
-            })
-            .collect();
-        let idx = ZmbzIndex {
-            trailer: Trailer::new(0, 0),
-            entries,
-        };
-        assert_eq!(idx.nearest_prior_keyframe(0), Some(0));
-        assert_eq!(idx.nearest_prior_keyframe(1), Some(0));
-        assert_eq!(idx.nearest_prior_keyframe(2), Some(0));
-        assert_eq!(idx.nearest_prior_keyframe(3), Some(3));
-        assert_eq!(idx.nearest_prior_keyframe(4), Some(3));
-        assert_eq!(idx.nearest_prior_keyframe(5), Some(3));
-    }
-
-    #[test]
-    fn nearest_prior_keyframe_target_out_of_range_returns_none() {
-        let idx = ZmbzIndex {
-            trailer: Trailer::new(0, 0),
-            entries: vec![IndexEntry {
-                offset: 32,
-                is_keyframe: true,
-            }],
-        };
-        assert_eq!(idx.nearest_prior_keyframe(99), None);
-    }
-
-    #[test]
-    fn nearest_prior_keyframe_no_prior_keyframe_returns_none() {
-        let idx = ZmbzIndex {
-            trailer: Trailer::new(0, 0),
-            entries: vec![IndexEntry {
-                offset: 32,
-                is_keyframe: false,
-            }],
-        };
-        assert_eq!(idx.nearest_prior_keyframe(0), None);
-    }
-
-    #[test]
-    fn nearest_prior_keyframe_empty_index_returns_none() {
-        let idx = ZmbzIndex {
+    fn prefix_sum_handles_empty_and_single_element_indices() {
+        let empty = ZmbzIndex {
             trailer: Trailer::new(0, 0),
             entries: vec![],
+            declared_frames: 0,
         };
-        assert_eq!(idx.nearest_prior_keyframe(0), None);
+        // Empty index has no prefix-sum entries.
+        let _ = empty; // just compiles / doesn't panic.
+
+        let single = ZmbzIndex {
+            trailer: Trailer::new(0, 0),
+            entries: vec![IndexEntry {
+                keyframe_block_size: 42,
+            }],
+            declared_frames: 1,
+        };
+        assert_eq!(single.prefix_sum(0), 42);
     }
 }

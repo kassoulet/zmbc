@@ -521,14 +521,7 @@ impl PlayerApp {
 
         let keyframe_indices: Vec<usize> = reader
             .index()
-            .map(|idx| {
-                idx.entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.is_keyframe)
-                    .map(|(i, _)| i)
-                    .collect()
-            })
+            .map(|idx| idx.entries.iter().enumerate().map(|(i, _)| i).collect())
             .unwrap_or_default();
 
         if let Some(ref a) = audio {

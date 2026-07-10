@@ -1,6 +1,6 @@
 //! Error types for ZMBZ parsing, decoding, encoding, and I/O operations.
 
-// All error variants for the `.zmbz` format plus historical
+// All error variants for the `.zmbc` format plus historical
 // decoding / I/O errors. Display impls render a one-line
 // message suitable for log output; tests assert against `format!("{err}")`.
 #[derive(Debug)]

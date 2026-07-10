@@ -1,6 +1,6 @@
 //! GOP-atomic frame units (O.9) — see [`docs/FORMAT.md`](https://.../FORMAT.md).
 //!
-//! Per O.9, the `.zmbz` v1 container groups frame blocks into **GOPs**:
+//! Per O.9, the `.zmbc` v1 container groups frame blocks into **GOPs**:
 //! 1 `KeyframeFrameBlock` followed by `N − 1` `DeltaFrameBlock`s. A single
 //! compressed video stream spans the keyframe + every nested delta, and a
 //! single `gop_crc32c` covers that video stream plus every per-frame audio

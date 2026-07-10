@@ -1,14 +1,14 @@
-# The ZMBZ Container Format
+# The ZMBC Container Format
 
 > Extracted from [`SPEC.md`](../SPEC.md) §3.
-> This document defines the `.zmbz` flat-binary container format —
+> This document defines the `.zmbc` flat-binary container format —
 > its layout, semantics, safety rules, and the inner video bitstream dialect.
 
 ---
 
-## Why ZMBZ? — Rationale
+## Why ZMBC? — Rationale
 
-The `.zmbz` format was purpose-built because **no existing container meets all of
+The `.zmbc` format was purpose-built because **no existing container meets all of
 the project's requirements simultaneously**. Here's what each alternative falls
 short on, and why a custom format was the right call.
 
@@ -18,7 +18,7 @@ Legacy captures arrive in non-standard dimensions (320×200, 384×272, arcade
 layouts) and non-standard pixel formats (pal8, RGB555, RGB565, RGB888,
 XRGB8888). Standard containers bury the pixel format in codec-private data or
 don't carry it at all — decoders guess `bpp` from a CLI argument or a filename
-heuristic like `_32bpp`. `.zmbz` puts the pixel format, dimensions, and **exact
+heuristic like `_32bpp`. `.zmbc` puts the pixel format, dimensions, and **exact
 rational framerate** (e.g. `30000/1001`, never `29.97`) directly in a 32-byte
 header so no out-of-band knowledge is needed to decode correctly.
 
@@ -28,7 +28,7 @@ The web player compiles the entire decoder to WebAssembly and range-requests the
 file from Cloudflare R2. Parsing EBML/Matroska or ISOBMFF/MP4 in Wasm requires
 shipping a non-trivial parser (extra KiB, extra attack surface). AVI's RIFF
 chunking is simpler but still requires walking LIST/movi trees with 8-byte
-alignment padding. `.zmbz` is a **flat binary**: header → frame blocks → footer.
+alignment padding. `.zmbc` is a **flat binary**: header → frame blocks → footer.
 A reader that only wants frame 42 can fetch the 16-byte trailer, read the footer
 index in one range request, then fetch exactly the frame blocks it needs.
 Parsing is a few `read_u32_le` calls — no tree walking, no padding, no chunk
@@ -39,13 +39,13 @@ IDs.
 Standard containers store audio and video in independent tracks with
 presentation timestamps. Drift creeps in when a player's clock interpolates
 between independent streams, or when the container's timebase doesn't divide the
-framerate evenly. `.zmbz` places audio **inline in every frame block**: each
+framerate evenly. `.zmbc` places audio **inline in every frame block**: each
 frame carries exactly its time-slice of FLAC audio. There is no separate audio
 track, no timestamp interpolation, and therefore no possible A/V sync drift.
 
 ### 4. Per-GOP + whole-stream integrity is mandatory for archival
 
-A bit-flipped byte in a decade-old capture is data loss. `.zmbz` carries a
+A bit-flipped byte in a decade-old capture is data loss. `.zmbc` carries a
 **CRC-32C over every GOP's video compressed stream + every per-frame audio
 slice of that GOP** (verified at GOP boundary as a hard error) plus a
 **whole-stream CRC-32C** in the footer trailer (verified at open time by the
@@ -57,16 +57,16 @@ effectively free. Existing containers leave integrity to the transport layer
 ### 5. Footer index enables efficient range-request seeking
 
 A player that wants frame 500 in a 1000-frame file shouldn't download the whole
-thing. The `.zmbz` footer sits at EOF: 16 bytes that point to an index array
+thing. The `.zmbc` footer sits at EOF: 16 bytes that point to an index array
 mapping every frame number to its byte offset and keyframe flag. The web player
 fetches the last 16 bytes, then the index, then jumps to the nearest keyframe
 before the target and decodes forward. Matroska's Cues element serves a similar
-purpose but requires parsing EBML to find it. `.zmbz`'s index is at a fixed
+purpose but requires parsing EBML to find it. `.zmbc`'s index is at a fixed
 position relative to EOF — no parsing needed to locate it.
 
 ### Summary
 
-| Requirement | Matroska/EBML | AVI/RIFF | ISOBMFF/MP4 | `.zmbz` |
+| Requirement | Matroska/EBML | AVI/RIFF | ISOBMFF/MP4 | `.zmbc` |
 |---|---|---|---|---|
 | Self-describing (pix fmt, exact rational fps) | Partial | No | Partial | ✓ |
 | Flat-binary, zero-dependency Wasm parse | No | Partial | No | ✓ |
@@ -79,7 +79,7 @@ position relative to EOF — no parsing needed to locate it.
 
 ## Layout
 
-A `.zmbz` file is: **`[Header]` → `[Frame Blocks …]` → `[Footer Index]`** (optional).
+A `.zmbc` file is: **`[Header]` → `[Frame Blocks …]` → `[Footer Index]`** (optional).
 
 ### Header — 32 bytes, fixed, at file start
 
@@ -107,7 +107,7 @@ an exact numerator/denominator pair, so NTSC-derived rates (`30000/1001`,
 
 ### GOP Block Layout — `1 KeyframeFrameBlock + N DeltaFrameBlock` per GOP
 
-The `.zmbz` v1 container groups frame blocks into **GOPs** of one
+The `.zmbc` v1 container groups frame blocks into **GOPs** of one
 `KeyframeFrameBlock` followed by `N − 1` `DeltaFrameBlock`s. A single
 compressed **video stream** spans the GOP's keyframe + every nested delta
 (one zlib/zstd stream per GOP), and a single **CRC-32C** covers that video
@@ -301,7 +301,7 @@ back-patch). Decoders that need the exact count should read the index.
 
 ## Parser Safety
 
-`.zmbz` files may arrive from untrusted sources (R2 range requests, user
+`.zmbc` files may arrive from untrusted sources (R2 range requests, user
 uploads), so readers **must not trust size fields blindly**:
 
 * Reject any Video/Audio Block Size that exceeds the remaining file bytes, and
@@ -340,7 +340,7 @@ streams are concatenated uncompressed-byte-for-byte in delta order inside the
 GOP's compressed payload. The compressed stream is a private dialect
 produced by `zmbv-core`'s encoder and consumed by its decoder. It is NOT the
 real FFmpeg/DOSBox ZMBV codec (which uses a continuous zlib stream with
-`Z_SYNC_FLUSH`); the `.zmbz` v1 layout is **per-GOP-atomic** (one zlib/zstd
+`Z_SYNC_FLUSH`); the `.zmbc` v1 layout is **per-GOP-atomic** (one zlib/zstd
 dictionary amortised across `K + (N − 1)` frames per GOP) so the user can
 compress the whole keyframe + its deltas in one dictionary instead of
 resetting it every frame. The header's `CompressionType` selects Zlib
@@ -593,7 +593,7 @@ validate every reserved bit to `0`. The `PixelFormat` (offset `0x0A`),
 `CompressionType` (offset `0x0B`), and `AudioCodec` (offset `0x0C`) enum
 bytes ARE hard-rejected via the `UnknownPixelFormat`,
 `UnknownCompressionType`, and `UnknownAudioCodec` errors in
-`zmbv-core/src/header.rs::ZmbzHeader::read`; but reserved bits in
+`zmbv-core/src/header.rs::ZmbcHeader::read`; but reserved bits in
 `HeaderFlags` (offset `0x1E`) and Inner Frame Flags (bits 3–7) are
 silently allowed. The spec contract stated here is the intent;
 tightening the validation is a follow-up hardening task.
@@ -608,7 +608,7 @@ of constant-rate overhead at 50–60 fps. This overhead is accepted by
 design because standalone FLAC slices are independently decodable —
 the trade-off keeps seek-to-frame-N simple at the cost of ~2 KiB/s of
 constant bitrate. **Methodology to reproduce the number:** sum every
-audio payload size in a captured `.zmbz` file's Frame Blocks and subtract
+audio payload size in a captured `.zmbc` file's Frame Blocks and subtract
 an estimate of the actual compressed audio bytes; the residual is
 per-frame overhead. Measured variance comes from any optional Vorbis
 comment block in the FLAC stream, the per-frame CRC-16 (2 bytes/frame),
@@ -620,7 +620,7 @@ always couples audio and video at the Frame Block level (see the
 section above). There is no per-stream-disable flag, no audio-less frame
 block, no separate "audio_track = none" header field. Audio-codec-
 absent is signalled solely at the header byte `0x0C`: `AudioCodec = None`
-(`0x00`) means no audio. Per `zmbv-core/src/header.rs::ZmbzHeader::read`,
+(`0x00`) means no audio. Per `zmbv-core/src/header.rs::ZmbcHeader::read`,
 audio_channels / audio_sample_rate / audio_bits_per_sample MUST be `0`
 when `AudioCodec` is None, or the header is rejected via
 `InvalidAudioParams`. Once the header is parsed, every Frame Block MUST

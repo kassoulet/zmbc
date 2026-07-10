@@ -1,4 +1,4 @@
-//! `.zmbz` header parsing & writing — see [`SPEC.md`](../SPEC.md) §3.1.
+//! `.zmbc` header parsing & writing — see [`SPEC.md`](../SPEC.md) §3.1.
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{Read, Write};
@@ -7,14 +7,14 @@ use crate::error::ZmbzError;
 
 // ── Constants ─────────────────────────────────────────────────────────────
 
-/// Magic identifier for the `.zmbz` format: ASCII `"ZMBZ"`.
+/// Magic identifier for the `.zmbc` format: ASCII `"ZMBZ"`.
 pub const MAGIC: [u8; 4] = *b"ZMBZ";
 
 /// Current file-format version encoded as a little-endian u16.
 ///
 /// Byte layout is `[0x01, 0x00]` → u16 LE value `1` = version 1.
 /// SPEC §3.1 mandates `Version` stays at 1 — there are no
-/// back-compatibility shims for older `.zmbz` files.
+/// back-compatibility shims for older `.zmbc` files.
 pub const VERSION: u16 = 1;
 
 /// Size of the fixed ZMBZ header in bytes (SPEC §3.1).

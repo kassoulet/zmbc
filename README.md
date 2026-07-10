@@ -1,6 +1,6 @@
-# zmbv.tv — PixelPerfect
+# Pixel Perfect Player for zmbv.tv
 
-**A 1:1-pixel playback engine for legacy demoscene captures.**
+**A 1:1-pixel playback engine for retro-gaming and demoscene captures.**
 
 [Full spec `SPEC.md`](./SPEC.md) &nbsp;·&nbsp;
 [Format reference `docs/FORMAT.md`](./docs/FORMAT.md) &nbsp;·&nbsp;

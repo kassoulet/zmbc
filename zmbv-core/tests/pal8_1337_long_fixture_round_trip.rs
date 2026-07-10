@@ -47,7 +47,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crc32c::crc32c;
-use zmbv_core::{PixelFormat, SeekableZmbzReader, ZmbvDecoder};
+use zmbv_core::{PixelFormat, SeekableZmbcReader, ZmbvDecoder};
 
 // ── layout ───────────────────────────────────────────────────────────────
 //
@@ -283,7 +283,7 @@ fn run_encoder_pack(fixture: &Path, out: &Path, mode: u8) {
     );
 }
 
-/// Decode frame 0 from `path` via the public `SeekableZmbzReader` +
+/// Decode frame 0 from `path` via the public `SeekableZmbcReader` +
 /// `ZmbvDecoder` API and return the resulting RGBA bytes. Header
 /// assertions (width x height == 384 x 272, pixel_format == Pal8,
 /// `frame_count == expected_frames` strict) are inline so a swapped
@@ -291,7 +291,7 @@ fn run_encoder_pack(fixture: &Path, out: &Path, mode: u8) {
 /// immediately, before the RGBA bytes are even touched.
 fn decode_frame0_rgba(path: &Path, expected_frames: u32) -> Vec<u8> {
     let f = std::fs::File::open(path).expect("open .zmbc");
-    let mut reader = SeekableZmbzReader::new(f).expect("parse .zmbc header");
+    let mut reader = SeekableZmbcReader::new(f).expect("parse .zmbc header");
     let header = reader.header().clone();
     assert_eq!(
         header.width,

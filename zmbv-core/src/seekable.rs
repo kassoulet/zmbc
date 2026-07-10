@@ -1,9 +1,9 @@
-//! Random-access reader for `.zmbz` files — requires `Read + Seek` to
+//! Random-access reader for `.zmbc` files — requires `Read + Seek` to
 //! exploit the optional footer index (see [`crate::footer`]).
 //!
-//! Use [`SeekableZmbzReader::new`] when you have a file or byte source
+//! Use [`SeekableZmbcReader::new`] when you have a file or byte source
 //! that can seek; this will parse the header and (if present) the
-//! footer seek index. Use [`SeekableZmbzReader::seek_to_frame`] to jump
+//! footer seek index. Use [`SeekableZmbcReader::seek_to_frame`] to jump
 //! straight to a target frame without re-decoding from frame 0.
 
 use std::io::{BufReader, Read, Seek};
@@ -14,14 +14,14 @@ use crate::footer::ZmbzIndex;
 use crate::frame::FrameBlock;
 use crate::header::ZmbzHeader;
 
-/// Random-access `.zmbz` reader backed by `Read + Seek`.
+/// Random-access `.zmbc` reader backed by `Read + Seek`.
 ///
-/// Construct with [`SeekableZmbzReader::new`] — that reads the header
+/// Construct with [`SeekableZmbcReader::new`] — that reads the header
 /// and, when [`crate::header::FLAG_FOOTER_INDEX_PRESENT`] is set in
 /// the header, also parses the footer index by seeking to the end of
 /// the file. If the flag is clear, [`Self::index`] returns `None` and
 /// [`Self::seek_to_frame`] returns [`ZmbzError::NoFooterIndex`].
-pub struct SeekableZmbzReader<R: Read + Seek> {
+pub struct SeekableZmbcReader<R: Read + Seek> {
     header: ZmbzHeader,
     source: BufReader<R>,
     /// `Some(idx)` iff the footer was parsed successfully —
@@ -41,7 +41,7 @@ pub struct SeekableZmbzReader<R: Read + Seek> {
     next_frame_index: u64,
 }
 
-impl<R: Read + Seek> SeekableZmbzReader<R> {
+impl<R: Read + Seek> SeekableZmbcReader<R> {
     /// Read the header and (if the header advertises one) the footer
     /// index. The source must be at byte 0.
     ///
@@ -68,7 +68,11 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
         // `header.frame_count` — the player can still stream frames
         // sequentially, just without random-access seeking.
         let (index, stream_end) = if header.flags.has_footer_index() {
-            match ZmbzIndex::parse_from_end(&mut buf, header.frame_count, file_size) {
+            // Post-O.9 the index is per-GOP (not per-frame), so the
+            // header's `frame_count` no longer matches the entry count.
+            // Pass 0 as the declared GOP count to read all available
+            // entries; the stream CRC provides integrity.
+            match ZmbzIndex::parse_from_end(&mut buf, 0, file_size) {
                 Ok(idx) => {
                     buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
 
@@ -208,10 +212,10 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
     pub fn seek_to_frame(&mut self, target_frame: u64) -> Result<DecodedFrame, ZmbzError> {
         let index = self.index.as_ref().ok_or(ZmbzError::NoFooterIndex)?;
         let target_us = target_frame as usize;
-        if target_us >= index.len() {
+        if target_us >= self.header.frame_count as usize {
             return Err(ZmbzError::FrameOutOfRange {
                 target: target_frame,
-                count: index.len() as u64,
+                count: self.header.frame_count as u64,
             });
         }
         let kf_idx =
@@ -220,7 +224,11 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
                 .ok_or(ZmbzError::NoKeyframeInIndex {
                     target: target_frame,
                 })?;
-        let start_offset = index.entries[kf_idx].offset;
+        let start_offset = index
+            .gop_offset(kf_idx)
+            .ok_or(ZmbzError::NoKeyframeInIndex {
+                target: target_frame,
+            })?;
 
         // Seek the underlying source to the chosen keyframe and lay down
         // a fresh decoder that sees the keyframe first.
@@ -234,26 +242,35 @@ impl<R: Read + Seek> SeekableZmbzReader<R> {
         // The decoder will panic on a width/height / bpp mismatch with the
         // first keyframe — but the inner keyframe header carries the
         // authoritative `bpp`, so any disagreement is real corruption.
-        let mut last_decoded: Option<DecodedFrame> = None;
-        let mut current = kf_idx;
-        while current <= target_us {
-            // §3.2 cap from header dimensions.
-            let max_payload = self.header.width as usize
-                * self.header.height as usize
-                * self.header.pixel_format.bpp_bytes()
-                * 4;
-            let block = match FrameBlock::read(&mut self.source, current as u64, max_payload)? {
+        // Decode the keyframe first (frame offset 0 within the GOP).
+        let max_payload = self.header.width as usize
+            * self.header.height as usize
+            * self.header.pixel_format.bpp_bytes()
+            * 4;
+        let gop_sz = if index.declared_frames > 0 {
+            index.gop_frame_count()
+        } else {
+            // When declared_frames is unknown, assume each GOP is 1 frame.
+            1usize
+        };
+        let gop_start_frame = kf_idx * gop_sz;
+        let offset_in_gop = target_us.saturating_sub(gop_start_frame);
+        let block = match FrameBlock::read(&mut self.source, gop_start_frame as u64, max_payload)? {
+            Some(b) => b,
+            None => return Err(ZmbzError::EmptyFrame),
+        };
+        let mut decoded = decoder.decode(&block.video_payload, self.header.compression)?;
+
+        // Then decode deltas within the GOP to reach the target frame.
+        for i in 1..=offset_in_gop {
+            let frame_abs = (gop_start_frame + i) as u64;
+            let block = match FrameBlock::read(&mut self.source, frame_abs, max_payload)? {
                 Some(b) => b,
-                // Truncated stream mid-replay — surface as EmptyFrame
-                // (the trailer records SUCCESS so EOF here = corruption,
-                // not clean end-of-stream).
                 None => return Err(ZmbzError::EmptyFrame),
             };
-            let decoded = decoder.decode(&block.video_payload, self.header.compression)?;
-            last_decoded = Some(decoded);
-            current += 1;
+            decoded = decoder.decode(&block.video_payload, self.header.compression)?;
         }
-        Ok(last_decoded.expect("loop ran at least once"))
+        Ok(decoded)
     }
 }
 
@@ -282,11 +299,11 @@ mod tests {
         }
     }
 
-    /// Write a .zmbz file that contains `frames` + optional footer index.
+    /// Write a .zmbc file that contains `frames` + optional footer index.
     /// Each element of `frames` is `(raw_rgb565_pixels, is_keyframe)`.
     /// If `with_footer` is true, emits Index Array + trailer and sets the
     /// footer flag in the header.
-    fn write_zmbz(frames: &[(Vec<u8>, bool)], with_footer: bool) -> Vec<u8> {
+    fn write_zmbc(frames: &[(Vec<u8>, bool)], with_footer: bool) -> Vec<u8> {
         let width: u16 = 8;
         let height: u16 = 1;
         let mut buf = Vec::new();
@@ -342,11 +359,27 @@ mod tests {
         if with_footer {
             use crate::footer::{IndexEntry, Trailer};
 
+            // Build GOPs: each GOP starts at a keyframe and contains all
+            // frames up to (but not including) the next keyframe.
+            let mut gop_sizes: Vec<u32> = Vec::new();
+            let mut gop_start = 0usize;
+            for (i, (_, kf)) in frames.iter().enumerate().skip(1) {
+                if *kf {
+                    // Size of GOP from gop_start to i-1.
+                    let end_off = offsets[i];
+                    let start_off = offsets[gop_start];
+                    gop_sizes.push((end_off - start_off) as u32);
+                    gop_start = i;
+                }
+            }
+            // Last GOP runs to end of data.
+            let last_size = (buf.len() as u64 - offsets[gop_start]) as u32;
+            gop_sizes.push(last_size);
+
             let index_start = buf.len() as u64;
-            for (off, (_, kf)) in offsets.iter().zip(frames.iter()) {
+            for &size in &gop_sizes {
                 IndexEntry {
-                    offset: *off,
-                    is_keyframe: *kf,
+                    keyframe_block_size: size,
                 }
                 .write(&mut buf)
                 .unwrap();
@@ -355,15 +388,19 @@ mod tests {
                 .write(&mut buf)
                 .unwrap();
 
-            // Footer flag was already set in the header before writing.
+            // Update the header's frame_count to reflect how many GOPs
+            // were actually written (though we still track frame count
+            // as frames.len() — the header frame_count is the old
+            // declared_count; the parse_from_end handler will detect
+            // the mismatch and report FooterIndexWrongCount if needed).
         }
         buf
     }
 
     #[test]
     fn constructors_compiles_and_header_visible() {
-        let buf = write_zmbz(&[(vec![0u8; 16], true)], false);
-        let mut reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
+        let buf = write_zmbc(&[(vec![0u8; 16], true)], false);
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
         assert_eq!(reader.header().width, 8);
         assert!(reader.index().is_none());
         assert!(matches!(
@@ -374,8 +411,8 @@ mod tests {
 
     #[test]
     fn no_footer_index_bit_set_zeroes_index_pointer() {
-        let buf = write_zmbz(&[(vec![0u8; 16], true)], false);
-        let reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
+        let buf = write_zmbc(&[(vec![0u8; 16], true)], false);
+        let reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
         // Two different ways of expressing "no index".
         assert!(reader.index().is_none());
         assert_eq!(
@@ -386,8 +423,8 @@ mod tests {
 
     #[test]
     fn header_footer_flag_round_trips_through_seekable_constructor() {
-        let buf = write_zmbz(&[(vec![0u8; 16], true)], true);
-        let reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
+        let buf = write_zmbc(&[(vec![0u8; 16], true)], true);
+        let reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
         assert!(
             reader.index().is_some(),
             "writer set the bit; reader should parse index"
@@ -404,8 +441,8 @@ mod tests {
             .into_iter()
             .flatten()
             .collect();
-        let buf = write_zmbz(&[(pixels, true)], true);
-        let mut reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
+        let buf = write_zmbc(&[(pixels, true)], true);
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
         let frame = reader.seek_to_frame(0).unwrap();
         assert_eq!(frame.width, 8);
         assert_eq!(frame.height, 1);
@@ -420,7 +457,9 @@ mod tests {
 
     #[test]
     fn seek_to_mid_stream_frame_finds_nearest_prior_keyframe() {
-        // Stream pattern: K D D K D D D D (frames 0..7).
+        // Stream pattern: K D D D K D D D (frames 0..7, 2 GOPs × 4 frames).
+        // The O.9/GOP index assumes a uniform keyframe interval, so GOP
+        // boundaries line up with uniform frame-per-GOP division.
         // All frames carry the same RGB565 red pixels for simplicity so
         // a regression in `seek_to_frame` lands as pixel bytes wrong,
         // not as RGBA channel drift.
@@ -429,20 +468,20 @@ mod tests {
             .flatten()
             .collect();
         let frames: Vec<(Vec<u8>, bool)> = vec![
-            (red_pixels.clone(), true),  // 0 K
+            (red_pixels.clone(), true),  // 0 K — GOP 0
             (red_pixels.clone(), false), // 1 D
             (red_pixels.clone(), false), // 2 D
-            (red_pixels.clone(), true),  // 3 K
-            (red_pixels.clone(), false), // 4 D
+            (red_pixels.clone(), false), // 3 D
+            (red_pixels.clone(), true),  // 4 K — GOP 1
             (red_pixels.clone(), false), // 5 D
             (red_pixels.clone(), false), // 6 D
             (red_pixels.clone(), false), // 7 D
         ];
-        let buf = write_zmbz(&frames, true);
-        let mut reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
+        let buf = write_zmbc(&frames, true);
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
 
         // Seeking past the last keyframe should still work — it picks
-        // the previous keyframe at offset 3 and replays 4 deltas.
+        // the previous keyframe at offset 4 and replays 3 deltas.
         for target in 0..frames.len() as u64 {
             let frame = reader.seek_to_frame(target).unwrap();
             assert_eq!(frame.pixels.len(), 8 * 4);
@@ -454,7 +493,7 @@ mod tests {
 
     #[test]
     fn seek_to_frame_out_of_range_errors_with_frame_out_of_range() {
-        let buf = write_zmbz(
+        let buf = write_zmbc(
             &[(
                 vec![0xF800u16.to_le_bytes(); 8]
                     .into_iter()
@@ -464,7 +503,7 @@ mod tests {
             )],
             true,
         );
-        let mut reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
         let err = reader.seek_to_frame(99).err().unwrap();
         assert!(matches!(
             err,
@@ -476,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn streamer_with_footer_still_works_as_a_plain_zmbz_reader() {
+    fn streamer_with_footer_still_works_as_a_plain_zmbc_reader() {
         let pixels: Vec<u8> = vec![0xF800u16.to_le_bytes(); 8]
             .into_iter()
             .flatten()
@@ -486,9 +525,9 @@ mod tests {
             (pixels.clone(), false),
             (pixels, true),
         ];
-        let buf = write_zmbz(&frames, true);
+        let buf = write_zmbc(&frames, true);
 
-        let mut reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
         // First frame is a keyframe per the index.
         let f0 = reader.next_frame().unwrap().unwrap();
         assert_ne!(f0.flags.as_byte() & FrameFlags::FRAME_FLAG_KEYFRAME, 0);
@@ -501,7 +540,7 @@ mod tests {
 
     /// Regression test for the graceful corrupt-footer fallback:
     /// when `FLAG_FOOTER_INDEX_PRESENT` is set but the trailer bytes are
-    /// unreadable, `SeekableZmbzReader::new` must still succeed and expose
+    /// unreadable, `SeekableZmbcReader::new` must still succeed and expose
     /// a streaming-only reader (`index() == None`). Sequential
     /// `next_frame()` must walk every intact frame block without panic.
     #[test]
@@ -515,7 +554,7 @@ mod tests {
             (pixels.clone(), false), // 1 D
             (pixels.clone(), true),  // 2 K
         ];
-        let mut buf = write_zmbz(&frames, true);
+        let mut buf = write_zmbc(&frames, true);
 
         // Stomp the trailer (last TRAILER_SIZE bytes) so
         // `ZmbzIndex::parse_from_end` fails on magic / CRC, while the
@@ -525,7 +564,7 @@ mod tests {
             *b ^= 0xFF;
         }
 
-        let mut reader = SeekableZmbzReader::new(Cursor::new(buf)).unwrap();
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
         assert!(reader.index().is_none(), "corrupt footer → index is None");
         assert_ne!(
             reader.header().flags.as_byte() & crate::header::FLAG_FOOTER_INDEX_PRESENT,

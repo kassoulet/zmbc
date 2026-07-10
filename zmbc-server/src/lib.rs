@@ -5,15 +5,15 @@
 //! RGBA pixel data that can be blitted directly into a WebGL canvas or
 //! ImageData buffer.
 //!
-//! The recommended API is [`ZmbzWasmDecoder`] — a stateful decoder that holds
+//! The recommended API is [`ZmbcWasmDecoder`] — a stateful decoder that holds
 //! the buffer, header, footer index, and a persistent [`zmbv_core::ZmbzDecoder`].
 //! Sequential `decode_frame(n+1)` calls after `decode_frame(n)` are O(1) — the
 //! decoder just advances one frame. Random seeks use the footer index to find
 //! the nearest keyframe and replay forward.
 //!
-//! For range-request streaming (Phase 3.2), use [`ZmbzWasmDecoder::new_streaming`]
+//! For range-request streaming (Phase 3.2), use [`ZmbcWasmDecoder::new_streaming`]
 //! to construct the decoder from header + index metadata (no full-file buffer),
-//! then call [`ZmbzWasmDecoder::decode_frame_block`] with the raw frame-block
+//! then call [`ZmbcWasmDecoder::decode_frame_block`] with the raw frame-block
 //! bytes fetched on demand via `Content-Range`.
 
 use std::io::Cursor;
@@ -25,7 +25,7 @@ use zmbv_core::{ZmbcReader, ZmbzDecoder};
 // ── Public types ────────────────────────────────────────────────────────────
 
 /// Parsed self-describing header metadata returned by [`init`] and
-/// [`ZmbzWasmDecoder::header`].
+/// [`ZmbcWasmDecoder::header`].
 #[wasm_bindgen]
 pub struct HeaderInfo {
     pub width: u16,
@@ -47,8 +47,8 @@ pub struct HeaderInfo {
 /// Stateful `.zmbc` decoder for sequential (O(1)) and index-based random-access
 /// frame decoding.
 ///
-/// Construct with [`ZmbzWasmDecoder::new`], which parses the header and, if
-/// present, the footer index. Call [`ZmbzWasmDecoder::decode_frame`] to get
+/// Construct with [`ZmbcWasmDecoder::new`], which parses the header and, if
+/// present, the footer index. Call [`ZmbcWasmDecoder::decode_frame`] to get
 /// RGBA pixels for frame N.
 ///
 /// For sequential playback (`decode_frame(0)`, `decode_frame(1)`, …), each
@@ -56,7 +56,7 @@ pub struct HeaderInfo {
 /// decoder finds the nearest prior keyframe from the footer index and replays
 /// forward (O(keyframe_interval) for the first seek, then O(1) thereafter).
 #[wasm_bindgen]
-pub struct ZmbzWasmDecoder {
+pub struct ZmbcWasmDecoder {
     /// The full `.zmbc` file contents (or a range-requested slice starting
     /// from the nearest keyframe). Cloned from the input so the decoder
     /// outlives the JS buffer. `None` when constructed via
@@ -76,7 +76,7 @@ pub struct ZmbzWasmDecoder {
 }
 
 #[wasm_bindgen]
-impl ZmbzWasmDecoder {
+impl ZmbcWasmDecoder {
     /// Create a new decoder from a full `.zmbc` byte buffer.
     ///
     /// Parses the 32-byte header and the footer index (if present). Returns
@@ -87,7 +87,7 @@ impl ZmbzWasmDecoder {
     /// For range-request streaming, use [`new_streaming`](Self::new_streaming)
     /// instead — it doesn't require the full file buffer.
     #[wasm_bindgen(constructor)]
-    pub fn new(buffer: &[u8]) -> Result<ZmbzWasmDecoder, JsValue> {
+    pub fn new(buffer: &[u8]) -> Result<ZmbcWasmDecoder, JsValue> {
         let header =
             zmbv_core::ZmbcHeader::read(&mut Cursor::new(buffer)).map_err(|e| e.to_string())?;
         let bpp = header.pixel_format.bpp();
@@ -109,7 +109,7 @@ impl ZmbzWasmDecoder {
     pub fn new_streaming(
         header_buf: &[u8],
         index_entries_js: JsValue,
-    ) -> Result<ZmbzWasmDecoder, JsValue> {
+    ) -> Result<ZmbcWasmDecoder, JsValue> {
         let header = zmbv_core::ZmbcHeader::read(&mut Cursor::new(header_buf))
             .map_err(|e| format!("bad header: {e}"))?;
         let bpp = header.pixel_format.bpp();
@@ -158,18 +158,18 @@ impl ZmbzWasmDecoder {
             return JsValue::NULL;
         }
         let arr = Array::new_with_length(self.index_entries.len() as u32);
-        for (i, e) in self.index_entries.iter().enumerate() {
+        for (i, _e) in self.index_entries.iter().enumerate() {
             let obj = Object::new();
             js_sys::Reflect::set(
                 &obj,
                 &JsValue::from_str("offset"),
-                &JsValue::from_f64(e.offset as f64),
+                &JsValue::from_f64(gop_offset(&self.index_entries, i) as f64),
             )
             .ok();
             js_sys::Reflect::set(
                 &obj,
                 &JsValue::from_str("is_keyframe"),
-                &JsValue::from_bool(e.is_keyframe),
+                &JsValue::from_bool(true),
             )
             .ok();
             arr.set(i as u32, obj.into());
@@ -211,7 +211,7 @@ impl ZmbzWasmDecoder {
             if target == current + 1 && !self.index_entries.is_empty() {
                 // Sequential step: decode one frame from its byte offset.
                 if let Some(buffer) = self.buffer.as_ref() {
-                    let byte_offset = self.index_entries[target as usize].offset as usize;
+                    let byte_offset = gop_offset(&self.index_entries, target as usize) as usize;
                     let video_cap = self.header.max_video_payload_bytes();
                     let _audio_cap = self.header.max_audio_payload_bytes();
 
@@ -281,7 +281,17 @@ impl ZmbzWasmDecoder {
 
 // ── Internal helpers ────────────────────────────────────────────────────────
 
-impl ZmbzWasmDecoder {
+/// Compute the file-absolute byte offset of GOP entry `idx` via cumulative sum
+/// of preceding `keyframe_block_size` values, plus `HEADER_SIZE`.
+fn gop_offset(entries: &[zmbv_core::IndexEntry], idx: usize) -> u64 {
+    zmbv_core::HEADER_SIZE as u64
+        + entries[..idx]
+            .iter()
+            .map(|e| e.keyframe_block_size as u64)
+            .sum::<u64>()
+}
+
+impl ZmbcWasmDecoder {
     /// Shared construction logic for both `new` and `new_streaming`.
     fn build(
         header: zmbv_core::ZmbcHeader,
@@ -292,7 +302,7 @@ impl ZmbzWasmDecoder {
         let decoder = ZmbzDecoder::try_new(header.width, header.height, bpp)
             .ok_or_else(|| format!("unsupported bpp: {bpp} (expected 8, 15, 16, 24, or 32)"))?;
 
-        Ok(ZmbzWasmDecoder {
+        Ok(ZmbcWasmDecoder {
             buffer,
             header,
             index_entries,
@@ -315,19 +325,10 @@ impl ZmbzWasmDecoder {
                 .to_string()
         })?;
 
-        // Find nearest prior keyframe.
-        let mut kf_idx = target as usize;
-        loop {
-            if self.index_entries[kf_idx].is_keyframe {
-                break;
-            }
-            if kf_idx == 0 {
-                return Err("no keyframe found in index".into());
-            }
-            kf_idx -= 1;
-        }
+        // Find nearest prior keyframe (every GOP entry starts with a keyframe).
+        let kf_idx = target as usize;
 
-        let start_offset = self.index_entries[kf_idx].offset as usize;
+        let start_offset = gop_offset(&self.index_entries, kf_idx) as usize;
         let frames_to_decode = target as usize - kf_idx + 1;
 
         let video_cap = self.header.max_video_payload_bytes();
@@ -408,13 +409,12 @@ fn parse_index_entries_from_js(js_val: JsValue) -> Result<Vec<zmbv_core::IndexEn
             .as_f64()
             .ok_or_else(|| format!("index entry {i} 'offset' is not a number"))?
             as u64;
-        let is_keyframe = js_sys::Reflect::get(&entry, &JsValue::from_str("is_keyframe"))
+        let _is_keyframe = js_sys::Reflect::get(&entry, &JsValue::from_str("is_keyframe"))
             .unwrap_or(JsValue::FALSE)
             .as_bool()
             .unwrap_or(false);
         entries.push(zmbv_core::IndexEntry {
-            offset,
-            is_keyframe,
+            keyframe_block_size: offset as u32,
         });
     }
     Ok(entries)
@@ -466,7 +466,7 @@ fn parse_index_entries(buffer: &[u8]) -> Vec<zmbv_core::IndexEntry> {
 /// counts frames; that count is exposed as `HeaderInfo.frame_count` when
 /// the header doesn't pre-declare one.
 ///
-/// Prefer [`ZmbzWasmDecoder::new`] for new code — it holds persistent
+/// Prefer [`ZmbcWasmDecoder::new`] for new code — it holds persistent
 /// state for O(1) sequential decode.
 #[wasm_bindgen]
 pub fn init(buffer: &[u8]) -> Result<HeaderInfo, JsValue> {
@@ -505,18 +505,18 @@ pub fn parse_footer_index(buffer: &[u8]) -> JsValue {
         return JsValue::NULL;
     }
     let arr = Array::new_with_length(entries.len() as u32);
-    for (i, e) in entries.iter().enumerate() {
+    for (i, _e) in entries.iter().enumerate() {
         let obj = Object::new();
         js_sys::Reflect::set(
             &obj,
             &JsValue::from_str("offset"),
-            &JsValue::from_f64(e.offset as f64),
+            &JsValue::from_f64(gop_offset(&entries, i) as f64),
         )
         .ok();
         js_sys::Reflect::set(
             &obj,
             &JsValue::from_str("is_keyframe"),
-            &JsValue::from_bool(e.is_keyframe),
+            &JsValue::from_bool(true),
         )
         .ok();
         arr.set(i as u32, obj.into());
@@ -560,7 +560,7 @@ pub fn decode_range(
     Ok(out)
 }
 
-/// Decode a single frame (legacy O(n) API). Prefer [`ZmbzWasmDecoder`].
+/// Decode a single frame (legacy O(n) API). Prefer [`ZmbcWasmDecoder`].
 #[wasm_bindgen]
 pub fn decode_frame(buffer: &[u8], frame_index: u32, bpp: u8) -> Result<Uint8Array, JsValue> {
     let mut reader = ZmbcReader::new(Cursor::new(buffer)).map_err(|e| e.to_string())?;
@@ -594,7 +594,7 @@ mod tests {
 
     // ── Test helpers (shared by both native and wasm test targets) ──────
 
-    pub(super) fn build_test_zmbz_with_footer() -> (Vec<u8>, Vec<u64>) {
+    pub(super) fn build_test_zmbc_with_footer() -> (Vec<u8>, Vec<u64>) {
         use flate2::write::ZlibEncoder;
         use flate2::Compression;
         use std::io::Write;
@@ -654,10 +654,13 @@ mod tests {
         }
 
         let index_start = buf.len() as u64;
-        for (off, (i, _)) in offsets.iter().zip(frames.iter().enumerate()) {
+        let end_offset = buf.len() as u64;
+        for (off, next_off) in offsets
+            .iter()
+            .zip(offsets[1..].iter().chain(std::iter::once(&end_offset)))
+        {
             IndexEntry {
-                offset: *off,
-                is_keyframe: i == 0,
+                keyframe_block_size: (next_off - off) as u32,
             }
             .write(&mut buf)
             .unwrap();
@@ -666,7 +669,7 @@ mod tests {
         (buf, offsets)
     }
 
-    pub(super) fn build_test_zmbz() -> Vec<u8> {
+    pub(super) fn build_test_zmbc() -> Vec<u8> {
         use flate2::write::ZlibEncoder;
         use flate2::Compression;
         use std::io::Write;
@@ -728,7 +731,7 @@ mod tests {
 
     #[test]
     fn native_init_parses_header() {
-        let data = build_test_zmbz();
+        let data = build_test_zmbc();
         let info = init(&data).unwrap();
         assert_eq!(info.width, 4);
         assert_eq!(info.height, 1);
@@ -743,8 +746,8 @@ mod tests {
 
     #[test]
     fn native_stateful_decoder_header_fields() {
-        let (data, _offsets) = build_test_zmbz_with_footer();
-        let dec = ZmbzWasmDecoder::new(&data).unwrap();
+        let (data, _offsets) = build_test_zmbc_with_footer();
+        let dec = ZmbcWasmDecoder::new(&data).unwrap();
         let h = dec.header();
         assert_eq!(h.width, 4);
         assert_eq!(h.pixel_format, 0x10);
@@ -756,13 +759,13 @@ mod tests {
 ///     wasm-pack test --node -p zmbc-server
 #[cfg(all(test, target_arch = "wasm32"))]
 mod wasm_tests {
-    use super::tests::{build_test_zmbz, build_test_zmbz_with_footer};
+    use super::tests::{build_test_zmbc, build_test_zmbc_with_footer};
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
     fn init_parses_header() {
-        let data = build_test_zmbz();
+        let data = build_test_zmbc();
         let info = init(&data).unwrap();
         assert_eq!(info.width, 4);
         assert_eq!(info.height, 1);
@@ -777,28 +780,28 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn decode_first_frame() {
-        let data = build_test_zmbz();
+        let data = build_test_zmbc();
         let pixels = decode_frame(&data, 0, 16).unwrap();
         assert_eq!(pixels.length(), 16);
     }
 
     #[wasm_bindgen_test]
     fn decode_second_frame() {
-        let data = build_test_zmbz();
+        let data = build_test_zmbc();
         let pixels = decode_frame(&data, 1, 16).unwrap();
         assert_eq!(pixels.length(), 16);
     }
 
     #[wasm_bindgen_test]
     fn frame_index_out_of_range() {
-        let data = build_test_zmbz();
+        let data = build_test_zmbc();
         let result = decode_frame(&data, 99, 16);
         assert!(result.is_err());
     }
 
     #[wasm_bindgen_test]
     fn parse_footer_index_returns_entries() {
-        let (data, _offsets) = build_test_zmbz_with_footer();
+        let (data, _offsets) = build_test_zmbc_with_footer();
         let result = parse_footer_index(&data);
         assert!(!result.is_null());
         let arr = js_sys::Array::from(&result);
@@ -810,15 +813,15 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn parse_footer_index_returns_null_without_footer() {
-        let data = build_test_zmbz();
+        let data = build_test_zmbc();
         let result = parse_footer_index(&data);
         assert!(result.is_null());
     }
 
     #[wasm_bindgen_test]
     fn stateful_decoder_sequential_playback() {
-        let (data, _offsets) = build_test_zmbz_with_footer();
-        let mut dec = ZmbzWasmDecoder::new(&data).unwrap();
+        let (data, _offsets) = build_test_zmbc_with_footer();
+        let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         assert_eq!(dec.decode_frame(0).unwrap().length(), 16);
         assert_eq!(dec.decode_frame(1).unwrap().length(), 16);
         assert_eq!(dec.decode_frame(2).unwrap().length(), 16);
@@ -826,8 +829,8 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn stateful_decoder_random_seek() {
-        let (data, _offsets) = build_test_zmbz_with_footer();
-        let mut dec = ZmbzWasmDecoder::new(&data).unwrap();
+        let (data, _offsets) = build_test_zmbc_with_footer();
+        let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         assert_eq!(dec.decode_frame(2).unwrap().length(), 16);
         assert_eq!(dec.decode_frame(0).unwrap().length(), 16);
         assert_eq!(dec.decode_frame(1).unwrap().length(), 16);
@@ -835,8 +838,8 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn stateful_decoder_same_frame_twice_is_identity() {
-        let (data, _offsets) = build_test_zmbz_with_footer();
-        let mut dec = ZmbzWasmDecoder::new(&data).unwrap();
+        let (data, _offsets) = build_test_zmbc_with_footer();
+        let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         let a = dec.decode_frame(0).unwrap();
         let b = dec.decode_frame(0).unwrap();
         assert_eq!(a.length(), 16);
@@ -845,22 +848,22 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn stateful_decoder_out_of_range() {
-        let (data, _offsets) = build_test_zmbz_with_footer();
-        let mut dec = ZmbzWasmDecoder::new(&data).unwrap();
+        let (data, _offsets) = build_test_zmbc_with_footer();
+        let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         assert!(dec.decode_frame(99).is_err());
     }
 
     #[wasm_bindgen_test]
     fn stateful_decoder_frame_count_matches_index() {
-        let (data, _offsets) = build_test_zmbz_with_footer();
-        let dec = ZmbzWasmDecoder::new(&data).unwrap();
+        let (data, _offsets) = build_test_zmbc_with_footer();
+        let dec = ZmbcWasmDecoder::new(&data).unwrap();
         assert_eq!(dec.frame_count(), 3);
     }
 
     #[wasm_bindgen_test]
     fn stateful_decoder_header_fields() {
-        let (data, _offsets) = build_test_zmbz_with_footer();
-        let dec = ZmbzWasmDecoder::new(&data).unwrap();
+        let (data, _offsets) = build_test_zmbc_with_footer();
+        let dec = ZmbcWasmDecoder::new(&data).unwrap();
         let h = dec.header();
         assert_eq!(h.width, 4);
         assert_eq!(h.height, 1);
@@ -872,10 +875,10 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn streaming_decoder_frame_block() {
-        let (data, offsets) = build_test_zmbz_with_footer();
+        let (data, offsets) = build_test_zmbc_with_footer();
         let header_bytes = &data[..zmbv_core::HEADER_SIZE];
         let index_js = super::parse_footer_index(&data);
-        let mut dec = ZmbzWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
+        let mut dec = ZmbcWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
         assert_eq!(dec.frame_count(), 3);
         let block0 = &data[offsets[0] as usize..offsets[1] as usize];
         assert_eq!(dec.decode_frame_block(block0).unwrap().length(), 16);
@@ -883,10 +886,10 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn streaming_decoder_cached_current_frame() {
-        let (data, offsets) = build_test_zmbz_with_footer();
+        let (data, offsets) = build_test_zmbc_with_footer();
         let header_bytes = &data[..zmbv_core::HEADER_SIZE];
         let index_js = super::parse_footer_index(&data);
-        let mut dec = ZmbzWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
+        let mut dec = ZmbcWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
         let block0 = &data[offsets[0] as usize..offsets[1] as usize];
         dec.decode_frame_block(block0).unwrap();
         let cached = dec.decode_frame(0).unwrap();
@@ -895,10 +898,10 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn streaming_decoder_sequential() {
-        let (data, offsets) = build_test_zmbz_with_footer();
+        let (data, offsets) = build_test_zmbc_with_footer();
         let header_bytes = &data[..zmbv_core::HEADER_SIZE];
         let index_js = super::parse_footer_index(&data);
-        let mut dec = ZmbzWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
+        let mut dec = ZmbcWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
         assert_eq!(
             dec.decode_frame_block(&data[offsets[0] as usize..offsets[1] as usize])
                 .unwrap()
