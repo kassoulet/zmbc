@@ -404,7 +404,7 @@ impl ZmbcWasmDecoder {
 
         let video_cap = self.header.max_video_payload_bytes();
 
-        let mut cursor = Cursor::new(buffer.as_slice());
+        let mut cursor = Cursor::new(&buffer[zmbv_core::HEADER_SIZE..]);
         let mut current_frame: u32 = 0;
         let mut last_rgba: Option<Vec<u8>> = None;
 
