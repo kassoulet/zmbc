@@ -18,7 +18,7 @@ of truth for both open items and the historical audit trail (the
 **Status legend**
 `[ ]` open &nbsp;·&nbsp; `[~]` open but blocked (external) &nbsp;·&nbsp;
 `[x]` done (kept here only as a tombstone for context) &nbsp;·&nbsp;
-`[x] moot` (tombstone — ask no longer applies; e.g. §6.4).
+`[x] moot` (tombstone — ask no longer applies; canonical example: §6.4).
 
 ---
 
