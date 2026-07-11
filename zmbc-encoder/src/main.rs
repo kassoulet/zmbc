@@ -1062,6 +1062,14 @@ fn run_encode_from_video(
             audio_channels: probe.audio_channels,
             duration_secs: probe.duration_secs,
             total_bitrate: probe.total_bitrate,
+            // ffprobe's `sample_aspect_ratio` isn't parsed by the
+            // encoder yet, so we honestly report "unknown" rather
+            // than fabricate a value via the output-side heuristic.
+            // The output section shows the PAR stamped into the
+            // .zmbc header (the authoritative value for the encoded
+            // file). A future SAR-parse upgrade can populate this
+            // with the source's actual sample_aspect_ratio.
+            display_aspect_ratio: None,
         };
         let ctx = report::build_context(input, Path::new(output_path), encode_start.elapsed())?;
         let html = report::render_report_html(&ctx);

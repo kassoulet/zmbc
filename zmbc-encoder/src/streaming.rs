@@ -1,0 +1,673 @@
+//! Streaming encoder for `zmbc-encoder pack --from-video --streaming`.
+//!
+//! The reference encoder (see [`crate::run_encode_from_video`]) loads
+//! the entire decoded video into a `Vec<Vec<u8>>` before writing a
+//! single frame. For a 30-minute capture that's ~30 GB of RSS (the
+//! `TASKS.md` "CRITICAL: Encoder memory explosion" item and
+//! `ARCHITECTURE.md §8.1`).
+//!
+//! The streaming path replaces that pattern with a frame-at-a-time
+//! pipeline:
+//!
+//! 1. **Probe + palette** (one-shot, small). `ffprobe_video`,
+//!    `detect_zoom`, `extract_pal8_palette_raw` (when source is pal8),
+//!    `validate_reencode_target`. These all run upfront, but the data
+//!    they hold is bounded by source-metadata size, not video size.
+//!
+//! 2. **Audio** (one-shot, small). `extract_per_frame_flac` produces
+//!    one FLAC slice per video frame; total size is bounded by
+//!    `frames × small_constant` (FLAC for a 44.1 kHz stereo 16-bit
+//!    video frame is typically < 1 KiB). For a 30-min 60 fps capture
+//!    that's ~1 GiB — still bounded, and orthogonal to the
+//!    pixel-frame memory bomb (a future PR can stream audio too).
+//!
+//! 3. **Video ffmpeg pipe** (the streaming hot path). `ffmpeg` is
+//!    spawned with `Stdio::piped()` for stdout. A reader thread pulls
+//!    rawvideo frames off the pipe one at a time, applies the pal8
+//!    index-remap (if any), and sends each frame over a
+//!    `mpsc::sync_channel(1)` to the main thread. `sync_channel(1)`
+//!    gives natural per-frame backpressure: ffmpeg's pipe buffer
+//!    (~64 KiB on Linux) fills if the main thread is slow, then
+//!    ffmpeg's stdout write blocks, then ffmpeg stalls. The system
+//!    self-throttles to whatever rate the main thread can keep up with.
+//!
+//! 4. **Per-GOP encode + write** (the main thread). Frames accumulate
+//!    in a `gop_frames: Vec<Vec<u8>>` of size ≤ `interval_frames`.
+//!    When the buffer is full (or EOF), the shared
+//!    [`crate::encode_one_gop`] helper produces a `GopBlock`, the
+//!    `FooterIndexTracker` records it, and the bytes go straight to
+//!    the output file. The buffer is then dropped — the GOP's
+//!    frame memory is freed before the next GOP is read.
+//!
+//! ## Memory bound
+//!
+//! Peak RSS is bounded by **one GOP's worth of data**:
+//! - `K × W × H × bppb` raw pixel frames (cleared per GOP)
+//! - `K × sample_rate / fps × 2 × channels` audio bytes (~1 GiB worst case
+//!   at 30-min 60 fps; same as the reference path's audio budget — orthogonal)
+//! - the in-flight `GopBlock` (≤ framebuffer × 4 + GOP-audio × 1, see
+//!   `docs/FORMAT.md` §Parser Safety)
+//!
+//! At the reference default GOP interval (`round(10 × fps)` = 600 frames
+//! at 60 fps) and a worst-case 1280×720 RGBA source, that's ~2.1 GiB
+//! per GOP. Down from ~30 GiB for the whole-video reference path — a
+//! 14× reduction. Smaller GOP intervals or smaller frames give tighter
+//! bounds.
+//!
+//! ## Wire-format compatibility
+//!
+//! The streaming path produces a byte-identical `.zmbc` to the reference
+//! path (both call the same [`crate::encode_one_gop`] helper per GOP
+//! and the same `FooterIndexTracker` to finalise the index). A diff
+//! between the two paths would surface in the per-GOP-block CRC
+//! (`GopBlock::gop_crc32c`) and the whole-stream CRC.
+//!
+//! ## CLI surface
+//!
+//! Opt-in: `pack --from-video VIDEO --streaming -o OUT.zmbc …`. The
+//! `--streaming` flag is `bool`, default `false`. When set, the
+//! dispatcher in `main.rs` routes to
+//! [`run_encode_from_video_streaming`] instead of [`crate::run_encode_from_video`].
+//! All other CLI knobs (`--mode`, `--no-audio`, `--force-pal8`,
+//! `--keyframe-interval`, `--zstd-level`, `--report`, `--no-footer-index`)
+//! work identically.
+//!
+//! ## Errors
+//!
+//! Errors are surfaced as `Err(String)` matching the reference path's
+//! convention. ffmpeg failures bubble up as
+//! `"ffmpeg exited with non-zero status: …"` after the child is
+//! `wait()`'d; pipe-read errors propagate as
+//! `"ffmpeg stdout read: …"`.
+
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Instant;
+
+use zmbv_core::{AudioCodec, CompressionType, HeaderFlags, PixelFormat, ZmbcHeader, HEADER_SIZE};
+
+use crate::{
+    auto_detect_par, detect_raw_frame_layout, detect_zoom, encode_one_gop,
+    extract_pal8_palette_raw, extract_per_frame_flac, ffprobe_video, keyframe_interval_frames,
+    pixel_format_to_ffmpeg_pix_arg, reconcile_written_frame_count, validate_reencode_target,
+    FooterIndexTracker, TempDir, AUDIO_BITS_PER_SAMPLE,
+};
+
+/// Streaming-path entry point. Same signature as the reference
+/// `run_encode_from_video` so the dispatcher can swap them via
+/// `if streaming { run_encode_from_video_streaming(...) } else { run_encode_from_video(...) }`.
+///
+/// See [module-level docs](self) for the design.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_encode_from_video_streaming(
+    video_path: &str,
+    output_path: &str,
+    mode: u8,
+    no_audio: bool,
+    emit_footer: bool,
+    keyframe_interval: usize,
+    force_pal8: bool,
+    zstd_level: i32,
+    report_path: Option<&str>,
+) -> Result<(), String> {
+    let encode_start = Instant::now();
+
+    // ── 1. Probe (lifted from `run_encode_from_video`) ────────────────
+    eprintln!("[zmbc-encoder/streaming] probing video: {video_path}");
+    let probe = ffprobe_video(video_path)?;
+    eprintln!(
+        "[zmbc-encoder/streaming] detected: {}x{} pix_fmt={:?} framerate={}/{} audio={}{}",
+        probe.width,
+        probe.height,
+        probe.pixel_format,
+        probe.framerate.num,
+        probe.framerate.den,
+        probe.has_audio,
+        if probe.has_audio {
+            format!(
+                " ({} Hz, {} ch)",
+                probe.audio_sample_rate, probe.audio_channels
+            )
+        } else {
+            String::new()
+        }
+    );
+
+    // ── 2. Resolve target pixel format + zoom rescale ─────────────────
+    let target_pf = if force_pal8 {
+        if probe.pixel_format != PixelFormat::Pal8 {
+            eprintln!(
+                "[zmbc-encoder/streaming] --force-pal8: source pix_fmt={:?} → pal8 \
+                 (LOSSY 256-color quantization)",
+                probe.pixel_format
+            );
+        }
+        PixelFormat::Pal8
+    } else {
+        probe.pixel_format
+    };
+    let scale_target = detect_zoom(probe.width, probe.height);
+    let (encode_width, encode_height) = scale_target.unwrap_or((probe.width, probe.height));
+    if let Some((bw, bh)) = scale_target {
+        eprintln!(
+            "[zmbc-encoder/streaming] auto-rescale: {}x{} → {}x{} ({}× zoom, nearest-neighbour)",
+            probe.width,
+            probe.height,
+            bw,
+            bh,
+            probe.width / bw
+        );
+    }
+    validate_reencode_target(target_pf, encode_width, encode_height)?;
+
+    // ── 3. Audio codec ────────────────────────────────────────────────
+    let audio_codec = if no_audio || !probe.has_audio {
+        AudioCodec::None
+    } else {
+        AudioCodec::Flac
+    };
+
+    // ── 4. Staging temp dir (same as reference) ───────────────────────
+    let staging = TempDir::new("zmbc-encoder-streaming-staging");
+
+    // ── 5. 1-frame probe via ffmpeg to detect raw frame size ──────────
+    let actual_frame_size = detect_raw_frame_layout(
+        video_path,
+        target_pf,
+        &staging,
+        probe.width,
+        probe.height,
+        scale_target,
+    )?;
+
+    // ── 6. pal8: extract palette (1 ffmpeg call) + luma-sort + remap ─
+    // The remap map is sent to the reader thread so each raw 8-bit
+    // frame is remapped to the sorted palette as it arrives, not in a
+    // second pass over an in-memory `Vec<Vec<u8>>`. This is the
+    // streaming equivalent of the reference path's
+    // `for frame in raw_frames.iter_mut() { remap_pal8_indices_in_place(...); }`
+    // loop.
+    let mut palette_for_encoder: Option<[u8; 768]> = None;
+    let mut pal8_remap: Option<[u8; 256]> = None;
+    let mut palette_png_path: Option<std::path::PathBuf> = None;
+    if target_pf == PixelFormat::Pal8 {
+        let palette_png = staging.path().join("palette.png");
+        let palette_raw = staging.path().join("palette.rgb24");
+        let pal = extract_pal8_palette_raw(video_path, &palette_png, &palette_raw)?;
+        eprintln!("[zmbc-encoder/streaming] pal8 palette extracted (768 bytes)");
+        let (sorted_palette, old_to_new) = zmbv_core::encode::sort_palette_by_luma_with_map(&pal);
+        eprintln!("[zmbc-encoder/streaming] pal8 palette sorted by luma");
+        palette_for_encoder = Some(sorted_palette);
+        pal8_remap = Some(old_to_new);
+        palette_png_path = Some(palette_png);
+    }
+
+    // ── 7. Audio extraction (upfront, same as reference) ─────────────
+    // For a 30-min 60fps capture this is ~1 GiB of FLAC slices.
+    // Streamable too (would let a per-frame audio producer interleave
+    // with the per-frame video producer), but orthogonal to the
+    // video memory bomb and not the bottleneck. Lift this in a
+    // follow-up PR if a real capture blows up on audio RSS.
+    let audio_slices: Vec<Vec<u8>> = if audio_codec == AudioCodec::Flac {
+        eprintln!("[zmbc-encoder/streaming] extracting per-frame FLAC audio");
+        let slices = extract_per_frame_flac(
+            video_path,
+            probe.framerate,
+            staging.path(),
+            probe.audio_sample_rate,
+            probe.audio_channels,
+        )?;
+        eprintln!(
+            "[zmbc-encoder/streaming] audio: {} FLAC slices encoded",
+            slices.len()
+        );
+        slices
+    } else {
+        eprintln!("[zmbc-encoder/streaming] audio: none");
+        Vec::new()
+    };
+
+    if audio_codec == AudioCodec::Flac && audio_slices.is_empty() {
+        eprintln!(
+            "[zmbc-encoder/streaming] warning: audio codec is FLAC but no FLAC slices were \
+             produced; check the source has an audio track"
+        );
+    }
+
+    // ── 8. GOP interval ───────────────────────────────────────────────
+    let interval_frames = keyframe_interval_frames(keyframe_interval, probe.framerate);
+    eprintln!(
+        "[zmbc-encoder/streaming] writing zmbc: {} (mode {}, keyframe interval {} frames)",
+        output_path, mode, interval_frames
+    );
+
+    // ── 9. Spawn ffmpeg video pipe + reader thread ────────────────────
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+    let mut ffmpeg_child = spawn_ffmpeg_video_pipe(
+        video_path,
+        target_pf,
+        scale_target,
+        palette_png_path.as_deref(),
+    )?;
+    let stdout = ffmpeg_child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg stdout was not piped".to_string())?;
+
+    let reader_frame_size = actual_frame_size;
+    let reader_pal8_remap = pal8_remap;
+    let reader_thread = thread::spawn(move || {
+        stream_read_frames(stdout, reader_frame_size, reader_pal8_remap, frame_tx);
+    });
+
+    // ── 10. Open output + write header + init footer ──────────────────
+    let out_file =
+        File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
+    let mut writer = BufWriter::new(out_file);
+
+    let compression = match mode {
+        0 => CompressionType::Zlib,
+        1 => CompressionType::Zstd,
+        _ => unreachable!("mode already validated at dispatch"),
+    };
+
+    let header = ZmbcHeader {
+        width: encode_width,
+        height: encode_height,
+        pixel_format: target_pf,
+        compression,
+        audio_codec,
+        audio_channels: if audio_codec == AudioCodec::Flac {
+            probe.audio_channels
+        } else {
+            0
+        },
+        audio_sample_rate: if audio_codec == AudioCodec::Flac {
+            probe.audio_sample_rate
+        } else {
+            0
+        },
+        framerate: probe.framerate,
+        // Stamp 0 up front per the E5 spec note ("0 = streaming"
+        // sentinel) — we don't know the count until EOF. The reference
+        // path back-patches this at the end via
+        // `reconcile_written_frame_count`; the streaming path does
+        // the same.
+        frame_count: 0,
+        flags: if emit_footer {
+            HeaderFlags::FOOTER_PRESENT
+        } else {
+            HeaderFlags::EMPTY
+        },
+        audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
+            AUDIO_BITS_PER_SAMPLE
+        } else {
+            0
+        },
+        display_aspect_ratio: auto_detect_par(encode_width, encode_height),
+    };
+    header
+        .write(&mut writer)
+        .map_err(|e| format!("write header: {e}"))?;
+
+    let mut header_seed = [0u8; HEADER_SIZE];
+    header
+        .write(std::io::Cursor::new(&mut header_seed[..]))
+        .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
+    let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
+
+    // ── 11. Per-GOP loop ──────────────────────────────────────────────
+    let mut gop_frames: Vec<Vec<u8>> = Vec::with_capacity(interval_frames);
+    let mut gop_audio: Vec<Vec<u8>> = Vec::with_capacity(interval_frames);
+    let mut abs_frame: usize = 0;
+    let mut total_frames: usize = 0;
+    let mut gop_count: usize = 0;
+
+    loop {
+        match frame_rx.recv() {
+            Ok(Ok(frame)) => {
+                gop_frames.push(frame);
+                // Audio slice for this frame: take from the prebuilt
+                // audio_slices vec, or an empty Vec if the source has
+                // fewer audio slices than video frames (trailing
+                // frames are silent).
+                gop_audio.push(audio_slices.get(abs_frame).cloned().unwrap_or_default());
+                abs_frame += 1;
+
+                // GOP is full → encode + write + clear
+                if gop_frames.len() >= interval_frames {
+                    encode_and_write_gop(
+                        &mut writer,
+                        &mut footer,
+                        encode_width,
+                        encode_height,
+                        target_pf,
+                        compression,
+                        zstd_level,
+                        &gop_frames,
+                        &gop_audio,
+                        palette_for_encoder.as_ref(),
+                        audio_codec,
+                        probe.audio_sample_rate,
+                        probe.audio_channels,
+                    )?;
+                    total_frames += gop_frames.len();
+                    gop_count += 1;
+                    gop_frames.clear();
+                    gop_audio.clear();
+
+                    // Progress bar
+                    eprint!(
+                        "\r[zmbc-encoder/streaming] streaming {total_frames} frames ({gop_count} GOPs)"
+                    );
+                    let _ = std::io::stderr().flush();
+                }
+            }
+            Ok(Err(e)) => {
+                // Reader thread hit an error (pipe read failure, etc.)
+                let _ = reader_thread.join();
+                let _ = ffmpeg_child.kill();
+                let _ = ffmpeg_child.wait();
+                return Err(e);
+            }
+            Err(_) => {
+                // Channel closed → reader thread exited normally → EOF
+                break;
+            }
+        }
+    }
+
+    // ── 12. Trailing GOP (last GOP may have < interval_frames frames) ─
+    if !gop_frames.is_empty() {
+        eprintln!(
+            "\n[zmbc-encoder/streaming] trailing GOP: {} frames (less than interval {})",
+            gop_frames.len(),
+            interval_frames
+        );
+        encode_and_write_gop(
+            &mut writer,
+            &mut footer,
+            encode_width,
+            encode_height,
+            target_pf,
+            compression,
+            zstd_level,
+            &gop_frames,
+            &gop_audio,
+            palette_for_encoder.as_ref(),
+            audio_codec,
+            probe.audio_sample_rate,
+            probe.audio_channels,
+        )?;
+        total_frames += gop_frames.len();
+        gop_count += 1;
+        gop_frames.clear();
+        gop_audio.clear();
+    } else {
+        eprintln!(); // newline after the progress bar
+    }
+
+    if total_frames == 0 {
+        return Err(format!(
+            "ffmpeg produced 0 video frames from {video_path}; \
+             nothing to encode (corrupt or empty source?)"
+        ));
+    }
+
+    eprintln!(
+        "[zmbc-encoder/streaming] encoded {total_frames} frames across {gop_count} GOPs in {:.1}s",
+        encode_start.elapsed().as_secs_f64()
+    );
+
+    // ── 13. Join reader thread + wait for ffmpeg + check exit status ─
+    let _ = reader_thread.join();
+    let status = ffmpeg_child
+        .wait()
+        .map_err(|e| format!("ffmpeg wait: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "ffmpeg exited with non-zero status: {status} (after {total_frames} frames encoded)"
+        ));
+    }
+
+    // ── 14. Reconcile frame_count: back-patch the header's frame_count
+    //     field with the actual count (was stamped as 0 = streaming
+    //     sentinel at write time). Same logic as the reference path.
+    let actual_count =
+        reconcile_written_frame_count(&mut writer, output_path, &mut footer, total_frames as u32)?;
+    debug_assert_eq!(actual_count as usize, total_frames);
+
+    // ── 15. Finalize footer (writes Index Array + 16-byte trailer) ───
+    footer
+        .finalize(&mut writer)
+        .map_err(|e| format!("footer finalize: {e}"))?;
+    writer.flush().map_err(|e| format!("flush output: {e}"))?;
+
+    eprintln!(
+        "Wrote {} ({}x{} @ {} = {:.4} Hz, {} frame(s){})",
+        output_path,
+        encode_width,
+        encode_height,
+        probe.framerate,
+        probe.framerate.hz(),
+        actual_count,
+        if emit_footer { ", footer index" } else { "" }
+    );
+
+    // ── 16. HTML report (optional, --from-video only) ────────────────
+    // Lifted from `run_encode_from_video` verbatim — the report
+    // surface is path-agnostic. `report::build_context` re-reads the
+    // just-written `.zmbc` via `SeekableZmbcReader` and assembles the
+    // full input/output/conversion/snapshot context.
+    if let Some(rp) = report_path {
+        let input = crate::report::InputStats {
+            source_path: video_path.to_string(),
+            container: probe.container.clone(),
+            width: probe.width,
+            height: probe.height,
+            pixel_format_str: probe.pixel_format_str.clone(),
+            pixel_format_zmbc: Some(probe.pixel_format),
+            framerate_num: probe.framerate.num,
+            framerate_den: probe.framerate.den,
+            has_audio: probe.has_audio,
+            audio_codec: probe.audio_codec.clone(),
+            audio_sample_rate: probe.audio_sample_rate,
+            audio_channels: probe.audio_channels,
+            duration_secs: probe.duration_secs,
+            total_bitrate: probe.total_bitrate,
+            // Same honest-"None" stance as the main pack path: we
+            // don't fabricate a source PAR from the output-side
+            // heuristic. The output section's PAR row remains the
+            // authoritative stamp from the .zmbc header. See the
+            // parallel comment in main.rs for the future SAR-parse
+            // upgrade path.
+            display_aspect_ratio: None,
+        };
+        let ctx =
+            crate::report::build_context(input, Path::new(output_path), encode_start.elapsed())?;
+        let html = crate::report::render_report_html(&ctx);
+        std::fs::write(rp, html).map_err(|e| format!("write report {rp}: {e}"))?;
+        let bytes = std::fs::metadata(rp).map(|m| m.len()).unwrap_or(0);
+        eprintln!(
+            "Wrote {rp} (HTML report: {} capture(s), {:.1} KiB)",
+            ctx.snapshots.len(),
+            bytes as f64 / 1024.0
+        );
+    }
+
+    Ok(())
+}
+
+/// One GOP's worth of bytes: call `encode_one_gop`, record into the
+/// footer tracker, write to the output. The per-frame `gop_frames`
+/// slice must contain `interval_frames` raw pixel frames; `gop_audio`
+/// is the matching per-frame FLAC slice range (or empty `Vec`s when
+/// `audio_codec = None`).
+#[allow(clippy::too_many_arguments)]
+fn encode_and_write_gop(
+    writer: &mut BufWriter<File>,
+    footer: &mut FooterIndexTracker,
+    width: u16,
+    height: u16,
+    pixel_format: PixelFormat,
+    compression: CompressionType,
+    zstd_level: i32,
+    frames: &[Vec<u8>],
+    audio_slices: &[Vec<u8>],
+    palette: Option<&[u8; 768]>,
+    audio_codec: AudioCodec,
+    audio_sample_rate: u32,
+    audio_channels: u8,
+) -> Result<(), String> {
+    let block = encode_one_gop(
+        width,
+        height,
+        pixel_format,
+        compression,
+        zstd_level,
+        frames,
+        audio_slices,
+        palette,
+        audio_codec,
+        audio_sample_rate,
+        audio_channels,
+    )?;
+    footer
+        .record_gop_block(&block)
+        .map_err(|e| format!("footer record: {e}"))?;
+    block.write(writer).map_err(|e| format!("write GOP: {e}"))?;
+    Ok(())
+}
+
+/// Spawn `ffmpeg` with stdout piped to a `rawvideo` stream.
+///
+/// For pal8 sources, the prebuilt palette PNG (`palette_png_path`,
+/// written earlier by [`crate::extract_pal8_palette_raw`]) is fed as
+/// the second input and the `paletteuse` filter is applied to
+/// re-quantize the source into EXACTLY those 256 colors. The remap
+/// to the luma-sorted palette happens client-side in [`stream_read_frames`].
+///
+/// `stderr` is inherited (goes to the operator's terminal) so ffmpeg
+/// error messages surface directly. The main thread's
+/// `child.wait()` + non-zero-status check catches failures.
+fn spawn_ffmpeg_video_pipe(
+    video_path: &str,
+    pixel_format: PixelFormat,
+    scale_target: Option<(u16, u16)>,
+    palette_png_path: Option<&Path>,
+) -> Result<Child, String> {
+    let pix_arg = pixel_format_to_ffmpeg_pix_arg(pixel_format);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-y")
+        .args(["-hide_banner", "-loglevel", "error", "-nostats"])
+        .args(["-i", video_path])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .stdin(Stdio::null());
+
+    if pixel_format == PixelFormat::Pal8 {
+        let palette_path = palette_png_path.ok_or_else(|| {
+            "pal8 requires a palette PNG path (call extract_pal8_palette_raw first)".to_string()
+        })?;
+        if let Some((sw, sh)) = scale_target {
+            // Scale BEFORE paletteuse so the palette is applied to
+            // the downscaled pixels.
+            let filter = format!(
+                "[0:v]scale={sw}:{sh}:flags=neighbor[scaled];[scaled][1:v]paletteuse=dither=none[out]"
+            );
+            cmd.args(["-i", &palette_path.to_string_lossy()])
+                .args(["-an", "-filter_complex", &filter, "-map", "[out]"])
+                .args(["-f", "rawvideo", "-pix_fmt", pix_arg])
+                .stdout(Stdio::piped());
+        } else {
+            cmd.args(["-i", &palette_path.to_string_lossy()])
+                .args([
+                    "-filter_complex",
+                    "[0:v][1:v]paletteuse=dither=none[out]",
+                    "-map",
+                    "[out]",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    pix_arg,
+                ])
+                .stdout(Stdio::piped());
+        }
+    } else if let Some((sw, sh)) = scale_target {
+        cmd.args([
+            "-vf",
+            &format!("scale={sw}:{sh}:flags=neighbor"),
+            "-an",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            pix_arg,
+        ])
+        .stdout(Stdio::piped());
+    } else {
+        cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", pix_arg])
+            .stdout(Stdio::piped());
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("failed to spawn ffmpeg: {e}. Is 'ffmpeg' on PATH?"))
+}
+
+/// Reader-thread body: read `frame_size` bytes at a time from
+/// `ffmpeg.stdout`, apply the pal8 remap (if any) in place, send each
+/// frame over `tx`. On EOF, drop `tx` (closes the channel — the main
+/// thread's `recv()` returns `Err`). On read error, send the error
+/// then drop `tx`.
+///
+/// The channel is bounded to 1 (see the spawning call site) so
+/// `tx.send(...)` blocks until the main thread receives. This is the
+/// backpressure mechanism — if the main thread is slow at encoding a
+/// GOP, ffmpeg's stdout buffer (~64 KiB on Linux) fills up, ffmpeg's
+/// stdout write blocks, and ffmpeg stalls until the main thread
+/// catches up.
+fn stream_read_frames(
+    mut stdout: std::process::ChildStdout,
+    frame_size: usize,
+    pal8_remap: Option<[u8; 256]>,
+    tx: mpsc::SyncSender<Result<Vec<u8>, String>>,
+) {
+    let mut buf = vec![0u8; frame_size];
+    loop {
+        // Fill `buf` from stdout. read_exact returns Ok(()) when the
+        // buffer is full; any other outcome is terminal.
+        match stdout.read_exact(&mut buf) {
+            Ok(()) => {
+                // Apply the pal8 luma-sort remap in place if we have
+                // one. The encoder writes the SORTED palette at every
+                // keyframe boundary, so each raw 8-bit frame's indices
+                // must reference the sorted palette's positions — not
+                // the original (pre-sort) positions. Lossless: the
+                // remap is a permutation of `[0, 256)`.
+                if let Some(ref remap) = pal8_remap {
+                    for byte in buf.iter_mut() {
+                        *byte = remap[*byte as usize];
+                    }
+                }
+                if tx.send(Ok(buf.clone())).is_err() {
+                    // Receiver dropped — main thread is gone.
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                // Clean EOF: ffmpeg closed stdout. Drop `tx` by
+                // returning; the main thread's `recv()` returns `Err`.
+                return;
+            }
+            Err(e) => {
+                // Pipe read failure: surface the error to the main
+                // thread, then drop `tx`.
+                let _ = tx.send(Err(format!("ffmpeg stdout read: {e}")));
+                return;
+            }
+        }
+    }
+}

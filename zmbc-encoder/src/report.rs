@@ -71,6 +71,13 @@ pub struct InputStats {
     /// audio when applicable). `None` when the container doesn't
     /// report one (e.g. live / VFR / mid-stream sources).
     pub total_bitrate: Option<u64>,
+    /// Display aspect ratio (PAR) from the source video. `None` when
+    /// ffprobe didn't expose a `sample_aspect_ratio` for the source
+    /// (raw `.yuv`, scrubbed WebM, sources ffprobe was never asked
+    /// about, etc.). The output's PAR is the authoritative value —
+    /// this is the source-side provenance so an audit reader can see
+    /// whether the encoder re-stretched the source's PAR.
+    pub display_aspect_ratio: Option<u8>,
 }
 
 impl InputStats {
@@ -135,6 +142,12 @@ pub struct OutputStats {
     /// when the encoder was run with `--no-footer-index` or when
     /// the file was written without a footer.
     pub per_gop_stats: Vec<zmbv_core::GopStat>,
+    /// Display aspect ratio (PAR) stamped into the .zmbc header at
+    /// write time (T.8 — closed enum: 0x00 = square 1:1, 0x01 = 4:3
+    /// stretched for DOS captures). Always populated from the parsed
+    /// header; the header reader rejects unknown PAR values so this
+    /// is a well-defined u8.
+    pub display_aspect_ratio: u8,
 }
 
 /// Encode-time measurements captured inside `write_zmbc_reencode`.
@@ -251,6 +264,22 @@ fn render_input_section(input: &InputStats) -> String {
         format!("{}×{}", input.width, input.height),
     ));
     out.push_str(&row(
+        "Pixel aspect ratio",
+        match input.display_aspect_ratio {
+            Some(par) => {
+                let (dw, dh, ratio) = display_dimensions(input.width, input.height, par);
+                format!(
+                    "{} — display ~{}×{} ({})",
+                    aspect_ratio_label(par),
+                    dw,
+                    dh,
+                    ratio
+                )
+            }
+            None => "— (ffprobe SAR not yet parsed by the encoder)".to_string(),
+        },
+    ));
+    out.push_str(&row(
         "Pixel format (ffprobe)",
         input
             .pixel_format_str
@@ -315,6 +344,17 @@ fn render_output_section(output: &OutputStats) -> String {
         "Resolution",
         format!("{}×{}", output.width, output.height),
     ));
+    out.push_str(&row("Pixel aspect ratio", {
+        let (dw, dh, ratio) =
+            display_dimensions(output.width, output.height, output.display_aspect_ratio);
+        format!(
+            "{} — display ~{}×{} ({})",
+            aspect_ratio_label(output.display_aspect_ratio),
+            dw,
+            dh,
+            ratio
+        )
+    }));
     out.push_str(&row(
         "Pixel format",
         format!(
@@ -633,6 +673,43 @@ fn compression_name(c: CompressionType) -> &'static str {
     }
 }
 
+/// Human-readable label for the closed enum
+/// [`zmbv_core::header::display_aspect_ratio`] byte. The byte value
+/// is shown in parentheses so an audit reader sees exactly what was
+/// stamped on disk and isn't misled by the surrounding verbosity.
+fn aspect_ratio_label(par: u8) -> &'static str {
+    match par {
+        zmbv_core::PAR_SQUARE => "1:1 square (PAR_SQUARE, 0x00)",
+        zmbv_core::PAR_4_3 => "4:3 stretched (PAR_4_3, 0x01)",
+        _ => "unknown", // header reader rejects this; defensive only.
+    }
+}
+
+/// Compute the approximate display dimensions for a given pixel
+/// resolution + PAR. SQUARE: pixel_width × pixel_height unchanged.
+/// 4:3: pixel_width × 4/3, then rounded to nearest displayable unit.
+/// Returns `(display_w, display_h, ratio_label)`.
+fn display_dimensions(width: u16, height: u16, par: u8) -> (u32, u32, String) {
+    match par {
+        zmbv_core::PAR_SQUARE => (width as u32, height as u32, "1:1".to_string()),
+        zmbv_core::PAR_4_3 => {
+            // 4/3 stretch — multiply pixel width by 4/3, pixel height
+            // by 3/3 (i.e., unchanged). For 320×200 → ~427×200 (~2.13:1
+            // display), for 640×400 → ~853×400. The ratio is the
+            // pixel_dim ratio adjusted by PAR.
+            let dw = ((width as f64) * (4.0 / 3.0)).round() as u32;
+            let dh = height as u32;
+            let ratio = if dh == 0 {
+                "?".to_string()
+            } else {
+                format!("{:.3}:1", dw as f64 / dh as f64)
+            };
+            (dw, dh, ratio)
+        }
+        _ => (width as u32, height as u32, "?".to_string()),
+    }
+}
+
 // ── CSS (inline so the report is fully self-contained) ─────────────────────
 
 const STYLE: &str = r#"<style>
@@ -699,6 +776,7 @@ mod tests {
                 audio_channels: 2,
                 duration_secs: 12.345,
                 total_bitrate: Some(500_000),
+                display_aspect_ratio: None,
             },
             output: OutputStats {
                 output_path: "/tmp/demo.zmbc".to_string(),
@@ -721,6 +799,7 @@ mod tests {
                 mean_kf_size_bytes: None,
                 mean_df_size_bytes: None,
                 per_gop_stats: vec![],
+                display_aspect_ratio: zmbv_core::PAR_SQUARE,
             },
             conversion: ConversionStats {
                 frames: 618,
@@ -993,6 +1072,96 @@ mod tests {
         assert_eq!(row_count, 50, "exactly 50 detail rows in tbody");
     }
 
+    /// `aspect_ratio_label` returns the human-readable label for the closed PAR enum. The label includes the byte value in parentheses so an audit reader can cross-check the on-disk stamp without leaving the report.
+    #[test]
+    fn aspect_ratio_label_pins_byte_value_per_label() {
+        assert!(aspect_ratio_label(zmbv_core::PAR_SQUARE).contains("1:1"));
+        assert!(aspect_ratio_label(zmbv_core::PAR_SQUARE).contains("0x00"));
+        assert!(aspect_ratio_label(zmbv_core::PAR_4_3).contains("4:3"));
+        assert!(aspect_ratio_label(zmbv_core::PAR_4_3).contains("0x01"));
+        // Defensive branch for an unknown value (header reader
+        // rejects this, but the helper shouldn't panic).
+        assert_eq!(aspect_ratio_label(0x77), "unknown");
+    }
+
+    /// `display_dimensions` correctly applies the 4/3 stretch for PAR_4_3 (320×200 → ~427×200) and passes through unchanged for PAR_SQUARE.
+    #[test]
+    fn display_dimensions_applies_4_3_stretch_for_par_4_3() {
+        let (dw, dh, ratio) = display_dimensions(320, 200, zmbv_core::PAR_SQUARE);
+        assert_eq!(dw, 320);
+        assert_eq!(dh, 200);
+        assert_eq!(ratio, "1:1");
+        let (dw, dh, ratio) = display_dimensions(320, 200, zmbv_core::PAR_4_3);
+        assert_eq!(dw, 427);
+        assert_eq!(dh, 200);
+        assert!(ratio.contains("2.133"), "ratio = {ratio}");
+        let (dw, dh, _ratio) = display_dimensions(640, 400, zmbv_core::PAR_4_3);
+        assert_eq!(dw, 853);
+        assert_eq!(dh, 400);
+    }
+
+    /// The Input section renders the PAR row with the human-readable label, computed display dimensions, and a fallback dash when the source had no PAR info.
+    #[test]
+    fn render_input_section_par_row_handles_all_three_cases() {
+        // Case 1: source had PAR info (PAR_4_3, 320×200 DOS).
+        let mut ctx = make_full_layout_ctx();
+        ctx.input.display_aspect_ratio = Some(zmbv_core::PAR_4_3);
+        let html = render_report_html(&ctx);
+        assert!(
+            html.contains("4:3 stretched (PAR_4_3, 0x01)"),
+            "input section: PAR_4_3 label rendered"
+        );
+        assert!(
+            html.contains("display ~427×200"),
+            "input section: display dimensions computed for 4:3 stretch"
+        );
+
+        // Case 2: source had PAR info (PAR_SQUARE).
+        ctx.input.display_aspect_ratio = Some(zmbv_core::PAR_SQUARE);
+        let html = render_report_html(&ctx);
+        assert!(
+            html.contains("1:1 square (PAR_SQUARE, 0x00)"),
+            "input section: PAR_SQUARE label rendered"
+        );
+        assert!(
+            html.contains("display ~320×200"),
+            "input section: display dimensions equal pixel dimensions for square"
+        );
+
+        // Case 3: source had no PAR info (ffprobe didn't expose it).
+        ctx.input.display_aspect_ratio = None;
+        let html = render_report_html(&ctx);
+        assert!(
+            html.contains("ffprobe SAR not yet parsed by the encoder"),
+            "input section: dash fallback rendered when source PAR unknown"
+        );
+    }
+
+    /// The Output section renders the PAR row from the header byte stamped at write time. The header reader rejects unknown PAR values, so we only need to test the two valid enum cases.
+    #[test]
+    fn render_output_section_par_row_uses_header_byte() {
+        // Output with PAR_4_3 (DOS 320×200 capture, header stamped 0x01).
+        let mut ctx = make_full_layout_ctx();
+        ctx.output.display_aspect_ratio = zmbv_core::PAR_4_3;
+        let html = render_report_html(&ctx);
+        assert!(
+            html.contains("4:3 stretched (PAR_4_3, 0x01)"),
+            "output section: PAR_4_3 label rendered from header"
+        );
+        assert!(
+            html.contains("display ~427×200"),
+            "output section: display dimensions computed for 4:3 stretch"
+        );
+
+        // Output with PAR_SQUARE (modern 320×240 capture, header stamped 0x00).
+        ctx.output.display_aspect_ratio = zmbv_core::PAR_SQUARE;
+        let html = render_report_html(&ctx);
+        assert!(
+            html.contains("1:1 square (PAR_SQUARE, 0x00)"),
+            "output section: PAR_SQUARE label rendered from header"
+        );
+    }
+
     /// Helper: build a minimal-but-complete [`ReportContext`] for the
     /// per-GOP rendering tests. Other sections get their normal data;
     /// `per_gop_stats` is left empty so the per-GOP test can set it.
@@ -1013,6 +1182,7 @@ mod tests {
                 audio_channels: 2,
                 duration_secs: 12.345,
                 total_bitrate: Some(500_000),
+                display_aspect_ratio: None,
             },
             output: OutputStats {
                 output_path: "/tmp/demo.zmbc".to_string(),
@@ -1035,6 +1205,7 @@ mod tests {
                 mean_kf_size_bytes: None,
                 mean_df_size_bytes: None,
                 per_gop_stats: vec![],
+                display_aspect_ratio: zmbv_core::PAR_SQUARE,
             },
             conversion: ConversionStats {
                 frames: 1323,
@@ -1164,6 +1335,9 @@ pub fn build_context(
         per_gop_stats: reader
             .gop_stats()
             .map_err(|e| format!("read per-GOP stats: {e}"))?,
+        // Display aspect ratio: always populated from the parsed
+        // header (T.8 closed enum, validated at header read time).
+        display_aspect_ratio: header.display_aspect_ratio,
     };
 
     // Capture: one frame every 30 s covering the full duration,
