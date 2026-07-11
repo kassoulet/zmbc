@@ -4675,10 +4675,29 @@ mod tests {
 
     // --- Optional reference-AVI integration stubs (ignored) -------------
 
-    const REFERENCE_AVIS: &[&str] = &[
-        "/path/to/checkout",
-        "/path/to/checkout",
-        "/path/to/checkout",
+    // Reference captures used by the `ingest_reference_*` smoke tests.
+    // Originally hardcoded to a developer's local `/home/gautier/...` paths
+    // (so the tests were `#[ignore]`'d); now points at the committed
+    // .mkv fixtures in `zmbc-encoder/test-fixtures/`. The .mkv format
+    // is fine — the encoder's `--from-video` path probes via ffprobe
+    // and handles any container ffmpeg supports. `env!("CARGO_MANIFEST_DIR")`
+    // resolves to the package root at compile time so the paths are
+    // absolute and work regardless of the test binary's working directory.
+    // The test function names retain the historical `_avi` suffix even
+    // them to `_mkv` without changing the test logic.
+    const REFERENCE_FIXTURES: &[&str] = &[
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test-fixtures/dope_003_fixture.mkv"
+        ),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test-fixtures/squeezed_007_fixture.mkv"
+        ),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test-fixtures/xtal_004_fixture.mkv"
+        ),
     ];
 
     fn ffmpeg_probe_available() -> bool {
@@ -4696,24 +4715,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn ingest_reference_dope_003_avi() {
-        reference_ingest_smoke(REFERENCE_AVIS[0]);
+    fn ingest_reference_dope_003_mkv() {
+        reference_ingest_smoke(REFERENCE_FIXTURES[0]);
     }
     #[test]
-    #[ignore]
-    fn ingest_reference_squeezed_007_avi() {
-        reference_ingest_smoke(REFERENCE_AVIS[1]);
+    fn ingest_reference_squeezed_007_mkv() {
+        reference_ingest_smoke(REFERENCE_FIXTURES[1]);
     }
     #[test]
-    #[ignore]
-    fn ingest_reference_xtal_004_avi() {
-        reference_ingest_smoke(REFERENCE_AVIS[2]);
+    fn ingest_reference_xtal_004_mkv() {
+        reference_ingest_smoke(REFERENCE_FIXTURES[2]);
     }
 
-    fn reference_ingest_smoke(avi_path: &str) {
-        if !Path::new(avi_path).exists() {
-            eprintln!("[skip] reference AVI not present at {avi_path}");
+    fn reference_ingest_smoke(media_path: &str) {
+        if !Path::new(media_path).exists() {
+            eprintln!("[skip] reference AVI not present at {media_path}");
             return;
         }
         if !ffmpeg_probe_available() {
@@ -4727,7 +4743,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         run_encode_from_video(
-            avi_path, &zmbc_path, 0, true, false, 0, /* force_pal8 */ false,
+            media_path, &zmbc_path, 0, true, false, 0, /* force_pal8 */ false,
             /* zstd_level */ 19, None,
         )
         .unwrap();
