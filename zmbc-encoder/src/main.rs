@@ -2907,16 +2907,27 @@ fn sweep_orphan_temp_dirs() {
             continue;
         }
 
-        if let Err(e) = std::fs::remove_dir_all(entry.path()) {
-            eprintln!(
-                "[zmbc-encoder] warning: startup sweep failed to remove {}: {e}",
-                entry.path().display()
-            );
-        } else {
-            eprintln!(
+        // Dispatch removal on a per-entry file_type basis:
+        // directories get remove_dir_all (recursive), plain files and
+        // symlinks get remove_file (unlinks without following),
+        // stat-failure forwards the original io::Error. Without this
+        // dispatch, pre-fix remove_dir_all indiscriminately surfaced
+        // ENOTDIR warnings on ingest_ref_*.zmbc files written to
+        // TMPDIR without a TempDir wrapper.
+        let removal = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => std::fs::remove_dir_all(entry.path()),
+            Ok(_) => std::fs::remove_file(entry.path()),
+            Err(e) => Err(e),
+        };
+        match removal {
+            Ok(_) => eprintln!(
                 "[zmbc-encoder] swept orphan temp dir: {}",
                 entry.path().display()
-            );
+            ),
+            Err(e) => eprintln!(
+                "[zmbc-encoder] warning: startup sweep failed to remove {}: {e}",
+                entry.path().display()
+            ),
         }
     }
 }
