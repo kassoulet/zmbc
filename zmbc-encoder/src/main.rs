@@ -3050,6 +3050,29 @@ mod tests {
         TempDir::new(&format!("pack_test_{prefix}"))
     }
 
+    /// Persistent folder for an e2e test's generated `.zmbc` output.
+    /// Resolves to `<package-root>/target/test-videos/<test_name>/` (per
+    /// package, not per-workspace — `CARGO_MANIFEST_DIR` points to the
+    /// specific package's dir, e.g. `zmbc-encoder/`). The `.zmbc` file
+    /// written by the test stays on disk for post-mortem inspection
+    /// after the test ends. Each test gets its own per-name subdir to
+    /// prevent name collisions when multiple tests write to the same
+    /// artifact path (e.g. `synth.zmbc`).
+    ///
+    /// Creates the directory on demand so callers can write the
+    /// returned path immediately without a separate `create_dir_all`.
+    /// The parent `target/` is already covered by the top-level
+    /// `.gitignore` (this is a generated artifact, like the Rust
+    /// compiler's intermediate output).
+    fn test_output_path(test_name: &str) -> PathBuf {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-videos")
+            .join(test_name);
+        std::fs::create_dir_all(&p).expect("create e2e test output dir");
+        p
+    }
+
     #[test]
     fn framerate_integer() {
         assert_eq!(
@@ -3139,14 +3162,14 @@ mod tests {
     }
 
     fn build_sine_s16le(stereo_pairs: usize, freq_hz: f32, sample_rate: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(stereo_pairs * 4);
+        let mut zmbc_out = Vec::with_capacity(stereo_pairs * 4);
         for i in 0..stereo_pairs {
             let t = i as f32 / sample_rate as f32;
             let s = (f32::sin(2.0 * std::f32::consts::PI * freq_hz * t) * 16_384.0) as i16;
-            out.extend_from_slice(&s.to_le_bytes());
-            out.extend_from_slice(&s.to_le_bytes());
+            zmbc_out.extend_from_slice(&s.to_le_bytes());
+            zmbc_out.extend_from_slice(&s.to_le_bytes());
         }
-        out
+        zmbc_out
     }
 
     #[test]
@@ -3262,10 +3285,10 @@ mod tests {
             .join("audio")
             .to_string_lossy()
             .into_owned();
-        let output_path_dir = tmp_dir("out");
+        let output_path_dir = tmp_dir("zmbc_out");
         let output_path = output_path_dir
             .path()
-            .join("out")
+            .join("zmbc_out")
             .to_string_lossy()
             .into_owned();
         std::fs::write(&video_path, &video_bin).unwrap();
@@ -3523,7 +3546,7 @@ mod tests {
     fn split_raw_frames_pixel_bytes_larger_than_frame_size_errors() {
         // Defensive guard: a misconfigured call with
         // `pixel_bytes > frame_size - suffix` must error, not silently
-        // produce garbage or panic on out-of-bounds slicing.
+        // produce garbage or panic on zmbc_out-of-bounds slicing.
         let err = split_raw_frames(
             &[0u8; 100],
             /*frame_size=*/ 50,
@@ -3991,11 +4014,11 @@ mod tests {
         // from the CRC-formatting test so a single failure points to
         // a single concern.
         let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("fd_struct");
-        let mut out = Vec::new();
-        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut out)
+        let mut zmbc_out = Vec::new();
+        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut zmbc_out)
             .expect("run_info_with_writer should succeed");
 
-        let text = String::from_utf8_lossy(&out);
+        let text = String::from_utf8_lossy(&zmbc_out);
         // All four frames are keyframes by default (--input path
         // always marks them as such in container-flag distribution).
         assert!(
@@ -4031,11 +4054,11 @@ mod tests {
         // tests already cover the comparison semantics; this is just
         // the printed-shape contract.
         let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("fd_crc_fmt");
-        let mut out = Vec::new();
-        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut out)
+        let mut zmbc_out = Vec::new();
+        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut zmbc_out)
             .expect("run_info_with_writer should succeed");
 
-        let text = String::from_utf8_lossy(&out);
+        let text = String::from_utf8_lossy(&zmbc_out);
         assert!(
             text.contains("Stream CRC-32C:      0x"),
             "missing trailer CRC line: {text}"
@@ -4197,9 +4220,9 @@ mod tests {
     #[test]
     fn info_footer_details_verifies_stream_crc() {
         let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("fd_crc");
-        let mut out = Vec::new();
-        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut out).unwrap();
-        let text = String::from_utf8_lossy(&out);
+        let mut zmbc_out = Vec::new();
+        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut zmbc_out).unwrap();
+        let text = String::from_utf8_lossy(&zmbc_out);
 
         // Extract trailer CRC and recompute CRC from the printed
         // surface, sanity-check the recompute really equals the
@@ -4271,10 +4294,10 @@ mod tests {
         // stderr and is intentionally NOT captured by this Vec<u8>
         // writer, so this test focuses on the happy path only.
         let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("basic_substr");
-        let mut out = Vec::new();
-        run_info_basic(zmbc_path.to_str().unwrap(), &mut out)
+        let mut zmbc_out = Vec::new();
+        run_info_basic(zmbc_path.to_str().unwrap(), &mut zmbc_out)
             .expect("run_info_basic should succeed");
-        let text = String::from_utf8_lossy(&out);
+        let text = String::from_utf8_lossy(&zmbc_out);
         assert!(text.contains("Magic:"), "missing Magic: label: {text}");
         assert!(text.contains("ZMBC"), "missing ZMBC literal: {text}");
         assert!(text.contains("Version:"), "missing Version: label: {text}");
@@ -4357,10 +4380,10 @@ mod tests {
         )
         .unwrap();
 
-        let mut out = Vec::new();
-        run_info_with_writer(&out_path, true, &mut out)
+        let mut zmbc_out = Vec::new();
+        run_info_with_writer(&out_path, true, &mut zmbc_out)
             .expect("should not error on no-footer file");
-        let text = String::from_utf8_lossy(&out);
+        let text = String::from_utf8_lossy(&zmbc_out);
         assert!(
             text.contains("Footer:              ABSENT"),
             "missing ABSENT line, got: {text}"
@@ -4383,7 +4406,7 @@ mod tests {
             "--input",
             "/tmp/in.bin",
             "-o",
-            "/tmp/out.zmbc",
+            "/tmp/zmbc_out.zmbc",
             "--width",
             "640",
             "--height",
@@ -4416,7 +4439,7 @@ mod tests {
             "--input",
             "/tmp/in.bin",
             "-o",
-            "/tmp/out.zmbc",
+            "/tmp/zmbc_out.zmbc",
             "--width",
             "640",
             "--height",
@@ -4441,7 +4464,7 @@ mod tests {
     ///  zlib(raw_pixels_le)]` — the wire format consumed by
     /// `zmbv_core::ZmbzDecoder::decode` in the FH.2 streaming inflater.
     /// Body contains only raw RGB565 little-endian pixel bytes (no in-band
-    /// flags byte; the decoder reads flags / preamble out-of-band).
+    /// flags byte; the decoder reads flags / preamble zmbc_out-of-band).
     /// Build a synthetic 16-bpp ZMBV keyframe chunk set for the
     /// validate-resolution / decode-consistency tests, plus the raw
     /// pixel bytes per frame so equality checks can compare the
@@ -5112,7 +5135,10 @@ mod tests {
         }
         let staging = TempDir::new("zmbc-encoder-e2e-seekable");
         let avi_in = staging.path().join("synth.avi");
-        let zmbc_out = avi_in.with_extension("zmbc");
+        // Redirect the .zmbc output to a persistent per-test folder
+        // so the encoded file survives past the test for post-mortem inspection.
+        let zmbc_out =
+            test_output_path("e2e_lavfi_pack_seekable_decode_all_frames").join("synth.zmbc");
 
         // 3 frames of solid red at 30 fps, 64×64, 32 bpp (bgra).
         let synth = Command::new("ffmpeg")
@@ -5420,12 +5446,11 @@ mod tests {
             eprintln!("[skip] fixture not found: {video_path}");
             return;
         }
-        let staging = TempDir::new("zmbv-e2e-dope-m0");
-        let out = staging.path().join("dope_m0.zmbc");
+        let zmbc_out = test_output_path("e2e_fixture_dope_mode0_decode_all").join("dope_m0.zmbc");
 
         run_encode_from_video(
             &video_path,
-            out.to_str().unwrap(),
+            zmbc_out.to_str().unwrap(),
             0,     // Mode 0 = Zlib
             false, // no_audio = false (keep FLAC audio)
             true,  // emit_footer
@@ -5437,7 +5462,7 @@ mod tests {
         .expect("pack dope Mode 0");
 
         // Verify header + footer via SeekableZmbcReader.
-        let f = File::open(&out).unwrap();
+        let f = File::open(&zmbc_out).unwrap();
         let seekable = SeekableZmbcReader::new(f).expect("SeekableZmbcReader");
         let h = seekable.header();
         assert_eq!(h.width, 320);
@@ -5453,7 +5478,7 @@ mod tests {
         // Per-GOP footer index (O.9a): idx.len() = number of GOPs, not frames.
 
         // Decode all frames via streaming, verify last frame decodes.
-        let (gop_count, total_frames, last) = decode_all_frames_streaming(&out);
+        let (gop_count, total_frames, last) = decode_all_frames_streaming(&zmbc_out);
         assert_eq!(
             gop_count,
             idx.len(),
@@ -5485,12 +5510,11 @@ mod tests {
             eprintln!("[skip] fixture not found: {video_path}");
             return;
         }
-        let staging = TempDir::new("zmbv-e2e-dope-m1");
-        let out = staging.path().join("dope_m1.zmbc");
+        let zmbc_out = test_output_path("e2e_fixture_dope_mode1_decode_all").join("dope_m1.zmbc");
 
         run_encode_from_video(
             &video_path,
-            out.to_str().unwrap(),
+            zmbc_out.to_str().unwrap(),
             1, // Mode 1 = Zstd
             false,
             true,
@@ -5501,7 +5525,7 @@ mod tests {
         )
         .expect("pack dope Mode 1");
 
-        let f = File::open(&out).unwrap();
+        let f = File::open(&zmbc_out).unwrap();
         let seekable = SeekableZmbcReader::new(f).expect("SeekableZmbcReader");
         let h = seekable.header();
         assert_eq!(h.compression, CompressionType::Zstd);
@@ -5510,7 +5534,7 @@ mod tests {
         let idx = seekable.index().expect("footer index");
         assert!(!idx.is_empty(), "Mode 1 pack should have GOPs");
 
-        let (gop_count, total_frames, last) = decode_all_frames_streaming(&out);
+        let (gop_count, total_frames, last) = decode_all_frames_streaming(&zmbc_out);
         assert_eq!(
             gop_count,
             idx.len(),
@@ -5541,12 +5565,11 @@ mod tests {
             eprintln!("[skip] fixture not found: {video_path}");
             return;
         }
-        let staging = TempDir::new("zmbv-e2e-sqz");
-        let out = staging.path().join("squeezed.zmbc");
+        let zmbc_out = test_output_path("e2e_fixture_squeezed_rgb565_decode").join("squeezed.zmbc");
 
         run_encode_from_video(
             &video_path,
-            out.to_str().unwrap(),
+            zmbc_out.to_str().unwrap(),
             0,
             false,
             true,
@@ -5557,7 +5580,7 @@ mod tests {
         )
         .expect("pack squeezed");
 
-        let f = File::open(&out).unwrap();
+        let f = File::open(&zmbc_out).unwrap();
         let seekable = SeekableZmbcReader::new(f).expect("SeekableZmbcReader");
         let h = seekable.header();
         assert_eq!(h.width, 320);
@@ -5565,7 +5588,7 @@ mod tests {
         assert_eq!(h.pixel_format, PixelFormat::Rgb565);
         let idx = seekable.index().expect("footer index");
         assert!(!idx.is_empty(), "footer index must have at least 1 GOP");
-        let (gop_count, total_frames, _last) = decode_all_frames_streaming(&out);
+        let (gop_count, total_frames, _last) = decode_all_frames_streaming(&zmbc_out);
         // The fixture may have been regenerated with a different frame count;
         assert!(
             total_frames >= 15,
@@ -5594,12 +5617,12 @@ mod tests {
             eprintln!("[skip] fixture not found: {video_path}");
             return;
         }
-        let staging = TempDir::new("zmbv-e2e-xtal-seek");
-        let out = staging.path().join("xtal_seek.zmbc");
+        let zmbc_out =
+            test_output_path("e2e_fixture_xtal_seek_to_last_frame").join("xtal_seek.zmbc");
 
         run_encode_from_video(
             &video_path,
-            out.to_str().unwrap(),
+            zmbc_out.to_str().unwrap(),
             0,
             false,
             true, // footer on → seekable
@@ -5610,7 +5633,7 @@ mod tests {
         )
         .expect("pack xtal for seek");
 
-        let f = File::open(&out).unwrap();
+        let f = File::open(&zmbc_out).unwrap();
         let mut seekable = SeekableZmbcReader::new(f).expect("SeekableZmbcReader");
         let _h = seekable.header().clone();
         let idx = seekable.index().expect("footer index");
@@ -5618,7 +5641,7 @@ mod tests {
         assert!(gop_total >= 1, "need at least 1 GOP for seek test");
 
         // Decode all frames first to get the actual frame count.
-        let (_gop_count, total_frames, seq_last) = decode_all_frames_streaming(&out);
+        let (_gop_count, total_frames, seq_last) = decode_all_frames_streaming(&zmbc_out);
         assert!(
             total_frames >= 20,
             "need at least 20 frames for seek test, got {total_frames}"
@@ -5655,7 +5678,10 @@ mod tests {
         }
         let staging = TempDir::new("zmbc-encoder-e2e-pal8");
         let avi_in = staging.path().join("synth_pal8.avi");
-        let zmbc_out = avi_in.with_extension("zmbc");
+        // Redirect the .zmbc output to a persistent per-test folder
+        // so the encoded file survives past the test for post-mortem inspection.
+        let zmbc_out =
+            test_output_path("e2e_lavfi_pal8_pack_decode_round_trip").join("synth_pal8.zmbc");
 
         // 4 frames of a checkerboard at 30 fps, 64×64, pal8.
         // The lavfi "palettegen=stats_mode=full:max_colors=256" wraps
@@ -5747,7 +5773,7 @@ mod tests {
     // ── End-to-end pal8 regression test at 384×272 ───────────────────
     //
     // Repro of the production path that runs through the encoder CLI's
-    // `pack --from-video <fixture.mkv -o out.zmbc` step:
+    // `pack --from-video <fixture.mkv -o zmbc_out.zmbc` step:
     //
     // 1. `split_raw_frames` drops the trailing 1024-byte BGRA palette
     //    suffix that `ffmpeg -f rawvideo -pix_fmt pal8` emits per
