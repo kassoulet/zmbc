@@ -30,6 +30,11 @@ pub enum ZmbzError {
     UnknownCompressionType(u8),
     /// The `AudioCodec` byte was not recognised.
     UnknownAudioCodec(u8),
+    /// The `display_aspect_ratio` byte was not one of the closed enum
+    /// values `PAR_SQUARE` (0x00) or `PAR_4_3` (0x01). See SPEC §3.1
+    /// and FORMAT.md §"Display Aspect Ratio (PAR)" — any other value
+    /// is treated as malformed and rejected at read time (E6 follow-up).
+    UnknownDisplayAspectRatio(u8),
 
     // ── Per-frame decoding ──────────────────────────────────────────────
     /// A decompressed frame payload was empty (zero bytes after compress).
@@ -133,6 +138,10 @@ impl std::fmt::Display for ZmbzError {
             Self::UnknownPixelFormat(b) => write!(f, "unknown pixel format: 0x{b:02X}"),
             Self::UnknownCompressionType(b) => write!(f, "unknown compression type: 0x{b:02X}"),
             Self::UnknownAudioCodec(b) => write!(f, "unknown audio codec: 0x{b:02X}"),
+            Self::UnknownDisplayAspectRatio(b) => write!(
+                f,
+                "unknown display aspect ratio: 0x{b:02X} (expected PAR_SQUARE=0x00 or PAR_4_3=0x01)"
+            ),
 
             // ── Per-frame ──
             Self::EmptyFrame => write!(f, "empty frame payload"),
@@ -272,6 +281,7 @@ mod tests {
             ZmbzError::UnknownPixelFormat(0x77),
             ZmbzError::UnknownCompressionType(0x99),
             ZmbzError::UnknownAudioCodec(0xAB),
+            ZmbzError::UnknownDisplayAspectRatio(0x02),
             ZmbzError::EmptyFrame,
             ZmbzError::TruncatedFrame {
                 expected: 100,

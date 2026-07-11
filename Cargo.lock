@@ -4675,12 +4675,14 @@ dependencies = [
 name = "zmbc-encoder"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "byteorder",
  "clap",
  "claxon",
  "crc32c",
  "flacenc",
  "flate2",
+ "png 0.17.16",
  "signal-hook",
  "zmbv-core",
  "zstd",

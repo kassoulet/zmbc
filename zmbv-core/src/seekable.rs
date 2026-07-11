@@ -86,6 +86,14 @@ pub struct SeekableZmbcReader<R: Read + Seek> {
     /// container-block, not per-frame — the O.9b case where one
     /// container holds multiple frames.)
     next_block_index: u64,
+    /// Whole-stream CRC-32C recomputed and verified at construction
+    /// time whenever the footer index parses successfully. Cached so
+    /// `info --footer-details` (and any other caller that wants the
+    /// value) can avoid re-walking the file. `None` iff no footer
+    /// was parsed (no `FLAG_FOOTER_INDEX_PRESENT`, or footer corrupt
+    /// and the graceful-degradation path ran) — in that case callers
+    /// either report "ABSENT" or fall back to walking themselves.
+    computed_stream_crc: Option<u32>,
 }
 
 impl<R: Read + Seek> SeekableZmbcReader<R> {
@@ -114,7 +122,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         // and fall back to a computed `stream_end` based on
         // `header.frame_count` — the player can still stream frames
         // sequentially, just without random-access seeking.
-        let (index, stream_end) = if header.flags.has_footer_index() {
+        let (index, stream_end, computed_stream_crc) = if header.flags.has_footer_index() {
             // Post-O.9 the index is per-GOP (not per-frame), so the
             // header's `frame_count` no longer matches the entry count.
             // Pass 0 as the declared GOP count to read all available
@@ -165,10 +173,19 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                         });
                     }
 
+                    // Cache the verified CRC. Callers that need to
+                    // display it (`info --footer-details`, audit
+                    // tooling, etc.) read it from `computed_stream_crc()`
+                    // — saving a second EOF-walk that the old code path
+                    // performed redundantly. The constructor already
+                    // verified `crc == stored_crc` for the file to open,
+                    // so attributing "[matches]" to the cached value is
+                    // exact, not a heuristic.
+                    let verified_crc = crc;
                     buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
 
                     let index_start = idx.index_start();
-                    (Some(idx), index_start)
+                    (Some(idx), index_start, Some(verified_crc))
                 }
                 Err(_) => {
                     // Footer corrupt or missing — degrade gracefully.
@@ -183,12 +200,12 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                         file_size
                     };
                     buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
-                    (None, end)
+                    (None, end, None)
                 }
             }
         } else {
             buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
-            (None, file_size)
+            (None, file_size, None)
         };
 
         Ok(Self {
@@ -198,6 +215,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             stream_end,
             file_size,
             next_block_index: 0,
+            computed_stream_crc,
         })
     }
 
@@ -215,6 +233,32 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
     /// Total file size in bytes (snapshot taken at construction time).
     pub fn file_size(&self) -> u64 {
         self.file_size
+    }
+
+    /// Whole-stream CRC-32C recomputed and verified against the
+    /// trailer at construction time, cached so callers (notably
+    /// `info --footer-details`) can read it without re-walking the
+    /// file. Returns `None` for files that didn't have a parsable
+    /// footer index — the constructor's graceful-degradation path
+    /// returns a streaming-only reader in that case and has no
+    /// CRC to cache.
+    ///
+    /// When this returns `Some(crc)`, it is **the same value** as
+    /// `index().expect("footer present").stream_crc32c()`, having
+    /// been verified equal to that stored value at construction.
+    /// Reporting it as `[matches]` in any printed surface is exact,
+    /// not a re-walked heuristic.
+    ///
+    /// **Precondition for `Some`:** `flags.has_footer_index()` was
+    /// `true` AND `ZmbzIndex::parse_from_end` succeeded (i.e. the
+    /// magic / index_start bounds / partition-sum checks all passed).
+    /// If those hold, the constructor ran its CRC walk over header +
+    /// every container block and validated equality with
+    /// `trailer.stream_crc32c`. Callers that already gate on those
+    /// preconditions (the `info` subcommand does both) can safely
+    /// `.expect()` this getter.
+    pub fn computed_stream_crc(&self) -> Option<u32> {
+        self.computed_stream_crc
     }
 
     /// Sequential read compatibility — mirrors [`crate::ZmbzReader::next_frame`]

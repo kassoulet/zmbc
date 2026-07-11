@@ -324,6 +324,24 @@ impl ZmbzHeader {
         let mut reserved = [0u8; 7];
         reader.read_exact(&mut reserved)?;
 
+        // E6 follow-up: a non-zero reserved byte indicates either
+        // corruption or a future format version. Per the spec note
+        // in `docs/FORMAT.md` § E6, the read proceeds (the 33 known
+        // bytes are valid) and a warning is emitted to stderr. The
+        // `ZmbzHeader` struct itself does NOT carry a `warnings`
+        // field — warnings are intentionally a side-effecting channel
+        // so the `write()` → `read()` round-trip stays clean and
+        // `PartialEq` compares only the meaningful 13 fields.
+        if let Some(first_nonzero) = reserved.iter().position(|&b| b != 0) {
+            let offset = 0x21 + first_nonzero;
+            eprintln!(
+                "[zmbv-core] warning: non-zero reserved byte in .zmbc header at offset 0x{offset:02X} \
+                 (value: 0x{:02X}); the file is either corrupted or encoded by a future format \
+                 version. The 33 documented bytes are still valid.",
+                reserved[first_nonzero]
+            );
+        }
+
         // ── §3.2 validation: reject zero dimensions, bad framerate, and
         //    mismatched audio params before returning the header.
         if width == 0 || height == 0 {
@@ -346,6 +364,16 @@ impl ZmbzHeader {
                 sample_rate: audio_sample_rate,
                 bits: audio_bits_per_sample,
             });
+        }
+        // E6 follow-up: `display_aspect_ratio` is a closed enum
+        // (`PAR_SQUARE` = 0x00, `PAR_4_3` = 0x01). Any other value is
+        // malformed and rejected at read time. This closes the spec
+        // note's "no value range is enforced on the wire" gap — a
+        // future writer bug that emits e.g. 0xFF will now be caught
+        // by every reader, not silently accepted and treated as
+        // `PAR_SQUARE` downstream.
+        if display_aspect_ratio != PAR_SQUARE && display_aspect_ratio != PAR_4_3 {
+            return Err(ZmbzError::UnknownDisplayAspectRatio(display_aspect_ratio));
         }
 
         Ok(ZmbzHeader {
@@ -657,6 +685,119 @@ mod tests {
         let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
         assert!(parsed.flags.has_footer_index());
         assert_eq!(parsed.flags, HeaderFlags::FOOTER_PRESENT);
+    }
+
+    /// Build a minimal-valid 40-byte header buffer with the given
+    /// width/height/PAR/reserved override. The pixel format,
+    /// compression, audio codec, framerate, and other fields are
+    /// set to conformant defaults so the §3.2 validation passes
+    /// and the new PAR/reserved checks are exercised in isolation.
+    fn make_header_buf(width: u16, height: u16, par: u8, reserved: [u8; 7]) -> Vec<u8> {
+        let mut buf = vec![0u8; HEADER_SIZE];
+        buf[..4].copy_from_slice(&MAGIC);
+        buf[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        buf[6..8].copy_from_slice(&width.to_le_bytes());
+        buf[8..10].copy_from_slice(&height.to_le_bytes());
+        buf[10] = PixelFormat::Rgb565 as u8; // 0x10
+        buf[11] = CompressionType::Zlib as u8; // 0x00
+        buf[12] = AudioCodec::None as u8; // 0x00 — audio fields stay zero
+                                          // bytes 13..18 = audio channels + sample rate (all zero)
+                                          // bytes 18..22 = framerate.num (use 60/1 LE)
+        buf[18..22].copy_from_slice(&60u32.to_le_bytes());
+        // bytes 22..26 = framerate.den
+        buf[22..26].copy_from_slice(&1u32.to_le_bytes());
+        // bytes 26..30 = frame_count (0 = streaming sentinel)
+        // bytes 30..32 = flags + audio_bits_per_sample (zero)
+        buf[32] = par;
+        buf[33..40].copy_from_slice(&reserved);
+        buf
+    }
+
+    #[test]
+    fn header_unknown_display_aspect_ratio_rejected() {
+        // E6 follow-up: the closed enum {PAR_SQUARE=0x00, PAR_4_3=0x01}
+        // is now enforced on read. 0x02 is not a valid PAR value and
+        // must be rejected with `UnknownDisplayAspectRatio(0x02)`.
+        let buf = make_header_buf(320, 200, 0x02, [0u8; 7]);
+        match ZmbzHeader::read(Cursor::new(&buf)) {
+            Err(ZmbzError::UnknownDisplayAspectRatio(0x02)) => {}
+            other => panic!("expected UnknownDisplayAspectRatio(0x02), got {other:?}"),
+        }
+
+        // 0xFF (a "definitely malformed" value) is also rejected.
+        let buf = make_header_buf(320, 200, 0xFF, [0u8; 7]);
+        match ZmbzHeader::read(Cursor::new(&buf)) {
+            Err(ZmbzError::UnknownDisplayAspectRatio(0xFF)) => {}
+            other => panic!("expected UnknownDisplayAspectRatio(0xFF), got {other:?}"),
+        }
+
+        // The error message includes the actual value and the two
+        // valid options, so an operator hitting this in production
+        // knows exactly what to fix.
+        let buf = make_header_buf(320, 200, 0x77, [0u8; 7]);
+        let err = ZmbzHeader::read(Cursor::new(&buf))
+            .expect_err("0x77 should be rejected as unknown PAR");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("0x77"),
+            "error message should include value: {msg}"
+        );
+        assert!(
+            msg.contains("PAR_SQUARE") && msg.contains("PAR_4_3"),
+            "error message should name the valid options: {msg}"
+        );
+
+        // Both valid values round-trip cleanly.
+        for &valid in &[PAR_SQUARE, PAR_4_3] {
+            let buf = make_header_buf(320, 200, valid, [0u8; 7]);
+            let parsed = ZmbzHeader::read(Cursor::new(&buf)).expect("valid PAR value should parse");
+            assert_eq!(parsed.display_aspect_ratio, valid);
+            assert_eq!(parsed.width, 320);
+            assert_eq!(parsed.height, 200);
+        }
+    }
+
+    #[test]
+    fn header_nonzero_reserved_bytes_accepted_with_warning() {
+        // E6 follow-up: a non-zero reserved byte is NOT a hard error.
+        // The read proceeds and a warning is emitted to stderr (we
+        // can't easily capture stderr in a unit test, so we just
+        // verify the read succeeds and the 33 known bytes are
+        // otherwise valid). The fire-and-forget warning is a known
+        // design trade-off — see `cargo test -- --nocapture` to
+        // see the eprintln output during a test run.
+        let mut reserved = [0u8; 7];
+        for (i, b) in reserved.iter_mut().enumerate() {
+            *b = 0xA0 + i as u8; // distinct non-zero values per offset
+        }
+        let buf = make_header_buf(320, 200, PAR_SQUARE, reserved);
+        let parsed = ZmbzHeader::read(Cursor::new(&buf))
+            .expect("non-zero reserved bytes should NOT be a hard error");
+        assert_eq!(parsed.width, 320);
+        assert_eq!(parsed.height, 200);
+        assert_eq!(parsed.display_aspect_ratio, PAR_SQUARE);
+        assert_eq!(parsed.pixel_format, PixelFormat::Rgb565);
+
+        // A single non-zero reserved byte (at the first reserved
+        // position, offset 0x21) is also accepted.
+        let buf = make_header_buf(320, 200, PAR_SQUARE, {
+            let mut r = [0u8; 7];
+            r[0] = 0x01;
+            r
+        });
+        let parsed2 = ZmbzHeader::read(Cursor::new(&buf))
+            .expect("single non-zero reserved byte should NOT be a hard error");
+        assert_eq!(parsed2.width, 320);
+        assert_eq!(parsed2.height, 200);
+
+        // All-zero reserved bytes produce no warning and parse
+        // cleanly — this is the common case for every conformant
+        // .zmbc file written by a current-version encoder.
+        let buf = make_header_buf(320, 200, PAR_SQUARE, [0u8; 7]);
+        let parsed3 =
+            ZmbzHeader::read(Cursor::new(&buf)).expect("zero reserved bytes should parse cleanly");
+        assert_eq!(parsed3.width, 320);
+        assert_eq!(parsed3.height, 200);
     }
 
     #[test]

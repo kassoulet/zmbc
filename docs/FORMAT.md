@@ -81,11 +81,11 @@ position relative to EOF — no parsing needed to locate it.
 
 A `.zmbc` file is: **`[Header]` → `[Frame Blocks …]` → `[Footer Index]`** (optional).
 
-### Header — 32 bytes, fixed, at file start
+### Header — 40 bytes, fixed, at file start
 
 | Offset | Size | Field | Notes |
 |--------|------|-------|-------|
-| `0x00` | 4 | Magic | ASCII `"ZMBZ"` |
+| `0x00` | 4 | Magic | ASCII `"ZMBC"` |
 | `0x04` | 2 | Version | u16 LE = **1** |
 | `0x06` | 2 | Width | u16 LE (arbitrary low-res targets) |
 | `0x08` | 2 | Height | u16 LE (arbitrary low-res targets) |
@@ -99,11 +99,45 @@ A `.zmbc` file is: **`[Header]` → `[Frame Blocks …]` → `[Footer Index]`** 
 | `0x1A` | 4 | Frame Count | u32 LE; `0` = unknown / still streaming |
 | `0x1E` | 1 | Flags | bit0 = footer index present |
 | `0x1F` | 1 | Audio Bits/Sample | `0` if no audio |
+| `0x20` | 1 | **Display Aspect Ratio** | `0x00` `PAR_SQUARE` (1:1 pixels, default) · `0x01` `PAR_4_3` (non-square pixels — DOS 320×200 / 640×400; see [Display Aspect Ratio (PAR)](#display-aspect-ratio-par) below) |
+| `0x21` | 7 | **Reserved** | MUST be `0x00`; readers ignore (see E6 below) |
+
+Total: `0x28` = 40 bytes. The header grew from 32 → 40 bytes at task T.8 to
+add the `display_aspect_ratio` byte (the original 32-byte header is
+**not** forward-compatible — see E6).
 
 The pixel format and audio parameters are **carried in the stream** — decoders
 never guess `bpp` from a CLI argument or a filename heuristic. The framerate is
 an exact numerator/denominator pair, so NTSC-derived rates (`30000/1001`,
 `24000/1001`) are preserved bit-for-bit rather than quantized to a decimal.
+
+### Display Aspect Ratio (PAR)
+
+The header byte at offset `0x20` is the **Pixel Aspect Ratio (PAR) hint**.
+PAR describes the shape of an individual pixel relative to the displayed
+output; the **Display Aspect Ratio (DAR)** is then derived as
+`DAR = (width × PAR) / height` — equivalently `DAR = SAR × PAR` where
+`SAR = width / height` is the storage aspect ratio. With `PAR_4_3`, the
+PAR value applied is `5/6` (width:height = 5:6, i.e. the pixel is
+6:5 = 1.2× taller than wide).
+
+| Value | Constant | Meaning |
+|-------|----------|---------|
+| `0x00` | `PAR_SQUARE` | Square 1:1 pixels. **Default** when the field is absent. |
+| `0x01` | `PAR_4_3`   | Non-square pixels — each pixel is **taller than wide** (height:width = 6:5 = 1.2:1, equivalently width:height = 5:6 ≈ 0.833:1). The captured framebuffer is squashed vertically to 4/3 of native aspect and the player stretches it back. The classic DOS 320×200 / 640×400 case: stored 320×200 is **displayed** as 320×240 = 4:3, so `DAR = 4:3`. |
+
+A writer sets `PAR_4_3` whenever the source has non-square pixels and the
+intended display is 4:3. The encoder auto-detects this for common DOS
+resolutions (320×200, 640×400 — see task T.7 in [`TASKS.md`](../TASKS.md));
+all other resolutions default to `PAR_SQUARE`. The field exists so the
+**player doesn't have to guess** from `width/height` alone — a 320×240
+framebuffer is genuinely 4:3 (square pixels) and would be displayed
+incorrectly if the player assumed "320 → 4:3". A reader that ignores
+`display_aspect_ratio` reverts to the legacy "320/640 → 4:3 else square"
+heuristic and may display the wrong aspect ratio for non-DOS captures.
+
+The 7 reserved bytes at `0x21..0x28` are reserved for future header
+extensions. See E6 below for the writer/reader contract on those bytes.
 
 ### GOP Block Layout — exactly one `GOPBlock` per GOP
 
@@ -713,3 +747,33 @@ frame count is at or near `u32::MAX`, use the streaming sentinel `0`
 instead of overflowing — the parser's non-zero branch makes no attempt
 to recover from a near-max declared count, while the `0` branch
 degrades gracefully regardless of file size.
+
+**E6 — Header grew from 32 → 40 bytes at T.8 to add the `display_aspect_ratio`
+byte.** The pre-T.8 header was 32 bytes; the current (post-T.8) header
+is 40 bytes. The growth is **not forward-compatible**: a pre-T.8 reader
+that strictly expects a 32-byte header will reject a post-T.8 file
+(`zmbv-core/src/header.rs::ZmbzHeader::read` reads exactly
+`HEADER_SIZE = 40` bytes and returns `UnexpectedEof` on a 32-byte
+header). Likewise, a post-T.8 reader will reject a 32-byte header
+written by a pre-T.8 tool. **Writers** MUST emit the 40-byte header
+verbatim: 1 PAR byte (one of `PAR_SQUARE = 0x00`, `PAR_4_3 = 0x01`)
+followed by exactly 7 zero bytes of reserved space. **Readers** MUST
+ignore the 7 reserved bytes (currently `0` on every conformant file);
+if any reserved byte is non-zero, the file is either corrupted or
+encoded by a future format version — readers SHOULD treat the file as
+malformed-but-loadable (proceed with the documented 33 known bytes and
+log a warning) rather than hard-rejecting. The reserved range is
+**not** a forward-compatibility shim for new feature flags (those go
+in `Header.Flags` at offset `0x1E`); it is structural padding that
+lets the header round to a power-of-2-friendly size without committing
+to a particular feature layout. **Current implementation gap:** no
+reader currently emits the "non-zero reserved byte" warning — readers
+silently ignore the reserved range per the documented contract;
+tightening the warning is a follow-up hardening task. The
+`display_aspect_ratio` byte itself is hard-validated at write time
+(`ZmbzHeader::write` calls `writer.write_u8(self.display_aspect_ratio)`
+unconditionally), but no value range is enforced on the wire — any
+`u8` is accepted. Tools that produce non-conformant values
+(e.g. `0xFF`) will be persisted; readers will fall back to
+`PAR_SQUARE` semantics and silently ignore the bad value. Hardening
+this to a closed enum (`{0x00, 0x01}`) is also a follow-up task.

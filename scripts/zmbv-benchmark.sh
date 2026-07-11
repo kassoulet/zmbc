@@ -14,6 +14,11 @@
 # For each input, the script creates:
 #   <stem>_m0.zmbc   — ZMBC Mode 0 (zlib)
 #   <stem>_m1.zmbc   — ZMBC Mode 1 (zstd)
+#   <stem>_m0.html   — per-pack HTML report for m0 (zmbc-encoder --report)
+#   <stem>_m1.html   — per-pack HTML report for m1 (zmbc-encoder --report)
+# The per-pack reports use the same sibling-of-.zmbc layout as
+# scripts/zmbc-encode.sh, and accept the same --no-report / --report-dir
+# overrides for batch control.
 #
 # For AVI sources, the script also compares against the corresponding
 # avi-repack/<stem>.mkv (produced by zmbv-repack.sh) if it exists.
@@ -23,12 +28,23 @@
 #   preserved after the script exits so each run is fully inspectable.
 #
 # Options:
-#   --output DIR    Directory for ZMBC files + report.md
-#                   (default: $project_root/benchmark-output/<timestamp>)
-#   --report FILE   Write the report to FILE
-#                   (default: $OUTPUT_DIR/benchmark-report.md)
-#   --skip-m1       Skip Mode 1 (zstd) packing to save time
-#   -h, --help      Show this help
+#   --output DIR        Directory for ZMBC files + benchmark-report.md
+#                       (default: $project_root/benchmark-output/<timestamp>)
+#   --report FILE       Write the benchmark markdown report to FILE
+#                       (default: $OUTPUT_DIR/benchmark-report.md).
+#                       Distinct from --report-dir below: this is the
+#                       per-run benchmark report, not the per-pack
+#                       encoder HTML report.
+#   --report-dir DIR    Override the location of the per-pack encoder
+#                       HTML reports. Default: sibling-of-.zmbc
+#                       (e.g. <stem>_m0.html next to <stem>_m0.zmbc).
+#                       With --report-dir, all per-pack reports go
+#                       into DIR/<stem>_m{N}.html instead.
+#   --no-report         Skip the per-pack encoder HTML report for
+#                       every input (the benchmark markdown report
+#                       is still written).
+#   --skip-m1           Skip Mode 1 (zstd) packing to save time
+#   -h, --help          Show this help
 #
 # Requirements:
 #   - cargo (Rust toolchain) with zmbc-encoder built (release preferred)
@@ -44,6 +60,8 @@ project_root=$(cd "$script_dir/.." && pwd)
 TIMESTAMP="$(date '+%Y%m%d-%H%M%S')-$$"
 OUTPUT_DIR="$project_root/benchmark-output/$TIMESTAMP"
 SKIP_M1=false
+GENERATE_REPORT=1       # default ON; --no-report sets this to 0
+REPORT_DIR=""           # empty = sibling-of-.zmbc (default); set = custom dir
 
 # ── Help text ─────────────────────────────────────────────────────────────
 show_help() {
@@ -60,12 +78,20 @@ Without positional arguments, processes all available fixtures:
   - avi-raw/*.avi                             (original DOSBox captures)
 
 Options:
-  --output DIR    Output directory for ZMBC files (default:
-                  $project_root/benchmark-output/<timestamp>)
-  --report FILE   Write report to FILE (default:
-                  $OUTPUT_DIR/benchmark-report.md)
-  --skip-m1       Skip Mode 1 (zstd) packing to save time
-  -h, --help      Show this help
+  --output DIR        Output directory for ZMBC files (default:
+                      $project_root/benchmark-output/<timestamp>)
+  --report FILE       Write the benchmark markdown report to FILE
+                      (default: $OUTPUT_DIR/benchmark-report.md).
+                      Distinct from --report-dir below.
+  --report-dir DIR    Override the location of the per-pack encoder
+                      HTML reports (default: sibling-of-.zmbc).
+                      E.g. `--report-dir $OUTPUT_DIR/reports/` collects
+                      all <stem>_m{N}.html in one folder.
+  --no-report         Skip the per-pack encoder HTML report for
+                      every input. Benchmark markdown report still
+                      written.
+  --skip-m1           Skip Mode 1 (zstd) packing to save time
+  -h, --help          Show this help
 EOF
 }
 
@@ -75,6 +101,8 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --output) OUTPUT_DIR="$2"; shift 2 ;;
         --report) REPORT_FILE="$2"; shift 2 ;;
+        --report-dir) REPORT_DIR="$2"; shift 2 ;;
+        --no-report) GENERATE_REPORT=0; shift ;;
         --skip-m1) SKIP_M1=true; shift ;;
         -h|--help) show_help; exit 0 ;;
         --) shift; break ;;
@@ -141,6 +169,11 @@ if [[ ${#INPUTS[@]} -eq 0 ]]; then
 fi
 
 mkdir -p "$OUTPUT_DIR"
+# Only create the custom report dir when the user asked for it
+# (--report-dir); the default sibling layout needs no extra dir.
+if [[ -n "$REPORT_DIR" ]]; then
+    mkdir -p "$REPORT_DIR"
+fi
 
 # ── Temporary file for report lines ───────────────────────────────────────
 REPORT_TMP="$OUTPUT_DIR/.report-rows.tmp"
@@ -233,9 +266,26 @@ frame_count() {
 pack_one() {
     local input=$1 output=$2 mode=$3 label=$4
     echo "  → pack $label ..." >&2
+    # Derive the per-pack encoder HTML report path:
+    #   default:       foo_m0.zmbc → ./foo_m0.html          (sibling of the .zmbc)
+    #   --report-dir:  foo_m0.zmbc → $REPORT_DIR/foo_m0.html (collected in one dir)
+    # Mirrors scripts/zmbc-encode.sh so the report feature is uniformly
+    # available across the project's batch tooling.
+    local report_path
+    local report_arg=()
+    if (( GENERATE_REPORT )); then
+        local report_filename
+        report_filename=$(basename "$output" .zmbc).html
+        if [[ -n "$REPORT_DIR" ]]; then
+            report_path="$REPORT_DIR/$report_filename"
+        else
+            report_path="${output%.zmbc}.html"
+        fi
+        report_arg=(--report "$report_path")
+    fi
     local start elapsed
     start=$(date +%s%N)
-    if "$ZMBV_PACK" pack --from-video "$input" -o "$output" -m "$mode"; then
+    if "$ZMBV_PACK" pack --from-video "$input" -o "$output" -m "$mode" "${report_arg[@]}"; then
         elapsed=$(($(date +%s%N) - start))
         local bytes
         bytes=$(wc -c < "$output")

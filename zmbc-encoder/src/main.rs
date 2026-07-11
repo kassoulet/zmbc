@@ -21,6 +21,15 @@ use zmbv_core::{
     FOOTER_MAGIC_ZSTD, HEADER_SIZE, PAR_4_3, PAR_SQUARE, TRAILER_SIZE,
 };
 
+// ── HTML report module ──────────────────────────────────────────────────
+//
+// `pack --report <path>` writes a self-contained HTML report with
+// input-probe stats, output-stats (read back from the just-written
+// `.zmbc` via `SeekableZmbcReader`), conversion measurements, and
+// embedded PNG captures. See `report.rs` for the HTML template + the
+// `encode_png_base64` helper.
+mod report;
+
 // ── Shared `line!` macro ──────────────────────────────────────────────────
 //
 // Shorthand for `writeln!(w, ...)` with a `String` error mapping.
@@ -143,6 +152,16 @@ enum Commands {
         /// than libzstd's default (level 3). Only used with --mode 1.
         #[arg(long, default_value = "19")]
         zstd_level: i32,
+
+        /// Generate a self-contained HTML report (input probe, output stats,
+        /// conversion stats, embedded PNG captures) to `<path>` after packing.
+        /// The flag is currently honoured only with `--from-video`; the
+        /// legacy `--input` flat-binary path is reported as not-supported in
+        /// stderr and emits no file. Captures are the first, middle, and last
+        /// frame decoded from the just-written `.zmbc` — the same PNG
+        /// encoder used by `zmbc-inspect`'s HTML reports.
+        #[arg(long, value_name = "PATH")]
+        report: Option<String>,
     },
 
     /// Display header info for a .zmbc file.
@@ -189,6 +208,7 @@ fn main() {
             pixel_format,
             force_pal8,
             zstd_level,
+            report,
         } => match run_encode_dispatch(
             from_video.as_deref(),
             input.as_deref(),
@@ -204,6 +224,7 @@ fn main() {
             keyframe_interval,
             force_pal8,
             zstd_level,
+            report.as_deref(),
         ) {
             Ok(()) => {
                 // run_encode_dispatch returns a friendly post-write summary via
@@ -610,6 +631,7 @@ fn run_encode_dispatch(
     keyframe_interval: usize,
     force_pal8: bool,
     zstd_level: i32,
+    report_path: Option<&str>,
 ) -> Result<(), String> {
     if mode > 1 {
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
@@ -627,8 +649,15 @@ fn run_encode_dispatch(
             keyframe_interval,
             force_pal8,
             zstd_level,
+            report_path,
         )
     } else if let Some(input_path) = input {
+        if let Some(rp) = report_path {
+            eprintln!(
+                "[zmbc-encoder] note: --report currently only supports --from-video; \
+                 ignoring --report {rp}"
+            );
+        }
         let width = width
             .ok_or("--width is required when --input is used (auto-detected with --from-video)")?;
         let height = height
@@ -706,7 +735,7 @@ fn parse_framerate_arg(s: &str) -> Result<Framerate, String> {
 
 // ── Path A: ffmpeg-based ingest ────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct VideoProbe {
     width: u16,
     height: u16,
@@ -717,6 +746,21 @@ struct VideoProbe {
     audio_sample_rate: u32,
     /// Probed audio channel count (0 if no audio).
     audio_channels: u8,
+    /// Format/container name from ffprobe's `format=format_name`
+    /// (e.g. "matroska,webm", "avi"). `None` for raw streams.
+    container: Option<String>,
+    /// Raw ffprobe `pix_fmt` string preserved for the HTML report
+    /// ("rgba", "bgr24", …) alongside the internal `PixelFormat`.
+    pixel_format_str: Option<String>,
+    /// Duration in seconds from ffprobe's `format=duration`. May
+    /// be `0.0` for live / VFR sources without a stream-level tag.
+    duration_secs: f64,
+    /// Total bitrate in bps from ffprobe's `format=bit_rate`. `None`
+    /// for sources that don't report one.
+    total_bitrate: Option<u64>,
+    /// Audio codec name from `stream=codec_name` (`"aac"`, `"mp3"`,
+    /// `"flac"`, …). `None` when there is no audio track.
+    audio_codec: Option<String>,
 }
 
 /// Keyframe interval in frames for the re-encode path. `explicit == 0`
@@ -762,6 +806,26 @@ fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
     None
 }
 
+/// Auto-detect the [`ZmbcHeader::display_aspect_ratio`] byte from the
+/// source dimensions. Returns [`PAR_4_3`] for the two classic DOS
+/// resolutions whose native 1:1 pixel storage is non-square and
+/// stretches to 4:3 on display (`320×200` and `640×400`); returns
+/// [`PAR_SQUARE`] for everything else.
+///
+/// This is the **single source of truth** for the auto-detect rule
+/// (task T.7 follow-up). Both the `--from-video` path
+/// ([`write_zmbc_reencode`]) and the legacy `--input` path
+/// ([`run_encode_from_flat`]) call it, so a future bug in the rule
+/// surfaces in both paths uniformly and the round-trip regression
+/// test (`reencode_auto_detects_par_4_3_for_320x200`) catches it.
+fn auto_detect_par(width: u16, height: u16) -> u8 {
+    if (width == 320 && height == 200) || (width == 640 && height == 400) {
+        PAR_4_3
+    } else {
+        PAR_SQUARE
+    }
+}
+
 /// Reject dimensions the re-encode path cannot yet handle. pal8 is now
 /// supported end-to-end (palettegen + paletteuse + luma sort + remap), so
 /// only the block-alignment check remains. Returning an error here avoids
@@ -796,6 +860,7 @@ fn run_encode_from_video(
     keyframe_interval: usize,
     force_pal8: bool,
     zstd_level: i32,
+    report_path: Option<&str>,
 ) -> Result<(), String> {
     eprintln!("[zmbc-encoder] probing video: {video_path}");
     let probe = ffprobe_video(video_path)?;
@@ -951,6 +1016,7 @@ fn run_encode_from_video(
         "[zmbc-encoder] writing zmbc: {} (mode {}, keyframe interval {} frames)",
         output_path, mode, interval_frames
     );
+    let encode_start = Instant::now();
     let frames = write_zmbc_reencode(
         output_path,
         &raw_frames,
@@ -978,6 +1044,35 @@ fn run_encode_from_video(
         probe.framerate.hz(),
         frames
     );
+
+    // ── HTML report (optional, --from-video only) ─────────────────────
+    if let Some(rp) = report_path {
+        let input = report::InputStats {
+            source_path: video_path.to_string(),
+            container: probe.container.clone(),
+            width: probe.width,
+            height: probe.height,
+            pixel_format_str: probe.pixel_format_str.clone(),
+            pixel_format_zmbc: Some(probe.pixel_format),
+            framerate_num: probe.framerate.num,
+            framerate_den: probe.framerate.den,
+            has_audio: probe.has_audio,
+            audio_codec: probe.audio_codec.clone(),
+            audio_sample_rate: probe.audio_sample_rate,
+            audio_channels: probe.audio_channels,
+            duration_secs: probe.duration_secs,
+            total_bitrate: probe.total_bitrate,
+        };
+        let ctx = report::build_context(input, Path::new(output_path), encode_start.elapsed())?;
+        let html = report::render_report_html(&ctx);
+        std::fs::write(rp, html).map_err(|e| format!("write report {rp}: {e}"))?;
+        let bytes = std::fs::metadata(rp).map(|m| m.len()).unwrap_or(0);
+        eprintln!(
+            "Wrote {rp} (HTML report: {} capture(s), {:.1} KiB)",
+            ctx.snapshots.len(),
+            bytes as f64 / 1024.0
+        );
+    }
 
     Ok(())
 }
@@ -1034,6 +1129,14 @@ fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
         .next()
         .ok_or_else(|| format!("ffprobe: missing avg_frame_rate in {text:?}"))?
         .trim();
+    // Format-CSV columns 5/6/7: duration / bit_rate / format_name.
+    // Populated by the second `-show_entries format=...` clause in the
+    // ffprobe invocation above. The originals (and pre-O.9b versions)
+    // only parsed stream= and discarded the format= fields; the HTML
+    // report's `InputStats` needs all three to fill the input section.
+    let duration_str = parts.next().unwrap_or("").trim();
+    let bitrate_str = parts.next().unwrap_or("").trim();
+    let container_str = parts.next().unwrap_or("").trim();
     let (num, den) = parse_frame_rate_str(rate)?;
     let width_u16 =
         u16::try_from(width).map_err(|_| format!("video width {width} exceeds u16 max"))?;
@@ -1045,6 +1148,23 @@ fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
     }
 
     let (has_audio, audio_sample_rate, audio_channels) = ffprobe_audio_params(video_path)?;
+    let audio_codec = if has_audio {
+        ffprobe_audio_codec(video_path)
+    } else {
+        None
+    };
+
+    // Parse the format-CSV columns captured by the 3 `let ..._str` lines
+    // above. All three are defensive: ffprobe's `-show_entries format=...`
+    // returns blank for sources that don't report a value, so we fall
+    // back to `None` / `0.0` rather than erroring the whole probe.
+    let duration_secs: f64 = duration_str.parse().unwrap_or(0.0);
+    let total_bitrate: Option<u64> = bitrate_str.parse().ok();
+    let container: Option<String> = if container_str.is_empty() {
+        None
+    } else {
+        Some(container_str.to_string())
+    };
 
     Ok(VideoProbe {
         width: width_u16,
@@ -1054,6 +1174,11 @@ fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
         has_audio,
         audio_sample_rate,
         audio_channels,
+        container,
+        pixel_format_str: Some(pix_fmt_str.to_string()),
+        duration_secs,
+        total_bitrate,
+        audio_codec,
     })
 }
 
@@ -1091,6 +1216,37 @@ fn parse_frame_rate_str(s: &str) -> Result<(u32, u32), String> {
             ));
         }
         Ok((truncated, 1))
+    }
+}
+
+/// Probe the audio stream's codec name (`aac`, `opus`, `flac`, …) via a
+/// single-stream `-show_entries stream=codec_name` query. `None` when
+/// the stream is not present (no audio track) or ffprobe fails to
+/// report a codec name (rare; defensive `Option`).
+fn ffprobe_audio_codec(video_path: &str) -> Option<String> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(video_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let codec = text.trim();
+    if codec.is_empty() {
+        None
+    } else {
+        Some(codec.to_string())
     }
 }
 
@@ -1971,12 +2127,7 @@ fn run_encode_from_flat(
         } else {
             0
         },
-        display_aspect_ratio: if (width == 320 && height == 200) || (width == 640 && height == 400)
-        {
-            PAR_4_3
-        } else {
-            PAR_SQUARE
-        },
+        display_aspect_ratio: auto_detect_par(width, height),
     };
     header
         .write(&mut writer)
@@ -2133,12 +2284,7 @@ fn write_zmbc_reencode(
         } else {
             0
         },
-        display_aspect_ratio: if (width == 320 && height == 200) || (width == 640 && height == 400)
-        {
-            PAR_4_3
-        } else {
-            PAR_SQUARE
-        },
+        display_aspect_ratio: auto_detect_par(width, height),
     };
     header
         .write(&mut writer)
@@ -3061,6 +3207,7 @@ mod tests {
             /* kf int */ 0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("must supply"));
@@ -3083,6 +3230,7 @@ mod tests {
             /* kf int */ 0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         );
         assert!(r.is_err());
     }
@@ -3141,6 +3289,7 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .unwrap();
 
@@ -3198,6 +3347,7 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .unwrap();
         let file = File::open(&output_path).unwrap();
@@ -3244,6 +3394,7 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("frame count mismatch"));
@@ -3555,6 +3706,7 @@ mod tests {
             /* kf int 2 */ 2,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .expect("ingest should succeed");
         let dist = read_frame_flags_distribution(&PathBuf::from(&zmbc_out));
@@ -3592,6 +3744,7 @@ mod tests {
             /* kf int */ 2,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -3622,6 +3775,7 @@ mod tests {
             3,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -3656,6 +3810,7 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -3822,6 +3977,7 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .unwrap();
         (video_path_dir, out_path_dir, PathBuf::from(out_path))
@@ -4197,6 +4353,7 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .unwrap();
 
@@ -4540,7 +4697,7 @@ mod tests {
             .into_owned();
         run_encode_from_video(
             avi_path, &zmbc_path, 0, true, false, 0, /* force_pal8 */ false,
-            /* zstd_level */ 19,
+            /* zstd_level */ 19, None,
         )
         .unwrap();
         let f = File::open(&zmbc_path).expect("open .zmbc");
@@ -4727,6 +4884,219 @@ mod tests {
         reencode_round_trip(16, PixelFormat::Rgb565, 320, 200, 2);
     }
 
+    /// Regression guard for the T.7/T.8 auto-detect rule. A 320×200
+    /// (or 640×400) capture is the classic DOS non-square-pixel case
+    /// that MUST round-trip with `display_aspect_ratio == 0x01`
+    /// (`PAR_4_3`). If a future change to [`auto_detect_par`] ever
+    /// drops or flips the condition, this test fails before the
+    /// change ships.
+    #[test]
+    fn reencode_auto_detects_par_4_3_for_320x200() {
+        let width = 320u16;
+        let height = 200u16;
+        let pf = PixelFormat::Rgb565;
+        // Two solid-fill frames. Pixel contents are irrelevant — the
+        // encoder compresses uniform runs efficiently and the test
+        // only cares about the header byte stamped at write time.
+        let frame_bytes = (width as usize) * (height as usize) * pf.bpp_bytes();
+        let raw_frames: Vec<Vec<u8>> = (0..2).map(|_| vec![0xFFu8; frame_bytes]).collect();
+        // Audio is disabled; pass an empty slice — `write_zmbc_reencode`
+        // falls back to per-frame empty audio slices internally.
+        let audio_slices: &[Vec<u8>] = &[];
+
+        let tmp = TempDir::new("test_par_round_trip");
+        let out_path = tmp.path().join("par_4_3_320x200.zmbc");
+
+        write_zmbc_reencode(
+            out_path.to_str().expect("utf-8 output path"),
+            &raw_frames,
+            width,
+            height,
+            Framerate { num: 30, den: 1 },
+            pf,
+            0, // mode = zlib
+            AudioCodec::None,
+            audio_slices,
+            false, // emit_footer (off — keeps the test's file small)
+            1,     // interval_frames
+            0,     // audio_sample_rate
+            0,     // audio_channels
+            None,  // palette
+            0,     // zstd_level (ignored under zlib mode)
+        )
+        .expect("reencode of synthetic 320×200 RGB565 capture should succeed");
+
+        // Re-open the file with the seekable reader, read the header,
+        // and assert the auto-detect rule fired at write time.
+        let file = File::open(&out_path).expect("re-open encoded .zmbc file");
+        let seekable =
+            SeekableZmbcReader::new(file).expect("encoded file should parse as a valid .zmbc");
+        let header = seekable.header();
+        assert_eq!(header.width, 320, "width should round-trip");
+        assert_eq!(header.height, 200, "height should round-trip");
+        assert_eq!(
+            header.display_aspect_ratio, PAR_4_3,
+            "auto-detect must stamp display_aspect_ratio = PAR_4_3 (0x01)              for the 320×200 DOS capture; got 0x{:02X}",
+            header.display_aspect_ratio
+        );
+        assert_eq!(
+            PAR_4_3, 0x01,
+            "PAR_4_3 constant must be the documented wire value 0x01"
+        );
+        assert_eq!(
+            PAR_SQUARE, 0x00,
+            "PAR_SQUARE constant must be the documented wire value 0x00"
+        );
+    }
+
+    /// Parallel regression guard for the 640×400 branch of the
+    /// T.7/T.8 auto-detect rule. The 320×200 case is covered by
+    /// [`reencode_auto_detects_par_4_3_for_320x200`]; this test
+    /// ensures the 640×400 positive case is symmetrically covered
+    /// by the round-trip path (not just by the direct unit test).
+    #[test]
+    fn reencode_auto_detects_par_4_3_for_640x400() {
+        let width = 640u16;
+        let height = 400u16;
+        let pf = PixelFormat::Rgb565;
+        // Two solid-fill frames. Pixel contents are irrelevant — the
+        // encoder compresses uniform runs efficiently and the test
+        // only cares about the header byte stamped at write time.
+        // 640×400 = 4× the pixel area of 320×200, but the test
+        // still runs in well under a second on a warm cache.
+        let frame_bytes = (width as usize) * (height as usize) * pf.bpp_bytes();
+        let raw_frames: Vec<Vec<u8>> = (0..2).map(|_| vec![0xFFu8; frame_bytes]).collect();
+        // Audio is disabled; pass an empty slice — `write_zmbc_reencode`
+        // falls back to per-frame empty audio slices internally.
+        let audio_slices: &[Vec<u8>] = &[];
+
+        let tmp = TempDir::new("test_par_round_trip_640x400");
+        let out_path = tmp.path().join("par_4_3_640x400.zmbc");
+
+        write_zmbc_reencode(
+            out_path.to_str().expect("utf-8 output path"),
+            &raw_frames,
+            width,
+            height,
+            Framerate { num: 30, den: 1 },
+            pf,
+            0, // mode = zlib
+            AudioCodec::None,
+            audio_slices,
+            false, // emit_footer (off — keeps the test's file small)
+            1,     // interval_frames
+            0,     // audio_sample_rate
+            0,     // audio_channels
+            None,  // palette
+            0,     // zstd_level (ignored under zlib mode)
+        )
+        .expect("reencode of synthetic 640×400 RGB565 capture should succeed");
+
+        // Re-open the file with the seekable reader, read the header,
+        // and assert the auto-detect rule fired at write time.
+        let file = File::open(&out_path).expect("re-open encoded .zmbc file");
+        let seekable =
+            SeekableZmbcReader::new(file).expect("encoded file should parse as a valid .zmbc");
+        let header = seekable.header();
+        assert_eq!(header.width, 640, "width should round-trip");
+        assert_eq!(header.height, 400, "height should round-trip");
+        assert_eq!(
+            header.display_aspect_ratio, PAR_4_3,
+            "auto-detect must stamp display_aspect_ratio = PAR_4_3 (0x01)              for the 640×400 DOS capture; got 0x{:02X}",
+            header.display_aspect_ratio
+        );
+    }
+
+    /// Negative-case regression guard for the PAR auto-detect rule.
+    /// 320×240 is genuinely 4:3 with **square** pixels — it must NOT be
+    /// mis-flagged as `PAR_4_3`. The positive 320×200 and 640×400 cases
+    /// are covered by [`reencode_auto_detects_par_4_3_for_320x200`] and
+    /// [`reencode_auto_detects_par_4_3_for_640x400`]; the helper unit
+    /// test [`auto_detect_par_matches_dos_resolutions`] also covers
+    /// this branch, but a future bug that flips the auto-detect to
+    /// flag any 320-wide capture as `PAR_4_3` would be caught here
+    /// (the helper unit test would catch it too, but this gives
+    /// symmetric round-trip coverage of the negative branch).
+    #[test]
+    fn reencode_auto_detects_par_square_for_320x240() {
+        let width = 320u16;
+        let height = 240u16;
+        let pf = PixelFormat::Rgb565;
+        // Two solid-fill frames. Pixel contents are irrelevant — the
+        // encoder compresses uniform runs efficiently and the test
+        // only cares about the header byte stamped at write time.
+        let frame_bytes = (width as usize) * (height as usize) * pf.bpp_bytes();
+        let raw_frames: Vec<Vec<u8>> = (0..2).map(|_| vec![0xFFu8; frame_bytes]).collect();
+        // Audio is disabled; pass an empty slice — `write_zmbc_reencode`
+        // falls back to per-frame empty audio slices internally.
+        let audio_slices: &[Vec<u8>] = &[];
+
+        let tmp = TempDir::new("test_par_round_trip_320x240");
+        let out_path = tmp.path().join("par_square_320x240.zmbc");
+
+        write_zmbc_reencode(
+            out_path.to_str().expect("utf-8 output path"),
+            &raw_frames,
+            width,
+            height,
+            Framerate { num: 30, den: 1 },
+            pf,
+            0, // mode = zlib
+            AudioCodec::None,
+            audio_slices,
+            false, // emit_footer (off — keeps the test's file small)
+            1,     // interval_frames
+            0,     // audio_sample_rate
+            0,     // audio_channels
+            None,  // palette
+            0,     // zstd_level (ignored under zlib mode)
+        )
+        .expect("reencode of synthetic 320×240 RGB565 capture should succeed");
+
+        // Re-open the file with the seekable reader, read the header,
+        // and assert the auto-detect rule did NOT mis-flag this as
+        // PAR_4_3. 320×240 is genuinely 4:3 with square pixels.
+        let file = File::open(&out_path).expect("re-open encoded .zmbc file");
+        let seekable =
+            SeekableZmbcReader::new(file).expect("encoded file should parse as a valid .zmbc");
+        let header = seekable.header();
+        assert_eq!(header.width, 320, "width should round-trip");
+        assert_eq!(header.height, 240, "height should round-trip");
+        assert_eq!(
+            header.display_aspect_ratio, PAR_SQUARE,
+            "auto-detect must stamp display_aspect_ratio = PAR_SQUARE (0x00)              for the 320×240 capture (genuinely 4:3 with square pixels);              got 0x{:02X} — this is the legacy heuristic bug we are guarding against",
+            header.display_aspect_ratio
+        );
+        // Belt-and-suspenders: explicitly assert it is NOT the wrong
+        // value, so a future change that flips the condition to "any
+        // 320-wide capture" produces a maximally loud failure.
+        assert_ne!(
+            header.display_aspect_ratio, PAR_4_3,
+            "320×240 must NOT be flagged as PAR_4_3 — it is genuinely 4:3 with square pixels"
+        );
+    }
+
+    /// Companion unit test for the auto-detect helper itself —
+    /// covers the positive (320×200, 640×400) and negative
+    /// (320×240, 640×480, 1920×1080) branches so a one-line bug
+    /// in the helper is caught even if no one runs the heavier
+    /// round-trip test.
+    #[test]
+    fn auto_detect_par_matches_dos_resolutions() {
+        // Positive: the two classic DOS resolutions whose native
+        // 1:1 pixel storage is non-square and stretches to 4:3.
+        assert_eq!(auto_detect_par(320, 200), PAR_4_3);
+        assert_eq!(auto_detect_par(640, 400), PAR_4_3);
+        // Negative: anything else defaults to square pixels.
+        // 320×240 is genuinely 4:3 with square pixels — must NOT
+        // be mis-flagged as 320×200. The explicit (w, h) check
+        // (rather than "starts with 320") avoids the legacy
+        // heuristic that gets this wrong.
+        assert_eq!(auto_detect_par(320, 240), PAR_SQUARE);
+        assert_eq!(auto_detect_par(640, 480), PAR_SQUARE);
+        assert_eq!(auto_detect_par(1920, 1080), PAR_SQUARE);
+    }
+
     // ── R.2: End-to-end lavfi → pack → SeekableZmbcReader ──────────
     //
     // This is the test that would have caught R.1: create a small
@@ -4792,6 +5162,7 @@ mod tests {
             0,    // keyframe_interval (auto ~10s → all 3 frames keyframes)
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .expect("ingest should succeed");
 
@@ -4943,6 +5314,7 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .expect("ingest of synth AVI failed");
         let f = File::open(&zmbc_out).expect("open .zmbc");
@@ -5060,6 +5432,7 @@ mod tests {
             /* kf int */ 0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .expect("pack dope Mode 0");
 
@@ -5124,6 +5497,7 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .expect("pack dope Mode 1");
 
@@ -5179,6 +5553,7 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .expect("pack squeezed");
 
@@ -5231,6 +5606,7 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            None,
         )
         .expect("pack xtal for seek");
 
@@ -5330,6 +5706,7 @@ mod tests {
             0,
             /* force_pal8 */ true,
             /* zstd_level */ 19,
+            None,
         )
         .expect("pal8 pack should succeed");
 

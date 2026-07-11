@@ -1,49 +1,58 @@
-# Pixel Perfect Player for zmbv.tv
+# ZMBC - Pixel Perfect Video Encoder / Player
 
 **A 1:1-pixel playback engine for retro-gaming and demoscene captures.**
 
-[Full spec `SPEC.md`](./SPEC.md) &nbsp;·&nbsp;
-[Format reference `docs/FORMAT.md`](./docs/FORMAT.md) &nbsp;·&nbsp;
-[Roadmap `TASKS.md`](./TASKS.md)
-
 ---
 
-## What this is, and why
+## ZMBC Engine
 
-Demoscene productions from the MS-DOS / Amiga / arcade era were captured at
-non-standard resolutions (`320×200`, `384×272`, copper-driven custom layouts)
-and non-standard pixel formats (`pal8`, `RGB555`, `RGB565`, `RGB888`,
-`XRGB8888`) at any custom cadence (`5012/100` Hz = 50.12 fps from a
-PAL-plus source, `30000/1001` Hz = 29.97 fps from NTSC drop-frame, or
-anything the intro author coded). Modern containers
-— Matroska, MP4, AVI — assume "normal" pixel layouts, lossy chroma
-subsampling, or quantized framerate metadata, and they fail to preserve
-captures losslessly:
+The legacy `ZMBV` codec, natively used by DOSBox, is a brilliant mathematical 
+approach to lossless retro-gaming capture, but its default output is far from
+optimal for modern archiving or web streaming. 
 
-- **Drift.** They quantize `5012/100` to `50` (or `5012.0000` in `EBML`s
-  floating-point framerate field), then re-decode at their own wall-clock
-  cadence. A 30-minute capture finishes at the wrong frame.
-- **Pixel-format lossage.** They bury the pixel format in codec-private
-  data, then ask the consumer to guess via a `bpp` argument or a filename
-  suffix heuristic.
-- **A/V desync.** They store audio and video in independent tracks with
-  presentation timestamps and rely on the player to interpolate between
-  them. Audio drifts against video over time.
+Raw DOSBox captures are wrapped in an aging `.avi` container, pair massive 
+uncompressed `PCM` audio with sub-optimal zlib-3 video compression, 
+and frequently suffer from baked-in resolution doubling 
+(wasting enormous amounts of data on unnecessarily duplicated pixels).
 
-`zmbv.tv` rejects those compromises. `.zmbc` files are self-describing
-(pixel format + dimensions + audio parameters live in a 32-byte header), the
-framerate is stored as an **exact rational** (`num/den`), every GOP block
-carries an **inline continuous FLAC audio stream** that matches its exact
-time window, with per-frame PCM boundaries derived mathematically from
-the header's exact rational framerate, and
+To solve this, we engineered the `ZMBC` (Zip Motion Block Container) and the
+modernized `ZMBZ` codec. `ZMBC` completely discards the bloated `.avi` wrapper in 
+favor of a flat-binary, WebAssembly-optimized format that multiplexes 
+frame-locked `FLAC` audio and video at the GOP (Group of Pictures) level for 
+zero-drift synchronization. Inside, the new `ZMBZ` codec upgrades the video 
+payload by replacing `zlib` with continuous `zstd` compression (maintaining 
+history across monolithic 500-frame blocks), introducing planar pixel 
+separation to isolate spatial noise, and applying adaptive `SUB` pre-filtering
+to keyframes—resulting in a smaller, streamable, and 
+100% pixel-perfect format.
+
+<!--
+The build is small, the browser build is **zero-dependency** (Rust → wasm32
+with no Matroska / EBML parser shipped), and a single `ffmpeg` call is the
+only external runtime dependency, only for the encoder.
+-->
+
+`.zmbc` files are self-describing (pixel format + dimensions + audio 
+parameters live the header), the framerate is stored as an **exact rational**
+(`num/den`), every GOP block carries an **inline continuous FLAC audio stream**
+that matches its exact time window, with per-frame PCM boundaries derived
+mathematically from the header's exact rational framerate, and
 every frame is verified by a **CRC-32C**. Playback is bit-identical to the
 source every time. The web player streams individual GOP blocks over
 `Content-Range` (using the footer seek index), so the full file is
 never downloaded.
 
-The build is small, the browser build is **zero-dependency** (Rust → wasm32
-with no Matroska / EBML parser shipped), and a single `ffmpeg` call is the
-only external runtime dependency.
+[Format reference `docs/FORMAT.md`](./docs/FORMAT.md) &nbsp;·&nbsp;
+[Roadmap `TASKS.md`](./TASKS.md)
+
+## ZMBV Optimization
+
+`ZMBC` + `ZMBZ` is simplier and smaller, but we also provide a `zmbv-repack.sh` script
+to convert existing `ZMBV` files to an optimized format.
+`ZMBV` pixel data is recompressed using a brute-force motion-estimation,
+zlib at maximum level, and audio converted to `FLAC`. Files are converted 
+to `Mastroska` container, AVI is not compatible with `FLAC`.
+
 
 ### What this project is **not** (limitations / non-goals)
 

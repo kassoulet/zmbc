@@ -7,9 +7,13 @@
 #
 # Without positional arguments, processes every .mkv in avi-repack/.
 # Each input file is encoded twice:
-#   avi-zmbc/<stem>-m0.zmbc   (zlib baseline)
-#   avi-zmbc/<stem>-m1.zmbc   (zstd deep-pack)
-# Use --output-dir to change the destination.
+#   avi-zmbc/<stem>-m0.zmbc (zlib baseline) + avi-zmbc/<stem>-m0.html (HTML report)
+#   avi-zmbc/<stem>-m1.zmbc (zstd deep-pack) + avi-zmbc/<stem>-m1.html (HTML report)
+# The report path is derived from the .zmbc output path by replacing the
+# `.zmbc` extension with `.html`. Use --no-report to skip them, or
+# --report-dir DIR to write all reports into a single folder instead of
+# next to each .zmbc (e.g. `--report-dir avi-zmbc/reports/`).
+# Use --output-dir to change the destination of the .zmbc files.
 #
 # Requirements:
 #   - zmbc-encoder built (cargo build --workspace)
@@ -17,10 +21,15 @@
 #
 # Options:
 #   --output-dir DIR   Output directory for .zmbc files (default: avi-zmbc)
+#   --report-dir DIR   Override report location: write all .html reports
+#                      into DIR/<stem>-m{N}.html instead of next to each
+#                      .zmbc. Mutually compatible with the default report
+#                      ON; combine with --no-report to skip reports entirely.
 #   --force-pal8       Quantize to 256 colours (LOSSY for high-colour sources)
 #   --keyframe-interval N  Every Nth frame is a keyframe (0=auto, default: 0)
 #   --no-audio         Strip audio track
 #   --no-footer        Omit footer seek index (disables random-access)
+#   --no-report        Skip the per-output HTML report (default: report is ON)
 #   -h, --help         Show this help
 
 set -euo pipefail
@@ -63,20 +72,24 @@ fi
 
 # ── Defaults ────────────────────────────────────────────────────────────────
 OUTPUT_DIR="avi-zmbc"
+REPORT_DIR=""           # empty = sibling-of-.zmbc (default); set = custom dir
 FORCE_PAL8=""
 KEYFRAME_INTERVAL=""
 NO_AUDIO=""
 NO_FOOTER=""
+GENERATE_REPORT=1   # default ON; --no-report sets this to 0
 USER_INPUTS=()
 
 # ── Argument parsing ────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
     case $1 in
         --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        --report-dir) REPORT_DIR="$2"; shift 2 ;;
         --force-pal8) FORCE_PAL8="--force-pal8"; shift ;;
         --keyframe-interval) KEYFRAME_INTERVAL="--keyframe-interval $2"; shift 2 ;;
         --no-audio) NO_AUDIO="--no-audio"; shift ;;
         --no-footer) NO_FOOTER="--no-footer"; shift ;;
+        --no-report) GENERATE_REPORT=0; shift ;;
         -h|--help)
             cat >&2 <<'EOF'
 zmbc-encode — batch encode videos to .zmbc (mode 0 + mode 1)
@@ -87,15 +100,20 @@ Positional arguments (optional):
   One or more video files to encode.  Default: avi-repack/*.mkv.
 
 Each input is encoded twice:
-  avi-zmbc/<stem>-m0.zmbc   (zlib baseline)
-  avi-zmbc/<stem>-m1.zmbc   (zstd deep-pack)
+  avi-zmbc/<stem>-m0.zmbc (zlib baseline) + avi-zmbc/<stem>-m0.html (HTML report)
+  avi-zmbc/<stem>-m1.zmbc (zstd deep-pack) + avi-zmbc/<stem>-m1.html (HTML report)
 
 Options:
   --output-dir DIR        Output directory  (default: avi-zmbc)
+  --report-dir DIR        Override report location: write all .html reports
+                          into DIR/<stem>-m{N}.html instead of next to each
+                          .zmbc (e.g. `--report-dir avi-zmbc/reports/`).
+                          Combine with --no-report to skip reports entirely.
   --force-pal8            Quantize to 256 colours (LOSSY for high-colour src)
   --keyframe-interval N   Every Nth frame a keyframe (0=auto)
   --no-audio              Strip audio track
   --no-footer             Omit footer seek index
+  --no-report             Skip the per-output HTML report (default: on)
   -h, --help              Show this help
 
 Requirements: zmbc-encoder on PATH or under target/release/ or target/debug/.
@@ -121,23 +139,51 @@ else
 fi
 
 mkdir -p "$OUTPUT_DIR"
+# Only create the custom report dir when the user asked for it
+# (--report-dir); the default sibling layout needs no extra dir.
+if [[ -n "$REPORT_DIR" ]]; then
+    mkdir -p "$REPORT_DIR"
+fi
 
 # ── Encode each input (parallel, scaled to CPU cores) ─────────────────────
 max_jobs=1
 
 encode_job() {
     local input=$1 mode=$2 output=$3
+    # Derive the report path:
+    #   default:       foo.zmbc → ./foo.html              (sibling of the .zmbc)
+    #   --report-dir:  foo.zmbc → $REPORT_DIR/foo.html    (all reports in one folder)
+    # The filename stem is the same in both cases (e.g. `foo-m0.html`),
+    # so a downstream `find . -name '*.html' | sort` returns reports
+    # in deterministic order regardless of which layout was used.
+    local report_path=""
+    local report_arg=()
+    if (( GENERATE_REPORT )); then
+        local report_filename
+        report_filename=$(basename "$output" .zmbc).html
+        if [[ -n "$REPORT_DIR" ]]; then
+            report_path="$REPORT_DIR/$report_filename"
+        else
+            report_path="${output%.zmbc}.html"
+        fi
+        report_arg=(--report "$report_path")
+    fi
     echo "  mode $mode: $input → $output"
     # shellcheck disable=SC2086
     if "$ENCODER" pack \
         --from-video "$input" \
         -o "$output" \
         -m "$mode" \
+        "${report_arg[@]}" \
         $FORCE_PAL8 \
         $KEYFRAME_INTERVAL \
         $NO_AUDIO \
         $NO_FOOTER; then
-        echo "    done: $(wc -c < "$output") bytes"
+        if (( GENERATE_REPORT )); then
+            echo "    done: $(wc -c < "$output") bytes + report $report_path"
+        else
+            echo "    done: $(wc -c < "$output") bytes"
+        fi
     else
         echo "    FAILED: $output" >&2
     fi
