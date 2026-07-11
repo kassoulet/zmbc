@@ -374,18 +374,32 @@ impl ZmbvEncoder {
         //    between adjacent frames' bodies are subsequently walked
         //    by [`crate::ZmbvDecoder::decode_gop_atomic`].
         let mut raw_frames: Vec<Vec<u8>> = Vec::with_capacity(compressed_chunks.len());
-        for chunk in &compressed_chunks {
+        for (i, chunk) in compressed_chunks.iter().enumerate() {
             // §3.2 bomb cap: docs-declared worst-case per inner-ZMBV chunk is
-            // `framebuffer × 4` (a delta with raw-block fallbacks or a pal8 planar
+            // `framebuffer × 4` (a delta with raw-block fallbacks or a planar
             // keyframe body). Anything strictly larger than the cap is rejected
             // as `InvalidData`. The previous cap (`chunk.len() × 64.max(1 MB)`)
             // was the LEGACY per-FrameBlock cap — it rejected valid high-res
             // deltas (e.g. 1920×1080 pal8 → ~8 MB).
-            // FIXME(O.6a): cap undercounts 1-byte flags + 768-byte palette
-            // (pal8 keyframes). Fix: (1+768+w*h*bppb).max(w*h*bppb*4),
-            // gating +768 by the palette-present branch. See docs/TASKS.md O.6a.
-            let max_output =
-                ((self.width as usize) * (self.height as usize) * self.bppb).saturating_mul(4);
+            //
+            // The cap is per-frame: keyframes (i == 0) carry a 1-byte flags
+            // prefix plus, for pal8, a 768-byte palette. We add those to the
+            // framebuffer worst case and take the max with the framebuffer × 4
+            // worst case (which covers raw-block-fallback deltas at any
+            // resolution). The +768 is gated by the palette-present branch
+            // (`i == 0 && pixel_format == Pal8`); for all other frames the cap
+            // reduces to `(1 + framebuffer).max(framebuffer * 4)`, which equals
+            // `framebuffer * 4` for any realistic framebuffer size. This is
+            // O.6a — it unblocks `e2e_lavfi_pal8_pack_decode_round_trip` and
+            // any other small-resolution pal8 keyframe the encoder used to
+            // reject with a false-positive decompression-bomb error.
+            let framebuffer = (self.width as usize) * (self.height as usize) * self.bppb;
+            let palette_overhead = if i == 0 && self.pixel_format == PixelFormat::Pal8 {
+                768
+            } else {
+                0
+            };
+            let max_output = (1 + palette_overhead + framebuffer).max(framebuffer * 4);
             raw_frames.push(decompress_inner_zmbv_chunk(
                 chunk,
                 self.compression,

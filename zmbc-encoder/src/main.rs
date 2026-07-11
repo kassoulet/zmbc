@@ -5689,8 +5689,22 @@ mod tests {
     /// N.22: pal8 end-to-end round-trip. Creates a pal8 lavfi video,
     /// packs with --force-pal8, decodes all frames, and verifies
     /// pixel-exact RGBA output.
+    /// Assert a decoded pal8 frame is entirely red (the lavfi pal8
+    /// test source is a solid-red 16x16). Shared between the
+    /// `ContainerBlock::Gop` and `ContainerBlock::Frame` match arms
+    /// of `e2e_lavfi_pal8_pack_decode_round_trip`.
+    fn assert_red_frame(decoded: &zmbv_core::decode::DecodedFrame, h: &ZmbcHeader) {
+        assert_eq!(decoded.width, h.width);
+        assert_eq!(decoded.height, h.height);
+        // Every pixel should be red (R=255, G=0, B=0).
+        let p = &decoded.pixels;
+        assert!(p.len() >= 4);
+        assert!(p[0] > 200, "R channel should be ~255, got {}", p[0]);
+        assert!(p[1] < 30, "G channel should be ~0, got {}", p[1]);
+        assert!(p[2] < 30, "B channel should be ~0, got {}", p[2]);
+        assert_eq!(p[3], 255, "A channel must be 255");
+    }
     #[test]
-    #[ignore = "PRODUCTION BUG in zmbv-core/src/encode.rs:386: encode_gop_atomic_video uses max_output = width*height*bppb*4 as the decompress cap for inner-ZMBV chunks, but the cap excludes the 1-byte frame-flags prefix + 768-byte palette. For pal8 16x16 (and other small resolutions) the keyframe body is 1 + 768 + 256 = 1025 bytes uncompressed, which exceeds the 1024-byte cap and the encoder fails. Fix: add 1 + 768 + headroom to the cap. Test was written for a synthetic pal8 source; re-enable once the cap formula is fixed. (See docs/TASKS.md O.6a for the tracked follow-up.)"]
     fn e2e_lavfi_pal8_pack_decode_round_trip() {
         if !ffmpeg_probe_available() {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
@@ -5769,19 +5783,45 @@ mod tests {
             zmbv_core::ZmbzDecoder::new_with_pixel_format(h.width, h.height, h.pixel_format);
         let mut frames_decoded: usize = 0;
         while let Some(block) = reader.next_frame().expect("next_frame") {
-            let decoded = decoder
-                .decode(block.video_payload(), h.compression)
-                .expect("decode frame");
-            assert_eq!(decoded.width, h.width);
-            assert_eq!(decoded.height, h.height);
-            // Every pixel should be red (R=255, G=0, B=0).
-            let p = &decoded.pixels;
-            assert!(p.len() >= 4);
-            assert!(p[0] > 200, "R channel should be ~255, got {}", p[0]);
-            assert!(p[1] < 30, "G channel should be ~0, got {}", p[1]);
-            assert!(p[2] < 30, "B channel should be ~0, got {}", p[2]);
-            assert_eq!(p[3], 255, "A channel must be 255");
-            frames_decoded += 1;
+            // O.9b: each `next_frame()` returns a `ContainerBlock` —
+            // a `FrameBlock` (pre-O.9b single-frame) or a `GopBlock`
+            // (O.9b per-GOP-atomic). The legacy `decoder.decode()`
+            // only handles single-frame inner-ZMBV chunks; for GOPs
+            // we must use `decode_gop_atomic` which walks the per-frame
+            // boundaries from `keyframe_decompressed` and the declared
+            // `frame_count`. The O.6a production-bug fix unblocked the
+            // encoder (it no longer false-rejects pal8 keyframes), but
+            // this test was still calling the pre-O.9b decode path on
+            // a GOP payload and surfacing the mismatch as
+            // `TruncatedFrame { expected: 256, got: 271 }` — the delta
+            // frame's 15 trailing bytes were bleeding into the keyframe
+            // body read. O.6b follow-up: rewrite the other 3 lavfi
+            // tests to use this same GOP-aware loop.
+            match &block {
+                ContainerBlock::Gop(gop) => {
+                    let decoded_frames = decoder
+                        .decode_gop_atomic(
+                            &gop.video.gop_video_payload,
+                            h.compression,
+                            gop.video.gop_video_uncompressed,
+                            gop.video.keyframe_decompressed,
+                            (gop.frame_count as u32).saturating_sub(1),
+                        )
+                        .expect("decode gop");
+                    for decoded in decoded_frames {
+                        assert_red_frame(&decoded, &h);
+                        frames_decoded += 1;
+                    }
+                }
+                ContainerBlock::Frame(frame) => {
+                    let decoded = decoder
+                        .decode(&frame.video_payload, h.compression)
+                        .expect("decode frame");
+                    assert_red_frame(&decoded, &h);
+                    frames_decoded += 1;
+                }
+                _ => panic!("unexpected ContainerBlock variant"),
+            }
         }
         assert!(
             frames_decoded >= 4,
