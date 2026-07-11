@@ -754,7 +754,24 @@ fn bppb_for(bpp: u8) -> usize {
     }
 }
 
-fn decompress(
+/// Decompress a `.zmbc` payload (zlib or zstd) into the inner raw bytes.
+///
+/// The `max_output` cap is the §3.2 decompression-bomb guard: a payload
+/// that decompresses beyond `max_output` returns
+/// [`ZmbzError::Io`] with a clear "decompressed output exceeds …
+/// byte limit" message and the partially-decoded buffer is discarded.
+///
+/// Pass `0` to disable the cap (used internally by callers that
+/// already know the expected size from a header field, e.g. the
+/// GOP-atomic video path uses the `gop_video_uncompressed` field
+/// from the lead-in as the cap).
+///
+/// Public API: needed by the player to decompress per-GOP audio
+/// payloads (O.9b layout — `gop_audio_payload` is the
+/// zlib/zstd-compressed FLAC stream) before feeding to
+/// `claxon::FlacReader`. Centralising the codec dispatch here
+/// keeps the player and encoder in lockstep with the video path.
+pub fn decompress(
     data: &[u8],
     compression: CompressionType,
     max_output: usize,
@@ -900,6 +917,86 @@ mod tests {
         }
         raw.extend_from_slice(pixels);
         zlib_compress(&raw)
+    }
+
+    // ── Public `decompress` API tests ──────────────────────────────────
+    //
+    // The player depends on `zmbv_core::decompress` to undo the
+    // zlib/zstd wrapping the encoder applies to per-GOP audio
+    // payloads. The O.9b audio path is:
+    //   encode: PCM → FLAC stream → zlib/zstd → `gop_audio_payload`
+    //   decode: `gop_audio_payload` → zlib/zstd → FLAC stream → PCM
+    // These tests pin the public decompress half of that contract.
+
+    fn zstd_compress(raw: &[u8]) -> Vec<u8> {
+        zstd::encode_all(raw, 3).expect("zstd encode test fixture")
+    }
+
+    #[test]
+    fn decompress_zlib_round_trip_recovers_original_bytes() {
+        let original: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
+        let compressed = zlib_compress(&original);
+        let decompressed =
+            decompress(&compressed, CompressionType::Zlib, 0).expect("zlib decompress");
+        assert_eq!(decompressed, original, "zlib round-trip must be byte-exact");
+    }
+
+    #[test]
+    fn decompress_zstd_round_trip_recovers_original_bytes() {
+        let original: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
+        let compressed = zstd_compress(&original);
+        let decompressed =
+            decompress(&compressed, CompressionType::Zstd, 0).expect("zstd decompress");
+        assert_eq!(decompressed, original, "zstd round-trip must be byte-exact");
+    }
+
+    #[test]
+    fn decompress_max_output_cap_rejects_bomb() {
+        // §3.2 bomb cap: a payload that decompresses beyond the cap
+        // returns an error rather than allocating unbounded memory.
+        let original = vec![0xCCu8; 1024 * 1024]; // 1 MiB
+        let compressed = zlib_compress(&original);
+        // Cap at 1 KiB — the 1 MiB payload should be rejected.
+        let err = decompress(&compressed, CompressionType::Zlib, 1024).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("decompressed output exceeds 1024 byte limit"),
+            "expected bomb-cap error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn decompress_max_output_zero_disables_cap() {
+        // max_output=0 is the "I know the size, no cap needed" sentinel
+        // used by the GOP-atomic video path. It must NOT reject any
+        // payload regardless of size.
+        let original = vec![0xAAu8; 64 * 1024];
+        let compressed = zlib_compress(&original);
+        let decompressed = decompress(&compressed, CompressionType::Zlib, 0).expect("no cap");
+        assert_eq!(decompressed.len(), original.len());
+    }
+
+    #[test]
+    fn decompress_handles_empty_payload() {
+        // Empty zlib/zstd streams are valid (decompress to 0 bytes).
+        // The player should not panic on an audio-less GopBlock.
+        let compressed = zlib_compress(&[]);
+        let decompressed = decompress(&compressed, CompressionType::Zlib, 0).expect("empty ok");
+        assert!(decompressed.is_empty());
+    }
+
+    #[test]
+    fn decompress_wrong_compression_type_surfaces_io_error() {
+        // zstd-compressed bytes fed as Zlib should fail cleanly, not
+        // panic or return garbage. The error is a generic Io
+        // (flated/zstd status codes) — the player surfaces the type
+        // alongside so the user knows which codec mismatched.
+        let original = b"hello world, this is a small FLAC-ish payload";
+        let compressed = zstd_compress(original);
+        let err = decompress(&compressed, CompressionType::Zlib, 0).unwrap_err();
+        // We don't pin the exact error string (zlib status codes
+        // vary by version); just verify it's an Io error.
+        assert!(matches!(err, ZmbzError::Io(_)));
     }
 
     #[test]

@@ -246,9 +246,10 @@ impl AudioEngine {
         frames: &[zmbv_core::ContainerBlock],
         audio_codec: AudioCodec,
         framerate: zmbv_core::Framerate,
+        compression: CompressionType,
     ) -> Option<Self> {
         match audio_codec {
-            AudioCodec::Flac => Self::new_flac(frames, framerate),
+            AudioCodec::Flac => Self::new_flac(frames, framerate, compression),
             AudioCodec::Pcm => Self::new_pcm(frames, framerate),
             _ => None,
         }
@@ -331,9 +332,22 @@ impl AudioEngine {
     /// FLAC payload: per-frame FLAC slice in legacy format; per-GOP
     /// continuous FLAC stream in O.9b. Decode each FLAC stream
     /// independently and split into K per-frame audio slices for GOPs.
+    ///
+    /// `compression` is the file's video compression codec. The O.9b
+    /// GOP audio payload (`gop_audio_payload`) is the
+    /// **zlib/zstd-compressed** continuous FLAC stream — the encoder
+    /// wraps it in the same compression as video. We must decompress
+    /// before handing to `claxon::FlacReader`, or FlacReader sees
+    /// zlib/zstd magic bytes (0x78 0x9C or 0x28 0xB5 0x2F 0xFD)
+    /// instead of `fLaC` and surfaces "Ill-formed FLAC stream:
+    /// invalid stream header" (the original bug, fixed here).
+    ///
+    /// Pre-O.9b per-Frame blocks carry an **uncompressed** FLAC slice
+    /// (the legacy wire format), so we pass them through raw.
     fn new_flac(
         frames: &[zmbv_core::ContainerBlock],
         framerate: zmbv_core::Framerate,
+        compression: CompressionType,
     ) -> Option<Self> {
         let mut frame_audio: Vec<Vec<i16>> = Vec::new();
         let mut sample_rate: u32 = 44100;
@@ -349,7 +363,31 @@ impl AudioEngine {
                 cur_frame += k as u64;
                 continue;
             }
-            match decode_flac_slice(payload) {
+            // Branch on block variant: GOP audio is compressed, Frame
+            // audio (legacy pre-O.9b) is raw. Both arms feed directly
+            // into the polymorphic `decode_flac_slice(impl AsRef<[u8]>)`
+            // — no per-frame Vec allocation for the raw FrameBlock
+            // path.
+            //
+            // For GopBlock we use `gop_audio_uncompressed` (from the
+            // lead-in) as the §3.2 bomb-cap for `decompress` rather
+            // than `0` (unlimited). The lead-in's declared
+            // uncompressed size is the authoritative target — a
+            // malicious .zmbc with a tiny compressed payload that
+            // decompresses to gigabytes is rejected before it can OOM
+            // the player.
+            let decode_result: Result<(Vec<i16>, u32, u16), String> = match block {
+                zmbv_core::ContainerBlock::Gop(g) => {
+                    let cap = g.audio.gop_audio_uncompressed as usize;
+                    match zmbv_core::decompress(payload, compression, cap) {
+                        Ok(d) => decode_flac_slice(&d),
+                        Err(e) => Err(format!("decompress ({compression:?}): {e}")),
+                    }
+                }
+                zmbv_core::ContainerBlock::Frame(_) => decode_flac_slice(payload),
+                _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            };
+            match decode_result {
                 Ok((samples, sr, ch)) => {
                     if !saw_codec {
                         sample_rate = sr;
@@ -520,8 +558,17 @@ impl AudioEngine {
     }
 }
 
-fn decode_flac_slice(data: &[u8]) -> Result<(Vec<i16>, u32, u16), String> {
-    let mut reader = FlacReader::new(Cursor::new(data)).map_err(|e| format!("FLAC open: {e}"))?;
+/// Decode a FLAC stream (raw or pre-decompressed) to interleaved PCM
+/// `i16` samples + the STREAMINFO sample rate + channel count.
+///
+/// Polymorphic over `impl AsRef<[u8]>` so the call site can pass either
+/// a borrowed `&[u8]` (FrameBlock raw passthrough, no allocation) or
+/// a `&Vec<u8>` (GopBlock after `decompress`). This avoids the per-frame
+/// `payload.to_vec()` allocation that would otherwise burn 600+ Vecs
+/// for a 30-fps capture.
+fn decode_flac_slice(data: impl AsRef<[u8]>) -> Result<(Vec<i16>, u32, u16), String> {
+    let mut reader =
+        FlacReader::new(Cursor::new(data.as_ref())).map_err(|e| format!("FLAC open: {e}"))?;
     let info = reader.streaminfo();
     let samples: Vec<i16> = reader
         .samples()
@@ -648,7 +695,12 @@ impl PlayerApp {
             return Err("file contains no frames".into());
         }
 
-        let audio = AudioEngine::new(&frames, header.audio_codec, header.framerate);
+        let audio = AudioEngine::new(
+            &frames,
+            header.audio_codec,
+            header.framerate,
+            header.compression,
+        );
 
         // Build keyframe_indices as cumulative frame offsets where each
         // keyframe-bearing unit begins. For Frame variants every block

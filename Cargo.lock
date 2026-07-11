@@ -4726,6 +4726,7 @@ name = "zmbv-core"
 version = "0.1.0"
 dependencies = [
  "byteorder",
+ "claxon",
  "crc32c",
  "flate2",
  "zstd",
