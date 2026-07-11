@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! End-to-end pal8 round-trip regression guard for OPUS.md Action #2.
 //!
 //! **What it locks down.** Re-encoding the first 30 frames of
@@ -25,7 +26,7 @@
 //!
 //! **Skip-not-fail policy.** This test EXITS cleanly (with an
 //! `eprintln!` SKIPPING line) when ffmpeg or ffprobe is missing OR
-//! when the .mkv fixture / golden is missing. CI environments without
+//! when the.mkv fixture / golden is missing. CI environments without
 //! these tools still pass, and the CI failure mode "deps missing"
 //! surfaces as a warning rather than a hard red build.
 //!
@@ -35,7 +36,7 @@
 //! pal8 layout logic on a 30-frame clip; it does NOT guarantee
 //! the on-disk `avi-zmbc/*.zmbc` artifacts are byte-exact fresh.
 //! The latter still requires the encoder RAM-explosion fix per
-//! TASKS.md CRITICAL #1.
+//! CRITICAL #1.
 //!
 //! Run:
 //! ```text
@@ -221,8 +222,8 @@ fn ffprobe_available() -> bool {
 
 // ── Round-trip helpers ──────────────────────────────────────────────────
 
-/// Read the `nb_read_packets` count of the .mkv fixture's video
-/// stream via ffprobe. We compare the .zmbc's `header.frame_count`
+/// Read the `nb_read_packets` count of the.mkv fixture's video
+/// stream via ffprobe. We compare the.zmbc's `header.frame_count`
 /// against this at runtime instead of hard-coding a number, because
 /// the fixture is regenerable via `scripts/zmbv-gen-fixtures.sh`
 /// (with default duration = 60 s x 50 fps ~= 3000 frames; a future
@@ -318,7 +319,7 @@ fn run_encoder_pack(fixture: &Path, out: &Path, mode: u8) {
 /// `ZmbvDecoder` API and return the resulting RGBA bytes. Header
 /// assertions (width x height == 384 x 272, pixel_format == Pal8,
 /// `frame_count == expected_frames` strict) are inline so a swapped
-/// fixture dimensions or a wrong-frame-count .zmbc surfaces
+/// fixture dimensions or a wrong-frame-count.zmbc surfaces
 /// immediately, before the RGBA bytes are even touched.
 fn decode_frame0_rgba(path: &Path, expected_frames: u32) -> Vec<u8> {
     let f = std::fs::File::open(path).expect("open .zmbc");

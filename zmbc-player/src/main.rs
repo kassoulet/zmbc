@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Cursor;
@@ -342,7 +343,7 @@ impl AudioEngine {
     /// instead of `fLaC` and surfaces "Ill-formed FLAC stream:
     /// invalid stream header" (the original bug, fixed here).
     ///
-    /// Pre-O.9b per-Frame blocks carry an **uncompressed** FLAC slice
+    /// legacy per-frame per-Frame blocks carry an **uncompressed** FLAC slice
     /// (the legacy wire format), so we pass them through raw.
     fn new_flac(
         frames: &[zmbv_core::ContainerBlock],

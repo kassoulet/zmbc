@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Minimal RIFF/AVI reader: pulls stream dimensions/fps/codec from `hdrl`
 //! and streams raw compressed video chunks out of `LIST movi`.
 //!

@@ -1,33 +1,34 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Inner ZMBV chroma / block decoder + keyframe-and-delta codec surface.
 //!
 //! Wire format (UNCOMPRESSED inner ZMBV, post-zlib or post-zstd):
 //!
 //! ```text
-//! Offset 0:    Frame Flags byte (LE in stream order, but byte 0 here)
-//!              bit 0 — KEYFRAME     (1 = full framebuffer snapshot)
-//!              bit 1 — HAS_PALETTE  (1 = next 768 bytes are a 256xRGB palette patch)
+//! Offset 0: Frame Flags byte (LE in stream order, but byte 0 here)
+//! bit 0 — KEYFRAME (1 = full framebuffer snapshot)
+//! bit 1 — HAS_PALETTE (1 = next 768 bytes are a 256xRGB palette patch)
 //!
 //! If HAS_PALETTE: 768 bytes of palette (256 × 3 = RGB).
 //!
 //! If KEYFRAME: width*height*bppb bytes of raw pixels.
 //! Else (DELTA):
-//!     For each block, top-to-bottom, left-to-right:
-//!       opcode = byte
-//!       0x00 SKIP            — no payload, dst block keeps prev (init to prev_frame).
-//!       0x01 MOTION_VECTOR   — followed by 2 signed bytes (dx+128, dy+128).
-//!       0x02 XOR_DELTA       — followed by:
-//!                             u16 LE record_count
-//!                             record_count × [u16 LE pixel_index, bppb bytes]
-//!                             Each record gives the absolute block-local pixel
-//!                             index to patch plus the new pixel bytes; the
-//!                             encoder emits these in arbitrary order.
-//!       0x03 RAW             — followed by bw*bh*bppb raw bytes (dst = src).
-//!       0x04 RESERVED        — LZ-compressed raw (rejected as malformed).
+//! For each block, top-to-bottom, left-to-right:
+//! opcode = byte
+//! 0x00 SKIP — no payload, dst block keeps prev (init to prev_frame).
+//! 0x01 MOTION_VECTOR — followed by 2 signed bytes (dx+128, dy+128).
+//! 0x02 XOR_DELTA — followed by:
+//! u16 LE record_count
+//! record_count × [u16 LE pixel_index, bppb bytes]
+//! Each record gives the absolute block-local pixel
+//! index to patch plus the new pixel bytes; the
+//! encoder emits these in arbitrary order.
+//! 0x03 RAW — followed by bw*bh*bppb raw bytes (dst = src).
+//! 0x04 RESERVED — LZ-compressed raw (rejected as malformed).
 //! ```
 //!
 //! Block dimensions per bpp:
-//! - 8 bpp  → 8 × 8 = 64 pixel-index bytes per block.
-//! - 15/16  → 4 × 4 = 32 bytes (bppb = 2).
+//! - 8 bpp → 8 × 8 = 64 pixel-index bytes per block.
+//! - 15/16 → 4 × 4 = 32 bytes (bppb = 2).
 //! - 32 bpp → 4 × 4 = 64 bytes (bppb = 4).
 //!
 //! ## Planar keyframe layout (FH.6)
@@ -54,8 +55,8 @@ pub fn reverse_sub_filter_plane(plane: &mut [u8], width: usize, height: usize) {
 }
 
 /// De-planarize R,G,B planes into interleaved pixel format.
-/// For RGB888 (bppb=3): dest = [B₀,G₀,R₀, B₁,G₁,R₁, ...]
-/// For XRGB8888 (bppb=4): dest = [B₀,G₀,R₀,0x00, B₁,G₁,R₁,0x00, ...]
+/// For RGB888 (bppb=3): dest = [B₀,G₀,R₀, B₁,G₁,R₁,...]
+/// For XRGB8888 (bppb=4): dest = [B₀,G₀,R₀,0x00, B₁,G₁,R₁,0x00,...]
 pub fn deplanarize_pixels(planes: &[u8], n: usize, bppb: usize) -> Vec<u8> {
     let mut dest = vec![0u8; n * bppb];
     for i in 0..n {
@@ -780,7 +781,7 @@ fn bppb_for(bpp: u8) -> usize {
 /// from the lead-in as the cap).
 ///
 /// Public API: needed by the player to decompress per-GOP audio
-/// payloads (O.9b layout — `gop_audio_payload` is the
+/// payloads (GOP-atomic layout — `gop_audio_payload` is the
 /// zlib/zstd-compressed FLAC stream) before feeding to
 /// `claxon::FlacReader`. Centralising the codec dispatch here
 /// keeps the player and encoder in lockstep with the video path.

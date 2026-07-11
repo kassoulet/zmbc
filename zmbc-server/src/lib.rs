@@ -1,6 +1,7 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! WebAssembly bindings for the zmbc-server decoder pipeline.
 //!
-//! This crate exposes a minimal JS API for loading .zmbc files, parsing their
+//! This crate exposes a minimal JS API for loading.zmbc files, parsing their
 //! self-describing 32-byte header (FH.1.1), and decoding individual frames to
 //! RGBA pixel data that can be blitted directly into a WebGL canvas or
 //! ImageData buffer.
@@ -96,7 +97,7 @@ impl ZmbcWasmDecoder {
     }
 
     /// Create a streaming decoder from the 32-byte header buffer and a JS
-    /// array of index entries `[{offset, is_keyframe}, ...]`.
+    /// array of index entries `[{offset, is_keyframe},...]`.
     ///
     /// Does **not** store the full `.zmbc` file — use
     /// [`decode_frame_block`](Self::decode_frame_block) to feed individual
@@ -272,7 +273,7 @@ impl ZmbcWasmDecoder {
     ///
     /// The caller is responsible for fetching the right bytes (e.g. via
     /// `Content-Range: bytes=<offset>-<end>`) and passing them here. The
-    /// block may be either a pre-O.9b per-frame `FrameBlock` or an O.9b
+    /// block may be either a legacy per-frame per-frame `FrameBlock` or an O.9b
     /// per-GOP `GopBlock`; the on-disk byte 2 GOP-block discriminator bit
     /// selects the decoded path.
     ///
@@ -377,7 +378,7 @@ impl ZmbcWasmDecoder {
     /// Seek to `target`: find nearest keyframe, rebuild decoder, replay forward.
     /// Requires the full-file buffer; returns an error in streaming mode.
     ///
-    /// For pre-O.9b files (every entry is `ContainerBlock::Frame`), the
+    /// For legacy per-frame files (every entry is `ContainerBlock::Frame`), the
     /// index-based offset `gop_offset(target)` still lines up with the
     /// target frame. For O.9b files the offset points at the *start of the
     /// GOP containing the target* — we decode the whole GOP atomically
@@ -537,7 +538,7 @@ impl ZmbcWasmDecoder {
     }
 }
 
-/// Parse JS `[{offset, is_keyframe}, ...]` into Rust `Vec<IndexEntry>`.
+/// Parse JS `[{offset, is_keyframe},...]` into Rust `Vec<IndexEntry>`.
 fn parse_index_entries_from_js(js_val: JsValue) -> Result<Vec<zmbv_core::IndexEntry>, String> {
     if js_val.is_null() || js_val.is_undefined() {
         return Ok(Vec::new());
@@ -969,7 +970,7 @@ mod tests {
 }
 
 /// WASM-target tests (wasm-bindgen-test). Run with:
-///     wasm-pack test --node -p zmbc-server
+/// wasm-pack test --node -p zmbc-server
 #[cfg(all(test, target_arch = "wasm32"))]
 mod wasm_tests {
     use super::tests::{build_test_zmbc, build_test_zmbc_with_footer};

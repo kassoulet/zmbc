@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! `.zmbc` header parsing & writing — see [`SPEC.md`](../SPEC.md) §3.1.
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -21,24 +22,24 @@ pub const VERSION: u16 = 1;
 ///
 /// Layout, 40-byte total:
 ///
-/// | Offset | Size | Field                            |
+/// | Offset | Size | Field |
 /// |--------|------|----------------------------------|
-/// | `0x00` | 4    | Magic `"ZMBZ"`                   |
-/// | `0x04` | 2    | Version (LE u16)                 |
-/// | `0x06` | 2    | Width (LE u16)                   |
-/// | `0x08` | 2    | Height (LE u16)                  |
-/// | `0x0A` | 1    | PixelFormat                      |
-/// | `0x0B` | 1    | CompressionType                  |
-/// | `0x0C` | 1    | AudioCodec                       |
-/// | `0x0D` | 1    | AudioChannels                    |
-/// | `0x0E` | 4    | AudioSampleRate (LE u32)         |
-/// | `0x12` | 4    | Framerate.num (LE u32)           |
-/// | `0x16` | 4    | Framerate.den (LE u32)           |
-/// | `0x1A` | 4    | FrameCount (LE u32; 0=streaming) |
-/// | `0x1E` | 1    | HeaderFlags (bit0=footer)        |
-/// | `0x1F` | 1    | AudioBitsPerSample               |
-/// | `0x20` | 1    | DisplayAspectRatio (0=square,1=4:3)|
-/// | `0x21` | 7    | Reserved (ignored on read)  |
+/// | `0x00` | 4 | Magic `"ZMBZ"` |
+/// | `0x04` | 2 | Version (LE u16) |
+/// | `0x06` | 2 | Width (LE u16) |
+/// | `0x08` | 2 | Height (LE u16) |
+/// | `0x0A` | 1 | PixelFormat |
+/// | `0x0B` | 1 | CompressionType |
+/// | `0x0C` | 1 | AudioCodec |
+/// | `0x0D` | 1 | AudioChannels |
+/// | `0x0E` | 4 | AudioSampleRate (LE u32) |
+/// | `0x12` | 4 | Framerate.num (LE u32) |
+/// | `0x16` | 4 | Framerate.den (LE u32) |
+/// | `0x1A` | 4 | FrameCount (LE u32; 0=streaming) |
+/// | `0x1E` | 1 | HeaderFlags (bit0=footer) |
+/// | `0x1F` | 1 | AudioBitsPerSample |
+/// | `0x20` | 1 | DisplayAspectRatio (0=square,1=4:3)|
+/// | `0x21` | 7 | Reserved (ignored on read) |
 pub const HEADER_SIZE: usize = 40;
 
 /// Header flag bit 0 — emit a footer index at EOF.

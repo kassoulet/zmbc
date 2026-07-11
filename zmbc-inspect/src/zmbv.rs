@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Self-contained ZMBV bitstream decoder (keyframes + delta/motion frames).
 //!
 //! Verified against real `avi/*.avi` samples and FFmpeg's `libavcodec/zmbv.c`.

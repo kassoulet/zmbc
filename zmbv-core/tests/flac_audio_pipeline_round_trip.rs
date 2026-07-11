@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! End-to-end integration test for the FLAC audio pipeline.
 //!
 //! Regression test for the "Ill-formed FLAC stream: invalid stream header"
@@ -16,7 +17,7 @@
 //! The fix threads the file's compression codec through `AudioEngine`
 //! and branches on block variant: `GopBlock` → decompress first, then
 //! feed to FlacReader. `FrameBlock` → raw passthrough (legacy
-//! pre-O.9b wire format).
+//! legacy per-frame wire format).
 //!
 //! ## Test design
 //!
@@ -25,7 +26,7 @@
 //! pipeline:
 //!
 //! 1. Decompress `gop_audio_payload` using
-//!    `gop_audio_uncompressed` as the §3.2 bomb cap.
+//! `gop_audio_uncompressed` as the §3.2 bomb cap.
 //! 2. Feed the decompressed bytes to `claxon::FlacReader::new`.
 //! 3. Iterate all samples and assert non-empty PCM.
 //! 4. Assert no error surfaces.
@@ -54,7 +55,7 @@ fn fixture_path() -> Option<std::path::PathBuf> {
 }
 
 /// Skip the test cleanly if the fixture is missing (developer machine
-/// without the generated .zmbc). When the fixture is present, the test
+/// without the generated.zmbc). When the fixture is present, the test
 /// MUST succeed — the bug is a hard error at runtime, not a warning.
 macro_rules! fixture_or_skip {
     () => {

@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::zmbv::BlockInfo;

@@ -1,15 +1,16 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! [`FrameBlock`] — see [`SPEC.md`](../SPEC.md) §3.1.
 //!
 //! A `FrameBlock` is one timestamp-aligned (video ‖ audio) packet:
 //!
-//! | Size | Field           | Notes                                         |
+//! | Size | Field | Notes |
 //! |------|-----------------|-----------------------------------------------|
-//! | 1    | Frame Flags     | u8 bit0 = keyframe                            |
-//! | 4    | Video Block Size| u32 LE — bytes in compressed video payload    |
-//! | 4    | Audio Block Size| u32 LE — bytes in compressed audio payload    |
-//! | 4    | CRC-32C         | u32 LE over `video_payload ‖ audio_payload`   |
-//! | N    | Video Payload   | Zlib/Zstd packet containing ZMBV chunk        |
-//! | M    | Audio Payload   | FLAC audio stream slice for this frame tick   |
+//! | 1 | Frame Flags | u8 bit0 = keyframe |
+//! | 4 | Video Block Size| u32 LE — bytes in compressed video payload |
+//! | 4 | Audio Block Size| u32 LE — bytes in compressed audio payload |
+//! | 4 | CRC-32C | u32 LE over `video_payload ‖ audio_payload` |
+//! | N | Video Payload | Zlib/Zstd packet containing ZMBV chunk |
+//! | M | Audio Payload | FLAC audio stream slice for this frame tick |
 //!
 //! The CRC domain is **only** `video_payload ‖ audio_payload` — the
 //! lead-in bytes themselves are NOT covered. This matches the wire
@@ -39,11 +40,11 @@ impl FrameFlags {
     /// this bit is always set on the lead-in (each GOP opens with a
     /// keyframe).
     pub const FRAME_FLAG_KEYFRAME: u8 = 0x01;
-    /// Bit 2 — block uses the O.9b GOP-atomic layout ([`crate::GopBlock`])
-    /// rather than the pre-O.9 per-frame [`crate::FrameBlock`] layout.
+    /// Bit 2 — block uses the GOP-atomic GOP-atomic layout ([`crate::GopBlock`])
+    /// rather than the legacy per-frame per-frame [`crate::FrameBlock`] layout.
     ///
     /// Used by [`crate::ContainerBlock`] dispatch on a peeked byte 0.
-    /// Pre-O.9 writers never set this bit (their flags byte is in
+    /// legacy per-frame writers never set this bit (their flags byte is in
     /// `{0x00, 0x01}`), so it's collision-free for forward evolution.
     ///
     /// **Bit-namespace split — intentional, do not "consolidate".**
@@ -56,7 +57,7 @@ impl FrameFlags {
     /// | Flag | Layer | Byte offset of the flag byte |
     /// |------|-------|------------------------------|
     /// | `FRAME_FLAG_GOP_BLOCK (0x04)` | Container (lead-in) | byte 0 of the 13-byte FrameBlock / 27-byte GopBlock lead-in |
-    /// | `SUB_FILTER_FLAG (0x04)`      | Inner-ZMBV body    | byte 0 of the inner per-frame payload (i.e. first decompressed byte after the container lead-in) |
+    /// | `SUB_FILTER_FLAG (0x04)` | Inner-ZMBV body | byte 0 of the inner per-frame payload (i.e. first decompressed byte after the container lead-in) |
     ///
     /// A future maintainer who tries to "consolidate" these into a
     /// single flag value by reading byte 0 of the whole stream as
@@ -88,7 +89,7 @@ impl FrameFlags {
     }
 
     /// True if the GOP-atomic block bit is set (O.9b [`crate::GopBlock`]
-    /// layout). Pre-O.9 [`crate::FrameBlock`]s never set this.
+    /// layout). legacy per-frame [`crate::FrameBlock`]s never set this.
     pub fn is_gop_block(&self) -> bool {
         (self.0 & Self::FRAME_FLAG_GOP_BLOCK) != 0
     }
@@ -124,10 +125,10 @@ impl From<FrameFlags> for u8 {
 
 /// One `(video, audio)` lockstep frame block.
 ///
-/// **Retained for pre-O.9b file compatibility.**
+/// **Retained for legacy per-frame file compatibility.**
 /// New code should use [`crate::GopBlock`] (and the
 /// [`crate::read_gop_block`] free function) instead. This struct is
-/// retained for backwards compatibility with pre-O.9b files.
+/// retained for backwards compatibility with legacy per-frame files.
 ///
 /// ⚠ Not marked `#[deprecated]` because the `deprecated` lint
 /// cascades into the existing test suite (the project's CI runs with

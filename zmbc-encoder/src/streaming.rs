@@ -1,52 +1,53 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Streaming encoder for `zmbc-encoder pack --from-video --streaming`.
 //!
 //! The reference encoder (see [`crate::run_encode_from_video`]) loads
 //! the entire decoded video into a `Vec<Vec<u8>>` before writing a
 //! single frame. For a 30-minute capture that's ~30 GB of RSS (the
-//! `TASKS.md` "CRITICAL: Encoder memory explosion" item and
+//! `` "CRITICAL: Encoder memory explosion" item and
 //! `ARCHITECTURE.md §8.1`).
 //!
 //! The streaming path replaces that pattern with a frame-at-a-time
 //! pipeline:
 //!
 //! 1. **Probe + palette** (one-shot, small). `ffprobe_video`,
-//!    `detect_zoom`, `extract_pal8_palette_raw` (when source is pal8),
-//!    `validate_reencode_target`. These all run upfront, but the data
-//!    they hold is bounded by source-metadata size, not video size.
+//! `detect_zoom`, `extract_pal8_palette_raw` (when source is pal8),
+//! `validate_reencode_target`. These all run upfront, but the data
+//! they hold is bounded by source-metadata size, not video size.
 //!
 //! 2. **Audio** (one-shot, small). `extract_per_frame_flac` produces
-//!    one FLAC slice per video frame; total size is bounded by
-//!    `frames × small_constant` (FLAC for a 44.1 kHz stereo 16-bit
-//!    video frame is typically < 1 KiB). For a 30-min 60 fps capture
-//!    that's ~1 GiB — still bounded, and orthogonal to the
-//!    pixel-frame memory bomb (a future PR can stream audio too).
+//! one FLAC slice per video frame; total size is bounded by
+//! `frames × small_constant` (FLAC for a 44.1 kHz stereo 16-bit
+//! video frame is typically < 1 KiB). For a 30-min 60 fps capture
+//! that's ~1 GiB — still bounded, and orthogonal to the
+//! pixel-frame memory bomb (a future PR can stream audio too).
 //!
 //! 3. **Video ffmpeg pipe** (the streaming hot path). `ffmpeg` is
-//!    spawned with `Stdio::piped()` for stdout. A reader thread pulls
-//!    rawvideo frames off the pipe one at a time, applies the pal8
-//!    index-remap (if any), and sends each frame over a
-//!    `mpsc::sync_channel(1)` to the main thread. `sync_channel(1)`
-//!    gives natural per-frame backpressure: ffmpeg's pipe buffer
-//!    (~64 KiB on Linux) fills if the main thread is slow, then
-//!    ffmpeg's stdout write blocks, then ffmpeg stalls. The system
-//!    self-throttles to whatever rate the main thread can keep up with.
+//! spawned with `Stdio::piped()` for stdout. A reader thread pulls
+//! rawvideo frames off the pipe one at a time, applies the pal8
+//! index-remap (if any), and sends each frame over a
+//! `mpsc::sync_channel(1)` to the main thread. `sync_channel(1)`
+//! gives natural per-frame backpressure: ffmpeg's pipe buffer
+//! (~64 KiB on Linux) fills if the main thread is slow, then
+//! ffmpeg's stdout write blocks, then ffmpeg stalls. The system
+//! self-throttles to whatever rate the main thread can keep up with.
 //!
 //! 4. **Per-GOP encode + write** (the main thread). Frames accumulate
-//!    in a `gop_frames: Vec<Vec<u8>>` of size ≤ `interval_frames`.
-//!    When the buffer is full (or EOF), the shared
-//!    [`crate::encode_one_gop`] helper produces a `GopBlock`, the
-//!    `FooterIndexTracker` records it, and the bytes go straight to
-//!    the output file. The buffer is then dropped — the GOP's
-//!    frame memory is freed before the next GOP is read.
+//! in a `gop_frames: Vec<Vec<u8>>` of size ≤ `interval_frames`.
+//! When the buffer is full (or EOF), the shared
+//! [`crate::encode_one_gop`] helper produces a `GopBlock`, the
+//! `FooterIndexTracker` records it, and the bytes go straight to
+//! the output file. The buffer is then dropped — the GOP's
+//! frame memory is freed before the next GOP is read.
 //!
 //! ## Memory bound
 //!
 //! Peak RSS is bounded by **one GOP's worth of data**:
 //! - `K × W × H × bppb` raw pixel frames (cleared per GOP)
 //! - `K × sample_rate / fps × 2 × channels` audio bytes (~1 GiB worst case
-//!   at 30-min 60 fps; same as the reference path's audio budget — orthogonal)
+//! at 30-min 60 fps; same as the reference path's audio budget — orthogonal)
 //! - the in-flight `GopBlock` (≤ framebuffer × 4 + GOP-audio × 1, see
-//!   `docs/FORMAT.md` §Parser Safety)
+//! `docs/FORMAT.md` §Parser Safety)
 //!
 //! At the reference default GOP interval (`round(10 × fps)` = 600 frames
 //! at 60 fps) and a worst-case 1280×720 RGBA source, that's ~2.1 GiB

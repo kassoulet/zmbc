@@ -124,11 +124,11 @@ PAR value applied is `5/6` (width:height = 5:6, i.e. the pixel is
 | Value | Constant | Meaning |
 |-------|----------|---------|
 | `0x00` | `PAR_SQUARE` | Square 1:1 pixels. **Default** when the field is absent. |
-| `0x01` | `PAR_4_3`   | Non-square pixels — each pixel is **taller than wide** (height:width = 6:5 = 1.2:1, equivalently width:height = 5:6 ≈ 0.833:1). The captured framebuffer is squashed vertically to 4/3 of native aspect and the player stretches it back. The classic DOS 320×200 / 640×400 case: stored 320×200 is **displayed** as 320×240 = 4:3, so `DAR = 4:3`. |
+| `0x01` | `PAR_4_3` | Non-square pixels — each pixel is **taller than wide** (height:width = 6:5 = 1.2:1, equivalently width:height = 5:6 ≈ 0.833:1). The captured framebuffer is squashed vertically to 4/3 of native aspect and the player stretches it back. The classic DOS 320×200 / 640×400 case: stored 320×200 is **displayed** as 320×240 = 4:3, so `DAR = 4:3`. |
 
 A writer sets `PAR_4_3` whenever the source has non-square pixels and the
 intended display is 4:3. The encoder auto-detects this for common DOS
-resolutions (320×200, 640×400 — see task T.7 in [`TASKS.md`](../TASKS.md));
+resolutions (320×200, 640×400 — see task T.7 in ``);
 all other resolutions default to `PAR_SQUARE`. The field exists so the
 **player doesn't have to guess** from `width/height` alone — a 320×240
 framebuffer is genuinely 4:3 (square pixels) and would be displayed
@@ -142,7 +142,7 @@ extensions. See E6 below for the writer/reader contract on those bytes.
 ### GOP Block Layout — exactly one `GOPBlock` per GOP
 
 A `.zmbz` v1 frame block is **exactly one `GOPBlock` per GOP**. The per-GOP
-video stream spanning keyframe + `N − 1` deltas (introduced at O.9) is
+video stream spanning keyframe + `N − 1` deltas is
 extended at **O.9b** to also consolidate the per-frame audio into a single
 GOP-locked FLAC stream, eliminating `DeltaFrameBlock` as a separate on-disk
 block. A reader parses the file as a strict
@@ -157,7 +157,7 @@ bitrate at 60 fps. This change is **breaking** — the per-frame
 `KeyframeFrameBlock + N - 1 DeltaFrameBlock` shape described in earlier
 revisions is superseded. `Version` stays `1`
 (`zmbv-core/src/header.rs::VERSION = 1`) because the format is unreleased
-WIP and no production data is at risk (see [task O.9b](./TASKS.md#o9b)).
+WIP and no production data is at risk (see ).
 
 #### `GOPBlock` — one per GOP
 
@@ -166,27 +166,27 @@ compressed payloads. The lead-in is the same 27 bytes whether or not audio
 is present (when `AudioCodec = None` in the header, the two audio fields are
 both `0` and the audio payload is empty):
 
-| Size | Field                    | Notes |
+| Size | Field | Notes |
 |------|--------------------------|-------|
-| 1   | `flags`                    | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bits 1–7 reserved (see E2) |
-| 4   | `gop_crc32c`               | u32 LE — CRC-32C over `(gop_video_payload ‖ gop_audio_payload)`. Verified at GOP boundary as a hard error. |
-| 4   | `gop_video_compressed`     | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
-| 4   | `gop_video_uncompressed`   | u32 LE — pre-compression video size; required by Zstd, also caps the decompressed output for the §3.2 bomb check |
-| 4   | `keyframe_decompressed`    | u32 LE — within the decompressed `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body. Tells the decoder where delta 1's opcode stream starts. |
-| 2   | `frame_count`              | u16 LE — number of video frames in this GOP. Typically `K` (= `--keyframe-interval`), but the **last** GOP in the file may carry `frame_count <= K` for a non-multiple-of-`K` total frame count. u16 caps at 65,535 — far above the practical max (~600 at 10s GOP, 60 fps). |
-| 4   | `gop_audio_compressed`     | u32 LE — bytes of the zlib/zstd-compressed GOP audio stream. **`0` if `AudioCodec = None`.** |
-| 4   | `gop_audio_uncompressed`   | u32 LE — PCM bytes of the decoded GOP audio stream. **`0` if `AudioCodec = None`.** Caps the post-decompression PCM size for the bomb check. |
+| 1 | `flags` | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bits 1–7 reserved (see E2) |
+| 4 | `gop_crc32c` | u32 LE — CRC-32C over `(gop_video_payload ‖ gop_audio_payload)`. Verified at GOP boundary as a hard error. |
+| 4 | `gop_video_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
+| 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; required by Zstd, also caps the decompressed output for the §3.2 bomb check |
+| 4 | `keyframe_decompressed` | u32 LE — within the decompressed `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body. Tells the decoder where delta 1's opcode stream starts. |
+| 2 | `frame_count` | u16 LE — number of video frames in this GOP. Typically `K` (= `--keyframe-interval`), but the **last** GOP in the file may carry `frame_count <= K` for a non-multiple-of-`K` total frame count. u16 caps at 65,535 — far above the practical max (~600 at 10s GOP, 60 fps). |
+| 4 | `gop_audio_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP audio stream. **`0` if `AudioCodec = None`.** |
+| 4 | `gop_audio_uncompressed` | u32 LE — PCM bytes of the decoded GOP audio stream. **`0` if `AudioCodec = None`.** Caps the post-decompression PCM size for the bomb check. |
 
 After the lead-in, in declared order:
 
-| Size                          | Field                | Notes |
+| Size | Field | Notes |
 |-------------------------------|----------------------|-------|
-| `gop_video_compressed`        | `gop_video_payload`  | One zlib or zstd stream spanning `keyframe ++ delta_1 ++ ... ++ delta_{frame_count - 1}` concatenated uncompressed-byte-for-byte. |
-| `gop_audio_compressed`        | `gop_audio_payload`  | One zlib or zstd stream wrapping **one continuous FLAC stream** spanning the GOP's audio. The total uncompressed PCM is exactly the sum of `floor((n+1) * R) - floor(n * R)` samples for `n in 0..frame_count - 1` (with `R = audio_sample_rate * denominator / numerator` from the header rational framerate — see R.8 / [task O.9b](./TASKS.md#o9b)). Per-frame audio boundaries are recovered at decode time from that math; **they are not stored on disk.** |
+| `gop_video_compressed` | `gop_video_payload` | One zlib or zstd stream spanning `keyframe ++ delta_1 ++... ++ delta_{frame_count - 1}` concatenated uncompressed-byte-for-byte. |
+| `gop_audio_compressed` | `gop_audio_payload` | One zlib or zstd stream wrapping **one continuous FLAC stream** spanning the GOP's audio. The total uncompressed PCM is exactly the sum of `floor((n+1) * R) - floor(n * R)` samples for `n in 0..frame_count - 1` (with `R = audio_sample_rate * denominator / numerator` from the header rational framerate — see R.8 / ). Per-frame audio boundaries are recovered at decode time from that math; **they are not stored on disk.** |
 
 **CRC domain — exactly `gop_video_payload ++ gop_audio_payload`.**
 
-The O.9b layout eliminates the per-delta audio slices (and their per-delta
+The GOP-atomic layout eliminates the per-delta audio slices (and their per-delta
 CRC contributions under the prior O.9 domain) in favor of one uniform CRC
 over the GOP's two concatenated compressed blobs. Verifying is therefore a
 single linear pass over the two payload ranges; the CRC-32C polynomial is
@@ -197,18 +197,18 @@ per-GOP verification is effectively free.
 yields exactly `gop_video_uncompressed` bytes. The decoder splits them at
 the `keyframe_decompressed` boundary:
 
-* Bytes `[0 .. keyframe_decompressed]` — keyframe body: flags byte
-  (`KEYFRAME` always set here), optionally a 768-byte pal8 palette, then
-  raw planar pixel layout. Decoded as a full snapshot (sets
-  `prev_frame`).
-* Bytes `[keyframe_decompressed .. gop_video_uncompressed]` — the
-  `frame_count - 1` concatenated delta opcode streams for this GOP, one
-  per intra-GOP frame. Boundaries between deltas are inferred by walking
-  opcodes — SKIP (1 byte) / MV (3 bytes) / XOR (`2 + entries`) / RAW
-  (`1 + bw * bh * bppb`) — per
-  [Delta Opcode Stream](#delta-opcode-stream). The walk is bounded by
-  `gop_video_uncompressed`: after that many bytes consumed, exactly
-  `frame_count - 1` deltas have been parsed.
+* Bytes `[0.. keyframe_decompressed]` — keyframe body: flags byte
+ (`KEYFRAME` always set here), optionally a 768-byte pal8 palette, then
+ raw planar pixel layout. Decoded as a full snapshot (sets
+ `prev_frame`).
+* Bytes `[keyframe_decompressed.. gop_video_uncompressed]` — the
+ `frame_count - 1` concatenated delta opcode streams for this GOP, one
+ per intra-GOP frame. Boundaries between deltas are inferred by walking
+ opcodes — SKIP (1 byte) / MV (3 bytes) / XOR (`2 + entries`) / RAW
+ (`1 + bw * bh * bppb`) — per
+ [Delta Opcode Stream](#delta-opcode-stream). The walk is bounded by
+ `gop_video_uncompressed`: after that many bytes consumed, exactly
+ `frame_count - 1` deltas have been parsed.
 
 **GOP size decoder-side.** Each GOPBlock's `frame_count` is the
 authoritative count of frames in this GOP. The decoder reads it directly
@@ -239,7 +239,7 @@ are gone.
 the GOP's full audio segment — `fLaC` magic bytes, STREAMINFO metadata
 block, and all compressed audio frames for the GOP's frames, decoded into
 one continuous PCM stream when the FLAC decoder finishes the GOP. There
-is exactly **one such stream per GOP** (post-O.9b) — no per-frame
+is exactly **one such stream per GOP** (current GOP-atomic) — no per-frame
 mini-FLAC streams, no per-frame STREAMINFO repeats.
 
 **Per-GOP overhead.** A standalone FLAC stream carries a ~42-byte fixed
@@ -255,18 +255,18 @@ GOP PCM into per-frame audio chunks using the header's exact rational
 framerate `num/den` and the `audio_sample_rate` field, via the
 deterministic floor math `floor((n+1) * R) - floor(n * R)` where
 `R = audio_sample_rate * denominator / numerator` is the exact
-samples-per-frame ratio (locked at task R.8). The math gives:
+samples-per-frame ratio (locked at. The math gives:
 
 * **Per-frame PCM sample count** for the `n`-th GOP-relative frame —
-  returned to the caller on `next_frame()`. With one minor exception:
-  the **last frame in the file** may carry any residual samples (the
-  R.8 surplus-tail attachment rule).
+ returned to the caller on `next_frame()`. With one minor exception:
+ the **last frame in the file** may carry any residual samples (the
+ R.8 surplus-tail attachment rule).
 * **Boundary consistency** — the sum of decoded PCM samples for the GOP
-  must match `gop_audio_uncompressed` exactly. If a reader computes
-  `sum_{n=0..frame_count-1} floor((n+1)*R) - floor(n*R)
-   < gop_audio_uncompressed / bytes_per_sample`,
-  the residual is attached to the last GOP frame by the R.8
-  surplus-tail rule.
+ must match `gop_audio_uncompressed` exactly. If a reader computes
+ `sum_{n=0..frame_count-1} floor((n+1)*R) - floor(n*R)
+ < gop_audio_uncompressed / bytes_per_sample`,
+ the residual is attached to the last GOP frame by the R.8
+ surplus-tail rule.
 
 **STREAMINFO vs header.** The GOP's FLAC stream's STREAMINFO block may
 disagree with the container header's `AudioSampleRate` /
@@ -277,7 +277,7 @@ from the GOP's decoded audio for sample-rate / channels / bits (and not
 invent a third truth from the header field if the FLAC stream
 disagrees).
 
-**Seeking inside a GOP.** The O.9b layout does not store per-frame
+**Seeking inside a GOP.** The GOP-atomic layout does not store per-frame
 audio boundaries on disk. A reader seeking to the `n`-th frame of a GOP
 must **decode the GOP audio from sample 0 up to frame `n`** (linear seek
 within the GOP). This matches the existing O.9 video seek behavior
@@ -297,8 +297,8 @@ audio fields uniformly via `InvalidAudioParams` rejection at open time
 
 Written after encoding, once every GOP's keyframe-block size is known.
 
-The post-O.9 spec uses **per-GOP keyframe-block sizes** (4 bytes/entry,
-one entry per GOP) instead of the pre-O.9 per-frame offset+flag pairs
+The current GOP-atomic spec uses **per-GOP keyframe-block sizes** (4 bytes/entry,
+one entry per GOP) instead of the legacy per-frame per-frame offset+flag pairs
 (9 bytes/entry, one entry per frame). Total index footprint is now
 `4 × M` bytes (M = number of GOPs) instead of `9 × N` bytes (N = number
 of frames) — roughly **a `9·K/4` reduction** at GOP size `K`. At the
@@ -306,18 +306,18 @@ encoder's default GOP interval `round(10 × fps)` (i.e. `K = 600` at 60 fps,
 `K = 500` at 50 fps), the index shrinks by ~1125×–1350× for typical
 captures (exact ratio `9·K/4`, where `K` is the GOP size). Rationale,
 savings calculation, and the rewritten discovery
-narration live at [task O.9a](./TASKS.md#o9a).
+narration live at.
 
 ```text
 [Index Array: Number-of-GOPs entries × 4 bytes]
-  u32 LE  Size of this GOP's GOPBlock (in bytes, including the
-          27-byte GOPBlock lead-in + gop_video_compressed payload +
-          gop_audio_compressed payload)
+ u32 LE Size of this GOP's GOPBlock (in bytes, including the
+ 27-byte GOPBlock lead-in + gop_video_compressed payload +
+ gop_audio_compressed payload)
 
 [Trailer: 16 bytes, at the very end of the file]
-  u64 LE  index_start  (absolute offset where the Index Array begins)
-  u32 LE  Stream CRC-32C (over the header + every GOP unit, in declared order)
-  u32     Footer Magic  (ASCII "ZIDX")
+ u64 LE index_start (absolute offset where the Index Array begins)
+ u32 LE Stream CRC-32C (over the header + every GOP unit, in declared order)
+ u32 Footer Magic (ASCII "ZIDX")
 ```
 
 **Number of GOPs:** `M = (file_size - TRAILER_SIZE - index_start) / 4`.
@@ -342,14 +342,14 @@ encompassed by the same range.
 **Seek to absolute frame N.** Two practical paths:
 
 * *Constant GOP size `K`* (the typical case — the user
-  `--keyframe-interval N` flag, or the default `round(10 × fps)` derived
-  from the header's framerate pair): the GOP containing frame `N` is
-  `N / K`. The reader fetches GOP `N / K`, walks its deltas via block
-  count, and decodes up to the target.
+ `--keyframe-interval N` flag, or the default `round(10 × fps)` derived
+ from the header's framerate pair): the GOP containing frame `N` is
+ `N / K`. The reader fetches GOP `N / K`, walks its deltas via block
+ count, and decodes up to the target.
 * *Varying GOP size* (rare — encoder override on specific frame ranges):
-  the reader iterates GOPs starting from GOP 0, fetching each one until
-  the cumulative frame count covers `N`. O(N/K) HTTP requests — slow
-  but correct.
+ the reader iterates GOPs starting from GOP 0, fetching each one until
+ the cumulative frame count covers `N`. O(N/K) HTTP requests — slow
+ but correct.
 
 Both paths work without per-GOP Δ-count metadata in the index. The
 simpler `N / K` path is what the web player uses by default because the
@@ -375,44 +375,44 @@ back-patch). Decoders that need the exact count should read the index.
 uploads), so readers **must not trust size fields blindly**:
 
 * Reject any Video/Audio Block Size that exceeds the remaining file bytes, and
-  cap the video size to a sane multiple of `width × height × bytes_per_pixel`.
-* Cap decompressed output (per-GOP, post-O.9b): a single GOP's decompressed
-  video stream is bounded by `gop_video_uncompressed` (declared by the
-  GOPBlock lead-in and verified against the byte count Zlib/Zstd actually
-  inflated to); a single keyframe's body is bounded by
-  `keyframe_decompressed ≤ framebuffer_size` (the keyframe body + optional
-  768-byte pal8 palette + 1-byte flags prefix); the GOP's full set of delta
-  opcode streams combined is bounded by
-  `gop_video_uncompressed − keyframe_decompressed ≤ (frame_count − 1) × framebuffer_size × 4`
-  — the worst-case delta at 8 bpp using 0x02 (per-pixel XOR) records costs
-  `2 + bppb` bytes per changed pixel, which at `bppb = 1` with every pixel
-  changed reaches `framebuffer_size × (1 + 2) = framebuffer_size × 3`. The
-  ×4 multiplier adds headroom for the flags byte, palette, motion vectors,
-  and raw-block fallbacks. **Audio cap (post-O.9b):** the GOP's decoded
-  PCM stream is bounded by `gop_audio_uncompressed` (declared by the
-  GOPBlock lead-in and verified against the byte count the FLAC decoder
-  actually produces). The decoded PCM size is bounded above by
-  `gop_audio_compressed × 64` (a generous but finite headroom for
-  compressed-vs-uncompressed ratios) and below by the lockstep math
-  `Σ floor((n+1)·R) − floor(n·R)` cumulative-minimum the header's rational
-  framerate derives (the sum MUST equal `gop_audio_uncompressed / bytes_per_sample`
-  for a non-codec-None file — the R.8 surplus-tail rule applies to the
-  last frame of the file if a single-sample residual remains). **Frame-count
-  sanity:** the GOPBlock's `frame_count` MUST be > 0 (an empty GOP is
-  malformed) and is bounded above by the encoder's reported `--keyframe-interval`
-  (or, for the trailing GOP, by the remainder when the total frame count
-  isn't a multiple of `K`). **Audio codec = None:** when `AudioCodec` is
-  `0x00` in the header, `gop_audio_compressed` and `gop_audio_uncompressed`
-  MUST both be `0` in every GOPBlock, and `gop_audio_payload` is absent.
-  Never `read_to_end` into an unbounded buffer (guards against decompression
-  bombs).
+ cap the video size to a sane multiple of `width × height × bytes_per_pixel`.
+* Cap decompressed output (per-GOP, current GOP-atomic): a single GOP's decompressed
+ video stream is bounded by `gop_video_uncompressed` (declared by the
+ GOPBlock lead-in and verified against the byte count Zlib/Zstd actually
+ inflated to); a single keyframe's body is bounded by
+ `keyframe_decompressed ≤ framebuffer_size` (the keyframe body + optional
+ 768-byte pal8 palette + 1-byte flags prefix); the GOP's full set of delta
+ opcode streams combined is bounded by
+ `gop_video_uncompressed − keyframe_decompressed ≤ (frame_count − 1) × framebuffer_size × 4`
+ — the worst-case delta at 8 bpp using 0x02 (per-pixel XOR) records costs
+ `2 + bppb` bytes per changed pixel, which at `bppb = 1` with every pixel
+ changed reaches `framebuffer_size × (1 + 2) = framebuffer_size × 3`. The
+ ×4 multiplier adds headroom for the flags byte, palette, motion vectors,
+ and raw-block fallbacks. **Audio cap (current GOP-atomic):** the GOP's decoded
+ PCM stream is bounded by `gop_audio_uncompressed` (declared by the
+ GOPBlock lead-in and verified against the byte count the FLAC decoder
+ actually produces). The decoded PCM size is bounded above by
+ `gop_audio_compressed × 64` (a generous but finite headroom for
+ compressed-vs-uncompressed ratios) and below by the lockstep math
+ `Σ floor((n+1)·R) − floor(n·R)` cumulative-minimum the header's rational
+ framerate derives (the sum MUST equal `gop_audio_uncompressed / bytes_per_sample`
+ for a non-codec-None file — the R.8 surplus-tail rule applies to the
+ last frame of the file if a single-sample residual remains). **Frame-count
+ sanity:** the GOPBlock's `frame_count` MUST be > 0 (an empty GOP is
+ malformed) and is bounded above by the encoder's reported `--keyframe-interval`
+ (or, for the trailing GOP, by the remainder when the total frame count
+ isn't a multiple of `K`). **Audio codec = None:** when `AudioCodec` is
+ `0x00` in the header, `gop_audio_compressed` and `gop_audio_uncompressed`
+ MUST both be `0` in every GOPBlock, and `gop_audio_payload` is absent.
+ Never `read_to_end` into an unbounded buffer (guards against decompression
+ bombs).
 * Validate footer index offsets are in-bounds and monotonically increasing before
-  trusting them.
+ trusting them.
 * A per-frame or whole-stream CRC mismatch is a hard read error (corruption /
-  bitrot detected), not a warning. The checksum is **CRC-32C (Castagnoli
-  polynomial)** — same 4-byte footprint as IEEE CRC-32 but with stronger error
-  detection and a single-instruction hardware path on x86-64 (SSE4.2) and ARMv8,
-  so verifying every frame is effectively free in the native decode loop.
+ bitrot detected), not a warning. The checksum is **CRC-32C (Castagnoli
+ polynomial)** — same 4-byte footprint as IEEE CRC-32 but with stronger error
+ detection and a single-instruction hardware path on x86-64 (SSE4.2) and ARMv8,
+ so verifying every frame is effectively free in the native decode loop.
 
 ---
 
@@ -451,11 +451,11 @@ uses **row-major, top-to-bottom, left-to-right** scan order — pixel index
 
 | `PixelFormat` | Format byte (`0x0A`) | `bpp` | bytes / pixel | Keyframe body shape (post-decompression, post-flags byte, post-palette if any) |
 |---|---|---|---|---|
-| `Pal8`        | `0x08` | 8  | 1 | `[n index bytes]` — single plane (planar step is the identity); conditional PNG-Sub filter (see below). |
-| `Rgb555`      | `0x0F` | 15 | 2 | `[n × 2 bytes]` — packed; never planar, never Sub. |
-| `Rgb565`      | `0x10` | 16 | 2 | `[n × 2 bytes]` — packed; never planar, never Sub. |
-| `Rgb888`      | `0x18` | 24 | 3 | `[R plane][G plane][B plane]` — each plane `width × height` bytes, row-major; conditional PNG-Sub per plane. |
-| `Xrgb8888`    | `0x20` | 32 | 4 | `[R plane][G plane][B plane]` — **X channel dropped**: body is `3n` bytes, **not** `4n`. |
+| `Pal8` | `0x08` | 8 | 1 | `[n index bytes]` — single plane (planar step is the identity); conditional PNG-Sub filter (see below). |
+| `Rgb555` | `0x0F` | 15 | 2 | `[n × 2 bytes]` — packed; never planar, never Sub. |
+| `Rgb565` | `0x10` | 16 | 2 | `[n × 2 bytes]` — packed; never planar, never Sub. |
+| `Rgb888` | `0x18` | 24 | 3 | `[R plane][G plane][B plane]` — each plane `width × height` bytes, row-major; conditional PNG-Sub per plane. |
+| `Xrgb8888` | `0x20` | 32 | 4 | `[R plane][G plane][B plane]` — **X channel dropped**: body is `3n` bytes, **not** `4n`. |
 
 The `Rgb888` / `Xrgb8888` planar layout and the conditional `Sub` pre-filter
 apply to **keyframes only** and are governed by the inner keyframe flags byte
@@ -472,12 +472,12 @@ disk), not from the MSB — so on disk `[byte0, byte1] = [LSB, MSB]`.
 
 **RGB555** (`PixelFormat::Rgb555 = 0x0F`, 15 bits used, bit 15 ignored):
 
-| Bits   | Channel | Levels |
+| Bits | Channel | Levels |
 |--------|---------|--------|
-| 0..4   | Blue    | 32     |
-| 5..9   | Green   | 32     |
-| 10..14 | Red     | 32     |
-| 15     | unused  | n/a    |
+| 0..4 | Blue | 32 |
+| 5..9 | Green | 32 |
+| 10..14 | Red | 32 |
+| 15 | unused | n/a |
 
 Channel extraction reads `u16 = u16::from_le_bytes([chunk[0], chunk[1]])`
 then computes `((p >> 10) & 0x1F)` for red, `((p >> 5) & 0x1F)` for green,
@@ -489,11 +489,11 @@ comment calls it `bit 15 ignored`).
 
 **RGB565** (`PixelFormat::Rgb565 = 0x10`, all 16 bits used):
 
-| Bits   | Channel | Levels |
+| Bits | Channel | Levels |
 |--------|---------|--------|
-| 0..4   | Blue    | 32     |
-| 5..10  | Green   | 64     |
-| 11..15 | Red     | 32     |
+| 0..4 | Blue | 32 |
+| 5..10 | Green | 64 |
+| 11..15 | Red | 32 |
 
 Channel extraction: `((p >> 11) & 0x1F)` for red, `((p >> 5) & 0x3F)` for
 green, `(p & 0x1F)` for blue (`zmbv-core/src/decode.rs::raw_to_rgba`, the
@@ -507,19 +507,19 @@ upscaling preserves MSB-anchor fidelity via bit replication
 (`zmbv-core/src/decode.rs::raw_to_rgba`):
 
 * `Pal8`: R/G/B come from `palette[idx * 3]`, `palette[idx * 3 + 1]`,
-  `palette[idx * 3 + 2]`. Alpha = `0xFF`.
+ `palette[idx * 3 + 2]`. Alpha = `0xFF`.
 * `RGB555`: each 5-bit channel `c` expands to `(c << 3) | (c >> 2)`.
-  Replicates the top 3 bits onto the bottom 3, so the 32 levels spread
-  across all 256 with stride 8 — 5→8 expansion is bit-perfect.
+ Replicates the top 3 bits onto the bottom 3, so the 32 levels spread
+ across all 256 with stride 8 — 5→8 expansion is bit-perfect.
 * `RGB565`: red and blue use the same `(c << 3) | (c >> 2)` (5→8); green
-  uses `(c << 2) | (c >> 4)` (6→8).
+ uses `(c << 2) | (c >> 4)` (6→8).
 * `RGB888`: keyframe body is planar-RGB; `deplanarize_pixels` writes BGR
-  output to `prev_frame`, and `raw_to_rgba` swaps to RGBA on export.
-  Alpha = `0xFF`.
+ output to `prev_frame`, and `raw_to_rgba` swaps to RGBA on export.
+ Alpha = `0xFF`.
 * `XRGB8888`: same as RGB888, except `prev_frame` byte 3 (the X slot) is
-  always `0` on write and is dropped — alpha on output is `0xFF`, X is
-  discarded. `raw_to_rgba`'s 32-bit arm's `// A (discard X)` comment
-  documents the contract.
+ always `0` on write and is dropped — alpha on output is `0xFF`, X is
+ discarded. `raw_to_rgba`'s 32-bit arm's `// A (discard X)` comment
+ documents the contract.
 
 **Why "5 → 6 → 8" (informative only).** The naming progression
 `RGB555 → RGB565 → RGB888` represents direct-colour **depth**: RGB555 stores
@@ -536,21 +536,21 @@ chroma plane decimation, not per-channel bit depth.
 After decompression, the inner byte stream is:
 
 ```text
-Offset 0:    Frame Flags byte
-             bit 0 — KEYFRAME     (1 = full framebuffer snapshot, 0 = delta)
-             bit 1 — HAS_PALETTE  (1 = next 768 bytes are a 256×RGB palette)
-             bit 2 — SUB_FILTER   (1 = pixel body is planar+Sub-filtered — see §3.4)
-             bits 3-7 — reserved
+Offset 0: Frame Flags byte
+ bit 0 — KEYFRAME (1 = full framebuffer snapshot, 0 = delta)
+ bit 1 — HAS_PALETTE (1 = next 768 bytes are a 256×RGB palette)
+ bit 2 — SUB_FILTER (1 = pixel body is planar+Sub-filtered — see §3.4)
+ bits 3-7 — reserved
 
 If HAS_PALETTE (pal8 keyframes only):
-  768 bytes of palette (256 entries × 3 bytes = R, G, B).
+ 768 bytes of palette (256 entries × 3 bytes = R, G, B).
 
 If KEYFRAME:
-  width × height × bytes_per_pixel bytes of raw pixel data.
-  For pre-filtered formats (see **Keyframe Pixel Pre-Filter** below), this is the planar (± Sub-filtered) body.
+ width × height × bytes_per_pixel bytes of raw pixel data.
+ For pre-filtered formats (see **Keyframe Pixel Pre-Filter** below), this is the planar (± Sub-filtered) body.
 
 Else (DELTA):
-  Block-by-block opcode stream — see §3.3.2 below.
+ Block-by-block opcode stream — see §3.3.2 below.
 ```
 
 ### Delta Opcode Stream
@@ -558,22 +558,22 @@ Else (DELTA):
 The delta body is processed block-by-block, top-to-bottom then left-to-right, in
 blocks of `bw × bh` pixels:
 
-| BPP     | bw  | bh  | Block Pixels | Bytes/Block       |
+| BPP | bw | bh | Block Pixels | Bytes/Block |
 |---------|-----|-----|-------------|--------------------|
-| 8       | 8   | 8   | 64          | 64 × bppb         |
-| 15,16   | 4   | 4   | 16          | 32 (bppb = 2)     |
-| 24      | 4   | 4   | 16          | 48 (bppb = 3)     |
-| 32      | 4   | 4   | 16          | 64 (bppb = 4)     |
+| 8 | 8 | 8 | 64 | 64 × bppb |
+| 15,16 | 4 | 4 | 16 | 32 (bppb = 2) |
+| 24 | 4 | 4 | 16 | 48 (bppb = 3) |
+| 32 | 4 | 4 | 16 | 64 (bppb = 4) |
 
 Each block is one byte of **opcode**, followed by opcode-specific payload:
 
-| Opcode | Name           | Payload |
+| Opcode | Name | Payload |
 |--------|----------------|---------|
-| `0x00` | SKIP           | None — destination block left unchanged from previous frame. |
-| `0x01` | MOTION_VECTOR  | 2 signed bytes `(dx+128, dy+128)` — read a bw×bh block from the **previous** frame at offset `(bx+dx, by+dy)` and write it to `(bx, by)`. Source must be entirely within [0,width)×[0,height); out-of-bounds sources are silently skipped. |
-| `0x02` | XOR_DELTA      | `u16 LE record_count`, then `record_count × [u16 LE pixel_index, bppb bytes of new pixel value]`. Each record replaces one pixel within the block: `pixel_index` is block-local (0..bw×bh-1), the pixel bytes are the **absolute** new value (not an XOR mask). Records may appear in any order. |
-| `0x03` | RAW            | `bw × bh × bppb` bytes of raw pixel data — destination block replaced in full, clipped at right and bottom edges for non-block-aligned dimensions. |
-| `0x04` | RESERVED       | LZ-compressed raw (DOSBox/FFmpeg rare path). Rejected as a hard error by the decoder. |
+| `0x00` | SKIP | None — destination block left unchanged from previous frame. |
+| `0x01` | MOTION_VECTOR | 2 signed bytes `(dx+128, dy+128)` — read a bw×bh block from the **previous** frame at offset `(bx+dx, by+dy)` and write it to `(bx, by)`. Source must be entirely within [0,width)×[0,height); out-of-bounds sources are silently skipped. |
+| `0x02` | XOR_DELTA | `u16 LE record_count`, then `record_count × [u16 LE pixel_index, bppb bytes of new pixel value]`. Each record replaces one pixel within the block: `pixel_index` is block-local (0..bw×bh-1), the pixel bytes are the **absolute** new value (not an XOR mask). Records may appear in any order. |
+| `0x03` | RAW | `bw × bh × bppb` bytes of raw pixel data — destination block replaced in full, clipped at right and bottom edges for non-block-aligned dimensions. |
+| `0x04` | RESERVED | LZ-compressed raw (DOSBox/FFmpeg rare path). Rejected as a hard error by the decoder. |
 
 **Edge blocks.** Frames whose dimensions are not a multiple of the block size
 have partial blocks at the right and bottom edges. The decoder clips writes on
@@ -603,8 +603,8 @@ separated or Sub-filtered byte-wise.
 byte position — for these formats, one plane per colour channel:
 
 ```text
-RGB888    : [plane 0: every pixel's byte 0][plane 1: byte 1][plane 2: byte 2]
-XRGB8888  : [plane 0][plane 1][plane 2][plane 3]
+RGB888 : [plane 0: every pixel's byte 0][plane 1: byte 1][plane 2: byte 2]
+XRGB8888 : [plane 0][plane 1][plane 2][plane 3]
 ```
 
 Each plane is `width × height` bytes in row-major order. Planar is mandatory and
@@ -682,12 +682,12 @@ bytes ARE hard-rejected via the `UnknownPixelFormat`,
 silently allowed. The spec contract stated here is the intent;
 tightening the validation is a follow-up hardening task.
 
-**E3 — FLAC per-GOP framing overhead (post-O.9b).** Each GOPBlock's
+**E3 — FLAC per-GOP framing overhead (current GOP-atomic).** Each GOPBlock's
 `gop_audio_payload` carries exactly one FLAC stream (see the Audio-Slice
 Semantics section above) with a single `fLaC` magic (4 bytes) + mandatory
 STREAMINFO metadata block (~38 bytes payload) + its own per-stream frame
 headers. The fixed per-GOP cost is **~42 bytes** — down from
-~`42 * frame_count` bytes under the pre-O.9b per-frame layout. At the
+~`42 * frame_count` bytes under the legacy per-frame per-frame layout. At the
 default 60 fps / `K = 600` GOP interval, that’s **~70 bytes/s** of
 constant-rate overhead — rather than the **~2.0–2.5 KiB/s** that
 the prior per-frame layout paid at the same `K = 600`. This per-GOP
@@ -716,7 +716,7 @@ Per `zmbv-core/src/header.rs::ZmbzHeader::read`, `audio_channels` /
 `InvalidAudioParams`. The lockstep invariant is preserved intra-GOP:
 per-frame PCM boundaries are the deterministic
 `floor((n+1)*R) - floor(n*R)` math from the header's rational framerate
-(post-O.9b; per-frame audio slices are no longer on disk, so no need for
+(current GOP-atomic; per-frame audio slices are no longer on disk, so no need for
 per-frame A/V coupling). The exact rational framerate carried at
 `Header.Framerate.num/den` (offset `0x12`–`0x1A`, u32 + u32 LE) is what
 makes the lockstep model viable: with the header math, A/V sync is
@@ -731,14 +731,14 @@ undefined-looking parsing downstream. Two interpretations of the field,
 both verified in `zmbv-core/src/footer.rs::parse_from_end`:
 
 * **`0`** — still-streaming. The writer does not yet know the final
-  count; the parser reads every entry actually on disk via its
-  `if declared_count == 0 { max_entries as u32 }` branch
-  (`zmbv-core/src/footer.rs:117`). Readers prefer the
-  footer-index-derived count over the header field when they disagree.
+ count; the parser reads every entry actually on disk via its
+ `if declared_count == 0 { max_entries as u32 }` branch
+ (`zmbv-core/src/footer.rs:117`). Readers prefer the
+ footer-index-derived count over the header field when they disagree.
 * **`> 0`** — an explicit finite frame count. The parser uses
-  `(declared_count as usize).min(max_entries)` to clamp to what's on
-  disk and surfaces `FooterIndexWrongCount` if `declared ≠ entries-read`
-  (`zmbv-core/src/footer.rs:143`).
+ `(declared_count as usize).min(max_entries)` to clamp to what's on
+ disk and surfaces `FooterIndexWrongCount` if `declared ≠ entries-read`
+ (`zmbv-core/src/footer.rs:143`).
 
 **Authority rule:** the footer-index count is authoritative; the header
 field is informational (covers the case where the writer back-patched

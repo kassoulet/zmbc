@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use crate::container_block::{read_container_block, ContainerBlock};
@@ -26,9 +27,9 @@ use crate::header::{ZmbzHeader, HEADER_SIZE};
 /// let file = File::open("demo.zmbc").unwrap();
 /// let mut reader = ZmbcReader::new(file).unwrap();
 /// println!("{}×{} @ {:.4} Hz", reader.header().width, reader.header().height,
-///          reader.header().framerate.hz());
+/// reader.header().framerate.hz());
 /// while let Some(frame) = reader.next_frame().unwrap() {
-///     // decode frame.video_payload / frame.audio_payload
+/// // decode frame.video_payload / frame.audio_payload
 /// }
 /// ```
 pub struct ZmbzReader<R: Read + Seek> {
@@ -103,7 +104,7 @@ impl<R: Read + Seek> ZmbzReader<R> {
     /// Read the next [`ContainerBlock`] from the stream.
     ///
     /// Each call returns one container unit on disk — either a
-    /// pre-O.9b [`crate::FrameBlock`] (13-byte lead-in + video/audio
+    /// legacy per-frame [`crate::FrameBlock`] (13-byte lead-in + video/audio
     /// payloads) or an O.9b [`crate::GopBlock`] (29-byte lead-in +
     /// per-GOP video/audio blobs). Dispatch happens inside
     /// [`read_container_block`] based on bit 2 of byte 0.

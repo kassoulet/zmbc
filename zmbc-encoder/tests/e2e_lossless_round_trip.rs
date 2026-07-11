@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! End-to-end lossless round-trip regression guard for RGB565 sources —
 //! walks the entire `zmbc-encoder --from-video` pipeline against a
 //! known-good ffmpeg reference and asserts byte-exact equality.
@@ -9,24 +10,24 @@
 //! quantization), the pipeline:
 //!
 //! 1. Decode fixture via `ffmpeg -c copy` → stream-copy preserves the
-//!    source byte-for-byte. (We can't `-frames:v 1` the source through
-//!    `paletteuse` for RGB; `paletteuse` is a pal8-only filter. For
-//!    RGB16/24/32 the source's `rawvideo pix_fmt rgb565le` decode is
-//!    already lossless.)
+//! source byte-for-byte. (We can't `-frames:v 1` the source through
+//! `paletteuse` for RGB; `paletteuse` is a pal8-only filter. For
+//! RGB16/24/32 the source's `rawvideo pix_fmt rgb565le` decode is
+//! already lossless.)
 //! 2. Walk every ContainerBlock via `SeekableZmbcReader::next_frame`,
-//!    decode via `ZmbvDecoder::decode_gop_atomic` (O.9b per-GOP-atomic),
-//!    picking out the decoded frame at each of N evenly-spaced indices.
+//! decode via `ZmbvDecoder::decode_gop_atomic` (O.9b per-GOP-atomic),
+//! picking out the decoded frame at each of N evenly-spaced indices.
 //! 3. **Inverse-map the decoded RGBA8888 back to raw RGB565le** via the
-//!    bit-replication property of `zmbv_core::raw_to_rgba`:
-//!    `R5 = R8 >> 3`, `G6 = G8 >> 2`, `B5 = B8 >> 3` recover the
-//!    source's top-channel bits exactly because `(R5 << 3) | (R5 >> 2)`
-//!    leaves the top 5 bits of R8 unchanged. The decoded RGBA bytes
-//!    therefore admit a unique inverse RGBA→RGB565 mapping, and a
-//!    bytematch against the reference is equivalent to a full-pipeline
-//!    identity proof.
+//! bit-replication property of `zmbv_core::raw_to_rgba`:
+//! `R5 = R8 >> 3`, `G6 = G8 >> 2`, `B5 = B8 >> 3` recover the
+//! source's top-channel bits exactly because `(R5 << 3) | (R5 >> 2)`
+//! leaves the top 5 bits of R8 unchanged. The decoded RGBA bytes
+//! therefore admit a unique inverse RGBA→RGB565 mapping, and a
+//! bytematch against the reference is equivalent to a full-pipeline
+//! identity proof.
 //! 4. Compare reference vs inverse-mapped decode byte-exact. Any
-//!    divergence surfaces immediately as a CRC mismatch with the
-//!    exact differing byte index.
+//! divergence surfaces immediately as a CRC mismatch with the
+//! exact differing byte index.
 //!
 //! # Why compare RGB565le, not RGBA8888
 //!
@@ -43,18 +44,18 @@
 //! # Inputs and outputs
 //!
 //! - **Fixture**: `zmbc-encoder/test-fixtures/generated/<name>.mkv`
-//!   (multiple fixtures are tested; see `E2E_FIXTURES` below).
+//! (multiple fixtures are tested; see `E2E_FIXTURES` below).
 //! - **Report**: `target/e2e_lossless_report.html`. Always written.
-//!   Compared PNGs use base64-embedded PNGs (no external assets).
+//! Compared PNGs use base64-embedded PNGs (no external assets).
 //!
 //! # Permissions
 //!
 //! - Skips (with `eprintln! SKIPPING`) when ffmpeg / ffprobe / cargo
-//!   is missing or the fixtures are absent. CI without these tools
-//!   still passes.
+//! is missing or the fixtures are absent. CI without these tools
+//! still passes.
 //! - On success, prints `OK` per fixture with CRC and pixel counts.
 //! - On failure, prints a clear `FAIL` with first diverging byte and
-//!   keeps the report on disk for inspection.
+//! keeps the report on disk for inspection.
 //!
 //! Run:
 //! ```text
@@ -423,7 +424,7 @@ struct DecodedFrameMeta {
 }
 
 /// Walk every ContainerBlock in `.zmbc`, dispatch Frame vs GOP via
-/// the O.9b polymorphic read API, and emit one entry per_frame_index.
+/// the GOP-atomic polymorphic read API, and emit one entry per_frame_index.
 /// Returns the decoded RGBA in frame order; caller filters by index
 /// for the comparison set.
 fn decode_all_frames(zmbc_path: &Path) -> (zmbv_core::ZmbzHeader, Vec<DecodedFrameMeta>) {
@@ -531,8 +532,8 @@ fn rgba_to_bgra_xrgb(rgba: &[u8]) -> Vec<u8> {
 /// - `n == 1` → `[0]`.
 /// - `total <= n` → `[0, total)` (every index once).
 /// - `n >= 2` → first and last are pinned, the rest are evenly
-///   distributed (`step = (total - 1) / (n - 1)`; indices are
-///   `0, step, 2*step, …, (n-1)*step == total-1`).
+/// distributed (`step = (total - 1) / (n - 1)`; indices are
+/// `0, step, 2*step, …, (n-1)*step == total-1`).
 fn evenly_spaced_indices(total: u32, n: usize) -> Vec<u32> {
     if total == 0 || n == 0 {
         return Vec::new();
@@ -1082,7 +1083,7 @@ fn extract_all_raw_frames(fixture: &Path, pix_fmt: &str) -> Vec<u8> {
 }
 
 /// Render the full source to a numbered-PNG directory
-/// `000.png, 001.png, ...` via a single ffmpeg call. The output
+/// `000.png, 001.png,...` via a single ffmpeg call. The output
 /// directory uses a per-test-process name to avoid concurrent-run
 /// collisions. Caller is responsible for `remove_dir_all` after
 /// building the report.

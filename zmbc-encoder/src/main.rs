@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -69,9 +70,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Pack source captures into a .zmbc file.
+    /// Pack source captures into a.zmbc file.
     Pack {
-        /// Origin video file (mp4 / mkv / avi / ...). When set, the CLI
+        /// Origin video file (mp4 / mkv / avi /...). When set, the CLI
         /// spawns `ffmpeg` and `ffprobe` and auto-detects
         /// width / height / framerate / pixel format / audio.
         /// Audio is encoded in-process via `flacenc`.
@@ -89,7 +90,7 @@ enum Commands {
         #[arg(short, long, value_name = "BIN", conflicts_with = "from_video")]
         input: Option<String>,
 
-        /// Output .zmbc path.
+        /// Output.zmbc path.
         #[arg(short, long)]
         output: String,
 
@@ -124,7 +125,7 @@ enum Commands {
         /// Force palette-8 bit depth even when the source isn't a 256-color
         /// video. Quantizing a high-color source to 256 colors is LOSSY;
         /// this flag is a footgun opt-in. Use only on real 8-bit captures
-        /// (e.g. DOSBox .avi recordings). Implies `--from-video`.
+        /// (e.g. DOSBox.avi recordings). Implies `--from-video`.
         #[arg(long, conflicts_with_all = ["input", "pixel_format"], requires = "from_video")]
         force_pal8: bool,
 
@@ -134,7 +135,7 @@ enum Commands {
 
         /// Suppress footer-index emission (default = on). Without the
         /// footer, downstream consumers cannot use random-access
-        /// `seek_to_frame` on the resulting .zmbc. Useful only when the
+        /// `seek_to_frame` on the resulting.zmbc. Useful only when the
         /// target is pipe-to-transcode or when matching a legacy
         /// pre-footer writer.
         #[arg(long)]
@@ -164,9 +165,9 @@ enum Commands {
         report: Option<String>,
     },
 
-    /// Display header info for a .zmbc file.
+    /// Display header info for a.zmbc file.
     Info {
-        /// Path to the .zmbc file.
+        /// Path to the.zmbc file.
         #[arg(short, long)]
         input: String,
 
@@ -247,8 +248,8 @@ fn main() {
     }
 }
 
-/// Compute the cumulative byte offset of GOP entry `idx` in the post-O.9
-/// per-GOP index.  Each entry stores the on-disk size of one GOP unit;
+/// Compute the cumulative byte offset of GOP entry `idx` in the current GOP-atomic
+/// per-GOP index. Each entry stores the on-disk size of one GOP unit;
 /// the absolute offset is `HEADER_SIZE + sum of preceding entry sizes`.
 fn gop_offset(entries: &[IndexEntry], idx: usize) -> u64 {
     zmbv_core::header::HEADER_SIZE as u64
@@ -508,8 +509,8 @@ fn run_info_footer_details<W: Write>(path: &str, w: &mut W) -> Result<(), String
 ///
 /// The CRC domain is `header || each_container_block_serialized_bytes`
 /// per SPEC §2 — same as what `FooterIndexTracker` accumulates at
-/// write time. Post-O.9b, [`read_container_block`] dispatches between
-/// pre-O.9b [`FrameBlock`]s and O.9b [`GopBlock`]s based on the
+/// write time. current GOP-atomic, [`read_container_block`] dispatches between
+/// legacy per-frame [`FrameBlock`]s and O.9b [`GopBlock`]s based on the
 /// `GOP_BLOCK` bit of byte 0. Each block is serialised back to its
 /// canonical wire bytes via its `write()` method. Any silent
 /// corruption in the per-block data surfaces as a per-block CRC
@@ -785,7 +786,7 @@ fn keyframe_interval_frames(explicit: usize, framerate: Framerate) -> usize {
 /// factors ≥ 2 (1× is native).
 ///
 /// Common DOS resolutions checked:
-///   320×200, 320×240, 320×400, 360×240, 640×400, 640×480
+/// 320×200, 320×240, 320×400, 360×240, 640×400, 640×480
 fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
     const DOS_RES: [(u16, u16); 6] = [
         (320, 200),
@@ -813,7 +814,7 @@ fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
 /// [`PAR_SQUARE`] for everything else.
 ///
 /// This is the **single source of truth** for the auto-detect rule
-/// (task T.7 follow-up). Both the `--from-video` path
+///. Both the `--from-video` path
 /// ([`write_zmbc_reencode`]) and the legacy `--input` path
 /// ([`run_encode_from_flat`]) call it, so a future bug in the rule
 /// surfaces in both paths uniformly and the round-trip regression
@@ -1877,15 +1878,15 @@ fn compress_zlib_or_zstd(
 }
 
 /// Splice the per-frame FLAC slices of one GOP into ONE continuous FLAC
-/// stream per the O.9b spec (see `docs/FORMAT.md` Audio-Slice Semantics).
+/// stream per the GOP-atomic spec (see `docs/FORMAT.md` Audio-Slice Semantics).
 /// Algorithm:
 /// 1. Decode each per-frame FLAC slice to PCM (via claxon).
 /// 2. Concatenate the PCM buffers (per-frame boundaries are NOT preserved
-///    on disk — the decoder re-derives them from the header's rational
-///    framerate + `audio_sample_rate` via R.8's floor math).
+/// on disk — the decoder re-derives them from the header's rational
+/// framerate + `audio_sample_rate` via R.8's floor math).
 /// 3. Re-encode as ONE FLAC stream via the existing flacenc encoder.
 /// 4. Compress the FLAC stream with zlib or zstd (same [`CompressionType`]
-///    the GOP video stream uses).
+/// the GOP video stream uses).
 ///
 /// Returns a [`GopAudioStream`] ready to be combined with a [`GopVideoStream`]
 /// via [`GopBlock::with_audio`]. Empty input → empty `GopAudioStream`
@@ -2611,8 +2612,8 @@ static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Process-global registry of every live `TempDir` path. Inserted on
 /// `TempDir::new`; removed-and-cleaned by exactly one of:
-///   * [`Drop for TempDir`] (the handle fell out of scope)
-///   * [`install_temp_signal_handlers`]'s watcher thread (SIGINT et al)
+/// * [`Drop for TempDir`] (the handle fell out of scope)
+/// * [`install_temp_signal_handlers`]'s watcher thread (SIGINT et al)
 ///
 /// `.remove(&path)` returns `true` for the caller that "wins" the
 /// race; the loser observes `false` and silently bails so concurrent
@@ -2979,7 +2980,7 @@ impl FooterIndexTracker {
         Ok(())
     }
 
-    /// Record one [`GopBlock`] for the post-O.9b wire format: serialize
+    /// Record one [`GopBlock`] for the current GOP-atomic wire format: serialize
     /// the block to a private `Vec` (independent of the file position)
     /// so the CRC-32C domain stays `header || every GopBlock`. Push one
     /// [`IndexEntry`] per GOP (the entry stores the on-disk byte size of
@@ -3460,7 +3461,7 @@ mod tests {
 
     /// Build a `frames * (pixel_bytes + suffix)` byte buffer where
     /// each `pixel_bytes`-byte prefix is a known per-frame pattern
-    /// (frame index `[0, 1, 2, ...]` per byte) and the trailing
+    /// (frame index `[0, 1, 2,...]` per byte) and the trailing
     /// `suffix` bytes are distinct padding (0xFF). Used to verify that
     /// `split_raw_frames` extracts only the leading `pixel_bytes` per
     /// frame and discards the suffix.
@@ -3988,7 +3989,7 @@ mod tests {
         }
     }
 
-    /// Build a tiny .zmbc with a real footer, return its path.
+    /// Build a tiny.zmbc with a real footer, return its path.
     fn build_zmbc_with_footer(prefix: &str) -> (TempDir, TempDir, PathBuf) {
         let video_frames: Vec<&[u8]> = vec![&[0xAA; 16], &[0xBB; 16], &[0xCC; 16], &[0xDD; 16]];
         let video_bin = {
@@ -4488,7 +4489,7 @@ mod tests {
     /// Build a synthetic 16-bpp DOSBox-style ZMBV keyframe chunk set for
     /// the validate-resolution / decode-consistency tests. Each chunk is:
     /// `[flags=0x01, ver_lo=0, ver_hi=1, comp=1, fmt=6, bw=8, bh=8,
-    ///  zlib(raw_pixels_le)]` — the wire format consumed by
+    /// zlib(raw_pixels_le)]` — the wire format consumed by
     /// `zmbv_core::ZmbzDecoder::decode` in the FH.2 streaming inflater.
     /// Body contains only raw RGB565 little-endian pixel bytes (no in-band
     /// flags byte; the decoder reads flags / preamble zmbc_out-of-band).
@@ -4505,7 +4506,7 @@ mod tests {
     /// on the compressed bytes). The decompressed layout is:
     ///
     /// ```text
-    /// [0x01] flags        (keyframe; no 0x02 since bpp=16 has no palette)
+    /// [0x01] flags (keyframe; no 0x02 since bpp=16 has no palette)
     /// [w*h*2 raw RGB565 little-endian pixel bytes]
     /// ```
     ///

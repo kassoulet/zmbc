@@ -28,7 +28,7 @@ byte domain `gop_video_payload ‖ gop_audio_payload` (`gop_crc32c`) and
 across the GOP's K frames (typically 12–25% tighter than per-frame
 compression on screencast content). The per-frame lead-in / per-frame
 CRC / per-frame compressor-reset shape described in older revisions is
-**superseded**. See [task O.9b](./TASKS.md#o9b) in `TASKS.md` for the
+**superseded**. See in `` for the
 breaking-change rationale and the encoder-buffer trade-off.
 
 The O.9 `KeyframeFrameBlock + N − 1 DeltaFrameBlock` intermediate shape is
@@ -43,11 +43,11 @@ the block itself (no need to count inter-block units). Per-frame
 audio boundaries are computed at decode time from the header's exact
 rational framerate (`num/den`) and the `AudioSampleRate` via the
 deterministic floor math `floor((n+1) · R) − floor(n · R)` (locked at
-task R.8); **no on-disk audio-offset table is needed**. CRC-32C is
+; **no on-disk audio-offset table is needed**. CRC-32C is
 computed over `(gop_video_payload ‖ gop_audio_payload)` — one uniform
 CRC per GOP. FLAC-per-frame header overhead (~2.0–2.5 KiB/s at 50–60
 fps) drops to ~70 B/s at the default GOP interval (`round(10 × fps)`,
-K = 600 at 60 fps). See [task O.9b](./TASKS.md#o9b) in `TASKS.md` for
+K = 600 at 60 fps). See in `` for
 the breaking-change rationale and the decoder-simplicity gain.
 
 The `.zmbc` format is **self-describing** (pixel format, audio parameters, and exact
@@ -64,7 +64,7 @@ The format is **unreleased WIP**: it is redefined in place and the `Version` fie
 stays `1`. There are no back-compatibility shims for older `.zmbc` files —
 per-GOP atomicity is a breaking change for any older-tool-produced files, but no
 production data is at risk because the format is unreleased WIP per the rationale
-above and [`TASKS.md` §O.9](./TASKS.md#o9).
+above and `` §O.9.
 
 > **Full format specification** — header layout, **GOP block layout**
 > (exactly one `GOPBlock` per GOP), per-GOP
@@ -110,32 +110,32 @@ The pipeline is gated by a fail-fast toolchain that catches regressions
 *before* they reach `main` and *before* CI wastes minutes compiling:
 
 * **GitHub Actions CI (`.github/workflows/ci.yml`)** — runs on every push to
-  `main` and every pull request. Step order is deliberately cheap-first so a
-  lint or formatting regression blocks the run before the slow compilation
-  steps even start:
-  1. `cargo clippy --workspace --all-targets -- -D warnings` — every
-     workspace target (lib + bin + tests + examples + benches) must be
-     clippy-clean. A dead field, unused import, or new public codec
-     primitive with `too_many_arguments` is caught here, not at code review.
-  2. `cargo fmt --all -- --check` — every workspace member must be
-     rustfmt-clean. A formatting regression is caught here, not in a
-     noisy diff at review time.
-  3. `cargo build --workspace --all-targets` — compiles every target so a
-     broken `#[cfg(test)]` helper surfaces as a compile error, not a
-     mysterious test-suite skip downstream.
-  4. `cargo test --workspace` — runs every test target the build step
-     just compiled.
+ `main` and every pull request. Step order is deliberately cheap-first so a
+ lint or formatting regression blocks the run before the slow compilation
+ steps even start:
+ 1. `cargo clippy --workspace --all-targets -- -D warnings` — every
+ workspace target (lib + bin + tests + examples + benches) must be
+ clippy-clean. A dead field, unused import, or new public codec
+ primitive with `too_many_arguments` is caught here, not at code review.
+ 2. `cargo fmt --all -- --check` — every workspace member must be
+ rustfmt-clean. A formatting regression is caught here, not in a
+ noisy diff at review time.
+ 3. `cargo build --workspace --all-targets` — compiles every target so a
+ broken `#[cfg(test)]` helper surfaces as a compile error, not a
+ mysterious test-suite skip downstream.
+ 4. `cargo test --workspace` — runs every test target the build step
+ just compiled.
 * **Prek precommit hooks (`.pre-commit-config.yaml`)** — mirrors the
-  cheap CI gates locally so the same regressions are caught before `git
-  push`. Prek (a Rust-native, drop-in replacement for the Python
-  `pre-commit` framework) runs two local hooks on every commit:
-  * `cargo fmt --all -- --check`
-  * `cargo clippy --workspace --all-targets -- -D warnings`
+ cheap CI gates locally so the same regressions are caught before `git
+ push`. Prek (a Rust-native, drop-in replacement for the Python
+ `pre-commit` framework) runs two local hooks on every commit:
+ * `cargo fmt --all -- --check`
+ * `cargo clippy --workspace --all-targets -- -D warnings`
 
-  Hooks for `cargo test` and `cargo build` are deliberately **excluded**
-  from the precommit set because they are too slow for a commit-time
-  gate; those continue to run in CI only. Setup is one-time per clone:
-  `cargo install --locked prek && prek install`.
+ Hooks for `cargo test` and `cargo build` are deliberately **excluded**
+ from the precommit set because they are too slow for a commit-time
+ gate; those continue to run in CI only. Setup is one-time per clone:
+ `cargo install --locked prek && prek install`.
 
 The rule is symmetric: a lint or format regression that would fail in
 CI must also fail locally before the commit lands, so the developer
@@ -147,7 +147,7 @@ loop and the CI loop agree on what “clean” means.
 
 ### Phase 1: Native Prototyping & Bootstrap ✅
 
-1. Stand up the **ffmpeg-based ingestion** pipeline in `zmbv-pack` (NEW — see `TASKS.md` §1.3.1): detect `ffmpeg`/`ffprobe` at runtime, accept arbitrary origin containers, re-encode through the ZMBV codec, slice FLAC audio per frame, and feed both streams into the existing `.zmbc` lockstep writer. This makes `zmbv-pack` self-contained for Phase 1 and removes the manual flat-binary step.
+1. Stand up the **ffmpeg-based ingestion** pipeline in `zmbv-pack` (NEW — see `` §1.3.1): detect `ffmpeg`/`ffprobe` at runtime, accept arbitrary origin containers, re-encode through the ZMBV codec, slice FLAC audio per frame, and feed both streams into the existing `.zmbc` lockstep writer. This makes `zmbv-pack` self-contained for Phase 1 and removes the manual flat-binary step.
 2. Write the initial `zmbv-pack` parser to generate `.zmbc` files using `Compression Type 0x00` (Zlib pass-through) and frame-locked FLAC audio streams.
 3. Build the desktop player in `egui`, handling native flat-binary block reading, video block decoding, and direct texture array allocation.
 4. Verify perfect reproduction against reference files for non-standard screens (e.g., 320x200, 320x240, 384x272) ensuring zero screen tearing, interleaving anomalies, or timing drift.

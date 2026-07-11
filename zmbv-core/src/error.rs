@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Error types for ZMBZ parsing, decoding, encoding, and I/O operations.
 
 // All error variants for the `.zmbc` format plus historical
@@ -90,7 +91,7 @@ pub enum ZmbzError {
     /// `gop_crc32c` field stored in the keyframe block.
     ///
     /// Domain (in declared order): gop_video_payload ‖
-    /// keyframe_audio_payload ‖ delta_1_audio_payload ‖ ... ‖
+    /// keyframe_audio_payload ‖ delta_1_audio_payload ‖... ‖
     /// delta_n_audio_payload. Mismatch is a hard read error.
     GopChecksumMismatch {
         gop_index: u64,

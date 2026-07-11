@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! One [`GopBlock`] per GOP — see [`docs/FORMAT.md`](../docs/FORMAT.md).
 //!
 //! Per O.9b, the `.zmbc` v1 frame block is collapsed from the prior
@@ -11,16 +12,16 @@
 //!
 //! ## Lead-in byte layout (27 bytes, fixed)
 //!
-//! | Offset | Size | Field                    | Notes |
+//! | Offset | Size | Field | Notes |
 //! |--------|------|--------------------------|-------|
-//! | `0x00` | 1    | `flags` (u8, bit 0 = KF) | Container-layer keyframe marker (set on **every** GOPBlock — each GOP opens with a keyframe); bits 1–7 reserved (see E2) |
-//! | `0x01` | 4    | `gop_crc32c` (u32 LE)    | CRC-32C over `(gop_video_payload ‖ gop_audio_payload)`. Verified as a hard error at the GOP boundary. |
-//! | `0x05` | 4    | `gop_video_compressed`   | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
-//! | `0x09` | 4    | `gop_video_uncompressed` | u32 LE — pre-compression video size; also the §3.2 bomb cap |
-//! | `0x0D` | 4    | `keyframe_decompressed`  | u32 LE — within `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body |
-//! | `0x11` | 2    | `frame_count`            | u16 LE — number of video frames in this GOP (typically `K`, may vary for the trailing GOP). u16 caps at 65,535 frames per GOP — far above the practical maximum (~600). |
-//! | `0x13` | 4    | `gop_audio_compressed`   | u32 LE — bytes of the zlib/zstd-compressed GOP audio FLAC stream (`0` if `AudioCodec = None`) |
-//! | `0x17` | 4    | `gop_audio_uncompressed` | u32 LE — bytes of the decoded PCM (per-frame boundary computed at decode time via the header's rational framerate + `audio_sample_rate`; `0` if `AudioCodec = None`) |
+//! | `0x00` | 1 | `flags` (u8, bit 0 = KF) | Container-layer keyframe marker (set on **every** GOPBlock — each GOP opens with a keyframe); bits 1–7 reserved (see E2) |
+//! | `0x01` | 4 | `gop_crc32c` (u32 LE) | CRC-32C over `(gop_video_payload ‖ gop_audio_payload)`. Verified as a hard error at the GOP boundary. |
+//! | `0x05` | 4 | `gop_video_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
+//! | `0x09` | 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; also the §3.2 bomb cap |
+//! | `0x0D` | 4 | `keyframe_decompressed` | u32 LE — within `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body |
+//! | `0x11` | 2 | `frame_count` | u16 LE — number of video frames in this GOP (typically `K`, may vary for the trailing GOP). u16 caps at 65,535 frames per GOP — far above the practical maximum (~600). |
+//! | `0x13` | 4 | `gop_audio_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP audio FLAC stream (`0` if `AudioCodec = None`) |
+//! | `0x17` | 4 | `gop_audio_uncompressed` | u32 LE — bytes of the decoded PCM (per-frame boundary computed at decode time via the header's rational framerate + `audio_sample_rate`; `0` if `AudioCodec = None`) |
 //!
 //! Followed by `gop_video_compressed` bytes (one zlib/zstd stream
 //! spanning the GOP's keyframe + deltas concatenated uncompressed-
@@ -29,7 +30,7 @@
 //! `frame_count` per-frame PCM slices).
 //!
 //! **CRC domain:** `gop_video_payload ++ gop_audio_payload`. The
-//! O.9b layout eliminates the per-Δ audio slices (and their per-Δ
+//! GOP-atomic layout eliminates the per-Δ audio slices (and their per-Δ
 //! CRC contributions under the prior O.9 domain) in favour of one
 //! uniform CRC over the GOP's two concatenated compressed blobs.
 
@@ -88,7 +89,7 @@ pub struct GopAudioStream {
 
 /// One GOP's worth of bytes — exactly one `GopBlock` per GOP. Replaces the
 /// O.9 `KeyframeFrameBlock + (N − 1) DeltaFrameBlock`s shape (removed
-/// in the O.9b cleanup — superseded by GopBlock).
+/// in the GOP-atomic cleanup — superseded by GopBlock).
 ///
 /// **Invariant on parse:** the `gop_crc32c` field has been verified
 /// against the computed CRC-32C of
@@ -110,7 +111,7 @@ pub struct GopBlock {
     /// Number of video frames in this GOP (typically `K`, may vary for
     /// the trailing GOP). The reader learns each GOP's frame count from
     /// the block itself — no need to count inter-block units (there are
-    /// none on disk post-O.9b anyway). u16 caps at 65,535 — far above
+    /// none on disk current GOP-atomic anyway). u16 caps at 65,535 — far above
     /// the practical max (~600 at default 10s GOP on 60 fps).
     pub frame_count: u16,
     /// Audio side (`0` / empty if `AudioCodec = None`).
@@ -143,7 +144,7 @@ impl GopBlock {
     }
 
     /// True if this block's container-layer keyframe bit is set
-    /// (always true per the O.9b contract — every GOPBlock opens a
+    /// (always true per the GOP-atomic contract — every GOPBlock opens a
     /// GOP, and every GOP opens with a keyframe).
     pub fn is_keyframe(&self) -> bool {
         self.flags.is_keyframe()
@@ -179,16 +180,16 @@ impl GopBlock {
 ///
 /// Algorithm:
 /// 1. **Probe** — peek 1 byte. EOF before any byte returns
-///    `Ok(None)` (clean end-of-stream). If the byte's KEYFRAME bit is
-///    clear, surface [`ZmbzError::GopTruncatedLeadIn`] — a caller that
-///    hands us a non-GOPBlock offset is mis-aligned.
+/// `Ok(None)` (clean end-of-stream). If the byte's KEYFRAME bit is
+/// clear, surface [`ZmbzError::GopTruncatedLeadIn`] — a caller that
+/// hands us a non-GOPBlock offset is mis-aligned.
 /// 2. **Read the 26-byte remainder of the 27-byte lead-in.**
 /// 3. **Read `gop_video_payload`** — exact read of `gop_video_compressed`
-///    bytes.
+/// bytes.
 /// 4. **Read `gop_audio_payload`** — exact read of `gop_audio_compressed`
-///    bytes.
+/// bytes.
 /// 5. **Verify `gop_crc32c`** over `(gop_video_payload ‖ gop_audio_payload)`.
-///    Mismatch surfaces as [`ZmbzError::GopChecksumMismatch`].
+/// Mismatch surfaces as [`ZmbzError::GopChecksumMismatch`].
 ///
 /// `Read + Seek` is required because of step 1's byte push-back. `&[u8]`
 /// via `Cursor<&[u8]>` works.
@@ -302,7 +303,7 @@ mod tests {
     }
 
     /// Build a K=3 synthetic GOP video stream + empty audio. The video
-    /// side mirrors the O.9b wire format expectations. Uses
+    /// side mirrors the GOP-atomic wire format expectations. Uses
     /// [`ZmbvEncoder`] to produce per-frame compressed inner chunks,
     /// decompresses each, concatenates uncompressed-byte-for-byte,
     /// then re-compresses the concatenation with zlib to form the

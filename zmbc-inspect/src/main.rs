@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 mod avi;
 mod render;
 mod report;
@@ -34,9 +35,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a .zmbc container file (modern ZMBC dialect).
+    /// Inspect a.zmbc container file (modern ZMBC dialect).
     Zmbc {
-        /// Input .zmbc file.
+        /// Input.zmbc file.
         input: String,
         /// Output HTML report path. Defaults to `<input-stem>.report.html`.
         #[arg(short, long)]
@@ -50,7 +51,7 @@ enum Commands {
     },
     /// Inspect a ZMBV-encoded AVI capture (legacy DOSBox/FFmpeg dialect).
     Avi {
-        /// Input .avi file with a ZMBV video stream.
+        /// Input.avi file with a ZMBV video stream.
         input: String,
         /// Output HTML report path. Defaults to `<input-stem>.report.html`.
         #[arg(short, long)]
@@ -62,11 +63,11 @@ enum Commands {
         #[arg(long, default_value = "largest")]
         select: String,
     },
-    /// Side-by-side compare of a .zmbc container against a ZMBV-in-AVI capture.
+    /// Side-by-side compare of a.zmbc container against a ZMBV-in-AVI capture.
     Compare {
-        /// Modern .zmbc input.
+        /// Modern.zmbc input.
         modern: String,
-        /// Legacy .avi (ZMBV encoded) input.
+        /// Legacy.avi (ZMBV encoded) input.
         legacy: String,
         /// Output HTML report path. Defaults to `<modern-stem>-<legacy-stem>.compare.html`.
         #[arg(short, long)]

@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Per-frame records, aggregate summary, and motion-block statistics.
 //!
 //! `MotionStats` is unique to the legacy ZMBV-in-AVI path: the DOSBox ZMBV

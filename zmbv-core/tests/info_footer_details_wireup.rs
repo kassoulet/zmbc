@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! In-process integration test for the `--footer-details` wire-up.
 //!
 //! What changed: `run_info_footer_details` no longer opens the file
@@ -7,25 +8,25 @@
 //! reader-side contract that the CLI relies on:
 //!
 //! 1. Build a footered `.zmbc` in-process — header + N GOPs + index + trailer.
-//! 2. The footer index is **per-GOP** (post-O.9a/9b). Each index entry
-//!    is a `u32 LE keyframe_block_size`. Reader computes each GOP's
-//!    absolute offset via cumulative-sum of preceding sizes.
+//! 2. The footer index is **per-GOP** (current GOP-atomic/9b). Each index entry
+//! is a `u32 LE keyframe_block_size`. Reader computes each GOP's
+//! absolute offset via cumulative-sum of preceding sizes.
 //! 3. Open the file via `SeekableZmbcReader::new`. Assert:
-//!    - The cached CRC is `Some(_)` (the construction-time walk ran).
-//!    - Cached CRC equals `trailer.stream_crc32c` (the constructor
-//!      verified equality, so this is on-disk truth — not a heuristic).
-//!    - Partition invariant: Σ `keyframe_block_size` values
-//!      == `(index_start - HEADER_SIZE)`.
-//!    - Per-GOP relationship: `entries.len() × K == header.frame_count`
-//!      holds **when GOPs are evenly sized** (the test fixture is).
-//!      The post-O.9a format permits a trailing GOP of size < K, so
-//!      this exact equality is not a general format invariant — only
-//!      a check that the test fixture's encoder call produced uniform
-//!      GOP blocks.
+//! - The cached CRC is `Some(_)` (the construction-time walk ran).
+//! - Cached CRC equals `trailer.stream_crc32c` (the constructor
+//! verified equality, so this is on-disk truth — not a heuristic).
+//! - Partition invariant: Σ `keyframe_block_size` values
+//! == `(index_start - HEADER_SIZE)`.
+//! - Per-GOP relationship: `entries.len() × K == header.frame_count`
+//! holds **when GOPs are evenly sized** (the test fixture is).
+//! The current GOP-atomic format permits a trailing GOP of size < K, so
+//! this exact equality is not a general format invariant — only
+//! a check that the test fixture's encoder call produced uniform
+//! GOP blocks.
 //!
 //! No ffmpeg or subprocess is required. The file isn't literally
 //! round-tripped through `tests/golden/1337_long_frame0.rgba` or
-//! the 30-frame pal8 .mkv fixture — that's covered by the companion
+//! the 30-frame pal8.mkv fixture — that's covered by the companion
 //! `pal8_1337_long_fixture_round_trip.rs` test (which has the
 //! skip-not-fail policy on missing ffmpeg). This file's purpose is
 //! `SeekableZmbcReader` invariants with zero external deps.
@@ -158,9 +159,9 @@ fn build_in_process_zmbc(num_gops: usize, frames_per_gop: usize) -> (Vec<u8>, Ve
 /// - Cached CRC is exposed.
 /// - Cached CRC equals trailer-stored CRC (the constructor verified it).
 /// - Sum of GOP sizes equals the on-disk frame region bytes
-///   (the partition validation `ZmbzIndex::parse_from_end` enforces).
+/// (the partition validation `ZmbzIndex::parse_from_end` enforces).
 /// - GOP count × implied K matches `header.frame_count` for evenly-
-///   divisible inputs.
+/// divisible inputs.
 #[test]
 fn footer_index_structural_invariants_for_uniform_gops() {
     let num_gops = 5usize;
@@ -247,7 +248,7 @@ fn footer_index_structural_invariants_for_uniform_gops() {
 /// Property: each index entry's derived GOP offset lines up with
 /// where a `next_frame()` walk would position itself for that GOP.
 /// Verifies that `gop_offset(idx) == HEADER_SIZE + prefix_sum(idx-1)`
-/// — the only invariant the post-O.9a reader actually uses for
+/// — the only invariant the current GOP-atomic reader actually uses for
 /// random-access, since per-frame offsets are no longer on disk.
 #[test]
 fn footer_index_gop_offset_matches_prefix_sum() {

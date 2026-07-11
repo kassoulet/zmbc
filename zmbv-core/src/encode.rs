@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! ZMBV delta-frame encoder — produces wire-format byte streams
 //! that round-trip byte-for-byte against [`crate::decode::ZmbvDecoder`].
 //!
@@ -10,22 +11,22 @@
 //!
 //! - **Skip** (`0x00`) when no source pixel differs AND the offset is zero.
 //! - **Motion vector** (`0x01`) when the best MV is non-zero AND the
-//!   winning SAD is ≤ `MV_THRESHOLD_RATIO × bw*bh`. The threshold keeps
-//!   MV wins compact: it must beat at least half the block bytes.
+//! winning SAD is ≤ `MV_THRESHOLD_RATIO × bw*bh`. The threshold keeps
+//! MV wins compact: it must beat at least half the block bytes.
 //! - **Per-pixel XOR records** (`0x02`) when fewer than `XOR_RAW_RATIO`
-//!   of the block's pixels differ — the per-record overhead is
-//!   `(2 + bppb)` bytes, so this trades well for sparse changes.
+//! of the block's pixels differ — the per-record overhead is
+//! `(2 + bppb)` bytes, so this trades well for sparse changes.
 //! - **Raw block** (`0x03`) when more than `XOR_RAW_RATIO` of the
-//!   block's pixels differ (block diffs don't compress meaningfully).
+//! block's pixels differ (block diffs don't compress meaningfully).
 //!
 //! ## Wire format produced
 //!
 //! ```text
-//! [1 byte]    flags     (0x01 = keyframe, 0x03 = keyframe+palette, 0x00 = delta)
+//! [1 byte] flags (0x01 = keyframe, 0x03 = keyframe+palette, 0x00 = delta)
 //! Optional palette: 768 bytes for 8 bpp keyframes only.
 //! Body:
-//!   keyframe   → raw pixels (width × height × bppb bytes)
-//!   delta      → block-by-block opcode stream (see [`crate::decode`])
+//! keyframe → raw pixels (width × height × bppb bytes)
+//! delta → block-by-block opcode stream (see [`crate::decode`])
 //! ```
 //!
 //! The whole inner stream is compressed with the encoder's
@@ -81,8 +82,8 @@ pub fn uses_planar_layout(pf: PixelFormat) -> bool {
 }
 
 /// Deinterleave interleaved BGR/BGRX pixels into separate R, G, B planes.
-/// For RGB888: src is [B,G,R, B,G,R, ...], out is [R₀R₁...Rₙ][G₀G₁...Gₙ][B₀Bₙ...Bₙ]
-/// For XRGB8888: src is [B,G,R,X, B,G,R,X, ...], X channel is dropped.
+/// For RGB888: src is [B,G,R, B,G,R,...], out is [R₀R₁...Rₙ][G₀G₁...Gₙ][B₀Bₙ...Bₙ]
+/// For XRGB8888: src is [B,G,R,X, B,G,R,X,...], X channel is dropped.
 pub fn planarize_pixels(src: &[u8], bppb: usize) -> Vec<u8> {
     let n = src.len() / bppb;
     let mut planes = vec![0u8; n * 3];
@@ -441,7 +442,7 @@ impl ZmbvEncoder {
     /// to libzstd's default of level 3. The previous version hardcoded
     /// `0` (= level 3) at both call sites, which made Mode 1 files
     /// 12–25% larger than Mode 0 on real captures (see ZSTD.md,
-    /// since replaced by the OPUS.md-removal follow-ups in TASKS.md).
+    /// since replaced by the OPUS.md-removal follow-ups in ).
     fn compress(&self, raw: &[u8]) -> Result<Vec<u8>, ZmbzError> {
         match self.compression {
             CompressionType::Zlib => {

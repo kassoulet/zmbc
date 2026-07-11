@@ -1,21 +1,22 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! HTML report generation for `zmbc-encoder pack --report <path>`.
 //!
 //! Mirrors `zmbc-inspect`'s HTML output style but the report's content
 //! comes from the encode-time provenance the inspector can't see:
 //!
 //! 1. **Input** — ffprobe-derived stats (resolution / framerate / pixel
-//!    format / audio params / duration / bitrate / container) sampled
-//!    before encode.
+//! format / audio params / duration / bitrate / container) sampled
+//! before encode.
 //! 2. **Output** — `.zmbc` header + footer-derived stats (file size,
-//!    GOP count, stream CRC-32C verification, mean GOP size) sampled
-//!    from the just-written file via `SeekableZmbcReader`.
+//! GOP count, stream CRC-32C verification, mean GOP size) sampled
+//! from the just-written file via `SeekableZmbcReader`.
 //! 3. **Conversion** — encode-time measurements the encoder captures
-//!    in-process: total frames, raw vs packed bytes, compression ratio,
-//!    encode elapsed.
+//! in-process: total frames, raw vs packed bytes, compression ratio,
+//! encode elapsed.
 //! 4. **Embedded captures** — N representative frames decoded from the
-//!    output `.zmbc`, encoded as PNG, base64-embedded in the HTML as
-//!    `data:image/png;base64,...` URIs. The report is fully self-
-//!    contained; opening it offline renders identically.
+//! output `.zmbc`, encoded as PNG, base64-embedded in the HTML as
+//! `data:image/png;base64,...` URIs. The report is fully self-
+//! contained; opening it offline renders identically.
 //!
 //! ## Module shape
 //!
@@ -96,7 +97,7 @@ impl InputStats {
 /// `SeekableZmbcReader::new` AFTER the writer's `finalize`.
 #[derive(Debug, Clone)]
 pub struct OutputStats {
-    /// Absolute or relative path of the .zmbc file.
+    /// Absolute or relative path of the.zmbc file.
     pub output_path: String,
     /// Parsed-on-disk header (the canonical source of truth after
     /// the writer's `reconcile_written_frame_count` back-patch).
@@ -129,7 +130,7 @@ pub struct OutputStats {
     /// Mean GOP block size in bytes (sum of `IndexEntry::keyframe_block_size`
     /// / `gop_count`). `None` when no footer was written.
     pub mean_gop_size_bytes: Option<u64>,
-    /// Mean keyframe body size in bytes. The current post-O.9b
+    /// Mean keyframe body size in bytes. The current current GOP-atomic
     /// format aggregates K frames per GOP and re-compresses with one
     /// shared zlib/zstd dictionary; the per-KF vs per-DF split within a
     /// GOP is not stored on disk and cannot be reconstructed without
@@ -142,7 +143,7 @@ pub struct OutputStats {
     /// when the encoder was run with `--no-footer-index` or when
     /// the file was written without a footer.
     pub per_gop_stats: Vec<zmbv_core::GopStat>,
-    /// Display aspect ratio (PAR) stamped into the .zmbc header at
+    /// Display aspect ratio (PAR) stamped into the.zmbc header at
     /// write time (T.8 — closed enum: 0x00 = square 1:1, 0x01 = 4:3
     /// stretched for DOS captures). Always populated from the parsed
     /// header; the header reader rejects unknown PAR values so this
@@ -1045,7 +1046,7 @@ mod tests {
     /// When `per_gop_stats.len() > 50`, the detail table shows
     /// only the first 50 rows with an explanatory note about the
     /// remaining rows being omitted from the HTML (but still in
-    /// the .zmbc footer index).
+    /// the.zmbc footer index).
     #[test]
     fn render_per_gop_section_caps_detail_table_at_50_rows() {
         let mut ctx = make_full_layout_ctx();
@@ -1461,12 +1462,12 @@ pub fn capture_frames(
 /// - `total_frames == 0` -> empty (no Captures section in the report)
 /// - `total_frames == 1` -> just frame 0
 /// - `fps == 0` (denominator zero, or numerator zero) or
-///   `duration_secs <= 0` -> fallback to first / middle / last frame
-///   indices with index-only captions, so the report still gets three
-///   frames instead of a blank section
+/// `duration_secs <= 0` -> fallback to first / middle / last frame
+/// indices with index-only captions, so the report still gets three
+/// frames instead of a blank section
 /// - last-frame dedup: if the computed final timestamp would land on
-///   the same `frame_index` as the previous point, we skip it (avoids
-///   two near-identical PNGs back-to-back at the tail)
+/// the same `frame_index` as the previous point, we skip it (avoids
+/// two near-identical PNGs back-to-back at the tail)
 pub fn build_capture_points(
     total_frames: usize,
     duration_secs: f64,

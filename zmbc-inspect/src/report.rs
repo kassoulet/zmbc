@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 use zmbv_core::{AudioCodec, CompressionType, PixelFormat, ZmbcHeader};
 
 use crate::avi::AviInfo;

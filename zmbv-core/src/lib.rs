@@ -1,15 +1,16 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! `zmbv-core` — self-describing ZMBC container + inner ZMBV codec.
 //!
 //! Layers (outside → in):
 //!
-//! 1. **Container header** ([`header`])   — 32-byte self-describing header.
+//! 1. **Container header** ([`header`]) — 32-byte self-describing header.
 //! 2. **Container frame block** ([`frame`]) — 13-byte lead-in + payloads
-//!    with per-block CRC-32C integrity.
-//! 3. **Footer seek index** ([`footer`])   — optional index + trailer at EOF
-//!    for `seek_to_frame` random-access.
+//! with per-block CRC-32C integrity.
+//! 3. **Footer seek index** ([`footer`]) — optional index + trailer at EOF
+//! for `seek_to_frame` random-access.
 //! 4. **Inner ZMBV codec** ([`decode`] / [`encode`]) — keyframe +
-//!    motion-vector / per-pixel XOR-delta / raw-block encoding with
-//!    FFmpeg-style bw×bh block walks for bpp 8 / 15 / 16 / 32.
+//! motion-vector / per-pixel XOR-delta / raw-block encoding with
+//! FFmpeg-style bw×bh block walks for bpp 8 / 15 / 16 / 32.
 //!
 //! See [`SPEC.md`](../SPEC.md) §3.1 for the wire layout.
 
@@ -72,7 +73,7 @@ pub fn cumulative_samples(frame_n: usize, fr: Framerate, sample_rate: u32) -> us
 }
 
 /// Partition `total_samples` interleaved PCM samples into per-video-frame
-/// offsets using cumulative rounding (R.8). Each offset is `(start, end)`
+/// offsets using cumulative rounding. Each offset is `(start, end)`
 /// in sample indices. The last offset may be shorter than the typical
 /// per-frame span if the PCM stream has a trailing remainder.
 ///

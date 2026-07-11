@@ -1,25 +1,26 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Polymorphic reader dispatch on the GOP-vs-Frame container bit.
 //!
 //! One `.zmbc` v1 stream may carry blocks in **either** of two wire
 //! layouts depending on which encoder produced it:
 //!
-//! - **pre-O.9b**: per-frame [`FrameBlock`] — 13-byte lead-in
-//!   (`flags(1) + video_size(4) + audio_size(4) + crc32c(4)`) followed
-//!   by video and audio payloads. Each frame is a self-contained block,
-//!   one zlib/zstd stream per frame. Used by the legacy `ZmbvEncoder`
-//!   pipeline.
+//! - **legacy per-frame**: per-frame [`FrameBlock`] — 13-byte lead-in
+//! (`flags(1) + video_size(4) + audio_size(4) + crc32c(4)`) followed
+//! by video and audio payloads. Each frame is a self-contained block,
+//! one zlib/zstd stream per frame. Used by the legacy `ZmbvEncoder`
+//! pipeline.
 //!
 //! - **O.9b** ([`docs/FORMAT.md`](../docs/FORMAT.md) GOP Block Layout):
-//!   per-GOP [`GopBlock`] — 27-byte lead-in
-//!   (`flags(1) + gop_crc32c(4) + gop_video_(un)compressed(8) +
-//!   keyframe_decompressed(4) + frame_count(2) + gop_audio_(un)compressed(8)`)
-//!   followed by one zlib/zstd stream spanning the GOP's keyframe + K-1
-//!   deltas plus one continuous FLAC stream spanning the GOP's K
-//!   audio slices. Used by the encoder pipeline added in O.9a/9b.
+//! per-GOP [`GopBlock`] — 27-byte lead-in
+//! (`flags(1) + gop_crc32c(4) + gop_video_(un)compressed(8) +
+//! keyframe_decompressed(4) + frame_count(2) + gop_audio_(un)compressed(8)`)
+//! followed by one zlib/zstd stream spanning the GOP's keyframe + K-1
+//! deltas plus one continuous FLAC stream spanning the GOP's K
+//! audio slices. Used by the encoder pipeline/9b.
 //!
 //! Both layouts use the **same** byte-0 flags byte. The two layouts
-//! share bit 0 (`FRAME_FLAG_KEYFRAME`, `0x01`); the O.9b layout also
-//! sets bit 2 (`FRAME_FLAG_GOP_BLOCK`, `0x04`). Pre-O.9b writers never
+//! share bit 0 (`FRAME_FLAG_KEYFRAME`, `0x01`); the GOP-atomic layout also
+//! sets bit 2 (`FRAME_FLAG_GOP_BLOCK`, `0x04`). legacy per-frame writers never
 //! set bit 2 — the bit is collision-free, so reading a byte and
 //! dispatching on it is unambiguous in practice.
 //!
@@ -27,7 +28,7 @@
 //! (the streaming [`crate::ZmbzReader`], the seekable
 //! [`crate::SeekableZmbcReader`], CRC walkers) get a single
 //! [`ContainerBlock`] return value regardless of which encoder wrote
-//! the file. Pre-O.9b files keep working additively; O.9b files now
+//! the file. legacy per-frame files keep working additively; O.9b files now
 //! decode.
 //!
 //! ## Forward evolution
@@ -45,8 +46,8 @@ use crate::gop_block::{read_gop_block, GopBlock};
 
 // ── ContainerBlock ────────────────────────────────────────────────────────
 
-/// One wire block on disk — either the pre-O.9b per-frame layout or
-/// the O.9b per-GOP-atomic layout.
+/// One wire block on disk — either the legacy per-frame per-frame layout or
+/// the GOP-atomic per-GOP-atomic layout.
 ///
 /// `#[non_exhaustive]` is reserved for future container shapes (e.g.
 /// a B-frame GOP layout or a different family). Existing callers
@@ -55,7 +56,7 @@ use crate::gop_block::{read_gop_block, GopBlock};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContainerBlock {
-    /// Pre-O.9b per-frame container block.
+    /// legacy per-frame per-frame container block.
     Frame(FrameBlock),
     /// O.9b per-GOP-atomic container block.
     Gop(GopBlock),
@@ -88,22 +89,22 @@ impl ContainerBlock {
     /// compressed video bytes for whichever variant is held.
     ///
     /// - For `Frame`: returns the legacy per-frame `video_payload`
-    ///   (one compressed inner ZMBV chunk per frame).
+    /// (one compressed inner ZMBV chunk per frame).
     /// - For `Gop`: returns `gop_video_payload` (one compressed
-    ///   inner-ZMBV stream spanning the GOP's keyframe + K-1
-    ///   deltas, all sharing one zlib/zstd dictionary). Piping
-    ///   this slice back through
-    ///   [`crate::decode::ZmbvDecoder::decode`] would silently
-    ///   misinterpret the **entire GOP's shared-zlib byte stream**
-    ///   as a single oversized per-frame chunk — the decoder would
-    ///   happily read the concatenated flag-byte + (K) keyframe
-    ///   bodies as ONE keyframe body, then PANIC or succeed with
-    ///   garbled pixels when the residual bytes don't match the
-    ///   declared keyframe dimensions. To decode a `Gop`'s
-    ///   `video_payload()` you MUST use
-    ///   [`crate::decode::ZmbvDecoder::decode_gop_atomic`] which
-    ///   understands the GOP boundary marker and the
-    ///   keyframe/delta body concatenation.
+    /// inner-ZMBV stream spanning the GOP's keyframe + K-1
+    /// deltas, all sharing one zlib/zstd dictionary). Piping
+    /// this slice back through
+    /// [`crate::decode::ZmbvDecoder::decode`] would silently
+    /// misinterpret the **entire GOP's shared-zlib byte stream**
+    /// as a single oversized per-frame chunk — the decoder would
+    /// happily read the concatenated flag-byte + (K) keyframe
+    /// bodies as ONE keyframe body, then PANIC or succeed with
+    /// garbled pixels when the residual bytes don't match the
+    /// declared keyframe dimensions. To decode a `Gop`'s
+    /// `video_payload()` you MUST use
+    /// [`crate::decode::ZmbvDecoder::decode_gop_atomic`] which
+    /// understands the GOP boundary marker and the
+    /// keyframe/delta body concatenation.
     ///
     /// **Match dispatch is mandatory for callers that decode.**
     /// When the same byte slice needs to be decoded as `Frame` or
@@ -126,12 +127,12 @@ impl ContainerBlock {
     /// compressed audio bytes for whichever variant is held.
     ///
     /// - For `Frame`: returns the legacy per-frame `audio_payload`
-    ///   (one FLAC slice per frame, fed straight to
-    ///   `claxon::FlacReader::samples()`).
+    /// (one FLAC slice per frame, fed straight to
+    /// `claxon::FlacReader::samples()`).
     /// - For `Gop`: returns `gop_audio_payload` (one continuous
-    ///   FLAC stream spanning the GOP's K audio frames — decode
-    ///   requires per-frame slicing via R.8's
-    ///   `floor((n+1)·R) − floor(n·R)` math).
+    /// FLAC stream spanning the GOP's K audio frames — decode
+    /// requires per-frame slicing via R.8's
+    /// `floor((n+1)·R) − floor(n·R)` math).
     pub fn audio_payload(&self) -> &[u8] {
         match self {
             Self::Frame(b) => &b.audio_payload,
@@ -143,7 +144,7 @@ impl ContainerBlock {
     /// in this container unit.
     ///
     /// `1` for the legacy per-frame layout; `gop.frame_count` for
-    /// the O.9b per-GOP layout. Used by the player to convert
+    /// the GOP-atomic per-GOP layout. Used by the player to convert
     /// between container-block index and frame index.
     pub fn frame_count(&self) -> u32 {
         match self {
@@ -158,8 +159,8 @@ impl ContainerBlock {
     ///
     /// - For `Frame`: returns `FrameFlags::as_byte()`.
     /// - For `Gop`: returns the `gop.flags.as_byte()` byte (always
-    ///   `KEYFRAME | GOP_BLOCK` per the [`crate::GopBlock`]
-    ///   contract).
+    /// `KEYFRAME | GOP_BLOCK` per the [`crate::GopBlock`]
+    /// contract).
     pub fn flags_byte(&self) -> u8 {
         match self {
             Self::Frame(b) => b.flags.as_byte(),
@@ -174,15 +175,15 @@ impl ContainerBlock {
 ///
 /// Algorithm:
 /// 1. **Peek 1 byte.** EOF before any byte → [`Ok(None)`] (clean
-///    end-of-stream).
+/// end-of-stream).
 /// 2. **`SeekFrom::Current(-1)`** to push the byte back so the
-///    chosen reader's `read_u8()` consumes it cleanly. The
-///    `BufReader::seek` impl correctly invalidates its internal
-///    buffer on a backward seek — so this is safe for the streaming
-///    path (`ZmbzReader`).
+/// chosen reader's `read_u8()` consumes it cleanly. The
+/// `BufReader::seek` impl correctly invalidates its internal
+/// buffer on a backward seek — so this is safe for the streaming
+/// path (`ZmbzReader`).
 /// 3. **Dispatch on byte 2** (the GOP-block discriminator bit).
-///    Set → [`GopBlock`] path via [`read_gop_block`]; clear →
-///    [`FrameBlock`] path via legacy [`FrameBlock::read`].
+/// Set → [`GopBlock`] path via [`read_gop_block`]; clear →
+/// [`FrameBlock`] path via legacy [`FrameBlock::read`].
 ///
 /// `block_index` is passed through to [`read_gop_block`]
 /// (`gop_index`) and [`FrameBlock::read`] (`frame_index`) so CRC

@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Footer seek index for `.zmbc` files — see [`SPEC.md`](../SPEC.md) §3.1
 //! and [`docs/FORMAT.md`](../docs/FORMAT.md) §Footer Index.
 //!
@@ -6,17 +7,17 @@
 //!
 //! ```text
 //! [Index Array: M entries × 4 bytes]
-//!   u32 LE  Size of this GOP's GOPBlock (in bytes, including the
-//!           27-byte GopBlock lead-in + gop_video_compressed payload +
-//!           gop_audio_compressed payload)
+//! u32 LE Size of this GOP's GOPBlock (in bytes, including the
+//! 27-byte GopBlock lead-in + gop_video_compressed payload +
+//! gop_audio_compressed payload)
 //!
 //! [Trailer: 16 bytes, at the very end of the file]
-//!   u64 LE  index_start  (absolute offset where the Index Array begins)
-//!   u32 LE  Stream CRC-32C (over the header + every GOP unit, in declared order)
-//!   u32     Footer Magic  (ASCII "ZIDX")
+//! u64 LE index_start (absolute offset where the Index Array begins)
+//! u32 LE Stream CRC-32C (over the header + every GOP unit, in declared order)
+//! u32 Footer Magic (ASCII "ZIDX")
 //! ```
 //!
-//! With the post-O.9b per-GOP-atomic format, every index entry is the
+//! With the current GOP-atomic per-GOP-atomic format, every index entry is the
 //! on-disk byte size of an entire GOP unit (one [`crate::GopBlock`]).
 //! The reader computes each GOP's on-disk byte offset by cumulative-sum
 //! of preceding sizes; there is no per-entry `offset` or `is_keyframe`
@@ -37,8 +38,8 @@ pub const FOOTER_MAGIC: [u8; 4] = *b"ZIDX";
 
 /// Size of one index entry: `u32 LE keyframe_block_size` = 4 bytes.
 ///
-/// With the post-O.9/O.9a per-GOP format this is a `~9·K/4` reduction
-/// versus the pre-O.9 per-frame layout (`9 bytes × N frames` →
+/// With the current GOP-atomic/O.9a per-GOP format this is a `~9·K/4` reduction
+/// versus the legacy per-frame per-frame layout (`9 bytes × N frames` →
 /// `4 bytes × M GOPs` for GOP size `K = N / M`). At the encoder's default
 /// GOP interval `round(10 × fps)` (K = 600 at 60 fps, K = 500 at 50
 /// fps), the index shrinks by ~1125×–1350×.
@@ -155,7 +156,7 @@ impl ZmbzIndex {
     /// `total_file_size` lets the parser reject any per-GOP size
     /// that exceeds the frame region itself; the post-parse
     /// partition validation (sum of sizes == frame region bytes)
-    /// is the strongest single integrity check we have post-O.9a.
+    /// is the strongest single integrity check we have current GOP-atomic.
     pub fn parse_from_end<R: Read + Seek>(
         source: &mut R,
         declared_count: u32,
@@ -308,7 +309,7 @@ impl ZmbzIndex {
 
     /// Nearest prior keyframe for a given frame number.
     ///
-    /// With the post-O.9 per-GOP index, each GOP starts with a keyframe.
+    /// With the current GOP-atomic per-GOP index, each GOP starts with a keyframe.
     /// The answer is therefore the GOP index that contains `target_frame`:
     /// `target_frame / frames_per_gop`, clamped to the last GOP.
     pub fn nearest_prior_keyframe(&self, target_frame: usize) -> Option<usize> {

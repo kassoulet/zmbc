@@ -1,14 +1,15 @@
-//! End-to-end GopBlock round-trip test — O.9b MEDIUM #3 from TASKS.md.
+#![allow(clippy::doc_lazy_continuation)]
+//! End-to-end GopBlock round-trip test — O.9b MEDIUM #3 from.
 //!
 //! Exercises the full pipeline on synthetic data:
-//!   1. `ZmbvEncoder::encode_gop_atomic_video` — produce `GopVideoStream`
-//!   2. Build a synthetic `GopAudioStream` with stand-in audio bytes
-//!   3. `GopBlock::with_audio` — combine + compute GOP CRC-32C
-//!   4. `GopBlock::write` — serialise to wire bytes
-//!   5. `read_gop_block` — deserialise + verify CRC-32C
-//!   6. `ZmbvDecoder::decode_gop_atomic` — decode K frames
-//!   7. Assert pixel-exact RGBA match against `raw_to_rgba` of source
-//!   8. Assert audio payload byte-exact round-trip
+//! 1. `ZmbvEncoder::encode_gop_atomic_video` — produce `GopVideoStream`
+//! 2. Build a synthetic `GopAudioStream` with stand-in audio bytes
+//! 3. `GopBlock::with_audio` — combine + compute GOP CRC-32C
+//! 4. `GopBlock::write` — serialise to wire bytes
+//! 5. `read_gop_block` — deserialise + verify CRC-32C
+//! 6. `ZmbvDecoder::decode_gop_atomic` — decode K frames
+//! 7. Assert pixel-exact RGBA match against `raw_to_rgba` of source
+//! 8. Assert audio payload byte-exact round-trip
 //!
 //! Run:
 //! ```text

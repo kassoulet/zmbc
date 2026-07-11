@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Random-access reader for `.zmbc` files — requires `Read + Seek` to
 //! exploit the optional footer index (see [`crate::footer`]).
 //!
@@ -19,7 +20,7 @@ use crate::FrameBlock;
 
 /// Serialize any `ContainerBlock` back to its canonical wire bytes.
 /// Used by the stream-CRC walker so the same integrity calculation
-/// runs against pre-O.9b `Frame` and O.9b `Gop` variants uniformly.
+/// runs against legacy per-frame `Frame` and O.9b `Gop` variants uniformly.
 ///
 /// **CRC-domain clarification (the asymmetry easy to flip).** The
 /// per-GopBlock [`crate::GopBlock::gop_crc32c`] field has its CRC
@@ -61,7 +62,7 @@ fn serialize_container_block_for_crc(
 /// [`Self::seek_to_frame`] returns [`ZmbzError::NoFooterIndex`].
 ///
 /// O.9b support: `next_frame` and `seek_to_frame` dispatch on the
-/// GOP_BLOCK bit of byte 0, so pre-O.9b files (per-frame) and O.9b
+/// GOP_BLOCK bit of byte 0, so legacy per-frame files (per-frame) and O.9b
 /// files (per-GOP-atomic) share the same interface. The CRC walker
 /// in `new` and `seek_to_frame` walk the polymorphic
 /// [`ContainerBlock`] enum and serialize each variant back to its
@@ -83,7 +84,7 @@ pub struct SeekableZmbcReader<R: Read + Seek> {
     /// Monotonically-increasing block counter for `next_frame()`
     /// diagnostics — so CRC mismatches blame the correct unit
     /// instead of always reporting unit 0. (Numbered per
-    /// container-block, not per-frame — the O.9b case where one
+    /// container-block, not per-frame — the GOP-atomic case where one
     /// container holds multiple frames.)
     next_block_index: u64,
     /// Whole-stream CRC-32C recomputed and verified at construction
@@ -263,7 +264,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
 
     /// Sequential read compatibility — mirrors [`crate::ZmbzReader::next_frame`]
     /// so the seekable reader is a drop-in upgrade. Returns the
-    /// polymorphic [`ContainerBlock`] enum: pre-O.9b files yield
+    /// polymorphic [`ContainerBlock`] enum: legacy per-frame files yield
     /// `Frame`, O.9b files yield `Gop`.
     pub fn next_frame(&mut self) -> Result<Option<ContainerBlock>, ZmbzError> {
         // Guard the stream boundary so we never wander into the index
@@ -297,24 +298,24 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
     /// footer. The streaming [`Self::next_frame`] path remains usable
     /// when seek is not.
     ///
-    /// Algorithm (pre-O.9b / per-frame GOP layout):
+    /// Algorithm (legacy per-frame / per-frame GOP layout):
     /// 1. Validate `target_frame` is in range and the footer index is parsed.
     /// 2. Find the nearest prior keyframe (linear walk backwards — keyed
-    ///    frames in DOSBox-style ZMBV are typically a few blocks apart).
+    /// frames in DOSBox-style ZMBV are typically a few blocks apart).
     /// 3. Seek the underlying source to that keyframe's offset.
     /// 4. Construct a fresh [`ZmbvDecoder`] — its inflater state and
-    ///    `prev_frame` must match the keyframe that initializes them.
+    /// `prev_frame` must match the keyframe that initializes them.
     /// 5. Walk forward, decoding each frame, until `target_frame` is reached.
-    ///    Return the decoded RGBA framebuffer.
+    /// Return the decoded RGBA framebuffer.
     ///
     /// Algorithm (O.9b / per-GOP-atomic layout):
     /// 1–4 are identical up to the seek step.
     /// 5. Decode the entire GOP via [`ZmbvDecoder::decode_gop_atomic`].
-    ///    Pick the decoded RGBA framebuffer at `target_frame`'s
-    ///    `offset_in_gop`.
+    /// Pick the decoded RGBA framebuffer at `target_frame`'s
+    /// `offset_in_gop`.
     ///
     /// The dispatch between the two layouts is on bit 2 of byte 0 at
-    /// `start_offset`. Pre-O.9b writers never set this bit — so the
+    /// `start_offset`. legacy per-frame writers never set this bit — so the
     /// dispatch is unambiguous.
     ///
     /// This is the fast path the SPEC §3.1 web player uses: range-requests
@@ -513,7 +514,7 @@ mod tests {
         }
     }
 
-    /// Write a .zmbc file that contains `frames` + optional footer index.
+    /// Write a.zmbc file that contains `frames` + optional footer index.
     /// Each element of `frames` is `(raw_rgb565_pixels, is_keyframe)`.
     /// If `with_footer` is true, emits Index Array + trailer and sets the
     /// footer flag in the header.
