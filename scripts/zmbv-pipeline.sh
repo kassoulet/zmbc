@@ -34,19 +34,10 @@ find_zmbv_inspect() {
 }
 ZMBV_INSPECT=$(find_zmbv_inspect)
 
-# ── Repack a ZMBV+PCM AVI → maximally-compressed ZMBV (zlib 9) + FLAC MKV ──
-# Inlined here from the former `scripts/zmbv-prepack.sh` so the pipeline
-# stays self-contained. `set -e` is active in the caller, so we `return`
-# rather than `exit` to keep the per-file loop's warn-and-continue semantics.
-#
-# Args:
-#   $1 — input AVI path (caller has already verified it exists).
-#   $2 — output MKV path (caller has already chosen the destination).
-# Returns:
-#   66 — file existence (shouldn't happen, caller checks)
-#   69 — ffmpeg missing on PATH
-#   70 — ffmpeg installed but `zmbv` encoder not advertised
-#   *   — anything ffmpeg returns on encode failure
+# Repack a ZMBV+PCM AVI → maximally-compressed ZMBV (zlib 9) + FLAC MKV.
+# Returns (not exits) so the parent's `set -e` + per-file `|| warn` keeps
+# the loop alive on errors. Return codes: 69 (no ffmpeg), 70 (no zmbv enc),
+# * (ffmpeg encode failure).
 zmbv_repack() {
     local input=$1
     local output=$2
@@ -63,10 +54,7 @@ EOF
         return 69
     fi
 
-    # Some distro builds of ffmpeg omit the zmbv encoder. Probe for it directly
-    # so we fail fast with a clear message instead of dying deep inside libavcodec
-    # mid-encode. `-w` keeps `zmbv` from accidentally matching a future codec
-    # `zmbvfoo` that shares the prefix.
+    # `-w zmbv` avoids false matches against a hypothetical `zmbvfoo` codec.
     if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -w zmbv >/dev/null; then
         cat >&2 <<'EOF'
 zmbv-pipeline: the installed ffmpeg does not advertise a zmbv encoder.
@@ -75,24 +63,20 @@ zmbv-pipeline: the installed ffmpeg does not advertise a zmbv encoder.
   the stock ffmpeg usually has it; on some distro splits (e.g. ffmpeg-light)
   it may be absent. Rebuild from source or install a full ffmpeg build.
 EOF
-        # Return 70 (deliberately above sysexits.h's 69 cap) keeps
-        # ffmpeg-missing distinguishable from encoder-missing in CI logs.
         return 70
     fi
 
-    # Warn before ffmpeg -y clobbers an existing file.
     if [[ -e "$output" ]]; then
         echo "zmbv-pipeline: warning — overwriting existing file: $output" >&2
     fi
 
-    # Inspect input streams so we can give the user actionable diagnostics.
+    # Probe stream #0:0 specifically — `-map 0:v:0` only encodes that one,
+    # so a multi-stream AVI where stream #1 is zmbv (but #0 isn't) would
+    # otherwise sneak past this guard silently.
     probe=$(ffmpeg -hide_banner -i "$input" 2>&1 || true)
-    # Check stream #0:0 specifically — `-map 0:v:0` only encodes that one, so a
-    # multi-stream AVI where stream #1 is zmbv (but stream #0 isn't) would
-    # otherwise sneak through this guard silently.
     if ! grep -qE 'Stream #0:0.*Video: zmbv' <<<"$probe"; then
         cat >&2 <<EOF
-zmbv-pipeline: WARNING — input does not look like a ZMBV audio stream:
+zmbv-pipeline: WARNING — input does not look like a ZMBV video stream:
 
 ${probe}
 
@@ -105,15 +89,7 @@ EOF
     fi
     echo "zmbv-pipeline: detected audio stream: $has_audio" >&2
 
-    # ── Re-pack ────────────────────────────────────────────────────────────
-    # Maps:
-    #   - 0:v:0        → first video stream (required)
-    #   - 0:a:0?       → first audio stream, OPTIONAL via trailing `?`
-    #
-    # Codecs:
-    #   - zmbv -compression_level 9   → tightest ZMBV packing
-    #   - flac -compression_level 8   → matches `flac --best`
-    # Container: Matroska (FLAC natively supported, unlike AVI).
+    # FLAC-in-Matroska: AVI doesn't natively support FLAC; mkv does.
     echo "zmbv-pipeline: $input → $output" >&2
     ffmpeg -hide_banner -loglevel error -stats -y \
         -i "$input" \
@@ -125,9 +101,7 @@ EOF
     local in_bytes out_bytes savings
     in_bytes=$(wc -c < "$input")
     out_bytes=$(wc -c < "$output")
-    # Compute a savings percentage that reads correctly even when the re-encode
-    # legitimately inflates the file (lossy edge cases on tiny inputs, e.g.
-    # flac overhead > pcm payload). Diff sign decides "smaller" vs "larger".
+    # Sign chosen to read correctly even when re-encode inflates (tiny inputs).
     savings=$(awk -v a="$in_bytes" -v b="$out_bytes" '
         BEGIN {
             if (a <= 0) { print "0.0%"
@@ -141,7 +115,6 @@ EOF
     echo "zmbv-pipeline: wrote $output  (${in_bytes} → ${out_bytes} bytes, ${savings})" >&2
 }
 
-# ── inspect option passthrough ─────────────────────────────────────────────
 inspect_opts=()
 while [[ $# -gt 0 ]]; do
     case $1 in
