@@ -5441,7 +5441,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs ffmpeg + test fixtures"]
     fn e2e_fixture_dope_mode0_decode_all() {
         if !ffmpeg_probe_available() {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
@@ -5505,7 +5504,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs ffmpeg + test fixtures"]
     fn e2e_fixture_dope_mode1_decode_all() {
         if !ffmpeg_probe_available() {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
@@ -5560,7 +5558,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs ffmpeg + test fixtures"]
     fn e2e_fixture_squeezed_rgb565_decode() {
         if !ffmpeg_probe_available() {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
@@ -5612,7 +5609,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs ffmpeg + test fixtures"]
     fn e2e_fixture_xtal_seek_to_last_frame() {
         if !ffmpeg_probe_available() {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
