@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# zmbv-pipeline — run prepack + inspect on ZMBV AVI captures.
+# zmbv-pipeline — run inspect + repack on ZMBV AVI captures.
 #
 # Usage:
 #   scripts/zmbv-pipeline.sh [options] [<input.avi> ...]
@@ -9,7 +9,7 @@
 #
 # Each input file is:
 #   1. Analysed via zmbv-inspect on the original AVI  → reports/<stem>.report.html
-#   2. Repacked via zmbv-prepack.sh                   → avi-repack/<stem>.mkv
+#   2. Repacked (ZMBV zlib 9 + FLAC level 8)         → avi-repack/<stem>.mkv
 #
 # Requirements: ffmpeg with zmbv encoder, zmbv-inspect built.
 
@@ -34,6 +34,113 @@ find_zmbv_inspect() {
 }
 ZMBV_INSPECT=$(find_zmbv_inspect)
 
+# ── Repack a ZMBV+PCM AVI → maximally-compressed ZMBV (zlib 9) + FLAC MKV ──
+# Inlined here from the former `scripts/zmbv-prepack.sh` so the pipeline
+# stays self-contained. `set -e` is active in the caller, so we `return`
+# rather than `exit` to keep the per-file loop's warn-and-continue semantics.
+#
+# Args:
+#   $1 — input AVI path (caller has already verified it exists).
+#   $2 — output MKV path (caller has already chosen the destination).
+# Returns:
+#   66 — file existence (shouldn't happen, caller checks)
+#   69 — ffmpeg missing on PATH
+#   70 — ffmpeg installed but `zmbv` encoder not advertised
+#   *   — anything ffmpeg returns on encode failure
+zmbv_repack() {
+    local input=$1
+    local output=$2
+
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+        cat >&2 <<'EOF'
+zmbv-pipeline: ffmpeg not found on PATH.
+
+  Install ffmpeg ≥ 4.x built with the zmbv encoder:
+    Linux:  apt install ffmpeg  /  dnf install ffmpeg
+    macOS:  brew install ffmpeg
+    Source: https://ffmpeg.org/download.html
+EOF
+        return 69
+    fi
+
+    # Some distro builds of ffmpeg omit the zmbv encoder. Probe for it directly
+    # so we fail fast with a clear message instead of dying deep inside libavcodec
+    # mid-encode. `-w` keeps `zmbv` from accidentally matching a future codec
+    # `zmbvfoo` that shares the prefix.
+    if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -w zmbv >/dev/null; then
+        cat >&2 <<'EOF'
+zmbv-pipeline: the installed ffmpeg does not advertise a zmbv encoder.
+
+  This script requires ffmpeg compiled with the zmbv codec. On Debian/Ubuntu
+  the stock ffmpeg usually has it; on some distro splits (e.g. ffmpeg-light)
+  it may be absent. Rebuild from source or install a full ffmpeg build.
+EOF
+        # Return 70 (deliberately above sysexits.h's 69 cap) keeps
+        # ffmpeg-missing distinguishable from encoder-missing in CI logs.
+        return 70
+    fi
+
+    # Warn before ffmpeg -y clobbers an existing file.
+    if [[ -e "$output" ]]; then
+        echo "zmbv-pipeline: warning — overwriting existing file: $output" >&2
+    fi
+
+    # Inspect input streams so we can give the user actionable diagnostics.
+    probe=$(ffmpeg -hide_banner -i "$input" 2>&1 || true)
+    # Check stream #0:0 specifically — `-map 0:v:0` only encodes that one, so a
+    # multi-stream AVI where stream #1 is zmbv (but stream #0 isn't) would
+    # otherwise sneak through this guard silently.
+    if ! grep -qE 'Stream #0:0.*Video: zmbv' <<<"$probe"; then
+        cat >&2 <<EOF
+zmbv-pipeline: WARNING — input does not look like a ZMBV audio stream:
+
+${probe}
+
+Continuing anyway; ffmpeg will re-encode whatever the first video stream is.
+EOF
+    fi
+    has_audio="no"
+    if grep -q "Audio:" <<<"$probe"; then
+        has_audio="yes"
+    fi
+    echo "zmbv-pipeline: detected audio stream: $has_audio" >&2
+
+    # ── Re-pack ────────────────────────────────────────────────────────────
+    # Maps:
+    #   - 0:v:0        → first video stream (required)
+    #   - 0:a:0?       → first audio stream, OPTIONAL via trailing `?`
+    #
+    # Codecs:
+    #   - zmbv -compression_level 9   → tightest ZMBV packing
+    #   - flac -compression_level 8   → matches `flac --best`
+    # Container: Matroska (FLAC natively supported, unlike AVI).
+    echo "zmbv-pipeline: $input → $output" >&2
+    ffmpeg -hide_banner -loglevel error -stats -y \
+        -i "$input" \
+        -map 0:v:0 -c:v zmbv -compression_level 9 \
+        -map 0:a:0? -c:a flac -compression_level 8 \
+        -f matroska \
+        "$output"
+
+    local in_bytes out_bytes savings
+    in_bytes=$(wc -c < "$input")
+    out_bytes=$(wc -c < "$output")
+    # Compute a savings percentage that reads correctly even when the re-encode
+    # legitimately inflates the file (lossy edge cases on tiny inputs, e.g.
+    # flac overhead > pcm payload). Diff sign decides "smaller" vs "larger".
+    savings=$(awk -v a="$in_bytes" -v b="$out_bytes" '
+        BEGIN {
+            if (a <= 0) { print "0.0%"
+            } else {
+                diff = 100.0 * (a - b) / a
+                if (diff < 0) printf "%.1f%% larger", -diff
+                else if (diff == 0) print "0.0%% (no change)"
+                else printf "%.1f%% smaller", diff
+            }
+        }')
+    echo "zmbv-pipeline: wrote $output  (${in_bytes} → ${out_bytes} bytes, ${savings})" >&2
+}
+
 # ── inspect option passthrough ─────────────────────────────────────────────
 inspect_opts=()
 while [[ $# -gt 0 ]]; do
@@ -53,7 +160,7 @@ zmbv-pipeline: usage: zmbv-pipeline.sh [options] [<input.avi> ...]
 
 For each file:
   1. inspect on the original AVI  → reports/<stem>.report.html
-  2. prepack                       → avi-repack/<stem>.mkv
+  2. repack into MKV               → avi-repack/<stem>.mkv
 
 Options forwarded to zmbv-inspect:
   --select <largest|spaced>   frame selection mode  (default: largest)
@@ -110,7 +217,8 @@ for input in "${inputs[@]}"; do
         echo "  inspect skipped (zmbv-inspect not found on PATH or target/)"
     fi
 
-    echo "  prepack: $input → $repacked"
-    "$script_dir/zmbv-prepack.sh" "$input" "$repacked"
+    echo "  repack: $input → $repacked"
+    zmbv_repack "$input" "$repacked" || \
+        echo "  repack: failed (exit $?)" >&2
     echo
 done
