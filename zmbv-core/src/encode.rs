@@ -381,6 +381,9 @@ impl ZmbvEncoder {
             // as `InvalidData`. The previous cap (`chunk.len() × 64.max(1 MB)`)
             // was the LEGACY per-FrameBlock cap — it rejected valid high-res
             // deltas (e.g. 1920×1080 pal8 → ~8 MB).
+            // FIXME(O.6a): cap undercounts 1-byte flags + 768-byte palette
+            // (pal8 keyframes). Fix: (1+768+w*h*bppb).max(w*h*bppb*4),
+            // gating +768 by the palette-present branch. See docs/TASKS.md O.6a.
             let max_output =
                 ((self.width as usize) * (self.height as usize) * self.bppb).saturating_mul(4);
             raw_frames.push(decompress_inner_zmbv_chunk(
