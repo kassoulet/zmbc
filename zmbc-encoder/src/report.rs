@@ -130,6 +130,11 @@ pub struct OutputStats {
     /// reported as `None` ("N/A; per-GOP aggregate only") today.
     pub mean_kf_size_bytes: Option<u64>,
     pub mean_df_size_bytes: Option<u64>,
+    /// Per-GOP video stats: one entry per GopBlock, derived from the
+    /// on-disk lead-in (frame_count + gop_video_compressed). Empty
+    /// when the encoder was run with `--no-footer-index` or when
+    /// the file was written without a footer.
+    pub per_gop_stats: Vec<zmbv_core::GopStat>,
 }
 
 /// Encode-time measurements captured inside `write_zmbc_reencode`.
@@ -202,6 +207,9 @@ pub fn render_report_html(ctx: &ReportContext) -> String {
     out.push_str("<nav>\n");
     out.push_str("  <a href=\"#input\">Input</a>\n");
     out.push_str("  <a href=\"#output\">Output</a>\n");
+    if !ctx.output.per_gop_stats.is_empty() {
+        out.push_str("  <a href=\"#per-gop\">Per-GOP</a>\n");
+    }
     out.push_str("  <a href=\"#conversion\">Conversion</a>\n");
     if !ctx.snapshots.is_empty() {
         out.push_str("  <a href=\"#captures\">Captures</a>\n");
@@ -210,6 +218,9 @@ pub fn render_report_html(ctx: &ReportContext) -> String {
 
     out.push_str(&render_input_section(&ctx.input));
     out.push_str(&render_output_section(&ctx.output));
+    if !ctx.output.per_gop_stats.is_empty() {
+        out.push_str(&render_per_gop_section(&ctx.output.per_gop_stats));
+    }
     out.push_str(&render_conversion_section(&ctx.conversion));
     if !ctx.snapshots.is_empty() {
         out.push_str(&render_captures_section(&ctx.snapshots));
@@ -390,6 +401,108 @@ fn render_output_section(output: &OutputStats) -> String {
     out
 }
 
+fn render_per_gop_section(per_gop_stats: &[zmbv_core::GopStat]) -> String {
+    let mut out = String::new();
+    out.push_str("<h2 id=\"per-gop\">Per-GOP Frame Size</h2>\n");
+    out.push_str("<p class=\"legend\">Per-GOP video size divided by the GOP's frame count, derived from each GopBlock lead-in. The trailing GOP often has a different frame count than the rest, so the per-GOP lead-in read is used (NOT the wrong ceiling-div derivation <code>declared_frames / entries.len()</code>).</p>\n");
+
+    // ── Aggregate stats table ──────────────────────────────────────────────
+    let n = per_gop_stats.len();
+    let total_frames: u64 = per_gop_stats.iter().map(|g| g.frame_count as u64).sum();
+    let total_video_bytes: u64 = per_gop_stats
+        .iter()
+        .map(|g| g.video_compressed_bytes as u64)
+        .sum();
+    let mean_frame_size = if total_frames > 0 {
+        total_video_bytes as f64 / total_frames as f64
+    } else {
+        0.0
+    };
+    let min_frame_size = per_gop_stats
+        .iter()
+        .map(|g| g.avg_frame_size_bytes)
+        .fold(f64::INFINITY, f64::min);
+    let max_frame_size = per_gop_stats
+        .iter()
+        .map(|g| g.avg_frame_size_bytes)
+        .fold(0.0_f64, f64::max);
+    let stddev_frame_size = if n > 1 {
+        let variance: f64 = per_gop_stats
+            .iter()
+            .map(|g| {
+                let d = g.avg_frame_size_bytes - mean_frame_size;
+                d * d
+            })
+            .sum::<f64>()
+            / n as f64;
+        variance.sqrt()
+    } else {
+        0.0
+    };
+
+    out.push_str("<table class=\"summary\">\n");
+    let row = |label: &str, value: String| {
+        format!("<tr><th>{}</th><td>{}</td></tr>\n", escape(label), value)
+    };
+    out.push_str(&row("GOP count", n.to_string()));
+    out.push_str(&row(
+        "Total frames (sum of per-GOP frame_count)",
+        total_frames.to_string(),
+    ));
+    out.push_str(&row(
+        "Total video bytes (sum of gop_video_compressed)",
+        format!(
+            "{} bytes ({:.2} MiB)",
+            total_video_bytes,
+            total_video_bytes as f64 / (1024.0 * 1024.0)
+        ),
+    ));
+    out.push_str(&row(
+        "Mean frame size (total_video / total_frames)",
+        format!("{:.2} bytes/frame", mean_frame_size),
+    ));
+    out.push_str(&row(
+        "Min frame size (per-GOP avg)",
+        if min_frame_size.is_finite() {
+            format!("{:.2} bytes/frame", min_frame_size)
+        } else {
+            "—".to_string()
+        },
+    ));
+    out.push_str(&row(
+        "Max frame size (per-GOP avg)",
+        format!("{:.2} bytes/frame", max_frame_size),
+    ));
+    out.push_str(&row(
+        "Stddev frame size (population, per-GOP avg)",
+        format!("{:.2} bytes/frame", stddev_frame_size),
+    ));
+    out.push_str("</table>\n");
+
+    // ── Per-GOP detail table (capped at 50 rows) ───────────────────────────
+    const MAX_ROWS: usize = 50;
+    let show_count = n.min(MAX_ROWS);
+    out.push_str("<h3>Per-GOP detail</h3>\n");
+    out.push_str("<table class=\"gop-table\">\n");
+    out.push_str("<thead><tr><th>GOP #</th><th>Frames</th><th>Video bytes</th><th>Avg frame size</th></tr></thead>\n");
+    out.push_str("<tbody>\n");
+    for (idx, g) in per_gop_stats.iter().take(show_count).enumerate() {
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td></tr>\n",
+            idx, g.frame_count, g.video_compressed_bytes, g.avg_frame_size_bytes,
+        ));
+    }
+    out.push_str("</tbody>\n");
+    out.push_str("</table>\n");
+    if n > MAX_ROWS {
+        out.push_str(&format!(
+            "<p class=\"legend\">Showing first {MAX_ROWS} of {n} GOPs (the full per-GOP detail is in the .zmbc footer index; this report caps the table to keep the HTML manageable).</p>\n"
+        ));
+    }
+
+    out
+}
+
 fn render_conversion_section(c: &ConversionStats) -> String {
     let mut out = String::new();
     out.push_str("<h2 id=\"conversion\">Conversion</h2>\n<table class=\"summary\">\n");
@@ -537,6 +650,12 @@ table.summary { border-collapse: collapse; width: 100%; }
 table.summary th, table.summary td { text-align: left; padding: 0.35rem 0.8rem; border-bottom: 1px solid #8883; }
 table.summary th { width: 260px; font-weight: 600; color: #666; }
 @media (prefers-color-scheme: dark) { table.summary th { color: #aaa; } }
+table.gop-table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; }
+table.gop-table th, table.gop-table td { text-align: right; padding: 0.25rem 0.8rem; border-bottom: 1px solid #8883; font-family: monospace; font-size: 0.85rem; }
+table.gop-table th { text-align: right; font-weight: 600; color: #666; background: #8881; }
+table.gop-table td:first-child, table.gop-table th:first-child { text-align: left; }
+@media (prefers-color-scheme: dark) { table.gop-table th { color: #aaa; } }
+h3 { margin-top: 1.6rem; border-bottom: 1px solid #8884; padding-bottom: 0.2rem; font-size: 1.05rem; }
 .legend { font-size: 0.9rem; color: #888; }
 .snapshots { display: flex; flex-wrap: wrap; gap: 1.2rem; margin-top: 1rem; }
 .snapshot { margin: 0; max-width: 100%; }
@@ -601,6 +720,7 @@ mod tests {
                 mean_gop_size_bytes: Some(15_000),
                 mean_kf_size_bytes: None,
                 mean_df_size_bytes: None,
+                per_gop_stats: vec![],
             },
             conversion: ConversionStats {
                 frames: 618,
@@ -794,6 +914,141 @@ mod tests {
         let pos = pts.iter().position(|(c, _)| c == "0:30").unwrap();
         assert_eq!(pts[pos].1, 900);
     }
+
+    /// When `per_gop_stats` is non-empty, the report emits the
+    /// Per-GOP section with aggregate stats (mean/min/max/stddev)
+    /// and a detail table (capped at 50 rows). When it's empty,
+    /// the section AND its nav link are both suppressed.
+    #[test]
+    fn render_per_gop_section_emits_when_present_and_suppresses_when_empty() {
+        // Empty case: section suppressed, no nav link.
+        let mut ctx = make_full_layout_ctx();
+        ctx.output.per_gop_stats = vec![];
+        let html = render_report_html(&ctx);
+        assert!(
+            !html.contains("Per-GOP Frame Size"),
+            "empty: section suppressed"
+        );
+        assert!(
+            !html.contains("href=\"#per-gop\""),
+            "empty: nav link suppressed"
+        );
+
+        // Non-empty case: 3 GOPs of varying size.
+        ctx.output.per_gop_stats = vec![
+            zmbv_core::GopStat::new(600, 30_000),
+            zmbv_core::GopStat::new(600, 45_000),
+            zmbv_core::GopStat::new(123, 9_000), // trailing GOP, smaller
+        ];
+        let html = render_report_html(&ctx);
+        assert!(
+            html.contains("Per-GOP Frame Size"),
+            "non-empty: section present"
+        );
+        assert!(
+            html.contains("href=\"#per-gop\""),
+            "non-empty: nav link present"
+        );
+        // Aggregate stats rendered (mean/min/max/stddev labels).
+        assert!(html.contains("Mean frame size"));
+        assert!(html.contains("Min frame size"));
+        assert!(html.contains("Max frame size"));
+        assert!(html.contains("Stddev frame size"));
+        // Detail table header + all 3 GOPs present.
+        assert!(html.contains("GOP #"));
+        assert!(html.contains("Avg frame size"));
+        // Total frames = 600 + 600 + 123 = 1323.
+        assert!(html.contains("1323"), "total frames in aggregates");
+        // Total video bytes = 30000 + 45000 + 9000 = 84000.
+        assert!(html.contains("84000"), "total video bytes in aggregates");
+    }
+
+    /// When `per_gop_stats.len() > 50`, the detail table shows
+    /// only the first 50 rows with an explanatory note about the
+    /// remaining rows being omitted from the HTML (but still in
+    /// the .zmbc footer index).
+    #[test]
+    fn render_per_gop_section_caps_detail_table_at_50_rows() {
+        let mut ctx = make_full_layout_ctx();
+        // Generate 60 GOPs ~ten frames each, ~1 KiB each.
+        ctx.output.per_gop_stats = (0..60)
+            .map(|i| zmbv_core::GopStat::new(10, 1_000 + i as u32))
+            .collect();
+        let html = render_report_html(&ctx);
+        // Must show 60 GOPs in the aggregate count.
+        assert!(html.contains("<td>60</td>"), "aggregate GOP count row");
+        // Must show the "showing first 50 of 60" note.
+        assert!(
+            html.contains("Showing first 50 of 60 GOPs"),
+            "capping note present"
+        );
+        // The detail table's last row in the visible 50 should be
+        // index 49 (GOP #49), and index 50 must NOT appear as a row
+        // value in the <tbody> (it can appear in the "of 60" note,
+        // so we check by counting <tr> entries in tbody).
+        let tbody_start = html.find("<tbody>").unwrap();
+        let tbody_end = html[tbody_start..].find("</tbody>").unwrap() + tbody_start;
+        let tbody = &html[tbody_start..tbody_end];
+        let row_count = tbody.matches("<tr>").count();
+        assert_eq!(row_count, 50, "exactly 50 detail rows in tbody");
+    }
+
+    /// Helper: build a minimal-but-complete [`ReportContext`] for the
+    /// per-GOP rendering tests. Other sections get their normal data;
+    /// `per_gop_stats` is left empty so the per-GOP test can set it.
+    fn make_full_layout_ctx() -> ReportContext {
+        ReportContext {
+            input: InputStats {
+                source_path: "/tmp/source.mkv".to_string(),
+                container: Some("matroska,webm".to_string()),
+                width: 320,
+                height: 200,
+                pixel_format_str: Some("yuv420p".to_string()),
+                pixel_format_zmbc: Some(PixelFormat::Rgb565),
+                framerate_num: 5012,
+                framerate_den: 100,
+                has_audio: true,
+                audio_codec: Some("aac".to_string()),
+                audio_sample_rate: 44_100,
+                audio_channels: 2,
+                duration_secs: 12.345,
+                total_bitrate: Some(500_000),
+            },
+            output: OutputStats {
+                output_path: "/tmp/demo.zmbc".to_string(),
+                width: 320,
+                height: 200,
+                pixel_format: PixelFormat::Rgb565,
+                compression: CompressionType::Zlib,
+                framerate_num: 5012,
+                framerate_den: 100,
+                audio_codec: "FLAC".to_string(),
+                audio_sample_rate: 44_100,
+                audio_channels: 2,
+                audio_bits_per_sample: 16,
+                frame_count: 1323,
+                file_size_bytes: 84_000,
+                gop_count: Some(3),
+                stream_crc32c: Some(0xDEAD_BEEF),
+                stream_crc_verified: true,
+                mean_gop_size_bytes: Some(28_000),
+                mean_kf_size_bytes: None,
+                mean_df_size_bytes: None,
+                per_gop_stats: vec![],
+            },
+            conversion: ConversionStats {
+                frames: 1323,
+                raw_bytes: 264_600_000,
+                packed_bytes: 84_000,
+                compression_ratio: 3150.0,
+                encode_elapsed: std::time::Duration::from_millis(2500),
+                gop_count: 3,
+                mean_gop_bytes: 28_000,
+            },
+            snapshots: vec![],
+            generated_at: Some("2026-07-11T12:00:00Z".to_string()),
+        }
+    }
 }
 
 // ── encoder-side assembly helpers ─────────────────────────────────────────
@@ -823,7 +1078,7 @@ pub fn build_context(
     use std::fs::File;
 
     let file = File::open(zmbc_path).map_err(|e| format!("open {}: {e}", zmbc_path.display()))?;
-    let reader = SeekableZmbcReader::new(file)
+    let mut reader = SeekableZmbcReader::new(file)
         .map_err(|e| format!("invalid .zmbc ({}): {e}", zmbc_path.display()))?;
 
     let header = reader.header().clone();
@@ -903,6 +1158,12 @@ pub fn build_context(
         // with one shared zlib/zstd dictionary). Honest report: N/A.
         mean_kf_size_bytes: None,
         mean_df_size_bytes: None,
+        // Per-GOP stats: read each GopBlock lead-in to extract
+        // frame_count + gop_video_compressed. Empty when no footer
+        // index is present (--no-footer-index opt-out path).
+        per_gop_stats: reader
+            .gop_stats()
+            .map_err(|e| format!("read per-GOP stats: {e}"))?,
     };
 
     // Capture: one frame every 30 s covering the full duration,

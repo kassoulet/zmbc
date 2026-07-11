@@ -31,7 +31,9 @@ pub use decode::{
 };
 pub use encode::ZmbvEncoder;
 pub use error::ZmbzError;
-pub use footer::{IndexEntry, Trailer, ZmbzIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE};
+pub use footer::{
+    GopStat, IndexEntry, Trailer, ZmbzIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE,
+};
 pub use frame::{FrameBlock, FrameFlags};
 pub use gop_block::{read_gop_block, GopAudioStream, GopBlock, GopVideoStream};
 pub use header::{

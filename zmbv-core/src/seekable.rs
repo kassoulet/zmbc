@@ -430,6 +430,61 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             * self.header.pixel_format.bpp_bytes()
             * 4
     }
+
+    /// Read per-GOP stats (frame_count + compressed video size) from
+    /// each GopBlock lead-in on disk.
+    ///
+    /// Returns an empty `Vec` when no footer index is present (the
+    /// encoder's `--no-footer-index` opt-out path); callers that
+    /// need per-GOP stats in that case should fall back to walking
+    /// `next_frame()` and reading the `GopBlock` directly.
+    ///
+    /// The seekable reader is the right home for this method: it
+    /// already owns the underlying `BufReader<R>` and the parsed
+    /// `ZmbzIndex`, so the per-GOP seek+read+parse loop stays in
+    /// one place. The reader's internal `BufReader` buffer is
+    /// invalidated by each `seek` — that's the standard trade-off
+    /// the seekable reader already makes for random-access support.
+    ///
+    /// Implementation cost: O(M) seeks + 27-byte reads where M is
+    /// the GOP count. For a 2-hour movie at the default ~10s GOP
+    /// interval (M ≈ 720) this is ≈19 KB of read traffic — cheap.
+    ///
+    /// Per-GOP stats are derived from the on-disk lead-in (NOT
+    /// from `declared_frames / entries.len()` — that ceiling-div
+    /// derivation is wrong for the trailing GOP, which almost
+    /// always has a different frame count than the rest).
+    pub fn gop_stats(&mut self) -> Result<Vec<crate::footer::GopStat>, ZmbzError> {
+        use crate::footer::GopStat;
+
+        let index = match &self.index {
+            Some(idx) => idx,
+            None => return Ok(Vec::new()),
+        };
+        let n = index.entries.len();
+        let mut stats = Vec::with_capacity(n);
+        for i in 0..n {
+            // `gop_offset(i)` returns `HEADER_SIZE + prefix_sum(entries[..i])`,
+            // which is the absolute byte offset of GOP `i`'s lead-in.
+            let offset = index.gop_offset(i).expect("i in range of entries.len()");
+            self.source.seek(SeekFrom::Start(offset))?;
+            // 27-byte GopBlock lead-in (see `gop_block::GopBlock`).
+            let mut lead_in = [0u8; 27];
+            self.source.read_exact(&mut lead_in)?;
+            // gop_video_compressed: u32 LE at offset 0x05.
+            let video_compressed =
+                u32::from_le_bytes([lead_in[0x05], lead_in[0x06], lead_in[0x07], lead_in[0x08]]);
+            // frame_count: u16 LE at offset 0x11.
+            let frame_count = u16::from_le_bytes([lead_in[0x11], lead_in[0x12]]);
+            // The parser-safety sanity in `read_gop_block` rejects
+            // frame_count == 0; the on-disk value is authoritative.
+            // If somehow it slipped through (corrupt file), the
+            // `GopStat::new` constructor returns avg = 0.0 so the
+            // caller doesn't divide by zero.
+            stats.push(GopStat::new(frame_count, video_compressed));
+        }
+        Ok(stats)
+    }
 }
 
 #[cfg(test)]
