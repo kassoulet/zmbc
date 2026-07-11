@@ -77,14 +77,19 @@ FORCE_PAL8=""
 KEYFRAME_INTERVAL=""
 NO_AUDIO=""
 NO_FOOTER=""
-GENERATE_REPORT=1   # default ON; --no-report sets this to 0
+GENERATE_REPORT=1        # default ON; --no-report sets this to 0
+GENERATE_SUMMARY_REPORT=1  # default ON; --no-summary-report sets this to 0
+SUMMARY_REPORT_PATH=""     # empty = $OUTPUT_DIR/index.html; set = custom path
 USER_INPUTS=()
+GENERATED_ZMBCS=()         # populated by the main loop; consumed by write_summary_report
 
 # ── Argument parsing ────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
     case $1 in
         --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
         --report-dir) REPORT_DIR="$2"; shift 2 ;;
+        --summary-report) SUMMARY_REPORT_PATH="$2"; GENERATE_SUMMARY_REPORT=1; shift 2 ;;
+        --no-summary-report) GENERATE_SUMMARY_REPORT=0; shift ;;
         --force-pal8) FORCE_PAL8="--force-pal8"; shift ;;
         --keyframe-interval) KEYFRAME_INTERVAL="--keyframe-interval $2"; shift 2 ;;
         --no-audio) NO_AUDIO="--no-audio"; shift ;;
@@ -148,6 +153,176 @@ fi
 # ── Encode each input (parallel, scaled to CPU cores) ─────────────────────
 max_jobs=1
 
+# HTML-escape a string for safe embedding in element text. The four
+# characters that matter: & < > " (apostrophe omitted — we don't use
+# attribute-quoted single-quotes anywhere in the report).
+html_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
+
+# Format a byte count as a human-readable string (KiB / MiB / GiB).
+# Binary IEC units (1024-based) to match the per-video HTML report.
+human_bytes() {
+    local n=$1
+    if (( n >= 1073741824 )); then
+        awk -v n="$n" 'BEGIN {printf "%.2f GiB", n/1073741824}'
+    elif (( n >= 1048576 )); then
+        awk -v n="$n" 'BEGIN {printf "%.2f MiB", n/1048576}'
+    elif (( n >= 1024 )); then
+        awk -v n="$n" 'BEGIN {printf "%.2f KiB", n/1024}'
+    else
+        printf '%d B' "$n"
+    fi
+}
+
+# Parse one `zmbc-encoder info` output and emit a single HTML <tr>.
+# Empty / failed files get a row with "(error: <reason>)" in a
+# single spanning cell so the table is still readable; missing
+# values get "—".
+info_row() {
+    local zmbc_path=$1
+    local stem
+    stem=$(basename "$zmbc_path" .zmbc)
+    # Derive the input stem by stripping the trailing -m{0,1} suffix.
+    local input_stem
+    input_stem=$(printf '%s' "$stem" | sed -E 's/-m[01]$//')
+    # Derive mode (last char before .zmbc extension).
+    local mode
+    if [[ "$stem" == *-m0 ]]; then mode=0
+    elif [[ "$stem" == *-m1 ]]; then mode=1
+    else mode="?"
+    fi
+
+    local info
+    if ! info=$("$ENCODER" info "$zmbc_path" 2>&1); then
+        printf '      <tr><td>%s</td><td>%s</td><td colspan="9" class="err">(error: %s)</td></tr>\n' \
+            "$(html_escape "$input_stem")" \
+            "$(html_escape "$mode")" \
+            "$(html_escape "$info")"
+        return
+    fi
+
+    # Parse the line-based info output. Each field is on its own line,
+    # formatted as "Label:    value" (padded for alignment). We trim
+    # leading whitespace + label + ":" + leading whitespace, then take
+    # the first space-separated token for the value (to drop the
+    # parenthesised notes appended after the main value on some lines).
+    local resolution framerate frames compression audio size_bytes rel_path
+    resolution=$(printf '%s\n' "$info" | awk -F': *' '/^Resolution:/{print $2; exit}')
+    framerate=$(printf '%s\n' "$info" | awk -F': *' '/^Framerate:/{print $2; exit}')
+    frames=$(printf '%s\n' "$info" | awk -F': *' '/^Frames seen:/{print $2; exit}')
+    compression=$(printf '%s\n' "$info" | awk -F': *' '/^Compression:/{print $2; exit}')
+    audio=$(printf '%s\n' "$info" | awk -F': *' '/^Audio:/{print $2; exit}')
+    size_bytes=$(wc -c < "$zmbc_path" | tr -d ' ')
+    rel_path=$(realpath --relative-to=. "$zmbc_path" 2>/dev/null || echo "$zmbc_path")
+
+    # Format audio to a short token (drop channel/sample-rate details).
+    local audio_short
+    audio_short=$(printf '%s' "$audio" | awk '{print $1}')
+
+    local report_link="(no report)"
+    if (( GENERATE_REPORT )); then
+        # Mirror the report path derivation in encode_job (default sibling
+        # OR --report-dir). Clicking the .zmbc link opens the per-video HTML.
+        local report_filename
+        report_filename=$(basename "$zmbc_path" .zmbc).html
+        local report_path
+        if [[ -n "$REPORT_DIR" ]]; then
+            report_path="$REPORT_DIR/$report_filename"
+        else
+            report_path="${zmbc_path%.zmbc}.html"
+        fi
+        if [[ -f "$report_path" ]]; then
+            local rel_report
+            rel_report=$(realpath --relative-to=. "$report_path" 2>/dev/null || echo "$report_path")
+            report_link="<a href=\"$(html_escape "$rel_report")\">report</a>"
+        fi
+    fi
+
+    printf '      <tr>\n'
+    printf '        <td>%s</td>\n        <td>%s</td>\n        <td>%s</td>\n        <td>%s</td>\n        <td>%s</td>\n        <td>%s</td>\n        <td>%s</td>\n        <td>%s</td>\n        <td><code>%s</code></td>\n        <td>%s</td>\n      </tr>\n' \
+        "$(html_escape "$input_stem")" \
+        "$(html_escape "$mode")" \
+        "$(html_escape "$resolution")" \
+        "$(html_escape "$framerate")" \
+        "$(html_escape "${frames:-—}")" \
+        "$(html_escape "$(human_bytes "${size_bytes:-0}")")" \
+        "$(html_escape "$compression")" \
+        "$(html_escape "$audio_short")" \
+        "$(html_escape "$rel_path")" \
+        "$report_link"
+}
+
+# Write the batch summary HTML table. Called once at the end of the script
+# with GENERATED_ZMBCS populated by the main loop. No-op when the user
+# passed --no-summary-report.
+write_summary_report() {
+    if (( ! GENERATE_SUMMARY_REPORT )); then
+        return
+    fi
+    if [[ ${#GENERATED_ZMBCS[@]} -eq 0 ]]; then
+        echo "  summary: no .zmbc files generated, skipping"
+        return
+    fi
+    local summary_path
+    if [[ -n "$SUMMARY_REPORT_PATH" ]]; then
+        summary_path="$SUMMARY_REPORT_PATH"
+    else
+        summary_path="$OUTPUT_DIR/index.html"
+    fi
+    # Ensure the parent directory exists (in case --summary-report points
+    # to a subdir the user hasn't mkdir'd yet).
+    mkdir -p "$(dirname "$summary_path")"
+
+    {
+        cat <<HEADER
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>zmbc-encode batch summary — ${#GENERATED_ZMBCS[@]} file(s)</title>
+<style>
+:root { color-scheme: light dark; }
+body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1280px; padding: 0 1rem;
+       background: #fff; color: #111; }
+@media (prefers-color-scheme: dark) { body { background: #16181d; color: #e8e8e8; } }
+h1 { margin-bottom: 0.2rem; }
+.subtitle { color: #888; margin-top: 0; font-family: monospace; }
+table { border-collapse: collapse; width: 100%; margin-top: 1rem; }
+th, td { text-align: left; padding: 0.4rem 0.8rem; border-bottom: 1px solid #8883;
+        font-family: monospace; font-size: 0.88rem; vertical-align: top; }
+th { background: #8882; font-weight: 600; color: #666; position: sticky; top: 0; }
+@media (prefers-color-scheme: dark) { th { color: #aaa; } }
+tbody tr:hover { background: #8881; }
+td.err { color: #c33; font-style: italic; }
+code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px;
+       font-family: monospace; font-size: 0.85rem; }
+a { color: #4a78c8; text-decoration: none; }
+a:hover { text-decoration: underline; }
+</style>
+</head><body>
+<h1>zmbc-encode batch summary</h1>
+<p class="subtitle">${#GENERATED_ZMBCS[@]} .zmbc file(s) generated by <code>zmbc-encode.sh</code></p>
+<table>
+  <thead>
+    <tr>
+      <th>Input</th><th>Mode</th><th>Resolution</th><th>Framerate</th>
+      <th>Frames</th><th>Size</th><th>Compression</th><th>Audio</th>
+      <th>.zmbc path</th><th>Report</th>
+    </tr>
+  </thead>
+  <tbody>
+HEADER
+        for zmbc in "${GENERATED_ZMBCS[@]}"; do
+            info_row "$zmbc"
+        done
+        cat <<FOOTER
+  </tbody>
+</table>
+</body></html>
+FOOTER
+    } > "$summary_path"
+    echo "  summary: wrote $summary_path"
+}
+
 encode_job() {
     local input=$1 mode=$2 output=$3
     # Derive the report path:
@@ -201,6 +376,7 @@ for input in "${INPUTS[@]}"; do
 
     for mode in 0 1; do
         output="$OUTPUT_DIR/${stem}-m${mode}.zmbc"
+        GENERATED_ZMBCS+=("$output")
 
         encode_job "$input" "$mode" "$output" &
 
@@ -212,4 +388,10 @@ for input in "${INPUTS[@]}"; do
 done
 
 wait
+
+# ── Batch summary report ────────────────────────────────────────────────────
+# Iterate over the .zmbc files we just generated, run `zmbc-encoder info`
+# on each, parse the text output, and write a single HTML table.
+write_summary_report
+
 echo
