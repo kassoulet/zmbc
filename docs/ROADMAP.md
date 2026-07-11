@@ -184,6 +184,17 @@ review as an optional follow-up.
 
 ## 3. Test gaps — Code-review findings not yet exercised
 
+### 3.0  T.5 — Test gaps from the 78cefc4 review (parent of T.5a + T.5b)
+
+**Status:** [ ] open &nbsp;**Source:** [TASKS.md §Recent changes (post-2026-07-10)](../TASKS.md#recent-changes-post-2026-07-10)
+
+Umbrella task for the two test gaps the code-reviewer flagged in
+the 78cefc4 toolchain-pin review. Closed when both sub-tasks are
+done:
+
+- **T.5a** — see §3.1 (zmbc-server wasm-bindgen-test for the no-buffer sequential-decode path)
+- **T.5b** — see §3.2 (zmbc-encoder empty-`raw_frames` unit test for the stats path)
+
 ### 3.1  T.5a (zmbc-server) — wasm-bindgen-test for no-buffer sequential-decode path
 
 **Status:** [ ] open &nbsp;**Source:** [TASKS.md §Recent changes (post-2026-07-10)](./TASKS.md#recent-changes-post-2026-07-10)
