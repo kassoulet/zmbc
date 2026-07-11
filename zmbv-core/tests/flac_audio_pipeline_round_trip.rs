@@ -188,7 +188,7 @@ fn flac_audio_pipeline_round_trip_on_real_fixture() {
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire
             // layouts would land here. Today only Frame | Gop.
-            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            _ => panic!("unknown ContainerBlock variant — file may be from a newer format version"),
         }
     }
 

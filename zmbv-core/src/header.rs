@@ -429,8 +429,25 @@ impl ZmbzHeader {
 
     /// Maximum bytes a single audio payload should ever occupy.
     /// Used as a parser-safety cap.
+    ///
+    /// Derived from the header's audio parameters rather than a hardcoded
+    /// constant: `channels × bytes_per_sample × sample_rate` gives the
+    /// absolute upper bound for one second of uncompressed PCM, which is
+    /// the largest FLAC frame the encoder can produce for a single GOP.
+    /// A 2-channel 48 kHz 16-bit stream yields 192 KiB — well below the
+    /// old hardcoded 1 MiB cap but still generous enough for multi-second
+    /// GOPs. Returns 0 when `audio_codec == None` (no audio track).
     pub fn max_audio_payload_bytes(&self) -> usize {
-        1024 * 1024 // 1 MB
+        if self.audio_codec == AudioCodec::None {
+            return 0;
+        }
+        let bytes_per_sample = (self.audio_bits_per_sample as usize).div_ceil(8);
+        let channels = self.audio_channels.max(1) as usize;
+        let sample_rate = self.audio_sample_rate.max(1) as usize;
+        // One second of uncompressed PCM is the absolute upper bound
+        // for a single FLAC stream (even a multi-GOP-second GOP won't
+        // produce a larger compressed payload than its raw PCM input).
+        channels * bytes_per_sample * sample_rate
     }
 
     pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {

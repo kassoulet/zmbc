@@ -111,6 +111,15 @@ pub enum ZmbzError {
         keyframe_decompressed: u32,
         gop_video_uncompressed: u32,
     },
+
+    // ── Container block evolution ────────────────────────────────────
+    /// The stream contained a [`crate::ContainerBlock`] variant that
+    /// this reader does not support. Because `ContainerBlock` is
+    /// `#[non_exhaustive]`, future format versions may add new
+    /// variants; existing readers must surface them as a hard error
+    /// rather than `unreachable!()` (which would panic on a
+    /// well-formed future file).
+    UnknownContainerVariant(u8),
 }
 
 impl std::fmt::Display for ZmbzError {
@@ -235,6 +244,12 @@ impl std::fmt::Display for ZmbzError {
                 f,
                 "GOP inner byte range invalid: keyframe_decompressed={keyframe_decompressed} > gop_video_uncompressed={gop_video_uncompressed}"
             ),
+
+            // ── Container evolution ──
+            Self::UnknownContainerVariant(byte) => write!(
+                f,
+                "unknown ContainerBlock variant (flags byte 0x{byte:02X}); this file was written by a newer format version"
+            ),
         }
     }
 }
@@ -338,6 +353,7 @@ mod tests {
                 keyframe_decompressed: 8000,
                 gop_video_uncompressed: 1000,
             },
+            ZmbzError::UnknownContainerVariant(0x08),
         ];
         for e in samples {
             let s = format!("{e}");

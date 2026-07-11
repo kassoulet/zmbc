@@ -89,7 +89,7 @@ run_verify_subcommand() {
     fi
 }
 
-for input in "${INPUTS[@]}"; do
+find_encoder() {
     if command -v zmbc-encoder >/dev/null 2>&1; then
         echo "zmbc-encoder"
         return
@@ -425,14 +425,9 @@ encode_job() {
     fi
 }
 
-# ── Verify subcommand ────────────────────────────────────────────────────
-# Per-file wrapper around `$ENCODER verify --input FILE`. The Rust CLI
-# already prints a per-block walk + summary, so the wrapper only has to
-# dispatch and aggregate exit codes across multiple files. Mirrors the
-# SCRIPT-level pattern in the encode dispatch above: skip missing
-# files with a clear stderr line, count OK / failed, print a summary,
-# propagate failure to the caller via exit status 1.
-for input in "${INPUTS[@]}"; do    if [[ ! -f "$input" ]]; then
+# ── Main encode loop ──────────────────────────────────────────────────────
+for input in "${INPUTS[@]}"; do
+    if [[ ! -f "$input" ]]; then
         echo "zmbc-encode: skipping — no such file: $input" >&2
         continue
     fi

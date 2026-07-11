@@ -189,7 +189,12 @@ fn write_first_frame_screenshot(input: &Path, output: &Path) -> Result<(), Strin
         }
         // ContainerBlock is #[non_exhaustive]; future wire layouts
         // would land here. Today only Frame and Gop are defined.
-        _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+        _ => {
+            return Err(
+                "unknown ContainerBlock variant — file may be from a newer format version"
+                    .to_string(),
+            )
+        }
     };
 
     write_png_rgba(output, header.width, header.height, &pixels)?;
@@ -321,7 +326,13 @@ impl AudioEngine {
                     }
                     cur_frame += k as u64;
                 }
-                _ => unreachable!(),
+                _ => {
+                    eprintln!("unknown ContainerBlock variant at frame {cur_frame} — file may be from a newer format version");
+                    let k = block.frame_count() as usize;
+                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                    cur_frame += k as u64;
+                    continue;
+                }
             }
         }
         if frame_audio.iter().all(|a| a.is_empty()) {
@@ -386,7 +397,13 @@ impl AudioEngine {
                     }
                 }
                 zmbv_core::ContainerBlock::Frame(_) => decode_flac_slice(payload),
-                _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+                _ => {
+                    eprintln!("unknown ContainerBlock variant at frame {cur_frame} — file may be from a newer format version");
+                    let k = block.frame_count() as usize;
+                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                    cur_frame += k as u64;
+                    continue;
+                }
             };
             match decode_result {
                 Ok((samples, sr, ch)) => {
@@ -753,7 +770,12 @@ impl PlayerApp {
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
             // would land here. Today only Frame and Gop are defined.
-            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            _ => {
+                return Err(
+                    "unknown ContainerBlock variant — file may be from a newer format version"
+                        .to_string(),
+                )
+            }
         };
         let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -902,7 +924,13 @@ impl PlayerApp {
             }
             // ContainerBlock is #[non_exhaustive]; future wire layouts
             // would land here. Today only Frame and Gop are defined.
-            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            _ => {
+                self.error_message = Some(
+                    "unknown ContainerBlock variant — file may be from a newer format version"
+                        .to_string(),
+                );
+                return false;
+            }
         };
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1031,7 +1059,13 @@ impl PlayerApp {
                         }
                     }
                 }
-                _ => unreachable!(),
+                _ => {
+                    self.error_message = Some(
+                        "unknown ContainerBlock variant — file may be from a newer format version"
+                            .to_string(),
+                    );
+                    return;
+                }
             }
             current_cum += block_count;
         }
@@ -1132,7 +1166,13 @@ impl PlayerApp {
                     }
                     let _ = compression;
                 }
-                _ => unreachable!(),
+                _ => {
+                    self.error_message = Some(
+                        "unknown ContainerBlock variant — file may be from a newer format version"
+                            .to_string(),
+                    );
+                    return;
+                }
             }
             current_cum += block_count;
         }

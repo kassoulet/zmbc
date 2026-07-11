@@ -324,7 +324,12 @@ fn scan_zmbc(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, St
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
             // would land here. Today only Frame and Gop are defined.
-            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            _ => {
+                return Err(
+                    "unknown ContainerBlock variant — file may be from a newer format version"
+                        .to_string(),
+                )
+            }
         };
         for df in decoded_frames {
             if snapshot_set.contains(&frame_idx) {

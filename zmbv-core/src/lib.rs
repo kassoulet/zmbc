@@ -3,7 +3,7 @@
 //!
 //! Layers (outside → in):
 //!
-//! 1. **Container header** ([`header`]) — 32-byte self-describing header.
+//! 1. **Container header** ([`header`]) — 40-byte self-describing header.
 //! 2. **Container frame block** ([`frame`]) — 13-byte lead-in + payloads
 //! with per-block CRC-32C integrity.
 //! 3. **Footer seek index** ([`footer`]) — optional index + trailer at EOF

@@ -108,7 +108,7 @@ export class ZmbcRemoteFile {
   fileSize: number = 0;
   /** Parsed header metadata. */
   header: HeaderInfo | null = null;
-  /** Raw 32 header bytes. */
+  /** Raw 40-byte header bytes. */
   headerBytes: Uint8Array | null = null;
   /** Footer index entries (empty if no footer present). */
   indexEntries: FooterIndexEntry[] = [];
@@ -262,9 +262,14 @@ export class ZmbcRemoteFile {
       throw new Error(`frame ${index} out of range (${this.indexEntries.length} frames)`);
     }
     const start = this.indexEntries[index].offset;
+    // For the last entry, use the trailer start as the upper bound.
+    // The footer index + trailer sit after the last GOP block; fetching
+    // to `fileSize - 1` would pull in the footer bytes (corrupting the
+    // decode). The trailer is TRAILER_SIZE bytes at the end of the file.
+    const trailerStart = this.fileSize > TRAILER_SIZE ? this.fileSize - TRAILER_SIZE : 0;
     const end = index + 1 < this.indexEntries.length
       ? this.indexEntries[index + 1].offset - 1
-      : this.fileSize - 1;
+      : trailerStart > start ? trailerStart - 1 : this.fileSize - 1;
     return fetchRange(this.url, start, end);
   }
 
@@ -277,9 +282,10 @@ export class ZmbcRemoteFile {
       throw new Error("index out of range");
     }
     const start = this.indexEntries[startIdx].offset;
+    const trailerStart = this.fileSize > TRAILER_SIZE ? this.fileSize - TRAILER_SIZE : 0;
     const end = endIdx + 1 < this.indexEntries.length
       ? this.indexEntries[endIdx + 1].offset - 1
-      : this.fileSize - 1;
+      : trailerStart > start ? trailerStart - 1 : this.fileSize - 1;
     return fetchRange(this.url, start, end);
   }
 }
@@ -317,8 +323,7 @@ export class Decoder {
 
   /**
    * Load a .zmbc from a URL using range-request streaming.
-   *
-   * Fetches only the 32-byte header and footer index eagerly; individual
+   *     * Fetches only the 40-byte header and footer index eagerly; individual
    * frame blocks are fetched on demand during playback (Phase 3.2).
    *
    * Falls back to full-file mode if the server doesn't support Range
@@ -382,7 +387,7 @@ export class Decoder {
   /** BPP derived from header at construction time. */
   get bpp(): number {
     if (this.stateful) return this.stateful.bpp;
-    return this._header ? bppFromPixelFormat(this._header.pixel_format) : 16;
+    return this._header ? bppFromPixelFormat(this._header.pixel_format) : 32;
   }
 
   /**

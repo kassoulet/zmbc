@@ -549,7 +549,15 @@ fn run_verify_with_writer<W: Write>(path: &str, w: &mut W) -> Result<(), String>
                     failed_blocks += 1;
                 }
             }
-            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            _ => {
+                let flags_byte = block.flags_byte();
+                let msg = format!(
+                    "Block #{block_idx}: unknown ContainerBlock variant (flags byte 0x{flags_byte:02X})"
+                );
+                line!(w, "  [FAIL] #{block_idx:>3}   ?   {msg}");
+                failures.push(msg);
+                failed_blocks += 1;
+            }
         }
     }
 
@@ -5333,7 +5341,9 @@ mod tests {
                 ContainerBlock::Frame(_) => {
                     panic!("O.9b encoder writes GopBlocks, not FrameBlocks");
                 }
-                _ => unreachable!("ContainerBlock is #[non_exhaustive]"),
+                _ => panic!(
+                    "unknown ContainerBlock variant — file may be from a newer format version"
+                ),
             }
         }
         assert_eq!(frame_idx, raw_frames.len(), "all frames decoded via GOPs");

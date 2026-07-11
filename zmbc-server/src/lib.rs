@@ -2,7 +2,7 @@
 //! WebAssembly bindings for the zmbc-server decoder pipeline.
 //!
 //! This crate exposes a minimal JS API for loading.zmbc files, parsing their
-//! self-describing 32-byte header (FH.1.1), and decoding individual frames to
+//! self-describing 40-byte header (FH.1.1), and decoding individual frames to
 //! RGBA pixel data that can be blitted directly into a WebGL canvas or
 //! ImageData buffer.
 //!
@@ -63,7 +63,7 @@ pub struct ZmbcWasmDecoder {
     /// outlives the JS buffer. `None` when constructed via
     /// [`new_streaming`](Self::new_streaming).
     buffer: Option<Vec<u8>>,
-    /// Parsed 32-byte header.
+    /// Parsed 40-byte header.
     header: zmbv_core::ZmbcHeader,
     /// Footer index entries (empty vec when no footer present).
     index_entries: Vec<zmbv_core::IndexEntry>,
@@ -254,7 +254,11 @@ impl ZmbcWasmDecoder {
                         }
                         // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
                         // would land here. Today only Frame and Gop are defined.
-                        _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+                        _ => {
+                            return Err(JsValue::from(
+                                "unknown ContainerBlock variant — file may be from a newer format version"
+                            ))
+                        }
                     };
 
                     self.current_frame = Some(target);
@@ -325,7 +329,11 @@ impl ZmbcWasmDecoder {
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
             // would land here. Today only Frame and Gop are defined.
-            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            _ => {
+                return Err(JsValue::from(
+                    "unknown ContainerBlock variant — file may be from a newer format version",
+                ))
+            }
         };
 
         self.current_frame = Some(next_frame);
@@ -414,46 +422,49 @@ impl ZmbcWasmDecoder {
             let advance = match &block {
                 zmbv_core::ContainerBlock::Frame(_) => 1u32,
                 zmbv_core::ContainerBlock::Gop(g) => g.frame_count as u32,
-                _ => unreachable!(),
+                _ => block.frame_count() as u32,
             };
-            let rgba = match block {
-                zmbv_core::ContainerBlock::Frame(f) => {
-                    self.decoder
-                        .decode(&f.video_payload, self.header.compression)
-                        .map_err(|e| e.to_string())?
-                        .pixels
-                }
-                zmbv_core::ContainerBlock::Gop(g) => {
-                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                    let frames = self
-                        .decoder
-                        .decode_gop_atomic(
-                            &g.video.gop_video_payload,
-                            self.header.compression,
-                            g.video.gop_video_uncompressed,
-                            g.video.keyframe_decompressed,
-                            n_minus_one,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    // Pick the slot that matches `target`; the last
-                    // decoded frame at-or-before `target` is what we want.
-                    let slot = (target - current_frame) as usize;
-                    frames
-                        .into_iter()
-                        .nth(slot)
-                        .ok_or_else(|| {
-                            format!(
-                                "GOP at frame {current_frame} ({} frames) is shorter than \
-                                 requested slot {slot} for target {target}",
-                                n_minus_one + 1
+            let rgba =
+                match block {
+                    zmbv_core::ContainerBlock::Frame(f) => {
+                        self.decoder
+                            .decode(&f.video_payload, self.header.compression)
+                            .map_err(|e| e.to_string())?
+                            .pixels
+                    }
+                    zmbv_core::ContainerBlock::Gop(g) => {
+                        let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                        let frames = self
+                            .decoder
+                            .decode_gop_atomic(
+                                &g.video.gop_video_payload,
+                                self.header.compression,
+                                g.video.gop_video_uncompressed,
+                                g.video.keyframe_decompressed,
+                                n_minus_one,
                             )
-                        })?
-                        .pixels
-                }
-                // ContainerBlock is #[non_exhaustive]; future wire layouts
-                // would land here. Today only Frame and Gop are defined.
-                _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
-            };
+                            .map_err(|e| e.to_string())?;
+                        // Pick the slot that matches `target`; the last
+                        // decoded frame at-or-before `target` is what we want.
+                        let slot = (target - current_frame) as usize;
+                        frames
+                            .into_iter()
+                            .nth(slot)
+                            .ok_or_else(|| {
+                                format!(
+                                    "GOP at frame {current_frame} ({} frames) is shorter than \
+                                 requested slot {slot} for target {target}",
+                                    n_minus_one + 1
+                                )
+                            })?
+                            .pixels
+                    }
+                    // ContainerBlock is #[non_exhaustive]; future wire layouts
+                    // would land here. Today only Frame and Gop are defined.
+                    _ => return Err(JsValue::from(
+                        "unknown ContainerBlock variant — file may be from a newer format version",
+                    )),
+                };
             last_rgba = Some(rgba);
             // Break if we'd overshoot; the for-loop body already wrote the
             // last matching frame into `last_rgba`.
@@ -496,37 +507,40 @@ impl ZmbcWasmDecoder {
             let advance = match &block {
                 zmbv_core::ContainerBlock::Frame(_) => 1u32,
                 zmbv_core::ContainerBlock::Gop(g) => g.frame_count as u32,
-                _ => unreachable!(),
+                _ => block.frame_count() as u32,
             };
-            let rgba = match block {
-                zmbv_core::ContainerBlock::Frame(f) => {
-                    let df = decoder
-                        .decode(&f.video_payload, header.compression)
-                        .map_err(|e| e.to_string())?;
-                    df.pixels
-                }
-                zmbv_core::ContainerBlock::Gop(g) => {
-                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                    let frames = decoder
-                        .decode_gop_atomic(
-                            &g.video.gop_video_payload,
-                            header.compression,
-                            g.video.gop_video_uncompressed,
-                            g.video.keyframe_decompressed,
-                            n_minus_one,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let slot = (target - current_frame) as usize;
-                    frames
-                        .into_iter()
-                        .nth(slot)
-                        .ok_or_else(|| "GOP decode returned no frame at slot".to_string())?
-                        .pixels
-                }
-                // ContainerBlock is #[non_exhaustive]; future wire layouts
-                // would land here. Today only Frame and Gop are defined.
-                _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
-            };
+            let rgba =
+                match block {
+                    zmbv_core::ContainerBlock::Frame(f) => {
+                        let df = decoder
+                            .decode(&f.video_payload, header.compression)
+                            .map_err(|e| e.to_string())?;
+                        df.pixels
+                    }
+                    zmbv_core::ContainerBlock::Gop(g) => {
+                        let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                        let frames = decoder
+                            .decode_gop_atomic(
+                                &g.video.gop_video_payload,
+                                header.compression,
+                                g.video.gop_video_uncompressed,
+                                g.video.keyframe_decompressed,
+                                n_minus_one,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let slot = (target - current_frame) as usize;
+                        frames
+                            .into_iter()
+                            .nth(slot)
+                            .ok_or_else(|| "GOP decode returned no frame at slot".to_string())?
+                            .pixels
+                    }
+                    // ContainerBlock is #[non_exhaustive]; future wire layouts
+                    // would land here. Today only Frame and Gop are defined.
+                    _ => return Err(JsValue::from(
+                        "unknown ContainerBlock variant — file may be from a newer format version",
+                    )),
+                };
             last_rgba = Some(rgba);
             current_frame = current_frame.saturating_add(advance);
         }
@@ -694,7 +708,7 @@ pub fn decode_range(
         let advance = match &block {
             zmbv_core::ContainerBlock::Frame(_) => 1u32,
             zmbv_core::ContainerBlock::Gop(g) => g.frame_count as u32,
-            _ => unreachable!(),
+            _ => block.frame_count() as u32,
         };
         // Surface the FIRST decoded frame of each unit so the caller sees
         // one RGBA per consumed unit (matches the legacy contract).
@@ -723,7 +737,11 @@ pub fn decode_range(
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
             // would land here. Today only Frame and Gop are defined.
-            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            _ => {
+                return Err(JsValue::from(
+                    "unknown ContainerBlock variant — file may be from a newer format version",
+                ))
+            }
         };
         last_pixels = Some(pixels_for_unit);
         current_frame = current_frame.saturating_add(advance);
@@ -757,7 +775,7 @@ pub fn decode_frame(buffer: &[u8], frame_index: u32, bpp: u8) -> Result<Uint8Arr
         let advance = match &block {
             zmbv_core::ContainerBlock::Frame(_) => 1u32,
             zmbv_core::ContainerBlock::Gop(g) => g.frame_count as u32,
-            _ => unreachable!(),
+            _ => block.frame_count() as u32,
         };
         let pixels_for_target = match block {
             zmbv_core::ContainerBlock::Frame(f) => {
@@ -786,7 +804,11 @@ pub fn decode_frame(buffer: &[u8], frame_index: u32, bpp: u8) -> Result<Uint8Arr
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
             // would land here. Today only Frame and Gop are defined.
-            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+            _ => {
+                return Err(JsValue::from(
+                    "unknown ContainerBlock variant — file may be from a newer format version",
+                ))
+            }
         };
         last_pixels = Some(pixels_for_target);
         current_frame = current_frame.saturating_add(advance);
