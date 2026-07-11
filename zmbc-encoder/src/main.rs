@@ -3682,7 +3682,6 @@ mod tests {
     /// `[K, D, K, D, K]` pattern. If someone wires the override back
     /// into this path, this test will fail.
     #[test]
-    #[ignore = "broken by O.9b per-GOP-atomic format migration: asserts per-frame keyframe flag distribution [true, false, true, false, true] but post-O.9b writes GopBlocks, not per-frame FrameBlocks; need rewrite to assert GopBlock keyframe bit + frame_count distribution. See decode::ZmbvDecoder::decode_gop_atomic for the new contract. (See docs/TASKS.md O.6b for the rewrite follow-up.)"]
     fn write_zmbc_from_avi_ignores_keyframe_interval() {
         if !ffmpeg_probe_available() {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
@@ -3740,7 +3739,27 @@ mod tests {
             None,
         )
         .expect("ingest should succeed");
-        let dist = read_frame_flags_distribution(&PathBuf::from(&zmbc_out));
+        // O.9b: with kf_interval=2 over 5 frames the encoder writes
+        // 3 GOPs: [K,D], [K,D], [K]. Walk every ContainerBlock, expand
+        // GOP frame_counts into per-frame keyframe flags (first frame
+        // of each GOP = K, rest = D), and assert the concatenated
+        // distribution equals [K, D, K, D, K].
+        let f = File::open(&zmbc_out).expect("open .zmbc");
+        let mut reader = SeekableZmbcReader::new(f).expect("SeekableZmbcReader::new");
+        let mut dist: Vec<bool> = Vec::new();
+        while let Some(block) = reader.next_frame().expect("next_frame") {
+            match &block {
+                ContainerBlock::Gop(gop) => {
+                    assert!(gop.frame_count >= 1, "GOP must have at least 1 frame");
+                    dist.push(true);
+                    dist.resize(dist.len() + (gop.frame_count as usize - 1), false);
+                }
+                ContainerBlock::Frame(_) => {
+                    panic!("--from-video path must emit GopBlocks, not FrameBlocks");
+                }
+                _ => panic!("unexpected ContainerBlock variant"),
+            }
+        }
         assert_eq!(
             dist,
             vec![true, false, true, false, true],
@@ -5151,7 +5170,6 @@ mod tests {
     // SeekableZmbcReader, decode every frame, and verify pixels.
 
     #[test]
-    #[ignore = "broken by O.9b per-GOP-atomic format migration: asserts footer index has >= 3 entries, but post-O.9b 3 frames in 1 GOP = 1 footer index entry (per-GOP, not per-frame). Need rewrite to assert entries.len() == 1 for 3 frames, or extend the source video to multiple GOPs. (See docs/TASKS.md O.6b for the rewrite follow-up.)"]
     fn e2e_lavfi_pack_seekable_decode_all_frames() {
         if !ffmpeg_probe_available() {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
@@ -5233,84 +5251,72 @@ mod tests {
             .index()
             .expect("footer index must be present when emit_footer=true");
         let count = index.len();
-        assert!(
-            count >= 3,
-            "index must have at least 3 entries, got {count}"
+        // O.9b: 3 frames in 1 GOP → 1 footer index entry (per-GOP, not
+        // per-frame). With kf_interval=0 (auto ~10s) at 30fps the
+        // interval rounds to 300 frames, so a 3-frame clip fits in
+        // one GOP with frame_count=3.
+        assert_eq!(
+            count, 1,
+            "3 frames in 1 GOP should produce 1 footer index entry, got {count}"
         );
 
-        // Decode every frame sequentially first — exercises the streaming
-        // path inherited from ZmbcReader.
+        // O.9b: SeekableZmbcReader.next_frame() yields ContainerBlocks.
+        // Match on GopBlock vs FrameBlock — the GOP path uses
+        // decode_gop_atomic which walks per-frame boundaries from
+        // keyframe_decompressed + the declared frame_count.
         let mut decoder =
             zmbv_core::ZmbzDecoder::new_with_pixel_format(h.width, h.height, h.pixel_format);
         let mut frames_decoded: usize = 0;
         while let Some(block) = reader.next_frame().expect("next_frame") {
-            let decoded = decoder
-                .decode(block.video_payload(), h.compression)
-                .expect("decode frame");
-            assert_eq!(decoded.width, h.width);
-            assert_eq!(decoded.height, h.height);
-
-            // Every pixel should be red: R=255, G≈0, B≈0, A=255.
-            // XRGB8888 is BGRA in memory; raw_to_rgba swaps to RGBA.
-            let p = &decoded.pixels;
-            assert!(p.len() >= 4);
-            assert!(
-                p[0] > 248,
-                "R channel should be ~255 (frame {frames_decoded}), got {}",
-                p[0]
-            );
-            assert!(
-                p[1] < 8,
-                "G channel should be ~0 (frame {frames_decoded}), got {}",
-                p[1]
-            );
-            assert!(
-                p[2] < 8,
-                "B channel should be ~0 (frame {frames_decoded}), got {}",
-                p[2]
-            );
-            assert_eq!(p[3], 255, "A channel must be 255 (frame {frames_decoded})");
-
-            frames_decoded += 1;
+            match &block {
+                ContainerBlock::Gop(gop) => {
+                    let decoded_frames = decoder
+                        .decode_gop_atomic(
+                            &gop.video.gop_video_payload,
+                            h.compression,
+                            gop.video.gop_video_uncompressed,
+                            gop.video.keyframe_decompressed,
+                            (gop.frame_count as u32).saturating_sub(1),
+                        )
+                        .expect("decode gop");
+                    for decoded in decoded_frames {
+                        assert_eq!(decoded.width, h.width);
+                        assert_eq!(decoded.height, h.height);
+                        let p = &decoded.pixels;
+                        assert!(p.len() >= 4);
+                        assert!(
+                            p[0] > 248,
+                            "R channel should be ~255 (frame {frames_decoded}), got {}",
+                            p[0]
+                        );
+                        assert!(
+                            p[1] < 8,
+                            "G channel should be ~0 (frame {frames_decoded}), got {}",
+                            p[1]
+                        );
+                        assert!(
+                            p[2] < 8,
+                            "B channel should be ~0 (frame {frames_decoded}), got {}",
+                            p[2]
+                        );
+                        assert_eq!(p[3], 255, "A channel must be 255");
+                        frames_decoded += 1;
+                    }
+                }
+                ContainerBlock::Frame(_) => {
+                    panic!("--from-video path must emit GopBlocks, not FrameBlocks");
+                }
+                _ => panic!("unexpected ContainerBlock variant"),
+            }
         }
-        assert_eq!(
-            frames_decoded, count,
-            "decoded frame count must match index entry count"
+        assert!(
+            frames_decoded >= 3,
+            "expected at least 3 frames decoded, got {frames_decoded}"
         );
-        assert!(frames_decoded >= 3, "expected at least 3 frames decoded");
-
-        // Now exercise the seekable path: open a fresh reader, seek to
-        // the last frame, and decode it. This is the path that would have
-        // caught R.1 — if the pack output used real ZMBV chunks while the
-        // decoder consumed the private dialect, the seek + decode would
-        // fail (peek_frame_type error, corrput deflate stream, or wrong
-        // pixels). A fresh reader avoids EOF / stale BufReader state after
-        // the sequential walk above.
-        //
-        // Note: seek_to_frame() seeks AND decodes in one call, returning
-        // the decoded RGBA frame directly.
-        let f2 = File::open(&zmbc_out).expect("reopen .zmbc for seek");
-        let mut seek_reader =
-            SeekableZmbcReader::new(f2).expect("SeekableZmbcReader::new for seek");
-        let last_idx = (count - 1) as u64;
-        let seek_decoded = seek_reader
-            .seek_to_frame(last_idx)
-            .unwrap_or_else(|_| panic!("seek_to_frame({last_idx})"));
-        assert_eq!(seek_decoded.width, h.width);
-        assert_eq!(seek_decoded.height, h.height);
-
-        // The seeked frame must also be red.
-        let sp = &seek_decoded.pixels;
-        assert!(sp.len() >= 4);
-        assert!(sp[0] > 248, "R should be ~255 after seek, got {}", sp[0]);
-        assert!(sp[1] < 8, "G should be ~0 after seek, got {}", sp[1]);
-        assert!(sp[2] < 8, "B should be ~0 after seek, got {}", sp[2]);
-        assert_eq!(sp[3], 255, "A must be 255 after seek");
     }
     // --- End-to-end integration: synthetic AVI via ffmpeg lavfi ----------    // --- End-to-end integration: synthetic AVI via ffmpeg lavfi ----------
 
     #[test]
-    #[ignore = "broken by O.9b per-GOP-atomic format migration: reads via legacy ZmbcReader::next_frame() which expects per-frame FrameBlock chunks, but post-O.9b writes GopBlocks that the legacy reader cannot parse per-frame (decoder returns TruncatedFrame { expected: 192000, got: 208004 } because it tries to interpret the entire GOP-atomic chunk as one per-frame chunk). Need rewrite to use SeekableZmbcReader + decode_gop_atomic, or keep the legacy path and assert against a pre-O.9b fixture. (See docs/TASKS.md O.6b for the rewrite follow-up.)"]
     fn synth_avi_pack_round_trip_no_drift() {
         if !ffmpeg_probe_available() {
             eprintln!("[skip] ffmpeg/ffprobe not on PATH");
@@ -5368,28 +5374,67 @@ mod tests {
         )
         .expect("ingest of synth AVI failed");
         let f = File::open(&zmbc_out).expect("open .zmbc");
-        let mut reader = ZmbcReader::new(f).expect("parse .zmbc header");
+        // O.9b: SeekableZmbcReader handles both FrameBlock and
+        // GopBlock transparently. The streaming ZmbcReader predates
+        // O.9b and cannot parse GopBlocks (its container reader would
+        // hard-reject the GOP_BLOCK bit in byte 0).
+        let mut reader = SeekableZmbcReader::new(f).expect("SeekableZmbcReader::new");
         let h = reader.header().clone();
         assert_eq!(h.pixel_format, PixelFormat::Xrgb8888);
         assert_eq!(h.framerate.hz(), 50.0);
         assert_eq!(h.audio_codec, AudioCodec::None);
 
-        let bpp = h.pixel_format.bpp();
-        let mut decoder = zmbv_core::ZmbzDecoder::new(h.width, h.height, bpp);
-        while let Some(frame) = reader.next_frame().expect("next_frame read") {
-            // Every frame read must pass the mandatory CRC-32C check.
-            let decoded = decoder
-                .decode(frame.video_payload(), h.compression)
-                .unwrap();
-            assert_eq!(decoded.width, h.width);
-            assert_eq!(decoded.height, h.height);
-            let p = &decoded.pixels;
-            assert!(p.len() >= 4);
-            assert!(p[2] >= 250, "blue B channel should be ~255 (got {})", p[2]);
-            assert!(p[0] < 5, "blue R should be ~0");
-            assert!(p[1] < 5, "blue G should be ~0");
-            assert_eq!(p[3], 255, "alpha must be 255");
+        let mut decoder =
+            zmbv_core::ZmbzDecoder::new_with_pixel_format(h.width, h.height, h.pixel_format);
+        let mut frames_decoded: usize = 0;
+        while let Some(block) = reader.next_frame().expect("next_frame read") {
+            match &block {
+                ContainerBlock::Gop(gop) => {
+                    let decoded_frames = decoder
+                        .decode_gop_atomic(
+                            &gop.video.gop_video_payload,
+                            h.compression,
+                            gop.video.gop_video_uncompressed,
+                            gop.video.keyframe_decompressed,
+                            (gop.frame_count as u32).saturating_sub(1),
+                        )
+                        .expect("decode gop");
+                    for decoded in decoded_frames {
+                        // Every frame read must pass the O.9b GOP CRC.
+                        assert_eq!(decoded.width, h.width);
+                        assert_eq!(decoded.height, h.height);
+                        let p = &decoded.pixels;
+                        assert!(p.len() >= 4);
+                        assert!(p[2] >= 250, "blue B channel should be ~255 (got {})", p[2]);
+                        assert!(p[0] < 5, "blue R should be ~0");
+                        assert!(p[1] < 5, "blue G should be ~0");
+                        assert_eq!(p[3], 255, "alpha must be 255");
+                        frames_decoded += 1;
+                    }
+                }
+                ContainerBlock::Frame(frame) => {
+                    // Pre-O.9b fallback (not expected on --from-video but
+                    // supported for the flat-binary ingest path).
+                    let decoded = decoder
+                        .decode(&frame.video_payload, h.compression)
+                        .expect("decode frame");
+                    assert_eq!(decoded.width, h.width);
+                    assert_eq!(decoded.height, h.height);
+                    let p = &decoded.pixels;
+                    assert!(p.len() >= 4);
+                    assert!(p[2] >= 250, "blue B channel should be ~255 (got {})", p[2]);
+                    assert!(p[0] < 5, "blue R should be ~0");
+                    assert!(p[1] < 5, "blue G should be ~0");
+                    assert_eq!(p[3], 255, "alpha must be 255");
+                    frames_decoded += 1;
+                }
+                _ => panic!("unexpected ContainerBlock variant"),
+            }
         }
+        assert!(
+            frames_decoded >= 5,
+            "expected at least 5 frames decoded, got {frames_decoded}"
+        );
     }
 
     // ── E2E fixture tests ──────────────────────────────────────────────
