@@ -197,7 +197,7 @@ impl Drop for TestTempDir {
 
 // ── Capability probes ───────────────────────────────────────────────────
 
-/// `true` iff `ffmpeg -version` succeeds. The encoder's `--from-video`
+/// `true` if `ffmpeg -version` succeeds. The encoder's `--from-video`
 /// path shells out to ffmpeg for rawvideo decode + palettegen +
 /// paletteuse, so a missing/broken ffmpeg makes the encode path fail.
 fn ffmpeg_available() -> bool {
@@ -208,7 +208,7 @@ fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
-/// `true` iff `ffprobe -version` succeeds. This test shells out to
+/// `true` if `ffprobe -version` succeeds. This test shells out to
 /// ffprobe to read the fixture's frame count (see `fixture_frame_count`)
 /// and that step fails loud if ffprobe is missing.
 fn ffprobe_available() -> bool {

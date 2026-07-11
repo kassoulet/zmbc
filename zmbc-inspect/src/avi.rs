@@ -307,7 +307,7 @@ fn parse_strl<R: Read + Seek>(inner: &mut R, list_len: u64) -> Result<Option<Avi
     }
 }
 
-/// True iff the AVI fourcc (or handler fourcc) is the canonical DOSBox/FFmpeg
+/// True if the AVI fourcc (or handler fourcc) is the canonical DOSBox/FFmpeg
 /// ZMBV codec.
 pub fn is_zmbv_fourcc(fourcc: &[u8; 4]) -> bool {
     let upper: Vec<u8> = fourcc.iter().map(|b| b.to_ascii_uppercase()).collect();

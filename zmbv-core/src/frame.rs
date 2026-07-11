@@ -82,12 +82,12 @@ impl FrameFlags {
         self.0
     }
 
-    /// True iff the keyframe bit is set.
+    /// True if the keyframe bit is set.
     pub fn is_keyframe(&self) -> bool {
         (self.0 & Self::FRAME_FLAG_KEYFRAME) != 0
     }
 
-    /// True iff the GOP-atomic block bit is set (O.9b [`crate::GopBlock`]
+    /// True if the GOP-atomic block bit is set (O.9b [`crate::GopBlock`]
     /// layout). Pre-O.9 [`crate::FrameBlock`]s never set this.
     pub fn is_gop_block(&self) -> bool {
         (self.0 & Self::FRAME_FLAG_GOP_BLOCK) != 0
@@ -246,7 +246,7 @@ impl FrameBlock {
         Ok(())
     }
 
-    /// True iff the block's container-layer keyframe bit is set. This is
+    /// True if the block's container-layer keyframe bit is set. This is
     /// the bit readers and seek-indexers use to classify without
     /// decompressing the inner ZMBV payload.
     pub fn is_keyframe(&self) -> bool {

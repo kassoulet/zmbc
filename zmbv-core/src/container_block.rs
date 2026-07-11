@@ -62,7 +62,7 @@ pub enum ContainerBlock {
 }
 
 impl ContainerBlock {
-    /// True iff the block's container-layer keyframe bit is set.
+    /// True if the block's container-layer keyframe bit is set.
     ///
     /// Always true for the `Gop` variant (every GOP opens with a
     /// keyframe). For the `Frame` variant, depends on the

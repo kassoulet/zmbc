@@ -19,8 +19,8 @@
 //! | `0x09` | 4    | `gop_video_uncompressed` | u32 LE — pre-compression video size; also the §3.2 bomb cap |
 //! | `0x0D` | 4    | `keyframe_decompressed`  | u32 LE — within `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body |
 //! | `0x11` | 2    | `frame_count`            | u16 LE — number of video frames in this GOP (typically `K`, may vary for the trailing GOP). u16 caps at 65,535 frames per GOP — far above the practical maximum (~600). |
-//! | `0x13` | 4    | `gop_audio_compressed`   | u32 LE — bytes of the zlib/zstd-compressed GOP audio FLAC stream (`0` iff `AudioCodec = None`) |
-//! | `0x17` | 4    | `gop_audio_uncompressed` | u32 LE — bytes of the decoded PCM (per-frame boundary computed at decode time via the header's rational framerate + `audio_sample_rate`; `0` iff `AudioCodec = None`) |
+//! | `0x13` | 4    | `gop_audio_compressed`   | u32 LE — bytes of the zlib/zstd-compressed GOP audio FLAC stream (`0` if `AudioCodec = None`) |
+//! | `0x17` | 4    | `gop_audio_uncompressed` | u32 LE — bytes of the decoded PCM (per-frame boundary computed at decode time via the header's rational framerate + `audio_sample_rate`; `0` if `AudioCodec = None`) |
 //!
 //! Followed by `gop_video_compressed` bytes (one zlib/zstd stream
 //! spanning the GOP's keyframe + deltas concatenated uncompressed-
@@ -70,17 +70,17 @@ pub struct GopVideoStream {
 /// core library has no FLAC dependency.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GopAudioStream {
-    /// Bytes of the zlib/zstd-compressed GOP audio stream. `0` iff
+    /// Bytes of the zlib/zstd-compressed GOP audio stream. `0` if
     /// `AudioCodec = None`.
     pub gop_audio_compressed: u32,
     /// Bytes of the decoded PCM (per-frame boundaries are NOT stored
     /// on disk; they're recovered at decode time from the header's
     /// rational framerate + `audio_sample_rate` via R.8's
-    /// `floor((n+1)·R) − floor(n·R)` math). `0` iff `AudioCodec = None`.
+    /// `floor((n+1)·R) − floor(n·R)` math). `0` if `AudioCodec = None`.
     pub gop_audio_uncompressed: u32,
     /// One zlib or zstd stream wrapping one continuous FLAC stream
     /// spanning the GOP's `frame_count` per-frame PCM slices.
-    /// Empty iff `AudioCodec = None`.
+    /// Empty if `AudioCodec = None`.
     pub gop_audio_payload: Vec<u8>,
 }
 
@@ -113,7 +113,7 @@ pub struct GopBlock {
     /// none on disk post-O.9b anyway). u16 caps at 65,535 — far above
     /// the practical max (~600 at default 10s GOP on 60 fps).
     pub frame_count: u16,
-    /// Audio side (`0` / empty iff `AudioCodec = None`).
+    /// Audio side (`0` / empty if `AudioCodec = None`).
     pub audio: GopAudioStream,
 }
 
@@ -142,7 +142,7 @@ impl GopBlock {
         }
     }
 
-    /// True iff this block's container-layer keyframe bit is set
+    /// True if this block's container-layer keyframe bit is set
     /// (always true per the O.9b contract — every GOPBlock opens a
     /// GOP, and every GOP opens with a keyframe).
     pub fn is_keyframe(&self) -> bool {

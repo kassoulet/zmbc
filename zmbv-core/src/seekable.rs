@@ -69,7 +69,7 @@ fn serialize_container_block_for_crc(
 pub struct SeekableZmbcReader<R: Read + Seek> {
     header: ZmbzHeader,
     source: BufReader<R>,
-    /// `Some(idx)` iff the footer was parsed successfully —
+    /// `Some(idx)` if the footer was parsed successfully —
     /// `None` for files without `FLAG_FOOTER_INDEX_PRESENT` or
     /// when the footer is corrupt/unreadable.
     index: Option<ZmbzIndex>,
@@ -89,7 +89,7 @@ pub struct SeekableZmbcReader<R: Read + Seek> {
     /// Whole-stream CRC-32C recomputed and verified at construction
     /// time whenever the footer index parses successfully. Cached so
     /// `info --footer-details` (and any other caller that wants the
-    /// value) can avoid re-walking the file. `None` iff no footer
+    /// value) can avoid re-walking the file. `None` if no footer
     /// was parsed (no `FLAG_FOOTER_INDEX_PRESENT`, or footer corrupt
     /// and the graceful-degradation path ran) — in that case callers
     /// either report "ABSENT" or fall back to walking themselves.

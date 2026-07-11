@@ -2630,7 +2630,7 @@ struct TempDir {
     /// Defends against the panic-Unwind double-drop pattern AND
     /// against loss-the-race-to-the-signal-handler cases.
     path: Option<PathBuf>,
-    /// True iff `Drop` should leave the directory on disk. When the
+    /// True if `Drop` should leave the directory on disk. When the
     /// `ZMBV_KEEP_TMP` env var is set, the directory is preserved
     /// AND the path is eprintln'd at creation time so a developer
     /// running with the var set can find it without a debugger.
@@ -2789,7 +2789,7 @@ fn install_temp_signal_handlers() {
 /// died.
 ///
 /// On Linux the PID liveness check uses `/proc/<pid>` — a directory
-/// present iff the PID is alive in this PID namespace. On non-Linux
+/// present if the PID is alive in this PID namespace. On non-Linux
 /// we fall back to age-only deletion (conservative: we never touch a
 /// directory whose freshness is uncertain).
 const SWEEP_MIN_AGE_SECS: u64 = 60;
@@ -2896,7 +2896,7 @@ fn sweep_orphan_temp_dirs() {
 struct FooterIndexTracker {
     entries: Vec<IndexEntry>,
     stream_crc: u32,
-    /// True iff the user passed `--no-footer-index`.
+    /// True if the user passed `--no-footer-index`.
     emit: bool,
     /// Accumulated `keyframe_block_size` for the current GOP (in bytes).
     /// Pushed into `entries` when the next GOP begins.

@@ -134,7 +134,7 @@ pub struct ZmbvDecoder {
     bh: u16,
     prev_frame: Vec<u8>,
     palette: [u8; 768],
-    /// True iff at least one keyframe has been decoded (delta decode
+    /// True if at least one keyframe has been decoded (delta decode
     /// requires this state to be initialized).
     have_keyframe: bool,
     /// Whether the most recent keyframe had the SUB_FILTER_FLAG set (bit 2).

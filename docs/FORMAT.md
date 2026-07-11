@@ -174,8 +174,8 @@ both `0` and the audio payload is empty):
 | 4   | `gop_video_uncompressed`   | u32 LE — pre-compression video size; required by Zstd, also caps the decompressed output for the §3.2 bomb check |
 | 4   | `keyframe_decompressed`    | u32 LE — within the decompressed `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body. Tells the decoder where delta 1's opcode stream starts. |
 | 2   | `frame_count`              | u16 LE — number of video frames in this GOP. Typically `K` (= `--keyframe-interval`), but the **last** GOP in the file may carry `frame_count <= K` for a non-multiple-of-`K` total frame count. u16 caps at 65,535 — far above the practical max (~600 at 10s GOP, 60 fps). |
-| 4   | `gop_audio_compressed`     | u32 LE — bytes of the zlib/zstd-compressed GOP audio stream. **`0` iff `AudioCodec = None`.** |
-| 4   | `gop_audio_uncompressed`   | u32 LE — PCM bytes of the decoded GOP audio stream. **`0` iff `AudioCodec = None`.** Caps the post-decompression PCM size for the bomb check. |
+| 4   | `gop_audio_compressed`     | u32 LE — bytes of the zlib/zstd-compressed GOP audio stream. **`0` if `AudioCodec = None`.** |
+| 4   | `gop_audio_uncompressed`   | u32 LE — PCM bytes of the decoded GOP audio stream. **`0` if `AudioCodec = None`.** Caps the post-decompression PCM size for the bomb check. |
 
 After the lead-in, in declared order:
 
@@ -293,7 +293,7 @@ keyframes-only video frames. The header enforces audio_channels /
 audio_sample_rate / audio_bits_per_sample = 0 — readers treat empty
 audio fields uniformly via `InvalidAudioParams` rejection at open time
 (`zmbv-core/src/header.rs::ZmbzHeader::read`).
-### Footer Index — optional, at EOF, present iff header Flags bit0
+### Footer Index — optional, at EOF, present if header Flags bit0
 
 Written after encoding, once every GOP's keyframe-block size is known.
 
@@ -624,7 +624,7 @@ of small / zero values for the entropy coder.
 
 The encoder **MUST** compress the keyframe body **both** ways — planar-only and
 planar+sub — and emit whichever *compressed* result is smaller, setting keyframe
-flags **bit 2** iff the sub-filtered form was chosen. Keyframes occur only at the
+flags **bit 2** if the sub-filtered form was chosen. Keyframes occur only at the
 keyframe interval, so the double-compression cost is infrequent. The decoder
 reverses Sub (`raw[x] = filtered[x] + raw[x-1]` mod 256, per row within each
 plane) **only when bit 2 is set**, then de-planarizes.

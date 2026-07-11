@@ -158,7 +158,7 @@ one `GOPBlock` per GOP**; at the architecture level only the
 ├─────────────────────────┤
 │ ...more GOPBlocks (M total, each ~K frames; total frames ≈ Σ frame_count)
 ├─────────────────────────┤
-│ Footer Index (optional, iff header.flags & 0x01)             ┌── M entries × 4 bytes
+│ Footer Index (optional, if header.flags & 0x01)             ┌── M entries × 4 bytes
 │  (per-GOP — O.9a)       ──► u32 LE keyframe-block size
 ├─────────────────────────┤
 │ Trailer (16 bytes, EOF)     u64 LE index_start | u32 stream CRC | u32 trailer magic
@@ -202,7 +202,7 @@ bugs / cleanup work belong.
                                                           ZmbcWriter emits:
                                                             [Header] +
                                                             [Frame Blocks …] +
-                                                            [Footer Index] iff flagged +
+                                                            [Footer Index] if flagged +
                                                             [Trailer + CRC]
                                                                    │
                                                                    ▼
