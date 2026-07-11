@@ -733,12 +733,12 @@ both verified in `zmbv-core/src/footer.rs::parse_from_end`:
 * **`0`** — still-streaming. The writer does not yet know the final
  count; the parser reads every entry actually on disk via its
  `if declared_count == 0 { max_entries as u32 }` branch
- (`zmbv-core/src/footer.rs:117`). Readers prefer the
+ (`zmbv-core/src/footer.rs:186-194`). Readers prefer the
  footer-index-derived count over the header field when they disagree.
 * **`> 0`** — an explicit finite frame count. The parser uses
  `(declared_count as usize).min(max_entries)` to clamp to what's on
  disk and surfaces `FooterIndexWrongCount` if `declared ≠ entries-read`
- (`zmbv-core/src/footer.rs:143`).
+ (`zmbv-core/src/footer.rs:254`).
 
 **Authority rule:** the footer-index count is authoritative; the header
 field is informational (covers the case where the writer back-patched

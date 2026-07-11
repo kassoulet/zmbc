@@ -87,7 +87,7 @@ corrupting the container keyframe flag + footer index →
 
 **Fix:** read only the first decompressed byte (stream one byte), or
 size the cap to the true keyframe bound (`w·h·bppb·4 + 769`, matching
-the `decode()` cap at `decode.rs:210-212`) instead of a hard-coded
+the `decode()` cap at `decode.rs:212-215`) instead of a hard-coded
 64 KiB.
 
 **Test gap to close:** add a regression test with a delta frame whose
@@ -105,7 +105,7 @@ Header validation rejects only `0` dimensions
 (`zmbv-core/src/header.rs:348`); `width`/`height` are `u16`, so a
 header may declare up to 65535×65535. On `wasm32` (`usize` = 32-bit)
 the `decode()` cap `(w as usize * h as usize * bppb).max(1) * 4 + 1 + 768`
-(`decode.rs:210-212`) overflows → debug panic or a wrapped too-small
+(`decode.rs:212-215`) overflows → debug panic or a wrapped too-small
 cap that defeats the decompression-bomb guard.
 
 **Fix:** add a normative maximum-dimension rule to FORMAT §6 (e.g.
