@@ -1944,6 +1944,45 @@ fn splice_gop_atomic_audio(
     })
 }
 
+// ── STUB: streaming `encode_one_gop` helper ──────────────────────────────
+//
+// The `--streaming` encode path (see `zmbc-encoder/src/streaming.rs`) calls
+// `encode_one_gop` per GOP at line ~530 to produce a `GopBlock` for the
+// caller to hand to `FooterIndexTracker` + `block.write(...)`. The
+// streaming feature is the CRITICAL memory-bomb follow-up documented at
+// the top of `streaming.rs` and is currently unshipped — the real
+// implementation will delegate to `splice_gop_atomic_audio` (already in
+// this file) plus `ZmbzEncoder::encode_gop_atomic_video` (already in
+// `zmbv-core`) inside a per-worker `ZmbzEncoder`.
+//
+// This stub's only job is to make `cargo build --workspace --all-targets`
+// pass. The 11-argument signature is dictated by streaming.rs (width,
+// height, pixel_format, compression, zstd_level, frames, audio_slices,
+// palette, audio_codec, audio_sample_rate, audio_channels) — do not
+// change parameter ORDER without updating both call sites in lockstep.
+// The body is `unimplemented!()` so a misdirected `--streaming` run
+// fails loudly with a clear panic message instead of producing a
+// silently corrupt `.zmbc`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_one_gop(
+    _width: u16,
+    _height: u16,
+    _pixel_format: PixelFormat,
+    _compression: CompressionType,
+    _zstd_level: i32,
+    _frames: &[Vec<u8>],
+    _audio_slices: &[Vec<u8>],
+    _palette: Option<&[u8; 768]>,
+    _audio_codec: AudioCodec,
+    _audio_sample_rate: u32,
+    _audio_channels: u8,
+) -> Result<GopBlock, String> {
+    unimplemented!(
+        "encode_one_gop stub: streaming path is WIP; use --streaming flag only with a fully \
+         rigged-up implementation. See zmbc-encoder/src/streaming.rs L1-80 for the design."
+    )
+}
+
 fn parse_pixel_format(s: &str) -> Result<PixelFormat, String> {
     match s.trim().to_lowercase().as_str() {
         "pal8" => Ok(PixelFormat::Pal8),
