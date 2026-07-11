@@ -651,15 +651,28 @@ pub fn copy_motion_block(
         return;
     }
     let copy_bytes = bw_clipped * bppb;
-    for row in 0..bh_clipped as i32 {
-        let src_off = ((by_src + row) * w + bx_src) as usize * bppb;
-        let dst_off = ((by as i32 + row) * w + bx as i32) as usize * bppb;
-        // Per-row to_vec() so the immutable source borrow ends before the
-        // mutable dest borrow begins — avoids the in-place overlap that
-        // the borrow checker rejects on this signature.
-        let src_copy: Vec<u8> = frame[src_off..src_off + copy_bytes].to_vec();
-        frame[dst_off..dst_off + copy_bytes].copy_from_slice(&src_copy);
+    // Two-pass memmove-style copy. When dy < 0 (source above destination)
+    // or dx < 0 (source left of destination), the source and destination
+    // blocks overlap: a per-row in-place copy *would* smear because each
+    // destination row overwrites a later source row (or each column overwrites
+    // a later source byte). Solution: capture the entire source block into
+    // a scratch Vec FIRST, THEN write all rows from scratch. This is a
+    // lossless pre-condition for encoder/decoder prev_frame symmetry —
+    // the encoder's MV search reads prev_frame un-smeared.
+    let mut src_block: Vec<u8> = vec![0u8; copy_bytes * bh_clipped];
+    for row in 0..bh_clipped {
+        let src_off = ((by_src + row as i32) * w + bx_src) as usize * bppb;
+        let row_off = row * copy_bytes;
+        src_block[row_off..row_off + copy_bytes]
+            .copy_from_slice(&frame[src_off..src_off + copy_bytes]);
     }
+    for row in 0..bh_clipped {
+        let dst_off = ((by as i32 + row as i32) * w + bx as i32) as usize * bppb;
+        let row_off = row * copy_bytes;
+        frame[dst_off..dst_off + copy_bytes]
+            .copy_from_slice(&src_block[row_off..row_off + copy_bytes]);
+    }
+    drop(src_block);
 }
 
 /// Raw-block opcode `0x03`: replace dst bw×bh block with `data`.

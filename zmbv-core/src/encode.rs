@@ -705,9 +705,15 @@ impl ZmbvEncoder {
     /// Returns one of three branch tags so `encode_delta` can pick the
     /// right emission path without recomputing SAD.
     fn best_motion_vector(&self, current: &[u8], bx: u16, by: u16) -> BestMotionDecision {
+        // `mv_threshold` is intentionally NOT computed here — see the
+        // emission rule at the end of `best_motion_vector`: MV is
+        // eligible ONLY when `best_sad == 0`. The threshold constants
+        // are kept in source so a future "near-exact MV" optimization
+        // can plug them back in without re-deriving the math, but they
+        // do not participate in the current decision. Hard-coded zero
+        // to make the no-op explicit at the use site.
         let block_pixels = (self.bw as usize) * (self.bh as usize);
-        let mv_threshold =
-            (block_pixels as u32) * MV_THRESHOLD_RATIO_NUMERATOR / MV_THRESHOLD_RATIO_DENOMINATOR;
+        let _ = block_pixels;
 
         // ── 1) Check current vs prev_frame block (SAD at offset 0,0).
         let cur_off_0 = (by as usize * self.width as usize + bx as usize) * self.bppb;
@@ -820,7 +826,19 @@ impl ZmbvEncoder {
                 skip: false,
                 use_mv: false,
             }
-        } else if (best_sad as u32) <= mv_threshold {
+        } else if best_sad == 0 {
+            // MV is eligible ONLY when the displaced block is BYTE-EXACT
+            // equal to the source block (best_sad == 0). When best_sad > 0,
+            // an OP_MOTION_VECTOR emission would cause the encoder's
+            // prev_frame update (`copy_block_raw(&raw_block)` in
+            // `encode_delta` writes the source bytes back) and the
+            // decoder's prev_frame update (OP_MOTION_VECTOR copies the
+            // displaced block) to diverge for the same block. After enough
+            // divergent MV emissions within one GOP, decoder.prev_frame
+            // drifts from encoder.prev_frame and subsequent deltas apply
+            // opcodes against the wrong reference state — turning the
+            // codec into a lossy one despite the codec's lossless
+            // promise. O.6c: require EXACT pixel match for MV emission.
             BestMotionDecision {
                 dx: best_dx,
                 dy: best_dy,
@@ -828,6 +846,9 @@ impl ZmbvEncoder {
                 use_mv: true,
             }
         } else {
+            // Sub-exact MV (best_sad > 0): fall through to per-pixel
+            // XOR records or RAW block, which are lossless because the
+            // decoder applies them byte-exactly to its prev_frame.
             BestMotionDecision {
                 dx: best_dx,
                 dy: best_dy,
