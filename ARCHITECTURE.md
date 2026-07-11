@@ -58,7 +58,7 @@ different codecs live in it** and they are NEVER to be confused:
  violate state-isolation rules to put a stateful-zlib bitstream inside
  a stateless-frame container.### 2.2 `zmbz` — the new planar+zstd codec (encode + decode)
 
-- Lives in **`zmbv-core/src/{decode.rs, encode.rs}`** as `ZmbvDecoder` / `ZmbvEncoder`. Externally visible as **`ZmbzDecoder` / `ZmbzEncoder`** via `pub use decode::ZmbvDecoder as ZmbzDecoder;` and `pub use encode::ZmbvEncoder as ZmbzEncoder;` (`zmbv-core/src/lib.rs:42-43`). The historical `Zmbv*` prefix on the new codec's underlying type is itself a naming-audit problem (the legacy-codec prefix ends up on the new codec's primary type); see §8.4 for the resolution path. **There is no `Zmbc*` alias for the codec types** — only the container types `ZmbzHeader` / `ZmbzReader` carry the symmetric re-export (`ZmbcHeader` / `ZmbcReader`).
+- Lives in **`zmbv-core/src/{decode.rs, encode.rs}`** as `ZmbvDecoder` / `ZmbvEncoder`. Externally visible as **`ZmbzDecoder` / `ZmbzEncoder`** via `pub use decode::ZmbvDecoder as ZmbzDecoder;` and `pub use encode::ZmbvEncoder as ZmbzEncoder;` (`zmbv-core/src/lib.rs:49-50`). The historical `Zmbv*` prefix on the new codec's underlying type is itself a naming-audit problem (the legacy-codec prefix ends up on the new codec's primary type); see §8.4 for the resolution path. **There is no `Zmbc*` alias for the codec types** — only the container types `ZmbzHeader` / `ZmbzReader` carry the symmetric re-export (`ZmbcHeader` / `ZmbcReader`).
 - The "z" stands for "planar+zstd" but the codec spec is actually more
  general: each frame is **independently compressed** (no cross-frame
  zlib / zstd state), with optional zlib or zstd per frame as marked in
@@ -387,8 +387,8 @@ definition a bug, not a style issue.
 - **State isolation.** The new codec is stateless across frames; the
  legacy codec is stateful (continuous zlib stream). Putting either on
  the wrong stream will either error fast or decode garbage silently.- **Re-export aliasing is asymmetric across the type families:**
- - **Symmetric (container types).** `ZmbzHeader` re-exported as `ZmbcHeader`; `ZmbzReader` re-exported as `ZmbcReader` (`zmbv-core/src/lib.rs:44-45`).
- - **Asymmetric (codec types).** `ZmbvDecoder` re-exported as `ZmbzDecoder`; `ZmbvEncoder` re-exported as `ZmbzEncoder` — but **no `Zmbc*` alias for either codec type** (`zmbv-core/src/lib.rs:42-43`). Downstream consumers (`zmbc-player`, `zmbc-inspect`) import `ZmbzDecoder` directly, never `ZmbcDecoder`.
+ - **Symmetric (container types).** `ZmbzHeader` re-exported as `ZmbcHeader`; `ZmbzReader` re-exported as `ZmbcReader` (`zmbv-core/src/lib.rs:51-52`).
+ - **Asymmetric (codec types).** `ZmbvDecoder` re-exported as `ZmbzDecoder`; `ZmbvEncoder` re-exported as `ZmbzEncoder` — but **no `Zmbc*` alias for either codec type** (`zmbv-core/src/lib.rs:49-50`). Downstream consumers (`zmbc-player`, `zmbc-inspect`) import `ZmbzDecoder` directly, never `ZmbcDecoder`.
  - `ZmbcWasmDecoder` (in `zmbc-server/src/lib.rs`) holds a `ZmbzDecoder` as its `decoder` field — the wasm binding is the only consumer of the symmetric container-codec pair in production today.
  The asymmetry between container and codec aliasing is itself an architectural issue; it's rolled into the §8.4 naming-audit as finding Class B (#20-26).
 

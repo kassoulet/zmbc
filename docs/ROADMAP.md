@@ -81,7 +81,7 @@ FLAC encoder allocations. Overlaps with 0.1 / 0.2.
 **Bug, affects `seek_to_frame` correctness.** `zmbv-core/src/decode.rs:99-115`
 caps decompression at a hardcoded `64 * 1024`; a large delta frame
 inflating past that returns `Err`, and
-`zmbc-encoder/src/main.rs:1838-1842` turns `Err(_)` into "keyframe",
+`zmbc-encoder/src/main.rs:2166-2174` turns `Err(_)` into "keyframe",
 corrupting the container keyframe flag + footer index →
 `seek_to_frame` then hits `NoKeyframeYet`.
 
@@ -102,7 +102,7 @@ as **[Critical — affects `seek_to_frame` correctness]**.
 **Status:** [ ] open
 
 Header validation rejects only `0` dimensions
-(`zmbv-core/src/header.rs:314-316`); `width`/`height` are `u16`, so a
+(`zmbv-core/src/header.rs:348`); `width`/`height` are `u16`, so a
 header may declare up to 65535×65535. On `wasm32` (`usize` = 32-bit)
 the `decode()` cap `(w as usize * h as usize * bppb).max(1) * 4 + 1 + 768`
 (`decode.rs:210-212`) overflows → debug panic or a wrapped too-small
@@ -116,7 +116,7 @@ cap that defeats the decompression-bomb guard.
 
 **Status:** [ ] open
 
-`FrameBlock::read` (`zmbv-core/src/frame.rs:103-134`) takes a single
+`FrameBlock::read` (`zmbv-core/src/frame.rs:169-208`) takes a single
 shared `max_payload_bytes` checked against both `video_size` and
 `audio_size`; `reader.rs`/`seekable.rs` pass `w·h·bppb·4`, so a
 standalone FLAC slice on a small frame trips `BlockSizeExceedsFile`.
