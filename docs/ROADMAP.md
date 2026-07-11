@@ -1,28 +1,34 @@
 # Roadmap — zmbv.tv
 
-> Forward-looking work: every open / uncompleted item extracted from
-> `` and reorganised by **priority** (impact ×
-> dependency), with the master file's task IDs (O.1, T.5a,
-> etc.) preserved so the two files stay linkable.
->
-> `` remains the authoritative historical record of *what was
-> done and why* (ticked boxes, audit trails, full context). This file
-> is the *what's next* slice — short, triageable, priority-ordered.
->
-> **Priority tiers** (top = blocks everything below):
->
-> 0. **CRITICAL** — Blocks other work or makes a feature unusable.
-> 1. **High** — Correctness/seekability bug; affects real captures.
-> 2. **Medium** — Spec/doc consistency; conformance; quality-of-life.
-> 3. **Test gaps** — Code-review findings not yet exercised.
-> 4. **Blocked on hardware** — needs physical playback + fixtures.
-> 5. **Blocked on accounts** — needs Cloudflare / domain / R2 setup.
-> 6. **Nice-to-have** — Listed under "Future / Nice-to-Have" in
-> ``; gated on no external resources.
->
-> **Status legend**
-> `[ ]` open &nbsp;·&nbsp; `[~]` open but blocked (external) &nbsp;·&nbsp;
-> `[x]` done (kept here only as a tombstone for context).
+This is the single authoritative file for the project's forward-looking
+work, reorganised by **priority** (impact × dependency). The single source
+of truth for both open items and the historical audit trail (the
+`## Recently Landed` section below).
+
+**Priority tiers** (top = blocks everything below):
+
+0. **CRITICAL** — Blocks other work or makes a feature unusable.
+1. **High** — Correctness/seekability bug; affects real captures.
+2. **Medium** — Spec/doc consistency; conformance; quality-of-life.
+3. **Test gaps** — Code-review findings not yet exercised.
+4. **Blocked on hardware** — needs physical playback + fixtures.
+5. **Blocked on accounts** — needs Cloudflare / domain / R2 setup.
+6. **Nice-to-have** — Ungated background work.
+
+**Status legend**
+`[ ]` open &nbsp;·&nbsp; `[~]` open but blocked (external) &nbsp;·&nbsp;
+`[x]` done (kept here only as a tombstone for context).
+
+---
+
+## Recently Landed (Audit Trail)
+
+*Kept here for historical context previously tracked in TASKS.md.*
+
+- `7e7a41a`: **Historic-comment cleanup:** Removed historic ticket breadcrumbs from doc-comments + prose across 30 files, replaced `pre-O.9b` → `legacy per-frame` naming, and silenced `clippy::doc_lazy_continuation` crate-wide.
+- `a321b94` / `5a77b1c`: **Docs & Workspace consolidation:** Dropped deprecated `web/` shell, consolidated the pipeline, deleted `TASKS.md` (making `ROADMAP.md` the sole tracker), and introduced `knowledge.md` for agent contexts.
+- **T.8 / T.7:** Added dedicated Display Aspect Ratio (PAR 4:3) byte in the container header and auto-rescale logic for zoomed DOS captures.
+- **O.9b:** **GOP-block consolidation:** Wire format collapsed to one `GopBlock` per GOP; audio consolidated into one continuous FLAC stream per GOP. Reader migrated to `read_container_block` dispatch.
 
 ---
 
@@ -30,7 +36,7 @@
 
 ### 0.1 Encoder memory explosion — `zmbc-encoder pack --from-video` loads the entire decoded video into RAM
 
-**Status:** [ ] open &nbsp;**Source:** §Future / Nice-to-Have
+**Status:** [ ] open
 
 `zmbc-encoder pack --from-video` currently loads the **entire decoded
 video** into RAM before writing a single frame. A 30-minute capture
@@ -39,22 +45,18 @@ out in [`README.md`](../README.md) §"Known issues (open)" and
 [`ARCHITECTURE.md`](../ARCHITECTURE.md) §8.1.
 
 **Fix direction:** mmap, streaming encode, or a frame-at-a-time
-forward-iterator pipeline so a 30-minute capture doesn't require
+forward-iterator pipeline so a 30-minute capture doesn'\''t require
 30+ GB RSS.
 
 **Audit trail** :
-- commit `0d02487` is the durable implementation of **Action #1**
- (pal8 rawvideo suffix-vs-prefix) and **Action #3** (end-to-end
- regression guard);
-- the runner-up `pal8_384x272_ffmpeg_rawvideo_layout_end_to_end_round_trips`
- test in that commit already proves partial end-to-end pal8 correctness
- on synthetic 384×272 data;
+- Probed second-pass via `pal8_384x272_ffmpeg_rawvideo_layout_end_to_end_round_trips`
+ (partial end-to-end pal8 correctness on synthetic 384×272 data);
 - **Action #2** (faithful `avi-zmbc/1337-m{0,1}.zmbc` re-encode) is
- **gated on this fix landing**.
+ **gated on the §0.1 fix landing**.
 
 ### 0.2 Dumping raw video content may blow up for long videos
 
-**Status:** [ ] open &nbsp;**Source:** §Future / Nice-to-Have
+**Status:** [ ] open
 
 The raw video dump (before encode) is held entirely in memory. **Lower
 priority than 0.1**, but when fixing the streaming pipeline, make sure
@@ -62,7 +64,7 @@ the intermediate dump is also streaming / temp-file-backed.
 
 ### 0.3 Investigate high memory usage of encoder
 
-**Status:** [ ] open &nbsp;**Source:** §Future / Nice-to-Have
+**Status:** [ ] open
 
 Profile `zmbc-encoder pack --from-video` for excessive RSS growth;
 check arena / reuse of frame buffers, temp files held in memory, and
@@ -74,7 +76,7 @@ FLAC encoder allocations. Overlaps with 0.1 / 0.2.
 
 ### 1.1 O.1 (A) — `peek_frame_type` misclassification
 
-**Status:** [ ] open &nbsp;**Source:** §Format Spec Review (OPUS.md) Follow-ups
+**Status:** [ ] open
 
 **Bug, affects `seek_to_frame` correctness.** `zmbv-core/src/decode.rs:99-115`
 caps decompression at a hardcoded `64 * 1024`; a large delta frame
@@ -97,7 +99,7 @@ as **[Critical — affects `seek_to_frame` correctness]**.
 
 ### 1.2 O.3 (C) — Max-dimension bound + overflow-safe cap math (untrusted wasm)
 
-**Status:** [ ] open &nbsp;**Source:** 
+**Status:** [ ] open
 
 Header validation rejects only `0` dimensions
 (`zmbv-core/src/header.rs:314-316`); `width`/`height` are `u16`, so a
@@ -112,7 +114,7 @@ cap that defeats the decompression-bomb guard.
 
 ### 1.3 O.4 (§7.5) — Audio cap independent of video dimensions
 
-**Status:** [ ] open &nbsp;**Source:** 
+**Status:** [ ] open
 
 `FrameBlock::read` (`zmbv-core/src/frame.rs:103-134`) takes a single
 shared `max_payload_bytes` checked against both `video_size` and
@@ -131,7 +133,7 @@ through.)
 
 ### 2.1 O.5 (D) — Fix SPEC "pass-through" wording
 
-**Status:** [ ] open &nbsp;**Source:** 
+**Status:** [ ] open
 
 [SPEC.md §3 / §4.1](../SPEC.md) still describe Mode 0 as "raw, extracted
 legacy ZMBV payload blocks" / "intact zlib data packets", but no code
@@ -142,37 +144,24 @@ always the private per-frame ZMBC dialect (see
 **Fix:** reword so "pass-through" consistently means "inner codec,
 zlib-compressed (`Compression: 0x00`)".
 
-### 2.2 O.7 (E2–E5) — Smaller spec notes (mostly
+### 2.2 O.7 (E2–E5) — Smaller spec notes
 
-**Status:** [x] done via O.7a &nbsp;**Source:** 
+**Status:** [x] done via O.7a
 
 Landed as the new `## Spec Notes (contract-level)` H2 section
 appended to the end of `docs/FORMAT.md`. Four contract-level notes:
 
-- **E2** (reserved flag bits not forward-compatible) — anchored to
- `VERSION = 1` in `zmbv-core/src/header.rs`, the absence of
- `HeaderFlags::from_byte` reserved-bit validation, and
- `decode.rs::decode`'s only checking bits 0/1/2 of inner Frame Flags.
-- **E3** (FLAC per-slice framing overhead) — 42-byte `fLaC` magic +
- 38-byte mandatory `STREAMINFO` block minimum + per-stream frame
- headers = 42 bytes minimum per slice; ~2.0–2.5 KiB/s constant-rate
- overhead at 50–60 fps.
-- **E4** (audio-only / per-stream-disable is a non-goal) — anchored
- to `AudioCodec = None` (header byte `0x0C`) as the only audio-absence
- signal, `InvalidAudioParams` enforcement in
- `zmbv-core/src/header.rs::ZmbcHeader::read`, and the
- `Header.Framerate.num/den` lockstep model.
-- **E5** (`frame_count` u32 overflow + `0` streaming sentinel) —
- anchored to `parse_from_end`'s `if declared_count == 0` branch
- (`zmbv-core/src/footer.rs:117`) and the `FooterIndexWrongCount`
- return at `zmbv-core/src/footer.rs:143`.
+- **E2** (reserved flag bits not forward-compatible)
+- **E3** (FLAC per-slice framing overhead)
+- **E4** (audio-only / per-stream-disable is a non-goal)
+- **E5** (`frame_count` u32 overflow + `0` streaming sentinel)
 
 **Kept here** as a tombstone for cross-reference from §1–2 of
 `FORMAT.md` and from `ARCHITECTURE.md` §7.3.
 
 ### 2.3 O.6 (E1) — Conformance vectors (optional, medium)
 
-**Status:** [ ] open &nbsp;**Source:** 
+**Status:** [ ] open
 
 Add `tests/vectors/`: one golden `.zmbc` per pixel format + one seek
 case, each with expected RGBA and CRC, so an independent
@@ -184,20 +173,19 @@ review as an optional follow-up.
 
 ## 3. Test gaps — Code-review findings not yet exercised
 
-### 3.0 T.5 — Test gaps from the 78cefc4 review (parent of T.5a + T.5b)
+### 3.0 T.5 — Test gaps from toolchain-pin review
 
-**Status:** [ ] open &nbsp;**Source:** §Recent changes (post-2026-07-10)
+**Status:** [ ] open
 
-Umbrella task for the two test gaps the code-reviewer flagged in
-the 78cefc4 toolchain-pin review. Closed when both sub-tasks are
-done:
+Umbrella task for the test gaps flagged in toolchain-pin review. 
+Closed when both sub-tasks are done:
 
 - **T.5a** — see §3.1 (zmbc-server wasm-bindgen-test for the no-buffer sequential-decode path)
 - **T.5b** — see §3.2 (zmbc-encoder empty-`raw_frames` unit test for the stats path)
 
 ### 3.1 T.5a (zmbc-server) — wasm-bindgen-test for no-buffer sequential-decode path
 
-**Status:** [ ] open &nbsp;**Source:** §Recent changes (post-2026-07-10)
+**Status:** [ ] open
 
 Add a wasm-bindgen-test for the no-buffer sequential-decode path:
 construct a decoder via `new_streaming` (no full-file buffer), then
@@ -206,23 +194,23 @@ panicking on `unwrap` in the `if let Some(buffer)` branch.
 
 ### 3.2 T.5b (zmbc-encoder) — Empty-`raw_frames` unit test for the stats path
 
-**Status:** [ ] open &nbsp;**Source:** 
+**Status:** [ ] open
 
 Add a unit test that runs `write_zmbc_reencode` with an empty
-`raw_frames` slice and captures the encode-stats `eprintln` via the
-existing `line!(w, …)` writer infrastructure used by `Info`. Assert
-that `"N/A"` appears in the stats output — this exercises the new
-`checked_div` `None → "N/A"` branch on `mean_kf` / `mean_df`.
+`raw_frames` slice and captures the encode-stats `eprintln`. 
+Assert that `"N/A"` appears in the stats output — this exercises the 
+`checked_div None → "N/A"` branch on `mean_kf` / `mean_df`.
 
 ---
 
 ## 4. Blocked on hardware — Validation (Phase 1.5)
 
 **Status:** [~] blocked on physical playback hardware + reference
-captures on local disk &nbsp;**Source:** §Phase 1.5 Validation
+captures on local disk
 
-> ✅ R.1 and R.9 are resolved — re-encode pipeline + lockstep clock
-> fixed. These two remaining checks need physical playback hardware.
+> ✅ R.1, R.8 (lockstep audio math via `cumulative_samples()`), and R.9 are resolved
+> — re-encode pipeline + clock math + audio fix. These two remaining checks
+> need physical playback hardware.
 
 ### 4.1 Zero screen tearing, no interleaving artifacts, no timing drift over 5+ minute playback
 
@@ -233,81 +221,47 @@ captures on local disk &nbsp;**Source:** §Phase 1.5 Validation
 ## 5. Blocked on accounts — Cloudflare deployment (Phase 3.3)
 
 **Status:** [~] blocked on Cloudflare accounts + domain + R2 bucket
-&nbsp;**Source:** §Phase 3.3 Deployment
 
 ### 5.1 Configure Cloudflare Pages for static site hosting
-
 ### 5.2 Set up Cloudflare R2 bucket for `.zmbc` assets
-
 ### 5.3 Wire range-request support (CORS, `Range` headers) on R2
-
 ### 5.4 Deploy and validate end-to-end — load `.zmbc` from R2 → Wasm decode → WebGL render
 
 The web-player pipeline is shipped but the live deployment
-(`zmbc-web-player/ → Cloudflare Pages`) is gated on accounts.
+(`zmbc-web-player/` → Cloudflare Pages`) is gated on accounts.
 Cross-referenced in [`ARCHITECTURE.md` §8.6](../ARCHITECTURE.md#86-cloudflare-deployment-phase-33).
 
 ---
 
-## 6. Nice-to-have — Listed under "Future / Nice-to-Have" in ``
+## 6. Nice-to-have
 
-**Source for all:** §Future / Nice-to-Have.
+**Status:** [ ] open
 Gated on no external resources; pick up as time permits.
 
 ### 6.1 Pack keyframes in parallel
-
-**Status:** [ ] open
-
 The `zmbc-encoder pack` K-frame encode path is currently serial. Run
 the K keyframes of the GOP in parallel via `std::thread::scope` and
-collect.
-
-> Note: the GOP-atomic O.9b encoder writes **one** `GopBlock` per GOP
-> with **one** zlib/zstd stream per GOP — the parallel speedup would
-> be per-GOP, not per-keyframe inside a GOP.
+collect. (Note: the GOP-atomic O.9b encoder writes **one** `GopBlock` 
+per GOP so speedup is per-GOP, not per-keyframe).
 
 ### 6.2 Pack stats display (encoding time, mean keyframe size, progress bar)
-
-**Status:** [ ] open
-
-`pack` should display more stats (encoding time, mean keyframe size)
-and a progress bar. The `mean_kf` / `mean_df` `checked_div → "N/A"`
-path (tested by T.5b, §3.2) is the only currently-handled edge case.
+`pack` should display more stats and a progress bar.
 
 ### 6.3 Review `/tmp` usage
-
-**Status:** [ ] open
-
 Audit `zmbc-encoder` and `zmbc-inspect` for `std::env::temp_dir()`
 usage; ensure all temp files are routed through the
-`TempDir` / `TEMP_REGISTRY` machinery that landed in
-DONE 2026-07-10 (the
-"`Ensure temporary files are always cleaned on error or cancel`"
-task).
+`TempDir` / `TEMP_REGISTRY` machinery used throughout the codebase.
 
-### 6.4 Rename `prepack.sh` → `repack.sh` for regular zmbv avi files (zlib9+exhaustive mv+flac)
-
-**Status:** [ ] open
-
-Cosmetic. Touches `scripts/zmbv-prepack.sh` → `scripts/zmbv-repack.sh`
-(but the existing `scripts/zmbv-repack.sh` is already taken by
-another tool — coordinate or pick a third name).
+### 6.4 Rename `prepack.sh` → `repack.sh` for regular zmbv avi files
+Cosmetic. Touches `scripts/zmbv-prepack.sh` → `scripts/zmbv-repack.sh`.
 
 ### 6.5 Explore multiple audio tracks — usage?
-
-**Status:** [ ] open
-
-The format spec is single-audio-track (per `ARCHITECTURE.md` §1
-non-goals table). Decide whether to lift the non-goal. Likely
-non-goal-stays given the lockstep A/V math from R.8.
+Decide whether to lift the single-audio non-goal. Likely non-goal-stays given 
+the lockstep A/V math from R.8.
 
 ### 6.6 Explore metadata tags
-
-**Status:** [ ] open
-
-The 32-byte header is the only metadata, plus FLAC stream-level
-metadata inside each slice. Decide whether a small tags block (title,
-author, capture date) is worth the extra header bytes.
+Decide whether a small tags block (title, author, capture date) is worth 
+the extra header bytes.
 
 ---
 
@@ -315,12 +269,8 @@ author, capture date) is worth the extra header bytes.
 
 | Doc | What it covers | Where to look for open items |
 |---|---|---|
-| `` | Full history — phase-by-phase completion record, audit trails, file:line anchors. Authoritative for *what was done and why*. | The `[ ]` items still in `` (left in place as historical context, mirrored here). |
-| **This file (`ROADMAP.md`)** | Forward-looking — the *what's next* slice, priority-ordered for triage. | You are here. |
+| **This file (`ROADMAP.md`)** | Forward-looking work and point-in-time task history — priority-ordered for triage. | You are here. |
 | [`README.md`](../README.md) | Newcomer-facing overview + install + run. | §"Known issues (open)" mirrors the CRITICAL + O.1 items from this file. |
 | [`ARCHITECTURE.md`](../ARCHITECTURE.md) | Engineer-onboarding design doc. | §8 "Open architectural issues" mirrors §0 (CRITICAL) and §1 (high-priority bugs). |
 | [`SPEC.md`](../SPEC.md) | The rules + the requirements. | §3 / §4.1 wording fix is tracked here as §2.1. |
 | [`docs/FORMAT.md`](./FORMAT.md) | Byte-by-byte container spec. | §6 (max-dim rule) and the "pass-through" wording fix are tracked here as §1.2 and §2.1. |
-
-**Convention:** when an item here is done, mark it `[x]` here **and**
-in ``, with the commit SHA in the latter for the audit trail.
