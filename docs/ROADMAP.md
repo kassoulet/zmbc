@@ -252,8 +252,15 @@ Audit `zmbc-encoder` and `zmbc-inspect` for `std::env::temp_dir()`
 usage; ensure all temp files are routed through the
 `TempDir` / `TEMP_REGISTRY` machinery used throughout the codebase.
 
-### 6.4 Rename `prepack.sh` → `repack.sh` for regular zmbv avi files
-Cosmetic. Touches `scripts/zmbv-prepack.sh` → `scripts/zmbv-repack.sh`.
+### 6.4 ~~Rename `prepack.sh` → `repack.sh` for regular zmbv avi files~~ — RESOLVED (moot: script deleted)
+
+**Status:** [x] moot (superseded by `a321b94`)
+
+`scripts/zmbv-prepack.sh` was deleted and its 142-line `ffmpeg` repack logic inlined
+as a `zmbv_repack()` bash function inside `scripts/zmbv-pipeline.sh`. The cosmetic
+rename was never applied because the prior helper script was deleted outright;
+downstream callers run repack in isolation via `bash scripts/zmbv-pipeline.sh <file>.avi`
+and the full batch path runs against a directory of `.avi` files unconditionally.
 
 ### 6.5 Explore multiple audio tracks — usage?
 Decide whether to lift the single-audio non-goal. Likely non-goal-stays given 

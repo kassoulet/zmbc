@@ -159,9 +159,9 @@ cargo run -p zmbc-encoder --release -- pack \
  --keyframe-interval 30
 ```
 
-(`m 0` = zlib pass-through, fastest; `m 1` = zstd deep re-encode. DOSBox-style
-`.avi` captures can be re-packed to tighter Matroska first via
-`scripts/zmbv-prepack.sh` without going through the full pipeline.)
+(`m 0` = zlib pass-through, fastest; `m 1` = zstd deep re-encode.DOSBox-style `.avi` captures can be re-packed to tighter Matroska via the
+`zmbv_repack()` step inlined into `scripts/zmbv-pipeline.sh` — no need to run the
+full pipeline.)
 
 Play a `.zmbc`:
 
@@ -233,9 +233,7 @@ from the self-describing header — there is no `bpp` command-line argument.
 
 `wasm-bindgen` bindings for the browser decoder (`target: wasm32-unknown-unknown`).
 Exposes a stateful `ZmbcWasmDecoder` that keeps `zmbv-core`'s decoder warm
-across calls so each range-requested GOP block decodes without a full
-re-init. **Currently the web shell still full-file-fetches the `.zmbc`**
-(`bpp` is hardcoded to 16 in `web/src/decoder.ts`); the design target is
+across calls so each range-requested GOP block decodes without a fullre-init. **Currently the browser shell (`zmbc-web-player/`) still full-file-fetches the `.zmbc`** (`bpp` is hardcoded to 16 in `zmbc-web-player/src/decoder.ts`); the design target is
 `Content-Range` trailer → footer index → nearest prior keyframe →
 forward-decode, tracked in `` FH.4. The Vite + TypeScript shell in
 this repo consumes the produced `.wasm` and renders via WebGL (which is
@@ -256,7 +254,7 @@ Multiformat analyzer with three subcommands:
  below (default output: `<modern-stem>-<legacy-stem>.compare.html`).
 
 For batch processing of legacy captures, the `scripts/zmbv-pipeline.sh`
-helper runs prepack + inspect on every `.avi` in a directory.
+helper runs the pipeline's built-in repack + standalone inspect on every `.avi` in a directory.
 
 ---
 
