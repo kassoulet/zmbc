@@ -1094,10 +1094,51 @@ mod tests {
         let (dw, dh, ratio) = display_dimensions(320, 200, zmbv_core::PAR_4_3);
         assert_eq!(dw, 427);
         assert_eq!(dh, 200);
-        assert!(ratio.contains("2.133"), "ratio = {ratio}");
+        assert!(ratio.contains("2.135"), "ratio = {ratio}");
         let (dw, dh, _ratio) = display_dimensions(640, 400, zmbv_core::PAR_4_3);
         assert_eq!(dw, 853);
         assert_eq!(dh, 400);
+    }
+
+    /// `display_dimensions` must not panic or emit a NaN/inf ratio
+    /// when the height is 0. The PAR_4_3 branch short-circuits the
+    /// `dw / dh` division and returns the literal "?" instead — both
+    /// `x/0 = ±inf` and `0/0 = NaN` are bad strings to surface in a
+    /// report. The header reader rejects height=0 today, so this is
+    /// defense-in-depth; the test pins the contract so a future
+    /// refactor can't silently drop the guard.
+    #[test]
+    fn display_dimensions_returns_question_mark_when_height_is_zero() {
+        // PAR_4_3 + height=0: dw is still computable (width × 4/3),
+        // but the ratio short-circuits to "?" because dw/dh = 427/0
+        // would be ±inf.
+        let (dw, dh, ratio) = display_dimensions(320, 0, zmbv_core::PAR_4_3);
+        assert_eq!(dw, 427, "320 × 4/3 = 426.67, rounded = 427");
+        assert_eq!(dh, 0);
+        assert_eq!(
+            ratio, "?",
+            "PAR_4_3 + dh=0 must short-circuit to '?' (no NaN/inf string)"
+        );
+
+        // PAR_4_3 + both zero: same "?" short-circuit; dw is 0
+        // because 0 × 4/3 = 0 (rounded). The 0/0 case is the one
+        // that would have produced NaN before the guard existed.
+        let (dw, dh, ratio) = display_dimensions(0, 0, zmbv_core::PAR_4_3);
+        assert_eq!(dw, 0);
+        assert_eq!(dh, 0);
+        assert_eq!(
+            ratio, "?",
+            "PAR_4_3 + dw=0, dh=0 also short-circuits to '?' (no 0/0 = NaN)"
+        );
+
+        // Sanity: the non-degenerate PAR_4_3 path is unaffected by
+        // the guard. If this assertion fails, the guard or the
+        // rounding drifted, not just the degenerate case.
+        let (_dw, _dh, ratio) = display_dimensions(320, 200, zmbv_core::PAR_4_3);
+        assert_ne!(
+            ratio, "?",
+            "PAR_4_3 + dh>0 must produce a real ratio, got {ratio}"
+        );
     }
 
     /// The Input section renders the PAR row with the human-readable label, computed display dimensions, and a fallback dash when the source had no PAR info.
