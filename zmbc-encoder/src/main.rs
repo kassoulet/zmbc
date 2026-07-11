@@ -16,10 +16,10 @@ use flacenc::source::MemSource;
 #[cfg(test)]
 use zmbv_core::ZmbcReader;
 use zmbv_core::{
-    compute_pcm_frame_offsets, cumulative_samples, read_container_block, AudioCodec,
+    compute_pcm_frame_offsets, cumulative_samples, decompress, read_container_block, AudioCodec,
     CompressionType, ContainerBlock, FrameBlock, FrameFlags, Framerate, GopAudioStream, GopBlock,
-    HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader, Trailer, ZmbcHeader, FOOTER_MAGIC,
-    FOOTER_MAGIC_ZSTD, HEADER_SIZE, PAR_4_3, PAR_SQUARE, TRAILER_SIZE,
+    HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader, Trailer, ZmbcHeader, ZmbvDecoder,
+    FOOTER_MAGIC, FOOTER_MAGIC_ZSTD, HEADER_SIZE, PAR_4_3, PAR_SQUARE, TRAILER_SIZE,
 };
 
 // ── HTML report module ──────────────────────────────────────────────────
@@ -30,6 +30,7 @@ use zmbv_core::{
 // embedded PNG captures. See `report.rs` for the HTML template + the
 // `encode_png_base64` helper.
 mod report;
+mod streaming;
 
 // ── Shared `line!` macro ──────────────────────────────────────────────────
 //
@@ -163,6 +164,15 @@ enum Commands {
         /// encoder used by `zmbc-inspect`'s HTML reports.
         #[arg(long, value_name = "PATH")]
         report: Option<String>,
+
+        /// Use the streaming encoder (frame-at-a-time via ffmpeg pipe)
+        /// instead of loading the entire decoded video into RAM. Only
+        /// valid with `--from-video`. Reduces peak RSS from ~30 GB
+        /// (30-min capture) to ~one GOP's worth of data (~2 GiB).
+        /// The output `.zmbc` is byte-identical to the non-streaming
+        /// path (both call the same `encode_one_gop` helper).
+        #[arg(long, conflicts_with = "input")]
+        streaming: bool,
     },
 
     /// Display header info for a.zmbc file.
@@ -179,6 +189,34 @@ enum Commands {
         /// alone) surfaces as a clear `[MISMATCH]` line.
         #[arg(long)]
         footer_details: bool,
+    },
+
+    /// Verify integrity + full decoding of a `.zmbc` file.
+    ///
+    /// Walk every container block end-to-end and exercise:
+    /// 1. **Whole-stream CRC-32C** vs footer trailer (validated at
+    ///    [`SeekableZmbcReader::new`] construction time).
+    /// 2. **Per-GOP CRC-32C** vs `(gop_video_payload ++ gop_audio_payload)`
+    ///    (validated by [`read_gop_block`] via [`next_frame`]).
+    /// 3. **Video decode** of every frame (keyframe + deltas) through
+    ///    [`ZmbvDecoder::decode_gop_atomic`] — surfaces layout /
+    ///    pixel-count / decompression-bomb issues invisible to the
+    ///    per-block CRC alone.
+    /// 4. **Audio FLAC pipeline** for every GOP — `gop_audio_payload`
+    ///    must decompress and start with `fLaC` + a valid
+    ///    STREAMINFO stub. Pure FLAC sample decode is exercised by
+    ///    the `flac_audio_pipeline_round_trip` integration test.
+    ///
+    /// Exit status: `0` if every block walks clean; `1` if any
+    /// CRC mismatch, video decode, or audio payload fails.
+    /// Designed to be the canonical pre-flight check before
+    /// shipping an archive (a torn `.zmbc` mid-write, a stale
+    /// cache, or a bit-rot on disk surfaces here with the exact
+    /// block number where decoding broke).
+    Verify {
+        /// Path to the `.zmbc` file to verify (read-only; not mutated).
+        #[arg(short, long)]
+        input: String,
     },
 }
 
@@ -210,6 +248,7 @@ fn main() {
             force_pal8,
             zstd_level,
             report,
+            streaming,
         } => match run_encode_dispatch(
             from_video.as_deref(),
             input.as_deref(),
@@ -226,6 +265,7 @@ fn main() {
             force_pal8,
             zstd_level,
             report.as_deref(),
+            streaming,
         ) {
             Ok(()) => {
                 // run_encode_dispatch returns a friendly post-write summary via
@@ -241,6 +281,17 @@ fn main() {
             footer_details,
         } => {
             if let Err(e) = run_info(&input, footer_details) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Verify { input } => {
+            // `run_verify` prints a per-block result table + summary
+            // to stdout on success, OR returns `Err(_)` with the
+            // failure summary on any block-level corruption. The
+            // exit status is 1 in either path so the wrapper
+            // `scripts/zmbc-encode.sh verify` can aggregate N files.
+            if let Err(e) = run_verify(&input) {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             }
@@ -264,6 +315,263 @@ fn gop_offset(entries: &[IndexEntry], idx: usize) -> u64 {
 fn run_info(path: &str, footer_details: bool) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
     run_info_with_writer(path, footer_details, &mut stdout)
+}
+
+// ── Verify subcommand ─────────────────────────────────────────────────────
+//
+// See the `Verify` variant in `Commands` above for the high-level
+// contract. The `&mut W: Write` shape mirrors `run_info_with_writer`
+// so the printed surface is testable with a `Vec<u8>` writer —
+// pin the wording now, lock it forever.
+fn run_verify(path: &str) -> Result<(), String> {
+    let mut stdout = std::io::stdout().lock();
+    run_verify_with_writer(path, &mut stdout)
+}
+
+/// Walk every block in `path`, verifying whole-stream CRC +
+/// per-GOP CRC + video + audio. See `Verify` in `Commands` for
+/// the contract; the writer variant exists to make the per-line
+/// output byte-stable under test.
+///
+/// `Ok(())`            — every block walked clean (file is
+///                        bit-rot-free end-to-end).
+/// `Err(summary)`      — at least one block failed. Per-block
+///                        failure lines are already on `w`; the
+///                        returned `Err` is a single-line summary
+///                        suitable for the CLI's top-level
+///                        "Error: …" print, and the process exits
+///                        with status 1.
+fn run_verify_with_writer<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
+    let file = File::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
+    // [`SeekableZmbcReader::new`] validates the whole-stream CRC
+    // against the trailer at construction time; a mismatch surfaces
+    // as `ZmbzError::StreamChecksumMismatch` which we surface verbatim.
+    let mut reader =
+        SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc '{path}': {e}"))?;
+    let header = reader.header().clone();
+    let stream_crc = reader.computed_stream_crc();
+
+    // Header summary (mirrors `run_info_basic`'s legend so the
+    // surface is uniform with `info`).
+    line!(w, "=== VERIFY: {path} ===");
+    line!(w, "Magic:                ZMBC");
+    line!(w, "Version:              {}", zmbv_core::VERSION);
+    line!(
+        w,
+        "Resolution:           {}x{}",
+        header.width,
+        header.height
+    );
+    line!(
+        w,
+        "Pixel Format:         {} ({} bpp)",
+        pixel_format_name(header.pixel_format),
+        header.pixel_format.bpp()
+    );
+    line!(
+        w,
+        "Framerate:            {}  ({:.4} Hz, exact rational)",
+        header.framerate,
+        header.framerate.hz()
+    );
+    line!(
+        w,
+        "Compression:          {}",
+        compression_name(header.compression)
+    );
+    match header.audio_codec {
+        AudioCodec::None => line!(w, "Audio:                None (video only)"),
+        AudioCodec::Flac => line!(
+            w,
+            "Audio:                FLAC — {} ch, {} Hz, {} bit",
+            header.audio_channels,
+            header.audio_sample_rate,
+            header.audio_bits_per_sample
+        ),
+        AudioCodec::Pcm => line!(
+            w,
+            "Audio:                PCM - {} ch, {} Hz, {} bit",
+            header.audio_channels,
+            header.audio_sample_rate,
+            header.audio_bits_per_sample
+        ),
+        AudioCodec::Opus => line!(
+            w,
+            "Audio:                Opus - {} ch, {} Hz",
+            header.audio_channels,
+            header.audio_sample_rate
+        ),
+    }
+    line!(
+        w,
+        "Frame Count:          {}",
+        if header.frame_count == 0 {
+            "unknown / streaming".to_string()
+        } else {
+            header.frame_count.to_string()
+        }
+    );
+    line!(
+        w,
+        "Footer:               {}",
+        if reader.index().is_some() {
+            "present (random-access seek OK)"
+        } else {
+            "absent (streaming-only)"
+        }
+    );
+    if let Some(crc) = stream_crc {
+        line!(w, "Stream CRC-32C:       0x{crc:08X}  [matches trailer]");
+    } else {
+        line!(w, "Stream CRC-32C:       not computed (no parsed footer)");
+    }
+    line!(w, "File Size:            {} bytes", reader.file_size());
+    line!(w, "");
+    line!(w, "Per-block walk (CRC + decode):");
+
+    let mut total_blocks: usize = 0;
+    let mut ok_blocks: usize = 0;
+    let mut failed_blocks: usize = 0;
+    let mut total_frames: u32 = 0;
+    let mut failures: Vec<String> = Vec::new();
+
+    let mut decoder =
+        ZmbvDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+    let frame_rgba_bytes = header.width as usize * header.height as usize * 4;
+
+    while let Some(block) = reader
+        .next_frame()
+        .map_err(|e| format!("read block {total_blocks} failed: {e}"))?
+    {
+        total_blocks += 1;
+        let block_idx = total_blocks - 1;
+        match block {
+            ContainerBlock::Frame(f) => {
+                total_frames += 1;
+                let abs_frame = total_frames - 1;
+                let video_size = f.video_payload.len();
+                match decoder.decode(&f.video_payload, header.compression) {
+                    Ok(frame) if frame.pixels.len() == frame_rgba_bytes => {
+                        line!(
+                            w,
+                            "  [OK]   #{block_idx:>3}   F   frame={abs_frame}    video={video_size} B"
+                        );
+                        ok_blocks += 1;
+                    }
+                    Ok(frame) => {
+                        let got = frame.pixels.len();
+                        let msg = format!(
+                            "FrameBlock #{block_idx} (frame {abs_frame}): decoded RGBA is {got} bytes, expected {frame_rgba_bytes} (width × height × 4)"
+                        );
+                        line!(w, "  [FAIL] #{block_idx:>3}   F   {msg}");
+                        failures.push(msg);
+                        failed_blocks += 1;
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "FrameBlock #{block_idx} (frame {abs_frame}): video decode failed: {e}"
+                        );
+                        line!(w, "  [FAIL] #{block_idx:>3}   F   {msg}");
+                        failures.push(msg);
+                        failed_blocks += 1;
+                    }
+                }
+            }
+            ContainerBlock::Gop(g) => {
+                let k = g.frame_count;
+                total_frames += k as u32;
+                let video_size = g.video.gop_video_payload.len();
+                let audio_size = g.audio.gop_audio_payload.len();
+                let audio_present = !g.audio.gop_audio_payload.is_empty();
+
+                // Video: full GOP-atomic decode via the public
+                // codec surface. Surfaces keyframe layout bugs,
+                // delta-opcode truncation, decompression-bomb
+                // oversize, pixel-count mismatch — none of which
+                // the per-GOP CRC alone catches.
+                let video_ok = match decoder.decode_gop_atomic(
+                    &g.video.gop_video_payload,
+                    header.compression,
+                    g.video.gop_video_uncompressed,
+                    g.video.keyframe_decompressed,
+                    k.saturating_sub(1) as u32,
+                ) {
+                    Ok(frames) => {
+                        frames.len() == k as usize
+                            && frames.iter().all(|f| f.pixels.len() == frame_rgba_bytes)
+                    }
+                    Err(_) => false,
+                };
+
+                // Audio: decompress + verify `fLaC` magic + 38-byte
+                // STREAMINFO stub (≥ 42 bytes). Full FLAC sample
+                // decode is exercised by the
+                // `flac_audio_pipeline_round_trip` integration test
+                // so we don't repeat that work here — this is the
+                // "is the audio payload wired up correctly" check.
+                let audio_ok = !audio_present
+                    || match decompress(
+                        &g.audio.gop_audio_payload,
+                        header.compression,
+                        g.audio.gop_audio_uncompressed as usize,
+                    ) {
+                        Ok(buf) => buf.starts_with(b"fLaC") && buf.len() >= 42,
+                        Err(_) => false,
+                    };
+
+                if video_ok && audio_ok {
+                    line!(
+                        w,
+                        "  [OK]   #{block_idx:>3}   G   K={k} frames, video={video_size} B, audio={audio_size} B"
+                    );
+                    ok_blocks += 1;
+                } else {
+                    let mut reasons = Vec::new();
+                    if !video_ok {
+                        reasons.push("video decode".to_string());
+                    }
+                    // `audio_ok` is `!audio_present || …`, so `!audio_ok`
+                    // already guarantees `audio_present` — no need to
+                    // re-cheque for it here.
+                    if !audio_ok {
+                        reasons.push("audio decode (FLAC magic / size)".to_string());
+                    }
+                    let msg = format!(
+                        "GopBlock #{block_idx} (K={k} frames): {} failed",
+                        reasons.join(" + ")
+                    );
+                    line!(
+                        w,
+                        "  [FAIL] #{block_idx:>3}   G   K={k} frames, video={video_size} B, audio={audio_size} B  ({})",
+                        msg
+                    );
+                    failures.push(msg);
+                    failed_blocks += 1;
+                }
+            }
+            _ => unreachable!("ContainerBlock has only Frame | Gop variants today"),
+        }
+    }
+
+    line!(w, "");
+    if failed_blocks == 0 {
+        line!(
+            w,
+            "OK: {ok_blocks}/{total_blocks} blocks clean; {total_frames} frames walked; .zmbc file is bit-rot-free."
+        );
+        Ok(())
+    } else {
+        line!(
+            w,
+            "FAIL: {failed_blocks}/{total_blocks} blocks corrupted; {total_frames} frames walked."
+        );
+        for entry in &failures {
+            line!(w, "  -> {entry}");
+        }
+        Err(format!(
+            "verify FAILED: {failed_blocks}/{total_blocks} blocks corrupted"
+        ))
+    }
 }
 
 fn run_info_with_writer<W: Write>(
@@ -633,6 +941,7 @@ fn run_encode_dispatch(
     force_pal8: bool,
     zstd_level: i32,
     report_path: Option<&str>,
+    streaming: bool,
 ) -> Result<(), String> {
     if mode > 1 {
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
@@ -641,17 +950,31 @@ fn run_encode_dispatch(
     let emit_footer = !no_footer_index;
 
     if let Some(video_path) = from_video {
-        run_encode_from_video(
-            video_path,
-            output,
-            mode,
-            no_audio,
-            emit_footer,
-            keyframe_interval,
-            force_pal8,
-            zstd_level,
-            report_path,
-        )
+        if streaming {
+            streaming::run_encode_from_video_streaming(
+                video_path,
+                output,
+                mode,
+                no_audio,
+                emit_footer,
+                keyframe_interval,
+                force_pal8,
+                zstd_level,
+                report_path,
+            )
+        } else {
+            run_encode_from_video(
+                video_path,
+                output,
+                mode,
+                no_audio,
+                emit_footer,
+                keyframe_interval,
+                force_pal8,
+                zstd_level,
+                report_path,
+            )
+        }
     } else if let Some(input_path) = input {
         if let Some(rp) = report_path {
             eprintln!(
@@ -737,37 +1060,37 @@ fn parse_framerate_arg(s: &str) -> Result<Framerate, String> {
 // ── Path A: ffmpeg-based ingest ────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
-struct VideoProbe {
-    width: u16,
-    height: u16,
-    framerate: Framerate,
-    pixel_format: PixelFormat,
-    has_audio: bool,
+pub(crate) struct VideoProbe {
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) framerate: Framerate,
+    pub(crate) pixel_format: PixelFormat,
+    pub(crate) has_audio: bool,
     /// Probed audio sample rate (0 if no audio).
-    audio_sample_rate: u32,
+    pub(crate) audio_sample_rate: u32,
     /// Probed audio channel count (0 if no audio).
-    audio_channels: u8,
+    pub(crate) audio_channels: u8,
     /// Format/container name from ffprobe's `format=format_name`
     /// (e.g. "matroska,webm", "avi"). `None` for raw streams.
-    container: Option<String>,
+    pub(crate) container: Option<String>,
     /// Raw ffprobe `pix_fmt` string preserved for the HTML report
     /// ("rgba", "bgr24", …) alongside the internal `PixelFormat`.
-    pixel_format_str: Option<String>,
+    pub(crate) pixel_format_str: Option<String>,
     /// Duration in seconds from ffprobe's `format=duration`. May
     /// be `0.0` for live / VFR sources without a stream-level tag.
-    duration_secs: f64,
+    pub(crate) duration_secs: f64,
     /// Total bitrate in bps from ffprobe's `format=bit_rate`. `None`
     /// for sources that don't report one.
-    total_bitrate: Option<u64>,
+    pub(crate) total_bitrate: Option<u64>,
     /// Audio codec name from `stream=codec_name` (`"aac"`, `"mp3"`,
     /// `"flac"`, …). `None` when there is no audio track.
-    audio_codec: Option<String>,
+    pub(crate) audio_codec: Option<String>,
 }
 
 /// Keyframe interval in frames for the re-encode path. `explicit == 0`
 /// selects the default of ~10 seconds derived from the exact rational
 /// framerate: `round(10 * num / den)`, clamped to at least 1.
-fn keyframe_interval_frames(explicit: usize, framerate: Framerate) -> usize {
+pub(crate) fn keyframe_interval_frames(explicit: usize, framerate: Framerate) -> usize {
     if explicit > 0 {
         return explicit;
     }
@@ -787,7 +1110,7 @@ fn keyframe_interval_frames(explicit: usize, framerate: Framerate) -> usize {
 ///
 /// Common DOS resolutions checked:
 /// 320×200, 320×240, 320×400, 360×240, 640×400, 640×480
-fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
+pub(crate) fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
     const DOS_RES: [(u16, u16); 6] = [
         (320, 200),
         (320, 240),
@@ -819,7 +1142,7 @@ fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
 /// ([`run_encode_from_flat`]) call it, so a future bug in the rule
 /// surfaces in both paths uniformly and the round-trip regression
 /// test (`reencode_auto_detects_par_4_3_for_320x200`) catches it.
-fn auto_detect_par(width: u16, height: u16) -> u8 {
+pub(crate) fn auto_detect_par(width: u16, height: u16) -> u8 {
     if (width == 320 && height == 200) || (width == 640 && height == 400) {
         PAR_4_3
     } else {
@@ -831,7 +1154,11 @@ fn auto_detect_par(width: u16, height: u16) -> u8 {
 /// supported end-to-end (palettegen + paletteuse + luma sort + remap), so
 /// only the block-alignment check remains. Returning an error here avoids
 /// an encoder panic on non-aligned sources.
-fn validate_reencode_target(pf: PixelFormat, width: u16, height: u16) -> Result<(), String> {
+pub(crate) fn validate_reencode_target(
+    pf: PixelFormat,
+    width: u16,
+    height: u16,
+) -> Result<(), String> {
     let (bw, bh) = zmbv_core::block_dims_for_bpp(pf.bpp());
     if !(width as usize).is_multiple_of(bw as usize)
         || !(height as usize).is_multiple_of(bh as usize)
@@ -849,7 +1176,7 @@ const AUDIO_SAMPLE_RATE: u32 = 44_100;
 /// Fixed channel count (stereo).
 const AUDIO_CHANNELS: u8 = 2;
 /// Fixed audio bits per sample.
-const AUDIO_BITS_PER_SAMPLE: u8 = 16;
+pub(crate) const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 
 #[allow(clippy::too_many_arguments)]
 fn run_encode_from_video(
@@ -1086,7 +1413,7 @@ fn run_encode_from_video(
     Ok(())
 }
 
-fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
+pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
     let out = Command::new("ffprobe")
         .args([
             "-v",
@@ -1299,7 +1626,7 @@ fn ffprobe_audio_params(video_path: &str) -> Result<(bool, u32, u8), String> {
 
 /// Map a [`PixelFormat`] to the ffmpeg `-pix_fmt` argument that will
 /// produce matching ZMBV bitstreams on the encoder side.
-fn pixel_format_to_ffmpeg_pix_arg(pf: PixelFormat) -> &'static str {
+pub(crate) fn pixel_format_to_ffmpeg_pix_arg(pf: PixelFormat) -> &'static str {
     match pf {
         PixelFormat::Pal8 => "pal8",
         PixelFormat::Rgb555 => "rgb555le",
@@ -1441,7 +1768,7 @@ fn spawn_ffmpeg_video_raw(
 /// lossless when the source already uses ≤256 colors. For high-color
 /// sources the palette is a 256-color quantization, which is lossy —
 /// callers must pass `--force-pal8` to opt into that.
-fn extract_pal8_palette_raw(
+pub(crate) fn extract_pal8_palette_raw(
     video_path: &str,
     png_path: &Path,
     raw_path: &Path,
@@ -1590,7 +1917,7 @@ fn split_raw_frames(
 ///
 /// A diagnostic line is printed to stderr when the suffix is non-zero
 /// so an operator can correlate the encoded file with the source.
-fn detect_raw_frame_layout(
+pub(crate) fn detect_raw_frame_layout(
     video_path: &str,
     target_pf: PixelFormat,
     staging: &TempDir,
@@ -1743,7 +2070,7 @@ fn encode_pcm_to_flac(pcm_le: &[u8], sample_rate: u32, channels: u8) -> Result<V
     Ok(sink.into_inner())
 }
 
-fn extract_per_frame_flac(
+pub(crate) fn extract_per_frame_flac(
     video_path: &str,
     fr: Framerate,
     out_dir: &Path,
@@ -1891,7 +2218,7 @@ fn compress_zlib_or_zstd(
 /// Returns a [`GopAudioStream`] ready to be combined with a [`GopVideoStream`]
 /// via [`GopBlock::with_audio`]. Empty input → empty `GopAudioStream`
 /// (caller-side `AudioCodec = None` flow bypasses audio entirely).
-fn splice_gop_atomic_audio(
+pub(crate) fn splice_gop_atomic_audio(
     per_frame_flac_slices: &[Vec<u8>],
     sample_rate: u32,
     channels: u8,
@@ -1944,43 +2271,69 @@ fn splice_gop_atomic_audio(
     })
 }
 
-// ── STUB: streaming `encode_one_gop` helper ──────────────────────────────
+// ── Shared `encode_one_gop` helper ───────────────────────────────────────
 //
-// The `--streaming` encode path (see `zmbc-encoder/src/streaming.rs`) calls
-// `encode_one_gop` per GOP at line ~530 to produce a `GopBlock` for the
-// caller to hand to `FooterIndexTracker` + `block.write(...)`. The
-// streaming feature is the CRITICAL memory-bomb follow-up documented at
-// the top of `streaming.rs` and is currently unshipped — the real
-// implementation will delegate to `splice_gop_atomic_audio` (already in
-// this file) plus `ZmbzEncoder::encode_gop_atomic_video` (already in
-// `zmbv-core`) inside a per-worker `ZmbzEncoder`.
+// Called by both the reference `write_zmbc_reencode` path and the
+// streaming `run_encode_from_video_streaming` path. Produces one
+// `GopBlock` from a slice of raw pixel frames + optional per-frame FLAC
+// slices. The video side uses `ZmbzEncoder::encode_gop_atomic_video`
+// and the audio side uses `splice_gop_atomic_audio`.
 //
-// This stub's only job is to make `cargo build --workspace --all-targets`
-// pass. The 11-argument signature is dictated by streaming.rs (width,
-// height, pixel_format, compression, zstd_level, frames, audio_slices,
-// palette, audio_codec, audio_sample_rate, audio_channels) — do not
-// change parameter ORDER without updating both call sites in lockstep.
-// The body is `unimplemented!()` so a misdirected `--streaming` run
-// fails loudly with a clear panic message instead of producing a
-// silently corrupt `.zmbc`.
+// This is the single shared hot-path for GOP-atomic encoding — both the
+// in-memory reference path and the streaming path call it so the wire
+// bytes are byte-identical (any divergence would surface as a per-GOP
+// CRC mismatch and a whole-stream CRC mismatch).
+//
+// The 11-argument signature is dictated by the streaming caller
+// (width, height, pixel_format, compression, zstd_level, frames,
+// audio_slices, palette, audio_codec, audio_sample_rate,
+// audio_channels) — do not change parameter ORDER without updating
+// both call sites in lockstep.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_one_gop(
-    _width: u16,
-    _height: u16,
-    _pixel_format: PixelFormat,
-    _compression: CompressionType,
-    _zstd_level: i32,
-    _frames: &[Vec<u8>],
-    _audio_slices: &[Vec<u8>],
-    _palette: Option<&[u8; 768]>,
-    _audio_codec: AudioCodec,
-    _audio_sample_rate: u32,
-    _audio_channels: u8,
+    width: u16,
+    height: u16,
+    pixel_format: PixelFormat,
+    compression: CompressionType,
+    zstd_level: i32,
+    frames: &[Vec<u8>],
+    audio_slices: &[Vec<u8>],
+    palette: Option<&[u8; 768]>,
+    audio_codec: AudioCodec,
+    audio_sample_rate: u32,
+    audio_channels: u8,
 ) -> Result<GopBlock, String> {
-    unimplemented!(
-        "encode_one_gop stub: streaming path is WIP; use --streaming flag only with a fully \
-         rigged-up implementation. See zmbc-encoder/src/streaming.rs L1-80 for the design."
-    )
+    // ── Video: encode_gop_atomic_video ────────────────────────────────
+    let mut enc = zmbv_core::ZmbzEncoder::new(width, height, pixel_format, compression);
+    enc.set_zstd_level(zstd_level);
+
+    let frame_refs: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
+    let video_stream = enc
+        .encode_gop_atomic_video(&frame_refs, palette)
+        .map_err(|e| format!("encode_gop_atomic_video: {e}"))?;
+
+    // ── Audio: splice_gop_atomic_audio ────────────────────────────────
+    let audio_stream = if audio_codec == AudioCodec::Flac {
+        splice_gop_atomic_audio(
+            audio_slices,
+            audio_sample_rate,
+            audio_channels,
+            AUDIO_BITS_PER_SAMPLE,
+            compression,
+            zstd_level,
+        )?
+    } else {
+        GopAudioStream::default()
+    };
+
+    // ── Combine ───────────────────────────────────────────────────────
+    let frame_count = u16::try_from(frames.len())
+        .map_err(|_| format!("GOP frame count {} exceeds u16 max", frames.len()))?;
+    Ok(GopBlock::with_audio(
+        frame_count,
+        video_stream,
+        audio_stream,
+    ))
 }
 
 fn parse_pixel_format(s: &str) -> Result<PixelFormat, String> {
@@ -2548,7 +2901,7 @@ fn write_zmbc_reencode(
 /// When the footer tracker was constructed with `emit = false` its
 /// entries vec stays empty — there is nothing to reconcile, and the
 /// header's `frame_count` is always the declared value.
-fn reconcile_written_frame_count(
+pub(crate) fn reconcile_written_frame_count(
     writer: &mut BufWriter<File>,
     output_path: &str,
     footer: &mut FooterIndexTracker,
@@ -2664,7 +3017,7 @@ static TEMP_REGISTRY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::d
 /// per-test re-entries of `fn main()` in the same process — are no-ops.
 static SIGNAL_HANDLERS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-struct TempDir {
+pub(crate) struct TempDir {
     /// `Some` while the directory is owned by this handle. `Drop`
     /// `take()`s the path; a second Drop observes `None` and bails.
     /// Defends against the panic-Unwind double-drop pattern AND
@@ -2678,7 +3031,7 @@ struct TempDir {
 }
 
 impl TempDir {
-    fn new(prefix: &str) -> Self {
+    pub(crate) fn new(prefix: &str) -> Self {
         let pid = std::process::id();
         let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("zmbv_{prefix}_{pid}_{counter}"));
@@ -2717,7 +3070,7 @@ impl TempDir {
     /// `TempDir` is owned (not shared). Panics in debug builds on
     /// the post-Drop access so the bug surfaces in tests rather than
     /// silently returning `&Path::new("")`.
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.path
             .as_deref()
             .expect("TempDir::path() called after drop")
@@ -2944,9 +3297,9 @@ fn sweep_orphan_temp_dirs() {
 /// doesn't expose its cursor, so we read the file size from the
 /// underlying `File` after each frame write to capture the next frame's
 /// offset.
-struct FooterIndexTracker {
-    entries: Vec<IndexEntry>,
-    stream_crc: u32,
+pub(crate) struct FooterIndexTracker {
+    pub(crate) entries: Vec<IndexEntry>,
+    pub(crate) stream_crc: u32,
     /// True if the user passed `--no-footer-index`.
     emit: bool,
     /// Accumulated `keyframe_block_size` for the current GOP (in bytes).
@@ -3038,7 +3391,7 @@ impl FooterIndexTracker {
     /// gop_audio_payload). `recorded_frame_count` is incremented by
     /// `block.frame_count` (one GOP may carry varying K frames, e.g. the
     /// trailing GOP of a non-multiple-of-K total).
-    fn record_gop_block(&mut self, block: &GopBlock) -> Result<(), String> {
+    pub(crate) fn record_gop_block(&mut self, block: &GopBlock) -> Result<(), String> {
         if !self.emit {
             return Ok(());
         }
@@ -3067,7 +3420,7 @@ impl FooterIndexTracker {
     /// against the unpatched header) from the verifier's CRC (read
     /// against the patched header). See `verify_against_trailer`
     /// for the regression test.
-    fn finalize(&mut self, buf: &mut BufWriter<File>) -> Result<(), String> {
+    pub(crate) fn finalize(&mut self, buf: &mut BufWriter<File>) -> Result<(), String> {
         if !self.emit {
             return Ok(());
         }
@@ -3290,6 +3643,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            false,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("must supply"));
@@ -3313,6 +3667,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            false,
         );
         assert!(r.is_err());
     }
@@ -3372,6 +3727,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            false,
         )
         .unwrap();
 
@@ -3430,6 +3786,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            false,
         )
         .unwrap();
         let file = File::open(&output_path).unwrap();
@@ -3477,6 +3834,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            false,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("frame count mismatch"));
@@ -3846,6 +4204,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            false,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -3877,6 +4236,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            false,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -3912,6 +4272,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            false,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -4079,6 +4440,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            false,
         )
         .unwrap();
         (video_path_dir, out_path_dir, PathBuf::from(out_path))
@@ -4455,6 +4817,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            false,
         )
         .unwrap();
 

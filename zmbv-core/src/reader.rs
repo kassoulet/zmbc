@@ -4,7 +4,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use crate::container_block::{read_container_block, ContainerBlock};
 use crate::error::ZmbzError;
 use crate::footer::Trailer;
-use crate::footer::{INDEX_ENTRY_SIZE, TRAILER_SIZE};
+use crate::footer::TRAILER_SIZE;
 use crate::header::{ZmbzHeader, HEADER_SIZE};
 
 /// A streaming reader for `.zmbc` files.
@@ -64,12 +64,26 @@ impl<R: Read + Seek> ZmbzReader<R> {
         let header = ZmbzHeader::read(&mut buf_reader)?;
 
         // If the header advertises a footer, compute where the frame
-        // block stream ends. The footer is `frame_count * 9` bytes of
-        // Index Array + 16 bytes of Trailer, sitting at the very end
-        // of the file. When `header.frame_count` is 0 (unknown/streaming),
-        // fall back to reading the trailer to get `index_start` directly.
+        // block stream ends by reading the trailer's `index_start`
+        // field directly.
+        //
+        // **Why not compute from `frame_count`?** The footer index is
+        // per-GOP (one `IndexEntry` per GOP block), but `frame_count`
+        // counts *frames*, not GOPs. The previous code computed
+        // `frame_count * INDEX_ENTRY_SIZE + TRAILER_SIZE`, which is
+        // wrong for any file with `frame_count > 0` and GOPs larger
+        // than 1 frame — the computed footer size was too large,
+        // `stream_end` was set too early, and the reader stopped
+        // reading frame blocks prematurely, missing most of the file
+        // (GLM.md issue #4).
+        //
+        // The fix: always read the trailer from the end of the file to
+        // get `index_start` directly. This is what the `frame_count == 0`
+        // path already did, and what `SeekableZmbcReader` does too.
+        // The trailer is always the last `TRAILER_SIZE` bytes of the
+        // file when the footer flag is set.
         let stream_end = if header.flags.has_footer_index() {
-            if header.frame_count == 0 && file_size >= HEADER_SIZE as u64 + TRAILER_SIZE as u64 {
+            if file_size >= HEADER_SIZE as u64 + TRAILER_SIZE as u64 {
                 buf_reader.seek(SeekFrom::Start(
                     file_size.saturating_sub(TRAILER_SIZE as u64),
                 ))?;
@@ -77,10 +91,10 @@ impl<R: Read + Seek> ZmbzReader<R> {
                 buf_reader.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
                 Some(trailer.index_start.max(HEADER_SIZE as u64))
             } else {
-                let footer_size =
-                    header.frame_count as u64 * INDEX_ENTRY_SIZE as u64 + TRAILER_SIZE as u64;
-                let end = file_size.saturating_sub(footer_size);
-                Some(end.max(HEADER_SIZE as u64))
+                // File is too small to contain a trailer — treat as
+                // no footer boundary (the read will surface an error
+                // naturally when it hits EOF).
+                None
             }
         } else {
             None
@@ -144,10 +158,10 @@ impl<R: Read + Seek> ZmbzReader<R> {
         // §3.2 cap: 4× framebuffer covers worst-case delta. Only the
         // FrameBlock branch consumes this — the GopBlock branch has
         // its own internal validation.
-        let max_payload = self.header.width as usize
-            * self.header.height as usize
-            * self.header.pixel_format.bpp_bytes()
-            * 4;
+        let max_payload = (self.header.width as u64
+            * self.header.height as u64
+            * self.header.pixel_format.bpp_bytes() as u64
+            * 4) as usize;
         let block = read_container_block(&mut self.source, idx, max_payload)?;
         if let Some(ref b) = block {
             self.frame_index += 1;

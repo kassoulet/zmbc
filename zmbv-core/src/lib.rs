@@ -39,7 +39,7 @@ pub use frame::{FrameBlock, FrameFlags};
 pub use gop_block::{read_gop_block, GopAudioStream, GopBlock, GopVideoStream};
 pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader,
-    FLAG_FOOTER_INDEX_PRESENT, HEADER_SIZE, MAGIC, PAR_4_3, PAR_SQUARE, VERSION,
+    FLAG_FOOTER_INDEX_PRESENT, HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3, PAR_SQUARE, VERSION,
 };
 pub use reader::ZmbzReader;
 pub use seekable::SeekableZmbcReader;

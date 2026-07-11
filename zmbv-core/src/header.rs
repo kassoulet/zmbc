@@ -50,6 +50,17 @@ pub const PAR_SQUARE: u8 = 0x00;
 /// Display aspect ratio: 4:3 stretched (non-square pixels, e.g. DOS 320×200).
 pub const PAR_4_3: u8 = 0x01;
 
+/// Maximum supported dimension (width or height) in pixels.
+///
+/// A normative cap that prevents `width × height × bpp` arithmetic
+/// from overflowing `usize` on 32-bit targets (wasm32). At 65535×65535
+/// × 4 bpp the product is ~17 GiB — well beyond `u32::MAX` and
+/// potentially beyond the addressable space of a 32-bit WASM linear
+/// memory. The cap is generous enough for any real capture (the
+/// largest known DOS resolution is 1280×1024) while keeping cap math
+/// safe on all targets.
+pub const MAX_DIMENSION: u16 = 8192;
+
 // ── PixelFormat ───────────────────────────────────────────────────────────
 
 /// Self-describing pixel format codes (SPEC §3.1 `0x0A`).
@@ -348,6 +359,14 @@ impl ZmbzHeader {
         if width == 0 || height == 0 {
             return Err(ZmbzError::InvalidDimensions { width, height });
         }
+        // Issue #3 / ROADMAP O.3: enforce a normative max-dimension
+        // bound so `width × height × bpp` cap arithmetic cannot
+        // overflow `usize` on 32-bit targets (wasm32). Without this,
+        // a crafted 65535×65535 header would wrap the decompression
+        // bomb cap to a too-small value, defeating the guard.
+        if width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return Err(ZmbzError::InvalidDimensions { width, height });
+        }
         framerate.validate()?;
         if audio_codec == AudioCodec::None
             && (audio_channels != 0 || audio_sample_rate != 0 || audio_bits_per_sample != 0)
@@ -396,8 +415,16 @@ impl ZmbzHeader {
     /// Write the header in canonical 40-byte ZMBZ binary layout to `writer`.
     /// Maximum bytes a single video payload should ever occupy.
     /// Used as a parser-safety cap: `width × height × bpp × 4`.
+    ///
+    /// Computed via `u64` to avoid overflow on 32-bit targets
+    /// (wasm32). The result is cast to `usize` only after the
+    /// arithmetic — safe because `MAX_DIMENSION` enforcement in
+    /// [`Self::read`] guarantees the product fits in `usize` on all
+    /// supported targets (8192 × 8192 × 4 × 4 = 1 GiB < u32::MAX).
     pub fn max_video_payload_bytes(&self) -> usize {
-        (self.width as usize) * (self.height as usize) * (self.pixel_format.bpp_bytes()) * 4
+        let bytes =
+            (self.width as u64) * (self.height as u64) * (self.pixel_format.bpp_bytes() as u64) * 4;
+        bytes as usize
     }
 
     /// Maximum bytes a single audio payload should ever occupy.

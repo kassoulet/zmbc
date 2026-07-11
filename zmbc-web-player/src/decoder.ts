@@ -4,7 +4,7 @@
  * Supports two loading modes:
  * 1. **Full-file** (`load()` / `loadFromArrayBuffer()`): fetches the entire
  *    `.zmbc` file, then decodes with O(1) sequential access.
- * 2. **Streaming** (`loadStreaming()`): fetches the 32-byte header and footer
+ * 2. **Streaming** (`loadStreaming()`): fetches the 40-byte header and footer
  *    index first, then fetches individual frame blocks on demand via HTTP
  *    `Range` / `Content-Range` headers (Phase 3.2).
  */
@@ -22,6 +22,8 @@ export interface HeaderInfo {
   audio_bits_per_sample: number;
   flags: number;
   frame_count: number;
+  /** Display aspect ratio: 0x00 = square, 0x01 = 4:3. */
+  display_aspect_ratio: number;
 }
 
 export interface FooterIndexEntry {
@@ -57,10 +59,20 @@ type WasmAPI = {
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
-const HEADER_SIZE = 32;
+/** Size of the fixed ZMBC header in bytes (SPEC §3.1).
+ *  40 bytes: magic(4) + version(2) + width(2) + height(2) +
+ *  pixel_format(1) + compression(1) + audio_codec(1) +
+ *  audio_channels(1) + audio_sample_rate(4) + framerate_num(4) +
+ *  framerate_den(4) + frame_count(4) + flags(1) +
+ *  audio_bits_per_sample(1) + display_aspect_ratio(1) + reserved(7). */
+const HEADER_SIZE = 40;
 const TRAILER_SIZE = 16;
 const FOOTER_FLAG_OFFSET = 0x1E;
 const FOOTER_FLAG_MASK = 0x01;
+
+/** Per-GOP footer index entry size: 4 bytes (u32 LE keyframe_block_size).
+ *  The index is per-GOP (one entry per GOP block), NOT per-frame. */
+const INDEX_ENTRY_SIZE = 4;
 
 // ── Range-request helper ────────────────────────────────────────────────────
 
@@ -131,7 +143,7 @@ export class ZmbcRemoteFile {
     // Determine file size.
     rf.fileSize = await rf.probeFileSize();
 
-    // Parse the header from the first 32 bytes.
+    // Parse the header from the first HEADER_SIZE bytes.
     rf.header = rf.parseHeader(rf.headerBytes);
 
     // Try to fetch the footer trailer (last TRAILER_SIZE bytes) and index.
@@ -161,10 +173,16 @@ export class ZmbcRemoteFile {
     return 0;
   }
 
-  /** Parse header metadata from raw bytes. */
+  /** Parse header metadata from raw bytes (40-byte ZMBC header, SPEC §3.1). */
   parseHeader(buf: Uint8Array): HeaderInfo {
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    // Little-endian fields per SPEC §3.1 layout.
+    // Little-endian fields per SPEC §3.1 40-byte layout.
+    // 0x00: magic(4), 0x04: version(2), 0x06: width(2), 0x08: height(2),
+    // 0x0A: pixel_format(1), 0x0B: compression(1), 0x0C: audio_codec(1),
+    // 0x0D: audio_channels(1), 0x0E: audio_sample_rate(4),
+    // 0x12: framerate_num(4), 0x16: framerate_den(4),
+    // 0x1A: frame_count(4), 0x1E: flags(1), 0x1F: audio_bits_per_sample(1),
+    // 0x20: display_aspect_ratio(1), 0x21: reserved(7).
     const pixel_format = dv.getUint8(10);
     return {
       width: dv.getUint16(6, true),
@@ -176,9 +194,10 @@ export class ZmbcRemoteFile {
       audio_codec: dv.getUint8(12),
       audio_channels: dv.getUint8(13),
       audio_sample_rate: dv.getUint32(14, true),
-      audio_bits_per_sample: dv.getUint8(31),
-      flags: dv.getUint8(30),
+      audio_bits_per_sample: dv.getUint8(0x1F),
+      flags: dv.getUint8(0x1E),
       frame_count: dv.getUint32(26, true),
+      display_aspect_ratio: dv.getUint8(0x20),
     };
   }
 
@@ -214,14 +233,21 @@ export class ZmbcRemoteFile {
       return;
     }
 
-    // Parse index entries: each is 9 bytes (8 offset LE + 1 is_keyframe flag).
-    const ENTRY_SIZE = 9;
+    // Parse per-GOP index entries: each is 4 bytes (u32 LE keyframe_block_size).
+    // The index is per-GOP (one entry per GOP block), NOT per-frame.
+    // Each entry stores the on-disk byte size of the GOP unit; the
+    // reader computes each GOP's start offset as a cumulative sum.
+    // All entries are keyframes (every GOP opens with a keyframe).
     this.indexEntries = [];
-    for (let pos = 0; pos + ENTRY_SIZE <= indexSize; pos += ENTRY_SIZE) {
-      const idv = new DataView(indexBytes.buffer, indexBytes.byteOffset + pos, ENTRY_SIZE);
-      const offset = idv.getBigUint64(0, true);
-      const is_keyframe = idv.getUint8(8) !== 0;
-      this.indexEntries.push({ offset: Number(offset), is_keyframe });
+    let cumulativeOffset = HEADER_SIZE;
+    for (let pos = 0; pos + INDEX_ENTRY_SIZE <= indexSize; pos += INDEX_ENTRY_SIZE) {
+      const idv = new DataView(indexBytes.buffer, indexBytes.byteOffset + pos, INDEX_ENTRY_SIZE);
+      const blockSize = idv.getUint32(0, true);
+      this.indexEntries.push({
+        offset: cumulativeOffset,
+        is_keyframe: true,
+      });
+      cumulativeOffset += blockSize;
     }
   }
 

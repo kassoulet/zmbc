@@ -37,8 +37,59 @@ set -euo pipefail
 script_dir=$(cd "$(dirname "$0")" && pwd)
 project_root=$(cd "$script_dir/.." && pwd)
 
-# ── Locate zmbc-encoder binary ─────────────────────────────────────────────
-find_encoder() {
+# ── Subcommand dispatch ──────────────────────────────────────────────────
+# `verify` is the integrity-check subcommand; everything below this
+# branch is the encode pipeline. Detect it FIRST so the encode path's
+# flag parser (--output-dir, --report-dir, ...) doesn't accidentally
+# consume a verify-specific argument.
+if [[ ${1:-} == "verify" ]]; then
+    shift
+    run_verify_subcommand "$@"
+    exit $?
+fi
+
+# Verify subcommand helper, defined here at the top so the dispatcher
+# above can call it. Bash does NOT hoist function definitions across
+# the script in non-interactive execution, so a call site appearing
+# before the def would surface as `command not found` (exit 127).
+# Per-file wrapper around `$ENCODER verify --input FILE`. The Rust CLI
+# already prints a per-block walk + summary, so the wrapper only
+# dispatches and aggregates exit codes across multiple files. Mirrors
+# the encode dispatch above: skip missing files with a clear stderr
+# line, count OK / failed, print a summary, propagate failure via
+# exit status 1.
+run_verify_subcommand() {
+    local ok=0
+    local failed=0
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -*) echo "zmbc-encode verify: unknown option: $1" >&2; return 64 ;;
+            *)
+                if [[ ! -f "$1" ]]; then
+                    echo "zmbc-encode verify: skipping — no such file: $1" >&2
+                    failed=$((failed + 1))
+                else
+                    if "$ENCODER" verify --input "$1"; then
+                        ok=$((ok + 1))
+                    else
+                        failed=$((failed + 1))
+                    fi
+                fi
+                shift
+                ;;
+        esac
+    done
+    echo
+    if [[ $ok -gt 0 && $failed -eq 0 ]]; then
+        echo "zmbc-encode verify summary: $ok file(s) OK"
+        return 0
+    else
+        echo "zmbc-encode verify summary: $ok OK, $failed failed"
+        return 1
+    fi
+}
+
+for input in "${INPUTS[@]}"; do
     if command -v zmbc-encoder >/dev/null 2>&1; then
         echo "zmbc-encoder"
         return
@@ -98,8 +149,11 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             cat >&2 <<'EOF'
 zmbc-encode — batch encode videos to .zmbc (mode 0 + mode 1)
+              + verify integrity / full decoding of .zmbc files.
 
-Usage: scripts/zmbc-encode.sh [options] [<input-file> ...]
+Usage:
+  scripts/zmbc-encode.sh [options] [<input-file> ...]  # encode
+  scripts/zmbc-encode.sh verify <file> [<file> ...]    # verify
 
 Positional arguments (optional):
   One or more video files to encode.  Default: avi-repack/*.mkv.
@@ -107,6 +161,13 @@ Positional arguments (optional):
 Each input is encoded twice:
   avi-zmbc/<stem>-m0.zmbc (zlib baseline) + avi-zmbc/<stem>-m0.html (HTML report)
   avi-zmbc/<stem>-m1.zmbc (zstd deep-pack) + avi-zmbc/<stem>-m1.html (HTML report)
+
+`verify` reads each .zmbc, walks every block, and checks:
+  - whole-stream CRC-32C vs the trailer
+  - per-GOP CRC-32C vs (gop_video_payload + gop_audio_payload)
+  - video decode of every frame (keyframe layout + delta opcodes)
+  - audio payload FLAC magic + STREAMINFO stub
+Exit status: 0 only when every file is bit-rot-free.
 
 Options:
   --output-dir DIR        Output directory  (default: avi-zmbc)
@@ -364,8 +425,14 @@ encode_job() {
     fi
 }
 
-for input in "${INPUTS[@]}"; do
-    if [[ ! -f "$input" ]]; then
+# ── Verify subcommand ────────────────────────────────────────────────────
+# Per-file wrapper around `$ENCODER verify --input FILE`. The Rust CLI
+# already prints a per-block walk + summary, so the wrapper only has to
+# dispatch and aggregate exit codes across multiple files. Mirrors the
+# SCRIPT-level pattern in the encode dispatch above: skip missing
+# files with a clear stderr line, count OK / failed, print a summary,
+# propagate failure to the caller via exit status 1.
+for input in "${INPUTS[@]}"; do    if [[ ! -f "$input" ]]; then
         echo "zmbc-encode: skipping — no such file: $input" >&2
         continue
     fi

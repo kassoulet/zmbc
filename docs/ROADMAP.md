@@ -71,6 +71,26 @@ Profile `zmbc-encoder pack --from-video` for excessive RSS growth;
 check arena / reuse of frame buffers, temp files held in memory, and
 FLAC encoder allocations. Overlaps with 0.1 / 0.2.
 
+### 0.4 Investigate encoder parallelization regression
+
+**Status:** [ ] open
+
+The encoder was previously parallelized (per-GOP keyframe encoding via
+`std::thread::scope` or similar) but the parallel path is no longer
+active — the entire encode pipeline runs serially. This is a significant
+performance regression for long captures.
+
+Investigate:
+- When and why was the parallel path removed or disabled?
+- Was it lost during the O.9b GOP-atomic refactor?
+- Was it incompatible with the streaming encoder direction?
+- Can it be restored without conflicting with the §0.1 streaming fix?
+
+The GOP-atomic encoder writes one `GopBlock` per GOP, so per-GOP
+keyframe parallelism is still applicable. If the serial path is
+intentional (e.g. the zstd compressor is already CPU-bound), document
+the decision; if it was accidental collateral damage, restore it.
+
 ---
 
 ## 1. High — Correctness / seekability bugs
@@ -202,6 +222,28 @@ Add a unit test that runs `write_zmbc_reencode` with an empty
 Assert that `"N/A"` appears in the stats output — this exercises the 
 `checked_div None → "N/A"` branch on `mean_kf` / `mean_df`.
 
+### 3.3 End-to-end lossless comparison against source video
+
+**Status:** [ ] open
+
+Add e2e tests that encode a source video to `.zmbc`, then decode every
+frame and compare pixel-exact against the original source frames (not
+just round-trip through the encoder's own buffers). The pipeline is
+lossless — it must match, bit-for-bit, on every pixel, every frame, for
+the full duration.
+
+Test scenarios:
+- `pal8`, `RGB565le`, `RGB555le`, `XRGB8888` source formats
+- With and without audio (FLAC decode → PCM comparison)
+- `--keyframe-interval` extremes (K=1 all-intra, K=600)
+- Mode 0 (zlib) and Mode 1 (zstd)
+- Variable framerate sources (NTSC 30000/1001, 50.12 Hz, 60/1)
+
+Use `ffmpeg` to produce reference frame dumps (e.g. `ffmpeg -i source
+-f rawvideo -pix_fmt rgba frame_%04d.rgba`) and compare the decoded
+`.zmbc` output to those reference files byte-for-byte. Any mismatch is
+a bug — lossless means exactly lossless.
+
 ---
 
 ## 4. Blocked on hardware — Validation (Phase 1.5)
@@ -239,14 +281,34 @@ Cross-referenced in [`ARCHITECTURE.md` §8.6](../ARCHITECTURE.md#86-cloudflare-d
 **Status:** [ ] open
 Gated on no external resources; pick up as time permits.
 
+### 6.0 Prevent large fixture uploads to remote
+
+**Status:** [ ] open
+
+Add a CI check or pre-commit hook that rejects commits containing files
+above a size threshold (e.g. >10 MB) in paths that should only hold test
+fixtures (`avi-raw/`, `avi-repack/`, `avi-zmbc/`, `scratch_pal8/`). The
+purpose is to prevent accidental `git push` of multi-gigabyte video
+captures — the repo should stay lean and only hold small golden fixtures.
+
+Approach options:
+- Add a `pre-push` hook (via `prek`) that runs `git diff --stat --cached`
+  and fails on oversized staged files.
+- Or add a CI step that checks the diff for binary blobs above a limit.
+- Or use `git-lfs` for the fixture directories (requires org-wide setup).
+
 ### 6.1 Pack keyframes in parallel
 The `zmbc-encoder pack` K-frame encode path is currently serial. Run
 the K keyframes of the GOP in parallel via `std::thread::scope` and
 collect. (Note: the GOP-atomic O.9b encoder writes **one** `GopBlock` 
 per GOP so speedup is per-GOP, not per-keyframe).
 
-### 6.2 Pack stats display (encoding time, mean keyframe size, progress bar)
-`pack` should display more stats and a progress bar.
+### 6.2 Encoder progress bar and progression feedback
+`pack` should display a real-time progress bar (% complete, estimated
+time remaining, current GOP/frame) and encode stats (mean keyframe size,
+compression ratio, audio/video breakdown). At minimum: show which GOP
+is being encoded out of the total, elapsed time, and throughput (frames/s
+or MB/s). Use `indicatif` or a similar terminal progress library.
 
 ### 6.3 Review `/tmp` usage
 Audit `zmbc-encoder` and `zmbc-inspect` for `std::env::temp_dir()`

@@ -95,20 +95,46 @@ pub enum FrameType {
 }
 
 impl FrameType {
-    /// Peek the inner ZMBV frame type by decompressing + read byte 0.
+    /// Peek the inner ZMBV frame type by decompressing only the first byte.
     /// Cheap container-level classifier used by writers to set the
     /// container keyframe flag without inspecting decoded pixels.
+    ///
+    /// Reads exactly 1 byte from the decompressor (zlib or zstd) using
+    /// `read_exact`, which decompresses only the minimal amount of
+    /// compressed input needed to produce that byte — it does NOT
+    /// decompress the entire stream. This is both efficient (no wasted
+    /// work) and safe (no decompression-bomb risk).
+    ///
+    /// The previous implementation used `decompress(compressed, 64 * 1024)`
+    /// which decompressed up to 64 KiB and errored if the decompressed
+    /// stream exceeded that cap. Large delta frames inflating past 64 KiB
+    /// returned `Err`, and the encoder's fallback classified those as
+    /// keyframes, corrupting the footer index (GLM.md issue #2 / ROADMAP O.1).
     pub fn peek_frame_type(
         compressed: &[u8],
         compression: CompressionType,
     ) -> Result<Self, ZmbzError> {
-        // Peek only needs the first byte — 64 KiB is generous for a flags
-        // byte and avoids a decompression bomb.
-        let decompressed = decompress(compressed, compression, 64 * 1024)?;
-        if decompressed.is_empty() {
+        // Read only the first byte from the decompressor — this
+        // decompresses the minimal amount of input needed (typically
+        // just the first few compressed bytes) and never triggers the
+        // bomb-cap error that the previous 64 KiB `decompress` call did.
+        let mut buf = [0u8; 1];
+        let n = match compression {
+            CompressionType::Zlib => {
+                let mut decoder = ZlibDecoder::new(compressed);
+                decoder.read(&mut buf).map_err(ZmbzError::Io)?
+            }
+            CompressionType::Zstd => {
+                let mut decoder = ZstdDecoder::new(compressed).map_err(|e| {
+                    ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                })?;
+                decoder.read(&mut buf).map_err(ZmbzError::Io)?
+            }
+        };
+        if n == 0 {
             return Err(ZmbzError::EmptyFrame);
         }
-        let flags = decompressed[0];
+        let flags = buf[0];
         if (flags & 0x01) != 0 {
             Ok(Self::Keyframe)
         } else {
@@ -175,7 +201,10 @@ impl ZmbvDecoder {
     /// stream header.
     pub fn new_with_pixel_format(width: u16, height: u16, pf: PixelFormat) -> Self {
         let bppb = pf.bpp_bytes();
-        let pixel_count = width as usize * height as usize;
+        // Use u64 arithmetic to avoid overflow on 32-bit targets (wasm32).
+        // MAX_DIMENSION enforcement at header read time guarantees the
+        // result fits in usize.
+        let pixel_count = (width as u64 * height as u64) as usize;
         let (bw, bh) = block_dims_for_bpp(pf.bpp());
         Self {
             width,
@@ -209,9 +238,14 @@ impl ZmbvDecoder {
         compressed: &[u8],
         compression: CompressionType,
     ) -> Result<DecodedFrame, ZmbzError> {
-        // §3.2 cap: framebuffer + flag + palette, bounded by MAX_FRAME_DECOMPRESSED.
+        // §3.2 cap: framebuffer + flag + palette. Computed via u64
+        // to avoid overflow on 32-bit targets (wasm32). The
+        // `MAX_DIMENSION` bound enforced at header read time
+        // guarantees the result fits in `usize` on all supported
+        // targets (8192 × 8192 × 4 × 4 + 769 ≈ 1 GiB < u32::MAX).
         let max_decompressed =
-            (self.width as usize * self.height as usize * self.bppb).max(1) * 4 + 1 + 768;
+            ((self.width as u64 * self.height as u64 * self.bppb as u64).max(1) * 4 + 1 + 768)
+                as usize;
         let decompressed = decompress(compressed, compression, max_decompressed)?;
         if decompressed.is_empty() {
             return Err(ZmbzError::EmptyFrame);
@@ -1060,6 +1094,32 @@ mod tests {
         let raw = vec![0x00u8, 0x00];
         let d_chunk = zlib_compress(&raw);
         let ty = FrameType::peek_frame_type(&d_chunk, CompressionType::Zlib).unwrap();
+        assert_eq!(ty, FrameType::Delta);
+    }
+
+    #[test]
+    fn peek_frame_type_handles_large_delta_past_64k_cap() {
+        // Regression test for issue #2 / ROADMAP O.1: the previous
+        // implementation capped `peek_frame_type` at 64 KiB. A delta
+        // frame whose decompressed payload exceeds 64 KiB would return
+        // `Err`, and the encoder's fallback classified it as a keyframe,
+        // corrupting the footer index.
+        //
+        // Build a delta payload > 64 KiB: a flags byte (0x00 = delta)
+        // followed by enough RAW-block opcodes to exceed the cap.
+        // 8 bpp → bw=8, bh=8, block = 64 bytes. One RAW opcode needs
+        // 1 (opcode) + 64 (data) = 65 bytes. For a 4×1 block grid
+        // (width=32, height=8): 4 blocks × 65 = 260 bytes per row
+        // of blocks, 1 row of blocks total → 260 bytes.
+        //
+        // Simpler: just zlib-compress a large raw buffer whose first
+        // byte is 0x00 (delta flags) and verify peek_frame_type
+        // returns Delta without error. The decompressed size must
+        // exceed 64 KiB (the old cap).
+        let mut raw = vec![0x00u8]; // delta flags byte
+        raw.extend(vec![0u8; 70_000]); // 70 KiB payload >> 64 KiB old cap
+        let compressed = zlib_compress(&raw);
+        let ty = FrameType::peek_frame_type(&compressed, CompressionType::Zlib).unwrap();
         assert_eq!(ty, FrameType::Delta);
     }
 
