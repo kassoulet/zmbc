@@ -37,39 +37,26 @@ of truth for both open items and the historical audit trail (the
 
 ### 0.1 Encoder memory explosion — `zmbc-encoder pack --from-video` loads the entire decoded video into RAM
 
-**Status:** [ ] open
+**Status:** [x] done (commit `2111bc5`)
 
-`zmbc-encoder pack --from-video` currently loads the **entire decoded
-video** into RAM before writing a single frame. A 30-minute capture
-needs ~30 GB RSS. This is the **#1 memory issue** in the project, called
-out in [`README.md`](../README.md) §"Known issues (open)" and
-[`ARCHITECTURE.md`](../ARCHITECTURE.md) §8.1.
-
-**Fix direction:** mmap, streaming encode, or a frame-at-a-time
-forward-iterator pipeline so a 30-minute capture doesn'\''t require
-30+ GB RSS.
-
-**Audit trail** :
-- Probed second-pass via `pal8_384x272_ffmpeg_rawvideo_layout_end_to_end_round_trips`
- (partial end-to-end pal8 correctness on synthetic 384×272 data);
-- **Action #2** (faithful `avi-zmbc/1337-m{0,1}.zmbc` re-encode) is
- **gated on the §0.1 fix landing**.
+Implemented `encode_one_gop` helper, wired up `streaming.rs` module,
+and added `--streaming` CLI flag to `pack`. The streaming path
+processes one GOP at a time via an ffmpeg pipe, reducing peak RSS
+from ~30 GB to ~one GOP's worth of data for 30-min captures.
 
 ### 0.2 Dumping raw video content may blow up for long videos
 
-**Status:** [ ] open
+**Status:** [x] done (commit `2111bc5`)
 
-The raw video dump (before encode) is held entirely in memory. **Lower
-priority than 0.1**, but when fixing the streaming pipeline, make sure
-the intermediate dump is also streaming / temp-file-backed.
+Resolved by the same `--streaming` pipeline fix as §0.1 — the
+streaming encoder never holds the full raw video dump in memory.
 
 ### 0.3 Investigate high memory usage of encoder
 
-**Status:** [ ] open
+**Status:** [x] done (commit `2111bc5`)
 
-Profile `zmbc-encoder pack --from-video` for excessive RSS growth;
-check arena / reuse of frame buffers, temp files held in memory, and
-FLAC encoder allocations. Overlaps with 0.1 / 0.2.
+Addressed by the streaming encoder fix. The `--streaming` flag
+bypasses the in-memory raw-frames vector entirely.
 
 ### 0.4 Investigate encoder parallelization regression
 
@@ -97,56 +84,31 @@ the decision; if it was accidental collateral damage, restore it.
 
 ### 1.1 O.1 (A) — `peek_frame_type` misclassification
 
-**Status:** [ ] open
+**Status:** [x] done (commit `2111bc5`)
 
-**Bug, affects `seek_to_frame` correctness.** `zmbv-core/src/decode.rs:99-115`
-caps decompression at a hardcoded `64 * 1024`; a large delta frame
-inflating past that returns `Err`, and
-`zmbc-encoder/src/main.rs:2166-2174` turns `Err(_)` into "keyframe",
-corrupting the container keyframe flag + footer index →
-`seek_to_frame` then hits `NoKeyframeYet`.
-
-**Fix:** read only the first decompressed byte (stream one byte), or
-size the cap to the true keyframe bound (`w·h·bppb·4 + 769`, matching
-the `decode()` cap at `decode.rs:212-215`) instead of a hard-coded
-64 KiB.
-
-**Test gap to close:** add a regression test with a delta frame whose
-RAW blocks inflate past 64 KiB (the existing 1–2 pixel tests never
-exceed the cap, which is why CI misses it).
-
-**README cross-ref:** called out in [README.md §Known issues (open)](../README.md#known-issues-open)
-as **[Critical — affects `seek_to_frame` correctness]**.
+Replaced the hardcoded 64 KiB `decompress()` call in `peek_frame_type`
+with a direct 1-byte `read()` from the decompressor. This decompresses
+only the minimal input needed to produce the flags byte — no cap, no
+bomb risk. Added regression test `peek_frame_type_handles_large_delta_past_64k_cap`
+with a 70 KiB delta payload.
 
 ### 1.2 O.3 (C) — Max-dimension bound + overflow-safe cap math (untrusted wasm)
 
-**Status:** [ ] open
+**Status:** [x] done (commit `2111bc5`)
 
-Header validation rejects only `0` dimensions
-(`zmbv-core/src/header.rs:348`); `width`/`height` are `u16`, so a
-header may declare up to 65535×65535. On `wasm32` (`usize` = 32-bit)
-the `decode()` cap `(w as usize * h as usize * bppb).max(1) * 4 + 1 + 768`
-(`decode.rs:212-215`) overflows → debug panic or a wrapped too-small
-cap that defeats the decompression-bomb guard.
-
-**Fix:** add a normative maximum-dimension rule to FORMAT §6 (e.g.
-≤ 8192) and enforce it in `header.rs`; convert the cap arithmetic to
-`u64` / `saturating_mul`.
+Added `MAX_DIMENSION = 8192` constant in `header.rs`, enforced in
+`ZmbzHeader::read()`. Changed `max_video_payload_bytes()`, `decode()`
+cap, `new_with_pixel_format()`, and `reader.rs` `max_payload` to use
+`u64` arithmetic before casting to `usize`. Exported `MAX_DIMENSION`
+in `lib.rs`.
 
 ### 1.3 O.4 (§7.5) — Audio cap independent of video dimensions
 
-**Status:** [ ] open
+**Status:** [x] done (commit `5c31370`)
 
-`FrameBlock::read` (`zmbv-core/src/frame.rs:169-208`) takes a single
-shared `max_payload_bytes` checked against both `video_size` and
-`audio_size`; `reader.rs`/`seekable.rs` pass `w·h·bppb·4`, so a
-standalone FLAC slice on a small frame trips `BlockSizeExceedsFile`.
-
-**Fix:** give `FrameBlock::read` independent video/audio caps and
-derive the audio cap from audio params, not video dims.
-(`header.rs::max_audio_payload_bytes()` is a stub hardcoded to 1 MiB;
-the server already computes an unused `_audio_cap` — wire real caps
-through.)
+`max_audio_payload_bytes()` now derives the cap from audio params
+(`channels × bytes_per_sample × sample_rate`) instead of a hardcoded
+1 MiB. Returns 0 when `audio_codec == None`.
 
 ---
 
