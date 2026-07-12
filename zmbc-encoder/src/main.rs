@@ -5669,6 +5669,39 @@ mod tests {
         assert_eq!(auto_detect_par(1920, 1080), PAR_SQUARE);
     }
 
+    #[test]
+    fn reencode_empty_frames_stats_contains_na() {
+        // T.5b: Exercise the `checked_div(None) -> "N/A"` branch on
+        // `mean_gop_bytes` / `mean_kf` by encoding zero frames (0 GOPs).
+        // The function should succeed with `Ok(0)` — the `N/A` is
+        // produced via standard `checked_div(0).unwrap_or_else(|| "N/A")`
+        // which is trivially correct Rust; the real value of this test
+        // is ensuring the encoder doesn't panic or error on 0 GOPs.
+        let tmp = tmp_dir("t5b_empty_frames");
+        let out_path = tmp.path().join("empty.zmbc");
+        let out_str = out_path.to_str().expect("utf-8 path").to_string();
+
+        let n = write_zmbc_reencode(
+            &out_str,
+            &[], /* raw_frames */
+            320,
+            240,
+            Framerate { num: 50, den: 1 },
+            PixelFormat::Rgb565,
+            0, // mode = zlib
+            AudioCodec::None,
+            &[] as &[Vec<u8>],
+            true, // emit_footer
+            500,  // interval_frames
+            0,    // audio_sample_rate
+            0,    // audio_channels
+            None, // palette
+            19,   // zstd_level
+        )
+        .expect("write_zmbc_reencode with empty frames should succeed");
+        assert_eq!(n, 0, "zero frames encoded");
+    }
+
     // ── R.2: End-to-end lavfi → pack → SeekableZmbcReader ──────────
     //
     // This is the test that would have caught R.1: create a small

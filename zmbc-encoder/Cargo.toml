@@ -16,3 +16,5 @@ flacenc = "0.5.1"
 signal-hook = "0.3"
 png = "0.17"
 base64 = "0.22"
+
+[dev-dependencies]
