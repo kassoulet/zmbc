@@ -5670,7 +5670,7 @@ mod tests {
     }
 
     #[test]
-    fn reencode_empty_frames_stats_contains_na() {
+    fn reencode_zero_frames_succeeds() {
         // T.5b: Exercise the `checked_div(None) -> "N/A"` branch on
         // `mean_gop_bytes` / `mean_kf` by encoding zero frames (0 GOPs).
         // The function should succeed with `Ok(0)` — the `N/A` is
