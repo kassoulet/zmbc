@@ -182,12 +182,19 @@ Closed when both sub-tasks are done:
 
 ### 3.1 T.5a (zmbc-server) — wasm-bindgen-test for no-buffer sequential-decode path
 
-**Status:** [ ] open
+**Status:** [x] done
 
-Add a wasm-bindgen-test for the no-buffer sequential-decode path:
-construct a decoder via `new_streaming` (no full-file buffer), then
-call `decode_frame(1)` and assert it returns `Err` rather than
-panicking on `unwrap` in the `if let Some(buffer)` branch.
+Added two wasm-bindgen-tests to `zmbc-server/src/lib.rs`:
+1. `streaming_decoder_decode_frame_without_block_returns_error` —
+   fresh streaming decoder, `decode_frame(1)` → `Err`.
+2. `streaming_decoder_sequential_step_without_buffer_returns_error` —
+   feed frame 0 first (sets `current_frame = Some(0)`), then
+   `decode_frame(1)` enters the `if let Some(buffer)` guard → `Err`.
+   Also checks cached frame 0 remains retrievable after the failed
+   advance.
+
+Both tests cover the two entry points into the no-buffer path.
+Run with: `wasm-pack test --node -p zmbc-server`
 
 ### 3.2 T.5b (zmbc-encoder) — Empty-`raw_frames` unit test for the stats path
 

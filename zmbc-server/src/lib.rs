@@ -1151,4 +1151,66 @@ mod wasm_tests {
             16
         );
     }
+
+    // ── T.5a: No-buffer sequential-decode path ──────────────────────────
+    //
+    // A streaming decoder (no full-file buffer) must NOT panic when
+    // the caller calls `decode_frame(n)` without first feeding any
+    // block bytes. The request should fail with a clear error, not
+    // with an unwrap or a panic inside the `if let Some(buffer)`
+    // branch's sequential-advance path.
+
+    // ── T.5a: No-buffer sequential-decode path ──────────────────────────
+    //
+    // A streaming decoder (no full-file buffer) must NOT panic when
+    // the caller calls `decode_frame(n)` without first feeding any
+    // block bytes. The request should fail with a clear error, not
+    // with an unwrap or a panic inside the `if let Some(buffer)`
+    // branch's sequential-advance path.
+    //
+    // Two variants cover both entry points into the no-buffer path:
+    //   1. `current_frame = None` → falls through to `seek_and_replay`.
+    //   2. `current_frame = Some(N)` → enters the sequential-advance
+    //      branch (`target == current + 1`), then hits the
+    //      `if let Some(buffer)` guard which must return Err.
+
+    #[wasm_bindgen_test]
+    fn streaming_decoder_decode_frame_without_block_returns_error() {
+        let (data, _offsets) = build_test_zmbc_with_footer();
+        let header_bytes = &data[..zmbv_core::HEADER_SIZE];
+        let index_js = super::parse_footer_index(&data);
+        let mut dec = ZmbcWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
+        // Variant 1: no frame was ever fed (current_frame = None).
+        // The call falls through to seek_and_replay which returns Err.
+        let result = dec.decode_frame(1);
+        assert!(
+            result.is_err(),
+            "streaming decoder decode_frame(1) without buffer must return Err"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn streaming_decoder_sequential_step_without_buffer_returns_error() {
+        let (data, offsets) = build_test_zmbc_with_footer();
+        let header_bytes = &data[..zmbv_core::HEADER_SIZE];
+        let index_js = super::parse_footer_index(&data);
+        let mut dec = ZmbcWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
+        // Feed frame 0 first to set current_frame = Some(0).
+        dec.decode_frame_block(&data[offsets[0] as usize..offsets[1] as usize])
+            .unwrap();
+        // Variant 2: sequential advance (target == current + 1 == 1).
+        // The code enters the `if let Some(buffer)` guard — buffer is
+        // None, so it must fall through to seek_and_replay and return
+        // Err, not panic on an unwrap.
+        let result = dec.decode_frame(1);
+        assert!(
+            result.is_err(),
+            "streaming decoder sequential advance (frame 1) without buffer must return Err"
+        );
+        // Also verify frame 0 cache still works (no regression).
+        assert!(
+            dec.decode_frame(0).is_ok(),
+            "cached frame 0 must still be retrievable after failed advance"
+        );
+    }
 } // end wasm_tests module
