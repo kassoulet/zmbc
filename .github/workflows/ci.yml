@@ -114,3 +114,33 @@ jobs:
         # so a green run here means: every crate compiles, every test
         # target compiles, and every test passes.
         run: cargo test --workspace
+
+      - name: Generate test fixture for verify-all e2e test
+        # Create a tiny 2-frame rgb565le video via ffmpeg's built-in
+        # `color` source, then encode it with zmbc-encoder. The resulting
+        # .zmbc file is placed in avi-zmbc/ so the e2e_verify_all_fixtures
+        # test (which scans that directory) finds it.
+        run: |
+          mkdir -p avi-zmbc
+          ffmpeg -y -hide_banner -loglevel error \
+            -f lavfi -i "color=c=red:s=64x64:r=1" \
+            -frames:v 2 -pix_fmt rgb565le -c:v rawvideo \
+            avi-zmbc/test-fixture.mkv
+          cargo run --quiet --bin zmbc-encoder -- \
+            pack --from-video avi-zmbc/test-fixture.mkv \
+            -o avi-zmbc/test-fixture-m0.zmbc -m 0
+
+      - name: Run verify-all e2e test
+        # Run the #[ignore]-gated e2e_verify_all_fixtures test which
+        # scans avi-zmbc/*.zmbc, runs `zmbc-encoder verify` on every
+        # file, and panics if any fails. This catches regressions in
+        # the integrity-check pipeline (CRC, per-GOP decode, audio FLAC
+        # verification) on real encoded output.
+        #
+        # We pass --nocapture so per-file verify output is visible in
+        # the CI log — any failure prints the exact block number and
+        # failure mode (CRC mismatch / decode error / audio magic).
+        run: |
+          cargo test -p zmbc-encoder \
+            --test e2e_verify_all_fixtures \
+            -- --ignored --nocapture
