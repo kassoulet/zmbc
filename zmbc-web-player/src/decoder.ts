@@ -31,15 +31,15 @@ export interface FooterIndexEntry {
   is_keyframe: boolean;
 }
 
-interface ZmbzWasmDecoder {
+interface ZmbcWasmDecoder {
   /** Full-file constructor. */
-  new(buffer: Uint8Array): ZmbzWasmDecoder;
+  new(buffer: Uint8Array): ZmbcWasmDecoder;
   /** Streaming constructor: header bytes + index entries. */
-  newStreaming(headerBuf: Uint8Array, indexEntries: FooterIndexEntry[]): ZmbzWasmDecoder;
+  newStreaming(headerBuf: Uint8Array, indexEntries: FooterIndexEntry[]): ZmbcWasmDecoder;
   readonly header: HeaderInfo;
-  readonly frameCount: number;
+  readonly frame_count: number;
   readonly bpp: number;
-  readonly footerIndex: FooterIndexEntry[] | null;
+  readonly footer_index: FooterIndexEntry[] | null;
   decode_frame(index: number): Uint8Array;
   /** Decode a single frame block's raw bytes (streaming mode). */
   decode_frame_block(blockBytes: Uint8Array): Uint8Array;
@@ -54,7 +54,7 @@ interface WasmFallback {
 }
 
 type WasmAPI = {
-  ZmbzWasmDecoder: ZmbzWasmDecoder & { new(buffer: Uint8Array): ZmbzWasmDecoder };
+  ZmbcWasmDecoder: ZmbcWasmDecoder & { new(buffer: Uint8Array): ZmbcWasmDecoder };
 } & WasmFallback;
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -295,7 +295,7 @@ export class ZmbcRemoteFile {
 export class Decoder {
   private wasm: WasmAPI | null = null;
   /** Stateful decoder (Phase 3.1). Null if using legacy fallback. */
-  private stateful: ZmbzWasmDecoder | null = null;
+  private stateful: ZmbcWasmDecoder | null = null;
   /** Fallback: full buffer for legacy free-function API. */
   private buffer: ArrayBuffer | null = null;
   private _header: HeaderInfo | null = null;
@@ -309,6 +309,7 @@ export class Decoder {
   async initWasm(): Promise<void> {
     if (this.wasm) return;
     const mod = await import("zmbc-server");
+    await mod.default();
     this.wasm = mod as unknown as WasmAPI;
   }
 
@@ -349,7 +350,7 @@ export class Decoder {
 
     if (this.wasm) {
       try {
-        this.stateful = this.wasm.ZmbzWasmDecoder.newStreaming(
+        this.stateful = this.wasm.ZmbcWasmDecoder.newStreaming(
           this.remote.headerBytes!,
           this.remote.indexEntries,
         );
@@ -373,7 +374,7 @@ export class Decoder {
 
     // Try stateful decoder first (Phase 3.1).
     try {
-      this.stateful = new this.wasm.ZmbzWasmDecoder(new Uint8Array(buf));
+      this.stateful = new this.wasm.ZmbcWasmDecoder(new Uint8Array(buf));
       this._header = this.stateful.header;
       return this._header;
     } catch {
@@ -425,7 +426,7 @@ export class Decoder {
 
       const rangeBytes = await this.remote.fetchFrameRange(kfIdx, index);
 
-      const dec = this.wasm!.ZmbzWasmDecoder.newStreaming(
+      const dec = this.wasm!.ZmbcWasmDecoder.newStreaming(
         this.remote.headerBytes!,
         entries,
       );
@@ -476,13 +477,13 @@ export class Decoder {
   }
 
   get frameCount(): number {
-    if (this.stateful) return this.stateful.frameCount;
+    if (this.stateful) return this.stateful.frame_count;
     if (this._header) return this._header.frame_count;
     return 0;
   }
 
   get footerIndex(): FooterIndexEntry[] {
-    if (this.stateful) return this.stateful.footerIndex ?? [];
+    if (this.stateful) return this.stateful.footer_index ?? [];
     if (this.remote) return this.remote.indexEntries;
     if (!this.wasm || !this.buffer) return [];
     return this.wasm.parse_footer_index(new Uint8Array(this.buffer)) ?? [];

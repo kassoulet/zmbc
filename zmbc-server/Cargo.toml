@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Wasm bindings for .zmbc browser decoder"
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 zmbv-core = { path = "../zmbv-core" }
 wasm-bindgen = "0.2"

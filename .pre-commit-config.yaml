@@ -50,3 +50,11 @@ repos:
         language: system
         types: [rust]
         pass_filenames: false
+
+      - id: web-tsc
+        name: tsc --noEmit (zmbc-web-player)
+        entry: bash -c 'cd zmbc-web-player && npx --yes tsc --noEmit'
+        language: system
+        types: [file]
+        files: ^zmbc-web-player/
+        pass_filenames: false
