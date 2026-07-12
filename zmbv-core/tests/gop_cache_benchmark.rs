@@ -23,8 +23,8 @@ use zmbv_core::{CompressionType, DecodedFrame, PixelFormat, ZmbvDecoder, ZmbvEnc
 
 // ── Config ────────────────────────────────────────────────────────────────
 
-/// GOP sizes to test (small, medium, large).
-const GOP_SIZES: &[u16] = &[10, 100, 600];
+/// GOP sizes to test (small, medium, default, large).
+const GOP_SIZES: &[u16] = &[10, 100, 500, 600];
 
 /// Resolutions to test (each is width, height, label).
 const RESOLUTIONS: &[(u16, u16, &str)] = &[
