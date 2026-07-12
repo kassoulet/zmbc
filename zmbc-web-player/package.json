@@ -6,14 +6,17 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "vitest run"
   },
   "dependencies": {
     "zmbc-server": "file:./pkg"
   },
   "devDependencies": {
+    "@types/node": "^20.0.0",
     "jszip": "^3.10.1",
     "typescript": "^5.5",
-    "vite": "^8.1.4"
+    "vite": "^8.1.4",
+    "vitest": "^2.0.0"
   }
 }

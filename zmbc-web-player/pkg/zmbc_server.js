@@ -222,8 +222,7 @@ export class ZmbcWasmDecoder {
     /**
      * Decode frame `target` into RGBA pixels.
      *
-     * For sequential calls (target = last_target + 1) with a footer index
-     * **and a full-file buffer**, this decodes exactly one frame — O(1).
+     * In full-file mode, this finds the nearest keyframe and replays forward.
      * In streaming mode (no buffer), only the already-cached current-frame
      * path works; for forward/seek, call [`decode_frame_block`](Self::decode_frame_block).
      *
@@ -239,18 +238,21 @@ export class ZmbcWasmDecoder {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
-     * Decode a single frame block's raw bytes (streaming mode).
+     * Decode a single container block's raw bytes (streaming mode).
      *
      * The caller is responsible for fetching the right bytes (e.g. via
      * `Content-Range: bytes=<offset>-<end>`) and passing them here. The
-     * block may be either a legacy per-frame per-frame `FrameBlock` or an O.9b
-     * per-GOP `GopBlock`; the on-disk byte 2 GOP-block discriminator bit
+     * block may be either a legacy per-frame `FrameBlock` or an O.9b
+     * per-GOP `GopBlock`; the on-disk GOP-block discriminator bit
      * selects the decoded path.
      *
-     * For random seeks in streaming mode, the caller should fetch the range
-     * from the nearest keyframe offset to the target frame end, create a
-     * fresh streaming decoder, and call this method once per frame in the
-     * range.
+     * Returns a `Uint8Array` whose layout is:
+     *   bytes 0..4  : u32 little-endian frame count
+     *   bytes 4..end: concatenated RGBA pixels for every decoded frame
+     *
+     * For a `FrameBlock` the count is 1. For a `GopBlock` the count is the
+     * number of frames in the GOP, allowing the caller to buffer and step
+     * through individual frames without fetching a new block on every tick.
      * @param {Uint8Array} block_bytes
      * @returns {Uint8Array}
      */
@@ -273,8 +275,9 @@ export class ZmbcWasmDecoder {
         return ret;
     }
     /**
-     * Total frame count. Reads from the footer index when present (authoritative),
-     * falls back to the header's `frame_count` field.
+     * Total frame count. Reads from the header's `frame_count` field, which
+     * is authoritative. The footer index is per-GOP, so its length is the
+     * number of GOP blocks, not the number of frames.
      * @returns {number}
      */
     get frame_count() {

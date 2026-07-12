@@ -305,11 +305,32 @@ export class Decoder {
   private _streaming: boolean = false;
   /** Last decoded frame index (tracked for streaming O(1) sequential). */
   private _currentFrame: number = -1;
+  /** Frame queue for the current GOP block (streaming mode). */
+  private _frameQueue: Uint8Array[] = [];
+  /** First frame number currently held in _frameQueue. */
+  private _queueStartFrame: number = -1;
+  /** Current GOP block index (streaming mode). */
+  private _currentBlockIndex: number = -1;
+  /** Total frames decoded up to and including the current queue. */
+  private _cumulativeFrameCount: number = 0;
 
-  async initWasm(): Promise<void> {
+  /**
+   * Initialise the WASM module.
+   *
+   * In the browser the `.wasm` file is fetched automatically from the
+   * expected relative URL. In Node/Vitest you can pass the bytes (or a
+   * pre-compiled `WebAssembly.Module`) directly to avoid the `fetch`.
+   */
+  async initWasm(moduleOrPath?: RequestInfo | ArrayBuffer | WebAssembly.Module): Promise<void> {
     if (this.wasm) return;
     const mod = await import("zmbc-server");
-    await mod.default();
+    if (moduleOrPath) {
+      await (mod as unknown as { default: (input: { module_or_path: typeof moduleOrPath }) => Promise<unknown> }).default(
+        { module_or_path: moduleOrPath },
+      );
+    } else {
+      await mod.default();
+    }
     this.wasm = mod as unknown as WasmAPI;
   }
 
@@ -333,7 +354,7 @@ export class Decoder {
   async loadStreaming(url: string): Promise<HeaderInfo> {
     await this.initWasm();
     this._streaming = true;
-    this._currentFrame = -1;
+    this.resetStreamingState();
 
     this.remote = await ZmbcRemoteFile.open(url);
 
@@ -402,54 +423,7 @@ export class Decoder {
   async decodeFrame(index: number): Promise<Uint8Array> {
     // ── Streaming mode ────────────────────────────────────────────────
     if (this._streaming && this.remote && this.stateful) {
-      // 1. Cached path: already at this frame.
-      if (index === this._currentFrame) {
-        return this.stateful.decode_frame(index);
-      }
-
-      // 2. Sequential path: next frame → fetch just one block.
-      if (index === this._currentFrame + 1) {
-        const blockBytes = await this.remote.fetchFrameBlock(index);
-        const result = this.stateful.decode_frame_block(blockBytes);
-        this._currentFrame = index;
-        return result;
-      }
-
-      // 3. Seek path: fetch keyframe→target range, rebuild decoder.
-      const entries = this.remote.indexEntries;
-      if (entries.length === 0) {
-        throw new Error("streaming seek not available: no footer index");
-      }
-
-      let kfIdx = index;
-      while (kfIdx > 0 && !entries[kfIdx].is_keyframe) kfIdx--;
-
-      const rangeBytes = await this.remote.fetchFrameRange(kfIdx, index);
-
-      const dec = this.wasm!.ZmbcWasmDecoder.newStreaming(
-        this.remote.headerBytes!,
-        entries,
-      );
-
-      const baseOffset = entries[kfIdx].offset;
-      for (let i = kfIdx; i <= index; i++) {
-        const frameStart = entries[i].offset - baseOffset;
-        let frameEnd: number;
-        if (i + 1 < entries.length && entries[i + 1].offset > entries[i].offset) {
-          frameEnd = entries[i + 1].offset - baseOffset;
-        } else {
-          frameEnd = rangeBytes.length;
-        }
-        const blockBytes = rangeBytes.slice(frameStart, frameEnd);
-        if (i === index) {
-          const result = dec.decode_frame_block(blockBytes);
-          this.stateful = dec;
-          this._currentFrame = index;
-          return result;
-        }
-        dec.decode_frame_block(blockBytes);
-      }
-      throw new Error("unreachable: streaming decode");
+      return this.decodeFrameStreaming(index);
     }
 
     // ── Full-file mode (stateful) ────────────────────────────────────
@@ -470,6 +444,81 @@ export class Decoder {
       return this.wasm.decode_range(bytes, startOffset, index - kfIdx + 1, this.bpp);
     }
     return this.wasm.decode_frame(bytes, index, this.bpp);
+  }
+
+  // ── Streaming helpers ─────────────────────────────────────────────────
+
+  /**
+   * Decode a frame in streaming mode.
+   *
+   * The footer index is per-GOP, not per-frame, so we fetch whole GOP
+   * blocks, decode them atomically, and queue the individual frames.
+   * Sequential playback reuses the queued frames; seeks reset the queue
+   * and walk forward from the first GOP.
+   */
+  private async decodeFrameStreaming(index: number): Promise<Uint8Array> {
+    if (this.frameInQueue(index)) {
+      this._currentFrame = index;
+      return this._frameQueue[index - this._queueStartFrame];
+    }
+
+    // Going backwards or jumping to an unknown position: reset and
+    // search from the first GOP.
+    if (index < this._queueStartFrame) {
+      this.resetStreamingState();
+    }
+
+    while (this._currentBlockIndex + 1 < this.remote!.indexEntries.length) {
+      this._currentBlockIndex++;
+      const blockBytes = await this.remote!.fetchFrameBlock(this._currentBlockIndex);
+      const allPixels = this.stateful!.decode_frame_block(blockBytes);
+      this.pushBlockFrames(allPixels);
+
+      if (this.frameInQueue(index)) {
+        this._currentFrame = index;
+        return this._frameQueue[index - this._queueStartFrame];
+      }
+    }
+
+    throw new Error(`frame ${index} out of range`);
+  }
+
+  private frameInQueue(index: number): boolean {
+    return (
+      this._frameQueue.length > 0 &&
+      index >= this._queueStartFrame &&
+      index < this._queueStartFrame + this._frameQueue.length
+    );
+  }
+
+  private pushBlockFrames(allPixels: Uint8Array): void {
+    const count = new DataView(allPixels.buffer, allPixels.byteOffset, 4).getUint32(0, true);
+    if (count === 0) {
+      throw new Error("GOP block decoded to zero frames");
+    }
+    const payload = allPixels.subarray(4);
+    const frameSize = Math.floor(payload.length / count);
+    this._queueStartFrame = this._cumulativeFrameCount;
+    this._frameQueue = [];
+    for (let i = 0; i < count; i++) {
+      const frame = payload.subarray(i * frameSize, (i + 1) * frameSize);
+      this._frameQueue.push(new Uint8Array(frame));
+    }
+    this._cumulativeFrameCount += count;
+  }
+
+  private resetStreamingState(): void {
+    this._frameQueue = [];
+    this._queueStartFrame = -1;
+    this._currentBlockIndex = -1;
+    this._cumulativeFrameCount = 0;
+    this._currentFrame = -1;
+    if (this.wasm && this.remote) {
+      this.stateful = this.wasm.ZmbcWasmDecoder.newStreaming(
+        this.remote.headerBytes!,
+        this.remote.indexEntries,
+      );
+    }
   }
 
   getHeader(): HeaderInfo | null {

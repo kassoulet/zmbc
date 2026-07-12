@@ -140,14 +140,16 @@ impl ZmbcWasmDecoder {
         }
     }
 
-    /// Total frame count. Reads from the footer index when present (authoritative),
-    /// falls back to the header's `frame_count` field.
+    /// Total frame count. The header's `frame_count` field is authoritative
+    /// when present. The footer index is per-GOP, so its length is the number
+    /// of GOP blocks, not the number of frames; it is only used as a fallback
+    /// when the header does not pre-declare a frame count.
     #[wasm_bindgen(getter)]
     pub fn frame_count(&self) -> u32 {
-        if !self.index_entries.is_empty() {
-            self.index_entries.len() as u32
-        } else {
+        if self.header.frame_count != 0 {
             self.header.frame_count
+        } else {
+            self.index_entries.len() as u32
         }
     }
 
@@ -180,8 +182,7 @@ impl ZmbcWasmDecoder {
 
     /// Decode frame `target` into RGBA pixels.
     ///
-    /// For sequential calls (target = last_target + 1) with a footer index
-    /// **and a full-file buffer**, this decodes exactly one frame — O(1).
+    /// In full-file mode, this finds the nearest keyframe and replays forward.
     /// In streaming mode (no buffer), only the already-cached current-frame
     /// path works; for forward/seek, call [`decode_frame_block`](Self::decode_frame_block).
     ///
@@ -195,11 +196,10 @@ impl ZmbcWasmDecoder {
             .into());
         }
 
-        // Fast path: sequential decode when we have footer index entries
-        // AND the full-file buffer.
+        // Cached path: return the frame already decoded by the last
+        // `decode_frame_block` / `decode_frame` call.
         if let Some(current) = self.current_frame {
             if target == current {
-                // Already at this frame — return cached RGBA.
                 let rgba = zmbv_core::raw_to_rgba(
                     self.decoder.raw_pixels(),
                     self.bpp,
@@ -209,82 +209,27 @@ impl ZmbcWasmDecoder {
                 out.copy_from(&rgba);
                 return Ok(out);
             }
-            if target == current + 1 && !self.index_entries.is_empty() {
-                // Sequential step: decode one frame from its byte offset,
-                // routing through the polymorphic reader so GOP bytes
-                // land in `decode_gop_atomic` rather than the legacy
-                // single-frame path (which would misconcatenate K frames
-                // worth of payload into one "frame" and corrupt pixels).
-                if let Some(buffer) = self.buffer.as_ref() {
-                    let byte_offset = gop_offset(&self.index_entries, target as usize) as usize;
-                    let video_cap = self.header.max_video_payload_bytes();
-
-                    let mut cursor = Cursor::new(&buffer[byte_offset..]);
-                    let block =
-                        zmbv_core::read_container_block(&mut cursor, target as u64, video_cap)
-                            .map_err(|e| e.to_string())?
-                            .ok_or_else(|| format!("unexpected EOF at frame {target}"))?;
-
-                    let rgba = match block {
-                        zmbv_core::ContainerBlock::Frame(f) => {
-                            self.decoder
-                                .decode(&f.video_payload, self.header.compression)
-                                .map_err(|e| e.to_string())?
-                                .pixels
-                        }
-                        zmbv_core::ContainerBlock::Gop(g) => {
-                            let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                            let mut frames = self
-                                .decoder
-                                .decode_gop_atomic(
-                                    &g.video.gop_video_payload,
-                                    self.header.compression,
-                                    g.video.gop_video_uncompressed,
-                                    g.video.keyframe_decompressed,
-                                    n_minus_one,
-                                )
-                                .map_err(|e| e.to_string())?;
-                            // We're advancing 1 frame at a time across a GOP;
-                            // take the last decoded frame so the decoder
-                            // state is positioned at `target` after the call.
-                            frames
-                                .pop()
-                                .ok_or_else(|| JsValue::from("GOP decode returned zero frames"))?
-                                .pixels
-                        }
-                        // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
-                        // would land here. Today only Frame and Gop are defined.
-                        _ => {
-                            return Err(JsValue::from(
-                                "unknown ContainerBlock variant — file may be from a newer format version"
-                            ))
-                        }
-                    };
-
-                    self.current_frame = Some(target);
-                    let out = Uint8Array::new_with_length(rgba.len() as u32);
-                    out.copy_from(&rgba);
-                    return Ok(out);
-                }
-            }
         }
 
         // Seek path: find nearest keyframe and replay forward.
         self.seek_and_replay(target)
     }
 
-    /// Decode a single frame block's raw bytes (streaming mode).
+    /// Decode a single container block's raw bytes (streaming mode).
     ///
     /// The caller is responsible for fetching the right bytes (e.g. via
     /// `Content-Range: bytes=<offset>-<end>`) and passing them here. The
-    /// block may be either a legacy per-frame per-frame `FrameBlock` or an O.9b
-    /// per-GOP `GopBlock`; the on-disk byte 2 GOP-block discriminator bit
+    /// block may be either a legacy per-frame `FrameBlock` or an O.9b
+    /// per-GOP `GopBlock`; the on-disk GOP-block discriminator bit
     /// selects the decoded path.
     ///
-    /// For random seeks in streaming mode, the caller should fetch the range
-    /// from the nearest keyframe offset to the target frame end, create a
-    /// fresh streaming decoder, and call this method once per frame in the
-    /// range.
+    /// Returns a `Uint8Array` whose layout is:
+    ///   bytes 0..4  : u32 little-endian frame count
+    ///   bytes 4..end: concatenated RGBA pixels for every decoded frame
+    ///
+    /// For a `FrameBlock` the count is 1. For a `GopBlock` the count is the
+    /// number of frames in the GOP, allowing the caller to buffer and step
+    /// through individual frames without fetching a new block on every tick.
     #[wasm_bindgen]
     pub fn decode_frame_block(&mut self, block_bytes: &[u8]) -> Result<Uint8Array, JsValue> {
         let next_frame = self.current_frame.map_or(0, |c| c + 1);
@@ -300,16 +245,17 @@ impl ZmbcWasmDecoder {
         // stream as one oversized frame and silently misconcatenate K
         // frames into the inner-ZMBV body — pixels come out corrupt.
         // Match dispatch is mandatory.
-        let pixels = match block {
+        let (frame_count, pixels) = match block {
             zmbv_core::ContainerBlock::Frame(f) => {
-                self.decoder
+                let decoded = self
+                    .decoder
                     .decode(&f.video_payload, self.header.compression)
-                    .map_err(|e| e.to_string())?
-                    .pixels
+                    .map_err(|e| e.to_string())?;
+                (1u32, decoded.pixels)
             }
             zmbv_core::ContainerBlock::Gop(g) => {
                 let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                let mut frames = self
+                let frames = self
                     .decoder
                     .decode_gop_atomic(
                         &g.video.gop_video_payload,
@@ -319,13 +265,9 @@ impl ZmbcWasmDecoder {
                         n_minus_one,
                     )
                     .map_err(|e| e.to_string())?;
-                // The streaming caller feeds us ONE container unit at a
-                // time. For GOPs we surface the first decoded frame
-                // (next_frame = first frame of the GOP, which is the keyframe).
-                frames
-                    .pop()
-                    .ok_or_else(|| JsValue::from("GOP decode returned zero frames"))?
-                    .pixels
+                let frame_count = frames.len() as u32;
+                let pixels: Vec<u8> = frames.into_iter().flat_map(|f| f.pixels).collect();
+                (frame_count, pixels)
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
             // would land here. Today only Frame and Gop are defined.
@@ -336,9 +278,19 @@ impl ZmbcWasmDecoder {
             }
         };
 
-        self.current_frame = Some(next_frame);
-        let out = Uint8Array::new_with_length(pixels.len() as u32);
-        out.copy_from(&pixels);
+        // After decoding a GOP block the internal decoder state is
+        // positioned at the LAST frame of the block, so `current_frame`
+        // must reflect that. For a single FrameBlock this reduces to
+        // `next_frame`.
+        self.current_frame = Some(next_frame + frame_count.saturating_sub(1));
+
+        // Prepend the frame count so the caller can split the buffer.
+        let mut result = Vec::with_capacity(4 + pixels.len());
+        result.extend_from_slice(&frame_count.to_le_bytes());
+        result.extend_from_slice(&pixels);
+
+        let out = Uint8Array::new_with_length(result.len() as u32);
+        out.copy_from(&result);
         Ok(out)
     }
 
@@ -904,6 +856,70 @@ mod tests {
         (buf, offsets)
     }
 
+    /// Build a minimal `.zmbc` file containing a single GOP with 3 frames.
+    /// Used by wasm tests to verify GOP-atomic decoding.
+    pub(super) fn build_test_zmbc_gop_with_footer() -> (Vec<u8>, Vec<u64>) {
+        use std::io::Write;
+        use zmbv_core::{
+            AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, HeaderFlags,
+            PixelFormat, Trailer, ZmbcHeader, PAR_SQUARE,
+        };
+
+        let w: u16 = 8;
+        let h: u16 = 8;
+
+        // Three deterministic RGB565 frames with distinct pixels.
+        let make_frame = |f: u8| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(w as usize * h as usize * 2);
+            for i in 0..(w as usize * h as usize) {
+                let px: u16 = ((f as u16) << 8) | ((i as u16) & 0xFF);
+                raw.extend_from_slice(&px.to_le_bytes());
+            }
+            raw
+        };
+        let f0 = make_frame(0);
+        let f1 = make_frame(1);
+        let f2 = make_frame(2);
+
+        let mut enc = zmbv_core::ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let refs: Vec<&[u8]> = vec![&f0, &f1, &f2];
+        let video = enc.encode_gop_atomic_video(&refs, None).unwrap();
+        let gop = GopBlock::with_audio(3, video, GopAudioStream::default());
+
+        let mut buf = Vec::new();
+        let header = ZmbcHeader {
+            width: w,
+            height: h,
+            pixel_format: PixelFormat::Rgb565,
+            compression: CompressionType::Zlib,
+            audio_codec: AudioCodec::None,
+            audio_channels: 0,
+            audio_sample_rate: 0,
+            framerate: Framerate {
+                num: 6000,
+                den: 100,
+            },
+            frame_count: 3,
+            flags: HeaderFlags::FOOTER_PRESENT,
+            audio_bits_per_sample: 0,
+            display_aspect_ratio: PAR_SQUARE,
+        };
+        header.write(&mut buf).unwrap();
+
+        let gop_offset = buf.len() as u64;
+        gop.write(&mut buf).unwrap();
+
+        let index_start = buf.len() as u64;
+        zmbv_core::IndexEntry {
+            keyframe_block_size: (buf.len() as u64 - gop_offset) as u32,
+        }
+        .write(&mut buf)
+        .unwrap();
+
+        Trailer::new(index_start, 0).write(&mut buf).unwrap();
+        (buf, vec![gop_offset])
+    }
+
     pub(super) fn build_test_zmbc() -> Vec<u8> {
         use flate2::write::ZlibEncoder;
         use flate2::Compression;
@@ -988,6 +1004,17 @@ mod tests {
         assert_eq!(h.width, 4);
         assert_eq!(h.pixel_format, 0x10);
         assert_eq!(h.framerate_num, 6000);
+    }
+
+    /// Generate a GOP-encoded fixture for the zmbc-web-player test suite.
+    /// Run with: cargo test -p zmbc-server generate_gop_fixture -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn generate_gop_fixture() {
+        let (data, _offsets) = build_test_zmbc_gop_with_footer();
+        let path = "../zmbc-web-player/tests/fixtures/gop_3frames.zmbc";
+        std::fs::create_dir_all("../zmbc-web-player/tests/fixtures").unwrap();
+        std::fs::write(path, &data).unwrap();
     }
 }
 
@@ -1117,7 +1144,9 @@ mod wasm_tests {
         let mut dec = ZmbcWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
         assert_eq!(dec.frame_count(), 3);
         let block0 = &data[offsets[0] as usize..offsets[1] as usize];
-        assert_eq!(dec.decode_frame_block(block0).unwrap().length(), 16);
+        let result = dec.decode_frame_block(block0).unwrap();
+        // Result is 4-byte little-endian frame count + concatenated frames.
+        assert_eq!(result.length(), 4 + 16);
     }
 
     #[wasm_bindgen_test]
@@ -1138,17 +1167,18 @@ mod wasm_tests {
         let header_bytes = &data[..zmbv_core::HEADER_SIZE];
         let index_js = super::parse_footer_index(&data);
         let mut dec = ZmbcWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
+        // Each returned buffer is 4-byte count + 16 bytes of pixels.
         assert_eq!(
             dec.decode_frame_block(&data[offsets[0] as usize..offsets[1] as usize])
                 .unwrap()
                 .length(),
-            16
+            4 + 16
         );
         assert_eq!(
             dec.decode_frame_block(&data[offsets[1] as usize..offsets[2] as usize])
                 .unwrap()
                 .length(),
-            16
+            4 + 16
         );
     }
 
@@ -1187,6 +1217,71 @@ mod wasm_tests {
             result.is_err(),
             "streaming decoder decode_frame(1) without buffer must return Err"
         );
+    }
+
+    /// Generate a GOP-encoded fixture for the zmbc-web-player test suite.
+    /// Run with: wasm-pack test --node -p zmbc-server -- generate_gop_fixture --ignored --nocapture
+    #[wasm_bindgen_test]
+    #[ignore]
+    fn generate_gop_fixture() {
+        let (data, _offsets) = super::tests::build_test_zmbc_gop_with_footer();
+        let path = "../zmbc-web-player/tests/fixtures/gop_3frames.zmbc";
+        std::fs::create_dir_all("../zmbc-web-player/tests/fixtures").unwrap();
+        std::fs::write(path, &data).unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    fn streaming_decoder_gop_block_returns_all_frames() {
+        let (data, offsets) = super::tests::build_test_zmbc_gop_with_footer();
+        let header_bytes = &data[..zmbv_core::HEADER_SIZE];
+        let index_js = super::parse_footer_index(&data);
+        let mut dec = ZmbcWasmDecoder::new_streaming(header_bytes, index_js).unwrap();
+
+        // The file has one GOP block containing 3 frames.
+        let gop_bytes = &data[offsets[0] as usize..data.len() - zmbv_core::TRAILER_SIZE];
+        let result = dec.decode_frame_block(gop_bytes).unwrap();
+
+        // First 4 bytes are the little-endian frame count.
+        let count = js_sys::Reflect::get(
+            &js_sys::DataView::new(&result.buffer(), result.byte_offset(), 4),
+            &JsValue::from_str("getUint32"),
+        )
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .map(|f| f.call2(&result, &JsValue::from_f64(0.0), &JsValue::from_bool(true)))
+        .and_then(|v| v.ok())
+        .and_then(|v| v.as_f64())
+        .map(|v| v as u32)
+        .unwrap_or_else(|| {
+            // Fallback: read manually via a fresh DataView.
+            let dv = js_sys::DataView::new(&result.buffer(), result.byte_offset(), 4);
+            dv.get_uint32(0, true)
+        });
+        assert_eq!(count, 3, "GOP block must decode to 3 frames");
+
+        // Each frame is 8×8 RGBA = 256 bytes.
+        let payload = result.subarray(4);
+        assert_eq!(payload.length(), 256 * 3, "3 frames of 8×8 RGBA");
+
+        // Extract the three frames and verify they differ.
+        let f0 = payload.subarray(0, 256);
+        let f1 = payload.subarray(256, 512);
+        let f2 = payload.subarray(512, 768);
+
+        fn frames_differ(a: &js_sys::Uint8Array, b: &js_sys::Uint8Array) -> bool {
+            if a.length() != b.length() {
+                return true;
+            }
+            for i in 0..a.length() {
+                if a.get_index(i) != b.get_index(i) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        assert!(frames_differ(&f0, &f1), "frame 0 and frame 1 must differ");
+        assert!(frames_differ(&f1, &f2), "frame 1 and frame 2 must differ");
     }
 
     #[wasm_bindgen_test]
