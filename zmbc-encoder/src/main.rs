@@ -1096,16 +1096,12 @@ pub(crate) struct VideoProbe {
 }
 
 /// Keyframe interval in frames for the re-encode path. `explicit == 0`
-/// selects the default of ~10 seconds derived from the exact rational
-/// framerate: `round(10 * num / den)`, clamped to at least 1.
-pub(crate) fn keyframe_interval_frames(explicit: usize, framerate: Framerate) -> usize {
+/// selects the default of 500 frames (1 keyframe + 499 deltas).
+pub(crate) fn keyframe_interval_frames(explicit: usize, _framerate: Framerate) -> usize {
     if explicit > 0 {
         return explicit;
     }
-    let num = framerate.num as u64;
-    let den = framerate.den as u64;
-    let frames = (10 * num + den / 2) / den; // round to nearest
-    (frames as usize).max(1)
+    500
 }
 
 /// Detect if the source dimensions are an integer-scaled (zoomed)
@@ -2167,8 +2163,7 @@ pub(crate) fn extract_per_frame_flac(
 /// every frame's samples into one contiguous buffer. The caller decides
 /// what to do with the buffer (splice across frames for one GOP-wide FLAC
 /// stream, feed to a different decoder, etc.).
-/// Decode a single FLAC stream to a flat interleaved PCM `i32` buffer
-/// (used by `splice_gop_atomic_audio` to merge the GOP's per-frame FLAC
+/// Decode a single FLAC stream to a flat interleaved PCM `i32` buffer/// (used by `splice_gop_atomic_audio` to merge the GOP's per-frame FLAC
 /// slices). Uses claxon 0.4 — the reader's `samples()` method is the
 /// per-sample `Result<i32>` iterator over interleaved channels.
 ///
