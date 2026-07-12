@@ -62,7 +62,7 @@ bypasses the in-memory raw-frames vector entirely.
 
 ### 0.4 Encoder parallelization — already active via `std::thread::scope`
 
-**Status:** [x] resolved — parallel path was never removed
+**Status:** [x] done — parallel path was never removed
 
 `write_zmbc_reencode` already distributes GOP encoding across worker
 threads via `std::thread::scope` (see the "Parallel GOP encode" section
