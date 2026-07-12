@@ -1,5 +1,7 @@
 # ZMBC - Pixel Perfect Video Encoder / Player
 
+[![CI](https://github.com/kassoulet/zmbv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kassoulet/zmbv/actions)
+
 **A 1:1-pixel playback engine for retro-gaming and demoscene captures.**
 
 ---

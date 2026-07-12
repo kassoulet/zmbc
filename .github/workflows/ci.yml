@@ -115,11 +115,12 @@ jobs:
         # target compiles, and every test passes.
         run: cargo test --workspace
 
-      - name: Generate test fixture for verify-all e2e test
+      - name: Generate test fixtures for verify-all e2e test
         # Create a tiny 2-frame rgb565le video via ffmpeg's built-in
-        # `color` source, then encode it with zmbc-encoder. The resulting
-        # .zmbc file is placed in avi-zmbc/ so the e2e_verify_all_fixtures
-        # test (which scans that directory) finds it.
+        # `color` source, then encode it with zmbc-encoder in both
+        # mode 0 (zlib) and mode 1 (zstd). The resulting .zmbc files
+        # are placed in avi-zmbc/ so the e2e_verify_all_fixtures test
+        # (which scans that directory) finds them.
         run: |
           mkdir -p avi-zmbc
           ffmpeg -y -hide_banner -loglevel error \
@@ -129,6 +130,9 @@ jobs:
           cargo run --quiet --bin zmbc-encoder -- \
             pack --from-video avi-zmbc/test-fixture.avi \
             -o avi-zmbc/test-fixture-m0.zmbc -m 0
+          cargo run --quiet --bin zmbc-encoder -- \
+            pack --from-video avi-zmbc/test-fixture.avi \
+            -o avi-zmbc/test-fixture-m1.zmbc -m 1
 
       - name: Run verify-all e2e test
         # Run the #[ignore]-gated e2e_verify_all_fixtures test which
