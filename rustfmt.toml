@@ -1,0 +1,5 @@
+# Rustfmt configuration for the zmbv.tv workspace.
+#
+# This file lets `rustfmt --check` (and the pre-commit hook) pick up the
+# edition automatically instead of hard-coding it in `.pre-commit-config.yaml`.
+edition = "2021"

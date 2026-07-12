@@ -27,30 +27,38 @@
 repos:
   - repo: local
     hooks:
+      # Only check the Rust files that are actually being committed.
+      # `cargo fmt --all` scans the entire workspace, which causes false
+      # positives during partial commits: prek stashes unstaged changes,
+      # so a file with uncommitted formatting fixes reverts to its HEAD
+      # version and fails the check even though the working tree is
+      # clean. `rustfmt --check` on the staged filenames avoids that
+      # stashing problem entirely. The edition is read from the
+      # workspace `rustfmt.toml`.
       - id: cargo-fmt
-        name: cargo fmt -- --check
-        # `--all` checks every workspace member, not just the crate
-        # containing the staged file. `pass_filenames: false` is
-        # required because cargo fmt is a workspace-level command,
-        # not a per-file one.
-        entry: cargo fmt --all -- --check
+        name: rustfmt --check
+        entry: rustfmt --check
         language: system
         types: [rust]
-        pass_filenames: false
-        # Only run if at least one Rust file is staged — avoids
-        # burning seconds on a docs-only commit.
+        pass_filenames: true
         require_serial: false
 
+      # Workspace-wide clippy is expensive and cannot be restricted to
+      # individual files. Run it at the pre-push stage instead of
+      # pre-commit so partial commits are not blocked by unrelated
+      # workspace warnings. This still catches regressions before they
+      # reach the remote, matching the CI clippy step.
       - id: cargo-clippy
         name: cargo clippy --workspace --all-targets -- -D warnings
-        # Same flags as the CI clippy step. Catches dead fields,
-        # unused imports, and `too_many_arguments` on public codec
-        # primitives before the code leaves the developer's machine.
         entry: cargo clippy --workspace --all-targets -- -D warnings
         language: system
         types: [rust]
         pass_filenames: false
+        stages: [pre-push]
 
+      # Type-check the web player at pre-push for the same reason as
+      # clippy: it is a workspace-wide check and can be tripped up by
+      # unstaged changes during a partial commit.
       - id: web-tsc
         name: tsc --noEmit (zmbc-web-player)
         entry: bash -c 'cd zmbc-web-player && npx --yes tsc --noEmit'
@@ -58,3 +66,4 @@ repos:
         types: [file]
         files: ^zmbc-web-player/
         pass_filenames: false
+        stages: [pre-push]
