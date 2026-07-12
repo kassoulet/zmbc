@@ -129,7 +129,15 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             // Pass 0 as the declared GOP count to read all available
             // entries; the stream CRC provides integrity.
             match ZmbzIndex::parse_from_end(&mut buf, 0, file_size) {
-                Ok(idx) => {
+                Ok(mut idx) => {
+                    // Set declared_frames from the header so
+                    // gop_frame_count() and nearest_prior_keyframe()
+                    // work correctly for GOP-atomic files. parse_from_end
+                    // can't set this itself because it receives
+                    // declared_count=0 (read all entries regardless of
+                    // count), leaving declared_frames=0.
+                    idx.declared_frames = header.frame_count;
+
                     buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
 
                     // Verify the whole-stream CRC-32C.

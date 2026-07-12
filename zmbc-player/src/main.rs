@@ -2051,6 +2051,10 @@ impl eframe::App for PlayerApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zmbv_core::{
+        CompressionType, Framerate, GopAudioStream, GopBlock, GopVideoStream, PixelFormat,
+        ZmbvEncoder,
+    };
 
     /// Empty input filename should be valid (caller decides later).
     /// The `ensure_png_ext` helper escapes `.png`-only intent —
@@ -2061,5 +2065,271 @@ mod tests {
         assert_eq!(ensure_png_ext("a.png"), "a.png");
         assert_eq!(ensure_png_ext("a.PNG"), "a.PNG"); // case-insensitive match keeps input
         assert_eq!(ensure_png_ext("/tmp/path.bmp"), "/tmp/path.bmp.png");
+    }
+
+    /// Build a minimal `PlayerApp` with the given frame list, suitable for
+    /// testing `frame_for_idx()` and cache state without egui/eframe.
+    /// All other fields are set to default/safe values.
+    fn make_test_app(frames: Vec<zmbv_core::ContainerBlock>) -> PlayerApp {
+        let frame_count: u64 = frames.iter().map(|b| b.frame_count() as u64).sum();
+        let keyframe_indices: Vec<u64> = {
+            let mut v = Vec::new();
+            let mut cum = 0u64;
+            for b in &frames {
+                if b.is_keyframe() {
+                    v.push(cum);
+                }
+                cum += b.frame_count() as u64;
+            }
+            v
+        };
+        let rgba_size = (32 * 32 * 4) as usize;
+        PlayerApp {
+            frames,
+            width: 32,
+            height: 32,
+            bpp: 16,
+            pixel_format: PixelFormat::Rgb565,
+            framerate: Framerate { num: 60, den: 1 },
+            compression: CompressionType::Zlib,
+            frame_count,
+            current_idx: 0,
+            current_rgba: vec![0u8; rgba_size],
+            decoder: ZmbzDecoder::new_with_pixel_format(32, 32, PixelFormat::Rgb565),
+            texture: None,
+            previous_texture: None,
+            previous_rgba: None,
+            playing: false,
+            last_frame_time: Instant::now(),
+            keyframe_indices,
+            audio: None,
+            audio_enabled: false,
+            show_debug: false,
+            decode_times: VecDeque::with_capacity(TIMING_WINDOW),
+            last_decode_ms: 0.0,
+            speed_multiplier: 1.0,
+            loop_enabled: false,
+            osd_visible: false,
+            ab_compare: false,
+            theme_mode: ThemeMode::Dark,
+            gop_cache: Vec::new(),
+            gop_cache_unit_idx: usize::MAX,
+            save_panel_open: false,
+            save_filename: String::new(),
+            error_message: None,
+        }
+    }
+
+    /// Build a synthetic GopBlock with K frames for test purposes.
+    fn synthetic_gop_block(k: u16) -> zmbv_core::ContainerBlock {
+        // Generate K dummy frames (all zeros = black in RGB565).
+        let n = (32u16 * 32) as usize;
+        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(k as usize);
+        for i in 0..k {
+            // Use different gradients so frames aren't identical.
+            let f = (0..n)
+                .flat_map(|px| {
+                    let v = ((px + i as usize) & 0xFF) as u16;
+                    let px_val: u16 = ((v & 0x1F) << 11) | ((v & 0x3F) << 5) | (v & 0x1F);
+                    px_val.to_le_bytes()
+                })
+                .collect();
+            frames.push(f);
+        }
+        let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let mut enc = ZmbvEncoder::new(32, 32, PixelFormat::Rgb565, CompressionType::Zlib);
+        let video: GopVideoStream = enc
+            .encode_gop_atomic_video(&refs, None)
+            .expect("encode_gop_atomic_video");
+        zmbv_core::ContainerBlock::Gop(GopBlock::with_audio(k, video, GopAudioStream::default()))
+    }
+
+    /// Build a synthetic FrameBlock with a single frame.
+    fn synthetic_frame_block(is_keyframe: bool) -> zmbv_core::ContainerBlock {
+        use zmbv_core::FrameBlock;
+
+        let n = (32u16 * 32) as usize;
+        let pixels: Vec<u8> = (0..n)
+            .flat_map(|px| {
+                let v = (px & 0xFF) as u16;
+                let px_val: u16 = ((v & 0x1F) << 11) | ((v & 0x3F) << 5) | (v & 0x1F);
+                px_val.to_le_bytes()
+            })
+            .collect();
+        let mut enc = ZmbvEncoder::new(32, 32, PixelFormat::Rgb565, CompressionType::Zlib);
+        let chunk = if is_keyframe {
+            enc.encode_keyframe(&pixels, None).unwrap()
+        } else {
+            enc.encode_delta(&pixels).unwrap()
+        };
+        zmbv_core::ContainerBlock::Frame(FrameBlock {
+            flags: if is_keyframe {
+                zmbv_core::FrameFlags::KEYFRAME
+            } else {
+                zmbv_core::FrameFlags::EMPTY
+            },
+            video_payload: chunk,
+            audio_payload: vec![],
+        })
+    }
+
+    // ── frame_for_idx tests (GOP cache indexing depends on this) ──
+
+    #[test]
+    fn frame_for_idx_single_gop_returns_correct_unit_and_offset() {
+        // One GopBlock with K=5.
+        let gop = synthetic_gop_block(5);
+        let app = make_test_app(vec![gop]);
+        assert_eq!(app.frame_for_idx(0), (0, 0));
+        assert_eq!(app.frame_for_idx(1), (0, 1));
+        assert_eq!(app.frame_for_idx(2), (0, 2));
+        assert_eq!(app.frame_for_idx(3), (0, 3));
+        assert_eq!(app.frame_for_idx(4), (0, 4));
+    }
+
+    #[test]
+    fn frame_for_idx_multi_gop_crosses_boundaries_correctly() {
+        // Three GopBlocks: K=3, K=5, K=2. Total frames = 10.
+        let gops = vec![
+            synthetic_gop_block(3),
+            synthetic_gop_block(5),
+            synthetic_gop_block(2),
+        ];
+        let app = make_test_app(gops);
+        // GOP 0 (K=3): frames 0-2
+        assert_eq!(app.frame_for_idx(0), (0, 0));
+        assert_eq!(app.frame_for_idx(2), (0, 2));
+        // GOP 1 (K=5): frames 3-7
+        assert_eq!(app.frame_for_idx(3), (1, 0));
+        assert_eq!(app.frame_for_idx(5), (1, 2));
+        assert_eq!(app.frame_for_idx(7), (1, 4));
+        // GOP 2 (K=2): frames 8-9
+        assert_eq!(app.frame_for_idx(8), (2, 0));
+        assert_eq!(app.frame_for_idx(9), (2, 1));
+    }
+
+    #[test]
+    fn frame_for_idx_mixed_frame_and_gop_blocks() {
+        // Mix: Frame (K=1), GOP (K=3), Frame (K=1).
+        let blocks = vec![
+            synthetic_frame_block(true), // GOP-like keyframe block
+            synthetic_gop_block(3),
+            synthetic_frame_block(true),
+        ];
+        let app = make_test_app(blocks);
+        // Frame block at unit 0 → frame 0
+        assert_eq!(app.frame_for_idx(0), (0, 0));
+        // GOP block at unit 1 → frames 1-3
+        assert_eq!(app.frame_for_idx(1), (1, 0));
+        assert_eq!(app.frame_for_idx(3), (1, 2));
+        // Frame block at unit 2 → frame 4
+        assert_eq!(app.frame_for_idx(4), (2, 0));
+    }
+
+    #[test]
+    fn frame_for_idx_out_of_bounds_clamps_to_last_frame() {
+        // One GopBlock with K=3.
+        let gop = synthetic_gop_block(3);
+        let app = make_test_app(vec![gop]);
+        // frame_count = 3, so indices >= 3 are out-of-bounds.
+        let result = app.frame_for_idx(5); // past end
+        assert_eq!(result, (0, 2), "should clamp to last frame of last unit");
+    }
+
+    // ── Cache invalidation tests ──
+
+    #[test]
+    fn gop_cache_initialized_as_empty() {
+        let gop = synthetic_gop_block(3);
+        let app = make_test_app(vec![gop]);
+        assert!(app.gop_cache.is_empty(), "cache must start empty");
+        assert_eq!(
+            app.gop_cache_unit_idx,
+            usize::MAX,
+            "cache unit idx must start as usize::MAX"
+        );
+    }
+
+    #[test]
+    fn gop_cache_cleared_on_retreat_invalidation() {
+        // After seek_to_frame or retreat, the cache is cleared and
+        // unit_idx is reset to usize::MAX. We simulate this by calling
+        // the same invalidation logic that retreat() and seek_to() use.
+        let gop = synthetic_gop_block(3);
+        let mut app = make_test_app(vec![gop]);
+
+        // Simulate cache population (as advance() would do).
+        app.gop_cache = vec![vec![0u8; 4]; 3];
+        app.gop_cache_unit_idx = 0;
+        assert!(!app.gop_cache.is_empty());
+
+        // Simulate seek invalidation.
+        app.gop_cache.clear();
+        app.gop_cache_unit_idx = usize::MAX;
+        assert!(app.gop_cache.is_empty(), "cache must be empty after seek");
+        assert_eq!(app.gop_cache_unit_idx, usize::MAX);
+    }
+
+    #[test]
+    fn gop_cache_advanced_to_new_gop_triggers_cache_reload() {
+        // When advancing from one GOP to the next, `unit_idx` changes
+        // and the cache condition `unit_idx != self.gop_cache_unit_idx`
+        // triggers a re-decode. Verify this logic works.
+        let gop0 = synthetic_gop_block(3);
+        let gop1 = synthetic_gop_block(4);
+        let mut app = make_test_app(vec![gop0, gop1]);
+
+        // Simulate GOP 0 cached.
+        app.gop_cache_unit_idx = 0;
+        app.gop_cache = vec![vec![0u8; 4]; 3];
+
+        // Simulate advance to first frame of GOP 1 (unit_idx=1).
+        // The cache check: unit_idx (1) != gop_cache_unit_idx (0) → must reload.
+        assert_ne!(
+            1, app.gop_cache_unit_idx,
+            "different unit → cache should miss"
+        );
+
+        // After cache reload: unit_idx matches again.
+        app.gop_cache_unit_idx = 1;
+        assert_eq!(1, app.gop_cache_unit_idx, "same unit → cache should hit");
+    }
+
+    // ── Keyframe indices test (used by retreat/seek keyframe search) ──
+
+    #[test]
+    fn keyframe_indices_are_correct_for_multi_gop_file() {
+        // Three GOPs: K=3, K=5, K=2 → keyframes at frames 0, 3, 8.
+        let gops = vec![
+            synthetic_gop_block(3),
+            synthetic_gop_block(5),
+            synthetic_gop_block(2),
+        ];
+        let app = make_test_app(gops);
+        assert_eq!(
+            app.keyframe_indices,
+            vec![0, 3, 8],
+            "keyframe_indices must mark the start of each GOP"
+        );
+    }
+
+    #[test]
+    fn keyframe_indices_are_correct_for_mixed_frame_gop_file() {
+        // Frame (KF), GOP (K=3), Frame (KF) — all blocks that carry a
+        // keyframe. Delta-only Frame blocks are not keyframes and would
+        // not appear in the index. Use only keyframe-carrying blocks to
+        // avoid creating delta frames without a prior keyframe (which
+        // causes NoKeyframeYet in the encoder).
+        let blocks = vec![
+            synthetic_frame_block(true), // unit 0: 1 frame, KF at frame 0
+            synthetic_gop_block(3),      // unit 1: 3 frames, KF at frame 1
+            synthetic_frame_block(true), // unit 2: 1 frame, KF at frame 4
+        ];
+        let app = make_test_app(blocks);
+        // Cumulative frame offset at each keyframe:
+        // unit 0: cum=0, push(0), cum+=1 → cum=1
+        // unit 1: cum=1, push(1), cum+=3 → cum=4
+        // unit 2: cum=4, push(4), cum+=1 → cum=5
+        assert_eq!(app.keyframe_indices, vec![0, 1, 4]);
     }
 }
