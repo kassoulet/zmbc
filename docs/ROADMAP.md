@@ -378,6 +378,16 @@ YouTube-like player crate. Update `Cargo.toml` workspace members,
 
 **Status:** [ ] open
 
+### 6.11 Investigate zmbc-player playing first GOP twice
+
+**Status:** [ ] open
+
+The native player (`zmbc-player/src/main.rs`) plays the first GOP block
+twice before advancing to the second GOP. Likely a seek/replay logic bug
+in the player's frame loop — `current_frame` may be reset or an extra
+GOP replay triggered on the first transition. Compare the player's
+GOP-advance logic against the wasm decoder's `decode_frame_block` path.
+
 The current delta encoding uses XOR between consecutive raw frames.
 Investigate whether plain subtraction (with signed residual) compresses
 better under zlib/zstd for real capture content. If neither is strictly
