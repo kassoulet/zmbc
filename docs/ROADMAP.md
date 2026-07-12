@@ -138,13 +138,33 @@ appended to the end of `docs/FORMAT.md`. Four contract-level notes:
 
 ### 2.3 O.6 (E1) — Conformance vectors (optional, medium)
 
-**Status:** [ ] open
+**Status:** [x] done
 
-Add `tests/vectors/`: one golden `.zmbc` per pixel format + one seek
-case, each with expected RGBA and CRC, so an independent
-implementation can be validated and the wire format is pinned against
-doc drift. **Would have caught O.1 and O.2.** Deferred in the original
-review as an optional follow-up.
+Added `zmbv-core/tests/vectors/` with golden `.zmbc` files and expected
+RGBA dumps for every pixel format + a seek case (5 GOPs × 4 frames).
+Generated entirely in-process (no ffmpeg) via `ZmbvEncoder` +
+`GopBlock` + footer index, with a `#[ignore]`-gated generator test
+and two validation tests that run by default.
+
+| File | Format | Size | Validates |
+|------|--------|------|-----------|
+| `pal8_16x16_3f.zmbc` + `.rgba` | Pal8 (8 bpp) | ~1.3 KiB | Keyframe decode + 3-frame GOP |
+| `rgb555_16x16_3f.zmbc` + `.rgba` | RGB555 (15 bpp) | ~1.6 KiB | 16-bit packed pixel round-trip |
+| `rgb565_16x16_3f.zmbc` + `.rgba` | RGB565 (16 bpp) | ~1.7 KiB | 16-bit packed pixel round-trip |
+| `rgb888_16x16_3f.zmbc` + `.rgba` | RGB888 (24 bpp) | ~1.6 KiB | Planar keyframe + sub-filter |
+| `xrgb8888_16x16_3f.zmbc` + `.rgba` | XRGB8888 (32 bpp) | ~1.8 KiB | Planar keyframe + X channel drop |
+| `seek_16x16_5g4f.zmbc` + 5 × `.rgba` | RGB565 (seek) | ~10.7 KiB | 5 GOPs × 4 frames, seek to 5 positions |
+
+Regenerate with:
+```
+cargo test -p zmbv-core --test conformance_vectors \
+  generate_conformance_vectors -- --ignored --nocapture
+```
+
+Validate with:
+```
+cargo test -p zmbv-core --test conformance_vectors
+```
 
 ---
 
