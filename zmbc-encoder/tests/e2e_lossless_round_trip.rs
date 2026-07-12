@@ -378,6 +378,38 @@ fn probe_pix_fmt_and_dims(fixture: &Path) -> Option<(String, ProbeFormat)> {
 use base64::engine::general_purpose::STANDARD as STANDARD_ENGINE;
 use base64::Engine as _;
 
+// ── Audio param probing ──────────────────────────────────────────────────
+
+/// Probe audio sample rate and channel count from the first audio stream.
+/// Returns `None` when the fixture has no audio track.
+fn probe_audio_params(fixture: &Path) -> Option<(u32, u8)> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=sample_rate,channels",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(fixture)
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.trim().split(',');
+    let sample_rate: u32 = parts.next()?.trim().parse().ok()?;
+    let channels: u8 = parts.next()?.trim().parse().ok()?;
+    if sample_rate == 0 || channels == 0 {
+        return None;
+    }
+    Some((sample_rate, channels))
+}
+
 // ── Run zmbc-encoder ─────────────────────────────────────────────────────
 
 /// Spawn the workspace's `zmbc-encoder` binary via `cargo run`.
@@ -412,6 +444,136 @@ struct DecodedFrameMeta {
     #[allow(dead_code)]
     index: u32,
     rgba: Vec<u8>,
+}
+
+/// Walk every ContainerBlock in `.zmbc` and decode the audio to little-endian
+/// s16 PCM bytes. For GopBlocks, decompress `gop_audio_payload` and decode
+/// the FLAC stream via claxon. For legacy FrameBlocks, the audio payload is
+/// already raw FLAC (not wrapped in zlib/zstd). Returns an empty Vec when
+/// the file has no audio.
+fn decode_zmbc_audio_pcm(zmbc_path: &Path) -> Vec<u8> {
+    use claxon::FlacReader;
+    use std::io::Cursor;
+    use zmbv_core::{ContainerBlock, SeekableZmbcReader, ZmbcReader};
+
+    // Try SeekableZmbcReader first (faster, footer-indexed). If that fails
+    // (e.g. no footer index), fall back to the streaming ZmbcReader.
+    let header_and_blocks: (zmbv_core::ZmbzHeader, Vec<zmbv_core::ContainerBlock>) = match std::fs::File::open(zmbc_path) {
+        Ok(f) => match SeekableZmbcReader::new(f) {
+            Ok(mut reader) => {
+                let hdr = reader.header().clone();
+                let mut blocks: Vec<zmbv_core::ContainerBlock> = Vec::new();
+                while let Ok(Some(block)) = reader.next_frame() {
+                    blocks.push(block);
+                }
+                (hdr, blocks)
+            }
+            Err(_) => {
+                // Fallback: streaming reader.
+                match std::fs::File::open(zmbc_path) {
+                    Ok(f2) => match ZmbcReader::new(f2) {
+                        Ok(mut reader) => {
+                            let hdr = reader.header().clone();
+                            let mut blocks: Vec<zmbv_core::ContainerBlock> = Vec::new();
+                            while let Ok(Some(block)) = reader.next_frame() {
+                                blocks.push(block);
+                            }
+                            (hdr, blocks)
+                        }
+                        Err(e) => panic!("decode_zmbc_audio: both SeekableZmbcReader and ZmbcReader failed: {e}"),
+                    },
+                    Err(e) => panic!("open {zmbc_path:?}: {e}"),
+                }
+            }
+        },
+        Err(e) => panic!("open {zmbc_path:?}: {e}"),
+    };
+
+    let compression = header_and_blocks.0.compression;
+    let mut all_samples: Vec<i16> = Vec::new();
+    let mut gop_count: usize = 0;
+    let mut audio_gop_count: usize = 0;
+
+    for block in &header_and_blocks.1 {
+        match block {
+            ContainerBlock::Gop(g) => {
+                gop_count += 1;
+                if !g.audio.gop_audio_payload.is_empty() {
+                    audio_gop_count += 1;
+                    let cap = g.audio.gop_audio_uncompressed as usize;
+                    match zmbv_core::decompress(
+                        &g.audio.gop_audio_payload,
+                        compression,
+                        cap,
+                    ) {
+                        Ok(decompressed) => {
+                            match FlacReader::new(Cursor::new(&decompressed)) {
+                                Ok(mut flac_reader) => {
+                                    let _info = flac_reader.streaminfo();
+                                    let samples: Vec<i16> = flac_reader
+                                        .samples()
+                                        .map(|s| {
+                                            let s = s.expect("claxon sample");
+                                            s.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                                        })
+                                        .collect();
+                                    all_samples.extend(samples);
+                                }
+                                Err(e) => {
+                                    // If claxon fails to parse the decompressed payload as FLAC,
+                                    // log and continue (audio-less GOPs are valid).
+                                    eprintln!(
+                                        "[zmbc_audio] claxon failed on {} B decompressed: {e}",
+                                        decompressed.len()
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[zmbc_audio] decompress failed on {} B payload (cap={cap}): {e}",
+                                g.audio.gop_audio_payload.len()
+                            );
+                        }
+                    }
+                }
+            }
+            ContainerBlock::Frame(f) if !f.audio_payload.is_empty() => {
+                audio_gop_count += 1;
+                match FlacReader::new(Cursor::new(&f.audio_payload)) {
+                    Ok(mut flac_reader) => {
+                        let samples: Vec<i16> = flac_reader
+                            .samples()
+                            .map(|s| {
+                                let s = s.expect("claxon sample");
+                                s.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                            })
+                            .collect();
+                        all_samples.extend(samples);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[zmbc_audio] claxon failed on FrameBlock {} B payload: {e}",
+                            f.audio_payload.len()
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    eprintln!(
+        "[zmbc_audio] {path:?}: {gop_count} GOPs, {audio_gop_count} with audio, decoded {} PCM samples",
+        all_samples.len(),
+        path = zmbc_path
+    );
+
+    let mut bytes = Vec::with_capacity(all_samples.len() * 2);
+    for s in &all_samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    bytes
 }
 
 /// Walk every ContainerBlock in `.zmbc` and decode to RGBA in frame order.
@@ -983,6 +1145,82 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
 
             let _ = std::fs::remove_dir_all(&png_dir);
 
+            // ── Audio PCM comparison (optional) ─────────────────────────
+            // For fixtures with an audio track, extract source PCM from
+            // the clipped fixture and decode the .zmbc's audio via the
+            // FLAC pipeline. Compare total PCM byte-exact. FLAC is
+            // lossless, so the end-to-end pipeline must round-trip
+            // byte-identical PCM.
+            if header.audio_codec != zmbv_core::AudioCodec::None {
+                if let Some((sr, ch)) = probe_audio_params(&clipped_path) {
+                    eprintln!(
+                        "[e2e-lossless] {label}: audio PCM comparison ({} Hz, {} ch)",
+                        sr, ch
+                    );
+                    let source_pcm = extract_source_pcm(&clipped_path, sr, ch);
+                    let decoded_pcm = decode_zmbc_audio_pcm(&zmbc_path);
+
+                    let src_len = source_pcm.len();
+                    let dec_len = decoded_pcm.len();
+                    let pcm_eq = source_pcm == decoded_pcm;
+                    let total_samples = src_len / 2;
+
+                    if pcm_eq {
+                        eprintln!(
+                            "[e2e-lossless] {label}: audio OK — {} PCM samples ({}) byte-exact",
+                            total_samples,
+                            if src_len == dec_len {
+                                format!("{src_len} B")
+                            } else {
+                                format!("src={src_len} B vs dec={dec_len} B")
+                            },
+                        );
+                    } else {
+                        // Find first differing byte.
+                        let min_len = src_len.min(dec_len);
+                        let first_diff = (0..min_len).find(|&i| source_pcm[i] != decoded_pcm[i]);
+                        let diff_count = if src_len == dec_len {
+                            (0..src_len).filter(|&i| source_pcm[i] != decoded_pcm[i]).count()
+                        } else {
+                            // Lengths differ: count mismatches up to min_len
+                            // plus the remainder as diffs
+                            let matching = (0..min_len)
+                                .filter(|&i| source_pcm[i] == decoded_pcm[i])
+                                .count();
+                            src_len.max(dec_len) - matching
+                        };
+                        eprintln!(
+                            "[e2e-lossless] {label}: audio FAIL — {} total PCM samples, \
+                             {}/{} B differ (first at byte {:?}); \
+                             src_len={src_len} B, dec_len={dec_len} B",
+                            total_samples,
+                            diff_count,
+                            src_len.max(dec_len),
+                            first_diff,
+                        );
+                        fixture_pass = false;
+                    }
+                } else {
+                    eprintln!(
+                        "[e2e-lossless] {label}: audio header says {:?} but ffprobe \
+                         found no audio stream on clipped fixture; skipping audio comparison",
+                        header.audio_codec
+                    );
+                }
+            } else {
+                // No audio in header — verify the .zmbc contains no
+                // audio payloads (decode_zmbc_audio_pcm returns empty Vec).
+                let decoded_pcm = decode_zmbc_audio_pcm(&zmbc_path);
+                if !decoded_pcm.is_empty() {
+                    fixture_pass = false;
+                    eprintln!(
+                        "[e2e-lossless] {label}: audio FAIL — header says AudioCodec=None \
+                         but .zmbc contains {} bytes of audio PCM",
+                        decoded_pcm.len()
+                    );
+                }
+            }
+
             summaries.push(FixtureSummary {
                 fixture_name: label.clone(),
                 pix_fmt: spec.pix_fmt.to_string(),
@@ -1044,6 +1282,41 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
         summaries.len(),
         report.display()
     );
+}
+
+/// Extract ALL source audio to a flat little-endian s16 PCM file, matching
+/// the encoder's internal `spawn_ffmpeg_to_pcm`.
+fn extract_source_pcm(fixture: &Path, sample_rate: u32, channels: u8) -> Vec<u8> {
+    let suffix = std::env::temp_dir().join(format!(
+        "e2e_lossless_pcm_{}_{}.bin",
+        std::process::id(),
+        TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostats"])
+        .args(["-i"])
+        .arg(fixture)
+        .args([
+            "-vn",
+            "-ac",
+            &channels.to_string(),
+            "-ar",
+            &sample_rate.to_string(),
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .args(["-f", "s16le"])
+        .arg(&suffix)
+        .stdin(std::process::Stdio::null());
+    let status = cmd.status().expect("ffmpeg pcm extraction spawn");
+    assert!(
+        status.success(),
+        "ffmpeg pcm extraction failed (src={})",
+        fixture.display()
+    );
+    let bytes = std::fs::read(&suffix).expect("read pcm bytes");
+    let _ = std::fs::remove_file(&suffix);
+    bytes
 }
 
 /// Extract ALL source frames linearly to a single raw file, bypassing

@@ -2378,7 +2378,7 @@ pub(crate) fn encode_one_gop(
 
     // ── Audio: splice_gop_atomic_audio ────────────────────────────────
     let audio_stream = if audio_codec == AudioCodec::Flac {
-        splice_gop_atomic_audio(
+splice_gop_atomic_audio(
             audio_slices,
             audio_sample_rate,
             audio_channels,
@@ -2790,10 +2790,13 @@ fn write_zmbc_reencode(
         .map(|chunk_frames| {
             let frame_count = chunk_frames.len();
             let frame_refs: Vec<Vec<u8>> = chunk_frames.to_vec();
-            let chunk_audio: Vec<Vec<u8>> = audio_slices
-                .get(abs_frame..abs_frame + frame_count)
-                .map(|s| s.to_vec())
-                .unwrap_or_else(|| vec![Vec::new(); frame_count]);
+            let chunk_audio: Vec<Vec<u8>> = {
+                let start = abs_frame.min(audio_slices.len());
+                let end = (abs_frame + frame_count).min(audio_slices.len());
+                let mut chunk: Vec<Vec<u8>> = audio_slices[start..end].to_vec();
+                chunk.resize(frame_count, Vec::new());
+                chunk
+            };
             let chunk = (frame_refs, chunk_audio, frame_count);
             abs_frame += frame_count;
             chunk
@@ -2845,6 +2848,7 @@ fn write_zmbc_reencode(
                         .encode_gop_atomic_video(&frame_refs, palette_copy.as_ref())
                         .map_err(|e| format!("GOP {gop_idx}: encode_gop_atomic_video: {e}"))?;
 
+                    eprintln!("GOP {gop_idx}: has_audio={}, audio_data.len()={}, first_empty={}", has_audio, audio_data.len(), audio_data.iter().filter(|s| s.is_empty()).count());
                     let audio_stream = if has_audio {
                         splice_gop_atomic_audio(
                             audio_data,
