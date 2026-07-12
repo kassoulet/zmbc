@@ -90,7 +90,7 @@ A `.zmbc` file is: **`[Header]` → `[Frame Blocks …]` → `[Footer Index]`** 
 | `0x06` | 2 | Width | u16 LE (arbitrary low-res targets) |
 | `0x08` | 2 | Height | u16 LE (arbitrary low-res targets) |
 | `0x0A` | 1 | Pixel Format | `0x08` pal8 · `0x0F` RGB555 · `0x10` RGB565 · `0x18` RGB888 (24bpp, BGR) · `0x20` XRGB8888 |
-| `0x0B` | 1 | Compression Type | `0x00` Zlib (pass-through) · `0x01` Zstd (deep-packed) |
+| `0x0B` | 1 | Compression Type | `0x00` Zlib (baseline re-encode) · `0x01` Zstd (deep-packed) |
 | `0x0C` | 1 | Audio Codec | `0x00` None · `0x01` FLAC (frame-locked slices) · `0x02` PCM · `0x03` Opus |
 | `0x0D` | 1 | Audio Channels | `0` if no audio |
 | `0x0E` | 4 | Audio Sample Rate | u32 LE, Hz; `0` if no audio |

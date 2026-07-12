@@ -109,16 +109,17 @@ in `lib.rs`.
 
 ### 2.1 O.5 (D) — Fix SPEC "pass-through" wording
 
-**Status:** [ ] open
+**Status:** [x] done
 
-[SPEC.md §3 / §4.1](../SPEC.md) still describe Mode 0 as "raw, extracted
-legacy ZMBV payload blocks" / "intact zlib data packets", but no code
-path produces verbatim DOSBox / FFmpeg ZMBV — the inner bitstream is
-always the private per-frame ZMBC dialect (see
-[FORMAT §3](./FORMAT.md) and the R.1 / R.15 decision).
-
-**Fix:** reword so "pass-through" consistently means "inner codec,
-zlib-compressed (`Compression: 0x00`)".
+Rewrote the Mode 0 description in `SPEC.md §4.1` and `§5.2`:
+"Bootstrap Pass-through" → "Zlib baseline re-encode"; removed the
+misleading "intact zlib data packets" / "strips legacy AVI chunk flags"
+phrasing (no code path produces verbatim DOSBox/FFmpeg ZMBV). The inner
+bitstream is always the private per-frame ZMBC dialect regardless of
+compression type — both modes re-encode through `zmbv-core`'s codec;
+the only difference is zlib (mode 0) vs zstd (mode 1) at the container
+level. Also fixed `docs/FORMAT.md`'s `Compression Type` field note.
+See commit `223b17c`.
 
 ### 2.2 O.7 (E2–E5) — Smaller spec notes
 
