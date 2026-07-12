@@ -1,0 +1,53 @@
+version: 2
+updates:
+  # ── Rust (Cargo) ──────────────────────────────────────────────────────
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Europe/Paris
+    # Pin the Rust toolchain separately — Dependabot should not bump it
+    # without a corresponding dtolnay/rust-toolchain pin in CI.
+    ignore:
+      - dependency-name: "rust-toolchain"
+    # Group non-breaking updates into single PRs to reduce noise.
+    groups:
+      wasm:
+        patterns:
+          - "wasm-bindgen"
+          - "wasm-bindgen-futures"
+          - "js-sys"
+          - "web-sys"
+      egui:
+        patterns:
+          - "egui"
+          - "eframe"
+          - "egui-winit"
+          - "egui-wgpu"
+      audio:
+        patterns:
+          - "cpal"
+          - "claxon"
+          - "flacenc"
+
+  # ── npm (zmbc-web-player) ─────────────────────────────────────────────
+  - package-ecosystem: npm
+    directory: /zmbc-web-player
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Europe/Paris
+    # Limit open PRs to avoid overwhelming the web-player CI.
+    open-pull-requests-limit: 5
+
+  # ── GitHub Actions ────────────────────────────────────────────────────
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Europe/Paris
