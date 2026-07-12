@@ -24,10 +24,10 @@
 //!
 //! | Pixel format   | Modes  | Keyframe intervals | Fixture(s) |
 //! |---|---|---|---|
-//! | RGB565le (CFR) | 0, 1   | default (500), 1   | mandelbrot, testsrc |
+//! | RGB565le (CFR) | 0, 1   | default (500), 1   | mandelbrot, testsrc, squeezed_007 |
 //! | RGB565le (VFR) | 0, 1   | default            | vfr-ntsc (30000/1001), vfr-5012 (5012/100) |
-//! | XRGB8888       | 0, 1   | default            | xtal_004 |
-//! | Pal8           | 0, 1   | default            | pal8_testsrc |
+//! | XRGB8888       | 0, 1   | default            | dope_003 |
+//! | Pal8           | 0, 1   | default            | pal8_testsrc, 1337 |
 //! | RGB555le       | 0, 1   | default            | rgb555_testsrc |
 //!
 //! # Inputs and outputs
@@ -62,19 +62,24 @@ use crc32c::crc32c;
 // the ZMBC [`zmbv_core::PixelFormat`], compression modes to test, and
 // the keyframe interval (0 = default 500).
 //
+// `source_root` determines which directory the fixture is looked up in:
+// - `FixtureRoot::Generated` → `zmbc-encoder/test-fixtures/generated/`
+// - `FixtureRoot::AviRepack` → `avi-repack/` (real-world DOSBox captures)
+//
 // For pal8 sources, the reference comparison is done in RGBA space
 // (the decoded RGBA is compared directly against ffmpeg-extracted RGBA
 // reference frames). For all other formats, the decoded RGBA is
 // inverse-mapped back to the source pixel format using bit-replication
 // properties of `raw_to_rgba`.
 const E2E_FIXTURES: &[FixtureSpec] = &[
-    // RGB565le fixtures — 2 different content sources
+    // ── Synthetic lavfi fixtures (RGB565le) ───────────────────────────
     FixtureSpec {
         name: "mandelbrot_long_fixture.mkv",
         pix_fmt: "rgb565le",
         pixel_format: zmbv_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 0, // default (500)
+        source_root: FixtureRoot::Generated,
     },
     FixtureSpec {
         name: "testsrc_long_fixture.mkv",
@@ -82,6 +87,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         pixel_format: zmbv_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 0,
+        source_root: FixtureRoot::Generated,
     },
     // RGB565le K=1 (all-intra) — every frame is a keyframe
     FixtureSpec {
@@ -90,53 +96,89 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         pixel_format: zmbv_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 1,
+        source_root: FixtureRoot::Generated,
     },
-    // XRGB8888 fixture (probed as bgr0) — skipped when `detect_zoom`
-    // rescales the avi-raw source (native 640×400 → 320×200) because
-    // the reference frame dimensions would mismatch the encoded .zmbc.
-    // Only enabled when the avi-raw source is exactly 320×200 (no zoom).
-    // Uncomment once the test infrastructure supports zoom-aware
-    // reference extraction.
-    // FixtureSpec {
-    //     name: "xtal_004_long_fixture.mkv",
-    //     pix_fmt: "bgr0",
-    //     pixel_format: zmbv_core::PixelFormat::Xrgb8888,
-    //     modes: &[0, 1],
-    //     keyframe_interval: 0,
-    // },
-    // Pal8 fixture — reference compared in RGBA space directly
+    // ── Real-world avi-repack: RGB565le ───────────────────────────────
+    // squeezed_007 is a real DOSBox capture at native 320×200 (no zoom).
+    FixtureSpec {
+        name: "squeezed_007.mkv",
+        pix_fmt: "rgb565le",
+        pixel_format: zmbv_core::PixelFormat::Rgb565,
+        modes: &[0, 1],
+        keyframe_interval: 0,
+        source_root: FixtureRoot::AviRepack,
+    },
+    // ── XRGB8888 (bgr0) — real-world avi-repack ───────────────────────
+    // dope_003 is a real DOSBox capture at native 320×200 (no zoom),
+    // so detect_zoom does NOT rescale it — reference dimensions match
+    // the encoded .zmbc exactly.
+    FixtureSpec {
+        name: "dope_003.mkv",
+        pix_fmt: "bgr0",
+        pixel_format: zmbv_core::PixelFormat::Xrgb8888,
+        modes: &[0, 1],
+        keyframe_interval: 0,
+        source_root: FixtureRoot::AviRepack,
+    },
+    // ── Pal8 — synthetic + real-world ─────────────────────────────────
+    // Synthetic pal8 fixture (deterministic, always available)
     FixtureSpec {
         name: "pal8_testsrc_long_fixture.mkv",
         pix_fmt: "pal8",
         pixel_format: zmbv_core::PixelFormat::Pal8,
         modes: &[0, 1],
         keyframe_interval: 0,
+        source_root: FixtureRoot::Generated,
     },
-    // RGB555le fixture (15 bpp, 5 bits per channel)
+    // Real-world pal8 capture (exercises palette extraction on actual
+    // content with varied color distributions).
+    FixtureSpec {
+        name: "1337.mkv",
+        pix_fmt: "pal8",
+        pixel_format: zmbv_core::PixelFormat::Pal8,
+        modes: &[0, 1],
+        keyframe_interval: 0,
+        source_root: FixtureRoot::AviRepack,
+    },
+    // ── RGB555le fixture (15 bpp, 5 bits per channel) ─────────────────
     FixtureSpec {
         name: "rgb555_testsrc_long_fixture.mkv",
         pix_fmt: "rgb555le",
         pixel_format: zmbv_core::PixelFormat::Rgb555,
         modes: &[0, 1],
         keyframe_interval: 0,
+        source_root: FixtureRoot::Generated,
     },
-    // VFR fixture — NTSC exact rational (30000/1001 ≈ 29.97 Hz)
+    // ── VFR fixtures (variable framerate) ─────────────────────────────
     FixtureSpec {
         name: "vfr-ntsc_testsrc_long_fixture.mkv",
         pix_fmt: "rgb565le",
         pixel_format: zmbv_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 0,
+        source_root: FixtureRoot::Generated,
     },
-    // VFR fixture — 50.12 Hz exact rational (5012/100, ffprobe reduces to 1253/25)
     FixtureSpec {
         name: "vfr-5012_testsrc_long_fixture.mkv",
         pix_fmt: "rgb565le",
         pixel_format: zmbv_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 0,
+        source_root: FixtureRoot::Generated,
     },
 ];
+
+/// Determines which directory a fixture is looked up in.
+///
+/// - `Generated`: `zmbc-encoder/test-fixtures/generated/` — synthetic lavfi
+///   fixtures created by `scripts/zmbv-gen-fixtures.sh`.
+/// - `AviRepack`: `avi-repack/` at the workspace root — real-world DOSBox
+///   captures repacked by `scripts/zmbv-repack.sh`.
+#[derive(Clone, Copy)]
+enum FixtureRoot {
+    Generated,
+    AviRepack,
+}
 
 /// How many evenly-spaced frames to extract & validate per fixture × mode.
 /// 6 frames hits both keyframes and deltas and keeps the per-fixture
@@ -158,9 +200,19 @@ struct FixtureSpec {
     modes: &'static [u8],
     /// Keyframe interval in frames. `0` = default (500).
     keyframe_interval: usize,
+    /// Which root directory to look up the fixture in.
+    source_root: FixtureRoot,
 }
 
 impl FixtureSpec {
+    /// Resolve the full path to this fixture.
+    fn resolve_path(&self) -> PathBuf {
+        match self.source_root {
+            FixtureRoot::Generated => fixtures_root().join(self.name),
+            FixtureRoot::AviRepack => avi_repack_root().join(self.name),
+        }
+    }
+
     /// The pix_fmt to use when extracting reference frames via ffmpeg.
     /// For pal8 sources we extract RGBA directly (the decoded codec
     /// output is RGBA and the palette expansion is deterministic).
@@ -207,6 +259,11 @@ fn fixtures_root() -> PathBuf {
         .join("zmbc-encoder")
         .join("test-fixtures")
         .join("generated")
+}
+
+/// Real-world DOSBox captures repacked by `scripts/zmbv-repack.sh`.
+fn avi_repack_root() -> PathBuf {
+    workspace_root().join("avi-repack")
 }
 
 fn report_path() -> PathBuf {
@@ -995,13 +1052,11 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
         return;
     }
 
-    let fixtures_root = fixtures_root();
-
     // Probe all fixture paths upfront.
     let mut per_spec_state: Vec<(&FixtureSpec, PathBuf, u32, ProbeFormat)> = Vec::new();
     let mut skipped_specs: Vec<String> = Vec::new();
     for spec in E2E_FIXTURES {
-        let fixture_path = fixtures_root.join(spec.name);
+        let fixture_path = spec.resolve_path();
         if !fixture_path.exists() {
             skipped_specs.push(format!(
                 "{} (missing — regenerate via `scripts/zmbv-gen-fixtures.sh`)",
