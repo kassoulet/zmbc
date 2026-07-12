@@ -72,6 +72,12 @@ enum Commands {
         /// Output HTML report path. Defaults to `<modern-stem>-<legacy-stem>.compare.html`.
         #[arg(short, long)]
         output: Option<String>,
+        /// Number of snapshots to render per side.
+        #[arg(short = 'n', long, default_value_t = 16)]
+        frames: usize,
+        /// Frame selection mode: "largest" (by compressed size) or "spaced" (evenly).
+        #[arg(long, default_value = "spaced")]
+        select: String,
     },
 }
 
@@ -101,7 +107,9 @@ fn run(cli: &Cli) -> Result<(), String> {
             modern,
             legacy,
             output,
-        } => inspect_compare(modern, legacy, output.as_deref()),
+            frames,
+            select,
+        } => inspect_compare(modern, legacy, output.as_deref(), *frames, select),
     }
 }
 
@@ -177,6 +185,8 @@ fn inspect_compare(
     modern_path: &str,
     legacy_path: &str,
     output: Option<&str>,
+    frames_n: usize,
+    select: &str,
 ) -> Result<(), String> {
     let output_path = output.map(str::to_owned).unwrap_or_else(|| {
         let modern_stem = Path::new(modern_path)
@@ -192,8 +202,8 @@ fn inspect_compare(
 
     // Scan both files end-to-end (no skipping — the zmbv decoder needs every
     // frame in order to keep its inflate + motion-reference state correct).
-    let left = scan_zmbc(modern_path, 16, "spaced")?;
-    let right = scan_avi(legacy_path, 16, "spaced")?;
+    let left = scan_zmbc(modern_path, frames_n, select)?;
+    let right = scan_avi(legacy_path, frames_n, select)?;
     let title = format!("Compare: {modern_path} (ZMBC) vs {legacy_path} (ZMBV-in-AVI)");
 
     let left_input = format!("Modern ZMBC: {modern_path}");
