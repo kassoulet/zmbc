@@ -17,6 +17,14 @@ zstd = { version = "0.13", features = ["wasm"] }
 # decompress → FlacReader → PCM pipeline works end-to-end on a
 # real fixture.
 claxon = "0.4"
+# Used by tests/multi_gop_flac_audio_slices.rs to synthesize a
+# multi-GOP .zmbc with real FLAC audio payloads.
+flacenc = "0.5.1"
+# Used by the same test to compress the synthesized FLAC streams.
+flate2 = "1"
+# Used by tests/multi_gop_flac_audio_slices.rs to compress the
+# synthesized FLAC streams with zstd.
+zstd = "0.13"
 # (No other dev-deps.) Cross-binary integration tests that need to
 # spawn `zmbc-encoder` do so via `cargo run --bin zmbc-encoder`
 # from `env!("CARGO")` — Cargo's workspace resolver finds the
