@@ -181,6 +181,16 @@ enum Commands {
         #[arg(short, long)]
         input: String,
 
+        /// Number of GOP entries to display with --footer-details.
+        /// 0 (default) shows all entries.
+        #[arg(short = 'n', long, default_value_t = 0)]
+        frames: usize,
+
+        /// GOP selection mode with --footer-details: "largest" (by
+        /// block size) or "spaced" (evenly). Default: "spaced".
+        #[arg(long, default_value = "spaced")]
+        select: String,
+
         /// Print parsed footer index — total entries, keyframe indices,
         /// per-frame byte offsets, and the trailer's stream CRC-32C.
         /// The CRC is also recomputed from a fresh header+frame walk
@@ -278,9 +288,11 @@ fn main() {
         },
         Commands::Info {
             input,
+            frames,
+            select,
             footer_details,
         } => {
-            if let Err(e) = run_info(&input, footer_details) {
+            if let Err(e) = run_info(&input, frames, &select, footer_details) {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             }
@@ -312,9 +324,9 @@ fn gop_offset(entries: &[IndexEntry], idx: usize) -> u64 {
 
 // ── Info subcommand ────────────────────────────────────────────────────────
 
-fn run_info(path: &str, footer_details: bool) -> Result<(), String> {
+fn run_info(path: &str, frames: usize, select: &str, footer_details: bool) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
-    run_info_with_writer(path, footer_details, &mut stdout)
+    run_info_with_writer(path, frames, select, footer_details, &mut stdout)
 }
 
 // ── Verify subcommand ─────────────────────────────────────────────────────
@@ -584,11 +596,13 @@ fn run_verify_with_writer<W: Write>(path: &str, w: &mut W) -> Result<(), String>
 
 fn run_info_with_writer<W: Write>(
     path: &str,
+    frames: usize,
+    select: &str,
     footer_details: bool,
     w: &mut W,
 ) -> Result<(), String> {
     if footer_details {
-        run_info_footer_details(path, w)
+        run_info_footer_details(path, frames, select, w)
     } else {
         // Both paths now go through the same `&mut W: Write` surface
         // so the basic path is testable with a `Vec<u8>` writer and
@@ -728,7 +742,12 @@ fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
 /// against the trailer-stored value, so one-shot corruption invisible
 /// to the per-frame CRC (or to the header alone) shows up as a clear
 /// `[MISMATCH]` line.
-fn run_info_footer_details<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
+fn run_info_footer_details<W: Write>(
+    path: &str,
+    frames: usize,
+    select: &str,
+    w: &mut W,
+) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
     let seekable = SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
     let header = seekable.header();
@@ -807,10 +826,16 @@ fn run_info_footer_details<W: Write>(path: &str, w: &mut W) -> Result<(), String
         keyframe_indices.len()
     );
 
-    // GOP offsets (computed cumulatively from keyframe_block_size).
-    line!(w, "GOP Offsets:");
-    for (i, entry) in index.entries.iter().enumerate() {
-        let offset = gop_offset(&index.entries, i);
+    // Select which GOP entries to display based on -n/--select flags.
+    let entries = pick_gop_entries(&index.entries, frames, select);
+    line!(
+        w,
+        "GOP Offsets (showing {} of {}):",
+        entries.len(),
+        index.entries.len()
+    );
+    for (i, entry) in entries.iter() {
+        let offset = gop_offset(&index.entries, *i);
         line!(
             w,
             "  #{i:<3} K   @  {offset}  (size {})",
@@ -819,6 +844,42 @@ fn run_info_footer_details<W: Write>(path: &str, w: &mut W) -> Result<(), String
     }
     line!(w, "=== END ===");
     Ok(())
+}
+
+/// Select a subset of GOP index entries for display based on `frames` and
+/// `select` mode. When `frames == 0`, returns all entries unchanged.
+/// Returns `Vec<(original_index, &IndexEntry)>` so the caller can compute
+/// byte offsets from the original index.
+fn pick_gop_entries<'a>(
+    entries: &'a [IndexEntry],
+    frames: usize,
+    select: &str,
+) -> Vec<(usize, &'a IndexEntry)> {
+    let total = entries.len();
+    if total == 0 || frames == 0 || frames >= total {
+        return entries.iter().enumerate().collect();
+    }
+
+    let selected_indices: Vec<usize> = match select {
+        "largest" => {
+            // Pick the `frames` entries with the largest keyframe_block_size.
+            let mut indexed: Vec<(usize, &IndexEntry)> = entries.iter().enumerate().collect();
+            indexed.sort_by_key(|a| std::cmp::Reverse(a.1.keyframe_block_size));
+            indexed.truncate(frames);
+            indexed.sort_by_key(|(i, _)| *i);
+            indexed.into_iter().map(|(i, _)| i).collect()
+        }
+        // "spaced" or any other value: pick evenly-spaced entries.
+        _ => {
+            let step = (total - 1) / frames.max(1);
+            (0..frames).map(|i| (i * step).min(total - 1)).collect()
+        }
+    };
+
+    selected_indices
+        .into_iter()
+        .map(|i| (i, &entries[i]))
+        .collect()
 }
 
 /// Re-derive the whole-stream CRC-32C from a fresh read of `path`.
@@ -4382,6 +4443,7 @@ mod tests {
             Commands::Info {
                 input,
                 footer_details,
+                ..
             } => {
                 assert_eq!(input, "/tmp/some.zmbc");
                 assert!(footer_details, "--footer-details should be set");
@@ -4458,8 +4520,14 @@ mod tests {
         // a single concern.
         let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("fd_struct");
         let mut zmbc_out = Vec::new();
-        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut zmbc_out)
-            .expect("run_info_with_writer should succeed");
+        run_info_with_writer(
+            zmbc_path.to_str().unwrap(),
+            0,
+            "spaced",
+            true,
+            &mut zmbc_out,
+        )
+        .expect("run_info_with_writer should succeed");
 
         let text = String::from_utf8_lossy(&zmbc_out);
         // All four frames are keyframes by default (--input path
@@ -4476,7 +4544,7 @@ mod tests {
             text.contains("Keyframe Indices:    [0, 1, 2, 3]"),
             "keyframe indices wrong: {text}"
         );
-        assert!(text.contains("GOP Offsets:"), "missing GOP offsets: {text}");
+        assert!(text.contains("GOP Offsets"), "missing GOP offsets: {text}");
         for i in 0..4 {
             assert!(
                 text.contains(&format!("#{i:<3}")),
@@ -4498,8 +4566,14 @@ mod tests {
         // the printed-shape contract.
         let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("fd_crc_fmt");
         let mut zmbc_out = Vec::new();
-        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut zmbc_out)
-            .expect("run_info_with_writer should succeed");
+        run_info_with_writer(
+            zmbc_path.to_str().unwrap(),
+            0,
+            "spaced",
+            true,
+            &mut zmbc_out,
+        )
+        .expect("run_info_with_writer should succeed");
 
         let text = String::from_utf8_lossy(&zmbc_out);
         assert!(
@@ -4664,7 +4738,14 @@ mod tests {
     fn info_footer_details_verifies_stream_crc() {
         let (_tdv, _tdo, zmbc_path) = build_zmbc_with_footer("fd_crc");
         let mut zmbc_out = Vec::new();
-        run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut zmbc_out).unwrap();
+        run_info_with_writer(
+            zmbc_path.to_str().unwrap(),
+            0,
+            "spaced",
+            true,
+            &mut zmbc_out,
+        )
+        .unwrap();
         let text = String::from_utf8_lossy(&zmbc_out);
 
         // Extract trailer CRC and recompute CRC from the printed
@@ -4720,8 +4801,14 @@ mod tests {
         bytes[HEADER_SIZE + 5] ^= 0x01;
         std::fs::write(&zmbc_path, &bytes).unwrap();
 
-        let err =
-            run_info_with_writer(zmbc_path.to_str().unwrap(), true, &mut Vec::new()).unwrap_err();
+        let err = run_info_with_writer(
+            zmbc_path.to_str().unwrap(),
+            0,
+            "spaced",
+            true,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
         assert!(
             err.contains("CRC-32C mismatch"),
             "expected CRC-32C mismatch error, got: {err}"
@@ -4825,7 +4912,7 @@ mod tests {
         .unwrap();
 
         let mut zmbc_out = Vec::new();
-        run_info_with_writer(&out_path, true, &mut zmbc_out)
+        run_info_with_writer(&out_path, 0, "spaced", true, &mut zmbc_out)
             .expect("should not error on no-footer file");
         let text = String::from_utf8_lossy(&zmbc_out);
         assert!(
