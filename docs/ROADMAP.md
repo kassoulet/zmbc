@@ -280,7 +280,7 @@ captures on local disk
 ### 5.4 Deploy and validate end-to-end — load `.zmbc` from R2 → Wasm decode → WebGL render
 
 The web-player pipeline is shipped but the live deployment
-(`zmbc-web-player/` → Cloudflare Pages`) is gated on accounts.
+(`zmbc-web-player-simple/` → Cloudflare Pages`) is gated on accounts.
 Cross-referenced in [`ARCHITECTURE.md` §8.6](../ARCHITECTURE.md#86-cloudflare-deployment-phase-33).
 
 ---
@@ -360,7 +360,7 @@ Decide whether a small tags block (title, author, capture date) is worth
 the extra header bytes.
 
 ### 6.7 Fix web player only displaying keyframes
-The `zmbc-web-player` currently renders only keyframes (I-frames) and
+The `zmbc-web-player-simple` currently renders only keyframes (I-frames) and
 appears to skip or freeze on delta frames. This is a playback bug, not a
 feature. Investigate the decoder/frame-advance loop in the web player and
 ensure every frame in the GOP is decoded and displayed in order, including
@@ -372,7 +372,7 @@ skips non-keyframes.
 Rename the current minimal web player directory/package from
 `zmbc-web-player` to `zmbc-web-player-simple` to make room for a richer
 YouTube-like player crate. Update `Cargo.toml` workspace members,
-`package.json`, CI paths, and any documentation references.
+`package.json`, CI paths, and any documentation references. **[DONE]**
 
 ### 6.10 Investigate XOR → subtraction in delta encoding (or try both on keep-best)
 
@@ -406,6 +406,19 @@ Investigate whether GOP decode should run in a background thread
 (e.g., a prefetch/decode thread that produces decoded frames ahead
 of the current playback position), and whether the player's frame
 loop needs explicit sync between decode, audio, and display.
+
+### 6.13 Remove non-streaming `--from-video` encoding path
+
+**Status:** [ ] open
+
+The non-streaming path (`run_encode_from_video`) loads all raw frames
+into memory before encoding, which OOMs on long videos. The streaming
+path (`run_encode_from_video_streaming` via `--streaming`) processes
+one GOP at a time via an ffmpeg pipe and is byte-identical (verified
+in §0.1, commit `2111bc5`). There is no reason to keep the
+non-streaming path — it adds code, tests, and an OOM footgun.
+Remove `run_encode_from_video` and make `--streaming` implicit for
+all `--from-video` operations, then delete the `streaming` flag.
 
 ### 6.9 YouTube-like video index / player (separate crate)
 Create a new crate/package `zmbc-web-player` (or similar) that provides a
