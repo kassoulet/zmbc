@@ -1103,8 +1103,11 @@ impl PlayerApp {
         self.last_frame_time = Instant::now();
         self.last_decode_ms = final_ms;
         self.record_decode_time(final_ms);
-        if let Some(ref audio) = self.audio {
-            audio.clear();
+        // Only clear audio when paused — consistent with seek_to().
+        if !self.playing {
+            if let Some(ref audio) = self.audio {
+                audio.clear();
+            }
         }
         self.push_current_audio();
         self.upload(ctx);
