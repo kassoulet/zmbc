@@ -771,7 +771,131 @@ mod tests {
         assert!(reader.next_frame().unwrap().is_none());
     }
 
+    /// Regression: corrupt reserved header bytes (offset 0x21..0x27) must
+    /// NOT shift the frame block read position. The scratch_pal8 encoder bug
+    /// wrote non-zero bytes (0xF9 / 0x76) into the reserved region. The
+    /// reader consumes exactly 40 bytes for the header regardless of reserved
+    /// byte values, so frame blocks that follow must still parse correctly.
+    ///
+    /// This guards the "non-zero reserved bytes" symptom. See also
+    /// [`corrupt_reserved_byte_causes_frame_block_size_blowup`] for the
+    /// "frame size miscalc" symptom.
+    #[test]
+    fn non_zero_reserved_bytes_do_not_shift_frame_block_position() {
+        let pixels: Vec<u8> = vec![0xF800u16.to_le_bytes(); 8]
+            .into_iter()
+            .flatten()
+            .collect();
+        let frames: Vec<(Vec<u8>, bool)> = vec![
+            (pixels.clone(), true),  // 0 K
+            (pixels.clone(), false), // 1 D
+            (pixels.clone(), true),  // 2 K
+        ];
+        // Write without footer index so the CRC walk doesn't fail — the
+        // corruption happens AFTER CRC computation. The seekable reader
+        // will still stream frames sequentially.
+        let mut buf = write_zmbc(&frames, false);
+
+        // Sanity: reserved bytes start zero before corruption.
+        assert_eq!(&buf[33..40], &[0u8; 7], "precondition: reserved bytes zero");
+
+        // Corrupt reserved byte 0 (offset 0x21 = byte 33) with 0xF9,
+        // matching the scratch_pal8 m0 fingerprint.
+        buf[33] = 0xF9;
+
+        // The reader must still parse the header and every frame block.
+        // The 40-byte header consumption is byte-accurate regardless of
+        // reserved byte values.
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
+        assert_eq!(reader.header().width, 8);
+        assert_eq!(reader.header().height, 1);
+        assert!(
+            reader.index().is_none(),
+            "no footer index (write_zmbc with with_footer=false)"
+        );
+
+        // All three frame blocks must read correctly.
+        let mut count = 0usize;
+        while let Some(block) = reader
+            .next_frame()
+            .expect("frame block must read despite corrupted reserved bytes")
+        {
+            count += 1;
+            match &block {
+                ContainerBlock::Frame(f) => {
+                    assert!(
+                        !f.video_payload.is_empty(),
+                        "video payload must be non-empty"
+                    );
+                }
+                ContainerBlock::Gop(g) => {
+                    assert!(
+                        !g.video.gop_video_payload.is_empty(),
+                        "video payload must be non-empty"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            count,
+            frames.len(),
+            "all frame blocks must be readable despite corrupted reserved bytes"
+        );
+    }
+
+    /// Regression: a corrupt frame block size field (reading as ~3.3 GiB,
+    /// matching the scratch_pal8 fingerprint `0xd10c024f` = 3.5 GB) must
+    /// be rejected with an appropriate error, not cause undefined behaviour.
+    /// The reserved byte is also corrupted (0xF9 at offset 0x21) to match
+    /// the full scratch_pal8 scenario: both symptoms present simultaneously.
+    #[test]
+    fn corrupt_reserved_byte_causes_frame_block_size_blowup() {
+        let pixels: Vec<u8> = vec![0xF800u16.to_le_bytes(); 8]
+            .into_iter()
+            .flatten()
+            .collect();
+        // Write a valid single-frame .zmbc (no footer) first.
+        let mut buf = write_zmbc(&[(pixels, true)], false);
+
+        // Sanity: reserved bytes start zero.
+        assert_eq!(&buf[33..40], &[0u8; 7], "precondition");
+
+        // Corrupt reserved byte 0 with 0xF9 (scratch_pal8 m0 fingerprint).
+        buf[33] = 0xF9;
+
+        // Now overwrite the frame block's size field (u32 LE at header
+        // offset + 1 byte for the flags byte) with the scratch_pal8
+        // fingerprint value 0xd10c024f = 3,507,225,167 bytes.
+        // The frame block starts at byte 40 (after the 40-byte header).
+        // Offset: 40 (header) + 1 (flags byte) = 41.
+        let frame_size_offset = crate::header::HEADER_SIZE + 1;
+        assert!(
+            buf.len() > frame_size_offset + 4,
+            "buffer must be large enough to patch the size field"
+        );
+        let huge_size: u32 = 0xd10c024f; // 3,507,225,167 — scratch_pal8 value
+        buf[frame_size_offset..frame_size_offset + 4].copy_from_slice(&huge_size.to_le_bytes());
+
+        // Open with SeekableZmbcReader — header parsing must succeed
+        // despite the corrupted reserved byte.
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).expect("header must parse");
+
+        // Attempting to read the corrupt frame block must fail with a
+        // block-size-related error (not a panic or silent misinterpretation).
+        let err = reader
+            .next_frame()
+            .expect_err("corrupt frame block size must be rejected");
+        match &err {
+            ZmbzError::BlockSizeExceedsFile { .. } | ZmbzError::Io(_) => {
+                // Any of these is an appropriate rejection.
+            }
+            other => panic!("expected block-size or IO error, got {other:?}"),
+        }
+    }
+
     /// Regression test for the graceful corrupt-footer fallback:
+    /// when `FLAG_FOOTER_INDEX_PRESENT` is set but the trailer bytes are
+    /// unreadable, `SeekableZmbcReader::new` must still succeed and expose
     /// when `FLAG_FOOTER_INDEX_PRESENT` is set but the trailer bytes are
     /// unreadable, `SeekableZmbcReader::new` must still succeed and expose
     /// a streaming-only reader (`index() == None`). Sequential
