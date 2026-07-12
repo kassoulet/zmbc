@@ -60,25 +60,16 @@ streaming encoder never holds the full raw video dump in memory.
 Addressed by the streaming encoder fix. The `--streaming` flag
 bypasses the in-memory raw-frames vector entirely.
 
-### 0.4 Investigate encoder parallelization regression
+### 0.4 Encoder parallelization — already active via `std::thread::scope`
 
-**Status:** [ ] open
+**Status:** [x] resolved — parallel path was never removed
 
-The encoder was previously parallelized (per-GOP keyframe encoding via
-`std::thread::scope` or similar) but the parallel path is no longer
-active — the entire encode pipeline runs serially. This is a significant
-performance regression for long captures.
-
-Investigate:
-- When and why was the parallel path removed or disabled?
-- Was it lost during the O.9b GOP-atomic refactor?
-- Was it incompatible with the streaming encoder direction?
-- Can it be restored without conflicting with the §0.1 streaming fix?
-
-The GOP-atomic encoder writes one `GopBlock` per GOP, so per-GOP
-keyframe parallelism is still applicable. If the serial path is
-intentional (e.g. the zstd compressor is already CPU-bound), document
-the decision; if it was accidental collateral damage, restore it.
+`write_zmbc_reencode` already distributes GOP encoding across worker
+threads via `std::thread::scope` (see the "Parallel GOP encode" section
+in `zmbc-encoder/src/main.rs` at ~line 2776). Each worker creates its
+own `ZmbzEncoder` instance; results are collected, sorted by GOP index,
+and written sequentially. No regression to fix — the parallel path is
+active and has been throughout the O.9b refactor.
 
 ---
 
