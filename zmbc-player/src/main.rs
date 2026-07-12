@@ -172,7 +172,7 @@ fn write_first_frame_screenshot(input: &Path, output: &Path) -> Result<(), Strin
         }
         zmbv_core::ContainerBlock::Gop(g) => {
             let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-            let mut frames = decoder
+            let frames = decoder
                 .decode_gop_atomic(
                     &g.video.gop_video_payload,
                     header.compression,
@@ -183,7 +183,8 @@ fn write_first_frame_screenshot(input: &Path, output: &Path) -> Result<(), Strin
                 .map_err(|e| format!("decode first GOP: {e}"))?;
             // The first frame of the GOP is always the keyframe.
             frames
-                .pop()
+                .into_iter()
+                .next()
                 .ok_or_else(|| "GOP decode returned zero frames".to_string())?
                 .pixels
         }
@@ -676,6 +677,16 @@ struct PlayerApp {
     save_panel_open: bool,
     save_filename: String,
 
+    // ── GOP cache (avoids re-decoding all K frames on every advance) ──
+    /// Cached RGBA pixel buffers for the current GOP block. Populated on
+    /// the first advance into a GOP; subsequent advances within the same
+    /// GOP just index into this cache (O(1) per advance instead of
+    /// O(K) per advance). Cleared/invalidated on seek, retreat, or loop.
+    gop_cache: Vec<Vec<u8>>,
+    /// Unit index of the block whose decoded frames are in `gop_cache`.
+    /// `usize::MAX` means the cache is invalid.
+    gop_cache_unit_idx: usize,
+
     // ── error state ──
     error_message: Option<String>,
 }
@@ -747,6 +758,11 @@ impl PlayerApp {
         let mut decoder =
             ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
 
+        // Pre-populated GOP cache (populated during first-frame decode so
+        // the first advance doesn't re-decode the entire GOP).
+        let mut gop_cache: Vec<Vec<u8>> = Vec::new();
+        let mut gop_cache_unit_idx: usize = usize::MAX;
+
         let t0 = Instant::now();
         // First frame: route through the polymorphic decoder. For a GOP,
         // only the first decoded frame is needed (every GOP opens with
@@ -757,7 +773,7 @@ impl PlayerApp {
                 .map_err(|e| format!("failed to decode first frame: {e}"))?,
             zmbv_core::ContainerBlock::Gop(g) => {
                 let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                let mut dec = decoder
+                let decoded = decoder
                     .decode_gop_atomic(
                         &g.video.gop_video_payload,
                         compression,
@@ -766,7 +782,13 @@ impl PlayerApp {
                         n_minus_one,
                     )
                     .map_err(|e| format!("failed to decode first GOP: {e}"))?;
-                dec.pop().expect("GOP decode returned zero frames")
+                let mut gop_iter = decoded.into_iter();
+                let first = gop_iter.next().expect("GOP decode returned zero frames");
+                // Cache remaining decoded frames so the first advance
+                // doesn't re-decode the entire GOP (O(K) → O(1)).
+                gop_cache = gop_iter.map(|f| f.pixels).collect();
+                gop_cache_unit_idx = 0;
+                first
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
             // would land here. Today only Frame and Gop are defined.
@@ -840,6 +862,8 @@ impl PlayerApp {
             osd_visible: false,
             ab_compare: false,
             theme_mode: initial_theme,
+            gop_cache,
+            gop_cache_unit_idx,
             save_panel_open: false,
             save_filename,
             error_message: None,
@@ -867,23 +891,6 @@ impl PlayerApp {
         let target = self.current_idx + 1;
         let (unit_idx, offset) = self.frame_for_idx(target);
         let block = &self.frames[unit_idx];
-        // Rebuild the decoder before touching a new GOP boundary — every
-        // GOP starts fresh from a keyframe. The decoder also resets between
-        // advance calls across unit boundaries to keep state honest.
-        if unit_idx
-            != self
-                .frames
-                .iter()
-                .position(|b| b.is_keyframe())
-                .unwrap_or(0)
-            && target <= 1
-        {
-            // first advance from frame 0: same keyframe, no reset needed
-        }
-        if offset == 0 && matches!(block, zmbv_core::ContainerBlock::Gop(_)) {
-            self.decoder =
-                ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
-        }
         let frame_rgba = match block {
             zmbv_core::ContainerBlock::Frame(f) => {
                 match self.decoder.decode(&f.video_payload, self.compression) {
@@ -895,28 +902,40 @@ impl PlayerApp {
                 }
             }
             zmbv_core::ContainerBlock::Gop(g) => {
-                self.decoder =
-                    ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
-                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                let frames = match self.decoder.decode_gop_atomic(
-                    &g.video.gop_video_payload,
-                    self.compression,
-                    g.video.gop_video_uncompressed,
-                    g.video.keyframe_decompressed,
-                    n_minus_one,
-                ) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        self.error_message = Some(e.to_string());
-                        return false;
-                    }
-                };
-                match frames.into_iter().nth(offset) {
-                    Some(f) => f.pixels,
+                // Use cached decoded frames if we're still in the same GOP block.
+                // Cache is populated on the first advance into a GOP; subsequent
+                // advances within the same GOP index into it O(1) instead of
+                // re-decoding all K frames (the hang bug: each advance previously
+                // decoded the entire GOP via decode_gop_atomic).
+                if unit_idx != self.gop_cache_unit_idx || self.gop_cache.is_empty() {
+                    self.decoder = ZmbzDecoder::new_with_pixel_format(
+                        self.width,
+                        self.height,
+                        self.pixel_format,
+                    );
+                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                    let frames = match self.decoder.decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        self.compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    ) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            self.error_message = Some(e.to_string());
+                            return false;
+                        }
+                    };
+                    self.gop_cache = frames.into_iter().map(|f| f.pixels).collect();
+                    self.gop_cache_unit_idx = unit_idx;
+                }
+                match self.gop_cache.get(offset) {
+                    Some(pixels) => pixels.clone(),
                     None => {
                         self.error_message = Some(format!(
                             "GOP unit {unit_idx} (K={}) has no slot {offset} for target {target}",
-                            n_minus_one + 1
+                            g.frame_count,
                         ));
                         return false;
                     }
@@ -990,6 +1009,11 @@ impl PlayerApp {
         if self.current_idx == 0 {
             return;
         }
+        // Invalidate GOP cache — we're going backwards and need to re-decode
+        // from the nearest keyframe.
+        self.gop_cache.clear();
+        self.gop_cache_unit_idx = usize::MAX;
+
         let target = self.current_idx - 1;
         // Find the cumulative-frame index of the nearest prior keyframe,
         // rebuild decoder from that GOP start, decode forward to target.
@@ -1099,6 +1123,10 @@ impl PlayerApp {
         if target >= self.frame_count || target == self.current_idx {
             return;
         }
+        // Invalidate GOP cache — we're seeking to arbitrary frame.
+        self.gop_cache.clear();
+        self.gop_cache_unit_idx = usize::MAX;
+
         // Same nearest-keyframe round-trip as retreat() — rebuild
         // decoder from the keyframe unit and decode forward to target.
         let kf_cum = self
@@ -1698,6 +1726,9 @@ impl eframe::App for PlayerApp {
                         // it referred to the tail of the prior pass.
                         self.previous_rgba = None;
                         self.previous_texture = None;
+                        // Invalidate GOP cache — we're restarting from frame 0.
+                        self.gop_cache.clear();
+                        self.gop_cache_unit_idx = usize::MAX;
                         let compression = self.compression;
                         self.decoder = ZmbzDecoder::new_with_pixel_format(
                             self.width,
@@ -1705,13 +1736,51 @@ impl eframe::App for PlayerApp {
                             self.pixel_format,
                         );
                         let t0 = Instant::now();
-                        let frame = match self
-                            .decoder
-                            .decode(self.frames[0].video_payload(), compression)
-                        {
+                        // Dispatch correctly for GOP vs Frame (the polymorphic
+                        // video_payload() + single-frame decode() path doesn't
+                        // work for GOP blocks — it would feed the entire GOP's
+                        // compressed stream to decode(), hitting the §3.2 bomb
+                        // cap or producing garbled pixels).
+                        let frame = match &self.frames[0] {
+                            zmbv_core::ContainerBlock::Frame(f) => self
+                                .decoder
+                                .decode(&f.video_payload, compression)
+                                .map_err(|e| format!("decode error on loop: {e}")),
+                            zmbv_core::ContainerBlock::Gop(g) => {
+                                let n_minus_one =
+                                    (g.frame_count as u32).saturating_sub(1);
+                                let frames =
+                                    self.decoder.decode_gop_atomic(
+                                        &g.video.gop_video_payload,
+                                        compression,
+                                        g.video.gop_video_uncompressed,
+                                        g.video.keyframe_decompressed,
+                                        n_minus_one,
+                                    );
+                                // Cache the decoded frames for subsequent advances.
+                                if let Ok(f) = &frames {
+                                    let rgbs: Vec<Vec<u8>> =
+                                        f.iter().map(|df| df.pixels.clone()).collect();
+                                    self.gop_cache = rgbs;
+                                    self.gop_cache_unit_idx = 0;
+                                }
+                                frames
+                                    .map(|f| {
+                                        f.into_iter()
+                                            .next()
+                                            .expect("GOP decode returned zero frames")
+                                    })
+                                    .map_err(|e| format!("decode error on loop: {e}"))
+                            }
+                            _ => Err(
+                                "unknown ContainerBlock variant — file may be from a newer format version"
+                                    .to_string(),
+                            ),
+                        };
+                        let frame = match frame {
                             Ok(f) => f,
                             Err(e) => {
-                                self.error_message = Some(format!("decode error on loop: {e}"));
+                                self.error_message = Some(e);
                                 self.playing = false;
                                 return;
                             }
