@@ -378,6 +378,12 @@ YouTube-like player crate. Update `Cargo.toml` workspace members,
 
 **Status:** [ ] open
 
+The current delta encoding uses XOR between consecutive raw frames.
+Investigate whether plain subtraction (with signed residual) compresses
+better under zlib/zstd for real capture content. If neither is strictly
+better, try both per frame/GOP and keep whichever produces the smaller
+encoded block.
+
 ### 6.11 Investigate zmbc-player playing first GOP twice
 
 **Status:** [x] done (commit `f9f68f4`)
@@ -388,11 +394,18 @@ in the player's frame loop — `current_frame` may be reset or an extra
 GOP replay triggered on the first transition. Compare the player's
 GOP-advance logic against the wasm decoder's `decode_frame_block` path.
 
-The current delta encoding uses XOR between consecutive raw frames.
-Investigate whether plain subtraction (with signed residual) compresses
-better under zlib/zstd for real capture content. If neither is strictly
-better, try both per frame/GOP and keep whichever produces the smaller
-encoded block.
+### 6.12 Investigate sync/parallel decode in zmbc-player
+
+**Status:** [ ] open
+
+The native player (`zmbc-player`) decodes GOPs sequentially in the
+frame-advance loop, which may cause playback stutter or sync issues
+on large GOPs (e.g., 500 frames). Decoding a full GOP atomically on
+the main thread blocks rendering and audio clock advancement.
+Investigate whether GOP decode should run in a background thread
+(e.g., a prefetch/decode thread that produces decoded frames ahead
+of the current playback position), and whether the player's frame
+loop needs explicit sync between decode, audio, and display.
 
 ### 6.9 YouTube-like video index / player (separate crate)
 Create a new crate/package `zmbc-web-player` (or similar) that provides a
