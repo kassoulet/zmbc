@@ -25,8 +25,9 @@ with exactly one `GOPBlock` per GOP.** Frame blocks are a single
 `GOPBlock` per GOP, with **one CRC-32C per GOP** covering the unified
 byte domain `gop_video_payload ‖ gop_audio_payload` (`gop_crc32c`) and
 **one zlib/zstd stream per GOP** amortising the compressor dictionary
-across the GOP's K frames (typically 12–25% tighter than per-frame
-compression on screencast content). The per-frame lead-in / per-frame
+across the GOP's K frames (default: 500 frames / 1 keyframe + 499
+deltas; typically 12–25% tighter than per-frame compression on
+screencast content). The per-frame lead-in / per-frame
 CRC / per-frame compressor-reset shape described in older revisions is
 **superseded**. See in `` for the
 breaking-change rationale and the encoder-buffer trade-off.
@@ -46,8 +47,8 @@ deterministic floor math `floor((n+1) · R) − floor(n · R)` (locked at
 ; **no on-disk audio-offset table is needed**. CRC-32C is
 computed over `(gop_video_payload ‖ gop_audio_payload)` — one uniform
 CRC per GOP. FLAC-per-frame header overhead (~2.0–2.5 KiB/s at 50–60
-fps) drops to ~70 B/s at the default GOP interval (`round(10 × fps)`,
-K = 600 at 60 fps). See in `` for
+fps) drops to ~42 bytes per GOP at the default interval of 500 frames
+(`K = 500`). See in `` for
 the breaking-change rationale and the decoder-simplicity gain.
 
 The `.zmbc` format is **self-describing** (pixel format, audio parameters, and exact

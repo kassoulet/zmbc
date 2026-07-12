@@ -220,6 +220,11 @@ codec-stats overlay, A/B frame compare, headless PNG export, optional
 first-frame screenshot backdoor. Reads `bpp` / framerate / audio params
 from the self-describing header — there is no `bpp` command-line argument.
 
+**Seeking** (slider drag or click) **preserves the playback state**:
+if the video was playing before the seek, it keeps playing after. Audio
+plays through slider drags uninterrupted — the ring buffer is not cleared
+on every intermediate seek call.
+
 **Hot-keys inside the player:**
 
 | Key | Action |
@@ -247,14 +252,18 @@ itself hardware-accelerated at the browser layer).
 Multiformat analyzer with three subcommands:
 
 - `zmbc <input.zmbc>` — inspect a modern container (format table, frame
- size over time, decoded snapshots, CRC verification).
+ size over time, decoded snapshots, CRC verification). Defaults to
+ **16 snapshots** evenly spaced (`--select spaced`), can be customized
+ via `-n/--frames` and `--select largest|spaced`.
 - `avi <input.avi>` — inspect a legacy DOSBox/FFmpeg **ZMBV-in-AVI**
  capture: stream chunks through the embedded RIFF reader, decode via
  the recovered stateful ZMBV bitstream decoder, write snapshots with a
  per-block motion-overlay (static / moved / diff / motion-vector).
+ Same `-n/--frames` and `--select` flags as the `zmbc` subcommand.
 - `compare <modern.zmbc> <legacy.avi> [-o compare.html]` — side-by-side
  HTML report with a diff table at the top and both sides' full reports
  below (default output: `<modern-stem>-<legacy-stem>.compare.html`).
+ Supports the same `-n/--frames` and `--select` flags (default: 16, spaced).
 
 For batch processing of legacy captures, the `scripts/zmbv-pipeline.sh`
 helper runs the pipeline's built-in repack + standalone inspect on every `.avi` in a directory.
@@ -268,6 +277,23 @@ reflects the **actual** state of the tree.
 
 ### Recently landed
 
+- `7d15fc5` — **Consistent audio.clear() on retreat**: Applied the same
+ conditional `!self.playing` guard to `retreat()` that was already in
+ `seek_to()`, for defensive consistency.
+- `5dbeb2b` — **Seeking no longer pauses or kills audio**: Removed
+ `self.playing = false` from `seek_to()` so dragging the slider keeps
+ playback going. Made `audio.clear()` conditional on `!self.playing` so
+ the audio ring buffer isn't starved on every intermediate seek call.
+- `4df2e13` — **Default GOP size changed to 500 frames**: The default
+ keyframe interval is now a fixed 500 frames (1 keyframe + 499 deltas)
+ regardless of framerate, instead of the variable `round(10 × fps)`.
+- `7d64cb1` — **`-n/--frames` and `--select` flags on compare**: The
+ `zmbc-inspect compare` subcommand now accepts `-n N` and `--select
+ largest|spaced`, matching the Zmbc and Avi subcommands.
+- `0ce5b4c` — **Default snapshots 5→16, selection `largest`→`spaced`**:
+ `zmbc-inspect` now produces 16 snapshots by default, evenly spaced
+ across the video duration rather than picking from identically-sized
+ delta frames.
 - `fde2ad7` — **O.9b GOP-block consolidation**: wire format collapses to
  one `GopBlock` per GOP (27-byte lead-in), audio consolidated into one
  continuous FLAC stream per GOP, `DeltaFrameBlock` removed. Encoder/writer
