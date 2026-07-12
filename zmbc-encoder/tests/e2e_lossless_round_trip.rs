@@ -153,13 +153,14 @@ impl FixtureSpec {
     }
 
     /// Unique key for this spec + mode combination for labelling.
-    fn mode_label(&self, mode: u8, name_override: &str) -> String {
+    fn mode_label(&self, mode: u8) -> String {
+        let stem = self.name.trim_end_matches(".mkv");
         let kf = if self.keyframe_interval == 0 {
             String::new()
         } else {
             format!("_K{}", self.keyframe_interval)
         };
-        format!("{name_override}_m{mode}{kf}")
+        format!("{stem}_m{mode}{kf}")
     }
 }
 
@@ -864,8 +865,7 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
             } else {
                 format!("{}", spec.keyframe_interval)
             };
-            let name = spec.name;
-            let label = spec.mode_label(mode, name.trim_end_matches(".mkv"));
+            let label = spec.mode_label(mode);
             eprintln!(
                 "[e2e-lossless] {label}: encoding first {ENCODE_WINDOW_FRAMES} of {total_frames} frames \
                  ({}x{}, {}, mode {mode}, KF={})",
