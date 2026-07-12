@@ -131,23 +131,33 @@ mkdir -p "$OUTPUT_DIR"
 LAVFI_SOURCES=(
     "testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=${FRAMERATE}:duration=$((OFFSET + DURATION))|sine=frequency=440:sample_rate=44100"
     "testsrc2|testsrc2=size=${WIDTH}x${HEIGHT}:rate=${FRAMERATE}:duration=$((OFFSET + DURATION))|sine=frequency=880:sample_rate=44100"
-    "mandelbrot|mandelbrot=size=${WIDTH}x${HEIGHT}:rate=${FRAMERATE}:maxiter=100:duration=$((OFFSET + DURATION))|sine=frequency=220:sample_rate=44100"
-    "pal8_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=${FRAMERATE}:duration=$((OFFSET + DURATION)),format=pal8|sine=frequency=660:sample_rate=44100"
+    "mandelbrot|mandelbrot=size=${WIDTH}x${HEIGHT}:rate=${FRAMERATE}:maxiter=100|sine=frequency=220:sample_rate=44100"
+    "pal8_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=${FRAMERATE}:duration=$((OFFSET + DURATION)),format=pal8|sine=frequency=660:sample_rate=44100|pal8|${FRAMERATE}"
 )
 
-for entry in "${LAVFI_SOURCES[@]}"; do
-    IFS='|' read -r stem video_filter audio_filter <<< "$entry"
-    out="$OUTPUT_DIR/${stem}_long_fixture.mkv"
-    echo "=== $stem (lavfi) ==="
-    # Warn before -y clobbers a previous fixture.
+# ── Custom lavfi sources (non-standard pix_fmt or framerate) ──────────────
+# Each entry: <stem>|<video_filter>|<audio_filter>|<pix_fmt>|<framerate>
+# Uses the lavfi pattern's rate= parameter for the framerate.
+CUSTOM_SOURCES=(
+    "rgb555_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=50:duration=$((OFFSET + DURATION))|sine=frequency=550:sample_rate=44100|rgb555le|50"
+    "vfr-ntsc_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=30000/1001:duration=$((OFFSET + DURATION))|sine=frequency=770:sample_rate=44100|rgb565le|30000/1001"
+    "vfr-5012_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=5012/100:duration=$((OFFSET + DURATION))|sine=frequency=990:sample_rate=44100|rgb565le|5012/100"
+)
+
+# ── Helper: generate one lavfi fixture ────────────────────────────────────
+# Arguments: stem, video_filter, audio_filter, pix_fmt, framerate
+# The audio_filter argument is unused (it is $3 in the calling context),
+# kept for uniformity with the LAVFI_SOURCES loop.
+generate_lavfi_fixture() {
+    local stem="$1"
+    local video_filter="$2"
+    local audio_filter="$3"
+    local pix_fmt="$4"
+    local framerate="$5"
+    local out="$OUTPUT_DIR/${stem}_long_fixture.mkv"
+    echo "=== $stem (lavfi, pix_fmt=$pix_fmt, rate=$framerate) ==="
     if [[ -e "$out" ]]; then
         echo "  (overwriting existing $out)" >&2
-    fi
-    # Detect pal8 stems: use -pix_fmt pal8 for these, rgb565le otherwise.
-    if [[ "$stem" == pal8_* ]]; then
-        pix_fmt="pal8"
-    else
-        pix_fmt="rgb565le"
     fi
     ffmpeg -y -hide_banner -loglevel error -stats \
         -f lavfi -t $((OFFSET + DURATION)) -i "$video_filter" \
@@ -160,6 +170,27 @@ for entry in "${LAVFI_SOURCES[@]}"; do
         -f matroska \
         "$out"
     echo "  wrote $out ($(wc -c < "$out") bytes)"
+}
+
+for entry in "${LAVFI_SOURCES[@]}"; do
+    IFS='|' read -r stem video_filter audio_filter pix_fmt framerate <<< "$entry"
+    # If pix_fmt and framerate are missing from old-style entries, detect them.
+    if [[ -z "$pix_fmt" ]]; then
+        if [[ "$stem" == pal8_* ]]; then
+            pix_fmt="pal8"
+        else
+            pix_fmt="rgb565le"
+        fi
+    fi
+    if [[ -z "$framerate" ]]; then
+        framerate="$FRAMERATE"
+    fi
+    generate_lavfi_fixture "$stem" "$video_filter" "$audio_filter" "$pix_fmt" "$framerate"
+done
+
+for entry in "${CUSTOM_SOURCES[@]}"; do
+    IFS='|' read -r stem video_filter audio_filter pix_fmt framerate <<< "$entry"
+    generate_lavfi_fixture "$stem" "$video_filter" "$audio_filter" "$pix_fmt" "$framerate"
 done
 
 # Probe the duration of a media file via ffprobe. Returns the duration
