@@ -468,6 +468,7 @@ encode_job() {
     # shellcheck disable=SC2086
     if "$ENCODER" pack \
         --from-video "$input" \
+        --streaming \
         -o "$output" \
         -m "$mode" \
         "${report_arg[@]}" \
