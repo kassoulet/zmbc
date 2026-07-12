@@ -30,6 +30,7 @@ of truth for both open items and the historical audit trail (the
 - `a321b94` / `5a77b1c`: **Docs & Workspace consolidation:** Dropped deprecated `web/` shell, consolidated the pipeline, deleted `TASKS.md` (making `ROADMAP.md` the sole tracker), and introduced `knowledge.md` for agent contexts.
 - **T.8 / T.7:** Added dedicated Display Aspect Ratio (PAR 4:3) byte in the container header and auto-rescale logic for zoomed DOS captures.
 - **O.9b:** **GOP-block consolidation:** Wire format collapsed to one `GopBlock` per GOP; audio consolidated into one continuous FLAC stream per GOP. Reader migrated to `read_container_block` dispatch.
+- **[current]:** **Batch verify + e2e verify-all test:** Added `scripts/zmbc-encode.sh verify` with `--dir` flag, default `avi-zmbc/` scan, and aggregated summary. Created `e2e_verify_all_fixtures.rs` (`#[ignore]`-gated) — runs `verify` on every `.zmbc` in `avi-zmbc/` and panics if any fails. Removed `scratch_pal8/` (development detritus with corrupt headers from a pal8 encoder bug).
 
 ---
 
@@ -206,6 +207,25 @@ Use `ffmpeg` to produce reference frame dumps (e.g. `ffmpeg -i source
 `.zmbc` output to those reference files byte-for-byte. Any mismatch is
 a bug — lossless means exactly lossless.
 
+### 3.4 Verify-all e2e — batch integrity check of reference .zmbc files
+
+**Status:** [x] done
+
+Added `zmbc-encoder/tests/e2e_verify_all_fixtures.rs` (`#[ignore]`-gated).
+Runs `zmbc-encoder verify` on every `.zmbc` in `avi-zmbc/` and panics
+if any file fails. Scaffold for future regression detection: a header-size
+change, codec-buffer overflow, or footer-index miscalculation that corrupts
+any fixture surfaces here.
+
+Run with:
+```
+cargo test -p zmbc-encoder --test e2e_verify_all_fixtures -- --ignored --nocapture
+```
+
+Also added `scripts/zmbc-encode.sh verify` — a batch wrapper with `--dir`
+flag, default `avi-zmbc/` scan, per-file `[OK]`/`[FAIL]` output, and
+aggregated exit status.
+
 ---
 
 ## 4. Blocked on hardware — Validation (Phase 1.5)
@@ -249,7 +269,7 @@ Gated on no external resources; pick up as time permits.
 
 Add a CI check or pre-commit hook that rejects commits containing files
 above a size threshold (e.g. >10 MB) in paths that should only hold test
-fixtures (`avi-raw/`, `avi-repack/`, `avi-zmbc/`, `scratch_pal8/`). The
+fixtures (`avi-raw/`, `avi-repack/`, `avi-zmbc/`). The
 purpose is to prevent accidental `git push` of multi-gigabyte video
 captures — the repo should stay lean and only hold small golden fixtures.
 

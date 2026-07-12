@@ -37,58 +37,10 @@ set -euo pipefail
 script_dir=$(cd "$(dirname "$0")" && pwd)
 project_root=$(cd "$script_dir/.." && pwd)
 
-# ── Subcommand dispatch ──────────────────────────────────────────────────
-# `verify` is the integrity-check subcommand; everything below this
-# branch is the encode pipeline. Detect it FIRST so the encode path's
-# flag parser (--output-dir, --report-dir, ...) doesn't accidentally
-# consume a verify-specific argument.
-if [[ ${1:-} == "verify" ]]; then
-    shift
-    run_verify_subcommand "$@"
-    exit $?
-fi
-
-# Verify subcommand helper, defined here at the top so the dispatcher
-# above can call it. Bash does NOT hoist function definitions across
-# the script in non-interactive execution, so a call site appearing
-# before the def would surface as `command not found` (exit 127).
-# Per-file wrapper around `$ENCODER verify --input FILE`. The Rust CLI
-# already prints a per-block walk + summary, so the wrapper only
-# dispatches and aggregates exit codes across multiple files. Mirrors
-# the encode dispatch above: skip missing files with a clear stderr
-# line, count OK / failed, print a summary, propagate failure via
-# exit status 1.
-run_verify_subcommand() {
-    local ok=0
-    local failed=0
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            -*) echo "zmbc-encode verify: unknown option: $1" >&2; return 64 ;;
-            *)
-                if [[ ! -f "$1" ]]; then
-                    echo "zmbc-encode verify: skipping — no such file: $1" >&2
-                    failed=$((failed + 1))
-                else
-                    if "$ENCODER" verify --input "$1"; then
-                        ok=$((ok + 1))
-                    else
-                        failed=$((failed + 1))
-                    fi
-                fi
-                shift
-                ;;
-        esac
-    done
-    echo
-    if [[ $ok -gt 0 && $failed -eq 0 ]]; then
-        echo "zmbc-encode verify summary: $ok file(s) OK"
-        return 0
-    else
-        echo "zmbc-encode verify summary: $ok OK, $failed failed"
-        return 1
-    fi
-}
-
+# ── Find the encoder binary FIRST ──────────────────────────────────────────
+# Resolve ENCODER before the verify dispatch so `run_verify_subcommand`
+# has the binary ready (the old code had it after dispatch, causing a
+# silent failure when calling `zmbc-encode.sh verify ...`).
 find_encoder() {
     if command -v zmbc-encoder >/dev/null 2>&1; then
         echo "zmbc-encoder"
@@ -119,6 +71,114 @@ if [[ -z "$ENCODER" ]]; then
     echo "zmbc-encode: zmbc-encoder binary not found." >&2
     echo "  Build it first: cargo build --release --workspace" >&2
     exit 1
+fi
+
+# ── Verify subcommand helper — batch .zmbc integrity checker ──────────
+#
+# Defined BEFORE the dispatch block because bash executes function
+# definitions at runtime — if we called it before defining it, we'd get
+# `command not found`. Scans avi-zmbc/ (default encode output dir) when
+# no args are given. Aggregates OK/failed counts across all files and
+# exits 0 only if every file is clean.
+run_verify_subcommand() {
+    local ok=0
+    local failed=0
+    local files=()
+
+    if [[ $# -eq 0 ]]; then
+        # Default: scan avi-zmbc/ (the default output directory).
+        shopt -s nullglob
+        files=(avi-zmbc/*.zmbc)
+        if [[ ${#files[@]} -eq 0 ]]; then
+            echo "zmbc-encode verify: no .zmbc files in default directory 'avi-zmbc/'" >&2
+            echo "  Pass explicit file paths or use --dir <directory>" >&2
+            return 1
+        fi
+    else
+        while [[ $# -gt 0 ]]; do
+            case $1 in
+                --dir)
+                    local dir="$2"
+                    shift 2
+                    if [[ ! -d "$dir" ]]; then
+                        echo "zmbc-encode verify: directory not found: $dir" >&2
+                        return 1
+                    fi
+                    shopt -s nullglob
+                    local dir_files=("$dir"/*.zmbc)
+                    if [[ ${#dir_files[@]} -eq 0 ]]; then
+                        echo "zmbc-encode verify: no .zmbc files in directory: $dir" >&2
+                    fi
+                    files+=("${dir_files[@]}")
+                    ;;
+                -h|--help)
+                    cat >&2 <<'EOF'
+zmbc-encode verify — batch-integrity check for .zmbc files.
+
+Usage:
+  scripts/zmbc-encode.sh verify [options] [<file> ...]
+
+Without arguments, scans avi-zmbc/*.zmbc (the default output directory).
+
+Options:
+  --dir DIRECTORY   Scan all .zmbc files in a directory
+  -h, --help        Show this help
+
+For each file, runs `zmbc-encoder verify` which checks:
+  - Whole-stream CRC-32C vs the footer trailer
+  - Per-GOP CRC-32C vs (gop_video_payload + gop_audio_payload)
+  - Video decode of every frame through the inner codec
+  - Audio payload FLAC magic + STREAMINFO stub
+
+Exit status: 0 only when every file is bit-rot-free.
+EOF
+                    return 0
+                    ;;
+                -*)
+                    echo "zmbc-encode verify: unknown option: $1" >&2
+                    echo "Usage: scripts/zmbc-encode.sh verify [--dir DIR] [<file> ...]" >&2
+                    return 64
+                    ;;
+                *)
+                    files+=("$1")
+                    shift
+                    ;;
+            esac
+        done
+    fi
+
+    for f in "${files[@]}"; do
+        if [[ ! -f "$f" ]]; then
+            echo "zmbc-encode verify: skipping — no such file: $f" >&2
+            failed=$((failed + 1))
+        else
+            if "$ENCODER" verify --input "$f"; then
+                ok=$((ok + 1))
+            else
+                failed=$((failed + 1))
+            fi
+        fi
+    done
+
+    echo
+    if [[ $ok -gt 0 && $failed -eq 0 ]]; then
+        echo "zmbc-encode verify summary: $ok file(s) OK"
+        return 0
+    else
+        echo "zmbc-encode verify summary: $ok OK, $failed failed"
+        return 1
+    fi
+}
+
+# ── Subcommand dispatch ──────────────────────────────────────────────────
+# `verify` is the integrity-check subcommand; everything below this
+# branch is the encode pipeline. Detect it FIRST so the encode path's
+# flag parser (--output-dir, --report-dir, ...) doesn't accidentally
+# consume a verify-specific argument.
+if [[ ${1:-} == "verify" ]]; then
+    shift
+    run_verify_subcommand "$@"
+    exit $?
 fi
 
 # ── Defaults ────────────────────────────────────────────────────────────────
