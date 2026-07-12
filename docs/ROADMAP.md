@@ -359,6 +359,44 @@ the lockstep A/V math from R.8.
 Decide whether a small tags block (title, author, capture date) is worth 
 the extra header bytes.
 
+### 6.7 Fix web player only displaying keyframes
+The `zmbc-web-player` currently renders only keyframes (I-frames) and
+appears to skip or freeze on delta frames. This is a playback bug, not a
+feature. Investigate the decoder/frame-advance loop in the web player and
+ensure every frame in the GOP is decoded and displayed in order, including
+delta frames. Likely culprits: incorrect `decode_frame()` sequencing,
+missing state carry-over between frames, or a frame-type check that wrongly
+skips non-keyframes.
+
+### 6.8 Rename `zmbc-web-player` to `zmbc-web-player-simple`
+Rename the current minimal web player directory/package from
+`zmbc-web-player` to `zmbc-web-player-simple` to make room for a richer
+YouTube-like player crate. Update `Cargo.toml` workspace members,
+`package.json`, CI paths, and any documentation references.
+
+### 6.10 Investigate XOR → subtraction in delta encoding (or try both on keep-best)
+
+**Status:** [ ] open
+
+The current delta encoding uses XOR between consecutive raw frames.
+Investigate whether plain subtraction (with signed residual) compresses
+better under zlib/zstd for real capture content. If neither is strictly
+better, try both per frame/GOP and keep whichever produces the smaller
+encoded block.
+
+### 6.9 YouTube-like video index / player (separate crate)
+Create a new crate/package `zmbc-web-player` (or similar) that provides a
+browse-and-watch web experience around `.zmbc` captures. A landing page
+lists available captures as cards (thumbnail, title, runtime, pixel
+format), clicking a card opens the player, and the URL carries the
+selected file so shares/deep-links work. The existing minimal player is
+renamed to `zmbc-web-player-simple` (see §6.8); the new player is a
+separate crate that may reuse the simple player's decoder components. Main
+new work: manifest format (e.g., a JSON index of `.zmbc` assets),
+thumbnail extraction/generation, routing, and a richer UI. Could be hosted
+on Cloudflare Pages with the asset manifest pointing at R2-hosted `.zmbc`
+files.
+
 ---
 
 ## 7. Cross-references — How this file relates to the rest
