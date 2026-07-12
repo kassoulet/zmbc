@@ -43,10 +43,10 @@ enum Commands {
         #[arg(short, long)]
         output: Option<String>,
         /// Number of snapshots to render.
-        #[arg(short = 'n', long, default_value_t = 5)]
+        #[arg(short = 'n', long, default_value_t = 16)]
         frames: usize,
         /// Frame selection mode: "largest" (by compressed size) or "spaced" (evenly).
-        #[arg(long, default_value = "largest")]
+        #[arg(long, default_value = "spaced")]
         select: String,
     },
     /// Inspect a ZMBV-encoded AVI capture (legacy DOSBox/FFmpeg dialect).
@@ -57,10 +57,10 @@ enum Commands {
         #[arg(short, long)]
         output: Option<String>,
         /// Number of snapshots to render.
-        #[arg(short = 'n', long, default_value_t = 5)]
+        #[arg(short = 'n', long, default_value_t = 16)]
         frames: usize,
         /// Frame selection mode: "largest" (by compressed size) or "spaced" (evenly).
-        #[arg(long, default_value = "largest")]
+        #[arg(long, default_value = "spaced")]
         select: String,
     },
     /// Side-by-side compare of a.zmbc container against a ZMBV-in-AVI capture.
@@ -192,8 +192,8 @@ fn inspect_compare(
 
     // Scan both files end-to-end (no skipping — the zmbv decoder needs every
     // frame in order to keep its inflate + motion-reference state correct).
-    let left = scan_zmbc(modern_path, 5, "largest")?;
-    let right = scan_avi(legacy_path, 5, "largest")?;
+    let left = scan_zmbc(modern_path, 16, "spaced")?;
+    let right = scan_avi(legacy_path, 16, "spaced")?;
     let title = format!("Compare: {modern_path} (ZMBC) vs {legacy_path} (ZMBV-in-AVI)");
 
     let left_input = format!("Modern ZMBC: {modern_path}");
