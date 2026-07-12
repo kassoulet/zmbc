@@ -396,7 +396,7 @@ GOP-advance logic against the wasm decoder's `decode_frame_block` path.
 
 ### 6.12 Investigate sync/parallel decode in zmbc-player
 
-**Status:** [ ] open
+**Status:** [x] done (background GOP prefetcher)
 
 The native player (`zmbc-player`) decodes GOPs sequentially in the
 frame-advance loop, which may cause playback stutter or sync issues
