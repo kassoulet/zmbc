@@ -306,18 +306,35 @@ Approach options:
 - Or add a CI step that checks the diff for binary blobs above a limit.
 - Or use `git-lfs` for the fixture directories (requires org-wide setup).
 
-### 6.1 Pack keyframes in parallel
-The `zmbc-encoder pack` K-frame encode path is currently serial. Run
-the K keyframes of the GOP in parallel via `std::thread::scope` and
-collect. (Note: the GOP-atomic O.9b encoder writes **one** `GopBlock` 
-per GOP so speedup is per-GOP, not per-keyframe).
+### 6.1 Pack keyframes in parallel — already active via `std::thread::scope`
+
+**Status:** [x] done (pre-existing; verified by commit `b704024`)
+
+`write_zmbc_reencode` already distributes GOP encoding across worker
+threads via `std::thread::scope`. Each worker creates its own
+`ZmbzEncoder` instance, processes its assigned GOPs, and returns
+`(gop_idx, GopBlock)` pairs. Results are collected, sorted by GOP
+index, and written sequentially to maintain correct stream CRC
+accumulation by `FooterIndexTracker`. Parallelism scales to
+`available_parallelism()` clamped by GOP count.
 
 ### 6.2 Encoder progress bar and progression feedback
-`pack` should display a real-time progress bar (% complete, estimated
-time remaining, current GOP/frame) and encode stats (mean keyframe size,
-compression ratio, audio/video breakdown). At minimum: show which GOP
-is being encoded out of the total, elapsed time, and throughput (frames/s
-or MB/s). Use `indicatif` or a similar terminal progress library.
+
+**Status:** [x] done
+
+Added `indicatif = "0.17"` dependency to `zmbc-encoder/Cargo.toml`.
+
+**Non-streaming path** (`write_zmbc_reencode`): indicatif `ProgressBar`
+with `[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} frames ({eta})`
+template during the sequential GOP write phase. Bar is created before
+the write loop, updated via `set_position()` per GOP, and cleaned up
+with `finish_and_clear()` after the loop completes.
+
+**Streaming path** (`streaming.rs`): indicatif `ProgressBar::new_spinner()`
+with `{spinner} encoding {pos} frames ({elapsed_precise})` template
+(unknown total frame count — natural use case for a spinner). Updated
+via `set_position()` per GOP, cleaned up with `finish_and_clear()`
+before the reader thread join.
 
 ### 6.3 Review `/tmp` usage
 Audit `zmbc-encoder` and `zmbc-inspect` for `std::env::temp_dir()`

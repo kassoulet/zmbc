@@ -322,6 +322,13 @@ pub(super) fn run_encode_from_video_streaming(
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
 
     // ── 11. Per-GOP loop ──────────────────────────────────────────────
+    let pb = indicatif::ProgressBar::new_spinner();
+    pb.set_style(
+        indicatif::ProgressStyle::default_spinner()
+            .template("{spinner} encoding {pos} frames ({elapsed_precise})")
+            .expect("invalid indicatif template"),
+    );
+
     let mut gop_frames: Vec<Vec<u8>> = Vec::with_capacity(interval_frames);
     let mut gop_audio: Vec<Vec<u8>> = Vec::with_capacity(interval_frames);
     let mut abs_frame: usize = 0;
@@ -362,14 +369,14 @@ pub(super) fn run_encode_from_video_streaming(
                     gop_audio.clear();
 
                     // Progress bar
-                    eprint!(
-                        "\r[zmbc-encoder/streaming] streaming {total_frames} frames ({gop_count} GOPs)"
-                    );
-                    let _ = std::io::stderr().flush();
+                    pb.set_position(total_frames as u64);
+                    pb.set_message(format!("{} GOPs", gop_count));
                 }
             }
             Ok(Err(e)) => {
                 // Reader thread hit an error (pipe read failure, etc.)
+    pb.finish_and_clear();
+
                 let _ = reader_thread.join();
                 let _ = ffmpeg_child.kill();
                 let _ = ffmpeg_child.wait();

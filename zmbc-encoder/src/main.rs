@@ -2896,6 +2896,19 @@ fn write_zmbc_reencode(
     // serialised bytes. Writing out-of-order would corrupt the index
     // and the stream CRC, so we collect all blocks first and write
     // them in index order here.
+    let pb = if total_frames > 1 {
+        let bar = indicatif::ProgressBar::new(total_frames as u64);
+        bar.set_style(
+            indicatif::ProgressStyle::default_bar()
+                .template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} frames ({eta})")
+                .unwrap()
+                .progress_chars("##-"),
+        );
+        bar.set_message("writing");
+        Some(bar)
+    } else {
+        None
+    };
     let mut gop_total_bytes: usize = 0;
     for (chunk_idx, (_, block)) in gop_blocks.iter().enumerate() {
         footer
@@ -2907,19 +2920,14 @@ fn write_zmbc_reencode(
         gop_total_bytes += block.video.gop_video_compressed as usize;
 
         // Progress bar.
-        if total_frames > 1 {
+        if let Some(ref bar) = pb {
             let frames_done = ((chunk_idx + 1) * interval).min(total_frames);
-            let pct = frames_done * 100 / total_frames;
-            eprint!(
-                "\r[zmbc-encoder] encoding {}/{} frames ({pct}%)",
-                frames_done, total_frames
-            );
-            let _ = std::io::stderr().flush();
+            bar.set_position(frames_done as u64);
         }
     }
     let elapsed = encode_start.elapsed();
-    if total_frames > 1 {
-        eprintln!(); // newline after progress bar
+    if let Some(bar) = pb {
+        bar.finish_and_clear();
     }
 
     // Print encoding stats.
