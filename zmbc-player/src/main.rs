@@ -56,6 +56,19 @@ impl ThemeMode {
 fn main() -> Result<(), eframe::Error> {
     let args: Vec<String> = std::env::args().collect();
 
+    let mut verbose = false;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "-v" | "--verbose" => verbose = true,
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            _ => positional.push(arg.clone()),
+        }
+    }
+
     // ── Screenshot backdoor: write the first decoded frame of the
     // ── supplied .zmbc to <out.png> and exit. Lets `cargo test` and
     // ── CI produce a representative PNG without a real display
@@ -76,33 +89,15 @@ fn main() -> Result<(), eframe::Error> {
         }
     }
 
-    if args.len() < 2 {
-        eprintln!("Usage: zmbc-player <file.zmbc>");
-        eprintln!("  bpp is read from the .zmbc self-describing header (no CLI override).");
-        eprintln!();
-        eprintln!("Keyboard:");
-        eprintln!("  Space        play / pause");
-        eprintln!("  ← / →        step -1 / +1 frame");
-        eprintln!("  PgUp / PgDn  step -10 / +10 frames");
-        eprintln!("  Shift+← →    step ±10 frames (alias for PgUp / PgDn)");
-        eprintln!("  Home / End   jump to first / last frame");
-        eprintln!("  1 / 2 / 3 / 4  playback speed 0.5x / 1x / 2x / 4x");
-        eprintln!("  L            toggle loop");
-        eprintln!("  F / F11      toggle fullscreen");
-        eprintln!("  F1           toggle debug dashboard");
-        eprintln!("  O            toggle OSD codec-stats overlay (top-right of video)");
-        eprintln!("  B            toggle A/B side-by-side (current vs previous frame)");
-        eprintln!("  M            mute / unmute audio");
-        eprintln!("  P            open the in-app \"Save frame as PNG\" panel");
-        eprintln!("  T            toggle theme (Dark / Light)");
-        eprintln!();
-        eprintln!("Env:");
-        eprintln!("  ZMBC_PLAYER_SCREENSHOT=1   decode first frame of the .zmbc and");
-        eprintln!("                              write <out.png>; exit before eframe.");
+    if positional.is_empty() {
+        print_usage();
         std::process::exit(1);
     }
+    let path = positional[0].clone();
 
-    let path = args[1].clone();
+    if verbose {
+        eprintln!("[zmbc-player] verbose mode enabled");
+    }
 
     // Probe the header up-front so we know bpp and framerate before
     // building the egui context. The reader verifies the per-frame
@@ -131,7 +126,7 @@ fn main() -> Result<(), eframe::Error> {
         "zmbc-player — PixelPerfect Player",
         options,
         Box::new(
-            move |cc| match PlayerApp::new(path, bpp, probe_header, cc) {
+            move |cc| match PlayerApp::new(path.clone(), bpp, probe_header, verbose, cc) {
                 Ok(app) => Ok(Box::new(app)),
                 Err(e) => {
                     eprintln!("failed to initialise player: {e}");
@@ -140,6 +135,36 @@ fn main() -> Result<(), eframe::Error> {
             },
         ),
     )
+}
+
+fn print_usage() {
+    eprintln!("Usage: zmbc-player [OPTIONS] <file.zmbc>");
+    eprintln!();
+    eprintln!("Options:");
+    eprintln!("  -v, --verbose  print audio/playback diagnostics to stderr");
+    eprintln!("  -h, --help     print this help message");
+    eprintln!();
+    eprintln!("  bpp is read from the .zmbc self-describing header (no CLI override).");
+    eprintln!();
+    eprintln!("Keyboard:");
+    eprintln!("  Space        play / pause");
+    eprintln!("  ← / →        step -1 / +1 frame");
+    eprintln!("  PgUp / PgDn  step -10 / +10 frames");
+    eprintln!("  Shift+← →    step ±10 frames (alias for PgUp / PgDn)");
+    eprintln!("  Home / End   jump to first / last frame");
+    eprintln!("  1 / 2 / 3 / 4  playback speed 0.5x / 1x / 2x / 4x");
+    eprintln!("  L            toggle loop");
+    eprintln!("  F / F11      toggle fullscreen");
+    eprintln!("  F1           toggle debug dashboard");
+    eprintln!("  O            toggle OSD codec-stats overlay (top-right of video)");
+    eprintln!("  B            toggle A/B side-by-side (current vs previous frame)");
+    eprintln!("  M            mute / unmute audio");
+    eprintln!("  P            open the in-app \"Save frame as PNG\" panel");
+    eprintln!("  T            toggle theme (Dark / Light)");
+    eprintln!();
+    eprintln!("Env:");
+    eprintln!("  ZMBC_PLAYER_SCREENSHOT=1   decode first frame of the .zmbc and");
+    eprintln!("                              write <out.png>; exit before eframe.");
 }
 
 /// Decode the first frame of `input.zmbc` and dump its RGBA as PNG to
@@ -254,10 +279,11 @@ impl AudioEngine {
         audio_codec: AudioCodec,
         framerate: zmbv_core::Framerate,
         compression: CompressionType,
+        verbose: bool,
     ) -> Option<Self> {
         match audio_codec {
-            AudioCodec::Flac => Self::new_flac(frames, framerate, compression),
-            AudioCodec::Pcm => Self::new_pcm(frames, framerate),
+            AudioCodec::Flac => Self::new_flac(frames, framerate, compression, verbose),
+            AudioCodec::Pcm => Self::new_pcm(frames, framerate, verbose),
             _ => None,
         }
     }
@@ -269,9 +295,13 @@ impl AudioEngine {
     fn new_pcm(
         frames: &[zmbv_core::ContainerBlock],
         _framerate: zmbv_core::Framerate,
+        verbose: bool,
     ) -> Option<Self> {
         let mut frame_audio: Vec<Vec<i16>> = Vec::new();
         let mut cur_frame: u64 = 0;
+        if verbose {
+            eprintln!("[audio] initialising PCM audio engine");
+        }
         for block in frames {
             let payload = block.audio_payload();
             if payload.is_empty() {
@@ -339,6 +369,13 @@ impl AudioEngine {
         if frame_audio.iter().all(|a| a.is_empty()) {
             return None;
         }
+        if verbose {
+            let non_empty = frame_audio.iter().filter(|a| !a.is_empty()).count();
+            eprintln!(
+                "[audio] PCM: {non_empty}/{} frames with audio",
+                frame_audio.len()
+            );
+        }
         Self::init_audio_output(frame_audio, 44100, 2, AudioCodec::Pcm)
     }
 
@@ -361,6 +398,7 @@ impl AudioEngine {
         frames: &[zmbv_core::ContainerBlock],
         framerate: zmbv_core::Framerate,
         compression: CompressionType,
+        verbose: bool,
     ) -> Option<Self> {
         let mut frame_audio: Vec<Vec<i16>> = Vec::new();
         let mut sample_rate: u32 = 44100;
@@ -420,23 +458,46 @@ impl AudioEngine {
                         // GOP: use R.8 floor math to derive per-frame
                         // sample boundaries from the header's exact rational
                         // framerate instead of a naive even-split.
+                        //
+                        // IMPORTANT: `samples` is the decoded FLAC stream for
+                        // *this GOP only*, so the offsets must be relative to
+                        // the start of the GOP. `cumulative_samples` returns
+                        // absolute sample counts from frame 0; subtract the
+                        // GOP's start offset to get the correct in-GOP slice.
+                        let gop_start_samples =
+                            zmbv_core::cumulative_samples(cur_frame as usize, framerate, sr);
+                        if verbose {
+                            eprintln!(
+                                "[audio] GOP at frame {cur_frame}: K={k}, {} samples, gop_start_samples={gop_start_samples}",
+                                samples.len()
+                            );
+                        }
                         for f in 0..k {
                             let start_samples = zmbv_core::cumulative_samples(
                                 cur_frame as usize + f,
                                 framerate,
                                 sr,
-                            );
+                            )
+                            .saturating_sub(gop_start_samples);
                             let end_samples = zmbv_core::cumulative_samples(
                                 cur_frame as usize + f + 1,
                                 framerate,
                                 sr,
-                            );
+                            )
+                            .saturating_sub(gop_start_samples);
                             let start = (start_samples * ch as usize).min(samples.len());
                             let end = if f == k - 1 {
                                 samples.len()
                             } else {
                                 (end_samples * ch as usize).min(samples.len())
                             };
+                            if verbose {
+                                eprintln!(
+                                    "[audio]   frame {}: slice [{start}..{end}] ({} samples)",
+                                    cur_frame as usize + f,
+                                    end.saturating_sub(start)
+                                );
+                            }
                             frame_audio.push(samples[start..end].to_vec());
                         }
                     }
@@ -452,6 +513,14 @@ impl AudioEngine {
 
         if frame_audio.iter().all(|a| a.is_empty()) {
             return None;
+        }
+
+        if verbose {
+            let non_empty = frame_audio.iter().filter(|a| !a.is_empty()).count();
+            eprintln!(
+                "[audio] FLAC: {sample_rate} Hz, {channels} ch, {non_empty}/{} frames with audio",
+                frame_audio.len()
+            );
         }
 
         Self::init_audio_output(frame_audio, sample_rate, channels, AudioCodec::Flac)
@@ -677,6 +746,9 @@ struct PlayerApp {
     save_panel_open: bool,
     save_filename: String,
 
+    // ── verbose diagnostics ──
+    verbose: bool,
+
     // ── GOP cache (avoids re-decoding all K frames on every advance) ──
     /// Cached RGBA pixel buffers for the current GOP block. Populated on
     /// the first advance into a GOP; subsequent advances within the same
@@ -686,6 +758,10 @@ struct PlayerApp {
     /// Unit index of the block whose decoded frames are in `gop_cache`.
     /// `usize::MAX` means the cache is invalid.
     gop_cache_unit_idx: usize,
+    /// Number of advances satisfied by the GOP cache (cache hits).
+    gop_cache_hits: u64,
+    /// Number of advances that required a full GOP decode (cache misses).
+    gop_cache_misses: u64,
 
     // ── error state ──
     error_message: Option<String>,
@@ -696,6 +772,7 @@ impl PlayerApp {
         path: String,
         bpp: u8,
         header: ZmbcHeader,
+        verbose: bool,
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, String> {
         // Walk the file to preload frames using the seekable reader so
@@ -729,6 +806,7 @@ impl PlayerApp {
             header.audio_codec,
             header.framerate,
             header.compression,
+            verbose,
         );
 
         // Build keyframe_indices as cumulative frame offsets where each
@@ -752,6 +830,8 @@ impl PlayerApp {
                 a.channels(),
                 a.frame_audio.iter().filter(|f| !f.is_empty()).count()
             );
+        } else if verbose {
+            eprintln!("[audio] no audio output initialised");
         }
 
         let compression = header.compression;
@@ -782,12 +862,15 @@ impl PlayerApp {
                         n_minus_one,
                     )
                     .map_err(|e| format!("failed to decode first GOP: {e}"))?;
-                let mut gop_iter = decoded.into_iter();
-                let first = gop_iter.next().expect("GOP decode returned zero frames");
-                // Cache remaining decoded frames so the first advance
-                // doesn't re-decode the entire GOP (O(K) → O(1)).
-                gop_cache = gop_iter.map(|f| f.pixels).collect();
+                // Cache ALL decoded frames so advance() can index by raw
+                // GOP offset (0..K-1). Must be populated before consuming
+                // frame 0 from `decoded`.
+                gop_cache = decoded.iter().map(|f| f.pixels.clone()).collect();
                 gop_cache_unit_idx = 0;
+                let first = decoded
+                    .into_iter()
+                    .next()
+                    .expect("GOP decode returned zero frames");
                 first
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
@@ -864,8 +947,11 @@ impl PlayerApp {
             theme_mode: initial_theme,
             gop_cache,
             gop_cache_unit_idx,
+            gop_cache_hits: 0,
+            gop_cache_misses: 0,
             save_panel_open: false,
             save_filename,
+            verbose,
             error_message: None,
         })
     }
@@ -907,13 +993,16 @@ impl PlayerApp {
                 // advances within the same GOP index into it O(1) instead of
                 // re-decoding all K frames (the hang bug: each advance previously
                 // decoded the entire GOP via decode_gop_atomic).
-                if unit_idx != self.gop_cache_unit_idx || self.gop_cache.is_empty() {
+                let cache_miss = unit_idx != self.gop_cache_unit_idx || self.gop_cache.is_empty();
+                if cache_miss {
+                    self.gop_cache_misses += 1;
                     self.decoder = ZmbzDecoder::new_with_pixel_format(
                         self.width,
                         self.height,
                         self.pixel_format,
                     );
                     let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                    let decode_t0 = Instant::now();
                     let frames = match self.decoder.decode_gop_atomic(
                         &g.video.gop_video_payload,
                         self.compression,
@@ -927,8 +1016,23 @@ impl PlayerApp {
                             return false;
                         }
                     };
+                    let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
                     self.gop_cache = frames.into_iter().map(|f| f.pixels).collect();
                     self.gop_cache_unit_idx = unit_idx;
+                    if self.verbose {
+                        eprintln!(
+                            "[video] GOP cache miss: unit={unit_idx} K={} target={target} decode={decode_ms:.2}ms cache_size={}",
+                            g.frame_count,
+                            self.gop_cache.len()
+                        );
+                    }
+                } else {
+                    self.gop_cache_hits += 1;
+                    if self.verbose {
+                        eprintln!(
+                            "[video] GOP cache hit: unit={unit_idx} offset={offset} target={target}"
+                        );
+                    }
                 }
                 match self.gop_cache.get(offset) {
                     Some(pixels) => pixels.clone(),
@@ -979,6 +1083,9 @@ impl PlayerApp {
         self.last_decode_ms = ms;
         self.record_decode_time(ms);
         self.push_current_audio();
+        if self.verbose && self.current_idx > 0 && self.current_idx.is_multiple_of(100) {
+            self.log_gop_cache_stats();
+        }
         self.upload(ctx);
         true
     }
@@ -1118,6 +1225,13 @@ impl PlayerApp {
             return;
         }
         if let Some(ref audio) = self.audio {
+            if self.verbose && self.current_idx.is_multiple_of(30) {
+                eprintln!(
+                    "[audio] push frame {} (buffer fill {:.0}%)",
+                    self.current_idx,
+                    audio.buffer_fill() * 100.0
+                );
+            }
             audio.push_frame(self.current_idx);
         }
     }
@@ -1263,6 +1377,24 @@ impl PlayerApp {
         if self.decode_times.len() > TIMING_WINDOW {
             self.decode_times.pop_front();
         }
+    }
+
+    /// Print a verbose summary of GOP cache performance. Called periodically
+    /// during playback and at loop boundaries so diagnostics are visible
+    /// without requiring a clean shutdown hook.
+    fn log_gop_cache_stats(&self) {
+        if !self.verbose {
+            return;
+        }
+        let total = self.gop_cache_hits + self.gop_cache_misses;
+        if total == 0 {
+            return;
+        }
+        let hit_pct = (self.gop_cache_hits as f64 / total as f64) * 100.0;
+        eprintln!(
+            "[video] GOP cache stats: hits={} misses={} total={} hit_rate={hit_pct:.1}%",
+            self.gop_cache_hits, self.gop_cache_misses, total
+        );
     }
 
     fn upload(&mut self, ctx: &egui::Context) {
@@ -1733,6 +1865,7 @@ impl eframe::App for PlayerApp {
                         self.previous_rgba = None;
                         self.previous_texture = None;
                         // Invalidate GOP cache — we're restarting from frame 0.
+                        self.log_gop_cache_stats();
                         self.gop_cache.clear();
                         self.gop_cache_unit_idx = usize::MAX;
                         let compression = self.compression;
@@ -2120,8 +2253,11 @@ mod tests {
             theme_mode: ThemeMode::Dark,
             gop_cache: Vec::new(),
             gop_cache_unit_idx: usize::MAX,
+            gop_cache_hits: 0,
+            gop_cache_misses: 0,
             save_panel_open: false,
             save_filename: String::new(),
+            verbose: false,
             error_message: None,
         }
     }
