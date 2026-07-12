@@ -11,3 +11,4 @@ js-sys = "0.3"
 
 [dev-dependencies]
 flate2 = "1"
+wasm-bindgen-test = "0.3"
