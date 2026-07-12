@@ -380,7 +380,7 @@ YouTube-like player crate. Update `Cargo.toml` workspace members,
 
 ### 6.11 Investigate zmbc-player playing first GOP twice
 
-**Status:** [ ] open
+**Status:** [x] done (commit `f9f68f4`)
 
 The native player (`zmbc-player/src/main.rs`) plays the first GOP block
 twice before advancing to the second GOP. Likely a seek/replay logic bug
