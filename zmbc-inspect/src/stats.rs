@@ -4,7 +4,7 @@
 //! `MotionStats` is unique to the legacy ZMBV-in-AVI path: the DOSBox ZMBV
 //! inner stream carries a motion-vector table + per-block XOR diffs per
 //! delta frame, which the recovered decoder exposes as `Vec<BlockInfo>`.
-//! The modern ZMBC dialect in `zmbv-core` does not — so for `.zmbc`
+//! The modern ZMBC dialect in `zmbc-core` does not — so for `.zmbc`
 //! inputs `MotionStats::default()` (all zero) is the right initial state.
 
 #[derive(Debug, Clone, Copy)]

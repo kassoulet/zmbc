@@ -16,10 +16,10 @@
     "zmbc-server": "file:./pkg"
   },
   "devDependencies": {
-    "@types/node": "^20.0.0",
+    "@types/node": "^26.1.1",
     "jszip": "^3.10.1",
-    "typescript": "^5.5",
+    "typescript": "^7.0",
     "vite": "^8.1.4",
-    "vitest": "^2.0.0"
+    "vitest": "^4.1.10"
   }
 }

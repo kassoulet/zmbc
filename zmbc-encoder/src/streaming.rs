@@ -90,7 +90,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
-use zmbv_core::{AudioCodec, CompressionType, HeaderFlags, PixelFormat, ZmbcHeader, HEADER_SIZE};
+use zmbc_core::{AudioCodec, CompressionType, HeaderFlags, PixelFormat, ZmbcHeader, HEADER_SIZE};
 
 use crate::{
     auto_detect_par, detect_raw_frame_layout, detect_zoom, encode_one_gop,
@@ -203,7 +203,7 @@ pub(crate) fn run_encode_from_video(
         let palette_raw = staging.path().join("palette.rgb24");
         let pal = extract_pal8_palette_raw(video_path, &palette_png, &palette_raw)?;
         eprintln!("[zmbc-encoder] pal8 palette extracted (768 bytes)");
-        let (sorted_palette, old_to_new) = zmbv_core::encode::sort_palette_by_luma_with_map(&pal);
+        let (sorted_palette, old_to_new) = zmbc_core::encode::sort_palette_by_luma_with_map(&pal);
         eprintln!("[zmbc-encoder] pal8 palette sorted by luma");
         palette_for_encoder = Some(sorted_palette);
         pal8_remap = Some(old_to_new);
@@ -317,6 +317,7 @@ pub(crate) fn run_encode_from_video(
             0
         },
         display_aspect_ratio: auto_detect_par(encode_width, encode_height),
+        metadata_size: 0,
     };
     header
         .write(&mut writer)

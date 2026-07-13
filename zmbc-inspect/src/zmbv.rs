@@ -2,7 +2,7 @@
 //! Self-contained ZMBV bitstream decoder (keyframes + delta/motion frames).
 //!
 //! Verified against real `avi/*.avi` samples and FFmpeg's `libavcodec/zmbv.c`.
-//! The critical detail (undocumented by the existing `zmbv-core` decoder,
+//! The critical detail (undocumented by the existing `zmbc-core` decoder,
 //! which only handles the modern ZMBC dialect): frame payloads are NOT
 //! independently zlib-compressed in the legacy format. The whole video is
 //! one continuous zlib stream, flushed at each frame boundary with
@@ -430,7 +430,7 @@ fn xor_block(frame: &mut [u8], ctx: FrameCtx, block: BlockRect, diff: &[u8]) {
 /// Convert a raw pixel buffer (in the source BPP) into RGBA8888.
 ///
 /// 24-bpp is handled locally as BGR24 (B, G, R byte order); other
-/// BPPs delegate to `zmbv_core::raw_to_rgba` which already validates the
+/// BPPs delegate to `zmbc_core::raw_to_rgba` which already validates the
 /// DOSBox-derived upsamplings (8→8, 15→8, 16→8, 32→8).
 pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
     if bpp == 24 {
@@ -444,7 +444,7 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
         }
         return rgba;
     }
-    zmbv_core::raw_to_rgba(raw, bpp, palette)
+    zmbc_core::raw_to_rgba(raw, bpp, palette)
 }
 
 #[cfg(test)]

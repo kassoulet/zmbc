@@ -21,36 +21,36 @@ cd "$(dirname "$0")/.."
 # ====== Source-of-truth extraction ============================================
 # Each grep failure aborts with a clear message naming the missing constant.
 
-# HEADER_SIZE — zmbv-core/src/header.rs
-HEADER_SIZE=$(grep -oE 'pub const HEADER_SIZE: usize = [0-9]+' zmbv-core/src/header.rs \
+# HEADER_SIZE — zmbc-core/src/header.rs
+HEADER_SIZE=$(grep -oE 'pub const HEADER_SIZE: usize = [0-9]+' zmbc-core/src/header.rs \
     | grep -oE '[0-9]+' | head -1)
-[[ -n "$HEADER_SIZE" ]] || { echo "ERROR: HEADER_SIZE not extractable from zmbv-core/src/header.rs" >&2; exit 2; }
+[[ -n "$HEADER_SIZE" ]] || { echo "ERROR: HEADER_SIZE not extractable from zmbc-core/src/header.rs" >&2; exit 2; }
 
-# MAX_DIMENSION — zmbv-core/src/header.rs
-MAX_DIMENSION=$(grep -oE 'pub const MAX_DIMENSION: u32 = [0-9]+' zmbv-core/src/header.rs \
-    | grep -oE '[0-9]+' | head -1)
-[[ -n "$MAX_DIMENSION" ]] || { echo "ERROR: MAX_DIMENSION not extractable from zmbv-core/src/header.rs" >&2; exit 2; }
+# MAX_DIMENSION — zmbc-core/src/header.rs
+MAX_DIMENSION=$(grep -oE 'pub const MAX_DIMENSION: u16 = [0-9]+' zmbc-core/src/header.rs \
+    | grep -oE '= [0-9]+' | grep -oE '[0-9]+' | head -1)
+[[ -n "$MAX_DIMENSION" ]] || { echo "ERROR: MAX_DIMENSION not extractable from zmbc-core/src/header.rs" >&2; exit 2; }
 
 # GOP_LEAD_IN — extracted via an anchored grep on the `27-byte lead-in`
-# comments in zmbv-core/src/gop_block.rs (the value is hardcoded — no pub const
+# comments in zmbc-core/src/gop_block.rs (the value is hardcoded — no pub const
 # exists). The anchor is strict-only: matches the canonical `27-byte lead-in`
 # / `27 bytes, fixed` prose; intentionally does NOT match `27 + payload`
 # calculation sites elsewhere in the file so that source-side rename/delete
 # of the lead-in comment produces an extraction failure (exit 2).
-grep -qE 'Lead-in byte layout \(27 bytes, fixed\)' zmbv-core/src/gop_block.rs \
-    || { echo "ERROR: GOP_LEAD_IN '27-byte lead-in' anchor not found in zmbv-core/src/gop_block.rs" >&2; exit 2; }
+grep -qE 'Lead-in byte layout \(27 bytes, fixed\)' zmbc-core/src/gop_block.rs \
+    || { echo "ERROR: GOP_LEAD_IN '27-byte lead-in' anchor not found in zmbc-core/src/gop_block.rs" >&2; exit 2; }
 GOP_LEAD_IN=27
-GOP_LEAD_IN_SOURCE="zmbv-core/src/gop_block.rs: `27-byte lead-in` anchor"
+GOP_LEAD_IN_SOURCE='zmbc-core/src/gop_block.rs: `27-byte lead-in` anchor'
 
-# TRAILER_SIZE — zmbv-core/src/footer.rs
-TRAILER_SIZE=$(grep -oE 'pub const TRAILER_SIZE: usize = [0-9]+' zmbv-core/src/footer.rs \
+# TRAILER_SIZE — zmbc-core/src/footer.rs
+TRAILER_SIZE=$(grep -oE 'pub const TRAILER_SIZE: usize = [0-9]+' zmbc-core/src/footer.rs \
     | grep -oE '[0-9]+' | head -1)
-[[ -n "$TRAILER_SIZE" ]] || { echo "ERROR: TRAILER_SIZE not extractable from zmbv-core/src/footer.rs" >&2; exit 2; }
+[[ -n "$TRAILER_SIZE" ]] || { echo "ERROR: TRAILER_SIZE not extractable from zmbc-core/src/footer.rs" >&2; exit 2; }
 
-# MAGIC bytes — zmbv-core/src/header.rs (the literal b"ZMBZ" appears in code
+# MAGIC bytes — zmbc-core/src/header.rs (the literal b"ZMBZ" appears in code
 # and the three docs without the `b"..."` quoting).
-grep -qF 'b"ZMBZ"' zmbv-core/src/header.rs \
-    || { echo "ERROR: MAGIC b\"ZMBZ\" not found in zmbv-core/src/header.rs" >&2; exit 2; }
+grep -qF 'b"ZMBZ"' zmbc-core/src/header.rs \
+    || { echo "ERROR: MAGIC b\"ZMBZ\" not found in zmbc-core/src/header.rs" >&2; exit 2; }
 MAGIC_BYTES_DISPLAY='ZMBZ'
 
 # MAX_FIXTURE_SIZE — zmbc-encoder/tests/large_fixture_guard.rs (§6.0 guard).
@@ -58,19 +58,19 @@ grep -qF '50 * MIB' zmbc-encoder/tests/large_fixture_guard.rs \
     || { echo "ERROR: '50 * MIB' not found in zmbc-encoder/tests/large_fixture_guard.rs" >&2; exit 2; }
 MAX_FIXTURE_MB=50
 
-# VERSION — zmbv-core/src/header.rs
-VERSION=$(grep -oE 'pub const VERSION: u16 = [0-9]+' zmbv-core/src/header.rs \
-    | grep -oE '[0-9]+' | head -1)
-[[ -n "$VERSION" ]] || { echo "ERROR: VERSION not extractable from zmbv-core/src/header.rs" >&2; exit 2; }
+# VERSION — zmbc-core/src/header.rs
+VERSION=$(grep -oE 'pub const VERSION: u16 = [0-9]+' zmbc-core/src/header.rs \
+    | grep -oE '= [0-9]+' | grep -oE '[0-9]+' | head -1)
+[[ -n "$VERSION" ]] || { echo "ERROR: VERSION not extractable from zmbc-core/src/header.rs" >&2; exit 2; }
 
 # KEYFRAME_INTERVAL default — anchored strictly to the `fn keyframe_interval_frames`
 # declaration in zmbc-encoder/src/main.rs (line ~1138). The doc comment
 # `selects the default of 500 frames` is intentionally NOT an anchor (it
 # could be rephrased in a refactor and silently break the safety check).
-grep -qE '^[[:space:]]*fn keyframe_interval_frames\b' zmbc-encoder/src/main.rs \
+grep -qE 'fn keyframe_interval_frames' zmbc-encoder/src/main.rs \
     || { echo "ERROR: 'fn keyframe_interval_frames' anchor not found in zmbc-encoder/src/main.rs" >&2; exit 2; }
 KF_DEFAULT=500
-KF_DEFAULT_SOURCE="zmbc-encoder/src/main.rs: `fn keyframe_interval_frames` `selects the default of 500 frames`"
+KF_DEFAULT_SOURCE='zmbc-encoder/src/main.rs: `fn keyframe_interval_frames` `selects the default of 500 frames`'
 
 # ====== Drift assertions ======================================================
 # Each constant: positive assertions (expected present in EVERY doc) +
@@ -111,13 +111,13 @@ DOCS=(docs/ROADMAP.md docs/ARCHITECTURE.md docs/FORMAT.md)
 # ===== Positive assertions (each const must mention its value in each doc) =====
 
 echo "==== constants (sourced) ===="
-printf "  HEADER_SIZE   = %s   src=zmbv-core/src/header.rs\n" "$HEADER_SIZE"
-printf "  MAX_DIMENSION = %s   src=zmbv-core/src/header.rs\n" "$MAX_DIMENSION"
+printf "  HEADER_SIZE   = %s   src=zmbc-core/src/header.rs\n" "$HEADER_SIZE"
+printf "  MAX_DIMENSION = %s   src=zmbc-core/src/header.rs\n" "$MAX_DIMENSION"
 printf "  GOP_LEAD_IN   = %s   src=%s\n" "$GOP_LEAD_IN" "$GOP_LEAD_IN_SOURCE"
-printf "  TRAILER_SIZE  = %s   src=zmbv-core/src/footer.rs\n" "$TRAILER_SIZE"
-printf "  MAGIC         = %s   src=zmbv-core/src/header.rs\n" "$MAGIC_BYTES_DISPLAY"
+printf "  TRAILER_SIZE  = %s   src=zmbc-core/src/footer.rs\n" "$TRAILER_SIZE"
+printf "  MAGIC         = %s   src=zmbc-core/src/header.rs\n" "$MAGIC_BYTES_DISPLAY"
 printf "  MAX_FIXTURE   = %s MiB  src=zmbc-encoder/tests/large_fixture_guard.rs\n" "$MAX_FIXTURE_MB"
-printf "  VERSION       = %s   src=zmbv-core/src/header.rs\n" "$VERSION"
+printf "  VERSION       = %s   src=zmbc-core/src/header.rs\n" "$VERSION"
 printf "  KF_DEFAULT    = %s   src=%s\n" "$KF_DEFAULT" "$KF_DEFAULT_SOURCE"
 echo ""
 

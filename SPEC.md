@@ -13,7 +13,7 @@ To eliminate container layer overhead, browser engine scaling degradation, and t
 
 To eliminate audio-video sync drift entirely without cross-clock interpolation, files are completely self-contained via a lockstep GOP architecture. Each GOP block encapsulates its accompanying time-window of audio data inline as one continuous FLAC stream per GOP; per-frame PCM boundaries are derived mathematically from the header's exact rational framerate.
 
-* **Phase 1 Stack (Desktop Prototyping Bedrock):** Local Rust CLI encoder (`zmbv-pack`, which shells out to `ffmpeg` for source ingest) + `zmbv-desktop` native desktop player using `egui`/`eframe` for hardware-accelerated viewport development, palette register simulation, and layout validation.
+* **Phase 1 Stack (Desktop Prototyping Bedrock):** Local Rust CLI encoder (`zmbc-encoder`, which shells out to `ffmpeg` for source ingest) + `zmbc-player` native desktop player using `egui`/`eframe` for hardware-accelerated viewport development, palette register simulation, and layout validation.
 * **Phase 2 Stack (Web Scale-Out Deployment):** Cloudflare Pages + Cloudflare R2 + Client-Side Wasm Decoder Engine + WebGL nearest-neighbor fragment viewport.
 
 ---
@@ -80,17 +80,17 @@ above and `` §O.9.
 ---
 ## 4. Technical Component Specifications
 
-### 4.1 The Transcoder CLI (`zmbv-pack`)
+### 4.1 The Transcoder CLI (`zmbc-encoder`)
 
 A static, standalone Rust utility responsible for source conversion.
 
-* **Extraction:** Spawns **`ffmpeg`** as the canonical demuxer/decoder to ingest the source video. `ffmpeg` reads the origin container (AVI, MP4, MKV, MOV, etc.), demuxes the streams, and emits raw video frames (decoded to PCM pixel data, optionally re-encoded back into the ZMBV codec) plus synchronised audio frames that the CLI then packages into the `.zmbc` layout. `ffmpeg` is treated as an external runtime dependency — `zmbv-pack` shells out to it rather than re-implementing demux logic.
-* **Mode 0 (Zlib baseline re-encode):** Re-encodes every decoded raw frame through `zmbv-core`'s inner codec — keyframes + deltas — and compresses each GOP's video payload with **zlib** (`Compression: 0x00`). Audio is encoded in-process via `flacenc` into per-frame FLAC slices, then spliced into one continuous FLAC stream per GOP. The inner bitstream is the same private per-frame ZMBC dialect produced by the Mode 1 path; the only difference is the compression algorithm at the container level.
+* **Extraction:** Spawns **`ffmpeg`** as the canonical demuxer/decoder to ingest the source video. `ffmpeg` reads the origin container (AVI, MP4, MKV, MOV, etc.), demuxes the streams, and emits raw video frames (decoded to PCM pixel data, optionally re-encoded back into the ZMBV codec) plus synchronised audio frames that the CLI then packages into the `.zmbc` layout. `ffmpeg` is treated as an external runtime dependency — `zmbc-encoder` shells out to it rather than re-implementing demux logic.
+* **Mode 0 (Zlib baseline re-encode):** Re-encodes every decoded raw frame through `zmbc-core`'s inner codec — keyframes + deltas — and compresses each GOP's video payload with **zlib** (`Compression: 0x00`). Audio is encoded in-process via `flacenc` into per-frame FLAC slices, then spliced into one continuous FLAC stream per GOP. The inner bitstream is the same private per-frame ZMBC dialect produced by the Mode 1 path; the only difference is the compression algorithm at the container level.
 * **Mode 1 (Deep Optimization):** Fully expands legacy payloads to calculate true baseline frame states, re-derives deltas against a keyframe interval, compresses them via high-ratio `zstd-19` dictionaries, and writes them as `.zmbc` production targets (`Compression: 0x01`).
 * **Header population:** reads width / height / pixel format and the **exact rational framerate** (numerator/denominator) plus audio sample rate / channels / bits from `ffprobe`, and writes them into the self-describing header — no filename-based `bpp` heuristic.
 * **Index & integrity:** tags each frame block with its keyframe bit and a per-frame CRC-32C, then appends the footer index + whole-stream CRC-32C once all offsets are known.
 
-### 4.2 The Desktop Prototyping Player (`zmbv-desktop`)
+### 4.2 The Desktop Prototyping Player (`zmbc-player`)
 
 A lightweight native desktop engine built to solidify the codec core without browser environment variance.
 
@@ -99,9 +99,9 @@ A lightweight native desktop engine built to solidify the codec core without bro
 * **Lockstep Clocking:** Uses high-resolution thread-sleep counters to maintain rigid frame intervals derived from the exact rational framerate (e.g. `denominator/numerator` = `100/5012` s ≈ 19.952 ms slices for 50.12 Hz outputs), feeding decoded audio blocks concurrently into native speaker buffers.
 * **Seeking:** step-backward and scrub use the footer index to jump to the nearest prior keyframe and decode forward — never a re-decode from frame 0.
 
-### 4.3 The Production Web Player (`zmbv-web`)
+### 4.3 The Production Web Player (`zmbc-web-player`)
 
-* **Core Decoder Loop:** The proven processing and block-matching engine from `zmbv-desktop`, cross-compiled directly to standalone WebAssembly (`wasm32-unknown-unknown`).
+* **Core Decoder Loop:** The proven processing and block-matching engine from `zmbc-player`, cross-compiled directly to standalone WebAssembly (`wasm32-unknown-unknown`).
 * **Streaming & Seeking:** Range-requests the header, then the 16-byte trailer, then the footer index — and only then the frame blocks it needs. Scrubbing seeks via the index (nearest prior keyframe → decode forward). Untrusted `.zmbc` from R2 is parsed under the §3.2 safety bounds.
 * **Display Engine:** Connects to a canvas via custom WebGL fragment shader targets, enabling 1:1 pixel array blitting with structural switches for integer scaling rules and native CRT/scanline overlay behaviors.
 
@@ -148,14 +148,14 @@ loop and the CI loop agree on what “clean” means.
 
 ### Phase 1: Native Prototyping & Bootstrap ✅
 
-1. Stand up the **ffmpeg-based ingestion** pipeline in `zmbv-pack` (NEW — see `` §1.3.1): detect `ffmpeg`/`ffprobe` at runtime, accept arbitrary origin containers, re-encode through the ZMBV codec, slice FLAC audio per frame, and feed both streams into the existing `.zmbc` lockstep writer. This makes `zmbv-pack` self-contained for Phase 1 and removes the manual flat-binary step.
-2. Write the initial `zmbv-pack` parser to generate `.zmbc` files using `Compression Type 0x00` (Zlib baseline re-encode) and frame-locked FLAC audio streams.
+1. Stand up the **ffmpeg-based ingestion** pipeline in `zmbc-encoder` (NEW — see `` §1.3.1): detect `ffmpeg`/`ffprobe` at runtime, accept arbitrary origin containers, re-encode through the ZMBV codec, slice FLAC audio per frame, and feed both streams into the existing `.zmbc` lockstep writer. This makes `zmbc-encoder` self-contained for Phase 1 and removes the manual flat-binary step.
+2. Write the initial `zmbc-encoder` parser to generate `.zmbc` files using `Compression Type 0x00` (Zlib baseline re-encode) and frame-locked FLAC audio streams.
 3. Build the desktop player in `egui`, handling native flat-binary block reading, video block decoding, and direct texture array allocation.
 4. Verify perfect reproduction against reference files for non-standard screens (e.g., 320x200, 320x240, 384x272) ensuring zero screen tearing, interleaving anomalies, or timing drift.
 
 ### Phase 2: High-Density Packaging ✅
 
-1. Integrate the `zstd` engine into `zmbv-pack` to write optimized `0x01` payloads.
+1. Integrate the `zstd` engine into `zmbc-encoder` to write optimized `0x01` payloads.
 2. Update the `egui` decoder logic to process code forks based on the header's compression flag.
 3. Profile and optimize the memory lifecycle.
 

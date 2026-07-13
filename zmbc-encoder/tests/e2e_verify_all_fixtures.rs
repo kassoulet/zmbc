@@ -9,7 +9,7 @@
 //! 1. Whole-stream CRC-32C vs footer trailer.
 //! 2. Per-GOP CRC-32C for every block.
 //! 3. Video decode of every frame (keyframe + deltas) via
-//!    `ZmbvDecoder::decode_gop_atomic`.
+//!    `ZmbzDecoder::decode_gop_atomic`.
 //! 4. Audio FLAC pipeline for every GOP (`fLaC` magic + STREAMINFO stub).
 //!
 //! This test bundles all reference fixtures into one assertion so a

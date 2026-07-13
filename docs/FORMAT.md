@@ -156,7 +156,7 @@ that's ~`42 * (K - 1)` = ~21 KiB saved per GOP — about **2.1 KiB/s** of consta
 bitrate at 50 fps. This change is **breaking** — the per-frame
 `KeyframeFrameBlock + N - 1 DeltaFrameBlock` shape described in earlier
 revisions is superseded. `Version` stays `1`
-(`zmbv-core/src/header.rs::VERSION = 1`) because the format is unreleased
+(`zmbc-core/src/header.rs::VERSION = 1`) because the format is unreleased
 WIP and no production data is at risk (see ).
 
 #### `GOPBlock` — one per GOP
@@ -168,12 +168,12 @@ both `0` and the audio payload is empty):
 
 | Size | Field | Notes |
 |------|--------------------------|-------|
-| 1 | `flags` | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bit 2 = GOPBlock layout marker (`FRAME_FLAG_GOP_BLOCK = 0x04` in `zmbv-core/src/container_block.rs`, **must** be set on every GOPBlock); bits 1, 3–7 reserved (see E2) |
+| 1 | `flags` | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bit 2 = GOPBlock layout marker (`FRAME_FLAG_GOP_BLOCK = 0x04` in `zmbc-core/src/container_block.rs`, **must** be set on every GOPBlock); bits 1, 3–7 reserved (see E2) |
 | 4 | `gop_crc32c` | u32 LE — CRC-32C over `(gop_video_payload ‖ gop_audio_payload)`. Verified at GOP boundary as a hard error. |
 | 4 | `gop_video_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
-| 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; required by Zstd, also caps the decompressed output for the §3.2 bomb check |
+| 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; required by Zstd, also caps the 8192 max pixel dimension; decompressed output for the §3.2 bomb check |
 | 4 | `keyframe_decompressed` | u32 LE — within the decompressed `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body. Tells the decoder where delta 1's opcode stream starts. |
-| 2 | `frame_count` | u16 LE — number of video frames in this GOP. Typically `K` (= `--keyframe-interval`), but the **last** GOP in the file may carry `frame_count <= K` for a non-multiple-of-`K` total frame count. u16 caps at 65,535 — far above the practical max (~600 at 10s GOP, 60 fps). |
+| 2 | `frame_count` | u16 LE — number of video frames in this GOP. Typically `K` (= `--keyframe-interval`), but the **last** GOP in the file may carry `frame_count <= K` for a non-multiple-of-`K` total frame count. u16 caps at 65,535 — far above the practical max (~500 at 10s GOP, 60 fps). |
 | 4 | `gop_audio_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP audio stream. **`0` if `AudioCodec = None`.** |
 | 4 | `gop_audio_uncompressed` | u32 LE — PCM bytes of the decoded GOP audio stream. **`0` if `AudioCodec = None`.** Caps the post-decompression PCM size for the bomb check. |
 
@@ -292,7 +292,7 @@ from its start.
 keyframes-only video frames. The header enforces audio_channels /
 audio_sample_rate / audio_bits_per_sample = 0 — readers treat empty
 audio fields uniformly via `InvalidAudioParams` rejection at open time
-(`zmbv-core/src/header.rs::ZmbzHeader::read`).
+(`zmbc-core/src/header.rs::ZmbzHeader::read`).
 ### Footer Index — optional, at EOF, present if header Flags bit0
 
 Written after encoding, once every GOP's keyframe-block size is known.
@@ -374,8 +374,9 @@ back-patch). Decoders that need the exact count should read the index.
 uploads), so readers **must not trust size fields blindly**:
 
 * Reject any Video/Audio Block Size that exceeds the remaining file bytes, and
+* Reject any file above 50 MiB in the fixture guard.
  cap the video size to a sane multiple of `width × height × bytes_per_pixel`.
-* Cap decompressed output (per-GOP, current GOP-atomic): a single GOP's decompressed
+* Cap 8192 max pixel dimension; decompressed output (per-GOP, current GOP-atomic): a single GOP's decompressed
  video stream is bounded by `gop_video_uncompressed` (declared by the
  GOPBlock lead-in and verified against the byte count Zlib/Zstd actually
  inflated to); a single keyframe's body is bounded by
@@ -421,7 +422,7 @@ Each `KeyframeFrameBlock`'s `gop_video_payload` is **one** compressed inner-ZMBV
 stream covering the GOP's keyframe plus every nested delta — the inner
 streams are concatenated uncompressed-byte-for-byte in delta order inside the
 GOP's compressed payload. The compressed stream is a private dialect
-produced by `zmbv-core`'s encoder and consumed by its decoder. It is NOT the
+produced by `zmbc-core`'s encoder and consumed by its decoder. It is NOT the
 real FFmpeg/DOSBox ZMBV codec (which uses a continuous zlib stream with
 `Z_SYNC_FLUSH`); the `.zmbc` v1 layout is **per-GOP-atomic** (one zlib/zstd
 dictionary amortised across `K + (N − 1)` frames per GOP) so the user can
@@ -442,7 +443,7 @@ hit this section first.
 
 **Endianness and scan order.** Multi-byte packed samples are **little-endian**:
 byte 0 is the LSB, byte 1 is the MSB (per `u16::from_le_bytes` and the
-`LittleEndian` writes in `zmbv-core/src/{decode,encode}.rs`). Every format
+`LittleEndian` writes in `zmbc-core/src/{decode,encode}.rs`). Every format
 uses **row-major, top-to-bottom, left-to-right** scan order — pixel index
 `i = y * width + x`, regardless of pixel format.
 
@@ -458,7 +459,7 @@ uses **row-major, top-to-bottom, left-to-right** scan order — pixel index
 
 The `Rgb888` / `Xrgb8888` planar layout and the conditional `Sub` pre-filter
 apply to **keyframes only** and are governed by the inner keyframe flags byte
-bit 2 (`SUB_FILTER_FLAG = 0x04`, defined in `zmbv-core/src/decode.rs`).
+bit 2 (`SUB_FILTER_FLAG = 0x04`, defined in `zmbc-core/src/decode.rs`).
 Delta frames keep their block / motion-vector / XOR structure unchanged; see
 [the Delta Opcode Stream section](#delta-opcode-stream) below for byte layout.
 The `Rgb555` / `Rgb565` packed formats are never pre-filtered because their
@@ -480,7 +481,7 @@ disk), not from the MSB — so on disk `[byte0, byte1] = [LSB, MSB]`.
 
 Channel extraction reads `u16 = u16::from_le_bytes([chunk[0], chunk[1]])`
 then computes `((p >> 10) & 0x1F)` for red, `((p >> 5) & 0x1F)` for green,
-and `(p & 0x1F)` for blue (see `zmbv-core/src/decode.rs::raw_to_rgba`, the
+and `(p & 0x1F)` for blue (see `zmbc-core/src/decode.rs::raw_to_rgba`, the
 `15 =>` arm). Bit 15 sits at mask `0x8000` and is silently dropped on read —
 an encoder SHOULD emit `0` on writes so the field's ignored-bit contract
 stays deterministic across decoders (`header.rs::PixelFormat::Rgb555` doc
@@ -495,7 +496,7 @@ comment calls it `bit 15 ignored`).
 | 11..15 | Red | 32 |
 
 Channel extraction: `((p >> 11) & 0x1F)` for red, `((p >> 5) & 0x3F)` for
-green, `(p & 0x1F)` for blue (`zmbv-core/src/decode.rs::raw_to_rgba`, the
+green, `(p & 0x1F)` for blue (`zmbc-core/src/decode.rs::raw_to_rgba`, the
 `16 =>` arm). Green occupies 6 bits because the human visual system is most
 sensitive to luminance, which green-channel fidelity dominates — this is
 why `header.rs::PixelFormat::Rgb565` calls itself `R=5, G=6, B=5`.
@@ -503,7 +504,7 @@ why `header.rs::PixelFormat::Rgb565` calls itself `R=5, G=6, B=5`.
 **Channel upscaling on RGBA output (`raw_to_rgba`).** Native and Wasm decoders
 both export frames as **RGBA8888 row-major, 4 bytes / pixel**. Channel
 upscaling preserves MSB-anchor fidelity via bit replication
-(`zmbv-core/src/decode.rs::raw_to_rgba`):
+(`zmbc-core/src/decode.rs::raw_to_rgba`):
 
 * `Pal8`: R/G/B come from `palette[idx * 3]`, `palette[idx * 3 + 1]`,
  `palette[idx * 3 + 2]`. Alpha = `0xFF`.
@@ -663,7 +664,7 @@ each is small enough to re-read on first encounter then look up again later.
 **E2 — Reserved flag bits are not forward-compatible.** Reserved bits in
 any flag byte (Header.Flags at offset `0x1E`; Inner Frame Flags at
 offset 0 of every decompressed video payload, bits 3–7) carry no
-semantic meaning under Format Version 1 (`zmbv-core/src/header.rs::VERSION = 1`).
+semantic meaning under Format Version 1 (`zmbc-core/src/header.rs::VERSION = 1`).
 Adding a new flag bit's meaning in a future format is a breaking change
 because readers strictly require `Header.Version == 1` and do not
 validate reserved bits to `0`; otherwise existing readers will silently
@@ -676,7 +677,7 @@ validate every reserved bit to `0`. The `PixelFormat` (offset `0x0A`),
 `CompressionType` (offset `0x0B`), and `AudioCodec` (offset `0x0C`) enum
 bytes ARE hard-rejected via the `UnknownPixelFormat`,
 `UnknownCompressionType`, and `UnknownAudioCodec` errors in
-`zmbv-core/src/header.rs::ZmbcHeader::read`; but reserved bits in
+`zmbc-core/src/header.rs::ZmbcHeader::read`; but reserved bits in
 `HeaderFlags` (offset `0x1E`) and Inner Frame Flags (bits 3–7) are
 silently allowed. The spec contract stated here is the intent;
 tightening the validation is a follow-up hardening task.
@@ -697,7 +698,7 @@ mathematically derivable from the header's rational framerate (task R.8
 / `floor((n+1)*R) - floor(n*R)`), so no audio-offset table needs to be
 stored on disk. **Trade-off kept by design:** the savings compound
 directly with `K` — a 10-second GOP amortises the FLAC header across
-~500–600 frames, while a 1-second GOP amortises across ~50–60 frames.
+~500 frames, while a 1-second GOP amortises across ~50–60 frames.
 Per-GOP STREAMINFO blocks encode total_samples / total_frames which
 are not used by the on-disk lockstep; the rational framerate math
 remains the single source of truth.
@@ -709,7 +710,7 @@ block, no separate `audio_track = none` header field beyond
 `AudioCodec = None` (header byte `0x0C`). When `AudioCodec = None`, the
 GOPBlock's audio fields are zeroed uniformly and `gop_audio_payload` is
 absent; `frame_count` still describes the GOP's video frames.
-Per `zmbv-core/src/header.rs::ZmbzHeader::read`, `audio_channels` /
+Per `zmbc-core/src/header.rs::ZmbzHeader::read`, `audio_channels` /
 `audio_sample_rate` / `audio_bits_per_sample` MUST be `0` when
 `AudioCodec` is `None`, or the header is rejected via
 `InvalidAudioParams`. The lockstep invariant is preserved intra-GOP:
@@ -727,17 +728,17 @@ drift-proof by construction (see § 1.1 in
 years) of continuous capture — far beyond any practical archive, but the
 u32 boundary is real: a writer bug that exceeds u32 produces
 undefined-looking parsing downstream. Two interpretations of the field,
-both verified in `zmbv-core/src/footer.rs::parse_from_end`:
+both verified in `zmbc-core/src/footer.rs::parse_from_end`:
 
 * **`0`** — still-streaming. The writer does not yet know the final
  count; the parser reads every entry actually on disk via its
  `if declared_count == 0 { max_entries as u32 }` branch
- (`zmbv-core/src/footer.rs:186-194`). Readers prefer the
+ (`zmbc-core/src/footer.rs:186-194`). Readers prefer the
  footer-index-derived count over the header field when they disagree.
 * **`> 0`** — an explicit finite frame count. The parser uses
  `(declared_count as usize).min(max_entries)` to clamp to what's on
  disk and surfaces `FooterIndexWrongCount` if `declared ≠ entries-read`
- (`zmbv-core/src/footer.rs:254`).
+ (`zmbc-core/src/footer.rs:254`).
 
 **Authority rule:** the footer-index count is authoritative; the header
 field is informational (covers the case where the writer back-patched
@@ -751,7 +752,7 @@ degrades gracefully regardless of file size.
 byte.** The pre-T.8 header was 32 bytes; the current (post-T.8) header
 is 40 bytes. The growth is **not forward-compatible**: a pre-T.8 reader
 that strictly expects a 32-byte header will reject a post-T.8 file
-(`zmbv-core/src/header.rs::ZmbzHeader::read` reads exactly
+(`zmbc-core/src/header.rs::ZmbzHeader::read` reads exactly
 `HEADER_SIZE = 40` bytes and returns `UnexpectedEof` on a 32-byte
 header). Likewise, a post-T.8 reader will reject a 32-byte header
 written by a pre-T.8 tool. **Writers** MUST emit the 40-byte header

@@ -58,7 +58,7 @@ different codecs live in it** and they are NEVER to be confused:
  violate state-isolation rules to put a stateful-zlib bitstream inside
  a stateless-frame container.### 2.2 `zmbz` — the new planar+zstd codec (encode + decode)
 
-- Lives in **`zmbv-core/src/{decode.rs, encode.rs}`** as `ZmbvDecoder` / `ZmbvEncoder`. Externally visible as **`ZmbzDecoder` / `ZmbzEncoder`** via `pub use decode::ZmbvDecoder as ZmbzDecoder;` and `pub use encode::ZmbvEncoder as ZmbzEncoder;` (`zmbv-core/src/lib.rs:49-50`). The historical `Zmbv*` prefix on the new codec's underlying type is itself a naming-audit problem (the legacy-codec prefix ends up on the new codec's primary type); see §8.4 for the resolution path. **There is no `Zmbc*` alias for the codec types** — only the container types `ZmbzHeader` / `ZmbzReader` carry the symmetric re-export (`ZmbcHeader` / `ZmbcReader`).
+- Lives in **`zmbc-core/src/{decode.rs, encode.rs}`** as `ZmbzDecoder` / `ZmbzEncoder` (renamed from the historical `ZmbvDecoder` / `ZmbvEncoder` in the §8.4 naming audit). Container types (`ZmbzHeader`, `ZmbzReader`, `ZmbzIndex`, `ZmbzError`) carry symmetric `Zmbc*` re-exports (`ZmbcHeader`, `ZmbcReader`, `ZmbcIndex`, `ZmbcError`) for the container layer. Codec types (`ZmbzDecoder`, `ZmbzEncoder`) use the `Zmbz` prefix directly (no `Zmbc*` alias — the codec layer stays under `zmbz`).
 - The "z" stands for "planar+zstd" but the codec spec is actually more
  general: each frame is **independently compressed** (no cross-frame
  zlib / zstd state), with optional zlib or zstd per frame as marked in
@@ -69,7 +69,7 @@ different codecs live in it** and they are NEVER to be confused:
  — see `docs/FORMAT.md` §Inner Video Bitstream.
 - This is the only codec that ever lives **inside** a `.zmbc` frame
  block's video payload.
-- The encoder + decoder live in `zmbv-core` so the wasm build gets them
+- The encoder + decoder live in `zmbc-core` so the wasm build gets them
  for free.
 
 ### 2.3 The split's implications
@@ -95,7 +95,7 @@ different codecs live in it** and they are NEVER to be confused:
  │ │ │
  ▼ ▼ ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ zmbv-core │
+│ zmbc-core │
 │ - Header / FrameBlock / Footer index │
 │ - ZmbzDecoder ZmbzEncoder (new planar+zstd codec) │
 │ - SeekableZmbcReader (random access over footer index) │
@@ -117,7 +117,7 @@ Per-crate one-liner, in build-dependency order:
 
 | Crate | Outputs | Purpose |
 |---|---|---|
-| `zmbv-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
+| `zmbc-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
 | `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC encoding in-process (no `flac` binary required). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode. |
 | `zmbc-server` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shells in `zmbc-web-player-simple/` and `zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
@@ -161,7 +161,7 @@ one `GOPBlock` per GOP**; at the architecture level only the
 │ Footer Index (optional, if header.flags & 0x01) ┌── M entries × 4 bytes
 │ (per-GOP — O.9a) ──► u32 LE keyframe-block size
 ├─────────────────────────┤
-│ Trailer (16 bytes, EOF) u64 LE index_start | u32 stream CRC | u32 trailer magic
+│ Trailer (16 bytes, EOF) u64 LE index_start | u32 stream CRC | u32 trailer magic ZIDX
 └─────────────────────────┘
 ```
 
@@ -291,7 +291,7 @@ carried.
  │
  ┌───────────────┼───────────────┬──────────────┐
  ▼ ▼ ▼ ▼
- zmbc-encoder zmbc-player zmbc-inspect zmbv-core (lib)
+ zmbc-encoder zmbc-player zmbc-inspect zmbc-core (lib)
  │ │ │
  │ (CLI) │ (egui native) │ (CLI)
  ▼ ▼ ▼
@@ -338,7 +338,7 @@ definition a bug, not a style issue.
 
 - **Magic.** Every `.zmbc` file starts with the 4-byte ASCII magic at
  offset 0. Wrong magic → `ZmbzError::BadMagic(magic: [u8; 4])`.
-- **Version.** Always `1` (LE `0x01, 0x00`). New field meaning → bump /
+- **Version.** Always Version 1 (LE `0x01, 0x00`). New field meaning → bump /
  redefine; there is no-vintage-compat layer.
 - **Self-description.** A decoder never takes `bpp` / `framerate` /
  `audio_sample_rate` as CLI args. It's all in the header.
@@ -389,11 +389,11 @@ definition a bug, not a style issue.
  no code path that calls them on the wrong input.
 - **State isolation.** The new codec is stateless across frames; the
  legacy codec is stateful (continuous zlib stream). Putting either on
- the wrong stream will either error fast or decode garbage silently.- **Re-export aliasing is asymmetric across the type families:**
- - **Symmetric (container types).** `ZmbzHeader` re-exported as `ZmbcHeader`; `ZmbzReader` re-exported as `ZmbcReader` (`zmbv-core/src/lib.rs:51-52`).
- - **Asymmetric (codec types).** `ZmbvDecoder` re-exported as `ZmbzDecoder`; `ZmbvEncoder` re-exported as `ZmbzEncoder` — but **no `Zmbc*` alias for either codec type** (`zmbv-core/src/lib.rs:49-50`). Downstream consumers (`zmbc-player`, `zmbc-inspect`) import `ZmbzDecoder` directly, never `ZmbcDecoder`.
+ the wrong stream will either error fast or decode garbage silently.- **Re-export aliasing is symmetric across the type families** (resolved in §8.4):
+ - **Codec types.** `ZmbzDecoder` / `ZmbzEncoder` (live under `zmbz` prefix; no `Zmbc*` alias — intentional: the codec layer stays `zmbz`).
+ - **Container types.** `ZmbzHeader` → `ZmbcHeader`; `ZmbzReader` → `ZmbcReader`; `ZmbzIndex` → `ZmbcIndex`; `ZmbzError` → `ZmbcError` (symmetric `Zmbc*` aliases for the container layer).
+ - **Seekable reader.** `SeekableZmbcReader` (already carries the `Zmbc` prefix directly — no alias needed).
  - `ZmbcWasmDecoder` (in `zmbc-server/src/lib.rs`) holds a `ZmbzDecoder` as its `decoder` field — the wasm binding is the only consumer of the symmetric container-codec pair in production today.
- The asymmetry between container and codec aliasing is itself an architectural issue; it's rolled into the §8.4 naming-audit as finding Class B (#20-26).
 
 ---
 
@@ -403,14 +403,12 @@ These are the **architectural** issues — not just bug fixes — that decide
 whether the codebase is "an experimental project" vs "a shippable
 preservation pipeline". Each blocks a non-cosmetic downstream capability.
 
-### 8.1 Encode memory explosion (CRITICAL — `` top priority)
+### 8.1 Encode memory explosion (CRITICAL — `` top priority) — RESOLVED
 
-`zmbc-encoder pack --from-video` currently loads the entire decoded
-video into RAM before writing a single frame. A 30-minute capture
-needs ~30 GB RSS. The architecture's solution: a frame-at-a-time
-streaming pipeline backed by mmap'd intermediate dumps (video + audio
-dumps both). Until this lands, `pack --from-video` is unfit for any
-real archival workload.
+The streaming-only encode path (commit series ending at the current
+HEAD) processes one GOP at a time via an `ffmpeg` pipe so long captures
+never OOM. The non-streaming `run_encode_from_video` path was removed;
+`--streaming` is now the only `--from-video` path.
 
 ### 8.2 Web-player range-request seek (`` FH.4)
 
@@ -419,16 +417,13 @@ that's designed for the seek flow in §5.3, but the web shells still
 full-file-fetch the `.zmbc` and hardcode `bpp = 16`. The
 wiring is the next deliverable; the bindings are ready.
 
-### 8.3 `peek_frame_type` misclassification (`` O.1)
+### 8.3 `peek_frame_type` misclassification (`` O.1) — RESOLVED
 
-A long delta frame that inflates past a hard-coded 64 KiB cap in
-`zmbv-core/src/decode.rs:99-115` returns `Err`. The encoder falls
-through to "treat as keyframe", which then breaks
-`SeekableZmbcReader`'s `NoKeyframeYet` recovery on subsequent seeks.
-Until this is fixed, footer-index seeking on Mode-1 captures is
-unreliable.
+Fixed in commit `2111bc5`: `peek_frame_type` now reads exactly 1 byte
+directly from the decompressor (no cap needed). The old 64 KiB cap bug
+is fixed.
 
-### 8.4 Naming consistency (audit in this conversation)
+### 8.4 Naming consistency (audit in this conversation) — RESOLVED
 
 `zmbv` / `zmbz` / `zmbc` are used inconsistently across docs, type
 names, and the on-disk magic. Until the rename-scope is decided and
@@ -462,11 +457,18 @@ If you just landed in the repo and want to understand it, read in this order:
  structure + data flows.
 4. **[docs/FORMAT.md](docs/FORMAT.md)** — the byte-by-byte container
  spec.
-5. **[zmbv-core/src/lib.rs](zmbv-core/src/lib.rs)** — the public
+5. **[zmbc-core/src/lib.rs](zmbc-core/src/lib.rs)** — the public
  surface area of the crate that everything depends on.
 6. **** — what still needs doing.
 
 After those six the codebase should be navigable end-to-end. From there,
 read the relevant crate's `src/main.rs` for CLI surface, then dive
-into the `zmbv-core/src/{header,frame,footer,decode,encode,reader,
+into the `zmbc-core/src/{header,frame,footer,decode,encode,reader,
 seekable,error}.rs` modules for the implementation.
+
+---
+
+## Format constants (reference)
+
+The .zmbc container (Version 1) uses magic bytes ZMBZ, max dimension 8192,
+GOP default of 500 frames, and fixture guard threshold of 50 MiB.

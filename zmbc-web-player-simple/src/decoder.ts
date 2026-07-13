@@ -26,6 +26,18 @@ export interface HeaderInfo {
   display_aspect_ratio: number;
 }
 
+/** Metadata parsed from a .zmbc file's embedded metadata block. */
+export interface ZmbcMetadata {
+  title?: string;
+  author?: string;
+  capture_date?: string;
+  description?: string;
+  tags?: string[];
+  pouet_id?: number;
+  /** 0-indexed frame number of the keyframe to use as a thumbnail. */
+  thumbnail_keyframe?: number;
+}
+
 export interface FooterIndexEntry {
   offset: number;
   is_keyframe: boolean;
@@ -43,6 +55,8 @@ interface ZmbcWasmDecoder {
   decode_frame(index: number): Uint8Array;
   /** Decode a single frame block's raw bytes (streaming mode). */
   decode_frame_block(blockBytes: Uint8Array): Uint8Array;
+  /** Metadata JSON string (title, author, tags, etc.), or null. */
+  readonly metadata_json: string | null;
 }
 
 /** Legacy free-function API (fallback when stateful decoder isn't available). */
@@ -313,6 +327,8 @@ export class Decoder {
   private _currentBlockIndex: number = -1;
   /** Total frames decoded up to and including the current queue. */
   private _cumulativeFrameCount: number = 0;
+  /** Raw FLAC audio bytes from the most recent GOP block (null if no audio). */
+  private _lastAudio: Uint8Array | null = null;
 
   /**
    * Initialise the WASM module.
@@ -496,11 +512,22 @@ export class Decoder {
   }
 
   private pushBlockFrames(allPixels: Uint8Array): void {
-    const count = new DataView(allPixels.buffer, allPixels.byteOffset, 4).getUint32(0, true);
+    const view = new DataView(allPixels.buffer, allPixels.byteOffset, allPixels.byteLength);
+    const count = view.getUint32(0, true);
     if (count === 0) {
       throw new Error("GOP block decoded to zero frames");
     }
-    const payload = allPixels.subarray(4);
+    const audioLen = view.getUint32(4, true);
+    // Audio bytes are at offset 8..8+audioLen
+    if (audioLen > 0) {
+      const audioBytes = allPixels.subarray(8, 8 + audioLen);
+      this._lastAudio = new Uint8Array(audioBytes);
+    } else {
+      this._lastAudio = null;
+    }
+    // Pixels start after the 8-byte header + audio bytes.
+    const pixelOffset = 8 + audioLen;
+    const payload = allPixels.subarray(pixelOffset);
     const frameSize = Math.floor(payload.length / count);
     this._queueStartFrame = this._cumulativeFrameCount;
     this._frameQueue = [];
@@ -517,6 +544,7 @@ export class Decoder {
     this._currentBlockIndex = -1;
     this._cumulativeFrameCount = 0;
     this._currentFrame = -1;
+    this._lastAudio = null;
     if (this.wasm && this.remote) {
       this.stateful = this.wasm.ZmbcWasmDecoder.newStreaming(
         this.remote.headerBytes!,
@@ -545,6 +573,16 @@ export class Decoder {
   /** Whether this decoder is using range-request streaming. */
   get streaming(): boolean {
     return this._streaming;
+  }    /** Raw FLAC audio bytes from the most recent GOP block, or null. */
+  get lastAudio(): Uint8Array | null {
+    return this._lastAudio;
+  }
+
+  /** Metadata JSON string from the .zmbc file's embedded metadata block,
+   *  or null if none present. */
+  get metadata_json(): string | null {
+    if (this.stateful) return this.stateful.metadata_json;
+    return null;
   }
 }
 

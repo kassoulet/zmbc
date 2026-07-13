@@ -14,11 +14,11 @@ use flacenc::config::Encoder;
 use flacenc::error::Verify;
 use flacenc::source::MemSource;
 #[cfg(test)]
-use zmbv_core::ZmbcReader;
-use zmbv_core::{
+use zmbc_core::ZmbcReader;
+use zmbc_core::{
     compute_pcm_frame_offsets, cumulative_samples, decompress, read_container_block, AudioCodec,
     CompressionType, ContainerBlock, FrameBlock, FrameFlags, Framerate, GopAudioStream, GopBlock,
-    HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader, Trailer, ZmbcHeader, ZmbvDecoder,
+    HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader, Trailer, ZmbcHeader, ZmbzDecoder,
     FOOTER_MAGIC, FOOTER_MAGIC_ZSTD, HEADER_SIZE, PAR_4_3, PAR_SQUARE, TRAILER_SIZE,
 };
 
@@ -200,7 +200,7 @@ enum Commands {
     /// 2. **Per-GOP CRC-32C** vs `(gop_video_payload ++ gop_audio_payload)`
     ///    (validated by [`read_gop_block`] via [`next_frame`]).
     /// 3. **Video decode** of every frame (keyframe + deltas) through
-    ///    [`ZmbvDecoder::decode_gop_atomic`] — surfaces layout /
+    ///    [`ZmbzDecoder::decode_gop_atomic`] — surfaces layout /
     ///    pixel-count / decompression-bomb issues invisible to the
     ///    per-block CRC alone.
     /// 4. **Audio FLAC pipeline** for every GOP — `gop_audio_payload`
@@ -304,7 +304,7 @@ fn main() {
 /// per-GOP index. Each entry stores the on-disk size of one GOP unit;
 /// the absolute offset is `HEADER_SIZE + sum of preceding entry sizes`.
 fn gop_offset(entries: &[IndexEntry], idx: usize) -> u64 {
-    zmbv_core::header::HEADER_SIZE as u64
+    zmbc_core::header::HEADER_SIZE as u64
         + entries[..idx]
             .iter()
             .map(|e| e.keyframe_block_size as u64)
@@ -356,7 +356,7 @@ fn run_verify_with_writer<W: Write>(path: &str, w: &mut W) -> Result<(), String>
     // surface is uniform with `info`).
     line!(w, "=== VERIFY: {path} ===");
     line!(w, "Magic:                ZMBC");
-    line!(w, "Version:              {}", zmbv_core::VERSION);
+    line!(w, "Version:              {}", zmbc_core::VERSION);
     line!(
         w,
         "Resolution:           {}x{}",
@@ -437,7 +437,7 @@ fn run_verify_with_writer<W: Write>(path: &str, w: &mut W) -> Result<(), String>
     let mut failures: Vec<String> = Vec::new();
 
     let mut decoder =
-        ZmbvDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+        ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
     let frame_rgba_bytes = header.width as usize * header.height as usize * 4;
 
     while let Some(block) = reader
@@ -615,7 +615,7 @@ fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
     let header = seekable.header().clone();
 
     line!(w, "Magic:                ZMBC");
-    line!(w, "Version:              {}", zmbv_core::VERSION);
+    line!(w, "Version:              {}", zmbc_core::VERSION);
     line!(
         w,
         "Resolution:           {}x{}",
@@ -1201,7 +1201,7 @@ pub(crate) fn validate_reencode_target(
     width: u16,
     height: u16,
 ) -> Result<(), String> {
-    let (bw, bh) = zmbv_core::block_dims_for_bpp(pf.bpp());
+    let (bw, bh) = zmbc_core::block_dims_for_bpp(pf.bpp());
     if !(width as usize).is_multiple_of(bw as usize)
         || !(height as usize).is_multiple_of(bh as usize)
     {
@@ -1720,7 +1720,7 @@ fn spawn_ffmpeg_to_pcm(
 /// Per-frame samples (for backwards-compat in tests). Uses cumulative
 /// rounding so the per-frame delta stays within ±1 of the exact value.
 // Thin wrapper for the test helpers below — `cumulative_samples` is
-// now in `zmbv_core` (moved as part of the O.9b R.8 reader migration).
+// now in `zmbc_core` (moved as part of the O.9b R.8 reader migration).
 #[allow(dead_code)]
 fn samples_per_video_frame(fr: Framerate, sample_rate: u32) -> usize {
     cumulative_samples(1, fr, sample_rate)
@@ -1988,7 +1988,7 @@ pub(crate) fn encode_one_gop(
     audio_channels: u8,
 ) -> Result<GopBlock, String> {
     // ── Video: encode_gop_atomic_video ────────────────────────────────
-    let mut enc = zmbv_core::ZmbzEncoder::new(width, height, pixel_format, compression);
+    let mut enc = zmbc_core::ZmbzEncoder::new(width, height, pixel_format, compression);
     enc.set_zstd_level(zstd_level);
 
     let frame_refs: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
@@ -2136,7 +2136,7 @@ fn run_encode_from_flat(
         // ZmbzEncoder with Zstd + proper keyframe/delta schedule.
         // This is real deep optimization, not a naive zlib→zstd wrap.
         let bpp = pixel_format.bpp();
-        let mut decoder = zmbv_core::ZmbzDecoder::new(width, height, bpp);
+        let mut decoder = zmbc_core::ZmbzDecoder::new(width, height, bpp);
         let mut raw_frames: Vec<Vec<u8>> = Vec::with_capacity(video_frames.len());
         for (i, chunk) in video_frames.iter().enumerate() {
             decoder
@@ -2213,6 +2213,7 @@ fn run_encode_from_flat(
             0
         },
         display_aspect_ratio: auto_detect_par(width, height),
+        metadata_size: 0,
     };
     header
         .write(&mut writer)
@@ -2223,7 +2224,7 @@ fn run_encode_from_flat(
     // than reading it back through a cloned file handle. This is
     // deterministic, avoids the `try_clone` + shared-cursor dance,
     // and guarantees writer/verifier see the exact same bytes.
-    let mut header_seed = [0u8; zmbv_core::HEADER_SIZE];
+    let mut header_seed = [0u8; zmbc_core::HEADER_SIZE];
     header
         .write(std::io::Cursor::new(&mut header_seed[..]))
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
@@ -2242,9 +2243,9 @@ fn run_encode_from_flat(
         let is_kf = if keyframe_interval > 0 {
             (frame_idx as u64).is_multiple_of(keyframe_interval as u64)
         } else {
-            match zmbv_core::FrameType::peek_frame_type(v, compression) {
-                Ok(zmbv_core::FrameType::Keyframe) => true,
-                Ok(zmbv_core::FrameType::Delta) => false,
+            match zmbc_core::FrameType::peek_frame_type(v, compression) {
+                Ok(zmbc_core::FrameType::Keyframe) => true,
+                Ok(zmbc_core::FrameType::Delta) => false,
                 Err(_) => true,
             }
         };
@@ -2370,6 +2371,7 @@ fn write_zmbc_reencode(
             0
         },
         display_aspect_ratio: auto_detect_par(width, height),
+        metadata_size: 0,
     };
     header
         .write(&mut writer)
@@ -2390,14 +2392,14 @@ fn write_zmbc_reencode(
     //
     // Per the O.9b spec, the wire format consumes per-frame FLAC slices
     // and re-emits them as ONE continuous FLAC stream per GOP. The
-    // zmbv-core encoder emits a [`GopVideoStream`] (the per-frame chunks
+    // zmbc-core encoder emits a [`GopVideoStream`] (the per-frame chunks
     // chained into one zlib/zstd dictionary per GOP); the CLI does the
     // FLAC decode → PCM splice → re-encode → container-zlib step here.
     // ── Parallel GOP encode (O.9b + threading) ──────────────────────────
     //
     // Each GOP is independent (starts with a keyframe resetting prev_frame),
     // so we spread GOPs across threads via `std::thread::scope`. Each thread
-    // creates a fresh `ZmbvEncoder` and encodes its assigned GOPs, returning
+    // creates a fresh `ZmbzEncoder` and encodes its assigned GOPs, returning
     // `(gop_idx, GopBlock)` pairs. The main thread sorts by index and writes
     // sequentially (FooterIndexTracker requires ordered writes for the
     // stream-CRC accumulation).
@@ -2457,7 +2459,7 @@ fn write_zmbc_reencode(
             let palette_copy = palette.copied();
 
             handles.push(scope.spawn(move || -> GopWorkerResult {
-                let mut enc = zmbv_core::ZmbzEncoder::new(width, height, pixel_format, compression);
+                let mut enc = zmbc_core::ZmbzEncoder::new(width, height, pixel_format, compression);
                 enc.set_zstd_level(zstd_level);
 
                 let mut blocks = Vec::with_capacity(worker_chunks.len());
@@ -3020,7 +3022,7 @@ pub(crate) struct FooterIndexTracker {
 }
 
 impl FooterIndexTracker {
-    fn new(header_bytes: [u8; zmbv_core::HEADER_SIZE], emit: bool) -> Self {
+    fn new(header_bytes: [u8; zmbc_core::HEADER_SIZE], emit: bool) -> Self {
         Self {
             entries: Vec::new(),
             stream_crc: if emit {
@@ -3172,7 +3174,7 @@ mod tests {
     use super::streaming::run_encode_from_video;
     use super::*;
     use std::io::Write;
-    use zmbv_core::raw_to_rgba;
+    use zmbc_core::raw_to_rgba;
 
     /// Allocate a [`TempDir`] for this test. Files written under
     /// `tmp_dir.path` are removed when the returned value drops
@@ -3790,7 +3792,7 @@ mod tests {
 
     fn read_frame_flags_distribution(zmbc_path: &Path) -> Vec<bool> {
         let f = File::open(zmbc_path).unwrap();
-        let mut reader = zmbv_core::SeekableZmbcReader::new(f).unwrap();
+        let mut reader = zmbc_core::SeekableZmbcReader::new(f).unwrap();
         // The per-GOP index no longer stores per-frame `is_keyframe` data;
         // walk the stream to recover frame-level flags.
         let mut flags = Vec::new();
@@ -4027,9 +4029,9 @@ mod tests {
             /* zstd_level */ 19,
         )
         .unwrap();
-        let mut dec = zmbv_core::ZmbzDecoder::new(w, h, PixelFormat::Rgb565.bpp());
+        let mut dec = zmbc_core::ZmbzDecoder::new(w, h, PixelFormat::Rgb565.bpp());
         let f = File::open(&out_no_override).unwrap();
-        let mut rdr = zmbv_core::ZmbcReader::new(f).unwrap();
+        let mut rdr = zmbc_core::ZmbcReader::new(f).unwrap();
         while let Some(b) = rdr.next_frame().unwrap() {
             let d = dec
                 .decode(b.video_payload(), CompressionType::Zlib)
@@ -4058,9 +4060,9 @@ mod tests {
         )
         .unwrap();
         let mut pixels_with_override = Vec::new();
-        let mut dec = zmbv_core::ZmbzDecoder::new(w, h, PixelFormat::Rgb565.bpp());
+        let mut dec = zmbc_core::ZmbzDecoder::new(w, h, PixelFormat::Rgb565.bpp());
         let f = File::open(&out_with_override).unwrap();
-        let mut rdr = zmbv_core::ZmbcReader::new(f).unwrap();
+        let mut rdr = zmbc_core::ZmbcReader::new(f).unwrap();
         while let Some(b) = rdr.next_frame().unwrap() {
             let d = dec
                 .decode(b.video_payload(), CompressionType::Zlib)
@@ -4272,6 +4274,7 @@ mod tests {
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,
             display_aspect_ratio: PAR_SQUARE,
+            metadata_size: 0,
         };
 
         // 2. Concatenate the header and 2 frame blocks into a byte
@@ -4641,7 +4644,7 @@ mod tests {
     /// the validate-resolution / decode-consistency tests. Each chunk is:
     /// `[flags=0x01, ver_lo=0, ver_hi=1, comp=1, fmt=6, bw=8, bh=8,
     /// zlib(raw_pixels_le)]` — the wire format consumed by
-    /// `zmbv_core::ZmbzDecoder::decode` in the FH.2 streaming inflater.
+    /// `zmbc_core::ZmbzDecoder::decode` in the FH.2 streaming inflater.
     /// Body contains only raw RGB565 little-endian pixel bytes (no in-band
     /// flags byte; the decoder reads flags / preamble zmbc_out-of-band).
     /// Build a synthetic 16-bpp ZMBV keyframe chunk set for the
@@ -4748,7 +4751,7 @@ mod tests {
         assert_eq!(reader.header().width, w);
         assert_eq!(reader.header().height, h);
 
-        let mut decoder = zmbv_core::ZmbzDecoder::new(w, h, PixelFormat::Rgb565.bpp());
+        let mut decoder = zmbc_core::ZmbzDecoder::new(w, h, PixelFormat::Rgb565.bpp());
         for fi in 0..frame_count as usize {
             let block = reader.next_frame().unwrap().unwrap();
             assert_eq!(block.video_payload(), &video_frames[fi]);
@@ -4792,12 +4795,12 @@ mod tests {
             .map(|raw| raw_to_rgba(raw, 16, &[0u8; 768]))
             .collect();
 
-        let mut d1 = zmbv_core::ZmbzDecoder::new(64, 48, PixelFormat::Rgb565.bpp());
+        let mut d1 = zmbc_core::ZmbzDecoder::new(64, 48, PixelFormat::Rgb565.bpp());
         let p1: Vec<Vec<u8>> = frames
             .iter()
             .map(|f| d1.decode(f, CompressionType::Zlib).unwrap().pixels)
             .collect();
-        let mut d2 = zmbv_core::ZmbzDecoder::new(64, 48, PixelFormat::Rgb565.bpp());
+        let mut d2 = zmbc_core::ZmbzDecoder::new(64, 48, PixelFormat::Rgb565.bpp());
         let p2: Vec<Vec<u8>> = frames
             .iter()
             .map(|f| d2.decode(f, CompressionType::Zlib).unwrap().pixels)
@@ -5038,7 +5041,7 @@ mod tests {
             header.compression
         };
 
-        let mut decoder = zmbv_core::ZmbzDecoder::new_with_pixel_format(w, h, pixel_format);
+        let mut decoder = zmbc_core::ZmbzDecoder::new_with_pixel_format(w, h, pixel_format);
         // O.9b: the encoder writes per-GOP GopBlocks, not per-frame FrameBlocks.
         // Iterate over GOPs and decode each GOP's frames via decode_gop_atomic.
         let mut frame_idx: usize = 0;
@@ -5452,7 +5455,7 @@ mod tests {
         // decode_gop_atomic which walks per-frame boundaries from
         // keyframe_decompressed + the declared frame_count.
         let mut decoder =
-            zmbv_core::ZmbzDecoder::new_with_pixel_format(h.width, h.height, h.pixel_format);
+            zmbc_core::ZmbzDecoder::new_with_pixel_format(h.width, h.height, h.pixel_format);
         let mut frames_decoded: usize = 0;
         while let Some(block) = reader.next_frame().expect("next_frame") {
             match &block {
@@ -5572,7 +5575,7 @@ mod tests {
         assert_eq!(h.audio_codec, AudioCodec::None);
 
         let mut decoder =
-            zmbv_core::ZmbzDecoder::new_with_pixel_format(h.width, h.height, h.pixel_format);
+            zmbc_core::ZmbzDecoder::new_with_pixel_format(h.width, h.height, h.pixel_format);
         let mut frames_decoded: usize = 0;
         while let Some(block) = reader.next_frame().expect("next_frame read") {
             match &block {
@@ -5644,7 +5647,7 @@ mod tests {
     /// of `block.frame_count()` across all blocks.
     fn decode_all_frames_streaming(
         zmbc_path: &Path,
-    ) -> (usize, usize, Option<zmbv_core::DecodedFrame>) {
+    ) -> (usize, usize, Option<zmbc_core::DecodedFrame>) {
         let f = File::open(zmbc_path).expect("open .zmbc");
         let mut reader = ZmbcReader::new(f).expect("ZmbcReader::new");
         let header = reader.header();
@@ -5652,14 +5655,14 @@ mod tests {
         let h = header.height;
         let bpp = header.pixel_format.bpp();
         let compression = header.compression;
-        let mut decoder = zmbv_core::ZmbzDecoder::new(w, h, bpp);
+        let mut decoder = zmbc_core::ZmbzDecoder::new(w, h, bpp);
         // header borrow is dead now — safe to call next_frame()
         let mut gop_count = 0usize;
         let mut total_frames = 0usize;
         let mut last = None;
         while let Some(block) = reader.next_frame().expect("next_frame") {
             match &block {
-                zmbv_core::ContainerBlock::Frame(_f) => {
+                zmbc_core::ContainerBlock::Frame(_f) => {
                     last = Some(
                         decoder
                             .decode(block.video_payload(), compression)
@@ -5667,7 +5670,7 @@ mod tests {
                     );
                     total_frames += 1;
                 }
-                zmbv_core::ContainerBlock::Gop(g) => {
+                zmbc_core::ContainerBlock::Gop(g) => {
                     let n_minus_one = (g.frame_count as u32).saturating_sub(1);
                     let mut frames = decoder
                         .decode_gop_atomic(
@@ -5925,7 +5928,7 @@ mod tests {
     /// test source is a solid-red 16x16). Shared between the
     /// `ContainerBlock::Gop` and `ContainerBlock::Frame` match arms
     /// of `e2e_lavfi_pal8_pack_decode_round_trip`.
-    fn assert_red_frame(decoded: &zmbv_core::decode::DecodedFrame, h: &ZmbcHeader) {
+    fn assert_red_frame(decoded: &zmbc_core::decode::DecodedFrame, h: &ZmbcHeader) {
         assert_eq!(decoded.width, h.width);
         assert_eq!(decoded.height, h.height);
         // Every pixel should be red (R=255, G=0, B=0).
@@ -6012,7 +6015,7 @@ mod tests {
         assert!(h.frame_count >= 4, "expected at least 4 frames");
 
         let mut decoder =
-            zmbv_core::ZmbzDecoder::new_with_pixel_format(h.width, h.height, h.pixel_format);
+            zmbc_core::ZmbzDecoder::new_with_pixel_format(h.width, h.height, h.pixel_format);
         let mut frames_decoded: usize = 0;
         while let Some(block) = reader.next_frame().expect("next_frame") {
             // O.9b: each `next_frame()` returns a `ContainerBlock` —
@@ -6160,11 +6163,11 @@ mod tests {
         // pixel.
         let mut frame = frames[0].clone();
         let (sorted_palette, old_to_new) =
-            zmbv_core::encode::sort_palette_by_luma_with_map(&rgb_palette);
+            zmbc_core::encode::sort_palette_by_luma_with_map(&rgb_palette);
         remap_pal8_indices_in_place(&mut frame, &old_to_new);
 
         // ── 4) Encode the (luma-sorted) keyframe ──
-        let mut encoder = zmbv_core::ZmbzEncoder::new(
+        let mut encoder = zmbc_core::ZmbzEncoder::new(
             w as u16,
             h as u16,
             PixelFormat::Pal8,
@@ -6177,7 +6180,7 @@ mod tests {
 
         // ── 5) Decode and verify the sorted palette round-trips ──
         let mut decoder =
-            zmbv_core::ZmbzDecoder::new_with_pixel_format(w as u16, h as u16, PixelFormat::Pal8);
+            zmbc_core::ZmbzDecoder::new_with_pixel_format(w as u16, h as u16, PixelFormat::Pal8);
         let decoded = decoder
             .decode(&compressed, CompressionType::Zlib)
             .expect("decode must succeed");
@@ -6290,7 +6293,7 @@ mod tests {
 
         // ── Run production luma-sort + remap ──
         let (sorted_palette, old_to_new) =
-            zmbv_core::encode::sort_palette_by_luma_with_map(&original_palette);
+            zmbc_core::encode::sort_palette_by_luma_with_map(&original_palette);
         let mut remapped_frame = original_frame.clone();
         remap_pal8_indices_in_place(&mut remapped_frame, &old_to_new);
 

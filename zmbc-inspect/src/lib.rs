@@ -2,7 +2,7 @@
 //! zmbc-inspect — multiformat analyzer.
 //!
 //! Inspects:
-//! • `.zmbc` — modern ZMBC container (zmbv-core's `ZmbcReader` + `ZmbzDecoder`).
+//! • `.zmbc` — modern ZMBC container (zmbc-core's `ZmbcReader` + `ZmbzDecoder`).
 //! • `.avi` — legacy RIFF/AVI containing a DOSBox/FFmpeg ZMBV video stream
 //! (`avi::AviReader` + the self-contained `zmbv` decoder).
 //!

@@ -17,8 +17,8 @@ use report::{
     render_compare_html, render_html, ComparisonSide, FormatKind, OwnedFormatKind, Snapshot,
 };
 use stats::{summarize, FrameRecord, MotionStats};
+use zmbc_core::{ContainerBlock, ZmbcReader, ZmbzDecoder};
 use zmbv::Decoder;
-use zmbv_core::{ContainerBlock, ZmbcReader, ZmbzDecoder};
 
 const SNAPSHOT_SCALE: u32 = 4;
 
@@ -308,7 +308,7 @@ fn scan_zmbc(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, St
     // preserved across blocks because every GOP starts with a keyframe.
     let mut frame_idx = 0usize;
     for block in blocks {
-        let decoded_frames: Vec<zmbv_core::DecodedFrame> = match &block {
+        let decoded_frames: Vec<zmbc_core::DecodedFrame> = match &block {
             ContainerBlock::Frame(f) => {
                 // FrameBlock exposes `video_payload: Vec<u8>` as a FIELD.
                 let df = decoder
@@ -317,7 +317,7 @@ fn scan_zmbc(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, St
                 vec![df]
             }
             ContainerBlock::Gop(g) => {
-                // Pre-O.9b FrameBlock path uses `ZmbvDecoder::decode`; the GOP
+                // Pre-O.9b FrameBlock path uses `ZmbzDecoder::decode`; the GOP
                 // path uses `decode_gop_atomic` to unwrap the shared-zlib /
                 // shared-zstd dictionary without misinterpreting it as a
                 // single oversized per-frame chunk.

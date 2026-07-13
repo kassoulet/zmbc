@@ -12,7 +12,7 @@
 //!    the source byte-for-byte).
 //! 2. Re-encodes the first N frames through `zmbc-encoder pack`.
 //! 3. Decodes the resulting `.zmbc` back through the public
-//!    `SeekableZmbcReader` + `ZmbvDecoder` API.
+//!    `SeekableZmbcReader` + `ZmbzDecoder` API.
 //! 4. Compares every sampled frame pixel-exact against an ffmpeg
 //!    reference dump, either by inverse-mapping decoded RGBA back to
 //!    the source pixel format (RGB565, RGB555, XRGB8888) or by comparing
@@ -64,7 +64,7 @@ use crc32c::crc32c;
 // ── Fixtures under test ──────────────────────────────────────────────────
 //
 // Each entry specifies the fixture file name, the ffprobe pix_fmt string,
-// the ZMBC [`zmbv_core::PixelFormat`], compression modes to test, and
+// the ZMBC [`zmbc_core::PixelFormat`], compression modes to test, and
 // the keyframe interval (0 = default 500).
 //
 // `source_root` determines which directory the fixture is looked up in:
@@ -81,7 +81,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "mandelbrot_long_fixture.mkv",
         pix_fmt: "rgb565le",
-        pixel_format: zmbv_core::PixelFormat::Rgb565,
+        pixel_format: zmbc_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 0, // default (500)
         source_root: FixtureRoot::Generated,
@@ -89,7 +89,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "testsrc_long_fixture.mkv",
         pix_fmt: "rgb565le",
-        pixel_format: zmbv_core::PixelFormat::Rgb565,
+        pixel_format: zmbc_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
@@ -98,7 +98,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "testsrc_long_fixture.mkv",
         pix_fmt: "rgb565le",
-        pixel_format: zmbv_core::PixelFormat::Rgb565,
+        pixel_format: zmbc_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 1,
         source_root: FixtureRoot::Generated,
@@ -108,7 +108,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "squeezed_007.mkv",
         pix_fmt: "rgb565le",
-        pixel_format: zmbv_core::PixelFormat::Rgb565,
+        pixel_format: zmbc_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::AviRepack,
@@ -120,7 +120,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "dope_003.mkv",
         pix_fmt: "bgr0",
-        pixel_format: zmbv_core::PixelFormat::Xrgb8888,
+        pixel_format: zmbc_core::PixelFormat::Xrgb8888,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::AviRepack,
@@ -130,7 +130,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "pal8_testsrc_long_fixture.mkv",
         pix_fmt: "pal8",
-        pixel_format: zmbv_core::PixelFormat::Pal8,
+        pixel_format: zmbc_core::PixelFormat::Pal8,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
@@ -140,7 +140,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "1337.mkv",
         pix_fmt: "pal8",
-        pixel_format: zmbv_core::PixelFormat::Pal8,
+        pixel_format: zmbc_core::PixelFormat::Pal8,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::AviRepack,
@@ -149,7 +149,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "rgb555_testsrc_long_fixture.mkv",
         pix_fmt: "rgb555le",
-        pixel_format: zmbv_core::PixelFormat::Rgb555,
+        pixel_format: zmbc_core::PixelFormat::Rgb555,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
@@ -158,7 +158,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "vfr-ntsc_testsrc_long_fixture.mkv",
         pix_fmt: "rgb565le",
-        pixel_format: zmbv_core::PixelFormat::Rgb565,
+        pixel_format: zmbc_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
@@ -166,7 +166,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "vfr-5012_testsrc_long_fixture.mkv",
         pix_fmt: "rgb565le",
-        pixel_format: zmbv_core::PixelFormat::Rgb565,
+        pixel_format: zmbc_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
@@ -179,7 +179,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "bgr24_testsrc_long_fixture.mkv",
         pix_fmt: "bgr24",
-        pixel_format: zmbv_core::PixelFormat::Rgb888,
+        pixel_format: zmbc_core::PixelFormat::Rgb888,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
@@ -201,7 +201,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "testsrc_long_fixture.mkv",
         pix_fmt: "rgb565le",
-        pixel_format: zmbv_core::PixelFormat::Rgb565,
+        pixel_format: zmbc_core::PixelFormat::Rgb565,
         modes: &[0, 1],
         keyframe_interval: 600,
         source_root: FixtureRoot::Generated,
@@ -217,7 +217,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "xtal_004_long_fixture.mkv",
         pix_fmt: "bgr0",
-        pixel_format: zmbv_core::PixelFormat::Xrgb8888,
+        pixel_format: zmbc_core::PixelFormat::Xrgb8888,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
@@ -233,7 +233,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "pal8_vfr_testsrc_long_fixture.mkv",
         pix_fmt: "pal8",
-        pixel_format: zmbv_core::PixelFormat::Pal8,
+        pixel_format: zmbc_core::PixelFormat::Pal8,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
@@ -241,7 +241,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "rgb555_vfr_testsrc_long_fixture.mkv",
         pix_fmt: "rgb555le",
-        pixel_format: zmbv_core::PixelFormat::Rgb555,
+        pixel_format: zmbc_core::PixelFormat::Rgb555,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
@@ -249,7 +249,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         name: "rgb888_vfr_testsrc_long_fixture.mkv",
         pix_fmt: "bgr24",
-        pixel_format: zmbv_core::PixelFormat::Rgb888,
+        pixel_format: zmbc_core::PixelFormat::Rgb888,
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
@@ -283,7 +283,7 @@ struct FixtureSpec {
     name: &'static str,
     /// ffprobe pix_fmt string used for fixture probing.
     pix_fmt: &'static str,
-    pixel_format: zmbv_core::PixelFormat,
+    pixel_format: zmbc_core::PixelFormat,
     /// Compression modes to test (0 = zlib, 1 = zstd).
     modes: &'static [u8],
     /// Keyframe interval in frames. `0` = default (500).
@@ -308,7 +308,7 @@ impl FixtureSpec {
     /// inverse-map the decoded RGBA back for comparison.
     fn reference_pix_fmt(&self) -> &'static str {
         match self.pixel_format {
-            zmbv_core::PixelFormat::Pal8 => "rgba",
+            zmbc_core::PixelFormat::Pal8 => "rgba",
             _ => self.pix_fmt,
         }
     }
@@ -316,7 +316,7 @@ impl FixtureSpec {
     /// Number of bytes per reference frame (after ffmpeg extraction).
     fn reference_bytes_per_frame(&self, width: u16, height: u16) -> usize {
         match self.pixel_format {
-            zmbv_core::PixelFormat::Pal8 => width as usize * height as usize * 4, // RGBA
+            zmbc_core::PixelFormat::Pal8 => width as usize * height as usize * 4, // RGBA
             _ => width as usize * height as usize * self.pixel_format.bpp_bytes(),
         }
     }
@@ -360,7 +360,7 @@ fn report_path() -> PathBuf {
         .join("e2e_lossless_report.html")
 }
 
-// ── Per-test-process temp dir (mirror of zmbv-core's TestTempDir) ────────
+// ── Per-test-process temp dir (mirror of zmbc-core's TestTempDir) ────────
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -639,14 +639,14 @@ struct DecodedFrameMeta {
 fn decode_zmbc_audio_pcm(zmbc_path: &Path, bits_per_sample: u8) -> Vec<u8> {
     use claxon::FlacReader;
     use std::io::Cursor;
-    use zmbv_core::{ContainerBlock, SeekableZmbcReader, ZmbcReader};
+    use zmbc_core::{ContainerBlock, SeekableZmbcReader, ZmbcReader};
 
-    let header_and_blocks: (zmbv_core::ZmbzHeader, Vec<zmbv_core::ContainerBlock>) =
+    let header_and_blocks: (zmbc_core::ZmbzHeader, Vec<zmbc_core::ContainerBlock>) =
         match std::fs::File::open(zmbc_path) {
             Ok(f) => match SeekableZmbcReader::new(f) {
                 Ok(mut reader) => {
                     let hdr = reader.header().clone();
-                    let mut blocks: Vec<zmbv_core::ContainerBlock> = Vec::new();
+                    let mut blocks: Vec<zmbc_core::ContainerBlock> = Vec::new();
                     while let Ok(Some(block)) = reader.next_frame() {
                         blocks.push(block);
                     }
@@ -656,7 +656,7 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path, bits_per_sample: u8) -> Vec<u8> {
                     Ok(f2) => match ZmbcReader::new(f2) {
                         Ok(mut reader) => {
                             let hdr = reader.header().clone();
-                            let mut blocks: Vec<zmbv_core::ContainerBlock> = Vec::new();
+                            let mut blocks: Vec<zmbc_core::ContainerBlock> = Vec::new();
                             while let Ok(Some(block)) = reader.next_frame() {
                                 blocks.push(block);
                             }
@@ -685,7 +685,7 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path, bits_per_sample: u8) -> Vec<u8> {
                 if !g.audio.gop_audio_payload.is_empty() {
                     audio_gop_count += 1;
                     let cap = g.audio.gop_audio_uncompressed as usize;
-                    match zmbv_core::decompress(&g.audio.gop_audio_payload, compression, cap) {
+                    match zmbc_core::decompress(&g.audio.gop_audio_payload, compression, cap) {
                         Ok(decompressed) => match FlacReader::new(Cursor::new(&decompressed)) {
                             Ok(mut flac_reader) => {
                                 let _info = flac_reader.streaminfo();
@@ -763,14 +763,14 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path, bits_per_sample: u8) -> Vec<u8> {
 }
 
 /// Walk every ContainerBlock in `.zmbc` and decode to RGBA in frame order.
-fn decode_all_frames(zmbc_path: &Path) -> (zmbv_core::ZmbzHeader, Vec<DecodedFrameMeta>) {
-    use zmbv_core::{ContainerBlock, SeekableZmbcReader, ZmbvDecoder};
+fn decode_all_frames(zmbc_path: &Path) -> (zmbc_core::ZmbzHeader, Vec<DecodedFrameMeta>) {
+    use zmbc_core::{ContainerBlock, SeekableZmbcReader, ZmbzDecoder};
 
     let f = std::fs::File::open(zmbc_path).expect("open .zmbc");
     let mut reader = SeekableZmbcReader::new(f).expect("parse .zmbc header");
     let header = reader.header().clone();
     let mut decoder =
-        ZmbvDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+        ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
 
     let mut out: Vec<DecodedFrameMeta> = Vec::with_capacity(header.frame_count as usize);
     let mut frame_idx: u32 = 0;
@@ -899,19 +899,19 @@ fn rgba_to_bgr24(rgba: &[u8]) -> Vec<u8> {
 /// comparison against the reference. For pal8, the decoded RGBA is
 /// already in the comparison domain (RGBA direct compare).
 ///
-/// Exhaustive over [`zmbv_core::PixelFormat`] (Pal8 / Rgb555 / Rgb565 /
+/// Exhaustive over [`zmbc_core::PixelFormat`] (Pal8 / Rgb555 / Rgb565 /
 /// Rgb888 / Xrgb8888): adding a new pixel-format variant will fail
 /// to compile here, which is the right enforcement (better than a
 /// runtime panic in the e2e test). All five current variants are
 /// covered.
-fn inverse_map_rgba(rgba: &[u8], pixel_format: zmbv_core::PixelFormat) -> Vec<u8> {
+fn inverse_map_rgba(rgba: &[u8], pixel_format: zmbc_core::PixelFormat) -> Vec<u8> {
     match pixel_format {
-        zmbv_core::PixelFormat::Rgb565 => rgba_to_rgb565le(rgba),
-        zmbv_core::PixelFormat::Rgb555 => rgba_to_rgb555le(rgba),
-        zmbv_core::PixelFormat::Xrgb8888 => rgba_to_bgra_xrgb(rgba),
-        zmbv_core::PixelFormat::Rgb888 => rgba_to_bgr24(rgba),
+        zmbc_core::PixelFormat::Rgb565 => rgba_to_rgb565le(rgba),
+        zmbc_core::PixelFormat::Rgb555 => rgba_to_rgb555le(rgba),
+        zmbc_core::PixelFormat::Xrgb8888 => rgba_to_bgra_xrgb(rgba),
+        zmbc_core::PixelFormat::Rgb888 => rgba_to_bgr24(rgba),
         // Pal8: compare RGBA directly — no inverse mapping needed.
-        zmbv_core::PixelFormat::Pal8 => rgba.to_vec(),
+        zmbc_core::PixelFormat::Pal8 => rgba.to_vec(),
     }
 }
 
@@ -954,7 +954,7 @@ struct FrameCheck {
 /// formats, inverse-map decoded RGBA back to the source pixel format
 /// first. For pal8, compare RGBA directly.
 fn pixel_compare(
-    pixel_format: zmbv_core::PixelFormat,
+    pixel_format: zmbc_core::PixelFormat,
     decoded_rgba: &[u8],
     reference_raw: &[u8],
 ) -> FrameCheck {
@@ -1305,7 +1305,7 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
             // others it's the source pix_fmt.
             let ref_pix_fmt = spec.reference_pix_fmt();
             let ref_bytes_per_frame = spec.reference_bytes_per_frame(dims.width, dims.height);
-            let all_raw = extract_all_raw_frames(&clipped_path, ref_pix_fmt);
+            let all_raw = extract_all_raw_frames(&clipped_path, ref_pix_fmt, tmp.path());
             let raw_expected_len = ref_bytes_per_frame * ENCODE_WINDOW_FRAMES as usize;
             assert_eq!(
                 all_raw.len(),
@@ -1315,7 +1315,7 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
                 raw_expected_len,
                 ENCODE_WINDOW_FRAMES
             );
-            let png_dir = render_all_reference_pngs(&clipped_path, ref_pix_fmt);
+            let png_dir = render_all_reference_pngs(&clipped_path, ref_pix_fmt, tmp.path());
 
             let mut fixture_pass = true;
             let mut fixture_compared = 0usize;
@@ -1357,8 +1357,6 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
                 });
             }
 
-            let _ = std::fs::remove_dir_all(&png_dir);
-
             // ── Audio PCM comparison (per-frame byte-exact, §3.3) ────────
             // For fixtures with an audio track: extract source PCM at
             // native bit depth, decode the .zmbc's audio via the FLAC
@@ -1366,7 +1364,7 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
             // byte-exact using R.8 floor math (`cumulative_samples`).
             // FLAC is lossless, so end-to-end must round-trip
             // byte-identical PCM at the source's native bits.
-            if header.audio_codec != zmbv_core::AudioCodec::None {
+            if header.audio_codec != zmbc_core::AudioCodec::None {
                 if let Some((sr, ch, bits)) = probe_audio_params(&clipped_path) {
                     let bytes_per_sample = (bits / 8) as usize;
                     let channels = ch as usize;
@@ -1374,7 +1372,7 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
                         "[e2e-lossless] {label}: audio PCM comparison ({} Hz, {} ch, {}-bit, {} B/sample)",
                         sr, ch, bits, bytes_per_sample
                     );
-                    let source_pcm = extract_source_pcm(&clipped_path, sr, ch, bits);
+                    let source_pcm = extract_source_pcm(&clipped_path, sr, ch, bits, tmp.path());
                     let decoded_pcm = decode_zmbc_audio_pcm(&zmbc_path, bits);
 
                     let src_total_samples = source_pcm.len() / (bytes_per_sample * channels);
@@ -1391,7 +1389,7 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
                         let mut audio_pass = true;
                         let fr = header.framerate;
                         for frame_n in 0..ENCODE_WINDOW_FRAMES as usize {
-                            let sample_start = zmbv_core::cumulative_samples(frame_n, fr, sr);
+                            let sample_start = zmbc_core::cumulative_samples(frame_n, fr, sr);
                             // ffmpeg's `-frames:v 30` clips source audio at
                             // FLAC-frame boundaries, so src_total_samples
                             // may be < cumulative_samples(N+1) for higher N.
@@ -1410,7 +1408,7 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
                                 );
                                 break;
                             }
-                            let sample_end = zmbv_core::cumulative_samples(frame_n + 1, fr, sr)
+                            let sample_end = zmbc_core::cumulative_samples(frame_n + 1, fr, sr)
                                 .min(src_total_samples);
                             let byte_start = sample_start * channels * bytes_per_sample;
                             let byte_end = sample_end * channels * bytes_per_sample;
@@ -1544,10 +1542,10 @@ fn extract_source_pcm(
     sample_rate: u32,
     channels: u8,
     bits_per_sample: u8,
+    temp_dir: &Path,
 ) -> Vec<u8> {
-    let suffix = std::env::temp_dir().join(format!(
-        "e2e_lossless_pcm_{}_{}.bin",
-        std::process::id(),
+    let suffix = temp_dir.join(format!(
+        "e2e_lossless_pcm_{}.bin",
         TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let (codec, format) = match bits_per_sample {
@@ -1585,10 +1583,9 @@ fn extract_source_pcm(
 
 /// Extract ALL source frames linearly to a single raw file, bypassing
 /// ffmpeg's `select='eq(n,N)'` filter which DROPS ZMBV temporal state.
-fn extract_all_raw_frames(fixture: &Path, pix_fmt: &str) -> Vec<u8> {
-    let suffix = std::env::temp_dir().join(format!(
-        "e2e_lossless_raw_batch_{}_{}.bin",
-        std::process::id(),
+fn extract_all_raw_frames(fixture: &Path, pix_fmt: &str, temp_dir: &Path) -> Vec<u8> {
+    let suffix = temp_dir.join(format!(
+        "e2e_lossless_raw_batch_{}.bin",
         TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let mut cmd = Command::new("ffmpeg");
@@ -1611,10 +1608,9 @@ fn extract_all_raw_frames(fixture: &Path, pix_fmt: &str) -> Vec<u8> {
 }
 
 /// Render the full source to a numbered-PNG directory via a single ffmpeg call.
-fn render_all_reference_pngs(fixture: &Path, _pix_fmt: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "e2e_lossless_pngs_{}_{}",
-        std::process::id(),
+fn render_all_reference_pngs(fixture: &Path, _pix_fmt: &str, temp_dir: &Path) -> PathBuf {
+    let dir = temp_dir.join(format!(
+        "e2e_lossless_pngs_{}",
         TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("create PNG dir");

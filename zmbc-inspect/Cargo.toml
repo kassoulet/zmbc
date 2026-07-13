@@ -5,7 +5,7 @@ edition = "2021"
 description = "Multiformat inspection tool — ZMBC, legacy ZMBV-in-AVI, and side-by-side compare across formats. Emits HTML reports with frame-size stats, decoded snapshots, and motion-block overlays."
 
 [dependencies]
-zmbv-core = { path = "../zmbv-core" }
+zmbc-core = { path = "../zmbc-core" }
 clap = { version = "4", features = ["derive"] }
 png = "0.17"
 base64 = "0.22"

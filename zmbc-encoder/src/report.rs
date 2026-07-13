@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-use zmbv_core::{CompressionType, PixelFormat, SeekableZmbcReader};
+use zmbc_core::{CompressionType, PixelFormat, SeekableZmbcReader};
 
 /// Probe-derived stats about the input source (captured BEFORE encode).
 /// All `Option<…>` fields correspond to ffprobe's `-show_entries`
@@ -142,7 +142,7 @@ pub struct OutputStats {
     /// on-disk lead-in (frame_count + gop_video_compressed). Empty
     /// when the encoder was run with `--no-footer-index` or when
     /// the file was written without a footer.
-    pub per_gop_stats: Vec<zmbv_core::GopStat>,
+    pub per_gop_stats: Vec<zmbc_core::GopStat>,
     /// Display aspect ratio (PAR) stamped into the.zmbc header at
     /// write time (T.8 — closed enum: 0x00 = square 1:1, 0x01 = 4:3
     /// stretched for DOS captures). Always populated from the parsed
@@ -442,7 +442,7 @@ fn render_output_section(output: &OutputStats) -> String {
     out
 }
 
-fn render_per_gop_section(per_gop_stats: &[zmbv_core::GopStat]) -> String {
+fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     let mut out = String::new();
     out.push_str("<h2 id=\"per-gop\">Per-GOP Frame Size</h2>\n");
     out.push_str("<p class=\"legend\">Per-GOP video size divided by the GOP's frame count, derived from each GopBlock lead-in. The trailing GOP often has a different frame count than the rest, so the per-GOP lead-in read is used (NOT the wrong ceiling-div derivation <code>declared_frames / entries.len()</code>).</p>\n");
@@ -675,13 +675,13 @@ fn compression_name(c: CompressionType) -> &'static str {
 }
 
 /// Human-readable label for the closed enum
-/// [`zmbv_core::header::display_aspect_ratio`] byte. The byte value
+/// [`zmbc_core::header::display_aspect_ratio`] byte. The byte value
 /// is shown in parentheses so an audit reader sees exactly what was
 /// stamped on disk and isn't misled by the surrounding verbosity.
 fn aspect_ratio_label(par: u8) -> &'static str {
     match par {
-        zmbv_core::PAR_SQUARE => "1:1 square (PAR_SQUARE, 0x00)",
-        zmbv_core::PAR_4_3 => "4:3 stretched (PAR_4_3, 0x01)",
+        zmbc_core::PAR_SQUARE => "1:1 square (PAR_SQUARE, 0x00)",
+        zmbc_core::PAR_4_3 => "4:3 stretched (PAR_4_3, 0x01)",
         _ => "unknown", // header reader rejects this; defensive only.
     }
 }
@@ -692,8 +692,8 @@ fn aspect_ratio_label(par: u8) -> &'static str {
 /// Returns `(display_w, display_h, ratio_label)`.
 fn display_dimensions(width: u16, height: u16, par: u8) -> (u32, u32, String) {
     match par {
-        zmbv_core::PAR_SQUARE => (width as u32, height as u32, "1:1".to_string()),
-        zmbv_core::PAR_4_3 => {
+        zmbc_core::PAR_SQUARE => (width as u32, height as u32, "1:1".to_string()),
+        zmbc_core::PAR_4_3 => {
             // 4/3 stretch — multiply pixel width by 4/3, pixel height
             // by 3/3 (i.e., unchanged). For 320×200 → ~427×200 (~2.13:1
             // display), for 640×400 → ~853×400. The ratio is the
@@ -800,7 +800,7 @@ mod tests {
                 mean_kf_size_bytes: None,
                 mean_df_size_bytes: None,
                 per_gop_stats: vec![],
-                display_aspect_ratio: zmbv_core::PAR_SQUARE,
+                display_aspect_ratio: zmbc_core::PAR_SQUARE,
             },
             conversion: ConversionStats {
                 frames: 618,
@@ -1016,9 +1016,9 @@ mod tests {
 
         // Non-empty case: 3 GOPs of varying size.
         ctx.output.per_gop_stats = vec![
-            zmbv_core::GopStat::new(600, 30_000),
-            zmbv_core::GopStat::new(600, 45_000),
-            zmbv_core::GopStat::new(123, 9_000), // trailing GOP, smaller
+            zmbc_core::GopStat::new(600, 30_000),
+            zmbc_core::GopStat::new(600, 45_000),
+            zmbc_core::GopStat::new(123, 9_000), // trailing GOP, smaller
         ];
         let html = render_report_html(&ctx);
         assert!(
@@ -1052,7 +1052,7 @@ mod tests {
         let mut ctx = make_full_layout_ctx();
         // Generate 60 GOPs ~ten frames each, ~1 KiB each.
         ctx.output.per_gop_stats = (0..60)
-            .map(|i| zmbv_core::GopStat::new(10, 1_000 + i as u32))
+            .map(|i| zmbc_core::GopStat::new(10, 1_000 + i as u32))
             .collect();
         let html = render_report_html(&ctx);
         // Must show 60 GOPs in the aggregate count.
@@ -1076,10 +1076,10 @@ mod tests {
     /// `aspect_ratio_label` returns the human-readable label for the closed PAR enum. The label includes the byte value in parentheses so an audit reader can cross-check the on-disk stamp without leaving the report.
     #[test]
     fn aspect_ratio_label_pins_byte_value_per_label() {
-        assert!(aspect_ratio_label(zmbv_core::PAR_SQUARE).contains("1:1"));
-        assert!(aspect_ratio_label(zmbv_core::PAR_SQUARE).contains("0x00"));
-        assert!(aspect_ratio_label(zmbv_core::PAR_4_3).contains("4:3"));
-        assert!(aspect_ratio_label(zmbv_core::PAR_4_3).contains("0x01"));
+        assert!(aspect_ratio_label(zmbc_core::PAR_SQUARE).contains("1:1"));
+        assert!(aspect_ratio_label(zmbc_core::PAR_SQUARE).contains("0x00"));
+        assert!(aspect_ratio_label(zmbc_core::PAR_4_3).contains("4:3"));
+        assert!(aspect_ratio_label(zmbc_core::PAR_4_3).contains("0x01"));
         // Defensive branch for an unknown value (header reader
         // rejects this, but the helper shouldn't panic).
         assert_eq!(aspect_ratio_label(0x77), "unknown");
@@ -1088,15 +1088,15 @@ mod tests {
     /// `display_dimensions` correctly applies the 4/3 stretch for PAR_4_3 (320×200 → ~427×200) and passes through unchanged for PAR_SQUARE.
     #[test]
     fn display_dimensions_applies_4_3_stretch_for_par_4_3() {
-        let (dw, dh, ratio) = display_dimensions(320, 200, zmbv_core::PAR_SQUARE);
+        let (dw, dh, ratio) = display_dimensions(320, 200, zmbc_core::PAR_SQUARE);
         assert_eq!(dw, 320);
         assert_eq!(dh, 200);
         assert_eq!(ratio, "1:1");
-        let (dw, dh, ratio) = display_dimensions(320, 200, zmbv_core::PAR_4_3);
+        let (dw, dh, ratio) = display_dimensions(320, 200, zmbc_core::PAR_4_3);
         assert_eq!(dw, 427);
         assert_eq!(dh, 200);
         assert!(ratio.contains("2.135"), "ratio = {ratio}");
-        let (dw, dh, _ratio) = display_dimensions(640, 400, zmbv_core::PAR_4_3);
+        let (dw, dh, _ratio) = display_dimensions(640, 400, zmbc_core::PAR_4_3);
         assert_eq!(dw, 853);
         assert_eq!(dh, 400);
     }
@@ -1113,7 +1113,7 @@ mod tests {
         // PAR_4_3 + height=0: dw is still computable (width × 4/3),
         // but the ratio short-circuits to "?" because dw/dh = 427/0
         // would be ±inf.
-        let (dw, dh, ratio) = display_dimensions(320, 0, zmbv_core::PAR_4_3);
+        let (dw, dh, ratio) = display_dimensions(320, 0, zmbc_core::PAR_4_3);
         assert_eq!(dw, 427, "320 × 4/3 = 426.67, rounded = 427");
         assert_eq!(dh, 0);
         assert_eq!(
@@ -1124,7 +1124,7 @@ mod tests {
         // PAR_4_3 + both zero: same "?" short-circuit; dw is 0
         // because 0 × 4/3 = 0 (rounded). The 0/0 case is the one
         // that would have produced NaN before the guard existed.
-        let (dw, dh, ratio) = display_dimensions(0, 0, zmbv_core::PAR_4_3);
+        let (dw, dh, ratio) = display_dimensions(0, 0, zmbc_core::PAR_4_3);
         assert_eq!(dw, 0);
         assert_eq!(dh, 0);
         assert_eq!(
@@ -1135,7 +1135,7 @@ mod tests {
         // Sanity: the non-degenerate PAR_4_3 path is unaffected by
         // the guard. If this assertion fails, the guard or the
         // rounding drifted, not just the degenerate case.
-        let (_dw, _dh, ratio) = display_dimensions(320, 200, zmbv_core::PAR_4_3);
+        let (_dw, _dh, ratio) = display_dimensions(320, 200, zmbc_core::PAR_4_3);
         assert_ne!(
             ratio, "?",
             "PAR_4_3 + dh>0 must produce a real ratio, got {ratio}"
@@ -1147,7 +1147,7 @@ mod tests {
     fn render_input_section_par_row_handles_all_three_cases() {
         // Case 1: source had PAR info (PAR_4_3, 320×200 DOS).
         let mut ctx = make_full_layout_ctx();
-        ctx.input.display_aspect_ratio = Some(zmbv_core::PAR_4_3);
+        ctx.input.display_aspect_ratio = Some(zmbc_core::PAR_4_3);
         let html = render_report_html(&ctx);
         assert!(
             html.contains("4:3 stretched (PAR_4_3, 0x01)"),
@@ -1159,7 +1159,7 @@ mod tests {
         );
 
         // Case 2: source had PAR info (PAR_SQUARE).
-        ctx.input.display_aspect_ratio = Some(zmbv_core::PAR_SQUARE);
+        ctx.input.display_aspect_ratio = Some(zmbc_core::PAR_SQUARE);
         let html = render_report_html(&ctx);
         assert!(
             html.contains("1:1 square (PAR_SQUARE, 0x00)"),
@@ -1184,7 +1184,7 @@ mod tests {
     fn render_output_section_par_row_uses_header_byte() {
         // Output with PAR_4_3 (DOS 320×200 capture, header stamped 0x01).
         let mut ctx = make_full_layout_ctx();
-        ctx.output.display_aspect_ratio = zmbv_core::PAR_4_3;
+        ctx.output.display_aspect_ratio = zmbc_core::PAR_4_3;
         let html = render_report_html(&ctx);
         assert!(
             html.contains("4:3 stretched (PAR_4_3, 0x01)"),
@@ -1196,7 +1196,7 @@ mod tests {
         );
 
         // Output with PAR_SQUARE (modern 320×240 capture, header stamped 0x00).
-        ctx.output.display_aspect_ratio = zmbv_core::PAR_SQUARE;
+        ctx.output.display_aspect_ratio = zmbc_core::PAR_SQUARE;
         let html = render_report_html(&ctx);
         assert!(
             html.contains("1:1 square (PAR_SQUARE, 0x00)"),
@@ -1247,7 +1247,7 @@ mod tests {
                 mean_kf_size_bytes: None,
                 mean_df_size_bytes: None,
                 per_gop_stats: vec![],
-                display_aspect_ratio: zmbv_core::PAR_SQUARE,
+                display_aspect_ratio: zmbc_core::PAR_SQUARE,
             },
             conversion: ConversionStats {
                 frames: 1323,
@@ -1351,10 +1351,10 @@ pub fn build_context(
         framerate_num: header.framerate.num,
         framerate_den: header.framerate.den,
         audio_codec: match header.audio_codec {
-            zmbv_core::AudioCodec::None => "None",
-            zmbv_core::AudioCodec::Flac => "FLAC",
-            zmbv_core::AudioCodec::Pcm => "PCM",
-            zmbv_core::AudioCodec::Opus => "Opus",
+            zmbc_core::AudioCodec::None => "None",
+            zmbc_core::AudioCodec::Flac => "FLAC",
+            zmbc_core::AudioCodec::Pcm => "PCM",
+            zmbc_core::AudioCodec::Opus => "Opus",
         }
         .to_string(),
         audio_sample_rate: header.audio_sample_rate,

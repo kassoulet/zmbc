@@ -1,0 +1,53 @@
+{
+  "$schema": "./manifest.schema.json",
+  "version": 1,
+  "title": "zmbv.tv Archive",
+  "description": "A curated selection of pixel-perfect demoscene and DOS captures.",
+  "baseUrl": "./",
+  "entries": [
+    {
+      "url": "captures/doom-shareware.zmbc",
+      "title": "DOOM Shareware — E1M1",
+      "description": "Classic 320x200 DOS shooter intro, 70 Hz.",
+      "thumbnail": "captures/doom-shareware-thumb.png",
+      "tags": ["gaming", "fps", "dos"],
+      "width": 320,
+      "height": 200,
+      "frameCount": 3500,
+      "framerateNum": 70,
+      "framerateDen": 1,
+      "pixelFormat": 8,
+      "compression": 0,
+      "audioCodec": 1
+    },
+    {
+      "url": "captures/second-reality.zmbc",
+      "title": "Second Reality",
+      "description": "Future Crew demoscene classic, captured losslessly.",
+      "thumbnail": "captures/second-reality-thumb.png",
+      "tags": ["demoscene", "dos", "classic"],
+      "width": 320,
+      "height": 200,
+      "frameCount": 7200,
+      "framerateNum": 60,
+      "framerateDen": 1,
+      "pixelFormat": 32,
+      "compression": 1,
+      "audioCodec": 1
+    },
+    {
+      "url": "captures/pal8-test.zmbc",
+      "title": "PAL8 Test Pattern",
+      "description": "256-colour palette-mode capture used for conformance testing.",
+      "tags": ["test", "pal8"],
+      "width": 256,
+      "height": 256,
+      "frameCount": 300,
+      "framerateNum": 30,
+      "framerateDen": 1,
+      "pixelFormat": 8,
+      "compression": 0,
+      "audioCodec": 0
+    }
+  ]
+}

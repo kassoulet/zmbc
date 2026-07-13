@@ -1,0 +1,23 @@
+{
+  "name": "zmbc-web-player",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "build:wasm": "cd .. && /home/gautier/.cargo/bin/wasm-pack build zmbc-server --target web --out-dir zmbc-web-player/pkg",
+    "build:wasm-dev": "cd .. && /home/gautier/.cargo/bin/wasm-pack build zmbc-server --dev --target web --out-dir zmbc-web-player/pkg-dev",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zmbc-server": "file:./pkg"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.1",
+    "typescript": "^7.0",
+    "vite": "^8.1.4",
+    "vitest": "^4.1.10"
+  }
+}

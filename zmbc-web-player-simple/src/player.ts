@@ -7,6 +7,42 @@ import { Renderer } from "./renderer";
 import { CRTPreset } from "./shaders";
 import JSZip from "jszip";
 
+// ── Audio ─────────────────────────────────────────────────────────────
+
+class AudioPlayer {
+  private ctx: AudioContext | null = null;
+
+  private ensureCtx(): AudioContext {
+    if (!this.ctx) this.ctx = new AudioContext();
+    return this.ctx;
+  }
+
+  /** Decode and play raw FLAC bytes. Chrome/Firefox/Safari all support FLAC.
+   *  Returns immediately; audio plays asynchronously. */
+  play(flacBytes: Uint8Array, opts?: { when?: number }): void {
+    const ctx = this.ensureCtx();
+    if (ctx.state === "suspended") ctx.resume();
+    // Slice the correct byte range from the underlying buffer.
+    const buf = flacBytes.buffer.slice(
+      flacBytes.byteOffset,
+      flacBytes.byteOffset + flacBytes.byteLength,
+    ) as ArrayBuffer;
+    ctx.decodeAudioData(buf)
+      .then((ab) => {
+        const src = ctx.createBufferSource();
+        src.buffer = ab;
+        src.connect(ctx.destination);
+        src.start(opts?.when ?? 0);
+      })
+      .catch(() => { /* ignore decode errors */ });
+  }
+
+  close(): void {
+    this.ctx?.close();
+    this.ctx = null;
+  }
+}
+
 // ── Playlist types ──────────────────────────────────────────────────────
 
 interface PlaylistTrack {
@@ -29,6 +65,13 @@ export class Player {
 
   /** Prevents overlapping showFrame calls during seeks (streaming mode). */
   private pendingShowFrame: Promise<void> = Promise.resolve();
+
+  // ── Audio ──────────────────────────────────────────────────────────
+
+  private audio = new AudioPlayer();
+  /** Reference to the last-played audio buffer to avoid replaying the
+   *  same GOP's audio on every queued frame. */
+  private _lastAudioPlayed: Uint8Array | null = null;
 
   // ── Playlist state ──────────────────────────────────────────────────
 
@@ -481,6 +524,13 @@ export class Player {
       this.renderer.uploadFrame(pixels, this.header.width, this.header.height);
       this.scrubber.value = String(index);
       this.frameInfo.textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
+
+      // Play audio from the most recent GOP block if available and new.
+      const audio = this.decoder.lastAudio;
+      if (audio && audio !== this._lastAudioPlayed) {
+        this._lastAudioPlayed = audio;
+        this.audio.play(audio);
+      }
     } catch (e: any) {
       this.setStatus(`Decode error: ${e.message}`);
     }

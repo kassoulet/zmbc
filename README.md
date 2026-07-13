@@ -178,7 +178,7 @@ cargo run -p zmbc-player --release -- demo.zmbc
 
 ## The crates
 
-### `zmbv-core`
+### `zmbc-core`
 
 Shared library at the bottom of the dependency graph. Exposes:
 
@@ -240,7 +240,7 @@ on every intermediate seek call.
 ### `zmbc-server`
 
 `wasm-bindgen` bindings for the browser decoder (`target: wasm32-unknown-unknown`).
-Exposes a stateful `ZmbcWasmDecoder` that keeps `zmbv-core`'s decoder warm
+Exposes a stateful `ZmbcWasmDecoder` that keeps `zmbc-core`'s decoder warm
 across calls so each range-requested GOP block decodes without a fullre-init. **Currently the browser shell (`zmbc-web-player-simple/`) still full-file-fetches the `.zmbc`** (`bpp` is hardcoded to 16 in `zmbc-web-player-simple/src/decoder.ts`); the design target is
 `Content-Range` trailer → footer index → nearest prior keyframe →
 forward-decode, tracked in `` FH.4. The Vite + TypeScript shell in

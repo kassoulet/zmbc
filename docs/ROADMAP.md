@@ -54,7 +54,7 @@ delta-chain 920299d + per-pixel VFR coverage + xtal_004 fixture-extend).
 Extended `e2e_lossless_round_trip.rs` to cover 13 scenarios across
 5 pixel formats (RGB565 / RGB555 / RGB888 / XRGB8888 / Pal8), 2 compression
 modes (zlib / zstd), K=1 all-intra + K=600 long-GOP, and per-frame audio
-PCM bit-exact verification via `zmbv_core::cumulative_samples()` lockstep:
+PCM bit-exact verification via `zmbc_core::cumulative_samples()` lockstep:
 
 | Pixel format    | Mode 0 (zlib) | Mode 1 (zstd) | K=1 | K=600 |
 |---|---|---|---|---|
@@ -167,15 +167,7 @@ the lockstep A/V math from R.8.
 Decide whether a small tags block (title, author, capture date) is worth 
 the extra bytes. Storage is zstd json before footer.
 
-### 6.10 Investigate XOR → subtraction in delta encoding (or try both on keep-best)
-
-**Status:** [ ] open
-
-The current delta encoding uses XOR between consecutive raw frames.
-Investigate whether plain subtraction (with signed residual) compresses
-better under zlib/zstd for real capture content. If neither is strictly
-better, try both per frame/GOP and keep whichever produces the smaller
-encoded block.
+### 6.7 Store the number of the keyframe to use as screenshot.
 
 ### 6.9 YouTube-like video index / player (separate crate)
 Create a new crate/package `zmbc-web-player` (or similar) that provides a
@@ -196,6 +188,8 @@ with `manifest.json`-driven browse grid, hash-router, deep-linkable
 `zmbc-web-player-simple`. Remaining: real thumbnails, streaming/range-request
 adoption, and Cloudflare Pages deployment.
 
+
+
 ---
 
 ## 7. Cross-references — How this file relates to the rest
@@ -207,3 +201,8 @@ adoption, and Cloudflare Pages deployment.
 | [`ARCHITECTURE.md`](../ARCHITECTURE.md) | Engineer-onboarding design doc. | §8 "Open architectural issues" — see [`Recently Landed`](#recently-landed-audit-trail) for the resolved-and-removed §0/§1 entries. |
 | [`SPEC.md`](../SPEC.md) | The rules + the requirements. | §3 / §4.1 wording fix landed in commit `223b17c`. |
 | [`docs/FORMAT.md`](./FORMAT.md) | Byte-by-byte container spec. | §6 (max-dim rule, commit `2111bc5`) + the "pass-through" wording fix (commit `223b17c`; git log 223b17c --oneline). |
+
+## Format Constants Reference
+
+The `.zmbc` container (Version 1) uses: 40-byte header with ZMBZ magic,
+max dimension 8192 pixels, 27-byte GOP lead-in, 16-byte trailer.

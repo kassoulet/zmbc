@@ -119,6 +119,26 @@ jobs:
         # target compiles, and every test passes.
         run: cargo test --workspace
 
+      - name: Install wasm-pack and wasm32 target for wasm-bindgen-test
+        # T.5a: Close the wasm-bindgen-test CI gap. The zmbc-server
+        # crate has a comprehensive wasm_tests module (streaming
+        # decoder edge cases, multi-GOP frame-walk regression tests,
+        # no-buffer sequential-decode panic guards) guarded by
+        # #[cfg(target_arch = "wasm32")], but these were never
+        # exercised in CI — only the native tests (cargo test) ran.
+        # wasm-pack installs via the community curl-based bootstrap
+        # script; we pin to a known-good version for reproducibility.
+        run: |
+          curl -sSfL https://rustwasm.github.io/wasm-pack/installer/init.sh \
+            | sh -s -- -f -v 0.13.1
+          rustup target add wasm32-unknown-unknown
+
+      - name: Run wasm-bindgen-test (zmbc-server)
+        working-directory: zmbc-server
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          wasm-pack test --node
+
       - name: Generate test fixtures for verify-all e2e test
         # Create a tiny 2-frame rgb565le video via ffmpeg's built-in
         # `color` source, then encode it with zmbc-encoder in both

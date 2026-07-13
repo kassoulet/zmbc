@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-use zmbv_core::{AudioCodec, CompressionType, PixelFormat, ZmbcHeader};
+use zmbc_core::{AudioCodec, CompressionType, PixelFormat, ZmbcHeader};
 
 use crate::avi::AviInfo;
 use crate::stats::{FrameRecord, Summary};
@@ -239,7 +239,7 @@ fn render_format_table(fmt: FormatKind<'_>) -> String {
     match fmt {
         FormatKind::Zmbc { header } => {
             out.push_str(&row("Magic", "ZMBC".to_string()));
-            out.push_str(&row("Version", format!("{}", zmbv_core::VERSION)));
+            out.push_str(&row("Version", format!("{}", zmbc_core::VERSION)));
             out.push_str(&row(
                 "Resolution",
                 format!("{}x{}", header.width, header.height),

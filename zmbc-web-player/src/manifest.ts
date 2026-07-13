@@ -1,0 +1,113 @@
+/**
+ * Manifest format for the browse-and-watch player.
+ *
+ * A manifest is a JSON file listing available `.zmbc` captures. Each entry
+ * can carry either a direct `.zmbc` URL or a relative path that will be
+ * resolved against the manifest's own URL.
+ *
+ * ## Manifest schema (version 1)
+ *
+ * ```json
+ * {
+ *   "$schema": "./manifest.schema.json",
+ *   "version": 1,
+ *   "baseUrl": "https://assets.zmbv.tv/",
+ *   "entries": [
+ *     {
+ *       "url": "captures/demo.zmbc",
+ *       "title": "Demo Title",
+ *       "description": "Optional short description",
+ *       "thumbnail": "captures/demo-thumb.png",
+ *       "tags": ["demoscene", "dos"],
+ *       "width": 320,
+ *       "height": 200,
+ *       "frameCount": 1234,
+ *       "framerateNum": 5012,
+ *       "framerateDen": 100,
+ *       "pixelFormat": 32,
+ *       "compression": 0,
+ *       "audioCodec": 1
+ *     }
+ *   ]
+ * }
+ * ```
+ */
+
+/** Current manifest wire version. */
+export const MANIFEST_VERSION = 1;
+
+export interface ManifestEntry {
+  /** Direct URL (or relative path) to the .zmbc file. */
+  url: string;
+  /** Display title. */
+  title: string;
+  /** Optional short description. */
+  description?: string;
+  /** Optional thumbnail URL. */
+  thumbnail?: string;
+  /** Optional tags for filtering/grouping. */
+  tags?: string[];
+  /** Optional metadata (used to render card badges). */
+  width?: number;
+  height?: number;
+  frameCount?: number;
+  framerateNum?: number;
+  framerateDen?: number;
+  pixelFormat?: number;
+  compression?: number;
+  audioCodec?: number;
+}
+
+export interface Manifest {
+  /** Manifest format version. Must be 1. */
+  version: number;
+  /** Optional title shown on the browse landing page. */
+  title?: string;
+  /** Optional description shown on the browse landing page. */
+  description?: string;
+  /** Optional base URL for resolving relative entry URLs. */
+  baseUrl?: string;
+  /** Available captures. */
+  entries: ManifestEntry[];
+}
+
+/**
+ * Load a manifest JSON file.
+ *
+ * @param url Manifest URL (defaults to `./manifest.json`).
+ * @throws If the manifest cannot be fetched or its version is unsupported.
+ */
+export async function loadManifest(url = "./manifest.json"): Promise<Manifest> {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`Failed to load manifest: HTTP ${resp.status}`);
+  }
+
+  const data = (await resp.json()) as Partial<Manifest>;
+
+  if (data.version !== MANIFEST_VERSION) {
+    throw new Error(
+      `Unsupported manifest version: ${data.version}. Expected ${MANIFEST_VERSION}.`
+    );
+  }
+
+  if (!Array.isArray(data.entries)) {
+    throw new Error("Manifest is missing the 'entries' array.");
+  }
+
+  const manifestUrl = new URL(url, window.location.href).href;
+  const base = data.baseUrl
+    ? new URL(data.baseUrl, manifestUrl).href
+    : manifestUrl;
+  const entries = data.entries.map((entry, idx) => {
+    if (!entry || typeof entry.url !== "string" || typeof entry.title !== "string") {
+      throw new Error(`Manifest entry ${idx} is missing required fields (url, title).`);
+    }
+    return {
+      ...entry,
+      url: new URL(entry.url, base).href,
+    };
+  });
+
+  return { version: MANIFEST_VERSION, baseUrl: base, entries };
+}

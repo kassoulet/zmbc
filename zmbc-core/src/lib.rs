@@ -1,0 +1,111 @@
+#![allow(clippy::doc_lazy_continuation)]
+//! `zmbc-core` — self-describing ZMBC container + inner ZMBZ codec.
+//!
+//! Layers (outside → in):
+//!
+//! 1. **Container header** ([`header`]) — 40-byte self-describing header.
+//! 2. **GOP block** ([`gop_block`]) — 27-byte lead-in + payloads
+//! (one continuous zlib/zstd video stream per GOP + one continuous FLAC
+//! audio stream per GOP) with per-block CRC-32C integrity.
+//! 3. **Footer seek index** ([`footer`]) — optional index + trailer at EOF
+//! for `seek_to_frame` random-access.
+//! 4. **Inner ZMBV codec** ([`decode`] / [`encode`]) — keyframe +
+//! motion-vector / per-pixel XOR-delta / raw-block encoding with
+//! FFmpeg-style bw×bh block walks for bpp 8 / 15 / 16 / 32.
+//!
+//! See [`SPEC.md`](../SPEC.md) §3.1 for the wire layout.
+
+pub mod container_block;
+pub mod decode;
+pub mod encode;
+pub mod error;
+pub mod footer;
+pub mod frame;
+pub mod gop_block;
+pub mod header;
+pub mod metadata;
+pub mod reader;
+pub mod seekable;
+
+pub use container_block::{read_container_block, ContainerBlock};
+pub use decode::{
+    apply_xor_record, block_dims_for_bpp, block_pixel_index, copy_block_raw, copy_motion_block,
+    decompress, raw_to_rgba, DecodedFrame, FrameType, ZmbzDecoder,
+};
+pub use encode::ZmbzEncoder;
+pub use error::ZmbzError;
+pub use footer::{
+    GopStat, IndexEntry, Trailer, ZmbzIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE,
+};
+pub use frame::{FrameBlock, FrameFlags};
+pub use gop_block::{read_gop_block, GopAudioStream, GopBlock, GopVideoStream};
+pub use header::{
+    AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader,
+    FLAG_FOOTER_INDEX_PRESENT, FLAG_METADATA_PRESENT, HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3,
+    PAR_SQUARE, VERSION,
+};
+pub use metadata::{
+    read_metadata, write_metadata, Metadata, CHUNK_HEADER_SIZE, METADATA_MAGIC, TAG_AUTHOR,
+    TAG_DATE, TAG_DESCRIPTION, TAG_POUET_ID, TAG_TAGS, TAG_THUMBNAIL, TAG_TITLE,
+};
+pub use reader::ZmbzReader;
+pub use seekable::SeekableZmbcReader;
+
+// ── Renamed exports (ZMBZ → ZMBC) ─────────────────────────────────────────
+
+pub use error::ZmbzError as ZmbcError;
+pub use footer::ZmbzIndex as ZmbcIndex;
+pub use header::ZmbzHeader as ZmbcHeader;
+pub use reader::ZmbzReader as ZmbcReader;
+
+/// Trailer magic for zstd-compressed indexes (same value as FOOTER_MAGIC
+/// in the current format; reserved for future format evolution).
+pub const FOOTER_MAGIC_ZSTD: [u8; 4] = FOOTER_MAGIC;
+
+// ── R.8 Lockstep audio math ─────────────────────────────────────────────
+
+/// Cumulative PCM sample count after `frame_n` video frames, using exact
+/// integer arithmetic to avoid rounding drift (R.8 floor math).
+///
+/// For the per-frame slice, callers use
+/// `cumulative_samples(n+1, fr, sample_rate) - cumulative_samples(n, fr, sample_rate)`.
+///
+/// Returns 0 for invalid framerates (num == 0 or den == 0).
+pub fn cumulative_samples(frame_n: usize, fr: Framerate, sample_rate: u32) -> usize {
+    if fr.num == 0 || fr.den == 0 {
+        return 0;
+    }
+    ((sample_rate as u128 * fr.den as u128 * frame_n as u128) / fr.num as u128) as usize
+}
+
+/// Partition `total_samples` interleaved PCM samples into per-video-frame
+/// offsets using cumulative rounding. Each offset is `(start, end)`
+/// in sample indices. The last offset may be shorter than the typical
+/// per-frame span if the PCM stream has a trailing remainder.
+///
+/// Use [`cumulative_samples`] for the per-frame sample count directly.
+pub fn compute_pcm_frame_offsets(
+    total_samples: usize,
+    fr: Framerate,
+    sample_rate: u32,
+) -> Vec<(usize, usize)> {
+    if fr.num == 0 || fr.den == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut n: usize = 0;
+    loop {
+        let start = cumulative_samples(n, fr, sample_rate);
+        if start >= total_samples {
+            break;
+        }
+        let end = cumulative_samples(n + 1, fr, sample_rate).min(total_samples);
+        out.push((start, end));
+        n += 1;
+    }
+    // Attach surplus tail to the last frame (R.8).
+    if let Some(last) = out.last_mut() {
+        last.1 = total_samples;
+    }
+    out
+}
