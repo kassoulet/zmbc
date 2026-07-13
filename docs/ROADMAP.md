@@ -38,9 +38,7 @@ of truth for both open items and the historical audit trail (the
 - `aeed460`: **§6.0 large-fixture pre-push guard:** Added `scripts/large-fixture-guard.sh` (50 MiB hard threshold via `git cat-file -e + cat-file -s`, scoped to `origin/main` with `--diff-filter=d`) + `zmbc-encoder/tests/large_fixture_guard.rs` (6-case integration suite covering pure-deletion, oversize-add, rename, exactly-at-threshold, one-byte-over-threshold, and empty-diff). Wired into `.pre-commit-config.yaml` as a `pre-push` hook.
 - `4aa3f80`: **§6.0 large-fixture guard test-suite expansion:** Renamed and split the deletion test for test-name honesty + added 3 edge-case tests (`rename_of_oversize_file_is_rejected`, `exactly_at_threshold_passes`, `one_byte_over_threshold_rejected`) + fixed a regression where `empty_diff_passes_cleanly` had lost its `#[test]` attribute (latent dead code).
 - `4af90c9`: **§3.3 audio PCM bit-exact-per-frame verification:** Extended `e2e_lossless_round_trip.rs` so the audio PCM comparator now extracts source PCM at the source's native bit depth (s16le/s24le/s32le via ffmpeg `pcm_s{depth}le`), decode-side claxon `i32` samples are serialised at the matching depth, and the per-frame byte slice is computed via `cumulative_samples(n+1) - cumulative_samples(n)` lockstep. Closes §3.3's audio row.
-- `aeed460`: **§6.0 large-fixture pre-push guard:** Added `scripts/large-fixture-guard.sh` (50 MiB hard threshold via `git cat-file -e + cat-file -s`, scoped to `origin/main` with `--diff-filter=d`) + `zmbc-encoder/tests/large_fixture_guard.rs` (6-case integration suite covering pure-deletion, oversize-add, rename, exactly-at-threshold, one-byte-over-threshold, and empty-diff). Wired into `.pre-commit-config.yaml` as a `pre-push` hook.
-- `4aa3f80`: **§6.0 large-fixture guard test-suite expansion:** Renamed and split the deletion test for test-name honesty + added 3 edge-case tests (`rename_of_oversize_file_is_rejected`, `exactly_at_threshold_passes`, `one_byte_over_threshold_rejected`) + fixed a regression where `empty_diff_passes_cleanly` had lost its `#[test]` attribute (latent dead code).
-- `4af90c9`: **§3.3 audio PCM bit-exact-per-frame verification:** Extended `e2e_lossless_round_trip.rs` so the audio PCM comparator now extracts source PCM at the source's native bit depth (s16le/s24le/s32le via ffmpeg `pcm_s{depth}le`), decode-side claxon `i32` samples are serialised at the matching depth, and the per-frame byte slice is computed via `cumulative_samples(n+1) - cumulative_samples(n)` lockstep. Closes §3.3's audio row.
+- `a1e4839`: **§3.3 RGB888 24-bit codec coverage:** Added a `bgr24_testsrc_long_fixture.mkv` FixtureSpec row (`pix_fmt: "bgr24"`, `PixelFormat::Rgb888`, modes 0/1) to `e2e_lossless_round_trip.rs` + a `rgba_to_bgr24` inverse-map helper (byte-symmetric with `planarize_pixels` / `deplanarize_pixels`) + made `inverse_map_rgba` exhaustive over the closed `PixelFormat` enum. `scripts/zmbv-gen-fixtures.sh` gained a `pix_fmt == "bgr24"` branch (rawvideo in matroska with `-allow_raw_vfw 1`, 0.6 s duration to stay under the §6.0 50 MiB pre-push guard; the libavcodec zmbv encoder only supports 8/15/16/32 bpp and silently pads 24-bit to 32-bit). The test's `clip_first_n_frames` also gained `-allow_raw_vfw 1` so the rawvideo-in-mkv stream-copy of the fixture into the test's intermediate `clipped_…mkv` succeeds. Closes §3.3's RGB888 row.
 
 ---
 
@@ -48,11 +46,11 @@ of truth for both open items and the historical audit trail (the
 
 ### 3.3 End-to-end lossless comparison against source video
 
-**Status:** [ ] partial — audio PCM bit-exact landed (commit `4af90c9`); remaining VFR / RGB888 / K=600 rows + xtal_004 fixture-extend are deferred (see body)
+**Status:** [ ] partial — audio PCM bit-exact (4af90c9) + RGB888 24-bit (a1e4839) landed; remaining VFR pixel coverage / K=600 extreme + xtal_004 fixture-extend are deferred (see body)
 
-Extended `e2e_lossless_round_trip.rs` to cover 8 scenarios across
-4 pixel formats (RGB565 / RGB555 / XRGB8888 / Pal8), 2 compression modes
-(zlib / zstd), K=1 all-intra, and per-frame audio PCM bit-exact
+Extended `e2e_lossless_round_trip.rs` to cover 9 scenarios across
+5 pixel formats (RGB565 / RGB555 / RGB888 / XRGB8888 / Pal8), 2 compression
+modes (zlib / zstd), K=1 all-intra, and per-frame audio PCM bit-exact
 verification via `zmbv_core::cumulative_samples()` lockstep:
 
 | Pixel format    | Mode 0 (zlib) | Mode 1 (zstd) | K=1 |
@@ -60,6 +58,7 @@ verification via `zmbv_core::cumulative_samples()` lockstep:
 | RGB565le (mandelbrot) | ✓ | ✓ | — |
 | RGB565le (testsrc)     | ✓ | ✓ | ✓ |
 | RGB555le (testsrc)     | ✓ | ✓ | — |
+| RGB888 (bgr24_testsrc) | ✓ | ✓ | — |
 | XRGB8888 (xtal_004)    | —† | —† | — |
 | Pal8 (pal8_testsrc)    | ✓ | ✓ | — |
 | VFR (30000/1001, 5012/100, EU 17369/249, 23549/336) | audio-only‡ | audio-only‡ | — |
@@ -73,8 +72,6 @@ HTML report written to `target/e2e_lossless_report.html`.
 - Per-pixel VFR coverage for the 6 VFR fixtures (audio lockstep already
   exercises VFR MCP paths through the audio round-trip, but the per-pixel
   e2e table only asserts CFR rows; add 6 VFR rows to the matrix).
-- RGB888 format (24-bit) — RGB555le fixtures are now in the matrix;
-  RGB888 still has no fixture generated.
 - K=600 extreme (K=1 covers the all-intra edge case; K=600 is the next
   interesting boundary).
 - xtal_004 fixture-extend to ≥30 frames so the XRGB8888 row of the table
@@ -110,7 +107,7 @@ captures on local disk
 ### 5.4 Deploy and validate end-to-end — load `.zmbc` from R2 → Wasm decode → WebGL render
 
 The web-player pipeline is shipped but the live deployment
-(`zmbc-web-player-simple/` → Cloudflare Pages`) is gated on accounts.
+(`zmbc-web-player-simple/` → Cloudflare Pages) is gated on accounts.
 Cross-referenced in [`ARCHITECTURE.md` §8.6](../ARCHITECTURE.md#86-cloudflare-deployment-phase-33).
 
 ---
