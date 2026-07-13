@@ -291,6 +291,7 @@ fn oversize_add_rejected_when_paired_with_a_deletion() {
     );
 }
 
+#[test]
 fn empty_diff_passes_cleanly() {
     let repo = TestRepo::new("empty_diff");
     stub_remote(&repo);
@@ -328,5 +329,91 @@ fn new_branch_falls_back_to_origin_main_when_present() {
     assert_eq!(
         exit, 0,
         "new-branch diff against origin/main must pass for small add: {stderr}"
+    );
+}
+
+// ── Edge-case tests (covering gaps in the original suite) ────────────────
+
+/// `git diff --diff-filter=d` (lowercase) excludes only DELETIONS, not
+/// RENAMES. A 60 MiB rename from `a.mkv` to `b.mkv` must still be caught
+/// even though the blob hash is unchanged. Without this test, a future
+/// contributor could mistakenly switch to uppercase `--diff-filter=D`
+/// (which DROPS additions and MODIFICATIONS, only keeping deletions) and
+/// silently leak the threshold for this path.
+#[test]
+fn rename_of_oversize_file_is_rejected() {
+    let repo = TestRepo::new("rename_oversize");
+    stub_remote(&repo);
+
+    fs::write(repo.path.join("README.md"), b"baseline\n").unwrap();
+    repo.write_dummy("a.mkv", 60 * MIB);
+    repo.run(&["add", "."]);
+    repo.run(&["commit", "-m", "baseline with oversize"]);
+    repo.run(&["push", "-u", "origin", "main"]);
+
+    repo.run(&["mv", "a.mkv", "b.mkv"]);
+    repo.run(&["commit", "-m", "rename oversize to b.mkv"]);
+    let local_sha = repo.run(&["rev-parse", "HEAD"]);
+    let remote_sha = repo.run(&["rev-parse", "origin/main"]);
+
+    let (exit, _stdout, stderr) = run_hook(&repo, &local_sha, &remote_sha);
+    assert_eq!(
+        exit, 1,
+        "renamed oversize file must still be caught: {stderr}"
+    );
+    assert!(
+        stderr.contains("b.mkv"),
+        "stderr must surface the renamed path: {stderr}"
+    );
+}
+
+/// Boundary case: a file exactly at the threshold (50 MiB) must pass.
+/// The script uses strict `>` (greater-than), not `>=`, so the boundary
+/// itself is permitted. Without this test, a future off-by-one fix to
+/// `>=` could silently tighten the policy without notice.
+#[test]
+fn exactly_at_threshold_passes() {
+    let repo = TestRepo::new("at_threshold");
+    stub_remote(&repo);
+
+    fs::write(repo.path.join("README.md"), b"baseline\n").unwrap();
+    repo.run(&["add", "README.md"]);
+    repo.run(&["commit", "-m", "baseline"]);
+    repo.run(&["push", "-u", "origin", "main"]);
+
+    repo.write_dummy("boundary.mkv", 50 * MIB); // exactly 50 MiB
+    repo.run(&["add", "boundary.mkv"]);
+    repo.run(&["commit", "-m", "add boundary file"]);
+    let local_sha = repo.run(&["rev-parse", "HEAD"]);
+    let remote_sha = repo.run(&["rev-parse", "origin/main"]);
+
+    let (exit, _stdout, stderr) = run_hook(&repo, &local_sha, &remote_sha);
+    assert_eq!(
+        exit, 0,
+        "exactly 50 MiB must pass (uses strict > comparison): {stderr}"
+    );
+}
+
+#[test]
+fn one_byte_over_threshold_rejected() {
+    let repo = TestRepo::new("one_byte_over");
+    stub_remote(&repo);
+
+    fs::write(repo.path.join("README.md"), b"baseline\n").unwrap();
+    repo.run(&["add", "README.md"]);
+    repo.run(&["commit", "-m", "baseline"]);
+    repo.run(&["push", "-u", "origin", "main"]);
+
+    repo.write_dummy("oversize_one_byte.bin", 50 * MIB + 1);
+    repo.run(&["add", "oversize_one_byte.bin"]);
+    repo.run(&["commit", "-m", "add oversize plus one byte"]);
+    let local_sha = repo.run(&["rev-parse", "HEAD"]);
+    let remote_sha = repo.run(&["rev-parse", "origin/main"]);
+
+    let (exit, _stdout, stderr) = run_hook(&repo, &local_sha, &remote_sha);
+    assert_eq!(exit, 1, "50 MiB + 1 byte must be rejected: {stderr}");
+    assert!(
+        stderr.contains("oversize_one_byte.bin"),
+        "stderr must name the offending file: {stderr}"
     );
 }
