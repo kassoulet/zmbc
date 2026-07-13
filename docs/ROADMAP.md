@@ -72,7 +72,7 @@ HTML report written to `target/e2e_lossless_report.html`.
 - Per-pixel VFR coverage for the 6 VFR fixtures (audio lockstep already
   exercises VFR MCP paths through the audio round-trip, but the per-pixel
   e2e table only asserts CFR rows; add 6 VFR rows to the matrix).
-- K=600 extreme [closed in 920299d] (K=1 covers the all-intra edge case; K=600 was the
+- ✓ done (920299d) K=600 extreme (K=1 covers the all-intra edge case; K=600 was the
   next interesting long-GOP delta-chain boundary after the all-intra K=1
   row; the row exercises a single I-frame at frame 0 followed by a chain
   of P-frame deltas in the 30-frame ENCODE_WINDOW_FRAMES clip; fixture
