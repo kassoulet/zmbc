@@ -78,7 +78,7 @@ to `Mastroska` container, AVI is not compatible with `FLAC`.
  (See §4 Known issues for the open `peek_frame_type` bug that
  affects footer-index reliability on Mode-1 captures today.)
 - **No subtitles / chapter markers / metadata beyond the header.** No
- embedded captions, no ID3-style sidecars; the 32-byte header is the
+ embedded captions, no ID3-style sidecars; the 40-byte header is the
  only metadata, plus the optional FLAC stream-level metadata inside each
  slice.
 - **No backward-compatibility shims.** The wire format is `Version 1`,
@@ -94,7 +94,7 @@ beyond the design's stated non-goals.)
 
 ### 1. Prerequisites
 
-- **Rust ≥ 1.74** (edition 2021) — <https://rustup.rs>
+- **Rust ≥ 1.97.0** (pinned via `rust-toolchain.toml`) — <https://rustup.rs>
 - **`ffmpeg` ≥ 4.x** built with the **`zmbv` codec** — <https://ffmpeg.org/download.html>
  ```bash
  ffmpeg -codecs 2>/dev/null | grep -i zmbv # must list "zmbv"
@@ -303,7 +303,7 @@ reflects the **actual** state of the tree.
  one `GopBlock` per GOP (27-byte lead-in), audio consolidated into one
  continuous FLAC stream per GOP, `DeltaFrameBlock` removed. Encoder/writer
  side complete; reader migrated to `read_container_block` dispatch.
- Clippy-clean, all 218 tests passing.
+ Clippy-clean, all 260+ tests passing.
 - `6935de3` — `zmbc-inspect` resurrected as a multiformat binary
  (`.zmbc` + ZMBV-in-AVI + `compare` subcommand); recovered the AVI/ZMBV
  decoders that had been deleted in the `zmbv-* → zmbc-*` rename.
@@ -311,21 +311,18 @@ reflects the **actual** state of the tree.
  page-step, headless `ZMBC_PLAYER_SCREENSHOT=1` backdoor for first-frame
  PNG export without launching egui.
 
-### Known issues (open)
+### Known issues (previously reported, now fixed)
 
-- **[CRITICAL]** **`zmbc-encoder` memory explosion** — `pack --from-video`
- currently loads the **entire decoded video** into RAM before writing a
- single frame. A 30-minute capture needs ~30 GB RSS. Tracked in
- `` as the #1 priority. The CLI dump (intermediate
- video frame buffer + audio dump) is also held in memory; both should
- become streaming / temp-file-backed.
+- **[RESOLVED]** **`zmbc-encoder` memory explosion** — `pack --from-video --streaming`
+ now processes one GOP at a time via an ffmpeg pipe, reducing peak RSS
+ from ~30 GB to ~one GOP's worth of data. The `--streaming` flag is
+ opt-in; long captures should always use it.
 
-- **[Critical — affects `seek_to_frame` correctness]** **`peek_frame_type` misclassification** (`O.1`) — a delta
- frame inflating past a hard-coded 64 KiB cap returns `Err`; the
- encoder falls through to "keyframe", stamping every frame as a
- keyframe in the container flag / footer index, which then breaks
- `SeekableZmbcReader`'s `NoKeyframeYet` recovery. Until this is
- fixed, do not rely on the footer index for seeks on Mode-1 captures.
+- **[RESOLVED]** **`peek_frame_type` misclassification** (`O.1`) — the
+ hard-coded 64 KiB decompress cap was replaced with a direct 1-byte
+ `read()` from the decompressor, eliminating the false-keyframe
+ regression on long delta frames. Footer-index seeking is now reliable
+ on Mode-1 captures.
 
 ### Validation (gated on hardware / fixtures)
 

@@ -21,7 +21,7 @@ The architecture is intentionally narrow:
 | We DO | We DO NOT |
 |---|---|
 | A workspace of small native Rust crates + one wasm crate | Churn media into a different format on the way through |
-| A self-describing 32-byte container header | Make the consumer pass `bpp` / `framerate` as out-of-band args |
+| A self-describing 40-byte container header | Make the consumer pass `bpp` / `framerate` as out-of-band args |
 | An exact rational framerate (`num`/`den`, never decimal) | Quantize `5012/100` to `50.000` and cause cumulative drift |
 | A per-GOP continuous FLAC audio stream inline in the GOPBlock | Store audio and video in independent tracks and rely on the consumer to interpolate |
 | A CRC-32C per GOP + a whole-stream CRC-32C | Trust TCP / TLS / external `.sha256` sidecars for integrity |
@@ -127,7 +127,7 @@ Per-crate one-liner, in build-dependency order:
 
 ## 4. The `.zmbc` container at the architecture level
 
-A `.zmbc` file is a **flat-binary stream**: 32-byte header, then a
+A `.zmbc` file is a **flat-binary stream**: 40-byte header, then a
 sequence of `GOPBlock`s (one per GOP, each carrying keyframe + N − 1
 deltas inside a single 27-byte-lead-in container with one continuous
 FLAC audio stream), then an optional per-GOP footer seek index. No
@@ -138,7 +138,7 @@ one `GOPBlock` per GOP**; at the architecture level only the
 
 ```text
 ┌─────────────────────────┐
-│ Header (32 bytes) │ ← magic + version + width/height + PixelFormat
+│ Header (40 bytes) │ ← magic + version + width/height + PixelFormat
 │ │ + CompressionType + AudioCodec + channels
 │ │ + sample rate + (num,den) Framerate + count
 │ │ + flags (footer present?) + audio bits

@@ -4,8 +4,9 @@
 //! Layers (outside → in):
 //!
 //! 1. **Container header** ([`header`]) — 40-byte self-describing header.
-//! 2. **Container frame block** ([`frame`]) — 13-byte lead-in + payloads
-//! with per-block CRC-32C integrity.
+//! 2. **GOP block** ([`gop_block`]) — 27-byte lead-in + payloads
+//! (one continuous zlib/zstd video stream per GOP + one continuous FLAC
+//! audio stream per GOP) with per-block CRC-32C integrity.
 //! 3. **Footer seek index** ([`footer`]) — optional index + trailer at EOF
 //! for `seek_to_frame` random-access.
 //! 4. **Inner ZMBV codec** ([`decode`] / [`encode`]) — keyframe +
