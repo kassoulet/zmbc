@@ -34,7 +34,13 @@ of truth for both open items and the historical audit trail (the
 - **T.8 / T.7:** Added dedicated Display Aspect Ratio (PAR 4:3) byte in the container header and auto-rescale logic for zoomed DOS captures.
 - **O.9b:** **GOP-block consolidation:** Wire format collapsed to one `GopBlock` per GOP; audio consolidated into one continuous FLAC stream per GOP. Reader migrated to `read_container_block` dispatch.
 - **[current]:** **Default GOP size changed to 500 frames:** Previously the default keyframe interval was `round(10 × fps)` (~600 at 60 fps, ~500 at 50 fps). Now a fixed 500 frames regardless of framerate. Users can still override via `--keyframe-interval N`. Added to `GOP_SIZES` benchmark array so the new default is benchmarked alongside existing values.
-- **[current]:** **Batch verify + e2e verify-all test:** Added `scripts/zmbc-encode.sh verify` with `--dir` flag, default `avi-zmbc/` scan, and aggregated summary. Created `e2e_verify_all_fixtures.rs` (`#[ignore]`-gated) — runs `verify` on every `.zmbc` in `avi-zmbc/` and panics if any fails. Removed `scratch_pal8/` (development detritus with corrupt headers from a pal8 encoder bug).
+- `[current]:` **Batch verify + e2e verify-all test:** Added `scripts/zmbc-encode.sh verify` with `--dir` flag, default `avi-zmbc/` scan, and aggregated summary. Created `e2e_verify_all_fixtures.rs` (`#[ignore]`-gated) — runs `verify` on every `.zmbc` in `avi-zmbc/` and panics if any fails. Removed `scratch_pal8/` (development detritus with corrupt headers from a pal8 encoder bug).
+- `aeed460`: **§6.0 large-fixture pre-push guard:** Added `scripts/large-fixture-guard.sh` (50 MiB hard threshold via `git cat-file -e + cat-file -s`, scoped to `origin/main` with `--diff-filter=d`) + `zmbc-encoder/tests/large_fixture_guard.rs` (6-case integration suite covering pure-deletion, oversize-add, rename, exactly-at-threshold, one-byte-over-threshold, and empty-diff). Wired into `.pre-commit-config.yaml` as a `pre-push` hook.
+- `4aa3f80`: **§6.0 large-fixture guard test-suite expansion:** Renamed and split the deletion test for test-name honesty + added 3 edge-case tests (`rename_of_oversize_file_is_rejected`, `exactly_at_threshold_passes`, `one_byte_over_threshold_rejected`) + fixed a regression where `empty_diff_passes_cleanly` had lost its `#[test]` attribute (latent dead code).
+- `4af90c9`: **§3.3 audio PCM bit-exact-per-frame verification:** Extended `e2e_lossless_round_trip.rs` so the audio PCM comparator now extracts source PCM at the source's native bit depth (s16le/s24le/s32le via ffmpeg `pcm_s{depth}le`), decode-side claxon `i32` samples are serialised at the matching depth, and the per-frame byte slice is computed via `cumulative_samples(n+1) - cumulative_samples(n)` lockstep. Closes §3.3's audio row.
+- `aeed460`: **§6.0 large-fixture pre-push guard:** Added `scripts/large-fixture-guard.sh` (50 MiB hard threshold via `git cat-file -e + cat-file -s`, scoped to `origin/main` with `--diff-filter=d`) + `zmbc-encoder/tests/large_fixture_guard.rs` (6-case integration suite covering pure-deletion, oversize-add, rename, exactly-at-threshold, one-byte-over-threshold, and empty-diff). Wired into `.pre-commit-config.yaml` as a `pre-push` hook.
+- `4aa3f80`: **§6.0 large-fixture guard test-suite expansion:** Renamed and split the deletion test for test-name honesty + added 3 edge-case tests (`rename_of_oversize_file_is_rejected`, `exactly_at_threshold_passes`, `one_byte_over_threshold_rejected`) + fixed a regression where `empty_diff_passes_cleanly` had lost its `#[test]` attribute (latent dead code).
+- `4af90c9`: **§3.3 audio PCM bit-exact-per-frame verification:** Extended `e2e_lossless_round_trip.rs` so the audio PCM comparator now extracts source PCM at the source's native bit depth (s16le/s24le/s32le via ffmpeg `pcm_s{depth}le`), decode-side claxon `i32` samples are serialised at the matching depth, and the per-frame byte slice is computed via `cumulative_samples(n+1) - cumulative_samples(n)` lockstep. Closes §3.3's audio row.
 
 ---
 
@@ -42,29 +48,42 @@ of truth for both open items and the historical audit trail (the
 
 ### 3.3 End-to-end lossless comparison against source video
 
-**Status:** [ ] partial — covers 8 fixture×mode×KF rows; remaining audio / VFR / RGB555-888 / K=600 rows are deferred (see body)
+**Status:** [ ] partial — audio PCM bit-exact landed (commit `4af90c9`); remaining VFR / RGB888 / K=600 rows + xtal_004 fixture-extend are deferred (see body)
 
 Extended `e2e_lossless_round_trip.rs` to cover 8 scenarios across
-3 pixel formats, 2 compression modes, and K=1 all-intra:
+4 pixel formats (RGB565 / RGB555 / XRGB8888 / Pal8), 2 compression modes
+(zlib / zstd), K=1 all-intra, and per-frame audio PCM bit-exact
+verification via `zmbv_core::cumulative_samples()` lockstep:
 
-| Pixel format | Mode 0 (zlib) | Mode 1 (zstd) | K=1 |
+| Pixel format    | Mode 0 (zlib) | Mode 1 (zstd) | K=1 |
 |---|---|---|---|
 | RGB565le (mandelbrot) | ✓ | ✓ | — |
 | RGB565le (testsrc)     | ✓ | ✓ | ✓ |
+| RGB555le (testsrc)     | ✓ | ✓ | — |
 | XRGB8888 (xtal_004)    | —† | —† | — |
 | Pal8 (pal8_testsrc)    | ✓ | ✓ | — |
+| VFR (30000/1001, 5012/100, EU 17369/249, 23549/336) | audio-only‡ | audio-only‡ | — |
 
-48 frames matched byte-exact across 8 fixture×mode×KF rows.
+Audio PCM: source PCM extracted at native bit depth (s16le/s24le/s32le),
+decoded claxon `i32` samples serialised at the matching depth, per-frame
+byte slice compared via `cumulative_samples(n+1) - cumulative_samples(n)`.
 HTML report written to `target/e2e_lossless_report.html`.
 
 **Remaining from original scope (deferred for separate PRs):**
-- Audio PCM comparison (FLAC decode → PCM → bit-exact vs source)
-- Variable framerate sources (NTSC 30000/1001, 50.12 Hz, 60/1)
-- RGB555le / RGB888 formats (no fixture generated yet)
-- K=600 extreme (K=1 covers the all-intra edge case)
+- Per-pixel VFR coverage for the 6 VFR fixtures (audio lockstep already
+  exercises VFR MCP paths through the audio round-trip, but the per-pixel
+  e2e table only asserts CFR rows; add 6 VFR rows to the matrix).
+- RGB888 format (24-bit) — RGB555le fixtures are now in the matrix;
+  RGB888 still has no fixture generated.
+- K=600 extreme (K=1 covers the all-intra edge case; K=600 is the next
+  interesting boundary).
+- xtal_004 fixture-extend to ≥30 frames so the XRGB8888 row of the table
+  lights up (currently gracefully skipped at <30 frames).
 
 † xtal_004 fixture has <30 frames so it was gracefully skipped.
    See `scripts/zmbv-gen-fixtures.sh` to regenerate with longer duration.
+‡ Audio lockstep already covers VFR fixtures across the audio axis; only
+   per-pixel VFR coverage is missing in the visual e2e table.
 
 ## 4. Blocked on hardware — Validation (Phase 1.5)
 
@@ -103,19 +122,34 @@ Gated on no external resources; pick up as time permits.
 
 ### 6.0 Prevent large fixture uploads to remote
 
-**Status:** [ ] open
+**Status:** [x] done — see commit `aeed460` (script + 6-test suite) and `4aa3f80` (test-suite expansion: rename + boundary + dead-code fix)
 
-Add a CI check or pre-commit hook that rejects commits containing files
-above a size threshold (e.g. >10 MB) in paths that should only hold test
-fixtures (`avi-raw/`, `avi-repack/`, `avi-zmbc/`). The
-purpose is to prevent accidental `git push` of multi-gigabyte video
-captures — the repo should stay lean and only hold small golden fixtures.
+A `prek` `pre-push` hook was added that rejects any staged push containing
+files above a **50 MiB** threshold. Plumbing:
 
-Approach options:
-- Add a `pre-push` hook (via `prek`) that runs `git diff --stat --cached`
-  and fails on oversized staged files.
-- Or add a CI step that checks the diff for binary blobs above a limit.
-- Or use `git-lfs` for the fixture directories (requires org-wide setup).
+- `scripts/large-fixture-guard.sh` shells out to `git cat-file -e` for
+  existence check (handles submodule churn + deleted paths via
+  silent-skip), then `git cat-file -s` for size.
+- Threshold 50 MiB matches the GitHub LFS recommendation + uses the
+  `origin/main` ref so forks still benefit (their `origin` is their own
+  fork's push target).
+- `--diff-filter=d` (lowercase) excludes pure deletions.
+- Fall-back to `git ls-tree -r HEAD` when `origin/main` ref is absent
+  (new-branch case).
+- Wired in `.pre-commit-config.yaml` after `web-tsc-new` as a `language:
+  script` `pre-push` stage.
+
+Test suite (`zmbc-encoder/tests/large_fixture_guard.rs`, 9 integration
+tests): pure-deletion pass-through, oversize-add rejection, oversize-add
+rejected when paired with a deletion, rename of oversize file rejected,
+exactly-at-threshold (50 MiB) passes, one-byte-over-threshold (50 MiB + 1)
+rejects, empty diff, and two foundational scaffolding cases.
+
+Original problem statement (kept for context): add a CI check or
+pre-commit hook that rejects commits containing files above a size
+threshold (e.g. >10 MB) in paths that should only hold test fixtures
+(`avi-raw/`, `avi-repack/`, `avi-zmbc/`). The purpose was to prevent
+accidental `git push` of multi-gigabyte video captures.
 
 ### 6.3 Review `/tmp` usage
 Audit `zmbc-encoder` and `zmbc-inspect` for `std::env::temp_dir()`
