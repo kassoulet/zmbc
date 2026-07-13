@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! Streaming encoder for `zmbc-encoder pack --from-video --streaming`.
+//! Streaming encoder for `zmbc-encoder pack --from-video`.
 //!
 //! The reference encoder (see [`crate::run_encode_from_video`]) loads
 //! the entire decoded video into a `Vec<Vec<u8>>` before writing a
@@ -65,7 +65,7 @@
 //!
 //! ## CLI surface
 //!
-//! Opt-in: `pack --from-video VIDEO --streaming -o OUT.zmbc …`. The
+//! The streaming path is the default for all `--from-video` operations.
 //! `--streaming` flag is `bool`, default `false`. When set, the
 //! dispatcher in `main.rs` routes to
 //! [`run_encode_from_video_streaming`] instead of [`crate::run_encode_from_video`].
@@ -104,7 +104,7 @@ use crate::{
 ///
 /// See [module-level docs](self) for the design.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_encode_from_video_streaming(
+pub(super) fn run_encode_from_video(
     video_path: &str,
     output_path: &str,
     mode: u8,
