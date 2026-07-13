@@ -357,7 +357,7 @@ the lockstep A/V math from R.8.
 
 ### 6.6 Explore metadata tags
 Decide whether a small tags block (title, author, capture date) is worth 
-the extra header bytes.
+the extra bytes. Storage is zstd json before footer.
 
 ### 6.7 Fix web player only displaying keyframes
 The `zmbc-web-player-simple` currently renders only keyframes (I-frames) and
