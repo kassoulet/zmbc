@@ -20,6 +20,9 @@ of truth for both open items and the historical audit trail (the
 `[x]` done (kept here only as a tombstone for context) &nbsp;·&nbsp;
 `[x] moot` (tombstone — ask no longer applies; canonical example: §6.4).
 
+*§ IDs are stable across cleanup cycles; numeric gaps reflect completed work — see
+[`Recently Landed`](#recently-landed-audit-trail). New contributors: do not renumber.*
+
 ---
 
 ## Recently Landed (Audit Trail)
@@ -35,182 +38,11 @@ of truth for both open items and the historical audit trail (the
 
 ---
 
-## 0. CRITICAL — Blocks all other work
-
-### 0.1 Encoder memory explosion — `zmbc-encoder pack --from-video` loads the entire decoded video into RAM
-
-**Status:** [x] done (commit `2111bc5`)
-
-Implemented `encode_one_gop` helper, wired up `streaming.rs` module,
-and added `--streaming` CLI flag to `pack`. The streaming path
-processes one GOP at a time via an ffmpeg pipe, reducing peak RSS
-from ~30 GB to ~one GOP's worth of data for 30-min captures.
-
-### 0.2 Dumping raw video content may blow up for long videos
-
-**Status:** [x] done (commit `2111bc5`)
-
-Resolved by the same `--streaming` pipeline fix as §0.1 — the
-streaming encoder never holds the full raw video dump in memory.
-
-### 0.3 Investigate high memory usage of encoder
-
-**Status:** [x] done (commit `2111bc5`)
-
-Addressed by the streaming encoder fix. The `--streaming` flag
-bypasses the in-memory raw-frames vector entirely.
-
-### 0.4 Encoder parallelization — already active via `std::thread::scope`
-
-**Status:** [x] done — parallel path was never removed
-
-`write_zmbc_reencode` already distributes GOP encoding across worker
-threads via `std::thread::scope` (see the "Parallel GOP encode" section
-in `zmbc-encoder/src/main.rs` at ~line 2776). Each worker creates its
-own `ZmbzEncoder` instance; results are collected, sorted by GOP index,
-and written sequentially. No regression to fix — the parallel path is
-active and has been throughout the O.9b refactor.
-
----
-
-## 1. High — Correctness / seekability bugs
-
-### 1.1 O.1 (A) — `peek_frame_type` misclassification
-
-**Status:** [x] done (commit `2111bc5`)
-
-Replaced the hardcoded 64 KiB `decompress()` call in `peek_frame_type`
-with a direct 1-byte `read()` from the decompressor. This decompresses
-only the minimal input needed to produce the flags byte — no cap, no
-bomb risk. Added regression test `peek_frame_type_handles_large_delta_past_64k_cap`
-with a 70 KiB delta payload.
-
-### 1.2 O.3 (C) — Max-dimension bound + overflow-safe cap math (untrusted wasm)
-
-**Status:** [x] done (commit `2111bc5`)
-
-Added `MAX_DIMENSION = 8192` constant in `header.rs`, enforced in
-`ZmbzHeader::read()`. Changed `max_video_payload_bytes()`, `decode()`
-cap, `new_with_pixel_format()`, and `reader.rs` `max_payload` to use
-`u64` arithmetic before casting to `usize`. Exported `MAX_DIMENSION`
-in `lib.rs`.
-
-### 1.3 O.4 (§7.5) — Audio cap independent of video dimensions
-
-**Status:** [x] done (commit `5c31370`)
-
-`max_audio_payload_bytes()` now derives the cap from audio params
-(`channels × bytes_per_sample × sample_rate`) instead of a hardcoded
-1 MiB. Returns 0 when `audio_codec == None`.
-
----
-
-## 2. Medium — Spec / doc consistency
-
-### 2.1 O.5 (D) — Fix SPEC "pass-through" wording
-
-**Status:** [x] done
-
-Rewrote the Mode 0 description in `SPEC.md §4.1` and `§5.2`:
-"Bootstrap Pass-through" → "Zlib baseline re-encode"; removed the
-misleading "intact zlib data packets" / "strips legacy AVI chunk flags"
-phrasing (no code path produces verbatim DOSBox/FFmpeg ZMBV). The inner
-bitstream is always the private per-frame ZMBC dialect regardless of
-compression type — both modes re-encode through `zmbv-core`'s codec;
-the only difference is zlib (mode 0) vs zstd (mode 1) at the container
-level. Also fixed `docs/FORMAT.md`'s `Compression Type` field note.
-See commit `223b17c`.
-
-### 2.2 O.7 (E2–E5) — Smaller spec notes
-
-**Status:** [x] done via O.7a
-
-Landed as the new `## Spec Notes (contract-level)` H2 section
-appended to the end of `docs/FORMAT.md`. Four contract-level notes:
-
-- **E2** (reserved flag bits not forward-compatible)
-- **E3** (FLAC per-slice framing overhead)
-- **E4** (audio-only / per-stream-disable is a non-goal)
-- **E5** (`frame_count` u32 overflow + `0` streaming sentinel)
-
-**Kept here** as a tombstone for cross-reference from §1–2 of
-`FORMAT.md` and from `ARCHITECTURE.md` §7.3.
-
-### 2.3 O.6 (E1) — Conformance vectors (optional, medium)
-
-**Status:** [x] done
-
-Added `zmbv-core/tests/vectors/` with golden `.zmbc` files and expected
-RGBA dumps for every pixel format + a seek case (5 GOPs × 4 frames).
-Generated entirely in-process (no ffmpeg) via `ZmbvEncoder` +
-`GopBlock` + footer index, with a `#[ignore]`-gated generator test
-and two validation tests that run by default.
-
-| File | Format | Size | Validates |
-|------|--------|------|-----------|
-| `pal8_16x16_3f.zmbc` + `.rgba` | Pal8 (8 bpp) | ~1.3 KiB | Keyframe decode + 3-frame GOP |
-| `rgb555_16x16_3f.zmbc` + `.rgba` | RGB555 (15 bpp) | ~1.6 KiB | 16-bit packed pixel round-trip |
-| `rgb565_16x16_3f.zmbc` + `.rgba` | RGB565 (16 bpp) | ~1.7 KiB | 16-bit packed pixel round-trip |
-| `rgb888_16x16_3f.zmbc` + `.rgba` | RGB888 (24 bpp) | ~1.6 KiB | Planar keyframe + sub-filter |
-| `xrgb8888_16x16_3f.zmbc` + `.rgba` | XRGB8888 (32 bpp) | ~1.8 KiB | Planar keyframe + X channel drop |
-| `seek_16x16_5g4f.zmbc` + 5 × `.rgba` | RGB565 (seek) | ~10.7 KiB | 5 GOPs × 4 frames, seek to 5 positions |
-
-Regenerate with:
-```
-cargo test -p zmbv-core --test conformance_vectors \
-  generate_conformance_vectors -- --ignored --nocapture
-```
-
-Validate with:
-```
-cargo test -p zmbv-core --test conformance_vectors
-```
-
----
-
 ## 3. Test gaps — Code-review findings not yet exercised
-
-### 3.0 T.5 — Test gaps from toolchain-pin review
-
-**Status:** [ ] open
-
-Umbrella task for the test gaps flagged in toolchain-pin review. 
-Closed when both sub-tasks are done:
-
-- **T.5a** — see §3.1 (zmbc-server wasm-bindgen-test for the no-buffer sequential-decode path)
-- **T.5b** — see §3.2 (zmbc-encoder empty-`raw_frames` unit test for the stats path)
-
-### 3.1 T.5a (zmbc-server) — wasm-bindgen-test for no-buffer sequential-decode path
-
-**Status:** [x] done
-
-Added two wasm-bindgen-tests to `zmbc-server/src/lib.rs`:
-1. `streaming_decoder_decode_frame_without_block_returns_error` —
-   fresh streaming decoder, `decode_frame(1)` → `Err`.
-2. `streaming_decoder_sequential_step_without_buffer_returns_error` —
-   feed frame 0 first (sets `current_frame = Some(0)`), then
-   `decode_frame(1)` enters the `if let Some(buffer)` guard → `Err`.
-   Also checks cached frame 0 remains retrievable after the failed
-   advance.
-
-Both tests cover the two entry points into the no-buffer path.
-Run with: `wasm-pack test --node -p zmbc-server`
-
-### 3.2 T.5b (zmbc-encoder) — Empty-`raw_frames` unit test for the stats path
-
-**Status:** [x] done (commit `648390d`)
-
-Added `reencode_zero_frames_succeeds` (`zmbc-encoder/src/main.rs`)
-that calls `write_zmbc_reencode` with an empty `raw_frames` slice
-and asserts `Ok(0)`. Exercises the `checked_div(None) → "N/A"`
-branch — the function must not panic or error on zero GOPs. The
-`N/A` stats line is produced via standard Rust `checked_div(0).
- unwrap_or_else(|| "N/A")`, which is trivially correct; the real
-value of this test is ensuring the encoder handles 0 GOPs gracefully.
 
 ### 3.3 End-to-end lossless comparison against source video
 
-**Status:** [x] done
+**Status:** [ ] partial — covers 8 fixture×mode×KF rows; remaining audio / VFR / RGB555-888 / K=600 rows are deferred (see body)
 
 Extended `e2e_lossless_round_trip.rs` to cover 8 scenarios across
 3 pixel formats, 2 compression modes, and K=1 all-intra:
@@ -233,27 +65,6 @@ HTML report written to `target/e2e_lossless_report.html`.
 
 † xtal_004 fixture has <30 frames so it was gracefully skipped.
    See `scripts/zmbv-gen-fixtures.sh` to regenerate with longer duration.
-
-### 3.4 Verify-all e2e — batch integrity check of reference .zmbc files
-
-**Status:** [x] done
-
-Added `zmbc-encoder/tests/e2e_verify_all_fixtures.rs` (`#[ignore]`-gated).
-Runs `zmbc-encoder verify` on every `.zmbc` in `avi-zmbc/` and panics
-if any file fails. Scaffold for future regression detection: a header-size
-change, codec-buffer overflow, or footer-index miscalculation that corrupts
-any fixture surfaces here.
-
-Run with:
-```
-cargo test -p zmbc-encoder --test e2e_verify_all_fixtures -- --ignored --nocapture
-```
-
-Also added `scripts/zmbc-encode.sh verify` — a batch wrapper with `--dir`
-flag, default `avi-zmbc/` scan, per-file `[OK]`/`[FAIL]` output, and
-aggregated exit status.
-
----
 
 ## 4. Blocked on hardware — Validation (Phase 1.5)
 
@@ -306,50 +117,10 @@ Approach options:
 - Or add a CI step that checks the diff for binary blobs above a limit.
 - Or use `git-lfs` for the fixture directories (requires org-wide setup).
 
-### 6.1 Pack keyframes in parallel — already active via `std::thread::scope`
-
-**Status:** [x] done (pre-existing; verified by commit `b704024`)
-
-`write_zmbc_reencode` already distributes GOP encoding across worker
-threads via `std::thread::scope`. Each worker creates its own
-`ZmbzEncoder` instance, processes its assigned GOPs, and returns
-`(gop_idx, GopBlock)` pairs. Results are collected, sorted by GOP
-index, and written sequentially to maintain correct stream CRC
-accumulation by `FooterIndexTracker`. Parallelism scales to
-`available_parallelism()` clamped by GOP count.
-
-### 6.2 Encoder progress bar and progression feedback
-
-**Status:** [x] done
-
-Added `indicatif = "0.17"` dependency to `zmbc-encoder/Cargo.toml`.
-
-**Non-streaming path** (`write_zmbc_reencode`): indicatif `ProgressBar`
-with `[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} frames ({eta})`
-template during the sequential GOP write phase. Bar is created before
-the write loop, updated via `set_position()` per GOP, and cleaned up
-with `finish_and_clear()` after the loop completes.
-
-**Streaming path** (`streaming.rs`): indicatif `ProgressBar::new_spinner()`
-with `{spinner} encoding {pos} frames ({elapsed_precise})` template
-(unknown total frame count — natural use case for a spinner). Updated
-via `set_position()` per GOP, cleaned up with `finish_and_clear()`
-before the reader thread join.
-
 ### 6.3 Review `/tmp` usage
 Audit `zmbc-encoder` and `zmbc-inspect` for `std::env::temp_dir()`
 usage; ensure all temp files are routed through the
 `TempDir` / `TEMP_REGISTRY` machinery used throughout the codebase.
-
-### 6.4 ~~Rename `prepack.sh` → `repack.sh` for regular zmbv avi files~~ — RESOLVED (moot: script deleted)
-
-**Status:** [x] moot (superseded by `a321b94`)
-
-`scripts/zmbv-prepack.sh` was deleted and its 142-line `ffmpeg` repack logic inlined
-as a `zmbv_repack()` bash function inside `scripts/zmbv-pipeline.sh`. The cosmetic
-rename was never applied because the prior helper script was deleted outright;
-downstream callers run repack in isolation via `bash scripts/zmbv-pipeline.sh <file>.avi`
-and the full batch path runs against a directory of `.avi` files unconditionally.
 
 ### 6.5 Explore multiple audio tracks — usage?
 Decide whether to lift the single-audio non-goal. Likely non-goal-stays given 
@@ -358,21 +129,6 @@ the lockstep A/V math from R.8.
 ### 6.6 Explore metadata tags
 Decide whether a small tags block (title, author, capture date) is worth 
 the extra bytes. Storage is zstd json before footer.
-
-### 6.7 Fix web player only displaying keyframes
-The `zmbc-web-player-simple` currently renders only keyframes (I-frames) and
-appears to skip or freeze on delta frames. This is a playback bug, not a
-feature. Investigate the decoder/frame-advance loop in the web player and
-ensure every frame in the GOP is decoded and displayed in order, including
-delta frames. Likely culprits: incorrect `decode_frame()` sequencing,
-missing state carry-over between frames, or a frame-type check that wrongly
-skips non-keyframes.
-
-### 6.8 Rename `zmbc-web-player` to `zmbc-web-player-simple`
-Rename the current minimal web player directory/package from
-`zmbc-web-player` to `zmbc-web-player-simple` to make room for a richer
-YouTube-like player crate. Update `Cargo.toml` workspace members,
-`package.json`, CI paths, and any documentation references. **[DONE]**
 
 ### 6.10 Investigate XOR → subtraction in delta encoding (or try both on keep-best)
 
@@ -383,42 +139,6 @@ Investigate whether plain subtraction (with signed residual) compresses
 better under zlib/zstd for real capture content. If neither is strictly
 better, try both per frame/GOP and keep whichever produces the smaller
 encoded block.
-
-### 6.11 Investigate zmbc-player playing first GOP twice
-
-**Status:** [x] done (commit `f9f68f4`)
-
-The native player (`zmbc-player/src/main.rs`) plays the first GOP block
-twice before advancing to the second GOP. Likely a seek/replay logic bug
-in the player's frame loop — `current_frame` may be reset or an extra
-GOP replay triggered on the first transition. Compare the player's
-GOP-advance logic against the wasm decoder's `decode_frame_block` path.
-
-### 6.12 Investigate sync/parallel decode in zmbc-player
-
-**Status:** [x] done (background GOP prefetcher)
-
-The native player (`zmbc-player`) decodes GOPs sequentially in the
-frame-advance loop, which may cause playback stutter or sync issues
-on large GOPs (e.g., 500 frames). Decoding a full GOP atomically on
-the main thread blocks rendering and audio clock advancement.
-Investigate whether GOP decode should run in a background thread
-(e.g., a prefetch/decode thread that produces decoded frames ahead
-of the current playback position), and whether the player's frame
-loop needs explicit sync between decode, audio, and display.
-
-### 6.13 Remove non-streaming `--from-video` encoding path
-
-**Status:** [ ] open
-
-The non-streaming path (`run_encode_from_video`) loads all raw frames
-into memory before encoding, which OOMs on long videos. The streaming
-path (`run_encode_from_video_streaming` via `--streaming`) processes
-one GOP at a time via an ffmpeg pipe and is byte-identical (verified
-in §0.1, commit `2111bc5`). There is no reason to keep the
-non-streaming path — it adds code, tests, and an OOM footgun.
-Remove `run_encode_from_video` and make `--streaming` implicit for
-all `--from-video` operations, then delete the `streaming` flag.
 
 ### 6.9 YouTube-like video index / player (separate crate)
 Create a new crate/package `zmbc-web-player` (or similar) that provides a
@@ -446,7 +166,7 @@ adoption, and Cloudflare Pages deployment.
 | Doc | What it covers | Where to look for open items |
 |---|---|---|
 | **This file (`ROADMAP.md`)** | Forward-looking work and point-in-time task history — priority-ordered for triage. | You are here. |
-| [`README.md`](../README.md) | Newcomer-facing overview + install + run. | §"Known issues (open)" mirrors the CRITICAL + O.1 items from this file. |
-| [`ARCHITECTURE.md`](../ARCHITECTURE.md) | Engineer-onboarding design doc. | §8 "Open architectural issues" mirrors §0 (CRITICAL) and §1 (high-priority bugs). |
-| [`SPEC.md`](../SPEC.md) | The rules + the requirements. | §3 / §4.1 wording fix is tracked here as §2.1. |
-| [`docs/FORMAT.md`](./FORMAT.md) | Byte-by-byte container spec. | §6 (max-dim rule) and the "pass-through" wording fix are tracked here as §1.2 and §2.1. |
+| [`README.md`](../README.md) | Newcomer-facing overview + install + run. | §"Known issues (open)" mirrors historical critical-tier fixes (commit `2111bc5`; git log 2111bc5 --oneline); current open items at top of §3+. |
+| [`ARCHITECTURE.md`](../ARCHITECTURE.md) | Engineer-onboarding design doc. | §8 "Open architectural issues" — see [`Recently Landed`](#recently-landed-audit-trail) for the resolved-and-removed §0/§1 entries. |
+| [`SPEC.md`](../SPEC.md) | The rules + the requirements. | §3 / §4.1 wording fix landed in commit `223b17c`. |
+| [`docs/FORMAT.md`](./FORMAT.md) | Byte-by-byte container spec. | §6 (max-dim rule, commit `2111bc5`) + the "pass-through" wording fix (commit `223b17c`; git log 223b17c --oneline). |

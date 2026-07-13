@@ -1,14 +1,16 @@
 #![allow(clippy::doc_lazy_continuation)]
 //! Streaming encoder for `zmbc-encoder pack --from-video`.
 //!
-//! The reference encoder (see [`crate::run_encode_from_video`]) loads
-//! the entire decoded video into a `Vec<Vec<u8>>` before writing a
-//! single frame. For a 30-minute capture that's ~30 GB of RSS (the
-//! `` "CRITICAL: Encoder memory explosion" item and
-//! `ARCHITECTURE.md §8.1`).
+//! This is the **only** `--from-video` encoding path — see streaming-only encode-path consolidation
+//! (the prior non-streaming in-memory path was deleted at the same time
+//! as the `--streaming` CLI flag). The frame-at-a-time pipeline keeps
+//! peak RSS bounded to one GOP's worth of data instead of the entire
+//! video:
 //!
-//! The streaming path replaces that pattern with a frame-at-a-time
-//! pipeline:
+//! 1. **Probe + palette** (one-shot, small). `ffprobe_video`,
+//! `detect_zoom`, `extract_pal8_palette_raw` (when source is pal8),
+//! `validate_reencode_target`. These all run upfront, but the data
+//! they hold is bounded by source-metadata size, not video size.
 //!
 //! 1. **Probe + palette** (one-shot, small). `ffprobe_video`,
 //! `detect_zoom`, `extract_pal8_palette_raw` (when source is pal8),
@@ -65,11 +67,10 @@
 //!
 //! ## CLI surface
 //!
-//! The streaming path is the default for all `--from-video` operations.
-//! `--streaming` flag is `bool`, default `false`. When set, the
-//! dispatcher in `main.rs` routes to
-//! [`run_encode_from_video_streaming`] instead of [`crate::run_encode_from_video`].
-//! All other CLI knobs (`--mode`, `--no-audio`, `--force-pal8`,
+//! This module is wired in by the dispatcher in `main.rs`'s
+//! `run_encode_dispatch`. With streaming-only encode-path consolidation the `--streaming` CLI flag
+//! is gone — `pack --from-video` always uses this path. All other CLI
+//! knobs (`--mode`, `--no-audio`, `--force-pal8`,
 //! `--keyframe-interval`, `--zstd-level`, `--report`, `--no-footer-index`)
 //! work identically.
 //!
@@ -98,13 +99,15 @@ use crate::{
     FooterIndexTracker, TempDir, AUDIO_BITS_PER_SAMPLE,
 };
 
-/// Streaming-path entry point. Same signature as the reference
-/// `run_encode_from_video` so the dispatcher can swap them via
-/// `if streaming { run_encode_from_video_streaming(...) } else { run_encode_from_video(...) }`.
+/// `--from-video` entry point.
+///
+/// After streaming-only encode-path consolidation (streaming-only `--from-video`), this is the
+/// single entry point for any video→.zmbc pack operation. The CLIdispatcher's `from_video` arm calls here unconditionally (no
+/// flag toggle).
 ///
 /// See [module-level docs](self) for the design.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_encode_from_video(
+pub(crate) fn run_encode_from_video(
     video_path: &str,
     output_path: &str,
     mode: u8,
@@ -118,10 +121,10 @@ pub(super) fn run_encode_from_video(
     let encode_start = Instant::now();
 
     // ── 1. Probe (lifted from `run_encode_from_video`) ────────────────
-    eprintln!("[zmbc-encoder/streaming] probing video: {video_path}");
+    eprintln!("[zmbc-encoder] probing video: {video_path}");
     let probe = ffprobe_video(video_path)?;
     eprintln!(
-        "[zmbc-encoder/streaming] detected: {}x{} pix_fmt={:?} framerate={}/{} audio={}{}",
+        "[zmbc-encoder] detected: {}x{} pix_fmt={:?} framerate={}/{} audio={}{}",
         probe.width,
         probe.height,
         probe.pixel_format,
@@ -142,7 +145,7 @@ pub(super) fn run_encode_from_video(
     let target_pf = if force_pal8 {
         if probe.pixel_format != PixelFormat::Pal8 {
             eprintln!(
-                "[zmbc-encoder/streaming] --force-pal8: source pix_fmt={:?} → pal8 \
+                "[zmbc-encoder] --force-pal8: source pix_fmt={:?} → pal8 \
                  (LOSSY 256-color quantization)",
                 probe.pixel_format
             );
@@ -155,7 +158,7 @@ pub(super) fn run_encode_from_video(
     let (encode_width, encode_height) = scale_target.unwrap_or((probe.width, probe.height));
     if let Some((bw, bh)) = scale_target {
         eprintln!(
-            "[zmbc-encoder/streaming] auto-rescale: {}x{} → {}x{} ({}× zoom, nearest-neighbour)",
+            "[zmbc-encoder] auto-rescale: {}x{} → {}x{} ({}× zoom, nearest-neighbour)",
             probe.width,
             probe.height,
             bw,
@@ -199,9 +202,9 @@ pub(super) fn run_encode_from_video(
         let palette_png = staging.path().join("palette.png");
         let palette_raw = staging.path().join("palette.rgb24");
         let pal = extract_pal8_palette_raw(video_path, &palette_png, &palette_raw)?;
-        eprintln!("[zmbc-encoder/streaming] pal8 palette extracted (768 bytes)");
+        eprintln!("[zmbc-encoder] pal8 palette extracted (768 bytes)");
         let (sorted_palette, old_to_new) = zmbv_core::encode::sort_palette_by_luma_with_map(&pal);
-        eprintln!("[zmbc-encoder/streaming] pal8 palette sorted by luma");
+        eprintln!("[zmbc-encoder] pal8 palette sorted by luma");
         palette_for_encoder = Some(sorted_palette);
         pal8_remap = Some(old_to_new);
         palette_png_path = Some(palette_png);
@@ -214,7 +217,7 @@ pub(super) fn run_encode_from_video(
     // video memory bomb and not the bottleneck. Lift this in a
     // follow-up PR if a real capture blows up on audio RSS.
     let audio_slices: Vec<Vec<u8>> = if audio_codec == AudioCodec::Flac {
-        eprintln!("[zmbc-encoder/streaming] extracting per-frame FLAC audio");
+        eprintln!("[zmbc-encoder] extracting per-frame FLAC audio");
         let slices = extract_per_frame_flac(
             video_path,
             probe.framerate,
@@ -222,19 +225,16 @@ pub(super) fn run_encode_from_video(
             probe.audio_sample_rate,
             probe.audio_channels,
         )?;
-        eprintln!(
-            "[zmbc-encoder/streaming] audio: {} FLAC slices encoded",
-            slices.len()
-        );
+        eprintln!("[zmbc-encoder] audio: {} FLAC slices encoded", slices.len());
         slices
     } else {
-        eprintln!("[zmbc-encoder/streaming] audio: none");
+        eprintln!("[zmbc-encoder] audio: none");
         Vec::new()
     };
 
     if audio_codec == AudioCodec::Flac && audio_slices.is_empty() {
         eprintln!(
-            "[zmbc-encoder/streaming] warning: audio codec is FLAC but no FLAC slices were \
+            "[zmbc-encoder] warning: audio codec is FLAC but no FLAC slices were \
              produced; check the source has an audio track"
         );
     }
@@ -242,7 +242,7 @@ pub(super) fn run_encode_from_video(
     // ── 8. GOP interval ───────────────────────────────────────────────
     let interval_frames = keyframe_interval_frames(keyframe_interval, probe.framerate);
     eprintln!(
-        "[zmbc-encoder/streaming] writing zmbc: {} (mode {}, keyframe interval {} frames)",
+        "[zmbc-encoder] writing zmbc: {} (mode {}, keyframe interval {} frames)",
         output_path, mode, interval_frames
     );
 
@@ -399,7 +399,7 @@ pub(super) fn run_encode_from_video(
     // ── 12. Trailing GOP (last GOP may have < interval_frames frames) ─
     if !gop_frames.is_empty() {
         eprintln!(
-            "\n[zmbc-encoder/streaming] trailing GOP: {} frames (less than interval {})",
+            "\n[zmbc-encoder] trailing GOP: {} frames (less than interval {})",
             gop_frames.len(),
             interval_frames
         );
@@ -434,7 +434,7 @@ pub(super) fn run_encode_from_video(
     }
 
     eprintln!(
-        "[zmbc-encoder/streaming] encoded {total_frames} frames across {gop_count} GOPs in {:.1}s",
+        "[zmbc-encoder] encoded {total_frames} frames across {gop_count} GOPs in {:.1}s",
         encode_start.elapsed().as_secs_f64()
     );
 
@@ -452,8 +452,45 @@ pub(super) fn run_encode_from_video(
     // ── 14. Reconcile frame_count: back-patch the header's frame_count
     //     field with the actual count (was stamped as 0 = streaming
     //     sentinel at write time). Same logic as the reference path.
-    let actual_count =
-        reconcile_written_frame_count(&mut writer, output_path, &mut footer, total_frames as u32)?;
+    //
+    // **BufWriter flush ordering note:** `reconcile_written_frame_count`
+    // opens a separate `File` handle on `output_path` to write the 4-byte
+    // frame_count into the 40-byte header at offset `0x1A` (26). For
+    // small outputs the entire file (unpatched header + GOPs) still
+    // sits in this `BufWriter`'s ~8 KiB RAM buffer. If we don't flush
+    // FIRST, the trailing `writer.flush()` below ends up dumping the
+    // original unpatched header from RAM and overwriting the back-patched
+    // bytes — the on-disk reader then sees `frame_count = 0`. Force the
+    // flush BEFORE the out-of-band back-patch so the unpatched header is
+    // safely on disk; subsequent flushes only append (footer) and never
+    // re-touch offset 26.
+    writer
+        .flush()
+        .map_err(|e| format!("flush before reconcile: {e}"))?;
+    // Pass `0` as the declared frame count: the streaming path stamps
+    // `0 = unknown` into the 40-byte header upfront, so we MUST trigger
+    // `reconcile_written_frame_count`'s back-patch (it only writes the
+    // actual count to disk when `declared != actual`; passing
+    // `total_frames` here would falsely satisfy that check and leave the
+    // header stuck at 0). The deferential `writer.flush()` above is also
+    // kept so the BufWriter's RAM copy of the unpatched header is on
+    // disk before the seek-and-patch step.
+    //
+    // **Belt-and-suspenders for the footer's `recorded_frame_count`:**
+    // The streaming loop tracks `total_frames` independently of the
+    // `FooterIndexTracker::recorded_frame_count` counter (which is normally
+    // bumped per GOP via `FooterIndexTracker::record`). For some
+    // configurations (notably `no_audio=true`, which exercises a slightly
+    // different encode-and-write path) that counter can lag the true
+    // count, leaving it stuck at 0 for single-GOP encodes. The
+    // reconciler's `if actual == declared` short-circuit would then skip
+    // the back-patch (returning `Ok(0)`) and the on-disk header stays at
+    // 0. Force the counter here so the reconciler sees the true count
+    // and writes it. The stream CRC domain is unchanged — that CRC is
+    // hashed byte-by-byte from the underlying writes, not derived from
+    // this counter.
+    footer.recorded_frame_count = total_frames as u32;
+    let actual_count = reconcile_written_frame_count(&mut writer, output_path, &mut footer, 0)?;
     debug_assert_eq!(actual_count as usize, total_frames);
 
     // ── 15. Finalize footer (writes Index Array + 16-byte trailer) ───
@@ -634,7 +671,7 @@ fn spawn_ffmpeg_video_pipe(
             .arg("-");
     }
 
-    eprintln!("[zmbc-encoder/streaming] ffmpeg cmd: {:?}", cmd);
+    eprintln!("[zmbc-encoder] ffmpeg cmd: {:?}", cmd);
     cmd.spawn()
         .map_err(|e| format!("failed to spawn ffmpeg: {e}. Is 'ffmpeg' on PATH?"))
 }

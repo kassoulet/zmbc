@@ -391,20 +391,46 @@ impl ZmbcWasmDecoder {
                                 n_minus_one,
                             )
                             .map_err(|e| e.to_string())?;
-                        // Pick the slot that matches `target`; the last
-                        // decoded frame at-or-before `target` is what we want.
-                        let slot = (target - current_frame) as usize;
-                        frames
-                            .into_iter()
-                            .nth(slot)
-                            .ok_or_else(|| {
-                                format!(
-                                    "GOP at frame {current_frame} ({} frames) is shorter than \
-                                 requested slot {slot} for target {target}",
-                                    n_minus_one + 1
-                                )
-                            })?
-                            .pixels
+                        // **multi-GOP frame-walk fix fix:** when `target` lies inside this
+                        // GOP we extract its `(target - current_frame)`'th slot;
+                        // otherwise the slot index exceeds `frames.len()` and
+                        // `nth()` returns `None` — which leaves the JS player
+                        // silently stuck on whatever frame was last successfully
+                        // rendered (looks like "only keyframes display" because
+                        // the keyframe is what survived on screen).
+                        //
+                        // Decoding the GOP still matters because it advances
+                        // `self.decoder`'s inter-frame state; we just discard
+                        // the per-frame paint here and re-extract in the
+                        // iteration where `current_frame` catches up to `target`.
+                        let end_frame = current_frame.saturating_add(advance);
+                        if target >= current_frame && target < end_frame {
+                            let slot = (target - current_frame) as usize;
+                            frames
+                                .into_iter()
+                                .nth(slot)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "GOP at frame {current_frame} ({} frames) has \
+                                         no frame at slot {slot} for target {target}",
+                                        n_minus_one + 1
+                                    )
+                                })?
+                                .pixels
+                        } else {
+                            // `decode_gop_atomic` is contractually non-empty
+                            // (it always returns the leading keyframe as the
+                            // first Vec element), so `last()` cannot return
+                            // `None` here. The exact bytes don't matter — the
+                            // `last_rgba` carry-over is overwritten when
+                            // `current_frame` catches up to `target`, so the
+                            // type-checker is the only reader of these bytes.
+                            frames
+                                .into_iter()
+                                .last()
+                                .ok_or_else(|| "GOP decode returned zero frames".to_string())?
+                                .pixels
+                        }
                     }
                     // ContainerBlock is #[non_exhaustive]; future wire layouts
                     // would land here. Today only Frame and Gop are defined.
@@ -475,12 +501,24 @@ impl ZmbcWasmDecoder {
                                 n_minus_one,
                             )
                             .map_err(|e| e.to_string())?;
-                        let slot = (target - current_frame) as usize;
-                        frames
-                            .into_iter()
-                            .nth(slot)
-                            .ok_or_else(|| "GOP decode returned no frame at slot".to_string())?
-                            .pixels
+                        // **multi-GOP frame-walk fix fix:** see `seek_and_replay` for the
+                        // gory details — same `nth(slot) → None` panic pattern
+                        // when `target` is in a future GOP.
+                        let end_frame = current_frame.saturating_add(advance);
+                        if target >= current_frame && target < end_frame {
+                            let slot = (target - current_frame) as usize;
+                            frames
+                                .into_iter()
+                                .nth(slot)
+                                .ok_or_else(|| "GOP decode returned no frame at slot".to_string())?
+                                .pixels
+                        } else {
+                            frames
+                                .into_iter()
+                                .last()
+                                .ok_or_else(|| "GOP decode returned zero frames".to_string())?
+                                .pixels
+                        }
                     }
                     // ContainerBlock is #[non_exhaustive]; future wire layouts
                     // would land here. Today only Frame and Gop are defined.
@@ -742,12 +780,24 @@ pub fn decode_frame(buffer: &[u8], frame_index: u32, bpp: u8) -> Result<Uint8Arr
                         n_minus_one,
                     )
                     .map_err(|e| e.to_string())?;
-                let slot = (frame_index - current_frame) as usize;
-                frames
-                    .into_iter()
-                    .nth(slot)
-                    .ok_or_else(|| "GOP decode has no frame at requested slot".to_string())?
-                    .pixels
+                // **multi-GOP frame-walk fix fix:** see `seek_and_replay` for the gory
+                // details — same `nth(slot) → None` panic pattern when
+                // `frame_index` is in a future GOP of a multi-GOP file.
+                let end_frame = current_frame.saturating_add(advance);
+                if frame_index >= current_frame && frame_index < end_frame {
+                    let slot = (frame_index - current_frame) as usize;
+                    frames
+                        .into_iter()
+                        .nth(slot)
+                        .ok_or_else(|| "GOP decode has no frame at requested slot".to_string())?
+                        .pixels
+                } else {
+                    frames
+                        .into_iter()
+                        .last()
+                        .ok_or_else(|| "GOP decode returned zero frames".to_string())?
+                        .pixels
+                }
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
             // would land here. Today only Frame and Gop are defined.
@@ -970,6 +1020,100 @@ mod tests {
         buf
     }
 
+    /// Build a `.zmbc` file containing **two GOPs**, each with 3 RGB565 frames
+    /// of distinct pixel data. Total `frame_count = 6`. Footer index has two
+    /// per-GOP entries.
+    ///
+    /// **Why this fixture exists (multi-GOP frame-walk fix):** the prior single-GOP test
+    /// fixture `build_test_zmbc_gop_with_footer()` happens to satisfy
+    /// `target < frames.len()` in every decode-walk, so the
+    /// `nth(slot = target - current_frame)` panic was never triggered. The
+    /// web-player bug only manifests on real captures with multiple GOPs,
+    /// because the second GOP's keyframe lives at `target ≥ first_gop_size`.
+    /// This fixture exercises that path on the `ZmbzDecoder` round-trip.
+    pub(super) fn build_test_zmbc_multi_gop_with_footer() -> (Vec<u8>, Vec<u64>) {
+        use zmbv_core::{
+            AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, HeaderFlags,
+            IndexEntry, PixelFormat, Trailer, ZmbcHeader, ZmbzEncoder, PAR_SQUARE,
+        };
+
+        let w: u16 = 8;
+        let h: u16 = 8;
+
+        // Six deterministic RGB565 frames with distinct pixels — the top byte
+        // encodes the frame index so every frame in a GOP differs from every
+        // frame in any other GOP.
+        let make_frame = |f: u8| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(w as usize * h as usize * 2);
+            for i in 0..(w as usize * h as usize) {
+                let px: u16 = ((f as u16) << 8) | ((i as u16) & 0xFF);
+                raw.extend_from_slice(&px.to_le_bytes());
+            }
+            raw
+        };
+        let a0 = make_frame(0);
+        let a1 = make_frame(1);
+        let a2 = make_frame(2);
+        let b0 = make_frame(3);
+        let b1 = make_frame(4);
+        let b2 = make_frame(5);
+
+        // GOP[0] — three frames. Each GOP has an independent encoder state.
+        let mut enc_a = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let refs_a: Vec<&[u8]> = vec![&a0, &a1, &a2];
+        let video_a = enc_a.encode_gop_atomic_video(&refs_a, None).unwrap();
+        let gop_a = GopBlock::with_audio(3, video_a, GopAudioStream::default());
+
+        // GOP[1] — three more frames. Fresh encoder so GOP-atomic guarantees
+        // hold; the second GOP does NOT share state with the first.
+        let mut enc_b = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let refs_b: Vec<&[u8]> = vec![&b0, &b1, &b2];
+        let video_b = enc_b.encode_gop_atomic_video(&refs_b, None).unwrap();
+        let gop_b = GopBlock::with_audio(3, video_b, GopAudioStream::default());
+
+        let mut buf = Vec::new();
+        let header = ZmbcHeader {
+            width: w,
+            height: h,
+            pixel_format: PixelFormat::Rgb565,
+            compression: CompressionType::Zlib,
+            audio_codec: AudioCodec::None,
+            audio_channels: 0,
+            audio_sample_rate: 0,
+            framerate: Framerate {
+                num: 6000,
+                den: 100,
+            },
+            frame_count: 6,
+            flags: HeaderFlags::FOOTER_PRESENT,
+            audio_bits_per_sample: 0,
+            display_aspect_ratio: PAR_SQUARE,
+        };
+        header.write(&mut buf).unwrap();
+
+        let gop_a_offset = buf.len() as u64;
+        gop_a.write(&mut buf).unwrap();
+
+        let gop_b_offset = buf.len() as u64;
+        gop_b.write(&mut buf).unwrap();
+
+        let index_start = buf.len() as u64;
+        // Two GOP blocks → two per-GOP footer index entries (O.9b per-GOP).
+        IndexEntry {
+            keyframe_block_size: (gop_b_offset - gop_a_offset) as u32,
+        }
+        .write(&mut buf)
+        .unwrap();
+        IndexEntry {
+            keyframe_block_size: (buf.len() as u64 - gop_b_offset) as u32,
+        }
+        .write(&mut buf)
+        .unwrap();
+
+        Trailer::new(index_start, 0).write(&mut buf).unwrap();
+        (buf, vec![gop_a_offset, gop_b_offset])
+    }
+
     // ── Native tests (cargo test) ───────────────────────────────────────
     // Only tests that don't construct Uint8Array/JsValue work on native.
     // The full test suite (including all wasm_bindgen_test functions) runs
@@ -1000,6 +1144,68 @@ mod tests {
         assert_eq!(h.framerate_num, 6000);
     }
 
+    /// Sanity-check the multi-GOP fixture structure used by multi-GOP frame-walk fix's
+    /// wasm-bindgen-test. The stateful decoder's `decode_frame(W)` for any
+    /// `W ≥ first_gop_size` is the path that was panicking pre-fix; this
+    /// test only verifies the *structural* invariants of the fixture
+    /// (2 GOP bodies at distinct offsets, header.frame_count=6, footer
+    /// index has 2 per-GOP entries with non-zero body sizes) so we don't
+    /// depend on a `wasm-pack test --node` run to lock the producer-side.
+    ///
+    /// We deliberately do NOT assert exact `keyframe_block_size` byte math
+    /// (e.g. `entries[1].keyframe_block_size == file_size - offsets[1]
+    /// - trailer - index_size`) — those relationships depend on internal
+    /// GOP-block metadata (lead-in fields, CRCs) that aren't part of
+    /// the multi-GOP frame-walk fix bug. The actual format-level invariants live in
+    /// `gop_multi_block_round_trip` round-trip tests in `zmbv-core/tests/`.
+    #[test]
+    fn native_multi_gop_fixture_has_two_gops_and_six_frames() {
+        let (data, offsets) = build_test_zmbc_multi_gop_with_footer();
+        assert_eq!(offsets.len(), 2, "two GOP blocks at distinct file offsets");
+        assert!(
+            offsets[1] > offsets[0],
+            "GOP[1] must come after GOP[0] on disk"
+        );
+        // Header's `frame_count` is authoritative (init()'s walk count
+        // undercounts for multi-GOP — separate concern from multi-GOP).
+        let header = zmbv_core::ZmbcHeader::read(&mut std::io::Cursor::new(&data)).unwrap();
+        assert_eq!(header.frame_count, 6);
+        // Two per-GOP entries in the footer index (O.9b per-GOP).
+        let entries = parse_index_entries(&data);
+        assert_eq!(entries.len(), 2, "two per-GOP footer index entries");
+        // Sentinel: a real *multi-GOP* file MUST have more frames than
+        // per-GOP entries — otherwise the fixture silently degenerates to
+        // ONE-frame-per-GOP, which the multi-GOP frame-walk fix wasm-bindgen-test would no
+        // longer exercise (every target would fall inside GOP[0]).
+        assert!(
+            header.frame_count as usize > entries.len(),
+            "multi-GOP fixture body must have more frames ({}) than per-GOP \
+             index entries ({}) — otherwise multi-GOP's wasm-bindgen-test is \
+             vacuous",
+            header.frame_count,
+            entries.len(),
+        );
+        // Both per-GOP entries report a non-zero body size. The exact byte
+        // math is intentionally not locked here.
+        assert!(
+            u64::from(entries[0].keyframe_block_size) > 0,
+            "GOP[0]'s indexed body size is non-zero"
+        );
+        assert!(
+            u64::from(entries[1].keyframe_block_size) > 0,
+            "GOP[1]'s indexed body size is non-zero"
+        );
+        // Each per-GOP `keyframe_block_size` should fit within the file.
+        assert!(
+            u64::from(entries[0].keyframe_block_size) <= data.len() as u64,
+            "GOP[0]'s indexed body size fits in the file"
+        );
+        assert!(
+            u64::from(entries[1].keyframe_block_size) <= data.len() as u64,
+            "GOP[1]'s indexed body size fits in the file"
+        );
+    }
+
     /// Generate a GOP-encoded fixture for the zmbc-web-player-simple test suite.
     /// Run with: cargo test -p zmbc-server generate_gop_fixture -- --ignored --nocapture
     #[test]
@@ -1019,6 +1225,21 @@ mod wasm_tests {
     use super::tests::{build_test_zmbc, build_test_zmbc_with_footer};
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    /// Returns true when `a` and `b` differ in at least one byte. Used by the
+    /// multi-GOP multi-GOP regression test to assert that pixels across GOP
+    /// boundaries are not silently clobbered.
+    fn frames_differ(a: &js_sys::Uint8Array, b: &js_sys::Uint8Array) -> bool {
+        if a.length() != b.length() {
+            return true;
+        }
+        for i in 0..a.length() {
+            if a.get_index(i) != b.get_index(i) {
+                return true;
+            }
+        }
+        false
+    }
 
     #[wasm_bindgen_test]
     fn init_parses_header() {
@@ -1262,18 +1483,8 @@ mod wasm_tests {
         let f1 = payload.subarray(256, 512);
         let f2 = payload.subarray(512, 768);
 
-        fn frames_differ(a: &js_sys::Uint8Array, b: &js_sys::Uint8Array) -> bool {
-            if a.length() != b.length() {
-                return true;
-            }
-            for i in 0..a.length() {
-                if a.get_index(i) != b.get_index(i) {
-                    return true;
-                }
-            }
-            false
-        }
-
+        // Uses the module-level `frames_differ` helper (don't redeclare it
+        // locally — drift between the two copies was a review-flagged issue).
         assert!(frames_differ(&f0, &f1), "frame 0 and frame 1 must differ");
         assert!(frames_differ(&f1, &f2), "frame 1 and frame 2 must differ");
     }
@@ -1301,5 +1512,98 @@ mod wasm_tests {
             dec.decode_frame(0).is_ok(),
             "cached frame 0 must still be retrievable after failed advance"
         );
+    }
+
+    // ── multi-GOP frame-walk fix — multi-GOP full-file decode regression test ─────────
+    //
+    // Pre-fix, `ZmbcWasmDecoder::decode_frame(target)` for any `target` in a
+    // GOP past the first would return `Err("GOP at frame 0 (N frames) is
+    // shorter than requested slot M for target M")` — `seek_and_replay`
+    // unconditionally `nth(slot = target - current_frame)`'d into the first
+    // GOP's frame vector. The JS player's `.catch` swallowed the rejection
+    // silently, leaving the canvas parked on the most recently rendered
+    // frame (the GOP[0] keyframe in practice). Symptom: "only keyframes
+    // display" the moment playback advances past the first GOP.
+    //
+    // This test decodes frames 0, 3, and 5 from a 2-GOP RB565 fixture
+    // (GOP[0] = f0..f2, GOP[1] = f3..f5) and asserts:
+    //   - `decode_frame(3)` returns Ok (pre-fix: Err);
+    //   - `decode_frame(5)` returns Ok (pre-fix: Err);
+    //   - the three Uint8Arrays differ byte-for-byte (no aliasing, no
+    //     decoder-state-cross-pollination between the two GOPs).
+    #[wasm_bindgen_test]
+    fn stateful_decoder_decode_frame_past_first_gop_returns_distinct_frames() {
+        let (data, _offsets) = super::tests::build_test_zmbc_multi_gop_with_footer();
+        let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
+        assert_eq!(dec.frame_count(), 6);
+
+        // Frame 0 (GOP[0]'s keyframe). Always worked.
+        let f0 = dec.decode_frame(0).unwrap();
+        assert_eq!(f0.length(), 8 * 8 * 4);
+
+        // Frame 3 (GOP[1]'s keyframe). Pre-fix this returned an Err because
+        // `seek_and_replay` computed `slot = 3 - 0 = 3` against GOP[0]'s
+        // 3-element frame vector.
+        let f3 = dec.decode_frame(3).unwrap();
+        assert_eq!(f3.length(), 8 * 8 * 4);
+
+        // Frame 5 (GOP[1]'s last delta). Same root cause.
+        let f5 = dec.decode_frame(5).unwrap();
+        assert_eq!(f5.length(), 8 * 8 * 4);
+
+        // All three are byte-distinct (no cross-GOP state aliasing).
+        assert!(
+            frames_differ(&f0, &f3),
+            "GOP[0] keyframe vs GOP[1] keyframe"
+        );
+        assert!(
+            frames_differ(&f3, &f5),
+            "GOP[1] keyframe vs GOP[1] last delta"
+        );
+        assert!(
+            frames_differ(&f0, &f5),
+            "GOP[0] keyframe vs GOP[1] last delta"
+        );
+    }
+
+    // Same regression but for the legacy free `pub fn decode_frame` path
+    // (still used by callers that haven't migrated to `ZmbcWasmDecoder`).
+    #[wasm_bindgen_test]
+    fn free_decode_frame_past_first_gop_returns_distinct_frames() {
+        let (data, _offsets) = super::tests::build_test_zmbc_multi_gop_with_footer();
+        assert_eq!(decode_frame(&data, 0, 16).unwrap().length(), 256);
+        assert_eq!(decode_frame(&data, 3, 16).unwrap().length(), 256);
+        assert_eq!(decode_frame(&data, 5, 16).unwrap().length(), 256);
+    }
+
+    // Streaming path uses `decode_frame_block`, not `seek_and_replay`, so it
+    // was never affected by multi-GOP — but lock that in by decoding 2 GOPs
+    // sequentially and confirming the player-visible byte count for each GOP
+    // is `4 + 8*8*4*K` (i.e. count+RGBA for K=3 frames each).
+    #[wasm_bindgen_test]
+    fn streaming_decoder_multi_gop_blocks_each_return_three_frames() {
+        let (data, offsets) = super::tests::build_test_zmbc_multi_gop_with_footer();
+        let header_bytes = &data[..zmbv_core::HEADER_SIZE];
+        let index_js = super::parse_footer_index(&data);
+        let mut dec = ZmbcWasmDecoder::new_streaming(header_bytes, index_js.clone()).unwrap();
+
+        let k = 3usize;
+        let frame_bytes = 8 * 8 * 4;
+
+        // GOP[0]
+        let block_a = &data[offsets[0] as usize..offsets[1] as usize];
+        let r_a = dec.decode_frame_block(block_a).unwrap();
+        let count_a =
+            js_sys::DataView::new(&r_a.buffer(), r_a.byte_offset(), 4).get_uint32(0, true);
+        assert_eq!(count_a, k as u32);
+        assert_eq!(r_a.length() as usize, 4 + frame_bytes * k);
+
+        // GOP[1] — sequential: carry-over `current_frame = Some(2)` from GOP[0]
+        let block_b = &data[offsets[1] as usize..data.len() - zmbv_core::TRAILER_SIZE];
+        let r_b = dec.decode_frame_block(block_b).unwrap();
+        let count_b =
+            js_sys::DataView::new(&r_b.buffer(), r_b.byte_offset(), 4).get_uint32(0, true);
+        assert_eq!(count_b, k as u32);
+        assert_eq!(r_b.length() as usize, 4 + frame_bytes * k);
     }
 } // end wasm_tests module

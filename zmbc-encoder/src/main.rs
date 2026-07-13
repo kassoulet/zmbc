@@ -164,15 +164,6 @@ enum Commands {
         /// encoder used by `zmbc-inspect`'s HTML reports.
         #[arg(long, value_name = "PATH")]
         report: Option<String>,
-
-        /// Use the streaming encoder (frame-at-a-time via ffmpeg pipe)
-        /// instead of loading the entire decoded video into RAM. Only
-        /// valid with `--from-video`. Reduces peak RSS from ~30 GB
-        /// (30-min capture) to ~one GOP's worth of data (~2 GiB).
-        /// The output `.zmbc` is byte-identical to the non-streaming
-        /// path (both call the same `encode_one_gop` helper).
-        #[arg(long, conflicts_with = "input")]
-        streaming: bool,
     },
 
     /// Display header info for a.zmbc file.
@@ -258,7 +249,6 @@ fn main() {
             force_pal8,
             zstd_level,
             report,
-            streaming,
         } => match run_encode_dispatch(
             from_video.as_deref(),
             input.as_deref(),
@@ -275,7 +265,6 @@ fn main() {
             force_pal8,
             zstd_level,
             report.as_deref(),
-            streaming,
         ) {
             Ok(()) => {
                 // run_encode_dispatch returns a friendly post-write summary via
@@ -1010,7 +999,6 @@ fn run_encode_dispatch(
     force_pal8: bool,
     zstd_level: i32,
     report_path: Option<&str>,
-    streaming: bool,
 ) -> Result<(), String> {
     if mode > 1 {
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
@@ -1019,31 +1007,20 @@ fn run_encode_dispatch(
     let emit_footer = !no_footer_index;
 
     if let Some(video_path) = from_video {
-        if streaming {
-            streaming::run_encode_from_video_streaming(
-                video_path,
-                output,
-                mode,
-                no_audio,
-                emit_footer,
-                keyframe_interval,
-                force_pal8,
-                zstd_level,
-                report_path,
-            )
-        } else {
-            run_encode_from_video(
-                video_path,
-                output,
-                mode,
-                no_audio,
-                emit_footer,
-                keyframe_interval,
-                force_pal8,
-                zstd_level,
-                report_path,
-            )
-        }
+        // streaming-only encode-path consolidation: the streaming path is the only `--from-video`
+        // path; the legacy in-memory one was deleted together with the
+        // `--streaming` CLI flag.
+        streaming::run_encode_from_video(
+            video_path,
+            output,
+            mode,
+            no_audio,
+            emit_footer,
+            keyframe_interval,
+            force_pal8,
+            zstd_level,
+            report_path,
+        )
     } else if let Some(input_path) = input {
         if let Some(rp) = report_path {
             eprintln!(
@@ -1201,11 +1178,11 @@ pub(crate) fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
 /// stretches to 4:3 on display (`320×200` and `640×400`); returns
 /// [`PAR_SQUARE`] for everything else.
 ///
-/// This is the **single source of truth** for the auto-detect rule
-///. Both the `--from-video` path
-/// ([`write_zmbc_reencode`]) and the legacy `--input` path
-/// ([`run_encode_from_flat`]) call it, so a future bug in the rule
-/// surfaces in both paths uniformly and the round-trip regression
+/// After streaming-only encode-path consolidation there is only one `--from-video` path (the
+/// streaming one in `zmbc-encoder/src/streaming.rs`); this function is
+/// called from there **and** from the legacy `--input` mode-1 re-encode
+/// path ([`write_zmbc_reencode`]), so a future bug in the rule surfaces
+/// in every code path that auto-detects and the round-trip regression
 /// test (`reencode_auto_detects_par_4_3_for_320x200`) catches it.
 pub(crate) fn auto_detect_par(width: u16, height: u16) -> u8 {
     if (width == 320 && height == 200) || (width == 640 && height == 400) {
@@ -1242,241 +1219,6 @@ const AUDIO_SAMPLE_RATE: u32 = 44_100;
 const AUDIO_CHANNELS: u8 = 2;
 /// Fixed audio bits per sample.
 pub(crate) const AUDIO_BITS_PER_SAMPLE: u8 = 16;
-
-#[allow(clippy::too_many_arguments)]
-fn run_encode_from_video(
-    video_path: &str,
-    output_path: &str,
-    mode: u8,
-    no_audio: bool,
-    emit_footer: bool,
-    keyframe_interval: usize,
-    force_pal8: bool,
-    zstd_level: i32,
-    report_path: Option<&str>,
-) -> Result<(), String> {
-    eprintln!("[zmbc-encoder] probing video: {video_path}");
-    let probe = ffprobe_video(video_path)?;
-    eprintln!(
-        "[zmbc-encoder] detected: {}x{} pix_fmt={:?} framerate={}/{} audio={}{}",
-        probe.width,
-        probe.height,
-        probe.pixel_format,
-        probe.framerate.num,
-        probe.framerate.den,
-        probe.has_audio,
-        if probe.has_audio {
-            format!(
-                " ({} Hz, {} ch)",
-                probe.audio_sample_rate, probe.audio_channels
-            )
-        } else {
-            String::new()
-        }
-    );
-
-    // Resolve the effective target pixel format. If the source is already
-    // pal8 we accept it losslessly. If `--force-pal8` was passed we override
-    // whatever the source was and quantize to 256 colors (LOSSY for
-    // high-color sources).
-    let target_pf = if force_pal8 {
-        if probe.pixel_format != PixelFormat::Pal8 {
-            eprintln!(
-                "[zmbc-encoder] --force-pal8: source pix_fmt={:?} → pal8 (LOSSY 256-color quantization)",
-                probe.pixel_format
-            );
-        }
-        PixelFormat::Pal8
-    } else {
-        probe.pixel_format
-    };
-
-    // T.7: detect integer-scaled (zoomed) DOS captures and auto-rescale
-    // to native resolution (e.g. 1280x800 → 320x200). The scale filter
-    // uses nearest-neighbour (`flags=neighbor`) so integer-zoom
-    // descaling is pixel-perfect — no bilinear blurring.
-    let scale_target = detect_zoom(probe.width, probe.height);
-    let (encode_width, encode_height) = scale_target.unwrap_or((probe.width, probe.height));
-    if let Some((bw, bh)) = scale_target {
-        eprintln!(
-            "[zmbc-encoder] auto-rescale: {}x{} → {}x{} ({}× zoom, nearest-neighbour)",
-            probe.width,
-            probe.height,
-            bw,
-            bh,
-            probe.width / bw
-        );
-    }
-
-    validate_reencode_target(target_pf, encode_width, encode_height)?;
-
-    let audio_codec = if no_audio || !probe.has_audio {
-        AudioCodec::None
-    } else {
-        AudioCodec::Flac
-    };
-
-    let staging = TempDir::new("zmbc-encoder-staging");
-
-    // For pal8 we run a two-pass ffmpeg pipeline: palettegen to compute
-    // the optimal 256-color palette, then paletteuse to re-quantize the
-    // source into EXACTLY those 256 colors. The second pass is
-    // mathematically lossless for true 8-bit sources; for high-color
-    // sources it is a (lossy) 256-color quantization.
-    // Detect the actual per-frame byte layout that ffmpeg's decoder emits.
-    // Some decoders append a constant-size SUFFIX (palette buffer / side
-    // data) AFTER the pixel data in every frame. The splitting code slices
-    // pixels from offset 0 and discards the trailing suffix; the suffix
-    // size is reported only for diagnostics.
-    let pixel_bytes = encode_width as usize * encode_height as usize * target_pf.bpp_bytes();
-    let actual_frame_size = detect_raw_frame_layout(
-        video_path,
-        target_pf,
-        &staging,
-        probe.width,
-        probe.height,
-        scale_target,
-    )?;
-
-    let mut raw_frames: Vec<Vec<u8>>;
-    let mut palette_for_encoder: Option<[u8; 768]> = None;
-    if target_pf == PixelFormat::Pal8 {
-        let palette_png = staging.path().join("palette.png");
-        let palette_raw = staging.path().join("palette.rgb24");
-        let pal = extract_pal8_palette_raw(video_path, &palette_png, &palette_raw)?;
-        eprintln!("[zmbc-encoder] pal8 palette extracted (768 bytes)");
-        let raw_path = staging.path().join("video.raw");
-        spawn_ffmpeg_video_raw(
-            video_path,
-            &raw_path,
-            target_pf,
-            Some(&palette_png),
-            scale_target,
-        )?;
-        raw_frames = read_raw_frames(&raw_path, actual_frame_size, pixel_bytes)?;
-        eprintln!("[zmbc-encoder] decoded {} raw frame(s)", raw_frames.len());
-
-        // Sort the palette by luma (better sub-filter compression) and
-        // remap every raw 8-bit frame's indices to the sorted palette's
-        // positions. The encoder writes the SORTED palette at every
-        // keyframe boundary; delta frames reference the same sorted
-        // palette implicitly until the next keyframe.
-        let (sorted_palette, old_to_new) = zmbv_core::encode::sort_palette_by_luma_with_map(&pal);
-        eprintln!("[zmbc-encoder] pal8 palette sorted by luma (compresses better with Sub filter)");
-        for frame in raw_frames.iter_mut() {
-            remap_pal8_indices_in_place(frame, &old_to_new);
-        }
-        palette_for_encoder = Some(sorted_palette);
-    } else {
-        let raw_path = staging.path().join("video.raw");
-        spawn_ffmpeg_video_raw(video_path, &raw_path, target_pf, None, scale_target)?;
-        raw_frames = read_raw_frames(&raw_path, actual_frame_size, pixel_bytes)?;
-        eprintln!("[zmbc-encoder] decoded {} raw frame(s)", raw_frames.len());
-    }
-    let probe = VideoProbe {
-        width: encode_width,
-        height: encode_height,
-        pixel_format: target_pf,
-        ..probe
-    };
-
-    let audio_slices: Vec<Vec<u8>> = if audio_codec == AudioCodec::Flac {
-        eprintln!("[zmbc-encoder] extracting per-frame FLAC audio");
-        let slices = extract_per_frame_flac(
-            video_path,
-            probe.framerate,
-            staging.path(),
-            probe.audio_sample_rate,
-            probe.audio_channels,
-        )?;
-        eprintln!("[zmbc-encoder] audio: {} FLAC slices encoded", slices.len());
-        slices
-    } else {
-        eprintln!("[zmbc-encoder] audio: none");
-        Vec::new()
-    };
-
-    if audio_codec == AudioCodec::Flac && audio_slices.len() < raw_frames.len() {
-        eprintln!(
-            "[zmbc-encoder] warning: {} audio slices for {} video frames — trailing frames silent",
-            audio_slices.len(),
-            raw_frames.len()
-        );
-    }
-
-    let interval_frames = keyframe_interval_frames(keyframe_interval, probe.framerate);
-    eprintln!(
-        "[zmbc-encoder] writing zmbc: {} (mode {}, keyframe interval {} frames)",
-        output_path, mode, interval_frames
-    );
-    let encode_start = Instant::now();
-    let frames = write_zmbc_reencode(
-        output_path,
-        &raw_frames,
-        probe.width,
-        probe.height,
-        probe.framerate,
-        probe.pixel_format,
-        mode,
-        audio_codec,
-        &audio_slices,
-        emit_footer,
-        interval_frames,
-        probe.audio_sample_rate,
-        probe.audio_channels,
-        palette_for_encoder.as_ref(),
-        zstd_level,
-    )?;
-
-    eprintln!(
-        "Wrote {} ({}x{} @ {} = {:.4} Hz, {} frame(s))",
-        output_path,
-        probe.width,
-        probe.height,
-        probe.framerate,
-        probe.framerate.hz(),
-        frames
-    );
-
-    // ── HTML report (optional, --from-video only) ─────────────────────
-    if let Some(rp) = report_path {
-        let input = report::InputStats {
-            source_path: video_path.to_string(),
-            container: probe.container.clone(),
-            width: probe.width,
-            height: probe.height,
-            pixel_format_str: probe.pixel_format_str.clone(),
-            pixel_format_zmbc: Some(probe.pixel_format),
-            framerate_num: probe.framerate.num,
-            framerate_den: probe.framerate.den,
-            has_audio: probe.has_audio,
-            audio_codec: probe.audio_codec.clone(),
-            audio_sample_rate: probe.audio_sample_rate,
-            audio_channels: probe.audio_channels,
-            duration_secs: probe.duration_secs,
-            total_bitrate: probe.total_bitrate,
-            // ffprobe's `sample_aspect_ratio` isn't parsed by the
-            // encoder yet, so we honestly report "unknown" rather
-            // than fabricate a value via the output-side heuristic.
-            // The output section shows the PAR stamped into the
-            // .zmbc header (the authoritative value for the encoded
-            // file). A future SAR-parse upgrade can populate this
-            // with the source's actual sample_aspect_ratio.
-            display_aspect_ratio: None,
-        };
-        let ctx = report::build_context(input, Path::new(output_path), encode_start.elapsed())?;
-        let html = report::render_report_html(&ctx);
-        std::fs::write(rp, html).map_err(|e| format!("write report {rp}: {e}"))?;
-        let bytes = std::fs::metadata(rp).map(|m| m.len()).unwrap_or(0);
-        eprintln!(
-            "Wrote {rp} (HTML report: {} capture(s), {:.1} KiB)",
-            ctx.snapshots.len(),
-            bytes as f64 / 1024.0
-        );
-    }
-
-    Ok(())
-}
 
 pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
     let out = Command::new("ffprobe")
@@ -1700,123 +1442,6 @@ pub(crate) fn pixel_format_to_ffmpeg_pix_arg(pf: PixelFormat) -> &'static str {
         PixelFormat::Xrgb8888 => "bgra",
     }
 }
-
-/// Decode the source video to a flat `rawvideo` stream of the given pixel
-/// format — one tightly-packed frame after another, no container, no padding.
-///
-/// When `scale_target` is `Some((w, h))`, ffmpeg's `scale` filter is applied
-/// (`flags=neighbor` for nearest-neighbour, preserving pixel-perfect sharpness
-/// for integer-zoomed captures). The output frame dimensions will be `(w, h)`
-/// regardless of the source dimensions.
-///
-/// For `pal8`, `palette_raw_path` must point to a 768-byte raw RGB palette
-/// previously written by [`extract_pal8_palette_raw`]. ffmpeg's `paletteuse`
-/// filter is then applied to re-quantize the source into EXACTLY those 256
-/// colors, making the pipeline mathematically lossless for true 8-bit
-/// sources. For all other pixel formats `palette_raw_path` is unused.
-fn spawn_ffmpeg_video_raw(
-    video_path: &str,
-    raw_path: &Path,
-    pixel_format: PixelFormat,
-    palette_raw_path: Option<&Path>,
-    scale_target: Option<(u16, u16)>,
-) -> Result<(), String> {
-    let pix_arg = pixel_format_to_ffmpeg_pix_arg(pixel_format);
-    let mut cmd = Command::new("ffmpeg");
-    cmd.arg("-y")
-        .args(["-hide_banner", "-loglevel", "error", "-nostats"])
-        .args(["-i", video_path]);
-    if pixel_format == PixelFormat::Pal8 {
-        // pal8: feed the previously-generated palette as a second input
-        // and apply `paletteuse` so the output uses exactly those 256
-        // colors. This is the standard ffmpeg two-pass lossless path.
-        let palette_path = palette_raw_path.ok_or_else(|| {
-            "pal8 requires a palette raw path (call extract_pal8_palette_raw first)".to_string()
-        })?;
-        if let Some((sw, sh)) = scale_target {
-            // Scale BEFORE paletteuse so the palette is applied to the
-            // downscaled pixels (nearest-neighbour for pixel-perfect
-            // integer-zoomed DOS captures).
-            let filter = format!(
-                "[0:v]scale={sw}:{sh}:flags=neighbor[scaled];[scaled][1:v]paletteuse=dither=none[out]"
-            );
-            eprintln!(
-                "[zmbc-encoder] ffmpeg -i {} -i {} -filter_complex \"{filter}\" -map \"[out]\" -f rawvideo -pix_fmt {} {} (scale to {}x{})",
-                video_path,
-                palette_path.display(),
-                pix_arg,
-                raw_path.display(),
-                sw, sh
-            );
-            cmd.args(["-i", &palette_path.to_string_lossy()])
-                .args(["-an", "-filter_complex", &filter, "-map", "[out]"])
-                .args(["-f", "rawvideo", "-pix_fmt", pix_arg])
-                .arg(raw_path);
-        } else {
-            eprintln!(
-                "[zmbc-encoder] ffmpeg -i {} -i {} -an -filter_complex \"[0:v][1:v]paletteuse=dither=none[out]\" -map \"[out]\" -f rawvideo -pix_fmt {} {}",
-                video_path,
-                palette_path.display(),
-                pix_arg,
-                raw_path.display()
-            );
-            cmd.args(["-i", &palette_path.to_string_lossy()])
-                .args([
-                    "-filter_complex",
-                    "[0:v][1:v]paletteuse=dither=none[out]",
-                    "-map",
-                    "[out]",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    pix_arg,
-                ])
-                .arg(raw_path);
-        }
-    } else {
-        if let Some((sw, sh)) = scale_target {
-            eprintln!(
-                "[zmbc-encoder] ffmpeg -i {} -vf scale={sw}:{sh}:flags=neighbor -an -f rawvideo -pix_fmt {} {}",
-                video_path,
-                pix_arg,
-                raw_path.display()
-            );
-            cmd.args([
-                "-vf",
-                &format!("scale={sw}:{sh}:flags=neighbor"),
-                "-an",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                pix_arg,
-            ])
-            .arg(raw_path);
-        } else {
-            eprintln!(
-                "[zmbc-encoder] ffmpeg -i {} -an -f rawvideo -pix_fmt {} {}",
-                video_path,
-                pix_arg,
-                raw_path.display()
-            );
-            cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", pix_arg])
-                .arg(raw_path);
-        }
-    }
-
-    let output = cmd
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to spawn ffmpeg: {e}. Is 'ffmpeg' on PATH?"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "ffmpeg rawvideo decode failed (exit {:?}):\n{}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(())
-}
-
 /// Extract an optimal 256-color palette for `video_path` by running
 /// ffmpeg's `palettegen` filter. Writes a PNG to `png_path` (ffmpeg's
 /// `paletteuse` filter expects a PNG with a PLTE chunk as its second
@@ -1908,6 +1533,7 @@ pub(crate) fn extract_pal8_palette_raw(
 /// after luma-sorting a pal8 palette so the raw 8-bit pixels that were
 /// emitted against the old palette now reference the new sorted one.
 /// Lossless: each input index maps to exactly one output index.
+#[cfg(test)]
 fn remap_pal8_indices_in_place(frame: &mut [u8], old_to_new: &[u8; 256]) {
     for byte in frame.iter_mut() {
         *byte = old_to_new[*byte as usize];
@@ -1932,6 +1558,7 @@ fn remap_pal8_indices_in_place(frame: &mut [u8], old_to_new: &[u8; 256]) {
 /// (1024-byte palette suffix) this manifested as exactly 1024 junk
 /// pixels at the bottom-right of every decoded frame, with the leading
 /// 1024 pixels missing — the user-visible fingerprint of the bug.
+#[cfg(test)]
 fn split_raw_frames(
     data: &[u8],
     frame_size: usize,
@@ -2038,17 +1665,9 @@ pub(crate) fn detect_raw_frame_layout(
     Ok(actual_frame_size)
 }
 
-/// Read a rawvideo file and split it into actual pixel-payload frames,
-/// stripping any decoder-inserted suffix bytes.
-fn read_raw_frames(
-    path: &Path,
-    frame_size: usize,
-    pixel_bytes: usize,
-) -> Result<Vec<Vec<u8>>, String> {
-    let data =
-        std::fs::read(path).map_err(|e| format!("read raw video '{}': {e}", path.display()))?;
-    split_raw_frames(&data, frame_size, pixel_bytes)
-}
+// Note: orphaned doc from the deleted non-streaming `read_raw_frames`.
+// (The `streaming` path decodes via a pipe and never reads `rawvideo`
+// from disk; only `spawn_ffmpeg_to_pcm` remains — see fn below.)
 
 // ── Per-frame FLAC audio extraction ────────────────────────────────────────
 
@@ -2337,16 +1956,17 @@ pub(crate) fn splice_gop_atomic_audio(
 
 // ── Shared `encode_one_gop` helper ───────────────────────────────────────
 //
-// Called by both the reference `write_zmbc_reencode` path and the
-// streaming `run_encode_from_video_streaming` path. Produces one
-// `GopBlock` from a slice of raw pixel frames + optional per-frame FLAC
-// slices. The video side uses `ZmbzEncoder::encode_gop_atomic_video`
-// and the audio side uses `splice_gop_atomic_audio`.
+// Called by `streaming::run_encode_from_video` (the only `--from-video`
+// path; see streaming-only encode-path consolidation) and by the legacy `--input` mode-1 deep
+// re-encode path ([`write_zmbc_reencode`]). Produces one `GopBlock`
+// from a slice of raw pixel frames + optional per-frame FLAC slices.
+// The video side uses `ZmbzEncoder::encode_gop_atomic_video` and the
+// audio side uses `splice_gop_atomic_audio`.
 //
-// This is the single shared hot-path for GOP-atomic encoding — both the
-// in-memory reference path and the streaming path call it so the wire
-// bytes are byte-identical (any divergence would surface as a per-GOP
-// CRC mismatch and a whole-stream CRC mismatch).
+// This is the single shared hot-path for GOP-atomic encoding — both
+// callers go through it so the wire bytes are byte-identical (any
+// divergence would surface as a per-GOP CRC mismatch and a whole-stream
+// CRC mismatch).
 //
 // The 11-argument signature is dictated by the streaming caller
 // (width, height, pixel_format, compression, zstd_level, frames,
@@ -2994,15 +2614,19 @@ pub(crate) fn reconcile_written_frame_count(
     // and trailer come later).
     footer.flush_pending_gop();
     let actual = footer.recorded_frame_count;
-    // No footer tracking → nothing to reconcile.
-    if !footer.emit {
-        debug_assert_eq!(
-            footer.entries.len(),
-            0,
-            "entries must be empty when emit is false"
-        );
-        return Ok(declared);
-    }
+    // **Why the `!footer.emit` short-circuit is gone:** the old code was
+    //
+    //     if !footer.emit { return Ok(declared); }
+    //
+    // which assumed "no footer → no need to touch the header". That's
+    // wrong: the 40-byte ZMBC header's `frame_count` field is read by
+    // `SeekableZmbcReader::seek_to_frame` regardless of whether a
+    // footer index is present, and an incorrect `frame_count = 0` on
+    // disk panics the bound-check. So even the streaming path with
+    // `--no-footer-index` MUST patch the header when the streaming
+    // sentinel `0` was stamped upfront. Skip the patch only when
+    // `actual == declared` — that's the legacy `--input` paths
+    // (which already pre-stamped the correct count).
     if actual == declared {
         return Ok(declared);
     }
@@ -3438,6 +3062,17 @@ impl FooterIndexTracker {
         block: &FrameBlock,
         is_keyframe: bool,
     ) -> Result<(), String> {
+        // **Why the `recorded_frame_count += 1` lives BEFORE the `!emit`
+        // early-return:** the reconciler in
+        // `reconcile_written_frame_count` reads this counter as the actual
+        // frame count regardless of whether the footer index is being emitted.
+        // Pre-O.9a this bump lived inside the `if self.emit` branch -- which
+        // left `recorded_frame_count = 0` for any `--no-footer-index` encode
+        // and caused the reconciler to short-circuit to `Ok(0)` or wrongly
+        // back-patch `frame_count = 0`. CRC + entries bookkeeping IS still
+        // gated on `emit`, but the count tracker is a header-reconciliation
+        // concern, not a footer-only concern.
+        self.recorded_frame_count += 1;
         if !self.emit {
             return Ok(());
         }
@@ -3459,7 +3094,6 @@ impl FooterIndexTracker {
 
         self.current_gop_size += block_size;
         self.has_pending = true;
-        self.recorded_frame_count += 1;
 
         Ok(())
     }
@@ -3473,6 +3107,13 @@ impl FooterIndexTracker {
     /// `block.frame_count` (one GOP may carry varying K frames, e.g. the
     /// trailing GOP of a non-multiple-of-K total).
     pub(crate) fn record_gop_block(&mut self, block: &GopBlock) -> Result<(), String> {
+        // **Why the bump lives BEFORE the `!emit` early-return:** see the
+        // parallel comment on `fn record` above. The counter tracks the
+        // actual number of frames written, which is a header-reconciliation
+        // concern (every on-disk file must have a correct `frame_count`
+        // regardless of `--no-footer-index`); CRC + entries bookkeeping IS
+        // still gated on `emit`.
+        self.recorded_frame_count += block.frame_count as u32;
         if !self.emit {
             return Ok(());
         }
@@ -3485,7 +3126,6 @@ impl FooterIndexTracker {
         self.entries.push(IndexEntry {
             keyframe_block_size: block_size,
         });
-        self.recorded_frame_count += block.frame_count as u32;
         Ok(())
     }
     /// Append the Index Array + Trailer (if `emit` was true). The
@@ -3529,6 +3169,7 @@ impl FooterIndexTracker {
 
 #[cfg(test)]
 mod tests {
+    use super::streaming::run_encode_from_video;
     use super::*;
     use std::io::Write;
     use zmbv_core::raw_to_rgba;
@@ -3724,7 +3365,6 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
-            false,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("must supply"));
@@ -3748,7 +3388,6 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
-            false,
         );
         assert!(r.is_err());
     }
@@ -3808,7 +3447,6 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
-            false,
         )
         .unwrap();
 
@@ -3867,7 +3505,6 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
-            false,
         )
         .unwrap();
         let file = File::open(&output_path).unwrap();
@@ -3915,7 +3552,6 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
-            false,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("frame count mismatch"));
@@ -4285,7 +3921,6 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
-            false,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -4317,7 +3952,6 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
-            false,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -4353,7 +3987,6 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
-            false,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -4522,7 +4155,6 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
-            false,
         )
         .unwrap();
         (video_path_dir, out_path_dir, PathBuf::from(out_path))
@@ -4924,7 +4556,6 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
-            false,
         )
         .unwrap();
 

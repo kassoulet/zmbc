@@ -313,10 +313,11 @@ reflects the **actual** state of the tree.
 
 ### Known issues (previously reported, now fixed)
 
-- **[RESOLVED]** **`zmbc-encoder` memory explosion** — `pack --from-video --streaming`
- now processes one GOP at a time via an ffmpeg pipe, reducing peak RSS
- from ~30 GB to ~one GOP's worth of data. The `--streaming` flag is
- opt-in; long captures should always use it.
+- **[RESOLVED]** **`zmbc-encoder` memory explosion** — `pack --from-video`
+ now processes one GOP at a time via an `ffmpeg` pipe (the streaming
+ path is the only `--from-video` path), reducing
+ peak RSS from ~30 GB to ~one GOP's worth of data. The `--streaming`
+ flag was deleted — long captures no longer need to opt in.
 
 - **[RESOLVED]** **`peek_frame_type` misclassification** (`O.1`) — the
  hard-coded 64 KiB decompress cap was replaced with a direct 1-byte
