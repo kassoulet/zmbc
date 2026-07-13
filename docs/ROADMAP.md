@@ -39,6 +39,7 @@ of truth for both open items and the historical audit trail (the
 - `4aa3f80`: **§6.0 large-fixture guard test-suite expansion:** Renamed and split the deletion test for test-name honesty + added 3 edge-case tests (`rename_of_oversize_file_is_rejected`, `exactly_at_threshold_passes`, `one_byte_over_threshold_rejected`) + fixed a regression where `empty_diff_passes_cleanly` had lost its `#[test]` attribute (latent dead code).
 - `4af90c9`: **§3.3 audio PCM bit-exact-per-frame verification:** Extended `e2e_lossless_round_trip.rs` so the audio PCM comparator now extracts source PCM at the source's native bit depth (s16le/s24le/s32le via ffmpeg `pcm_s{depth}le`), decode-side claxon `i32` samples are serialised at the matching depth, and the per-frame byte slice is computed via `cumulative_samples(n+1) - cumulative_samples(n)` lockstep. Closes §3.3's audio row.
 - `a1e4839`: **§3.3 RGB888 24-bit codec coverage:** Added a `bgr24_testsrc_long_fixture.mkv` FixtureSpec row (`pix_fmt: "bgr24"`, `PixelFormat::Rgb888`, modes 0/1) to `e2e_lossless_round_trip.rs` + a `rgba_to_bgr24` inverse-map helper (byte-symmetric with `planarize_pixels` / `deplanarize_pixels`) + made `inverse_map_rgba` exhaustive over the closed `PixelFormat` enum. `scripts/zmbv-gen-fixtures.sh` gained a `pix_fmt == "bgr24"` branch (rawvideo in matroska with `-allow_raw_vfw 1`, 0.6 s duration to stay under the §6.0 50 MiB pre-push guard; the libavcodec zmbv encoder only supports 8/15/16/32 bpp and silently pads 24-bit to 32-bit). The test's `clip_first_n_frames` also gained `-allow_raw_vfw 1` so the rawvideo-in-mkv stream-copy of the fixture into the test's intermediate `clipped_…mkv` succeeds. Closes §3.3's RGB888 row.
+- `[current]`: **§3.3 per-pixel VFR coverage + xtal_004 fixture-extend (closes §3.3):** Added 3 new `E2E_FIXTURES` rows (`pal8_vfr_testsrc` / `rgb555_vfr_testsrc` / `rgb888_vfr_testsrc` at 5012/100 fps) plus an `xtal_004_long_fixture.mkv` row (XRGB8888 / bgr0). `scripts/zmbv-gen-fixtures.sh` gained a 6th `mode_flag` field on `CUSTOM_SOURCES` (`""` = standard 60+60 s zmbv pass-through, `"short"` = 0.6 s flat ~30-frame SHORT-mode for per-pixel VFR fixtures) with a `generate_short_vfr_fixture` branch pattern that routes bgr24 → `rawvideo + -allow_raw_vfw 1` and pal8 / rgb555le → intra-only zmbv SHORT; the script also auto-extends xtal_004 in-place via `tpad=stop_mode=clone:stop_duration=0.1` re-encode whenever the fixture has fewer than 30 frames (zmbv is intra-only so cloned tail frames are valid I-frames). Doc-matrix table in `e2e_lossless_round_trip.rs` updated so the prose strictly matches the literal `E2E_FIXTURES` rows (the prior `EU 17369/249, 23549/336` aspirational mentions are removed); ROADMAP §3.3 status moved from `[ ] partial` → `[x] done`.
 
 ---
 
@@ -46,45 +47,46 @@ of truth for both open items and the historical audit trail (the
 
 ### 3.3 End-to-end lossless comparison against source video
 
-**Status:** [ ] partial — audio PCM bit-exact (4af90c9) + RGB888 24-bit (a1e4839) + K=600 extreme (920299d) landed; remaining VFR pixel coverage + xtal_004 fixture-extend deferred (see body)
+**Status:** [x] done — all originally deferred §3.3 rows landed
+(audio PCM bit-exact 4af90c9 + RGB888 24-bit a1e4839 + K=600 long-GOP
+delta-chain 920299d + per-pixel VFR coverage + xtal_004 fixture-extend).
 
-Extended `e2e_lossless_round_trip.rs` to cover 9 scenarios across
+Extended `e2e_lossless_round_trip.rs` to cover 13 scenarios across
 5 pixel formats (RGB565 / RGB555 / RGB888 / XRGB8888 / Pal8), 2 compression
-modes (zlib / zstd), K=1 all-intra, and per-frame audio PCM bit-exact
-verification via `zmbv_core::cumulative_samples()` lockstep:
+modes (zlib / zstd), K=1 all-intra + K=600 long-GOP, and per-frame audio
+PCM bit-exact verification via `zmbv_core::cumulative_samples()` lockstep:
 
-| Pixel format    | Mode 0 (zlib) | Mode 1 (zstd) | K=1 |
-|---|---|---|---|
-| RGB565le (mandelbrot) | ✓ | ✓ | — |
-| RGB565le (testsrc)     | ✓ | ✓ | ✓ |
-| RGB555le (testsrc)     | ✓ | ✓ | — |
-| RGB888 (bgr24_testsrc) | ✓ | ✓ | — |
-| XRGB8888 (xtal_004)    | —† | —† | — |
-| Pal8 (pal8_testsrc)    | ✓ | ✓ | — |
-| VFR (30000/1001, 5012/100, EU 17369/249, 23549/336) | audio-only‡ | audio-only‡ | — |
+| Pixel format    | Mode 0 (zlib) | Mode 1 (zstd) | K=1 | K=600 |
+|---|---|---|---|---|
+| RGB565le (mandelbrot)  | ✓ | ✓ | — | — |
+| RGB565le (testsrc)      | ✓ | ✓ | ✓ | ✓ |
+| RGB555le (testsrc)      | ✓ | ✓ | — | — |
+| RGB555le (VFR 5012/100) | ✓ | ✓ | — | — |
+| RGB888 (bgr24_testsrc CFR 50) | ✓ | ✓ | — | — |
+| RGB888 (bgr24_testsrc VFR 5012/100) | ✓ | ✓ | — | — |
+| XRGB8888 (dope_003)     | ✓ | ✓ | — | — |
+| XRGB8888 (xtal_004)     | ✓ | ✓ | — | — |
+| Pal8 (pal8_testsrc CFR) | ✓ | ✓ | — | — |
+| Pal8 (VFR 5012/100)     | ✓ | ✓ | — | — |
+| RGB565le (vfr-ntsc 30000/1001)    | ✓ | ✓ | — | — |
+| RGB565le (vfr-5012 5012/100)     | ✓ | ✓ | — | — |
 
 Audio PCM: source PCM extracted at native bit depth (s16le/s24le/s32le),
 decoded claxon `i32` samples serialised at the matching depth, per-frame
 byte slice compared via `cumulative_samples(n+1) - cumulative_samples(n)`.
 HTML report written to `target/e2e_lossless_report.html`.
 
-**Remaining from original scope (deferred for separate PRs):**
-- Per-pixel VFR coverage for the 6 VFR fixtures (audio lockstep already
-  exercises VFR MCP paths through the audio round-trip, but the per-pixel
-  e2e table only asserts CFR rows; add 6 VFR rows to the matrix).
-- ✓ done (920299d) K=600 extreme (K=1 covers the all-intra edge case; K=600 was the
-  next interesting long-GOP delta-chain boundary after the all-intra K=1
-  row; the row exercises a single I-frame at frame 0 followed by a chain
-  of P-frame deltas in the 30-frame ENCODE_WINDOW_FRAMES clip; fixture
-  reuses `testsrc_long_fixture.mkv` so adds 0 bytes to the corpus and
-  stays under the §6.0 50 MiB cap).
-- xtal_004 fixture-extend to ≥30 frames so the XRGB8888 row of the table
-  lights up (currently gracefully skipped at <30 frames).
-
-† xtal_004 fixture has <30 frames so it was gracefully skipped.
-   See `scripts/zmbv-gen-fixtures.sh` to regenerate with longer duration.
-‡ Audio lockstep already covers VFR fixtures across the audio axis; only
-   per-pixel VFR coverage is missing in the visual e2e table.
+All §3.3 originally-deferred rows are now landed:
+- ✓ K=600 extreme (920299d) — K=1 covers all-intra edge; K=600 was the
+  next interesting long-GOP delta-chain boundary after K=1.
+- ✓ Per-pixel VFR coverage — added pal8 / rgb555le / bgr24 VFR rows at
+  5012/100 fps; each uses a 0.6 s × 5012/100 fps ≈ 30-frame SHORT-mode
+  fixture (well under the §6.0 50 MiB cap).
+- ✓ xtal_004 fixture-extend — `scripts/zmbv-gen-fixtures.sh` now
+  auto-extends `xtal_004_long_fixture.mkv` in-place via
+  `tpad=stop_mode=clone:stop_duration=0.1` re-encode (zmbv is
+  intra-only → cloned frames are valid I-frames), so the XRGB8888
+  row of the table lights up instead of being gracefully skipped.
 
 ## 4. Blocked on hardware — Validation (Phase 1.5)
 

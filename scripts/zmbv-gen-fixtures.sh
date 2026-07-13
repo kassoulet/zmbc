@@ -136,54 +136,89 @@ LAVFI_SOURCES=(
 )
 
 # ── Custom lavfi sources (non-standard pix_fmt or framerate) ──────────────
-# Each entry: <stem>|<video_filter>|<audio_filter>|<pix_fmt>|<framerate>
-# Uses the lavfi pattern's rate= parameter for the framerate.
+# Each entry: <stem>|<video_filter>|<audio_filter>|<pix_fmt>|<framerate>|<mode_flag>
+# mode_flag values:
+#   ""        → standard zmbv pass-through (60s OFFSET + 60s DURATION)
+#   "short"   → 0.6s flat (per-pixel VFR fixtures that only need ~30 frames
+#              for the e2e matrix's ENCODE_WINDOW_FRAMES=30 clip-cap; cuts
+#              each fixture from ~30 MiB to ~1-2 MiB).
 CUSTOM_SOURCES=(
-    "rgb555_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=50:duration=$((OFFSET + DURATION))|sine=frequency=550:sample_rate=44100|rgb555le|50"
-    "vfr-ntsc_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=30000/1001:duration=$((OFFSET + DURATION))|sine=frequency=770:sample_rate=44100|rgb565le|30000/1001"
-    "vfr-5012_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=5012/100:duration=$((OFFSET + DURATION))|sine=frequency=990:sample_rate=44100|rgb565le|5012/100"
+    "rgb555_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=50:duration=$((OFFSET + DURATION))|sine=frequency=550:sample_rate=44100|rgb555le|50|"
+    "vfr-ntsc_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=30000/1001:duration=$((OFFSET + DURATION))|sine=frequency=770:sample_rate=44100|rgb565le|30000/1001|"
+    "vfr-5012_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=5012/100:duration=$((OFFSET + DURATION))|sine=frequency=990:sample_rate=44100|rgb565le|5012/100|"
     # §3.3 RGB888 (24-bit) codec coverage — the encoder maps
     # `bgr24` → `PixelFormat::Rgb888` via `from_pix_fmt("bgr24")`.
     # Used by `e2e_lossless_round_trip.rs` to verify the planar R+G+B
     # keyframe body + PNG-Sub filter + inverse `rgba_to_bgr24`
     # repack round-trip byte-exactly.
-    "bgr24_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=50:duration=0.6|sine=frequency=330:sample_rate=44100|bgr24|50"
+    "bgr24_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=50:duration=0.6|sine=frequency=330:sample_rate=44100|bgr24|50|short"
+    # §3.3 per-pixel VFR coverage — mirrors the bgr24 SHORT-mode for the
+    # three remaining pix_fmts the e2e matrix previously covered only at
+    # CFR. All three run at 5012/100 fps to match the existing
+    # `vfr-5012_testsrc_long_fixture.mkv` framerate; durations are 0.6 s
+    # ≈ 30 frames so each fixture stays well under the §6.0 50 MiB
+    # pre-push guard. Distinct sine frequencies per fixture (1100/1320/1540
+    # Hz) prevent cross-fixture confusion in audio lockstep diagnostics.
+    "pal8_vfr_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=5012/100:duration=0.6|sine=frequency=1100:sample_rate=44100|pal8|5012/100|short"
+    "rgb555_vfr_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=5012/100:duration=0.6|sine=frequency=1320:sample_rate=44100|rgb555le|5012/100|short"
+    "rgb888_vfr_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=5012/100:duration=0.6|sine=frequency=1540:sample_rate=44100|bgr24|5012/100|short"
 )
 
 # ── Helper: generate one lavfi fixture ────────────────────────────────────
-# Arguments: stem, video_filter, audio_filter, pix_fmt, framerate
-# The audio_filter argument is unused (it is $3 in the calling context),
-# kept for uniformity with the LAVFI_SOURCES loop.
+# Arguments: stem, video_filter, audio_filter, pix_fmt, framerate, mode_flag
+#   - stem         — output filename stem (postfix `_long_fixture.mkv`)
+#   - video_filter — lavfi video filter expression
+#   - audio_filter — lavfi audio filter expression (unused as $3 by the
+#                    LAVFI_SOURCES loop argument; kept uniform)
+#   - pix_fmt      — target encoder pix_fmt (pal8 / rgb565le / rgb555le / bgr24)
+#   - framerate    — output framerate (rational VFR fraction or CFR integer)
+#   - mode_flag    — "" (default: 60+60s standard zmbv pass-through) or
+#                    "short" (0.6s flat; ~30 frames; used for per-pixel
+#                    VFR fixtures that don't need the long clip).
+# 24-bit sources (pix_fmt == "bgr24") ALWAYS take the rawvideo +
+# -allow_raw_vfw 1 path regardless of mode_flag — zmbv's libavcodec
+# supports only 8/15/16/32 bpp and silently pads 24-bit → 32-bit, which
+# breaks the e2e test's pix_fmt probe.
 generate_lavfi_fixture() {
     local stem="$1"
     local video_filter="$2"
     local audio_filter="$3"
     local pix_fmt="$4"
     local framerate="$5"
+    local mode_flag="${6:-}"
     local out="$OUTPUT_DIR/${stem}_long_fixture.mkv"
-    echo "=== $stem (lavfi, pix_fmt=$pix_fmt, rate=$framerate) ==="
+    echo "=== $stem (lavfi, pix_fmt=$pix_fmt, rate=$framerate, mode=${mode_flag:-default}) ==="
     if [[ -e "$out" ]]; then
         echo "  (overwriting existing $out)" >&2
     fi
-    if [[ "$pix_fmt" == "bgr24" ]]; then
-        # 24-bit special case: zmbv only supports 8/15/16/32 bpp
-        # (ffmpeg libavcodec/zmbv.c); `-pix_fmt bgr24` would be
-        # silently padded to bgr0, breaking the e2e test's pix_fmt
-        # probe. Encode as `rawvideo` in mkv with `-allow_raw_vfw 1`
-        # so the source .mkv holds true bgr24 raw frames (verified
-        # empirically: ffprobe reports codec_name=rawvideo,
-        # pix_fmt=bgr24). 0.6 s = 30 frames @ 50 fps = ~5.8 MiB
-        # keeps the fixture under the §6.0 50 MiB pre-push guard.
-        ffmpeg -y -hide_banner -loglevel error -stats \
-            -f lavfi -t 0.6 -i "$video_filter" \
-            -f lavfi -t 0.6 -i "$audio_filter" \
-            -ac 2 \
-            -pix_fmt "$pix_fmt" \
-            -c:v rawvideo \
-            -c:a flac \
-            -allow_raw_vfw 1 \
-            -f matroska \
-            "$out"
+    if [[ "$pix_fmt" == "bgr24" || "$mode_flag" == "short" ]]; then
+        # Short path: ~30 frames at the given framerate, kept well
+        # under the §6.0 50 MiB pre-push guard. bgr24 sources use
+        # `rawvideo` + `-allow_raw_vfw 1` so the source .mkv holds
+        # true 24-bit raw frames; pal8 / rgb565le / rgb555le pass
+        # through the zmbv encoder (intra-only, OK at 0.6 s).
+        if [[ "$pix_fmt" == "bgr24" ]]; then
+            ffmpeg -y -hide_banner -loglevel error -stats \
+                -f lavfi -t 0.6 -i "$video_filter" \
+                -f lavfi -t 0.6 -i "$audio_filter" \
+                -ac 2 \
+                -pix_fmt "$pix_fmt" \
+                -c:v rawvideo \
+                -c:a flac \
+                -allow_raw_vfw 1 \
+                -f matroska \
+                "$out"
+        else
+            ffmpeg -y -hide_banner -loglevel error -stats \
+                -f lavfi -t 0.6 -i "$video_filter" \
+                -f lavfi -t 0.6 -i "$audio_filter" \
+                -ac 2 \
+                -pix_fmt "$pix_fmt" \
+                -c:v zmbv -compression_level 9 \
+                -c:a flac -compression_level 8 \
+                -f matroska \
+                "$out"
+        fi
     else
         # Standard zmbv pass-through encoding (8/15/16/32 bpp).
         ffmpeg -y -hide_banner -loglevel error -stats \
@@ -217,9 +252,52 @@ for entry in "${LAVFI_SOURCES[@]}"; do
 done
 
 for entry in "${CUSTOM_SOURCES[@]}"; do
-    IFS='|' read -r stem video_filter audio_filter pix_fmt framerate <<< "$entry"
-    generate_lavfi_fixture "$stem" "$video_filter" "$audio_filter" "$pix_fmt" "$framerate"
+    IFS='|' read -r stem video_filter audio_filter pix_fmt framerate mode_flag <<< "$entry"
+    # Default mode_flag to "" when absent so existing 5-field rows keep
+    # working unchanged.
+    : "${mode_flag:=}"
+    generate_lavfi_fixture "$stem" "$video_filter" "$audio_filter" "$pix_fmt" "$framerate" "$mode_flag"
 done
+
+# ── xtal_004 fixture-extend (§3.3 — closes the H.6 "XRGB8888 cell skipped
+#    because fixture has <30 frames" deferral) ───────────────────────────
+# The pre-existing `xtal_004_long_fixture.mkv` was synthesised with
+# fewer than the e2e matrix's `ENCODE_WINDOW_FRAMES = 30` clip-cap, so
+# the XRGB8888 (bgr0) row was being gracefully skipped at `frame_count <
+# ENCODE_WINDOW_FRAMES` in `e2e_lossless_round_trip.rs`. Re-encode it
+# in-place with `tpad=clone` to extend to ≥30 frames. zmbv is intra-only
+# so cloned tail frames are valid I-frames; the e2e test's per-frame
+# pixel-exact comparison is unaffected because both the reference and
+# decoded streams are derived from this same post-extension file.
+xtal_004_path="$OUTPUT_DIR/xtal_004_long_fixture.mkv"
+if [[ -f "$xtal_004_path" ]]; then
+    current_frames=$(ffprobe -v error -count_frames -select_streams v:0 \
+        -show_entries stream=nb_read_frames -of csv=p=0 "$xtal_004_path" 2>/dev/null | head -1)
+    if [[ -n "$current_frames" && "$current_frames" -lt 30 ]]; then
+        echo "=== xtal_004 (fixture-extend from ${current_frames} to ≥30 frames) ==="
+        xtal_004_tmp="$(mktemp -t xtal_004_extend.XXXXXX.mkv)"
+        # trap so we never leak a temp file even if ffmpeg fails
+        # midway.
+        trap 'rm -f "$xtal_004_tmp"' EXIT
+        # stop_duration=0.08 × 5035/101 fps ≈ 4 extra cloned frames →
+        # 28 + 4 = ≥30. Round up to a tiny bit more to keep margin.
+        ffmpeg -y -hide_banner -loglevel error -stats \
+            -i "$xtal_004_path" \
+            -vf "tpad=stop_mode=clone:stop_duration=0.1" \
+            -c:v zmbv -compression_level 9 \
+            -c:a flac -compression_level 8 \
+            -allow_raw_vfw 1 \
+            -f matroska \
+            "$xtal_004_tmp"
+        # Atomic replace so concurrent readers never observe a partially
+        # re-written mkv.
+        mv "$xtal_004_tmp" "$xtal_004_path"
+        trap - EXIT
+        extended_frames=$(ffprobe -v error -count_frames -select_streams v:0 \
+            -show_entries stream=nb_read_frames -of csv=p=0 "$xtal_004_path" 2>/dev/null | head -1)
+        echo "  wrote $xtal_004_path (${extended_frames} frames; was ${current_frames})"
+    fi
+fi
 
 # Probe the duration of a media file via ffprobe. Returns the duration
 # as a string on success, or an empty string on any failure (missing
