@@ -89,3 +89,9 @@ repos:
         language: script
         pass_filenames: false
         stages: [pre-push]
+
+      - id: check-doc-drift
+        name: check-doc-drift (validate code constants vs documentation)
+        entry: scripts/check-doc-drift.sh
+        language: script
+        pass_filenames: false
