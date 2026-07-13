@@ -11,6 +11,7 @@ import JSZip from "jszip";
 
 class AudioPlayer {
   private ctx: AudioContext | null = null;
+  private _src: AudioBufferSourceNode | null = null;
 
   private ensureCtx(): AudioContext {
     if (!this.ctx) this.ctx = new AudioContext();
@@ -19,7 +20,7 @@ class AudioPlayer {
 
   /** Decode and play raw FLAC bytes. Chrome/Firefox/Safari all support FLAC.
    *  Returns immediately; audio plays asynchronously. */
-  play(flacBytes: Uint8Array, opts?: { when?: number }): void {
+  play(flacBytes: Uint8Array): void {
     const ctx = this.ensureCtx();
     if (ctx.state === "suspended") ctx.resume();
     // Slice the correct byte range from the underlying buffer.
@@ -29,15 +30,22 @@ class AudioPlayer {
     ) as ArrayBuffer;
     ctx.decodeAudioData(buf)
       .then((ab) => {
+        // Stop previous GOP audio to prevent overlapping playback.
+        if (this._src) {
+          try { this._src.stop(); } catch { /* already ended */ }
+          this._src = null;
+        }
         const src = ctx.createBufferSource();
         src.buffer = ab;
         src.connect(ctx.destination);
-        src.start(opts?.when ?? 0);
+        this._src = src;
+        src.start(0);
       })
       .catch(() => { /* ignore decode errors */ });
   }
 
   close(): void {
+    this._src = null;
     this.ctx?.close();
     this.ctx = null;
   }

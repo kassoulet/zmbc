@@ -302,11 +302,12 @@ impl AudioEngine {
         audio_codec: AudioCodec,
         framerate: zmbc_core::Framerate,
         compression: CompressionType,
+        audio_sample_rate: u32,
         verbose: bool,
     ) -> Option<Self> {
         match audio_codec {
             AudioCodec::Flac => Self::new_flac(frames, framerate, compression, verbose),
-            AudioCodec::Pcm => Self::new_pcm(frames, framerate, verbose),
+            AudioCodec::Pcm => Self::new_pcm(frames, framerate, audio_sample_rate, verbose),
             _ => None,
         }
     }
@@ -318,6 +319,7 @@ impl AudioEngine {
     fn new_pcm(
         frames: &[zmbc_core::ContainerBlock],
         _framerate: zmbc_core::Framerate,
+        audio_sample_rate: u32,
         verbose: bool,
     ) -> Option<Self> {
         let mut frame_audio: Vec<Vec<i16>> = Vec::new();
@@ -399,7 +401,7 @@ impl AudioEngine {
                 frame_audio.len()
             );
         }
-        Self::init_audio_output(frame_audio, 44100, 2, AudioCodec::Pcm)
+        Self::init_audio_output(frame_audio, audio_sample_rate.max(1), 2, AudioCodec::Pcm)
     }
 
     /// FLAC payload: per-frame FLAC slice in legacy format; per-GOP
@@ -550,16 +552,11 @@ impl AudioEngine {
     }
 
     fn init_audio_output(
-        frame_audio: Vec<Vec<i16>>,
+        mut frame_audio: Vec<Vec<i16>>,
         sample_rate: u32,
         channels: u16,
         codec: AudioCodec,
     ) -> Option<Self> {
-        let buffer: Arc<Mutex<VecDeque<i16>>> =
-            Arc::new(Mutex::new(VecDeque::with_capacity(65536)));
-        let buffer_cap = (sample_rate as usize) * (channels as usize) * 2; // ~2 s
-        let underruns: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
-
         let host = cpal::default_host();
         let device = match host.default_output_device() {
             Some(d) => d,
@@ -578,9 +575,36 @@ impl AudioEngine {
             },
         };
 
+        // Query the device's default output config to determine the
+        // actual sample rate the device/host will use.  If it differs
+        // from the source rate, resample the PCM data to match.
+        let device_rate: u32 = device
+            .default_output_config()
+            .ok()
+            .map_or(sample_rate, |cfg| cfg.sample_rate().0);
+        let final_rate = if device_rate != sample_rate && device_rate > 0 {
+            eprintln!(
+                "[audio] resampling from {} Hz to {} Hz to match device",
+                sample_rate, device_rate
+            );
+            for frame in frame_audio.iter_mut() {
+                if !frame.is_empty() {
+                    *frame = resample_pcm(frame, channels, sample_rate, device_rate);
+                }
+            }
+            device_rate
+        } else {
+            sample_rate
+        };
+
+        let buffer: Arc<Mutex<VecDeque<i16>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(65536)));
+        let buffer_cap = (final_rate as usize) * (channels as usize) * 2; // ~2 s
+        let underruns: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+
         let config = cpal::StreamConfig {
             channels: channels as cpal::ChannelCount,
-            sample_rate: cpal::SampleRate(sample_rate),
+            sample_rate: cpal::SampleRate(final_rate),
             buffer_size: cpal::BufferSize::Default,
         };
 
@@ -623,7 +647,7 @@ impl AudioEngine {
             frame_audio,
             buffer,
             _stream: stream,
-            sample_rate,
+            sample_rate: final_rate,
             channels,
             buffer_cap,
             underruns,
@@ -689,6 +713,39 @@ fn decode_flac_slice(data: impl AsRef<[u8]>) -> Result<(Vec<i16>, u32, u16), Str
         })
         .collect::<Result<Vec<i16>, String>>()?;
     Ok((samples, info.sample_rate, info.channels as u16))
+}
+
+/// Simple linear-interpolation resampler for interleaved i16 PCM.
+/// Resamples from `src_rate` Hz to `dst_rate` Hz, preserving channel count.
+/// Used to match the audio to the device's native sample rate.
+fn resample_pcm(samples: &[i16], channels: u16, src_rate: u32, dst_rate: u32) -> Vec<i16> {
+    if src_rate == dst_rate || samples.is_empty() || channels == 0 {
+        return samples.to_vec();
+    }
+    let ch = channels as usize;
+    let src_frames = samples.len() / ch;
+    if src_frames == 0 {
+        return Vec::new();
+    }
+    let dst_frames =
+        ((src_frames as u64).saturating_mul(dst_rate as u64) / src_rate as u64) as usize;
+    if dst_frames == 0 {
+        return Vec::new();
+    }
+    let ratio = src_rate as f64 / dst_rate as f64;
+    let mut out = vec![0i16; dst_frames * ch];
+    for df in 0..dst_frames {
+        let src_pos = df as f64 * ratio;
+        let floor = src_pos as usize;
+        let frac = src_pos - floor as f64;
+        let ceil = (floor + 1).min(src_frames - 1);
+        for c in 0..ch {
+            let a = samples[floor * ch + c] as f64;
+            let b = samples[ceil * ch + c] as f64;
+            out[df * ch + c] = (a + (b - a) * frac).round() as i16;
+        }
+    }
+    out
 }
 
 // ── Application state ──────────────────────────────────────────────────────
@@ -838,6 +895,7 @@ impl PlayerApp {
             header.audio_codec,
             header.framerate,
             header.compression,
+            header.audio_sample_rate,
             verbose,
         );
 
