@@ -76,3 +76,16 @@ repos:
         files: ^zmbc-web-player/
         pass_filenames: false
         stages: [pre-push]
+
+      # Pre-push guard against accidental pushes of oversize fixture files.
+      # Threshold 50 MiB matches GitHub's "use Git LFS" recommendation
+      # boundary. Inspects only files added or modified in the push range
+      # (deletions filtered) and aborts with exit 1 if any exceed the limit.
+      # See scripts/large-fixture-guard.sh for the implementation.
+      # Integration tests: tests/large_fixture_guard.rs.
+      - id: large-fixture-guard
+        name: large-fixture-guard (block pushes adding files > 50 MiB)
+        entry: scripts/large-fixture-guard.sh
+        language: script
+        pass_filenames: false
+        stages: [pre-push]
