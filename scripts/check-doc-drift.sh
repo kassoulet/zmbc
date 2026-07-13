@@ -40,7 +40,6 @@ MAX_DIMENSION=$(grep -oE 'pub const MAX_DIMENSION: u32 = [0-9]+' zmbv-core/src/h
 grep -qE 'Lead-in byte layout \(27 bytes, fixed\)' zmbv-core/src/gop_block.rs \
     || { echo "ERROR: GOP_LEAD_IN '27-byte lead-in' anchor not found in zmbv-core/src/gop_block.rs" >&2; exit 2; }
 GOP_LEAD_IN=27
-GOP_LEAD_IN_SOURCE="zmbv-core/src/gop_block.rs (27-byte lead-in comment)"
 GOP_LEAD_IN_SOURCE="zmbv-core/src/gop_block.rs: `27-byte lead-in` anchor"
 
 # TRAILER_SIZE — zmbv-core/src/footer.rs
@@ -71,7 +70,6 @@ VERSION=$(grep -oE 'pub const VERSION: u16 = [0-9]+' zmbv-core/src/header.rs \
 grep -qE '^[[:space:]]*fn keyframe_interval_frames\b' zmbc-encoder/src/main.rs \
     || { echo "ERROR: 'fn keyframe_interval_frames' anchor not found in zmbc-encoder/src/main.rs" >&2; exit 2; }
 KF_DEFAULT=500
-KF_DEFAULT_SOURCE="zmbc-encoder/src/main.rs (fn keyframe_interval_frames)"
 KF_DEFAULT_SOURCE="zmbc-encoder/src/main.rs: `fn keyframe_interval_frames` `selects the default of 500 frames`"
 
 # ====== Drift assertions ======================================================
