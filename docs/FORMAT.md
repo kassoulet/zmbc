@@ -1,4 +1,4 @@
-# The ZMBC Container Format
+# The ZMBZ Container Format
 
 > Extracted from [`SPEC.md`](../SPEC.md) §3.
 > This document defines the `.zmbc` flat-binary container format —
@@ -6,7 +6,7 @@
 
 ---
 
-## Why ZMBC? — Rationale
+## Why ZMBZ? — Rationale
 
 The `.zmbc` format was purpose-built because **no existing container meets all of
 the project's requirements simultaneously**. Here's what each alternative falls
@@ -85,7 +85,7 @@ A `.zmbc` file is: **`[Header]` → `[Frame Blocks …]` → `[Footer Index]`** 
 
 | Offset | Size | Field | Notes |
 |--------|------|-------|-------|
-| `0x00` | 4 | Magic | ASCII `"ZMBC"` |
+| `0x00` | 4 | Magic | ASCII `"ZMBZ"` |
 | `0x04` | 2 | Version | u16 LE = **1** |
 | `0x06` | 2 | Width | u16 LE (arbitrary low-res targets) |
 | `0x08` | 2 | Height | u16 LE (arbitrary low-res targets) |
@@ -168,7 +168,7 @@ both `0` and the audio payload is empty):
 
 | Size | Field | Notes |
 |------|--------------------------|-------|
-| 1 | `flags` | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bits 1–7 reserved (see E2) |
+| 1 | `flags` | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bit 2 = GOPBlock layout marker (`FRAME_FLAG_GOP_BLOCK = 0x04` in `zmbv-core/src/container_block.rs`, **must** be set on every GOPBlock); bits 1, 3–7 reserved (see E2) |
 | 4 | `gop_crc32c` | u32 LE — CRC-32C over `(gop_video_payload ‖ gop_audio_payload)`. Verified at GOP boundary as a hard error. |
 | 4 | `gop_video_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
 | 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; required by Zstd, also caps the decompressed output for the §3.2 bomb check |
