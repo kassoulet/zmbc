@@ -44,6 +44,15 @@ use claxon::FlacReader;
 /// Resolve the fixture path relative to the workspace root. Cargo runs
 /// integration tests from the package directory (`zmbv-core/`), so the
 /// fixture lives two levels up at `avi-zmbc/1337-m0.zmbc`.
+///
+/// Returns `None` when the fixture is **missing *or* truncated to the
+/// 40-byte header only**. The header size is `HEADER_SIZE` from
+/// `zmbv-core/src/header.rs`; anything ≤ that means there is no
+/// container-block payload to exercise the FLAC pipeline on. This
+/// case is morally equivalent to a missing fixture — both should skip
+/// cleanly — and protects developer workstations where
+/// `avi-zmbc/` is gitignored and may be left half-written by a
+/// mid-run encode.
 fn fixture_path() -> Option<std::path::PathBuf> {
     // `CARGO_MANIFEST_DIR` points at the `zmbv-core` directory at
     // compile time. The workspace root is its parent.
@@ -51,20 +60,29 @@ fn fixture_path() -> Option<std::path::PathBuf> {
     let candidate = manifest_dir
         .parent() // → workspace root
         .map(|p| p.join("avi-zmbc").join("1337-m0.zmbc"));
-    candidate.filter(|p| p.exists())
+    candidate.filter(|p| {
+        // `metadata()` can fail for races (file deleted between the
+        // `exists()` check earlier callers might add and here);
+        // `unwrap_or(false)` collapses both missing and unreadable
+        // to the same skip semantic.
+        std::fs::metadata(p).map(|m| m.len() > 40).unwrap_or(false)
+    })
 }
 
-/// Skip the test cleanly if the fixture is missing (developer machine
-/// without the generated.zmbc). When the fixture is present, the test
-/// MUST succeed — the bug is a hard error at runtime, not a warning.
+/// Skip the test cleanly if the fixture is missing *or* truncated to
+/// the 40-byte header only (developer machine without a properly
+/// generated `.zmbc`). When the fixture is present AND has at least
+/// one container-block byte past the header, the test MUST succeed —
+/// the bug is a hard error at runtime, not a warning.
 macro_rules! fixture_or_skip {
     () => {
         match fixture_path() {
             Some(p) => p,
             None => {
                 eprintln!(
-                    "skipping: fixture `avi-zmbc/1337-m0.zmbc` not present \
-                     (run `scripts/zmbc-encode.sh` to generate it)"
+                    "skipping: fixture `avi-zmbc/1337-m0.zmbc` is missing \
+                     or truncated to header-only (run `scripts/zmbc-encode.sh` \
+                     to generate a full .zmbc with at least one GopBlock)"
                 );
                 return;
             }
