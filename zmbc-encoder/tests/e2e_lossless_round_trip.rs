@@ -179,6 +179,28 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
     },
+    // ── K=600 fixture (long-GOP delta-chain code path) ────────────────
+    // Reuses `testsrc_long_fixture.mkv` (already in CUSTOM_SOURCES
+    // for the K=1 all-intra and default K=500 rows). The fixture
+    // file itself is unchanged — the only thing this row varies is
+    // the encoder's `--keyframe-interval 600` argument, which forces
+    // the encoder's `is_multiple_of` keyframe-placement logic to
+    // emit one I-frame at frame 0 followed by a chain of P-frame
+    // deltas for the rest of the 30-frame encode window.
+    //
+    // Closes ROADMAP §3.3 K=600 row: the e2e test only needs to
+    // verify that the long-K CLI argument is plumbed through and
+    // doesn't crash — it doesn't need to encode 601 actual frames
+    // per round-trip (the existing `ENCODE_WINDOW_FRAMES = 30`
+    // hard-clip keeps CI time bounded).
+    FixtureSpec {
+        name: "testsrc_long_fixture.mkv",
+        pix_fmt: "rgb565le",
+        pixel_format: zmbv_core::PixelFormat::Rgb565,
+        modes: &[0, 1],
+        keyframe_interval: 600,
+        source_root: FixtureRoot::Generated,
+    },
 ];
 
 /// Determines which directory a fixture is looked up in.
