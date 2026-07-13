@@ -142,6 +142,12 @@ CUSTOM_SOURCES=(
     "rgb555_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=50:duration=$((OFFSET + DURATION))|sine=frequency=550:sample_rate=44100|rgb555le|50"
     "vfr-ntsc_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=30000/1001:duration=$((OFFSET + DURATION))|sine=frequency=770:sample_rate=44100|rgb565le|30000/1001"
     "vfr-5012_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=5012/100:duration=$((OFFSET + DURATION))|sine=frequency=990:sample_rate=44100|rgb565le|5012/100"
+    # §3.3 RGB888 (24-bit) codec coverage — the encoder maps
+    # `bgr24` → `PixelFormat::Rgb888` via `from_pix_fmt("bgr24")`.
+    # Used by `e2e_lossless_round_trip.rs` to verify the planar R+G+B
+    # keyframe body + PNG-Sub filter + inverse `rgba_to_bgr24`
+    # repack round-trip byte-exactly.
+    "bgr24_testsrc|testsrc=size=${WIDTH}x${HEIGHT}:rate=50:duration=0.6|sine=frequency=330:sample_rate=44100|bgr24|50"
 )
 
 # ── Helper: generate one lavfi fixture ────────────────────────────────────
@@ -159,16 +165,38 @@ generate_lavfi_fixture() {
     if [[ -e "$out" ]]; then
         echo "  (overwriting existing $out)" >&2
     fi
-    ffmpeg -y -hide_banner -loglevel error -stats \
-        -f lavfi -t $((OFFSET + DURATION)) -i "$video_filter" \
-        -f lavfi -t $((OFFSET + DURATION)) -i "$audio_filter" \
-        -ss "$OFFSET" \
-        -ac 2 \
-        -pix_fmt "$pix_fmt" \
-        -c:v zmbv -compression_level 9 \
-        -c:a flac -compression_level 8 \
-        -f matroska \
-        "$out"
+    if [[ "$pix_fmt" == "bgr24" ]]; then
+        # 24-bit special case: zmbv only supports 8/15/16/32 bpp
+        # (ffmpeg libavcodec/zmbv.c); `-pix_fmt bgr24` would be
+        # silently padded to bgr0, breaking the e2e test's pix_fmt
+        # probe. Encode as `rawvideo` in mkv with `-allow_raw_vfw 1`
+        # so the source .mkv holds true bgr24 raw frames (verified
+        # empirically: ffprobe reports codec_name=rawvideo,
+        # pix_fmt=bgr24). 0.6 s = 30 frames @ 50 fps = ~5.8 MiB
+        # keeps the fixture under the §6.0 50 MiB pre-push guard.
+        ffmpeg -y -hide_banner -loglevel error -stats \
+            -f lavfi -t 0.6 -i "$video_filter" \
+            -f lavfi -t 0.6 -i "$audio_filter" \
+            -ac 2 \
+            -pix_fmt "$pix_fmt" \
+            -c:v rawvideo \
+            -c:a flac \
+            -allow_raw_vfw 1 \
+            -f matroska \
+            "$out"
+    else
+        # Standard zmbv pass-through encoding (8/15/16/32 bpp).
+        ffmpeg -y -hide_banner -loglevel error -stats \
+            -f lavfi -t $((OFFSET + DURATION)) -i "$video_filter" \
+            -f lavfi -t $((OFFSET + DURATION)) -i "$audio_filter" \
+            -ss "$OFFSET" \
+            -ac 2 \
+            -pix_fmt "$pix_fmt" \
+            -c:v zmbv -compression_level 9 \
+            -c:a flac -compression_level 8 \
+            -f matroska \
+            "$out"
+    fi
     echo "  wrote $out ($(wc -c < "$out") bytes)"
 }
 

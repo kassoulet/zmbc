@@ -166,6 +166,19 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
     },
+    // ── RGB888 fixture (24-bit, planar R+G+B keyframes) ───────────────
+    // bgr24 byte order on disk matches the encoder's wire layout
+    // (planarize_pixels extracts R,G,B from BGR interleaved bytes).
+    // Closes the §3.3 RGB888 row of the matrix (deferred after the
+    // RGB555le row landed in commit f194982).
+    FixtureSpec {
+        name: "bgr24_testsrc_long_fixture.mkv",
+        pix_fmt: "bgr24",
+        pixel_format: zmbv_core::PixelFormat::Rgb888,
+        modes: &[0, 1],
+        keyframe_interval: 0,
+        source_root: FixtureRoot::Generated,
+    },
 ];
 
 /// Determines which directory a fixture is looked up in.
@@ -378,6 +391,14 @@ fn fixture_frame_count(fixture: &Path) -> u32 {
 }
 
 /// Stream-copy the first `n` frames.
+///
+/// `-allow_raw_vfw 1` is set so stream-copying a rawvideo-in-mkv source
+/// (e.g. the bgr24 RGB888 fixture) succeeds — ffmpeg's matroska muxer
+/// rejects raw RGB bitstream packets by default unless the
+/// allow_raw_vfw flag flips the muxer into VFW-compatible raw RGB
+/// mode. The flag is harmless when the source uses a non-rawvideo
+/// codec (zmbv, libx264, etc.) since mux_raw_rgb is only consulted
+/// when the actual packet bits are raw RGB.
 fn clip_first_n_frames(src: &Path, n: u32, dst: &Path) {
     let status = Command::new("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-nostats"])
@@ -385,7 +406,7 @@ fn clip_first_n_frames(src: &Path, n: u32, dst: &Path) {
         .arg(src)
         .args(["-frames:v"])
         .arg(n.to_string())
-        .args(["-c", "copy"])
+        .args(["-c", "copy", "-allow_raw_vfw", "1"])
         .arg(dst)
         .stdin(std::process::Stdio::null())
         .status()
@@ -776,19 +797,46 @@ fn rgba_to_bgra_xrgb(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Inverse of `raw_to_rgba` for RGB888 (decoded from `bgr24`-packed
+/// source pixels, byte order B,G,R on disk). The RGBA buffer's alpha
+/// byte (always 0xFF from the forward conversion) is dropped on the
+/// repack. Byte-symmetric with the encoder wire layout:
+/// `planarize_pixels` reads R=src[2], G=src[1], B=src[0] from the BGR
+/// interleaved source, and `deplanarize_pixels` writes
+/// `dest[off+2]=R, dest[off+1]=G, dest[off+0]=B` back to BGR. This
+/// inverse map mirrors that — RGBA-as-R8G8B8A8 → BGR888.
+fn rgba_to_bgr24(rgba: &[u8]) -> Vec<u8> {
+    debug_assert_eq!(rgba.len() % 4, 0, "RGBA buffer must be 4-byte aligned");
+    let pixels = rgba.len() / 4;
+    let mut out = Vec::with_capacity(pixels * 3);
+    for px in rgba.chunks_exact(4) {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
+        out.push(b); // B
+        out.push(g); // G
+        out.push(r); // R
+    }
+    out
+}
+
 /// Inverse-map the decoded RGBA back to the source pixel domain for
 /// comparison against the reference. For pal8, the decoded RGBA is
 /// already in the comparison domain (RGBA direct compare).
+///
+/// Exhaustive over [`zmbv_core::PixelFormat`] (Pal8 / Rgb555 / Rgb565 /
+/// Rgb888 / Xrgb8888): adding a new pixel-format variant will fail
+/// to compile here, which is the right enforcement (better than a
+/// runtime panic in the e2e test). All five current variants are
+/// covered.
 fn inverse_map_rgba(rgba: &[u8], pixel_format: zmbv_core::PixelFormat) -> Vec<u8> {
     match pixel_format {
         zmbv_core::PixelFormat::Rgb565 => rgba_to_rgb565le(rgba),
         zmbv_core::PixelFormat::Rgb555 => rgba_to_rgb555le(rgba),
         zmbv_core::PixelFormat::Xrgb8888 => rgba_to_bgra_xrgb(rgba),
+        zmbv_core::PixelFormat::Rgb888 => rgba_to_bgr24(rgba),
         // Pal8: compare RGBA directly — no inverse mapping needed.
         zmbv_core::PixelFormat::Pal8 => rgba.to_vec(),
-        // Rgb888 has no packed inverse (3 bytes/pixel). Add an
-        // inverse map before exercising it here.
-        other => panic!("no inverse map for {other:?} — add an inverse_map_rgba arm before using this format in E2E_FIXTURES"),
     }
 }
 
