@@ -433,6 +433,12 @@ thumbnail extraction/generation, routing, and a richer UI. Could be hosted
 on Cloudflare Pages with the asset manifest pointing at R2-hosted `.zmbc`
 files.
 
+**Status:** [x] scaffold created — `zmbc-web-player/` Vite + TypeScript shell
+with `manifest.json`-driven browse grid, hash-router, deep-linkable
+`#/watch?url=...` URLs, and a watch view reusing the decoder/renderer from
+`zmbc-web-player-simple`. Remaining: real thumbnails, streaming/range-request
+adoption, and Cloudflare Pages deployment.
+
 ---
 
 ## 7. Cross-references — How this file relates to the rest

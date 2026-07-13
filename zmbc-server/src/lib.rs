@@ -140,17 +140,12 @@ impl ZmbcWasmDecoder {
         }
     }
 
-    /// Total frame count. The header's `frame_count` field is authoritative
-    /// when present. The footer index is per-GOP, so its length is the number
-    /// of GOP blocks, not the number of frames; it is only used as a fallback
-    /// when the header does not pre-declare a frame count.
+    /// Total frame count. The header's `frame_count` field is authoritative.
+    /// The footer index is per-GOP, so its length is the number of GOP blocks,
+    /// not the number of frames, and must not be used as a frame count.
     #[wasm_bindgen(getter)]
     pub fn frame_count(&self) -> u32 {
-        if self.header.frame_count != 0 {
-            self.header.frame_count
-        } else {
-            self.index_entries.len() as u32
-        }
+        self.header.frame_count
     }
 
     /// The footer index entries as a JS array of `{offset, is_keyframe}` objects,
@@ -859,7 +854,6 @@ mod tests {
     /// Build a minimal `.zmbc` file containing a single GOP with 3 frames.
     /// Used by wasm tests to verify GOP-atomic decoding.
     pub(super) fn build_test_zmbc_gop_with_footer() -> (Vec<u8>, Vec<u64>) {
-        use std::io::Write;
         use zmbv_core::{
             AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, HeaderFlags,
             PixelFormat, Trailer, ZmbcHeader, PAR_SQUARE,
@@ -1006,14 +1000,14 @@ mod tests {
         assert_eq!(h.framerate_num, 6000);
     }
 
-    /// Generate a GOP-encoded fixture for the zmbc-web-player test suite.
+    /// Generate a GOP-encoded fixture for the zmbc-web-player-simple test suite.
     /// Run with: cargo test -p zmbc-server generate_gop_fixture -- --ignored --nocapture
     #[test]
     #[ignore]
     fn generate_gop_fixture() {
         let (data, _offsets) = build_test_zmbc_gop_with_footer();
-        let path = "../zmbc-web-player/tests/fixtures/gop_3frames.zmbc";
-        std::fs::create_dir_all("../zmbc-web-player/tests/fixtures").unwrap();
+        let path = "../zmbc-web-player-simple/tests/fixtures/gop_3frames.zmbc";
+        std::fs::create_dir_all("../zmbc-web-player-simple/tests/fixtures").unwrap();
         std::fs::write(path, &data).unwrap();
     }
 }
@@ -1219,14 +1213,14 @@ mod wasm_tests {
         );
     }
 
-    /// Generate a GOP-encoded fixture for the zmbc-web-player test suite.
+    /// Generate a GOP-encoded fixture for the zmbc-web-player-simple test suite.
     /// Run with: wasm-pack test --node -p zmbc-server -- generate_gop_fixture --ignored --nocapture
     #[wasm_bindgen_test]
     #[ignore]
     fn generate_gop_fixture() {
         let (data, _offsets) = super::tests::build_test_zmbc_gop_with_footer();
-        let path = "../zmbc-web-player/tests/fixtures/gop_3frames.zmbc";
-        std::fs::create_dir_all("../zmbc-web-player/tests/fixtures").unwrap();
+        let path = "../zmbc-web-player-simple/tests/fixtures/gop_3frames.zmbc";
+        std::fs::create_dir_all("../zmbc-web-player-simple/tests/fixtures").unwrap();
         std::fs::write(path, &data).unwrap();
     }
 

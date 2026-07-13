@@ -318,16 +318,20 @@ export class Decoder {
    * Initialise the WASM module.
    *
    * In the browser the `.wasm` file is fetched automatically from the
-   * expected relative URL. In Node/Vitest you can pass the bytes (or a
-   * pre-compiled `WebAssembly.Module`) directly to avoid the `fetch`.
+   * expected relative URL. In Node/Vitest you should pass a pre-compiled
+   * `WebAssembly.Module`; passing a raw `ArrayBuffer` can trigger a V8
+   * bug where the externref table fails to grow.
    */
   async initWasm(moduleOrPath?: RequestInfo | ArrayBuffer | WebAssembly.Module): Promise<void> {
     if (this.wasm) return;
-    const mod = await import("zmbc-server");
-    if (moduleOrPath) {
-      await (mod as unknown as { default: (input: { module_or_path: typeof moduleOrPath }) => Promise<unknown> }).default(
-        { module_or_path: moduleOrPath },
-      );
+    const mod: WasmModule = await import("zmbc-server");
+    if (moduleOrPath instanceof WebAssembly.Module) {
+      // Synchronous initialisation avoids a V8/Node bug where async
+      // instantiation from a Buffer/ArrayBuffer can misconfigure the
+      // externref table and cause `table.grow()` to fail.
+      mod.initSync({ module: moduleOrPath });
+    } else if (moduleOrPath) {
+      await mod.default({ module_or_path: moduleOrPath });
     } else {
       await mod.default();
     }
@@ -543,6 +547,8 @@ export class Decoder {
     return this._streaming;
   }
 }
+
+type WasmModule = typeof import("zmbc-server");
 
 function bppFromPixelFormat(pixel_format: number): number {
   switch (pixel_format) {

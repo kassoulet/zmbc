@@ -241,11 +241,16 @@ on every intermediate seek call.
 
 `wasm-bindgen` bindings for the browser decoder (`target: wasm32-unknown-unknown`).
 Exposes a stateful `ZmbcWasmDecoder` that keeps `zmbv-core`'s decoder warm
-across calls so each range-requested GOP block decodes without a fullre-init. **Currently the browser shell (`zmbc-web-player/`) still full-file-fetches the `.zmbc`** (`bpp` is hardcoded to 16 in `zmbc-web-player/src/decoder.ts`); the design target is
+across calls so each range-requested GOP block decodes without a fullre-init. **Currently the browser shell (`zmbc-web-player-simple/`) still full-file-fetches the `.zmbc`** (`bpp` is hardcoded to 16 in `zmbc-web-player-simple/src/decoder.ts`); the design target is
 `Content-Range` trailer → footer index → nearest prior keyframe →
 forward-decode, tracked in `` FH.4. The Vite + TypeScript shell in
 this repo consumes the produced `.wasm` and renders via WebGL (which is
-itself hardware-accelerated at the browser layer).
+itself hardware-accelerated at the browser layer). Two web shells are
+provided: `zmbc-web-player-simple/` is the original single-file player,
+and `zmbc-web-player/` is a richer browse-and-watch experience with a
+manifest-driven landing page and deep-linkable playback URLs. The new
+player reads `public/manifest.json` (or a deployed `manifest.json`) and
+renders each capture as a card; clicking a card opens `#/watch?url=...`.
 
 ### `zmbc-inspect`
 

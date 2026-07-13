@@ -154,6 +154,32 @@ jobs:
             -- --ignored --nocapture
 
   web:
+    name: zmbc-web-player-simple (tsc + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: zmbc-web-player-simple
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: zmbc-web-player-simple/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npx tsc --noEmit
+
+      - name: Build the Vite app
+        run: npm run build
+
+  web-new:
     name: zmbc-web-player (tsc + build)
     runs-on: ubuntu-latest
     defaults:

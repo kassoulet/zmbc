@@ -103,9 +103,10 @@ export class ZmbcWasmDecoder {
      */
     readonly footer_index: any;
     /**
-     * Total frame count. Reads from the header's `frame_count` field, which
-     * is authoritative. The footer index is per-GOP, so its length is the
-     * number of GOP blocks, not the number of frames.
+     * Total frame count. The header's `frame_count` field is authoritative
+     * when present. The footer index is per-GOP, so its length is the number
+     * of GOP blocks, not the number of frames; it is only used as a fallback
+     * when the header does not pre-declare a frame count.
      */
     readonly frame_count: number;
     /**

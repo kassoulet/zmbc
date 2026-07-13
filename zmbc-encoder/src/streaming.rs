@@ -260,9 +260,16 @@ pub(super) fn run_encode_from_video_streaming(
         .ok_or_else(|| "ffmpeg stdout was not piped".to_string())?;
 
     let reader_frame_size = actual_frame_size;
+    let reader_pixel_bytes = encode_width as usize * encode_height as usize * target_pf.bpp_bytes();
     let reader_pal8_remap = pal8_remap;
     let reader_thread = thread::spawn(move || {
-        stream_read_frames(stdout, reader_frame_size, reader_pal8_remap, frame_tx);
+        stream_read_frames(
+            stdout,
+            reader_frame_size,
+            reader_pixel_bytes,
+            reader_pal8_remap,
+            frame_tx,
+        );
     });
 
     // ── 10. Open output + write header + init footer ──────────────────
@@ -375,7 +382,7 @@ pub(super) fn run_encode_from_video_streaming(
             }
             Ok(Err(e)) => {
                 // Reader thread hit an error (pipe read failure, etc.)
-    pb.finish_and_clear();
+                pb.finish_and_clear();
 
                 let _ = reader_thread.join();
                 let _ = ffmpeg_child.kill();
@@ -569,6 +576,7 @@ fn spawn_ffmpeg_video_pipe(
     palette_png_path: Option<&Path>,
 ) -> Result<Child, String> {
     let pix_arg = pixel_format_to_ffmpeg_pix_arg(pixel_format);
+
     let mut cmd = Command::new("ffmpeg");
     cmd.arg("-y")
         .args(["-hide_banner", "-loglevel", "error", "-nostats"])
@@ -590,10 +598,12 @@ fn spawn_ffmpeg_video_pipe(
             cmd.args(["-i", &palette_path.to_string_lossy()])
                 .args(["-an", "-filter_complex", &filter, "-map", "[out]"])
                 .args(["-f", "rawvideo", "-pix_fmt", pix_arg])
-                .stdout(Stdio::piped());
+                .stdout(Stdio::piped())
+                .arg("-");
         } else {
             cmd.args(["-i", &palette_path.to_string_lossy()])
                 .args([
+                    "-an",
                     "-filter_complex",
                     "[0:v][1:v]paletteuse=dither=none[out]",
                     "-map",
@@ -603,7 +613,8 @@ fn spawn_ffmpeg_video_pipe(
                     "-pix_fmt",
                     pix_arg,
                 ])
-                .stdout(Stdio::piped());
+                .stdout(Stdio::piped())
+                .arg("-");
         }
     } else if let Some((sw, sh)) = scale_target {
         cmd.args([
@@ -615,21 +626,25 @@ fn spawn_ffmpeg_video_pipe(
             "-pix_fmt",
             pix_arg,
         ])
-        .stdout(Stdio::piped());
+        .stdout(Stdio::piped())
+        .arg("-");
     } else {
         cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", pix_arg])
-            .stdout(Stdio::piped());
+            .stdout(Stdio::piped())
+            .arg("-");
     }
 
+    eprintln!("[zmbc-encoder/streaming] ffmpeg cmd: {:?}", cmd);
     cmd.spawn()
         .map_err(|e| format!("failed to spawn ffmpeg: {e}. Is 'ffmpeg' on PATH?"))
 }
 
 /// Reader-thread body: read `frame_size` bytes at a time from
-/// `ffmpeg.stdout`, apply the pal8 remap (if any) in place, send each
-/// frame over `tx`. On EOF, drop `tx` (closes the channel — the main
-/// thread's `recv()` returns `Err`). On read error, send the error
-/// then drop `tx`.
+/// `ffmpeg.stdout`, drop any decoder-inserted suffix (e.g. the 1024-byte
+/// palette plane pal8 rawvideo appends), apply the pal8 remap (if any) to
+/// the pixel bytes, and send the trimmed frame over `tx`. On EOF, drop
+/// `tx` (closes the channel — the main thread's `recv()` returns `Err`).
+/// On read error, send the error then drop `tx`.
 ///
 /// The channel is bounded to 1 (see the spawning call site) so
 /// `tx.send(...)` blocks until the main thread receives. This is the
@@ -640,15 +655,26 @@ fn spawn_ffmpeg_video_pipe(
 fn stream_read_frames(
     mut stdout: std::process::ChildStdout,
     frame_size: usize,
+    pixel_bytes: usize,
     pal8_remap: Option<[u8; 256]>,
     tx: mpsc::SyncSender<Result<Vec<u8>, String>>,
 ) {
+    assert!(
+        pixel_bytes <= frame_size,
+        "pixel_bytes ({pixel_bytes}) cannot exceed frame_size ({frame_size})"
+    );
     let mut buf = vec![0u8; frame_size];
     loop {
         // Fill `buf` from stdout. read_exact returns Ok(()) when the
         // buffer is full; any other outcome is terminal.
         match stdout.read_exact(&mut buf) {
             Ok(()) => {
+                // Trim the decoder suffix before touching the pixels.
+                // For pal8 rawvideo, ffmpeg appends a 1024-byte palette
+                // plane after the pixel data; the encoder only wants the
+                // pixel plane.
+                let mut frame = buf[..pixel_bytes].to_vec();
+
                 // Apply the pal8 luma-sort remap in place if we have
                 // one. The encoder writes the SORTED palette at every
                 // keyframe boundary, so each raw 8-bit frame's indices
@@ -656,11 +682,11 @@ fn stream_read_frames(
                 // the original (pre-sort) positions. Lossless: the
                 // remap is a permutation of `[0, 256)`.
                 if let Some(ref remap) = pal8_remap {
-                    for byte in buf.iter_mut() {
+                    for byte in frame.iter_mut() {
                         *byte = remap[*byte as usize];
                     }
                 }
-                if tx.send(Ok(buf.clone())).is_err() {
+                if tx.send(Ok(frame)).is_err() {
                     // Receiver dropped — main thread is gone.
                     return;
                 }

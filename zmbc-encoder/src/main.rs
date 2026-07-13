@@ -2378,7 +2378,7 @@ pub(crate) fn encode_one_gop(
 
     // ── Audio: splice_gop_atomic_audio ────────────────────────────────
     let audio_stream = if audio_codec == AudioCodec::Flac {
-splice_gop_atomic_audio(
+        splice_gop_atomic_audio(
             audio_slices,
             audio_sample_rate,
             audio_channels,
@@ -2848,7 +2848,12 @@ fn write_zmbc_reencode(
                         .encode_gop_atomic_video(&frame_refs, palette_copy.as_ref())
                         .map_err(|e| format!("GOP {gop_idx}: encode_gop_atomic_video: {e}"))?;
 
-                    eprintln!("GOP {gop_idx}: has_audio={}, audio_data.len()={}, first_empty={}", has_audio, audio_data.len(), audio_data.iter().filter(|s| s.is_empty()).count());
+                    eprintln!(
+                        "GOP {gop_idx}: has_audio={}, audio_data.len()={}, first_empty={}",
+                        has_audio,
+                        audio_data.len(),
+                        audio_data.iter().filter(|s| s.is_empty()).count()
+                    );
                     let audio_stream = if has_audio {
                         splice_gop_atomic_audio(
                             audio_data,

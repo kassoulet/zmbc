@@ -32,7 +32,18 @@ updates:
           - "claxon"
           - "flacenc"
 
-  # ── npm (zmbc-web-player) ─────────────────────────────────────────────
+  # ── npm (zmbc-web-player-simple) ─────────────────────────────────────────────
+  - package-ecosystem: npm
+    directory: /zmbc-web-player-simple
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Europe/Paris
+    # Limit open PRs to avoid overwhelming the web-player CI.
+    open-pull-requests-limit: 5
+
+  # ── npm (zmbc-web-player) ────────────────────────────────────────────────────
   - package-ecosystem: npm
     directory: /zmbc-web-player
     schedule:
@@ -40,7 +51,6 @@ updates:
       day: monday
       time: "09:00"
       timezone: Europe/Paris
-    # Limit open PRs to avoid overwhelming the web-player CI.
     open-pull-requests-limit: 5
 
   # ── GitHub Actions ────────────────────────────────────────────────────

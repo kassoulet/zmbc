@@ -115,13 +115,7 @@ const SEEK_VECTOR: VectorFormat = VectorFormat {
 };
 
 /// Seek targets to validate: frame index → file suffix.
-const SEEK_TARGETS: &[(u32, &str)] = &[
-    (0, "f0"),
-    (5, "f5"),
-    (10, "f10"),
-    (15, "f15"),
-    (19, "f19"),
-];
+const SEEK_TARGETS: &[(u32, &str)] = &[(0, "f0"), (5, "f5"), (10, "f10"), (15, "f15"), (19, "f19")];
 
 // ── Paths ─────────────────────────────────────────────────────────────────
 
@@ -233,10 +227,7 @@ fn build_pal8_palette() -> [u8; 768] {
 /// They are grouped into GOPs of `fmt.frames_per_gop` each.
 ///
 /// Returns `(zmbc_bytes, per_gop_sizes)`.
-fn build_zmbc_vector(
-    fmt: &VectorFormat,
-    all_frames: &[Vec<u8>],
-) -> (Vec<u8>, Vec<u32>) {
+fn build_zmbc_vector(fmt: &VectorFormat, all_frames: &[Vec<u8>]) -> (Vec<u8>, Vec<u32>) {
     let compression = CompressionType::Zlib;
     let frame_count = all_frames.len() as u32;
     let num_gops = frame_count.div_ceil(fmt.frames_per_gop as u32) as usize;
@@ -387,8 +378,7 @@ fn write_all_vectors(vectors_dir: &Path) {
 /// Decode frame 0 from a `.zmbc` buffer and return the RGBA bytes.
 fn decode_frame0_from_zmbc(fmt: &VectorFormat, zmbc_bytes: &[u8]) -> Vec<u8> {
     // Clone header before mutably borrowing reader.
-    let mut reader =
-        SeekableZmbcReader::new(Cursor::new(zmbc_bytes)).expect("parse .zmbc header");
+    let mut reader = SeekableZmbcReader::new(Cursor::new(zmbc_bytes)).expect("parse .zmbc header");
     let h = reader.header().clone();
     assert_eq!(h.width, fmt.width, "width mismatch");
     assert_eq!(h.height, fmt.height, "height mismatch");
@@ -445,8 +435,7 @@ fn decode_frame0_from_zmbc(fmt: &VectorFormat, zmbc_bytes: &[u8]) -> Vec<u8> {
 /// Decode a specific frame by seeking via `SeekableZmbcReader::seek_to_frame`.
 /// This API already decodes and returns the frame's RGBA directly.
 fn seek_and_decode_frame(_fmt: &VectorFormat, zmbc_bytes: &[u8], target_frame: u32) -> Vec<u8> {
-    let mut reader =
-        SeekableZmbcReader::new(Cursor::new(zmbc_bytes)).expect("parse .zmbc header");
+    let mut reader = SeekableZmbcReader::new(Cursor::new(zmbc_bytes)).expect("parse .zmbc header");
     let frame = reader
         .seek_to_frame(target_frame as u64)
         .unwrap_or_else(|_| panic!("seek_to_frame({target_frame})"));
@@ -469,12 +458,10 @@ fn validate_format_vector(fmt: &VectorFormat, vectors_dir: &Path) {
         rgba = rgba_path.display()
     );
 
-    let zmbc_bytes = std::fs::read(&zmbc_path).unwrap_or_else(|e| {
-        panic!("read {}: {e}", zmbc_path.display())
-    });
-    let expected_rgba = std::fs::read(&rgba_path).unwrap_or_else(|e| {
-        panic!("read {}: {e}", rgba_path.display())
-    });
+    let zmbc_bytes =
+        std::fs::read(&zmbc_path).unwrap_or_else(|e| panic!("read {}: {e}", zmbc_path.display()));
+    let expected_rgba =
+        std::fs::read(&rgba_path).unwrap_or_else(|e| panic!("read {}: {e}", rgba_path.display()));
 
     let decoded_rgba = decode_frame0_from_zmbc(fmt, &zmbc_bytes);
 
@@ -528,15 +515,13 @@ fn validate_seek_vector(vectors_dir: &Path) {
         zmbc = zmbc_path.display()
     );
 
-    let zmbc_bytes = std::fs::read(&zmbc_path).unwrap_or_else(|e| {
-        panic!("read {}: {e}", zmbc_path.display())
-    });
+    let zmbc_bytes =
+        std::fs::read(&zmbc_path).unwrap_or_else(|e| panic!("read {}: {e}", zmbc_path.display()));
 
     // First, validate frame 0 directly (same as format vectors).
     let frame0_rgba_path = vectors_dir.join(format!("{}_f0.rgba", seek.stem));
-    let expected_f0 = std::fs::read(&frame0_rgba_path).unwrap_or_else(|e| {
-        panic!("read {}: {e}", frame0_rgba_path.display())
-    });
+    let expected_f0 = std::fs::read(&frame0_rgba_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", frame0_rgba_path.display()));
     let decoded_f0 = decode_frame0_from_zmbc(seek, &zmbc_bytes);
     assert_eq!(
         decoded_f0, expected_f0,
@@ -549,9 +534,8 @@ fn validate_seek_vector(vectors_dir: &Path) {
             continue; // already validated above
         }
         let rgba_path = vectors_dir.join(format!("{}_{}.rgba", seek.stem, suffix));
-        let expected = std::fs::read(&rgba_path).unwrap_or_else(|e| {
-            panic!("read {}: {e}", rgba_path.display())
-        });
+        let expected = std::fs::read(&rgba_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", rgba_path.display()));
 
         let decoded = seek_and_decode_frame(seek, &zmbc_bytes, frame_idx);
 

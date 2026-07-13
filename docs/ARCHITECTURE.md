@@ -120,7 +120,7 @@ Per-crate one-liner, in build-dependency order:
 | `zmbv-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
 | `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC encoding in-process (no `flac` binary required). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode. |
-| `zmbc-server` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
+| `zmbc-server` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shells in `zmbc-web-player-simple/` and `zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
 | `zmbc-inspect` | native CLI binary | Multiformat analyzer. Three subcommands: `zmbc` (modern) → `SeekableZmbcReader` + `ZmbzDecoder` + snapshot HTML; `avi` (legacy) → `avi::AviReader` + `zmbv::Decoder` + motion-overlay HTML; `compare` (both) → side-by-side HTML with a top-of-page diff table. The only crate that holds the legacy zmbv decoder, in `src/zmbv.rs`. |
 
 ---
@@ -301,10 +301,13 @@ carried.
  │
  ▼
  zmbc_server_bg.wasm
- │
+ │  ▼  zmbc-web-player-simple/ (Vite + TS)
+ │   ├─ minimal single-file player
+ │   └─ shared decoder / renderer / shaders
  ▼
  zmbc-web-player/ (Vite + TS)
- │
+ │   ├─ browse/watch landing page
+ │   └─ manifest-driven capture cards
  ▼
  static browser build
 ```
@@ -412,8 +415,8 @@ real archival workload.
 ### 8.2 Web-player range-request seek (`` FH.4)
 
 The `zmbc-server` wasm bindings expose a stateful `ZmbcWasmDecoder`
-that's designed for the seek flow in §5.3, but the `zmbc-web-player/`
-shell still full-file-fetches the `.zmbc` and hardcodes `bpp = 16`. The
+that's designed for the seek flow in §5.3, but the web shells still
+full-file-fetch the `.zmbc` and hardcode `bpp = 16`. The
 wiring is the next deliverable; the bindings are ready.
 
 ### 8.3 `peek_frame_type` misclassification (`` O.1)
@@ -444,7 +447,7 @@ and Pixel Sample Layout (O.2a) + Spec Notes E2–E5 (O.7a).
 ### 8.6 Cloudflare deployment (Phase 3.3)
 
 The web player pipeline is shipped but the live deployment
-(`zmbc-web-player/ → Cloudflare Pages`) is gated on accounts.
+(`zmbc-web-player-simple/` and `zmbc-web-player/` → Cloudflare Pages) is gated on accounts.
 
 ---
 

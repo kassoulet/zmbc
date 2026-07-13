@@ -429,7 +429,13 @@ fn probe_pix_fmt_and_dims(fixture: &Path) -> Option<(String, ProbeFormat)> {
     if pix.is_empty() {
         return None;
     }
-    Some((pix, ProbeFormat { width: w.try_into().ok()?, height: h.try_into().ok()? }))
+    Some((
+        pix,
+        ProbeFormat {
+            width: w.try_into().ok()?,
+            height: h.try_into().ok()?,
+        },
+    ))
 }
 
 use base64::engine::general_purpose::STANDARD as STANDARD_ENGINE;
@@ -515,19 +521,20 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path) -> Vec<u8> {
 
     // Try SeekableZmbcReader first (faster, footer-indexed). If that fails
     // (e.g. no footer index), fall back to the streaming ZmbcReader.
-    let header_and_blocks: (zmbv_core::ZmbzHeader, Vec<zmbv_core::ContainerBlock>) = match std::fs::File::open(zmbc_path) {
-        Ok(f) => match SeekableZmbcReader::new(f) {
-            Ok(mut reader) => {
-                let hdr = reader.header().clone();
-                let mut blocks: Vec<zmbv_core::ContainerBlock> = Vec::new();
-                while let Ok(Some(block)) = reader.next_frame() {
-                    blocks.push(block);
+    let header_and_blocks: (zmbv_core::ZmbzHeader, Vec<zmbv_core::ContainerBlock>) =
+        match std::fs::File::open(zmbc_path) {
+            Ok(f) => match SeekableZmbcReader::new(f) {
+                Ok(mut reader) => {
+                    let hdr = reader.header().clone();
+                    let mut blocks: Vec<zmbv_core::ContainerBlock> = Vec::new();
+                    while let Ok(Some(block)) = reader.next_frame() {
+                        blocks.push(block);
+                    }
+                    (hdr, blocks)
                 }
-                (hdr, blocks)
-            }
-            Err(_) => {
-                // Fallback: streaming reader.
-                match std::fs::File::open(zmbc_path) {
+                Err(_) => {
+                    // Fallback: streaming reader.
+                    match std::fs::File::open(zmbc_path) {
                     Ok(f2) => match ZmbcReader::new(f2) {
                         Ok(mut reader) => {
                             let hdr = reader.header().clone();
@@ -541,10 +548,10 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path) -> Vec<u8> {
                     },
                     Err(e) => panic!("open {zmbc_path:?}: {e}"),
                 }
-            }
-        },
-        Err(e) => panic!("open {zmbc_path:?}: {e}"),
-    };
+                }
+            },
+            Err(e) => panic!("open {zmbc_path:?}: {e}"),
+        };
 
     let compression = header_and_blocks.0.compression;
     let mut all_samples: Vec<i16> = Vec::new();
@@ -558,11 +565,7 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path) -> Vec<u8> {
                 if !g.audio.gop_audio_payload.is_empty() {
                     audio_gop_count += 1;
                     let cap = g.audio.gop_audio_uncompressed as usize;
-                    match zmbv_core::decompress(
-                        &g.audio.gop_audio_payload,
-                        compression,
-                        cap,
-                    ) {
+                    match zmbv_core::decompress(&g.audio.gop_audio_payload, compression, cap) {
                         Ok(decompressed) => {
                             match FlacReader::new(Cursor::new(&decompressed)) {
                                 Ok(mut flac_reader) => {
@@ -1171,8 +1174,11 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
                 let mut check = pixel_compare(spec.pixel_format, decoded_rgba, &reference_raw);
                 check.frame_index = idx;
                 check.reference_png_b64 = read_reference_png_by_index(&png_dir, idx);
-                check.decoded_png_b64 =
-                    rgba_to_png_b64(&check._decoded_rgba, header.width as u32, header.height as u32);
+                check.decoded_png_b64 = rgba_to_png_b64(
+                    &check._decoded_rgba,
+                    header.width as u32,
+                    header.height as u32,
+                );
                 fixture_compared += 1;
 
                 let pass_tag = if check.byte_eq { "OK" } else { "FAIL" };
@@ -1235,7 +1241,9 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
                         let min_len = src_len.min(dec_len);
                         let first_diff = (0..min_len).find(|&i| source_pcm[i] != decoded_pcm[i]);
                         let diff_count = if src_len == dec_len {
-                            (0..src_len).filter(|&i| source_pcm[i] != decoded_pcm[i]).count()
+                            (0..src_len)
+                                .filter(|&i| source_pcm[i] != decoded_pcm[i])
+                                .count()
                         } else {
                             // Lengths differ: count mismatches up to min_len
                             // plus the remainder as diffs

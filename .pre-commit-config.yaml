@@ -56,8 +56,8 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
-      # Type-check the web player at pre-push for the same reason as
-      # clippy: it is a workspace-wide check and can be tripped up by
+      # Type-check the web players at pre-push for the same reason as
+      # clippy: they are workspace-wide checks and can be tripped up by
       # unstaged changes during a partial commit.
       - id: web-tsc
         name: tsc --noEmit (zmbc-web-player-simple)
@@ -65,5 +65,14 @@ repos:
         language: system
         types: [file]
         files: ^zmbc-web-player-simple/
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: web-tsc-new
+        name: tsc --noEmit (zmbc-web-player)
+        entry: bash -c 'cd zmbc-web-player && npx --yes tsc --noEmit'
+        language: system
+        types: [file]
+        files: ^zmbc-web-player/
         pass_filenames: false
         stages: [pre-push]
