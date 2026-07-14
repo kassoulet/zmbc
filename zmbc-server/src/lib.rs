@@ -1614,21 +1614,8 @@ mod wasm_tests {
         let result = dec.decode_frame_block(gop_bytes).unwrap();
 
         // First 4 bytes are the little-endian frame count.
-        let count = js_sys::Reflect::get(
-            &js_sys::DataView::new(&result.buffer(), result.byte_offset() as usize, 4),
-            &JsValue::from_str("getUint32"),
-        )
-        .ok()
-        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
-        .map(|f| f.call2(&result, &JsValue::from_f64(0.0), &JsValue::from_bool(true)))
-        .and_then(|v| v.ok())
-        .and_then(|v| v.as_f64())
-        .map(|v| v as u32)
-        .unwrap_or_else(|| {
-            // Fallback: read manually via a fresh DataView.
-            let dv = js_sys::DataView::new(&result.buffer(), result.byte_offset() as usize, 4);
-            dv.get_uint32(0)
-        });
+        let dv = js_sys::DataView::new(&result.buffer(), result.byte_offset() as usize, 4);
+        let count = dv.get_uint32_endian(0, true);
         assert_eq!(count, 3, "GOP block must decode to 3 frames");
 
         // Each frame is 8×8 RGBA = 256 bytes.
@@ -1750,8 +1737,8 @@ mod wasm_tests {
         // GOP[0]
         let block_a = &data[offsets[0] as usize..offsets[1] as usize];
         let r_a = dec.decode_frame_block(block_a).unwrap();
-        let count_a =
-            js_sys::DataView::new(&r_a.buffer(), r_a.byte_offset() as usize, 4).get_uint32(0);
+        let dv_a = js_sys::DataView::new(&r_a.buffer(), r_a.byte_offset() as usize, 4);
+        let count_a = dv_a.get_uint32_endian(0, true);
         assert_eq!(count_a, k as u32);
         // 8-byte header (count+audio_len) + K frames of RGBA.
         assert_eq!(r_a.length() as usize, 8 + frame_bytes * k);
@@ -1759,8 +1746,8 @@ mod wasm_tests {
         // GOP[1] — sequential: carry-over `current_frame = Some(2)` from GOP[0]
         let block_b = &data[offsets[1] as usize..data.len() - zmbc_core::TRAILER_SIZE];
         let r_b = dec.decode_frame_block(block_b).unwrap();
-        let count_b =
-            js_sys::DataView::new(&r_b.buffer(), r_b.byte_offset() as usize, 4).get_uint32(0);
+        let dv_b = js_sys::DataView::new(&r_b.buffer(), r_b.byte_offset() as usize, 4);
+        let count_b = dv_b.get_uint32_endian(0, true);
         assert_eq!(count_b, k as u32);
         assert_eq!(r_b.length() as usize, 8 + frame_bytes * k);
     }
