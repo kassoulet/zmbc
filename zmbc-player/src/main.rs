@@ -736,12 +736,18 @@ impl AudioEngine {
         })
     }
 
-    fn push_frame(&self, frame_idx: u64) {
+    fn push_frame(&self, frame_idx: u64, speed: f64) {
         if let Some(audio) = self.frame_audio.get(frame_idx as usize) {
             if !audio.is_empty() {
                 let mut buf = self.buffer.lock().unwrap();
-                if buf.len() < self.buffer_cap {
-                    buf.extend(audio.iter().copied());
+                let available = self.buffer_cap.saturating_sub(buf.len());
+                if available > 0 {
+                    if speed == 1.0 {
+                        buf.extend(audio.iter().copied().take(available));
+                    } else {
+                        let stretched = time_stretch(audio, self.channels, speed);
+                        buf.extend(stretched.iter().copied().take(available));
+                    }
                 }
             }
         }
@@ -851,6 +857,39 @@ impl Resampler {
         self.phase = self.phase.max(0.0);
         output
     }
+}
+
+/// Time-stretch interleaved i16 PCM by `speed` factor.
+/// speed 2.0 → half the samples (plays 2× faster).
+/// speed 0.5 → double the samples (plays half speed).
+/// speed 1.0 is a no-op (pass-through).
+/// Uses simple linear interpolation — good enough for preview
+/// speed changes; a production time-stretcher would use a phase
+/// vocoder or WSOLA.
+fn time_stretch(samples: &[i16], channels: u16, speed: f64) -> Vec<i16> {
+    let ch = channels as usize;
+    let src_frames = samples.len() / ch;
+    if src_frames == 0 || speed <= 0.0 {
+        return Vec::new();
+    }
+    let dst_frames = ((src_frames as f64) / speed).round() as usize;
+    if dst_frames == 0 {
+        return Vec::new();
+    }
+    let ratio = 1.0 / speed;
+    let mut out = Vec::with_capacity(dst_frames * ch);
+    for df in 0..dst_frames {
+        let src_pos = df as f64 * ratio;
+        let floor = src_pos as usize;
+        let frac = src_pos - floor as f64;
+        let ceil = (floor + 1).min(src_frames - 1);
+        for c in 0..ch {
+            let a = samples[floor * ch + c] as f64;
+            let b = samples[ceil * ch + c] as f64;
+            out.push((a + (b - a) * frac).round() as i16);
+        }
+    }
+    out
 }
 
 // ── Application state ──────────────────────────────────────────────────────
@@ -1555,7 +1594,7 @@ impl PlayerApp {
                     audio.buffer_fill() * 100.0
                 );
             }
-            audio.push_frame(self.current_idx);
+            audio.push_frame(self.current_idx, self.speed_multiplier);
         }
     }
 
@@ -1650,12 +1689,11 @@ impl PlayerApp {
         self.last_frame_time = Instant::now();
         self.last_decode_ms = final_ms;
         self.record_decode_time(final_ms);
-        // Only clear audio when paused — if playing, the existing buffer
-        // plays through slider drags and auto-playback refills it.
-        if !self.playing {
-            if let Some(ref audio) = self.audio {
-                audio.clear();
-            }
+        // Always clear the audio ring buffer on seek — stale
+        // samples from the previous position would play at the
+        // wrong time, especially when seeking while playing.
+        if let Some(ref audio) = self.audio {
+            audio.clear();
         }
         self.push_current_audio();
         self.upload(ctx);
@@ -2130,18 +2168,30 @@ impl eframe::App for PlayerApp {
             if i.key_pressed(egui::Key::Num1) {
                 self.speed_multiplier = 0.5;
                 self.last_frame_time = Instant::now();
+                if let Some(ref audio) = self.audio {
+                    audio.clear();
+                }
             }
             if i.key_pressed(egui::Key::Num2) {
                 self.speed_multiplier = 1.0;
                 self.last_frame_time = Instant::now();
+                if let Some(ref audio) = self.audio {
+                    audio.clear();
+                }
             }
             if i.key_pressed(egui::Key::Num3) {
                 self.speed_multiplier = 2.0;
                 self.last_frame_time = Instant::now();
+                if let Some(ref audio) = self.audio {
+                    audio.clear();
+                }
             }
             if i.key_pressed(egui::Key::Num4) {
                 self.speed_multiplier = 4.0;
                 self.last_frame_time = Instant::now();
+                if let Some(ref audio) = self.audio {
+                    audio.clear();
+                }
             }
 
             // ── new toggles ──
@@ -2253,7 +2303,7 @@ impl eframe::App for PlayerApp {
                         if self.audio_enabled {
                             if let Some(ref audio) = self.audio {
                                 audio.clear();
-                                audio.push_frame(0);
+                                audio.push_frame(0, 1.0);
                             }
                         }
                         self.upload(ctx);
