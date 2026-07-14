@@ -9,9 +9,9 @@
 
 ## ZMBC Engine
 
-The legacy `ZMBV` codec, natively used by DOSBox, is a brilliant mathematical 
+The legacy `ZMBV` codec, natively used by DOSBox, is a brilliant  
 approach to lossless retro-gaming capture, but its default output is far from
-optimal for modern archiving or web streaming. 
+optimal for archiving or web streaming. 
 
 Raw DOSBox captures are wrapped in an aging `.avi` container, pair massive 
 uncompressed `PCM` audio with sub-optimal zlib-3 video compression, 
@@ -46,7 +46,8 @@ source every time. The web player streams individual GOP blocks over
 never downloaded.
 
 [Format reference `docs/FORMAT.md`](./docs/FORMAT.md) &nbsp;·&nbsp;
-Roadmap ``
+Roadmap [`docs/ROADMAP.md`](./docs/ROADMAP.md)</br>
+Architecture [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)
 
 ## Existing ZMBV Optimization
 
@@ -228,13 +229,23 @@ on every intermediate seek call.
 
 | Key | Action |
 |---|---|
+| `Space` | play / pause |
+| `←` / `→` | step −1 / +1 frame |
+| `PgUp` / `PgDn` or `Shift+←/→` | step ±10 frames |
+| `Home` / `End` | jump to first / last frame |
+| `1` / `2` / `3` / `4` | playback speed 0.5× / 1× / 2× / 4× |
+| `L` | toggle loop |
+| `F` / `F11` | toggle fullscreen |
+| `F1` | toggle debug dashboard |
 | `M` | mute / unmute audio |
 | `O` | toggle OSD codec-stats overlay |
 | `B` | toggle A/B side-by-side (current vs. previous frame) |
 | `T` | cycle Dark / Light theme |
 | `P` | open `Save Frame as PNG` panel |
-| `PgUp` / `PgDn` or `Shift+←/→` | step ±10 frames |
-| `ZMBC_PLAYER_SCREENSHOT=1` env var | write the first frame as a PNG and exit (no egui launch) |
+
+The control bar also has a **volume slider** (drag to adjust, changes take
+effect immediately via lock-free atomic scaling in the audio callback) and
+a **scrubber slider** for frame-accurate seeking.
 
 ### `zmbc-server`
 
@@ -274,80 +285,43 @@ helper runs the pipeline's built-in repack + standalone inspect on every `.avi` 
 
 ---
 
-## State of the experimental project
-
-The spec marks all three phases ✓, but reality has live items. This section
-reflects the **actual** state of the tree.
+## State of the project
 
 ### Recently landed
 
-- `7d15fc5` — **Consistent audio.clear() on retreat**: Applied the same
- conditional `!self.playing` guard to `retreat()` that was already in
- `seek_to()`, for defensive consistency.
-- `5dbeb2b` — **Seeking no longer pauses or kills audio**: Removed
- `self.playing = false` from `seek_to()` so dragging the slider keeps
- playback going. Made `audio.clear()` conditional on `!self.playing` so
- the audio ring buffer isn't starved on every intermediate seek call.
-- `4df2e13` — **Default GOP size changed to 500 frames**: The default
- keyframe interval is now a fixed 500 frames (1 keyframe + 499 deltas)
- regardless of framerate, instead of the variable `round(10 × fps)`.
-- `7d64cb1` — **`-n/--frames` and `--select` flags on compare**: The
- `zmbc-inspect compare` subcommand now accepts `-n N` and `--select
- largest|spaced`, matching the Zmbc and Avi subcommands.
-- `0ce5b4c` — **Default snapshots 5→16, selection `largest`→`spaced`**:
- `zmbc-inspect` now produces 16 snapshots by default, evenly spaced
- across the video duration rather than picking from identically-sized
- delta frames.
-- `fde2ad7` — **O.9b GOP-block consolidation**: wire format collapses to
- one `GopBlock` per GOP (27-byte lead-in), audio consolidated into one
- continuous FLAC stream per GOP, `DeltaFrameBlock` removed. Encoder/writer
- side complete; reader migrated to `read_container_block` dispatch.
- Clippy-clean, all 260+ tests passing.
-- `6935de3` — `zmbc-inspect` resurrected as a multiformat binary
- (`.zmbc` + ZMBV-in-AVI + `compare` subcommand); recovered the AVI/ZMBV
- decoders that had been deleted in the `zmbv-* → zmbc-*` rename.
-- `2abb061` — `zmbc-player` hot-keys (M / O / B / T / P), ±10
- page-step, headless `ZMBC_PLAYER_SCREENSHOT=1` backdoor for first-frame
- PNG export without launching egui.
+- **Volume slider + scrubber resize** (`6da0e94`): Scrubber height
+  increased from 28→40 px. Volume slider with `Arc<AtomicU32>` shared
+  state in the cpal callback for instant changes; fast path skips float
+  math at 100%.
+- **All six FABLE audio defects closed**: Device-rate fallback
+  (`bbb730f`), PTS-based frame clock (`0fb3fbd`), stateful resampler
+  (`6189734`), speed/seek audio clear + time-stretch (`4319a66`),
+  PCM-path channels fix (`c00ea91`). FABLE.md removed — all resolved.
+- **PTS-based frame clock** (`0fb3fbd`): Replaced `reset-to-now` clock
+  with a PTS-based clock (`playback_start` + `pts`) that catches up
+  naturally when decode latency falls behind — no chronic underruns.
+- **Default GOP size 500 frames** (`4df2e13`): Fixed keyframe interval
+  regardless of framerate, replacing the variable `round(10 × fps)`.
+- **O.9b GOP-block consolidation** (`fde2ad7`): One `GopBlock` per GOP
+  with inline continuous FLAC audio stream per GOP.
+- **Streaming-only encode path**: `pack --from-video` processes one GOP
+  at a time via `ffmpeg` pipe — peak RSS bounded to one GOP.
 
-### Known issues (previously reported, now fixed)
+### Known issues (open)
 
-- **[RESOLVED]** **`zmbc-encoder` memory explosion** — `pack --from-video`
- now processes one GOP at a time via an `ffmpeg` pipe (the streaming
- path is the only `--from-video` path), reducing
- peak RSS from ~30 GB to ~one GOP's worth of data. The `--streaming`
- flag was deleted — long captures no longer need to opt in.
+See [`docs/ROADMAP.md`](./docs/ROADMAP.md) for the full prioritised list.
+Key open items:
 
-- **[RESOLVED]** **`peek_frame_type` misclassification** (`O.1`) — the
- hard-coded 64 KiB decompress cap was replaced with a direct 1-byte
- `read()` from the decompressor, eliminating the false-keyframe
- regression on long delta frames. Footer-index seeking is now reliable
- on Mode-1 captures.
-
-### Validation (gated on hardware / fixtures)
-
-- **Phase 1.5 frame-by-frame validation** — verify zero tearing, no
- interleaving artifacts, no timing drift over a 5+ minute playback on a
- physical machine. Reference captures (`xtal_004`, etc.) need to be on
- local disk; this is the only remaining `☐` in `` §1.5.
-- **End-to-end tests against `avi-repack/` MKV fixtures** — already
- wired as `#[ignore]`d `e2e_fixture_*` tests (`R.2a`); gate is `ffmpeg`
- + fixture files present in the test working dir.
+- **§6.10** Split large `main.rs` files (zmbc-encoder >6,000 lines,
+  clippy flags duplicate test attr + dead code).
+- **§6.11** Deduplicate web player `decoder.ts` (near-identical copies
+  in `zmbc-web-player-simple/` and `zmbc-web-player/`).
+- **§6.14** Volume UX polish — keyboard shortcuts, OSD readout.
+- **Phase 1.5** Frame-by-frame validation (tearing/timing) — blocked
+  on physical playback hardware.
+- **Phase 3.3** Cloudflare Pages + R2 deployment — blocked on accounts.
 
 ### External-blocked
 
-- **Phase 3.3** Cloudflare Pages + R2 deployment — pending accounts /
- domain.
-
-### Active exploration
-
-- **Naming audit** — `zmbv` / `zmbz` / `zmbc` are mixed across docs /
- type names / wire magic / file extension. Audit complete (~40
- findings); user decision pending on scope (doc-only / doc + types /
- doc + types + wire). See the previous assistant turn for file:line
- citations and the proposed Class 1–5 action list.
-- **CRITICAL streaming-encode refactor** — once memory is fixed, the
- whole encoder pipeline becomes a frame-at-a-time forward iterator with
- mmap'd intermediate dumps.
-
-For the live point-in-time task list, see ``.
+- **Phase 1.5** tearing/timing validation — needs hardware + fixtures.
+- **Phase 3.3** Cloudflare deployment — needs accounts / domain / R2.

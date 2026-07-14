@@ -155,19 +155,83 @@ threshold (e.g. >10 MB) in paths that should only hold test fixtures
 accidental `git push` of multi-gigabyte video captures.
 
 ### 6.3 Review `/tmp` usage
-Audit `zmbc-encoder` and `zmbc-inspect` for `std::env::temp_dir()`
-usage; ensure all temp files are routed through the
-`TempDir` / `TEMP_REGISTRY` machinery used throughout the codebase.
+
+**Status:** [x] done — audited `zmbc-encoder` and `zmbc-inspect`
+for `std::env::temp_dir()` usage; all production temp files route
+through `TempDir`/`TEMP_REGISTRY`; test code has Drop-based cleanup
+or is intentionally exercising the sweep machinery. No changes needed.
+
+### 6.10 Code organisation: split large `main.rs` files
+
+**Status:** [ ] open — Priority: Medium
+
+`zmbc-encoder/src/main.rs` is >6,000 lines — the largest single file
+in the project.  Clippy already flags a duplicate `#[test]` attribute
+and dead code (`reencode_zero_frames_succeeds`) as symptoms of file
+bloat.  A future cleanup pass should:
+- Split the encoder's CLI handlers, verify logic, and test helpers
+  into submodules (`cli.rs`, `verify.rs`, etc.).
+- Move the e2e test scaffolding out of `main.rs` into dedicated
+  `tests/` files where it belongs, eliminating the `#[allow(dead_code)]`
+  on `probe_flac_streaminfo` (line 1740).
+
+### 6.11 Web player code deduplication
+
+**Status:** [ ] open — Priority: Medium
+
+`zmbc-web-player-simple/src/decoder.ts` and
+`zmbc-web-player/src/decoder.ts` are near-identical copies (~600 lines
+each).  The browse player was scaffolded to reuse the simple player's
+decoder but ended up forking it.  The two should share a single
+`decoder.ts` via a workspace package or a symlink so fixes (e.g.,
+`lastAudio` plumbing in the audio-sync changeset) don't need to be
+applied twice.  Also affects `renderer.ts` and `shaders.ts`.
+
+### 6.12 AudioEngine doc-comment drift
+
+**Status:** [ ] open — Priority: Low
+
+The `AudioEngine` struct doc-comment says the ring buffer is bounded
+to "~2 seconds of audio" but the actual code computes
+`buffer_cap = (final_rate as usize) * (channels as usize) * 10`
+(~10 seconds, bumped in commit `4319a66`).  Update the doc comment.
+
+### 6.13 Structured logging
+
+**Status:** [ ] open — Priority: Low
+
+The project uses raw `eprintln!` for all diagnostics (211 call sites
+across the workspace).  This is fine for a CLI tool but makes it
+hard to filter by severity or redirect to a file.  Consider adding
+a lightweight logging facade (`log` + `env_logger` or `tracing`)
+when the player gains a proper release workflow.
+
+### 6.14 Volume UX polish
+
+**Status:** [ ] open — Priority: Low
+
+The volume slider (commit `6da0e94`) works but lacks:
+- Keyboard shortcuts (e.g. Ctrl+↑/↓ for ±10% volume).
+- Current volume readout in the OSD overlay (the `O` key panel
+  shows `audio=FLAC 48000Hz` but not the volume level).
+- Visual feedback when volume hits 0% (dim the 🔊 icon).
 
 ### 6.5 Explore multiple audio tracks — usage?
-Decide whether to lift the single-audio non-goal. Likely non-goal-stays given 
-the lockstep A/V math from R.8.
+
+**Status:** [x] moot — single-audio is a deliberate design constraint
+(R.8 lockstep A/V math). Lifting it would require rearchitecting the
+GOP audio layout.
 
 ### 6.6 Explore metadata tags
+
+**Status:** [ ] open
+
 Decide whether a small tags block (title, author, capture date) is worth 
 the extra bytes. Storage is zstd json before footer.
 
 ### 6.7 Store the number of the keyframe to use as screenshot.
+
+**Status:** [ ] open
 
 ### 6.9 YouTube-like video index / player (separate crate)
 Create a new crate/package `zmbc-web-player` (or similar) that provides a
