@@ -611,10 +611,57 @@ impl AudioEngine {
         // Query the device's default output config to determine the
         // actual sample rate the device/host will use.  If it differs
         // from the source rate, resample the PCM data to match.
-        let device_rate: u32 = device
-            .default_output_config()
-            .ok()
-            .map_or(sample_rate, |cfg| cfg.sample_rate().0);
+        //
+        // When default_output_config() fails, fall back to
+        // supported_output_configs() to find the device's valid
+        // sample-rate range.  The old code blindly used the source
+        // rate here, which could open a stream at a rate the device
+        // doesn't actually support — the classic "wrong pitch" root
+        // cause when the device silently resamples or rejects it.
+        let device_rate: u32 = device.default_output_config().ok().map_or_else(
+            || {
+                let fallback = match device.supported_output_configs() {
+                    Ok(configs) => {
+                        let compatible_cfg = configs
+                            .into_iter()
+                            .find(|c| c.channels() >= channels as cpal::ChannelCount);
+                        match compatible_cfg {
+                            Some(c) => {
+                                let min = c.min_sample_rate().0;
+                                let max = c.max_sample_rate().0;
+                                // Prefer the source rate if it
+                                // falls inside the device's
+                                // supported range; if the
+                                // source rate is above the
+                                // range, prefer 44100 Hz when
+                                // supported, otherwise clamp
+                                // to min/max.
+                                if sample_rate >= min && sample_rate <= max {
+                                    sample_rate
+                                } else if sample_rate < min {
+                                    min
+                                } else if 44100 >= min && 44100 <= max {
+                                    44100
+                                } else {
+                                    max
+                                }
+                            }
+                            None => 44100,
+                        }
+                    }
+                    Err(_) => 44100,
+                };
+                if fallback != sample_rate {
+                    eprintln!(
+                        "[audio] device rate unavailable \
+                             (default_output_config failed); \
+                             using {fallback} Hz (source is {sample_rate} Hz)"
+                    );
+                }
+                fallback
+            },
+            |cfg| cfg.sample_rate().0,
+        );
         let final_rate = if device_rate != sample_rate && device_rate > 0 {
             eprintln!(
                 "[audio] resampling from {} Hz to {} Hz to match device",
