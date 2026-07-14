@@ -207,9 +207,11 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         source_root: FixtureRoot::Generated,
     },
     // ── XRGB8888 (bgr0) fixture (real-world avi-repack) ───────────────
-    // xtal_004 is a real DOSBox capture at native 640 × 400 (no
-    // zoom), so detect_zoom does NOT rescale it — reference
-    // dimensions match the encoded .zmbc exactly. The fixture is
+    // xtal_004 is a real DOSBox capture at native 640 × 400.
+    // detect_zoom's two-pass lookup (commit cecea33) correctly
+    // identifies it as a native DOS resolution: the exact-match pass
+    // returns None (no rescale), so reference dimensions match the
+    // encoded .zmbc exactly. The fixture is
     // auto-extended to ≥30 frames at fixture-generation time by
     // `scripts/zmbv-gen-fixtures.sh` (tpad=clone re-encode) so the
     // e2e matrix's `ENCODE_WINDOW_FRAMES = 30` clip-cap no longer
