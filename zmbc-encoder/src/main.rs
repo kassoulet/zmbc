@@ -5337,6 +5337,27 @@ mod tests {
     }
 
     #[test]
+    /// Lock down the two-pass detect_zoom lookup (commit cecea33):
+    /// native DOS resolutions return None (exact-match pass), while
+    /// integer-scaled zooms (>= 2x) return the base resolution from
+    /// the zoom-detection pass. Larger base resolutions are preferred
+    /// when multiple candidates divide the source evenly.
+    #[test]
+    fn detect_zoom_two_pass_lookup() {
+        // Native DOS resolutions - exact-match pass returns None.
+        assert_eq!(detect_zoom(320, 200), None);
+        assert_eq!(detect_zoom(640, 400), None);
+        assert_eq!(detect_zoom(640, 480), None);
+        // Integer zooms (>= 2x) - zoom-detection pass returns base.
+        // 960x600 is 3x zoom of 320x200.
+        assert_eq!(detect_zoom(960, 600), Some((320, 200)));
+        // 1280x800 is 2x zoom - prefers 640x400 (larger base)
+        // over 320x200 (smaller), verified by descending iteration.
+        assert_eq!(detect_zoom(1280, 800), Some((640, 400)));
+        // Non-DOS resolutions - no match, no rescale.
+        assert_eq!(detect_zoom(1920, 1080), None);
+    }
+
     fn reencode_zero_frames_succeeds() {
         // T.5b: Exercise the `checked_div(None) -> "N/A"` branch on
         // `mean_gop_bytes` / `mean_kf` by encoding zero frames (0 GOPs).
