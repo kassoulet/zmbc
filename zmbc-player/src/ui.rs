@@ -260,11 +260,18 @@ impl PlayerApp {
                             ))
                             .monospace(),
                         );
+                        let vol_pct = (self.volume * 100.0).round() as u8;
+                        let vol_suffix = if !self.audio_enabled {
+                            " (M)"
+                        } else if self.volume == 0.0 {
+                            " (zero)"
+                        } else {
+                            ""
+                        };
                         let audio_line = match &self.audio {
                             Some(a) => format!(
-                                "audio={}{} {}Hz",
+                                "audio={} vol={vol_pct}%{vol_suffix} {}Hz",
                                 a.codec_name(),
-                                if self.audio_enabled { "" } else { "(M)" },
                                 a.sample_rate()
                             ),
                             None => "audio=none".to_string(),

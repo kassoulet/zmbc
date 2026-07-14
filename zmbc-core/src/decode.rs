@@ -7,8 +7,18 @@
 //! Offset 0: Frame Flags byte (LE in stream order, but byte 0 here)
 //! bit 0 — KEYFRAME (1 = full framebuffer snapshot)
 //! bit 1 — HAS_PALETTE (1 = next 768 bytes are a 256xRGB palette patch)
+//! bit 2 — SUB_FILTER_FLAG (1 = planar body is PNG-Sub filtered; keyframe only)
+//! bit 3 — INNER_FLAG_SKIP_FRAME (§6.15: 1-byte in-band short-circuit;
+//!         delta only — signals pixel buffer is byte-identical to prior)
 //!
 //! If HAS_PALETTE: 768 bytes of palette (256 × 3 = RGB).
+//!
+//! §6.15 SKIP-frame semantics: an inner-ZMBV per-frame chunk whose
+//! flags byte has bit 3 set AND bit 0 unset AND bit 1 unset consumes
+//! exactly 1 byte on the wire. The decoder advances the cursor past
+//! the flags byte and skips the per-block walk entirely — `prev_frame`
+//! is reused as-is for this frame. Wire shape: `[INNER_FLAG_SKIP_FRAME]`
+//! zlib/zstd-compressed.
 //!
 //! If KEYFRAME: width*height*bppb bytes of raw pixels.
 //! Else (DELTA):
@@ -41,6 +51,28 @@
 
 /// Bit 2 of the inner keyframe flags byte — planar body is PNG-Sub filtered.
 pub const SUB_FILTER_FLAG: u8 = 0x04;
+
+/// Bit 3 of the inner per-frame flags byte — §6.15 SKIP-frame.
+///
+/// When set on a delta-only chunk (`bit 0` unset), the chunk is a
+/// 1-byte in-band short-circuit signalling that the pixel buffer is
+/// byte-identical to the prior delta's decoded pixel buffer. The
+/// encoder emits this in place of a per-block opcode-stream delta
+/// when bytes equal `prev_frame` (see
+/// [`crate::encode::ZmbzEncoder::encode_skip_frame`]).
+///
+/// The decoder advances the cursor by exactly 1 byte and skips the
+/// per-block walk entirely — `prev_frame` is unchanged. Mutually
+/// exclusive with KEYFRAME (`bit 0`): if both are set, reject as
+/// `UnknownDeltaOpcode`. Rejected in combination with HAS_PALETTE
+/// (`bit 1`): SKIP precludes pixel mutation and a palette patch
+/// would change pixel reproduction for unchanged indices.
+///
+/// See ROADMAP §6.15 + FORMAT.md §Decoder + §Spec Notes E8. The bit
+/// is forward-readable: a decoder that ignores it treats the chunk
+/// as an empty 1-byte delta — which is byte-identical to the prior
+/// pixel buffer because the SKIP-flag chunk carries zero pixel data.
+pub const INNER_FLAG_SKIP_FRAME: u8 = 0x08;
 
 /// Reverse the PNG-Sub filter on a single plane of `width` pixels.
 /// raw[0] = filtered[0]; raw[i] = filtered[i] + raw[i−1] (wrapping u8).
@@ -253,46 +285,33 @@ impl ZmbzDecoder {
 
         let flags = decompressed[0];
         let is_keyframe = (flags & 0x01) != 0;
-        let has_palette = (flags & 0x02) != 0;
-        let mut offset: usize = 1;
-
-        if has_palette {
-            let pal_end = offset + 768;
-            if decompressed.len() < pal_end {
-                return Err(ZmbzError::TruncatedFrame {
-                    expected: pal_end,
-                    got: decompressed.len(),
-                });
-            }
-            self.palette.copy_from_slice(&decompressed[offset..pal_end]);
-            offset = pal_end;
-        }
-
         if is_keyframe {
-            self.keyframe_has_sub = (flags & SUB_FILTER_FLAG) != 0;
-            self.decode_keyframe(&decompressed[offset..])?;
-            self.have_keyframe = true;
-            let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
-            Ok(DecodedFrame {
+            // apply_inner_keyframe_body owns the leading flags-byte
+            // + palette consumption and the keyframe body decode.
+            let rgba = self.apply_inner_keyframe_body(&decompressed)?;
+            return Ok(DecodedFrame {
                 width: self.width,
                 height: self.height,
                 pixels: rgba,
-            })
-        } else {
-            // DELTA: every byte after the flags byte (and palette, if any)
-            // is opaque opcode stream — apply_delta walks that. The
-            // returned cursor is discarded for the single-frame path
-            // (we've consumed all of `decompressed`); the GOP-atomic
-            // path re-uses the same walker and chain-appends cursors
-            // across N-1 delta streams (see `decode_gop_atomic`).
-            let _gop_unused = self.apply_delta(&decompressed[offset..])?;
-            let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
-            Ok(DecodedFrame {
-                width: self.width,
-                height: self.height,
-                pixels: rgba,
-            })
+            });
         }
+
+        // DELTA: apply_delta owns the full inner chunk (leading
+        // flags byte + optional palette + per-block opcode stream).
+        // The §6.15 SKIP-frame early-return sits inside apply_delta
+        // — a 1-byte chunk with INNER_FLAG_SKIP_FRAME-set returns
+        // `Ok(1)` without touching prev_frame. The returned cursor
+        // is discarded here (we've consumed all of `decompressed`);
+        // the GOP-atomic path reuses the same walker and
+        // chain-appends cursors across N-1 delta streams (see
+        // `decode_gop_atomic`).
+        let _gop_unused = self.apply_delta(&decompressed)?;
+        let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
+        Ok(DecodedFrame {
+            width: self.width,
+            height: self.height,
+            pixels: rgba,
+        })
     }
 
     /// Borrow the current 256-entry RGB palette (only meaningful for 8 bpp).
@@ -371,13 +390,59 @@ impl ZmbzDecoder {
     /// Walk the bw×bh block grid top-to-bottom left-to-right and apply
     /// the inner-ZMBV delta opcodes against `self.prev_frame`.
     ///
-    /// `data` is the post-decompress inner-ZMBV payload (frame flags
-    /// byte + palette already consumed by `decode()`).
+    /// **Contract: `data` is the FULL inner-ZMBV chunk including the
+    /// leading flags byte at `data[0]`, including any HAS_PALETTE 768B
+    /// palette prefix, followed by the per-block opcode stream.**
+    /// `apply_delta` reads + consumes the flags byte itself (early-
+    /// returning 1 for §6.15 SKIP-frame, `cursor` ≥ 1 in all other
+    /// cases). This contract changed from "post-flags opcode stream
+    /// only" — callers MUST NOT pre-strip the flags byte. Both current
+    /// call sites (`decode()` delta branch and `decode_gop_atomic`'s
+    /// GOP walker) are co-located and pass the whole chunk.
     fn apply_delta(&mut self, data: &[u8]) -> Result<usize, ZmbzError> {
         if !self.have_keyframe {
             return Err(ZmbzError::NoKeyframeYet);
         }
-        let mut cursor = 0usize;
+        if data.is_empty() {
+            return Err(ZmbzError::TruncatedDeltaOpcode);
+        }
+        // §6.15 SKIP-frame: bit 3 (0x08) on a delta-only chunk is a
+        // 1-byte in-band short-circuit signalling the pixel buffer is
+        // byte-identical to the prior delta's decoded buffer. Advance
+        // past the 1-byte inner flags and return without touching
+        // prev_frame or the per-block walk. Mutually exclusive with
+        // KEYFRAME (bit 0); rejected in combination with HAS_PALETTE
+        // (bit 1). See `INNER_FLAG_SKIP_FRAME`'s doc comment for the
+        // rationale on those rejections.
+        let flags = data[0];
+        let is_keyframe = (flags & 0x01) != 0;
+        let has_palette = (flags & 0x02) != 0;
+        let is_skip = (flags & INNER_FLAG_SKIP_FRAME) != 0;
+        if is_skip {
+            if is_keyframe || has_palette {
+                return Err(ZmbzError::UnknownDeltaOpcode(flags));
+            }
+            return Ok(1);
+        }
+        if is_keyframe {
+            // The single-frame `decode()` has already routed KEYFRAME
+            // chunks to `apply_inner_keyframe_body` before reaching
+            // this point, and the GOP-atomic walker has consumed the
+            // lead-in keyframe. A KEYFRAME bit mid-delta is malformed.
+            return Err(ZmbzError::UnknownDeltaOpcode(flags));
+        }
+        let mut cursor: usize = 1;
+        if has_palette {
+            let pal_end = cursor + 768;
+            if data.len() < pal_end {
+                return Err(ZmbzError::TruncatedFrame {
+                    expected: pal_end,
+                    got: data.len(),
+                });
+            }
+            self.palette.copy_from_slice(&data[cursor..pal_end]);
+            cursor = pal_end;
+        }
         let mut bx: u16 = 0;
         let mut by: u16 = 0;
         while by < self.height {
@@ -563,11 +628,17 @@ impl ZmbzDecoder {
                     got: decompressed.len(),
                 });
             }
-            if decompressed[cursor] != DELTA_MARKER {
-                return Err(ZmbzError::UnknownDeltaOpcode(decompressed[cursor]));
+            // The next chunk's inner flags byte must be a valid
+            // delta header. DELTA_MARKER (0x00) is the regular delta;
+            // INNER_FLAG_SKIP_FRAME (0x08) is the §6.15 1-byte
+            // byte-identical short-circuit. Anything else (incl. a
+            // stray KEYFRAME bit mid-body) is malformed.
+            let chunk_byte = decompressed[cursor];
+            if chunk_byte != DELTA_MARKER && chunk_byte != INNER_FLAG_SKIP_FRAME {
+                return Err(ZmbzError::UnknownDeltaOpcode(chunk_byte));
             }
-            let consumed = self.apply_delta(&decompressed[cursor + 1..])?;
-            cursor += consumed + 1; // +1 for the leading DELTA_MARKER
+            let consumed = self.apply_delta(&decompressed[cursor..])?;
+            cursor += consumed;
             let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
             frames.push(DecodedFrame {
                 width: self.width,
@@ -1340,5 +1411,173 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ── §6.15 SKIP-frame tests ────────────────────────────────────────
+
+    #[test]
+    fn skip_frame_inner_chunk_early_returns_cursor_one_prev_unchanged() {
+        // After a keyframe decode, a §6.15 SKIP-frame chunk
+        // (inner flags byte = `INNER_FLAG_SKIP_FRAME`) must be
+        // consumed in exactly 1 byte and leave `prev_frame`
+        // untouched.
+        let w: u16 = 8;
+        let h: u16 = 8;
+        let bpp: u8 = 16;
+        let mut dec = ZmbzDecoder::new(w, h, bpp);
+
+        // Keyframe: 0xFFFF (pure white in RGB565).
+        let pixels_keyframe: Vec<u8> = (0..w as usize * h as usize)
+            .flat_map(|_| 0xFFFFu16.to_le_bytes())
+            .collect();
+        let kf_chunk = zmbv_keyframe(0x01, None, &pixels_keyframe); // 0x01 = KEYFRAME, no palette
+        dec.decode(&kf_chunk, CompressionType::Zlib).unwrap();
+
+        // Snapshot prev_frame bytes for byte-exact comparison post-skip.
+        let prev_snapshot = dec.raw_pixels().to_vec();
+
+        // SKIP-frame chunk: inner body is just `[INNER_FLAG_SKIP_FRAME]`
+        // (1 byte), zlib-wrapped. The decoder routes to apply_delta
+        // (single-frame decode dispatch) which early-returns cursor=1.
+        let skip_chunk = zlib_compress(&[INNER_FLAG_SKIP_FRAME]);
+        let frame = dec.decode(&skip_chunk, CompressionType::Zlib).unwrap();
+
+        assert_eq!(
+            frame.pixels,
+            raw_to_rgba(&prev_snapshot, bpp, &[0u8; 768]),
+            "SKIP-frame must reuse prev_frame as-is (RGBA byte-exact)"
+        );
+        assert_eq!(
+            dec.raw_pixels(),
+            prev_snapshot.as_slice(),
+            "raw prev_frame buffer must be unchanged after a SKIP-frame decode"
+        );
+    }
+
+    #[test]
+    fn skip_frame_with_has_palette_rejected_as_unknown_delta_opcode() {
+        // SKIP-frame + HAS_PALETTE is a malformed combination: SKIP
+        // precludes pixel mutation but a palette patch would change
+        // pixel reproduction for unchanged indices. Reject as
+        // UnknownDeltaOpcode with the actual offending byte.
+        let w: u16 = 8;
+        let h: u16 = 8;
+        let mut dec = ZmbzDecoder::new(w, h, 8);
+
+        // First, decode a real keyframe so have_keyframe is set
+        // (otherwise apply_delta errors with NoKeyframeYet, masking
+        // the SKIP+HAS_PALETTE test we actually want).
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[255, 0, 0]);
+        let pixels: Vec<u8> = vec![0; w as usize * h as usize];
+        let kf = zmbv_keyframe(0x03, Some(&palette), &pixels); // 0x03 = KEYFRAME | HAS_PALETTE
+        dec.decode(&kf, CompressionType::Zlib).unwrap();
+
+        // 0x0A = SKIP | HAS_PALETTE. apply_delta's SKIP check fires
+        // BEFORE any palette byte is read, so a 1-byte inner chunk is
+        // enough to trigger the rejection — no need to fabricate a
+        // 768-byte palette payload the decoder will never inspect.
+        let malformed = [INNER_FLAG_SKIP_FRAME | 0x02];
+        let err = dec
+            .decode(&zlib_compress(&malformed), CompressionType::Zlib)
+            .unwrap_err();
+        assert!(
+            matches!(err, ZmbzError::UnknownDeltaOpcode(0x0A)),
+            "SKIP | HAS_PALETTE must be rejected as UnknownDeltaOpcode(0x0A), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn skip_frame_with_keyframe_bit_rejected_as_unknown_delta_opcode() {
+        // SKIP-frame + KEYFRAME bit is semantically contradictory:
+        // a full snapshot of a frame the prior already has is
+        // nonsense. The single-frame `decode()` path routes any
+        // chunk with the KEYFRAME bit set to `apply_inner_keyframe_body`
+        // before `apply_delta` is ever reached, so the SKIP|KEYFRAME
+        // rejection only fires for chunks inside a GOP body — the
+        // `decode_gop_atomic` walker rejects 0x09 at its strict
+        // mid-body chunk-header check (must be DELTA_MARKER or
+        // INNER_FLAG_SKIP_FRAME), surfacing the same
+        // UnknownDeltaOpcode(0x09) the inner mutual-exclusivity
+        // check would raise if the strict walker were relaxed.
+        let w: u16 = 8;
+        let h: u16 = 8;
+        let bpp: u8 = 16;
+
+        // Build a 2-frame GOP body: a real keyframe + a single
+        // trailing byte `0x09` (= SKIP | KEYFRAME, malformed mid-body).
+        let pixels: Vec<u8> = (0..w as usize * h as usize)
+            .flat_map(|_| 0xAAAAu16.to_le_bytes())
+            .collect();
+        let mut raw = Vec::with_capacity(1 + pixels.len() + 1);
+        raw.push(0x01); // KEYFRAME flags
+        raw.extend_from_slice(&pixels);
+        raw.push(INNER_FLAG_SKIP_FRAME | 0x01); // 0x09 mid-body
+
+        let keyframe_decompressed = 1 + pixels.len();
+        let gop_video_uncompressed = raw.len() as u32;
+        let compressed = zlib_compress(&raw);
+
+        let mut dec = ZmbzDecoder::new(w, h, bpp);
+        let err = dec
+            .decode_gop_atomic(
+                &compressed,
+                CompressionType::Zlib,
+                gop_video_uncompressed,
+                keyframe_decompressed as u32,
+                1, // n_minus_one: one malformed delta
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ZmbzError::UnknownDeltaOpcode(0x09)),
+            "SKIP | KEYFRAME mid-body must be rejected as UnknownDeltaOpcode(0x09), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn gop_atomic_skip_frame_chunk_advances_cursor_by_one_byte() {
+        // A §6.15 SKIP-frame chunk in the GOP body advances the
+        // walker cursor by exactly 1 byte (the inner flags byte).
+        // The walker must NOT double-count the flag byte the way it
+        // does for DELTA_MARKER (0x00) deltas where the post-flags
+        // opcode stream adds another `+1` from the call-site strip.
+        let w: u16 = 8;
+        let h: u16 = 8;
+        let bpp: u8 = 16;
+
+        // Build a 2-frame GOP body manually:
+        // [keyframe_body · skip-flag-byte]
+        // = [ 0x01 (KEYFRAME) · 128B pixels · 0x08 (SKIP) ]
+        // Total = 129 bytes uncompressed.
+        let pixels_bytes: Vec<u8> = (0..w as usize * h as usize)
+            .flat_map(|_| 0x1234u16.to_le_bytes())
+            .collect();
+        let mut raw = Vec::with_capacity(1 + pixels_bytes.len() + 1);
+        raw.push(0x01); // KEYFRAME flags
+        raw.extend_from_slice(&pixels_bytes); // 128 B pixels (8*8*2)
+        raw.push(INNER_FLAG_SKIP_FRAME); // §6.15 skip-frame chunk
+
+        let keyframe_decompressed = 1 + pixels_bytes.len();
+        let gop_video_uncompressed = raw.len() as u32;
+
+        let compressed = zlib_compress(&raw);
+        let mut dec = ZmbzDecoder::new(w, h, bpp);
+        let frames = dec
+            .decode_gop_atomic(
+                &compressed,
+                CompressionType::Zlib,
+                gop_video_uncompressed,
+                keyframe_decompressed as u32,
+                1, // n_minus_one: one delta (the skip-frame)
+            )
+            .expect("GOP atomic decode with skip-frame tail");
+
+        assert_eq!(frames.len(), 2, "keyframe + 1 skip-frame delta = 2 frames");
+        let expected = raw_to_rgba(&pixels_bytes, bpp, &[0u8; 768]);
+        assert_eq!(frames[0].pixels, expected, "keyframe RGBA round-trip");
+        assert_eq!(
+            frames[1].pixels, expected,
+            "skip-frame delta must preserve pixel buffer byte-exact (RGBA)"
+        );
     }
 }

@@ -11,10 +11,14 @@ use zmbc_core::{AudioCodec, CompressionType};
 
 /// Manages FLAC/PCM → PCM decoding and cpal audio output via a ring buffer.
 ///
-/// The ring buffer is bounded to ~2 seconds of audio to prevent unbounded
+/// The ring buffer is bounded to ~10 seconds of audio to prevent unbounded
 /// memory growth on long captures. When the buffer is full, additional
 /// frame pushes are silently dropped — the decoder thread is ahead of the
 /// audio clock and will refill once the device catches up.
+///
+/// Capacity is derived from `(final_rate × channels × 10)` in
+/// [`Self::init_audio_output`], so the upper bound tracks the device's
+/// actual negotiated rate (post-resampler fallback path).
 pub(crate) struct AudioEngine {
     /// PCM samples per frame (interleaved).
     pub(crate) frame_audio: Vec<Vec<i16>>,
@@ -24,7 +28,7 @@ pub(crate) struct AudioEngine {
     _stream: cpal::Stream,
     sample_rate: u32,
     channels: u16,
-    /// Maximum ring-buffer capacity in samples (~2 s of audio).
+    /// Maximum ring-buffer capacity in samples (~10 s of audio).
     buffer_cap: usize,
     /// Count of samples the cpal callback replaced with zero (underrun).
     underruns: Arc<AtomicU64>,

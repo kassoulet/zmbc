@@ -121,6 +121,7 @@ fn print_usage() {
     eprintln!("  F1           toggle debug dashboard");
     eprintln!("  O            toggle OSD codec-stats overlay (top-right of video)");
     eprintln!("  B            toggle A/B side-by-side (current vs previous frame)");
+    eprintln!("  Ctrl+↑ / ↓  volume ±10% (0 to 100% in 11 presses)");
     eprintln!("  M            mute / unmute audio");
     eprintln!("  P            open the in-app \"Save frame as PNG\" panel");
     eprintln!("  T            toggle theme (Dark / Light)");

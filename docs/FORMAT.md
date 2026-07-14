@@ -540,7 +540,10 @@ Offset 0: Frame Flags byte
  bit 0 — KEYFRAME (1 = full framebuffer snapshot, 0 = delta)
  bit 1 — HAS_PALETTE (1 = next 768 bytes are a 256×RGB palette)
  bit 2 — SUB_FILTER (1 = pixel body is planar+Sub-filtered — see §3.4)
- bits 3-7 — reserved
+ bit 3 — SKIP_FRAME (1 = delta whose pixel buffer is byte-identical
+ to the prior frame; the chunk's opcode stream after this flags byte
+ is **empty**; mutually exclusive with bit 0 KEYFRAME)
+ bits 4-7 — reserved
 
 If HAS_PALETTE (pal8 keyframes only):
  768 bytes of palette (256 entries × 3 bytes = R, G, B).
@@ -652,6 +655,8 @@ compression), distinct from the container Frame Block's Frame Flags:
 | 0 | Keyframe (`1`) vs delta (`0`) |
 | 1 | Palette present (pal8 keyframes only) |
 | 2 | Sub filter applied to the pixel body (pre-filtered keyframes — RGB888 / XRGB8888 / pal8; `0` otherwise) |
+| 3 | **SKIP_FRAME** — deltas only. `1` ⇒ the chunk's opcode stream after this flags byte is empty and the decoder keeps the prior `prev_frame` unchanged (pixel-exact carry-through). Mutually exclusive with bit 0 KEYFRAME: a "skip keyframe" is malformed and the encoder MUST NOT emit `0x01 | 0x08`. Forward-readable: an old decoder that does not know bit 3 silently treats a skip-delta chunk as an empty delta (`flags = 0x08`, no opcodes) and produces a byte-identical carry-through result. See [§6.15](./ROADMAP.md#615-inner-zmbv-chunk-header-skip-bit-on-redundant-deltas) (ROADMAP) for the format-policy rationale and §E8 below for the forward-readability contract. |
+| 4–7 | Reserved (`0`); future feature flags go here. |
 
 ---
 
@@ -663,7 +668,7 @@ each is small enough to re-read on first encounter then look up again later.
 
 **E2 — Reserved flag bits are not forward-compatible.** Reserved bits in
 any flag byte (Header.Flags at offset `0x1E`; Inner Frame Flags at
-offset 0 of every decompressed video payload, bits 3–7) carry no
+offset 0 of every decompressed video payload, bits 4–7) carry no
 semantic meaning under Format Version 1 (`zmbc-core/src/header.rs::VERSION = 1`).
 Adding a new flag bit's meaning in a future format is a breaking change
 because readers strictly require `Header.Version == 1` and do not
@@ -702,6 +707,28 @@ directly with `K` — a 10-second GOP amortises the FLAC header across
 Per-GOP STREAMINFO blocks encode total_samples / total_frames which
 are not used by the on-disk lockstep; the rational framerate math
 remains the single source of truth.
+**E8 — Inner Frame Flags bit 3 (`INNER_FLAG_SKIP_FRAME`) is forward-readable.**
+Adding a new feature bit at bit 3 of the inner chunk header byte
+changes the wire in a way that an old decoder silences to a
+byte-identical degeneracy: a `0x08`-flagged delta without a following
+opcode stream produces an empty delta, which the old `apply_delta` walker
+attempts to read as opcodes and consumes only the 1-byte flags byte
+before encountering the trailing-byte count check. After landing
+§6.15, the new walker checks bit 3 first and short-circuits exactly
+this carry-through path, eliminating the walker's residual opcodes.
+The old `inner-chunk flags byte & 0x01` (KEYFRAME) classification used
+by `FrameType::peek_frame_type` and the GopBlock-keyframe-bit threader
+in the seekable reader is unaffected by bit 3 — `peek_frame_type` reads
+only bit 0, so a SKIP-frame delta (`flags = 0x08`) is still classified
+as `Delta`, not as a keyframe. The encoder opts into the bit by
+byte-comparing the post-encode RGBA against `prev_frame` before each
+delta dispatch inside `encode_gop_atomic()`; the chapter in
+§6.15's Wire Format Table enumerates the exact 1-byte chunk shape.
+**Backward compat:** Adding more bits after bit 3 in a future format
+would re-enter the strict reserved-bit semantics (treat-noisy-bits-as-error)
+because by then the old-on-new-bit path would be unobservable. Bit 3
+is the last forward-compat-friendly slot available.
+
 **E4 — Audio-only / per-stream-disable is a non-goal.** The format
 always couples audio and video at the GOPBlock level (see the
 [GOP Block Layout](#gop-block-layout--exactly-one-gopblock-per-gop)

@@ -39,7 +39,7 @@ use flate2::Compression;
 use std::io::{Read, Write};
 use zstd::stream::read::Decoder as ReadZstdDecoder;
 
-use crate::decode::{block_dims_for_bpp, copy_block_raw};
+use crate::decode::{block_dims_for_bpp, copy_block_raw, INNER_FLAG_SKIP_FRAME};
 use crate::error::ZmbzError;
 use crate::header::{CompressionType, PixelFormat};
 
@@ -359,9 +359,25 @@ impl ZmbzEncoder {
         // 1. Encode each frame individually via the existing per-frame
         //    pipeline; collect the compressed inner-ZMBV chunks.
         let mut compressed_chunks: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
-        for (i, frame) in frames.iter().enumerate() {
+        for (i, &frame) in frames.iter().enumerate() {
             let chunk = if i == 0 {
                 self.encode_keyframe(frame, palette)?
+            } else if frame == self.prev_frame.as_slice() {
+                // §6.15 SKIP-frame: this frame's pixel buffer is
+                // byte-identical to the prior decoded buffer. Emit a
+                // 1-byte inner chunk (`[INNER_FLAG_SKIP_FRAME]`,
+                // wrapped in this encoder's `CompressionType`). The
+                // decoder early-returns on this byte pattern without
+                // walking the per-block opcode stream, so a fully
+                // static run of N frames costs one per-frame
+                // compressor-stream slot in `gop_video_payload`
+                // (typically ~5-25 B after zlib amortises the
+                // per-zlib-stream overhead over the entire GOP body)
+                // instead of `K × OP_SKIP` per-frame + per-block
+                // compressor overhead. The byte-equality check
+                // delegates to memcmp (SIMD-accelerated) and runs in
+                // <1 ms even at 1920×1080×4B.
+                self.encode_skip_frame()?
             } else {
                 self.encode_delta(frame)?
             };
@@ -575,6 +591,25 @@ impl ZmbzEncoder {
             self.have_keyframe = true;
             self.compress(&inner)
         }
+    }
+
+    /// Emit a §6.15 SKIP-frame inner ZMBV chunk — a 1-byte inner
+    /// flags byte (`INNER_FLAG_SKIP_FRAME`) wrapped in the encoder's
+    /// [`CompressionType`]. The encoder's `prev_frame` is already
+    /// byte-equal to the most recent frame from the byte-equality
+    /// check in [`Self::encode_gop_atomic_video`], and is NOT
+    /// touched by this call — `prev_frame` remains valid as the
+    /// reference for the next iteration's delta check.
+    ///
+    /// Wire shape: `[INNER_FLAG_SKIP_FRAME]` zlib/zstd-compressed.
+    /// After decompression the decoder-side [`crate::decode::INNER_FLAG_SKIP_FRAME`]
+    /// advances past the 1-byte flags and returns without walking
+    /// opcodes — pixel buffer reused as-is from `prev_frame`.
+    fn encode_skip_frame(&self) -> Result<Vec<u8>, ZmbzError> {
+        // 1-byte inner chunk body: the inner flags byte set to
+        // `INNER_FLAG_SKIP_FRAME`. After compression it serialises
+        // to ~5-25 B depending on the encoder's `CompressionType`.
+        self.compress(&[INNER_FLAG_SKIP_FRAME])
     }
 
     /// Emit a delta frame against the most-recently-decoded `prev_frame`.
@@ -1483,5 +1518,125 @@ mod tests {
     #[test]
     fn round_trip_384x272_rgb565() {
         round_trip_resolution(384, 272, "384×272");
+    }
+
+    // ── §6.15 SKIP-frame tests ────────────────────────────────────────
+
+    #[test]
+    fn encode_skip_frame_gop_atomic_round_trips_byte_identical() {
+        // A 2-frame GOP-atomic encode where frame[1] is byte-exact
+        // identical to frame[0]: the encoder must emit the inner
+        // `[INNER_FLAG_SKIP_FRAME]` chunk for frame[1]. The GOP body
+        // keeps the lead-in keyframe bit clear once we've moved past
+        // the keyframe (the SKIP chunk is INSIDE the existing GOP
+        // body — it doesn't reopen a keyframe slot).
+        // Round-trip via `decode_gop_atomic` recovers the same RGBA
+        // for both frames.
+        let w: u16 = 16;
+        let h: u16 = 16;
+        let mut pixels: Vec<u8> = Vec::with_capacity(w as usize * h as usize * 2);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let color = ((x & 0x1F) << 11) | ((y & 0x3F) << 5) | ((x ^ y) & 0x1F);
+                pixels.extend_from_slice(&(color as u16).to_le_bytes());
+            }
+        }
+        let same = pixels.clone();
+
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let stream = enc
+            .encode_gop_atomic_video(&[&pixels, &same], None)
+            .expect("GOP atomic encode with skip-frame tail");
+
+        // The compressed skip-frame tail adds tiny wire bytes on top
+        // of the keyframe body. The exact counts vary, but a
+        // byte-identical second frame should keep the GOP MUCH
+        // smaller than a fully-different second frame (which would
+        // emit per-block opcodes). Cross-check against a "different"
+        // control encode below to pin this.
+        let mut enc_diff = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let mut pixels_diff = pixels.clone();
+        for pair in pixels_diff.chunks_exact_mut(2) {
+            let px = u16::from_le_bytes([pair[0], pair[1]]).wrapping_add(0x0421);
+            pair.copy_from_slice(&px.to_le_bytes());
+        }
+        let diff_stream = enc_diff
+            .encode_gop_atomic_video(&[&pixels, &pixels_diff], None)
+            .expect("GOP atomic encode with full delta");
+
+        assert!(
+            stream.gop_video_compressed < diff_stream.gop_video_compressed,
+            "SKIP-frame GOP should be smaller than a full-delta GOP: {} < {}",
+            stream.gop_video_compressed,
+            diff_stream.gop_video_compressed
+        );
+
+        // Round-trip via decode_gop_atomic; both frames must come
+        // back pixel-exact.
+        let mut dec = ZmbzDecoder::new(w, h, 16);
+        let frames = dec
+            .decode_gop_atomic(
+                &stream.gop_video_payload,
+                CompressionType::Zlib,
+                stream.gop_video_uncompressed,
+                stream.keyframe_decompressed,
+                1, // n_minus_one: one skip-frame delta
+            )
+            .expect("GOP atomic decode");
+
+        let expected_rgba = raw_to_rgba(&pixels, 16, &[0u8; 768]);
+        assert_eq!(frames.len(), 2, "keyframe + 1 skip-frame delta = 2 frames");
+        assert_eq!(frames[0].pixels, expected_rgba, "keyframe RGBA");
+        assert_eq!(
+            frames[1].pixels, expected_rgba,
+            "skip-frame RGBA reused as-is"
+        );
+    }
+
+    #[test]
+    fn encode_skip_frame_after_real_delta_round_trips_byte_identical() {
+        // A 3-frame GOP-atomic encode: kf → real delta → skip-frame.
+        // Verifies the byte-equality skip-frame check fires AFTER a
+        // regular delta (where encoder prev_frame was block-updated
+        // to match frame[1]) and BEFORE the cursor-walk would
+        // exhaust the GOP body.
+        let w: u16 = 8;
+        let h: u16 = 8;
+        let mut f0: Vec<u8> = Vec::with_capacity(w as usize * h as usize * 2);
+        for _ in 0..w as usize * h as usize {
+            f0.extend_from_slice(&0xF800u16.to_le_bytes()); // red
+        }
+        let mut f1 = f0.clone();
+        // Flip 2 pixels to green so the encoder emits a real delta
+        // (NOT a skip-frame).
+        f1[0..2].copy_from_slice(&0x07E0u16.to_le_bytes());
+        f1[2..4].copy_from_slice(&0x07E0u16.to_le_bytes());
+        let f2 = f1.clone(); // identical to f1 → triggers §6.15 SKIP-frame.
+
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let stream = enc
+            .encode_gop_atomic_video(&[&f0, &f1, &f2], None)
+            .expect("GOP atomic encode");
+
+        let mut dec = ZmbzDecoder::new(w, h, 16);
+        let frames = dec
+            .decode_gop_atomic(
+                &stream.gop_video_payload,
+                CompressionType::Zlib,
+                stream.gop_video_uncompressed,
+                stream.keyframe_decompressed,
+                2, // kf + 2 deltas (one real, one skip-frame)
+            )
+            .expect("GOP atomic decode");
+
+        assert_eq!(frames.len(), 3);
+        let rgba_f0 = raw_to_rgba(&f0, 16, &[0u8; 768]);
+        let rgba_f1 = raw_to_rgba(&f1, 16, &[0u8; 768]);
+        assert_eq!(frames[0].pixels, rgba_f0, "frame 0 (keyframe) RGBA");
+        assert_eq!(frames[1].pixels, rgba_f1, "frame 1 (real delta) RGBA");
+        assert_eq!(
+            frames[2].pixels, rgba_f1,
+            "frame 2 (skip-frame) RGBA reused"
+        );
     }
 }

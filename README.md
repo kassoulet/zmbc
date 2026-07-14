@@ -237,7 +237,8 @@ on every intermediate seek call.
 | `L` | toggle loop |
 | `F` / `F11` | toggle fullscreen |
 | `F1` | toggle debug dashboard |
-| `M` | mute / unmute audio |
+| `Ctrl+↑ / ↓` | volume ±10% (0–100% in 11 presses; auto-enables audio on raise) |
+| `M` | mute / unmute audio (separate from volume=0; icon flips to 🔇/🔈/🔊) |
 | `O` | toggle OSD codec-stats overlay |
 | `B` | toggle A/B side-by-side (current vs. previous frame) |
 | `T` | cycle Dark / Light theme |
@@ -293,6 +294,23 @@ helper runs the pipeline's built-in repack + standalone inspect on every `.avi` 
   increased from 28→40 px. Volume slider with `Arc<AtomicU32>` shared
   state in the cpal callback for instant changes; fast path skips float
   math at 100%.
+- **§6.14 volume UX polish — Ctrl+↑/↓ + OSD readout + 3-state icon**:
+  `Ctrl+↑` / `Ctrl+↓` bumps volume by ±10% (auto-enables audio),
+  `PlayerApp::adjust_volume(delta)` helper threads through the
+  cpal-callback atomic. OSD `audio=` line gained `vol={NN}% {suffix}`
+  where `{suffix}` is `(M)` (muted) / `(zero)` (on-but-silent) / empty.
+  Audio toolbar button promoted to 3-state icon (🔇 / 🔈 dim-grey /
+  🔊) via `egui::RichText` color, replacing the binary mute-only state.
+- **§6.12 AudioEngine doc-comment drift**: "ring buffer bounded to
+  ~2 seconds" corrected to "~10 seconds" (matches
+  `buffer_cap = final_rate × channels × 10` from `init_audio_output`).
+- **§4.2 closed via §3.3 e2e work**: The "compare decoded output
+  against reference files frame-by-frame" check was originally grouped
+  under "hardware-blocked" pre-§3.3 — lifted in audit 2026-07-14 once
+  the existing `e2e_lossless_round_trip.rs` matrix was confirmed to
+  satisfy this in software (13 fixtures × 2 modes × 5+ pixel formats).
+  §4.1 (visual tearing/timing) remains the genuinely hardware-blocked
+  remaining check.
 - **All six FABLE audio defects closed**: Device-rate fallback
   (`bbb730f`), PTS-based frame clock (`0fb3fbd`), stateful resampler
   (`6189734`), speed/seek audio clear + time-stretch (`4319a66`),
@@ -312,14 +330,26 @@ helper runs the pipeline's built-in repack + standalone inspect on every `.avi` 
 See [`docs/ROADMAP.md`](./docs/ROADMAP.md) for the full prioritised list.
 Key open items:
 
+- **§6.13** Structured logging — reviewed in audit 2026-07-14,
+  explicitly deferred per scope decision (211 `eprintln!` sites across
+  5 crates).
 - **§6.10** Split large `main.rs` files (zmbc-encoder >6,000 lines,
   clippy flags duplicate test attr + dead code).
 - **§6.11** Deduplicate web player `decoder.ts` (near-identical copies
   in `zmbc-web-player-simple/` and `zmbc-web-player/`).
-- **§6.14** Volume UX polish — keyboard shortcuts, OSD readout.
-- **Phase 1.5** Frame-by-frame validation (tearing/timing) — blocked
-  on physical playback hardware.
-- **Phase 3.3** Cloudflare Pages + R2 deployment — blocked on accounts.
+- **§4.1** Tearing/timing visual check (Phase 1.5) — blocked on
+  physical playback hardware.
+- **§5.x** Cloudflare Pages + R2 deployment (Phase 3.3) — blocked on
+  accounts.
+
+Recently resolved:
+
+- **§4.2** Frame-by-frame reference comparison — software-verified via
+  §3.3 e2e_lossless_round_trip (13 fixtures × 2 modes × 5+ pixel
+  formats × per-frame pixel-exact diff against ffmpeg references).
+- **§6.12** AudioEngine ring-buffer doc-comment drift ("~2 s" → "~10 s").
+- **§6.14** Volume UX polish (Ctrl+↑/↓ shortcuts + OSD readout +
+  3-state audio icon).
 
 ### External-blocked
 

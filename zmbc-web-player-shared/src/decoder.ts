@@ -94,6 +94,97 @@ const FOOTER_FLAG_MASK = 0x01;
  *  The index is per-GOP (one entry per GOP block), NOT per-frame. */
 const INDEX_ENTRY_SIZE = 4;
 
+// ── Inner-ZMBV chunk flag byte (per-delta short-circuit, §6.15) ────────────
+
+/**
+ * Bit layout of the first decompressed byte of each inner-ZMBV chunk
+ * (keyframe body, delta body). Bits 4-7 are reserved per
+ * `docs/FORMAT.md` §Spec Notes E2.
+ *
+ * Bit 3 (`SKIP_FRAME`) was unused pre-§6.15 and is now a per-delta
+ * in-band short-circuit: when set on a delta-only chunk (bit 0
+ * unset, bit 1 unset), the chunk is exactly 1 byte on the wire
+ * (just the flag byte) and the decoder reuses the prior delta's
+ * pixel buffer byte-exact. Combinatons SKIP|KEYFRAME and
+ * SKIP|HAS_PALETTE are reserved as malformed — see
+ * `zmbc-core/src/decode.rs::INNER_FLAG_SKIP_FRAME` for the rustdoc.
+ *
+ * The bit values must stay byte-exact equal to
+ * `zmbc-core/src/decode.rs`:
+ *   - `0x01` and `0x02` are inline `(flags & 0x01 / 0x02)` literals
+ *     throughout `apply_inner_keyframe_body` and `apply_delta`;
+ *   - `0x04` is `SUB_FILTER_FLAG` (`pub const` in decode.rs);
+ *   - `0x08` is `INNER_FLAG_SKIP_FRAME` (`pub const` in decode.rs,
+ *     §6.15).
+ *
+ * No current consumer in the JS playback path — the WASM
+ * `decode_gop_atomic` already handles SKIP-frame chunks transparently
+ * (Rust `apply_delta` early-returns `Ok(1)`). This helper exists for
+ * any future streaming pre-scanner / OSD telemetry / cross-language
+ * fixture-gen that wants per-chunk semantics without round-tripping
+ * the actual compressed buffer through the full WASM pipeline.
+ */
+export const INNER_CHUNK_FLAGS = {
+  KEYFRAME: 0x01,
+  HAS_PALETTE: 0x02,
+  SUB_FILTER: 0x04,
+  SKIP_FRAME: 0x08,
+} as const;
+
+/**
+ * Top-level aliases mirroring the Rust `INNER_FLAG_*` named constants
+ * in `zmbc-core/src/decode.rs`. Search-friendliness: a repo-wide grep
+ * for `INNER_FLAG_SKIP_FRAME` lands on this line in TS AND on the
+ * matching Rust declaration. Prefer `INNER_CHUNK_FLAGS.SKIP_FRAME`
+ * for new code that needs the full bit mapping; the top-level alias
+ * is provided for symmetry with the Rust naming convention only.
+ */
+export const INNER_FLAG_KEYFRAME   = INNER_CHUNK_FLAGS.KEYFRAME    as 0x01;
+export const INNER_FLAG_HAS_PALETTE = INNER_CHUNK_FLAGS.HAS_PALETTE as 0x02;
+export const INNER_FLAG_SUB_FILTER  = INNER_CHUNK_FLAGS.SUB_FILTER as 0x04;
+export const INNER_FLAG_SKIP_FRAME  = INNER_CHUNK_FLAGS.SKIP_FRAME as 0x08;
+
+/** Parsed view of an inner-ZMBV chunk flag byte. */
+export interface InnerChunkFlagInfo {
+  isKeyframe: boolean;
+  hasPalette: boolean;
+  subFilter: boolean;
+  isSkipFrame: boolean;
+}
+
+/**
+ * Classify an inner-ZMBV chunk from its leading flag byte (the first
+ * decompressed byte of a per-frame chunk). Pure function — does NOT
+ * decompress the chunk; caller's responsibility to supply the
+ * underlying decompressed first byte.
+ *
+ * The helper is intentionally a pure utility: it does NOT walk the
+ * inner-ZMBV opcode stream, decode the palette, or apply per-block
+ * deltas — those live entirely in WASM/Rust. This helper exists for
+ * wire-format introspection (tests, telemetry, future streaming pre-
+ * scanner) where you only have the per-chunk flag byte in hand.
+ *
+ * Input validation: throws `RangeError` on non-integer or out-of-
+ * byte-range input. `NaN`, `-1`, `256`, and `> 0xFF` are all
+ * rejected — JavaScript's bitwise operators coerce non-ints to int32
+ * in surprising ways (`NaN & 0x08 === 0` is false-positive), so a
+ * defensive guard surfaces caller bugs at the boundary instead of
+ * silently producing all-false flags.
+ */
+export function classifyInnerChunkFlag(flagByte: number): InnerChunkFlagInfo {
+  if (!Number.isInteger(flagByte) || flagByte < 0 || flagByte > 0xFF) {
+    throw new RangeError(
+      `classifyInnerChunkFlag requires an integer byte (0..=0xFF), got ${flagByte}`,
+    );
+  }
+  return {
+    isKeyframe: (flagByte & INNER_CHUNK_FLAGS.KEYFRAME) !== 0,
+    hasPalette: (flagByte & INNER_CHUNK_FLAGS.HAS_PALETTE) !== 0,
+    subFilter: (flagByte & INNER_CHUNK_FLAGS.SUB_FILTER) !== 0,
+    isSkipFrame: (flagByte & INNER_CHUNK_FLAGS.SKIP_FRAME) !== 0,
+  };
+}
+
 // ── Range-request helper ────────────────────────────────────────────────────
 
 /**

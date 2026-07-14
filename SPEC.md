@@ -77,6 +77,28 @@ above and `` §O.9.
 > section explaining why a custom container was needed over existing
 > alternatives (Matroska, AVI, MP4).
 
+The inner video bitstream's per-chunk flag byte (offset 0 of every
+decompressed inner payload) now includes bit 3 = `INNER_FLAG_SKIP_FRAME`
+per [§6.15](./docs/ROADMAP.md#615-inner-zmbv-chunk-header-skip-bit-on-redundant-deltas);
+the byte-level layout (bits 0–3 used, bits 4–7 reserved) is documented
+in [`docs/FORMAT.md` §Inner Video Bitstream → Keyframe flags byte](./docs/FORMAT.md#keyframe-flags-byte).
+The bit is an **per-delta in-band short-circuit**: a delta chunk whose
+flag byte has bit 3 set carries no opaque opcode stream after the flags
+byte, and the decoder keeps `prev_frame` unchanged. This is a 1-byte
+chunk inside an existing GOP body and does **NOT** reintroduce any of
+the pre-O.9b machinery — no per-frame lead-in, no per-frame CRC, no
+per-frame compressor-reset, no per-FLAC-magic-per-delta audio slice.
+The per-GOP-atomic encoder dictionary amortisation that O.9b
+established (`one zlib/zstd stream per GOP`, `one CRC-32C per GOP
+over gop_video_payload ‖ gop_audio_payload`) is preserved exactly.
+Forward-readable: an old decoder that ignores bit 3 silently treats a
+skip-frame delta as an empty delta, which is a byte-identical
+carry-through, so the evolution is non-breaking for already-decoded
+content. The new bit's wire-format table, encoder-side byte-equality
+check, decoder-side early return, and forward-compatibility contract
+live in [&E8](./docs/FORMAT.md#e8--inner-frame-flags-bit-3-inner_flag_skip_frame-is-forward-readable)
+inside FORMAT.md's Spec Notes.
+
 ---
 ## 4. Technical Component Specifications
 

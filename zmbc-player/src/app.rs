@@ -863,6 +863,19 @@ impl PlayerApp {
         self.upload(ctx);
     }
 
+    /// Adjust the output volume by `delta` (clamped to [0.0, 1.0]).
+    /// Auto-enables audio so the change is audible — `M` remains the
+    /// explicit mute toggle, separate from "raise from silence"
+    /// semantics. Touches both `self.volume` (drives the slider + OSD
+    /// readout) and the cpal-callback's lock-free `AtomicU32`.
+    pub(crate) fn adjust_volume(&mut self, delta: f32) {
+        self.volume = (self.volume + delta).clamp(0.0, 1.0);
+        self.audio_enabled = true;
+        if let Some(ref audio) = self.audio {
+            audio.set_volume(self.volume);
+        }
+    }
+
     /// Step ±`n` frames. `n > 0` = forward, `n < 0` = backward. Bails
     /// at the stream boundaries without error. Pauses auto-playback
     /// since stepping is a manual interaction.
@@ -946,8 +959,24 @@ impl eframe::App for PlayerApp {
         // ── keyboard ──
         ctx.input(|i| {
             // Mutually-exclusive modifiers handled per key. Holding
-            // Shift makes ←/→ step ±PAGE_STEP instead of ±1.
+            // Shift makes ←/→ step ±PAGE_STEP instead of ±1;
+            // Ctrl+↑/↓ adjusts the output volume by ±10%.
             let shift = i.modifiers.shift;
+            let ctrl = i.modifiers.ctrl;
+
+            // ── Volume keyboard shortcuts (Ctrl+↑ / Ctrl+↓ → ±10%) ──
+            // Runs BEFORE F1/F/M/etc to avoid collision with whatever
+            // an ArrowUp/Down handler decides to do in future. Vol
+            // deltas accumulate into the existing `self.volume` field;
+            // 11 keystrokes cover 0% → 100%. We auto-enable audio so
+            // the user hears the change — `M` remains the explicit
+            // mute toggle, separate from "raise from silence".
+            if ctrl && i.key_pressed(egui::Key::ArrowUp) {
+                self.adjust_volume(0.10);
+            }
+            if ctrl && i.key_pressed(egui::Key::ArrowDown) {
+                self.adjust_volume(-0.10);
+            }
 
             if i.key_pressed(egui::Key::F1) {
                 self.show_debug = !self.show_debug;
@@ -1335,7 +1364,20 @@ impl eframe::App for PlayerApp {
                 if ui.button(format!("+{PAGE_STEP}")).clicked() {
                     self.step_n(PAGE_STEP as i64, ctx);
                 }
-                if ui.button(if self.audio_enabled { "🔊" } else { "🔇" }).clicked() {
+                // Audio button: 3-state icon (🔇 muted / 🔈 on-but-silent /
+                // 🔊 normal). The middle state uses a dim grey to visually
+                // telegraph "audio is enabled, output is at 0%". Muting is
+                // still toggled, but the icon maps to the player's full
+                // audio_enabled × self.volume truth table rather than just
+                // the mute flag.
+                let audio_icon_text = if !self.audio_enabled {
+                    egui::RichText::new("🔇")
+                } else if self.volume == 0.0 {
+                    egui::RichText::new("🔈").color(Color32::from_rgb(120, 120, 130))
+                } else {
+                    egui::RichText::new("🔊")
+                };
+                if ui.button(audio_icon_text).clicked() {
                     self.audio_enabled = !self.audio_enabled;
                     if !self.audio_enabled {
                         if let Some(ref audio) = self.audio {

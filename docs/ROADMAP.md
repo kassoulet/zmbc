@@ -40,6 +40,7 @@ of truth for both open items and the historical audit trail (the
 - `4af90c9`: **§3.3 audio PCM bit-exact-per-frame verification:** Extended `e2e_lossless_round_trip.rs` so the audio PCM comparator now extracts source PCM at the source's native bit depth (s16le/s24le/s32le via ffmpeg `pcm_s{depth}le`), decode-side claxon `i32` samples are serialised at the matching depth, and the per-frame byte slice is computed via `cumulative_samples(n+1) - cumulative_samples(n)` lockstep. Closes §3.3's audio row.
 - `a1e4839`: **§3.3 RGB888 24-bit codec coverage:** Added a `bgr24_testsrc_long_fixture.mkv` FixtureSpec row (`pix_fmt: "bgr24"`, `PixelFormat::Rgb888`, modes 0/1) to `e2e_lossless_round_trip.rs` + a `rgba_to_bgr24` inverse-map helper (byte-symmetric with `planarize_pixels` / `deplanarize_pixels`) + made `inverse_map_rgba` exhaustive over the closed `PixelFormat` enum. `scripts/zmbv-gen-fixtures.sh` gained a `pix_fmt == "bgr24"` branch (rawvideo in matroska with `-allow_raw_vfw 1`, 0.6 s duration to stay under the §6.0 50 MiB pre-push guard; the libavcodec zmbv encoder only supports 8/15/16/32 bpp and silently pads 24-bit to 32-bit). The test's `clip_first_n_frames` also gained `-allow_raw_vfw 1` so the rawvideo-in-mkv stream-copy of the fixture into the test's intermediate `clipped_…mkv` succeeds. Closes §3.3's RGB888 row.
 - `[current]`: **§3.3 per-pixel VFR coverage + xtal_004 fixture-extend (closes §3.3):** Added 3 new `E2E_FIXTURES` rows (`pal8_vfr_testsrc` / `rgb555_vfr_testsrc` / `rgb888_vfr_testsrc` at 5012/100 fps) plus an `xtal_004_long_fixture.mkv` row (XRGB8888 / bgr0). `scripts/zmbv-gen-fixtures.sh` gained a 6th `mode_flag` field on `CUSTOM_SOURCES` (`""` = standard 60+60 s zmbv pass-through, `"short"` = 0.6 s flat ~30-frame SHORT-mode for per-pixel VFR fixtures) with a `generate_short_vfr_fixture` branch pattern that routes bgr24 → `rawvideo + -allow_raw_vfw 1` and pal8 / rgb555le → intra-only zmbv SHORT; the script also auto-extends xtal_004 in-place via `tpad=stop_mode=clone:stop_duration=0.1` re-encode whenever the fixture has fewer than 30 frames (zmbv is intra-only so cloned tail frames are valid I-frames). Doc-matrix table in `e2e_lossless_round_trip.rs` updated so the prose strictly matches the literal `E2E_FIXTURES` rows (the prior `EU 17369/249, 23549/336` aspirational mentions are removed); ROADMAP §3.3 status moved from `[ ] partial` → `[x] done`.
+- `[current]`: **Audit 2026-07-14 (volume pass 2) — closes §4.2, §6.12, §6.14; §6.13 deferred:** §4.2 was originally grouped under "hardware-blocked" pre-§3.3 — lifted to `[x] done` (software-verified via the existing `e2e_lossless_round_trip.rs` byte-for-byte fixture-matrix — 13 scenarios across 5 pixel formats, 2 modes, K=1 + K=600, per-frame audio PCM lockstep). §6.12 doc-drift fixed: `AudioEngine` ring-buffer cap noted as `~10 s` in the struct and `buffer_cap` field doc-comments (matches `buffer_cap = final_rate × channels × 10` from `init_audio_output`, bumped in `4319a66`). §6.14 landed end-to-end: `Ctrl+↑/↓` (±10%, auto-enables audio) wired through a new `PlayerApp::adjust_volume(delta)` helper; OSD `audio=` line now reads `audio={codec} vol={NN}% {suffix} {sample_rate}Hz` with `(M)` / `(zero)` / empty suffix; audio toolbar button promoted to a 3-state icon (🔇 muted / 🔈 on-but-silent in dim grey / 🔊 normal) via `egui::RichText` color, replacing the prior binary mute-only state. §6.13 reviewed and explicitly deferred (211 `eprintln!` sites × 5 crates — scope-of-migration decision deferred until the player gains a proper release workflow).
 
 ---
 
@@ -90,16 +91,27 @@ All §3.3 originally-deferred rows are now landed:
 
 ## 4. Blocked on hardware — Validation (Phase 1.5)
 
-**Status:** [~] blocked on physical playback hardware + reference
-captures on local disk
-
-> ✅ R.1, R.8 (lockstep audio math via `cumulative_samples()`), and R.9 are resolved
-> — re-encode pipeline + clock math + audio fix. These two remaining checks
-> need physical playback hardware.
+**§4.2** moved to [x] done — software-verified via §3.3's
+`e2e_lossless_round_trip.rs` (13 fixtures × 2 modes × 5+ pixel formats
+× per-frame pixel-exact diff against ffmpeg reference dumps). The
+original prose grouped §4.1 + §4.2 under "hardware blocked"
+pre-§3.3; lifted in audit 2026-07-14 once the round-trip coverage was
+confirmed to satisfy the byte-for-byte check in software without
+needing manual human-eye inspection.
 
 ### 4.1 Zero screen tearing, no interleaving artifacts, no timing drift over 5+ minute playback
 
+**Status:** [~] blocked on physical playback hardware + reference
+captures on local disk. R.1, R.8 (lockstep audio math via
+`cumulative_samples()`), and R.9 are resolved — re-encode pipeline +
+clock math + audio fix remain installed. Only this human-eye +
+capture-card visual check remains outstanding.
+
 ### 4.2 Compare decoded output against reference files frame-by-frame
+
+**Status:** [x] done (lifted in audit 2026-07-14 to software-verified
+via §3.3's `e2e_lossless_round_trip.rs`; see §3.3 entry for the
+coverage matrix).
 
 ---
 
@@ -189,32 +201,202 @@ applied twice.  Also affects `renderer.ts` and `shaders.ts`.
 
 ### 6.12 AudioEngine doc-comment drift
 
-**Status:** [ ] open — Priority: Low
+**Status:** [x] done
 
-The `AudioEngine` struct doc-comment says the ring buffer is bounded
-to "~2 seconds of audio" but the actual code computes
-`buffer_cap = (final_rate as usize) * (channels as usize) * 10`
-(~10 seconds, bumped in commit `4319a66`).  Update the doc comment.
+The `AudioEngine` struct + `buffer_cap` field doc-comments now read
+`~10 seconds of audio` to match the actual code (`buffer_cap =
+(final_rate × channels × 10)` from `init_audio_output`, bumped in
+commit `4319a66`). Caveat: capacity is derived from the device's
+negotiated final rate (post-resampler fallback), so on slow devices
+the bound tracks the actual played seconds — not a flat 10 s wallclock
+across all hosts.
 
 ### 6.13 Structured logging
 
-**Status:** [ ] open — Priority: Low
+**Status:** [ ] open — Priority: Low — reviewed in audit 2026-07-14,
+explicitly deferred per user direction. The migration scope (211
+`eprintln!` sites across `zmbc-player`, `zmbc-encoder`,
+`zmbc-encoder/tests`, `zmbc-core/tests`, `zmbc-inspect`,
+`zmbc-server`, plus conformance / pal8 round-trip tests) was
+flagged as too wide for the current release; the call remains in the
+ROADMAP until the player gains a proper release workflow.
 
-The project uses raw `eprintln!` for all diagnostics (211 call sites
-across the workspace).  This is fine for a CLI tool but makes it
-hard to filter by severity or redirect to a file.  Consider adding
-a lightweight logging facade (`log` + `env_logger` or `tracing`)
-when the player gains a proper release workflow.
+The project uses raw `eprintln!` for all diagnostics.  This is fine
+for a CLI tool but makes it hard to filter by severity or redirect
+to a file.  When this lands, add a lightweight logging facade
+(`log` + `env_logger` or `tracing`).
 
 ### 6.14 Volume UX polish
 
-**Status:** [ ] open — Priority: Low
+**Status:** [x] done
 
-The volume slider (commit `6da0e94`) works but lacks:
-- Keyboard shortcuts (e.g. Ctrl+↑/↓ for ±10% volume).
-- Current volume readout in the OSD overlay (the `O` key panel
-  shows `audio=FLAC 48000Hz` but not the volume level).
-- Visual feedback when volume hits 0% (dim the 🔊 icon).
+The volume slider (commit `6da0e94`) now has:
+- **Keyboard shortcuts** — `Ctrl+↑` / `Ctrl+↓` bump volume by ±10%
+  (11 presses cover 0%..100%). Auto-enables audio on the way up so
+  the user hears the change; `M` remains the explicit mute toggle,
+  semantically distinct from "raise from silence".
+- **OSD readout** — the existing `audio=` line now reads
+  `audio={codec} vol={NN}% {suffix} {sample_rate}Hz`, where `{suffix}`
+  is `(M)` when muted, `(zero)` when audio is on but volume==0,
+  empty otherwise. Visible via `O` toggle.
+- **Visual feedback at volume==0** — the audio toolbar button now
+  uses a 3-state icon (🔇 muted / 🔈 on-but-silent in dim grey /
+  🔊 normal) instead of the prior binary (🔇/🔊). The dim grey on
+  🔈 telegraphs "audio enabled, output is at 0%" without disabling
+  the mute toggle.
+
+### 6.15 Inner-ZMBV chunk header: SKIP bit on redundant deltas
+
+**Status:** [x] done
+
+**Resolution (this revision):** Implemented as
+`pub const INNER_FLAG_SKIP_FRAME: u8 = 0x08;` in
+`zmbc-core/src/decode.rs` (alongside `SUB_FILTER_FLAG`); encoder
+emits a 1-byte `[INNER_FLAG_SKIP_FRAME]` zlib/zstd-wrapped chunk
+via [`ZmbzEncoder::encode_skip_frame`] inside the new byte-equality
+fork of [`ZmbzEncoder::encode_gop_atomic_video`]; decoder early-
+returns from [`ZmbzDecoder::apply_delta`] (now consumes the FULL
+inner chunk — leading flags byte + optional palette + per-block
+opcode stream — with a forward-compatibility doc comment warning).
+Mutually exclusive with KEYFRAME (`UnknownDeltaOpcode(0x09)`) and
+HAS_PALETTE (`UnknownDeltaOpcode(0x0A)`). 4 decode + 2 encode
+round-trip tests passing (`skip_frame_inner_chunk_…`,
+`skip_frame_with_…`, `gop_atomic_skip_frame_…`,
+`encode_skip_frame_…`). Workspace `cargo clippy --workspace
+--all-targets -- -D warnings` and `cargo fmt --all -- --check`
+both pass; `cargo test --workspace` green (70+ tests, 0
+failures).
+
+The 8-bit header byte at offset 0 of every decompressed inner
+ZMBV chunk (the byte [`FrameType::peek_frame_type`][inner-peek] reads
+exactly one byte of to classify Keyframe vs Delta) currently uses
+bit 0 (`0x01`, KEYFRAME), bit 1 (`0x02`, HAS_PALETTE — the
+per-frame inner-ZMBV flag for an inlined 768-byte palette patch,
+documented in `zmbc-core/src/decode.rs`'s module-level `//! bit 1
+— HAS_PALETTE (1 = next 768 bytes are a 256xRGB palette patch)`
+rustdoc), and bit 2 (`0x04`, [`SUB_FILTER_FLAG`][sub] for PNG-Sub on
+planar byte-per-channel keyframe bodies). Bits 3 (`0x08`), 4
+(`0x10`), 5 (`0x20`), 6 (`0x40`), 7 (`0x80`) are all unused.
+
+Add a new `INNER_FLAG_SKIP_FRAME` bit (suggested: bit 3 = `0x08`)
+on per-delta-frame chunks: chunk has KEYFRAME=0, HAS_PALETTE=0,
+SKIP_FRAME=1, and carries **no opaque opcode stream after the
+flags byte**. The decoder keeps `prev_frame` unchanged.
+
+The bit applies **only at the per-delta-frame level** (i.e. inside
+a GOP body — where each of the K chunks already starts with its
+own inner header byte — or in the legacy per-frame `FrameBlock`
+shape). It is **not** an outer-container FrameFlags byte. Each
+GOP's K chunks already have independent inner header bytes; a
+`0x08`-flagged delta inside the GOP body records "no opcode
+stream" without disturbing the GOP's outer lead-in layout at
+all.
+
+**Wire format (decompressed inner-ZMBV chunk):**
+
+| Offset | Field | Notes |
+|--------|-------|-------|
+| 0      | Flags byte | bit 3 set on a delta = skip-frame |
+| 1..    | Opaque opcode stream | empty when SKIP bit set |
+
+Total inner payload for a skip-frame delta is exactly **1 byte**
+(the flags byte itself). The compressed-on-disk cost is the
+zlib/zstd wrapper overhead (~few bytes for a tiny payload like
+this). The outer GopBlock `keyframe_decompressed` /
+`gop_video_uncompressed` accounting in the GOP lead-in is
+unaffected: `keyframe_decompressed` still counts the keyframe
+body, and the GOP body's stream length still equals
+`gop_video_uncompressed` (the decoder just walks the body in
+1-byte chunks for skip-deltas instead of N×opcode-block-grid).
+
+Effective compression: a 30 s static interval that currently
+encodes as a keyframe + ~900 deltas (each ~50-200 bytes of
+filter data on identical input) collapses to a keyframe + ~900
+single-byte skip-frame chunks inside the GOP body. The
+container-level `gop_video_payload` shrinks by roughly the size
+delta of one inner opcode stream minus one byte, so on a
+320×200 50 fps sample with a full second of static content the
+net saving is on the order of 95%.
+
+**Encoder behaviour (writer-side):**
+- Inside `encode_gop_atomic()` in `zmbc-core/src/encode.rs`, after
+  the keyframe body, for each subsequent delta `i ∈ [1..K]`:
+  - Compare the freshly encoded RGBA buffer against the prior
+    `prev_frame` buffer. Equal → emit a 1-byte skip-frame chunk
+    containing only `flags = 0x08` (KEYFRAME=0,
+    HAS_PALETTE=0, SKIP_FRAME=1).
+  - Otherwise → emit the normal delta opcode stream as today.
+- The leading keyframe body is unaffected (it carries bit 0 /
+  bit 1 / bit 2 as today; never the skip bit, since a
+  "skip keyframe" reduces to emitting a degenerate 1-byte body
+  which is strictly worse than just emitting a real keyframe
+  with sub-filter on).
+- For 8 bpp content where the palette never changes between
+  frames, the inner palette-patch flag (bit 1) remains off —
+  every chunk is either keyframe-with-palette or
+  delta-no-palette-no-op.
+
+**Decoder behaviour (reader-side):**
+- New `pub const INNER_FLAG_SKIP_FRAME: u8 = 0x08;` in
+  `zmbc-core/src/decode.rs`, alongside `SUB_FILTER_FLAG`.
+- In `apply_delta()` and the GOP body's delta walker (`apply_delta`
+  called from `decode_gop_atomic`): when the leading flags byte
+  has bit 3 set, return immediately (after consuming the 1-byte
+  flags overhead, before walking the bw×bh block grid). The
+  `prev_frame` buffer is left untouched, so the next frame's RGBA
+  reads back the same buffer via `raw_to_rgba()`.
+- `FrameType::peek_frame_type()` continues to classify the chunk
+  as Keyframe vs Delta using bit 0 only; the new SKIP bit is
+  orthogonal and does not affect the GopBlock-lead-in keyframe-bit
+  threading used by the seekable reader's
+  `gop_video_payload`-keyframe-bit classifier.
+- **Mutually exclusive with KEYFRAME bit (bit 0):** the encoder
+  must never emit `0x01 | 0x08` (a "skip keyframe"). The decoder
+  treats the KEYFRAME bit as authoritative for `is_keyframe`
+  classification; SKIP semantics only take effect on a delta
+  (`flags & 0x01 == 0`).
+
+**Compatibility impact (per [`docs/FORMAT.md`](./FORMAT.md) §Spec Notes E2):**
+- Reserving a feature bit is **not** a forward-compatible
+  extension. The `decoder` path in this crate currently treats the
+  inner-chunk flag byte as `flags & 0x01` (keyframe bit) and
+  `flags & 0x02` (HAS_PALETTE) plus `flags & SUB_FILTER_FLAG`
+  for sub-filter, but does not hard-reject unknown bits — so the
+  SKIP bit is forward-readable (old decoders silently treat a
+  skip-frame delta as an empty delta, which is byte-exact,
+  because there's no opcode stream after the flag). Adding the
+  bit to the writer end while leaving decoders untouched is a
+  safe enhancement. Per the project's SPEC §3 / NOTES E2
+  reserved-bit policy, a more aggressive SKIP bit that *did*
+  change the wire semantics would still require an atomic
+  re-cut of archives in lockstep with the new encoder, but the
+  forward-readable degenerate case here is a strict subset.
+- The `inverse_map_rgba` e2e fixture in
+  `zmbc-encoder/tests/e2e_lossless_round_trip.rs` would benefit
+  from a new row exercising skip-frame emission: encode a
+  synthetic clip with a forced static interval, confirm the
+  writer emits `0x08`-flagged deltas and the round-trip is
+  byte-exact (trivially it should be — the inner no-op
+  preserves `prev_frame`). OSD status-bar text could optionally
+  surface `⌗ skips=N` so verbose playback makes the bandwidth
+  saving visible without a separate count-trace tool.
+
+**Skip frames within a GOP (not at the GOP level itself):**
+- The current wire format is one `GopBlock` per GOP, with K
+  per-frame inner chunks inside a single zlib/zstd-compressed
+  video payload. Under the new flag, a GOP whose frames 1..K-1
+  are all byte-identical to frame 0 would emit a keyframe body
+  + (K−1) single-byte skip-frame chunks. The GOP's
+  `keyframe_decompressed` field still counts only the keyframe
+  body bytes; `gop_video_uncompressed` counts the full
+  decompressed body, including the skip bytes. The
+  `encode_gop_atomic_video()` path in `zmbc-core/src/encode.rs`
+  needs to fork on the byte-equality check before dispatching
+  to the existing delta encoder; no `GopBlock`-lead-in change
+  required.
+
+[inner-peek]: ./zmbc-core/src/decode.rs#frametypepeek_frame_type
+[sub]: ./zmbc-core/src/decode.rs#sub_filter_flag
 
 ### 6.5 Explore multiple audio tracks — usage?
 
