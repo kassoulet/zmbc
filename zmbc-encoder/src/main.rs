@@ -1,23 +1,16 @@
 #![allow(clippy::doc_lazy_continuation)]
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
 use std::time::Instant;
 
 use byteorder::{LittleEndian, ReadBytesExt};
 use clap::Parser;
-use flacenc::bitsink::ByteSink;
-use flacenc::component::BitRepr;
-use flacenc::config::Encoder;
-use flacenc::error::Verify;
-use flacenc::source::MemSource;
 #[cfg(test)]
 use zmbc_core::ZmbcReader;
 use zmbc_core::{
-    compute_pcm_frame_offsets, cumulative_samples, decompress, AudioCodec, CompressionType,
-    ContainerBlock, FrameBlock, FrameFlags, Framerate, GopAudioStream, GopBlock, HeaderFlags,
-    IndexEntry, PixelFormat, SeekableZmbcReader, ZmbcHeader, ZmbzDecoder, FOOTER_MAGIC,
-    FOOTER_MAGIC_ZSTD, HEADER_SIZE, PAR_4_3, PAR_SQUARE,
+    decompress, AudioCodec, CompressionType, ContainerBlock, FrameBlock, FrameFlags, Framerate,
+    GopAudioStream, GopBlock, HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader, ZmbcHeader,
+    ZmbzDecoder, FOOTER_MAGIC, FOOTER_MAGIC_ZSTD, HEADER_SIZE, PAR_4_3, PAR_SQUARE,
 };
 
 // ── HTML report module ──────────────────────────────────────────────────
@@ -27,6 +20,7 @@ use zmbc_core::{
 // `.zmbc` via `SeekableZmbcReader`), conversion measurements, and
 // embedded PNG captures. See `report.rs` for the HTML template + the
 // `encode_png_base64` helper.
+mod audio;
 mod cli;
 mod ffmpeg;
 mod footer_tracker;
@@ -34,8 +28,15 @@ mod report;
 mod streaming;
 mod temp;
 
+use crate::audio::{
+    probe_flac_streaminfo, splice_gop_atomic_audio, AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS,
+    AUDIO_SAMPLE_RATE,
+};
 use crate::cli::{Cli, Commands};
-use crate::ffmpeg::spawn_ffmpeg_to_pcm;
+use crate::footer_tracker::{
+    compute_stream_crc_via_walk, reconcile_written_frame_count, FooterIndexTracker,
+};
+use crate::temp::{install_temp_signal_handlers, sweep_orphan_temp_dirs};
 /// Keyframe interval in frames for the re-encode path. `explicit == 0`
 /// selects the default of 500 frames (1 keyframe + 499 deltas).
 pub(crate) fn keyframe_interval_frames(explicit: usize, _framerate: Framerate) -> usize {
@@ -191,18 +192,6 @@ pub(crate) fn validate_reencode_target(
     }
     Ok(())
 }
-
-/// Fixed audio sample rate used for the lockstep PCM → FLAC extraction.
-const AUDIO_SAMPLE_RATE: u32 = 44_100;
-/// Fixed channel count (stereo).
-const AUDIO_CHANNELS: u8 = 2;
-/// Fixed audio bits per sample.
-pub(crate) const AUDIO_BITS_PER_SAMPLE: u8 = 16;
-
-use crate::footer_tracker::{
-    compute_stream_crc_via_walk, reconcile_written_frame_count, FooterIndexTracker,
-};
-use crate::temp::{install_temp_signal_handlers, sweep_orphan_temp_dirs};
 
 // ── Shared `line!` macro ──────────────────────────────────────────────────
 //
@@ -1018,246 +1007,6 @@ fn parse_framerate_arg(s: &str) -> Result<Framerate, String> {
     }
 }
 
-/// Number of stereo-pair PCM samples per video frame for a given rational
-/// framerate (`num/den`) at the probed `sample_rate`. Returns 0 for invalid
-/// framerates — callers should reject those earlier.
-/// Per-frame samples (for backwards-compat in tests). Uses cumulative
-/// rounding so the per-frame delta stays within ±1 of the exact value.
-// Thin wrapper for the test helpers below — `cumulative_samples` is
-// now in `zmbc_core` (moved as part of the O.9b R.8 reader migration).
-#[allow(dead_code)]
-fn samples_per_video_frame(fr: Framerate, sample_rate: u32) -> usize {
-    cumulative_samples(1, fr, sample_rate)
-}
-
-fn encode_pcm_to_flac(pcm_le: &[u8], sample_rate: u32, channels: u8) -> Result<Vec<u8>, String> {
-    let samples: Vec<i32> = pcm_le
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]) as i32)
-        .collect();
-
-    let source = MemSource::from_samples(
-        &samples,
-        channels as usize,
-        AUDIO_BITS_PER_SAMPLE as usize,
-        sample_rate as usize,
-    );
-
-    let verified = Encoder::default()
-        .into_verified()
-        .map_err(|(_, e)| format!("flacenc into_verified: {e}"))?;
-
-    let flac_stream = flacenc::encode_with_fixed_block_size(&verified, source, 1024)
-        .map_err(|e| format!("flacenc encode: {e}"))?;
-
-    let mut sink = ByteSink::new();
-    flac_stream
-        .write(&mut sink)
-        .map_err(|e| format!("flacenc ByteSink: {e}"))?;
-
-    Ok(sink.into_inner())
-}
-
-pub(crate) fn extract_per_frame_flac(
-    video_path: &str,
-    fr: Framerate,
-    out_dir: &Path,
-    sample_rate: u32,
-    channels: u8,
-) -> Result<Vec<Vec<u8>>, String> {
-    let pcm_path = out_dir.join("audio.pcm");
-    spawn_ffmpeg_to_pcm(video_path, &pcm_path, sample_rate, channels)?;
-
-    let pcm_bytes =
-        std::fs::read(&pcm_path).map_err(|e| format!("read pcm {}: {e}", pcm_path.display()))?;
-    let bytes_per_pair = (channels as usize) * 2;
-    if pcm_bytes.len() % bytes_per_pair != 0 {
-        return Err(format!(
-            "pcm size {} not multiple of {} (16-bit × {channels} channels)",
-            pcm_bytes.len(),
-            bytes_per_pair
-        ));
-    }
-    let total_pairs = pcm_bytes.len() / bytes_per_pair;
-
-    let offsets = compute_pcm_frame_offsets(total_pairs, fr, sample_rate);
-
-    let total_frames = offsets.len();
-    let ncpu = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let n_workers = ncpu.min(total_frames.max(1)).max(1);
-    let chunk_size = total_frames.div_ceil(n_workers).max(1);
-    eprintln!(
-        "[zmbc-encoder] flac-encode {} PCM frames using {} workers",
-        total_frames, n_workers
-    );
-
-    type FlacWorkerResult = Result<Vec<Vec<u8>>, String>;
-    let worker_results: Vec<(usize, FlacWorkerResult)> = std::thread::scope(|scope| {
-        let mut lo = 0usize;
-        let mut handles: Vec<(usize, std::thread::ScopedJoinHandle<'_, FlacWorkerResult>)> =
-            Vec::new();
-        while lo < total_frames {
-            let hi = (lo + chunk_size).min(total_frames);
-            let chunk_offsets = &offsets[lo..hi];
-            let chunk_pcm: &[u8] = &pcm_bytes;
-            handles.push((
-                lo,
-                scope.spawn(move || -> Result<Vec<Vec<u8>>, String> {
-                    let mut out = Vec::with_capacity(chunk_offsets.len());
-                    for (i, (start, end)) in chunk_offsets.iter().enumerate() {
-                        let pcm_slice = &chunk_pcm[start * bytes_per_pair..end * bytes_per_pair];
-                        match encode_pcm_to_flac(pcm_slice, sample_rate, channels) {
-                            Ok(b) => out.push(b),
-                            Err(e) => return Err(format!("flac-encode frame {}: {e}", lo + i)),
-                        }
-                    }
-                    Ok(out)
-                }),
-            ));
-            lo = hi;
-        }
-        handles
-            .into_iter()
-            .map(|(lo, h)| {
-                (
-                    lo,
-                    h.join().unwrap_or_else(|_| {
-                        Err(format!(
-                            "flac worker thread panicked while encoding frames starting at {lo}"
-                        ))
-                    }),
-                )
-            })
-            .collect()
-    });
-
-    let mut slices: Vec<Vec<u8>> = Vec::with_capacity(total_frames);
-    for (_, r) in worker_results {
-        slices.extend(r?);
-    }
-    Ok(slices)
-}
-
-// ── FLAC decode + per-GOP audio splice (O.9b) ──────────────────────────
-
-/// Decode one standalone FLAC stream to a PCM `Vec<i32>` sample buffer.
-/// `claxon::FlacReader::frames` yields frames in declared order; we collect
-/// every frame's samples into one contiguous buffer. The caller decides
-/// what to do with the buffer (splice across frames for one GOP-wide FLAC
-/// stream, feed to a different decoder, etc.).
-/// Decode a single FLAC stream to a flat interleaved PCM `i32` buffer/// (used by `splice_gop_atomic_audio` to merge the GOP's per-frame FLAC
-/// slices). Uses claxon 0.4 — the reader's `samples()` method is the
-/// per-sample `Result<i32>` iterator over interleaved channels.
-///
-/// FLAC always encodes signed integers; for 16-bit content the samples
-/// are in `[-32768, 32767]`. We preserve full `i32` precision here so the
-/// downstream re-encode step (via `flacenc`) can apply dithering /
-/// bias control as appropriate. Block-wise decode (the `frames()` API
-/// introduced in claxon 0.7) is NOT available in 0.4, so we use the
-/// sample-stream iterator directly and let claxon's internal buffering
-/// amortize block reads.
-fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String> {
-    let mut reader =
-        claxon::FlacReader::new(flac_stream).map_err(|e| format!("claxon open: {e}"))?;
-    let mut samples: Vec<i32> = Vec::new();
-    for sample_res in reader.samples() {
-        samples.push(sample_res.map_err(|e| format!("claxon sample: {e}"))?);
-    }
-    Ok(samples)
-}
-
-/// Compress `raw` with the project's zlib or zstd container (same
-/// [`CompressionType`] the GOP video stream uses). `zstd_level == 0` is
-/// mapped to `19` per the encoder's ordinary convention so plain
-/// `--mode 1` actually compresses tighter than libzstd's default level.
-fn compress_zlib_or_zstd(
-    raw: &[u8],
-    compression: CompressionType,
-    zstd_level: i32,
-) -> Result<Vec<u8>, String> {
-    match compression {
-        CompressionType::Zlib => {
-            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            e.write_all(raw)
-                .map_err(|e| format!("zlib write_all: {e}"))?;
-            e.finish().map_err(|e| format!("zlib finish: {e}"))
-        }
-        CompressionType::Zstd => {
-            let lvl = if zstd_level == 0 { 19 } else { zstd_level };
-            zstd::encode_all(raw, lvl).map_err(|e| format!("zstd encode: {e}"))
-        }
-    }
-}
-
-/// Splice the per-frame FLAC slices of one GOP into ONE continuous FLAC
-/// stream per the GOP-atomic spec (see `docs/FORMAT.md` Audio-Slice Semantics).
-/// Algorithm:
-/// 1. Decode each per-frame FLAC slice to PCM (via claxon).
-/// 2. Concatenate the PCM buffers (per-frame boundaries are NOT preserved
-/// on disk — the decoder re-derives them from the header's rational
-/// framerate + `audio_sample_rate` via R.8's floor math).
-/// 3. Re-encode as ONE FLAC stream via the existing flacenc encoder.
-/// 4. Compress the FLAC stream with zlib or zstd (same [`CompressionType`]
-/// the GOP video stream uses).
-///
-/// Returns a [`GopAudioStream`] ready to be combined with a [`GopVideoStream`]
-/// via [`GopBlock::with_audio`]. Empty input → empty `GopAudioStream`
-/// (caller-side `AudioCodec = None` flow bypasses audio entirely).
-pub(crate) fn splice_gop_atomic_audio(
-    per_frame_flac_slices: &[Vec<u8>],
-    sample_rate: u32,
-    channels: u8,
-    bits_per_sample: u8,
-    compression: CompressionType,
-    zstd_level: i32,
-) -> Result<GopAudioStream, String> {
-    // O.9b hardcodes 16-bit s16le audio (the WASM-friendly smallest
-    // PCM width that is still lossless for the projects float-derived
-    // decoding) and rejects other widths with a clear error rather
-    // than silently truncating. Once the header widens, lift this
-    // early-return and add a `match bits { 16 => i16, 24 => i32, ...}`
-    // in the `pcm_le` collection path + `flacenc` configuration.
-    if bits_per_sample != 16 {
-        return Err(format!(
-            "audio_bits_per_sample = {bits_per_sample} not yet supported; \
-                 O.9b hardcodes 16-bit s16le FLAC re-encode (silent \
-                 truncation is worse than a clear reject)"
-        ));
-    }
-    if per_frame_flac_slices.is_empty() {
-        return Ok(GopAudioStream::default());
-    }
-    let mut all_pcm: Vec<i32> = Vec::new();
-    for slice in per_frame_flac_slices {
-        if slice.is_empty() {
-            continue; // video-only frame contributes 0 PCM samples
-        }
-        let pcm = decode_flac_to_pcm(slice)?;
-        all_pcm.extend_from_slice(&pcm);
-    }
-    if all_pcm.is_empty() {
-        return Ok(GopAudioStream::default());
-    }
-    let gop_audio_uncompressed = (all_pcm.len() * 2) as u32;
-    // Re-encode concatenated PCM → ONE FLAC stream per GOP. Convert to
-    // little-endian i16 bytes to match `encode_pcm_to_flac`'s existing
-    // input contract.
-    let pcm_le: Vec<u8> = all_pcm
-        .iter()
-        .flat_map(|s| (*s as i16).to_le_bytes())
-        .collect();
-    let flac_stream = encode_pcm_to_flac(&pcm_le, sample_rate, channels)?;
-    let gop_audio_payload = compress_zlib_or_zstd(&flac_stream, compression, zstd_level)?;
-    let gop_audio_compressed = gop_audio_payload.len() as u32;
-    Ok(GopAudioStream {
-        gop_audio_compressed,
-        gop_audio_uncompressed,
-        gop_audio_payload,
-    })
-}
-
 // ── Shared `encode_one_gop` helper ───────────────────────────────────────
 //
 // Called by `streaming::run_encode_from_video` (the only `--from-video`
@@ -1335,46 +1084,6 @@ fn parse_pixel_format(s: &str) -> Result<PixelFormat, String> {
             "unknown pixel format '{other}'; expected one of: pal8, rgb555, rgb565, rgb888, xrgb8888"
         )),
     }
-}
-
-/// Probe audio sample rate, channel count, and bits-per-sample from a
-/// FLAC stream's STREAMINFO metadata block. Returns `None` if the slice
-/// is empty or doesn't start with a valid `fLaC` + STREAMINFO header.
-fn probe_flac_streaminfo(flac_slice: &[u8]) -> Option<(u32, u8, u8)> {
-    if flac_slice.len() < 42 {
-        return None;
-    }
-    // FLAC magic: "fLaC"
-    if &flac_slice[0..4] != b"fLaC" {
-        return None;
-    }
-    // STREAMINFO is always the first metadata block. Byte 4:
-    //   bit 7    = last-metadata-block flag
-    //   bits 0-6 = block type (0 = STREAMINFO)
-    let block_header = flac_slice[4];
-    if (block_header & 0x7F) != 0 {
-        return None; // not STREAMINFO
-    }
-    // Bytes 5-7: big-endian u24 block length (should be 34)
-    let block_len =
-        ((flac_slice[5] as u32) << 16) | ((flac_slice[6] as u32) << 8) | (flac_slice[7] as u32);
-    if block_len < 34 {
-        return None;
-    }
-    // STREAMINFO body starts at byte 8, 34 bytes.
-    // Bytes 8..18: min/max block size, min/max frame size (skip).
-    // Bytes 18..20 + top 4 bits of byte 20: sample rate (20 bits, big-endian).
-    let sr_hi = ((flac_slice[18] as u32) << 12)
-        | ((flac_slice[19] as u32) << 4)
-        | ((flac_slice[20] as u32) >> 4);
-    // Bytes 20 (low 4 bits) + 21 + top bit of 22: channels (3 bits). +1.
-    let ch = ((flac_slice[20] & 0x0E) >> 1) + 1;
-    // Bytes 22 (low 4 bits) + top bit of 23: bits per sample (5 bits). +1.
-    let bps = (((flac_slice[22] as u32 & 0x01) << 4) | ((flac_slice[23] as u32) >> 4)) as u8 + 1;
-    if sr_hi == 0 || ch == 0 || bps == 0 {
-        return None;
-    }
-    Some((sr_hi, ch, bps))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1864,15 +1573,17 @@ fn write_zmbc_reencode(
 mod tests {
     use super::streaming::run_encode_from_video;
     use super::*;
+    use crate::audio::{encode_pcm_to_flac, samples_per_video_frame};
     use crate::ffmpeg::{
         parse_frame_rate_str, pixel_format_to_ffmpeg_pix_arg, remap_pal8_indices_in_place,
         split_raw_frames,
     };
     use crate::temp::TempDir;
     use std::io::Write;
+    use std::path::Path;
     use std::path::PathBuf;
     use std::process::Command;
-    use zmbc_core::{raw_to_rgba, TRAILER_SIZE};
+    use zmbc_core::{compute_pcm_frame_offsets, raw_to_rgba, TRAILER_SIZE};
 
     /// Allocate a [`TempDir`] for this test. Files written under
     /// `tmp_dir.path` are removed when the returned value drops

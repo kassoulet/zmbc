@@ -96,16 +96,14 @@ use std::time::Instant;
 
 use zmbc_core::{AudioCodec, CompressionType, GopBlock, PixelFormat, HEADER_SIZE};
 
+use crate::audio::extract_per_frame_flac;
 use crate::ffmpeg::{
     detect_raw_frame_layout, extract_pal8_palette_raw, ffprobe_video,
     pixel_format_to_ffmpeg_pix_arg,
 };
 use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
 use crate::temp::TempDir;
-use crate::{
-    detect_zoom, encode_one_gop, extract_per_frame_flac, keyframe_interval_frames,
-    validate_reencode_target,
-};
+use crate::{detect_zoom, encode_one_gop, keyframe_interval_frames, validate_reencode_target};
 
 /// `--from-video` entry point.
 ///
