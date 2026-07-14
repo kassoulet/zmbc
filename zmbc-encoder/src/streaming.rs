@@ -34,17 +34,21 @@
 //! ffmpeg's stdout write blocks, then ffmpeg stalls. The system
 //! self-throttles to whatever rate the main thread can keep up with.
 //!
-//! 4. **Per-GOP encode + write** (the main thread). Frames accumulate
-//! in a `gop_frames: Vec<Vec<u8>>` of size ≤ `interval_frames`.
-//! When the buffer is full (or EOF), the shared
-//! [`crate::encode_one_gop`] helper produces a `GopBlock`, the
-//! `FooterIndexTracker` records it, and the bytes go straight to
-//! the output file. The buffer is then dropped — the GOP's
-//! frame memory is freed before the next GOP is read.
+//! 4. **Pipeline-parallel per-GOP encode + write.** When GOP(N) fills
+//! up, the frame buffer is handed to a background worker thread that
+//! calls [`crate::encode_one_gop`]. While the worker encodes GOP(N),
+//! the main thread accumulates GOP(N+1) from the pipe. When GOP(N+1)
+//! is full, the main thread receives GOP(N)'s encoded [`GopBlock`]
+//! from the worker, passes it to [`FooterIndexTracker`], writes it
+//! to the output file, then hands GOP(N+1) to the worker and begins
+//! accumulating GOP(N+2). This overlaps CPU work (ZMBV encode) with
+//! I/O (ffmpeg pipe reads), giving wall-clock speedup on CPU-bound
+//! encodes. Peak RSS grows by ~2 GOPs' worth of frames instead of 1.
 //!
 //! ## Memory bound
 //!
-//! Peak RSS is bounded by **one GOP's worth of data**:
+//! Peak RSS is bounded by **roughly two GOPs' worth of data** (the
+//! GOP being accumulated + the GOP being encoded in the worker):
 //! - `K × W × H × bppb` raw pixel frames (cleared per GOP)
 //! - `K × sample_rate / fps × 2 × channels` audio bytes (~1 GiB worst case
 //! at 30-min 60 fps; same as the reference path's audio budget — orthogonal)
@@ -90,7 +94,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
-use zmbc_core::{AudioCodec, CompressionType, HeaderFlags, PixelFormat, ZmbcHeader, HEADER_SIZE};
+use zmbc_core::{
+    AudioCodec, CompressionType, GopBlock, HeaderFlags, PixelFormat, ZmbcHeader, HEADER_SIZE,
+};
 
 use crate::{
     auto_detect_par, detect_raw_frame_layout, detect_zoom, encode_one_gop,
@@ -329,7 +335,50 @@ pub(crate) fn run_encode_from_video(
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
 
-    // ── 11. Per-GOP loop ──────────────────────────────────────────────
+    // ── 11. Pipeline-parallel encoding loop ───────────────────────────
+    //
+    // One background worker encodes GOP(N) via encode_one_gop while the
+    // main thread accumulates GOP(N+1) from the ffmpeg pipe. Overlaps
+    // CPU (ZMBV encode) with I/O (pipe reads). Peak RSS grows by ~1
+    // extra GOP's worth of frames (the in-flight encode) — roughly 2×.
+
+    // Channel from main → worker: (frames, audio_slices)
+    let (gop_tx, gop_rx) = mpsc::sync_channel::<(Vec<Vec<u8>>, Vec<Vec<u8>>)>(1);
+    // Channel from worker → main: encoded GopBlock or error
+    let (result_tx, result_rx) = mpsc::sync_channel::<Result<GopBlock, String>>(1);
+
+    // Capture encoding params for the worker (all Copy).
+    let w_width = encode_width;
+    let w_height = encode_height;
+    let w_pf = target_pf;
+    let w_comp = compression;
+    let w_zstd = zstd_level;
+    let w_palette = palette_for_encoder;
+    let w_audio_codec = audio_codec;
+    let w_audio_rate = probe.audio_sample_rate;
+    let w_audio_ch = probe.audio_channels;
+
+    let encode_worker = thread::spawn(move || {
+        while let Ok((frames, audio)) = gop_rx.recv() {
+            let result = encode_one_gop(
+                w_width,
+                w_height,
+                w_pf,
+                w_comp,
+                w_zstd,
+                &frames,
+                &audio,
+                w_palette.as_ref(),
+                w_audio_codec,
+                w_audio_rate,
+                w_audio_ch,
+            );
+            if result_tx.send(result).is_err() {
+                break; // main thread dropped receiver
+            }
+        }
+    });
+
     let pb = indicatif::ProgressBar::new_spinner();
     pb.set_style(
         indicatif::ProgressStyle::default_spinner()
@@ -342,71 +391,80 @@ pub(crate) fn run_encode_from_video(
     let mut abs_frame: usize = 0;
     let mut total_frames: usize = 0;
     let mut gop_count: usize = 0;
+    let mut pending: bool = false; // true when a GOP has been sent to the worker
 
     loop {
         match frame_rx.recv() {
             Ok(Ok(frame)) => {
                 gop_frames.push(frame);
-                // Audio slice for this frame: take from the prebuilt
-                // audio_slices vec, or an empty Vec if the source has
-                // fewer audio slices than video frames (trailing
-                // frames are silent).
                 gop_audio.push(audio_slices.get(abs_frame).cloned().unwrap_or_default());
                 abs_frame += 1;
 
-                // GOP is full → encode + write + clear
                 if gop_frames.len() >= interval_frames {
-                    encode_and_write_gop(
-                        &mut writer,
-                        &mut footer,
-                        encode_width,
-                        encode_height,
-                        target_pf,
-                        compression,
-                        zstd_level,
-                        &gop_frames,
-                        &gop_audio,
-                        palette_for_encoder.as_ref(),
-                        audio_codec,
-                        probe.audio_sample_rate,
-                        probe.audio_channels,
-                    )?;
-                    total_frames += gop_frames.len();
-                    gop_count += 1;
-                    gop_frames.clear();
-                    gop_audio.clear();
+                    // Move the current GOP to the worker.
+                    let frames = std::mem::take(&mut gop_frames);
+                    let audio = std::mem::take(&mut gop_audio);
+                    gop_frames = Vec::with_capacity(interval_frames);
+                    gop_audio = Vec::with_capacity(interval_frames);
 
-                    // Progress bar
+                    gop_tx
+                        .send((frames, audio))
+                        .map_err(|_| "encode worker thread died".to_string())?;
+
+                    // Receive & write the PREVIOUSLY-submitted GOP.
+                    if pending {
+                        let block = result_rx
+                            .recv()
+                            .map_err(|_| "encode worker thread died".to_string())??;
+                        footer
+                            .record_gop_block(&block)
+                            .map_err(|e| format!("footer record: {e}"))?;
+                        block
+                            .write(&mut writer)
+                            .map_err(|e| format!("write GOP: {e}"))?;
+                        total_frames += interval_frames;
+                    }
+                    pending = true;
+                    gop_count += 1;
+
                     pb.set_position(total_frames as u64);
                     pb.set_message(format!("{} GOPs", gop_count));
                 }
             }
             Ok(Err(e)) => {
-                // Reader thread hit an error (pipe read failure, etc.)
                 pb.finish_and_clear();
-
+                drop(gop_tx);
+                let _ = encode_worker.join();
                 let _ = reader_thread.join();
                 let _ = ffmpeg_child.kill();
                 let _ = ffmpeg_child.wait();
                 return Err(e);
             }
-            Err(_) => {
-                // Channel closed → reader thread exited normally → EOF
-                break;
-            }
+            Err(_) => break,
         }
     }
 
-    // ── 12. Trailing GOP (last GOP may have < interval_frames frames) ─
+    // ── 12. Receive pending worker result + trailing GOP ──────────────
+    if pending {
+        let block = result_rx
+            .recv()
+            .map_err(|_| "encode worker thread died unexpectedly".to_string())??;
+        footer
+            .record_gop_block(&block)
+            .map_err(|e| format!("footer record: {e}"))?;
+        block
+            .write(&mut writer)
+            .map_err(|e| format!("write GOP: {e}"))?;
+        total_frames += interval_frames;
+    }
+
     if !gop_frames.is_empty() {
         eprintln!(
             "\n[zmbc-encoder] trailing GOP: {} frames (less than interval {})",
             gop_frames.len(),
             interval_frames
         );
-        encode_and_write_gop(
-            &mut writer,
-            &mut footer,
+        let block = encode_one_gop(
             encode_width,
             encode_height,
             target_pf,
@@ -419,13 +477,21 @@ pub(crate) fn run_encode_from_video(
             probe.audio_sample_rate,
             probe.audio_channels,
         )?;
+        footer
+            .record_gop_block(&block)
+            .map_err(|e| format!("footer record: {e}"))?;
+        block
+            .write(&mut writer)
+            .map_err(|e| format!("write GOP: {e}"))?;
         total_frames += gop_frames.len();
         gop_count += 1;
-        gop_frames.clear();
-        gop_audio.clear();
     } else {
-        eprintln!(); // newline after the progress bar
+        eprintln!();
     }
+
+    // Shut down the encode worker cleanly.
+    drop(gop_tx);
+    let _ = encode_worker.join();
 
     if total_frames == 0 {
         return Err(format!(
@@ -552,47 +618,6 @@ pub(crate) fn run_encode_from_video(
         );
     }
 
-    Ok(())
-}
-
-/// One GOP's worth of bytes: call `encode_one_gop`, record into the
-/// footer tracker, write to the output. The per-frame `gop_frames`
-/// slice must contain `interval_frames` raw pixel frames; `gop_audio`
-/// is the matching per-frame FLAC slice range (or empty `Vec`s when
-/// `audio_codec = None`).
-#[allow(clippy::too_many_arguments)]
-fn encode_and_write_gop(
-    writer: &mut BufWriter<File>,
-    footer: &mut FooterIndexTracker,
-    width: u16,
-    height: u16,
-    pixel_format: PixelFormat,
-    compression: CompressionType,
-    zstd_level: i32,
-    frames: &[Vec<u8>],
-    audio_slices: &[Vec<u8>],
-    palette: Option<&[u8; 768]>,
-    audio_codec: AudioCodec,
-    audio_sample_rate: u32,
-    audio_channels: u8,
-) -> Result<(), String> {
-    let block = encode_one_gop(
-        width,
-        height,
-        pixel_format,
-        compression,
-        zstd_level,
-        frames,
-        audio_slices,
-        palette,
-        audio_codec,
-        audio_sample_rate,
-        audio_channels,
-    )?;
-    footer
-        .record_gop_block(&block)
-        .map_err(|e| format!("footer record: {e}"))?;
-    block.write(writer).map_err(|e| format!("write GOP: {e}"))?;
     Ok(())
 }
 
