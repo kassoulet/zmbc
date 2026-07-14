@@ -667,9 +667,10 @@ impl AudioEngine {
                 "[audio] resampling from {} Hz to {} Hz to match device",
                 sample_rate, device_rate
             );
+            let mut resampler = Resampler::new(sample_rate, device_rate, channels);
             for frame in frame_audio.iter_mut() {
                 if !frame.is_empty() {
-                    *frame = resample_pcm(frame, channels, sample_rate, device_rate);
+                    *frame = resampler.process(frame);
                 }
             }
             device_rate
@@ -795,37 +796,61 @@ fn decode_flac_slice(data: impl AsRef<[u8]>) -> Result<(Vec<i16>, u32, u16), Str
     Ok((samples, info.sample_rate, info.channels as u16))
 }
 
-/// Simple linear-interpolation resampler for interleaved i16 PCM.
-/// Resamples from `src_rate` Hz to `dst_rate` Hz, preserving channel count.
-/// Used to match the audio to the device's native sample rate.
-fn resample_pcm(samples: &[i16], channels: u16, src_rate: u32, dst_rate: u32) -> Vec<i16> {
-    if src_rate == dst_rate || samples.is_empty() || channels == 0 {
-        return samples.to_vec();
-    }
-    let ch = channels as usize;
-    let src_frames = samples.len() / ch;
-    if src_frames == 0 {
-        return Vec::new();
-    }
-    let dst_frames =
-        ((src_frames as u64).saturating_mul(dst_rate as u64) / src_rate as u64) as usize;
-    if dst_frames == 0 {
-        return Vec::new();
-    }
-    let ratio = src_rate as f64 / dst_rate as f64;
-    let mut out = vec![0i16; dst_frames * ch];
-    for df in 0..dst_frames {
-        let src_pos = df as f64 * ratio;
-        let floor = src_pos as usize;
-        let frac = src_pos - floor as f64;
-        let ceil = (floor + 1).min(src_frames - 1);
-        for c in 0..ch {
-            let a = samples[floor * ch + c] as f64;
-            let b = samples[ceil * ch + c] as f64;
-            out[df * ch + c] = (a + (b - a) * frac).round() as i16;
+/// Stateful linear-interpolation resampler for interleaved i16 PCM.
+/// Carries fractional phase across frame boundaries so the total
+/// output sample count across all frames matches the ideal ratio
+/// (no per-frame floor-truncation drift).
+struct Resampler {
+    channels: usize,
+    ratio: f64, // src_rate / dst_rate
+    phase: f64, // current fractional source position
+}
+
+impl Resampler {
+    fn new(src_rate: u32, dst_rate: u32, channels: u16) -> Self {
+        Self {
+            channels: channels as usize,
+            ratio: src_rate as f64 / dst_rate as f64,
+            phase: 0.0,
         }
     }
-    out
+
+    /// Process one frame of interleaved i16 PCM, carrying phase
+    /// across calls.  Returns the resampled output; an empty input
+    /// returns an empty output (phase unchanged).
+    fn process(&mut self, input: &[i16]) -> Vec<i16> {
+        let src_frames = input.len() / self.channels;
+        if src_frames == 0 {
+            return Vec::new();
+        }
+        let ch = self.channels;
+        // Estimate output size and pre-allocate to avoid reallocation
+        // during the push loop.  For downsampling (ratio > 1) this is a
+        // slight over-estimate; for upsampling it's a slight under-estimate.
+        // Either way the vector amortises to the right size quickly.
+        let est = src_frames.saturating_mul(ch);
+        let mut output = Vec::with_capacity(est);
+        // `phase as usize` truncates — this is intentional: the loop
+        // condition checks the floor of the source position so we stop
+        // before sampling past the last available source sample.
+        while (self.phase as usize) < src_frames {
+            let floor = self.phase as usize;
+            let frac = self.phase - floor as f64;
+            let ceil = (floor + 1).min(src_frames - 1);
+            for c in 0..ch {
+                let a = input[floor * ch + c] as f64;
+                let b = input[ceil * ch + c] as f64;
+                output.push((a + (b - a) * frac).round() as i16);
+            }
+            self.phase += self.ratio;
+        }
+        self.phase -= src_frames as f64;
+        // Floating-point edge cases could push phase just below zero
+        // (e.g. when the subtraction and accumulation drift); the
+        // `as usize` cast would be UB on a negative float.
+        self.phase = self.phase.max(0.0);
+        output
+    }
 }
 
 // ── Application state ──────────────────────────────────────────────────────
