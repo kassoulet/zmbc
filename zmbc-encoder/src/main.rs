@@ -5336,7 +5336,6 @@ mod tests {
         assert_eq!(auto_detect_par(1920, 1080), PAR_SQUARE);
     }
 
-    #[test]
     /// Lock down the two-pass detect_zoom lookup (commit cecea33):
     /// native DOS resolutions return None (exact-match pass), while
     /// integer-scaled zooms (>= 2x) return the base resolution from
@@ -5358,6 +5357,7 @@ mod tests {
         assert_eq!(detect_zoom(1920, 1080), None);
     }
 
+    #[test]
     fn reencode_zero_frames_succeeds() {
         // T.5b: Exercise the `checked_div(None) -> "N/A"` branch on
         // `mean_gop_bytes` / `mean_kf` by encoding zero frames (0 GOPs).
