@@ -1,0 +1,16 @@
+{
+  "name": "zmbc-server",
+  "type": "module",
+  "description": "Wasm bindings for .zmbc browser decoder",
+  "version": "0.1.0",
+  "files": [
+    "zmbc_server_bg.wasm",
+    "zmbc_server.js",
+    "zmbc_server.d.ts"
+  ],
+  "main": "zmbc_server.js",
+  "types": "zmbc_server.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}
