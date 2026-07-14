@@ -303,11 +303,18 @@ impl AudioEngine {
         framerate: zmbc_core::Framerate,
         compression: CompressionType,
         audio_sample_rate: u32,
+        audio_channels: u16,
         verbose: bool,
     ) -> Option<Self> {
         match audio_codec {
             AudioCodec::Flac => Self::new_flac(frames, framerate, compression, verbose),
-            AudioCodec::Pcm => Self::new_pcm(frames, framerate, audio_sample_rate, verbose),
+            AudioCodec::Pcm => Self::new_pcm(
+                frames,
+                framerate,
+                audio_sample_rate,
+                audio_channels,
+                verbose,
+            ),
             _ => None,
         }
     }
@@ -320,6 +327,7 @@ impl AudioEngine {
         frames: &[zmbc_core::ContainerBlock],
         framerate: zmbc_core::Framerate,
         audio_sample_rate: u32,
+        audio_channels: u16,
         verbose: bool,
     ) -> Option<Self> {
         let mut frame_audio: Vec<Vec<i16>> = Vec::new();
@@ -327,6 +335,9 @@ impl AudioEngine {
         if verbose {
             eprintln!("[audio] initialising PCM audio engine");
         }
+        // ch = channels as usize, for i16-index scaling below
+        // (matching the FLAC path's start_samples * ch pattern).
+        let ch = audio_channels as usize;
         for block in frames {
             let payload = block.audio_payload();
             if payload.is_empty() {
@@ -375,23 +386,25 @@ impl AudioEngine {
                         });
                         for f in 0..k {
                             let (start, end) = if let Some(gs) = gop_start {
-                                let s = zmbc_core::cumulative_samples(
+                                let s = (zmbc_core::cumulative_samples(
                                     cur_frame as usize + f,
                                     framerate,
                                     audio_sample_rate,
                                 )
                                 .saturating_sub(gs)
-                                .min(total_samples);
+                                    * ch)
+                                    .min(total_samples);
                                 let e = if f == k - 1 {
                                     total_samples
                                 } else {
-                                    zmbc_core::cumulative_samples(
+                                    (zmbc_core::cumulative_samples(
                                         cur_frame as usize + f + 1,
                                         framerate,
                                         audio_sample_rate,
                                     )
                                     .saturating_sub(gs)
-                                    .min(total_samples)
+                                        * ch)
+                                        .min(total_samples)
                                 };
                                 (s, e)
                             } else {
@@ -434,7 +447,12 @@ impl AudioEngine {
                 frame_audio.len()
             );
         }
-        Self::init_audio_output(frame_audio, audio_sample_rate.max(1), 2, AudioCodec::Pcm)
+        Self::init_audio_output(
+            frame_audio,
+            audio_sample_rate.max(1),
+            audio_channels,
+            AudioCodec::Pcm,
+        )
     }
 
     /// FLAC payload: per-frame FLAC slice in legacy format; per-GOP
@@ -1040,6 +1058,7 @@ impl PlayerApp {
             header.framerate,
             header.compression,
             header.audio_sample_rate,
+            header.audio_channels.into(),
             verbose,
         );
 
