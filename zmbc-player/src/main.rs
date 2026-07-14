@@ -318,7 +318,7 @@ impl AudioEngine {
     /// the residual samples per R.8 floor math).
     fn new_pcm(
         frames: &[zmbc_core::ContainerBlock],
-        _framerate: zmbc_core::Framerate,
+        framerate: zmbc_core::Framerate,
         audio_sample_rate: u32,
         verbose: bool,
     ) -> Option<Self> {
@@ -354,9 +354,8 @@ impl AudioEngine {
                     cur_frame += 1;
                 }
                 zmbc_core::ContainerBlock::Gop(_) => {
-                    // GOP PCM: even-split (R.8 floor math requires
-                    // the sample rate which isn't available in the
-                    // PCM codec path; PCM GOPs are uncommon).
+                    // Use R.8 floor math for per-frame sample boundaries,
+                    // matching the FLAC decoder path.
                     if payload.len() % 2 != 0 {
                         eprintln!(
                             "PCM GOP at frame {cur_frame}: payload size {} not multiple of 2",
@@ -364,16 +363,50 @@ impl AudioEngine {
                         );
                         frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
                     } else {
-                        let total_pairs = payload.len() / 2;
-                        let pairs_per_frame = total_pairs / k;
+                        let total_samples = payload.len() / 2;
+                        let has_rate =
+                            framerate.num != 0 && framerate.den != 0 && audio_sample_rate > 0;
+                        let gop_start = has_rate.then(|| {
+                            zmbc_core::cumulative_samples(
+                                cur_frame as usize,
+                                framerate,
+                                audio_sample_rate,
+                            )
+                        });
                         for f in 0..k {
-                            let start = f * pairs_per_frame * 2;
-                            let end = if f == k - 1 {
-                                payload.len()
+                            let (start, end) = if let Some(gs) = gop_start {
+                                let s = zmbc_core::cumulative_samples(
+                                    cur_frame as usize + f,
+                                    framerate,
+                                    audio_sample_rate,
+                                )
+                                .saturating_sub(gs)
+                                .min(total_samples);
+                                let e = if f == k - 1 {
+                                    total_samples
+                                } else {
+                                    zmbc_core::cumulative_samples(
+                                        cur_frame as usize + f + 1,
+                                        framerate,
+                                        audio_sample_rate,
+                                    )
+                                    .saturating_sub(gs)
+                                    .min(total_samples)
+                                };
+                                (s, e)
                             } else {
-                                (f + 1) * pairs_per_frame * 2
+                                // No valid framerate — fall back to even-split.
+                                let ppf = total_samples / k;
+                                (
+                                    f * ppf,
+                                    if f == k - 1 {
+                                        total_samples
+                                    } else {
+                                        (f + 1) * ppf
+                                    },
+                                )
                             };
-                            let samples: Vec<i16> = payload[start..end]
+                            let samples: Vec<i16> = payload[start * 2..end * 2]
                                 .chunks_exact(2)
                                 .map(|c| i16::from_le_bytes([c[0], c[1]]))
                                 .collect();
@@ -599,7 +632,7 @@ impl AudioEngine {
 
         let buffer: Arc<Mutex<VecDeque<i16>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(65536)));
-        let buffer_cap = (final_rate as usize) * (channels as usize) * 2; // ~2 s
+        let buffer_cap = (final_rate as usize) * (channels as usize) * 10; // ~10 s
         let underruns: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
 
         let config = cpal::StreamConfig {

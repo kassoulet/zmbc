@@ -48,7 +48,7 @@ never downloaded.
 [Format reference `docs/FORMAT.md`](./docs/FORMAT.md) &nbsp;·&nbsp;
 Roadmap ``
 
-## ZMBV Optimization
+## Existing ZMBV Optimization
 
 `ZMBC` + `ZMBZ` is simplier and smaller, but we also provide a `zmbv-repack.sh` script
 to convert existing `ZMBV` files to an optimized format.
@@ -56,8 +56,7 @@ to convert existing `ZMBV` files to an optimized format.
 zlib at maximum level, and audio converted to `FLAC`. Files are converted 
 to `Mastroska` container, AVI is not compatible with `FLAC`.
 
-
-### What this project is **not** (limitations / non-goals)
+## What this project is **not** (limitations / non-goals)
 
 - **No chroma subsampling.** Pixels are preserved as-is (`pal8`, packed
  RGB555/RGB565, BGR888, BGRA8888). YUV 4:2:0 / 4:2:2 sources are out of scope.

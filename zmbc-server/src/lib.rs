@@ -76,6 +76,13 @@ pub struct ZmbcWasmDecoder {
     current_frame: Option<u32>,
     /// Parsed metadata as a JSON string (cached at construction time).
     metadata_json: Option<String>,
+    /// Raw FLAC audio bytes from the most recently decoded GOP block.
+    /// Empty when the current block has no audio.
+    last_audio: Vec<u8>,
+    /// The absolute frame number of the first frame in the GOP that
+    /// produced `last_audio`. Used by the JS player to compute per-frame
+    /// audio start offsets for correct A/V sync within a GOP.
+    last_audio_start_frame: u32,
 }
 
 #[wasm_bindgen]
@@ -155,6 +162,24 @@ impl ZmbcWasmDecoder {
     #[wasm_bindgen(getter)]
     pub fn metadata_json(&self) -> Option<String> {
         self.metadata_json.clone()
+    }
+
+    /// Raw FLAC audio bytes from the most recently decoded GOP block.
+    /// Returns an empty `Uint8Array` when no audio is available (silent
+    /// file, per-frame audio, or no GOP decoded yet).
+    #[wasm_bindgen(getter)]
+    pub fn last_audio(&self) -> Uint8Array {
+        let out = Uint8Array::new_with_length(self.last_audio.len() as u32);
+        out.copy_from(&self.last_audio);
+        out
+    }
+
+    /// The absolute frame number of the first frame in the GOP that
+    /// produced `last_audio`. The JS player uses this to compute
+    /// per-frame audio start offsets for correct A/V sync.
+    #[wasm_bindgen(getter)]
+    pub fn last_audio_start_frame(&self) -> u32 {
+        self.last_audio_start_frame
     }
 
     /// Total frame count. The header's `frame_count` field is authoritative.
@@ -284,11 +309,25 @@ impl ZmbcWasmDecoder {
 
                 // Decompress audio payload (zlib/zstd-compressed FLAC)
                 // to raw FLAC bytes for Web Audio API decoding.
+                self.last_audio_start_frame = next_frame;
                 let audio_flac = if !g.audio.gop_audio_payload.is_empty() {
                     let cap = self.header.max_audio_payload_bytes();
-                    zmbc_core::decompress(&g.audio.gop_audio_payload, self.header.compression, cap)
-                        .map_err(|e| e.to_string())?
+                    match zmbc_core::decompress(
+                        &g.audio.gop_audio_payload,
+                        self.header.compression,
+                        cap,
+                    ) {
+                        Ok(d) => {
+                            self.last_audio = d.clone();
+                            d
+                        }
+                        Err(e) => {
+                            self.last_audio.clear();
+                            return Err(format!("audio decompress: {e}").into());
+                        }
+                    }
                 } else {
+                    self.last_audio.clear();
                     Vec::new()
                 };
 
@@ -363,6 +402,8 @@ impl ZmbcWasmDecoder {
             decoder,
             current_frame: None,
             metadata_json,
+            last_audio: Vec::new(),
+            last_audio_start_frame: 0,
         })
     }
 
@@ -441,6 +482,26 @@ impl ZmbcWasmDecoder {
                         // iteration where `current_frame` catches up to `target`.
                         let end_frame = current_frame.saturating_add(advance);
                         if target >= current_frame && target < end_frame {
+                            // Decompress audio from this GOP and cache it.
+                            self.last_audio_start_frame = current_frame;
+                            if !g.audio.gop_audio_payload.is_empty() {
+                                let cap = self.header.max_audio_payload_bytes();
+                                match zmbc_core::decompress(
+                                    &g.audio.gop_audio_payload,
+                                    self.header.compression,
+                                    cap,
+                                ) {
+                                    Ok(d) => self.last_audio = d,
+                                    Err(e) => {
+                                        eprintln!(
+                                            "audio decompress error at frame {current_frame}: {e}"
+                                        );
+                                        self.last_audio.clear();
+                                    }
+                                }
+                            } else {
+                                self.last_audio.clear();
+                            }
                             let slot = (target - current_frame) as usize;
                             frames
                                 .into_iter()

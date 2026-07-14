@@ -57,6 +57,10 @@ interface ZmbcWasmDecoder {
   decode_frame_block(blockBytes: Uint8Array): Uint8Array;
   /** Metadata JSON string (title, author, tags, etc.), or null. */
   readonly metadata_json: string | null;
+  /** Raw FLAC audio bytes from the most recent GOP block. */
+  readonly last_audio: Uint8Array;
+  /** Frame number of the first frame of the GOP that produced last_audio. */
+  readonly last_audio_start_frame: number;
 }
 
 /** Legacy free-function API (fallback when stateful decoder isn't available). */
@@ -449,6 +453,13 @@ export class Decoder {
     // ── Full-file mode (stateful) ────────────────────────────────────
     if (this.stateful) {
       const result = this.stateful.decode_frame(index);
+      // Check for cached audio from the most recent GOP block decode.
+      const audio = this.stateful.last_audio as Uint8Array;
+      if (audio && audio.length > 0) {
+        this._lastAudio = new Uint8Array(audio);
+      } else {
+        this._lastAudio = null;
+      }
       this._currentFrame = index;
       return result;
     }
@@ -576,6 +587,13 @@ export class Decoder {
   }    /** Raw FLAC audio bytes from the most recent GOP block, or null. */
   get lastAudio(): Uint8Array | null {
     return this._lastAudio;
+  }
+
+  /** Frame number of the first frame of the GOP that produced lastAudio. */
+  get lastAudioStartFrame(): number {
+    if (this.stateful) return this.stateful.last_audio_start_frame as number;
+    // In streaming mode the queue start frame is the GOP's first frame.
+    return this._queueStartFrame >= 0 ? this._queueStartFrame : 0;
   }
 
   /** Metadata JSON string from the .zmbc file's embedded metadata block,

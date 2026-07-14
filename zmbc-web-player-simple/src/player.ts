@@ -12,40 +12,62 @@ import JSZip from "jszip";
 class AudioPlayer {
   private ctx: AudioContext | null = null;
   private _src: AudioBufferSourceNode | null = null;
+  private _cachedBuffer: AudioBuffer | null = null;
+  private _cachedKey: string | null = null;
 
   private ensureCtx(): AudioContext {
     if (!this.ctx) this.ctx = new AudioContext();
     return this.ctx;
   }
 
-  /** Decode and play raw FLAC bytes. Chrome/Firefox/Safari all support FLAC.
+  /** Decode and play raw FLAC bytes at the given offset (seconds).
+   *  Caches the decoded AudioBuffer so re-plays of the same GOP are O(1).
    *  Returns immediately; audio plays asynchronously. */
-  play(flacBytes: Uint8Array): void {
+  play(flacBytes: Uint8Array, offsetSeconds: number = 0): void {
     const ctx = this.ensureCtx();
-    if (ctx.state === "suspended") ctx.resume();
-    // Slice the correct byte range from the underlying buffer.
+    if (ctx.state === "suspended") {
+      ctx.resume(); // fire-and-forget; AudioContext resumes asynchronously
+    }
+
+    // Use the byte offset+length as a cheap cache key for this GOP buffer.
+    const key = `${flacBytes.byteOffset}:${flacBytes.byteLength}`;
+    const useCached = this._cachedKey === key && this._cachedBuffer !== null;
+
+    const playBuffer = (ab: AudioBuffer) => {
+      // Stop previous source to avoid overlapping.
+      if (this._src) {
+        try { this._src.stop(); } catch { /* already ended */ }
+        this._src = null;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = ab;
+      src.connect(ctx.destination);
+      this._src = src;
+      src.start(0, offsetSeconds);
+    };
+
+    if (useCached) {
+      playBuffer(this._cachedBuffer!);
+      return;
+    }
+
     const buf = flacBytes.buffer.slice(
       flacBytes.byteOffset,
       flacBytes.byteOffset + flacBytes.byteLength,
     ) as ArrayBuffer;
     ctx.decodeAudioData(buf)
       .then((ab) => {
-        // Stop previous GOP audio to prevent overlapping playback.
-        if (this._src) {
-          try { this._src.stop(); } catch { /* already ended */ }
-          this._src = null;
-        }
-        const src = ctx.createBufferSource();
-        src.buffer = ab;
-        src.connect(ctx.destination);
-        this._src = src;
-        src.start(0);
+        this._cachedBuffer = ab;
+        this._cachedKey = key;
+        playBuffer(ab);
       })
       .catch(() => { /* ignore decode errors */ });
   }
 
   close(): void {
     this._src = null;
+    this._cachedBuffer = null;
+    this._cachedKey = null;
     this.ctx?.close();
     this.ctx = null;
   }
@@ -77,9 +99,6 @@ export class Player {
   // ── Audio ──────────────────────────────────────────────────────────
 
   private audio = new AudioPlayer();
-  /** Reference to the last-played audio buffer to avoid replaying the
-   *  same GOP's audio on every queued frame. */
-  private _lastAudioPlayed: Uint8Array | null = null;
 
   // ── Playlist state ──────────────────────────────────────────────────
 
@@ -524,6 +543,20 @@ export class Player {
     );
   }
 
+  /** Compute the time offset (seconds) into the GOP audio for a given
+   *  frame index using R.8 floor math. */
+  private gopAudioOffset(frame: number, gopStart: number): number {
+    const h = this.header!;
+    if (h.audio_sample_rate === 0 || h.framerate_num === 0) return 0;
+    const relFrame = frame - gopStart;
+    if (relFrame <= 0) return 0;
+    // cumulative_samples = floor(sample_rate * framerate_den * n / framerate_num)
+    const samples = Math.floor(
+      (h.audio_sample_rate * h.framerate_den * relFrame) / h.framerate_num,
+    );
+    return samples / h.audio_sample_rate;
+  }
+
   private async showFrame(index: number): Promise<void> {
     if (!this.header) return;
 
@@ -533,11 +566,13 @@ export class Player {
       this.scrubber.value = String(index);
       this.frameInfo.textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
 
-      // Play audio from the most recent GOP block if available and new.
+      // Play audio from the most recent GOP block at the
+      // correct per-frame offset for A/V sync.
       const audio = this.decoder.lastAudio;
-      if (audio && audio !== this._lastAudioPlayed) {
-        this._lastAudioPlayed = audio;
-        this.audio.play(audio);
+      if (audio && audio.length > 0) {
+        const gopStart = this.decoder.lastAudioStartFrame;
+        const offset = this.gopAudioOffset(index, gopStart);
+        this.audio.play(audio, offset);
       }
     } catch (e: any) {
       this.setStatus(`Decode error: ${e.message}`);
