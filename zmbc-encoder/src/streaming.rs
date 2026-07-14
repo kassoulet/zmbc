@@ -335,19 +335,28 @@ pub(crate) fn run_encode_from_video(
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
 
-    // ── 11. Pipeline-parallel encoding loop ───────────────────────────
+    // ── 11. Multi-worker pipeline-parallel encoding loop ──────────────
     //
-    // One background worker encodes GOP(N) via encode_one_gop while the
-    // main thread accumulates GOP(N+1) from the ffmpeg pipe. Overlaps
-    // CPU (ZMBV encode) with I/O (pipe reads). Peak RSS grows by ~1
-    // extra GOP's worth of frames (the in-flight encode) — roughly 2×.
+    // N background workers encode GOPs via encode_one_gop while the
+    // main thread accumulates frames from the ffmpeg pipe.  Each GOP
+    // carries a sequence number; results are buffered in a BTreeMap
+    // and written to the output file in strict sequence order.
+    // Peak RSS grows by ~(N+1) GOPs' worth of frames.
 
-    // Channel from main → worker: (frames, audio_slices)
-    let (gop_tx, gop_rx) = mpsc::sync_channel::<(Vec<Vec<u8>>, Vec<Vec<u8>>)>(1);
-    // Channel from worker → main: encoded GopBlock or error
-    let (result_tx, result_rx) = mpsc::sync_channel::<Result<GopBlock, String>>(1);
+    let num_workers = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(2))
+        .unwrap_or(1)
+        .max(1);
+    eprintln!("[zmbc-encoder] using {} encode worker(s)", num_workers);
 
-    // Capture encoding params for the worker (all Copy).
+    // Channel from main → workers: (seq, frames, audio)
+    let (gop_tx, gop_rx) = mpsc::sync_channel::<(usize, Vec<Vec<u8>>, Vec<Vec<u8>>)>(num_workers);
+    let gop_rx = std::sync::Arc::new(std::sync::Mutex::new(gop_rx));
+    // Channel from workers → main: (seq, result, frame_count)
+    let (result_tx, result_rx) =
+        mpsc::sync_channel::<(usize, Result<GopBlock, String>, usize)>(num_workers);
+
+    // Capture encoding params for workers (all Copy).
     let w_width = encode_width;
     let w_height = encode_height;
     let w_pf = target_pf;
@@ -358,26 +367,42 @@ pub(crate) fn run_encode_from_video(
     let w_audio_rate = probe.audio_sample_rate;
     let w_audio_ch = probe.audio_channels;
 
-    let encode_worker = thread::spawn(move || {
-        while let Ok((frames, audio)) = gop_rx.recv() {
-            let result = encode_one_gop(
-                w_width,
-                w_height,
-                w_pf,
-                w_comp,
-                w_zstd,
-                &frames,
-                &audio,
-                w_palette.as_ref(),
-                w_audio_codec,
-                w_audio_rate,
-                w_audio_ch,
-            );
-            if result_tx.send(result).is_err() {
-                break; // main thread dropped receiver
+    let mut workers = Vec::with_capacity(num_workers);
+    for _ in 0..num_workers {
+        let rx = gop_rx.clone();
+        let tx = result_tx.clone();
+        workers.push(thread::spawn(move || loop {
+            let task = {
+                let lock = rx.lock().expect("worker mutex poisoned");
+                lock.recv()
+            };
+            match task {
+                Ok((seq, frames, audio)) => {
+                    let frame_count = frames.len();
+                    let result = encode_one_gop(
+                        w_width,
+                        w_height,
+                        w_pf,
+                        w_comp,
+                        w_zstd,
+                        &frames,
+                        &audio,
+                        w_palette.as_ref(),
+                        w_audio_codec,
+                        w_audio_rate,
+                        w_audio_ch,
+                    );
+                    if tx.send((seq, result, frame_count)).is_err() {
+                        break; // main thread dropped receiver
+                    }
+                }
+                Err(_) => break, // channel disconnected
             }
-        }
-    });
+        }));
+    }
+    // Drop the original result_tx so the channel closes when all
+    // worker clones are dropped (not while workers are still running).
+    drop(result_tx);
 
     let pb = indicatif::ProgressBar::new_spinner();
     pb.set_style(
@@ -391,7 +416,10 @@ pub(crate) fn run_encode_from_video(
     let mut abs_frame: usize = 0;
     let mut total_frames: usize = 0;
     let mut gop_count: usize = 0;
-    let mut pending: bool = false; // true when a GOP has been sent to the worker
+
+    let mut next_seq_to_encode: usize = 0;
+    let mut next_seq_to_write: usize = 0;
+    let mut pending_results = std::collections::BTreeMap::new();
 
     loop {
         match frame_rx.recv() {
@@ -401,40 +429,46 @@ pub(crate) fn run_encode_from_video(
                 abs_frame += 1;
 
                 if gop_frames.len() >= interval_frames {
-                    // Move the current GOP to the worker.
                     let frames = std::mem::take(&mut gop_frames);
                     let audio = std::mem::take(&mut gop_audio);
                     gop_frames = Vec::with_capacity(interval_frames);
                     gop_audio = Vec::with_capacity(interval_frames);
 
                     gop_tx
-                        .send((frames, audio))
+                        .send((next_seq_to_encode, frames, audio))
                         .map_err(|_| "encode worker thread died".to_string())?;
+                    next_seq_to_encode += 1;
 
-                    // Receive & write the PREVIOUSLY-submitted GOP.
-                    if pending {
-                        let block = result_rx
-                            .recv()
-                            .map_err(|_| "encode worker thread died".to_string())??;
+                    // Non-blocking poll: drain any completed results
+                    // into the pending map.
+                    while let Ok((seq, res, f_count)) = result_rx.try_recv() {
+                        pending_results.insert(seq, (res, f_count));
+                    }
+
+                    // Write results in strict sequence order.
+                    while let Some((res, f_count)) = pending_results.remove(&next_seq_to_write) {
+                        let block = res?;
                         footer
                             .record_gop_block(&block)
                             .map_err(|e| format!("footer record: {e}"))?;
                         block
                             .write(&mut writer)
                             .map_err(|e| format!("write GOP: {e}"))?;
-                        total_frames += interval_frames;
-                    }
-                    pending = true;
-                    gop_count += 1;
+                        total_frames += f_count;
+                        gop_count += 1;
+                        next_seq_to_write += 1;
 
-                    pb.set_position(total_frames as u64);
-                    pb.set_message(format!("{} GOPs", gop_count));
+                        pb.set_position(total_frames as u64);
+                        pb.set_message(format!("{} GOPs", gop_count));
+                    }
                 }
             }
             Ok(Err(e)) => {
                 pb.finish_and_clear();
                 drop(gop_tx);
-                let _ = encode_worker.join();
+                for w in workers {
+                    let _ = w.join();
+                }
                 let _ = reader_thread.join();
                 let _ = ffmpeg_child.kill();
                 let _ = ffmpeg_child.wait();
@@ -444,54 +478,52 @@ pub(crate) fn run_encode_from_video(
         }
     }
 
-    // ── 12. Receive pending worker result + trailing GOP ──────────────
-    if pending {
-        let block = result_rx
-            .recv()
-            .map_err(|_| "encode worker thread died unexpectedly".to_string())??;
-        footer
-            .record_gop_block(&block)
-            .map_err(|e| format!("footer record: {e}"))?;
-        block
-            .write(&mut writer)
-            .map_err(|e| format!("write GOP: {e}"))?;
-        total_frames += interval_frames;
-    }
-
+    // ── 12. Drain all pending results + trailing GOP ──────────────────
     if !gop_frames.is_empty() {
         eprintln!(
             "\n[zmbc-encoder] trailing GOP: {} frames (less than interval {})",
             gop_frames.len(),
             interval_frames
         );
-        let block = encode_one_gop(
-            encode_width,
-            encode_height,
-            target_pf,
-            compression,
-            zstd_level,
-            &gop_frames,
-            &gop_audio,
-            palette_for_encoder.as_ref(),
-            audio_codec,
-            probe.audio_sample_rate,
-            probe.audio_channels,
-        )?;
-        footer
-            .record_gop_block(&block)
-            .map_err(|e| format!("footer record: {e}"))?;
-        block
-            .write(&mut writer)
-            .map_err(|e| format!("write GOP: {e}"))?;
-        total_frames += gop_frames.len();
-        gop_count += 1;
+        gop_tx
+            .send((next_seq_to_encode, gop_frames, gop_audio))
+            .map_err(|_| "encode worker thread died".to_string())?;
+        next_seq_to_encode += 1;
     } else {
         eprintln!();
     }
 
-    // Shut down the encode worker cleanly.
+    // Signal workers that no more GOPs will arrive.
     drop(gop_tx);
-    let _ = encode_worker.join();
+
+    // Block until all submitted GOPs have been received and written.
+    while next_seq_to_write < next_seq_to_encode {
+        let (seq, res, f_count) = result_rx
+            .recv()
+            .map_err(|_| "encode worker thread died unexpectedly".to_string())?;
+        pending_results.insert(seq, (res, f_count));
+
+        while let Some((res, f_count)) = pending_results.remove(&next_seq_to_write) {
+            let block = res?;
+            footer
+                .record_gop_block(&block)
+                .map_err(|e| format!("footer record: {e}"))?;
+            block
+                .write(&mut writer)
+                .map_err(|e| format!("write GOP: {e}"))?;
+            total_frames += f_count;
+            gop_count += 1;
+            next_seq_to_write += 1;
+
+            pb.set_position(total_frames as u64);
+            pb.set_message(format!("{} GOPs", gop_count));
+        }
+    }
+
+    pb.finish_and_clear();
+    for w in workers {
+        let _ = w.join();
+    }
 
     if total_frames == 0 {
         return Err(format!(
