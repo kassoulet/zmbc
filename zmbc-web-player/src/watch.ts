@@ -2,9 +2,9 @@
  * Watch view — single-capture player with basic transport controls.
  */
 
-import { Decoder, HeaderInfo } from "./decoder";
-import { Renderer } from "./renderer";
-import { CRTPreset } from "./shaders";
+import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
+import { Renderer } from "zmbc-web-player-shared/renderer";
+import { CRTPreset } from "zmbc-web-player-shared/shaders";
 import { navigate } from "./router";
 
 // ── Audio ─────────────────────────────────────────────────────────────

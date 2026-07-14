@@ -1,13 +1,11 @@
 #![allow(clippy::doc_lazy_continuation)]
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::time::Instant;
 
 use byteorder::{LittleEndian, ReadBytesExt};
-use clap::{Parser, Subcommand};
-use crc32c::crc32c_append;
+use clap::Parser;
 use flacenc::bitsink::ByteSink;
 use flacenc::component::BitRepr;
 use flacenc::config::Encoder;
@@ -16,10 +14,10 @@ use flacenc::source::MemSource;
 #[cfg(test)]
 use zmbc_core::ZmbcReader;
 use zmbc_core::{
-    compute_pcm_frame_offsets, cumulative_samples, decompress, read_container_block, AudioCodec,
-    CompressionType, ContainerBlock, FrameBlock, FrameFlags, Framerate, GopAudioStream, GopBlock,
-    HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader, Trailer, ZmbcHeader, ZmbzDecoder,
-    FOOTER_MAGIC, FOOTER_MAGIC_ZSTD, HEADER_SIZE, PAR_4_3, PAR_SQUARE, TRAILER_SIZE,
+    compute_pcm_frame_offsets, cumulative_samples, decompress, AudioCodec, CompressionType,
+    ContainerBlock, FrameBlock, FrameFlags, Framerate, GopAudioStream, GopBlock, HeaderFlags,
+    IndexEntry, PixelFormat, SeekableZmbcReader, ZmbcHeader, ZmbzDecoder, FOOTER_MAGIC,
+    FOOTER_MAGIC_ZSTD, HEADER_SIZE, PAR_4_3, PAR_SQUARE,
 };
 
 // ── HTML report module ──────────────────────────────────────────────────
@@ -29,8 +27,182 @@ use zmbc_core::{
 // `.zmbc` via `SeekableZmbcReader`), conversion measurements, and
 // embedded PNG captures. See `report.rs` for the HTML template + the
 // `encode_png_base64` helper.
+mod cli;
+mod ffmpeg;
+mod footer_tracker;
 mod report;
 mod streaming;
+mod temp;
+
+use crate::cli::{Cli, Commands};
+use crate::ffmpeg::spawn_ffmpeg_to_pcm;
+/// Keyframe interval in frames for the re-encode path. `explicit == 0`
+/// selects the default of 500 frames (1 keyframe + 499 deltas).
+pub(crate) fn keyframe_interval_frames(explicit: usize, _framerate: Framerate) -> usize {
+    if explicit > 0 {
+        return explicit;
+    }
+    500
+}
+
+/// Detect if the source dimensions are an integer-scaled (zoomed)
+/// version of a common DOS resolution, and return the native
+/// (base_w, base_h) to rescale back to.
+///
+/// Returns `None` when the source is already at native resolution
+/// or doesn't match any known DOS resolution. Only detects scale
+/// factors ≥ 2 (1× is native).
+///
+/// A source that EXACTLY matches a DOS resolution is native and
+/// returns `None` — even if a smaller DOS resolution also divides
+/// it evenly (e.g. 640×400 matches 320×200 at 2×, but 640×400 is
+/// itself a DOS resolution, so it stays native).
+///
+/// Common DOS resolutions checked:
+/// 320×200, 320×240, 320×400, 360×240, 640×400, 640×480
+pub(crate) fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
+    const DOS_RES: [(u16, u16); 6] = [
+        (320, 200),
+        (320, 240),
+        (320, 400),
+        (360, 240),
+        (640, 400),
+        (640, 480),
+    ];
+    // A source that exactly matches a DOS resolution is native —
+    // no rescaling needed, even if a smaller DOS resolution also
+    // divides it evenly.
+    for &(bw, bh) in &DOS_RES {
+        if width == bw && height == bh {
+            return None;
+        }
+    }
+    // Otherwise, look for an integer zoom factor (≥ 2×). Process in
+    // descending resolution order so larger base-res matches win
+    // when multiple candidates divide the source evenly.
+    for &(bw, bh) in DOS_RES.iter().rev() {
+        if width.is_multiple_of(bw) && height.is_multiple_of(bh) && width / bw == height / bh {
+            let scale = width / bw;
+            if scale >= 2 {
+                return Some((bw, bh));
+            }
+        }
+    }
+    None
+}
+
+/// Auto-detect the [`ZmbcHeader::display_aspect_ratio`] byte from the
+/// source dimensions. Returns [`PAR_4_3`] for the two classic DOS
+/// resolutions whose native 1:1 pixel storage is non-square and
+/// stretches to 4:3 on display (`320×200` and `640×400`); returns
+/// [`PAR_SQUARE`] for everything else.
+///
+/// After streaming-only encode-path consolidation there is only one `--from-video` path (the
+/// streaming one in `zmbc-encoder/src/streaming.rs`); this function is
+/// called from there **and** from the legacy `--input` mode-1 re-encode
+/// path ([`write_zmbc_reencode`]), so a future bug in the rule surfaces
+/// in every code path that auto-detects and the round-trip regression
+/// test (`reencode_auto_detects_par_4_3_for_320x200`) catches it.
+/// Build a [`ZmbcHeader`] from the common encoding-scoped parameters.
+///
+/// All three pack paths (streaming `--from-video`, legacy `--input` mode-0,
+/// and legacy `--input` mode-1 re-encode) previously duplicated the same
+/// 14-field struct literal with identical audio-conditional logic. The only
+/// field that varies between paths is `frame_count`:
+/// - streaming path stamps `0` (unknown / back-patched later via
+///   [`reconcile_written_frame_count`])
+/// - flat-binary path stamps `video_frames.len()` or `raw_frames.len()`
+/// - tests stamp a literal `3`
+///
+/// `audio_channels` and `audio_sample_rate` are zeroed when `audio_codec`
+/// is not [`AudioCodec::Flac`], matching the pre-existing conditional in
+/// every call site.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_header(
+    width: u16,
+    height: u16,
+    pixel_format: PixelFormat,
+    compression: CompressionType,
+    audio_codec: AudioCodec,
+    audio_channels: u8,
+    audio_sample_rate: u32,
+    framerate: Framerate,
+    frame_count: u32,
+    emit_footer: bool,
+) -> ZmbcHeader {
+    ZmbcHeader {
+        width,
+        height,
+        pixel_format,
+        compression,
+        audio_codec,
+        audio_channels: if audio_codec == AudioCodec::Flac {
+            audio_channels
+        } else {
+            0
+        },
+        audio_sample_rate: if audio_codec == AudioCodec::Flac {
+            audio_sample_rate
+        } else {
+            0
+        },
+        framerate,
+        frame_count,
+        flags: if emit_footer {
+            HeaderFlags::FOOTER_PRESENT
+        } else {
+            HeaderFlags::EMPTY
+        },
+        audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
+            AUDIO_BITS_PER_SAMPLE
+        } else {
+            0
+        },
+        display_aspect_ratio: auto_detect_par(width, height),
+        metadata_size: 0,
+    }
+}
+
+pub(crate) fn auto_detect_par(width: u16, height: u16) -> u8 {
+    if (width == 320 && height == 200) || (width == 640 && height == 400) {
+        PAR_4_3
+    } else {
+        PAR_SQUARE
+    }
+}
+
+/// Reject dimensions the re-encode path cannot yet handle. pal8 is now
+/// supported end-to-end (palettegen + paletteuse + luma sort + remap), so
+/// only the block-alignment check remains. Returning an error here avoids
+/// an encoder panic on non-aligned sources.
+pub(crate) fn validate_reencode_target(
+    pf: PixelFormat,
+    width: u16,
+    height: u16,
+) -> Result<(), String> {
+    let (bw, bh) = zmbc_core::block_dims_for_bpp(pf.bpp());
+    if !(width as usize).is_multiple_of(bw as usize)
+        || !(height as usize).is_multiple_of(bh as usize)
+    {
+        return Err(format!(
+            "dimensions {width}x{height} are not a multiple of the {bw}x{bh} codec block for \
+             {pf:?}; non-block-aligned re-encode is not yet supported"
+        ));
+    }
+    Ok(())
+}
+
+/// Fixed audio sample rate used for the lockstep PCM → FLAC extraction.
+const AUDIO_SAMPLE_RATE: u32 = 44_100;
+/// Fixed channel count (stereo).
+const AUDIO_CHANNELS: u8 = 2;
+/// Fixed audio bits per sample.
+pub(crate) const AUDIO_BITS_PER_SAMPLE: u8 = 16;
+
+use crate::footer_tracker::{
+    compute_stream_crc_via_walk, reconcile_written_frame_count, FooterIndexTracker,
+};
+use crate::temp::{install_temp_signal_handlers, sweep_orphan_temp_dirs};
 
 // ── Shared `line!` macro ──────────────────────────────────────────────────
 //
@@ -55,170 +227,6 @@ macro_rules! line {
     ($w:expr, $($args:tt)*) => {
         writeln!($w, $($args)*).map_err(|e| format!("write: {e}"))?
     }
-}
-
-// ── CLI ────────────────────────────────────────────────────────────────────
-
-#[derive(Parser)]
-#[command(
-    name = "zmbc-encoder",
-    about = "Transcoder for creating .zmbc files (ingests video via ffmpeg + in-process FLAC)"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Pack source captures into a.zmbc file.
-    Pack {
-        /// Origin video file (mp4 / mkv / avi /...). When set, the CLI
-        /// spawns `ffmpeg` and `ffprobe` and auto-detects
-        /// width / height / framerate / pixel format / audio.
-        /// Audio is encoded in-process via `flacenc`.
-        #[arg(
-            short = 'V',
-            long = "from-video",
-            value_name = "VIDEO",
-            conflicts_with = "input"
-        )]
-        from_video: Option<String>,
-
-        /// Flat binary of size-prefixed ZMBV zlib chunks (legacy / advanced;
-        /// used by unit tests). Each chunk is `[u32 LE size][payload]`.
-        /// Required unless --from-video is set.
-        #[arg(short, long, value_name = "BIN", conflicts_with = "from_video")]
-        input: Option<String>,
-
-        /// Output.zmbc path.
-        #[arg(short, long)]
-        output: String,
-
-        /// Video width in pixels. Required only with `--input`.
-        #[arg(short = 'w', long)]
-        width: Option<u16>,
-
-        /// Video height in pixels. Required only with `--input`.
-        #[arg(short = 'H', long)]
-        height: Option<u16>,
-
-        /// Framerate as ``num/den`` (e.g. ``5012/100`` for 50.12 Hz or
-        /// ``30000/1001`` for NTSC). Required only with `--input`.
-        #[arg(long, value_name = "NUM/DEN")]
-        framerate: Option<String>,
-
-        /// Flat binary of size-prefixed FLAC audio slices, each paired
-        /// one-to-one with the video frames supplied via `--input`.
-        /// Mutually exclusive with --from-video.
-        #[arg(short, long, conflicts_with = "from_video")]
-        audio: Option<String>,
-
-        /// Pixel format of the ZMBV chunks (pal8, rgb555, rgb565, rgb888, xrgb8888).
-        /// Required with `--input` (auto-detected with `--from-video`).
-        #[arg(long, value_name = "FMT", conflicts_with = "from_video")]
-        pixel_format: Option<String>,
-
-        /// Suppress audio extraction when using `--from-video`.
-        #[arg(long)]
-        no_audio: bool,
-
-        /// Force palette-8 bit depth even when the source isn't a 256-color
-        /// video. Quantizing a high-color source to 256 colors is LOSSY;
-        /// this flag is a footgun opt-in. Use only on real 8-bit captures
-        /// (e.g. DOSBox.avi recordings). Implies `--from-video`.
-        #[arg(long, conflicts_with_all = ["input", "pixel_format"], requires = "from_video")]
-        force_pal8: bool,
-
-        /// Compression mode: 0 = zlib baseline re-encode, 1 = zstd deep-packed re-encode.
-        #[arg(short = 'm', long, default_value = "0")]
-        mode: u8,
-
-        /// Suppress footer-index emission (default = on). Without the
-        /// footer, downstream consumers cannot use random-access
-        /// `seek_to_frame` on the resulting.zmbc. Useful only when the
-        /// target is pipe-to-transcode or when matching a legacy
-        /// pre-footer writer.
-        #[arg(long)]
-        no_footer_index: bool,
-
-        /// Keyframe interval in frames. For `--from-video`, `0` (default)
-        /// selects ~10 seconds (`round(10 × fps)`); `N > 0` makes every Nth
-        /// frame a keyframe. For the legacy `--input` path this overrides the
-        /// container keyframe flag with the same GOP pattern.
-        #[arg(long, value_name = "N", default_value = "0")]
-        keyframe_interval: usize,
-
-        /// Zstd compression level (0–22, default 19). 0 is mapped to 19
-        /// inside the encoder so plain `--mode 1` actually compresses tighter
-        /// than libzstd's default (level 3). Only used with --mode 1.
-        #[arg(long, default_value = "19")]
-        zstd_level: i32,
-
-        /// Generate a self-contained HTML report (input probe, output stats,
-        /// conversion stats, embedded PNG captures) to `<path>` after packing.
-        /// The flag is currently honoured only with `--from-video`; the
-        /// legacy `--input` flat-binary path is reported as not-supported in
-        /// stderr and emits no file. Captures are the first, middle, and last
-        /// frame decoded from the just-written `.zmbc` — the same PNG
-        /// encoder used by `zmbc-inspect`'s HTML reports.
-        #[arg(long, value_name = "PATH")]
-        report: Option<String>,
-    },
-
-    /// Display header info for a.zmbc file.
-    Info {
-        /// Path to the.zmbc file.
-        #[arg(short, long)]
-        input: String,
-
-        /// Number of GOP entries to display with --footer-details.
-        /// 0 (default) shows all entries.
-        #[arg(short = 'n', long, default_value_t = 0)]
-        frames: usize,
-
-        /// GOP selection mode with --footer-details: "largest" (by
-        /// block size) or "spaced" (evenly). Default: "spaced".
-        #[arg(long, default_value = "spaced")]
-        select: String,
-
-        /// Print parsed footer index — total entries, keyframe indices,
-        /// per-frame byte offsets, and the trailer's stream CRC-32C.
-        /// The CRC is also recomputed from a fresh header+frame walk
-        /// and compared against the trailer-stored value so one-shot
-        /// corruption invisible to the per-frame CRC (or to the header
-        /// alone) surfaces as a clear `[MISMATCH]` line.
-        #[arg(long)]
-        footer_details: bool,
-    },
-
-    /// Verify integrity + full decoding of a `.zmbc` file.
-    ///
-    /// Walk every container block end-to-end and exercise:
-    /// 1. **Whole-stream CRC-32C** vs footer trailer (validated at
-    ///    [`SeekableZmbcReader::new`] construction time).
-    /// 2. **Per-GOP CRC-32C** vs `(gop_video_payload ++ gop_audio_payload)`
-    ///    (validated by [`read_gop_block`] via [`next_frame`]).
-    /// 3. **Video decode** of every frame (keyframe + deltas) through
-    ///    [`ZmbzDecoder::decode_gop_atomic`] — surfaces layout /
-    ///    pixel-count / decompression-bomb issues invisible to the
-    ///    per-block CRC alone.
-    /// 4. **Audio FLAC pipeline** for every GOP — `gop_audio_payload`
-    ///    must decompress and start with `fLaC` + a valid
-    ///    STREAMINFO stub. Pure FLAC sample decode is exercised by
-    ///    the `flac_audio_pipeline_round_trip` integration test.
-    ///
-    /// Exit status: `0` if every block walks clean; `1` if any
-    /// CRC mismatch, video decode, or audio payload fails.
-    /// Designed to be the canonical pre-flight check before
-    /// shipping an archive (a torn `.zmbc` mid-write, a stale
-    /// cache, or a bit-rot on disk surfaces here with the exact
-    /// block number where decoding broke).
-    Verify {
-        /// Path to the `.zmbc` file to verify (read-only; not mutated).
-        #[arg(short, long)]
-        input: String,
-    },
 }
 
 // ── Entry point ────────────────────────────────────────────────────────────
@@ -871,99 +879,6 @@ fn pick_gop_entries<'a>(
         .collect()
 }
 
-/// Re-derive the whole-stream CRC-32C from a fresh read of `path`.
-///
-/// The CRC domain is `header || each_container_block_serialized_bytes`
-/// per SPEC §2 — same as what `FooterIndexTracker` accumulates at
-/// write time. current GOP-atomic, [`read_container_block`] dispatches between
-/// legacy per-frame [`FrameBlock`]s and O.9b [`GopBlock`]s based on the
-/// `GOP_BLOCK` bit of byte 0. Each block is serialised back to its
-/// canonical wire bytes via its `write()` method. Any silent
-/// corruption in the per-block data surfaces as a per-block CRC
-/// mismatch, not as a silent whole-stream CRC drift.
-///
-/// If the file ends with a 16-byte trailer (last 4 bytes = `"ZIDX"`),
-/// the trailer's `index_start` field is used as the stream-end
-/// boundary so the Index Array + Trailer bytes are NOT fed into the
-/// CRC accumulator. The CRC domain is strictly the header + container
-/// blocks; the footer is metadata about the stream, not part of it.
-fn compute_stream_crc_via_walk(path: &str) -> Result<u32, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path).map_err(|e| format!("open: {e}"))?;
-    let file_size = file.metadata().map_err(|e| format!("metadata: {e}"))?.len();
-
-    // Read the header.
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| format!("seek to start: {e}"))?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    file.read_exact(&mut header_bytes)
-        .map_err(|e| format!("read header: {e}"))?;
-    let mut crc = crc32c::crc32c(&header_bytes);
-
-    // Determine the end of the frame block stream. If a 16-byte
-    // trailer is present at EOF, the frame blocks end at
-    // `index_start` (where the Index Array begins). Otherwise, they
-    // go to EOF.
-    let mut stream_end = file_size;
-    if file_size >= HEADER_SIZE as u64 + TRAILER_SIZE as u64 {
-        file.seek(SeekFrom::End(-(TRAILER_SIZE as i64)))
-            .map_err(|e| format!("seek to trailer: {e}"))?;
-        let mut trailer_bytes = [0u8; TRAILER_SIZE];
-        file.read_exact(&mut trailer_bytes)
-            .map_err(|e| format!("read trailer: {e}"))?;
-        if trailer_bytes.ends_with(&FOOTER_MAGIC) || trailer_bytes.ends_with(&FOOTER_MAGIC_ZSTD) {
-            // Parse index_start from the trailer's first 8 bytes
-            // (LE u64). The frame block stream ends there; the
-            // Index Array and Trailer are NOT part of the CRC
-            // domain per FORMAT §2.
-            let index_start = u64::from_le_bytes(
-                trailer_bytes[0..8]
-                    .try_into()
-                    .expect("trailer index_start slice is 8 bytes"),
-            );
-            stream_end = index_start;
-        }
-    }
-
-    // Read frame blocks from HEADER_SIZE to stream_end. Post-O.9b, the
-    // stream may contain both FrameBlocks (pre-O.9b) and GopBlocks (O.9b).
-    // `read_container_block` dispatches on the GOP_BLOCK bit of byte 0.
-    //
-    // `read_container_block` requires `Read + Seek` (it peeks byte 0 and
-    // pushes back). `Take<File>` doesn't implement Seek, so we read all
-    // frame bytes into memory and wrap with Cursor.
-    file.seek(SeekFrom::Start(HEADER_SIZE as u64))
-        .map_err(|e| format!("seek to frames: {e}"))?;
-    let frame_bytes = stream_end.saturating_sub(HEADER_SIZE as u64);
-    let mut frame_data = vec![0u8; frame_bytes as usize];
-    file.read_exact(&mut frame_data)
-        .map_err(|e| format!("read frame data: {e}"))?;
-    let mut cursor = std::io::Cursor::new(frame_data);
-
-    let mut block_index: u64 = 0;
-    loop {
-        match read_container_block(&mut cursor, block_index, u64::MAX as usize) {
-            Ok(Some(block)) => {
-                let mut block_bytes = Vec::new();
-                match &block {
-                    ContainerBlock::Frame(f) => f
-                        .write(&mut block_bytes)
-                        .map_err(|e| format!("serialize FrameBlock {block_index}: {e}")),
-                    ContainerBlock::Gop(g) => g
-                        .write(&mut block_bytes)
-                        .map_err(|e| format!("serialize GopBlock {block_index}: {e}")),
-                    _ => Err(format!("unknown ContainerBlock variant at {block_index}")),
-                }?;
-                crc = crc32c_append(crc, &block_bytes);
-                block_index += 1;
-            }
-            Ok(None) => break,
-            Err(e) => return Err(format!("read block {block_index}: {e}")),
-        }
-    }
-    Ok(crc)
-}
-
 fn pixel_format_name(p: PixelFormat) -> &'static str {
     match p {
         PixelFormat::Pal8 => "Pal8",
@@ -1101,633 +1016,6 @@ fn parse_framerate_arg(s: &str) -> Result<Framerate, String> {
         }
         Ok(Framerate { num: v, den: 1 })
     }
-}
-
-// ── Path A: ffmpeg-based ingest ────────────────────────────────────────────
-
-#[derive(Debug, Clone)]
-pub(crate) struct VideoProbe {
-    pub(crate) width: u16,
-    pub(crate) height: u16,
-    pub(crate) framerate: Framerate,
-    pub(crate) pixel_format: PixelFormat,
-    pub(crate) has_audio: bool,
-    /// Probed audio sample rate (0 if no audio).
-    pub(crate) audio_sample_rate: u32,
-    /// Probed audio channel count (0 if no audio).
-    pub(crate) audio_channels: u8,
-    /// Format/container name from ffprobe's `format=format_name`
-    /// (e.g. "matroska,webm", "avi"). `None` for raw streams.
-    pub(crate) container: Option<String>,
-    /// Raw ffprobe `pix_fmt` string preserved for the HTML report
-    /// ("rgba", "bgr24", …) alongside the internal `PixelFormat`.
-    pub(crate) pixel_format_str: Option<String>,
-    /// Duration in seconds from ffprobe's `format=duration`. May
-    /// be `0.0` for live / VFR sources without a stream-level tag.
-    pub(crate) duration_secs: f64,
-    /// Total bitrate in bps from ffprobe's `format=bit_rate`. `None`
-    /// for sources that don't report one.
-    pub(crate) total_bitrate: Option<u64>,
-    /// Audio codec name from `stream=codec_name` (`"aac"`, `"mp3"`,
-    /// `"flac"`, …). `None` when there is no audio track.
-    pub(crate) audio_codec: Option<String>,
-}
-
-/// Keyframe interval in frames for the re-encode path. `explicit == 0`
-/// selects the default of 500 frames (1 keyframe + 499 deltas).
-pub(crate) fn keyframe_interval_frames(explicit: usize, _framerate: Framerate) -> usize {
-    if explicit > 0 {
-        return explicit;
-    }
-    500
-}
-
-/// Detect if the source dimensions are an integer-scaled (zoomed)
-/// version of a common DOS resolution, and return the native
-/// (base_w, base_h) to rescale back to.
-///
-/// Returns `None` when the source is already at native resolution
-/// or doesn't match any known DOS resolution. Only detects scale
-/// factors ≥ 2 (1× is native).
-///
-/// A source that EXACTLY matches a DOS resolution is native and
-/// returns `None` — even if a smaller DOS resolution also divides
-/// it evenly (e.g. 640×400 matches 320×200 at 2×, but 640×400 is
-/// itself a DOS resolution, so it stays native).
-///
-/// Common DOS resolutions checked:
-/// 320×200, 320×240, 320×400, 360×240, 640×400, 640×480
-pub(crate) fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
-    const DOS_RES: [(u16, u16); 6] = [
-        (320, 200),
-        (320, 240),
-        (320, 400),
-        (360, 240),
-        (640, 400),
-        (640, 480),
-    ];
-    // A source that exactly matches a DOS resolution is native —
-    // no rescaling needed, even if a smaller DOS resolution also
-    // divides it evenly.
-    for &(bw, bh) in &DOS_RES {
-        if width == bw && height == bh {
-            return None;
-        }
-    }
-    // Otherwise, look for an integer zoom factor (≥ 2×). Process in
-    // descending resolution order so larger base-res matches win
-    // when multiple candidates divide the source evenly.
-    for &(bw, bh) in DOS_RES.iter().rev() {
-        if width.is_multiple_of(bw) && height.is_multiple_of(bh) && width / bw == height / bh {
-            let scale = width / bw;
-            if scale >= 2 {
-                return Some((bw, bh));
-            }
-        }
-    }
-    None
-}
-
-/// Auto-detect the [`ZmbcHeader::display_aspect_ratio`] byte from the
-/// source dimensions. Returns [`PAR_4_3`] for the two classic DOS
-/// resolutions whose native 1:1 pixel storage is non-square and
-/// stretches to 4:3 on display (`320×200` and `640×400`); returns
-/// [`PAR_SQUARE`] for everything else.
-///
-/// After streaming-only encode-path consolidation there is only one `--from-video` path (the
-/// streaming one in `zmbc-encoder/src/streaming.rs`); this function is
-/// called from there **and** from the legacy `--input` mode-1 re-encode
-/// path ([`write_zmbc_reencode`]), so a future bug in the rule surfaces
-/// in every code path that auto-detects and the round-trip regression
-/// test (`reencode_auto_detects_par_4_3_for_320x200`) catches it.
-pub(crate) fn auto_detect_par(width: u16, height: u16) -> u8 {
-    if (width == 320 && height == 200) || (width == 640 && height == 400) {
-        PAR_4_3
-    } else {
-        PAR_SQUARE
-    }
-}
-
-/// Reject dimensions the re-encode path cannot yet handle. pal8 is now
-/// supported end-to-end (palettegen + paletteuse + luma sort + remap), so
-/// only the block-alignment check remains. Returning an error here avoids
-/// an encoder panic on non-aligned sources.
-pub(crate) fn validate_reencode_target(
-    pf: PixelFormat,
-    width: u16,
-    height: u16,
-) -> Result<(), String> {
-    let (bw, bh) = zmbc_core::block_dims_for_bpp(pf.bpp());
-    if !(width as usize).is_multiple_of(bw as usize)
-        || !(height as usize).is_multiple_of(bh as usize)
-    {
-        return Err(format!(
-            "dimensions {width}x{height} are not a multiple of the {bw}x{bh} codec block for \
-             {pf:?}; non-block-aligned re-encode is not yet supported"
-        ));
-    }
-    Ok(())
-}
-
-/// Fixed audio sample rate used for the lockstep PCM → FLAC extraction.
-const AUDIO_SAMPLE_RATE: u32 = 44_100;
-/// Fixed channel count (stereo).
-const AUDIO_CHANNELS: u8 = 2;
-/// Fixed audio bits per sample.
-pub(crate) const AUDIO_BITS_PER_SAMPLE: u8 = 16;
-
-pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height,avg_frame_rate,pix_fmt",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(video_path)
-        .output()
-        .map_err(|e| format!("failed to spawn ffprobe: {e}. Is 'ffprobe' on PATH?"))?;
-
-    if !out.status.success() {
-        return Err(format!(
-            "ffprobe failed (exit {:?}):\n{}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut parts = text.trim().split(',');
-    let width: u32 = parts
-        .next()
-        .ok_or_else(|| format!("ffprobe: missing width in {text:?}"))?
-        .trim()
-        .parse()
-        .map_err(|e| format!("ffprobe: bad width: {e}"))?;
-    let height: u32 = parts
-        .next()
-        .ok_or_else(|| format!("ffprobe: missing height in {text:?}"))?
-        .trim()
-        .parse()
-        .map_err(|e| format!("ffprobe: bad height: {e}"))?;
-    let pix_fmt_str = parts
-        .next()
-        .ok_or_else(|| format!("ffprobe: missing pix_fmt in {text:?}"))?
-        .trim();
-    let pixel_format = PixelFormat::from_pix_fmt(pix_fmt_str).ok_or_else(|| {
-        format!(
-            "ffprobe: pix_fmt {pix_fmt_str:?} is not a supported ZMBC pixel format. \
-             Re-encode through ffmpeg with a supported pix_fmt (pal8, rgb555, rgb565, bgra)"
-        )
-    })?;
-    let rate = parts
-        .next()
-        .ok_or_else(|| format!("ffprobe: missing avg_frame_rate in {text:?}"))?
-        .trim();
-    // Format-CSV columns 5/6/7: duration / bit_rate / format_name.
-    // Populated by the second `-show_entries format=...` clause in the
-    // ffprobe invocation above. The originals (and pre-O.9b versions)
-    // only parsed stream= and discarded the format= fields; the HTML
-    // report's `InputStats` needs all three to fill the input section.
-    let duration_str = parts.next().unwrap_or("").trim();
-    let bitrate_str = parts.next().unwrap_or("").trim();
-    let container_str = parts.next().unwrap_or("").trim();
-    let (num, den) = parse_frame_rate_str(rate)?;
-    let width_u16 =
-        u16::try_from(width).map_err(|_| format!("video width {width} exceeds u16 max"))?;
-    let height_u16 =
-        u16::try_from(height).map_err(|_| format!("video height {height} exceeds u16 max"))?;
-    let framerate = Framerate { num, den };
-    if framerate.num == 0 || framerate.den == 0 {
-        return Err("framerate ratio has zero component".into());
-    }
-
-    let (has_audio, audio_sample_rate, audio_channels) = ffprobe_audio_params(video_path)?;
-    let audio_codec = if has_audio {
-        ffprobe_audio_codec(video_path)
-    } else {
-        None
-    };
-
-    // Parse the format-CSV columns captured by the 3 `let ..._str` lines
-    // above. All three are defensive: ffprobe's `-show_entries format=...`
-    // returns blank for sources that don't report a value, so we fall
-    // back to `None` / `0.0` rather than erroring the whole probe.
-    let duration_secs: f64 = duration_str.parse().unwrap_or(0.0);
-    let total_bitrate: Option<u64> = bitrate_str.parse().ok();
-    let container: Option<String> = if container_str.is_empty() {
-        None
-    } else {
-        Some(container_str.to_string())
-    };
-
-    Ok(VideoProbe {
-        width: width_u16,
-        height: height_u16,
-        framerate,
-        pixel_format,
-        has_audio,
-        audio_sample_rate,
-        audio_channels,
-        container,
-        pixel_format_str: Some(pix_fmt_str.to_string()),
-        duration_secs,
-        total_bitrate,
-        audio_codec,
-    })
-}
-
-/// Parse an `ffprobe`-style `avg_frame_rate` value (e.g. `30000/1001` or
-/// `50`). The slash form preserves exact NTSC rationals; the bare-integer
-/// form accepts only whole-number rates (e.g. `60` → `60/1`). Fractional
-/// decimals such as `29.97` are rejected — use the exact rational form
-/// (`30000/1001`) instead.
-fn parse_frame_rate_str(s: &str) -> Result<(u32, u32), String> {
-    if let Some((a, b)) = s.split_once('/') {
-        let num: u32 = a
-            .trim()
-            .parse()
-            .map_err(|e| format!("framerate numerator: {e}"))?;
-        let den: u32 = b
-            .trim()
-            .parse()
-            .map_err(|e| format!("framerate denominator: {e}"))?;
-        if num == 0 || den == 0 {
-            return Err("framerate ratio has zero component".into());
-        }
-        Ok((num, den))
-    } else {
-        let v: f64 = s.trim().parse().map_err(|e| format!("framerate: {e}"))?;
-        if v <= 0.0 {
-            return Err("framerate must be > 0".into());
-        }
-        let truncated = v as u32;
-        // Reject non-integer decimals so we never silently round — the
-        // caller must use the exact rational form for fractional rates.
-        if (truncated as f64 - v).abs() > 1e-9 {
-            return Err(format!(
-                "framerate '{s}' is not an exact integer; pass as num/den \
-                 (e.g. 30000/1001 for 29.97 Hz)"
-            ));
-        }
-        Ok((truncated, 1))
-    }
-}
-
-/// Probe the audio stream's codec name (`aac`, `opus`, `flac`, …) via a
-/// single-stream `-show_entries stream=codec_name` query. `None` when
-/// the stream is not present (no audio track) or ffprobe fails to
-/// report a codec name (rare; defensive `Option`).
-fn ffprobe_audio_codec(video_path: &str) -> Option<String> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=codec_name",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(video_path)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let codec = text.trim();
-    if codec.is_empty() {
-        None
-    } else {
-        Some(codec.to_string())
-    }
-}
-
-/// Probe the first audio stream's sample rate and channel count.
-/// Returns `(false, 0, 0)` if no audio stream exists, `(true, rate, ch)` otherwise.
-fn ffprobe_audio_params(video_path: &str) -> Result<(bool, u32, u8), String> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=sample_rate,channels",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(video_path)
-        .output()
-        .map_err(|e| format!("ffprobe (audio probe): {e}"))?;
-    if !out.status.success() || out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok((false, 0, 0));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut parts = text.trim().split(',');
-    let sample_rate: u32 = parts
-        .next()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    let channels: u8 = parts
-        .next()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    if sample_rate == 0 || channels == 0 {
-        return Ok((false, 0, 0));
-    }
-    Ok((true, sample_rate, channels))
-}
-
-// ── Video-only ZMBV encoding via ffmpeg ────────────────────────────────────
-
-/// Map a [`PixelFormat`] to the ffmpeg `-pix_fmt` argument that will
-/// produce matching ZMBV bitstreams on the encoder side.
-pub(crate) fn pixel_format_to_ffmpeg_pix_arg(pf: PixelFormat) -> &'static str {
-    match pf {
-        PixelFormat::Pal8 => "pal8",
-        PixelFormat::Rgb555 => "rgb555le",
-        PixelFormat::Rgb565 => "rgb565le",
-        PixelFormat::Rgb888 => "bgr24",
-        PixelFormat::Xrgb8888 => "bgra",
-    }
-}
-/// Extract an optimal 256-color palette for `video_path` by running
-/// ffmpeg's `palettegen` filter. Writes a PNG to `png_path` (ffmpeg's
-/// `paletteuse` filter expects a PNG with a PLTE chunk as its second
-/// input, not raw RGB) and separately converts that PNG to a 768-byte
-/// raw RGB24 file at `raw_path` which the caller feeds to the
-/// ZmbzEncoder.
-///
-/// The filter is `palettegen=stats_mode=full` which inspects every
-/// pixel in the entire video (via the stats mode) and produces a
-/// perceptually-optimal 256-color palette.
-///
-/// **Lossless guarantee for true 8-bit sources:** the second pass
-/// uses this exact palette with `paletteuse`, which is mathematically
-/// lossless when the source already uses ≤256 colors. For high-color
-/// sources the palette is a 256-color quantization, which is lossy —
-/// callers must pass `--force-pal8` to opt into that.
-pub(crate) fn extract_pal8_palette_raw(
-    video_path: &str,
-    png_path: &Path,
-    raw_path: &Path,
-) -> Result<[u8; 768], String> {
-    eprintln!(
-        "[zmbc-encoder] extracting pal8 palette: ffmpeg -i {} -vf palettegen=stats_mode=full -frames:v 1 -update 1 {}",
-        video_path,
-        png_path.display()
-    );
-    let gen = Command::new("ffmpeg")
-        .arg("-y")
-        .args(["-hide_banner", "-loglevel", "error", "-nostats"])
-        .args(["-i", video_path])
-        .args([
-            "-vf",
-            "palettegen=stats_mode=full",
-            "-frames:v",
-            "1",
-            "-update",
-            "1",
-        ])
-        .arg(png_path)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to spawn ffmpeg (palettegen): {e}"))?;
-    if !gen.status.success() {
-        return Err(format!(
-            "ffmpeg palettegen failed (exit {:?}):\n{}",
-            gen.status.code(),
-            String::from_utf8_lossy(&gen.stderr)
-        ));
-    }
-    // Convert the PNG palette to raw RGB24 for the ZmbzEncoder.
-    // This sidesteps a PNG parser dependency — ffmpeg does the
-    // decoding for us.
-    eprintln!(
-        "[zmbc-encoder] converting palette PNG to raw RGB24: ffmpeg -i {} -f rawvideo -pix_fmt rgb24 {}",
-        png_path.display(),
-        raw_path.display()
-    );
-    let conv = Command::new("ffmpeg")
-        .arg("-y")
-        .args(["-hide_banner", "-loglevel", "error", "-nostats"])
-        .args(["-i", &png_path.to_string_lossy()])
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
-        .arg(raw_path)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to spawn ffmpeg (palette raw): {e}"))?;
-    if !conv.status.success() {
-        return Err(format!(
-            "ffmpeg palette raw conversion failed (exit {:?}):\n{}",
-            conv.status.code(),
-            String::from_utf8_lossy(&conv.stderr)
-        ));
-    }
-    let bytes = std::fs::read(raw_path)
-        .map_err(|e| format!("read palette '{}': {e}", raw_path.display()))?;
-    if bytes.len() != 768 {
-        return Err(format!(
-            "pal8 palette has {} bytes, expected 768 (256×RGB); the ffmpeg palettegen \
-             output must be exactly 256 pixels in RGB24",
-            bytes.len()
-        ));
-    }
-    let mut pal = [0u8; 768];
-    pal.copy_from_slice(&bytes);
-    Ok(pal)
-}
-
-/// Apply an old→new index remap to every byte of `frame` in place. Used
-/// after luma-sorting a pal8 palette so the raw 8-bit pixels that were
-/// emitted against the old palette now reference the new sorted one.
-/// Lossless: each input index maps to exactly one output index.
-#[cfg(test)]
-fn remap_pal8_indices_in_place(frame: &mut [u8], old_to_new: &[u8; 256]) {
-    for byte in frame.iter_mut() {
-        *byte = old_to_new[*byte as usize];
-    }
-}
-
-/// Split a flat rawvideo buffer into equal `frame_size`-byte frames.
-///
-/// Layout of each chunk is `[pixels(0..pixel_bytes)][suffix(pixel_bytes..frame_size)]`.
-/// Pixels always live at the start of every chunk; any trailing bytes
-/// are decoder-inserted suffix (e.g. a 1024-byte palette plane for pal8,
-/// side data, or ffmpeg-internal padding). We drop the suffix here
-/// because the encoder only wants pixel bytes — the suffix is
-/// metadata that ffmpeg no longer needs once the frame is decoded.
-///
-/// Returning a buffer that's larger than `pixel_bytes` would shift the
-/// encoder's interpretation of subsequent frames and corrupt every
-/// pixel-exact round-trip. The previous implementation sliced the
-/// interior of each chunk (`[prefix..prefix+pixel_bytes]`) which INVERTED
-/// the layout: pixels past `prefix` were dropped from the start and
-/// the trailing suffix bytes shifted to the END of the frame. On pal8
-/// (1024-byte palette suffix) this manifested as exactly 1024 junk
-/// pixels at the bottom-right of every decoded frame, with the leading
-/// 1024 pixels missing — the user-visible fingerprint of the bug.
-#[cfg(test)]
-fn split_raw_frames(
-    data: &[u8],
-    frame_size: usize,
-    pixel_bytes: usize,
-) -> Result<Vec<Vec<u8>>, String> {
-    if frame_size == 0 {
-        return Err("frame size is zero (width × height × bytes_per_pixel)".into());
-    }
-    // Defensive guard: if a caller hands us `pixel_bytes > frame_size`,
-    // `c[..pixel_bytes]` would read into the NEXT chunk on the very
-    // first frame. Detect this up-front instead of producing
-    // corrupt output. In practice callers always satisfy
-    // `pixel_bytes <= frame_size` because `detect_raw_frame_layout`
-    // returns `frame_size >= pixel_bytes` (= `pixel_bytes + suffix`).
-    if pixel_bytes > frame_size {
-        return Err(format!(
-            "pixel_bytes ({pixel_bytes}) larger than frame_size ({frame_size}); \
-             the suffix-dropping slice would underflow"
-        ));
-    }
-    if !data.len().is_multiple_of(frame_size) {
-        return Err(format!(
-            "raw video length {} is not a multiple of frame size {frame_size} \
-             (ffmpeg emitted padded or truncated frames?)",
-            data.len()
-        ));
-    }
-    Ok(data
-        .chunks_exact(frame_size)
-        .map(|c| c[..pixel_bytes].to_vec())
-        .collect())
-}
-
-/// Detect the true per-frame output size from ffmpeg rawvideo by running a
-/// 1-frame decode and measuring the result.
-///
-/// When `scale_target` is `Some((w, h))`, the expected pixel count is
-/// computed against the scaled (base) dimensions rather than the source
-/// dimensions, because ffmpeg's scale filter will have already resized
-/// the output before it reaches the rawvideo muxer.
-///
-/// On a pal8 source with `paletteuse`, ffmpeg emits each rawvideo
-/// frame as `[pixel-plane || 256×4-byte palette plane]` (1024-byte
-/// suffix per frame). On non-pal8 sources the per-frame size is
-/// exactly `width × height × bpp_bytes` and there's no suffix. The
-/// returned `frame_size` is the on-disk per-frame size (with the
-/// suffix included if any); [`split_raw_frames`] drops it.
-///
-/// A diagnostic line is printed to stderr when the suffix is non-zero
-/// so an operator can correlate the encoded file with the source.
-pub(crate) fn detect_raw_frame_layout(
-    video_path: &str,
-    target_pf: PixelFormat,
-    staging: &TempDir,
-    width: u16,
-    height: u16,
-    scale_target: Option<(u16, u16)>,
-) -> Result<usize, String> {
-    let (out_w, out_h) = scale_target.unwrap_or((width, height));
-    let probe_path = staging.path().join("frame_probe.raw");
-    let expected_pixel = out_w as usize * out_h as usize * target_pf.bpp_bytes();
-
-    // Decode just one frame to measure the actual per-frame byte count
-    // that ffmpeg's decoder emits for this file. Apply the same scale
-    // filter as the main decode so we probe the actual per-frame size.
-    let mut cmd = Command::new("ffmpeg");
-    cmd.arg("-y")
-        .args(["-hide_banner", "-loglevel", "error", "-nostats"])
-        .args(["-i", video_path]);
-    if let Some((sw, sh)) = scale_target {
-        cmd.args(["-vf", &format!("scale={sw}:{sh}:flags=neighbor")]);
-    }
-    cmd.args(["-an", "-frames:v", "1"])
-        .args([
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            pixel_format_to_ffmpeg_pix_arg(target_pf),
-        ])
-        .arg(&probe_path)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to spawn ffmpeg (frame probe): {e}"))?;
-
-    let raw = std::fs::read(&probe_path)
-        .map_err(|e| format!("read frame probe '{}': {e}", probe_path.display()))?;
-    let actual_frame_size = raw.len();
-
-    if actual_frame_size < expected_pixel {
-        return Err(format!(
-            "ffmpeg rawvideo frame is {actual_frame_size} bytes, but expected at least \
-             {expected_pixel} (width×height×bpp); decoder appears to be truncating frames"
-        ));
-    }
-
-    let suffix = actual_frame_size - expected_pixel;
-    if suffix > 0 {
-        eprintln!(
-            "[zmbc-encoder] ffmpeg decoder emits {suffix} bytes suffix per rawvideo frame \
-             (frame={actual_frame_size}, pixel={expected_pixel}); dropping suffix"
-        );
-    }
-
-    Ok(actual_frame_size)
-}
-
-// Note: orphaned doc from the deleted non-streaming `read_raw_frames`.
-// (The `streaming` path decodes via a pipe and never reads `rawvideo`
-// from disk; only `spawn_ffmpeg_to_pcm` remains — see fn below.)
-
-// ── Per-frame FLAC audio extraction ────────────────────────────────────────
-
-fn spawn_ffmpeg_to_pcm(
-    video_path: &str,
-    pcm_path: &Path,
-    sample_rate: u32,
-    channels: u8,
-) -> Result<(), String> {
-    eprintln!(
-        "[zmbc-encoder] ffmpeg -i {} -vn -ac {} -ar {} -c:a pcm_s16le -f s16le {}",
-        video_path,
-        channels,
-        sample_rate,
-        pcm_path.display()
-    );
-    let mut cmd = Command::new("ffmpeg");
-    cmd.arg("-y")
-        .args(["-hide_banner", "-loglevel", "error", "-nostats"])
-        .args(["-i", video_path])
-        .args([
-            "-vn",
-            "-ac",
-            &channels.to_string(),
-            "-ar",
-            &sample_rate.to_string(),
-            "-c:a",
-            "pcm_s16le",
-        ])
-        .args(["-f", "s16le"])
-        .arg(pcm_path);
-
-    let out = cmd
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("failed to spawn ffmpeg (pcm dump): {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "ffmpeg pcm dump failed (exit {:?}):\n{}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(())
 }
 
 /// Number of stereo-pair PCM samples per video frame for a given rational
@@ -2194,43 +1482,24 @@ fn run_encode_from_flat(
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
 
-    let header = ZmbcHeader {
+    // Write the footer-present flag from the start so the
+    // stream CRC is seeded against the same header bytes the
+    // verifier will read back. The CRC domain is
+    // `header || all frame blocks` per FORMAT §2, and the
+    // header must be the FINAL on-disk header (not a
+    // post-patched version).
+    let header = build_header(
         width,
         height,
         pixel_format,
         compression,
         audio_codec,
-        audio_channels: if audio_codec == AudioCodec::Flac {
-            audio_channels
-        } else {
-            0
-        },
-        audio_sample_rate: if audio_codec == AudioCodec::Flac {
-            audio_sample_rate
-        } else {
-            0
-        },
+        audio_channels,
+        audio_sample_rate,
         framerate,
-        frame_count: video_frames.len() as u32,
-        // Write the footer-present flag from the start so the
-        // stream CRC is seeded against the same header bytes the
-        // verifier will read back. The CRC domain is
-        // `header || all frame blocks` per FORMAT §2, and the
-        // header must be the FINAL on-disk header (not a
-        // post-patched version).
-        flags: if emit_footer {
-            HeaderFlags::FOOTER_PRESENT
-        } else {
-            HeaderFlags::EMPTY
-        },
-        audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
-            AUDIO_BITS_PER_SAMPLE
-        } else {
-            0
-        },
-        display_aspect_ratio: auto_detect_par(width, height),
-        metadata_size: 0,
-    };
+        video_frames.len() as u32,
+        emit_footer,
+    );
     header
         .write(&mut writer)
         .map_err(|e| format!("write header: {e}"))?;
@@ -2358,37 +1627,18 @@ fn write_zmbc_reencode(
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
 
-    let header = ZmbcHeader {
+    let header = build_header(
         width,
         height,
         pixel_format,
         compression,
         audio_codec,
-        audio_channels: if audio_codec == AudioCodec::Flac {
-            audio_channels
-        } else {
-            0
-        },
-        audio_sample_rate: if audio_codec == AudioCodec::Flac {
-            audio_sample_rate
-        } else {
-            0
-        },
+        audio_channels,
+        audio_sample_rate,
         framerate,
-        frame_count: raw_frames.len() as u32,
-        flags: if emit_footer {
-            HeaderFlags::FOOTER_PRESENT
-        } else {
-            HeaderFlags::EMPTY
-        },
-        audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
-            AUDIO_BITS_PER_SAMPLE
-        } else {
-            0
-        },
-        display_aspect_ratio: auto_detect_par(width, height),
-        metadata_size: 0,
-    };
+        raw_frames.len() as u32,
+        emit_footer,
+    );
     header
         .write(&mut writer)
         .map_err(|e| format!("write header: {e}"))?;
@@ -2610,587 +1860,19 @@ fn write_zmbc_reencode(
     Ok(actual_count as u64)
 }
 
-// ── Frame-count reconciliation (R.11) ────────────────────────────────────
-
-/// Assert `footer.entries.len() == declared` and, if they disagree (should
-/// never happen in the current code but guards against future bugs),
-/// back-patch the on-disk header's `frame_count` field at offset `0x1A`
-/// and recompute the stream CRC from the now-patched file.
-///
-/// When the footer tracker was constructed with `emit = false` its
-/// entries vec stays empty — there is nothing to reconcile, and the
-/// header's `frame_count` is always the declared value.
-pub(crate) fn reconcile_written_frame_count(
-    writer: &mut BufWriter<File>,
-    output_path: &str,
-    footer: &mut FooterIndexTracker,
-    declared: u32,
-) -> Result<u32, String> {
-    use std::io::Seek;
-    // Flush any in-flight GOP so the CRC table is in its final state
-    // (the CRC domain is header + all frame blocks; the index array
-    // and trailer come later).
-    footer.flush_pending_gop();
-    let actual = footer.recorded_frame_count;
-    // **Why the `!footer.emit` short-circuit is gone:** the old code was
-    //
-    //     if !footer.emit { return Ok(declared); }
-    //
-    // which assumed "no footer → no need to touch the header". That's
-    // wrong: the 40-byte ZMBC header's `frame_count` field is read by
-    // `SeekableZmbcReader::seek_to_frame` regardless of whether a
-    // footer index is present, and an incorrect `frame_count = 0` on
-    // disk panics the bound-check. So even the streaming path with
-    // `--no-footer-index` MUST patch the header when the streaming
-    // sentinel `0` was stamped upfront. Skip the patch only when
-    // `actual == declared` — that's the legacy `--input` paths
-    // (which already pre-stamped the correct count).
-    if actual == declared {
-        return Ok(declared);
-    }
-
-    eprintln!(
-        "[zmbc-encoder] warning: header frame_count={declared} disagrees with actual \
-         {actual} frames written; back-patching header",
-    );
-
-    // Flush buffered writes so the on-disk file is up to date, then
-    // seek to the frame_count field in the header (u32 LE at 0x1A).
-    writer
-        .flush()
-        .map_err(|e| format!("flush before back-patch: {e}"))?;
-    writer
-        .seek(std::io::SeekFrom::Start(0x1A))
-        .map_err(|e| format!("seek to header frame_count: {e}"))?;
-    writer
-        .write_all(&actual.to_le_bytes())
-        .map_err(|e| format!("write corrected frame_count: {e}"))?;
-    writer
-        .flush()
-        .map_err(|e| format!("flush after back-patch: {e}"))?;
-
-    // Seek back to EOF for the footer append that follows.
-    writer
-        .seek(std::io::SeekFrom::End(0))
-        .map_err(|e| format!("seek to EOF: {e}"))?;
-
-    // Recompute the whole-stream CRC from the now-patched file (the
-    // old CRC was seeded against the original header bytes, which have
-    // changed). `compute_stream_crc_via_walk` opens its own `File`
-    // handle and reads through the footer-detection boundary.
-    footer.stream_crc = compute_stream_crc_via_walk(output_path)?;
-    Ok(actual)
-}
-
-// ── Temp directory with Drop cleanup + signal-aware sweep ─────────────────
-//
-// **Location:** `${TMPDIR:-/tmp}/zmbv_{prefix}_{pid}_{counter}`. Resolved
-// via [`std::env::temp_dir`] so the policy respects `TMPDIR` on
-// macOS/Linux, `TMP`/`TEMP` on Windows, and falls back to `/tmp` only
-// when none is set.
-//
-// **Cleanup (race-free):**
-//   * `path: Option<PathBuf>` — `Drop` `take()`s ownership; a
-//     double-Drop from concurrent unwinding during panic is a no-op.
-//   * Drop + the signal handler share a process-global registry; only
-//     one of them gets to actually `remove_dir_all`. The other
-//     observes the path is gone and silently exits.
-//   * Set `ZMBV_KEEP_TMP=1` to disable cleanup (useful for post-mortem
-//     debugging — the path is eprintln'd at creation time).
-//
-// **Signal handling:** `install_temp_signal_handlers()` (called once
-// from `fn main()`) registers SIGINT / SIGTERM / SIGHUP / SIGQUIT
-// via the pure-Rust `signal-hook` crate, which dispatches via a
-// *background watcher thread* — NOT a raw POSIX signal handler — so
-// acquiring the registry's Mutex and walking the filesystem is safe.
-// The watcher drains the registry and exits with 130 (the POSIX
-// convention for SIGINT — `128 + 2`).
-//
-// **Startup sweep:** `sweep_orphan_temp_dirs()` (also called once from
-// `fn main()`) walks `${TMPDIR:-/tmp}` and removes any
-// `zmbv_*` / `zmbv_test_*` directory whose embedded PID is no longer
-// alive AND whose mtime is at least 60 s old. The 60-second age
-// guard prevents accidental cleanup of a fresh dir whose PID wrapped
-// to a different, unrelated process after the original owner died.
-// The Linux-only PID liveness check via `/proc/<pid>` keeps the
-// precision; on non-Linux the sweep falls back to age-only deletion.
-//
-// **Uniqueness:** the path embeds the process id and a monotonic
-// counter so concurrent or back-to-back `TempDir::new` calls in the
-// same process never collide.
-
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
-
-static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Process-global registry of every live `TempDir` path. Inserted on
-/// `TempDir::new`; removed-and-cleaned by exactly one of:
-/// * [`Drop for TempDir`] (the handle fell out of scope)
-/// * [`install_temp_signal_handlers`]'s watcher thread (SIGINT et al)
-///
-/// `.remove(&path)` returns `true` for the caller that "wins" the
-/// race; the loser observes `false` and silently bails so concurrent
-/// double-cleanup is impossible.
-static TEMP_REGISTRY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
-
-/// Idempotency guard for [`install_temp_signal_handlers`]. A swap to
-/// `true` on the first call wins; subsequent invocations — including
-/// per-test re-entries of `fn main()` in the same process — are no-ops.
-static SIGNAL_HANDLERS_INSTALLED: AtomicBool = AtomicBool::new(false);
-
-pub(crate) struct TempDir {
-    /// `Some` while the directory is owned by this handle. `Drop`
-    /// `take()`s the path; a second Drop observes `None` and bails.
-    /// Defends against the panic-Unwind double-drop pattern AND
-    /// against loss-the-race-to-the-signal-handler cases.
-    path: Option<PathBuf>,
-    /// True if `Drop` should leave the directory on disk. When the
-    /// `ZMBV_KEEP_TMP` env var is set, the directory is preserved
-    /// AND the path is eprintln'd at creation time so a developer
-    /// running with the var set can find it without a debugger.
-    keep_on_drop: bool,
-}
-
-impl TempDir {
-    pub(crate) fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("zmbv_{prefix}_{pid}_{counter}"));
-        let keep_on_drop = std::env::var_os("ZMBV_KEEP_TMP").is_some();
-        std::fs::create_dir_all(&path).ok();
-        // Register ONLY for directories we're actually planning to
-        // clean. `ZMBV_KEEP_TMP=1` paths are preserved for
-        // post-mortem debugging by design — adding them to the
-        // registry would let `install_temp_signal_handlers`'s
-        // watcher (SIGINT/SIGTERM/SIGHUP/SIGQUIT) and the next-run
-        // `sweep_orphan_temp_dirs` delete the very dir the developer
-        // is trying to inspect. Defense-in-depth: if we don't try to
-        // clean it ourselves, we must NOT register it for others
-        // either.
-        if !keep_on_drop {
-            TEMP_REGISTRY
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(path.clone());
-        }
-        if keep_on_drop {
-            eprintln!(
-                "[zmbv] temp dir created (ZMBV_KEEP_TMP=1, NOT cleaning on drop): {}",
-                path.display()
-            );
-        }
-        Self {
-            path: Some(path),
-            keep_on_drop,
-        }
-    }
-
-    /// Reference to the directory path. Returns `None` only after
-    /// `Drop` has fired AND a double-Drop race consumed the inner
-    /// `PathBuf`; normal caller code never observes that race because
-    /// `TempDir` is owned (not shared). Panics in debug builds on
-    /// the post-Drop access so the bug surfaces in tests rather than
-    /// silently returning `&Path::new("")`.
-    pub(crate) fn path(&self) -> &Path {
-        self.path
-            .as_deref()
-            .expect("TempDir::path() called after drop")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if self.keep_on_drop {
-            return;
-        }
-        // Take ownership first — handles double-Drop AND losing the
-        // race to the signal-handler watcher (which would have
-        // already drained this path from the registry).
-        let Some(path) = self.path.take() else {
-            return;
-        };
-        let won_cleanup = {
-            let mut reg = TEMP_REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
-            reg.remove(&path)
-        };
-        if won_cleanup {
-            if let Err(e) = std::fs::remove_dir_all(&path) {
-                // Temp dirs on /tmp are a best-effort resource — the
-                // OS reclaims them on reboot. Log a warning but don't
-                // propagate; we may be dropping during unwind from a
-                // panic and should not double-panic.
-                eprintln!(
-                    "[zmbc-encoder] warning: failed to clean temp dir {}: {e}",
-                    path.display(),
-                );
-            }
-        }
-    }
-}
-
-/// Install a SIGINT / SIGTERM / SIGHUP / SIGQUIT handler that drains
-/// `TEMP_REGISTRY` from a *background watcher thread* (so acquiring
-/// the registry's `Mutex` and walking the filesystem is safe — the
-/// pure-Rust `signal-hook` crate's flag dispatch never itself touches
-/// the filesystem). Idempotent: a second invocation is a no-op so
-/// tests that re-enter `fn main()` can call it freely.
-///
-/// The chosen exit code is **130** (the POSIX convention for
-/// SIGINT — `128 + SIGINT(2)`) so a shell script that pipelines
-/// pack commands can tell `errno`-style failures (exit ≥ 128 = killed
-/// by signal N) apart from a legitimate encoder error (exit 1).
-fn install_temp_signal_handlers() {
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
-    use signal_hook::flag as signal_flag;
-    use std::sync::Arc;
-
-    if SIGNAL_HANDLERS_INSTALLED.swap(true, Ordering::SeqCst) {
-        return; // already installed
-    }
-
-    // One shared AtomicBool — flipping ANY of the registered signals
-    // wakes the watcher below.
-    let flag = Arc::new(AtomicBool::new(false));
-    for sig in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
-        if let Err(e) = signal_flag::register(sig, Arc::clone(&flag)) {
-            eprintln!(
-                "[zmbc-encoder] warning: cannot install signal handler for {sig}: {e}; \
-                 Ctrl+C may leave orphan temp dirs behind. Set ZMBV_KEEP_TMP=1 to inspect."
-            );
-            return;
-        }
-    }
-
-    std::thread::Builder::new()
-        .name("zmbc-encoder-temp-cleanup".into())
-        .spawn(move || {
-            // Poll every 100 ms — coarse resolution is fine because
-            // we exit immediately on the first observe.
-            while !flag.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            // Drain in a normal thread context — safe to acquire the
-            // Mutex and walk the filesystem.
-            let paths: Vec<PathBuf> = {
-                let mut reg = TEMP_REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
-                reg.drain().collect()
-            };
-            for p in &paths {
-                if let Err(e) = std::fs::remove_dir_all(p) {
-                    eprintln!(
-                        "[zmbc-encoder] warning: signal-cleanup: failed to remove {}: {e}",
-                        p.display()
-                    );
-                }
-            }
-            if !paths.is_empty() {
-                eprintln!(
-                    "[zmbc-encoder] cleaned {} orphan temp dir(s) on signal; exiting 130",
-                    paths.len()
-                );
-            }
-            // 130 = 128 + SIGINT(2) per POSIX convention.
-            std::process::exit(130);
-        })
-        .expect("spawn temp-cleanup watcher thread");
-}
-
-/// Walk `${TMPDIR:-/tmp}` once and remove any `zmbv_*` /
-/// `zmbv_test_*` directory whose embedded PID is no longer alive AND
-/// whose mtime is at least [`SWEEP_MIN_AGE_SECS`] seconds old. The age
-/// guard prevents accidental cleanup of a fresh dir whose PID
-/// wrapped to a different, unrelated process after the original owner
-/// died.
-///
-/// On Linux the PID liveness check uses `/proc/<pid>` — a directory
-/// present if the PID is alive in this PID namespace. On non-Linux
-/// we fall back to age-only deletion (conservative: we never touch a
-/// directory whose freshness is uncertain).
-const SWEEP_MIN_AGE_SECS: u64 = 60;
-
-fn sweep_orphan_temp_dirs() {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    let tmp = std::env::temp_dir();
-    let entries = match std::fs::read_dir(&tmp) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!(
-                "[zmbc-encoder] warning: cannot read {} for startup sweep: {e}",
-                tmp.display()
-            );
-            return;
-        }
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO);
-
-    for entry in entries.flatten() {
-        let name = match entry.file_name().into_string() {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        // Match both prefixes: encoder (`zmbv_<prefix>_<pid>_<counter>`)
-        // and test (`zmbv_test_<pid>_<counter>`).
-        let stripped = if let Some(s) = name.strip_prefix("zmbv_test_") {
-            s
-        } else if let Some(s) = name.strip_prefix("zmbv_") {
-            s
-        } else {
-            continue;
-        };
-
-        // Anti-PID-reuse age guard — skip dirs modified in the last
-        // 60 s so a freshly-created dir from a wrapped PID is safe.
-        let age = match entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        {
-            Some(modified) => now.as_secs().saturating_sub(modified.as_secs()),
-            None => continue,
-        };
-        if age < SWEEP_MIN_AGE_SECS {
-            continue;
-        }
-
-        // Parse the embedded pid by counting BACKWARDS from the
-        // trailing counter rather than by index from the start. The
-        // pid is always the second-to-last underscore-separated segment,
-        // regardless of whether the prefix is
-        //   * `zmbv_<X>_<pid>_<counter>`     — encoder (3-segment stripped)
-        //   * `zmbv_test_<X>_<pid>_<counter>`— test (4-segment stripped)
-        //   * `zmbv_<X>...<Y>_<pid>_<counter>` — any future prefix
-        // `rsplit('_').nth(1)` is single-pass, allocation-free, and
-        // robust to the entire prefix taxonomy without re-running the
-        // parser or trying multiple positions.
-        let pid: Option<u32> = stripped.rsplit('_').nth(1).and_then(|s| s.parse().ok());
-
-        // Linux-only PID liveness check via /proc. On non-Linux we
-        // fall back to age-only deletion (the 60 s guard above still
-        // applies, so a live process won't lose its dir).
-        let pid_alive = if cfg!(target_os = "linux") {
-            pid.map(|p| std::path::Path::new(&format!("/proc/{p}")).exists())
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if pid_alive {
-            continue;
-        }
-
-        // Dispatch removal on a per-entry file_type basis:
-        // directories get remove_dir_all (recursive), plain files and
-        // symlinks get remove_file (unlinks without following),
-        // stat-failure forwards the original io::Error. Without this
-        // dispatch, pre-fix remove_dir_all indiscriminately surfaced
-        // ENOTDIR warnings on ingest_ref_*.zmbc files written to
-        // TMPDIR without a TempDir wrapper.
-        let removal = match entry.file_type() {
-            Ok(ft) if ft.is_dir() => std::fs::remove_dir_all(entry.path()),
-            Ok(_) => std::fs::remove_file(entry.path()),
-            Err(e) => Err(e),
-        };
-        match removal {
-            Ok(_) => eprintln!(
-                "[zmbc-encoder] swept orphan temp dir: {}",
-                entry.path().display()
-            ),
-            Err(e) => eprintln!(
-                "[zmbc-encoder] warning: startup sweep failed to remove {}: {e}",
-                entry.path().display()
-            ),
-        }
-    }
-}
-
-// ── Footer index tracker (writer-side) ─────────────────────────────────────
-
-/// Tracks per-frame byte offsets, keyframe classification, and the running
-/// whole-stream CRC-32C while frames stream past the BufWriter. Appends
-/// the Index Array + Trailer to the file once the caller has finished
-/// writing all frames, then seeks back to flip the header's footer-index
-/// bit.
-///
-/// Two-way coupling with the BufWriter is unavoidable here: BufWriter
-/// doesn't expose its cursor, so we read the file size from the
-/// underlying `File` after each frame write to capture the next frame's
-/// offset.
-pub(crate) struct FooterIndexTracker {
-    pub(crate) entries: Vec<IndexEntry>,
-    pub(crate) stream_crc: u32,
-    /// True if the user passed `--no-footer-index`.
-    emit: bool,
-    /// Accumulated `keyframe_block_size` for the current GOP (in bytes).
-    /// Pushed into `entries` when the next GOP begins.
-    current_gop_size: u32,
-    /// True once we have recorded at least one frame (so there is a GOP to
-    /// flush on the next keyframe boundary or in `finalize`).
-    has_pending: bool,
-    /// Number of `record` calls made (equals the number of frames written).
-    /// Used by `reconcile_written_frame_count` instead of `entries.len()`
-    /// because entries are now per-GOP, not per-frame.
-    recorded_frame_count: u32,
-}
-
-impl FooterIndexTracker {
-    fn new(header_bytes: [u8; zmbc_core::HEADER_SIZE], emit: bool) -> Self {
-        Self {
-            entries: Vec::new(),
-            stream_crc: if emit {
-                crc32c::crc32c(&header_bytes)
-            } else {
-                0
-            },
-            emit,
-            current_gop_size: 0,
-            has_pending: false,
-            recorded_frame_count: 0,
-        }
-    }
-
-    /// Capture one frame's position + update the CRC-32C over its
-    /// serialized bytes. Must be called **BEFORE** the frame is written
-    /// to the BufWriter so the captured offset is the START of the
-    /// block (not the end). The `buf.flush()` call drains any
-    /// previously-buffered block so `metadata().len()` reflects the
-    /// on-disk position where the next block will land.
-    ///
-    /// The CRC computation serialises the block to a private `Vec` —
-    /// independent of the file position — so the CRC domain is
-    /// `header || each_frame_block_bytes` regardless of call order.
-    /// Push the in-flight GOP accumulation into `self.entries` (if any).
-    fn flush_pending_gop(&mut self) {
-        if self.has_pending {
-            self.entries.push(IndexEntry {
-                keyframe_block_size: self.current_gop_size,
-            });
-            self.current_gop_size = 0;
-            self.has_pending = false;
-        }
-    }
-
-    fn record(
-        &mut self,
-        _buf: &mut BufWriter<File>,
-        block: &FrameBlock,
-        is_keyframe: bool,
-    ) -> Result<(), String> {
-        // **Why the `recorded_frame_count += 1` lives BEFORE the `!emit`
-        // early-return:** the reconciler in
-        // `reconcile_written_frame_count` reads this counter as the actual
-        // frame count regardless of whether the footer index is being emitted.
-        // Pre-O.9a this bump lived inside the `if self.emit` branch -- which
-        // left `recorded_frame_count = 0` for any `--no-footer-index` encode
-        // and caused the reconciler to short-circuit to `Ok(0)` or wrongly
-        // back-patch `frame_count = 0`. CRC + entries bookkeeping IS still
-        // gated on `emit`, but the count tracker is a header-reconciliation
-        // concern, not a footer-only concern.
-        self.recorded_frame_count += 1;
-        if !self.emit {
-            return Ok(());
-        }
-        // Serialise the block to measure its byte size (for the GOP
-        // accumulator) and to update the stream CRC.  We do this
-        // independently of the output writer because the caller will
-        // also call `block.write` later.
-        let mut block_bytes = Vec::new();
-        block
-            .write(&mut block_bytes)
-            .map_err(|e| format!("serialize block for CRC: {e}"))?;
-        let block_size = block_bytes.len() as u32;
-        self.stream_crc = crc32c_append(self.stream_crc, &block_bytes);
-
-        // On a keyframe boundary, flush the completed GOP into the index.
-        if is_keyframe && self.has_pending {
-            self.flush_pending_gop();
-        }
-
-        self.current_gop_size += block_size;
-        self.has_pending = true;
-
-        Ok(())
-    }
-
-    /// Record one [`GopBlock`] for the current GOP-atomic wire format: serialize
-    /// the block to a private `Vec` (independent of the file position)
-    /// so the CRC-32C domain stays `header || every GopBlock`. Push one
-    /// [`IndexEntry`] per GOP (the entry stores the on-disk byte size of
-    /// the entire GopBlock — 29-byte lead-in + gop_video_payload +
-    /// gop_audio_payload). `recorded_frame_count` is incremented by
-    /// `block.frame_count` (one GOP may carry varying K frames, e.g. the
-    /// trailing GOP of a non-multiple-of-K total).
-    pub(crate) fn record_gop_block(&mut self, block: &GopBlock) -> Result<(), String> {
-        // **Why the bump lives BEFORE the `!emit` early-return:** see the
-        // parallel comment on `fn record` above. The counter tracks the
-        // actual number of frames written, which is a header-reconciliation
-        // concern (every on-disk file must have a correct `frame_count`
-        // regardless of `--no-footer-index`); CRC + entries bookkeeping IS
-        // still gated on `emit`.
-        self.recorded_frame_count += block.frame_count as u32;
-        if !self.emit {
-            return Ok(());
-        }
-        let mut block_bytes = Vec::new();
-        block
-            .write(&mut block_bytes)
-            .map_err(|e| format!("serialize GopBlock for CRC: {e}"))?;
-        self.stream_crc = crc32c_append(self.stream_crc, &block_bytes);
-        let block_size = block_bytes.len() as u32;
-        self.entries.push(IndexEntry {
-            keyframe_block_size: block_size,
-        });
-        Ok(())
-    }
-    /// Append the Index Array + Trailer (if `emit` was true). The
-    /// header's `FLAG_FOOTER_INDEX_PRESENT` bit is **already set** in
-    /// the on-disk header from the start of the write — the caller
-    /// (e.g. `run_encode_from_flat`) bakes the correct `flags` byte
-    /// into the `ZmbcHeader` before `header.write`, which keeps the
-    /// stream CRC aligned with the verifier's CRC domain. No
-    /// post-write seek-back is needed.
-    ///
-    /// The previous design patched the header after the trailer was
-    /// on disk, which silently desynced the writer's CRC (seeded
-    /// against the unpatched header) from the verifier's CRC (read
-    /// against the patched header). See `verify_against_trailer`
-    /// for the regression test.
-    pub(crate) fn finalize(&mut self, buf: &mut BufWriter<File>) -> Result<(), String> {
-        if !self.emit {
-            return Ok(());
-        }
-        self.flush_pending_gop();
-
-        buf.flush()
-            .map_err(|e| format!("flush before footer finalize: {e}"))?;
-        let index_start = buf
-            .get_ref()
-            .metadata()
-            .map_err(|e| format!("metadata: {e}"))?
-            .len();
-
-        for entry in &self.entries {
-            entry
-                .write(&mut *buf)
-                .map_err(|e| format!("write index entry: {e}"))?;
-        }
-        Trailer::new(index_start, self.stream_crc)
-            .write(&mut *buf)
-            .map_err(|e| format!("write trailer: {e}"))?;
-        Ok(())
-    }
-} // ── Tests ──────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::streaming::run_encode_from_video;
     use super::*;
+    use crate::ffmpeg::{
+        parse_frame_rate_str, pixel_format_to_ffmpeg_pix_arg, remap_pal8_indices_in_place,
+        split_raw_frames,
+    };
+    use crate::temp::TempDir;
     use std::io::Write;
-    use zmbc_core::raw_to_rgba;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use zmbc_core::{raw_to_rgba, TRAILER_SIZE};
 
     /// Allocate a [`TempDir`] for this test. Files written under
     /// `tmp_dir.path` are removed when the returned value drops
@@ -4277,21 +2959,18 @@ mod tests {
         // algorithms.
 
         // 1. Hand-build the header.
-        let header = ZmbcHeader {
-            width: 64,
-            height: 32,
-            pixel_format: PixelFormat::Rgb565,
-            compression: CompressionType::Zlib,
-            audio_codec: AudioCodec::None,
-            audio_channels: 0,
-            audio_sample_rate: 0,
-            framerate: Framerate { num: 60, den: 1 },
-            frame_count: 2,
-            flags: HeaderFlags::EMPTY,
-            audio_bits_per_sample: 0,
-            display_aspect_ratio: PAR_SQUARE,
-            metadata_size: 0,
-        };
+        let header = build_header(
+            64,
+            32,
+            PixelFormat::Rgb565,
+            CompressionType::Zlib,
+            AudioCodec::None,
+            0,
+            0,
+            Framerate { num: 60, den: 1 },
+            2,
+            false,
+        );
 
         // 2. Concatenate the header and 2 frame blocks into a byte
         //    array. FrameBlock::write computes the per-frame

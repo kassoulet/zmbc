@@ -94,15 +94,17 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
-use zmbc_core::{
-    AudioCodec, CompressionType, GopBlock, HeaderFlags, PixelFormat, ZmbcHeader, HEADER_SIZE,
-};
+use zmbc_core::{AudioCodec, CompressionType, GopBlock, PixelFormat, HEADER_SIZE};
 
+use crate::ffmpeg::{
+    detect_raw_frame_layout, extract_pal8_palette_raw, ffprobe_video,
+    pixel_format_to_ffmpeg_pix_arg,
+};
+use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
+use crate::temp::TempDir;
 use crate::{
-    auto_detect_par, detect_raw_frame_layout, detect_zoom, encode_one_gop,
-    extract_pal8_palette_raw, extract_per_frame_flac, ffprobe_video, keyframe_interval_frames,
-    pixel_format_to_ffmpeg_pix_arg, reconcile_written_frame_count, validate_reencode_target,
-    FooterIndexTracker, TempDir, AUDIO_BITS_PER_SAMPLE,
+    detect_zoom, encode_one_gop, extract_per_frame_flac, keyframe_interval_frames,
+    validate_reencode_target,
 };
 
 /// `--from-video` entry point.
@@ -289,42 +291,23 @@ pub(crate) fn run_encode_from_video(
         _ => unreachable!("mode already validated at dispatch"),
     };
 
-    let header = ZmbcHeader {
-        width: encode_width,
-        height: encode_height,
-        pixel_format: target_pf,
+    // Stamp 0 up front per the E5 spec note ("0 = streaming"
+    // sentinel) — we don't know the count until EOF. The reference
+    // path back-patches this at the end via
+    // `reconcile_written_frame_count`; the streaming path does
+    // the same.
+    let header = crate::build_header(
+        encode_width,
+        encode_height,
+        target_pf,
         compression,
         audio_codec,
-        audio_channels: if audio_codec == AudioCodec::Flac {
-            probe.audio_channels
-        } else {
-            0
-        },
-        audio_sample_rate: if audio_codec == AudioCodec::Flac {
-            probe.audio_sample_rate
-        } else {
-            0
-        },
-        framerate: probe.framerate,
-        // Stamp 0 up front per the E5 spec note ("0 = streaming"
-        // sentinel) — we don't know the count until EOF. The reference
-        // path back-patches this at the end via
-        // `reconcile_written_frame_count`; the streaming path does
-        // the same.
-        frame_count: 0,
-        flags: if emit_footer {
-            HeaderFlags::FOOTER_PRESENT
-        } else {
-            HeaderFlags::EMPTY
-        },
-        audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
-            AUDIO_BITS_PER_SAMPLE
-        } else {
-            0
-        },
-        display_aspect_ratio: auto_detect_par(encode_width, encode_height),
-        metadata_size: 0,
-    };
+        probe.audio_channels,
+        probe.audio_sample_rate,
+        probe.framerate,
+        0,
+        emit_footer,
+    );
     header
         .write(&mut writer)
         .map_err(|e| format!("write header: {e}"))?;

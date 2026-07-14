@@ -1,0 +1,354 @@
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use eframe::egui;
+use eframe::egui::Color32;
+use png::Encoder as PngEncoder;
+use zmbc_core::CompressionType;
+
+use crate::app::{PlayerApp, TIMING_WINDOW};
+
+// ── Debug dashboard rendering (F1) ────────────────────────────────────────
+
+impl PlayerApp {
+    pub(crate) fn render_debug(&self, ctx: &egui::Context) {
+        egui::Window::new("Debug Dashboard")
+            .resizable(true)
+            .default_width(320.0)
+            .show(ctx, |ui| {
+                ui.heading("Frame Info");
+                let frame = &self.frames[self.current_idx as usize];
+                ui.label(format!(
+                    "Frame index:      {}/{}",
+                    self.current_idx + 1,
+                    self.frame_count
+                ));
+                ui.label(format!("Resolution:       {}×{}", self.width, self.height));
+                ui.label(format!(
+                    "Framerate:        {} ({:.4} Hz, exact rational)",
+                    self.framerate,
+                    self.framerate.hz()
+                ));
+                ui.label(format!("BPP:              {}", self.bpp));
+                ui.label(format!(
+                    "Video payload:    {} bytes",
+                    frame.video_payload().len()
+                ));
+                ui.label(format!(
+                    "Audio payload:    {} bytes",
+                    frame.audio_payload().len()
+                ));
+                ui.label(format!(
+                    "Compression:      {} (0x{:02X})",
+                    match self.compression {
+                        CompressionType::Zlib => "Zlib",
+                        CompressionType::Zstd => "Zstd",
+                    },
+                    u8::from(self.compression),
+                ));
+
+                ui.separator();
+                ui.heading("Decode Timing");
+                if self.decode_times.is_empty() {
+                    ui.label("(no data)");
+                } else {
+                    let sum: f64 = self.decode_times.iter().sum();
+                    let count = self.decode_times.len() as f64;
+                    let avg = sum / count;
+                    let min = self
+                        .decode_times
+                        .iter()
+                        .fold(f64::INFINITY, |a, &b| a.min(b));
+                    let max = self.decode_times.iter().fold(0.0f64, |a, &b| a.max(b));
+
+                    ui.label(format!("Last:             {:.2} ms", self.last_decode_ms));
+                    ui.label(format!(
+                        "Window ({count:.0}):  avg {avg:.2}  |  min {min:.2}  |  max {max:.2} ms"
+                    ));
+
+                    let desired = egui::vec2(ui.available_width(), 40.0);
+                    let (_resp, painter) = ui.allocate_painter(desired, egui::Sense::hover());
+                    {
+                        let rect = painter.clip_rect();
+                        let w = rect.width();
+                        let h = rect.height();
+                        let scale = if max > 0.0 { h / max as f32 } else { 0.0 };
+                        let step = w / TIMING_WINDOW as f32;
+
+                        let target_ms =
+                            (1000.0 * self.framerate.den as f64) / self.framerate.num as f64;
+                        let target_y = rect.bottom() - (target_ms as f32 * scale).min(h);
+                        painter.line_segment(
+                            [
+                                egui::pos2(rect.left(), target_y),
+                                egui::pos2(rect.right(), target_y),
+                            ],
+                            egui::Stroke::new(1.0_f32, Color32::from_rgb(0, 180, 0)),
+                        );
+
+                        let mut x = rect.right() - (self.decode_times.len() as f32 * step).min(w);
+                        for &ms in self.decode_times.iter() {
+                            let bar_h = (ms as f32 * scale).min(h).max(1.0);
+                            let color = if ms > target_ms * 1.2 {
+                                Color32::from_rgb(220, 50, 50)
+                            } else {
+                                Color32::from_rgb(100, 180, 255)
+                            };
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(x, rect.bottom() - bar_h),
+                                    egui::vec2(step - 1.0, bar_h),
+                                ),
+                                0.0,
+                                color,
+                            );
+                            x += step;
+                        }
+
+                        painter.text(
+                            egui::pos2(rect.left() + 4.0, rect.top() + 2.0),
+                            egui::Align2::LEFT_TOP,
+                            format!("{:.1} ms target", target_ms),
+                            egui::FontId::proportional(10.0),
+                            Color32::from_rgb(0, 200, 0),
+                        );
+                    }
+                }
+
+                if self.bpp == 8 {
+                    ui.separator();
+                    ui.heading("Palette (256 colors)");
+                    let palette = self.decoder.palette();
+
+                    let cell = 12.0;
+                    let cols = 16;
+                    let rows = 16;
+                    let desired = egui::vec2(cell * cols as f32, cell * rows as f32);
+                    let (_resp, painter) = ui.allocate_painter(desired, egui::Sense::hover());
+                    {
+                        let base = painter.clip_rect().left_top();
+                        for i in 0..256 {
+                            let px = i * 3;
+                            let color =
+                                Color32::from_rgb(palette[px], palette[px + 1], palette[px + 2]);
+                            let col = (i % cols) as f32;
+                            let row = (i / cols) as f32;
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(base.x + col * cell, base.y + row * cell),
+                                    egui::vec2(cell, cell),
+                                ),
+                                0.0,
+                                color,
+                            );
+                        }
+                    }
+                }
+
+                ui.separator();
+                ui.heading("Bitstream Summary");
+                let total_video: usize = self.frames.iter().map(|f| f.video_payload().len()).sum();
+                let total_audio: usize = self.frames.iter().map(|f| f.audio_payload().len()).sum();
+                let total = total_video + total_audio;
+                let raw_per_frame = self.width as usize
+                    * self.height as usize
+                    * match self.bpp {
+                        8 => 1,
+                        15 | 16 => 2,
+                        24 => 3,
+                        _ => 4,
+                    };
+                let total_raw = raw_per_frame * self.frame_count as usize;
+
+                ui.label(format!("Total frames:     {}", self.frame_count));
+                ui.label(format!(
+                    "Total bytes:      {} ({:.1} KiB)",
+                    total,
+                    total as f64 / 1024.0
+                ));
+                ui.label(format!(
+                    "Video data:       {} ({:.1} KiB)",
+                    total_video,
+                    total_video as f64 / 1024.0
+                ));
+                ui.label(format!(
+                    "Audio data:       {} ({:.1} KiB)",
+                    total_audio,
+                    total_audio as f64 / 1024.0
+                ));
+                ui.label(format!(
+                    "Raw video:        {} ({:.1} KiB)",
+                    total_raw,
+                    total_raw as f64 / 1024.0
+                ));
+                ui.label(format!(
+                    "Overall ratio:    {:.1}:1",
+                    if total > 0 {
+                        total_raw as f64 / total as f64
+                    } else {
+                        0.0
+                    }
+                ));
+
+                if let Some(ref audio) = self.audio {
+                    ui.separator();
+                    ui.heading("Audio Output");
+                    let fill = audio.buffer_fill();
+                    let fill_pct = (fill * 100.0).clamp(0.0, 999.0);
+                    let underruns = audio.underrun_count();
+                    ui.label(format!("Buffer fill:      {:.0}%", fill_pct));
+                    ui.label(format!("Sample rate:      {} Hz", audio.sample_rate()));
+                    ui.label(format!("Channels:         {}", audio.channels()));
+                    ui.label(format!(
+                        "Mute state:       {}",
+                        if self.audio_enabled { "ON" } else { "OFF (M)" }
+                    ));
+                    if underruns > 0 {
+                        ui.colored_label(
+                            Color32::from_rgb(220, 50, 50),
+                            format!("Underruns:        {} samples", underruns),
+                        );
+                    } else {
+                        ui.label("Underruns:        0");
+                    }
+                }
+            });
+    }
+
+    /// Small overlay panel anchored top-right of the video quad.
+    /// Independent of the F1 Debug Dashboard — designed to coexist
+    /// with playback so you can see live state without a modal.
+    pub(crate) fn render_osd(&self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::new("osd_overlay"))
+            .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 180))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        // Use monospace-friendly sizing — egui uses
+                        // proportional by default; we lean on
+                        // FontId::monospace for col alignment.
+                        let frame_text =
+                            format!("Frame {:>5}/{}", self.current_idx + 1, self.frame_count);
+                        ui.label(egui::RichText::new(frame_text).monospace());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}×{} bpp={}",
+                                self.width, self.height, self.bpp
+                            ))
+                            .monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} ({:.2} Hz)",
+                                self.framerate,
+                                self.framerate.hz()
+                            ))
+                            .monospace(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "codec={} decode={:.1}ms",
+                                match self.compression {
+                                    CompressionType::Zlib => "Zlib",
+                                    CompressionType::Zstd => "Zstd",
+                                },
+                                self.last_decode_ms
+                            ))
+                            .monospace(),
+                        );
+                        let audio_line = match &self.audio {
+                            Some(a) => format!(
+                                "audio={}{} {}Hz",
+                                a.codec_name(),
+                                if self.audio_enabled { "" } else { "(M)" },
+                                a.sample_rate()
+                            ),
+                            None => "audio=none".to_string(),
+                        };
+                        ui.label(egui::RichText::new(audio_line).monospace());
+                    });
+            });
+    }
+
+    /// In-app "Save Frame as PNG" panel.
+    pub(crate) fn render_save_panel(&mut self, ctx: &egui::Context) {
+        let mut open = self.save_panel_open;
+        egui::Window::new("Save Frame as PNG")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(360.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("File:");
+                    ui.text_edit_singleline(&mut self.save_filename);
+                });
+                if self.save_filename.trim().is_empty() {
+                    ui.colored_label(Color32::from_rgb(220, 80, 80), "Filename is empty.");
+                    return;
+                }
+                // Append .png if the user did not.
+                let target = ensure_png_ext(&self.save_filename);
+                let path = PathBuf::from(&target);
+
+                ui.horizontal(|ui| {
+                    if ui.button(format!("💾 Save → {}", path.display())).clicked() {
+                        match write_png_rgba(&path, self.width, self.height, &self.current_rgba) {
+                            Ok(()) => {
+                                self.error_message = Some(format!("💾 saved {}", path.display()));
+                                self.save_panel_open = false;
+                            }
+                            Err(e) => {
+                                self.error_message = Some(format!("💾 save failed: {e}"));
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.save_panel_open = false;
+                    }
+                });
+
+                if let Some(p) = path.parent() {
+                    if !p.as_os_str().is_empty() && !p.exists() {
+                        ui.colored_label(
+                            Color32::from_rgb(220, 140, 60),
+                            format!("⚠ directory {} does not exist", p.display()),
+                        );
+                    }
+                }
+            });
+        self.save_panel_open = open;
+    }
+}
+
+pub(crate) fn ensure_png_ext(s: &str) -> String {
+    if s.to_ascii_lowercase().ends_with(".png") {
+        s.to_string()
+    } else {
+        format!("{s}.png")
+    }
+}
+
+pub(crate) fn write_png_rgba(
+    path: &Path,
+    width: u16,
+    height: u16,
+    rgba: &[u8],
+) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| format!("create {path:?}: {e}"))?;
+    let mut encoder = PngEncoder::new(file, width as u32, height as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("png header: {e}"))?;
+    writer
+        .write_image_data(rgba)
+        .map_err(|e| format!("png write: {e}"))?;
+    Ok(())
+}

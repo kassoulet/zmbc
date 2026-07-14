@@ -1,3 +1,5 @@
+/// <reference path="./zmbc-server-shim.d.ts" />
+
 /**
  * Wasm decoder wrapper — loads .zmbc and decodes frames via stateful API.
  *

@@ -1,0 +1,166 @@
+#![allow(clippy::doc_lazy_continuation)]
+use clap::{Parser, Subcommand};
+
+// ── CLI ────────────────────────────────────────────────────────────────────
+
+#[derive(Parser)]
+#[command(
+    name = "zmbc-encoder",
+    about = "Transcoder for creating .zmbc files (ingests video via ffmpeg + in-process FLAC)"
+)]
+pub(crate) struct Cli {
+    #[command(subcommand)]
+    pub(crate) command: Commands,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Commands {
+    /// Pack source captures into a.zmbc file.
+    Pack {
+        /// Origin video file (mp4 / mkv / avi /...). When set, the CLI
+        /// spawns `ffmpeg` and `ffprobe` and auto-detects
+        /// width / height / framerate / pixel format / audio.
+        /// Audio is encoded in-process via `flacenc`.
+        #[arg(
+            short = 'V',
+            long = "from-video",
+            value_name = "VIDEO",
+            conflicts_with = "input"
+        )]
+        from_video: Option<String>,
+
+        /// Flat binary of size-prefixed ZMBV zlib chunks (legacy / advanced;
+        /// used by unit tests). Each chunk is `[u32 LE size][payload]`.
+        /// Required unless --from-video is set.
+        #[arg(short, long, value_name = "BIN", conflicts_with = "from_video")]
+        input: Option<String>,
+
+        /// Output.zmbc path.
+        #[arg(short, long)]
+        output: String,
+
+        /// Video width in pixels. Required only with `--input`.
+        #[arg(short = 'w', long)]
+        width: Option<u16>,
+
+        /// Video height in pixels. Required only with `--input`.
+        #[arg(short = 'H', long)]
+        height: Option<u16>,
+
+        /// Framerate as ``num/den`` (e.g. ``5012/100`` for 50.12 Hz or
+        /// ``30000/1001`` for NTSC). Required only with `--input`.
+        #[arg(long, value_name = "NUM/DEN")]
+        framerate: Option<String>,
+
+        /// Flat binary of size-prefixed FLAC audio slices, each paired
+        /// one-to-one with the video frames supplied via `--input`.
+        /// Mutually exclusive with --from-video.
+        #[arg(short, long, conflicts_with = "from_video")]
+        audio: Option<String>,
+
+        /// Pixel format of the ZMBV chunks (pal8, rgb555, rgb565, rgb888, xrgb8888).
+        /// Required with `--input` (auto-detected with `--from-video`).
+        #[arg(long, value_name = "FMT", conflicts_with = "from_video")]
+        pixel_format: Option<String>,
+
+        /// Suppress audio extraction when using `--from-video`.
+        #[arg(long)]
+        no_audio: bool,
+
+        /// Force palette-8 bit depth even when the source isn't a 256-color
+        /// video. Quantizing a high-color source to 256 colors is LOSSY;
+        /// this flag is a footgun opt-in. Use only on real 8-bit captures
+        /// (e.g. DOSBox.avi recordings). Implies `--from-video`.
+        #[arg(long, conflicts_with_all = ["input", "pixel_format"], requires = "from_video")]
+        force_pal8: bool,
+
+        /// Compression mode: 0 = zlib baseline re-encode, 1 = zstd deep-packed re-encode.
+        #[arg(short = 'm', long, default_value = "0")]
+        mode: u8,
+
+        /// Suppress footer-index emission (default = on). Without the
+        /// footer, downstream consumers cannot use random-access
+        /// `seek_to_frame` on the resulting.zmbc. Useful only when the
+        /// target is pipe-to-transcode or when matching a legacy
+        /// pre-footer writer.
+        #[arg(long)]
+        no_footer_index: bool,
+
+        /// Keyframe interval in frames. For `--from-video`, `0` (default)
+        /// selects ~10 seconds (`round(10 × fps)`); `N > 0` makes every Nth
+        /// frame a keyframe. For the legacy `--input` path this overrides the
+        /// container keyframe flag with the same GOP pattern.
+        #[arg(long, value_name = "N", default_value = "0")]
+        keyframe_interval: usize,
+
+        /// Zstd compression level (0–22, default 19). 0 is mapped to 19
+        /// inside the encoder so plain `--mode 1` actually compresses tighter
+        /// than libzstd's default (level 3). Only used with --mode 1.
+        #[arg(long, default_value = "19")]
+        zstd_level: i32,
+
+        /// Generate a self-contained HTML report (input probe, output stats,
+        /// conversion stats, embedded PNG captures) to `<path>` after packing.
+        /// The flag is currently honoured only with `--from-video`; the
+        /// legacy `--input` flat-binary path is reported as not-supported in
+        /// stderr and emits no file. Captures are the first, middle, and last
+        /// frame decoded from the just-written `.zmbc` — the same PNG
+        /// encoder used by `zmbc-inspect`'s HTML reports.
+        #[arg(long, value_name = "PATH")]
+        report: Option<String>,
+    },
+
+    /// Display header info for a.zmbc file.
+    Info {
+        /// Path to the.zmbc file.
+        #[arg(short, long)]
+        input: String,
+
+        /// Number of GOP entries to display with --footer-details.
+        /// 0 (default) shows all entries.
+        #[arg(short = 'n', long, default_value_t = 0)]
+        frames: usize,
+
+        /// GOP selection mode with --footer-details: "largest" (by
+        /// block size) or "spaced" (evenly). Default: "spaced".
+        #[arg(long, default_value = "spaced")]
+        select: String,
+
+        /// Print parsed footer index — total entries, keyframe indices,
+        /// per-frame byte offsets, and the trailer's stream CRC-32C.
+        /// The CRC is also recomputed from a fresh header+frame walk
+        /// and compared against the trailer-stored value so one-shot
+        /// corruption invisible to the per-frame CRC (or to the header
+        /// alone) surfaces as a clear `[MISMATCH]` line.
+        #[arg(long)]
+        footer_details: bool,
+    },
+
+    /// Verify integrity + full decoding of a `.zmbc` file.
+    ///
+    /// Walk every container block end-to-end and exercise:
+    /// 1. **Whole-stream CRC-32C** vs footer trailer (validated at
+    ///    [`SeekableZmbcReader::new`] construction time).
+    /// 2. **Per-GOP CRC-32C** vs `(gop_video_payload ++ gop_audio_payload)`
+    ///    (validated by [`read_gop_block`] via [`next_frame`]).
+    /// 3. **Video decode** of every frame (keyframe + deltas) through
+    ///    [`ZmbzDecoder::decode_gop_atomic`] — surfaces layout /
+    ///    pixel-count / decompression-bomb issues invisible to the
+    ///    per-block CRC alone.
+    /// 4. **Audio FLAC pipeline** for every GOP — `gop_audio_payload`
+    ///    must decompress and start with `fLaC` + a valid
+    ///    STREAMINFO stub. Pure FLAC sample decode is exercised by
+    ///    the `flac_audio_pipeline_round_trip` integration test.
+    ///
+    /// Exit status: `0` if every block walks clean; `1` if any
+    /// CRC mismatch, video decode, or audio payload fails.
+    /// Designed to be the canonical pre-flight check before
+    /// shipping an archive (a torn `.zmbc` mid-write, a stale
+    /// cache, or a bit-rot on disk surfaces here with the exact
+    /// block number where decoding broke).
+    Verify {
+        /// Path to the `.zmbc` file to verify (read-only; not mutated).
+        #[arg(short, long)]
+        input: String,
+    },
+}

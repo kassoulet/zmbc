@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
-import { Decoder } from "./decoder";
+import { Decoder } from "zmbc-web-player-shared/decoder";
 
 /**
  * Integration test: decode every frame in a GOP-encoded .zmbc fixture

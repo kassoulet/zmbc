@@ -1,0 +1,676 @@
+use std::collections::VecDeque;
+use std::io::Cursor;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use claxon::FlacReader;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use zmbc_core::{AudioCodec, CompressionType};
+
+// ── Audio engine ───────────────────────────────────────────────────────────
+
+/// Manages FLAC/PCM → PCM decoding and cpal audio output via a ring buffer.
+///
+/// The ring buffer is bounded to ~2 seconds of audio to prevent unbounded
+/// memory growth on long captures. When the buffer is full, additional
+/// frame pushes are silently dropped — the decoder thread is ahead of the
+/// audio clock and will refill once the device catches up.
+pub(crate) struct AudioEngine {
+    /// PCM samples per frame (interleaved).
+    pub(crate) frame_audio: Vec<Vec<i16>>,
+    /// Shared ring buffer consumed by the cpal callback.
+    buffer: Arc<Mutex<VecDeque<i16>>>,
+    /// cpal output stream (held to keep the stream alive).
+    _stream: cpal::Stream,
+    sample_rate: u32,
+    channels: u16,
+    /// Maximum ring-buffer capacity in samples (~2 s of audio).
+    buffer_cap: usize,
+    /// Count of samples the cpal callback replaced with zero (underrun).
+    underruns: Arc<AtomicU64>,
+    /// Volume multiplier: 0..1000 integer representing 0.0..1.0.
+    /// Shared with the cpal callback so volume changes apply immediately.
+    volume: Arc<AtomicU32>,
+    /// Which audio codec was used (for status-bar display).
+    codec: AudioCodec,
+}
+
+impl AudioEngine {
+    pub(crate) fn new(
+        frames: &[zmbc_core::ContainerBlock],
+        audio_codec: AudioCodec,
+        framerate: zmbc_core::Framerate,
+        compression: CompressionType,
+        audio_sample_rate: u32,
+        audio_channels: u16,
+        verbose: bool,
+    ) -> Option<Self> {
+        match audio_codec {
+            AudioCodec::Flac => Self::new_flac(frames, framerate, compression, verbose),
+            AudioCodec::Pcm => Self::new_pcm(
+                frames,
+                framerate,
+                audio_sample_rate,
+                audio_channels,
+                verbose,
+            ),
+            _ => None,
+        }
+    }
+
+    /// PCM payload: per-frame s16le bytes. Each Frame unit contributes 1
+    /// frame audio. Each GOP unit contributes `frame_count` audio slices,
+    /// evenly split from the per-GOP continuous PCM (last slice gets
+    /// the residual samples per R.8 floor math).
+    fn new_pcm(
+        frames: &[zmbc_core::ContainerBlock],
+        framerate: zmbc_core::Framerate,
+        audio_sample_rate: u32,
+        audio_channels: u16,
+        verbose: bool,
+    ) -> Option<Self> {
+        let mut frame_audio: Vec<Vec<i16>> = Vec::new();
+        let mut cur_frame: u64 = 0;
+        if verbose {
+            eprintln!("[audio] initialising PCM audio engine");
+        }
+        // ch = channels as usize, for i16-index scaling below
+        // (matching the FLAC path's start_samples * ch pattern).
+        let ch = audio_channels as usize;
+        for block in frames {
+            let payload = block.audio_payload();
+            if payload.is_empty() {
+                let k = block.frame_count() as usize;
+                frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                cur_frame += k as u64;
+                continue;
+            }
+            let k = block.frame_count() as usize;
+            match block {
+                zmbc_core::ContainerBlock::Frame(_) => {
+                    if payload.len() % 2 != 0 {
+                        eprintln!(
+                            "PCM frame {cur_frame}: payload size {} not multiple of 2",
+                            payload.len()
+                        );
+                        frame_audio.push(Vec::new());
+                    } else {
+                        let samples: Vec<i16> = payload
+                            .chunks_exact(2)
+                            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        frame_audio.push(samples);
+                    }
+                    cur_frame += 1;
+                }
+                zmbc_core::ContainerBlock::Gop(_) => {
+                    // Use R.8 floor math for per-frame sample boundaries,
+                    // matching the FLAC decoder path.
+                    if payload.len() % 2 != 0 {
+                        eprintln!(
+                            "PCM GOP at frame {cur_frame}: payload size {} not multiple of 2",
+                            payload.len()
+                        );
+                        frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                    } else {
+                        let total_samples = payload.len() / 2;
+                        let has_rate =
+                            framerate.num != 0 && framerate.den != 0 && audio_sample_rate > 0;
+                        let gop_start = has_rate.then(|| {
+                            zmbc_core::cumulative_samples(
+                                cur_frame as usize,
+                                framerate,
+                                audio_sample_rate,
+                            )
+                        });
+                        for f in 0..k {
+                            let (start, end) = if let Some(gs) = gop_start {
+                                let s = (zmbc_core::cumulative_samples(
+                                    cur_frame as usize + f,
+                                    framerate,
+                                    audio_sample_rate,
+                                )
+                                .saturating_sub(gs)
+                                    * ch)
+                                    .min(total_samples);
+                                let e = if f == k - 1 {
+                                    total_samples
+                                } else {
+                                    (zmbc_core::cumulative_samples(
+                                        cur_frame as usize + f + 1,
+                                        framerate,
+                                        audio_sample_rate,
+                                    )
+                                    .saturating_sub(gs)
+                                        * ch)
+                                        .min(total_samples)
+                                };
+                                (s, e)
+                            } else {
+                                // No valid framerate — fall back to even-split.
+                                let ppf = total_samples / k;
+                                (
+                                    f * ppf,
+                                    if f == k - 1 {
+                                        total_samples
+                                    } else {
+                                        (f + 1) * ppf
+                                    },
+                                )
+                            };
+                            let samples: Vec<i16> = payload[start * 2..end * 2]
+                                .chunks_exact(2)
+                                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                .collect();
+                            frame_audio.push(samples);
+                        }
+                    }
+                    cur_frame += k as u64;
+                }
+                _ => {
+                    eprintln!("unknown ContainerBlock variant at frame {cur_frame} — file may be from a newer format version");
+                    let k = block.frame_count() as usize;
+                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                    cur_frame += k as u64;
+                    continue;
+                }
+            }
+        }
+        if frame_audio.iter().all(|a| a.is_empty()) {
+            return None;
+        }
+        if verbose {
+            let non_empty = frame_audio.iter().filter(|a| !a.is_empty()).count();
+            eprintln!(
+                "[audio] PCM: {non_empty}/{} frames with audio",
+                frame_audio.len()
+            );
+        }
+        Self::init_audio_output(
+            frame_audio,
+            audio_sample_rate.max(1),
+            audio_channels,
+            AudioCodec::Pcm,
+        )
+    }
+
+    /// FLAC payload: per-frame FLAC slice in legacy format; per-GOP
+    /// continuous FLAC stream in O.9b. Decode each FLAC stream
+    /// independently and split into K per-frame audio slices for GOPs.
+    ///
+    /// `compression` is the file's video compression codec. The O.9b
+    /// GOP audio payload (`gop_audio_payload`) is the
+    /// **zlib/zstd-compressed** continuous FLAC stream — the encoder
+    /// wraps it in the same compression as video. We must decompress
+    /// before handing to `claxon::FlacReader`, or FlacReader sees
+    /// zlib/zstd magic bytes (0x78 0x9C or 0x28 0xB5 0x2F 0xFD)
+    /// instead of `fLaC` and surfaces "Ill-formed FLAC stream:
+    /// invalid stream header" (the original bug, fixed here).
+    ///
+    /// legacy per-frame per-Frame blocks carry an **uncompressed** FLAC slice
+    /// (the legacy wire format), so we pass them through raw.
+    fn new_flac(
+        frames: &[zmbc_core::ContainerBlock],
+        framerate: zmbc_core::Framerate,
+        compression: CompressionType,
+        verbose: bool,
+    ) -> Option<Self> {
+        let mut frame_audio: Vec<Vec<i16>> = Vec::new();
+        let mut sample_rate: u32 = 44100;
+        let mut channels: u16 = 2;
+        let mut cur_frame: u64 = 0;
+        let mut saw_codec: bool = false;
+
+        for block in frames {
+            let payload = block.audio_payload();
+            if payload.is_empty() {
+                let k = block.frame_count() as usize;
+                frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                cur_frame += k as u64;
+                continue;
+            }
+            // Branch on block variant: GOP audio is compressed, Frame
+            // audio (legacy pre-O.9b) is raw. Both arms feed directly
+            // into the polymorphic `decode_flac_slice(impl AsRef<[u8]>)`
+            // — no per-frame Vec allocation for the raw FrameBlock
+            // path.
+            //
+            // For GopBlock we use `gop_audio_uncompressed` (from the
+            // lead-in) as the §3.2 bomb-cap for `decompress` rather
+            // than `0` (unlimited). The lead-in's declared
+            // uncompressed size is the authoritative target — a
+            // malicious .zmbc with a tiny compressed payload that
+            // decompresses to gigabytes is rejected before it can OOM
+            // the player.
+            let decode_result: Result<(Vec<i16>, u32, u16), String> = match block {
+                zmbc_core::ContainerBlock::Gop(g) => {
+                    let cap = g.audio.gop_audio_uncompressed as usize;
+                    match zmbc_core::decompress(payload, compression, cap) {
+                        Ok(d) => decode_flac_slice(&d),
+                        Err(e) => Err(format!("decompress ({compression:?}): {e}")),
+                    }
+                }
+                zmbc_core::ContainerBlock::Frame(_) => decode_flac_slice(payload),
+                _ => {
+                    eprintln!("unknown ContainerBlock variant at frame {cur_frame} — file may be from a newer format version");
+                    let k = block.frame_count() as usize;
+                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                    cur_frame += k as u64;
+                    continue;
+                }
+            };
+            match decode_result {
+                Ok((samples, sr, ch)) => {
+                    if !saw_codec {
+                        sample_rate = sr;
+                        channels = ch;
+                        saw_codec = true;
+                    }
+                    let k = block.frame_count() as usize;
+                    if k == 1 {
+                        frame_audio.push(samples);
+                    } else {
+                        // GOP: use R.8 floor math to derive per-frame
+                        // sample boundaries from the header's exact rational
+                        // framerate instead of a naive even-split.
+                        //
+                        // IMPORTANT: `samples` is the decoded FLAC stream for
+                        // *this GOP only*, so the offsets must be relative to
+                        // the start of the GOP. `cumulative_samples` returns
+                        // absolute sample counts from frame 0; subtract the
+                        // GOP's start offset to get the correct in-GOP slice.
+                        let gop_start_samples =
+                            zmbc_core::cumulative_samples(cur_frame as usize, framerate, sr);
+                        if verbose {
+                            eprintln!(
+                                "[audio] GOP at frame {cur_frame}: K={k}, {} samples, gop_start_samples={gop_start_samples}",
+                                samples.len()
+                            );
+                        }
+                        for f in 0..k {
+                            let start_samples = zmbc_core::cumulative_samples(
+                                cur_frame as usize + f,
+                                framerate,
+                                sr,
+                            )
+                            .saturating_sub(gop_start_samples);
+                            let end_samples = zmbc_core::cumulative_samples(
+                                cur_frame as usize + f + 1,
+                                framerate,
+                                sr,
+                            )
+                            .saturating_sub(gop_start_samples);
+                            let start = (start_samples * ch as usize).min(samples.len());
+                            let end = if f == k - 1 {
+                                samples.len()
+                            } else {
+                                (end_samples * ch as usize).min(samples.len())
+                            };
+                            if verbose {
+                                eprintln!(
+                                    "[audio]   frame {}: slice [{start}..{end}] ({} samples)",
+                                    cur_frame as usize + f,
+                                    end.saturating_sub(start)
+                                );
+                            }
+                            frame_audio.push(samples[start..end].to_vec());
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("FLAC decode error at frame {cur_frame}: {e}");
+                    let k = block.frame_count() as usize;
+                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                }
+            }
+            cur_frame += block.frame_count() as u64;
+        }
+
+        if frame_audio.iter().all(|a| a.is_empty()) {
+            return None;
+        }
+
+        if verbose {
+            let non_empty = frame_audio.iter().filter(|a| !a.is_empty()).count();
+            eprintln!(
+                "[audio] FLAC: {sample_rate} Hz, {channels} ch, {non_empty}/{} frames with audio",
+                frame_audio.len()
+            );
+        }
+
+        Self::init_audio_output(frame_audio, sample_rate, channels, AudioCodec::Flac)
+    }
+
+    fn init_audio_output(
+        mut frame_audio: Vec<Vec<i16>>,
+        sample_rate: u32,
+        channels: u16,
+        codec: AudioCodec,
+    ) -> Option<Self> {
+        let host = cpal::default_host();
+        let device = match host.default_output_device() {
+            Some(d) => d,
+            None => match host.output_devices() {
+                Ok(mut devices) => match devices.next() {
+                    Some(d) => d,
+                    None => {
+                        eprintln!("audio: no output device available; playing without audio");
+                        return None;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("audio: cannot enumerate devices: {e}; playing without audio");
+                    return None;
+                }
+            },
+        };
+
+        // Query the device's default output config to determine the
+        // actual sample rate the device/host will use.  If it differs
+        // from the source rate, resample the PCM data to match.
+        //
+        // When default_output_config() fails, fall back to
+        // supported_output_configs() to find the device's valid
+        // sample-rate range.  The old code blindly used the source
+        // rate here, which could open a stream at a rate the device
+        // doesn't actually support — the classic "wrong pitch" root
+        // cause when the device silently resamples or rejects it.
+        let device_rate: u32 = device.default_output_config().ok().map_or_else(
+            || {
+                let fallback = match device.supported_output_configs() {
+                    Ok(configs) => {
+                        let compatible_cfg = configs
+                            .into_iter()
+                            .find(|c| c.channels() >= channels as cpal::ChannelCount);
+                        match compatible_cfg {
+                            Some(c) => {
+                                let min = c.min_sample_rate().0;
+                                let max = c.max_sample_rate().0;
+                                // Prefer the source rate if it
+                                // falls inside the device's
+                                // supported range; if the
+                                // source rate is above the
+                                // range, prefer 44100 Hz when
+                                // supported, otherwise clamp
+                                // to min/max.
+                                if sample_rate >= min && sample_rate <= max {
+                                    sample_rate
+                                } else if sample_rate < min {
+                                    min
+                                } else if 44100 >= min && 44100 <= max {
+                                    44100
+                                } else {
+                                    max
+                                }
+                            }
+                            None => 44100,
+                        }
+                    }
+                    Err(_) => 44100,
+                };
+                if fallback != sample_rate {
+                    eprintln!(
+                        "[audio] device rate unavailable \
+                             (default_output_config failed); \
+                             using {fallback} Hz (source is {sample_rate} Hz)"
+                    );
+                }
+                fallback
+            },
+            |cfg| cfg.sample_rate().0,
+        );
+        let final_rate = if device_rate != sample_rate && device_rate > 0 {
+            eprintln!(
+                "[audio] resampling from {} Hz to {} Hz to match device",
+                sample_rate, device_rate
+            );
+            let mut resampler = Resampler::new(sample_rate, device_rate, channels);
+            for frame in frame_audio.iter_mut() {
+                if !frame.is_empty() {
+                    *frame = resampler.process(frame);
+                }
+            }
+            device_rate
+        } else {
+            sample_rate
+        };
+
+        let buffer: Arc<Mutex<VecDeque<i16>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(65536)));
+        let buffer_cap = (final_rate as usize) * (channels as usize) * 10; // ~10 s
+        let underruns: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+        let volume: Arc<AtomicU32> = Arc::new(AtomicU32::new(1000)); // 1.0 = 100%
+
+        let config = cpal::StreamConfig {
+            channels: channels as cpal::ChannelCount,
+            sample_rate: cpal::SampleRate(final_rate),
+            buffer_size: cpal::BufferSize::Default,
+        };
+
+        let buf_clone = Arc::clone(&buffer);
+        let underruns_clone = Arc::clone(&underruns);
+        let volume_clone = Arc::clone(&volume);
+        let stream = match device.build_output_stream(
+            &config,
+            move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                let mut buf = buf_clone.lock().unwrap();
+                let mut underrun_samples: u64 = 0;
+                let vol_raw = volume_clone.load(Ordering::Relaxed);
+                if vol_raw == 1000 {
+                    // Fast path: volume at 100% — no scaling needed.
+                    for sample in data.iter_mut() {
+                        match buf.pop_front() {
+                            Some(s) => *sample = s,
+                            None => {
+                                *sample = 0;
+                                underrun_samples += 1;
+                            }
+                        }
+                    }
+                } else {
+                    let vol = vol_raw as f32 / 1000.0;
+                    for sample in data.iter_mut() {
+                        match buf.pop_front() {
+                            Some(s) => *sample = (s as f32 * vol).round() as i16,
+                            None => {
+                                *sample = 0;
+                                underrun_samples += 1;
+                            }
+                        }
+                    }
+                }
+                if underrun_samples > 0 {
+                    underruns_clone.fetch_add(underrun_samples, Ordering::Relaxed);
+                }
+            },
+            |err| eprintln!("audio stream error: {err}"),
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("audio: failed to build output stream: {e}; playing without audio");
+                return None;
+            }
+        };
+
+        if let Err(e) = stream.play() {
+            eprintln!("audio: failed to start stream: {e}; playing without audio");
+            return None;
+        }
+
+        Some(Self {
+            frame_audio,
+            buffer,
+            _stream: stream,
+            sample_rate: final_rate,
+            channels,
+            buffer_cap,
+            underruns,
+            volume,
+            codec,
+        })
+    }
+
+    pub(crate) fn push_frame(&self, frame_idx: u64, speed: f64) {
+        if let Some(audio) = self.frame_audio.get(frame_idx as usize) {
+            if !audio.is_empty() {
+                let mut buf = self.buffer.lock().unwrap();
+                let available = self.buffer_cap.saturating_sub(buf.len());
+                if available > 0 {
+                    if speed == 1.0 {
+                        buf.extend(audio.iter().copied().take(available));
+                    } else {
+                        let stretched = time_stretch(audio, self.channels, speed);
+                        buf.extend(stretched.iter().copied().take(available));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.buffer.lock().unwrap().clear();
+    }
+
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    pub(crate) fn channels(&self) -> u16 {
+        self.channels
+    }
+    pub(crate) fn buffer_fill(&self) -> f64 {
+        let len = self.buffer.lock().unwrap().len();
+        len as f64 / self.buffer_cap.max(1) as f64
+    }
+    pub(crate) fn underrun_count(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
+    }
+    /// Set output volume. `vol` is clamped to 0.0..1.0 and stored as
+    /// an integer 0..1000 for lock-free atomic access from the cpal
+    /// callback. Changes take effect on the next callback tick.
+    pub(crate) fn set_volume(&self, vol: f32) {
+        let v = (vol.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        self.volume.store(v, Ordering::Relaxed);
+    }
+
+    pub(crate) fn codec_name(&self) -> &'static str {
+        match self.codec {
+            AudioCodec::Flac => "FLAC",
+            AudioCodec::Pcm => "PCM",
+            AudioCodec::Opus => "Opus",
+            _ => "?",
+        }
+    }
+}
+
+/// Decode a FLAC stream (raw or pre-decompressed) to interleaved PCM
+/// `i16` samples + the STREAMINFO sample rate + channel count.
+///
+/// Polymorphic over `impl AsRef<[u8]>` so the call site can pass either
+/// a borrowed `&[u8]` (FrameBlock raw passthrough, no allocation) or
+/// a `&Vec<u8>` (GopBlock after `decompress`). This avoids the per-frame
+/// `payload.to_vec()` allocation that would otherwise burn 600+ Vecs
+/// for a 30-fps capture.
+fn decode_flac_slice(data: impl AsRef<[u8]>) -> Result<(Vec<i16>, u32, u16), String> {
+    let mut reader =
+        FlacReader::new(Cursor::new(data.as_ref())).map_err(|e| format!("FLAC open: {e}"))?;
+    let info = reader.streaminfo();
+    let samples: Vec<i16> = reader
+        .samples()
+        .map(|s| {
+            let sample = s.map_err(|e| format!("FLAC read: {e}"))?;
+            Ok(sample.clamp(i16::MIN as i32, i16::MAX as i32) as i16)
+        })
+        .collect::<Result<Vec<i16>, String>>()?;
+    Ok((samples, info.sample_rate, info.channels as u16))
+}
+
+/// Stateful linear-interpolation resampler for interleaved i16 PCM.
+/// Carries fractional phase across frame boundaries so the total
+/// output sample count across all frames matches the ideal ratio
+/// (no per-frame floor-truncation drift).
+struct Resampler {
+    channels: usize,
+    ratio: f64, // src_rate / dst_rate
+    phase: f64, // current fractional source position
+}
+
+impl Resampler {
+    fn new(src_rate: u32, dst_rate: u32, channels: u16) -> Self {
+        Self {
+            channels: channels as usize,
+            ratio: src_rate as f64 / dst_rate as f64,
+            phase: 0.0,
+        }
+    }
+
+    /// Process one frame of interleaved i16 PCM, carrying phase
+    /// across calls.  Returns the resampled output; an empty input
+    /// returns an empty output (phase unchanged).
+    fn process(&mut self, input: &[i16]) -> Vec<i16> {
+        let src_frames = input.len() / self.channels;
+        if src_frames == 0 {
+            return Vec::new();
+        }
+        let ch = self.channels;
+        // Estimate output size and pre-allocate to avoid reallocation
+        // during the push loop.  For downsampling (ratio > 1) this is a
+        // slight over-estimate; for upsampling it's a slight under-estimate.
+        // Either way the vector amortises to the right size quickly.
+        let est = src_frames.saturating_mul(ch);
+        let mut output = Vec::with_capacity(est);
+        // `phase as usize` truncates — this is intentional: the loop
+        // condition checks the floor of the source position so we stop
+        // before sampling past the last available source sample.
+        while (self.phase as usize) < src_frames {
+            let floor = self.phase as usize;
+            let frac = self.phase - floor as f64;
+            let ceil = (floor + 1).min(src_frames - 1);
+            for c in 0..ch {
+                let a = input[floor * ch + c] as f64;
+                let b = input[ceil * ch + c] as f64;
+                output.push((a + (b - a) * frac).round() as i16);
+            }
+            self.phase += self.ratio;
+        }
+        self.phase -= src_frames as f64;
+        // Floating-point edge cases could push phase just below zero
+        // (e.g. when the subtraction and accumulation drift); the
+        // `as usize` cast would be UB on a negative float.
+        self.phase = self.phase.max(0.0);
+        output
+    }
+}
+
+/// Time-stretch interleaved i16 PCM by `speed` factor.
+/// speed 2.0 → half the samples (plays 2× faster).
+/// speed 0.5 → double the samples (plays half speed).
+/// speed 1.0 is a no-op (pass-through).
+/// Uses simple linear interpolation — good enough for preview
+/// speed changes; a production time-stretcher would use a phase
+/// vocoder or WSOLA.
+fn time_stretch(samples: &[i16], channels: u16, speed: f64) -> Vec<i16> {
+    let ch = channels as usize;
+    let src_frames = samples.len() / ch;
+    if src_frames == 0 || speed <= 0.0 {
+        return Vec::new();
+    }
+    let dst_frames = ((src_frames as f64) / speed).round() as usize;
+    if dst_frames == 0 {
+        return Vec::new();
+    }
+    let ratio = 1.0 / speed;
+    let mut out = Vec::with_capacity(dst_frames * ch);
+    for df in 0..dst_frames {
+        let src_pos = df as f64 * ratio;
+        let floor = src_pos as usize;
+        let frac = src_pos - floor as f64;
+        let ceil = (floor + 1).min(src_frames - 1);
+        for c in 0..ch {
+            let a = samples[floor * ch + c] as f64;
+            let b = samples[ceil * ch + c] as f64;
+            out.push((a + (b - a) * frac).round() as i16);
+        }
+    }
+    out
+}

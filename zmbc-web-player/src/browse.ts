@@ -4,7 +4,7 @@
 
 import { navigate } from "./router";
 import { loadManifest, ManifestEntry } from "./manifest";
-import { Decoder, ZmbcMetadata } from "./decoder";
+import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
 
 /** Lazily load a thumbnail and metadata by decoding the keyframe specified
  *  in the zmbc metadata's `thumbnail_keyframe` field (defaulting to frame 0).

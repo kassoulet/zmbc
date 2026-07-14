@@ -1,0 +1,1425 @@
+use std::collections::VecDeque;
+use std::fs::File;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use eframe::egui::{Color32, ColorImage, TextureFilter, TextureHandle, TextureOptions};
+use zmbc_core::{
+    CompressionType, Framerate, PixelFormat, SeekableZmbcReader, ZmbcHeader, ZmbzDecoder,
+};
+
+use crate::audio::AudioEngine;
+
+/// Tracks the active polished theme (Dark / Light). The current cycle
+/// is two-state (`T` key); future cycles can be expanded to add a
+/// "System" follow mode without changing the call sites.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ThemeMode {
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        }
+    }
+
+    pub(crate) fn apply(self, ctx: &egui::Context) {
+        match self {
+            ThemeMode::Dark => ctx.set_visuals(egui::Visuals::dark()),
+            ThemeMode::Light => ctx.set_visuals(egui::Visuals::light()),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "DARK",
+            ThemeMode::Light => "LIGHT",
+        }
+    }
+}
+
+// ── Application state ──────────────────────────────────────────────────────
+
+/// Keep the last N decode times (ms) for the histogram.
+pub(crate) const TIMING_WINDOW: usize = 120;
+
+/// Granular step used by PgUp / PgDn (and Shift+←/→). Tuned for
+/// 30-fps sources; visible motion at one key-tap.
+const PAGE_STEP: u64 = 10;
+
+pub(crate) struct PlayerApp {
+    /// Container blocks (`Frame` or `Gop`) collected from the file.
+    /// Each block contributes `block.frame_count()` frames; we index
+    /// by frame number via `frame_for_idx(target)` so the player
+    /// doesn't care whether the file is per-frame or per-GOP.
+    pub(crate) frames: Vec<zmbc_core::ContainerBlock>,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) bpp: u8,
+    pub(crate) pixel_format: PixelFormat,
+    pub(crate) framerate: Framerate,
+    pub(crate) compression: CompressionType,
+    /// Total number of *frames* across all container blocks —
+    /// `sum(block.frame_count())`, NOT `frames.len()` (which counts
+    /// container units).
+    pub(crate) frame_count: u64,
+    pub(crate) current_idx: u64,
+    pub(crate) current_rgba: Vec<u8>,
+    pub(crate) decoder: ZmbzDecoder,
+    pub(crate) texture: Option<TextureHandle>,
+
+    /// Frame texture for the **previous** frame, used by A/B compare.
+    /// `None` after a retreat or seek — the previous frame is no
+    /// longer recoverable without re-decoding from a keyframe, so
+    /// the half-pane just collapses until the next advance.
+    pub(crate) previous_texture: Option<TextureHandle>,
+    pub(crate) previous_rgba: Option<Vec<u8>>,
+
+    // ── playback ──
+    pub(crate) playing: bool,
+    /// Wall-clock instant when the current play-segment started
+    /// (set on play / resume / seek / speed-change / loop-wrap).
+    pub(crate) playback_start: Instant,
+    /// PTS: expected elapsed wall-clock time for the NEXT frame to
+    /// display, relative to `playback_start`.  Advances by
+    /// `frame_interval()` on each decode.  When the wall clock
+    /// catches up (`playback_start.elapsed() >= pts`), the
+    /// auto-playback loop advances the frame.
+    pub(crate) pts: Duration,
+
+    // ── seek index (container-block keyframe starts) ──
+    /// Cumulative frame indices where each keyframe-bearing unit
+    /// starts. Pre-computed at preload time so `retreat()` /
+    /// `seek_to()` can find the nearest keyframe in O(log N) and
+    /// decode forward from there.
+    pub(crate) keyframe_indices: Vec<u64>,
+
+    // ── audio ──
+    pub(crate) audio: Option<AudioEngine>,
+    /// `M` toggles. While `false` we still hold the cpal stream open
+    /// (no re-init cost on flip-back) but skip pushes and clear the
+    /// ring buffer.
+    pub(crate) audio_enabled: bool,
+    /// Output volume 0.0..1.0, surfaced as a slider in the control bar.
+    pub(crate) volume: f32,
+
+    // ── debug dashboard ──
+    pub(crate) show_debug: bool,
+    pub(crate) decode_times: VecDeque<f64>,
+    pub(crate) last_decode_ms: f64,
+
+    // ── playback options ──
+    pub(crate) speed_multiplier: f64,
+    pub(crate) loop_enabled: bool,
+
+    // ── new toggles ──
+    /// `O` — small overlay panel anchored top-right of the video
+    /// quad showing frame number, resolution, codec, decode time,
+    /// audio state. Independent of the F1 Debug Dashboard.
+    pub(crate) osd_visible: bool,
+    /// `B` — split the video quad vertically; left = current,
+    /// right = previous (when available). Divider is a 2-px line.
+    pub(crate) ab_compare: bool,
+    /// `T` — cycles Dark / Light. Applied via `ctx.set_visuals`.
+    pub(crate) theme_mode: ThemeMode,
+    /// `P` — opens the in-app save panel; path is editable.
+    pub(crate) save_panel_open: bool,
+    pub(crate) save_filename: String,
+
+    // ── verbose diagnostics ──
+    pub(crate) verbose: bool,
+
+    // ── GOP double-buffer cache (current + next GOP pre-decoded) ──
+    /// Front buffer: decoded RGBA pixel buffers for the currently-playing
+    /// GOP. Indexed by raw GOP offset (0..K-1) for O(1) per-advance.
+    pub(crate) gop_cache_front: Vec<Vec<u8>>,
+    /// Unit index of the block whose decoded frames are in the front buffer.
+    /// `usize::MAX` means the cache is invalid.
+    pub(crate) gop_cache_front_unit: usize,
+    /// Back buffer: pre-decoded pixel buffers for the next GOP, filled by
+    /// a background thread while the front buffer plays. Swapped atomically
+    /// into the front on the next GOP boundary.
+    pub(crate) gop_cache_back: Vec<Vec<u8>>,
+    /// Unit index of the block whose decoded frames are in the back buffer.
+    /// `usize::MAX` means no back buffer is ready.
+    pub(crate) gop_cache_back_unit: usize,
+    /// Handle for the background thread decoding the next GOP into the
+    /// back buffer. `None` when no decode is in flight or the decode
+    /// has already been consumed.
+    pub(crate) gop_prefetch_handle: Option<thread::JoinHandle<Option<Vec<Vec<u8>>>>>,
+    /// Number of advances satisfied by the GOP cache (cache hits).
+    pub(crate) gop_cache_hits: u64,
+    /// Number of advances that required a full GOP decode (cache misses).
+    pub(crate) gop_cache_misses: u64,
+
+    // ── error state ──
+    pub(crate) error_message: Option<String>,
+}
+
+impl PlayerApp {
+    pub(crate) fn new(
+        path: String,
+        bpp: u8,
+        header: ZmbcHeader,
+        verbose: bool,
+        cc: &eframe::CreationContext<'_>,
+    ) -> Result<Self, String> {
+        // Walk the file to preload frames using the seekable reader so
+        // we also get the footer index for fast retreat. The reader
+        // verifies CRC-32C on every block and the whole-stream CRC on
+        // construction; ChecksumMismatch is a hard open error.
+        let file =
+            File::open(Path::new(&path)).map_err(|e| format!("cannot open '{path}': {e}"))?;
+        let mut reader =
+            SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc file: {e}"))?;
+
+        // Walk all container units. Each unit may be a per-frame
+        // `FrameBlock` (pre-O.9b) or a per-GOP `GopBlock` (O.9b);
+        // the polymorphic reader abstracts the distinction.
+        let mut frames: Vec<zmbc_core::ContainerBlock> = Vec::new();
+        while let Some(block) = reader
+            .next_frame()
+            .map_err(|e| format!("read error: {e}"))?
+        {
+            frames.push(block);
+        }
+
+        // Total frames = sum of per-unit frame counts (NOT frames.len()).
+        let frame_count: u64 = frames.iter().map(|b| b.frame_count() as u64).sum();
+        if frame_count == 0 {
+            return Err("file contains no frames".into());
+        }
+
+        let audio = AudioEngine::new(
+            &frames,
+            header.audio_codec,
+            header.framerate,
+            header.compression,
+            header.audio_sample_rate,
+            header.audio_channels.into(),
+            verbose,
+        );
+
+        // Build keyframe_indices as cumulative frame offsets where each
+        // keyframe-bearing unit begins. For Frame variants every block
+        // can be a keyframe (matches the legacy <Vec<usize> of unit
+        // indices when frame_count==1 everywhere); for Gop variants
+        // each GOP pushes one entry (the GOP's first frame).
+        let mut keyframe_indices: Vec<u64> = Vec::new();
+        let mut cum: u64 = 0;
+        for block in &frames {
+            if block.is_keyframe() {
+                keyframe_indices.push(cum);
+            }
+            cum += block.frame_count() as u64;
+        }
+
+        if let Some(ref a) = audio {
+            eprintln!(
+                "Audio: {} Hz, {} ch, {} frames",
+                a.sample_rate(),
+                a.channels(),
+                a.frame_audio.iter().filter(|f| !f.is_empty()).count()
+            );
+        } else if verbose {
+            eprintln!("[audio] no audio output initialised");
+        }
+
+        let compression = header.compression;
+        let mut decoder =
+            ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+
+        // Pre-populated GOP cache (populated during first-frame decode so
+        // the first advance doesn't re-decode the entire GOP).
+        let mut gop_cache_front: Vec<Vec<u8>> = Vec::new();
+        let mut gop_cache_front_unit: usize = usize::MAX;
+
+        let t0 = Instant::now();
+        // First frame: route through the polymorphic decoder. For a GOP,
+        // only the first decoded frame is needed (every GOP opens with
+        // its keyframe).
+        let first_rgba = match &frames[0] {
+            zmbc_core::ContainerBlock::Frame(f) => decoder
+                .decode(&f.video_payload, compression)
+                .map_err(|e| format!("failed to decode first frame: {e}"))?,
+            zmbc_core::ContainerBlock::Gop(g) => {
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let decoded = decoder
+                    .decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    )
+                    .map_err(|e| format!("failed to decode first GOP: {e}"))?;
+                // Cache ALL decoded frames so advance() can index by raw
+                // GOP offset (0..K-1). Must be populated before consuming
+                // frame 0 from `decoded`.
+                gop_cache_front = decoded.iter().map(|f| f.pixels.clone()).collect();
+                gop_cache_front_unit = 0;
+                decoded
+                    .into_iter()
+                    .next()
+                    .expect("GOP decode returned zero frames")
+            }
+            // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
+            // would land here. Today only Frame and Gop are defined.
+            _ => {
+                return Err(
+                    "unknown ContainerBlock variant — file may be from a newer format version"
+                        .to_string(),
+                )
+            }
+        };
+        let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let img = ColorImage::from_rgba_unmultiplied(
+            [header.width as usize, header.height as usize],
+            &first_rgba.pixels,
+        );
+        let texture = cc.egui_ctx.load_texture(
+            "zmbv-frame",
+            img,
+            TextureOptions {
+                magnification: TextureFilter::Nearest,
+                minification: TextureFilter::Nearest,
+                ..Default::default()
+            },
+        );
+
+        let mut decode_times = VecDeque::with_capacity(TIMING_WINDOW);
+        decode_times.push_back(first_ms);
+
+        // Default `save_filename`: <stem>_frame_<N>.png next to the
+        // input. User can edit before pressing Save.
+        let stem: String = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("frame")
+            .to_string();
+        let save_filename = format!("{stem}_frame_0001.png");
+
+        // Default theme is Dark; we could later detect the system
+        // theme via cc.egui_ctx.style().visuals.dark_mode, but the
+        // immediate dark default is intentional per the polished
+        // theme direction.
+        let initial_theme = ThemeMode::Dark;
+        initial_theme.apply(&cc.egui_ctx);
+
+        let mut app = Self {
+            frames,
+            width: header.width,
+            height: header.height,
+            bpp,
+            pixel_format: header.pixel_format,
+            framerate: header.framerate,
+            compression,
+            frame_count,
+            current_idx: 0,
+            current_rgba: first_rgba.pixels,
+            decoder,
+            texture: Some(texture),
+            previous_texture: None,
+            previous_rgba: None,
+            playing: false,
+            playback_start: Instant::now(),
+            pts: Duration::ZERO,
+            keyframe_indices,
+            audio,
+            audio_enabled: true,
+            volume: 1.0,
+            show_debug: false,
+            decode_times,
+            last_decode_ms: first_ms,
+            speed_multiplier: 1.0,
+            loop_enabled: true,
+            osd_visible: false,
+            ab_compare: false,
+            theme_mode: initial_theme,
+            gop_cache_front,
+            gop_cache_front_unit,
+            gop_cache_back: Vec::new(),
+            gop_cache_back_unit: usize::MAX,
+            gop_prefetch_handle: None,
+            gop_cache_hits: 0,
+            gop_cache_misses: 0,
+            save_panel_open: false,
+            save_filename,
+            verbose,
+            error_message: None,
+        };
+        app.kick_background_decode(1);
+        Ok(app)
+    }
+
+    pub(crate) fn frame_interval(&self) -> Duration {
+        if self.framerate.num == 0 || self.framerate.den == 0 {
+            return Duration::from_secs_f64(1.0 / 30.0 / self.speed_multiplier);
+        }
+        let num = self.framerate.num as u64;
+        let den = self.framerate.den as u64;
+        let base_nanos = (1_000_000_000u64 * den + num / 2) / num;
+        let scaled_nanos =
+            (base_nanos as f64 / self.speed_multiplier.clamp(0.125, 8.0)).round() as u64;
+        Duration::from_nanos(scaled_nanos.max(1))
+    }
+
+    pub(crate) fn advance(&mut self, ctx: &egui::Context) -> bool {
+        if self.current_idx + 1 >= self.frame_count {
+            return false;
+        }
+
+        let t0 = Instant::now();
+        let target = self.current_idx + 1;
+        let (unit_idx, offset) = self.frame_for_idx(target);
+        let block = &self.frames[unit_idx];
+        let frame_rgba = match block {
+            zmbc_core::ContainerBlock::Frame(f) => {
+                match self.decoder.decode(&f.video_payload, self.compression) {
+                    Ok(df) => df.pixels,
+                    Err(e) => {
+                        self.error_message = Some(e.to_string());
+                        return false;
+                    }
+                }
+            }
+            zmbc_core::ContainerBlock::Gop(g) => {
+                // Extract GOP data (owned copies) while `block` borrows
+                // self.frames. We need owned values because the cache-miss
+                // path below will mutably borrow self.
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let gop_payload = g.video.gop_video_payload.clone();
+                let gop_uncompressed = g.video.gop_video_uncompressed;
+                let gop_keyframe = g.video.keyframe_decompressed;
+                let gop_frame_count = g.frame_count;
+                // Use cached decoded frames if we're still in the same GOP block.
+                // Cache is populated on the first advance into a GOP; subsequent
+                // advances within the same GOP index into it O(1) instead of
+                // re-decoding all K frames (the hang bug: each advance previously
+                // decoded the entire GOP via decode_gop_atomic).
+                let cache_miss =
+                    unit_idx != self.gop_cache_front_unit || self.gop_cache_front.is_empty();
+                if cache_miss {
+                    self.gop_cache_misses += 1;
+
+                    // Poll any completed background decode so the back
+                    // buffer is ready before we check for a swap.
+                    self.poll_background_decode();
+
+                    // Double-buffer: try swapping the back buffer (pre-decoded
+                    // next GOP) into the front. If the back buffer is ready
+                    // for this unit, we avoid blocking inline decode entirely.
+                    if self.gop_cache_back_unit == unit_idx && !self.gop_cache_back.is_empty() {
+                        // Swap front ↔ back atomically.
+                        self.gop_cache_front = std::mem::take(&mut self.gop_cache_back);
+                        self.gop_cache_front_unit = unit_idx;
+                        self.gop_cache_back_unit = usize::MAX;
+                        if self.verbose {
+                            eprintln!(
+                                "[video] GOP double-buffer swap: unit={unit_idx} K={} target={target}",
+                                gop_frame_count
+                            );
+                        }
+                    } else {
+                        // Back buffer not ready — inline decode (only for
+                        // the very first GOP or if the background thread
+                        // hasn't finished yet).
+                        self.decoder = ZmbzDecoder::new_with_pixel_format(
+                            self.width,
+                            self.height,
+                            self.pixel_format,
+                        );
+                        let decode_t0 = Instant::now();
+                        let frames = match self.decoder.decode_gop_atomic(
+                            &gop_payload,
+                            self.compression,
+                            gop_uncompressed,
+                            gop_keyframe,
+                            n_minus_one,
+                        ) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                self.error_message = Some(e.to_string());
+                                return false;
+                            }
+                        };
+                        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+                        self.gop_cache_front = frames.into_iter().map(|f| f.pixels).collect();
+                        self.gop_cache_front_unit = unit_idx;
+                        if self.verbose {
+                            eprintln!(
+                                "[video] GOP cache inline decode: unit={unit_idx} K={} target={target} decode={decode_ms:.2}ms cache_size={}",
+                                gop_frame_count,
+                                self.gop_cache_front.len()
+                            );
+                        }
+                    }
+                    // Kick background decode for the next GOP so it's
+                    // ready in the back buffer before the next boundary.
+                    self.kick_background_decode(unit_idx + 1);
+                } else {
+                    self.gop_cache_hits += 1;
+                    if self.verbose {
+                        eprintln!(
+                            "[video] GOP cache hit: unit={unit_idx} offset={offset} target={target}"
+                        );
+                    }
+                }
+                match self.gop_cache_front.get(offset) {
+                    Some(pixels) => pixels.clone(),
+                    None => {
+                        self.error_message = Some(format!(
+                            "GOP unit {unit_idx} (K={gop_frame_count}) has no slot {offset} for target {target}",
+                        ));
+                        return false;
+                    }
+                }
+            }
+            // ContainerBlock is #[non_exhaustive]; future wire layouts
+            // would land here. Today only Frame and Gop are defined.
+            _ => {
+                self.error_message = Some(
+                    "unknown ContainerBlock variant — file may be from a newer format version"
+                        .to_string(),
+                );
+                return false;
+            }
+        };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Capture the frame we're about to overwrite so A/B compare
+        // has something to render on the right half.
+        let prev_rgba = std::mem::replace(&mut self.current_rgba, frame_rgba);
+        self.previous_rgba = Some(prev_rgba);
+        if let Some(prev) = self.previous_rgba.as_ref() {
+            let prev_img = ColorImage::from_rgba_unmultiplied(
+                [self.width as usize, self.height as usize],
+                prev,
+            );
+            self.previous_texture = Some(ctx.load_texture(
+                "zmbv-frame-prev",
+                prev_img,
+                TextureOptions {
+                    magnification: TextureFilter::Nearest,
+                    minification: TextureFilter::Nearest,
+                    ..Default::default()
+                },
+            ));
+        }
+
+        self.current_idx = target;
+        self.error_message = None;
+        // Reset timing to "now" instead of accumulating interval offsets.
+        // Accumulation causes drift when a frame decode (e.g. GOP boundary
+        // and audio/video desync.
+        self.last_decode_ms = ms;
+        self.record_decode_time(ms);
+        self.push_current_audio();
+        if self.verbose && self.current_idx > 0 && self.current_idx.is_multiple_of(100) {
+            self.log_gop_cache_stats();
+        }
+        self.upload(ctx);
+        true
+    }
+
+    /// Map a target frame index to `(unit_idx, offset_within_unit)`. The
+    /// cumulative-frame math treats each container block's `frame_count`
+    /// uniformly so Frame (count=1) and Gop (count=K) interleave correctly.
+    pub(crate) fn frame_for_idx(&self, target: u64) -> (usize, usize) {
+        let mut cumulative: u64 = 0;
+        for (i, block) in self.frames.iter().enumerate() {
+            let count = block.frame_count() as u64;
+            if target < cumulative + count {
+                return (i, (target - cumulative) as usize);
+            }
+            cumulative += count;
+        }
+        // Past the end — clamp to the last frame of the last unit.
+        let last_idx = self.frames.len().saturating_sub(1);
+        let last_count = self
+            .frames
+            .last()
+            .map_or(1, |b| b.frame_count() as usize)
+            .saturating_sub(1);
+        (last_idx, last_count)
+    }
+
+    /// Spawn a background thread to decode the GOP block at `next_unit`
+    /// into the back buffer. On completion the thread's JoinHandle stores
+    /// the decoded pixel cache; the next `advance()` into that unit swaps
+    /// the back buffer into the front atomically (no blocking decode).
+    ///
+    /// Cancels any in-flight decode that hasn't been consumed yet.
+    pub(crate) fn kick_background_decode(&mut self, next_unit: usize) {
+        // Cancel any stale in-flight decode — we're moving to a new unit.
+        if let Some(handle) = self.gop_prefetch_handle.take() {
+            // The thread will continue running but its result will be
+            // dropped since we no longer hold the handle.
+            let _ = handle;
+        }
+        self.gop_cache_back.clear();
+        self.gop_cache_back_unit = usize::MAX;
+
+        if next_unit >= self.frames.len() {
+            return;
+        }
+        // Only prefetch GOP blocks — Frame blocks are cheap to decode.
+        let zmbc_core::ContainerBlock::Gop(g) = &self.frames[next_unit] else {
+            return;
+        };
+        let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+        let payload = g.video.gop_video_payload.clone();
+        let uncompressed = g.video.gop_video_uncompressed;
+        let keyframe_decompressed = g.video.keyframe_decompressed;
+        let compression = self.compression;
+        let width = self.width;
+        let height = self.height;
+        let pixel_format = self.pixel_format;
+        let handle = thread::spawn(move || -> Option<Vec<Vec<u8>>> {
+            let mut decoder = ZmbzDecoder::new_with_pixel_format(width, height, pixel_format);
+            let result = decoder.decode_gop_atomic(
+                &payload,
+                compression,
+                uncompressed,
+                keyframe_decompressed,
+                n_minus_one,
+            );
+            match result {
+                Ok(frames) => {
+                    let pixels: Vec<Vec<u8>> = frames.into_iter().map(|f| f.pixels).collect();
+                    Some(pixels)
+                }
+                Err(_) => None,
+            }
+        });
+        self.gop_prefetch_handle = Some(handle);
+    }
+
+    /// Check if the background decode has completed and move its result
+    /// into the back buffer. Called by advance() when it needs to swap.
+    pub(crate) fn poll_background_decode(&mut self) {
+        let Some(handle) = self.gop_prefetch_handle.take() else {
+            return;
+        };
+        if !handle.is_finished() {
+            // Not done yet — put the handle back.
+            self.gop_prefetch_handle = Some(handle);
+            return;
+        }
+        // Thread finished — collect result into back buffer.
+        if let Ok(Some(pixels)) = handle.join() {
+            self.gop_cache_back = pixels;
+            self.gop_cache_back_unit = self.gop_cache_front_unit.wrapping_add(1);
+        }
+        // If thread returned None (decode error) or join failed,
+        // back buffer stays empty and the next cache miss will
+        // inline-decode.
+    }
+
+    /// Invalidate both front and back GOP caches and cancel any in-flight
+    /// background decode. Called on seek, retreat, and loop-wrap.
+    pub(crate) fn invalidate_gop_cache(&mut self) {
+        self.gop_cache_front.clear();
+        self.gop_cache_front_unit = usize::MAX;
+        self.gop_cache_back.clear();
+        self.gop_cache_back_unit = usize::MAX;
+        if let Some(handle) = self.gop_prefetch_handle.take() {
+            // Drop the handle; the thread will finish but its result
+            // is discarded.
+            let _ = handle;
+        }
+    }
+
+    pub(crate) fn retreat(&mut self, ctx: &egui::Context) {
+        if self.current_idx == 0 {
+            return;
+        }
+        // Invalidate GOP double-buffer — we're going backwards and need to
+        // re-decode from the nearest keyframe.
+        self.invalidate_gop_cache();
+
+        let target = self.current_idx - 1;
+        // Find the cumulative-frame index of the nearest prior keyframe,
+        // rebuild decoder from that GOP start, decode forward to target.
+        let kf_cum = self
+            .keyframe_indices
+            .iter()
+            .rfind(|&&kf| kf <= target)
+            .copied()
+            .unwrap_or(0);
+        self.decoder =
+            ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
+
+        let compression = self.compression;
+        let mut current_cum: u64 = kf_cum;
+        let mut final_ms = 0.0;
+        // Walk from the keyframe's unit until we've reached `target`.
+        while current_cum <= target {
+            let (unit_idx, _off) = self.frame_for_idx(current_cum);
+            let block = &self.frames[unit_idx];
+            let block_count = block.frame_count() as u64;
+            let t0 = Instant::now();
+            match block {
+                zmbc_core::ContainerBlock::Frame(f) => {
+                    let df = self.decoder.decode(&f.video_payload, compression);
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    match df {
+                        Ok(f) if current_cum == target => {
+                            self.current_rgba = f.pixels;
+                            final_ms = ms;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.error_message = Some(format!(
+                                "decode error during retreat at frame {current_cum}: {e}"
+                            ));
+                            return;
+                        }
+                    }
+                }
+                zmbc_core::ContainerBlock::Gop(g) => {
+                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                    let dec = self.decoder.decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    );
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    match dec {
+                        Ok(frames) => {
+                            // Surface only the slot at `target`; the rest
+                            // are discarded after decoder-state reset.
+                            let slot = (target - current_cum) as usize;
+                            if let Some(f) = frames.into_iter().nth(slot) {
+                                if current_cum == target {
+                                    self.current_rgba = f.pixels;
+                                    final_ms = ms;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.error_message = Some(format!(
+                                "decode error during retreat at GOP frame {current_cum}: {e}"
+                            ));
+                            return;
+                        }
+                    }
+                }
+                _ => {
+                    self.error_message = Some(
+                        "unknown ContainerBlock variant — file may be from a newer format version"
+                            .to_string(),
+                    );
+                    return;
+                }
+            }
+            current_cum += block_count;
+        }
+        self.current_idx = target;
+        // After a retreat the "previous" frame is no longer recoverable
+        // without a fresh decode; drop it so A/B's right half stops
+        // showing a stale buffer.
+        self.previous_rgba = None;
+        self.previous_texture = None;
+        self.error_message = None;
+        self.playback_start = Instant::now();
+        self.pts = Duration::ZERO;
+        self.last_decode_ms = final_ms;
+        self.record_decode_time(final_ms);
+        // Only clear audio when paused — consistent with seek_to().
+        if !self.playing {
+            if let Some(ref audio) = self.audio {
+                audio.clear();
+            }
+        }
+        self.push_current_audio();
+        self.upload(ctx);
+    }
+
+    pub(crate) fn push_current_audio(&self) {
+        if !self.audio_enabled {
+            return;
+        }
+        if let Some(ref audio) = self.audio {
+            if self.verbose && self.current_idx.is_multiple_of(30) {
+                eprintln!(
+                    "[audio] push frame {} (buffer fill {:.0}%)",
+                    self.current_idx,
+                    audio.buffer_fill() * 100.0
+                );
+            }
+            audio.push_frame(self.current_idx, self.speed_multiplier);
+        }
+    }
+
+    pub(crate) fn seek_to(&mut self, target: u64, ctx: &egui::Context) {
+        if target >= self.frame_count || target == self.current_idx {
+            return;
+        }
+        // Invalidate GOP double-buffer — we're seeking to arbitrary frame.
+        self.invalidate_gop_cache();
+
+        // Same nearest-keyframe round-trip as retreat() — rebuild
+        // decoder from the keyframe unit and decode forward to target.
+        let kf_cum = self
+            .keyframe_indices
+            .iter()
+            .rfind(|&&kf| kf <= target)
+            .copied()
+            .unwrap_or(0);
+        self.decoder =
+            ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
+        let compression = self.compression;
+
+        let mut current_cum: u64 = kf_cum;
+        let mut final_ms = 0.0;
+        while current_cum <= target {
+            let (unit_idx, _off) = self.frame_for_idx(current_cum);
+            let block = &self.frames[unit_idx];
+            let block_count = block.frame_count() as u64;
+            let t0 = Instant::now();
+            match block {
+                zmbc_core::ContainerBlock::Frame(f) => {
+                    let df = self.decoder.decode(&f.video_payload, self.compression);
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    match df {
+                        Ok(f) if current_cum == target => {
+                            self.current_rgba = f.pixels;
+                            final_ms = ms;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.error_message = Some(format!(
+                                "decode error during seek at frame {current_cum}: {e}"
+                            ));
+                            return;
+                        }
+                    }
+                    let _ = compression;
+                }
+                zmbc_core::ContainerBlock::Gop(g) => {
+                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                    let dec = self.decoder.decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        self.compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    );
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    match dec {
+                        Ok(frames) => {
+                            let slot = (target - current_cum) as usize;
+                            if let Some(f) = frames.into_iter().nth(slot) {
+                                if current_cum == target {
+                                    self.current_rgba = f.pixels;
+                                    final_ms = ms;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.error_message = Some(format!(
+                                "decode error during seek at GOP frame {current_cum}: {e}"
+                            ));
+                            return;
+                        }
+                    }
+                    let _ = compression;
+                }
+                _ => {
+                    self.error_message = Some(
+                        "unknown ContainerBlock variant — file may be from a newer format version"
+                            .to_string(),
+                    );
+                    return;
+                }
+            }
+            current_cum += block_count;
+        }
+        self.current_idx = target;
+        self.previous_rgba = None;
+        self.previous_texture = None;
+        self.error_message = None;
+        self.playback_start = Instant::now();
+        self.pts = Duration::ZERO;
+        self.last_decode_ms = final_ms;
+        self.record_decode_time(final_ms);
+        // Always clear the audio ring buffer on seek — stale
+        // samples from the previous position would play at the
+        // wrong time, especially when seeking while playing.
+        if let Some(ref audio) = self.audio {
+            audio.clear();
+        }
+        self.push_current_audio();
+        self.upload(ctx);
+    }
+
+    /// Step ±`n` frames. `n > 0` = forward, `n < 0` = backward. Bails
+    /// at the stream boundaries without error. Pauses auto-playback
+    /// since stepping is a manual interaction.
+    pub(crate) fn step_n(&mut self, n: i64, ctx: &egui::Context) {
+        if n == 0 {
+            return;
+        }
+        self.playing = false;
+        if self.audio_enabled {
+            if let Some(ref audio) = self.audio {
+                audio.clear();
+            }
+        }
+        if n > 0 {
+            // advance() bails at end-of-stream, so no extra cap here —
+            // capping would only mask how the eframe catch-up loop
+            // chains.
+            for _ in 0..(n as u64) {
+                if !self.advance(ctx) {
+                    break;
+                }
+            }
+        } else {
+            let abs = n.unsigned_abs().min(self.current_idx);
+            for _ in 0..abs {
+                if self.current_idx == 0 {
+                    break;
+                }
+                self.retreat(ctx);
+            }
+        }
+    }
+
+    pub(crate) fn record_decode_time(&mut self, ms: f64) {
+        self.decode_times.push_back(ms);
+        if self.decode_times.len() > TIMING_WINDOW {
+            self.decode_times.pop_front();
+        }
+    }
+
+    /// Print a verbose summary of GOP cache performance. Called periodically
+    /// during playback and at loop boundaries so diagnostics are visible
+    /// without requiring a clean shutdown hook.
+    pub(crate) fn log_gop_cache_stats(&self) {
+        if !self.verbose {
+            return;
+        }
+        let total = self.gop_cache_hits + self.gop_cache_misses;
+        if total == 0 {
+            return;
+        }
+        let hit_pct = (self.gop_cache_hits as f64 / total as f64) * 100.0;
+        eprintln!(
+            "[video] GOP cache stats: hits={} misses={} total={} hit_rate={hit_pct:.1}%",
+            self.gop_cache_hits, self.gop_cache_misses, total
+        );
+    }
+
+    pub(crate) fn upload(&mut self, ctx: &egui::Context) {
+        let img = ColorImage::from_rgba_unmultiplied(
+            [self.width as usize, self.height as usize],
+            &self.current_rgba,
+        );
+        let handle = ctx.load_texture(
+            "zmbv-frame",
+            img,
+            TextureOptions {
+                magnification: TextureFilter::Nearest,
+                minification: TextureFilter::Nearest,
+                ..Default::default()
+            },
+        );
+        self.texture = Some(handle);
+    }
+}
+
+// ── egui integration ───────────────────────────────────────────────────────
+
+impl eframe::App for PlayerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // ── keyboard ──
+        ctx.input(|i| {
+            // Mutually-exclusive modifiers handled per key. Holding
+            // Shift makes ←/→ step ±PAGE_STEP instead of ±1.
+            let shift = i.modifiers.shift;
+
+            if i.key_pressed(egui::Key::F1) {
+                self.show_debug = !self.show_debug;
+            }
+            if i.key_pressed(egui::Key::F11) || i.key_pressed(egui::Key::F) {
+                let fs = ctx.input(|inp| inp.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+            }
+            if i.key_pressed(egui::Key::Space) {
+                self.playing = !self.playing;
+                self.playback_start = Instant::now();
+                self.pts = Duration::ZERO;
+                if !self.playing && self.audio_enabled {
+                    if let Some(ref audio) = self.audio {
+                        audio.clear();
+                    }
+                }
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                if shift {
+                    self.step_n(PAGE_STEP as i64, ctx);
+                } else {
+                    self.playing = false;
+                    if self.audio_enabled {
+                        if let Some(ref audio) = self.audio {
+                            audio.clear();
+                        }
+                    }
+                    self.advance(ctx);
+                }
+            }
+            if i.key_pressed(egui::Key::ArrowLeft) && !self.keyframe_indices.is_empty() {
+                if shift {
+                    self.step_n(-(PAGE_STEP as i64), ctx);
+                } else {
+                    self.playing = false;
+                    self.retreat(ctx);
+                }
+            }
+            if i.key_pressed(egui::Key::PageUp) {
+                self.step_n(PAGE_STEP as i64, ctx);
+            }
+            if i.key_pressed(egui::Key::PageDown) && !self.keyframe_indices.is_empty() {
+                self.step_n(-(PAGE_STEP as i64), ctx);
+            }
+            if i.key_pressed(egui::Key::Home) && !self.keyframe_indices.is_empty() {
+                self.playing = false;
+                self.seek_to(0, ctx);
+            }
+            if i.key_pressed(egui::Key::End) && !self.keyframe_indices.is_empty() {
+                self.playing = false;
+                self.seek_to(self.frame_count.saturating_sub(1), ctx);
+            }
+            if i.key_pressed(egui::Key::L) {
+                self.loop_enabled = !self.loop_enabled;
+            }
+            if i.key_pressed(egui::Key::Num1) {
+                self.speed_multiplier = 0.5;
+                self.playback_start = Instant::now();
+                self.pts = Duration::ZERO;
+                if let Some(ref audio) = self.audio {
+                    audio.clear();
+                }
+            }
+            if i.key_pressed(egui::Key::Num2) {
+                self.speed_multiplier = 1.0;
+                self.playback_start = Instant::now();
+                self.pts = Duration::ZERO;
+                if let Some(ref audio) = self.audio {
+                    audio.clear();
+                }
+            }
+            if i.key_pressed(egui::Key::Num3) {
+                self.speed_multiplier = 2.0;
+                self.playback_start = Instant::now();
+                self.pts = Duration::ZERO;
+                if let Some(ref audio) = self.audio {
+                    audio.clear();
+                }
+            }
+            if i.key_pressed(egui::Key::Num4) {
+                self.speed_multiplier = 4.0;
+                self.playback_start = Instant::now();
+                self.pts = Duration::ZERO;
+                if let Some(ref audio) = self.audio {
+                    audio.clear();
+                }
+            }
+
+            // ── new toggles ──
+            if i.key_pressed(egui::Key::M) {
+                self.audio_enabled = !self.audio_enabled;
+                if !self.audio_enabled {
+                    if let Some(ref audio) = self.audio {
+                        audio.clear();
+                    }
+                }
+            }
+            if i.key_pressed(egui::Key::O) {
+                self.osd_visible = !self.osd_visible;
+            }
+            if i.key_pressed(egui::Key::B) {
+                self.ab_compare = !self.ab_compare;
+                if !self.ab_compare {
+                    // Free the GL texture when leaving A/B mode so
+                    // the right pane collapses on the next draw.
+                    self.previous_texture = None;
+                    self.previous_rgba = None;
+                }
+            }
+            if i.key_pressed(egui::Key::T) {
+                self.theme_mode = self.theme_mode.next();
+                self.theme_mode.apply(ctx);
+            }
+            if i.key_pressed(egui::Key::P) {
+                self.save_panel_open = true;
+            }
+        });
+
+        // ── auto-playback ──
+        if self.playing {
+            let interval = self.frame_interval();
+
+            while self.playing && self.playback_start.elapsed() >= self.pts {
+                if self.advance(ctx) {
+                    self.pts += interval;
+                } else {
+                    if self.loop_enabled {
+                        self.current_idx = 0;
+                        // After a loop-wrap, drop the "previous" —
+                        // it referred to the tail of the prior pass.
+                        self.previous_rgba = None;
+                        self.previous_texture = None;
+                        // Invalidate GOP double-buffer — restarting from frame 0.
+                        self.log_gop_cache_stats();
+                        self.invalidate_gop_cache();
+                        let compression = self.compression;
+                        self.decoder = ZmbzDecoder::new_with_pixel_format(
+                            self.width,
+                            self.height,
+                            self.pixel_format,
+                        );
+                        let t0 = Instant::now();
+                        // Dispatch correctly for GOP vs Frame (the polymorphic
+                        // video_payload() + single-frame decode() path doesn't
+                        // work for GOP blocks — it would feed the entire GOP's
+                        // compressed stream to decode(), hitting the §3.2 bomb
+                        // cap or producing garbled pixels).
+                        let frame = match &self.frames[0] {
+                            zmbc_core::ContainerBlock::Frame(f) => self
+                                .decoder
+                                .decode(&f.video_payload, compression)
+                                .map_err(|e| format!("decode error on loop: {e}")),
+                            zmbc_core::ContainerBlock::Gop(g) => {
+                                let n_minus_one =
+                                    (g.frame_count as u32).saturating_sub(1);
+                                let frames =
+                                    self.decoder.decode_gop_atomic(
+                                        &g.video.gop_video_payload,
+                                        compression,
+                                        g.video.gop_video_uncompressed,
+                                        g.video.keyframe_decompressed,
+                                        n_minus_one,
+                                    );
+                                // Cache the decoded frames for subsequent advances.
+                                if let Ok(f) = &frames {
+                                    let rgbs: Vec<Vec<u8>> =
+                                        f.iter().map(|df| df.pixels.clone()).collect();
+                                    self.gop_cache_front = rgbs;
+                                    self.gop_cache_front_unit = 0;
+                                }
+                                frames
+                                    .map(|f| {
+                                        f.into_iter()
+                                            .next()
+                                            .expect("GOP decode returned zero frames")
+                                    })
+                                    .map_err(|e| format!("decode error on loop: {e}"))
+                            }
+                            _ => Err(
+                                "unknown ContainerBlock variant — file may be from a newer format version"
+                                    .to_string(),
+                            ),
+                        };
+                        let frame = match frame {
+                            Ok(f) => f,
+                            Err(e) => {
+                                self.error_message = Some(e);
+                                self.playing = false;
+                                return;
+                            }
+                        };
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        self.current_rgba = frame.pixels;
+                        self.playback_start = Instant::now();
+                        self.pts = Duration::ZERO;
+                        self.last_decode_ms = ms;
+                        self.record_decode_time(ms);
+                        if self.audio_enabled {
+                            if let Some(ref audio) = self.audio {
+                                audio.clear();
+                                audio.push_frame(0, 1.0);
+                            }
+                        }
+                        self.upload(ctx);
+                    } else {
+                        self.playing = false;
+                    }
+                    break;
+                }
+            }
+
+            let next_due = self
+                .playback_start
+                .checked_add(self.pts)
+                .unwrap_or(Instant::now());
+            let remaining = next_due
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO);
+            ctx.request_repaint_after(remaining);
+        }
+
+        // ── overlays ──
+        if self.show_debug {
+            self.render_debug(ctx);
+        }
+        if self.osd_visible {
+            self.render_osd(ctx);
+        }
+        if self.save_panel_open {
+            self.render_save_panel(ctx);
+        }
+
+        // ── main UI ──
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // ── video quad (optionally split A/B) ──
+            match (self.ab_compare, self.texture.as_ref(), self.previous_texture.as_ref()) {
+                (true, Some(cur), Some(prev)) => {
+                    let available = ui.available_size_before_wrap();
+                    let total_w = available.x;
+                    let total_h = available.y - 32.0 - 44.0; // reserve status + scrub rows
+                    let scale = (total_w * 0.5 / self.width as f32)
+                        .min(total_h / self.height as f32)
+                        .floor()
+                        .max(1.0);
+                    let pane_w = self.width as f32 * scale;
+                    let pane_h = self.height as f32 * scale;
+                    let gap = 2.0;
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((total_h - pane_h) / 2.0).max(0.0));
+                        ui.horizontal(|ui| {
+                            ui.image(egui::ImageSource::Texture(
+                                egui::load::SizedTexture::new(
+                                    cur.id(),
+                                    egui::vec2(pane_w, pane_h),
+                                ),
+                            ));
+                            // Vertical divider
+                            let (_id, painter) = ui.allocate_painter(
+                                egui::vec2(gap, pane_h),
+                                egui::Sense::hover(),
+                            );
+                            let rect = painter.clip_rect();
+                            painter.rect_filled(
+                                rect,
+                                0.0,
+                                Color32::from_rgb(120, 180, 240),
+                            );
+                            ui.image(egui::ImageSource::Texture(
+                                egui::load::SizedTexture::new(
+                                    prev.id(),
+                                    egui::vec2(pane_w, pane_h),
+                                ),
+                            ));
+                        });
+                        // Tiny labels under each half
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("A  (frame {})", self.current_idx + 1))
+                                    .color(Color32::from_rgb(110, 190, 240))
+                                    .monospace(),
+                            );
+                            ui.add_space(pane_w - 60.0);
+                            ui.label(
+                                egui::RichText::new("B  (previous)".to_string())
+                                    .color(Color32::from_rgb(110, 190, 240))
+                                    .monospace(),
+                            );
+                        });
+                    });
+                }
+                _ => {
+                    // Single-pane render (default + the A/B-with-no-previous path)
+                    if let Some(ref tex) = self.texture {
+                        let available = ui.available_size();
+                        let reserve_h = if self.ab_compare { 16.0 } else { 0.0 };
+                        let total_h = available.y - 32.0 - 44.0 - reserve_h;
+                        let scale = (available.x / self.width as f32)
+                            .min(total_h / self.height as f32)
+                            .floor()
+                            .max(1.0);
+                        let w = self.width as f32 * scale;
+                        let h = self.height as f32 * scale;
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(((total_h - h) / 2.0).max(0.0));
+                            ui.image(egui::ImageSource::Texture(
+                                egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h)),
+                            ));
+                            if self.ab_compare {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "A = current;  B = previous (waiting for next step)",
+                                    )
+                                    .italics()
+                                    .color(Color32::from_rgb(160, 160, 170)),
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+
+            ui.separator();
+
+            // ── scrub bar ──
+            let can_seek = !self.keyframe_indices.is_empty();
+            let mut scrub_target = self.current_idx;
+            ui.horizontal(|ui| {
+                ui.label("⏱");
+                let slider = egui::Slider::new(
+                    &mut scrub_target,
+                    0..=self.frame_count.saturating_sub(1),
+                )
+                .text("frame")
+                .trailing_fill(true);
+                let response = if can_seek {
+                    ui.add_sized([ui.available_width() - 80.0, 40.0], slider)
+                } else {
+                    ui.add_enabled(false, slider)
+                };
+                if can_seek && response.changed() {
+                    self.seek_to(scrub_target, ctx);
+                }
+                ui.label(format!(
+                    "{}/{}",
+                    self.current_idx.saturating_add(1),
+                    self.frame_count
+                ));
+            });
+
+            // ── control row + polished status bar ──
+            ui.horizontal(|ui| {
+                let play_label = if self.playing {
+                    "⏸ Pause"
+                } else {
+                    "▶ Play"
+                };
+                if ui.button(play_label).clicked() {
+                    self.playing = !self.playing;
+                    self.playback_start = Instant::now();
+                    self.pts = Duration::ZERO;
+                    if !self.playing && self.audio_enabled {
+                        if let Some(ref audio) = self.audio {
+                            audio.clear();
+                        }
+                    }
+                }
+
+                if ui.button("◀ Prev").clicked() {
+                    self.playing = false;
+                    self.retreat(ctx);
+                }
+                if ui.button("Next ▶").clicked() {
+                    self.playing = false;
+                    if self.audio_enabled {
+                        if let Some(ref audio) = self.audio {
+                            audio.clear();
+                        }
+                    }
+                    self.advance(ctx);
+                }
+                if ui.button(format!("−{PAGE_STEP}")).clicked() {
+                    self.step_n(-(PAGE_STEP as i64), ctx);
+                }
+                if ui.button(format!("+{PAGE_STEP}")).clicked() {
+                    self.step_n(PAGE_STEP as i64, ctx);
+                }
+                if ui.button(if self.audio_enabled { "🔊" } else { "🔇" }).clicked() {
+                    self.audio_enabled = !self.audio_enabled;
+                    if !self.audio_enabled {
+                        if let Some(ref audio) = self.audio {
+                            audio.clear();
+                        }
+                    }
+                }
+                if self.audio.is_some() {
+                    let mut vol = self.volume;
+                    let pct = (vol * 100.0).round() as u8;
+                    let slider = egui::Slider::new(&mut vol, 0.0..=1.0)
+                        .text(format!("Vol {pct}%"))
+                        .trailing_fill(true);
+                    if ui.add_sized([96.0, 20.0], slider).changed() {
+                        self.volume = vol;
+                        if let Some(ref audio) = self.audio {
+                            audio.set_volume(vol);
+                        }
+                    }
+                }
+                if ui.button(if self.osd_visible { "OSD ✓" } else { "OSD" }).clicked() {
+                    self.osd_visible = !self.osd_visible;
+                }
+                if ui.button(if self.ab_compare { "A/B ✓" } else { "A/B" }).clicked() {
+                    self.ab_compare = !self.ab_compare;
+                    if !self.ab_compare {
+                        self.previous_texture = None;
+                        self.previous_rgba = None;
+                    }
+                }
+                if ui.button("💾 PNG").clicked() {
+                    // The panel was initialised with `<stem>_frame_NNNN.png`
+                    // in `PlayerApp::new()`; do not clobber whatever the
+                    // user has already typed. If the user wants the
+                    // frame-number convention refreshed they can edit
+                    // the field.
+                    self.save_panel_open = true;
+                }
+
+                ui.separator();
+
+                let audio_str = if let Some(ref a) = self.audio {
+                    format!(
+                        " {}{}",
+                        a.codec_name(),
+                        if self.audio_enabled { "" } else { " (muted)" }
+                    )
+                } else {
+                    String::new()
+                };
+                let debug_str = if self.show_debug {
+                    "  [F1 debug ON]"
+                } else {
+                    ""
+                };
+                let error_str = self
+                    .error_message
+                    .as_deref()
+                    .map(|e| format!("  {e}"))
+                    .unwrap_or_default();
+                let loop_str = if self.loop_enabled { " 🔁" } else { "" };
+                let speed_str = if (self.speed_multiplier - 1.0).abs() > 0.01 {
+                    format!(" {:.1}x", self.speed_multiplier)
+                } else {
+                    String::new()
+                };
+                ui.label(format!(
+                    "Frame {}/{}  |  {}×{}  |  bpp={}  |  {} ({:.4} Hz){}  |  decode {:.1} ms{}{}{}{}  ·  [{}]",
+                    self.current_idx.saturating_add(1),
+                    self.frame_count,
+                    self.width,
+                    self.height,
+                    self.bpp,
+                    self.framerate,
+                    self.framerate.hz(),
+                    audio_str,
+                    self.last_decode_ms,
+                    loop_str,
+                    speed_str,
+                    debug_str,
+                    error_str,
+                    self.theme_mode.label(),
+                ));
+            });
+        });
+    }
+}

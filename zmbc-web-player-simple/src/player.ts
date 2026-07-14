@@ -2,9 +2,9 @@
  * zmbv.tv web player — state machine tying the decoder, renderer, and UI.
  */
 
-import { Decoder, HeaderInfo } from "./decoder";
-import { Renderer } from "./renderer";
-import { CRTPreset } from "./shaders";
+import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
+import { Renderer } from "zmbc-web-player-shared/renderer";
+import { CRTPreset } from "zmbc-web-player-shared/shaders";
 import JSZip from "jszip";
 
 // ── Audio ─────────────────────────────────────────────────────────────

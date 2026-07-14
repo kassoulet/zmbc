@@ -13,7 +13,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "zmbc-server": "file:./pkg"
+    "zmbc-server": "file:./pkg",
+    "zmbc-web-player-shared": "file:../zmbc-web-player-shared"
   },
   "devDependencies": {
     "@types/node": "^26.1.1",

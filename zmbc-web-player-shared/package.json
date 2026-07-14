@@ -1,0 +1,14 @@
+{
+  "name": "zmbc-web-player-shared",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    "./decoder": "./src/decoder.ts",
+    "./shaders": "./src/shaders.ts",
+    "./renderer": "./src/renderer.ts"
+  },
+  "devDependencies": {
+    "typescript": "^7.0"
+  }
+}
