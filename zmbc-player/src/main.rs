@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -292,6 +292,9 @@ struct AudioEngine {
     buffer_cap: usize,
     /// Count of samples the cpal callback replaced with zero (underrun).
     underruns: Arc<AtomicU64>,
+    /// Volume multiplier: 0..1000 integer representing 0.0..1.0.
+    /// Shared with the cpal callback so volume changes apply immediately.
+    volume: Arc<AtomicU32>,
     /// Which audio codec was used (for status-bar display).
     codec: AudioCodec,
 }
@@ -700,6 +703,7 @@ impl AudioEngine {
             Arc::new(Mutex::new(VecDeque::with_capacity(65536)));
         let buffer_cap = (final_rate as usize) * (channels as usize) * 10; // ~10 s
         let underruns: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+        let volume: Arc<AtomicU32> = Arc::new(AtomicU32::new(1000)); // 1.0 = 100%
 
         let config = cpal::StreamConfig {
             channels: channels as cpal::ChannelCount,
@@ -709,17 +713,33 @@ impl AudioEngine {
 
         let buf_clone = Arc::clone(&buffer);
         let underruns_clone = Arc::clone(&underruns);
+        let volume_clone = Arc::clone(&volume);
         let stream = match device.build_output_stream(
             &config,
             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                 let mut buf = buf_clone.lock().unwrap();
                 let mut underrun_samples: u64 = 0;
-                for sample in data.iter_mut() {
-                    match buf.pop_front() {
-                        Some(s) => *sample = s,
-                        None => {
-                            *sample = 0;
-                            underrun_samples += 1;
+                let vol_raw = volume_clone.load(Ordering::Relaxed);
+                if vol_raw == 1000 {
+                    // Fast path: volume at 100% — no scaling needed.
+                    for sample in data.iter_mut() {
+                        match buf.pop_front() {
+                            Some(s) => *sample = s,
+                            None => {
+                                *sample = 0;
+                                underrun_samples += 1;
+                            }
+                        }
+                    }
+                } else {
+                    let vol = vol_raw as f32 / 1000.0;
+                    for sample in data.iter_mut() {
+                        match buf.pop_front() {
+                            Some(s) => *sample = (s as f32 * vol).round() as i16,
+                            None => {
+                                *sample = 0;
+                                underrun_samples += 1;
+                            }
                         }
                     }
                 }
@@ -750,6 +770,7 @@ impl AudioEngine {
             channels,
             buffer_cap,
             underruns,
+            volume,
             codec,
         })
     }
@@ -788,6 +809,14 @@ impl AudioEngine {
     fn underrun_count(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
     }
+    /// Set output volume. `vol` is clamped to 0.0..1.0 and stored as
+    /// an integer 0..1000 for lock-free atomic access from the cpal
+    /// callback. Changes take effect on the next callback tick.
+    fn set_volume(&self, vol: f32) {
+        let v = (vol.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        self.volume.store(v, Ordering::Relaxed);
+    }
+
     fn codec_name(&self) -> &'static str {
         match self.codec {
             AudioCodec::Flac => "FLAC",
@@ -972,6 +1001,8 @@ struct PlayerApp {
     /// (no re-init cost on flip-back) but skip pushes and clear the
     /// ring buffer.
     audio_enabled: bool,
+    /// Output volume 0.0..1.0, surfaced as a slider in the control bar.
+    volume: f32,
 
     // ── debug dashboard ──
     show_debug: bool,
@@ -1198,6 +1229,7 @@ impl PlayerApp {
             keyframe_indices,
             audio,
             audio_enabled: true,
+            volume: 1.0,
             show_debug: false,
             decode_times,
             last_decode_ms: first_ms,
@@ -2377,7 +2409,7 @@ impl eframe::App for PlayerApp {
                 (true, Some(cur), Some(prev)) => {
                     let available = ui.available_size_before_wrap();
                     let total_w = available.x;
-                    let total_h = available.y - 32.0 - 30.0; // reserve status + scrub rows
+                    let total_h = available.y - 32.0 - 44.0; // reserve status + scrub rows
                     let scale = (total_w * 0.5 / self.width as f32)
                         .min(total_h / self.height as f32)
                         .floor()
@@ -2433,7 +2465,7 @@ impl eframe::App for PlayerApp {
                     if let Some(ref tex) = self.texture {
                         let available = ui.available_size();
                         let reserve_h = if self.ab_compare { 16.0 } else { 0.0 };
-                        let total_h = available.y - 32.0 - 30.0 - reserve_h;
+                        let total_h = available.y - 32.0 - 44.0 - reserve_h;
                         let scale = (available.x / self.width as f32)
                             .min(total_h / self.height as f32)
                             .floor()
@@ -2473,7 +2505,7 @@ impl eframe::App for PlayerApp {
                 .text("frame")
                 .trailing_fill(true);
                 let response = if can_seek {
-                    ui.add_sized([ui.available_width() - 80.0, 28.0], slider)
+                    ui.add_sized([ui.available_width() - 80.0, 40.0], slider)
                 } else {
                     ui.add_enabled(false, slider)
                 };
@@ -2529,6 +2561,19 @@ impl eframe::App for PlayerApp {
                     if !self.audio_enabled {
                         if let Some(ref audio) = self.audio {
                             audio.clear();
+                        }
+                    }
+                }
+                if self.audio.is_some() {
+                    let mut vol = self.volume;
+                    let pct = (vol * 100.0).round() as u8;
+                    let slider = egui::Slider::new(&mut vol, 0.0..=1.0)
+                        .text(format!("Vol {pct}%"))
+                        .trailing_fill(true);
+                    if ui.add_sized([96.0, 20.0], slider).changed() {
+                        self.volume = vol;
+                        if let Some(ref audio) = self.audio {
+                            audio.set_volume(vol);
                         }
                     }
                 }
@@ -2657,6 +2702,7 @@ mod tests {
             keyframe_indices,
             audio: None,
             audio_enabled: false,
+            volume: 1.0,
             show_debug: false,
             decode_times: VecDeque::with_capacity(TIMING_WINDOW),
             last_decode_ms: 0.0,
