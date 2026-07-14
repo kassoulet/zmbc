@@ -447,7 +447,7 @@ fn render_output_section(output: &OutputStats) -> String {
 
 fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     let mut out = String::new();
-    out.push_str("<h2 id=\"per-gop\">Per-GOP Frame Size</h2>\n");
+    out.push_str("<h2 id=\"per-gop\">Per-GOP size</h2>\n");
     out.push_str("<p class=\"legend\">Per-GOP video size divided by the GOP's frame count, derived from each GopBlock lead-in. The trailing GOP often has a different frame count than the rest, so the per-GOP lead-in read is used (NOT the wrong ceiling-div derivation <code>declared_frames / entries.len()</code>).</p>\n");
 
     // ── Aggregate stats table ──────────────────────────────────────────────
@@ -910,7 +910,6 @@ const STYLE: &str = r#"<style>
 :root { color-scheme: light dark; }
 body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1160px; padding: 0 1rem;
        background: #fff; color: #111; }
-@media (prefers-color-scheme: dark) { body { background: #16181d; color: #e8e8e8; } }
 h1 { margin-bottom: 0.2rem; }
 .subtitle { color: #888; margin-top: 0; font-family: monospace; }
 nav { margin: 1rem 0; }
@@ -945,6 +944,7 @@ code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; font-fam
 .chart-mean-label { font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
                     font-size: 10px; fill: #d44; }
 @media (prefers-color-scheme: dark) {
+  body { background: #16181d; color: #e8e8e8; }
   table.gop-table th { color: #aaa; background: #2224; }
   .chart-bar { fill: #6a98e8; }
   .chart-bar:hover { fill: #8ab8ff; stroke: #6a98e8; }
@@ -1336,10 +1336,7 @@ mod tests {
         let mut ctx = make_full_layout_ctx();
         ctx.output.per_gop_stats = vec![];
         let html = render_report_html(&ctx);
-        assert!(
-            !html.contains("Per-GOP Frame Size"),
-            "empty: section suppressed"
-        );
+        assert!(!html.contains("Per-GOP size"), "empty: section suppressed");
         assert!(
             !html.contains("href=\"#per-gop\""),
             "empty: nav link suppressed"
@@ -1352,10 +1349,7 @@ mod tests {
             zmbc_core::GopStat::new(123, 9_000), // trailing GOP, smaller
         ];
         let html = render_report_html(&ctx);
-        assert!(
-            html.contains("Per-GOP Frame Size"),
-            "non-empty: section present"
-        );
+        assert!(html.contains("Per-GOP size"), "non-empty: section present");
         assert!(
             html.contains("href=\"#per-gop\""),
             "non-empty: nav link present"
