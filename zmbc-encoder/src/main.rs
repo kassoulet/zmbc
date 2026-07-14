@@ -1573,6 +1573,79 @@ fn write_zmbc_reencode(
     Ok(actual_count as u64)
 }
 
+// ── §6.16 `detect_zoom` regression-lock module ─────────────────────────
+//
+// Pins the "exact-match-first" ordering that cecea33 introduced to fix
+// the regression where (640, 400) was detected as (320, 200) at 2×
+// zoom and the encoder silently downscaled every XRGB8888 xtal_004
+// frame to half its source resolution. Each test below would FAIL if
+// the ordering were ever inverted back to "integer-zoom scan first,
+// exact-match fallback".
+//
+// The 5 explicit cases match the audit spec: each DOS_RES entry that
+// is itself native (no zoom) returns None, plus one synthetic 2×
+// multiplier that exercises the post-fix integer-zoom branch on the
+// positive path (not just the exact-match negative path).
+//
+// Existing `detect_zoom_two_pass_lookup` in `mod tests` below provides
+// additional bonus cases (3× zoom, non-DOS resolution, (320, 200)
+// redundancy); this dedicated module exists as a clear anchor that
+// future §6.16 audits can grep for without scrolling through the
+// 70-test catch-all module.
+
+#[cfg(test)]
+mod detect_zoom_tests {
+    use super::detect_zoom;
+
+    /// 320×200 is itself a DOS native resolution (DOS_RES entry)
+    /// — must NOT be zoom-detected. Locks the exact-match-first
+    /// behavior on the most common DOS capture size.
+    #[test]
+    fn detect_zoom_320_200_is_native() {
+        assert_eq!(detect_zoom(320, 200), None);
+    }
+
+    /// THE cecea33 regression: 640×400 is itself a DOS native
+    /// resolution (DOS_RES entry). Pre-cecea33 this was detected as
+    /// `Some((320, 200))` (an apparent 2× zoom of 320×200) and the
+    /// encoder downscaled every XRGB8888 xtal_004 frame to 320×200.
+    /// The exact-match-first ordering MUST short-circuit to None
+    /// here — the canonical failure mode for the cecea33 fix.
+    #[test]
+    fn detect_zoom_640_400_is_native_not_2x_of_320_200() {
+        assert_eq!(detect_zoom(640, 400), None);
+    }
+
+    /// 640×480 (VGA) is itself a DOS native resolution (DOS_RES
+    /// entry). Exact-match-first MUST short-circuit to None.
+    #[test]
+    fn detect_zoom_640_480_is_native() {
+        assert_eq!(detect_zoom(640, 480), None);
+    }
+
+    /// 320×400 is itself a DOS native resolution (DOS_RES entry).
+    /// Exact-match-first MUST short-circuit to None. The aspect
+    /// ratio (4:5) is non-standard — pins the height-side exact-
+    /// match branch separately from the canonical 4:3 320×240.
+    #[test]
+    fn detect_zoom_320_400_is_native() {
+        assert_eq!(detect_zoom(320, 400), None);
+    }
+
+    /// Synthetic 2× positive case: a source 1280×800 = 640×400 × 2
+    /// must be detected as a 2× zoom so the encoder downsamples to
+    /// native (640, 400) on write. This proves the post-fix
+    /// integer-zoom branch still works on the positive path (not
+    /// just the exact-match negative path the cecea33 fix was
+    /// targeting). The (640, 400) base wins over (640, 480)
+    /// because (640, 400) is iterated first in the descending-
+    /// resolution scan.
+    #[test]
+    fn detect_zoom_synthetic_1280_800_is_2x_of_640_400() {
+        assert_eq!(detect_zoom(1280, 800), Some((640, 400)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::streaming::run_encode_from_video;
