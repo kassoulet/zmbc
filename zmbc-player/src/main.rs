@@ -949,7 +949,15 @@ struct PlayerApp {
 
     // ── playback ──
     playing: bool,
-    last_frame_time: Instant,
+    /// Wall-clock instant when the current play-segment started
+    /// (set on play / resume / seek / speed-change / loop-wrap).
+    playback_start: Instant,
+    /// PTS: expected elapsed wall-clock time for the NEXT frame to
+    /// display, relative to `playback_start`.  Advances by
+    /// `frame_interval()` on each decode.  When the wall clock
+    /// catches up (`playback_start.elapsed() >= pts`), the
+    /// auto-playback loop advances the frame.
+    pts: Duration,
 
     // ── seek index (container-block keyframe starts) ──
     /// Cumulative frame indices where each keyframe-bearing unit
@@ -1185,7 +1193,8 @@ impl PlayerApp {
             previous_texture: None,
             previous_rgba: None,
             playing: false,
-            last_frame_time: Instant::now(),
+            playback_start: Instant::now(),
+            pts: Duration::ZERO,
             keyframe_indices,
             audio,
             audio_enabled: true,
@@ -1372,10 +1381,7 @@ impl PlayerApp {
         self.error_message = None;
         // Reset timing to "now" instead of accumulating interval offsets.
         // Accumulation causes drift when a frame decode (e.g. GOP boundary
-        // inline decode) takes longer than the frame interval — the
-        // catch-up loop fires multiple times, producing visual stutter
         // and audio/video desync.
-        self.last_frame_time = Instant::now();
         self.last_decode_ms = ms;
         self.record_decode_time(ms);
         self.push_current_audio();
@@ -1588,7 +1594,8 @@ impl PlayerApp {
         self.previous_rgba = None;
         self.previous_texture = None;
         self.error_message = None;
-        self.last_frame_time = Instant::now();
+        self.playback_start = Instant::now();
+        self.pts = Duration::ZERO;
         self.last_decode_ms = final_ms;
         self.record_decode_time(final_ms);
         // Only clear audio when paused — consistent with seek_to().
@@ -1705,7 +1712,8 @@ impl PlayerApp {
         self.previous_rgba = None;
         self.previous_texture = None;
         self.error_message = None;
-        self.last_frame_time = Instant::now();
+        self.playback_start = Instant::now();
+        self.pts = Duration::ZERO;
         self.last_decode_ms = final_ms;
         self.record_decode_time(final_ms);
         // Always clear the audio ring buffer on seek — stale
@@ -2139,7 +2147,8 @@ impl eframe::App for PlayerApp {
             }
             if i.key_pressed(egui::Key::Space) {
                 self.playing = !self.playing;
-                self.last_frame_time = Instant::now();
+                self.playback_start = Instant::now();
+                self.pts = Duration::ZERO;
                 if !self.playing && self.audio_enabled {
                     if let Some(ref audio) = self.audio {
                         audio.clear();
@@ -2186,28 +2195,32 @@ impl eframe::App for PlayerApp {
             }
             if i.key_pressed(egui::Key::Num1) {
                 self.speed_multiplier = 0.5;
-                self.last_frame_time = Instant::now();
+                self.playback_start = Instant::now();
+                self.pts = Duration::ZERO;
                 if let Some(ref audio) = self.audio {
                     audio.clear();
                 }
             }
             if i.key_pressed(egui::Key::Num2) {
                 self.speed_multiplier = 1.0;
-                self.last_frame_time = Instant::now();
+                self.playback_start = Instant::now();
+                self.pts = Duration::ZERO;
                 if let Some(ref audio) = self.audio {
                     audio.clear();
                 }
             }
             if i.key_pressed(egui::Key::Num3) {
                 self.speed_multiplier = 2.0;
-                self.last_frame_time = Instant::now();
+                self.playback_start = Instant::now();
+                self.pts = Duration::ZERO;
                 if let Some(ref audio) = self.audio {
                     audio.clear();
                 }
             }
             if i.key_pressed(egui::Key::Num4) {
                 self.speed_multiplier = 4.0;
-                self.last_frame_time = Instant::now();
+                self.playback_start = Instant::now();
+                self.pts = Duration::ZERO;
                 if let Some(ref audio) = self.audio {
                     audio.clear();
                 }
@@ -2247,8 +2260,10 @@ impl eframe::App for PlayerApp {
         if self.playing {
             let interval = self.frame_interval();
 
-            while self.playing && self.last_frame_time.elapsed() >= interval {
-                if !self.advance(ctx) {
+            while self.playing && self.playback_start.elapsed() >= self.pts {
+                if self.advance(ctx) {
+                    self.pts += interval;
+                } else {
                     if self.loop_enabled {
                         self.current_idx = 0;
                         // After a loop-wrap, drop the "previous" —
@@ -2316,7 +2331,8 @@ impl eframe::App for PlayerApp {
                         };
                         let ms = t0.elapsed().as_secs_f64() * 1000.0;
                         self.current_rgba = frame.pixels;
-                        self.last_frame_time = Instant::now();
+                        self.playback_start = Instant::now();
+                        self.pts = Duration::ZERO;
                         self.last_decode_ms = ms;
                         self.record_decode_time(ms);
                         if self.audio_enabled {
@@ -2333,7 +2349,13 @@ impl eframe::App for PlayerApp {
                 }
             }
 
-            let remaining = interval.saturating_sub(self.last_frame_time.elapsed());
+            let next_due = self
+                .playback_start
+                .checked_add(self.pts)
+                .unwrap_or(Instant::now());
+            let remaining = next_due
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO);
             ctx.request_repaint_after(remaining);
         }
 
@@ -2474,7 +2496,8 @@ impl eframe::App for PlayerApp {
                 };
                 if ui.button(play_label).clicked() {
                     self.playing = !self.playing;
-                    self.last_frame_time = Instant::now();
+                    self.playback_start = Instant::now();
+                    self.pts = Duration::ZERO;
                     if !self.playing && self.audio_enabled {
                         if let Some(ref audio) = self.audio {
                             audio.clear();
@@ -2629,7 +2652,8 @@ mod tests {
             previous_texture: None,
             previous_rgba: None,
             playing: false,
-            last_frame_time: Instant::now(),
+            playback_start: Instant::now(),
+            pts: Duration::ZERO,
             keyframe_indices,
             audio: None,
             audio_enabled: false,
