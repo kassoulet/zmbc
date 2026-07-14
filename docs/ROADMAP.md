@@ -469,7 +469,7 @@ net saving is on the order of 95%.
 
 ### 6.18 Audit `detect_zoom` x2 detection against xtal_004
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] closed — audit gap closed by commit `d930d37`
 
 The `detect_zoom(width, height)` helper in
 `zmbc-encoder/src/main.rs` recognises integer zoom factors on
@@ -489,35 +489,36 @@ zoom scan in descending resolution order. The XRGB8888 (xtal_004)
 row of §3.3's `e2e_lossless_round_trip.rs` matrix now lights up
 correctly.
 
-**Audit gap (this entry's open work):**
-- No `detect_zoom_*` direct unit test exists in
-  `zmbc-encoder/src/main.rs::tests`. The xtal_004 regression is
-  currently only caught by the integration suite, which costs
-  ~6 minutes per CI run. A dedicated unit-test module would
-  shorten iteration cycles + lock the two-pass order in so a
-  future refactor can't silently reintroduce the bug.
-- Coverage to pin:
-  - `detect_zoom(320, 200)` → `None` (native)
-  - `detect_zoom(640, 400)` → `None` (native, NOT 2× of
-    320×200 — this is the actual fix; verifies the exact-match
-    branch fires before the integer-zoom scan)
-  - `detect_zoom(640, 480)` → `None` (native)
-  - `detect_zoom(320, 400)` → `None` (native DOS double-height
-    mode)
-  - Plus intentional 2× cases if a fixture is available, e.g.
-    a synthetic 1280×800 frame marked as a 2× capture of
-    640×400. If no real fixture exists, drop this row and
-    rely on the integer-zooming branch's existing
-    `is_multiple_of` arithmetic for code-path coverage.
+**Audit gap closed in commit `d930d37`** (`zmbc-encoder/src/main.rs`):
+new dedicated `#[cfg(test)] mod detect_zoom_tests` block placed
+immediately before the catch-all `mod tests` block, containing the
+five cases from the §6.18 audit spec verbatim:
 
-- The xtal_004 round-trip itself is already covered by
-  `zmbc-encoder/tests/e2e_lossless_round_trip.rs` via the
-  `(XRGB8888 (xtal_004), Mode 0, Mode 1)` row — the
-  fixture-extend logic (auto-`tpad=stop_mode=clone` for
-  <30 frames) keeps it under the §6.0 50 MiB pre-push guard.
-  This entry does NOT need new fixtures, just new unit tests
-  + a one-off manual `cargo test -p zmbc-encoder --lib
-  e2e_fixture_xtal_*` re-verification.
+- `detect_zoom_320_200_is_native` → `(320, 200)` ⇒ `None`
+- `detect_zoom_640_400_is_native_not_2x_of_320_200` → `(640, 400)` ⇒ `None` (the regression case)
+- `detect_zoom_640_480_is_native` → `(640, 480)` ⇒ `None`
+- `detect_zoom_320_400_is_native` → `(320, 400)` ⇒ `None` (native DOS double-height mode)
+- `detect_zoom_synthetic_1280_800_is_2x_of_640_400` → `(1280, 800)` ⇒ `Some((640, 400))` (positive-path 2×)
+
+The synthetic 2× case covers the integer-zooming branch's forward
+direction (no real fixture exists that exercises 2× zoom); the integration suite continues to provide end-to-end
+validation alongside the new unit tests. Each of the
+first four tests would FAIL if a future refactor reverted to the
+pre-cecea33 integer-zoom-first ordering (returning `Some((320,
+200))`); the fifth pins the descending-resolution scan order (an
+ascending scan would also return `Some((320, 200))` for the
+1280×800 input and fail). The pre-existing
+`detect_zoom_two_pass_lookup` test inside the broader `mod tests`
+block continues to cover additional synthetic cases (3× zoom,
+non-DOS resolution).
+
+The xtal_004 round-trip itself is covered by
+`zmbc-encoder/tests/e2e_lossless_round_trip.rs` via the
+`(XRGB8888 (xtal_004), Mode 0, Mode 1)` row — the fixture-extend
+logic (auto-`tpad=stop_mode=clone` for <30 frames) keeps it under
+the §6.0 50 MiB pre-push guard.
+
+*Section-numbering note: this entry was originally drafted as §6.16 ("Audit `detect_zoom` x2 detection against xtal_004"); commit `1afe8fd` (encode-report V2 + wasm-encoder additions) renumbered it to §6.18. Future greps for the older label "§6.16 detect_zoom" land here.*
 
 ### 6.17 In-browser wasm encoder website
 
