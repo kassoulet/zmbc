@@ -20,6 +20,10 @@ export default defineConfig({
     exclude: ["zmbc-server"],
   },
   resolve: {
-    alias: useDevWasm ? { "zmbc-server": path.resolve(__dirname, "pkg-dev") } : undefined,
+    alias: {
+      "zmbc-server": useDevWasm
+        ? path.resolve(__dirname, "pkg-dev")
+        : path.resolve(__dirname, "pkg"),
+    },
   },
 });
