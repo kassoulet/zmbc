@@ -398,6 +398,195 @@ net saving is on the order of 95%.
 [inner-peek]: ./zmbc-core/src/decode.rs#frametypepeek_frame_type
 [sub]: ./zmbc-core/src/decode.rs#sub_filter_flag
 
+### 6.16 Encode report V2 — 10 captures + per-GOP chart + all-GOPs detail
+
+**Status:** [x] done (commit `1afe8fd`)
+
+**Design rationale:**
+
+- **Algorithm choice (count-based 10 picks over time-based
+  @30 s cap-20).** The previous picker produced variable
+  frame counts — 3 for short clips (via a "first/middle/
+  last" fallback), 20 for long clips — and the `--report`
+  docstring inaccurately said "first, middle, and last".
+  The new picker is deterministic: `MAX_CAPTURE_POINTS = 10`
+  evenly-spaced indices across `[0, total_frames)`, with
+  frame 0 and the final frame always included, and sources
+  with `total_frames ≤ 10` simply emit every frame.
+  `MAX_CAPTURE_POINTS` is module-level `pub const` so the
+  tests pin against a single source of truth. Caption
+  computation uses source `framerate_num / framerate_den`
+  (primary) → `total_frames / duration_secs` (fallback) →
+  all `"0:00"` if neither is known, rather than silently
+  emitting junk timestamps.
+
+- **Why drop the 50-row per-GOP detail cap.** Each row is
+  ~70 bytes of HTML; even a 1000-GOP capture fits in
+  ~70 KiB — well inside the report's self-contained-HTML
+  contract. Modern browsers render a thousand-row table
+  natively without needing pagination. The previous cap
+  also produced silent data loss: any capture with > 50
+  GOPs lost 90% of its per-GOP distribution, defeating the
+  corresponding chart's x-axis integrity.
+
+- **Why SVG (not Canvas or a JS bar-chart library).** The
+  report's contract is "fully self-contained; opening it
+  offline renders identically" (per the module-level `//!`
+  in `zmbc-encoder/src/report.rs`). Inline SVG is
+  declarative — no script execution needed for the chart,
+  no external font or image fetch past the existing base64
+  PNG embeds. Per-bar `<title>` tooltips expose exact byte
+  counts on hover without JS. The single
+  `viewBox="0 0 1000 240"` scales the chart to whatever
+  container the user pastes it into. The dashed mean-line
+  overlay is one `<line>` (no animation loop), and the
+  X-axis tick labels carry a `last_label_idx` dedup so
+  `n ≤ 4` still emits distinct labels.
+
+**Implementation:**
+
+- `build_capture_points(total_frames, duration_secs,
+  framerate_num, framerate_den) -> Vec<(u32, String)>` —
+  pure leaf helper; module-level
+  `pub const MAX_CAPTURE_POINTS: usize = 10`.
+- `render_per_gop_section` — 50-row cap removed; new
+  `render_per_gop_chart_svg` helper rendered above the
+  detail table; new `format_bytes_short` (B/KiB/MiB/GiB)
+  helper for axis labels + tooltips.
+- CLI `--report` docstring updated from "first, middle,
+  and last" to "up to 10 evenly-spaced frames" so help
+  text matches implementation.
+- CSS additions in the report's `STYLE` const:
+  `.gop-chart` (responsive `width: 100%; max-width:
+  1000px`), `.chart-label`, `.chart-bar` (with hover
+  transition), `.chart-mean`, `.chart-mean-label`.
+  Dark-mode variants under
+  `@media (prefers-color-scheme: dark)`.
+- Tests: 4 new (`render_per_gop_section_shows_all_gops_with_chart`,
+  `render_per_gop_chart_svg_renders_*`, `format_bytes_short_*`),
+  6 existing capture-picker tests updated to the new
+  count-based model.
+
+### 6.18 Audit `detect_zoom` x2 detection against xtal_004
+
+**Status:** [ ] open — Priority: Medium
+
+The `detect_zoom(width, height)` helper in
+`zmbc-encoder/src/main.rs` recognises integer zoom factors on
+classic DOS resolutions (e.g. a 640×400 source that was recorded
+zoomed from native 320×200 should rescale back to 320×200 for the
+on-disk framebuffer). The function was previously falsely
+rescaling 640×400 → 320×200 because it matched 320×200 as a 2×
+zoom before checking that 640×400 is itself a native DOS
+resolution. The bug silently corrupted the xtal_004 e2e fixture
+(XRGB8888 / 640×400 DOS capture) — the encoder downscaled to
+320×200, then the round-trip test compared against the source's
+640×400 reference and failed on every frame.
+
+**Fix landed in commit `cecea33`** (`zmbc-encoder/src/main.rs`):
+two-pass lookup — exact-match native check first, then integer
+zoom scan in descending resolution order. The XRGB8888 (xtal_004)
+row of §3.3's `e2e_lossless_round_trip.rs` matrix now lights up
+correctly.
+
+**Audit gap (this entry's open work):**
+- No `detect_zoom_*` direct unit test exists in
+  `zmbc-encoder/src/main.rs::tests`. The xtal_004 regression is
+  currently only caught by the integration suite, which costs
+  ~6 minutes per CI run. A dedicated unit-test module would
+  shorten iteration cycles + lock the two-pass order in so a
+  future refactor can't silently reintroduce the bug.
+- Coverage to pin:
+  - `detect_zoom(320, 200)` → `None` (native)
+  - `detect_zoom(640, 400)` → `None` (native, NOT 2× of
+    320×200 — this is the actual fix; verifies the exact-match
+    branch fires before the integer-zoom scan)
+  - `detect_zoom(640, 480)` → `None` (native)
+  - `detect_zoom(320, 400)` → `None` (native DOS double-height
+    mode)
+  - Plus intentional 2× cases if a fixture is available, e.g.
+    a synthetic 1280×800 frame marked as a 2× capture of
+    640×400. If no real fixture exists, drop this row and
+    rely on the integer-zooming branch's existing
+    `is_multiple_of` arithmetic for code-path coverage.
+
+- The xtal_004 round-trip itself is already covered by
+  `zmbc-encoder/tests/e2e_lossless_round_trip.rs` via the
+  `(XRGB8888 (xtal_004), Mode 0, Mode 1)` row — the
+  fixture-extend logic (auto-`tpad=stop_mode=clone` for
+  <30 frames) keeps it under the §6.0 50 MiB pre-push guard.
+  This entry does NOT need new fixtures, just new unit tests
+  + a one-off manual `cargo test -p zmbc-encoder --lib
+  e2e_fixture_xtal_*` re-verification.
+
+### 6.17 In-browser wasm encoder website
+
+**Status:** [ ] open — Priority: Low — explicitly deferred per user
+direction in 2026-07 audit. **Blocked on ffmpeg-in-wasm** — neither
+the project's encoder nor any public `ffmpeg.wasm` fork can ingest the
+legacy DOSBox `zmbv` codec in `wasm32-unknown-unknown` today.
+
+Today the encoder (`zmbc-encoder/src/streaming.rs`,
+`run_encode_from_video`) shells out to a host-installed `ffmpeg`
+binary for the `libavcodec` `zmbv` codec. Without an in-process
+ffmpeg-with-`zmbv`, a wasm-browser encoder cannot be more than a
+UI shell wrapping a service-side ffmpeg worker — which we already
+have via the CLI (`scripts/zmbc-encode.sh pack`), so the incremental
+value is small.
+
+**Two paths to unblock:**
+
+1. **A wasm build of ffmpeg with `zmbv` compiled in** — no existing
+   fork (`ffmpeg.wasm`, `@ffmpeg/ffmpeg`) ships the legacy `zmbv`
+   codec; they target the modern VVC/AV1/Opus surface. The
+   `libavcodec` `zmbv` encoder depends on its decoder's state vector
+   (stateful LZ77 + zlib, shared with the decoder), so the wasm
+   build would need both. Not on a near-term horizon.
+2. **A Rust-native re-implementation of `libavcodec/zmbv.c`** — the
+   codec is intra-only with a small state vector (~100 bytes for a
+   320×200 frame), so it is in principle tractable. `zmbc-core`'s
+   `encode_gop_atomic_video` + `ZmbzEncoder` already implement the
+   same adaptive LZ77 + block-grid layout that libavcodec emits
+   (and are byte-divergent from it, which is documented in
+   `zmbc-encoder/src/ffmpeg.rs`); what is MISSING from the
+   Rust path is the per-frame opaque-bytes opcode stream that
+   libavcodec emits (RLE-encoded block deltas vs. our flat
+   byte-equality + INNER_FLAG_SKIP_FRAME §6.15 model — these
+   are *not* byte-compatible wire formats). A standalone-Rust
+   path would unlock the website without ffmpeg, but is also
+   not prioritised.
+
+While this entry stays open, `zmbc-web-player/` and
+`zmbc-web-player-simple/` remain decoder-only — users supply
+already-packed `.zmbc` files (or fetch them from R2 once §5
+ships). The deploy surface (§5 — Cloudflare Pages) is the same
+regardless.
+
+**Scope when this eventually un-deferrs:**
+- **UI** — file-picker for the source video, progress bar,
+  download-deliverable for the resulting `.zmbc` (modelled on
+  `zmbc-web-player/`'s existing manifest-driven browse grid).
+- **wasm binary** — re-target `zmbc-encoder` for
+  `wasm32-unknown-unknown`. Currently host-only:
+  `zmbc-encoder/Cargo.toml` lacks the `wasm` feature gating
+  and `src/ffmpeg.rs` shells out to a host `ffmpeg` process.
+- **Audio path** — per-GOP FLAC byte stream is already
+  wasm-portable (`flac = "1.x"` is `wasm-bindgen`-compatible;
+  see `zmbc-core`'s existing `wasm` feature gate on `zstd` for
+  the same pattern).
+- **Container layout** — output `.zmbc` is byte-identical to
+  CLI's output, so existing decoder + player paths work
+  unchanged for browser-encoded files.
+
+**Cross-references:** §5 (Cloudflare deploy surfaces in
+parallel) · §6.9 (`zmbc-web-player` scaffold — decoder-only
+companion to this entry) · §6.15 (the
+`INNER_FLAG_SKIP_FRAME` bit, which the Rust-native re-encoder
+candidate could emit natively; irrelevant if the entry stays on
+the ffmpeg-shellout path) · `zmbc-encoder/src/ffmpeg.rs`
+(documented byte-level divergence between the Rust encoder and
+libavcodec/zmbv.c).
+
 ### 6.5 Explore multiple audio tracks — usage?
 
 **Status:** [x] moot — single-audio is a deliberate design constraint

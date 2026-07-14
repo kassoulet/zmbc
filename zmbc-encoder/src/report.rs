@@ -1119,14 +1119,14 @@ mod tests {
     /// suppresses the Captures section entirely.
     #[test]
     fn build_capture_points_empty_for_zero_frames() {
-        let pts = build_capture_points(0, 60.0, 30, 1);
+        let pts = build_capture_points(0, 60.0, 30, 1, MAX_CAPTURE_POINTS);
         assert!(pts.is_empty());
     }
 
     /// Single-frame sources produce a single capture at t=0.
     #[test]
     fn build_capture_points_single_frame() {
-        let pts = build_capture_points(1, 1.0, 30, 1);
+        let pts = build_capture_points(1, 1.0, 30, 1, MAX_CAPTURE_POINTS);
         assert_eq!(pts, vec![("0:00".to_string(), 0)]);
     }
 
@@ -1137,7 +1137,7 @@ mod tests {
     /// expected evenly-spaced indices including 0 and 99.
     #[test]
     fn build_capture_points_falls_back_when_framerate_unknown() {
-        let pts = build_capture_points(100, 10.0, 30, 0);
+        let pts = build_capture_points(100, 10.0, 30, 0, MAX_CAPTURE_POINTS);
         assert_eq!(pts.len(), MAX_CAPTURE_POINTS, "must hit 10-default");
         assert_eq!(pts.first().unwrap().1, 0, "first pick at idx 0");
         assert_eq!(pts.last().unwrap().1, 99, "last pick at idx total-1");
@@ -1173,7 +1173,7 @@ mod tests {
     /// `framerate_num == 0` triggers the same eff_fps fallback.
     #[test]
     fn build_capture_points_falls_back_when_framerate_num_zero() {
-        let pts = build_capture_points(100, 10.0, 0, 1);
+        let pts = build_capture_points(100, 10.0, 0, 1, MAX_CAPTURE_POINTS);
         assert_eq!(pts.len(), MAX_CAPTURE_POINTS);
         assert_eq!(pts.first().unwrap().1, 0);
         assert_eq!(pts.last().unwrap().1, 99);
@@ -1189,7 +1189,7 @@ mod tests {
     /// container).
     #[test]
     fn build_capture_points_duration_zero_trusts_source_fps() {
-        let pts = build_capture_points(100, 0.0, 30, 1);
+        let pts = build_capture_points(100, 0.0, 30, 1, MAX_CAPTURE_POINTS);
         assert_eq!(pts.len(), MAX_CAPTURE_POINTS);
         assert_eq!(pts.first().unwrap().1, 0);
         assert_eq!(pts.last().unwrap().1, 99);
@@ -1215,7 +1215,7 @@ mod tests {
     /// tell captures apart for audit readers.
     #[test]
     fn build_capture_points_all_captions_zero_when_no_fps_no_duration() {
-        let pts = build_capture_points(100, 0.0, 30, 0);
+        let pts = build_capture_points(100, 0.0, 30, 0, MAX_CAPTURE_POINTS);
         assert_eq!(pts.len(), MAX_CAPTURE_POINTS);
         assert_eq!(pts.first().unwrap().1, 0);
         assert_eq!(pts.last().unwrap().1, 99);
@@ -1231,7 +1231,7 @@ mod tests {
     #[test]
     fn build_capture_points_ten_evenly_spaced_for_short_video() {
         // 90 s * 30 fps = 2700 frames
-        let pts = build_capture_points(2700, 90.0, 30, 1);
+        let pts = build_capture_points(2700, 90.0, 30, 1, MAX_CAPTURE_POINTS);
         assert_eq!(pts.len(), MAX_CAPTURE_POINTS, "must hit 10-default");
         assert_eq!(pts.first().unwrap().1, 0, "frame 0 always included");
         assert_eq!(
@@ -1281,7 +1281,7 @@ mod tests {
     #[test]
     fn build_capture_points_caps_at_ten_for_long_video() {
         // 2 h * 30 fps = 216_000 frames
-        let pts = build_capture_points(216_000, 7200.0, 30, 1);
+        let pts = build_capture_points(216_000, 7200.0, 30, 1, MAX_CAPTURE_POINTS);
         assert_eq!(pts.len(), MAX_CAPTURE_POINTS, "got {:?}", pts);
         assert!(pts.len() >= 2, "need at least 2 points");
         // First and last must be at the literal frame boundaries.
@@ -1305,7 +1305,7 @@ mod tests {
         // 60 s at 30 fps = 1800 frames → 10 evenly-spaced picks.
         // step = 1799/9 ≈ 199.888 → idxs [0, 200, 400, 600, 800,
         // 999, 1199, 1399, 1599, 1799].
-        let pts = build_capture_points(1800, 60.0, 30, 1);
+        let pts = build_capture_points(1800, 60.0, 30, 1, MAX_CAPTURE_POINTS);
         assert_eq!(pts.len(), MAX_CAPTURE_POINTS);
         // The "0:30" caption corresponds to idx 600 in this layout
         // (idx 600 / 30 fps = 20.0 s → "0:20"; ids at idx 0, 200,
@@ -1643,7 +1643,7 @@ mod tests {
         // 100 frames @ 30 fps over ~3.333 s — exercises the "known
         // fps" path. duration chosen so source fps == derivable fps,
         // so captions come out at whole-second boundaries from idx.
-        let pts = build_capture_points(100, 100.0 / 30.0, 30, 1);
+        let pts = build_capture_points(100, 100.0 / 30.0, 30, 1, MAX_CAPTURE_POINTS);
         assert_eq!(pts.len(), MAX_CAPTURE_POINTS, "must hit 10-default");
         let idxs: Vec<usize> = pts.iter().map(|(_, i)| *i).collect();
         assert_eq!(idxs, vec![0, 11, 22, 33, 44, 55, 66, 77, 88, 99]);
@@ -1655,10 +1655,99 @@ mod tests {
     /// a 10-frame source → 10 captures (== the cap, exactly).
     #[test]
     fn build_capture_points_short_clip_includes_every_frame() {
-        let pts = build_capture_points(5, 5.0 / 30.0, 30, 1);
+        let pts = build_capture_points(5, 5.0 / 30.0, 30, 1, MAX_CAPTURE_POINTS);
         assert_eq!(pts.len(), 5, "≤ cap: every frame included");
         let idxs: Vec<usize> = pts.iter().map(|(_, i)| *i).collect();
         assert_eq!(idxs, vec![0, 1, 2, 3, 4]);
+    }
+
+    /// `--report-frames N` regression: when `count > total_frames`,
+    /// the picker MUST clamp to `total_frames` and include every
+    /// frame, NOT pad to N placeholder indices. The user explicitly
+    /// requested: `--report-frames 20` on a 5-frame source clamps
+    /// to 5 captures (one per frame), no padding to 20. This locks
+    /// the `cap.min(total_frames)` clamp in `build_capture_points`
+    /// so a future refactor can't silently reintroduce padding.
+    ///
+    /// Note the contrast with `build_capture_points_short_clip_includes_every_frame`
+    /// (above): that test pins `count = MAX_CAPTURE_POINTS` with
+    /// `total_frames = 5`, so the "every frame" branch fires via
+    /// `count >= total_frames` regardless of the placeholder-pad
+    /// regression. THIS test pins the SAME behavior under a
+    /// `count > MAX_CAPTURE_POINTS` (10-default) scenario, where a
+    /// naive padding implementation would either panic (out-of-bounds
+    /// index) or repeat indices — the regression the user asked for.
+    #[test]
+    fn build_capture_points_clamps_to_total_when_count_exceeds_total() {
+        let pts = build_capture_points(5, 5.0 / 30.0, 30, 1, 20);
+        let idxs: Vec<usize> = pts.iter().map(|(_, i)| *i).collect();
+        assert_eq!(
+            idxs,
+            vec![0, 1, 2, 3, 4],
+            "20-requested on 5-frame source clamps to 5 picks (no padding)"
+        );
+        assert_eq!(pts.len(), 5, "len() matches total_frames, not count");
+        // Captions still derived from source fps=30 — idx 0..4 / 30
+        // ≈ 0s each → format_timestamp(0.0) = "0:00" for all 5.
+        // (1/30 = 0.0333… rounds to 0; this pins the rounding drift so
+        // a future `format_timestamp` change surfaces here.)
+        for (caption, idx) in &pts {
+            assert_eq!(*caption, "0:00", "idx {idx} caption at fps=30");
+        }
+
+        // Companion case: count == total_frames shouldn't be padded
+        // either (count=5, total=5 → 5 picks; the cap is exactly the
+        // total). Locks the `<=` vs `<` boundary around the
+        // `cap >= total_frames` short-circuit.
+        let pts = build_capture_points(5, 5.0 / 30.0, 30, 1, 5);
+        assert_eq!(pts.len(), 5, "count == total still every frame");
+
+        // Sanity: count = MAX_CAPTURE_POINTS + 1 on a much-larger
+        // source DOES produce N picks (the clamp is just
+        // `count.min(total_frames)`); verifies the plumbing direction
+        // correctly: more captures, not fewer, when the source is
+        // long enough.
+        let pts = build_capture_points(500, 50.0, 30, 1, 20);
+        assert_eq!(
+            pts.len(),
+            20,
+            "20 > 10-default on a 500-frame source produces 20 picks"
+        );
+    }
+
+    /// `count == 0` defensive fallback: when a programmatic caller
+    /// (or a misconfigured CLI passing `--report-frames 0`) supplies
+    /// `count = 0`, the picker MUST fall back to
+    /// [`MAX_CAPTURE_POINTS`]. Without this fallback, a `count = 0`
+    /// call would emit an empty `Captures` section and silently drop
+    /// the audit-only per-frame PNGs from the report. Equivalent to
+    /// the CLI default documented in `cli.rs`'s `--report-frames`
+    /// flag — both paths arrive at the same 10-pick effective cap.
+    ///
+    /// [`MAX_CAPTURE_POINTS`]: MAX_CAPTURE_POINTS
+    #[test]
+    fn build_capture_points_count_zero_falls_back_to_max_capture_points() {
+        let pts = build_capture_points(100, 10.0, 30, 1, 0);
+        assert_eq!(
+            pts.len(),
+            MAX_CAPTURE_POINTS,
+            "count=0 must fall back to MAX_CAPTURE_POINTS, NOT 0 picks"
+        );
+        // Sample edge cases (frame 0 + last frame always included).
+        assert_eq!(pts.first().unwrap().1, 0);
+        assert_eq!(pts.last().unwrap().1, 99);
+
+        // Sanity: the fallback applies to other total_frames too —
+        // a 5-frame source with count=0 falls back to MAX, but
+        // cap.min(total_frames) still clamps to 5 picks (the
+        // "every frame" short-circuit fires, same as the
+        // user-requested `--report-frames 20` regression).
+        let pts_short = build_capture_points(5, 5.0 / 30.0, 30, 1, 0);
+        assert_eq!(
+            pts_short.len(),
+            5,
+            "count=0 fallback still clamps to total_frames for short sources"
+        );
     }
 
     /// Boundary case: exactly `MAX_CAPTURE_POINTS` frames (no
@@ -1667,7 +1756,7 @@ mod tests {
     /// future off-by-one in the `<` vs `<=` comparison surfaces.
     #[test]
     fn build_capture_points_at_max_boundary_includes_every_frame() {
-        let pts = build_capture_points(MAX_CAPTURE_POINTS, 10.0 / 30.0, 30, 1);
+        let pts = build_capture_points(MAX_CAPTURE_POINTS, 10.0 / 30.0, 30, 1, MAX_CAPTURE_POINTS);
         assert_eq!(pts.len(), MAX_CAPTURE_POINTS);
         let idxs: Vec<usize> = pts.iter().map(|(_, i)| *i).collect();
         assert_eq!(
@@ -1760,6 +1849,7 @@ pub fn build_context(
     input: InputStats,
     zmbc_path: &Path,
     encode_elapsed: Duration,
+    count: usize,
 ) -> Result<ReportContext, String> {
     use std::fs::File;
 
@@ -1855,11 +1945,14 @@ pub fn build_context(
         display_aspect_ratio: header.display_aspect_ratio,
     };
 
-    // Capture: 10 evenly-spaced captures covering the full duration
-    // (frame 0 + last frame are always included; sources with fewer
-    // than 10 frames include every frame). Keeps the embedded
-    // payload tractable — each PNG is base64-embedded, so uncapped
-    // long videos would produce tens of MB of HTML. Empty Vec for
+    // Capture: `count` evenly-spaced captures covering the full
+    // duration (frame 0 + last frame are always included; sources
+    // with fewer frames than `count` include every frame, NO
+    // padding). The `count` arg is plumbed from the CLI's
+    // `--report-frames N` flag (default:
+    // `MAX_CAPTURE_POINTS`); keeps the embedded payload
+    // tractable — each PNG is base64-embedded, so uncapped long
+    // videos would produce tens of MB of HTML. Empty Vec for
     // zero-frame sources (the report's <h2>Captures</h2> section is
     // suppressed by the renderer's `!snapshots.is_empty()` guard).
     let capture_points: Vec<(String, usize)> = build_capture_points(
@@ -1867,6 +1960,7 @@ pub fn build_context(
         input.duration_secs,
         input.framerate_num,
         input.framerate_den,
+        count,
     );
     let snapshots = capture_frames(zmbc_path, &capture_points)?;
 
@@ -1966,14 +2060,18 @@ pub const MAX_CAPTURE_POINTS: usize = 10;
 /// Edge cases:
 /// - `total_frames == 0` -> empty (no Captures section in the report)
 /// - `total_frames == 1` -> just frame 0
-/// - `total_frames <= MAX_CAPTURE_POINTS` -> every frame (so a 5-frame
-///   capture set for a 5-frame source is preferred over a single
-///   cumulative PNG)
+/// - `count == 0` -> fall back to [`MAX_CAPTURE_POINTS`] (defensive:
+///   the CLI default is 10 but a programmatic caller could still pass
+///   0 — make sure that doesn't silently drop the Captures section)
+/// - `count >= total_frames` -> every frame (so `--report-frames 20`
+///   on a 5-frame source produces 5 captures, NOT 20 — the cap
+///   clamps to `total_frames`, NO padding to N for shorter sources)
 pub fn build_capture_points(
     total_frames: usize,
     duration_secs: f64,
     framerate_num: u32,
     framerate_den: u32,
+    count: usize,
 ) -> Vec<(String, usize)> {
     if total_frames == 0 {
         return Vec::new();
@@ -1997,12 +2095,24 @@ pub fn build_capture_points(
         framerate_num as f64 / framerate_den as f64
     };
 
-    let cap = MAX_CAPTURE_POINTS.min(total_frames);
+    // Pick an effective cap from `count`. `count == 0` falls back to
+    // `MAX_CAPTURE_POINTS` (defensive — see function docstring). The
+    // cap is then clamped to `total_frames` so a source shorter than
+    // `count` includes every frame rather than padding to `count`
+    // placeholder indices. This is the regression-locked branch:
+    // `--report-frames 20` on a 5-frame source MUST produce 5
+    // captures (NOT 20).
+    let cap = if count == 0 {
+        MAX_CAPTURE_POINTS
+    } else {
+        count
+    }
+    .min(total_frames);
 
-    // Short clip (<= MAX_CAPTURE_POINTS frames): include every frame
-    // so the report doesn't lose frames just because the source is
-    // brief. A 5-frame source gets a 5-entry Captures section that
-    // is more useful than a single cumulative PNG.
+    // Short clip (<= cap frames): include every frame so the report
+    // doesn't lose frames just because the source is brief. A 5-frame
+    // source under `--report-frames 20` gets a 5-entry Captures
+    // section — there are only 5 frames, the cap clamps, NO padding.
     if cap >= total_frames {
         let mut out = Vec::with_capacity(total_frames);
         for i in 0..total_frames {

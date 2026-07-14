@@ -110,6 +110,21 @@ pub(crate) enum Commands {
         /// — the same PNG encoder used by `zmbc-inspect`'s HTML reports.
         #[arg(long, value_name = "PATH")]
         report: Option<String>,
+
+        /// Number of frames captured in the encode-report HTML's
+        /// Captures section. Default tracks
+        /// [`MAX_CAPTURE_POINTS`](crate::report::MAX_CAPTURE_POINTS)
+        /// in `zmbc-encoder/src/report.rs` so bumping the
+        /// compile-time constant auto-updates the CLI default. Short
+        /// sources (`total_frames <= N`) include every frame
+        /// (no padding); long sources pick `N` evenly-spaced
+        /// captures across `[0, total_frames - 1]`. The flag has
+        /// no effect on the per-GOP chart or aggregate stats
+        /// sections — it only changes the embedded PNG count in
+        /// the Captures section.
+        #[arg(long, value_name = "N",
+              default_value_t = crate::report::MAX_CAPTURE_POINTS)]
+        report_frames: usize,
     },
 
     /// Display header info for a.zmbc file.

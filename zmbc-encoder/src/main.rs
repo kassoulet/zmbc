@@ -246,6 +246,7 @@ fn main() {
             force_pal8,
             zstd_level,
             report,
+            report_frames,
         } => match run_encode_dispatch(
             from_video.as_deref(),
             input.as_deref(),
@@ -262,6 +263,7 @@ fn main() {
             force_pal8,
             zstd_level,
             report.as_deref(),
+            report_frames,
         ) {
             Ok(()) => {
                 // run_encode_dispatch returns a friendly post-write summary via
@@ -903,6 +905,7 @@ fn run_encode_dispatch(
     force_pal8: bool,
     zstd_level: i32,
     report_path: Option<&str>,
+    report_frames: usize,
 ) -> Result<(), String> {
     if mode > 1 {
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
@@ -924,6 +927,7 @@ fn run_encode_dispatch(
             force_pal8,
             zstd_level,
             report_path,
+            report_frames,
         )
     } else if let Some(input_path) = input {
         if let Some(rp) = report_path {
@@ -1776,6 +1780,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("must supply"));
@@ -1799,6 +1804,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         );
         assert!(r.is_err());
     }
@@ -1858,6 +1864,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
 
@@ -1916,6 +1923,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         let file = File::open(&output_path).unwrap();
@@ -1963,6 +1971,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("frame count mismatch"));
@@ -2274,6 +2283,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("ingest should succeed");
         // O.9b: with kf_interval=2 over 5 frames the encoder writes
@@ -2332,6 +2342,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2363,6 +2374,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2398,6 +2410,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2566,6 +2579,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         (video_path_dir, out_path_dir, PathBuf::from(out_path))
@@ -2965,6 +2979,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
 
@@ -3323,8 +3338,16 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         run_encode_from_video(
-            media_path, &zmbc_path, 0, true, false, 0, /* force_pal8 */ false,
-            /* zstd_level */ 19, None,
+            media_path,
+            &zmbc_path,
+            0,
+            true,
+            false,
+            0,
+            /* force_pal8 */ false,
+            /* zstd_level */ 19,
+            None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         let f = File::open(&zmbc_path).expect("open .zmbc");
@@ -3848,6 +3871,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("ingest should succeed");
 
@@ -3988,6 +4012,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("ingest of synth AVI failed");
         let f = File::open(&zmbc_out).expect("open .zmbc");
@@ -4143,6 +4168,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("pack dope Mode 0");
 
@@ -4206,6 +4232,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("pack dope Mode 1");
 
@@ -4260,6 +4287,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("pack squeezed");
 
@@ -4312,6 +4340,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("pack xtal for seek");
 
@@ -4429,6 +4458,7 @@ mod tests {
             /* force_pal8 */ true,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("pal8 pack should succeed");
 
