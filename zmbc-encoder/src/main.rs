@@ -1150,6 +1150,11 @@ pub(crate) fn keyframe_interval_frames(explicit: usize, _framerate: Framerate) -
 /// or doesn't match any known DOS resolution. Only detects scale
 /// factors ≥ 2 (1× is native).
 ///
+/// A source that EXACTLY matches a DOS resolution is native and
+/// returns `None` — even if a smaller DOS resolution also divides
+/// it evenly (e.g. 640×400 matches 320×200 at 2×, but 640×400 is
+/// itself a DOS resolution, so it stays native).
+///
 /// Common DOS resolutions checked:
 /// 320×200, 320×240, 320×400, 360×240, 640×400, 640×480
 pub(crate) fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
@@ -1161,7 +1166,18 @@ pub(crate) fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
         (640, 400),
         (640, 480),
     ];
-    for (bw, bh) in DOS_RES {
+    // A source that exactly matches a DOS resolution is native —
+    // no rescaling needed, even if a smaller DOS resolution also
+    // divides it evenly.
+    for &(bw, bh) in &DOS_RES {
+        if width == bw && height == bh {
+            return None;
+        }
+    }
+    // Otherwise, look for an integer zoom factor (≥ 2×). Process in
+    // descending resolution order so larger base-res matches win
+    // when multiple candidates divide the source evenly.
+    for &(bw, bh) in DOS_RES.iter().rev() {
         if width.is_multiple_of(bw) && height.is_multiple_of(bh) && width / bw == height / bh {
             let scale = width / bw;
             if scale >= 2 {
