@@ -60,7 +60,9 @@ export class ZmbcWasmDecoder {
      *
      * Returns a `Uint8Array` whose layout is:
      *   bytes 0..4  : u32 little-endian frame count
-     *   bytes 4..end: concatenated RGBA pixels for every decoded frame
+     *   bytes 4..8  : u32 little-endian audio payload length (0 if no audio)
+     *   bytes 8..8+N: raw FLAC audio bytes (N = audio payload length)
+     *   bytes 8+N.. : concatenated RGBA pixels for every decoded frame
      *
      * For a `FrameBlock` the count is 1. For a `GopBlock` the count is the
      * number of frames in the GOP, allowing the caller to buffer and step
@@ -103,16 +105,33 @@ export class ZmbcWasmDecoder {
      */
     readonly footer_index: any;
     /**
-     * Total frame count. The header's `frame_count` field is authoritative
-     * when present. The footer index is per-GOP, so its length is the number
-     * of GOP blocks, not the number of frames; it is only used as a fallback
-     * when the header does not pre-declare a frame count.
+     * Total frame count. The header's `frame_count` field is authoritative.
+     * The footer index is per-GOP, so its length is the number of GOP blocks,
+     * not the number of frames, and must not be used as a frame count.
      */
     readonly frame_count: number;
     /**
      * Return header metadata for canvas sizing and playback timing.
      */
     readonly header: HeaderInfo;
+    /**
+     * Raw FLAC audio bytes from the most recently decoded GOP block.
+     * Returns an empty `Uint8Array` when no audio is available (silent
+     * file, per-frame audio, or no GOP decoded yet).
+     */
+    readonly last_audio: Uint8Array;
+    /**
+     * The absolute frame number of the first frame in the GOP that
+     * produced `last_audio`. The JS player uses this to compute
+     * per-frame audio start offsets for correct A/V sync.
+     */
+    readonly last_audio_start_frame: number;
+    /**
+     * Metadata as a JSON string (title, author, date, description, tags,
+     * pouet_id). `None` when no metadata block is present or parsing fails.
+     * Parsed at construction time from the `.zmbc` metadata block.
+     */
+    readonly metadata_json: string | undefined;
 }
 
 /**
@@ -189,6 +208,9 @@ export interface InitOutput {
     readonly zmbcwasmdecoder_footer_index: (a: number) => any;
     readonly zmbcwasmdecoder_frame_count: (a: number) => number;
     readonly zmbcwasmdecoder_header: (a: number) => number;
+    readonly zmbcwasmdecoder_last_audio: (a: number) => any;
+    readonly zmbcwasmdecoder_last_audio_start_frame: (a: number) => number;
+    readonly zmbcwasmdecoder_metadata_json: (a: number) => [number, number];
     readonly zmbcwasmdecoder_new: (a: number, b: number) => [number, number, number];
     readonly zmbcwasmdecoder_newStreaming: (a: number, b: number, c: any) => [number, number, number];
     readonly rust_zstd_wasm_shim_calloc: (a: number, b: number) => number;
@@ -204,6 +226,7 @@ export interface InitOutput {
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __externref_table_dealloc: (a: number) => void;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_start: () => void;
 }
 
