@@ -852,7 +852,57 @@ with `manifest.json`-driven browse grid, hash-router, deep-linkable
 `zmbc-web-player-simple`. Remaining: real thumbnails, streaming/range-request
 adoption, and Cloudflare Pages deployment.
 
+### 6.30 Add giscus comments to web video gallery
 
+**Status:** [ ] open — Priority: Medium — gated on §5 (Cloudflare
+deployment) + §6.9 (browse-and-watch UI being live).
+
+Integrate [giscus](https://giscus.app/) — a comments widget powered by
+[GitHub Discussions](https://github.com/features/discussions) — into the
+`zmbc-web-player/` watch view so visitors can leave comments on individual
+captures without a dedicated backend or database.
+
+**How giscus works:**
+- Visitors sign in with GitHub to post comments; replies and reactions use
+  the GitHub Discussions API.
+- Each capture page maps to a GitHub Discussion via the page pathname (e.g.
+  `/watch?url=demo.zmbc` → discussion titled with the capture filename).
+- Comments are created automatically by the giscus bot on first interaction.
+- No database, no moderation UI — everything lives in the repo's Discussions
+  tab.
+
+**Setup requirements:**
+1. The GitHub repository must be **public** and have **Discussions enabled**.
+2. Install the [giscus GitHub App](https://github.com/apps/giscus) and grant
+   it access to the repository.
+3. The site must be served over **HTTPS** — GitHub's OAuth flow requires it.
+   Cloudflare Pages (§5) provides this out of the box. Local development on
+   `localhost` works without HTTPS; remote dev servers may need a tunnel.
+4. Configure via [giscus.app](https://giscus.app/) to get the `data-repo-id`,
+   `data-category-id`, and mapping parameters.
+
+**Integration steps (`zmbc-web-player/`):**
+- Add a `<div id="giscus-comments">` container below the player in the watch
+  view template.
+- Insert the giscus `<script>` tag (with `data-repo`, `data-repo-id`,
+  `data-category-id`, `data-mapping="pathname"`, `data-strict="1"`,
+  `data-loading="lazy"`).
+- Add CSS styling to match the site's theme (`.giscus`, `.giscus-frame`).
+- For the browse-grid landing page, optionally add a per-card comment count
+  via the GitHub Discussions search API (informative, not blocking).
+- Document the giscus environment variables in a `.env.example` or similar
+  so self-hosters can configure their own repo.
+
+**Deliverables:**
+- A rendered comment thread under each capture in the watch view.
+- Reactions (👍 ❤️ 🎉 etc.) work without page reload.
+- No server-side component — purely client-side JS.
+- Documented setup in CONTRIBUTING.md for self-hosted deployments.
+
+**Cross-references:** §5 (Cloudflare deploy — giscus is client-side and works
+with any static host; no additional infra needed beyond what §5 already
+provides) · §6.9 (browse-and-watch web player — the watch view is where the
+comment section lives).
 
 ---
 
