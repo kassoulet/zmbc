@@ -95,3 +95,14 @@ repos:
         entry: scripts/check-doc-drift.sh
         language: script
         pass_filenames: false
+
+      # Pre-commit check for Mermaid diagram validity. Catches the
+      # GitHub rendering error "Packet block X - Y is not contiguous"
+      # which occurs when packet-beta blocks have overlapping or gapped
+      # bit ranges. Also validates that every mermaid block has a
+      # recognised diagram type.
+      - id: check-mermaid
+        name: check-mermaid (validate Mermaid diagrams in docs)
+        entry: scripts/check-mermaid.sh
+        language: script
+        pass_filenames: false
