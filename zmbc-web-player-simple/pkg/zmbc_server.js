@@ -1,15 +1,10 @@
 /* @ts-self-types="./zmbc_server.d.ts" */
 
-//#region exports
-
 /**
  * Parsed self-describing header metadata returned by [`init`] and
  * [`ZmbcWasmDecoder::header`].
  */
 export class HeaderInfo {
-    constructor() {
-        throw new Error('cannot invoke `new` directly');
-    }
     static __wrap(ptr) {
         const obj = Object.create(HeaderInfo.prototype);
         obj.__wbg_ptr = ptr;
@@ -30,8 +25,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get audio_bits_per_sample() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_audio_bits_per_sample(this.__wbg_ptr);
         return ret;
     }
@@ -39,8 +32,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get audio_channels() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_audio_channels(this.__wbg_ptr);
         return ret;
     }
@@ -48,8 +39,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get audio_codec() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_audio_codec(this.__wbg_ptr);
         return ret;
     }
@@ -57,8 +46,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get audio_sample_rate() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_audio_sample_rate(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -66,8 +53,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get compression() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_compression(this.__wbg_ptr);
         return ret;
     }
@@ -75,8 +60,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get flags() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_flags(this.__wbg_ptr);
         return ret;
     }
@@ -84,8 +67,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get frame_count() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_frame_count(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -93,8 +74,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get framerate_den() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_framerate_den(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -102,8 +81,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get framerate_num() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_framerate_num(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -111,8 +88,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get height() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_height(this.__wbg_ptr);
         return ret;
     }
@@ -120,8 +95,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get pixel_format() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_pixel_format(this.__wbg_ptr);
         return ret;
     }
@@ -129,8 +102,6 @@ export class HeaderInfo {
      * @returns {number}
      */
     get width() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.__wbg_get_headerinfo_width(this.__wbg_ptr);
         return ret;
     }
@@ -138,108 +109,72 @@ export class HeaderInfo {
      * @param {number} arg0
      */
     set audio_bits_per_sample(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_audio_bits_per_sample(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set audio_channels(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_audio_channels(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set audio_codec(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_audio_codec(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set audio_sample_rate(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_audio_sample_rate(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set compression(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_compression(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set flags(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_flags(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set frame_count(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_frame_count(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set framerate_den(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_framerate_den(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set framerate_num(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_framerate_num(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set height(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_height(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set pixel_format(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_pixel_format(this.__wbg_ptr, arg0);
     }
     /**
      * @param {number} arg0
      */
     set width(arg0) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(arg0);
         wasm.__wbg_set_headerinfo_width(this.__wbg_ptr, arg0);
     }
 }
@@ -281,8 +216,6 @@ export class ZmbcWasmDecoder {
      * @returns {number}
      */
     get bpp() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.zmbcwasmdecoder_bpp(this.__wbg_ptr);
         return ret;
     }
@@ -298,9 +231,6 @@ export class ZmbcWasmDecoder {
      * @returns {Uint8Array}
      */
     decode_frame(target) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
-        _assertNum(target);
         const ret = wasm.zmbcwasmdecoder_decode_frame(this.__wbg_ptr, target);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
@@ -318,7 +248,9 @@ export class ZmbcWasmDecoder {
      *
      * Returns a `Uint8Array` whose layout is:
      *   bytes 0..4  : u32 little-endian frame count
-     *   bytes 4..end: concatenated RGBA pixels for every decoded frame
+     *   bytes 4..8  : u32 little-endian audio payload length (0 if no audio)
+     *   bytes 8..8+N: raw FLAC audio bytes (N = audio payload length)
+     *   bytes 8+N.. : concatenated RGBA pixels for every decoded frame
      *
      * For a `FrameBlock` the count is 1. For a `GopBlock` the count is the
      * number of frames in the GOP, allowing the caller to buffer and step
@@ -327,8 +259,6 @@ export class ZmbcWasmDecoder {
      * @returns {Uint8Array}
      */
     decode_frame_block(block_bytes) {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ptr0 = passArray8ToWasm0(block_bytes, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.zmbcwasmdecoder_decode_frame_block(this.__wbg_ptr, ptr0, len0);
@@ -343,21 +273,16 @@ export class ZmbcWasmDecoder {
      * @returns {any}
      */
     get footer_index() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.zmbcwasmdecoder_footer_index(this.__wbg_ptr);
         return ret;
     }
     /**
-     * Total frame count. The header's `frame_count` field is authoritative
-     * when present. The footer index is per-GOP, so its length is the number
-     * of GOP blocks, not the number of frames; it is only used as a fallback
-     * when the header does not pre-declare a frame count.
+     * Total frame count. The header's `frame_count` field is authoritative.
+     * The footer index is per-GOP, so its length is the number of GOP blocks,
+     * not the number of frames, and must not be used as a frame count.
      * @returns {number}
      */
     get frame_count() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.zmbcwasmdecoder_frame_count(this.__wbg_ptr);
         return ret >>> 0;
     }
@@ -366,10 +291,43 @@ export class ZmbcWasmDecoder {
      * @returns {HeaderInfo}
      */
     get header() {
-        if (this.__wbg_ptr == 0) throw new Error('Attempt to use a moved value');
-        _assertNum(this.__wbg_ptr);
         const ret = wasm.zmbcwasmdecoder_header(this.__wbg_ptr);
         return HeaderInfo.__wrap(ret);
+    }
+    /**
+     * Raw FLAC audio bytes from the most recently decoded GOP block.
+     * Returns an empty `Uint8Array` when no audio is available (silent
+     * file, per-frame audio, or no GOP decoded yet).
+     * @returns {Uint8Array}
+     */
+    get last_audio() {
+        const ret = wasm.zmbcwasmdecoder_last_audio(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * The absolute frame number of the first frame in the GOP that
+     * produced `last_audio`. The JS player uses this to compute
+     * per-frame audio start offsets for correct A/V sync.
+     * @returns {number}
+     */
+    get last_audio_start_frame() {
+        const ret = wasm.zmbcwasmdecoder_last_audio_start_frame(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * Metadata as a JSON string (title, author, date, description, tags,
+     * pouet_id). `None` when no metadata block is present or parsing fails.
+     * Parsed at construction time from the `.zmbc` metadata block.
+     * @returns {string | undefined}
+     */
+    get metadata_json() {
+        const ret = wasm.zmbcwasmdecoder_metadata_json(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
     }
     /**
      * Create a new decoder from a full `.zmbc` byte buffer.
@@ -433,8 +391,6 @@ if (Symbol.dispose) ZmbcWasmDecoder.prototype[Symbol.dispose] = ZmbcWasmDecoder.
 export function decode_frame(buffer, frame_index, bpp) {
     const ptr0 = passArray8ToWasm0(buffer, wasm.__wbindgen_malloc);
     const len0 = WASM_VECTOR_LEN;
-    _assertNum(frame_index);
-    _assertNum(bpp);
     const ret = wasm.decode_frame(ptr0, len0, frame_index, bpp);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
@@ -454,9 +410,6 @@ export function decode_frame(buffer, frame_index, bpp) {
 export function decode_range(buffer, byte_offset, max_frames, bpp) {
     const ptr0 = passArray8ToWasm0(buffer, wasm.__wbindgen_malloc);
     const len0 = WASM_VECTOR_LEN;
-    _assertNum(byte_offset);
-    _assertNum(max_frames);
-    _assertNum(bpp);
     const ret = wasm.decode_range(ptr0, len0, byte_offset, max_frames, bpp);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
@@ -501,98 +454,83 @@ export function parse_footer_index(buffer) {
     const ret = wasm.parse_footer_index(ptr0, len0);
     return ret;
 }
-
-//#endregion
-
-//#region wasm imports
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
         __wbg___wbindgen_boolean_get_fa956cfa2d1bd751: function(arg0) {
             const v = arg0;
             const ret = typeof(v) === 'boolean' ? v : undefined;
-            if (!isLikeNone(ret)) {
-                _assertBoolean(ret);
-            }
             return isLikeNone(ret) ? 0xFFFFFF : ret ? 1 : 0;
         },
         __wbg___wbindgen_is_null_ea9085d691f535d3: function(arg0) {
             const ret = arg0 === null;
-            _assertBoolean(ret);
             return ret;
         },
         __wbg___wbindgen_is_undefined_c05833b95a3cf397: function(arg0) {
             const ret = arg0 === undefined;
-            _assertBoolean(ret);
             return ret;
         },
         __wbg___wbindgen_number_get_394265ed1e1b84ee: function(arg0, arg1) {
             const obj = arg1;
             const ret = typeof(obj) === 'number' ? obj : undefined;
-            if (!isLikeNone(ret)) {
-                _assertNum(ret);
-            }
             getDataViewMemory0().setFloat64(arg0 + 8 * 1, isLikeNone(ret) ? 0 : ret, true);
             getDataViewMemory0().setInt32(arg0 + 4 * 0, !isLikeNone(ret), true);
         },
         __wbg___wbindgen_throw_344f42d3211c4765: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_from_13e323c65fc8f464: function() { return logError(function (arg0) {
+        __wbg_from_13e323c65fc8f464: function(arg0) {
             const ret = Array.from(arg0);
             return ret;
-        }, arguments); },
-        __wbg_get_507a50627bffa49b: function() { return logError(function (arg0, arg1) {
+        },
+        __wbg_get_507a50627bffa49b: function(arg0, arg1) {
             const ret = arg0[arg1 >>> 0];
             return ret;
-        }, arguments); },
+        },
         __wbg_get_78f252d074a84d0b: function() { return handleError(function (arg0, arg1) {
             const ret = Reflect.get(arg0, arg1);
             return ret;
         }, arguments); },
-        __wbg_length_1f0964f4a5e2c6d8: function() { return logError(function (arg0) {
+        __wbg_length_1f0964f4a5e2c6d8: function(arg0) {
             const ret = arg0.length;
-            _assertNum(ret);
             return ret;
-        }, arguments); },
-        __wbg_length_370319915dc99107: function() { return logError(function (arg0) {
+        },
+        __wbg_length_370319915dc99107: function(arg0) {
             const ret = arg0.length;
-            _assertNum(ret);
             return ret;
-        }, arguments); },
-        __wbg_new_da52cf8fe3429cb2: function() { return logError(function () {
+        },
+        __wbg_new_da52cf8fe3429cb2: function() {
             const ret = new Object();
             return ret;
-        }, arguments); },
-        __wbg_new_with_length_e6785c33c8e4cce8: function() { return logError(function (arg0) {
+        },
+        __wbg_new_with_length_e6785c33c8e4cce8: function(arg0) {
             const ret = new Uint8Array(arg0 >>> 0);
             return ret;
-        }, arguments); },
-        __wbg_new_with_length_f8cbc3a5b9ff9368: function() { return logError(function (arg0) {
+        },
+        __wbg_new_with_length_f8cbc3a5b9ff9368: function(arg0) {
             const ret = new Array(arg0 >>> 0);
             return ret;
-        }, arguments); },
-        __wbg_set_4d7dd76f3dae2926: function() { return logError(function (arg0, arg1, arg2) {
+        },
+        __wbg_set_4d7dd76f3dae2926: function(arg0, arg1, arg2) {
             arg0.set(getArrayU8FromWasm0(arg1, arg2));
-        }, arguments); },
+        },
         __wbg_set_8535240470bf2500: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = Reflect.set(arg0, arg1, arg2);
-            _assertBoolean(ret);
             return ret;
         }, arguments); },
-        __wbg_set_8a16b38e4805b298: function() { return logError(function (arg0, arg1, arg2) {
+        __wbg_set_8a16b38e4805b298: function(arg0, arg1, arg2) {
             arg0[arg1 >>> 0] = arg2;
-        }, arguments); },
-        __wbindgen_cast_0000000000000001: function() { return logError(function (arg0) {
+        },
+        __wbindgen_cast_0000000000000001: function(arg0) {
             // Cast intrinsic for `F64 -> Externref`.
             const ret = arg0;
             return ret;
-        }, arguments); },
-        __wbindgen_cast_0000000000000002: function() { return logError(function (arg0, arg1) {
+        },
+        __wbindgen_cast_0000000000000002: function(arg0, arg1) {
             // Cast intrinsic for `Ref(String) -> Externref`.
             const ret = getStringFromWasm0(arg0, arg1);
             return ret;
-        }, arguments); },
+        },
         __wbindgen_init_externref_table: function() {
             const table = wasm.__wbindgen_externrefs;
             const offset = table.grow(4);
@@ -609,8 +547,6 @@ function __wbg_get_imports() {
     };
 }
 
-
-//#endregion
 const HeaderInfoFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_headerinfo_free(ptr, 1));
@@ -618,22 +554,10 @@ const ZmbcWasmDecoderFinalization = (typeof FinalizationRegistry === 'undefined'
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_zmbcwasmdecoder_free(ptr, 1));
 
-
-//#region intrinsics
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();
     wasm.__wbindgen_externrefs.set(idx, obj);
     return idx;
-}
-
-function _assertBoolean(n) {
-    if (typeof(n) !== 'boolean') {
-        throw new Error(`expected a boolean argument, found ${typeof(n)}`);
-    }
-}
-
-function _assertNum(n) {
-    if (typeof(n) !== 'number') throw new Error(`expected a number argument, found ${typeof(n)}`);
 }
 
 function getArrayU8FromWasm0(ptr, len) {
@@ -674,22 +598,6 @@ function isLikeNone(x) {
     return x === undefined || x === null;
 }
 
-function logError(f, args) {
-    try {
-        return f.apply(this, args);
-    } catch (e) {
-        let error = (function () {
-            try {
-                return e instanceof Error ? `${e.message}\n\nStack:\n${e.stack}` : e.toString();
-            } catch(_) {
-                return "<failed to stringify thrown value>";
-            }
-        }());
-        console.error("wasm-bindgen: imported JS function that was not marked as `catch` threw an error:", error);
-        throw e;
-    }
-}
-
 function passArray8ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 1, 1) >>> 0;
     getUint8ArrayMemory0().set(arg, ptr / 1);
@@ -719,10 +627,6 @@ function decodeText(ptr, len) {
 
 let WASM_VECTOR_LEN = 0;
 
-
-//#endregion
-
-//#region wasm loading
 let wasmModule, wasmInstance, wasm;
 function __wbg_finalize_init(instance, module) {
     wasmInstance = instance;
@@ -816,5 +720,3 @@ async function __wbg_init(module_or_path) {
 }
 
 export { initSync, __wbg_init as default };
-//#endregion
-export { wasm as __wasm }

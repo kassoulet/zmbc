@@ -123,6 +123,7 @@ pub(crate) fn run_encode_from_video(
     force_pal8: bool,
     zstd_level: i32,
     report_path: Option<&str>,
+    report_frames: usize,
 ) -> Result<(), String> {
     let encode_start = Instant::now();
 
@@ -619,8 +620,12 @@ pub(crate) fn run_encode_from_video(
             // upgrade path.
             display_aspect_ratio: None,
         };
-        let ctx =
-            crate::report::build_context(input, Path::new(output_path), encode_start.elapsed())?;
+        let ctx = crate::report::build_context(
+            input,
+            Path::new(output_path),
+            encode_start.elapsed(),
+            report_frames,
+        )?;
         let html = crate::report::render_report_html(&ctx);
         std::fs::write(rp, html).map_err(|e| format!("write report {rp}: {e}"))?;
         let bytes = std::fs::metadata(rp).map(|m| m.len()).unwrap_or(0);

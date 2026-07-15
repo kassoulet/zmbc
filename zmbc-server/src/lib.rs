@@ -1737,8 +1737,8 @@ mod wasm_tests {
         // GOP[0]
         let block_a = &data[offsets[0] as usize..offsets[1] as usize];
         let r_a = dec.decode_frame_block(block_a).unwrap();
-        let count_a = js_sys::DataView::new(&r_a.buffer(), r_a.byte_offset() as usize, 4)
-            .get_uint32_endian(0, true);
+        let dv_a = js_sys::DataView::new(&r_a.buffer(), r_a.byte_offset() as usize, 4);
+        let count_a = dv_a.get_uint32_endian(0, true);
         assert_eq!(count_a, k as u32);
         // 8-byte header (count+audio_len) + K frames of RGBA.
         assert_eq!(r_a.length() as usize, 8 + frame_bytes * k);
@@ -1746,8 +1746,8 @@ mod wasm_tests {
         // GOP[1] — sequential: carry-over `current_frame = Some(2)` from GOP[0]
         let block_b = &data[offsets[1] as usize..data.len() - zmbc_core::TRAILER_SIZE];
         let r_b = dec.decode_frame_block(block_b).unwrap();
-        let count_b = js_sys::DataView::new(&r_b.buffer(), r_b.byte_offset() as usize, 4)
-            .get_uint32_endian(0, true);
+        let dv_b = js_sys::DataView::new(&r_b.buffer(), r_b.byte_offset() as usize, 4);
+        let count_b = dv_b.get_uint32_endian(0, true);
         assert_eq!(count_b, k as u32);
         assert_eq!(r_b.length() as usize, 8 + frame_bytes * k);
     }

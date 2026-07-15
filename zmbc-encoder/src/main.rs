@@ -246,6 +246,7 @@ fn main() {
             force_pal8,
             zstd_level,
             report,
+            report_frames,
         } => match run_encode_dispatch(
             from_video.as_deref(),
             input.as_deref(),
@@ -262,6 +263,7 @@ fn main() {
             force_pal8,
             zstd_level,
             report.as_deref(),
+            report_frames,
         ) {
             Ok(()) => {
                 // run_encode_dispatch returns a friendly post-write summary via
@@ -903,6 +905,7 @@ fn run_encode_dispatch(
     force_pal8: bool,
     zstd_level: i32,
     report_path: Option<&str>,
+    report_frames: usize,
 ) -> Result<(), String> {
     if mode > 1 {
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
@@ -924,6 +927,7 @@ fn run_encode_dispatch(
             force_pal8,
             zstd_level,
             report_path,
+            report_frames,
         )
     } else if let Some(input_path) = input {
         if let Some(rp) = report_path {
@@ -1569,6 +1573,103 @@ fn write_zmbc_reencode(
     Ok(actual_count as u64)
 }
 
+// ── §6.16 `detect_zoom` regression-lock module ─────────────────────────
+//
+// Pins the "exact-match-first" ordering that cecea33 introduced to fix
+// the regression where (640, 400) was detected as (320, 200) at 2×
+// zoom and the encoder silently downscaled every XRGB8888 xtal_004
+// frame to half its source resolution. Each test below would FAIL if
+// the ordering were ever inverted back to "integer-zoom scan first,
+// exact-match fallback".
+//
+// The 5 explicit cases match the audit spec: each DOS_RES entry that
+// is itself native (no zoom) returns None, plus one synthetic 2×
+// multiplier that exercises the post-fix integer-zoom branch on the
+// positive path (not just the exact-match negative path).
+//
+// Existing `detect_zoom_two_pass_lookup` in `mod tests` below provides
+// additional bonus cases (3× zoom, non-DOS resolution, (320, 200)
+// redundancy); this dedicated module exists as a clear anchor that
+// future §6.16 audits can grep for without scrolling through the
+// 70-test catch-all module.
+
+#[cfg(test)]
+mod detect_zoom_tests {
+    use super::detect_zoom;
+
+    /// 320×200 is itself a DOS native resolution (DOS_RES entry)
+    /// — must NOT be zoom-detected. Locks the exact-match-first
+    /// behavior on the most common DOS capture size.
+    #[test]
+    fn detect_zoom_320_200_is_native() {
+        assert_eq!(detect_zoom(320, 200), None);
+    }
+
+    /// THE cecea33 regression: 640×400 is itself a DOS native
+    /// resolution (DOS_RES entry). Pre-cecea33 this was detected as
+    /// `Some((320, 200))` (an apparent 2× zoom of 320×200) and the
+    /// encoder downscaled every XRGB8888 xtal_004 frame to 320×200.
+    /// The exact-match-first ordering MUST short-circuit to None
+    /// here — the canonical failure mode for the cecea33 fix.
+    #[test]
+    fn detect_zoom_640_400_is_native_not_2x_of_320_200() {
+        assert_eq!(detect_zoom(640, 400), None);
+    }
+
+    /// 640×480 (VGA) is itself a DOS native resolution (DOS_RES
+    /// entry). Exact-match-first MUST short-circuit to None.
+    #[test]
+    fn detect_zoom_640_480_is_native() {
+        assert_eq!(detect_zoom(640, 480), None);
+    }
+
+    /// 320×400 is itself a DOS native resolution (DOS_RES entry).
+    /// Exact-match-first MUST short-circuit to None. The aspect
+    /// ratio (4:5) is non-standard — pins the height-side exact-
+    /// match branch separately from the canonical 4:3 320×240.
+    #[test]
+    fn detect_zoom_320_400_is_native() {
+        assert_eq!(detect_zoom(320, 400), None);
+    }
+
+    /// Synthetic 2× positive case: a source 1280×800 = 640×400 × 2
+    /// must be detected as a 2× zoom so the encoder downsamples to
+    /// native (640, 400) on write. This proves the post-fix
+    /// integer-zoom branch still works on the positive path (not
+    /// just the exact-match negative path the cecea33 fix was
+    /// targeting). The (640, 400) base wins over (640, 480)
+    /// because (640, 400) is iterated first in the descending-
+    /// resolution scan.
+    #[test]
+    fn detect_zoom_synthetic_1280_800_is_2x_of_640_400() {
+        assert_eq!(detect_zoom(1280, 800), Some((640, 400)));
+    }
+
+    /// 320×240 is itself a DOS native resolution (DOS_RES entry) —
+    /// the classic DOS text-mode 80×25 cell-grid resolution.
+    /// Exact-match-first MUST short-circuit to None. Note: this
+    /// test pins the **exact-match-first branch** specifically,
+    /// NOT the integer-zoom scan — a future refactor that removes
+    /// (320, 240) from `DOS_RES` would still let this input
+    /// return None (no scan candidate divides (320, 240) evenly
+    /// at ≥ 2×), so this test does not catch regressions of the
+    /// DOS_RES table itself.
+    #[test]
+    fn detect_zoom_320_240_is_native() {
+        assert_eq!(detect_zoom(320, 240), None);
+    }
+
+    /// 360×240 is itself a DOS native resolution (DOS_RES entry) —
+    /// the Atari-ST / Amiga low-resolution mode. Exact-match-first
+    /// MUST short-circuit to None. Same limitation as
+    /// `detect_zoom_320_240_is_native`: pins the exact-match-first
+    /// branch only, not the DOS_RES table membership.
+    #[test]
+    fn detect_zoom_360_240_is_native() {
+        assert_eq!(detect_zoom(360, 240), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::streaming::run_encode_from_video;
@@ -1776,6 +1877,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("must supply"));
@@ -1799,6 +1901,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         );
         assert!(r.is_err());
     }
@@ -1858,6 +1961,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
 
@@ -1916,6 +2020,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         let file = File::open(&output_path).unwrap();
@@ -1963,6 +2068,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("frame count mismatch"));
@@ -2274,6 +2380,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("ingest should succeed");
         // O.9b: with kf_interval=2 over 5 frames the encoder writes
@@ -2332,6 +2439,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2363,6 +2471,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2398,6 +2507,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2566,6 +2676,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         (video_path_dir, out_path_dir, PathBuf::from(out_path))
@@ -2965,6 +3076,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
 
@@ -3323,8 +3435,16 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         run_encode_from_video(
-            media_path, &zmbc_path, 0, true, false, 0, /* force_pal8 */ false,
-            /* zstd_level */ 19, None,
+            media_path,
+            &zmbc_path,
+            0,
+            true,
+            false,
+            0,
+            /* force_pal8 */ false,
+            /* zstd_level */ 19,
+            None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .unwrap();
         let f = File::open(&zmbc_path).expect("open .zmbc");
@@ -3848,6 +3968,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("ingest should succeed");
 
@@ -3988,6 +4109,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("ingest of synth AVI failed");
         let f = File::open(&zmbc_out).expect("open .zmbc");
@@ -4143,6 +4265,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("pack dope Mode 0");
 
@@ -4206,6 +4329,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("pack dope Mode 1");
 
@@ -4260,6 +4384,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("pack squeezed");
 
@@ -4312,6 +4437,7 @@ mod tests {
             /* force_pal8 */ false,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("pack xtal for seek");
 
@@ -4429,6 +4555,7 @@ mod tests {
             /* force_pal8 */ true,
             /* zstd_level */ 19,
             None,
+            crate::report::MAX_CAPTURE_POINTS,
         )
         .expect("pal8 pack should succeed");
 

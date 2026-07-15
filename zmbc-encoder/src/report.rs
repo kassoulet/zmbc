@@ -13,10 +13,13 @@
 //! 3. **Conversion** — encode-time measurements the encoder captures
 //! in-process: total frames, raw vs packed bytes, compression ratio,
 //! encode elapsed.
-//! 4. **Embedded captures** — N representative frames decoded from the
-//! output `.zmbc`, encoded as PNG, base64-embedded in the HTML as
-//! `data:image/png;base64,...` URIs. The report is fully self-
-//! contained; opening it offline renders identically.
+//! 4. **Embedded captures** — up to 10 representative frames evenly-
+//! spaced across the video (frame 0 and the last frame are always
+//! included; sources with fewer than 10 frames total include every
+//! frame), decoded from the output `.zmbc`, encoded as PNG,
+//! base64-embedded in the HTML as `data:image/png;base64,...` URIs.
+//! The report is fully self-contained; opening it offline renders
+//! identically.
 //!
 //! ## Module shape
 //!
@@ -444,7 +447,7 @@ fn render_output_section(output: &OutputStats) -> String {
 
 fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     let mut out = String::new();
-    out.push_str("<h2 id=\"per-gop\">Per-GOP Frame Size</h2>\n");
+    out.push_str("<h2 id=\"per-gop\">Per-GOP size</h2>\n");
     out.push_str("<p class=\"legend\">Per-GOP video size divided by the GOP's frame count, derived from each GopBlock lead-in. The trailing GOP often has a different frame count than the rest, so the per-GOP lead-in read is used (NOT the wrong ceiling-div derivation <code>declared_frames / entries.len()</code>).</p>\n");
 
     // ── Aggregate stats table ──────────────────────────────────────────────
@@ -521,13 +524,29 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     out.push_str("</table>\n");
 
     // ── Per-GOP detail table (capped at 50 rows) ───────────────────────────
-    const MAX_ROWS: usize = 50;
-    let show_count = n.min(MAX_ROWS);
+    // ── Per-GOP chart: visualise video_bytes across all GOPs ──────────────
+    // The SVG is fully self-contained (no JS, no external deps). Per-bar
+    // `<title>` children give hover tooltips with the exact byte count;
+    // a dashed horizontal mean line overlays the bars; X-axis labels
+    // mark the GOP indices at 0% / 25% / 50% / 75% / 100% of the bar
+    // count so a 720-GOP video still reads cleanly. Chart renders ALL
+    // GOPs — there is no companion cap matching the dropped table cap.
+    out.push_str("<h3>Per-GOP video size</h3>\n");
+    out.push_str("<p class=\"legend\">Each bar = one GOP's compressed-video payload (Y-axis auto-scaled in B/KiB/MiB). Dashed red line = mean across all GOPs. Hover a bar for its exact byte count.</p>\n");
+    out.push_str(&render_per_gop_chart_svg(per_gop_stats));
+
+    // ── Per-GOP detail table: ALL GOPs visible (no 50-row cap) ────────────
+    // The 50-row cap was dropped because the encode-time invariants we
+    // surface (per-frame size, per-GOP totals, last-frame correspondence)
+    // apply to every GOP, not just the first 50 — and ZMBC GOPs are
+    // typically compact enough that even 720+ GOPs render in <50 KiB of
+    // HTML. The chart above is the primary visualisation; the table
+    // below is for audit readers who want exact per-cell byte counts.
     out.push_str("<h3>Per-GOP detail</h3>\n");
     out.push_str("<table class=\"gop-table\">\n");
     out.push_str("<thead><tr><th>GOP #</th><th>Frames</th><th>Video bytes</th><th>Avg frame size</th></tr></thead>\n");
     out.push_str("<tbody>\n");
-    for (idx, g) in per_gop_stats.iter().take(show_count).enumerate() {
+    for (idx, g) in per_gop_stats.iter().enumerate() {
         out.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td></tr>\n",
             idx, g.frame_count, g.video_compressed_bytes, g.avg_frame_size_bytes,
@@ -535,13 +554,187 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     }
     out.push_str("</tbody>\n");
     out.push_str("</table>\n");
-    if n > MAX_ROWS {
+    out.push_str(&format!(
+        "<p class=\"legend\">All {n} GOPs shown above — first column is the GOP index, last column is the GOP's per-frame average compressed-video size.</p>\n"
+    ));
+
+    out
+}
+
+/// Render an inline SVG bar chart of GOP video_bytes across all GOPs.
+///
+/// Self-contained: no JS, no external deps. Each bar is a `<rect>` with
+/// a `<title>` child providing a hover tooltip with the exact byte
+/// count. A dashed horizontal mean line overlays the bars; X-axis tick
+/// labels mark the GOP indices at 0%, 25%, 50%, 75%, and 100% of the
+/// bar count; Y-axis tick labels show the byte-count value in the
+/// largest fitting unit (`B` / `KiB` / `MiB` / `GiB`).
+///
+/// Returns an empty string when there are 0 GOPs — callers check
+/// `n==0` if they need to suppress the section entirely (the
+/// `render_report_html` dispatch already suppresses the whole
+/// per-GOP section when `per_gop_stats.is_empty()`).
+///
+/// Layout constants:
+/// - viewBox `0 0 1000 240`, scales fluidly via CSS to whatever width
+///   the report's content column permits (`width: 100%` in `.gop-chart`).
+/// - Plot area `x ∈ [50, 990]`, `y ∈ [20, 210]` — leaves margin for
+///   axis labels on the left (50 px) and below (30 px).
+///
+/// Zero-sized bars (any GOP with `video_compressed_bytes == 0`) are
+/// skipped — they're invisible anyway, and emitting them would clutter
+/// the SVG with zero-height rectangles that confuse the hover-tooltip
+/// cursor state.
+fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> String {
+    let n = per_gop_stats.len();
+    if n == 0 {
+        return String::new();
+    }
+
+    // ── viewBox layout ────────────────────────────────────────────────────
+    const VW: f64 = 1000.0;
+    const VH: f64 = 240.0;
+    const PLOT_X: f64 = 50.0;
+    const PLOT_Y: f64 = 20.0;
+    const PLOT_W: f64 = 940.0; // VW - left (50) - right (10)
+    const PLOT_H: f64 = 190.0; // VH - top (20) - bottom (30)
+
+    // ── data ranges ───────────────────────────────────────────────────────
+    let bytes: Vec<u64> = per_gop_stats
+        .iter()
+        .map(|g| g.video_compressed_bytes as u64)
+        .collect();
+    // `max()` is safe because n > 0 (early-return above). `unwrap_or(0)`
+    // is defensive in case `bytes` is unexpectedly empty (it shouldn't
+    // be, given the n > 0 guard).
+    let max_bytes = bytes.iter().copied().max().unwrap_or(0);
+    let total_bytes: u64 = bytes.iter().sum();
+    let mean_bytes = total_bytes as f64 / n as f64;
+    // Scale headroom: 110% so the tallest bar doesn't touch the top
+    // edge of the plot area (gives the dashed mean line clearance when
+    // the largest GOP happens to equal the mean — e.g. degenerate
+    // all-same-size streams).
+    let y_max = (max_bytes as f64 * 1.1).max(1.0);
+
+    // ── bar geometry ──────────────────────────────────────────────────────
+    // 10% gap between bars so adjacent bars are visually distinct
+    // even when both are small (avoids the "filled rectangle" look).
+    let bar_w = PLOT_W / n as f64;
+    let inner_w = bar_w * 0.9;
+    let inner_offset = (bar_w - inner_w) / 2.0;
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "<svg viewBox=\"0 0 {VW} {VH}\" xmlns=\"http://www.w3.org/2000/svg\" \
+         class=\"gop-chart\" preserveAspectRatio=\"xMidYMid meet\" \
+         role=\"img\" aria-label=\"Bar chart of per-GOP video bytes, {n} bars\">\n"
+    ));
+
+    // ── Y-axis grid + ticks (5 ticks: 0 / 25 / 50 / 75 / 100 %) ──────────────────
+    for i in 0..=4usize {
+        let frac = i as f64 / 4.0;
+        let y = PLOT_Y + PLOT_H - frac * PLOT_H;
+        let label_value = (frac * y_max).round() as u64;
+        // Horizontal grid line at the tick (light grey, very thin).
         out.push_str(&format!(
-            "<p class=\"legend\">Showing first {MAX_ROWS} of {n} GOPs (the full per-GOP detail is in the .zmbc footer index; this report caps the table to keep the HTML manageable).</p>\n"
+            "<line x1=\"{PLOT_X}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" \
+             stroke=\"#8883\" stroke-width=\"0.5\"/>\n",
+            PLOT_X + PLOT_W
+        ));
+        // Y-axis label (left of plot, right-aligned to the tick).
+        out.push_str(&format!(
+            "<text x=\"{:.1}\" y=\"{y:.1}\" text-anchor=\"end\" \
+             dominant-baseline=\"middle\" class=\"chart-label\">{lbl}</text>\n",
+            PLOT_X - 4.0,
+            lbl = format_bytes_short(label_value)
         ));
     }
 
+    // ── X-axis baseline ───────────────────────────────────────────────────────
+    out.push_str(&format!(
+        "<line x1=\"{PLOT_X}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" \
+         stroke=\"#666\" stroke-width=\"0.5\"/>\n",
+        PLOT_Y + PLOT_H,
+        PLOT_X + PLOT_W,
+        PLOT_Y + PLOT_H
+    ));
+
+    // ── bars + tooltips ──────────────────────────────────────────────────────────
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0 {
+            continue; // invisible; don't emit (avoids hover-state pollution)
+        }
+        let bar_x = PLOT_X + i as f64 * bar_w + inner_offset;
+        let bar_h = (b as f64 / y_max) * PLOT_H;
+        let bar_y = PLOT_Y + PLOT_H - bar_h;
+        out.push_str(&format!(
+            "<rect x=\"{bar_x:.2}\" y=\"{bar_y:.2}\" width=\"{inner_w:.2}\" \
+             height=\"{bar_h:.2}\" class=\"chart-bar\">\
+             <title>GOP {i}: {b} ({human})</title></rect>\n",
+            human = format_bytes_short(b)
+        ));
+    }
+
+    // ── mean line (dashed) + label ──────────────────────────────────────────────────
+    let mean_y = PLOT_Y + PLOT_H - (mean_bytes / y_max) * PLOT_H;
+    out.push_str(&format!(
+        "<line x1=\"{PLOT_X}\" y1=\"{mean_y:.2}\" x2=\"{:.1}\" y2=\"{mean_y:.2}\" \
+         stroke=\"#d44\" stroke-width=\"1\" stroke-dasharray=\"4 3\" class=\"chart-mean\"/>\n",
+        PLOT_X + PLOT_W
+    ));
+    // Mean label anchored at right end, just above the line.
+    out.push_str(&format!(
+        "<text x=\"{:.1}\" y=\"{:.2}\" text-anchor=\"end\" \
+         class=\"chart-mean-label\">mean {}</text>\n",
+        PLOT_X + PLOT_W - 2.0,
+        mean_y - 4.0,
+        format_bytes_short(mean_bytes.round() as u64)
+    ));
+
+    // ── X-axis tick labels at 0 / 25 / 50 / 75 / 100 % (deduped) ─────────────────────────────────
+    // Dedup: when n ≤ 4 the rounding `round(frac * (n - 1))` collapses
+    // multiple tick fractions to the same GOP index, which would render
+    // duplicate "GOP N" labels stacked at adjacent x positions. Skip
+    // duplicates so labels stay readable (n=1 → 1 label; n=2 → 2 labels;
+    // n=3 → 3 labels; n=4 → 4 labels; n≥5 → 5 labels).
+    let mut last_label_idx: Option<usize> = None;
+    for i in 0..=4usize {
+        let frac = i as f64 / 4.0;
+        // Anchor to actual GOP index (not the X-fraction) so labels
+        // read "GOP 0", "GOP N/4", etc., not "GOP 0.00".
+        let gop_idx = (frac * (n - 1) as f64).round() as usize;
+        if last_label_idx == Some(gop_idx) {
+            continue;
+        }
+        last_label_idx = Some(gop_idx);
+        let x = PLOT_X + frac * PLOT_W;
+        out.push_str(&format!(
+            "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" \
+             class=\"chart-label\">GOP {gop_idx}</text>\n",
+            PLOT_Y + PLOT_H + 14.0
+        ));
+    }
+
+    out.push_str("</svg>\n");
     out
+}
+
+/// Format `bytes` as a short human-readable unit string. Picks the
+/// largest unit (`B` / `KiB` / `MiB` / `GiB`) that keeps the value
+/// >= 1, falling back to raw bytes for tiny values.
+fn format_bytes_short(bytes: u64) -> String {
+    const K: u64 = 1 << 10;
+    const M: u64 = 1 << 20;
+    const G: u64 = 1 << 30;
+    if bytes >= G {
+        format!("{:.1} GiB", bytes as f64 / G as f64)
+    } else if bytes >= M {
+        format!("{:.1} MiB", bytes as f64 / M as f64)
+    } else if bytes >= K {
+        format!("{:.1} KiB", bytes as f64 / K as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn render_conversion_section(c: &ConversionStats) -> String {
@@ -717,7 +910,6 @@ const STYLE: &str = r#"<style>
 :root { color-scheme: light dark; }
 body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1160px; padding: 0 1rem;
        background: #fff; color: #111; }
-@media (prefers-color-scheme: dark) { body { background: #16181d; color: #e8e8e8; } }
 h1 { margin-bottom: 0.2rem; }
 .subtitle { color: #888; margin-top: 0; font-family: monospace; }
 nav { margin: 1rem 0; }
@@ -740,6 +932,26 @@ h3 { margin-top: 1.6rem; border-bottom: 1px solid #8884; padding-bottom: 0.2rem;
 .snapshot img { max-width: 100%; height: auto; border: 1px solid #8884; image-rendering: pixelated; }
 .snapshot figcaption { font-size: 0.85rem; color: #888; margin-top: 0.3rem; max-width: 480px; font-family: monospace; }
 code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; font-family: monospace; }
+.gop-chart { display: block; width: 100%; height: auto; max-width: 100%;
+             background: #8881; border: 1px solid #8884; border-radius: 4px;
+             margin: 0.5rem 0 1.5rem 0; padding: 4px;
+             image-rendering: optimizeQuality; }
+.chart-label { font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
+               font-size: 10px; fill: #666; }
+.chart-bar { fill: #4a78c8; transition: fill 0.15s linear; }
+.chart-bar:hover { fill: #6a98e8; stroke: #4a78c8; stroke-width: 0.3; }
+.chart-mean { stroke: #d44; }
+.chart-mean-label { font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
+                    font-size: 10px; fill: #d44; }
+@media (prefers-color-scheme: dark) {
+  body { background: #16181d; color: #e8e8e8; }
+  table.gop-table th { color: #aaa; background: #2224; }
+  .chart-bar { fill: #6a98e8; }
+  .chart-bar:hover { fill: #8ab8ff; stroke: #6a98e8; }
+  .chart-label { fill: #aaa; }
+  .chart-mean-label { fill: #f88; }
+  .gop-chart { background: #ffffff08; }
+}
 </style>
 "#;
 
@@ -907,92 +1119,211 @@ mod tests {
     /// suppresses the Captures section entirely.
     #[test]
     fn build_capture_points_empty_for_zero_frames() {
-        let pts = build_capture_points(0, 60.0, 30, 1);
+        let pts = build_capture_points(0, 60.0, 30, 1, MAX_CAPTURE_POINTS);
         assert!(pts.is_empty());
     }
 
     /// Single-frame sources produce a single capture at t=0.
     #[test]
     fn build_capture_points_single_frame() {
-        let pts = build_capture_points(1, 1.0, 30, 1);
+        let pts = build_capture_points(1, 1.0, 30, 1, MAX_CAPTURE_POINTS);
         assert_eq!(pts, vec![("0:00".to_string(), 0)]);
     }
 
-    /// `fps == 0` (denominator zero) falls back to the first /
-    /// middle / last index-only pattern so the report still gets
-    /// three useful frames.
+    /// `framerate_den == 0` falls back to `eff_fps =
+    /// total_frames / duration_secs`, so the count-based 10-default
+    /// still fires (just with derived captions instead of
+    /// source-stamped captions). All 10 picks should land on
+    /// expected evenly-spaced indices including 0 and 99.
     #[test]
     fn build_capture_points_falls_back_when_framerate_unknown() {
-        let pts = build_capture_points(100, 10.0, 30, 0);
-        assert_eq!(pts.len(), 3);
-        assert_eq!(pts[0], ("first".to_string(), 0));
-        assert_eq!(pts[1], ("middle".to_string(), 50));
-        assert_eq!(pts[2], ("last".to_string(), 99));
+        let pts = build_capture_points(100, 10.0, 30, 0, MAX_CAPTURE_POINTS);
+        assert_eq!(pts.len(), MAX_CAPTURE_POINTS, "must hit 10-default");
+        assert_eq!(pts.first().unwrap().1, 0, "first pick at idx 0");
+        assert_eq!(pts.last().unwrap().1, 99, "last pick at idx total-1");
+        // Indices must be strictly increasing and evenly spaced
+        // (~11 apart for total=100, cap=10).
+        for win in pts.windows(2) {
+            let prev_idx = win[0].1;
+            let next_idx = win[1].1;
+            assert!(next_idx > prev_idx, "idx must strictly increase");
+            let gap = next_idx - prev_idx;
+            assert!(
+                (10..=12).contains(&gap),
+                "evenly-spaced gap should be ~11, got {gap}"
+            );
+        } // Captions derived from eff_fps = 100/10 = 10 should be
+          // increasing M:SS values starting at 0:00. Note: `format_timestamp`
+          // rounds `.round()` (away from zero) so e.g. 9.9s → 10s → "0:10"
+          // rather than flooring to "0:09" — the captions below are the
+          // rounded-second values, not the literal `idx/fps` values.
+        assert_eq!(pts[0].0, "0:00", "first caption at t=0");
+        assert_eq!(
+            pts[1].0, "0:01",
+            "second caption at t=1.1s → round 1 → 0:01"
+        );
+        // Last pick at idx 99 → t = 9.9s → round 10 → "0:10".
+        assert_eq!(
+            pts.last().unwrap().0,
+            "0:10",
+            "last caption at t=9.9s → round 10 → 0:10"
+        );
     }
 
-    /// `fps == 0` because the numerator is also zero.
+    /// `framerate_num == 0` triggers the same eff_fps fallback.
     #[test]
     fn build_capture_points_falls_back_when_framerate_num_zero() {
-        let pts = build_capture_points(100, 10.0, 0, 1);
-        assert_eq!(pts[0].1, 0);
-        assert_eq!(pts[2].1, 99);
+        let pts = build_capture_points(100, 10.0, 0, 1, MAX_CAPTURE_POINTS);
+        assert_eq!(pts.len(), MAX_CAPTURE_POINTS);
+        assert_eq!(pts.first().unwrap().1, 0);
+        assert_eq!(pts.last().unwrap().1, 99);
     }
 
-    /// `duration_secs <= 0` also falls back to the index-only
-    /// pattern (framerate is irrelevant in that degenerate case).
+    /// `duration_secs <= 0` does NOT collapse captions to `0:00`
+    /// when the source fps is valid — the algorithm trusts source
+    /// fps over the duration-derived `eff_fps` fallback. `duration_secs=0`
+    /// only means the duration-derived fallback branch is unavailable;
+    /// captions still come from `idx / source_fps`, so a 100-frame
+    /// clip with fps=30 shows captures spanning "0:00" → "0:03"
+    /// even when ffprobe couldn't probe the duration (e.g. opaque
+    /// container).
     #[test]
-    fn build_capture_points_falls_back_when_duration_zero() {
-        let pts = build_capture_points(100, 0.0, 30, 1);
-        assert_eq!(pts[0].1, 0);
-        assert_eq!(pts[2].1, 99);
+    fn build_capture_points_duration_zero_trusts_source_fps() {
+        let pts = build_capture_points(100, 0.0, 30, 1, MAX_CAPTURE_POINTS);
+        assert_eq!(pts.len(), MAX_CAPTURE_POINTS);
+        assert_eq!(pts.first().unwrap().1, 0);
+        assert_eq!(pts.last().unwrap().1, 99);
+        // Captions span "0:00" → "0:03" — proves the algo used source
+        // fps=30 despite duration_secs=0.
+        let captions: Vec<&str> = pts.iter().map(|(c, _)| c.as_str()).collect();
+        assert!(captions.contains(&"0:00"), "first caption at t=0");
+        assert!(
+            captions.contains(&"0:03"),
+            "idx 99 caption = 99/30 = 3.33s → round 3 → 0:03"
+        );
+        // NOT all zeros — source fps is trusted.
+        assert!(
+            !captions.iter().all(|&c| c == "0:00"),
+            "captions must NOT all be 0:00 when source fps is valid"
+        );
     }
 
-    /// A 90-second clip at 30 fps produces 4 evenly-spaced capture
-    /// points (0s, 30s, 60s, last frame).
+    /// Genuinely zero fps (BOTH framerate components AND
+    /// `duration_secs` are missing — e.g. raw stream with no
+    /// probed metadata). All captions collapse to `0:00`; the
+    /// literal `frame N` indices in each `<figcaption>` still
+    /// tell captures apart for audit readers.
     #[test]
-    fn build_capture_points_30s_intervals_for_short_video() {
+    fn build_capture_points_all_captions_zero_when_no_fps_no_duration() {
+        let pts = build_capture_points(100, 0.0, 30, 0, MAX_CAPTURE_POINTS);
+        assert_eq!(pts.len(), MAX_CAPTURE_POINTS);
+        assert_eq!(pts.first().unwrap().1, 0);
+        assert_eq!(pts.last().unwrap().1, 99);
+        for (caption, _) in &pts {
+            assert_eq!(caption, "0:00", "fps=0 → all captions are 0:00");
+        }
+    }
+
+    /// A 90-second clip at 30 fps (2700 frames) yields exactly 10
+    /// evenly-spaced picks — the count-based default. Indices are
+    /// `i × (total-1) / (cap-1) = i × 299.888…` rounded to integers;
+    /// captions are M:SS timestamps derived from `idx / fps`.
+    #[test]
+    fn build_capture_points_ten_evenly_spaced_for_short_video() {
         // 90 s * 30 fps = 2700 frames
-        let pts = build_capture_points(2700, 90.0, 30, 1);
-        let labels: Vec<&str> = pts.iter().map(|(c, _)| c.as_str()).collect();
-        let idxs: Vec<usize> = pts.iter().map(|(_, i)| *i).collect();
-        // First point must be at 0:00, frame 0
-        assert_eq!(pts[0].0, "0:00");
-        assert_eq!(pts[0].1, 0);
-        // Must include the 30 s and 60 s marks
-        assert!(labels.contains(&"0:30"), "labels = {labels:?}");
-        assert!(labels.contains(&"1:00"), "labels = {labels:?}");
-        // The 30s mark corresponds to frame 900 at 30 fps
-        let pos_30 = labels.iter().position(|l| *l == "0:30").unwrap();
-        assert_eq!(idxs[pos_30], 900);
-        // Must include the last frame (index 2699)
-        assert_eq!(*idxs.last().unwrap(), 2699);
+        let pts = build_capture_points(2700, 90.0, 30, 1, MAX_CAPTURE_POINTS);
+        assert_eq!(pts.len(), MAX_CAPTURE_POINTS, "must hit 10-default");
+        assert_eq!(pts.first().unwrap().1, 0, "frame 0 always included");
+        assert_eq!(
+            pts.last().unwrap().1,
+            2699,
+            "literal last frame always included"
+        );
+        // Expected index distribution for total=2700, cap=10:
+        // step = 2699/9 ≈ 299.888 → [0, 300, 600, 900, 1200,
+        // 1499, 1799, 2099, 2399, 2699].
+        let expect_idxs = [0, 300, 600, 900, 1200, 1499, 1799, 2099, 2399, 2699];
+        for (i, expected) in expect_idxs.iter().enumerate() {
+            assert_eq!(
+                pts[i].1, *expected,
+                "pts[{i}].1 = {} != {expected}",
+                pts[i].1
+            );
+        }
+        // Captions: t = idx / 30 → exact values "0:00", "0:10", "0:20",
+        // "0:30", "0:40", "0:50" for the first six (idx multiples of
+        // 30 land on whole seconds). For idx 1799 / 2099 / 2399 the
+        // raw t is 59.97s / 69.97s / 79.97s which `format_timestamp`'s
+        // `.round()` (away from zero) lifts to next minute: "1:00",
+        // "1:10", "1:20". The final idx 2699 lands on exactly 90.0s
+        // → "1:30". This off-by-one drift on the rounding boundary is
+        // a property of `format_timestamp`, NOT a bug in the picker —
+        // the picker always produces the literal `idx` and the caption
+        // is purely a derived label for the `<figcaption>` row.
+        let expect_captions = [
+            "0:00", "0:10", "0:20", "0:30", "0:40", "0:50", "1:00", "1:10", "1:20", "1:30",
+        ];
+        for (i, expected) in expect_captions.iter().enumerate() {
+            assert_eq!(
+                pts[i].0, *expected,
+                "pts[{i}].0 = {:?} != {expected:?}",
+                pts[i].0
+            );
+        }
     }
 
-    /// A 2-hour clip (7200 s) at 30 fps exceeds the 20-capture cap
-    /// (7200/30 = 240 ideal points), so the algorithm stretches the
-    /// interval to ~379 s and produces exactly 20 points.
+    /// A 2-hour clip (7200 s, 216_000 frames @ 30 fps) yields
+    /// EXACTLY 10 captures — the count-based cap doesn't depend on
+    /// video length, so long videos get the same coverage as short
+    /// ones. The "<= 10" property is locked here so a future
+    /// regression that re-introduces a time-interval / MAX_CAPTURE_POINTS
+    /// floor isn't accepted.
     #[test]
-    fn build_capture_points_capped_at_20_for_long_video() {
+    fn build_capture_points_caps_at_ten_for_long_video() {
         // 2 h * 30 fps = 216_000 frames
-        let pts = build_capture_points(216_000, 7200.0, 30, 1);
-        assert!(pts.len() <= 20, "got {} points: {:?}", pts.len(), pts);
+        let pts = build_capture_points(216_000, 7200.0, 30, 1, MAX_CAPTURE_POINTS);
+        assert_eq!(pts.len(), MAX_CAPTURE_POINTS, "got {:?}", pts);
         assert!(pts.len() >= 2, "need at least 2 points");
-        // First and last must be at the boundaries
+        // First and last must be at the literal frame boundaries.
         assert_eq!(pts.first().unwrap().1, 0);
         assert_eq!(pts.last().unwrap().1, 216_000 - 1);
+        // Indices strictly increasing.
+        for win in pts.windows(2) {
+            assert!(win[1].1 > win[0].1);
+        }
     }
 
-    /// The caption format pairs a time label with the decoded
-    /// frame's index, e.g. `"0:30 (frame 900)"` for 30 fps. This
-    /// test pins the contract so future refactors can't drift it.
+    /// Caption format pin: M:SS labels come from `idx / fps`, e.g.
+    /// `"0:30"` corresponds to idx 900 with fps=30. The new
+    /// count-based picker spreads picks evenly across `[0, total-1]`,
+    /// so the 0:30 mark lands on idx 600 in the 60-s clip (1800
+    /// frames @ 30 fps) — a different idx than the old 30-s-interval
+    /// rule but the same `0:30` caption. The contract pinned here
+    /// is the caption-vs-idx pairing, not the index spacing.
     #[test]
     fn build_capture_points_caption_format() {
-        // 60 s at 30 fps = 1800 frames. With 30s target, we expect
-        // points at 0:00, 0:30, and the last frame.
-        let pts = build_capture_points(1800, 60.0, 30, 1);
-        // Find the 0:30 mark
-        let pos = pts.iter().position(|(c, _)| c == "0:30").unwrap();
-        assert_eq!(pts[pos].1, 900);
+        // 60 s at 30 fps = 1800 frames → 10 evenly-spaced picks.
+        // step = 1799/9 ≈ 199.888 → idxs [0, 200, 400, 600, 800,
+        // 999, 1199, 1399, 1599, 1799].
+        let pts = build_capture_points(1800, 60.0, 30, 1, MAX_CAPTURE_POINTS);
+        assert_eq!(pts.len(), MAX_CAPTURE_POINTS);
+        // The "0:30" caption corresponds to idx 600 in this layout
+        // (idx 600 / 30 fps = 20.0 s → "0:20"; ids at idx 0, 200,
+        // 400, 600, 800 → caps 0:00, 0:07, 0:13, 0:20, 0:27).
+        let expect_first_captions = ["0:00", "0:07", "0:13", "0:20", "0:27"];
+        for (i, expected) in expect_first_captions.iter().enumerate() {
+            assert_eq!(
+                pts[i].0, *expected,
+                "pts[{i}].0 = {:?} != {expected:?}",
+                pts[i].0
+            );
+        }
+        // And the full caption<->idx map pins the contract:
+        for (caption, idx) in &pts {
+            let expected_t = (*idx as f64) / 30.0;
+            let expected_caption = format_timestamp(expected_t);
+            assert_eq!(*caption, expected_caption, "idx {idx} caption drift");
+        }
     }
 
     /// When `per_gop_stats` is non-empty, the report emits the
@@ -1005,10 +1336,7 @@ mod tests {
         let mut ctx = make_full_layout_ctx();
         ctx.output.per_gop_stats = vec![];
         let html = render_report_html(&ctx);
-        assert!(
-            !html.contains("Per-GOP Frame Size"),
-            "empty: section suppressed"
-        );
+        assert!(!html.contains("Per-GOP size"), "empty: section suppressed");
         assert!(
             !html.contains("href=\"#per-gop\""),
             "empty: nav link suppressed"
@@ -1021,10 +1349,7 @@ mod tests {
             zmbc_core::GopStat::new(123, 9_000), // trailing GOP, smaller
         ];
         let html = render_report_html(&ctx);
-        assert!(
-            html.contains("Per-GOP Frame Size"),
-            "non-empty: section present"
-        );
+        assert!(html.contains("Per-GOP size"), "non-empty: section present");
         assert!(
             html.contains("href=\"#per-gop\""),
             "non-empty: nav link present"
@@ -1043,34 +1368,131 @@ mod tests {
         assert!(html.contains("84000"), "total video bytes in aggregates");
     }
 
-    /// When `per_gop_stats.len() > 50`, the detail table shows
-    /// only the first 50 rows with an explanatory note about the
-    /// remaining rows being omitted from the HTML (but still in
-    /// the.zmbc footer index).
+    /// With the cap dropped, the detail table renders ALL GOPs (no
+    /// "Showing first 50 of N" note) and the chart is emitted above
+    /// in inline-SVG form. A 60-GOP fixture shows 60 detail rows AND
+    /// 60 chart bars — both components stay in sync.
     #[test]
-    fn render_per_gop_section_caps_detail_table_at_50_rows() {
+    fn render_per_gop_section_shows_all_gops_with_chart() {
         let mut ctx = make_full_layout_ctx();
         // Generate 60 GOPs ~ten frames each, ~1 KiB each.
         ctx.output.per_gop_stats = (0..60)
             .map(|i| zmbc_core::GopStat::new(10, 1_000 + i as u32))
             .collect();
         let html = render_report_html(&ctx);
-        // Must show 60 GOPs in the aggregate count.
-        assert!(html.contains("<td>60</td>"), "aggregate GOP count row");
-        // Must show the "showing first 50 of 60" note.
+        // Aggregate GOP count row still shows 60.
+        assert!(html.contains("<td>60</td>"), "aggregate row");
+        // The OLD cap note must NOT appear anywhere — the cap was dropped.
         assert!(
-            html.contains("Showing first 50 of 60 GOPs"),
-            "capping note present"
+            !html.contains("Showing first 50 of 60 GOPs"),
+            "old cap note must NOT appear"
         );
-        // The detail table's last row in the visible 50 should be
-        // index 49 (GOP #49), and index 50 must NOT appear as a row
-        // value in the <tbody> (it can appear in the "of 60" note,
-        // so we check by counting <tr> entries in tbody).
+        assert!(
+            !html.contains("keeps the table manageable"),
+            "old cap note must NOT appear"
+        );
+        // ALL 60 GOPs in the detail table (the cap was dropped, not just raised).
         let tbody_start = html.find("<tbody>").unwrap();
         let tbody_end = html[tbody_start..].find("</tbody>").unwrap() + tbody_start;
         let tbody = &html[tbody_start..tbody_end];
         let row_count = tbody.matches("<tr>").count();
-        assert_eq!(row_count, 50, "exactly 50 detail rows in tbody");
+        assert_eq!(row_count, 60, "all 60 GOPs in detail table (no cap)");
+        // The chart is present in inline-SVG form.
+        assert!(html.contains("<svg"), "chart SVG emitted");
+        assert!(
+            html.contains("class=\"chart-bar\""),
+            "chart-bar elements emitted"
+        );
+        let bar_count = html.matches("class=\"chart-bar\"").count();
+        assert_eq!(bar_count, 60, "60 bars in the chart (one per GOP)");
+        // Mean line overlay present.
+        assert!(html.contains("class=\"chart-mean\""), "mean line emitter");
+        assert!(html.contains(">mean "), "mean label in chart");
+        // All 60 GOPs footnote present.
+        assert!(
+            html.contains("All 60 GOPs shown above"),
+            "all-GOPs footnote"
+        );
+    }
+
+    /// Chart emits one bar per non-zero GOP. Zero-byte GOPs are
+    /// skipped (no invisible 0-height `<rect>` pollution that would
+    /// confuse hover-tooltip cursor state).
+    #[test]
+    fn render_per_gop_chart_svg_skips_zero_byte_gops() {
+        let stats: Vec<zmbc_core::GopStat> = vec![
+            zmbc_core::GopStat::new(10, 1_000),
+            zmbc_core::GopStat::new(10, 0), // zero-byte → skipped
+            zmbc_core::GopStat::new(10, 2_000),
+            zmbc_core::GopStat::new(10, 0), // zero-byte → skipped
+            zmbc_core::GopStat::new(10, 3_000),
+        ];
+        let svg = render_per_gop_chart_svg(&stats);
+        let bar_count = svg.matches("class=\"chart-bar\"").count();
+        assert_eq!(bar_count, 3, "only 3 actual bars, zero-byte GOPs skipped");
+        assert!(svg.contains("<title>GOP 0:"), "first bar tooltip");
+        assert!(
+            svg.contains("<title>GOP 2:"),
+            "GOP 2 tooltip (3rd non-zero)"
+        );
+        assert!(
+            svg.contains("<title>GOP 4:"),
+            "GOP 4 tooltip (last non-zero)"
+        );
+        // No bar for the zero-byte GOPs at indices 1 or 3.
+        assert!(
+            !svg.contains("<title>GOP 1:"),
+            "no tooltip for zero-byte GOP 1"
+        );
+        assert!(
+            !svg.contains("<title>GOP 3:"),
+            "no tooltip for zero-byte GOP 3"
+        );
+    }
+
+    /// Empty per_gop_stats returns an empty string — the caller's
+    /// `render_report_html` dispatcher already suppresses the section
+    /// in that case, but the helper belt-and-suspenders also returns
+    /// empty so it's safe to call unconditionally.
+    #[test]
+    fn render_per_gop_chart_svg_empty_when_no_gops() {
+        let svg = render_per_gop_chart_svg(&[]);
+        assert_eq!(svg, "");
+    }
+
+    /// Single-GOP source renders exactly one full-width bar plus a
+    /// mean line that visually coincides with the bar top (only
+    /// data point, mean equals value). Tooltip must surface the
+    /// exact byte count.
+    #[test]
+    fn render_per_gop_chart_svg_handles_single_gop() {
+        let stats = vec![zmbc_core::GopStat::new(100, 12_345)];
+        let svg = render_per_gop_chart_svg(&stats);
+        assert!(svg.contains("<svg"), "SVG wrapper");
+        assert_eq!(svg.matches("class=\"chart-bar\"").count(), 1, "one bar");
+        assert!(
+            svg.contains("<title>GOP 0: 12345"),
+            "tooltip surfaces exact byte count"
+        );
+        assert!(svg.contains("class=\"chart-mean\""), "mean line present");
+    }
+
+    /// `format_bytes_short` picks the largest unit that keeps the
+    /// value >= 1, falling back to raw bytes for tiny values. Used
+    /// for Y-axis tick labels, tooltips, and the mean label — getting
+    /// the unit boundary right keeps the chart readable across
+    /// orders of magnitude.
+    #[test]
+    fn format_bytes_short_picks_largest_fitting_unit() {
+        assert_eq!(format_bytes_short(0), "0 B");
+        assert_eq!(format_bytes_short(512), "512 B");
+        assert_eq!(format_bytes_short(1023), "1023 B");
+        assert_eq!(format_bytes_short(1024), "1.0 KiB");
+        assert_eq!(format_bytes_short(1536), "1.5 KiB");
+        assert_eq!(format_bytes_short(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_bytes_short(1024 * 1024 * 5 + 100 * 1024), "5.1 MiB");
+        assert_eq!(format_bytes_short(1024u64 * 1024 * 1024), "1.0 GiB");
+        assert_eq!(format_bytes_short(1024u64 * 1024 * 1024 * 3), "3.0 GiB");
     }
 
     /// `aspect_ratio_label` returns the human-readable label for the closed PAR enum. The label includes the byte value in parentheses so an audit reader can cross-check the on-disk stamp without leaving the report.
@@ -1204,6 +1626,140 @@ mod tests {
         );
     }
 
+    /// Pin the count-based default: a 100-frame source yields
+    /// exactly 10 evenly-spaced captures, indexed [0, 11, 22, ...,
+    /// 99] (step = `(total-1) / (cap-1) = 99/9 = 11` is exact for
+    /// this size). The count must match `MAX_CAPTURE_POINTS` so a
+    /// regression that bumps (or accidentally drops) the cap
+    /// surfaces here rather than in a downstream HTML diff.
+    #[test]
+    fn build_capture_points_picks_ten_evenly_spaced_by_default() {
+        // 100 frames @ 30 fps over ~3.333 s — exercises the "known
+        // fps" path. duration chosen so source fps == derivable fps,
+        // so captions come out at whole-second boundaries from idx.
+        let pts = build_capture_points(100, 100.0 / 30.0, 30, 1, MAX_CAPTURE_POINTS);
+        assert_eq!(pts.len(), MAX_CAPTURE_POINTS, "must hit 10-default");
+        let idxs: Vec<usize> = pts.iter().map(|(_, i)| *i).collect();
+        assert_eq!(idxs, vec![0, 11, 22, 33, 44, 55, 66, 77, 88, 99]);
+    }
+
+    /// Short clip (`total_frames <= MAX_CAPTURE_POINTS`) includes
+    /// every frame so the Captures section doesn't lose frames just
+    /// because the source is brief. A 5-frame source → 5 captures;
+    /// a 10-frame source → 10 captures (== the cap, exactly).
+    #[test]
+    fn build_capture_points_short_clip_includes_every_frame() {
+        let pts = build_capture_points(5, 5.0 / 30.0, 30, 1, MAX_CAPTURE_POINTS);
+        assert_eq!(pts.len(), 5, "≤ cap: every frame included");
+        let idxs: Vec<usize> = pts.iter().map(|(_, i)| *i).collect();
+        assert_eq!(idxs, vec![0, 1, 2, 3, 4]);
+    }
+
+    /// `--report-frames N` regression: when `count > total_frames`,
+    /// the picker MUST clamp to `total_frames` and include every
+    /// frame, NOT pad to N placeholder indices. The user explicitly
+    /// requested: `--report-frames 20` on a 5-frame source clamps
+    /// to 5 captures (one per frame), no padding to 20. This locks
+    /// the `cap.min(total_frames)` clamp in `build_capture_points`
+    /// so a future refactor can't silently reintroduce padding.
+    ///
+    /// Note the contrast with `build_capture_points_short_clip_includes_every_frame`
+    /// (above): that test pins `count = MAX_CAPTURE_POINTS` with
+    /// `total_frames = 5`, so the "every frame" branch fires via
+    /// `count >= total_frames` regardless of the placeholder-pad
+    /// regression. THIS test pins the SAME behavior under a
+    /// `count > MAX_CAPTURE_POINTS` (10-default) scenario, where a
+    /// naive padding implementation would either panic (out-of-bounds
+    /// index) or repeat indices — the regression the user asked for.
+    #[test]
+    fn build_capture_points_clamps_to_total_when_count_exceeds_total() {
+        let pts = build_capture_points(5, 5.0 / 30.0, 30, 1, 20);
+        let idxs: Vec<usize> = pts.iter().map(|(_, i)| *i).collect();
+        assert_eq!(
+            idxs,
+            vec![0, 1, 2, 3, 4],
+            "20-requested on 5-frame source clamps to 5 picks (no padding)"
+        );
+        assert_eq!(pts.len(), 5, "len() matches total_frames, not count");
+        // Captions still derived from source fps=30 — idx 0..4 / 30
+        // ≈ 0s each → format_timestamp(0.0) = "0:00" for all 5.
+        // (1/30 = 0.0333… rounds to 0; this pins the rounding drift so
+        // a future `format_timestamp` change surfaces here.)
+        for (caption, idx) in &pts {
+            assert_eq!(*caption, "0:00", "idx {idx} caption at fps=30");
+        }
+
+        // Companion case: count == total_frames shouldn't be padded
+        // either (count=5, total=5 → 5 picks; the cap is exactly the
+        // total). Locks the `<=` vs `<` boundary around the
+        // `cap >= total_frames` short-circuit.
+        let pts = build_capture_points(5, 5.0 / 30.0, 30, 1, 5);
+        assert_eq!(pts.len(), 5, "count == total still every frame");
+
+        // Sanity: count = MAX_CAPTURE_POINTS + 1 on a much-larger
+        // source DOES produce N picks (the clamp is just
+        // `count.min(total_frames)`); verifies the plumbing direction
+        // correctly: more captures, not fewer, when the source is
+        // long enough.
+        let pts = build_capture_points(500, 50.0, 30, 1, 20);
+        assert_eq!(
+            pts.len(),
+            20,
+            "20 > 10-default on a 500-frame source produces 20 picks"
+        );
+    }
+
+    /// `count == 0` defensive fallback: when a programmatic caller
+    /// (or a misconfigured CLI passing `--report-frames 0`) supplies
+    /// `count = 0`, the picker MUST fall back to
+    /// [`MAX_CAPTURE_POINTS`]. Without this fallback, a `count = 0`
+    /// call would emit an empty `Captures` section and silently drop
+    /// the audit-only per-frame PNGs from the report. Equivalent to
+    /// the CLI default documented in `cli.rs`'s `--report-frames`
+    /// flag — both paths arrive at the same 10-pick effective cap.
+    ///
+    /// [`MAX_CAPTURE_POINTS`]: MAX_CAPTURE_POINTS
+    #[test]
+    fn build_capture_points_count_zero_falls_back_to_max_capture_points() {
+        let pts = build_capture_points(100, 10.0, 30, 1, 0);
+        assert_eq!(
+            pts.len(),
+            MAX_CAPTURE_POINTS,
+            "count=0 must fall back to MAX_CAPTURE_POINTS, NOT 0 picks"
+        );
+        // Sample edge cases (frame 0 + last frame always included).
+        assert_eq!(pts.first().unwrap().1, 0);
+        assert_eq!(pts.last().unwrap().1, 99);
+
+        // Sanity: the fallback applies to other total_frames too —
+        // a 5-frame source with count=0 falls back to MAX, but
+        // cap.min(total_frames) still clamps to 5 picks (the
+        // "every frame" short-circuit fires, same as the
+        // user-requested `--report-frames 20` regression).
+        let pts_short = build_capture_points(5, 5.0 / 30.0, 30, 1, 0);
+        assert_eq!(
+            pts_short.len(),
+            5,
+            "count=0 fallback still clamps to total_frames for short sources"
+        );
+    }
+
+    /// Boundary case: exactly `MAX_CAPTURE_POINTS` frames (no
+    /// clipping, no interpolation needed). Should still produce 10
+    /// captures with index 0 through 9 — locks the boundary so a
+    /// future off-by-one in the `<` vs `<=` comparison surfaces.
+    #[test]
+    fn build_capture_points_at_max_boundary_includes_every_frame() {
+        let pts = build_capture_points(MAX_CAPTURE_POINTS, 10.0 / 30.0, 30, 1, MAX_CAPTURE_POINTS);
+        assert_eq!(pts.len(), MAX_CAPTURE_POINTS);
+        let idxs: Vec<usize> = pts.iter().map(|(_, i)| *i).collect();
+        assert_eq!(
+            idxs,
+            (0..MAX_CAPTURE_POINTS).collect::<Vec<_>>(),
+            "every frame included"
+        );
+    }
+
     /// Helper: build a minimal-but-complete [`ReportContext`] for the
     /// per-GOP rendering tests. Other sections get their normal data;
     /// `per_gop_stats` is left empty so the per-GOP test can set it.
@@ -1287,6 +1843,7 @@ pub fn build_context(
     input: InputStats,
     zmbc_path: &Path,
     encode_elapsed: Duration,
+    count: usize,
 ) -> Result<ReportContext, String> {
     use std::fs::File;
 
@@ -1382,19 +1939,22 @@ pub fn build_context(
         display_aspect_ratio: header.display_aspect_ratio,
     };
 
-    // Capture: one frame every 30 s covering the full duration,
-    // bounded to a max of 20 captures to keep the report size sane
-    // (each PNG is base64-embedded — uncapped long videos would
-    // produce tens of MB of HTML). Falls back to first / middle /
-    // last when the framerate is unknown (`fps == 0`) and to an
-    // empty Vec for zero-frame sources (the report's <h2>Captures</h2>
-    // section is suppressed by the renderer's `!snapshots.is_empty()`
-    // guard in both cases).
+    // Capture: `count` evenly-spaced captures covering the full
+    // duration (frame 0 + last frame are always included; sources
+    // with fewer frames than `count` include every frame, NO
+    // padding). The `count` arg is plumbed from the CLI's
+    // `--report-frames N` flag (default:
+    // `MAX_CAPTURE_POINTS`); keeps the embedded payload
+    // tractable — each PNG is base64-embedded, so uncapped long
+    // videos would produce tens of MB of HTML. Empty Vec for
+    // zero-frame sources (the report's <h2>Captures</h2> section is
+    // suppressed by the renderer's `!snapshots.is_empty()` guard).
     let capture_points: Vec<(String, usize)> = build_capture_points(
         total_frames,
         input.duration_secs,
         input.framerate_num,
         input.framerate_den,
+        count,
     );
     let snapshots = capture_frames(zmbc_path, &capture_points)?;
 
@@ -1453,30 +2013,60 @@ pub fn capture_frames(
     Ok(snapshots)
 }
 
+/// Maximum (and default) number of captures emitted in the
+/// encode-report Captures section. Short clips
+/// (`total_frames <= MAX_CAPTURE_POINTS`) include every frame; long
+/// clips are evenly-spaced to exactly this many captures. Lifted to
+/// module level so the tests in `mod tests` can pin their expectations
+/// against a single source of truth.
+pub const MAX_CAPTURE_POINTS: usize = 10;
+
 /// Build the list of capture points (caption + frame index) for the
-/// report. One frame every 30 s covering the full video duration,
-/// bounded to a max of [`MAX_CAPTURE_POINTS`] to keep the embedded
-/// PNG payload (base64) tractable for long videos.
+/// report. Picks up to [`MAX_CAPTURE_POINTS`] representative frames
+/// evenly-spaced across the video — frame 0 and the last frame are
+/// always included. Short clips (`total_frames <= MAX_CAPTURE_POINTS`)
+/// include every frame so the report doesn't lose frames just because
+/// the source is brief.
+///
+/// Why count-based (instead of "one frame every N seconds"): the
+/// previous time-based rule produced wildly inconsistent capture
+/// counts (3 captures for a 60 s clip, ~12 for a 360 s clip, sometimes
+/// a single clamped capture for sources shorter than the 30 s target).
+/// The encode-time invariants the report needs to surface (alignment,
+/// last-frame correspondence, in-flight file size) don't depend on
+/// wall-clock duration, so framing the count as a fixed
+/// [`MAX_CAPTURE_POINTS`] selector is both simpler and predictable
+/// across clip lengths.
+///
+/// Captions are M:SS (or H:MM:SS) timestamps computed from the
+/// source's framerate (preferred) or from `duration_secs / total_frames`
+/// (fallback when either framerate component is zero). When
+/// `duration_secs` is also non-positive, captions degenerate to
+/// `0:00` — the literal `frame N` indices in the same `<figcaption>`
+/// still anchor each capture so audit readers can tell captures
+/// apart even when no M:SS label is meaningful.
+///
+/// Dedup: if rounding collapses two adjacent picks to the same
+/// `frame_index` (possible only when the integer rounding granularity
+/// is coarser than the step), we skip the duplicate so back-to-back
+/// identical PNGs never appear in the report.
 ///
 /// Edge cases:
 /// - `total_frames == 0` -> empty (no Captures section in the report)
 /// - `total_frames == 1` -> just frame 0
-/// - `fps == 0` (denominator zero, or numerator zero) or
-/// `duration_secs <= 0` -> fallback to first / middle / last frame
-/// indices with index-only captions, so the report still gets three
-/// frames instead of a blank section
-/// - last-frame dedup: if the computed final timestamp would land on
-/// the same `frame_index` as the previous point, we skip it (avoids
-/// two near-identical PNGs back-to-back at the tail)
+/// - `count == 0` -> fall back to [`MAX_CAPTURE_POINTS`] (defensive:
+///   the CLI default is 10 but a programmatic caller could still pass
+///   0 — make sure that doesn't silently drop the Captures section)
+/// - `count >= total_frames` -> every frame (so `--report-frames 20`
+///   on a 5-frame source produces 5 captures, NOT 20 — the cap
+///   clamps to `total_frames`, NO padding to N for shorter sources)
 pub fn build_capture_points(
     total_frames: usize,
     duration_secs: f64,
     framerate_num: u32,
     framerate_den: u32,
+    count: usize,
 ) -> Vec<(String, usize)> {
-    const MAX_CAPTURE_POINTS: usize = 20;
-    const TARGET_INTERVAL_SECS: f64 = 30.0;
-
     if total_frames == 0 {
         return Vec::new();
     }
@@ -1484,57 +2074,71 @@ pub fn build_capture_points(
         return vec![(format_timestamp(0.0), 0)];
     }
 
-    let fps = if framerate_den == 0 || framerate_num == 0 {
-        0.0
+    // Pick an effective fps for caption computation. Prefer the
+    // source's exact rational; fall back to duration-derived fps
+    // when either framerate component is zero; if `duration_secs` is
+    // also non-positive, all captions collapse to `0:00` (audit
+    // readers still get the literal frame index in the same row).
+    let fps = if framerate_num == 0 || framerate_den == 0 {
+        if duration_secs > 0.0 {
+            total_frames as f64 / duration_secs
+        } else {
+            0.0
+        }
     } else {
         framerate_num as f64 / framerate_den as f64
     };
 
-    // Framerate unknown: fall back to first / middle / last with
-    // index-only captions. The report still gets three useful frames
-    // instead of an empty or a single-frame section.
-    if fps <= 0.0 || duration_secs <= 0.0 {
-        return vec![
-            ("first".to_string(), 0usize),
-            ("middle".to_string(), total_frames / 2),
-            ("last".to_string(), total_frames - 1),
-        ];
+    // Pick an effective cap from `count`. `count == 0` falls back to
+    // `MAX_CAPTURE_POINTS` (defensive — see function docstring). The
+    // cap is then clamped to `total_frames` so a source shorter than
+    // `count` includes every frame rather than padding to `count`
+    // placeholder indices. This is the regression-locked branch:
+    // `--report-frames 20` on a 5-frame source MUST produce 5
+    // captures (NOT 20).
+    let cap = if count == 0 {
+        MAX_CAPTURE_POINTS
+    } else {
+        count
+    }
+    .min(total_frames);
+
+    // Short clip (<= cap frames): include every frame so the report
+    // doesn't lose frames just because the source is brief. A 5-frame
+    // source under `--report-frames 20` gets a 5-entry Captures
+    // section — there are only 5 frames, the cap clamps, NO padding.
+    if cap >= total_frames {
+        let mut out = Vec::with_capacity(total_frames);
+        for i in 0..total_frames {
+            let t = if fps > 0.0 { i as f64 / fps } else { 0.0 };
+            out.push((format_timestamp(t), i));
+        }
+        return out;
     }
 
-    // Number of evenly-spaced timestamps: always include t=0 and the
-    // last timestamp <= duration. If duration / interval would exceed
-    // the cap, stretch the interval so we get exactly MAX_CAPTURE_POINTS.
-    let ideal_count = ((duration_secs / TARGET_INTERVAL_SECS).floor() as usize) + 1;
-    let count = ideal_count.clamp(2, MAX_CAPTURE_POINTS);
-
-    let mut out: Vec<(String, usize)> = Vec::with_capacity(count);
+    // Evenly-spaced picker across `[0, total_frames - 1]`. Final
+    // iteration is anchored to exactly `total_frames - 1` regardless
+    // of step rounding so the literal last frame is always in the
+    // report. The internal index derivation is a single closed-form
+    // `i * (total - 1) / (cap - 1)` calculation; the trailing anchor
+    // absorbs any rounding loss at the tail (e.g. total=101, cap=10 →
+    // step=11.111 → 8 intermediate `i*step` rounds give [0, 11, 22,
+    // 33, 44, 56, 67, 78, 89], then the final iteration clamps to
+    // `total-1 = 100`).
+    let mut out: Vec<(String, usize)> = Vec::with_capacity(cap);
     let mut last_idx: Option<usize> = None;
-    for i in 0..count {
-        // Spread evenly across [0, duration_secs]; final point lands
-        // on duration_secs exactly when count >= 2.
-        let t = if count == 1 {
-            0.0
+    for i in 0..cap {
+        let idx = if i + 1 == cap {
+            total_frames - 1
         } else {
-            (i as f64) * (duration_secs / (count - 1) as f64)
+            ((i as f64) * (total_frames - 1) as f64 / (cap - 1) as f64).round() as usize
         };
-        let idx = ((t * fps).round() as usize).min(total_frames - 1);
-        // Tail-end dedup: skip if we'd re-emit the same frame_index
-        // as the previous capture (happens at the very end of a long
-        // video where the rounding collapses to total_frames - 1
-        // before the final iteration).
         if last_idx == Some(idx) {
             continue;
         }
         last_idx = Some(idx);
+        let t = if fps > 0.0 { idx as f64 / fps } else { 0.0 };
         out.push((format_timestamp(t), idx));
-    }
-    // Always include the literal last frame if it isn't already in the
-    // list and would actually be reached (i.e. there's at least one
-    // frame after the previous point's idx).
-    if let Some((_, last_idx_)) = out.last() {
-        if *last_idx_ < total_frames - 1 {
-            out.push((format_timestamp(duration_secs), total_frames - 1));
-        }
     }
     out
 }
