@@ -950,61 +950,65 @@ fn zstd_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError>
 }
 
 /// Convert raw pixels (in source BPP) → RGBA8888.
+/// Optimized by Bolt: Pre-allocates zeroed output memory with `vec![0u8; pixel_count * 4]`
+/// and writes directly to output chunks via `chunks_exact_mut(4)` zipped with the input.
+/// This avoids capacity checks, bound checks, and length tracking on pushing, allowing
+/// the compiler to optimize the loops more efficiently.
 pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
     let bppb = bppb_for(bpp);
     if bppb == 0 {
         return Vec::new();
     }
     let pixel_count = raw.len() / bppb;
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    let mut rgba = vec![0u8; pixel_count * 4];
     match bpp {
         8 => {
-            for &idx in raw {
-                let pi = idx as usize * 3;
-                rgba.push(palette[pi]);
-                rgba.push(palette[pi + 1]);
-                rgba.push(palette[pi + 2]);
-                rgba.push(255);
+            for (idx, out_chunk) in raw.iter().zip(rgba.chunks_exact_mut(4)) {
+                let pi = *idx as usize * 3;
+                out_chunk[0] = palette[pi];
+                out_chunk[1] = palette[pi + 1];
+                out_chunk[2] = palette[pi + 2];
+                out_chunk[3] = 255;
             }
         }
         15 => {
-            for chunk in raw.chunks_exact(2) {
+            for (chunk, out_chunk) in raw.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
                 let p = u16::from_le_bytes([chunk[0], chunk[1]]);
                 let r = ((p >> 10) & 0x1F) as u8;
                 let g = ((p >> 5) & 0x1F) as u8;
                 let b = (p & 0x1F) as u8;
-                rgba.push((r << 3) | (r >> 2));
-                rgba.push((g << 3) | (g >> 2));
-                rgba.push((b << 3) | (b >> 2));
-                rgba.push(255);
+                out_chunk[0] = (r << 3) | (r >> 2);
+                out_chunk[1] = (g << 3) | (g >> 2);
+                out_chunk[2] = (b << 3) | (b >> 2);
+                out_chunk[3] = 255;
             }
         }
         16 => {
-            for chunk in raw.chunks_exact(2) {
+            for (chunk, out_chunk) in raw.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
                 let p = u16::from_le_bytes([chunk[0], chunk[1]]);
                 let r = ((p >> 11) & 0x1F) as u8;
                 let g = ((p >> 5) & 0x3F) as u8;
                 let b = (p & 0x1F) as u8;
-                rgba.push((r << 3) | (r >> 2));
-                rgba.push((g << 2) | (g >> 4));
-                rgba.push((b << 3) | (b >> 2));
-                rgba.push(255);
+                out_chunk[0] = (r << 3) | (r >> 2);
+                out_chunk[1] = (g << 2) | (g >> 4);
+                out_chunk[2] = (b << 3) | (b >> 2);
+                out_chunk[3] = 255;
             }
         }
         24 => {
-            for chunk in raw.chunks_exact(3) {
-                rgba.push(chunk[2]); // R
-                rgba.push(chunk[1]); // G
-                rgba.push(chunk[0]); // B
-                rgba.push(255);
+            for (chunk, out_chunk) in raw.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+                out_chunk[0] = chunk[2]; // R
+                out_chunk[1] = chunk[1]; // G
+                out_chunk[2] = chunk[0]; // B
+                out_chunk[3] = 255;
             }
         }
         32 => {
-            for chunk in raw.chunks_exact(4) {
-                rgba.push(chunk[2]); // R
-                rgba.push(chunk[1]); // G
-                rgba.push(chunk[0]); // B
-                rgba.push(255); // A (discard X)
+            for (chunk, out_chunk) in raw.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+                out_chunk[0] = chunk[2]; // R
+                out_chunk[1] = chunk[1]; // G
+                out_chunk[2] = chunk[0]; // B
+                out_chunk[3] = 255; // A (discard X)
             }
         }
         _ => {}
@@ -1579,5 +1583,27 @@ mod tests {
             frames[1].pixels, expected,
             "skip-frame delta must preserve pixel buffer byte-exact (RGBA)"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_raw_to_rgba() {
+        let width = 640;
+        let height = 480;
+        let pixel_count = width * height;
+        let palette = [127u8; 768];
+
+        println!("\n--- raw_to_rgba Micro-benchmark (640x480, 1000 iterations) ---");
+        for &bpp in &[8, 15, 16, 24, 32] {
+            let bppb = bppb_for(bpp);
+            let raw = vec![120u8; pixel_count * bppb];
+            let start = std::time::Instant::now();
+            for _ in 0..1000 {
+                let _rgba = raw_to_rgba(&raw, bpp, &palette);
+            }
+            let duration = start.elapsed();
+            println!("bpp {}: elapsed: {:?}", bpp, duration);
+        }
+        println!("-------------------------------------------------------------");
     }
 }

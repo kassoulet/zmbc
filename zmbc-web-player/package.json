@@ -12,7 +12,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "zmbc-server": "file:./pkg",
+    "zmbc-server": "file:../zmbc-web-player-simple/pkg",
     "zmbc-web-player-shared": "file:../zmbc-web-player-shared"
   },
   "devDependencies": {
