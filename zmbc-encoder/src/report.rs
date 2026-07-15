@@ -152,6 +152,9 @@ pub struct OutputStats {
     /// header; the header reader rejects unknown PAR values so this
     /// is a well-defined u8.
     pub display_aspect_ratio: u8,
+    /// Size of the metadata block in bytes (0 = no metadata). Used to
+    /// compute the container-overhead portion of the space breakdown.
+    pub metadata_size: u32,
 }
 
 /// Encode-time measurements captured inside `write_zmbc_reencode`.
@@ -441,6 +444,129 @@ fn render_output_section(output: &OutputStats) -> String {
             None => "— (no footer)".to_string(),
         },
     ));
+    // ── Space breakdown ────────────────────────────────────────────────────
+    if let Some(gop_count) = output.gop_count {
+        if gop_count > 0 && !output.per_gop_stats.is_empty() {
+            out.push_str(&render_space_breakdown(
+                output.file_size_bytes,
+                gop_count,
+                &output.per_gop_stats,
+                output.metadata_size,
+            ));
+        }
+    }
+
+    out.push_str("</table>\n");
+    out
+}
+
+/// Compute and render a space-usage breakdown: how the total file size
+/// is split between container overhead (header, GOP lead-ins, footer
+/// index, trailer, metadata), compressed video payload, and compressed
+/// audio payload — in absolute bytes and as a percentage of total.
+///
+/// Layout used for the calculation:
+/// ```text
+/// [Header: 40 B]
+/// [GOPBlock 0: 27 B lead-in + video_0 + audio_0]
+/// ...
+/// [GOPBlock M-1: lead-in + video_M-1 + audio_M-1]
+/// [Footer Index: M × 4 B]
+/// [Metadata: metadata_size B]
+/// [Trailer: 16 B]
+/// ```
+fn render_space_breakdown(
+    file_size_bytes: u64,
+    gop_count: usize,
+    per_gop_stats: &[zmbc_core::GopStat],
+    metadata_size: u32,
+) -> String {
+    use zmbc_core::HEADER_SIZE;
+    use zmbc_core::INDEX_ENTRY_SIZE;
+    use zmbc_core::TRAILER_SIZE;
+
+    const GOP_LEAD_IN: u64 = 27;
+
+    let gops = gop_count as u64;
+    let total_video: u64 = per_gop_stats
+        .iter()
+        .map(|g| g.video_compressed_bytes as u64)
+        .sum();
+
+    // Container structure: header + per-GOP lead-ins + footer index entries + trailer + metadata
+    let lead_in_total = gops * GOP_LEAD_IN;
+    let index_total = gops * INDEX_ENTRY_SIZE as u64;
+    let container_overhead = HEADER_SIZE as u64
+        + lead_in_total
+        + index_total
+        + TRAILER_SIZE as u64
+        + metadata_size as u64;
+
+    // Audio payload = what's left after removing container overhead + video
+    let known_total = container_overhead + total_video;
+    let total_audio = if file_size_bytes >= known_total {
+        file_size_bytes - known_total
+    } else {
+        0
+    };
+
+    // Percentages (with 0-division guard)
+    let pct = |bytes: u64| -> f64 {
+        if file_size_bytes > 0 {
+            (bytes as f64 / file_size_bytes as f64) * 100.0
+        } else {
+            0.0
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str("<h3>Space breakdown</h3>\n");
+    out.push_str("<table class=\"summary\">\n");
+    let row = |label: &str, value: String| {
+        format!("<tr><th>{}</th><td>{}</td></tr>\n", escape(label), value)
+    };
+
+    out.push_str(&row(
+        "Container overhead",
+        format!(
+            "{} bytes ({:.2} MiB, {:.1}%) — header + {} GOP lead-ins + {} index entries + trailer + metadata",
+            container_overhead,
+            container_overhead as f64 / (1024.0 * 1024.0),
+            pct(container_overhead),
+            gop_count,
+            gop_count,
+        ),
+    ));
+    out.push_str(&row(
+        "Video payload (compressed)",
+        format!(
+            "{} bytes ({:.2} MiB, {:.1}%)",
+            total_video,
+            total_video as f64 / (1024.0 * 1024.0),
+            pct(total_video),
+        ),
+    ));
+    out.push_str(&row(
+        "Audio payload (compressed)",
+        format!(
+            "{} bytes ({:.2} MiB, {:.1}%)",
+            total_audio,
+            total_audio as f64 / (1024.0 * 1024.0),
+            pct(total_audio),
+        ),
+    ));
+    // Sanity row showing the sum matches file_size
+    let sum = container_overhead + total_video + total_audio;
+    let sanity = if sum == file_size_bytes {
+        "✓".to_string()
+    } else {
+        format!("✗ off by {} bytes", sum.abs_diff(file_size_bytes))
+    };
+    out.push_str(&row(
+        "Total (reconciled)",
+        format!("{} bytes — {sanity}", file_size_bytes),
+    ));
+
     out.push_str("</table>\n");
     out
 }
@@ -1013,6 +1139,7 @@ mod tests {
                 mean_df_size_bytes: None,
                 per_gop_stats: vec![],
                 display_aspect_ratio: zmbc_core::PAR_SQUARE,
+                metadata_size: 0,
             },
             conversion: ConversionStats {
                 frames: 618,
@@ -1804,6 +1931,7 @@ mod tests {
                 mean_df_size_bytes: None,
                 per_gop_stats: vec![],
                 display_aspect_ratio: zmbc_core::PAR_SQUARE,
+                metadata_size: 0,
             },
             conversion: ConversionStats {
                 frames: 1323,
@@ -1937,6 +2065,9 @@ pub fn build_context(
         // Display aspect ratio: always populated from the parsed
         // header (T.8 closed enum, validated at header read time).
         display_aspect_ratio: header.display_aspect_ratio,
+        // Metadata size: not yet exposed through SeekableZmbcReader; 0 is
+        // the correct default for files without a metadata block.
+        metadata_size: 0,
     };
 
     // Capture: `count` evenly-spaced captures covering the full

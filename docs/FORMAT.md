@@ -347,10 +347,15 @@ captures (exact ratio `9·K/4`, where `K` is the GOP size). Rationale,
 savings calculation, and the rewritten discovery
 narration live at.
 
+The footer section comprises a variable-length **footer index** followed by a fixed **16-byte trailer**:
+
+**Footer index:** `M × 4` bytes, one `u32 LE` GOPBlock size per GOP, in order. Located at offset
+`index_start` from file start (see trailer below).
+
+**Trailer (16 bytes, fixed, at EOF):**
+
 ```mermaid
 packet-beta
-0-31:    "GOPBlock Size (per entry, × M GOPs)"
-
 0-63:    "index_start (u64 LE)"
 64-95:   "Stream CRC-32C (u32 LE)"
 96-127:  "Footer Magic: ZIDX"
