@@ -733,7 +733,7 @@ Actions weekly updates (was already present before this entry).
 
 ### 6.25 Split monolithic zmbc-player/src/main.rs (3,406 lines)
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] done — cache extracted to `cache.rs`, tests moved to `src/tests.rs`, `main.rs` reduced from 980→223 lines
 
 The `zmbc-player/src/main.rs` file is 3,406 lines — the second-largest
 file in the project. It contains the egui app, audio engine, test
