@@ -6,9 +6,12 @@
 #   scripts/zmbc-encode.sh [options] [<input-file> ...]
 #
 # Without positional arguments, processes every .mkv in avi-repack/.
-# Each input file is encoded twice:
-#   avi-zmbc/<stem>-m0.zmbc (zlib baseline) + avi-zmbc/<stem>-m0.html (HTML report)
-#   avi-zmbc/<stem>-m1.zmbc (zstd deep-pack) + avi-zmbc/<stem>-m1.html (HTML report)
+# Each input file is encoded with the selected modes/audio codecs + GOP variants:
+#   avi-zmbc/<stem>-m0.zmbc      (zlib baseline, FLAC audio, 500-frame GOP)
+#   avi-zmbc/<stem>-m1.zmbc      (zstd deep-pack, FLAC audio, 500-frame GOP)
+#   avi-zmbc/<stem>-m0-kf50.zmbc (zlib baseline, FLAC audio, 50-frame GOP) — only with --kf50
+#   avi-zmbc/<stem>-m1-kf50.zmbc (zstd deep-pack, FLAC audio, 50-frame GOP) — only with --kf50
+#   avi-zmbc/<stem>-m1-opus.zmbc  (zstd deep-pack, Opus audio @ 160 kbps) — only with --opus
 # The report path is derived from the .zmbc output path by replacing the
 # `.zmbc` extension with `.html`. Use --no-report to skip them, or
 # --report-dir DIR to write all reports into a single folder instead of
@@ -17,7 +20,7 @@
 #
 # Requirements:
 #   - zmbc-encoder built (cargo build --workspace)
-#   - ffmpeg / ffprobe on PATH
+#   - ffmpeg / ffprobe on PATH (libopus encoder required for Opus mode)
 #
 # Options:
 #   --output-dir DIR   Output directory for .zmbc files (default: avi-zmbc)
@@ -30,6 +33,10 @@
 #   --no-audio         Strip audio track
 #   --no-footer        Omit footer seek index (disables random-access)
 #   --no-report        Skip the per-output HTML report (default: report is ON)
+#   --kf50             Also encode 50-frame GOP variants (mode 0 + mode 1, --keyframe-interval 50)
+#   --opus-bitrate N   Opus bitrate in kbps (default: 160, only used with --opus)
+#  --zstd-level N          Zstd compression level (0-22, default 19) for mode 1
+#   --zlib-level N     Zlib compression level (0-9, default 6) for mode 0
 #   -h, --help         Show this help
 
 set -euo pipefail
@@ -188,6 +195,11 @@ FORCE_PAL8=""
 KEYFRAME_INTERVAL=""
 NO_AUDIO=""
 NO_FOOTER=""
+ZSTD_LEVEL=""
+ZLIB_LEVEL=""
+ENCODE_OPUS=0             # default OFF; --opus sets this to 1
+ENCODE_KF50=0              # default OFF; --kf50 sets this to 1
+OPUS_BITRATE=""            # default 160 kbps
 GENERATE_REPORT=1        # default ON; --no-report sets this to 0
 GENERATE_SUMMARY_REPORT=1  # default ON; --no-summary-report sets this to 0
 SUMMARY_REPORT_PATH=""     # empty = $OUTPUT_DIR/index.html; set = custom path
@@ -206,6 +218,11 @@ while [[ $# -gt 0 ]]; do
         --no-audio) NO_AUDIO="--no-audio"; shift ;;
         --no-footer) NO_FOOTER="--no-footer"; shift ;;
         --no-report) GENERATE_REPORT=0; shift ;;
+        --opus) ENCODE_OPUS=1; shift ;;
+        --kf50) ENCODE_KF50=1; shift ;;
+        --opus-bitrate) OPUS_BITRATE="--opus-bitrate $2"; shift 2 ;;
+        --zstd-level) ZSTD_LEVEL="--zstd-level $2"; shift 2 ;;
+        --zlib-level) ZLIB_LEVEL="--zlib-level $2"; shift 2 ;;
         -h|--help)
             cat >&2 <<'EOF'
 zmbc-encode — batch encode videos to .zmbc (mode 0 + mode 1)
@@ -218,9 +235,11 @@ Usage:
 Positional arguments (optional):
   One or more video files to encode.  Default: avi-repack/*.mkv.
 
-Each input is encoded twice:
-  avi-zmbc/<stem>-m0.zmbc (zlib baseline) + avi-zmbc/<stem>-m0.html (HTML report)
-  avi-zmbc/<stem>-m1.zmbc (zstd deep-pack) + avi-zmbc/<stem>-m1.html (HTML report)
+Each input is encoded with two modes × two GOP sizes:
+  avi-zmbc/<stem>-m0.zmbc      (zlib baseline, 500-frame GOP)
+  avi-zmbc/<stem>-m1.zmbc      (zstd deep-pack, 500-frame GOP)
+  avi-zmbc/<stem>-m0-kf50.zmbc (zlib baseline,  50-frame GOP) — only with --kf50
+  avi-zmbc/<stem>-m1-kf50.zmbc (zstd deep-pack,  50-frame GOP) — only with --kf50
 
 `verify` reads each .zmbc, walks every block, and checks:
   - whole-stream CRC-32C vs the trailer
@@ -240,6 +259,8 @@ Options:
   --no-audio              Strip audio track
   --no-footer             Omit footer seek index
   --no-report             Skip the per-output HTML report (default: on)
+  --kf50                 Also encode 50-frame GOP variants (mode 0 + mode 1)
+  --zlib-level N          Zlib compression level (0-9, default 6) for mode 0
   -h, --help              Show this help
 
 Requirements: zmbc-encoder on PATH or under target/release/ or target/debug/.
@@ -272,7 +293,7 @@ if [[ -n "$REPORT_DIR" ]]; then
 fi
 
 # ── Encode each input (parallel, scaled to CPU cores) ─────────────────────
-max_jobs=1
+max_jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
 # HTML-escape a string for safe embedding in element text. The four
 # characters that matter: & < > " (apostrophe omitted — we don't use
@@ -304,14 +325,14 @@ info_row() {
     local zmbc_path=$1
     local stem
     stem=$(basename "$zmbc_path" .zmbc)
-    # Derive the input stem by stripping the trailing -m{0,1} suffix.
+    # Derive the input stem by stripping the trailing -m{0,1} suffix
+    # and optional -kfN variant portion (e.g. stem-m0-kf50 → stem).
     local input_stem
-    input_stem=$(printf '%s' "$stem" | sed -E 's/-m[01]$//')
+    input_stem=$(printf '%s' "$stem" | sed -E 's/-m[01](-kf[0-9]+)?$//')
     # Derive mode (last char before .zmbc extension).
-    local mode
-    if [[ "$stem" == *-m0 ]]; then mode=0
-    elif [[ "$stem" == *-m1 ]]; then mode=1
-    else mode="?"
+    local mode="?"
+    if [[ "$stem" =~ -m([01])(-kf[0-9]+|-opus)?$ ]]; then
+        mode="${BASH_REMATCH[1]}"
     fi
 
     local info
@@ -446,6 +467,13 @@ FOOTER
 
 encode_job() {
     local input=$1 mode=$2 output=$3
+    local kfi_override=${4:-}  # optional: --keyframe-interval N override
+    # Detect opus variant from the output filename: if it contains "-m1-opus",
+    # pass --audio-codec opus. Otherwise use the default (FLAC).
+    local audio_codec_arg=()
+    if [[ "$output" == *-m1-opus.zmbc ]]; then
+        audio_codec_arg=(--audio-codec opus $OPUS_BITRATE)
+    fi
     # Derive the report path:
     #   default:       foo.zmbc → ./foo.html              (sibling of the .zmbc)
     #   --report-dir:  foo.zmbc → $REPORT_DIR/foo.html    (all reports in one folder)
@@ -471,8 +499,11 @@ encode_job() {
         -o "$output" \
         -m "$mode" \
         "${report_arg[@]}" \
+        "${audio_codec_arg[@]}" \
+        $ZSTD_LEVEL \
+        $ZLIB_LEVEL \
         $FORCE_PAL8 \
-        $KEYFRAME_INTERVAL \
+        ${kfi_override:-$KEYFRAME_INTERVAL} \
         $NO_AUDIO \
         $NO_FOOTER; then
         if (( GENERATE_REPORT )); then
@@ -507,6 +538,27 @@ for input in "${INPUTS[@]}"; do
             wait -n
         done
     done
+
+    if (( ENCODE_OPUS )); then
+        output="$OUTPUT_DIR/${stem}-m1-opus.zmbc"
+        GENERATED_ZMBCS+=("$output")
+        encode_job "$input" "1" "$output" &
+        # Throttle after launching the opus job
+        while (( $(jobs -r | wc -l) >= max_jobs )); do
+            wait -n
+        done
+    fi
+
+    if (( ENCODE_KF50 )); then
+        for mode in 0 1; do
+            output="$OUTPUT_DIR/${stem}-m${mode}-kf50.zmbc"
+            GENERATED_ZMBCS+=("$output")
+            encode_job "$input" "$mode" "$output" "--keyframe-interval 50" &
+            while (( $(jobs -r | wc -l) >= max_jobs )); do
+                wait -n
+            done
+        done
+    fi
 done
 
 wait

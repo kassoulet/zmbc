@@ -529,3 +529,114 @@ pub(crate) fn spawn_ffmpeg_to_pcm(
     }
     Ok(())
 }
+
+/// Encode raw PCM s16le data to an Opus stream at the given bitrate.
+/// Writes PCM to a temp WAV file, runs ffmpeg's libopus encoder,
+/// and returns the encoded Opus bytes.
+///
+/// WAV is used as the intermediate format because it's a well-supported
+/// ffmpeg input with explicit sample rate, channels, and bit depth —
+/// unlike raw s16le which requires the caller to pass `-ar`, `-ac`,
+/// `-f s16le` and risks misalignment. The WAV overhead is ~44 bytes
+/// per GOP and is negligible.
+pub(crate) fn encode_pcm_to_opus(
+    pcm_s16le: &[u8],
+    sample_rate: u32,
+    channels: u8,
+    bitrate_kbps: u32,
+) -> Result<Vec<u8>, String> {
+    if pcm_s16le.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Write PCM to a temp WAV file. We write the WAV header manually
+    // to avoid a dependency on hound/rodio.
+    let temp_dir = TempDir::new("zmbc-encoder-opus");
+    let wav_path = temp_dir.path().join("gop.wav");
+    write_wav_header(&wav_path, pcm_s16le, sample_rate, channels)?;
+
+    let out_path = temp_dir.path().join("gop.opus");
+    eprintln!(
+        "[zmbc-encoder] encoding Opus ({} kbps): ffmpeg -i {} -c:a libopus -b:a {}k -f opus {}",
+        bitrate_kbps,
+        wav_path.display(),
+        bitrate_kbps,
+        out_path.display()
+    );
+
+    let out = Command::new("ffmpeg")
+        .arg("-y")
+        .args(["-hide_banner", "-loglevel", "error", "-nostats"])
+        .args(["-i", &wav_path.to_string_lossy()])
+        .args([
+            "-c:a",
+            "libopus",
+            "-b:a",
+            &format!("{}k", bitrate_kbps),
+            "-f",
+            "opus",
+        ])
+        .arg(&out_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to spawn ffmpeg (opus encode): {e}"))?;
+
+    if !out.status.success() {
+        return Err(format!(
+            "ffmpeg opus encode failed (exit {:?}):\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+
+    let opus_bytes =
+        std::fs::read(&out_path).map_err(|e| format!("read opus '{}': {e}", out_path.display()))?;
+
+    Ok(opus_bytes)
+}
+
+/// Write a RIFF WAV file from PCM s16le data. Simple header: 16-bit mono/stereo,
+/// PCM format (1), no extensible chunk.
+fn write_wav_header(
+    path: &Path,
+    pcm_data: &[u8],
+    sample_rate: u32,
+    channels: u8,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let byte_rate = sample_rate * channels as u32 * 2; // 16-bit = 2 bytes
+    let block_align = channels as u16 * 2;
+    let data_size = pcm_data.len() as u32;
+    let file_size = 36 + data_size; // 36 = header size minus 8-byte RIFF header
+
+    let mut wav = Vec::with_capacity(44 + pcm_data.len());
+    // RIFF header
+    wav.write_all(b"RIFF").map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(&file_size.to_le_bytes())
+        .map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(b"WAVE").map_err(|e| format!("wav: {e}"))?;
+    // fmt chunk
+    wav.write_all(b"fmt ").map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(&16u32.to_le_bytes()) // chunk size (16 for PCM)
+        .map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(&1u16.to_le_bytes()) // audio format (1 = PCM)
+        .map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(&(channels as u16).to_le_bytes())
+        .map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(&sample_rate.to_le_bytes())
+        .map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(&byte_rate.to_le_bytes())
+        .map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(&block_align.to_le_bytes())
+        .map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(&16u16.to_le_bytes()) // bits per sample
+        .map_err(|e| format!("wav: {e}"))?;
+    // data chunk
+    wav.write_all(b"data").map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(&data_size.to_le_bytes())
+        .map_err(|e| format!("wav: {e}"))?;
+    wav.write_all(pcm_data).map_err(|e| format!("wav: {e}"))?;
+
+    std::fs::write(path, &wav).map_err(|e| format!("write wav '{}': {e}", path.display()))?;
+    Ok(())
+}

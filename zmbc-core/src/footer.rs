@@ -367,13 +367,15 @@ pub struct GopStat {
     pub frame_count: u16,
     /// Bytes of the compressed video payload for this GOP (from the lead-in's `gop_video_compressed` field). Excludes the 27-byte lead-in and the GOP's audio payload — pure video size.
     pub video_compressed_bytes: u32,
+    /// Bytes of the compressed audio payload for this GOP (from the lead-in's `gop_audio_compressed` field). `0` if the header's `AudioCodec = None`.
+    pub audio_compressed_bytes: u32,
     /// `video_compressed_bytes / frame_count` as `f64`. `0.0` when `frame_count == 0` (parser-safety sanity normally rejects this case, but the field is defensive).
     pub avg_frame_size_bytes: f64,
 }
 
 impl GopStat {
     /// Construct from raw lead-in fields. `frame_count` MUST be > 0 for the derived `avg_frame_size_bytes` to be meaningful; this constructor guards against the degenerate case.
-    pub fn new(frame_count: u16, video_compressed_bytes: u32) -> Self {
+    pub fn new(frame_count: u16, video_compressed_bytes: u32, audio_compressed_bytes: u32) -> Self {
         let avg_frame_size_bytes = if frame_count > 0 {
             video_compressed_bytes as f64 / frame_count as f64
         } else {
@@ -382,6 +384,7 @@ impl GopStat {
         Self {
             frame_count,
             video_compressed_bytes,
+            audio_compressed_bytes,
             avg_frame_size_bytes,
         }
     }

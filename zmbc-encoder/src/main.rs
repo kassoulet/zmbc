@@ -131,22 +131,15 @@ pub(crate) fn build_header(
     frame_count: u32,
     emit_footer: bool,
 ) -> ZmbcHeader {
+    let has_audio = audio_codec_has_audio(audio_codec);
     ZmbcHeader {
         width,
         height,
         pixel_format,
         compression,
         audio_codec,
-        audio_channels: if audio_codec == AudioCodec::Flac {
-            audio_channels
-        } else {
-            0
-        },
-        audio_sample_rate: if audio_codec == AudioCodec::Flac {
-            audio_sample_rate
-        } else {
-            0
-        },
+        audio_channels: if has_audio { audio_channels } else { 0 },
+        audio_sample_rate: if has_audio { audio_sample_rate } else { 0 },
         framerate,
         frame_count,
         flags: if emit_footer {
@@ -154,11 +147,7 @@ pub(crate) fn build_header(
         } else {
             HeaderFlags::EMPTY
         },
-        audio_bits_per_sample: if audio_codec == AudioCodec::Flac {
-            AUDIO_BITS_PER_SAMPLE
-        } else {
-            0
-        },
+        audio_bits_per_sample: if has_audio { AUDIO_BITS_PER_SAMPLE } else { 0 },
         display_aspect_ratio: auto_detect_par(width, height),
         metadata_size: 0,
     }
@@ -169,6 +158,23 @@ pub(crate) fn auto_detect_par(width: u16, height: u16) -> u8 {
         PAR_4_3
     } else {
         PAR_SQUARE
+    }
+}
+
+/// Helper: return true when the given `AudioCodec` carries an audio stream.
+pub(crate) fn audio_codec_has_audio(codec: AudioCodec) -> bool {
+    matches!(codec, AudioCodec::Flac | AudioCodec::Opus | AudioCodec::Pcm)
+}
+
+/// Parse an audio codec name string into an `AudioCodec` enum value.
+/// Accepts "flac" (default) and "opus".
+pub(crate) fn parse_audio_codec(s: &str) -> Result<AudioCodec, String> {
+    match s.trim().to_lowercase().as_str() {
+        "flac" => Ok(AudioCodec::Flac),
+        "opus" => Ok(AudioCodec::Opus),
+        other => Err(format!(
+            "unknown audio codec '{other}'; expected one of: flac, opus"
+        )),
     }
 }
 
@@ -245,6 +251,9 @@ fn main() {
             pixel_format,
             force_pal8,
             zstd_level,
+            zlib_level,
+            audio_codec,
+            opus_bitrate,
             report,
             report_frames,
         } => match run_encode_dispatch(
@@ -262,6 +271,9 @@ fn main() {
             keyframe_interval,
             force_pal8,
             zstd_level,
+            zlib_level,
+            &audio_codec,
+            opus_bitrate,
             report.as_deref(),
             report_frames,
         ) {
@@ -904,6 +916,9 @@ fn run_encode_dispatch(
     keyframe_interval: usize,
     force_pal8: bool,
     zstd_level: i32,
+    zlib_level: i32,
+    audio_codec_name: &str,
+    opus_bitrate: u32,
     report_path: Option<&str>,
     report_frames: usize,
 ) -> Result<(), String> {
@@ -911,6 +926,7 @@ fn run_encode_dispatch(
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
     }
 
+    let audio_codec = parse_audio_codec(audio_codec_name)?;
     let emit_footer = !no_footer_index;
 
     if let Some(video_path) = from_video {
@@ -926,6 +942,9 @@ fn run_encode_dispatch(
             keyframe_interval,
             force_pal8,
             zstd_level,
+            zlib_level,
+            audio_codec,
+            opus_bitrate,
             report_path,
             report_frames,
         )
@@ -961,6 +980,7 @@ fn run_encode_dispatch(
             emit_footer,
             keyframe_interval,
             zstd_level,
+            zlib_level,
         )
         .map(|n| {
             let kf_note = if keyframe_interval > 0 {
@@ -1025,11 +1045,11 @@ fn parse_framerate_arg(s: &str) -> Result<Framerate, String> {
 // divergence would surface as a per-GOP CRC mismatch and a whole-stream
 // CRC mismatch).
 //
-// The 11-argument signature is dictated by the streaming caller
-// (width, height, pixel_format, compression, zstd_level, frames,
-// audio_slices, palette, audio_codec, audio_sample_rate,
-// audio_channels) — do not change parameter ORDER without updating
-// both call sites in lockstep.
+// The 13-argument signature is dictated by the streaming caller
+// (width, height, pixel_format, compression, zstd_level, zlib_level,
+// frames, audio_slices, palette, audio_codec, audio_sample_rate,
+// audio_channels, opus_bitrate) — do not change parameter ORDER
+// without updating both call sites in lockstep.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_one_gop(
     width: u16,
@@ -1037,24 +1057,24 @@ pub(crate) fn encode_one_gop(
     pixel_format: PixelFormat,
     compression: CompressionType,
     zstd_level: i32,
+    zlib_level: i32,
     frames: &[Vec<u8>],
     audio_slices: &[Vec<u8>],
     palette: Option<&[u8; 768]>,
     audio_codec: AudioCodec,
     audio_sample_rate: u32,
     audio_channels: u8,
+    opus_bitrate: u32,
 ) -> Result<GopBlock, String> {
-    // ── Video: encode_gop_atomic_video ────────────────────────────────
     let mut enc = zmbc_core::ZmbzEncoder::new(width, height, pixel_format, compression);
     enc.set_zstd_level(zstd_level);
+    enc.set_zlib_level(zlib_level);
 
     let frame_refs: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
     let video_stream = enc
         .encode_gop_atomic_video(&frame_refs, palette)
-        .map_err(|e| format!("encode_gop_atomic_video: {e}"))?;
-
-    // ── Audio: splice_gop_atomic_audio ────────────────────────────────
-    let audio_stream = if audio_codec == AudioCodec::Flac {
+        .map_err(|e| format!("encode_gop_atomic_video: {e}"))?; // ── Audio: splice_gop_atomic_audio ────────────────────────────────
+    let audio_stream = if audio_codec_has_audio(audio_codec) {
         splice_gop_atomic_audio(
             audio_slices,
             audio_sample_rate,
@@ -1062,6 +1082,9 @@ pub(crate) fn encode_one_gop(
             AUDIO_BITS_PER_SAMPLE,
             compression,
             zstd_level,
+            zlib_level,
+            audio_codec,
+            opus_bitrate,
         )?
     } else {
         GopAudioStream::default()
@@ -1103,6 +1126,7 @@ fn run_encode_from_flat(
     emit_footer: bool,
     keyframe_interval: usize,
     zstd_level: i32,
+    zlib_level: i32,
 ) -> Result<u64, String> {
     let video_frames = read_prefixed_frames(video_path).map_err(|e| format!("video input: {e}"))?;
     if video_frames.is_empty() {
@@ -1186,6 +1210,7 @@ fn run_encode_from_flat(
             },
             /* palette */ None,
             zstd_level,
+            zlib_level,
         );
     }
 
@@ -1329,11 +1354,16 @@ fn write_zmbc_reencode(
     audio_channels: u8,
     palette: Option<&[u8; 768]>,
     zstd_level: i32,
+    zlib_level: i32,
 ) -> Result<u64, String> {
     let compression = match mode {
         0 => CompressionType::Zlib,
         1 => CompressionType::Zstd,
-        _ => return Err(format!("invalid compression mode: {mode} in write_zmbc_reencode")),
+        _ => {
+            return Err(format!(
+                "invalid compression mode: {mode} in write_zmbc_reencode"
+            ))
+        }
     };
 
     let out_file =
@@ -1434,12 +1464,14 @@ fn write_zmbc_reencode(
                 })
                 .collect();
 
-            let has_audio = audio_codec == AudioCodec::Flac;
+            let has_audio = audio_codec_has_audio(audio_codec);
             let palette_copy = palette.copied();
+            let w_zlib = zlib_level;
 
             handles.push(scope.spawn(move || -> GopWorkerResult {
                 let mut enc = zmbc_core::ZmbzEncoder::new(width, height, pixel_format, compression);
                 enc.set_zstd_level(zstd_level);
+                enc.set_zlib_level(w_zlib);
 
                 let mut blocks = Vec::with_capacity(worker_chunks.len());
                 for (gop_idx, frame_data, audio_data, frame_count) in &worker_chunks {
@@ -1463,6 +1495,9 @@ fn write_zmbc_reencode(
                             AUDIO_BITS_PER_SAMPLE,
                             compression,
                             zstd_level,
+                            w_zlib,
+                            audio_codec,
+                            160,
                         )
                         .map_err(|e| format!("GOP {gop_idx}: splice_gop_atomic_audio: {e}"))?
                     } else {
@@ -1876,6 +1911,9 @@ mod tests {
             /* kf int */ 0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            /* zlib_level */ 6,
+            "flac",
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         );
@@ -1900,6 +1938,9 @@ mod tests {
             /* kf int */ 0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            /* zlib_level */ 6,
+            "flac",
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         );
@@ -1960,6 +2001,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            /* zlib_level */ 6,
+            "flac",
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -2019,6 +2063,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            /* zlib_level */ 6,
+            "flac",
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -2067,6 +2114,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            /* zlib_level */ 6,
+            "flac",
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         );
@@ -2379,6 +2429,9 @@ mod tests {
             /* kf int 2 */ 2,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            0,
+            zmbc_core::AudioCodec::None,
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -2438,6 +2491,9 @@ mod tests {
             /* kf int */ 2,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            /* zlib_level */ 6,
+            "flac",
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -2470,6 +2526,9 @@ mod tests {
             3,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            /* zlib_level */ 6,
+            "flac",
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -2506,6 +2565,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            /* zlib_level */ 6,
+            "flac",
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -2546,6 +2608,7 @@ mod tests {
             false,
             0,
             /* zstd_level */ 19,
+            0,
         )
         .unwrap();
         let mut dec = zmbc_core::ZmbzDecoder::new(w, h, PixelFormat::Rgb565.bpp());
@@ -2576,6 +2639,7 @@ mod tests {
             false,
             2,
             /* zstd_level */ 19,
+            0,
         )
         .unwrap();
         let mut pixels_with_override = Vec::new();
@@ -2675,6 +2739,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            /* zlib_level */ 6,
+            "flac",
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -3075,6 +3142,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            /* zlib_level */ 6,
+            "flac",
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -3260,6 +3330,7 @@ mod tests {
             false,
             0,
             /* zstd_level */ 19,
+            0,
         )
         .unwrap();
         assert_eq!(count, frame_count as u64);
@@ -3443,6 +3514,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            0,
+            zmbc_core::AudioCodec::None,
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -3549,6 +3623,7 @@ mod tests {
             0,
             /* palette */ None,
             /* zstd_level */ 19,
+            0, // zlib_level
         )
         .expect("write_zmbc_reencode should succeed");
         assert_eq!(n, 3);
@@ -3672,6 +3747,7 @@ mod tests {
             0,     // audio_channels
             None,  // palette
             0,     // zstd_level (ignored under zlib mode)
+            0,     // zlib_level
         )
         .expect("reencode of synthetic 320×200 RGB565 capture should succeed");
 
@@ -3738,6 +3814,7 @@ mod tests {
             0,     // audio_channels
             None,  // palette
             0,     // zstd_level (ignored under zlib mode)
+            0,     // zlib_level
         )
         .expect("reencode of synthetic 640×400 RGB565 capture should succeed");
 
@@ -3799,6 +3876,7 @@ mod tests {
             0,     // audio_channels
             None,  // palette
             0,     // zstd_level (ignored under zlib mode)
+            0,     // zlib_level
         )
         .expect("reencode of synthetic 320×240 RGB565 capture should succeed");
 
@@ -3895,6 +3973,7 @@ mod tests {
             0,    // audio_channels
             None, // palette
             19,   // zstd_level
+            0,    // zlib_level
         )
         .expect("write_zmbc_reencode with empty frames should succeed");
         assert_eq!(n, 0, "zero frames encoded");
@@ -3967,6 +4046,9 @@ mod tests {
             0,    // keyframe_interval (auto ~10s → all 3 frames keyframes)
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            0,
+            zmbc_core::AudioCodec::None,
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -4108,6 +4190,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            0,
+            zmbc_core::AudioCodec::None,
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -4264,6 +4349,9 @@ mod tests {
             /* kf int */ 0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            0,
+            zmbc_core::AudioCodec::Flac,
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -4328,6 +4416,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            0,
+            zmbc_core::AudioCodec::None,
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -4383,6 +4474,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            0,
+            zmbc_core::AudioCodec::None,
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -4436,6 +4530,9 @@ mod tests {
             0,
             /* force_pal8 */ false,
             /* zstd_level */ 19,
+            0,
+            zmbc_core::AudioCodec::None,
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )
@@ -4554,6 +4651,9 @@ mod tests {
             0,
             /* force_pal8 */ true,
             /* zstd_level */ 19,
+            0,
+            zmbc_core::AudioCodec::None,
+            0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
         )

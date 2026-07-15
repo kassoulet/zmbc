@@ -75,7 +75,8 @@
 //! `run_encode_dispatch`. With streaming-only encode-path consolidation the `--streaming` CLI flag
 //! is gone — `pack --from-video` always uses this path. All other CLI
 //! knobs (`--mode`, `--no-audio`, `--force-pal8`,
-//! `--keyframe-interval`, `--zstd-level`, `--report`, `--no-footer-index`)
+//! `--keyframe-interval`, `--zstd-level`, `--audio-codec`, `--opus-bitrate`,
+//! `--report`, `--no-footer-index`)
 //! work identically.
 //!
 //! ## Errors
@@ -122,6 +123,9 @@ pub(crate) fn run_encode_from_video(
     keyframe_interval: usize,
     force_pal8: bool,
     zstd_level: i32,
+    zlib_level: i32,
+    audio_codec: AudioCodec,
+    opus_bitrate: u32,
     report_path: Option<&str>,
     report_frames: usize,
 ) -> Result<(), String> {
@@ -179,7 +183,7 @@ pub(crate) fn run_encode_from_video(
     let audio_codec = if no_audio || !probe.has_audio {
         AudioCodec::None
     } else {
-        AudioCodec::Flac
+        audio_codec
     };
 
     // ── 4. Staging temp dir (same as reference) ───────────────────────
@@ -223,7 +227,7 @@ pub(crate) fn run_encode_from_video(
     // with the per-frame video producer), but orthogonal to the
     // video memory bomb and not the bottleneck. Lift this in a
     // follow-up PR if a real capture blows up on audio RSS.
-    let audio_slices: Vec<Vec<u8>> = if audio_codec == AudioCodec::Flac {
+    let audio_slices: Vec<Vec<u8>> = if crate::audio_codec_has_audio(audio_codec) {
         eprintln!("[zmbc-encoder] extracting per-frame FLAC audio");
         let slices = extract_per_frame_flac(
             video_path,
@@ -239,9 +243,9 @@ pub(crate) fn run_encode_from_video(
         Vec::new()
     };
 
-    if audio_codec == AudioCodec::Flac && audio_slices.is_empty() {
+    if crate::audio_codec_has_audio(audio_codec) && audio_slices.is_empty() {
         eprintln!(
-            "[zmbc-encoder] warning: audio codec is FLAC but no FLAC slices were \
+            "[zmbc-encoder] warning: audio codec is set but no FLAC slices were \
              produced; check the source has an audio track"
         );
     }
@@ -344,10 +348,12 @@ pub(crate) fn run_encode_from_video(
     let w_pf = target_pf;
     let w_comp = compression;
     let w_zstd = zstd_level;
+    let w_zlib = zlib_level;
     let w_palette = palette_for_encoder;
     let w_audio_codec = audio_codec;
     let w_audio_rate = probe.audio_sample_rate;
     let w_audio_ch = probe.audio_channels;
+    let w_opus_bitrate = opus_bitrate;
 
     let mut workers = Vec::with_capacity(num_workers);
     for _ in 0..num_workers {
@@ -367,12 +373,14 @@ pub(crate) fn run_encode_from_video(
                         w_pf,
                         w_comp,
                         w_zstd,
+                        w_zlib,
                         &frames,
                         &audio,
                         w_palette.as_ref(),
                         w_audio_codec,
                         w_audio_rate,
                         w_audio_ch,
+                        w_opus_bitrate,
                     );
                     if tx.send((seq, result, frame_count)).is_err() {
                         break; // main thread dropped receiver

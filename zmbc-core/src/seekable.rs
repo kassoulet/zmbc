@@ -483,6 +483,9 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             // gop_video_compressed: u32 LE at offset 0x05.
             let video_compressed =
                 u32::from_le_bytes([lead_in[0x05], lead_in[0x06], lead_in[0x07], lead_in[0x08]]);
+            // gop_audio_compressed: u32 LE at offset 0x13.
+            let audio_compressed =
+                u32::from_le_bytes([lead_in[0x13], lead_in[0x14], lead_in[0x15], lead_in[0x16]]);
             // frame_count: u16 LE at offset 0x11.
             let frame_count = u16::from_le_bytes([lead_in[0x11], lead_in[0x12]]);
             // The parser-safety sanity in `read_gop_block` rejects
@@ -490,7 +493,11 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             // If somehow it slipped through (corrupt file), the
             // `GopStat::new` constructor returns avg = 0.0 so the
             // caller doesn't divide by zero.
-            stats.push(GopStat::new(frame_count, video_compressed));
+            stats.push(GopStat::new(
+                frame_count,
+                video_compressed,
+                audio_compressed,
+            ));
         }
         Ok(stats)
     }

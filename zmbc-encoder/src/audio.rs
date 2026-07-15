@@ -14,7 +14,8 @@ use flacenc::error::Verify;
 use flacenc::source::MemSource;
 
 use zmbc_core::{
-    compute_pcm_frame_offsets, cumulative_samples, CompressionType, Framerate, GopAudioStream,
+    compute_pcm_frame_offsets, cumulative_samples, AudioCodec, CompressionType, Framerate,
+    GopAudioStream,
 };
 
 use crate::ffmpeg::spawn_ffmpeg_to_pcm;
@@ -167,14 +168,21 @@ fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String> {
 /// [`CompressionType`] the GOP video stream uses). `zstd_level == 0` is
 /// mapped to `19` per the encoder's ordinary convention so plain
 /// `--mode 1` actually compresses tighter than libzstd's default level.
+/// `zlib_level == 0` is mapped to `6` (flate2's default).
 fn compress_zlib_or_zstd(
     raw: &[u8],
     compression: CompressionType,
     zstd_level: i32,
+    zlib_level: i32,
 ) -> Result<Vec<u8>, String> {
     match compression {
         CompressionType::Zlib => {
-            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            let lvl = if zlib_level == 0 {
+                6
+            } else {
+                zlib_level as u32
+            };
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(lvl));
             e.write_all(raw)
                 .map_err(|e| format!("zlib write_all: {e}"))?;
             e.finish().map_err(|e| format!("zlib finish: {e}"))
@@ -186,20 +194,25 @@ fn compress_zlib_or_zstd(
     }
 }
 
-/// Splice the per-frame FLAC slices of one GOP into ONE continuous FLAC
-/// stream per the GOP-atomic spec (see `docs/FORMAT.md` Audio-Slice Semantics).
+/// Splice the per-frame audio slices of one GOP into ONE continuous
+/// audio stream per the GOP-atomic spec (see `docs/FORMAT.md` Audio-Slice
+/// Semantics). Supports both FLAC and Opus output codecs.
+///
 /// Algorithm:
-/// 1. Decode each per-frame FLAC slice to PCM (via claxon).
+/// 1. Decode each per-frame audio slice to PCM (via claxon for FLAC slices;
+///    Opus slices pass through as pre-decoded PCM).
 /// 2. Concatenate the PCM buffers (per-frame boundaries are NOT preserved
 ///    on disk — the decoder re-derives them from the header's rational
 ///    framerate + `audio_sample_rate` via R.8's floor math).
-/// 3. Re-encode as ONE FLAC stream via the existing flacenc encoder.
-/// 4. Compress the FLAC stream with zlib or zstd (same [`CompressionType`]
+/// 3. Re-encode as ONE audio stream (FLAC via flacenc, or Opus via ffmpeg's
+///    libopus at the requested bitrate).
+/// 4. Compress the audio stream with zlib or zstd (same [`CompressionType`]
 ///    the GOP video stream uses).
 ///
 /// Returns a [`GopAudioStream`] ready to be combined with a [`GopVideoStream`]
 /// via [`GopBlock::with_audio`]. Empty input → empty `GopAudioStream`
 /// (caller-side `AudioCodec = None` flow bypasses audio entirely).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn splice_gop_atomic_audio(
     per_frame_flac_slices: &[Vec<u8>],
     sample_rate: u32,
@@ -207,6 +220,9 @@ pub(crate) fn splice_gop_atomic_audio(
     bits_per_sample: u8,
     compression: CompressionType,
     zstd_level: i32,
+    zlib_level: i32,
+    audio_codec: AudioCodec,
+    opus_bitrate: u32,
 ) -> Result<GopAudioStream, String> {
     // O.9b hardcodes 16-bit s16le audio (the WASM-friendly smallest
     // PCM width that is still lossless for the projects float-derived
@@ -217,7 +233,7 @@ pub(crate) fn splice_gop_atomic_audio(
     if bits_per_sample != 16 {
         return Err(format!(
             "audio_bits_per_sample = {bits_per_sample} not yet supported; \
-                 O.9b hardcodes 16-bit s16le FLAC re-encode (silent \
+                 O.9b hardcodes 16-bit s16le audio re-encode (silent \
                  truncation is worse than a clear reject)"
         ));
     }
@@ -236,20 +252,35 @@ pub(crate) fn splice_gop_atomic_audio(
         return Ok(GopAudioStream::default());
     }
     let gop_audio_uncompressed = (all_pcm.len() * 2) as u32;
-    // Re-encode concatenated PCM → ONE FLAC stream per GOP. Convert to
-    // little-endian i16 bytes to match `encode_pcm_to_flac`'s existing
-    // input contract.
+    // Convert to little-endian i16 bytes to match the encoder input contract.
     let pcm_le: Vec<u8> = all_pcm
         .iter()
         .flat_map(|s| (*s as i16).to_le_bytes())
         .collect();
-    let flac_stream = encode_pcm_to_flac(&pcm_le, sample_rate, channels)?;
-    let gop_audio_payload = compress_zlib_or_zstd(&flac_stream, compression, zstd_level)?;
-    let gop_audio_compressed = gop_audio_payload.len() as u32;
+
+    // Encode PCM to the selected audio codec.
+    let audio_stream = match audio_codec {
+        AudioCodec::Flac => {
+            let flac = encode_pcm_to_flac(&pcm_le, sample_rate, channels)?;
+            compress_zlib_or_zstd(&flac, compression, zstd_level, zlib_level)?
+        }
+        AudioCodec::Opus => {
+            let opus =
+                crate::ffmpeg::encode_pcm_to_opus(&pcm_le, sample_rate, channels, opus_bitrate)?;
+            compress_zlib_or_zstd(&opus, compression, zstd_level, zlib_level)?
+        }
+        other => {
+            return Err(format!(
+                "unsupported audio codec for splice_gop_atomic_audio: {other:?} \
+                 (only Flac and Opus are supported)"
+            ));
+        }
+    };
+    let gop_audio_compressed = audio_stream.len() as u32;
     Ok(GopAudioStream {
         gop_audio_compressed,
         gop_audio_uncompressed,
-        gop_audio_payload,
+        gop_audio_payload: audio_stream,
     })
 }
 

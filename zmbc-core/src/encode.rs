@@ -247,6 +247,10 @@ pub struct ZmbzEncoder {
     /// than `CompressionType::Zlib`, instead of silently falling back
     /// to libzstd's default of level 3.
     zstd_level: i32,
+    /// Zlib compression level (0–9). `0` is mapped to `6` (flate2's default)
+    /// inside `compress()`. Only used when `compression` is
+    /// `CompressionType::Zlib`.
+    zlib_level: i32,
 }
 
 impl ZmbzEncoder {
@@ -273,6 +277,7 @@ impl ZmbzEncoder {
             palette: [0u8; 768],
             have_keyframe: false,
             zstd_level: 19,
+            zlib_level: 6,
         }
     }
 
@@ -300,6 +305,13 @@ impl ZmbzEncoder {
     /// independent and side-effect-free.
     pub fn set_zstd_level(&mut self, level: i32) {
         self.zstd_level = level;
+    }
+
+    /// Set the zlib compression level used by `compress()` when this
+    /// encoder is in `CompressionType::Zlib` mode. A value of `0`
+    /// selects flate2's default (6). Only used with --mode 0 (zlib).
+    pub fn set_zlib_level(&mut self, level: i32) {
+        self.zlib_level = level;
     }
 
     /// Validate that `pixels` matches the encoder's declared dimensions
@@ -462,7 +474,12 @@ impl ZmbzEncoder {
     fn compress(&self, raw: &[u8]) -> Result<Vec<u8>, ZmbzError> {
         match self.compression {
             CompressionType::Zlib => {
-                let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+                let lvl = if self.zlib_level == 0 {
+                    6
+                } else {
+                    self.zlib_level as u32
+                };
+                let mut e = ZlibEncoder::new(Vec::new(), Compression::new(lvl));
                 e.write_all(raw).map_err(ZmbzError::Io)?;
                 e.finish().map_err(ZmbzError::Io)
             }

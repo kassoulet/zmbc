@@ -291,8 +291,6 @@ Multiformat analyzer with three subcommands:
 For batch processing of legacy captures, the `scripts/zmbv-pipeline.sh`
 helper runs the pipeline's built-in repack + standalone inspect on every `.avi` in a directory.
 
----
-
 ## State of the project
 
 ## License

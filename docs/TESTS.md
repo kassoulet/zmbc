@@ -50,9 +50,9 @@ cargo test -p zmbc-core
 cargo test -p zmbc-encoder
 
 # Fuzz (requires nightly + cargo-fuzz):
-cargo +nightly fuzz run fuzz_header    -p zmbc-core
-cargo +nightly fuzz run fuzz_gop_block -p zmbc-core
-cargo +nightly fuzz run fuzz_seekable_reader -p zmbc-core
+cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_header
+cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_gop_block
+cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_seekable_reader
 ```
 
 ---
@@ -244,7 +244,7 @@ Located in `zmbc-core/fuzz/fuzz_targets/`. Use `cargo-fuzz` (requires nightly).
 
 Run (e.g.):
 ```bash
-cargo +nightly fuzz run fuzz_header -p zmbc-core -- -max_total_time=60
+cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_header -- -max_total_time=60
 ```
 
 ---
@@ -535,9 +535,9 @@ cargo test -p zmbc-encoder --test e2e_verify_all_fixtures -- --ignored --nocaptu
 cargo test -p zmbc-core --test gop_cache_benchmark --release -- --ignored --nocapture
 
 # ── Fuzz ────────────────────────────────────────────────────
-cargo +nightly fuzz run fuzz_header -p zmbc-core
-cargo +nightly fuzz run fuzz_gop_block -p zmbc-core
-cargo +nightly fuzz run fuzz_seekable_reader -p zmbc-core
+cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_header
+cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_gop_block
+cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_seekable_reader
 
 # ── TypeScript ──────────────────────────────────────────────
 cd zmbc-web-player-simple && npx vitest run

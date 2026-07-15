@@ -99,6 +99,24 @@ pub(crate) enum Commands {
         #[arg(long, default_value = "19")]
         zstd_level: i32,
 
+        /// Zlib compression level (0–9, default 6). 0 is mapped to 6
+        /// inside the encoder. Only used with --mode 0.
+        #[arg(long, default_value = "6")]
+        zlib_level: i32,
+
+        /// Audio codec to use: flac or opus.
+        ///
+        /// FLAC is the default and produces lossless audio. Opus is
+        /// lossy but more efficient at lower bitrates. When set to
+        /// opus, use --opus-bitrate to control the encoding quality.
+        #[arg(long, default_value = "flac", value_name = "CODEC")]
+        audio_codec: String,
+
+        /// Opus encoding bitrate in kbps (only used with --audio-codec opus).
+        /// 160 is a good default for most content.
+        #[arg(long, default_value = "160", value_name = "KBPS")]
+        opus_bitrate: u32,
+
         /// Generate a self-contained HTML report (input probe, output stats,
         /// conversion stats, embedded PNG captures) to `<path>` after packing.
         /// The flag is currently honoured only with `--from-video`; the

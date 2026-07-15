@@ -504,11 +504,7 @@ fn render_space_breakdown(
 
     // Audio payload = what's left after removing container overhead + video
     let known_total = container_overhead + total_video;
-    let total_audio = if file_size_bytes >= known_total {
-        file_size_bytes - known_total
-    } else {
-        0
-    };
+    let total_audio = file_size_bytes.saturating_sub(known_total);
 
     // Percentages (with 0-division guard)
     let pct = |bytes: u64| -> f64 {
@@ -583,6 +579,10 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
         .iter()
         .map(|g| g.video_compressed_bytes as u64)
         .sum();
+    let total_audio_bytes: u64 = per_gop_stats
+        .iter()
+        .map(|g| g.audio_compressed_bytes as u64)
+        .sum();
     let mean_frame_size = if total_frames > 0 {
         total_video_bytes as f64 / total_frames as f64
     } else {
@@ -628,6 +628,14 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
         ),
     ));
     out.push_str(&row(
+        "Total audio bytes (sum of gop_audio_compressed)",
+        format!(
+            "{} bytes ({:.2} MiB)",
+            total_audio_bytes,
+            total_audio_bytes as f64 / (1024.0 * 1024.0)
+        ),
+    ));
+    out.push_str(&row(
         "Mean frame size (total_video / total_frames)",
         format!("{:.2} bytes/frame", mean_frame_size),
     ));
@@ -658,7 +666,7 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     // count so a 720-GOP video still reads cleanly. Chart renders ALL
     // GOPs — there is no companion cap matching the dropped table cap.
     out.push_str("<h3>Per-GOP video size</h3>\n");
-    out.push_str("<p class=\"legend\">Each bar = one GOP's compressed-video payload (Y-axis auto-scaled in B/KiB/MiB). Dashed red line = mean across all GOPs. Hover a bar for its exact byte count.</p>\n");
+    out.push_str("<p class=\"legend\">Stacked columns: <span style=\"color:#4a78c8\">▊ video</span> + <span style=\"color:#3d9e6a\">▊ audio</span> = GOP payload total (Y-axis auto-scaled in B/KiB/MiB). Dashed red line = mean of total across all GOPs. Hover a segment for exact byte counts.</p>\n");
     out.push_str(&render_per_gop_chart_svg(per_gop_stats));
 
     // ── Per-GOP detail table: ALL GOPs visible (no 50-row cap) ────────────
@@ -670,12 +678,16 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     // below is for audit readers who want exact per-cell byte counts.
     out.push_str("<h3>Per-GOP detail</h3>\n");
     out.push_str("<table class=\"gop-table\">\n");
-    out.push_str("<thead><tr><th>GOP #</th><th>Frames</th><th>Video bytes</th><th>Avg frame size</th></tr></thead>\n");
+    out.push_str("<thead><tr><th>GOP #</th><th>Frames</th><th>Video bytes</th><th>Audio bytes</th><th>Avg frame size</th></tr></thead>\n");
     out.push_str("<tbody>\n");
     for (idx, g) in per_gop_stats.iter().enumerate() {
         out.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td></tr>\n",
-            idx, g.frame_count, g.video_compressed_bytes, g.avg_frame_size_bytes,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td></tr>\n",
+            idx,
+            g.frame_count,
+            g.video_compressed_bytes,
+            g.audio_compressed_bytes,
+            g.avg_frame_size_bytes,
         ));
     }
     out.push_str("</tbody>\n");
@@ -687,14 +699,17 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     out
 }
 
-/// Render an inline SVG bar chart of GOP video_bytes across all GOPs.
+/// Render an inline SVG stacked-bar chart of GOP video + audio bytes
+/// across all GOPs. Video is the bottom segment (blue), audio is the
+/// top segment (green/teal), stacked so the bar height shows their sum.
 ///
-/// Self-contained: no JS, no external deps. Each bar is a `<rect>` with
-/// a `<title>` child providing a hover tooltip with the exact byte
-/// count. A dashed horizontal mean line overlays the bars; X-axis tick
-/// labels mark the GOP indices at 0%, 25%, 50%, 75%, and 100% of the
-/// bar count; Y-axis tick labels show the byte-count value in the
-/// largest fitting unit (`B` / `KiB` / `MiB` / `GiB`).
+/// Self-contained: no JS, no external deps. Each bar segment is a
+/// `<rect>` with a `<title>` child providing a hover tooltip with the
+/// exact byte count. A dashed horizontal mean-of-total line overlays
+/// the bars; X-axis tick labels mark the GOP indices at 0%, 25%, 50%,
+/// 75%, and 100% of the bar count; Y-axis tick labels show the
+/// byte-count value in the largest fitting unit (`B` / `KiB` / `MiB` /
+/// `GiB`).
 ///
 /// Returns an empty string when there are 0 GOPs — callers check
 /// `n==0` if they need to suppress the section entirely (the
@@ -707,10 +722,10 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
 /// - Plot area `x ∈ [50, 990]`, `y ∈ [20, 210]` — leaves margin for
 ///   axis labels on the left (50 px) and below (30 px).
 ///
-/// Zero-sized bars (any GOP with `video_compressed_bytes == 0`) are
-/// skipped — they're invisible anyway, and emitting them would clutter
-/// the SVG with zero-height rectangles that confuse the hover-tooltip
-/// cursor state.
+/// Zero-height bar segments (GOP with `video_compressed_bytes == 0`
+/// or `audio_compressed_bytes == 0`) are skipped — they're invisible
+/// anyway, and emitting them would clutter the SVG with zero-height
+/// rectangles that confuse the hover-tooltip cursor state.
 fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     let n = per_gop_stats.len();
     if n == 0 {
@@ -726,21 +741,18 @@ fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     const PLOT_H: f64 = 190.0; // VH - top (20) - bottom (30)
 
     // ── data ranges ───────────────────────────────────────────────────────
-    let bytes: Vec<u64> = per_gop_stats
+    // For stacked bars, each GOP's column height = video + audio, summed.
+    let totals: Vec<u64> = per_gop_stats
         .iter()
-        .map(|g| g.video_compressed_bytes as u64)
+        .map(|g| (g.video_compressed_bytes as u64) + (g.audio_compressed_bytes as u64))
         .collect();
-    // `max()` is safe because n > 0 (early-return above). `unwrap_or(0)`
-    // is defensive in case `bytes` is unexpectedly empty (it shouldn't
-    // be, given the n > 0 guard).
-    let max_bytes = bytes.iter().copied().max().unwrap_or(0);
-    let total_bytes: u64 = bytes.iter().sum();
-    let mean_bytes = total_bytes as f64 / n as f64;
-    // Scale headroom: 110% so the tallest bar doesn't touch the top
-    // edge of the plot area (gives the dashed mean line clearance when
-    // the largest GOP happens to equal the mean — e.g. degenerate
-    // all-same-size streams).
-    let y_max = (max_bytes as f64 * 1.1).max(1.0);
+    // `max()` is safe because n > 0 (early-return above).
+    let max_total = totals.iter().copied().max().unwrap_or(0);
+    let grand_total: u64 = totals.iter().sum();
+    let mean_bytes = grand_total as f64 / n as f64;
+    // Scale headroom: 110% so the tallest stacked column doesn't touch
+    // the top edge of the plot area.
+    let y_max = (max_total as f64 * 1.1).max(1.0);
 
     // ── bar geometry ──────────────────────────────────────────────────────
     // 10% gap between bars so adjacent bars are visually distinct
@@ -753,7 +765,7 @@ fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     out.push_str(&format!(
         "<svg viewBox=\"0 0 {VW} {VH}\" xmlns=\"http://www.w3.org/2000/svg\" \
          class=\"gop-chart\" preserveAspectRatio=\"xMidYMid meet\" \
-         role=\"img\" aria-label=\"Bar chart of per-GOP video bytes, {n} bars\">\n"
+         role=\"img\" aria-label=\"Stacked bar chart of per-GOP video + audio bytes, {n} bars\">\n"
     ));
 
     // ── Y-axis grid + ticks (5 ticks: 0 / 25 / 50 / 75 / 100 %) ──────────────────
@@ -785,20 +797,36 @@ fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> String {
         PLOT_Y + PLOT_H
     ));
 
-    // ── bars + tooltips ──────────────────────────────────────────────────────────
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == 0 {
-            continue; // invisible; don't emit (avoids hover-state pollution)
-        }
+    // ── stacked bars (video bottom, audio top) + tooltips ─────────────────────────
+    for (i, g) in per_gop_stats.iter().enumerate() {
+        let v = g.video_compressed_bytes as u64;
+        let a = g.audio_compressed_bytes as u64;
+        let t = v + a;
         let bar_x = PLOT_X + i as f64 * bar_w + inner_offset;
-        let bar_h = (b as f64 / y_max) * PLOT_H;
-        let bar_y = PLOT_Y + PLOT_H - bar_h;
-        out.push_str(&format!(
-            "<rect x=\"{bar_x:.2}\" y=\"{bar_y:.2}\" width=\"{inner_w:.2}\" \
-             height=\"{bar_h:.2}\" class=\"chart-bar\">\
-             <title>GOP {i}: {b} ({human})</title></rect>\n",
-            human = format_bytes_short(b)
-        ));
+
+        // Video segment (bottom, blue). Always drawn when v > 0.
+        if v > 0 {
+            let v_h = (v as f64 / y_max) * PLOT_H;
+            let v_y = PLOT_Y + PLOT_H - v_h;
+            out.push_str(&format!(
+                "<rect x=\"{bar_x:.2}\" y=\"{v_y:.2}\" width=\"{inner_w:.2}\" \
+                 height=\"{v_h:.2}\" class=\"chart-bar\">\
+                 <title>GOP {i} video: {v} ({v_human})</title></rect>\n",
+                v_human = format_bytes_short(v)
+            ));
+        } // Audio segment (top, green/teal). Always drawn when a > 0.
+        if a > 0 {
+            let a_h = (a as f64 / y_max) * PLOT_H;
+            // Audio sits on top of video (or at baseline if v == 0).
+            let a_total_y = PLOT_Y + PLOT_H - a_h - (v as f64 / y_max) * PLOT_H;
+            out.push_str(&format!(
+                "<rect x=\"{bar_x:.2}\" y=\"{a_total_y:.2}\" width=\"{inner_w:.2}\" \
+                 height=\"{a_h:.2}\" class=\"chart-audio-bar\">\
+                 <title>GOP {i} audio: {a} ({a_human}) / total: {t} ({t_human})</title></rect>\n",
+                a_human = format_bytes_short(a),
+                t_human = format_bytes_short(t)
+            ));
+        }
     }
 
     // ── mean line (dashed) + label ──────────────────────────────────────────────────
@@ -1066,6 +1094,8 @@ code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; font-fam
                font-size: 10px; fill: #666; }
 .chart-bar { fill: #4a78c8; transition: fill 0.15s linear; }
 .chart-bar:hover { fill: #6a98e8; stroke: #4a78c8; stroke-width: 0.3; }
+.chart-audio-bar { fill: #3d9e6a; transition: fill 0.15s linear; }
+.chart-audio-bar:hover { fill: #5dbe8a; stroke: #3d9e6a; stroke-width: 0.3; }
 .chart-mean { stroke: #d44; }
 .chart-mean-label { font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
                     font-size: 10px; fill: #d44; }
@@ -1074,6 +1104,8 @@ code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; font-fam
   table.gop-table th { color: #aaa; background: #2224; }
   .chart-bar { fill: #6a98e8; }
   .chart-bar:hover { fill: #8ab8ff; stroke: #6a98e8; }
+  .chart-audio-bar { fill: #4db87a; }
+  .chart-audio-bar:hover { fill: #6dd89a; stroke: #4db87a; }
   .chart-label { fill: #aaa; }
   .chart-mean-label { fill: #f88; }
   .gop-chart { background: #ffffff08; }
@@ -1471,9 +1503,9 @@ mod tests {
 
         // Non-empty case: 3 GOPs of varying size.
         ctx.output.per_gop_stats = vec![
-            zmbc_core::GopStat::new(600, 30_000),
-            zmbc_core::GopStat::new(600, 45_000),
-            zmbc_core::GopStat::new(123, 9_000), // trailing GOP, smaller
+            zmbc_core::GopStat::new(600, 30_000, 15_000),
+            zmbc_core::GopStat::new(600, 45_000, 15_000),
+            zmbc_core::GopStat::new(123, 9_000, 3_000), // trailing GOP, smaller
         ];
         let html = render_report_html(&ctx);
         assert!(html.contains("Per-GOP size"), "non-empty: section present");
@@ -1504,7 +1536,7 @@ mod tests {
         let mut ctx = make_full_layout_ctx();
         // Generate 60 GOPs ~ten frames each, ~1 KiB each.
         ctx.output.per_gop_stats = (0..60)
-            .map(|i| zmbc_core::GopStat::new(10, 1_000 + i as u32))
+            .map(|i| zmbc_core::GopStat::new(10, 1_000 + i as u32, 500))
             .collect();
         let html = render_report_html(&ctx);
         // Aggregate GOP count row still shows 60.
@@ -1548,31 +1580,31 @@ mod tests {
     #[test]
     fn render_per_gop_chart_svg_skips_zero_byte_gops() {
         let stats: Vec<zmbc_core::GopStat> = vec![
-            zmbc_core::GopStat::new(10, 1_000),
-            zmbc_core::GopStat::new(10, 0), // zero-byte → skipped
-            zmbc_core::GopStat::new(10, 2_000),
-            zmbc_core::GopStat::new(10, 0), // zero-byte → skipped
-            zmbc_core::GopStat::new(10, 3_000),
+            zmbc_core::GopStat::new(10, 1_000, 500),
+            zmbc_core::GopStat::new(10, 0, 0), // zero-byte → skipped
+            zmbc_core::GopStat::new(10, 2_000, 500),
+            zmbc_core::GopStat::new(10, 0, 0), // zero-byte → skipped
+            zmbc_core::GopStat::new(10, 3_000, 500),
         ];
         let svg = render_per_gop_chart_svg(&stats);
         let bar_count = svg.matches("class=\"chart-bar\"").count();
         assert_eq!(bar_count, 3, "only 3 actual bars, zero-byte GOPs skipped");
-        assert!(svg.contains("<title>GOP 0:"), "first bar tooltip");
+        assert!(svg.contains("<title>GOP 0 video:"), "first bar tooltip");
         assert!(
-            svg.contains("<title>GOP 2:"),
+            svg.contains("<title>GOP 2 video:"),
             "GOP 2 tooltip (3rd non-zero)"
         );
         assert!(
-            svg.contains("<title>GOP 4:"),
+            svg.contains("<title>GOP 4 video:"),
             "GOP 4 tooltip (last non-zero)"
         );
         // No bar for the zero-byte GOPs at indices 1 or 3.
         assert!(
-            !svg.contains("<title>GOP 1:"),
+            !svg.contains("<title>GOP 1"),
             "no tooltip for zero-byte GOP 1"
         );
         assert!(
-            !svg.contains("<title>GOP 3:"),
+            !svg.contains("<title>GOP 3"),
             "no tooltip for zero-byte GOP 3"
         );
     }
@@ -1593,12 +1625,12 @@ mod tests {
     /// exact byte count.
     #[test]
     fn render_per_gop_chart_svg_handles_single_gop() {
-        let stats = vec![zmbc_core::GopStat::new(100, 12_345)];
+        let stats = vec![zmbc_core::GopStat::new(100, 12_345, 2_500)];
         let svg = render_per_gop_chart_svg(&stats);
         assert!(svg.contains("<svg"), "SVG wrapper");
         assert_eq!(svg.matches("class=\"chart-bar\"").count(), 1, "one bar");
         assert!(
-            svg.contains("<title>GOP 0: 12345"),
+            svg.contains("<title>GOP 0 video: 12345"),
             "tooltip surfaces exact byte count"
         );
         assert!(svg.contains("class=\"chart-mean\""), "mean line present");

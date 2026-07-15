@@ -904,6 +904,57 @@ with any static host; no additional infra needed beyond what §5 already
 provides) · §6.9 (browse-and-watch web player — the watch view is where the
 comment section lives).
 
+### 6.31 Add memory estimation to encoding report
+
+**Status:** [ ] open — Priority: Low — Nice-to-have
+
+The `pack --report` output currently shows file-space breakdown
+(container/video/audio bytes + %) but does not estimate the memory
+needed to decode and play the file. A user considering a file for
+browser playback on a low-end device or embedded system needs to
+know whether the decoder will fit in available RAM.
+
+**Action:**
+- Estimate the peak memory usage for decompression + playback based
+  on the file's header parameters and GOP structure.
+
+**Components to account for:**
+
+| Component | Formula | Notes |
+|---|---|---|
+| **Decoder state** | `ZmbzDecoder` struct size + internal scratch buffers | Small (~few KB); can derive from the pixel-format / dimensions. |
+| **Keyframe decompress buffer** | `keyframe_decompressed` bytes | Explicit field in the GOP lead-in. |
+| **GOP video payload** | max `gop_video_compressed` across all GOPs | Compressed stream held in memory during decode. |
+| **Decoded frame RGBA** | `width × height × 4` (always RGBA8888 output) | One full-resolution frame in the front buffer (always resident). |
+| **GOP cache front** | `width × height × 4 × K` (max GOP size) | The front buffer caches one GOP's worth of decoded RGBA frames for O(1) advance. K = `keyframe_interval` or actual max frame_count across GOPs. |
+| **GOP cache back** | same as front | Back buffer for double-buffered background decode. Only allocated when a background decode is in flight. |
+| **Audio ring buffer** | `sample_rate × channels × bytes_per_sample × 10` (10 s cap) | Bounded by `cpal`'s negotiated output rate. |
+| **Footer index** | `num_gops × 4` bytes | Small; loaded eagerly by the seekable reader. |
+
+**Output format (add to the report's summary section):**
+
+```
+Estimated peak decode memory:
+  Frame RGBA:        N.N MiB  (width × height × 4)
+  GOP cache front:   N.N MiB  (width × height × 4 × K)
+  GOP cache back:    N.N MiB  (same, if double-buffered)
+  Audio ring buffer: N.N MiB  (rate × ch × bps × 10 s)
+  Decoder scratch:   N.N MiB  (keyframe buffer + intermediate)
+  ─────────────────────────
+  Total:             N.N MiB
+```
+
+**Implementation notes:**
+- The encoder already has access to `keyframe_interval`, GOP counts,
+  and all header fields at report-generation time.
+- The GOP cache front/back sizes depend on whether the player's
+  double-buffer prefetch is enabled. The report should note both
+  scenarios (with and without background decode).
+- For the web player, the Wasm heap must hold the WASM binary itself
+  (~1–2 MiB for `zmbc-core` compiled to wasm) plus the decoder
+  state. This is harder to estimate statically and may warrant a
+  separate note.
+
 ---
 
 ## 7. Cross-references — How this file relates to the rest
