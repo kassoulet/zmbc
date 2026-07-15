@@ -533,7 +533,10 @@ impl AudioEngine {
     }
 
     pub(crate) fn clear(&self) {
-        self.buffer.lock().expect("audio clear mutex poisoned").clear();
+        self.buffer
+            .lock()
+            .expect("audio clear mutex poisoned")
+            .clear();
     }
 
     pub(crate) fn sample_rate(&self) -> u32 {

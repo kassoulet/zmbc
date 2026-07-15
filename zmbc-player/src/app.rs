@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -11,6 +10,7 @@ use zmbc_core::{
 };
 
 use crate::audio::AudioEngine;
+use crate::cache::GopCache;
 
 /// Tracks the active polished theme (Dark / Light). The current cycle
 /// is two-state (`T` key); future cycles can be expanded to add a
@@ -136,27 +136,7 @@ pub(crate) struct PlayerApp {
     pub(crate) verbose: bool,
 
     // ── GOP double-buffer cache (current + next GOP pre-decoded) ──
-    /// Front buffer: decoded RGBA pixel buffers for the currently-playing
-    /// GOP. Indexed by raw GOP offset (0..K-1) for O(1) per-advance.
-    pub(crate) gop_cache_front: Vec<Vec<u8>>,
-    /// Unit index of the block whose decoded frames are in the front buffer.
-    /// `usize::MAX` means the cache is invalid.
-    pub(crate) gop_cache_front_unit: usize,
-    /// Back buffer: pre-decoded pixel buffers for the next GOP, filled by
-    /// a background thread while the front buffer plays. Swapped atomically
-    /// into the front on the next GOP boundary.
-    pub(crate) gop_cache_back: Vec<Vec<u8>>,
-    /// Unit index of the block whose decoded frames are in the back buffer.
-    /// `usize::MAX` means no back buffer is ready.
-    pub(crate) gop_cache_back_unit: usize,
-    /// Handle for the background thread decoding the next GOP into the
-    /// back buffer. `None` when no decode is in flight or the decode
-    /// has already been consumed.
-    pub(crate) gop_prefetch_handle: Option<thread::JoinHandle<Option<Vec<Vec<u8>>>>>,
-    /// Number of advances satisfied by the GOP cache (cache hits).
-    pub(crate) gop_cache_hits: u64,
-    /// Number of advances that required a full GOP decode (cache misses).
-    pub(crate) gop_cache_misses: u64,
+    pub(crate) gop_cache: GopCache,
 
     // ── error state ──
     pub(crate) error_message: Option<String>,
@@ -237,8 +217,7 @@ impl PlayerApp {
 
         // Pre-populated GOP cache (populated during first-frame decode so
         // the first advance doesn't re-decode the entire GOP).
-        let mut gop_cache_front: Vec<Vec<u8>> = Vec::new();
-        let mut gop_cache_front_unit: usize = usize::MAX;
+        let mut gop_cache = GopCache::new();
 
         let t0 = Instant::now();
         // First frame: route through the polymorphic decoder. For a GOP,
@@ -262,8 +241,8 @@ impl PlayerApp {
                 // Cache ALL decoded frames so advance() can index by raw
                 // GOP offset (0..K-1). Must be populated before consuming
                 // frame 0 from `decoded`.
-                gop_cache_front = decoded.iter().map(|f| f.pixels.clone()).collect();
-                gop_cache_front_unit = 0;
+                gop_cache.front = decoded.iter().map(|f| f.pixels.clone()).collect();
+                gop_cache.front_unit = 0;
                 decoded
                     .into_iter()
                     .next()
@@ -343,13 +322,7 @@ impl PlayerApp {
             osd_visible: false,
             ab_compare: false,
             theme_mode: initial_theme,
-            gop_cache_front,
-            gop_cache_front_unit,
-            gop_cache_back: Vec::new(),
-            gop_cache_back_unit: usize::MAX,
-            gop_prefetch_handle: None,
-            gop_cache_hits: 0,
-            gop_cache_misses: 0,
+            gop_cache,
             save_panel_open: false,
             save_filename,
             verbose,
@@ -405,9 +378,9 @@ impl PlayerApp {
                 // re-decoding all K frames (the hang bug: each advance previously
                 // decoded the entire GOP via decode_gop_atomic).
                 let cache_miss =
-                    unit_idx != self.gop_cache_front_unit || self.gop_cache_front.is_empty();
+                    unit_idx != self.gop_cache.front_unit || self.gop_cache.front.is_empty();
                 if cache_miss {
-                    self.gop_cache_misses += 1;
+                    self.gop_cache.misses += 1;
 
                     // Poll any completed background decode so the back
                     // buffer is ready before we check for a swap.
@@ -416,11 +389,11 @@ impl PlayerApp {
                     // Double-buffer: try swapping the back buffer (pre-decoded
                     // next GOP) into the front. If the back buffer is ready
                     // for this unit, we avoid blocking inline decode entirely.
-                    if self.gop_cache_back_unit == unit_idx && !self.gop_cache_back.is_empty() {
+                    if self.gop_cache.back_unit == unit_idx && !self.gop_cache.back.is_empty() {
                         // Swap front ↔ back atomically.
-                        self.gop_cache_front = std::mem::take(&mut self.gop_cache_back);
-                        self.gop_cache_front_unit = unit_idx;
-                        self.gop_cache_back_unit = usize::MAX;
+                        self.gop_cache.front = std::mem::take(&mut self.gop_cache.back);
+                        self.gop_cache.front_unit = unit_idx;
+                        self.gop_cache.back_unit = usize::MAX;
                         if self.verbose {
                             eprintln!(
                                 "[video] GOP double-buffer swap: unit={unit_idx} K={} target={target}",
@@ -451,13 +424,13 @@ impl PlayerApp {
                             }
                         };
                         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
-                        self.gop_cache_front = frames.into_iter().map(|f| f.pixels).collect();
-                        self.gop_cache_front_unit = unit_idx;
+                        self.gop_cache.front = frames.into_iter().map(|f| f.pixels).collect();
+                        self.gop_cache.front_unit = unit_idx;
                         if self.verbose {
                             eprintln!(
                                 "[video] GOP cache inline decode: unit={unit_idx} K={} target={target} decode={decode_ms:.2}ms cache_size={}",
                                 gop_frame_count,
-                                self.gop_cache_front.len()
+                                self.gop_cache.front.len()
                             );
                         }
                     }
@@ -465,14 +438,14 @@ impl PlayerApp {
                     // ready in the back buffer before the next boundary.
                     self.kick_background_decode(unit_idx + 1);
                 } else {
-                    self.gop_cache_hits += 1;
+                    self.gop_cache.hits += 1;
                     if self.verbose {
                         eprintln!(
                             "[video] GOP cache hit: unit={unit_idx} offset={offset} target={target}"
                         );
                     }
                 }
-                match self.gop_cache_front.get(offset) {
+                match self.gop_cache.front.get(offset) {
                     Some(pixels) => pixels.clone(),
                     None => {
                         self.error_message = Some(format!(
@@ -552,89 +525,28 @@ impl PlayerApp {
     }
 
     /// Spawn a background thread to decode the GOP block at `next_unit`
-    /// into the back buffer. On completion the thread's JoinHandle stores
-    /// the decoded pixel cache; the next `advance()` into that unit swaps
-    /// the back buffer into the front atomically (no blocking decode).
-    ///
-    /// Cancels any in-flight decode that hasn't been consumed yet.
+    /// into the back buffer. Delegates to `GopCache::kick_decode`.
     pub(crate) fn kick_background_decode(&mut self, next_unit: usize) {
-        // Cancel any stale in-flight decode — we're moving to a new unit.
-        if let Some(handle) = self.gop_prefetch_handle.take() {
-            // The thread will continue running but its result will be
-            // dropped since we no longer hold the handle.
-            let _ = handle;
-        }
-        self.gop_cache_back.clear();
-        self.gop_cache_back_unit = usize::MAX;
-
-        if next_unit >= self.frames.len() {
-            return;
-        }
-        // Only prefetch GOP blocks — Frame blocks are cheap to decode.
-        let zmbc_core::ContainerBlock::Gop(g) = &self.frames[next_unit] else {
-            return;
-        };
-        let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-        let payload = g.video.gop_video_payload.clone();
-        let uncompressed = g.video.gop_video_uncompressed;
-        let keyframe_decompressed = g.video.keyframe_decompressed;
-        let compression = self.compression;
-        let width = self.width;
-        let height = self.height;
-        let pixel_format = self.pixel_format;
-        let handle = thread::spawn(move || -> Option<Vec<Vec<u8>>> {
-            let mut decoder = ZmbzDecoder::new_with_pixel_format(width, height, pixel_format);
-            let result = decoder.decode_gop_atomic(
-                &payload,
-                compression,
-                uncompressed,
-                keyframe_decompressed,
-                n_minus_one,
-            );
-            match result {
-                Ok(frames) => {
-                    let pixels: Vec<Vec<u8>> = frames.into_iter().map(|f| f.pixels).collect();
-                    Some(pixels)
-                }
-                Err(_) => None,
-            }
-        });
-        self.gop_prefetch_handle = Some(handle);
+        self.gop_cache.kick_decode(
+            next_unit,
+            &self.frames,
+            self.width,
+            self.height,
+            self.pixel_format,
+            self.compression,
+        );
     }
 
     /// Check if the background decode has completed and move its result
-    /// into the back buffer. Called by advance() when it needs to swap.
+    /// into the back buffer. Delegates to `GopCache::poll_background_decode`.
     pub(crate) fn poll_background_decode(&mut self) {
-        let Some(handle) = self.gop_prefetch_handle.take() else {
-            return;
-        };
-        if !handle.is_finished() {
-            // Not done yet — put the handle back.
-            self.gop_prefetch_handle = Some(handle);
-            return;
-        }
-        // Thread finished — collect result into back buffer.
-        if let Ok(Some(pixels)) = handle.join() {
-            self.gop_cache_back = pixels;
-            self.gop_cache_back_unit = self.gop_cache_front_unit.wrapping_add(1);
-        }
-        // If thread returned None (decode error) or join failed,
-        // back buffer stays empty and the next cache miss will
-        // inline-decode.
+        self.gop_cache.poll_background_decode();
     }
 
     /// Invalidate both front and back GOP caches and cancel any in-flight
-    /// background decode. Called on seek, retreat, and loop-wrap.
+    /// background decode. Delegates to `GopCache::invalidate`.
     pub(crate) fn invalidate_gop_cache(&mut self) {
-        self.gop_cache_front.clear();
-        self.gop_cache_front_unit = usize::MAX;
-        self.gop_cache_back.clear();
-        self.gop_cache_back_unit = usize::MAX;
-        if let Some(handle) = self.gop_prefetch_handle.take() {
-            // Drop the handle; the thread will finish but its result
-            // is discarded.
-            let _ = handle;
-        }
+        self.gop_cache.invalidate();
     }
 
     pub(crate) fn retreat(&mut self, ctx: &egui::Context) {
@@ -916,22 +828,10 @@ impl PlayerApp {
         }
     }
 
-    /// Print a verbose summary of GOP cache performance. Called periodically
-    /// during playback and at loop boundaries so diagnostics are visible
-    /// without requiring a clean shutdown hook.
+    /// Print a verbose summary of GOP cache performance. Delegates to
+    /// `GopCache::log_stats`.
     pub(crate) fn log_gop_cache_stats(&self) {
-        if !self.verbose {
-            return;
-        }
-        let total = self.gop_cache_hits + self.gop_cache_misses;
-        if total == 0 {
-            return;
-        }
-        let hit_pct = (self.gop_cache_hits as f64 / total as f64) * 100.0;
-        eprintln!(
-            "[video] GOP cache stats: hits={} misses={} total={} hit_rate={hit_pct:.1}%",
-            self.gop_cache_hits, self.gop_cache_misses, total
-        );
+        self.gop_cache.log_stats(self.verbose);
     }
 
     pub(crate) fn upload(&mut self, ctx: &egui::Context) {
@@ -1145,8 +1045,8 @@ impl eframe::App for PlayerApp {
                                 if let Ok(f) = &frames {
                                     let rgbs: Vec<Vec<u8>> =
                                         f.iter().map(|df| df.pixels.clone()).collect();
-                                    self.gop_cache_front = rgbs;
-                                    self.gop_cache_front_unit = 0;
+                                    self.gop_cache.front = rgbs;
+                                    self.gop_cache.front_unit = 0;
                                 }
                                 frames
                                     .map_err(|e| format!("decode error on loop: {e}"))
