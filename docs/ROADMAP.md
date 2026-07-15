@@ -34,6 +34,18 @@ of truth for both open items and the historical audit trail (the
 - **T.8 / T.7:** Added dedicated Display Aspect Ratio (PAR 4:3) byte in the container header and auto-rescale logic for zoomed DOS captures.
 - **O.9b:** **GOP-block consolidation:** Wire format collapsed to one `GopBlock` per GOP; audio consolidated into one continuous FLAC stream per GOP. Reader migrated to `read_container_block` dispatch.
 - **[current]:** **Default GOP size changed to 500 frames:** Previously the default keyframe interval was `round(10 × fps)` (~600 at 60 fps, ~500 at 50 fps). Now a fixed 500 frames regardless of framerate. Users can still override via `--keyframe-interval N`. Added to `GOP_SIZES` benchmark array so the new default is benchmarked alongside existing values.
+- `[current]`: **zlib_level plumbing + dead-encoder fix + batch-script parallelism + --kf50 GOP variants + Opus audio:**
+  - Plumbed `--zlib-level` CLI flag through `run_encode_dispatch` to all three encode paths (streaming, flat mode 0, flat mode 1) — was previously hardcoded to `0` (ignored).
+  - Fixed dead encoder in `encode_one_gop`: a shadowed first `ZmbzEncoder` (with `set_zlib_level`) was immediately overwritten by a second encoder (without it); now a single encoder with both `set_zstd_level` + `set_zlib_level`.
+  - Added `enc.set_zlib_level(w_zlib)` to `write_zmbc_reencode` worker threads — previously only `set_zstd_level` was called.
+  - Fixed `max_jobs=1` → `$(nproc)` in `scripts/zmbc-encode.sh` — 4 jobs (2 inputs × 2 modes) were serialized to 8 min wall-clock; now run in parallel.
+  - Added `--kf50` opt-in flag for 50-frame GOP variants (`stem-m0-kf50.zmbc` / `stem-m1-kf50.zmbc`), with `kfi_override` arg on `encode_job` for per-job keyframe interval override.
+  - Added `--opus` / `--opus-bitrate` / `--audio-codec` flags for Opus audio encoding (WAV intermediate → ffmpeg libopus @ configurable bitrate).
+  - Added `--zstd-level` / `--zlib-level` flags to `scripts/zmbc-encode.sh` (pass-through to the encoder binary).
+  - Added `GopStat::audio_compressed_bytes` field for per-GOP audio size in reports.
+  - Fixed `info_row` stem parsing regex to handle `-m0-kf50` and `-m1-opus` naming patterns.
+  - Fixed 2 pre-existing clippy warnings (`too_many_arguments` on `splice_gop_atomic_audio`, `saturating_sub` in report.rs).
+
 - `[current]:` **Batch verify + e2e verify-all test:** Added `scripts/zmbc-encode.sh verify` with `--dir` flag, default `avi-zmbc/` scan, and aggregated summary. Created `e2e_verify_all_fixtures.rs` (`#[ignore]`-gated) — runs `verify` on every `.zmbc` in `avi-zmbc/` and panics if any fails. Removed `scratch_pal8/` (development detritus with corrupt headers from a pal8 encoder bug).
 - `aeed460`: **§6.0 large-fixture pre-push guard:** Added `scripts/large-fixture-guard.sh` (50 MiB hard threshold via `git cat-file -e + cat-file -s`, scoped to `origin/main` with `--diff-filter=d`) + `zmbc-encoder/tests/large_fixture_guard.rs` (6-case integration suite covering pure-deletion, oversize-add, rename, exactly-at-threshold, one-byte-over-threshold, and empty-diff). Wired into `.pre-commit-config.yaml` as a `pre-push` hook.
 - `4aa3f80`: **§6.0 large-fixture guard test-suite expansion:** Renamed and split the deletion test for test-name honesty + added 3 edge-case tests (`rename_of_oversize_file_is_rejected`, `exactly_at_threshold_passes`, `one_byte_over_threshold_rejected`) + fixed a regression where `empty_diff_passes_cleanly` had lost its `#[test]` attribute (latent dead code).
@@ -954,6 +966,83 @@ Estimated peak decode memory:
   (~1–2 MiB for `zmbc-core` compiled to wasm) plus the decoder
   state. This is harder to estimate statically and may warrant a
   separate note.
+
+### 6.32 Think about multiple-file videos
+
+**Status:** [ ] open — Priority: Low — Exploration / design
+
+Some captures span multiple files (e.g., a multi-part demo recorded
+across several `.avi` segments, or a CD-ROM era game split across
+discs). The current pipeline treats each file as an independent
+`.zmbc` archive — there's no concept of "these three files are
+one logical video."
+
+**Design questions to resolve:**
+
+1. **What does "multi-file" mean for this project?**
+   - **Split source → one output:** Concatenate N source `.avi` files
+     into a single `.zmbc` during encoding.
+   - **Split output:** Produce N `.zmbc` files with gapless metadata
+     so the player can chain them seamlessly (e.g., `part1.zmbc` →
+     `part2.zmbc`).
+   - **Playlist / manifest:** A `.json` file listing N `.zmbc` files
+     that form a sequence — the web player's existing `manifest.json`
+     could be extended to support ordered sequences.
+
+2. **Gapless playback across file boundaries.** If the output is
+   split, the player needs to pre-buffer the first GOP of file N+1
+   while playing the last GOP of file N. The desktop player's GOP
+   cache already double-buffers; extending it across file handles
+   is a new problem.
+
+3. **Container metadata for chaining.** A multi-file `.zmbc` set
+   could use:
+   - A header flag or reserved byte indicating "continued in
+     next file"
+   - A trailer pointer to the next file's path/URL
+   - An external playlist format (JSON, m3u8-like)
+
+4. **Audio continuity.** The per-GOP FLAC stream is self-contained;
+   a split at a GOP boundary is inherently gapless for audio. The
+   header's exact rational framerate means frame timing stays
+   correct across files without drift.
+
+5. **Web player implications.** The browser player fetches `.zmbc`
+   files via range requests. A multi-file sequence would need to
+   fetch the next file while the current one finishes — doable
+   with a preload `<link>` or a service worker, but adds complexity.
+
+**Candidate approaches (not mutually exclusive):**
+
+- **A. Concatenate at encode time** — the batch script already
+  processes multiple inputs; adding a `--concat` flag that feeds
+  them sequentially into one `.zmbc` is the simplest solution.
+  Limitation: the concatenation is final; you can't split the
+  result back into original files.
+
+- **B. Playlist manifest for the web player** — extend
+  `manifest.json` with a `"sequence"` key listing ordered
+  `.zmbc` URLs. The player appends GOPs from the next file
+  when approaching the end of the current one. Minimal
+  container changes; purely a player/UI feature.
+
+- **C. Container-level chaining** — add an optional 32-bit
+  `next_file_offset` or `next_file_url_length` field to the
+  footer. Lets standalone players follow the chain without
+  an external manifest. Increases container complexity for
+  a rare use case.
+
+**Recommendation:** Start with **B** (playlist manifest) — it works
+with today's container format, reuses the existing web player's
+`manifest.json`, and doesn't require format changes. Approach **A**
+(encode-time concat) is a good follow-up for the batch script.
+Approach **C** should wait until there's concrete demand.
+
+**Cross-references:** §5 (Cloudflare deployment — playlist manifests
+are static JSON served alongside `.zmbc` files) · §6.9 (web player
+browse-and-watch — the manifest is already the entry point) ·
+§6.11 (web player code dedup — a playlist feature should be
+implemented once in the shared decoder, not duplicated).
 
 ---
 

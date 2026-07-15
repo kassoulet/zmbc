@@ -126,6 +126,8 @@ find_zmbv_pack() {
     if [[ -x "$project_root/target/release/zmbc-encoder" ]]; then
         echo "$project_root/target/release/zmbc-encoder"
     elif [[ -x "$project_root/target/debug/zmbc-encoder" ]]; then
+        echo "WARNING: using DEBUG build ($project_root/target/debug/zmbc-encoder) — encoding will be 10-50× slower." >&2
+        echo "  Build the release binary first: cargo build --release --workspace" >&2
         echo "$project_root/target/debug/zmbc-encoder"
     elif command -v zmbc-encoder >/dev/null 2>&1; then
         echo "zmbc-encoder"

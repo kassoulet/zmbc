@@ -19,7 +19,7 @@
 # Use --output-dir to change the destination of the .zmbc files.
 #
 # Requirements:
-#   - zmbc-encoder built (cargo build --workspace)
+#   - zmbc-encoder built (cargo build --release --workspace)
 #   - ffmpeg / ffprobe on PATH (libopus encoder required for Opus mode)
 #
 # Options:
@@ -61,16 +61,22 @@ find_encoder() {
         return
     fi
     if [[ -x "$target_dir/debug/zmbc-encoder" ]]; then
+        echo "WARNING: using DEBUG build ($target_dir/debug/zmbc-encoder) — encoding will be 10-50× slower." >&2
+        echo "  Build the release binary first: cargo build --release --workspace" >&2
         echo "$target_dir/debug/zmbc-encoder"
         return
     fi
     # Fallback: local target/ dirs (cargo >= 1.76 defaults).
-    for dir in "$project_root/target/release" "$project_root/target/debug"; do
-        if [[ -x "$dir/zmbc-encoder" ]]; then
-            echo "$dir/zmbc-encoder"
-            return
-        fi
-    done
+    if [[ -x "$project_root/target/release/zmbc-encoder" ]]; then
+        echo "$project_root/target/release/zmbc-encoder"
+        return
+    fi
+    if [[ -x "$project_root/target/debug/zmbc-encoder" ]]; then
+        echo "WARNING: using DEBUG build ($project_root/target/debug/zmbc-encoder) — encoding will be 10-50× slower." >&2
+        echo "  Build the release binary first: cargo build --release --workspace" >&2
+        echo "$project_root/target/debug/zmbc-encoder"
+        return
+    fi
     echo ""
 }
 ENCODER=$(find_encoder)
@@ -264,6 +270,7 @@ Options:
   -h, --help              Show this help
 
 Requirements: zmbc-encoder on PATH or under target/release/ or target/debug/.
+  Run `cargo build --release --workspace` first.
 EOF
             exit 0
             ;;
