@@ -240,6 +240,20 @@ pub fn read_gop_block<R: Read + Seek>(
         });
     }
 
+    // §3.2 / parser-safety sanity: find the remaining bytes in the stream to prevent huge allocations for malformed files.
+    let current_pos = reader.stream_position()?;
+    let end_pos = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(current_pos))?;
+    let remaining = end_pos.saturating_sub(current_pos);
+
+    let total_compressed = (video_compressed as u64) + (audio_compressed as u64);
+    if total_compressed > remaining {
+        return Err(ZmbzError::BlockSizeExceedsFile {
+            declared: total_compressed,
+            remaining,
+        });
+    }
+
     // 3. Read gop_video_payload (exact read).
     let mut gop_video_payload = vec![0u8; video_compressed as usize];
     if video_compressed > 0 {
@@ -475,6 +489,24 @@ mod tests {
         assert!(matches!(
             read_gop_block(Cursor::new(&buf), 0),
             Err(ZmbzError::GopInnerByteRangeInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn gop_block_rejects_oversized_payload_beyond_stream_length() {
+        let (video, _) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(1, video, GopAudioStream::default());
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+
+        // Corrupt the lead-in of the block so that `video_compressed` is huge
+        // (exceeding the actual remaining bytes in the buffer/file).
+        // `video_compressed` is u32 at offset 5..9 of the lead-in.
+        buf[5..9].copy_from_slice(&2000000000u32.to_le_bytes());
+
+        assert!(matches!(
+            read_gop_block(Cursor::new(&buf), 0),
+            Err(ZmbzError::BlockSizeExceedsFile { .. })
         ));
     }
 
