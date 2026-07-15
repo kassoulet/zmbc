@@ -85,7 +85,7 @@ A `.zmbc` file is: **`[Header]` → `[Frame Blocks …]` → `[Footer Index]`** 
 
 ```mermaid
 packet-beta
-0-31:     "Magic: ZMBZ"
+0-31:     "Magic: ZMBC"
 32-47:    "Version: 1"
 48-63:    "Width"
 64-79:    "Height"
@@ -107,7 +107,7 @@ packet-beta
 
 | Offset | Size | Field | Notes |
 |--------|------|-------|-------|
-| `0x00` | 4 | Magic | ASCII `"ZMBZ"` |
+| `0x00` | 4 | Magic | ASCII `"ZMBC"` |
 | `0x04` | 2 | Version | u16 LE = **1** |
 | `0x06` | 2 | Width | u16 LE (arbitrary low-res targets) |
 | `0x08` | 2 | Height | u16 LE (arbitrary low-res targets) |

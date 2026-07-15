@@ -11,7 +11,7 @@ pub enum ZmbzError {
     Io(std::io::Error),
 
     // ── Header / version ────────────────────────────────────────────────
-    /// The file does not start with the expected `"ZMBZ"` magic bytes.
+    /// The file does not start with the expected `"ZMBC"` magic bytes.
     BadMagic([u8; 4]),
     /// The version field is not supported by this parser.
     UnsupportedVersion(u16),
@@ -139,7 +139,7 @@ impl std::fmt::Display for ZmbzError {
             Self::Io(e) => write!(f, "I/O error: {e}"),
 
             // ── Header ──
-            Self::BadMagic(b) => write!(f, "bad magic bytes: {b:02X?} (expected ZMBZ)"),
+            Self::BadMagic(b) => write!(f, "bad magic bytes: {b:02X?} (expected ZMBC)"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported version: {v}"),
             Self::InvalidFramerate { num, den } => {
                 write!(f, "invalid framerate: {num}/{den} (num and den must be > 0)")

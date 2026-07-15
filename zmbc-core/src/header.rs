@@ -8,8 +8,8 @@ use crate::error::ZmbzError;
 
 // ── Constants ─────────────────────────────────────────────────────────────
 
-/// Magic identifier for the `.zmbc` format: ASCII `"ZMBZ"`.
-pub const MAGIC: [u8; 4] = *b"ZMBZ";
+/// Magic identifier for the `.zmbc` format: ASCII `"ZMBC"`.
+pub const MAGIC: [u8; 4] = *b"ZMBC";
 
 /// Current file-format version encoded as a little-endian u16.
 ///
@@ -18,13 +18,13 @@ pub const MAGIC: [u8; 4] = *b"ZMBZ";
 /// back-compatibility shims for older `.zmbc` files.
 pub const VERSION: u16 = 1;
 
-/// Size of the fixed ZMBZ header in bytes (SPEC §3.1).
+/// Size of the fixed ZMBC header in bytes (SPEC §3.1).
 ///
 /// Layout, 40-byte total:
 ///
 /// | Offset | Size | Field |
 /// |--------|------|----------------------------------|
-/// | `0x00` | 4 | Magic `"ZMBZ"` |
+/// | `0x00` | 4 | Magic `"ZMBC"` |
 /// | `0x04` | 2 | Version (LE u16) |
 /// | `0x06` | 2 | Width (LE u16) |
 /// | `0x08` | 2 | Height (LE u16) |
@@ -304,7 +304,7 @@ pub struct ZmbzHeader {
 }
 
 impl ZmbzHeader {
-    /// Read and validate a ZMBZ header from `reader`. Returns the parsed
+    /// Read and validate a ZMBC header from `reader`. Returns the parsed
     /// header or a [`ZmbzError`] if magic, version, format, compression,
     /// or audio codec byte are unrecognised.
     pub fn read(mut reader: impl Read) -> Result<Self, ZmbzError> {
@@ -437,7 +437,7 @@ impl ZmbzHeader {
         })
     }
 
-    /// Write the header in canonical 40-byte ZMBZ binary layout to `writer`.
+    /// Write the header in canonical 40-byte ZMBC binary layout to `writer`.
     /// Maximum bytes a single video payload should ever occupy.
     /// Used as a parser-safety cap: `width × height × bpp × 4`.
     ///
@@ -528,7 +528,7 @@ mod tests {
     #[test]
     fn header_size_is_40() {
         assert_eq!(HEADER_SIZE, 40);
-        assert_eq!(MAGIC, *b"ZMBZ");
+        assert_eq!(MAGIC, *b"ZMBC");
         assert_eq!(VERSION, 1);
         assert_eq!(FLAG_FOOTER_INDEX_PRESENT, 0x01);
     }
@@ -579,7 +579,7 @@ mod tests {
         h.write(&mut buf).unwrap();
 
         // 0x00..0x04 magic
-        assert_eq!(&buf[0..4], b"ZMBZ");
+        assert_eq!(&buf[0..4], b"ZMBC");
         // 0x04..0x06 version: 1 LE → [0x01, 0x00]
         assert_eq!(u16::from_le_bytes([buf[4], buf[5]]), 1);
         // 0x06..0x08 width 320

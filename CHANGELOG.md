@@ -37,8 +37,8 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 - **docs:** All ASCII art diagrams in `ARCHITECTURE.md` (7) and `FORMAT.md` (8)
   converted to Mermaid (`packet-beta`, `graph`, `flowchart`, `block`).
-- **docs:** Naming corrections in `FORMAT.md` — `ZMBZ`/`zmbz` → `ZMBC`/`zmbc`
-  for container references (on-disk magic `ZMBZ` is preserved).
+- **format:** Changed on-disk magic bytes from `ZMBZ` → `ZMBC` to align
+  container name (`ZMBC`) with the actual file extension (`.zmbc`).
 - **§6.27** — Panic paths hardened: 8 sites migrated from `unreachable!()` /
   `.unwrap()` / `.expect("...")` to proper `Result` propagation.
 - **rust-toolchain.toml** — simplified to `channel = "1.97.0"` with MSRV
@@ -61,7 +61,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   containing a 27-byte lead-in (flags, CRC-32C, video sizes, frame count,
   audio sizes) followed by compressed video + audio payloads. Eliminated
   per-frame `DeltaFrameBlock` units — one FLAC stream per GOP.
-- **Self-describing 40-byte header** — magic (`ZMBZ`), version, width/height,
+- **Self-describing 40-byte header** — magic (`ZMBC`), version, width/height,
   pixel format (pal8/RGB555/RGB565/RGB888/XRGB8888), compression type
   (Zlib/Zstd), audio codec (None/FLAC), exact rational framerate
   (`num/den`), frame count, display aspect ratio (PAR) byte, and reserved
@@ -132,7 +132,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   non-streaming fallback).
 - **OSD volume** — 3-state icon and keyboard shortcuts (`Ctrl+↑/↓`).
 - **Naming audit** — codec types use `Zmbz*` prefix, container types carry
-  `Zmbc*` aliases, on-disk magic is `b"ZMBZ"`.
+  `Zmbc*` aliases, on-disk magic is `b"ZMBC"`.
 
 ### Security
 

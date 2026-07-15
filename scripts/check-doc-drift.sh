@@ -49,9 +49,9 @@ TRAILER_SIZE=$(grep -oE 'pub const TRAILER_SIZE: usize = [0-9]+' zmbc-core/src/f
 
 # MAGIC bytes — zmbc-core/src/header.rs (the literal b"ZMBZ" appears in code
 # and the three docs without the `b"..."` quoting).
-grep -qF 'b"ZMBZ"' zmbc-core/src/header.rs \
-    || { echo "ERROR: MAGIC b\"ZMBZ\" not found in zmbc-core/src/header.rs" >&2; exit 2; }
-MAGIC_BYTES_DISPLAY='ZMBZ'
+grep -qF 'b"ZMBC"' zmbc-core/src/header.rs \
+    || { echo "ERROR: MAGIC b\"ZMBC\" not found in zmbc-core/src/header.rs" >&2; exit 2; }
+MAGIC_BYTES_DISPLAY='ZMBC'
 
 # MAX_FIXTURE_SIZE — zmbc-encoder/tests/large_fixture_guard.rs (§6.0 guard).
 grep -qF '50 * MIB' zmbc-encoder/tests/large_fixture_guard.rs \

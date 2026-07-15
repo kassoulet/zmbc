@@ -155,7 +155,7 @@ Frames seen: 1234
 ```
 
 > (The line `Magic: ZMBC` is what `info` prints — the on-disk magic
-> bytes at offset 0 are still `b"ZMBZ"` pending the rename audit in
+> bytes at offset 0 are `b"ZMBC"`
 > §4. The two will line up once the audit lands.)
 
 To get a `.zmbc` to point `info` at, encode any container `ffmpeg` can read

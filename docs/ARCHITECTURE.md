@@ -143,7 +143,7 @@ one `GOPBlock` per GOP**; at the architecture level only the
 block
     block["Header (40 bytes)"]
         columns 4
-        Magic("ZMBZ") Version("1") Width Height
+        Magic("ZMBC") Version("1") Width Height
         PixelFormat("pal8/RGB555/...") Compression("zlib/zstd") AudioCodec("FLAC/PCM/...") Channels
         SampleRate FramerateNum FramerateDen FrameCount
         Flags AudioBits PAR Reserved(7 bytes)
@@ -522,5 +522,5 @@ seekable,error}.rs` modules for the implementation.
 
 ## Format constants (reference)
 
-The .zmbc container (Version 1) uses magic bytes ZMBZ, max dimension 8192,
+The .zmbc container (Version 1) uses magic bytes ZMBC, max dimension 8192,
 GOP default of 500 frames, and fixture guard threshold of 50 MiB.

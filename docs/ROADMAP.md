@@ -918,5 +918,5 @@ comment section lives).
 
 ## Format Constants Reference
 
-The `.zmbc` container (Version 1) uses: 40-byte header with ZMBZ magic,
+The `.zmbc` container (Version 1) uses: 40-byte header with ZMBC magic,
 max dimension 8192 pixels, 27-byte GOP lead-in, 16-byte trailer.
