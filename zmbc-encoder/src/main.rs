@@ -1644,6 +1644,30 @@ mod detect_zoom_tests {
     fn detect_zoom_synthetic_1280_800_is_2x_of_640_400() {
         assert_eq!(detect_zoom(1280, 800), Some((640, 400)));
     }
+
+    /// 320×240 is itself a DOS native resolution (DOS_RES entry) —
+    /// the classic DOS text-mode 80×25 cell-grid resolution.
+    /// Exact-match-first MUST short-circuit to None. Note: this
+    /// test pins the **exact-match-first branch** specifically,
+    /// NOT the integer-zoom scan — a future refactor that removes
+    /// (320, 240) from `DOS_RES` would still let this input
+    /// return None (no scan candidate divides (320, 240) evenly
+    /// at ≥ 2×), so this test does not catch regressions of the
+    /// DOS_RES table itself.
+    #[test]
+    fn detect_zoom_320_240_is_native() {
+        assert_eq!(detect_zoom(320, 240), None);
+    }
+
+    /// 360×240 is itself a DOS native resolution (DOS_RES entry) —
+    /// the Atari-ST / Amiga low-resolution mode. Exact-match-first
+    /// MUST short-circuit to None. Same limitation as
+    /// `detect_zoom_320_240_is_native`: pins the exact-match-first
+    /// branch only, not the DOS_RES table membership.
+    #[test]
+    fn detect_zoom_360_240_is_native() {
+        assert_eq!(detect_zoom(360, 240), None);
+    }
 }
 
 #[cfg(test)]
