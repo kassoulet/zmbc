@@ -1,0 +1,41 @@
+# Auto-detect text files and normalize line endings
+* text=auto
+
+# Rust source files
+*.rs text diff=rust
+*.toml text
+*.lock text
+
+# Web / TypeScript
+*.ts text
+*.js text
+*.json text
+*.html text
+*.css text
+
+# Documentation
+*.md text
+*.txt text
+
+# Shell scripts — must stay LF
+*.sh text eol=lf
+*.bash text eol=lf
+
+# Batch files — CRLF on Windows
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# YAML / CI config
+*.yml text
+*.yaml text
+
+# Binary files
+*.png binary
+*.jpg binary
+*.wasm binary
+*.zmbc binary
+*.avi binary
+*.mkv binary
+
+# Generated files — don't show in diffs by default
+Cargo.lock linguist-generated

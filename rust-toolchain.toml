@@ -1,27 +1,3 @@
-# Rust toolchain pinning for the zmbv.tv workspace.
-#
-# Why this file exists
-# ─────────────────────
-# GitHub Actions was on rust 1.97.0 when clippy flagged
-# `clippy::unnecessary_sort_by` at zmbc-inspect/stats.rs:172; local clippy
-# did not catch the lint. Pinning to a single version removes the rust
-# version as a variable in future local-vs-CI drift.
-#
-# Rules
-# ─────
-# 1. Update this file in lockstep with the `dtolnay/rust-toolchain@vN`
-#    pin in `.github/workflows/ci.yml`. They MUST match — otherwise local
-#    and CI clippy will silently re-diverge the next time a new lint
-#    lands in a stable release.
-# 2. Bump the version as a separate commit. Don't fold it into a feature
-#    commit; a toolchain bump is a single mechanical change that should
-#    be trivially diff-able in `git log --oneline` and easy to revert.
-# 3. If you need a cross-compile target (e.g. `wasm32-unknown-unknown`
-#    for the zmbc-server Wasm build), add it under `[toolchain] target`
-#    rather than leaving contributors to install it accidentally.
-#    rustup keeps host rust-std in `profile = "minimal"` and
-#    auto-fetches cross targets on first use.
-
 [toolchain]
 channel = "1.97.0"
 components = ["rustfmt", "clippy"]

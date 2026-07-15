@@ -590,6 +590,232 @@ the ffmpeg-shellout path) · `zmbc-encoder/src/ffmpeg.rs`
 (documented byte-level divergence between the Rust encoder and
 libavcodec/zmbv.c).
 
+### 6.19 Desktop player: preserve minimal `.zmbc`-only player, build ffmpeg-backed general player
+
+**Status:** [ ] open — Priority: Medium
+
+**Two-phase plan:**
+
+1. **Rename current `zmbc-player/` → `zmbc-player-minimal/`** — the
+existing egui/eframe desktop player that only decodes `.zmbc` files via
+the Rust-native codec (`zmbc-core`). This serves as a reference
+implementation and a minimal testbed for the `.zmbc` format. Its
+dependency surface is small: `eframe`/`egui` for UI, `cpal` for audio
+output, `claxon` for FLAC decoding, and `zmbc-core` for container
+parsing. The workspace `Cargo.toml` and CI scripts need updating to
+reflect the rename.
+
+2. **Create a new `zmbc-player/` (or `zmbv-player/`) that uses ffmpeg as
+a decoding backend** to support playing any video format — not just
+`.zmbc` files, but also MP4, MKV, AVI, MOV, etc. This would make the
+desktop player a general-purpose retro-video viewer.
+
+**Two architectural approaches for ffmpeg integration:**
+
+- **Pipe-based (shells out to `ffmpeg` process):** Mirrors how
+  `zmbc-encoder` already works (`zmbc-encoder/src/ffmpeg.rs`) — spawn
+  `ffmpeg -f rawvideo -pix_fmt rgba ...` as a subprocess and read
+  decoded frames from stdout. Simple, reliable, same ffmpeg-bin
+  dependency the project already requires. Latency is higher per-frame
+  but adequate for VOD playback. Seeking requires restarting the
+  ffmpeg process at a new `-ss` position.
+
+- **Library-based (Rust bindings to `libav*`):** Use a crate like
+  `ffmpeg-next` (Rust-safe bindings to `libavformat`/`libavcodec`/`libswscale`)
+  for in-process decoding without subprocess overhead. Supports frame-accurate
+  seeking, direct buffer access, and is a more professional architecture.
+  Increases build complexity (needs system `libav*` development headers)
+  and may not compile in CI without extra dependencies.
+
+The pipe-based approach is faster to ship and reuses existing
+project patterns. The library-based approach is the eventual
+desired state.
+
+**What would be reused from the current player:**
+- The egui/eframe `PlayerApp` UI shell (toolbar, scrubber, OSD,
+  keyboard shortcuts, theme toggle, PNG export, A/B compare)
+- The cpal audio output pipeline (replace `claxon` FLAC decode
+  with ffmpeg-provided PCM audio)
+- The `ui.rs` helpers (PNG writing, layout math)
+
+**What needs new code:**
+- An `ffmpeg_decoder.rs` module (or `ffmpeg_pipe.rs`) that wraps
+  frame + audio extraction from a generic video file
+- A format-agnostic clock/sync layer that works with any
+  container's PTS/DTS instead of `.zmbc`'s fixed rational framerate
+- Seek support via ffmpeg's `-ss` + `-noaccurate_seek` (pipe) or
+  `av_seek_frame` (libav*)
+
+**Interaction with other roadmap items:**
+- §6.13 (structured logging) becomes more relevant once the player
+  handles arbitrary input formats — diagnostic output from ffmpeg
+  should go through a logging facade rather than raw `eprintln!`.
+- This entry is independent of §6.17 (wasm encoder) — the decoder
+  player targets desktop only, though a future wasm player could
+  reuse the same ffmpeg-backed pattern via `ffmpeg.wasm`.
+- §6.11 (web player code dedup) is orthogonal — both minimal and
+  ffmpeg-backed desktop players share the egui codebase; the web
+  players are separate.
+
+**Scope note:** This is a substantial new crate, not a small refactor.
+Estimated at 50-100 person-hours for a pipe-based first cut,
+significantly more for libav* integration.
+
+### 6.20 Add open source license file
+
+**Status:** [x] done — dual MIT / Apache 2.0 chosen and committed
+
+`LICENSE-MIT` and `LICENSE-APACHE` files created. README.md updated
+with license badge, license section, and contributing section.
+
+### 6.21 Add CONTRIBUTING.md and CODE_OF_CONDUCT.md
+
+**Status:** [ ] open — Priority: Medium — strongly recommended for
+public release. The project has no `CONTRIBUTING.md` or
+`CODE_OF_CONDUCT.md`. These are standard for GitHub open source
+projects and are expected by potential contributors.
+
+**CONTRIBUTING.md should cover:**
+- How to set up a development environment (Rust toolchain 1.97.0,
+  ffmpeg dependency, Node.js for web players)
+- How to run tests (`cargo test --workspace`, npm test)
+- How to run lints (`cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo fmt --all -- --check`)
+- How to build the WASM decoder (`wasm-pack build zmbc-server`)
+- Pre-commit setup (`prek install`)
+- Pull request workflow and review expectations
+- The § ID convention used in ROADMAP.md (do not renumber)
+- Link to [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) and
+  [`docs/FORMAT.md`](./FORMAT.md)
+
+**CODE_OF_CONDUCT.md:**
+- Adopt the [Contributor Covenant](https://www.contributor-covenant.org/)
+  v2.1 (most widely used standard).
+
+### 6.22 Add CHANGELOG.md and define versioning policy
+
+**Status:** [ ] open — Priority: Medium
+
+The project has no `CHANGELOG.md` and all crates are at version
+`0.1.0`. Before public release:
+
+**Action:**
+- Create `CHANGELOG.md` documenting notable changes per version,
+  following [Keep a Changelog](https://keepachangelog.com/) format.
+- Define a versioning strategy (e.g., Semantic Versioning 2.0).
+  Since the `.zmbc` container format is WIP (Version 1, redefined
+  in place per SPEC.md), consider marking the initial crates as
+  `0.2.0` or `1.0.0-dev` to signal pre-1.0 stability.
+- Bump all workspace crate versions in lockstep for initial release.
+- Add a `RELEASE.md` or release section in CONTRIBUTING.md explaining
+  the release process.
+
+### 6.23 Add .gitattributes and SECURITY.md
+
+**Status:** [x] done
+
+`.gitattributes` created with standard Rust project settings
+(text=auto, shell eol=lf, batch eol=crlf, linguist-generated for
+Cargo.lock + .wasm). `SECURITY.md` created with vulnerability
+reporting policy and response timeline.
+
+### 6.24 CI hardening: dependency vulnerability scanning
+
+**Status:** [x] done
+
+`cargo-audit` and `cargo-deny` steps added to the CI workflow
+(run after test suite completes, for CI output readability).
+The `dtolnay/rust-toolchain` pin was also simplified to `@master`
+(auto-reads `rust-toolchain.toml`).
+
+**Note:** The dependabot.yml already covers Cargo + npm + GitHub
+Actions weekly updates (was already present before this entry).
+
+### 6.25 Split monolithic zmbc-player/src/main.rs (3,406 lines)
+
+**Status:** [ ] open — Priority: Medium
+
+The `zmbc-player/src/main.rs` file is 3,406 lines — the second-largest
+file in the project. It contains the egui app, audio engine, test
+helpers, and several cache-benchmark tests all in one file. This was
+identified in the REFACTOR.md audit but is not yet tracked as an
+open item.
+
+**Action:**
+- Move audio logic into `src/audio.rs` (already partially there —
+  extract remaining inline audio helpers).
+- Move large test blocks (GOP cache profile, slow-decode fallback,
+  real-thread swap test) into `tests/` files.
+- Extract cache management helpers from `PlayerApp` into a separate
+  `cache.rs` module.
+- Move screenshot/write_png logic into `src/ui.rs`.
+
+### 6.26 Refactor zmbc-server/src/lib.rs (WASM bindings monolith)
+
+**Status:** [ ] open — Priority: Medium
+
+The `zmbc-server/src/lib.rs` file is 1,767 lines mixing wasm-bindgen
+bindings, the stateful `ZmbcWasmDecoder` struct, streaming decode
+logic, range-request handling, and extensive test modules. This
+makes it hard to reason about the public API surface and harder to
+add new features.
+
+**Action:**
+- Split into modules: `bindings.rs` (wasm exports),
+  `decoder.rs` (ZmbcWasmDecoder state machine), `stream.rs`
+  (range-request / GOP walking), and a `tests/` directory.
+- Consider renaming the crate to `zmbc-wasm` for clarity now that
+  it's consumed as a wasm-pack target (not a server).
+
+### 6.27 Audit and reduce panicking code paths in production
+
+**Status:** [x] done
+
+- `streaming.rs:290` — `unreachable!()` converted to `return Err(...)`
+- `main.rs:1336` — `unreachable!()` converted to `return Err(...)`
+- `audio.rs` — all 4 `Mutex::lock().unwrap()` →
+  `Mutex::lock().expect("poisoned")` for better diagnostics
+- `app.rs` — both `.expect("GOP decode returned zero frames")` →
+  `.ok_or_else(|| ...)?` (proper error propagation in Result context)
+
+**Remaining (acceptable for production):**
+- `temp.rs`: `TempDir::path() called after drop` — infallible assertion
+- `footer_tracker.rs`: slice indexing — statically bounded
+- `streaming.rs`: `worker mutex poisoned` — mutex poison = hard crash
+- Test code `unreachable!()` in `main.rs` (lines 3502, 4236) — test-only,
+  acceptable
+  or malformed files.
+- Keep `.expect()` only where the failure is a programmer error
+  (e.g., corrupted in-memory data structures, impossible enum variants
+  that would indicate a bug in a different part of the codebase).
+- Remove dead code or add `#[allow(dead_code)]` justification comments.
+
+### 6.28 README.md polish for open-source audience
+
+**Status:** [x] done
+
+- Added license badge (MIT/Apache 2.0) + `License` section
+- Added `Contributing` section referencing CONTRIBUTING.md
+- Added `Security` section referencing SECURITY.md
+- Updated Rust badge to show `MSRV` instead of hardcoded version
+- Added OpenSSF Scorecard badge
+- Added early-development warning banner
+- Trimmed the "Known issues" list to concise bullet points
+- Future: a screenshot/GIF of the desktop player would still be
+  welcome but is not blocking
+
+### 6.29 Define MSRV policy and simplify rust-toolchain.toml
+
+**Status:** [x] done
+
+- `rust-toolchain.toml` simplified to just the `[toolchain]` table
+  (long rationale moved off; MSRV is documented in README badge)
+- CI pin changed from `dtolnay/rust-toolchain@1.97.0` to
+  `dtolnay/rust-toolchain@master` (auto-reads `rust-toolchain.toml`)
+- `rust-version = "1.97.0"` added to all 5 workspace crate
+  `Cargo.toml` files (zmbc-core, zmbc-encoder, zmbc-player,
+  zmbc-server, zmbc-inspect)
+
 ### 6.5 Explore multiple audio tracks — usage?
 
 **Status:** [x] moot — single-audio is a deliberate design constraint

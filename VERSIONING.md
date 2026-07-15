@@ -1,0 +1,106 @@
+# Versioning Policy — zmbv.tv
+
+> Defines how crate versions, wire-format versions, and release tags relate.
+> Status: **pre-1.0, active development**. Adopted at 2026-07-15.
+
+---
+
+## 1. Semantic Versioning (SemVer 2.0)
+
+All workspace crates use [Semantic Versioning 2.0](https://semver.org/):
+
+```
+MAJOR.MINOR.PATCH
+```
+
+- **MAJOR** — incompatible API or wire-format change.
+- **MINOR** — new functionality, backward-compatible.
+- **PATCH** — bug fixes, performance improvements, no API changes.
+
+Pre-1.0 (`0.x.y`): **MINOR changes may break backward compatibility** without
+a MAJOR bump. Treat `0.x` as "initial development" where `x` encodes major
+milestones. This matches Rust ecosystem convention and Rust's own pre-1.0
+history.
+
+---
+
+## 2. Crate Version vs. Wire-Format Version
+
+**These are independent.** A single crate release may bump either, neither, or
+both:
+
+| Entity | Field | Scope |
+|--------|-------|-------|
+| **Workspace crate version** | `version` in `Cargo.toml` | Source API + binary interface |
+| **Wire-format version** | `ZmbcHeader::VERSION` (`u16` = `1`) | `.zmbc` on-disk byte layout |
+
+The wire format is `Version 1` and is **WIP — redefined in place** (see
+[`docs/FORMAT.md`](./docs/FORMAT.md) §Spec Notes E2). A future `Version 2`
+would be a breaking change requiring a MAJOR crate version bump.
+
+| Wire format | Crate version | Meaning |
+|---|---|---|
+| `1` | `0.x.y` | Initial development; wire format may change without warning |
+| `1` | `1.x.y` | Stable; wire format is frozen for `Version 1` |
+| `2` | `2.x.y` | Wire format breaking change |
+
+---
+
+## 3. Workspace Lockstep Versioning
+
+All five crates in the workspace **share the same version number** and are
+released together:
+
+- `zmbc-core`
+- `zmbc-encoder`
+- `zmbc-player`
+- `zmbc-inspect`
+- `zmbc-server`
+
+Rationale: the crates are tightly coupled — `zmbc-core` defines the wire
+format that all others consume. Releasing them independently would cause
+confusion about which `zmbc-core` version a given `zmbc-encoder` was built
+against.
+
+Exception: the fuzz target (`zmbc-core/fuzz/Cargo.toml`) is not part of the
+workspace release cycle.
+
+---
+
+## 4. Pre-1.0 Milestone Track
+
+Current version: **`0.1.0`** — initial implementation.
+
+| Version | Milestone | Status |
+|---------|-----------|--------|
+| `0.1.0` | GOP-atomic `.zmbc` format, encoder, desktop player, web player, inspection CLI | ✅ Shipped |
+| `0.2.0` | Metadata support, structured logging, encoder refactor (split `main.rs`) | 🔄 Planned |
+| `0.3.0` | Performance optimisations, cache tuning, benchmark baseline | 🗓️ Future |
+| `0.4.0` | CI hardening, fuzz integration, security audit | 🗓️ Future |
+| `1.0.0` | Stable wire format, first public release | 🗓️ TBD |
+
+---
+
+## 5. Release Process
+
+1. **Bump versions** — update all 5 `Cargo.toml` files to the new version number.
+2. **Update `CHANGELOG.md`** — move `[Unreleased]` entries to a dated release
+   section.
+3. **Tag** — `git tag vX.Y.Z && git push --tags`.
+4. **Publish** — optional: `cargo publish -p zmbc-core`, etc. in dependency order.
+5. **Branch** — for hotfixes, create `vX.Y.x` branch from the tag.
+
+Pre-1.0: releases are cut from `main` on an ad-hoc basis. No LTS branches.
+
+---
+
+## 6. Dependencies
+
+The workspace pins `rust-version = "1.97.0"` (see `rust-toolchain.toml`).
+Crate version bumps do not imply an MSRV bump; MSRV changes are documented in
+the changelog under `Changed`.
+
+External pinned tooling:
+- `ffmpeg` ≥ 4.x with `zmbv` codec
+- `wasm-pack` ≥ 0.12 (for web builds)
+- `Node` ≥ 18 (for web player dev)

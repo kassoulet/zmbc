@@ -38,6 +38,16 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@v4
 
+      - name: Block unwanted files (build artifacts, caches, IDE files)
+        # Scans the tracked Git index for build artifacts, dependency
+        # caches (node_modules/, target/), OS dust (.DS_Store), and
+        # editor swap files (*.swp). Fails the job if any are found,
+        # catching the common mistake of committing before .gitignore
+        # is in place.
+        uses: kassoulet/block-unwanted-files-action@v1
+        with:
+          extra_blocked_patterns: "**/*.swp, **/*.swo"
+
       - name: Install Linux system dependencies
         # zmbv-desktop pulls in eframe 0.31 + cpal + winit, which on
         # Linux need X11/Wayland/ALSA/GTK dev headers at build time.
@@ -80,13 +90,14 @@ jobs:
           pip install prek==0.4.1
           prek validate-config .pre-commit-config.yaml
 
-      - name: Install Rust toolchain (pinned to rust-toolchain.toml)
+      - name: Install Rust toolchain (reads rust-toolchain.toml)
         # The exact toolchain version is governed by `rust-toolchain.toml`
-        # at the repo root (`channel = "1.97.0"`). Pinning to `@1.97.0`
-        # here mirrors that file — when you bump the toolchain, update
-        # both files in lockstep so local and CI clippy cannot silently
-        # diverge on a new stable release.
-        uses: dtolnay/rust-toolchain@1.97.0
+        # at the repo root. Using the `@master` tag reads the pinned
+        # channel from that file automatically — no dual-maintenance
+        # needed. Keep `@master` pinned to a specific action tag if you
+        # need reproducibility; dtolnay/rust-toolchain is widely used
+        # and stable.
+        uses: dtolnay/rust-toolchain@master
 
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -111,6 +122,37 @@ jobs:
         # crate is being modified — the failure surfaces here as a
         # compile error, not as a mysterious test-suite skip downstream.
         run: cargo build --workspace --all-targets
+
+      - name: Run cargo-audit (dependency vulnerability scan)
+        # Scans the dependency tree for known security advisories.
+        # Fails CI if any crate has a reported vulnerability. The audit
+        # is advisory-based, so a failure does not block the workspace
+        # build — use the annotated exit code to distinguish
+        # "no advisories" (exit 0) from "advisories found" (exit 1).
+        #
+        # cargo-audit reads Cargo.lock and cross-references against the
+        # RustSec Advisory Database. The output lists each advisory with
+        # its severity, affected range, and a patched version hint.
+        run: |
+          cargo install cargo-audit --locked 2>/dev/null
+          cargo audit
+
+      - name: Run cargo-deny (license + advisory + duplicate dep check)
+        # Scans for license compliance, known security advisories, and
+        # duplicate dependency versions. The allow-list is defined in
+        # `deny.toml` at the repo root — covers MIT, Apache-2.0,
+        # BSD-3-Clause, ISC, Zlib, Unicode-3.0, CC0-1.0, 0BSD, and
+        # BSL-1.0 which covers all transitive dependencies of the
+        # egui/eframe/cpal/ecosystem.
+        #
+        # --all-features ensures wasm features are checked too (zstd's
+        # wasm feature, etc.). 
+        #
+        # Fails CI on: unlicensed crates, unknown licenses,
+        # copyleft licenses, known security vulnerabilities.
+        run: |
+          cargo install cargo-deny --locked --version 0.18.1 2>/dev/null
+          cargo deny --all-features check all
 
       - name: Run the full test suite
         # The user's primary ask. `cargo test --workspace` builds and

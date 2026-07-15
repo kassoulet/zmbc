@@ -267,7 +267,7 @@ impl PlayerApp {
                 decoded
                     .into_iter()
                     .next()
-                    .expect("GOP decode returned zero frames")
+                    .ok_or_else(|| "GOP decode returned zero frames".to_string())?
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
             // would land here. Today only Frame and Gop are defined.
@@ -1149,12 +1149,14 @@ impl eframe::App for PlayerApp {
                                     self.gop_cache_front_unit = 0;
                                 }
                                 frames
-                                    .map(|f| {
+                                    .map_err(|e| format!("decode error on loop: {e}"))
+                                    .and_then(|f| {
                                         f.into_iter()
                                             .next()
-                                            .expect("GOP decode returned zero frames")
+                                            .ok_or_else(|| {
+                                                "GOP decode returned zero frames".to_string()
+                                            })
                                     })
-                                    .map_err(|e| format!("decode error on loop: {e}"))
                             }
                             _ => Err(
                                 "unknown ContainerBlock variant — file may be from a newer format version"

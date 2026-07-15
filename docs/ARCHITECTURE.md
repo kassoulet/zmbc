@@ -89,28 +89,31 @@ different codecs live in it** and they are NEVER to be confused:
 
 ## 3. Workspace + crate graph
 
-```
- (docs)
- docs/FORMAT.md SPEC.md 
- │ │ │
- ▼ ▼ ▼
-┌─────────────────────────────────────────────────────────────┐
-│ zmbc-core │
-│ - Header / FrameBlock / Footer index │
-│ - ZmbzDecoder ZmbzEncoder (new planar+zstd codec) │
-│ - SeekableZmbcReader (random access over footer index) │
-│ - Wasm-friendly: zstd crate pulled with the `wasm` feature │
-└─────────────────────────────────────────────────────────────┘
- ┌────────────┬─────────────┬──────────────┐
- ▼ ▼ ▼ ▼
- zmbc-encoder zmbc-player zmbc-server zmbc-inspect
- (native CLI) (egui native) (wasm-bindgen) (native CLI)
+```mermaid
+graph BT
+    subgraph CORE["zmbc-core"]
+        H["Header / FrameBlock / Footer index"]
+        CODEC["ZmbzDecoder / ZmbzEncoder
+(planar+zstd codec)"]
+        READER["SeekableZmbcReader
+(random access)"]
+        WASM["Wasm-friendly zstd"]
+    end
 
-└── zmbc-inspect/src/zmbv.rs (submodule of zmbc-inspect — NOT a separate
- crate; recovered from pre-rename commit
- f623abb~10; used only by the `avi` and
- `compare` subcommands; uses the legacy
- stateful zlib inflate + MV+XOR surface)
+    ENCODER["zmbc-encoder
+(native CLI)"] --> CORE
+    PLAYER["zmbc-player
+(egui native)"] --> CORE
+    SERVER["zmbc-server
+(wasm-bindgen)"] --> CORE
+    INSPECT["zmbc-inspect
+(native CLI)"] --> CORE
+
+    INSPECT --> LEGACY["zmbc-inspect/src/zmbv.rs
+(legacy DOSBox codec)"]
+
+    style CORE fill:#1a1a2e,stroke:#e94560,stroke-width:2px
+    style LEGACY fill:#16213e,stroke:#0f3460
 ```
 
 Per-crate one-liner, in build-dependency order:
@@ -136,33 +139,45 @@ chunks, no boxes, no matryoshka layers. The full byte layout is in
 one `GOPBlock` per GOP**; at the architecture level only the
 **boundaries** matter:
 
-```text
-┌─────────────────────────┐
-│ Header (40 bytes) │ ← magic + version + width/height + PixelFormat
-│ │ + CompressionType + AudioCodec + channels
-│ │ + sample rate + (num,den) Framerate + count
-│ │ + flags (footer present?) + audio bits
-├─────────────────────────┤
-│ GOPBlock (one per GOP) ┌── 27-byte lead-in
-│ │ · flags(bit0=1) + gop_crc32c (u32 LE)
-│ │ · gop_video_compressed (u32 LE)
-│ │ · gop_video_uncompressed (u32 LE)
-│ │ · keyframe_decompressed (u32 LE)
-│ │ · frame_count (u16 LE)
-│ │ · gop_audio_compressed (u32 LE)
-│ │ · gop_audio_uncompressed (u32 LE)
-│ │ ── gop_video_payload (ONE zlib | zstd
-│ │ stream amortised across K frames)
-│ │ ── gop_audio_payload (ONE continuous
-│ │ FLAC stream spanning the GOP)
-├─────────────────────────┤
-│...more GOPBlocks (M total, each ~K frames; total frames ≈ Σ frame_count)
-├─────────────────────────┤
-│ Footer Index (optional, if header.flags & 0x01) ┌── M entries × 4 bytes
-│ (per-GOP — O.9a) ──► u32 LE keyframe-block size
-├─────────────────────────┤
-│ Trailer (16 bytes, EOF) u64 LE index_start | u32 stream CRC | u32 trailer magic ZIDX
-└─────────────────────────┘
+```mermaid
+block
+    block["Header (40 bytes)"]
+        columns 4
+        Magic("ZMBZ") Version("1") Width Height
+        PixelFormat("pal8/RGB555/...") Compression("zlib/zstd") AudioCodec("FLAC/PCM/...") Channels
+        SampleRate FramerateNum FramerateDen FrameCount
+        Flags AudioBits PAR Reserved(7 bytes)
+    end
+
+    block["GOPBlock (one per GOP)"]
+        columns 2
+        LeadIn["27-byte lead-in"]
+        LeadInContent["flags + gop_crc32c +
+gop_video_compressed +
+gop_video_uncompressed +
+keyframe_decompressed +
+frame_count +
+gop_audio_compressed +
+gop_audio_uncompressed"]
+        VideoPayload["gop_video_payload
+(zlib/zstd stream across K frames)"]
+        AudioPayload["gop_audio_payload
+(continuous FLAC stream)"]
+    end
+
+    More["... M GOPBlocks total ..."]
+
+    block["Footer Index (optional)"]
+        columns 1
+        FooterContent["M entries × 4 bytes
+u32 LE keyframe-block size"]
+    end
+
+    block["Trailer (16 bytes)"]
+        columns 3
+        IndexStart("u64 LE index_start") StreamCRC("u32 LE CRC-32C") TrailerMagic("ZIDX")
+    end
+end
 ```
 
 Two things are worth flagging that don't show in the diagram:
@@ -191,22 +206,25 @@ bugs / cleanup work belong.
 
 ### 5.1 Encode: source → `.zmbc`
 
-```
- ffmpeg flacenc
- source video ──────► (deinterleave + ──────► ZmbzEncoder ──────► ZmbcFrameBlock
- (.avi /.mp4 / probe: width / │
- .mkv /...) height / fps / compression:
- pixel fmt / audio) zlib | zstd
- │
- ▼
- ZmbcWriter emits:
- [Header] +
- [Frame Blocks …] +
- [Footer Index] if flagged +
- [Trailer + CRC]
- │
- ▼
- demo.zmbc
+```mermaid
+flowchart LR
+    SOURCE["Source Video
+(.avi/.mp4/.mkv)"] --> FFMPEG["ffmpeg
+(deinterleave + probe)"]
+    FFMPEG --> FLACENC["flacenc
+(audio encode)"]
+    FFMPEG --> ZMBZ["ZmbzEncoder
+(planar+zstd codec)"]
+    FLACENC --> WRITER
+    ZMBZ --> WRITER["ZmbcWriter"]
+    WRITER --> HEADER["[Header 40 bytes]"]
+    WRITER --> BLOCKS["[GOPBlocks ...]"]
+    WRITER --> FOOTER["[Footer Index] (opt)"]
+    WRITER --> TRAILER["[Trailer + CRC]"]
+    HEADER --> OUTPUT["demo.zmbc"]
+    BLOCKS --> OUTPUT
+    FOOTER --> OUTPUT
+    TRAILER --> OUTPUT
 ```
 
 Key facts:
@@ -219,18 +237,22 @@ Key facts:
 
 ### 5.2 Desktop playback: `.zmbc` → screen
 
-```
- demo.zmbc ─ZmbcReader─► (optional SeekableZmbcReader::seek_to_frame)
- ▼
- FrameBlock stream
- ▼
- ZmbzDecoder::decode(video payload)
- ▼
- RGBA8888 framebuffer (per frame)
- ▼
- egui::ColorImage + TextureHandle (nearest-neighbor)
- ▼
- screen + cpal PCM output (claxon → FLAC → PCM)
+```mermaid
+flowchart LR
+    ZMBC["demo.zmbc"] --> READER["ZmbcReader"]
+    READER --> SEEK["SeekableZmbcReader
+seek_to_frame"]
+    SEEK --> STREAM["FrameBlock stream"]
+    STREAM --> DECODE["ZmbzDecoder::decode
+(video payload)"]
+    DECODE --> RGBA["RGBA8888
+per frame"]
+    RGBA --> TEXTURE["egui::ColorImage +
+TextureHandle
+(nearest-neighbor)"]
+    TEXTURE --> SCREEN["Screen"]
+    RGBA --> CPAL["cpal PCM output
+(claxon → FLAC → PCM)"]
 ```
 
 Hot-keys (M / O / B / T / P / ±10 / Screenshot env) live in
@@ -240,18 +262,23 @@ frame 0, never based on `frame_count` alone.
 
 ### 5.3 Web playback: `.zmbc` → browser canvas
 
-```
- Range: trailer ─► parse 16-byte EOF trailer
- ▼
- Range: index ─► parse IndexArray → nearest prior keyframe
- ▼
- Range: keyframe ─► ZmbcWasmDecoder.decode_into_state
- ▼
- Range: deltas ─► ZmbcWasmDecoder.decode_block per frame
- ▼
- RGBA8888 stuffed into Uint8Array
- ▼
- WebGL nearest-neighbor sampler → canvas
+```mermaid
+flowchart TD
+    T1["Range: trailer"] --> PARSE["Parse 16-byte EOF trailer"]
+    PARSE --> T2["Range: index"]
+    T2 --> INDEX["Parse IndexArray
+→ nearest prior keyframe"]
+    INDEX --> T3["Range: keyframe"]
+    T3 --> DECODE["ZmbcWasmDecoder
+.decode_into_state"]
+    DECODE --> T4["Range: deltas"]
+    T4 --> BLOCK["ZmbcWasmDecoder
+.decode_block per frame"]
+    BLOCK --> RGBA["RGBA8888
+→ Uint8Array"]
+    RGBA --> WEBGL["WebGL
+nearest-neighbor sampler"]
+    WEBGL --> CANVAS["Canvas"]
 ```
 
 > **Honest scope note.** Currently the web shell *still* full-file-fetches
@@ -262,15 +289,37 @@ frame 0, never based on `frame_count` alone.
 
 ### 5.4 Inspection: `.zmbc` and/or `.avi` → HTML report
 
-```
- modern.zmbc ─► ZmbcReader + ZmbzDecoder ─┐
- ├─► scan_zmbc() ─┐
- legacy.avi ─► AviReader + zmbv::Decoder ─┘ ├─► render_html ─► demo.report.html
- │
- ├─► render_diff_table (compare only)
- │
- render_compare_html (compare: two stacked reports
- with diff table on top)
+```mermaid
+flowchart LR
+    subgraph INPUT["Inputs"]
+        MODERN["modern.zmbc"]
+        LEGACY["legacy.avi"]
+    end
+
+    subgraph DECODE["Decode"]
+        M1["ZmbcReader + ZmbzDecoder"]
+        L1["AviReader + zmbv::Decoder"]
+    end
+
+    subgraph REPORT["Report Generation"]
+        SCAN["scan_zmbc()"]
+        DIFF["render_diff_table
+(compare only)"]
+        HTML["render_compare_html
+(two stacked reports)"]
+    end
+
+    MODERN --> M1
+    LEGACY --> L1
+    M1 --> SCAN
+    L1 --> SCAN
+    SCAN --> HTML
+    DIFF --> HTML
+    HTML --> OUT["demo.report.html"]
+
+    style INPUT fill:#1a1a2e,stroke:#e94560
+    style DECODE fill:#16213e,stroke:#0f3460
+    style REPORT fill:#0f3460,stroke:#533483
 ```
 
 The `compare` subcommand runs both scans, then emits a side-by-side HTML
@@ -284,32 +333,35 @@ carried.
 
 ## 6. Build pipeline
 
-```
- source
- │
- cargo build --release --workspace
- │
- ┌───────────────┼───────────────┬──────────────┐
- ▼ ▼ ▼ ▼
- zmbc-encoder zmbc-player zmbc-inspect zmbc-core (lib)
- │ │ │
- │ (CLI) │ (egui native) │ (CLI)
- ▼ ▼ ▼
- $ZmbcEncode$ desktop UI $ZmbcInspect$
- 
- wasm-pack build zmbc-server
- │
- ▼
- zmbc_server_bg.wasm
- │  ▼  zmbc-web-player-simple/ (Vite + TS)
- │   ├─ minimal single-file player
- │   └─ shared decoder / renderer / shaders
- ▼
- zmbc-web-player/ (Vite + TS)
- │   ├─ browse/watch landing page
- │   └─ manifest-driven capture cards
- ▼
- static browser build
+```mermaid
+flowchart TB
+    SOURCE["Source Code"] --> BUILD["cargo build --release --workspace"]
+
+    BUILD --> ENC["zmbc-encoder
+(CLI)"]
+    BUILD --> PLAY["zmbc-player
+(egui native)"]
+    BUILD --> INSP["zmbc-inspect
+(CLI)"]
+    BUILD --> CORE["zmbc-core
+(lib)"]
+
+    ENC --> ENC_BIN["$ZmbcEncode$"]
+    PLAY --> PLAY_UI["Desktop UI"]
+    INSP --> INSP_BIN["$ZmbcInspect$"]
+
+    BUILD --> WASM["wasm-pack build zmbc-server"]
+    WASM --> WASM_OUT["zmbc_server_bg.wasm"]
+
+    WASM_OUT --> SIMPLE["zmbc-web-player-simple/
+(Vite + TS)
+minimal player"]
+    WASM_OUT --> BROWSER["zmbc-web-player/
+(Vite + TS)
+browse/watch player"]
+
+    SIMPLE --> STATIC["Static browser build"]
+    BROWSER --> STATIC
 ```
 
 CI gates (mirrored locally by prek) — deliberately cheap-first:

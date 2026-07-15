@@ -1,4 +1,4 @@
-# The ZMBZ Container Format
+# The ZMBC Container Format
 
 > Extracted from [`SPEC.md`](../SPEC.md) §3.
 > This document defines the `.zmbc` flat-binary container format —
@@ -6,7 +6,7 @@
 
 ---
 
-## Why ZMBZ? — Rationale
+## Why ZMBC? — Rationale
 
 The `.zmbc` format was purpose-built because **no existing container meets all of
 the project's requirements simultaneously**. Here's what each alternative falls
@@ -83,6 +83,28 @@ A `.zmbc` file is: **`[Header]` → `[Frame Blocks …]` → `[Footer Index]`** 
 
 ### Header — 40 bytes, fixed, at file start
 
+```mermaid
+packet-beta
+0-31:     "Magic: ZMBZ"
+32-47:    "Version: 1"
+48-63:    "Width"
+64-79:    "Height"
+80-87:    "Pixel Format"
+88-95:    "Compression Type"
+96-103:   "Audio Codec"
+104-111:  "Audio Channels"
+112-143:  "Audio Sample Rate"
+144-175:  "Framerate Numerator"
+176-207:  "Framerate Denominator"
+208-239:  "Frame Count"
+240-247:  "Flags"
+248-255:  "Audio Bits/Sample"
+256-263:  "Display Aspect Ratio"
+264-319:  "Reserved (7 bytes)"
+```
+
+**Field reference:**
+
 | Offset | Size | Field | Notes |
 |--------|------|-------|-------|
 | `0x00` | 4 | Magic | ASCII `"ZMBZ"` |
@@ -102,9 +124,14 @@ A `.zmbc` file is: **`[Header]` → `[Frame Blocks …]` → `[Footer Index]`** 
 | `0x20` | 1 | **Display Aspect Ratio** | `0x00` `PAR_SQUARE` (1:1 pixels, default) · `0x01` `PAR_4_3` (non-square pixels — DOS 320×200 / 640×400; see [Display Aspect Ratio (PAR)](#display-aspect-ratio-par) below) |
 | `0x21` | 7 | **Reserved** | MUST be `0x00`; readers ignore (see E6 below) |
 
-Total: `0x28` = 40 bytes. The header grew from 32 → 40 bytes at task T.8 to
+Total: `0x28` = 40 bytes.  The header grew from 32 → 40 bytes at task T.8 to
 add the `display_aspect_ratio` byte (the original 32-byte header is
 **not** forward-compatible — see E6).
+
+The pixel format and audio parameters are **carried in the stream** — decoders
+never guess `bpp` from a CLI argument or a filename heuristic. The framerate is
+an exact numerator/denominator pair, so NTSC-derived rates (`30000/1001`,
+`24000/1001`) are preserved bit-for-bit rather than quantized to a decimal.
 
 The pixel format and audio parameters are **carried in the stream** — decoders
 never guess `bpp` from a CLI argument or a filename heuristic. The framerate is
@@ -141,7 +168,7 @@ extensions. See E6 below for the writer/reader contract on those bytes.
 
 ### GOP Block Layout — exactly one `GOPBlock` per GOP
 
-A `.zmbz` v1 frame block is **exactly one `GOPBlock` per GOP**. The per-GOP
+A `.zmbc` v1 frame block is **exactly one `GOPBlock` per GOP**. The per-GOP
 video stream spanning keyframe + `N − 1` deltas is
 extended at **O.9b** to also consolidate the per-frame audio into a single
 GOP-locked FLAC stream, eliminating `DeltaFrameBlock` as a separate on-disk
@@ -165,6 +192,18 @@ The `GOPBlock` is a **fixed 27-byte lead-in** followed by two back-to-back
 compressed payloads. The lead-in is the same 27 bytes whether or not audio
 is present (when `AudioCodec = None` in the header, the two audio fields are
 both `0` and the audio payload is empty):
+
+```mermaid
+packet-beta
+0-7:     "flags"
+8-39:    "gop_crc32c"
+40-71:   "gop_video_compressed"
+72-103:  "gop_video_uncompressed"
+104-135: "keyframe_decompressed"
+136-151: "frame_count"
+152-183: "gop_audio_compressed"
+184-215: "gop_audio_uncompressed"
+```
 
 | Size | Field | Notes |
 |------|--------------------------|-------|
@@ -308,16 +347,13 @@ captures (exact ratio `9·K/4`, where `K` is the GOP size). Rationale,
 savings calculation, and the rewritten discovery
 narration live at.
 
-```text
-[Index Array: Number-of-GOPs entries × 4 bytes]
- u32 LE Size of this GOP's GOPBlock (in bytes, including the
- 27-byte GOPBlock lead-in + gop_video_compressed payload +
- gop_audio_compressed payload)
+```mermaid
+packet-beta
+0-31:    "GOPBlock Size (per entry, × M GOPs)"
 
-[Trailer: 16 bytes, at the very end of the file]
- u64 LE index_start (absolute offset where the Index Array begins)
- u32 LE Stream CRC-32C (over the header + every GOP unit, in declared order)
- u32 Footer Magic (ASCII "ZIDX")
+0-63:    "index_start (u64 LE)"
+64-95:   "Stream CRC-32C (u32 LE)"
+96-127:  "Footer Magic: ZIDX"
 ```
 
 **Number of GOPs:** `M = (file_size - TRAILER_SIZE - index_start) / 4`.
@@ -472,6 +508,14 @@ disk), not from the MSB — so on disk `[byte0, byte1] = [LSB, MSB]`.
 
 **RGB555** (`PixelFormat::Rgb555 = 0x0F`, 15 bits used, bit 15 ignored):
 
+```mermaid
+packet-beta
+0-4:   "Blue (5 bits, 32 levels)"
+5-9:   "Green (5 bits, 32 levels)"
+10-14: "Red (5 bits, 32 levels)"
+15:    "Unused"
+```
+
 | Bits | Channel | Levels |
 |--------|---------|--------|
 | 0..4 | Blue | 32 |
@@ -488,6 +532,13 @@ stays deterministic across decoders (`header.rs::PixelFormat::Rgb555` doc
 comment calls it `bit 15 ignored`).
 
 **RGB565** (`PixelFormat::Rgb565 = 0x10`, all 16 bits used):
+
+```mermaid
+packet-beta
+0-4:   "Blue (5 bits, 32 levels)"
+5-10:  "Green (6 bits, 64 levels)"
+11-15: "Red (5 bits, 32 levels)"
+```
 
 | Bits | Channel | Levels |
 |--------|---------|--------|
@@ -533,28 +584,33 @@ chroma plane decimation, not per-channel bit depth.
 
 ### Decompressed Wire Format
 
-After decompression, the inner byte stream is:
+After decompression, the inner byte stream starts with a **Frame Flags byte**
+(followed by optional palette, then pixel body or delta opcode stream):
 
-```text
-Offset 0: Frame Flags byte
- bit 0 — KEYFRAME (1 = full framebuffer snapshot, 0 = delta)
- bit 1 — HAS_PALETTE (1 = next 768 bytes are a 256×RGB palette)
- bit 2 — SUB_FILTER (1 = pixel body is planar+Sub-filtered — see §3.4)
- bit 3 — SKIP_FRAME (1 = delta whose pixel buffer is byte-identical
- to the prior frame; the chunk's opcode stream after this flags byte
- is **empty**; mutually exclusive with bit 0 KEYFRAME)
- bits 4-7 — reserved
-
-If HAS_PALETTE (pal8 keyframes only):
- 768 bytes of palette (256 entries × 3 bytes = R, G, B).
-
-If KEYFRAME:
- width × height × bytes_per_pixel bytes of raw pixel data.
- For pre-filtered formats (see **Keyframe Pixel Pre-Filter** below), this is the planar (± Sub-filtered) body.
-
-Else (DELTA):
- Block-by-block opcode stream — see §3.3.2 below.
+```mermaid
+packet-beta
+0:     "KEYFRAME"
+1:     "HAS_PALETTE"
+2:     "SUB_FILTER"
+3:     "SKIP_FRAME"
+4-7:   "Reserved"
 ```
+
+| Bit | Flag | Meaning |
+|-----|------|---------|
+| 0 | `KEYFRAME` | `1` = full framebuffer snapshot, `0` = delta |
+| 1 | `HAS_PALETTE` | `1` = next 768 bytes are a 256×RGB palette (pal8 keyframes only) |
+| 2 | `SUB_FILTER` | `1` = pixel body is planar+Sub-filtered (see Keyframe Pixel Pre-Filter below) |
+| 3 | `SKIP_FRAME` | `1` = delta whose pixel buffer is byte-identical to the prior frame; the chunk's opcode stream after this flags byte is **empty**; mutually exclusive with KEYFRAME |
+| 4–7 | Reserved | MUST be `0`; future feature flags go here |
+
+After the flags byte:
+
+- **If `HAS_PALETTE`** (pal8 keyframes only): 768 bytes of palette (256 entries × 3 = R, G, B).
+- **If `KEYFRAME`**: `width × height × bytes_per_pixel` bytes of raw pixel data.
+  For pre-filtered formats (see **Keyframe Pixel Pre-Filter** below), this is the
+  planar (± Sub-filtered) body.
+- **Else (DELTA)**: Block-by-block opcode stream — see [Delta Opcode Stream](#delta-opcode-stream) below.
 
 ### Delta Opcode Stream
 
@@ -568,7 +624,12 @@ blocks of `bw × bh` pixels:
 | 24 | 4 | 4 | 16 | 48 (bppb = 3) |
 | 32 | 4 | 4 | 16 | 64 (bppb = 4) |
 
-Each block is one byte of **opcode**, followed by opcode-specific payload:
+Each block starts with a **1-byte opcode**, followed by opcode-specific payload:
+
+```mermaid
+packet-beta
+0-7:    "Opcode (0x00-0x04)"
+```
 
 | Opcode | Name | Payload |
 |--------|----------------|---------|
@@ -605,9 +666,30 @@ separated or Sub-filtered byte-wise.
 (`P0.b0 P0.b1 … P1.b0 P1.b1 …`) is deinterleaved into one contiguous plane per
 byte position — for these formats, one plane per colour channel:
 
-```text
-RGB888 : [plane 0: every pixel's byte 0][plane 1: byte 1][plane 2: byte 2]
-XRGB8888 : [plane 0][plane 1][plane 2][plane 3]
+```mermaid
+block
+    block["RGB888 planar layout"]
+        columns 3
+        R["R plane
+byte 0 of each pixel"]
+        G["G plane
+byte 1 of each pixel"]
+        B["B plane
+byte 2 of each pixel"]
+    end
+
+    block["XRGB8888 planar layout"]
+        columns 4
+        R2["R plane
+byte 0"]
+        G2["G plane
+byte 1"]
+        B2["B plane
+byte 2"]
+        X["X plane
+byte 3"]
+    end
+end
 ```
 
 Each plane is `width × height` bytes in row-major order. Planar is mandatory and

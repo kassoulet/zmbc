@@ -457,7 +457,7 @@ impl AudioEngine {
         let stream = match device.build_output_stream(
             &config,
             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                let mut buf = buf_clone.lock().unwrap();
+                let mut buf = buf_clone.lock().expect("audio callback mutex poisoned");
                 let mut underrun_samples: u64 = 0;
                 let vol_raw = volume_clone.load(Ordering::Relaxed);
                 if vol_raw == 1000 {
@@ -518,7 +518,7 @@ impl AudioEngine {
     pub(crate) fn push_frame(&self, frame_idx: u64, speed: f64) {
         if let Some(audio) = self.frame_audio.get(frame_idx as usize) {
             if !audio.is_empty() {
-                let mut buf = self.buffer.lock().unwrap();
+                let mut buf = self.buffer.lock().expect("audio push mutex poisoned");
                 let available = self.buffer_cap.saturating_sub(buf.len());
                 if available > 0 {
                     if speed == 1.0 {
@@ -533,7 +533,7 @@ impl AudioEngine {
     }
 
     pub(crate) fn clear(&self) {
-        self.buffer.lock().unwrap().clear();
+        self.buffer.lock().expect("audio clear mutex poisoned").clear();
     }
 
     pub(crate) fn sample_rate(&self) -> u32 {
@@ -543,7 +543,7 @@ impl AudioEngine {
         self.channels
     }
     pub(crate) fn buffer_fill(&self) -> f64 {
-        let len = self.buffer.lock().unwrap().len();
+        let len = self.buffer.lock().expect("audio fill mutex poisoned").len();
         len as f64 / self.buffer_cap.max(1) as f64
     }
     pub(crate) fn underrun_count(&self) -> u64 {

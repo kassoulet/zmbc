@@ -287,7 +287,7 @@ pub(crate) fn run_encode_from_video(
     let compression = match mode {
         0 => CompressionType::Zlib,
         1 => CompressionType::Zstd,
-        _ => unreachable!("mode already validated at dispatch"),
+        _ => return Err(format!("invalid compression mode: {mode}")),
     };
 
     // Stamp 0 up front per the E5 spec note ("0 = streaming"

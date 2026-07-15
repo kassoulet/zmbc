@@ -1333,7 +1333,7 @@ fn write_zmbc_reencode(
     let compression = match mode {
         0 => CompressionType::Zlib,
         1 => CompressionType::Zstd,
-        _ => unreachable!("mode already validated at dispatch"),
+        _ => return Err(format!("invalid compression mode: {mode} in write_zmbc_reencode")),
     };
 
     let out_file =
