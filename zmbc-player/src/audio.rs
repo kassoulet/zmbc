@@ -8,6 +8,70 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use opus::{Channels as OpusChannels, Decoder as OpusDecoder};
 use zmbc_core::{AudioCodec, CompressionType};
 
+/// Per-frame sample-index boundaries `(start, end)` within a GOP's
+/// decoded PCM buffer of `buf_len` interleaved samples (i16 count,
+/// i.e. already ×`channels`). Two modes, selected by `time_audio`:
+///
+/// - **`Some(ta)` (§6.35 active):** GOP-relative floor math using
+///   the GOP's OWN `gop_framerate_*`/`gop_audio_sample_rate`,
+///   starting fresh at frame 0 of THIS GOP (`base = 0`). Correct
+///   when framerate/sample-rate can vary GOP-to-GOP — there is no
+///   meaningful "global absolute" rational rate spanning a rate
+///   change, so each GOP's PCM buffer is sliced independently.
+/// - **`None` (v1 / §6.35 inactive, the pre-existing behaviour):**
+///   `base = cur_frame`, reproducing the original global closed-form
+///   exactly — `cumulative_samples(cur_frame + f) −
+///   cumulative_samples(cur_frame)`. This must stay bit-for-bit
+///   identical to pre-§6.35 output: floor's non-linearity means
+///   `cumulative_samples(f)` alone is **not** equivalent to
+///   `cumulative_samples(cur_frame + f) − cumulative_samples(cur_frame)`
+///   in general (the fractional carry at the GOP's absolute position
+///   matters), so this path is deliberately not "simplified" to the
+///   `base = 0` form even though that form is what §6.35 uses.
+///
+/// The last pair's `end` is always clamped to `buf_len` so residual
+/// samples (from `floor` rounding) land on the final frame, matching
+/// every existing call site's convention.
+fn gop_frame_sample_bounds(
+    k: usize,
+    buf_len: usize,
+    channels: usize,
+    cur_frame: u64,
+    framerate: zmbc_core::Framerate,
+    sample_rate: u32,
+    time_audio: Option<zmbc_core::GopTimeAudio>,
+) -> Vec<(usize, usize)> {
+    let (fr, sr, base) = match time_audio {
+        Some(ta) if ta.gop_framerate_num != 0 => (
+            zmbc_core::Framerate {
+                num: ta.gop_framerate_num,
+                den: ta.gop_framerate_den,
+            },
+            ta.gop_audio_sample_rate,
+            0u64,
+        ),
+        _ => (framerate, sample_rate, cur_frame),
+    };
+    let gop_start = zmbc_core::cumulative_samples(base as usize, fr, sr);
+    (0..k)
+        .map(|f| {
+            let start = (zmbc_core::cumulative_samples(base as usize + f, fr, sr)
+                .saturating_sub(gop_start)
+                * channels)
+                .min(buf_len);
+            let end = if f == k - 1 {
+                buf_len
+            } else {
+                (zmbc_core::cumulative_samples(base as usize + f + 1, fr, sr)
+                    .saturating_sub(gop_start)
+                    * channels)
+                    .min(buf_len)
+            };
+            (start, end)
+        })
+        .collect()
+}
+
 // ── Audio engine ───────────────────────────────────────────────────────────
 
 /// Manages FLAC/PCM → PCM decoding and cpal audio output via a ring buffer.
@@ -116,7 +180,7 @@ impl AudioEngine {
                     }
                     cur_frame += 1;
                 }
-                zmbc_core::ContainerBlock::Gop(_) => {
+                zmbc_core::ContainerBlock::Gop(g) => {
                     // Use R.8 floor math for per-frame sample boundaries,
                     // matching the FLAC decoder path.
                     if payload.len() % 2 != 0 {
@@ -129,48 +193,33 @@ impl AudioEngine {
                         let total_samples = payload.len() / 2;
                         let has_rate =
                             framerate.num != 0 && framerate.den != 0 && audio_sample_rate > 0;
-                        let gop_start = has_rate.then(|| {
-                            zmbc_core::cumulative_samples(
-                                cur_frame as usize,
+                        let bounds: Vec<(usize, usize)> = if has_rate {
+                            gop_frame_sample_bounds(
+                                k,
+                                total_samples,
+                                ch,
+                                cur_frame,
                                 framerate,
                                 audio_sample_rate,
+                                g.time_audio,
                             )
-                        });
-                        for f in 0..k {
-                            let (start, end) = if let Some(gs) = gop_start {
-                                let s = (zmbc_core::cumulative_samples(
-                                    cur_frame as usize + f,
-                                    framerate,
-                                    audio_sample_rate,
-                                )
-                                .saturating_sub(gs)
-                                    * ch)
-                                    .min(total_samples);
-                                let e = if f == k - 1 {
-                                    total_samples
-                                } else {
-                                    (zmbc_core::cumulative_samples(
-                                        cur_frame as usize + f + 1,
-                                        framerate,
-                                        audio_sample_rate,
+                        } else {
+                            // No valid framerate — fall back to even-split.
+                            let ppf = total_samples / k;
+                            (0..k)
+                                .map(|f| {
+                                    (
+                                        f * ppf,
+                                        if f == k - 1 {
+                                            total_samples
+                                        } else {
+                                            (f + 1) * ppf
+                                        },
                                     )
-                                    .saturating_sub(gs)
-                                        * ch)
-                                        .min(total_samples)
-                                };
-                                (s, e)
-                            } else {
-                                // No valid framerate — fall back to even-split.
-                                let ppf = total_samples / k;
-                                (
-                                    f * ppf,
-                                    if f == k - 1 {
-                                        total_samples
-                                    } else {
-                                        (f + 1) * ppf
-                                    },
-                                )
-                            };
+                                })
+                                .collect()
+                        };
+                        for (start, end) in bounds {
                             let samples: Vec<i16> = payload[start * 2..end * 2]
                                 .chunks_exact(2)
                                 .map(|c| i16::from_le_bytes([c[0], c[1]]))
@@ -250,6 +299,10 @@ impl AudioEngine {
                 cur_frame += k as u64;
                 continue;
             }
+            let time_audio = match block {
+                zmbc_core::ContainerBlock::Gop(g) => g.time_audio,
+                _ => None,
+            };
             let decode_result: Result<(Vec<i16>, u32, u16), String> = match block {
                 zmbc_core::ContainerBlock::Gop(g) => {
                     let cap = g.audio.gop_audio_uncompressed as usize;
@@ -280,8 +333,6 @@ impl AudioEngine {
                     if k == 1 {
                         frame_audio.push(samples);
                     } else {
-                        let gop_start_samples =
-                            zmbc_core::cumulative_samples(cur_frame as usize, framerate, sr_val);
                         if verbose {
                             eprintln!(
                                 "[audio] Opus GOP at frame {cur_frame}: K={k}, {} samples",
@@ -290,17 +341,16 @@ impl AudioEngine {
                         }
                         // Pre-compute per-frame start offsets (sample indices
                         // into the decoded GOP PCM buffer).
-                        let mut starts: Vec<usize> = Vec::with_capacity(k);
-                        for f in 0..k {
-                            let start_samples = zmbc_core::cumulative_samples(
-                                cur_frame as usize + f,
-                                framerate,
-                                sr_val,
-                            )
-                            .saturating_sub(gop_start_samples);
-                            let start = (start_samples * ch_val as usize).min(samples.len());
-                            starts.push(start);
-                        }
+                        let bounds = gop_frame_sample_bounds(
+                            k,
+                            samples.len(),
+                            ch_val as usize,
+                            cur_frame,
+                            framerate,
+                            sr_val,
+                            time_audio,
+                        );
+                        let starts: Vec<usize> = bounds.into_iter().map(|(s, _)| s).collect();
                         // Extract via split_off — no clones.  Each frame's
                         // data is moved (not copied) from the GOP PCM buffer.
                         let mut gop_pcm = samples;
@@ -386,6 +436,10 @@ impl AudioEngine {
             // malicious .zmbc with a tiny compressed payload that
             // decompresses to gigabytes is rejected before it can OOM
             // the player.
+            let time_audio = match block {
+                zmbc_core::ContainerBlock::Gop(g) => g.time_audio,
+                _ => None,
+            };
             let decode_result: Result<(Vec<i16>, u32, u16), String> = match block {
                 zmbc_core::ContainerBlock::Gop(g) => {
                     let cap = g.audio.gop_audio_uncompressed as usize;
@@ -420,49 +474,34 @@ impl AudioEngine {
                         //
                         // IMPORTANT: `samples` is the decoded FLAC stream for
                         // *this GOP only*, so the offsets must be relative to
-                        // the start of the GOP. `cumulative_samples` returns
-                        // absolute sample counts from frame 0; subtract the
-                        // GOP's start offset to get the correct in-GOP slice.
-                        let gop_start_samples =
-                            zmbc_core::cumulative_samples(cur_frame as usize, framerate, sr);
+                        // the start of the GOP. When §6.35's per-GOP
+                        // time_audio is present, `gop_frame_sample_bounds`
+                        // uses THIS GOP's own framerate/rate GOP-relative
+                        // (base 0); otherwise it reproduces the original
+                        // global-cumulative-then-subtract math exactly.
+                        let bounds = gop_frame_sample_bounds(
+                            k,
+                            samples.len(),
+                            ch as usize,
+                            cur_frame,
+                            framerate,
+                            sr,
+                            time_audio,
+                        );
                         if verbose {
                             eprintln!(
-                                "[audio] GOP at frame {cur_frame}: K={k}, {} samples, gop_start_samples={gop_start_samples}",
+                                "[audio] GOP at frame {cur_frame}: K={k}, {} samples",
                                 samples.len()
                             );
-                        }
-                        // Pre-compute per-frame start offsets (sample indices
-                        // into the decoded GOP PCM buffer).  Frames are
-                        // contiguous and cover the entire buffer from 0 to len.
-                        let mut starts: Vec<usize> = Vec::with_capacity(k);
-                        for f in 0..k {
-                            let start_samples = zmbc_core::cumulative_samples(
-                                cur_frame as usize + f,
-                                framerate,
-                                sr,
-                            )
-                            .saturating_sub(gop_start_samples);
-                            let end_samples = zmbc_core::cumulative_samples(
-                                cur_frame as usize + f + 1,
-                                framerate,
-                                sr,
-                            )
-                            .saturating_sub(gop_start_samples);
-                            let start = (start_samples * ch as usize).min(samples.len());
-                            let end = if f == k - 1 {
-                                samples.len()
-                            } else {
-                                (end_samples * ch as usize).min(samples.len())
-                            };
-                            if verbose {
+                            for (f, (start, end)) in bounds.iter().enumerate() {
                                 eprintln!(
                                     "[audio]   frame {}: slice [{start}..{end}] ({} samples)",
                                     cur_frame as usize + f,
-                                    end.saturating_sub(start)
+                                    end.saturating_sub(*start)
                                 );
                             }
-                            starts.push(start);
                         }
+                        let starts: Vec<usize> = bounds.into_iter().map(|(s, _)| s).collect();
                         // Extract per-frame samples without cloning: use
                         // Vec::split_off in reverse order so each frame's
                         // data is moved (not copied) from the GOP PCM buffer.
@@ -973,4 +1012,99 @@ fn time_stretch(samples: &[i16], channels: u16, speed: f64) -> Vec<i16> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gop_frame_sample_bounds_matches_global_closed_form_when_time_audio_absent() {
+        // A deliberately non-GOP-aligned cur_frame (37, not a multiple
+        // of any tidy K) so the fractional carry at the GOP's absolute
+        // position is nonzero — this is exactly the case the doc
+        // comment warns must NOT be "simplified" to base=0 math.
+        let framerate = zmbc_core::Framerate {
+            num: 30000,
+            den: 1001,
+        }; // NTSC ~29.97fps
+        let sr = 48_000u32;
+        let cur_frame = 37u64;
+        let k = 5usize;
+        let buf_len = 100_000usize; // large enough that nothing clamps
+
+        let bounds = gop_frame_sample_bounds(k, buf_len, 1, cur_frame, framerate, sr, None);
+
+        let gop_start = zmbc_core::cumulative_samples(cur_frame as usize, framerate, sr);
+        for (f, (start, end)) in bounds.iter().enumerate() {
+            let expected_start =
+                zmbc_core::cumulative_samples(cur_frame as usize + f, framerate, sr)
+                    .saturating_sub(gop_start);
+            assert_eq!(*start, expected_start, "frame {f} start mismatch");
+            if f < k - 1 {
+                let expected_end =
+                    zmbc_core::cumulative_samples(cur_frame as usize + f + 1, framerate, sr)
+                        .saturating_sub(gop_start);
+                assert_eq!(*end, expected_end, "frame {f} end mismatch");
+            } else {
+                assert_eq!(*end, buf_len, "last frame must absorb the residual");
+            }
+        }
+    }
+
+    #[test]
+    fn gop_frame_sample_bounds_uses_this_gops_own_rate_when_time_audio_present() {
+        // Two GOPs at different framerate/sample-rate. Each GOP's
+        // bounds must be computed GOP-relative from ITS OWN rate, not
+        // the global fallback passed in (50/1, 44_100) — proving a
+        // later GOP with a different rate doesn't inherit an earlier
+        // GOP's rate or absolute frame position.
+        let global_fallback_fr = zmbc_core::Framerate { num: 50, den: 1 };
+        let global_fallback_sr = 44_100u32;
+
+        let ta_gop0 = zmbc_core::GopTimeAudio {
+            gop_framerate_num: 60,
+            gop_framerate_den: 1,
+            gop_audio_codec: 1,
+            gop_audio_channels: 2,
+            gop_audio_sample_rate: 48_000,
+            gop_audio_bits_per_sample: 16,
+        };
+        let ta_gop1 = zmbc_core::GopTimeAudio {
+            gop_framerate_num: 25,
+            gop_framerate_den: 1,
+            gop_audio_codec: 1,
+            gop_audio_channels: 2,
+            gop_audio_sample_rate: 32_000,
+            gop_audio_bits_per_sample: 16,
+        };
+
+        // GOP 0: 60fps @ 48kHz, K=60 -> exactly 800 samples/frame.
+        let bounds0 = gop_frame_sample_bounds(
+            60,
+            usize::MAX / 2,
+            1,
+            0,
+            global_fallback_fr,
+            global_fallback_sr,
+            Some(ta_gop0),
+        );
+        assert_eq!(bounds0[0], (0, 800));
+        assert_eq!(bounds0[1], (800, 1600));
+
+        // GOP 1: 25fps @ 32kHz, K=25 -> exactly 1280 samples/frame.
+        // cur_frame is nonzero (simulating GOP 1 starting at absolute
+        // frame 60) — must be ignored since time_audio is Some.
+        let bounds1 = gop_frame_sample_bounds(
+            25,
+            usize::MAX / 2,
+            1,
+            60,
+            global_fallback_fr,
+            global_fallback_sr,
+            Some(ta_gop1),
+        );
+        assert_eq!(bounds1[0], (0, 1280));
+        assert_eq!(bounds1[1], (1280, 2560));
+    }
 }
