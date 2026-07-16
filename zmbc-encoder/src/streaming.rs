@@ -128,6 +128,7 @@ pub(crate) fn run_encode_from_video(
     opus_bitrate: u32,
     report_path: Option<&str>,
     report_frames: usize,
+    per_gop_time_audio: bool,
 ) -> Result<(), String> {
     let encode_start = Instant::now();
 
@@ -310,7 +311,22 @@ pub(crate) fn run_encode_from_video(
         probe.framerate,
         0,
         emit_footer,
+        per_gop_time_audio,
     );
+
+    // §6.35 milestone-1 writer contract: every GOP's block is a
+    // verbatim copy of the header's own framerate/audio params — the
+    // encoder is CFR / single-rate only today, so there is nothing
+    // else to copy from. `None` when the flag is off (no block).
+    let time_audio: Option<zmbc_core::GopTimeAudio> =
+        per_gop_time_audio.then(|| zmbc_core::GopTimeAudio {
+            gop_framerate_num: header.framerate.num,
+            gop_framerate_den: header.framerate.den,
+            gop_audio_codec: u8::from(header.audio_codec),
+            gop_audio_channels: header.audio_channels,
+            gop_audio_sample_rate: header.audio_sample_rate,
+            gop_audio_bits_per_sample: header.audio_bits_per_sample,
+        });
     header
         .write(&mut writer)
         .map_err(|e| format!("write header: {e}"))?;
@@ -354,6 +370,7 @@ pub(crate) fn run_encode_from_video(
     let w_audio_rate = probe.audio_sample_rate;
     let w_audio_ch = probe.audio_channels;
     let w_opus_bitrate = opus_bitrate;
+    let w_time_audio = time_audio;
 
     let mut workers = Vec::with_capacity(num_workers);
     for _ in 0..num_workers {
@@ -381,6 +398,7 @@ pub(crate) fn run_encode_from_video(
                         w_audio_rate,
                         w_audio_ch,
                         w_opus_bitrate,
+                        w_time_audio,
                     );
                     if tx.send((seq, result, frame_count)).is_err() {
                         break; // main thread dropped receiver

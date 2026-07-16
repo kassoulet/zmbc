@@ -143,6 +143,19 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "N",
               default_value_t = crate::report::MAX_CAPTURE_POINTS)]
         report_frames: usize,
+
+        /// Emit the §6.35 per-GOP framerate/audio metadata block (15
+        /// bytes, appended after the existing 32-byte GOP lead-in) on
+        /// every GOP, and set both `HeaderFlags::PER_GOP_FRAMERATE`
+        /// and `HeaderFlags::PER_GOP_AUDIO` in the header. The
+        /// current writer is CFR / single-rate only, so every GOP's
+        /// block is a verbatim copy of the header's own
+        /// framerate/audio parameters — this flag exercises the wire
+        /// format + reader + `verify` audit path end-to-end; it does
+        /// not yet produce varying per-GOP values (real per-segment
+        /// VFR encoding is a follow-up, see ROADMAP §6.35).
+        #[arg(long)]
+        per_gop_time_audio: bool,
     },
 
     /// Display header info for a.zmbc file.
@@ -186,9 +199,18 @@ pub(crate) enum Commands {
     ///    must decompress and start with `fLaC` + a valid
     ///    STREAMINFO stub. Pure FLAC sample decode is exercised by
     ///    the `flac_audio_pipeline_round_trip` integration test.
+    /// 5. **§6.35 per-GOP time/audio audit** — for every GOP whose
+    ///    `GopTimeAudio` block is present, compares it against the
+    ///    header's own framerate/audio fields; a mismatch found
+    ///    when the corresponding `HeaderFlags` bit is unset is a
+    ///    WARN (writer-contract violation — the header advertises
+    ///    "not per-GOP-varying" but a GOP disagrees). One batched
+    ///    summary line is always printed; per-GOP detail only with
+    ///    `--verbose`.
     ///
-    /// Exit status: `0` if every block walks clean; `1` if any
-    /// CRC mismatch, video decode, or audio payload fails.
+    /// Exit status: `0` if every block walks clean and the §6.35
+    /// audit finds no mismatches; `1` if any CRC mismatch, video
+    /// decode, audio payload, or audit mismatch is found.
     /// Designed to be the canonical pre-flight check before
     /// shipping an archive (a torn `.zmbc` mid-write, a stale
     /// cache, or a bit-rot on disk surfaces here with the exact
@@ -197,5 +219,12 @@ pub(crate) enum Commands {
         /// Path to the `.zmbc` file to verify (read-only; not mutated).
         #[arg(short, long)]
         input: String,
+
+        /// Print full per-GOP §6.35 time/audio mismatch details.
+        /// Without this flag, mismatches are still detected and still
+        /// fail the exit code, but only the batched summary line is
+        /// printed — keeps a 1000-GOP capture's CI log readable.
+        #[arg(long)]
+        verbose: bool,
     },
 }

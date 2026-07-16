@@ -6,11 +6,14 @@ use std::time::Instant;
 use byteorder::{LittleEndian, ReadBytesExt};
 use clap::Parser;
 #[cfg(test)]
+use zmbc_core::Trailer;
+#[cfg(test)]
 use zmbc_core::ZmbcReader;
 use zmbc_core::{
     decompress, AudioCodec, CompressionType, ContainerBlock, FrameBlock, FrameFlags, Framerate,
-    GopAudioStream, GopBlock, HeaderFlags, IndexEntry, PixelFormat, SeekableZmbcReader, ZmbcHeader,
-    ZmbzDecoder, FOOTER_MAGIC, FOOTER_MAGIC_ZSTD, HEADER_SIZE, PAR_4_3, PAR_SQUARE,
+    GopAudioStream, GopBlock, GopTimeAudio, HeaderFlags, IndexEntry, PixelFormat,
+    SeekableZmbcReader, ZmbcHeader, ZmbzDecoder, FOOTER_MAGIC, FOOTER_MAGIC_ZSTD, HEADER_SIZE,
+    PAR_4_3, PAR_SQUARE,
 };
 
 // ── HTML report module ──────────────────────────────────────────────────
@@ -130,8 +133,17 @@ pub(crate) fn build_header(
     framerate: Framerate,
     frame_count: u32,
     emit_footer: bool,
+    per_gop_time_audio: bool,
 ) -> ZmbcHeader {
     let has_audio = audio_codec_has_audio(audio_codec);
+    let mut flags = if emit_footer {
+        HeaderFlags::FOOTER_PRESENT
+    } else {
+        HeaderFlags::EMPTY
+    };
+    if per_gop_time_audio {
+        flags = flags.with_per_gop_framerate(true).with_per_gop_audio(true);
+    }
     ZmbcHeader {
         width,
         height,
@@ -142,11 +154,7 @@ pub(crate) fn build_header(
         audio_sample_rate: if has_audio { audio_sample_rate } else { 0 },
         framerate,
         frame_count,
-        flags: if emit_footer {
-            HeaderFlags::FOOTER_PRESENT
-        } else {
-            HeaderFlags::EMPTY
-        },
+        flags,
         audio_bits_per_sample: if has_audio { AUDIO_BITS_PER_SAMPLE } else { 0 },
         display_aspect_ratio: auto_detect_par(width, height),
         metadata_size: 0,
@@ -256,6 +264,7 @@ fn main() {
             opus_bitrate,
             report,
             report_frames,
+            per_gop_time_audio,
         } => match run_encode_dispatch(
             from_video.as_deref(),
             input.as_deref(),
@@ -276,6 +285,7 @@ fn main() {
             opus_bitrate,
             report.as_deref(),
             report_frames,
+            per_gop_time_audio,
         ) {
             Ok(()) => {
                 // run_encode_dispatch returns a friendly post-write summary via
@@ -297,13 +307,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::Verify { input } => {
+        Commands::Verify { input, verbose } => {
             // `run_verify` prints a per-block result table + summary
             // to stdout on success, OR returns `Err(_)` with the
             // failure summary on any block-level corruption. The
             // exit status is 1 in either path so the wrapper
             // `scripts/zmbc-encode.sh verify` can aggregate N files.
-            if let Err(e) = run_verify(&input) {
+            if let Err(e) = run_verify(&input, verbose) {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             }
@@ -335,9 +345,9 @@ fn run_info(path: &str, frames: usize, select: &str, footer_details: bool) -> Re
 // contract. The `&mut W: Write` shape mirrors `run_info_with_writer`
 // so the printed surface is testable with a `Vec<u8>` writer —
 // pin the wording now, lock it forever.
-fn run_verify(path: &str) -> Result<(), String> {
+fn run_verify(path: &str, verbose: bool) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
-    run_verify_with_writer(path, &mut stdout)
+    run_verify_with_writer(path, verbose, &mut stdout)
 }
 
 /// Walk every block in `path`, verifying whole-stream CRC +
@@ -353,7 +363,7 @@ fn run_verify(path: &str) -> Result<(), String> {
 ///                        suitable for the CLI's top-level
 ///                        "Error: …" print, and the process exits
 ///                        with status 1.
-fn run_verify_with_writer<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
+fn run_verify_with_writer<W: Write>(path: &str, verbose: bool, w: &mut W) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
     // [`SeekableZmbcReader::new`] validates the whole-stream CRC
     // against the trailer at construction time; a mismatch surfaces
@@ -446,6 +456,9 @@ fn run_verify_with_writer<W: Write>(path: &str, w: &mut W) -> Result<(), String>
     let mut failed_blocks: usize = 0;
     let mut total_frames: u32 = 0;
     let mut failures: Vec<String> = Vec::new();
+    // §6.35 per-GOP time/audio audit accumulators.
+    let mut fr_mismatches: Vec<String> = Vec::new();
+    let mut audio_mismatches: Vec<String> = Vec::new();
 
     let mut decoder =
         ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
@@ -560,6 +573,53 @@ fn run_verify_with_writer<W: Write>(path: &str, w: &mut W) -> Result<(), String>
                     failures.push(msg);
                     failed_blocks += 1;
                 }
+
+                // §6.35 per-GOP time/audio audit: compare against the
+                // header's own values whenever this GOP's block is
+                // present. A mismatch found when the corresponding
+                // HeaderFlags bit is unset is a writer-contract
+                // violation — the header advertises "not per-GOP-
+                // varying" but this GOP disagrees.
+                if let Some(ta) = &g.time_audio {
+                    let fr_differs = ta.gop_framerate_num != header.framerate.num
+                        || ta.gop_framerate_den != header.framerate.den;
+                    let audio_differs = ta.gop_audio_codec != u8::from(header.audio_codec)
+                        || ta.gop_audio_channels != header.audio_channels
+                        || ta.gop_audio_sample_rate != header.audio_sample_rate
+                        || ta.gop_audio_bits_per_sample != header.audio_bits_per_sample;
+
+                    if fr_differs && !header.flags.has_per_gop_framerate() {
+                        fr_mismatches.push(format!(
+                            "GOP #{block_idx}: framerate {}/{} differs from header {}/{} \
+                             without PER_GOP_FRAMERATE flag set",
+                            ta.gop_framerate_num,
+                            ta.gop_framerate_den,
+                            header.framerate.num,
+                            header.framerate.den
+                        ));
+                    }
+                    if audio_differs && !header.flags.has_per_gop_audio() {
+                        audio_mismatches.push(format!(
+                            "GOP #{block_idx}: audio params differ from header without \
+                             PER_GOP_AUDIO flag set"
+                        ));
+                    }
+                    if verbose {
+                        let flagged = (fr_differs && !header.flags.has_per_gop_framerate())
+                            || (audio_differs && !header.flags.has_per_gop_audio());
+                        line!(
+                            w,
+                            "    time_audio: fr={}/{} audio_codec={} ch={} rate={} bits={}{}",
+                            ta.gop_framerate_num,
+                            ta.gop_framerate_den,
+                            ta.gop_audio_codec,
+                            ta.gop_audio_channels,
+                            ta.gop_audio_sample_rate,
+                            ta.gop_audio_bits_per_sample,
+                            if flagged { "  [MISMATCH]" } else { "" }
+                        );
+                    }
+                }
             }
             _ => {
                 let flags_byte = block.flags_byte();
@@ -573,23 +633,49 @@ fn run_verify_with_writer<W: Write>(path: &str, w: &mut W) -> Result<(), String>
         }
     }
 
+    let audit_failed = !fr_mismatches.is_empty() || !audio_mismatches.is_empty();
+    if audit_failed {
+        line!(w, "");
+        line!(
+            w,
+            "Per-GOP time/audio audit: {} framerate + {} audio mismatch(es) across {total_blocks} GOPs",
+            fr_mismatches.len(),
+            audio_mismatches.len()
+        );
+        if verbose {
+            for m in fr_mismatches.iter().chain(audio_mismatches.iter()) {
+                line!(w, "  -> {m}");
+            }
+        }
+    }
+
     line!(w, "");
-    if failed_blocks == 0 {
+    if failed_blocks == 0 && !audit_failed {
         line!(
             w,
             "OK: {ok_blocks}/{total_blocks} blocks clean; {total_frames} frames walked; .zmbc file is bit-rot-free."
         );
         Ok(())
     } else {
-        line!(
-            w,
-            "FAIL: {failed_blocks}/{total_blocks} blocks corrupted; {total_frames} frames walked."
-        );
-        for entry in &failures {
-            line!(w, "  -> {entry}");
+        if failed_blocks > 0 {
+            line!(
+                w,
+                "FAIL: {failed_blocks}/{total_blocks} blocks corrupted; {total_frames} frames walked."
+            );
+            for entry in &failures {
+                line!(w, "  -> {entry}");
+            }
         }
         Err(format!(
-            "verify FAILED: {failed_blocks}/{total_blocks} blocks corrupted"
+            "verify FAILED: {failed_blocks}/{total_blocks} blocks corrupted{}",
+            if audit_failed {
+                format!(
+                    "; {} time/audio audit mismatch(es)",
+                    fr_mismatches.len() + audio_mismatches.len()
+                )
+            } else {
+                String::new()
+            }
         ))
     }
 }
@@ -921,6 +1007,7 @@ fn run_encode_dispatch(
     opus_bitrate: u32,
     report_path: Option<&str>,
     report_frames: usize,
+    per_gop_time_audio: bool,
 ) -> Result<(), String> {
     if mode > 1 {
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
@@ -947,6 +1034,7 @@ fn run_encode_dispatch(
             opus_bitrate,
             report_path,
             report_frames,
+            per_gop_time_audio,
         )
     } else if let Some(input_path) = input {
         if let Some(rp) = report_path {
@@ -981,6 +1069,7 @@ fn run_encode_dispatch(
             keyframe_interval,
             zstd_level,
             zlib_level,
+            per_gop_time_audio,
         )
         .map(|n| {
             let kf_note = if keyframe_interval > 0 {
@@ -1049,7 +1138,12 @@ fn parse_framerate_arg(s: &str) -> Result<Framerate, String> {
 // (width, height, pixel_format, compression, zstd_level, zlib_level,
 // frames, audio_slices, palette, audio_codec, audio_sample_rate,
 // audio_channels, opus_bitrate) — do not change parameter ORDER
-// without updating both call sites in lockstep.
+// without updating both call sites in lockstep. `time_audio` (§6.35)
+// is appended as a 14th, trailing arg rather than inserted, for the
+// same reason — this function's SECOND production constructor
+// ([`write_zmbc_reencode`], which calls `GopBlock::with_audio(...)`
+// directly, bypassing this helper entirely) must be kept in lockstep
+// whenever `GopBlock`'s builder surface changes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_one_gop(
     width: u16,
@@ -1065,6 +1159,7 @@ pub(crate) fn encode_one_gop(
     audio_sample_rate: u32,
     audio_channels: u8,
     opus_bitrate: u32,
+    time_audio: Option<GopTimeAudio>,
 ) -> Result<GopBlock, String> {
     let mut enc = zmbc_core::ZmbzEncoder::new(width, height, pixel_format, compression);
     enc.set_zstd_level(zstd_level);
@@ -1093,14 +1188,10 @@ pub(crate) fn encode_one_gop(
     // ── Combine ───────────────────────────────────────────────────────
     let frame_count = u16::try_from(frames.len())
         .map_err(|_| format!("GOP frame count {} exceeds u16 max", frames.len()))?;
-    Ok(GopBlock::with_audio(
-        frame_count,
-        video_stream,
-        audio_stream,
-        width,
-        height,
-        0xFF,
-    ))
+    Ok(
+        GopBlock::with_audio(frame_count, video_stream, audio_stream, width, height, 0xFF)
+            .with_time_audio(time_audio),
+    )
 }
 
 fn parse_pixel_format(s: &str) -> Result<PixelFormat, String> {
@@ -1130,6 +1221,7 @@ fn run_encode_from_flat(
     keyframe_interval: usize,
     zstd_level: i32,
     zlib_level: i32,
+    per_gop_time_audio: bool,
 ) -> Result<u64, String> {
     let video_frames = read_prefixed_frames(video_path).map_err(|e| format!("video input: {e}"))?;
     if video_frames.is_empty() {
@@ -1214,6 +1306,14 @@ fn run_encode_from_flat(
             /* palette */ None,
             zstd_level,
             zlib_level,
+            per_gop_time_audio,
+        );
+    }
+
+    if per_gop_time_audio {
+        eprintln!(
+            "[zmbc-encoder] note: --per-gop-time-audio has no effect with mode 0 --input \
+             (legacy per-frame FrameBlock layout has no GOP structure to attach it to); ignoring"
         );
     }
 
@@ -1240,6 +1340,7 @@ fn run_encode_from_flat(
         framerate,
         video_frames.len() as u32,
         emit_footer,
+        false, // mode 0 emits legacy FrameBlocks — no GOP to attach §6.35 to.
     );
     header
         .write(&mut writer)
@@ -1358,6 +1459,7 @@ fn write_zmbc_reencode(
     palette: Option<&[u8; 768]>,
     zstd_level: i32,
     zlib_level: i32,
+    per_gop_time_audio: bool,
 ) -> Result<u64, String> {
     let compression = match mode {
         0 => CompressionType::Zlib,
@@ -1384,10 +1486,23 @@ fn write_zmbc_reencode(
         framerate,
         raw_frames.len() as u32,
         emit_footer,
+        per_gop_time_audio,
     );
     header
         .write(&mut writer)
         .map_err(|e| format!("write header: {e}"))?;
+
+    // §6.35 milestone-1 writer contract: verbatim copy of the header's
+    // own values on every GOP (this path is CFR/single-rate; there is
+    // nothing else to copy from). `None` when the flag is off.
+    let time_audio: Option<GopTimeAudio> = per_gop_time_audio.then(|| GopTimeAudio {
+        gop_framerate_num: header.framerate.num,
+        gop_framerate_den: header.framerate.den,
+        gop_audio_codec: u8::from(header.audio_codec),
+        gop_audio_channels: header.audio_channels,
+        gop_audio_sample_rate: header.audio_sample_rate,
+        gop_audio_bits_per_sample: header.audio_bits_per_sample,
+    });
 
     let mut header_seed = [0u8; HEADER_SIZE];
     header
@@ -1516,7 +1631,8 @@ fn write_zmbc_reencode(
                             width,
                             height,
                             0xFF,
-                        ),
+                        )
+                        .with_time_audio(time_audio),
                     ));
                 }
                 Ok(blocks)
@@ -1926,6 +2042,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("must supply"));
@@ -1953,6 +2070,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         );
         assert!(r.is_err());
     }
@@ -2016,6 +2134,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .unwrap();
 
@@ -2078,6 +2197,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .unwrap();
         let file = File::open(&output_path).unwrap();
@@ -2129,6 +2249,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("frame count mismatch"));
@@ -2444,6 +2565,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .expect("ingest should succeed");
         // O.9b: with kf_interval=2 over 5 frames the encoder writes
@@ -2506,6 +2628,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2541,6 +2664,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2580,6 +2704,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -2619,6 +2744,7 @@ mod tests {
             0,
             /* zstd_level */ 19,
             0,
+            false,
         )
         .unwrap();
         let mut dec = zmbc_core::ZmbzDecoder::new(w, h, PixelFormat::Rgb565.bpp());
@@ -2650,6 +2776,7 @@ mod tests {
             2,
             /* zstd_level */ 19,
             0,
+            false,
         )
         .unwrap();
         let mut pixels_with_override = Vec::new();
@@ -2754,6 +2881,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .unwrap();
         (video_path_dir, out_path_dir, PathBuf::from(out_path))
@@ -2868,6 +2996,7 @@ mod tests {
             0,
             Framerate { num: 60, den: 1 },
             2,
+            false,
             false,
         );
 
@@ -3157,6 +3286,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .unwrap();
 
@@ -3341,6 +3471,7 @@ mod tests {
             0,
             /* zstd_level */ 19,
             0,
+            false,
         )
         .unwrap();
         assert_eq!(count, frame_count as u64);
@@ -3529,6 +3660,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .unwrap();
         let f = File::open(&zmbc_path).expect("open .zmbc");
@@ -3633,7 +3765,8 @@ mod tests {
             0,
             /* palette */ None,
             /* zstd_level */ 19,
-            0, // zlib_level
+            0, // zlib_level,
+            false,
         )
         .expect("write_zmbc_reencode should succeed");
         assert_eq!(n, 3);
@@ -3757,7 +3890,8 @@ mod tests {
             0,     // audio_channels
             None,  // palette
             0,     // zstd_level (ignored under zlib mode)
-            0,     // zlib_level
+            0,     // zlib_level,
+            false,
         )
         .expect("reencode of synthetic 320×200 RGB565 capture should succeed");
 
@@ -3824,7 +3958,8 @@ mod tests {
             0,     // audio_channels
             None,  // palette
             0,     // zstd_level (ignored under zlib mode)
-            0,     // zlib_level
+            0,     // zlib_level,
+            false,
         )
         .expect("reencode of synthetic 640×400 RGB565 capture should succeed");
 
@@ -3886,7 +4021,8 @@ mod tests {
             0,     // audio_channels
             None,  // palette
             0,     // zstd_level (ignored under zlib mode)
-            0,     // zlib_level
+            0,     // zlib_level,
+            false,
         )
         .expect("reencode of synthetic 320×240 RGB565 capture should succeed");
 
@@ -3983,7 +4119,8 @@ mod tests {
             0,    // audio_channels
             None, // palette
             19,   // zstd_level
-            0,    // zlib_level
+            0,    // zlib_level,
+            false,
         )
         .expect("write_zmbc_reencode with empty frames should succeed");
         assert_eq!(n, 0, "zero frames encoded");
@@ -4061,6 +4198,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .expect("ingest should succeed");
 
@@ -4205,6 +4343,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .expect("ingest of synth AVI failed");
         let f = File::open(&zmbc_out).expect("open .zmbc");
@@ -4364,6 +4503,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .expect("pack dope Mode 0");
 
@@ -4431,6 +4571,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .expect("pack dope Mode 1");
 
@@ -4489,6 +4630,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .expect("pack squeezed");
 
@@ -4545,6 +4687,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .expect("pack xtal for seek");
 
@@ -4666,6 +4809,7 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
         )
         .expect("pal8 pack should succeed");
 
@@ -5037,5 +5181,150 @@ mod tests {
         check_pixel(128, 1); // asc. inner   (entry 128 → new 1)
         check_pixel(192, 65); // asc. mid     (entry 192 → new 65)
         check_pixel(255, 0); // darkest      (entry 255 → new 0)
+    }
+
+    // ── §6.35 `verify` per-GOP time/audio audit ──────────────────────────
+
+    /// Build a minimal 2-GOP `.zmbc` with `HeaderFlags::PER_GOP_FRAMERATE`
+    /// set, each GOP carrying empty video/audio payloads (sufficient
+    /// for `run_verify_with_writer`'s audit, which only reads lead-in
+    /// fields — the video/audio decode checks tolerate empty payloads
+    /// as trivially valid). `gop1_framerate_num` lets the caller make
+    /// GOP 1's block diverge from the header deliberately.
+    fn build_zmbc_time_audio_fixture(gop1_framerate_num: u32) -> Vec<u8> {
+        // Bit 4 (PER_GOP_AUDIO) set, bit 3 (PER_GOP_FRAMERATE) UNSET —
+        // so the block is present on disk (either bit gates presence
+        // per Interpretation A), but the header advertises "framerate
+        // is NOT expected to vary per GOP". A GOP whose framerate
+        // nonetheless diverges is therefore a genuine writer-contract
+        // violation the audit must catch; a diverging framerate would
+        // NOT be a violation if bit 3 were set (that's legitimate VFR).
+        let header = ZmbcHeader {
+            width: 8,
+            height: 8,
+            pixel_format: PixelFormat::Rgb565,
+            compression: CompressionType::Zlib,
+            audio_codec: AudioCodec::None,
+            audio_channels: 0,
+            audio_sample_rate: 0,
+            framerate: Framerate { num: 60, den: 1 },
+            frame_count: 0,
+            flags: HeaderFlags::FOOTER_PRESENT.with_per_gop_audio(true),
+            audio_bits_per_sample: 0,
+            display_aspect_ratio: PAR_SQUARE,
+            metadata_size: 0,
+        };
+        let mut buf = Vec::new();
+        header.write(&mut buf).unwrap();
+        let mut crc = crc32c::crc32c(&buf[..HEADER_SIZE]);
+
+        let ta0 = GopTimeAudio {
+            gop_framerate_num: header.framerate.num,
+            gop_framerate_den: header.framerate.den,
+            gop_audio_codec: u8::from(header.audio_codec),
+            gop_audio_channels: header.audio_channels,
+            gop_audio_sample_rate: header.audio_sample_rate,
+            gop_audio_bits_per_sample: header.audio_bits_per_sample,
+        };
+        let ta1 = GopTimeAudio {
+            gop_framerate_num: gop1_framerate_num,
+            ..ta0
+        };
+
+        // Real 1-frame keyframe GOP (not an empty payload) so the
+        // video-decode check passes and any failure this test asserts
+        // on is unambiguously the §6.35 audit, not a decode error.
+        let frame = vec![0u8; 8 * 8 * 2];
+
+        let mut gop_sizes = Vec::new();
+        for ta in [ta0, ta1] {
+            // Fresh encoder per GOP — each GOP starts with its own
+            // keyframe and must not carry `prev_frame` state across
+            // the GOP boundary.
+            let mut enc =
+                zmbc_core::ZmbzEncoder::new(8, 8, PixelFormat::Rgb565, CompressionType::Zlib);
+            let video = enc.encode_gop_atomic_video(&[&frame], None).unwrap();
+            let block = GopBlock::with_audio(1, video, GopAudioStream::default(), 8, 8, 0xFF)
+                .with_time_audio(Some(ta));
+            let start = buf.len();
+            block.write(&mut buf).unwrap();
+            gop_sizes.push((buf.len() - start) as u32);
+            let mut block_bytes = Vec::new();
+            block.write(&mut block_bytes).unwrap();
+            crc = crc32c::crc32c_append(crc, &block_bytes);
+        }
+
+        let index_start = buf.len() as u64;
+        for size in gop_sizes {
+            IndexEntry {
+                keyframe_block_size: size,
+            }
+            .write(&mut buf)
+            .unwrap();
+        }
+        Trailer::new(index_start, crc).write(&mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn verify_time_audio_audit_reports_mismatch_and_fails() {
+        // GOP 1's framerate (30/1) diverges from the header's (60/1)
+        // while PER_GOP_FRAMERATE is unset for that GOP's data (the
+        // header flag being set globally doesn't matter here — the
+        // audit compares each GOP's own value against the header,
+        // regardless of the flag, and the flag only gates whether a
+        // *legitimate* divergence is expected).
+        let buf = build_zmbc_time_audio_fixture(30);
+        let dir = crate::temp::TempDir::new("verify_time_audio_test");
+        let path = dir.path().join("mismatch.zmbc");
+        std::fs::write(&path, &buf).unwrap();
+
+        let mut out = Vec::new();
+        let result = run_verify_with_writer(path.to_str().unwrap(), false, &mut out);
+        assert!(result.is_err(), "audit mismatch must fail verify");
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("1 framerate + 0 audio mismatch(es)"),
+            "summary line missing/wrong: {text}"
+        );
+        // Without --verbose, per-GOP [MISMATCH] detail must be absent.
+        assert!(
+            !text.contains("[MISMATCH]"),
+            "non-verbose output must not include per-GOP detail: {text}"
+        );
+
+        let mut verbose_out = Vec::new();
+        let verbose_result = run_verify_with_writer(path.to_str().unwrap(), true, &mut verbose_out);
+        assert!(verbose_result.is_err());
+        let verbose_text = String::from_utf8_lossy(&verbose_out);
+        assert!(
+            verbose_text.contains("[MISMATCH]"),
+            "verbose output must include per-GOP detail: {verbose_text}"
+        );
+        assert!(
+            verbose_text.contains("GOP #1"),
+            "verbose detail must name the mismatched GOP: {verbose_text}"
+        );
+    }
+
+    #[test]
+    fn verify_time_audio_audit_passes_when_uniform() {
+        // Both GOPs match the header verbatim (the milestone-1 writer
+        // contract) — zero mismatches, Ok(()), regardless of verbose.
+        let buf = build_zmbc_time_audio_fixture(60);
+        let dir = crate::temp::TempDir::new("verify_time_audio_test");
+        let path = dir.path().join("uniform.zmbc");
+        std::fs::write(&path, &buf).unwrap();
+
+        for verbose in [false, true] {
+            let mut out = Vec::new();
+            let result = run_verify_with_writer(path.to_str().unwrap(), verbose, &mut out);
+            assert!(result.is_ok(), "uniform file must pass verify: {result:?}");
+            let text = String::from_utf8_lossy(&out);
+            assert!(
+                !text.contains("mismatch(es)"),
+                "uniform file must report zero mismatches: {text}"
+            );
+        }
     }
 }
