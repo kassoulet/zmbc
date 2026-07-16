@@ -286,29 +286,83 @@ export class ZmbcRemoteFile {
 
   /** Parse header metadata from raw bytes (40-byte ZMBC header, SPEC §3.1). */
   parseHeader(buf: Uint8Array): HeaderInfo {
+    if (buf.length < HEADER_SIZE) {
+      throw new Error(`Invalid ZMBC header size: expected at least ${HEADER_SIZE} bytes, got ${buf.length}`);
+    }
+
+    if (buf[0] !== 0x5A || buf[1] !== 0x4D || buf[2] !== 0x42 || buf[3] !== 0x43) { // "ZMBC"
+      throw new Error("Invalid ZMBC magic bytes: expected 'ZMBC'");
+    }
+
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    // Little-endian fields per SPEC §3.1 40-byte layout.
-    // 0x00: magic(4), 0x04: version(2), 0x06: width(2), 0x08: height(2),
-    // 0x0A: pixel_format(1), 0x0B: compression(1), 0x0C: audio_codec(1),
-    // 0x0D: audio_channels(1), 0x0E: audio_sample_rate(4),
-    // 0x12: framerate_num(4), 0x16: framerate_den(4),
-    // 0x1A: frame_count(4), 0x1E: flags(1), 0x1F: audio_bits_per_sample(1),
-    // 0x20: display_aspect_ratio(1), 0x21: reserved(7).
+
+    const version = dv.getUint16(4, true);
+    if (version !== 1) {
+      throw new Error(`Unsupported ZMBC version: expected 1, got ${version}`);
+    }
+
+    const width = dv.getUint16(6, true);
+    const height = dv.getUint16(8, true);
+    const MAX_DIMENSION = 8192;
+    if (width === 0 || height === 0) {
+      throw new Error(`Invalid dimensions: ${width}x${height} (must each be >= 1)`);
+    }
+    if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
+      throw new Error(`Invalid dimensions: ${width}x${height} (exceeds max of ${MAX_DIMENSION})`);
+    }
+
     const pixel_format = dv.getUint8(10);
+    if (pixel_format !== 0x08 && pixel_format !== 0x0F && pixel_format !== 0x10 && pixel_format !== 0x18 && pixel_format !== 0x20) {
+      throw new Error(`Unknown pixel format: 0x${pixel_format.toString(16).toUpperCase()}`);
+    }
+
+    const compression = dv.getUint8(11);
+    if (compression !== 0x00 && compression !== 0x01) {
+      throw new Error(`Unknown compression type: 0x${compression.toString(16).toUpperCase()}`);
+    }
+
+    const audio_codec = dv.getUint8(12);
+    if (audio_codec !== 0x00 && audio_codec !== 0x01 && audio_codec !== 0x02 && audio_codec !== 0x03) {
+      throw new Error(`Unknown audio codec: 0x${audio_codec.toString(16).toUpperCase()}`);
+    }
+
+    const audio_channels = dv.getUint8(13);
+    const audio_sample_rate = dv.getUint32(14, true);
+    const audio_bits_per_sample = dv.getUint8(0x1F);
+    if (audio_codec === 0x00) {
+      if (audio_channels !== 0 || audio_sample_rate !== 0 || audio_bits_per_sample !== 0) {
+        throw new Error(`audio codec is None, but audio params are nonzero: ${audio_channels} ch, ${audio_sample_rate} Hz, ${audio_bits_per_sample} bit`);
+      }
+    }
+    if (audio_codec === 0x02 && audio_bits_per_sample === 0) {
+      throw new Error("audio codec is PCM, but audio bits per sample is 0");
+    }
+
+    const framerate_num = dv.getUint32(18, true);
+    const framerate_den = dv.getUint32(22, true);
+    if (framerate_num === 0 || framerate_den === 0) {
+      throw new Error(`invalid framerate: ${framerate_num}/${framerate_den} (num and den must be > 0)`);
+    }
+
+    const display_aspect_ratio = dv.getUint8(0x20);
+    if (display_aspect_ratio !== 0x00 && display_aspect_ratio !== 0x01) {
+      throw new Error(`unknown display aspect ratio: 0x${display_aspect_ratio.toString(16).toUpperCase()} (expected PAR_SQUARE=0x00 or PAR_4_3=0x01)`);
+    }
+
     return {
-      width: dv.getUint16(6, true),
-      height: dv.getUint16(8, true),
-      framerate_num: dv.getUint32(18, true),
-      framerate_den: dv.getUint32(22, true),
+      width,
+      height,
+      framerate_num,
+      framerate_den,
       pixel_format,
-      compression: dv.getUint8(11),
-      audio_codec: dv.getUint8(12),
-      audio_channels: dv.getUint8(13),
-      audio_sample_rate: dv.getUint32(14, true),
-      audio_bits_per_sample: dv.getUint8(0x1F),
+      compression,
+      audio_codec,
+      audio_channels,
+      audio_sample_rate,
+      audio_bits_per_sample,
       flags: dv.getUint8(0x1E),
       frame_count: dv.getUint32(26, true),
-      display_aspect_ratio: dv.getUint8(0x20),
+      display_aspect_ratio,
     };
   }
 
