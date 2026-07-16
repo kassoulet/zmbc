@@ -34,6 +34,7 @@
 //! | RGB888 (bgr24 CFR)   | 0, 1   | default            | bgr24_testsrc |
 //! | RGB888 (bgr24 VFR 5012/100) | 0, 1 | default       | rgb888_vfr_testsrc |
 //! | K=600 long-GOP delta | 0, 1   | 600                | testsrc (reused) |
+//! | §6.35 per-GOP time/audio | 0, 1 | default          | vfr-5012_testsrc (reused, `--per-gop-time-audio`) |
 //!
 //! # Inputs and outputs
 //!
@@ -85,6 +86,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0, // default (500)
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     FixtureSpec {
         name: "testsrc_long_fixture.mkv",
@@ -93,6 +95,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     // RGB565le K=1 (all-intra) — every frame is a keyframe
     FixtureSpec {
@@ -102,6 +105,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 1,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     // ── Real-world avi-repack: RGB565le ───────────────────────────────
     // squeezed_007 is a real DOSBox capture at native 320×200 (no zoom).
@@ -112,6 +116,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::AviRepack,
+        per_gop_time_audio: false,
     },
     // ── XRGB8888 (bgr0) — real-world avi-repack ───────────────────────
     // dope_003 is a real DOSBox capture at native 320×200 (no zoom),
@@ -124,6 +129,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::AviRepack,
+        per_gop_time_audio: false,
     },
     // ── Pal8 — synthetic + real-world ─────────────────────────────────
     // Synthetic pal8 fixture (deterministic, always available)
@@ -134,6 +140,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     // Real-world pal8 capture (exercises palette extraction on actual
     // content with varied color distributions).
@@ -144,6 +151,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::AviRepack,
+        per_gop_time_audio: false,
     },
     // ── RGB555le fixture (15 bpp, 5 bits per channel) ─────────────────
     FixtureSpec {
@@ -153,6 +161,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     // ── VFR fixtures (variable framerate) ─────────────────────────────
     FixtureSpec {
@@ -162,6 +171,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     FixtureSpec {
         name: "vfr-5012_testsrc_long_fixture.mkv",
@@ -170,6 +180,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     // ── RGB888 fixture (24-bit, planar R+G+B keyframes) ───────────────
     // bgr24 byte order on disk matches the encoder's wire layout
@@ -183,6 +194,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     // ── K=600 fixture (long-GOP delta-chain code path) ────────────────
     // Reuses `testsrc_long_fixture.mkv` (already in CUSTOM_SOURCES
@@ -205,6 +217,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 600,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     // ── XRGB8888 (bgr0) fixture (real-world avi-repack) ───────────────
     // xtal_004 is a real DOSBox capture at native 640 × 400.
@@ -225,6 +238,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     // ── Per-pixel VFR coverage (§3.3 — closes H.1+# in the matrix) ────
     // Each row uses a 0.6 s × 5012/100 fps = ~30-frame SHORT-mode
@@ -241,6 +255,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     FixtureSpec {
         name: "rgb555_vfr_testsrc_long_fixture.mkv",
@@ -249,6 +264,7 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
     },
     FixtureSpec {
         name: "rgb888_vfr_testsrc_long_fixture.mkv",
@@ -257,6 +273,24 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         modes: &[0, 1],
         keyframe_interval: 0,
         source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
+    },
+    // ── §6.35 per-GOP framerate/audio block coverage ──────────────────
+    // Reuses the existing vfr-5012_testsrc fixture (already exercised
+    // CFR-style above without the flag) with `--per-gop-time-audio`
+    // turned on. Milestone-1 writer contract: every GOP's block is a
+    // verbatim copy of the header's own values (see ROADMAP §6.35) —
+    // this row asserts that contract holds end-to-end through the
+    // CLI, not just the unit-level round-trip tests in
+    // `zmbc-core/tests/gop_block_time_audio_round_trip.rs`.
+    FixtureSpec {
+        name: "vfr-5012_testsrc_long_fixture.mkv",
+        pix_fmt: "rgb565le",
+        pixel_format: zmbc_core::PixelFormat::Rgb565,
+        modes: &[0, 1],
+        keyframe_interval: 0,
+        source_root: FixtureRoot::Generated,
+        per_gop_time_audio: true,
     },
 ];
 
@@ -294,6 +328,10 @@ struct FixtureSpec {
     keyframe_interval: usize,
     /// Which root directory to look up the fixture in.
     source_root: FixtureRoot,
+    /// When true, pack with `--per-gop-time-audio` and assert the
+    /// round-tripped file's GOPs all carry a `time_audio` matching
+    /// the header (§6.35 milestone-1 uniform-writer contract).
+    per_gop_time_audio: bool,
 }
 
 impl FixtureSpec {
@@ -333,7 +371,8 @@ impl FixtureSpec {
         } else {
             format!("_K{}", self.keyframe_interval)
         };
-        format!("{stem}_m{mode}{kf}")
+        let ta = if self.per_gop_time_audio { "_ta" } else { "" };
+        format!("{stem}_m{mode}{kf}{ta}")
     }
 }
 
@@ -594,7 +633,13 @@ fn probe_audio_params(fixture: &Path) -> Option<(u32, u8, u8)> {
 // ── Run zmbc-encoder ─────────────────────────────────────────────────────
 
 /// Spawn the workspace's `zmbc-encoder` binary via `cargo run`.
-fn run_encoder_pack(clipped: &Path, out: &Path, mode: u8, keyframe_interval: usize) {
+fn run_encoder_pack(
+    clipped: &Path,
+    out: &Path,
+    mode: u8,
+    keyframe_interval: usize,
+    per_gop_time_audio: bool,
+) {
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--quiet", "--bin", "zmbc-encoder", "--"])
@@ -607,14 +652,73 @@ fn run_encoder_pack(clipped: &Path, out: &Path, mode: u8, keyframe_interval: usi
     if keyframe_interval > 0 {
         cmd.args(["--keyframe-interval", &keyframe_interval.to_string()]);
     }
+    if per_gop_time_audio {
+        cmd.arg("--per-gop-time-audio");
+    }
     cmd.stdin(std::process::Stdio::null());
     let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");
     assert!(
         status.success(),
-        "zmbc-encoder pack {} -> {} (mode={mode}, kf={keyframe_interval}) failed",
+        "zmbc-encoder pack {} -> {} (mode={mode}, kf={keyframe_interval}, \
+         per_gop_time_audio={per_gop_time_audio}) failed",
         clipped.display(),
         out.display()
     );
+}
+
+/// §6.35 milestone-1 writer contract check: the header advertises the
+/// per-GOP time/audio block (either `HeaderFlags` bit set) and every
+/// GOP's `time_audio` is `Some` and matches the header's own
+/// framerate/audio fields verbatim (the encoder is CFR/single-rate
+/// only today, so nothing else should ever appear here).
+fn assert_time_audio_uniform_contract(zmbc_path: &Path, label: &str) {
+    use zmbc_core::SeekableZmbcReader;
+
+    let file = std::fs::File::open(zmbc_path).expect("open packed .zmbc");
+    let mut reader = SeekableZmbcReader::new(file).expect("valid .zmbc");
+    let header = reader.header().clone();
+    assert!(
+        header.flags.has_per_gop_time_audio_block(),
+        "{label}: --per-gop-time-audio was passed but neither HeaderFlags \
+         bit is set"
+    );
+
+    let mut gop_count = 0usize;
+    while let Some(block) = reader.next_frame().expect("read block") {
+        let zmbc_core::ContainerBlock::Gop(g) = block else {
+            panic!("{label}: expected only GopBlocks, found a legacy FrameBlock");
+        };
+        gop_count += 1;
+        let ta = g.time_audio.unwrap_or_else(|| {
+            panic!(
+                "{label}: GOP #{gop_count} has no time_audio block despite \
+                 the header flag being set"
+            )
+        });
+        assert_eq!(
+            (ta.gop_framerate_num, ta.gop_framerate_den),
+            (header.framerate.num, header.framerate.den),
+            "{label}: GOP #{gop_count} framerate diverges from the header \
+             (milestone-1 writer must emit uniform values)"
+        );
+        assert_eq!(
+            (
+                ta.gop_audio_codec,
+                ta.gop_audio_channels,
+                ta.gop_audio_sample_rate,
+                ta.gop_audio_bits_per_sample
+            ),
+            (
+                u8::from(header.audio_codec),
+                header.audio_channels,
+                header.audio_sample_rate,
+                header.audio_bits_per_sample
+            ),
+            "{label}: GOP #{gop_count} audio params diverge from the header \
+             (milestone-1 writer must emit uniform values)"
+        );
+    }
+    assert!(gop_count > 0, "{label}: no GOPs found in packed file");
 }
 
 // ── Frame decoding from .zmbc ────────────────────────────────────────────
@@ -1281,7 +1385,17 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
             let clipped_path = tmp.path().join(format!("clipped_{label}.mkv"));
             clip_first_n_frames(fixture_path, ENCODE_WINDOW_FRAMES, &clipped_path);
             let zmbc_path = tmp.path().join(format!("out_{label}.zmbc"));
-            run_encoder_pack(&clipped_path, &zmbc_path, mode, spec.keyframe_interval);
+            run_encoder_pack(
+                &clipped_path,
+                &zmbc_path,
+                mode,
+                spec.keyframe_interval,
+                spec.per_gop_time_audio,
+            );
+
+            if spec.per_gop_time_audio {
+                assert_time_audio_uniform_contract(&zmbc_path, &label);
+            }
 
             let (header, decoded_frames) = decode_all_frames(&zmbc_path);
             assert_eq!(

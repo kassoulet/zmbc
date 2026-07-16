@@ -42,6 +42,18 @@ grep -qE 'Lead-in byte layout \(32 bytes, fixed\)' zmbc-core/src/gop_block.rs \
 GOP_LEAD_IN=32
 GOP_LEAD_IN_SOURCE='zmbc-core/src/gop_block.rs: `32-byte lead-in` anchor'
 
+# GOP_LEAD_IN_WITH_TIME_AUDIO — §6.35's optional 15-byte per-GOP
+# framerate/audio block, present iff either HeaderFlags::PER_GOP_FRAMERATE
+# or PER_GOP_AUDIO is set. Same anchored-comment-grep pattern as
+# GOP_LEAD_IN above (no pub const exists on disk). §6.34's dims block
+# is unconditional (see the historical note in docs/FORMAT.md), so this
+# is the ONLY other reachable lead-in size in this codebase — a 27 or
+# 42-byte lead-in is never produced or expected.
+grep -qE '§6\.35 extended lead-in \(47 bytes total\)' zmbc-core/src/gop_block.rs \
+    || { echo "ERROR: GOP_LEAD_IN_WITH_TIME_AUDIO '47 bytes total' anchor not found in zmbc-core/src/gop_block.rs" >&2; exit 2; }
+GOP_LEAD_IN_WITH_TIME_AUDIO=47
+GOP_LEAD_IN_WITH_TIME_AUDIO_SOURCE='zmbc-core/src/gop_block.rs: `§6.35 extended lead-in (47 bytes total)` anchor'
+
 # TRAILER_SIZE — zmbc-core/src/footer.rs
 TRAILER_SIZE=$(grep -oE 'pub const TRAILER_SIZE: usize = [0-9]+' zmbc-core/src/footer.rs \
     | grep -oE '[0-9]+' | head -1)
@@ -114,6 +126,7 @@ echo "==== constants (sourced) ===="
 printf "  HEADER_SIZE   = %s   src=zmbc-core/src/header.rs\n" "$HEADER_SIZE"
 printf "  MAX_DIMENSION = %s   src=zmbc-core/src/header.rs\n" "$MAX_DIMENSION"
 printf "  GOP_LEAD_IN   = %s   src=%s\n" "$GOP_LEAD_IN" "$GOP_LEAD_IN_SOURCE"
+printf "  GOP_LEAD_IN_WITH_TIME_AUDIO = %s   src=%s\n" "$GOP_LEAD_IN_WITH_TIME_AUDIO" "$GOP_LEAD_IN_WITH_TIME_AUDIO_SOURCE"
 printf "  TRAILER_SIZE  = %s   src=zmbc-core/src/footer.rs\n" "$TRAILER_SIZE"
 printf "  MAGIC         = %s   src=zmbc-core/src/header.rs\n" "$MAGIC_BYTES_DISPLAY"
 printf "  MAX_FIXTURE   = %s MiB  src=zmbc-encoder/tests/large_fixture_guard.rs\n" "$MAX_FIXTURE_MB"
@@ -126,6 +139,7 @@ for doc in "${DOCS[@]}"; do
     assert_has "HEADER_SIZE=$HEADER_SIZE" "$doc"    "${HEADER_SIZE}-byte"
     assert_has "MAX_DIMENSION=$MAX_DIMENSION" "$doc" "$MAX_DIMENSION"
     assert_has "GOP_LEAD_IN=$GOP_LEAD_IN" "$doc"    "${GOP_LEAD_IN}-byte"
+    assert_has "GOP_LEAD_IN_WITH_TIME_AUDIO=$GOP_LEAD_IN_WITH_TIME_AUDIO" "$doc" "${GOP_LEAD_IN_WITH_TIME_AUDIO}-byte"
     assert_has "TRAILER_SIZE=$TRAILER_SIZE" "$doc"  "${TRAILER_SIZE}-byte"
     assert_has "MAGIC=$MAGIC_BYTES_DISPLAY" "$doc"  "$MAGIC_BYTES_DISPLAY"
     assert_has "MAX_FIXTURE=$MAX_FIXTURE_MB MiB" "$doc" "${MAX_FIXTURE_MB} MiB"
@@ -146,6 +160,11 @@ for doc in "${DOCS[@]}"; do
     # GOP_LEAD_IN: anything other than 32 should not appear as the lead-in size.
     assert_lacks "GOP_LEAD_IN" "$doc" "16-byte lead-in"
     assert_lacks "GOP_LEAD_IN" "$doc" "27-byte lead-in"
+    # GOP_LEAD_IN_WITH_TIME_AUDIO: 42-byte is a stale value from an earlier
+    # draft that assumed §6.34's dims block was itself flag-gated (it
+    # isn't — see docs/FORMAT.md's §6.34 historical note) — must never
+    # reappear as a real reachable lead-in size.
+    assert_lacks "GOP_LEAD_IN_WITH_TIME_AUDIO" "$doc" "42-byte lead-in"
     # TRAILER_SIZE: anything other than 16 should not appear as the trailer size.
     assert_lacks "TRAILER_SIZE" "$doc" "8-byte trailer"
     assert_lacks "TRAILER_SIZE" "$doc" "32-byte trailer"

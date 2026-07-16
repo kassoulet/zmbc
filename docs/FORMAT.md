@@ -339,12 +339,12 @@ convention.
 
 **Reachable lead-in sizes.** Given §6.34's dims block is unconditional
 (see the historical note above), only two total lead-in sizes are
-reachable in this codebase: **32 bytes** (§6.35 inactive) and
-**47 bytes** (§6.35 active, 32 + 15). A 27-byte or 42-byte lead-in is
-**not** producible by any shipped writer or expected by any shipped
-reader — an earlier draft of this section described a 4-row size table
-(27/32/42/47) that assumed §6.34 was also flag-gated; it wasn't, so only
-the two rows above are real.
+reachable in this codebase: the **32-byte** case (§6.35 inactive) and
+the **47-byte** case (§6.35 active, 32 + 15). Neither a lead-in of 27
+bytes nor one of 42 bytes is producible by any shipped writer or
+expected by any shipped reader — an earlier draft of this section
+described a 4-row size table (27/32/42/47) that assumed §6.34 was also
+flag-gated; it wasn't, so only the two sizes above are real.
 
 **Writer contract (milestone 1).** The encoder is CFR / single-audio-
 rate only today (no per-segment resampling exists). When

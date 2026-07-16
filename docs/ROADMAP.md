@@ -1329,7 +1329,19 @@ must be updated).
 
 ### 6.35 Per-GOP framerate + audio params: support VFR + writer-side uniformity auditing
 
-**Status:** [ ] open — Priority: High — Container-breaking format change. **Companion to §6.34 (per-GOP dimensions).** Required prereq for accurate §6.31 (memory estimation) and §3.3 piecewise-floor audio PCM verification.
+**Status:** [x] milestone 1 done — wire format (`HeaderFlags` bits
+3/4 + optional 15-byte `GopTimeAudio` block), reader plumbing
+(`gop_stats`/`gop_pcm_offsets`), player per-GOP audio slicing, encoder
+`--per-gop-time-audio` (uniform verbatim-copy writer), and the
+`verify` audit (`--verbose`) have all landed, with unit + e2e test
+coverage. **Remaining/future work:** the encoder does not yet
+*produce* genuinely varying per-GOP values — it only proves the
+format/reader/audit path end-to-end with uniform data. Real
+per-segment VFR encoding (and the `--concat` multi-input path that
+would drive it) is unimplemented. Priority: High — Container-breaking
+format change. **Companion to §6.34 (per-GOP dimensions).** Required
+prereq for accurate §6.31 (memory estimation) and §3.3 piecewise-floor
+audio PCM verification.
 
 A v1 `.zmbc` header holds `framerate`, `audio_codec`, `audio_channels`,
 `audio_sample_rate`, `audio_bits_per_sample` once for the whole file.
@@ -1382,8 +1394,8 @@ unconditional behaviour):**
 
 | Active flags | Lead-in bytes |
 |---|---|
-| §6.35 inactive (neither bit 3 nor 4 set) | 32 |
-| §6.35 active (bit 3 or bit 4 or both) | 47 |
+| §6.35 inactive (neither bit 3 nor 4 set) | 32-byte |
+| §6.35 active (bit 3 or bit 4 or both) | 47-byte |
 
 An earlier draft of this table had 4 rows (27/32/42/47), assuming
 §6.34's dims block was itself flag-gated (bit 2) and could be absent.
