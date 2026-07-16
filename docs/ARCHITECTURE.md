@@ -24,7 +24,7 @@ The architecture is intentionally narrow:
 | A workspace of small native Rust crates + one wasm crate | Churn media into a different format on the way through |
 | A self-describing 40-byte container header | Make the consumer pass `bpp` / `framerate` as out-of-band args |
 | An exact rational framerate (`num`/`den`, never decimal) | Quantize `5012/100` to `50.000` and cause cumulative drift |
-| A per-GOP continuous FLAC audio stream inline in the GOPBlock | Store audio and video in independent tracks and rely on the consumer to interpolate |
+| A per-GOP continuous FLAC/Opus audio stream inline in the GOPBlock | Store audio and video in independent tracks and rely on the consumer to interpolate |
 | A CRC-32C per GOP + a whole-stream CRC-32C | Trust TCP / TLS / external `.sha256` sidecars for integrity |
 | A seekable footer index for range-request streaming | Charge consumers a full-file download |
 | Range-request streaming in the browser player | Run a server at point of decode |
@@ -125,8 +125,8 @@ Per-crate one-liner, in build-dependency order:
 | Crate | Outputs | Purpose |
 |---|---|---|
 | `zmbc-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
-| `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC encoding in-process (no `flac` binary required). |
-| `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode. |
+| `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). |
+| `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
 | `zmbc-server` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shells in `zmbc-web-player-simple/` and `zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
 | `zmbc-inspect` | native CLI binary | Multiformat analyzer. Three subcommands: `zmbc` (modern) → `SeekableZmbcReader` + `ZmbzDecoder` + snapshot HTML; `avi` (legacy) → `avi::AviReader` + `zmbv::Decoder` + motion-overlay HTML; `compare` (both) → side-by-side HTML with a top-of-page diff table. The only crate that holds the legacy zmbv decoder, in `src/zmbv.rs`. |
 
@@ -148,9 +148,9 @@ block
     block["Header (40 bytes)"]
         columns 4
         Magic("ZMBC") Version("1") Width Height
-        PixelFormat("pal8/RGB555/...") Compression("zlib/zstd") AudioCodec("FLAC/PCM/...") Channels
-        SampleRate FramerateNum FramerateDen FrameCount
-        Flags AudioBits PAR Reserved(7 bytes)
+        PixelFormat("pal8/RGB555/...") Compression("zlib/zstd") AudioCodec("None/FLAC/Opus/PCM") AudioChannels
+        AudioBitsPerSample AudioSampleRate FramerateNum FramerateDen FrameCount
+        Flags DisplayAspectRatio MetadataSize Reserved(3 bytes)
     end
 
     block["GOPBlock (one per GOP)"]
@@ -166,7 +166,7 @@ gop_audio_uncompressed"]
         VideoPayload["gop_video_payload
 (zlib/zstd stream across K frames)"]
         AudioPayload["gop_audio_payload
-(continuous FLAC stream)"]
+(continuous FLAC/Opus stream)"]
     end
 
     More["... M GOPBlocks total ..."]
@@ -189,7 +189,7 @@ Two things are worth flagging that don't show in the diagram:
 1. **No track IDs, no presentation timestamps.** Audio is locked to its
  video frame by the deterministic floor math `floor((n+1)·R) − floor(n·R)`
  from the header's exact rational framerate. The GOP's audio
- is one continuous FLAC stream inside the same GOPBlock as its video;
+ is one continuous FLAC/Opus stream inside the same GOPBlock as its video;
  per-frame PCM boundaries are mathematically derived, not stored on disk.
  A/V sync is impossible to lose.
 2. **One compression stream per GOP.** Each GOP's video + audio are each
@@ -274,11 +274,11 @@ flowchart LR
     SOURCE["Source Video
 (.avi/.mp4/.mkv)"] --> FFMPEG["ffmpeg
 (deinterleave + probe)"]
-    FFMPEG --> FLACENC["flacenc
-(audio encode)"]
+    FFMPEG --> AUDIOENC["Audio encode
+(FLAC/Opus)"]
     FFMPEG --> ZMBZ["ZmbzEncoder
 (planar+zstd codec)"]
-    FLACENC --> WRITER
+    AUDIOENC --> WRITER
     ZMBZ --> WRITER["ZmbcWriter"]
     WRITER --> HEADER["[Header 40 bytes]"]
     WRITER --> BLOCKS["[GOPBlocks ...]"]
@@ -315,7 +315,7 @@ TextureHandle
 (nearest-neighbor)"]
     TEXTURE --> SCREEN["Screen"]
     RGBA --> CPAL["cpal PCM output
-(claxon → FLAC → PCM)"]
+(claxon/opus → FLAC/Opus → PCM)"]
 ```
 
 Hot-keys (M / O / B / T / P / ±10 / Screenshot env) live in
@@ -488,14 +488,14 @@ definition a bug, not a style issue.
 
 - **Lockstep by deterministic math.** Per-frame audio boundaries are
  derived from the header's exact rational framerate via
- `floor((n+1)·R) − floor(n·R)`. The GOP's audio is one continuous FLAC
+ `floor((n+1)·R) − floor(n·R)`. The GOP's audio is one continuous FLAC/Opus
  stream in the same GOPBlock. No separate audio track; A/V sync is
  impossible by construction.
-- **Standalone FLAC stream per GOP.** Each GOPBlock's `gop_audio_payload`
- is a complete `fLaC` stream (with one `STREAMINFO` metadata block per
- GOP) spanning the GOP's full audio. A seek to a new GOP decodes its
- audio in isolation; intra-GOP seek decodes forward from the GOP's
- audio start.
+- **Standalone audio stream per GOP.** Each GOPBlock's `gop_audio_payload`
+ is a complete FLAC stream (with one `STREAMINFO` metadata block per
+ GOP) or an Opus stream spanning the GOP's full audio. A seek to a new
+ GOP decodes its audio in isolation; intra-GOP seek decodes forward
+ from the GOP's audio start.
 
 ### 7.4 Codec-stack invariants
 
