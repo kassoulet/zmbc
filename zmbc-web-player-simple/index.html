@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <script>(function(){try{var t=localStorage.getItem("zmbc-theme");if(t!=="light"&&t!=="dark"){t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>zmbv.tv — PixelPerfect Player</title>
@@ -23,6 +24,7 @@
         <input type="range" id="scrubber" min="0" max="100" value="0" />
         <span id="frame-info">Frame 0 / 0</span>
         <span id="res-info"></span>
+        <button id="btn-theme" title="Toggle theme" aria-label="Toggle light/dark theme">☀</button>
       </div>
       <div id="status">
         <span id="status-text">Drop a .zmbc file or load via URL</span>
