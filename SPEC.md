@@ -6,14 +6,14 @@ Build a high-fidelity playback engine for classic 90s demoscene captures. The pl
 
 The final platform will be a zero-dependency WebAssembly/WebGL deployment pipeline that supports arbitrary legacy video outputs via a custom flat-binary stream format (`.zmbc`). A web-based player will be available via Cloudflare Pages.
 
-The pipeline additionally targets **one-file archival of multi-file captures**: N source segments (e.g., a multi-part DOSBox `.avi` recording) are concatenated at encode time into a single `.zmbc`, with per-GOP dimensions representing resolution changes between segments. Because framerate and audio parameters are header-global, all segments must share the same exact rational framerate and audio configuration — validated at encode time, failing fast on any mismatch.
+The pipeline additionally targets **one-file archival of multi-file captures**: N source segments (e.g., a multi-part DOSBox `.avi` recording) are concatenated at encode time into a single `.zmbc`, with per-GOP dimensions (§6.34) representing resolution changes between segments. Because framerate and audio parameters are header-global, all segments must share the same exact rational framerate and audio configuration — validated at encode time, failing fast on any mismatch.
 
 The project follows a localized, phased approach: launching with a native desktop prototyping environment before cross-compiling the stable core decoder logic into a zero-dependency WebAssembly/WebGL deployment pipeline.
 
 ## 2. Core Architecture Concept
 To eliminate container layer overhead, browser engine scaling degradation, and the compilation bloat of external EBML/Matroska parsers in WebAssembly, `zmbv.tv` discards standard media wrappers. It utilizes a custom flat-binary stream format (`.zmbc`). 
 
-To eliminate audio-video sync drift entirely without cross-clock interpolation, files are completely self-contained via a lockstep GOP architecture. Each GOP block encapsulates its accompanying time-window of audio data inline as one continuous FLAC stream per GOP; per-frame PCM boundaries are derived mathematically from the header's exact rational framerate.
+To eliminate audio-video sync drift entirely without cross-clock interpolation, files are completely self-contained via a lockstep GOP architecture. Each GOP block encapsulates its accompanying time-window of audio data inline as one continuous FLAC or Opus stream per GOP; per-frame PCM boundaries are derived mathematically from the header's exact rational framerate.
 
 * **Phase 1 Stack (Desktop Prototyping Bedrock):** Local Rust CLI encoder (`zmbc-encoder`, which shells out to `ffmpeg` for source ingest) + `zmbc-player` native desktop player using `egui`/`eframe` for hardware-accelerated viewport development, palette register simulation, and layout validation.
 * **Phase 2 Stack (Web Scale-Out Deployment):** Cloudflare Pages + Cloudflare R2 + Client-Side Wasm Decoder Engine + WebGL nearest-neighbor fragment viewport.
@@ -22,17 +22,27 @@ To eliminate audio-video sync drift entirely without cross-clock interpolation, 
 
 ## 3. The Custom Format: ZMBC (Flat Binary)
 
-**As of v1 O.9b (2026-07-10), the `.zmbc` format is per-GOP-atomic
-with exactly one `GOPBlock` per GOP.** Frame blocks are a single
-`GOPBlock` per GOP, with **one CRC-32C per GOP** covering the unified
-byte domain `gop_video_payload ‖ gop_audio_payload` (`gop_crc32c`) and
-**one zlib/zstd stream per GOP** amortising the compressor dictionary
+**As of v1 (2026-07-16), the `.zmbc` format is per-GOP-atomic
+with exactly one `GOPBlock` per GOP.**
+
+The 40-byte self-describing header groups all four audio fields
+contiguously at `0x0C`–`0x0F` (AudioCodec, AudioChannels,
+AudioBitsPerSample, AudioSampleRate). Each GOP carries a
+**32-byte lead-in** with unconditional `gop_width`/`gop_height`/`gop_par`
+(§6.34) and an optional **15-byte `GopTimeAudio` block** (§6.35)
+for per-GOP framerate and audio parameters, for a total of 47 bytes
+when active.
+
+Audio codecs supported: FLAC (lossless, default) and Opus (lossy,
+configurable bitrate via `--audio-codec opus`). The GOP's audio
+is one continuous FLAC or Opus stream per GOP — per-frame PCM
+boundaries are computed from the exact rational framerate.
+
+**One CRC-32C per GOP** covers the unified byte domain
+`gop_video_payload ‖ gop_audio_payload` (`gop_crc32c`) and
+**one zlib/zstd stream per GOP** amortises the compressor dictionary
 across the GOP's K frames (default: 500 frames / 1 keyframe + 499
-deltas; typically 12–25% tighter than per-frame compression on
-screencast content). The per-frame lead-in / per-frame
-CRC / per-frame compressor-reset shape described in older revisions is
-**superseded**. See in `` for the
-breaking-change rationale and the encoder-buffer trade-off.
+deltas).
 
 The O.9 `KeyframeFrameBlock + N − 1 DeltaFrameBlock` intermediate shape is
 **superseded**: the layout consolidates to one `GOPBlock` per GOP — the per-Δ audio slice in
@@ -69,37 +79,22 @@ per-GOP atomicity is a breaking change for any older-tool-produced files, but no
 production data is at risk because the format is unreleased WIP per the rationale
 above and `` §O.9.
 
-> **Full format specification** — header layout, **GOP block layout**
-> (exactly one `GOPBlock` per GOP), per-GOP
-> footer index with the ~`9·K/4` byte-footprint savings versus the prior
-> per-frame index, parser-safety rules (incl. the `gop_video_uncompressed`
-> cap refactor), the inner video bitstream dialect, and the keyframe
-> pre-filter (planar + conditional Sub) — is documented in
-> **[`docs/FORMAT.md`](docs/FORMAT.md)**, including a rationale
-> section explaining why a custom container was needed over existing
-> alternatives (Matroska, AVI, MP4).
+> **Full format specification** — header layout (40 bytes,
+> audio fields grouped at `0x0C`–`0x0F`), **GOP block layout**
+> (32-byte lead-in with unconditional per-GOP dimensions,
+> optional 47-byte with §6.35 `GopTimeAudio` block),
+> per-GOP footer index, parser-safety rules, the inner video
+> bitstream dialect, and the keyframe pre-filter (planar +
+> conditional Sub) — is documented in
+> **[`docs/FORMAT.md`](docs/FORMAT.md)**.
 
 The inner video bitstream's per-chunk flag byte (offset 0 of every
 decompressed inner payload) now includes bit 3 = `INNER_FLAG_SKIP_FRAME`
-per [§6.15](./docs/ROADMAP.md#615-inner-zmbv-chunk-header-skip-bit-on-redundant-deltas);
-the byte-level layout (bits 0–3 used, bits 4–7 reserved) is documented
-in [`docs/FORMAT.md` §Inner Video Bitstream → Keyframe flags byte](./docs/FORMAT.md#keyframe-flags-byte).
-The bit is an **per-delta in-band short-circuit**: a delta chunk whose
-flag byte has bit 3 set carries no opaque opcode stream after the flags
-byte, and the decoder keeps `prev_frame` unchanged. This is a 1-byte
-chunk inside an existing GOP body and does **NOT** reintroduce any of
-the pre-O.9b machinery — no per-frame lead-in, no per-frame CRC, no
-per-frame compressor-reset, no per-FLAC-magic-per-delta audio slice.
-The per-GOP-atomic encoder dictionary amortisation that O.9b
-established (`one zlib/zstd stream per GOP`, `one CRC-32C per GOP
-over gop_video_payload ‖ gop_audio_payload`) is preserved exactly.
+(see `docs/FORMAT.md` §E8). The bit is a **per-delta in-band
+short-circuit**: a delta chunk whose flag byte has bit 3 set carries no
+opaque opcode stream, and the decoder keeps `prev_frame` unchanged.
 Forward-readable: an old decoder that ignores bit 3 silently treats a
-skip-frame delta as an empty delta, which is a byte-identical
-carry-through, so the evolution is non-breaking for already-decoded
-content. The new bit's wire-format table, encoder-side byte-equality
-check, decoder-side early return, and forward-compatibility contract
-live in [&E8](./docs/FORMAT.md#e8--inner-frame-flags-bit-3-inner_flag_skip_frame-is-forward-readable)
-inside FORMAT.md's Spec Notes.
+skip-frame delta as an empty delta.
 
 ---
 ## 4. Technical Component Specifications
@@ -108,20 +103,24 @@ inside FORMAT.md's Spec Notes.
 
 A static, standalone Rust utility responsible for source conversion.
 
-* **Extraction:** Spawns **`ffmpeg`** as the canonical demuxer/decoder to ingest the source video. `ffmpeg` reads the origin container (AVI, MP4, MKV, MOV, etc.), demuxes the streams, and emits raw video frames (decoded to PCM pixel data, optionally re-encoded back into the ZMBV codec) plus synchronised audio frames that the CLI then packages into the `.zmbc` layout. `ffmpeg` is treated as an external runtime dependency — `zmbc-encoder` shells out to it rather than re-implementing demux logic.
-* **Mode 0 (Zlib baseline re-encode):** Re-encodes every decoded raw frame through `zmbc-core`'s inner codec — keyframes + deltas — and compresses each GOP's video payload with **zlib** (`Compression: 0x00`). Audio is encoded in-process via `flacenc` into per-frame FLAC slices, then spliced into one continuous FLAC stream per GOP. The inner bitstream is the same private per-frame ZMBC dialect produced by the Mode 1 path; the only difference is the compression algorithm at the container level.
-* **Mode 1 (Deep Optimization):** Fully expands legacy payloads to calculate true baseline frame states, re-derives deltas against a keyframe interval, compresses them via high-ratio `zstd-19` dictionaries, and writes them as `.zmbc` production targets (`Compression: 0x01`).
-* **Header population:** reads width / height / pixel format and the **exact rational framerate** (numerator/denominator) plus audio sample rate / channels / bits from `ffprobe`, and writes them into the self-describing header — no filename-based `bpp` heuristic.
-* **Index & integrity:** tags each frame block with its keyframe bit and a per-frame CRC-32C, then appends the footer index + whole-stream CRC-32C once all offsets are known.
+* **Extraction:** Spawns **`ffmpeg`** as the canonical demuxer/decoder to ingest the source video.
+* **Mode 0 (Zlib baseline):** Re-encodes every decoded raw frame through `zmbc-core`'s inner codec. Audio encoded in-process via `flacenc` (FLAC) or ffmpeg (Opus).
+* **Mode 1 (Zstd deep-pack):** Compresses via high-ratio `zstd-19` dictionaries.
+* **Header population:** reads width / height / pixel format and the **exact rational framerate** plus audio parameters from `ffprobe`, writes the self-describing 40-byte header.
+* **Per-GOP features:** `gop_width`/`gop_height`/`gop_par` written unconditionally (§6.34); optional §6.35 `GopTimeAudio` block via `--per-gop-time-audio`.
+* **Audio codecs:** FLAC (default, lossless) and Opus (via `--audio-codec opus --opus-bitrate N`).
+* **Index & integrity:** per-GOP CRC-32C + footer index + whole-stream CRC-32C trailer.
 
 ### 4.2 The Desktop Prototyping Player (`zmbc-player`)
 
 A lightweight native desktop engine built to solidify the codec core without browser environment variance.
 
-* **Interface & Tooling:** Powered by `egui` + `eframe`. Provides an immediate-mode testing dashboard visualizing frame step timing, bitstream status, palette maps, and playback controls. Pixel format and audio parameters are read **from the header** — there is no `bpp` command-line argument.
-* **Texture Pipeline:** Bypasses engine-level texture smoothing. Decoded framebuffers are mapped directly into an `egui::ColorImage` context and committed straight to GPU memory using a strict hardware nearest-neighbor layout (`egui::TextureHandle`) to retain integer-scaled pixel edges.
-* **Lockstep Clocking:** Uses high-resolution thread-sleep counters to maintain rigid frame intervals derived from the exact rational framerate (e.g. `denominator/numerator` = `100/5012` s ≈ 19.952 ms slices for 50.12 Hz outputs), feeding decoded audio blocks concurrently into native speaker buffers.
-* **Seeking:** step-backward and scrub use the footer index to jump to the nearest prior keyframe and decode forward — never a re-decode from frame 0.
+* **Interface & Tooling:** Powered by `egui` + `eframe`. Pixel format and audio parameters are read **from the header** — no out-of-band arguments.
+* **Texture Pipeline:** Nearest-neighbor blit via `egui::ColorImage` → `egui::TextureHandle`.
+* **Lockstep Clocking:** Exact rational framerate timing. Audio decode: `claxon` for FLAC, `opus` crate for Opus.
+* **Seeking:** Footer index → nearest prior keyframe → decode forward.
+* **Volume UX:** `Ctrl+↑/↓` ±10%, OSD readout, 3-state mute icon.
+* **Per-GOP audio:** When §6.35 `GopTimeAudio` is active, uses per-GOP framerate/sample-rate for sample-boundary math.
 
 ### 4.3 The Production Web Player (`zmbc-web-player`)
 
@@ -129,7 +128,30 @@ A lightweight native desktop engine built to solidify the codec core without bro
 * **Streaming & Seeking:** Range-requests the header, then the 16-byte trailer, then the footer index — and only then the frame blocks it needs. Scrubbing seeks via the index (nearest prior keyframe → decode forward). Untrusted `.zmbc` from R2 is parsed under the §3.2 safety bounds.
 * **Display Engine:** Connects to a canvas via custom WebGL fragment shader targets, enabling 1:1 pixel array blitting with structural switches for integer scaling rules and native CRT/scanline overlay behaviors.
 
-### 4.4 Development Infrastructure
+### 4.4 Safety & External Dependencies
+
+**Unsafe code:** Zero `unsafe` blocks in the entire workspace (verified
+by workspace audit — every crate compiles without any `unsafe` usage).
+
+**External non-Rust dependencies (runtime):**
+
+| Dependency | Where used | Purpose |
+|---|---|---|
+| `ffmpeg` ≥ 4.x (with `zmbv` codec) | `zmbc-encoder` (shells out), `scripts/zmbv-import.sh` | Source video demux/decode, Opus audio encoding, legacy ZMBV repack |
+| `ffprobe` | `zmbc-encoder` (shells out) | Source video metadata probe (resolution, framerate, audio params) |
+| `python3` | `scripts/zmbc-encode.sh`, `scripts/zmbv-import.sh` | JSON parsing of `cargo metadata` output for binary discovery |
+
+**External non-Rust dependencies (build only):**
+
+| Dependency | Where used | Purpose |
+|---|---|---|
+| `wasm-pack` ≥ 0.12 | `zmbc-server` build | Compile Rust → `.wasm` for browser player |
+| `node` ≥ 18, `npm` | `zmbc-web-player-simple/`, `zmbc-web-player/` | TypeScript build, Vite dev server |
+
+**Rust dependencies:** All audio/video processing is in-process via
+pure-Rust crates (`flacenc` for FLAC encode, `claxon` for FLAC decode,
+`opus` for Opus decode, `flate2`/`zstd` for compression). No C/C++
+linking, no `libav*` FFI — ffmpeg is used as a subprocess only.
 
 The pipeline is gated by a fail-fast toolchain that catches regressions
 *before* they reach `main` and *before* CI wastes minutes compiling:
