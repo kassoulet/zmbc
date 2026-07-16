@@ -448,6 +448,13 @@ fn e2e_opus_audio_encode_decode_round_trip() {
         zmbc_core::AudioCodec::Opus,
         "header must advertise Opus audio codec"
     );
+    // The encoder now stores the canonical Opus decode rate (48000 Hz)
+    // in the header, not the source rate (e.g. 44100 Hz).
+    assert_eq!(
+        header.audio_sample_rate, OPUS_DECODE_RATE,
+        "header must store the canonical Opus decode rate ({} Hz), got {} Hz",
+        OPUS_DECODE_RATE, header.audio_sample_rate
+    );
     eprintln!(
         "[e2e-opus] header sample_rate={}, decode at {OPUS_DECODE_RATE} Hz",
         header.audio_sample_rate

@@ -104,7 +104,10 @@ use crate::ffmpeg::{
 };
 use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
 use crate::temp::TempDir;
-use crate::{detect_zoom, encode_one_gop, keyframe_interval_frames, validate_reencode_target};
+use crate::{
+    detect_zoom, effective_audio_sample_rate, encode_one_gop, keyframe_interval_frames,
+    validate_reencode_target,
+};
 
 /// `--from-video` entry point.
 ///
@@ -307,7 +310,7 @@ pub(crate) fn run_encode_from_video(
         compression,
         audio_codec,
         probe.audio_channels,
-        probe.audio_sample_rate,
+        effective_audio_sample_rate(audio_codec, probe.audio_sample_rate),
         probe.framerate,
         0,
         emit_footer,

@@ -169,6 +169,23 @@ pub(crate) fn auto_detect_par(width: u16, height: u16) -> u8 {
     }
 }
 
+/// Canonical Opus encode/decode sample rate. The `opus` crate's
+/// `Decoder::new()` only accepts 8000/12000/16000/24000/48000 Hz;
+/// ffmpeg's libopus auto-resamples source audio to the nearest
+/// supported rate, so the encoder should store 48000 Hz in the
+/// header so decoders know the actual PCM rate.
+pub(crate) const OPUS_SAMPLE_RATE: u32 = 48000;
+
+/// Return the effective audio sample rate to store in the header.
+/// For Opus, ffmpeg's libopus auto-resamples to the canonical
+/// 48000 Hz rate; for all other codecs the source rate is used.
+pub(crate) fn effective_audio_sample_rate(audio_codec: AudioCodec, source_rate: u32) -> u32 {
+    match audio_codec {
+        AudioCodec::Opus => OPUS_SAMPLE_RATE,
+        _ => source_rate,
+    }
+}
+
 /// Helper: return true when the given `AudioCodec` carries an audio stream.
 pub(crate) fn audio_codec_has_audio(codec: AudioCodec) -> bool {
     matches!(codec, AudioCodec::Flac | AudioCodec::Opus | AudioCodec::Pcm)
