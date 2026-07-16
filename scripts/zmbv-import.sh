@@ -112,7 +112,7 @@ EOF
     ffmpeg -hide_banner -loglevel error -stats -y \
         -i "$input" \
         -map 0:v:0 -c:v zmbv -compression_level 9 \
-        -map 0:a:0? -c:a flac -compression_level 8 \
+        -map "0:a:0?" -c:a flac -compression_level 8 \
         -f matroska \
         "$output"
 
