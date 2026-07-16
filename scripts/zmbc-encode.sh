@@ -253,6 +253,9 @@ Usage:
 Positional arguments (optional):
   One or more video files to encode.  Default: avi-repack/*.mkv.
 
+  Inputs sharing prefix_NNN.ext are auto-grouped — stuff_001 stuff_002
+  stuff_003 produces one .zmbc per mode via repeated --from-video (§6.32).
+
 Each input is encoded with two modes × four GOP sizes:
   avi-zmbc/<stem>-m0.zmbc       (zlib baseline, 500-frame GOP)
   avi-zmbc/<stem>-m1.zmbc       (zstd deep-pack, 500-frame GOP)
