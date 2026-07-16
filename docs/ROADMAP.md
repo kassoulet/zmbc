@@ -72,6 +72,17 @@ of truth for both open items and the historical audit trail (the
   reader-side implementation had already been reverted to HEAD in
   the previous audit pass).
 - `[current]:` **§6.11 web-player dedup landed:** Extracted `AudioPlayer` class → zmbc-web-player-shared/src/audio.ts, `escapeHtml` → zmbc-web-player-shared/src/dom.ts, `gopAudioOffset` (free function taking explicit `HeaderInfo`) → zmbc-web-player-shared/src/audio-sync.ts. Updated shared `package.json` exports map. Dropped inline copies from zmbc-web-player-simple/src/player.ts, zmbc-web-player/src/watch.ts, and zmbc-web-player/src/browse.ts. Confirmed renderer.ts / shaders.ts / decoder.ts were already the single source of truth (no action needed on those). Post-dedup, every previously-duplicated symbol lives in exactly one location. tsc --noEmit clean across all three packages; vitest passes (zmbc-web-player-simple's decoder.test.ts).
+- `[current]:` **Format audit — header reorder (2026-07-16, `563ef95` / `4eace21`):**
+  Moved `AudioBitsPerSample` from `0x1F` to `0x0E` (right after `AudioChannels`),
+  grouping all four audio fields contiguously at `0x0C`–`0x0F`. `AudioSampleRate`
+  shifted to `0x0F`, framerate fields to `0x13`/`0x17`, `FrameCount` to `0x1B`,
+  `Flags` to `0x1F`. `DisplayAspectRatio` and `MetadataSize` unchanged at
+  `0x20`/`0x21`; header still 40 bytes. Hardcoded offsets updated in
+  `footer_tracker.rs` (`0x1A`→`0x1B`, `0x1E`→`0x1F`), `streaming.rs`,
+  `zmbc-server/src/lib.rs`. Stale "27-byte"/"29-byte" lead-in comments corrected
+  to "32-byte" across `footer.rs`, `reader.rs`, `seekable.rs`, `frame.rs`.
+  `FORMAT.md` Mermaid diagram + field table updated; reserved bytes corrected
+  7→3. Conformance vectors regenerated. 24 test suites pass, clippy clean.
 
 ## 3. Test gaps — Code-review findings not yet exercised
 
