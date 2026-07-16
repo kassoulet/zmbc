@@ -75,7 +75,7 @@ pub(crate) fn compute_stream_crc_via_walk(path: &str) -> Result<u32, String> {
         .map_err(|e| format!("read frame data: {e}"))?;
     let mut cursor = std::io::Cursor::new(frame_data);
 
-    // Offset 0x1E per the header wire layout (`zmbc-core/src/header.rs`
+    // Offset 0x1F per the header wire layout (`zmbc-core/src/header.rs`
     // doc comment) — only the raw byte is available here, not a parsed
     // `ZmbzHeader`, so the §6.35 disjunction is re-derived by hand.
     let expect_time_audio =

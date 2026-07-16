@@ -877,9 +877,7 @@ validate every reserved bit to `0`. The `PixelFormat` (offset `0x0A`),
 `CompressionType` (offset `0x0B`), and `AudioCodec` (offset `0x0C`) enum
 bytes ARE hard-rejected via the `UnknownPixelFormat`,
 `UnknownCompressionType`, and `UnknownAudioCodec` errors in
-`zmbc-core/src/header.rs::ZmbcHeader::read`; but reserved bits in
-`HeaderFlags` (offset `0x1E`) and Inner Frame Flags (bits 3–7) are
-silently allowed. The spec contract stated here is the intent;
+`zmbc-core/src/header.rs::ZmbcHeader::read`;but reserved bits in `HeaderFlags` (offset `0x1F`) and Inner Frame Flags (bits 3–7) are silently allowed. The spec contract stated here is the intent;
 tightening the validation is a follow-up hardening task.
 
 **Current `HeaderFlags` bit assignments (offset `0x1F`):**
@@ -995,8 +993,7 @@ if any reserved byte is non-zero, the file is either corrupted or
 encoded by a future format version — readers SHOULD treat the file as
 malformed-but-loadable (proceed with the documented 33 known bytes and
 log a warning) rather than hard-rejecting. The reserved range is
-**not** a forward-compatibility shim for new feature flags (those go
-in `Header.Flags` at offset `0x1E`); it is structural padding that
+**not** a forward-compatibilityshim for new feature flags (those go in `Header.Flags` at offset `0x1F`); it is structural padding that
 lets the header round to a power-of-2-friendly size without committing
 to a particular feature layout. **Current implementation gap:** no
 reader currently emits the "non-zero reserved byte" warning — readers
