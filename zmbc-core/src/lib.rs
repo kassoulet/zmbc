@@ -4,7 +4,8 @@
 //! Layers (outside → in):
 //!
 //! 1. **Container header** ([`header`]) — 40-byte self-describing header.
-//! 2. **GOP block** ([`gop_block`]) — 27-byte lead-in + payloads
+//! 2. **GOP block** ([`gop_block`]) — 32-byte lead-in (+ an optional
+//! 15-byte §6.35 per-GOP framerate/audio block) + payloads
 //! (one continuous zlib/zstd video stream per GOP + one continuous FLAC
 //! audio stream per GOP) with per-block CRC-32C integrity.
 //! 3. **Footer seek index** ([`footer`]) — optional index + trailer at EOF
@@ -38,11 +39,11 @@ pub use footer::{
     GopStat, IndexEntry, Trailer, ZmbzIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE,
 };
 pub use frame::{FrameBlock, FrameFlags};
-pub use gop_block::{read_gop_block, GopAudioStream, GopBlock, GopVideoStream};
+pub use gop_block::{read_gop_block, GopAudioStream, GopBlock, GopTimeAudio, GopVideoStream};
 pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader,
-    FLAG_FOOTER_INDEX_PRESENT, FLAG_METADATA_PRESENT, HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3,
-    PAR_SQUARE, VERSION,
+    FLAG_FOOTER_INDEX_PRESENT, FLAG_METADATA_PRESENT, FLAG_PER_GOP_AUDIO, FLAG_PER_GOP_FRAMERATE,
+    HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3, PAR_SQUARE, VERSION,
 };
 pub use metadata::{
     read_metadata, write_metadata, Metadata, CHUNK_HEADER_SIZE, METADATA_MAGIC, TAG_AUTHOR,

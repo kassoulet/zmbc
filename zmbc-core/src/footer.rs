@@ -371,11 +371,44 @@ pub struct GopStat {
     pub audio_compressed_bytes: u32,
     /// `video_compressed_bytes / frame_count` as `f64`. `0.0` when `frame_count == 0` (parser-safety sanity normally rejects this case, but the field is defensive).
     pub avg_frame_size_bytes: f64,
+    /// §6.35 resolved per-GOP framerate numerator/denominator — the
+    /// on-disk `GopTimeAudio` value when present, else the header's
+    /// value (uniform fallback). `(0, 0)` is never returned; callers
+    /// get a consistent "effective per-GOP" view regardless of
+    /// whether §6.35 is active for this file.
+    pub gop_framerate_num: u32,
+    pub gop_framerate_den: u32,
+    /// §6.35 resolved per-GOP audio sample rate (Hz) — same
+    /// resolved-or-header-fallback contract as the framerate fields.
+    pub gop_audio_sample_rate: u32,
 }
 
 impl GopStat {
     /// Construct from raw lead-in fields. `frame_count` MUST be > 0 for the derived `avg_frame_size_bytes` to be meaningful; this constructor guards against the degenerate case.
     pub fn new(frame_count: u16, video_compressed_bytes: u32, audio_compressed_bytes: u32) -> Self {
+        Self::new_with_time_audio(
+            frame_count,
+            video_compressed_bytes,
+            audio_compressed_bytes,
+            0,
+            0,
+            0,
+        )
+    }
+
+    /// Construct with §6.35's resolved per-GOP framerate/sample-rate
+    /// (see the field docs above for the resolution contract). Callers
+    /// pass `(0, 0, 0)` when neither the on-disk block nor a header
+    /// fallback is available (matches [`Self::new`]'s behaviour for
+    /// callers that don't need the R.8 piecewise math).
+    pub fn new_with_time_audio(
+        frame_count: u16,
+        video_compressed_bytes: u32,
+        audio_compressed_bytes: u32,
+        gop_framerate_num: u32,
+        gop_framerate_den: u32,
+        gop_audio_sample_rate: u32,
+    ) -> Self {
         let avg_frame_size_bytes = if frame_count > 0 {
             video_compressed_bytes as f64 / frame_count as f64
         } else {
@@ -386,6 +419,9 @@ impl GopStat {
             video_compressed_bytes,
             audio_compressed_bytes,
             avg_frame_size_bytes,
+            gop_framerate_num,
+            gop_framerate_den,
+            gop_audio_sample_rate,
         }
     }
 }

@@ -197,10 +197,16 @@ impl ContainerBlock {
 ///
 /// `Read + Seek` is required because of step 2's byte push-back.
 /// `&[u8]` via `Cursor<&[u8]>` works.
+///
+/// `expect_time_audio` is forwarded to [`read_gop_block`] on the
+/// `GopBlock` path (ignored on the `FrameBlock` path, which has no
+/// §6.35 block) — callers source it from the owning file's
+/// `HeaderFlags::has_per_gop_time_audio_block()`.
 pub fn read_container_block<R: Read + Seek>(
     mut source: R,
     block_index: u64,
     max_frame_payload_bytes: usize,
+    expect_time_audio: bool,
 ) -> Result<Option<ContainerBlock>, ZmbzError> {
     // 1. Probe.
     let mut peek = [0u8; 1];
@@ -222,7 +228,7 @@ pub fn read_container_block<R: Read + Seek>(
         // invariant the GOP path requires (every GOP opens with a
         // keyframe). If GOP_BLOCK is set but KEYFRAME is clear,
         // `read_gop_block` will return Err(ZmbzError::GopTruncatedLeadIn).
-        let gop = read_gop_block(source, block_index)?;
+        let gop = read_gop_block(source, block_index, expect_time_audio)?;
         Ok(gop.map(ContainerBlock::Gop))
     } else {
         // Pre-O.9b per-frame path. `FrameBlock::read` is `Read`-only
@@ -311,10 +317,10 @@ mod tests {
         let buf = write_legacy_two_frames();
         let mut cursor = Cursor::new(&buf);
 
-        let b1 = read_container_block(&mut cursor, 0, max_payload_for_test())
+        let b1 = read_container_block(&mut cursor, 0, max_payload_for_test(), false)
             .unwrap()
             .expect("non-empty");
-        let b2 = read_container_block(&mut cursor, 1, max_payload_for_test())
+        let b2 = read_container_block(&mut cursor, 1, max_payload_for_test(), false)
             .unwrap()
             .expect("non-empty");
 
@@ -332,7 +338,7 @@ mod tests {
         }
 
         // EOF after the second block.
-        let eof = read_container_block(&mut cursor, 2, max_payload_for_test()).unwrap();
+        let eof = read_container_block(&mut cursor, 2, max_payload_for_test(), false).unwrap();
         assert!(eof.is_none(), "expected EOF after 2nd block, got {eof:?}");
     }
 
@@ -341,7 +347,7 @@ mod tests {
         // A single O.9b GopBlock + then EOF.
         let buf = write_gop_block_fixture();
         let mut cursor = Cursor::new(&buf);
-        let block = read_container_block(&mut cursor, 0, max_payload_for_test())
+        let block = read_container_block(&mut cursor, 0, max_payload_for_test(), false)
             .unwrap()
             .expect("non-empty");
         match &block {
@@ -354,14 +360,14 @@ mod tests {
             }
             _ => panic!("expected Gop variant, got {block:?}"),
         }
-        let eof = read_container_block(&mut cursor, 1, max_payload_for_test()).unwrap();
+        let eof = read_container_block(&mut cursor, 1, max_payload_for_test(), false).unwrap();
         assert!(eof.is_none());
     }
 
     #[test]
     fn empty_stream_returns_none() {
         let mut cursor = Cursor::new(&[][..]);
-        let result = read_container_block(&mut cursor, 0, max_payload_for_test()).unwrap();
+        let result = read_container_block(&mut cursor, 0, max_payload_for_test(), false).unwrap();
         assert!(result.is_none());
     }
 
@@ -373,7 +379,7 @@ mod tests {
         // stream regardless of which path the dispatch picked.
         let buf = write_legacy_two_frames();
         let mut cursor = Cursor::new(&buf);
-        let b1 = read_container_block(&mut cursor, 0, max_payload_for_test())
+        let b1 = read_container_block(&mut cursor, 0, max_payload_for_test(), false)
             .unwrap()
             .unwrap();
         let bytes_before_2nd_read = cursor.position() as usize;

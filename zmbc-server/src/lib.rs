@@ -275,9 +275,14 @@ impl ZmbcWasmDecoder {
         let video_cap = self.header.max_video_payload_bytes();
 
         let mut cursor = Cursor::new(block_bytes);
-        let block = zmbc_core::read_container_block(&mut cursor, next_frame as u64, video_cap)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "decodeFrameBlock: empty payload".to_string())?;
+        let block = zmbc_core::read_container_block(
+            &mut cursor,
+            next_frame as u64,
+            video_cap,
+            self.header.flags.has_per_gop_time_audio_block(),
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "decodeFrameBlock: empty payload".to_string())?;
 
         // PUSH-BACK HARD: piping a Gop's `video_payload()` through the
         // single-frame `decoder.decode` would treat the GOP's shared-zlib
@@ -433,12 +438,14 @@ impl ZmbcWasmDecoder {
         let mut last_rgba: Option<Vec<u8>> = None;
 
         while current_frame <= target {
-            let block =
-                zmbc_core::read_container_block(&mut cursor, current_frame as u64, video_cap)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| {
-                        format!("EOF during seek replay at frame {current_frame}/{target}")
-                    })?;
+            let block = zmbc_core::read_container_block(
+                &mut cursor,
+                current_frame as u64,
+                video_cap,
+                self.header.flags.has_per_gop_time_audio_block(),
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("EOF during seek replay at frame {current_frame}/{target}"))?;
 
             // `current_frame` advances by 1 (Frame) or by gop.frame_count (Gop).
             // Compute advance first via shared borrow, then move block into
@@ -570,10 +577,14 @@ impl ZmbcWasmDecoder {
         let mut current_frame: u32 = 0;
         let mut last_rgba: Option<Vec<u8>> = None;
         while current_frame <= target {
-            let block =
-                zmbc_core::read_container_block(&mut cursor, current_frame as u64, video_cap)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("legacy walk: EOF at frame {current_frame}/{target}"))?;
+            let block = zmbc_core::read_container_block(
+                &mut cursor,
+                current_frame as u64,
+                video_cap,
+                self.header.flags.has_per_gop_time_audio_block(),
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("legacy walk: EOF at frame {current_frame}/{target}"))?;
             let advance = match &block {
                 zmbc_core::ContainerBlock::Frame(_) => 1u32,
                 zmbc_core::ContainerBlock::Gop(g) => g.frame_count as u32,
@@ -840,9 +851,14 @@ pub fn decode_range(
     let mut current_frame: u32 = 0;
     let mut last_pixels: Option<Vec<u8>> = None;
     while current_frame < max_frames {
-        let block = zmbc_core::read_container_block(&mut cursor, current_frame as u64, video_cap)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("decode_range: EOF at frame {current_frame}/{max_frames}"))?;
+        let block = zmbc_core::read_container_block(
+            &mut cursor,
+            current_frame as u64,
+            video_cap,
+            header.flags.has_per_gop_time_audio_block(),
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("decode_range: EOF at frame {current_frame}/{max_frames}"))?;
         let advance = match &block {
             zmbc_core::ContainerBlock::Frame(_) => 1u32,
             zmbc_core::ContainerBlock::Gop(g) => g.frame_count as u32,
@@ -907,9 +923,14 @@ pub fn decode_frame(buffer: &[u8], frame_index: u32, bpp: u8) -> Result<Uint8Arr
     let mut current_frame: u32 = 0;
     let mut last_pixels: Option<Vec<u8>> = None;
     while current_frame <= frame_index {
-        let block = zmbc_core::read_container_block(&mut cursor, current_frame as u64, video_cap)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "frame index out of range".to_string())?;
+        let block = zmbc_core::read_container_block(
+            &mut cursor,
+            current_frame as u64,
+            video_cap,
+            header.flags.has_per_gop_time_audio_block(),
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "frame index out of range".to_string())?;
         let advance = match &block {
             zmbc_core::ContainerBlock::Frame(_) => 1u32,
             zmbc_core::ContainerBlock::Gop(g) => g.frame_count as u32,

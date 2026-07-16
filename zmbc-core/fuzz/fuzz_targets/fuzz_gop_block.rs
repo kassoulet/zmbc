@@ -7,6 +7,9 @@ use zmbc_core::read_gop_block;
 fuzz_target!(|data: &[u8]| {
     // read_gop_block needs Read + Seek; feed it arbitrary bytes and
     // ensure it never panics. Malformed GOP blocks are expected to
-    // return Err(...).
-    let _ = read_gop_block(Cursor::new(data), 0);
+    // return Err(...). Derive expect_time_audio from the input itself
+    // (rather than hardcoding one value) so corpus mutation exercises
+    // both the §6.35-block-present and -absent code paths.
+    let expect_time_audio = data.first().is_some_and(|b| b & 0x01 != 0);
+    let _ = read_gop_block(Cursor::new(data), 0, expect_time_audio);
 });

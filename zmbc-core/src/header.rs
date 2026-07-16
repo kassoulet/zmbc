@@ -49,6 +49,24 @@ pub const FLAG_FOOTER_INDEX_PRESENT: u8 = 0x01;
 /// Header flag bit 1 — metadata block present between index and trailer.
 pub const FLAG_METADATA_PRESENT: u8 = 0x02;
 
+// Bit 2 (0x04) is intentionally unallocated — an earlier draft of §6.34
+// (per-GOP dimensions, `zmbc-core/src/gop_block.rs`) proposed gating
+// `gop_width`/`gop_height`/`gop_par` behind a bit here. That gating was
+// never implemented; those fields ship unconditionally. See
+// `docs/ROADMAP.md` §6.34/§6.35 for the corrected history.
+
+/// Header flag bit 3 — §6.35: this GOP's `GopTimeAudio` block carries
+/// meaningful per-GOP framerate values, audited by `verify`. See
+/// [`HeaderFlags::has_per_gop_time_audio_block`] for the disjunction
+/// with [`FLAG_PER_GOP_AUDIO`] that governs whether the 15-byte block
+/// is present on disk at all.
+pub const FLAG_PER_GOP_FRAMERATE: u8 = 0x08;
+
+/// Header flag bit 4 — §6.35: this GOP's `GopTimeAudio` block carries
+/// meaningful per-GOP audio parameters, audited by `verify`. See
+/// [`HeaderFlags::has_per_gop_time_audio_block`].
+pub const FLAG_PER_GOP_AUDIO: u8 = 0x10;
+
 /// Display aspect ratio: square 1:1 pixels (default).
 pub const PAR_SQUARE: u8 = 0x00;
 /// Display aspect ratio: 4:3 stretched (non-square pixels, e.g. DOS 320×200).
@@ -275,6 +293,35 @@ impl HeaderFlags {
         } else {
             Self(self.0 & !FLAG_METADATA_PRESENT)
         }
+    }
+    pub fn has_per_gop_framerate(self) -> bool {
+        (self.0 & FLAG_PER_GOP_FRAMERATE) != 0
+    }
+    pub fn with_per_gop_framerate(self, on: bool) -> Self {
+        if on {
+            Self(self.0 | FLAG_PER_GOP_FRAMERATE)
+        } else {
+            Self(self.0 & !FLAG_PER_GOP_FRAMERATE)
+        }
+    }
+    pub fn has_per_gop_audio(self) -> bool {
+        (self.0 & FLAG_PER_GOP_AUDIO) != 0
+    }
+    pub fn with_per_gop_audio(self, on: bool) -> Self {
+        if on {
+            Self(self.0 | FLAG_PER_GOP_AUDIO)
+        } else {
+            Self(self.0 & !FLAG_PER_GOP_AUDIO)
+        }
+    }
+    /// §6.35 interpretation (A): the 15-byte [`crate::gop_block::GopTimeAudio`]
+    /// block is present on every GOP iff **either** bit is set — the two
+    /// bits are advisory writer-capability metadata, not independent
+    /// sub-block gates. Every read/write call site that needs to know
+    /// "is the block on disk" should call this rather than OR-ing the
+    /// two checks itself.
+    pub fn has_per_gop_time_audio_block(self) -> bool {
+        self.has_per_gop_framerate() || self.has_per_gop_audio()
     }
 }
 
@@ -760,6 +807,55 @@ mod tests {
         let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
         assert!(parsed.flags.has_footer_index());
         assert_eq!(parsed.flags, HeaderFlags::FOOTER_PRESENT);
+    }
+
+    #[test]
+    fn header_per_gop_framerate_flag_round_trips() {
+        let mut h = sample();
+        h.flags = HeaderFlags::EMPTY.with_per_gop_framerate(true);
+        let mut buf = Vec::new();
+        h.write(&mut buf).unwrap();
+        assert_eq!(buf[30], FLAG_PER_GOP_FRAMERATE);
+        let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
+        assert!(parsed.flags.has_per_gop_framerate());
+        assert!(!parsed.flags.has_per_gop_audio());
+    }
+
+    #[test]
+    fn header_per_gop_audio_flag_round_trips() {
+        let mut h = sample();
+        h.flags = HeaderFlags::EMPTY.with_per_gop_audio(true);
+        let mut buf = Vec::new();
+        h.write(&mut buf).unwrap();
+        assert_eq!(buf[30], FLAG_PER_GOP_AUDIO);
+        let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
+        assert!(parsed.flags.has_per_gop_audio());
+        assert!(!parsed.flags.has_per_gop_framerate());
+    }
+
+    #[test]
+    fn header_per_gop_time_audio_block_is_or_of_both_bits() {
+        // Neither bit set -> block absent.
+        assert!(!HeaderFlags::EMPTY.has_per_gop_time_audio_block());
+        // Either bit alone -> block present.
+        assert!(HeaderFlags::EMPTY
+            .with_per_gop_framerate(true)
+            .has_per_gop_time_audio_block());
+        assert!(HeaderFlags::EMPTY
+            .with_per_gop_audio(true)
+            .has_per_gop_time_audio_block());
+        // Both bits -> block present.
+        assert!(HeaderFlags::EMPTY
+            .with_per_gop_framerate(true)
+            .with_per_gop_audio(true)
+            .has_per_gop_time_audio_block());
+        // Independent of unrelated bits (footer/metadata untouched).
+        let f = HeaderFlags::FOOTER_PRESENT
+            .with_metadata(true)
+            .with_per_gop_framerate(true);
+        assert!(f.has_footer_index());
+        assert!(f.has_metadata());
+        assert!(f.has_per_gop_time_audio_block());
     }
 
     /// Build a minimal-valid 40-byte header buffer with the given

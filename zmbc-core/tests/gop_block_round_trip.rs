@@ -100,7 +100,7 @@ fn gop_block_video_pixel_exact_round_trip_rgb565() {
     assert_eq!(wire.len(), block.on_wire_len());
 
     // 4. Read back via read_gop_block (verifies CRC-32C internally).
-    let parsed = read_gop_block(Cursor::new(&wire), 0)
+    let parsed = read_gop_block(Cursor::new(&wire), 0, false)
         .expect("read_gop_block should succeed")
         .expect("should return Some, not None");
     assert_eq!(parsed, block, "parsed block must equal original");
@@ -160,7 +160,7 @@ fn gop_block_audio_byte_exact_round_trip() {
         .write(&mut wire)
         .expect("GopBlock::write should succeed");
 
-    let parsed = read_gop_block(Cursor::new(&wire), 0)
+    let parsed = read_gop_block(Cursor::new(&wire), 0, false)
         .expect("read_gop_block should succeed")
         .expect("should return Some");
 
@@ -193,11 +193,11 @@ fn gop_block_crc_mismatch_surfaces_as_error_in_round_trip() {
     block.write(&mut wire).expect("write");
 
     // Corrupt byte 7 of the on-disk gop_video_payload (after the
-    // 27-byte lead-in). The CRC-32C was computed over the original
+    // 32-byte lead-in). The CRC-32C was computed over the original
     // bytes — post-write mutation forces read_gop_block to detect it.
-    wire[27 + 7] ^= 0xFF;
+    wire[32 + 7] ^= 0xFF;
 
-    let result = read_gop_block(Cursor::new(&wire), 0);
+    let result = read_gop_block(Cursor::new(&wire), 0, false);
     assert!(
         matches!(
             result,
@@ -248,7 +248,7 @@ fn gop_block_k6_video_pixel_exact_round_trip_rgb565() {
     // Round-trip through wire.
     let mut wire = Vec::new();
     block.write(&mut wire).expect("write");
-    let parsed = read_gop_block(Cursor::new(&wire), 0)
+    let parsed = read_gop_block(Cursor::new(&wire), 0, false)
         .expect("read")
         .expect("Some");
     assert_eq!(parsed, block);

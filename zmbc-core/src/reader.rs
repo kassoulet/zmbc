@@ -162,7 +162,12 @@ impl<R: Read + Seek> ZmbzReader<R> {
             * self.header.height as u64
             * self.header.pixel_format.bpp_bytes() as u64
             * 4) as usize;
-        let block = read_container_block(&mut self.source, idx, max_payload)?;
+        let block = read_container_block(
+            &mut self.source,
+            idx,
+            max_payload,
+            self.header.flags.has_per_gop_time_audio_block(),
+        )?;
         if let Some(ref b) = block {
             self.frame_index += 1;
             self.bytes_read += b.on_wire_len() as u64;

@@ -14,7 +14,7 @@ use crate::decode::{DecodedFrame, ZmbzDecoder};
 use crate::error::ZmbzError;
 use crate::footer::ZmbzIndex;
 use crate::frame::FrameFlags;
-use crate::gop_block::read_gop_block;
+use crate::gop_block::{read_gop_block, GopTimeAudio};
 use crate::header::ZmbzHeader;
 use crate::FrameBlock;
 
@@ -159,7 +159,9 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                     {
                         let mut limited = (&mut buf).take(frame_bytes);
                         let mut fi: u64 = 0;
-                        while let Some(block) = read_container_block(&mut limited, fi, payload_cap)?
+                        let expect_time_audio = header.flags.has_per_gop_time_audio_block();
+                        while let Some(block) =
+                            read_container_block(&mut limited, fi, payload_cap, expect_time_audio)?
                         {
                             let mut block_bytes = Vec::new();
                             serialize_container_block_for_crc(&block, &mut block_bytes).map_err(
@@ -292,7 +294,12 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             * self.header.pixel_format.bpp_bytes()
             * 4;
         let idx = self.next_block_index;
-        let result = read_container_block(&mut self.source, idx, max_payload);
+        let result = read_container_block(
+            &mut self.source,
+            idx,
+            max_payload,
+            self.header.flags.has_per_gop_time_audio_block(),
+        );
         if result.is_ok() {
             self.next_block_index += 1;
         }
@@ -380,8 +387,12 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             // from the on-disk `gop.frame_count` — the on-disk value
             // is authoritative (it's stamped in the GOP lead-in and
             // validated by `read_gop_block`).
-            let gop =
-                read_gop_block(&mut self.source, kf_idx as u64)?.ok_or(ZmbzError::EmptyFrame)?;
+            let gop = read_gop_block(
+                &mut self.source,
+                kf_idx as u64,
+                self.header.flags.has_per_gop_time_audio_block(),
+            )?
+            .ok_or(ZmbzError::EmptyFrame)?;
             let k = gop.frame_count as usize;
             let gop_start_frame = kf_idx * k;
             let offset_in_gop = target_us
@@ -455,9 +466,10 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
     /// invalidated by each `seek` — that's the standard trade-off
     /// the seekable reader already makes for random-access support.
     ///
-    /// Implementation cost: O(M) seeks + 27-byte reads where M is
+    /// Implementation cost: O(M) seeks + 32-byte reads (+15 more per
+    /// GOP when §6.35's per-GOP time/audio block is active) where M is
     /// the GOP count. For a 2-hour movie at the default ~10s GOP
-    /// interval (M ≈ 720) this is ≈19 KB of read traffic — cheap.
+    /// interval (M ≈ 720) this is ≈23 KB of read traffic — cheap.
     ///
     /// Per-GOP stats are derived from the on-disk lead-in (NOT
     /// from `declared_frames / entries.len()` — that ceiling-div
@@ -471,14 +483,16 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             None => return Ok(Vec::new()),
         };
         let n = index.entries.len();
+        let expect_time_audio = self.header.flags.has_per_gop_time_audio_block();
         let mut stats = Vec::with_capacity(n);
         for i in 0..n {
             // `gop_offset(i)` returns `HEADER_SIZE + prefix_sum(entries[..i])`,
             // which is the absolute byte offset of GOP `i`'s lead-in.
             let offset = index.gop_offset(i).expect("i in range of entries.len()");
             self.source.seek(SeekFrom::Start(offset))?;
-            // 27-byte GopBlock lead-in (see `gop_block::GopBlock`).
-            let mut lead_in = [0u8; 27];
+            // 32-byte GopBlock lead-in (see `gop_block::GopBlock`) —
+            // unconditional since §6.34 (commit `9a772b2`).
+            let mut lead_in = [0u8; 32];
             self.source.read_exact(&mut lead_in)?;
             // gop_video_compressed: u32 LE at offset 0x05.
             let video_compressed =
@@ -488,18 +502,69 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                 u32::from_le_bytes([lead_in[0x13], lead_in[0x14], lead_in[0x15], lead_in[0x16]]);
             // frame_count: u16 LE at offset 0x11.
             let frame_count = u16::from_le_bytes([lead_in[0x11], lead_in[0x12]]);
+
+            // §6.35: read the optional 15-byte block right after the
+            // 32-byte lead-in, or fall back to the header's uniform
+            // values so every caller gets a resolved per-GOP view.
+            let (gop_framerate_num, gop_framerate_den, gop_audio_sample_rate) = if expect_time_audio
+            {
+                let ta = GopTimeAudio::read(&mut self.source)?;
+                (
+                    ta.gop_framerate_num,
+                    ta.gop_framerate_den,
+                    ta.gop_audio_sample_rate,
+                )
+            } else {
+                (
+                    self.header.framerate.num,
+                    self.header.framerate.den,
+                    self.header.audio_sample_rate,
+                )
+            };
+
             // The parser-safety sanity in `read_gop_block` rejects
             // frame_count == 0; the on-disk value is authoritative.
             // If somehow it slipped through (corrupt file), the
-            // `GopStat::new` constructor returns avg = 0.0 so the
-            // caller doesn't divide by zero.
-            stats.push(GopStat::new(
+            // `GopStat::new_with_time_audio` constructor returns
+            // avg = 0.0 so the caller doesn't divide by zero.
+            stats.push(GopStat::new_with_time_audio(
                 frame_count,
                 video_compressed,
                 audio_compressed,
+                gop_framerate_num,
+                gop_framerate_den,
+                gop_audio_sample_rate,
             ));
         }
         Ok(stats)
+    }
+
+    /// §6.35 R.8 lockstep migration: cumulative PCM-sample offsets at
+    /// each GOP boundary, computed from [`Self::gop_stats`]'s resolved
+    /// per-GOP framerate/sample-rate (on-disk when §6.35 is active,
+    /// else the header's uniform values). `offsets[i]` is the total
+    /// PCM sample count emitted by GOPs `0..i`; `offsets.len() ==
+    /// gop_stats().len() + 1`.
+    ///
+    /// No current production caller needs random access into this
+    /// table — `zmbc-player`'s audio decode walks GOPs sequentially
+    /// and only needs GOP-relative math (see `zmbc-player/src/audio.rs`).
+    /// This is the primitive ROADMAP §6.35 asks for as a `verify`-audit
+    /// building block and for future random-access/export-audio use.
+    pub fn gop_pcm_offsets(&mut self) -> Result<Vec<u64>, ZmbzError> {
+        let stats = self.gop_stats()?;
+        let mut offsets = Vec::with_capacity(stats.len() + 1);
+        let mut cum: u64 = 0;
+        offsets.push(0);
+        for s in &stats {
+            let num = s.gop_framerate_num.max(1) as u128;
+            cum += ((s.frame_count as u128
+                * s.gop_audio_sample_rate as u128
+                * s.gop_framerate_den as u128)
+                / num) as u64;
+            offsets.push(cum);
+        }
+        Ok(offsets)
     }
 }
 
@@ -626,6 +691,104 @@ mod tests {
             // the mismatch and report FooterIndexWrongCount if needed).
         }
         buf
+    }
+
+    /// Build a minimal GOP-atomic `.zmbc` file: `gops` is
+    /// `(frame_count, time_audio)` per GOP, each with empty video/audio
+    /// payloads (sufficient for exercising `gop_stats`/`gop_pcm_offsets`,
+    /// which only read lead-in fields). Always emits a footer index.
+    fn write_zmbc_gop(
+        header_flags: HeaderFlags,
+        gops: &[(u16, Option<crate::GopTimeAudio>)],
+    ) -> Vec<u8> {
+        use crate::footer::{IndexEntry, Trailer};
+        use crate::gop_block::{GopAudioStream, GopBlock, GopVideoStream};
+
+        let mut header = make_header(8, 8, 0);
+        header.flags = header_flags.with_footer_index(true);
+        let mut buf = Vec::new();
+        header.write(&mut buf).unwrap();
+        let mut crc = crc32c::crc32c(&buf[..HEADER_SIZE]);
+
+        let mut gop_sizes: Vec<u32> = Vec::new();
+        for (frame_count, time_audio) in gops {
+            let video = GopVideoStream {
+                gop_video_compressed: 0,
+                gop_video_uncompressed: 0,
+                keyframe_decompressed: 0,
+                gop_video_payload: Vec::new(),
+            };
+            let block =
+                GopBlock::with_audio(*frame_count, video, GopAudioStream::default(), 8, 8, 0xFF)
+                    .with_time_audio(*time_audio);
+            let start = buf.len();
+            block.write(&mut buf).unwrap();
+            gop_sizes.push((buf.len() - start) as u32);
+            let mut block_bytes = Vec::new();
+            block.write(&mut block_bytes).unwrap();
+            crc = crc32c::crc32c_append(crc, &block_bytes);
+        }
+
+        let index_start = buf.len() as u64;
+        for &size in &gop_sizes {
+            IndexEntry {
+                keyframe_block_size: size,
+            }
+            .write(&mut buf)
+            .unwrap();
+        }
+        Trailer::new(index_start, crc).write(&mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn gop_stats_resolves_uniform_from_header_when_time_audio_absent() {
+        let buf = write_zmbc_gop(HeaderFlags::EMPTY, &[(3, None), (5, None)]);
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
+        let stats = reader.gop_stats().unwrap();
+        assert_eq!(stats.len(), 2);
+        for s in &stats {
+            // make_header() sets framerate 60/1, audio_sample_rate 0.
+            assert_eq!(s.gop_framerate_num, 60);
+            assert_eq!(s.gop_framerate_den, 1);
+            assert_eq!(s.gop_audio_sample_rate, 0);
+        }
+        assert_eq!(stats[0].frame_count, 3);
+        assert_eq!(stats[1].frame_count, 5);
+    }
+
+    #[test]
+    fn gop_stats_resolves_per_gop_values_when_time_audio_present() {
+        let ta0 = crate::GopTimeAudio {
+            gop_framerate_num: 50,
+            gop_framerate_den: 1,
+            gop_audio_codec: 1,
+            gop_audio_channels: 2,
+            gop_audio_sample_rate: 48_000,
+            gop_audio_bits_per_sample: 16,
+        };
+        let ta1 = crate::GopTimeAudio {
+            gop_framerate_num: 25,
+            gop_framerate_den: 1,
+            gop_audio_codec: 1,
+            gop_audio_channels: 2,
+            gop_audio_sample_rate: 44_100,
+            gop_audio_bits_per_sample: 16,
+        };
+        let flags = HeaderFlags::EMPTY.with_per_gop_framerate(true);
+        let buf = write_zmbc_gop(flags, &[(50, Some(ta0)), (25, Some(ta1))]);
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
+        let stats = reader.gop_stats().unwrap();
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].gop_framerate_num, 50);
+        assert_eq!(stats[0].gop_audio_sample_rate, 48_000);
+        assert_eq!(stats[1].gop_framerate_num, 25);
+        assert_eq!(stats[1].gop_audio_sample_rate, 44_100);
+
+        // gop_pcm_offsets: GOP 0 = 50 frames @ 50fps @ 48kHz -> 48000
+        // samples; GOP 1 = 25 frames @ 25fps @ 44.1kHz -> 44100 samples.
+        let offsets = reader.gop_pcm_offsets().unwrap();
+        assert_eq!(offsets, vec![0, 48_000, 48_000 + 44_100]);
     }
 
     #[test]
