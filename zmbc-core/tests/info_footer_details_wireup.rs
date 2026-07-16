@@ -124,6 +124,9 @@ fn build_in_process_zmbc(num_gops: usize, frames_per_gop: usize) -> (Vec<u8>, Ve
             frames_per_gop as u16,
             video_stream,
             GopAudioStream::default(),
+            8,
+            8,
+            0xFF,
         );
 
         // Update whole-stream CRC over what we are about to write, then

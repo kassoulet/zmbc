@@ -124,7 +124,7 @@ fn build_synthetic_zmbc(all_frames: &[Vec<u8>]) -> Vec<u8> {
             .encode_gop_atomic_video(&refs, None)
             .expect("encode GOP video");
 
-        let block = GopBlock::with_audio(K, video, GopAudioStream::default());
+        let block = GopBlock::with_audio(K, video, GopAudioStream::default(), 8, 8, 0xFF);
         let block_start = buf.len() as u64;
         block.write(&mut buf).unwrap();
         gop_block_sizes.push((buf.len() as u64 - block_start) as u32);

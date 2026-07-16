@@ -115,8 +115,8 @@ impl GopCache {
         &mut self,
         next_unit: usize,
         frames: &[zmbc_core::ContainerBlock],
-        width: u16,
-        height: u16,
+        gop_width: u16,
+        gop_height: u16,
         pixel_format: PixelFormat,
         compression: CompressionType,
     ) {
@@ -137,7 +137,8 @@ impl GopCache {
         let uncompressed = g.video.gop_video_uncompressed;
         let keyframe_decompressed = g.video.keyframe_decompressed;
         let handle = thread::spawn(move || -> Option<Vec<Vec<u8>>> {
-            let mut decoder = ZmbzDecoder::new_with_pixel_format(width, height, pixel_format);
+            let mut decoder =
+                ZmbzDecoder::new_with_pixel_format(gop_width, gop_height, pixel_format);
             let result = decoder.decode_gop_atomic(
                 &payload,
                 compression,

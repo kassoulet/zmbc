@@ -1097,6 +1097,9 @@ pub(crate) fn encode_one_gop(
         frame_count,
         video_stream,
         audio_stream,
+        width,
+        height,
+        0xFF,
     ))
 }
 
@@ -1506,7 +1509,14 @@ fn write_zmbc_reencode(
 
                     blocks.push((
                         *gop_idx,
-                        GopBlock::with_audio(*frame_count as u16, video_stream, audio_stream),
+                        GopBlock::with_audio(
+                            *frame_count as u16,
+                            video_stream,
+                            audio_stream,
+                            width,
+                            height,
+                            0xFF,
+                        ),
                     ));
                 }
                 Ok(blocks)

@@ -83,7 +83,14 @@ fn gop_block_video_pixel_exact_round_trip_rgb565() {
         .expect("encode_gop_atomic_video should succeed on K=3 RGB565");
 
     // 2. Build GopBlock with empty audio.
-    let block = GopBlock::with_audio(3, video_stream.clone(), GopAudioStream::default());
+    let block = GopBlock::with_audio(
+        3,
+        video_stream.clone(),
+        GopAudioStream::default(),
+        8,
+        8,
+        0xFF,
+    );
 
     // 3. Serialise to wire bytes.
     let mut wire = Vec::new();
@@ -145,7 +152,7 @@ fn gop_block_audio_byte_exact_round_trip() {
         gop_audio_payload: audio_payload.clone(),
     };
 
-    let block = GopBlock::with_audio(3, video_stream, audio);
+    let block = GopBlock::with_audio(3, video_stream, audio, 8, 8, 0xFF);
 
     // Serialise → deserialise.
     let mut wire = Vec::new();
@@ -180,7 +187,7 @@ fn gop_block_crc_mismatch_surfaces_as_error_in_round_trip() {
         .encode_gop_atomic_video(&[&f0, &f1, &f2], None)
         .expect("encode_gop_atomic_video should succeed");
 
-    let block = GopBlock::with_audio(3, video_stream, GopAudioStream::default());
+    let block = GopBlock::with_audio(3, video_stream, GopAudioStream::default(), 8, 8, 0xFF);
 
     let mut wire = Vec::new();
     block.write(&mut wire).expect("write");
@@ -236,7 +243,7 @@ fn gop_block_k6_video_pixel_exact_round_trip_rgb565() {
         .encode_gop_atomic_video(&frame_refs, None)
         .expect("encode_gop_atomic_video should succeed on K=6 RGB565");
 
-    let block = GopBlock::with_audio(6, video_stream, GopAudioStream::default());
+    let block = GopBlock::with_audio(6, video_stream, GopAudioStream::default(), 8, 8, 0xFF);
 
     // Round-trip through wire.
     let mut wire = Vec::new();

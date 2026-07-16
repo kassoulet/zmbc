@@ -364,6 +364,10 @@ impl PlayerApp {
                 }
             }
             zmbc_core::ContainerBlock::Gop(g) => {
+                // Read per-GOP dimensions — fall back to header values
+                // for backward compat (gop_par == 0xFF means inherit).
+                let gop_w = g.gop_width;
+                let gop_h = g.gop_height;
                 // Extract GOP data (owned copies) while `block` borrows
                 // self.frames. We need owned values because the cache-miss
                 // path below will mutably borrow self.
@@ -404,11 +408,8 @@ impl PlayerApp {
                         // Back buffer not ready — inline decode (only for
                         // the very first GOP or if the background thread
                         // hasn't finished yet).
-                        self.decoder = ZmbzDecoder::new_with_pixel_format(
-                            self.width,
-                            self.height,
-                            self.pixel_format,
-                        );
+                        self.decoder =
+                            ZmbzDecoder::new_with_pixel_format(gop_w, gop_h, self.pixel_format);
                         let decode_t0 = Instant::now();
                         let frames = match self.decoder.decode_gop_atomic(
                             &gop_payload,
@@ -472,10 +473,11 @@ impl PlayerApp {
         let prev_rgba = std::mem::replace(&mut self.current_rgba, frame_rgba);
         self.previous_rgba = Some(prev_rgba);
         if let Some(prev) = self.previous_rgba.as_ref() {
-            let prev_img = ColorImage::from_rgba_unmultiplied(
-                [self.width as usize, self.height as usize],
-                prev,
-            );
+            let (w, h) = match &self.frames[self.frame_for_idx(self.current_idx).0] {
+                zmbc_core::ContainerBlock::Gop(g) => (g.gop_width as usize, g.gop_height as usize),
+                _ => (self.width as usize, self.height as usize),
+            };
+            let prev_img = ColorImage::from_rgba_unmultiplied([w, h], prev);
             self.previous_texture = Some(ctx.load_texture(
                 "zmbv-frame-prev",
                 prev_img,
@@ -526,12 +528,18 @@ impl PlayerApp {
 
     /// Spawn a background thread to decode the GOP block at `next_unit`
     /// into the back buffer. Delegates to `GopCache::kick_decode`.
+    /// Per-GOP dimensions are read from the GopBlock; falls back to
+    /// header dimensions for Frame blocks (which are decoded inline).
     pub(crate) fn kick_background_decode(&mut self, next_unit: usize) {
+        let (gop_w, gop_h) = match self.frames.get(next_unit) {
+            Some(zmbc_core::ContainerBlock::Gop(g)) => (g.gop_width, g.gop_height),
+            _ => (self.width, self.height),
+        };
         self.gop_cache.kick_decode(
             next_unit,
             &self.frames,
-            self.width,
-            self.height,
+            gop_w,
+            gop_h,
             self.pixel_format,
             self.compression,
         );
@@ -566,8 +574,18 @@ impl PlayerApp {
             .rfind(|&&kf| kf <= target)
             .copied()
             .unwrap_or(0);
-        self.decoder =
-            ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
+        // Read per-GOP dimensions from the keyframe's block so the
+        // decoder is created with the correct resolution for this GOP
+        // (in v1 all GOPs share the same dimensions as the header, but
+        // the wire format stores them per-GOP for future multi-res files).
+        let (kf_w, kf_h) = {
+            let (kf_unit, _) = self.frame_for_idx(kf_cum);
+            match &self.frames[kf_unit] {
+                zmbc_core::ContainerBlock::Gop(g) => (g.gop_width, g.gop_height),
+                _ => (self.width, self.height),
+            }
+        };
+        self.decoder = ZmbzDecoder::new_with_pixel_format(kf_w, kf_h, self.pixel_format);
 
         let compression = self.compression;
         let mut current_cum: u64 = kf_cum;
@@ -688,8 +706,16 @@ impl PlayerApp {
             .rfind(|&&kf| kf <= target)
             .copied()
             .unwrap_or(0);
-        self.decoder =
-            ZmbzDecoder::new_with_pixel_format(self.width, self.height, self.pixel_format);
+        // Per-GOP dimensions from the keyframe's block (v1: all GOPs
+        // share header dimensions; stored per-GOP for future multi-res).
+        let (kf_w, kf_h) = {
+            let (kf_unit, _) = self.frame_for_idx(kf_cum);
+            match &self.frames[kf_unit] {
+                zmbc_core::ContainerBlock::Gop(g) => (g.gop_width, g.gop_height),
+                _ => (self.width, self.height),
+            }
+        };
+        self.decoder = ZmbzDecoder::new_with_pixel_format(kf_w, kf_h, self.pixel_format);
         let compression = self.compression;
 
         let mut current_cum: u64 = kf_cum;
@@ -835,10 +861,17 @@ impl PlayerApp {
     }
 
     pub(crate) fn upload(&mut self, ctx: &egui::Context) {
-        let img = ColorImage::from_rgba_unmultiplied(
-            [self.width as usize, self.height as usize],
-            &self.current_rgba,
-        );
+        // Use the current frame's GOP dimensions for the texture so the
+        // upload matches the actual frame buffer size (in v1 all GOPs
+        // share header dimensions; stored per-GOP for future multi-res).
+        let (upload_w, upload_h) = {
+            let (unit_idx, _) = self.frame_for_idx(self.current_idx);
+            match &self.frames[unit_idx] {
+                zmbc_core::ContainerBlock::Gop(g) => (g.gop_width as usize, g.gop_height as usize),
+                _ => (self.width as usize, self.height as usize),
+            }
+        };
+        let img = ColorImage::from_rgba_unmultiplied([upload_w, upload_h], &self.current_rgba);
         let handle = ctx.load_texture(
             "zmbv-frame",
             img,
@@ -1014,11 +1047,14 @@ impl eframe::App for PlayerApp {
                         self.log_gop_cache_stats();
                         self.invalidate_gop_cache();
                         let compression = self.compression;
-                        self.decoder = ZmbzDecoder::new_with_pixel_format(
-                            self.width,
-                            self.height,
-                            self.pixel_format,
-                        );
+                        // Read per-GOP dimensions from the first unit's GopBlock
+                        // (or fall back to header dimensions for Frame blocks).
+                        let (fw, fh) = match &self.frames[0] {
+                            zmbc_core::ContainerBlock::Gop(g) => (g.gop_width, g.gop_height),
+                            _ => (self.width, self.height),
+                        };
+                        self.decoder =
+                            ZmbzDecoder::new_with_pixel_format(fw, fh, self.pixel_format);
                         let t0 = Instant::now();
                         // Dispatch correctly for GOP vs Frame (the polymorphic
                         // video_payload() + single-frame decode() path doesn't

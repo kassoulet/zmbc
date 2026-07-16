@@ -11,7 +11,7 @@
 //! pipeline.
 //!
 //! - **O.9b** ([`docs/FORMAT.md`](../docs/FORMAT.md) GOP Block Layout):
-//! per-GOP [`GopBlock`] — 27-byte lead-in
+//! per-GOP [`GopBlock`] — 32-byte lead-in
 //! (`flags(1) + gop_crc32c(4) + gop_video_(un)compressed(8) +
 //! keyframe_decompressed(4) + frame_count(2) + gop_audio_(un)compressed(8)`)
 //! followed by one zlib/zstd stream spanning the GOP's keyframe + K-1
@@ -297,7 +297,7 @@ mod tests {
             gop_video_payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
         };
         let audio = GopAudioStream::default();
-        let block = GopBlock::with_audio(1, video, audio);
+        let block = GopBlock::with_audio(1, video, audio, 8, 8, 0xFF);
         let mut buf = Vec::new();
         block.write(&mut buf).unwrap();
         buf

@@ -167,7 +167,14 @@ pub fn build_synthetic_zmbc(
         let pcm_le = generate_gop_pcm(frames_per_gop, framerate, sample_rate, channels);
         let audio = build_gop_audio(&pcm_le, compression, sample_rate, channels, bits_per_sample);
 
-        gop_blocks.push(GopBlock::with_audio(frames_per_gop, video, audio));
+        gop_blocks.push(GopBlock::with_audio(
+            frames_per_gop,
+            video,
+            audio,
+            8,
+            8,
+            0xFF,
+        ));
     }
 
     // Serialize header + GOP blocks + footer index.

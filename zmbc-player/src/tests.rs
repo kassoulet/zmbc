@@ -94,7 +94,14 @@ fn synthetic_gop_block(k: u16) -> zmbc_core::ContainerBlock {
     let video: GopVideoStream = enc
         .encode_gop_atomic_video(&refs, None)
         .expect("encode_gop_atomic_video");
-    zmbc_core::ContainerBlock::Gop(GopBlock::with_audio(k, video, GopAudioStream::default()))
+    zmbc_core::ContainerBlock::Gop(GopBlock::with_audio(
+        k,
+        video,
+        GopAudioStream::default(),
+        32,
+        32,
+        0xFF,
+    ))
 }
 
 /// Build a synthetic FrameBlock with a single frame.

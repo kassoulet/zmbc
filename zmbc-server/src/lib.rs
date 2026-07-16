@@ -1082,7 +1082,7 @@ mod tests {
         let mut enc = zmbc_core::ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
         let refs: Vec<&[u8]> = vec![&f0, &f1, &f2];
         let video = enc.encode_gop_atomic_video(&refs, None).unwrap();
-        let gop = GopBlock::with_audio(3, video, GopAudioStream::default());
+        let gop = GopBlock::with_audio(3, video, GopAudioStream::default(), 8, 8, 0xFF);
 
         let mut buf = Vec::new();
         let header = ZmbcHeader {
@@ -1218,14 +1218,14 @@ mod tests {
         let mut enc_a = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
         let refs_a: Vec<&[u8]> = vec![&a0, &a1, &a2];
         let video_a = enc_a.encode_gop_atomic_video(&refs_a, None).unwrap();
-        let gop_a = GopBlock::with_audio(3, video_a, GopAudioStream::default());
+        let gop_a = GopBlock::with_audio(3, video_a, GopAudioStream::default(), 8, 8, 0xFF);
 
         // GOP[1] — three more frames. Fresh encoder so GOP-atomic guarantees
         // hold; the second GOP does NOT share state with the first.
         let mut enc_b = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
         let refs_b: Vec<&[u8]> = vec![&b0, &b1, &b2];
         let video_b = enc_b.encode_gop_atomic_video(&refs_b, None).unwrap();
-        let gop_b = GopBlock::with_audio(3, video_b, GopAudioStream::default());
+        let gop_b = GopBlock::with_audio(3, video_b, GopAudioStream::default(), 8, 8, 0xFF);
 
         let mut buf = Vec::new();
         let header = ZmbcHeader {

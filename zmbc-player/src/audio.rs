@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use claxon::FlacReader;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use opus::{Channels as OpusChannels, Decoder as OpusDecoder};
 use zmbc_core::{AudioCodec, CompressionType};
 
 // ── Audio engine ───────────────────────────────────────────────────────────
@@ -51,6 +52,14 @@ impl AudioEngine {
     ) -> Option<Self> {
         match audio_codec {
             AudioCodec::Flac => Self::new_flac(frames, framerate, compression, verbose),
+            AudioCodec::Opus => Self::new_opus(
+                frames,
+                framerate,
+                compression,
+                audio_sample_rate,
+                audio_channels,
+                verbose,
+            ),
             AudioCodec::Pcm => Self::new_pcm(
                 frames,
                 framerate,
@@ -198,6 +207,137 @@ impl AudioEngine {
         )
     }
 
+    /// Opus payload: per-GOP continuous Ogg Opus stream, compressed
+    /// with zlib/zstd. Decompress, parse Ogg pages manually to extract
+    /// Opus packet boundaries (no `ogg` crate dependency — the Ogg
+    /// page format is simple enough to parse inline), decode each
+    /// packet via the `opus` crate, and split into K per-frame audio
+    /// slices for GOPs using R.8 floor math.
+    fn new_opus(
+        frames: &[zmbc_core::ContainerBlock],
+        framerate: zmbc_core::Framerate,
+        compression: CompressionType,
+        audio_sample_rate: u32,
+        audio_channels: u16,
+        verbose: bool,
+    ) -> Option<Self> {
+        let ch_cfg = match audio_channels {
+            1 => OpusChannels::Mono,
+            2 => OpusChannels::Stereo,
+            _ => {
+                eprintln!("[audio] Opus: unsupported channel count {audio_channels}");
+                return None;
+            }
+        };
+        // Maximum Opus frame is 120 ms.
+        let max_frame_samples = (audio_sample_rate as usize) * 120 / 1000;
+
+        let mut frame_audio: Vec<Vec<i16>> = Vec::new();
+        let mut cur_frame: u64 = 0;
+
+        if verbose {
+            eprintln!(
+                "[audio] initialising Opus audio engine: {} Hz, {} ch",
+                audio_sample_rate, audio_channels
+            );
+        }
+
+        for block in frames {
+            let payload = block.audio_payload();
+            if payload.is_empty() {
+                let k = block.frame_count() as usize;
+                frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                cur_frame += k as u64;
+                continue;
+            }
+            let decode_result: Result<(Vec<i16>, u32, u16), String> = match block {
+                zmbc_core::ContainerBlock::Gop(g) => {
+                    let cap = g.audio.gop_audio_uncompressed as usize;
+                    match zmbc_core::decompress(payload, compression, cap) {
+                        Ok(d) => decode_ogg_opus(
+                            &d,
+                            audio_sample_rate,
+                            ch_cfg,
+                            max_frame_samples,
+                            verbose,
+                        ),
+                        Err(e) => Err(format!("decompress ({compression:?}): {e}")),
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "[audio] Opus: unsupported ContainerBlock variant at frame {cur_frame}"
+                    );
+                    let k = block.frame_count() as usize;
+                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                    cur_frame += k as u64;
+                    continue;
+                }
+            };
+            match decode_result {
+                Ok((samples, sr_val, ch_val)) => {
+                    let k = block.frame_count() as usize;
+                    if k == 1 {
+                        frame_audio.push(samples);
+                    } else {
+                        let gop_start_samples =
+                            zmbc_core::cumulative_samples(cur_frame as usize, framerate, sr_val);
+                        if verbose {
+                            eprintln!(
+                                "[audio] Opus GOP at frame {cur_frame}: K={k}, {} samples",
+                                samples.len()
+                            );
+                        }
+                        // Pre-compute per-frame start offsets (sample indices
+                        // into the decoded GOP PCM buffer).
+                        let mut starts: Vec<usize> = Vec::with_capacity(k);
+                        for f in 0..k {
+                            let start_samples = zmbc_core::cumulative_samples(
+                                cur_frame as usize + f,
+                                framerate,
+                                sr_val,
+                            )
+                            .saturating_sub(gop_start_samples);
+                            let start = (start_samples * ch_val as usize).min(samples.len());
+                            starts.push(start);
+                        }
+                        // Extract via split_off — no clones.  Each frame's
+                        // data is moved (not copied) from the GOP PCM buffer.
+                        let mut gop_pcm = samples;
+                        let mut gop_frames: Vec<Vec<i16>> = Vec::with_capacity(k);
+                        for f in (0..k).rev() {
+                            let start = starts[f];
+                            let frame = if f == 0 {
+                                std::mem::take(&mut gop_pcm)
+                            } else {
+                                gop_pcm.split_off(start)
+                            };
+                            gop_frames.push(frame);
+                        }
+                        gop_frames.reverse();
+                        frame_audio.extend(gop_frames);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Opus decode error at frame {cur_frame}: {e}");
+                    let k = block.frame_count() as usize;
+                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+                }
+            }
+            cur_frame += block.frame_count() as u64;
+        }
+
+        if frame_audio.iter().all(|a| a.is_empty()) {
+            return None;
+        }
+        Self::init_audio_output(
+            frame_audio,
+            audio_sample_rate,
+            audio_channels,
+            AudioCodec::Opus,
+        )
+    }
+
     /// FLAC payload: per-frame FLAC slice in legacy format; per-GOP
     /// continuous FLAC stream in O.9b. Decode each FLAC stream
     /// independently and split into K per-frame audio slices for GOPs.
@@ -291,6 +431,10 @@ impl AudioEngine {
                                 samples.len()
                             );
                         }
+                        // Pre-compute per-frame start offsets (sample indices
+                        // into the decoded GOP PCM buffer).  Frames are
+                        // contiguous and cover the entire buffer from 0 to len.
+                        let mut starts: Vec<usize> = Vec::with_capacity(k);
                         for f in 0..k {
                             let start_samples = zmbc_core::cumulative_samples(
                                 cur_frame as usize + f,
@@ -317,8 +461,25 @@ impl AudioEngine {
                                     end.saturating_sub(start)
                                 );
                             }
-                            frame_audio.push(samples[start..end].to_vec());
+                            starts.push(start);
                         }
+                        // Extract per-frame samples without cloning: use
+                        // Vec::split_off in reverse order so each frame's
+                        // data is moved (not copied) from the GOP PCM buffer.
+                        // Total cost: O(N) element moves — one move per sample.
+                        let mut gop_pcm = samples;
+                        let mut gop_frames: Vec<Vec<i16>> = Vec::with_capacity(k);
+                        for f in (0..k).rev() {
+                            let start = starts[f];
+                            let frame = if f == 0 {
+                                std::mem::take(&mut gop_pcm)
+                            } else {
+                                gop_pcm.split_off(start)
+                            };
+                            gop_frames.push(frame);
+                        }
+                        gop_frames.reverse();
+                        frame_audio.extend(gop_frames);
                     }
                 }
                 Err(e) => {
@@ -590,6 +751,138 @@ fn decode_flac_slice(data: impl AsRef<[u8]>) -> Result<(Vec<i16>, u32, u16), Str
         })
         .collect::<Result<Vec<i16>, String>>()?;
     Ok((samples, info.sample_rate, info.channels as u16))
+}
+
+/// Decode an Ogg Opus stream (already decompressed from zlib/zstd) to
+/// interleaved PCM `i16` samples + sample rate + channel count.
+///
+/// Parses Ogg pages manually (no `ogg` crate) — the Ogg page format is
+/// simple: a 27-byte header, a segment table, and raw packet data.
+/// Segment table entries < 255 mark packet boundaries; 255 means the
+/// packet continues into the next segment.
+///
+/// The first two packets in an Ogg Opus stream are the ID header
+/// ("OpusHead") and comment header ("OpusTags") — these are skipped.
+/// Remaining packets are decoded via `opus::Decoder::decode()`.
+fn decode_ogg_opus(
+    ogg_data: &[u8],
+    sample_rate: u32,
+    ch: OpusChannels,
+    max_frame_samples: usize,
+    verbose: bool,
+) -> Result<(Vec<i16>, u32, u16), String> {
+    let mut decoder =
+        OpusDecoder::new(sample_rate, ch).map_err(|e| format!("opus decoder init: {e}"))?;
+
+    let channels = match ch {
+        OpusChannels::Mono => 1u16,
+        OpusChannels::Stereo => 2u16,
+    };
+
+    let mut all_pcm: Vec<i16> = Vec::new();
+    let mut pos = 0usize;
+    let mut packet_count = 0usize;
+    let mut out_buf = vec![0i16; max_frame_samples * channels as usize];
+
+    while pos + 27 <= ogg_data.len() {
+        // Find "OggS" magic — after the first page, every page
+        // starts exactly at the previous page's data_end.
+        // Fall back to byte-by-byte scan only for the initial
+        // page (in case there's leading garbage).
+        if &ogg_data[pos..pos + 4] != b"OggS" {
+            if pos > 0 {
+                // Not at start — pages should be contiguous; the
+                // stream is corrupt or not Ogg.
+                break;
+            }
+            pos += 1;
+            continue;
+        }
+
+        // Page header (27 bytes after magic):
+        //   0:   4 bytes "OggS"
+        //   4:   1 byte  version (must be 0)
+        //   5:   1 byte  header type flags
+        //   6:   8 bytes granule position (LE)
+        //  14:   4 bytes serial number (LE)
+        //  18:   4 bytes page sequence (LE)
+        //  22:   4 bytes CRC32 (LE)
+        //  26:   1 byte  page segments count (N)
+        let page_segments = ogg_data[pos + 26] as usize;
+        let seg_table_start = pos + 27;
+        let data_start = seg_table_start + page_segments;
+
+        if data_start > ogg_data.len() {
+            break;
+        }
+
+        // Compute total data size from the segment table.
+        let mut total_data = 0usize;
+        for i in 0..page_segments {
+            total_data += ogg_data[seg_table_start + i] as usize;
+        }
+        let data_end = data_start + total_data;
+        if data_end > ogg_data.len() {
+            break;
+        }
+
+        // Extract packets from the segment table.
+        let mut seg_offset = 0usize;
+        let mut pkt_start = data_start;
+        for i in 0..page_segments {
+            let seg_size = ogg_data[seg_table_start + i] as usize;
+            seg_offset += seg_size;
+            // A segment size < 255 (or the last segment on the page)
+            // marks the end of a packet.
+            if seg_size < 255 || i == page_segments - 1 {
+                let packet = &ogg_data[pkt_start..data_start + seg_offset];
+                pkt_start = data_start + seg_offset;
+                packet_count += 1;
+
+                // Skip the first two packets (OpusHead + OpusTags).
+                if packet_count <= 2 {
+                    continue;
+                }
+
+                // Decode this Opus audio packet.
+                if !packet.is_empty() {
+                    match decoder.decode(packet, &mut out_buf, false) {
+                        Ok(n) => {
+                            all_pcm.extend_from_slice(&out_buf[..n * channels as usize]);
+                        }
+                        Err(e) => {
+                            // Log and continue — a single corrupt packet
+                            // shouldn't kill the whole GOP.
+                            if verbose {
+                                eprintln!("[audio] Opus packet {} decode error: {e}", packet_count);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        pos = data_end;
+    }
+
+    if packet_count == 0 {
+        return Err("no Ogg pages found in Opus stream".into());
+    }
+    if all_pcm.is_empty() {
+        return Err("no Opus audio packets decoded".into());
+    }
+
+    if verbose {
+        eprintln!(
+            "[audio] Opus: {} audio packets decoded, {} PCM samples ({} Hz, {} ch)",
+            packet_count.saturating_sub(2),
+            all_pcm.len(),
+            sample_rate,
+            channels,
+        );
+    }
+
+    Ok((all_pcm, sample_rate, channels))
 }
 
 /// Stateful linear-interpolation resampler for interleaved i16 PCM.

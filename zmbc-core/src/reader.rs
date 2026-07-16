@@ -331,7 +331,7 @@ mod tests {
             keyframe_decompressed: 4,
             gop_video_payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
         };
-        let block = GopBlock::with_audio(1, video, GopAudioStream::default());
+        let block = GopBlock::with_audio(1, video, GopAudioStream::default(), 8, 8, 0xFF);
         block.write(&mut buf).unwrap();
 
         let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();

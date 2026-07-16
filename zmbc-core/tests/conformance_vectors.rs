@@ -277,6 +277,9 @@ fn build_zmbc_vector(fmt: &VectorFormat, all_frames: &[Vec<u8>]) -> (Vec<u8>, Ve
             gop_frames.len() as u16,
             video_stream,
             GopAudioStream::default(),
+            8,
+            8,
+            0xFF,
         );
 
         let mut block_bytes = Vec::new();

@@ -16,20 +16,42 @@
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
+project_root=$(cd "$script_dir/.." && pwd)
 
-# Locate zmbv-inspect: check PATH first, then common target dirs.
+# Locate zmbv-inspect: check PATH first, then cargo metadata target dir,
+# then local $project_root/target (same resolution as zmbc-encode.sh).
 find_zmbv_inspect() {
     if command -v zmbv-inspect >/dev/null 2>&1; then
         echo "zmbv-inspect"
         return
     fi
-    for dir in "$script_dir/../target/debug" "$script_dir/../target/release" \
-               /home/gautier/target/debug /home/gautier/target/release; do
-        if [[ -x "$dir/zmbv-inspect" ]]; then
-            echo "$dir/zmbv-inspect"
+    # Resolve the real cargo target directory (honours CARGO_TARGET_DIR).
+    local target_dir
+    target_dir=$(cargo metadata --no-deps --format-version 1 2>/dev/null \
+        | python3 -c "import sys,json; print(json.load(sys.stdin)['target_directory'])")
+    if [[ -n "$target_dir" ]]; then
+        if [[ -x "$target_dir/release/zmbv-inspect" ]]; then
+            echo "$target_dir/release/zmbv-inspect"
             return
         fi
-    done
+        if [[ -x "$target_dir/debug/zmbv-inspect" ]]; then
+            echo "WARNING: using DEBUG build ($target_dir/debug/zmbv-inspect) — inspect will be slower." >&2
+            echo "  Build the release binary first: cargo build --release -p zmbc-inspect" >&2
+            echo "$target_dir/debug/zmbv-inspect"
+            return
+        fi
+    fi
+    # Fallback: local target/ dirs (cargo >= 1.76 defaults).
+    if [[ -x "$project_root/target/release/zmbv-inspect" ]]; then
+        echo "$project_root/target/release/zmbv-inspect"
+        return
+    fi
+    if [[ -x "$project_root/target/debug/zmbv-inspect" ]]; then
+        echo "WARNING: using DEBUG build ($project_root/target/debug/zmbv-inspect) — inspect will be slower." >&2
+        echo "  Build the release binary first: cargo build --release -p zmbc-inspect" >&2
+        echo "$project_root/target/debug/zmbv-inspect"
+        return
+    fi
     echo ""
 }
 ZMBV_INSPECT=$(find_zmbv_inspect)
@@ -140,7 +162,7 @@ Options forwarded to zmbv-inspect:
   --frames  <N>               number of snapshots   (default: 5)
   -n <N>                      alias for --frames
 
-zmbv-inspect is searched for on PATH, then target/debug/, target/release/.
+zmbv-inspect is searched for on PATH, then target/release/, target/debug/.
 If no input files are given, all avi-raw/*.avi are processed.
 EOF
             exit 0

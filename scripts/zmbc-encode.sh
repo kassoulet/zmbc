@@ -7,10 +7,14 @@
 #
 # Without positional arguments, processes every .mkv in avi-repack/.
 # Each input file is encoded with the selected modes/audio codecs + GOP variants:
-#   avi-zmbc/<stem>-m0.zmbc      (zlib baseline, FLAC audio, 500-frame GOP)
-#   avi-zmbc/<stem>-m1.zmbc      (zstd deep-pack, FLAC audio, 500-frame GOP)
-#   avi-zmbc/<stem>-m0-kf50.zmbc (zlib baseline, FLAC audio, 50-frame GOP) — only with --kf50
-#   avi-zmbc/<stem>-m1-kf50.zmbc (zstd deep-pack, FLAC audio, 50-frame GOP) — only with --kf50
+#   avi-zmbc/<stem>-m0.zmbc       (zlib baseline, FLAC audio, 500-frame GOP)
+#   avi-zmbc/<stem>-m1.zmbc       (zstd deep-pack, FLAC audio, 500-frame GOP)
+#   avi-zmbc/<stem>-m0-kf64.zmbc  (zlib baseline, FLAC audio, 64-frame GOP) — only with --kfN
+#   avi-zmbc/<stem>-m1-kf64.zmbc  (zstd deep-pack, FLAC audio, 64-frame GOP) — only with --kfN
+#   avi-zmbc/<stem>-m0-kf128.zmbc (zlib baseline, FLAC audio, 128-frame GOP) — only with --kfN
+#   avi-zmbc/<stem>-m1-kf128.zmbc (zstd deep-pack, FLAC audio, 128-frame GOP) — only with --kfN
+#   avi-zmbc/<stem>-m0-kf256.zmbc (zlib baseline, FLAC audio, 256-frame GOP) — only with --kfN
+#   avi-zmbc/<stem>-m1-kf256.zmbc (zstd deep-pack, FLAC audio, 256-frame GOP) — only with --kfN
 #   avi-zmbc/<stem>-m1-opus.zmbc  (zstd deep-pack, Opus audio @ 160 kbps) — only with --opus
 # The report path is derived from the .zmbc output path by replacing the
 # `.zmbc` extension with `.html`. Use --no-report to skip them, or
@@ -33,7 +37,7 @@
 #   --no-audio         Strip audio track
 #   --no-footer        Omit footer seek index (disables random-access)
 #   --no-report        Skip the per-output HTML report (default: report is ON)
-#   --kf50             Also encode 50-frame GOP variants (mode 0 + mode 1, --keyframe-interval 50)
+#   --kfN              Also encode 64/128/256-frame GOP variants (mode 0 + mode 1, 6 extra files per input)
 #   --opus-bitrate N   Opus bitrate in kbps (default: 160, only used with --opus)
 #  --zstd-level N          Zstd compression level (0-22, default 19) for mode 1
 #   --zlib-level N     Zlib compression level (0-9, default 6) for mode 0
@@ -204,7 +208,8 @@ NO_FOOTER=""
 ZSTD_LEVEL=""
 ZLIB_LEVEL=""
 ENCODE_OPUS=0             # default OFF; --opus sets this to 1
-ENCODE_KF50=0              # default OFF; --kf50 sets this to 1
+ENCODE_KF=0                # default OFF; --kfN sets this to 1
+KF_SIZES=(64 128 256)       # GOP sizes for --kfN variants
 OPUS_BITRATE=""            # default 160 kbps
 GENERATE_REPORT=1        # default ON; --no-report sets this to 0
 GENERATE_SUMMARY_REPORT=1  # default ON; --no-summary-report sets this to 0
@@ -225,7 +230,7 @@ while [[ $# -gt 0 ]]; do
         --no-footer) NO_FOOTER="--no-footer"; shift ;;
         --no-report) GENERATE_REPORT=0; shift ;;
         --opus) ENCODE_OPUS=1; shift ;;
-        --kf50) ENCODE_KF50=1; shift ;;
+        --kfN) ENCODE_KF=1; shift ;;
         --opus-bitrate) OPUS_BITRATE="--opus-bitrate $2"; shift 2 ;;
         --zstd-level) ZSTD_LEVEL="--zstd-level $2"; shift 2 ;;
         --zlib-level) ZLIB_LEVEL="--zlib-level $2"; shift 2 ;;
@@ -241,11 +246,15 @@ Usage:
 Positional arguments (optional):
   One or more video files to encode.  Default: avi-repack/*.mkv.
 
-Each input is encoded with two modes × two GOP sizes:
-  avi-zmbc/<stem>-m0.zmbc      (zlib baseline, 500-frame GOP)
-  avi-zmbc/<stem>-m1.zmbc      (zstd deep-pack, 500-frame GOP)
-  avi-zmbc/<stem>-m0-kf50.zmbc (zlib baseline,  50-frame GOP) — only with --kf50
-  avi-zmbc/<stem>-m1-kf50.zmbc (zstd deep-pack,  50-frame GOP) — only with --kf50
+Each input is encoded with two modes × four GOP sizes:
+  avi-zmbc/<stem>-m0.zmbc       (zlib baseline, 500-frame GOP)
+  avi-zmbc/<stem>-m1.zmbc       (zstd deep-pack, 500-frame GOP)
+  avi-zmbc/<stem>-m0-kf64.zmbc  (zlib baseline,  64-frame GOP) — only with --kfN
+  avi-zmbc/<stem>-m1-kf64.zmbc  (zstd deep-pack,  64-frame GOP) — only with --kfN
+  avi-zmbc/<stem>-m0-kf128.zmbc (zlib baseline, 128-frame GOP) — only with --kfN
+  avi-zmbc/<stem>-m1-kf128.zmbc (zstd deep-pack, 128-frame GOP) — only with --kfN
+  avi-zmbc/<stem>-m0-kf256.zmbc (zlib baseline, 256-frame GOP) — only with --kfN
+  avi-zmbc/<stem>-m1-kf256.zmbc (zstd deep-pack, 256-frame GOP) — only with --kfN
 
 `verify` reads each .zmbc, walks every block, and checks:
   - whole-stream CRC-32C vs the trailer
@@ -265,7 +274,7 @@ Options:
   --no-audio              Strip audio track
   --no-footer             Omit footer seek index
   --no-report             Skip the per-output HTML report (default: on)
-  --kf50                 Also encode 50-frame GOP variants (mode 0 + mode 1)
+  --kfN                   Also encode 64/128/256-frame GOP variants (mode 0 + mode 1)
   --zlib-level N          Zlib compression level (0-9, default 6) for mode 0
   -h, --help              Show this help
 
@@ -556,13 +565,15 @@ for input in "${INPUTS[@]}"; do
         done
     fi
 
-    if (( ENCODE_KF50 )); then
-        for mode in 0 1; do
-            output="$OUTPUT_DIR/${stem}-m${mode}-kf50.zmbc"
-            GENERATED_ZMBCS+=("$output")
-            encode_job "$input" "$mode" "$output" "--keyframe-interval 50" &
-            while (( $(jobs -r | wc -l) >= max_jobs )); do
-                wait -n
+    if (( ENCODE_KF )); then
+        for kf_size in "${KF_SIZES[@]}"; do
+            for mode in 0 1; do
+                output="$OUTPUT_DIR/${stem}-m${mode}-kf${kf_size}.zmbc"
+                GENERATED_ZMBCS+=("$output")
+                encode_job "$input" "$mode" "$output" "--keyframe-interval $kf_size" &
+                while (( $(jobs -r | wc -l) >= max_jobs )); do
+                    wait -n
+                done
             done
         done
     fi
