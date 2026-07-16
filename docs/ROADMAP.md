@@ -1044,6 +1044,82 @@ browse-and-watch — the manifest is already the entry point) ·
 §6.11 (web player code dedup — a playlist feature should be
 implemented once in the shared decoder, not duplicated).
 
+### 6.33 Audit streaming decode path: verify frame-by-frame, not bulk-GOP decompress into memory
+
+**Status:** [ ] open — Priority: High — Correctness / memory-budget regression risk
+
+The current player (both desktop `zmbc-player/` and wasm
+`zmbc-server/`) reads one `ContainerBlock` at a time and decodes its
+video payload through the `ZmbzDecoder`.  The GOP-atomic spec (O.9b)
+stores one continuous zlib/zstd-compressed video payload per GOP —
+the decoder MUST decompress the entire GOP into memory before it can
+walk the K per-frame inner chunks.  This means peak memory is bounded
+by the largest GOP, not by a single frame.
+
+This is the intended architecture — per-frame decode inside a GOP is
+ONLY possible after the full `gop_video_payload` is decompressed
+(that's how the codec works: the compressor sees the full GOP body at
+once, and the decompressor needs the same contiguous byte stream to
+extract individual frames).  The question for this audit is whether
+there are **additional** bulk allocations that blow the memory budget
+beyond what the architecture requires:
+
+**What to audit:**
+
+| Area | File(s) | Check |
+|---|---|---|
+| **Video decode** | `zmbc-core/src/decode.rs` (`decode_gop_atomic`) | Confirm the decompressed GOP body is walked frame-by-frame inside `decode_gop_atomic` — each frame's RGBA is produced from the same shared `prev_frame` buffer and the caller picks which frame to cache. No duplicate `Vec<u8>` for every frame in the GOP simultaneously. |
+| **Audio decode (FLAC)** | `zmbc-player/src/audio.rs` (`new_flac`, `decode_flac_slice`) | `decode_flac_slice` returns a `Vec<i16>` of the ENTIRE GOP's decoded PCM. The per-frame slices are `to_vec()` copies of sub-ranges — so the FULL GOP audio is simultaneously in memory as one Vec + K per-frame Vecs. This is the dominant audio memory consumer for long GOPs. |
+| **Audio decode (Opus)** | `zmbc-player/src/audio.rs` (`new_opus`, `decode_ogg_opus`) | Same pattern as FLAC: `decode_ogg_opus` returns a full GOP's PCM in one `Vec<i16>`, then per-frame slices are `to_vec()` copies. Same double-allocation concern. |
+| **Audio decode (PCM)** | `zmbc-player/src/audio.rs` (`new_pcm`) | PCM payloads are already per-frame (or per-GOP but uncompressed) — the code already walks payload slices directly without building a second full-GOP buffer. This path is fine. |
+| **GOP cache** | `zmbc-player/src/cache.rs` | The cache stores `K × width × height × 4` bytes of RGBA frames per GOP (double-buffered: front + back). This is bounded by the largest GOP size × frame size. For 500-frame GOPs at 640×400 this is ~500 MB for the cache alone — confirm this is acceptable and documented. |
+| **Wasm decoder** | `zmbc-server/src/lib.rs` (`ZmbcWasmDecoder`) | The wasm decoder runs in a browser with a limited heap (typically 128–256 MiB). Verify that the streaming decode path doesn't hold multiple GOPs in memory simultaneously; each `decode_gop` request should produce one frame at a time and release the decompressed GOP body before the next request. |
+| **Seekable reader** | `zmbc-core/src/seekable.rs` | `read_gop_block` reads one GOP at a time — the reader does not cache previous GOPs. Verify the `gop_stats()` method (which scans all GOP lead-ins eagerly) doesn't hold all lead-in data past its use. |
+
+**Specific risks identified:**
+
+1. **Audio double-allocation** — `new_flac` and `new_opus` both produce
+   `frame_audio: Vec<Vec<i16>>` where every per-frame slice is a
+   separate `Vec<i16>` copied from the single GOP-wide decoded buffer.
+   For a 500-frame GOP at 48 kHz stereo (960 samples/frame), the GOP
+   buffer is ~960,000 i16 values = ~1.9 MiB, and the per-frame Vecs
+   collectively hold the same data again (~1.9 MiB).  Total: ~3.8 MiB
+   per GOP.  Mitigation: the per-frame slices could borrow from the
+   GOP buffer instead of cloning (`Cow<[i16]>` or a lending iterator),
+   but this is a larger refactor.
+
+2. **GOP cache for ultra-long GOPs** — `K=500` at 640×400×4 = ~512 MiB
+   for the front buffer alone.  This is the elephant in the room for
+   high-resolution captures.  Confirm the cache correctly evicts old
+   GOPs and that the double-buffer (front + back) doesn't silently
+   allocate twice this amount.
+
+3. **Wasm heap pressure** — the wasm decoder relies on the browser's
+   `WebAssembly.Memory` which grows in 64 KiB pages.  A single
+   500-frame GOP at 640×400 might need ~512 MiB for the frame cache
+   alone, plus the decompressed GOP body (~few MiB for video, ~few
+   MiB for audio).  This may exceed typical wasm heap limits.
+
+**Acceptance criteria:**
+- [ ] Verify that no code path allocates a full-GOP buffer AND
+  per-frame copies simultaneously for longer than the decode of
+  a single GOP (i.e., the full-GOP buffer is dropped before the
+  next GOP starts).
+- [ ] Document the peak memory formula in `docs/ARCHITECTURE.md`
+  or `docs/FORMAT.md` so users can estimate memory needs from
+  header fields.
+- [ ] Add a memory-budget assertion (optional, gated behind a
+  feature flag or `debug_assertions`) that warns when a GOP's
+  decoded size exceeds a configurable threshold.
+- [ ] Test with a deliberately large GOP (e.g. K=1000 at
+  640×400) and confirm no OOM on a machine with 2 GiB RAM.
+
+**Cross-references:** §6.31 (memory estimation for encoding reports —
+complementary: the report estimates from the encoder side; this audit
+verifies the decoder side) · §6.19 (ffmpeg-backed general player —
+would need the same audit for its decode path) · §6.26 (wasm decoder
+refactor — the wasm path is the most memory-constrained target).
+
 ---
 
 ## 7. Cross-references — How this file relates to the rest

@@ -196,6 +196,63 @@ Two things are worth flagging that don't show in the diagram:
  from the per-GOP stream rather than from frame 0. This is what lets
  the seekable reader jump to an arbitrary GOP without a session setup.
 
+### 4.1 Peak decode memory formula
+
+Users can estimate the memory needed to decode and play a `.zmbc` file
+from header fields alone — no need to decompress the file first. The
+peak resident set is dominated by the GOP cache (front buffer holds one
+full GOP's worth of decoded RGBA frames) and the audio ring buffer.
+
+**Formula (all components in bytes):**
+
+| Component | Formula | Derivation |
+|---|---|---|
+| **Frame RGBA** | `W × H × 4` | `width` × `height` × 4 (always RGBA8888 output). One frame always resident as the front-buffer display surface. |
+| **GOP cache front** | `W × H × 4 × K` | Same per-pixel cost, multiplied by `K` = max `frame_count` field across all GOP lead-ins (i.e. the largest GOP in the file). |
+| **GOP cache back** | `W × H × 4 × K` | Same size when double-buffer prefetch is active (the player's background decode path). Zero when prefetch is disabled. |
+| **Audio ring buffer** | `rate × ch × 2 × 10` | `audio_sample_rate` × `audio_channels` × 2 (s16le) × 10 seconds. Bounded by cpal's negotiated output rate; always allocated when audio is present (`AudioCodec ≠ None`). |
+| **Decoder scratch** | `max(keyframe_decompressed)` | Largest `keyframe_decompressed` field across all GOP lead-ins — the decompressed keyframe body (planar + optional palette). Small relative to the GOP cache — typically a single frame's worth of raw pixels plus 769 bytes of overhead. |
+| **Footer index** | `num_gops × 4` | 4 bytes per GOP entry (u32 LE block size). Negligible — even 100,000 GOPs ≈ 390 KiB. |
+| **Wasm heap (web only)** | `≈ 2 MiB` overhead | The compiled `zmbc-core` Wasm binary. Not derivable from the header; add as a constant when targeting the browser player. |
+
+**Total (desktop, single-buffer):**
+
+```
+peak ≈ W × H × 4 × (1 + K)                    ← video
+      + rate × ch × 2 × 10                    ← audio
+      + max(keyframe_decompressed)             ← scratch
+      + num_gops × 4                           ← index
+```
+
+**Total (desktop, double-buffer):**
+
+```
+peak ≈ W × H × 4 × (1 + 2K)                   ← video (front + front-cache + back-cache)
+      + rate × ch × 2 × 10                    ← audio
+      + max(keyframe_decompressed)             ← scratch
+      + num_gops × 4                           ← index
+```
+
+**Worked example — 640×400 pal8, 48 kHz mono, 500-frame GOPs, double-buffer:**
+
+```
+frame_rgba       = 640 × 400 × 4         =  1,024,000 B  ≈   1.0 MiB
+gop_cache_front  = 640 × 400 × 4 × 500   = 512,000,000 B  ≈ 488.3 MiB
+gop_cache_back   = 640 × 400 × 4 × 500   = 512,000,000 B  ≈ 488.3 MiB
+audio_ring       = 48000 × 1 × 2 × 10    =   960,000 B    ≈   0.9 MiB
+keyframe_scratch = 640 × 400 × 1 + 769   =       256,769 B    ≈   0.2 MiB
+footer_index     = 100 × 4               =       400 B    ≈   0.0 MiB
+──────────────────────────────────────────────────────────────────
+peak ≈                                               ≈ 978.7 MiB
+```
+
+> **Key insight: the GOP cache is the dominant term.** At 640×400 with
+> K=500, the double-buffer GOP cache alone is ~977 MiB. Halving the
+> keyframe interval to K=250 roughly halves peak memory. For browser
+> playback, keep K small enough that the Wasm heap (typically 128–256 MiB)
+> can hold the front GOP cache. See `` §6.33 for the
+> streaming-memory audit plan.
+
 ---
 
 ## 5. Data-flow paths (the four pipelines)
