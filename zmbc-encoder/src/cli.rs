@@ -21,13 +21,19 @@ pub(crate) enum Commands {
         /// spawns `ffmpeg` and `ffprobe` and auto-detects
         /// width / height / framerate / pixel format / audio.
         /// Audio is encoded in-process via `flacenc`.
+        ///
+        /// Repeatable: pass multiple files to concatenate them into one
+        /// `.zmbc` output (--concat equivalent). Each input starts a new
+        /// GOP with a forced keyframe. All inputs must share the same
+        /// framerate, audio params, and pixel format — the encoder
+        /// probes every input up front and hard-rejects mismatches.
         #[arg(
             short = 'V',
             long = "from-video",
             value_name = "VIDEO",
             conflicts_with = "input"
         )]
-        from_video: Option<String>,
+        from_video: Vec<String>,
 
         /// Flat binary of size-prefixed ZMBV zlib chunks (legacy / advanced;
         /// used by unit tests). Each chunk is `[u32 LE size][payload]`.

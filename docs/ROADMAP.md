@@ -128,7 +128,7 @@ Gated on no external resources; pick up as time permits.
 
 ### 6.11 Web player code deduplication
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] — Priority: Medium
 
 `zmbc-web-player-simple/src/decoder.ts` and
 `zmbc-web-player/src/decoder.ts` are near-identical copies (~600 lines
@@ -532,7 +532,7 @@ For v1 files, replace "Per GOP (max-over-GOPs):" with a single "(v1 uniform — 
 
 ### 6.32 Produce one-file videos from multi-file captures (`--concat`)
 
-**Status:** [ ] open — Priority: Medium — **Project goal** (stated in
+**Status:** [x] — Priority: Medium — **Project goal** (stated in
 README, SPEC §1, ARCHITECTURE §1)
 
 Some captures span multiple files (e.g., a multi-part demo recorded
@@ -592,14 +592,78 @@ possible follow-up if real captures need it.
 - **C. Container-level chaining** — a footer pointer to the next
   file's path/URL. Rejected for now: embedded paths/URLs go stale,
   add a parser attack surface, and external playlists (B) cover the
-  same need at the right layer.
+  same need at the right layer.**Cross-references:** §6.34 (per-GOP dimensions — the format change
+that unblocked this; landed `9a772b2`) · §5 (Cloudflare deployment
+— playlist manifests, if ever needed, are static JSON served
+alongside `.zmbc` files) · §6.9 (web player browse-and-watch —
+where a sequence/playlist UI would live) · §6.11 (web player code
+dedup — any playlist feature belongs in the shared decoder, not
+duplicated).
 
-**Cross-references:** §6.34 (per-GOP dimensions — the format change
-that unblocked this; landed `9a772b2`) · §5 (Cloudflare deployment —
-playlist manifests, if ever needed, are static JSON served alongside
-`.zmbc` files) · §6.9 (web player browse-and-watch — where a
-sequence/playlist UI would live) · §6.11 (web player code dedup —
-any playlist feature belongs in the shared decoder, not duplicated).
+**Resolution (2026-07-16):** CLI repeatable `--from-video`
+(`cli.rs::Commands::Pack::from_video: Vec<String>` + repeatable
+clap `Vec<String>` arg) plumbs N inputs through the streaming
+encoder (`streaming.rs::run_encode_from_video(video_paths:
+&[String], …)`). All N inputs are `ffprobe`'d upfront and passed
+to `main.rs::pub(crate) fn validate_concat_inputs(
+  probes: &[crate::ffmpeg::VideoProbe],
+  input_paths: &[String],
+) -> Result<(), String>` for exact-rational framerate + pixel
+format + audio (codec/rate/channels, when present) hard
+validation per the rules above — errors name the offending input
+by 1-based index AND file path so the user fixes the right source.
+The per-video streaming loop spawns one ffmpeg pipe per input and
+the per-frame accumulator flows naturally across input boundaries;
+each input boundary forces a new keyframe GOP (the first frame of
+each GOP is always a keyframe in the ZMBZ codec), so the per-GOP
+FLAC/Opus stream self-bounds at every input boundary and the
+encoded `.zmbc` is gap-free. Test coverage landed in two layers:
+
+- 12 unit tests in `zmbc-encoder/src/main.rs`'s
+  `#[cfg(test)] mod validate_concat_tests` (table-driven; no
+  ffmpeg dependency — synthetic `VideoProbe`s constructed
+  directly in-Rust). Covers both the success axes (empty + 1- +
+  2-element slices, identical probes) and every individual
+  rejection axis (pixel format, framerate num + den as separate
+  branches, ambiguous rational collapser `50/1` vs `5012/100`,
+  has_audio, audio sample rate, audio channels, audio codec), plus
+  a 3-input batch mismatch-at-second-input case (asserts the
+  1-based 1/2/3 index naming) and an internal-invariant violation
+  test (`probes.len() != input_paths.len()`).
+- 3 e2e tests in `zmbc-encoder/tests/e2e_concat_multi_input.rs`
+  gated on `ffmpeg` + `ffprobe` + `cargo` availability via the
+  same pattern as the other `tests/e2e_*.rs` files: a happy path
+  (`frame_count = a.frames + b.frames` for two compatible clips),
+  a framerate-mismatch reject (`bin exits non-zero, stderr
+  contains "framerate"`), and a pixel-format-mismatch reject
+  (`bin exits non-zero, stderr contains "pixel format"`).
+
+**Limitations vs. the bullet above:**
+
+- **Audio bit depth is NOT validated.** `VideoProbe` doesn't carry
+  an `audio_bits_per_sample` field today (audio bit depth is
+  sourced from the FLAC/Opus STREAMINFO inside
+  `extract_per_frame_flac`, not from ffprobe's stream listing),
+  so a 16-bit ↔ 24-bit batch slips through this validator
+  silently. `validate_concat_inputs`'s doc-comment calls this gap
+  out. Follow-up: extend `VideoProbe` with
+  `audio_bits_per_sample: Option<u8>`, populate it in
+  `ffprobe_video`, and add a `audio_bits_per_sample` branch to
+  `validate_concat_inputs`.
+- **Resolution mismatch is also covered by `validate_concat_inputs`.**
+  Width/height are V1-header-global (the 40-byte header stores one width/height which V1 readers treat as authoritative; §6.34's per-GOP `gop_width` / `gop_height` are emitted alongside every GOP but ignored by V1 decoders),
+  so a 320×200 vs 640×400 batch is rejected with a `dimensions`
+  stderr line. Two unit tests cover each axis
+  (`width_mismatch_rejects`, `height_mismatch_rejects`).
+
+`zmbc-encoder/src/streaming.rs`'s module-level docs collapsed the
+duplicated `1. **Probe + palette**` numbered list into a clean
+1-5 sequence while pointing new readers at `validate_concat_inputs`.
+Wire format unchanged: concat is a runtime concern, not a parser
+change — the header still stamps a single width/height/
+framerate/audio block, the per-GOP index still serves one byte
+per GOP, and the whole-stream CRC-32C covers `header ++ every
+GopBlock` exactly as it does today.
 
 ### 6.33 Audit streaming decode path: verify frame-by-frame, not bulk-GOP decompress into memory
 
