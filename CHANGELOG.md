@@ -15,6 +15,20 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **Opus audio codec** (`5aa74d5`) — `--audio-codec opus --opus-bitrate N`
+  on `pack` (default remains FLAC); `AudioCodec::Opus` in the header;
+  decode support in the desktop and web players.
+- **Per-GOP dimensions** (`9a772b2`) — GOPBlock lead-in grew 27 → 32 bytes:
+  `gop_width` / `gop_height` (`u16 LE`) + `gop_par` (`u8`, `0xFF` = inherit
+  from header). A single `.zmbc` can now carry mid-stream resolution /
+  PAR switches (§6.34); groundwork for encode-time concatenation of
+  multi-file captures (§6.32).
+- **Compression-level flags** (`a9b3731`) — `--zlib-level` / `--zstd-level`
+  plumbed through every encode path (previously ignored); fixed dead
+  encoder in `encode_one_gop`.
+- **Batch-encode script upgrades** — `scripts/zmbc-encode.sh` runs jobs in
+  parallel (`$(nproc)`), `--kfN` GOP-size variants (64/128/256), `--opus`
+  variants, per-GOP audio size breakdown in reports.
 - **`VERSIONING.md`** — formal versioning policy document defining SemVer 2.0
   usage, crate vs. wire-format version independence, workspace lockstep
   releasing, and pre-1.0 milestone track.
@@ -35,6 +49,9 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Changed
 
+- **Audio GOP assembly** (`9a772b2`) — `to_vec()` clones replaced with
+  `Vec::split_off()` reverse-extraction in `new_flac` / `new_opus`; peak
+  encode memory for audio drops from ~2× to ~1× GOP PCM.
 - **docs:** All ASCII art diagrams in `ARCHITECTURE.md` (7) and `FORMAT.md` (8)
   converted to Mermaid (`packet-beta`, `graph`, `flowchart`, `block`).
 - **format:** Changed on-disk magic bytes from `ZMBZ` → `ZMBC` to align

@@ -1,0 +1,54 @@
+# Contributing to ZMBC
+
+Thanks for your interest! This is a pre-1.0 project — the wire format is
+still redefined in place — so please open an issue to discuss anything
+non-trivial before investing significant effort.
+
+## Setup
+
+- **Rust** — the toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml)
+  (currently 1.97.0); `rustup` picks it up automatically.
+- **ffmpeg ≥ 4.x with the `zmbv` codec** (encoder ingest only):
+
+  ```bash
+  ffmpeg -codecs 2>/dev/null | grep -i zmbv   # must list "zmbv"
+  ```
+
+- Optional, web player only: `wasm-pack` ≥ 0.12 and Node ≥ 18.
+
+## Before you push
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets
+cargo test --workspace
+```
+
+The repo also has guard scripts that CI / hooks enforce:
+
+- [`scripts/check-doc-drift.sh`](scripts/check-doc-drift.sh) — wire-format
+  constants in the Rust sources must be mentioned in
+  `docs/FORMAT.md` / `docs/ARCHITECTURE.md` / `docs/ROADMAP.md`.
+- [`scripts/check-mermaid.sh`](scripts/check-mermaid.sh) — Mermaid diagrams
+  must render on GitHub (contiguous `packet-beta` bit ranges, valid types).
+- [`scripts/large-fixture-guard.sh`](scripts/large-fixture-guard.sh) — never
+  commit files over 50 MiB; keep generated fixtures small.
+
+## Documentation moves with the code
+
+A change to the container or codec is not complete until
+[`docs/FORMAT.md`](docs/FORMAT.md) (byte-level spec) and, where relevant,
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) are updated in the same
+commit — the doc-drift guard exists to enforce this culture.
+
+## Licensing
+
+By contributing, you agree to license your work under the project's dual
+**MIT / Apache-2.0** terms ([LICENSE-MIT](LICENSE-MIT),
+[LICENSE-APACHE](LICENSE-APACHE)).
+
+## Conduct & security
+
+- Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+- Security vulnerabilities: report privately per [SECURITY.md](SECURITY.md) —
+  do **not** open a public issue.

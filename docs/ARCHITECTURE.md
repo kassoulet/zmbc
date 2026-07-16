@@ -2,9 +2,10 @@
 
 > The single picture of how the system hangs together. Aimed at engineers
 > onboarding. For the wire-format byte-by-byte details see
-> [`docs/FORMAT.md`](docs/FORMAT.md); for the rules / requirements see
-> [`SPEC.md`](SPEC.md); for the live point-in-time task list see
-> ``; for the project intro see [`README.md`](README.md).
+> [`FORMAT.md`](FORMAT.md); for the rules / requirements see
+> [`SPEC.md`](../SPEC.md); for the live point-in-time task list see
+> [`ROADMAP.md`](ROADMAP.md); for the project intro see
+> [`README.md`](../README.md).
 
 ---
 
@@ -27,6 +28,7 @@ The architecture is intentionally narrow:
 | A CRC-32C per GOP + a whole-stream CRC-32C | Trust TCP / TLS / external `.sha256` sidecars for integrity |
 | A seekable footer index for range-request streaming | Charge consumers a full-file download |
 | Range-request streaming in the browser player | Run a server at point of decode |
+| Encode-time concatenation of multi-file captures into one `.zmbc` (per-GOP dimensions absorb resolution switches) | Chain separate files at playback time or require playlist sidecars for multi-part captures |
 | Native Rust + `wasm-bindgen` for the web player | Ship a Matroska / EBML parser to Wasm |
 
 The non-goals list is part of the architecture — by rejecting chroma
@@ -56,7 +58,9 @@ different codecs live in it** and they are NEVER to be confused:
  that a legacy capture still decodes.
 - **We do not re-encode it** into the new container (see §2.2). It would
  violate state-isolation rules to put a stateful-zlib bitstream inside
- a stateless-frame container.### 2.2 `zmbz` — the new planar+zstd codec (encode + decode)
+ a stateless-frame container.
+
+### 2.2 `zmbz` — the new planar+zstd codec (encode + decode)
 
 - Lives in **`zmbc-core/src/{decode.rs, encode.rs}`** as `ZmbzDecoder` / `ZmbzEncoder` (renamed from the historical `ZmbvDecoder` / `ZmbvEncoder` in the §8.4 naming audit). Container types (`ZmbzHeader`, `ZmbzReader`, `ZmbzIndex`, `ZmbzError`) carry symmetric `Zmbc*` re-exports (`ZmbcHeader`, `ZmbcReader`, `ZmbcIndex`, `ZmbcError`) for the container layer. Codec types (`ZmbzDecoder`, `ZmbzEncoder`) use the `Zmbz` prefix directly (no `Zmbc*` alias — the codec layer stays under `zmbz`).
 - The "z" stands for "planar+zstd" but the codec spec is actually more
@@ -135,7 +139,7 @@ sequence of `GOPBlock`s (one per GOP, each carrying keyframe + N − 1
 deltas inside a single 32-byte-lead-in container with one continuous
 FLAC audio stream), then an optional per-GOP footer seek index. No
 chunks, no boxes, no matryoshka layers. The full byte layout is in
-[`docs/FORMAT.md`](docs/FORMAT.md) under **GOP Block Layout — exactly
+[`docs/FORMAT.md`](FORMAT.md) under **GOP Block Layout — exactly
 one `GOPBlock` per GOP**; at the architecture level only the
 **boundaries** matter:
 
@@ -460,7 +464,7 @@ definition a bug, not a style issue.
 - **Per-GOP CRC-32C** is mandatory, refined in O.9b).
  It is verified at the GOP boundary over the byte domain
  `gop_video_payload ‖ gop_audio_payload` — one uniform CRC per GOP
- (see [`docs/FORMAT.md`](docs/FORMAT.md) §Parser Safety). A mismatch
+ (see [`docs/FORMAT.md`](FORMAT.md) §Parser Safety). A mismatch
  is a hard read error, never a warning.
 - **Whole-stream CRC-32C** is mandatory when the footer is present.
  `SeekableZmbcReader::new` recomputes and rejects on mismatch.
@@ -473,7 +477,7 @@ definition a bug, not a style issue.
  (pal8 keyframes only). Per-delta opcode-stream bytes are bounded
  by **`framebuffer_size × 4`** — the worst-case ~3× bppb=1 per-pixel
  XOR plus 1× headroom for raw-block fallbacks (see
- [`docs/FORMAT.md`](docs/FORMAT.md) §Parser Safety for the formal
+ [`docs/FORMAT.md`](FORMAT.md) §Parser Safety for the formal
  derivation). Both the legacy `FrameBlock::read` path and the new
  `GopUnit`-via-`read_gop` path cleanup — superseded by `GopBlock`)
  reject sizes exceeding remaining file bytes.
@@ -559,14 +563,14 @@ The web player pipeline is shipped but the live deployment
 
 If you just landed in the repo and want to understand it, read in this order:
 
-1. **[README.md](README.md)** — what this project is, why it exists,
+1. **[README.md](../README.md)** — what this project is, why it exists,
  quick install + run.
-2. **[SPEC.md](SPEC.md)** — the rules + the requirements.
+2. **[SPEC.md](../SPEC.md)** — the rules + the requirements.
 3. **[ARCHITECTURE.md](ARCHITECTURE.md)** (this file) — the system
  structure + data flows.
-4. **[docs/FORMAT.md](docs/FORMAT.md)** — the byte-by-byte container
+4. **[docs/FORMAT.md](FORMAT.md)** — the byte-by-byte container
  spec.
-5. **[zmbc-core/src/lib.rs](zmbc-core/src/lib.rs)** — the public
+5. **[zmbc-core/src/lib.rs](../zmbc-core/src/lib.rs)** — the public
  surface area of the crate that everything depends on.
 6. **** — what still needs doing.
 

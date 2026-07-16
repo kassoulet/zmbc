@@ -6,6 +6,8 @@ Build a high-fidelity playback engine for classic 90s demoscene captures. The pl
 
 The final platform will be a zero-dependency WebAssembly/WebGL deployment pipeline that supports arbitrary legacy video outputs via a custom flat-binary stream format (`.zmbc`). A web-based player will be available via Cloudflare Pages.
 
+The pipeline additionally targets **one-file archival of multi-file captures**: N source segments (e.g., a multi-part DOSBox `.avi` recording) are concatenated at encode time into a single `.zmbc`, with per-GOP dimensions representing resolution changes between segments. Because framerate and audio parameters are header-global, all segments must share the same exact rational framerate and audio configuration — validated at encode time, failing fast on any mismatch.
+
 The project follows a localized, phased approach: launching with a native desktop prototyping environment before cross-compiling the stable core decoder logic into a zero-dependency WebAssembly/WebGL deployment pipeline.
 
 ## 2. Core Architecture Concept

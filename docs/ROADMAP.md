@@ -918,7 +918,7 @@ comment section lives).
 
 ### 6.31 Add memory estimation to encoding report
 
-**Status:** [ ] open — Priority: Low — Nice-to-have
+**Status:** [ ] open — Priority: Low — Nice-to-have. **Depends on §6.34 + §6.35** for accurate per-GOP memory estimation when those flags are set; falls back to header-only estimate for v1 files.
 
 The `pack --report` output currently shows file-space breakdown
 (container/video/audio bytes + %) but does not estimate the memory
@@ -929,32 +929,44 @@ know whether the decoder will fit in available RAM.
 **Action:**
 - Estimate the peak memory usage for decompression + playback based
   on the file's header parameters and GOP structure.
+- For v1 files (no bits 2/3/4 set): single estimate from header.
+- For v2+ files (any of bits 2/3/4 set): piecewise max-over-GOPs,
+  consuming per-GOP fields emitted by §6.34 (`gop_width`,
+  `gop_height`, `gop_par`) and §6.35 (`gop_framerate_*`,
+  `gop_audio_*`).
 
 **Components to account for:**
 
 | Component | Formula | Notes |
 |---|---|---|
 | **Decoder state** | `ZmbzDecoder` struct size + internal scratch buffers | Small (~few KB); can derive from the pixel-format / dimensions. |
-| **Keyframe decompress buffer** | `keyframe_decompressed` bytes | Explicit field in the GOP lead-in. |
+| **Keyframe decompress buffer** | `max(keyframe_decompressed)` across GOPs | Explicit field in the GOP lead-in. |
 | **GOP video payload** | max `gop_video_compressed` across all GOPs | Compressed stream held in memory during decode. |
-| **Decoded frame RGBA** | `width × height × 4` (always RGBA8888 output) | One full-resolution frame in the front buffer (always resident). |
-| **GOP cache front** | `width × height × 4 × K` (max GOP size) | The front buffer caches one GOP's worth of decoded RGBA frames for O(1) advance. K = `keyframe_interval` or actual max frame_count across GOPs. |
+| **Decoded frame RGBA** | `max(gop_w × gop_h × 4)` across GOPs, OR `header.w × header.h × 4` for v1 | One full-resolution frame in the front buffer (always resident). |
+| **GOP cache front** | `max(gop_w × gop_h × 4 × gop_frame_count)` across GOPs | The front buffer caches one GOP's worth of decoded RGBA frames for O(1) advance. K = `keyframe_interval` or actual max frame_count across GOPs. |
 | **GOP cache back** | same as front | Back buffer for double-buffered background decode. Only allocated when a background decode is in flight. |
-| **Audio ring buffer** | `sample_rate × channels × bytes_per_sample × 10` (10 s cap) | Bounded by `cpal`'s negotiated output rate. |
+| **Audio ring buffer** | per-GOP `gop_audio_sample_rate × gop_audio_channels × gop_audio_bits_per_sample / 8 × 10` (10 s cap), max across GOPs | Bounded by `cpal`'s negotiated output rate. For v1: single value from header. |
 | **Footer index** | `num_gops × 4` bytes | Small; loaded eagerly by the seekable reader. |
 
 **Output format (add to the report's summary section):**
 
 ```
 Estimated peak decode memory:
-  Frame RGBA:        N.N MiB  (width × height × 4)
-  GOP cache front:   N.N MiB  (width × height × 4 × K)
-  GOP cache back:    N.N MiB  (same, if double-buffered)
-  Audio ring buffer: N.N MiB  (rate × ch × bps × 10 s)
-  Decoder scratch:   N.N MiB  (keyframe buffer + intermediate)
-  ─────────────────────────
-  Total:             N.N MiB
+  Per GOP (max-over-GOPs):
+    Frame RGBA:          N.N MiB  (gop_w × gop_h × 4)
+    GOP cache front:     N.N MiB  (gop_w × gop_h × 4 × gop_frame_count)
+    GOP cache back:      N.N MiB  (same, if double-buffer enabled)
+    Audio ring buffer:   N.N MiB  (gop_sr × gop_ch × bps × 10s)
+    Decoder scratch:     N.N MiB  (keyframe buffer + intermediate)
+    ─────────────────────────────
+    Worst-GOP total:     N.N MiB  (at gop_idx=N, driver={gop_w×h | gop_frame_count | gop_audio_sr})
+  Footer index:          N.N MiB  (num_gops × 4)
+  Wasm binary overhead:  ~1-2 MiB (note only, for web player)
+  ─────────────────────────────
+  Peak:                  N.N MiB
 ```
+
+For v1 files, replace "Per GOP (max-over-GOPs):" with a single "(v1 uniform — header × keyframe_interval):" line so the format stays valid across both file kinds.
 
 **Implementation notes:**
 - The encoder already has access to `keyframe_interval`, GOP counts,
@@ -965,11 +977,20 @@ Estimated peak decode memory:
 - For the web player, the Wasm heap must hold the WASM binary itself
   (~1–2 MiB for `zmbc-core` compiled to wasm) plus the decoder
   state. This is harder to estimate statically and may warrant a
-  separate note.
+  separate note.- §3.3's existing e2e fixtures with VFR rows at 5012/100 fps
+  exercise the read path's per-GOP framerate (i.e. validate that
+  `gop_pcm_offsets` resolves to a closed-form under a uniform
+  capture). An explicit unit test on `report::build_memory_estimate`
+  pins the per-GOP max-over-GOPs selection (the worst-GOP choice
+  is stable across `kfi_override` permutations and §3.3's 13
+  fixture rows).
 
-### 6.32 Think about multiple-file videos
+**Cross-references:** §6.34 (per-GOP dimensions required for accurate GOP-cache-front term) · §6.35 (per-GOP framerate + audio params required for accurate audio-ring + GOP-cache terms) · §6.33 (decoder-side memory formula in §4.1 ARCHITECTURE.md should agree with encoder-side report) · §4.1 (peak-decoding-memory formula in ARCHITECTURE.md updates piecewise-max).
 
-**Status:** [ ] open — Priority: Low — Exploration / design
+### 6.32 Produce one-file videos from multi-file captures (`--concat`)
+
+**Status:** [ ] open — Priority: Medium — **Project goal** (stated in
+README, SPEC §1, ARCHITECTURE §1)
 
 Some captures span multiple files (e.g., a multi-part demo recorded
 across several `.avi` segments, or a CD-ROM era game split across
@@ -977,72 +998,65 @@ discs). The current pipeline treats each file as an independent
 `.zmbc` archive — there's no concept of "these three files are
 one logical video."
 
-**Design questions to resolve:**
+**Committed direction: approach A — encode-time concatenation.**
+An earlier revision of this entry recommended approach B (playlist
+manifest) because concatenation was blocked on all frames sharing
+the header-global `width`/`height`. That blocker was removed by
+**§6.34 per-GOP dimensions** (commit `9a772b2`): each GOPBlock now
+carries its own `gop_width`/`gop_height`/`gop_par`, so N inputs of
+differing resolution can legally coexist in one file. Encode-time
+concat solves the problem at the root — one `.zmbc` per logical
+video — for every player (desktop, wasm, web) with **zero playback
+changes**: no cross-file gapless prefetch, no service-worker
+preloading, no playlist chaining.
 
-1. **What does "multi-file" mean for this project?**
-   - **Split source → one output:** Concatenate N source `.avi` files
-     into a single `.zmbc` during encoding.
-   - **Split output:** Produce N `.zmbc` files with gapless metadata
-     so the player can chain them seamlessly (e.g., `part1.zmbc` →
-     `part2.zmbc`).
-   - **Playlist / manifest:** A `.json` file listing N `.zmbc` files
-     that form a sequence — the web player's existing `manifest.json`
-     could be extended to support ordered sequences.
+**Design:**
 
-2. **Gapless playback across file boundaries.** If the output is
-   split, the player needs to pre-buffer the first GOP of file N+1
-   while playing the last GOP of file N. The desktop player's GOP
-   cache already double-buffers; extending it across file handles
-   is a new problem.
+- CLI: `zmbc-encoder pack --concat a.avi b.avi c.avi -o out.zmbc`
+  (or equivalently a repeatable `--from-video`). Inputs are decoded
+  and fed sequentially into one GOP stream.
+- Each input starts a **new GOP with a forced keyframe** — already
+  mandatory at resolution-switch points per §6.34, and it makes
+  segment joins seekable for free.
+- The footer index and whole-stream CRC-32C are computed over the
+  concatenated stream exactly as today; nothing in the wire format
+  changes.
+- Audio continuity is inherent: the per-GOP FLAC/Opus stream is
+  self-contained, so a join at a GOP boundary is gapless, and the
+  header's exact rational framerate keeps frame timing drift-free
+  across segments.
 
-3. **Container metadata for chaining.** A multi-file `.zmbc` set
-   could use:
-   - A header flag or reserved byte indicating "continued in
-     next file"
-   - A trailer pointer to the next file's path/URL
-   - An external playlist format (JSON, m3u8-like)
+**Hard validation (fail fast, no silent coercion):** framerate and
+audio parameters remain **header-global**, so the encoder MUST probe
+every input up front and reject the batch on any mismatch, naming
+the offending file and parameter:
 
-4. **Audio continuity.** The per-GOP FLAC stream is self-contained;
-   a split at a GOP boundary is inherently gapless for audio. The
-   header's exact rational framerate means frame timing stays
-   correct across files without drift.
+- Framerate: exact rational match on `num/den` — NOT float-equal
+  (`5012/100` ≠ `50/1`).
+- Audio: codec, sample rate, channel count, bit depth must all match.
+- Pixel format must match (it is header-global too).
 
-5. **Web player implications.** The browser player fetches `.zmbc`
-   files via range requests. A multi-file sequence would need to
-   fetch the next file while the current one finishes — doable
-   with a preload `<link>` or a service worker, but adds complexity.
+Resampling / format-normalizing mismatched inputs is an explicit
+**non-goal for the first cut** — the ffmpeg ingest stage makes it a
+possible follow-up if real captures need it.
 
-**Candidate approaches (not mutually exclusive):**
-
-- **A. Concatenate at encode time** — the batch script already
-  processes multiple inputs; adding a `--concat` flag that feeds
-  them sequentially into one `.zmbc` is the simplest solution.
-  Limitation: the concatenation is final; you can't split the
-  result back into original files.
+**Documented alternatives — not planned unless concrete demand:**
 
 - **B. Playlist manifest for the web player** — extend
-  `manifest.json` with a `"sequence"` key listing ordered
-  `.zmbc` URLs. The player appends GOPs from the next file
-  when approaching the end of the current one. Minimal
-  container changes; purely a player/UI feature.
+  `manifest.json` with a `"sequence"` key of ordered `.zmbc` URLs.
+  Now positioned as a curation/gallery feature (§6.9 territory),
+  not a continuity mechanism.
+- **C. Container-level chaining** — a footer pointer to the next
+  file's path/URL. Rejected for now: embedded paths/URLs go stale,
+  add a parser attack surface, and external playlists (B) cover the
+  same need at the right layer.
 
-- **C. Container-level chaining** — add an optional 32-bit
-  `next_file_offset` or `next_file_url_length` field to the
-  footer. Lets standalone players follow the chain without
-  an external manifest. Increases container complexity for
-  a rare use case.
-
-**Recommendation:** Start with **B** (playlist manifest) — it works
-with today's container format, reuses the existing web player's
-`manifest.json`, and doesn't require format changes. Approach **A**
-(encode-time concat) is a good follow-up for the batch script.
-Approach **C** should wait until there's concrete demand.
-
-**Cross-references:** §5 (Cloudflare deployment — playlist manifests
-are static JSON served alongside `.zmbc` files) · §6.9 (web player
-browse-and-watch — the manifest is already the entry point) ·
-§6.11 (web player code dedup — a playlist feature should be
-implemented once in the shared decoder, not duplicated).
+**Cross-references:** §6.34 (per-GOP dimensions — the format change
+that unblocked this; landed `9a772b2`) · §5 (Cloudflare deployment —
+playlist manifests, if ever needed, are static JSON served alongside
+`.zmbc` files) · §6.9 (web player browse-and-watch — where a
+sequence/playlist UI would live) · §6.11 (web player code dedup —
+any playlist feature belongs in the shared decoder, not duplicated).
 
 ### 6.33 Audit streaming decode path: verify frame-by-frame, not bulk-GOP decompress into memory
 
@@ -1218,8 +1232,7 @@ multiple files (losing the continuous-playback experience).
 **Format versioning:**
 - This is a **container-breaking** change — old decoders cannot parse
   per-GOP dimensions.  Bump the header version byte to `Version 2` OR
-  add a new `HeaderFlags::PER_GOP_DIMENSIONS` bit (bit 1, currently
-  reserved).  The flag approach is preferred: a v1 decoder sees the
+  adda new `HeaderFlags::PER_GOP_DIMENSIONS` bit (bit 2, currently reserved; bit 0 is `FLAG_FOOTER_INDEX_PRESENT`, bit 1 is `FLAG_METADATA_PRESENT` per `zmbc-core/src/header.rs` lines 247-280).  The flag approach is preferred: a v1 decoder sees the
   unknown flag bit and hard-rejects per `docs/FORMAT.md` §Spec Notes E2
   (reserved bits are not forward-compatible), which is the correct
   behaviour — better a clean error than silently corrupted playback.
@@ -1272,8 +1285,9 @@ multiple files (losing the continuous-playback experience).
   buffer at `gop_width × gop_height × bppb` (transient, dropped after
   decode).
 
-**Cross-references:** §6.32 (multi-file video exploration — the
-preceding design discussion that motivated this entry) · §6.33
+**Cross-references:** §6.32 (one-file videos from multi-file captures
+— the design discussion that motivated this entry; per-GOP dimensions
+in turn unblocked its `--concat` direction) · §6.33
 (streaming-memory audit — per-GOP dimensions affect the cache size
 calculation) · `docs/FORMAT.md` (GOP lead-in layout — the new fields
 must be added to the byte-level spec) · `docs/ARCHITECTURE.md` §4
@@ -1282,12 +1296,366 @@ must be updated).
 
 ---
 
+### 6.35 Per-GOP framerate + audio params: support VFR + writer-side uniformity auditing
+
+**Status:** [ ] open — Priority: High — Container-breaking format change. **Companion to §6.34 (per-GOP dimensions).** Required prereq for accurate §6.31 (memory estimation) and §3.3 piecewise-floor audio PCM verification.
+
+A v1 `.zmbc` header holds `framerate`, `audio_codec`, `audio_channels`,
+`audio_sample_rate`, `audio_bits_per_sample` once for the whole file.
+R.8 lockstep audio math (`cumulative_samples(n+1) − cumulative_samples(n)`)
+is derived from header-level fields, so a VFR capture silently
+mis-attributes audio frames to video frames — every per-frame PCM
+boundary loses precision. Mixed-input stitching (§6.32 `--concat` path)
+needs per-GOP audio params as an audit field to verify the writer's
+resample-to-common-rate contract; without them, a writer bug that lets
+a non-conforming GOP slip through is invisible to `verify`.
+
+**Wire format change — extended GOP lead-in:**
+
+The 27-byte GOP lead-in extends via §6.34's 5-byte dimensions block
+(when `PER_GOP_DIMENSIONS` is set) and a 15-byte §6.35 block (when
+`PER_GOP_FRAMERATE` or `PER_GOP_AUDIO` is set). No sentinels — every
+field carries a real value, allowing uniform files to repeat the
+header's value verbatim across every GOP.
+
+| Field | Location | Size | Notes |
+|---|---|---|---|
+| `gop_framerate_num` | GOP lead-in (§6.35 block) | u32 LE | Per-GOP framerate numerator. Uniform: copy of `header.framerate.num`. |
+| `gop_framerate_den` | GOP lead-in (§6.35 block) | u32 LE | Per-GOP framerate denominator. Uniform: copy of `header.framerate.den`. |
+| `gop_audio_codec` | GOP lead-in (§6.35 block) | u8 | Per-GOP `AudioCodec` enum. Uniform: copy of `header.audio_codec`. |
+| `gop_audio_channels` | GOP lead-in (§6.35 block) | u8 | Per-GOP channel count. Uniform: copy of `header.audio_channels`. |
+| `gop_audio_sample_rate` | GOP lead-in (§6.35 block) | u32 LE | Per-GOP sample rate (Hz). Uniform: copy of `header.audio_sample_rate`. |
+| `gop_audio_bits_per_sample` | GOP lead-in (§6.35 block) | u8 | Per-GOP bit depth (8/16/24/32). Uniform: copy of `header.audio_bits_per_sample`. |
+
+**HeaderFlags bit assignments** (verified against `zmbc-core/src/header.rs` line 247-280):
+
+| Bit | Constant | Status |
+|---|---|---|
+| 0 | `FLAG_FOOTER_INDEX_PRESENT` (`0x01`) | taken |
+| 1 | `FLAG_METADATA_PRESENT` (`0x02`) | taken |
+| 2 | `FLAG_PER_GOP_DIMENSIONS` (`0x04`) | **new — §6.34** (corrects §6.34's stale "bit 1" claim; bit 1 is `FLAG_METADATA_PRESENT`). Module-level `pub const u8 = 0x04` in `zmbc-core/src/header.rs` beside the existing `FLAG_FOOTER_INDEX_PRESENT` / `FLAG_METADATA_PRESENT`. The `HeaderFlags` struct gains a `PER_GOP_DIMENSIONS: Self` instance const (mirroring the existing `FOOTER_PRESENT` / `METADATA_PRESENT` style — the `_PRESENT` suffix lives on the module-level `FLAG_*` constant, NOT duplicated on the struct const) plus `has_per_gop_dimensions` / `with_per_gop_dimensions` helpers. |
+| 3 | `FLAG_PER_GOP_FRAMERATE` (`0x08`) | **new — §6.35**. Same naming pattern: module `pub const FLAG_PER_GOP_FRAMERATE: u8 = 0x08`; `HeaderFlags::PER_GOP_FRAMERATE` instance const + `has_per_gop_framerate` / `with_per_gop_framerate` helpers (matches the existing `has_footer_index` / `with_footer_index` style — verb-then-noun). |
+| 4 | `FLAG_PER_GOP_AUDIO` (`0x10`) | **new — §6.35**. Same naming pattern: module `pub const FLAG_PER_GOP_AUDIO: u8 = 0x10`; `HeaderFlags::PER_GOP_AUDIO` instance const + `has_per_gop_audio` / `with_per_gop_audio` helpers. |
+| 5-7 | — | reserved for future |
+
+> **Bit-3 disambiguation (§6.15 vs §6.35):** §6.15's `INNER_FLAG_SKIP_FRAME`
+> (`0x08`) lives in the **decompressed inner-ZMBV chunk header byte**
+> (per-delta-frame; `pub const` in `zmbc-core/src/decode.rs:INNER_FLAG_SKIP_FRAME`),
+> *distinct* from §6.35's `FLAG_PER_GOP_FRAMERATE` (`0x08`) which lives in
+> the **outer `.zmbc` header flag byte** (`zmbc-core/src/header.rs`). Both
+> share the `0x08` value but occupy different positions in the wire format
+> — no collision.
+
+**Lead-in byte sizes (interpretation (A)):**
+
+| Active flags | Lead-in bytes |
+|---|---|
+| v1 — none of bits 2/3/4 | 27 |
+| §6.34 only (bit 2) | 32 |
+| §6.35 only (bit 3 or bit 4) | 42 |
+| §6.34 + §6.35 (any combination) | 47 |
+
+**Interpretation (A) lock-in:** When ANY of bits 3/4 is set, the FULL
+15-byte §6.35 block is emitted on every GOP — bits 3 and 4 do not
+individually gate sub-blocks. The bits are advisory metadata about
+writer capability (verified by `verify`); the layout is uniform
+whenever §6.35 is active. This matches interpretation (A) of the
+user's design choice ("always-present, no sentinels, real values") at
+the §6.35-block level. §6.34 retains its own bit-conditional 5-byte
+block separately.
+
+**R.8 lockstep A/V math migration:**
+
+`SeekableZmbcReader::gop_pcm_offsets: Vec<u64>` materialised during
+the existing eager `gop_stats()` scan (§6.33, audio split_off fixed
+2026-07):
+
+```
+gop_pcm_offsets[0] = 0
+gop_pcm_offsets[i+1] = gop_pcm_offsets[i]
+    + (gop[i].frame_count × gop[i].sample_rate × gop[i].den) / gop[i].num
+```
+
+`cumulative_samples(n)`: binary-search `gop_pcm_offsets` (log₂ num_gops)
+for GOP i, then within-GOP linear:
+
+```
+cumulative_samples(n) = gop_pcm_offsets[i]
+    + ((n - frame_idx_of_gop_i_start + 1)
+       × gop[i].sample_rate × gop[i].den) / gop[i].num
+```
+
+Cost: 8 bytes per GOP × num_gops (≤ 5 KiB on a 600-GOP capture).
+Re-uses §6.33's `gop_stats()` scan path; no double-parse.
+§3.3 audio-PCM-bit-exact tests (`4af90c9`) already pin the closed-form
+path; new tests pin piecewise behaviour under VFR rows.
+
+**`verify` subcommand invariant (audit, default-on):**
+
+```
+For each GOP:
+  if bit 3 (FRAMERATE) unset AND any GOP's framerate differs from header:
+    WARN: "Per-GOP framerate present without flag"
+  if bit 4 (AUDIO) unset AND any GOP's audio differs from header:
+    WARN: "Per-GOP audio present without flag"
+For each GOP (bit-set or not):
+  audit per-GOP audio fields for equality against header
+  mismatch → WARN
+```
+
+Mismatches are batched per-file: **one summary `eprintln!`
+line** always, plus a per-GOP `details` table printed **only when
+`verify --verbose` is set** — keeps a 1000-GOP capture's CI log
+readable. Exit code `1` on any mismatch (audit failure; matches
+`scripts/zmbc-encode.sh verify --dir`'s exit-0-on-pass +
+exit-1-on-any-fail semantic — POSIX reserves `2` for shell misuse
+which is not what's intended here). Default-on since the writer is
+contract-bound by the resample-to-common-rate rule.
+
+**Encoder-side contract:**
+
+The ffmpeg pipe in `zmbc-encoder/src/audio.rs` (or `streaming.rs`
+`run_encode_from_video`) resamples all input audio to a single common
+rate before any GOP is written. Per-GOP audio fields are emitted as
+verbatim copies of `header.audio_*` on every GOP. VFR inputs (e.g.
+ffmpeg `-vf fps=N` per-segment) pass through verbatim per GOP;
+`header.framerate` is the first GOP's value (writer-side convention).
+
+**Cross-references:** §3.3 (e2e fixtures must exercise bit 3 VFR +
+bit 4 audit + uniform + mixed combinations) · §6.34 (per-GOP
+dimensions — shared bit pattern, conditional 5-byte block) · §6.32
+(one-file videos via `--concat` — audit invariant applies across
+stitched inputs) · §6.33 (streaming-memory audit — `gop_pcm_offsets` reuses
+`gop_stats()` scan) · §4.1 / ARCHITECTURE.md (peak-decoding-memory
+formula becomes piecewise-max over GOPs) · docs/FORMAT.md GOP Block
+Layout (lead-in sizes 27/32/42/47) · `knowledge.md` (per-GOP
+timing/audio contract) · zmbc-core/src/header.rs `HeaderFlags` enum
+(lines 247-280) · zmbc-core/src/seekable.rs `gop_stats` (precompute
+hook) · zmbc-core/src/decode.rs `cumulative_samples` (rewrite to
+piecewise).
+
+**Doc-sync required in the §6.35 step-1 `docs:` commit:**
+- `docs/ARCHITECTURE.md` §4.1 peak-decoding-memory formula updates
+  from closed-form `header × K` to piecewise-max over GOPs;
+- `docs/FORMAT.md` GOP Block Layout table grows to show the
+  per-flag-combination lead-in sizes (27/32/42/47 bytes);
+- `docs/FORMAT.md` Spec Notes grows to describe bits 2/3/4 (DIMS /
+  TIME / AUDIO) in the `HeaderFlags` byte;
+- These land in `scripts/check-doc-drift.sh` as **new** drift-check
+  entries; the 42 existing v1 checks remain untouched and no v1
+  entry is removed. v2 constants are added on top of the v1 set.
+  The v2 constants guard the wire-format against silent regressions
+  in the per-flag lead-in size math:
+  `GOP_LEAD_IN_BASE = 27` (no per-GOP bits set),
+  `GOP_LEAD_IN_WITH_DIMS = 32` (§6.34 only — adds 5-byte block),
+  `GOP_LEAD_IN_WITH_FR_OR_AUDIO = 42` (§6.35 only — adds 15-byte
+  block; `WITH_TIME` and `WITH_AUDIO` reduce to the SAME byte count
+  because both append the full 15-byte §6.35 block under
+  interpretation (A) and never individually gate sub-blocks),
+  `GOP_LEAD_IN_FULL = 47` (§6.34 + §6.35).
+  **Each constant is the TOTAL lead-in bytes for ONE flag
+  combination; they are NOT additive** — adding `WITH_DIMS` (32)
+  and `WITH_FR_OR_AUDIO` (42) does not give `FULL` (47); the
+  47-byte total is a distinct field-layout counted separately
+  (`27 + 5 + 15` literally).
+- `knowledge.md` updates the per-GOP timing/audio contract line
+  to point at `/docs/ROADMAP.md#635`.
+
+#### Optimisation V1 — `SETTINGS_INHERIT_PREV` per-GOP flag for carry-forward from previous GOP
+
+**Design rationale.** A uniform file (e.g. 320×200 / 50 fps /
+48 kHz stereo FLAC) currently repeats the per-GOP fields verbatim
+across thousands of GOPs. A single flag-bit in the GOP lead-in's
+flags byte lets a GOP indicate "use the previous GOP's resolved
+per-GOP fields", saving on-disk block bytes for homogeneous streams
+without changing the reader's effective model. Note: this is an
+**OPTIMISATION** on top of interpretation A — the *effective*
+per-GOP state is unchanged (a reader that ignores the flag sees
+identical values either way); only the on-disk bytecode
+representation is shorter when the flag is set.
+
+**Bit assignment.** **Bit 1 (`0x02`)** of the GOP lead-in's existing
+flags byte at offset `0x00`. The GOP lead-in flags byte currently
+uses bit 0 (`FRAME_FLAG_KEYFRAME = 0x01`) and bit 2
+(`FRAME_FLAG_GOP_BLOCK = 0x04`); bits 1, 3, 4, 5, 6, 7 are all free
+today, and **bit 1 is the lowest free bit** — chosen over bit 5
+(an earlier-drafted candidate) to follow the "lowest-free-bit-first"
+convention used by §6.34 / §6.35. Bit 1 lives on a *different byte*
+than §6.15's `INNER_FLAG_SKIP_FRAME = 0x08` (which sits on the
+inner-ZMBV per-delta-frame chunk header byte at
+[`zmbc-core/src/decode.rs`](../zmbc-core/src/decode.rs), where it
+also occupies bit 3 of *that* byte — the same numeric bit, a
+different byte, no conflict); and must NOT be confused with §6.15's
+inner-chunk bit 1 (`HAS_PALETTE = 0x02` — the 768-byte palette patch
+flag for 8-bit content).
+
+**Inheritance semantics.** When `SETTINGS_INHERIT_PREV` (bit 1,
+`0x02`) is set on GOP `i`, the reader treats GOP `i`'s effective
+per-GOP fields (whichever sub-blocks §6.34 / §6.35 opt in to) as
+byte-identical to GOP `i - 1`'s resolved values. When clear, the
+reader parses the per-GOP fields normally. **Forced clear on GOP 0**
+(no previous GOP to inherit from — readers reject S_I_P SET on GOP 0
+with [`ZmbzError::GopTruncatedLeadIn`] extended or a new variant
+`ZmbzError::GopInheritPrevOnFirstGop`).
+
+**Distinction from `gop_par = 0xFF` sentinel.** The *existing*
+`gop_par = 0xFF` sentinel in §6.34 means "this *individual* `gop_par`
+field inherits from the **header**"; `SETTINGS_INHERIT_PREV` means
+"this *entire* per-GOP block (DIMS + FR + AUDIO as opted in) inherits
+from the **previous GOP**". They're orthogonal mechanisms: a GOP can
+have `gop_par = 0xFF` AND `S_I_P = clear` (carries the
+header-inherited `gop_par`), or `gop_par = real_value` AND
+`S_I_P = set` (skips ALL per-GOP fields including `gop_par`,
+its real value included).
+
+**Compatibility with §6.34 / §6.35 "interpretation A".** §6.34 /
+§6.35 describe per-GOP fields under "interpretation A: always-present
+real values". The S_I_P optimisation is an **optional encode-time
+optimisation**, NOT a contradiction: S_I_P *clear* ≡ the §6.34/§6.35
+literal "always present" wording holds outright; S_I_P *set* ≡ the
+§6.34/§6.35 *effective* state still holds (the reader resolves it
+on the fly), but the on-disk byte count is reduced. Documentation
+of the per-GOP fields under "interpretation A" applies to the
+EFFECTIVE state, not the on-disk bytecode representation.
+
+**Lead-in size table extension.** Extends the §6.35 table:
+
+| HeaderFlags bits  | S_I_P CLEAR | S_I_P SET |
+|-------------------|-------------|-----------|
+| none              | 27          | 27        |
+| DIMS only         | 32          | 27        |
+| AUDIO only        | 34          | 27        |
+| FR only           | 35          | 27        |
+| DIMS + AUDIO      | 39          | 27        |
+| DIMS + FR         | 40          | 27        |
+| AUDIO + FR        | 42          | 27        |
+| DIMS + FR + AUDIO | 47          | 27        |
+
+The 27-column also represents the GOP 0 case where S_I_P is forced
+clear but no per-GOP fields are gated. S_I_P SET on a file with no
+HeaderFlags bits set is meaningless (nothing to inherit from); see
+pitfall #5.
+
+**Reader state machine.** `SeekableZmbcReader` gains a private field
+holding `Option<ResolvedPerGopFields>`. In implementation it must
+be shared with the audio thread (which needs the current GOP's
+resolved audio params for A/V lockstep); the implementation PR
+picks between `Arc<Mutex<...>>` and `Arc<RwLock<...>>` — under no
+circumstances use `RefCell` (`RefCell` is `!Sync` and cannot be
+shared across threads; this was an early-draft error caught in
+design review). On `read_container_block` for the `Gop` variant,
+after the lead-in flags byte is read:
+- If `flags & 0x02 != 0` AND `last_resolved_per_gop.is_some()`:
+  copy the resolved fields; do NOT consume per-GOP block bytes
+  from the lead-in.
+- If `flags & 0x02 != 0` AND `last_resolved_per_gop.is_none()`:
+  ERROR (GOP 0 case — S_I_P must clear).
+- If `flags & 0x02 == 0`: parse per-GOP fields normally (5 bytes
+  for DIMS, 8 bytes for FR, 7 bytes for AUDIO, depending on the
+  file's HeaderFlags), update `last_resolved_per_gop`.
+
+**Seek-into-middle semantics.** When
+`SeekableZmbcReader::seek_to_frame(N)` lands on GOP `i` with
+S_I_P SET, and the reader just opened the file (no in-memory
+state):
+- If `ZmbzIndex::index.is_some()`: walk backwards through
+  `gop_block_sizes` until a non-inherit GOP is found; use its
+  resolved per-GOP fields as the seed for the forward walk from
+  GOP 0 to GOP `i` (reusing §6.33's `gop_pcm_offsets` machinery
+  is part of why this is worth landing).
+- If `ZmbzIndex::index.is_none()` (no footer): fall back to
+  streaming linear scan from GOP 0, accumulating
+  `last_resolved_per_gop` along the way.
+
+**Encoder rule.** Inside `encode_one_gop` / `write_zmbc_reencode` /
+streaming paths, after computing GOP `i`'s per-GOP field values,
+compare verbatim against GOP `i - 1`'s resolved values:
+- If all fields match → set `SETTINGS_INHERIT_PREV`, skip the
+  per-GOP block bytes for this GOP.
+- Otherwise → clear `SETTINGS_INHERIT_PREV`, write the per-GOP
+  block bytes normally.
+- GOP 0 unconditionally clears `SETTINGS_INHERIT_PREV`.
+- Files with no per-GOP fields gated (no HeaderFlags bit set):
+  `SETTINGS_INHERIT_PREV` is **reserved must-clear** — readers
+  treat it as graceful no-op, but the encoder should clear it
+  preemptively (pitfall #5).
+
+**Verify invariant composition.** The verify subcommand audit
+("WARN + eprintln! line per GOP + exit 1 on any per-GOP audio /
+dims / framerate mismatch with header") composes cleanly because
+verify operates on the **parsed `GopBlock` structs** — the
+EFFECTIVE state after carry-forward resolution, NOT the on-disk
+raw bytes. A uniform file with S_I_P SET on every GOP after GOP 0
+reads back identically to a uniform file with S_I_P CLEAR on every
+GOP. A future code change that moves verify to on-disk byte walks
+would need to be guarded against S_I_P false positives — call out
+explicitly in the verify PR.
+
+**Pitfalls.**
+1. **GOP 0 must clear.** A write bug that emits S_I_P SET on GOP 0
+   is a parser-safety reject.
+2. **Mid-stream audio codec switch.** GOP `i` has `gop_audio_codec =
+   FLAC` 48 kHz stereo; GOP `i + 1` has `gop_audio_codec = Opus` 48
+   kHz stereo. A/V fields other than codec match — encoder MUST
+   clear S_I_P at GOP `i + 1`, and the player's audio resampler MUST
+   flush its internal state at the GOP boundary to handle the
+   codec switch correctly. (Per §6.35's "encoder-resample contract
+   strict", the encoder always resamples to a single common rate
+   anyway — the mid-stream codec switch is a different concern.)
+3. **DIMS-block absent but other blocks present.** A file with
+   HeaderFlags bit 3 (FR) set but bit 2 (DIMS) clear should have
+   the encoder skip the DIMS-equality check entirely (no DIMS
+   block to carry or inherit). The encoder must branch on which
+   HeaderFlags bits are set.
+4. **Player A/V thread safety.** The resolved per-GOP fields must
+   be shareable with the audio thread. Under no circumstances use
+   `RefCell` (which is `!Sync`); use `Arc<Mutex<...>>` or
+   `Arc<RwLock<...>>` instead. Implementation PR picks between
+   the two depending on read/write frequency.
+5. **Reserved must-clear on non-opt-in files.** A v1 file with no
+   per-GOP HeaderFlags bits set has no per-GOP block to inherit
+   from. Readers accept S_I_P SET in this case (graceful no-op) so
+   a buggy encoder doesn't corrupt the file; but the encoder
+   should clear it preemptively.
+
+**Byte savings.** A 30 min / 60 fps / 500-frame GOPs capture yields
+`108,000 / 500 = 216` GOPs. With S_I_P SET on every GOP after GOP 0
+(a fully-uniform file): savings = `215` GOPs × variable bytes per
+skipped block. For the 20-byte-uniform case (DIMS + FR + AUDIO all
+set): `215 × 20 = 4,300` bytes per file ≈ 4.3 KiB saved. Note: the
+prior conversation draft claimed `~3,600` GOPs and `~70` KiB savings
+which was a ~17 × scaling error (the prose below is the corrected
+math) — the byte savings are modest; worth landing primarily because
+the reader's seek-back-to-non-inherit logic can reuse §6.33's
+`gop_pcm_offsets` machinery and because the simplified mid-stream
+seek removes a real-world pathological case: a player slider-drag
+on a long capture seeks once-per-N GOPs and the previous version
+linearly scanned from frame 0 when no footer index is present; with
+S_I_P the seekable reader does NOT need that scan and reuses the
+already-walked gop_pcm_offsets table. The on-disk byte savings are
+a secondary benefit.
+
+**Doc-sync required.** When this lands:
+- `docs/ARCHITECTURE.md` §4.1: diagrams the new
+  `last_resolved_per_gop` reader-state field and the optional
+  carry-forward flag.
+- `docs/FORMAT.md` GOP Block Layout: documents bit 1 alongside
+  bits 0 / 2 with a callout that "inherit previous GOP" is
+  distinct from the existing `gop_par = 0xFF` "inherit header"
+  sentinel.
+- `scripts/check-doc-drift.sh`: new pub const entry
+  `LEAD_IN_BASE_V2_INHERIT_PREV = 27`.
+- `knowledge.md`: short paragraph documenting the optim + reader
+  state.
+
+---
+
 ## 7. Cross-references — How this file relates to the rest
 
 | Doc | What it covers | Where to look for open items |
 |---|---|---|
 | **This file (`ROADMAP.md`)** | Forward-looking work and point-in-time task history — priority-ordered for triage. | You are here. |
-| [`README.md`](../README.md) | Newcomer-facing overview + install + run. | §"Known issues (open)" mirrors historical critical-tier fixes (commit `2111bc5`; git log 2111bc5 --oneline); current open items at top of §3+. |
+| [`README.md`](../README.md) | Newcomer-facing overview + install + run. | No mirrored issue list — the README's Status section links here for open/blocked items and to `CHANGELOG.md` for landed work. |
 | [`ARCHITECTURE.md`](../ARCHITECTURE.md) | Engineer-onboarding design doc. | §8 "Open architectural issues" — see [`Recently Landed`](#recently-landed-audit-trail) for the resolved-and-removed §0/§1 entries. |
 | [`SPEC.md`](../SPEC.md) | The rules + the requirements. | §3 / §4.1 wording fix landed in commit `223b17c`. |
 | [`docs/FORMAT.md`](./FORMAT.md) | Byte-by-byte container spec. | §6 (max-dim rule, commit `2111bc5`) + the "pass-through" wording fix (commit `223b17c`; git log 223b17c --oneline). |
