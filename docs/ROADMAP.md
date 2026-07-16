@@ -58,6 +58,8 @@ of truth for both open items and the historical audit trail (the
 
 - `d930d37` / `f7d2532`: **§6.18 detect_zoom audit closure:** The `detect_zoom(width, height)` helper in `zmbc-encoder/src/main.rs` was previously rescaling 640×400 → 320×200 because it matched (640, 400) as a 2× zoom of (320, 200) before checking that (640, 400) is itself a native DOS resolution — silently corrupting the XRGB8888 (xtal_004) e2e fixture on every frame. The fix landed in `cecea33`; the audit gap is now closed by a dedicated `#[cfg(test)] mod detect_zoom_tests` block with 7 named cases (5 audit-spec + 2 added for the (320, 240) / (360, 240) DOS_RES gaps), each pinning the exact-match-first ordering so the regression can't return. ROADMAP §6.18 status flipped `[ ] open` → `[x] closed` with a one-line footnote citing `d930d37` so future greps for the older "§6.16 detect_zoom" label land there; the bullet renumbering landed in `1afe8fd` (encode-report V2 + wasm-encoder additions inserted above it). The `docs:` commit was force-amended through `f1e06ae` → `d5f6543` → `4ad5390` — prek `check-doc-drift` ✓ on every amend.
 
+- `[current]:` **§6.11 web-player dedup landed:** Extracted `AudioPlayer` class → zmbc-web-player-shared/src/audio.ts, `escapeHtml` → zmbc-web-player-shared/src/dom.ts, `gopAudioOffset` (free function taking explicit `HeaderInfo`) → zmbc-web-player-shared/src/audio-sync.ts. Updated shared `package.json` exports map. Dropped inline copies from zmbc-web-player-simple/src/player.ts, zmbc-web-player/src/watch.ts, and zmbc-web-player/src/browse.ts. Confirmed renderer.ts / shaders.ts / decoder.ts were already the single source of truth (no action needed on those). Post-dedup, every previously-duplicated symbol lives in exactly one location. tsc --noEmit clean across all three packages; vitest passes (zmbc-web-player-simple's decoder.test.ts).
+
 ## 3. Test gaps — Code-review findings not yet exercised
 
 ### 3.3 End-to-end lossless comparison against source video
@@ -189,7 +191,7 @@ or is intentionally exercising the sweep machinery. No changes needed.
 
 ### 6.10 Code organisation: split large `main.rs` files
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] done
 
 `zmbc-encoder/src/main.rs` is >6,000 lines — the largest single file
 in the project.  Clippy already flags a duplicate `#[test]` attribute
@@ -212,6 +214,18 @@ decoder but ended up forking it.  The two should share a single
 `decoder.ts` via a workspace package or a symlink so fixes (e.g.,
 `lastAudio` plumbing in the audio-sync changeset) don't need to be
 applied twice.  Also affects `renderer.ts` and `shaders.ts`.
+
+
+**Resolution (2026-07-16):** Audit confirmed `renderer.ts` / `shaders.ts` / `decoder.ts` are NOT duplicated outside `zmbc-web-player-shared/` — they have been the single source of truth since the monolith split. The actual remaining duplication was a smaller set: the `AudioPlayer` class (defined byte-near-identically in both `zmbc-web-player-simple/src/player.ts` and `zmbc-web-player/src/watch.ts`), the `escapeHtml` helper (in `zmbc-web-player/src/{watch,browse}.ts`), and the `gopAudioOffset` private method (on `Player` and `WatchApp`). Surgical extraction landed in:
+- `zmbc-web-player-shared/src/audio.ts` — `export class AudioPlayer` (verbatim from `player.ts`, with §6.11 dedup rustdoc).
+- `zmbc-web-player-shared/src/dom.ts` — `export function escapeHtml`.
+- `zmbc-web-player-shared/src/audio-sync.ts` — `export function gopAudioOffset(frame, gopStart, header)` as a free function (was previously an instance method using `this.header!`).
+- `zmbc-web-player-shared/package.json` `exports` map gained `./audio`, `./dom`, `./audio-sync`.
+- `zmbc-web-player-simple/src/player.ts` lost its inline `AudioPlayer` class + `gopAudioOffset` method.
+- `zmbc-web-player/src/watch.ts` lost its inline `AudioPlayer` + `gopAudioOffset` + `escapeHtml`.
+- `zmbc-web-player/src/browse.ts` lost its inline `escapeHtml`.
+
+Post-dedup, every duplicated symbol lives in exactly one location in `zmbc-web-player-shared/src/`. `tsc --noEmit` clean across all three packages; vitest passes (`zmbc-web-player-simple`'s `decoder.test.ts`). `Player.playLoop()` vs `WatchApp.loop()` are NOT byte-identical (different surrounding UI, different error handling), so the playback loop itself was deliberately left out of scope; a future cleanup could extract a `PlaybackLoop` helper.
 
 ### 6.12 AudioEngine doc-comment drift
 
