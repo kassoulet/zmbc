@@ -678,10 +678,10 @@ fn parse_index_entries(buffer: &[u8]) -> Vec<zmbc_core::IndexEntry> {
     if buffer.len() < HEADER_SIZE + TRAILER_SIZE {
         return Vec::new();
     }
-    if buffer.len() < 0x1F {
+    if buffer.len() < 0x20 {
         return Vec::new();
     }
-    let flags = buffer[0x1E];
+    let flags = buffer[0x1F];
     if (flags & zmbc_core::FLAG_FOOTER_INDEX_PRESENT) == 0 {
         return Vec::new();
     }
@@ -803,7 +803,7 @@ pub fn init(buffer: &[u8]) -> Result<HeaderInfo, JsValue> {
 /// Parse the footer index from the end of a `.zmbc` buffer.
 ///
 /// **Requires a full-file buffer** — this function reads the header flags byte
-/// at offset `0x1E` and the footer trailer from the last 16 bytes.
+/// at offset `0x1F` and the footer trailer from the last 16 bytes.
 #[wasm_bindgen]
 pub fn parse_footer_index(buffer: &[u8]) -> JsValue {
     let entries = parse_index_entries(buffer);

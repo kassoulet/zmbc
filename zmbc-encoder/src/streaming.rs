@@ -565,7 +565,7 @@ pub(crate) fn run_encode_from_video(
     //
     // **BufWriter flush ordering note:** `reconcile_written_frame_count`
     // opens a separate `File` handle on `output_path` to write the 4-byte
-    // frame_count into the 40-byte header at offset `0x1A` (26). For
+    // frame_count into the 40-byte header at offset `0x1B` (27). For
     // small outputs the entire file (unpatched header + GOPs) still
     // sits in this `BufWriter`'s ~8 KiB RAM buffer. If we don't flush
     // FIRST, the trailing `writer.flush()` below ends up dumping the

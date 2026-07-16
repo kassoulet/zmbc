@@ -8,7 +8,7 @@
 //! ```text
 //! [Index Array: M entries × 4 bytes]
 //! u32 LE Size of this GOP's GOPBlock (in bytes, including the
-//! 27-byte GopBlock lead-in + gop_video_compressed payload +
+//! 32-byte GopBlock lead-in + gop_video_compressed payload +
 //! gop_audio_compressed payload)
 //!
 //! [Trailer: 16 bytes, at the very end of the file]
@@ -54,7 +54,7 @@ pub const TRAILER_SIZE: usize = 16;
 /// One row of the per-GOP footer index.
 ///
 /// `keyframe_block_size` is the on-disk byte size of an entire GOP unit:
-/// the `GopBlock` (27-byte lead-in + `gop_video_compressed` bytes +
+/// the `GopBlock` (32-byte lead-in + `gop_video_compressed` bytes +
 /// `gop_audio_compressed` bytes). The reader computes the on-disk offset
 /// of GOP `j` as `HEADER_SIZE + Σ entries[i].keyframe_block_size` for
 /// `i in 0..j`.
@@ -365,7 +365,7 @@ impl ZmbzIndex {
 pub struct GopStat {
     /// Number of video frames in this GOP (from the lead-in's `frame_count` field). Variable for the trailing GOP.
     pub frame_count: u16,
-    /// Bytes of the compressed video payload for this GOP (from the lead-in's `gop_video_compressed` field). Excludes the 27-byte lead-in and the GOP's audio payload — pure video size.
+    /// Bytes of the compressed video payload for this GOP (from the lead-in's `gop_video_compressed` field). Excludes the 32-byte lead-in and the GOP's audio payload — pure video size.
     pub video_compressed_bytes: u32,
     /// Bytes of the compressed audio payload for this GOP (from the lead-in's `gop_audio_compressed` field). `0` if the header's `AudioCodec = None`.
     pub audio_compressed_bytes: u32,

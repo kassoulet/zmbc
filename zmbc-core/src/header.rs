@@ -32,12 +32,12 @@ pub const VERSION: u16 = 1;
 /// | `0x0B` | 1 | CompressionType |
 /// | `0x0C` | 1 | AudioCodec |
 /// | `0x0D` | 1 | AudioChannels |
-/// | `0x0E` | 4 | AudioSampleRate (LE u32) |
-/// | `0x12` | 4 | Framerate.num (LE u32) |
-/// | `0x16` | 4 | Framerate.den (LE u32) |
-/// | `0x1A` | 4 | FrameCount (LE u32; 0=streaming) |
-/// | `0x1E` | 1 | HeaderFlags (bit0=footer) |
-/// | `0x1F` | 1 | AudioBitsPerSample |
+/// | `0x0E` | 1 | AudioBitsPerSample |
+/// | `0x0F` | 4 | AudioSampleRate (LE u32) |
+/// | `0x13` | 4 | Framerate.num (LE u32) |
+/// | `0x17` | 4 | Framerate.den (LE u32) |
+/// | `0x1B` | 4 | FrameCount (LE u32; 0=streaming) |
+/// | `0x1F` | 1 | HeaderFlags (bit0=footer) |
 /// | `0x20` | 1 | DisplayAspectRatio (0=square,1=4:3)|
 /// | `0x21` | 4 | MetadataSize (LE u32; 0=no metadata) |
 /// | `0x25` | 3 | Reserved (ignored on read) |
@@ -260,7 +260,7 @@ impl std::fmt::Display for Framerate {
 
 // ── HeaderFlags ───────────────────────────────────────────────────────────
 
-/// Header literal byte at offset `0x1E` — bit 0 = footer-index present.
+/// Header literal byte at offset `0x1F` — bit 0 = footer-index present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderFlags(u8);
 
@@ -382,6 +382,7 @@ impl ZmbzHeader {
             .map_err(|_| ZmbzError::UnknownAudioCodec(audio_codec_byte))?;
 
         let audio_channels = reader.read_u8()?;
+        let audio_bits_per_sample = reader.read_u8()?;
         let audio_sample_rate = reader.read_u32::<LittleEndian>()?;
 
         let fr_num = reader.read_u32::<LittleEndian>()?;
@@ -395,7 +396,6 @@ impl ZmbzHeader {
         let flags_byte = reader.read_u8()?;
         let flags = HeaderFlags(flags_byte);
 
-        let audio_bits_per_sample = reader.read_u8()?;
         let display_aspect_ratio = reader.read_u8()?;
 
         // Metadata size: 4 bytes at offset 0x21..0x24 (was reserved).
@@ -410,7 +410,7 @@ impl ZmbzHeader {
             eprintln!(
                 "[zmbc-core] warning: non-zero reserved byte in .zmbc header at offset 0x{offset:02X} \
                  (value: 0x{:02X}); the file is either corrupted or encoded by a future format \
-                 version. The 33 documented bytes are still valid.",
+                 version. The 37 documented bytes are still valid.",
                 reserved[first_nonzero]
             );
         }
@@ -531,12 +531,12 @@ impl ZmbzHeader {
         writer.write_u8(self.compression.into())?;
         writer.write_u8(self.audio_codec.into())?;
         writer.write_u8(self.audio_channels)?;
+        writer.write_u8(self.audio_bits_per_sample)?;
         writer.write_u32::<LittleEndian>(self.audio_sample_rate)?;
         writer.write_u32::<LittleEndian>(self.framerate.num)?;
         writer.write_u32::<LittleEndian>(self.framerate.den)?;
         writer.write_u32::<LittleEndian>(self.frame_count)?;
         writer.write_u8(self.flags.as_byte())?;
-        writer.write_u8(self.audio_bits_per_sample)?;
         writer.write_u8(self.display_aspect_ratio)?;
         writer.write_u32::<LittleEndian>(self.metadata_size)?;
         writer.write_all(&[0u8; 3])?; // reserved
@@ -641,27 +641,27 @@ mod tests {
         assert_eq!(buf[12], 0x01);
         // 0x0D channels = 2
         assert_eq!(buf[13], 2);
-        // 0x0E..0x12 sample rate 44100 = 0x0000AC44 LE
+        // 0x0E audio bits/sample = 16
+        assert_eq!(buf[14], 16);
+        // 0x0F..0x13 sample rate 44100 = 0x0000AC44 LE
         assert_eq!(
-            u32::from_le_bytes([buf[14], buf[15], buf[16], buf[17]]),
+            u32::from_le_bytes([buf[15], buf[16], buf[17], buf[18]]),
             44_100
         );
-        // 0x12..0x16 framerate.num = 5012 = 0x1394
+        // 0x13..0x17 framerate.num = 5012 = 0x1394
         assert_eq!(
-            u32::from_le_bytes([buf[18], buf[19], buf[20], buf[21]]),
+            u32::from_le_bytes([buf[19], buf[20], buf[21], buf[22]]),
             5012
         );
-        // 0x16..0x1A framerate.den = 100
+        // 0x17..0x1B framerate.den = 100
         assert_eq!(
-            u32::from_le_bytes([buf[22], buf[23], buf[24], buf[25]]),
+            u32::from_le_bytes([buf[23], buf[24], buf[25], buf[26]]),
             100
         );
-        // 0x1A..0x1E frame_count = 5
-        assert_eq!(u32::from_le_bytes([buf[26], buf[27], buf[28], buf[29]]), 5);
-        // 0x1E flags
-        assert_eq!(buf[30], 0x00);
-        // 0x1F audio bits/sample = 16
-        assert_eq!(buf[31], 16);
+        // 0x1B..0x1F frame_count = 5
+        assert_eq!(u32::from_le_bytes([buf[27], buf[28], buf[29], buf[30]]), 5);
+        // 0x1F flags
+        assert_eq!(buf[31], 0x00);
         // 0x20 display_aspect_ratio = 0 (square)
         assert_eq!(buf[32], PAR_SQUARE);
         // 0x21..0x25 metadata_size = 0 LE
@@ -803,7 +803,7 @@ mod tests {
         h.flags = HeaderFlags::EMPTY.with_footer_index(true);
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
-        assert_eq!(buf[30], FLAG_FOOTER_INDEX_PRESENT);
+        assert_eq!(buf[31], FLAG_FOOTER_INDEX_PRESENT);
         let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
         assert!(parsed.flags.has_footer_index());
         assert_eq!(parsed.flags, HeaderFlags::FOOTER_PRESENT);
@@ -815,7 +815,7 @@ mod tests {
         h.flags = HeaderFlags::EMPTY.with_per_gop_framerate(true);
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
-        assert_eq!(buf[30], FLAG_PER_GOP_FRAMERATE);
+        assert_eq!(buf[31], FLAG_PER_GOP_FRAMERATE);
         let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
         assert!(parsed.flags.has_per_gop_framerate());
         assert!(!parsed.flags.has_per_gop_audio());
@@ -827,7 +827,7 @@ mod tests {
         h.flags = HeaderFlags::EMPTY.with_per_gop_audio(true);
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
-        assert_eq!(buf[30], FLAG_PER_GOP_AUDIO);
+        assert_eq!(buf[31], FLAG_PER_GOP_AUDIO);
         let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
         assert!(parsed.flags.has_per_gop_audio());
         assert!(!parsed.flags.has_per_gop_framerate());
@@ -872,13 +872,14 @@ mod tests {
         buf[10] = PixelFormat::Rgb565 as u8; // 0x10
         buf[11] = CompressionType::Zlib as u8; // 0x00
         buf[12] = AudioCodec::None as u8; // 0x00 — audio fields stay zero
-                                          // bytes 13..18 = audio channels + sample rate (all zero)
-                                          // bytes 18..22 = framerate.num (use 60/1 LE)
-        buf[18..22].copy_from_slice(&60u32.to_le_bytes());
-        // bytes 22..26 = framerate.den
-        buf[22..26].copy_from_slice(&1u32.to_le_bytes());
-        // bytes 26..30 = frame_count (0 = streaming sentinel)
-        // bytes 30..32 = flags + audio_bits_per_sample (zero)
+                                          // bytes 13..15 = audio_channels + audio_bits_per_sample (all zero)
+                                          // bytes 15..19 = audio_sample_rate (all zero)
+                                          // bytes 19..23 = framerate.num (use 60/1 LE)
+        buf[19..23].copy_from_slice(&60u32.to_le_bytes());
+        // bytes 23..27 = framerate.den
+        buf[23..27].copy_from_slice(&1u32.to_le_bytes());
+        // bytes 27..31 = frame_count (0 = streaming sentinel)
+        // bytes 31..32 = flags + display_aspect_ratio placeholder
         buf[32] = par;
         // metadata_size = 0 (bytes 33..37, u32 LE)
         buf[37..40].copy_from_slice(&reserved);

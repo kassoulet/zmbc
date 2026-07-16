@@ -56,7 +56,7 @@ impl FrameFlags {
     ///
     /// | Flag | Layer | Byte offset of the flag byte |
     /// |------|-------|------------------------------|
-    /// | `FRAME_FLAG_GOP_BLOCK (0x04)` | Container (lead-in) | byte 0 of the 13-byte FrameBlock / 27-byte GopBlock lead-in |
+    /// | `FRAME_FLAG_GOP_BLOCK (0x04)` | Container (lead-in) | byte 0 of the 13-byte FrameBlock / 32-byte GopBlock lead-in |
     /// | `SUB_FILTER_FLAG (0x04)` | Inner-ZMBV body | byte 0 of the inner per-frame payload (i.e. first decompressed byte after the container lead-in) |
     ///
     /// A future maintainer who tries to "consolidate" these into a

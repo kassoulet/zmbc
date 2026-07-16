@@ -79,7 +79,7 @@ pub(crate) fn compute_stream_crc_via_walk(path: &str) -> Result<u32, String> {
     // doc comment) — only the raw byte is available here, not a parsed
     // `ZmbzHeader`, so the §6.35 disjunction is re-derived by hand.
     let expect_time_audio =
-        zmbc_core::HeaderFlags::from_byte(header_bytes[0x1E]).has_per_gop_time_audio_block();
+        zmbc_core::HeaderFlags::from_byte(header_bytes[0x1F]).has_per_gop_time_audio_block();
 
     let mut block_index: u64 = 0;
     loop {
@@ -114,7 +114,7 @@ pub(crate) fn compute_stream_crc_via_walk(path: &str) -> Result<u32, String> {
 
 /// Assert `footer.entries.len() == declared` and, if they disagree (should
 /// never happen in the current code but guards against future bugs),
-/// back-patch the on-disk header's `frame_count` field at offset `0x1A`
+/// back-patch the on-disk header's `frame_count` field at offset `0x1B`
 /// and recompute the stream CRC from the now-patched file.
 ///
 /// When the footer tracker was constructed with `emit = false` its
@@ -155,12 +155,12 @@ pub(crate) fn reconcile_written_frame_count(
     );
 
     // Flush buffered writes so the on-disk file is up to date, then
-    // seek to the frame_count field in the header (u32 LE at 0x1A).
+    // seek to the frame_count field in the header (u32 LE at 0x1B).
     writer
         .flush()
         .map_err(|e| format!("flush before back-patch: {e}"))?;
     writer
-        .seek(std::io::SeekFrom::Start(0x1A))
+        .seek(std::io::SeekFrom::Start(0x1B))
         .map_err(|e| format!("seek to header frame_count: {e}"))?;
     writer
         .write_all(&actual.to_le_bytes())
@@ -294,7 +294,7 @@ impl FooterIndexTracker {
     /// the block to a private `Vec` (independent of the file position)
     /// so the CRC-32C domain stays `header || every GopBlock`. Push one
     /// [`IndexEntry`] per GOP (the entry stores the on-disk byte size of
-    /// the entire GopBlock — 29-byte lead-in + gop_video_payload +
+    /// the entire GopBlock — 32-byte lead-in + gop_video_payload +
     /// gop_audio_payload). `recorded_frame_count` is incremented by
     /// `block.frame_count` (one GOP may carry varying K frames, e.g. the
     /// trailing GOP of a non-multiple-of-K total).

@@ -93,14 +93,15 @@ packet-beta
 88-95:    "Compression Type"
 96-103:   "Audio Codec"
 104-111:  "Audio Channels"
-112-143:  "Audio Sample Rate"
-144-175:  "Framerate Numerator"
-176-207:  "Framerate Denominator"
-208-239:  "Frame Count"
-240-247:  "Flags"
-248-255:  "Audio Bits/Sample"
+112-119:  "Audio Bits/Sample"
+120-151:  "Audio Sample Rate"
+152-183:  "Framerate Numerator"
+184-215:  "Framerate Denominator"
+216-247:  "Frame Count"
+248-255:  "Flags"
 256-263:  "Display Aspect Ratio"
-264-319:  "Reserved (7 bytes)"
+264-295:  "Metadata Size (u32 LE)"
+296-319:  "Reserved (3 bytes)"
 ```
 
 **Field reference:**
@@ -115,14 +116,15 @@ packet-beta
 | `0x0B` | 1 | Compression Type | `0x00` Zlib (baseline re-encode) · `0x01` Zstd (deep-packed) |
 | `0x0C` | 1 | Audio Codec | `0x00` None · `0x01` FLAC (frame-locked slices) · `0x02` PCM · `0x03` Opus |
 | `0x0D` | 1 | Audio Channels | `0` if no audio |
-| `0x0E` | 4 | Audio Sample Rate | u32 LE, Hz; `0` if no audio |
-| `0x12` | 4 | Framerate Numerator | u32 LE (e.g. `30000`) |
+| `0x0E` | 1 | Audio Bits/Sample | `0` if no audio |
+| `0x0F` | 4 | Audio Sample Rate | u32 LE, Hz; `0` if no audio |
+| `0x13` | 4 | Framerate Numerator | u32 LE (e.g. `30000`) |
 | `0x16` | 4 | Framerate Denominator | u32 LE (e.g. `1001`) — **exact rational, no drift** |
-| `0x1A` | 4 | Frame Count | u32 LE; `0` = unknown / still streaming |
-| `0x1E` | 1 | Flags | bit0 = footer index present |
-| `0x1F` | 1 | Audio Bits/Sample | `0` if no audio |
+| `0x1B` | 4 | Frame Count | u32 LE; `0` = unknown / still streaming |
+| `0x1F` | 1 | Flags | bit0 = footer index present |
 | `0x20` | 1 | **Display Aspect Ratio** | `0x00` `PAR_SQUARE` (1:1 pixels, default) · `0x01` `PAR_4_3` (non-square pixels — DOS 320×200 / 640×400; see [Display Aspect Ratio (PAR)](#display-aspect-ratio-par) below) |
-| `0x21` | 7 | **Reserved** | MUST be `0x00`; readers ignore (see E6 below) |
+| `0x21` | 4 | **Metadata Size** | u32 LE — size in bytes of the metadata block (`0` = no metadata). The metadata block sits between the footer index array and the trailer; it consists of 4-byte magic `"META"` followed by zstd-compressed JSON |
+| `0x25` | 3 | **Reserved** | MUST be `0x00`; readers ignore (see E6 below) |
 
 Total: `0x28` = 40 bytes.  The header grew from 32 → 40 bytes at task T.8 to
 add the `display_aspect_ratio` byte (the original 32-byte header is
@@ -163,8 +165,8 @@ incorrectly if the player assumed "320 → 4:3". A reader that ignores
 `display_aspect_ratio` reverts to the legacy "320/640 → 4:3 else square"
 heuristic and may display the wrong aspect ratio for non-DOS captures.
 
-The 7 reserved bytes at `0x21..0x28` are reserved for future header
-extensions. See E6 below for the writer/reader contract on those bytes.
+The 3 reserved bytes at `0x25..0x27` are reserved for future header
+extensions. Metadata has since claimed `0x21..0x24` (4 bytes, u32 LE). See E6 below for the writer/reader contract on reserved bytes.
 
 ### GOP Block Layout — exactly one `GOPBlock` per GOP
 
@@ -860,7 +862,7 @@ wire-format sections above. Each note is anchored against the actual code;
 each is small enough to re-read on first encounter then look up again later.
 
 **E2 — Reserved flag bits are not forward-compatible.** Reserved bits in
-any flag byte (Header.Flags at offset `0x1E`; Inner Frame Flags at
+any flag byte (Header.Flags at offset `0x1F`; Inner Frame Flags at
 offset 0 of every decompressed video payload, bits 4–7) carry no
 semantic meaning under Format Version 1 (`zmbc-core/src/header.rs::VERSION = 1`).
 Adding a new flag bit's meaning in a future format is a breaking change
@@ -880,7 +882,7 @@ bytes ARE hard-rejected via the `UnknownPixelFormat`,
 silently allowed. The spec contract stated here is the intent;
 tightening the validation is a follow-up hardening task.
 
-**Current `HeaderFlags` bit assignments (offset `0x1E`):**
+**Current `HeaderFlags` bit assignments (offset `0x1F`):**
 
 | Bit | Constant | Status |
 |---|---|---|
@@ -953,8 +955,7 @@ per-frame A/V coupling). The exact rational framerate carried at
 makes the lockstep model viable: with the header math, A/V sync is
 drift-proof by construction (see § 1.1 in
 [`SPEC.md`](../SPEC.md)).
-**E5 — `frame_count` u32 overflow + `0` streaming sentinel.** The
-`Header.FrameCount` field (offset `0x1A`–`0x1E`, u32 LE) maxes out at
+**E5 — `frame_count` u32 overflow + `0` streaming sentinel.**The `Header.FrameCount` field (offset `0x1B`–`0x1E`, u32 LE) maxes out at
 4,294,967,295 frames (~4.29G). At 50 fps that's ~85M seconds (~2.4
 years) of continuous capture — far beyond any practical archive, but the
 u32 boundary is real: a writer bug that exceeds u32 produces

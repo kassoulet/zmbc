@@ -25,7 +25,7 @@ use crate::FrameBlock;
 /// **CRC-domain clarification (the asymmetry easy to flip).** The
 /// per-GopBlock [`crate::GopBlock::gop_crc32c`] field has its CRC
 /// taken over `(gop_video_payload ‖ gop_audio_payload)` ONLY — it
-/// does NOT cover the 29-byte GopBlock lead-in. The per-file
+/// does NOT cover the 32-byte GopBlock lead-in. The per-file
 /// `stream_crc32c` stamped in the trailer (and the value the walker
 /// here recomputes) DOES cover every on-disk byte: the lead-in +
 /// every gop_video_payload + every gop_audio_payload, in declared

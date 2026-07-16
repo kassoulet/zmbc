@@ -136,7 +136,7 @@ impl<R: Read + Seek> ZmbzReader<R> {
             // Stop when we have walked past the declared stream-end.
             //
             // The minimum FrameBlock lead-in is 13 bytes; the GopBlock
-            // lead-in is 29 bytes. If FEWER than 13 bytes remain
+            // lead-in is 32 bytes. If FEWER than 13 bytes remain
             // between our cursor and `end`, those are footer /
             // index-array / trailer bytes — not a (partial) frame
             // block. Without this low-water-mark check, the
