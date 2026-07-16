@@ -309,9 +309,39 @@ done
 # unrelated inputs don't accidentally merge.
 group_inputs_by_prefix() {
     python3 - "$@" <<'PY'
-import sys, re
+import sys, re, subprocess
 
 PATTERN = re.compile(r"^(.+)_(\d+)\.([a-zA-Z0-9]+)$")
+
+
+def get_dims(path):
+    """Return `WxH` (e.g. `640x400`) or `"unknown"` if ffprobe fails.
+
+    The bucket key below includes dims so files with mismatched
+    dimensions within the same `prefix_NNN.ext` family split into
+    separate buckets — otherwise the encoder's `validate_concat_inputs`
+    (added in §6.32 commit 88b4197) rejects the whole batch with
+    "dimensions must match across all inputs".
+
+    Specific exceptions only: `CalledProcessError` covers ffprobe
+    returning non-zero (corrupt / unrecognized container);
+    `FileNotFoundError` covers ffprobe missing from PATH. Both are
+    silenced to "unknown" so a single broken file doesn't abort the
+    whole batch; the encoder's per-batch validate_concat_inputs will
+    surface the real failure downstream if the corruption was severe.
+    `KeyboardInterrupt` and other exceptions propagate normally.
+    """
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height",
+             "-of", "csv=s=x:p=0", path],
+            text=True,
+        )
+        return out.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return "unknown"
+
 
 buckets = {}
 for path in sys.argv[1:]:
@@ -321,7 +351,12 @@ for path in sys.argv[1:]:
     m = PATTERN.match(base)
     if m:
         prefix, num, ext = m.group(1), int(m.group(2)), m.group(3)
-        buckets.setdefault(("prefix", prefix, ext), []).append((num, path))
+        dims = get_dims(path)
+        # Bucket key now includes dims so a single prefix with mixed
+        # dimensions (e.g. astral_* captures that switched resolution
+        # mid-stream) splits into per-dimension sub-buckets instead of
+        # being rejected as one mismatched batch.
+        buckets.setdefault(("prefix", prefix, ext, dims), []).append((num, path))
     else:
         # Singleton: each non-matching file is its own group, keyed by
         # its path so unrelated inputs never share a bucket.
