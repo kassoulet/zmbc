@@ -945,7 +945,10 @@ comment section lives).
 
 ### 6.31 Add memory estimation to encoding report
 
-**Status:** [ ] open — Priority: Low — Nice-to-have. **Depends on §6.34 + §6.35** for accurate per-GOP memory estimation when those flags are set; falls back to header-only estimate for v1 files.
+**Status:** [ ] open — Priority: Low — Nice-to-have. **Depends on §6.34 (per-GOP dimensions) + §6.35 (per-GOP framerate + audio params)** for accurate per-GOP memory estimation — see the [REMOVED 2026-07-16] tombstone for the unrelated removed Optimisation V1 sub-section
+
+**Re-engaged 2026-07-16** as the next ROADMAP item, tracked on `feature/section-6-31-per-gop-memory-estimation` (see sub-issues below).
+
 
 The `pack --report` output currently shows file-space breakdown
 (container/video/audio bytes + %) but does not estimate the memory
@@ -961,6 +964,36 @@ know whether the decoder will fit in available RAM.
   consuming per-GOP fields emitted by §6.34 (`gop_width`,
   `gop_height`, `gop_par`) and §6.35 (`gop_framerate_*`,
   `gop_audio_*`).
+
+**Sub-issues (branch: `feature/section-6-31-per-gop-memory-estimation`):**
+
+- **§6.31.1 — Implement the piecewise-max-over-GOPs memory estimator.**
+  Add `zmbc-encoder/src/estimate.rs` exposing
+  `pub fn estimate_peak_memory(&Header, &[GopBlock]) -> MemoryReport`.
+  Compute piecewise-max-over-GOPs of all §6.31 components per
+  `ARCHITECTURE.md §4.1` formula. v1 files (no bits 2/3/4 in HeaderFlags):
+  single estimate from header. v2+ files: piecewise-max. Pin
+  `pub const ESTIMATOR_VERSION: u32 = 1;` so the report can carry a
+  stable version field.
+
+- **§6.31.2 — Wire into `pack --report` output.**
+  Add a "**Peak decode memory:** NNNN KiB" line to `pack --report`’s
+  post-encode summary block (adjacent to the existing
+  container/video/audio breakdown). Tooltips `ⓘ` in the SVG report
+  expand the full MemoryReport table. Wire `format_bytes()` to
+  `zmbc-encoder/src/report.rs` so the report renderer remains the
+  single-source-of-truth for HTML/SVG output.
+
+- **§6.31.3 — e2e fixture for the per-GOP-flag path.**
+  Add a new `E2E_FIXTURES` row in
+  `zmbc-encoder/tests/e2e_lossless_round_trip.rs` exercising the
+  per-GOP-flag path: encode a synthetic clip with
+  `FLAG_PER_GOP_FRAMERATE = 0x08` AND `FLAG_PER_GOP_AUDIO = 0x10` set
+  (forces per-GOP framerate + audio fields), vary the per-GOP fields
+  between GOPs so the piecewise-max returns > header-only estimate,
+  assert `estimate_peak_memory` returns the correct piecewise-max, and
+  confirm the round-trip is byte-for-byte stable. Tag the row with the
+  flag-bit indices for grep disambiguation.
 
 **Components to account for:**
 
