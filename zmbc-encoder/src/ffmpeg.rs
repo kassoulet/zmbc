@@ -530,15 +530,19 @@ pub(crate) fn spawn_ffmpeg_to_pcm(
     Ok(())
 }
 
-/// Encode raw PCM s16le data to an Opus stream at the given bitrate.
-/// Writes PCM to a temp WAV file, runs ffmpeg's libopus encoder,
-/// and returns the encoded Opus bytes.
+/// Encode raw PCM s16le data to an Ogg Opus stream at the given bitrate.
+/// Writes PCM to a temp WAV file, runs ffmpeg's libopus encoder with
+/// the Ogg muxer (`-f ogg`), and returns the encoded Ogg Opus bytes.
 ///
 /// WAV is used as the intermediate format because it's a well-supported
 /// ffmpeg input with explicit sample rate, channels, and bit depth —
 /// unlike raw s16le which requires the caller to pass `-ar`, `-ac`,
 /// `-f s16le` and risks misalignment. The WAV overhead is ~44 bytes
 /// per GOP and is negligible.
+///
+/// Ogg is used instead of raw Opus (`-f opus`) because Ogg provides
+/// self-describing page/packet boundaries so the player can parse
+/// individual Opus packets without guessing frame sizes.
 pub(crate) fn encode_pcm_to_opus(
     pcm_s16le: &[u8],
     sample_rate: u32,
@@ -554,9 +558,9 @@ pub(crate) fn encode_pcm_to_opus(
     let wav_path = temp_dir.path().join("gop.wav");
     write_wav_header(&wav_path, pcm_s16le, sample_rate, channels)?;
 
-    let out_path = temp_dir.path().join("gop.opus");
+    let out_path = temp_dir.path().join("gop.ogg");
     eprintln!(
-        "[zmbc-encoder] encoding Opus ({} kbps): ffmpeg -i {} -c:a libopus -b:a {}k -f opus {}",
+        "[zmbc-encoder] encoding Opus ({} kbps): ffmpeg -i {} -c:a libopus -b:a {}k -f ogg {}",
         bitrate_kbps,
         wav_path.display(),
         bitrate_kbps,
@@ -573,7 +577,7 @@ pub(crate) fn encode_pcm_to_opus(
             "-b:a",
             &format!("{}k", bitrate_kbps),
             "-f",
-            "opus",
+            "ogg",
         ])
         .arg(&out_path)
         .stdin(Stdio::null())
