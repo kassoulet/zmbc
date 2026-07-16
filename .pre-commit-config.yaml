@@ -106,3 +106,26 @@ repos:
         entry: scripts/check-mermaid.sh
         language: script
         pass_filenames: false
+
+      # Bash syntax gate on every script under scripts/*.sh. Cheap
+      # (the loop is ~100 ms for the 9 scripts in this tree) but catches
+      # the whole class of stray-brace / unclosed-heredoc /
+      # `local`-out-of-function / unbalanced-quote regressions at commit
+      # time so they don't reach CI or — worse — a downstream batch run.
+      # Round-5 §6.32 review caught a `}# ── Main encode loop` line-703
+      # stray brace by chance; this hook makes the same class of bug
+      # unmissable. The `files:` filter gates the trigger to commits that
+      # touch any script, but the inner loop syntax-checks ALL
+      # scripts/*.sh so cross-file regressions (e.g. a function rename
+      # that breaks a sibling) get caught too.
+      - id: bash-n-scripts
+        name: bash -n (syntax-check every script in scripts/)
+        # Single-quoted YAML scalar so the embedded `:` in the error
+        # message doesn't break YAML parsing. `|| { … exit 1; }` is the
+        # only failure path; the for-loop's natural exit status on a
+        # fully-passing run is already 0, so no trailing `exit 0`
+        # is needed.
+        entry: 'bash -c ''for f in scripts/*.sh; do bash -n "$f" || { echo "bash-n-scripts: syntax error in $f" >&2; exit 1; }; done'''
+        language: system
+        pass_filenames: false
+        files: ^scripts/.*\.sh$
