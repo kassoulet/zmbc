@@ -121,10 +121,10 @@ repos:
       - id: bash-n-scripts
         name: bash -n (syntax-check every script in scripts/)
         # Single-quoted YAML scalar so the embedded `:` in the error
-        # message doesn't break YAML parsing. `|| { … exit 1; }` is the
-        # only failure path; the for-loop's natural exit status on a
-        # fully-passing run is already 0, so no trailing `exit 0`
-        # is needed.
+        # message doesn't break YAML parsing. `|| { ... exit 1; }` is
+        # the only failure path; the for-loop's natural exit status
+        # on a fully-passing run is already 0, so no trailing
+        # `exit 0` is needed.
         entry: 'bash -c ''for f in scripts/*.sh; do bash -n "$f" || { echo "bash-n-scripts: syntax error in $f" >&2; exit 1; }; done'''
         language: system
         pass_filenames: false
