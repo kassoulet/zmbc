@@ -6,7 +6,14 @@
 #   scripts/zmbc-encode.sh [options] [<input-file> ...]
 #
 # Without positional arguments, processes every .mkv in avi-repack/.
-# Each input file is encoded with the selected modes/audio codecs + GOP variants:
+# Inputs sharing a `prefix_NNN.ext` pattern (e.g. stuff_001.mkv,
+# stuff_002.mkv, stuff_003.mkv) are auto-grouped into a single batch
+# and produce one .zmbc per mode — the encoder consumes the group via
+# repeated --from-video flags (the §6.32 concat form). A positional
+# argument like `stuff_*.mkv` is glob-expanded by the calling shell, so
+# `scripts/zmbc-encode.sh stuff_*.mkv` triggers the same grouping.
+# Each input file (or group) is encoded with the selected modes/audio
+# codecs + GOP variants:
 #   avi-zmbc/<stem>-m0.zmbc       (zlib baseline, FLAC audio, 500-frame GOP)
 #   avi-zmbc/<stem>-m1.zmbc       (zstd deep-pack, FLAC audio, 500-frame GOP)
 #   avi-zmbc/<stem>-m0-kf64.zmbc  (zlib baseline, FLAC audio, 64-frame GOP) — only with --kfN
@@ -289,6 +296,41 @@ EOF
     esac
 done
 
+# ── Group inputs by common prefix+ext (so --concat can join them) ────────
+# Files of form `prefix_NNN.ext` that share the same `prefix.ext` are
+# bucketized into one record so a single .zmbc output can absorb them
+# all via repeated `--from-video` flags (the §6.32 concat form). Each
+# bucket is sorted NUMERICALLY by trailing number so `stuff_010.mkv`
+# follows `stuff_009.mkv` (lex sort would put 10 before 2). Files not
+# matching the pattern become singleton buckets keyed by their path so
+# unrelated inputs don't accidentally merge.
+group_inputs_by_prefix() {
+    python3 - "$@" <<'PY'
+import sys, re
+
+PATTERN = re.compile(r"^(.+)_(\d+)\.([a-zA-Z0-9]+)$")
+
+buckets = {}
+for path in sys.argv[1:]:
+    if not path:
+        continue
+    base = path.rsplit("/", 1)[-1]
+    m = PATTERN.match(base)
+    if m:
+        prefix, num, ext = m.group(1), int(m.group(2)), m.group(3)
+        buckets.setdefault(("prefix", prefix, ext), []).append((num, path))
+    else:
+        # Singleton: each non-matching file is its own group, keyed by
+        # its path so unrelated inputs never share a bucket.
+        buckets.setdefault(("singleton", path), []).append((0, path))
+
+# Deterministic output: sort bucket keys, sort entries within.
+for key in sorted(buckets.keys()):
+    entries = sorted(buckets[key])
+    print(" ".join(p for _, p in entries))
+PY
+}
+
 # ── Input list ──────────────────────────────────────────────────────────────
 if [[ ${#USER_INPUTS[@]} -gt 0 ]]; then
     INPUTS=("${USER_INPUTS[@]}")
@@ -300,6 +342,11 @@ else
         exit 66
     fi
 fi
+
+# Bucket each `prefix_NNN.ext` family into one group so the encoder
+# can --concat them via repeated --from-video (§6.32). mapfile splits
+# stdin into GROUPS[] one record per line.
+mapfile -t GROUPS < <(group_inputs_by_prefix "${INPUTS[@]}")
 
 mkdir -p "$OUTPUT_DIR"
 # Only create the custom report dir when the user asked for it
@@ -481,20 +528,35 @@ FOOTER
     echo "  summary: wrote $summary_path"
 }
 
-encode_job() {
-    local input=$1 mode=$2 output=$3
-    local kfi_override=${4:-}  # optional: --keyframe-interval N override
-    # Detect opus variant from the output filename: if it contains "-m1-opus",
-    # pass --audio-codec opus. Otherwise use the default (FLAC).
-    local audio_codec_arg=()
-    if [[ "$output" == *-m1-opus.zmbc ]]; then
-        audio_codec_arg=(--audio-codec opus $OPUS_BITRATE)
-    fi
+encode_group() {
+    # mode $1          (0 or 1, the encode mode)
+    # output $2        (target .zmbc path)
+    # kfi_override $3  (optional: --keyframe-interval N override; pass "" for default)
+    # inputs $@        (one or more input files; each becomes a --from-video arg)
+    #
+    # Multi-input buckets consume all files via repeated --from-video
+    # flags so the encoder produces one .zmbc containing a GOP per input
+    # (§6.32 concat). Each input boundary forces a new keyframe in the
+    # resulting stream; per-frame PCM boundaries are derived from the
+    # header's exact rational framerate via `floor((n+1)·R) − floor(n·R)`
+    # so A/V sync cannot drift across the boundary.
+    local mode=$1
+    local output=$2
+    local kfi_override=${3:-}
+    shift 3
+    local inputs=("$@")
 
     # Skip if the output file already exists.
     if [[ -f "$output" ]]; then
         echo "  mode $mode: skipping — $output already exists"
         return 0
+    fi
+
+    # Detect opus variant from the output filename: if it contains "-m1-opus",
+    # pass --audio-codec opus. Otherwise use the default (FLAC).
+    local audio_codec_arg=()
+    if [[ "$output" == *-m1-opus.zmbc ]]; then
+        audio_codec_arg=(--audio-codec opus $OPUS_BITRATE)
     fi
 
     # Derive the report path:
@@ -515,10 +577,23 @@ encode_job() {
         fi
         report_arg=(--report "$report_path")
     fi
-    echo "  mode $mode: $input → $output"
+
+    # Build one --from-video flag per input (the §6.32 repeatable form).
+    local from_video_args=()
+    local f
+    for f in "${inputs[@]}"; do
+        from_video_args+=(--from-video "$f")
+    done
+
+    local n=${#inputs[@]}
+    if (( n == 1 )); then
+        echo "  mode $mode: 1 input → $output"
+    else
+        echo "  mode $mode: ${n} inputs → $output"
+    fi
     # shellcheck disable=SC2086
     if "$ENCODER" pack \
-        --from-video "$input" \
+        "${from_video_args[@]}" \
         -o "$output" \
         -m "$mode" \
         "${report_arg[@]}" \
@@ -540,21 +615,49 @@ encode_job() {
 }
 
 # ── Main encode loop ──────────────────────────────────────────────────────
-for input in "${INPUTS[@]}"; do
-    if [[ ! -f "$input" ]]; then
-        echo "zmbc-encode: skipping — no such file: $input" >&2
-        continue
+# Iterate over bucketized groups (built by group_inputs_by_prefix above).
+# Singletons (1 file per group) keep the old per-input behaviour;
+# multi-file groups become one .zmbc with N GOPs (the §6.32 concat).
+for group in "${GROUPS[@]}"; do
+    # Split space-separated paths into an array.
+    # shellcheck disable=SC2206
+    files=( $group )
+    n=${#files[@]}
+
+    # Derive stem: use common prefix for multi-file groups, basename for singletons.
+    if (( n == 1 )); then
+        stem=$(basename "${files[0]}")
+        stem=${stem%.*}
+    else
+        first=$(basename "${files[0]}")
+        if [[ "$first" =~ ^(.+)_[0-9]+\.[a-zA-Z0-9]+$ ]]; then
+            stem="${BASH_REMATCH[1]}"
+        else
+            stem="$(basename "${files[0]}" | sed 's/\.[^.]*$//')-concat"
+        fi
     fi
 
-    stem=$(basename "$input")
-    stem=${stem%.*}
-    echo "=== $stem ==="
+    # Verify all input files exist before launching encodes.
+    missing=0
+    for f in "${files[@]}"; do
+        if [[ ! -f "$f" ]]; then
+            echo "zmbc-encode: skipping — no such file: $f" >&2
+            missing=1
+        fi
+    done
+    if (( missing )); then continue; fi
+
+    if (( n == 1 )); then
+        echo "=== $stem ==="
+    else
+        echo "=== $stem (${n} files: $(basename "${files[0]}") ... $(basename "${files[-1]}")) ==="
+    fi
 
     for mode in 0 1; do
         output="$OUTPUT_DIR/${stem}-m${mode}.zmbc"
         GENERATED_ZMBCS+=("$output")
 
-        encode_job "$input" "$mode" "$output" &
+        encode_group "$mode" "$output" "" "${files[@]}" &
 
         # Throttle: wait for a slot when at capacity.
         while (( $(jobs -r | wc -l) >= max_jobs )); do
@@ -565,7 +668,7 @@ for input in "${INPUTS[@]}"; do
     if (( ENCODE_OPUS )); then
         output="$OUTPUT_DIR/${stem}-m1-opus.zmbc"
         GENERATED_ZMBCS+=("$output")
-        encode_job "$input" "1" "$output" &
+        encode_group "1" "$output" "" "${files[@]}" &
         # Throttle after launching the opus job
         while (( $(jobs -r | wc -l) >= max_jobs )); do
             wait -n
@@ -577,7 +680,7 @@ for input in "${INPUTS[@]}"; do
             for mode in 0 1; do
                 output="$OUTPUT_DIR/${stem}-m${mode}-kf${kf_size}.zmbc"
                 GENERATED_ZMBCS+=("$output")
-                encode_job "$input" "$mode" "$output" "--keyframe-interval $kf_size" &
+                encode_group "$mode" "$output" "--keyframe-interval $kf_size" "${files[@]}" &
                 while (( $(jobs -r | wc -l) >= max_jobs )); do
                     wait -n
                 done
