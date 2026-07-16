@@ -1,12 +1,14 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <script>(function(){try{var t=localStorage.getItem("zmbc-theme");if(t!=="light"&&t!=="dark"){t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>zmbv.tv — Browse & Watch</title>
   <link rel="stylesheet" href="/src/style.css" />
 </head>
 <body>
+  <button id="theme-toggle" class="theme-toggle-btn" title="Toggle theme" aria-label="Toggle light/dark theme">☀</button>
   <div id="app"></div>
   <script type="module" src="/src/main.ts"></script>
 </body>

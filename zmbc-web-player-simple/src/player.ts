@@ -8,6 +8,7 @@ import { CRTPreset } from "zmbc-web-player-shared/shaders";
 import { AudioPlayer } from "zmbc-web-player-shared/audio";
 import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
 import JSZip from "jszip";
+import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 
 // ── Playlist types ──────────────────────────────────────────────────────
 
@@ -56,6 +57,7 @@ export class Player {
   private playlistEl: HTMLElement;
   private btnClearPlaylist: HTMLButtonElement;
   private btnExportPng: HTMLButtonElement;
+  private btnTheme: HTMLButtonElement;
 
   constructor() {
     const canvas = document.getElementById("canvas") as HTMLCanvasElement;
@@ -76,11 +78,13 @@ export class Player {
     this.playlistEl = document.getElementById("playlist-items") as HTMLElement;
     this.btnClearPlaylist = document.getElementById("btn-clear-playlist") as HTMLButtonElement;
     this.btnExportPng = document.getElementById("btn-export-png") as HTMLButtonElement;
+    this.btnTheme = document.getElementById("btn-theme") as HTMLButtonElement;
 
     this.bindEvents();
     window.addEventListener("resize", () => this.renderer.resize());
     this.bindDragDrop();
     this.renderPlaylist();
+    this.updateThemeButton();
   }
 
   // ── events ────────────────────────────────────────────────────────────
@@ -147,6 +151,11 @@ export class Player {
 
     this.btnExportPng.addEventListener("click", () => {
       this.exportPngSequence();
+    });
+
+    this.btnTheme.addEventListener("click", () => {
+      toggleTheme();
+      this.updateThemeButton();
     });
 
     this.selCrt.addEventListener("change", () => {
@@ -580,5 +589,10 @@ export class Player {
 
   private setStatus(msg: string): void {
     this.statusText.textContent = msg;
+  }
+  /** Reflect the current theme on the toolbar button: show the icon for
+   *  the OPPOSITE theme (target-state convention — sun means "click to go to light"). */
+  private updateThemeButton(): void {
+    this.btnTheme.textContent = getCurrentTheme() === "dark" ? "☀" : "🌙";
   }
 }

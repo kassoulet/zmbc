@@ -1,8 +1,41 @@
+/* Theme tokens. Default to dark; <html data-theme="light"> flips to light via the override block below. */
+:root {
+  --bg: #0a0a0a;
+  --bg-elevated: #111111;
+  --bg-card: #1a1a1a;
+  --bg-input: #1a1a1a;
+  --border: #333333;
+  --border-soft: #222222;
+  --text: #cccccc;
+  --text-bright: #eeeeee;
+  --text-muted: #888888;
+  --accent: #4a9;          /* shorthand for #44aa99 */
+  --accent-hover: #5bba8b;
+  --error: #c44;
+  --playlist-active-bg: #1a2a1a;
+}
+
+:root[data-theme="light"] {
+  --bg: #fafafa;
+  --bg-elevated: #f0f0f0;
+  --bg-card: #ffffff;
+  --bg-input: #ffffff;
+  --border: #d0d0d0;
+  --border-soft: #e0e0e0;
+  --text: #1a1a1a;
+  --text-bright: #000000;
+  --text-muted: #666666;
+  --accent: #2a6e60;       /* darkened from #4a9 for WCAG AA contrast on white (~5.7:1) */
+  --accent-hover: #1a5547;
+  --error: #c44;
+  --playlist-active-bg: #e0f0e8;
+}
+
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
 body {
-  background: #0a0a0a;
-  color: #ccc;
+  background: var(--bg);
+  color: var(--text);
   font-family: 'Courier New', monospace;
   display: flex;
   justify-content: center;
@@ -23,7 +56,7 @@ body {
   width: 100%;
   display: flex;
   justify-content: center;
-  background: #000;
+  background: #000;          /* pitch-black canvas backdrop regardless of theme */
   image-rendering: pixelated;
   position: relative;
 }
@@ -36,8 +69,8 @@ canvas {
 #controls {
   width: 100%;
   padding: 8px 16px;
-  background: #111;
-  border-top: 1px solid #222;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border-soft);
 }
 
 #control-bar {
@@ -48,29 +81,36 @@ canvas {
 }
 
 button {
-  background: #1a1a1a;
-  color: #eee;
-  border: 1px solid #333;
+  background: var(--bg-card);
+  color: var(--text-bright);
+  border: 1px solid var(--border);
   padding: 4px 12px;
   cursor: pointer;
   font-family: inherit;
   font-size: 13px;
 }
-button:hover { background: #2a2a2a; }
-button:active { background: #333; }
+button:hover { background: var(--bg-elevated); }
+button:active { background: var(--border); }
+
+#btn-theme {
+  font-size: 16px;
+  padding: 2px 8px;
+  line-height: 1;
+}
 
 input[type="range"] {
   flex: 1;
-  accent-color: #4a9;
+  accent-color: var(--accent);
 }
 
 #frame-info, #res-info {
   font-size: 12px;
   white-space: nowrap;
+  color: var(--text);
 }
 
 #status { margin-bottom: 6px; }
-#status-text { font-size: 11px; color: #888; }
+#status-text { font-size: 11px; color: var(--text-muted); }
 
 #load-section {
   display: flex;
@@ -81,18 +121,18 @@ input[type="range"] {
 
 #file-input { display: none; }
 #file-label {
-  background: #1a1a1a;
-  border: 1px solid #333;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
   padding: 3px 10px;
   cursor: pointer;
 }
-#file-label:hover { background: #2a2a2a; }
+#file-label:hover { background: var(--bg-elevated); }
 
 #url-input {
   flex: 1;
-  background: #1a1a1a;
-  color: #ccc;
-  border: 1px solid #333;
+  background: var(--bg-input);
+  color: var(--text);
+  border: 1px solid var(--border);
   padding: 3px 8px;
   font-family: inherit;
   font-size: 12px;
@@ -100,36 +140,36 @@ input[type="range"] {
 
 .crt-label {
   font-size: 12px;
-  color: #888;
+  color: var(--text-muted);
 }
 
 #btn-export-png {
-  background: #1a2a1a;
-  color: #4a9;
-  border: 1px solid #2a4a2a;
+  background: var(--bg-card);
+  color: var(--accent);
+  border: 1px solid var(--border);
   padding: 3px 10px;
   font-family: inherit;
   font-size: 12px;
 }
-#btn-export-png:hover { background: #2a3a2a; }
+#btn-export-png:hover { background: var(--bg-elevated); }
 #btn-export-png:disabled { opacity: 0.5; cursor: not-allowed; }
 
 #sel-crt {
-  background: #1a1a1a;
-  color: #ccc;
-  border: 1px solid #333;
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid var(--border);
   padding: 3px 6px;
   font-family: inherit;
   font-size: 12px;
   cursor: pointer;
 }
-#sel-crt:focus { outline: 1px solid #4a9; }
+#sel-crt:focus { outline: 1px solid var(--accent); }
 #sel-crt option {
-  background: #1a1a1a;
-  color: #ccc;
+  background: var(--bg-card);
+  color: var(--text);
 }
 
-/* Drag-and-drop zone */
+/* Drag-and-drop zone \u2014 stays dark with light text on the overlay regardless of theme. */
 #drop-zone {
   display: none;
   position: absolute;
@@ -140,18 +180,17 @@ input[type="range"] {
   gap: 8px;
   background: rgba(0, 0, 0, 0.85);
   border: 2px dashed #444;
-  color: #888;
+  color: #cccccc;             /* forced light text on the dark overlay */
   font-size: 18px;
   pointer-events: none;
   z-index: 10;
   transition: border-color 0.2s, color 0.2s;
 }
 
-/* Show drop zone when a file is being dragged over the window */
 body.drag-over #drop-zone {
   display: flex;
-  border-color: #4a9;
-  color: #4a9;
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 #drop-icon {
@@ -167,8 +206,8 @@ body.drag-over #drop-zone {
 /* Playlist panel */
 #playlist {
   width: 100%;
-  background: #0d0d0d;
-  border-top: 1px solid #222;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border-soft);
   max-height: 160px;
   display: flex;
   flex-direction: column;
@@ -180,8 +219,8 @@ body.drag-over #drop-zone {
   justify-content: space-between;
   padding: 4px 12px;
   font-size: 11px;
-  color: #666;
-  border-bottom: 1px solid #1a1a1a;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-soft);
   text-transform: uppercase;
   letter-spacing: 1px;
 }
@@ -189,13 +228,13 @@ body.drag-over #drop-zone {
 #btn-clear-playlist {
   background: none;
   border: none;
-  color: #555;
+  color: var(--text-muted);
   cursor: pointer;
   padding: 0 4px;
   font-size: 14px;
   line-height: 1;
 }
-#btn-clear-playlist:hover { color: #c44; }
+#btn-clear-playlist:hover { color: var(--error); }
 
 #playlist-items {
   overflow-y: auto;
@@ -209,13 +248,14 @@ body.drag-over #drop-zone {
   padding: 4px 12px;
   font-size: 12px;
   cursor: pointer;
-  border-bottom: 1px solid #111;
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--text);
   transition: background 0.15s;
 }
-.playlist-item:hover { background: #1a1a1a; }
+.playlist-item:hover { background: var(--bg-card); }
 .playlist-item.active {
-  background: #1a2a1a;
-  color: #4a9;
+  background: var(--playlist-active-bg);
+  color: var(--accent);
 }
 
 .playlist-item .track-name {
@@ -226,7 +266,7 @@ body.drag-over #drop-zone {
 }
 
 .playlist-item .track-remove {
-  color: #555;
+  color: var(--text-muted);
   font-size: 14px;
   cursor: pointer;
   padding: 0 2px;
@@ -234,11 +274,11 @@ body.drag-over #drop-zone {
   transition: opacity 0.15s;
 }
 .playlist-item:hover .track-remove { opacity: 1; }
-.playlist-item .track-remove:hover { color: #c44; }
+.playlist-item .track-remove:hover { color: var(--error); }
 
 .playlist-empty {
   padding: 16px 12px;
   font-size: 12px;
-  color: #444;
+  color: var(--text-muted);
   text-align: center;
 }

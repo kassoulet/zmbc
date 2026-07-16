@@ -10,6 +10,7 @@ import "./style.css";
 import { router } from "./router";
 import { renderBrowse } from "./browse";
 import { renderWatch } from "./watch";
+import { toggleTheme, getCurrentTheme, onThemeChange } from "zmbc-web-player-shared/theme";
 
 const app = document.getElementById("app");
 if (!app) {
@@ -29,3 +30,17 @@ router.onRoute((path, query) => {
     renderBrowse(app);
   }
 });
+
+// Theme toggle (fixed top-right). Registered once on startup; persists across
+// router innerHTML resets because the button lives outside #app in index.html.
+const themeToggle = document.getElementById("theme-toggle");
+if (themeToggle) {
+  const updateIcon = (t: "light" | "dark") => {
+    themeToggle.textContent = t === "dark" ? "☀" : "🌙";
+  };
+  updateIcon(getCurrentTheme());
+  themeToggle.addEventListener("click", () => {
+    toggleTheme();   // onThemeChange subscription below also fires
+  });
+  onThemeChange(updateIcon);
+}
