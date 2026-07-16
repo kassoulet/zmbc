@@ -5,6 +5,7 @@
 import { navigate } from "./router";
 import { loadManifest, ManifestEntry } from "./manifest";
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
+import { escapeHtml } from "zmbc-web-player-shared/dom";
 
 /** Lazily load a thumbnail and metadata by decoding the keyframe specified
  *  in the zmbc metadata's `thumbnail_keyframe` field (defaulting to frame 0).
@@ -231,11 +232,3 @@ function renderError(err: Error): string {
   `;
 }
 
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}

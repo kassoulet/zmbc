@@ -74,6 +74,14 @@ fn gop_frame_sample_bounds(
 
 // ── Audio engine ───────────────────────────────────────────────────────────
 
+/// Canonical Opus decode sample rate. The `opus` crate's
+/// `Decoder::new()` only accepts 8000/12000/16000/24000/48000 Hz.
+/// ffmpeg's libopus auto-resamples source audio to the nearest
+/// supported rate, so the decoder must always use 48000 Hz. The
+/// header's `audio_sample_rate` carries the *source* rate and is
+/// only used for R.8 per-frame floor math — not for Opus decode.
+const OPUS_DECODE_RATE: u32 = 48000;
+
 /// Manages FLAC/PCM → PCM decoding and cpal audio output via a ring buffer.
 ///
 /// The ring buffer is bounded to ~10 seconds of audio to prevent unbounded
@@ -260,8 +268,9 @@ impl AudioEngine {
     /// with zlib/zstd. Decompress, parse Ogg pages manually to extract
     /// Opus packet boundaries (no `ogg` crate dependency — the Ogg
     /// page format is simple enough to parse inline), decode each
-    /// packet via the `opus` crate, and split into K per-frame audio
-    /// slices for GOPs using R.8 floor math.
+    /// packet via the `opus` crate at the canonical [`OPUS_DECODE_RATE`]
+    /// (48000 Hz), and split into K per-frame audio slices for GOPs
+    /// using R.8 floor math.
     fn new_opus(
         frames: &[zmbc_core::ContainerBlock],
         framerate: zmbc_core::Framerate,
@@ -279,7 +288,7 @@ impl AudioEngine {
             }
         };
         // Maximum Opus frame is 120 ms.
-        let max_frame_samples = (audio_sample_rate as usize) * 120 / 1000;
+        let max_frame_samples = (OPUS_DECODE_RATE as usize) * 120 / 1000;
 
         let mut frame_audio: Vec<Vec<i16>> = Vec::new();
         let mut cur_frame: u64 = 0;
@@ -309,7 +318,7 @@ impl AudioEngine {
                     match zmbc_core::decompress(payload, compression, cap) {
                         Ok(d) => decode_ogg_opus(
                             &d,
-                            audio_sample_rate,
+                            OPUS_DECODE_RATE,
                             ch_cfg,
                             max_frame_samples,
                             verbose,
@@ -382,7 +391,7 @@ impl AudioEngine {
         }
         Self::init_audio_output(
             frame_audio,
-            audio_sample_rate,
+            OPUS_DECODE_RATE,
             audio_channels,
             AudioCodec::Opus,
         )

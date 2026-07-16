@@ -5,68 +5,10 @@
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset } from "zmbc-web-player-shared/shaders";
+import { AudioPlayer } from "zmbc-web-player-shared/audio";
+import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
+import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
-
-// ── Audio ─────────────────────────────────────────────────────────────
-
-class AudioPlayer {
-  private ctx: AudioContext | null = null;
-  private _src: AudioBufferSourceNode | null = null;
-  private _cachedBuffer: AudioBuffer | null = null;
-  private _cachedKey: string | null = null;
-
-  private ensureCtx(): AudioContext {
-    if (!this.ctx) this.ctx = new AudioContext();
-    return this.ctx;
-  }
-
-  play(flacBytes: Uint8Array, offsetSeconds: number = 0): void {
-    const ctx = this.ensureCtx();
-    if (ctx.state === "suspended") {
-      ctx.resume();
-    }
-
-    const key = `${flacBytes.byteOffset}:${flacBytes.byteLength}`;
-    const useCached = this._cachedKey === key && this._cachedBuffer !== null;
-
-    const playBuffer = (ab: AudioBuffer) => {
-      if (this._src) {
-        try { this._src.stop(); } catch { }
-        this._src = null;
-      }
-      const src = ctx.createBufferSource();
-      src.buffer = ab;
-      src.connect(ctx.destination);
-      this._src = src;
-      src.start(0, offsetSeconds);
-    };
-
-    if (useCached) {
-      playBuffer(this._cachedBuffer!);
-      return;
-    }
-
-    const buf = flacBytes.buffer.slice(
-      flacBytes.byteOffset,
-      flacBytes.byteOffset + flacBytes.byteLength,
-    ) as ArrayBuffer;
-    ctx.decodeAudioData(buf)
-      .then((ab) => {
-        this._cachedBuffer = ab;
-        this._cachedKey = key;
-        playBuffer(ab);
-      })
-      .catch(() => {});
-  }
-
-  close(): void {
-    this._src = null;
-    this._cachedBuffer = null;
-    this._cachedKey = null;
-    this.ctx?.close();
-    this.ctx = null;
-  }
-}
 
 export function renderWatch(container: HTMLElement, url: string): void {
   const rawName = url.split("/").pop() || url;
@@ -261,19 +203,6 @@ class WatchApp {
     this.showFrame(frame).catch((e) => setStatus(`Decode error: ${e.message}`));
   }
 
-  /** Compute the time offset (seconds) into the GOP audio for frame
-   *  `index` relative to the GOP's first frame. */
-  private gopAudioOffset(frame: number, gopStart: number): number {
-    const h = this.header!;
-    if (h.audio_sample_rate === 0 || h.framerate_num === 0) return 0;
-    const relFrame = frame - gopStart;
-    if (relFrame <= 0) return 0;
-    const samples = Math.floor(
-      (h.audio_sample_rate * h.framerate_den * relFrame) / h.framerate_num,
-    );
-    return samples / h.audio_sample_rate;
-  }
-
   private async showFrame(index: number): Promise<void> {
     if (!this.header) return;
     const pixels = await this.decoder.decodeFrame(index);
@@ -284,7 +213,7 @@ class WatchApp {
     const audio = this.decoder.lastAudio;
     if (audio && audio.length > 0) {
       const gopStart = this.decoder.lastAudioStartFrame;
-      const offset = this.gopAudioOffset(index, gopStart);
+      const offset = gopAudioOffset(index, gopStart, this.header!);
       this.audio.play(audio, offset);
     }
   }
@@ -299,11 +228,3 @@ function getEl<T extends HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
 }
 
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}

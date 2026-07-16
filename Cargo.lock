@@ -4870,6 +4870,7 @@ dependencies = [
  "flacenc",
  "flate2",
  "indicatif",
+ "opus",
  "png 0.17.16",
  "signal-hook",
  "zmbc-core",

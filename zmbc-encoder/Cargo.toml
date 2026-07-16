@@ -21,3 +21,4 @@ base64 = "0.22"
 indicatif = "0.17"
 
 [dev-dependencies]
+opus = "0.3"
