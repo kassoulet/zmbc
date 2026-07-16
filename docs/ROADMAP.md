@@ -58,6 +58,20 @@ of truth for both open items and the historical audit trail (the
 
 - `d930d37` / `f7d2532`: **§6.18 detect_zoom audit closure:** The `detect_zoom(width, height)` helper in `zmbc-encoder/src/main.rs` was previously rescaling 640×400 → 320×200 because it matched (640, 400) as a 2× zoom of (320, 200) before checking that (640, 400) is itself a native DOS resolution — silently corrupting the XRGB8888 (xtal_004) e2e fixture on every frame. The fix landed in `cecea33`; the audit gap is now closed by a dedicated `#[cfg(test)] mod detect_zoom_tests` block with 7 named cases (5 audit-spec + 2 added for the (320, 240) / (360, 240) DOS_RES gaps), each pinning the exact-match-first ordering so the regression can't return. ROADMAP §6.18 status flipped `[ ] open` → `[x] closed` with a one-line footnote citing `d930d37` so future greps for the older "§6.16 detect_zoom" label land there; the bullet renumbering landed in `1afe8fd` (encode-report V2 + wasm-encoder additions inserted above it). The `docs:` commit was force-amended through `f1e06ae` → `d5f6543` → `4ad5390` — prek `check-doc-drift` ✓ on every amend.
 
+- `[current]:` **§6.35 Optimisation V1 (`SETTINGS_INHERIT_PREV` carry-forward) — removed entirely (2026-07-16):**
+  User-directed removal of the `SETTINGS_INHERIT_PREV` carry-forward
+  optimisation from `docs/ROADMAP.md` §6.35. Rationale: reader-side
+  carry-forward forces tracking `last_resolved_per_gop` across prior
+  GOPs, requiring a linear walk GOP 0 → i before any S_I_P-emitting
+  GOP can be decoded — which breaks random-access seek. Bit-flag
+  rejected wholesale: no flag on the GOP lead-in flags byte, no
+  encoder mode that emits S_I_P, no reader carry-forward state. The
+  32-byte GOP lead-in keeps `gop_width(2) + gop_height(2) +
+  gop_par(1)` inline always. Bit 1 (`0x02`) of the GOP lead-in flags
+  byte remains FREE. No code change today (the prior draft
+  reader-side implementation had already been reverted to HEAD in
+  the previous audit pass).
+
 ## 3. Test gaps — Code-review findings not yet exercised
 
 ### 3.3 End-to-end lossless comparison against source video
@@ -1461,162 +1475,28 @@ piecewise).
 - `knowledge.md` updates the per-GOP timing/audio contract line
   to point at `/docs/ROADMAP.md#635`.
 
-#### Optimisation V1 — `SETTINGS_INHERIT_PREV` per-GOP flag for carry-forward from previous GOP
+#### Optimisation V1 — `SETTINGS_INHERIT_PREV` per-GOP carry-forward from previous GOP [REMOVED 2026-07-16]
 
-**Design rationale.** A uniform file (e.g. 320×200 / 50 fps /
-48 kHz stereo FLAC) currently repeats the per-GOP fields verbatim
-across thousands of GOPs. A single flag-bit in the GOP lead-in's
-flags byte lets a GOP indicate "use the previous GOP's resolved
-per-GOP fields", saving on-disk block bytes for homogeneous streams
-without changing the reader's effective model. Note: this is an
-**OPTIMISATION** on top of interpretation A — the *effective*
-per-GOP state is unchanged (a reader that ignores the flag sees
-identical values either way); only the on-disk bytecode
-representation is shorter when the flag is set.
+**Status:** Removed entirely (2026-07-16 by user direction). The
+`SETTINGS_INHERIT_PREV` carry-forward optimisation is **not in any
+plan**: no flag-bit on the GOP lead-in flags byte, no encoder mode
+that emits S_I_P, no reader carry-forward state.
 
-**Bit assignment.** **Bit 1 (`0x02`)** of the GOP lead-in's existing
-flags byte at offset `0x00`. The GOP lead-in flags byte currently
-uses bit 0 (`FRAME_FLAG_KEYFRAME = 0x01`) and bit 2
-(`FRAME_FLAG_GOP_BLOCK = 0x04`); bits 1, 3, 4, 5, 6, 7 are all free
-today, and **bit 1 is the lowest free bit** — chosen over bit 5
-(an earlier-drafted candidate) to follow the "lowest-free-bit-first"
-convention used by §6.34 / §6.35. Bit 1 lives on a *different byte*
-than §6.15's `INNER_FLAG_SKIP_FRAME = 0x08` (which sits on the
-inner-ZMBV per-delta-frame chunk header byte at
-[`zmbc-core/src/decode.rs`](../zmbc-core/src/decode.rs), where it
-also occupies bit 3 of *that* byte — the same numeric bit, a
-different byte, no conflict); and must NOT be confused with §6.15's
-inner-chunk bit 1 (`HAS_PALETTE = 0x02` — the 768-byte palette patch
-flag for 8-bit content).
+**Rationale.** Reader-side carry-forward requires tracking
+`last_resolved_per_gop` across all prior GOPs, which forces a
+linear walk GOP 0 → i before any S_I_P-emitting GOP can be
+decoded — breaking random-access seek. The 5 bytes per GOP cost
+(`gop_width(2) + gop_height(2) + gop_par(1)`) for uniform
+per-GOP-field files is deemed an acceptable tradeoff for
+seek-stability. The 32-byte GOP lead-in keeps `gop_width(2) +
+gop_height(2) + gop_par(1)` inline always; no carry-forward, no
+S_I_P bit, no resolved-state field on `SeekableZmbcReader`.
 
-**Inheritance semantics.** When `SETTINGS_INHERIT_PREV` (bit 1,
-`0x02`) is set on GOP `i`, the reader treats GOP `i`'s effective
-per-GOP fields (whichever sub-blocks §6.34 / §6.35 opt in to) as
-byte-identical to GOP `i - 1`'s resolved values. When clear, the
-reader parses the per-GOP fields normally. **Forced clear on GOP 0**
-(no previous GOP to inherit from — readers reject S_I_P SET on GOP 0
-with [`ZmbzError::GopTruncatedLeadIn`] extended or a new variant
-`ZmbzError::GopInheritPrevOnFirstGop`).
+**Bit-1 of the GOP lead-in flags byte remains FREE** (alongside
+bits 3, 4, 5, 6, 7 already free today). The per-GOP framerate +
+audio params feature in the §6.35 main body is unrelated to this
+removed carry-forward optimisation.
 
-**Distinction from `gop_par = 0xFF` sentinel.** The *existing*
-`gop_par = 0xFF` sentinel in §6.34 means "this *individual* `gop_par`
-field inherits from the **header**"; `SETTINGS_INHERIT_PREV` means
-"this *entire* per-GOP block (DIMS + FR + AUDIO as opted in) inherits
-from the **previous GOP**". They're orthogonal mechanisms: a GOP can
-have `gop_par = 0xFF` AND `S_I_P = clear` (carries the
-header-inherited `gop_par`), or `gop_par = real_value` AND
-`S_I_P = set` (skips ALL per-GOP fields including `gop_par`,
-its real value included).
-
-**Compatibility with §6.34 / §6.35 "interpretation A".** §6.34 /
-§6.35 describe per-GOP fields under "interpretation A: always-present
-real values". The S_I_P optimisation is an **optional encode-time
-optimisation**, NOT a contradiction: S_I_P *clear* ≡ the §6.34/§6.35
-literal "always present" wording holds outright; S_I_P *set* ≡ the
-§6.34/§6.35 *effective* state still holds (the reader resolves it
-on the fly), but the on-disk byte count is reduced. Documentation
-of the per-GOP fields under "interpretation A" applies to the
-EFFECTIVE state, not the on-disk bytecode representation.
-
-**Lead-in size table extension.** Extends the §6.35 table:
-
-| HeaderFlags bits  | S_I_P CLEAR | S_I_P SET |
-|-------------------|-------------|-----------|
-| none              | 27          | 27        |
-| DIMS only         | 32          | 27        |
-| AUDIO only        | 34          | 27        |
-| FR only           | 35          | 27        |
-| DIMS + AUDIO      | 39          | 27        |
-| DIMS + FR         | 40          | 27        |
-| AUDIO + FR        | 42          | 27        |
-| DIMS + FR + AUDIO | 47          | 27        |
-
-The 27-column also represents the GOP 0 case where S_I_P is forced
-clear but no per-GOP fields are gated. S_I_P SET on a file with no
-HeaderFlags bits set is meaningless (nothing to inherit from); see
-pitfall #5.
-
-**Reader state machine.** `SeekableZmbcReader` gains a private field
-holding `Option<ResolvedPerGopFields>`. In implementation it must
-be shared with the audio thread (which needs the current GOP's
-resolved audio params for A/V lockstep); the implementation PR
-picks between `Arc<Mutex<...>>` and `Arc<RwLock<...>>` — under no
-circumstances use `RefCell` (`RefCell` is `!Sync` and cannot be
-shared across threads; this was an early-draft error caught in
-design review). On `read_container_block` for the `Gop` variant,
-after the lead-in flags byte is read:
-- If `flags & 0x02 != 0` AND `last_resolved_per_gop.is_some()`:
-  copy the resolved fields; do NOT consume per-GOP block bytes
-  from the lead-in.
-- If `flags & 0x02 != 0` AND `last_resolved_per_gop.is_none()`:
-  ERROR (GOP 0 case — S_I_P must clear).
-- If `flags & 0x02 == 0`: parse per-GOP fields normally (5 bytes
-  for DIMS, 8 bytes for FR, 7 bytes for AUDIO, depending on the
-  file's HeaderFlags), update `last_resolved_per_gop`.
-
-**Seek-into-middle semantics.** When
-`SeekableZmbcReader::seek_to_frame(N)` lands on GOP `i` with
-S_I_P SET, and the reader just opened the file (no in-memory
-state):
-- If `ZmbzIndex::index.is_some()`: walk backwards through
-  `gop_block_sizes` until a non-inherit GOP is found; use its
-  resolved per-GOP fields as the seed for the forward walk from
-  GOP 0 to GOP `i` (reusing §6.33's `gop_pcm_offsets` machinery
-  is part of why this is worth landing).
-- If `ZmbzIndex::index.is_none()` (no footer): fall back to
-  streaming linear scan from GOP 0, accumulating
-  `last_resolved_per_gop` along the way.
-
-**Encoder rule.** Inside `encode_one_gop` / `write_zmbc_reencode` /
-streaming paths, after computing GOP `i`'s per-GOP field values,
-compare verbatim against GOP `i - 1`'s resolved values:
-- If all fields match → set `SETTINGS_INHERIT_PREV`, skip the
-  per-GOP block bytes for this GOP.
-- Otherwise → clear `SETTINGS_INHERIT_PREV`, write the per-GOP
-  block bytes normally.
-- GOP 0 unconditionally clears `SETTINGS_INHERIT_PREV`.
-- Files with no per-GOP fields gated (no HeaderFlags bit set):
-  `SETTINGS_INHERIT_PREV` is **reserved must-clear** — readers
-  treat it as graceful no-op, but the encoder should clear it
-  preemptively (pitfall #5).
-
-**Verify invariant composition.** The verify subcommand audit
-("WARN + eprintln! line per GOP + exit 1 on any per-GOP audio /
-dims / framerate mismatch with header") composes cleanly because
-verify operates on the **parsed `GopBlock` structs** — the
-EFFECTIVE state after carry-forward resolution, NOT the on-disk
-raw bytes. A uniform file with S_I_P SET on every GOP after GOP 0
-reads back identically to a uniform file with S_I_P CLEAR on every
-GOP. A future code change that moves verify to on-disk byte walks
-would need to be guarded against S_I_P false positives — call out
-explicitly in the verify PR.
-
-**Pitfalls.**
-1. **GOP 0 must clear.** A write bug that emits S_I_P SET on GOP 0
-   is a parser-safety reject.
-2. **Mid-stream audio codec switch.** GOP `i` has `gop_audio_codec =
-   FLAC` 48 kHz stereo; GOP `i + 1` has `gop_audio_codec = Opus` 48
-   kHz stereo. A/V fields other than codec match — encoder MUST
-   clear S_I_P at GOP `i + 1`, and the player's audio resampler MUST
-   flush its internal state at the GOP boundary to handle the
-   codec switch correctly. (Per §6.35's "encoder-resample contract
-   strict", the encoder always resamples to a single common rate
-   anyway — the mid-stream codec switch is a different concern.)
-3. **DIMS-block absent but other blocks present.** A file with
-   HeaderFlags bit 3 (FR) set but bit 2 (DIMS) clear should have
-   the encoder skip the DIMS-equality check entirely (no DIMS
-   block to carry or inherit). The encoder must branch on which
-   HeaderFlags bits are set.
-4. **Player A/V thread safety.** The resolved per-GOP fields must
-   be shareable with the audio thread. Under no circumstances use
-   `RefCell` (which is `!Sync`); use `Arc<Mutex<...>>` or
-   `Arc<RwLock<...>>` instead. Implementation PR picks between
-   the two depending on read/write frequency.
-5. **Reserved must-clear on non-opt-in files.** A v1 file with no
-   per-GOP HeaderFlags bits set has no per-GOP block to inherit
-   from. Readers accept S_I_P SET in this case (graceful no-op) so
-   a buggy encoder doesn't corrupt the file; but the encoder
-   should clear it preemptively.
 
 **Byte savings.** A 30 min / 60 fps / 500-frame GOPs capture yields
 `108,000 / 500 = 216` GOPs. With S_I_P SET on every GOP after GOP 0
