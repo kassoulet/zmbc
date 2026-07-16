@@ -1154,7 +1154,20 @@ refactor — the wasm path is the most memory-constrained target).
 
 ### 6.34 Per-GOP resolution changes: support DOSBox captures with mid-stream mode switches
 
-**Status:** [ ] open — Priority: High — Container-breaking format change
+**Status:** [x] done (simplified) — commit `9a772b2` shipped
+`gop_width`/`gop_height`/`gop_par` **unconditionally**, as a permanent
+part of the 32-byte GOP lead-in — every GOP carries these three fields,
+no `HeaderFlags` bit gates them. The flag-gated 27-vs-32-byte
+back-compat scheme described in the design write-up below
+(`HeaderFlags::PER_GOP_DIMENSIONS`, bit 2) was **never implemented**
+and is not planned — bit 2 (`0x04`) remains reserved/unallocated (see
+§6.35's corrected bit table). The write-up below is kept for
+historical/design-rationale context (it explains *why* the fields
+exist and the viewport/max-dimension model); treat any "gated behind a
+flag" or "27-byte v1 lead-in" claim in it as superseded by this note —
+no shipped reader has ever parsed a 27-byte GOP-atomic lead-in. §6.35
+builds a *genuinely* flag-gated extension on top of this unconditional
+32-byte base.
 
 DOSBox captures (and some real-hardware recordings) switch video modes
 mid-stream — e.g. a demo starts in 320×200 Mode 13h for the intro,
@@ -1243,13 +1256,17 @@ multiple files (losing the continuous-playback experience).
   `gop_height` / `gop_par` to the JavaScript layer so the renderer
   knows the upload dimensions and aspect ratio.
 
-**Format versioning:**
+**Format versioning (as originally proposed — NOT what shipped, see the
+corrected Status note at the top of this entry):**
 - This is a **container-breaking** change — old decoders cannot parse
   per-GOP dimensions.  Bump the header version byte to `Version 2` OR
   adda new `HeaderFlags::PER_GOP_DIMENSIONS` bit (bit 2, currently reserved; bit 0 is `FLAG_FOOTER_INDEX_PRESENT`, bit 1 is `FLAG_METADATA_PRESENT` per `zmbc-core/src/header.rs` lines 247-280).  The flag approach is preferred: a v1 decoder sees the
   unknown flag bit and hard-rejects per `docs/FORMAT.md` §Spec Notes E2
   (reserved bits are not forward-compatible), which is the correct
   behaviour — better a clean error than silently corrupted playback.
+  **What actually shipped:** no flag, no version bump — the fields are
+  unconditional and `Version` stays `1` (the format is unreleased WIP).
+  Bit 2 remains reserved/unallocated.
 - The on-disk magic (`b"ZMBC"`) stays unchanged.
 
 **Open design questions:**
@@ -1326,11 +1343,11 @@ a non-conforming GOP slip through is invisible to `verify`.
 
 **Wire format change — extended GOP lead-in:**
 
-The 27-byte GOP lead-in extends via §6.34's 5-byte dimensions block
-(when `PER_GOP_DIMENSIONS` is set) and a 15-byte §6.35 block (when
-`PER_GOP_FRAMERATE` or `PER_GOP_AUDIO` is set). No sentinels — every
-field carries a real value, allowing uniform files to repeat the
-header's value verbatim across every GOP.
+The (unconditional, per §6.34) 32-byte GOP lead-in gains an
+**additional** 15-byte §6.35 block when `PER_GOP_FRAMERATE` or
+`PER_GOP_AUDIO` is set. No sentinels — every field carries a real
+value, allowing uniform files to repeat the header's value verbatim
+across every GOP.
 
 | Field | Location | Size | Notes |
 |---|---|---|---|
@@ -1347,7 +1364,7 @@ header's value verbatim across every GOP.
 |---|---|---|
 | 0 | `FLAG_FOOTER_INDEX_PRESENT` (`0x01`) | taken |
 | 1 | `FLAG_METADATA_PRESENT` (`0x02`) | taken |
-| 2 | `FLAG_PER_GOP_DIMENSIONS` (`0x04`) | **new — §6.34** (corrects §6.34's stale "bit 1" claim; bit 1 is `FLAG_METADATA_PRESENT`). Module-level `pub const u8 = 0x04` in `zmbc-core/src/header.rs` beside the existing `FLAG_FOOTER_INDEX_PRESENT` / `FLAG_METADATA_PRESENT`. The `HeaderFlags` struct gains a `PER_GOP_DIMENSIONS: Self` instance const (mirroring the existing `FOOTER_PRESENT` / `METADATA_PRESENT` style — the `_PRESENT` suffix lives on the module-level `FLAG_*` constant, NOT duplicated on the struct const) plus `has_per_gop_dimensions` / `with_per_gop_dimensions` helpers. |
+| 2 | — (`0x04`) | **NOT IMPLEMENTED — reserved/unallocated.** §6.34's per-GOP dimensions shipped unconditionally (commit `9a772b2`, no flag). A `FLAG_PER_GOP_DIMENSIONS` bit was proposed here in an earlier draft of this entry; it was never built and there are no plans to retrofit it. Do not silently repurpose bit 2 for something unrelated — a future per-GOP feature that genuinely needs a dedicated bit may still claim it, but it is not "taken" by §6.34. |
 | 3 | `FLAG_PER_GOP_FRAMERATE` (`0x08`) | **new — §6.35**. Same naming pattern: module `pub const FLAG_PER_GOP_FRAMERATE: u8 = 0x08`; `HeaderFlags::PER_GOP_FRAMERATE` instance const + `has_per_gop_framerate` / `with_per_gop_framerate` helpers (matches the existing `has_footer_index` / `with_footer_index` style — verb-then-noun). |
 | 4 | `FLAG_PER_GOP_AUDIO` (`0x10`) | **new — §6.35**. Same naming pattern: module `pub const FLAG_PER_GOP_AUDIO: u8 = 0x10`; `HeaderFlags::PER_GOP_AUDIO` instance const + `has_per_gop_audio` / `with_per_gop_audio` helpers. |
 | 5-7 | — | reserved for future |
@@ -1360,23 +1377,27 @@ header's value verbatim across every GOP.
 > share the `0x08` value but occupy different positions in the wire format
 > — no collision.
 
-**Lead-in byte sizes (interpretation (A)):**
+**Lead-in byte sizes (interpretation (A), corrected for §6.34's actual
+unconditional behaviour):**
 
 | Active flags | Lead-in bytes |
 |---|---|
-| v1 — none of bits 2/3/4 | 27 |
-| §6.34 only (bit 2) | 32 |
-| §6.35 only (bit 3 or bit 4) | 42 |
-| §6.34 + §6.35 (any combination) | 47 |
+| §6.35 inactive (neither bit 3 nor 4 set) | 32 |
+| §6.35 active (bit 3 or bit 4 or both) | 47 |
+
+An earlier draft of this table had 4 rows (27/32/42/47), assuming
+§6.34's dims block was itself flag-gated (bit 2) and could be absent.
+It never was — the dims block is unconditional (see §6.34's corrected
+status above) — so the 27-byte and 42-byte rows are **not reachable**
+by any shipped writer or expected by any shipped reader. Only the two
+rows above are real.
 
 **Interpretation (A) lock-in:** When ANY of bits 3/4 is set, the FULL
 15-byte §6.35 block is emitted on every GOP — bits 3 and 4 do not
 individually gate sub-blocks. The bits are advisory metadata about
 writer capability (verified by `verify`); the layout is uniform
-whenever §6.35 is active. This matches interpretation (A) of the
-user's design choice ("always-present, no sentinels, real values") at
-the §6.35-block level. §6.34 retains its own bit-conditional 5-byte
-block separately.
+whenever §6.35 is active. §6.34's 5-byte dims block is unconditional
+(not bit-gated at all) and always precedes the optional §6.35 block.
 
 **R.8 lockstep A/V math migration:**
 
@@ -1437,41 +1458,35 @@ ffmpeg `-vf fps=N` per-segment) pass through verbatim per GOP;
 
 **Cross-references:** §3.3 (e2e fixtures must exercise bit 3 VFR +
 bit 4 audit + uniform + mixed combinations) · §6.34 (per-GOP
-dimensions — shared bit pattern, conditional 5-byte block) · §6.32
+dimensions — unconditional 32-byte base the §6.35 block is appended
+to; NOT a shared bit pattern, see §6.34's corrected status) · §6.32
 (one-file videos via `--concat` — audit invariant applies across
 stitched inputs) · §6.33 (streaming-memory audit — `gop_pcm_offsets` reuses
 `gop_stats()` scan) · §4.1 / ARCHITECTURE.md (peak-decoding-memory
 formula becomes piecewise-max over GOPs) · docs/FORMAT.md GOP Block
-Layout (lead-in sizes 27/32/42/47) · `knowledge.md` (per-GOP
+Layout (reachable lead-in sizes: 32 / 47) · `knowledge.md` (per-GOP
 timing/audio contract) · zmbc-core/src/header.rs `HeaderFlags` enum
 (lines 247-280) · zmbc-core/src/seekable.rs `gop_stats` (precompute
-hook) · zmbc-core/src/decode.rs `cumulative_samples` (rewrite to
-piecewise).
+hook) · zmbc-core/src/lib.rs `cumulative_samples` (closed-form kept
+for the uniform fast path; per-GOP piecewise resolution added
+alongside it, see §6.35's player-side notes).
 
 **Doc-sync required in the §6.35 step-1 `docs:` commit:**
-- `docs/ARCHITECTURE.md` §4.1 peak-decoding-memory formula updates
-  from closed-form `header × K` to piecewise-max over GOPs;
-- `docs/FORMAT.md` GOP Block Layout table grows to show the
-  per-flag-combination lead-in sizes (27/32/42/47 bytes);
-- `docs/FORMAT.md` Spec Notes grows to describe bits 2/3/4 (DIMS /
-  TIME / AUDIO) in the `HeaderFlags` byte;
-- These land in `scripts/check-doc-drift.sh` as **new** drift-check
-  entries; the 42 existing v1 checks remain untouched and no v1
-  entry is removed. v2 constants are added on top of the v1 set.
-  The v2 constants guard the wire-format against silent regressions
-  in the per-flag lead-in size math:
-  `GOP_LEAD_IN_BASE = 27` (no per-GOP bits set),
-  `GOP_LEAD_IN_WITH_DIMS = 32` (§6.34 only — adds 5-byte block),
-  `GOP_LEAD_IN_WITH_FR_OR_AUDIO = 42` (§6.35 only — adds 15-byte
-  block; `WITH_TIME` and `WITH_AUDIO` reduce to the SAME byte count
-  because both append the full 15-byte §6.35 block under
-  interpretation (A) and never individually gate sub-blocks),
-  `GOP_LEAD_IN_FULL = 47` (§6.34 + §6.35).
-  **Each constant is the TOTAL lead-in bytes for ONE flag
-  combination; they are NOT additive** — adding `WITH_DIMS` (32)
-  and `WITH_FR_OR_AUDIO` (42) does not give `FULL` (47); the
-  47-byte total is a distinct field-layout counted separately
-  (`27 + 5 + 15` literally).
+- `docs/ARCHITECTURE.md` §4.1: note the audio-ring-buffer term as a
+  max over per-GOP `gop_audio_sample_rate`/`gop_audio_channels` when
+  §6.35 is active (a documentation-precision addition, not a rewrite
+  of the closed-form video-memory formula, which stays keyed on
+  header `width`/`height`/`K` — §6.34's dims are already unconditional
+  and don't change that formula's shape).
+- `docs/FORMAT.md` GOP Block Layout table gains the optional 15-byte
+  §6.35 block description and the corrected 2-row reachable-size table
+  (32 / 47 — **not** 27/32/42/47, since §6.34's dims block is
+  unconditional, see its corrected status above);
+- `docs/FORMAT.md` Spec Notes grows a `HeaderFlags` bit table (bit 2
+  reserved/unallocated, bits 3/4 new for §6.35);
+- These land in `scripts/check-doc-drift.sh` as a **new** drift-check
+  entry: `GOP_LEAD_IN_WITH_TIME_AUDIO = 47` (the existing
+  `GOP_LEAD_IN = 32` check is untouched — it was already correct).
 - `knowledge.md` updates the per-GOP timing/audio contract line
   to point at `/docs/ROADMAP.md#635`.
 

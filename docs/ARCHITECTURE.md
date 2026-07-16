@@ -214,7 +214,7 @@ full GOP's worth of decoded RGBA frames) and the audio ring buffer.
 | **Frame RGBA** | `W × H × 4` | `width` × `height` × 4 (always RGBA8888 output). One frame always resident as the front-buffer display surface. |
 | **GOP cache front** | `W × H × 4 × K` | Same per-pixel cost, multiplied by `K` = max `frame_count` field across all GOP lead-ins (i.e. the largest GOP in the file). |
 | **GOP cache back** | `W × H × 4 × K` | Same size when double-buffer prefetch is active (the player's background decode path). Zero when prefetch is disabled. |
-| **Audio ring buffer** | `rate × ch × 2 × 10` | `audio_sample_rate` × `audio_channels` × 2 (s16le) × 10 seconds. Bounded by cpal's negotiated output rate; always allocated when audio is present (`AudioCodec ≠ None`). |
+| **Audio ring buffer** | `rate × ch × 2 × 10` | `audio_sample_rate` × `audio_channels` × 2 (s16le) × 10 seconds. Bounded by cpal's negotiated output rate; always allocated when audio is present (`AudioCodec ≠ None`). When [§6.35](./ROADMAP.md#635-per-gop-framerate--audio-params-support-vfr--writer-side-uniformity-auditing)'s per-GOP audio block is active, `rate`/`ch` are strictly the max over all GOPs' `gop_audio_sample_rate`/`gop_audio_channels` — equal to the header's uniform value for a conformant writer (milestone-1 writer always emits uniform values; `verify`'s audit is what catches a non-conformant one). |
 | **Decoder scratch** | `max(keyframe_decompressed)` | Largest `keyframe_decompressed` field across all GOP lead-ins — the decompressed keyframe body (planar + optional palette). Small relative to the GOP cache — typically a single frame's worth of raw pixels plus 769 bytes of overhead. |
 | **Footer index** | `num_gops × 4` | 4 bytes per GOP entry (u32 LE block size). Negligible — even 100,000 GOPs ≈ 390 KiB. |
 | **Wasm heap (web only)** | `≈ 2 MiB` overhead | The compiled `zmbc-core` Wasm binary. Not derivable from the header; add as a constant when targeting the browser player. |
@@ -254,8 +254,10 @@ peak ≈                                               ≈ 978.7 MiB
 > K=500, the double-buffer GOP cache alone is ~977 MiB. Halving the
 > keyframe interval to K=250 roughly halves peak memory. For browser
 > playback, keep K small enough that the Wasm heap (typically 128–256 MiB)
-> can hold the front GOP cache. See `` §6.33 for the
-> streaming-memory audit plan.
+> can hold the front GOP cache. See [`ROADMAP.md` §6.33](./ROADMAP.md#633-audit-streaming-decode-path-verify-frame-by-frame-not-bulk-gop-decompress-into-memory)
+> for the streaming-memory audit plan, and
+> [§6.35](./ROADMAP.md#635-per-gop-framerate--audio-params-support-vfr--writer-side-uniformity-auditing)
+> for the per-GOP audio-ring-buffer nuance above.
 
 ---
 
