@@ -348,8 +348,30 @@ fi
 
 # Bucket each `prefix_NNN.ext` family into one group so the encoder
 # can --concat them via repeated --from-video (§6.32). mapfile splits
-# stdin into GROUPS[] one record per line.
-mapfile -t GROUPS < <(group_inputs_by_prefix "${INPUTS[@]}")
+# stdin into INPUT_GROUPS[] one record per line.
+#
+# IMPORTANT: the array name MUST NOT be `GROUPS` — that is a bash-
+# reserved readonly array holding the current user's GIDs (1000, 20,
+# 24, ...). `mapfile -t GROUPS` would silently no-op, and the
+# downstream `for group in "${GROUPS[@]}"` loop would iterate over
+# GIDs instead of the function output, causing every per-file
+# existence check to fail with "no such file: 1000". Three bugs deep
+# in a single §6.32 wire-up before someone noticed. Don't undo this.
+#
+# The `set +o pipefail` / `set -o pipefail` bracket is also load-bearing:
+# Python's stdout is closed by mapfile once all N lines are read, so
+# Python's atexit flush raises BrokenPipeError (exit 141). With
+# pipefail that propagates out of the `<(...)` substitution, and
+# `|| true` *inside* the substitution does NOT save us — bash's
+# `set -e` still fires on the compound command's perceived exit
+# status and kills the script even though mapfile already received
+# every byte. Suspending just pipefail (not errexit) is the surgical
+# fix (verified by minimal-repro TEST 6 in the commit history).
+# `2>/dev/null` still suppresses the BrokenPipeError traceback from
+# Python's stderr.
+set +o pipefail
+mapfile -t INPUT_GROUPS < <(group_inputs_by_prefix "${INPUTS[@]}" 2>/dev/null)
+set -o pipefail
 
 mkdir -p "$OUTPUT_DIR"
 # Only create the custom report dir when the user asked for it
@@ -621,7 +643,7 @@ encode_group() {
 # Iterate over bucketized groups (built by group_inputs_by_prefix above).
 # Singletons (1 file per group) keep the old per-input behaviour;
 # multi-file groups become one .zmbc with N GOPs (the §6.32 concat).
-for group in "${GROUPS[@]}"; do
+for group in "${INPUT_GROUPS[@]}"; do
     # Split space-separated paths into an array.
     # shellcheck disable=SC2206
     files=( $group )
