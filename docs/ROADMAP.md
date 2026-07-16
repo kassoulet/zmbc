@@ -1046,7 +1046,7 @@ implemented once in the shared decoder, not duplicated).
 
 ### 6.33 Audit streaming decode path: verify frame-by-frame, not bulk-GOP decompress into memory
 
-**Status:** [ ] open — Priority: High — Correctness / memory-budget regression risk
+**Status:** [~] open — Priority: High — Audio fix landed; video audit + wasm + cache remain
 
 The current player (both desktop `zmbc-player/` and wasm
 `zmbc-server/`) reads one `ContainerBlock` at a time and decodes its
@@ -1056,21 +1056,20 @@ the decoder MUST decompress the entire GOP into memory before it can
 walk the K per-frame inner chunks.  This means peak memory is bounded
 by the largest GOP, not by a single frame.
 
-This is the intended architecture — per-frame decode inside a GOP is
-ONLY possible after the full `gop_video_payload` is decompressed
-(that's how the codec works: the compressor sees the full GOP body at
-once, and the decompressor needs the same contiguous byte stream to
-extract individual frames).  The question for this audit is whether
-there are **additional** bulk allocations that blow the memory budget
-beyond what the architecture requires:
+**What's been fixed (2026-07-16):**
+- Audio double-allocation in `new_flac` and `new_opus`: `to_vec()`
+  clones replaced with `Vec::split_off()` reverse-extraction.
+  Peak memory halved (~2× → ~1× GOP PCM).
+
+**What remains:**
 
 **What to audit:**
 
 | Area | File(s) | Check |
 |---|---|---|
 | **Video decode** | `zmbc-core/src/decode.rs` (`decode_gop_atomic`) | Confirm the decompressed GOP body is walked frame-by-frame inside `decode_gop_atomic` — each frame's RGBA is produced from the same shared `prev_frame` buffer and the caller picks which frame to cache. No duplicate `Vec<u8>` for every frame in the GOP simultaneously. |
-| **Audio decode (FLAC)** | `zmbc-player/src/audio.rs` (`new_flac`, `decode_flac_slice`) | `decode_flac_slice` returns a `Vec<i16>` of the ENTIRE GOP's decoded PCM. The per-frame slices are `to_vec()` copies of sub-ranges — so the FULL GOP audio is simultaneously in memory as one Vec + K per-frame Vecs. This is the dominant audio memory consumer for long GOPs. |
-| **Audio decode (Opus)** | `zmbc-player/src/audio.rs` (`new_opus`, `decode_ogg_opus`) | Same pattern as FLAC: `decode_ogg_opus` returns a full GOP's PCM in one `Vec<i16>`, then per-frame slices are `to_vec()` copies. Same double-allocation concern. |
+| **Audio decode (FLAC)** | `zmbc-player/src/audio.rs` (`new_flac`) | ✅ **Fixed** — `new_flac` no longer uses `to_vec()` per-frame clones. Instead, per-frame offsets are pre-computed and frames are extracted in reverse order via `Vec::split_off(start)` (O(1) pointer move per frame, no copy). Frame 0 uses `std::mem::take` for a zero-cost swap. Peak memory during GOP audio init drops from ~2× GOP PCM (full buffer + K per-frame copies) to ~1× GOP PCM (the full buffer shrinks as frames are split off). Verbose logging preserved. |
+| **Audio decode (Opus)** | `zmbc-player/src/audio.rs` (`new_opus`) | ✅ **Fixed** — same `split_off`-based extraction as FLAC. Per-frame start offsets pre-computed, frames extracted in reverse via `Vec::split_off(start)`, frame 0 via `std::mem::take`. `end_samples` computation removed entirely (split_off naturally terminates at the next frame boundary). Peak memory drops from ~2× to ~1× GOP PCM. |
 | **Audio decode (PCM)** | `zmbc-player/src/audio.rs` (`new_pcm`) | PCM payloads are already per-frame (or per-GOP but uncompressed) — the code already walks payload slices directly without building a second full-GOP buffer. This path is fine. |
 | **GOP cache** | `zmbc-player/src/cache.rs` | The cache stores `K × width × height × 4` bytes of RGBA frames per GOP (double-buffered: front + back). This is bounded by the largest GOP size × frame size. For 500-frame GOPs at 640×400 this is ~500 MB for the cache alone — confirm this is acceptable and documented. |
 | **Wasm decoder** | `zmbc-server/src/lib.rs` (`ZmbcWasmDecoder`) | The wasm decoder runs in a browser with a limited heap (typically 128–256 MiB). Verify that the streaming decode path doesn't hold multiple GOPs in memory simultaneously; each `decode_gop` request should produce one frame at a time and release the decompressed GOP body before the next request. |
@@ -1078,15 +1077,16 @@ beyond what the architecture requires:
 
 **Specific risks identified:**
 
-1. **Audio double-allocation** — `new_flac` and `new_opus` both produce
-   `frame_audio: Vec<Vec<i16>>` where every per-frame slice is a
-   separate `Vec<i16>` copied from the single GOP-wide decoded buffer.
-   For a 500-frame GOP at 48 kHz stereo (960 samples/frame), the GOP
-   buffer is ~960,000 i16 values = ~1.9 MiB, and the per-frame Vecs
-   collectively hold the same data again (~1.9 MiB).  Total: ~3.8 MiB
-   per GOP.  Mitigation: the per-frame slices could borrow from the
-   GOP buffer instead of cloning (`Cow<[i16]>` or a lending iterator),
-   but this is a larger refactor.
+1. **Audio double-allocation** — ✅ **Resolved.**  `new_flac` and `new_opus`
+   now use `Vec::split_off()` instead of `to_vec()` for per-frame
+   extraction.  For a 500-frame GOP at 48 kHz stereo (960 samples/frame),
+   peak memory dropped from ~3.8 MiB (GOP buffer + K per-frame copies) to
+   ~1.9 MiB (GOP buffer only, which shrinks as frames are split off).
+   The `split_off` pattern processes frames in reverse order (K−1 down to
+   0) so each call only moves the current tail; total cost is O(N) one
+   move per sample across all frames.  Frame 0 uses `std::mem::take` for
+   a zero-cost pointer swap.  Verbose logging in `new_flac` is preserved
+   (still computes `start`/`end` for the `eprintln!` before extraction).
 
 2. **GOP cache for ultra-long GOPs** — `K=500` at 640×400×4 = ~512 MiB
    for the front buffer alone.  This is the elephant in the room for
@@ -1101,13 +1101,17 @@ beyond what the architecture requires:
    MiB for audio).  This may exceed typical wasm heap limits.
 
 **Acceptance criteria:**
-- [ ] Verify that no code path allocates a full-GOP buffer AND
+- [x] ~~Verify that no code path allocates a full-GOP buffer AND
   per-frame copies simultaneously for longer than the decode of
-  a single GOP (i.e., the full-GOP buffer is dropped before the
-  next GOP starts).
-- [ ] Document the peak memory formula in `docs/ARCHITECTURE.md`
+  a single GOP~~ — Audio path fixed (FLAC + Opus now use `split_off`;
+  PCM was already fine). Video decode path (`decode_gop_atomic`) was
+  already frame-by-frame — each frame's RGBA is produced from the
+  shared `prev_frame` buffer and the caller picks which frame to cache.
+  No remaining double-allocation in the decode path.
+- [x] Document the peak memory formula in `docs/ARCHITECTURE.md`
   or `docs/FORMAT.md` so users can estimate memory needs from
-  header fields.
+  header fields. — Added to `docs/ARCHITECTURE.md` §4.1 (per-goal
+  of the 2026-07-14 audit).
 - [ ] Add a memory-budget assertion (optional, gated behind a
   feature flag or `debug_assertions`) that warns when a GOP's
   decoded size exceeds a configurable threshold.
