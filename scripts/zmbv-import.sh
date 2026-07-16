@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# zmbv-pipeline — run inspect + repack on ZMBV AVI captures.
+# zmbv-import — run inspect + repack on ZMBV AVI captures.
 #
 # Usage:
-#   scripts/zmbv-pipeline.sh [options] [<input.avi> ...]
+#   scripts/zmbv-import.sh [options] [<input.avi> ...]
 #
 # By default processes every .avi in avi-raw/.  Explicit paths skip that.
 #
@@ -66,7 +66,7 @@ zmbv_repack() {
 
     if ! command -v ffmpeg >/dev/null 2>&1; then
         cat >&2 <<'EOF'
-zmbv-pipeline: ffmpeg not found on PATH.
+zmbv-import: ffmpeg not found on PATH.
 
   Install ffmpeg ≥ 4.x built with the zmbv encoder:
     Linux:  apt install ffmpeg  /  dnf install ffmpeg
@@ -79,7 +79,7 @@ EOF
     # `-w zmbv` avoids false matches against a hypothetical `zmbvfoo` codec.
     if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -w zmbv >/dev/null; then
         cat >&2 <<'EOF'
-zmbv-pipeline: the installed ffmpeg does not advertise a zmbv encoder.
+zmbv-import: the installed ffmpeg does not advertise a zmbv encoder.
 
   This script requires ffmpeg compiled with the zmbv codec. On Debian/Ubuntu
   the stock ffmpeg usually has it; on some distro splits (e.g. ffmpeg-light)
@@ -88,17 +88,13 @@ EOF
         return 70
     fi
 
-    if [[ -e "$output" ]]; then
-        echo "zmbv-pipeline: warning — overwriting existing file: $output" >&2
-    fi
-
     # Probe stream #0:0 specifically — `-map 0:v:0` only encodes that one,
     # so a multi-stream AVI where stream #1 is zmbv (but #0 isn't) would
     # otherwise sneak past this guard silently.
     probe=$(ffmpeg -hide_banner -i "$input" 2>&1 || true)
     if ! grep -qE 'Stream #0:0.*Video: zmbv' <<<"$probe"; then
         cat >&2 <<EOF
-zmbv-pipeline: WARNING — input does not look like a ZMBV video stream:
+zmbv-import: WARNING — input does not look like a ZMBV video stream:
 
 ${probe}
 
@@ -109,10 +105,10 @@ EOF
     if grep -q "Audio:" <<<"$probe"; then
         has_audio="yes"
     fi
-    echo "zmbv-pipeline: detected audio stream: $has_audio" >&2
+    echo "zmbv-import: detected audio stream: $has_audio" >&2
 
     # FLAC-in-Matroska: AVI doesn't natively support FLAC; mkv does.
-    echo "zmbv-pipeline: $input → $output" >&2
+    echo "zmbv-import: $input → $output" >&2
     ffmpeg -hide_banner -loglevel error -stats -y \
         -i "$input" \
         -map 0:v:0 -c:v zmbv -compression_level 9 \
@@ -134,7 +130,7 @@ EOF
                 else printf "%.1f%% smaller", diff
             }
         }')
-    echo "zmbv-pipeline: wrote $output  (${in_bytes} → ${out_bytes} bytes, ${savings})" >&2
+    echo "zmbv-import: wrote $output  (${in_bytes} → ${out_bytes} bytes, ${savings})" >&2
 }
 
 inspect_opts=()
@@ -151,7 +147,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         -h|--help)
             cat >&2 <<'EOF'
-zmbv-pipeline: usage: zmbv-pipeline.sh [options] [<input.avi> ...]
+zmbv-import: usage: zmbv-import.sh [options] [<input.avi> ...]
 
 For each file:
   1. inspect on the original AVI  → reports/<stem>.report.html
@@ -168,7 +164,7 @@ EOF
             exit 0
             ;;
         -*)
-            echo "zmbv-pipeline: unknown option: $1" >&2
+            echo "zmbv-import: unknown option: $1" >&2
             exit 64
             ;;
         *)
@@ -184,7 +180,7 @@ else
     shopt -s nullglob
     inputs=(avi-raw/*.avi)
     if [[ ${#inputs[@]} -eq 0 ]]; then
-        echo "zmbv-pipeline: no .avi files in avi-raw/ and no paths given" >&2
+        echo "zmbv-import: no .avi files in avi-raw/ and no paths given" >&2
         exit 66
     fi
 fi
@@ -193,7 +189,7 @@ mkdir -p avi-repack reports
 
 for input in "${inputs[@]}"; do
     if [[ ! -f "$input" ]]; then
-        echo "zmbv-pipeline: skipping — no such file: $input" >&2
+        echo "zmbv-import: skipping — no such file: $input" >&2
         continue
     fi
 
@@ -204,7 +200,9 @@ for input in "${inputs[@]}"; do
 
     echo "=== $stem ==="
 
-    if [[ -n "$ZMBV_INSPECT" ]]; then
+    if [[ -f "$report" ]]; then
+        echo "  inspect: skipping — $report already exists"
+    elif [[ -n "$ZMBV_INSPECT" ]]; then
         echo "  inspect: $input → $report"
         "$ZMBV_INSPECT" "$input" -o "$report" "${inspect_opts[@]}" || \
             echo "  inspect: zmbv-inspect failed (exit $?)" >&2
@@ -212,8 +210,12 @@ for input in "${inputs[@]}"; do
         echo "  inspect skipped (zmbv-inspect not found on PATH or target/)"
     fi
 
-    echo "  repack: $input → $repacked"
-    zmbv_repack "$input" "$repacked" || \
-        echo "  repack: failed (exit $?)" >&2
+    if [[ -f "$repacked" ]]; then
+        echo "  repack: skipping — $repacked already exists"
+    else
+        echo "  repack: $input → $repacked"
+        zmbv_repack "$input" "$repacked" || \
+            echo "  repack: failed (exit $?)" >&2
+    fi
     echo
 done

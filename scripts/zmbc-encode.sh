@@ -490,6 +490,13 @@ encode_job() {
     if [[ "$output" == *-m1-opus.zmbc ]]; then
         audio_codec_arg=(--audio-codec opus $OPUS_BITRATE)
     fi
+
+    # Skip if the output file already exists.
+    if [[ -f "$output" ]]; then
+        echo "  mode $mode: skipping — $output already exists"
+        return 0
+    fi
+
     # Derive the report path:
     #   default:       foo.zmbc → ./foo.html              (sibling of the .zmbc)
     #   --report-dir:  foo.zmbc → $REPORT_DIR/foo.html    (all reports in one folder)

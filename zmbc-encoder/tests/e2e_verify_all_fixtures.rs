@@ -21,7 +21,7 @@
 //!
 //! `#[ignore]` so the test doesn't run in `cargo test` by default — it
 //! requires the `avi-zmbc/` reference directory to be present (generated
-//! by `scripts/zmbv-pipeline.sh`). Without the fixtures the test skips
+//! by `scripts/zmbv-import.sh`). Without the fixtures the test skips
 //! with a diagnostic `eprintln!`.
 //!
 //! Run explicitly with:
@@ -56,7 +56,7 @@ fn verify_all_reference_fixtures() {
     if !dir.exists() {
         eprintln!(
             "[verify-all-e2e] SKIPPING: avi-zmbc/ not found at {}. \\\n\
-             Generate reference fixtures via `scripts/zmbv-pipeline.sh` and \\\n\
+             Generate reference fixtures via `scripts/zmbv-import.sh` and \\\n\
              then re-run with `--ignored --nocapture`.",
             dir.display()
         );
