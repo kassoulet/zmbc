@@ -188,7 +188,7 @@ WIP and no production data is at risk (see ).
 
 #### `GOPBlock` — one per GOP
 
-The `GOPBlock` is a **fixed 27-byte lead-in** followed by two back-to-back
+The `GOPBlock` is a **fixed 32-byte lead-in** followed by two back-to-back
 compressed payloads. The lead-in is the same 27 bytes whether or not audio
 is present (when `AudioCodec = None` in the header, the two audio fields are
 both `0` and the audio payload is empty):
@@ -203,6 +203,9 @@ packet-beta
 136-151: "frame_count"
 152-183: "gop_audio_compressed"
 184-215: "gop_audio_uncompressed"
+216-231: "gop_width"
+232-247: "gop_height"
+248-255: "gop_par"
 ```
 
 | Size | Field | Notes |
@@ -272,6 +275,100 @@ Exposing `flags & 0x01 = 1` on every GOPBlock still lets the reader and
 the footer index classify a GOP's beginning **without decompressing its
 payload** — the basis for fast seeking — even though `DeltaFrameBlock`s
 are gone.
+
+#### Version 2 proposed extension — per-GOP dimensions + pixel aspect ratio
+
+> **Status:** Proposed, not yet landed.  Tracked in `` §6.34.
+> The fields below are a **container-breaking** change gated behind a new
+> `HeaderFlags::PER_GOP_DIMENSIONS` bit (bit 1).  A v1 decoder that
+> encounters this flag bit hard-rejects per Spec Notes E2 (reserved bits
+> are not forward-compatible), which is the correct behaviour — better a
+> clean error than silently corrupted playback.
+
+The per-GOP dimension fields extend the lead-in by 5 bytes to 32 bytes total (gop_width
+support captures that switch resolution or pixel aspect ratio mid-stream
+(e.g. DOSBox demos transitioning from Mode 13h 320×200 to VGA 640×480).
+The container header advertises the **maximum** dimensions across all
+GOPs; each GOP declares its actual dimensions and PAR independently.
+
+**Extended lead-in (32 bytes):**
+
+```mermaid
+packet-beta
+0-7:     "flags"
+8-39:    "gop_crc32c"
+40-71:   "gop_video_compressed"
+72-103:  "gop_video_uncompressed"
+104-135: "keyframe_decompressed"
+136-151: "frame_count"
+152-183: "gop_audio_compressed"
+184-215: "gop_audio_uncompressed"
+216-231: "gop_width"
+232-247: "gop_height"
+248-255: "gop_par"
+```
+
+New fields (offsets relative to GOP lead-in start):
+
+| Offset | Size | Field | Notes |
+|--------|------|-------|-------|
+| `0x1B` (27) | 2 | `gop_width` | u16 LE — actual width of this GOP's frames.  MUST be ≤ header `max_width`. |
+| `0x1D` (29) | 2 | `gop_height` | u16 LE — actual height of this GOP's frames.  MUST be ≤ header `max_height`. |
+| `0x1F` (31) | 1 | `gop_par` | Pixel aspect ratio for this GOP.  Same encoding as the header's `par` byte at offset `0x20`: `0x00` = square (1:1), `0x01` = 4:3, … `0x06` = 2:1, `0x07` = 1:2.  Value `0xFF` (255) = **inherit from header** — single-resolution files set `gop_par = 255` on every GOP and pay zero semantic overhead. |
+
+**Design rationale:**
+
+- **`gop_width` / `gop_height` ≤ header `max_width` / `max_height`.**
+  The container header's `width` field is repurposed as `max_width` (the
+  viewport), and `height` as `max_height`.  No new header fields are
+  needed — a v2-aware reader interprets the existing `width`/`height`
+  as maxima when the `PER_GOP_DIMENSIONS` flag is set.  The player
+  allocates one texture at `max_width × max_height` and reuses it for
+  the entire file.
+- **`gop_par` — per-GOP pixel aspect ratio.**  Different DOS video modes
+  have different pixel aspect ratios: Mode 13h (320×200) uses square
+  pixels on a VGA CRT, while 80×25 text mode (720×400) uses 4:3 PAR to
+  compensate for the 9×16 character cell grid.  Transporting the correct
+  PAR per GOP avoids the player guessing from dimensions alone.  The
+  `0xFF` escape hatch lets single-resolution files keep `gop_par = 255`
+  on every GOP — the player falls back to the header's `par` byte, so
+  single-input encodes pay zero per-GOP overhead for PAR.
+- **Lead-in grows 27 → 32 bytes.**  No existing reserved space — this is
+  a genuine layout extension.  The footer index (per-GOP `u32 LE` block
+  sizes) and the 16-byte trailer are unaffected.
+- **GOP boundaries at resolution switches are mandatory.**  All frames
+  within a GOP share the same `(gop_width, gop_height, gop_par)`.  A
+  resolution change always starts a new GOP, which may force a keyframe
+  at the switch point even if the normal keyframe interval hasn't
+  elapsed.
+
+**Reader behaviour:**
+
+- When `HeaderFlags::PER_GOP_DIMENSIONS` is NOT set: the lead-in is the
+  v1 27-byte layout.  `gop_width = header.width`, `gop_height =
+  header.height`, `gop_par = header.par` for every GOP.
+- When the flag IS set: the lead-in is the v2 33-byte layout.  The
+  reader reads the full 33 bytes and uses per-GOP `gop_width` /
+  `gop_height` / `gop_par`.  When `gop_par == 255`, substitute
+  `header.par`.  Decoded RGBA frames are `gop_width × gop_height` bytes,
+  then nearest-neighbor stretched (using the GOP's PAR) into the
+  `max_width × max_height` viewport.
+
+**Backward compatibility:**
+
+- A v1 reader sees the unknown `PER_GOP_DIMENSIONS` flag bit (bit 1) in
+  the header's `HeaderFlags` byte and hard-rejects the file
+  (`UnknownHeaderFlag` or equivalent).  This is correct — a v1 reader
+  would misinterpret `gop_width`/`gop_height`/`gop_par` as the start of
+  `gop_video_payload`, producing garbage for the smaller GOPs.
+- The on-disk magic (`b"ZMBC"`) stays unchanged.  The version byte
+  stays at `1` (the flag bit approach is preferred over a Version 2
+  bump per the discussion in §6.34).
+
+**Cross-references:** `` §6.34 (full design discussion +
+encoder/player/wasm changes) · `` §4.1 (peak memory formula —
+per-GOP dimensions change the cache size calculation).
+
 ### Audio-Slice Semantics (FLAC — Per-GOP)
 
 `gop_audio_payload` is a **complete, standalone FLAC stream** spanning

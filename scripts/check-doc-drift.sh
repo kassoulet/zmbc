@@ -31,16 +31,16 @@ MAX_DIMENSION=$(grep -oE 'pub const MAX_DIMENSION: u16 = [0-9]+' zmbc-core/src/h
     | grep -oE '= [0-9]+' | grep -oE '[0-9]+' | head -1)
 [[ -n "$MAX_DIMENSION" ]] || { echo "ERROR: MAX_DIMENSION not extractable from zmbc-core/src/header.rs" >&2; exit 2; }
 
-# GOP_LEAD_IN — extracted via an anchored grep on the `27-byte lead-in`
+# GOP_LEAD_IN — extracted via an anchored grep on the `32-byte lead-in`
 # comments in zmbc-core/src/gop_block.rs (the value is hardcoded — no pub const
-# exists). The anchor is strict-only: matches the canonical `27-byte lead-in`
-# / `27 bytes, fixed` prose; intentionally does NOT match `27 + payload`
+# exists). The anchor is strict-only: matches the canonical `32-byte lead-in`
+# / `32 bytes, fixed` prose; intentionally does NOT match `32 + payload`
 # calculation sites elsewhere in the file so that source-side rename/delete
 # of the lead-in comment produces an extraction failure (exit 2).
-grep -qE 'Lead-in byte layout \(27 bytes, fixed\)' zmbc-core/src/gop_block.rs \
-    || { echo "ERROR: GOP_LEAD_IN '27-byte lead-in' anchor not found in zmbc-core/src/gop_block.rs" >&2; exit 2; }
-GOP_LEAD_IN=27
-GOP_LEAD_IN_SOURCE='zmbc-core/src/gop_block.rs: `27-byte lead-in` anchor'
+grep -qE 'Lead-in byte layout \(32 bytes, fixed\)' zmbc-core/src/gop_block.rs \
+    || { echo "ERROR: GOP_LEAD_IN '32-byte lead-in' anchor not found in zmbc-core/src/gop_block.rs" >&2; exit 2; }
+GOP_LEAD_IN=32
+GOP_LEAD_IN_SOURCE='zmbc-core/src/gop_block.rs: `32-byte lead-in` anchor'
 
 # TRAILER_SIZE — zmbc-core/src/footer.rs
 TRAILER_SIZE=$(grep -oE 'pub const TRAILER_SIZE: usize = [0-9]+' zmbc-core/src/footer.rs \
@@ -143,9 +143,9 @@ for doc in "${DOCS[@]}"; do
     # MAX_DIMENSION: suspiciously large integer 65535 should not appear as a
     # `dimension cap`.
     assert_lacks "MAX_DIMENSION" "$doc" "65535×65535"
-    # GOP_LEAD_IN: anything other than 27 should not appear as the lead-in size.
+    # GOP_LEAD_IN: anything other than 32 should not appear as the lead-in size.
     assert_lacks "GOP_LEAD_IN" "$doc" "16-byte lead-in"
-    assert_lacks "GOP_LEAD_IN" "$doc" "32-byte lead-in"
+    assert_lacks "GOP_LEAD_IN" "$doc" "27-byte lead-in"
     # TRAILER_SIZE: anything other than 16 should not appear as the trailer size.
     assert_lacks "TRAILER_SIZE" "$doc" "8-byte trailer"
     assert_lacks "TRAILER_SIZE" "$doc" "32-byte trailer"

@@ -132,7 +132,7 @@ Per-crate one-liner, in build-dependency order:
 
 A `.zmbc` file is a **flat-binary stream**: 40-byte header, then a
 sequence of `GOPBlock`s (one per GOP, each carrying keyframe + N − 1
-deltas inside a single 27-byte-lead-in container with one continuous
+deltas inside a single 32-byte-lead-in container with one continuous
 FLAC audio stream), then an optional per-GOP footer seek index. No
 chunks, no boxes, no matryoshka layers. The full byte layout is in
 [`docs/FORMAT.md`](docs/FORMAT.md) under **GOP Block Layout — exactly
@@ -151,7 +151,7 @@ block
 
     block["GOPBlock (one per GOP)"]
         columns 2
-        LeadIn["27-byte lead-in"]
+        LeadIn["32-byte lead-in"]
         LeadInContent["flags + gop_crc32c +
 gop_video_compressed +
 gop_video_uncompressed +

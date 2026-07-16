@@ -1120,6 +1120,162 @@ verifies the decoder side) · §6.19 (ffmpeg-backed general player —
 would need the same audit for its decode path) · §6.26 (wasm decoder
 refactor — the wasm path is the most memory-constrained target).
 
+### 6.34 Per-GOP resolution changes: support DOSBox captures with mid-stream mode switches
+
+**Status:** [ ] open — Priority: High — Container-breaking format change
+
+DOSBox captures (and some real-hardware recordings) switch video modes
+mid-stream — e.g. a demo starts in 320×200 Mode 13h for the intro,
+switches to 640×480 VGA for a 3D sequence, then back to 320×200 for
+the credits.  Today the `.zmbc` container stores exactly one `width`
+and `height` in the 40-byte header, so these captures must either be
+cropped/padded to a single resolution (losing pixels) or split across
+multiple files (losing the continuous-playback experience).
+
+**Design — per-GOP dimensions with container-level maxima:**
+
+| Field | Location | Size | Purpose |
+|---|---|---|---|
+| `max_width` | Header (replaces `width`) | `u16 LE` | Viewport width — all GOPs are scaled to fit this canvas. |
+| `max_height` | Header (replaces `height`) | `u16 LE` | Viewport height. |
+| `gop_width` | GOP lead-in (new field) | `u16 LE` | Actual width of THIS GOP's frames. ≤ `max_width`. |
+| `gop_height` | GOP lead-in (new field) | `u16 LE` | Actual height of THIS GOP's frames. ≤ `max_height`. |
+| `gop_par` | GOP lead-in (new field) | `u8` | Pixel aspect ratio for THIS GOP (same encoding as the header's `par` byte). `0` = square (1:1), `1` = 4:3, `2` = 16:9, `3` = 16:10, `4` = 5:4, `5` = 3:2, `6` = 2:1, `7` = 1:2. `255` = inherit from header. |
+
+**Rationale:**
+- The container header advertises the **largest** resolution across all
+  GOPs.  The player allocates one viewport / texture at `max_width ×
+  max_height` and reuses it for the entire file — no reallocation on
+  mode switches.
+- Each GOP declares its **actual** dimensions and **pixel aspect ratio**.
+  A 320×200 GOP inside a 640×480 container is decoded at 320×200 and
+  then **nearest-neighbor stretched** to fill the 640×480 viewport
+  (centered, no interpolation — pixel-preservation is the whole point).
+  The per-GOP PAR tells the player how to scale non-square pixels —
+  e.g. a 320×200 Mode 13h GOP has square pixels (PAR 0), but a
+  720×400 text-mode GOP uses 4:3 PAR to compensate for the 80×25
+  character-cell grid.
+- The GOP lead-in grows by 5 bytes (27 → 32 bytes) for `gop_width` +
+  `gop_height` + `gop_par`.  No existing reserved space — this is a
+  genuine layout extension.  The footer index and trailer are unaffected.
+- **Backward compatibility:** a v1 decoder that doesn't know about
+  per-GOP dimensions would read `max_width`/`max_height` from the header
+  and decode every frame at that size — producing garbage for the
+  smaller GOPs (wrong stride, misaligned pixels).  This MUST be a
+  **Version 2** bump or a new `HeaderFlags` bit so old decoders
+  hard-reject the file rather than silently corrupting playback.
+
+**Encoder changes:**
+- Accept **multiple input files** on the command line (e.g.
+  `zmbc-encoder pack --from-video part1.avi part2.avi part3.avi -o demo.zmbc`).
+  Each input corresponds to one resolution; the encoder concatenates
+  them into a single `.zmbc` with per-GOP dimensions.
+- Auto-detect `max_width` / `max_height` as the maximum across all inputs.
+- For single-input encodes (the common case), `gop_width == max_width`
+  and `gop_height == max_height` for every GOP — zero overhead, same
+  behaviour as today.
+- GOP boundaries at resolution-switch points are **mandatory** (a new
+  resolution always starts a new GOP, since a GOP's frames must share
+  the same dimensions).  This may force a keyframe at the switch point
+  even if the normal keyframe interval hasn't elapsed.
+
+**Player changes:**
+- On header read: allocate the viewport / texture at `max_width ×
+  max_height`.
+- On each GOP: read `gop_width` / `gop_height` / `gop_par` from the
+  lead-in.  Decode frames at the GOP's native resolution, then blit
+  (nearest-neighbor stretch) into the viewport using the GOP's PAR.
+  Frames from a GOP smaller than `max_width × max_height` are centered;
+  the background is black (or the previous frame's pixels, depending
+  on preference).  When `gop_par == 255`, fall back to the header's
+  `par` byte (so single-resolution files don't pay the per-GOP byte).
+- The GOP cache (`zmbc-player/src/cache.rs`) must key on
+  `(gop_width, gop_height)` in addition to the GOP index — a 320×200
+  GOP's decoded RGBA frames are 320×200×4 bytes, not 640×480×4.  The
+  cache capacity tracking must use per-GOP byte sizes, not a uniform
+  `max_width × max_height × 4 × K` multiplier.
+- `seek_to()` and `retreat()` currently create the decoder once at the
+  keyframe block's dimensions and walk forward across potentially
+  multiple GOPs. In a multi-resolution file this would produce garbled
+  output when the walk crosses a dimension change — the decoder must
+  be recreated at each GOP boundary encountered during the forward
+  decode walk.
+- The scrubber / frame counter / OSD continue to work unchanged —
+  they index frames, not pixels.
+
+**Wasm / web player changes:**
+- The WebGL texture is allocated once at `max_width × max_height`.
+  GOPs smaller than the max are uploaded as a sub-texture (gl.texSubImage2D)
+  at the appropriate offset.
+- The wasm decoder (`zmbc-server`) must expose `gop_width` /
+  `gop_height` / `gop_par` to the JavaScript layer so the renderer
+  knows the upload dimensions and aspect ratio.
+
+**Format versioning:**
+- This is a **container-breaking** change — old decoders cannot parse
+  per-GOP dimensions.  Bump the header version byte to `Version 2` OR
+  add a new `HeaderFlags::PER_GOP_DIMENSIONS` bit (bit 1, currently
+  reserved).  The flag approach is preferred: a v1 decoder sees the
+  unknown flag bit and hard-rejects per `docs/FORMAT.md` §Spec Notes E2
+  (reserved bits are not forward-compatible), which is the correct
+  behaviour — better a clean error than silently corrupted playback.
+- The on-disk magic (`b"ZMBC"`) stays unchanged.
+
+**Open design questions:**
+
+- **Per-GOP pixel format?** DOSBox captures switch not just resolution
+  but pixel format — Mode 13h is pal8 (256-color palette) while VGA
+  modes are direct-color (RGB555/RGB888).  If `pixel_format` stays in
+  the header, a 320×200 pal8 → 640×480 RGB555 switch forces the entire
+  container to be one format, requiring either palette-remapping of the
+  8-bit frames or lossy conversion of the direct-color frames.  The
+  cleanest solution is to make `pixel_format` per-GOP alongside
+  `gop_width`/`gop_height`/`gop_par`, but this adds another byte to the
+  lead-in and complicates the decoder's RGBA output pipeline (which
+  currently assumes a uniform pixel format for the whole file).  Start
+  with uniform `pixel_format` and document the limitation; add per-GOP
+  `pixel_format` in a follow-up if real captures demand it.
+- **Audio at resolution-switch boundaries.** If two input files have
+  different audio sample rates or channel counts, the single
+  `audio_sample_rate` / `audio_channels` in the header can't represent
+  both.  The encoder should resample all inputs to a common rate
+  (the maximum across inputs, or 48000 Hz as a fixed target) so the
+  output has uniform audio parameters.  Per-GOP audio params would be
+  a larger format change (affects R.8 floor math, the decoder's cpal
+  stream setup, and the wasm decoder's audio path) — defer until a
+  real capture requires it.
+
+**Memory impact:**
+- The viewport is allocated at `max_width × max_height` regardless of
+  the current GOP's actual size.  For a capture that is 90% 320×200
+  with one 640×480 section, the player pays 640×480×4 = ~1.2 MiB for
+  the viewport instead of ~0.25 MiB — acceptable.
+- **Non-integer scaling caveat:** nearest-neighbor stretch from (e.g.)
+  320×200 → 640×480 gives 2× horizontal but 2.4× vertical — pixel rows
+  will be uneven (alternating 2- and 3-pixel-tall rows).  For DOS captures
+  where the same content was originally displayed with non-square PAR on
+  a CRT, this is visually correct (it reproduces the original pixel
+  aspect ratio).  For pixel-perfect archival, the player should also
+  support a **letterboxed** mode where small GOPs are displayed at 1:1
+  pixel size centered in the viewport without stretching.
+- The GOP cache benefit: 320×200 GOPs use ~0.25 MiB × K per cache slot
+  instead of ~1.2 MiB × K.  The cache can hold more frames from the
+  low-res sections, improving scrubber responsiveness where it matters
+  most (the majority of the capture).
+- See §4.1 of ARCHITECTURE.md for the peak memory formula; per-GOP
+  dimensions change the frame-RGBA term from `max_width × max_height × 4`
+  (always) to `max_width × max_height × 4` (viewport) + per-GOP decode
+  buffer at `gop_width × gop_height × bppb` (transient, dropped after
+  decode).
+
+**Cross-references:** §6.32 (multi-file video exploration — the
+preceding design discussion that motivated this entry) · §6.33
+(streaming-memory audit — per-GOP dimensions affect the cache size
+calculation) · `docs/FORMAT.md` (GOP lead-in layout — the new fields
+must be added to the byte-level spec) · `docs/ARCHITECTURE.md` §4
+(container layout at the architecture level — the Mermaid diagram
+must be updated).
+
 ---
 
 ## 7. Cross-references — How this file relates to the rest
@@ -1135,4 +1291,4 @@ refactor — the wasm path is the most memory-constrained target).
 ## Format Constants Reference
 
 The `.zmbc` container (Version 1) uses: 40-byte header with ZMBC magic,
-max dimension 8192 pixels, 27-byte GOP lead-in, 16-byte trailer.
+max dimension 8192 pixels, 32-byte GOP lead-in, 16-byte trailer.
