@@ -41,8 +41,7 @@ boundaries are computed from the exact rational framerate.
 **One CRC-32C per GOP** covers the unified byte domain
 `gop_video_payload ‖ gop_audio_payload` (`gop_crc32c`) and
 **one zlib/zstd stream per GOP** amortises the compressor dictionary
-across the GOP's K frames (default: 500 frames / 1 keyframe + 499
-deltas).
+across the GOP's K frames(default: 256 frames / 1 keyframe + 255 deltas).
 
 The O.9 `KeyframeFrameBlock + N − 1 DeltaFrameBlock` intermediate shape is
 **superseded**: the layout consolidates to one `GOPBlock` per GOP — the per-Δ audio slice in
@@ -59,8 +58,7 @@ deterministic floor math `floor((n+1) · R) − floor(n · R)` (locked at
 ; **no on-disk audio-offset table is needed**. CRC-32C is
 computed over `(gop_video_payload ‖ gop_audio_payload)` — one uniform
 CRC per GOP. FLAC-per-frame header overhead (~2.0–2.5 KiB/s at 50–60
-fps) drops to ~42 bytes per GOP at the default interval of 500 frames
-(`K = 500`). See in `` for
+fps) drops to ~42 bytes per GOPat the default interval of 256 frames (`K = 256`). See in `` for
 the breaking-change rationale and the decoder-simplicity gain.
 
 The `.zmbc` format is **self-describing** (pixel format, audio parameters, and exact

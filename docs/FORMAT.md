@@ -895,9 +895,7 @@ tightening the validation is a follow-up hardening task.
 Semantics section above) with a single `fLaC` magic (4 bytes) + mandatory
 STREAMINFO metadata block (~38 bytes payload) + its own per-stream frame
 headers. The fixed per-GOP cost is **~42 bytes** — down from
-~`42 × frame_count` bytes under the legacy per-frame layout. At the
-default GOP interval of 500 frames (`K = 500`), that's ~42 bytes per
-8–10 s of video — rather than the **~2.0–2.5 KiB/s** that
+~`42 × frame_count` bytes under the legacy per-frame layout.At the default GOP interval of 256 frames (`K = 256`), that's ~42 bytes per 4–5 s of video — rather than the **~2.0–2.5 KiB/s** that
 the prior per-frame layout paid at the same GOP size. This per-GOP
 overhead is accepted by design because (a) the FLAC stream is
 self-contained per GOP, so a reader can decode any GOP's audio in

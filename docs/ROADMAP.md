@@ -487,18 +487,18 @@ NOT the memory bottleneck and is out of scope here.
 The current `ZmbzDecoder::decode_gop_atomic()` decodes ALL frames in a
 GOP at once and returns `Vec<DecodedFrame>` (length K). Each
 `DecodedFrame` holds a full RGBA framebuffer (`width × height × 4`
-bytes). For the default keyframe interval of 500 frames:
+bytes). For the default keyframe interval of 256 frames:
 
-| Resolution | Per-frame | 500-frame GOP |
+| Resolution | Per-frame | 256-frame GOP |
 |------------|-----------|---------------|
-| 320×200    | 256 KB    | 128 MB        |
-| 640×400    | 1.0 MB    | 512 MB        |
-| 640×480    | 1.2 MB    | 614 MB        |
-| 1280×720   | 3.7 MB    | 1.8 GB        |
+| 320×200    | 256 KB    | 64 MB         |
+| 640×400    | 1.0 MB    | 256 MB        |
+| 640×480    | 1.2 MB    | 307 MB        |
+| 1280×720   | 3.7 MB    | 947 MB        |
 
 This doesn't just waste memory — it reallocates the entire decoded
 output vector for every GOP decode. The OS overhead (TLB misses,
-page faults for 500+ pages on contact with every decoded frame)
+page faults for 256+ pages on contact with every decoded frame)
 adds non-trivial latency.
 
 **The fix:** Add a streaming GOP decoder as a method on `ZmbzDecoder`
