@@ -1,4 +1,6 @@
 /**
+ * @vitest-environment jsdom
+ *
  * Unit tests for the shared theme module.
  *
  * Covers the four behaviours that, if broken, would silently degrade the
@@ -62,21 +64,19 @@ function stubEnv(opts: {
 
   // Spy on the real documentElement's getAttribute/setAttribute. We don't
   // stub the whole `document` global because jsdom refuses that.
-  vi.spyOn(document.documentElement, "getAttribute").mockImplementation(
-    ((k: string) => (k === ATTR ? initialAttr : null)) as typeof Document.prototype.getAttribute,
-  );
+  let currentAttr = initialAttr;
   vi.spyOn(document.documentElement, "setAttribute").mockImplementation(
     ((k: string, v: string) => {
-      // Capture the most recently set value so subsequent getAttribute calls return it.
-      if (k === ATTR) (document.documentElement as any).__lastSetAttr = v;
+      if (k === ATTR) {
+        currentAttr = v as Theme;
+        (document.documentElement as any).__lastSetAttr = v;
+      }
     }) as typeof Document.prototype.setAttribute,
   );
-  // Update getAttribute to consult the captured value when initialAttr was null.
   vi.spyOn(document.documentElement, "getAttribute").mockImplementation(
     ((k: string) => {
       if (k !== ATTR) return null;
-      if (initialAttr !== null) return initialAttr;
-      return (document.documentElement as any).__lastSetAttr ?? null;
+      return currentAttr;
     }) as typeof Document.prototype.getAttribute,
   );
 }
@@ -175,7 +175,7 @@ describe("getThemeIcon", () => {
     expect(getThemeIcon("dark")).toBe("\u2600");
   });
   it("returns the moon glyph when in light mode (target = dark)", () => {
-    expect(getThemeIcon("light")).toBe("\U0001F319");
+    expect(getThemeIcon("light")).toBe("\u{1F319}");
   });
 });
 
