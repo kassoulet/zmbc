@@ -48,6 +48,9 @@ enum Commands {
         /// Frame selection mode: "largest" (by compressed size) or "spaced" (evenly).
         #[arg(long, default_value = "spaced")]
         select: String,
+        /// Benchmark mode: decode all frames, report timing + exit (no HTML).
+        #[arg(long)]
+        bench: bool,
     },
     /// Inspect a ZMBV-encoded AVI capture (legacy DOSBox/FFmpeg dialect).
     Avi {
@@ -96,7 +99,14 @@ fn run(cli: &Cli) -> Result<(), String> {
             output,
             frames,
             select,
-        } => inspect_zmbc(input, output.as_deref(), *frames, select),
+            bench,
+        } => {
+            if *bench {
+                bench_zmbc(input)
+            } else {
+                inspect_zmbc(input, output.as_deref(), *frames, select)
+            }
+        }
         Commands::Avi {
             input,
             output,
@@ -499,6 +509,70 @@ fn scan_avi(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, Str
         records,
         snapshots,
     })
+}
+
+// ── bench subcommand ────────────────────────────────────────────────────────
+
+fn bench_zmbc(input: &str) -> Result<(), String> {
+    let file = File::open(input).map_err(|e| format!("open {input}: {e}"))?;
+    let mut reader = ZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
+    let header = reader.header().clone();
+
+    // Pass 1: collect all blocks
+    let mut blocks: Vec<ContainerBlock> = Vec::new();
+    while let Some(block) = reader
+        .next_frame()
+        .map_err(|e| format!("read block {}: {e}", blocks.len()))?
+    {
+        blocks.push(block);
+    }
+
+    if blocks.is_empty() {
+        return Err("no video frames found".to_string());
+    }
+
+    // Pass 2: decode all frames — pure decode, no snapshot rendering
+    let mut decoder =
+        ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+
+    let start = std::time::Instant::now();
+    let mut frame_count = 0usize;
+    for block in &blocks {
+        match block {
+            ContainerBlock::Frame(f) => {
+                decoder
+                    .decode(&f.video_payload, header.compression)
+                    .map_err(|e| format!("decode frame: {e}"))?;
+                frame_count += 1;
+            }
+            ContainerBlock::Gop(g) => {
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let decoded = decoder
+                    .decode_gop_atomic(
+                        &g.video.gop_video_payload,
+                        header.compression,
+                        g.video.gop_video_uncompressed,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
+                    )
+                    .map_err(|e| format!("decode GOP: {e}"))?;
+                frame_count += decoded.len();
+            }
+            _ => {
+                return Err(
+                    "unknown ContainerBlock variant — file may be from a newer format version"
+                        .to_string(),
+                )
+            }
+        }
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "bench: {frame_count} frames decoded in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    Ok(())
 }
 
 // ── misc helpers ────────────────────────────────────────────────────────────

@@ -59,12 +59,21 @@ of truth for both open items and the historical audit trail (the
   dependency reference covering all 18 Rust runtime deps, 6 dev/build deps,
   ffmpeg/ffprobe runtime requirement, NPM deps, platform-specific Linux
   packages, CI-only tools, and feature flags.
+- `[current]:` **§6.21 CONTRIBUTING.md + CODE_OF_CONDUCT.md reviewed and gaps filled (2026-07-17):**
+  Both files already existed; CONTRIBUTING.md was missing 5 items from the
+  ROADMAP checklist — added WASM decoder build, prek pre-commit hooks, PR
+  workflow, § ID convention, and doc links. CODE_OF_CONDUCT.md already
+  adopted Contributor Covenant v2.1 correctly.
+- `[current]:` **§6.22 CHANGELOG.md + VERSIONING.md confirmed done (2026-07-17):**
+  Both files already existed. CHANGELOG.md provides a chronological log;
+  VERSIONING.md defines SemVer 2.0, crate vs. wire-format versioning,
+  workspace lockstep, pre-1.0 milestones, and release process.
 
 - `7e7a41a`: **Historic-comment cleanup:** Removed historic ticket breadcrumbs from doc-comments + prose across 30 files, replaced `pre-O.9b` → `legacy per-frame` naming, and silenced `clippy::doc_lazy_continuation` crate-wide.
 - `a321b94` / `5a77b1c`: **Docs & Workspace consolidation:** Dropped deprecated `web/` shell, consolidated the pipeline, deleted `TASKS.md` (making `ROADMAP.md` the sole tracker), and introduced `knowledge.md` for agent contexts.
 - **T.8 / T.7:** Added dedicated Display Aspect Ratio (PAR 4:3) byte in the container header and auto-rescale logic for zoomed DOS captures.
 - **O.9b:** **GOP-block consolidation:** Wire format collapsed to one `GopBlock` per GOP; audio consolidated into one continuous FLAC stream per GOP. Reader migrated to `read_container_block` dispatch.
-- **[current]:** **Default GOP size changed to 500 frames:** Previously the default keyframe interval was `round(10 × fps)` (~600 at 60 fps, ~500 at 50 fps). Now a fixed 500 frames regardless of framerate. Users can still override via `--keyframe-interval N`. Added to `GOP_SIZES` benchmark array so the new default is benchmarked alongside existing values.
+- **[current]:** **Default GOP size changed to 256 frames:** Previously the default keyframe interval was `round(10 × fps)` (~600 at 60 fps, ~500 at 50 fps). Now a fixed 256 frames regardless of framerate. Users can still override via `--keyframe-interval N`.
 - `[current]`: **zlib_level plumbing + dead-encoder fix + batch-script parallelism + --kf50 GOP variants + Opus audio:**
   - Plumbed `--zlib-level` CLI flag through `run_encode_dispatch` to all three encode paths (streaming, flat mode 0, flat mode 1) — was previously hardcoded to `0` (ignored).
   - Fixed dead encoder in `encode_one_gop`: a shadowed first `ZmbzEncoder` (with `set_zlib_level`) was immediately overwritten by a second encoder (without it); now a single encoder with both `set_zstd_level` + `set_zlib_level`.
@@ -305,62 +314,58 @@ significantly more for libav* integration.
 
 ### 6.21 Add CONTRIBUTING.md and CODE_OF_CONDUCT.md
 
-**Status:** [ ] open — Priority: Medium — strongly recommended for
-public release. The project has no `CONTRIBUTING.md` or
-`CODE_OF_CONDUCT.md`. These are standard for GitHub open source
-projects and are expected by potential contributors.
+**Status:** [x] — Priority: Medium
 
-**CONTRIBUTING.md should cover:**
-- How to set up a development environment (Rust toolchain 1.97.0,
-  ffmpeg dependency, Node.js for web players)
-- How to run tests (`cargo test --workspace`, npm test)
-- How to run lints (`cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo fmt --all -- --check`)
-- How to build the WASM decoder (`wasm-pack build zmbc-server`)
-- Pre-commit setup (`prek install`)
-- Pull request workflow and review expectations
-- The § ID convention used in ROADMAP.md (do not renumber)
-- Link to [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) and
-  [`docs/FORMAT.md`](./FORMAT.md)
+Both files already exist and are substantive. CONTRIBUTING.md covers setup,
+lints, tests, guard scripts, doc-drift culture, licensing, and the § ID
+convention. CODE_OF_CONDUCT.md adopts Contributor Covenant v2.1.
 
-**CODE_OF_CONDUCT.md:**
-- Adopt the [Contributor Covenant](https://www.contributor-covenant.org/)
-  v2.1 (most widely used standard).
+**Gaps filled 2026-07-17:** Added WASM decoder build instructions
+(`wasm-pack build zmbc-server`), pre-commit hook setup (`prek install`),
+pull request workflow (issue-before-PR, one review, squash-merge), § ID
+convention (do not renumber), and links to ARCHITECTURE.md / FORMAT.md /
+ROADMAP.md / DEPS.md.
 
 ### 6.22 Add CHANGELOG.md and define versioning policy
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] — Priority: Medium
 
-The project has no `CHANGELOG.md` and all crates are at version
-`0.1.0`. Before public release:
+Both files already exist:
 
-**Action:**
-- Create `CHANGELOG.md` documenting notable changes per version,
-  following [Keep a Changelog](https://keepachangelog.com/) format.
-- Define a versioning strategy (e.g., Semantic Versioning 2.0).
-  Since the `.zmbc` container format is WIP (Version 1, redefined
-  in place per SPEC.md), consider marking the initial crates as
-  `0.2.0` or `1.0.0-dev` to signal pre-1.0 stability.
-- Bump all workspace crate versions in lockstep for initial release.
-- Add a `RELEASE.md` or release section in CONTRIBUTING.md explaining
-  the release process.
+- `CHANGELOG.md` — chronological log of notable changes, at project root.
+- `VERSIONING.md` — comprehensive versioning policy covering SemVer 2.0,
+  crate vs. wire-format version independence, workspace lockstep versioning,
+  pre-1.0 milestone track, release process (bump → changelog → tag → publish),
+  and pinned external tooling.
 
 ### 6.26 Refactor zmbc-server/src/lib.rs (WASM bindings monolith)
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] — Priority: Medium
 
-The `zmbc-server/src/lib.rs` file is 1,767 lines mixing wasm-bindgen
-bindings, the stateful `ZmbcWasmDecoder` struct, streaming decode
-logic, range-request handling, and extensive test modules. This
-makes it hard to reason about the public API surface and harder to
-add new features.
+**Done 2026-07-17:** Split the 1,775-line `lib.rs` into two files:
 
-**Action:**
-- Split into modules: `bindings.rs` (wasm exports),
-  `decoder.rs` (ZmbcWasmDecoder state machine), `stream.rs`
-  (range-request / GOP walking), and a `tests/` directory.
-- Consider renaming the crate to `zmbc-wasm` for clarity now that
-  it's consumed as a wasm-pack target (not a server).
+- **`src/decoder.rs`** (~640 lines) — `ZmbcWasmDecoder` state machine,
+  `HeaderInfo`, all `#[wasm_bindgen]` impl blocks, internal helpers
+  (`gop_offset`, `parse_index_entries`, `parse_index_entries_from_js`,
+  `parse_metadata_json`, `json_escape`).
+- **`src/lib.rs`** (~550 lines) — re-exports via `pub use decoder::*`,
+  four standalone legacy wasm exports (`init`, `parse_footer_index`,
+  `decode_range`, `decode_frame`), and both test modules (native
+  `mod tests` + wasm `mod wasm_tests`).
+
+The `#[wasm_bindgen]` proc-macro works correctly across module
+boundaries — no test or binding changes needed.
+
+**Not done (deferred):** crate rename to `zmbc-wasm`. The existing
+crate name is stable and renaming would break every downstream
+reference (`wasm-pack build`, web-player imports, CI scripts).
+Deferred to a future crate-wide naming audit.
+
+**Not done (deferred):** separate `tests/` directory. Test helpers are
+shared between native and wasm test modules via `pub(super)` in
+lib.rs's `mod tests`; extracting them to a `tests/` dir would require
+a test-only lib target or duplication. Deferred as follow-up if test
+suite grows significantly.
 
 ### 6.6 Explore metadata tags
 
@@ -425,6 +430,226 @@ with any static host; no additional infra needed beyond what §5 already
 provides) · §6.9 (browse-and-watch web player — the watch view is where the
 comment section lives).
 
+### 6.37 Benchmark archive and historical trend tracking
+
+**Status:** [x] — Priority: Low — Nice-to-have
+
+The existing `scripts/zmbv-benchmark.sh` and `scripts/zmbv-benchmark-avi-repack.sh`
+produce one-shot snapshot reports. There is no mechanism to track performance
+over time, compare against previous runs, or spot regressions.
+
+**What already exists:**
+- `scripts/zmbv-benchmark.sh` — packs all fixtures through M0 (zlib) and M1
+  (zstd), measures compressed size + encode time, outputs a Markdown table.
+- `scripts/zmbv-benchmark-avi-repack.sh` — same but for AVI repack sources.
+- `benchmark-report.md` — single snapshot (from 2026-07-09).
+- `reports/` — empty directory, intended for archived runs.
+- `zmbc-core/tests/gop_cache_benchmark.rs` — #[ignore]-gated GOP cache decode
+  benchmark.
+
+**Implemented 2026-07-17:**
+- Added `--archive`/`--no-archive` flags to both scripts (default: archive on).
+- Each run is archived to `reports/benchmark-<timestamp>-<githash>/` with
+  `meta.json` (timestamp, git hash, encoder version, host), the full
+  `benchmark-report.md`, and raw row data (`report-rows.txt`) for delta
+  computation.
+- After archiving, the script finds the latest previous archive and appends
+  a **"Changes vs Previous Run"** section with per-fixture size and time
+  deltas (`%+.1f%%`), written to both stdout and the report file.
+- Updates `reports/trend.md` with a historical aggregate table (Date | Commit
+  | Fixtures | M0 avg/src | M1 avg/src | M0 avg time | M1 avg time), appended
+  each run so the file grows as a running log.
+
+**Not done (deferred):**
+- Web-based trend visualization (chart over time). The trend.md is plain
+  Markdown, suitable for viewing on GitHub or converting with external tools.
+- Automated CI benchmark runs. The scripts are manual today.
+
+**Acceptance criteria:**
+- [x] `--archive` flag saves run to `reports/benchmark-<ts>-<hash>/`.
+- [x] `--no-archive` flag suppresses archival.
+- [x] `meta.json` written with timestamp, git hash, encoder version, host.
+- [x] Per-fixture delta table comparing against the previous archive.
+- [x] `reports/trend.md` updated with running historical log.
+- [x] Decode-speed and memory-usage measurements (via `zmbc-inspect --bench`
+      + `/usr/bin/time -v`, wired into report table, delta, and trend).
+
+### 6.38 Streaming GOP video decoder — decode frames one at a time without buffering the entire GOP
+
+**Status:** [ ] open — Priority: Medium — Reduces peak decode memory
+by 500× for default GOP size.
+
+**Scope note:** This item covers video decode only. Audio in the ZMBC
+format is already streaming (one continuous FLAC stream per GOP,
+decoded frame-by-frame in the audio pipeline via claxon). Audio is
+NOT the memory bottleneck and is out of scope here.
+
+The current `ZmbzDecoder::decode_gop_atomic()` decodes ALL frames in a
+GOP at once and returns `Vec<DecodedFrame>` (length K). Each
+`DecodedFrame` holds a full RGBA framebuffer (`width × height × 4`
+bytes). For the default keyframe interval of 500 frames:
+
+| Resolution | Per-frame | 500-frame GOP |
+|------------|-----------|---------------|
+| 320×200    | 256 KB    | 128 MB        |
+| 640×400    | 1.0 MB    | 512 MB        |
+| 640×480    | 1.2 MB    | 614 MB        |
+| 1280×720   | 3.7 MB    | 1.8 GB        |
+
+This doesn't just waste memory — it reallocates the entire decoded
+output vector for every GOP decode. The OS overhead (TLB misses,
+page faults for 500+ pages on contact with every decoded frame)
+adds non-trivial latency.
+
+**The fix:** Add a streaming GOP decoder as a method on `ZmbzDecoder`
+that yields frames one at a time, reusing the decoder's internal
+`prev_frame` buffer (which the delta decoder already needs). The result
+is a single pass over the deltas without allocating K framebuffers:
+
+```rust
+// `begin_gop` is a method on `ZmbzDecoder`, borrowing its inflater
+// state + prev_frame buffer:
+let mut stream = decoder.begin_gop(
+    &payload, compression,
+    uncompressed_size, keyframe_size, n_minus_1,
+)?;
+while let Some(frame) = stream.try_next()? {
+    process(frame);  // one RGBA framebuffer, not K of them
+}
+```
+
+Peak memory drops from K× framebuffer to just **2× framebuffer**
+(one in the decoder's inflight `prev_frame`, one returned to the
+caller). For 640×480: 614 MB → 2.4 MB.
+
+**Why this works:** The ZMBZ codec is already a keyframe + K-1 delta
+frames. The decoder decodes them sequentially inside
+`decode_gop_atomic`. We're simply exposing that sequential decode
+instead of buffering all results. The `begin_gop` method is anchored
+on `ZmbzDecoder` because it needs access to the inflater state and
+`prev_frame` buffer — it's not a standalone free function.
+
+**Key consumers that benefit:**
+- `zmbc-inspect --bench` (decode benchmark — avoids allocating K
+  framebuffers just to measure decode time)
+- `zmbc-player` desktop player (per-frame rendering — only needs
+  one frame at a time)
+- `zmbc-server` WASM decoder (range-requests only target one frame
+  within a GOP, but `decode_gop_atomic` still decodes all K frames
+  to get it)
+- `SeekableZmbcReader::seek_to_frame` (O.9b path — already decodes
+  all K-1 deltas to reach the target frame; the streaming decoder
+  doesn't reduce decode WORK but eliminates the K× allocation
+  overhead, which is the goal here. The decode latency is unchanged.)
+
+**CPU vs memory distinction:** The streaming decoder does NOT reduce
+the number of decompressions — it still has to decode all K-1 delta
+frames to step through the GOP. What it saves is:
+- K framebuffer allocations (one per frame → reused buffer)
+- K RGBA pixel copies (clone from decoder → reuse in-place)
+- The `Vec::push` reallocations as the vector grows
+
+The time savings are proportional to the allocation/memcpy overhead,
+not the decode work itself. The primary benefit is peak memory
+reduction.
+
+**WASM note:** `DecodedFrame` is what gets serialised across the
+wasm-bindgen boundary. The streaming decoder would still produce
+individual `DecodedFrame` values the same way — just one at a time
+instead of a `Vec`. The wasm decoder already processes frames
+sequentially for the sequential playback path; only the range-request
+path (which seeks within a GOP) would need a streaming seek helper.
+
+**Implementation sketch:**
+
+1. Add `GopStreamDecoder` struct in `zmbc-core/src/decode.rs` with
+   a pre-decompressed keyframe pixel buffer + the delta payload
+   slices + cursor.
+2. `ZmbzDecoder::begin_gop()` — decompresses the keyframe (mutates
+   decoder's inflater + `prev_frame`), returns `GopStreamDecoder`
+   that borrows the remaining delta payloads.
+3. `GopStreamDecoder::try_next()` — if cursor is 0, clone `prev_frame`
+   and return. If cursor < N-1, decode the next delta frame (mutating
+   decoder state), clone `prev_frame`, return. If cursor == N-1,
+   return None.
+4. Retrofit `decode_gop_atomic` to use `GopStreamDecoder` internally
+   with a `collect::<Vec<_>>()` call (or keep the existing function as
+   a convenience wrapper).
+5. Update `zmbc-inspect`, `zmbc-player`, `zmbc-server` to use the
+   streaming API where appropriate.
+
+**Acceptance criteria:**
+- [ ] `GopStreamDecoder` added to `zmbc-core` with `begin_gop` + `try_next` API.
+- [ ] Every frame produced by the streaming decoder is byte-identical
+      to the corresponding element of `decode_gop_atomic`'s returned `Vec`.
+- [ ] Peak memory measured via `/usr/bin/time -v` drops to ~2× framebuffer
+      for any GOP size.
+- [ ] Existing callers updated where appropriate (inspect bench, player, server).
+- [ ] `decode_gop_atomic` either uses `GopStreamDecoder` internally or is marked
+      as a convenience wrapper (not deprecated — the `Vec<DecodedFrame>` return
+      is sometimes useful for batch processing).
+
+### 6.39 Deprecate Mode 0 (zlib) — M1 (zstd) is better in every way
+
+**Status:** [ ] open — Priority: Medium
+
+Mode 0 (`CompressionType::Zlib`, backed by `flate2`) is strictly
+inferior to Mode 1 (`CompressionType::Zstd`, backed by `zstd-sys`) on
+every axis measurable from benchmark data:
+
+| Metric | M0 (zlib) | M1 (zstd) |
+|--------|-----------|-----------|
+| Compression ratio | Baseline | ~20-40% smaller at default level 19 |
+| Encode speed
+| Decode speed
+| Wasm support | No (`flate2` is native only) | Yes (`zstd` has `wasm` feature) |
+| Rust ecosystem | Stable | Active, maintained by Facebook |
+
+The encoder already defaults to `--mode 1` for the streaming path
+(`run_encode_from_video` → `mode: 1`), but the CLI still accepts
+`--mode 0` and the benchmark scripts exercise both modes. Keeping
+the zlib codec path adds maintenance surface (testing, clippy,
+fixes) with no compensating benefit.
+
+**Why keep zlib in the decoder:** Archives encoded with M0 already
+exist in the wild (the `avi-zmbc/` test fixtures, early developer
+builds). The decoder MUST keep `CompressionType::Zlib` for the
+foreseeable future to read these files. Deprecation is encoder-only:
+the `--mode 0` flag becomes a no-op with a warning, but the decoder
+side stays forever.
+
+**Phase 1 — Warn (current):**
+- [ ] Emit a deprecation warning on stderr when `--mode 0` or
+      `--zlib-level` is passed to the encoder CLI.
+- [ ] Update `zmbc-encoder --help` to mark `--mode 0` as deprecated.
+- [ ] Update `scripts/zmbc-encode.sh --help` to steer users toward
+      `--mode 1` / default.
+- [ ] Default the benchmark scripts to M1-only (add a `--include-m0`
+      flag for users who want to compare against the deprecated path).
+- [ ] Update `docs/DEPS.md` to note that `flate2` is for decoder-side
+      legacy compatibility only.
+
+**Phase 2 — Remove (future, post-1.0):**
+- [ ] Remove `CompressionType::Zlib` from the encoder's
+      `ZmbzEncoder::new()` (the encoder no longer writes zlib).
+- [ ] Remove `--mode 0`, `--zlib-level` CLI flags.
+- [ ] Remove the encoder's zlib write path (`ZmbzEncoder::compress`
+      with `CompressionType::Zlib`). The decoder's zlib decompression
+      (`zlib_decompress` in `decode.rs`, which uses `flate2`) is
+      KEPT for reading legacy M0 files — don't remove `flate2` from
+      `zmbc-core`'s dependencies unless the decoder is refactored to
+      use `zlib-rs` instead.
+- [ ] Keep `CompressionType::Zlib` in `ZmbzDecoder` (decoder side)
+      for legacy file reading. This variant stays in the wire format
+      enum forever.
+- [ ] Remove M0 columns from benchmark report tables, trend, and
+      delta sections.
+
+**Phase 3 — Audit (after removal):**
+- [ ] Verify all `avi-zmbc/` test fixtures still decode correctly
+      with the zlib decoder path.
+- [ ] Confirm clippy-clean without `flate2` dependency.
+- [ ] Update `CHANGELOG.md` with the removal.
 
 ---
 

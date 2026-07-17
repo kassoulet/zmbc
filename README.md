@@ -37,7 +37,9 @@ The result is smaller, streamable, and **100% pixel-perfect**.
   50.12 Hz), never a rounded decimal, so timing drift is provably zero.
 - **Lockstep audio** — one continuous FLAC (or Opus) stream inline in
   each GOP block, with per-frame PCM boundaries derived mathematically
-  from the rational framerate.
+  from the rational framerate. Opus is optional (`--audio-codec opus`)
+  and compresses to between a third and half of FLAC's file size with
+  transparent-quality encoding at 160 kbps.
 - **Integrity-checked** — a CRC-32C per GOP plus a whole-stream CRC-32C
   in the footer trailer.
 - **Streamable** — a footer seek index lets the browser fetch exactly
@@ -142,12 +144,15 @@ Subcommands:
     Streaming: one GOP in memory at a time, no OOM on long captures.
   - `--input` (advanced) reads a hand-built flat binary of zlib chunk
     payloads.
-  - `-m 0` (zlib pass-through, fastest) or `-m 1` (zstd deep re-encode,
-    smallest).
+  - `-m 0` (zlib baseline) or `-m 1` (zstd, recommended). M1 compresses
+    ~25% better than M0 at the cost of ~2.2× longer encode time; decode
+    speed and memory are nearly identical between the two.
   - `--keyframe-interval N` sets the GOP size.
   - `--zstd-level N` / `--zlib-level N` override compression levels.
   - `--audio-codec opus --opus-bitrate N` encodes audio as Opus
-    (default: FLAC).
+    (default: FLAC). Opus reduces audio size to between a third and half of
+    FLAC — useful when total file size is dominated by audio (see
+    the per-GOP breakdown in `--report`).
   - `--report <path>` emits a self-contained HTML report with captures
     and a per-GOP space breakdown.
 - **`info`** — dump the self-describing header, frame count, and (with

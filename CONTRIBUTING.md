@@ -16,6 +16,32 @@ non-trivial before investing significant effort.
 
 - Optional, web player only: `wasm-pack` ≥ 0.12 and Node ≥ 18.
 
+### Building the WASM decoder
+
+```bash
+wasm-pack build zmbc-server
+```
+
+Builds the `zmbc-server` crate as a `.wasm` binary consumed by the Vite +
+TypeScript web players in `zmbc-web-player-simple/` and `zmbc-web-player/`.
+
+### Pre-commit hooks
+
+The repo uses [`prek`](https://github.com/kassoulet/prek) for local pre-commit
+checks (clippy + fmt). Install and activate:
+
+```bash
+cargo install --locked prek
+prek install
+```
+
+This installs a `.git/hooks/pre-commit` that mirrors the CI gates:
+1. `cargo clippy --workspace --all-targets -- -D warnings`
+2. `cargo fmt --all -- --check`
+3. `bash -n` on shell scripts
+4. `scripts/check-doc-drift.sh`
+5. `scripts/check-mermaid.sh`
+
 ## Before you push
 
 ```bash
@@ -40,6 +66,30 @@ A change to the container or codec is not complete until
 [`docs/FORMAT.md`](docs/FORMAT.md) (byte-level spec) and, where relevant,
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) are updated in the same
 commit — the doc-drift guard exists to enforce this culture.
+
+Other key docs:
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — forward-looking work and point-in-time task history.
+- [`docs/DEPS.md`](docs/DEPS.md) — external dependency reference.
+
+### § ID convention
+
+Roadmap items use stable § IDs (e.g. `§6.21`). **Do not renumber them** —
+numeric gaps reflect completed work, and stale numbers break cross-references
+from [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) and commit messages. New items
+pick the next available ID.
+
+## Pull request workflow
+
+1. **Open an issue** first to discuss non-trivial changes — the wire format is
+   still pre-1.0 and redefined in place.
+2. **Keep commits small and focused.** Each commit should update the
+   relevant docs (`docs/FORMAT.md`, `docs/ARCHITECTURE.md`) in the same
+   changeset.
+3. **Pre-commit checks must pass** — run `cargo fmt --all` and
+   `cargo clippy --workspace --all-targets -- -D warnings` before opening.
+4. **One approving review** from a maintainer is required.
+5. **Squash-merge** into `main` — the commit message should reference the
+   relevant § ID and close the tracking issue.
 
 ## Licensing
 

@@ -179,10 +179,9 @@ block. A reader parses the file as a strict
 between one GOPBlock and the next.
 
 The trade-off accepted: per-frame `fLaC`+STREAMINFO overhead (42 bytes per
-mini-stream) is replaced by one `fLaC`+STREAMINFO per GOP. At the default
-GOP interval of 500 frames (`K = 500`),
-that's ~`42 * (K - 1)` = ~21 KiB saved per GOP — about **2.1 KiB/s** of constant
-bitrate at 50 fps. This change is **breaking** — the per-frame
+mini-stream) is replaced by one `fLaC`+STREAMINFO per GOP. At thedefault GOP interval of 256 frames (`K = 256`),
+that's ~`42 * (K - 1)` = ~10.7 KiB saved per GOP — about **2.1 KiB/s** of constant
+bitrate at 50 fps (the per-frame bitrate is independent of GOP size because both the savings and the time window scale with `K`). This change is **breaking** — the per-frame
 `KeyframeFrameBlock + N - 1 DeltaFrameBlock` shape described in earlier
 revisions is superseded. `Version` stays `1`
 (`zmbc-core/src/header.rs::VERSION = 1`) because the format is unreleased
@@ -390,8 +389,8 @@ is exactly **one such stream per GOP** (current GOP-atomic) — no per-frame
 mini-FLAC streams, no per-frame STREAMINFO repeats.
 
 **Per-GOP overhead.** A standalone FLAC stream carries a ~42-byte fixed
-header (`fLaC` + STREAMINFO block). At the default GOP interval of 500
-frames (`K = 500`), that's ~42 bytes per 8–10 s of video — a negligible
+header (`fLaC` + STREAMINFO block). At thedefault GOP interval of 256 frames (`K = 256`), that's ~42 bytes per
+4–5 s of video — anegligible
 overhead compared to the ~2.0–2.5 KiB/s under the prior
 per-frame layout (`E3` below). The savings are exactly
 `42 * (K - 1)` bytes per GOP not paid in repeated `fLaC` magic +
@@ -449,8 +448,8 @@ one entry per GOP) instead of the legacy per-frame per-frame offset+flag pairs
 (9 bytes/entry, one entry per frame). Total index footprint is now
 `4 × M` bytes (M = number of GOPs) instead of `9 × N` bytes (N = number
 of frames) — roughly **a `9·K/4` reduction** at GOP size `K`. At the
-encoder's default GOP interval of 500 frames (`K = 500`), the index shrinks
-by ~1125× for typical
+encoder's default GOP interval of 256 frames (`K = 256`), the index shrinks
+by ~576× for typical
 captures (exact ratio `9·K/4`, where `K` is the GOP size). Rationale,
 savings calculation, and the rewritten discovery
 narration live at.
@@ -491,8 +490,8 @@ encompassed by the same range.
 **Seek to absolute frame N.** Two practical paths:
 
 * *Constant GOP size `K`* (the typical case — the user
- `--keyframe-interval N` flag,or the default of 500 frames derived
-from the header's framerate pair): the GOP containing frame `N` is
+ `--keyframe-interval N` flag,or the default of 256 frames derived
+  from the header's framerate pair): the GOP containing frame `N` is
  `N / K`. The reader fetches GOP `N / K`, walks its deltas via block
  count, and decodes up to the target.
 * *Varying GOP size* (rare — encoder override on specific frame ranges):
@@ -502,7 +501,7 @@ from the header's framerate pair): the GOP containing frame `N` is
 
 Both paths work without per-GOP Δ-count metadata in the index. The
 simpler `N / K` path is what the web player uses by default becausethe
-encoder's default `K` is 500 frames (1 keyframe + 499 deltas).
+encoder's default `K` is 256 frames (1 keyframe + 255 deltas).
 
 **Streaming files** (`frame_count = 0`): the reader reads the 16-byte
 trailer to obtain `index_start` and then determines `M` from the
@@ -907,7 +906,7 @@ mathematically derivable from the header's rational framerate (task R.8
 / `floor((n+1)*R) - floor(n*R)`), so no audio-offset table needs to be
 stored on disk. **Trade-off kept by design:** the savings compound
 directly with `K` — a 10-second GOP amortises the FLAC header across
-~500 frames, while a 1-second GOP amortises across ~50–60 frames.
+~256 frames, while a 1-second GOP amortises across ~50–60 frames.
 Per-GOP STREAMINFO blocks encode total_samples / total_frames which
 are not used by the on-disk lockstep; the rational framerate math
 remains the single source of truth.

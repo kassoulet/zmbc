@@ -113,8 +113,9 @@ pub(crate) enum Commands {
         /// Audio codec to use: flac or opus.
         ///
         /// FLAC is the default and produces lossless audio. Opus is
-        /// lossy but more efficient at lower bitrates. When set to
-        /// opus, use --opus-bitrate to control the encoding quality.
+        /// optional and compresses to between a third and half of FLAC's
+        /// file size at transparent-quality encoding (160 kbps). When
+        /// set to opus, use --opus-bitrate to control the bitrate.
         #[arg(long, default_value = "flac", value_name = "CODEC")]
         audio_codec: String,
 

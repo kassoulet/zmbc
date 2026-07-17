@@ -484,7 +484,7 @@ info_row() {
     fi
 
     local info
-    if ! info=$("$ENCODER" info "$zmbc_path" 2>&1); then
+    if ! info=$("$ENCODER" info --input "$zmbc_path" 2>&1); then
         printf '      <tr><td>%s</td><td>%s</td><td colspan="9" class="err">(error: %s)</td></tr>\n' \
             "$(html_escape "$input_stem")" \
             "$(html_escape "$mode")" \

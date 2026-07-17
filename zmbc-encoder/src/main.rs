@@ -42,12 +42,12 @@ use crate::footer_tracker::{
 };
 use crate::temp::{install_temp_signal_handlers, sweep_orphan_temp_dirs};
 /// Keyframe interval in frames for the re-encode path. `explicit == 0`
-/// selects the default of 500 frames (1 keyframe + 499 deltas).
+/// selects the default of 256 frames (1 keyframe + 255 deltas).
 pub(crate) fn keyframe_interval_frames(explicit: usize, _framerate: Framerate) -> usize {
     if explicit > 0 {
         return explicit;
     }
-    500
+    256
 }
 
 /// Detect if the source dimensions are an integer-scaled (zoomed)
