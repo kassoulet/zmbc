@@ -25,6 +25,7 @@ use zmbc_core::{
 // `encode_png_base64` helper.
 mod audio;
 mod cli;
+mod estimate;
 mod ffmpeg;
 mod footer_tracker;
 mod report;
@@ -203,10 +204,18 @@ pub(crate) fn parse_audio_codec(s: &str) -> Result<AudioCodec, String> {
     }
 }
 
-/// Reject dimensions the re-encode path cannot yet handle. pal8 is now
-/// supported end-to-end (palettegen + paletteuse + luma sort + remap), so
-/// only the block-alignment check remains. Returning an error here avoids
-/// an encoder panic on non-aligned sources.
+/// Defensive post-clip guard. The streaming `--from-video` path
+/// applies [`clip_to_block_aligned`] to the probed source dims BEFORE
+/// calling this function (mirrors the existing width-clip in
+/// `zmbc-core/src/encode.rs` §3.2/R.6, extended to height for non-DOS-res
+/// transcode sources like `avi-repack/no_003.mkv` / `stuff_002.mkv`
+/// (640×511 → 640×508)). By the time this function is called those
+/// clip adjustments have already been applied, so the check that
+/// follows is a belt-and-suspenders invariant — a future code path
+/// that bypasses the upstream clip would still get a clear error here
+/// instead of an encoder panic deep in the zlib/zstd decompressor.
+/// pal8 sources are unaffected (palettegen + paletteuse + luma sort +
+/// remap run end-to-end on every block-aligned dim).
 pub(crate) fn validate_reencode_target(
     pf: PixelFormat,
     width: u16,
@@ -218,10 +227,79 @@ pub(crate) fn validate_reencode_target(
     {
         return Err(format!(
             "dimensions {width}x{height} are not a multiple of the {bw}x{bh} codec block for \
-             {pf:?}; non-block-aligned re-encode is not yet supported"
+             {pf:?}; upstream call site must apply `crate::clip_to_block_aligned` first \
+             (see zmbc-encoder/src/streaming.rs §Block-align clip)"
         ));
     }
     Ok(())
+}
+
+/// Floor-clip a (width, height) pair to the nearest multiple of the
+/// codec block size for that pixel format. Mirrors the existing
+/// width-side clipping in `zmbc-core/src/encode.rs` §3.2/R.6 — we
+/// extend it to height for legacy DOS transcode sources where
+/// `probe.height % bh != 0` (empirical failure case:
+/// `avi-repack/no_003.mkv` / `stuff_002.mkv` (640×511) with bh=4
+/// clips to 640×508, dropping 3 trailing rows).
+///
+/// Floor semantics (lose pixels) rather than ceil (add black pad).
+/// Matches what DOSBox captures would do internally when capturing
+/// mode-X split-screen residue, avoids speculative content, and is
+/// the convention used for legacy capture workflows. A future
+/// "preserve all source pixels, accept black padding" mode would
+/// invert the math here to a `+ bh - 1` rounding.
+///
+/// Inputs that are already block-aligned pass through unchanged
+/// (`width - width % bw == width` when `width % bw == 0`).
+pub(crate) fn clip_to_block_aligned(width: u16, height: u16, bw: u16, bh: u16) -> (u16, u16) {
+    // Pin the precondition: `width % 0` would otherwise divide-by-zero
+    // at the `is_multiple_of`-equivalent `% bw` check below, and the
+    // `PixelFormat` enum is `non_exhaustive` — a future variant could
+    // regress `zmbc_core::block_dims_for_bpp` to a (0, *). Don't pay
+    // release-mode cost for this invariant.
+    debug_assert!(bw > 0 && bh > 0, "block dims must be > 0; got {bw}x{bh}");
+    (width - width % bw, height - height % bh)
+}
+
+// ── `clip_to_block_aligned` unit tests ────────────────
+//
+// Locks the floor-clip semantics + the `width % bw == 0` pass-through
+// so a future refactor that swaps floor for ceil (lossless but
+// speculative black padding) can't silently regress the legacy
+// DOS-capture convention.
+#[cfg(test)]
+mod block_align_tests {
+    use super::clip_to_block_aligned;
+
+    #[test]
+    fn aligned_dimensions_pass_through_unchanged() {
+        // Both sides already on block boundary — no rows lost.
+        assert_eq!(clip_to_block_aligned(640, 400, 4, 4), (640, 400));
+        assert_eq!(clip_to_block_aligned(320, 200, 4, 4), (320, 200));
+    }
+
+    #[test]
+    fn height_511_clips_to_508_for_xrgb8888_block_4() {
+        // Empirical failure case from the §6.32 follow-ups:
+        // `avi-repack/no_003.mkv` / `stuff_002.mkv` (640×511).
+        // bh=4 ⟹ 511 - (511 % 4) = 511 - 3 = 508.
+        assert_eq!(clip_to_block_aligned(640, 511, 4, 4), (640, 508));
+    }
+
+    #[test]
+    fn width_side_clips_too_not_just_height() {
+        // Symmetric: a 511-wide source would clip on the right edge.
+        // 511 - (511 % 4) = 508.
+        assert_eq!(clip_to_block_aligned(511, 200, 4, 4), (508, 200));
+    }
+
+    #[test]
+    fn large_block_size_works_for_pal8_8bpp() {
+        // Some pixel formats use a wider block (e.g. 8×4 for 32bpp).
+        // Verify the helper is parametric in (bw, bh) — doesn't
+        // hard-code 4×4.
+        assert_eq!(clip_to_block_aligned(648, 513, 8, 4), (648, 512));
+    }
 }
 /// Reject `--from-video` batches whose inputs disagree on the wire-relevant
 /// header fields. Per ROADMAP §6.32 "Hard validation (fail fast, no silent

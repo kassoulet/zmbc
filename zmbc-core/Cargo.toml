@@ -6,6 +6,12 @@ edition = "2021"
 description = "Shared core library for the zmbv.tv pipeline — ZMBC format types, header parsing, and frame iteration"
 rust-version = "1.97.0"
 
+[features]
+# Optional: emit a warning (via eprintln!) when a GOP's decoded pixel buffer
+# exceeds MEMORY_BUDGET_WARN_BYTES (1 GiB by default). Useful for catching
+# misconfigured keyframe intervals on memory-constrained targets.
+memory-budget-assert = []
+
 [dependencies]
 byteorder = "1"
 crc32c = "0.6"

@@ -177,16 +177,53 @@ pub(crate) fn run_encode_from_video(
     } else {
         probe.pixel_format
     };
-    let scale_target = detect_zoom(probe.width, probe.height);
-    let (encode_width, encode_height) = scale_target.unwrap_or((probe.width, probe.height));
-    if let Some((bw, bh)) = scale_target {
+    // ── Dim resolution chain ────────
+    //
+    // 1. `detect_zoom`           — integer-zoom DOS-res downscale (e.g.
+    //                              1280×800 → 640×400). Sets `encode_*`
+    //                              and emits the auto-rescale diagnostic.
+    // 2. `clip_to_block_aligned` — floor-clip to codec block multiples
+    //                              for non-DOS-res transcode sources
+    //                              whose source dims aren't aligned
+    //                              (e.g. `avi-repack/no_003.mkv` /
+    //                              `stuff_002.mkv` 640×511 → 640×508).
+    // 3. `scale_target` = Some when (encode_w, encode_h) differs from
+    //                      (probe.w, probe.h); drives both the
+    //                      `detect_raw_frame_layout` 1-frame re-probe
+    //                      AND the `spawn_ffmpeg_video_pipe` `-vf
+    //                      scale=W:H` injection. None when no rescale.
+    //
+    // After both steps, `validate_reencode_target` is a defensive
+    // post-clip guard — it should always pass.
+    let mut encode_width = probe.width;
+    let mut encode_height = probe.height;
+    if let Some((native_w, native_h)) = detect_zoom(probe.width, probe.height) {
+        encode_width = native_w;
+        encode_height = native_h;
         eprintln!(
-            "[zmbc-encoder] auto-rescale: {}x{} → {}x{} ({}× zoom, nearest-neighbour)",
+            "[zmbc-encoder] auto-rescale: {}x{} → {native_w}x{native_h} ({}× zoom, nearest-neighbour)",
             probe.width,
             probe.height,
-            bw,
-            bh,
-            probe.width / bw
+            probe.width / native_w
+        );
+    }
+    let (bw, bh) = zmbc_core::block_dims_for_bpp(target_pf.bpp());
+    let orig_w = encode_width;
+    let orig_h = encode_height;
+    let (clipped_w, clipped_h) = crate::clip_to_block_aligned(encode_width, encode_height, bw, bh);
+    encode_width = clipped_w;
+    encode_height = clipped_h;
+    let scale_target = if encode_width != probe.width || encode_height != probe.height {
+        Some((encode_width, encode_height))
+    } else {
+        None
+    };
+    if encode_width != orig_w || encode_height != orig_h {
+        eprintln!(
+            "[zmbc-encoder] block-align clip: {orig_w}x{orig_h} → {encode_width}x{encode_height} \
+             (codec block {bw}x{bh}; lose {} right cols + {} bottom rows)",
+            orig_w - encode_width,
+            orig_h - encode_height,
         );
     }
     validate_reencode_target(target_pf, encode_width, encode_height)?;

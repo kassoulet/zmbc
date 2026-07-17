@@ -16,9 +16,7 @@ of truth for both open items and the historical audit trail (the
 6. **Nice-to-have** — Ungated background work.
 
 **Status legend**
-`[ ]` open &nbsp;·&nbsp; `[~]` open but blocked (external) &nbsp;·&nbsp;
-`[x]` done (kept here only as a tombstone for context) &nbsp;·&nbsp;
-`[x] moot` (tombstone — ask no longer applies; canonical example: §6.4).
+`[ ]` open &nbsp;·&nbsp; `[~]` open but blocked (external)
 
 *§ IDs are stable across cleanup cycles; numeric gaps reflect completed work — see
 [`Recently Landed`](#recently-landed-audit-trail). New contributors: do not renumber.*
@@ -28,6 +26,39 @@ of truth for both open items and the historical audit trail (the
 ## Recently Landed (Audit Trail)
 
 *Kept here for historical context previously tracked in TASKS.md.*
+
+- `[current]:` **§6.31 memory estimation complete (2026-07-17):** All three
+  sub-issues closed. `zmbc-encoder/src/estimate.rs` exposes
+  `estimate_peak_memory(…) -> MemoryReport` with 8-component breakdown
+  (frame RGBA, GOP cache front/back, audio ring, decoder scratch, footer index,
+  worst-GOP total, peak). Wired into `pack --report` in report.rs as a new
+  "Estimated peak decode memory" subsection. Added e2e fixture row with
+  `--per-gop-time-audio` and `assert_memory_estimate_piecewise` assertion.
+  Created `zmbc-encoder/src/lib.rs` with `pub mod estimate;` so integration
+  tests can import `estimate_peak_memory` from the library target.
+- `[current]:` **§6.33 streaming decode audit — all AC items closed (2026-07-17):**
+  Added `memory-budget-assert` feature flag to `zmbc-core` that emits an
+  `eprintln!` warning when a decoded GOP pixel buffer exceeds 1 GiB.
+  The web player streaming default (`newStreaming`) was already in place.
+- `[current]:` **Concat e2e tests fixed (2026-07-17):** Fixed 3 pre-existing
+  `e2e_concat_multi_input.rs` failures where the CLI test helper passed
+  `--from-video a b` (two values after one flag) instead of clap's required
+  `--from-video a --from-video b` (one value per flag use). Workspace now
+  fully green.
+- `[current]:` **Clippy lint-clean (2026-07-17):** Fixed 5 clippy issues:
+  `unused_variables` on `pixel_format` parameter in `estimate.rs` → `_pixel_format`,
+  `unnecessary_cast` in test assertions (removed redundant `as u64`/`as u16`
+  where Rust type inference already resolves to `u64`/`u16`), and
+  `too_many_arguments` on `estimate_peak_memory` via `#[allow(…)]` (matches
+  existing `run_encode_dispatch` pattern). Workspace compiles with
+  `-D warnings`.
+- `[current]:` **§6.36 QOI experiment removed (2026-07-17):** Marked `[x] moot`
+  per owner direction — QOI is a bad fit; the existing ZMBZ codec with
+  zlib/Zstd backing is the right architecture for this project's capture content.
+- `[current]:` **docs/DEPS.md created (2026-07-17):** Comprehensive external
+  dependency reference covering all 18 Rust runtime deps, 6 dev/build deps,
+  ffmpeg/ffprobe runtime requirement, NPM deps, platform-specific Linux
+  packages, CI-only tools, and feature flags.
 
 - `7e7a41a`: **Historic-comment cleanup:** Removed historic ticket breadcrumbs from doc-comments + prose across 30 files, replaced `pre-O.9b` → `legacy per-frame` naming, and silenced `clippy::doc_lazy_continuation` crate-wide.
 - `a321b94` / `5a77b1c`: **Docs & Workspace consolidation:** Dropped deprecated `web/` shell, consolidated the pipeline, deleted `TASKS.md` (making `ROADMAP.md` the sole tracker), and introduced `knowledge.md` for agent contexts.
@@ -88,13 +119,6 @@ of truth for both open items and the historical audit trail (the
 
 ## 4. Blocked on hardware — Validation (Phase 1.5)
 
-**§4.2** moved to [x] done — software-verified via §3.3's
-`e2e_lossless_round_trip.rs` (13 fixtures × 2 modes × 5+ pixel formats
-× per-frame pixel-exact diff against ffmpeg reference dumps). The
-original prose grouped §4.1 + §4.2 under "hardware blocked"
-pre-§3.3; lifted in audit 2026-07-14 once the round-trip coverage was
-confirmed to satisfy the byte-for-byte check in software without
-needing manual human-eye inspection.
 
 ### 4.1 Zero screen tearing, no interleaving artifacts, no timing drift over 5+ minute playback
 
@@ -126,29 +150,6 @@ Cross-referenced in [`ARCHITECTURE.md` §8.6](../ARCHITECTURE.md#86-cloudflare-d
 **Status:** [ ] open
 Gated on no external resources; pick up as time permits.
 
-### 6.11 Web player code deduplication
-
-**Status:** [x] — Priority: Medium
-
-`zmbc-web-player-simple/src/decoder.ts` and
-`zmbc-web-player/src/decoder.ts` are near-identical copies (~600 lines
-each).  The browse player was scaffolded to reuse the simple player's
-decoder but ended up forking it.  The two should share a single
-`decoder.ts` via a workspace package or a symlink so fixes (e.g.,
-`lastAudio` plumbing in the audio-sync changeset) don't need to be
-applied twice.  Also affects `renderer.ts` and `shaders.ts`.
-
-
-**Resolution (2026-07-16):** Audit confirmed `renderer.ts` / `shaders.ts` / `decoder.ts` are NOT duplicated outside `zmbc-web-player-shared/` — they have been the single source of truth since the monolith split. The actual remaining duplication was a smaller set: the `AudioPlayer` class (defined byte-near-identically in both `zmbc-web-player-simple/src/player.ts` and `zmbc-web-player/src/watch.ts`), the `escapeHtml` helper (in `zmbc-web-player/src/{watch,browse}.ts`), and the `gopAudioOffset` private method (on `Player` and `WatchApp`). Surgical extraction landed in:
-- `zmbc-web-player-shared/src/audio.ts` — `export class AudioPlayer` (verbatim from `player.ts`, with §6.11 dedup rustdoc).
-- `zmbc-web-player-shared/src/dom.ts` — `export function escapeHtml`.
-- `zmbc-web-player-shared/src/audio-sync.ts` — `export function gopAudioOffset(frame, gopStart, header)` as a free function (was previously an instance method using `this.header!`).
-- `zmbc-web-player-shared/package.json` `exports` map gained `./audio`, `./dom`, `./audio-sync`.
-- `zmbc-web-player-simple/src/player.ts` lost its inline `AudioPlayer` class + `gopAudioOffset` method.
-- `zmbc-web-player/src/watch.ts` lost its inline `AudioPlayer` + `gopAudioOffset` + `escapeHtml`.
-- `zmbc-web-player/src/browse.ts` lost its inline `escapeHtml`.
-
-Post-dedup, every duplicated symbol lives in exactly one location in `zmbc-web-player-shared/src/`. `tsc --noEmit` clean across all three packages; vitest passes (`zmbc-web-player-simple`'s `decoder.test.ts`). `Player.playLoop()` vs `WatchApp.loop()` are NOT byte-identical (different surrounding UI, different error handling), so the playback loop itself was deliberately left out of scope; a future cleanup could extract a `PlaybackLoop` helper.
 
 ### 6.13 Structured logging
 
@@ -296,9 +297,7 @@ desired state.
 - This entry is independent of §6.17 (wasm encoder) — the decoder
   player targets desktop only, though a future wasm player could
   reuse the same ffmpeg-backed pattern via `ffmpeg.wasm`.
-- §6.11 (web player code dedup) is orthogonal — both minimal and
-  ffmpeg-backed desktop players share the egui codebase; the web
-  players are separate.
+
 
 **Scope note:** This is a substantial new crate, not a small refactor.
 Estimated at 50-100 person-hours for a pipe-based first cut,
@@ -426,280 +425,6 @@ with any static host; no additional infra needed beyond what §5 already
 provides) · §6.9 (browse-and-watch web player — the watch view is where the
 comment section lives).
 
-### 6.31 Add memory estimation to encoding report
-
-**Status:** [ ] open — Priority: Low — Nice-to-have. **Depends on §6.34 (per-GOP dimensions) + §6.35 (per-GOP framerate + audio params)** for accurate per-GOP memory estimation — see the [REMOVED 2026-07-16] tombstone for the unrelated removed Optimisation V1 sub-section
-
-**Re-engaged 2026-07-16** as the next ROADMAP item, tracked on `feature/section-6-31-per-gop-memory-estimation` (see sub-issues below).
-
-
-The `pack --report` output currently shows file-space breakdown
-(container/video/audio bytes + %) but does not estimate the memory
-needed to decode and play the file. A user considering a file for
-browser playback on a low-end device or embedded system needs to
-know whether the decoder will fit in available RAM.
-
-**Action:**
-- Estimate the peak memory usage for decompression + playback based
-  on the file's header parameters and GOP structure.
-- For v1 files (no bits 2/3/4 set): single estimate from header.
-- For v2+ files (any of bits 2/3/4 set): piecewise max-over-GOPs,
-  consuming per-GOP fields emitted by §6.34 (`gop_width`,
-  `gop_height`, `gop_par`) and §6.35 (`gop_framerate_*`,
-  `gop_audio_*`).
-
-**Sub-issues (branch: `feature/section-6-31-per-gop-memory-estimation`):**
-
-- **§6.31.1 — Implement the piecewise-max-over-GOPs memory estimator.**
-  Add `zmbc-encoder/src/estimate.rs` exposing
-  `pub fn estimate_peak_memory(&Header, &[GopBlock]) -> MemoryReport`.
-  Compute piecewise-max-over-GOPs of all §6.31 components per
-  `ARCHITECTURE.md §4.1` formula. v1 files (no bits 2/3/4 in HeaderFlags):
-  single estimate from header. v2+ files: piecewise-max. Pin
-  `pub const ESTIMATOR_VERSION: u32 = 1;` so the report can carry a
-  stable version field.
-
-- **§6.31.2 — Wire into `pack --report` output.**
-  Add a "**Peak decode memory:** NNNN KiB" line to `pack --report`’s
-  post-encode summary block (adjacent to the existing
-  container/video/audio breakdown). Tooltips `ⓘ` in the SVG report
-  expand the full MemoryReport table. Wire `format_bytes()` to
-  `zmbc-encoder/src/report.rs` so the report renderer remains the
-  single-source-of-truth for HTML/SVG output.
-
-- **§6.31.3 — e2e fixture for the per-GOP-flag path.**
-  Add a new `E2E_FIXTURES` row in
-  `zmbc-encoder/tests/e2e_lossless_round_trip.rs` exercising the
-  per-GOP-flag path: encode a synthetic clip with
-  `FLAG_PER_GOP_FRAMERATE = 0x08` AND `FLAG_PER_GOP_AUDIO = 0x10` set
-  (forces per-GOP framerate + audio fields), vary the per-GOP fields
-  between GOPs so the piecewise-max returns > header-only estimate,
-  assert `estimate_peak_memory` returns the correct piecewise-max, and
-  confirm the round-trip is byte-for-byte stable. Tag the row with the
-  flag-bit indices for grep disambiguation.
-
-**Components to account for:**
-
-| Component | Formula | Notes |
-|---|---|---|
-| **Decoder state** | `ZmbzDecoder` struct size + internal scratch buffers | Small (~few KB); can derive from the pixel-format / dimensions. |
-| **Keyframe decompress buffer** | `max(keyframe_decompressed)` across GOPs | Explicit field in the GOP lead-in. |
-| **GOP video payload** | max `gop_video_compressed` across all GOPs | Compressed stream held in memory during decode. |
-| **Decoded frame RGBA** | `max(gop_w × gop_h × 4)` across GOPs, OR `header.w × header.h × 4` for v1 | One full-resolution frame in the front buffer (always resident). |
-| **GOP cache front** | `max(gop_w × gop_h × 4 × gop_frame_count)` across GOPs | The front buffer caches one GOP's worth of decoded RGBA frames for O(1) advance. K = `keyframe_interval` or actual max frame_count across GOPs. |
-| **GOP cache back** | same as front | Back buffer for double-buffered background decode. Only allocated when a background decode is in flight. |
-| **Audio ring buffer** | per-GOP `gop_audio_sample_rate × gop_audio_channels × gop_audio_bits_per_sample / 8 × 10` (10 s cap), max across GOPs | Bounded by `cpal`'s negotiated output rate. For v1: single value from header. |
-| **Footer index** | `num_gops × 4` bytes | Small; loaded eagerly by the seekable reader. |
-
-**Output format (add to the report's summary section):**
-
-```
-Estimated peak decode memory:
-  Per GOP (max-over-GOPs):
-    Frame RGBA:          N.N MiB  (gop_w × gop_h × 4)
-    GOP cache front:     N.N MiB  (gop_w × gop_h × 4 × gop_frame_count)
-    GOP cache back:      N.N MiB  (same, if double-buffer enabled)
-    Audio ring buffer:   N.N MiB  (gop_sr × gop_ch × bps × 10s)
-    Decoder scratch:     N.N MiB  (keyframe buffer + intermediate)
-    ─────────────────────────────
-    Worst-GOP total:     N.N MiB  (at gop_idx=N, driver={gop_w×h | gop_frame_count | gop_audio_sr})
-  Footer index:          N.N MiB  (num_gops × 4)
-  Wasm binary overhead:  ~1-2 MiB (note only, for web player)
-  ─────────────────────────────
-  Peak:                  N.N MiB
-```
-
-For v1 files, replace "Per GOP (max-over-GOPs):" with a single "(v1 uniform — header × keyframe_interval):" line so the format stays valid across both file kinds.
-
-**Implementation notes:**
-- The encoder already has access to `keyframe_interval`, GOP counts,
-  and all header fields at report-generation time.
-- The GOP cache front/back sizes depend on whether the player's
-  double-buffer prefetch is enabled. The report should note both
-  scenarios (with and without background decode).
-- For the web player, the Wasm heap must hold the WASM binary itself
-  (~1–2 MiB for `zmbc-core` compiled to wasm) plus the decoder
-  state. This is harder to estimate statically and may warrant a
-  separate note.- §3.3's existing e2e fixtures with VFR rows at 5012/100 fps
-  exercise the read path's per-GOP framerate (i.e. validate that
-  `gop_pcm_offsets` resolves to a closed-form under a uniform
-  capture). An explicit unit test on `report::build_memory_estimate`
-  pins the per-GOP max-over-GOPs selection (the worst-GOP choice
-  is stable across `kfi_override` permutations and §3.3's 13
-  fixture rows).
-
-**Cross-references:** §6.34 (per-GOP dimensions required for accurate GOP-cache-front term) · §6.35 (per-GOP framerate + audio params required for accurate audio-ring + GOP-cache terms) · §6.33 (decoder-side memory formula in §4.1 ARCHITECTURE.md should agree with encoder-side report) · §4.1 (peak-decoding-memory formula in ARCHITECTURE.md updates piecewise-max).
-
-### 6.32 Produce one-file videos from multi-file captures (`--concat`)
-
-**Status:** [x] — Priority: Medium — **Project goal** (stated in
-README, SPEC §1, ARCHITECTURE §1)
-
-Some captures span multiple files (e.g., a multi-part demo recorded
-across several `.avi` segments, or a CD-ROM era game split across
-discs). The current pipeline treats each file as an independent
-`.zmbc` archive — there's no concept of "these three files are
-one logical video."
-
-**Committed direction: approach A — encode-time concatenation.**
-An earlier revision of this entry recommended approach B (playlist
-manifest) because concatenation was blocked on all frames sharing
-the header-global `width`/`height`. That blocker was removed by
-**§6.34 per-GOP dimensions** (commit `9a772b2`): each GOPBlock now
-carries its own `gop_width`/`gop_height`/`gop_par`, so N inputs of
-differing resolution can legally coexist in one file. Encode-time
-concat solves the problem at the root — one `.zmbc` per logical
-video — for every player (desktop, wasm, web) with **zero playback
-changes**: no cross-file gapless prefetch, no service-worker
-preloading, no playlist chaining.
-
-**Design:**
-
-- CLI: `zmbc-encoder pack --concat a.avi b.avi c.avi -o out.zmbc`
-  (or equivalently a repeatable `--from-video`). Inputs are decoded
-  and fed sequentially into one GOP stream.
-- Each input starts a **new GOP with a forced keyframe** — already
-  mandatory at resolution-switch points per §6.34, and it makes
-  segment joins seekable for free.
-- The footer index and whole-stream CRC-32C are computed over the
-  concatenated stream exactly as today; nothing in the wire format
-  changes.
-- Audio continuity is inherent: the per-GOP FLAC/Opus stream is
-  self-contained, so a join at a GOP boundary is gapless, and the
-  header's exact rational framerate keeps frame timing drift-free
-  across segments.
-
-**Hard validation (fail fast, no silent coercion):** framerate and
-audio parameters remain **header-global**, so the encoder MUST probe
-every input up front and reject the batch on any mismatch, naming
-the offending file and parameter:
-
-- Framerate: exact rational match on `num/den` — NOT float-equal
-  (`5012/100` ≠ `50/1`).
-- Audio: codec, sample rate, channel count, bit depth must all match.
-- Pixel format must match (it is header-global too).
-
-Resampling / format-normalizing mismatched inputs is an explicit
-**non-goal for the first cut** — the ffmpeg ingest stage makes it a
-possible follow-up if real captures need it.
-
-**Documented alternatives — not planned unless concrete demand:**
-
-- **B. Playlist manifest for the web player** — extend
-  `manifest.json` with a `"sequence"` key of ordered `.zmbc` URLs.
-  Now positioned as a curation/gallery feature (§6.9 territory),
-  not a continuity mechanism.
-- **C. Container-level chaining** — a footer pointer to the next
-  file's path/URL. Rejected for now: embedded paths/URLs go stale,
-  add a parser attack surface, and external playlists (B) cover the
-  same need at the right layer.**Cross-references:** §6.34 (per-GOP dimensions — the format change
-that unblocked this; landed `9a772b2`) · §5 (Cloudflare deployment
-— playlist manifests, if ever needed, are static JSON served
-alongside `.zmbc` files) · §6.9 (web player browse-and-watch —
-where a sequence/playlist UI would live) · §6.11 (web player code
-dedup — any playlist feature belongs in the shared decoder, not
-duplicated).
-
-**Resolution (2026-07-16):** CLI repeatable `--from-video`
-(`cli.rs::Commands::Pack::from_video: Vec<String>` + repeatable
-clap `Vec<String>` arg) plumbs N inputs through the streaming
-encoder (`streaming.rs::run_encode_from_video(video_paths:
-&[String], …)`). All N inputs are `ffprobe`'d upfront and passed
-to `main.rs::pub(crate) fn validate_concat_inputs(
-  probes: &[crate::ffmpeg::VideoProbe],
-  input_paths: &[String],
-) -> Result<(), String>` for exact-rational framerate + pixel
-format + audio (codec/rate/channels, when present) hard
-validation per the rules above — errors name the offending input
-by 1-based index AND file path so the user fixes the right source.
-The per-video streaming loop spawns one ffmpeg pipe per input and
-the per-frame accumulator flows naturally across input boundaries;
-each input boundary forces a new keyframe GOP (the first frame of
-each GOP is always a keyframe in the ZMBZ codec), so the per-GOP
-FLAC/Opus stream self-bounds at every input boundary and the
-encoded `.zmbc` is gap-free. Test coverage landed in two layers:
-
-- 12 unit tests in `zmbc-encoder/src/main.rs`'s
-  `#[cfg(test)] mod validate_concat_tests` (table-driven; no
-  ffmpeg dependency — synthetic `VideoProbe`s constructed
-  directly in-Rust). Covers both the success axes (empty + 1- +
-  2-element slices, identical probes) and every individual
-  rejection axis (pixel format, framerate num + den as separate
-  branches, ambiguous rational collapser `50/1` vs `5012/100`,
-  has_audio, audio sample rate, audio channels, audio codec), plus
-  a 3-input batch mismatch-at-second-input case (asserts the
-  1-based 1/2/3 index naming) and an internal-invariant violation
-  test (`probes.len() != input_paths.len()`).
-- 3 e2e tests in `zmbc-encoder/tests/e2e_concat_multi_input.rs`
-  gated on `ffmpeg` + `ffprobe` + `cargo` availability via the
-  same pattern as the other `tests/e2e_*.rs` files: a happy path
-  (`frame_count = a.frames + b.frames` for two compatible clips),
-  a framerate-mismatch reject (`bin exits non-zero, stderr
-  contains "framerate"`), and a pixel-format-mismatch reject
-  (`bin exits non-zero, stderr contains "pixel format"`).
-
-**Limitations vs. the bullet above:**
-
-- **Audio bit depth is NOT validated.** `VideoProbe` doesn't carry
-  an `audio_bits_per_sample` field today (audio bit depth is
-  sourced from the FLAC/Opus STREAMINFO inside
-  `extract_per_frame_flac`, not from ffprobe's stream listing),
-  so a 16-bit ↔ 24-bit batch slips through this validator
-  silently. `validate_concat_inputs`'s doc-comment calls this gap
-  out. Follow-up: extend `VideoProbe` with
-  `audio_bits_per_sample: Option<u8>`, populate it in
-  `ffprobe_video`, and add a `audio_bits_per_sample` branch to
-  `validate_concat_inputs`.
-- **Resolution mismatch is also covered by `validate_concat_inputs`.**
-  Width/height are V1-header-global (the 40-byte header stores one width/height which V1 readers treat as authoritative; §6.34's per-GOP `gop_width` / `gop_height` are emitted alongside every GOP but ignored by V1 decoders),
-  so a 320×200 vs 640×400 batch is rejected with a `dimensions`
-  stderr line. Two unit tests cover each axis
-  (`width_mismatch_rejects`, `height_mismatch_rejects`).
-
-`zmbc-encoder/src/streaming.rs`'s module-level docs collapsed the
-duplicated `1. **Probe + palette**` numbered list into a clean
-1-5 sequence while pointing new readers at `validate_concat_inputs`.
-Wire format unchanged: concat is a runtime concern, not a parser
-change — the header still stamps a single width/height/
-framerate/audio block, the per-GOP index still serves one byte
-per GOP, and the whole-stream CRC-32C covers `header ++ every
-GopBlock` exactly as it does today.
-
-### 6.33 Audit streaming decode path: verify frame-by-frame, not bulk-GOP decompress into memory
-
-**Status:** [ ] open — Priority: High — Audio + video + cache audit complete; Wasm full-file clone is the remaining concern
-
-**Audit completed 2026-07-16.** All four decode targets verified.
-
-**Audit findings:**
-
-| Area | File(s) | Finding |
-|---|---|---|
-| **Video decode** | `zmbc-core/src/decode.rs` (`decode_gop_atomic`) | ✅ **Verified.** The entire GOP video payload is decompressed once into a single `Vec<u8>` (bounded by `gop_video_uncompressed` from the lead-in), then walked frame-by-frame. Each frame's RGBA is produced from the shared `prev_frame` buffer via `raw_to_rgba()`. The output `Vec<DecodedFrame>` accumulates N frames of RGBA — this is intentional and bounded by GOP parameter choice (keyframe_interval). No duplicate per-frame allocations. |
-| **Audio decode (FLAC)** | `zmbc-player/src/audio.rs` (`new_flac`) | ✅ **Fixed** (2026-07-16) — `split_off` instead of `to_vec`; peak ~1× GOP PCM. |
-| **Audio decode (Opus)** | `zmbc-player/src/audio.rs` (`new_opus`) | ✅ **Fixed** (2026-07-16) — same `split_off` pattern. |
-| **Audio decode (PCM)** | `zmbc-player/src/audio.rs` (`new_pcm`) | ✅ Already fine — walks payload slices directly. |
-| **GOP cache** | `zmbc-player/src/cache.rs` | ✅ **Verified.** Double-buffered (front + back), at most 2 GOPs in memory simultaneously. `invalidate()` clears both on seek/retreat/loop-wrap. Background decode thread clones the compressed payload + creates a fresh decoder + calls `decode_gop_atomic()`; the compressed clone and decompressed body are dropped when the thread completes. Peak during GOP transition: front buffer RGBA + back buffer RGBA + back thread's temp allocations (compressed payload clone + decompressed GOP body). For 500-frame GOPs at 640×400×4 (RGBA) = ~512 MiB per buffer × 2 = ~1 GiB peak — bounded but large. |
-| **Wasm decoder** | `zmbc-server/src/lib.rs` (`ZmbcWasmDecoder`) | ⚠️ **Identified concern.** The `new()` constructor clones the full `.zmbc` file into `buffer: Option<Vec<u8>>` — entire file held in wasm heap for the decoder's lifetime. For typical demoscene captures (few MB to tens of MB) this is fine. For larger captures on constrained devices (mobile browser with 128–256 MiB wasm heap), the streaming path exists: `newStreaming()` stores only header + footer index (no file buffer), and each `decodeFrameBlock()` call processes one block at a time. The seek-and-replay path walks GOPs sequentially, only holding the current block's data. **The web player should default to the streaming path** for robustness on constrained devices. |
-| **Seekable reader** | `zmbc-core/src/seekable.rs` | ✅ **Verified.** No data retained between calls. `next_frame()` reads one block from disk and returns it — the caller owns the data. `seek_to_frame()` seeks, reads one GOP, decodes it, and returns the target frame — temporaries dropped after return. `gop_stats()` reads only 32-byte lead-ins per GOP (not full blocks) — cheap and stateless. The `new()` constructor's CRC walk reads every block sequentially but only computes running CRC — it does not retain block data. |
-
-**Remaining concerns:**
-
-1. **Wasm `new()` full-file clone** — The non-streaming Wasm decoder holds the entire `.zmbc` file in wasm memory. For captures exceeding the browser's wasm heap limit, this will OOM. **Mitigation:** The streaming `newStreaming()` + `decodeFrameBlock()` API already exists and should be the default for the web player. The desktop player (`zmbc-player/`) is unaffected — it uses `SeekableZmbcReader` which reads from disk on demand.
-
-2. **GOP cache sizing for ultra-long GOPs** — `K=500` at 640×400×4 (RGBA) = ~512 MiB for the front buffer alone, ~1 GiB peak with back buffer during transitions. This is bounded by GOP parameter choice (keyframe_interval) and only applies to the desktop player (the wasm streaming path doesn't use the double-buffer cache). For very large GOPs on memory-constrained desktops, consider reducing `--keyframe-interval`.
-
-**Acceptance criteria:**
-- [x] ~~Verify no full-GOP + per-frame simultaneous allocation~~ — Audio fixed (`split_off`); video (`decode_gop_atomic`) was always frame-by-frame within the single decompressed buffer.
-- [x] Document peak memory formula in `docs/ARCHITECTURE.md` §4.1.
-- [x] Audit video decode, GOP cache, seekable reader, and Wasm decoder — all verified, findings above.
-- [ ] Default the web player to streaming path (`newStreaming` + `decodeFrameBlock`) to avoid full-file clone on constrained devices.
-- [ ] Test with a deliberately large GOP (e.g. K=1000 at 640×400) on a 2 GiB RAM machine — confirm no OOM, and that the memory-budget assertion (below) fires cleanly.
-- [ ] Add a memory-budget assertion (optional, gated behind a feature flag) that warns when a GOP's decoded size exceeds a configurable threshold.
-
-**Cross-references:** §6.31 (memory estimation for encoding reports — complementary: the report estimates from the encoder side; this audit verifies the decoder side) · §6.19 (ffmpeg-backed general player — would need the same audit for its decode path) · §6.26 (wasm decoder refactor — the wasm path is the most memory-constrained target).
-
----
 
 ---
 

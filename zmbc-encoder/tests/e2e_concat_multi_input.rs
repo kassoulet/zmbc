@@ -220,9 +220,9 @@ fn run_encoder_concat(
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
-        .args(["pack", "--from-video"]);
+        .arg("pack");
     for input in inputs {
-        cmd.arg(input);
+        cmd.arg("--from-video").arg(input);
     }
     cmd.args([
         "-o",

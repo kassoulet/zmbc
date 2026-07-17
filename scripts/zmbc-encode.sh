@@ -48,6 +48,11 @@
 #   --opus-bitrate N   Opus bitrate in kbps (default: 160, only used with --opus)
 #  --zstd-level N          Zstd compression level (0-22, default 19) for mode 1
 #   --zlib-level N     Zlib compression level (0-9, default 6) for mode 0
+#   --max-jobs N, -j N
+#                      Max parallel encoder processes (default: auto = all
+#                      CPU cores). Each zmbc-encoder also internally uses
+#                      $(nproc)-2 worker threads, so lower values reduce
+#                      system overload. Try -j 1 on memory-constrained hosts.
 #   -h, --help         Show this help
 
 set -euo pipefail
@@ -221,6 +226,7 @@ OPUS_BITRATE=""            # default 160 kbps
 GENERATE_REPORT=1        # default ON; --no-report sets this to 0
 GENERATE_SUMMARY_REPORT=1  # default ON; --no-summary-report sets this to 0
 SUMMARY_REPORT_PATH=""     # empty = $OUTPUT_DIR/index.html; set = custom path
+MAX_JOBS=""               # empty = auto (nproc); --max-jobs / -j overrides
 USER_INPUTS=()
 GENERATED_ZMBCS=()         # populated by the main loop; consumed by write_summary_report
 
@@ -238,6 +244,9 @@ while [[ $# -gt 0 ]]; do
         --no-report) GENERATE_REPORT=0; shift ;;
         --opus) ENCODE_OPUS=1; shift ;;
         --kfN) ENCODE_KF=1; shift ;;
+        --max-jobs) MAX_JOBS="$2"; shift 2 ;;
+        -j) MAX_JOBS="$2"; shift 2 ;;
+        -j[0-9]*) MAX_JOBS="${1#-j}"; shift ;;
         --opus-bitrate) OPUS_BITRATE="--opus-bitrate $2"; shift 2 ;;
         --zstd-level) ZSTD_LEVEL="--zstd-level $2"; shift 2 ;;
         --zlib-level) ZLIB_LEVEL="--zlib-level $2"; shift 2 ;;
@@ -286,6 +295,10 @@ Options:
   --no-report             Skip the per-output HTML report (default: on)
   --kfN                   Also encode 64/128/256-frame GOP variants (mode 0 + mode 1)
   --zlib-level N          Zlib compression level (0-9, default 6) for mode 0
+  --max-jobs N, -j N     Max parallel encoder processes (default: auto = all
+                          CPU cores). Each zmbc-encoder also internally uses
+                          $(nproc)-2 worker threads, so lower values reduce
+                          system overload. Try -j 1 on memory-constrained hosts.
   -h, --help              Show this help
 
 Requirements: zmbc-encoder on PATH or under target/release/ or target/debug/.
@@ -298,6 +311,14 @@ EOF
         *) USER_INPUTS+=("$1"); shift ;;
     esac
 done
+
+# ── Validate --max-jobs value (must be a positive integer) ──────────────
+if [[ -n "$MAX_JOBS" ]]; then
+    if ! [[ "$MAX_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "zmbc-encode: --max-jobs / -j requires a positive integer; got '$MAX_JOBS'" >&2
+        exit 64
+    fi
+fi
 
 # ── Group inputs by common prefix+ext (so --concat can join them) ────────
 # Files of form `prefix_NNN.ext` that share the same `prefix.ext` are
@@ -416,7 +437,11 @@ if [[ -n "$REPORT_DIR" ]]; then
 fi
 
 # ── Encode each input (parallel, scaled to CPU cores) ─────────────────────
-max_jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+if [[ -n "$MAX_JOBS" ]]; then
+    max_jobs="$MAX_JOBS"
+else
+    max_jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+fi
 
 # HTML-escape a string for safe embedding in element text. The four
 # characters that matter: & < > " (apostrophe omitted — we don't use

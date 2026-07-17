@@ -4,7 +4,8 @@
 > onboarding. For the wire-format byte-by-byte details see
 > [`FORMAT.md`](FORMAT.md); for the rules / requirements see
 > [`SPEC.md`](../SPEC.md); for the live point-in-time task list see
-> [`ROADMAP.md`](ROADMAP.md); for the project intro see
+> [`ROADMAP.md`](ROADMAP.md); for the external-dependency reference see
+> [`DEPS.md`](DEPS.md); for the project intro see
 > [`README.md`](../README.md).
 
 ---
@@ -206,6 +207,15 @@ Users can estimate the memory needed to decode and play a `.zmbc` file
 from header fields alone — no need to decompress the file first. The
 peak resident set is dominated by the GOP cache (front buffer holds one
 full GOP's worth of decoded RGBA frames) and the audio ring buffer.
+
+The formula below has been implemented as a reusable library function:
+[`zmbc-encoder/src/estimate.rs`](../zmbc-encoder/src/estimate.rs) exposes
+`pub fn estimate_peak_memory(…) -> MemoryReport` with an `ESTIMATOR_VERSION`
+constant (currently `1`) that can be bumped when the formula changes. The
+`pack --report` output includes an "Estimated peak decode memory" subsection
+rendering the full 8-component breakdown via `MemoryReport::rows()`.
+For per-GOP statistics (when `HeaderFlags` bits 3/4 are set), the estimator
+uses piecewise-max-over-GOPs so the worst-case GOP drives the peak.
 
 **Formula (all components in bytes):**
 

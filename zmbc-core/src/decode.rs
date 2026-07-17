@@ -652,6 +652,18 @@ impl ZmbzDecoder {
                 got: decompressed.len(),
             });
         }
+        #[cfg(feature = "memory-budget-assert")]
+        {
+            const MEMORY_BUDGET_WARN_BYTES: u64 = 1 << 30; // 1 GiB
+            let pixel_memory =
+                (frames.len() as u64) * (self.width as u64) * (self.height as u64) * 4;
+            if pixel_memory > MEMORY_BUDGET_WARN_BYTES {
+                eprintln!(
+                    "[zmbc-core] WARNING: GOP decoded pixel buffer ({}) exceeds memory budget ({})",
+                    pixel_memory, MEMORY_BUDGET_WARN_BYTES
+                );
+            }
+        }
         Ok(frames)
     }
 
