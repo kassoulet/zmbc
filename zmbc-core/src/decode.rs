@@ -669,11 +669,60 @@ impl ZmbzDecoder {
 /// buffering all decoded RGBA frames in memory simultaneously.
 ///
 /// Construct one by decompressing the GOP stream once, then calling
-/// [`Self::try_next`] in a loop. Each call decodes the next frame and
-/// returns an owned [`DecodedFrame`]; the caller can process and drop
-/// it immediately, keeping peak memory at ~2× framebuffer.
+/// [`Self::try_next`] in a loop. Each call decodes the next frame
+/// and returns an owned [`DecodedFrame`]; the caller can process and
+/// drop it immediately.
 ///
-/// When all frames have been yielded, `try_next` returns `Ok(None)`.
+/// ## Peak-memory accounting (per `try_next` call)
+///
+/// Allocations live at some single instant during the call, in
+/// approximate raw bytes per pixel against `1× source-framebuffer
+/// = width × height × bppb`:
+///
+/// - **Delta frames** (the K − 1 calls after the GOP keyframe, the
+///   steady state): `prev_frame` (`bppb`) + RGBA (`4`) =
+///   `bppb + 4` bytes per pixel. In source-framebuffer units:
+///   `5×` for pal8, `3×` for RGB555/565, `~2.3×` for RGB888,
+///   `2×` for XRGB8888. The pre-existing `≈ 2× framebuffer`
+///   shorthand only describes the **XRGB8888 corner** — it is
+///   not a universal upper bound.
+///
+/// - **Keyframe frames** (first yield per GOP, one per GOP):
+///   `apply_inner_keyframe_body` calls `decode_keyframe`, which
+///   holds an inner body buffer (raw or planar) for the duration
+///   of that single call only, then `raw_to_rgba` allocates the
+///   RGBA output *after* `decode_keyframe` returns — so the body
+///   buffer and the RGBA output **never coexist**:
+///   * **pal8 non-sub / pal8 sub**: `0` or `+1 N` body bytes
+///     respectively (the sub variant's body is in-place sub-
+///     filtered, never crosses paths with `raw_to_rgba`'s alloc).
+///     Peak is `prev + RGBA = 5 N`, i.e. **`5×` source-framebuffer**
+///     — matches the delta steady state for both.
+///   * **RGB555 / RGB565 packed**: `0` body bytes (direct
+///     `copy_from_slice`). Peak `prev + RGBA = 6 N / 2 N = 3×`
+///     source-framebuffer — matches delta.
+///   * **RGB888 planar**: `+3 N` body planes + `+3 N`
+///     `deplanarize_pixels` interleaved, both alive inside
+///     `decode_keyframe`'s `if planar` arm at the same instant as
+///     `prev_frame` (the rgba has not yet been allocated).
+///     Transient peak `3 + 3 + 3 = 9 N / 3 N = 3×`
+///     source-framebuffer.
+///   * **XRGB8888 planar**: `+3 N` body + `+4 N` interleaved,
+///     transient peak `4 + 3 + 4 = 11 N / 4 N = 2.75×`
+///     source-framebuffer.
+///
+/// **The keyframe transient overshoots the delta steady state by
+/// `0` to `~0.75` source-framebuffer, and *only* for planar formats
+/// — pal8 and packed formats see no overshoot because their
+/// body buffer drops before `raw_to_rgba` allocates.** The
+/// XRGB8888 delta steady state itself is exactly `2×`
+/// source-framebuffer, not "~2×". Don't quote `≈ 2× framebuffer`
+/// as a hard upper bound for the whole `try_next` cycle; it
+/// characterises one corner of the BPP × format matrix, not the
+/// worst case (pal8 / pal8-sub keyframe peak is `5×`).
+///
+/// When all K frames have been yielded, `try_next` returns
+/// `Ok(None)`.
 pub struct GopStreamDecoder<'a> {
     pub(crate) decoder: &'a mut ZmbzDecoder,
     decompressed: &'a [u8],
@@ -1821,6 +1870,120 @@ mod tests {
 
         let again = stream.try_next().expect("again");
         assert!(again.is_none(), "single-frame GOP idempotent");
+    }
+
+    #[test]
+    fn gop_stream_decoder_byte_parity_against_decode_gop_atomic() {
+        // ROADMAP acceptance #2 ("Every frame produced is
+        // byte-identical to the corresponding element of
+        // `decode_gop_atomic`'s returned `Vec`"): pin the pixel-exact
+        // parity between the bulk entry-point and the streaming
+        // entry-point so a future refactor that diverges one from
+        // the other lands here as a regression fence.
+        //
+        // Both paths now share `apply_inner_keyframe_body` +
+        // `apply_delta` (see `decode_gop_atomic`); `GopStreamDecoder`
+        // is the new entry point and is the canonical building
+        // block for the player / server / inspect walkers. This test
+        // guarantees the public surface yields identical pixels.
+        //
+        // Fixture: K=3 RGB565 frames on an 8x8 canvas with three
+        // distinct single-pixel mutations so the encoder emits a
+        // *keyframe* + two *delta* opcodes (one per mutation), and
+        // the streaming decoder's cursor advances across concatenated
+        // inner-ZMBV bodies — not the trivial single-frame / SKIP-frame
+        // edge cases that boundary tests already pin.
+        use crate::encode::ZmbzEncoder;
+
+        let (w, h) = (8u16, 8u16);
+        let bpp: u8 = 16;
+        let n = w as usize * h as usize;
+
+        // f0: solid red. f1: pixel (0,0) → green. f2: pixel (1,0) → blue.
+        // Distinct single-pixel diffs force the XOR-record opcode
+        // (no MV candidate, the wrong side of the XOR/RAW threshold),
+        // which exercises `apply_delta`'s full per-block walk on
+        // consecutive calls.
+        let f0: Vec<u8> = (0..n).flat_map(|_| 0xF800u16.to_le_bytes()).collect();
+        let mut f1 = f0.clone();
+        f1[0..2].copy_from_slice(&0x07E0u16.to_le_bytes());
+        let mut f2 = f1.clone();
+        f2[2..4].copy_from_slice(&0x001Fu16.to_le_bytes());
+
+        // Single source of truth for the GOP wire layout. Both
+        // decoders consume the same `GopVideoStream` so any
+        // byte-level divergence is in the decode helper, not the
+        // encoder.
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let video = enc
+            .encode_gop_atomic_video(&[&f0, &f1, &f2], None)
+            .expect("encode_gop_atomic_video K=3 RGB565");
+        let k = 3u32;
+
+        // ── Path A: decode_gop_atomic — bulk Vec<DecodedFrame> ──────
+        let mut dec_a = ZmbzDecoder::new(w, h, bpp);
+        let path_a = dec_a
+            .decode_gop_atomic(
+                &video.gop_video_payload,
+                CompressionType::Zlib,
+                video.gop_video_uncompressed,
+                video.keyframe_decompressed,
+                k - 1,
+            )
+            .expect("decode_gop_atomic");
+        assert_eq!(
+            path_a.len(),
+            k as usize,
+            "bulk decoder must yield K=3 frames"
+        );
+
+        // ── Path B: GopStreamDecoder::try_next in a loop ────────────
+        // The streaming decoder requires an already-decompressed GOP
+        // body; mirror production callers (player retreat / server
+        // seek) and decompress up to `gop_video_uncompressed` so the
+        // §3.2 bomb cap is enforced. Use a FRESH decoder state —
+        // sharing would forbid a fair A-vs-B comparison because
+        // path A's bulk decode mutates `prev_frame` in-place.
+        let mut dec_b = ZmbzDecoder::new(w, h, bpp);
+        let decompressed = crate::decompress(
+            &video.gop_video_payload,
+            CompressionType::Zlib,
+            video.gop_video_uncompressed as usize,
+        )
+        .expect("decompress to streaming entry-point");
+        assert_eq!(
+            decompressed.len(),
+            video.gop_video_uncompressed as usize,
+            "decompressed size must match gop_video_uncompressed"
+        );
+        let mut stream = GopStreamDecoder::new(
+            &mut dec_b,
+            &decompressed,
+            video.keyframe_decompressed,
+            k - 1,
+        );
+        let mut path_b: Vec<DecodedFrame> = Vec::with_capacity(k as usize);
+        while let Some(df) = stream.try_next().expect("try_next") {
+            path_b.push(df);
+        }
+        assert_eq!(
+            path_b.len(),
+            k as usize,
+            "streaming decoder must yield K=3 frames"
+        );
+
+        // ── Parity assertion: every yielded RGBA is byte-for-byte equal ─
+        for (i, (fa, fb)) in path_a.iter().zip(path_b.iter()).enumerate() {
+            assert_eq!(
+                fa.pixels, fb.pixels,
+                "frame {i}/3 RGBA differs between decode_gop_atomic and \
+                 GopStreamDecoder::try_next — divergence here means a \
+                 regression in the shared `apply_inner_keyframe_body` or \
+                 `apply_delta` helpers; pin it via the fixed frame \
+                 contents (`f1[0..2] = 0x07E0`, `f2[2..4] = 0x001F`) \
+                 before changing either path."
+            );
+        }
     }
 
     #[test]

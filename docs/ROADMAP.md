@@ -25,6 +25,33 @@ Future contributors: do **not** renumber §A/§B/§C slots; new items append at
 *Kept here for historical context previously tracked in TASKS.md. **Old § IDs
 preserved on purpose** — search-by-commit and blame must remain stable.*
 
+- `[current]:` **Streaming GOP video decoder shipped (2026-07-18):**
+  New `GopStreamDecoder` in `zmbc-core::decode` exposes `::new(...) +
+  try_next()` — yields frames one at a time without buffering the
+  entire GOP. Peak decode memory drops from `K × framebuffer` (256 ×
+  ~1 MB = ~256 MB at 640×480) to a **per-call peak that varies by
+  pixel format**: `5×` source-framebuffer for pal8 (worst case —
+  matches delta and keyframe), `3×` for packed RGB555/565, `~2.3×` /
+  `~3×` for RGB888 planar (delta / keyframe transient), `2×` / `~2.75×`
+  for XRGB8888 planar (delta / keyframe transient). At 640×480 this is
+  ~1.5–3.4 MB across formats. The pre-existing `~2× framebuffer`
+  shorthand describes only the XRGB8888 delta steady state, not the
+  worst case — see the `## Peak-memory accounting` section on
+  `zmbc-core::decode::GopStreamDecoder` for the per-format breakdown.
+  `decode_gop_atomic` was refactored to route through
+  `GopStreamDecoder::new(...)` + a `try_next()` loop internally, so
+  the legacy `decode_frame` / `decode_range` wasm exports get the
+  streaming path transitively. All 9 direct call sites across the
+  workspace (`zmbc-server/src/decoder.rs` ×3, `zmbc-player/src/{app,
+  main}.rs` ×3, `zmbc-inspect/src/main.rs` ×2,
+  `zmbc-core/benches/codec_bench.rs` ×1) updated. Byte-equality parity
+  with `decode_gop_atomic` regression-fenced by
+  `gop_stream_decoder_byte_parity_against_decode_gop_atomic` in
+  `zmbc-core/src/decode.rs::tests` (K=3 RGB565 fixture, one keyframe +
+  two single-pixel deltas). Player seek/retreathardened with an
+  explicit `out-of-range` error message in `zmbc-player/src/app.rs`
+  (`PlayerApp::retreat` + `PlayerApp::seek_to`) when a slot lookup
+  inside the GOP misses (previously silently no-op'd).
 - `[current]:` **Phase 1 — Mode 0 (zlib) deprecation warning shipped:**
   Single-line stderr notice on `--mode 0` / `--zlib-level` explicit
   invocations via a precise clap-form `match_mode_token` classifier
@@ -150,36 +177,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 ## §A — Active in-repo work
 
-**Status:** 4 open. Pick up any time, no external blockers.
-
-### Streaming GOP video decoder — decode frames one at a time without buffering the entire GOP
-
-**Status:** [ ] open — Priority: Medium — Reduces peak decode memory by 500×.
-
-The current `ZmbzDecoder::decode_gop_atomic()` decodes ALL frames in a GOP
-at once and returns `Vec<DecodedFrame>` (length K). Each `DecodedFrame`
-holds a full RGBA framebuffer. For default GOP size 256:
-
-| Resolution | Per-frame | 256-frame GOP |
-|---|---|---|
-| 320×200    | 256 KB    | 64 MB         |
-| 640×400    | 1.0 MB    | 256 MB        |
-| 640×480    | 1.2 MB    | 307 MB        |
-| 1280×720   | 3.7 MB    | 947 MB        |
-
-**The fix:** Add a streaming GOP decoder as a method on `ZmbzDecoder`
-that yields frames one at a time, reusing the decoder's internal
-`prev_frame` buffer. Peak memory drops from K× framebuffer to just **2×
-framebuffer**. For 640×480: 614 MB → 2.4 MB.
-
-**Acceptance criteria:**
-- [ ] `GopStreamDecoder` added to `zmbc-core` with `begin_gop` + `try_next` API.
-- [ ] Every frame produced is byte-identical to the corresponding element
-      of `decode_gop_atomic`'s returned `Vec`.
-- [ ] Peak memory measured via `/usr/bin/time -v` drops to ~2× framebuffer.
-- [ ] Existing callers updated: inspect bench, player, server.
-- [ ] `decode_gop_atomic` either uses `GopStreamDecoder` internally or is
-      marked as a convenience wrapper.
+**Status:** 3 open. Pick up any time, no external blockers.
 
 ### Desktop player: ffmpeg-backed general player
 

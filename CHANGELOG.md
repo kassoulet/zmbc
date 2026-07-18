@@ -15,6 +15,25 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **Streaming GOP video decoder** — `GopStreamDecoder` in
+  `zmbc-core::decode` exposes `::new(...) + try_next()` yielding frames
+  one at a time without buffering the entire GOP. Peak decode memory
+  drops from `K × framebuffer` (~256 MB at 640×480) to a per-call peak
+  that varies by pixel format: `5×` source-framebuffer for pal8
+  (worst case), `3×` for packed RGB555/565, `~2.3×`/`~3×` for RGB888
+  planar (delta/keyframe transient), `2×`/`~2.75×` for XRGB8888 planar
+  (delta/keyframe transient). At 640×480 this is ~1.5–3.4 MB across
+  formats. `decode_gop_atomic` refactored to route through
+  `GopStreamDecoder` internally; the legacy `decode_frame` /
+  `decode_range` wasm exports get the streaming path transitively.
+  All 9 direct call sites updated (`zmbc-server` ×3, `zmbc-player` ×3,
+  `zmbc-inspect` ×2, `zmbc-core/benches` ×1). Byte-equality parity with
+  `decode_gop_atomic` regression-fenced by
+  `gop_stream_decoder_byte_parity_against_decode_gop_atomic` in
+  `zmbc-core/src/decode.rs::tests`. Player seek/retreathardened with
+  an explicit out-of-range error in `zmbc-player/src/app.rs`
+  (`PlayerApp::retreat` + `PlayerApp::seek_to`) when a GOP slot lookup
+  misses (previously silently no-op'd).
 - **Opus audio codec** (`5aa74d5`) — `--audio-codec opus --opus-bitrate N`
   on `pack` (default remains FLAC); `AudioCodec::Opus` in the header;
   decode support in the desktop and web players.

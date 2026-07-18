@@ -635,12 +635,14 @@ impl PlayerApp {
                             // is advanced in-place, no full-Vec allocation.
                             let slot = (target - current_cum) as usize;
                             let mut idx = 0usize;
+                            let mut found = false;
                             loop {
                                 match stream.try_next() {
                                     Ok(Some(df)) => {
                                         if idx == slot {
                                             self.current_rgba = df.pixels;
                                             final_ms = ms;
+                                            found = true;
                                             break;
                                         }
                                         idx += 1;
@@ -653,6 +655,13 @@ impl PlayerApp {
                                         return;
                                     }
                                 }
+                            }
+                            if !found {
+                                self.error_message = Some(format!(
+                                    "GOP at frame {current_cum}: offset {slot} out of range (K={})",
+                                    g.frame_count
+                                ));
+                                return;
                             }
                         }
                         Err(e) => {
@@ -781,12 +790,14 @@ impl PlayerApp {
                             );
                             let slot = (target - current_cum) as usize;
                             let mut idx = 0usize;
+                            let mut found = false;
                             loop {
                                 match stream.try_next() {
                                     Ok(Some(df)) => {
                                         if idx == slot {
                                             self.current_rgba = df.pixels;
                                             final_ms = ms;
+                                            found = true;
                                             break;
                                         }
                                         idx += 1;
@@ -799,6 +810,13 @@ impl PlayerApp {
                                         return;
                                     }
                                 }
+                            }
+                            if !found {
+                                self.error_message = Some(format!(
+                                    "GOP at frame {current_cum}: offset {slot} out of range (K={})",
+                                    g.frame_count
+                                ));
+                                return;
                             }
                         }
                         Err(e) => {
