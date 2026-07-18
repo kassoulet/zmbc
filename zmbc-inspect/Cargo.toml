@@ -9,7 +9,7 @@ description = "Multiformat inspection tool — ZMBC, legacy ZMBV-in-AVI, and sid
 [dependencies]
 zmbc-core = { path = "../zmbc-core" }
 clap = { version = "4", features = ["derive"] }
-png = "0.17"
+png = "0.18"
 base64 = "0.22"
 flate2 = "1"
 byteorder = "1.5"
