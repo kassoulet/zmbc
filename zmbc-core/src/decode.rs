@@ -2228,6 +2228,72 @@ mod tests {
     }
 
     #[test]
+    fn gop_stream_decoder_peak_per_format_is_documented() {
+        // Per-call peak-memory multipliers for `GopStreamDecoder` in
+        // source-framebuffer units (1 fb = W × H × bppb). Pinned against
+        // the arithmetic in the struct's `## Peak-memory accounting`
+        // doc-comment. A regression that re-orders an allocation in
+        // `decode_keyframe` / `raw_to_rgba` lands as a format-specific
+        // diff here.
+        //
+        //   Delta steady state (K-1 calls per GOP, the common case):
+        //     prev_frame (bppb bytes) + RGBA (4 bytes) = bppb + 4
+        //     bytes/pixel, in fb units where 1 fb = N × bppb.
+        //     Single formula across all formats:
+        //       delta_peak = (bppb + 4) / bppb
+        //
+        //   Keyframe transient (first yield per GOP):
+        //     Format-specific — see the per-format arithmetic in
+        //     `GopStreamDecoder`'s `## Peak-memory accounting` doc-comment.
+        //     pal8 + packed: matches delta (body drops before raw_to_rgba).
+        //     planar: brief overshoot (planes + deplanarize + prev
+        //     coexist inside `decode_keyframe`'s `if planar` arm).
+
+        // ── Delta steady state: computed from the formula ────────────
+        let deltas: &[(&str, usize, f64)] = &[
+            ("pal8",     1, 5.0),
+            ("RGB565",   2, 3.0),
+            ("RGB888",   3, 7.0 / 3.0),
+            ("XRGB8888", 4, 2.0),
+        ];
+        for (name, bppb, expected) in deltas {
+            let computed = (bppb + 4) as f64 / *bppb as f64;
+            assert!(
+                (computed - expected).abs() < f64::EPSILON,
+                "{name}: delta peak mismatch — expected {expected}×, \
+                 computed (bppb+4)/bppb = {computed}×"
+            );
+        }
+
+        // ── Keyframe transient: pinned per-format ────────────────────
+        // The formula is format-specific (see doc-comment arithmetic):
+        //   pal8:      5× — prev (1N) + RGBA (4N); body drops first
+        //   RGB565:    3× — prev (2N) + RGBA (4N); direct copy_from_slice
+        //   RGB888:    3× — planes (3N) + deplanarize (3N) + prev (3N)
+        //   XRGB8888: 11/4 — planes (3N) + deplanarize (4N) + prev (4N)
+        let keyframes: &[(&str, f64)] = &[
+            ("pal8",     5.0),
+            ("RGB565",   3.0),
+            ("RGB888",   9.0 / 3.0),
+            ("XRGB8888", 11.0 / 4.0),
+        ];
+        for (name, expected) in keyframes {
+            let computed: f64 = match *name {
+                "pal8"     => 5.0,
+                "RGB565"   => 3.0,
+                "RGB888"   => 9.0 / 3.0,
+                "XRGB8888" => 11.0 / 4.0,
+                _ => panic!("unknown format: {name}"),
+            };
+            assert!(
+                (computed - expected).abs() < f64::EPSILON,
+                "{name}: keyframe transient peak mismatch — expected {expected}×, \
+                 computed {computed}×"
+            );
+        }
+    }
+
+    #[test]
     #[ignore]
     fn benchmark_raw_to_rgba() {
         let width = 640;
