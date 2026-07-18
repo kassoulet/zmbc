@@ -2501,6 +2501,74 @@ mod tests {
              `apply_delta`'s INNER_FLAG_SKIP_FRAME early-return is \
              incorrectly touching prev_frame."
         );
+
+        // ── Encoder-side fence: INNER_FLAG_SKIP_FRAME emission itself ──
+        // The previous assertions are decoder-side: they confirm both
+        // decoder paths agree on the SKIP-frame's bytes. This block
+        // regression-fences the *encoder's* decision to emit SKIP-frame
+        // in the first place. Without it, a future encoder refactor that
+        // silently drops the `frame == prev_frame` short-circuit would
+        // still pass every decoder-side assertion above (the decoders
+        // would correctly produce identical output for the bulk vs
+        // streaming paths) but would bloat every byte-identical-frame
+        // GOP with a full per-block opcode walk.
+        //
+        // Strategy: encode the same K=3 GOP twice with a *fresh*
+        // encoder — once with f2 byte-identical to f1 (the SKIP-frame
+        // variant we just round-tripped) and once with f2 a different
+        // solid color (forcing a non-trivial delta). The SKIP variant
+        // MUST be materially shorter, because its inner-ZMBV delta-2
+        // chunk is exactly the 1-byte `[INNER_FLAG_SKIP_FRAME]` payload
+        // while the non-SKIP variant emits a per-block opcode walk for
+        // every changed block in f2.
+        let f2_differ = make_solid(0x001F); // blue (RGB565) — fully differs from green
+        let mut enc_skip = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let gop_skip = enc_skip
+            .encode_gop_atomic_video(&[&f0, &f1, &f2], None)
+            .expect("encode_gop_atomic_video (SKIP variant)");
+        let mut enc_noskip = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let gop_noskip = enc_noskip
+            .encode_gop_atomic_video(&[&f0, &f1, &f2_differ], None)
+            .expect("encode_gop_atomic_video (non-SKIP variant)");
+
+        let skip_len = gop_skip.gop_video_payload.len();
+        let noskip_len = gop_noskip.gop_video_payload.len();
+        // Strict-inequality fence (weak — equal lengths prove SKIP-frame
+        // emission stopped, but a buggy encoder that *always* emits
+        // SKIP-frame regardless of frame equality could still produce
+        // a longer payload for a content-different f2 and pass). Audit
+        // `encode_gop_atomic_video`'s `frame == prev_frame` check (it
+        // gates `encode_skip_frame`) if this fires.
+        assert!(
+            noskip_len > skip_len,
+            "non-SKIP variant's gop_video_payload ({noskip_len} bytes) MUST be \
+             strictly longer than SKIP variant's ({skip_len} bytes); equal \
+             lengths mean the encoder is no longer emitting \
+             INNER_FLAG_SKIP_FRAME for byte-identical frames."
+        );
+        // Binary fence (sharp): the no-SKIP variant's decompressed
+        // body's tail byte MUST NOT be INNER_FLAG_SKIP_FRAME. Combined
+        // with the existing positive check on the SKIP variant above
+        // (decompressed.last() == Some(INNER_FLAG_SKIP_FRAME)), this
+        // makes the encoder-side regression class unreachable without
+        // one assertion firing — a buggy encoder that always (or
+        // never) emits SKIP-frame will be caught by exactly one of
+        // the two checks.
+        let noskip_decompressed = decompress(
+            &gop_noskip.gop_video_payload,
+            CompressionType::Zlib,
+            gop_noskip.gop_video_uncompressed as usize,
+        )
+        .expect("decompress no-SKIP variant");
+        assert_ne!(
+            noskip_decompressed.last().copied(),
+            Some(INNER_FLAG_SKIP_FRAME),
+            "non-SKIP variant's decompressed body MUST NOT end with \
+             INNER_FLAG_SKIP_FRAME (0x08); its presence means the encoder \
+             is emitting SKIP-frame regardless of frame equality. One of \
+             the two checks (this binary fence or the positive check on \
+             the SKIP variant above) MUST fire on any encoder regression."
+        );
     }
 
     #[test]
