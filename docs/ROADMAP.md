@@ -434,14 +434,14 @@ comment section lives).
 
 **Status:** [x] — Priority: Low — Nice-to-have
 
-The existing `scripts/zmbv-benchmark.sh` and `scripts/zmbv-benchmark-avi-repack.sh`
-produce one-shot snapshot reports. There is no mechanism to track performance
+The existing `scripts/zmbv-benchmark.sh` 
+(which also accepts `avi-repack/*.mkv` inputs)
+produces one-shot snapshot reports. There is no mechanism to track performance
 over time, compare against previous runs, or spot regressions.
 
 **What already exists:**
 - `scripts/zmbv-benchmark.sh` — packs all fixtures through M0 (zlib) and M1
   (zstd), measures compressed size + encode time, outputs a Markdown table.
-- `scripts/zmbv-benchmark-avi-repack.sh` — same but for AVI repack sources.
 - `benchmark-report.md` — single snapshot (from 2026-07-09).
 - `reports/` — empty directory, intended for archived runs.
 - `zmbc-core/tests/gop_cache_benchmark.rs` — #[ignore]-gated GOP cache decode

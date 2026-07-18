@@ -37,3 +37,11 @@ zstd = "0.13"
 # spawn `zmbc-encoder` do so via `cargo run --bin zmbc-encoder`
 # from `env!("CARGO")` — Cargo's workspace resolver finds the
 # binary by name without any dev-dep declaration.
+
+# Criterion micro-benchmarks for decode pipeline functions.
+# Run via: cargo bench -p zmbc-core
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "decode_bench"
+harness = false

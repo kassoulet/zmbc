@@ -19,7 +19,7 @@
 #   - GNU time (/usr/bin/time or gtime) for CPU + RSS measurement
 #   - ffmpeg / ffprobe on PATH
 #   - python3 on PATH
-#   - avi-repack/1337.mkv, women_007.mkv, dope_003.mkv
+#   - avi-repack/andropolis.mkv, women_007.mkv, dope_003.mkv
 
 set -euo pipefail
 
@@ -93,22 +93,25 @@ TIMESTAMP_SHORT=$(date '+%Y-%m-%d %H:%M')
 mkdir -p "$FIXTURE_DIR" "$RUNS_DIR"
 
 # ── Source videos → 256-frame fixtures ────────────────────────────────────
-# Each entry: <name>|<source_mkv>|<pix_fmt>|<width>|<height>
-# We extract the first 256 frames as rawvideo then remux to a tiny MKV.
+# Each entry: <name>|<source_mkv>|<pix_fmt>|<width>|<height>|<seek_offset_secs>
+# seek_offset_secs: how many seconds to skip into the source (before -i for
+# fast seek). Tune per fixture to avoid blank/static intros — pick a section
+# with representative content after manual review of the source video.
+# We extract 256 frames as rawvideo then remux to a tiny MKV.
 # Using rawvideo → zmbv intra re-encode keeps the per-frame pixel data
 # byte-exact while avoiding the huge Matroska rawvideo overhead.  The
 # zmbv codec is intra-only so the result is equivalent to raw frames.
 declare -A FIXTURE_SPEC
-FIXTURE_SPEC["pal8"]="avi-repack/andropolis.mkv|pal8|384|272"
-FIXTURE_SPEC["rgb565"]="avi-repack/women_007.mkv|rgb565le|320|240"
-FIXTURE_SPEC["xrgb8888"]="avi-repack/dope_003.mkv|bgr0|320|200"
+FIXTURE_SPEC["pal8"]="avi-repack/andropolis.mkv|pal8|384|272|360"
+FIXTURE_SPEC["rgb565"]="avi-repack/women_007.mkv|rgb565le|320|240|60"
+FIXTURE_SPEC["xrgb8888"]="avi-repack/xtal_004.mkv|bgr0|320|200|50"
 
 generate_fixtures() {
     echo "=== Generating 256-frame fixtures ===" >&2
     for name in pal8 rgb565 xrgb8888; do
-        IFS='|' read -r src pix w h <<< "${FIXTURE_SPEC[$name]}"
+        IFS='|' read -r src pix w h seek_secs <<< "${FIXTURE_SPEC[$name]}"
         local src_path="$project_root/$src"
-        local out="$FIXTURE_DIR/${name}_256f.mkv"
+        local out="$FIXTURE_DIR/${name}_s${seek_secs}_256f.mkv"
 
         if [[ -f "$out" ]]; then
             local existing
@@ -119,19 +122,19 @@ generate_fixtures() {
                 continue
             fi
             echo "  [regen] $name: $existing frames → 256" >&2
+            # Clean up any old-offset fixtures so we don't accumulate cruft
+            rm -f "$FIXTURE_DIR/${name}_s"*"_256f.mkv"
         fi
 
         if [[ ! -f "$src_path" ]]; then
             die "source video not found: $src_path"
         fi
 
-        echo "  [gen] $name: $src → 256 frames ($w×$h $pix)" >&2
-        # Extract first 256 frames as rawvideo, then encode as zmbv+flac MKV.
-        # zmbv intra-only ensures pixel-exact preservation.
-        # -ss 60 seeks 1 minute in to skip blank/static intros.
+        echo "  [gen] $name: $src @ ${seek_secs}s → 256 frames ($w×$h $pix)" >&2
+        # -ss offset skips into the source to avoid blank/static intros.
         # Placed before -i for fast seek.
         ffmpeg -y -hide_banner -loglevel error -stats \
-            -ss 60 \
+            -ss "$seek_secs" \
             -i "$src_path" \
             -vframes 256 \
             -pix_fmt "$pix" \
@@ -179,8 +182,8 @@ parse_time_output() {
 # ── Benchmark one fixture ─────────────────────────────────────────────────
 benchmark_one() {
     local name=$1
-    local fixture="$FIXTURE_DIR/${name}_256f.mkv"
-    IFS='|' read -r _src pix w h <<< "${FIXTURE_SPEC[$name]}"
+    IFS='|' read -r _src pix w h seek_secs <<< "${FIXTURE_SPEC[$name]}"
+    local fixture="$FIXTURE_DIR/${name}_s${seek_secs}_256f.mkv"
 
     # Compute raw uncompressed size
     local bppb raw_per_frame raw_total
@@ -203,6 +206,7 @@ benchmark_one() {
     result_json+="\"name\":\"$name\","
     result_json+="\"width\":$w,\"height\":$h,"
     result_json+="\"pix_fmt\":\"$pix\","
+    result_json+="\"seek_offset_s\":$seek_secs,"
     result_json+="\"frames\":256,"
     result_json+="\"raw_bytes\":$raw_total,"
     result_json+="\"modes\":{"
