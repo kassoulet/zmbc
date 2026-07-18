@@ -217,6 +217,37 @@ rendering the full 8-component breakdown via `MemoryReport::rows()`.
 For per-GOP statistics (when `HeaderFlags` bits 3/4 are set), the estimator
 uses piecewise-max-over-GOPs so the worst-case GOP drives the peak.
 
+#### Streaming decoder (modern path — default since )
+
+Since commit `04c7eb5`, every call site routes through
+`zmbc-core::decode::GopStreamDecoder`. Peak video memory is strictly
+`O(W × H × bppb)` regardless of `K` — the `K × framebuffer` bulk-decode
+term is gone. The per-format profile is:
+
+| Format | Delta Steady State (K−1 calls per GOP) | Keyframe Transient (first yield per GOP) |
+|---|---|---|
+| **pal8** | `5×` source-framebuffer (`1× prev + 4× RGBA`) | `5×` (matches delta — body drops before `raw_to_rgba`) |
+| **RGB555/565** | `3×` (`2× prev + 4× RGBA`, 2bpp units) | `3×` (matches delta — direct `copy_from_slice`) |
+| **RGB888** | `~2.3×` (`3× prev + 4× RGBA`, 3bpp units) | `~3×` (transient: `planes + deplanarize` coexist with `prev_frame`) |
+| **XRGB8888** | `2×` (`4× prev + 4× RGBA`, 4bpp units) | `~2.75×` (transient: `planes + deplanarize` coexist with `prev_frame`) |
+
+The streaming path's `~2× framebuffer` shorthand describes **only the
+XRGB8888 delta steady-state corner** — the worst case is pal8 at `5×`
+source-framebuffer, and the planar formats (RGB888, XRGB8888) briefly
+overshoot the delta peak by `0.67–0.75×` during the keyframe's
+de-planarization. See `zmbc-core::decode::GopStreamDecoder`'s
+`## Peak-memory accounting` section for the arithmetic derivation per
+code path. At 640×480, peak video drops from ~256 MB (K=256 GOP-atomic
+`Vec<DecodedFrame>`) to ~1.5–3.4 MB across formats. The audio ring
+buffer term (below) is unchanged.
+
+#### Bulk-decode (legacy) path formula
+
+The formula below models the legacy bulk-decode path (`decode_gop_atomic`
+returning `Vec<DecodedFrame>` of length K — the `Vec` is gone after
+streaming adoption, but `estimate_peak_memory` still returns this as a
+worst-case pre-flight budget for callers that need it).
+
 **Formula (all components in bytes):**
 
 | Component | Formula | Derivation |
@@ -224,7 +255,7 @@ uses piecewise-max-over-GOPs so the worst-case GOP drives the peak.
 | **Frame RGBA** | `W × H × 4` | `width` × `height` × 4 (always RGBA8888 output). One frame always resident as the front-buffer display surface. |
 | **GOP cache front** | `W × H × 4 × K` | Same per-pixel cost, multiplied by `K` = max `frame_count` field across all GOP lead-ins (i.e. the largest GOP in the file). |
 | **GOP cache back** | `W × H × 4 × K` | Same size when double-buffer prefetch is active (the player's background decode path). Zero when prefetch is disabled. |
-| **Audio ring buffer** | `rate × ch × 2 × 10` | `audio_sample_rate` × `audio_channels` × 2 (s16le) × 10 seconds. Bounded by cpal's negotiated output rate; always allocated when audio is present (`AudioCodec ≠ None`). When [§6.35](./ROADMAP.md#635-per-gop-framerate--audio-params-support-vfr--writer-side-uniformity-auditing)'s optional 47-byte-lead-in per-GOP audio block is active, `rate`/`ch` are strictly the max over all GOPs' `gop_audio_sample_rate`/`gop_audio_channels` — equal to the header's uniform value for a conformant writer (milestone-1 writer always emits uniform values; `verify`'s audit is what catches a non-conformant one). |
+| **Audio ring buffer** | `rate × ch × 2 × 10` | `audio_sample_rate` × `audio_channels` × 2 (s16le) × 10 seconds. Bounded by cpal's negotiated output rate; always allocated when audio is present (`AudioCodec ≠ None`). When `ROADMAP.md` §6.35 (Recently Landed entry)'s optional 47-byte-lead-in per-GOP audio block is active, `rate`/`ch` are strictly the max over all GOPs' `gop_audio_sample_rate`/`gop_audio_channels` — equal to the header's uniform value for a conformant writer (milestone-1 writer always emits uniform values; `verify`'s audit is what catches a non-conformant one). |
 | **Decoder scratch** | `max(keyframe_decompressed)` | Largest `keyframe_decompressed` field across all GOP lead-ins — the decompressed keyframe body (planar + optional palette). Small relative to the GOP cache — typically a single frame's worth of raw pixels plus 769 bytes of overhead. |
 | **Footer index** | `num_gops × 4` | 4 bytes per GOP entry (u32 LE block size). Negligible — even 100,000 GOPs ≈ 390 KiB. |
 | **Wasm heap (web only)** | `≈ 2 MiB` overhead | The compiled `zmbc-core` Wasm binary. Not derivable from the header; add as a constant when targeting the browser player. |
@@ -247,7 +278,7 @@ peak ≈ W × H × 4 × (1 + 2K)                   ← video (front + front-cach
       + num_gops × 4                           ← index
 ```
 
-**Worked example — 640×400 pal8, 48 kHz mono, 256-frame GOPs, double-buffer:**
+**Worked example (bulk-decode legacy path) — 640×400 pal8, 48 kHz mono, 256-frame GOPs, double-buffer:**
 
 ```
 frame_rgba       = 640 × 400 × 4         =  1,024,000 B  ≈   1.0 MiB
@@ -260,13 +291,24 @@ footer_index     = 100 × 4               =       400 B    ≈   0.0 MiB
 peak ≈                                               ≈ 502 MiB
 ```
 
-> **Key insight: the GOP cache is the dominant term.** At 640×400 with
-> K=256, the double-buffer GOP cache alone is ~500 MiB. Halving the
-> keyframe interval to K=250 roughly halves peak memory. For browser
-> playback, keep K small enough that the Wasm heap (typically 128–256 MiB)
-> can hold the front GOP cache. See [`ROADMAP.md` §6.33](./ROADMAP.md#633-audit-streaming-decode-path-verify-frame-by-frame-not-bulk-gop-decompress-into-memory)
-> for the streaming-memory audit plan, and
-> [§6.35](./ROADMAP.md#635-per-gop-framerate--audio-params-support-vfr--writer-side-uniformity-auditing)
+> **Key insight (bulk-decode legacy): the GOP cache is the dominant term.**
+> At 640×400 with K=256, the double-buffer GOP cache alone is ~500 MiB.
+> Halving the keyframe interval to K=250 roughly halves peak memory.
+> For browser playback, keep K small enough that the Wasm heap (typically
+> 128–256 MiB) can hold the front GOP cache.
+>
+> **Key insight (modern streaming): K is decoupled from peak memory.**
+> Under `GopStreamDecoder`, peak is capped at `O(W × H × bppb)` per the
+> per-format table above — worst case `5×` for pal8. The "halve K to halve
+> peak" advice is gone for the streaming path. `K` still dictates seek
+> granularity and compression efficiency, but the Wasm heap fits comfortably
+> regardless of K. The streaming-memory work that shipped as supersedes
+> the earlier §6.33 streaming-decode audit (which covered the web-player
+> `newStreaming` default + the `memory-budget-assert` feature flag); see
+> `ROADMAP.md` (the `[current]:` Recently Landed audit-trail entry near the top of that file)
+> and the `## Peak-memory accounting` section on
+> `zmbc-core::decode::GopStreamDecoder` for the per-format table. See
+> `ROADMAP.md` §6.35 (Recently Landed entry)
 > for the per-GOP audio-ring-buffer nuance above.
 
 ---
