@@ -1152,7 +1152,7 @@ mod tests {
     use crate::encode::DELTA_MARKER;
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
-    use std::io::Write;
+    use std::io::{Read, Write};
 
     fn zlib_compress(raw: &[u8]) -> Vec<u8> {
         let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -2501,6 +2501,111 @@ mod tests {
              `apply_delta`'s INNER_FLAG_SKIP_FRAME early-return is \
              incorrectly touching prev_frame."
         );
+    }
+
+    #[test]
+    fn gop_stream_decoder_byte_parity_rgb888_planar_no_sub_filter() {
+        use crate::ZmbzEncoder;
+        // 6th parity fixture: RGB888 planar WITHOUT the PNG-Sub filter.
+        // Forces `deplanarize_pixels` on a clean (non-sub-filtered) body
+        // buffer — the same code path the XRGB8888 test exercises AFTER
+        // sub-filter reversal, but here the body arrives uncompressed so
+        // deplanarize_pixels walks raw planes directly.
+        //
+        // Frame pattern: 32×32 with alternating `[0x00, 0xFF]` bytes.
+        // After de-interleaving into RGB888 planes, planes R and B
+        // (`src[2::3]` and `src[0::3]`) start with 0x00, so their
+        // sub-filtered rows are `[0x00, 0xFF, 0x01, 0xFF, ...]` — a
+        // 3-symbol alphabet per row — while their raw rows have only
+        // 2 distinct symbols. Plane G (`src[1::3]`) starts with 0xFF,
+        // so its sub-filtered row collapses to `[0xFF, 0x01, 0xFF, ...]`
+        // — still only 2 distinct symbols (the wrap-around
+        // `256−(B−A)=0xFF` coincides with `A`), so plane G is
+        // entropy-neutral. Net: 2 of 3 planes favour no-sub. zlib's
+        // DEFLATE settles into identical LZ77 match patterns for both
+        // candidates (distance 2, length = row), so the 2-of-3 raw
+        // advantage in Huffman-alphabet size gives a strictly smaller
+        // compressed size, or an exact tie in which case the encoder's
+        // strict `<` tie-breaker (see
+        // `zmbc-core/src/encode.rs::encode_keyframe`) reliably picks
+        // the no-sub branch.
+        let (w, h) = (32u16, 32u16);
+        let bppb = 3usize;
+        let n = w as usize * h as usize * bppb;
+        let f0: Vec<u8> = (0..n).map(|i| if i % 2 == 0 { 0x00 } else { 0xFF }).collect();
+
+        // Two deltas with single-pixel mutations (mirrors the other
+        // parity tests' delta strategy).
+        let mut f1 = f0.clone();
+        f1[0..bppb].copy_from_slice(&[0x00, 0xFF, 0x00]);
+        let mut f2 = f1.clone();
+        let row1_off = w as usize * bppb;
+        f2[row1_off..row1_off + bppb].copy_from_slice(&[0xFF, 0x00, 0xFF]);
+
+        let mut encoder = ZmbzEncoder::new(w, h, PixelFormat::Rgb888, CompressionType::Zlib);
+
+        // Verify the encoder picks the no-sub path: decompress the
+        // keyframe chunk and check that the inner flags byte does NOT
+        // have SUB_FILTER_FLAG set.
+        let kf_chunk = encoder.encode_keyframe(&f0, None).unwrap();
+        let mut kf_inner = Vec::new();
+        flate2::read::ZlibDecoder::new(&kf_chunk[..])
+            .read_to_end(&mut kf_inner)
+            .unwrap();
+        assert_eq!(
+            kf_inner[0] & SUB_FILTER_FLAG,
+            0,
+            "RGB888 alternating `[0x00, 0xFF]` keyframe must NOT set SUB_FILTER_FLAG \
+             (raw rows have 2-symbol alphabet, sub-filtered rows have 3 symbols → \
+             raw compresses smaller or ties on strict `<`). Got flags=0x{:02x}",
+            kf_inner[0]
+        );
+
+        // Round-trip through the GOP-atomic writer.
+        let gop = encoder
+            .encode_gop_atomic_video(&[&f0, &f1, &f2], None)
+            .unwrap();
+
+        // Path A: bulk decode via decode_gop_atomic.
+        let mut dec_a = ZmbzDecoder::new(w, h, 24);
+        let bulk_frames = dec_a
+            .decode_gop_atomic(
+                &gop.gop_video_payload,
+                CompressionType::Zlib,
+                gop.gop_video_uncompressed,
+                gop.keyframe_decompressed,
+                2, // K - 1 = 3 - 1
+            )
+            .unwrap();
+
+        // Path B: streaming decode via GopStreamDecoder::try_next.
+        // Decompress the GOP payload first; GopStreamDecoder::new takes
+        // pre-decompressed bytes + a decoder reference.
+        let mut compressed = gop.gop_video_payload.as_slice();
+        let mut decompressed = Vec::new();
+        flate2::read::ZlibDecoder::new(&mut compressed)
+            .read_to_end(&mut decompressed)
+            .unwrap();
+        let mut dec_b = ZmbzDecoder::new(w, h, 24);
+        let mut stream = GopStreamDecoder::new(
+            &mut dec_b,
+            &decompressed,
+            gop.keyframe_decompressed,
+            2, // K - 1 = 3 - 1
+        );
+        let mut stream_frames: Vec<DecodedFrame> = Vec::new();
+        while let Some(df) = stream.try_next().unwrap() {
+            stream_frames.push(df);
+        }
+
+        assert_eq!(bulk_frames.len(), 3, "expected 3 frames");
+        assert_eq!(stream_frames.len(), 3, "expected 3 frames");
+        for (i, (a, b)) in bulk_frames.iter().zip(stream_frames.iter()).enumerate() {
+            assert_eq!(
+                a.pixels, b.pixels,
+                "frame {i}: bulk and stream decoded pixels differ (RGB888 no-sub path)"
+            );
+        }
     }
 
     #[test]
