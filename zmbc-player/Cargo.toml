@@ -9,7 +9,7 @@ rust-version = "1.97.0"
 [dependencies]
 zmbc-core = { path = "../zmbc-core" }
 claxon = "0.4"
-cpal = "0.15"
+cpal = "0.18"
 eframe = "0.31"
 opus = "0.3"
 png = "0.17"
