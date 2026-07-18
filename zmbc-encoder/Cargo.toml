@@ -18,7 +18,7 @@ flacenc = "0.5.1"
 signal-hook = "0.3"
 png = "0.17"
 base64 = "0.22"
-indicatif = "0.17"
+indicatif = "0.18"
 
 [dev-dependencies]
 opus = "0.3"
