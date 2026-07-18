@@ -114,7 +114,6 @@ use std::io::Read;
 use flate2::read::ZlibDecoder;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
-use crate::encode::DELTA_MARKER;
 use crate::error::ZmbzError;
 use crate::header::{CompressionType, PixelFormat};
 
@@ -803,10 +802,16 @@ impl<'a> GopStreamDecoder<'a> {
                 got: self.decompressed.len(),
             });
         }
-        let chunk_byte = self.decompressed[self.cursor];
-        if chunk_byte != DELTA_MARKER && chunk_byte != INNER_FLAG_SKIP_FRAME {
-            return Err(ZmbzError::UnknownDeltaOpcode(chunk_byte));
-        }
+        // No pre-check on the inner-flags byte here: `apply_delta` is the
+        // single source of truth for valid delta flag combinations (plain
+        // delta `0x00`, delta-with-palette `0x02`, §6.15 SKIP-frame `0x08`;
+        // KEYFRAME / SUB_FILTER / SKIP+HAS_PALETTE combinations are rejected
+        // inside `apply_delta` as `UnknownDeltaOpcode`). A prior version of
+        // this code carried an allow-list of `0x00` + `0x08` that incorrectly
+        // excluded `0x02` (HAS_PALETTE mid-delta), caught by the new
+        // `gop_stream_decoder_byte_parity_pal8_palette_update_in_mid_delta`
+        // test. Removing the allow-list eliminates the duplicated
+        // maintenance burden and the synchronization risk.
         let consumed = self
             .decoder
             .apply_delta(&self.decompressed[self.cursor..])?;
@@ -1144,6 +1149,7 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::DELTA_MARKER;
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use std::io::Write;
@@ -1982,6 +1988,241 @@ mod tests {
                  `apply_delta` helpers; pin it via the fixed frame \
                  contents (`f1[0..2] = 0x07E0`, `f2[2..4] = 0x001F`) \
                  before changing either path."
+            );
+        }
+    }
+
+    #[test]
+    fn gop_stream_decoder_byte_parity_pal8_palette_update_in_mid_delta() {
+        // Forces the HAS_PALETTE (0x02) flag in a mid-delta chunk — the
+        // palette-update branch of `apply_delta` that consumes a 768-byte
+        // palette patch before walking opcodes. The encoder's
+        // `encode_delta` never emits HAS_PALETTE (it always emits
+        // DELTA_MARKER alone), so this test handcrafts the mid-delta's
+        // inner bytes after running frames 0 + 1 through the normal
+        // encoder pipeline.
+        //
+        // Frame 0 (keyframe): all index 0, palette_a[0]=red.
+        // Frame 1 (delta): all index 1 (palette_a[1]=green, no patch).
+        // Frame 2 (delta WITH HAS_PALETTE): pixels unchanged, but
+        //   palette_b[1] = blue → decoded frame 2 = all blue.
+        use crate::encode::{ZmbzEncoder, OP_SKIP};
+
+        let w: u16 = 8;
+        let h: u16 = 8;
+
+        let mut palette_a = [0u8; 768];
+        palette_a[0..3].copy_from_slice(&[255, 0, 0]); // index 0 = red
+        palette_a[3..6].copy_from_slice(&[0, 255, 0]); // index 1 = green
+
+        let mut palette_b = [0u8; 768];
+        palette_b[0..3].copy_from_slice(&[255, 0, 0]); // index 0 unchanged
+        palette_b[3..6].copy_from_slice(&[0, 0, 255]); // index 1: green → blue
+
+        let f0 = vec![0u8; w as usize * h as usize];
+        let f1 = vec![1u8; w as usize * h as usize];
+        // Frame 2 intentionally reuses f1's pixel buffer — the only
+        // thing that changes between f1 and f2 is the palette, supplied
+        // via the handcrafted HAS_PALETTE mid-delta below. No encoder
+        // call references an `f2` variable.
+
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Pal8, CompressionType::Zlib);
+        let kf_chunk = enc.encode_keyframe(&f0, Some(&palette_a)).unwrap();
+        let d1_chunk = enc.encode_delta(&f1).unwrap();
+
+        // Decompress encoder output to raw inner bytes so we can
+        // splice in a handcrafted HAS_PALETTE mid-delta at frame 2.
+        let kf_inner = decompress(&kf_chunk, CompressionType::Zlib, 0).unwrap();
+        let d1_inner = decompress(&d1_chunk, CompressionType::Zlib, 0).unwrap();
+
+        // Handcraft frame 2's inner bytes:
+        //   [flags = 0x02 (HAS_PALETTE only — no KEYFRAME, no SUB, no SKIP)]
+        //   [768 bytes palette_b]
+        //   [opcode stream — bw=8, bh=8, 1 block total, pixels
+        //    unchanged from f1 → single OP_SKIP]
+        let mut f2_inner: Vec<u8> = Vec::with_capacity(1 + 768 + 1);
+        f2_inner.push(0x02);
+        f2_inner.extend_from_slice(&palette_b);
+        f2_inner.push(OP_SKIP);
+
+        // Concatenate uncompressed-byte-for-byte (the O.9b GOP layout).
+        let kf_inner_len = kf_inner.len() as u32;
+        let total_inner_len = kf_inner.len() + d1_inner.len() + f2_inner.len();
+        let mut combined: Vec<u8> = Vec::with_capacity(total_inner_len);
+        combined.extend_from_slice(&kf_inner);
+        combined.extend_from_slice(&d1_inner);
+        combined.extend_from_slice(&f2_inner);
+        let compressed_gop = zlib_compress(&combined);
+        let gop_video_uncompressed = total_inner_len as u32;
+        let k_minus_one = 2u32; // K=3 → 2 deltas
+
+        // ── Path A: decode_gop_atomic ─────────────────────────────
+        let mut dec_a = ZmbzDecoder::new(w, h, 8);
+        let path_a = dec_a
+            .decode_gop_atomic(
+                &compressed_gop,
+                CompressionType::Zlib,
+                gop_video_uncompressed,
+                kf_inner_len,
+                k_minus_one,
+            )
+            .expect("decode_gop_atomic");
+
+        // ── Path B: GopStreamDecoder::try_next loop on a fresh decoder ─
+        let decompressed = decompress(&compressed_gop, CompressionType::Zlib, 0).unwrap();
+        assert_eq!(decompressed.len(), gop_video_uncompressed as usize);
+        let mut dec_b = ZmbzDecoder::new(w, h, 8);
+        let mut stream =
+            GopStreamDecoder::new(&mut dec_b, &decompressed, kf_inner_len, k_minus_one);
+        let mut path_b = Vec::with_capacity(3);
+        while let Some(frame) = stream.try_next().expect("try_next") {
+            path_b.push(frame);
+        }
+
+        // ── Parity assertion: every yielded RGBA is byte-for-byte equal ─
+        assert_eq!(
+            path_a.len(),
+            3,
+            "bulk decoder must yield K=3 frames (1 keyframe + 2 deltas)"
+        );
+        assert_eq!(
+            path_b.len(),
+            3,
+            "streaming decoder must yield K=3 frames (1 keyframe + 2 deltas)"
+        );
+        for (i, (fa, fb)) in path_a.iter().zip(path_b.iter()).enumerate() {
+            assert_eq!(
+                fa.pixels, fb.pixels,
+                "frame {i}/3 RGBA differs between decode_gop_atomic and \
+                 GopStreamDecoder::try_next — divergence on a pal8 \
+                 HAS_PALETTE mid-delta pinpoints the decoder's \
+                 palette-consume branch in `apply_delta` (frames 0+1 \
+                 use the normal encoder pipeline; frame 2 is a \
+                 handcrafted chunk whose inner-flag byte is `[0x02] + \
+                 palette_b + [OP_SKIP]`). Verify the inner-flag byte \
+                 is exactly `0x02`, the 768-byte palette_b follows \
+                 directly after, and the single OP_SKIP lands at byte \
+                 offset `1 + 768`."
+            );
+        }
+
+        // Sanity: the decoded RGBA reflects each frame's palette state.
+        assert_eq!(
+            &path_a[0].pixels[0..4],
+            &[255, 0, 0, 255],
+            "f0 = red (palette_a[0])"
+        );
+        assert_eq!(
+            &path_a[1].pixels[0..4],
+            &[0, 255, 0, 255],
+            "f1 = green (palette_a[1] via delta)"
+        );
+        assert_eq!(
+            &path_a[2].pixels[0..4],
+            &[0, 0, 255, 255],
+            "f2 = blue (palette_b[1] via HAS_PALETTE mid-delta)"
+        );
+    }
+
+    #[test]
+    fn gop_stream_decoder_byte_parity_xrgb8888_planar_sub_filter() {
+        // Forces the planar keyframe path with PNG-Sub filter on every
+        // plane — the XRGB8888 corner of the per-format `## Peak-memory
+        // accounting` table. A strict-gradient input (byte[i] mod 256,
+        // per-row diff = 1) makes sub-filtered compress tighter than
+        // no-sub on every plane, so the encoder MUST emit the
+        // SUB_FILTER_FLAG chunk (the encoder trials both and picks the
+        // smaller). The decoder then reverses sub on R, G, B in
+        // `decode_keyframe`'s `if planar` arm.
+        use crate::encode::ZmbzEncoder;
+
+        let (w, h) = (32u16, 32u16);
+        let n = w as usize * h as usize;
+
+        // f0: strict gradient. f1: same +1 on every byte. f2: same +2.
+        // Per plane every adjacent diff is exactly 1 mod 256, so the
+        // sub-filtered payload compresses to a tiny constant, far
+        // smaller than the no-sub variant — guaranteeing the encoder
+        // emits chunk_sub.
+        let f0: Vec<u8> = (0..n)
+            .flat_map(|i| {
+                let g = (i & 0xFF) as u8;
+                [g, g.wrapping_add(1), g.wrapping_add(2), 0x00]
+            })
+            .collect();
+        let f1: Vec<u8> = f0.iter().map(|b| b.wrapping_add(1)).collect();
+        let f2: Vec<u8> = f0.iter().map(|b| b.wrapping_add(2)).collect();
+
+        let k_minus_one_xrgb: u32 = 2; // K=3 → 2 deltas.
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Xrgb8888, CompressionType::Zlib);
+        let gop = enc
+            .encode_gop_atomic_video(&[&f0, &f1, &f2], None)
+            .expect("encode_gop_atomic_video");
+
+        // Sanity: the encoder MUST have emitted SUB_FILTER_FLAG on the
+        // keyframe's inner flags byte (strict-gradient forces sub).
+        let decompressed = decompress(
+            &gop.gop_video_payload,
+            CompressionType::Zlib,
+            gop.gop_video_uncompressed as usize,
+        )
+        .expect("decompress");
+        assert!(
+            decompressed[0] & SUB_FILTER_FLAG != 0,
+            "XRGB8888 strict-gradient keyframe MUST set SUB_FILTER_FLAG \
+             (got inner flags = 0x{:02x}); if this assertion fails, \
+             the encoder's sub/no-sub trial is no longer picking the \
+             sub branch for this input — either tighten the fixture or \
+             audit encode_keyframe",
+            decompressed[0]
+        );
+
+        // ── Path A: decode_gop_atomic ─────────────────────────────
+        let mut dec_a = ZmbzDecoder::new(w, h, 32);
+        let path_a = dec_a
+            .decode_gop_atomic(
+                &gop.gop_video_payload,
+                CompressionType::Zlib,
+                gop.gop_video_uncompressed,
+                gop.keyframe_decompressed,
+                k_minus_one_xrgb,
+            )
+            .expect("decode_gop_atomic");
+
+        // ── Path B: GopStreamDecoder::try_next loop on a fresh decoder ─
+        let mut dec_b = ZmbzDecoder::new(w, h, 32);
+        let mut stream = GopStreamDecoder::new(
+            &mut dec_b,
+            &decompressed,
+            gop.keyframe_decompressed,
+            k_minus_one_xrgb,
+        );
+        let mut path_b = Vec::with_capacity(3);
+        while let Some(frame) = stream.try_next().expect("try_next") {
+            path_b.push(frame);
+        }
+
+        // ── Parity assertion: every yielded RGBA is byte-for-byte equal ─
+        assert_eq!(
+            path_a.len(),
+            3,
+            "bulk decoder must yield K=3 frames (1 keyframe + 2 deltas)"
+        );
+        assert_eq!(
+            path_b.len(),
+            3,
+            "streaming decoder must yield K=3 frames (1 keyframe + 2 deltas)"
+        );
+        for (i, (fa, fb)) in path_a.iter().zip(path_b.iter()).enumerate() {
+            assert_eq!(
+                fa.pixels, fb.pixels,
+                "frame {i}/3 RGBA differs between decode_gop_atomic and \
+                 GopStreamDecoder::try_next — divergence on XRGB8888 \
+                 planar + sub-filter pinpoints either the encoder's \
+                 `sub_filter_plane` per-plane call (must run on each of \
+                 R, G, B independently, not on the 3*n concatenated \
+                 buffer) or the decoder's symmetric `reverse_sub_filter_plane` \
+                 in `decode_keyframe`'s `if planar` arm."
             );
         }
     }
