@@ -1899,7 +1899,7 @@ mod tests {
         // the streaming decoder's cursor advances across concatenated
         // inner-ZMBV bodies — not the trivial single-frame / SKIP-frame
         // edge cases that boundary tests already pin.
-        use crate::encode::ZmbzEncoder;
+        use crate::ZmbzEncoder;
 
         let (w, h) = (8u16, 8u16);
         let bpp: u8 = 16;
@@ -2134,7 +2134,7 @@ mod tests {
         // SUB_FILTER_FLAG chunk (the encoder trials both and picks the
         // smaller). The decoder then reverses sub on R, G, B in
         // `decode_keyframe`'s `if planar` arm.
-        use crate::encode::ZmbzEncoder;
+        use crate::ZmbzEncoder;
 
         let (w, h) = (32u16, 32u16);
         let n = w as usize * h as usize;
