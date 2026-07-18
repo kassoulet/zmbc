@@ -17,7 +17,7 @@ use report::{
     render_compare_html, render_html, ComparisonSide, FormatKind, OwnedFormatKind, Snapshot,
 };
 use stats::{summarize, FrameRecord, MotionStats};
-use zmbc_core::{ContainerBlock, ZmbcReader, ZmbzDecoder};
+use zmbc_core::{decompress, ContainerBlock, GopStreamDecoder, ZmbcReader, ZmbzDecoder};
 use zmbv::Decoder;
 
 const SNAPSHOT_SCALE: u32 = 4;
@@ -327,20 +327,27 @@ fn scan_zmbc(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, St
                 vec![df]
             }
             ContainerBlock::Gop(g) => {
-                // Pre-O.9b FrameBlock path uses `ZmbzDecoder::decode`; the GOP
-                // path uses `decode_gop_atomic` to unwrap the shared-zlib /
-                // shared-zstd dictionary without misinterpreting it as a
-                // single oversized per-frame chunk.
                 let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                decoder
-                    .decode_gop_atomic(
-                        &g.video.gop_video_payload,
-                        header.compression,
-                        g.video.gop_video_uncompressed,
-                        g.video.keyframe_decompressed,
-                        n_minus_one,
-                    )
+                let decompressed = decompress(
+                    &g.video.gop_video_payload,
+                    header.compression,
+                    g.video.gop_video_uncompressed as usize,
+                )
+                .map_err(|e| format!("decompress GOP at frame {frame_idx}: {e}"))?;
+                let mut stream = GopStreamDecoder::new(
+                    &mut decoder,
+                    &decompressed,
+                    g.video.keyframe_decompressed,
+                    n_minus_one,
+                );
+                let mut decoded_frames = Vec::with_capacity(g.frame_count as usize);
+                while let Some(df) = stream
+                    .try_next()
                     .map_err(|e| format!("decode GOP at frame {frame_idx}: {e}"))?
+                {
+                    decoded_frames.push(df);
+                }
+                decoded_frames
             }
             // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
             // would land here. Today only Frame and Gop are defined.
@@ -547,16 +554,23 @@ fn bench_zmbc(input: &str) -> Result<(), String> {
             }
             ContainerBlock::Gop(g) => {
                 let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                let decoded = decoder
-                    .decode_gop_atomic(
-                        &g.video.gop_video_payload,
-                        header.compression,
-                        g.video.gop_video_uncompressed,
-                        g.video.keyframe_decompressed,
-                        n_minus_one,
-                    )
-                    .map_err(|e| format!("decode GOP: {e}"))?;
-                frame_count += decoded.len();
+                let decompressed = decompress(
+                    &g.video.gop_video_payload,
+                    header.compression,
+                    g.video.gop_video_uncompressed as usize,
+                )
+                .map_err(|e| format!("decompress GOP: {e}"))?;
+                let mut stream = GopStreamDecoder::new(
+                    &mut decoder,
+                    &decompressed,
+                    g.video.keyframe_decompressed,
+                    n_minus_one,
+                );
+                let mut count = 0u32;
+                while let Some(_) = stream.try_next().map_err(|e| format!("decode GOP: {e}"))? {
+                    count += 1;
+                }
+                frame_count += count as usize;
             }
             _ => {
                 return Err(

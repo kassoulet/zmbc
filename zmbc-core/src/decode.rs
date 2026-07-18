@@ -575,7 +575,6 @@ impl ZmbzDecoder {
         keyframe_decompressed: u32,
         n_minus_one: u32,
     ) -> Result<Vec<DecodedFrame>, ZmbzError> {
-        // Step 1: decompress the GOP stream once.
         let decompressed = decompress(
             compressed_gop_video,
             compression,
@@ -587,82 +586,11 @@ impl ZmbzDecoder {
                 got: decompressed.len(),
             });
         }
-        if (keyframe_decompressed as usize) > decompressed.len() {
-            return Err(ZmbzError::GopInnerByteRangeInvalid {
-                keyframe_decompressed,
-                gop_video_uncompressed,
-            });
-        }
-
+        let mut stream =
+            GopStreamDecoder::new(self, &decompressed, keyframe_decompressed, n_minus_one);
         let mut frames = Vec::with_capacity(n_minus_one as usize + 1);
-
-        // Step 2: decode the keyframe body (slice 0..keyframe_decompressed).
-        let kf_slice = &decompressed[..keyframe_decompressed as usize];
-        let kf_rgba = self.apply_inner_keyframe_body(kf_slice)?;
-        frames.push(DecodedFrame {
-            width: self.width,
-            height: self.height,
-            pixels: kf_rgba,
-        });
-
-        // Step 3: walk N-1 delta opcode streams. Each delta's
-        // first byte in inner-ZMBV format is `DELTA_MARKER (0x00)`
-        // — a frame-flag byte that the encoder prefixes (see
-        // `crate::encode::ZmbzEncoder::encode_delta`'s `framed`
-        // construction). The shared `apply_delta` walker reads
-        // opcodes directly off its input slice (it does NOT
-        // consume a leading flags byte; `decode()` does that
-        // before calling it). So the GOP path passes the post-
-        // flag slice (`&decompressed[cursor + 1..]`) and
-        // increments cursor by `consumed + 1` per delta.
-        //
-        // We hard-reject any byte at `cursor` that isn't
-        // `DELTA_MARKER` — a future-format evolution might drop the
-        // marker, but the O.9 wire format mandates it and catching
-        // this at decode time surfaces the mismatch loudly.
-        let mut cursor = keyframe_decompressed as usize;
-        for _ in 0..n_minus_one {
-            if cursor >= decompressed.len() {
-                return Err(ZmbzError::TruncatedFrame {
-                    expected: cursor,
-                    got: decompressed.len(),
-                });
-            }
-            // The next chunk's inner flags byte must be a valid
-            // delta header. DELTA_MARKER (0x00) is the regular delta;
-            // INNER_FLAG_SKIP_FRAME (0x08) is the §6.15 1-byte
-            // byte-identical short-circuit. Anything else (incl. a
-            // stray KEYFRAME bit mid-body) is malformed.
-            let chunk_byte = decompressed[cursor];
-            if chunk_byte != DELTA_MARKER && chunk_byte != INNER_FLAG_SKIP_FRAME {
-                return Err(ZmbzError::UnknownDeltaOpcode(chunk_byte));
-            }
-            let consumed = self.apply_delta(&decompressed[cursor..])?;
-            cursor += consumed;
-            let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
-            frames.push(DecodedFrame {
-                width: self.width,
-                height: self.height,
-                pixels: rgba,
-            });
-        }
-        if cursor != decompressed.len() {
-            return Err(ZmbzError::TruncatedFrame {
-                expected: cursor,
-                got: decompressed.len(),
-            });
-        }
-        #[cfg(feature = "memory-budget-assert")]
-        {
-            const MEMORY_BUDGET_WARN_BYTES: u64 = 1 << 30; // 1 GiB
-            let pixel_memory =
-                (frames.len() as u64) * (self.width as u64) * (self.height as u64) * 4;
-            if pixel_memory > MEMORY_BUDGET_WARN_BYTES {
-                eprintln!(
-                    "[zmbc-core] WARNING: GOP decoded pixel buffer ({}) exceeds memory budget ({})",
-                    pixel_memory, MEMORY_BUDGET_WARN_BYTES
-                );
-            }
+        while let Some(frame) = stream.try_next()? {
+            frames.push(frame);
         }
         Ok(frames)
     }
@@ -722,6 +650,120 @@ impl ZmbzDecoder {
         self.have_keyframe = true;
         let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
         Ok(rgba)
+    }
+}
+
+/// Streaming GOP decoder that yields one frame at a time without
+/// buffering all decoded RGBA frames in memory simultaneously.
+///
+/// Construct one by decompressing the GOP stream once, then calling
+/// [`Self::try_next`] in a loop. Each call decodes the next frame and
+/// returns an owned [`DecodedFrame`]; the caller can process and drop
+/// it immediately, keeping peak memory at ~2× framebuffer.
+///
+/// When all frames have been yielded, `try_next` returns `Ok(None)`.
+pub struct GopStreamDecoder<'a> {
+    pub(crate) decoder: &'a mut ZmbzDecoder,
+    decompressed: &'a [u8],
+    cursor: usize,
+    keyframe_decompressed: usize,
+    n_minus_one: u32,
+    frame_index: u32,
+    done: bool,
+}
+
+impl<'a> GopStreamDecoder<'a> {
+    /// Create a new streaming decoder over an **already-decompressed**
+    /// GOP payload.
+    ///
+    /// `decompressed` is the full decompressed inner-ZMBV body (keyframe
+    /// + N-1 delta opcode streams).  `keyframe_decompressed` is the byte
+    /// length of the keyframe portion (flags + palette + pixel body).
+    /// `n_minus_one` is `N - 1` (the number of delta frames to follow).
+    pub fn new(
+        decoder: &'a mut ZmbzDecoder,
+        decompressed: &'a [u8],
+        keyframe_decompressed: u32,
+        n_minus_one: u32,
+    ) -> Self {
+        GopStreamDecoder {
+            decoder,
+            decompressed,
+            cursor: keyframe_decompressed as usize,
+            keyframe_decompressed: keyframe_decompressed as usize,
+            n_minus_one,
+            frame_index: 0,
+            done: false,
+        }
+    }
+
+    /// Decode the next frame in the GOP.
+    ///
+    /// Returns `Ok(None)` when all frames have been yielded.
+    /// Returns `Err` on malformed data (truncated frame, unknown opcode, etc.).
+    pub fn try_next(&mut self) -> Result<Option<DecodedFrame>, ZmbzError> {
+        if self.done {
+            return Ok(None);
+        }
+
+        if self.frame_index == 0 {
+            // Decode the keyframe.
+            if self.keyframe_decompressed > self.decompressed.len() {
+                return Err(ZmbzError::GopInnerByteRangeInvalid {
+                    keyframe_decompressed: self.keyframe_decompressed as u32,
+                    gop_video_uncompressed: self.decompressed.len() as u32,
+                });
+            }
+            let kf_slice = &self.decompressed[..self.keyframe_decompressed];
+            let rgba = self.decoder.apply_inner_keyframe_body(kf_slice)?;
+            self.frame_index = 1;
+            if self.frame_index > self.n_minus_one {
+                self.done = true;
+            }
+            return Ok(Some(DecodedFrame {
+                width: self.decoder.width,
+                height: self.decoder.height,
+                pixels: rgba,
+            }));
+        }
+
+        // Decode the next delta frame.
+        if self.cursor >= self.decompressed.len() {
+            return Err(ZmbzError::TruncatedFrame {
+                expected: self.cursor,
+                got: self.decompressed.len(),
+            });
+        }
+        let chunk_byte = self.decompressed[self.cursor];
+        if chunk_byte != DELTA_MARKER && chunk_byte != INNER_FLAG_SKIP_FRAME {
+            return Err(ZmbzError::UnknownDeltaOpcode(chunk_byte));
+        }
+        let consumed = self
+            .decoder
+            .apply_delta(&self.decompressed[self.cursor..])?;
+        self.cursor += consumed;
+
+        let rgba = raw_to_rgba(
+            &self.decoder.prev_frame,
+            self.decoder.bpp,
+            &self.decoder.palette,
+        );
+        self.frame_index += 1;
+        if self.frame_index > self.n_minus_one {
+            // Validate cursor consumed exactly the remaining bytes.
+            if self.cursor != self.decompressed.len() {
+                return Err(ZmbzError::TruncatedFrame {
+                    expected: self.cursor,
+                    got: self.decompressed.len(),
+                });
+            }
+            self.done = true;
+        }
+        Ok(Some(DecodedFrame {
+            width: self.decoder.width,
+            height: self.decoder.height,
+            pixels: rgba,
+        }))
     }
 }
 
@@ -1595,6 +1637,88 @@ mod tests {
             frames[1].pixels, expected,
             "skip-frame delta must preserve pixel buffer byte-exact (RGBA)"
         );
+    }
+
+    #[test]
+    fn gop_stream_decoder_matches_atomic() {
+        let w: u16 = 16;
+        let h: u16 = 16;
+        let bpp: u8 = 16;
+        let bw: u16 = 4;
+        let bh: u16 = 4;
+
+        // Build a 4-frame GOP: keyframe + 3 deltas (skip, raw, skip).
+        let pixels: Vec<u8> = (0..w as usize * h as usize)
+            .flat_map(|i| {
+                let v = (i as u16 * 257) as u16;
+                v.to_le_bytes()
+            })
+            .collect();
+
+        // Keyframe
+        let mut raw = Vec::new();
+        raw.push(0x01); // KEYFRAME flags
+        raw.extend_from_slice(&pixels);
+
+        // Delta 1: SKIP frame (§6.15)
+        raw.push(INNER_FLAG_SKIP_FRAME);
+
+        // Delta 2: full-frame RAW_BLOCK delta — one opcode per block
+        // in raster order, each followed by bw*bh*bppb raw bytes.
+        let cols = (w / bw) as usize;
+        let rows = (h / bh) as usize;
+        raw.push(DELTA_MARKER); // flags byte (normal delta)
+        for _by in 0..rows {
+            for _bx in 0..cols {
+                raw.push(0x03); // RAW_BLOCK opcode
+                for _ in 0..(bw as usize * bh as usize) {
+                    raw.extend_from_slice(&0xABCDu16.to_le_bytes());
+                }
+            }
+        }
+
+        // Delta 3: SKIP frame again
+        raw.push(INNER_FLAG_SKIP_FRAME);
+
+        let keyframe_decompressed = (1 + pixels.len()) as u32;
+        let gop_video_uncompressed = raw.len() as u32;
+        let n_minus_one = 3;
+        let compressed = zlib_compress(&raw);
+
+        // Decode via atomic path.
+        let mut dec_atomic = ZmbzDecoder::new(w, h, bpp);
+        let atomic_frames = dec_atomic
+            .decode_gop_atomic(
+                &compressed,
+                CompressionType::Zlib,
+                gop_video_uncompressed,
+                keyframe_decompressed,
+                n_minus_one,
+            )
+            .expect("atomic decode");
+
+        // Decode via streaming path.
+        let mut dec_stream = ZmbzDecoder::new(w, h, bpp);
+        let mut stream =
+            GopStreamDecoder::new(&mut dec_stream, &raw, keyframe_decompressed, n_minus_one);
+        let mut stream_frames: Vec<DecodedFrame> = Vec::new();
+        while let Some(frame) = stream.try_next().expect("stream decode") {
+            stream_frames.push(frame);
+        }
+
+        assert_eq!(
+            atomic_frames.len(),
+            stream_frames.len(),
+            "both paths must yield same number of frames"
+        );
+        for (i, (atomic, streamed)) in atomic_frames.iter().zip(stream_frames.iter()).enumerate() {
+            assert_eq!(
+                atomic.pixels, streamed.pixels,
+                "frame {i}: streaming decode must match atomic decode byte-exact"
+            );
+            assert_eq!(atomic.width, streamed.width, "frame {i}: width match");
+            assert_eq!(atomic.height, streamed.height, "frame {i}: height match");
+        }
     }
 
     #[test]

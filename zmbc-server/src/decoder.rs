@@ -283,18 +283,24 @@ impl ZmbcWasmDecoder {
             }
             zmbc_core::ContainerBlock::Gop(g) => {
                 let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                let frames = self
-                    .decoder
-                    .decode_gop_atomic(
-                        &g.video.gop_video_payload,
-                        self.header.compression,
-                        g.video.gop_video_uncompressed,
-                        g.video.keyframe_decompressed,
-                        n_minus_one,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let frame_count = frames.len() as u32;
-                let pixels: Vec<u8> = frames.into_iter().flat_map(|f| f.pixels).collect();
+                let decompressed = zmbc_core::decompress(
+                    &g.video.gop_video_payload,
+                    self.header.compression,
+                    g.video.gop_video_uncompressed as usize,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut stream = zmbc_core::GopStreamDecoder::new(
+                    &mut self.decoder,
+                    &decompressed,
+                    g.video.keyframe_decompressed,
+                    n_minus_one,
+                );
+                let mut frame_count: u32 = 0;
+                let mut pixels: Vec<u8> = Vec::new();
+                while let Some(df) = stream.try_next().map_err(|e| e.to_string())? {
+                    pixels.extend_from_slice(&df.pixels);
+                    frame_count += 1;
+                }
 
                 // Decompress audio payload (zlib/zstd-compressed FLAC)
                 // to raw FLAC bytes for Web Audio API decoding.
@@ -430,18 +436,10 @@ impl ZmbcWasmDecoder {
                     }
                     zmbc_core::ContainerBlock::Gop(g) => {
                         let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                        let frames = self
-                            .decoder
-                            .decode_gop_atomic(
-                                &g.video.gop_video_payload,
-                                self.header.compression,
-                                g.video.gop_video_uncompressed,
-                                g.video.keyframe_decompressed,
-                                n_minus_one,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        let end_frame = current_frame.saturating_add(advance);
-                        if target >= current_frame && target < end_frame {
+                        let is_target_gop = target >= current_frame
+                            && target < current_frame.saturating_add(advance);
+                        if is_target_gop {
+                            // Prepare audio for the target GOP.
                             self.last_audio_start_frame = current_frame;
                             if !g.audio.gop_audio_payload.is_empty() {
                                 let cap = self.header.max_audio_payload_bytes();
@@ -461,25 +459,38 @@ impl ZmbcWasmDecoder {
                             } else {
                                 self.last_audio.clear();
                             }
-                            let slot = (target - current_frame) as usize;
-                            frames
-                                .into_iter()
-                                .nth(slot)
-                                .ok_or_else(|| {
-                                    format!(
-                                        "GOP at frame {current_frame} ({} frames) has \
-                                     no frame at slot {slot} for target {target}",
-                                        n_minus_one + 1
-                                    )
-                                })?
-                                .pixels
-                        } else {
-                            frames
-                                .into_iter()
-                                .last()
-                                .ok_or_else(|| "GOP decode returned zero frames".to_string())?
-                                .pixels
                         }
+                        let decompressed = zmbc_core::decompress(
+                            &g.video.gop_video_payload,
+                            self.header.compression,
+                            g.video.gop_video_uncompressed as usize,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let mut stream = zmbc_core::GopStreamDecoder::new(
+                            &mut self.decoder,
+                            &decompressed,
+                            g.video.keyframe_decompressed,
+                            n_minus_one,
+                        );
+                        let slot = if is_target_gop {
+                            Some((target - current_frame) as usize)
+                        } else {
+                            None
+                        };
+                        let mut last_pixels: Option<Vec<u8>> = None;
+                        let mut idx = 0usize;
+                        while let Some(df) = stream.try_next().map_err(|e| e.to_string())? {
+                            if let Some(s) = slot {
+                                if idx == s {
+                                    last_pixels = Some(df.pixels);
+                                    break;
+                                }
+                            } else {
+                                last_pixels = Some(df.pixels);
+                            }
+                            idx += 1;
+                        }
+                        last_pixels.ok_or_else(|| "GOP decode returned zero frames".to_string())?
                     }
                     _ => return Err(JsValue::from(
                         "unknown ContainerBlock variant — file may be from a newer format version",
@@ -539,30 +550,39 @@ impl ZmbcWasmDecoder {
                     }
                     zmbc_core::ContainerBlock::Gop(g) => {
                         let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                        let frames = decoder
-                            .decode_gop_atomic(
-                                &g.video.gop_video_payload,
-                                header.compression,
-                                g.video.gop_video_uncompressed,
-                                g.video.keyframe_decompressed,
-                                n_minus_one,
-                            )
-                            .map_err(|e| e.to_string())?;
                         let end_frame = current_frame.saturating_add(advance);
-                        if target >= current_frame && target < end_frame {
-                            let slot = (target - current_frame) as usize;
-                            frames
-                                .into_iter()
-                                .nth(slot)
-                                .ok_or_else(|| "GOP decode returned no frame at slot".to_string())?
-                                .pixels
+                        let is_target_gop = target >= current_frame && target < end_frame;
+                        let decompressed = zmbc_core::decompress(
+                            &g.video.gop_video_payload,
+                            header.compression,
+                            g.video.gop_video_uncompressed as usize,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let mut stream = zmbc_core::GopStreamDecoder::new(
+                            &mut decoder,
+                            &decompressed,
+                            g.video.keyframe_decompressed,
+                            n_minus_one,
+                        );
+                        let slot = if is_target_gop {
+                            Some((target - current_frame) as usize)
                         } else {
-                            frames
-                                .into_iter()
-                                .last()
-                                .ok_or_else(|| "GOP decode returned zero frames".to_string())?
-                                .pixels
+                            None
+                        };
+                        let mut last_pixels: Option<Vec<u8>> = None;
+                        let mut idx = 0usize;
+                        while let Some(df) = stream.try_next().map_err(|e| e.to_string())? {
+                            if let Some(s) = slot {
+                                if idx == s {
+                                    last_pixels = Some(df.pixels);
+                                    break;
+                                }
+                            } else {
+                                last_pixels = Some(df.pixels);
+                            }
+                            idx += 1;
                         }
+                        last_pixels.ok_or_else(|| "GOP decode returned zero frames".to_string())?
                     }
                     _ => return Err(JsValue::from(
                         "unknown ContainerBlock variant — file may be from a newer format version",

@@ -252,6 +252,69 @@ fn bench_decode_gop(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_decode_gop_streaming(c: &mut Criterion) {
+    let mut group = c.benchmark_group("decode_gop_streaming");
+
+    for case in CASES {
+        let (frames, k, total_bytes) = prepare_frames(case);
+        let frame_refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let bpp = case.pf.bpp();
+
+        for &compression in &[CompressionType::Zlib, CompressionType::Zstd] {
+            let comp_label = match compression {
+                CompressionType::Zlib => "zlib",
+                CompressionType::Zstd => "zstd",
+            };
+
+            let mut enc = ZmbzEncoder::new(case.width, case.height, case.pf, compression);
+            let gop = enc
+                .encode_gop_atomic_video(&frame_refs, case.palette)
+                .expect("encode GOP");
+
+            // Decompress once before the measured loop so decompression
+            // cost is shared the same way it would be in a real streaming
+            // caller.
+            let decompressed = decompress(
+                &gop.gop_video_payload,
+                compression,
+                gop.gop_video_uncompressed as usize,
+            )
+            .expect("decompress GOP");
+
+            let label = format!("{}_{comp_label}", case.name);
+            group.throughput(Throughput::Bytes(total_bytes));
+            group.bench_with_input(
+                BenchmarkId::new(label, format!("K={k}")),
+                &(
+                    decompressed,
+                    k,
+                    case.width,
+                    case.height,
+                    bpp,
+                    gop.keyframe_decompressed,
+                ),
+                |b, (decompressed, k, w, h, bpp, kf_decompressed)| {
+                    b.iter(|| {
+                        let mut dec = ZmbzDecoder::new(*w, *h, *bpp);
+                        let mut stream = zmbc_core::GopStreamDecoder::new(
+                            &mut dec,
+                            black_box(decompressed),
+                            *kf_decompressed,
+                            (k - 1) as u32,
+                        );
+                        let mut count = 0u32;
+                        while let Ok(Some(_)) = stream.try_next() {
+                            count += 1;
+                        }
+                        black_box(count);
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 // ── Benchmark: R.8 audio PCM math (cumulative_samples + pcm_offsets) ────
 //
 // The audio-PCM-math hot path is invoked once per frame by both the
@@ -341,6 +404,7 @@ criterion_group!(
     bench_raw_to_rgba,
     bench_encode_gop,
     bench_decode_gop,
+    bench_decode_gop_streaming,
     bench_audio_pcm_math
 );
 criterion_main!(benches);
