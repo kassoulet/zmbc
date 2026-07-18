@@ -2609,6 +2609,175 @@ mod tests {
     }
 
     #[test]
+    fn gop_stream_decoder_byte_parity_motion_vector_and_raw_block_fallbacks() {
+        use crate::ZmbzEncoder;
+        // 7th parity fixture: closes the OP_MOTION_VECTOR + OP_RAW gap
+        // in the decoder parity matrix. The prior 6 fixtures all used
+        // single-pixel mutations, which only trigger `OP_SKIP` (block
+        // unchanged at offset 0,0) + `OP_XOR_DELTA` (the one changed
+        // block). Neither `OP_MOTION_VECTOR` (motion-vector delta
+        // emission, requires an exact-match block at non-zero MV
+        // offset in the prev frame) nor `OP_RAW` (raw block fallback
+        // when XOR-records overhead exceeds `XOR_RAW_RATIO` = 1/2) was
+        // exercised anywhere in `zmbc-core/tests/` (verified by
+        // `grep -rnE 'OP_MOTION_VECTOR|OP_RAW' zmbc-core/tests/`
+        // returning empty).
+        //
+        // This fixture forces all 4 delta opcodes in a single GOP via
+        // an 8×8 RGB565 framebuffer (4×4 blocks → 4 blocks per delta):
+        //
+        //   ┌──────────┬──────────┐
+        //   │ TL=Red   │ TR=Black │  Frame 0 (keyframe)
+        //   ├──────────┼──────────┤
+        //   │ BL=Black │ BR=Black │
+        //   └──────────┴──────────┘
+        //
+        //   ┌──────────┬──────────┐
+        //   │ TL=Red   │ TR=Red   │  Frame 1 (delta 1)
+        //   ├──────────┼──────────┤   TL unchanged → OP_SKIP
+        //   │ BL=Green │ BR=Black │   TR = TL shifted → OP_MOTION_VECTOR (dx=-4, dy=0)
+        //   │          │ +1px Blu │   BL 100% changed → OP_RAW
+        //   └──────────┴──────────┘   BR 1/16 pixels changed → OP_XOR_DELTA
+        //
+        // Frame 2 = Frame 1 (byte-identical) → §6.15 INNER_FLAG_SKIP_FRAME
+        // (the 1-byte inner chunk the decoder short-circuits on).
+        let (w, h) = (8u16, 8u16);
+        let bppb = 2usize;
+
+        // RGB565 pixel constants (LE bytes).
+        let px_red = 0xF800u16.to_le_bytes();
+        let px_green = 0x07E0u16.to_le_bytes();
+        let px_blue = 0x001Fu16.to_le_bytes();
+
+        // Helper: fill an 8×8 RGB565 framebuffer with one colour in a
+        // given (x0,y0)–(x1,y1) rectangle, black elsewhere.
+        let mut f0 = vec![0u8; w as usize * h as usize * bppb];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let off = (y * w as usize + x) * bppb;
+                f0[off..off + bppb].copy_from_slice(&px_red);
+            }
+        }
+        // TR, BL, BR remain Black (all-zero bytes).
+
+        // Frame 1: TR = Red (shifted copy of TL), BL = Green (RAW),
+        // BR = Black with one pixel flipped to Blue (XOR_DELTA).
+        let mut f1 = f0.clone();
+        for y in 0..4usize {
+            for x in 4..8usize {
+                let off = (y * w as usize + x) * bppb;
+                f1[off..off + bppb].copy_from_slice(&px_red);
+            }
+        }
+        for y in 4..8usize {
+            for x in 0..4usize {
+                let off = (y * w as usize + x) * bppb;
+                f1[off..off + bppb].copy_from_slice(&px_green);
+            }
+        }
+        // One pixel in BR flipped to Blue; rest of BR stays Black.
+        let off_br_0 = (4 * w as usize + 4) * bppb;
+        f1[off_br_0..off_br_0 + bppb].copy_from_slice(&px_blue);
+
+        // Frame 2 = Frame 1 (SKIP-frame).
+        let f2 = f1.clone();
+
+        let mut encoder = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let gop = encoder
+            .encode_gop_atomic_video(&[&f0, &f1, &f2], None)
+            .unwrap();
+
+        // Verify all 4 delta opcodes were emitted in delta 1 by
+        // decompressing the GOP-atomic payload, splitting at
+        // `keyframe_decompressed`, and scanning the delta-1 inner
+        // bytes for the opcode markers.
+        //
+        // Wire layout: raw_concat = keyframe_inner || delta1_inner ||
+        // delta2_inner. Delta 2 is the §6.15 SKIP-frame (1-byte inner
+        // chunk `[INNER_FLAG_SKIP_FRAME]`), so its size is known
+        // exactly. We therefore slice delta1_inner off the end.
+        let mut compressed = gop.gop_video_payload.as_slice();
+        let mut raw_concat = Vec::new();
+        flate2::read::ZlibDecoder::new(&mut compressed)
+            .read_to_end(&mut raw_concat)
+            .unwrap();
+        let kf_len = gop.keyframe_decompressed as usize;
+        // §6.15 invariant: the SKIP-frame inner chunk is exactly the
+        // 1-byte `[INNER_FLAG_SKIP_FRAME]` payload, so delta 2's
+        // uncompressed size is known exactly. If a future §6.15
+        // refactor adds CRC/header bytes to the SKIP-frame format,
+        // this slice math must be updated to match.
+        let d2_len = 1usize;
+        let d1_start = kf_len;
+        let d1_end = raw_concat.len() - d2_len;
+        let delta1_inner = &raw_concat[d1_start..d1_end];
+        // delta1_inner layout: [DELTA_MARKER=0x00, opcode stream ...]
+        // OP_SKIP is also 0x00, so we skip the first byte and scan
+        // the opcode stream starting at byte 1.
+        let opcodes = &delta1_inner[1..];
+        assert!(
+            opcodes.contains(&0x01),
+            "delta 1 must contain OP_MOTION_VECTOR (0x01) \
+             to exercise the MV decoder path; got opcodes={opcodes:02x?}"
+        );
+        assert!(
+            opcodes.contains(&0x02),
+            "delta 1 must contain OP_XOR_DELTA (0x02) \
+             to exercise the XOR-record decoder path; got opcodes={opcodes:02x?}"
+        );
+        assert!(
+            opcodes.contains(&0x03),
+            "delta 1 must contain OP_RAW (0x03) \
+             to exercise the raw-block decoder path; got opcodes={opcodes:02x?}"
+        );
+        // Delta 2 must be the 1-byte SKIP-frame inner chunk.
+        assert_eq!(
+            raw_concat[d1_end], 0x08,
+            "delta 2 must be the §6.15 INNER_FLAG_SKIP_FRAME (0x08) \
+             single-byte inner chunk; got 0x{:02x}",
+            raw_concat[d1_end]
+        );
+
+        // Round-trip through Path A (bulk decode) + Path B (streaming
+        // decode) and assert per-frame byte equality.
+        let mut dec_a = ZmbzDecoder::new(w, h, 16);
+        let bulk_frames = dec_a
+            .decode_gop_atomic(
+                &gop.gop_video_payload,
+                CompressionType::Zlib,
+                gop.gop_video_uncompressed,
+                gop.keyframe_decompressed,
+                2, // K - 1 = 3 - 1
+            )
+            .unwrap();
+
+        // Reuse `raw_concat` (already decompressed for the opcode scan)
+        // for the streaming-decode path instead of re-decompressing
+        // `gop.gop_video_payload`.
+        let mut dec_b = ZmbzDecoder::new(w, h, 16);
+        let mut stream = GopStreamDecoder::new(
+            &mut dec_b,
+            &raw_concat,
+            gop.keyframe_decompressed,
+            2, // K - 1
+        );
+        let mut stream_frames: Vec<DecodedFrame> = Vec::new();
+        while let Some(df) = stream.try_next().unwrap() {
+            stream_frames.push(df);
+        }
+
+        assert_eq!(bulk_frames.len(), 3, "expected 3 frames");
+        assert_eq!(stream_frames.len(), 3, "expected 3 frames");
+        for (i, (a, b)) in bulk_frames.iter().zip(stream_frames.iter()).enumerate() {
+            assert_eq!(
+                a.pixels, b.pixels,
+                "frame {i}: bulk and stream decoded pixels differ \
+                 (MV + RAW + XOR_DELTA + SKIP-frame parity path)"
+            );
+        }
+    }
+
+    #[test]
     #[ignore]
     fn benchmark_raw_to_rgba() {
         let width = 640;
