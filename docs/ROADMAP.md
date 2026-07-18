@@ -44,14 +44,39 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   streaming path transitively. All 9 direct call sites across the
   workspace (`zmbc-server/src/decoder.rs` ×3, `zmbc-player/src/{app,
   main}.rs` ×3, `zmbc-inspect/src/main.rs` ×2,
-  `zmbc-core/benches/codec_bench.rs` ×1) updated. Byte-equality parity
-  with `decode_gop_atomic` regression-fenced by
-  `gop_stream_decoder_byte_parity_against_decode_gop_atomic` in
-  `zmbc-core/src/decode.rs::tests` (K=3 RGB565 fixture, one keyframe +
-  two single-pixel deltas). Player seek/retreathardened with an
-  explicit `out-of-range` error message in `zmbc-player/src/app.rs`
-  (`PlayerApp::retreat` + `PlayerApp::seek_to`) when a slot lookup
-  inside the GOP misses (previously silently no-op'd).
+  `zmbc-core/benches/codec_bench.rs` ×1) updated. Player seek/retreat
+  hardened with an explicit `out-of-range` error message in
+  `zmbc-player/src/app.rs` (`PlayerApp::retreat` + `PlayerApp::seek_to`)
+  when a slot lookup inside the GOP misses (previously silently
+  no-op'd). **Byte-equality parity regression-fenced by a 6-fixture
+  parity matrix** + a peak-per-format formula fence in
+  `zmbc-core/src/decode.rs::tests`:
+  - `gop_stream_decoder_byte_parity_against_decode_gop_atomic`
+    (K=3 RGB565 packed baseline; first fixture, landed in `5fe5987`)
+  - `gop_stream_decoder_byte_parity_pal8_palette_update_in_mid_delta`
+    (pal8 HAS_PALETTE branch in mid-delta; caught a real pre-check
+    bug in `GopStreamDecoder::try_next`; `5fe5987`)
+  - `gop_stream_decoder_byte_parity_xrgb8888_planar_sub_filter`
+    (XRGB8888 planar + PNG-Sub filter on every plane; `5fe5987`)
+  - `gop_stream_decoder_byte_parity_rgb555_packed_format` (RGB555
+    packed 15-bpp; `6308d5b`)
+  - `gop_stream_decoder_byte_parity_skip_frame_mid_gop` (§6.15
+    `INNER_FLAG_SKIP_FRAME` no-op short-circuit; `6308d5b`)
+  - `gop_stream_decoder_byte_parity_rgb888_planar_no_sub_filter`
+    (RGB888 planar on a clean body buffer — `deplanarize_pixels`
+    walks raw planes without sub-filter reversal; `33cfa98`)
+  - `gop_stream_decoder_peak_per_format_is_documented` (formula
+    regression fence pinning `(bppb + 4) / bppb` for the delta steady
+    state and per-format keyframe transient multipliers; `518774d`)
+  Commit chain for the test bundle: `5fe5987` (3 initial fixtures +
+  pal8 bug catch) → `7181c6b` (cosmetic `use crate::ZmbzEncoder`
+  rename) → `09ff5b1` (ARCHITECTURE.md §4.1 docs sweep — replaced
+  pre-`K × framebuffer` framing with the per-format table +
+  fixed 3 broken Markdown anchor links to `` / `§6.35`) →
+  `518774d` (peak-per-format formula test) → `6308d5b` (RGB555 +
+  SKIP-frame fixtures) → `33cfa98` (RGB888 planar no-sub fixture).
+  `knowledge.md` mirrors this entry (`41c402f`) so agent context
+  stays consistent with ROADMAP/CHANGELOG.
 - `[current]:` **Phase 1 — Mode 0 (zlib) deprecation warning shipped:**
   Single-line stderr notice on `--mode 0` / `--zlib-level` explicit
   invocations via a precise clap-form `match_mode_token` classifier

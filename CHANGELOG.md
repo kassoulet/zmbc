@@ -13,9 +13,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ## [Unreleased] — 0.1.0-dev
 
-### Added
-
-- **Streaming GOP video decoder** — `GopStreamDecoder` in
+### Added- **Streaming GOP video decoder** — `GopStreamDecoder` in
   `zmbc-core::decode` exposes `::new(...) + try_next()` yielding frames
   one at a time without buffering the entire GOP. Peak decode memory
   drops from `K × framebuffer` (~256 MB at 640×480) to a per-call peak
@@ -27,13 +25,50 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   `GopStreamDecoder` internally; the legacy `decode_frame` /
   `decode_range` wasm exports get the streaming path transitively.
   All 9 direct call sites updated (`zmbc-server` ×3, `zmbc-player` ×3,
-  `zmbc-inspect` ×2, `zmbc-core/benches` ×1). Byte-equality parity with
-  `decode_gop_atomic` regression-fenced by
-  `gop_stream_decoder_byte_parity_against_decode_gop_atomic` in
-  `zmbc-core/src/decode.rs::tests`. Player seek/retreathardened with
-  an explicit out-of-range error in `zmbc-player/src/app.rs`
-  (`PlayerApp::retreat` + `PlayerApp::seek_to`) when a GOP slot lookup
-  misses (previously silently no-op'd).
+  `zmbc-inspect` ×2, `zmbc-core/benches` ×1). Player seek/retreat
+  hardened with an explicit out-of-range error in
+  `zmbc-player/src/app.rs` (`PlayerApp::retreat` + `PlayerApp::seek_to`)
+  when a GOP slot lookup misses (previously silently no-op'd).
+  Byte-equality parity with `decode_gop_atomic` regression-fenced by a
+  **6-fixture parity matrix** in `zmbc-core/src/decode.rs::tests`:
+  - `gop_stream_decoder_byte_parity_against_decode_gop_atomic`
+    (RGB565 packed baseline)
+  - `gop_stream_decoder_byte_parity_pal8_palette_update_in_mid_delta`
+    (pal8 HAS_PALETTE branch)
+  - `gop_stream_decoder_byte_parity_xrgb8888_planar_sub_filter`
+    (XRGB8888 planar + Sub-filter reversal)
+  - `gop_stream_decoder_byte_parity_rgb555_packed_format`
+    (RGB555 packed 15-bpp)
+  - `gop_stream_decoder_byte_parity_skip_frame_mid_gop`
+    (§6.15 `INNER_FLAG_SKIP_FRAME` no-op short-circuit)
+  - `gop_stream_decoder_byte_parity_rgb888_planar_no_sub_filter`
+    (RGB888 planar on a clean body buffer — no sub-filter reversal)
+  Plus the peak-per-format formula regression fence
+  `gop_stream_decoder_peak_per_format_is_documented` that pins
+  `(bppb + 4) / bppb` for the delta steady state and the per-format
+  keyframe transient multipliers documented in the
+  `## Peak-memory accounting` section on
+  `zmbc-core::decode::GopStreamDecoder`. The combined matrix landed
+  across commits `5fe5987` + `7181c6b` + `6308d5b` + `33cfa98` (6
+  byte-parity fixtures) + `518774d` (peak-per-format formula).
+- **ARCHITECTURE.md §4.1 docs sweep** (`09ff5b1`) — wrapped the
+  pre-`W×H×4×K` GOP-cache bulk-decode formula under a new
+  "Bulk-decode (legacy) path formula" label (preserved as worst-case
+  pre-flight budget) and split the `K=250 halves peak memory`
+  insight into two blockquotes (legacy + modern streaming). Added a
+  new "Streaming decoder (modern path — default since )"
+  subsection with the post-per-format peak-memory table (pal8
+  5×/5×, RGB555/565 3×/3×, RGB888 ~2.3×/~3×, XRGB8888 2×/~2.75× for
+  delta / keyframe transient). Three broken `` / `§6.35`
+  Markdown anchor links (both sections are now `[current]:` list
+  items in the Recently Landed audit trail, not `###` headings)
+  replaced with plain-text `ROADMAP.md §X (Recently Landed entry)`
+  references.
+- **knowledge.md mirror** (`41c402f`) — the agent-context file's
+  "Recently-landed / open-work summary" section now carries the full
+  entry (peak-memory table + 9-call-site breakdown + 7 regression
+  tests + bug-catch note + docs-sweep reference) so agent context
+  stays consistent with ROADMAP/CHANGELOG.
 - **Opus audio codec** (`5aa74d5`) — `--audio-codec opus --opus-bitrate N`
   on `pack` (default remains FLAC); `AudioCodec::Opus` in the header;
   decode support in the desktop and web players.
