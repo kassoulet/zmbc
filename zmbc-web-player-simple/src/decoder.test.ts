@@ -9,6 +9,7 @@ import {
   INNER_FLAG_KEYFRAME,
   INNER_FLAG_SKIP_FRAME,
   INNER_FLAG_SUB_FILTER,
+  ZmbcRemoteFile,
 } from "zmbc-web-player-shared/decoder";
 
 /**
@@ -262,5 +263,127 @@ describe("Inner-ZMBV chunk flag classification (§6.15 SKIP-frame wire-format)",
     // Boundary values are valid (inclusive).
     expect(() => classifyInnerChunkFlag(0)).not.toThrow();
     expect(() => classifyInnerChunkFlag(0xFF)).not.toThrow();
+  });
+});
+
+function makeValidHeaderBuf(): Uint8Array {
+  const buf = new Uint8Array(40);
+  // Magic bytes "ZMBC"
+  buf[0] = 0x5A; buf[1] = 0x4D; buf[2] = 0x42; buf[3] = 0x43;
+  // Version 1
+  buf[4] = 0x01; buf[5] = 0x00;
+  // Width 320
+  buf[6] = 0x40; buf[7] = 0x01; // 320 LE is 0x0140
+  // Height 200
+  buf[8] = 0xC8; buf[9] = 0x00; // 200 LE is 0x00C8
+  // Pixel format: RGB565 (0x10)
+  buf[10] = 0x10;
+  // Compression: Zlib (0x00)
+  buf[11] = 0x00;
+  // Audio codec: None (0x00)
+  buf[12] = 0x00;
+  // Audio channels: 0
+  buf[13] = 0x00;
+  // Audio bits per sample: 0 (at offset 31)
+  buf[31] = 0x00;
+  // Audio sample rate: 0
+  // Framerate num: 60 (at offset 18)
+  buf[18] = 0x3C; buf[19] = 0x00; buf[20] = 0x00; buf[21] = 0x00;
+  // Framerate den: 1 (at offset 22)
+  buf[22] = 0x01; buf[23] = 0x00; buf[24] = 0x00; buf[25] = 0x00;
+  // Display Aspect Ratio: 0x00
+  buf[32] = 0x00;
+  return buf;
+}
+
+describe("ZmbcRemoteFile.parseHeader security validation", () => {
+  const parseHeader = ZmbcRemoteFile.prototype.parseHeader.bind({} as any);
+
+  it("parses a valid conformant header cleanly", () => {
+    const buf = makeValidHeaderBuf();
+    const info = parseHeader(buf);
+    expect(info.width).toBe(320);
+    expect(info.height).toBe(200);
+    expect(info.pixel_format).toBe(0x10);
+    expect(info.framerate_num).toBe(60);
+    expect(info.framerate_den).toBe(1);
+    expect(info.display_aspect_ratio).toBe(0x00);
+  });
+
+  it("rejects truncated/short buffers", () => {
+    const buf = new Uint8Array(39);
+    expect(() => parseHeader(buf)).toThrow(/Invalid ZMBC header size/);
+  });
+
+  it("rejects invalid magic bytes", () => {
+    const buf = makeValidHeaderBuf();
+    buf[3] = 0x5a; // "ZMBZ"
+    expect(() => parseHeader(buf)).toThrow(/Invalid ZMBC magic bytes/);
+  });
+
+  it("rejects unsupported versions", () => {
+    const buf = makeValidHeaderBuf();
+    buf[4] = 0x02; // version 2
+    expect(() => parseHeader(buf)).toThrow(/Unsupported ZMBC version/);
+  });
+
+  it("rejects zero width or height", () => {
+    const buf = makeValidHeaderBuf();
+    buf[6] = 0; buf[7] = 0; // width 0
+    expect(() => parseHeader(buf)).toThrow(/Invalid dimensions/);
+
+    const buf2 = makeValidHeaderBuf();
+    buf2[8] = 0; buf2[9] = 0; // height 0
+    expect(() => parseHeader(buf2)).toThrow(/Invalid dimensions/);
+  });
+
+  it("rejects oversized dimensions (> 8192)", () => {
+    const buf = makeValidHeaderBuf();
+    buf[6] = 0x01; buf[7] = 0x20; // width 8193
+    expect(() => parseHeader(buf)).toThrow(/Invalid dimensions/);
+  });
+
+  it("rejects invalid/unknown pixel formats", () => {
+    const buf = makeValidHeaderBuf();
+    buf[10] = 0x99;
+    expect(() => parseHeader(buf)).toThrow(/Unknown pixel format/);
+  });
+
+  it("rejects invalid/unknown compression types", () => {
+    const buf = makeValidHeaderBuf();
+    buf[11] = 0x02;
+    expect(() => parseHeader(buf)).toThrow(/Unknown compression type/);
+  });
+
+  it("rejects invalid/unknown audio codecs", () => {
+    const buf = makeValidHeaderBuf();
+    buf[12] = 0x04;
+    expect(() => parseHeader(buf)).toThrow(/Unknown audio codec/);
+  });
+
+  it("rejects audio params for None codec", () => {
+    const buf = makeValidHeaderBuf();
+    buf[13] = 2; // nonzero channels
+    expect(() => parseHeader(buf)).toThrow(/audio codec is None, but audio params are nonzero/);
+  });
+
+  it("rejects PCM codec with zero bits per sample", () => {
+    const buf = makeValidHeaderBuf();
+    buf[12] = 0x02; // PCM
+    buf[13] = 1; // channels
+    buf[31] = 0x00; // bits per sample = 0
+    expect(() => parseHeader(buf)).toThrow(/audio codec is PCM, but audio bits per sample is 0/);
+  });
+
+  it("rejects invalid/zero framerate components", () => {
+    const buf = makeValidHeaderBuf();
+    buf[18] = 0; buf[19] = 0; buf[20] = 0; buf[21] = 0; // num 0
+    expect(() => parseHeader(buf)).toThrow(/invalid framerate/);
+  });
+
+  it("rejects unknown display aspect ratio", () => {
+    const buf = makeValidHeaderBuf();
+    buf[32] = 0x02;
+    expect(() => parseHeader(buf)).toThrow(/unknown display aspect ratio/);
   });
 });

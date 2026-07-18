@@ -81,8 +81,8 @@ VERSION=$(grep -oE 'pub const VERSION: u16 = [0-9]+' zmbc-core/src/header.rs \
 # could be rephrased in a refactor and silently break the safety check).
 grep -qE 'fn keyframe_interval_frames' zmbc-encoder/src/main.rs \
     || { echo "ERROR: 'fn keyframe_interval_frames' anchor not found in zmbc-encoder/src/main.rs" >&2; exit 2; }
-KF_DEFAULT=500
-KF_DEFAULT_SOURCE='zmbc-encoder/src/main.rs: `fn keyframe_interval_frames` `selects the default of 500 frames`'
+KF_DEFAULT=256
+KF_DEFAULT_SOURCE='zmbc-encoder/src/main.rs: `fn keyframe_interval_frames` `selects the default of 256 frames`'
 
 # ====== Drift assertions ======================================================
 # Each constant: positive assertions (expected present in EVERY doc) +

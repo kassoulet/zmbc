@@ -7,15 +7,15 @@
 //! peak RSS bounded to one GOP's worth of data instead of the entire
 //! video:
 //!
-//! 1. **Probe + palette** (one-shot, small). `ffprobe_video`,
-//! `detect_zoom`, `extract_pal8_palette_raw` (when source is pal8),
-//! `validate_reencode_target`. These all run upfront, but the data
-//! they hold is bounded by source-metadata size, not video size.
-//!
-//! 1. **Probe + palette** (one-shot, small). `ffprobe_video`,
-//! `detect_zoom`, `extract_pal8_palette_raw` (when source is pal8),
-//! `validate_reencode_target`. These all run upfront, but the data
-//! they hold is bounded by source-metadata size, not video size.
+//! 1. **Probe + palette + multi-input validation** (one-shot, small).
+//! `ffprobe_video`, `detect_zoom`, `extract_pal8_palette_raw` (when
+//! source is pal8), `validate_reencode_target`, and
+//! `validate_concat_inputs` (when `--from-video a b c` is set). These
+//! all run upfront, but the data they hold is bounded by
+//! source-metadata size, not video size. validate_concat_inputs probes
+//! N inputs upfront so the streamed encode loop below can assume
+//! uniform width/height/framerate/pixel_format/audio-codec across the
+//! whole batch — a mismatch would have been a hard error here already.
 //!
 //! 2. **Audio** (one-shot, small). `extract_per_frame_flac` produces
 //! one FLAC slice per video frame; total size is bounded by
@@ -106,7 +106,7 @@ use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
 use crate::temp::TempDir;
 use crate::{
     detect_zoom, effective_audio_sample_rate, encode_one_gop, keyframe_interval_frames,
-    validate_reencode_target,
+    validate_concat_inputs, validate_reencode_target,
 };
 
 /// `--from-video` entry point.
@@ -118,7 +118,7 @@ use crate::{
 /// See [module-level docs](self) for the design.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_encode_from_video(
-    video_path: &str,
+    video_paths: &[String],
     output_path: &str,
     mode: u8,
     no_audio: bool,
@@ -135,26 +135,34 @@ pub(crate) fn run_encode_from_video(
 ) -> Result<(), String> {
     let encode_start = Instant::now();
 
-    // ── 1. Probe (lifted from `run_encode_from_video`) ────────────────
-    eprintln!("[zmbc-encoder] probing video: {video_path}");
-    let probe = ffprobe_video(video_path)?;
-    eprintln!(
-        "[zmbc-encoder] detected: {}x{} pix_fmt={:?} framerate={}/{} audio={}{}",
-        probe.width,
-        probe.height,
-        probe.pixel_format,
-        probe.framerate.num,
-        probe.framerate.den,
-        probe.has_audio,
-        if probe.has_audio {
-            format!(
-                " ({} Hz, {} ch)",
-                probe.audio_sample_rate, probe.audio_channels
-            )
-        } else {
-            String::new()
-        }
-    );
+    // ── 1. Probe all inputs upfront ─────────────────────────────────
+    let mut probes: Vec<crate::ffmpeg::VideoProbe> = Vec::with_capacity(video_paths.len());
+    for video_path in video_paths {
+        eprintln!("[zmbc-encoder] probing video: {video_path}");
+        let probe = ffprobe_video(video_path)?;
+        eprintln!(
+            "[zmbc-encoder] detected: {}x{} pix_fmt={:?} framerate={}/{} audio={}{}",
+            probe.width,
+            probe.height,
+            probe.pixel_format,
+            probe.framerate.num,
+            probe.framerate.den,
+            probe.has_audio,
+            if probe.has_audio {
+                format!(
+                    " ({} Hz, {} ch)",
+                    probe.audio_sample_rate, probe.audio_channels
+                )
+            } else {
+                String::new()
+            }
+        );
+        probes.push(probe);
+    }
+
+    // Validate uniformity across inputs (fail fast, hard reject on mismatch).
+    validate_concat_inputs(&probes, video_paths)?;
+    let probe = &probes[0];
 
     // ── 2. Resolve target pixel format + zoom rescale ─────────────────
     let target_pf = if force_pal8 {
@@ -169,16 +177,53 @@ pub(crate) fn run_encode_from_video(
     } else {
         probe.pixel_format
     };
-    let scale_target = detect_zoom(probe.width, probe.height);
-    let (encode_width, encode_height) = scale_target.unwrap_or((probe.width, probe.height));
-    if let Some((bw, bh)) = scale_target {
+    // ── Dim resolution chain ────────
+    //
+    // 1. `detect_zoom`           — integer-zoom DOS-res downscale (e.g.
+    //                              1280×800 → 640×400). Sets `encode_*`
+    //                              and emits the auto-rescale diagnostic.
+    // 2. `clip_to_block_aligned` — floor-clip to codec block multiples
+    //                              for non-DOS-res transcode sources
+    //                              whose source dims aren't aligned
+    //                              (e.g. `avi-repack/no_003.mkv` /
+    //                              `stuff_002.mkv` 640×511 → 640×508).
+    // 3. `scale_target` = Some when (encode_w, encode_h) differs from
+    //                      (probe.w, probe.h); drives both the
+    //                      `detect_raw_frame_layout` 1-frame re-probe
+    //                      AND the `spawn_ffmpeg_video_pipe` `-vf
+    //                      scale=W:H` injection. None when no rescale.
+    //
+    // After both steps, `validate_reencode_target` is a defensive
+    // post-clip guard — it should always pass.
+    let mut encode_width = probe.width;
+    let mut encode_height = probe.height;
+    if let Some((native_w, native_h)) = detect_zoom(probe.width, probe.height) {
+        encode_width = native_w;
+        encode_height = native_h;
         eprintln!(
-            "[zmbc-encoder] auto-rescale: {}x{} → {}x{} ({}× zoom, nearest-neighbour)",
+            "[zmbc-encoder] auto-rescale: {}x{} → {native_w}x{native_h} ({}× zoom, nearest-neighbour)",
             probe.width,
             probe.height,
-            bw,
-            bh,
-            probe.width / bw
+            probe.width / native_w
+        );
+    }
+    let (bw, bh) = zmbc_core::block_dims_for_bpp(target_pf.bpp());
+    let orig_w = encode_width;
+    let orig_h = encode_height;
+    let (clipped_w, clipped_h) = crate::clip_to_block_aligned(encode_width, encode_height, bw, bh);
+    encode_width = clipped_w;
+    encode_height = clipped_h;
+    let scale_target = if encode_width != probe.width || encode_height != probe.height {
+        Some((encode_width, encode_height))
+    } else {
+        None
+    };
+    if encode_width != orig_w || encode_height != orig_h {
+        eprintln!(
+            "[zmbc-encoder] block-align clip: {orig_w}x{orig_h} → {encode_width}x{encode_height} \
+             (codec block {bw}x{bh}; lose {} right cols + {} bottom rows)",
+            orig_w - encode_width,
+            orig_h - encode_height,
         );
     }
     validate_reencode_target(target_pf, encode_width, encode_height)?;
@@ -195,7 +240,7 @@ pub(crate) fn run_encode_from_video(
 
     // ── 5. 1-frame probe via ffmpeg to detect raw frame size ──────────
     let actual_frame_size = detect_raw_frame_layout(
-        video_path,
+        &video_paths[0],
         target_pf,
         &staging,
         probe.width,
@@ -216,7 +261,7 @@ pub(crate) fn run_encode_from_video(
     if target_pf == PixelFormat::Pal8 {
         let palette_png = staging.path().join("palette.png");
         let palette_raw = staging.path().join("palette.rgb24");
-        let pal = extract_pal8_palette_raw(video_path, &palette_png, &palette_raw)?;
+        let pal = extract_pal8_palette_raw(&video_paths[0], &palette_png, &palette_raw)?;
         eprintln!("[zmbc-encoder] pal8 palette extracted (768 bytes)");
         let (sorted_palette, old_to_new) = zmbc_core::encode::sort_palette_by_luma_with_map(&pal);
         eprintln!("[zmbc-encoder] pal8 palette sorted by luma");
@@ -225,7 +270,7 @@ pub(crate) fn run_encode_from_video(
         palette_png_path = Some(palette_png);
     }
 
-    // ── 7. Audio extraction (upfront, same as reference) ─────────────
+    // ── 7. Audio extraction (upfront, concatenated across all inputs) ─
     // For a 30-min 60fps capture this is ~1 GiB of FLAC slices.
     // Streamable too (would let a per-frame audio producer interleave
     // with the per-frame video producer), but orthogonal to the
@@ -233,15 +278,23 @@ pub(crate) fn run_encode_from_video(
     // follow-up PR if a real capture blows up on audio RSS.
     let audio_slices: Vec<Vec<u8>> = if crate::audio_codec_has_audio(audio_codec) {
         eprintln!("[zmbc-encoder] extracting per-frame FLAC audio");
-        let slices = extract_per_frame_flac(
-            video_path,
-            probe.framerate,
-            staging.path(),
-            probe.audio_sample_rate,
-            probe.audio_channels,
-        )?;
-        eprintln!("[zmbc-encoder] audio: {} FLAC slices encoded", slices.len());
-        slices
+        let mut all_slices = Vec::new();
+        for video_path in video_paths {
+            let slices = extract_per_frame_flac(
+                video_path,
+                probe.framerate,
+                staging.path(),
+                probe.audio_sample_rate,
+                probe.audio_channels,
+            )?;
+            all_slices.extend(slices);
+        }
+        eprintln!(
+            "[zmbc-encoder] audio: {} FLAC slices encoded (across {} input(s))",
+            all_slices.len(),
+            video_paths.len()
+        );
+        all_slices
     } else {
         eprintln!("[zmbc-encoder] audio: none");
         Vec::new()
@@ -257,37 +310,14 @@ pub(crate) fn run_encode_from_video(
     // ── 8. GOP interval ───────────────────────────────────────────────
     let interval_frames = keyframe_interval_frames(keyframe_interval, probe.framerate);
     eprintln!(
-        "[zmbc-encoder] writing zmbc: {} (mode {}, keyframe interval {} frames)",
-        output_path, mode, interval_frames
+        "[zmbc-encoder] writing zmbc: {} (mode {}, keyframe interval {} frames, {} input(s))",
+        output_path,
+        mode,
+        interval_frames,
+        video_paths.len()
     );
 
-    // ── 9. Spawn ffmpeg video pipe + reader thread ────────────────────
-    let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
-    let mut ffmpeg_child = spawn_ffmpeg_video_pipe(
-        video_path,
-        target_pf,
-        scale_target,
-        palette_png_path.as_deref(),
-    )?;
-    let stdout = ffmpeg_child
-        .stdout
-        .take()
-        .ok_or_else(|| "ffmpeg stdout was not piped".to_string())?;
-
-    let reader_frame_size = actual_frame_size;
-    let reader_pixel_bytes = encode_width as usize * encode_height as usize * target_pf.bpp_bytes();
-    let reader_pal8_remap = pal8_remap;
-    let reader_thread = thread::spawn(move || {
-        stream_read_frames(
-            stdout,
-            reader_frame_size,
-            reader_pixel_bytes,
-            reader_pal8_remap,
-            frame_tx,
-        );
-    });
-
-    // ── 10. Open output + write header + init footer ──────────────────
+    // ── 9. Open output + write header + init footer ──────────────────
     let out_file =
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
@@ -340,12 +370,19 @@ pub(crate) fn run_encode_from_video(
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
 
-    // ── 11. Multi-worker pipeline-parallel encoding loop ──────────────
+    // ── 11. Multi-video + multi-worker pipeline-parallel encoding loop ──
     //
     // N background workers encode GOPs via encode_one_gop while the
     // main thread accumulates frames from the ffmpeg pipe.  Each GOP
     // carries a sequence number; results are buffered in a BTreeMap
     // and written to the output file in strict sequence order.
+    //
+    // For multi-file concat, the outer loop spawns a new ffmpeg pipe
+    // per input video. When one pipe drains (EOF), any remaining frames
+    // form a trailing GOP; the next video's pipe starts and frames
+    // continue accumulating. Each input boundary naturally starts a new
+    // GOP with a forced keyframe (the first frame of any GOP is always
+    // a keyframe in the ZMBZ codec).
     // Peak RSS grows by ~(N+1) GOPs' worth of frames.
 
     let num_workers = std::thread::available_parallelism()
@@ -432,64 +469,122 @@ pub(crate) fn run_encode_from_video(
     let mut next_seq_to_write: usize = 0;
     let mut pending_results = std::collections::BTreeMap::new();
 
-    loop {
-        match frame_rx.recv() {
-            Ok(Ok(frame)) => {
-                gop_frames.push(frame);
-                gop_audio.push(audio_slices.get(abs_frame).cloned().unwrap_or_default());
-                abs_frame += 1;
+    let reader_frame_size = actual_frame_size;
+    let reader_pixel_bytes = encode_width as usize * encode_height as usize * target_pf.bpp_bytes();
+    let reader_pal8_remap = pal8_remap;
 
-                if gop_frames.len() >= interval_frames {
-                    let frames = std::mem::take(&mut gop_frames);
-                    let audio = std::mem::take(&mut gop_audio);
-                    gop_frames = Vec::with_capacity(interval_frames);
-                    gop_audio = Vec::with_capacity(interval_frames);
+    // ── Per-video loop ───────────────────────────────────────────────
+    for (vi, video_path) in video_paths.iter().enumerate() {
+        if vi > 0 {
+            eprintln!(
+                "[zmbc-encoder] switching to input {}/{}: {video_path}",
+                vi + 1,
+                video_paths.len()
+            );
+        }
 
-                    gop_tx
-                        .send((next_seq_to_encode, frames, audio))
-                        .map_err(|_| "encode worker thread died".to_string())?;
-                    next_seq_to_encode += 1;
+        // Spawn ffmpeg pipe + reader thread for this input.
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+        let mut ffmpeg_child = spawn_ffmpeg_video_pipe(
+            video_path,
+            target_pf,
+            scale_target,
+            palette_png_path.as_deref(),
+        )?;
+        let stdout = ffmpeg_child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout was not piped".to_string())?;
 
-                    // Non-blocking poll: drain any completed results
-                    // into the pending map.
-                    while let Ok((seq, res, f_count)) = result_rx.try_recv() {
-                        pending_results.insert(seq, (res, f_count));
-                    }
+        let rf_size = reader_frame_size;
+        let rp_bytes = reader_pixel_bytes;
+        let rp_remap = reader_pal8_remap;
+        let reader_thread = thread::spawn(move || {
+            stream_read_frames(stdout, rf_size, rp_bytes, rp_remap, frame_tx);
+        });
 
-                    // Write results in strict sequence order.
-                    while let Some((res, f_count)) = pending_results.remove(&next_seq_to_write) {
-                        let block = res?;
-                        footer
-                            .record_gop_block(&block)
-                            .map_err(|e| format!("footer record: {e}"))?;
-                        block
-                            .write(&mut writer)
-                            .map_err(|e| format!("write GOP: {e}"))?;
-                        total_frames += f_count;
-                        gop_count += 1;
-                        next_seq_to_write += 1;
+        // Receive frames from this video's pipe.
+        loop {
+            match frame_rx.recv() {
+                Ok(Ok(frame)) => {
+                    gop_frames.push(frame);
+                    gop_audio.push(audio_slices.get(abs_frame).cloned().unwrap_or_default());
+                    abs_frame += 1;
 
-                        pb.set_position(total_frames as u64);
-                        pb.set_message(format!("{} GOPs", gop_count));
+                    if gop_frames.len() >= interval_frames {
+                        let frames = std::mem::take(&mut gop_frames);
+                        let audio = std::mem::take(&mut gop_audio);
+                        gop_frames = Vec::with_capacity(interval_frames);
+                        gop_audio = Vec::with_capacity(interval_frames);
+
+                        gop_tx
+                            .send((next_seq_to_encode, frames, audio))
+                            .map_err(|_| "encode worker thread died".to_string())?;
+                        next_seq_to_encode += 1;
+
+                        // Non-blocking poll: drain any completed results.
+                        while let Ok((seq, res, f_count)) = result_rx.try_recv() {
+                            pending_results.insert(seq, (res, f_count));
+                        }
+
+                        // Write results in strict sequence order.
+                        while let Some((res, f_count)) = pending_results.remove(&next_seq_to_write)
+                        {
+                            let block = res?;
+                            footer
+                                .record_gop_block(&block)
+                                .map_err(|e| format!("footer record: {e}"))?;
+                            block
+                                .write(&mut writer)
+                                .map_err(|e| format!("write GOP: {e}"))?;
+                            total_frames += f_count;
+                            gop_count += 1;
+                            next_seq_to_write += 1;
+
+                            pb.set_position(total_frames as u64);
+                            pb.set_message(format!("{} GOPs", gop_count));
+                        }
                     }
                 }
-            }
-            Ok(Err(e)) => {
-                pb.finish_and_clear();
-                drop(gop_tx);
-                for w in workers {
-                    let _ = w.join();
+                Ok(Err(e)) => {
+                    pb.finish_and_clear();
+                    drop(gop_tx);
+                    for w in workers {
+                        let _ = w.join();
+                    }
+                    let _ = reader_thread.join();
+                    let _ = ffmpeg_child.kill();
+                    let _ = ffmpeg_child.wait();
+                    return Err(e);
                 }
-                let _ = reader_thread.join();
-                let _ = ffmpeg_child.kill();
-                let _ = ffmpeg_child.wait();
-                return Err(e);
+                Err(_) => break, // pipe drained for this video
             }
-            Err(_) => break,
+        }
+
+        // Wait for ffmpeg + reader thread for this video.
+        let _ = reader_thread.join();
+        let status = ffmpeg_child
+            .wait()
+            .map_err(|e| format!("ffmpeg wait: {e}"))?;
+        if !status.success() {
+            pb.finish_and_clear();
+            drop(gop_tx);
+            for w in workers {
+                let _ = w.join();
+            }
+            return Err(format!(
+                "ffmpeg exited with non-zero status: {status} \
+                 (input {}/{}, after {} frames encoded)",
+                vi + 1,
+                video_paths.len(),
+                total_frames
+            ));
         }
     }
 
     // ── 12. Drain all pending results + trailing GOP ──────────────────
+    // (Same logic as the single-file path — any remaining frames in the
+    // final GOP buffer become the trailing GOP.)
     if !gop_frames.is_empty() {
         eprintln!(
             "\n[zmbc-encoder] trailing GOP: {} frames (less than interval {})",
@@ -538,8 +633,9 @@ pub(crate) fn run_encode_from_video(
 
     if total_frames == 0 {
         return Err(format!(
-            "ffmpeg produced 0 video frames from {video_path}; \
-             nothing to encode (corrupt or empty source?)"
+            "ffmpeg produced 0 video frames from {} input(s); \
+             nothing to encode (corrupt or empty sources?)",
+            video_paths.len()
         ));
     }
 
@@ -547,17 +643,6 @@ pub(crate) fn run_encode_from_video(
         "[zmbc-encoder] encoded {total_frames} frames across {gop_count} GOPs in {:.1}s",
         encode_start.elapsed().as_secs_f64()
     );
-
-    // ── 13. Join reader thread + wait for ffmpeg + check exit status ─
-    let _ = reader_thread.join();
-    let status = ffmpeg_child
-        .wait()
-        .map_err(|e| format!("ffmpeg wait: {e}"))?;
-    if !status.success() {
-        return Err(format!(
-            "ffmpeg exited with non-zero status: {status} (after {total_frames} frames encoded)"
-        ));
-    }
 
     // ── 14. Reconcile frame_count: back-patch the header's frame_count
     //     field with the actual count (was stamped as 0 = streaming
@@ -627,7 +712,12 @@ pub(crate) fn run_encode_from_video(
     // full input/output/conversion/snapshot context.
     if let Some(rp) = report_path {
         let input = crate::report::InputStats {
-            source_path: video_path.to_string(),
+            // The single-input JSON section is stamped with the canonical
+            // first input's path; per-input probes captured earlier in
+            // the loop are not surfaced in the report today. Switching to
+            // `--concat`-style reports (one section per input) is a
+            // follow-up.
+            source_path: video_paths[0].clone(),
             container: probe.container.clone(),
             width: probe.width,
             height: probe.height,

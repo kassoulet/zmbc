@@ -1,0 +1,1085 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>zmbc-encode synthesis report — format comparison</title>
+<style>
+:root { color-scheme: light dark; }
+body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1280px; padding: 0 1rem;
+       background: #fff; color: #111; }
+@media (prefers-color-scheme: dark) { body { background: #16181d; color: #e8e8e8; } }
+h1 { margin-bottom: 0.2rem; }
+h2 { margin-top: 2.2rem; border-bottom: 1px solid #8888; padding-bottom: 0.3rem; }
+h3 { margin-top: 1.6rem; font-size: 1.05rem; }
+.subtitle { color: #888; margin-top: 0; font-family: monospace; }
+table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; }
+th, td { text-align: right; padding: 0.3rem 0.6rem; border-bottom: 1px solid #8883;
+        font-family: monospace; font-size: 0.82rem; }
+th { text-align: right; font-weight: 600; color: #666; background: #8881;
+     position: sticky; top: 0; }
+th:first-child, td:first-child { text-align: left; }
+@media (prefers-color-scheme: dark) { th { color: #aaa; } }
+tbody tr:hover { background: #8881; }
+.shrink0 { width: 1%; white-space: nowrap; }
+.best { color: #2a8; font-weight: 600; }
+.worst { color: #c33; }
+.stats-cards { display: flex; gap: 1rem; flex-wrap: wrap; margin: 1rem 0; }
+.stat-card { flex: 1; min-width: 160px; padding: 1rem; border: 1px solid #8884;
+             border-radius: 8px; text-align: center; }
+.stat-card .num { font-size: 1.6rem; font-weight: 700; font-family: monospace; }
+.stat-card .label { font-size: 0.85rem; color: #888; margin-top: 0.3rem; }
+.chart-container { margin: 1rem 0; }
+code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; }
+</style>
+</head><body>
+<h1>zmbc-encode synthesis report</h1>
+<p class="subtitle">18 captures × 2 modes × GOP variants × audio codecs = 162 files — generated 2026-07-17</p>
+<div class="stats-cards">
+<div class="stat-card"><div class="num">18</div><div class="label">Captures</div></div>
+<div class="stat-card"><div class="num">162</div><div class="label">Total .zmbc files</div></div>
+<div class="stat-card"><div class="num">613.78 MiB</div><div class="label">M0 total (zlib)</div></div>
+<div class="stat-card"><div class="num">456.23 MiB</div><div class="label">M1 total (zstd)</div></div>
+<div class="stat-card"><div class="num">68.4%</div><div class="label">Avg M1 vs M0 size</div></div>
+</div>
+<h2>1. M0 (zlib) vs M1 (zstd) — Compression</h2>
+<p>M1 compresses to <strong>68.4%</strong> of M0 size on average across 18 captures. M1 total: 456.23 MiB vs M0 total: 613.78 MiB.</p>
+<div class="chart-container">
+<svg viewBox="0 0 900 440" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="450" y="20" text-anchor="middle" font-size="14" font-weight="600" fill="#666">M0 (zlib, blue) vs M1 (zstd, green) — sorted by M1 efficiency</text>
+<text x="6" y="52" text-anchor="end" font-size="11" font-family="monospace" fill="#888">drift_002</text>
+<rect x="10" y="40" width="17" height="7" fill="#4a78c8" rx="2"><title>drift_002: 2.50 MiB</title></rect>
+<text x="31" y="48" font-size="10" font-family="monospace" fill="#4a78c8">2.5M</text>
+<rect x="10" y="49" width="3" height="7" fill="#3d9e6a" rx="2"><title>drift_002: 148.7 KiB</title></rect>
+<text x="17" y="56" font-size="10" font-family="monospace" fill="#3d9e6a">148.7K</text>
+<text x="6" y="72" text-anchor="end" font-size="11" font-family="monospace" fill="#888">no_001</text>
+<rect x="10" y="60" width="3" height="7" fill="#4a78c8" rx="2"><title>no_001: 334.1 KiB</title></rect>
+<text x="17" y="68" font-size="10" font-family="monospace" fill="#4a78c8">334.1K</text>
+<rect x="10" y="69" width="3" height="7" fill="#3d9e6a" rx="2"><title>no_001: 112.2 KiB</title></rect>
+<text x="17" y="76" font-size="10" font-family="monospace" fill="#3d9e6a">112.2K</text>
+<text x="6" y="92" text-anchor="end" font-size="11" font-family="monospace" fill="#888">astral_001</text>
+<rect x="10" y="80" width="3" height="7" fill="#4a78c8" rx="2"><title>astral_001: 41.1 KiB</title></rect>
+<text x="17" y="88" font-size="10" font-family="monospace" fill="#4a78c8">41.1K</text>
+<rect x="10" y="89" width="3" height="7" fill="#3d9e6a" rx="2"><title>astral_001: 23.0 KiB</title></rect>
+<text x="17" y="96" font-size="10" font-family="monospace" fill="#3d9e6a">23.0K</text>
+<text x="6" y="112" text-anchor="end" font-size="11" font-family="monospace" fill="#888">drift_001</text>
+<rect x="10" y="100" width="238" height="7" fill="#4a78c8" rx="2"><title>drift_001: 33.70 MiB</title></rect>
+<text x="252" y="108" font-size="10" font-family="monospace" fill="#4a78c8">33.7M</text>
+<rect x="10" y="109" width="141" height="7" fill="#3d9e6a" rx="2"><title>drift_001: 19.96 MiB</title></rect>
+<text x="155" y="116" font-size="10" font-family="monospace" fill="#3d9e6a">20.0M</text>
+<text x="6" y="132" text-anchor="end" font-size="11" font-family="monospace" fill="#888">stuff</text>
+<rect x="10" y="120" width="526" height="7" fill="#4a78c8" rx="2"><title>stuff: 74.23 MiB</title></rect>
+<text x="540" y="128" font-size="10" font-family="monospace" fill="#4a78c8">74.2M</text>
+<rect x="10" y="129" width="328" height="7" fill="#3d9e6a" rx="2"><title>stuff: 46.31 MiB</title></rect>
+<text x="342" y="136" font-size="10" font-family="monospace" fill="#3d9e6a">46.3M</text>
+<text x="6" y="152" text-anchor="end" font-size="11" font-family="monospace" fill="#888">astral_005</text>
+<rect x="10" y="140" width="49" height="7" fill="#4a78c8" rx="2"><title>astral_005: 6.93 MiB</title></rect>
+<text x="63" y="148" font-size="10" font-family="monospace" fill="#4a78c8">6.9M</text>
+<rect x="10" y="149" width="33" height="7" fill="#3d9e6a" rx="2"><title>astral_005: 4.75 MiB</title></rect>
+<text x="47" y="156" font-size="10" font-family="monospace" fill="#3d9e6a">4.8M</text>
+<text x="6" y="172" text-anchor="end" font-size="11" font-family="monospace" fill="#888">dope_003</text>
+<rect x="10" y="160" width="727" height="7" fill="#4a78c8" rx="2"><title>dope_003: 102.54 MiB</title></rect>
+<text x="741" y="168" font-size="10" font-family="monospace" fill="#4a78c8">102.5M</text>
+<rect x="10" y="169" width="507" height="7" fill="#3d9e6a" rx="2"><title>dope_003: 71.60 MiB</title></rect>
+<text x="521" y="176" font-size="10" font-family="monospace" fill="#3d9e6a">71.6M</text>
+<text x="6" y="192" text-anchor="end" font-size="11" font-family="monospace" fill="#888">no_004</text>
+<rect x="10" y="180" width="272" height="7" fill="#4a78c8" rx="2"><title>no_004: 38.42 MiB</title></rect>
+<text x="286" y="188" font-size="10" font-family="monospace" fill="#4a78c8">38.4M</text>
+<rect x="10" y="189" width="195" height="7" fill="#3d9e6a" rx="2"><title>no_004: 27.56 MiB</title></rect>
+<text x="209" y="196" font-size="10" font-family="monospace" fill="#3d9e6a">27.6M</text>
+<text x="6" y="212" text-anchor="end" font-size="11" font-family="monospace" fill="#888">women_007</text>
+<rect x="10" y="200" width="449" height="7" fill="#4a78c8" rx="2"><title>women_007: 63.42 MiB</title></rect>
+<text x="463" y="208" font-size="10" font-family="monospace" fill="#4a78c8">63.4M</text>
+<rect x="10" y="209" width="331" height="7" fill="#3d9e6a" rx="2"><title>women_007: 46.69 MiB</title></rect>
+<text x="345" y="216" font-size="10" font-family="monospace" fill="#3d9e6a">46.7M</text>
+<text x="6" y="232" text-anchor="end" font-size="11" font-family="monospace" fill="#888">xtal_004</text>
+<rect x="10" y="220" width="323" height="7" fill="#4a78c8" rx="2"><title>xtal_004: 45.67 MiB</title></rect>
+<text x="337" y="228" font-size="10" font-family="monospace" fill="#4a78c8">45.7M</text>
+<rect x="10" y="229" width="239" height="7" fill="#3d9e6a" rx="2"><title>xtal_004: 33.75 MiB</title></rect>
+<text x="253" y="236" font-size="10" font-family="monospace" fill="#3d9e6a">33.7M</text>
+<text x="6" y="252" text-anchor="end" font-size="11" font-family="monospace" fill="#888">no_003</text>
+<rect x="10" y="240" width="74" height="7" fill="#4a78c8" rx="2"><title>no_003: 10.55 MiB</title></rect>
+<text x="88" y="248" font-size="10" font-family="monospace" fill="#4a78c8">10.5M</text>
+<rect x="10" y="249" width="57" height="7" fill="#3d9e6a" rx="2"><title>no_003: 8.04 MiB</title></rect>
+<text x="71" y="256" font-size="10" font-family="monospace" fill="#3d9e6a">8.0M</text>
+<text x="6" y="272" text-anchor="end" font-size="11" font-family="monospace" fill="#888">xtal_004_long_fixture</text>
+<rect x="10" y="260" width="3" height="7" fill="#4a78c8" rx="2"><title>xtal_004_long_fixture: 558.3 KiB</title></rect>
+<text x="17" y="268" font-size="10" font-family="monospace" fill="#4a78c8">558.3K</text>
+<rect x="10" y="269" width="3" height="7" fill="#3d9e6a" rx="2"><title>xtal_004_long_fixture: 431.0 KiB</title></rect>
+<text x="17" y="276" font-size="10" font-family="monospace" fill="#3d9e6a">431.0K</text>
+<text x="6" y="292" text-anchor="end" font-size="11" font-family="monospace" fill="#888">stuff_002</text>
+<rect x="10" y="280" width="21" height="7" fill="#4a78c8" rx="2"><title>stuff_002: 2.99 MiB</title></rect>
+<text x="35" y="288" font-size="10" font-family="monospace" fill="#4a78c8">3.0M</text>
+<rect x="10" y="289" width="16" height="7" fill="#3d9e6a" rx="2"><title>stuff_002: 2.37 MiB</title></rect>
+<text x="30" y="296" font-size="10" font-family="monospace" fill="#3d9e6a">2.4M</text>
+<text x="6" y="312" text-anchor="end" font-size="11" font-family="monospace" fill="#888">the-wild-bunch</text>
+<rect x="10" y="300" width="318" height="7" fill="#4a78c8" rx="2"><title>the-wild-bunch: 44.89 MiB</title></rect>
+<text x="332" y="308" font-size="10" font-family="monospace" fill="#4a78c8">44.9M</text>
+<rect x="10" y="309" width="256" height="7" fill="#3d9e6a" rx="2"><title>the-wild-bunch: 36.19 MiB</title></rect>
+<text x="270" y="316" font-size="10" font-family="monospace" fill="#3d9e6a">36.2M</text>
+<text x="6" y="332" text-anchor="end" font-size="11" font-family="monospace" fill="#888">andropolis</text>
+<rect x="10" y="320" width="355" height="7" fill="#4a78c8" rx="2"><title>andropolis: 50.09 MiB</title></rect>
+<text x="369" y="328" font-size="10" font-family="monospace" fill="#4a78c8">50.1M</text>
+<rect x="10" y="329" width="292" height="7" fill="#3d9e6a" rx="2"><title>andropolis: 41.23 MiB</title></rect>
+<text x="306" y="336" font-size="10" font-family="monospace" fill="#3d9e6a">41.2M</text>
+<text x="6" y="352" text-anchor="end" font-size="11" font-family="monospace" fill="#888">astral_006</text>
+<rect x="10" y="340" width="85" height="7" fill="#4a78c8" rx="2"><title>astral_006: 12.06 MiB</title></rect>
+<text x="99" y="348" font-size="10" font-family="monospace" fill="#4a78c8">12.1M</text>
+<rect x="10" y="349" width="72" height="7" fill="#3d9e6a" rx="2"><title>astral_006: 10.20 MiB</title></rect>
+<text x="86" y="356" font-size="10" font-family="monospace" fill="#3d9e6a">10.2M</text>
+<text x="6" y="372" text-anchor="end" font-size="11" font-family="monospace" fill="#888">1337</text>
+<rect x="10" y="360" width="870" height="7" fill="#4a78c8" rx="2"><title>1337: 122.68 MiB</title></rect>
+<text x="884" y="368" font-size="10" font-family="monospace" fill="#4a78c8">122.7M</text>
+<rect x="10" y="369" width="743" height="7" fill="#3d9e6a" rx="2"><title>1337: 104.87 MiB</title></rect>
+<text x="757" y="376" font-size="10" font-family="monospace" fill="#3d9e6a">104.9M</text>
+<text x="6" y="392" text-anchor="end" font-size="11" font-family="monospace" fill="#888">astral_004</text>
+<rect x="10" y="380" width="15" height="7" fill="#4a78c8" rx="2"><title>astral_004: 2.22 MiB</title></rect>
+<text x="29" y="388" font-size="10" font-family="monospace" fill="#4a78c8">2.2M</text>
+<rect x="10" y="389" width="14" height="7" fill="#3d9e6a" rx="2"><title>astral_004: 2.02 MiB</title></rect>
+<text x="28" y="396" font-size="10" font-family="monospace" fill="#3d9e6a">2.0M</text>
+</svg>
+</div>
+<table><thead><tr><th>Capture</th><th>Resolution</th><th>Frames</th><th>M0 size</th><th>M1 size</th><th>M1/M0</th><th>M0 bytes/frame</th><th>M1 bytes/frame</th></tr></thead><tbody>
+<tr><td>drift_002</td><td>640x480</td><td>4094</td><td>2.50 MiB</td><td>148.7 KiB</td><td>5.8%</td><td>640.3</td><td>37.2</td></tr>
+<tr><td>no_001</td><td>640x480</td><td>266</td><td>334.1 KiB</td><td>112.2 KiB</td><td>33.6%</td><td>1286.3</td><td>432.0</td></tr>
+<tr><td>astral_001</td><td>720x400</td><td>291</td><td>41.1 KiB</td><td>23.0 KiB</td><td>56.1%</td><td>144.5</td><td>81.0</td></tr>
+<tr><td>drift_001</td><td>640x400</td><td>2437</td><td>33.70 MiB</td><td>19.96 MiB</td><td>59.2%</td><td>14499.9</td><td>8587.4</td></tr>
+<tr><td>stuff</td><td>640x400</td><td>3838</td><td>74.23 MiB</td><td>46.31 MiB</td><td>62.4%</td><td>20279.2</td><td>12652.1</td></tr>
+<tr><td>astral_005</td><td>640x400</td><td>876</td><td>6.93 MiB</td><td>4.75 MiB</td><td>68.6%</td><td>8293.0</td><td>5691.1</td></tr>
+<tr><td>dope_003</td><td>320x200</td><td>9832</td><td>102.54 MiB</td><td>71.60 MiB</td><td>69.8%</td><td>10935.4</td><td>7635.9</td></tr>
+<tr><td>no_004</td><td>320x200</td><td>2092</td><td>38.42 MiB</td><td>27.56 MiB</td><td>71.7%</td><td>19255.2</td><td>13813.5</td></tr>
+<tr><td>women_007</td><td>320x240</td><td>11634</td><td>63.42 MiB</td><td>46.69 MiB</td><td>73.6%</td><td>5716.4</td><td>4208.4</td></tr>
+<tr><td>xtal_004</td><td>640x400</td><td>3258</td><td>45.67 MiB</td><td>33.75 MiB</td><td>73.9%</td><td>14698.2</td><td>10861.9</td></tr>
+<tr><td>no_003</td><td>640x508</td><td>682</td><td>10.55 MiB</td><td>8.04 MiB</td><td>76.3%</td><td>16215.9</td><td>12368.2</td></tr>
+<tr><td>xtal_004_long_fixture</td><td>640x400</td><td>55</td><td>558.3 KiB</td><td>431.0 KiB</td><td>77.2%</td><td>10394.9</td><td>8025.3</td></tr>
+<tr><td>stuff_002</td><td>640x508</td><td>243</td><td>2.99 MiB</td><td>2.37 MiB</td><td>79.2%</td><td>12905.3</td><td>10219.4</td></tr>
+<tr><td>the-wild-bunch</td><td>384x272</td><td>17368</td><td>44.89 MiB</td><td>36.19 MiB</td><td>80.6%</td><td>2710.3</td><td>2184.6</td></tr>
+<tr><td>andropolis</td><td>384x272</td><td>19302</td><td>50.09 MiB</td><td>41.23 MiB</td><td>82.3%</td><td>2721.0</td><td>2239.6</td></tr>
+<tr><td>astral_006</td><td>640x480</td><td>1831</td><td>12.06 MiB</td><td>10.20 MiB</td><td>84.6%</td><td>6904.4</td><td>5840.4</td></tr>
+<tr><td>1337</td><td>384x272</td><td>50817</td><td>122.68 MiB</td><td>104.87 MiB</td><td>85.5%</td><td>2531.5</td><td>2163.9</td></tr>
+<tr><td>astral_004</td><td>800x600</td><td>715</td><td>2.22 MiB</td><td>2.02 MiB</td><td>91.1%</td><td>3252.0</td><td>2963.2</td></tr>
+</tbody></table>
+<h2>2. GOP size comparison (64, 128, 256, default)</h2>
+<p>Comparing how keyframe interval affects total file size for each capture, split by mode.</p>
+<h3>1337 (384x272)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 124.11 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">124.1M</text>
+<rect x="120" y="10" width="38" height="35" fill="#3d9e6a" rx="2"><title>M1 kf=64: 109.94 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">109.9M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=128: 123.27 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">123.3M</text>
+<rect x="210" y="11" width="38" height="34" fill="#3d9e6a" rx="2"><title>M1 kf=128: 107.39 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">107.4M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=256: 122.87 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">122.9M</text>
+<rect x="300" y="11" width="38" height="34" fill="#3d9e6a" rx="2"><title>M1 kf=256: 105.93 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">105.9M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=default: 122.68 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">122.7M</text>
+<rect x="390" y="12" width="38" height="33" fill="#3d9e6a" rx="2"><title>M1 kf=default: 104.87 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">104.9M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>124.11 MiB</td><td>+1.2%</td><td>109.94 MiB</td><td>+4.8%</td></tr>
+<tr><td>128</td><td>123.27 MiB</td><td>+0.5%</td><td>107.39 MiB</td><td>+2.4%</td></tr>
+<tr><td>256</td><td>122.87 MiB</td><td>+0.2%</td><td>105.93 MiB</td><td>+1.0%</td></tr>
+<tr><td>default</td><td>122.68 MiB</td><td>+0.0%</td><td>104.87 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>andropolis (384x272)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 50.89 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">50.9M</text>
+<rect x="120" y="12" width="38" height="33" fill="#3d9e6a" rx="2"><title>M1 kf=64: 43.00 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">43.0M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=128: 50.43 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">50.4M</text>
+<rect x="210" y="12" width="38" height="33" fill="#3d9e6a" rx="2"><title>M1 kf=128: 42.27 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">42.3M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=256: 50.20 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">50.2M</text>
+<rect x="300" y="13" width="38" height="32" fill="#3d9e6a" rx="2"><title>M1 kf=256: 41.59 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">41.6M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=default: 50.09 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">50.1M</text>
+<rect x="390" y="13" width="38" height="32" fill="#3d9e6a" rx="2"><title>M1 kf=default: 41.23 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">41.2M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>50.89 MiB</td><td>+1.6%</td><td>43.00 MiB</td><td>+4.3%</td></tr>
+<tr><td>128</td><td>50.43 MiB</td><td>+0.7%</td><td>42.27 MiB</td><td>+2.5%</td></tr>
+<tr><td>256</td><td>50.20 MiB</td><td>+0.2%</td><td>41.59 MiB</td><td>+0.9%</td></tr>
+<tr><td>default</td><td>50.09 MiB</td><td>+0.0%</td><td>41.23 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>astral_001 (720x400)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 77.2 KiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">77.2K</text>
+<rect x="120" y="29" width="38" height="16" fill="#3d9e6a" rx="2"><title>M1 kf=64: 32.4 KiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">32.4K</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="15" width="38" height="30" fill="#4a78c8" rx="2"><title>M0 kf=128: 59.7 KiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">59.7K</text>
+<rect x="210" y="31" width="38" height="14" fill="#3d9e6a" rx="2"><title>M1 kf=128: 28.0 KiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">28.0K</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="19" width="38" height="26" fill="#4a78c8" rx="2"><title>M0 kf=256: 51.2 KiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">51.2K</text>
+<rect x="300" y="32" width="38" height="13" fill="#3d9e6a" rx="2"><title>M1 kf=256: 25.6 KiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">25.6K</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="24" width="38" height="21" fill="#4a78c8" rx="2"><title>M0 kf=default: 41.1 KiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">41.1K</text>
+<rect x="390" y="34" width="38" height="11" fill="#3d9e6a" rx="2"><title>M1 kf=default: 23.0 KiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">23.0K</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>77.2 KiB</td><td>+88.0%</td><td>32.4 KiB</td><td>+40.9%</td></tr>
+<tr><td>128</td><td>59.7 KiB</td><td>+45.4%</td><td>28.0 KiB</td><td>+21.7%</td></tr>
+<tr><td>256</td><td>51.2 KiB</td><td>+24.7%</td><td>25.6 KiB</td><td>+11.1%</td></tr>
+<tr><td>default</td><td>41.1 KiB</td><td>+0.0%</td><td>23.0 KiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>astral_004 (800x600)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 6.44 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">6.4M</text>
+<rect x="120" y="9" width="38" height="36" fill="#3d9e6a" rx="2"><title>M1 kf=64: 5.87 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">5.9M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="21" width="38" height="24" fill="#4a78c8" rx="2"><title>M0 kf=128: 3.90 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">3.9M</text>
+<rect x="210" y="23" width="38" height="22" fill="#3d9e6a" rx="2"><title>M1 kf=128: 3.56 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">3.6M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="29" width="38" height="16" fill="#4a78c8" rx="2"><title>M0 kf=256: 2.64 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">2.6M</text>
+<rect x="300" y="31" width="38" height="14" fill="#3d9e6a" rx="2"><title>M1 kf=256: 2.40 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">2.4M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="32" width="38" height="13" fill="#4a78c8" rx="2"><title>M0 kf=default: 2.22 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">2.2M</text>
+<rect x="390" y="33" width="38" height="12" fill="#3d9e6a" rx="2"><title>M1 kf=default: 2.02 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">2.0M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>6.44 MiB</td><td>+190.2%</td><td>5.87 MiB</td><td>+190.3%</td></tr>
+<tr><td>128</td><td>3.90 MiB</td><td>+76.1%</td><td>3.56 MiB</td><td>+76.1%</td></tr>
+<tr><td>256</td><td>2.64 MiB</td><td>+19.0%</td><td>2.40 MiB</td><td>+19.0%</td></tr>
+<tr><td>default</td><td>2.22 MiB</td><td>+0.0%</td><td>2.02 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>astral_005 (640x400)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 7.27 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">7.3M</text>
+<rect x="120" y="15" width="38" height="30" fill="#3d9e6a" rx="2"><title>M1 kf=64: 5.59 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">5.6M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="7" width="38" height="38" fill="#4a78c8" rx="2"><title>M0 kf=128: 7.05 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">7.1M</text>
+<rect x="210" y="16" width="38" height="29" fill="#3d9e6a" rx="2"><title>M1 kf=128: 5.27 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">5.3M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="7" width="38" height="38" fill="#4a78c8" rx="2"><title>M0 kf=256: 6.98 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">7.0M</text>
+<rect x="300" y="18" width="38" height="27" fill="#3d9e6a" rx="2"><title>M1 kf=256: 4.95 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">4.9M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="7" width="38" height="38" fill="#4a78c8" rx="2"><title>M0 kf=default: 6.93 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">6.9M</text>
+<rect x="390" y="19" width="38" height="26" fill="#3d9e6a" rx="2"><title>M1 kf=default: 4.75 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">4.8M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>7.27 MiB</td><td>+4.9%</td><td>5.59 MiB</td><td>+17.5%</td></tr>
+<tr><td>128</td><td>7.05 MiB</td><td>+1.8%</td><td>5.27 MiB</td><td>+10.9%</td></tr>
+<tr><td>256</td><td>6.98 MiB</td><td>+0.7%</td><td>4.95 MiB</td><td>+4.0%</td></tr>
+<tr><td>default</td><td>6.93 MiB</td><td>+0.0%</td><td>4.75 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>astral_006 (640x480)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 16.16 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">16.2M</text>
+<rect x="120" y="12" width="38" height="33" fill="#3d9e6a" rx="2"><title>M1 kf=64: 13.69 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">13.7M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="11" width="38" height="34" fill="#4a78c8" rx="2"><title>M0 kf=128: 13.84 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">13.8M</text>
+<rect x="210" y="17" width="38" height="28" fill="#3d9e6a" rx="2"><title>M1 kf=128: 11.71 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">11.7M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="14" width="38" height="31" fill="#4a78c8" rx="2"><title>M0 kf=256: 12.67 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">12.7M</text>
+<rect x="300" y="19" width="38" height="26" fill="#3d9e6a" rx="2"><title>M1 kf=256: 10.73 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">10.7M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="16" width="38" height="29" fill="#4a78c8" rx="2"><title>M0 kf=default: 12.06 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">12.1M</text>
+<rect x="390" y="20" width="38" height="25" fill="#3d9e6a" rx="2"><title>M1 kf=default: 10.20 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">10.2M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>16.16 MiB</td><td>+34.1%</td><td>13.69 MiB</td><td>+34.3%</td></tr>
+<tr><td>128</td><td>13.84 MiB</td><td>+14.8%</td><td>11.71 MiB</td><td>+14.8%</td></tr>
+<tr><td>256</td><td>12.67 MiB</td><td>+5.1%</td><td>10.73 MiB</td><td>+5.2%</td></tr>
+<tr><td>default</td><td>12.06 MiB</td><td>+0.0%</td><td>10.20 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>dope_003 (320x200)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 105.30 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">105.3M</text>
+<rect x="120" y="16" width="38" height="29" fill="#3d9e6a" rx="2"><title>M1 kf=64: 76.93 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">76.9M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=128: 103.76 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">103.8M</text>
+<rect x="210" y="17" width="38" height="28" fill="#3d9e6a" rx="2"><title>M1 kf=128: 74.18 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">74.2M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=256: 102.97 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">103.0M</text>
+<rect x="300" y="18" width="38" height="27" fill="#3d9e6a" rx="2"><title>M1 kf=256: 72.57 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">72.6M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="7" width="38" height="38" fill="#4a78c8" rx="2"><title>M0 kf=default: 102.54 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">102.5M</text>
+<rect x="390" y="18" width="38" height="27" fill="#3d9e6a" rx="2"><title>M1 kf=default: 71.60 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">71.6M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>105.30 MiB</td><td>+2.7%</td><td>76.93 MiB</td><td>+7.4%</td></tr>
+<tr><td>128</td><td>103.76 MiB</td><td>+1.2%</td><td>74.18 MiB</td><td>+3.6%</td></tr>
+<tr><td>256</td><td>102.97 MiB</td><td>+0.4%</td><td>72.57 MiB</td><td>+1.4%</td></tr>
+<tr><td>default</td><td>102.54 MiB</td><td>+0.0%</td><td>71.60 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>drift_001 (640x400)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 33.86 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">33.9M</text>
+<rect x="120" y="21" width="38" height="24" fill="#3d9e6a" rx="2"><title>M1 kf=64: 20.78 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">20.8M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=128: 33.76 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">33.8M</text>
+<rect x="210" y="22" width="38" height="23" fill="#3d9e6a" rx="2"><title>M1 kf=128: 20.31 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">20.3M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=256: 33.73 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">33.7M</text>
+<rect x="300" y="22" width="38" height="23" fill="#3d9e6a" rx="2"><title>M1 kf=256: 20.07 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">20.1M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=default: 33.70 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">33.7M</text>
+<rect x="390" y="22" width="38" height="23" fill="#3d9e6a" rx="2"><title>M1 kf=default: 19.96 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">20.0M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>33.86 MiB</td><td>+0.5%</td><td>20.78 MiB</td><td>+4.1%</td></tr>
+<tr><td>128</td><td>33.76 MiB</td><td>+0.2%</td><td>20.31 MiB</td><td>+1.8%</td></tr>
+<tr><td>256</td><td>33.73 MiB</td><td>+0.1%</td><td>20.07 MiB</td><td>+0.6%</td></tr>
+<tr><td>default</td><td>33.70 MiB</td><td>+0.0%</td><td>19.96 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>drift_002 (640x480)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 2.76 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">2.8M</text>
+<rect x="120" y="41" width="38" height="4" fill="#3d9e6a" rx="2"><title>M1 kf=64: 315.0 KiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">315.0K</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="8" width="38" height="37" fill="#4a78c8" rx="2"><title>M0 kf=128: 2.61 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">2.6M</text>
+<rect x="210" y="42" width="38" height="3" fill="#3d9e6a" rx="2"><title>M1 kf=128: 221.3 KiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">221.3K</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="9" width="38" height="36" fill="#4a78c8" rx="2"><title>M0 kf=256: 2.54 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">2.5M</text>
+<rect x="300" y="43" width="38" height="2" fill="#3d9e6a" rx="2"><title>M1 kf=256: 175.8 KiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">175.8K</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="9" width="38" height="36" fill="#4a78c8" rx="2"><title>M0 kf=default: 2.50 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">2.5M</text>
+<rect x="390" y="43" width="38" height="2" fill="#3d9e6a" rx="2"><title>M1 kf=default: 148.7 KiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">148.7K</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>2.76 MiB</td><td>+10.5%</td><td>315.0 KiB</td><td>+111.9%</td></tr>
+<tr><td>128</td><td>2.61 MiB</td><td>+4.4%</td><td>221.3 KiB</td><td>+48.8%</td></tr>
+<tr><td>256</td><td>2.54 MiB</td><td>+1.5%</td><td>175.8 KiB</td><td>+18.3%</td></tr>
+<tr><td>default</td><td>2.50 MiB</td><td>+0.0%</td><td>148.7 KiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>no_001 (640x480)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 370.9 KiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">370.9K</text>
+<rect x="120" y="32" width="38" height="13" fill="#3d9e6a" rx="2"><title>M1 kf=64: 129.7 KiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">129.7K</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="7" width="38" height="38" fill="#4a78c8" rx="2"><title>M0 kf=128: 352.7 KiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">352.7K</text>
+<rect x="210" y="32" width="38" height="13" fill="#3d9e6a" rx="2"><title>M1 kf=128: 122.0 KiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">122.0K</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="9" width="38" height="36" fill="#4a78c8" rx="2"><title>M0 kf=256: 342.6 KiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">342.6K</text>
+<rect x="300" y="33" width="38" height="12" fill="#3d9e6a" rx="2"><title>M1 kf=256: 115.0 KiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">115.0K</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="9" width="38" height="36" fill="#4a78c8" rx="2"><title>M0 kf=default: 334.1 KiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">334.1K</text>
+<rect x="390" y="33" width="38" height="12" fill="#3d9e6a" rx="2"><title>M1 kf=default: 112.2 KiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">112.2K</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>370.9 KiB</td><td>+11.0%</td><td>129.7 KiB</td><td>+15.6%</td></tr>
+<tr><td>128</td><td>352.7 KiB</td><td>+5.6%</td><td>122.0 KiB</td><td>+8.7%</td></tr>
+<tr><td>256</td><td>342.6 KiB</td><td>+2.5%</td><td>115.0 KiB</td><td>+2.5%</td></tr>
+<tr><td>default</td><td>334.1 KiB</td><td>+0.0%</td><td>112.2 KiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>no_003 (640x508)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 11.43 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">11.4M</text>
+<rect x="120" y="15" width="38" height="30" fill="#3d9e6a" rx="2"><title>M1 kf=64: 8.82 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">8.8M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="7" width="38" height="38" fill="#4a78c8" rx="2"><title>M0 kf=128: 10.97 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">11.0M</text>
+<rect x="210" y="16" width="38" height="29" fill="#3d9e6a" rx="2"><title>M1 kf=128: 8.41 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">8.4M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="8" width="38" height="37" fill="#4a78c8" rx="2"><title>M0 kf=256: 10.66 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">10.7M</text>
+<rect x="300" y="17" width="38" height="28" fill="#3d9e6a" rx="2"><title>M1 kf=256: 8.14 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">8.1M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="9" width="38" height="36" fill="#4a78c8" rx="2"><title>M0 kf=default: 10.55 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">10.5M</text>
+<rect x="390" y="17" width="38" height="28" fill="#3d9e6a" rx="2"><title>M1 kf=default: 8.04 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">8.0M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>11.43 MiB</td><td>+8.4%</td><td>8.82 MiB</td><td>+9.6%</td></tr>
+<tr><td>128</td><td>10.97 MiB</td><td>+4.0%</td><td>8.41 MiB</td><td>+4.6%</td></tr>
+<tr><td>256</td><td>10.66 MiB</td><td>+1.1%</td><td>8.14 MiB</td><td>+1.2%</td></tr>
+<tr><td>default</td><td>10.55 MiB</td><td>+0.0%</td><td>8.04 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>no_004 (320x200)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 38.87 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">38.9M</text>
+<rect x="120" y="16" width="38" height="29" fill="#3d9e6a" rx="2"><title>M1 kf=64: 28.79 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">28.8M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=128: 38.61 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">38.6M</text>
+<rect x="210" y="17" width="38" height="28" fill="#3d9e6a" rx="2"><title>M1 kf=128: 28.02 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">28.0M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=256: 38.49 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">38.5M</text>
+<rect x="300" y="17" width="38" height="28" fill="#3d9e6a" rx="2"><title>M1 kf=256: 27.73 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">27.7M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=default: 38.42 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">38.4M</text>
+<rect x="390" y="17" width="38" height="28" fill="#3d9e6a" rx="2"><title>M1 kf=default: 27.56 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">27.6M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>38.87 MiB</td><td>+1.2%</td><td>28.79 MiB</td><td>+4.5%</td></tr>
+<tr><td>128</td><td>38.61 MiB</td><td>+0.5%</td><td>28.02 MiB</td><td>+1.7%</td></tr>
+<tr><td>256</td><td>38.49 MiB</td><td>+0.2%</td><td>27.73 MiB</td><td>+0.6%</td></tr>
+<tr><td>default</td><td>38.42 MiB</td><td>+0.0%</td><td>27.56 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>stuff (640x400)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 76.20 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">76.2M</text>
+<rect x="120" y="20" width="38" height="25" fill="#3d9e6a" rx="2"><title>M1 kf=64: 49.46 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">49.5M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=128: 75.02 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">75.0M</text>
+<rect x="210" y="21" width="38" height="24" fill="#3d9e6a" rx="2"><title>M1 kf=128: 47.62 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">47.6M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=256: 74.47 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">74.5M</text>
+<rect x="300" y="21" width="38" height="24" fill="#3d9e6a" rx="2"><title>M1 kf=256: 46.72 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">46.7M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="7" width="38" height="38" fill="#4a78c8" rx="2"><title>M0 kf=default: 74.23 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">74.2M</text>
+<rect x="390" y="21" width="38" height="24" fill="#3d9e6a" rx="2"><title>M1 kf=default: 46.31 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">46.3M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>76.20 MiB</td><td>+2.7%</td><td>49.46 MiB</td><td>+6.8%</td></tr>
+<tr><td>128</td><td>75.02 MiB</td><td>+1.1%</td><td>47.62 MiB</td><td>+2.8%</td></tr>
+<tr><td>256</td><td>74.47 MiB</td><td>+0.3%</td><td>46.72 MiB</td><td>+0.9%</td></tr>
+<tr><td>default</td><td>74.23 MiB</td><td>+0.0%</td><td>46.31 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>stuff_002 (640x508)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 3.07 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">3.1M</text>
+<rect x="120" y="14" width="38" height="31" fill="#3d9e6a" rx="2"><title>M1 kf=64: 2.42 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">2.4M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=128: 3.05 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">3.0M</text>
+<rect x="210" y="14" width="38" height="31" fill="#3d9e6a" rx="2"><title>M1 kf=128: 2.40 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">2.4M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="7" width="38" height="38" fill="#4a78c8" rx="2"><title>M0 kf=256: 2.99 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">3.0M</text>
+<rect x="300" y="15" width="38" height="30" fill="#3d9e6a" rx="2"><title>M1 kf=256: 2.37 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">2.4M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="7" width="38" height="38" fill="#4a78c8" rx="2"><title>M0 kf=default: 2.99 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">3.0M</text>
+<rect x="390" y="15" width="38" height="30" fill="#3d9e6a" rx="2"><title>M1 kf=default: 2.37 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">2.4M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>3.07 MiB</td><td>+2.6%</td><td>2.42 MiB</td><td>+2.2%</td></tr>
+<tr><td>128</td><td>3.05 MiB</td><td>+2.0%</td><td>2.40 MiB</td><td>+1.2%</td></tr>
+<tr><td>256</td><td>2.99 MiB</td><td>+0.0%</td><td>2.37 MiB</td><td>+0.0%</td></tr>
+<tr><td>default</td><td>2.99 MiB</td><td>+0.0%</td><td>2.37 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>the-wild-bunch (384x272)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 45.35 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">45.4M</text>
+<rect x="120" y="11" width="38" height="34" fill="#3d9e6a" rx="2"><title>M1 kf=64: 39.01 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">39.0M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=128: 45.09 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">45.1M</text>
+<rect x="210" y="12" width="38" height="33" fill="#3d9e6a" rx="2"><title>M1 kf=128: 38.13 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">38.1M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=256: 44.96 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">45.0M</text>
+<rect x="300" y="13" width="38" height="32" fill="#3d9e6a" rx="2"><title>M1 kf=256: 37.36 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">37.4M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=default: 44.89 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">44.9M</text>
+<rect x="390" y="14" width="38" height="31" fill="#3d9e6a" rx="2"><title>M1 kf=default: 36.19 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">36.2M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>45.35 MiB</td><td>+1.0%</td><td>39.01 MiB</td><td>+7.8%</td></tr>
+<tr><td>128</td><td>45.09 MiB</td><td>+0.4%</td><td>38.13 MiB</td><td>+5.4%</td></tr>
+<tr><td>256</td><td>44.96 MiB</td><td>+0.2%</td><td>37.36 MiB</td><td>+3.2%</td></tr>
+<tr><td>default</td><td>44.89 MiB</td><td>+0.0%</td><td>36.19 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>women_007 (320x240)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 71.25 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">71.2M</text>
+<rect x="120" y="13" width="38" height="32" fill="#3d9e6a" rx="2"><title>M1 kf=64: 57.40 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">57.4M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="8" width="38" height="37" fill="#4a78c8" rx="2"><title>M0 kf=128: 66.79 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">66.8M</text>
+<rect x="210" y="16" width="38" height="29" fill="#3d9e6a" rx="2"><title>M1 kf=128: 51.88 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">51.9M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="9" width="38" height="36" fill="#4a78c8" rx="2"><title>M0 kf=256: 64.40 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">64.4M</text>
+<rect x="300" y="18" width="38" height="27" fill="#3d9e6a" rx="2"><title>M1 kf=256: 48.46 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">48.5M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="10" width="38" height="35" fill="#4a78c8" rx="2"><title>M0 kf=default: 63.42 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">63.4M</text>
+<rect x="390" y="19" width="38" height="26" fill="#3d9e6a" rx="2"><title>M1 kf=default: 46.69 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">46.7M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>71.25 MiB</td><td>+12.3%</td><td>57.40 MiB</td><td>+22.9%</td></tr>
+<tr><td>128</td><td>66.79 MiB</td><td>+5.3%</td><td>51.88 MiB</td><td>+11.1%</td></tr>
+<tr><td>256</td><td>64.40 MiB</td><td>+1.5%</td><td>48.46 MiB</td><td>+3.8%</td></tr>
+<tr><td>default</td><td>63.42 MiB</td><td>+0.0%</td><td>46.69 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>xtal_004 (640x400)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 46.38 MiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">46.4M</text>
+<rect x="120" y="15" width="38" height="30" fill="#3d9e6a" rx="2"><title>M1 kf=64: 35.92 MiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">35.9M</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=128: 45.98 MiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">46.0M</text>
+<rect x="210" y="15" width="38" height="30" fill="#3d9e6a" rx="2"><title>M1 kf=128: 34.94 MiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">34.9M</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=256: 45.77 MiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">45.8M</text>
+<rect x="300" y="16" width="38" height="29" fill="#3d9e6a" rx="2"><title>M1 kf=256: 34.31 MiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">34.3M</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="6" width="38" height="39" fill="#4a78c8" rx="2"><title>M0 kf=default: 45.67 MiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">45.7M</text>
+<rect x="390" y="16" width="38" height="29" fill="#3d9e6a" rx="2"><title>M1 kf=default: 33.75 MiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">33.7M</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>46.38 MiB</td><td>+1.6%</td><td>35.92 MiB</td><td>+6.4%</td></tr>
+<tr><td>128</td><td>45.98 MiB</td><td>+0.7%</td><td>34.94 MiB</td><td>+3.5%</td></tr>
+<tr><td>256</td><td>45.77 MiB</td><td>+0.2%</td><td>34.31 MiB</td><td>+1.7%</td></tr>
+<tr><td>default</td><td>45.67 MiB</td><td>+0.0%</td><td>33.75 MiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h3>xtal_004_long_fixture (640x400)</h3>
+<svg viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="120" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">64</text>
+<rect x="80" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=64: 558.3 KiB</title></rect>
+<text x="80" y="57" font-size="9" font-family="monospace" fill="#4a78c8">558.3K</text>
+<rect x="120" y="15" width="38" height="30" fill="#3d9e6a" rx="2"><title>M1 kf=64: 431.0 KiB</title></rect>
+<text x="120" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">431.0K</text>
+<text x="210" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">128</text>
+<rect x="170" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=128: 558.3 KiB</title></rect>
+<text x="170" y="57" font-size="9" font-family="monospace" fill="#4a78c8">558.3K</text>
+<rect x="210" y="15" width="38" height="30" fill="#3d9e6a" rx="2"><title>M1 kf=128: 431.0 KiB</title></rect>
+<text x="210" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">431.0K</text>
+<text x="300" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">256</text>
+<rect x="260" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=256: 558.3 KiB</title></rect>
+<text x="260" y="57" font-size="9" font-family="monospace" fill="#4a78c8">558.3K</text>
+<rect x="300" y="15" width="38" height="30" fill="#3d9e6a" rx="2"><title>M1 kf=256: 431.0 KiB</title></rect>
+<text x="300" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">431.0K</text>
+<text x="390" y="20" text-anchor="middle" font-size="11" font-family="monospace" fill="#888">default</text>
+<rect x="350" y="5" width="38" height="40" fill="#4a78c8" rx="2"><title>M0 kf=default: 558.3 KiB</title></rect>
+<text x="350" y="57" font-size="9" font-family="monospace" fill="#4a78c8">558.3K</text>
+<rect x="390" y="15" width="38" height="30" fill="#3d9e6a" rx="2"><title>M1 kf=default: 431.0 KiB</title></rect>
+<text x="390" y="57" font-size="9" font-family="monospace" fill="#3d9e6a">431.0K</text>
+<rect x="4" y="22" width="10" height="10" fill="#4a78c8" rx="1"/>
+<text x="18" y="31" font-size="10" font-family="monospace" fill="#888">M0 (zlib)</text>
+<rect x="80" y="22" width="10" height="10" fill="#3d9e6a" rx="1"/>
+<text x="94" y="31" font-size="10" font-family="monospace" fill="#888">M1 (zstd)</text>
+</svg>
+<table><thead><tr><th>GOP size</th><th>M0 size</th><th>M0 Δ vs default</th><th>M1 size</th><th>M1 Δ vs default</th></tr></thead><tbody>
+<tr><td>64</td><td>558.3 KiB</td><td>+0.0%</td><td>431.0 KiB</td><td>+0.0%</td></tr>
+<tr><td>128</td><td>558.3 KiB</td><td>+0.0%</td><td>431.0 KiB</td><td>+0.0%</td></tr>
+<tr><td>256</td><td>558.3 KiB</td><td>+0.0%</td><td>431.0 KiB</td><td>+0.0%</td></tr>
+<tr><td>default</td><td>558.3 KiB</td><td>+0.0%</td><td>431.0 KiB</td><td>+0.0%</td></tr>
+</tbody></table>
+<h2>3. FLAC vs Opus audio (M1, default GOP)</h2>
+<p>Opus reduces total file size to <strong>83.5%</strong> of FLAC on average across 18 captures.</p>
+<div class="chart-container">
+<svg viewBox="0 0 900 440" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;max-width:900px;background:#ffffff08;border:1px solid #8884;border-radius:4px;margin:0.5rem 0;">
+<text x="450" y="20" text-anchor="middle" font-size="14" font-weight="600" fill="#666">FLAC (blue) vs Opus @ 160kbps (green) — M1 total file size</text>
+<text x="6" y="52" text-anchor="end" font-size="11" font-family="monospace" fill="#888">1337</text>
+<rect x="10" y="40" width="870" height="7" fill="#4a78c8" rx="2"><title>1337: 104.87 MiB</title></rect>
+<text x="884" y="48" font-size="10" font-family="monospace" fill="#4a78c8">104.9M</text>
+<rect x="10" y="49" width="304" height="7" fill="#3d9e6a" rx="2"><title>1337: 36.74 MiB</title></rect>
+<text x="318" y="56" font-size="10" font-family="monospace" fill="#3d9e6a">36.7M</text>
+<text x="6" y="72" text-anchor="end" font-size="11" font-family="monospace" fill="#888">the-wild-bunch</text>
+<rect x="10" y="60" width="300" height="7" fill="#4a78c8" rx="2"><title>the-wild-bunch: 36.19 MiB</title></rect>
+<text x="314" y="68" font-size="10" font-family="monospace" fill="#4a78c8">36.2M</text>
+<rect x="10" y="69" width="119" height="7" fill="#3d9e6a" rx="2"><title>the-wild-bunch: 14.46 MiB</title></rect>
+<text x="133" y="76" font-size="10" font-family="monospace" fill="#3d9e6a">14.5M</text>
+<text x="6" y="92" text-anchor="end" font-size="11" font-family="monospace" fill="#888">andropolis</text>
+<rect x="10" y="80" width="342" height="7" fill="#4a78c8" rx="2"><title>andropolis: 41.23 MiB</title></rect>
+<text x="356" y="88" font-size="10" font-family="monospace" fill="#4a78c8">41.2M</text>
+<rect x="10" y="89" width="164" height="7" fill="#3d9e6a" rx="2"><title>andropolis: 19.83 MiB</title></rect>
+<text x="178" y="96" font-size="10" font-family="monospace" fill="#3d9e6a">19.8M</text>
+<text x="6" y="112" text-anchor="end" font-size="11" font-family="monospace" fill="#888">astral_004</text>
+<rect x="10" y="100" width="16" height="7" fill="#4a78c8" rx="2"><title>astral_004: 2.02 MiB</title></rect>
+<text x="30" y="108" font-size="10" font-family="monospace" fill="#4a78c8">2.0M</text>
+<rect x="10" y="109" width="9" height="7" fill="#3d9e6a" rx="2"><title>astral_004: 1.20 MiB</title></rect>
+<text x="23" y="116" font-size="10" font-family="monospace" fill="#3d9e6a">1.2M</text>
+<text x="6" y="132" text-anchor="end" font-size="11" font-family="monospace" fill="#888">astral_005</text>
+<rect x="10" y="120" width="39" height="7" fill="#4a78c8" rx="2"><title>astral_005: 4.75 MiB</title></rect>
+<text x="53" y="128" font-size="10" font-family="monospace" fill="#4a78c8">4.8M</text>
+<rect x="10" y="129" width="28" height="7" fill="#3d9e6a" rx="2"><title>astral_005: 3.46 MiB</title></rect>
+<text x="42" y="136" font-size="10" font-family="monospace" fill="#3d9e6a">3.5M</text>
+<text x="6" y="152" text-anchor="end" font-size="11" font-family="monospace" fill="#888">astral_006</text>
+<rect x="10" y="140" width="84" height="7" fill="#4a78c8" rx="2"><title>astral_006: 10.20 MiB</title></rect>
+<text x="98" y="148" font-size="10" font-family="monospace" fill="#4a78c8">10.2M</text>
+<rect x="10" y="149" width="72" height="7" fill="#3d9e6a" rx="2"><title>astral_006: 8.74 MiB</title></rect>
+<text x="86" y="156" font-size="10" font-family="monospace" fill="#3d9e6a">8.7M</text>
+<text x="6" y="172" text-anchor="end" font-size="11" font-family="monospace" fill="#888">drift_002</text>
+<rect x="10" y="160" width="3" height="7" fill="#4a78c8" rx="2"><title>drift_002: 148.7 KiB</title></rect>
+<text x="17" y="168" font-size="10" font-family="monospace" fill="#4a78c8">148.7K</text>
+<rect x="10" y="169" width="3" height="7" fill="#3d9e6a" rx="2"><title>drift_002: 135.0 KiB</title></rect>
+<text x="17" y="176" font-size="10" font-family="monospace" fill="#3d9e6a">135.0K</text>
+<text x="6" y="192" text-anchor="end" font-size="11" font-family="monospace" fill="#888">dope_003</text>
+<rect x="10" y="180" width="593" height="7" fill="#4a78c8" rx="2"><title>dope_003: 71.60 MiB</title></rect>
+<text x="607" y="188" font-size="10" font-family="monospace" fill="#4a78c8">71.6M</text>
+<rect x="10" y="189" width="539" height="7" fill="#3d9e6a" rx="2"><title>dope_003: 65.00 MiB</title></rect>
+<text x="553" y="196" font-size="10" font-family="monospace" fill="#3d9e6a">65.0M</text>
+<text x="6" y="212" text-anchor="end" font-size="11" font-family="monospace" fill="#888">xtal_004</text>
+<rect x="10" y="200" width="279" height="7" fill="#4a78c8" rx="2"><title>xtal_004: 33.75 MiB</title></rect>
+<text x="293" y="208" font-size="10" font-family="monospace" fill="#4a78c8">33.7M</text>
+<rect x="10" y="209" width="261" height="7" fill="#3d9e6a" rx="2"><title>xtal_004: 31.50 MiB</title></rect>
+<text x="275" y="216" font-size="10" font-family="monospace" fill="#3d9e6a">31.5M</text>
+<text x="6" y="232" text-anchor="end" font-size="11" font-family="monospace" fill="#888">no_003</text>
+<rect x="10" y="220" width="66" height="7" fill="#4a78c8" rx="2"><title>no_003: 8.04 MiB</title></rect>
+<text x="80" y="228" font-size="10" font-family="monospace" fill="#4a78c8">8.0M</text>
+<rect x="10" y="229" width="63" height="7" fill="#3d9e6a" rx="2"><title>no_003: 7.68 MiB</title></rect>
+<text x="77" y="236" font-size="10" font-family="monospace" fill="#3d9e6a">7.7M</text>
+<text x="6" y="252" text-anchor="end" font-size="11" font-family="monospace" fill="#888">xtal_004_long_fixture</text>
+<rect x="10" y="240" width="3" height="7" fill="#4a78c8" rx="2"><title>xtal_004_long_fixture: 431.0 KiB</title></rect>
+<text x="17" y="248" font-size="10" font-family="monospace" fill="#4a78c8">431.0K</text>
+<rect x="10" y="249" width="3" height="7" fill="#3d9e6a" rx="2"><title>xtal_004_long_fixture: 412.0 KiB</title></rect>
+<text x="17" y="256" font-size="10" font-family="monospace" fill="#3d9e6a">412.0K</text>
+<text x="6" y="272" text-anchor="end" font-size="11" font-family="monospace" fill="#888">astral_001</text>
+<rect x="10" y="260" width="3" height="7" fill="#4a78c8" rx="2"><title>astral_001: 23.0 KiB</title></rect>
+<text x="17" y="268" font-size="10" font-family="monospace" fill="#4a78c8">23.0K</text>
+<rect x="10" y="269" width="3" height="7" fill="#3d9e6a" rx="2"><title>astral_001: 22.2 KiB</title></rect>
+<text x="17" y="276" font-size="10" font-family="monospace" fill="#3d9e6a">22.2K</text>
+<text x="6" y="292" text-anchor="end" font-size="11" font-family="monospace" fill="#888">no_001</text>
+<rect x="10" y="280" width="3" height="7" fill="#4a78c8" rx="2"><title>no_001: 112.2 KiB</title></rect>
+<text x="17" y="288" font-size="10" font-family="monospace" fill="#4a78c8">112.2K</text>
+<rect x="10" y="289" width="3" height="7" fill="#3d9e6a" rx="2"><title>no_001: 111.4 KiB</title></rect>
+<text x="17" y="296" font-size="10" font-family="monospace" fill="#3d9e6a">111.4K</text>
+<text x="6" y="312" text-anchor="end" font-size="11" font-family="monospace" fill="#888">stuff_002</text>
+<rect x="10" y="300" width="19" height="7" fill="#4a78c8" rx="2"><title>stuff_002: 2.37 MiB</title></rect>
+<text x="33" y="308" font-size="10" font-family="monospace" fill="#4a78c8">2.4M</text>
+<rect x="10" y="309" width="19" height="7" fill="#3d9e6a" rx="2"><title>stuff_002: 2.37 MiB</title></rect>
+<text x="33" y="316" font-size="10" font-family="monospace" fill="#3d9e6a">2.4M</text>
+<text x="6" y="332" text-anchor="end" font-size="11" font-family="monospace" fill="#888">drift_001</text>
+<rect x="10" y="320" width="165" height="7" fill="#4a78c8" rx="2"><title>drift_001: 19.96 MiB</title></rect>
+<text x="179" y="328" font-size="10" font-family="monospace" fill="#4a78c8">20.0M</text>
+<rect x="10" y="329" width="165" height="7" fill="#3d9e6a" rx="2"><title>drift_001: 19.95 MiB</title></rect>
+<text x="179" y="336" font-size="10" font-family="monospace" fill="#3d9e6a">20.0M</text>
+<text x="6" y="352" text-anchor="end" font-size="11" font-family="monospace" fill="#888">stuff</text>
+<rect x="10" y="340" width="384" height="7" fill="#4a78c8" rx="2"><title>stuff: 46.31 MiB</title></rect>
+<text x="398" y="348" font-size="10" font-family="monospace" fill="#4a78c8">46.3M</text>
+<rect x="10" y="349" width="384" height="7" fill="#3d9e6a" rx="2"><title>stuff: 46.30 MiB</title></rect>
+<text x="398" y="356" font-size="10" font-family="monospace" fill="#3d9e6a">46.3M</text>
+<text x="6" y="372" text-anchor="end" font-size="11" font-family="monospace" fill="#888">no_004</text>
+<rect x="10" y="360" width="228" height="7" fill="#4a78c8" rx="2"><title>no_004: 27.56 MiB</title></rect>
+<text x="242" y="368" font-size="10" font-family="monospace" fill="#4a78c8">27.6M</text>
+<rect x="10" y="369" width="228" height="7" fill="#3d9e6a" rx="2"><title>no_004: 27.56 MiB</title></rect>
+<text x="242" y="376" font-size="10" font-family="monospace" fill="#3d9e6a">27.6M</text>
+<text x="6" y="392" text-anchor="end" font-size="11" font-family="monospace" fill="#888">women_007</text>
+<rect x="10" y="380" width="387" height="7" fill="#4a78c8" rx="2"><title>women_007: 46.69 MiB</title></rect>
+<text x="401" y="388" font-size="10" font-family="monospace" fill="#4a78c8">46.7M</text>
+<rect x="10" y="389" width="387" height="7" fill="#3d9e6a" rx="2"><title>women_007: 46.69 MiB</title></rect>
+<text x="401" y="396" font-size="10" font-family="monospace" fill="#3d9e6a">46.7M</text>
+</svg>
+</div>
+<table><thead><tr><th>Capture</th><th>Resolution</th><th>FLAC size</th><th>Opus size</th><th>Opus/FLAC</th><th>Savings</th></tr></thead><tbody>
+<tr><td>1337</td><td>384x272</td><td>104.87 MiB</td><td>36.74 MiB</td><td>35.0%</td><td>68.12 MiB</td></tr>
+<tr><td>the-wild-bunch</td><td>384x272</td><td>36.19 MiB</td><td>14.46 MiB</td><td>40.0%</td><td>21.73 MiB</td></tr>
+<tr><td>andropolis</td><td>384x272</td><td>41.23 MiB</td><td>19.83 MiB</td><td>48.1%</td><td>21.40 MiB</td></tr>
+<tr><td>astral_004</td><td>800x600</td><td>2.02 MiB</td><td>1.20 MiB</td><td>59.6%</td><td>835.8 KiB</td></tr>
+<tr><td>astral_005</td><td>640x400</td><td>4.75 MiB</td><td>3.46 MiB</td><td>72.8%</td><td>1.29 MiB</td></tr>
+<tr><td>astral_006</td><td>640x480</td><td>10.20 MiB</td><td>8.74 MiB</td><td>85.7%</td><td>1.45 MiB</td></tr>
+<tr><td>drift_002</td><td>640x480</td><td>148.7 KiB</td><td>135.0 KiB</td><td>90.8%</td><td>13.7 KiB</td></tr>
+<tr><td>dope_003</td><td>320x200</td><td>71.60 MiB</td><td>65.00 MiB</td><td>90.8%</td><td>6.60 MiB</td></tr>
+<tr><td>xtal_004</td><td>640x400</td><td>33.75 MiB</td><td>31.50 MiB</td><td>93.3%</td><td>2.25 MiB</td></tr>
+<tr><td>no_003</td><td>640x508</td><td>8.04 MiB</td><td>7.68 MiB</td><td>95.4%</td><td>376.5 KiB</td></tr>
+<tr><td>xtal_004_long_fixture</td><td>640x400</td><td>431.0 KiB</td><td>412.0 KiB</td><td>95.6%</td><td>19.0 KiB</td></tr>
+<tr><td>astral_001</td><td>720x400</td><td>23.0 KiB</td><td>22.2 KiB</td><td>96.4%</td><td>852 B</td></tr>
+<tr><td>no_001</td><td>640x480</td><td>112.2 KiB</td><td>111.4 KiB</td><td>99.2%</td><td>863 B</td></tr>
+<tr><td>stuff_002</td><td>640x508</td><td>2.37 MiB</td><td>2.37 MiB</td><td>100.0%</td><td>865 B</td></tr>
+<tr><td>drift_001</td><td>640x400</td><td>19.96 MiB</td><td>19.95 MiB</td><td>100.0%</td><td>7.0 KiB</td></tr>
+<tr><td>stuff</td><td>640x400</td><td>46.31 MiB</td><td>46.30 MiB</td><td>100.0%</td><td>11.0 KiB</td></tr>
+<tr><td>no_004</td><td>320x200</td><td>27.56 MiB</td><td>27.56 MiB</td><td>100.0%</td><td>0 B</td></tr>
+<tr><td>women_007</td><td>320x240</td><td>46.69 MiB</td><td>46.69 MiB</td><td>100.0%</td><td>0 B</td></tr>
+</tbody></table>
+<h2>4. Encode time estimate (from report generation timestamps)</h2>
+<p>Encode times are not stored in the .zmbc files. To get accurate encode/decode timing, run the benchmark script: <code>scripts/zmbv-benchmark.sh</code></p>
+<p>For now, the benchmark for xtal_004_fixture showed:</p>
+<table><thead><tr><th>Metric</th><th>M0 (zlib)</th><th>M1 (zstd)</th></tr></thead><tbody>
+<tr><td>Compressed size</td><td>711.3K (80.5% vs src)</td><td><strong>536.3K (60.7% vs src)</strong></td></tr>
+<tr><td>Encode time</td><td>3.9s</td><td>8.7s</td></tr>
+<tr><td>Decode speed</td><td><strong>694.4/s</strong></td><td>657.9/s</td></tr>
+<tr><td>Decode memory</td><td><strong>34.5 MB</strong></td><td>36.0 MB</td></tr>
+</tbody></table>
+<p><strong>Bottom line:</strong> M1 (zstd) compresses 25% better than M0 (zlib) at the cost of 2.2× longer encode time. Decode speed and memory are nearly identical between the two.</p>
+<h2>5. Per-capture summary (all variants)</h2>
+<table><thead><tr><th>Capture</th><th>Resolution</th><th>Frames</th><th>M0 default</th><th>M1 default</th><th>M1 Opus</th><th>M0 kf64</th><th>M1 kf64</th><th>M0 kf128</th><th>M1 kf128</th><th>M0 kf256</th><th>M1 kf256</th></tr></thead><tbody>
+<tr><td>1337</td><td>384x272</td><td>50817</td>
+<td>122.7M</td>
+<td>104.9M</td>
+<td>36.7M</td>
+<td>124.1M</td>
+<td>109.9M</td>
+<td>123.3M</td>
+<td>107.4M</td>
+<td>122.9M</td>
+<td>105.9M</td>
+</tr>
+<tr><td>andropolis</td><td>384x272</td><td>19302</td>
+<td>50.1M</td>
+<td>41.2M</td>
+<td>19.8M</td>
+<td>50.9M</td>
+<td>43.0M</td>
+<td>50.4M</td>
+<td>42.3M</td>
+<td>50.2M</td>
+<td>41.6M</td>
+</tr>
+<tr><td>astral_001</td><td>720x400</td><td>291</td>
+<td>41.1K</td>
+<td>23.0K</td>
+<td>22.2K</td>
+<td>77.2K</td>
+<td>32.4K</td>
+<td>59.7K</td>
+<td>28.0K</td>
+<td>51.2K</td>
+<td>25.6K</td>
+</tr>
+<tr><td>astral_004</td><td>800x600</td><td>715</td>
+<td>2.2M</td>
+<td>2.0M</td>
+<td>1.2M</td>
+<td>6.4M</td>
+<td>5.9M</td>
+<td>3.9M</td>
+<td>3.6M</td>
+<td>2.6M</td>
+<td>2.4M</td>
+</tr>
+<tr><td>astral_005</td><td>640x400</td><td>876</td>
+<td>6.9M</td>
+<td>4.8M</td>
+<td>3.5M</td>
+<td>7.3M</td>
+<td>5.6M</td>
+<td>7.1M</td>
+<td>5.3M</td>
+<td>7.0M</td>
+<td>4.9M</td>
+</tr>
+<tr><td>astral_006</td><td>640x480</td><td>1831</td>
+<td>12.1M</td>
+<td>10.2M</td>
+<td>8.7M</td>
+<td>16.2M</td>
+<td>13.7M</td>
+<td>13.8M</td>
+<td>11.7M</td>
+<td>12.7M</td>
+<td>10.7M</td>
+</tr>
+<tr><td>dope_003</td><td>320x200</td><td>9832</td>
+<td>102.5M</td>
+<td>71.6M</td>
+<td>65.0M</td>
+<td>105.3M</td>
+<td>76.9M</td>
+<td>103.8M</td>
+<td>74.2M</td>
+<td>103.0M</td>
+<td>72.6M</td>
+</tr>
+<tr><td>drift_001</td><td>640x400</td><td>2437</td>
+<td>33.7M</td>
+<td>20.0M</td>
+<td>20.0M</td>
+<td>33.9M</td>
+<td>20.8M</td>
+<td>33.8M</td>
+<td>20.3M</td>
+<td>33.7M</td>
+<td>20.1M</td>
+</tr>
+<tr><td>drift_002</td><td>640x480</td><td>4094</td>
+<td>2.5M</td>
+<td>148.7K</td>
+<td>135.0K</td>
+<td>2.8M</td>
+<td>315.0K</td>
+<td>2.6M</td>
+<td>221.3K</td>
+<td>2.5M</td>
+<td>175.8K</td>
+</tr>
+<tr><td>no_001</td><td>640x480</td><td>266</td>
+<td>334.1K</td>
+<td>112.2K</td>
+<td>111.4K</td>
+<td>370.9K</td>
+<td>129.7K</td>
+<td>352.7K</td>
+<td>122.0K</td>
+<td>342.6K</td>
+<td>115.0K</td>
+</tr>
+<tr><td>no_003</td><td>640x508</td><td>682</td>
+<td>10.5M</td>
+<td>8.0M</td>
+<td>7.7M</td>
+<td>11.4M</td>
+<td>8.8M</td>
+<td>11.0M</td>
+<td>8.4M</td>
+<td>10.7M</td>
+<td>8.1M</td>
+</tr>
+<tr><td>no_004</td><td>320x200</td><td>2092</td>
+<td>38.4M</td>
+<td>27.6M</td>
+<td>27.6M</td>
+<td>38.9M</td>
+<td>28.8M</td>
+<td>38.6M</td>
+<td>28.0M</td>
+<td>38.5M</td>
+<td>27.7M</td>
+</tr>
+<tr><td>stuff</td><td>640x400</td><td>3838</td>
+<td>74.2M</td>
+<td>46.3M</td>
+<td>46.3M</td>
+<td>76.2M</td>
+<td>49.5M</td>
+<td>75.0M</td>
+<td>47.6M</td>
+<td>74.5M</td>
+<td>46.7M</td>
+</tr>
+<tr><td>stuff_002</td><td>640x508</td><td>243</td>
+<td>3.0M</td>
+<td>2.4M</td>
+<td>2.4M</td>
+<td>3.1M</td>
+<td>2.4M</td>
+<td>3.0M</td>
+<td>2.4M</td>
+<td>3.0M</td>
+<td>2.4M</td>
+</tr>
+<tr><td>the-wild-bunch</td><td>384x272</td><td>17368</td>
+<td>44.9M</td>
+<td>36.2M</td>
+<td>14.5M</td>
+<td>45.4M</td>
+<td>39.0M</td>
+<td>45.1M</td>
+<td>38.1M</td>
+<td>45.0M</td>
+<td>37.4M</td>
+</tr>
+<tr><td>women_007</td><td>320x240</td><td>11634</td>
+<td>63.4M</td>
+<td>46.7M</td>
+<td>46.7M</td>
+<td>71.2M</td>
+<td>57.4M</td>
+<td>66.8M</td>
+<td>51.9M</td>
+<td>64.4M</td>
+<td>48.5M</td>
+</tr>
+<tr><td>xtal_004</td><td>640x400</td><td>3258</td>
+<td>45.7M</td>
+<td>33.7M</td>
+<td>31.5M</td>
+<td>46.4M</td>
+<td>35.9M</td>
+<td>46.0M</td>
+<td>34.9M</td>
+<td>45.8M</td>
+<td>34.3M</td>
+</tr>
+<tr><td>xtal_004_long_fixture</td><td>640x400</td><td>55</td>
+<td>558.3K</td>
+<td>431.0K</td>
+<td>412.0K</td>
+<td>558.3K</td>
+<td>431.0K</td>
+<td>558.3K</td>
+<td>431.0K</td>
+<td>558.3K</td>
+<td>431.0K</td>
+</tr>
+</tbody></table>
+<br><hr>
+<p class="subtitle">Generated from 162 .zmbc files in avi-zmbc/. Default GOP = 256 frames (previously 500). All file sizes in binary units (1 KiB = 1024 B).</p>
+</body></html>

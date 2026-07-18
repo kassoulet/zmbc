@@ -38,6 +38,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use zmbc_core::{CompressionType, PixelFormat, SeekableZmbcReader};
 
+use crate::estimate::{estimate_peak_memory, MemoryReport};
+
 /// Probe-derived stats about the input source (captured BEFORE encode).
 /// All `Option<…>` fields correspond to ffprobe's `-show_entries`
 /// misses for sources that simply don't carry that metadata (e.g. raw
@@ -155,6 +157,9 @@ pub struct OutputStats {
     /// Size of the metadata block in bytes (0 = no metadata). Used to
     /// compute the container-overhead portion of the space breakdown.
     pub metadata_size: u32,
+    /// Estimated peak decode memory (§6.31). `None` when per-GOP stats or
+    /// gop_count are unavailable (e.g. no footer index was written).
+    pub memory_estimate: Option<MemoryReport>,
 }
 
 /// Encode-time measurements captured inside `write_zmbc_reencode`.
@@ -233,6 +238,9 @@ pub fn render_report_html(ctx: &ReportContext) -> String {
     out.push_str("  <a href=\"#conversion\">Conversion</a>\n");
     if !ctx.snapshots.is_empty() {
         out.push_str("  <a href=\"#captures\">Captures</a>\n");
+    }
+    if ctx.output.memory_estimate.is_some() {
+        out.push_str("  <a href=\"#memory\">Memory</a>\n");
     }
     out.push_str("</nav>\n");
 
@@ -454,6 +462,11 @@ fn render_output_section(output: &OutputStats) -> String {
                 output.metadata_size,
             ));
         }
+    }
+
+    // ── Estimated peak decode memory ───────────────────────────────────────
+    if let Some(mem) = &output.memory_estimate {
+        out.push_str(&render_memory_estimate(mem));
     }
 
     out.push_str("</table>\n");
@@ -873,6 +886,29 @@ fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     out
 }
 
+/// Render the estimated peak decode memory table (§6.31). Follows the
+/// same `<h3>…</h3><table class="summary">` pattern as
+/// [`render_space_breakdown`].
+fn render_memory_estimate(est: &MemoryReport) -> String {
+    let mut out = String::new();
+    out.push_str("<h3 id=\"memory\">Estimated peak decode memory</h3>\n");
+    out.push_str("<table class=\"summary\">\n");
+    let row = |label: &str, value: String| {
+        format!("<tr><th>{}</th><td>{}</td></tr>\n", escape(label), value)
+    };
+    for (label, bytes) in est.rows() {
+        out.push_str(&row(
+            label,
+            format!("{} ({})", format_bytes_short(bytes), bytes),
+        ));
+    }
+    out.push_str("</table>\n");
+    if est.per_gop_piecewise {
+        out.push_str("<p class=\"legend\">Worst-GOP estimate (piecewise-max over GOPs: §6.34/§6.35 per-GOP flags are set).</p>\n");
+    }
+    out
+}
+
 /// Format `bytes` as a short human-readable unit string. Picks the
 /// largest unit (`B` / `KiB` / `MiB` / `GiB`) that keeps the value
 /// >= 1, falling back to raw bytes for tiny values.
@@ -1172,6 +1208,7 @@ mod tests {
                 per_gop_stats: vec![],
                 display_aspect_ratio: zmbc_core::PAR_SQUARE,
                 metadata_size: 0,
+                memory_estimate: None,
             },
             conversion: ConversionStats {
                 frames: 618,
@@ -1964,6 +2001,7 @@ mod tests {
                 per_gop_stats: vec![],
                 display_aspect_ratio: zmbc_core::PAR_SQUARE,
                 metadata_size: 0,
+                memory_estimate: None,
             },
             conversion: ConversionStats {
                 frames: 1323,
@@ -2059,6 +2097,32 @@ pub fn build_context(
         0.0
     };
 
+    let per_gop_stats = reader
+        .gop_stats()
+        .map_err(|e| format!("read per-GOP stats: {e}"))?;
+    let memory_estimate = gop_count.and_then(|gc| {
+        if gc > 0 && !per_gop_stats.is_empty() {
+            let max_frames = per_gop_stats
+                .iter()
+                .map(|g| g.frame_count)
+                .max()
+                .unwrap_or(0);
+            Some(estimate_peak_memory(
+                header.width,
+                header.height,
+                header.pixel_format,
+                gc,
+                max_frames,
+                &per_gop_stats,
+                header.audio_channels,
+                header.audio_sample_rate,
+                header.audio_bits_per_sample,
+            ))
+        } else {
+            None
+        }
+    });
+
     let output = OutputStats {
         output_path: zmbc_path.display().to_string(),
         width: header.width,
@@ -2088,15 +2152,11 @@ pub fn build_context(
         // with one shared zlib/zstd dictionary). Honest report: N/A.
         mean_kf_size_bytes: None,
         mean_df_size_bytes: None,
-        // Per-GOP stats: read each GopBlock lead-in to extract
-        // frame_count + gop_video_compressed. Empty when no footer
-        // index is present (--no-footer-index opt-out path).
-        per_gop_stats: reader
-            .gop_stats()
-            .map_err(|e| format!("read per-GOP stats: {e}"))?,
+        per_gop_stats,
         // Display aspect ratio: always populated from the parsed
         // header (T.8 closed enum, validated at header read time).
         display_aspect_ratio: header.display_aspect_ratio,
+        memory_estimate,
         // Metadata size: not yet exposed through SeekableZmbcReader; 0 is
         // the correct default for files without a metadata block.
         metadata_size: 0,

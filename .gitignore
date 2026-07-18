@@ -5,6 +5,7 @@ avi-repack/
 avi-zmbz/
 reports/
 benchmark-output/
+benchmark/
 
 # Local scratch / one-shot artifacts
 /avi-zmbc/

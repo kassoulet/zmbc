@@ -21,13 +21,19 @@ pub(crate) enum Commands {
         /// spawns `ffmpeg` and `ffprobe` and auto-detects
         /// width / height / framerate / pixel format / audio.
         /// Audio is encoded in-process via `flacenc`.
+        ///
+        /// Repeatable: pass multiple files to concatenate them into one
+        /// `.zmbc` output (--concat equivalent). Each input starts a new
+        /// GOP with a forced keyframe. All inputs must share the same
+        /// framerate, audio params, and pixel format — the encoder
+        /// probes every input up front and hard-rejects mismatches.
         #[arg(
             short = 'V',
             long = "from-video",
             value_name = "VIDEO",
             conflicts_with = "input"
         )]
-        from_video: Option<String>,
+        from_video: Vec<String>,
 
         /// Flat binary of size-prefixed ZMBV zlib chunks (legacy / advanced;
         /// used by unit tests). Each chunk is `[u32 LE size][payload]`.
@@ -74,7 +80,15 @@ pub(crate) enum Commands {
         #[arg(long, conflicts_with_all = ["input", "pixel_format"], requires = "from_video")]
         force_pal8: bool,
 
-        /// Compression mode: 0 = zlib baseline re-encode, 1 = zstd deep-packed re-encode.
+        /// Compression mode: `--mode 1` (zstd) is recommended —
+        /// M1 has ~20-40% smaller output at level 19 and supports wasm.
+        /// `--mode 0` (zlib) is DEPRECATED for new encoding: passing it
+        /// still emits a valid `.zmbc` but triggers a one-line stderr
+        /// deprecation notice. The CLI default stays at `0` so Phase 1
+        /// (`ROADMAP `) introduces only the warning without changing
+        /// any default-driven behavior; `--mode 1` will become the
+        /// default in Phase 1b. Decoder support for legacy M0 zlib
+        /// files is permanent.
         #[arg(short = 'm', long, default_value = "0")]
         mode: u8,
 
@@ -100,15 +114,19 @@ pub(crate) enum Commands {
         zstd_level: i32,
 
         /// Zlib compression level (0–9, default 6). 0 is mapped to 6
-        /// inside the encoder. Only used with --mode 0.
+        /// inside the encoder. Only used with --mode 0. DEPRECATED —
+        /// emitting a stderr warning when explicitly set; --mode 0 is
+        /// itself deprecated in favour of --mode 1. See ROADMAP 
+        /// Phase 1.
         #[arg(long, default_value = "6")]
         zlib_level: i32,
 
         /// Audio codec to use: flac or opus.
         ///
         /// FLAC is the default and produces lossless audio. Opus is
-        /// lossy but more efficient at lower bitrates. When set to
-        /// opus, use --opus-bitrate to control the encoding quality.
+        /// optional and compresses to between a third and half of FLAC's
+        /// file size at transparent-quality encoding (160 kbps). When
+        /// set to opus, use --opus-bitrate to control the bitrate.
         #[arg(long, default_value = "flac", value_name = "CODEC")]
         audio_codec: String,
 

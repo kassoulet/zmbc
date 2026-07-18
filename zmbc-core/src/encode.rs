@@ -757,53 +757,37 @@ impl ZmbzEncoder {
     /// at `(bx, by)`. Pure-function over `prev_frame` and `current`.
     /// Returns one of three branch tags so `encode_delta` can pick the
     /// right emission path without recomputing SAD.
+    ///
+    /// Optimized by Bolt: Since motion vectors are ONLY used if we can find an
+    /// EXACT match (SAD == 0), we can completely skip the expensive Sum of Absolute
+    /// Differences (SAD) arithmetic. Instead, we perform fast slice/row comparisons
+    /// and early-abort individual candidates on the first mismatching byte. We also
+    /// early-abort the entire candidate search the moment we find a valid offset with
+    /// a 100% exact match.
     fn best_motion_vector(&self, current: &[u8], bx: u16, by: u16) -> BestMotionDecision {
-        // `mv_threshold` is intentionally NOT computed here — see the
-        // emission rule at the end of `best_motion_vector`: MV is
-        // eligible ONLY when `best_sad == 0`. The threshold constants
-        // are kept in source so a future "near-exact MV" optimization
-        // can plug them back in without re-deriving the math, but they
-        // do not participate in the current decision. Hard-coded zero
-        // to make the no-op explicit at the use site.
-        let block_pixels = (self.bw as usize) * (self.bh as usize);
-        let _ = block_pixels;
-
-        // ── 1) Check current vs prev_frame block (SAD at offset 0,0).
-        let cur_off_0 = (by as usize * self.width as usize + bx as usize) * self.bppb;
-        let sad_zero: usize = {
-            let mut acc: usize = 0;
-            let mut equal = true;
-            for row in 0..self.bh as usize {
-                // Clip to the framebuffer bottom/right so frames
-                // smaller than the block size don't panic.
-                if by as usize + row >= self.height as usize {
-                    break;
-                }
-                let src_off =
-                    (by as usize + row) * self.width as usize * self.bppb + bx as usize * self.bppb;
-                let mut len = self.bw as usize;
-                if bx as usize + len > self.width as usize {
-                    len = self.width as usize - bx as usize;
-                }
-                let len_bytes = len * self.bppb;
-                for b in 0..len_bytes {
-                    let diff =
-                        (current[src_off + b]).abs_diff(self.prev_frame[src_off + b]) as usize;
-                    acc += diff;
-                    if diff != 0 {
-                        equal = false;
-                    }
-                }
+        // ── 1) Check current vs prev_frame block at offset (0,0).
+        // If the same-location block matches exactly, we can early-return OP_SKIP.
+        let mut zero_offset_matches = true;
+        for row in 0..self.bh as usize {
+            if by as usize + row >= self.height as usize {
+                break;
             }
-            if equal {
-                0
-            } else {
-                acc
+            let cur_off =
+                (by as usize + row) * self.width as usize * self.bppb + bx as usize * self.bppb;
+            let mut len = self.bw as usize;
+            if bx as usize + len > self.width as usize {
+                len = self.width as usize - bx as usize;
             }
-        };
-        let _ = cur_off_0; // silence "unused" warning
+            let len_bytes = len * self.bppb;
+            if current[cur_off..cur_off + len_bytes]
+                != self.prev_frame[cur_off..cur_off + len_bytes]
+            {
+                zero_offset_matches = false;
+                break;
+            }
+        }
 
-        if sad_zero == 0 {
+        if zero_offset_matches {
             return BestMotionDecision {
                 dx: 0,
                 dy: 0,
@@ -812,12 +796,11 @@ impl ZmbzEncoder {
             };
         }
 
-        // ── 2) Full-grid search over [-r, +r] × [-r, +r].
+        // ── 2) Search for a displacement with an EXACT match (SAD == 0).
+        // Since we only use the motion vector if SAD == 0 (to preserve exact lossless decoding),
+        // we can stop scanning as soon as we find the first displacement that is 100% identical,
+        // and we can also early-abort any candidate check at the first row with mismatching bytes.
         let r = SEARCH_WINDOW_RADIUS as i32;
-        let mut best_dx: i16 = 0;
-        let mut best_dy: i16 = 0;
-        let mut best_sad: usize = sad_zero;
-
         for dy in -r..=r {
             for dx in -r..=r {
                 if dx == 0 && dy == 0 {
@@ -834,80 +817,45 @@ impl ZmbzEncoder {
                 {
                     continue; // source block out of bounds — invalid candidate.
                 }
-                let sad: usize = {
-                    let mut acc: usize = 0;
-                    for row in 0..self.bh as usize {
-                        // Clip to the framebuffer bottom/right so
-                        // frames smaller than the block size don't
-                        // panic. See the `sad_zero` block above for
-                        // the same rationale.
-                        if by as usize + row >= self.height as usize {
-                            break;
-                        }
-                        let cur = (by as usize + row) * self.width as usize * self.bppb
-                            + bx as usize * self.bppb;
-                        let prv = (by_src as usize + row) * self.width as usize * self.bppb
-                            + bx_src as usize * self.bppb;
-                        let mut len = self.bw as usize;
-                        if bx as usize + len > self.width as usize {
-                            len = self.width as usize - bx as usize;
-                        }
-                        let len_bytes = len * self.bppb;
-                        for b in 0..len_bytes {
-                            acc += (current[cur + b]).abs_diff(self.prev_frame[prv + b]) as usize;
-                        }
+
+                // Verify if the displaced block is byte-exact identical to the current block.
+                let mut candidate_matches = true;
+                for row in 0..self.bh as usize {
+                    if by as usize + row >= self.height as usize {
+                        break;
                     }
-                    acc
-                };
-                if sad < best_sad {
-                    best_sad = sad;
-                    best_dx = dx as i16;
-                    best_dy = dy as i16;
-                    if sad == 0 { /* can't beat zero; but we already established sad_zero > 0 */ }
+                    let cur = (by as usize + row) * self.width as usize * self.bppb
+                        + bx as usize * self.bppb;
+                    let prv = (by_src as usize + row) * self.width as usize * self.bppb
+                        + bx_src as usize * self.bppb;
+                    let mut len = self.bw as usize;
+                    if bx as usize + len > self.width as usize {
+                        len = self.width as usize - bx as usize;
+                    }
+                    let len_bytes = len * self.bppb;
+                    if current[cur..cur + len_bytes] != self.prev_frame[prv..prv + len_bytes] {
+                        candidate_matches = false;
+                        break;
+                    }
+                }
+
+                if candidate_matches {
+                    return BestMotionDecision {
+                        dx: dx as i16,
+                        dy: dy as i16,
+                        skip: false,
+                        use_mv: true,
+                    };
                 }
             }
         }
 
-        // ── 3) Decide emission.
-        if best_dx == 0 && best_dy == 0 {
-            // Offset search found nothing better than the same-block SAD.
-            // Skip emission was already returned if sad_zero == 0 above; here
-            // it must be positive, so fall through to delta encoding.
-            BestMotionDecision {
-                dx: 0,
-                dy: 0,
-                skip: false,
-                use_mv: false,
-            }
-        } else if best_sad == 0 {
-            // MV is eligible ONLY when the displaced block is BYTE-EXACT
-            // equal to the source block (best_sad == 0). When best_sad > 0,
-            // an OP_MOTION_VECTOR emission would cause the encoder's
-            // prev_frame update (`copy_block_raw(&raw_block)` in
-            // `encode_delta` writes the source bytes back) and the
-            // decoder's prev_frame update (OP_MOTION_VECTOR copies the
-            // displaced block) to diverge for the same block. After enough
-            // divergent MV emissions within one GOP, decoder.prev_frame
-            // drifts from encoder.prev_frame and subsequent deltas apply
-            // opcodes against the wrong reference state — turning the
-            // codec into a lossy one despite the codec's lossless
-            // promise. O.6c: require EXACT pixel match for MV emission.
-            BestMotionDecision {
-                dx: best_dx,
-                dy: best_dy,
-                skip: false,
-                use_mv: true,
-            }
-        } else {
-            // Sub-exact MV (best_sad > 0): fall through to per-pixel
-            // XOR records or RAW block, which are lossless because the
-            // decoder applies them byte-exactly to its prev_frame.
-            BestMotionDecision {
-                dx: best_dx,
-                dy: best_dy,
-                skip: false,
-                use_mv: false,
-            }
+        // ── 3) No exact matching block found. MV cannot be used (we do not allow lossy drift).
+        BestMotionDecision {
+            dx: 0,
+            dy: 0,
+            skip: false,
+            use_mv: false,
         }
     }
 }
@@ -1655,5 +1603,42 @@ mod tests {
             frames[2].pixels, rgba_f1,
             "frame 2 (skip-frame) RGBA reused"
         );
+    }
+
+    #[test]
+    #[ignore]
+    #[allow(clippy::needless_range_loop)]
+    fn benchmark_encode_delta() {
+        let w = 320u16;
+        let h = 240u16;
+        let f0 = gradient_rgb565(w, h);
+        let mut frames = vec![f0.clone()];
+        for i in 1..50 {
+            let mut f = frames[i - 1].clone();
+            // Mutate a few blocks to force delta search.
+            // Offset some parts of the frame to simulate displacement.
+            for y in (20..100).step_by(2) {
+                for x in 40..120 {
+                    let off_src = (y * w as usize + x) * 2;
+                    let off_dst = ((y + 2) * w as usize + x + 2) * 2;
+                    if off_dst + 2 <= f.len() {
+                        f[off_dst..off_dst + 2]
+                            .copy_from_slice(&frames[i - 1][off_src..off_src + 2]);
+                    }
+                }
+            }
+            frames.push(f);
+        }
+
+        println!("\n--- encode_delta Micro-benchmark (320x240, 50 frames) ---");
+        let start = std::time::Instant::now();
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let _kf = enc.encode_keyframe(&frames[0], None).unwrap();
+        for i in 1..50 {
+            let _delta = enc.encode_delta(&frames[i]).unwrap();
+        }
+        let duration = start.elapsed();
+        println!("Elapsed for 50 frames: {:?}", duration);
+        println!("---------------------------------------------------------");
     }
 }

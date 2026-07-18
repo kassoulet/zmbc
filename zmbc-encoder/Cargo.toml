@@ -15,10 +15,10 @@ claxon = "0.4"
 flate2 = "1"
 zstd = "0.13"
 flacenc = "0.5.1"
-signal-hook = "0.3"
-png = "0.17"
+signal-hook = "0.4"
+png = "0.18"
 base64 = "0.22"
-indicatif = "0.17"
+indicatif = "0.18"
 
 [dev-dependencies]
 opus = "0.3"

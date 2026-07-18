@@ -34,7 +34,8 @@
 //! | RGB888 (bgr24 CFR)   | 0, 1   | default            | bgr24_testsrc |
 //! | RGB888 (bgr24 VFR 5012/100) | 0, 1 | default       | rgb888_vfr_testsrc |
 //! | K=600 long-GOP delta | 0, 1   | 600                | testsrc (reused) |
-//! | §6.35 per-GOP time/audio | 0, 1 | default          | vfr-5012_testsrc (reused, `--per-gop-time-audio`) |
+//! | §6.35 per-GOP time/audio | 0, 1   | default          | vfr-5012_testsrc (reused, `--per-gop-time-audio`) |
+//! | §6.31.3 memory-estimate per-GOP | 0, 1 | default | testsrc (reused, `--per-gop-time-audio` CFR) |
 //!
 //! # Inputs and outputs
 //!
@@ -285,6 +286,24 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
     // `zmbc-core/tests/gop_block_time_audio_round_trip.rs`.
     FixtureSpec {
         name: "vfr-5012_testsrc_long_fixture.mkv",
+        pix_fmt: "rgb565le",
+        pixel_format: zmbc_core::PixelFormat::Rgb565,
+        modes: &[0, 1],
+        keyframe_interval: 0,
+        source_root: FixtureRoot::Generated,
+        per_gop_time_audio: true,
+    },
+    // ── M-bM-^BM-^Q6.31.3 memory estimator per-GOP-flag path ──────────────
+    // Reuses the existing testsrc_long_fixture (CFR RGB565le) with
+    // `--per-gop-time-audio` to exercise the piecewise estimator path
+    // through the full encode pipeline. The encoder's milestone-1
+    // writer emits uniform per-GOP blocks (all matching the header),
+    // so the piecewise-max matches the header-only estimate — this
+    // row verifies that the per-GOP-flag encode path does not regress
+    // byte-for-byte round-trip stability and that the memory estimator
+    // correctly activates the piecewise path (per_gop_piecewise=true).
+    FixtureSpec {
+        name: "testsrc_long_fixture.mkv",
         pix_fmt: "rgb565le",
         pixel_format: zmbc_core::PixelFormat::Rgb565,
         modes: &[0, 1],
@@ -719,6 +738,77 @@ fn assert_time_audio_uniform_contract(zmbc_path: &Path, label: &str) {
         );
     }
     assert!(gop_count > 0, "{label}: no GOPs found in packed file");
+}
+
+/// M-bM-^BM-^Q6.31.3 memory estimator piecewise-path assertion: open the
+/// packed .zmbc, walk gop_stats, feed them into
+/// `zmbc_encoder::estimate::estimate_peak_memory`, and verify that
+/// the piecewise path is active (per_gop_piecewise=true) and the
+/// byte-count components are internally consistent (worst_gop_total
+/// M-bM-^RM-% frame_rgba, peak M-bM-^RM-% worst_gop_total + footer_index).
+///
+/// The encoder's milestone-1 writer emits uniform per-GOP blocks
+/// (all matching the header), so the piecewise-max necessarily matches
+/// the header-only estimate. This assertion locks the invariant that
+/// the piecewise path correctly activates (non-empty stats) and does
+/// not regress on arithmetic (no overflow, no zero estimates).
+fn assert_memory_estimate_piecewise(zmbc_path: &Path, label: &str) {
+    use zmbc_core::SeekableZmbcReader;
+    use zmbc_encoder::estimate::estimate_peak_memory;
+
+    let file = std::fs::File::open(zmbc_path).expect("open packed .zmbc");
+    let mut reader = SeekableZmbcReader::new(file).expect("valid .zmbc");
+    let header = reader.header().clone();
+    let gop_count = reader.index().map(|idx| idx.len()).unwrap_or(0);
+    let stats = reader.gop_stats().expect("gop_stats");
+
+    // Must have stats for the piecewise path to activate.
+    assert!(
+        !stats.is_empty(),
+        "{label}: gop_stats is empty; piecewise path cannot activate"
+    );
+
+    let max_frames = stats.iter().map(|g| g.frame_count).max().unwrap_or(0);
+
+    let report = estimate_peak_memory(
+        header.width,
+        header.height,
+        header.pixel_format,
+        gop_count,
+        max_frames,
+        &stats,
+        header.audio_channels,
+        header.audio_sample_rate,
+        header.audio_bits_per_sample,
+    );
+
+    assert!(
+        report.per_gop_piecewise,
+        "{label}: estimate_peak_memory returned per_gop_piecewise=false "
+    );
+    assert!(
+        report.peak_bytes > 0,
+        "{label}: peak_bytes is 0; estimate is degenerate"
+    );
+    assert!(
+        report.worst_gop_total_bytes >= report.frame_rgba_bytes,
+        "{label}: worst_gop_total ({}) < frame_rgba ({})",
+        report.worst_gop_total_bytes,
+        report.frame_rgba_bytes
+    );
+    assert_eq!(
+        report.peak_bytes,
+        report.worst_gop_total_bytes + report.footer_index_bytes,
+        "{label}: peak = worst_gop_total + footer_index invariant broken"
+    );
+
+    eprintln!(
+        "[e2e-lossless] {label}: memory estimate piecewise=ok (peak={} B, gops={}, max_frames={}, footer={} B)",
+        report.peak_bytes,
+        gop_count,
+        max_frames,
+        report.footer_index_bytes,
+    );
 }
 
 // ── Frame decoding from .zmbc ────────────────────────────────────────────
@@ -1395,6 +1485,7 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
 
             if spec.per_gop_time_audio {
                 assert_time_audio_uniform_contract(&zmbc_path, &label);
+                assert_memory_estimate_piecewise(&zmbc_path, &label);
             }
 
             let (header, decoded_frames) = decode_all_frames(&zmbc_path);

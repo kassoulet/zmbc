@@ -4,7 +4,8 @@
 > onboarding. For the wire-format byte-by-byte details see
 > [`FORMAT.md`](FORMAT.md); for the rules / requirements see
 > [`SPEC.md`](../SPEC.md); for the live point-in-time task list see
-> [`ROADMAP.md`](ROADMAP.md); for the project intro see
+> [`ROADMAP.md`](ROADMAP.md); for the external-dependency reference see
+> [`DEPS.md`](DEPS.md); for the project intro see
 > [`README.md`](../README.md).
 
 ---
@@ -125,7 +126,7 @@ Per-crate one-liner, in build-dependency order:
 | Crate | Outputs | Purpose |
 |---|---|---|
 | `zmbc-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
-| `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). |
+| `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (160 kbps). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
 | `zmbc-server` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shells in `zmbc-web-player-simple/` and `zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
 | `zmbc-inspect` | native CLI binary | Multiformat analyzer. Three subcommands: `zmbc` (modern) → `SeekableZmbcReader` + `ZmbzDecoder` + snapshot HTML; `avi` (legacy) → `avi::AviReader` + `zmbv::Decoder` + motion-overlay HTML; `compare` (both) → side-by-side HTML with a top-of-page diff table. The only crate that holds the legacy zmbv decoder, in `src/zmbv.rs`. |
@@ -207,6 +208,15 @@ from header fields alone — no need to decompress the file first. The
 peak resident set is dominated by the GOP cache (front buffer holds one
 full GOP's worth of decoded RGBA frames) and the audio ring buffer.
 
+The formula below has been implemented as a reusable library function:
+[`zmbc-encoder/src/estimate.rs`](../zmbc-encoder/src/estimate.rs) exposes
+`pub fn estimate_peak_memory(…) -> MemoryReport` with an `ESTIMATOR_VERSION`
+constant (currently `1`) that can be bumped when the formula changes. The
+`pack --report` output includes an "Estimated peak decode memory" subsection
+rendering the full 8-component breakdown via `MemoryReport::rows()`.
+For per-GOP statistics (when `HeaderFlags` bits 3/4 are set), the estimator
+uses piecewise-max-over-GOPs so the worst-case GOP drives the peak.
+
 **Formula (all components in bytes):**
 
 | Component | Formula | Derivation |
@@ -237,21 +247,21 @@ peak ≈ W × H × 4 × (1 + 2K)                   ← video (front + front-cach
       + num_gops × 4                           ← index
 ```
 
-**Worked example — 640×400 pal8, 48 kHz mono, 500-frame GOPs, double-buffer:**
+**Worked example — 640×400 pal8, 48 kHz mono, 256-frame GOPs, double-buffer:**
 
 ```
 frame_rgba       = 640 × 400 × 4         =  1,024,000 B  ≈   1.0 MiB
-gop_cache_front  = 640 × 400 × 4 × 500   = 512,000,000 B  ≈ 488.3 MiB
-gop_cache_back   = 640 × 400 × 4 × 500   = 512,000,000 B  ≈ 488.3 MiB
+gop_cache_front  = 640 × 400 × 4 × 256   = 262,144,000 B  ≈ 250.0 MiB
+gop_cache_back   = 640 × 400 × 4 × 256   = 262,144,000 B  ≈ 250.0 MiB
 audio_ring       = 48000 × 1 × 2 × 10    =   960,000 B    ≈   0.9 MiB
-keyframe_scratch = 640 × 400 × 1 + 769   =       256,769 B    ≈   0.2 MiB
+keyframe_scratch = 640 × 400 × 1 + 769   =   256,769 B    ≈   0.2 MiB
 footer_index     = 100 × 4               =       400 B    ≈   0.0 MiB
 ──────────────────────────────────────────────────────────────────
-peak ≈                                               ≈ 978.7 MiB
+peak ≈                                               ≈ 502 MiB
 ```
 
 > **Key insight: the GOP cache is the dominant term.** At 640×400 with
-> K=500, the double-buffer GOP cache alone is ~977 MiB. Halving the
+> K=256, the double-buffer GOP cache alone is ~500 MiB. Halving the
 > keyframe interval to K=250 roughly halves peak memory. For browser
 > playback, keep K small enough that the Wasm heap (typically 128–256 MiB)
 > can hold the front GOP cache. See [`ROADMAP.md` §6.33](./ROADMAP.md#633-audit-streaming-decode-path-verify-frame-by-frame-not-bulk-gop-decompress-into-memory)
@@ -490,12 +500,18 @@ definition a bug, not a style issue.
  derived from the header's exact rational framerate via
  `floor((n+1)·R) − floor(n·R)`. The GOP's audio is one continuous FLAC/Opus
  stream in the same GOPBlock. No separate audio track; A/V sync is
- impossible by construction.
-- **Standalone audio stream per GOP.** Each GOPBlock's `gop_audio_payload`
- is a complete FLAC stream (with one `STREAMINFO` metadata block per
- GOP) or an Opus stream spanning the GOP's full audio. A seek to a new
- GOP decodes its audio in isolation; intra-GOP seek decodes forward
- from the GOP's audio start.
+ impossible by construction.- **Standalone audio stream per GOP.** Each GOPBlock's `gop_audio_payload`
+  is a complete FLAC stream (with one `STREAMINFO` metadata block per
+  GOP) or an Opus stream spanning the GOP's full audio. A seek to a new
+  GOP decodes its audio in isolation; intra-GOP seek decodes forward
+  from the GOP's audio start.
+
+  > **Opus vs FLAC size.** When size is critical, `--audio-codec opus`
+  > trades lossless audio for a 50–70% reduction in the audio payload:
+  > at 160 kbps (transparent quality for most capture content), Opus
+  > compresses to between a third and half of FLAC's file size. See
+  > the per-GOP breakdown in `pack --report` for real measurements per
+  > capture.
 
 ### 7.4 Codec-stack invariants
 
@@ -528,7 +544,7 @@ never OOM. The non-streaming `run_encode_from_video` path was removed;
 ### 8.2 Web-player range-request seek (`` FH.4)
 
 The `zmbc-server` wasm bindings expose a stateful `ZmbcWasmDecoder`
-that's designed for the seek flow in §5.3, but the web shells still
+that's designed for the seek flow in §B.2, but the web shells still
 full-file-fetch the `.zmbc` and hardcode `bpp = 16`. The
 wiring is the next deliverable; the bindings are ready.
 
@@ -586,4 +602,4 @@ seekable,error}.rs` modules for the implementation.
 ## Format constants (reference)
 
 The .zmbc container (Version 1) uses magic bytes ZMBC, max dimension 8192,
-GOP default of 500 frames, and fixture guard threshold of 50 MiB.
+GOP default of 256 frames, and fixture guard threshold of 50 MiB.

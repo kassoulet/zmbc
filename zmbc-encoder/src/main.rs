@@ -25,6 +25,7 @@ use zmbc_core::{
 // `encode_png_base64` helper.
 mod audio;
 mod cli;
+mod estimate;
 mod ffmpeg;
 mod footer_tracker;
 mod report;
@@ -41,12 +42,12 @@ use crate::footer_tracker::{
 };
 use crate::temp::{install_temp_signal_handlers, sweep_orphan_temp_dirs};
 /// Keyframe interval in frames for the re-encode path. `explicit == 0`
-/// selects the default of 500 frames (1 keyframe + 499 deltas).
+/// selects the default of 256 frames (1 keyframe + 255 deltas).
 pub(crate) fn keyframe_interval_frames(explicit: usize, _framerate: Framerate) -> usize {
     if explicit > 0 {
         return explicit;
     }
-    500
+    256
 }
 
 /// Detect if the source dimensions are an integer-scaled (zoomed)
@@ -203,10 +204,18 @@ pub(crate) fn parse_audio_codec(s: &str) -> Result<AudioCodec, String> {
     }
 }
 
-/// Reject dimensions the re-encode path cannot yet handle. pal8 is now
-/// supported end-to-end (palettegen + paletteuse + luma sort + remap), so
-/// only the block-alignment check remains. Returning an error here avoids
-/// an encoder panic on non-aligned sources.
+/// Defensive post-clip guard. The streaming `--from-video` path
+/// applies [`clip_to_block_aligned`] to the probed source dims BEFORE
+/// calling this function (mirrors the existing width-clip in
+/// `zmbc-core/src/encode.rs` §3.2/R.6, extended to height for non-DOS-res
+/// transcode sources like `avi-repack/no_003.mkv` / `stuff_002.mkv`
+/// (640×511 → 640×508)). By the time this function is called those
+/// clip adjustments have already been applied, so the check that
+/// follows is a belt-and-suspenders invariant — a future code path
+/// that bypasses the upstream clip would still get a clear error here
+/// instead of an encoder panic deep in the zlib/zstd decompressor.
+/// pal8 sources are unaffected (palettegen + paletteuse + luma sort +
+/// remap run end-to-end on every block-aligned dim).
 pub(crate) fn validate_reencode_target(
     pf: PixelFormat,
     width: u16,
@@ -218,10 +227,608 @@ pub(crate) fn validate_reencode_target(
     {
         return Err(format!(
             "dimensions {width}x{height} are not a multiple of the {bw}x{bh} codec block for \
-             {pf:?}; non-block-aligned re-encode is not yet supported"
+             {pf:?}; upstream call site must apply `crate::clip_to_block_aligned` first \
+             (see zmbc-encoder/src/streaming.rs §Block-align clip)"
         ));
     }
     Ok(())
+}
+
+/// Floor-clip a (width, height) pair to the nearest multiple of the
+/// codec block size for that pixel format. Mirrors the existing
+/// width-side clipping in `zmbc-core/src/encode.rs` §3.2/R.6 — we
+/// extend it to height for legacy DOS transcode sources where
+/// `probe.height % bh != 0` (empirical failure case:
+/// `avi-repack/no_003.mkv` / `stuff_002.mkv` (640×511) with bh=4
+/// clips to 640×508, dropping 3 trailing rows).
+///
+/// Floor semantics (lose pixels) rather than ceil (add black pad).
+/// Matches what DOSBox captures would do internally when capturing
+/// mode-X split-screen residue, avoids speculative content, and is
+/// the convention used for legacy capture workflows. A future
+/// "preserve all source pixels, accept black padding" mode would
+/// invert the math here to a `+ bh - 1` rounding.
+///
+/// Inputs that are already block-aligned pass through unchanged
+/// (`width - width % bw == width` when `width % bw == 0`).
+pub(crate) fn clip_to_block_aligned(width: u16, height: u16, bw: u16, bh: u16) -> (u16, u16) {
+    // Pin the precondition: `width % 0` would otherwise divide-by-zero
+    // at the `is_multiple_of`-equivalent `% bw` check below, and the
+    // `PixelFormat` enum is `non_exhaustive` — a future variant could
+    // regress `zmbc_core::block_dims_for_bpp` to a (0, *). Don't pay
+    // release-mode cost for this invariant.
+    debug_assert!(bw > 0 && bh > 0, "block dims must be > 0; got {bw}x{bh}");
+    (width - width % bw, height - height % bh)
+}
+
+// ── `clip_to_block_aligned` unit tests ────────────────
+//
+// Locks the floor-clip semantics + the `width % bw == 0` pass-through
+// so a future refactor that swaps floor for ceil (lossless but
+// speculative black padding) can't silently regress the legacy
+// DOS-capture convention.
+#[cfg(test)]
+mod block_align_tests {
+    use super::clip_to_block_aligned;
+
+    #[test]
+    fn aligned_dimensions_pass_through_unchanged() {
+        // Both sides already on block boundary — no rows lost.
+        assert_eq!(clip_to_block_aligned(640, 400, 4, 4), (640, 400));
+        assert_eq!(clip_to_block_aligned(320, 200, 4, 4), (320, 200));
+    }
+
+    #[test]
+    fn height_511_clips_to_508_for_xrgb8888_block_4() {
+        // Empirical failure case from the §6.32 follow-ups:
+        // `avi-repack/no_003.mkv` / `stuff_002.mkv` (640×511).
+        // bh=4 ⟹ 511 - (511 % 4) = 511 - 3 = 508.
+        assert_eq!(clip_to_block_aligned(640, 511, 4, 4), (640, 508));
+    }
+
+    #[test]
+    fn width_side_clips_too_not_just_height() {
+        // Symmetric: a 511-wide source would clip on the right edge.
+        // 511 - (511 % 4) = 508.
+        assert_eq!(clip_to_block_aligned(511, 200, 4, 4), (508, 200));
+    }
+
+    #[test]
+    fn large_block_size_works_for_pal8_8bpp() {
+        // Some pixel formats use a wider block (e.g. 8×4 for 32bpp).
+        // Verify the helper is parametric in (bw, bh) — doesn't
+        // hard-code 4×4.
+        assert_eq!(clip_to_block_aligned(648, 513, 8, 4), (648, 512));
+    }
+}
+/// Reject `--from-video` batches whose inputs disagree on the wire-relevant
+/// header fields. Per ROADMAP §6.32 "Hard validation (fail fast, no silent
+/// coercion)":
+///
+/// - Width / height — every input must probe to the same dimensions.
+///   The 40-byte header stores a single width/height for the whole
+///   `.zmbc` (per-GOP `gop_width`/`gop_height` are §6.34 but defaults
+///   are off in V1 writes), so a width/height mismatch would have to
+///   re-encode some inputs (a follow-up).
+/// - Framerate — exact rational match on (`Framerate.num`, `Framerate.den`).
+///   `5012/100` and `50/1` are NOT equal under this check (they round to the
+///   same `f64` but the header is `u32` × `u32`).
+/// - Pixel format — every input must probe the same [`PixelFormat`].
+///   Format upgrade/downgrade across a concat batch would have to re-encode
+///   some inputs, which is an explicit non-goal for the first cut.
+/// - Audio presence — every input has audio, or none do (a mixed batch is
+///   rejected, the user can either add the missing track or `--no-audio`
+///   to strip across the whole batch).
+/// - Audio codec / sample rate / channels — when both inputs have audio,
+///   every probed field must match. Resampling or transcoding to a common
+///   codec is an explicit non-goal for the first cut.
+///
+/// Empty and single-element slices pass trivially (a 1-input concat is
+/// byte-identical to the existing single-file path; 0-input is unreachable
+/// from `run_encode_from_video`'s call site but accepted as a no-op so
+/// this helper is total).
+///
+/// **Limitation vs. ROADMAP §6.32's bullet:** audio *bit depth* is
+/// NOT validated here because [`crate::ffmpeg::VideoProbe`] doesn't
+/// carry a bit-depth field today (audio bit depth is sourced from
+/// the FLAC/Opus STREAMINFO inside `extract_per_frame_flac`, not from
+/// ffprobe's stream listing). A real mixed-bit-depth batch would
+/// currently slip through this validator; until `VideoProbe` grows
+/// an `audio_bits_per_sample` field, treat a 16-bit ↔ 24-bit
+/// mismatch as a silent-transcode risk and a follow-up to track.
+///
+/// Error messages name the offending input by 1-based index AND the file
+/// path passed via `input_paths` so a user with mismatched sources sees
+/// the precise cause on stderr, not a generic "codec mismatch" line. The
+/// `probes` and `input_paths` slices must be the same length (the streaming
+/// loop guarantees this — a violation here indicates the invariant is
+/// broken elsewhere).
+pub(crate) fn validate_concat_inputs(
+    probes: &[crate::ffmpeg::VideoProbe],
+    input_paths: &[String],
+) -> Result<(), String> {
+    if probes.len() != input_paths.len() {
+        return Err(format!(
+            "validate_concat_inputs: probes.len() ({}) != input_paths.len() ({}); \
+             internal invariant violated",
+            probes.len(),
+            input_paths.len()
+        ));
+    }
+    if probes.len() < 2 {
+        return Ok(());
+    }
+    let first = &probes[0];
+    let first_path = &input_paths[0];
+    for (idx, (p, path)) in probes.iter().zip(input_paths.iter()).enumerate().skip(1) {
+        if p.width != first.width || p.height != first.height {
+            return Err(format!(
+                "--from-video concat: input {} ({}) is {}x{}, \
+                 but input 1 ({}) is {}x{}; dimensions must match across all inputs \
+                 (cross-resolution re-encode is a follow-up; the V1 .zmbc header \
+                 stores a single width/height for the whole stream)",
+                idx + 1,
+                path,
+                p.width,
+                p.height,
+                first_path,
+                first.width,
+                first.height,
+            ));
+        }
+        if p.pixel_format != first.pixel_format {
+            return Err(format!(
+                "--from-video concat: input {} ({}) has pixel format {:?}, \
+                 but input 1 ({}) is {:?}; pixel format must match across all inputs \
+                 (cross-format transcode is a follow-up)",
+                idx + 1,
+                path,
+                p.pixel_format,
+                first_path,
+                first.pixel_format,
+            ));
+        }
+        if p.framerate.num != first.framerate.num || p.framerate.den != first.framerate.den {
+            return Err(format!(
+                "--from-video concat: input {} ({}) has framerate {}/{}, \
+                 but input 1 ({}) is {}/{}; framerate must match exactly \
+                 (rational num AND den, not float-equal)",
+                idx + 1,
+                path,
+                p.framerate.num,
+                p.framerate.den,
+                first_path,
+                first.framerate.num,
+                first.framerate.den,
+            ));
+        }
+        if p.has_audio != first.has_audio {
+            return Err(format!(
+                "--from-video concat: input {} ({}) has_audio={}, \
+                 but input 1 ({}) has_audio={}; the audio-presence flag must match \
+                 — add audio to input 1 or strip with --no-audio across the whole batch",
+                idx + 1,
+                path,
+                p.has_audio,
+                first_path,
+                first.has_audio,
+            ));
+        }
+        if p.has_audio {
+            if p.audio_sample_rate != first.audio_sample_rate {
+                return Err(format!(
+                    "--from-video concat: input {} ({}) has audio sample rate {} Hz, \
+                     but input 1 ({}) is {} Hz; audio sample rate must match",
+                    idx + 1,
+                    path,
+                    p.audio_sample_rate,
+                    first_path,
+                    first.audio_sample_rate,
+                ));
+            }
+            if p.audio_channels != first.audio_channels {
+                return Err(format!(
+                    "--from-video concat: input {} ({}) has {} audio channels, \
+                     but input 1 ({}) has {}; channel count must match",
+                    idx + 1,
+                    path,
+                    p.audio_channels,
+                    first_path,
+                    first.audio_channels,
+                ));
+            }
+            if p.audio_codec != first.audio_codec {
+                return Err(format!(
+                    "--from-video concat: input {} ({}) has audio codec {:?}, \
+                     but input 1 ({}) is {:?}; audio codec must match \
+                     (resampling or transcoding to a common codec is a follow-up)",
+                    idx + 1,
+                    path,
+                    p.audio_codec,
+                    first_path,
+                    first.audio_codec,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ── `validate_concat_inputs` unit tests (§6.32) ────────────────────
+//
+// `#[cfg(test)]` block immediately follows `validate_concat_inputs` so
+// the table-driven tests are visible next to the function they cover.
+// Each test name documents a specific branch of the validator; the
+// `path(...)` and `mk_probe(...)` helpers construct synthetic
+// `VideoProbe`s without going through `ffprobe_video` (so they run in
+// `cargo test` without an ffmpeg/ffprobe dependency).
+#[cfg(test)]
+mod validate_concat_tests {
+    use super::*;
+    use crate::ffmpeg::VideoProbe;
+    use zmbc_core::{Framerate, PixelFormat};
+
+    fn mk_probe(
+        fr: Framerate,
+        pf: PixelFormat,
+        has_audio: bool,
+        rate: u32,
+        ch: u8,
+        codec: Option<&str>,
+    ) -> VideoProbe {
+        VideoProbe {
+            width: 384,
+            height: 272,
+            framerate: fr,
+            pixel_format: pf,
+            has_audio,
+            audio_sample_rate: rate,
+            audio_channels: ch,
+            container: None,
+            pixel_format_str: None,
+            duration_secs: 1.0,
+            total_bitrate: None,
+            audio_codec: codec.map(str::to_string),
+        }
+    }
+
+    fn path(s: &str) -> String {
+        s.to_string()
+    }
+
+    fn default_probe() -> VideoProbe {
+        mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            false,
+            0,
+            0,
+            None,
+        )
+    }
+
+    #[test]
+    fn empty_slice_passes() {
+        assert!(
+            validate_concat_inputs(&[], &[]).is_ok(),
+            "empty slice is a no-op"
+        );
+    }
+
+    #[test]
+    fn single_element_passes() {
+        let probe = default_probe();
+        assert!(
+            validate_concat_inputs(&[probe], &[path("only.avi")]).is_ok(),
+            "single-element slice is byte-identical to the single-file path"
+        );
+    }
+
+    #[test]
+    fn two_identical_probes_pass() {
+        let probe = default_probe();
+        let probes = vec![probe.clone(), probe];
+        let paths = vec![path("a.avi"), path("b.avi")];
+        assert!(validate_concat_inputs(&probes, &paths).is_ok());
+    }
+
+    #[test]
+    fn pixel_format_mismatch_rejects_and_names_both_files() {
+        let a = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            false,
+            0,
+            0,
+            None,
+        );
+        let b = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb555,
+            false,
+            0,
+            0,
+            None,
+        );
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        assert!(err.contains("pixel format"), "err names parameter: {err}");
+        assert!(
+            err.contains("b.avi") && err.contains("a.avi"),
+            "err names both file paths so the user fixes the right input: {err}"
+        );
+    }
+
+    #[test]
+    fn framerate_num_mismatch_rejects() {
+        let a = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            false,
+            0,
+            0,
+            None,
+        );
+        let b = mk_probe(
+            Framerate {
+                num: 5000,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            false,
+            0,
+            0,
+            None,
+        );
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        assert!(err.contains("framerate"), "err: {err}");
+        assert!(
+            err.contains("5012") && err.contains("5000"),
+            "err exposes both numerators so the user can spot the diff: {err}"
+        );
+    }
+
+    #[test]
+    fn framerate_den_mismatch_rejects_implicit_rational_collisions() {
+        // 50/1 and 5012/100 round to the same f64, but the header is
+        // exact-rational (num AND den compared as u32). Validator
+        // must reject.
+        let a = mk_probe(
+            Framerate { num: 50, den: 1 },
+            PixelFormat::Rgb888,
+            false,
+            0,
+            0,
+            None,
+        );
+        let b = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            false,
+            0,
+            0,
+            None,
+        );
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        assert!(
+            err.contains("framerate"),
+            "exact-rational mismatch must be rejected even when floats round equal: {err}"
+        );
+    }
+
+    #[test]
+    fn has_audio_mismatch_rejects() {
+        let a = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            false,
+            0,
+            0,
+            None,
+        );
+        let b = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            true,
+            48000,
+            2,
+            Some("aac"),
+        );
+        let err =
+            validate_concat_inputs(&[a, b], &[path("silent.avi"), path("loud.avi")]).unwrap_err();
+        assert!(err.contains("has_audio"), "err: {err}");
+        assert!(
+            err.contains("silent.avi") && err.contains("loud.avi"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn audio_sample_rate_mismatch_rejects() {
+        let a = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            true,
+            48000,
+            2,
+            Some("aac"),
+        );
+        let b = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            true,
+            44100,
+            2,
+            Some("aac"),
+        );
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        assert!(err.contains("sample rate"), "err: {err}");
+    }
+
+    #[test]
+    fn audio_channels_mismatch_rejects() {
+        let a = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            true,
+            48000,
+            2,
+            Some("aac"),
+        );
+        let b = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            true,
+            48000,
+            1,
+            Some("aac"),
+        );
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        assert!(err.contains("channel"), "err: {err}");
+    }
+
+    #[test]
+    fn audio_codec_mismatch_rejects() {
+        let a = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            true,
+            48000,
+            2,
+            Some("aac"),
+        );
+        let b = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            true,
+            48000,
+            2,
+            Some("mp3"),
+        );
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        assert!(err.contains("codec"), "err: {err}");
+    }
+
+    #[test]
+    fn width_mismatch_rejects() {
+        let a = default_probe();
+        let mut b = default_probe();
+        b.width = 768; // default_probe has width=384
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        assert!(
+            err.contains("384") && err.contains("768"),
+            "err names both widths so the user can spot the diff: {err}"
+        );
+        // The unchanged height (272) must also appear so a future
+        // refactor that drops `{h}` from the format string would
+        // fail this test instead of silently passing.
+        assert!(
+            err.contains("272"),
+            "err still surfaces the unchanged height on a width mismatch: {err}"
+        );
+        assert!(
+            err.contains("dimensions"),
+            "err names the parameter class: {err}"
+        );
+        assert!(err.contains("b.avi"), "err names the offending file: {err}");
+    }
+
+    #[test]
+    fn height_mismatch_rejects() {
+        let a = default_probe();
+        let mut b = default_probe();
+        b.height = 480; // default_probe has height=272
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        assert!(
+            err.contains("272") && err.contains("480"),
+            "err names both heights: {err}"
+        );
+        // The unchanged width (384) must also appear — mirror of the
+        // width-mismatch test's "272" assertion.
+        assert!(
+            err.contains("384"),
+            "err still surfaces the unchanged width on a height mismatch: {err}"
+        );
+        assert!(
+            err.contains("dimensions"),
+            "err names the parameter class: {err}"
+        );
+    }
+
+    /// Three-input batch where only inputs 2 and 3 would mismatch —
+    /// the loop short-circuits at probe[1] and the error names
+    /// 1-based index 2 (probe[0] is index 1).
+    #[test]
+    fn three_input_batch_mismatch_at_second_input_reports_index_2() {
+        let a = default_probe();
+        let b = mk_probe(
+            Framerate {
+                num: 6000,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            false,
+            0,
+            0,
+            None,
+        );
+        let c = a.clone();
+        let err =
+            validate_concat_inputs(&[a, b, c], &[path("a.avi"), path("b.avi"), path("c.avi")])
+                .unwrap_err();
+        assert!(
+            err.contains("input 2"),
+            "1-based input index 2 = probe[1]; user-fixable: {err}"
+        );
+    }
+
+    /// Probes/paths length invariant violation is a programmer error,
+    /// not a mis-iteration. The error mentions "invariant" so a future
+    /// grep for it surfaces the bug.
+    #[test]
+    fn mismatched_slice_lengths_returns_invariant_error() {
+        let probe = default_probe();
+        let err = validate_concat_inputs(&[probe], &[path("a"), path("b")]).unwrap_err();
+        assert!(err.contains("invariant"), "err: {err}");
+    }
 }
 
 // ── Shared `line!` macro ──────────────────────────────────────────────────
@@ -260,6 +867,18 @@ fn main() {
 
     let cli = Cli::parse();
 
+    // ROADMAP Phase 1 — emit a stderr deprecation notice when the user
+    // explicitly opts into the legacy zlib paths. Default invocations
+    // (no `--mode` / `--zlib-level`) stay quiet so existing scripts and
+    // the project test suite don't get noisy. Field types stay `u8` /
+    // `i32` because the dispatch chain + tests assume defaults via
+    // clap — distinguishing explicit-vs-default via `Option<…>` would
+    // ripple through too many call sites for a warn-only cosmetic
+    // change.
+    if matches!(cli.command, Commands::Pack { .. }) {
+        warn_legacy_zlib_opts();
+    }
+
     match cli.command {
         Commands::Pack {
             from_video,
@@ -283,7 +902,7 @@ fn main() {
             report_frames,
             per_gop_time_audio,
         } => match run_encode_dispatch(
-            from_video.as_deref(),
+            &from_video,
             input.as_deref(),
             audio.as_deref(),
             &output,
@@ -335,6 +954,196 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+// ROADMAP Phase 1.
+// Detect whether the user *explicitly* opted into a legacy mode by
+// scanning argv with a finite classifier. The CLI fields default to
+// zlib (`mode: u8 = 0`, `zlib_level: i32 = 6`) via clap, so flag-presence
+// in argv is the only way to tell "user chose zlib" from "user didn't
+// choose and default is zlib" without changing field types (which
+// would ripple through dispatch + tests — Phase 2 will fold the
+// removal in, when `--mode 0` itself disappears).
+//
+// The classifier only matches clap-accepted forms so dash-prefixed
+// filenames like `-m0.bin` or `-math.mkv` (legitimate positional args)
+// don't false-positive the warning.
+fn match_mode_token(token: &str, args: &[String], i: usize) -> Option<u8> {
+    // Two-token form: `--mode N` or `-m N` (value in next argv slot).
+    if token == "--mode" || token == "-m" {
+        return args.get(i + 1).and_then(|v| v.parse().ok());
+    }
+    // Long-equals / short-equals form: `--mode=N` or `-m=N`.
+    if let Some(rest) = token
+        .strip_prefix("--mode=")
+        .or_else(|| token.strip_prefix("-m="))
+    {
+        return rest.parse().ok();
+    }
+    // Clap-concatenated short: `-mN` where N is exactly one ASCII
+    // digit. Reject `-m0.bin` / `-math.mkv` (which pass the
+    // `starts_with("-m")` check but aren't clap tokens).
+    if let Some(rest) = token.strip_prefix("-m") {
+        if rest.chars().count() == 1 && rest.chars().all(|c| c.is_ascii_digit()) {
+            return rest.parse().ok();
+        }
+    }
+    None
+}
+
+fn should_warn_legacy_zlib(args: &[String]) -> bool {
+    let explicit_mode_zero = args
+        .iter()
+        .enumerate()
+        .any(|(i, a)| match_mode_token(a, args, i) == Some(0));
+    let explicit_zlib_level = args.iter().enumerate().any(|(i, a)| {
+        if a == "--zlib-level" {
+            // Two-token form. Gate on the next arg parsing as i32 so
+            // a malformed invocation (clap-erroring first) doesn't
+            // still smuggle a deprecation warning through stderr.
+            return args
+                .get(i + 1)
+                .and_then(|v| v.parse::<i32>().ok())
+                .is_some();
+        }
+        if let Some(rest) = a.strip_prefix("--zlib-level=") {
+            // `--zlib-level=N`: non-empty AND parses as i32.
+            return !rest.is_empty() && rest.parse::<i32>().is_ok();
+        }
+        false
+    });
+    explicit_mode_zero || explicit_zlib_level
+}
+
+/// ROADMAP Phase 1. Single-shot stderr notice when the user
+/// explicitly opts into a legacy zlib flag. Default invocations stay
+/// silent so the project test suite and existing scripts don't get
+/// chatty.
+fn warn_legacy_zlib_opts() {
+    let args: Vec<String> = std::env::args().collect();
+    if should_warn_legacy_zlib(&args) {
+        eprintln!(
+            "warning: --mode 0 (zlib) is deprecated; prefer --mode 1 (zstd). \
+             Decoder support for legacy M0 zlib `.zmbc` files is retained. \
+             See ROADMAP Phase 1."
+        );
+    }
+}
+
+// ROADMAP Phase 1 unit tests. Pin the argv-scan decision function so
+// future clap defaults, helper refactors, or short-flag aliasing can't
+// silently turn the deprecation warning into either a no-op (defeats
+// the project's nudge-to-modern) or a chatty default (annoys every `pack`
+// invocation in scripts + CI).
+#[cfg(test)]
+mod legacy_mode_warning_tests {
+    use super::should_warn_legacy_zlib;
+
+    fn args<const N: usize>(slice: [&str; N]) -> Vec<String> {
+        // `[&str; N]: IntoIterator` yields `Item = &str`, which feeds
+        // `String::from(&str)` cleanly. Avoid `.iter().map(String::to_string)`
+        // — the inferred `&&str` closure type doesn't reconcile against
+        // `<String>::to_string` regardless of which overload the
+        // compiler probes first, and the suite is bin-only so the
+        // error isn't caught until `cargo test --bin zmbc-encoder`.
+        slice.into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn default_invocation_does_not_warn() {
+        // No `--mode` / `--zlib-level` argv → parsed_mode=0 (clap
+        // default) but flag-absent → must NOT warn.
+        assert!(!should_warn_legacy_zlib(&[]));
+        assert!(!should_warn_legacy_zlib(&args([
+            "pack",
+            "--from-video",
+            "a.mkv",
+            "-o",
+            "out.zmbc"
+        ])));
+    }
+
+    #[test]
+    fn explicit_mode_zero_warns_in_every_form() {
+        assert!(should_warn_legacy_zlib(&args(["pack", "-m", "0"])));
+        assert!(should_warn_legacy_zlib(&args(["pack", "--mode", "0"])));
+        assert!(should_warn_legacy_zlib(&args(["pack", "-m0"])));
+        // clap 4 accepts short-flag-plus-equals: `-m=0` parses cleanly.
+        // Keeps the `match_mode_token` classifier branch honest so a
+        // future clap version that drops this form fails the test
+        // instead of falling back to a no-op.
+        assert!(should_warn_legacy_zlib(&args(["pack", "-m=0"])));
+        assert!(should_warn_legacy_zlib(&args(["pack", "--mode=0"])));
+    }
+
+    #[test]
+    fn explicit_mode_one_does_not_warn() {
+        assert!(!should_warn_legacy_zlib(&args(["pack", "--mode", "1"])));
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-m", "1"])));
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-m1"])));
+        assert!(!should_warn_legacy_zlib(&args(["pack", "--mode=1"])));
+    }
+    #[test]
+    fn zlib_level_alone_warns_regardless_of_mode_default() {
+        // User sets zlib level but no mode → clap default mode=0,
+        // body still emits warning since `--zlib-level` is explicit.
+        assert!(should_warn_legacy_zlib(&args([
+            "pack",
+            "--zlib-level",
+            "9"
+        ])));
+        assert!(should_warn_legacy_zlib(&args(["pack", "--zlib-level=9"])));
+        // Round-trip through the `--zlib-level=N` parse-gating fence.
+        assert!(!should_warn_legacy_zlib(&args([
+            "pack",
+            "--zlib-level",
+            "abc"
+        ])));
+        assert!(!should_warn_legacy_zlib(&args([
+            "pack",
+            "--zlib-level=abc"
+        ])));
+    }
+
+    #[test]
+    fn zlib_level_with_modern_mode_still_warns() {
+        // `--mode 1` + `--zlib-level` is an internally inconsistent
+        // invocation (zlib-level unused), but `--zlib-level` is a clear
+        // opt-in to the legacy control surface → warn.
+        assert!(should_warn_legacy_zlib(&args([
+            "pack",
+            "--mode",
+            "1",
+            "--zlib-level",
+            "9"
+        ])));
+        assert!(should_warn_legacy_zlib(&args([
+            "pack",
+            "-m1",
+            "--zlib-level=3"
+        ])));
+    }
+
+    /// Regression fence for the over-broad `starts_with("-m")` scan.
+    /// Each row pairs the dash-prefixed value with the parsed-mode-0
+    /// default so the false-positive would otherwise fire. The fixed
+    /// classifier only matches clap-accepted flag forms, so dash-prefixed
+    /// filenames / values never trip the warning.
+    #[test]
+    fn dash_prefixed_filenames_do_not_trigger() {
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-i", "-m0.bin"])));
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-o", "-m"])));
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-V", "-math.mkv"])));
+        // Concatenated short with non-digit suffix must NOT trigger.
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-m0a"])));
+    }
+
+    /// `--zlib-level=` with no value → clap would reject; the
+    /// classifier shouldn't claim user intent where none exists.
+    #[test]
+    fn empty_zlib_level_does_not_trigger() {
+        assert!(!should_warn_legacy_zlib(&args(["pack", "--zlib-level="])));
     }
 }
 
@@ -1005,7 +1814,7 @@ fn compression_name(c: CompressionType) -> &'static str {
 // ── Pack dispatcher ────────────────────────────────────────────────────────
 #[allow(clippy::too_many_arguments)]
 fn run_encode_dispatch(
-    from_video: Option<&str>,
+    from_video: &[String],
     input: Option<&str>,
     audio: Option<&str>,
     output: &str,
@@ -1033,12 +1842,12 @@ fn run_encode_dispatch(
     let audio_codec = parse_audio_codec(audio_codec_name)?;
     let emit_footer = !no_footer_index;
 
-    if let Some(video_path) = from_video {
+    if !from_video.is_empty() {
         // streaming-only encode-path consolidation: the streaming path is the only `--from-video`
         // path; the legacy in-memory one was deleted together with the
         // `--streaming` CLI flag.
         streaming::run_encode_from_video(
-            video_path,
+            from_video,
             output,
             mode,
             no_audio,
@@ -2040,7 +2849,7 @@ mod tests {
     #[test]
     fn dispatch_rejects_no_input_at_all() {
         let r = run_encode_dispatch(
-            None,
+            &[] as &[String],
             None,
             None,
             "ignored.zmbc",
@@ -2068,7 +2877,7 @@ mod tests {
     #[test]
     fn dispatch_rejects_bad_mode() {
         let r = run_encode_dispatch(
-            None,
+            &[] as &[String],
             Some("unused"),
             None,
             "ignored.zmbc",
@@ -2132,7 +2941,7 @@ mod tests {
             den: 100,
         };
         run_encode_dispatch(
-            None,
+            &[] as &[String],
             Some(&video_path),
             Some(&audio_path),
             &output_path,
@@ -2195,7 +3004,7 @@ mod tests {
             .into_owned();
         std::fs::write(&video_path, &video_bin).unwrap();
         run_encode_dispatch(
-            None,
+            &[] as &[String],
             Some(&video_path),
             None,
             &output_path,
@@ -2247,7 +3056,7 @@ mod tests {
         std::fs::write(&video_path, write_prefixed_chunks(&[&[1u8; 4], &[2u8; 4]])).unwrap();
         std::fs::write(&audio_path, write_prefixed_chunks(&[&[3u8; 4]])).unwrap();
         let r = run_encode_dispatch(
-            None,
+            &[] as &[String],
             Some(&video_path),
             Some(&audio_path),
             "/tmp/should_not_exist.zmbc",
@@ -2569,7 +3378,7 @@ mod tests {
         // The re-encode path always uses the keyframe interval schedule,
         // so kf_interval=2 produces [K, D, K, D, K] even on --from-video.
         run_encode_from_video(
-            avi_in.to_str().unwrap(),
+            &[avi_in.to_str().unwrap().to_string()],
             zmbc_out.to_str().unwrap(),
             0,
             true,
@@ -2626,7 +3435,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         run_encode_dispatch(
-            None,
+            &[] as &[String],
             Some(&video.to_string_lossy()),
             None,
             &output,
@@ -2662,7 +3471,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         run_encode_dispatch(
-            None,
+            &[] as &[String],
             Some(&video.to_string_lossy()),
             None,
             &output,
@@ -2702,7 +3511,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         run_encode_dispatch(
-            None,
+            &[] as &[String],
             Some(&video.to_string_lossy()),
             None,
             &output,
@@ -2879,7 +3688,7 @@ mod tests {
             .into_owned();
         std::fs::write(&video_path, &video_bin).unwrap();
         run_encode_dispatch(
-            None,
+            &[] as &[String],
             Some(&video_path),
             None,
             &out_path,
@@ -3284,7 +4093,7 @@ mod tests {
         std::fs::write(&video_path, &video_bin).unwrap();
         let _fr = Framerate { num: 60, den: 1 };
         run_encode_dispatch(
-            None,
+            &[] as &[String],
             Some(&video_path),
             None,
             &out_path,
@@ -3664,7 +4473,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         run_encode_from_video(
-            media_path,
+            &[media_path.to_string()],
             &zmbc_path,
             0,
             true,
@@ -4202,7 +5011,7 @@ mod tests {
         // Pack with footer enabled so SeekableZmbcReader can parse it.
         let avi_str = avi_in.to_str().expect("ascii path");
         run_encode_from_video(
-            avi_str,
+            &[avi_str.to_string()],
             zmbc_out.to_str().unwrap(),
             0,    // mode 0 (zlib)
             true, // no_audio
@@ -4347,7 +5156,7 @@ mod tests {
         }
         let avi_str = avi_in.to_str().expect("ascii path");
         run_encode_from_video(
-            avi_str,
+            &[avi_str.to_string()],
             zmbc_out.to_str().unwrap(),
             0,
             true,
@@ -4507,7 +5316,7 @@ mod tests {
         let zmbc_out = test_output_path("e2e_fixture_dope_mode0_decode_all").join("dope_m0.zmbc");
 
         run_encode_from_video(
-            &video_path,
+            std::slice::from_ref(&video_path),
             zmbc_out.to_str().unwrap(),
             0,     // Mode 0 = Zlib
             false, // no_audio = false (keep FLAC audio)
@@ -4575,7 +5384,7 @@ mod tests {
         let zmbc_out = test_output_path("e2e_fixture_dope_mode1_decode_all").join("dope_m1.zmbc");
 
         run_encode_from_video(
-            &video_path,
+            std::slice::from_ref(&video_path),
             zmbc_out.to_str().unwrap(),
             1, // Mode 1 = Zstd
             false,
@@ -4634,7 +5443,7 @@ mod tests {
         let zmbc_out = test_output_path("e2e_fixture_squeezed_rgb565_decode").join("squeezed.zmbc");
 
         run_encode_from_video(
-            &video_path,
+            std::slice::from_ref(&video_path),
             zmbc_out.to_str().unwrap(),
             0,
             false,
@@ -4691,7 +5500,7 @@ mod tests {
             test_output_path("e2e_fixture_xtal_seek_to_last_frame").join("xtal_seek.zmbc");
 
         run_encode_from_video(
-            &video_path,
+            std::slice::from_ref(&video_path),
             zmbc_out.to_str().unwrap(),
             0,
             false,
@@ -4813,7 +5622,7 @@ mod tests {
 
         let avi_str = avi_in.to_str().expect("ascii path");
         run_encode_from_video(
-            avi_str,
+            &[avi_str.to_string()],
             zmbc_out.to_str().unwrap(),
             0,
             true,
