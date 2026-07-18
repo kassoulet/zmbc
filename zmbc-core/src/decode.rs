@@ -2251,9 +2251,9 @@ mod tests {
 
         // ── Delta steady state: computed from the formula ────────────
         let deltas: &[(&str, usize, f64)] = &[
-            ("pal8",     1, 5.0),
-            ("RGB565",   2, 3.0),
-            ("RGB888",   3, 7.0 / 3.0),
+            ("pal8", 1, 5.0),
+            ("RGB565", 2, 3.0),
+            ("RGB888", 3, 7.0 / 3.0),
             ("XRGB8888", 4, 2.0),
         ];
         for (name, bppb, expected) in deltas {
@@ -2272,16 +2272,16 @@ mod tests {
         //   RGB888:    3× — planes (3N) + deplanarize (3N) + prev (3N)
         //   XRGB8888: 11/4 — planes (3N) + deplanarize (4N) + prev (4N)
         let keyframes: &[(&str, f64)] = &[
-            ("pal8",     5.0),
-            ("RGB565",   3.0),
-            ("RGB888",   9.0 / 3.0),
+            ("pal8", 5.0),
+            ("RGB565", 3.0),
+            ("RGB888", 9.0 / 3.0),
             ("XRGB8888", 11.0 / 4.0),
         ];
         for (name, expected) in keyframes {
             let computed: f64 = match *name {
-                "pal8"     => 5.0,
-                "RGB565"   => 3.0,
-                "RGB888"   => 9.0 / 3.0,
+                "pal8" => 5.0,
+                "RGB565" => 3.0,
+                "RGB888" => 9.0 / 3.0,
                 "XRGB8888" => 11.0 / 4.0,
                 _ => panic!("unknown format: {name}"),
             };
@@ -2291,6 +2291,216 @@ mod tests {
                  computed {computed}×"
             );
         }
+    }
+
+    #[test]
+    fn gop_stream_decoder_byte_parity_rgb555_packed_format() {
+        // Forces the packed 15-bpp path in `encode_keyframe` (no
+        // planar, no sub filter, no palette — direct `copy_from_slice`).
+        // The RGB565 parity test covers the 16-bpp packed path; this
+        // test pins the 15-bpp packed path separately so a regression
+        // in bpp-specific handling lands as a format-specific diff
+        // rather than a single packed-format mismatch.
+        //
+        // Frame 0 (keyframe): solid white (15-bit: 0x7FFF).
+        // Frame 1 (delta): pixel (0,0) → black (15-bit: 0x0001).
+        // Frame 2 (delta): pixel (1,0) → red (15-bit: 0x7C00).
+        use crate::ZmbzEncoder;
+
+        let (w, h) = (8u16, 8u16);
+        let k_minus_one_rgb555: u32 = 2; // K=3 → 2 deltas.
+
+        let make_solid = |px: u16| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(w as usize * h as usize * 2);
+            for _ in 0..(w as usize * h as usize) {
+                raw.extend_from_slice(&px.to_le_bytes());
+            }
+            raw
+        };
+
+        let f0 = make_solid(0x7FFF); // white
+        let mut f1 = f0.clone();
+        f1[0..2].copy_from_slice(&0x0001u16.to_le_bytes()); // pixel (0,0) → black
+        let mut f2 = f1.clone();
+        f2[2..4].copy_from_slice(&0x7C00u16.to_le_bytes()); // pixel (1,0) → red
+
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb555, CompressionType::Zlib);
+        let gop = enc
+            .encode_gop_atomic_video(&[&f0, &f1, &f2], None)
+            .expect("encode_gop_atomic_video");
+
+        // ── Path A: decode_gop_atomic ─────────────────────────
+        let mut dec_a = ZmbzDecoder::new(w, h, 15);
+        let path_a = dec_a
+            .decode_gop_atomic(
+                &gop.gop_video_payload,
+                CompressionType::Zlib,
+                gop.gop_video_uncompressed,
+                gop.keyframe_decompressed,
+                k_minus_one_rgb555,
+            )
+            .expect("decode_gop_atomic");
+
+        // ── Path B: GopStreamDecoder::try_next loop on a fresh decoder ─
+        let decompressed = decompress(
+            &gop.gop_video_payload,
+            CompressionType::Zlib,
+            gop.gop_video_uncompressed as usize,
+        )
+        .expect("decompress");
+        let mut dec_b = ZmbzDecoder::new(w, h, 15);
+        let mut stream = GopStreamDecoder::new(
+            &mut dec_b,
+            &decompressed,
+            gop.keyframe_decompressed,
+            k_minus_one_rgb555,
+        );
+        let mut path_b = Vec::with_capacity(3);
+        while let Some(frame) = stream.try_next().expect("try_next") {
+            path_b.push(frame);
+        }
+
+        // ── Parity assertion ───────────────────────────────
+        assert_eq!(
+            path_a.len(),
+            3,
+            "bulk decoder must yield K=3 frames (1 keyframe + 2 deltas)"
+        );
+        assert_eq!(
+            path_b.len(),
+            3,
+            "streaming decoder must yield K=3 frames (1 keyframe + 2 deltas)"
+        );
+        for (i, (fa, fb)) in path_a.iter().zip(path_b.iter()).enumerate() {
+            assert_eq!(
+                fa.pixels, fb.pixels,
+                "frame {i}/3 RGBA differs between decode_gop_atomic and \
+                 GopStreamDecoder::try_next — divergence on RGB555 packed \
+                 format pinpoints either the encoder's packed-format path \
+                 in `encode_keyframe` (direct copy_from_slice, no planar \
+                 / sub / palette) or the decoder's symmetric path in \
+                 `decode_keyframe`'s `else` branch (packed formats)."
+            );
+        }
+    }
+
+    #[test]
+    fn gop_stream_decoder_byte_parity_skip_frame_mid_gop() {
+        // Forces the §6.15 INNER_FLAG_SKIP_FRAME path mid-GOP in both
+        // decoder paths. Frame 2 is byte-identical to frame 1, so the
+        // encoder's `encode_gop_atomic_video` emits a 1-byte inner
+        // `[INNER_FLAG_SKIP_FRAME]` chunk for it (the shortest encoding
+        // for an unchanged-pixel buffer). The decoder's `apply_delta`
+        // early-returns on this byte pattern without walking the
+        // per-block opcode stream, reusing `prev_frame` as-is.
+        //
+        // Frame 0 (keyframe): solid red (RGB565 0xF800).
+        // Frame 1 (delta): solid green (RGB565 0x07E0) — all pixels
+        //   change, forces a non-trivial opcode stream.
+        // Frame 2 (SKIP-frame): byte-identical to frame 1 — encoder
+        //   emits `[INNER_FLAG_SKIP_FRAME]` per §6.15.
+        use crate::ZmbzEncoder;
+
+        let (w, h) = (8u16, 8u16);
+        let k_minus_one_skip: u32 = 2; // K=3 → 2 deltas (delta + SKIP-frame).
+
+        let make_solid = |px: u16| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(w as usize * h as usize * 2);
+            for _ in 0..(w as usize * h as usize) {
+                raw.extend_from_slice(&px.to_le_bytes());
+            }
+            raw
+        };
+
+        let f0 = make_solid(0xF800); // red
+        let f1 = make_solid(0x07E0); // green (different from f0 → non-trivial delta)
+        let f2 = f1.clone(); // byte-identical to f1 → SKIP-frame
+
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let gop = enc
+            .encode_gop_atomic_video(&[&f0, &f1, &f2], None)
+            .expect("encode_gop_atomic_video");
+
+        // Sanity: the encoder MUST have emitted INNER_FLAG_SKIP_FRAME
+        // on frame 2's inner flags byte (skip-frame is the shortest
+        // encoding for an unchanged-pixel buffer). The SKIP-frame chunk
+        // is exactly 1 byte at the tail of the decompressed GOP body
+        // (after keyframe + delta1). Verify the last byte is
+        // INNER_FLAG_SKIP_FRAME (0x08).
+        let decompressed = decompress(
+            &gop.gop_video_payload,
+            CompressionType::Zlib,
+            gop.gop_video_uncompressed as usize,
+        )
+        .expect("decompress");
+        assert_eq!(
+            decompressed.last().copied(),
+            Some(INNER_FLAG_SKIP_FRAME),
+            "last byte of decompressed GOP body MUST be INNER_FLAG_SKIP_FRAME \
+             (0x08) for a frame-2-identical-to-frame-1 fixture; if this \
+             fails, either the encoder's byte-equality check in \
+             `encode_gop_atomic_video` is no longer triggering for \
+             unchanged frames (audit `encode_skip_frame`) or the decoder \
+             sanity here is wrong"
+        );
+
+        // ── Path A: decode_gop_atomic ─────────────────────────
+        let mut dec_a = ZmbzDecoder::new(w, h, 16);
+        let path_a = dec_a
+            .decode_gop_atomic(
+                &gop.gop_video_payload,
+                CompressionType::Zlib,
+                gop.gop_video_uncompressed,
+                gop.keyframe_decompressed,
+                k_minus_one_skip,
+            )
+            .expect("decode_gop_atomic");
+
+        // ── Path B: GopStreamDecoder::try_next loop on a fresh decoder ─
+        let mut dec_b = ZmbzDecoder::new(w, h, 16);
+        let mut stream = GopStreamDecoder::new(
+            &mut dec_b,
+            &decompressed,
+            gop.keyframe_decompressed,
+            k_minus_one_skip,
+        );
+        let mut path_b = Vec::with_capacity(3);
+        while let Some(frame) = stream.try_next().expect("try_next") {
+            path_b.push(frame);
+        }
+
+        // ── Parity assertion ───────────────────────────────
+        assert_eq!(
+            path_a.len(),
+            3,
+            "bulk decoder must yield K=3 frames (1 keyframe + 2 deltas)"
+        );
+        assert_eq!(
+            path_b.len(),
+            3,
+            "streaming decoder must yield K=3 frames (1 keyframe + 2 deltas)"
+        );
+        for (i, (fa, fb)) in path_a.iter().zip(path_b.iter()).enumerate() {
+            assert_eq!(
+                fa.pixels, fb.pixels,
+                "frame {i}/3 RGBA differs between decode_gop_atomic and \
+                 GopStreamDecoder::try_next — divergence on §6.15 \
+                 SKIP-frame pinpoints the decoder's early-return on \
+                 INNER_FLAG_SKIP_FRAME in `apply_delta` (or the \
+                 streaming decoder's per-byte validation in `try_next`'s \
+                 post-pre-check-removal path)."
+            );
+        }
+
+        // Sanity: SKIP-frame correctly preserves prev_frame (frame 2's
+        // pixels must equal frame 1's, NOT keyframe's).
+        assert_eq!(
+            path_a[2].pixels, path_a[1].pixels,
+            "SKIP-frame (frame 2) MUST reuse prev_frame (= frame 1's \
+             buffer), not reset to keyframe. If this fails, \
+             `apply_delta`'s INNER_FLAG_SKIP_FRAME early-return is \
+             incorrectly touching prev_frame."
+        );
     }
 
     #[test]
