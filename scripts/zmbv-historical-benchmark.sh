@@ -64,7 +64,7 @@ find_gnu_time() {
         local p
         p=$(command -v "$candidate" 2>/dev/null || echo "")
         if [[ -x "$p" ]]; then
-            if "$p" -v /bin/true 2>&1 | grep -q 'Maximum resident' || true; then
+            if "$p" -v /bin/true 2>&1 | grep 'Maximum resident' >/dev/null 2>&1; then
                 echo "$p"
                 return 0
             fi

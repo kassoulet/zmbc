@@ -567,6 +567,7 @@ fn bench_zmbc(input: &str) -> Result<(), String> {
                     n_minus_one,
                 );
                 let mut count = 0u32;
+                #[allow(clippy::redundant_pattern_matching)]
                 while let Some(_) = stream.try_next().map_err(|e| format!("decode GOP: {e}"))? {
                     count += 1;
                 }

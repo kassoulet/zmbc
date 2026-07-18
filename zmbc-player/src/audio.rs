@@ -597,8 +597,8 @@ impl AudioEngine {
                             .find(|c| c.channels() >= channels as cpal::ChannelCount);
                         match compatible_cfg {
                             Some(c) => {
-                                let min = c.min_sample_rate().0;
-                                let max = c.max_sample_rate().0;
+                                let min = c.min_sample_rate();
+                                let max = c.max_sample_rate();
                                 // Prefer the source rate if it
                                 // falls inside the device's
                                 // supported range; if the
@@ -630,7 +630,7 @@ impl AudioEngine {
                 }
                 fallback
             },
-            |cfg| cfg.sample_rate().0,
+            |cfg| cfg.sample_rate(),
         );
         let final_rate = if device_rate != sample_rate && device_rate > 0 {
             eprintln!(
@@ -656,7 +656,7 @@ impl AudioEngine {
 
         let config = cpal::StreamConfig {
             channels: channels as cpal::ChannelCount,
-            sample_rate: cpal::SampleRate(final_rate),
+            sample_rate: final_rate,
             buffer_size: cpal::BufferSize::Default,
         };
 
@@ -664,7 +664,7 @@ impl AudioEngine {
         let underruns_clone = Arc::clone(&underruns);
         let volume_clone = Arc::clone(&volume);
         let stream = match device.build_output_stream(
-            &config,
+            config,
             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                 let mut buf = buf_clone.lock().expect("audio callback mutex poisoned");
                 let mut underrun_samples: u64 = 0;

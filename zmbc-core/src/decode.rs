@@ -592,6 +592,18 @@ impl ZmbzDecoder {
         while let Some(frame) = stream.try_next()? {
             frames.push(frame);
         }
+        #[cfg(feature = "memory-budget-assert")]
+        {
+            const MEMORY_BUDGET_WARN_BYTES: u64 = 1 << 30; // 1 GiB
+            let pixel_memory =
+                (frames.len() as u64) * (self.width as u64) * (self.height as u64) * 4;
+            if pixel_memory > MEMORY_BUDGET_WARN_BYTES {
+                eprintln!(
+                    "[zmbc-core] WARNING: GOP decoded pixel buffer ({}) exceeds memory budget ({})",
+                    pixel_memory, MEMORY_BUDGET_WARN_BYTES
+                );
+            }
+        }
         Ok(frames)
     }
 
@@ -667,9 +679,10 @@ pub struct GopStreamDecoder<'a> {
     decompressed: &'a [u8],
     cursor: usize,
     keyframe_decompressed: usize,
-    n_minus_one: u32,
-    frame_index: u32,
-    done: bool,
+    /// Total number of frames in this GOP (n_minus_one + 1).
+    total_frames: u32,
+    /// Countdown: decrements on each frame yield; zero = done.
+    frames_remaining: u32,
 }
 
 impl<'a> GopStreamDecoder<'a> {
@@ -686,14 +699,14 @@ impl<'a> GopStreamDecoder<'a> {
         keyframe_decompressed: u32,
         n_minus_one: u32,
     ) -> Self {
+        let total = n_minus_one.saturating_add(1);
         GopStreamDecoder {
             decoder,
             decompressed,
             cursor: keyframe_decompressed as usize,
             keyframe_decompressed: keyframe_decompressed as usize,
-            n_minus_one,
-            frame_index: 0,
-            done: false,
+            total_frames: total,
+            frames_remaining: total,
         }
     }
 
@@ -702,12 +715,12 @@ impl<'a> GopStreamDecoder<'a> {
     /// Returns `Ok(None)` when all frames have been yielded.
     /// Returns `Err` on malformed data (truncated frame, unknown opcode, etc.).
     pub fn try_next(&mut self) -> Result<Option<DecodedFrame>, ZmbzError> {
-        if self.done {
+        if self.frames_remaining == 0 {
             return Ok(None);
         }
 
-        if self.frame_index == 0 {
-            // Decode the keyframe.
+        if self.frames_remaining == self.total_frames {
+            // Decode the keyframe (always the first frame yielded).
             if self.keyframe_decompressed > self.decompressed.len() {
                 return Err(ZmbzError::GopInnerByteRangeInvalid {
                     keyframe_decompressed: self.keyframe_decompressed as u32,
@@ -716,9 +729,16 @@ impl<'a> GopStreamDecoder<'a> {
             }
             let kf_slice = &self.decompressed[..self.keyframe_decompressed];
             let rgba = self.decoder.apply_inner_keyframe_body(kf_slice)?;
-            self.frame_index = 1;
-            if self.frame_index > self.n_minus_one {
-                self.done = true;
+            self.frames_remaining -= 1;
+            if self.frames_remaining == 0 {
+                // Validate that the decompressed stream has no
+                // trailing bytes after the keyframe (single-frame GOP).
+                if self.cursor != self.decompressed.len() {
+                    return Err(ZmbzError::TruncatedFrame {
+                        expected: self.cursor,
+                        got: self.decompressed.len(),
+                    });
+                }
             }
             return Ok(Some(DecodedFrame {
                 width: self.decoder.width,
@@ -748,8 +768,8 @@ impl<'a> GopStreamDecoder<'a> {
             self.decoder.bpp,
             &self.decoder.palette,
         );
-        self.frame_index += 1;
-        if self.frame_index > self.n_minus_one {
+        self.frames_remaining -= 1;
+        if self.frames_remaining == 0 {
             // Validate cursor consumed exactly the remaining bytes.
             if self.cursor != self.decompressed.len() {
                 return Err(ZmbzError::TruncatedFrame {
@@ -757,7 +777,6 @@ impl<'a> GopStreamDecoder<'a> {
                     got: self.decompressed.len(),
                 });
             }
-            self.done = true;
         }
         Ok(Some(DecodedFrame {
             width: self.decoder.width,
@@ -1650,7 +1669,7 @@ mod tests {
         // Build a 4-frame GOP: keyframe + 3 deltas (skip, raw, skip).
         let pixels: Vec<u8> = (0..w as usize * h as usize)
             .flat_map(|i| {
-                let v = (i as u16 * 257) as u16;
+                let v = i as u16 * 257;
                 v.to_le_bytes()
             })
             .collect();
@@ -1719,6 +1738,89 @@ mod tests {
             assert_eq!(atomic.width, streamed.width, "frame {i}: width match");
             assert_eq!(atomic.height, streamed.height, "frame {i}: height match");
         }
+    }
+
+    #[test]
+    fn gop_stream_decoder_countdown_terminates_with_none() {
+        // Verify the countdown-based termination returns Ok(None)
+        // after all frames are exhausted, and stays idempotent.
+        let w: u16 = 8;
+        let h: u16 = 8;
+        let bpp: u8 = 16;
+
+        // Build a 3-frame GOP: keyframe + 2 skip deltas.
+        let frame_size = w as usize * h as usize * 2; // 16 bpp = 2 bytes/px
+        let keyframe_pixels = vec![0xABu8; frame_size];
+        let mut raw = Vec::new();
+        raw.push(0x01); // KEYFRAME flags
+        raw.extend_from_slice(&keyframe_pixels);
+        // Two skip frames (1 byte each, §6.15)
+        raw.push(INNER_FLAG_SKIP_FRAME);
+        raw.push(INNER_FLAG_SKIP_FRAME);
+
+        let keyframe_decompressed = (1 + frame_size) as u32;
+        let n_minus_one = 2u32; // 3 frames total
+
+        let mut decoder = ZmbzDecoder::new(w, h, bpp);
+        let mut stream =
+            GopStreamDecoder::new(&mut decoder, &raw, keyframe_decompressed, n_minus_one);
+
+        // Frame 0 (keyframe) → Some
+        let f0 = stream.try_next().expect("frame 0");
+        assert!(f0.is_some(), "keyframe must yield Some");
+
+        // Frame 1 (delta) → Some
+        let f1 = stream.try_next().expect("frame 1");
+        assert!(f1.is_some(), "delta 1 must yield Some");
+
+        // Frame 2 (delta) → Some
+        let f2 = stream.try_next().expect("frame 2");
+        assert!(f2.is_some(), "delta 2 must yield Some");
+
+        // Exhausted → None
+        let exhausted = stream.try_next().expect("exhausted");
+        assert!(exhausted.is_none(), "after last frame must yield None");
+
+        // Idempotent: subsequent calls still yield None
+        let again = stream.try_next().expect("again");
+        assert!(again.is_none(), "idempotent: must keep yielding None");
+
+        // Verify we got exactly the right count and didn't miss any.
+        let expected_rgba = w as usize * h as usize * 4;
+        assert_eq!(
+            f0.unwrap().pixels.len(),
+            expected_rgba,
+            "keyframe RGBA size"
+        );
+        assert_eq!(f1.unwrap().pixels.len(), expected_rgba, "delta 1 RGBA size");
+        assert_eq!(f2.unwrap().pixels.len(), expected_rgba, "delta 2 RGBA size");
+    }
+
+    #[test]
+    fn gop_stream_decoder_single_frame_countdown() {
+        // Single-frame GOP: n_minus_one=0 → one keyframe, then None.
+        let w: u16 = 4;
+        let h: u16 = 4;
+        let bpp: u8 = 8;
+        let frame_size = w as usize * h as usize; // 8 bpp = 1 byte/px
+        let mut raw = vec![0x01u8]; // KEYFRAME flags
+        raw.extend(vec![0x42u8; frame_size]);
+
+        let keyframe_decompressed = raw.len() as u32;
+        let n_minus_one = 0u32;
+
+        let mut decoder = ZmbzDecoder::new(w, h, bpp);
+        let mut stream =
+            GopStreamDecoder::new(&mut decoder, &raw, keyframe_decompressed, n_minus_one);
+
+        let f0 = stream.try_next().expect("keyframe");
+        assert!(f0.is_some(), "single-frame GOP must yield keyframe");
+
+        let exhausted = stream.try_next().expect("exhausted");
+        assert!(exhausted.is_none(), "single-frame GOP exhausted");
+
+        let again = stream.try_next().expect("again");
+        assert!(again.is_none(), "single-frame GOP idempotent");
     }
 
     #[test]

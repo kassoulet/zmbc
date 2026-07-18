@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use eframe::egui::{Color32, ColorImage, TextureFilter, TextureHandle, TextureOptions};
 use zmbc_core::{
-    CompressionType, Framerate, PixelFormat, SeekableZmbcReader, ZmbcHeader, ZmbzDecoder,
+    decompress, CompressionType, Framerate, GopStreamDecoder, PixelFormat, SeekableZmbcReader,
+    ZmbcHeader, ZmbzDecoder,
 };
 
 use crate::audio::AudioEngine;
@@ -616,23 +617,41 @@ impl PlayerApp {
                 }
                 zmbc_core::ContainerBlock::Gop(g) => {
                     let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                    let dec = self.decoder.decode_gop_atomic(
+                    let dec = decompress(
                         &g.video.gop_video_payload,
                         compression,
-                        g.video.gop_video_uncompressed,
-                        g.video.keyframe_decompressed,
-                        n_minus_one,
+                        g.video.gop_video_uncompressed as usize,
                     );
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     match dec {
-                        Ok(frames) => {
-                            // Surface only the slot at `target`; the rest
-                            // are discarded after decoder-state reset.
+                        Ok(data) => {
+                            let mut stream = GopStreamDecoder::new(
+                                &mut self.decoder,
+                                &data,
+                                g.video.keyframe_decompressed,
+                                n_minus_one,
+                            );
+                            // Stream to the slot at `target`; decoder state
+                            // is advanced in-place, no full-Vec allocation.
                             let slot = (target - current_cum) as usize;
-                            if let Some(f) = frames.into_iter().nth(slot) {
-                                if current_cum == target {
-                                    self.current_rgba = f.pixels;
-                                    final_ms = ms;
+                            let mut idx = 0usize;
+                            loop {
+                                match stream.try_next() {
+                                    Ok(Some(df)) => {
+                                        if idx == slot {
+                                            self.current_rgba = df.pixels;
+                                            final_ms = ms;
+                                            break;
+                                        }
+                                        idx += 1;
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        self.error_message = Some(format!(
+                                            "decode error during retreat at GOP frame {current_cum}: {e}"
+                                        ));
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -746,21 +765,39 @@ impl PlayerApp {
                 }
                 zmbc_core::ContainerBlock::Gop(g) => {
                     let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                    let dec = self.decoder.decode_gop_atomic(
+                    let dec = decompress(
                         &g.video.gop_video_payload,
                         self.compression,
-                        g.video.gop_video_uncompressed,
-                        g.video.keyframe_decompressed,
-                        n_minus_one,
+                        g.video.gop_video_uncompressed as usize,
                     );
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     match dec {
-                        Ok(frames) => {
+                        Ok(data) => {
+                            let mut stream = GopStreamDecoder::new(
+                                &mut self.decoder,
+                                &data,
+                                g.video.keyframe_decompressed,
+                                n_minus_one,
+                            );
                             let slot = (target - current_cum) as usize;
-                            if let Some(f) = frames.into_iter().nth(slot) {
-                                if current_cum == target {
-                                    self.current_rgba = f.pixels;
-                                    final_ms = ms;
+                            let mut idx = 0usize;
+                            loop {
+                                match stream.try_next() {
+                                    Ok(Some(df)) => {
+                                        if idx == slot {
+                                            self.current_rgba = df.pixels;
+                                            final_ms = ms;
+                                            break;
+                                        }
+                                        idx += 1;
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        self.error_message = Some(format!(
+                                            "decode error during seek at GOP frame {current_cum}: {e}"
+                                        ));
+                                        return;
+                                    }
                                 }
                             }
                         }

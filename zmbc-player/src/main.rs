@@ -3,7 +3,7 @@ use std::fs::File;
 use std::path::Path;
 
 use eframe::egui;
-use zmbc_core::{SeekableZmbcReader, ZmbcReader, ZmbzDecoder};
+use zmbc_core::{decompress, GopStreamDecoder, SeekableZmbcReader, ZmbcReader, ZmbzDecoder};
 
 mod app;
 mod audio;
@@ -168,25 +168,38 @@ fn write_frame_screenshot(input: &Path, output: &Path, frame_idx: u64) -> Result
                     }
                     zmbc_core::ContainerBlock::Gop(g) => {
                         let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                        let frames = decoder
-                            .decode_gop_atomic(
-                                &g.video.gop_video_payload,
-                                header.compression,
-                                g.video.gop_video_uncompressed,
-                                g.video.keyframe_decompressed,
-                                n_minus_one,
-                            )
-                            .map_err(|e| format!("decode GOP at frame {frame_idx}: {e}"))?;
-                        frames
-                            .into_iter()
-                            .nth(offset)
-                            .ok_or_else(|| {
-                                format!(
+                        let data = decompress(
+                            &g.video.gop_video_payload,
+                            header.compression,
+                            g.video.gop_video_uncompressed as usize,
+                        )
+                        .map_err(|e| format!("decode GOP at frame {frame_idx}: {e}"))?;
+                        let mut stream = GopStreamDecoder::new(
+                            &mut decoder,
+                            &data,
+                            g.video.keyframe_decompressed,
+                            n_minus_one,
+                        );
+                        let mut idx = 0usize;
+                        loop {
+                            match stream.try_next() {
+                                Ok(Some(df)) => {
+                                    if idx == offset {
+                                        break df.pixels;
+                                    }
+                                    idx += 1;
+                                }
+                                Ok(None) => {
+                                    return Err(format!(
                                     "GOP at frame {frame_idx}: offset {offset} out of range (K={})",
                                     g.frame_count
-                                )
-                            })?
-                            .pixels
+                                ));
+                                }
+                                Err(e) => {
+                                    return Err(format!("decode GOP at frame {frame_idx}: {e}"));
+                                }
+                            }
+                        }
                     }
                     _ => return Err(
                         "unknown ContainerBlock variant — file may be from a newer format version"
