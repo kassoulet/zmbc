@@ -38,10 +38,10 @@ zstd = "0.13"
 # from `env!("CARGO")` — Cargo's workspace resolver finds the
 # binary by name without any dev-dep declaration.
 
-# Criterion micro-benchmarks for decode pipeline functions.
+# Criterion micro-benchmarks for the codec + per-frame math hot paths.
 # Run via: cargo bench -p zmbc-core
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]
-name = "decode_bench"
+name = "codec_bench"
 harness = false

@@ -80,7 +80,15 @@ pub(crate) enum Commands {
         #[arg(long, conflicts_with_all = ["input", "pixel_format"], requires = "from_video")]
         force_pal8: bool,
 
-        /// Compression mode: 0 = zlib baseline re-encode, 1 = zstd deep-packed re-encode.
+        /// Compression mode: `--mode 1` (zstd) is recommended —
+        /// M1 has ~20-40% smaller output at level 19 and supports wasm.
+        /// `--mode 0` (zlib) is DEPRECATED for new encoding: passing it
+        /// still emits a valid `.zmbc` but triggers a one-line stderr
+        /// deprecation notice. The CLI default stays at `0` so Phase 1
+        /// (`ROADMAP `) introduces only the warning without changing
+        /// any default-driven behavior; `--mode 1` will become the
+        /// default in Phase 1b. Decoder support for legacy M0 zlib
+        /// files is permanent.
         #[arg(short = 'm', long, default_value = "0")]
         mode: u8,
 
@@ -106,7 +114,10 @@ pub(crate) enum Commands {
         zstd_level: i32,
 
         /// Zlib compression level (0–9, default 6). 0 is mapped to 6
-        /// inside the encoder. Only used with --mode 0.
+        /// inside the encoder. Only used with --mode 0. DEPRECATED —
+        /// emitting a stderr warning when explicitly set; --mode 0 is
+        /// itself deprecated in favour of --mode 1. See ROADMAP 
+        /// Phase 1.
         #[arg(long, default_value = "6")]
         zlib_level: i32,
 

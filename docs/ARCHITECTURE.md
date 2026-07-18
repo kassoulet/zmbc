@@ -544,7 +544,7 @@ never OOM. The non-streaming `run_encode_from_video` path was removed;
 ### 8.2 Web-player range-request seek (`` FH.4)
 
 The `zmbc-server` wasm bindings expose a stateful `ZmbcWasmDecoder`
-that's designed for the seek flow in §5.3, but the web shells still
+that's designed for the seek flow in §B.2, but the web shells still
 full-file-fetch the `.zmbc` and hardcode `bpp = 16`. The
 wiring is the next deliverable; the bindings are ready.
 

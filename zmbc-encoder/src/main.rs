@@ -867,6 +867,18 @@ fn main() {
 
     let cli = Cli::parse();
 
+    // ROADMAP Phase 1 — emit a stderr deprecation notice when the user
+    // explicitly opts into the legacy zlib paths. Default invocations
+    // (no `--mode` / `--zlib-level`) stay quiet so existing scripts and
+    // the project test suite don't get noisy. Field types stay `u8` /
+    // `i32` because the dispatch chain + tests assume defaults via
+    // clap — distinguishing explicit-vs-default via `Option<…>` would
+    // ripple through too many call sites for a warn-only cosmetic
+    // change.
+    if matches!(cli.command, Commands::Pack { .. }) {
+        warn_legacy_zlib_opts();
+    }
+
     match cli.command {
         Commands::Pack {
             from_video,
@@ -942,6 +954,196 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+// ROADMAP Phase 1.
+// Detect whether the user *explicitly* opted into a legacy mode by
+// scanning argv with a finite classifier. The CLI fields default to
+// zlib (`mode: u8 = 0`, `zlib_level: i32 = 6`) via clap, so flag-presence
+// in argv is the only way to tell "user chose zlib" from "user didn't
+// choose and default is zlib" without changing field types (which
+// would ripple through dispatch + tests — Phase 2 will fold the
+// removal in, when `--mode 0` itself disappears).
+//
+// The classifier only matches clap-accepted forms so dash-prefixed
+// filenames like `-m0.bin` or `-math.mkv` (legitimate positional args)
+// don't false-positive the warning.
+fn match_mode_token(token: &str, args: &[String], i: usize) -> Option<u8> {
+    // Two-token form: `--mode N` or `-m N` (value in next argv slot).
+    if token == "--mode" || token == "-m" {
+        return args.get(i + 1).and_then(|v| v.parse().ok());
+    }
+    // Long-equals / short-equals form: `--mode=N` or `-m=N`.
+    if let Some(rest) = token
+        .strip_prefix("--mode=")
+        .or_else(|| token.strip_prefix("-m="))
+    {
+        return rest.parse().ok();
+    }
+    // Clap-concatenated short: `-mN` where N is exactly one ASCII
+    // digit. Reject `-m0.bin` / `-math.mkv` (which pass the
+    // `starts_with("-m")` check but aren't clap tokens).
+    if let Some(rest) = token.strip_prefix("-m") {
+        if rest.chars().count() == 1 && rest.chars().all(|c| c.is_ascii_digit()) {
+            return rest.parse().ok();
+        }
+    }
+    None
+}
+
+fn should_warn_legacy_zlib(args: &[String]) -> bool {
+    let explicit_mode_zero = args
+        .iter()
+        .enumerate()
+        .any(|(i, a)| match_mode_token(a, args, i) == Some(0));
+    let explicit_zlib_level = args.iter().enumerate().any(|(i, a)| {
+        if a == "--zlib-level" {
+            // Two-token form. Gate on the next arg parsing as i32 so
+            // a malformed invocation (clap-erroring first) doesn't
+            // still smuggle a deprecation warning through stderr.
+            return args
+                .get(i + 1)
+                .and_then(|v| v.parse::<i32>().ok())
+                .is_some();
+        }
+        if let Some(rest) = a.strip_prefix("--zlib-level=") {
+            // `--zlib-level=N`: non-empty AND parses as i32.
+            return !rest.is_empty() && rest.parse::<i32>().is_ok();
+        }
+        false
+    });
+    explicit_mode_zero || explicit_zlib_level
+}
+
+/// ROADMAP Phase 1. Single-shot stderr notice when the user
+/// explicitly opts into a legacy zlib flag. Default invocations stay
+/// silent so the project test suite and existing scripts don't get
+/// chatty.
+fn warn_legacy_zlib_opts() {
+    let args: Vec<String> = std::env::args().collect();
+    if should_warn_legacy_zlib(&args) {
+        eprintln!(
+            "warning: --mode 0 (zlib) is deprecated; prefer --mode 1 (zstd). \
+             Decoder support for legacy M0 zlib `.zmbc` files is retained. \
+             See ROADMAP Phase 1."
+        );
+    }
+}
+
+// ROADMAP Phase 1 unit tests. Pin the argv-scan decision function so
+// future clap defaults, helper refactors, or short-flag aliasing can't
+// silently turn the deprecation warning into either a no-op (defeats
+// the project's nudge-to-modern) or a chatty default (annoys every `pack`
+// invocation in scripts + CI).
+#[cfg(test)]
+mod legacy_mode_warning_tests {
+    use super::should_warn_legacy_zlib;
+
+    fn args<const N: usize>(slice: [&str; N]) -> Vec<String> {
+        // `[&str; N]: IntoIterator` yields `Item = &str`, which feeds
+        // `String::from(&str)` cleanly. Avoid `.iter().map(String::to_string)`
+        // — the inferred `&&str` closure type doesn't reconcile against
+        // `<String>::to_string` regardless of which overload the
+        // compiler probes first, and the suite is bin-only so the
+        // error isn't caught until `cargo test --bin zmbc-encoder`.
+        slice.into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn default_invocation_does_not_warn() {
+        // No `--mode` / `--zlib-level` argv → parsed_mode=0 (clap
+        // default) but flag-absent → must NOT warn.
+        assert!(!should_warn_legacy_zlib(&[]));
+        assert!(!should_warn_legacy_zlib(&args([
+            "pack",
+            "--from-video",
+            "a.mkv",
+            "-o",
+            "out.zmbc"
+        ])));
+    }
+
+    #[test]
+    fn explicit_mode_zero_warns_in_every_form() {
+        assert!(should_warn_legacy_zlib(&args(["pack", "-m", "0"])));
+        assert!(should_warn_legacy_zlib(&args(["pack", "--mode", "0"])));
+        assert!(should_warn_legacy_zlib(&args(["pack", "-m0"])));
+        // clap 4 accepts short-flag-plus-equals: `-m=0` parses cleanly.
+        // Keeps the `match_mode_token` classifier branch honest so a
+        // future clap version that drops this form fails the test
+        // instead of falling back to a no-op.
+        assert!(should_warn_legacy_zlib(&args(["pack", "-m=0"])));
+        assert!(should_warn_legacy_zlib(&args(["pack", "--mode=0"])));
+    }
+
+    #[test]
+    fn explicit_mode_one_does_not_warn() {
+        assert!(!should_warn_legacy_zlib(&args(["pack", "--mode", "1"])));
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-m", "1"])));
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-m1"])));
+        assert!(!should_warn_legacy_zlib(&args(["pack", "--mode=1"])));
+    }
+    #[test]
+    fn zlib_level_alone_warns_regardless_of_mode_default() {
+        // User sets zlib level but no mode → clap default mode=0,
+        // body still emits warning since `--zlib-level` is explicit.
+        assert!(should_warn_legacy_zlib(&args([
+            "pack",
+            "--zlib-level",
+            "9"
+        ])));
+        assert!(should_warn_legacy_zlib(&args(["pack", "--zlib-level=9"])));
+        // Round-trip through the `--zlib-level=N` parse-gating fence.
+        assert!(!should_warn_legacy_zlib(&args([
+            "pack",
+            "--zlib-level",
+            "abc"
+        ])));
+        assert!(!should_warn_legacy_zlib(&args([
+            "pack",
+            "--zlib-level=abc"
+        ])));
+    }
+
+    #[test]
+    fn zlib_level_with_modern_mode_still_warns() {
+        // `--mode 1` + `--zlib-level` is an internally inconsistent
+        // invocation (zlib-level unused), but `--zlib-level` is a clear
+        // opt-in to the legacy control surface → warn.
+        assert!(should_warn_legacy_zlib(&args([
+            "pack",
+            "--mode",
+            "1",
+            "--zlib-level",
+            "9"
+        ])));
+        assert!(should_warn_legacy_zlib(&args([
+            "pack",
+            "-m1",
+            "--zlib-level=3"
+        ])));
+    }
+
+    /// Regression fence for the over-broad `starts_with("-m")` scan.
+    /// Each row pairs the dash-prefixed value with the parsed-mode-0
+    /// default so the false-positive would otherwise fire. The fixed
+    /// classifier only matches clap-accepted flag forms, so dash-prefixed
+    /// filenames / values never trip the warning.
+    #[test]
+    fn dash_prefixed_filenames_do_not_trigger() {
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-i", "-m0.bin"])));
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-o", "-m"])));
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-V", "-math.mkv"])));
+        // Concatenated short with non-digit suffix must NOT trigger.
+        assert!(!should_warn_legacy_zlib(&args(["pack", "-m0a"])));
+    }
+
+    /// `--zlib-level=` with no value → clap would reject; the
+    /// classifier shouldn't claim user intent where none exists.
+    #[test]
+    fn empty_zlib_level_does_not_trigger() {
+        assert!(!should_warn_legacy_zlib(&args(["pack", "--zlib-level="])));
     }
 }
 

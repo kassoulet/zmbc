@@ -243,7 +243,7 @@ Matroska (AVI cannot carry FLAC).
 | `zmbv-import.sh` | Batch inspect + repack every legacy `.avi` in a directory |
 | `zmbv-repack.sh` | Repack one DOSBox ZMBV+PCM `.avi` → optimized ZMBV+FLAC `.mkv` |
 | `zmbc-encode.sh` | Batch-encode to `.zmbc` in both modes, parallel, with GOP/Opus variants |
-| `zmbv-benchmark.sh` / `zmbv-benchmark-avi-repack.sh` | Compression benchmarks + HTML reports |
+| `zmbv-benchmark.sh` | Compression benchmarks + HTML reports (also accepts `avi-repack/*.mkv` inputs) |
 | `zmbv-gen-fixtures.sh` | Generate test fixtures from lavfi patterns and raw captures |
 | `check-doc-drift.sh` / `check-mermaid.sh` / `large-fixture-guard.sh` | CI / pre-commit guards |
 

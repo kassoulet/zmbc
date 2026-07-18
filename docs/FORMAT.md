@@ -376,7 +376,7 @@ format is unreleased WIP with no production data at risk).
 (full design discussion) · §6.32 (`--concat` — the audit invariant
 applies across stitched inputs) · §6.33 (streaming-memory audit —
 `gop_stats()`'s per-GOP scan is reused for `gop_pcm_offsets`) ·
-[`ARCHITECTURE.md` §4.1](./ARCHITECTURE.md#41-peak-decode-memory-formula)
+[`ARCHITECTURE.md` §B.1](./ARCHITECTURE.md#41-peak-decode-memory-formula)
 (peak memory formula, audio-ring term).
 
 ### Audio-Slice Semantics (FLAC — Per-GOP)

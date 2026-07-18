@@ -17,7 +17,7 @@ dependencies are transitive to all consumers unless otherwise noted.
 |---|---|---|
 | [`byteorder`](https://crates.io/crates/byteorder) | 1 | Little-endian read/write for the flat binary container (header, GOP lead-in, footer index, trailer). |
 | [`crc32c`](https://crates.io/crates/crc32c) | 0.6 | Per-GOP CRC-32C (GopBlock lead-in) + whole-stream CRC-32C (trailer). Hardware-accelerated when available. |
-| [`flate2`](https://crates.io/crates/flate2) | 1 | zlib decompression for `CompressionType::Zlib` payloads (keyframes + delta frames + audio). |
+| [`flate2`](https://crates.io/crates/flate2) | 1 | zlib decompression for `CompressionType::Zlib` payloads (keyframes + delta frames + audio). **Encoder-side `flate2` is deprecated** (ROADMAP Phase 1) — `--mode 0` emits a stderr warning; M1 (`zstd`) is the recommended path. Decoder-side support is permanent for legacy `.zmbc` files. |
 | [`zstd`](https://crates.io/crates/zstd) | 0.13 | Zstd decompression for `CompressionType::Zstd` payloads. Compiles for `wasm32-unknown-unknown` via the `wasm` feature. |
 
 ### zmbc-encoder
@@ -29,7 +29,7 @@ dependencies are transitive to all consumers unless otherwise noted.
 | `crc32c` | 0.6 | Computing the trailer CRC-32C after writing all GopBlocks. |
 | [`clap`](https://crates.io/crates/clap) | 4 (derive) | CLI argument parsing (`pack`, `info`, `verify` subcommands). |
 | [`claxon`](https://crates.io/crates/claxon) | 0.4 | FLAC decoder — used by the `verify` subcommand to validate per-GOP audio payloads. *Also a dev-dep of zmbc-core.* |
-| `flate2` | 1 | zlib compression for mode 0 re-encode. |
+| `flate2` | 1 | zlib compression for mode 0 re-encode. **Deprecated for new encoding** — ROADMAP Phase 1 emits a stderr warning on `--mode 0`. Retained (not yet removed) for back-compat with the existing CLI surface. |
 | `zstd` | 0.13 | Zstd compression for mode 1 re-encode. |
 | [`flacenc`](https://crates.io/crates/flacenc) | 0.5.1 | FLAC encoder — compresses per-GOP PCM audio into the `gop_audio_payload` block. *Also a dev-dep of zmbc-core.* |
 | [`signal-hook`](https://crates.io/crates/signal-hook) | 0.3 | Graceful shutdown on SIGINT/SIGTERM during long encodes. |
@@ -91,7 +91,7 @@ These programs must be installed on the **host system** (not managed by Cargo).
 
 | Tool | Required by | Version | Purpose |
 |---|---|---|---|
-| **`ffmpeg`** | zmbc-encoder (pack), zmbc-player (ffmpeg-backed §6.19) | ≥ 4.x with `zmbv` codec compiled in | Source video demux / decode (encoder); future general-playback backend (player). The encoder pipes raw video frames + PCM audio through `ffmpeg`'s `libavcodec` ZMBV decoder in the `--from-video` path. |
+| **`ffmpeg`** | zmbc-encoder (pack), zmbc-player (ffmpeg-backed ) | ≥ 4.x with `zmbv` codec compiled in | Source video demux / decode (encoder); future general-playback backend (player). The encoder pipes raw video frames + PCM audio through `ffmpeg`'s `libavcodec` ZMBV decoder in the `--from-video` path. |
 | **`ffprobe`** | zmbc-encoder (pack) | ≥ 4.x (shipped with ffmpeg) | Source video metadata extraction (width, height, pixel format, framerate, audio params, duration, bitrate) via `-show_entries`. |
 
 Check for ffmpeg availability:
