@@ -1869,3 +1869,305 @@ fn read_reference_png_by_index(dir: &Path, idx: u32) -> String {
     });
     STANDARD_ENGINE.encode(&bytes)
 }
+
+// ── Streaming decoder byte-parity e2e ────────────────────────────────────
+//
+// `e2e_lossless_rgb_round_trip_for_multiple_fixtures` covers the
+// public `SeekableZmbcReader` + `decode_gop_atomic` pipeline against
+// every fixture × mode × keyframe-interval × per-gop-time-audio
+// combination — 44 encode passes total. But the bulk decoder
+// `decode_gop_atomic` is implemented as a thin wrapper around
+// `GopStreamDecoder::new` + `try_next` loop + Vec collector
+// (`zmbc-core/src/decode.rs::ZmbzDecoder::decode_gop_atomic`).
+// Strictly speaking, asserting equality between the two public
+// surfaces on well-formed encoder round-trips is tautological at the
+// bytecode level — they share implementation.
+//
+// The test is still valuable as a **post-hoc divergence fence**: if a
+// future refactor decouples the bulk decoder from the streaming
+// decoder (e.g. diverges the inner-keyframe body loaders, swaps the
+// per-block opcode walker, replaces `try_next` with a different
+// state machine, or adds a length-check short-circuit in only one
+// path), this test catches the divergence against the real-world
+// fixture content that the 8 synthetic 8×8 parity tests in
+// `decode.rs::tests` cannot reach.
+//
+// Key design choices vs the synthetic parity tests:
+//   - **Skips pre-flight length check** intentionally. `decode_gop_atomic`
+//     explicitly errors with `TruncatedFrame` if
+//     `decompressed.len() != gop_video_uncompressed` before
+//     constructing the streaming decoder. The streaming path lets
+//     `GopStreamDecoder::try_next`'s internal cursor equality check
+//     surface that case itself. We deliberately do NOT mirror the
+//     pre-flight assertion here — keeping the streaming path's
+//     outcomes driven by `GopStreamDecoder`'s own error envelope
+//     preserves its identity as a regression fence for that exact
+//     boundary.
+//   - **Skips the FrameBlock arm**. `run_encoder_pack` only emits
+//     current-version `GopBlock` streams; legacy FrameBlock parity
+//     coverage is already provided by the synthetic parity tests.
+//
+// See ROADMAP and the audit note on multi-video streaming
+// decoder coverage for context.
+
+/// Byte-equality check used by the streaming parity e2e. Reports only
+/// the first-diverging-byte offset and total count — dumping the
+/// full pixel Vec via default `assert_eq!` would flood stderr and
+/// burn tens of seconds per failed compare on real-world fixtures.
+fn assert_frames_byte_equal(
+    a: &zmbc_core::DecodedFrame,
+    s: &zmbc_core::DecodedFrame,
+    label: &str,
+    frame_idx: u32,
+    gop_idx: usize,
+) {
+    assert_eq!(
+        a.pixels.len(),
+        s.pixels.len(),
+        "{label}: frame #{frame_idx} (GOP #{gop_idx}) pixel buffer length differs: \
+         atomic={} streaming={}",
+        a.pixels.len(),
+        s.pixels.len()
+    );
+    if a.pixels == s.pixels {
+        return;
+    }
+    let first_diff = a
+        .pixels
+        .iter()
+        .zip(s.pixels.iter())
+        .position(|(x, y)| x != y);
+    let total_diff = a
+        .pixels
+        .iter()
+        .zip(s.pixels.iter())
+        .filter(|(x, y)| x != y)
+        .count();
+    panic!(
+        "{label}: frame #{frame_idx} (GOP #{gop_idx}) pixel parity FAIL: \
+         first diverging byte = {first_diff:?}, total differing bytes = {total_diff}, \
+         buffer length = {}",
+        a.pixels.len()
+    );
+}
+
+#[test]
+fn e2e_streaming_decoder_byte_parity_for_matrix() {
+    // Function-level imports mirror the style used by the existing
+    // `decode_all_frames` / `decode_zmbc_audio_pcm` helpers in this
+    // file: each top-level test/helper scopes its own `zmbc_core::*`
+    // imports so the top of the file stays uncluttered.
+    use zmbc_core::{
+        decompress, ContainerBlock, DecodedFrame, GopStreamDecoder, SeekableZmbcReader, ZmbzDecoder,
+    };
+
+    // Same triple gating as the existing e2e round-trip — see the
+    // `ffmpeg_available` / `ffprobe_available` / `cargo_available`
+    // notes at the top of `e2e_lossless_rgb_round_trip_for_multiple_fixtures`.
+    if !ffmpeg_available() {
+        eprintln!(
+            "SKIPPING: ffmpeg not on PATH. The streaming e2e parity test shells \
+             out to ffmpeg for fixture encoding; install ffmpeg to enable."
+        );
+        return;
+    }
+    if !ffprobe_available() {
+        eprintln!(
+            "SKIPPING: ffprobe not on PATH. The streaming e2e parity test probes \
+             the fixture's frame count via ffprobe; install ffprobe to enable."
+        );
+        return;
+    }
+    if !cargo_available() {
+        eprintln!(
+            "SKIPPING: cargo not on PATH at CARGO={CARGO:?}. The streaming e2e \
+             parity test spawns `cargo run --bin zmbc-encoder`; cargo must be present.",
+            CARGO = env!("CARGO")
+        );
+        return;
+    }
+
+    // Probe all fixture paths upfront; skip missing / probe-failed /
+    // short / mismatched-pix_fmt fixtures identically to the existing
+    // round-trip test.
+    let mut per_spec_state: Vec<(&FixtureSpec, PathBuf, u32, ProbeFormat)> = Vec::new();
+    let mut skipped_specs: Vec<String> = Vec::new();
+    for spec in E2E_FIXTURES {
+        let fixture_path = spec.resolve_path();
+        if !fixture_path.exists() {
+            skipped_specs.push(format!("{} (missing)", spec.name));
+            continue;
+        }
+        let Some((pix, dims)) = probe_pix_fmt_and_dims(&fixture_path) else {
+            skipped_specs.push(format!(
+                "{} (ffprobe failed to probe width/height/pix_fmt)",
+                spec.name
+            ));
+            continue;
+        };
+        if pix != spec.pix_fmt {
+            skipped_specs.push(format!(
+                "{} (expected pix_fmt={}, got {pix})",
+                spec.name, spec.pix_fmt
+            ));
+            continue;
+        }
+        let frame_count = fixture_frame_count(&fixture_path);
+        if frame_count < ENCODE_WINDOW_FRAMES {
+            skipped_specs.push(format!(
+                "{} (only {frame_count} frames, need >= {ENCODE_WINDOW_FRAMES})",
+                spec.name
+            ));
+            continue;
+        }
+        per_spec_state.push((spec, fixture_path, frame_count, dims));
+    }
+
+    if per_spec_state.is_empty() {
+        eprintln!(
+            "SKIPPING: no fixtures available (skipped: {}). \
+             Run `scripts/zmbv-gen-fixtures.sh` to generate them.",
+            skipped_specs.join(", ")
+        );
+        return;
+    }
+
+    let temp_dir = TestTempDir::new("streaming_e2e");
+    let mut total_gops: usize = 0;
+    let mut total_frames: usize = 0;
+    let mut results: Vec<String> = Vec::new();
+
+    for (spec, fixture_path, _fixture_frames, _dims) in &per_spec_state {
+        for &mode in spec.modes {
+            let label = spec.mode_label(mode);
+            let clipped = temp_dir.path().join(format!("{label}_in.mkv"));
+            let packed = temp_dir.path().join(format!("{label}.zmbc"));
+
+            clip_first_n_frames(fixture_path, ENCODE_WINDOW_FRAMES, &clipped);
+            run_encoder_pack(
+                &clipped,
+                &packed,
+                mode,
+                spec.keyframe_interval,
+                spec.per_gop_time_audio,
+            );
+
+            // Walk every ContainerBlock; for each GopBlock, decode via
+            // both `decode_gop_atomic` and `GopStreamDecoder::try_next`
+            // against fresh `ZmbzDecoder` instances, asserting
+            // byte-equality of every yielded `DecodedFrame.pixels`.
+            let file = std::fs::File::open(&packed).expect("open packed .zmbc");
+            let mut reader = SeekableZmbcReader::new(file).expect("parse packed .zmbc header");
+            let header = reader.header().clone();
+            let compression = header.compression;
+
+            let mut atomic_decoder = ZmbzDecoder::new_with_pixel_format(
+                header.width,
+                header.height,
+                header.pixel_format,
+            );
+            let mut streaming_decoder = ZmbzDecoder::new_with_pixel_format(
+                header.width,
+                header.height,
+                header.pixel_format,
+            );
+
+            let mut frame_idx: u32 = 0;
+            let mut gop_count: usize = 0;
+            while let Some(block) = reader.next_frame().expect("next_frame") {
+                if let ContainerBlock::Gop(gb) = &block {
+                    gop_count += 1;
+                    let n_minus_one = (gb.frame_count as u32).saturating_sub(1);
+
+                    // Bulk path: collect all K frames via the public
+                    // Vec-returning API.
+                    let atomic_frames = atomic_decoder
+                        .decode_gop_atomic(
+                            &gb.video.gop_video_payload,
+                            compression,
+                            gb.video.gop_video_uncompressed,
+                            gb.video.keyframe_decompressed,
+                            n_minus_one,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("{label}: GOP #{gop_count} decode_gop_atomic: {e}")
+                        });
+
+                    // Streaming path: decompress + construct
+                    // GopStreamDecoder + loop `try_next()` until `None`.
+                    // Deliberately no pre-flight `len() == gop_video_uncompressed`
+                    // assertion — that check lives inside `decode_gop_atomic`
+                    // and we want the streaming path's error envelope to
+                    // be exercised independently by `GopStreamDecoder`'s
+                    // own trailing-bytes cursor check.
+                    let decompressed = decompress(
+                        &gb.video.gop_video_payload,
+                        compression,
+                        gb.video.gop_video_uncompressed as usize,
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: GOP #{gop_count} decompress: {e}"));
+                    let mut stream = GopStreamDecoder::new(
+                        &mut streaming_decoder,
+                        &decompressed,
+                        gb.video.keyframe_decompressed,
+                        n_minus_one,
+                    );
+                    let mut streaming_frames: Vec<DecodedFrame> = Vec::new();
+                    loop {
+                        match stream.try_next() {
+                            Ok(Some(f)) => streaming_frames.push(f),
+                            Ok(None) => break,
+                            Err(e) => {
+                                panic!("{label}: GOP #{gop_count} GopStreamDecoder::try_next: {e}")
+                            }
+                        }
+                    }
+
+                    assert_eq!(
+                        atomic_frames.len(),
+                        streaming_frames.len(),
+                        "{label}: GOP #{gop_count} yield count mismatch: \
+                         decode_gop_atomic returned {}, streaming returned {} \
+                         (expected equal; n_minus_one={n_minus_one})",
+                        atomic_frames.len(),
+                        streaming_frames.len()
+                    );
+                    for (i, (a, s)) in atomic_frames
+                        .iter()
+                        .zip(streaming_frames.iter())
+                        .enumerate()
+                    {
+                        assert_frames_byte_equal(a, s, &label, frame_idx + i as u32, gop_count);
+                    }
+                    frame_idx += gb.frame_count as u32;
+                }
+            }
+
+            total_gops += gop_count;
+            total_frames += frame_idx as usize;
+            results.push(format!(
+                "{label}: OK ({gop_count} GOPs, {frame_idx} frames, byte-equal)"
+            ));
+            eprintln!(
+                "[streaming-e2e] {}",
+                results.last().expect("pushed one result above")
+            );
+        }
+    }
+
+    let round_trips = results.len();
+    eprintln!(
+        "[streaming-e2e] ALL OK: {} fixture(spec)×mode combinations \
+         = {round_trips} round-trips, {} GOPs, {} frames — all \
+         decode_gop_atomic ↔ GopStreamDecoder::try_next frame \
+         `.pixels` byte-equal. Skipped: {}.",
+        per_spec_state.len(),
+        total_gops,
+        total_frames,
+        if skipped_specs.is_empty() {
+            "none".to_string()
+        } else {
+            skipped_specs.join(", ")
+        }
+    );
+}
