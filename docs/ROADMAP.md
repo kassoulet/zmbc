@@ -298,7 +298,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 **Status:** 5 open. Pick up any time, no external blockers.
 
-### Add a flag if xmbc file contains multiple videos with different settings
+### Add a flag if zmbc file contains multiple videos with different settings
 
 **Status:** [ ] open — Priority: Medium
 
