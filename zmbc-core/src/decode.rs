@@ -1149,7 +1149,7 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::DELTA_MARKER;
+    use crate::encode::{DELTA_MARKER, OP_SKIP};
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use std::io::{Read, Write};
@@ -3094,6 +3094,331 @@ mod tests {
              Path A and Path B should hold identical `prev_frame` content after walking \
              the same 3 GOPs through equivalent decoders. A divergence here is a carry-state \
              bug that the per-frame parity check above would miss."
+        );
+    }
+
+    // ── Audit follow-up: GopStreamDecoder error-path pins ─────────────
+    //
+    // Three error paths that the parity-matrix tests don't exercise
+    // (they all rely on well-formed inner-ZMBV bodies). Each pins a
+    // different parser-safety rejection that fires INSIDE
+    // `GopStreamDecoder::try_next` (not in `decode_gop_atomic`'s
+    // pre-flight length check). Production callers rely on these
+    // returning the documented variant — a regression that swallowed
+    // them as `Ok(())`, surfaced as `TruncatedFrame` instead of
+    // `GopInnerByteRangeInvalid`, or let 0x04 through as an unknown
+    // opcode would corrupt the player/server/inspect walkers.
+    //
+    // Construction strategy across the three: synthetic chunks that
+    // bypass `encoder.encode_gop_atomic_video` (which only produces
+    // well-formed bodies), then walk the streaming decoder directly.
+
+    #[test]
+    fn gop_stream_decoder_errors_with_gop_inner_byte_range_invalid() {
+        // (a)#1. Pin the parser-safety check that surfaces
+        // `ZmbzError::GopInnerByteRangeInvalid { keyframe_decompressed,
+        // gop_video_uncompressed }` BEFORE the inner keyframe decode
+        // begins. Source: `try_next` line 768 of `decode.rs` — fires
+        // on the FIRST frame walk when
+        // `keyframe_decompressed > decompressed.len()`.
+        //
+        // The constructor `GopStreamDecoder::new` stores the offsets
+        // verbatim (no precondition validation); the check fires only
+        // inside `try_next` on the first frame. `decode_gop_atomic`'s
+        // pre-flight `len() mismatch` check does NOT catch this case
+        // (keyframe_decompressed is a logical-byte offset inside an
+        // already-decompressed buffer, not a compressed-bytes claim).
+        let mut dec = ZmbzDecoder::new(8, 8, 16); // RGB565
+                                                  // 100-byte decompressed buffer with arbitrary content; declare
+                                                  // a 1000-byte keyframe portion — clearly invalid.
+        let decompressed: Vec<u8> = (0..100u8).collect();
+        let mut stream = GopStreamDecoder::new(&mut dec, &decompressed, 1000, 1);
+        let err = stream.try_next().expect_err(
+            "keyframe_decompressed (1000) > decompressed.len() (100) must surface \
+             as GopInnerByteRangeInvalid before any keyframe body decode runs",
+        );
+        match err {
+            ZmbzError::GopInnerByteRangeInvalid {
+                keyframe_decompressed: kfd,
+                gop_video_uncompressed: gvu,
+            } => {
+                assert_eq!(
+                    kfd, 1000,
+                    "keyframe_decompressed must echo the declared value"
+                );
+                assert_eq!(
+                    gvu, 100,
+                    "gop_video_uncompressed must echo the actual decompressed buffer length"
+                );
+            }
+            other => panic!("expected GopInnerByteRangeInvalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gop_stream_decoder_errors_with_trailing_bytes_corruption() {
+        // (a)#2. Pin the streaming decoder's INTERNAL trailing-bytes
+        // check on the LAST frame walk (`try_next` line 829 of
+        // `decode.rs`): after all `n_minus_one + 1` frames have been
+        // yielded, `cursor` MUST equal `decompressed.len()`. A
+        // mismatch surfaces `TruncatedFrame { expected: cursor, got:
+        // decompressed.len() }`.
+        //
+        // The exclusive design intent (per the matrix-test precedent
+        // at line 1881+) is that `GopStreamDecoder::try_next`'s own
+        // check is exercised INDEPENDENTLY of `decode_gop_atomic`'s
+        // pre-flight length check. Here both paths CAN decode the
+        // well-formed portion; the trailing bytes are only visible to
+        // `try_next`'s post-walk validation.
+        //
+        // Construction: 2-frame GOP (1 keyframe + 1 SKIP delta), then
+        // APPEND 5 junk bytes to the decompressed body. The streaming
+        // decoder's cursor lands 5 bytes short of the buffer end
+        // after consuming both inner chunks and surfaces
+        // `TruncatedFrame { expected: <size - 5>, got: <size> }`.
+        let pixels = vec![0u8; 8 * 8];
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[255, 0, 0]); // entry 0 = red
+        let kf_chunk = zmbv_keyframe(0x03, Some(&palette), &pixels);
+        // Pal8 → 1-byte index per pixel, all-zero → palette entry 0 = red.
+        let d_chunk = zlib_compress(&[DELTA_MARKER, OP_SKIP]);
+        let kf_decompressed: Vec<u8> = {
+            let mut v = Vec::new();
+            ZlibDecoder::new(&kf_chunk[..]).read_to_end(&mut v).unwrap();
+            v
+        };
+        let d_decompressed: Vec<u8> = {
+            let mut v = Vec::new();
+            ZlibDecoder::new(&d_chunk[..]).read_to_end(&mut v).unwrap();
+            v
+        };
+        let keyframe_decompressed = kf_decompressed.len() as u32;
+        let mut gop_video_decompressed = kf_decompressed;
+        gop_video_decompressed.extend_from_slice(&d_decompressed);
+        let pre_tail_len = gop_video_decompressed.len();
+        gop_video_decompressed.extend_from_slice(&[0xFFu8; 5]); // trailing junk.
+        let post_tail_len = gop_video_decompressed.len();
+        assert_eq!(
+            post_tail_len,
+            pre_tail_len + 5,
+            "appended tail must be exactly 5 bytes"
+        );
+        let mut dec = ZmbzDecoder::new(8, 8, 8);
+        let mut stream = GopStreamDecoder::new(
+            &mut dec,
+            &gop_video_decompressed,
+            keyframe_decompressed,
+            1, // n_minus_one = 1
+        );
+        // Frame 0: keyframe. cursor advances to keyframe_decompressed.
+        let _frame0 = stream
+            .try_next()
+            .expect("keyframe decode")
+            .expect("frame 0");
+        // Frame 1: walk the SKIP delta; cursor ends at pre_tail_len;
+        // final cursor != decompressed.len() check fires.
+        let err = stream
+            .try_next()
+            .expect_err("5-byte trailing junk must surface as TruncatedFrame");
+        match err {
+            ZmbzError::TruncatedFrame { expected, got } => {
+                assert_eq!(
+                    expected, pre_tail_len,
+                    "expected (cursor) must equal the un-appended length"
+                );
+                assert_eq!(
+                    got, post_tail_len,
+                    "got (decompressed.len()) must equal the appended length"
+                );
+            }
+            other => panic!("expected TruncatedFrame from trailing-bytes check, got {other:?}"),
+        }
+        // After the err, frames_remaining has been decremented to 0;
+        // a subsequent try_next must return Ok(None) without re-firing.
+        let after_none = stream.try_next().expect("post-error try_next");
+        assert!(
+            after_none.is_none(),
+            "after a hard error, frames_remaining is 0, so try_next must return Ok(None)"
+        );
+    }
+
+    #[test]
+    fn gop_stream_decoder_errors_with_reserved_opcode_0x04() {
+        // (a)#3. Pin the inner-ZMBV decoder's explicit rejection of the
+        // reserved `OP_RAW + 1 = 0x04` opcode. From `apply_delta`'s
+        // match dispatch (line 539 of `decode.rs`):
+        //
+        //     0x04 => return Err(ZmbzError::UnknownDeltaOpcode(opcode)),
+        //
+        // The byte `0x04` is the SUB_FILTER_FLAG bit on the KEYFRAME
+        // flags byte (so it's a valid keyframe flag combination);
+        // on a DELTA opcode stream, it's a reserved / malformed byte.
+        // The decoder's spec doc notes this as "0x04 RESERVED —
+        // LZ-compressed raw (rejected as malformed)" — the decoder
+        // treats it as an unknown delta opcode and surfaces the byte
+        // verbatim in the error variant.
+        //
+        // Construction: 2-frame GOP with frame 0 = a normal pal8
+        // keyframe and frame 1 = `[DELTA_MARKER, 0x04, OP_SKIP]`
+        // delta. The `0x04` after `DELTA_MARKER` is the offending
+        // payload byte that fires the explicit match arm. Trailing
+        // `OP_SKIP` is unread — the `apply_delta` match returns Err
+        // before iterating to subsequent blocks.
+        let pixels = vec![0u8; 8 * 8];
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[255, 0, 0]);
+        let kf_chunk = zmbv_keyframe(0x03, Some(&palette), &pixels);
+        let d_inner = [DELTA_MARKER, 0x04u8, OP_SKIP];
+        let d_chunk = zlib_compress(&d_inner);
+        let kf_decompressed: Vec<u8> = {
+            let mut v = Vec::new();
+            ZlibDecoder::new(&kf_chunk[..]).read_to_end(&mut v).unwrap();
+            v
+        };
+        let d_decompressed: Vec<u8> = {
+            let mut v = Vec::new();
+            ZlibDecoder::new(&d_chunk[..]).read_to_end(&mut v).unwrap();
+            v
+        };
+        let keyframe_decompressed = kf_decompressed.len() as u32;
+        let mut gop_video_decompressed = kf_decompressed;
+        gop_video_decompressed.extend_from_slice(&d_decompressed);
+        let mut dec = ZmbzDecoder::new(8, 8, 8);
+        let mut stream = GopStreamDecoder::new(
+            &mut dec,
+            &gop_video_decompressed,
+            keyframe_decompressed,
+            1, // n_minus_one = 1
+        );
+        // Frame 0: keyframe succeeds.
+        let _frame0 = stream
+            .try_next()
+            .expect("keyframe decode")
+            .expect("frame 0");
+        // Frame 1: the 0x04 byte in the per-block opcode stream.
+        let err = stream
+            .try_next()
+            .expect_err("reserved opcode 0x04 in delta must be rejected");
+        match err {
+            ZmbzError::UnknownDeltaOpcode(0x04) => (), // expected — match arm fired.
+            ZmbzError::UnknownDeltaOpcode(other) => {
+                panic!("expected UnknownDeltaOpcode(0x04), got UnknownDeltaOpcode({other:#x})")
+            }
+            other => panic!("expected UnknownDeltaOpcode(0x04), got {other:?}"),
+        }
+    }
+
+    // ── Audit follow-up: XRGB8888 planar NO-sub-filter parity ───────
+    //
+    // Closes the planar-bpp symmetry gap. The current matrix has:
+    //   - RGB888 planar WITHOUT sub-filter (line 2574)
+    //   - XRGB8888 planar WITH sub-filter (line 2229)
+    //   - *** MISSING ***: XRGB8888 planar WITHOUT sub-filter
+    //
+    // The encoder's `encode_keyframe` automatically picks whichever
+    // (sub vs no-sub) compresses smaller, and on real XRGB8888
+    // content the sub variant usually wins. So the encoder never
+    // emits the no-sub variant for XRGB8888 — this test handcrafts
+    // the inner keyframe body without the SUB_FILTER_FLAG bit and
+    // walks both decode paths.
+    //
+    // The X bytes MUST be 0 in the input framebuffer because
+    // `deplanarize_pixels` always writes X=0 during reconstruction
+    // (the X channel is dropped on planarization — see line 95 of
+    // `decode.rs`). `raw_to_rgba` for bpp=32 also discards X and
+    // emits alpha=255 unconditionally (line 1148 of `decode.rs`).
+    // Both round-trips preserve X=0, so constructing the fixture
+    // with X=0 matches what the decoder reproducibly produces.
+
+    #[test]
+    fn gop_stream_decoder_byte_parity_xrgb8888_planar_no_sub_filter() {
+        use crate::encode::{planarize_pixels, KEYFRAME_MARKER};
+        let (w, h) = (32u16, 32u16);
+        let bppb = 4usize;
+        let n = w as usize * h as usize;
+        // XRGB8888 framebuffer: alternating [B,G,R] bytes, X=0.
+        let xrgb_input: Vec<u8> = (0..n)
+            .flat_map(|i| {
+                let p = i % 2 == 0;
+                [
+                    if p { 0x00u8 } else { 0xFF }, // B
+                    if p { 0xFFu8 } else { 0x00 }, // G
+                    if p { 0x00u8 } else { 0xFF }, // R
+                    0x00u8,                        // X (dropped by deplanarize)
+                ]
+            })
+            .collect();
+        // Planarize: extract R/G/B planes (X is dropped — already 0).
+        let planes = planarize_pixels(&xrgb_input, bppb);
+        assert_eq!(planes.len(), 3 * n, "planar body must be 3*n bytes (R+G+B)");
+        // Inner keyframe body: [KEYFRAME_MARKER, R_plane, G_plane, B_plane].
+        // KEYFRAME_MARKER = 0x01, no SUB_FILTER_FLAG (0x04) bit set —
+        // this is the no-sub variant the encoder doesn't normally emit.
+        let mut body = vec![KEYFRAME_MARKER];
+        body.extend_from_slice(&planes);
+        let body_len = body.len() as u32;
+        // Compress the inner body via zlib; both decoders consume this.
+        let compressed = zlib_compress(&body);
+        // Path A: bulk decode via `decode_gop_atomic`. Single-frame GOP.
+        let mut dec_a = ZmbzDecoder::new(w, h, 32);
+        let path_a = dec_a
+            .decode_gop_atomic(
+                &compressed,
+                CompressionType::Zlib,
+                body_len,
+                body_len,
+                0, // n_minus_one = 0
+            )
+            .expect("decode_gop_atomic");
+        // Path B: streaming decode via `GopStreamDecoder::try_next`.
+        let mut decompressed = Vec::new();
+        ZlibDecoder::new(&compressed[..])
+            .read_to_end(&mut decompressed)
+            .unwrap();
+        assert_eq!(
+            decompressed.len() as u32,
+            body_len,
+            "zlib round-trip length must be exact"
+        );
+        let mut dec_b = ZmbzDecoder::new(w, h, 32);
+        let mut stream = GopStreamDecoder::new(&mut dec_b, &decompressed, body_len, 0);
+        let frame_b = stream.try_next().expect("try_next").expect("frame 0");
+        let after_none = stream.try_next().expect("post-walk try_next");
+        assert!(
+            after_none.is_none(),
+            "single-frame GOP must yield Ok(None) on the second call"
+        );
+        // Sanity: the inner flags byte is KEYFRAME_MARKER without sub.
+        assert_eq!(
+            decompressed[0] & KEYFRAME_MARKER,
+            KEYFRAME_MARKER,
+            "inner flags byte MUST have the KEYFRAME_MARKER bit set"
+        );
+        assert_eq!(
+            decompressed[0] & SUB_FILTER_FLAG,
+            0,
+            "inner flags byte MUST NOT have SUB_FILTER_FLAG set (this is the no-sub fixture)"
+        );
+        // Expected RGBA via the documented XRGB8888 → RGBA mapping:
+        // `raw_to_rgba` discards X and emits alpha=255.
+        let expected_rgba = raw_to_rgba(&xrgb_input, 32, &[0u8; 768]);
+        // Parity: every yielded RGBA must be byte-for-byte equal.
+        assert_eq!(
+            path_a.len(),
+            1,
+            "bulk decoder must yield exactly 1 frame for n_minus_one=0"
+        );
+        assert_eq!(
+            path_a[0].pixels, expected_rgba,
+            "bulk-decode RGBA must byte-equal the expected from `raw_to_rgba`"
+        );
+        assert_eq!(
+            frame_b.pixels, expected_rgba,
+            "stream-decode RGBA must byte-equal the expected from `raw_to_rgba`"
+        );
+        assert_eq!(
+            path_a[0].pixels, frame_b.pixels,
+            "bulk and stream MUST produce byte-identical RGBA (parity contract)"
         );
     }
 }
