@@ -303,7 +303,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 **Status:** [ ] open — Priority: Medium
 
 
-### Desktop player: ffmpeg-backed general player (NOT FOR OW)
+### Desktop player: ffmpeg-backed general player (NOT FOR NOW)
 
 **Status:** [ ] open — Priority: Medium
 
@@ -314,7 +314,7 @@ existing egui/eframe desktop player that decodes only `.zmbc` files via
 `zmbc-core`. Serves as a reference implementation. Workspace `Cargo.toml`
 and CI scripts need updating to reflect the rename.
 
-2. **Create a new `zmbc-player/` that uses ffmpeg as a decoding
+2. **Create a new `zmbc-player/` that also uses ffmpeg as a decoding
 backend** to support playing any video format — MP4, MKV, AVI, MOV, etc.
 
 **Two architectural approaches:**
