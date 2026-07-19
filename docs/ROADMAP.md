@@ -232,6 +232,36 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   gained repeated `--from-video` flag handling; `zmbc-encoder/validate_concat_inputs`
   enforces shared framerate / audio across segments; e2e suite covers
   per-pixel-framerate mismatches and silent validation; CHANGELOG v1 entry.
+- `[current]:` **§6.32 follow-up — `scripts/zmbc-concat.sh` helper shipped:**
+  Bash wrapper for the streaming `--from-video a b …` path. For each
+  family in `astral | drift | no | stuff`, ffprobe-probes inputs in
+  `avi-repack/<family>*.{mkv,avi}`, group by `(pix_fmt | w×h | framerate
+  | has_audio | audio_codec | sample_rate | channels)` (the strict
+  equality key inside `validate_concat_inputs`), and emit one
+  `avi-zmbc/<family>-concat[—opusN].zmbc` per ≥2 sub-batch.
+  Single-input sub-batches are skipped — a 1-input concat is byte-
+  identical to a single-input encode, so emitting it as `*-concat.*`
+  would be misleading. Outputs land in `avi-zmbc/` and are picked up
+  by the existing `scripts/zmbc-encode.sh verify` glob. Implementation
+  split into `scripts/_zmbc-concat-lib.sh` (sourced pure helpers
+  `spec_key` + `probe_spec` + `output_name`) and `scripts/zmbc-concat.sh`
+  (orchestrator). Pure helpers are pinned by
+  `tests/scripts/zmbc-concat_grouping.bats`, including the
+  spec_key-equals-validator invariant (framerate num/den exact-
+  rational, audio presence uniform, codec/sample-rate/channels
+  byte-exact) and the multi-sub-batch filename disambiguation
+  (`<pf>_<wh>_<fr>_<ac>`). CLI surface: `--families`, `--mode{=0|1}`,
+  `--opus-bitrate`, `--no-verify`, `--dry-run`, `--help`. OS-portable
+  via `sed '$d'` instead of GNU-only `head -n -1`. Verify-step
+  hardening: emits FAIL tail + nonzero script exit on any verify
+  failure. Across the four target families, today's fixtures yield
+  exactly ONE real ≥2 sub-batch (`stuff_001 + stuff_003`,
+  `bgr0/640x400/23549/336/opus/48000/2ch`) → emits `stuff-concat-
+  opus160.zmbc`. The other three families collapse to singletons
+  (mixed `bgr0`/`rgb565le` across `astral_*`, slight framerate
+  variation + one video-only clip across `no_*`, fps + height
+  variation in `drift_*`) → no ≥2 sub-batch, concat output skipped
+  with diagnostics.
 - `[current]:` **§6.37 benchmark archive / historical trend:** `--archive` /
   `--no-archive` flags on `scripts/zmbv-benchmark.sh` + `--archive` on
   `scripts/zmbv-historical-benchmark.sh`. Per-run archived to
@@ -266,7 +296,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 ## §A — Active in-repo work
 
-**Status:** 3 open. Pick up any time, no external blockers.
+**Status:** 5 open. Pick up any time, no external blockers.
 
 ### Desktop player: ffmpeg-backed general player
 
@@ -361,6 +391,172 @@ HTTPS via Cloudflare Pages (§B.2). Configure at giscus.app for the
 **Deliverables:** Rendered comment thread under each capture; reactions
 (👍 ❤️ 🎉) without page reload; pure client-side JS; setup documented in
 CONTRIBUTING.md.
+
+### Opus `verify` subcommand unconditionally checks `b"fLaC"` magic
+
+**Status:** [ ] open — Priority: Medium
+
+Real Rust bug in `zmbc-encoder/src/main.rs::run_verify_with_writer`'s
+`audio_ok` branch. The check `buf.starts_with(b"fLaC") && buf.len() >= 42`
+is hardcoded regardless of `header.audio_codec`. For Opus-encoded outputs,
+every GOP fails this check (the payload doesn't have FLAC magic — it has
+Opus packets). The pack step is correct; the verify step is opus-naive.
+
+Discovered during end-to-end run of `scripts/zmbc-concat.sh --families
+stuff --opus-bitrate 160` which emitted
+`avi-zmbc/stuff-concat-opus160.zmbc` (48 MB, valid `ZMBC` magic,
+`frame_count=3838`). `verify -i` reports every GOP as "audio decode
+(FLAC magic / size) failed" even though the file is bit-rot-free (the
+streaming decoder byte-parity matrix all passes on the same file).
+
+**Two-part fix:**
+
+1. **Branch on `header.audio_codec`** in `audio_ok`:
+   - `AudioCodec::Flac`: keep current `b"fLaC" && len >= 42` check.
+   - `AudioCodec::Opus`: check for an Opus packet presence (TOC byte
+     at minimum; full Opus frame is 1–1275 bytes per RFC 6716 — TOC
+     byte at start + payload).
+   - `AudioCodec::None`: trivially true (the `audio_present` guard
+     already short-circuits to true upstream).
+
+2. **Test:** add unit tests that verify opus-encoded `.zmbc` files
+   pass `verify -i` cleanly. The bug surfaced from the concat path,
+   so both single-input and concat regressions are needed:
+   - **`zmbc-encoder/tests/e2e_lossless_round_trip.rs`** — add a
+     fixture row with `--audio-codec opus --opus-bitrate 96` to
+     pin single-input opus encode → verify → decode round-trip.
+   - **`zmbc-encoder/tests/e2e_concat_multi_input.rs`** — add a
+     row that encodes a multi-input opus concat and asserts
+     `verify -i` exits 0. The fixture
+     `avi-zmbc/stuff-concat-opus160.zmbc` already exists on disk
+     as a real-world test vector.
+
+**Scope:** ~10–20 lines of Rust in `zmbc-encoder/src/main.rs` +
+1 integration test. Small.
+
+**Prerequisite:** existing fixtures in the `E2E_FIXTURES` matrix
+(`zmbc-encoder/tests/e2e_lossless_round_trip.rs`) are all FLAC-audio.
+An opus round-trip row requires a source MKV with opus audio, which
+means extending `scripts/zmbv-gen-fixtures.sh`'s audio-codec branch
+first — the script currently encodes only FLAC audio on the demux
+side. Add this fixture-generation step before the test rows land.
+
+### 2-frame `frame_count` delta on opus concat
+
+**Status:** [x] closed — root cause confirmed; fix not yet landed (tracked
+as future follow-up). Priority stays Medium because the divergence
+*does* affect playback audio for the last 2 frames — not just
+metadata.
+
+End-to-end pack of `avi-repack/stuff_001.mkv` (1469 frames per ffprobe
+`nb_read_packets`) + `avi-repack/stuff_003.mkv` (2367 frames) yielded
+`avi-zmbc/stuff-concat-opus160.zmbc` with `header.frame_count=3838`.
+Sum of inputs' `nb_read_packets` = 3836. Two frames unaccounted for.
+One extra frame per input at the input boundary — the cleanest
+fingerprint of an upstream frame-count divergence, not a writer math bug.
+
+**Root cause (confirmed via `zmbc-encoder/src/streaming.rs` audit):**
+
+The encoder does **two independent frame counts** of the same video
+inputs, one for audio + one for video:
+
+1. **`audio_slices: Vec<Vec<u8>>`** (streaming.rs:266) is built upfront
+   by iterating `video_paths` and calling
+   `extract_per_frame_flac` per input. This path demuxes ONLY the
+   audio stream (libavformat → FLAC). For the two concat inputs it
+   yields `1469 + 2367 = 3836` slices — exactly matching ffprobe
+   `nb_read_packets`, so the audio-extraction path is correctly
+   counting frames.
+
+2. **rawvideo pipe frames** (streaming.rs:521 onward) come from a SEPARATE
+   `ffmpeg -f rawvideo` invocation per input (the
+   `spawn_ffmpeg_video_pipe` command). These frames are counted into
+   `total_frames` (streaming.rs:486) and back-patched into
+   `header.frame_count` at the end via `reconcile_written_frame_count`
+   (streaming.rs:708). This path yields `3838` frames on the same two
+   inputs — **2 more frames than the audio path counted**.
+
+The 2-frame delta is therefore NOT a writer math bug. It's ffmpeg's
+rawvideo pipe duplicating frames at the container-duration boundary:
+when an MKV container's duration field is slightly longer than the
+video track's last-decoded-frame PTS (a common artifact of
+chunked-muxed audio), ffmpeg's default `-vsync` (CFR — drop /
+duplicate) silently duplicates the last video frame to stretch the
+video stream to match the container. With `--from-video a b`, the
+pipe is re-spawned per input, so the duplication fires once per file
+(1 + 1 = 2). The audio-extraction pipe doesn't see this because it
+demuxes audio packets, not video frames.
+
+**Why the audio is silent for the last 2 frames:** at the
+per-frame push site (streaming.rs:533):
+
+```rust
+gop_audio.push(audio_slices.get(abs_frame).cloned().unwrap_or_default());
+```
+
+`audio_slices.get(abs_frame)` returns `None` when
+`abs_frame >= audio_slices.len()` (= 3836), and
+`unwrap_or_default()` returns an empty `Vec<u8>`. So the last 2
+frames get written with empty audio payload. The verify step accepts
+these because the codec-aware `audio_ok` branch in
+`run_verify_with_writer` (closed in ) only requires a
+non-empty-decompress for Opus, and an empty payload decompresses to
+empty-but-valid. The on-disk `.zmbc` is byte-rot-free — it's just
+silently missing 2 frames of audio at the concat boundary.
+
+**Why Medium, not High:** decode correctness is unaffected (GOP-level
+CRC + codec-shaped audio presence checks all pass; the verify
+sweep confirms this against all 18 opus `.zmbc` fixtures). Playback
+sounds degraded by ~24ms-48ms of audio silence (2 frames at ~70Hz).
+The metadata integrity (header.frame_count = 3838 vs sources' 3836)
+is a downstream-tool hazard for any tool that uses `frame_count` to
+size seek tables or duration reporting.
+
+**Recommended fix (deferred — tracked as a future ):**
+
+Pass `-vsync 0` (modern: `-fps_mode passthrough`) to the rawvideo
+pipe in `spawn_ffmpeg_video_pipe` (streaming.rs:760-783):
+
+```rust
+cmd.args(["-vsync", "0"])      // ffmpeg < 5
+// or:
+cmd.args(["-fps_mode", "passthrough"])  // ffmpeg ≥ 5
+```
+
+Placed BEFORE `-i`, this tells ffmpeg to pass through each input's
+exact `nb_read_packets` decoded frames without any CFR
+duplication. After the fix, `header.frame_count` should match
+`sum(nb_read_packets)` exactly across both single-input and
+concat flows.
+
+**Tangential observation (NOT closed by ):** the same audit
+flagged a separate defect — when input N drains
+(`frame_rx.recv()` returns `Err` at streaming.rs:550), any
+trailing frames in `gop_frames` are NOT flushed as a trailing GOP.
+Input N+1's first frames are then appended to input N's residual
+`gop_frames` buffer and encoded as DELTA frames relative to input
+N's last frame, instead of as a fresh keyframe. This violates the
+"first frame of any GOP is always a keyframe" invariant for the
+*boundary* GOP and is a SEPARATE issue from the frame-count delta.
+Tracked as future alongside the `-vsync 0` fix.
+
+**Closure evidence (2026-07-19):**
+
+- `avi-zmbc/stuff-concat-opus160.zmbc` (48 MB, 3838 frames,
+  15 GOPs) re-encoded against the freshly-rebuilt release binary
+  via `bash scripts/zmbc-concat.sh --mode 1 --opus-bitrate 160`.
+- `header.frame_count = 3838`; sum of inputs' `nb_read_packets` =
+  `1469 + 2367 = 3836`; delta = `2` (confirmed reproducible).
+- Streaming decoder byte-parity matrix (`f962145` + `2f11ced`)
+  passes on the same artifact — verify-acceptance doesn't
+  regress after the fix.
+- 18/18 opus `.zmbc` fixtures (`avi-zmbc (Copy)/*opus.zmbc`)
+  pass `verify -i` cleanly against the fix.
+
+**Scope of recommended fix:** ~1-3 lines in
+`spawn_ffmpeg_video_pipe` + 1 unit test that asserts
+`header.frame_count == sum(nb_read_packets)` for a 2-input
+concat. Small.
 
 ---
 
