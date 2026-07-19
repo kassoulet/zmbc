@@ -29,12 +29,12 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <canvas id="canvas"></canvas>
       </div>
       <div class="controls">
-        <button id="play" class="control-btn">▶ Play</button>
-        <button id="prev" class="control-btn">◀</button>
-        <button id="next" class="control-btn">▶</button>
+        <button id="play" class="control-btn" title="Play/Pause (Space)" aria-label="Play video">▶ Play</button>
+        <button id="prev" class="control-btn" title="Previous frame (Left Arrow)" aria-label="Previous frame">◀</button>
+        <button id="next" class="control-btn" title="Next frame (Right Arrow)" aria-label="Next frame">▶</button>
         <input type="range" id="scrubber" min="0" max="0" value="0" class="scrubber">
         <span id="info" class="frame-info">Frame 0 / 0</span>
-        <button id="fullscreen" class="control-btn" title="Fullscreen (F)">⛶</button>
+        <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
         <select id="crt" class="control-select">
           <option value="off">No CRT</option>
           <option value="scanline">Scanline</option>
@@ -172,7 +172,14 @@ class WatchApp {
   }
 
   private updatePlayButton(): void {
-    getEl<HTMLButtonElement>("play").textContent = this.playing ? "⏸ Pause" : "▶ Play";
+    const playBtn = getEl<HTMLButtonElement>("play");
+    if (this.playing) {
+      playBtn.textContent = "⏸ Pause";
+      playBtn.setAttribute("aria-label", "Pause video");
+    } else {
+      playBtn.textContent = "▶ Play";
+      playBtn.setAttribute("aria-label", "Play video");
+    }
   }
 
   private loop(): void {
