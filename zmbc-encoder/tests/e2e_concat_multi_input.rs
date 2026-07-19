@@ -351,3 +351,259 @@ fn e2e_concat_pixel_format_mismatch_is_rejected() {
     run_encoder_concat(&[&clip_a, &clip_b], &out, Some("pixel format"));
     eprintln!("[e2e-concat] pixel-format-mismatch reject PASS");
 }
+
+// ── Streaming-decoder byte-parity across the concat GOP boundary ────────
+//
+// Audit follow-up to the streaming GOP decoder coverage matrix: the
+// bulk decoder (`decode_gop_atomic`) is exercised end-to-end on
+// concatenated .zmbc content via `e2e_concat_two_compatible_inputs_sums_frames`
+// above, but `GopStreamDecoder::try_next` is only ever tested on
+// single-input encodes at the unit level (the 8 synthetic parity
+// fixtures in `zmbc-core/src/decode.rs::tests` + the recently-added
+// `e2e_streaming_decoder_byte_parity_for_matrix` over E2E_FIXTURES).
+//
+// The concat code path is interesting because each `pack --from-video a b …`
+// iterates produces a sequence of GOPs in the same .zmbc where:
+//   - GOP #0 → input A's frames (entire content; first GOP is a keyframe)
+//   - GOP #1 → input B's frames (full content again — encoder emits a
+//     fresh keyframe at each new input via `is_multiple_of` logic)
+//
+// The user-visible audit concern: at the GOP #0 → GOP #1 boundary,
+// bulk decoder resets `prev_frame` via `apply_inner_keyframe_body`
+// on the new keyframe; streaming decoder's per-GOP state machine
+// (`GopStreamDecoder::new`) starts fresh on each new GOP block too.
+// Asserting both paths produce byte-equal `.pixels` for every yielded
+// frame at the boundary (and across the entire concat sequence) is
+// the regression fence against any future divergence.
+//
+// Key design points vs the prior `e2e_streaming_decoder_byte_parity_for_matrix`:
+//   - **Reuses the file-local helpers**: `TestTempDir`, `generate_test_clip`,
+//     `clip_frame_count`, `run_encoder_concat` (same as the existing 3
+//     tests).
+//   - **Same triple gating** (ffmpeg/ffprobe/cargo), not `#[ignore]`gated.
+//   - **Same doc-comment framing**: catch any future divergence between
+//     the bulk and streaming decoder paths on real-world-style
+//     concatenated content (not just single-input encodes).
+
+/// Byte-equality check used by the streaming parity e2e. Reports only
+/// the first-diverging-byte offset and total count — dumping the
+/// full pixel Vec via default `assert_eq!` would flood stderr and
+/// burn tens of seconds per failed compare on real-world fixtures.
+fn assert_frames_byte_equal_concat(
+    a: &zmbc_core::DecodedFrame,
+    s: &zmbc_core::DecodedFrame,
+    frame_idx: u32,
+    gop_idx: usize,
+) {
+    assert_eq!(
+        a.pixels.len(),
+        s.pixels.len(),
+        "GOP #{gop_idx}, frame #{frame_idx} pixel buffer length differs: \
+         atomic={} streaming={}",
+        a.pixels.len(),
+        s.pixels.len()
+    );
+    if a.pixels == s.pixels {
+        return;
+    }
+    let first_diff = a
+        .pixels
+        .iter()
+        .zip(s.pixels.iter())
+        .position(|(x, y)| x != y);
+    let total_diff = a
+        .pixels
+        .iter()
+        .zip(s.pixels.iter())
+        .filter(|(x, y)| x != y)
+        .count();
+    panic!(
+        "GOP #{gop_idx}, frame #{frame_idx} pixel parity FAIL: \
+         first diverging byte = {first_diff:?}, total differing bytes = {total_diff}, \
+         buffer length = {}",
+        a.pixels.len()
+    );
+}
+
+/// Two compatible testsrc clips (same dims/fps/pix_fmt) encode via
+/// `pack --from-video a b …` into a single `.zmbc`. The test walks
+/// every GOP with BOTH decoders (bulk `decode_gop_atomic` + streaming
+/// `GopStreamDecoder::try_next`), asserting byte-equality of every
+/// yielded `DecodedFrame.pixels` — including at the GOP #0 → GOP #1
+/// boundary where input A's last frame meets input B's first keyframe.
+///
+/// Uses `rgb24` (RGB888, planar keyframes, byte-per-channel) so the
+/// keyframe body's `deplanarize_pixels` path is also exercised —
+/// catches any future divergence between the bulk decoder's
+/// `apply_inner_keyframe_body` and a streaming decoder that bypasses
+/// or inlines the keyframe body loader differently.
+#[test]
+fn e2e_concat_streaming_decoder_byte_parity_across_gop_boundary() {
+    if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
+        eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
+        return;
+    }
+
+    use zmbc_core::{
+        decompress, ContainerBlock, DecodedFrame, GopStreamDecoder, SeekableZmbcReader, ZmbzDecoder,
+    };
+
+    let tmp = TestTempDir::new("e2e_concat_streaming");
+    let clip_a = tmp.path().join("a.mkv");
+    let clip_b = tmp.path().join("b.mkv");
+    let out = tmp.path().join("concat.zmbc");
+
+    // Two 1-second testsrc clips at the same params (deterministic
+    // identical content). The parity check is decoder-vs-decoder on
+    // the SAME concat-emitted .zmbc, so identical source content is
+    // fine — we just need both decoders to agree on every yielded
+    // frame including the input-A → input-B GOP boundary.
+    //
+    // §6.36 RGB888 (bgr24) was deliberately chosen because:
+    //   1. It exercises `deplanarize_pixels` in both paths.
+    //   2. RGB888 keyframes are planar (R/G/B planes), a stricter
+    //      parity check than packed formats — any subtle byte-order
+    //      divergence surfaces here first.
+    //   3. It also runs §6.15 SKIP-frame mid-GOP when consecutive
+    //      identical delta content is produced (encode ran at default
+    //      GOP size — only one GOP per input on a 30-frame source).
+    generate_test_clip(&clip_a, 64, 48, 30, 1, "rgb24", 1.0);
+    generate_test_clip(&clip_b, 64, 48, 30, 1, "rgb24", 1.0);
+
+    let n_a = clip_frame_count(&clip_a);
+    let n_b = clip_frame_count(&clip_b);
+    assert!(n_a > 0 && n_b > 0, "ffmpeg produced empty source clips");
+
+    eprintln!(
+        "[e2e-concat-streaming] encoding concat of {n_a}-frame clip_a + \
+         {n_b}-frame clip_b → {out_path}",
+        out_path = out.display(),
+    );
+
+    run_encoder_concat(&[&clip_a, &clip_b], &out, None);
+
+    let n_out = zmbc_frame_count(&out);
+    assert_eq!(
+        n_out,
+        n_a + n_b,
+        "concat frame_count={n_out} != {n_a} + {n_b} (sum of inputs); \
+         streaming concat dropped or duplicated frames"
+    );
+
+    // Walk every GOP. For each, decode via both bulk (`decode_gop_atomic`)
+    // and streaming (`GopStreamDecoder::try_next`) against fresh
+    // `ZmbzDecoder` instances, then assert byte-equality.
+    let file = std::fs::File::open(&out).expect("open .zmbc");
+    let mut reader = SeekableZmbcReader::new(file).expect("parse .zmbc header");
+    let header = reader.header().clone();
+    let compression = header.compression;
+
+    let mut atomic_decoder =
+        ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+    let mut streaming_decoder =
+        ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+
+    let mut gop_count: usize = 0;
+    let mut frame_idx: u32 = 0;
+    while let Some(block) = reader.next_frame().expect("next_frame") {
+        if let ContainerBlock::Gop(gb) = &block {
+            gop_count += 1;
+            let n_minus_one = (gb.frame_count as u32).saturating_sub(1);
+            let label = if gop_count == 1 {
+                "input-A".to_string()
+            } else {
+                format!("input-{}", (b'A' + (gop_count - 1) as u8) as char)
+            };
+
+            eprintln!(
+                "[e2e-concat-streaming] GOP #{gop_count} ({label}, \
+                 frame_count={}, keyframe_decompressed={})",
+                gb.frame_count, gb.video.keyframe_decompressed,
+            );
+
+            // ── Bulk path ────────────────────────────────────────────
+            let atomic_frames = atomic_decoder
+                .decode_gop_atomic(
+                    &gb.video.gop_video_payload,
+                    compression,
+                    gb.video.gop_video_uncompressed,
+                    gb.video.keyframe_decompressed,
+                    n_minus_one,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("GOP #{gop_count} ({label}) decode_gop_atomic failed: {e}")
+                });
+
+            // ── Streaming path ───────────────────────────────────────
+            // Deliberately no pre-flight `len() == gop_video_uncompressed`
+            // check mirroring `decode_gop_atomic`'s internal pre-flight —
+            // we want `GopStreamDecoder::try_next`'s own trailing-bytes
+            // cursor check to be independently validated.
+            let decompressed = decompress(
+                &gb.video.gop_video_payload,
+                compression,
+                gb.video.gop_video_uncompressed as usize,
+            )
+            .unwrap_or_else(|e| panic!("GOP #{gop_count} ({label}) decompress failed: {e}"));
+            let mut stream = GopStreamDecoder::new(
+                &mut streaming_decoder,
+                &decompressed,
+                gb.video.keyframe_decompressed,
+                n_minus_one,
+            );
+            let mut streaming_frames: Vec<DecodedFrame> = Vec::new();
+            loop {
+                match stream.try_next() {
+                    Ok(Some(f)) => streaming_frames.push(f),
+                    Ok(None) => break,
+                    Err(e) => panic!("GOP #{gop_count} ({label}) GopStreamDecoder::try_next: {e}"),
+                }
+            }
+
+            // ── Assert frame count + byte-equality ───────────────────
+            assert_eq!(
+                atomic_frames.len(),
+                streaming_frames.len(),
+                "GOP #{gop_count} ({label}) yield count mismatch: \
+                 decode_gop_atomic returned {}, streaming returned {} \
+                 (expected equal; n_minus_one={n_minus_one}). This is the \
+                 cross-input transition surface when input {prev_label}'s \
+                 last frame meets input {label}'s first keyframe.",
+                atomic_frames.len(),
+                streaming_frames.len(),
+                prev_label = if gop_count > 1 {
+                    (b'A' + (gop_count - 2) as u8) as char
+                } else {
+                    '-'
+                },
+            );
+            for (i, (a, s)) in atomic_frames
+                .iter()
+                .zip(streaming_frames.iter())
+                .enumerate()
+            {
+                assert_frames_byte_equal_concat(a, s, frame_idx + i as u32, gop_count);
+            }
+
+            frame_idx += gb.frame_count as u32;
+        }
+    }
+
+    // Sanity: ensure frame counter matches header.frame_count so the
+    // walk is provably complete (a forgotten ContainerBlock match
+    // arm would silently skip it).
+    assert_eq!(
+        frame_idx, header.frame_count,
+        "concat walk counted {frame_idx} frames, but header.frame_count = {}; \
+         the GOP walk skipped something — every ContainerBlock variant \
+         must be either decoded or explicitly surfaced via assert",
+        header.frame_count,
+    );
+
+    eprintln!(
+        "[e2e-concat-streaming] PASS: {gop_count} concat GOPs, \
+         {frame_idx} total frames ({n_a}+{n_b}); every decode_gop_atomic ↔ \
+         GopStreamDecoder::try_next frame byte-equal across the input-A → \
+         input-B GOP boundary",
+    );
+}
