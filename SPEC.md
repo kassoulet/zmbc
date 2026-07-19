@@ -6,7 +6,7 @@ Build a high-fidelity playback engine for classic 90s demoscene captures. The pl
 
 The final platform will be a zero-dependency WebAssembly/WebGL deployment pipeline that supports arbitrary legacy video outputs via a custom flat-binary stream format (`.zmbc`). A web-based player will be available via Cloudflare Pages.
 
-The pipeline additionally targets **one-file archival of multi-file captures**: N source segments (e.g., a multi-part DOSBox `.avi` recording) are concatenated at encode time into a single `.zmbc`, with per-GOP dimensions (§6.34) representing resolution changes between segments. Because framerate and audio parameters are header-global, all segments must share the same exact rational framerate and audio configuration — validated at encode time, failing fast on any mismatch.
+The pipeline additionally targets **one-file archival of multi-file captures**: N source segments (e.g., a multi-part DOSBox `.avi` recording) are concatenated at encode time into a single `.zmbc`, with per-GOP dimensions (§6.34) representing resolution changes between segments. By default all segments must share the same exact rational framerate, pixel format, and audio configuration — validated at encode time via `validate_concat_inputs`, failing fast on any mismatch. Two opt-in flags relax this: `--loose-concat` re-encodes mismatched inputs to the first input's spec (lossy: frame drops/dups, audio resampling, scale artefacts), and `--multi-res` keeps each input's native resolution in its own GOP (the header stores the max dimensions, each GOP carries its own `gop_width`/`gop_height`).
 
 The project follows a localized, phased approach: launching with a native desktop prototyping environment before cross-compiling the stable core decoder logic into a zero-dependency WebAssembly/WebGL deployment pipeline.
 
@@ -105,7 +105,9 @@ A static, standalone Rust utility responsible for source conversion.
 * **Mode 0 (Zlib baseline):** Re-encodes every decoded raw frame through `zmbc-core`'s inner codec. Audio encoded in-process via `flacenc` (FLAC) or ffmpeg (Opus).
 * **Mode 1 (Zstd deep-pack):** Compresses via high-ratio `zstd-19` dictionaries.
 * **Header population:** reads width / height / pixel format and the **exact rational framerate** plus audio parameters from `ffprobe`, writes the self-describing 40-byte header.
-* **Per-GOP features:** `gop_width`/`gop_height`/`gop_par` written unconditionally (§6.34); optional §6.35 `GopTimeAudio` block via `--per-gop-time-audio`.
+* **Per-GOP features:** `gop_width`/`gop_height`/`gop_par` written unconditionally (§6.34); optional §6.35 `GopTimeAudio` block via `--per-gop-time-audio`. With `--multi-res`, each GOP's `gop_width`/`gop_height` reflects its source input's native resolution (header stores the max); with `--loose-concat`, every GOP is forced to the first input's dimensions.
+* **Multi-input concat:** `--from-video` is repeatable. Strict mode (default) hard-rejects any mismatch in (width, height, pixel_format, framerate, audio params). `--loose-concat` re-encodes to the first input's spec (lossy). `--multi-res` keeps native resolutions per GOP (header = max). Both flags can combine.
+* **`verify` subcommand:** codec-aware `audio_ok` branches on `header.audio_codec`. The video decoder is split: `frame_decoder` reused across legacy Frame blocks (delta stateful); each GOP block gets a fresh `ZmbzDecoder` sized to its own `gop_width`/`gop_height` (fixes false-FAIL on multi-res files).
 * **Audio codecs:** FLAC (default, lossless) and Opus (via `--audio-codec opus --opus-bitrate N`).
 * **Index & integrity:** per-GOP CRC-32C + footer index + whole-stream CRC-32C trailer.
 

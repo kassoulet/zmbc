@@ -29,7 +29,7 @@ The architecture is intentionally narrow:
 | A CRC-32C per GOP + a whole-stream CRC-32C | Trust TCP / TLS / external `.sha256` sidecars for integrity |
 | A seekable footer index for range-request streaming | Charge consumers a full-file download |
 | Range-request streaming in the browser player | Run a server at point of decode |
-| Encode-time concatenation of multi-file captures into one `.zmbc` (per-GOP dimensions absorb resolution switches) | Chain separate files at playback time or require playlist sidecars for multi-part captures |
+| Encode-time concatenation of multi-file captures into one `.zmbc` (per-GOP dimensions absorb resolution switches; `--loose-concat` re-encodes mismatched inputs, `--multi-res` keeps native resolutions per GOP) | Chain separate files at playback time or require playlist sidecars for multi-part captures |
 | Native Rust + `wasm-bindgen` for the web player | Ship a Matroska / EBML parser to Wasm |
 
 The non-goals list is part of the architecture — by rejecting chroma
@@ -208,6 +208,17 @@ from header fields alone — no need to decompress the file first. The
 peak resident set is dominated by the GOP cache (front buffer holds one
 full GOP's worth of decoded RGBA frames) and the audio ring buffer.
 
+> **Multi-resolution note (§6.32 `--multi-res`):** When a `.zmbc`
+> carries per-GOP dimensions that differ from the header's `max(w)/max(h)`,
+> the decoder must size its `ZmbzDecoder` from each GOP's own
+> `gop_width`/`gop_height`, not the header. The player (`PlayerApp::new`)
+> sizes the initial decoder + texture from the FIRST container block's
+dimensions and re-sizes when a GOP with different dimensions is
+> encountered. The `verify`
+> subcommand creates a fresh `ZmbzDecoder` per GOP block. Using header
+dimensions for a smaller GOP would false-FAIL (output pixel count
+> mismatch) — fixed in commit `4134ed2`.
+
 The formula below has been implemented as a reusable library function:
 [`zmbc-encoder/src/estimate.rs`](../zmbc-encoder/src/estimate.rs) exposes
 `pub fn estimate_peak_memory(…) -> MemoryReport` with an `ESTIMATOR_VERSION`
@@ -349,6 +360,16 @@ Key facts:
  disk is always the project's own, never a verbatim DOSBox bitstream.
 - Audio frames are sliced per VFR step exactly (`floor((n+1)·R) − floor(n·R)`
  per `` R.8) — never the header's sample rate.
+- **Multi-input concat (§6.32):** `--from-video` is repeatable. Strict
+ mode (default) hard-rejects any mismatch in (width, height,
+ pixel_format, framerate, audio). `--loose-concat` re-encodes to the
+ first input's spec (per-input ffmpeg invocation with `-r` framerate
+ coercion + pix_fmt + scale). `--multi-res` keeps each input's native
+ resolution — header stores `max(w)/max(h)`, each GOP carries its own
+ `gop_width`/`gop_height`; the encoder flushes the pending GOP at each
+ input boundary so input N+1 starts a fresh keyframe. The worker
+ channel carries `(seq, gop_width, gop_height, frames, audio)` per
+ GOP.
 
 ### 5.2 Desktop playback: `.zmbc` → screen
 

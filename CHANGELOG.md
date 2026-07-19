@@ -15,6 +15,70 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **§6.32 `--loose-concat` / `--multi-res` + per-GOP dimension
+  plumbing** (commit `4134ed2`, 2026-07-19, on
+  `feature/streaming-gop-decoder` → merged to `main`): Multi-input
+  `pack --from-video a b …` concat gains two opt-in flags plus the
+  per-GOP dimension wiring needed to make mid-stream resolution
+  switches decode correctly end-to-end. Closes ROADMAP §6.32 and
+  (the "flag if zmbc file contains multiple videos with
+  different settings" item).
+  - **`--loose-concat`** — relaxes `validate_concat_inputs`' strict
+    equality check. With the flag, mismatched inputs are accepted and
+    every subsequent input is re-encoded to the first input's spec
+    (pix_fmt forced, resolution nearest-neighbour-scaled, framerate
+    coerced via ffmpeg `-r`, audio resampled). One stderr warning
+    names the coerced fields (LOSSY: frame drops/dups, audio
+    resampling, scale artefacts). Without the flag, strict mode is
+    unchanged (hard-reject on any mismatch).
+  - **`--multi-res`** — keeps each input's native resolution in its
+    own GOP. The 40-byte header stores `max(widths)/max(heights)`
+    across all inputs; each GOP block carries its own
+    `gop_width`/`gop_height` (§6.34). The player sizes its decoder
+    and texture upload from the per-GOP dimensions, so resolution
+    switches mid-stream decode correctly. Can combine with
+    `--loose-concat` (keep native resolutions while normalizing pix_fmt
+    / framerate / audio).
+  - **Encoder (`streaming.rs`)** — `per_input_dims` +
+    `per_input_scale` vectors drive per-input `detect_zoom` +
+    `clip_to_block_aligned`. Worker channel now carries
+    `(seq, gop_width, gop_height, frames, audio)` so each GOP block is
+    stamped with its own dimensions. Multi-res flushes the pending GOP
+    at each input boundary so input N+1 starts a fresh keyframe.
+    `spawn_ffmpeg_video_pipe` accepts a `target_framerate` for
+    per-input `-r num/den` coercion.
+  - **`verify` subcommand decoder split** — `frame_decoder` is reused
+    across legacy Frame blocks (delta-encoded, stateful); each GOP
+    block gets a fresh `ZmbzDecoder` sized to its own
+    `gop_width/gop_height`. Fixes a false-FAIL on multi-res files
+    where the old code compared GOP decode output against
+    `header.width*height*4`. `run_info_basic` drops the misleading
+    `frame_count` vs footer-index warning (index is per-GOP, not
+    per-frame).
+  - **Player (`zmbc-player`)** — `PlayerApp::new` sizes the decoder +
+    initial texture from the FIRST container block's dimensions, not
+    the header (multi-res: header is the max; first GOP may be
+    smaller). `loop_wrap` extracted from `update()` into a testable
+    method that uses per-GOP dimensions and dispatches GOP vs Frame
+    correctly.
+  - **Scripts + tests** — `scripts/zmbc-concat.sh` +
+    `scripts/_zmbc-concat-lib.sh` (FFprobe-based sub-batcher);
+    `tests/scripts/zmbc-concat_{grouping,print_help}.bats` (pin the
+    pure helpers with an ffprobe stub);
+    `zmbc-core/tests/multi_resolution_gop_round_trip.rs` (synthetic
+    8×8 + 16×16 GOP round-trip);
+    `zmbc-encoder/tests/e2e_concat_multi_input.rs` (happy-path
+    frame-sum, framerate + pix_fmt rejects, `--loose-concat` rescale,
+    `--multi-res` per-input dims, `--multi-res + --loose-concat`
+    combo, streaming-decoder byte-parity across the concat GOP
+    boundary);
+    `zmbc-player/src/tests.rs` (per-GOP-dimension coverage for
+    upload, loop_wrap, advance, retreat/seek, gop_cache kick-decode).
+  Validation: `cargo build --workspace --all-targets` ✓, `cargo
+  clippy --workspace --all-targets -- -D warnings` ✓, `cargo fmt
+  --all -- --check` ✓, `cargo test --workspace` ✓. bats/shellcheck
+  run in CI.
+
 - **Opus `verify` subcommand fix** — `zmbc-encoder
   src/main.rs::run_verify_with_writer`'s `audio_ok` branch now
   branches on `header.audio_codec`. Pre-the check

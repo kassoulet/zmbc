@@ -228,6 +228,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   codec row, per-pixel VFR fixtures, xtal_004 fixture-extend
   (`scripts/zmbv-gen-fixtures.sh` auto-tpad for fixtures under 30 frames).
   `scripts/large-fixture-guard.sh` rejects staged files above 50 MiB.
+- `[current]:` **§6.32 `--loose-concat` / `--multi-res` + per-GOP dimension plumbing shipped (commit `4134ed2`, 2026-07-19):** Multi-input `pack --from-video a b …` concat gains two opt-in flags plus the per-GOP dimension wiring needed to make mid-stream resolution switches decode correctly end-to-end. Closes §6.32 and (the "flag if zmbc file contains multiple videos with different settings" open item). **`--loose-concat`** relaxes `validate_concat_inputs`' strict equality check — mismatched inputs are accepted and re-encoded to the first input's spec (pix_fmt forced, resolution nearest-neighbour-scaled, framerate coerced via ffmpeg `-r`, audio resampled); one stderr warning names the coerced fields. **`--multi-res`** keeps each input's native resolution — header stores `max(w)/max(h)`, each GOP carries its own `gop_width`/`gop_height` (§6.34). The two flags combine (keep native resolutions while normalizing pix_fmt/framerate/audio). Encoder (`streaming.rs`): `per_input_dims`/`per_input_scale` vectors; worker channel carries `(seq, gop_width, gop_height, frames, audio)`; multi-res flushes GOP at input boundary; `spawn_ffmpeg_video_pipe` accepts `target_framerate`. `verify` subcommand: `frame_decoder` reused across legacy Frame blocks (delta stateful); each GOP gets a fresh `ZmbzDecoder` sized to its own `gop_width/gop_height` — fixes a false-FAIL on multi-res files. Player: `PlayerApp::new` sizes decoder + initial texture from the FIRST container block's dims (not header); `loop_wrap` extracted into a testable method. New tests: `zmbc-core/tests/multi_resolution_gop_round_trip.rs`, 6 new tests in `e2e_concat_multi_input.rs`, 6 new per-GOP-dim tests in `zmbc-player/src/tests.rs`, `tests/scripts/zmbc-concat_{grouping,print_help}.bats`. Validation: build/clippy/fmt/test all green. Merged to `main`.
 - `[current]:` **§6.32 multi-file `--concat` shipped:** `scripts/zmbc-encode.sh`
   gained repeated `--from-video` flag handling; `zmbc-encoder/validate_concat_inputs`
   enforces shared framerate / audio across segments; e2e suite covers
@@ -300,7 +301,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 ### Add a flag if zmbc file contains multiple videos with different settings
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] closed — shipped as `--loose-concat` / `--multi-res` in commit `4134ed2` (2026-07-19). See the `[current]:` §6.32 Recently Landed entry above for the full closure detail.
 
 
 ### Desktop player: ffmpeg-backed general player (NOT FOR NOW)

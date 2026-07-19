@@ -68,12 +68,17 @@ argued in [`docs/FORMAT.md`](./docs/FORMAT.md).
   encode time into a single `.zmbc`. Per-GOP dimensions (§6.34) carry
   mid-stream resolution switches; the streaming encoder validates
   shared framerate + pixel format + audio params per
-  `validate_concat_inputs` (ROADMAP §6.32, §6.32 follow-up). The
-  user-facing helper `scripts/zmbc-concat.sh` runs the
-  probe + sub-batching + emit cycle on `avi-repack/<family>*.mkv`,
-  grouping inputs strictly by the equality spec and producing one
-  `*-concat.zmbc` per ≥2 sub-batch into `avi-zmbc/` (automatically
-  picked up by `scripts/zmbc-encode.sh verify`).
+  `validate_concat_inputs` (ROADMAP §6.32). Two opt-in flags relax
+  the strict mode: `--loose-concat` re-encodes mismatched inputs to
+  the first input's spec (lossy: frame drops/dups, audio resampling);
+  `--multi-res` keeps each input's native resolution in its own GOP
+  (header stores the max, each GOP carries its own
+  `gop_width`/`gop_height`). The user-facing helper
+  `scripts/zmbc-concat.sh` runs the probe + sub-batching + emit cycle
+  on `avi-repack/<family>*.mkv`, grouping inputs strictly by the
+  equality spec and producing one `*-concat.zmbc` per ≥2 sub-batch
+  into `avi-zmbc/` (automatically picked up by
+  `scripts/zmbc-encode.sh verify`).
 
 **Non-goals:**
 
@@ -155,6 +160,15 @@ Subcommands:
     speed and memory are nearly identical between the two.
   - `--keyframe-interval N` sets the GOP size.
   - `--zstd-level N` / `--zlib-level N` override compression levels.
+  - `--loose-concat` (multi-input only) relaxes the strict
+    uniformity check — mismatched inputs are re-encoded to the first
+    input's spec (pix_fmt, resolution, framerate, audio). Lossy: frame
+    drops/dups on framerate mismatch, audio resampling, scale
+    artefacts.
+  - `--multi-res` (multi-input only) keeps each input's native
+    resolution — the header stores `max(widths)/max(heights)`, each
+    GOP carries its own `gop_width`/`gop_height`. Can combine with
+    `--loose-concat`.
   - `--audio-codec opus --opus-bitrate N` encodes audio as Opus
     (default: FLAC). Opus reduces audio size to between a third and half of
     FLAC — useful when total file size is dominated by audio (see

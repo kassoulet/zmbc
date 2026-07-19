@@ -353,8 +353,17 @@ rate only today (no per-segment resampling exists). When
 **verbatim copy** of the header's own `framerate` / `audio_*` fields.
 Producing genuinely varying per-GOP values (e.g. from a future
 per-segment VFR encode or a multi-input `--concat`) is not yet
-implemented — the format and the `verify` audit are ready for it; the
-encoder is not yet a source of it.
+implemented for the §6.35 framerate/audio block — the format and the
+`verify` audit are ready for it; the encoder is not yet a source of it.
+
+> **§6.32 `--multi-res` note:** Per-GOP **dimensions** (`gop_width` /
+> `gop_height` / `gop_par`) DO vary across GOPs when `--multi-res` is
+> passed — each input's native resolution is preserved in its own GOP(s),
+> and the header stores `max(widths)/max(heights)`. This is the §6.34
+> per-GOP-dimensions feature in its first production use. The §6.35
+> per-GOP **framerate/audio** block is orthogonal and still emits
+> uniform values; a future `--per-gop-time-audio` + multi-rate source
+> would be the first to vary it.
 
 **`verify` audit invariant.** For every GOP whose block is present,
 `verify` compares its fields against the header's; a mismatch found
