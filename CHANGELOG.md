@@ -48,9 +48,27 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   `(bppb + 4) / bppb` for the delta steady state and the per-format
   keyframe transient multipliers documented in the
   `## Peak-memory accounting` section on
-  `zmbc-core::decode::GopStreamDecoder`. The combined matrix landed
+  `zmbc-core::decode::GopStreamDecoder`.  The combined matrix landed
   across commits `5fe5987` + `7181c6b` + `6308d5b` + `33cfa98` (6
   byte-parity fixtures) + `518774d` (peak-per-format formula).
+  **Audit-followup closure (2026-07-18, branch `feature/streaming-gop-decoder`):**
+  Extended the regression matrix by a 6-commit follow-up chain
+  (`5a333a1` + `b95f983` + `9952489` + `f962145` + `2f11ced` +
+  `e339b53`). Adds `gop_stream_decoder_byte_parity_motion_vector_and_raw_block_fallbacks`
+  + `gop_stream_decoder_byte_parity_multi_gop_sequential_decoder_state`
+  + 3 error-path pins (`_gop_inner_byte_range_invalid` +
+  `_trailing_bytes_corruption` + `_reserved_opcode_0x04`) +
+  `gop_stream_decoder_byte_parity_xrgb8888_planar_no_sub_filter`
+  + 2 e2e tests gated by `ffmpeg_available()` /
+  `ffprobe_available()` (`e2e_streaming_decoder_byte_parity_for_matrix`
+  — 22-fixture byte-equality sweep against `decode_gop_atomic`,
+  runtime 58.44 s; `e2e_concat_streaming_decoder_byte_parity_across_gop_boundary`
+  — byte-equality across the input-N→input-N+1 GOP transition
+  zone in the concat flow, runtime 0.80 s). **Final state: 16
+  `gop_stream_decoder_*` unit tests + 2 e2e streaming-decoder
+  byte-parity tests = 18 GopStreamDecoder regression fences
+  landed in .** Branch pushed to
+  `origin/feature/streaming-gop-decoder` (`e339b53`).
 - **ARCHITECTURE.md §4.1 docs sweep** (`09ff5b1`) — wrapped the
   pre-`W×H×4×K` GOP-cache bulk-decode formula under a new
   "Bulk-decode (legacy) path formula" label (preserved as worst-case

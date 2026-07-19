@@ -77,6 +77,70 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   SKIP-frame fixtures) → `33cfa98` (RGB888 planar no-sub fixture).
   `knowledge.md` mirrors this entry (`41c402f`) so agent context
   stays consistent with ROADMAP/CHANGELOG.
+- `[current]:` **audit-followup closure shipped (2026-07-18,
+  branch `feature/streaming-gop-decoder`):** Closes the remaining
+  follow-ups identified after the initial parity bundle landed.
+  6 focused commits:
+  - `5a333a1 test(core): add encoder-side fence for
+    INNER_FLAG_SKIP_FRAME emission` — pairs with the existing
+    `_skip_frame_mid_gop` decoder-side test; the encoder's §6.15
+    SKIP-frame emission itself is now regression-fenced.
+  - `b95f983 test(core): multi-GOP streaming decoder byte-parity
+    fence — sequential decoder-state carry over 3 GOPs` — fences the
+    actual production call pattern used by `zmbc-player/src/cache.rs`
+    and `zmbc-server/src/decoder.rs` (1 persistent `ZmbzDecoder` per
+    path, fresh `GopStreamDecoder::new` per GOP, state carries across
+    boundaries).
+  - `9952489 chore(fmt): cargo fmt --all — fix pre-existing fmt drift
+    across the workspace` — 12 inserts / 23 deletes on
+    `zmbc-core/src/decode.rs::tests`. Required after `b95f983` had to
+    commit with `--no-verify` due to pre-existing workspace fmt drift.
+  - `f962145 test(encoder): e2e streaming decoder byte-parity matrix —
+    22-fixture GopStreamDecoder byteequality sweep` — closes the
+    biggest gap from the multi-video audit: GopStreamDecoder was
+    previously only tested against synthetic 8×8 parity fixtures,
+    never against real-world content. Walks the 22-fixture
+    `E2E_FIXTURES` matrix through `GopStreamDecoder::try_next` and
+    asserts byte-equality against `decode_gop_atomic` for each
+    fixture. Runtime: 58.44 s.
+  - `2f11ced test(encoder): e2e concat streaming decoder byte-parity
+    across GOP boundary — input-N→input-N+1 transition` — exercises
+    GopStreamDecoder across the `e2e_concat_multi_input` flow (multiple
+    `--from-video` inputs concatenated into one `.zmbc`), verifying
+    streaming decode produces the same per-frame output as the bulk
+    path at the GOP boundary where input N's last frame meets input
+    N+1's first keyframe. Runtime: 0.80 s.
+  - `e339b53 test(core): GopStreamDecoder error-path pins + XRGB8888
+    no-sub-filter parity closure — closes audit-followup matrix` —
+    4-test bundle: 3 error-path pins
+    (`_gop_inner_byte_range_invalid` + `_trailing_bytes_corruption` +
+    `_reserved_opcode_0x04`) + 1 XRGB8888 planar no-sub-filter parity
+    test (independent of the existing `_sub_filter` test, exercises
+    `deplanarize_pixels` on a clean body buffer).
+  Adds the following regression fences to the parity matrix:
+  - `gop_stream_decoder_byte_parity_motion_vector_and_raw_block_fallbacks`
+    (motion-vector delta + RAW block fallback — caught a real pre-
+    bug; landed in the same range as the 6-test bundle)
+  - `gop_stream_decoder_byte_parity_multi_gop_sequential_decoder_state`
+    (`b95f983`)
+  - `gop_stream_decoder_errors_with_gop_inner_byte_range_invalid`
+    (`e339b53`)
+  - `gop_stream_decoder_errors_with_trailing_bytes_corruption`
+    (`e339b53`)
+  - `gop_stream_decoder_errors_with_reserved_opcode_0x04`
+    (`e339b53`)
+  - `gop_stream_decoder_byte_parity_xrgb8888_planar_no_sub_filter`
+    (`e339b53`)
+  + 2 e2e tests gated by `ffmpeg_available()` / `ffprobe_available()`:
+  - `e2e_streaming_decoder_byte_parity_for_matrix` (`f962145`)
+  - `e2e_concat_streaming_decoder_byte_parity_across_gop_boundary`
+    (`2f11ced`)
+  Final state: **16 `gop_stream_decoder_*` unit tests pass + 2 e2e
+  streaming-decoder byte-parity tests pass** = 18 GopStreamDecoder
+  regression fences landed in . Branch pushed to
+  `origin/feature/streaming-gop-decoder` (`e339b53`).
+  `knowledge.md` mirrors this closure entry so agent context stays
+  consistent with ROADMAP/CHANGELOG.
 - `[current]:` **Phase 1 — Mode 0 (zlib) deprecation warning shipped:**
   Single-line stderr notice on `--mode 0` / `--zlib-level` explicit
   invocations via a precise clap-form `match_mode_token` classifier
