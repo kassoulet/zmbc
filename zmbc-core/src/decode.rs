@@ -2600,7 +2600,9 @@ mod tests {
         let (w, h) = (32u16, 32u16);
         let bppb = 3usize;
         let n = w as usize * h as usize * bppb;
-        let f0: Vec<u8> = (0..n).map(|i| if i % 2 == 0 { 0x00 } else { 0xFF }).collect();
+        let f0: Vec<u8> = (0..n)
+            .map(|i| if i % 2 == 0 { 0x00 } else { 0xFF })
+            .collect();
 
         // Two deltas with single-pixel mutations (mirrors the other
         // parity tests' delta strategy).
@@ -2914,9 +2916,7 @@ mod tests {
         let n = w as usize * h as usize;
 
         // 8×8 solid-color frame helpers.
-        let fill = |rgb565: u16| -> Vec<u8> {
-            (0..n).flat_map(|_| rgb565.to_le_bytes()).collect()
-        };
+        let fill = |rgb565: u16| -> Vec<u8> { (0..n).flat_map(|_| rgb565.to_le_bytes()).collect() };
 
         // 3 keyframe matrices + per-GOP delta-frame-set.
         // Base colours filled into the framebuffer:
@@ -2982,9 +2982,7 @@ mod tests {
                     gop.keyframe_decompressed,
                     k - 1,
                 )
-                .unwrap_or_else(|e| {
-                    panic!("Path A GOP #{gop_idx} decode_gop_atomic: {e}")
-                });
+                .unwrap_or_else(|e| panic!("Path A GOP #{gop_idx} decode_gop_atomic: {e}"));
             assert_eq!(
                 frames.len(),
                 k as usize,
@@ -3026,18 +3024,14 @@ mod tests {
                 gop.gop_video_uncompressed as usize,
                 "Path B: GOP #{gop_idx} decompressed length mismatch"
             );
-            let mut stream = GopStreamDecoder::new(
-                &mut dec_b,
-                &decompressed,
-                gop.keyframe_decompressed,
-                k - 1,
-            );
+            let mut stream =
+                GopStreamDecoder::new(&mut dec_b, &decompressed, gop.keyframe_decompressed, k - 1);
             for _frame_in_gop in 0..k {
                 match stream.try_next() {
                     Ok(Some(df)) => path_b_frames.push(df),
-                    Ok(None) => panic!(
-                        "Path B: GOP #{gop_idx} yielded None before K={k} frames consumed"
-                    ),
+                    Ok(None) => {
+                        panic!("Path B: GOP #{gop_idx} yielded None before K={k} frames consumed")
+                    }
                     Err(e) => panic!("Path B: GOP #{gop_idx} try_next: {e}"),
                 }
             }
@@ -3059,12 +3053,8 @@ mod tests {
         for frame_idx in 0..total_frames {
             let fa = &path_a_frames[frame_idx];
             let fb = &path_b_frames[frame_idx];
-            assert_eq!(
-                fa.width, w, "Path A frame #{frame_idx} width drift"
-            );
-            assert_eq!(
-                fa.height, h, "Path A frame #{frame_idx} height drift"
-            );
+            assert_eq!(fa.width, w, "Path A frame #{frame_idx} width drift");
+            assert_eq!(fa.height, h, "Path A frame #{frame_idx} height drift");
             assert_eq!(
                 fa.pixels, fb.pixels,
                 "frame {frame_idx}/{total_frames} RGBA differs between \
@@ -3106,5 +3096,4 @@ mod tests {
              bug that the per-frame parity check above would miss."
         );
     }
-
 }
