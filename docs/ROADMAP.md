@@ -298,7 +298,12 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 **Status:** 5 open. Pick up any time, no external blockers.
 
-### Desktop player: ffmpeg-backed general player
+### Add a flag if xmbc file contains multiple videos with different settings
+
+**Status:** [ ] open — Priority: Medium
+
+
+### Desktop player: ffmpeg-backed general player (NOT FOR OW)
 
 **Status:** [ ] open — Priority: Medium
 
@@ -329,7 +334,7 @@ libav*.
 **Gating:** §C.1 (structured logging) becomes more relevant here — ffmpeg
 diagnostics should go through a logging facade.
 
-### Deprecate Mode 0 (zlib) — M1 (zstd) is better in every way
+### Deprecate Mode 0 (zlib) — M1 (zstd) is better in every way (NOT FOR NOW)
 
 **Status:** Phase 1 done / Phase 2 deferred. Phase 1 (the warn-only
 step) shipped in commit: `zmbc-encoder/src/{cli.rs, main.rs}` now

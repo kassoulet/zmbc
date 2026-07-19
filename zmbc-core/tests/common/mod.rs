@@ -3,8 +3,11 @@
 //! Exposes FLAC audio generation/compression helpers and synthetic video
 //! frame / multi-GOP `.zmbc` construction helpers used when building
 //! synthetic files with real payloads.
-
+//!
+//! Different integration tests use different subsets of these helpers, so
+//! dead-code warnings are not useful here.
 #![allow(clippy::doc_lazy_continuation)]
+#![allow(dead_code)]
 
 use std::io::Write;
 

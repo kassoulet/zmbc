@@ -132,6 +132,8 @@ pub(crate) fn run_encode_from_video(
     report_path: Option<&str>,
     report_frames: usize,
     per_gop_time_audio: bool,
+    loose_concat: bool,
+    multi_res: bool,
 ) -> Result<(), String> {
     let encode_start = Instant::now();
 
@@ -160,11 +162,13 @@ pub(crate) fn run_encode_from_video(
         probes.push(probe);
     }
 
-    // Validate uniformity across inputs (fail fast, hard reject on mismatch).
-    validate_concat_inputs(&probes, video_paths)?;
+    // Validate uniformity across inputs (fail fast on strict mode;
+    // relaxed to a stderr warning on `--loose-concat` so per-input
+    // re-encoding to the first input's spec can proceed).
+    validate_concat_inputs(&probes, video_paths, loose_concat, multi_res)?;
     let probe = &probes[0];
 
-    // ── 2. Resolve target pixel format + zoom rescale ─────────────────
+    // ── 2. Resolve target pixel format + per-input dimensions ─────────
     let target_pf = if force_pal8 {
         if probe.pixel_format != PixelFormat::Pal8 {
             eprintln!(
@@ -177,56 +181,87 @@ pub(crate) fn run_encode_from_video(
     } else {
         probe.pixel_format
     };
-    // ── Dim resolution chain ────────
-    //
-    // 1. `detect_zoom`           — integer-zoom DOS-res downscale (e.g.
-    //                              1280×800 → 640×400). Sets `encode_*`
-    //                              and emits the auto-rescale diagnostic.
-    // 2. `clip_to_block_aligned` — floor-clip to codec block multiples
-    //                              for non-DOS-res transcode sources
-    //                              whose source dims aren't aligned
-    //                              (e.g. `avi-repack/no_003.mkv` /
-    //                              `stuff_002.mkv` 640×511 → 640×508).
-    // 3. `scale_target` = Some when (encode_w, encode_h) differs from
-    //                      (probe.w, probe.h); drives both the
-    //                      `detect_raw_frame_layout` 1-frame re-probe
-    //                      AND the `spawn_ffmpeg_video_pipe` `-vf
-    //                      scale=W:H` injection. None when no rescale.
-    //
-    // After both steps, `validate_reencode_target` is a defensive
-    // post-clip guard — it should always pass.
-    let mut encode_width = probe.width;
-    let mut encode_height = probe.height;
-    if let Some((native_w, native_h)) = detect_zoom(probe.width, probe.height) {
-        encode_width = native_w;
-        encode_height = native_h;
-        eprintln!(
-            "[zmbc-encoder] auto-rescale: {}x{} → {native_w}x{native_h} ({}× zoom, nearest-neighbour)",
-            probe.width,
-            probe.height,
-            probe.width / native_w
-        );
-    }
+
+    // Per-input dimension negotiation. Each probe is mapped through
+    // the same `detect_zoom` + `clip_to_block_aligned` chain used for
+    // single-input encodes. In `--multi-res` mode every input keeps
+    // its own negotiated resolution; in `--loose-concat` mode every
+    // input is forced to the first input's resolution; in strict mode
+    // all inputs already share the same resolution.
     let (bw, bh) = zmbc_core::block_dims_for_bpp(target_pf.bpp());
-    let orig_w = encode_width;
-    let orig_h = encode_height;
-    let (clipped_w, clipped_h) = crate::clip_to_block_aligned(encode_width, encode_height, bw, bh);
-    encode_width = clipped_w;
-    encode_height = clipped_h;
-    let scale_target = if encode_width != probe.width || encode_height != probe.height {
-        Some((encode_width, encode_height))
-    } else {
-        None
-    };
-    if encode_width != orig_w || encode_height != orig_h {
-        eprintln!(
-            "[zmbc-encoder] block-align clip: {orig_w}x{orig_h} → {encode_width}x{encode_height} \
-             (codec block {bw}x{bh}; lose {} right cols + {} bottom rows)",
-            orig_w - encode_width,
-            orig_h - encode_height,
-        );
+    let mut per_input_dims: Vec<(u16, u16)> = Vec::with_capacity(probes.len());
+    for p in &probes {
+        let mut w = p.width;
+        let mut h = p.height;
+        if let Some((native_w, native_h)) = detect_zoom(p.width, p.height) {
+            w = native_w;
+            h = native_h;
+            eprintln!(
+                "[zmbc-encoder] auto-rescale: {}x{} → {native_w}x{native_h} ({}× zoom, nearest-neighbour)",
+                p.width,
+                p.height,
+                p.width / native_w
+            );
+        }
+        let (clipped_w, clipped_h) = crate::clip_to_block_aligned(w, h, bw, bh);
+        if clipped_w != w || clipped_h != h {
+            eprintln!(
+                "[zmbc-encoder] block-align clip: {w}x{h} → {clipped_w}x{clipped_h} \
+                 (codec block {bw}x{bh})",
+            );
+        }
+        per_input_dims.push((clipped_w, clipped_h));
     }
-    validate_reencode_target(target_pf, encode_width, encode_height)?;
+
+    // Scale target for ffmpeg: each input's own negotiated dimensions,
+    // except in `--loose-concat` mode (without `--multi-res`) where every
+    // input must be scaled to the first input's negotiated dimensions.
+    // When both `--loose-concat` and `--multi-res` are set, native
+    // resolutions are preserved and only pixel format / framerate / audio
+    // are normalized to the first input's spec.
+    let mut per_input_scale: Vec<Option<(u16, u16)>> = Vec::with_capacity(probes.len());
+    for (idx, p) in probes.iter().enumerate() {
+        let target = if loose_concat && !multi_res {
+            per_input_dims[0]
+        } else {
+            per_input_dims[idx]
+        };
+        if target.0 != p.width || target.1 != p.height {
+            per_input_scale.push(Some(target));
+        } else {
+            per_input_scale.push(None);
+        }
+    }
+
+    // Header dimensions: max across all inputs in multi-res mode,
+    // otherwise the first input's negotiated dimensions (all inputs
+    // are already validated/forced to match).
+    let (header_width, header_height) = if multi_res {
+        let max_w = per_input_dims
+            .iter()
+            .map(|(w, _)| *w)
+            .max()
+            .unwrap_or(probe.width);
+        let max_h = per_input_dims
+            .iter()
+            .map(|(_, h)| *h)
+            .max()
+            .unwrap_or(probe.height);
+        eprintln!(
+            "[zmbc-encoder] --multi-res: header dimensions {}x{} (max across {} input(s))",
+            max_w,
+            max_h,
+            probes.len()
+        );
+        (max_w, max_h)
+    } else {
+        (per_input_dims[0].0, per_input_dims[0].1)
+    };
+
+    // Defensive post-clip guard for every negotiated resolution.
+    for (w, h) in &per_input_dims {
+        validate_reencode_target(target_pf, *w, *h)?;
+    }
 
     // ── 3. Audio codec ────────────────────────────────────────────────
     let audio_codec = if no_audio || !probe.has_audio {
@@ -238,15 +273,7 @@ pub(crate) fn run_encode_from_video(
     // ── 4. Staging temp dir (same as reference) ───────────────────────
     let staging = TempDir::new("zmbc-encoder-streaming-staging");
 
-    // ── 5. 1-frame probe via ffmpeg to detect raw frame size ──────────
-    let actual_frame_size = detect_raw_frame_layout(
-        &video_paths[0],
-        target_pf,
-        &staging,
-        probe.width,
-        probe.height,
-        scale_target,
-    )?;
+    // (1-frame probe is now done per-video in the loop below)
 
     // ── 6. pal8: extract palette (1 ffmpeg call) + luma-sort + remap ─
     // The remap map is sent to the reader thread so each raw 8-bit
@@ -334,8 +361,8 @@ pub(crate) fn run_encode_from_video(
     // `reconcile_written_frame_count`; the streaming path does
     // the same.
     let header = crate::build_header(
-        encode_width,
-        encode_height,
+        header_width,
+        header_height,
         target_pf,
         compression,
         audio_codec,
@@ -391,16 +418,15 @@ pub(crate) fn run_encode_from_video(
         .max(1);
     eprintln!("[zmbc-encoder] using {} encode worker(s)", num_workers);
 
-    // Channel from main → workers: (seq, frames, audio)
-    let (gop_tx, gop_rx) = mpsc::sync_channel::<(usize, Vec<Vec<u8>>, Vec<Vec<u8>>)>(num_workers);
+    // Channel from main → workers: (seq, gop_width, gop_height, frames, audio)
+    let (gop_tx, gop_rx) =
+        mpsc::sync_channel::<(usize, u16, u16, Vec<Vec<u8>>, Vec<Vec<u8>>)>(num_workers);
     let gop_rx = std::sync::Arc::new(std::sync::Mutex::new(gop_rx));
     // Channel from workers → main: (seq, result, frame_count)
     let (result_tx, result_rx) =
         mpsc::sync_channel::<(usize, Result<GopBlock, String>, usize)>(num_workers);
 
     // Capture encoding params for workers (all Copy).
-    let w_width = encode_width;
-    let w_height = encode_height;
     let w_pf = target_pf;
     let w_comp = compression;
     let w_zstd = zstd_level;
@@ -422,11 +448,11 @@ pub(crate) fn run_encode_from_video(
                 lock.recv()
             };
             match task {
-                Ok((seq, frames, audio)) => {
+                Ok((seq, gop_width, gop_height, frames, audio)) => {
                     let frame_count = frames.len();
                     let result = encode_one_gop(
-                        w_width,
-                        w_height,
+                        gop_width,
+                        gop_height,
                         w_pf,
                         w_comp,
                         w_zstd,
@@ -469,10 +495,6 @@ pub(crate) fn run_encode_from_video(
     let mut next_seq_to_write: usize = 0;
     let mut pending_results = std::collections::BTreeMap::new();
 
-    let reader_frame_size = actual_frame_size;
-    let reader_pixel_bytes = encode_width as usize * encode_height as usize * target_pf.bpp_bytes();
-    let reader_pal8_remap = pal8_remap;
-
     // ── Per-video loop ───────────────────────────────────────────────
     for (vi, video_path) in video_paths.iter().enumerate() {
         if vi > 0 {
@@ -481,7 +503,47 @@ pub(crate) fn run_encode_from_video(
                 vi + 1,
                 video_paths.len()
             );
+
+            if multi_res && !gop_frames.is_empty() {
+                eprintln!("[zmbc-encoder] multi-res: flushing GOP at input boundary");
+                let frames = std::mem::take(&mut gop_frames);
+                let audio = std::mem::take(&mut gop_audio);
+                let (prev_w, prev_h) = per_input_dims[vi - 1];
+                gop_tx
+                    .send((next_seq_to_encode, prev_w, prev_h, frames, audio))
+                    .map_err(|_| "encode worker thread died".to_string())?;
+                next_seq_to_encode += 1;
+                gop_frames = Vec::with_capacity(interval_frames);
+                gop_audio = Vec::with_capacity(interval_frames);
+            }
         }
+
+        let p_in = &probes[vi];
+        let scale_target = per_input_scale[vi];
+        // Output dimensions for this input: the scale target, or the
+        // source dimensions if no rescale is needed.
+        let (clip_w, clip_h) = scale_target.unwrap_or((p_in.width, p_in.height));
+        // In `--loose-concat` mode every input is coerced to the first
+        // input's framerate; otherwise all inputs already share the same
+        // framerate, so per-input framerate is safe.
+        let target_framerate = if loose_concat {
+            (probes[0].framerate.num, probes[0].framerate.den)
+        } else {
+            (p_in.framerate.num, p_in.framerate.den)
+        };
+
+        let actual_frame_size = detect_raw_frame_layout(
+            video_path,
+            target_pf,
+            &staging,
+            p_in.width,
+            p_in.height,
+            scale_target,
+        )?;
+
+        let reader_frame_size = actual_frame_size;
+        let reader_pixel_bytes = clip_w as usize * clip_h as usize * target_pf.bpp_bytes();
+        let reader_pal8_remap = pal8_remap;
 
         // Spawn ffmpeg pipe + reader thread for this input.
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
@@ -490,6 +552,7 @@ pub(crate) fn run_encode_from_video(
             target_pf,
             scale_target,
             palette_png_path.as_deref(),
+            Some(target_framerate),
         )?;
         let stdout = ffmpeg_child
             .stdout
@@ -518,7 +581,7 @@ pub(crate) fn run_encode_from_video(
                         gop_audio = Vec::with_capacity(interval_frames);
 
                         gop_tx
-                            .send((next_seq_to_encode, frames, audio))
+                            .send((next_seq_to_encode, clip_w, clip_h, frames, audio))
                             .map_err(|_| "encode worker thread died".to_string())?;
                         next_seq_to_encode += 1;
 
@@ -591,8 +654,11 @@ pub(crate) fn run_encode_from_video(
             gop_frames.len(),
             interval_frames
         );
+        let last_idx = probes.len() - 1;
+        let (last_w, last_h) =
+            per_input_scale[last_idx].unwrap_or((probes[last_idx].width, probes[last_idx].height));
         gop_tx
-            .send((next_seq_to_encode, gop_frames, gop_audio))
+            .send((next_seq_to_encode, last_w, last_h, gop_frames, gop_audio))
             .map_err(|_| "encode worker thread died".to_string())?;
         next_seq_to_encode += 1;
     } else {
@@ -697,8 +763,8 @@ pub(crate) fn run_encode_from_video(
     eprintln!(
         "Wrote {} ({}x{} @ {} = {:.4} Hz, {} frame(s){})",
         output_path,
-        encode_width,
-        encode_height,
+        header_width,
+        header_height,
         probe.framerate,
         probe.framerate.hz(),
         actual_count,
@@ -774,6 +840,7 @@ fn spawn_ffmpeg_video_pipe(
     pixel_format: PixelFormat,
     scale_target: Option<(u16, u16)>,
     palette_png_path: Option<&Path>,
+    target_framerate: Option<(u32, u32)>,
 ) -> Result<Child, String> {
     let pix_arg = pixel_format_to_ffmpeg_pix_arg(pixel_format);
 
@@ -784,6 +851,19 @@ fn spawn_ffmpeg_video_pipe(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .stdin(Stdio::null());
+
+    // Per-input framerate coercion (used by `--loose-concat` so all
+    // inputs in a multi-input concat end up at the first input's
+    // framerate). Placed BEFORE `-i` so ffmpeg treats the input as a
+    // stream at the target rate (the default behaviour with `-r
+    // input`); a 70 fps input in a 50 fps batch drops ~29% of its
+    // frames via ffmpeg's `-vsync cfr` default. For strict-mode
+    // (single-rate) callers, the validator rejects framerate
+    // mismatches up front so this argument is a no-op for the
+    // common case.
+    if let Some((num, den)) = target_framerate {
+        cmd.args(["-r", &format!("{num}/{den}")]);
+    }
 
     if pixel_format == PixelFormat::Pal8 {
         let palette_path = palette_png_path.ok_or_else(|| {

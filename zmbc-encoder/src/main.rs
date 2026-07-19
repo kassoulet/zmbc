@@ -305,11 +305,13 @@ mod block_align_tests {
 /// header fields. Per ROADMAP §6.32 "Hard validation (fail fast, no silent
 /// coercion)":
 ///
-/// - Width / height — every input must probe to the same dimensions.
-///   The 40-byte header stores a single width/height for the whole
-///   `.zmbc` (per-GOP `gop_width`/`gop_height` are §6.34 but defaults
-///   are off in V1 writes), so a width/height mismatch would have to
-///   re-encode some inputs (a follow-up).
+/// - Width / height — by default every input must probe to the same
+///   dimensions. The 40-byte header stores a single width/height for
+///   the whole `.zmbc`. Pass `--multi-res` to keep each input's native
+///   resolution (header becomes the max dimensions, per-GOP
+///   `gop_width`/`gop_height` carry each GOP's own dimensions). Pass
+///   `--loose-concat` to re-encode subsequent inputs to the first input's
+///   dimensions.
 /// - Framerate — exact rational match on (`Framerate.num`, `Framerate.den`).
 ///   `5012/100` and `50/1` are NOT equal under this check (they round to the
 ///   same `f64` but the header is `u32` × `u32`).
@@ -346,6 +348,24 @@ mod block_align_tests {
 pub(crate) fn validate_concat_inputs(
     probes: &[crate::ffmpeg::VideoProbe],
     input_paths: &[String],
+    loose_concat: bool,
+    multi_res: bool,
+) -> Result<(), String> {
+    validate_concat_inputs_with_writer(
+        probes,
+        input_paths,
+        loose_concat,
+        multi_res,
+        &mut std::io::stderr(),
+    )
+}
+
+pub(crate) fn validate_concat_inputs_with_writer<W: Write>(
+    probes: &[crate::ffmpeg::VideoProbe],
+    input_paths: &[String],
+    loose_concat: bool,
+    multi_res: bool,
+    warn: &mut W,
 ) -> Result<(), String> {
     if probes.len() != input_paths.len() {
         return Err(format!(
@@ -358,15 +378,70 @@ pub(crate) fn validate_concat_inputs(
     if probes.len() < 2 {
         return Ok(());
     }
+    // ── `--loose-concat` early-out ─────────────────────────────────
+    // When the user opts into loose mode, the strict-equality check
+    // is suppressed: `streaming.rs::run_encode_from_video` will
+    // already force every input to the first input's spec via
+    // per-input ffmpeg re-invocation (pix_fmt conversion,
+    // nearest-neighbour scale, `-r` framerate coercion, audio
+    // resampling to the first input's sample_rate / channels /
+    // codec). We still emit a single stderr warning summarising the
+    // coerced fields so a silent transcode doesn't sneak past
+    // review. The warning is intentionally `eprintln!` (not
+    // returned as `Err`) because loose_concat is opt-in: the user
+    // already accepted the trade-off (frame drops/duplications on
+    // framerate mismatch, audio resampling lossiness).
+    if loose_concat {
+        let first = &probes[0];
+        let mut coerced: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for p in probes.iter().skip(1) {
+            if p.width != first.width || p.height != first.height {
+                coerced.insert("resolution");
+            }
+            if p.pixel_format != first.pixel_format {
+                coerced.insert("pixel_format");
+            }
+            if p.framerate.num != first.framerate.num || p.framerate.den != first.framerate.den {
+                coerced.insert("framerate");
+            }
+            if p.has_audio != first.has_audio {
+                coerced.insert("has_audio");
+            } else if p.has_audio {
+                if p.audio_sample_rate != first.audio_sample_rate {
+                    coerced.insert("audio_sample_rate");
+                }
+                if p.audio_channels != first.audio_channels {
+                    coerced.insert("audio_channels");
+                }
+                if p.audio_codec != first.audio_codec {
+                    coerced.insert("audio_codec");
+                }
+            }
+        }
+        if !coerced.is_empty() {
+            let mut fields: Vec<&str> = coerced.into_iter().collect();
+            fields.sort_unstable();
+            writeln!(
+                warn,
+                "[zmbc-encoder] --loose-concat: {} input(s) re-encoded to first \
+                 input's spec; coerced fields: {} (LOSSY: framerate coerce drops/duplicates \
+                 frames, audio resampling is lossy, resolution scale may artefact)",
+                probes.len() - 1,
+                fields.join(", ")
+            )
+            .map_err(|e| format!("write loose-concat warning: {e}"))?;
+        }
+        return Ok(());
+    }
     let first = &probes[0];
     let first_path = &input_paths[0];
     for (idx, (p, path)) in probes.iter().zip(input_paths.iter()).enumerate().skip(1) {
-        if p.width != first.width || p.height != first.height {
+        if !multi_res && (p.width != first.width || p.height != first.height) {
             return Err(format!(
                 "--from-video concat: input {} ({}) is {}x{}, \
                  but input 1 ({}) is {}x{}; dimensions must match across all inputs \
-                 (cross-resolution re-encode is a follow-up; the V1 .zmbc header \
-                 stores a single width/height for the whole stream)",
+                 (use --multi-res to keep each input's native resolution, or \
+                 --loose-concat to re-encode to the first input's spec)",
                 idx + 1,
                 path,
                 p.width,
@@ -513,7 +588,7 @@ mod validate_concat_tests {
     #[test]
     fn empty_slice_passes() {
         assert!(
-            validate_concat_inputs(&[], &[]).is_ok(),
+            validate_concat_inputs(&[], &[], false, false).is_ok(),
             "empty slice is a no-op"
         );
     }
@@ -522,7 +597,7 @@ mod validate_concat_tests {
     fn single_element_passes() {
         let probe = default_probe();
         assert!(
-            validate_concat_inputs(&[probe], &[path("only.avi")]).is_ok(),
+            validate_concat_inputs(&[probe], &[path("only.avi")], false, false).is_ok(),
             "single-element slice is byte-identical to the single-file path"
         );
     }
@@ -532,7 +607,7 @@ mod validate_concat_tests {
         let probe = default_probe();
         let probes = vec![probe.clone(), probe];
         let paths = vec![path("a.avi"), path("b.avi")];
-        assert!(validate_concat_inputs(&probes, &paths).is_ok());
+        assert!(validate_concat_inputs(&probes, &paths, false, false).is_ok());
     }
 
     #[test]
@@ -559,7 +634,8 @@ mod validate_concat_tests {
             0,
             None,
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
+            .unwrap_err();
         assert!(err.contains("pixel format"), "err names parameter: {err}");
         assert!(
             err.contains("b.avi") && err.contains("a.avi"),
@@ -591,7 +667,8 @@ mod validate_concat_tests {
             0,
             None,
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
+            .unwrap_err();
         assert!(err.contains("framerate"), "err: {err}");
         assert!(
             err.contains("5012") && err.contains("5000"),
@@ -623,7 +700,8 @@ mod validate_concat_tests {
             0,
             None,
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
+            .unwrap_err();
         assert!(
             err.contains("framerate"),
             "exact-rational mismatch must be rejected even when floats round equal: {err}"
@@ -654,8 +732,13 @@ mod validate_concat_tests {
             2,
             Some("aac"),
         );
-        let err =
-            validate_concat_inputs(&[a, b], &[path("silent.avi"), path("loud.avi")]).unwrap_err();
+        let err = validate_concat_inputs(
+            &[a, b],
+            &[path("silent.avi"), path("loud.avi")],
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("has_audio"), "err: {err}");
         assert!(
             err.contains("silent.avi") && err.contains("loud.avi"),
@@ -687,7 +770,8 @@ mod validate_concat_tests {
             2,
             Some("aac"),
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
+            .unwrap_err();
         assert!(err.contains("sample rate"), "err: {err}");
     }
 
@@ -715,7 +799,8 @@ mod validate_concat_tests {
             1,
             Some("aac"),
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
+            .unwrap_err();
         assert!(err.contains("channel"), "err: {err}");
     }
 
@@ -743,7 +828,8 @@ mod validate_concat_tests {
             2,
             Some("mp3"),
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
+            .unwrap_err();
         assert!(err.contains("codec"), "err: {err}");
     }
 
@@ -752,7 +838,8 @@ mod validate_concat_tests {
         let a = default_probe();
         let mut b = default_probe();
         b.width = 768; // default_probe has width=384
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
+            .unwrap_err();
         assert!(
             err.contains("384") && err.contains("768"),
             "err names both widths so the user can spot the diff: {err}"
@@ -776,7 +863,8 @@ mod validate_concat_tests {
         let a = default_probe();
         let mut b = default_probe();
         b.height = 480; // default_probe has height=272
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")]).unwrap_err();
+        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
+            .unwrap_err();
         assert!(
             err.contains("272") && err.contains("480"),
             "err names both heights: {err}"
@@ -811,9 +899,13 @@ mod validate_concat_tests {
             None,
         );
         let c = a.clone();
-        let err =
-            validate_concat_inputs(&[a, b, c], &[path("a.avi"), path("b.avi"), path("c.avi")])
-                .unwrap_err();
+        let err = validate_concat_inputs(
+            &[a, b, c],
+            &[path("a.avi"), path("b.avi"), path("c.avi")],
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.contains("input 2"),
             "1-based input index 2 = probe[1]; user-fixable: {err}"
@@ -826,8 +918,40 @@ mod validate_concat_tests {
     #[test]
     fn mismatched_slice_lengths_returns_invariant_error() {
         let probe = default_probe();
-        let err = validate_concat_inputs(&[probe], &[path("a"), path("b")]).unwrap_err();
+        let err =
+            validate_concat_inputs(&[probe], &[path("a"), path("b")], false, false).unwrap_err();
         assert!(err.contains("invariant"), "err: {err}");
+    }
+
+    /// `--loose-concat` must accept mismatched inputs that would
+    /// otherwise be hard-rejected, and it must emit a stderr warning
+    /// naming the coerced fields so the user sees the lossy work
+    /// being done on their behalf.
+    #[test]
+    fn loose_concat_mismatched_probes_passes_and_emits_warning() {
+        let a = default_probe();
+        let mut b = default_probe();
+        // Mismatch resolution so the warning names "resolution".
+        b.width = 768;
+        b.height = 544;
+        let mut buf = Vec::new();
+        let result = validate_concat_inputs_with_writer(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            true,
+            false,
+            &mut buf,
+        );
+        assert!(result.is_ok(), "loose mode must accept mismatched inputs");
+        let warning = String::from_utf8(buf).expect("warning is valid UTF-8");
+        assert!(
+            warning.contains("--loose-concat"),
+            "warning must name the flag: {warning}"
+        );
+        assert!(
+            warning.contains("resolution"),
+            "warning must name the coerced field: {warning}"
+        );
     }
 }
 
@@ -901,6 +1025,8 @@ fn main() {
             report,
             report_frames,
             per_gop_time_audio,
+            loose_concat,
+            multi_res,
         } => match run_encode_dispatch(
             &from_video,
             input.as_deref(),
@@ -922,6 +1048,8 @@ fn main() {
             report.as_deref(),
             report_frames,
             per_gop_time_audio,
+            loose_concat,
+            multi_res,
         ) {
             Ok(()) => {
                 // run_encode_dispatch returns a friendly post-write summary via
@@ -1286,9 +1414,13 @@ fn run_verify_with_writer<W: Write>(path: &str, verbose: bool, w: &mut W) -> Res
     let mut fr_mismatches: Vec<String> = Vec::new();
     let mut audio_mismatches: Vec<String> = Vec::new();
 
-    let mut decoder =
+    // Decoder reused across Frame blocks: legacy Frame blocks can be
+    // delta-encoded relative to the previous frame, so recreating the
+    // decoder for every block would break delta decoding. GOP blocks are
+    // self-contained and may have per-GOP dimensions, so each GOP gets its
+    // own local decoder.
+    let mut frame_decoder =
         ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
-    let frame_rgba_bytes = header.width as usize * header.height as usize * 4;
 
     while let Some(block) = reader
         .next_frame()
@@ -1301,7 +1433,8 @@ fn run_verify_with_writer<W: Write>(path: &str, verbose: bool, w: &mut W) -> Res
                 total_frames += 1;
                 let abs_frame = total_frames - 1;
                 let video_size = f.video_payload.len();
-                match decoder.decode(&f.video_payload, header.compression) {
+                let frame_rgba_bytes = header.width as usize * header.height as usize * 4;
+                match frame_decoder.decode(&f.video_payload, header.compression) {
                     Ok(frame) if frame.pixels.len() == frame_rgba_bytes => {
                         line!(
                             w,
@@ -1340,6 +1473,12 @@ fn run_verify_with_writer<W: Write>(path: &str, verbose: bool, w: &mut W) -> Res
                 // delta-opcode truncation, decompression-bomb
                 // oversize, pixel-count mismatch — none of which
                 // the per-GOP CRC alone catches.
+                let mut decoder = ZmbzDecoder::new_with_pixel_format(
+                    g.gop_width,
+                    g.gop_height,
+                    header.pixel_format,
+                );
+                let frame_rgba_bytes = g.gop_width as usize * g.gop_height as usize * 4;
                 let video_ok = match decoder.decode_gop_atomic(
                     &g.video.gop_video_payload,
                     header.compression,
@@ -1654,12 +1793,9 @@ fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
     let indexed = seekable.index().map(|idx| idx.len());
     let reported = match indexed {
         Some(n) => {
-            if header.frame_count > 0 && header.frame_count as usize != n {
-                eprintln!(
-                    "[zmbc-encoder] warning: header frame_count={} disagrees with footer index count={}",
-                    header.frame_count, n
-                );
-            }
+            // The footer index stores one entry per GOP, not per frame,
+            // so `n` is the GOP count. Comparing it directly to the
+            // header frame_count is misleading for multi-GOP files.
             n as u64
         }
         None => {
@@ -1876,6 +2012,8 @@ fn run_encode_dispatch(
     report_path: Option<&str>,
     report_frames: usize,
     per_gop_time_audio: bool,
+    loose_concat: bool,
+    multi_res: bool,
 ) -> Result<(), String> {
     if mode > 1 {
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
@@ -1903,6 +2041,8 @@ fn run_encode_dispatch(
             report_path,
             report_frames,
             per_gop_time_audio,
+            loose_concat,
+            multi_res,
         )
     } else if let Some(input_path) = input {
         if let Some(rp) = report_path {
@@ -2911,6 +3051,8 @@ mod tests {
             None,
             crate::report::MAX_CAPTURE_POINTS,
             false,
+            false,
+            false,
         );
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("must supply"));
@@ -2938,6 +3080,8 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
+            false,
             false,
         );
         assert!(r.is_err());
@@ -3003,6 +3147,8 @@ mod tests {
             None,
             crate::report::MAX_CAPTURE_POINTS,
             false,
+            false,
+            false,
         )
         .unwrap();
 
@@ -3066,6 +3212,8 @@ mod tests {
             None,
             crate::report::MAX_CAPTURE_POINTS,
             false,
+            false,
+            false,
         )
         .unwrap();
         let file = File::open(&output_path).unwrap();
@@ -3117,6 +3265,8 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
+            false,
             false,
         );
         assert!(r.is_err());
@@ -3434,6 +3584,8 @@ mod tests {
             None,
             crate::report::MAX_CAPTURE_POINTS,
             false,
+            false,
+            false,
         )
         .expect("ingest should succeed");
         // O.9b: with kf_interval=2 over 5 frames the encoder writes
@@ -3497,6 +3649,8 @@ mod tests {
             None,
             crate::report::MAX_CAPTURE_POINTS,
             false,
+            false,
+            false,
         )
         .unwrap();
         let dist = read_frame_flags_distribution(&PathBuf::from(&output));
@@ -3532,6 +3686,8 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
+            false,
             false,
         )
         .unwrap();
@@ -3572,6 +3728,8 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
+            false,
             false,
         )
         .unwrap();
@@ -3749,6 +3907,8 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
+            false,
             false,
         )
         .unwrap();
@@ -4155,6 +4315,8 @@ mod tests {
             None,
             crate::report::MAX_CAPTURE_POINTS,
             false,
+            false,
+            false,
         )
         .unwrap();
 
@@ -4528,6 +4690,8 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
+            false,
             false,
         )
         .unwrap();
@@ -5067,6 +5231,8 @@ mod tests {
             None,
             crate::report::MAX_CAPTURE_POINTS,
             false,
+            false,
+            false,
         )
         .expect("ingest should succeed");
 
@@ -5211,6 +5377,8 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
+            false,
             false,
         )
         .expect("ingest of synth AVI failed");
@@ -5372,6 +5540,8 @@ mod tests {
             None,
             crate::report::MAX_CAPTURE_POINTS,
             false,
+            false,
+            false,
         )
         .expect("pack dope Mode 0");
 
@@ -5440,6 +5610,8 @@ mod tests {
             None,
             crate::report::MAX_CAPTURE_POINTS,
             false,
+            false,
+            false,
         )
         .expect("pack dope Mode 1");
 
@@ -5499,6 +5671,8 @@ mod tests {
             None,
             crate::report::MAX_CAPTURE_POINTS,
             false,
+            false,
+            false,
         )
         .expect("pack squeezed");
 
@@ -5555,6 +5729,8 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
+            false,
             false,
         )
         .expect("pack xtal for seek");
@@ -5677,6 +5853,8 @@ mod tests {
             0,
             None,
             crate::report::MAX_CAPTURE_POINTS,
+            false,
+            false,
             false,
         )
         .expect("pal8 pack should succeed");

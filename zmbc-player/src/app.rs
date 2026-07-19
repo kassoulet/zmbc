@@ -213,8 +213,17 @@ impl PlayerApp {
         }
 
         let compression = header.compression;
-        let mut decoder =
-            ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+        // The decoder is sized from the first container block's
+        // dimensions, not the header. In multi-resolution files the
+        // header stores the maximum dimensions across all GOPs, while
+        // the first GOP may be smaller (or equal). Using the header
+        // here would try to decode a smaller GOP at the larger header
+        // resolution and fail.
+        let (first_w, first_h) = match &frames[0] {
+            zmbc_core::ContainerBlock::Gop(g) => (g.gop_width, g.gop_height),
+            _ => (header.width, header.height),
+        };
+        let mut decoder = ZmbzDecoder::new_with_pixel_format(first_w, first_h, header.pixel_format);
 
         // Pre-populated GOP cache (populated during first-frame decode so
         // the first advance doesn't re-decode the entire GOP).
@@ -261,7 +270,7 @@ impl PlayerApp {
         let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let img = ColorImage::from_rgba_unmultiplied(
-            [header.width as usize, header.height as usize],
+            [first_w as usize, first_h as usize],
             &first_rgba.pixels,
         );
         let texture = cc.egui_ctx.load_texture(
@@ -938,6 +947,90 @@ impl PlayerApp {
         );
         self.texture = Some(handle);
     }
+
+    /// Loop-wrap playback back to frame 0. Resets state, invalidates
+    /// the GOP cache, re-creates the decoder with the first unit's
+    /// dimensions, and decodes the first frame. Extracted from
+    /// `update()` so the loop-wrap path can be unit-tested without
+    /// constructing a full `eframe::Frame`.
+    pub(crate) fn loop_wrap(&mut self, ctx: &egui::Context) {
+        self.current_idx = 0;
+        // After a loop-wrap, drop the "previous" —
+        // it referred to the tail of the prior pass.
+        self.previous_rgba = None;
+        self.previous_texture = None;
+        // Invalidate GOP double-buffer — restarting from frame 0.
+        self.log_gop_cache_stats();
+        self.invalidate_gop_cache();
+        let compression = self.compression;
+        // Read per-GOP dimensions from the first unit's GopBlock
+        // (or fall back to header dimensions for Frame blocks).
+        let (fw, fh) = match &self.frames[0] {
+            zmbc_core::ContainerBlock::Gop(g) => (g.gop_width, g.gop_height),
+            _ => (self.width, self.height),
+        };
+        self.decoder = ZmbzDecoder::new_with_pixel_format(fw, fh, self.pixel_format);
+        let t0 = Instant::now();
+        // Dispatch correctly for GOP vs Frame (the polymorphic
+        // video_payload() + single-frame decode() path doesn't
+        // work for GOP blocks — it would feed the entire GOP's
+        // compressed stream to decode(), hitting the §3.2 bomb
+        // cap or producing garbled pixels).
+        let frame = match &self.frames[0] {
+            zmbc_core::ContainerBlock::Frame(f) => self
+                .decoder
+                .decode(&f.video_payload, compression)
+                .map_err(|e| format!("decode error on loop: {e}")),
+            zmbc_core::ContainerBlock::Gop(g) => {
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let frames = self.decoder.decode_gop_atomic(
+                    &g.video.gop_video_payload,
+                    compression,
+                    g.video.gop_video_uncompressed,
+                    g.video.keyframe_decompressed,
+                    n_minus_one,
+                );
+                // Cache the decoded frames for subsequent advances.
+                if let Ok(f) = &frames {
+                    let rgbs: Vec<Vec<u8>> = f.iter().map(|df| df.pixels.clone()).collect();
+                    self.gop_cache.front = rgbs;
+                    self.gop_cache.front_unit = 0;
+                }
+                frames
+                    .map_err(|e| format!("decode error on loop: {e}"))
+                    .and_then(|f| {
+                        f.into_iter()
+                            .next()
+                            .ok_or_else(|| "GOP decode returned zero frames".to_string())
+                    })
+            }
+            _ => Err(
+                "unknown ContainerBlock variant — file may be from a newer format version"
+                    .to_string(),
+            ),
+        };
+        let frame = match frame {
+            Ok(f) => f,
+            Err(e) => {
+                self.error_message = Some(e);
+                self.playing = false;
+                return;
+            }
+        };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.current_rgba = frame.pixels;
+        self.playback_start = Instant::now();
+        self.pts = Duration::ZERO;
+        self.last_decode_ms = ms;
+        self.record_decode_time(ms);
+        if self.audio_enabled {
+            if let Some(ref audio) = self.audio {
+                audio.clear();
+                audio.push_frame(0, 1.0);
+            }
+        }
+        self.upload(ctx);
+    }
 }
 
 // ── egui integration ───────────────────────────────────────────────────────
@@ -1093,88 +1186,7 @@ impl eframe::App for PlayerApp {
                     self.pts += interval;
                 } else {
                     if self.loop_enabled {
-                        self.current_idx = 0;
-                        // After a loop-wrap, drop the "previous" —
-                        // it referred to the tail of the prior pass.
-                        self.previous_rgba = None;
-                        self.previous_texture = None;
-                        // Invalidate GOP double-buffer — restarting from frame 0.
-                        self.log_gop_cache_stats();
-                        self.invalidate_gop_cache();
-                        let compression = self.compression;
-                        // Read per-GOP dimensions from the first unit's GopBlock
-                        // (or fall back to header dimensions for Frame blocks).
-                        let (fw, fh) = match &self.frames[0] {
-                            zmbc_core::ContainerBlock::Gop(g) => (g.gop_width, g.gop_height),
-                            _ => (self.width, self.height),
-                        };
-                        self.decoder =
-                            ZmbzDecoder::new_with_pixel_format(fw, fh, self.pixel_format);
-                        let t0 = Instant::now();
-                        // Dispatch correctly for GOP vs Frame (the polymorphic
-                        // video_payload() + single-frame decode() path doesn't
-                        // work for GOP blocks — it would feed the entire GOP's
-                        // compressed stream to decode(), hitting the §3.2 bomb
-                        // cap or producing garbled pixels).
-                        let frame = match &self.frames[0] {
-                            zmbc_core::ContainerBlock::Frame(f) => self
-                                .decoder
-                                .decode(&f.video_payload, compression)
-                                .map_err(|e| format!("decode error on loop: {e}")),
-                            zmbc_core::ContainerBlock::Gop(g) => {
-                                let n_minus_one =
-                                    (g.frame_count as u32).saturating_sub(1);
-                                let frames =
-                                    self.decoder.decode_gop_atomic(
-                                        &g.video.gop_video_payload,
-                                        compression,
-                                        g.video.gop_video_uncompressed,
-                                        g.video.keyframe_decompressed,
-                                        n_minus_one,
-                                    );
-                                // Cache the decoded frames for subsequent advances.
-                                if let Ok(f) = &frames {
-                                    let rgbs: Vec<Vec<u8>> =
-                                        f.iter().map(|df| df.pixels.clone()).collect();
-                                    self.gop_cache.front = rgbs;
-                                    self.gop_cache.front_unit = 0;
-                                }
-                                frames
-                                    .map_err(|e| format!("decode error on loop: {e}"))
-                                    .and_then(|f| {
-                                        f.into_iter()
-                                            .next()
-                                            .ok_or_else(|| {
-                                                "GOP decode returned zero frames".to_string()
-                                            })
-                                    })
-                            }
-                            _ => Err(
-                                "unknown ContainerBlock variant — file may be from a newer format version"
-                                    .to_string(),
-                            ),
-                        };
-                        let frame = match frame {
-                            Ok(f) => f,
-                            Err(e) => {
-                                self.error_message = Some(e);
-                                self.playing = false;
-                                return;
-                            }
-                        };
-                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        self.current_rgba = frame.pixels;
-                        self.playback_start = Instant::now();
-                        self.pts = Duration::ZERO;
-                        self.last_decode_ms = ms;
-                        self.record_decode_time(ms);
-                        if self.audio_enabled {
-                            if let Some(ref audio) = self.audio {
-                                audio.clear();
-                                audio.push_frame(0, 1.0);
-                            }
-                        }
-                        self.upload(ctx);
+                        self.loop_wrap(ctx);
                     } else {
                         self.playing = false;
                     }

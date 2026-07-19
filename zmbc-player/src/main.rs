@@ -151,6 +151,8 @@ fn write_frame_screenshot(input: &Path, output: &Path, frame_idx: u64) -> Result
     // target. GOP blocks are self-contained and can skip ahead.
     let mut cumulative: u64 = 0;
     let mut pixels: Option<Vec<u8>> = None;
+    let mut out_w = header.width;
+    let mut out_h = header.height;
     let mut decoder =
         ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
 
@@ -161,12 +163,21 @@ fn write_frame_screenshot(input: &Path, output: &Path, frame_idx: u64) -> Result
             let decoded =
                 match block {
                     zmbc_core::ContainerBlock::Frame(f) => {
+                        out_w = header.width;
+                        out_h = header.height;
                         decoder
                             .decode(&f.video_payload, header.compression)
                             .map_err(|e| format!("decode frame {frame_idx}: {e}"))?
                             .pixels
                     }
                     zmbc_core::ContainerBlock::Gop(g) => {
+                        out_w = g.gop_width;
+                        out_h = g.gop_height;
+                        decoder = ZmbzDecoder::new_with_pixel_format(
+                            g.gop_width,
+                            g.gop_height,
+                            header.pixel_format,
+                        );
                         let n_minus_one = (g.frame_count as u32).saturating_sub(1);
                         let data = decompress(
                             &g.video.gop_video_payload,
@@ -221,11 +232,11 @@ fn write_frame_screenshot(input: &Path, output: &Path, frame_idx: u64) -> Result
     }
 
     let pixels = pixels.ok_or_else(|| format!("frame {frame_idx} not found in file"))?;
-    write_png_rgba(output, header.width, header.height, &pixels)?;
+    write_png_rgba(output, out_w, out_h, &pixels)?;
     eprintln!(
         "wrote {}×{} RGBA screenshot of frame {frame_idx} to {}",
-        header.width,
-        header.height,
+        out_w,
+        out_h,
         output.display()
     );
     Ok(())

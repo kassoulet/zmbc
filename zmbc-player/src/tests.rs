@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use eframe::egui;
 use zmbc_core::{
     CompressionType, Framerate, GopAudioStream, GopBlock, GopVideoStream, PixelFormat, ZmbzDecoder,
     ZmbzEncoder,
@@ -22,6 +23,17 @@ fn ensure_png_ext_appends_only_when_missing() {
 /// testing `frame_for_idx()` and cache state without egui/eframe.
 /// All other fields are set to default/safe values.
 fn make_test_app(frames: Vec<zmbc_core::ContainerBlock>) -> PlayerApp {
+    make_test_app_with_dims(frames, 32, 32)
+}
+
+/// Build a minimal `PlayerApp` with the given frame list and header
+/// dimensions. The initial decoder and `current_rgba` buffer are sized
+/// to the header dimensions.
+fn make_test_app_with_dims(
+    frames: Vec<zmbc_core::ContainerBlock>,
+    width: u16,
+    height: u16,
+) -> PlayerApp {
     let frame_count: u64 = frames.iter().map(|b| b.frame_count() as u64).sum();
     let keyframe_indices: Vec<u64> = {
         let mut v = Vec::new();
@@ -34,11 +46,11 @@ fn make_test_app(frames: Vec<zmbc_core::ContainerBlock>) -> PlayerApp {
         }
         v
     };
-    let rgba_size = (32 * 32 * 4) as usize;
+    let rgba_size = width as usize * height as usize * 4;
     PlayerApp {
         frames,
-        width: 32,
-        height: 32,
+        width,
+        height,
         bpp: 16,
         pixel_format: PixelFormat::Rgb565,
         framerate: Framerate { num: 60, den: 1 },
@@ -46,7 +58,7 @@ fn make_test_app(frames: Vec<zmbc_core::ContainerBlock>) -> PlayerApp {
         frame_count,
         current_idx: 0,
         current_rgba: vec![0u8; rgba_size],
-        decoder: ZmbzDecoder::new_with_pixel_format(32, 32, PixelFormat::Rgb565),
+        decoder: ZmbzDecoder::new_with_pixel_format(width, height, PixelFormat::Rgb565),
         texture: None,
         previous_texture: None,
         previous_rgba: None,
@@ -75,8 +87,13 @@ fn make_test_app(frames: Vec<zmbc_core::ContainerBlock>) -> PlayerApp {
 
 /// Build a synthetic GopBlock with K frames for test purposes.
 fn synthetic_gop_block(k: u16) -> zmbc_core::ContainerBlock {
+    synthetic_gop_block_with_dims(k, 32, 32)
+}
+
+/// Build a synthetic GopBlock with K frames at the requested resolution.
+fn synthetic_gop_block_with_dims(k: u16, w: u16, h: u16) -> zmbc_core::ContainerBlock {
     // Generate K dummy frames (all zeros = black in RGB565).
-    let n = (32u16 * 32) as usize;
+    let n = (w as u32 * h as u32) as usize;
     let mut frames: Vec<Vec<u8>> = Vec::with_capacity(k as usize);
     for i in 0..k {
         // Use different gradients so frames aren't identical.
@@ -90,7 +107,7 @@ fn synthetic_gop_block(k: u16) -> zmbc_core::ContainerBlock {
         frames.push(f);
     }
     let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
-    let mut enc = ZmbzEncoder::new(32, 32, PixelFormat::Rgb565, CompressionType::Zlib);
+    let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
     let video: GopVideoStream = enc
         .encode_gop_atomic_video(&refs, None)
         .expect("encode_gop_atomic_video");
@@ -98,8 +115,8 @@ fn synthetic_gop_block(k: u16) -> zmbc_core::ContainerBlock {
         k,
         video,
         GopAudioStream::default(),
-        32,
-        32,
+        w,
+        h,
         0xFF,
     ))
 }
@@ -755,4 +772,254 @@ fn gop_cache_real_thread_swap_works() {
     eprintln!("  GOP[0] → GOP[1]: real thread decode (5 frames) → swap OK");
     eprintln!("  GOP[1] → GOP[2]: real thread decode (2 frames) → swap OK");
     eprintln!("  Result: PASS");
+}
+
+/// Verify that `GopCache::kick_decode` creates the decoder with the
+/// per-GOP dimensions passed to it, not the header dimensions. This is
+/// the player-side counterpart to the core multi-resolution fixture:
+/// even when two GOPs have different resolutions, the background decode
+/// thread must size `ZmbzDecoder` correctly for each GOP.
+#[test]
+fn gop_cache_kick_decode_uses_per_gop_dimensions() {
+    // Two GOPs: 8x8 (K=2) and 16x16 (K=3).
+    let gop_8x8 = synthetic_gop_block_with_dims(2, 8, 8);
+    let gop_16x16 = synthetic_gop_block_with_dims(3, 16, 16);
+    let frames = vec![gop_8x8, gop_16x16];
+
+    let mut cache = GopCache::new();
+
+    // Decode GOP 0 at its own 8x8 dimensions.
+    cache.kick_decode(0, &frames, 8, 8, PixelFormat::Rgb565, CompressionType::Zlib);
+    let handle = cache
+        .prefetch_handle
+        .take()
+        .expect("kick_decode should spawn a thread");
+    let decoded_8x8 = handle
+        .join()
+        .expect("thread should not panic")
+        .expect("8x8 GOP decode should succeed");
+    assert_eq!(decoded_8x8.len(), 2, "GOP 0 has K=2");
+    for (i, frame) in decoded_8x8.iter().enumerate() {
+        assert_eq!(
+            frame.len(),
+            8 * 8 * 4,
+            "GOP 0 frame {i} must be 8x8 RGBA, got {} bytes",
+            frame.len()
+        );
+    }
+
+    // Decode GOP 1 at its own 16x16 dimensions.
+    cache.kick_decode(
+        1,
+        &frames,
+        16,
+        16,
+        PixelFormat::Rgb565,
+        CompressionType::Zlib,
+    );
+    let handle = cache
+        .prefetch_handle
+        .take()
+        .expect("kick_decode should spawn a thread");
+    let decoded_16x16 = handle
+        .join()
+        .expect("thread should not panic")
+        .expect("16x16 GOP decode should succeed");
+    assert_eq!(decoded_16x16.len(), 3, "GOP 1 has K=3");
+    for (i, frame) in decoded_16x16.iter().enumerate() {
+        assert_eq!(
+            frame.len(),
+            16 * 16 * 4,
+            "GOP 1 frame {i} must be 16x16 RGBA, got {} bytes",
+            frame.len()
+        );
+    }
+}
+
+/// End-to-end player test: `PlayerApp::advance` decodes each GOP with
+/// the dimensions stored in the GOP block, not the header dimensions.
+/// We build a file whose header claims 16×16 but whose first GOP is 8×8
+/// and second GOP is 16×16, then step across the boundary and verify
+/// the decoded RGBA buffer sizes follows the per-GOP resolution.
+#[test]
+fn player_app_advance_uses_per_gop_dimensions_across_boundary() {
+    // Two GOPs: 8x8 (K=2) and 16x16 (K=2). Header is 16x16.
+    let gop_8x8 = synthetic_gop_block_with_dims(2, 8, 8);
+    let gop_16x16 = synthetic_gop_block_with_dims(2, 16, 16);
+    let frames = vec![gop_8x8, gop_16x16];
+    let mut app = make_test_app_with_dims(frames, 16, 16);
+
+    // The player's first frame is decoded at the first GOP's
+    // dimensions, so size the initial buffer to match (8×8) rather
+    // than the header dimensions. This avoids a mismatch when
+    // advance() uploads the previous frame.
+    app.current_rgba = vec![0u8; 8 * 8 * 4];
+
+    // Sanity: starting state is frame 0, buffer sized for first GOP.
+    assert_eq!(app.current_idx, 0);
+    assert_eq!(app.current_rgba.len(), 8 * 8 * 4);
+
+    let ctx = egui::Context::default();
+
+    // Advance to frame 1 (still inside the 8x8 GOP).
+    assert!(app.advance(&ctx), "advance to frame 1 should succeed");
+    assert_eq!(app.current_idx, 1);
+    assert_eq!(
+        app.current_rgba.len(),
+        8 * 8 * 4,
+        "frame inside 8x8 GOP must decode to 8x8 RGBA"
+    );
+
+    // Wait for the background decode of GOP 1 to finish so the next
+    // advance can swap the pre-decoded back buffer deterministically.
+    if let Some(handle) = app.gop_cache.prefetch_handle.take() {
+        let _ = handle.join();
+    }
+    app.gop_cache.poll_background_decode();
+
+    // Advance to frame 2 (first frame of the 16x16 GOP).
+    assert!(
+        app.advance(&ctx),
+        "advance across GOP boundary should succeed"
+    );
+    assert_eq!(app.current_idx, 2);
+    assert_eq!(
+        app.current_rgba.len(),
+        16 * 16 * 4,
+        "frame inside 16x16 GOP must decode to 16x16 RGBA"
+    );
+    assert!(app.error_message.is_none(), "no error should occur");
+}
+
+/// End-to-end player test: `PlayerApp::retreat` and `seek_to` recreate
+/// the decoder with the dimensions of the GOP they land in, not the
+/// header dimensions. We build a two-GOP file (8×8 then 16×16, header
+/// 16×16), position the player on the 16×16 GOP, then retreat back
+/// into the 8×8 GOP and seek forward again, checking the decoded
+/// buffer size follows the per-GOP resolution in both directions.
+#[test]
+fn player_app_retreat_and_seek_use_per_gop_dimensions() {
+    let gop_8x8 = synthetic_gop_block_with_dims(2, 8, 8);
+    let gop_16x16 = synthetic_gop_block_with_dims(2, 16, 16);
+    let frames = vec![gop_8x8, gop_16x16];
+    let mut app = make_test_app_with_dims(frames, 16, 16);
+    let ctx = egui::Context::default();
+
+    // Position on frame 2 (first frame of the 16×16 GOP).
+    app.current_idx = 2;
+    app.current_rgba = vec![0u8; 16 * 16 * 4];
+
+    // Retreat to frame 1 (last frame of the 8×8 GOP). The nearest
+    // keyframe <= 1 is frame 0, so the decoder must be recreated
+    // with the first GOP's 8×8 dimensions before decoding forward.
+    app.retreat(&ctx);
+    assert_eq!(app.current_idx, 1, "retreat should land on frame 1");
+    assert_eq!(
+        app.current_rgba.len(),
+        8 * 8 * 4,
+        "retreat into 8×8 GOP must size decoder output to 8×8 RGBA"
+    );
+    assert!(app.error_message.is_none(), "retreat should not error");
+    // Header dimensions must never change; per-GOP adaptation is done
+    // by re-creating the decoder, not by mutating the header fields.
+    assert_eq!(app.width, 16, "header width must stay at 16 after retreat");
+    assert_eq!(
+        app.height, 16,
+        "header height must stay at 16 after retreat"
+    );
+
+    // Seek forward to frame 2 (first frame of the 16×16 GOP). The
+    // nearest keyframe <= 2 is frame 2 itself, so the decoder must
+    // be recreated with the second GOP's 16×16 dimensions.
+    app.seek_to(2, &ctx);
+    assert_eq!(app.current_idx, 2, "seek_to should land on frame 2");
+    assert_eq!(
+        app.current_rgba.len(),
+        16 * 16 * 4,
+        "seek_to into 16×16 GOP must size decoder output to 16×16 RGBA"
+    );
+    assert!(app.error_message.is_none(), "seek_to should not error");
+    // Header dimensions must never change; per-GOP adaptation is done
+    // by re-creating the decoder, not by mutating the header fields.
+    assert_eq!(app.width, 16, "header width must stay at 16 after seek");
+    assert_eq!(app.height, 16, "header height must stay at 16 after seek");
+}
+
+/// End-to-end player test: the loop-wrap path in `PlayerApp::update`
+/// (extracted as `loop_wrap`) re-creates the decoder with the first
+/// GOP's dimensions, not the header dimensions. We build a two-GOP
+/// file (8×8 then 16×16, header 16×16), position the player at the
+/// last frame of the 16×16 GOP, and call `loop_wrap`. The decoded
+/// first frame must be 8×8 RGBA, proving the decoder was sized from
+/// the first GOP block.
+#[test]
+fn player_app_loop_wrap_uses_per_gop_dimensions() {
+    let gop_8x8 = synthetic_gop_block_with_dims(2, 8, 8);
+    let gop_16x16 = synthetic_gop_block_with_dims(2, 16, 16);
+    let frames = vec![gop_8x8, gop_16x16];
+    let mut app = make_test_app_with_dims(frames, 16, 16);
+    let ctx = egui::Context::default();
+
+    // Position at the last frame (frame 3, last frame of the 16×16 GOP).
+    app.current_idx = 3;
+    app.loop_enabled = true;
+
+    // Loop-wrap back to frame 0. The first GOP is 8×8, so the decoder
+    // must be recreated at 8×8 dimensions.
+    app.loop_wrap(&ctx);
+    assert_eq!(app.current_idx, 0, "loop_wrap should reset to frame 0");
+    assert_eq!(
+        app.current_rgba.len(),
+        8 * 8 * 4,
+        "loop_wrap must size decoder output to the first GOP's 8×8 RGBA"
+    );
+    assert!(app.error_message.is_none(), "loop_wrap should not error");
+    assert!(
+        app.texture.is_some(),
+        "loop_wrap should call upload and create a texture"
+    );
+    assert_eq!(
+        app.gop_cache.front_unit, 0,
+        "loop_wrap should populate the cache for the first GOP"
+    );
+    assert_eq!(
+        app.width, 16,
+        "header width must stay at 16 after loop_wrap"
+    );
+    assert_eq!(
+        app.height, 16,
+        "header height must stay at 16 after loop_wrap"
+    );
+}
+
+/// Verify `PlayerApp::upload` sizes the egui texture from the current
+/// GOP's dimensions, not the header dimensions. We build a two-GOP
+/// file (8×8 then 16×16, header 16×16), point the player at each GOP,
+/// and call `upload`. If `upload` used the header dimensions for the
+/// 8×8 GOP, `ColorImage::from_rgba_unmultiplied` would panic because
+/// the 8×8 buffer is too small for a 16×16 image.
+#[test]
+fn player_app_upload_uses_per_gop_dimensions() {
+    let gop_8x8 = synthetic_gop_block_with_dims(2, 8, 8);
+    let gop_16x16 = synthetic_gop_block_with_dims(2, 16, 16);
+    let frames = vec![gop_8x8, gop_16x16];
+    let mut app = make_test_app_with_dims(frames, 16, 16);
+    let ctx = egui::Context::default();
+
+    // Frame 1 is the last frame of the 8×8 GOP. If `upload` used the
+    // header dimensions (16×16) here, `ColorImage::from_rgba_unmultiplied`
+    // would panic because `current_rgba` only has 8×8×4 bytes. The fact
+    // that upload succeeds is the actual assertion.
+    app.current_idx = 1;
+    app.current_rgba = vec![0u8; 8 * 8 * 4];
+    app.upload(&ctx);
+    assert!(app.texture.is_some(), "upload should create a texture");
+    assert!(app.error_message.is_none(), "upload should not error");
+
+    // Frame 2 is the first frame of the 16×16 GOP.
+    app.current_idx = 2;
+    app.current_rgba = vec![0u8; 16 * 16 * 4];
+    app.upload(&ctx);
+    assert!(app.texture.is_some(), "upload should create a texture");
+    assert!(app.error_message.is_none(), "upload should not error");
 }

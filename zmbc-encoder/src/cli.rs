@@ -24,9 +24,16 @@ pub(crate) enum Commands {
         ///
         /// Repeatable: pass multiple files to concatenate them into one
         /// `.zmbc` output (--concat equivalent). Each input starts a new
-        /// GOP with a forced keyframe. All inputs must share the same
-        /// framerate, audio params, and pixel format — the encoder
-        /// probes every input up front and hard-rejects mismatches.
+        /// GOP with a forced keyframe. By default, all inputs must
+        /// share the same framerate, audio params, and pixel format —
+        /// the encoder probes every input up front and hard-rejects
+        /// mismatches. Pass `--loose-concat` to relax that check; the
+        /// first input's spec is then used as the canonical target and
+        /// every subsequent input is re-encoded to match (per-input
+        /// pix_fmt conversion + nearest-neighbour scale + ffmpeg
+        /// framerate coercion). Audio is normalized to the first
+        /// input's sample_rate / channels / codec; inputs without
+        /// audio produce silence.
         #[arg(
             short = 'V',
             long = "from-video",
@@ -174,6 +181,44 @@ pub(crate) enum Commands {
         /// VFR encoding is a follow-up, see ROADMAP §6.35).
         #[arg(long)]
         per_gop_time_audio: bool,
+
+        /// Relax `--from-video` concat uniformity checks. Without
+        /// this flag, mismatched (width, height, pixel_format,
+        /// framerate, audio) inputs are hard-rejected up front.
+        /// With this flag, the **first input's spec is canonical** —
+        /// every subsequent input is re-encoded via per-input ffmpeg
+        /// invocation to match: pix_fmt forced to target, resolution
+        /// nearest-neighbour-scaled to target, framerate coerced
+        /// via ffmpeg `-r` (frames dropped or duplicated), audio
+        /// resampled to target sample_rate / channels and re-encoded
+        /// to the target codec. Mixed has_audio inputs are handled
+        /// by **first-input-wins**: if the first input has audio, all
+        /// subsequent inputs without audio emit silent padding; if
+        /// the first input has no audio, all audio is stripped.
+        ///
+        /// Trade-offs vs the default strict mode: per-input
+        /// framerate coercion is **lossy** (a 30 fps input in a
+        /// 60 fps batch drops 50% of its frames), audio resampling
+        /// is **lossy**, and resolution scaling can introduce
+        /// artefacts on non-integer ratios. Use this flag for
+        /// "test the multi-input concat path" workflows (e.g.
+        /// `scripts/zmbc-concat.sh`); the default strict mode is
+        /// the recommended production encode path.
+        #[arg(long)]
+        loose_concat: bool,
+
+        /// Allow each input in a multi-input `--from-video` concat to
+        /// keep its native resolution. The 40-byte header stores the
+        /// maximum width/height across all inputs, and each GOP block
+        /// stores its own `gop_width`/`gop_height` (§6.34). The player
+        /// sizes its decoder and texture upload from the per-GOP
+        /// dimensions, so resolution switches mid-stream are decoded
+        /// correctly. Inputs must still share pixel format, framerate,
+        /// and audio params. Can be combined with `--loose-concat` to
+        /// keep native resolutions while normalizing pixel format,
+        /// framerate, and audio to the first input's spec.
+        #[arg(long)]
+        multi_res: bool,
     },
 
     /// Display header info for a.zmbc file.

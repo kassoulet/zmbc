@@ -329,6 +329,287 @@ fn e2e_concat_framerate_mismatch_is_rejected() {
     eprintln!("[e2e-concat] framerate-mismatch reject PASS");
 }
 
+/// `--loose-concat` accepts resolution mismatches and rescales every
+/// subsequent input to the first input's dimensions. The header and
+/// every GOP block share the first input's dimensions.
+#[test]
+fn e2e_concat_loose_concat_rescales_to_first_input_dimensions() {
+    if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
+        eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
+        return;
+    }
+
+    let tmp = TestTempDir::new("e2e_concat_loose");
+    let clip_a = tmp.path().join("a.mkv");
+    let clip_b = tmp.path().join("b.mkv");
+    let out = tmp.path().join("loose_concat.zmbc");
+
+    // 64×48 and 96×72 — same framerate + pix_fmt, different resolution.
+    generate_test_clip(&clip_a, 64, 48, 30, 1, "rgb24", 1.0);
+    generate_test_clip(&clip_b, 96, 72, 30, 1, "rgb24", 1.0);
+
+    let n_a = clip_frame_count(&clip_a);
+    let n_b = clip_frame_count(&clip_b);
+    assert!(n_a > 0 && n_b > 0, "ffmpeg produced empty source clips");
+
+    let mut cmd = std::process::Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .arg("pack")
+        .arg("--from-video")
+        .arg(&clip_a)
+        .arg("--from-video")
+        .arg(&clip_b)
+        .arg("-o")
+        .arg(&out)
+        .arg("-m")
+        .arg("0")
+        .arg("--no-audio")
+        .arg("--loose-concat");
+    cmd.stdin(std::process::Stdio::null());
+    let output = cmd.output().expect("spawn cargo run --bin zmbc-encoder");
+    assert!(
+        output.status.success(),
+        "zmbc-encoder --loose-concat concat failed (status={}):\nStderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let n_out = zmbc_frame_count(&out);
+    assert_eq!(
+        n_out,
+        n_a + n_b,
+        "loose-concat concat frame_count={n_out} != {n_a} + {n_b}"
+    );
+
+    use zmbc_core::{ContainerBlock, SeekableZmbcReader};
+    let f = std::fs::File::open(&out).expect("open .zmbc");
+    let mut reader = SeekableZmbcReader::new(f).expect("parse .zmbc header");
+    let header = reader.header().clone();
+    assert_eq!(
+        (header.width, header.height),
+        (64, 48),
+        "header dimensions should match first input (64x48), got ({}x{})",
+        header.width,
+        header.height
+    );
+
+    let mut gop_idx = 0usize;
+    while let Some(block) = reader.next_frame().expect("next_frame") {
+        if let ContainerBlock::Gop(gb) = &block {
+            assert_eq!(
+                (gb.gop_width, gb.gop_height),
+                (64, 48),
+                "GOP {gop_idx}: loose-concat should force all GOPs to first input dims, got ({}x{})",
+                gb.gop_width,
+                gb.gop_height
+            );
+            gop_idx += 1;
+        }
+    }
+    assert!(gop_idx >= 1, "expected at least 1 GOP, got {gop_idx}");
+
+    eprintln!(
+        "[e2e-concat-loose] PASS: header={}x{}, all {gop_idx} GOP(s) 64x48, total frames={n_out}",
+        header.width, header.height
+    );
+}
+
+/// Resolution mismatch across inputs is accepted when `--multi-res`
+/// is passed. The header stores the maximum dimensions, and each GOP
+/// block carries its own `gop_width`/`gop_height`.
+#[test]
+fn e2e_concat_multi_res_keeps_per_input_dimensions() {
+    if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
+        eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
+        return;
+    }
+
+    let tmp = TestTempDir::new("e2e_concat_multi_res");
+    let clip_a = tmp.path().join("a.mkv");
+    let clip_b = tmp.path().join("b.mkv");
+    let out = tmp.path().join("multi_res.zmbc");
+
+    // 64×48 and 96×72 — same framerate + pix_fmt, different resolution.
+    generate_test_clip(&clip_a, 64, 48, 30, 1, "rgb24", 1.0);
+    generate_test_clip(&clip_b, 96, 72, 30, 1, "rgb24", 1.0);
+
+    let n_a = clip_frame_count(&clip_a);
+    let n_b = clip_frame_count(&clip_b);
+    assert!(n_a > 0 && n_b > 0, "ffmpeg produced empty source clips");
+
+    let mut cmd = std::process::Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .arg("pack")
+        .arg("--from-video")
+        .arg(&clip_a)
+        .arg("--from-video")
+        .arg(&clip_b)
+        .arg("-o")
+        .arg(&out)
+        .arg("-m")
+        .arg("0")
+        .arg("--no-audio")
+        .arg("--multi-res");
+    cmd.stdin(std::process::Stdio::null());
+    let output = cmd.output().expect("spawn cargo run --bin zmbc-encoder");
+    assert!(
+        output.status.success(),
+        "zmbc-encoder --multi-res concat failed (status={}):\nStderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let n_out = zmbc_frame_count(&out);
+    assert_eq!(
+        n_out,
+        n_a + n_b,
+        "multi-res concat frame_count={n_out} != {n_a} + {n_b}"
+    );
+
+    // Verify header dimensions are the max, and each GOP carries its
+    // own per-input dimensions.
+    use zmbc_core::{ContainerBlock, SeekableZmbcReader};
+    let f = std::fs::File::open(&out).expect("open .zmbc");
+    let mut reader = SeekableZmbcReader::new(f).expect("parse .zmbc header");
+    let header = reader.header().clone();
+    assert_eq!(header.width, 96, "header width should be max across inputs");
+    assert_eq!(
+        header.height, 72,
+        "header height should be max across inputs"
+    );
+
+    let mut gop_idx = 0usize;
+    while let Some(block) = reader.next_frame().expect("next_frame") {
+        if let ContainerBlock::Gop(gb) = &block {
+            let expected = if gop_idx == 0 { (64, 48) } else { (96, 72) };
+            assert_eq!(
+                (gb.gop_width, gb.gop_height),
+                expected,
+                "GOP {gop_idx}: expected dimensions {expected:?}, got ({}, {})",
+                gb.gop_width,
+                gb.gop_height
+            );
+            gop_idx += 1;
+        }
+    }
+    assert!(
+        gop_idx >= 2,
+        "expected at least 2 GOPs for 2 inputs, got {gop_idx}"
+    );
+
+    eprintln!(
+        "[e2e-concat-multi-res] PASS: header={}x{}, GOPs have per-input dimensions, total frames={n_out}",
+        header.width, header.height
+    );
+}
+
+/// `--multi-res --loose-concat` together accepts inputs that differ in
+/// BOTH resolution and pixel format. `--multi-res` keeps each input's
+/// native resolution in its own GOP, while `--loose-concat` normalizes
+/// pixel format (and framerate) to the first input's spec. The header
+/// stores the maximum dimensions, each GOP carries its own dimensions,
+/// and the total frame count equals the sum of inputs.
+#[test]
+fn e2e_concat_multi_res_and_loose_concat_together() {
+    if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
+        eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
+        return;
+    }
+
+    let tmp = TestTempDir::new("e2e_concat_multi_res_loose");
+    let clip_a = tmp.path().join("a.mkv");
+    let clip_b = tmp.path().join("b.mkv");
+    let out = tmp.path().join("multi_res_loose.zmbc");
+
+    // 64×48 rgb24 and 96×72 rgb565le — different resolution AND pixel
+    // format. Without these flags the encoder rejects both mismatches;
+    // with both flags it should keep native resolutions and re-encode
+    // the second input to the first input's pixel format.
+    generate_test_clip(&clip_a, 64, 48, 30, 1, "rgb24", 1.0);
+    generate_test_clip(&clip_b, 96, 72, 30, 1, "rgb565le", 1.0);
+
+    let n_a = clip_frame_count(&clip_a);
+    let n_b = clip_frame_count(&clip_b);
+    assert!(n_a > 0 && n_b > 0, "ffmpeg produced empty source clips");
+
+    let mut cmd = std::process::Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .arg("pack")
+        .arg("--from-video")
+        .arg(&clip_a)
+        .arg("--from-video")
+        .arg(&clip_b)
+        .arg("-o")
+        .arg(&out)
+        .arg("-m")
+        .arg("0")
+        .arg("--no-audio")
+        .arg("--multi-res")
+        .arg("--loose-concat");
+    cmd.stdin(std::process::Stdio::null());
+    let output = cmd.output().expect("spawn cargo run --bin zmbc-encoder");
+    assert!(
+        output.status.success(),
+        "zmbc-encoder --multi-res --loose-concat concat failed (status={}):\nStderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let n_out = zmbc_frame_count(&out);
+    assert_eq!(
+        n_out,
+        n_a + n_b,
+        "multi-res + loose-concat concat frame_count={n_out} != {n_a} + {n_b}"
+    );
+
+    // Header dimensions are the max across inputs (multi-res), and the
+    // pixel format is normalized to the first input's spec (loose-concat).
+    use zmbc_core::{ContainerBlock, PixelFormat, SeekableZmbcReader};
+    let f = std::fs::File::open(&out).expect("open .zmbc");
+    let mut reader = SeekableZmbcReader::new(f).expect("parse .zmbc header");
+    let header = reader.header().clone();
+    assert_eq!(header.width, 96, "header width should be max across inputs");
+    assert_eq!(
+        header.height, 72,
+        "header height should be max across inputs"
+    );
+    assert_eq!(
+        header.pixel_format,
+        PixelFormat::Rgb888,
+        "pixel format should be normalized to first input (rgb24 / Rgb888)"
+    );
+
+    // Each GOP carries its own native dimensions; the first input's
+    // pixel format is used for the whole stream.
+    let mut gop_idx = 0usize;
+    while let Some(block) = reader.next_frame().expect("next_frame") {
+        if let ContainerBlock::Gop(gb) = &block {
+            let expected = if gop_idx == 0 { (64, 48) } else { (96, 72) };
+            assert_eq!(
+                (gb.gop_width, gb.gop_height),
+                expected,
+                "GOP {gop_idx}: expected dimensions {expected:?}, got ({}, {})",
+                gb.gop_width,
+                gb.gop_height
+            );
+            gop_idx += 1;
+        }
+    }
+    assert!(
+        gop_idx >= 2,
+        "expected at least 2 GOPs for 2 inputs, got {gop_idx}"
+    );
+
+    eprintln!(
+        "[e2e-concat-multi-res-loose] PASS: header={}x{}, GOPs have per-input dimensions, \
+         pixel format normalized to first input, total frames={n_out}",
+        header.width, header.height
+    );
+}
+
 /// Pixel-format mismatch across inputs is hard-rejected. Same shape
 /// as the framerate-mismatch test — ffmpeg never gets a second pipe
 /// started because the upfront probe loop catches the diff.

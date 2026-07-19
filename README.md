@@ -65,9 +65,15 @@ argued in [`docs/FORMAT.md`](./docs/FORMAT.md).
   requests; no transcoding backend.
 - **One file per capture** — multi-file DOSBox recordings (multi-part
   `.avi` segments, possibly at different resolutions) concatenate at
-  encode time into a single `.zmbc`; per-GOP dimensions carry the
-  resolution switches. (In design — see
-  [`docs/ROADMAP.md`](./docs/ROADMAP.md) §6.32.)
+  encode time into a single `.zmbc`. Per-GOP dimensions (§6.34) carry
+  mid-stream resolution switches; the streaming encoder validates
+  shared framerate + pixel format + audio params per
+  `validate_concat_inputs` (ROADMAP §6.32, §6.32 follow-up). The
+  user-facing helper `scripts/zmbc-concat.sh` runs the
+  probe + sub-batching + emit cycle on `avi-repack/<family>*.mkv`,
+  grouping inputs strictly by the equality spec and producing one
+  `*-concat.zmbc` per ≥2 sub-batch into `avi-zmbc/` (automatically
+  picked up by `scripts/zmbc-encode.sh verify`).
 
 **Non-goals:**
 
@@ -245,6 +251,7 @@ Matroska (AVI cannot carry FLAC).
 | `zmbc-encode.sh` | Batch-encode to `.zmbc` in both modes, parallel, with GOP/Opus variants |
 | `zmbv-benchmark.sh` | Compression benchmarks + HTML reports (also accepts `avi-repack/*.mkv` inputs) |
 | `zmbv-gen-fixtures.sh` | Generate test fixtures from lavfi patterns and raw captures |
+| `zmbc-concat.sh` | FFprobe-based sub-batching helper — emits `avi-zmbc/<family>-concat[—opusN].zmbc` per `—from-video` ≥2 sub-batch (the multi-input concat code path). Pairs with `./scripts/zmbc-encode.sh verify` for the CRC/decode walk. |
 | `check-doc-drift.sh` / `check-mermaid.sh` / `large-fixture-guard.sh` | CI / pre-commit guards |
 
 ## Workspace
