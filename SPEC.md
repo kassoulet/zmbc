@@ -250,9 +250,13 @@ guarantee that any future refactor of either path cannot silently
 diverge the two. Class A (above) is the externally-facing contract.
 
 This internal-equivalence contract is regression-fenced by a
-**6-fixture parity matrix** that round-trips one synthetic fixture
-through both paths and asserts every yielded `pixels` buffer matches
-byte-for-byte:
+**9 byte-parity fixtures + 3 error-path pins + 1 peak-per-format
+formula + 3 pre-existing gop_stream_decoder_* tests = 16 unit tests +
+2 e2e tests** (18 GopStreamDecoder regression fences total after the
+2026-07-18 audit-followup closure):
+
+**Byte-parity fixtures** — round-trip one synthetic fixture through both
+paths and assert every yielded `pixels` buffer matches byte-for-byte:
 
 - `gop_stream_decoder_byte_parity_against_decode_gop_atomic` —
   RGB565 packed baseline (K=3: keyframe + two single-pixel deltas).
@@ -268,13 +272,53 @@ byte-for-byte:
 - `gop_stream_decoder_byte_parity_rgb888_planar_no_sub_filter` —
   RGB888 planar on a clean body buffer (`deplanarize_pixels` walks
   raw planes without sub-filter reversal).
+- `gop_stream_decoder_byte_parity_motion_vector_and_raw_block_fallbacks`
+  — motion-vector delta + RAW block fallback (caught a real pre-
+  bug; landed in the same range as the 6-test bundle).
+- `gop_stream_decoder_byte_parity_multi_gop_sequential_decoder_state`
+  — 3 GOPs sequential through ONE persistent `ZmbzDecoder` per
+  path with state carrying across boundaries — fences the actual
+  production call pattern used by `zmbc-player/src/cache.rs` and
+  `zmbc-server/src/decoder.rs`.
+- `gop_stream_decoder_byte_parity_xrgb8888_planar_no_sub_filter` —
+  XRGB8888 planar on a clean body buffer (independent of the
+  `_sub_filter` test; exercises `deplanarize_pixels` without
+  filter reversal).
 
-Plus the peak-per-format formula regression fence
-`gop_stream_decoder_peak_per_format_is_documented` which pins
-`(bppb + 4) / bppb` for the delta steady state and the per-format
-keyframe transient multipliers documented in the
-`## Peak-memory accounting` section on
-`zmbc-core::decode::GopStreamDecoder`.
+**Error-path pins** — assert on the SPECIFIC `ZmbzError` variant
+emitted for malformed input:
+
+- `gop_stream_decoder_errors_with_gop_inner_byte_range_invalid` —
+  pinned to `ZmbzError::GopInnerByteRangeInvalid` (not a generic
+  catch-all).
+- `gop_stream_decoder_errors_with_trailing_bytes_corruption` —
+  decompressed bytes > `gop_video_uncompressed` → `ZmbzError::TruncatedFrame`.
+- `gop_stream_decoder_errors_with_reserved_opcode_0x04` — reserved
+  block opcode in delta chunk → `ZmbzError::UnknownDeltaOpcode(0x04)`
+  (the `0x04` byte must live in the per-block opcode stream, not
+  the keyframe flags byte where `SUB_FILTER_FLAG = 0x04` lives).
+
+**Peak-per-format formula fence:**
+
+- `gop_stream_decoder_peak_per_format_is_documented` — pins
+  `(bppb + 4) / bppb` for the delta steady state and the per-format
+  keyframe transient multipliers documented in the
+  `## Peak-memory accounting` section on
+  `zmbc-core::decode::GopStreamDecoder`.
+
+**E2E streaming-decoder byte-parity tests** — gated by
+`ffmpeg_available()` / `ffprobe_available()`:
+
+- `e2e_streaming_decoder_byte_parity_for_matrix` — walks the
+  22-fixture `E2E_FIXTURES` matrix through `GopStreamDecoder::try_next`
+  and asserts byte-equality against `decode_gop_atomic` for each
+  fixture (runtime 58.44 s).
+- `e2e_concat_streaming_decoder_byte_parity_across_gop_boundary` —
+  exercises GopStreamDecoder across the `e2e_concat_multi_input` flow
+  (multiple `--from-video` inputs concatenated into one `.zmbc`),
+  verifying streaming decode produces the same per-frame output as
+  the bulk path at the GOP boundary where input N's last frame meets
+  input N+1's first keyframe (runtime 0.80 s).
 
 *Per-commit history of the Class B matrix is tracked in
 [`CHANGELOG.md`](CHANGELOG.md) (Unreleased → entry),

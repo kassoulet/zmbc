@@ -84,6 +84,46 @@ Each source file in `zmbc-core/src/` has a `#[cfg(test)] mod tests` block.
 cargo test -p zmbc-core --lib
 ```
 
+#### `GopStreamDecoder` byte-parity suite (2026-07-18 audit-followup closure)
+
+After the 2026-07-18 audit-followup closure of , the
+`GopStreamDecoder` regression matrix is **18 fences** — 9 byte-parity
+fixtures + 3 error-path pins + 1 peak-per-format formula + 3 pre-existing
+gop_stream_decoder_* tests = 16 unit tests + 2 e2e tests
+(see [`SPEC.md`](../SPEC.md) §4.5 Class B for the canonical list).
+The `decode.rs` table above's 19-test row reflects only the historical
+counts; the post-audit-followup matrix is enumerated below.
+
+**Unit tests** (in `zmbc-core/src/decode.rs::tests`):
+
+| Test | What it covers |
+|------|---------------|
+| `gop_stream_decoder_byte_parity_against_decode_gop_atomic` | RGB565 packed baseline (K=3: keyframe + two single-pixel deltas) |
+| `gop_stream_decoder_byte_parity_pal8_palette_update_in_mid_delta` | pal8 HAS_PALETTE branch in mid-delta (caught a real pre-check bug during landing) |
+| `gop_stream_decoder_byte_parity_xrgb8888_planar_sub_filter` | XRGB8888 planar + PNG-Sub filter on every plane |
+| `gop_stream_decoder_byte_parity_rgb555_packed_format` | RGB555 packed 15-bpp |
+| `gop_stream_decoder_byte_parity_skip_frame_mid_gop` | §6.15 `INNER_FLAG_SKIP_FRAME` (0x08) no-op short-circuit mid-GOP |
+| `gop_stream_decoder_byte_parity_rgb888_planar_no_sub_filter` | RGB888 planar on a clean body buffer (`deplanarize_pixels` walks raw planes without sub-filter reversal) |
+| `gop_stream_decoder_byte_parity_motion_vector_and_raw_block_fallbacks` | motion-vector delta + RAW block fallback (caught a real pre-bug) |
+| `gop_stream_decoder_byte_parity_multi_gop_sequential_decoder_state` | 3 GOPs sequential through ONE persistent `ZmbzDecoder` per path with state carrying across boundaries — fences the production call pattern |
+| `gop_stream_decoder_byte_parity_xrgb8888_planar_no_sub_filter` | XRGB8888 planar on a clean body buffer (independent of the `_sub_filter` test) |
+| `gop_stream_decoder_errors_with_gop_inner_byte_range_invalid` | regression-fence for `ZmbzError::GopInnerByteRangeInvalid` |
+| `gop_stream_decoder_errors_with_trailing_bytes_corruption` | regression-fence for `ZmbzError::TruncatedFrame` |
+| `gop_stream_decoder_errors_with_reserved_opcode_0x04` | regression-fence for `ZmbzError::UnknownDeltaOpcode(0x04)` |
+| `gop_stream_decoder_peak_per_format_is_documented` | peak-per-format formula `(bppb + 4) / bppb` for the delta steady state + per-format keyframe transient multipliers |
+| (3 pre-existing tests) | `gop_stream_decoder_countdown_terminates_with_none` + `gop_stream_decoder_matches_atomic` + `gop_stream_decoder_single_frame_countdown` |
+
+**E2E tests** (in `zmbc-encoder/tests/`):
+
+| Test | File | Runtime | What it covers |
+|------|------|---------|---------------|
+| `e2e_streaming_decoder_byte_parity_for_matrix` | `e2e_lossless_round_trip.rs` | 58.44 s | Walks the 22-fixture `E2E_FIXTURES` matrix through `GopStreamDecoder::try_next` and asserts byte-equality against `decode_gop_atomic` for each fixture |
+| `e2e_concat_streaming_decoder_byte_parity_across_gop_boundary` | `e2e_concat_multi_input.rs` | 0.80 s | Exercises GopStreamDecoder across the `e2e_concat_multi_input` flow at the GOP boundary where input N's last frame meets input N+1's first keyframe |
+
+Both e2e tests are gated by `ffmpeg_available()` / `ffprobe_available()`
+and require fixture MKVs in `test-fixtures/`. Run with
+`cargo test -- --ignored --nocapture`.
+
 ---
 
 ### zmbc-core — integration tests
