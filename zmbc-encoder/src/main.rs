@@ -1354,19 +1354,45 @@ fn run_verify_with_writer<W: Write>(path: &str, verbose: bool, w: &mut W) -> Res
                     Err(_) => false,
                 };
 
-                // Audio: decompress + verify `fLaC` magic + 38-byte
-                // STREAMINFO stub (≥ 42 bytes). Full FLAC sample
-                // decode is exercised by the
-                // `flac_audio_pipeline_round_trip` integration test
-                // so we don't repeat that work here — this is the
-                // "is the audio payload wired up correctly" check.
+                // Audio: per-codec sanity check. The GOP-level CRC-32C
+                // over (gop_video_payload ‖ gop_audio_payload) already
+                // covers encoded-byte integrity, so this only confirms
+                // the decompressed payload looks right for the
+                // declared codec. For Opus/Pcm there's no continuous
+                // stream-magic like FLAC's `fLaC`, so we use a
+                // presence check (any non-empty decompressed payload
+                // is valid). For `AudioCodec::None`, a non-empty
+                // payload signals header/payload mismatch and is
+                // treated as a hard fail. Full FLAC sample decode
+                // is exercised by the
+                // `flac_audio_pipeline_round_trip` integration test so
+                // we don't repeat that work here — this is the "is
+                // the audio payload wired up correctly" check.
                 let audio_ok = !audio_present
                     || match decompress(
                         &g.audio.gop_audio_payload,
                         header.compression,
                         g.audio.gop_audio_uncompressed as usize,
                     ) {
-                        Ok(buf) => buf.starts_with(b"fLaC") && buf.len() >= 42,
+                        Ok(buf) => match header.audio_codec {
+                            // audio_present is true here (otherwise the
+                            // `!audio_present` outer arm short-circuits
+                            // to true). A non-empty payload with codec
+                            // `None` is a header/payload contract
+                            // violation — fail loudly.
+                            AudioCodec::None => false,
+                            AudioCodec::Flac => buf.starts_with(b"fLaC") && buf.len() >= 42,
+                            // Opus packets begin with a 1-byte TOC
+                            // header (RFC 6716). Pcm is raw samples.
+                            // Both have no continuous stream-magic like
+                            // `fLaC`, so a presence check (non-empty
+                            // decompressed payload) is the strongest
+                            // sanity we can do without a full decoder
+                            // round-trip — the GOP-level CRC + the
+                            // compression-decompress step already
+                            // caught encoded-byte corruption above.
+                            AudioCodec::Opus | AudioCodec::Pcm => !buf.is_empty(),
+                        },
                         Err(_) => false,
                     };
 
@@ -1383,9 +1409,25 @@ fn run_verify_with_writer<W: Write>(path: &str, verbose: bool, w: &mut W) -> Res
                     }
                     // `audio_ok` is `!audio_present || …`, so `!audio_ok`
                     // already guarantees `audio_present` — no need to
-                    // re-cheque for it here.
+                    // re-cheque for it here. The reason string branches
+                    // on `header.audio_codec` so an Opus/Pcm failure is
+                    // not mislabelled as "FLAC magic / size" (the
+                    // original bug this commit closes — see
+                    // ROADMAP ).
                     if !audio_ok {
-                        reasons.push("audio decode (FLAC magic / size)".to_string());
+                        // audio_present is true here (otherwise the
+                        // outer `audio_ok` arm short-circuits to
+                        // true). A non-empty payload with codec
+                        // `None` is a header/payload mismatch.
+                        let audio_reason = match header.audio_codec {
+                            AudioCodec::None => {
+                                "audio payload present with codec=None (header/payload mismatch)"
+                            }
+                            AudioCodec::Flac => "audio decode (FLAC magic / size)",
+                            AudioCodec::Opus => "audio decode (Opus payload empty)",
+                            AudioCodec::Pcm => "audio decode (PCM payload empty)",
+                        };
+                        reasons.push(audio_reason.to_string());
                     }
                     let msg = format!(
                         "GopBlock #{block_idx} (K={k} frames): {} failed",
