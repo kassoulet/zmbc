@@ -2866,4 +2866,245 @@ mod tests {
         }
         println!("-------------------------------------------------------------");
     }
+
+    #[test]
+    fn gop_stream_decoder_byte_parity_multi_gop_sequential_decoder_state() {
+        // ROADMAP acceptance — fence the actual production call
+        // pattern that's currently only covered by SeekableZmbcReader:
+        // walking multiple GOPs sequentially through ONE persistent
+        // `ZmbzDecoder` with a fresh `GopStreamDecoder::new` per GOP.
+        // This is exactly what `zmbc-player/src/cache.rs` and
+        // `zmbc-server/src/decoder.rs` do on every frame iteration:
+        // decoder state (prev_frame / palette / have_keyframe) carries
+        // across GOP boundaries the same way `raw_to_rgba` output does
+        // at the tail of each delta walk. The single-GOP parity tests
+        // above cannot catch regressions in *that* carry behavior — they
+        // verify two FRESH decoders agree on a single GOP. This test
+        // verifies two SHARED decoders agree across N consecutive
+        // GOPs, each starting on a fresh keyframe.
+        //
+        // Strategy: build 3 GOPs (K=3 each = 1 keyframe + 2 deltas)
+        // on an 8×8 RGB565 canvas with deliberately distinct per-GOP
+        // base colours so a state-bleed bug lands as a visible diff
+        // instead of a same-colour coincidence:
+        //   GOP #0: red  keyframe  → green pixel(0,0) → blue pixel(1,0)
+        //   GOP #1: yellow kf     → magenta p(2,0)  → cyan  p(3,0)
+        //   GOP #2: white keyframe → black p(4,0)   → red   p(5,0)
+        // Across all 9 frames: 3 keyframes (full framebuffer replace)
+        // + 6 small-pixel-position deltas. Each GOP keyframe is a
+        // clean slate so `apply_inner_keyframe_body` overwrites
+        // `prev_frame` regardless of the prior GOP's tail state —
+        // any carry bug surfaces on a delta frame, not the keyframe.
+        //
+        // Both `decode_gop_atomic` and `GopStreamDecoder::try_next`
+        // mutate the SAME decoder instance across GOPs. The
+        // reference (bulk) path runs first on a dedicated decoder;
+        // the streaming path runs second on a SECOND dedicated
+        // decoder. We then assert:
+        //   1. Frame count and `pixels` byte-equality per (GOP, frame).
+        //   2. The `raw_pixels()` post-multi-GOP-stream surface
+        //      (the actual `prev_frame` byte buffer) is byte-equal
+        //      between the two paths — this is the carry-state fence
+        //      that single-GOP tests can't pin because they start and
+        //      end on the same decoder state.
+        use crate::ZmbzEncoder;
+
+        let (w, h) = (8u16, 8u16);
+        let bpp: u8 = 16;
+        let n = w as usize * h as usize;
+
+        // 8×8 solid-color frame helpers.
+        let fill = |rgb565: u16| -> Vec<u8> {
+            (0..n).flat_map(|_| rgb565.to_le_bytes()).collect()
+        };
+
+        // 3 keyframe matrices + per-GOP delta-frame-set.
+        // Base colours filled into the framebuffer:
+        //   GOP #0 base = 0xF800 (red)
+        //   GOP #1 base = 0xFFE0 (yellow)
+        //   GOP #2 base = 0xFFFF (white)
+        let kf_a = fill(0xF800);
+        let kf_b = fill(0xFFE0);
+        let kf_c = fill(0xFFFF);
+
+        // One distinct single-pixel mutation per delta so each delta
+        // emits an XOR-record opcode (not MV, not RAW) and we exercise
+        // the `apply_delta` `0x02` branch across all 6 deltas.
+        let mut d_a1 = kf_a.clone();
+        d_a1[0..2].copy_from_slice(&0x07E0u16.to_le_bytes()); // green @ (0,0)
+        let mut d_a2 = d_a1.clone();
+        d_a2[2..4].copy_from_slice(&0x001Fu16.to_le_bytes()); // blue @ (1,0)
+
+        let mut d_b1 = kf_b.clone();
+        d_b1[4..6].copy_from_slice(&0xF81Fu16.to_le_bytes()); // magenta @ (2,0)
+        let mut d_b2 = d_b1.clone();
+        d_b2[6..8].copy_from_slice(&0x07FFu16.to_le_bytes()); // cyan @ (3,0)
+
+        let mut d_c1 = kf_c.clone();
+        d_c1[8..10].copy_from_slice(&0x0000u16.to_le_bytes()); // black @ (4,0)
+        let mut d_c2 = d_c1.clone();
+        d_c2[10..12].copy_from_slice(&0xF800u16.to_le_bytes()); // red @ (5,0)
+
+        // ── Encode the three GOPs ───────────────────────────────────
+        //
+        // The encoder API is per-GOP: encode 3 GOPs independently
+        // (each with K=3 frames), get back 3 GopVideoStream blocks.
+        // This mirrors the production path: each GOP is its own
+        // unit of decode state, but the decoder instance carries
+        // across them.
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let gop_a = enc
+            .encode_gop_atomic_video(&[&kf_a, &d_a1, &d_a2], None)
+            .expect("encode_gop_atomic_video GOP #0");
+        let gop_b = enc
+            .encode_gop_atomic_video(&[&kf_b, &d_b1, &d_b2], None)
+            .expect("encode_gop_atomic_video GOP #1");
+        let gop_c = enc
+            .encode_gop_atomic_video(&[&kf_c, &d_c1, &d_c2], None)
+            .expect("encode_gop_atomic_video GOP #2");
+        // Three K=3 GOPs decoded sequentially = 9 frames total.
+        let k = 3u32;
+        let total_frames = k as usize * 3;
+        let gops = [&gop_a, &gop_b, &gop_c];
+
+        // ── Path A (reference/bulk): ONE decoder, N GOPs ────────────
+        //
+        // Single `ZmbzDecoder` walks the 3 GOPs via decode_gop_atomic
+        // — exactly how a server / player would replay a 3-GOP file.
+        let mut dec_a = ZmbzDecoder::new(w, h, bpp);
+        let mut path_a_frames: Vec<DecodedFrame> = Vec::with_capacity(total_frames);
+        for (gop_idx, gop) in gops.iter().enumerate() {
+            let frames = dec_a
+                .decode_gop_atomic(
+                    &gop.gop_video_payload,
+                    CompressionType::Zlib,
+                    gop.gop_video_uncompressed,
+                    gop.keyframe_decompressed,
+                    k - 1,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("Path A GOP #{gop_idx} decode_gop_atomic: {e}")
+                });
+            assert_eq!(
+                frames.len(),
+                k as usize,
+                "Path A: GOP #{gop_idx} yielded {} frames, expected {k}",
+                frames.len()
+            );
+            path_a_frames.extend(frames);
+        }
+        assert_eq!(
+            path_a_frames.len(),
+            total_frames,
+            "Path A collected {}/{} frames across 3 GOPs",
+            path_a_frames.len(),
+            total_frames
+        );
+
+        // ── Path B (streaming): ONE decoder, N GOPs ─────────────────
+        //
+        // Single `ZmbzDecoder` walks the same 3 GOPs via
+        // `GopStreamDecoder::new(&mut dec_b, ...)` per GOP — exactly
+        // the production call pattern in
+        // `zmbc-server/src/decoder.rs::*::try_next` and
+        // `zmbc-player/src/cache.rs::warm_cache_for_gop`. State carries
+        // across GOP boundaries because `dec_b` is borrowed by each
+        // fresh `GopStreamDecoder`.
+        let mut dec_b = ZmbzDecoder::new(w, h, bpp);
+        let mut path_b_frames: Vec<DecodedFrame> = Vec::with_capacity(total_frames);
+        for (gop_idx, gop) in gops.iter().enumerate() {
+            // Production callers decompress the GOP body once before
+            // handing it to the streaming decoder — same shape here.
+            let decompressed = crate::decompress(
+                &gop.gop_video_payload,
+                CompressionType::Zlib,
+                gop.gop_video_uncompressed as usize,
+            )
+            .unwrap_or_else(|e| panic!("Path B GOP #{gop_idx} decompress: {e}"));
+            assert_eq!(
+                decompressed.len(),
+                gop.gop_video_uncompressed as usize,
+                "Path B: GOP #{gop_idx} decompressed length mismatch"
+            );
+            let mut stream = GopStreamDecoder::new(
+                &mut dec_b,
+                &decompressed,
+                gop.keyframe_decompressed,
+                k - 1,
+            );
+            for _frame_in_gop in 0..k {
+                match stream.try_next() {
+                    Ok(Some(df)) => path_b_frames.push(df),
+                    Ok(None) => panic!(
+                        "Path B: GOP #{gop_idx} yielded None before K={k} frames consumed"
+                    ),
+                    Err(e) => panic!("Path B: GOP #{gop_idx} try_next: {e}"),
+                }
+            }
+        }
+        assert_eq!(
+            path_b_frames.len(),
+            total_frames,
+            "Path B collected {}/{} frames across 3 GOPs",
+            path_b_frames.len(),
+            total_frames
+        );
+
+        // ── Per-frame byte-equality across the whole 9-frame stream ──
+        //
+        // This is the regression fence for `apply_inner_keyframe_body`,
+        // `apply_delta`, `raw_to_rgba`, and the streaming decode
+        // cursor state machine: any divergence between the two paths
+        // surfaces here at the exact (GOP, frame) where it occurred.
+        for frame_idx in 0..total_frames {
+            let fa = &path_a_frames[frame_idx];
+            let fb = &path_b_frames[frame_idx];
+            assert_eq!(
+                fa.width, w, "Path A frame #{frame_idx} width drift"
+            );
+            assert_eq!(
+                fa.height, h, "Path A frame #{frame_idx} height drift"
+            );
+            assert_eq!(
+                fa.pixels, fb.pixels,
+                "frame {frame_idx}/{total_frames} RGBA differs between \
+                 single-bulk-decoder (Path A) and single-streaming-decoder \
+                 (Path B) — a divergence here means `apply_inner_keyframe_body` \
+                 / `apply_delta` is producing different `prev_frame` content \
+                 for the same wire input even when both paths share decoder \
+                 state across the {total_frames}-frame stream. Check whether \
+                 one path is mutating `prev_frame` in a way the other skips."
+            );
+        }
+
+        // ── Post-stream `raw_pixels()` carry-state fence ─────────────
+        //
+        // The actual `prev_frame` byte buffer (in source-pixel-format,
+        // not RGBA) is what the next encoding pass would consume from
+        // `ZmbzEncoder::encode_keyframe(prev_frame)`. Any future bug
+        // where one path mutates `prev_frame` at the end of a yield
+        // (e.g. applies an off-by-one block copy) would surface here
+        // even if the yielded RGBA frames at indices [0..N] happen to
+        // be byte-equal. The single-GOP parity tests cannot pin this —
+        // they stop at the last yielded frame and never inspect the
+        // decoder's internal buffer afterwards.
+        let prev_a = dec_a.raw_pixels();
+        let prev_b = dec_b.raw_pixels();
+        assert_eq!(
+            prev_a.len(),
+            prev_b.len(),
+            "raw_pixels length differs at stream end: \
+             Path A = {} bytes, Path B = {} bytes",
+            prev_a.len(),
+            prev_b.len()
+        );
+        assert_eq!(
+            prev_a, prev_b,
+            "raw_pixels byte-equality differs at stream end across {total_frames} frames — \
+             Path A and Path B should hold identical `prev_frame` content after walking \
+             the same 3 GOPs through equivalent decoders. A divergence here is a carry-state \
+             bug that the per-frame parity check above would miss."
+        );
+    }
+
 }
