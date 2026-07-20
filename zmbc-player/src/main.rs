@@ -1,17 +1,18 @@
 #![allow(clippy::doc_lazy_continuation)]
+mod app;
+mod audio;
+mod cache;
+mod screenshot;
+mod ui;
+
 use std::fs::File;
 use std::path::Path;
 
 use eframe::egui;
-use zmbc_core::{decompress, GopStreamDecoder, SeekableZmbcReader, ZmbcReader, ZmbzDecoder};
-
-mod app;
-mod audio;
-mod cache;
-mod ui;
+use zmbc_core::ZmbcReader;
 
 use crate::app::PlayerApp;
-use crate::ui::write_png_rgba;
+use crate::screenshot::{try_backdoor, RunOutcome};
 
 // ── Entry point ────────────────────────────────────────────────────────────
 
@@ -31,25 +32,19 @@ fn main() -> Result<(), eframe::Error> {
         }
     }
 
-    // ── Screenshot backdoor: decode a specific frame (0-indexed) from the
-    // ── supplied .zmbc to <out.png> and exit. The env-var value is the
-    // ── frame number; defaults to 0 (first frame) when the value is
-    // ── non-numeric. Lets `cargo test` and CI produce a representative
-    // ── PNG without a real display surface (wayland / X11 / winit plugin).
-    if let Ok(mode) = std::env::var("ZMBC_PLAYER_SCREENSHOT") {
-        if !mode.is_empty() {
-            let frame_idx: u64 = mode.parse().unwrap_or(0);
-            if args.len() < 3 {
-                eprintln!("ZMBC_PLAYER_SCREENSHOT requires: zmbc-player <file.zmbc> <out.png>");
-                std::process::exit(2);
-            }
-            if let Err(e) =
-                write_frame_screenshot(Path::new(&args[1]), Path::new(&args[2]), frame_idx)
-            {
-                eprintln!("screenshot error: {e}");
-                std::process::exit(1);
-            }
-            return Ok(());
+    // ── Screenshot backdoor: see `screenshot::try_backdoor` for the
+    // ── headless frame-decode-to-PNG path. If the backdoor handled
+    // ── the request, exit before eframe takes over; if the env-var
+    // ── isn't set, fall through to the regular player path.
+    // ── Note: `Err(_)` here is decode-only — the missing-argv case
+    // ── exits 2 inside `try_backdoor` before returning, so the `Err`
+    // ── arm below never sees that path.
+    match try_backdoor(&args) {
+        Ok(RunOutcome::Handled) => return Ok(()),
+        Ok(RunOutcome::NotApplicable) => {}
+        Err(e) => {
+            eprintln!("screenshot error: {e}");
+            std::process::exit(1);
         }
     }
 
@@ -131,115 +126,6 @@ fn print_usage() {
     eprintln!("  ZMBC_PLAYER_SCREENSHOT=N   decode frame N (0-indexed) of the .zmbc and");
     eprintln!("                              write <out.png>; exit before eframe.");
     eprintln!("                              e.g. ZMBC_PLAYER_SCREENSHOT=5 for the 6th frame.");
-}
-
-/// Decode frame `frame_idx` (0-indexed) of `input.zmbc` and dump its RGBA
-/// as PNG to `output`. Headless path: no eframe, no egui context, no window.
-/// Errors are formatted as plain `String` so the caller can route them
-/// into `eframe::Error` or `eprintln!` without rewrapping.
-///
-/// Walks container blocks (Frame / Gop) with a cumulative frame counter
-/// until the target frame is found, then decodes only the necessary block.
-fn write_frame_screenshot(input: &Path, output: &Path, frame_idx: u64) -> Result<(), String> {
-    let file = File::open(input).map_err(|e| format!("open {input:?}: {e}"))?;
-    let mut reader = SeekableZmbcReader::new(file).map_err(|e| format!("read {input:?}: {e}"))?;
-    let header = reader.header().clone();
-
-    // Walk container blocks until we reach the target frame.
-    // For legacy Frame blocks (pre-O.9b), every block MUST be decoded
-    // to maintain correct delta-decoder state — even blocks before the
-    // target. GOP blocks are self-contained and can skip ahead.
-    let mut cumulative: u64 = 0;
-    let mut pixels: Option<Vec<u8>> = None;
-    let mut out_w = header.width;
-    let mut out_h = header.height;
-    let mut decoder =
-        ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
-
-    while let Some(block) = reader.next_frame().map_err(|e| format!("walk: {e}"))? {
-        let block_frames = block.frame_count() as u64;
-        if frame_idx < cumulative + block_frames {
-            let offset = (frame_idx - cumulative) as usize;
-            let decoded =
-                match block {
-                    zmbc_core::ContainerBlock::Frame(f) => {
-                        out_w = header.width;
-                        out_h = header.height;
-                        decoder
-                            .decode(&f.video_payload, header.compression)
-                            .map_err(|e| format!("decode frame {frame_idx}: {e}"))?
-                            .pixels
-                    }
-                    zmbc_core::ContainerBlock::Gop(g) => {
-                        out_w = g.gop_width;
-                        out_h = g.gop_height;
-                        decoder = ZmbzDecoder::new_with_pixel_format(
-                            g.gop_width,
-                            g.gop_height,
-                            header.pixel_format,
-                        );
-                        let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                        let data = decompress(
-                            &g.video.gop_video_payload,
-                            header.compression,
-                            g.video.gop_video_uncompressed as usize,
-                        )
-                        .map_err(|e| format!("decode GOP at frame {frame_idx}: {e}"))?;
-                        let mut stream = GopStreamDecoder::new(
-                            &mut decoder,
-                            &data,
-                            g.video.keyframe_decompressed,
-                            n_minus_one,
-                        );
-                        let mut idx = 0usize;
-                        loop {
-                            match stream.try_next() {
-                                Ok(Some(df)) => {
-                                    if idx == offset {
-                                        break df.pixels;
-                                    }
-                                    idx += 1;
-                                }
-                                Ok(None) => {
-                                    return Err(format!(
-                                    "GOP at frame {frame_idx}: offset {offset} out of range (K={})",
-                                    g.frame_count
-                                ));
-                                }
-                                Err(e) => {
-                                    return Err(format!("decode GOP at frame {frame_idx}: {e}"));
-                                }
-                            }
-                        }
-                    }
-                    _ => return Err(
-                        "unknown ContainerBlock variant — file may be from a newer format version"
-                            .to_string(),
-                    ),
-                };
-            pixels = Some(decoded);
-            break;
-        }
-        // Before the target block — advance decoder state for Frame
-        // blocks (which are delta-encoded) so the target decodes correctly.
-        // GOP blocks don't need state forwarding (they're self-contained).
-        if let zmbc_core::ContainerBlock::Frame(f) = &block {
-            decoder
-                .decode(&f.video_payload, header.compression)
-                .map_err(|e| format!("advance decoder: {e}"))?;
-        }
-        cumulative += block_frames;
-    }
-
-    let pixels = pixels.ok_or_else(|| format!("frame {frame_idx} not found in file"))?;
-    write_png_rgba(output, out_w, out_h, &pixels)?;
-    eprintln!(
-        "wrote {}×{} RGBA screenshot of frame {frame_idx} to {}",
-        out_w,
-        out_h,
-        output.display()
-    );
-    Ok(())
 }
 
 #[cfg(test)]
