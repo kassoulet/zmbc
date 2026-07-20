@@ -26,6 +26,13 @@ pub(crate) const AUDIO_CHANNELS: u8 = 2;
 /// Fixed audio bits per sample.
 pub(crate) const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 
+/// Canonical Opus encode/decode sample rate. The `opus` crate's
+/// `Decoder::new()` only accepts 8000/12000/16000/24000/48000 Hz;
+/// ffmpeg's libopus auto-resamples source audio to the nearest
+/// supported rate, so the encoder should store 48000 Hz in the
+/// header so decoders know the actual PCM rate.
+pub(crate) const OPUS_SAMPLE_RATE: u32 = 48000;
+
 #[allow(dead_code)]
 pub(crate) fn samples_per_video_frame(fr: Framerate, sample_rate: u32) -> usize {
     cumulative_samples(1, fr, sample_rate)

@@ -98,16 +98,15 @@ use std::time::Instant;
 use zmbc_core::{AudioCodec, CompressionType, GopBlock, PixelFormat, HEADER_SIZE};
 
 use crate::audio::extract_per_frame_flac;
+use crate::encode_one_gop::encode_one_gop;
 use crate::ffmpeg::{
     detect_raw_frame_layout, extract_pal8_palette_raw, ffprobe_video,
     pixel_format_to_ffmpeg_pix_arg,
 };
 use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
+use crate::pack::{effective_audio_sample_rate, keyframe_interval_frames};
 use crate::temp::TempDir;
-use crate::{
-    detect_zoom, effective_audio_sample_rate, encode_one_gop, keyframe_interval_frames,
-    validate_concat_inputs, validate_reencode_target,
-};
+use crate::validation::{detect_zoom, validate_concat_inputs, validate_reencode_target};
 
 /// `--from-video` entry point.
 ///
@@ -203,7 +202,7 @@ pub(crate) fn run_encode_from_video(
                 p.width / native_w
             );
         }
-        let (clipped_w, clipped_h) = crate::clip_to_block_aligned(w, h, bw, bh);
+        let (clipped_w, clipped_h) = crate::validation::clip_to_block_aligned(w, h, bw, bh);
         if clipped_w != w || clipped_h != h {
             eprintln!(
                 "[zmbc-encoder] block-align clip: {w}x{h} → {clipped_w}x{clipped_h} \
