@@ -152,6 +152,111 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   mode-0 forms + mode-1 quiet + dash-prefixed filename collisions don't
   trigger + empty `--zlib-level=` doesn't trigger). Phase 2 (full
   removal) stays deferred to post-1.0.
+- `[current]:` **Opus `verify` subcommand codec-aware fix committed (2026-07-19,
+  branch `feature/streaming-gop-decoder`, commit `f5307cba`):**
+  `zmbc-encoder/src/main.rs::run_verify_with_writer`'s `audio_ok`
+  branch now keys off `header.audio_codec` instead of hardcoding the
+  `b"fLaC" && len >= 42` stream-magic check. Match arms:
+  `AudioCodec::Flac` keeps the existing check;
+  `AudioCodec::Opus | AudioCodec::Pcm` use a non-empty-decompressed
+  payload check (Opus packets have no continuous stream-magic, PCM is
+  raw samples); `AudioCodec::None` fails loudly on a non-empty payload
+  (header/payload contract violation so a bad header can't masquerade
+  as a None codec). Per-block failure string is also codec-aware so
+  the `[FAIL]` line names the actual codec instead of leaking the
+  stale "FLAC magic" reason into an Opus-context output. New e2e
+  regression fence `zmbc-encoder/tests/e2e_verify_opus_codec.rs` encodes
+  via `pack --audio-codec opus --opus-bitrate 96` and asserts
+  `verify -i` exits 0, no `[FAIL]` block, the "bit-rot-free" summary
+  line, and that the "FLAC magic" string never leaks. End-to-end
+  verified against `avi-zmbc/stuff-concat-opus160.zmbc` (48 MB, 15 GOPs,
+  3838 frames) → `verify -i` exits 0 with
+  `OK: 15/15 blocks clean; 3838 frames walked; .zmbc file is
+  bit-rot-free`; full sweep on the 18 opus `.zmbc` fixtures
+  (`avi-zmbc (Copy)/*opus.zmbc`) confirms 18/18 pass. Branch-state
+  audit (2026-07-20): **not yet merged to `main`** — commit `f5307cba`
+  lives on `feature/streaming-gop-decoder` (+ the mirror commit
+  `934231d` on `docs/mirror-a6`); `main` is behind `origin/main` by
+  2 unrelated cleanup / dependabot commits. ROADMAP status
+  marker flipped `[ ] open` → `[x] closed` with a one-line footnote
+  citing `f5307cba` so future greps for the older
+  "Opus `verify` hardcodes fLaC" label still land here; drop
+  the "branch-pending" callout in §A's `Status:` header once the
+  merge lands. `knowledge.md` mirrors this entry. Cross-ref: 's
+  `## Why the audio is silent for the last 2 frames` note already
+  assumes is closed, so the re-sync unblocks from
+  verifying post-fix opus concat artifacts without the audit-pending
+  caveat.
+- `[current]:` **2-frame `frame_count` delta on opus concat — audit closed + root cause confirmed (2026-07-19,
+  branch `docs/mirror-a6`, commit `934231d`):**
+  Investigation audit closed; root cause confirmed; the *fix* is deferred to
+  a future follow-up. The 2-frame divergence on
+  `avi-zmbc/stuff-concat-opus160.zmbc` (`header.frame_count=3838` vs
+  `sum(nb_read_packets) = 1469 + 2367 = 3836`) is **NOT** a writer math
+  bug. It's ffmpeg's rawvideo pipe defaulting to `-vsync` CFR which
+  duplicates the last video frame once per input at the MKV container's
+  declared-duration boundary (a common chunked-muxed-audio artifact);
+  per-input = +1 extra frame × 2 inputs = +2. The audio-extraction pipe
+  (`extract_per_frame_flac`) does NOT see this because it demuxes audio
+  packets, not video frames, so `audio_slices.len() = 3836` matches
+  `nb_read_packets` exactly. At the per-frame push site
+  (`streaming.rs:533`):
+  ```rust
+  gop_audio.push(audio_slices.get(abs_frame).cloned().unwrap_or_default());
+  ```
+  returns empty-Vec for the last 2 frames → silent audio for ~24–48 ms at
+  the concat boundary, byte-rot-free on disk. Verify step accepts these
+  as valid empty Opus only because the codec-aware `audio_ok`
+  branch (commit `f5307cba`) relaxes the FLAC-stream-magic gate to
+  `non-empty decompressed payload`. **Recommended fix (deferred to
+  future ):** pass `-vsync 0` (modern: `-fps_mode passthrough`) to
+  `spawn_ffmpeg_video_pipe` AND flush trailing `gop_frames` as a sealed
+  GOP at input boundaries so input N+1's first frame is always a fresh
+  keyframe (currently a boundary GOP can carry deltas relative to input
+  N's last frame, violating the "first frame of any GOP is a keyframe"
+  invariant). After the fix, `header.frame_count ==
+  sum(nb_read_packets)` should hold across both single-input and concat
+  flows. Branch-state audit (2026-07-20): closure commit `934231d`
+  lives on `docs/mirror-a6` (rationale duplicated on
+  `feature/streaming-gop-decoder`); **not yet merged to `main`** (same
+  merge-pending caveat as ). status marker was already
+  `[x] closed` in ROADMAP pre-edit (consistent with knowledge.md); this
+  `[current]:` entry fills the audit-trail gap that the first-pass 
+  re-sync exposed. **  This ROADMAP.md entry mirrors the closure narrative in
+  `knowledge.md` (canonical source-of-truth for the closure).
+- `[current]:` **GLM.md audit promoted to ROADMAP -(2026-07-19):**
+  The standalone review-of-record doc `GLM.md` (a 422-line efficiency +
+  memory audit dated 2026-07-19, tracked since commit `f0779fa`) was
+  **removed in commit `4cd2116`** ("chore: remove stale GLM.md,
+  DEEPSEEK.md analysis files") because the doc had drifted from the
+  live codebase (predated §6.34 per-GOP dims, §6.35 per-GOP
+  time/audio, §6.31 memory estimation, and the post-streaming
+  decoder rewrite). Per `knowledge.md`'s canonical "[GLM.md] sizes
+  " line, formalised -entries have
+  been added to the §A tier. Note that the four named audit topics
+  (`copy_motion_block` scratch Vec elimination, decoder transient
+  allocation elimination, server single-frame fetch memoization,
+  `estimate_peak_memory` doc gap) were **forward-projected** in
+  `knowledge.md` rather than literal GLM.md content — the full GLM.md
+  text (recovered from parent commit `5b294df` via
+  `git show 5b294df:GLM.md`) discusses `copy_motion_block` only in
+  the "edge-clipping" test-hygiene praise (§3.1), not as a scratch-Vec
+  efficiency opportunity. The scope-estimates on the new -
+  entries are therefore **grounded in the live codebase** via
+  code-search rather than GLM.md verbatim: anchors on
+  `decode.rs:892` (where `src_block: Vec<u8>` is per-call allocated),
+  on `decode.rs:353/373/608` (the post-
+  `GopStreamDecoder::try_next` Vecs), on
+  `server/decoder.rs:216` (`decode_frame`'s `Uint8Array` allocation),
+  on `encoder/estimate.rs:120` (`estimate_peak_memory`'s
+  rustdoc). To retrieve the canonical GLM.md source text for any
+  future contributor working on -
+  `git show 5b294df:GLM.md` (422 lines). **No 2026-07-20 actions
+  target GLM.md itself** — the doc was removed because it had drifted;
+  the action lives in the new ROADMAP entries above. `knowledge.md`
+  mirrors this entry. Same branch-state caveat as / (closure
+  work is on `feature/streaming-gop-decoder` / `docs/mirror-a6`
+  branches, not yet merged to `main`).
 - `[current]:` **§6.31 memory estimation complete (2026-07-17):** All three
   sub-issues closed. `zmbc-encoder/src/estimate.rs` exposes
   `estimate_peak_memory(…) -> MemoryReport` with 8-component breakdown
@@ -297,7 +402,16 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 ## §A — Active in-repo work
 
-**Status:** 5 open. Pick up any time, no external blockers.
+**Status:** 2 active open + 1 deferred post-1.0
++ 1 branch-dependent + 4
+GLM-derived efficiency/observability tier (scratch Vec, 
+transient allocs, server memoization, doc gap). + 
+closed on `feature/streaming-gop-decoder` (commits `f5307cba` + `934231d`,
+2026-07-19) but **not yet merged to `main`** per branch-state audit
+(2026-07-20). Drop the "branch-pending" / "branch-dependent" caveats +
+the `` count from this header once /merge lands; re-emit.
+Pick up or any time, no external blockers; -are
+all in-repo efficiency/observability work, zero external dependencies.
 
 ### Add a flag if zmbc file contains multiple videos with different settings
 
@@ -400,52 +514,16 @@ CONTRIBUTING.md.
 
 ### Opus `verify` subcommand unconditionally checks `b"fLaC"` magic
 
-**Status:** [ ] open — Priority: Medium
-
-Real Rust bug in `zmbc-encoder/src/main.rs::run_verify_with_writer`'s
-`audio_ok` branch. The check `buf.starts_with(b"fLaC") && buf.len() >= 42`
-is hardcoded regardless of `header.audio_codec`. For Opus-encoded outputs,
-every GOP fails this check (the payload doesn't have FLAC magic — it has
-Opus packets). The pack step is correct; the verify step is opus-naive.
-
-Discovered during end-to-end run of `scripts/zmbc-concat.sh --families
-stuff --opus-bitrate 160` which emitted
-`avi-zmbc/stuff-concat-opus160.zmbc` (48 MB, valid `ZMBC` magic,
-`frame_count=3838`). `verify -i` reports every GOP as "audio decode
-(FLAC magic / size) failed" even though the file is bit-rot-free (the
-streaming decoder byte-parity matrix all passes on the same file).
-
-**Two-part fix:**
-
-1. **Branch on `header.audio_codec`** in `audio_ok`:
-   - `AudioCodec::Flac`: keep current `b"fLaC" && len >= 42` check.
-   - `AudioCodec::Opus`: check for an Opus packet presence (TOC byte
-     at minimum; full Opus frame is 1–1275 bytes per RFC 6716 — TOC
-     byte at start + payload).
-   - `AudioCodec::None`: trivially true (the `audio_present` guard
-     already short-circuits to true upstream).
-
-2. **Test:** add unit tests that verify opus-encoded `.zmbc` files
-   pass `verify -i` cleanly. The bug surfaced from the concat path,
-   so both single-input and concat regressions are needed:
-   - **`zmbc-encoder/tests/e2e_lossless_round_trip.rs`** — add a
-     fixture row with `--audio-codec opus --opus-bitrate 96` to
-     pin single-input opus encode → verify → decode round-trip.
-   - **`zmbc-encoder/tests/e2e_concat_multi_input.rs`** — add a
-     row that encodes a multi-input opus concat and asserts
-     `verify -i` exits 0. The fixture
-     `avi-zmbc/stuff-concat-opus160.zmbc` already exists on disk
-     as a real-world test vector.
-
-**Scope:** ~10–20 lines of Rust in `zmbc-encoder/src/main.rs` +
-1 integration test. Small.
-
-**Prerequisite:** existing fixtures in the `E2E_FIXTURES` matrix
-(`zmbc-encoder/tests/e2e_lossless_round_trip.rs`) are all FLAC-audio.
-An opus round-trip row requires a source MKV with opus audio, which
-means extending `scripts/zmbv-gen-fixtures.sh`'s audio-codec branch
-first — the script currently encodes only FLAC audio on the demux
-side. Add this fixture-generation step before the test rows land.
+**Status:** [x] closed — landed on branch `feature/streaming-gop-decoder`
+(commit `f5307cba`, 2026-07-19) per [`knowledge.md`](../knowledge.md)'s
+canonical closure entry; **not yet merged to `main`** per
+branch-state audit (2026-07-20) — main trails `origin/main` by 2 commits
+that are unrelated cleanup / dependabot. The title above is preserved
+intentionally (the older "Opus `verify` unconditionally checks
+`b"fLaC" magic`" label) so commit-message archaeology remains grep-able.
+See the `[current]:` Recently Landed entry above for the full bug
+description, the codec-aware fix narrative, the e2e regression fence,
+and the 18/18 opus `.zmbc` fixture verification sweep.
 
 ### 2-frame `frame_count` delta on opus concat
 
@@ -563,6 +641,182 @@ Tracked as future alongside the `-vsync 0` fix.
 `spawn_ffmpeg_video_pipe` + 1 unit test that asserts
 `header.frame_count == sum(nb_read_packets)` for a 2-input
 concat. Small.
+
+---
+
+### Streaming-pipe `-vsync passthrough` + trailing-GOP flush at concat input boundaries
+
+**Status:** [ ] open — Priority: Medium — gated on the eventual /
+merge to `main` (the audit tee must be re-emitted from a main-trunk
+decoder to validate the fix end-to-end; until then this fix only builds
+on the branch-side artifact).
+
+**Source-of-truth:** 's `[current]:` Recently Landed entry + the
+"[current]: Recommended fix (deferred to future )" paragraph in
+'s body. **NOT** derived from GLM.md (which predates the 
+root-cause finding); the fix scope was already specified verbatim in
+'s body — ~1-3 lines in `spawn_ffmpeg_video_pipe` + 1 unit test.
+
+**Concrete code-areas:**
+- `zmbc-encoder/src/streaming.rs:760-783` (`spawn_ffmpeg_video_pipe`)
+  — pass `-vsync 0` (ffmpeg < 5) or `-fps_mode passthrough` (ffmpeg ≥ 5)
+  BEFORE `-i` on the rawvideo pipe so ffmpeg passes through each input's
+  exact `nb_read_packets` decoded frames without any CFR duplication.
+- `zmbc-encoder/src/streaming.rs:550` (input N drain site) — when input N
+  drains (`frame_rx.recv()` returns `Err`), flush any trailing
+  `gop_frames` as a sealed trailing GOP so input N+1's first frame is
+  always a keyframe (currently a boundary GOP can carry deltas relative
+  to input N's last frame, violating the "first frame of any GOP is a
+  keyframe" invariant).
+
+**Scope:** ~5-15 lines + 1 unit test asserting
+`header.frame_count == sum(nb_read_packets)` for a 2-input
+`bash scripts/zmbc-concat.sh --mode 1 --opus-bitrate 160` artifact.
+
+**Cross-ref:** (the root-cause investigation this fixes); 
+(the verify-codec-aware cherry-pick that unblocked "empty Opus at frame
+N" from being a verifier-side false-FAIL on the post-fix artifact).
+
+---
+
+### `copy_motion_block` scratch-Vec elimination (GopStreamDecoder hot path)
+
+**Status:** [ ] open — Priority: Low — pure in-repo efficiency win, no
+external blockers. Lands cheapest after 's streaming-decoder
+scaffolding has consolidated the call pattern (so per-decoder-instance
+scratch buffers can be amortised across GOPs).
+
+**Source-of-truth:** Forward-projected; `knowledge.md` §A-tier is the canonical agent-context mirror that named the four audit topics, recoverable verbatim text via `git show 5b294df:GLM.md`. See the `[current]: GLM-audit-promotion` entry below for the canonical narrative.
+
+**Concrete code-areas:**
+- `zmbc-core/src/decode.rs:892` (`pub fn copy_motion_block`) — currently
+  allocates `src_block: Vec<u8> = vec![0u8; copy_bytes * bh_clipped];`
+  (line 928) per-call inside the function body. The allocation is at
+  most `copy_bytes × bh_clipped` bytes (peak ~1024 B for XRGB8888, but
+  the function is looped over `frame_count / blocks_per_frame` per GOP).
+- `zmbc-inspect/src/zmbv.rs:383` — parallel implementation for the legacy
+  ZMBV codec in the inspect tool. The two copies should be unified via
+  a `zmbc-core` re-export once the refactor lands.
+
+**Scope:** ~15-30 lines (introduce a `copy_scratch: &mut [u8]` parameter,
+OR switch to `Box<[u8]>` allocated once per `ZmbzDecoder`, OR
+`SmallVec<[u8; 1024]>` allocated inline). The pre-allocated scratch
+path is preferred because the per-call size varies with
+non-block-aligned dimensions and a `SmallVec` keeps the fast path on
+the stack.
+
+**Test:** byte-equality parity against the current implementation using
+existing `apply_delta` fixtures + `gop_stream_decoder_byte_parity_*`
+matrix from (regression-fenced by the 6-fixture parity matrix).
+
+**Cross-ref:** (`GopStreamDecoder` is the production call site
+via `apply_delta` at `decode.rs:465`; already renamed the
+post-hot path through this function).
+
+---
+
+### Decoder transient-allocation elimination (post-streaming path)
+
+**Status:** [ ] open — Priority: Medium — pairs with 's per-call
+peak accounting. Lowers steady-state RSS during long playback sessions
+(the per-frame cost is small individually but compounds over thousands
+of frames per second at 30+ FPS).
+
+**Source-of-truth:** Forward-projected; `knowledge.md` §A-tier is the canonical agent-context mirror that named the four audit topics, recoverable verbatim text via `git show 5b294df:GLM.md`. See the `[current]: GLM-audit-promotion` entry below for the canonical narrative.
+
+**Concrete code-area:**
+- `zmbc-core/src/decode.rs::GopStreamDecoder::try_next` — replace per-frame
+  `to_vec()` / `with_capacity()` with pre-allocated scratch buffers
+  owned by the `GopStreamDecoder` instance, threaded through the call
+  as mutable scratch parameters.
+- `zmbc-core/src/decode.rs::raw_to_rgba` (line 1117) — when called
+  from the streaming path, currently allocates a fresh `Vec<u8>` per
+  call; should be amortised across the lifetime of `ZmbzDecoder`.
+
+**Scope:** ~60-120 lines — high churn, low risk of correctness
+regression (byte-equality parity + peak-RSS fence pin behaviour).
+
+**Test:** existing `gop_stream_decoder_byte_parity_*` matrix (16
+fixtures at last audit) plus a peak-RSS regression fence analogous to
+`gop_stream_decoder_peak_per_format_is_documented` but
+capturing **steady-state** RSS instead of per-call peak transient.
+Per-frame savings: ~1-6 KiB across pixel formats (pal8 ~1 KiB,
+XRGB8888 ~6 KiB); on a 30-minute playback at 60 FPS that's
+~10-65 MiB total allocation pressure avoided.
+
+**Cross-ref:** (peak-memory accounting), §6.31 (memory
+estimation), (cheaper relative scope; can be done first).
+
+---
+
+### Server single-frame fetch Uint8Array reuse + memoisation
+
+**Status:** [ ] open — Priority: Low — web-player hot-path nicety. Only
+matters when `decode_frame` is invoked ≥30 calls/second from the JS
+bridge. For a 30+ FPS web-player pipeline that's 30 fresh allocations
+per second, ~1 MiB each at 512×512 RGBA = ~30 MiB/s of GC pressure
+across an hour of playback.
+
+**Source-of-truth:** Forward-projected; `knowledge.md` §A-tier is the canonical agent-context mirror that named the four audit topics, recoverable verbatim text via `git show 5b294df:GLM.md`. See the `[current]: GLM-audit-promotion` entry below for the canonical narrative.
+
+**Concrete code-area:**
+- `zmbc-server/src/decoder.rs:216` (`pub fn decode_frame(&mut self,
+  target: u32) -> Result<Uint8Array, JsValue>`) — each invocation
+  constructs a fresh `Uint8Array` on the JS heap wrapped via
+  `Uint8Array::new_with_length()`. Memoisation can reuse the same
+  array when `(target, gop_id, frame_in_gop)` are unchanged.
+- Risk: staleness — if ZMBZ decoder state changes (e.g. GOP boundary
+  crossed between identical `target` calls), the cache must
+  invalidate. Memoisation key must include the GOP-level decoding
+  position, not just `target`.
+
+**Scope:** ~25-50 lines (introduce a `SingleFrameCache` keyed on
+`(target, gop_id, frame_in_gop)`; invalidate on `decode_frame_block`
+calls) + JS-side `Player` wrapper adjustment to consume the cache hit.
+Pure server-side change with the cache behind an internal field; no
+public API change.
+
+**Test:** wasm-bindgen-test wrapper asserting two consecutive calls
+with the same `(target, gop_id)` return Uint8Arrays with equal
+`.buffer()` references (i.e. the JS underlying buffer is shared, not
+re-allocated). Cross-check via `decode_frame_block` invalidation.
+
+**Cross-ref:** (the streaming decoder plumbing whose output
+`decode_frame` wraps); §6.33 (streaming decode audit, where the
+`memory-budget-assert` feature flag would surface this kind of
+regression). Lower-priority than / because the player-server
+boundary is a less hot path than the player-internal one.
+
+---
+
+### `estimate_peak_memory` documentation gap + worked-example table
+
+**Status:** [ ] open — Priority: Low — 100% documentation, no code
+change. Can land as a docs-only PR any time without affecting tests.
+
+**Source-of-truth:** Forward-projected; `knowledge.md` §A-tier is the canonical agent-context mirror that named the four audit topics, recoverable verbatim text via `git show 5b294df:GLM.md`. See the `[current]: GLM-audit-promotion` entry below for the canonical narrative.
+
+**Concrete code-area:**
+- `zmbc-encoder/src/estimate.rs:29` (`pub struct MemoryReport`) — 8
+  fields (lines 36-78) with terse one-line doc comments per field; no
+  worked example tying them to a realistic capture.
+- `zmbc-encoder/src/estimate.rs:120` (`pub fn estimate_peak_memory(...)`
+  ) — call signature lacks a "when to use this" header + worked example.
+- `ARCHITECTURE.md` §4.1 and ROADMAP 's "peak-memory accounting"
+  prose currently live in the wrong place (markdown docs, not rustdoc).
+
+**Scope:** ~40-80 lines of rustdoc + 1 worked-example table (e.g.
+"640×480 24-bit fixture @ 30-frame GOP yields peak = `frame_rgba +
+cache_front + cache_back + audio_ring + decode_scratch` = X MiB, see
+for the formula"). Pure documentation; can be a docs-only commit.
+
+**Test:** `cargo doc --no-deps` should render the new rustdoc without
+warnings (the existing `#[allow(clippy::doc_lazy_continuation)]` block
+silences the style lint, so `cargo doc` is the only real validator here).
+
+**Cross-ref:** (per-call peak formulation `(bppb + 4) / bppb`);
+§6.31 (memory estimation closure); `ARCHITECTURE.md` §4.1 (the prose
+the rustdoc should mirror).
 
 ---
 
