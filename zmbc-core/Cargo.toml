@@ -40,7 +40,7 @@ zstd = "0.13"
 
 # Criterion micro-benchmarks for the codec + per-frame math hot paths.
 # Run via: cargo bench -p zmbc-core
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
 name = "codec_bench"
