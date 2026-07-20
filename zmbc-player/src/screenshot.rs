@@ -5,11 +5,11 @@
 //! (wayland / X11 / winit plugin).
 //!
 //! Two-stage shape:
-//! 1. `try_backdoor(&args)` — env-var probe; if applicable, calls `run`,
-//!    returns a [`RunOutcome`] telling the caller whether to fall
-//!    through to the regular `eframe::run_native` player path or to
-//!    exit (backdoor already wrote the `.png`).
-//! 2. `run(input, output, frame_idx)` — the actual headless
+//! 1. `try_backdoor(&args)` — env-var probe; if applicable, calls
+//!    `decode_to_png`, returns a [`RunOutcome`] telling the caller
+//!    whether to fall through to the regular `eframe::run_native`
+//!    player path or to exit (backdoor already wrote the `.png`).
+//! 2. `decode_to_png(input, output, frame_idx)` — the actual headless
 //!    frame-decode-to-PNG. Headless: no eframe/egui context, no
 //!    window. Errors return as plain `String` so `main()` can route
 //!    them through `eprintln!` without rewrapping.
@@ -58,11 +58,7 @@ pub(crate) fn try_backdoor(args: &[String]) -> Result<RunOutcome, String> {
         eprintln!("ZMBC_PLAYER_SCREENSHOT requires: zmbc-player <file.zmbc> <out.png>");
         std::process::exit(2);
     }
-    run(
-        Path::new(&args[1]),
-        Path::new(&args[2]),
-        frame_idx,
-    )?;
+    decode_to_png(Path::new(&args[1]), Path::new(&args[2]), frame_idx)?;
     Ok(RunOutcome::Handled)
 }
 
@@ -77,7 +73,7 @@ pub(crate) fn try_backdoor(args: &[String]) -> Result<RunOutcome, String> {
 /// decoded to maintain correct delta-decoder state — even blocks
 /// before the target. GOP blocks are self-contained and can skip
 /// ahead.
-pub(crate) fn run(input: &Path, output: &Path, frame_idx: u64) -> Result<(), String> {
+pub(crate) fn decode_to_png(input: &Path, output: &Path, frame_idx: u64) -> Result<(), String> {
     let file = File::open(input).map_err(|e| format!("open {input:?}: {e}"))?;
     let mut reader = SeekableZmbcReader::new(file).map_err(|e| format!("read {input:?}: {e}"))?;
     let header = reader.header().clone();
