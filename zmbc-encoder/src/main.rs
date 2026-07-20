@@ -152,7 +152,8 @@ pub(crate) fn build_header(
     framerate: Framerate,
     frame_count: u32,
     emit_footer: bool,
-    per_gop_time_audio: bool,
+    per_gop_framerate: bool,
+    per_gop_audio: bool,
 ) -> ZmbcHeader {
     let has_audio = audio_codec_has_audio(audio_codec);
     let mut flags = if emit_footer {
@@ -160,8 +161,11 @@ pub(crate) fn build_header(
     } else {
         HeaderFlags::EMPTY
     };
-    if per_gop_time_audio {
-        flags = flags.with_per_gop_framerate(true).with_per_gop_audio(true);
+    if per_gop_framerate {
+        flags = flags.with_per_gop_framerate(true);
+    }
+    if per_gop_audio {
+        flags = flags.with_per_gop_audio(true);
     }
     ZmbcHeader {
         width,
@@ -1627,7 +1631,8 @@ fn run_encode_from_flat(
         framerate,
         video_frames.len() as u32,
         emit_footer,
-        false, // mode 0 emits legacy FrameBlocks — no GOP to attach §6.35 to.
+        false, // per_gop_framerate: mode 0 emits legacy FrameBlocks
+        false, // per_gop_audio: mode 0 emits legacy FrameBlocks
     );
     header
         .write(&mut writer)
@@ -1773,7 +1778,8 @@ fn write_zmbc_reencode(
         framerate,
         raw_frames.len() as u32,
         emit_footer,
-        per_gop_time_audio,
+        per_gop_time_audio, // per_gop_framerate
+        per_gop_time_audio, // per_gop_audio
     );
     header
         .write(&mut writer)
@@ -3304,7 +3310,8 @@ mod tests {
             Framerate { num: 60, den: 1 },
             2,
             false,
-            false,
+            false, // per_gop_framerate
+            false, // per_gop_audio
         );
 
         // 2. Concatenate the header and 2 frame blocks into a byte

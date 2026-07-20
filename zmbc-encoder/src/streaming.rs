@@ -360,6 +360,13 @@ pub(crate) fn run_encode_from_video(
     // path back-patches this at the end via
     // `reconcile_written_frame_count`; the streaming path does
     // the same.
+    // §6.35 milestone-1 uniform-writer contract: same value
+    // forwarded to both `per_gop_*` booleans since the CLI layer
+    // bundles the two flags together. Mirrors the `main.rs:1711`
+    // call site. The factory now lives in `header_factory.rs`
+    // (REFACTOR.md Task #3 closeout, 2026-07-20) — the
+    // `crate::build_header` reference resolves via the
+    // `pub(crate) use` re-export declared in `main.rs`.
     let header = crate::build_header(
         header_width,
         header_height,
@@ -371,6 +378,7 @@ pub(crate) fn run_encode_from_video(
         probe.framerate,
         0,
         emit_footer,
+        per_gop_time_audio,
         per_gop_time_audio,
     );
 

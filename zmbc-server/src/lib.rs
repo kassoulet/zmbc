@@ -254,6 +254,14 @@ pub fn decode_frame(buffer: &[u8], frame_index: u32, bpp: u8) -> Result<Uint8Arr
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Canonical `build_header` factory lives in `zmbc-encoder` (REFACTOR.md
+    // Task #3 closeout, 2026-07-20). All four wasm decoder test fixtures
+    // (`build_test_zmbc_with_footer`, `build_test_zmbc_gop_with_footer`,
+    // `build_test_zmbc`, `build_test_zmbc_multi_gop_with_footer`) route
+    // through this factory instead of hand-building `ZmbcHeader { ... }`
+    // literals so the encoded header matches the production encoder's
+    // audio-conditional logic + `display_aspect_ratio` auto-detect.
+    use zmbc_encoder::header_factory::build_header;
 
     // ── Test helpers (shared by both native and wasm test targets) ──────
 
@@ -262,8 +270,20 @@ mod tests {
         use flate2::Compression;
         use std::io::Write;
         use zmbc_core::{
-            AudioCodec, CompressionType, FrameBlock, FrameFlags, Framerate, HeaderFlags,
-            IndexEntry, PixelFormat, Trailer, ZmbcHeader, PAR_SQUARE,
+            AudioCodec,
+            CompressionType,
+            FrameBlock,
+            FrameFlags,
+            Framerate,
+            IndexEntry,
+            PixelFormat,
+            Trailer,
+            // `HeaderFlags`, `ZmbcHeader`, `PAR_SQUARE` were removed
+            // from this `use` block when this fixture routed through
+            // `build_header(...)` (REFACTOR.md Task #3 closeout,
+            // 2026-07-20). The factory stamps those values internally
+            // from its `emit_footer: bool` and `auto_detect_par(w, h)`
+            // inputs.
         };
 
         let w: u16 = 4;
@@ -282,24 +302,29 @@ mod tests {
         }
 
         let mut buf = Vec::new();
-        let header = ZmbcHeader {
-            width: w,
-            height: h,
-            pixel_format: PixelFormat::Rgb565,
-            compression: CompressionType::Zlib,
-            audio_codec: AudioCodec::None,
-            audio_channels: 0,
-            audio_sample_rate: 0,
-            framerate: Framerate {
+        // Routes through the canonical factory in
+        // `zmbc-encoder/src/header_factory.rs` — see REFACTOR.md
+        // Task #3 closeout 2026-07-20. Per-gop flags stay off
+        // (these fixtures are wire-conformance baselines; the
+        // §6.35 milestone-1 per-GOP framerate/audio block is not
+        // exercised here).
+        let header = build_header(
+            w,
+            h,
+            PixelFormat::Rgb565,
+            CompressionType::Zlib,
+            AudioCodec::None,
+            0,
+            0,
+            Framerate {
                 num: 6000,
                 den: 100,
             },
-            frame_count: 3,
-            flags: HeaderFlags::FOOTER_PRESENT,
-            audio_bits_per_sample: 0,
-            display_aspect_ratio: PAR_SQUARE,
-            metadata_size: 0,
-        };
+            3,
+            true,  // emit_footer
+            false, // per_gop_framerate
+            false, // per_gop_audio
+        );
         header.write(&mut buf).unwrap();
 
         let mut offsets: Vec<u64> = Vec::new();
@@ -338,8 +363,17 @@ mod tests {
     /// Used by wasm tests to verify GOP-atomic decoding.
     pub(super) fn build_test_zmbc_gop_with_footer() -> (Vec<u8>, Vec<u64>) {
         use zmbc_core::{
-            AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, HeaderFlags,
-            PixelFormat, Trailer, ZmbcHeader, PAR_SQUARE,
+            AudioCodec,
+            CompressionType,
+            Framerate,
+            GopAudioStream,
+            GopBlock,
+            PixelFormat,
+            Trailer,
+            // `HeaderFlags`, `ZmbcHeader`, `PAR_SQUARE` were removed
+            // from this `use` block when this fixture routed through
+            // `build_header(...)` (REFACTOR.md Task #3 closeout,
+            // 2026-07-20).
         };
 
         let w: u16 = 8;
@@ -363,24 +397,26 @@ mod tests {
         let gop = GopBlock::with_audio(3, video, GopAudioStream::default(), 8, 8, 0xFF);
 
         let mut buf = Vec::new();
-        let header = ZmbcHeader {
-            width: w,
-            height: h,
-            pixel_format: PixelFormat::Rgb565,
-            compression: CompressionType::Zlib,
-            audio_codec: AudioCodec::None,
-            audio_channels: 0,
-            audio_sample_rate: 0,
-            framerate: Framerate {
+        // Routes through the canonical factory in
+        // `zmbc-encoder/src/header_factory.rs` — see REFACTOR.md
+        // Task #3 closeout 2026-07-20.
+        let header = build_header(
+            w,
+            h,
+            PixelFormat::Rgb565,
+            CompressionType::Zlib,
+            AudioCodec::None,
+            0,
+            0,
+            Framerate {
                 num: 6000,
                 den: 100,
             },
-            frame_count: 3,
-            flags: HeaderFlags::FOOTER_PRESENT,
-            audio_bits_per_sample: 0,
-            display_aspect_ratio: PAR_SQUARE,
-            metadata_size: 0,
-        };
+            3,
+            true,  // emit_footer
+            false, // per_gop_framerate
+            false, // per_gop_audio
+        );
         header.write(&mut buf).unwrap();
 
         let gop_offset = buf.len() as u64;
@@ -402,8 +438,16 @@ mod tests {
         use flate2::Compression;
         use std::io::Write;
         use zmbc_core::{
-            AudioCodec, CompressionType, FrameBlock, FrameFlags, Framerate, HeaderFlags,
-            PixelFormat, ZmbcHeader, PAR_SQUARE,
+            AudioCodec,
+            CompressionType,
+            FrameBlock,
+            FrameFlags,
+            Framerate,
+            PixelFormat,
+            // `HeaderFlags`, `ZmbcHeader`, `PAR_SQUARE` were removed
+            // from this `use` block when this fixture routed through
+            // `build_header(...)` (REFACTOR.md Task #3 closeout,
+            // 2026-07-20).
         };
 
         let w: u16 = 4;
@@ -422,24 +466,29 @@ mod tests {
         }
 
         let mut buf = Vec::new();
-        let header = ZmbcHeader {
-            width: w,
-            height: h,
-            pixel_format: PixelFormat::Rgb565,
-            compression: CompressionType::Zlib,
-            audio_codec: AudioCodec::None,
-            audio_channels: 0,
-            audio_sample_rate: 0,
-            framerate: Framerate {
+        // Routes through the canonical factory in
+        // `zmbc-encoder/src/header_factory.rs` — see REFACTOR.md
+        // Task #3 closeout 2026-07-20. `emit_footer = false`
+        // because this fixture deliberately omits the footer index
+        // (the `parse_footer_index_returns_null_without_footer`
+        // wasm test depends on that).
+        let header = build_header(
+            w,
+            h,
+            PixelFormat::Rgb565,
+            CompressionType::Zlib,
+            AudioCodec::None,
+            0,
+            0,
+            Framerate {
                 num: 6000,
                 den: 100,
             },
-            frame_count: 2,
-            flags: HeaderFlags::EMPTY,
-            audio_bits_per_sample: 0,
-            display_aspect_ratio: PAR_SQUARE,
-            metadata_size: 0,
-        };
+            2,
+            false, // emit_footer: this fixture omits the footer index
+            false, // per_gop_framerate
+            false, // per_gop_audio
+        );
         header.write(&mut buf).unwrap();
 
         for payload in &frames {
@@ -459,8 +508,19 @@ mod tests {
     /// per-GOP entries.
     pub(super) fn build_test_zmbc_multi_gop_with_footer() -> (Vec<u8>, Vec<u64>) {
         use zmbc_core::{
-            AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, HeaderFlags,
-            IndexEntry, PixelFormat, Trailer, ZmbcHeader, ZmbzEncoder, PAR_SQUARE,
+            AudioCodec,
+            CompressionType,
+            Framerate,
+            GopAudioStream,
+            GopBlock,
+            IndexEntry,
+            PixelFormat,
+            Trailer,
+            ZmbzEncoder,
+            // `HeaderFlags`, `ZmbcHeader`, `PAR_SQUARE` were removed
+            // from this `use` block when this fixture routed through
+            // `build_header(...)` (REFACTOR.md Task #3 closeout,
+            // 2026-07-20).
         };
 
         let w: u16 = 8;
@@ -492,24 +552,26 @@ mod tests {
         let gop_b = GopBlock::with_audio(3, video_b, GopAudioStream::default(), 8, 8, 0xFF);
 
         let mut buf = Vec::new();
-        let header = ZmbcHeader {
-            width: w,
-            height: h,
-            pixel_format: PixelFormat::Rgb565,
-            compression: CompressionType::Zlib,
-            audio_codec: AudioCodec::None,
-            audio_channels: 0,
-            audio_sample_rate: 0,
-            framerate: Framerate {
+        // Routes through the canonical factory in
+        // `zmbc-encoder/src/header_factory.rs` — see REFACTOR.md
+        // Task #3 closeout 2026-07-20.
+        let header = build_header(
+            w,
+            h,
+            PixelFormat::Rgb565,
+            CompressionType::Zlib,
+            AudioCodec::None,
+            0,
+            0,
+            Framerate {
                 num: 6000,
                 den: 100,
             },
-            frame_count: 6,
-            flags: HeaderFlags::FOOTER_PRESENT,
-            audio_bits_per_sample: 0,
-            display_aspect_ratio: PAR_SQUARE,
-            metadata_size: 0,
-        };
+            6,
+            true,  // emit_footer
+            false, // per_gop_framerate
+            false, // per_gop_audio
+        );
         header.write(&mut buf).unwrap();
 
         let gop_a_offset = buf.len() as u64;
