@@ -22,9 +22,10 @@
 //! cargo bench -p zmbc-core
 //! ```
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use std::hint::black_box;
 use std::io::Write;
 use zmbc_core::{
     compute_pcm_frame_offsets, cumulative_samples, decompress, CompressionType, Framerate,
