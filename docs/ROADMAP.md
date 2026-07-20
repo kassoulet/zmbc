@@ -18,12 +18,67 @@ landed (currently in the `Recently Landed` audit trail below) keep their
 Future contributors: do **not** renumber §A/§B/§C slots; new items append at
 ``, `§B.M+1`, `§C.K+1` within the appropriate tier.
 
+**Tombstoning override (2026-07-20).** This convention was partially
+overridden on 2026-07-20: closed `[x]` §A-tier entries may now be
+stripped from the active tracker on explicit direction (rather than
+tombstoned verbatim). The corresponding `[current]:` Recently Landed
+audit-trail entries remain canonical archaeology; recover the stripped
+text via `git log --all -- docs/ROADMAP.md` + `git show <commit>:docs/ROADMAP.md`.
+§3.X / §4.X / §6.X tombstoning is unchanged. The / / 
+strip event is recorded inline in the §A tier Status: header below.
+
 ---
 
 ## Recently Landed (Audit Trail)
 
 *Kept here for historical context previously tracked in TASKS.md. **Old § IDs
 preserved on purpose** — search-by-commit and blame must remain stable.*
+
+- `[current]:` **F1 debug dashboard surfaces live buffer/cache state (2026-07-20):**
+  Extended the existing F1 debug dashboard with two new sections
+  (`GOP Cache (DOUBLE-BUFFER)` + `Decoder Scratch`) and an expansion
+  of the `Audio Output` `Buffer fill` line (now shows absolute
+  sample count + seconds alongside the fill ratio). Made possible by
+  four accessors across two crates — three newly added, one
+  pre-existing leveraged:
+
+  - **`zmbc_core::ZmbzDecoder::prev_frame_capacity(&self) -> usize`**
+    (`zmbc-core/src/decode.rs`) — new accessor mirroring the
+    `palette()` / `raw_pixels()` style; drives the "Decoder Scratch"
+    section's `ZmbzDecoder.prev_frame: N bytes` line.
+  - **`zmbc_player::cache::GopCache::hit_rate(&self) -> f64`**
+    (`zmbc-player/src/cache.rs`) — new, with empty-cache `0.0`
+    fallback; drives `Hit rate: N.N%` in `GOP Cache`.
+  - **`zmbc_player::cache::GopCache::is_prefetching(&self) -> bool`**
+    (same file) — new, with a one-render-cycle race-window
+    doc on the `JoinHandle::is_finished()` peek
+    (`poll_background_decode` is the source of truth for
+    swap/collect timing); drives `Prefetch in flight: YES/no`.
+  - **`zmbc_player::audio::AudioEngine::capacity_samples(&self) -> usize`**
+    (`zmbc-player/src/audio.rs`) — pre-existing from an earlier
+    round, leveraged by the expanded `Buffer fill` line. Sets the
+    `~10 s` ring-buffer capacity `(sample_rate × channels × 10)`
+    at `cpal` stream init (`audio.rs:653`).
+
+  Plus a DRY promotion: **`zmbc_core::bpp_bytes(bpp: u8) -> usize`**
+  in `zmbc-core/src/decode.rs`, lifted from a `match self.bpp {...}`
+  block that had grown into two duplicate sites in
+  `zmbc-player/src/ui.rs::render_debug` (Bitstream Summary +
+  Decoder Scratch). Sits next to the long-private `bppb_for()`
+  helper which keeps its `_ => 0` semantics because its only
+  caller (`raw_to_rgba`) short-circuits on unsupported BPP; the
+  new `bpp_bytes` uses the XRGB8888 fallback `_ => 4` so dashboard
+  uses get the most informative upper bound. Re-exported at the
+  crate root in `zmbc-core/src/lib.rs`. Public contract pinned by
+  the `bpp_bytes_known_and_fallback` unit test. Behaviour is
+  unchanged elsewhere — codec, encoder, server, and web players
+  are unaffected.
+
+  Future contributors: grep the four accessor names to learn
+  what live state the F1 dashboard currently exposes; grep
+  `bpp_bytes` to understand the dual-helper convention (XRGB8888
+  fallback for display-side sizing vs. `0` short-circuit for
+  `raw_to_rgba`).
 
 - `[current]:` **Streaming GOP video decoder shipped (2026-07-18):**
   New `GopStreamDecoder` in `zmbc-core::decode` exposes `::new(...) +
@@ -402,21 +457,18 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 ## §A — Active in-repo work
 
-**Status:** 2 active open + 1 deferred post-1.0
-+ 1 branch-dependent + 4
-GLM-derived efficiency/observability tier (scratch Vec, 
-transient allocs, server memoization, doc gap). + 
-closed on `feature/streaming-gop-decoder` (commits `f5307cba` + `934231d`,
-2026-07-19) but **not yet merged to `main`** per branch-state audit
-(2026-07-20). Drop the "branch-pending" / "branch-dependent" caveats +
-the `` count from this header once /merge lands; re-emit.
-Pick up or any time, no external blockers; -are
-all in-repo efficiency/observability work, zero external dependencies.
-
-### Add a flag if zmbc file contains multiple videos with different settings
-
-**Status:** [x] closed — shipped as `--loose-concat` / `--multi-res` in commit `4134ed2` (2026-07-19). See the `[current]:` §6.32 Recently Landed entry above for the full closure detail.
-
+**Status:** 3 active open + 1 deferred post-1.0
+ + 4 GLM-derived efficiency/observability tier (
+scratch Vec, transient allocs, server memoization, 
+doc gap) + 1 integer-scale detector opt-in (, local-content
+640×400 → 320×200) + 1 header-variant-meta flag (, fast-path
+variant-detection bit at `ZmbcHeader::flags` 0x04) + 1 optional
+stats-for-nerds overlay (, YouTube-style buffer-history
+sparklines). / / `[x]` closed entries were stripped
+from this tier body on 2026-07-20; their closure narratives remain
+in the `[current]:` audit-trail entries above as canonical archaeology
+record. Pick up or any time, no external blockers;
+-are all in-repo work, zero external dependencies.
 
 ### Desktop player: ffmpeg-backed general player (NOT FOR NOW)
 
@@ -512,150 +564,20 @@ HTTPS via Cloudflare Pages (§B.2). Configure at giscus.app for the
 (👍 ❤️ 🎉) without page reload; pure client-side JS; setup documented in
 CONTRIBUTING.md.
 
-### Opus `verify` subcommand unconditionally checks `b"fLaC"` magic
-
-**Status:** [x] closed — landed on branch `feature/streaming-gop-decoder`
-(commit `f5307cba`, 2026-07-19) per [`knowledge.md`](../knowledge.md)'s
-canonical closure entry; **not yet merged to `main`** per
-branch-state audit (2026-07-20) — main trails `origin/main` by 2 commits
-that are unrelated cleanup / dependabot. The title above is preserved
-intentionally (the older "Opus `verify` unconditionally checks
-`b"fLaC" magic`" label) so commit-message archaeology remains grep-able.
-See the `[current]:` Recently Landed entry above for the full bug
-description, the codec-aware fix narrative, the e2e regression fence,
-and the 18/18 opus `.zmbc` fixture verification sweep.
-
-### 2-frame `frame_count` delta on opus concat
-
-**Status:** [x] closed — root cause confirmed; fix not yet landed (tracked
-as future follow-up). Priority stays Medium because the divergence
-*does* affect playback audio for the last 2 frames — not just
-metadata.
-
-End-to-end pack of `avi-repack/stuff_001.mkv` (1469 frames per ffprobe
-`nb_read_packets`) + `avi-repack/stuff_003.mkv` (2367 frames) yielded
-`avi-zmbc/stuff-concat-opus160.zmbc` with `header.frame_count=3838`.
-Sum of inputs' `nb_read_packets` = 3836. Two frames unaccounted for.
-One extra frame per input at the input boundary — the cleanest
-fingerprint of an upstream frame-count divergence, not a writer math bug.
-
-**Root cause (confirmed via `zmbc-encoder/src/streaming.rs` audit):**
-
-The encoder does **two independent frame counts** of the same video
-inputs, one for audio + one for video:
-
-1. **`audio_slices: Vec<Vec<u8>>`** (streaming.rs:266) is built upfront
-   by iterating `video_paths` and calling
-   `extract_per_frame_flac` per input. This path demuxes ONLY the
-   audio stream (libavformat → FLAC). For the two concat inputs it
-   yields `1469 + 2367 = 3836` slices — exactly matching ffprobe
-   `nb_read_packets`, so the audio-extraction path is correctly
-   counting frames.
-
-2. **rawvideo pipe frames** (streaming.rs:521 onward) come from a SEPARATE
-   `ffmpeg -f rawvideo` invocation per input (the
-   `spawn_ffmpeg_video_pipe` command). These frames are counted into
-   `total_frames` (streaming.rs:486) and back-patched into
-   `header.frame_count` at the end via `reconcile_written_frame_count`
-   (streaming.rs:708). This path yields `3838` frames on the same two
-   inputs — **2 more frames than the audio path counted**.
-
-The 2-frame delta is therefore NOT a writer math bug. It's ffmpeg's
-rawvideo pipe duplicating frames at the container-duration boundary:
-when an MKV container's duration field is slightly longer than the
-video track's last-decoded-frame PTS (a common artifact of
-chunked-muxed audio), ffmpeg's default `-vsync` (CFR — drop /
-duplicate) silently duplicates the last video frame to stretch the
-video stream to match the container. With `--from-video a b`, the
-pipe is re-spawned per input, so the duplication fires once per file
-(1 + 1 = 2). The audio-extraction pipe doesn't see this because it
-demuxes audio packets, not video frames.
-
-**Why the audio is silent for the last 2 frames:** at the
-per-frame push site (streaming.rs:533):
-
-```rust
-gop_audio.push(audio_slices.get(abs_frame).cloned().unwrap_or_default());
-```
-
-`audio_slices.get(abs_frame)` returns `None` when
-`abs_frame >= audio_slices.len()` (= 3836), and
-`unwrap_or_default()` returns an empty `Vec<u8>`. So the last 2
-frames get written with empty audio payload. The verify step accepts
-these because the codec-aware `audio_ok` branch in
-`run_verify_with_writer` (closed in ) only requires a
-non-empty-decompress for Opus, and an empty payload decompresses to
-empty-but-valid. The on-disk `.zmbc` is byte-rot-free — it's just
-silently missing 2 frames of audio at the concat boundary.
-
-**Why Medium, not High:** decode correctness is unaffected (GOP-level
-CRC + codec-shaped audio presence checks all pass; the verify
-sweep confirms this against all 18 opus `.zmbc` fixtures). Playback
-sounds degraded by ~24ms-48ms of audio silence (2 frames at ~70Hz).
-The metadata integrity (header.frame_count = 3838 vs sources' 3836)
-is a downstream-tool hazard for any tool that uses `frame_count` to
-size seek tables or duration reporting.
-
-**Recommended fix (deferred — tracked as a future ):**
-
-Pass `-vsync 0` (modern: `-fps_mode passthrough`) to the rawvideo
-pipe in `spawn_ffmpeg_video_pipe` (streaming.rs:760-783):
-
-```rust
-cmd.args(["-vsync", "0"])      // ffmpeg < 5
-// or:
-cmd.args(["-fps_mode", "passthrough"])  // ffmpeg ≥ 5
-```
-
-Placed BEFORE `-i`, this tells ffmpeg to pass through each input's
-exact `nb_read_packets` decoded frames without any CFR
-duplication. After the fix, `header.frame_count` should match
-`sum(nb_read_packets)` exactly across both single-input and
-concat flows.
-
-**Tangential observation (NOT closed by ):** the same audit
-flagged a separate defect — when input N drains
-(`frame_rx.recv()` returns `Err` at streaming.rs:550), any
-trailing frames in `gop_frames` are NOT flushed as a trailing GOP.
-Input N+1's first frames are then appended to input N's residual
-`gop_frames` buffer and encoded as DELTA frames relative to input
-N's last frame, instead of as a fresh keyframe. This violates the
-"first frame of any GOP is always a keyframe" invariant for the
-*boundary* GOP and is a SEPARATE issue from the frame-count delta.
-Tracked as future alongside the `-vsync 0` fix.
-
-**Closure evidence (2026-07-19):**
-
-- `avi-zmbc/stuff-concat-opus160.zmbc` (48 MB, 3838 frames,
-  15 GOPs) re-encoded against the freshly-rebuilt release binary
-  via `bash scripts/zmbc-concat.sh --mode 1 --opus-bitrate 160`.
-- `header.frame_count = 3838`; sum of inputs' `nb_read_packets` =
-  `1469 + 2367 = 3836`; delta = `2` (confirmed reproducible).
-- Streaming decoder byte-parity matrix (`f962145` + `2f11ced`)
-  passes on the same artifact — verify-acceptance doesn't
-  regress after the fix.
-- 18/18 opus `.zmbc` fixtures (`avi-zmbc (Copy)/*opus.zmbc`)
-  pass `verify -i` cleanly against the fix.
-
-**Scope of recommended fix:** ~1-3 lines in
-`spawn_ffmpeg_video_pipe` + 1 unit test that asserts
-`header.frame_count == sum(nb_read_packets)` for a 2-input
-concat. Small.
-
 ---
 
 ### Streaming-pipe `-vsync passthrough` + trailing-GOP flush at concat input boundaries
 
-**Status:** [ ] open — Priority: Medium — gated on the eventual /
-merge to `main` (the audit tee must be re-emitted from a main-trunk
-decoder to validate the fix end-to-end; until then this fix only builds
-on the branch-side artifact).
+**Status:** [ ] open — Priority: Medium — fix scope was specified
+verbatim in `knowledge.md`'s `✅ done` entry + the corresponding
+`[current]:` Recently Landed audit-trail entry.
 
-**Source-of-truth:** 's `[current]:` Recently Landed entry + the
-"[current]: Recommended fix (deferred to future )" paragraph in
-'s body. **NOT** derived from GLM.md (which predates the 
-root-cause finding); the fix scope was already specified verbatim in
-'s body — ~1-3 lines in `spawn_ffmpeg_video_pipe` + 1 unit test.
+**Source-of-truth:** 's `[current]:` Recently Landed audit-trail
+entry (canonical closure narrative including the
+"Recommended fix (deferred to future )" paragraph that lived in
+'s now-stripped tier body). **NOT** derived from GLM.md (which
+predates the root-cause finding); the fix scope was specified
+verbatim there — ~1-3 lines in `spawn_ffmpeg_video_pipe` + 1 unit test.
 
 **Concrete code-areas:**
 - `zmbc-encoder/src/streaming.rs:760-783` (`spawn_ffmpeg_video_pipe`)
@@ -673,9 +595,11 @@ root-cause finding); the fix scope was already specified verbatim in
 `header.frame_count == sum(nb_read_packets)` for a 2-input
 `bash scripts/zmbc-concat.sh --mode 1 --opus-bitrate 160` artifact.
 
-**Cross-ref:** (the root-cause investigation this fixes); 
-(the verify-codec-aware cherry-pick that unblocked "empty Opus at frame
-N" from being a verifier-side false-FAIL on the post-fix artifact).
+**Cross-ref:** 's `[current]:` Recently Landed audit-trail entry
+(the canonical root-cause investigation this fixes); 's
+`[current]:` Recently Landed audit-trail entry (the verify-codec-aware
+cherry-pick that unblocked "empty Opus at frame N" from being a
+verifier-side false-FAIL on the post-fix artifact).
 
 ---
 
@@ -817,6 +741,207 @@ silences the style lint, so `cargo doc` is the only real validator here).
 **Cross-ref:** (per-call peak formulation `(bppb + 4) / bppb`);
 §6.31 (memory estimation closure); `ARCHITECTURE.md` §4.1 (the prose
 the rustdoc should mirror).
+
+--
+
+### Integer-scale detector — opt-in `--force-integer-zoom` for local-content 640×400 → 320×200
+
+**Status:** [ ] open — Priority: Low — pure in-repo code feature, zero
+external blockers. Defensive: 640×400 IS itself a native DOS resolution
+(`DOS_RES` entry in `detect_zoom`), so the post-cecea33 exact-match-first
+ordering is correct by default. This entry adds an opt-in flag for
+local-content workflows where the user knows that the 640×400 input is
+actually a 2× capture of a 320×200 signal — wanting the encoder to
+down-code rather than preserve native resolution.
+
+**Source-of-truth:** Local-content workflow note (this ROADMAP entry
+itself, 2026-07-20). NOT a GLM.md topic — does NOT use the
+forward-projection caveat the -entries share (those are
+GLM-audit-derived; this one is a user-facing local-content request).
+References cecea33 (§6.18) which closed the analogous detector-zoom
+regression test pin — that post-cecea33 default behaviour stays
+unchanged, the new flag is strictly opt-in.
+
+**Concrete code-areas:**
+- `zmbc-encoder/src/main.rs::detect_zoom` (line 86) — accept a state
+  or boolean flag argument that bypasses the exact-match loop, so
+  `detect_zoom(640, 400, /*forced=*/true) == Some((320, 200))` while
+  `detect_zoom(640, 400, /*forced=*/false) == None` (the existing
+  post-cecea33 behaviour).
+- `zmbc-encoder/src/cli.rs` — new `--force-integer-zoom` (wording
+  subject to review; alternative candidates are `--force-zoom` /
+  `--zoom-to-dos-base`) CLI flag in the `pack` /
+  `run_encode_dispatch` clap parser; defaults to OFF.
+- `zmbc-encoder/src/main.rs::run_encode_dispatch` — plumb the flag
+  through to the `detect_zoom` call.
+- `zmbc-encoder/src/streaming.rs:196` — the streaming call site
+  benefits too: when the flag is set, `spawn_ffmpeg_video_pipe` adds
+  `-vf scale=320:200:flags=neighbor` so the 1-pass ffmpeg path
+  downcodes at capture time (matches the detect_zoom output).
+
+**Scope:** ~30-50 lines (`cli.rs` flag + `detect_zoom` boolean arg +
+plumb through `run_encode_dispatch` + `streaming.rs:196` +
+1 ffmpeg-arg conditional + 2 new test cases).
+
+**Test:** new cases in `zmbc-encoder/src/main.rs::detect_zoom_tests`:
+- `detect_zoom_force_integer_zoom_640_400_returns_320_200` —
+  with the flag on, `detect_zoom(640, 400, /*forced=*/true) ==
+  Some((320, 200))`.
+- `detect_zoom_force_integer_zoom_default_640_400_is_none` (or just
+  reuse the existing `detect_zoom_640_400_is_native_not_2x_of_320_200`
+  pinning the default branch).
+Plus an e2e regression check gated by `ffmpeg_available()`: build a
+synthetic 640×400 ffmpeg source and assert the encoded `.zmbc` header
+dims are 320×200 with the flag set and stay at 640×400 with the flag
+unset. The existing `xtal_004_long_fixture.mkv` regression at
+`tests/e2e_lossless_round_trip.rs:235` is unaffected (it does not
+pass the new flag).
+
+**Cross-ref:** §6.18 (`detect_zoom` audit closure / commit `cecea33`
+— the exact-match-first ordering that this entry deliberately
+optionally bypasses); (also a related integer-zoom-adjacent fix
+from the same audit tee).
+
+--
+
+### `ZmbcHeader::flags` — `FLAG_HAS_PER_GOP_VARIANTS` bit for fast-path variant detection
+
+**Status:** [ ] open — Priority: Low — pure in-repo code feature, zero
+external blockers. Decoders/inspectors currently walk each GOP block to
+discover whether the file uses per-GOP variant resolutions/frame-rates/
+audio; a single `HeaderFlags` bit exposes this in O(1) at header read
+time so the decoder can hot-path its pre-allocation accordingly.
+**Target bit: bit 2 (`0x04`)** — currently documented as intentionally
+unallocated at `zmbc-core/src/header.rs:52-57`. Bits 3/4 are already
+in use for §6.35 per-GOP framerate/audio gating; this entry introduces
+a complementary meta-flag that signals "any per-GOP variant is
+present" without needing to OR-check bits 3/4 + the always-on §6.34
+per-GOP dims.
+
+**Source-of-truth:** Local-content workflow note (this ROADMAP entry,
+2026-07-20). NOT a GLM.md topic — does NOT use the -
+forward-projection caveat. References §6.32 / §6.34 / §6.35 which
+already implement the underlying per-GOP variant plumbing; this entry
+adds the meta-flag so tooling can opt in/out without per-GOP parsing.
+
+**Concrete code-areas:**
+- `zmbc-core/src/header.rs:46-68` — define
+  `pub const FLAG_HAS_PER_GOP_VARIANTS: u8 = 0x04;` in the same block
+  as the existing `FLAG_FOOTER_INDEX_PRESENT` (0x01) /
+  `FLAG_METADATA_PRESENT` (0x02) / `FLAG_PER_GOP_FRAMERATE` (0x08) /
+  `FLAG_PER_GOP_AUDIO` (0x10). Update the bit-2 unallocated comment to
+  note this is the new home.
+- `zmbc-core/src/header.rs::HeaderFlags::has_per_gop_variants` — add a
+  `pub fn has_per_gop_variants(&self) -> bool` helper. Implementation:
+  return `true` if `FLAG_HAS_PER_GOP_VARIANTS` bit is set, OR if any
+  of §6.35's per-GOP bits are set (OR `FLAG_PER_GOP_FRAMERATE` OR
+  `FLAG_PER_GOP_AUDIO`). The OR-disjunction captures both
+  §6.32/§6.35-driven variant files and any future explicit
+  variant-encoding mode that opted into the new bit directly.
+- `zmbc-core/src/lib.rs:45-46` — add `FLAG_HAS_PER_GOP_VARIANTS` to
+  the existing `pub use header::{...}` re-export bundle.
+- `zmbc-encoder/src/main.rs` (write path) — when `--multi-res` (or
+  any future variant-encoding flow) writes the header, set the new
+  bit. Easy to wire on top of the existing §6.32 plumbing.
+- `zmbc-encoder/src/verify.rs` (read-time audit) — surface a hard-fail
+  when per-GOP variants are observed without the header bit set
+  (consistency check — the writer MUST advertise variant mode).
+
+**Scope:** ~10-20 lines (`pub const FLAG_*` + re-export + `has_*`
+helper + 1-2 set-calls in the encoder + 1 verify-check + 2-3 unit
+tests). No breaking change for v1 readers that ignore the new bit.
+
+**Test:** new unit tests in `zmbc-core::header::tests`:
+- `flag_has_per_gop_variants_default_false` — fresh
+  `HeaderFlags::default()` returns `false`.
+- `flag_has_per_gop_variants_set_after_set` — round-trip
+  `HeaderFlags::from_bits(FLAG_HAS_PER_GOP_VARIANTS)` →
+  `has_per_gop_variants() == true`.
+- `flag_has_per_gop_variants_or_with_per_gop_bits` — when
+  `FLAG_PER_GOP_FRAMERATE` OR `FLAG_PER_GOP_AUDIO` is set,
+  `has_per_gop_variants` returns `true` (OR-disjunction).
+- E2e (gated by `ffmpeg_available()`): encode a 2-input concat via
+  `--multi-res`, assert
+  `header.flags & FLAG_HAS_PER_GOP_VARIANTS != 0`. Plus a negative case
+  (single-input encode → flag NOT set).
+
+**Cross-ref:** §6.32 (the `--multi-res` flag whose output triggers
+this meta-flag); §6.34 (`gop_width`/`gop_height` unconditional — already
+implies variants whenever header dims differ from any GOP's dims); §6.35
+(bits 3/4 OR-checked by `has_per_gop_variants`); (also touches
+`detect_zoom`-adjacent variant-resize logic in the encoder).
+
+--
+
+### Optional historical buffer/cache time-series overlay (YouTube "stats for nerds" style)
+
+**Status:** [ ] open — Priority: Low — pure in-repo UI feature, zero
+external blockers. The existing F1 debug dashboard
+(`zmbc-player/src/ui.rs::render_debug`) shows the **current** state of
+GOP cache, decoder scratch, and audio ring buffer; this entry adds an
+**optional historical time-series overlay** inspired by YouTube's
+right-click "Stats for nerds" panel — sparkline traces showing how
+the buffers/caches have evolved over recent playback frames, so
+interactive tuning (GOP keyframe interval, audio ring depth, decoder
+prefetch sizing) becomes empirically observable in development
+without leaving playback.
+
+**Source-of-truth:** Local-content workflow note (this ROADMAP entry,
+2026-07-20). NOT a GLM.md topic — does NOT use the -
+forward-projection caveat. Extends the F1 dashboard surface landed
+in the recent turn (commit landed on `main`); the optional overlay
+sits ON TOP of the existing `GOP Cache (DOUBLE-BUFFER)` + `Decoder
+Scratch` + `Audio Output` sections, not as a replacement.
+
+**Concrete code-areas:**
+- `zmbc-player/src/cache.rs::GopCache` — add a ring buffer
+  (`VecDeque<BufferSnapshot>`) holding the last K snapshots (K=120 ≈
+  4 seconds at 30 FPS). New accessor methods:
+  `pub fn snapshot_history(&self) -> &VecDeque<BufferSnapshot>`
+  returning the read-only view, `pub fn push_snapshot(&mut self, snap:
+  BufferSnapshot)` to enqueue. Called from `poll_background_decode`
+  after every GOP advance (~30×/sec).
+- `zmbc-player/src/audio.rs::AudioEngine` — same pattern: a
+  `VecDeque<AudioBufferSnapshot>` (last K samples: fill ratio,
+  capacity, underrun delta). Push a snapshot at the same cadence as
+  GOP cache (cheaper — audio is single-threaded).
+- `zmbc-player/src/ui.rs::render_stats_for_nerds` (new fn) — opens an
+  optional `egui::Window` anchored bottom-right (mirroring the OSD's
+  top-right anchor). Three sparklines via `egui::Painter` primitives:
+  GOP cache hit rate (%), audio buffer fill (%), decoder scratch size
+  (KiB). Each sparkline ~80×24 px.
+- `zmbc-player/src/app.rs::PlayerApp` — new `pub(crate) field
+  show_stats_for_nerds: bool` (default `false`); hotkey `Ctrl+D` /
+  `Cmd+D` toggles while the F1 dashboard is open. Default OFF
+  preserves the existing F1 toggle as the primary debug surface.
+- `zmbc-player/src/audio.rs::AudioEngine` — push an
+  `AudioBufferSnapshot` per `buffer_fill()` call (already there; just
+  one extra Vec push).
+
+**Scope:** ~80-120 lines (ring buffer structs ~30 LOC + egui
+sparkline overlay ~40 LOC + hotkey wiring ~10 LOC + push-site plumbing
+in `poll_background_decode` + audio push site ~10 LOC + 4 small unit
+tests for ring-buffer overflow + reset semantics). Per-frame snapshot
+overhead ~200 B (small structs); ring buffer bounded at ~24 KiB total
+(120 snapshots × ~200 B).
+
+**Test:** new unit tests in `zmbc_player::tests`:
+- `cache_ring_buffer_records_last_K_snapshots` — push K+1 snapshots,
+  oldest evicted; `snapshot_history().len() == K`.
+- `cache_ring_buffer_publishes_monotonic_timestamps` — K pushes,
+  all timestamps strictly increasing.
+- `cache_ring_buffer_clear_resets_history` — `GopCache::invalidate()`
+  clears `snapshot_history` alongside `front`/`back`/`prefetch_handle`.
+- `stats_for_nerds_overlay_does_not_panic_with_empty_history` — empty
+  ring buffer, render loop draws zero-length sparklines and `0`
+  values, no NaN / divide-by-zero.
+
+**Cross-ref:** the F1 dashboard work (current `render_debug` at
+`zmbc-player/src/ui.rs`) — the optional overlay EXTENDS rather than
+replaces those sections; (transient allocs — the snapshot ring
+buffer is itself a transient alloc, contained by K-bounded design);
+(the `estimate_peak_memory` doc-gap should note the new
+overlay's per-frame snapshot overhead for completeness).
 
 ---
 
