@@ -376,7 +376,49 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
     buf[12] = 0x02; // PCM
     buf[13] = 1; // channels
     buf[14] = 0x00; // bits per sample = 0
+    buf[15] = 0x44; buf[16] = 0xAC; buf[17] = 0x00; buf[18] = 0x00; // 44100 Hz
     expect(() => parseHeader(buf)).toThrow(/audio codec is PCM, but audio bits per sample is 0/);
+  });
+
+  it("rejects invalid/excessive audio channels", () => {
+    const buf = makeValidHeaderBuf();
+    buf[12] = 0x01; // FLAC
+    buf[13] = 0; // zero channels
+    buf[14] = 16;
+    buf[15] = 0x44; buf[16] = 0xAC; buf[17] = 0x00; buf[18] = 0x00; // 44100 Hz
+    expect(() => parseHeader(buf)).toThrow(/Invalid audio channels/);
+
+    const buf2 = makeValidHeaderBuf();
+    buf2[12] = 0x01; // FLAC
+    buf2[13] = 33; // 33 channels
+    buf2[14] = 16;
+    buf2[15] = 0x44; buf2[16] = 0xAC; buf2[17] = 0x00; buf2[18] = 0x00; // 44100 Hz
+    expect(() => parseHeader(buf2)).toThrow(/Invalid audio channels/);
+  });
+
+  it("rejects invalid/excessive audio sample rates", () => {
+    const buf = makeValidHeaderBuf();
+    buf[12] = 0x01; // FLAC
+    buf[13] = 2; // 2 channels
+    buf[14] = 16;
+    buf[15] = 0x00; buf[16] = 0x00; buf[17] = 0x00; buf[18] = 0x00; // 0 Hz
+    expect(() => parseHeader(buf)).toThrow(/Invalid audio sample rate/);
+
+    const buf2 = makeValidHeaderBuf();
+    buf2[12] = 0x01; // FLAC
+    buf2[13] = 2; // 2 channels
+    buf2[14] = 16;
+    buf2[15] = 0x41; buf2[16] = 0x42; buf2[17] = 0x0F; buf2[18] = 0x00; // 1000001 Hz
+    expect(() => parseHeader(buf2)).toThrow(/Invalid audio sample rate/);
+  });
+
+  it("rejects excessive audio bits per sample", () => {
+    const buf = makeValidHeaderBuf();
+    buf[12] = 0x01; // FLAC
+    buf[13] = 2; // 2 channels
+    buf[14] = 65; // 65 bits per sample
+    buf[15] = 0x44; buf[16] = 0xAC; buf[17] = 0x00; buf[18] = 0x00; // 44100 Hz
+    expect(() => parseHeader(buf)).toThrow(/Invalid audio bits per sample/);
   });
 
   it("rejects invalid/zero framerate components", () => {

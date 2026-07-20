@@ -438,6 +438,29 @@ impl ZmbzHeader {
                 bits: audio_bits_per_sample,
             });
         }
+        if audio_codec != AudioCodec::None {
+            if audio_channels == 0 || audio_channels > 32 {
+                return Err(ZmbzError::InvalidAudioParams {
+                    channels: audio_channels,
+                    sample_rate: audio_sample_rate,
+                    bits: audio_bits_per_sample,
+                });
+            }
+            if audio_sample_rate == 0 || audio_sample_rate > 1_000_000 {
+                return Err(ZmbzError::InvalidAudioParams {
+                    channels: audio_channels,
+                    sample_rate: audio_sample_rate,
+                    bits: audio_bits_per_sample,
+                });
+            }
+            if audio_bits_per_sample > 64 {
+                return Err(ZmbzError::InvalidAudioParams {
+                    channels: audio_channels,
+                    sample_rate: audio_sample_rate,
+                    bits: audio_bits_per_sample,
+                });
+            }
+        }
         // PCM requires bits-per-sample > 0 (typically 8, 16, 24, or 32).
         if audio_codec == AudioCodec::Pcm && audio_bits_per_sample == 0 {
             return Err(ZmbzError::InvalidAudioParams {
@@ -987,6 +1010,51 @@ mod tests {
         let parsed = ZmbzHeader::read(Cursor::new(&buf2)).unwrap();
         assert_eq!(parsed.audio_codec, AudioCodec::Pcm);
         assert_eq!(parsed.audio_bits_per_sample, 16);
+    }
+
+    #[test]
+    fn header_sanitizes_audio_parameters() {
+        let mut h = sample();
+        h.audio_codec = AudioCodec::Flac;
+
+        // Zero channels should be rejected.
+        h.audio_channels = 0;
+        let mut buf = Vec::new();
+        h.write(&mut buf).unwrap();
+        assert!(matches!(
+            ZmbzHeader::read(Cursor::new(&buf)),
+            Err(ZmbzError::InvalidAudioParams { .. })
+        ));
+
+        // Excess channels should be rejected.
+        let mut h2 = sample();
+        h2.audio_channels = 33;
+        let mut buf2 = Vec::new();
+        h2.write(&mut buf2).unwrap();
+        assert!(matches!(
+            ZmbzHeader::read(Cursor::new(&buf2)),
+            Err(ZmbzError::InvalidAudioParams { .. })
+        ));
+
+        // Excess sample rate should be rejected.
+        let mut h3 = sample();
+        h3.audio_sample_rate = 1_000_001;
+        let mut buf3 = Vec::new();
+        h3.write(&mut buf3).unwrap();
+        assert!(matches!(
+            ZmbzHeader::read(Cursor::new(&buf3)),
+            Err(ZmbzError::InvalidAudioParams { .. })
+        ));
+
+        // Excess bits per sample should be rejected.
+        let mut h4 = sample();
+        h4.audio_bits_per_sample = 65;
+        let mut buf4 = Vec::new();
+        h4.write(&mut buf4).unwrap();
+        assert!(matches!(
+            ZmbzHeader::read(Cursor::new(&buf4)),
+            Err(ZmbzError::InvalidAudioParams { .. })
+        ));
     }
 
     #[test]

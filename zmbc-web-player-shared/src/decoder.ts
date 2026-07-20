@@ -334,6 +334,17 @@ export class ZmbcRemoteFile {
         throw new Error(`audio codec is None, but audio params are nonzero: ${audio_channels} ch, ${audio_sample_rate} Hz, ${audio_bits_per_sample} bit`);
       }
     }
+    if (audio_codec !== 0x00) {
+      if (audio_channels === 0 || audio_channels > 32) {
+        throw new Error(`Invalid audio channels: ${audio_channels} (must be between 1 and 32)`);
+      }
+      if (audio_sample_rate === 0 || audio_sample_rate > 1000000) {
+        throw new Error(`Invalid audio sample rate: ${audio_sample_rate} Hz (must be between 1 and 1,000,000 Hz)`);
+      }
+      if (audio_bits_per_sample > 64) {
+        throw new Error(`Invalid audio bits per sample: ${audio_bits_per_sample} (must be <= 64)`);
+      }
+    }
     if (audio_codec === 0x02 && audio_bits_per_sample === 0) {
       throw new Error("audio codec is PCM, but audio bits per sample is 0");
     }
