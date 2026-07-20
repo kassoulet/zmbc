@@ -103,6 +103,38 @@ impl GopCache {
         );
     }
 
+    /// Cache hit rate in `0.0..=1.0`. Returns `0.0` when no advance
+    /// has been counted yet — this avoids the divide-by-zero the raw
+    /// `hits + misses` denominator would yield on a fresh cache.
+    /// Exposed for the F1 debug dashboard's "Hit rate" readout (and
+    /// useful for downstream cache-tuning tests).
+    pub(crate) fn hit_rate(&self) -> f64 {
+        let total = self.hits + self.misses;
+        if total == 0 {
+            return 0.0;
+        }
+        self.hits as f64 / total as f64
+    }
+
+    /// Is a background decode currently in flight (spawned by
+    /// `kick_decode` and not yet collected by `poll_background_decode`)?
+    /// The F1 debug dashboard's "Prefetch in flight" readout maps this
+    /// to a YES/no label so the user can see when the double buffer
+    /// is being filled.
+    ///
+    /// **Race-window caveat (read-only):** `JoinHandle::is_finished()`
+    /// is sampled without holding the handle, so this can return
+    /// `true` for one render cycle after the thread has actually
+    /// finished but before the next `poll_background_decode` collects
+    /// the result. Acceptable for a read-only debug overlay; not
+    /// authoritative — the next `poll_background_decode` is the
+    /// single source of truth for swap/collect timing.
+    pub(crate) fn is_prefetching(&self) -> bool {
+        self.prefetch_handle
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+    }
+
     /// Cancel any stale in-flight decode, clear the back buffer, then
     /// spawn a background thread to decode the GOP at `next_unit` into
     /// pixel buffers. The `JoinHandle` is stored internally; call

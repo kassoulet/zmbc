@@ -1023,3 +1023,46 @@ fn player_app_upload_uses_per_gop_dimensions() {
     assert!(app.texture.is_some(), "upload should create a texture");
     assert!(app.error_message.is_none(), "upload should not error");
 }
+
+// ── Buffer/cache debug-dashboard accessor tests (F1 dashboard) ──
+
+#[test]
+fn gop_cache_hit_rate_zero_when_no_events() {
+    let cache = GopCache::new();
+    assert_eq!(cache.hit_rate(), 0.0, "no events yet → 0.0 (no NaN guard needed)");
+}
+
+#[test]
+fn gop_cache_hit_rate_recomputes_after_each_event() {
+    let mut cache = GopCache::new();
+    cache.hits = 3;
+    cache.misses = 1;
+    assert!(
+        (cache.hit_rate() - 0.75).abs() < 1e-9,
+        "3 / (3+1) = 0.75"
+    );
+    cache.misses = 2;
+    assert!(
+        (cache.hit_rate() - 0.6).abs() < 1e-9,
+        "3 / (3+2) = 0.6"
+    );
+}
+
+#[test]
+fn gop_cache_is_prefetching_false_when_no_handle() {
+    let cache = GopCache::new();
+    assert!(!cache.is_prefetching(), "fresh cache has no in-flight decode");
+}
+
+#[test]
+fn zmbz_decoder_prev_frame_capacity_matches_w_h_bppb() {
+    // 32×32 RGB565 (bppb=2) → 32 × 32 × 2 = 2048 bytes.
+    let dec = ZmbzDecoder::new(32, 32, 16);
+    assert_eq!(dec.prev_frame_capacity(), 2048);
+    // 8×8 pal8 (bppb=1) → 8 × 8 × 1 = 64 bytes.
+    let dec = ZmbzDecoder::new(8, 8, 8);
+    assert_eq!(dec.prev_frame_capacity(), 64);
+    // 16×16 XRGB8888 (bppb=4) → 16 × 16 × 4 = 1024 bytes.
+    let dec = ZmbzDecoder::new(16, 16, 32);
+    assert_eq!(dec.prev_frame_capacity(), 1024);
+}

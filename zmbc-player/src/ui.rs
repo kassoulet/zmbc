@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use eframe::egui::Color32;
 use png::Encoder as PngEncoder;
-use zmbc_core::CompressionType;
+use zmbc_core::{bpp_bytes, CompressionType};
 
 use crate::app::{PlayerApp, TIMING_WINDOW};
 
@@ -152,12 +152,7 @@ impl PlayerApp {
                 let total = total_video + total_audio;
                 let raw_per_frame = self.width as usize
                     * self.height as usize
-                    * match self.bpp {
-                        8 => 1,
-                        15 | 16 => 2,
-                        24 => 3,
-                        _ => 4,
-                    };
+                    * bpp_bytes(self.bpp);
                 let total_raw = raw_per_frame * self.frame_count as usize;
 
                 ui.label(format!("Total frames:     {}", self.frame_count));
@@ -190,13 +185,72 @@ impl PlayerApp {
                     }
                 ));
 
+                ui.separator();
+                ui.heading("GOP Cache (DOUBLE-BUFFER)");
+                let gop = &self.gop_cache;
+                let front_unit = if gop.front_unit == usize::MAX {
+                    "INVALID".to_string()
+                } else {
+                    format!("#{}", gop.front_unit)
+                };
+                let back_unit = if gop.back_unit == usize::MAX {
+                    "INVALID".to_string()
+                } else {
+                    format!("#{}", gop.back_unit)
+                };
+                let front_bytes: usize = gop.front.iter().map(Vec::len).sum();
+                let back_bytes: usize = gop.back.iter().map(Vec::len).sum();
+                ui.label(format!(
+                    "Front:            {} ({} frames, {:.1} KiB)",
+                    front_unit,
+                    gop.front.len(),
+                    front_bytes as f64 / 1024.0
+                ));
+                ui.label(format!(
+                    "Back:             {} ({} frames, {:.1} KiB)",
+                    back_unit,
+                    gop.back.len(),
+                    back_bytes as f64 / 1024.0
+                ));
+                ui.label(format!("Hits/misses:      {} / {}", gop.hits, gop.misses));
+                ui.label(format!("Hit rate:         {:.1}%", gop.hit_rate() * 100.0));
+                ui.label(format!(
+                    "Prefetch in flight: {}",
+                    if gop.is_prefetching() { "YES" } else { "no" }
+                ));
+
+                ui.separator();
+                ui.heading("Decoder Scratch");
+                let scratch_bytes = self.decoder.prev_frame_capacity();
+                let scratch_kib = scratch_bytes as f64 / 1024.0;
+                let per_frame = self.width as usize
+                    * self.height as usize
+                    * bpp_bytes(self.bpp);
+                ui.label(format!(
+                    "ZmbzDecoder.prev_frame: {} bytes ({:.1} KiB)",
+                    scratch_bytes, scratch_kib
+                ));
+                ui.label(format!(
+                    "Per-frame buffer: {} bytes ({}×{} bpp={})",
+                    per_frame, self.width, self.height, self.bpp
+                ));
+
                 if let Some(ref audio) = self.audio {
                     ui.separator();
                     ui.heading("Audio Output");
                     let fill = audio.buffer_fill();
                     let fill_pct = (fill * 100.0).clamp(0.0, 999.0);
                     let underruns = audio.underrun_count();
-                    ui.label(format!("Buffer fill:      {:.0}%", fill_pct));
+                    let cap_samples = audio.capacity_samples();
+                    let cur_samples = (fill * cap_samples as f64) as usize;
+                    let sr = audio.sample_rate().max(1) as f64;
+                    let ch = audio.channels().max(1) as f64;
+                    let cap_sec = cap_samples as f64 / sr / ch;
+                    let cur_sec = cur_samples as f64 / sr / ch;
+                    ui.label(format!(
+                        "Buffer fill:      {:.0}% ({} / {} samples, {:.2} / {:.2} s)",
+                        fill_pct, cur_samples, cap_samples, cur_sec, cap_sec
+                    ));
                     ui.label(format!("Sample rate:      {} Hz", audio.sample_rate()));
                     ui.label(format!("Channels:         {}", audio.channels()));
                     ui.label(format!(

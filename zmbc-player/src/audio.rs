@@ -753,11 +753,21 @@ impl AudioEngine {
     }
     pub(crate) fn channels(&self) -> u16 {
         self.channels
-    }
-    pub(crate) fn buffer_fill(&self) -> f64 {
+    }    pub(crate) fn buffer_fill(&self) -> f64 {
         let len = self.buffer.lock().expect("audio fill mutex poisoned").len();
         len as f64 / self.buffer_cap.max(1) as f64
     }
+
+    /// Maximum ring-buffer capacity in PCM samples (interleaved i16 across
+    /// all channels). The ring buffer is bounded to ~10 s of audio —
+    /// `buffer_cap = sample_rate * channels * 10` is set in the cpal
+    /// stream init at audio.rs:653. Exposed so the F1 debug dashboard
+    /// can render buffer fill in absolute units (`samples` + `seconds`)
+    /// alongside the ratio.
+    pub(crate) fn capacity_samples(&self) -> usize {
+        self.buffer_cap
+    }
+
     pub(crate) fn underrun_count(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
     }
