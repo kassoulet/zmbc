@@ -76,10 +76,10 @@ pub const INNER_FLAG_SKIP_FRAME: u8 = 0x08;
 
 /// Reverse the PNG-Sub filter on a single plane of `width` pixels.
 /// raw[0] = filtered[0]; raw[i] = filtered[i] + raw[i−1] (wrapping u8).
+/// Optimized by Bolt: Uses `chunks_exact_mut` to partition the plane
+/// into exact row slices, completely eliminating any indexing bounds checks on slice boundaries.
 pub fn reverse_sub_filter_plane(plane: &mut [u8], width: usize, height: usize) {
-    for row in 0..height {
-        let start = row * width;
-        let row_slice = &mut plane[start..start + width];
+    for row_slice in plane.chunks_exact_mut(width).take(height) {
         for i in 1..width {
             row_slice[i] = row_slice[i].wrapping_add(row_slice[i - 1]);
         }
@@ -89,16 +89,17 @@ pub fn reverse_sub_filter_plane(plane: &mut [u8], width: usize, height: usize) {
 /// De-planarize R,G,B planes into interleaved pixel format.
 /// For RGB888 (bppb=3): dest = [B₀,G₀,R₀, B₁,G₁,R₁,...]
 /// For XRGB8888 (bppb=4): dest = [B₀,G₀,R₀,0x00, B₁,G₁,R₁,0x00,...]
+/// Optimized by Bolt: Uses `chunks_exact_mut(bppb)` to iterate over interleaving segments,
+/// completely eliminating index multiplication bounds checks for target writing.
 pub fn deplanarize_pixels(planes: &[u8], n: usize, bppb: usize) -> Vec<u8> {
     let mut dest = vec![0u8; n * bppb];
-    for i in 0..n {
+    for (i, chunk) in dest.chunks_exact_mut(bppb).enumerate() {
         let r = planes[i];
         let g = planes[n + i];
         let b = planes[2 * n + i];
-        let off = i * bppb;
-        dest[off] = b;
-        dest[off + 1] = g;
-        dest[off + 2] = r;
+        chunk[0] = b;
+        chunk[1] = g;
+        chunk[2] = r;
         // X channel (offset 3) stays 0 for XRGB8888; RGB888 doesn't have it.
     }
     dest

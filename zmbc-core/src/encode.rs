@@ -84,23 +84,25 @@ pub fn uses_planar_layout(pf: PixelFormat) -> bool {
 /// Deinterleave interleaved BGR/BGRX pixels into separate R, G, B planes.
 /// For RGB888: src is [B,G,R, B,G,R,...], out is [R₀R₁...Rₙ][G₀G₁...Gₙ][B₀Bₙ...Bₙ]
 /// For XRGB8888: src is [B,G,R,X, B,G,R,X,...], X channel is dropped.
+/// Optimized by Bolt: Uses `chunks_exact(bppb)` to iterate over interleaved segments,
+/// completely eliminating index multiplication bounds checks for source reading.
 pub fn planarize_pixels(src: &[u8], bppb: usize) -> Vec<u8> {
     let n = src.len() / bppb;
     let mut planes = vec![0u8; n * 3];
-    for i in 0..n {
-        planes[i] = src[i * bppb + 2]; // R
-        planes[n + i] = src[i * bppb + 1]; // G
-        planes[2 * n + i] = src[i * bppb]; // B
+    for (i, chunk) in src.chunks_exact(bppb).enumerate() {
+        planes[i] = chunk[2]; // R
+        planes[n + i] = chunk[1]; // G
+        planes[2 * n + i] = chunk[0]; // B
     }
     planes
 }
 
 /// Apply PNG-Sub filter per-row to a single plane of `width` pixels.
 /// filtered[0] = raw[0]; filtered[i] = raw[i] − raw[i−1] (wrapping u8).
+/// Optimized by Bolt: Uses `chunks_exact_mut` to partition the plane
+/// into exact row slices, completely eliminating any indexing bounds checks on slice boundaries.
 pub fn sub_filter_plane(plane: &mut [u8], width: usize, height: usize) {
-    for row in 0..height {
-        let start = row * width;
-        let row_slice = &mut plane[start..start + width];
+    for row_slice in plane.chunks_exact_mut(width).take(height) {
         for i in (1..width).rev() {
             row_slice[i] = row_slice[i].wrapping_sub(row_slice[i - 1]);
         }
