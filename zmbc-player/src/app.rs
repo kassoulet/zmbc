@@ -1036,7 +1036,16 @@ impl PlayerApp {
 // ── egui integration ───────────────────────────────────────────────────────
 
 impl eframe::App for PlayerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, window_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // eframe 0.35 `App::ui(&mut self, ui: &mut Ui, _frame: &mut Frame)`
+        // replaces `App::update(ctx, frame)` (see `eframe::App` doc
+        // comment for the trait method signature). `window_ui` is renamed
+        // to avoid shadowing the `|ui|` closure param in
+        // `CentralPanel::default().show(window_ui, |ui| ...)` below; `ctx` is
+        // a cheap `&Context` borrow of a clone so the body (which expects
+        // `&Context` arg types throughout) compiles unchanged.
+        let ctx = &window_ui.ctx().clone();
+        // ctx is a reborrowed &Context over an owned clone — do NOT replace with window_ui.ctx() (different borrow split below).
         // ── keyboard ──
         ctx.input(|i| {
             // Mutually-exclusive modifiers handled per key. Holding
@@ -1216,7 +1225,7 @@ impl eframe::App for PlayerApp {
         }
 
         // ── main UI ──
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(window_ui, |ui| {
             // ── video quad (optionally split A/B) ──
             match (self.ab_compare, self.texture.as_ref(), self.previous_texture.as_ref()) {
                 (true, Some(cur), Some(prev)) => {
