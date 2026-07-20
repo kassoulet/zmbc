@@ -7,8 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "build:wasm": "cd .. && wasm-pack build zmbc-server --target web --out-dir $PWD/zmbc-web-player-simple/pkg",
-    "build:wasm-dev": "cd .. && wasm-pack build zmbc-server --dev --target web --out-dir $PWD/zmbc-web-player-simple/pkg-dev",
+    "build:wasm": "cd .. && npx wasm-pack build zmbc-server --target web --out-dir $PWD/zmbc-web-player-simple/pkg",
+    "build:wasm-dev": "cd .. && npx wasm-pack build zmbc-server --dev --target web --out-dir $PWD/zmbc-web-player-simple/pkg-dev",
     "pretest": "npm run build:wasm-dev",
     "test": "vitest run"
   },

@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Criterion micro-benchmarks for the ZMBC codec pipeline plus the
 //! per-frame audio PCM math hot path.
 //!
