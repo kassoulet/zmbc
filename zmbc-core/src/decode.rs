@@ -321,6 +321,21 @@ impl ZmbzDecoder {
         &self.palette
     }
 
+    /// Current scratch-buffer capacity in bytes (the decoded
+    /// `prev_frame` Vec).
+    ///
+    /// Used by the F1 debug dashboard's "Decoder Scratch" section to
+    /// surface live memory pressure at the current GOP resolution
+    /// without exposing the internal `prev_frame` Vec to
+    /// `zmbc-player`. Capacity tracks the `width × height × bppb`
+    /// reservation the decoder holds across GOP-atomic decodes —
+    /// the post-streaming decoder takes ownership of this Vec
+    /// without re-allocating it on every frame, so the same
+    /// capacity persists across many GOPs.
+    pub fn prev_frame_capacity(&self) -> usize {
+        self.prev_frame.capacity()
+    }
+
     /// Borrow the raw pixel buffer in source BPP (the decoded `prev_frame`).
     /// This is `width × height × bpp_bytes` bytes and can be fed directly
     /// to [`crate::encode::ZmbzEncoder::encode_keyframe`] or
@@ -1033,6 +1048,24 @@ fn bppb_for(bpp: u8) -> usize {
     }
 }
 
+/// Bytes per pixel in source BPP — public version of [`bppb_for`].
+///
+/// The fallback for an unknown `bpp` is `4` (matching the largest
+/// known pixel format, XRGB8888) so dashboard-side uses can show
+/// the most informative upper-bound buffer size. The private
+/// [`bppb_for`] uses `0` as the fallback instead, because its only
+/// caller ([`raw_to_rgba`]) treats `bppb == 0` as a short-circuit
+/// on unsupported formats — there the `0` is a sentinel, not a
+/// fallback size.
+pub fn bpp_bytes(bpp: u8) -> usize {
+    match bpp {
+        8 => 1,
+        15 | 16 => 2,
+        24 => 3,
+        _ => 4,
+    }
+}
+
 /// Decompress a `.zmbc` payload (zlib or zstd) into the inner raw bytes.
 ///
 /// The `max_output` cap is the §3.2 decompression-bomb guard: a payload
@@ -1290,6 +1323,40 @@ mod tests {
         assert_eq!(block_dims_for_bpp(16), (4, 4));
         assert_eq!(block_dims_for_bpp(24), (4, 4));
         assert_eq!(block_dims_for_bpp(32), (4, 4));
+    }
+
+    /// Pin the public `bpp_bytes` contract: known bpp values
+    /// return their exact per-pixel byte count, and unknown bpp
+    /// values fall back to `4` (XRGB8888 — the largest known pixel
+    /// format, and the most informative upper bound for the F1 debug
+    /// dashboard's "Decoder Scratch" buffer size). A future bpp-matrix
+    /// expansion (palette-16, RGB-30, etc.) will need to add an arm
+    /// here so the contract stays pinned.
+    #[test]
+    fn bpp_bytes_known_and_fallback() {
+        assert_eq!(bpp_bytes(8), 1, "pal8 → 1 byte/pixel");
+        assert_eq!(bpp_bytes(15), 2, "RGB555 → 2 bytes/pixel (packed)");
+        assert_eq!(bpp_bytes(16), 2, "RGB565 → 2 bytes/pixel (packed)");
+        assert_eq!(
+            bpp_bytes(24),
+            3,
+            "RGB888 → 3 bytes/pixel (planar keyframe)"
+        );
+        assert_eq!(
+            bpp_bytes(32),
+            4,
+            "XRGB8888 → 4 bytes/pixel (planar keyframe)"
+        );
+        assert_eq!(
+            bpp_bytes(99),
+            4,
+            "unknown bpp → XRGB8888 fallback (dashboard convention)"
+        );
+        assert_eq!(
+            bpp_bytes(0),
+            4,
+            "bpp=0 fallback (still informative, not a panic)"
+        );
     }
 
     #[test]

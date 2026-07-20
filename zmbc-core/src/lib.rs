@@ -30,8 +30,9 @@ pub mod seekable;
 
 pub use container_block::{read_container_block, ContainerBlock};
 pub use decode::{
-    apply_xor_record, block_dims_for_bpp, block_pixel_index, copy_block_raw, copy_motion_block,
-    decompress, raw_to_rgba, DecodedFrame, FrameType, GopStreamDecoder, ZmbzDecoder,
+    apply_xor_record, block_dims_for_bpp, block_pixel_index, bpp_bytes, copy_block_raw,
+    copy_motion_block, decompress, raw_to_rgba, DecodedFrame, FrameType, GopStreamDecoder,
+    ZmbzDecoder,
 };
 pub use encode::ZmbzEncoder;
 pub use error::ZmbzError;
