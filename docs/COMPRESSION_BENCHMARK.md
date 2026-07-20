@@ -53,7 +53,7 @@ flowchart LR
   style S fill:#f0f4ff,stroke:#4a78c8
 ```
 
-*12 of 14 table fixtures shown; astral_005 (−29%) and no_004 (−28%) follow the same pattern.*
+*10 of 14 table fixtures shown; the full table above has all data.*
 
 ## FLAC vs. Opus (audio codec)
 
