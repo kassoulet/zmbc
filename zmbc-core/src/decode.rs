@@ -575,6 +575,22 @@ impl ZmbzDecoder {
         keyframe_decompressed: u32,
         n_minus_one: u32,
     ) -> Result<Vec<DecodedFrame>, ZmbzError> {
+        // Validate uncompressed size does not exceed the absolute physical limit for the frame count
+        let max_possible_gop_uncompressed = (n_minus_one as u64 + 1)
+            .saturating_mul(
+                (self.width as u64)
+                    .saturating_mul(self.height as u64)
+                    .saturating_mul(self.bppb as u64)
+                    .saturating_mul(4)
+                    .saturating_add(769),
+            );
+        if gop_video_uncompressed as u64 > max_possible_gop_uncompressed {
+            return Err(ZmbzError::GopInnerByteRangeInvalid {
+                keyframe_decompressed,
+                gop_video_uncompressed,
+            });
+        }
+
         let decompressed = decompress(
             compressed_gop_video,
             compression,
@@ -769,6 +785,22 @@ impl<'a> GopStreamDecoder<'a> {
         }
 
         if self.frames_remaining == self.total_frames {
+            // Validate uncompressed size does not exceed the absolute physical limit for the frame count
+            let max_possible_gop_uncompressed = (self.total_frames as u64)
+                .saturating_mul(
+                    (self.decoder.width as u64)
+                        .saturating_mul(self.decoder.height as u64)
+                        .saturating_mul(self.decoder.bppb as u64)
+                        .saturating_mul(4)
+                        .saturating_add(769),
+                );
+            if self.decompressed.len() as u64 > max_possible_gop_uncompressed {
+                return Err(ZmbzError::GopInnerByteRangeInvalid {
+                    keyframe_decompressed: self.keyframe_decompressed as u32,
+                    gop_video_uncompressed: self.decompressed.len() as u32,
+                });
+            }
+
             // Decode the keyframe (always the first frame yielded).
             if self.keyframe_decompressed > self.decompressed.len() {
                 return Err(ZmbzError::GopInnerByteRangeInvalid {
@@ -3421,5 +3453,27 @@ mod tests {
             path_a[0].pixels, frame_b.pixels,
             "bulk and stream MUST produce byte-identical RGBA (parity contract)"
         );
+    }
+
+    #[test]
+    fn gop_uncompressed_limit_rejects_huge_values() {
+        let mut dec = ZmbzDecoder::new(8, 8, 16); // RGB565
+        let compressed = zlib_compress(&[0x01; 10]);
+        // Declaring a 10MB uncompressed size for an 8x8 single-frame GOP should fail.
+        let result = dec.decode_gop_atomic(
+            &compressed,
+            CompressionType::Zlib,
+            10_000_000,
+            10,
+            0,
+        );
+        assert!(matches!(result, Err(ZmbzError::GopInnerByteRangeInvalid { .. })));
+
+        // Similarly, GopStreamDecoder should fail.
+        let decompressed = vec![0x01; 10_000_000];
+        let mut dec2 = ZmbzDecoder::new(8, 8, 16);
+        let mut stream = GopStreamDecoder::new(&mut dec2, &decompressed, 10, 0);
+        let result2 = stream.try_next();
+        assert!(matches!(result2, Err(ZmbzError::GopInnerByteRangeInvalid { .. })));
     }
 }
