@@ -11,10 +11,15 @@ use zmbc_core::Trailer;
 use zmbc_core::ZmbcReader; // `ContainerBlock` + `SeekableZmbcReader` ARE used: by the bin-target
                            // `#[cfg(test)] mod tests` via `super::*` propagation. Rust's
 use zmbc_core::{
-    AudioCodec, CompressionType, ContainerBlock, FrameBlock, FrameFlags, Framerate, GopAudioStream,
-    GopBlock, GopTimeAudio, HeaderFlags, PixelFormat, SeekableZmbcReader, ZmbcHeader, HEADER_SIZE,
-    PAR_4_3, PAR_SQUARE,
+    AudioCodec, CompressionType, FrameBlock, FrameFlags, Framerate, GopAudioStream, GopBlock,
+    GopTimeAudio, HeaderFlags, PixelFormat, ZmbcHeader, HEADER_SIZE, PAR_4_3, PAR_SQUARE,
 };
+// `cargo-clippy` on the bin target can't see `super::*` propagation into
+// `#[cfg(test)] mod tests`, so the bin target emits a false-positive on
+// these as "unused". Splitting them out keeps the bin clippy-clean while
+// leaving both names visible to the test target where they ARE used.
+#[cfg(test)]
+use zmbc_core::{ContainerBlock, SeekableZmbcReader};
 #[cfg(test)]
 use zmbc_core::{IndexEntry, FOOTER_MAGIC, FOOTER_MAGIC_ZSTD};
 
@@ -45,7 +50,7 @@ use crate::cli::{Cli, Commands};
 use crate::footer_tracker::compute_stream_crc_via_walk;
 use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
 // `info` subcommand entry point. See `info.rs` for the full implementation;
-// the `line!` compiler built-in (re-exported by `info.rs`) + display-name helpers there are re-used cross-module
+// the `emit!` macro (custom in `info.rs`, `pub(crate) use`-re-exported) + display-name helpers there are re-used cross-module
 // by `verify.rs`.
 use crate::info::run_info;
 #[cfg(test)]

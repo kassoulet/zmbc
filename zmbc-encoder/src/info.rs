@@ -17,7 +17,7 @@
 //! - `gop_offset` — computes the cumulative byte offset of a GOP entry.
 //! - `pixel_format_name` / `compression_name` — display-name helpers
 //!   shared with the `verify` subcommand (which stays in `main.rs`).
-//! - The `line!` macro — a `writeln!` shorthand with `String` error
+//! - The `emit!` macro — a `writeln!` shorthand with `String` error
 //!   mapping, exported `pub(crate)` so the `verify` subcommand in
 //!   `main.rs` can use it too.
 
@@ -31,12 +31,12 @@ use zmbc_core::{
 
 use crate::footer_tracker::compute_stream_crc_via_walk;
 
-// ── Shared `line!` macro ──────────────────────────────────────────────────
+// ── Shared `emit!` macro ──────────────────────────────────────────────────
 //
 // Shorthand for `writeln!(w, ...)` with a `String` error mapping.
 // Used by this module's `run_info_basic` and `run_info_footer_details`
 // paths AND by the `verify` subcommand in `main.rs` (imported via
-// `use crate::info::line;`) so every legend / per-field / banner line
+// `use crate::info::emit;`) so every legend / per-field / banner line
 // goes through the same `&mut W: Write` writer and tests can swap in a
 // `Vec<u8>` to lock the printed surface.
 //
@@ -49,14 +49,23 @@ use crate::footer_tracker::compute_stream_crc_via_walk;
 // resolution happen at the call site, where the function's
 // `w: &mut W` parameter is in scope.
 //
-// `pub(crate) use line;` re-exports the macro so `main.rs` (and any
-// other sibling module) can import it with `use crate::info::line;`.
-macro_rules! line {
+// `pub(crate) use emit;` re-exports the macro so `main.rs` (and any
+// other sibling module) can import it with `use crate::info::emit;`.
+// **Requires Result-returning caller**: the macro body ends in `?` and
+// produces a `String` error, so call sites must be inside `Result`-
+// returning functions whose `Err` type accepts `String` (e.g.
+// `Result<_, String>` or any type with `From<String>`).
+macro_rules! emit {
     ($w:expr, $($args:tt)*) => {
         writeln!($w, $($args)*).map_err(|e| format!("write: {e}"))?
     }
 }
-pub(crate) use line;
+pub(crate) use emit;
+// Footnote: external consumers import via `use crate::info::emit;` (or
+// copy the `macro_rules!` definition locally). Recently renamed from
+// `line!` to `emit!` to disambiguate from the compiler-prelude `line!()`
+// and to make its `writeln!`-with-`?` shorthand nature visually obvious
+// in call sites.
 
 /// Compute the cumulative byte offset of GOP entry `idx` in the current GOP-atomic
 /// per-GOP index. Each entry stores the on-disk size of one GOP unit;
@@ -102,7 +111,7 @@ pub(crate) fn run_info_with_writer<W: Write>(
 }
 
 pub(crate) fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), String> {
-    // `line!(w, w, ...)` is the module-scope macro; see top of file.
+    // `emit!(w, w, ...)` is the module-scope macro; see top of file.
 
     // Use SeekableZmbcReader so we can get the frame count from the
     // footer index without walking the whole stream. Falls back to
@@ -112,57 +121,57 @@ pub(crate) fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), Stri
 
     let header = seekable.header().clone();
 
-    line!(w, "Magic:                ZMBC");
-    line!(w, "Version:              {}", zmbc_core::VERSION);
-    line!(
+    emit!(w, "Magic:                ZMBC");
+    emit!(w, "Version:              {}", zmbc_core::VERSION);
+    emit!(
         w,
         "Resolution:           {}x{}",
         header.width,
         header.height
     );
-    line!(
+    emit!(
         w,
         "Pixel Format:         {} (0x{:02X}, {} bpp)",
         pixel_format_name(header.pixel_format),
         u8::from(header.pixel_format),
         header.pixel_format.bpp()
     );
-    line!(
+    emit!(
         w,
         "Framerate:            {}  ({:.4} Hz, exact rational)",
         header.framerate,
         header.framerate.hz()
     );
-    line!(
+    emit!(
         w,
         "Compression:          {} (0x{:02X})",
         compression_name(header.compression),
         u8::from(header.compression)
     );
     match header.audio_codec {
-        AudioCodec::None => line!(w, "Audio:                None (video only)"),
-        AudioCodec::Flac => line!(
+        AudioCodec::None => emit!(w, "Audio:                None (video only)"),
+        AudioCodec::Flac => emit!(
             w,
             "Audio:                FLAC — {} ch, {} Hz, {} bit",
             header.audio_channels,
             header.audio_sample_rate,
             header.audio_bits_per_sample
         ),
-        AudioCodec::Pcm => line!(
+        AudioCodec::Pcm => emit!(
             w,
             "Audio:                PCM - {} ch, {} Hz, {} bit",
             header.audio_channels,
             header.audio_sample_rate,
             header.audio_bits_per_sample,
         ),
-        AudioCodec::Opus => line!(
+        AudioCodec::Opus => emit!(
             w,
             "Audio:                Opus - {} ch, {} Hz",
             header.audio_channels,
             header.audio_sample_rate,
         ),
     }
-    line!(
+    emit!(
         w,
         "Flags:                0x{:02X}{}{}",
         header.flags.as_byte(),
@@ -178,9 +187,9 @@ pub(crate) fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), Stri
         }
     );
     if header.frame_count == 0 {
-        line!(w, "Frame Count:          unknown / streaming");
+        emit!(w, "Frame Count:          unknown / streaming");
     } else {
-        line!(w, "Frame Count:          {}", header.frame_count);
+        emit!(w, "Frame Count:          {}", header.frame_count);
     }
 
     // Use the footer index when present — no need to walk the stream.
@@ -211,21 +220,19 @@ pub(crate) fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), Stri
             walked_frames
         }
     };
-    line!(w, "Frames seen:          {reported}");
+    emit!(w, "Frames seen:          {reported}");
 
     Ok(())
 }
 
 /// Print the parsed footer index and verify the trailer's stream CRC-32C
-/// against a fresh header+frame walk.
-///
-/// Print the footer index diagnostic: a reader can hit the index,
-/// the keyframes, the offsets, and trust the whole-stream CRC. The `Info --footer-details` path surfaces all of
-/// those for an inspector. The CRC verification re-derives the
-/// whole-stream CRC from a fresh header+frame walk and compares it
-/// against the trailer-stored value, so one-shot corruption invisible
-/// to the per-frame CRC (or to the header alone) shows up as a clear
-/// `[MISMATCH]` line.
+/// against a fresh header+frame walk. The `--footer-details` path of the
+/// `info` subcommand surfaces every reader-reachable artifact (index,
+/// keyframes, byte offsets, trailer CRC) for inspector-side validation.
+/// The CRC re-derivation re-walks `header || frame_blocks` and compares
+/// against the trailer-stored value, so one-shot corruption invisible to
+/// the per-frame CRC (or to the header alone) shows up as a clear
+/// `[MISMATCH]` line instead of a silent acceptance.
 fn run_info_footer_details<W: Write>(
     path: &str,
     frames: usize,
@@ -236,19 +243,19 @@ fn run_info_footer_details<W: Write>(
     let seekable = SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
     let header = seekable.header();
 
-    line!(w, "=== FOOTER INDEX ===");
-    line!(w, "Path:                {path}");
+    emit!(w, "=== FOOTER INDEX ===");
+    emit!(w, "Path:                {path}");
 
     if !header.flags.has_footer_index() || seekable.index().is_none() {
-        line!(
+        emit!(
             w,
             "Footer:              ABSENT (header FLAG_FOOTER_INDEX_PRESENT is clear)"
         );
-        line!(
+        emit!(
             w,
             "  Use a freshly written .zmbc or re-run `pack` without `--no-footer-index`."
         );
-        line!(w, "=== END ===");
+        emit!(w, "=== END ===");
         return Ok(());
     }
 
@@ -257,7 +264,7 @@ fn run_info_footer_details<W: Write>(
     let file_size = seekable.file_size();
 
     let magic_match = trailer.magic == FOOTER_MAGIC || trailer.magic == FOOTER_MAGIC_ZSTD;
-    line!(
+    emit!(
         w,
         "Footer Magic:        {} ({})",
         String::from_utf8_lossy(&trailer.magic),
@@ -271,10 +278,10 @@ fn run_info_footer_details<W: Write>(
             "INVALID, expected ZIDX or ZIDZ"
         }
     );
-    line!(w, "Index Array Offset:  {}", trailer.index_start);
-    line!(w, "Total Indexed:       {} entries", index.len());
-    line!(w, "File Size:           {} bytes", file_size);
-    line!(
+    emit!(w, "Index Array Offset:  {}", trailer.index_start);
+    emit!(w, "Total Indexed:       {} entries", index.len());
+    emit!(w, "File Size:           {} bytes", file_size);
+    emit!(
         w,
         "Stream CRC-32C:      0x{:08X}  (from trailer)",
         trailer.stream_crc32c
@@ -289,7 +296,7 @@ fn run_info_footer_details<W: Write>(
     match compute_stream_crc_via_walk(path) {
         Ok(computed) => {
             let matches = computed == trailer.stream_crc32c;
-            line!(
+            emit!(
                 w,
                 "Recomputed CRC-32C:  0x{:08X}  [{}]",
                 computed,
@@ -297,14 +304,14 @@ fn run_info_footer_details<W: Write>(
             );
         }
         Err(e) => {
-            line!(w, "Recomputed CRC-32C:  ERROR ({e})");
+            emit!(w, "Recomputed CRC-32C:  ERROR ({e})");
         }
     }
 
     // In the post-O.9 per-GOP index every entry corresponds to a keyframe
     // (the first frame of each GOP), so all entries are keyframes.
     let keyframe_indices: Vec<usize> = (0..index.entries.len()).collect();
-    line!(
+    emit!(
         w,
         "Keyframe Indices:    {keyframe_indices:?}  ({} total)",
         keyframe_indices.len()
@@ -312,7 +319,7 @@ fn run_info_footer_details<W: Write>(
 
     // Select which GOP entries to display based on -n/--select flags.
     let entries = pick_gop_entries(&index.entries, frames, select);
-    line!(
+    emit!(
         w,
         "GOP Offsets (showing {} of {}):",
         entries.len(),
@@ -320,13 +327,13 @@ fn run_info_footer_details<W: Write>(
     );
     for (i, entry) in entries.iter() {
         let offset = gop_offset(&index.entries, *i);
-        line!(
+        emit!(
             w,
             "  #{i:<3} K   @  {offset}  (size {})",
             entry.keyframe_block_size
         );
     }
-    line!(w, "=== END ===");
+    emit!(w, "=== END ===");
     Ok(())
 }
 

@@ -14,7 +14,7 @@
 //!   byte-stable under test (existing `#[cfg(test)]` blocks in
 //!   `main.rs` pin it).
 //!
-//! Cross-module dependency: the `line!` macro is re-exported as
+//! Cross-module dependency: the `emit!` macro is re-exported as
 //! `pub(crate) use line;` by `info.rs`, so this module does
 //! `use crate::info::{line, ...}` to share the same `writeln!`
 //! shorthand used by the `info` and `verify` paths. The
@@ -32,7 +32,7 @@ use std::io::Write;
 
 use zmbc_core::{decompress, AudioCodec, ContainerBlock, SeekableZmbcReader, ZmbzDecoder};
 
-use crate::info::{compression_name, line, pixel_format_name};
+use crate::info::{compression_name, emit, pixel_format_name};
 
 pub(crate) fn run_verify(path: &str, verbose: bool) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
@@ -68,56 +68,56 @@ pub(crate) fn run_verify_with_writer<W: Write>(
 
     // Header summary (mirrors `run_info_basic`'s legend so the
     // surface is uniform with `info`).
-    line!(w, "=== VERIFY: {path} ===");
-    line!(w, "Magic:                ZMBC");
-    line!(w, "Version:              {}", zmbc_core::VERSION);
-    line!(
+    emit!(w, "=== VERIFY: {path} ===");
+    emit!(w, "Magic:                ZMBC");
+    emit!(w, "Version:              {}", zmbc_core::VERSION);
+    emit!(
         w,
         "Resolution:           {}x{}",
         header.width,
         header.height
     );
-    line!(
+    emit!(
         w,
         "Pixel Format:         {} ({} bpp)",
         pixel_format_name(header.pixel_format),
         header.pixel_format.bpp()
     );
-    line!(
+    emit!(
         w,
         "Framerate:            {}  ({:.4} Hz, exact rational)",
         header.framerate,
         header.framerate.hz()
     );
-    line!(
+    emit!(
         w,
         "Compression:          {}",
         compression_name(header.compression)
     );
     match header.audio_codec {
-        AudioCodec::None => line!(w, "Audio:                None (video only)"),
-        AudioCodec::Flac => line!(
+        AudioCodec::None => emit!(w, "Audio:                None (video only)"),
+        AudioCodec::Flac => emit!(
             w,
             "Audio:                FLAC — {} ch, {} Hz, {} bit",
             header.audio_channels,
             header.audio_sample_rate,
             header.audio_bits_per_sample
         ),
-        AudioCodec::Pcm => line!(
+        AudioCodec::Pcm => emit!(
             w,
             "Audio:                PCM - {} ch, {} Hz, {} bit",
             header.audio_channels,
             header.audio_sample_rate,
             header.audio_bits_per_sample,
         ),
-        AudioCodec::Opus => line!(
+        AudioCodec::Opus => emit!(
             w,
             "Audio:                Opus - {} ch, {} Hz",
             header.audio_channels,
             header.audio_sample_rate,
         ),
     }
-    line!(
+    emit!(
         w,
         "Frame Count:          {}",
         if header.frame_count == 0 {
@@ -126,7 +126,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
             header.frame_count.to_string()
         }
     );
-    line!(
+    emit!(
         w,
         "Footer:               {}",
         if reader.index().is_some() {
@@ -136,13 +136,13 @@ pub(crate) fn run_verify_with_writer<W: Write>(
         }
     );
     if let Some(crc) = stream_crc {
-        line!(w, "Stream CRC-32C:       0x{crc:08X}  [matches trailer]");
+        emit!(w, "Stream CRC-32C:       0x{crc:08X}  [matches trailer]");
     } else {
-        line!(w, "Stream CRC-32C:       not computed (no parsed footer)");
+        emit!(w, "Stream CRC-32C:       not computed (no parsed footer)");
     }
-    line!(w, "File Size:            {} bytes", reader.file_size());
-    line!(w, "");
-    line!(w, "Per-block walk (CRC + decode):");
+    emit!(w, "File Size:            {} bytes", reader.file_size());
+    emit!(w, "");
+    emit!(w, "Per-block walk (CRC + decode):");
 
     let mut total_blocks: usize = 0;
     let mut ok_blocks: usize = 0;
@@ -175,7 +175,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 let frame_rgba_bytes = header.width as usize * header.height as usize * 4;
                 match frame_decoder.decode(&f.video_payload, header.compression) {
                     Ok(frame) if frame.pixels.len() == frame_rgba_bytes => {
-                        line!(
+                        emit!(
                             w,
                             "  [OK]   #{block_idx:>3}   F   frame={abs_frame}    video={video_size} B"
                         );
@@ -186,7 +186,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                         let msg = format!(
                             "FrameBlock #{block_idx} (frame {abs_frame}): decoded RGBA is {got} bytes, expected {frame_rgba_bytes} (width × height × 4)"
                         );
-                        line!(w, "  [FAIL] #{block_idx:>3}   F   {msg}");
+                        emit!(w, "  [FAIL] #{block_idx:>3}   F   {msg}");
                         failures.push(msg);
                         failed_blocks += 1;
                     }
@@ -194,7 +194,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                         let msg = format!(
                             "FrameBlock #{block_idx} (frame {abs_frame}): video decode failed: {e}"
                         );
-                        line!(w, "  [FAIL] #{block_idx:>3}   F   {msg}");
+                        emit!(w, "  [FAIL] #{block_idx:>3}   F   {msg}");
                         failures.push(msg);
                         failed_blocks += 1;
                     }
@@ -275,7 +275,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     };
 
                 if video_ok && audio_ok {
-                    line!(
+                    emit!(
                         w,
                         "  [OK]   #{block_idx:>3}   G   K={k} frames, video={video_size} B, audio={audio_size} B"
                     );
@@ -311,7 +311,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                         "GopBlock #{block_idx} (K={k} frames): {} failed",
                         reasons.join(" + ")
                     );
-                    line!(
+                    emit!(
                         w,
                         "  [FAIL] #{block_idx:>3}   G   K={k} frames, video={video_size} B, audio={audio_size} B  ({})",
                         msg
@@ -353,7 +353,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     if verbose {
                         let flagged = (fr_differs && !header.flags.has_per_gop_framerate())
                             || (audio_differs && !header.flags.has_per_gop_audio());
-                        line!(
+                        emit!(
                             w,
                             "    time_audio: fr={}/{} audio_codec={} ch={} rate={} bits={}{}",
                             ta.gop_framerate_num,
@@ -372,7 +372,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 let msg = format!(
                     "Block #{block_idx}: unknown ContainerBlock variant (flags byte 0x{flags_byte:02X})"
                 );
-                line!(w, "  [FAIL] #{block_idx:>3}   ?   {msg}");
+                emit!(w, "  [FAIL] #{block_idx:>3}   ?   {msg}");
                 failures.push(msg);
                 failed_blocks += 1;
             }
@@ -381,8 +381,8 @@ pub(crate) fn run_verify_with_writer<W: Write>(
 
     let audit_failed = !fr_mismatches.is_empty() || !audio_mismatches.is_empty();
     if audit_failed {
-        line!(w, "");
-        line!(
+        emit!(w, "");
+        emit!(
             w,
             "Per-GOP time/audio audit: {} framerate + {} audio mismatch(es) across {total_blocks} GOPs",
             fr_mismatches.len(),
@@ -390,26 +390,26 @@ pub(crate) fn run_verify_with_writer<W: Write>(
         );
         if verbose {
             for m in fr_mismatches.iter().chain(audio_mismatches.iter()) {
-                line!(w, "  -> {m}");
+                emit!(w, "  -> {m}");
             }
         }
     }
 
-    line!(w, "");
+    emit!(w, "");
     if failed_blocks == 0 && !audit_failed {
-        line!(
+        emit!(
             w,
             "OK: {ok_blocks}/{total_blocks} blocks clean; {total_frames} frames walked; .zmbc file is bit-rot-free."
         );
         Ok(())
     } else {
         if failed_blocks > 0 {
-            line!(
+            emit!(
                 w,
                 "FAIL: {failed_blocks}/{total_blocks} blocks corrupted; {total_frames} frames walked."
             );
             for entry in &failures {
-                line!(w, "  -> {entry}");
+                emit!(w, "  -> {entry}");
             }
         }
         Err(format!(
