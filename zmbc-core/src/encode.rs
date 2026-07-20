@@ -89,10 +89,12 @@ pub fn uses_planar_layout(pf: PixelFormat) -> bool {
 pub fn planarize_pixels(src: &[u8], bppb: usize) -> Vec<u8> {
     let n = src.len() / bppb;
     let mut planes = vec![0u8; n * 3];
+    let (r_plane, rest) = planes.split_at_mut(n);
+    let (g_plane, b_plane) = rest.split_at_mut(n);
     for (i, chunk) in src.chunks_exact(bppb).enumerate() {
-        planes[i] = chunk[2]; // R
-        planes[n + i] = chunk[1]; // G
-        planes[2 * n + i] = chunk[0]; // B
+        r_plane[i] = chunk[2]; // R
+        g_plane[i] = chunk[1]; // G
+        b_plane[i] = chunk[0]; // B
     }
     planes
 }
@@ -767,20 +769,25 @@ impl ZmbzEncoder {
     /// early-abort the entire candidate search the moment we find a valid offset with
     /// a 100% exact match.
     fn best_motion_vector(&self, current: &[u8], bx: u16, by: u16) -> BestMotionDecision {
+        let width_bytes = self.width as usize * self.bppb;
+        let bx_bytes = bx as usize * self.bppb;
+        let mut len = self.bw as usize;
+        if bx as usize + len > self.width as usize {
+            len = self.width as usize - bx as usize;
+        }
+        let len_bytes = len * self.bppb;
+        let cur_base = by as usize * width_bytes + bx_bytes;
+        let bh = self.bh as usize;
+        let height = self.height as usize;
+
         // ── 1) Check current vs prev_frame block at offset (0,0).
         // If the same-location block matches exactly, we can early-return OP_SKIP.
         let mut zero_offset_matches = true;
-        for row in 0..self.bh as usize {
-            if by as usize + row >= self.height as usize {
+        for row in 0..bh {
+            if by as usize + row >= height {
                 break;
             }
-            let cur_off =
-                (by as usize + row) * self.width as usize * self.bppb + bx as usize * self.bppb;
-            let mut len = self.bw as usize;
-            if bx as usize + len > self.width as usize {
-                len = self.width as usize - bx as usize;
-            }
-            let len_bytes = len * self.bppb;
+            let cur_off = cur_base + row * width_bytes;
             if current[cur_off..cur_off + len_bytes]
                 != self.prev_frame[cur_off..cur_off + len_bytes]
             {
@@ -803,6 +810,11 @@ impl ZmbzEncoder {
         // we can stop scanning as soon as we find the first displacement that is 100% identical,
         // and we can also early-abort any candidate check at the first row with mismatching bytes.
         let r = SEARCH_WINDOW_RADIUS as i32;
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let bw_i32 = self.bw as i32;
+        let bh_i32 = self.bh as i32;
+
         for dy in -r..=r {
             for dx in -r..=r {
                 if dx == 0 && dy == 0 {
@@ -810,31 +822,20 @@ impl ZmbzEncoder {
                 }
                 let bx_src = bx as i32 + dx;
                 let by_src = by as i32 + dy;
-                let w = self.width as i32;
-                let h = self.height as i32;
-                if bx_src < 0
-                    || by_src < 0
-                    || bx_src + self.bw as i32 > w
-                    || by_src + self.bh as i32 > h
-                {
+                if bx_src < 0 || by_src < 0 || bx_src + bw_i32 > w || by_src + bh_i32 > h {
                     continue; // source block out of bounds — invalid candidate.
                 }
 
                 // Verify if the displaced block is byte-exact identical to the current block.
                 let mut candidate_matches = true;
-                for row in 0..self.bh as usize {
-                    if by as usize + row >= self.height as usize {
+                let prv_base = by_src as usize * width_bytes + (bx_src as usize * self.bppb);
+
+                for row in 0..bh {
+                    if by as usize + row >= height {
                         break;
                     }
-                    let cur = (by as usize + row) * self.width as usize * self.bppb
-                        + bx as usize * self.bppb;
-                    let prv = (by_src as usize + row) * self.width as usize * self.bppb
-                        + bx_src as usize * self.bppb;
-                    let mut len = self.bw as usize;
-                    if bx as usize + len > self.width as usize {
-                        len = self.width as usize - bx as usize;
-                    }
-                    let len_bytes = len * self.bppb;
+                    let cur = cur_base + row * width_bytes;
+                    let prv = prv_base + row * width_bytes;
                     if current[cur..cur + len_bytes] != self.prev_frame[prv..prv + len_bytes] {
                         candidate_matches = false;
                         break;

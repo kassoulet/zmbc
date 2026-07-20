@@ -93,10 +93,12 @@ pub fn reverse_sub_filter_plane(plane: &mut [u8], width: usize, height: usize) {
 /// completely eliminating index multiplication bounds checks for target writing.
 pub fn deplanarize_pixels(planes: &[u8], n: usize, bppb: usize) -> Vec<u8> {
     let mut dest = vec![0u8; n * bppb];
+    let (r_plane, rest) = planes.split_at(n);
+    let (g_plane, b_plane) = rest.split_at(n);
     for (i, chunk) in dest.chunks_exact_mut(bppb).enumerate() {
-        let r = planes[i];
-        let g = planes[n + i];
-        let b = planes[2 * n + i];
+        let r = r_plane[i];
+        let g = g_plane[i];
+        let b = b_plane[i];
         chunk[0] = b;
         chunk[1] = g;
         chunk[2] = r;
@@ -576,14 +578,13 @@ impl ZmbzDecoder {
         n_minus_one: u32,
     ) -> Result<Vec<DecodedFrame>, ZmbzError> {
         // Validate uncompressed size does not exceed the absolute physical limit for the frame count
-        let max_possible_gop_uncompressed = (n_minus_one as u64 + 1)
-            .saturating_mul(
-                (self.width as u64)
-                    .saturating_mul(self.height as u64)
-                    .saturating_mul(self.bppb as u64)
-                    .saturating_mul(4)
-                    .saturating_add(769),
-            );
+        let max_possible_gop_uncompressed = (n_minus_one as u64 + 1).saturating_mul(
+            (self.width as u64)
+                .saturating_mul(self.height as u64)
+                .saturating_mul(self.bppb as u64)
+                .saturating_mul(4)
+                .saturating_add(769),
+        );
         if gop_video_uncompressed as u64 > max_possible_gop_uncompressed {
             return Err(ZmbzError::GopInnerByteRangeInvalid {
                 keyframe_decompressed,
@@ -786,14 +787,13 @@ impl<'a> GopStreamDecoder<'a> {
 
         if self.frames_remaining == self.total_frames {
             // Validate uncompressed size does not exceed the absolute physical limit for the frame count
-            let max_possible_gop_uncompressed = (self.total_frames as u64)
-                .saturating_mul(
-                    (self.decoder.width as u64)
-                        .saturating_mul(self.decoder.height as u64)
-                        .saturating_mul(self.decoder.bppb as u64)
-                        .saturating_mul(4)
-                        .saturating_add(769),
-                );
+            let max_possible_gop_uncompressed = (self.total_frames as u64).saturating_mul(
+                (self.decoder.width as u64)
+                    .saturating_mul(self.decoder.height as u64)
+                    .saturating_mul(self.decoder.bppb as u64)
+                    .saturating_mul(4)
+                    .saturating_add(769),
+            );
             if self.decompressed.len() as u64 > max_possible_gop_uncompressed {
                 return Err(ZmbzError::GopInnerByteRangeInvalid {
                     keyframe_decompressed: self.keyframe_decompressed as u32,
@@ -3460,20 +3460,20 @@ mod tests {
         let mut dec = ZmbzDecoder::new(8, 8, 16); // RGB565
         let compressed = zlib_compress(&[0x01; 10]);
         // Declaring a 10MB uncompressed size for an 8x8 single-frame GOP should fail.
-        let result = dec.decode_gop_atomic(
-            &compressed,
-            CompressionType::Zlib,
-            10_000_000,
-            10,
-            0,
-        );
-        assert!(matches!(result, Err(ZmbzError::GopInnerByteRangeInvalid { .. })));
+        let result = dec.decode_gop_atomic(&compressed, CompressionType::Zlib, 10_000_000, 10, 0);
+        assert!(matches!(
+            result,
+            Err(ZmbzError::GopInnerByteRangeInvalid { .. })
+        ));
 
         // Similarly, GopStreamDecoder should fail.
         let decompressed = vec![0x01; 10_000_000];
         let mut dec2 = ZmbzDecoder::new(8, 8, 16);
         let mut stream = GopStreamDecoder::new(&mut dec2, &decompressed, 10, 0);
         let result2 = stream.try_next();
-        assert!(matches!(result2, Err(ZmbzError::GopInnerByteRangeInvalid { .. })));
+        assert!(matches!(
+            result2,
+            Err(ZmbzError::GopInnerByteRangeInvalid { .. })
+        ));
     }
 }
