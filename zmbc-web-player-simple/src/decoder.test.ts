@@ -284,15 +284,19 @@ function makeValidHeaderBuf(): Uint8Array {
   buf[12] = 0x00;
   // Audio channels: 0
   buf[13] = 0x00;
-  // Audio bits per sample: 0 (at offset 31)
+  // Audio bits per sample: 0 (at offset 14)
+  buf[14] = 0x00;
+  // Audio sample rate: 0 (at offset 15)
+  // Framerate num: 60 (at offset 19)
+  buf[19] = 0x3C; buf[20] = 0x00; buf[21] = 0x00; buf[22] = 0x00;
+  // Framerate den: 1 (at offset 23)
+  buf[23] = 0x01; buf[24] = 0x00; buf[25] = 0x00; buf[26] = 0x00;
+  // Flags: 0x00 (at offset 31)
   buf[31] = 0x00;
-  // Audio sample rate: 0
-  // Framerate num: 60 (at offset 18)
-  buf[18] = 0x3C; buf[19] = 0x00; buf[20] = 0x00; buf[21] = 0x00;
-  // Framerate den: 1 (at offset 22)
-  buf[22] = 0x01; buf[23] = 0x00; buf[24] = 0x00; buf[25] = 0x00;
-  // Display Aspect Ratio: 0x00
+  // Display Aspect Ratio: 0x00 (at offset 32)
   buf[32] = 0x00;
+  // Metadata size: 0 (at offset 33)
+  buf[33] = 0x00; buf[34] = 0x00; buf[35] = 0x00; buf[36] = 0x00;
   return buf;
 }
 
@@ -371,14 +375,21 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
     const buf = makeValidHeaderBuf();
     buf[12] = 0x02; // PCM
     buf[13] = 1; // channels
-    buf[31] = 0x00; // bits per sample = 0
+    buf[14] = 0x00; // bits per sample = 0
     expect(() => parseHeader(buf)).toThrow(/audio codec is PCM, but audio bits per sample is 0/);
   });
 
   it("rejects invalid/zero framerate components", () => {
     const buf = makeValidHeaderBuf();
-    buf[18] = 0; buf[19] = 0; buf[20] = 0; buf[21] = 0; // num 0
+    buf[19] = 0; buf[20] = 0; buf[21] = 0; buf[22] = 0; // num 0
     expect(() => parseHeader(buf)).toThrow(/invalid framerate/);
+  });
+
+  it("rejects metadata flag / size mismatch", () => {
+    const buf = makeValidHeaderBuf();
+    buf[31] = 0x02; // set FLAG_METADATA_PRESENT (0x02) on flags byte (offset 31)
+    buf[33] = 0x00; buf[34] = 0x00; buf[35] = 0x00; buf[36] = 0x00; // metadata_size = 0
+    expect(() => parseHeader(buf)).toThrow(/metadata flag \/ size mismatch/);
   });
 
   it("rejects unknown display aspect ratio", () => {

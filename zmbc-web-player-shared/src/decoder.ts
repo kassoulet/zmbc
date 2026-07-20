@@ -87,7 +87,7 @@ type WasmAPI = {
  *  audio_bits_per_sample(1) + display_aspect_ratio(1) + reserved(7). */
 const HEADER_SIZE = 40;
 const TRAILER_SIZE = 16;
-const FOOTER_FLAG_OFFSET = 0x1E;
+const FOOTER_FLAG_OFFSET = 0x1F;
 const FOOTER_FLAG_MASK = 0x01;
 
 /** Per-GOP footer index entry size: 4 bytes (u32 LE keyframe_block_size).
@@ -327,8 +327,8 @@ export class ZmbcRemoteFile {
     }
 
     const audio_channels = dv.getUint8(13);
-    const audio_sample_rate = dv.getUint32(14, true);
-    const audio_bits_per_sample = dv.getUint8(0x1F);
+    const audio_bits_per_sample = dv.getUint8(14);
+    const audio_sample_rate = dv.getUint32(15, true);
     if (audio_codec === 0x00) {
       if (audio_channels !== 0 || audio_sample_rate !== 0 || audio_bits_per_sample !== 0) {
         throw new Error(`audio codec is None, but audio params are nonzero: ${audio_channels} ch, ${audio_sample_rate} Hz, ${audio_bits_per_sample} bit`);
@@ -338,15 +338,23 @@ export class ZmbcRemoteFile {
       throw new Error("audio codec is PCM, but audio bits per sample is 0");
     }
 
-    const framerate_num = dv.getUint32(18, true);
-    const framerate_den = dv.getUint32(22, true);
+    const framerate_num = dv.getUint32(19, true);
+    const framerate_den = dv.getUint32(23, true);
     if (framerate_num === 0 || framerate_den === 0) {
       throw new Error(`invalid framerate: ${framerate_num}/${framerate_den} (num and den must be > 0)`);
     }
 
-    const display_aspect_ratio = dv.getUint8(0x20);
+    const flags = dv.getUint8(31);
+    const display_aspect_ratio = dv.getUint8(32);
     if (display_aspect_ratio !== 0x00 && display_aspect_ratio !== 0x01) {
       throw new Error(`unknown display aspect ratio: 0x${display_aspect_ratio.toString(16).toUpperCase()} (expected PAR_SQUARE=0x00 or PAR_4_3=0x01)`);
+    }
+
+    // Client-side security validation: verify metadata flag / size consistency.
+    const metadata_size = dv.getUint32(33, true);
+    const has_meta = (flags & 0x02) !== 0;
+    if (has_meta !== (metadata_size > 0)) {
+      throw new Error(`metadata flag / size mismatch: has_meta=${has_meta}, metadata_size=${metadata_size}`);
     }
 
     return {
@@ -360,8 +368,8 @@ export class ZmbcRemoteFile {
       audio_channels,
       audio_sample_rate,
       audio_bits_per_sample,
-      flags: dv.getUint8(0x1E),
-      frame_count: dv.getUint32(26, true),
+      flags,
+      frame_count: dv.getUint32(27, true),
       display_aspect_ratio,
     };
   }
