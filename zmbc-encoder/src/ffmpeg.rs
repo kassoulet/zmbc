@@ -530,6 +530,41 @@ pub(crate) fn spawn_ffmpeg_to_pcm(
     Ok(())
 }
 
+/// Probe an external audio file for its sample rate, channel count, and
+/// duration in seconds. Uses ffprobe to query the first audio stream.
+pub(crate) fn probe_external_audio(audio_path: &str) -> Result<(u32, u8, f64), String> {
+    // Probe sample rate + channels.
+    let (has_audio, sample_rate, channels) = ffprobe_audio_params(audio_path)?;
+    if !has_audio {
+        return Err(format!(
+            "external audio file '{audio_path}' has no detectable audio stream"
+        ));
+    }
+
+    // Probe duration via format=duration.
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(audio_path)
+        .output()
+        .map_err(|e| format!("failed to spawn ffprobe (external audio): {e}"))?;
+
+    let duration: f64 = if out.status.success() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.trim().parse().unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
+    Ok((sample_rate, channels, duration))
+}
+
 /// Encode raw PCM s16le data to an Ogg Opus stream at the given bitrate.
 /// Writes PCM to a temp WAV file, runs ffmpeg's libopus encoder with
 /// the Ogg muxer (`-f ogg`), and returns the encoded Ogg Opus bytes.

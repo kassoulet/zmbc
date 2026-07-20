@@ -97,11 +97,11 @@ use std::time::Instant;
 
 use zmbc_core::{AudioCodec, CompressionType, GopBlock, PixelFormat, HEADER_SIZE};
 
-use crate::audio::extract_per_frame_flac;
+use crate::audio::{extract_per_frame_audio_from_file, extract_per_frame_flac};
 use crate::encode_one_gop::encode_one_gop;
 use crate::ffmpeg::{
     detect_raw_frame_layout, extract_pal8_palette_raw, ffprobe_video,
-    pixel_format_to_ffmpeg_pix_arg,
+    pixel_format_to_ffmpeg_pix_arg, probe_external_audio,
 };
 use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
 use crate::pack::{effective_audio_sample_rate, keyframe_interval_frames};
@@ -118,6 +118,7 @@ use crate::validation::{detect_zoom, validate_concat_inputs, validate_reencode_t
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_encode_from_video(
     video_paths: &[String],
+    external_audio: Option<&str>,
     output_path: &str,
     mode: u8,
     no_audio: bool,
@@ -160,6 +161,45 @@ pub(crate) fn run_encode_from_video(
         );
         probes.push(probe);
     }
+
+    // ── 1.5 External audio probe (before concat validation) ────────
+    // When an external audio file is provided, probe its params and
+    // normalise all video probes to match, so audio uniformity checks
+    // in `validate_concat_inputs` pass regardless of per-video audio
+    // differences. The external audio completely replaces the video's
+    // embedded audio tracks.
+    let external_audio_params: Option<(u32, u8, f64)> = if let Some(audio_path) = external_audio {
+        let (sr, ch, dur) = probe_external_audio(audio_path)?;
+
+        // Duration validation: total video duration must match
+        // external audio duration within 1 second.
+        let total_video_dur: f64 = probes.iter().map(|p| p.duration_secs).sum();
+        if total_video_dur > 0.0 && dur > 0.0 {
+            let diff = (total_video_dur - dur).abs();
+            if diff > 1.0 {
+                return Err(format!(
+                    "external audio duration ({dur:.2}s) differs from total video \
+                         duration ({total_video_dur:.2}s) by {diff:.2}s (max 1.0s allowed)"
+                ));
+            }
+        }
+
+        eprintln!(
+            "[zmbc-encoder] external audio: {audio_path} ({} Hz, {} ch, {:.2}s)",
+            sr, ch, dur
+        );
+
+        // Normalise all probes to the external audio's params so
+        // `validate_concat_inputs` doesn't reject on audio mismatches.
+        for p in &mut probes {
+            p.has_audio = true;
+            p.audio_sample_rate = sr;
+            p.audio_channels = ch;
+        }
+        Some((sr, ch, dur))
+    } else {
+        None
+    };
 
     // Validate uniformity across inputs (fail fast on strict mode;
     // relaxed to a stderr warning on `--loose-concat` so per-input
@@ -263,7 +303,12 @@ pub(crate) fn run_encode_from_video(
     }
 
     // ── 3. Audio codec ────────────────────────────────────────────────
-    let audio_codec = if no_audio || !probe.has_audio {
+    let audio_codec = if external_audio_params.is_some() {
+        // External audio overrides per-video audio — always use the
+        // user's requested codec regardless of whether any video has
+        // an audio track.
+        audio_codec
+    } else if no_audio || !probe.has_audio {
         AudioCodec::None
     } else {
         audio_codec
@@ -302,7 +347,24 @@ pub(crate) fn run_encode_from_video(
     // with the per-frame video producer), but orthogonal to the
     // video memory bomb and not the bottleneck. Lift this in a
     // follow-up PR if a real capture blows up on audio RSS.
-    let audio_slices: Vec<Vec<u8>> = if crate::audio_codec_has_audio(audio_codec) {
+    let audio_slices: Vec<Vec<u8>> = if let Some(audio_path) = external_audio {
+        // External audio: extract once from the external file and use
+        // the same slices for all video frames. The framerate comes
+        // from the video (this determines how PCM samples are divided
+        // into per-frame slices), but the audio params (sample_rate /
+        // channels) come from the external file.
+        let (sr, ch, _) = external_audio_params.unwrap();
+        eprintln!(
+            "[zmbc-encoder] extracting per-frame FLAC audio from external file: {audio_path}"
+        );
+        let slices =
+            extract_per_frame_audio_from_file(audio_path, probe.framerate, staging.path(), sr, ch)?;
+        eprintln!(
+            "[zmbc-encoder] audio: {} FLAC slices encoded from external file",
+            slices.len()
+        );
+        slices
+    } else if crate::audio_codec_has_audio(audio_codec) {
         eprintln!("[zmbc-encoder] extracting per-frame FLAC audio");
         let mut all_slices = Vec::new();
         for video_path in video_paths {

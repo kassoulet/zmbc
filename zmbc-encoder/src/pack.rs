@@ -89,6 +89,7 @@ pub(crate) fn run_encode_dispatch(
     from_video: &[String],
     input: Option<&str>,
     audio: Option<&str>,
+    external_audio: Option<&str>,
     output: &str,
     width: Option<u16>,
     height: Option<u16>,
@@ -117,11 +118,18 @@ pub(crate) fn run_encode_dispatch(
     let emit_footer = !no_footer_index;
 
     if !from_video.is_empty() {
+        if external_audio.is_some() {
+            eprintln!(
+                "[zmbc-encoder] --external-audio {} will replace all per-video audio tracks",
+                external_audio.unwrap()
+            );
+        }
         // streaming-only encode-path consolidation: the streaming path is the only `--from-video`
         // path; the legacy in-memory one was deleted together with the
         // `--streaming` CLI flag.
         streaming::run_encode_from_video(
             from_video,
+            external_audio,
             output,
             mode,
             no_audio,

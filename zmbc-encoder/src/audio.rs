@@ -70,6 +70,22 @@ pub(crate) fn encode_pcm_to_flac(
     Ok(sink.into_inner())
 }
 
+/// Extract per-frame FLAC audio slices from an external audio file.
+///
+/// This is a thin wrapper around [`extract_per_frame_flac`] that accepts an
+/// audio file path (any format ffmpeg can decode) instead of a video path.
+/// The underlying ffmpeg invocation uses `-vn` (no video) so audio-only
+/// inputs work identically.
+pub(crate) fn extract_per_frame_audio_from_file(
+    audio_path: &str,
+    fr: Framerate,
+    out_dir: &Path,
+    sample_rate: u32,
+    channels: u8,
+) -> Result<Vec<Vec<u8>>, String> {
+    extract_per_frame_flac(audio_path, fr, out_dir, sample_rate, channels)
+}
+
 pub(crate) fn extract_per_frame_flac(
     video_path: &str,
     fr: Framerate,

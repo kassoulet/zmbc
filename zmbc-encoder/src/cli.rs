@@ -76,6 +76,21 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "FMT", conflicts_with = "from_video")]
         pixel_format: Option<String>,
 
+        /// Path to an external audio file. When set, the audio track from
+        /// the video source(s) is replaced by this file. Audio is extracted
+        /// via ffmpeg and sliced into per-frame PCM segments matching the
+        /// video's framerate. Duration must match the total video duration
+        /// within 1 second, or encoding fails. Works with single and
+        /// multi-input `--from-video` encodes. Mutually exclusive with
+        /// `--no-audio`. Requires `--from-video`.
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with = "no_audio",
+            requires = "from_video"
+        )]
+        external_audio: Option<String>,
+
         /// Suppress audio extraction when using `--from-video`.
         #[arg(long)]
         no_audio: bool,
