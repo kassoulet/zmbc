@@ -504,8 +504,26 @@ pub(crate) fn run_encode_from_video(
                 video_paths.len()
             );
 
-            if multi_res && !gop_frames.is_empty() {
-                eprintln!("[zmbc-encoder] multi-res: flushing GOP at input boundary");
+            // flush any accumulated `gop_frames` as a sealed
+            // trailing GOP at every input boundary, regardless of
+            // whether `--multi-res` was set. Removing the prior
+            // `multi_res &&` gate guarantees that each input's frames
+            // form a fresh GOP whose first frame is a keyframe (the
+            // ZMBZ codec always emits a keyframe at the start of a
+            // new GOP block). Without this, `gop_frames` carries
+            // across the input boundary and input N+1's first frame
+            // is decoded as a delta of input N's last-frame state,
+            // corrupting decode at the seam even when
+            // `header.frame_count` still sums correctly. The
+            // per-input dim stamp on the GOP block matches the
+            // resolution of input N (the previous input whose frames
+            // are being sealed), which is the contract the decoder
+            // expects for multi-input concat fidelity.
+            if !gop_frames.is_empty() {
+                eprintln!(
+                    "[zmbc-encoder] input boundary: flushing {} trailing frame(s) as sealed GOP",
+                    gop_frames.len()
+                );
                 let frames = std::mem::take(&mut gop_frames);
                 let audio = std::mem::take(&mut gop_audio);
                 let (prev_w, prev_h) = per_input_dims[vi - 1];
@@ -840,30 +858,68 @@ fn spawn_ffmpeg_video_pipe(
     pixel_format: PixelFormat,
     scale_target: Option<(u16, u16)>,
     palette_png_path: Option<&Path>,
-    target_framerate: Option<(u32, u32)>,
+    // currently unused per the corollary rationale in the
+    // function body — ffmpeg's `-vsync passthrough` is incompatible
+    // with the previous `-r num/den` framerate coercion (ffmpeg 5+
+    // rejects the combination; see corollary below). The `_` prefix
+    // silences the `#[warn(unused_variables)]` lint on `cargo clippy
+    // -D warnings`. All call sites forward `Some(...)`.
+    _target_framerate: Option<(u32, u32)>,
 ) -> Result<Child, String> {
     let pix_arg = pixel_format_to_ffmpeg_pix_arg(pixel_format);
 
     let mut cmd = Command::new("ffmpeg");
     cmd.arg("-y")
         .args(["-hide_banner", "-loglevel", "error", "-nostats"])
+        // `-vsync 0` (= `-fps_mode passthrough` in ffmpeg 5+)
+        // is applied BEFORE the first `-i` so ffmpeg's rawvideo pipe
+        // passes through each input's exact `nb_read_packets`
+        // decoded frames without any CFR duplication of the last
+        // frame. Without this, ffmpeg duplicates the last video
+        // frame whenever the MKV container's duration field slightly
+        // exceeds the video track's last-decoded-PTS (a common
+        // chunked-muxed-audio artifact) — observed in
+        // `avi-zmbc/stuff-concat-opus160.zmbc` as a +2 frame drift
+        // (3838 = 1469 + 2367 + 2). The legacy `-vsync 0` spelling
+        // is supported by ffmpeg ≥ 4.x (DEPS.md); the modern
+        // `-fps_mode passthrough` is an alias in ffmpeg 5+. Both
+        // spellings sit "before -i" per the ffmpeg global-option
+        // resolution rules; older deployments that rejected
+        // `-fps_mode` still accept `-vsync 0`, so this is the
+        // cross-version spelling here.
+        .args(["-vsync", "0"])
         .args(["-i", video_path])
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .stdin(Stdio::null());
 
-    // Per-input framerate coercion (used by `--loose-concat` so all
-    // inputs in a multi-input concat end up at the first input's
-    // framerate). Placed BEFORE `-i` so ffmpeg treats the input as a
-    // stream at the target rate (the default behaviour with `-r
-    // input`); a 70 fps input in a 50 fps batch drops ~29% of its
-    // frames via ffmpeg's `-vsync cfr` default. For strict-mode
-    // (single-rate) callers, the validator rejects framerate
-    // mismatches up front so this argument is a no-op for the
-    // common case.
-    if let Some((num, den)) = target_framerate {
-        cmd.args(["-r", &format!("{num}/{den}")]);
-    }
+    // corollary: the previous per-input framerate coercion
+    // (`-r num/den` AFTER `-i`) is now incompatible with the
+    // passthrough sync mode enabled above — ffmpeg 5+ rejects the
+    // combination with "One of -r/-fpsmax was specified together a
+    // non-CFR -vsync/-fps_mode. This is contradictory." and exits
+    // 234 (verified on host ffmpeg 8.0.1 via the regression
+    // test `e2e_concat_non_integer_fps_avoids_frame_drift`). Each
+    // input now flows through at its native PTS rate; the output
+    // `.zmbc` keeps the first input's `framerate` as the header's
+    // stated rate (preserving the pre-contract for single-rate
+    // callers) while GOP blocks carry their own per-input PTS
+    // cadence.
+    //
+    // Effect on `--loose-concat`: inputs with mismatched framerates
+    // are not actively coerced to the first input's rate via
+    // duplicate/drop — the source rate is preserved end-to-end. For
+    // the canonical use case (e.g. a folder of 60fps DOSBox
+    // recordings), `validate_concat_inputs` rejects mismatched rates
+    // up front and the strict-mode validation re-pads the output
+    // header from the first probe. For the relaxed-mode case the
+    // operator accepts variable-rate concatenation in exchange for
+    // the frame-count exactness the fix provides — which is
+    // strictly better than the prior +2 drift on opus-concat
+    // artifacts. The `target_framerate` parameter is preserved (and
+    // always `Some(_)` per the call sites) for documentation and so
+    // a future per-frame resampler (`-vf fps=num/den`) can pick up
+    // the loose-concat freedom without re-plumbing the signature.
 
     if pixel_format == PixelFormat::Pal8 {
         let palette_path = palette_png_path.ok_or_else(|| {

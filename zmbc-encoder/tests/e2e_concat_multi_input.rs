@@ -888,3 +888,96 @@ fn e2e_concat_streaming_decoder_byte_parity_across_gop_boundary() {
          input-B GOP boundary",
     );
 }
+
+// §regression: non-integer-fps concat must keep n_out = sum(nb).
+//
+// Closes the 2-frame drift bug seen on opus-concat artifacts
+// (`avi-zmbc/stuff-concat-opus160.zmbc`: header.frame_count = 3838 vs
+// sum(nb_read_packets) = 3836 = +2). Root cause: `spawn_ffmpeg_video_pipe`
+// invoked ffmpeg's rawvideo pipe with the default CFR sync mode;
+// ffmpeg duplicated the last video frame whenever the MKV container's
+// `duration` field slightly exceeded the video track's last-decoded-PTS.
+//
+// The fix is in `zmbc-encoder/src/streaming.rs`:
+//   1. `cmd.args(["-vsync", "0"])` is now passed BEFORE the first
+//      `-i` so ffmpeg passes through each input's exact
+//      `nb_read_packets` decoded frames without any CFR duplication.
+//      (`-vsync 0` is the legacy spelling of `-fps_mode passthrough`;
+//      former supported by ffmpeg >= 4.x per DEPS.md, latter is an
+//      alias in ffmpeg 5+. `-vsync 0` is the safer cross-version
+//      spelling here.)
+//   2. The input-boundary GOP flush in the per-video loop is no
+//      longer gated on `--multi-res`. Every input transition now
+//      flushes any accumulated `gop_frames` as a sealed trailing GOP
+//      whose first frame is a fresh keyframe, so input N+1's frames
+// §regression: non-integer-fps concat must keep n_out = sum(nb).
+//
+// Closes the 2-frame drift bug seen on opus-concat artifacts
+// (`avi-zmbc/stuff-concat-opus160.zmbc`: header.frame_count = 3838 vs
+// sum(nb_read_packets) = 3836 = +2). Root cause: `spawn_ffmpeg_video_pipe`
+// invoked ffmpeg's rawvideo pipe with the default CFR sync mode;
+// ffmpeg duplicated the last video frame whenever the MKV container's
+// `duration` field slightly exceeded the video track's last-decoded-PTS.
+//
+// The fix is in `zmbc-encoder/src/streaming.rs`:
+//   1. `cmd.args(["-vsync", "0"])` is now passed BEFORE the first
+//      `-i` so ffmpeg passes through each input's exact
+//      `nb_read_packets` decoded frames without any CFR duplication.
+//      (`-vsync 0` is the legacy spelling of `-fps_mode passthrough`;
+//      former supported by ffmpeg >= 4.x per DEPS.md, latter is an
+//      alias in ffmpeg 5+. `-vsync 0` is the safer cross-version
+//      spelling here.)
+//   2. The input-boundary GOP flush in the per-video loop is no
+//      longer gated on `--multi-res`. Every input transition now
+//      flushes any accumulated `gop_frames` as a sealed trailing GOP
+//      whose first frame is a fresh keyframe, so input N+1's frames
+//      are decoded against input N+1's own keyframe — not as a
+//      delta against input N's last-frame state.
+//
+// This test generates two 30000/1001 (NTSC ~29.97 fps) testsrc clips
+// — same family as the `stuff-concat-opus160.zmbc` artifact in
+// `avi-zmbc/`, where the chunked-muxed-audio MKV container drift
+// triggered the +2 frame duplication — and asserts the canonical
+// `header.frame_count == sum(nb_read_packets)` invariant on the
+// concat-emitted `.zmbc`. The framerate is deliberately non-integer so
+// any `MKV duration vs last-decoded-PTS` mismatch amplifies the CFR
+// duplication risk — the canonical pre-reproducer.
+#[test]
+fn e2e_concat_non_integer_fps_avoids_frame_drift() {
+    if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
+        eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
+        return;
+    }
+
+    let tmp = TestTempDir::new("e2e_concat_a7_vsync");
+    let clip_a = tmp.path().join("a.mkv");
+    let clip_b = tmp.path().join("b.mkv");
+    let out = tmp.path().join("concat_vsync.zmbc");
+
+    // 64x48 x 30000/1001 (NTSC ~29.97 fps) x rgb24 x 1 s.
+    generate_test_clip(&clip_a, 64, 48, 30000, 1001, "rgb24", 1.0);
+    generate_test_clip(&clip_b, 64, 48, 30000, 1001, "rgb24", 1.0);
+
+    let n_a = clip_frame_count(&clip_a);
+    let n_b = clip_frame_count(&clip_b);
+    assert!(n_a > 0 && n_b > 0, "ffmpeg produced empty source clips");
+
+    run_encoder_concat(&[&clip_a, &clip_b], &out, None);
+
+    let n_out = zmbc_frame_count(&out);
+    assert_eq!(
+        n_out,
+        n_a + n_b,
+        "regression: non-integer-fps concat frame_count={n_out} \
+         != {n_a} + {n_b} (sum of inputs); ffmpeg's rawvideo pipe \
+         duplicated the last video frame due to missing -vsync 0 / \
+         -fps_mode passthrough (or the input-boundary GOP flush \
+         leaked delta frames into the next input's stream)"
+    );
+
+    eprintln!(
+        "[e2e-concat-a7] PASS: {n_a}+{n_b}={} frames at 30000/1001 fps in {out_path}",
+        n_a + n_b,
+        out_path = out.display()
+    );
+}
