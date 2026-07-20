@@ -753,7 +753,8 @@ impl AudioEngine {
     }
     pub(crate) fn channels(&self) -> u16 {
         self.channels
-    }    pub(crate) fn buffer_fill(&self) -> f64 {
+    }
+    pub(crate) fn buffer_fill(&self) -> f64 {
         let len = self.buffer.lock().expect("audio fill mutex poisoned").len();
         len as f64 / self.buffer_cap.max(1) as f64
     }

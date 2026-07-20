@@ -150,9 +150,8 @@ impl PlayerApp {
                 let total_video: usize = self.frames.iter().map(|f| f.video_payload().len()).sum();
                 let total_audio: usize = self.frames.iter().map(|f| f.audio_payload().len()).sum();
                 let total = total_video + total_audio;
-                let raw_per_frame = self.width as usize
-                    * self.height as usize
-                    * bpp_bytes(self.bpp);
+                let raw_per_frame =
+                    self.width as usize * self.height as usize * bpp_bytes(self.bpp);
                 let total_raw = raw_per_frame * self.frame_count as usize;
 
                 ui.label(format!("Total frames:     {}", self.frame_count));
@@ -223,9 +222,7 @@ impl PlayerApp {
                 ui.heading("Decoder Scratch");
                 let scratch_bytes = self.decoder.prev_frame_capacity();
                 let scratch_kib = scratch_bytes as f64 / 1024.0;
-                let per_frame = self.width as usize
-                    * self.height as usize
-                    * bpp_bytes(self.bpp);
+                let per_frame = self.width as usize * self.height as usize * bpp_bytes(self.bpp);
                 ui.label(format!(
                     "ZmbzDecoder.prev_frame: {} bytes ({:.1} KiB)",
                     scratch_bytes, scratch_kib

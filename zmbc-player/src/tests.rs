@@ -1029,7 +1029,11 @@ fn player_app_upload_uses_per_gop_dimensions() {
 #[test]
 fn gop_cache_hit_rate_zero_when_no_events() {
     let cache = GopCache::new();
-    assert_eq!(cache.hit_rate(), 0.0, "no events yet → 0.0 (no NaN guard needed)");
+    assert_eq!(
+        cache.hit_rate(),
+        0.0,
+        "no events yet → 0.0 (no NaN guard needed)"
+    );
 }
 
 #[test]
@@ -1037,21 +1041,18 @@ fn gop_cache_hit_rate_recomputes_after_each_event() {
     let mut cache = GopCache::new();
     cache.hits = 3;
     cache.misses = 1;
-    assert!(
-        (cache.hit_rate() - 0.75).abs() < 1e-9,
-        "3 / (3+1) = 0.75"
-    );
+    assert!((cache.hit_rate() - 0.75).abs() < 1e-9, "3 / (3+1) = 0.75");
     cache.misses = 2;
-    assert!(
-        (cache.hit_rate() - 0.6).abs() < 1e-9,
-        "3 / (3+2) = 0.6"
-    );
+    assert!((cache.hit_rate() - 0.6).abs() < 1e-9, "3 / (3+2) = 0.6");
 }
 
 #[test]
 fn gop_cache_is_prefetching_false_when_no_handle() {
     let cache = GopCache::new();
-    assert!(!cache.is_prefetching(), "fresh cache has no in-flight decode");
+    assert!(
+        !cache.is_prefetching(),
+        "fresh cache has no in-flight decode"
+    );
 }
 
 #[test]

@@ -1337,11 +1337,7 @@ mod tests {
         assert_eq!(bpp_bytes(8), 1, "pal8 → 1 byte/pixel");
         assert_eq!(bpp_bytes(15), 2, "RGB555 → 2 bytes/pixel (packed)");
         assert_eq!(bpp_bytes(16), 2, "RGB565 → 2 bytes/pixel (packed)");
-        assert_eq!(
-            bpp_bytes(24),
-            3,
-            "RGB888 → 3 bytes/pixel (planar keyframe)"
-        );
+        assert_eq!(bpp_bytes(24), 3, "RGB888 → 3 bytes/pixel (planar keyframe)");
         assert_eq!(
             bpp_bytes(32),
             4,
