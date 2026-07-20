@@ -108,8 +108,8 @@ block
 
   block
     columns 2
-    db21("astral_006")
-    db22("13 MB → 11 MB")
+    db23("astral_006")
+    db24("13 MB → 11 MB")
   end
 
   block
