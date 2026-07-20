@@ -52,6 +52,56 @@ The result is smaller, streamable, and **100% pixel-perfect**.
 Why a custom container beats Matroska / MP4 / AVI for this use case is
 argued in [`docs/FORMAT.md`](./docs/FORMAT.md).
 
+#### Compression benchmarks
+
+Full per-fixture data, tables and a Mermaid chart are in
+[`docs/COMPRESSION_BENCHMARK.md`](./docs/COMPRESSION_BENCHMARK.md).
+The following conclusions come from running 18 legacy demoscene and DOS
+captures through both encoding modes at `--keyframe-interval 256`.
+All files are lossless — bit-identical to the source.
+
+> **ZMBV vs. ZMBZ:** the legacy `ZMBV` codec (DOSBox) used a stateful
+> zlib decoder inside an `.avi` container. The modern `ZMBZ` codec
+> keeps zlib as an option (mode 0, the closest proxy for the legacy
+> codec's compression) alongside zstd (mode 1). All `.zmbc` files in
+> this benchmark use the `ZMBZ` codec.
+
+**Zstd vs. zlib (video codec)** — mode 1 (zstd) produces files ~25%
+smaller than mode 0 (zlib) by weighted average (617 → 464 MiB across
+all 18 captures). The most dramatic gains are on high-motion XRGB8888
+captures where zstd's dictionary-based compression and the `SUB` planar
+pre-filter have the most data to exploit (drift_002: −93 %, drift_001:
+−85 %). Pal8 captures with large flat colour regions (1337, andropolis)
+see smaller gains (~14–17 %) because zlib already compresses them
+efficiently.
+
+**FLAC vs. Opus (audio codec)** — switching from FLAC to Opus at 160 kbps
+reduces the audio payload by 72–86 %, translating to significant total
+file-size savings on audio-heavy captures where the audio track dominates
+(e.g. 1337: 96 MB FLAC → 25 MB Opus, −74 %). Video payload is identical
+between the two variants (both use zstd mode 1).
+
+**RAW ZMBV-in-AVI vs. repack (legacy pipeline)** — the
+`scripts/zmbv-repack.sh` helper converts the original DOSBox ZMBV-in-AVI
+captures into Matroska+FLAC containers with max-level zlib re-compression.
+Total size drops from 2.1 GB to 769 MB (−64 %), driven by the largest
+captures (xtal_004: 495 → 67 MiB, dope_003: 452 → 89 MiB). 
+The repack is a convenience for standard-tool compatibility; 
+the `.zmbc` pipeline is the recommended path.
+
+**Key takeaways:**
+
+- **Zstd (mode 1) is the recommended default.** Weighted average 25 %
+  space saving over zlib with nearly identical decode speed and memory
+  footprint.
+- **Opus is worth it when audio dominates.** FLAC is the default for
+  archival integrity; `--audio-codec opus --opus-bitrate 160` cuts audio
+  to a quarter for transparent-quality speech/music alongside
+  lossless video.
+- **Savings vary by content.** High-motion XRGB8888 captures see the
+  biggest mode-1 gains; Pal8 captures with large flat colour regions
+  benefit less because zlib already compresses them efficiently.
+
 ## Goals & non-goals
 
 **Goals:**
@@ -289,6 +339,7 @@ Matroska (AVI cannot carry FLAC).
 | [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | System design, crate graph, pipelines |
 | [`docs/ROADMAP.md`](./docs/ROADMAP.md) | Prioritized open items + audit trail |
 | [`docs/TESTS.md`](./docs/TESTS.md) | Test catalogue and how to run it |
+| [`docs/COMPRESSION_BENCHMARK.md`](./docs/COMPRESSION_BENCHMARK.md) | kf256 compression benchmarks (zstd vs. zlib, FLAC vs. Opus, raw vs. repack) |
 | [`SPEC.md`](./SPEC.md) | Project objective and requirements |
 | [`CHANGELOG.md`](./CHANGELOG.md) | Notable changes per release |
 | [`VERSIONING.md`](./VERSIONING.md) | SemVer policy, crate vs. wire-format versions |
