@@ -36,88 +36,21 @@ See [`README.md`](../README.md) for the condensed takeaways.
 | women\_007 | 11,634 | 320×240 | RGB565 | 64 MB | 48 MB | 25% |
 
 ```mermaid
-block
-  columns 3
-  A["m0 (zlib) vs m1 (zstd) — total size by fixture"]:2
-
-  block
-    columns 2
-    db1("astral_001")
-    db2("52 KB → 26 KB")
+flowchart LR
+  subgraph S["m0 (zlib) vs m1 (zstd) — size comparison"]
+    direction TB
+    A["astral_001: 52 KB → 26 KB"]
+    B["drift_002: 2.5 MB → 176 KB"]
+    C["no_001: 343 KB → 115 KB"]
+    D["dope_003: 103 MB → 73 MB"]
+    E["drift_001: 34 MB → 20 MB"]
+    F["stuff: 74 MB → 47 MB"]
+    G["1337: 123 MB → 106 MB"]
+    H["the-wild-bunch: 45 MB → 37 MB"]
+    I["women_007: 64 MB → 48 MB"]
+    J["xtal_004: 46 MB → 34 MB"]
   end
-
-  block
-    columns 2
-    db3("drift_002")
-    db4("2.5 MB → 176 KB")
-  end
-
-  block
-    columns 2
-    db5("no_001")
-    db6("343 KB → 115 KB")
-  end
-
-  block
-    columns 2
-    db7("dope_003")
-    db8("103 MB → 73 MB")
-  end
-
-  block
-    columns 2
-    db9("drift_001")
-    db10("34 MB → 20 MB")
-  end
-
-  block
-    columns 2
-    db11("stuff")
-    db12("74 MB → 47 MB")
-  end
-
-  block
-    columns 2
-    db13("1337")
-    db14("123 MB → 106 MB")
-  end
-
-  block
-    columns 2
-    db15("the-wild-bunch")
-    db16("45 MB → 37 MB")
-  end
-
-  block
-    columns 2
-    db17("women_007")
-    db18("64 MB → 48 MB")
-  end
-
-  block
-    columns 2
-    db19("xtal_004")
-    db20("46 MB → 34 MB")
-  end
-
-  block
-    columns 2
-    db21("andropolis")
-    db22("50 MB → 42 MB")
-  end
-
-  block
-    columns 2
-    db23("astral_006")
-    db24("13 MB → 11 MB")
-  end
-
-  block
-    columns 2
-    db25("Weighted avg")
-    db26("617 MiB → 464 MiB (−25%)")
-  end
-end
+  style S fill:#f0f4ff,stroke:#4a78c8
 ```
 
 *12 of 14 table fixtures shown; astral_005 (−29%) and no_004 (−28%) follow the same pattern.*
