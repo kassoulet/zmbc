@@ -118,10 +118,10 @@ pub(crate) fn run_encode_dispatch(
     let emit_footer = !no_footer_index;
 
     if !from_video.is_empty() {
-        if external_audio.is_some() {
+        if let Some(ea) = external_audio {
             eprintln!(
                 "[zmbc-encoder] --external-audio {} will replace all per-video audio tracks",
-                external_audio.unwrap()
+                ea
             );
         }
         // streaming-only encode-path consolidation: the streaming path is the only `--from-video`

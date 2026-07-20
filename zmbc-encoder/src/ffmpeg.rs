@@ -356,6 +356,7 @@ pub(crate) fn extract_pal8_palette_raw(
 /// emitted against the old palette now reference the new sorted one.
 /// Lossless: each input index maps to exactly one output index.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn remap_pal8_indices_in_place(frame: &mut [u8], old_to_new: &[u8; 256]) {
     for byte in frame.iter_mut() {
         *byte = old_to_new[*byte as usize];
@@ -381,6 +382,7 @@ pub(crate) fn remap_pal8_indices_in_place(frame: &mut [u8], old_to_new: &[u8; 25
 /// pixels at the bottom-right of every decoded frame, with the leading
 /// 1024 pixels missing — the user-visible fingerprint of the bug.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn split_raw_frames(
     data: &[u8],
     frame_size: usize,
