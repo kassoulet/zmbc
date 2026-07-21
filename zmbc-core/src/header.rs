@@ -49,11 +49,14 @@ pub const FLAG_FOOTER_INDEX_PRESENT: u8 = 0x01;
 /// Header flag bit 1 — metadata block present between index and trailer.
 pub const FLAG_METADATA_PRESENT: u8 = 0x02;
 
-// Bit 2 (0x04) is intentionally unallocated — an earlier draft of §6.34
-// (per-GOP dimensions, `zmbc-core/src/gop_block.rs`) proposed gating
-// `gop_width`/`gop_height`/`gop_par` behind a bit here. That gating was
-// never implemented; those fields ship unconditionally. See
-// `docs/ROADMAP.md` §6.34/§6.35 for the corrected history.
+/// Header flag bit 2 — per-GOP variant data is present in this file
+/// (e.g. multi-resolution via `--multi-res`, per-GOP framerate/audio via
+/// §6.35). Decoders can check this bit in O(1) at header read time to
+/// determine whether per-GOP dimensions/framerates/audio params may vary
+/// across GOPs, without walking every GOP block. See
+/// [`HeaderFlags::has_per_gop_variants`] for the OR-disjunction that also
+/// catches §6.35 bits 3/4.
+pub const FLAG_HAS_PER_GOP_VARIANTS: u8 = 0x04;
 
 /// Header flag bit 3 — §6.35: this GOP's `GopTimeAudio` block carries
 /// meaningful per-GOP framerate values, audited by `verify`. See
@@ -312,6 +315,25 @@ impl HeaderFlags {
             Self(self.0 | FLAG_PER_GOP_AUDIO)
         } else {
             Self(self.0 & !FLAG_PER_GOP_AUDIO)
+        }
+    }
+    /// return true if any per-GOP variant data is present in this
+    /// file. This is an OR-disjunction:
+    /// - Bit 2 (`FLAG_HAS_PER_GOP_VARIANTS`) is the explicit signal set
+    ///   by the encoder when `--multi-res` (or any future variant flow)
+    ///   produces per-GOP dims that differ from the header.
+    /// - Bits 3/4 (`FLAG_PER_GOP_FRAMERATE` / `FLAG_PER_GOP_AUDIO`) also
+    ///   imply per-GOP variant data is present (§6.35).
+    pub fn has_per_gop_variants(self) -> bool {
+        (self.0 & FLAG_HAS_PER_GOP_VARIANTS) != 0
+            || self.has_per_gop_framerate()
+            || self.has_per_gop_audio()
+    }
+    pub fn with_per_gop_variants(self, on: bool) -> Self {
+        if on {
+            Self(self.0 | FLAG_HAS_PER_GOP_VARIANTS)
+        } else {
+            Self(self.0 & !FLAG_HAS_PER_GOP_VARIANTS)
         }
     }
     /// §6.35 interpretation (A): the 15-byte [`crate::gop_block::GopTimeAudio`]
@@ -1123,5 +1145,53 @@ mod tests {
         assert!(!f.has_footer_index());
         let f = HeaderFlags::FOOTER_PRESENT;
         assert!(f.has_footer_index());
+    }
+
+    // ── per-GOP variants flag ────────────────────────────────────
+
+    #[test]
+    fn flag_has_per_gop_variants_default_false() {
+        assert!(!HeaderFlags::EMPTY.has_per_gop_variants());
+    }
+
+    #[test]
+    fn flag_has_per_gop_variants_set_after_set() {
+        let f = HeaderFlags::EMPTY.with_per_gop_variants(true);
+        assert!(f.has_per_gop_variants());
+        assert_eq!(f.as_byte(), FLAG_HAS_PER_GOP_VARIANTS);
+        let f = f.with_per_gop_variants(false);
+        assert!(!f.has_per_gop_variants());
+    }
+
+    #[test]
+    fn flag_has_per_gop_variants_or_with_per_gop_bits() {
+        // FLAG_PER_GOP_FRAMERATE alone triggers it.
+        let f = HeaderFlags::EMPTY.with_per_gop_framerate(true);
+        assert!(f.has_per_gop_variants());
+        // FLAG_PER_GOP_AUDIO alone triggers it.
+        let f = HeaderFlags::EMPTY.with_per_gop_audio(true);
+        assert!(f.has_per_gop_variants());
+        // Both bits together.
+        let f = HeaderFlags::EMPTY
+            .with_per_gop_framerate(true)
+            .with_per_gop_audio(true);
+        assert!(f.has_per_gop_variants());
+        // The explicit bit also works independently.
+        let f = HeaderFlags::EMPTY
+            .with_footer_index(true)
+            .with_metadata(true)
+            .with_per_gop_variants(true);
+        assert!(f.has_per_gop_variants());
+        assert!(f.has_footer_index());
+        assert!(f.has_metadata());
+    }
+
+    #[test]
+    fn flag_has_per_gop_variants_unrelated_bits_do_not_trigger() {
+        // Footer / metadata alone should NOT trigger.
+        let f = HeaderFlags::FOOTER_PRESENT;
+        assert!(!f.has_per_gop_variants());
+        let f = HeaderFlags::EMPTY.with_metadata(true);
+        assert!(!f.has_per_gop_variants());
     }
 }

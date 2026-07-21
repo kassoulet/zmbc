@@ -103,6 +103,7 @@ mod tests {
             true,  // emit_footer
             false, // per_gop_framerate
             false, // per_gop_audio
+            false, // has_per_gop_variants
         );
         header.write(&mut buf).unwrap();
 
@@ -195,6 +196,7 @@ mod tests {
             true,  // emit_footer
             false, // per_gop_framerate
             false, // per_gop_audio
+            false, // has_per_gop_variants
         );
         header.write(&mut buf).unwrap();
 
@@ -267,6 +269,7 @@ mod tests {
             false, // emit_footer: this fixture omits the footer index
             false, // per_gop_framerate
             false, // per_gop_audio
+            false, // has_per_gop_variants
         );
         header.write(&mut buf).unwrap();
 
@@ -350,6 +353,7 @@ mod tests {
             true,  // emit_footer
             false, // per_gop_framerate
             false, // per_gop_audio
+            false, // has_per_gop_variants
         );
         header.write(&mut buf).unwrap();
 

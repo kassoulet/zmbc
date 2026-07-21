@@ -194,6 +194,11 @@ pub struct ZmbzDecoder {
     bw: u16,
     bh: u16,
     prev_frame: Vec<u8>,
+    /// Pre-allocated scratch buffer for `copy_motion_block` — sized to hold
+    /// one full block (`bw × bh × bppb` bytes, max 64). Reused across all
+    /// motion-vector calls within a delta frame to avoid per-call `Vec::vec!`
+    /// allocation (see ).
+    scratch: Vec<u8>,
     palette: [u8; 768],
     /// True if at least one keyframe has been decoded (delta decode
     /// requires this state to be initialized).
@@ -248,6 +253,8 @@ impl ZmbzDecoder {
             bw,
             bh,
             prev_frame: vec![0u8; pixel_count * bppb],
+            // Pre-allocated scratch for motion-block copy — max one full block.
+            scratch: vec![0u8; (bw as usize) * (bh as usize) * bppb],
             palette: [0u8; 768],
             have_keyframe: false,
             keyframe_has_sub: false,
@@ -488,6 +495,7 @@ impl ZmbzDecoder {
                         by,
                         dx_raw,
                         dy_raw,
+                        &mut self.scratch,
                     );
                 }
                 0x02 => {
@@ -903,6 +911,12 @@ pub fn block_dims_for_bpp(bpp: u8) -> (u16, u16) {
 ///
 /// §3.2 / R.6: clips the destination write on the right and bottom edges
 /// so a partial edge block doesn't overflow the row boundary.
+///
+/// `scratch` must be at least `copy_bytes × bh_clipped` bytes (i.e., one
+/// full block `bw × bh × bppb` bytes). The caller owns the allocation and
+/// reuses it across calls — see [`ZmbzDecoder::scratch`], which is sized
+/// to hold the worst-case block for the decoder's pixel format. This
+/// eliminates a per-call `Vec::vec!` allocation on the hot path.
 #[allow(clippy::too_many_arguments)]
 pub fn copy_motion_block(
     frame: &mut [u8],
@@ -915,6 +929,7 @@ pub fn copy_motion_block(
     by: u16,
     dx: i16,
     dy: i16,
+    scratch: &mut [u8],
 ) {
     // Truncate to integer block-aligned copies: dx/dy ranges from -128..127.
     // Source must lie entirely within [0, width) × [0, height).
@@ -932,28 +947,33 @@ pub fn copy_motion_block(
         return;
     }
     let copy_bytes = bw_clipped * bppb;
+    let scratch_len = copy_bytes * bh_clipped;
+    debug_assert!(
+        scratch.len() >= scratch_len,
+        "copy_motion_block scratch too small: {scratch_len} > {}",
+        scratch.len()
+    );
+    let scratch = &mut scratch[..scratch_len];
     // Two-pass memmove-style copy. When dy < 0 (source above destination)
     // or dx < 0 (source left of destination), the source and destination
     // blocks overlap: a per-row in-place copy *would* smear because each
     // destination row overwrites a later source row (or each column overwrites
     // a later source byte). Solution: capture the entire source block into
-    // a scratch Vec FIRST, THEN write all rows from scratch. This is a
+    // a scratch buffer FIRST, THEN write all rows from scratch. This is a
     // lossless pre-condition for encoder/decoder prev_frame symmetry —
     // the encoder's MV search reads prev_frame un-smeared.
-    let mut src_block: Vec<u8> = vec![0u8; copy_bytes * bh_clipped];
     for row in 0..bh_clipped {
         let src_off = ((by_src + row as i32) * w + bx_src) as usize * bppb;
         let row_off = row * copy_bytes;
-        src_block[row_off..row_off + copy_bytes]
+        scratch[row_off..row_off + copy_bytes]
             .copy_from_slice(&frame[src_off..src_off + copy_bytes]);
     }
     for row in 0..bh_clipped {
         let dst_off = ((by as i32 + row as i32) * w + bx as i32) as usize * bppb;
         let row_off = row * copy_bytes;
         frame[dst_off..dst_off + copy_bytes]
-            .copy_from_slice(&src_block[row_off..row_off + copy_bytes]);
+            .copy_from_slice(&scratch[row_off..row_off + copy_bytes]);
     }
-    drop(src_block);
 }
 
 /// Raw-block opcode `0x03`: replace dst bw×bh block with `data`.
@@ -1563,9 +1583,19 @@ mod tests {
         // inside the 4-wide frame; with bw=4 the source would extend
         // to x=5 and the function would return early on its
         // out-of-bounds check, leaving buf unchanged.
+        let mut test_scratch = vec![0u8; 4]; // 2 bppb × 1 bh × 2 bw = 4 bytes
         copy_motion_block(
-            &mut buf, 4, 1, /*bppb=*/ 2, /*bw=*/ 2, /*bh=*/ 1, /*bx=*/ 2,
-            /*by=*/ 0, /*dx=*/ -1, /*dy=*/ 0,
+            &mut buf,
+            4,
+            1,
+            /*bppb=*/ 2,
+            /*bw=*/ 2,
+            /*bh=*/ 1,
+            /*bx=*/ 2,
+            /*by=*/ 0,
+            /*dx=*/ -1,
+            /*dy=*/ 0,
+            &mut test_scratch,
         );
         // After: pixels 2,3 (dst) are overwritten by pixels 1,2 (src).
         assert_eq!(&buf[0..2], &0xAAAAu16.to_le_bytes()); // unchanged
@@ -1624,7 +1654,20 @@ mod tests {
         }
 
         // Copy from (0,0) to (8,0). The destination is only 2 columns wide.
-        copy_motion_block(&mut frame, w, h, bppb, bw, bh, 8, 0, -8, 0);
+        let mut test_scratch = vec![0u8; bw as usize * bh as usize * bppb];
+        copy_motion_block(
+            &mut frame,
+            w,
+            h,
+            bppb,
+            bw,
+            bh,
+            8,
+            0,
+            -8,
+            0,
+            &mut test_scratch,
+        );
 
         // Verify right edge was copied from left edge (2 columns clipped).
         for y in 0..h as usize {

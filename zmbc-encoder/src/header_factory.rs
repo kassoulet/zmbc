@@ -54,8 +54,10 @@ pub const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 /// zeroed when `audio_codec` does not carry an audio stream
 /// (per [`audio_codec_has_audio`]). `flags` carry `FOOTER_PRESENT` or
 /// `EMPTY` from `emit_footer`, plus independent per-GOP framerate /
-/// audio set per `per_gop_framerate` / `per_gop_audio`. `display_aspect_ratio`
-/// is automatically detected from `(width, height)` via [`auto_detect_par`].
+/// audio set per `per_gop_framerate` / `per_gop_audio`, plus the
+/// per-GOP-variants meta-bit when `has_per_gop_variants` is true.
+/// `display_aspect_ratio` is automatically detected from `(width, height)`
+/// via [`auto_detect_par`].
 ///
 /// # Caller-side conventions (previously duplicated at every site)
 ///
@@ -69,6 +71,9 @@ pub const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 ///   `with_per_gop_audio(true)` only path with `with_per_gop_framerate(false)` —
 ///   the factory's flag-set is independent so the test routes
 ///   through this single entry point without a second code path.
+/// - `has_per_gop_variants` is set by the encoder when `--multi-res`
+///   (§6.32) or any future variant-encoding flow is active, signalling
+///   O(1) to decoders that per-GOP dims/framerates/audio may vary.
 #[allow(clippy::too_many_arguments)]
 pub fn build_header(
     width: u16,
@@ -83,6 +88,7 @@ pub fn build_header(
     emit_footer: bool,
     per_gop_framerate: bool,
     per_gop_audio: bool,
+    has_per_gop_variants: bool,
 ) -> ZmbcHeader {
     let has_audio = audio_codec_has_audio(audio_codec);
     let mut flags = if emit_footer {
@@ -95,6 +101,9 @@ pub fn build_header(
     }
     if per_gop_audio {
         flags = flags.with_per_gop_audio(true);
+    }
+    if has_per_gop_variants {
+        flags = flags.with_per_gop_variants(true);
     }
     ZmbcHeader {
         width,

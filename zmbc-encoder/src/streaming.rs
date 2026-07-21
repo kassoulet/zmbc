@@ -428,7 +428,16 @@ pub(crate) fn run_encode_from_video(
     // (REFACTOR.md Task #3 closeout, 2026-07-20) — the
     // `crate::build_header` reference resolves via the
     // `pub(crate) use` re-export declared in `main.rs`.
-    let header = crate::build_header(
+    //
+    // pass `multi_res` as `has_per_gop_variants` so the
+    // `FLAG_HAS_PER_GOP_VARIANTS` header bit is set when the file
+    // carries multi-resolution per-GOP data (the bin-wrapper at
+    // `crate::build_header` hardcodes `false` for the new param;
+    // the streaming path calls the factory from the library target).
+    // Note: use the full `zmbc_encoder::header_factory` path since
+    // `header_factory` is declared as `pub mod` in `lib.rs`, not in
+    // `main.rs`'s module tree.
+    let header = zmbc_encoder::header_factory::build_header(
         header_width,
         header_height,
         target_pf,
@@ -441,6 +450,7 @@ pub(crate) fn run_encode_from_video(
         emit_footer,
         per_gop_time_audio,
         per_gop_time_audio,
+        multi_res,
     );
 
     // §6.35 milestone-1 writer contract: every GOP's block is a

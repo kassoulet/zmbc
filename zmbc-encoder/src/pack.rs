@@ -420,7 +420,6 @@ fn run_encode_from_flat(
     let out_file =
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
-
     let header = build_header(
         width,
         height,

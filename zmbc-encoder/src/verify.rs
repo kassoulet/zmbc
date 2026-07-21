@@ -152,6 +152,8 @@ pub(crate) fn run_verify_with_writer<W: Write>(
     // §6.35 per-GOP time/audio audit accumulators.
     let mut fr_mismatches: Vec<String> = Vec::new();
     let mut audio_mismatches: Vec<String> = Vec::new();
+    // per-GOP dimension variant accumulator.
+    let mut dim_mismatches: Vec<String> = Vec::new();
 
     // Decoder reused across Frame blocks: legacy Frame blocks can be
     // delta-encoded relative to the previous frame, so recreating the
@@ -320,6 +322,21 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     failed_blocks += 1;
                 }
 
+                // per-GOP dimension variant audit: if this GOP's
+                // dimensions differ from the header, the
+                // `FLAG_HAS_PER_GOP_VARIANTS` header bit (or one of the
+                // §6.35 bits that also trigger `has_per_gop_variants()`)
+                // MUST be set. A mismatch is a writer-contract violation.
+                if (g.gop_width != header.width || g.gop_height != header.height)
+                    && !header.flags.has_per_gop_variants()
+                {
+                    dim_mismatches.push(format!(
+                        "GOP #{block_idx}: dimensions {}x{} differ from header {}x{} without \
+                         FLAG_HAS_PER_GOP_VARIANTS (0x04) or §6.35 per-GOP bits set",
+                        g.gop_width, g.gop_height, header.width, header.height
+                    ));
+                }
+
                 // §6.35 per-GOP time/audio audit: compare against the
                 // header's own values whenever this GOP's block is
                 // present. A mismatch found when the corresponding
@@ -379,17 +396,23 @@ pub(crate) fn run_verify_with_writer<W: Write>(
         }
     }
 
-    let audit_failed = !fr_mismatches.is_empty() || !audio_mismatches.is_empty();
+    let audit_failed =
+        !fr_mismatches.is_empty() || !audio_mismatches.is_empty() || !dim_mismatches.is_empty();
     if audit_failed {
         emit!(w, "");
         emit!(
             w,
-            "Per-GOP time/audio audit: {} framerate + {} audio mismatch(es) across {total_blocks} GOPs",
+            "Per-GOP audit: {} dimension + {} framerate + {} audio mismatch(es) across {total_blocks} GOPs",
+            dim_mismatches.len(),
             fr_mismatches.len(),
             audio_mismatches.len()
         );
         if verbose {
-            for m in fr_mismatches.iter().chain(audio_mismatches.iter()) {
+            for m in dim_mismatches
+                .iter()
+                .chain(fr_mismatches.iter())
+                .chain(audio_mismatches.iter())
+            {
                 emit!(w, "  -> {m}");
             }
         }
