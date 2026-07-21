@@ -80,10 +80,20 @@ pub struct ZmbcWasmDecoder {
     /// Height (in pixels) of the most recently decoded GOP block's
     /// frames. Symmetric with [`ZmbcWasmDecoder::last_gop_width`].
     last_gop_height: u16,
-    /// Cached RGBA8888 pixels from the last `decode_frame` / `seek_and_replay`
-    /// call. Avoids re-running `raw_to_rgba` when the same frame is requested
-    /// again. Empty when no frame has been decoded yet.
-    cached_rgba: Vec<u8>,
+    /// single-frame memoisation cache. The epoch counter
+    /// (`cache_seq`) is incremented on every `decode_frame_block` /
+    /// `seek_and_replay` call so the cache is invalidated whenever the
+    /// decoder state changes. A cache hit returns a zero-copy
+    /// `Uint8Array::view` of `cached_pixels` — valid only until the next
+    /// decode operation (the JS caller must consume the frame synchronously).
+    cached_target: u32,
+    /// Epoch value at the time `cached_pixels` was last populated.
+    cached_seq: u32,
+    /// The cached RGBA pixel data.
+    cached_pixels: Vec<u8>,
+    /// Epoch counter: incremented on every `decode_frame_block` /
+    /// `seek_and_replay` call. Cache hits require `cache_seq == cached_seq`.
+    cache_seq: u32,
 }
 
 #[wasm_bindgen]
@@ -251,16 +261,25 @@ impl ZmbcWasmDecoder {
             .into());
         }
 
-        // cached path: return the RGBA from a prior decode without
-        // re-running `raw_to_rgba`. Makes a safe JS-owned copy (not a WASM
-        // memory view) so the caller can hold the `Uint8Array` across
-        // subsequent decode calls without dangling-pointer risk.
-        if let Some(current) = self.current_frame {
-            if target == current && !self.cached_rgba.is_empty() {
-                let out = Uint8Array::new_with_length(self.cached_rgba.len() as u32);
-                out.copy_from(&self.cached_rgba);
-                return Ok(out);
-            }
+        // cached path: return the RGBA from a prior decode via a
+        // zero-copy `Uint8Array::view` of the cached RGBA buffer. The
+        // returned Uint8Array is a view into WASM memory and is valid
+        // only until the next decode/seek operation (the JS caller must
+        // consume the frame synchronously). The cache is invalidated
+        // whenever `cache_seq` increments, which happens on every
+        // `decode_frame_block` / `seek_and_replay` call.
+        if target == self.cached_target
+            && self.cache_seq == self.cached_seq
+            && !self.cached_pixels.is_empty()
+        {
+            // SAFETY: Uint8Array::view creates a JS TypedArray that points
+            // directly into WASM linear memory at the address of
+            // self.cached_pixels. As long as self.cached_pixels is alive
+            // (it is — owned by the decoder struct) and not reallocated
+            // (the Vec is immutably borrowed for the view, and the caller
+            // consumes the frame synchronously before the next decode
+            // call that might modify cached_pixels), the view is valid.
+            return Ok(unsafe { Uint8Array::view(&self.cached_pixels) });
         }
 
         // Seek path: find nearest keyframe and replay forward.
@@ -317,10 +336,14 @@ impl ZmbcWasmDecoder {
                 // dimensions, not a per-GOP dim. See ROADMAP .
                 self.last_gop_width = self.header.width;
                 self.last_gop_height = self.header.height;
-                // cache the single decoded frame's RGBA for zero-copy
-                // re-requests via `decode_frame`.
-                self.cached_rgba = decoded.pixels;
-                (1u32, Vec::new(), std::mem::take(&mut self.cached_rgba))
+                // cache the decoded frame's RGBA for zero-copy
+                // re-requests via `decode_frame`. Bump epoch so the cache
+                // key is fresh for this block's data.
+                self.cache_seq += 1;
+                self.cached_target = next_frame;
+                self.cached_seq = self.cache_seq;
+                self.cached_pixels = decoded.pixels;
+                (1u32, Vec::new(), std::mem::take(&mut self.cached_pixels))
             }
             zmbc_core::ContainerBlock::Gop(g) => {
                 // ROADMAP / §6.34: size the inner ZmbzDecoder to
@@ -364,10 +387,18 @@ impl ZmbcWasmDecoder {
                 // cache the last frame's RGBA from this GOP block
                 // so a subsequent `decode_frame(last_frame_index)` returns
                 // a zero-copy `Uint8Array::view` instead of re-decoding.
+                // Bump epoch so the cache key is fresh for this block's
+                // decoded output.
+                self.cache_seq += 1;
+                let last_frame_idx = next_frame + frame_count.saturating_sub(1);
+                self.cached_target = last_frame_idx;
+                self.cached_seq = self.cache_seq;
                 let frame_size = (g.gop_width as usize) * (g.gop_height as usize) * 4;
                 if frame_count > 0 && frame_size > 0 {
                     let last_start = pixels.len().saturating_sub(frame_size);
-                    self.cached_rgba = pixels[last_start..].to_vec();
+                    self.cached_pixels = pixels[last_start..].to_vec();
+                } else {
+                    self.cached_pixels.clear();
                 }
 
                 // Decompress audio payload (zlib/zstd-compressed FLAC)
@@ -469,7 +500,10 @@ impl ZmbcWasmDecoder {
             last_audio_start_frame: 0,
             last_gop_width: initial_gop_w,
             last_gop_height: initial_gop_h,
-            cached_rgba: Vec::new(),
+            cached_target: 0,
+            cached_seq: 0,
+            cached_pixels: Vec::new(),
+            cache_seq: 0,
         })
     }
 
@@ -605,10 +639,16 @@ impl ZmbcWasmDecoder {
 
         let rgba = last_rgba.ok_or_else(|| "no frames decoded during seek".to_string())?;
         self.current_frame = Some(target);
-        self.cached_rgba = rgba;
-        let out = Uint8Array::new_with_length(self.cached_rgba.len() as u32);
-        out.copy_from(&self.cached_rgba);
-        Ok(out)
+        // update cache with fresh epoch.
+        self.cache_seq += 1;
+        self.cached_target = target;
+        self.cached_seq = self.cache_seq;
+        self.cached_pixels = rgba;
+        // SAFETY: Same contract as the cache-hit path above.
+        // self.cached_pixels was just assigned (owned by the decoder)
+        // and the JS caller is expected to consume the frame
+        // synchronously before the next decode/seek call.
+        Ok(unsafe { Uint8Array::view(&self.cached_pixels) })
     }
 
     /// Legacy O(n) decode from frame 0 (fallback when no footer index present).

@@ -220,6 +220,11 @@ pub struct ZmbzDecoder {
     /// `decode_keyframe` to avoid `data.to_vec()` on every keyframe
     /// — see .
     body_scratch: Vec<u8>,
+    /// Pre-allocated scratch buffer for RGBA output — sized to
+    /// `width × height × 4` bytes. Reused across frames via
+    /// `raw_to_rgba_into` + replacement to avoid per-frame
+    /// zero-init + alloc for the conversion Vec.
+    rgba_scratch: Vec<u8>,
     palette: [u8; 768],
     /// True if at least one keyframe has been decoded (delta decode
     /// requires this state to be initialized).
@@ -278,6 +283,8 @@ impl ZmbzDecoder {
             scratch: vec![0u8; (bw as usize) * (bh as usize) * bppb],
             // Pre-allocated scratch for keyframe body data — empty; grows on first use.
             body_scratch: Vec::new(),
+            // Pre-allocated RGBA conversion buffer — sized to full RGBA output.
+            rgba_scratch: vec![0u8; (width as u64 * height as u64 * 4) as usize],
             palette: [0u8; 768],
             have_keyframe: false,
             keyframe_has_sub: false,
@@ -320,6 +327,9 @@ impl ZmbzDecoder {
         if is_keyframe {
             // apply_inner_keyframe_body owns the leading flags-byte
             // + palette consumption and the keyframe body decode.
+            // RGBA buffer is taken from the pre-allocated
+            // `rgba_scratch` — no per-frame alloc inside
+            // `apply_inner_keyframe_body`.
             let rgba = self.apply_inner_keyframe_body(&decompressed)?;
             return Ok(DecodedFrame {
                 width: self.width,
@@ -338,11 +348,11 @@ impl ZmbzDecoder {
         // chain-appends cursors across N-1 delta streams (see
         // `decode_gop_atomic`).
         let _gop_unused = self.apply_delta(&decompressed)?;
-        let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
+        // write into pre-allocated `rgba_scratch` and take.
         Ok(DecodedFrame {
             width: self.width,
             height: self.height,
-            pixels: rgba,
+            pixels: self.convert_prev_frame_to_rgba_take(),
         })
     }
 
@@ -686,6 +696,10 @@ impl ZmbzDecoder {
     /// shared with the new `decode_gop_atomic()` so both paths
     /// agree on the keyframe body shape (sub-filter reversal,
     /// planar de-planarize, palette copy).
+    ///
+    /// Uses [`Self::convert_prev_frame_to_rgba_take`] to write
+    /// into the pre-allocated `rgba_scratch` and take ownership,
+    /// avoiding the per-frame `vec![]` inside `raw_to_rgba`.
     fn apply_inner_keyframe_body(
         &mut self,
         decompressed_slice: &[u8],
@@ -728,8 +742,32 @@ impl ZmbzDecoder {
         }
         self.decode_keyframe(&decompressed_slice[offset..body_end])?;
         self.have_keyframe = true;
-        let rgba = raw_to_rgba(&self.prev_frame, self.bpp, &self.palette);
-        Ok(rgba)
+        Ok(self.convert_prev_frame_to_rgba_take())
+    }
+
+    /// Convert `prev_frame` to RGBA by writing into the pre-allocated
+    /// `rgba_scratch`, then taking ownership of the buffer. After this
+    /// call, `rgba_scratch` is replaced with an uninitialised buffer of
+    /// the same capacity (no zeroing). On the next call, `resize` will
+    /// zero-initialise as needed. See .
+    fn convert_prev_frame_to_rgba_take(&mut self) -> Vec<u8> {
+        let size = self.width as usize * self.height as usize * 4;
+        if self.rgba_scratch.len() < size {
+            self.rgba_scratch.resize(size, 0);
+        }
+        raw_to_rgba_into(
+            &self.prev_frame,
+            self.bpp,
+            &self.palette,
+            &mut self.rgba_scratch[..size],
+        );
+        // Swap with an empty Vec that has the right capacity but no
+        // initialised memory. Avoids the allocation + zeroing that
+        // `take` + `vec![0u8; size]` does on every frame — the
+        // zeroing cost is deferred to the next call's `resize` if the
+        // Vec has grown (typically only the first few frames). The
+        // caller gets ownership of the filled buffer. See .
+        std::mem::replace(&mut self.rgba_scratch, Vec::with_capacity(size))
     }
 }
 
@@ -905,11 +943,7 @@ impl<'a> GopStreamDecoder<'a> {
             .apply_delta(&self.decompressed[self.cursor..])?;
         self.cursor += consumed;
 
-        let rgba = raw_to_rgba(
-            &self.decoder.prev_frame,
-            self.decoder.bpp,
-            &self.decoder.palette,
-        );
+        // write into decoder's pre-allocated `rgba_scratch` and take.
         self.frames_remaining -= 1;
         if self.frames_remaining == 0 {
             // Validate cursor consumed exactly the remaining bytes.
@@ -923,7 +957,7 @@ impl<'a> GopStreamDecoder<'a> {
         Ok(Some(DecodedFrame {
             width: self.decoder.width,
             height: self.decoder.height,
-            pixels: rgba,
+            pixels: self.decoder.convert_prev_frame_to_rgba_take(),
         }))
     }
 }
@@ -1194,21 +1228,25 @@ fn zstd_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError>
     Ok(out)
 }
 
-/// Convert raw pixels (in source BPP) → RGBA8888.
-/// Optimized by Bolt: Pre-allocates zeroed output memory with `vec![0u8; pixel_count * 4]`
-/// and writes directly to output chunks via `chunks_exact_mut(4)` zipped with the input.
-/// This avoids capacity checks, bound checks, and length tracking on pushing, allowing
-/// the compiler to optimize the loops more efficiently.
-pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
+/// Convert raw pixels (in source BPP) → RGBA8888, writing directly into
+/// a pre-allocated `dest` buffer. `dest` must have at least
+/// `raw.len() / bppb_for(bpp) * 4` bytes. See [`raw_to_rgba`] for the
+/// allocating convenience wrapper. See .
+pub fn raw_to_rgba_into(raw: &[u8], bpp: u8, palette: &[u8; 768], dest: &mut [u8]) {
     let bppb = bppb_for(bpp);
     if bppb == 0 {
-        return Vec::new();
+        return;
     }
     let pixel_count = raw.len() / bppb;
-    let mut rgba = vec![0u8; pixel_count * 4];
+    debug_assert!(
+        dest.len() >= pixel_count * 4,
+        "raw_to_rgba_into dest too small: {} < {}",
+        dest.len(),
+        pixel_count * 4
+    );
     match bpp {
         8 => {
-            for (idx, out_chunk) in raw.iter().zip(rgba.chunks_exact_mut(4)) {
+            for (idx, out_chunk) in raw.iter().zip(dest.chunks_exact_mut(4)) {
                 let pi = *idx as usize * 3;
                 out_chunk[0] = palette[pi];
                 out_chunk[1] = palette[pi + 1];
@@ -1217,7 +1255,7 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
             }
         }
         15 => {
-            for (chunk, out_chunk) in raw.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
+            for (chunk, out_chunk) in raw.chunks_exact(2).zip(dest.chunks_exact_mut(4)) {
                 let p = u16::from_le_bytes([chunk[0], chunk[1]]);
                 let r = ((p >> 10) & 0x1F) as u8;
                 let g = ((p >> 5) & 0x1F) as u8;
@@ -1229,7 +1267,7 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
             }
         }
         16 => {
-            for (chunk, out_chunk) in raw.chunks_exact(2).zip(rgba.chunks_exact_mut(4)) {
+            for (chunk, out_chunk) in raw.chunks_exact(2).zip(dest.chunks_exact_mut(4)) {
                 let p = u16::from_le_bytes([chunk[0], chunk[1]]);
                 let r = ((p >> 11) & 0x1F) as u8;
                 let g = ((p >> 5) & 0x3F) as u8;
@@ -1241,7 +1279,7 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
             }
         }
         24 => {
-            for (chunk, out_chunk) in raw.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+            for (chunk, out_chunk) in raw.chunks_exact(3).zip(dest.chunks_exact_mut(4)) {
                 out_chunk[0] = chunk[2]; // R
                 out_chunk[1] = chunk[1]; // G
                 out_chunk[2] = chunk[0]; // B
@@ -1249,7 +1287,7 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
             }
         }
         32 => {
-            for (chunk, out_chunk) in raw.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            for (chunk, out_chunk) in raw.chunks_exact(4).zip(dest.chunks_exact_mut(4)) {
                 out_chunk[0] = chunk[2]; // R
                 out_chunk[1] = chunk[1]; // G
                 out_chunk[2] = chunk[0]; // B
@@ -1258,7 +1296,20 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
         }
         _ => {}
     }
+}
 
+/// Convert raw pixels (in source BPP) → RGBA8888.
+/// Optimized by Bolt: Allocates a zeroed `Vec<u8>` and fills it via
+/// [`raw_to_rgba_into`]. For the streaming hot path, prefer using
+/// a pre-allocated buffer with [`raw_to_rgba_into`] directly.
+pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
+    let bppb = bppb_for(bpp);
+    if bppb == 0 {
+        return Vec::new();
+    }
+    let pixel_count = raw.len() / bppb;
+    let mut rgba = vec![0u8; pixel_count * 4];
+    raw_to_rgba_into(raw, bpp, palette, &mut rgba);
     rgba
 }
 

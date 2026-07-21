@@ -237,12 +237,17 @@ class WatchApp {
   private async showFrame(index: number): Promise<void> {
     if (!this.header) return;
     const t0 = performance.now();
-    const pixels = await this.decoder.decodeFrame(index);
+    // ROADMAP use `decodeFrameAt()` to receive per-GOP dims alongside
+    // the pixel buffer, so the WebGL texture + canvas can resize when the
+    // underlying container's GOPs carry different dimensions (multi-res files
+    // per ROADMAP §6.34 / ). `decodeFrame()` remains in the API but only
+    // returns the pixel buffer — single-res callers can keep using it.
+    const dec = await this.decoder.decodeFrameAt(index);
     const decodeMs = performance.now() - t0;
-    this.renderer.uploadFrame(pixels, this.header.width, this.header.height);
+    this.renderer.uploadFrame(dec.pixels, dec.width, dec.height);
     getEl<HTMLInputElement>("scrubber").value = String(index);
     getEl<HTMLSpanElement>("info").textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
-    this.stats?.recordDecode(decodeMs, index, this.decoder.frameCount, this.header.width, this.header.height);
+    this.stats?.recordDecode(decodeMs, index, this.decoder.frameCount, dec.width, dec.height);
 
     const audio = this.decoder.lastAudio;
     if (audio && audio.length > 0) {

@@ -1200,7 +1200,7 @@ impl eframe::App for PlayerApp {
             if i.key_pressed(egui::Key::O) {
                 self.osd_visible = !self.osd_visible;
             }
-            if ctrl && i.key_pressed(egui::Key::D) && self.show_debug {
+            if ctrl && i.key_pressed(egui::Key::D) {
                 self.show_stats_for_nerds = !self.show_stats_for_nerds;
             }
             if i.key_pressed(egui::Key::B) {
@@ -1255,7 +1255,7 @@ impl eframe::App for PlayerApp {
         if self.osd_visible {
             self.render_osd(ctx);
         }
-        if self.show_debug && self.show_stats_for_nerds {
+        if self.show_stats_for_nerds {
             self.render_stats_for_nerds(ctx);
         }
         if self.save_panel_open {
