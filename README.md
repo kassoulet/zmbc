@@ -42,12 +42,10 @@ The result is smaller, streamable, and **100% pixel-perfect**.
   transparent-quality encoding at 160 kbps.
 - **Integrity-checked** — a CRC-32C per GOP plus a whole-stream CRC-32C
   in the footer trailer.
-- **Streamable** — a footer seek index lets the browser fetch exactly
-  one GOP per `Content-Range` request; the full file is never downloaded.
+- **Streamable / Seekeable** — a footer seek index lets the browser fetch exactly
+  one GOP per `Content-Range` request.
 - **Bit-identical playback** — decode output matches the source pixels,
   every frame, every time.
-- **Zero-dependency wasm decoder** — Rust → `wasm32`, no Matroska/EBML
-  parser shipped to the browser.
 
 Why a custom container beats Matroska / MP4 / AVI for this use case is
 argued in [`docs/FORMAT.md`](./docs/FORMAT.md).
