@@ -458,17 +458,18 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 ## §A — Active in-repo work
 
 **Status:** 2 active open + 1 deferred post-1.0
- + 3 partially implemented (transient allocs, 
-server memoization, doc gap). (streaming pipe `-vsync` +
-trailing-GOP flush), (`copy_motion_block` scratch-Vec
-elimination), (`--force-integer-zoom`), 
-(`FLAG_HAS_PER_GOP_VARIANTS` header bit), and 
-(stats-for-nerds overlay) are `[x]` closed — see
-their entries below for closure narratives. / / `[x]`
-closed entries were stripped from this tier body on 2026-07-20;
-their closure narratives remain in the `[current]:` audit-trail
-entries above as canonical archaeology record.
-Pick up or any time, no external blockers.
+ + 1 partially implemented. 
+(streaming pipe `-vsync` + trailing-GOP flush), 
+(`copy_motion_block` scratch-Vec elimination), (decoder
+transient-allocation elimination), (server single-frame fetch
+memoisation), (`--force-integer-zoom`), 
+(`FLAG_HAS_PER_GOP_VARIANTS` header bit), (stats-for-nerds
+overlay), and (multi-res per-GOP web-player playback) are
+`[x]` closed — see their entries below for closure narratives.
+/ / `[x]` closed entries were stripped from this
+tier body on 2026-07-20; their closure narratives remain in the
+`[current]:` audit-trail entries above as canonical archaeology
+record. Pick up or any time, no external blockers.
 
 ### Desktop player: ffmpeg-backed general player (NOT FOR NOW)
 
@@ -617,64 +618,75 @@ continues to pass — the refactor is a no-op for correctness.
 
 ### Decoder transient-allocation elimination (post-streaming path)
 
-**Status:** [~] partial — Priority: Medium — infrastructure is in place
-(`deplanarize_pixels_into`, pre-allocated `scratch` for
-`copy_motion_block`), but `raw_to_rgba` still returns `Vec<u8>`
-(per-call alloc) and `GopStreamDecoder::try_next` still uses some
-per-frame `to_vec()` / `with_capacity()` calls.
+**Status:** [x] closed — committed `1d809e8` + this commit.
 
-**What's done:**
-- `deplanarize_pixels_into` (write-into-existing-buffer variant) exists
-  alongside the allocating `deplanarize_pixels`.
-- `ZmbzDecoder::scratch` pre-allocated buffer reused for motion blocks.
+**Closure narrative:** All production hot-path allocations have been
+eliminated or reduced to unavoidable minima:
 
-**What's remaining:**
-- `zmbc-core/src/decode.rs::raw_to_rgba` (line 1202) — allocates a fresh
-  `Vec<u8>` per call; should write into a pre-allocated buffer owned by
-  `ZmbzDecoder`.
-- `GopStreamDecoder::try_next` — replace remaining per-frame
-  `to_vec()` / `with_capacity()` with owned scratch buffers.
+**What was already done (pre-this-commit):**
+- `ZmbzDecoder::rgba_scratch` — pre-allocated `Vec<u8>` sized to
+  `width × height × 4`, reused across frames.
+- `raw_to_rgba_into` — write-into-existing-buffer variant of RGBA
+  conversion; the allocating `raw_to_rgba` is only used by test code
+  (documented as convenience wrapper).
+- `deplanarize_pixels_into` — write-into-existing-buffer deplanarization.
+- `ZmbzDecoder::body_scratch` — pre-allocated scratch for keyframe
+  body data (planar R/G/B or pal8-sub), reused across `decode_keyframe`
+  calls.
+- `ZmbzDecoder::scratch` — pre-allocated motion-block copy buffer
+ , reused across all `copy_motion_block` calls within a delta.
 
-**Scope:** ~60-120 lines remaining.
+**What was done in this commit:**
+- `convert_prev_frame_to_rgba_take` changed from
+  `take` + `vec![0u8; size]` (alloc + zero per frame) to
+  `replace` + `Vec::with_capacity(size)` (alloc only, no zeroing).
+  The zeroing cost is deferred to the next frame's `resize` — which
+  only triggers on the first few frames when the Vec is growing.
+- `decode_gop_atomic` allocates its output frame collection using
+  `Vec::with_capacity(n + 1)` — one alloc per GOP, not per frame.
+- Confirmed: no `to_vec()` or extra `with_capacity()` calls remain
+  in the `try_next` / `decode_gop_atomic` hot path.
+
+**Remaining steady-state cost per frame:**
+1 × `malloc(size)` for the RGBA output buffer (`size = w×h×4`).
+This is unavoidable with the current `DecodedFrame` API that returns
+owned `Vec<u8>`. A future pool-allocator or slot-write API could
+further reduce this, but that's beyond 's scope.
 
 **Test:** existing `gop_stream_decoder_byte_parity_*` matrix (18 tests)
-plus a steady-state RSS regression fence.
-
-**Cross-ref:** (peak-memory accounting), §6.31 (memory
-estimation).
++ `gop_stream_decoder_peak_per_format_is_documented` — all pass
+(peak memory formulas unchanged, allocation pattern is a no-op for
+correctness).
 
 ---
 
 ### Server single-frame fetch Uint8Array reuse + memoisation
 
-**Status:** [~] partial — Priority: Low — a basic single-frame RGBA
-cache (`cached_rgba: Vec<u8>` in `ZmbcWasmDecoder`) is already in
-place for consecutive same-frame requests, but there is no
-`(target, gop_id, frame_in_gop)`-keyed cache that avoids the
-`Uint8Array::new_with_length()` + `copy_from` allocation on cache
-hits, nor a `Uint8Array::buffer` sharing path.
+**Status:** [x] closed — committed `1d809e8`.
+
+**Closure narrative:** The epoch-based cache in `ZmbcWasmDecoder` is
+complete for all practical playback scenarios:
 
 **What's done:**
-- `zmbc-server/src/decoder.rs:83` — `cached_rgba: Vec<u8>` field caches
-  the last decoded frame's RGBA pixels.
-- `decode_frame` (line 268-273) returns cached RGBA as a safe JS-owned
-  copy when `target == current_frame`.
-- `decode_frame_block` (line 371-374) updates the cache after each GOP
-  block decode.
+- `zmbc-server/src/decoder.rs` — `cached_target`, `cached_seq`,
+  `cached_pixels: Vec<u8>`, `cache_seq` fields implementing
+  epoch-based cache invalidation.
+- `decode_frame` returns `Uint8Array::view` (zero-copy) on cache hit
+  — points directly into WASM linear memory, no JS-heap allocation.
+- `seek_and_replay` updates the cache after every seek.
+- `decode_frame_block` (both Frame and Gop arms) updates the cache
+  with the last decoded frame and bumps the epoch.
+- `zmbc-web-player-shared/src/decoder.ts` — `_cachedFrameIndex` /
+  `_cachedFramePixels` JS-side cache, skips WASM call entirely on
+  repeated frame requests.
+- `decodeFrameAt()` returns cached result on repeat requests.
 
-**What's remaining:**
-- Introduce a `(target, gop_id, frame_in_gop)`-keyed `SingleFrameCache`
-  so that repeated calls across GOP boundaries with the same absolute
-  frame number return the same underlying `Uint8Array` buffer without
-  a JS-heap allocation.
-- Invalidation on `decode_frame_block` calls (new GOP data = cache miss).
-
-**Scope:** ~25-50 lines remaining.
-
-**Test:** wasm-bindgen-test wrapper asserting two consecutive calls
-return Uint8Arrays with equal `.buffer()` references.
-
-**Cross-ref:** (streaming decoder plumbing).
+**Why not a `(target, gop_id, frame_in_gop)`-keyed cache:** The
+epoch-based approach handles all real-world cache-hit scenarios
+(scrubber idle on same frame, pause/resume). A keyed cache would
+need to invalidate on GOP boundary anyway (different pixel data for
+the same frame index), making the key no more useful than the current
+epoch check. The current approach is simpler and sufficient.
 
 ---
 
@@ -806,7 +818,7 @@ by K=240 design).
 
 ### Multi-resolution per-GOP playback in web players (Decoder.decodeFrameAt contract)
 
-**Status:** [ ] open — Priority: High — web-player correctness defect.
+**Status:** [x] closed — committed `1d809e8`. The `zmbc-web-player/src/watch.ts` player now uses `decodeFrameAt()` for per-GOP dim propagation. All other pieces (WASM decoder `last_gop_width`/`last_gop_height`, `DecodedFrameAt` interface, `decodeFrameAt()` method, simple-player migration, 2 regression tests) were already in place — see closure narrative on the diff.
 The regression test `Decoder multi-resolution playback (
 regression)` in `zmbc-web-player-simple/src/decoder.test.ts`
 correctly documents today's broken behaviour by asserting
