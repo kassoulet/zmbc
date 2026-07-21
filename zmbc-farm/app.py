@@ -20,6 +20,7 @@ DEFAULT_CONFIG = {
     "mkv_command": "./avi-to-mkv.sh {input}",
     "zmbc_command": "./avi-to-zmbc.sh {input}",
     "data_dir": "./data",
+    "incoming_dir": None,
 }
 
 
@@ -31,6 +32,8 @@ def load_config(path: str = "config.yaml") -> dict:
     result = dict(DEFAULT_CONFIG)
     result.update((k, v) for k, v in cfg.items() if v is not None)
     result["data_dir"] = str(Path(result["data_dir"]).resolve())
+    if result.get("incoming_dir"):
+        result["incoming_dir"] = str(Path(result["incoming_dir"]).resolve())
     return result
 
 
@@ -60,6 +63,7 @@ class Event:
     stage: str
     status: str
     log_path: Optional[str] = None
+    error: Optional[str] = None
 
 
 class AppState:
@@ -123,10 +127,9 @@ class AppState:
         return (remaining / completed_last_hour) * 3600
 
 
-def ensure_dirs(data_dir: str) -> None:
-    base = Path(data_dir)
+def ensure_dirs(config: dict) -> None:
+    base = Path(config["data_dir"])
     for sub in [
-        "incoming",
         "working/mkv", "working/zmbc",
         "done/mkv", "done/zmbc",
         "failed/mkv", "failed/zmbc",
@@ -134,6 +137,8 @@ def ensure_dirs(data_dir: str) -> None:
         "outputs/youtube-upload", "outputs/zmbc-tv",
     ]:
         (base / sub).mkdir(parents=True, exist_ok=True)
+    incoming = Path(config["incoming_dir"]) if config.get("incoming_dir") else base / "incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
 
 
 def log_path(data_dir: str, filename: str, stage: str) -> Path:
@@ -142,7 +147,7 @@ def log_path(data_dir: str, filename: str, stage: str) -> Path:
 
 async def scanner_loop(state: AppState, config: dict) -> None:
     data_dir = Path(config["data_dir"])
-    incoming_dir = data_dir / "incoming"
+    incoming_dir = Path(config["incoming_dir"]) if config.get("incoming_dir") else data_dir / "incoming"
     done_dirs = {
         "mkv": (data_dir / "done" / "mkv", data_dir / "failed" / "mkv"),
         "zmbc": (data_dir / "done" / "zmbc", data_dir / "failed" / "zmbc"),
@@ -184,6 +189,7 @@ async def scanner_loop(state: AppState, config: dict) -> None:
 
 async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: str) -> None:
     data_dir = config["data_dir"]
+    data_dir_path = Path(data_dir)
     cmd_tpl = config[f"{task_type}_command"]
     queue = state.mkv_queue if task_type == "mkv" else state.zmbc_queue
     attr_state = f"{task_type}_state"
@@ -211,7 +217,8 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
         setattr(job, attr_state, "running")
         setattr(job, attr_start, time.time())
 
-        input_path = str(Path(data_dir) / "incoming" / filename)
+        input_dir = Path(config["incoming_dir"]) if config.get("incoming_dir") else data_dir_path / "incoming"
+        input_path = str(input_dir / filename)
         cmd = cmd_tpl.replace("{input}", input_path)
         log_file = log_path(data_dir, filename, task_type)
         log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -227,15 +234,17 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
             t1 = time.time()
             rc = proc.returncode
 
+            stdout_str = stdout.decode(errors="replace")
+            stderr_str = stderr.decode(errors="replace")
             log_content = (
                 f"Command: {cmd}\n"
                 f"Start: {datetime.fromtimestamp(t0)}\n"
                 f"End: {datetime.fromtimestamp(t1)}\n"
                 f"Exit code: {rc}\n"
                 f"--- stdout ---\n"
-                f"{stdout.decode(errors='replace')}\n"
+                f"{stdout_str}\n"
                 f"--- stderr ---\n"
-                f"{stderr.decode(errors='replace')}\n"
+                f"{stderr_str}\n"
             )
             log_file.write_text(log_content)
 
@@ -244,11 +253,13 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                 setattr(job, attr_finish, t1)
                 state.events.appendleft(Event(t1, filename, task_type, "completed"))
             else:
+                error_msg = (stderr_str.strip() or stdout_str.strip() or f"exit code {rc}")[:200]
                 setattr(job, attr_state, "failed")
                 setattr(job, attr_finish, t1)
-                state.events.appendleft(Event(t1, filename, task_type, "failed", str(log_file)))
+                state.events.appendleft(Event(t1, filename, task_type, "failed", str(log_file), error_msg))
         except Exception as exc:
             t1 = time.time()
+            error_msg = str(exc)[:200]
             setattr(job, attr_state, "failed")
             setattr(job, attr_finish, t1)
             log_content = (
@@ -258,7 +269,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                 f"Exception: {exc}\n"
             )
             log_file.write_text(log_content)
-            state.events.appendleft(Event(t1, filename, task_type, "failed", str(log_file)))
+            state.events.appendleft(Event(t1, filename, task_type, "failed", str(log_file), error_msg))
 
         info.current_job = None
         info.started_at = None
@@ -305,6 +316,14 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
     @app.get("/failed", response_class=HTMLResponse)
     async def failed_page(request: Request):
+        # Build a lookup from filename+stage -> latest matching event error
+        event_errors: dict[tuple[str, str], str] = {}
+        for ev in state.events:
+            if ev.status == "failed" and ev.error:
+                key = (ev.filename, ev.stage)
+                if key not in event_errors:
+                    event_errors[key] = ev.error
+
         items = []
         for job in state.jobs.values():
             if job.mkv_state == "failed":
@@ -312,6 +331,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                     "filename": job.filename,
                     "stage": "mkv",
                     "timestamp": datetime.fromtimestamp(job.mkv_finish_time or 0).strftime("%Y-%m-%d %H:%M:%S"),
+                    "error": event_errors.get((job.filename, "mkv"), "Unknown error"),
                     "log_path": f"/logs/{job.filename}",
                 })
             if job.zmbc_state == "failed":
@@ -319,6 +339,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                     "filename": job.filename,
                     "stage": "zmbc",
                     "timestamp": datetime.fromtimestamp(job.zmbc_finish_time or 0).strftime("%Y-%m-%d %H:%M:%S"),
+                    "error": event_errors.get((job.filename, "zmbc"), "Unknown error"),
                     "log_path": f"/logs/{job.filename}",
                 })
         items.sort(key=lambda x: x["timestamp"], reverse=True)
@@ -365,7 +386,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
 async def main():
     config = load_config()
-    ensure_dirs(config["data_dir"])
+    ensure_dirs(config)
     state = AppState()
 
     asyncio.create_task(scanner_loop(state, config))

@@ -22,4 +22,6 @@ benchmark/
 # Already-tracked seeds in zmbc-core/fuzz/corpus/fuzz_*/ are regression
 # anchors; .gitignore patterns do not affect already-tracked files.
 /zmbc-core/fuzz/corpus/fuzz_*/
+__pycache__/
+*.pyc
 node_modules/

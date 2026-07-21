@@ -9,6 +9,7 @@
         <th>Filename</th>
         <th>Stage</th>
         <th>Timestamp</th>
+        <th>Error</th>
         <th>Log</th>
       </tr>
     </thead>
@@ -18,6 +19,7 @@
         <td>{{ f.filename }}</td>
         <td><span class="badge {% if f.stage == 'mkv' %}bg-primary{% else %}bg-warning text-dark{% endif %}">{{ f.stage|upper }}</span></td>
         <td>{{ f.timestamp }}</td>
+        <td><code class="text-danger small">{{ f.error }}</code></td>
         <td><a href="{{ f.log_path }}" class="btn btn-sm btn-outline-danger">View Log</a></td>
       </tr>
     {% endfor %}
