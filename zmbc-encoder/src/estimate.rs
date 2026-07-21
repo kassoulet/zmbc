@@ -98,7 +98,83 @@ impl MemoryReport {
 /// Estimate peak decode memory from header-level parameters and per-GOP
 /// stats (when available).
 ///
-/// # Arguments
+/// ## When to use this
+///
+/// Call this **before** opening a `.zmbc` file** to determine whether the
+/// system has enough RAM to decode and play it. The estimate is an **upper
+/// bound** (includes worst-case GOP cache double-buffering and a 10-second
+/// audio ring), so a user with 4 GiB of RAM can safely reject a file that
+/// estimates 3.5 GiB peak memory.
+///
+/// Use cases:
+/// - **Desktop player:** Decide whether to enable double-buffer prefetch
+///   (background GOP decode) based on available RAM — if `peak_bytes`
+///   exceeds the system's free memory, fall back to single-buffer mode.
+/// - **Web player (Wasm):** Validate that the peak fits within the Wasm
+///   heap's expected budget (~128–256 MiB) before starting playback.
+/// - **`pack --report`:** Display a per-component breakdown so users can
+///   see which term dominates (typically GOP cache at high K or audio
+///   ring at high sample rates).
+/// - **Encoder tuning:** Compare memory impact of different keyframe
+///   intervals (`--keyframe-interval`) or `--multi-res` on peak memory.
+///
+/// For the precise formula derivation and the modern streaming-path
+/// (`GopStreamDecoder`) peak-memory characteristics (which decouple K from
+/// peak), see [`ARCHITECTURE.md §4.1`](../../docs/ARCHITECTURE.md#41-peak-decode-memory-formula).
+///
+/// ## Worked examples
+///
+/// Below are three realistic scenarios showing each component's contribution
+/// to peak memory. All assume double-buffer prefetch (desktop player).
+/// For single-buffer mode, divide the `gop_cache_back` term by 2.
+///
+/// ### Example 1: 640×480 24-bit (rgb888), 48 kHz stereo, 16-bit, 256-frame GOPs
+///
+/// | Component | Calculation | Bytes | Human-readable |
+/// |---|---|---|---|
+/// | Frame RGBA | `640×480×4` | 1,228,800 | 1.2 MiB |
+/// | GOP cache front | `1,228,800 × 256` | 314,572,800 | 300.0 MiB |
+/// | GOP cache back | (same as front) | 314,572,800 | 300.0 MiB |
+/// | Audio ring | `2 × 2 × 48,000 × 10` | 1,920,000 | 1.8 MiB |
+/// | Decoder scratch | `1,228,800 + 1024` | 1,229,824 | 1.2 MiB |
+/// | Footer index | e.g. 50 GOPs × 4 | 200 | 0.0 MiB |
+/// | **Peak (total)** | sum | **633,524,424** | **~604 MiB** |
+///
+/// > **Key insight:** The GOP cache dominates (95% of peak). Halving K to
+/// > 128 would halve the cache to ~300 MiB total.
+///
+/// ### Example 2: 1920×1080 32-bit (xrgb8888), stereo 96 kHz, 24-bit, 128-frame GOPs
+///
+/// | Component | Calculation | Bytes | Human-readable |
+/// |---|---|---|---|
+/// | Frame RGBA | `1920×1080×4` | 8,294,400 | 7.9 MiB |
+/// | GOP cache front | `8,294,400 × 128` | 1,061,683,200 | 1.0 GiB |
+/// | GOP cache back | (same) | 1,061,683,200 | 1.0 GiB |
+/// | Audio ring | `2 × 3 × 96,000 × 10` | 5,760,000 | 5.5 MiB |
+/// | Decoder scratch | `8,294,400 + 1024` | 8,295,424 | 7.9 MiB |
+/// | **Peak** | | **~2.0 GiB** | **~2.0 GiB** |
+///
+/// > **Streaming-path note:** Under `GopStreamDecoder`, the
+/// > 2 GiB GOP cache terms disappear — peak drops to `~2.75×` frame
+/// > RGBA = ~22 MiB. The estimate above models the legacy bulk-decode
+/// > path; the streaming path's peak is documented in
+/// > [`GopStreamDecoder` in `zmbc-core`].
+///
+/// ### Example 3: 320×200 pal8 (8-bit), mono 44.1 kHz, 16-bit, 512-frame GOPs
+///
+/// | Component | Calculation | Bytes | Human-readable |
+/// |---|---|---|---|
+/// | Frame RGBA | `320×200×4` | 256,000 | 250 KiB |
+/// | GOP cache front | `256,000 × 512` | 131,072,000 | 125 MiB |
+/// | GOP cache back | (same) | 131,072,000 | 125 MiB |
+/// | Audio ring | `1 × 2 × 44,100 × 10` | 882,000 | 0.8 MiB |
+/// | Decoder scratch | `256,000 + 1024` | 257,024 | 0.2 MiB |
+/// | **Peak** | | **263,539,024** | **~251 MiB** |
+///
+/// > Even with 512-frame GOPs and double-buffering, a 320×200 pal8
+/// > capture fits comfortably in a 256 MiB Wasm heap (just barely).
+///
+/// ## Arguments
 ///
 /// * `width`, `height` — frame dimensions from the header (or per-GOP for
 ///   piecewise path).
