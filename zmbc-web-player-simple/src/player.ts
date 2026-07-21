@@ -492,8 +492,14 @@ export class Player {
     if (!this.header) return;
 
     try {
-      const pixels = await this.decoder.decodeFrame(index);
-      this.renderer.uploadFrame(pixels, this.header.width, this.header.height);
+      // ROADMAP use `decodeFrameAt()` to receive the per-GOP dims
+      // alongside the pixel buffer, so the WebGL texture + canvas can
+      // resize when the underlying container's GOPs carry different
+      // dimensions (multi-res files per ROADMAP §6.34). `decodeFrame`
+      // (Promise<Uint8Array>) remains in the API but only returns the
+      // pixel buffer — single-res callers can keep using it.
+      const dec = await this.decoder.decodeFrameAt(index);
+      this.renderer.uploadFrame(dec.pixels, dec.width, dec.height);
       this.scrubber.value = String(index);
       this.frameInfo.textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
 
