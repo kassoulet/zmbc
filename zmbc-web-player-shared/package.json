@@ -8,6 +8,7 @@
     "./audio-sync": "./src/audio-sync.ts",
     "./decoder": "./src/decoder.ts",
     "./dom": "./src/dom.ts",
+    "./player-stats": "./src/player-stats.ts",
     "./renderer": "./src/renderer.ts",
     "./shaders": "./src/shaders.ts",
     "./theme": "./src/theme.ts"

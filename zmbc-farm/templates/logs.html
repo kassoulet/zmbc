@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block content %}
+<div id="main-content">
+  <h2 class="mb-3">Log: {{ filename }}</h2>
+  <pre class="bg-dark text-light p-3 rounded" style="max-height: 75vh; overflow-y: auto;">{{ log_content }}</pre>
+  <a href="/" class="btn btn-secondary mt-3">Back to Dashboard</a>
+</div>
+{% endblock %}

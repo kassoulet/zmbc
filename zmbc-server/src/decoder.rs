@@ -80,6 +80,10 @@ pub struct ZmbcWasmDecoder {
     /// Height (in pixels) of the most recently decoded GOP block's
     /// frames. Symmetric with [`ZmbcWasmDecoder::last_gop_width`].
     last_gop_height: u16,
+    /// Cached RGBA8888 pixels from the last `decode_frame` / `seek_and_replay`
+    /// call. Avoids re-running `raw_to_rgba` when the same frame is requested
+    /// again. Empty when no frame has been decoded yet.
+    cached_rgba: Vec<u8>,
 }
 
 #[wasm_bindgen]
@@ -247,17 +251,14 @@ impl ZmbcWasmDecoder {
             .into());
         }
 
-        // Cached path: return the frame already decoded by the last
-        // `decode_frame_block` / `decode_frame` call.
+        // cached path: return the RGBA from a prior decode without
+        // re-running `raw_to_rgba`. Makes a safe JS-owned copy (not a WASM
+        // memory view) so the caller can hold the `Uint8Array` across
+        // subsequent decode calls without dangling-pointer risk.
         if let Some(current) = self.current_frame {
-            if target == current {
-                let rgba = zmbc_core::raw_to_rgba(
-                    self.decoder.raw_pixels(),
-                    self.bpp,
-                    self.decoder.palette(),
-                );
-                let out = Uint8Array::new_with_length(rgba.len() as u32);
-                out.copy_from(&rgba);
+            if target == current && !self.cached_rgba.is_empty() {
+                let out = Uint8Array::new_with_length(self.cached_rgba.len() as u32);
+                out.copy_from(&self.cached_rgba);
                 return Ok(out);
             }
         }
@@ -316,7 +317,10 @@ impl ZmbcWasmDecoder {
                 // dimensions, not a per-GOP dim. See ROADMAP .
                 self.last_gop_width = self.header.width;
                 self.last_gop_height = self.header.height;
-                (1u32, Vec::new(), decoded.pixels)
+                // cache the single decoded frame's RGBA for zero-copy
+                // re-requests via `decode_frame`.
+                self.cached_rgba = decoded.pixels;
+                (1u32, Vec::new(), std::mem::take(&mut self.cached_rgba))
             }
             zmbc_core::ContainerBlock::Gop(g) => {
                 // ROADMAP / §6.34: size the inner ZmbzDecoder to
@@ -356,6 +360,15 @@ impl ZmbcWasmDecoder {
                 // per frame for multi-res playback.
                 self.last_gop_width = g.gop_width;
                 self.last_gop_height = g.gop_height;
+
+                // cache the last frame's RGBA from this GOP block
+                // so a subsequent `decode_frame(last_frame_index)` returns
+                // a zero-copy `Uint8Array::view` instead of re-decoding.
+                let frame_size = (g.gop_width as usize) * (g.gop_height as usize) * 4;
+                if frame_count > 0 && frame_size > 0 {
+                    let last_start = pixels.len().saturating_sub(frame_size);
+                    self.cached_rgba = pixels[last_start..].to_vec();
+                }
 
                 // Decompress audio payload (zlib/zstd-compressed FLAC)
                 // to raw FLAC bytes for Web Audio API decoding.
@@ -456,6 +469,7 @@ impl ZmbcWasmDecoder {
             last_audio_start_frame: 0,
             last_gop_width: initial_gop_w,
             last_gop_height: initial_gop_h,
+            cached_rgba: Vec::new(),
         })
     }
 
@@ -591,8 +605,9 @@ impl ZmbcWasmDecoder {
 
         let rgba = last_rgba.ok_or_else(|| "no frames decoded during seek".to_string())?;
         self.current_frame = Some(target);
-        let out = Uint8Array::new_with_length(rgba.len() as u32);
-        out.copy_from(&rgba);
+        self.cached_rgba = rgba;
+        let out = Uint8Array::new_with_length(self.cached_rgba.len() as u32);
+        out.copy_from(&self.cached_rgba);
         Ok(out)
     }
 

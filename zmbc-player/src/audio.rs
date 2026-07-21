@@ -8,6 +8,19 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use opus::{Channels as OpusChannels, Decoder as OpusDecoder};
 use zmbc_core::{AudioCodec, CompressionType};
 
+/// A single observation of the audio engine state at a point in time.
+/// Used by the stats-for-nerds time-series overlay.
+/// Fields are public for the overlay to read; clippy `dead_code` is
+/// suppressed because the overlay and snapshot are in separate files.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct AudioBufferSnapshot {
+    pub(crate) fill_ratio: f64,
+    pub(crate) fill_samples: usize,
+    pub(crate) capacity_samples: usize,
+    pub(crate) underrun_samples: u64,
+}
+
 /// Per-frame sample-index boundaries `(start, end)` within a GOP's
 /// decoded PCM buffer of `buf_len` interleaved samples (i16 count,
 /// i.e. already ×`channels`). Two modes, selected by `time_audio`:
@@ -110,6 +123,10 @@ pub(crate) struct AudioEngine {
     volume: Arc<AtomicU32>,
     /// Which audio codec was used (for status-bar display).
     codec: AudioCodec,
+    /// Ring buffer of recent audio-buffer snapshots for the stats-for-nerds
+    /// time-series overlay. Lock-guarded because `push_frame` runs
+    /// from the decoder thread while the overlay reads from the main thread.
+    pub(crate) snapshot_history: Mutex<VecDeque<AudioBufferSnapshot>>,
 }
 
 impl AudioEngine {
@@ -721,6 +738,7 @@ impl AudioEngine {
             underruns,
             volume,
             codec,
+            snapshot_history: Mutex::new(VecDeque::with_capacity(240)),
         })
     }
 
@@ -778,6 +796,33 @@ impl AudioEngine {
     pub(crate) fn set_volume(&self, vol: f32) {
         let v = (vol.clamp(0.0, 1.0) * 1000.0).round() as u32;
         self.volume.store(v, Ordering::Relaxed);
+    }
+
+    /// Record a snapshot of the current buffer state for the stats-for-nerds
+    /// overlay. Bounded to 240 samples; oldest evicted on overflow.
+    pub(crate) fn record_snapshot(&self) {
+        let fill = self.buffer_fill();
+        let snap = AudioBufferSnapshot {
+            fill_ratio: fill,
+            fill_samples: (fill * self.buffer_cap as f64) as usize,
+            capacity_samples: self.buffer_cap,
+            underrun_samples: self.underruns.load(Ordering::Relaxed),
+        };
+        let mut hist = self.snapshot_history.lock().expect("snapshot lock");
+        if hist.len() >= 240 {
+            hist.pop_front();
+        }
+        hist.push_back(snap);
+    }
+
+    /// Return the snapshot history for the stats-for-nerds overlay.
+    pub(crate) fn snapshot_history(&self) -> Vec<AudioBufferSnapshot> {
+        self.snapshot_history
+            .lock()
+            .expect("snapshot lock")
+            .iter()
+            .copied()
+            .collect()
     }
 
     pub(crate) fn codec_name(&self) -> &'static str {

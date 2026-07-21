@@ -9,6 +9,7 @@ import { AudioPlayer } from "zmbc-web-player-shared/audio";
 import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
 import JSZip from "jszip";
 import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
+import { PlayerStats } from "zmbc-web-player-shared/player-stats";
 
 // ── Playlist types ──────────────────────────────────────────────────────
 
@@ -58,6 +59,7 @@ export class Player {
   private btnClearPlaylist: HTMLButtonElement;
   private btnExportPng: HTMLButtonElement;
   private btnTheme: HTMLButtonElement;
+  private stats: PlayerStats;
 
   constructor() {
     const canvas = document.getElementById("canvas") as HTMLCanvasElement;
@@ -79,6 +81,7 @@ export class Player {
     this.btnClearPlaylist = document.getElementById("btn-clear-playlist") as HTMLButtonElement;
     this.btnExportPng = document.getElementById("btn-export-png") as HTMLButtonElement;
     this.btnTheme = document.getElementById("btn-theme") as HTMLButtonElement;
+    this.stats = new PlayerStats({ parent: document.getElementById("app")! });
 
     this.bindEvents();
     window.addEventListener("resize", () => this.renderer.resize());
@@ -498,10 +501,13 @@ export class Player {
       // dimensions (multi-res files per ROADMAP §6.34). `decodeFrame`
       // (Promise<Uint8Array>) remains in the API but only returns the
       // pixel buffer — single-res callers can keep using it.
+      const t0 = performance.now();
       const dec = await this.decoder.decodeFrameAt(index);
+      const decodeMs = performance.now() - t0;
       this.renderer.uploadFrame(dec.pixels, dec.width, dec.height);
       this.scrubber.value = String(index);
       this.frameInfo.textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
+      this.stats.recordDecode(decodeMs, index, this.decoder.frameCount, dec.width, dec.height);
 
       // Play audio from the most recent GOP block at the
       // correct per-frame offset for A/V sync.

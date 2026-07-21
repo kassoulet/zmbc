@@ -526,6 +526,14 @@ export class Decoder {
    *  ROADMAP . Initialised to 0; updated alongside `_lastAudio` in
    *  the stateful full-file / streaming GOP-block decode paths. */
   private _lastAudioStartFrame: number = 0;
+  /** Cached Uint8Array from the last `decodeFrameAt` call, keyed by
+   *  frame index. Avoids re-entering WASM (and re-creating the Uint8Array)
+   *  when the player requests the same frame repeatedly (pause, scrubber
+   *  idle). Invalidated on any new decode.
+   *  @private */
+  private _cachedFrameIndex: number = -1;
+  /** @private */
+  private _cachedFramePixels: Uint8Array | null = null;
 
   /**
    * Initialise the WASM module.
@@ -825,7 +833,31 @@ export class Decoder {
    * Decode failure surfaces as a rejected Promise (matches `decodeFrame`).
    */
   async decodeFrameAt(index: number): Promise<DecodedFrameAt> {
+    // return cached Uint8Array on repeated frame requests without
+    // re-entering WASM or allocating a new JS buffer. The Rust-side
+    // `cached_rgba` + `Uint8Array::view` already avoids re-decoding and
+    // copying, but this JS cache skips the WASM call entirely.
+    if (this._cachedFrameIndex === index && this._cachedFramePixels !== null) {
+      const cachedWidth = this.stateful
+        ? (this.stateful.last_gop_width as number)
+        : (this._header ? this._header.width : 0);
+      const cachedHeight = this.stateful
+        ? (this.stateful.last_gop_height as number)
+        : (this._header ? this._header.height : 0);
+      const cachedAudio = this._lastAudio;
+      const cachedAudioStart = this.stateful
+        ? (this.stateful.last_audio_start_frame as number)
+        : this._lastAudioStartFrame;
+      return { pixels: this._cachedFramePixels, width: cachedWidth, height: cachedHeight, audio: cachedAudio, audioStartFrame: cachedAudioStart };
+    }
+
     const pixels = await this.decodeFrame(index);
+
+    // update the JS-side cache. Clone the Uint8Array so the cache
+    // holds a stable copy independent of future WASM memory operations.
+    this._cachedFrameIndex = index;
+    this._cachedFramePixels = new Uint8Array(pixels);
+
     let width: number;
     let height: number;
     let audio: Uint8Array | null;

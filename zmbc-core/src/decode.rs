@@ -93,18 +93,34 @@ pub fn reverse_sub_filter_plane(plane: &mut [u8], width: usize, height: usize) {
 /// completely eliminating index multiplication bounds checks for target writing.
 pub fn deplanarize_pixels(planes: &[u8], n: usize, bppb: usize) -> Vec<u8> {
     let mut dest = vec![0u8; n * bppb];
+    deplanarize_pixels_into(planes, n, bppb, &mut dest);
+    dest
+}
+
+/// Write de-planarized R,G,B planes directly into an existing buffer.
+/// Same semantics as [`deplanarize_pixels`] but avoids allocating a new `Vec`.
+/// `dest` must be at least `n * bppb` bytes. For XRGB8888 (`bppb == 4`), the
+/// X channel at offset 3 is written as 0. See .
+pub fn deplanarize_pixels_into(planes: &[u8], n: usize, bppb: usize, dest: &mut [u8]) {
+    debug_assert!(
+        dest.len() >= n * bppb,
+        "deplanarize_pixels_into dest too small"
+    );
     let (r_plane, rest) = planes.split_at(n);
     let (g_plane, b_plane) = rest.split_at(n);
-    for (i, chunk) in dest.chunks_exact_mut(bppb).enumerate() {
+    for (i, chunk) in dest[..n * bppb].chunks_exact_mut(bppb).enumerate() {
         let r = r_plane[i];
         let g = g_plane[i];
         let b = b_plane[i];
         chunk[0] = b;
         chunk[1] = g;
         chunk[2] = r;
-        // X channel (offset 3) stays 0 for XRGB8888; RGB888 doesn't have it.
+        // X channel (offset 3) stays 0 for XRGB8888; for RGB888 (bppb=3)
+        // chunk has exactly 3 bytes so there is no offset 3.
+        if bppb == 4 {
+            chunk[3] = 0;
+        }
     }
-    dest
 }
 
 /// Pixel formats that use planar layout for keyframes.
@@ -199,6 +215,11 @@ pub struct ZmbzDecoder {
     /// motion-vector calls within a delta frame to avoid per-call `Vec::vec!`
     /// allocation (see ).
     scratch: Vec<u8>,
+    /// Pre-allocated scratch buffer for per-frame keyframe body data
+    /// (planar R/G/B planes or pal8-sub body). Reused across calls to
+    /// `decode_keyframe` to avoid `data.to_vec()` on every keyframe
+    /// — see .
+    body_scratch: Vec<u8>,
     palette: [u8; 768],
     /// True if at least one keyframe has been decoded (delta decode
     /// requires this state to be initialized).
@@ -255,6 +276,8 @@ impl ZmbzDecoder {
             prev_frame: vec![0u8; pixel_count * bppb],
             // Pre-allocated scratch for motion-block copy — max one full block.
             scratch: vec![0u8; (bw as usize) * (bh as usize) * bppb],
+            // Pre-allocated scratch for keyframe body data — empty; grows on first use.
+            body_scratch: Vec::new(),
             palette: [0u8; 768],
             have_keyframe: false,
             keyframe_has_sub: false,
@@ -372,17 +395,17 @@ impl ZmbzDecoder {
                     got: data.len(),
                 });
             }
-            let mut planes = data.to_vec();
+            self.body_scratch.clear();
+            self.body_scratch.extend_from_slice(data);
             if self.keyframe_has_sub {
                 let w = self.width as usize;
                 let h = self.height as usize;
                 // Each plane is n bytes; reverse sub on R, G, B planes.
-                reverse_sub_filter_plane(&mut planes[0..n], w, h);
-                reverse_sub_filter_plane(&mut planes[n..2 * n], w, h);
-                reverse_sub_filter_plane(&mut planes[2 * n..3 * n], w, h);
+                reverse_sub_filter_plane(&mut self.body_scratch[..n], w, h);
+                reverse_sub_filter_plane(&mut self.body_scratch[n..2 * n], w, h);
+                reverse_sub_filter_plane(&mut self.body_scratch[2 * n..3 * n], w, h);
             }
-            let interleaved = deplanarize_pixels(&planes, n, self.bppb);
-            self.prev_frame.copy_from_slice(&interleaved);
+            deplanarize_pixels_into(&self.body_scratch, n, self.bppb, &mut self.prev_frame);
         } else if self.bpp == 8 && self.keyframe_has_sub {
             // pal8: single plane with sub filter.
             let expected = self.width as usize * self.height as usize * self.bppb;
@@ -392,9 +415,14 @@ impl ZmbzDecoder {
                     got: data.len(),
                 });
             }
-            let mut body = data.to_vec();
-            reverse_sub_filter_plane(&mut body, self.width as usize, self.height as usize);
-            self.prev_frame.copy_from_slice(&body);
+            self.body_scratch.clear();
+            self.body_scratch.extend_from_slice(data);
+            reverse_sub_filter_plane(
+                &mut self.body_scratch,
+                self.width as usize,
+                self.height as usize,
+            );
+            self.prev_frame.copy_from_slice(&self.body_scratch);
         } else {
             // Packed formats or pal8 without sub: direct copy.
             let expected = self.width as usize * self.height as usize * self.bppb;
@@ -740,15 +768,19 @@ impl ZmbzDecoder {
 ///     — matches the delta steady state for both.
 ///   * **RGB555 / RGB565 packed**: `0` body bytes (direct
 ///     `copy_from_slice`). Peak `prev + RGBA = 6 N / 2 N = 3×`
-///     source-framebuffer — matches delta.
-///   * **RGB888 planar**: `+3 N` body planes + `+3 N`
-///     `deplanarize_pixels` interleaved, both alive inside
+///     source-framebuffer — matches delta.    ///   * **RGB888 planar**: `+3 N` body planes alive inside
 ///     `decode_keyframe`'s `if planar` arm at the same instant as
-///     `prev_frame` (the rgba has not yet been allocated).
-///     Transient peak `3 + 3 + 3 = 9 N / 3 N = 3×`
+///     `prev_frame` (the rgba has not yet been allocated);
+///     `deplanarize_pixels_into` writes directly to `prev_frame`
+///     so the interleaved allocation is eliminated.
+///     Transient peak `3 + 3 = 6 N / 3 N = 2×`
 ///     source-framebuffer.
-///   * **XRGB8888 planar**: `+3 N` body + `+4 N` interleaved,
-///     transient peak `4 + 3 + 4 = 11 N / 4 N = 2.75×`
+///   * **XRGB8888 planar**: `+3 N` body planes alive inside
+///     `decode_keyframe`'s `if planar` arm at the same instant as
+///     `prev_frame` (the rgba has not yet been allocated);
+///     `deplanarize_pixels_into` writes directly to `prev_frame`
+///     so the interleaved allocation is eliminated.
+///     Transient peak `4 + 3 = 7 N / 4 N = 1.75×`
 ///     source-framebuffer.
 ///
 /// **The keyframe transient overshoots the delta steady state by

@@ -360,3 +360,37 @@ body {
     text-align: left;
   }
 }
+
+/* ── Stats-for-nerds overlay ─────────────────────────────── */
+.stats-for-nerds {
+  position: fixed;
+  bottom: 8px;
+  right: 8px;
+  z-index: 100;
+  background: rgba(0, 0, 0, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+  padding: 6px 10px;
+  font-family: 'Courier New', monospace;
+  font-size: 11px;
+  color: #cccccc;
+  line-height: 1.6;
+  pointer-events: none;
+  user-select: none;
+}
+
+.stats-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  white-space: nowrap;
+}
+
+.stats-label {
+  color: #888888;
+}
+
+.stats-value {
+  color: #cccccc;
+  text-align: right;
+}

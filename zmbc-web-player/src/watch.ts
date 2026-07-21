@@ -7,6 +7,7 @@ import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset } from "zmbc-web-player-shared/shaders";
 import { AudioPlayer } from "zmbc-web-player-shared/audio";
 import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
+import { PlayerStats } from "zmbc-web-player-shared/player-stats";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
 
@@ -54,10 +55,17 @@ export function renderWatch(container: HTMLElement, url: string): void {
 
   document.getElementById("back")!.addEventListener("click", () => navigate("/"));
 
+  // Clean up any previous WatchApp instance before creating a new one.
+  let prevApp = (container as any).__watchApp as WatchApp | undefined;
+  if (prevApp) {
+    prevApp.destroy();
+  }
+
   const canvas = document.getElementById("canvas") as HTMLCanvasElement;
   const renderer = new Renderer(canvas);
   const decoder = new Decoder();
-  const app = new WatchApp(decoder, renderer, url);
+  const app = new WatchApp(decoder, renderer, url, container);
+  (container as any).__watchApp = app;
   app.init().catch((e) => setStatus(`Error: ${e.message}`));
 }
 
@@ -69,15 +77,23 @@ class WatchApp {
   private header: HeaderInfo | null = null;
   private audio = new AudioPlayer();
 
+  /** Public so renderWatch can access it for debug / stats cleanup. */
+  stats: PlayerStats | null = null;
+  private container: HTMLElement;
+
   constructor(
     private decoder: Decoder,
     private renderer: Renderer,
     private url: string,
-  ) {}
+    container: HTMLElement,
+  ) {
+    this.container = container;
+  }
 
   async init(): Promise<void> {
     await this.decoder.initWasm();
     this.header = await this.decoder.loadStreaming(this.url);
+    this.stats = new PlayerStats({ parent: this.container });
     const fc = this.decoder.frameCount;
     const scrubber = getEl<HTMLInputElement>("scrubber");
     scrubber.max = String(fc > 0 ? fc - 1 : 0);
@@ -210,12 +226,23 @@ class WatchApp {
     this.showFrame(frame).catch((e) => setStatus(`Decode error: ${e.message}`));
   }
 
+  /** Clean up the WatchApp — destroy stats overlay and cancel animation. */
+  destroy(): void {
+    this.playing = false;
+    cancelAnimationFrame(this.animId);
+    this.stats?.destroy();
+    this.stats = null;
+  }
+
   private async showFrame(index: number): Promise<void> {
     if (!this.header) return;
+    const t0 = performance.now();
     const pixels = await this.decoder.decodeFrame(index);
+    const decodeMs = performance.now() - t0;
     this.renderer.uploadFrame(pixels, this.header.width, this.header.height);
     getEl<HTMLInputElement>("scrubber").value = String(index);
     getEl<HTMLSpanElement>("info").textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
+    this.stats?.recordDecode(decodeMs, index, this.decoder.frameCount, this.header.width, this.header.height);
 
     const audio = this.decoder.lastAudio;
     if (audio && audio.length > 0) {

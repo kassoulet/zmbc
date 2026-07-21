@@ -2,7 +2,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use eframe::egui::Color32;
+use eframe::egui::{Color32, StrokeKind};
 use png::Encoder as PngEncoder;
 use zmbc_core::{bpp_bytes, CompressionType};
 
@@ -332,6 +332,93 @@ impl PlayerApp {
             });
     }
 
+    /// YouTube-style "Stats for nerds" overlay — time-series
+    /// sparklines showing GOP cache hit rate, audio buffer fill, and
+    /// decoder scratch size over recent playback frames. Anchored
+    /// bottom-right, semi-transparent, non-interactive. Toggled via
+    /// `Ctrl+D`.
+    pub(crate) fn render_stats_for_nerds(&self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::new("stats_for_nerds"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-8.0, -8.0])
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 200))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        let spark_w = 120.0;
+                        let spark_h = 24.0;
+                        let label_w = 140.0;
+
+                        // ── GOP cache hit rate ──
+                        let snaps = self.gop_cache.snapshot_history();
+                        draw_sparkline(
+                            ui,
+                            "GOP cache hit",
+                            snaps.iter().map(|s| s.hit_rate * 100.0),
+                            100.0,
+                            0.0,
+                            Color32::from_rgb(80, 200, 80),
+                            spark_w,
+                            spark_h,
+                        );
+
+                        // ── Audio buffer fill ──
+                        if let Some(ref audio) = self.audio {
+                            let audio_snaps = audio.snapshot_history();
+                            draw_sparkline(
+                                ui,
+                                "Audio fill",
+                                audio_snaps.iter().map(|s| s.fill_ratio * 100.0),
+                                100.0,
+                                0.0,
+                                Color32::from_rgb(80, 180, 240),
+                                spark_w,
+                                spark_h,
+                            );
+                        }
+
+                        // ── Decoder scratch size ──
+                        let scratch_kib = self.decoder.prev_frame_capacity() as f64 / 1024.0;
+                        let label = format!(
+                            "Scratch: {:.0} KiB ({}×{} bpp={})",
+                            scratch_kib, self.width, self.height, self.bpp
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                egui::vec2(label_w, 16.0),
+                                egui::Label::new(
+                                    egui::RichText::new(&label).monospace().size(10.0),
+                                ),
+                            );
+                        });
+
+                        // ── FPS estimate ──
+                        let target_ms =
+                            (1000.0 * self.framerate.den as f64) / self.framerate.num as f64;
+                        ui.horizontal(|ui| {
+                            let fps = if target_ms > 0.0 {
+                                1000.0 / target_ms
+                            } else {
+                                0.0
+                            };
+                            ui.add_sized(
+                                egui::vec2(label_w + spark_w, 16.0),
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "FPS: {:.2}  |  Decode: {:.1} ms",
+                                        fps, self.last_decode_ms
+                                    ))
+                                    .monospace()
+                                    .size(10.0),
+                                ),
+                            );
+                        });
+                    });
+            });
+    }
+
     /// In-app "Save Frame as PNG" panel.
     pub(crate) fn render_save_panel(&mut self, ctx: &egui::Context) {
         let mut open = self.save_panel_open;
@@ -382,6 +469,65 @@ impl PlayerApp {
             });
         self.save_panel_open = open;
     }
+}
+
+/// Draw a small sparkline (`spark_w × spark_h` px) with a label and current
+/// value. `values` is the time-series data (most recent last); `max_v` / `min_v`
+/// define the vertical axis; `label` is displayed to the left. .
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_sparkline(
+    ui: &mut egui::Ui,
+    label: &str,
+    values: impl Iterator<Item = f64>,
+    max_v: f64,
+    min_v: f64,
+    color: Color32,
+    spark_w: f32,
+    spark_h: f32,
+) {
+    let vals: Vec<f64> = values.collect();
+    let current = vals.last().copied().unwrap_or(0.0);
+    let label_w = 140.0;
+
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            egui::vec2(label_w, spark_h),
+            egui::Label::new(
+                egui::RichText::new(format!("{}: {:.0}", label, current))
+                    .monospace()
+                    .size(10.0),
+            ),
+        );
+        let (_resp, painter) =
+            ui.allocate_painter(egui::vec2(spark_w, spark_h), egui::Sense::hover());
+        let rect = painter.clip_rect();
+        let h = rect.height();
+        let w = rect.width();
+        let range = (max_v - min_v).max(1.0);
+        let n = vals.len();
+        if n >= 2 {
+            let step = w / (n - 1) as f32;
+            let mut prev_x = rect.left();
+            let mut prev_y = rect.bottom() - ((vals[0] - min_v) / range * h as f64) as f32;
+            for (i, &v) in vals.iter().enumerate().skip(1) {
+                let x = rect.left() + i as f32 * step;
+                let y = rect.bottom() - ((v - min_v) / range * h as f64) as f32;
+                painter.line_segment(
+                    [egui::pos2(prev_x, prev_y), egui::pos2(x, y)],
+                    egui::Stroke::new(1.5, color),
+                );
+                prev_x = x;
+                prev_y = y;
+            }
+        }
+        // Draw a subtle frame around the sparkline.
+        painter.rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(0.5, Color32::from_gray(80)),
+            StrokeKind::Outside,
+        );
+    });
 }
 
 pub(crate) fn ensure_png_ext(s: &str) -> String {

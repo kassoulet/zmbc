@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block content %}
+<div id="main-content">
+  <h2 class="mb-3">Failed Jobs</h2>
+  {% if failed %}
+  <table class="table table-striped">
+    <thead>
+      <tr>
+        <th>Filename</th>
+        <th>Stage</th>
+        <th>Timestamp</th>
+        <th>Log</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for f in failed %}
+      <tr>
+        <td>{{ f.filename }}</td>
+        <td><span class="badge {% if f.stage == 'mkv' %}bg-primary{% else %}bg-warning text-dark{% endif %}">{{ f.stage|upper }}</span></td>
+        <td>{{ f.timestamp }}</td>
+        <td><a href="{{ f.log_path }}" class="btn btn-sm btn-outline-danger">View Log</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="alert alert-success">No failed jobs. Everything is running smoothly!</div>
+  {% endif %}
+  <a href="/" class="btn btn-secondary mt-3">Back to Dashboard</a>
+</div>
+{% endblock %}

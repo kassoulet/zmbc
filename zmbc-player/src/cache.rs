@@ -1,6 +1,22 @@
+use std::collections::VecDeque;
 use std::thread;
 
 use zmbc_core::{CompressionType, PixelFormat, ZmbzDecoder};
+
+/// A single observation of the GOP cache state at a point in time.
+/// Used by the stats-for-nerds time-series overlay.
+/// Fields are public for the overlay to read; clippy `dead_code` is
+/// suppressed because the overlay and snapshot are in separate files.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct GopCacheSnapshot {
+    pub(crate) hit_rate: f64,
+    pub(crate) front_frames: usize,
+    pub(crate) back_frames: usize,
+    pub(crate) prefetching: bool,
+    pub(crate) total_hits: u64,
+    pub(crate) total_misses: u64,
+}
 
 /// Manages the double-buffered GOP decode cache for smooth playback.
 ///
@@ -37,6 +53,10 @@ pub(crate) struct GopCache {
     pub(crate) hits: u64,
     /// Number of advances that required a full GOP decode (cache misses).
     pub(crate) misses: u64,
+    /// Ring buffer of recent cache-state snapshots for the stats-for-nerds
+    /// time-series overlay. Pushed on every GOP advance or cache
+    /// miss/hit event. Bounded to the last 240 samples (~8 s at 30 fps).
+    pub(crate) snapshot_history: VecDeque<GopCacheSnapshot>,
 }
 
 impl GopCache {
@@ -50,6 +70,7 @@ impl GopCache {
             prefetch_handle: None,
             hits: 0,
             misses: 0,
+            snapshot_history: VecDeque::with_capacity(240),
         }
     }
 
@@ -83,8 +104,26 @@ impl GopCache {
         self.front_unit = usize::MAX;
         self.back.clear();
         self.back_unit = usize::MAX;
+        self.snapshot_history.clear();
         // Drop the handle; the thread will finish but its result is discarded.
         self.prefetch_handle = self.prefetch_handle.take();
+    }
+
+    /// Record a snapshot of the current cache state for the stats-for-nerds
+    /// overlay. Bounded to 240 samples; oldest evicted on overflow.
+    pub(crate) fn record_snapshot(&mut self) {
+        let snap = GopCacheSnapshot {
+            hit_rate: self.hit_rate(),
+            front_frames: self.front.len(),
+            back_frames: self.back.len(),
+            prefetching: self.is_prefetching(),
+            total_hits: self.hits,
+            total_misses: self.misses,
+        };
+        if self.snapshot_history.len() >= 240 {
+            self.snapshot_history.pop_front();
+        }
+        self.snapshot_history.push_back(snap);
     }
 
     /// Print cache performance stats to stderr.
@@ -101,6 +140,11 @@ impl GopCache {
             "[video] GOP cache stats: hits={} misses={} total={} hit_rate={hit_pct:.1}%",
             self.hits, self.misses, total
         );
+    }
+
+    /// Return the snapshot history for the stats-for-nerds overlay.
+    pub(crate) fn snapshot_history(&self) -> &VecDeque<GopCacheSnapshot> {
+        &self.snapshot_history
     }
 
     /// Cache hit rate in `0.0..=1.0`. Returns `0.0` when no advance

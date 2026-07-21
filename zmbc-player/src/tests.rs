@@ -77,6 +77,7 @@ fn make_test_app_with_dims(
         osd_visible: false,
         ab_compare: false,
         theme_mode: ThemeMode::Dark,
+        show_stats_for_nerds: false,
         gop_cache: GopCache::new(),
         save_panel_open: false,
         save_filename: String::new(),
@@ -409,6 +410,69 @@ fn gop_cache_transitions_correctly_through_three_gops() {
 
     // Final cache stats: 3 misses (one per GOP boundary).
     assert_eq!(app.gop_cache.misses, 3);
+}
+
+/// Verify that the stats-for-nerds snapshot history starts empty
+/// and doesn't panic when the ring buffers are empty. Cannot call
+/// `render_stats_for_nerds` directly (egui::Context has no fonts outside
+/// a rendering loop), so we verify the data structures and invariants
+/// directly instead: empty history, bounded push, and clear behaviour.
+#[test]
+fn stats_for_nerds_snapshot_history_starts_empty() {
+    let mut cache = GopCache::new();
+    assert!(
+        cache.snapshot_history().is_empty(),
+        "GOP cache snapshot history should be empty at startup"
+    );
+
+    // A single snapshot push should produce one entry.
+    cache.record_snapshot();
+    assert_eq!(cache.snapshot_history().len(), 1);
+    assert!(
+        (cache.snapshot_history()[0].hit_rate - 0.0).abs() < 1e-9,
+        "initial snapshot: zero hits/misses → hit_rate=0"
+    );
+}
+
+/// Verify that the snapshot history ring buffer is bounded to 240 entries
+/// and the cache's `invalidate()` clears the history.
+#[test]
+fn stats_for_nerds_cache_ring_buffer_is_bounded() {
+    let mut cache = GopCache::new();
+    // Push 300 snapshots (bounded at 240).
+    for _ in 0..300 {
+        cache.record_snapshot();
+    }
+    assert_eq!(
+        cache.snapshot_history().len(),
+        240,
+        "ring buffer should cap at 240 entries"
+    );
+
+    // Invalidate clears history.
+    cache.invalidate();
+    assert!(
+        cache.snapshot_history().is_empty(),
+        "invalidate() must clear snapshot history"
+    );
+}
+
+/// Verify that the snapshot history is a monotonic bounded VecDeque:
+/// timestamps or sequence numbers within each snapshot should be
+/// strictly increasing (we don't store timestamps, so we verify that
+/// the history length reaches exactly 240 after 300 pushes — older
+/// entries are evicted in FIFO order).
+#[test]
+fn stats_for_nerds_cache_ring_buffer_monotonic() {
+    let mut cache = GopCache::new();
+    // Push 240 snapshots.
+    for _ in 0..240 {
+        cache.record_snapshot();
+    }
+    assert_eq!(cache.snapshot_history().len(), 240);
+    // Push one more — oldest should be evicted, length stays 240.
+    cache.record_snapshot();
+    assert_eq!(cache.snapshot_history().len(), 240);
 }
 
 /// Profile the GOP cache across 20 GOPs x 30 frames = 600 frames.

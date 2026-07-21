@@ -133,6 +133,12 @@ pub(crate) struct PlayerApp {
     pub(crate) save_panel_open: bool,
     pub(crate) save_filename: String,
 
+    // ── stats-for-nerds overlay ──
+    /// `Ctrl+D` — toggle the YouTube-style buffer-history sparkline
+    /// overlay (stats-for-nerds, ). Independent of the F1 debug
+    /// dashboard; can be toggled on/off at any time.
+    pub(crate) show_stats_for_nerds: bool,
+
     // ── verbose diagnostics ──
     pub(crate) verbose: bool,
 
@@ -329,6 +335,7 @@ impl PlayerApp {
             last_decode_ms: first_ms,
             speed_multiplier: 1.0,
             loop_enabled: true,
+            show_stats_for_nerds: false,
             osd_visible: false,
             ab_compare: false,
             theme_mode: initial_theme,
@@ -338,6 +345,11 @@ impl PlayerApp {
             verbose,
             error_message: None,
         };
+        // record initial stats-for-nerds snapshot after first frame.
+        app.gop_cache.record_snapshot();
+        if let Some(ref a) = app.audio {
+            a.record_snapshot();
+        }
         app.kick_background_decode(1);
         Ok(app)
     }
@@ -506,6 +518,11 @@ impl PlayerApp {
         // and audio/video desync.
         self.last_decode_ms = ms;
         self.record_decode_time(ms);
+        // record stats-for-nerds snapshots after each frame advance.
+        self.gop_cache.record_snapshot();
+        if let Some(ref audio) = self.audio {
+            audio.record_snapshot();
+        }
         self.push_current_audio();
         if self.verbose && self.current_idx > 0 && self.current_idx.is_multiple_of(100) {
             self.log_gop_cache_stats();
@@ -702,6 +719,11 @@ impl PlayerApp {
         self.pts = Duration::ZERO;
         self.last_decode_ms = final_ms;
         self.record_decode_time(final_ms);
+        // record stats-for-nerds snapshots after retreat.
+        self.gop_cache.record_snapshot();
+        if let Some(ref audio) = self.audio {
+            audio.record_snapshot();
+        }
         // Only clear audio when paused — consistent with seek_to().
         if !self.playing {
             if let Some(ref audio) = self.audio {
@@ -855,6 +877,11 @@ impl PlayerApp {
         self.pts = Duration::ZERO;
         self.last_decode_ms = final_ms;
         self.record_decode_time(final_ms);
+        // record stats-for-nerds snapshots after seek.
+        self.gop_cache.record_snapshot();
+        if let Some(ref audio) = self.audio {
+            audio.record_snapshot();
+        }
         // Always clear the audio ring buffer on seek — stale
         // samples from the previous position would play at the
         // wrong time, especially when seeking while playing.
@@ -1023,6 +1050,11 @@ impl PlayerApp {
         self.pts = Duration::ZERO;
         self.last_decode_ms = ms;
         self.record_decode_time(ms);
+        // record stats-for-nerds snapshots on loop wrap.
+        self.gop_cache.record_snapshot();
+        if let Some(ref audio) = self.audio {
+            audio.record_snapshot();
+        }
         if self.audio_enabled {
             if let Some(ref audio) = self.audio {
                 audio.clear();
@@ -1168,6 +1200,9 @@ impl eframe::App for PlayerApp {
             if i.key_pressed(egui::Key::O) {
                 self.osd_visible = !self.osd_visible;
             }
+            if ctrl && i.key_pressed(egui::Key::D) && self.show_debug {
+                self.show_stats_for_nerds = !self.show_stats_for_nerds;
+            }
             if i.key_pressed(egui::Key::B) {
                 self.ab_compare = !self.ab_compare;
                 if !self.ab_compare {
@@ -1219,6 +1254,9 @@ impl eframe::App for PlayerApp {
         }
         if self.osd_visible {
             self.render_osd(ctx);
+        }
+        if self.show_debug && self.show_stats_for_nerds {
+            self.render_stats_for_nerds(ctx);
         }
         if self.save_panel_open {
             self.render_save_panel(ctx);
