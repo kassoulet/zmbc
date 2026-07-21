@@ -440,3 +440,168 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
     expect(() => parseHeader(buf)).toThrow(/unknown display aspect ratio/);
   });
 });
+
+// ── multi-resolution .zmbc playback regression test ─────────────
+//
+// zmbc-web-player-simple silently mis-renders variable-resolution
+// .zmbc files because the player + decoder + renderer all hard-code
+// `header.width × header.height`. Per-GOP dimensions are present in
+// the wire format (ROADMAP §6.34: gop_width / gop_height in the
+// 32-byte GOP lead-in) but never propagate from the WASM layer up to
+// `Decoder.decodeFrame`'s return type. This fence pins the broken
+// behaviour today: a frame from the second GOP returns a buffer
+// sized for the header's max dimensions, not the frame's actual
+// per-GOP dimensions.
+//
+// The fixture is a 604-byte two-input concat packed with `--multi-res`:
+//   input A 32×32, 1 frame  →  GOP 1  (gop_width × gop_height = 32×32)
+//   input B 16×16, 1 frame  →  GOP 2  (gop_width × gop_height = 16×16)
+// header dims = max(32, 16) × max(32, 16) = 32×32 (multi-res semantics).
+//
+// decodeFrame(0) reads GOP 1's keyframe (32×32) → 32×32×4 = 4096 bytes.
+// decodeFrame(1) reads GOP 2's keyframe (16×16):
+//    today: returns 32×32×4 = 4096 bytes (header.max — bug fingerprint)
+//    returns 16×16×4 = 1024 bytes (per-GOP dim plumbed end-to-end)
+//
+// See ROADMAP for the full fix scope (decoder returns
+// { pixels, width, height } so the player can size the WebGL texture
+// per frame). The .not.toBe(primary) assertion is the canonical
+// finger-print today; the .toBe(secondary) is the post-fix pin.
+describe("Decoder multi-resolution playback", () => {
+  it("decodeFrame on a frame from the 2nd GOP yields correct per-GOP buffer size, not header.max", async () => {
+    const wasmPath = fileURLToPath(
+      new URL("../pkg-dev/zmbc_server_bg.wasm", import.meta.url),
+    );
+    // Synchronous Module compile works around the V8/Node externref-table
+    // grow bug that fires under async instantiation from a Buffer source.
+    const wasmModule = new WebAssembly.Module(readFileSync(wasmPath));
+
+    const fixturePath = fileURLToPath(
+      new URL("../tests/fixtures/multi_res_2gops.zmbc", import.meta.url),
+    );
+    const buf = readFileSync(fixturePath);
+
+    const decoder = new Decoder();
+    await decoder.initWasm(wasmModule);
+    const header = decoder.loadFromArrayBuffer(
+      buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    );
+
+    // Fixture sanity checks — these guard against silent regressions
+    // in the fixture itself (e.g. a future encoder change that
+    // collapses multi-res to a single resolution).
+    expect(header.width).toBe(32);
+    expect(header.height).toBe(32);
+    expect(header.framerate_num).toBeGreaterThan(0);
+    expect(header.framerate_den).toBeGreaterThan(0);
+
+    // 1 frame per input × 2 inputs == 2 frames in 2 GOPs.
+    expect(decoder.frameCount).toBe(2);
+
+    // RGBA bpp output regardless of source pix_fmt (RGB565 → raw_to_rgba).
+    const bpp = 4;
+
+    // Positive control: GOP 1 (32×32). Today's decoder sizing agrees
+    // with the header here (header.max == GOP 1 dim), so this assertion
+    // passes today and post-fix. If it fails, the decoder is broken
+    // for single-resolution too — a harder regression.
+    const frameGop1 = await decoder.decodeFrame(0);
+    expect(frameGop1.length).toBe(header.width * header.height * bpp);
+
+    // Regression target: GOP 2 (16×16). The buffer length today
+    // matches header.max (4096), not the actual per-GOP dim (1024).
+    // will plumb per-GOP dims end-to-end so this assertion
+    // holds. `not.toBe` here is the *current* finger-print of the
+    // bug; `toBe` on the next line is the post-fix pin.
+    const frameGop2 = await decoder.decodeFrame(1);
+    expect(frameGop2.length).not.toBe(header.width * header.height * bpp);
+
+    // Post-fix pin: a frame from GOP 2 occupies exactly its per-GOP
+    // pixel count. If a future implementation returns a wrong
+    // (smaller or larger) buffer size for some other reason, this
+    // surfaces the regression directly. The 1024-byte matching is what
+    // the post-player needs to size the WebGL texture correctly.
+    expect(frameGop2.length).toBe(16 * 16 * bpp);
+  });
+});
+
+// ── typed-shape contract test ───────────────────────────────────
+//
+// Locks the per-GOP dim propagation through the bundled-shape API:
+// `Decoder.decodeFrameAt(index)` returns `{ pixels, width, height,
+// audio, audioStartFrame }` so the simple-player can size the WebGL
+// texture + canvas per frame for multi-res files. ROADMAP / §6.34.
+describe("Decoder.decodeFrameAt", () => {
+  it("returns per-GOP width/height for each frame in a 2-GOP multi-res fixture", async () => {
+    const wasmPath = fileURLToPath(
+      new URL("../pkg-dev/zmbc_server_bg.wasm", import.meta.url),
+    );
+    const wasmModule = new WebAssembly.Module(readFileSync(wasmPath));
+
+    const fixturePath = fileURLToPath(
+      new URL("../tests/fixtures/multi_res_2gops.zmbc", import.meta.url),
+    );
+    const buf = readFileSync(fixturePath);
+
+    const decoder = new Decoder();
+    await decoder.initWasm(wasmModule);
+    decoder.loadFromArrayBuffer(
+      buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    );
+
+    // Fixture: header dims = max(32, 16) = 32×32 (multi-res semantics).
+    // GOP 1 (32×32) maps to absolute frame 0; GOP 2 (16×16) maps to
+    // absolute frame 1. 1 frame per input × 2 inputs == 2 frames total.
+    expect(decoder.frameCount).toBe(2);
+
+    // Bundled-shape contract:
+    //  - GOP 1 frame 0: pixels buffer for 32×32, dims returned = 32×32.
+    //  - GOP 2 frame 1: pixels buffer for 16×16, dims returned = 16×16.
+    //  - audio / audioStartFrame carry through symmetric with last_audio.
+    const packed0 = await decoder.decodeFrameAt(0);
+    expect(packed0.width).toBe(32);
+    expect(packed0.height).toBe(32);
+    expect(packed0.pixels.length).toBe(32 * 32 * 4);
+    expect(typeof packed0.audioStartFrame).toBe("number");
+    // audio may be null for fixture with no FLAC payload (audio_codec=None).
+
+    const packed1 = await decoder.decodeFrameAt(1);
+    expect(packed1.width).toBe(16);
+    expect(packed1.height).toBe(16);
+    expect(packed1.pixels.length).toBe(16 * 16 * 4);
+    expect(typeof packed1.audioStartFrame).toBe("number");
+  });
+
+  it("exposes lastGopWidth / lastGopHeight accessors matching the bundled shape", async () => {
+    const wasmPath = fileURLToPath(
+      new URL("../pkg-dev/zmbc_server_bg.wasm", import.meta.url),
+    );
+    const wasmModule = new WebAssembly.Module(readFileSync(wasmPath));
+
+    const fixturePath = fileURLToPath(
+      new URL("../tests/fixtures/multi_res_2gops.zmbc", import.meta.url),
+    );
+    const buf = readFileSync(fixturePath);
+
+    const decoder = new Decoder();
+    await decoder.initWasm(wasmModule);
+    decoder.loadFromArrayBuffer(
+      buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    );
+
+    // Before any decode: the accessors fall back to header dims
+    // (single-res contract). ROADMAP getter hover state.
+    expect(decoder.lastGopWidth).toBe(32);
+    expect(decoder.lastGopHeight).toBe(32);
+
+    // After decoding GOP 1: accessors reflect GOP 1's actual dims.
+    await decoder.decodeFrameAt(0);
+    expect(decoder.lastGopWidth).toBe(32);
+    expect(decoder.lastGopHeight).toBe(32);
+
+    // After decoding GOP 2: accessors reflect GOP 2's actual dims.
+    await decoder.decodeFrameAt(1);
+    expect(decoder.lastGopWidth).toBe(16);
+    expect(decoder.lastGopHeight).toBe(16);
+  });
+});

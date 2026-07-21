@@ -45,6 +45,21 @@ export interface FooterIndexEntry {
   is_keyframe: boolean;
 }
 
+/** Bundled per-frame record returned by `Decoder.decodeFrameAt()`.
+ *  ROADMAP `width`/`height` are the GOP's own dims (equal to
+ *  `header.width`/`header.height` for single-res files; tracks each
+ *  GOP's own dims for multi-res files per ROADMAP §6.34). `audio` is
+ *  `null` when the current GOP carries no FLAC payload; `audioStartFrame`
+ *  is the absolute (0-indexed) frame number of the GOP's first frame,
+ *  used by the player for A/V offset derivation. */
+export interface DecodedFrameAt {
+  pixels: Uint8Array;
+  width: number;
+  height: number;
+  audio: Uint8Array | null;
+  audioStartFrame: number;
+}
+
 interface ZmbcWasmDecoder {
   /** Full-file constructor. */
   new(buffer: Uint8Array): ZmbcWasmDecoder;
@@ -63,6 +78,12 @@ interface ZmbcWasmDecoder {
   readonly last_audio: Uint8Array;
   /** Frame number of the first frame of the GOP that produced last_audio. */
   readonly last_audio_start_frame: number;
+  /** Width (px) of the most recently decoded GOP block's frames; equal to
+   *  `header.width` for single-res files. ROADMAP / §6.34. */
+  readonly last_gop_width: number;
+  /** Height (px) of the most recently decoded GOP block's frames;
+   *  symmetric with [`last_gop_width`]. ROADMAP / §6.34. */
+  readonly last_gop_height: number;
 }
 
 /** Legacy free-function API (fallback when stateful decoder isn't available). */
@@ -499,6 +520,12 @@ export class Decoder {
   private _cumulativeFrameCount: number = 0;
   /** Raw FLAC audio bytes from the most recent GOP block (null if no audio). */
   private _lastAudio: Uint8Array | null = null;
+  /** Absolute frame number of the GOP that produced `_lastAudio`. Used by
+   *  the legacy free-function fallback path in `decodeFrameAt` to provide
+   *  `audioStartFrame` when the stateful WASM decoder isn't available.
+   *  ROADMAP . Initialised to 0; updated alongside `_lastAudio` in
+   *  the stateful full-file / streaming GOP-block decode paths. */
+  private _lastAudioStartFrame: number = 0;
 
   /**
    * Initialise the WASM module.
@@ -767,6 +794,57 @@ export class Decoder {
   get metadata_json(): string | null {
     if (this.stateful) return this.stateful.metadata_json;
     return null;
+  }
+
+  /** Width (px) of the most recently decoded GOP block's frames. Equal to
+   *  `header.width` for single-res files; tracks each GOP's own dims for
+   *  multi-res files. ROADMAP / §6.34. */
+  get lastGopWidth(): number {
+    if (this.stateful) return this.stateful.last_gop_width as number;
+    return this._header ? this._header.width : 0;
+  }
+
+  /** Height (px) of the most recently decoded GOP block's frames. Symmetric
+   *  with [`lastGopWidth`]. ROADMAP / §6.34. */
+  get lastGopHeight(): number {
+    if (this.stateful) return this.stateful.last_gop_height as number;
+    return this._header ? this._header.height : 0;
+  }
+
+  /**
+   * Frame N as the full bundled record, with per-GOP dims + optional audio.
+   * Additive over [`decodeFrame`] — the existing `Promise<Uint8Array>` API
+   * is unchanged for callers that don't need per-frame dim awareness.
+   *
+   * ROADMAP returns `{ pixels, width, height, audio, audioStartFrame }`
+   * so the player can size the WebGL texture per frame for multi-res
+   * playback. `audio` is `null` when the current GOP carries no FLAC
+   * payload; `audioStartFrame` is the absolute (0-indexed) frame number
+   * of the GOP's first frame, used by the player for A/V offset derivation.
+   *
+   * Decode failure surfaces as a rejected Promise (matches `decodeFrame`).
+   */
+  async decodeFrameAt(index: number): Promise<DecodedFrameAt> {
+    const pixels = await this.decodeFrame(index);
+    let width: number;
+    let height: number;
+    let audio: Uint8Array | null;
+    let audioStartFrame: number;
+    if (this.stateful) {
+      width = this.stateful.last_gop_width as number;
+      height = this.stateful.last_gop_height as number;
+      const a = this.stateful.last_audio as Uint8Array;
+      audio = a && a.length > 0 ? new Uint8Array(a) : null;
+      audioStartFrame = this.stateful.last_audio_start_frame as number;
+    } else {
+      // Legacy free-function path: WASM doesn't expose last_gop_*; fall
+      // back to header dims (multi-res unsupported in legacy mode).
+      width = this._header ? this._header.width : 0;
+      height = this._header ? this._header.height : 0;
+      audio = this._lastAudio;
+      audioStartFrame = this._lastAudioStartFrame;
+    }
+    return { pixels, width, height, audio, audioStartFrame };
   }
 }
 

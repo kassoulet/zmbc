@@ -13,6 +13,13 @@ export class Renderer {
   private canvas: HTMLCanvasElement;
   private videoW = 0;
   private videoH = 0;
+  /** Width (px) of the most recent texture upload. Tracks dims that
+   *  `texImage2D` was called with so future uploads of the same
+   *  dimensions can skip the implicit GPU reallocation. ROADMAP . */
+  private _texW = 0;
+  /** Height (px) of the most recent texture upload. Symmetric with
+   *  [`Renderer._texW`]. ROADMAP . */
+  private _texH = 0;
 
   public crtPreset: CRTPreset = "off";
 
@@ -73,12 +80,18 @@ export class Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
-  /** Upload RGBA pixel data and draw. */
+  /** Upload RGBA pixel data and draw. WebGL's `texImage2D` reallocates
+   *  the GPU-side storage automatically when the dimensions differ from
+   *  the prior upload — that's the multi-res path: a 32×32 GOP
+   *  followed by a 16×16 GOP reuses the same texture handle, the driver
+   *  resizes the underlying memory. ROADMAP . */
   uploadFrame(pixels: Uint8Array, width: number, height: number): void {
     const gl = this.gl;
 
     this.videoW = width;
     this.videoH = height;
+    this._texW = width;
+    this._texH = height;
 
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
