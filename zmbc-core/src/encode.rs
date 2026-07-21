@@ -768,6 +768,7 @@ impl ZmbzEncoder {
     /// and early-abort individual candidates on the first mismatching byte. We also
     /// early-abort the entire candidate search the moment we find a valid offset with
     /// a 100% exact match.
+    #[allow(clippy::needless_range_loop)]
     fn best_motion_vector(&self, current: &[u8], bx: u16, by: u16) -> BestMotionDecision {
         let width_bytes = self.width as usize * self.bppb;
         let bx_bytes = bx as usize * self.bppb;
@@ -780,17 +781,36 @@ impl ZmbzEncoder {
         let bh = self.bh as usize;
         let height = self.height as usize;
 
-        // ── 1) Check current vs prev_frame block at offset (0,0).
-        // If the same-location block matches exactly, we can early-return OP_SKIP.
-        let mut zero_offset_matches = true;
+        // Optimized by Bolt: Pre-slice the rows of the current block
+        // to avoid slicing the current buffer repeatedly inside the loops.
+        // We use a stack array here because bh is always <= 8 (8 for pal8, 4 for others).
+        // To prevent release-mode panics if custom/malformed block dimensions exceed support,
+        // we add a strict bounds check with a safe early-return fallback.
+        if bh > 64 {
+            return BestMotionDecision {
+                dx: 0,
+                dy: 0,
+                skip: false,
+                use_mv: false,
+            };
+        }
+        let mut cur_rows = [&[] as &[u8]; 64];
+        let mut num_rows = 0;
         for row in 0..bh {
             if by as usize + row >= height {
                 break;
             }
             let cur_off = cur_base + row * width_bytes;
-            if current[cur_off..cur_off + len_bytes]
-                != self.prev_frame[cur_off..cur_off + len_bytes]
-            {
+            cur_rows[row] = &current[cur_off..cur_off + len_bytes];
+            num_rows += 1;
+        }
+
+        // ── 1) Check current vs prev_frame block at offset (0,0).
+        // If the same-location block matches exactly, we can early-return OP_SKIP.
+        let mut zero_offset_matches = true;
+        for row in 0..num_rows {
+            let cur_off = cur_base + row * width_bytes;
+            if cur_rows[row] != &self.prev_frame[cur_off..cur_off + len_bytes] {
                 zero_offset_matches = false;
                 break;
             }
@@ -809,6 +829,9 @@ impl ZmbzEncoder {
         // Since we only use the motion vector if SAD == 0 (to preserve exact lossless decoding),
         // we can stop scanning as soon as we find the first displacement that is 100% identical,
         // and we can also early-abort any candidate check at the first row with mismatching bytes.
+        //
+        // Optimized by Bolt: Hoist the y-coordinate bounds check and the row offset base
+        // calculation (dy loop-invariants) outside of the inner dx loop to avoid redundant operations.
         let r = SEARCH_WINDOW_RADIUS as i32;
         let w = self.width as i32;
         let h = self.height as i32;
@@ -816,27 +839,28 @@ impl ZmbzEncoder {
         let bh_i32 = self.bh as i32;
 
         for dy in -r..=r {
+            let by_src = by as i32 + dy;
+            if by_src < 0 || by_src + bh_i32 > h {
+                continue; // source row out of bounds
+            }
+            let row_offset_base = by_src as usize * width_bytes;
+
             for dx in -r..=r {
                 if dx == 0 && dy == 0 {
                     continue;
                 }
                 let bx_src = bx as i32 + dx;
-                let by_src = by as i32 + dy;
-                if bx_src < 0 || by_src < 0 || bx_src + bw_i32 > w || by_src + bh_i32 > h {
-                    continue; // source block out of bounds — invalid candidate.
+                if bx_src < 0 || bx_src + bw_i32 > w {
+                    continue; // source column out of bounds
                 }
 
                 // Verify if the displaced block is byte-exact identical to the current block.
                 let mut candidate_matches = true;
-                let prv_base = by_src as usize * width_bytes + (bx_src as usize * self.bppb);
+                let prv_base = row_offset_base + (bx_src as usize * self.bppb);
 
-                for row in 0..bh {
-                    if by as usize + row >= height {
-                        break;
-                    }
-                    let cur = cur_base + row * width_bytes;
+                for row in 0..num_rows {
                     let prv = prv_base + row * width_bytes;
-                    if current[cur..cur + len_bytes] != self.prev_frame[prv..prv + len_bytes] {
+                    if cur_rows[row] != &self.prev_frame[prv..prv + len_bytes] {
                         candidate_matches = false;
                         break;
                     }
