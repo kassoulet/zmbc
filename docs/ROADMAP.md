@@ -458,11 +458,11 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 ## §A — Active in-repo work
 
 **Status:** 2 active open + 1 deferred post-1.0
- + 1 partially implemented. 
-(streaming pipe `-vsync` + trailing-GOP flush), 
+. (streaming pipe `-vsync` + trailing-GOP flush),
 (`copy_motion_block` scratch-Vec elimination), (decoder
 transient-allocation elimination), (server single-frame fetch
-memoisation), (`--force-integer-zoom`), 
+memoisation), (estimate_peak_memory doc gap + worked-example
+table), (`--force-integer-zoom`), 
 (`FLAG_HAS_PER_GOP_VARIANTS` header bit), (stats-for-nerds
 overlay), and (multi-res per-GOP web-player playback) are
 `[x]` closed — see their entries below for closure narratives.
@@ -692,26 +692,33 @@ epoch check. The current approach is simpler and sufficient.
 
 ### `estimate_peak_memory` documentation gap + worked-example table
 
-**Status:** [~] partial — Priority: Low — field-level doc comments exist
-on `MemoryReport` and its 8 components, but there is no worked-example
-table, no "when to use this" header on `estimate_peak_memory`, and the
-ARCHITECTURE.md §4.1 prose remains in markdown docs rather than rustdoc.
+**Status:** [x] closed — committed `32e0d16`.
 
-**What's done:**
-- `MemoryReport` (line 29) has per-field doc comments describing each
-  component (`frame_rgba_bytes`, `gop_cache_front_bytes`, etc.).
-- `rows()` helper for HTML report consumption exists.
-- `ESTIMATOR_VERSION` constant.
+**Closure narrative:** All three requirements specified in the open
+entry were delivered:
 
-**What's remaining:**
-- Worked-example table in rustdoc (e.g. "640×480 24-bit fixture @ 30-frame
-  GOP yields peak = X MiB").
-- "When to use this" header on `estimate_peak_memory`.
-- Cross-link ARCHITECTURE.md §4.1 peak-memory prose into the rustdoc.
+1. **Worked-example tables** — three realistic scenarios showing each
+   component's contribution to peak memory: 640×480 rgb888 @ K=256
+   (~604 MiB peak), 1920×1080 xrgb8888 @ K=128 (~2.0 GiB), and
+   320×200 pal8 @ K=512 (~251 MiB). Each has a per-component breakdown
+   (frame RGBA, GOP cache front/back, audio ring, decoder scratch,
+   footer index) with the arithmetic shown step-by-step and a key
+   insight callout.
+2. **"When to use this" header** — four concrete use cases (desktop
+   player memory check, web player Wasm heap validation,
+   `pack --report` display, encoder tuning) with a clear "call this
+   **before** opening a `.zmbc` file" directive.
+3. **Cross-link ARCHITECTURE.md §4.1** — `[`ARCHITECTURE.md
+   §4.1`](../../docs/ARCHITECTURE.md#41-peak-decode-memory-formula)`
+   pointing to the streaming-path peak-memory formula derivation.
 
-**Scope:** ~40-80 lines of rustdoc.
+**Scope delivered:** 77 insertions in `zmbc-encoder/src/estimate.rs`
+(~40-80 lines as estimated).
 
-**Test:** `cargo doc --no-deps` renders without warnings.
+**Test:** `cargo doc --no-deps -p zmbc-encoder` renders without
+new warnings (2 pre-existing warnings for `HeaderFlags` and
+`crate::report::format_bytes_short` are unchanged); 8 estimate tests
+pass; clippy clean.
 
 **Cross-ref:** (per-call peak formulation), §6.31 (memory
 estimation closure).
