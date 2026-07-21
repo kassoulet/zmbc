@@ -120,6 +120,7 @@ fn main() {
             per_gop_time_audio,
             loose_concat,
             multi_res,
+            force_integer_zoom,
         } => match crate::pack::run_encode_dispatch(
             &from_video,
             input.as_deref(),
@@ -144,6 +145,7 @@ fn main() {
             per_gop_time_audio,
             loose_concat,
             multi_res,
+            force_integer_zoom,
         ) {
             Ok(()) => {}
             Err(e) => {

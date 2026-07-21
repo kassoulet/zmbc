@@ -223,6 +223,15 @@ pub(crate) enum Commands {
         #[arg(long)]
         loose_concat: bool,
 
+        /// Force integer-zoom detection even for native DOS resolutions
+        /// (e.g., 640×400 → 320×200). When set, the exact-match-first
+        /// check in `detect_zoom` is skipped so native DOS resolutions
+        /// are still integer-zoomed to a smaller base. Useful for
+        /// local-content workflows where 640×400 is known to be a
+        /// 2× capture of a 320×200 signal. Default: OFF.
+        #[arg(long)]
+        force_integer_zoom: bool,
+
         /// Allow each input in a multi-input `--from-video` concat to
         /// keep its native resolution. The 40-byte header stores the
         /// maximum width/height across all inputs, and each GOP block

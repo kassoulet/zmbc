@@ -40,7 +40,13 @@ use crate::ffmpeg::VideoProbe;
 // `detect_zoom_tests` module below — the cecea33 regression where
 // 640×400 was mis-detected as 320×200@2× is fenced by
 // `detect_zoom_640_400_is_native_not_2x_of_320_200`).
-pub(crate) fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
+//
+// When `force_zoom` is `true`, the exact-match-first loop is
+// skipped entirely and only the integer-zoom scan runs. This allows
+// opt-in downscaling of native DOS resolutions like 640×400 → 320×200
+// for local-content workflows where the user knows the source is a
+// 2× capture of a 320×200 signal.
+pub(crate) fn detect_zoom(width: u16, height: u16, force_zoom: bool) -> Option<(u16, u16)> {
     const DOS_RES: [(u16, u16); 6] = [
         (320, 200),
         (320, 240),
@@ -49,12 +55,17 @@ pub(crate) fn detect_zoom(width: u16, height: u16) -> Option<(u16, u16)> {
         (640, 400),
         (640, 480),
     ];
-    // A source that exactly matches a DOS resolution is native —
-    // no rescaling needed, even if a smaller DOS resolution also
-    // divides it evenly.
-    for &(bw, bh) in &DOS_RES {
-        if width == bw && height == bh {
-            return None;
+    // When `force_zoom` is true, skip the exact-match-first
+    // loop so native DOS resolutions (e.g., 640×400) can still be
+    // integer-zoomed down to a smaller base (e.g., 320×200).
+    if !force_zoom {
+        // A source that exactly matches a DOS resolution is native —
+        // no rescaling needed, even if a smaller DOS resolution also
+        // divides it evenly.
+        for &(bw, bh) in &DOS_RES {
+            if width == bw && height == bh {
+                return None;
+            }
         }
     }
     // Otherwise, look for an integer zoom factor (≥ 2×). Process in
@@ -837,7 +848,7 @@ mod detect_zoom_tests {
     /// behavior on the most common DOS capture size.
     #[test]
     fn detect_zoom_320_200_is_native() {
-        assert_eq!(detect_zoom(320, 200), None);
+        assert_eq!(detect_zoom(320, 200, false), None);
     }
 
     /// THE cecea33 regression: 640×400 is itself a DOS native
@@ -848,14 +859,14 @@ mod detect_zoom_tests {
     /// here — the canonical failure mode for the cecea33 fix.
     #[test]
     fn detect_zoom_640_400_is_native_not_2x_of_320_200() {
-        assert_eq!(detect_zoom(640, 400), None);
+        assert_eq!(detect_zoom(640, 400, false), None);
     }
 
     /// 640×480 (VGA) is itself a DOS native resolution (DOS_RES
     /// entry). Exact-match-first MUST short-circuit to None.
     #[test]
     fn detect_zoom_640_480_is_native() {
-        assert_eq!(detect_zoom(640, 480), None);
+        assert_eq!(detect_zoom(640, 480, false), None);
     }
 
     /// 320×400 is itself a DOS native resolution (DOS_RES entry).
@@ -864,7 +875,7 @@ mod detect_zoom_tests {
     /// match branch separately from the canonical 4:3 320×240.
     #[test]
     fn detect_zoom_320_400_is_native() {
-        assert_eq!(detect_zoom(320, 400), None);
+        assert_eq!(detect_zoom(320, 400, false), None);
     }
 
     /// Synthetic 2× positive case: a source 1280×800 = 640×400 × 2
@@ -877,7 +888,7 @@ mod detect_zoom_tests {
     /// resolution scan.
     #[test]
     fn detect_zoom_synthetic_1280_800_is_2x_of_640_400() {
-        assert_eq!(detect_zoom(1280, 800), Some((640, 400)));
+        assert_eq!(detect_zoom(1280, 800, false), Some((640, 400)));
     }
 
     /// 320×240 is itself a DOS native resolution (DOS_RES entry) —
@@ -891,7 +902,7 @@ mod detect_zoom_tests {
     /// DOS_RES table itself.
     #[test]
     fn detect_zoom_320_240_is_native() {
-        assert_eq!(detect_zoom(320, 240), None);
+        assert_eq!(detect_zoom(320, 240, false), None);
     }
 
     /// 360×240 is itself a DOS native resolution (DOS_RES entry) —
@@ -901,6 +912,65 @@ mod detect_zoom_tests {
     /// branch only, not the DOS_RES table membership.
     #[test]
     fn detect_zoom_360_240_is_native() {
-        assert_eq!(detect_zoom(360, 240), None);
+        assert_eq!(detect_zoom(360, 240, false), None);
+    }
+
+    /// `--force-integer-zoom` positive case. 640×400 is
+    /// itself a DOS native resolution, but with `force_zoom=true`
+    /// the exact-match-first loop is skipped and the integer-zoom
+    /// scan detects it as a 2× zoom of 320×200.
+    #[test]
+    fn detect_zoom_640_400_forced_is_2x_of_320_200() {
+        assert_eq!(
+            detect_zoom(640, 400, true),
+            Some((320, 200)),
+            "force_zoom=true must bypass exact-match and detect 2× zoom"
+        );
+    }
+
+    /// `--force-integer-zoom` on a non-zoomable resolution.
+    /// 640×480 forced still returns None because no DOS resolution
+    /// divides it evenly at ≥ 2× (320×240 = 2×, but that's also
+    /// a DOS_RES entry — 640×480 / 320×240 = 2, so it IS
+    /// detectable. Actually 640/320=2, 480/240=2, so this SHOULD
+    /// work. Let's verify: 640×480 with force_zoom → should detect
+    /// as 2× of 320×240.
+    #[test]
+    fn detect_zoom_640_480_forced_is_2x_of_320_240() {
+        assert_eq!(
+            detect_zoom(640, 480, true),
+            Some((320, 240)),
+            "force_zoom=true: 640×480 is 2× of 320×240"
+        );
+    }
+
+    /// non-DOS resolution with force_zoom should still
+    /// behave the same as without force_zoom — the flag only
+    /// affects the exact-match-first loop, not the integer-zoom
+    /// scan itself.
+    #[test]
+    fn detect_zoom_non_dos_resolution_unchanged_by_force_zoom() {
+        // 800×600 is not a DOS_RES entry, so force_zoom has no effect.
+        assert_eq!(
+            detect_zoom(800, 600, false),
+            None,
+            "non-DOS resolution: not zoomable"
+        );
+        assert_eq!(
+            detect_zoom(800, 600, true),
+            None,
+            "non-DOS resolution: force_zoom has no effect"
+        );
+        // 1280×1024 = 640×512 (not a DOS_RES) or 320×256 (not a DOS_RES)
+        assert_eq!(
+            detect_zoom(1280, 1024, false),
+            None,
+            "no candidate divides 1280×1024 evenly"
+        );
+        assert_eq!(
+            detect_zoom(1280, 1024, true),
+            None,
+            "no candidate divides 1280×1024 evenly even with force_zoom"
+        );
     }
 }

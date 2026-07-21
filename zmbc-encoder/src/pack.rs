@@ -109,6 +109,7 @@ pub(crate) fn run_encode_dispatch(
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
+    force_integer_zoom: bool,
 ) -> Result<(), String> {
     if mode > 1 {
         return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
@@ -136,6 +137,7 @@ pub(crate) fn run_encode_dispatch(
             emit_footer,
             keyframe_interval,
             force_pal8,
+            force_integer_zoom,
             zstd_level,
             zlib_level,
             audio_codec,

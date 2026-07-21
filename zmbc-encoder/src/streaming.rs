@@ -125,6 +125,7 @@ pub(crate) fn run_encode_from_video(
     emit_footer: bool,
     keyframe_interval: usize,
     force_pal8: bool,
+    force_integer_zoom: bool,
     zstd_level: i32,
     zlib_level: i32,
     audio_codec: AudioCodec,
@@ -207,6 +208,10 @@ pub(crate) fn run_encode_from_video(
     validate_concat_inputs(&probes, video_paths, loose_concat, multi_res)?;
     let probe = &probes[0];
 
+    // --force-integer-zoom flag — pass through to detect_zoom.
+    // `force_zoom` is the local name forwarded to `detect_zoom`.
+    let force_zoom = force_integer_zoom;
+
     // ── 2. Resolve target pixel format + per-input dimensions ─────────
     let target_pf = if force_pal8 {
         if probe.pixel_format != PixelFormat::Pal8 {
@@ -232,7 +237,7 @@ pub(crate) fn run_encode_from_video(
     for p in &probes {
         let mut w = p.width;
         let mut h = p.height;
-        if let Some((native_w, native_h)) = detect_zoom(p.width, p.height) {
+        if let Some((native_w, native_h)) = detect_zoom(p.width, p.height, force_zoom) {
             w = native_w;
             h = native_h;
             eprintln!(
