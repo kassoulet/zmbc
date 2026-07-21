@@ -945,6 +945,161 @@ overlay's per-frame snapshot overhead for completeness).
 
 ---
 
+### Multi-resolution per-GOP playback in web players (Decoder.decodeFrameAt contract)
+
+**Status:** [ ] open — Priority: High — web-player correctness defect.
+The regression test `Decoder multi-resolution playback (
+regression)` in `zmbc-web-player-simple/src/decoder.test.ts`
+correctly documents today's broken behaviour by asserting
+`decodeFrame(1).length !== header.width × header.height × bpp` for a
+2-GOP multi-res fixture. Pure in-repo work; no external blockers.
+Working tree on branch `feature/webplayer-multires-per-frame-dims`;
+surface-API additions already drafted but blocked on cargo-build
+E0382 + a deeper streaming-decoder bug below the surface API (see
+*Concrete code-areas*).
+
+**Source-of-truth:** This ROADMAP entry (2026-07-21). NOT a GLM.md
+topic — does NOT use the -forward-projection caveat. The
+four record-points (a/b/c/d) below mirror the original
+multi-res-misrender diagnosis; `knowledge.md` `## Recently-landed`
+mirror is **deferred** until the fix lands (per user instruction).
+
+**(a) Bug finger-print.** `dst = decoder.decode_frame(gop2_frame_idx)`
+returns a `Vec<u8>` / `Uint8Array` sized for `header.width ×
+header.height × bpp_bytes` (32×32×2 RGB565 + framing = 2049 bytes on
+the fixture), NOT for the actual per-GOP `gop_width × gop_height ×
+bpp_bytes` (16×16×2 + framing = 513 bytes on the fixture). The
+decoder's stored `GopBlock.gop_width/gop_height` is consulted for
+cursor advancement but never propagated up the WASM/Rust boundary
+into the `decode_frame` return value. Today's symptom surfaces as
+`truncated frame: expected 2049 bytes, got 513` on
+`multi_res_2gops.zmbc` (decoder throws on the size mismatch before
+the test assertion even runs). The canonical `length !==
+header.width × header.height × bpp` finger-print is still the
+post-fix contract check — the throw is one form of the same defect.
+
+**(b) Decoded-frame-bundle contract change scope.** Widen the typed
+return shape of the streaming JS player API to expose per-GOP dims
+alongside the pixel buffer. New
+`decodeFrameAt(index: number): Promise<{ pixels, width, height,
+audio: Uint8Array | null, audioStartFrame: number }>` bundled record;
+`decodeFrame` continues to return `Promise<Uint8Array>` for backward
+compatibility (additive). The TS-side contract is pinned by 2 new
+tests in
+`zmbc-web-player-simple/src/decoder.test.ts::Decoder.decodeFrameAt`,
+asserting per-GOP `width × height` for input-A (32×32) GOP 1 and
+input-B (16×16) GOP 2.
+
+**(c) Leaky abstraction in the existing API.** Today's
+`decodeFrame(index)` returns `Uint8Array` only — the dims are an
+implicit invariant of the FILE (header) rather than the FRAME (its
+actual GOP). The caller has to know the header to interpret the
+buffer, defeating the purpose of per-GOP dims being a property of
+the GOP block. The new `decodeFrameAt` makes the dims explicit per
+frame so the WebGL texture + canvas resize correctly across
+mid-stream resolution changes (ROADMAP §6.32 + §6.34). The bundled
+`audio` + `audioStartFrame` ride along because A/V sync inside a GOP
+is the same per-frame concern; a future per-frame-dim-changes-
+within-GOP world (not on roadmap today) would need both at the same
+frame boundary.
+
+**(d) Rust path already audited & fixed — desktop-player audit
+trail.** The same multi-res defect was independently handled in the
+Rust path at `zmbc-player/src/app.rs`. Per the §6.32 `[current]:`
+landed audit entry (commit `4134ed2`, 2026-07-19):
+
+> Player: `PlayerApp::new` sizes decoder + initial texture from the
+> FIRST container block's dims (not header); `loop_wrap` extracted
+> into a testable method.
+
+The desktop player uses `g.gop_width` / `g.gop_height` directly from
+the Rust `ContainerBlock::Gop(g)` cursor throughout `app.rs` — grep
+`g.gop_width|g.gop_height` in `zmbc-player/src/app.rs` shows the
+per-GOP-dim-aware path at ~9 sites (lines 223, 379, 487, 545, 594,
+751, 934, 969, plus the cache module at `cache.rs:150-151` and the
+inspect tool). The pixel buffer is decoded with
+`ZmbzDecoder::new_with_pixel_format(gop_width, gop_height,
+pixel_format)` per-GOP, sized correctly. **The web player, by
+contrast, hard-codes `header.width / header.height` in
+`player.ts:496` (the uploadFrame call site) and
+`player.ts:523-533` (the canvas size-update path) — that's the
+bug surface that mirrors the pre-§6.32 defect the desktop
+player already avoided.** Cargo `inspect` test suite at
+`zmbc-inspect/src/main.rs:337-345 / 563-571` uses
+`GopStreamDecoder::new(...)` per-GOP with explicit dim
+parameters — also correct.
+
+**Concrete code-areas.** Working tree on
+`feature/webplayer-multires-per-frame-dims` already drafts:
+- `zmbc-server/src/decoder.rs` — add `last_gop_width: u16` /
+  `last_gop_height: u16` to `ZmbcWasmDecoder` struct, expose via
+  `#[wasm_bindgen(getter)]`, populate in `decode_frame_block`'s
+  `ContainerBlock::Gop` arm from `g.gop_width/gop_height`, and in
+  `seek_and_replay`'s `Gop` arm for the seek-replay path. **Currently
+  blocked on cargo-build E0382** ("use of moved value: header" near
+  line 424 in `seek_and_replay`) — needs local-variable capture or
+  restructuring the `self.header.flags.has_per_gop_time_audio_block()`
+  call site so `self.header` isn't partially-moved.
+- `zmbc-web-player-shared/src/decoder.ts` — add the `DecodedFrameAt`
+  interface, the new `decodeFrameAt()` method on the `Decoder` class,
+  and the symmetric `lastGopWidth` / `lastGopHeight` getters. Reads
+  the WASM-bound `last_gop_width/height` after
+  `decodeFrame(index)`.
+- `zmbc-web-player-shared/src/renderer.ts` — add `_texW/_texH`
+  cache fields + a one-line comment. WebGL's `texImage2D`
+  already reallocates GPU memory under the same texture handle when
+  the dimensions differ; the cache fields are explicit
+  per-frame-dim bookkeeping rather than a behaviour change.
+- `zmbc-web-player-simple/src/player.ts:496` — switch `showFrame`
+  from `await decoder.decodeFrame(index)` to
+  `await decoder.decodeFrameAt(index)`, and replace
+  `renderer.uploadFrame(pixels, this.header.width, this.header.height)`
+  with `renderer.uploadFrame(dec.pixels, dec.width, dec.height)`. This
+  is the BUG SITE — the line that hard-codes header dims.
+
+**Deeper streaming-decoder fix required (below the surface API).**
+`GopStreamDecoder::try_next` (in `zmbc-core/src/decode.rs`) sizes
+its internal keyframe body read from `keyframe_decompressed` —
+likely the wrong invariant today. Once `keyframe_decompressed` is
+re-sized per-GOP AND `seek_and_replay` rebuilds `ZmbzDecoder`
+sized to the TARGET GOP's dim (not header's max), the regression
+test passes cleanly without the current `truncated frame` throw.
+
+**Scope estimate.** ~150-300 LOC across Rust + WASM + TS (4 file
+edits + the new typed-shape describe block of 2 tests in
+`decoder.test.ts`). The deeper decoder bug is the real blocker:
+surface API alone won't make the existing regression test
+pass.
+
+**Test gates.**
+- `zmbc-web-player-simple/tests/fixtures/multi_res_2gops.zmbc`
+  (604 bytes, 2 GOPs: 32×32 GOP 1 + 16×16 GOP 2) generated via the
+  existing `ffmpeg testsrc` + `cargo run -p zmbc-encoder pack
+  --from-video a.mkv --from-video b.mkv --multi-res` flow (already on
+  branch `feature/webplayer-multires-per-frame-dims`).
+- `Decoder multi-resolution playback` test in
+  `decoder.test.ts` asserts the bug finger-print (currently failing
+  with `truncated frame`); post-it passes via the per-GOP-dim
+  fix at the streaming-decoder layer.
+- `Decoder.decodeFrameAt` describe
+  block (2 tests) locks the post-fix TS shape contract.
+- `tsc --noEmit` clean on both `zmbc-web-player-shared/` and
+  `zmbc-web-player-simple/`.
+- `pnpm build` clean on `zmbc-web-player-simple/`.
+
+**Cross-ref.** §6.32 (`--multi-res` plumbing — the encoder path that
+produces multi-res artifacts); §6.34 (per-GOP dim storage on the
+wire — the bytes the surface-API must propagate); §6.35 (per-GOP
+framerate/audio — analogously buried by a missing decoder API);
+(the `-vsync passthrough` + trailing-GOP flush fix — adjacent
+scope in encoder; the GOP-at-boundary-becomes-a-keyframe invariant
+may intersect); the desktop-player audit-trail at
+`zmbc-player/src/app.rs` is the canonical reference (record-point
+(d)). `knowledge.md` `## Recently-landed` mirror is **deferred**
+until the fix lands (per user instruction).
+
+---
+
 ## §C — Cosmetic / nice-to-have
 
 **Status:** 2 open. Last-priority parking lot. Pick up when there's time;
