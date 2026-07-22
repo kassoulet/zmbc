@@ -34,6 +34,10 @@ strip event is recorded inline in the §A tier Status: header below.
 *Kept here for historical context previously tracked in TASKS.md. **Old § IDs
 preserved on purpose** — search-by-commit and blame must remain stable.*
 
+- `[current]:` **cargo-audit prek hook added (2026-07-22):** Added `cargo-audit`
+  (dependency vulnerability scan) as a pre-push prek hook scoped to `Cargo.lock`
+  changes. CI already had the step; this closes the local gap so dependency
+  advisories block pushes before they reach the remote.
 - `[current]:` **F1 debug dashboard surfaces live buffer/cache state (2026-07-20):**
   Extended the existing F1 debug dashboard with two new sections
   (`GOP Cache (DOUBLE-BUFFER)` + `Decoder Scratch`) and an expansion
