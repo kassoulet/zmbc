@@ -1069,15 +1069,90 @@ body {
 
 @media (max-width: 640px) {
   .encode-content {
-    padding: 16px 16px 32px;
+    padding: 12px 12px 28px;
   }
 
   .encode-tagline {
     display: none;
   }
 
+  .watch-header {
+    padding: 10px 12px;
+  }
+
+  .back-btn {
+    padding: 8px 10px;
+    font-size: 13px;
+  }
+
+  /* Drop zone */
+  .drop-zone {
+    padding: 32px 16px;
+  }
+
+  .drop-icon svg {
+    width: 32px;
+    height: 32px;
+  }
+
+  .drop-text {
+    font-size: 14px;
+  }
+
+  .drop-hint {
+    font-size: 11px;
+  }
+
+  /* File info */
   .file-info-grid {
     grid-template-columns: 1fr;
+  }
+
+  .info-cell {
+    padding: 8px 12px;
+  }
+
+  .info-value {
+    font-size: 12px;
+  }
+
+  .file-info-header {
+    padding: 10px 12px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .file-info-name {
+    font-size: 12px;
+    min-width: 0;
+  }
+
+  .file-info-badge {
+    font-size: 10px;
+    padding: 1px 6px;
+  }
+
+  /* Settings panel */
+  .settings-section-body {
+    padding: 10px;
+  }
+
+  .toggle-btn {
+    padding: 8px 12px;
+    font-size: 11px;
+  }
+
+  .range-group {
+    min-width: 100%;
+  }
+
+  .setting-range {
+    height: 6px;
+  }
+
+  .setting-input {
+    width: 72px;
+    padding: 6px 8px;
   }
 
   .setting-row {
@@ -1093,5 +1168,154 @@ body {
   .setting-note,
   .range-hint {
     padding-left: 0;
+  }
+
+  .panel-title {
+    font-size: 13px;
+    margin-bottom: 8px;
+  }
+
+  .settings-section {
+    margin-bottom: 8px;
+  }
+
+  /* Encode button */
+  .encode-btn {
+    padding: 12px 20px;
+    font-size: 14px;
+    margin-top: 16px;
+  }
+
+  .encode-btn-icon {
+    font-size: 16px;
+  }
+
+  /* Progress */
+  .progress-section {
+    margin-top: 16px;
+  }
+
+  .progress-info {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .progress-text {
+    font-size: 11px;
+  }
+
+  .progress-detail {
+    font-size: 11px;
+  }
+
+  /* Memory warning */
+  .memory-warning {
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    margin-top: 12px;
+  }
+
+  .memory-warning-dismiss {
+    align-self: stretch;
+    text-align: center;
+    padding: 8px 14px;
+    margin-top: 4px;
+  }
+
+  /* Result */
+  .result-success {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .result-icon {
+    width: 32px;
+    height: 32px;
+    font-size: 16px;
+  }
+
+  .result-title {
+    font-size: 13px;
+  }
+
+  .result-detail {
+    font-size: 11px;
+  }
+
+  .download-btn {
+    padding: 12px 20px;
+    font-size: 14px;
+  }
+
+  .download-icon {
+    font-size: 16px;
+  }
+}
+
+/* Extra-small screens (< 400px) */
+@media (max-width: 400px) {
+  .encode-content {
+    padding: 8px 8px 24px;
+  }
+
+  .drop-zone {
+    padding: 24px 12px;
+  }
+
+  .drop-icon svg {
+    width: 24px;
+    height: 24px;
+  }
+
+  .drop-text {
+    font-size: 13px;
+  }
+
+  .file-info-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .info-cell {
+    padding: 6px 10px;
+  }
+
+  .info-value {
+    font-size: 11px;
+  }
+
+  .toggle-btn {
+    padding: 6px 10px;
+    font-size: 10px;
+  }
+
+  .settings-section-body {
+    padding: 8px;
+  }
+
+  .encode-btn {
+    padding: 10px 16px;
+    font-size: 13px;
+  }
+
+  .result-success {
+    padding: 10px;
+    gap: 8px;
+  }
+
+  .memory-warning {
+    padding: 8px;
+  }
+
+  .memory-warning-title {
+    font-size: 12px;
+  }
+
+  .memory-warning-text {
+    font-size: 11px;
+  }
+
+  .input-suffix {
+    font-size: 10px;
   }
 }

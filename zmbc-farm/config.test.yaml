@@ -1,0 +1,27 @@
+# zmbc-farm test configuration
+#
+# Processes AVI files from avi-raw/ through both pipelines.
+# Usage:
+#   cd zmbc-farm
+#   ZMBC_FARM_CONFIG=config.test.yaml python app.py
+#
+# Or with the default config loading:
+#   cp config.test.yaml config.yaml
+#   python app.py
+
+# Scan incoming every 10 seconds
+scan_interval: 10
+
+# Worker counts — conservative for testing on a dev machine
+mkv_workers: 2
+zmbc_workers: 1
+
+# Pipeline commands (relative to zmbc-farm/)
+mkv_command: "./avi-to-mkv.sh {input}"
+zmbc_command: "./avi-to-zmbc.sh {input}"
+
+# Data directory — stores working/done/failed/outputs
+data_dir: "./data-test"
+
+# Incoming directory — absolute path to the raw AVI captures
+incoming_dir: "/path/to/checkout"

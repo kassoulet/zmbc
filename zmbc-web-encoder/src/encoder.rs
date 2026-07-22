@@ -357,9 +357,15 @@ fn encode_gop_audio(
         sample_rate as usize,
     );
 
-    let verified = Encoder::default()
+    // Disable multithreading — flacenc's default `multithread: true` mode
+    // uses `std::thread::available_parallelism()` which panics / returns
+    // an I/O error on the wasm32-unknown-unknown target because the
+    // number of hardware threads is not known in that environment.
+    let mut enc_cfg = Encoder::default();
+    enc_cfg.multithread = false;
+    let verified = enc_cfg
         .into_verified()
-        .map_err(|(_, e)| format!("flacenc into_verified: {e}"))?;
+        .map_err(|(_, e)| format!("flacenc config: {e}"))?;
 
     let flac_stream = flacenc::encode_with_fixed_block_size(&verified, source, 1024)
         .map_err(|e| format!("flacenc encode: {e}"))?;

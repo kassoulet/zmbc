@@ -25,3 +25,7 @@ benchmark/
 __pycache__/
 *.pyc
 node_modules/
+
+# zmbc-farm test data (created by config.test.yaml)
+zmbc-farm/data-test/
+

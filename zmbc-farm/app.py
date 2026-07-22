@@ -25,7 +25,9 @@ DEFAULT_CONFIG = {
 }
 
 
-def load_config(path: str = "config.yaml") -> dict:
+def load_config(path: Optional[str] = None) -> dict:
+    if path is None:
+        path = os.environ.get("ZMBC_FARM_CONFIG", "config.yaml")
     if not os.path.exists(path):
         return dict(DEFAULT_CONFIG)
     with open(path) as f:
@@ -403,7 +405,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
 
 async def main():
-    config = load_config()
+    config = load_config(os.environ.get("ZMBC_FARM_CONFIG"))
     ensure_dirs(config)
     state = AppState()
 
