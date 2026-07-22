@@ -7,7 +7,7 @@
  */
 
 import "./style.css";
-import { router } from "./router";
+import { router, navigate } from "./router";
 import { renderBrowse } from "./browse";
 import { renderWatch } from "./watch";
 import { renderEncode } from "./encode";
@@ -49,3 +49,22 @@ if (themeToggle) {
   });
   onThemeChange(updateIcon);
 }
+
+// Global keyboard shortcuts
+window.addEventListener("keydown", (e) => {
+  // Ctrl+E — navigate to encode page from anywhere
+  if ((e.ctrlKey || e.metaKey) && e.key === "e") {
+    // Don't intercept when user is typing in an input field
+    const tag = (e.target as HTMLElement).tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || (e.target as HTMLElement).isContentEditable) {
+      return;
+    }
+    e.preventDefault();
+    // Only navigate if not already on the encode page
+    const hash = window.location.hash.slice(1) || "/";
+    if (hash !== "/encode") {
+      navigate("/encode");
+    }
+    return;
+  }
+});

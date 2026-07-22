@@ -1051,10 +1051,12 @@ ARCHITECTURE.md §8.6 for the original architectural context.
 
 ### §B.3 In-browser wasm encoder (custom Rust ZMBV decoder)
 
-**Status:** [ ] open — core crate done, encode page shipped with Web
-Worker + progress callback + 14 e2e tests. Remaining polish item listed
-below. The original ffmpeg.wasm approach was replaced with a pure Rust
-ZMBV decoder (see architecture change below).
+**Status:** [x] done — core crate, encode page (Web Worker, progress
+callback, 14 e2e tests), audio metadata, theme consistency,
+memory-limit warning, responsive CSS, flacenc wasm bugfix, favicon fix,
+and keyboard shortcuts all shipped. The original ffmpeg.wasm approach
+was replaced with a pure Rust ZMBV decoder (see architecture change
+below).
 
 **Architecture change (2026-07-22):** The original plan called for a
 custom `ffmpeg.wasm-core` build with `--enable-decoder=zmbv` — a ~5 MB
@@ -1110,6 +1112,8 @@ raw pixels in source format → [ZmbzEncoder (zmbc-core)] → .zmbc bytes
 | zmbc-farm test config | 2026-07-22 | Created `config.test.yaml` pointing incoming_dir at `avi-raw/`, wrapper scripts `avi-to-mkv.sh` and `avi-to-zmbc.sh`, added `ZMBC_FARM_CONFIG` env var support. |
 | Memory-warning e2e test | 2026-07-22 | Uploaded 226 MB / 50,815-frame `1337.avi`; verified red danger banner (~24.5 GB estimate), encode button disabled, dismiss re-enables. |
 | Round-trip verification | 2026-07-22 | Encoded `astral_001.avi` → `.zmbc` via CLI, verified 2/2 clean blocks, CRC-32C match, 291 frames walked, player decode OK. |
+| Favicon 404 fix | 2026-07-22 | Added inline SVG data-URI favicon (teal `Z` on rounded square) to suppress browser's automatic `/favicon.ico` request which returned 404. |
+| Keyboard shortcuts | 2026-07-22 | `Ctrl+E` navigates to encode page from anywhere (guarded against input fields); `Escape` cancels in-progress encoding. Keyboard hints shown at bottom of page. |
 
 **Deeper architecture:**
 
@@ -1126,11 +1130,6 @@ raw pixels in source format → [ZmbzEncoder (zmbc-core)] → .zmbc bytes
    `Option<&mut dyn FnMut(f64)>`. `total_gops = frames.len().div_ceil(gop_size)`;
    `cb(gop_idx / total_gops)` fires after each GOP. Wrapped in
    `lib.rs` via `js_sys::Function::call1()` for the wasm export.
-
-**Remaining polish (Phase 3):**
-
-1. Keyboard shortcuts: `Ctrl+E` to navigate to encode page, `Escape`
-   to cancel encoding.
 
 **Cross-refs:** §C.2 (metadata UX — title/author/date tags in the
 encode UI, relevant for the post-encode metadata editor).

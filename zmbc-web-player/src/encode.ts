@@ -248,6 +248,10 @@ const TEMPLATE = `
       </button>
       <button id="encode-another" class="encode-another-btn">Encode another file</button>
     </div>
+    <div class="encode-hints">
+      <span><kbd>Ctrl+E</kbd> Navigate to encode</span>
+      <span><kbd>Esc</kbd> Cancel encoding</span>
+    </div>
   </div>
 </div>
 `;
@@ -353,6 +357,44 @@ function bindEvents(container: HTMLElement): void {
     state.worker?.terminate();
     renderEncode(container);
   });
+
+  // ── Keyboard shortcut: Escape cancels encoding ────────────────────
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Escape" && state.encoding) {
+      e.preventDefault();
+      cancelEncoding();
+    }
+  };
+  window.addEventListener("keydown", onKeyDown);
+  // Clean up the listener when the view is torn down.
+  // Use MutationObserver or rely on router's innerHTML replacement.
+  // Since encode.ts doesn't have a teardown hook, we store the handler
+  // on the container so it can be removed if needed.
+  (container as any)._encodeKeydown = onKeyDown;
+}
+
+// ── Cancel encoding ────────────────────────────────────────────────────
+
+function cancelEncoding(): void {
+  if (!state.encoding) return;
+
+  state.worker?.terminate();
+  state.worker = null;
+  state.encoding = false;
+
+  const progressSection = document.getElementById("progress-section")!;
+  const settingsPanel = document.getElementById("settings-panel")!;
+  const resultSection = document.getElementById("result-section")!;
+  const encodeBtn = document.getElementById("encode-btn") as HTMLButtonElement | null;
+
+  progressSection.hidden = true;
+  settingsPanel.hidden = false;
+  resultSection.hidden = true;
+
+  if (encodeBtn) encodeBtn.disabled = false;
+
+  const statusEl = document.getElementById("encode-status")!;
+  statusEl.textContent = "Encoding cancelled.";
 }
 
 // ── File handling ──────────────────────────────────────────────────────
