@@ -1049,38 +1049,86 @@ Cross-references: (giscus is client-side and works with any static
 host; no additional infra needed beyond what §B.2 already provides);
 ARCHITECTURE.md §8.6 for the original architectural context.
 
-### §B.3 In-browser wasm encoder website
+### §B.3 In-browser wasm encoder (custom Rust ZMBV decoder)
 
-**Status:** [~] blocked on ffmpeg-in-wasm — neither the project's
-encoder nor any public `ffmpeg.wasm` fork can ingest the legacy DOSBox
-`zmbv` codec in `wasm32-unknown-unknown` today.
+**Status:** [ ] open — core crate done, encode page shipped with Web
+Worker + progress callback + 14 e2e tests. Remaining polish item listed
+below. The original ffmpeg.wasm approach was replaced with a pure Rust
+ZMBV decoder (see architecture change below).
 
-Today the encoder (`zmbc-encoder/src/streaming.rs`,
-`run_encode_from_video`) shells out to a host-installed `ffmpeg` binary
-for the `libavcodec` `zmbv` codec. Without an in-process
-ffmpeg-with-`zmbv`, a wasm-browser encoder cannot be more than a UI
-shell wrapping a service-side ffmpeg worker — which we already have via
-the CLI (`scripts/zmbc-encode.sh pack`), so the incremental value is
-small.
+**Architecture change (2026-07-22):** The original plan called for a
+custom `ffmpeg.wasm-core` build with `--enable-decoder=zmbv` — a ~5 MB
+wasm binary requiring Docker + Emscripten. Instead, we fork the existing
+Rust ZMBV decoder (`zmbc-inspect/src/zmbv.rs`) + AVI RIFF reader
+(`zmbc-inspect/src/avi.rs`) into a dedicated crate. This avoids ffmpeg
+entirely:
 
-**Two paths to unblock:**
+```
+AVI bytes → [AviReader (pure Rust)] → [ZmbvDecoder (pure Rust)] →
+raw pixels in source format → [ZmbzEncoder (zmbc-core)] → .zmbc bytes
+```
 
-1. **A wasm build of ffmpeg with `zmbv` compiled in** — no existing
-   fork ships the legacy `zmbv` codec; they target modern VVC/AV1/Opus.
-   The `libavcodec` `zmbv` encoder depends on the decoder's state
-   vector (stateful LZ77 + zlib, shared with the decoder). Not on a
-   near-term horizon.
-2. **A Rust-native re-implementation of `libavcodec/zmbv.c`** — the
-   codec is intra-only with a small state vector. Tractable in
-   principle. Note that `zmbc-core`'s existing encoder implements a
-   different model (`encode_gop_atomic_video` + byte-equality
-   `INNER_FLAG_SKIP_FRAME` model from §6.15) versus libavcodec's
-   byte-divergent RLE-encoded opaque-bytes opcode stream.
-   Byte-incompatible wire formats.
+**Advantages over ffmpeg.wasm:**
+| Metric | ffmpeg.wasm approach | Custom Rust approach |
+|---|---|---|
+| Wasm binary size | ~5 MB | ~1.3 MB (release) |
+| Build complexity | Docker + Emscripten toolchain | `cargo build` (same as rest of workspace) |
+| Browser threading | SharedArrayBuffer + COOP/COEP headers required | Web Worker (off-main-thread) + main-thread probe |
+| Pixel format mapping | Rawvideo → must detect + convert | Raw pixels in ZMBV source format — direct input to ZmbzEncoder |
+| New deps | ffmpeg.wasm npm package + custom build infra | None (all crates already in workspace) |
 
-Until unblocked, `zmbc-web-player/` and `zmbc-web-player-simple/`
-remain decoder-only — users supply already-packed `.zmbc` files (or
-fetch them from R2 once §B.2 ships).
+**What ships in each crate:**
+
+**`zmbc-web-encoder/`** (4 source files, 19 unit tests, all passing):
+
+| File | What it does |
+|---|---|
+| `src/avi.rs` | AVI RIFF reader with audio stream parsing. |
+| `src/zmbv.rs` | ZMBV bitstream decoder with `raw_frame_ref()` / `palette_ref()`. |
+| `src/encoder.rs` | Full pipeline: AVI demux → ZMBV decode → per-GOP encode → FLAC audio → .zmbc assembly. Accepts optional `&mut dyn FnMut(f64)` for per-GOP progress reporting. |
+| `src/lib.rs` | `#[wasm_bindgen]` surface: `encode_avi()`, `encode_avi_with_progress()` (with JS callback), `probe_avi()`, `probe_avi_details() -> AviMetadata`. |
+
+**Dependencies:** `zmbc-core`, `wasm-bindgen`, `flate2`, `byteorder`,
+`flacenc`, `zstd` (all already in the workspace).
+
+**What's shipped (2026-07-22):**
+
+| Milestone | Date | Details |
+|---|---|---|
+| Rust crate + tests | 2026-07-22 | 19 unit tests passing; AVI demux, ZMBV decode, ZmbzEncoder re-encode, FLAC audio |
+| `wasm-pack` build | 2026-07-22 | Release ~1.3 MB, dev ~1.4 MB. Exposed as `zmbc-web-encoder` NPM-style dep in `zmbc-web-player/` |
+| `/encode` route + page | 2026-07-22 | Hash router, drag-drop zone, file metadata card, settings panel (Zlib/Zstd toggle, zstd level, GOP size), progress bar, download button |
+| Web Worker | 2026-07-22 | `encode_avi()` runs in a separate Vite-bundled worker (`encode-worker.ts`). Result buffer transferred back zero-copy. UI stays responsive. |
+| Per-GOP progress callback | 2026-07-22 | `encode_avi_with_progress()` fires JS callback after each GOP → real percentage bar replaces indeterminate pulse |
+| e2e tests | 2026-07-22 | 8 vitest tests: probe, metadata, encode round-trip, progress callback count + accuracy |
+| Audio metadata display | 2026-07-22 | `audio_bits_per_sample` added to `AviMetadata` wasm struct; file info card now shows `"PCM N-bit · Mono/Stereo · X kHz"` |
+| Audio fixture e2e test | 2026-07-22 | `buildAviWithAudio()` fixture with PCM 16-bit stereo 44.1kHz stream; test asserts `has_audio`, `channels`, `sample_rate`, `bits_per_sample` |
+| Encode page theme consistency | 2026-07-22 | Header uses shared `watch-header`/`watch-title` classes; full-width `--bg-elevated` header matches watch page; stale mobile CSS cleaned up |
+| Memory-limit warning | 2026-07-22 | `estimatePeakMemory()` with 4 Bpp + 20% overhead formula; amber/red warning banner with dismiss; encode button blocked until dismissed |
+
+**Deeper architecture:**
+
+1. **`encode-worker.ts`** — Web Worker that dynamically imports the
+   encoder wasm, initialises it once (`wasmReady` flag), calls
+   `encode_avi_with_progress()` with a JS callback that posts
+   `{ type: "progress", progress }` messages to the main thread.
+2. **Main thread** (`encode.ts`) — `startEncoding()` spawns the worker,
+   sends the AVI bytes (copied, not transferred — keeps `length` for
+   result comparison), handles progress messages to update the bar,
+   and receives the result buffer (transferred, zero-copy). Worker is
+   terminated on completion, error, or page re-render.
+3. **Rust callback** (`encoder.rs`) — `encode_avi()` accepts
+   `Option<&mut dyn FnMut(f64)>`. `total_gops = frames.len().div_ceil(gop_size)`;
+   `cb(gop_idx / total_gops)` fires after each GOP. Wrapped in
+   `lib.rs` via `js_sys::Function::call1()` for the wasm export.
+
+**Remaining polish (Phase 3):**
+
+1. Keyboard shortcuts: `Ctrl+E` to navigate to encode page, `Escape`
+   to cancel encoding.
+
+**Cross-refs:** §C.2 (metadata UX — title/author/date tags in the
+encode UI, relevant for the post-encode metadata editor).
 
 ---
 

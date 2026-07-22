@@ -44,3 +44,5 @@ export const router = new Router();
 export function navigate(hash: string): void {
   router.navigate(hash);
 }
+
+

@@ -60,7 +60,12 @@ export function renderBrowse(container: HTMLElement): void {
   container.innerHTML = `
     <div class="browse">
       <header class="browse-header">
-        <h1>zmbv.tv</h1>
+        <div class="browse-header-top">
+          <h1>zmbv.tv</h1>
+          <nav class="browse-nav">
+            <a href="#/encode" class="nav-link" id="nav-encode">⚡ Encode</a>
+          </nav>
+        </div>
         <p class="tagline">Browse & watch pixel-perfect captures</p>
       </header>
       <div class="browse-grid" id="grid">

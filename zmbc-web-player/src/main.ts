@@ -10,6 +10,7 @@ import "./style.css";
 import { router } from "./router";
 import { renderBrowse } from "./browse";
 import { renderWatch } from "./watch";
+import { renderEncode } from "./encode";
 import { toggleTheme, getCurrentTheme, onThemeChange } from "zmbc-web-player-shared/theme";
 
 const app = document.getElementById("app");
@@ -26,6 +27,10 @@ router.onRoute((path, query) => {
       return;
     }
     renderWatch(app, url);
+  } else if (path === "/encode") {
+    renderEncode(app).catch((e) => {
+      app.innerHTML = `<div class="encode-page"><div class="encode-status error">Error: ${e.message}</div></div>`;
+    });
   } else {
     renderBrowse(app);
   }

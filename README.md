@@ -16,6 +16,9 @@
   <img src="docs/assets/hero.png" alt="Pixel-perfect frame decoded from a .zmbc demoscene capture" width="768">
 </p>
 
+
+`ZMBC` is ~5x smaller than a DOSbox .avi, streamable, and still **100% pixel-perfect**.
+
 The legacy `ZMBV` codec, natively used by DOSBox, is a brilliant approach
 to lossless retro-gaming capture — but its default output is far from
 optimal for archiving or web streaming: an aging `.avi` wrapper, massive
@@ -29,8 +32,7 @@ codec, based on `ZMBV` upgrades the video payload with:
 - continuous `zstd` compression,
 - planar pixel separation, and
 - adaptive `SUB` pre-filtering on keyframes.
- 
-The result is ~5x smaller, streamable, and still **100% pixel-perfect**.
+
 
 ## Highlights
 

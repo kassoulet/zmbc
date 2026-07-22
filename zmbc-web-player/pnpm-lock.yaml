@@ -11,6 +11,9 @@ importers:
       zmbc-server:
         specifier: file:../zmbc-web-player-simple/pkg
         version: file:../zmbc-web-player-simple/pkg
+      zmbc-web-encoder:
+        specifier: file:./pkg-encoder
+        version: file:pkg-encoder
       zmbc-web-player-shared:
         specifier: file:../zmbc-web-player-shared
         version: file:../zmbc-web-player-shared
@@ -591,6 +594,9 @@ packages:
   zmbc-server@file:../zmbc-web-player-simple/pkg:
     resolution: {directory: ../zmbc-web-player-simple/pkg, type: directory}
 
+  zmbc-web-encoder@file:pkg-encoder:
+    resolution: {directory: pkg-encoder, type: directory}
+
   zmbc-web-player-shared@file:../zmbc-web-player-shared:
     resolution: {directory: ../zmbc-web-player-shared, type: directory}
 
@@ -999,6 +1005,8 @@ snapshots:
       stackback: 0.0.2
 
   zmbc-server@file:../zmbc-web-player-simple/pkg: {}
+
+  zmbc-web-encoder@file:pkg-encoder: {}
 
   zmbc-web-player-shared@file:../zmbc-web-player-shared:
     dependencies:
