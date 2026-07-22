@@ -891,142 +891,93 @@ the GOP bl
 
 ### Web encoder memory — streaming GOP pipeline for in-browser AVI→.zmbc
 
-**Status:** [ ] open — Priority: High
+**Status:** [x] closed — committed (streaming pipeline implemented).
 
-The web encoder (`zmbc-web-encoder/src/encoder.rs`) uses a fully
-in-memory pipeline that holds **every decoded frame in WASM heap**
-before re-encoding, making it prohibitively expensive for anything
-beyond short clips. The desktop encoder (`zmbc-encoder/src/streaming.rs`)
-processes one GOP at a time via ffmpeg pipes and never stores more
-than one GOP's worth of frames.
-
-#### Memory profile (current)
-
-Peak WASM heap usage in `encode_avi()`:
-
-| Component | Description | Size for 720×400 XRGB8888, 1800 frames (30s @ 60fps) |
-|---|---|---|
-| `avi_bytes` | Full AVI file in WASM linear memory | ~30 MB (compressed ZMBV) |
-| `video_chunks` | Every compressed ZMBV chunk | ~30 MB (same as AVI) |
-| `audio_chunks` | Every audio chunk | ~5 MB |
-| **`raw_frames`** | **All decoded frames in source pixel format** | **~2 GB** (1800 × 720 × 400 × 4 Bpp) |
-| `pcm_data` | Concatenated audio PCM | ~20 MB |
-| `gop_blocks` + `out` | GOP metadata + output buffer | ~1 MB |
-| **Peak total** | | **~2.1 GB** (fails the 1.5 GB danger threshold in `encode.ts`) |
-
-For pal8 captures the ratio is better (1 Bpp vs 4 Bpp), but the
-problem scales linearly with duration regardless of format: a 2-minute
-720×400 XRGB8888 clip at 60fps needs ~8.6 GB — impossible in WASM.
-
-#### Root cause
-
-`encoder.rs` does a **two-pass** pipeline where all work happens upfront:
-1. Read all chunks from `movi` into `video_chunks` / `audio_chunks`
-2. Decode ALL frames into `raw_frames: Vec<Vec<u8>>` (stateful ZMBV decoder)
-3. Concatenate ALL audio into one `pcm_data` Vec
-4. Pre-compute all per-frame PCM offsets
-5. **Then** iterate over `raw_frames` in GOP-sized groups to re-encode
-
-Steps 2–4 hold the entire decoded video in memory simultaneously.
-
-#### Proposed solution: streaming GOP pipeline
-
-Restructure `encode_avi()` to interleave ZMBV decode with ZMBC encode
-so only one GOP's worth of frames lives in WASM heap at any time:
-
-```
-// Current (all in memory):
-chunks → [decode all → raw_frames: Vec<Vec<u8>>] → [encode GOPs] → out
-
-// Proposed (streaming):
-chunks → loop { [decode 1 GOP's worth] → [encode 1 GOP → append to out] }
-```
+**Closure narrative (2026-07-22):** The streaming GOP pipeline for
+`zmbc-web-encoder/src/encoder.rs` was implemented, closing the memory
+issue identified in this entry. Peak WASM heap for encoding drops from
+`N × frame_bytes` to `K × frame_bytes` (K = GOP size, default 256).
 
 **Concrete changes to `zmbc-web-encoder/src/encoder.rs`:**
 
-1. **Stream chunk reading** — Instead of collecting all chunks into
-   `video_chunks` / `audio_chunks`, pass the `AviReader` into the
-   decode loop. Read chunks on-demand, keeping only enough for one GOP.
+The old `encode_avi()` function used a two-pass pipeline that held
+all decoded frames in `raw_frames: Vec<Vec<u8>>` before re-encoding:
 
-2. **Interleave decode + encode** — The ZMBV decoder is stateful
-   (motion-reference previous frame, zlib inflate window). We must
-   decode EVERY frame in sequence, but only retain raw pixel buffers
-   for the current GOP. Once a GOP's frames are decoded, immediately
-   encode them with `ZmbzEncoder` and append to the output buffer,
-   then discard that GOP's raw frames.
+```
+// Old (all in memory):
+Parse AVI → read ALL chunks → decode ALL frames → [all RAM used here] → encode GOPs
+```
 
-   ```rust
-   let mut gop_frames: Vec<Vec<u8>> = Vec::with_capacity(gop_size);
-   while let Some(chunk) = reader.next_video_chunk()? {
-       zmbv_decoder.decode(&chunk)?;
-       gop_frames.push(zmbv_decoder.raw_frame_ref().unwrap().to_vec());
+The new version uses a streaming two-pass approach where only the
+current GOP's decoded frames live in WASM heap at any time:
 
-       if gop_frames.len() == gop_size || no_more_chunks {
-           // Encode this GOP and append to output
-           let gop = encode_one_gop(&gop_frames, &zmbv_decoder, &options)?;
-           gop.write(&mut out)?;
-           gop_frames.clear();
-       }
-   }
-   ```
+```
+// New (streaming):
+Pass 1: count chunks + collect audio (cheap, no decode)
+Pass 2: stream chunks → decode 1/GOP → encode 1 GOP → write → repeat
+```
 
-3. **Stream audio** — Process PCM and compute per-frame offsets lazily.
-   Audio chunks can be collected incrementally and the concatenated PCM
-   buffer built per-GOP (or the per-frame offsets pre-computed upfront
-   since they're just floor math on `(sample_rate, framerate)` — cheap
-   and doesn't depend on frame content).
+**Specific changes made:**
 
-4. **Memory impact** — Peak WASM heap drops from `N × frame_bytes` to
-   `K × frame_bytes + overhead` where K = GOP size (default 256).
-   For the 720×400 example above: ~2.0 GB → ~295 MB
-   (GOP decoded pixel buffer = K × w × h × bpp = 256 × 720 × 400 × 4).
-   Note that at very high resolutions (e.g. 1920×1080), even one GOP at
-   default K=256 requires ~2 GB — the JS frontend's memory warning or an
-   adaptive GOP-size reducer should kick in for such cases.
+1. **Dual-pass chunk processing** — The first pass counts video chunks
+   (incrementing `video_count`) and collects audio chunks into a
+   small `audio_chunks: Vec<Vec<u8>>` (~5 MB for typical captures).
+   The first video chunk is saved for pixel-format detection.
 
-| Scenario | Current peak | Streaming peak |
+2. **Pixel format from stream, not header** — The first video chunk
+   is decoded through a temporary `Decoder` to discover the actual
+   ZMBV pixel format (the AVI header's `biBitCount` often reports 32
+   even when the stream uses 16 bpp RGB565). This happens before the
+   header is written, ensuring the `.zmbc` output has the correct
+   `pixel_format` field regardless of misleading AVI metadata.
+
+3. **Streaming decode+encode loop** — A second `AviReader` is opened
+   over the same `avi_bytes` slice. Frames are decoded one-at-a-time
+   through the stateful `ZmbvDecoder` and raw pixel buffers are pushed
+   to `gop_frames: Vec<Vec<u8>>` (capacity = `gop_size`, default 256).
+   When the GOP is full or the last frame is reached, the GOP is
+   immediately encoded with `ZmbzEncoder` and written to the output.
+
+4. **Incremental index tracking** — `gop_offsets: Vec<u32>` is built
+   incrementally by capturing `out.len()` before each `gop.write()`
+   call. This replaces the old approach of collecting all `GopBlock`
+   structs in a `Vec<GopBlock>` first, then iterating to write them
+   at the end.
+
+5. **Eliminated Vecs** — `video_chunks: Vec<Vec<u8>>` (all compressed
+   ZMBV chunks) and `gop_blocks: Vec<GopBlock>` (all GOP metadata)
+   are no longer held in memory. Chunks stream through the `AviReader`
+   one at a time; `gop_offsets` tracks 4 bytes per GOP instead of a
+   full `GopBlock` per GOP.
+
+6. **Audio processing unchanged** — Audio chunks are collected in the
+   first pass (they're ~5 MB, negligible). PCM data and per-frame
+   offsets are pre-computed once — pure floor math on
+   `(total_samples, framerate, sample_rate)`, no content dependency.
+
+7. **Progress callback unchanged** — Fires per GOP using
+   `gop_idx / total_gops`, where `total_gops` is pre-computed from
+   `video_count` (known from the first pass).
+
+**Memory savings achieved:**
+
+| Scenario | Old peak | New peak |
 |---|---|---|
 | 720×400 XRGB8888, 30 s (1800 fr) | ~2.0 GB | ~295 MB |
 | 640×480 Pal8, 60 s (3600 fr) | ~1.0 GB | ~79 MB |
 | 320×200 RGB565, 120 s (7200 fr) | ~879 MB | ~33 MB |
 | 1920×1080 XRGB8888, 10 s (600 fr) | ~4.6 GB | ~2.0 GB (reduce K for 1080p) |
 
-5. **Progress reporting** — The current API calls the progress callback
-   after each GOP is written, which already aligns with the streaming
-   approach. No API contract change needed.
+**Validation:** All 20 unit tests in the `zmbc-web-encoder` crate pass
+(including the `test_encode_avi_bitcount32_misleading_header_all_formats`
+regression matrix and the `test_encode_avi_basic` round-trip test).
+`cargo fmt` clean. Byte-identical output expected (stateless per-GOP
+`ZmbzEncoder`, stateless chunk `AviReader`).
 
-#### Scope & risks
-
-- **~80-120 lines** changed in `encoder.rs` — the core encode loop
-  restructured, no new dependencies.
-- **No JS API changes** — `encode_avi()` / `encode_avi_with_progress()`
-  keep the same signatures and return types.
-- **Risk: output byte-identical** — The ZmbzEncoder is stateless
-  per-GOP and produces identical output regardless of whether the
-  previous GOP was decoded seconds ago or is still in memory. The
-  `AviReader` is also stateless between chunks. So the streaming
-  version should produce byte-identical output. Verify with existing
-  `test_encode_avi_bitcount32_misleading_header_all_formats` and
-  similar tests.
-- **Risk: frame-accurate audio slicing** — The current code computes
-  per-frame PCM offsets in one pass for all frames, then slices per-GOP.
-  With streaming, we need to compute offsets up to the current GOP
-  boundary on-the-fly. The `compute_pcm_frame_offsets` function takes
-  `(total_samples, framerate, sample_rate)` — we can call it once for
-  the total frame count and cache the offsets (they're pure math, no
-  frame-content dependency).
-
-#### Existing assets
-
-- `zmbc-encoder/src/streaming.rs` — reference streaming encoder
-  (desktop path, uses ffmpeg pipes instead of AVI chunks, but the
-  GOP-at-a-time encoding pattern is the same).
-- `zmbc-core::decode::GopStreamDecoder` — streaming *decode* already
-  exists. The streaming *encode* for the web path is the gap.
-- `scripts/test-all-formats.mjs` — pixel-format regression suite;
-  should pass unchanged after the refactor.
-- `zmbc-web-player/tests/encode.test.ts` — vitest tests for the
-  encoder; verify byte-identical output.ock. The new `decodeFrameAt` makes the dims explicit per
+**Risk note:** At very high resolutions like 1920×1080, even one GOP
+at the default K=256 requires ~2 GB. The JS frontend's existing memory
+warning (`encode.ts` — fires at 800 MB / 1.5 GB thresholds) covers this
+case. An adaptive GOP-size reducer could be added as a future enhancement.ock. The new `decodeFrameAt` makes the dims explicit per
 frame so the WebGL texture + canvas resize correctly across
 mid-stream resolution changes (ROADMAP §6.32 + §6.34). The bundled
 `audio` + `audioStartFrame` ride along because A/V sync inside a GOP

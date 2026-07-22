@@ -147,7 +147,8 @@ const TEMPLATE = `
         </div>
         <p class="drop-text">Drop an AVI file here</p>
         <p class="drop-hint">or click to browse</p>
-        <input type="file" id="file-input" accept=".avi" class="file-input" />
+        <input type="file" id="file-input" accept=".avi" class="file-input"
+               aria-label="Choose an AVI file to encode" />
       </div>
     </div>
 

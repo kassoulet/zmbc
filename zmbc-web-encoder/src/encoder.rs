@@ -33,6 +33,11 @@ impl Default for EncodeOptions {
 /// Convert a complete AVI file buffer (containing a ZMBV video stream) to
 /// a .zmbc buffer.
 ///
+/// Uses a streaming GOP pipeline: only one GOP's worth of decoded frames
+/// is held in WASM heap at any time, instead of decoding all frames before
+/// re-encoding. This reduces peak memory from `N × frame_bytes` to
+/// `K × frame_bytes + overhead` where K = GOP size (default 256).
+///
 /// `progress_callback` is called after each GOP with a fraction 0.0–1.0.
 pub fn encode_avi(
     avi_bytes: &[u8],
@@ -72,66 +77,51 @@ pub fn encode_avi(
     let w = avi_info.width;
     let h = avi_info.height;
 
-    // ── 2. Read ALL chunks from movi (video + audio) ───────────────────
-    let mut video_chunks: Vec<Vec<u8>> = Vec::new();
+    // ── 2. First pass: count chunks + collect audio + save first chunk ──
+    // Cheap scan: read chunk headers/lengths without decoding.
+    let mut video_count: u32 = 0;
     let mut audio_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut first_chunk: Option<Vec<u8>> = None;
 
     while let Some((tag, payload)) = reader.next_chunk()? {
         if &tag == b"00dc" || &tag == b"00db" {
-            video_chunks.push(payload);
+            video_count += 1;
+            if first_chunk.is_none() {
+                first_chunk = Some(payload);
+            }
         } else if tag[2..4] == *b"wb" || tag[2..4] == *b"bd" {
             audio_chunks.push(payload);
         }
     }
 
-    let frame_count = video_chunks.len() as u32;
-    if frame_count == 0 {
+    if video_count == 0 {
         return Err("AVI contains 0 video frames".into());
     }
+    let total_frames = video_count;
 
-    // ── 3. Decode ZMBV frames ──────────────────────────────────────────
-    let mut zmbv_decoder = Decoder::new(w, h);
-    let mut raw_frames: Vec<Vec<u8>> = Vec::with_capacity(video_chunks.len());
-
-    // We need to decode ALL frames to keep the stateful decoder consistent.
-    // We collect the raw pixel buffers (in source pixel format) for re-encoding.
-    for (i, chunk) in video_chunks.iter().enumerate() {
-        zmbv_decoder
+    // ── 3. Decode first keyframe to get real pixel format ──────────────
+    // The AVI header's biBitCount often reports 32 even when the stream
+    // uses 16 bpp (RGB565) or 24 bpp. We must decode the first keyframe
+    // to discover the actual format before writing the .zmbc header.
+    if let Some(ref chunk) = first_chunk {
+        let mut decoder = Decoder::new(w, h);
+        decoder
             .decode(chunk)
-            .map_err(|e| format!("frame {i} decode error: {e}"))?;
+            .map_err(|e| format!("first frame decode: {e}"))?;
 
-        let raw = zmbv_decoder
-            .raw_frame_ref()
-            .ok_or_else(|| format!("frame {i}: no raw frame after decode (no keyframe yet)"))?
-            .to_vec();
-        raw_frames.push(raw);
+        let actual_fmt = decoder.pixel_format_fmt();
+        pixel_format = Decoder::fmt_to_pixel_format(actual_fmt)
+            .ok_or_else(|| format!("unsupported ZMBV pixel format from stream: {actual_fmt}"))?;
     }
 
-    // Override the AVI-header pixel format with the ACTUAL format from the
-    // ZMBV bitstream — the AVI header often reports 32 bpp even when the
-    // stream uses 16 bpp, which would cause a "truncated frame" error
-    // because the encoder expects width*height*4 bytes per frame but the
-    // decoded raw frame is only width*height*2 bytes.
-    let actual_fmt = zmbv_decoder.pixel_format_fmt();
-    pixel_format = Decoder::fmt_to_pixel_format(actual_fmt)
-        .ok_or_else(|| format!("unsupported ZMBV pixel format from stream: {actual_fmt}"))?;
-
-    // Palette (8bpp only)
-    let palette: Option<[u8; 768]> = if pixel_format == PixelFormat::Pal8 {
-        let mut pal = [0u8; 768];
-        pal.copy_from_slice(zmbv_decoder.palette_ref());
-        Some(pal)
-    } else {
-        None
-    };
-
     // ── 4. Audio processing (if present) ────────────────────────────────
+    // Use the audio chunks collected in the first pass (small, ~5 MB for
+    // typical captures — negligible compared to video frame buffers).
     let audio_codec = match (&audio_info, audio_chunks.is_empty()) {
         (Some(_), false) => AudioCodec::Flac,
         _ => AudioCodec::None,
     };
 
-    // Validate and extract audio params. Only 16-bit PCM is supported.
     let gop_audio_params: Option<(u32, u8, u8)> = audio_info
         .as_ref()
         .map(|audio| {
@@ -145,13 +135,13 @@ pub fn encode_avi(
         })
         .transpose()?;
 
-    // Pre-compute PCM data + per-frame offsets once, shared across all GOPs.
-    // This avoids recomputing the O(n) floor math per GOP and avoids
-    // re-concatenating audio chunks for every GOP.
+    // Pre-compute PCM data + per-frame offsets once (pure floor math on
+    // sample_rate/framerate — no frame-content dependency). The offsets
+    // are shared across all GOPs and don't need per-GOP recalculation.
     let (pcm_data, pcm_offsets): (Vec<u8>, Vec<(usize, usize)>) =
         if let (Some(audio), false) = (&audio_info, audio_chunks.is_empty()) {
             let pcm = avi::concat_audio_chunks(&audio_chunks);
-            let frame_len = 2 * (audio.channels as usize); // 16-bit PCM only
+            let frame_len = 2 * (audio.channels as usize);
             if pcm.len() % frame_len != 0 {
                 return Err(format!(
                     "PCM data length {} not aligned to frame size {} ({}ch × 16-bit)",
@@ -167,84 +157,19 @@ pub fn encode_avi(
             (Vec::new(), Vec::new())
         };
 
-    // ── 5. Split frames into GOPs and encode ────────────────────────────
-    let mut gop_blocks: Vec<GopBlock> = Vec::new();
-    let gop_size = options.gop_size.max(1) as usize;
+    // ── 5. Streaming GOP encode ─────────────────────────────────────────
+    // Second pass: decode frames one at a time, collect raw frames per GOP,
+    // and encode each GOP immediately when full. Only one GOP's worth of
+    // decoded pixel data lives in memory at any moment.
+    let gop_size_usize = options.gop_size.max(1) as usize;
+    let total_gops = (total_frames as usize).div_ceil(gop_size_usize) as u32;
 
-    // Pre-calculate total GOP count so the progress callback can report
-    // meaningful fractions even before all GOPs are encoded.
-    let total_gops = raw_frames.len().div_ceil(gop_size);
-
-    let mut frame_idx = 0usize;
-    let mut gop_idx = 0u32;
-    while frame_idx < raw_frames.len() {
-        let end = (frame_idx + gop_size).min(raw_frames.len());
-        let gop_frames: Vec<&[u8]> = raw_frames[frame_idx..end]
-            .iter()
-            .map(|f| f.as_slice())
-            .collect();
-
-        let gop_frame_count = gop_frames.len() as u16;
-        // Palette must be passed for EVERY GOP's keyframe (pal8 only).
-        // The ZmbzEncoder creates a fresh encoder per GOP and needs the
-        // palette on every encode_gop_atomic_video call.
-        let palette_ref = palette.as_ref();
-
-        // Encode video
-        let mut encoder = ZmbzEncoder::new(w, h, pixel_format, options.compression);
-        if options.compression == CompressionType::Zstd {
-            encoder.set_zstd_level(options.zstd_level);
-        } else {
-            encoder.set_zlib_level(options.zlib_level);
-        }
-
-        let gop_video_stream: GopVideoStream = encoder
-            .encode_gop_atomic_video(&gop_frames, palette_ref)
-            .map_err(|e| format!("GOP at frame {frame_idx}: encode error: {e}"))?;
-
-        // Encode audio (per-frame FLAC slices for this GOP)
-        let gop_audio_stream = if let Some((sample_rate, channels, _bits)) = gop_audio_params {
-            if pcm_offsets.is_empty() {
-                GopAudioStream::default()
-            } else {
-                let slices =
-                    slice_audio_for_gop(&pcm_data, &pcm_offsets, channels, frame_idx, end)?;
-                encode_gop_audio(&slices, sample_rate, channels, options)?
-            }
-        } else {
-            GopAudioStream::default()
-        };
-
-        // Build GOP block
-        let gop = GopBlock::with_audio(
-            gop_frame_count,
-            gop_video_stream,
-            gop_audio_stream,
-            w,
-            h,
-            zmbc_core::header::PAR_SQUARE, // gop_par: square pixels
-        );
-        gop_blocks.push(gop);
-        frame_idx = end;
-
-        // Report progress after each GOP completes.
-        gop_idx += 1;
-        if let Some(ref mut cb) = progress_callback {
-            cb(gop_idx as f64 / total_gops as f64);
-        }
-    }
-
-    // ── 6. Build output .zmbc ───────────────────────────────────────────
-    let total_frames = raw_frames.len() as u32;
+    // Build header now that we know pixel_format and total_frames.
     let audio_channels = audio_info.as_ref().map(|a| a.channels).unwrap_or(0);
     let audio_sample_rate = audio_info.as_ref().map(|a| a.sample_rate).unwrap_or(0);
-    let audio_bits = audio_info.as_ref().map(|a| a.bits_per_sample).unwrap_or(0);
+    let audio_bps = audio_info.as_ref().map(|a| a.bits_per_sample).unwrap_or(0);
 
     let header_flags = HeaderFlags::EMPTY.with_footer_index(true);
-
-    // Build header using the header_factory from zmbc-encoder.
-    // Since we can't depend on zmbc-encoder from the web crate,
-    // build the header manually.
     let header = zmbc_core::ZmbzHeader {
         width: w,
         height: h,
@@ -256,7 +181,7 @@ pub fn encode_avi(
         framerate,
         frame_count: total_frames,
         flags: header_flags,
-        audio_bits_per_sample: audio_bits,
+        audio_bits_per_sample: audio_bps,
         display_aspect_ratio: zmbc_core::header::PAR_SQUARE,
         metadata_size: 0,
     };
@@ -266,16 +191,156 @@ pub fn encode_avi(
         .write(&mut out)
         .map_err(|e| format!("header write: {e}"))?;
 
-    let mut gop_offsets: Vec<u32> = Vec::with_capacity(gop_blocks.len());
-    for gop in &gop_blocks {
-        gop_offsets.push(out.len() as u32);
-        gop.write(&mut out).map_err(|e| format!("GOP write: {e}"))?;
+    // Re-open reader for the streaming decode+encode pass.
+    let (mut reader, _, _) = AviReader::open(Cursor::new(avi_bytes))?;
+    let mut zmbv_decoder = Decoder::new(w, h);
+    let mut gop_frames: Vec<Vec<u8>> = Vec::with_capacity(gop_size_usize);
+    let mut gop_offsets: Vec<u32> = Vec::new();
+    let mut global_frame_idx: usize = 0;
+    let mut gop_idx: u32 = 0;
+
+    while let Some((tag, payload)) = reader.next_chunk()? {
+        if &tag != b"00dc" && &tag != b"00db" {
+            continue;
+        }
+
+        zmbv_decoder
+            .decode(&payload)
+            .map_err(|e| format!("frame {global_frame_idx} decode error: {e}"))?;
+
+        let raw = zmbv_decoder
+            .raw_frame_ref()
+            .ok_or_else(|| {
+                format!("frame {global_frame_idx}: no raw frame after decode (no keyframe yet)")
+            })?
+            .to_vec();
+        gop_frames.push(raw);
+        global_frame_idx += 1;
+
+        // When GOP is full or this is the last frame, encode and flush.
+        let gop_full = gop_frames.len() >= gop_size_usize;
+        let is_last = global_frame_idx >= total_frames as usize;
+
+        if gop_full || is_last {
+            let gop_frame_count = gop_frames.len() as u16;
+            let frame_end = global_frame_idx;
+            let frame_start = frame_end.saturating_sub(gop_frames.len());
+
+            // Palette: borrow from decoder state (persists across GOPs).
+            let palette_ref = if pixel_format == PixelFormat::Pal8 {
+                Some(zmbv_decoder.palette_ref())
+            } else {
+                None
+            };
+
+            // Encode video
+            let mut encoder = ZmbzEncoder::new(w, h, pixel_format, options.compression);
+            if options.compression == CompressionType::Zstd {
+                encoder.set_zstd_level(options.zstd_level);
+            } else {
+                encoder.set_zlib_level(options.zlib_level);
+            }
+
+            let gop_frames_refs: Vec<&[u8]> = gop_frames.iter().map(|f| f.as_slice()).collect();
+            let gop_video_stream: GopVideoStream = encoder
+                .encode_gop_atomic_video(&gop_frames_refs, palette_ref)
+                .map_err(|e| format!("GOP at frame {frame_start}: encode error: {e}"))?;
+
+            // Encode audio for this GOP's frame range
+            let gop_audio_stream = if let Some((sample_rate, channels, _bits)) = gop_audio_params {
+                if pcm_offsets.is_empty() {
+                    GopAudioStream::default()
+                } else {
+                    let slices = slice_audio_for_gop(
+                        &pcm_data,
+                        &pcm_offsets,
+                        channels,
+                        frame_start,
+                        frame_end,
+                    )?;
+                    encode_gop_audio(&slices, sample_rate, channels, options)?
+                }
+            } else {
+                GopAudioStream::default()
+            };
+
+            // Write GOP block to output and track its offset
+            let gop = GopBlock::with_audio(
+                gop_frame_count,
+                gop_video_stream,
+                gop_audio_stream,
+                w,
+                h,
+                zmbc_core::header::PAR_SQUARE,
+            );
+            gop_offsets.push(out.len() as u32);
+            gop.write(&mut out)
+                .map_err(|e| format!("GOP write at {frame_start}: {e}"))?;
+
+            // Reset for next GOP
+            gop_frames.clear();
+
+            gop_idx += 1;
+            if let Some(ref mut cb) = progress_callback {
+                cb(gop_idx as f64 / total_gops as f64);
+            }
+        }
     }
 
-    // Footer index (per-GOP entries)
+    // Safety: flush any trailing partial GOP (shouldn't happen with the last-frame
+    // check above, but guard against edge cases).
+    if !gop_frames.is_empty() {
+        let gop_frame_count = gop_frames.len() as u16;
+        let frame_end = global_frame_idx;
+        let frame_start = frame_end.saturating_sub(gop_frames.len());
+
+        let palette_ref = if pixel_format == PixelFormat::Pal8 {
+            Some(zmbv_decoder.palette_ref())
+        } else {
+            None
+        };
+
+        let mut encoder = ZmbzEncoder::new(w, h, pixel_format, options.compression);
+        if options.compression == CompressionType::Zstd {
+            encoder.set_zstd_level(options.zstd_level);
+        } else {
+            encoder.set_zlib_level(options.zlib_level);
+        }
+
+        let gop_frames_refs: Vec<&[u8]> = gop_frames.iter().map(|f| f.as_slice()).collect();
+        let gop_video_stream = encoder
+            .encode_gop_atomic_video(&gop_frames_refs, palette_ref)
+            .map_err(|e| format!("trailing GOP at frame {frame_start}: encode error: {e}"))?;
+
+        let gop_audio_stream = if let Some((sample_rate, channels, _bits)) = gop_audio_params {
+            if pcm_offsets.is_empty() {
+                GopAudioStream::default()
+            } else {
+                let slices =
+                    slice_audio_for_gop(&pcm_data, &pcm_offsets, channels, frame_start, frame_end)?;
+                encode_gop_audio(&slices, sample_rate, channels, options)?
+            }
+        } else {
+            GopAudioStream::default()
+        };
+
+        let gop = GopBlock::with_audio(
+            gop_frame_count,
+            gop_video_stream,
+            gop_audio_stream,
+            w,
+            h,
+            zmbc_core::header::PAR_SQUARE,
+        );
+        gop_offsets.push(out.len() as u32);
+        gop.write(&mut out)
+            .map_err(|e| format!("trailing GOP write: {e}"))?;
+    }
+
+    // ── 6. Footer index + trailer ───────────────────────────────────────
     let index_start = out.len() as u64;
     let end_offset = out.len() as u32;
-    for i in 0..gop_blocks.len() {
+    for i in 0..gop_offsets.len() {
         let gop_size_bytes = if i + 1 < gop_offsets.len() {
             gop_offsets[i + 1] - gop_offsets[i]
         } else {
@@ -289,7 +354,6 @@ pub fn encode_avi(
             .map_err(|e| format!("index entry write: {e}"))?;
     }
 
-    // Trailer
     let trailer = Trailer::new(index_start, 0);
     trailer
         .write(&mut out)

@@ -19,17 +19,21 @@
 
 `ZMBC` is ~5x smaller than a DOSbox .avi, streamable, and still **100% pixel-perfect**.
 
-The legacy `ZMBV` codec, natively used by DOSBox, is a brilliant approach
-to lossless retro-gaming capture — but its default output is far from
-optimal for archiving or web streaming: an aging `.avi` wrapper, massive
-uncompressed PCM audio, sub-optimal zlib-3 video compression, and
-frequently baked-in resolution doubling.
+
+> The legacy `ZMBV` codec, natively used by DOSBox, is a brilliant approach
+> to lossless retro-gaming capture — but its default output is far from
+> optimal for archiving or web streaming: an aging `.avi` wrapper, massive
+> uncompressed PCM audio, sub-optimal zlib-3 video compression, and
+> frequently baked-in resolution doubling. 
+> And that's ok, it's meant for real-time encoding, not archiving.
+
 
 `ZMBC` (Zip Motion Block Container) replaces the `.avi` wrapper with a
 simple container format that multiplexes frame-locked audio
 and video at the GOP (Group of Pictures) level, and the modernized `ZMBZ`
-codec, based on `ZMBV` upgrades the video payload with:
-- `zstd` compression, to have choice over speed or size,
+codec, uses the same motion-detection and xor-diff of `ZMBV`, and upgrades 
+the video payload with:
+- `zstd` compression, to have better size or speed, at your choice,
 - planar pixel separation, and
   adaptive `SUB` pre-filtering, to reduce keyframes size.
 
@@ -51,6 +55,8 @@ codec, based on `ZMBV` upgrades the video payload with:
   one GOP per `Content-Range` request.
 - **Bit-identical playback** — decode output matches the source pixels,
   every frame, every time.
+- **Parallelized Encoding** — multiple GOP blocks are encoded in parallel.
+
 
 Why a custom container beats Matroska / MP4 / AVI for this use case is
 argued in [`docs/FORMAT.md`](./docs/FORMAT.md).
