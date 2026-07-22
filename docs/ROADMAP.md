@@ -1100,11 +1100,16 @@ raw pixels in source format → [ZmbzEncoder (zmbc-core)] → .zmbc bytes
 | `/encode` route + page | 2026-07-22 | Hash router, drag-drop zone, file metadata card, settings panel (Zlib/Zstd toggle, zstd level, GOP size), progress bar, download button |
 | Web Worker | 2026-07-22 | `encode_avi()` runs in a separate Vite-bundled worker (`encode-worker.ts`). Result buffer transferred back zero-copy. UI stays responsive. |
 | Per-GOP progress callback | 2026-07-22 | `encode_avi_with_progress()` fires JS callback after each GOP → real percentage bar replaces indeterminate pulse |
-| e2e tests | 2026-07-22 | 8 vitest tests: probe, metadata, encode round-trip, progress callback count + accuracy |
+| e2e tests | 2026-07-22 | 14 vitest tests: probe, metadata, encode round-trip, progress callback, audio fixture, memory estimation |
 | Audio metadata display | 2026-07-22 | `audio_bits_per_sample` added to `AviMetadata` wasm struct; file info card now shows `"PCM N-bit · Mono/Stereo · X kHz"` |
 | Audio fixture e2e test | 2026-07-22 | `buildAviWithAudio()` fixture with PCM 16-bit stereo 44.1kHz stream; test asserts `has_audio`, `channels`, `sample_rate`, `bits_per_sample` |
 | Encode page theme consistency | 2026-07-22 | Header uses shared `watch-header`/`watch-title` classes; full-width `--bg-elevated` header matches watch page; stale mobile CSS cleaned up |
 | Memory-limit warning | 2026-07-22 | `estimatePeakMemory()` with 4 Bpp + 20% overhead formula; amber/red warning banner with dismiss; encode button blocked until dismissed |
+| Responsive CSS polish | 2026-07-22 | Comprehensive mobile styles at 640px and 400px breakpoints: drop zone, file info, settings, buttons, progress, memory warning, result section. Touch-friendly sizing and tighter spacing. |
+| flacenc wasm bugfix | 2026-07-22 | `flacenc` crashed on wasm32-unknown-unknown with I/O error from `std::thread::available_parallelism()`. Fixed by setting `multithread = false` on encoder config. Verified via browser e2e encode test. |
+| zmbc-farm test config | 2026-07-22 | Created `config.test.yaml` pointing incoming_dir at `avi-raw/`, wrapper scripts `avi-to-mkv.sh` and `avi-to-zmbc.sh`, added `ZMBC_FARM_CONFIG` env var support. |
+| Memory-warning e2e test | 2026-07-22 | Uploaded 226 MB / 50,815-frame `1337.avi`; verified red danger banner (~24.5 GB estimate), encode button disabled, dismiss re-enables. |
+| Round-trip verification | 2026-07-22 | Encoded `astral_001.avi` → `.zmbc` via CLI, verified 2/2 clean blocks, CRC-32C match, 291 frames walked, player decode OK. |
 
 **Deeper architecture:**
 
