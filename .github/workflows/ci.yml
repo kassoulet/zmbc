@@ -239,7 +239,7 @@ jobs:
         run: npm run build
 
   web-new:
-    name: zmbc-web-player (tsc + build)
+    name: zmbc-web-player (tsc + build + wasm-encoder test)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -263,3 +263,34 @@ jobs:
 
       - name: Build the Vite app
         run: npm run build
+
+      - name: Install Rust toolchain (reads rust-toolchain.toml)
+        # Pin to the workspace's exact Rust version (1.97.0) so the
+        # WASM encoder compiles against the same toolchain used by
+        # the `test` job's `cargo build --workspace --all-targets`.
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Install wasm-pack and wasm32 target for WASM encoder test
+        # Needed to build the ZMBC Web Encoder WASM binary.
+        run: |
+          curl -sSfL https://rustwasm.github.io/wasm-pack/installer/init.sh \
+            | sh -s -- -f -v 0.13.1
+          rustup target add wasm32-unknown-unknown
+
+      - name: Build WASM encoder
+        # Build the release WASM encoder with `--no-opt` (see package.json)
+        # to avoid the `WebAssembly.Table.grow()` bug. The all-format
+        # test script loads this binary.
+        working-directory: zmbc-web-player
+        run: npm run build:wasm-encoder
+
+      - name: Test all pixel formats through WASM encoder
+        # Headless Node.js test in scripts/ that probes and encodes
+        # synthetic AVI files for every supported pixel format (pal8,
+        # rgb555, rgb565, rgb888, xrgb8888). Catches pixel format
+        # regressions like the biBitCount=32 mismatch that caused the
+        # "truncated frame" bug.
+        # Override the job-level working-directory: zmbc-web-player so
+        # this runs from the repo root where scripts/ lives.
+        working-directory: .
+        run: node scripts/test-all-formats.mjs

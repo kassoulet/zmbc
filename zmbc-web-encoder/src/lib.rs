@@ -171,6 +171,7 @@ pub fn probe_avi_details(avi_bytes: &[u8]) -> Result<Option<AviMetadata>, JsValu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::avi::AviReader;
     use flate2::{Compress, Compression, FlushCompress};
     use std::io::Cursor;
 
@@ -241,6 +242,81 @@ mod tests {
 
         let movi_chunk = chunk(b"00dc", &zmbv_payload);
         let movi = list(b"movi", &movi_chunk);
+
+        let mut form = Vec::new();
+        form.extend_from_slice(b"AVI ");
+        form.extend_from_slice(&hdrl);
+        form.extend_from_slice(&movi);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(form.len() as u32).to_le_bytes());
+        out.extend_from_slice(&form);
+        out
+    }
+
+    /// Compress a byte slice with zlib sync-flush semantics (matching
+    /// DOSBox/FFmpeg ZMBV). Shared helper for test AVI construction.
+    fn compress_zlib(input: &[u8]) -> Vec<u8> {
+        let mut enc = Compress::new(Compression::default(), true);
+        let mut compressed = Vec::new();
+        let mut scratch = vec![0u8; 4096];
+        let mut consumed = 0usize;
+        let len = input.len();
+        loop {
+            let in_before = enc.total_in();
+            let out_before = enc.total_out();
+            let status = enc
+                .compress(&input[consumed..], &mut scratch, FlushCompress::Sync)
+                .unwrap();
+            let in_used = (enc.total_in() - in_before) as usize;
+            let out_used = (enc.total_out() - out_before) as usize;
+            compressed.extend_from_slice(&scratch[..out_used]);
+            consumed += in_used;
+            if consumed >= len || (in_used == 0 && out_used == 0) {
+                break;
+            }
+            let _ = status;
+        }
+        compressed
+    }
+
+    /// Build a complete AVI file with a single ZMBV keyframe chunk and
+    /// BITMAPINFOHEADER.biBitCount set to 32 — the misleading value that
+    /// ffmpeg/DOSBox typically writes regardless of the actual stream
+    /// pixel format. The caller provides the complete ZMBV keyframe
+    /// payload bytes (flags + version + compression + fmt + bw + bh +
+    /// compressed pixel data).
+    fn build_avi_bitcount32(
+        width: i32,
+        height: i32,
+        fps_rate: u32,
+        fps_scale: u32,
+        zmbv_chunk: &[u8],
+    ) -> Vec<u8> {
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&25_000u32.to_le_bytes());
+
+        let mut strh = vec![0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"ZMBV");
+        strh[20..24].copy_from_slice(&fps_scale.to_le_bytes());
+        strh[24..28].copy_from_slice(&fps_rate.to_le_bytes());
+
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&width.to_le_bytes());
+        strf[8..12].copy_from_slice(&height.to_le_bytes());
+        strf[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount=32 ← WRONG for non-32bpp!
+        strf[16..20].copy_from_slice(b"ZMBV");
+
+        let strl = list(
+            b"strl",
+            &[chunk(b"strh", &strh), chunk(b"strf", &strf)].concat(),
+        );
+        let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), strl].concat());
+        let chunk_data = chunk(b"00dc", zmbv_chunk);
+        let movi = list(b"movi", &chunk_data);
 
         let mut form = Vec::new();
         form.extend_from_slice(b"AVI ");
@@ -370,5 +446,146 @@ mod tests {
             err_str.contains("ZMBV") || err_str.contains("fourcc"),
             "error should mention ZMBV fourcc, got: {err_str}"
         );
+    }
+
+    #[test]
+    fn test_encode_avi_bitcount32_misleading_header_all_formats() {
+        // Regression matrix: for every non-pal8 ZMBV pixel format, build an
+        // AVI whose BITMAPINFOHEADER reports biBitCount=32 (the misleading
+        // value ffmpeg/DOSBox writes), but whose ZMBV stream actually uses
+        // that specific format. Verifies the encoder always uses the STREAM's
+        // actual pixel format, never the header's wrong value.
+        //
+        // Before the fix in encoder.rs, biBitCount=32 with a 16/24 bpp stream
+        // would cause "truncated frame: expected W*H*4 bytes, got W*H*{2,3}".
+        use crate::encoder::EncodeOptions;
+        use zmbc_core::PixelFormat;
+
+        struct Case {
+            /// ZMBV fmt byte from the keyframe header (4=8bpp, 5=rgb555,
+            /// 6=rgb565, 7=rgb888, 8=xrgb8888).
+            zmbv_fmt: u8,
+            expected_pf: PixelFormat,
+            raw_pixels: Vec<u8>,
+        }
+
+        let w: i32 = 4;
+        let h: i32 = 2;
+
+        let cases = vec![
+            // ── RGB555 (fmt=5, 15 bpp, 2 bytes/px) ─────────────────────
+            // Layout: xRRRRRGGGGGGBBBBB (bit 15 unused)
+            Case {
+                zmbv_fmt: 5,
+                expected_pf: PixelFormat::Rgb555,
+                raw_pixels: vec![
+                    0x00, 0x7C, // red    (0x7C00)
+                    0xE0, 0x03, // green  (0x03E0)
+                    0x1F, 0x00, // blue   (0x001F)
+                    0xFF, 0x7F, // white  (0x7FFF)
+                    0x00, 0x00, // black  (0x0000)
+                    0xE0, 0x7F, // yellow (0x7FE0)
+                    0xFF, 0x03, // cyan   (0x03FF)
+                    0x1F, 0x7C, // magenta(0x7C1F)
+                ],
+            },
+            // ── RGB565 (fmt=6, 16 bpp, 2 bytes/px) ─────────────────────
+            // Layout: RRRRRGGGGGGBBBBB
+            Case {
+                zmbv_fmt: 6,
+                expected_pf: PixelFormat::Rgb565,
+                raw_pixels: vec![
+                    0x00, 0xF8, // red    (0xF800)
+                    0xE0, 0x07, // green  (0x07E0)
+                    0x1F, 0x00, // blue   (0x001F)
+                    0xFF, 0xFF, // white  (0xFFFF)
+                    0x00, 0x00, // black  (0x0000)
+                    0xE0, 0xFF, // yellow (0xFFE0)
+                    0xFF, 0x07, // cyan   (0x07FF)
+                    0x1F, 0xF8, // magenta(0xF81F)
+                ],
+            },
+            // ── RGB888 (fmt=7, 24 bpp, 3 bytes/px) ─────────────────────
+            // Layout: B, G, R order in wire format.
+            Case {
+                zmbv_fmt: 7,
+                expected_pf: PixelFormat::Rgb888,
+                raw_pixels: vec![
+                    //  B,  G,  R
+                    0x00, 0x00, 0xFF, // red
+                    0x00, 0xFF, 0x00, // green
+                    0xFF, 0x00, 0x00, // blue
+                    0xFF, 0xFF, 0xFF, // white
+                    0x00, 0x00, 0x00, // black
+                    0x00, 0xFF, 0xFF, // yellow
+                    0xFF, 0xFF, 0x00, // cyan
+                    0xFF, 0x00, 0xFF, // magenta
+                ],
+            },
+            // ── XRGB8888 (fmt=8, 32 bpp, 4 bytes/px) ───────────────────
+            // Layout: B, G, R, A order in wire format.
+            Case {
+                zmbv_fmt: 8,
+                expected_pf: PixelFormat::Xrgb8888,
+                raw_pixels: vec![
+                    //  B,  G,  R,  A
+                    0x00, 0x00, 0xFF, 0xFF, // red
+                    0x00, 0xFF, 0x00, 0xFF, // green
+                    0xFF, 0x00, 0x00, 0xFF, // blue
+                    0xFF, 0xFF, 0xFF, 0xFF, // white
+                    0x00, 0x00, 0x00, 0xFF, // black
+                    0x00, 0xFF, 0xFF, 0xFF, // yellow
+                    0xFF, 0xFF, 0x00, 0xFF, // cyan
+                    0xFF, 0x00, 0xFF, 0xFF, // magenta
+                ],
+            },
+        ];
+
+        for case in &cases {
+            let fmt_name = match case.zmbv_fmt {
+                5 => "rgb555",
+                6 => "rgb565",
+                7 => "rgb888",
+                8 => "xrgb8888",
+                _ => unreachable!(),
+            };
+
+            // Build ZMBV keyframe: [flags(1)][ver_h(1)][ver_l(1)][comp=zlib(1)][fmt(1)][bw=1(1)][bh=1(1)][zlib_data]
+            let compressed = compress_zlib(&case.raw_pixels);
+            let mut zmbv_chunk = vec![0x01u8, 0, 1, 1, case.zmbv_fmt, 1, 1];
+            zmbv_chunk.extend_from_slice(&compressed);
+
+            let avi = build_avi_bitcount32(w, h, 6000, 100, &zmbv_chunk);
+
+            // Verify AVI header detection
+            let (_reader, info, _audio) = AviReader::open(Cursor::new(&avi)).unwrap();
+            assert_eq!(
+                info.pixel_format_fmt,
+                Some(8),
+                "[{fmt_name}] AVI header with biBitCount=32 should report Some(8)"
+            );
+
+            // Encode — must succeed regardless of header mismatch
+            let opts = EncodeOptions {
+                compression: zmbc_core::CompressionType::Zlib,
+                gop_size: 1,
+                ..Default::default()
+            };
+            let zmbc = crate::encoder::encode_avi(&avi, &opts, None)
+                .unwrap_or_else(|e| panic!("[{fmt_name}] encode failed: {e}"));
+            assert!(!zmbc.is_empty(), "[{fmt_name}] output should not be empty");
+
+            // Verify output pixel format comes from STREAM, not header
+            let header = zmbc_core::ZmbzHeader::read(Cursor::new(&zmbc)).unwrap();
+            assert_eq!(
+                header.pixel_format,
+                case.expected_pf,
+                "[{fmt_name}] output .zmbc should have {expected:?} (from stream), not Xrgb8888 (from AVI header)",
+                expected = case.expected_pf,
+            );
+            assert_eq!(header.width, w as u16, "[{fmt_name}] width mismatch");
+            assert_eq!(header.height, h as u16, "[{fmt_name}] height mismatch");
+            assert_eq!(header.frame_count, 1, "[{fmt_name}] frame_count mismatch");
+        }
     }
 }

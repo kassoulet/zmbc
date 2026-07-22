@@ -544,20 +544,12 @@ function updateUI(): void {
   const zstdRow = document.getElementById("zstd-level-row")!;
 
   const hasValidFile = state.metadata !== null && state.metadata.is_zmbv;
-  const blockedByWarning = !!(
-    hasValidFile &&
-    state.aviBytes &&
-    estimatePeakMemory(
-      state.aviBytes.length,
-      state.metadata!.width,
-      state.metadata!.height,
-      state.metadata!.frame_count,
-    ) >= MEM_WARN_THRESHOLD &&
-    !state.memoryWarningDismissed
-  );
 
   settingsPanel.hidden = !hasValidFile;
-  encodeBtn.disabled = !hasValidFile || !state.wasmReady || state.encoding || blockedByWarning;
+  // Don't block the encode button based on the memory warning — the
+  // warning banner (shown in checkMemoryWarning) is informational and
+  // the user can make their own risk assessment.
+  encodeBtn.disabled = !hasValidFile || !state.wasmReady || state.encoding;
 
   zstdRow.style.display = state.compressionMode === 1 ? "flex" : "none";
 }

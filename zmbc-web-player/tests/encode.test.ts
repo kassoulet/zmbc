@@ -228,6 +228,7 @@ function assertValidZmbcHeader(zmbc: Uint8Array, opts: {
   compression: number; // 0 = zlib, 1 = zstd
   fpsNum?: number;
   fpsDen?: number;
+  pixelFormat?: number; // 0x08=Pal8, 0x10=Rgb565, 0x20=Xrgb8888 (default 0x08)
 }): void {
   expect(zmbc.length).toBeGreaterThan(40);
   expect(new TextDecoder().decode(zmbc.slice(0, 4))).toBe("ZMBC");
@@ -237,7 +238,8 @@ function assertValidZmbcHeader(zmbc: Uint8Array, opts: {
   expect(dv.getUint16(4, true)).toBe(1);                 // version
   expect(dv.getUint16(6, true)).toBe(opts.width);
   expect(dv.getUint16(8, true)).toBe(opts.height);
-  expect(dv.getUint8(10)).toBe(0x08);                     // Pal8
+  const expectedPf = opts.pixelFormat ?? 0x08;
+  expect(dv.getUint8(10)).toBe(expectedPf);                // pixel format
   expect(dv.getUint8(11)).toBe(opts.compression);          // Zstd/Zlib
   expect(dv.getUint8(12)).toBe(0);                         // AudioCodec::None
   expect(dv.getUint8(13)).toBe(0);                         // audio_channels = 0
@@ -248,6 +250,76 @@ function assertValidZmbcHeader(zmbc: Uint8Array, opts: {
   expect(dv.getUint32(27, true)).toBe(opts.frameCount);    // frame_count
   // Flags byte (offset 31): should have footer_index bit set (0x01).
   expect(dv.getUint8(31) & 0x01).toBe(1);                  // has_footer_index
+}
+
+// ── RGB565 bitcount=32 fixture builders ──────────────────────────────────
+
+/** Build a single uncompressed ZMBV keyframe payload (RGB565, 4×2, 8 colours)
+ *  suitable for use as a `00dc` chunk payload.
+ *  Structure: [flags(1)][ver_h(1)][ver_l(1)][comp=uncompressed(1)][fmt=rgb565(1)][bw(1)][bh(1)][pixels...]
+ *  - flags=0x01 (keyframe), ver=0.1, comp=0 (uncompressed), fmt=6 (RGB565), bw=1, bh=1
+ *  - pixel data: 8 px × 2 bytes = 16 bytes, RGB565 LE */
+function buildRgb565Keyframe(): Uint8Array {
+  const header = new Uint8Array([0x01, 0, 1, 0, 6, 1, 1]); // uncompressed rgb565
+  // 8 pixels of distinct RGB565 colours
+  const pixels = new Uint8Array([
+    0x00, 0xF8, // red    (0xF800)
+    0xE0, 0x07, // green  (0x07E0)
+    0x1F, 0x00, // blue   (0x001F)
+    0xFF, 0xFF, // white  (0xFFFF)
+    0x00, 0x00, // black  (0x0000)
+    0xE0, 0xFF, // yellow (0xFFE0)
+    0xFF, 0x07, // cyan   (0x07FF)
+    0x1F, 0xF8, // magenta(0xF81F)
+  ]);
+
+  const out = new Uint8Array(header.length + pixels.length);
+  out.set(header, 0);
+  out.set(pixels, header.length);
+  return out;
+}
+
+/** Build an AVI header section with BITMAPINFOHEADER.biBitCount = 32
+ *  (the misleading value ffmpeg/DOSBox writes), but 4×2 dimensions.
+ *  Returns the raw bytes of the full `hdrl` LIST. */
+function buildAviHdrlBitcount32(): Uint8Array {
+  const avih = new Uint8Array(56);
+  new DataView(avih.buffer).setUint32(0, 25_000, true);
+
+  const strh = new Uint8Array(56);
+  strh.set([0x76, 0x69, 0x64, 0x73], 0); // fccType = "vids"
+  strh.set([0x5a, 0x4d, 0x42, 0x56], 4); // fccHandler = "ZMBV"
+  new DataView(strh.buffer).setUint32(20, 1, true);  // dwScale = 1
+  new DataView(strh.buffer).setUint32(24, 60, true); // dwRate = 60
+
+  const strf = new Uint8Array(40);
+  new DataView(strf.buffer).setUint32(0, 40, true);    // biSize
+  new DataView(strf.buffer).setInt32(4, 4, true);       // biWidth = 4
+  new DataView(strf.buffer).setInt32(8, 2, true);       // biHeight = 2
+  // ⚠ biBitCount = 32 — WRONG for a 16bpp RGB565 stream!
+  new DataView(strf.buffer).setUint16(14, 32, true);    // biBitCount = 32
+  strf.set([0x5a, 0x4d, 0x42, 0x56], 16);              // biCompression = "ZMBV"
+
+  const strlList = list(
+    TYPE_STRL,
+    new Uint8Array([...chunk(TAG_STRH, strh), ...chunk(TAG_STRF, strf)]),
+  );
+  return list(TYPE_HDRL, new Uint8Array([...chunk(TAG_AVIH, avih), ...strlList]));
+}
+
+/** Build a complete AVI file with a misleading biBitCount=32 header and
+ *  an RGB565 (16 bpp) ZMBV keyframe. Returns the raw AVI bytes. */
+function buildRgb565Bitcount32Avi(): Uint8Array {
+  const hdrl = buildAviHdrlBitcount32();
+  const frame = buildRgb565Keyframe();
+  const movi = list(TYPE_MOVI, chunk(TAG_00DC, frame));
+
+  const form = new Uint8Array(4 + hdrl.length + movi.length);
+  form.set(TAG_AVI, 0);
+  form.set(hdrl, 4);
+  form.set(movi, 4 + hdrl.length);
+
+  return chunk(TAG_RIFF, form);
 }
 
 // ── estimatePeakMemory unit tests ───────────────────────────────────────
@@ -434,6 +506,29 @@ describe("zmbc-web-encoder wasm API", () => {
       height: 1,
       frameCount: 3,
       compression: 0, // Zlib
+    });
+  });
+
+  it("encode_avi correctly handles misleading biBitCount=32 header with RGB565 stream", async () => {
+    // Regression fence: ffmpeg/DOSBox write biBitCount=32 in the AVI
+    // header even when the ZMBV stream is 16 bpp (RGB565). The encoder
+    // must use the stream's actual pixel format, not the header's wrong
+    // value — otherwise it expects width*height*4 bytes per frame and
+    // throws "truncated frame" when it only gets width*height*2.
+    const { default: init, encode_avi } = await import("zmbc-web-encoder");
+    await init(wasmModule);
+
+    const avi = buildRgb565Bitcount32Avi();
+    const zmbc = encode_avi(avi, 1, 19, 1);
+
+    // Verify the output .zmbc uses Rgb565 (0x10), not Xrgb8888 (0x20)
+    // from the misleading AVI header.
+    assertValidZmbcHeader(zmbc, {
+      width: 4,
+      height: 2,
+      frameCount: 1,
+      compression: 1, // Zstd
+      pixelFormat: 0x10, // Rgb565, not 0x08 (Pal8) or 0x20 (Xrgb8888)
     });
   });
 });

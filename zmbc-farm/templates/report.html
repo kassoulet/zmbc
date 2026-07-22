@@ -1,0 +1,221 @@
+{% extends "base.html" %}
+{% block content %}
+<div id="main-content">
+  <nav aria-label="breadcrumb" class="mb-3">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">Dashboard</a></li>
+      <li class="breadcrumb-item active">Processing Report</li>
+    </ol>
+  </nav>
+
+  <h2 class="mb-3">Processing Report</h2>
+  <p class="text-muted small">Generated: {{ report.generated_at }}</p>
+
+  {% set s = report.summary %}
+  {% set t = report.totals %}
+
+  <!-- Summary cards -->
+  <div class="row g-3 mb-4">
+    <div class="col-md-3">
+      <div class="card text-bg-primary">
+        <div class="card-body">
+          <h6 class="card-title">Jobs</h6>
+          <span class="fs-3 fw-bold">{{ s.total }}</span>
+          <br><small>{{ s.completed }} done / {{ s.failed }} failed</small>
+        </div>
+      </div>
+    </div>
+    <div class="col-md-3">
+      <div class="card text-bg-success">
+        <div class="card-body">
+          <h6 class="card-title">MKV Stage</h6>
+          <span class="fs-3 fw-bold">{{ t.mkv_done }}</span>
+          <br><small>{% if t.mkv_savings_pct is not none %}{{ "%.1f"|format(t.mkv_savings_pct) }}% savings{% else %}---{% endif %}</small>
+        </div>
+      </div>
+    </div>
+    <div class="col-md-3">
+      <div class="card text-bg-warning text-dark">
+        <div class="card-body">
+          <h6 class="card-title">ZMBC Stage</h6>
+          <span class="fs-3 fw-bold">{{ t.zmbc_done }}</span>
+          <br><small>{% if t.zmbc_savings_pct is not none %}{{ "%.1f"|format(t.zmbc_savings_pct) }}% savings{% else %}---{% endif %}</small>
+        </div>
+      </div>
+    </div>
+    <div class="col-md-3">
+      <div class="card text-bg-info text-white">
+        <div class="card-body">
+          <h6 class="card-title">Data</h6>
+          <span class="fs-3 fw-bold">{{ (t.input_bytes / 1048576)|round(1) }} MB</span>
+          <br><small>{{ t.file_count }} files &middot; {{ t.frame_count }} frames</small>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Compression comparison bar -->
+  {% if t.input_bytes > 0 %}
+  <div class="card mb-4">
+    <div class="card-body">
+      <h5 class="card-title">Total Compression</h5>
+      <div class="d-flex align-items-center mb-2">
+        <span class="me-2 fw-semibold" style="min-width: 60px;">Source</span>
+        <div class="progress flex-grow-1" style="height: 28px;">
+          <div class="progress-bar bg-secondary" role="progressbar" style="width: 100%;">
+            {{ (t.input_bytes / 1048576)|round(1) }} MB
+          </div>
+        </div>
+      </div>
+      <div class="d-flex align-items-center mb-2">
+        <span class="me-2 fw-semibold" style="min-width: 60px;">MKV</span>
+        <div class="progress flex-grow-1" style="height: 28px;">
+          {% set mkv_pct = (t.mkv_bytes / t.input_bytes * 100) if t.input_bytes > 0 else 0 %}
+          <div class="progress-bar bg-success" role="progressbar" style="width: {{ mkv_pct }}%;">
+            {% if mkv_pct > 10 %}{{ (t.mkv_bytes / 1048576)|round(1) }} MB{% endif %}
+          </div>
+        </div>
+        <span class="ms-2 text-nowrap text-success fw-semibold">&minus;{% if t.mkv_savings_pct is not none %}{{ t.mkv_savings_pct }}%{% else %}0%{% endif %}</span>
+      </div>
+      <div class="d-flex align-items-center">
+        <span class="me-2 fw-semibold" style="min-width: 60px;">ZMBC</span>
+        <div class="progress flex-grow-1" style="height: 28px;">
+          {% set zmbc_pct = (t.zmbc_bytes / t.input_bytes * 100) if t.input_bytes > 0 else 0 %}
+          <div class="progress-bar bg-warning" role="progressbar" style="width: {{ zmbc_pct }}%;">
+            {% if zmbc_pct > 10 %}{{ (t.zmbc_bytes / 1048576)|round(1) }} MB{% endif %}
+          </div>
+        </div>
+        <span class="ms-2 text-nowrap text-warning fw-semibold">&minus;{% if t.zmbc_savings_pct is not none %}{{ t.zmbc_savings_pct }}%{% else %}0%{% endif %}</span>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  <!-- Processing timeline -->
+  {% if t.mkv_time_s > 0 or t.zmbc_time_s > 0 %}
+  <div class="card mb-4">
+    <div class="card-body">
+      <h5 class="card-title">Processing Time</h5>
+      <div class="row">
+        <div class="col-md-6">
+          <div class="d-flex justify-content-between">
+            <span>MKV encode</span>
+            <span class="fw-bold">{{ "%.1f"|format(t.mkv_time_s) }}s</span>
+          </div>
+        </div>
+        <div class="col-md-6">
+          <div class="d-flex justify-content-between">
+            <span>ZMBC encode</span>
+            <span class="fw-bold">{{ "%.1f"|format(t.zmbc_time_s) }}s</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  <!-- Per-file table -->
+  <div class="card mb-4">
+    <div class="card-body">
+      <h5 class="card-title">Per-File Details</h5>
+      {% if report.files %}
+      <div class="table-responsive">
+        <table class="table table-striped table-hover table-sm align-middle">
+          <thead class="table-dark">
+            <tr>
+              <th>File</th>
+              <th>Resolution</th>
+              <th>Frames</th>
+              <th>FPS</th>
+              <th>Duration</th>
+              <th>Input</th>
+              <th>MKV</th>
+              <th>MKV &Delta;</th>
+              <th>ZMBC</th>
+              <th>ZMBC &Delta;</th>
+              <th>Encode Times</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+          {% for f in report.files %}
+            <tr>
+              <td><code>{{ f.filename }}</code></td>
+              <td>
+                {% if f.width and f.height %}
+                {{ f.width }}&times;{{ f.height }}
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>{{ f.frame_count or "&mdash;" }}</td>
+              <td>{{ f.fps or "&mdash;" }}</td>
+              <td>
+                {% if f.duration_seconds %}
+                {{ "%.1f"|format(f.duration_seconds) }}s
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>
+                {% if f.input_size %}
+                <span class="text-muted">{{ (f.input_size / 1024)|round(0)|int }} KB</span>
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>
+                {% if f.mkv_output_size %}
+                {{ (f.mkv_output_size / 1024)|round(0)|int }} KB
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>
+                {% if f.mkv_ratio is not none %}
+                <span class="{% if f.mkv_ratio < 1 %}text-success{% else %}text-danger{% endif %}">
+                  &times;{{ "%.2f"|format(f.mkv_ratio) }}
+                </span>
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>
+                {% if f.zmbc_output_size %}
+                {{ (f.zmbc_output_size / 1024)|round(0)|int }} KB
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>
+                {% if f.zmbc_ratio is not none %}
+                <span class="{% if f.zmbc_ratio < 1 %}text-success{% else %}text-danger{% endif %}">
+                  &times;{{ "%.2f"|format(f.zmbc_ratio) }}
+                </span>
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>
+                {% if f.mkv_time_s or f.zmbc_time_s %}
+                <small class="text-muted">
+                  {% if f.mkv_state == "completed" %}{{ "%.1f"|format(f.mkv_time_s) }}s (M){% endif %}
+                  {% if f.mkv_state == "completed" and f.zmbc_state == "completed" %} / {% endif %}
+                  {% if f.zmbc_state == "completed" %}{{ "%.1f"|format(f.zmbc_time_s) }}s (Z){% endif %}
+                </small>
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>
+                {% if f.mkv_state == "completed" and f.zmbc_state == "completed" %}
+                  <span class="badge bg-success">Done</span>
+                {% elif f.mkv_state == "failed" or f.zmbc_state == "failed" %}
+                  <span class="badge bg-danger">Failed</span>
+                {% elif f.mkv_state == "running" or f.zmbc_state == "running" %}
+                  <span class="badge bg-info">Running</span>
+                {% else %}
+                  <span class="badge bg-secondary">Queued</span>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="text-muted mb-0">No files processed yet.</p>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="d-flex gap-2 mb-3">
+    <a href="/" class="btn btn-secondary">Back to Dashboard</a>
+    <a href="/api/report" class="btn btn-outline-primary" target="_blank">View Raw JSON</a>
+  </div>
+</div>
+{% endblock %}

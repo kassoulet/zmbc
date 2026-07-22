@@ -1,17 +1,18 @@
 import asyncio
+import json as json_lib
 import os
 import time
 import typing as t
 from collections import deque
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import jinja2
 import yaml
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 
 DEFAULT_CONFIG = {
@@ -40,6 +41,23 @@ def load_config(path: Optional[str] = None) -> dict:
     return result
 
 
+# ── Rich metadata schema (empty sentinel for missing data) ────────────────
+EMPTY_META: dict = {
+    "input_size": None,
+    "output_size": None,
+    "compression_ratio": None,
+    "encode_time_seconds": None,
+    "width": None,
+    "height": None,
+    "frame_count": None,
+    "fps": None,
+    "duration_seconds": None,
+    "video_codec": None,
+    "audio_codec": None,
+    "completed_at": None,
+}
+
+
 @dataclass
 class Job:
     filename: str
@@ -49,6 +67,35 @@ class Job:
     mkv_finish_time: Optional[float] = None
     zmbc_start_time: Optional[float] = None
     zmbc_finish_time: Optional[float] = None
+    mkv_meta: dict = field(default_factory=lambda: dict(EMPTY_META))
+    zmbc_meta: dict = field(default_factory=lambda: dict(EMPTY_META))
+
+    def mixdown_meta(self) -> dict:
+        """Merge MKV & ZMBC metadata into a single flat row for the report."""
+        return {
+            "filename": self.filename,
+            "input_size": self.mkv_meta.get("input_size") or self.zmbc_meta.get("input_size"),
+            # MKV details
+            "mkv_state": self.mkv_state,
+            "mkv_output_size": self.mkv_meta.get("output_size"),
+            "mkv_ratio": self.mkv_meta.get("compression_ratio"),
+            "mkv_time_s": self.mkv_meta.get("encode_time_seconds"),
+            "mkv_completed_at": self.mkv_meta.get("completed_at"),
+            # ZMBC details
+            "zmbc_state": self.zmbc_state,
+            "zmbc_output_size": self.zmbc_meta.get("output_size"),
+            "zmbc_ratio": self.zmbc_meta.get("compression_ratio"),
+            "zmbc_time_s": self.zmbc_meta.get("encode_time_seconds"),
+            "zmbc_completed_at": self.zmbc_meta.get("completed_at"),
+            # Shared video info
+            "width": self.mkv_meta.get("width") or self.zmbc_meta.get("width"),
+            "height": self.mkv_meta.get("height") or self.zmbc_meta.get("height"),
+            "frame_count": self.mkv_meta.get("frame_count") or self.zmbc_meta.get("frame_count"),
+            "fps": self.mkv_meta.get("fps") or self.zmbc_meta.get("fps"),
+            "duration_seconds": self.mkv_meta.get("duration_seconds") or self.zmbc_meta.get("duration_seconds"),
+            "video_codec": self.mkv_meta.get("video_codec") or self.zmbc_meta.get("video_codec"),
+            "audio_codec": self.mkv_meta.get("audio_codec") or self.zmbc_meta.get("audio_codec"),
+        }
 
 
 @dataclass
@@ -73,11 +120,22 @@ class AppState:
     def __init__(self):
         self.jobs: dict[str, Job] = {}
         self.workers: dict[str, WorkerInfo] = {}
-        self.events: deque[Event] = deque(maxlen=100)
+        self.events: deque[Event] = deque(maxlen=200)
         self.mkv_queue: asyncio.Queue[str] = asyncio.Queue()
         self.zmbc_queue: asyncio.Queue[str] = asyncio.Queue()
         self.mkv_queued: set[str] = set()
         self.zmbc_queued: set[str] = set()
+
+    def log_event(self, filename: str, stage: str, status: str,
+                  log_path: Optional[str] = None, error: Optional[str] = None) -> None:
+        self.events.appendleft(Event(
+            timestamp=time.time(),
+            filename=filename,
+            stage=stage,
+            status=status,
+            log_path=log_path,
+            error=error,
+        ))
 
     def get_summary(self) -> dict:
         total = len(self.jobs)
@@ -117,8 +175,8 @@ class AppState:
         completed_last_hour = 0
         for j in self.jobs.values():
             if j.mkv_state == "completed" and j.zmbc_state == "completed":
-                t = max(j.mkv_finish_time or 0, j.zmbc_finish_time or 0)
-                if t >= cutoff:
+                t_val = max(j.mkv_finish_time or 0, j.zmbc_finish_time or 0)
+                if t_val >= cutoff:
                     completed_last_hour += 1
         remaining = sum(
             1 for j in self.jobs.values()
@@ -128,6 +186,81 @@ class AppState:
         if not completed_last_hour or not remaining:
             return None
         return (remaining / completed_last_hour) * 3600
+
+    def load_meta_file(self, meta_path: Path, stage: str) -> Optional[dict]:
+        """Load a .meta.{stage}.json file and return the parsed dict, or None."""
+        try:
+            if meta_path.is_file():
+                data = json_lib.loads(meta_path.read_text())
+                merged = dict(EMPTY_META)
+                merged.update(data)
+                return merged
+        except (json_lib.JSONDecodeError, OSError):
+            pass
+        return None
+
+    def build_report(self) -> dict:
+        """Build the full processing report from all jobs."""
+        rows = []
+        totals: dict = {
+            "input_bytes": 0,
+            "mkv_bytes": 0,
+            "zmbc_bytes": 0,
+            "mkv_time_s": 0.0,
+            "zmbc_time_s": 0.0,
+            "frame_count": 0,
+            "file_count": 0,
+            "mkv_done": 0,
+            "zmbc_done": 0,
+        }
+        for job in sorted(self.jobs.values(), key=lambda x: x.filename):
+            row = job.mixdown_meta()
+            rows.append(row)
+            if row["input_size"]:
+                totals["input_bytes"] += row["input_size"]
+            # Count by state even when metadata is missing (pre-existing encodes)
+            if row["mkv_state"] == "completed":
+                totals["mkv_done"] += 1
+                if row["mkv_output_size"]:
+                    totals["mkv_bytes"] += row["mkv_output_size"]
+            if row["zmbc_state"] == "completed":
+                totals["zmbc_done"] += 1
+                if row["zmbc_output_size"]:
+                    totals["zmbc_bytes"] += row["zmbc_output_size"]
+            if row["mkv_time_s"]:
+                totals["mkv_time_s"] += row["mkv_time_s"]
+            if row["zmbc_time_s"]:
+                totals["zmbc_time_s"] += row["zmbc_time_s"]
+            if row["frame_count"]:
+                totals["frame_count"] += row["frame_count"]
+            totals["file_count"] += 1
+
+        mkv_savings_pct = None
+        zmbc_savings_pct = None
+        if totals["input_bytes"] > 0:
+            if totals["mkv_bytes"] > 0:
+                mkv_savings_pct = round((1 - totals["mkv_bytes"] / totals["input_bytes"]) * 100, 1)
+            if totals["zmbc_bytes"] > 0:
+                zmbc_savings_pct = round((1 - totals["zmbc_bytes"] / totals["input_bytes"]) * 100, 1)
+
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "summary": self.get_summary(),
+            "totals": {
+                **totals,
+                "mkv_savings_pct": mkv_savings_pct,
+                "zmbc_savings_pct": zmbc_savings_pct,
+            },
+            "files": rows,
+        }
+
+    def write_report_json(self, data_dir: str) -> None:
+        """Write the current processing report to disk."""
+        try:
+            report = self.build_report()
+            (Path(data_dir) / "report.json").write_text(json_lib.dumps(report, indent=2))
+        except OSError:
+            pass
 
 
 def ensure_dirs(config: dict) -> None:
@@ -148,6 +281,16 @@ def log_path(data_dir: str, filename: str, stage: str) -> Path:
     return Path(data_dir) / "logs" / f"{filename}.{stage}.log"
 
 
+def _parse_meta_basename(filename: str) -> tuple[Optional[str], Optional[str]]:
+    """Given a meta filename like 'astral_001.meta.mkv.json', return ("astral_001.avi", "mkv")."""
+    for stage in ("mkv", "zmbc"):
+        suffix = f".meta.{stage}.json"
+        if filename.endswith(suffix):
+            stem = filename[: -len(suffix)]
+            return (f"{stem}.avi", stage)
+    return (None, None)
+
+
 async def scanner_loop(state: AppState, config: dict) -> None:
     data_dir = Path(config["data_dir"])
     incoming_dir = Path(config["incoming_dir"]) if config.get("incoming_dir") else data_dir / "incoming"
@@ -155,14 +298,21 @@ async def scanner_loop(state: AppState, config: dict) -> None:
         "mkv": (data_dir / "done" / "mkv", data_dir / "failed" / "mkv"),
         "zmbc": (data_dir / "done" / "zmbc", data_dir / "failed" / "zmbc"),
     }
+    meta_patterns = {
+        "mkv": data_dir / "done" / "mkv" / "*.meta.mkv.json",
+        "zmbc": data_dir / "done" / "zmbc" / "*.meta.zmbc.json",
+    }
 
     while True:
+        found_new = 0
+
+        # 1) Scan done/failed dirs for completed files
         for stage, (done_dir, failed_dir) in done_dirs.items():
             for lookup_dir, state_val in [(done_dir, "completed"), (failed_dir, "failed")]:
                 if not lookup_dir.exists():
                     continue
                 for f in lookup_dir.iterdir():
-                    if not f.is_file():
+                    if not f.is_file() or ".meta." in f.name:
                         continue
                     name = f.stem + ".avi"
                     job = state.jobs.get(name)
@@ -170,22 +320,49 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                         job = Job(filename=name)
                         state.jobs[name] = job
                     attr = f"{stage}_state"
-                    if getattr(job, attr) == "queued":
+                    old_state = getattr(job, attr)
+                    if old_state == "queued":
                         setattr(job, attr, state_val)
+                        if state_val == "completed":
+                            setattr(job, f"{stage}_finish_time", f.stat().st_mtime)
+                            found_new += 1
 
+        # 2) Load metadata JSON files
+        for stage, pattern in meta_patterns.items():
+            for meta_file in sorted(Path(pattern.parent).glob(pattern.name)):
+                avi_name, meta_stage = _parse_meta_basename(meta_file.name)
+                if avi_name and meta_stage == stage:
+                    job = state.jobs.get(avi_name)
+                    if job is not None:
+                        meta = state.load_meta_file(meta_file, stage)
+                        if meta:
+                            setattr(job, f"{stage}_meta", meta)
+
+        # 3) Scan incoming dir for new files
         incoming_dir.mkdir(parents=True, exist_ok=True)
         for f in sorted(incoming_dir.glob("*.avi")):
             name = f.name
             if name not in state.jobs:
                 state.jobs[name] = Job(filename=name)
+                state.log_event(name, "scanner", "discovered", None)
+                found_new += 1
 
+        # 4) Queue any pending work
         for name, job in list(state.jobs.items()):
             if job.mkv_state == "queued" and name not in state.mkv_queued:
                 state.mkv_queue.put_nowait(name)
                 state.mkv_queued.add(name)
+                state.log_event(name, "mkv", "queued")
             if job.zmbc_state == "queued" and name not in state.zmbc_queued:
                 state.zmbc_queue.put_nowait(name)
                 state.zmbc_queued.add(name)
+                state.log_event(name, "zmbc", "queued")
+
+        # 5) Write out the latest report JSON
+        state.write_report_json(config["data_dir"])
+
+        if found_new:
+            print(f"[scanner] discovered {found_new} new item(s), {len(state.jobs)} total jobs")
 
         await asyncio.sleep(config["scan_interval"])
 
@@ -198,9 +375,11 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
     attr_state = f"{task_type}_state"
     attr_start = f"{task_type}_start_time"
     attr_finish = f"{task_type}_finish_time"
+    meta_attr = f"{task_type}_meta"
 
     info = WorkerInfo(worker_id=worker_id, task_type=task_type)
     state.workers[worker_id] = info
+    state.log_event(f"worker {worker_id}", "system", "started")
 
     while True:
         filename = await queue.get()
@@ -219,6 +398,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
 
         setattr(job, attr_state, "running")
         setattr(job, attr_start, time.time())
+        state.log_event(filename, task_type, "started")
 
         input_dir = Path(config["incoming_dir"]) if config.get("incoming_dir") else data_dir_path / "incoming"
         input_path = str(input_dir / filename)
@@ -230,7 +410,6 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
         try:
             subprocess_env = os.environ.copy()
             subprocess_env["ZMBC_FARM_DATA_DIR"] = data_dir
-            # Prepend the zmbc-encoder binary path so scripts find it reliably.
             encoder_dir = "/home/gautier/target/release"
             subprocess_env["PATH"] = f"{encoder_dir}:{subprocess_env.get('PATH', '')}"
             proc = await asyncio.create_subprocess_shell(
@@ -250,6 +429,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                 f"Start: {datetime.fromtimestamp(t0)}\n"
                 f"End: {datetime.fromtimestamp(t1)}\n"
                 f"Exit code: {rc}\n"
+                f"Duration: {t1 - t0:.1f}s\n"
                 f"--- stdout ---\n"
                 f"{stdout_str}\n"
                 f"--- stderr ---\n"
@@ -260,12 +440,18 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
             if rc == 0:
                 setattr(job, attr_state, "completed")
                 setattr(job, attr_finish, t1)
-                state.events.appendleft(Event(t1, filename, task_type, "completed"))
+                state.log_event(filename, task_type, "completed", str(log_file))
+
+                # Try to load structured metadata emitted by the script
+                meta_file = data_dir_path / "done" / task_type / f"{Path(filename).stem}.meta.{task_type}.json"
+                meta = state.load_meta_file(meta_file, task_type)
+                if meta:
+                    setattr(job, meta_attr, meta)
             else:
                 error_msg = (stderr_str.strip() or stdout_str.strip() or f"exit code {rc}")[:200]
                 setattr(job, attr_state, "failed")
                 setattr(job, attr_finish, t1)
-                state.events.appendleft(Event(t1, filename, task_type, "failed", str(log_file), error_msg))
+                state.log_event(filename, task_type, "failed", str(log_file), error_msg)
         except Exception as exc:
             t1 = time.time()
             error_msg = str(exc)[:200]
@@ -278,11 +464,16 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                 f"Exception: {exc}\n"
             )
             log_file.write_text(log_content)
-            state.events.appendleft(Event(t1, filename, task_type, "failed", str(log_file), error_msg))
+            state.log_event(filename, task_type, "failed", str(log_file), error_msg)
+
+        # Trigger report update after each job finishes
+        state.write_report_json(config["data_dir"])
 
         info.current_job = None
         info.started_at = None
 
+
+# ── Template rendering ───────────────────────────────────────────────────
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 jinja_env = jinja2.Environment(
@@ -292,16 +483,12 @@ jinja_env = jinja2.Environment(
 
 
 def render_template(name: str, **context: t.Any) -> HTMLResponse:
-    """Render a Jinja2 template and return an HTMLResponse.
-
-    Uses Jinja2 directly instead of Starlette's Jinja2Templates wrapper
-    to avoid a version-specific cache-key bug (unhashable type: 'dict')
-    in starlette.templating.Jinja2Templates.
-    """
     template = jinja_env.get_template(name)
     html = template.render(**context)
     return HTMLResponse(content=html)
 
+
+# ── Routes ───────────────────────────────────────────────────────────────
 
 def create_app(state: AppState, config: dict) -> FastAPI:
     app = FastAPI(title="ZMBC Farm Dashboard")
@@ -319,10 +506,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             eta_str = f"{h}h {m}m"
         elif progress["total"] > 0:
             any_pending = progress["mkv_done"] + progress["zmbc_done"] < progress["total"] * 2
-            if any_pending:
-                eta_str = "Calculating..."
-            else:
-                eta_str = "Done"
+            eta_str = "Calculating..." if any_pending else "Done"
         else:
             eta_str = "---"
 
@@ -338,9 +522,17 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             recent=recent,
         )
 
+    @app.get("/report", response_class=HTMLResponse)
+    async def report_page(request: Request):
+        report = state.build_report()
+        return render_template("report.html", request=request, report=report)
+
+    @app.get("/api/report")
+    async def api_report():
+        return JSONResponse(state.build_report())
+
     @app.get("/failed", response_class=HTMLResponse)
     async def failed_page(request: Request):
-        # Build a lookup from filename+stage -> latest matching event error
         event_errors: dict[tuple[str, str], str] = {}
         for ev in state.events:
             if ev.status == "failed" and ev.error:
@@ -403,6 +595,8 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
     return app
 
+
+# ── Main ─────────────────────────────────────────────────────────────────
 
 async def main():
     config = load_config(os.environ.get("ZMBC_FARM_CONFIG"))

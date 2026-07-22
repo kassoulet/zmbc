@@ -29,9 +29,9 @@ frequently baked-in resolution doubling.
 simple container format that multiplexes frame-locked audio
 and video at the GOP (Group of Pictures) level, and the modernized `ZMBZ`
 codec, based on `ZMBV` upgrades the video payload with:
-- continuous `zstd` compression,
+- `zstd` compression, to have choice over speed or size,
 - planar pixel separation, and
-- adaptive `SUB` pre-filtering on keyframes.
+  adaptive `SUB` pre-filtering, to reduce keyframes size.
 
 
 ## Highlights

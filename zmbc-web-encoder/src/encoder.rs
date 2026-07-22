@@ -49,9 +49,20 @@ pub fn encode_avi(
         ));
     }
 
-    let pixel_fmt = avi_info.pixel_format_fmt;
-    let pixel_format = Decoder::fmt_to_pixel_format(pixel_fmt)
-        .ok_or_else(|| format!("unsupported ZMBV pixel format: {pixel_fmt}"))?;
+    // NOTE: pixel_format is derived from the AVI header's BITMAPINFO
+    // (bit_count + biCompression), which can be WRONG — ffmpeg/DOSBox
+    // often writes 32 bpp in the AVI header even when the ZMBV stream
+    // actually uses 16 bpp or another format. The CORRECT pixel format
+    // comes from the ZMBV keyframe stream's fmt byte, read by the ZMBV
+    // decoder. We parse the AVI header format as a best-effort guess
+    // for early validation, then overwrite it with the actual decoder
+    // format after decoding the first keyframe (below, step 3).
+    // detect_pixel_format returns None for unknown bit_counts so we
+    // never guess — the stream's first keyframe always knows best.
+    let mut pixel_format = avi_info
+        .pixel_format_fmt
+        .and_then(Decoder::fmt_to_pixel_format)
+        .unwrap_or(PixelFormat::Xrgb8888);
 
     let framerate = Framerate {
         num: avi_info.fps_num,
@@ -95,6 +106,15 @@ pub fn encode_avi(
             .to_vec();
         raw_frames.push(raw);
     }
+
+    // Override the AVI-header pixel format with the ACTUAL format from the
+    // ZMBV bitstream — the AVI header often reports 32 bpp even when the
+    // stream uses 16 bpp, which would cause a "truncated frame" error
+    // because the encoder expects width*height*4 bytes per frame but the
+    // decoded raw frame is only width*height*2 bytes.
+    let actual_fmt = zmbv_decoder.pixel_format_fmt();
+    pixel_format = Decoder::fmt_to_pixel_format(actual_fmt)
+        .ok_or_else(|| format!("unsupported ZMBV pixel format from stream: {actual_fmt}"))?;
 
     // Palette (8bpp only)
     let palette: Option<[u8; 768]> = if pixel_format == PixelFormat::Pal8 {

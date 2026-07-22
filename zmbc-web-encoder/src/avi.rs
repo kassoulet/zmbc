@@ -18,7 +18,7 @@ pub struct AviInfo {
     pub fps_num: u32,
     pub fps_den: u32,
     pub codec_fourcc: [u8; 4],
-    pub pixel_format_fmt: u8, // ZMBV fmt byte (4=8bpp, 5=15bpp, 6=16bpp, 7=24bpp, 8=32bpp)
+    pub pixel_format_fmt: Option<u8>, // ZMBV fmt byte; None = unknown (defer to stream)
 }
 
 #[derive(Debug, Clone)]
@@ -315,7 +315,10 @@ fn parse_strl<R: Read + Seek>(
                 let mut compression = [0u8; 4];
                 compression.copy_from_slice(&buf[16..20]);
 
-                // Detect pixel format from biBitCount + biCompression
+                // Detect pixel format from biBitCount + biCompression.
+                // Returns None when the AVI header doesn't reliably indicate
+                // the format — the caller MUST defer to the ZMBV stream's
+                // first keyframe instead of guessing.
                 let bit_count = u16::from_le_bytes([buf[14], buf[15]]);
                 let pix_fmt = detect_pixel_format(bit_count, &compression);
 
@@ -378,15 +381,23 @@ fn parse_strl<R: Read + Seek>(
 }
 
 /// Map AVI biBitCount + biCompression to ZMBV fmt byte.
-/// ZMBV fmt values: 4=8bpp, 5=15bpp, 6=16bpp, 7=24bpp, 8=32bpp
-fn detect_pixel_format(bit_count: u16, compression: &[u8; 4]) -> u8 {
+/// ZMBV fmt values: 4=8bpp, 5=15bpp, 6=16bpp, 7=24bpp, 8=32bpp.
+/// Returns `None` when the header doesn't reliably indicate the pixel
+/// format — the caller MUST defer to the actual ZMBV stream's fmt byte
+/// (read from the first keyframe) instead of guessing.
+pub fn detect_pixel_format(bit_count: u16, compression: &[u8; 4]) -> Option<u8> {
     match (bit_count, &compression[..]) {
-        (8, _) => 4,                 // pal8
-        (15, _) | (16, b"555") => 5, // RGB555
-        (16, _) => 6,                // RGB565 (or high-color without fourcc)
-        (24, _) => 7,                // BGR24
-        (32, _) => 8,                // XRGB/BGR0
-        _ => 8,                      // fallback to 32bpp
+        (8, _) => Some(4),                 // pal8
+        (15, _) | (16, b"555") => Some(5), // RGB555
+        (16, _) => Some(6),                // RGB565 (or high-color without fourcc)
+        (24, _) => Some(7),                // BGR24
+        (32, _) => Some(8),                // XRGB/BGR0
+        // Unknown bit_count or compression: don't guess — the ZMBV
+        // stream's first keyframe carries the real format. Guessing 32bpp
+        // here would cause a "truncated frame" error if the stream is
+        // actually 16bpp (the encoder expects width*height*4 bytes but
+        // the decoded raw frame is only width*height*2 bytes).
+        _ => None,
     }
 }
 
