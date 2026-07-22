@@ -56,6 +56,19 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
+      # Workspace-wide `cargo audit` at pre-push. Reads Cargo.lock and
+      # cross-references against the RustSec Advisory Database. Fast
+      # (~2-5 s) since it's a pure advisory lookup with no compilation.
+      # Mirrors the CI `cargo audit` step. Skip with `SKIP=cargo-audit`.
+      - id: cargo-audit
+        name: cargo audit (dependency vulnerability scan)
+        entry: cargo audit
+        language: system
+        types: [file]
+        files: ^Cargo\.lock$
+        pass_filenames: false
+        stages: [pre-push]
+
       # Type-check the web players at pre-push for the same reason as
       # clippy: they are workspace-wide checks and can be tripped up by
       # unstaged changes during a partial commit.
