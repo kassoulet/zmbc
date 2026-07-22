@@ -34,6 +34,22 @@ strip event is recorded inline in the §A tier Status: header below.
 *Kept here for historical context previously tracked in TASKS.md. **Old § IDs
 preserved on purpose** — search-by-commit and blame must remain stable.*
 
+- `[current]:` **streaming GOP pipeline for web encoder shipped
+  (2026-07-22, commit `9ad2076`):** Restructured
+  `zmbc-web-encoder/src/encoder.rs` from a two-pass in-memory pipeline
+  to a streaming GOP-at-a-time encode. Peak WASM heap drops from
+  `N × frame_bytes` to `K × frame_bytes` (K = GOP size, default 256).
+  Dual-pass approach: (1) count chunks + collect audio (cheap, no decode),
+  (2) stream chunks → decode one-at-a-time → collect per-GOP → encode
+  immediately when full → write to output → clear buffer. Eliminated
+  `video_chunks` and `gop_blocks` Vecs; `gop_offsets: Vec<u32>` tracked
+  incrementally (4 bytes per GOP). First frame decoded in temp decoder
+  to discover real pixel format from stream (not misleading AVI header).
+  Audio collected in first pass (~5 MB), PCM offsets pre-computed once.
+  Memory: ~2.0 GB → ~295 MB for 720×400 XRGB8888 at 30s. 20/20 unit
+  tests, full workspace tests, 84/84 Node API tests, 15/15 vitest, and
+  browser load test all pass. Cross-ref: entry in the §A tier below.
+
 - `[current]:` **zmbc-farm test run verified (2026-07-22):** Started the
   zmbc-farm orchestrator with `config.test.yaml` (incoming_dir=avi-raw/,
   2 MKV workers + 1 ZMBC worker). Detected all 18 AVI files. MKV pipeline
@@ -469,19 +485,20 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 ## §A — Active in-repo work
 
-**Status:** 3 active open + 1 deferred post-1.0
+**Status:** 2 active open + 1 deferred post-1.0
 . (streaming pipe `-vsync` + trailing-GOP flush),
 (`copy_motion_block` scratch-Vec elimination), (decoder
 transient-allocation elimination), (server single-frame fetch
 memoisation), (estimate_peak_memory doc gap + worked-example
 table), (`--force-integer-zoom`), 
 (`FLAG_HAS_PER_GOP_VARIANTS` header bit), (stats-for-nerds
-overlay), and (multi-res per-GOP web-player playback) are
-`[x]` closed — see their entries below for closure narratives.
+overlay), (multi-res per-GOP web-player playback), and 
+(web encoder streaming GOP pipeline) are `[x]` closed — see their
+entries below for closure narratives.
 / / `[x]` closed entries were stripped from this
 tier body on 2026-07-20; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
-record. Pick up , , or any time, no external blockers.
+record. Pick up or any time, no external blockers.
 
 ### Desktop player: ffmpeg-backed general player (NOT FOR NOW)
 
