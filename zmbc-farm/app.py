@@ -1,16 +1,17 @@
 import asyncio
 import os
 import time
+import typing as t
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+import jinja2
 import yaml
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
-from fastapi.templating import Jinja2Templates
 
 
 DEFAULT_CONFIG = {
@@ -225,10 +226,16 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
 
         t0 = time.time()
         try:
+            subprocess_env = os.environ.copy()
+            subprocess_env["ZMBC_FARM_DATA_DIR"] = data_dir
+            # Prepend the zmbc-encoder binary path so scripts find it reliably.
+            encoder_dir = "/home/gautier/target/release"
+            subprocess_env["PATH"] = f"{encoder_dir}:{subprocess_env.get('PATH', '')}"
             proc = await asyncio.create_subprocess_shell(
                 cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=subprocess_env,
             )
             stdout, stderr = await proc.communicate()
             t1 = time.time()
@@ -276,7 +283,22 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
 
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
-templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+jinja_env = jinja2.Environment(
+    loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)),
+    autoescape=jinja2.select_autoescape(),
+)
+
+
+def render_template(name: str, **context: t.Any) -> HTMLResponse:
+    """Render a Jinja2 template and return an HTMLResponse.
+
+    Uses Jinja2 directly instead of Starlette's Jinja2Templates wrapper
+    to avoid a version-specific cache-key bug (unhashable type: 'dict')
+    in starlette.templating.Jinja2Templates.
+    """
+    template = jinja_env.get_template(name)
+    html = template.render(**context)
+    return HTMLResponse(content=html)
 
 
 def create_app(state: AppState, config: dict) -> FastAPI:
@@ -305,14 +327,14 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         active_workers = [w for w in state.workers.values() if w.current_job is not None]
         recent = list(state.events)[:20]
 
-        return templates.TemplateResponse("index.html", {
-            "request": request,
-            "summary": summary,
-            "progress": progress,
-            "eta": eta_str,
-            "workers": active_workers,
-            "recent": recent,
-        })
+        return render_template("index.html",
+            request=request,
+            summary=summary,
+            progress=progress,
+            eta=eta_str,
+            workers=active_workers,
+            recent=recent,
+        )
 
     @app.get("/failed", response_class=HTMLResponse)
     async def failed_page(request: Request):
@@ -343,7 +365,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                     "log_path": f"/logs/{job.filename}",
                 })
         items.sort(key=lambda x: x["timestamp"], reverse=True)
-        return templates.TemplateResponse("failed.html", {"request": request, "failed": items})
+        return render_template("failed.html", request=request, failed=items)
 
     @app.get("/logs/{filename:path}", response_class=HTMLResponse)
     async def log_viewer(request: Request, filename: str):
@@ -353,11 +375,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             if p.exists():
                 parts.append(f"===== {stage.upper()} LOG =====\n\n{p.read_text()}")
         content = "\n\n".join(parts) if parts else "No log files found."
-        return templates.TemplateResponse("logs.html", {
-            "request": request,
-            "filename": filename,
-            "log_content": content,
-        })
+        return render_template("logs.html", request=request, filename=filename, log_content=content)
 
     @app.get("/api/status")
     async def api_status():

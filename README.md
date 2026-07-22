@@ -23,11 +23,14 @@ uncompressed PCM audio, sub-optimal zlib-3 video compression, and
 frequently baked-in resolution doubling.
 
 `ZMBC` (Zip Motion Block Container) replaces the `.avi` wrapper with a
-flat-binary, WebAssembly-first format that multiplexes frame-locked audio
+simple container format that multiplexes frame-locked audio
 and video at the GOP (Group of Pictures) level, and the modernized `ZMBZ`
-codec upgrades the video payload with continuous `zstd` compression,
-planar pixel separation, and adaptive `SUB` pre-filtering on keyframes.
-The result is smaller, streamable, and **100% pixel-perfect**.
+codec, based on `ZMBV` upgrades the video payload with:
+- continuous `zstd` compression,
+- planar pixel separation, and
+- adaptive `SUB` pre-filtering on keyframes.
+ 
+The result is ~5x smaller, streamable, and still **100% pixel-perfect**.
 
 ## Highlights
 
