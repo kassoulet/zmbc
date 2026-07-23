@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# avi-to-zmbc.sh — zmbc-farm wrapper for the ZMBC encoding pipeline.
+# avi-to-zmbc.sh — zmbc-encode-farm wrapper for the ZMBC encoding pipeline.
 #
 # Called by the farm's ZMBC worker with:
 #   avi-to-zmbc.sh <full-path-to-input.avi>
@@ -55,7 +55,6 @@ echo "avi-to-zmbc: $input → $output" >&2
 zmbc-encoder pack \
     --from-video "$input" \
     --output "$output" \
-    --mode 1 \
     --audio-codec flac
 
 # ── Report result ─────────────────────────────────────────────────────────

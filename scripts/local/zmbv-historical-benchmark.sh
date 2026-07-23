@@ -6,7 +6,7 @@
 # and decode speed over the project's history.
 #
 # Usage:
-#   scripts/zmbv-historical-benchmark.sh
+#   scripts/local/zmbv-historical-benchmark.sh
 #
 # Output:
 #   benchmark/fixtures/         — 256-frame clips extracted from avi-repack
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
-project_root=$(cd "$script_dir/.." && pwd)
+project_root=$(cd "$script_dir/../.." && pwd)
 
 # ── Paths ─────────────────────────────────────────────────────────────────
 BENCH_DIR="$project_root/benchmark"
@@ -216,10 +216,10 @@ benchmark_one() {
         local comp_label mode_label
         if (( mode == 0 )); then
             comp_label="zlib"
-            mode_label="M0 (zlib)"
+            mode_label="zlib"
         else
             comp_label="zstd"
-            mode_label="M1 (zstd)"
+            mode_label="zstd"
         fi
 
         local zmbc_out="$tmpdir/${name}_m${mode}.zmbc"
@@ -228,8 +228,12 @@ benchmark_one() {
         # ── Encode ─────────────────────────────────────────────────────
         echo -n "  ${name} ${mode_label}: encode..." >&2
         local enc_size enc_cpu
+        local comp_flag=()
+        if [[ "$mode" == "0" ]]; then
+            comp_flag=(--mode zlib)
+        fi
         if "$GNU_TIME" -v "$ZMBV_PACK" pack --from-video "$fixture" \
-            -o "$zmbc_out" -m "$mode" --no-audio \
+            -o "$zmbc_out" "${comp_flag[@]}" --no-audio \
             >/dev/null 2>"$time_tmp"; then
             enc_size=$(wc -c < "$zmbc_out" | tr -d ' ')
             IFS='|' read -r enc_cpu _enc_rss <<< "$(parse_time_output "$time_tmp")"

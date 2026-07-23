@@ -1,0 +1,35 @@
+# zmbc-web-player
+
+Browser-based `.zmbc` player — Vite + TypeScript shell that streams `.zmbc` files over range requests.
+
+## Features
+
+- **Browse & watch** — `manifest.json`-driven landing page with capture cards; deep-linkable `#/watch?url=...` playback
+- **Streaming** — fetches trailer → footer index → nearest keyframe → forward decode via `Content-Range`. No full download.
+- **Encoder** — in-browser AVI→ZMBC conversion via `encoder-wasm/` (Web Worker, progress bar, drag-drop)
+- **Simple player** — minimal single-file player at `#/player?url=...`
+
+## Quick start
+
+```bash
+cd zmbc-web-player
+pnpm install
+pnpm build:wasm        # build the decoder wasm module
+pnpm build:wasm-encoder # build the encoder wasm module
+pnpm dev               # start dev server
+```
+
+## Routes
+
+| Route | What |
+|---|---|
+| `/` | Browse landing page (from `public/manifest.json`) |
+| `#/watch?url=...` | Full watch page with scrubber, audio, speed controls |
+| `#/player?url=...` | Minimal player |
+| `#/encode` | In-browser encoder (drag-drop AVI → .zmbc) |
+
+## Test
+
+```bash
+pnpm test
+```

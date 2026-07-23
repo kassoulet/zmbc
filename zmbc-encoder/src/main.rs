@@ -91,9 +91,9 @@ fn main() {
 
     let cli = Cli::parse();
 
-    if matches!(cli.command, Commands::Pack { .. }) {
-        crate::pack::warn_legacy_zlib_opts();
-    }
+    // ROADMAP warn when user explicitly opts into legacy zlib
+    // compression (zstd is the default).
+    crate::pack::warn_legacy_zlib_opts();
 
     match cli.command {
         Commands::Pack {
@@ -132,7 +132,11 @@ fn main() {
             framerate,
             pixel_format,
             no_audio,
-            mode,
+            if mode == "zlib" {
+                CompressionType::Zlib
+            } else {
+                CompressionType::Zstd
+            },
             no_footer_index,
             keyframe_interval,
             force_pal8,

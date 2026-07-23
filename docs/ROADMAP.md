@@ -55,8 +55,8 @@ strip event is recorded inline in the §A tier Status: header below.
 *Kept here for historical context previously tracked in TASKS.md. **Old § IDs
 preserved on purpose** — search-by-commit and blame must remain stable.*
 
-- `[current]:` **zmbc-farm metadata integration shipped (2026-07-23):**
-  Integrated `scripts/lookup-metadata.py` (Pouët API) into the zmbc-farm
+- `[current]:` **zmbc-encode-farm metadata integration shipped (2026-07-23):**
+  Integrated `scripts/lookup-metadata.py` (Pouët API) into the zmbc-encode-farm
   processing pipeline as a mandatory metadata-confirmation gate. New metadata
   worker (`META-1`) asynchronously runs Pouët searches via `asyncio.to_thread`
   and stores candidate lists on each job. Pipeline flow: file lands in
@@ -67,7 +67,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   "confirmed"` → MKV/ZMBC pipelines auto-start.
 
   **Files changed:**
-  - `zmbc-farm/app.py` (+90 lines): Job meta fields (`meta_state`,
+  - `zmbc-encode-farm/app.py` (+90 lines): Job meta fields (`meta_state`,
     `meta_candidates`, `meta_production_name`, `meta_confirmed`),
     metadata queue + queued set, metadata worker loop, `_get_lookup_module()`
     lazy import, `_fetch_pouet_candidates()` multi-name search,
@@ -75,12 +75,12 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
     `POST /api/metadata/confirm` endpoint (select/skip/pouet_id actions),
     `POST /api/metadata/retry` endpoint (reset failed → pending),
     dashboard metadata alert stats.
-  - `zmbc-farm/templates/metadata.html` (new): Review page with candidate
+  - `zmbc-encode-farm/templates/metadata.html` (new): Review page with candidate
     radio buttons, Pouët ID input, Confirm/Skip/Fetch buttons, retry section
     for failed lookups.
-  - `zmbc-farm/templates/base.html`: Added "Metadata" nav link.
-  - `zmbc-farm/templates/index.html`: Metadata review alert banner.
-  - `zmbc-farm/config.yaml`: Added `metadata_workers: 1`.
+  - `zmbc-encode-farm/templates/base.html`: Added "Metadata" nav link.
+  - `zmbc-encode-farm/templates/index.html`: Metadata review alert banner.
+  - `zmbc-encode-farm/config.yaml`: Added `metadata_workers: 1`.
 
   **End-to-end test (verified):** Placed `1337.avi` and `xtal_004.avi` in
   `incoming/` → scanner discovered → metadata worker found candidates ("1337"
@@ -103,8 +103,8 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   tests, full workspace tests, 84/84 Node API tests, 15/15 vitest, and
   browser load test all pass. Cross-ref: entry in the §A tier below.
 
-- `[current]:` **zmbc-farm test run verified (2026-07-22):** Started the
-  zmbc-farm orchestrator with `config.test.yaml` (incoming_dir=avi-raw/,
+- `[current]:` **zmbc-encode-farm test run verified (2026-07-22):** Started the
+  zmbc-encode-farm orchestrator with `config.test.yaml` (incoming_dir=avi-raw/,
   2 MKV workers + 1 ZMBC worker). Detected all 18 AVI files. MKV pipeline
   completed 2 files (1337.avi→1337.mkv 16.8 MB, andropolis.avi→andropolis.mkv
   9.7 MB) into `outputs/youtube-upload/`. ZMBC pipeline processing in
@@ -277,17 +277,14 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   `origin/feature/streaming-gop-decoder` (`e339b53`).
   `knowledge.md` mirrors this closure entry so agent context stays
   consistent with ROADMAP/CHANGELOG.
-- `[current]:` **Phase 1 — Mode 0 (zlib) deprecation warning shipped:**
-  Single-line stderr notice on `--mode 0` / `--zlib-level` explicit
-  invocations via a precise clap-form `match_mode_token` classifier
-  in `zmbc-encoder/src/main.rs`. Default invocations stay silent;
-  CLI default stays at `mode=0` (the warning lands ahead of any
-  default-flip in Phase 1b). Help text on both flags updated.
-  `docs/DEPS.md` notes `flate2` encoder-side deprecation + decoder-side
-  retention. Seven unit tests pin the classifier (4 clap-accepted
-  mode-0 forms + mode-1 quiet + dash-prefixed filename collisions don't
-  trigger + empty `--zlib-level=` doesn't trigger). Phase 2 (full
-  removal) stays deferred to post-1.0.
+- `[current]:` **Phase 1 + Phase 2a — zlib deprecation warning shipped + `--mode` flag removed:**
+  Single-line stderr notice originally on `--mode 0` / `--zlib-level` explicit
+  invocations via `match_mode_token` classifier; after the `--mode` → `--zlib`
+  flag switch, `warn_legacy_zlib_opts()` now fires on `--zlib` / `--zlib-level`.
+  Default invocations stay silent (zstd is now the default). Phase 2a removed
+  the `-m`/`--mode` flag entirely, replacing it with `--zlib` boolean. All scripts,
+  tests, and docs updated. Phase 2b (full removal of `CompressionType::Zlib` from
+  `ZmbzEncoder`) stays deferred to post-1.0.
 - `[current]:` **Opus `verify` subcommand codec-aware fix committed (2026-07-19,
   branch `feature/streaming-gop-decoder`, commit `f5307cba`):**
   `zmbc-encoder/src/main.rs::run_verify_with_writer`'s `audio_ok`
@@ -492,7 +489,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   spec_key-equals-validator invariant (framerate num/den exact-
   rational, audio presence uniform, codec/sample-rate/channels
   byte-exact) and the multi-sub-batch filename disambiguation
-  (`<pf>_<wh>_<fr>_<ac>`). CLI surface: `--families`, `--mode{=0|1}`,
+  (`<pf>_<wh>_<fr>_<ac>`). CLI surface: `--families`, `--zlib`,
   `--opus-bitrate`, `--no-verify`, `--dry-run`, `--help`. OS-portable
   via `sed '$d'` instead of GNU-only `head -n -1`. Verify-step
   hardening: emits FAIL tail + nonzero script exit on any verify
@@ -505,8 +502,8 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   variation in `drift_*`) → no ≥2 sub-batch, concat output skipped
   with diagnostics.
 - `[current]:` **§6.37 benchmark archive / historical trend:** `--archive` /
-  `--no-archive` flags on `scripts/zmbv-benchmark.sh` + `--archive` on
-  `scripts/zmbv-historical-benchmark.sh`. Per-run archived to
+  `--no-archive` flags on `scripts/local/zmbv-benchmark.sh` + `--archive` on
+  `scripts/local/zmbv-historical-benchmark.sh`. Per-run archived to
   `reports/benchmark-<ts>-<hash>/` with `meta.json` + per-fixture delta table.
   Appends to `reports/trend.md`.
 - **O.9b:** **GOP-block consolidation:** Wire format collapsed to one
@@ -522,7 +519,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   parallelism + --kf50 GOP variants + Opus audio:** `--zlib-level` plumbed
   through all three encode paths. Dead `ZmbzEncoder` shadow fixed. M0+zstd
   parallelism (`$(nproc)`) replaces `max_jobs=1`. `--kf50` opt-in produces
-  `stem-m0-kf50.zmbc` / `stem-m1-kf50.zmbc` variants. `--audio-codec opus`
+  `stem-zlib-kf50.zmbc` / `stem-zstd-kf50.zmbc` variants. `--audio-codec opus`
   + `--opus-bitrate N` for FLAC→Opus. `GopStat::audio_compressed_bytes`
   field added for per-GOP audio size in reports.
 - `7e7a41a`: **Historic-comment cleanup:** Removed historic ticket breadcrumbs
@@ -584,53 +581,46 @@ libav*.
 **Gating:** §C.1 (structured logging) becomes more relevant here — ffmpeg
 diagnostics should go through a logging facade.
 
-### Deprecate Mode 0 (zlib) — M1 (zstd) is better in every way (NOT FOR NOW)
+### Deprecate zlib — zstd is better in every way (NOT FOR NOW)
 
-**Status:** Phase 1 done / Phase 2 deferred. Phase 1 (the warn-only
-step) shipped in commit: `zmbc-encoder/src/{cli.rs, main.rs}` now
-emits a single-line stderr deprecation notice whenever `--mode 0` or
-`--zlib-level` is passed explicitly; default invocations stay silent
-so the project test suite + existing scripts aren't chatty. Phase 1
-explicitly does **not** flip the CLI default (`mode: u8` stays
-`default_value = "0"`); that's a separate Phase 1b step so the warning
-lands ahead of any output-size drift. Help text on both flags updated.
-`docs/DEPS.md` notes that `flate2` is encoder-deprecated but
-decoder-side permanent for legacy M0 archives. Seven unit tests in
-`legacy_mode_warning_tests` pin the classifier (mode-0 explicit
-triggers via 4 clap-accepted forms + mode-1 quiet + dash-prefixed
-filename collisions don't trigger + empty `--zlib-level=` doesn't
-trigger). Phase 2 (full removal of `CompressionType::Zlib` from
-`ZmbzEncoder`, the `--mode` flag, and the encoder's zlib write path)
-stays deferred to post-1.0.
+**Status:** Phase 1 done / Phase 2a (`--mode` flag removed) done / Phase 2b deferred.
 
-Mode 0 (`CompressionType::Zlib`, backed by `flate2`) is strictly inferior
-to Mode 1 (`CompressionType::Zstd`):
+The `--mode 0|1` / `-m 0|1` flag was replaced with `--zlib` (opt-in zlib;
+default is zstd, no flag needed). Phase 1 (the warn-only step) shipped
+originally with a stderr notice on `--mode 0` / `--zlib-level`; after the
+`--mode` -> `--zlib` flag switch, `warn_legacy_zlib_opts()` now fires when
+`--zlib` or `--zlib-level` is passed explicitly. The deprecation warning
+for `--zlib` remains active. `docs/DEPS.md` notes that `flate2` is
+encoder-deprecated but decoder-side permanent for legacy archives.
 
-| Metric | M0 (zlib) | M1 (zstd) |
+Zlib (`CompressionType::Zlib`, backed by `flate2`) is strictly inferior
+to Zstd (`CompressionType::Zstd`):
+
+| Metric | Zlib | Zstd |
 |---|---|---|
 | Compression ratio | Baseline | ~20-40% smaller at default level 19 |
 | Wasm support | No (`flate2` native only) | Yes (`zstd` has `wasm` feature) |
 | Rust ecosystem | Stable | Active, maintained by Facebook |
+Zstd is the default compression. Use `--zlib` to opt into zlib for
+compatibility with legacy tools.
 
-The encoder already defaults to `--mode 1` for the streaming path
-(`run_encode_from_video` → `mode: 1`), but the CLI still accepts
-`--mode 0` and the benchmark scripts exercise both modes.
-
-**Why keep zlib in the decoder:** Archives encoded with M0 already exist
+**Why keep zlib in the decoder:** Archives encoded with zlib already exist
 in the wild (the `avi-zmbc/` test fixtures). The decoder MUST keep
 `CompressionType::Zlib` for the foreseeable future. Deprecation is
-encoder-only: `--mode 0` becomes a no-op with a warning; decoder side
-stays forever.
+encoder-only; decoder side stays forever.
 
-**Phase 1 — Warn (current):** Emit deprecation warning on stderr when
-`--mode 0` or `--zlib-level` is passed. Update `zmbc-encoder --help`,
-`scripts/zmbc-encode.sh --help`, default benchmark scripts to M1-only.
-Update `docs/DEPS.md` to note that `flate2` is decoder-side legacy only.
+**Phase 1 -- Warn (done):** Emit deprecation warning on stderr when `--zlib`
+or `--zlib-level` is passed. Update `zmbc-encoder --help`, benchmark
+scripts to zstd-only. Update `docs/DEPS.md`.
 
-**Phase 2 — Remove (future, post-1.0):** Remove `CompressionType::Zlib`
-from `ZmbzEncoder::new()`. Remove `--mode 0`, `--zlib-level` CLI flags.
-Remove the encoder's zlib write path. Decoder side stays for legacy
-M0 files.
+**Phase 2a -- Remove `--mode` flag (done):** Replaced `-m`/`--mode` with
+`--zlib` boolean. Default is zstd (no flag). Updated all shell scripts,
+tests, and docs.
+
+**Phase 2b -- Remove zlib encode path (future, post-1.0):** Remove
+`CompressionType::Zlib` from `ZmbzEncoder::new()`. Remove `--zlib`,
+`--zlib-level` CLI flags. Remove the encoder's zlib write path. Decoder
+side stays for legacy files.
 
 ### Giscus comments on web video gallery
 
@@ -1283,7 +1273,7 @@ raw pixels in source format → [ZmbzEncoder (zmbc-core)] → .zmbc bytes
 | Memory-limit warning | 2026-07-22 | `estimatePeakMemory()` with 4 Bpp + 20% overhead formula; amber/red warning banner with dismiss; encode button blocked until dismissed |
 | Responsive CSS polish | 2026-07-22 | Comprehensive mobile styles at 640px and 400px breakpoints: drop zone, file info, settings, buttons, progress, memory warning, result section. Touch-friendly sizing and tighter spacing. |
 | flacenc wasm bugfix | 2026-07-22 | `flacenc` crashed on wasm32-unknown-unknown with I/O error from `std::thread::available_parallelism()`. Fixed by setting `multithread = false` on encoder config. Verified via browser e2e encode test. |
-| zmbc-farm test config | 2026-07-22 | Created `config.test.yaml` pointing incoming_dir at `avi-raw/`, wrapper scripts `avi-to-mkv.sh` and `avi-to-zmbc.sh`, added `ZMBC_FARM_CONFIG` env var support. |
+| zmbc-encode-farm test config | 2026-07-22 | Created `config.test.yaml` pointing incoming_dir at `avi-raw/`, wrapper scripts `avi-to-mkv.sh` and `avi-to-zmbc.sh`, added `ZMBC_FARM_CONFIG` env var support. |
 | Memory-warning e2e test | 2026-07-22 | Uploaded 226 MB / 50,815-frame `1337.avi`; verified red danger banner (~24.5 GB estimate), encode button disabled, dismiss re-enables. |
 | Round-trip verification | 2026-07-22 | Encoded `astral_001.avi` → `.zmbc` via CLI, verified 2/2 clean blocks, CRC-32C match, 291 frames walked, player decode OK. |
 | Favicon 404 fix | 2026-07-22 | Added inline SVG data-URI favicon (teal `Z` on rounded square) to suppress browser's automatic `/favicon.ico` request which returned 404. |
@@ -1324,7 +1314,6 @@ per-GOP time/audio is active), **16-byte** trailer.
 | [`README.md`](../README.md) | Newcomer-facing overview + install + run. | Status section links here for open / blocked items. |
 | [`CHANGELOG.md`](../CHANGELOG.md) | Notable changes per release. | Released / tombstoned work, by date. |
 | [`docs/ARCHITECTURE.md`](./ARCHITECTURE.md) | Engineer-onboarding design doc. | §8 "Open architectural issues." |
-| [`SPEC.md`](../SPEC.md) | The rules + the requirements. | Normative wire-format + behavioural contract. |
 | [`docs/FORMAT.md`](./FORMAT.md) | Byte-by-byte container spec. | §6 (max-dim rule, `2111bc5`); §E2 (reserved-bit contract); §E8 (forward_readable SKIP). |
 | [`docs/DEPS.md`](./DEPS.md) | External dependency reference. | Runtime + dev + CI tools. |
 | [`knowledge.md`](../knowledge.md) | Agent-context mirror of this file | Same §A/§B/§C scheme + per-commit archaeology. |

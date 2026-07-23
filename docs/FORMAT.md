@@ -1,6 +1,5 @@
 # The ZMBC Container Format
 
-> Extracted from [`SPEC.md`](../SPEC.md) §3.
 > This document defines the `.zmbc` flat-binary container format —
 > its layout, semantics, safety rules, and the inner video bitstream dialect.
 
@@ -958,7 +957,7 @@ per-frame A/V coupling). The exact rational framerate carried at
 `Header.Framerate.num/den` (offset `0x12`–`0x1A`, u32 + u32 LE) is what
 makes the lockstep model viable: with the header math, A/V sync is
 drift-proof by construction (see § 1.1 in
-[`SPEC.md`](../SPEC.md)).
+the format specification).
 **E5 — `frame_count` u32 overflow + `0` streaming sentinel.**The `Header.FrameCount` field (offset `0x1B`–`0x1E`, u32 LE) maxes out at
 4,294,967,295 frames (~4.29G). At 50 fps that's ~85M seconds (~2.4
 years) of continuous capture — far beyond any practical archive, but the

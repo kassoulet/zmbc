@@ -1,8 +1,12 @@
 import asyncio
 import json as json_lib
 import os
+import re
 import time
 import typing as t
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -493,30 +497,188 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
 
 # ── Metadata worker ───────────────────────────────────────────────────────
 
-# Lazy import of lookup-metadata functions
-_lookup_mod: t.Any = None
+# ── Pouët API constants + utility functions ─────────────────────────────
+# Inlined from scripts/local/lookup-metadata.py (removed 2026-07-23).
+
+POUET_SEARCH_URL = "https://api.pouet.net/v1/search/prod/"
+POUET_PROD_URL = "https://api.pouet.net/v1/prod/"
+REQUEST_DELAY_SECONDS = 0.5  # Be polite to the API
+USER_AGENT = "zmbc-metadata-lookup/1.0 (demoscene capture tool)"
+
+# Capture-session suffix pattern: _NN or _NNN or _NNNN at end of stem
+CAPTURE_SUFFIX_RE = re.compile(r"_(0?\d{1,4})$")
 
 
-def _get_lookup_module() -> t.Any:
-    """Import and cache the lookup-metadata module."""
-    global _lookup_mod
-    if _lookup_mod is not None:
-        return _lookup_mod
-    import importlib.util
-    scripts_dir = Path(__file__).parent.parent / "scripts"
-    spec = importlib.util.spec_from_file_location(
-        "lookup_metadata", scripts_dir / "lookup-metadata.py"
-    )
-    _lookup_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(_lookup_mod)
-    return _lookup_mod
+def _levenshtein(s1: str, s2: str) -> int:
+    """Compute the Levenshtein edit distance between two strings."""
+    if len(s1) < len(s2):
+        return _levenshtein(s2, s1)
+    if len(s2) == 0:
+        return len(s1)
+    prev_row = list(range(len(s2) + 1))
+    for i, c1 in enumerate(s1):
+        curr_row = [i + 1]
+        for j, c2 in enumerate(s2):
+            cost = 0 if c1 == c2 else 1
+            curr_row.append(
+                min(
+                    prev_row[j + 1] + 1,  # deletion
+                    curr_row[j] + 1,       # insertion
+                    prev_row[j] + cost,    # substitution
+                )
+            )
+        prev_row = curr_row
+    return prev_row[-1]
+
+
+def _name_similarity(a: str, b: str) -> float:
+    """Compute a similarity score between two strings (0.0 = no match)."""
+    a_lower = a.lower().strip()
+    b_lower = b.lower().strip()
+    if a_lower == b_lower:
+        return 1.0
+    if a_lower in b_lower or b_lower in a_lower:
+        longer = max(len(a_lower), len(b_lower))
+        shorter = min(len(a_lower), len(b_lower))
+        if longer > 0:
+            return 0.8 * (shorter / longer)
+        return 0.8
+    distance = _levenshtein(a_lower, b_lower)
+    max_len = max(len(a_lower), len(b_lower))
+    if max_len == 0:
+        return 1.0
+    return 1.0 - (distance / max_len)
+
+
+def extract_production_name(filename: str) -> str:
+    """Extract the demoscene production name from an AVI filename."""
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    match = CAPTURE_SUFFIX_RE.search(stem)
+    if match:
+        stem = stem[: match.start()]
+    name = stem.replace("-", " ").replace("_", " ").strip()
+    if name.isdigit():
+        return name
+    return name.title()
+
+
+def _fetch_json(url: str, params: dict[str, str] | None = None) -> dict | None:
+    """Fetch a JSON response from a URL with optional query parameters."""
+    if params:
+        qs = urllib.parse.urlencode(params)
+        full_url = f"{url}?{qs}"
+    else:
+        full_url = url
+    req = urllib.request.Request(full_url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json_lib.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, json_lib.JSONDecodeError, OSError) as exc:
+        print(f"  [WARN] API request failed for {full_url}: {exc}")
+        return None
+
+
+def _search_candidates(name: str, max_results: int = 10) -> list[tuple[dict, float]]:
+    """Search Pouët and return ALL candidates scoring above threshold."""
+    data = _fetch_json(POUET_SEARCH_URL, {"q": name})
+    if not data or not data.get("success"):
+        return []
+    results = data.get("results")
+    if not results:
+        return []
+    scored: list[tuple[float, dict]] = []
+    for prod_id, prod in results.items():
+        prod_name = prod.get("name", "")
+        score = _name_similarity(name, prod_name)
+        if score >= 0.3:
+            scored.append((score, prod))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: (-x[0], _type_priority(x[1].get("type", ""))))
+    return [(_simplify_production(p), s) for s, p in scored[:max_results]]
+
+
+def _raw_to_display(raw: str) -> str:
+    """Convert a raw stem segment to a display name."""
+    s = raw.replace("-", " ").replace("_", " ").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        return s
+    return s.title()
+
+
+def _clean_name(raw: str) -> str:
+    """Convert a raw underscore/hyphen-separated string to a display name."""
+    s = raw
+    m = CAPTURE_SUFFIX_RE.search(s)
+    if m:
+        s = s[: m.start()]
+    s = s.replace("-", " ").replace("_", " ").strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        return s
+    return s.title()
+
+
+def _generate_fallback_names(stem: str) -> list[str]:
+    """Generate candidate production names from a raw filename stem."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: str) -> None:
+        if name and name not in seen:
+            seen.add(name)
+            candidates.append(name)
+
+    _add(_raw_to_display(stem))
+    _add(_clean_name(stem))
+    parts = stem.split("_")
+    if len(parts) >= 3:
+        inner = "_".join(parts[1:])
+        _add(_raw_to_display(inner))
+        _add(_clean_name(inner))
+    elif len(parts) == 2:
+        _, second = parts
+        _add(_raw_to_display(second))
+        _add(_clean_name(second))
+    return candidates
+
+
+def _type_priority(prod_type: str) -> int:
+    """Prefer certain production types when scoring ambiguous results."""
+    preferences = {
+        "demo": 0, "64k": 1, "128k": 2, "4k": 3, "256b": 4,
+        "intro": 5, "invitation": 6, "music": 7, "bbstro": 8, "c64demo": 9,
+    }
+    return preferences.get(prod_type, 99)
+
+
+def _simplify_production(prod: dict) -> dict:
+    """Extract a simplified metadata dict from a full Pouët production object."""
+    groups = [g["name"] for g in prod.get("groups", []) if g.get("name")]
+    platforms = [
+        p["name"]
+        for p in (prod.get("platforms") or {}).values()
+        if isinstance(p, dict) and p.get("name")
+    ]
+    return {
+        "title": prod.get("name", ""),
+        "pouet_id": int(prod["id"]) if str(prod.get("id", "0")).isdigit() else 0,
+        "type": prod.get("type", ""),
+        "release_date": prod.get("releaseDate", ""),
+        "added_date": prod.get("addedDate", ""),
+        "groups": groups,
+        "author": groups[0] if groups else None,
+        "platforms": platforms,
+        "download": prod.get("download", ""),
+        "vote_avg": prod.get("voteavg", 0),
+    }
 
 
 def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
     """Fetch candidates from Pouët API (runs synchronously, call in thread pool)."""
-    lm = _get_lookup_module()
-    import time
-
     all_candidates: list[tuple[dict, float]] = []
     seen_ids: set[int] = set()
 
@@ -527,32 +689,30 @@ def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
             all_candidates.append((meta, score))
 
     # Search primary name
-    time.sleep(lm.REQUEST_DELAY_SECONDS)
-    for meta, score in lm._search_candidates(prod_name):
+    time.sleep(REQUEST_DELAY_SECONDS)
+    for meta, score in _search_candidates(prod_name):
         _add(meta, score)
 
     # Search fallback names for more candidates
-    fallbacks = lm._generate_fallback_names(stem)
+    fallbacks = _generate_fallback_names(stem)
     for fb in fallbacks:
         if fb == prod_name:
             continue
-        time.sleep(lm.REQUEST_DELAY_SECONDS)
-        for meta, score in lm._search_candidates(fb):
-            _add(meta, score + 0.05)  # slight boost for fallback-derived matches
+        time.sleep(REQUEST_DELAY_SECONDS)
+        for meta, score in _search_candidates(fb):
+            _add(meta, score + 0.05)
 
     # Sort by score descending, then type priority
-    all_candidates.sort(key=lambda x: (-x[1], lm._type_priority(x[0].get("type", ""))))
-
+    all_candidates.sort(key=lambda x: (-x[1], _type_priority(x[0].get("type", ""))))
     return [{"meta": meta, "score": round(score, 3)} for meta, score in all_candidates]
 
 
 def _fetch_pouet_by_id(pouet_id: int) -> dict | None:
     """Fetch a specific Pouët production by ID. Returns simplified metadata or None."""
-    lm = _get_lookup_module()
-    url = f"{lm.POUET_PROD_URL}{pouet_id}/"
-    data = lm.fetch_json(url)
+    url = f"{POUET_PROD_URL}{pouet_id}/"
+    data = _fetch_json(url)
     if data and data.get("production"):
-        return lm._simplify_production(data["production"])
+        return _simplify_production(data["production"])
     return None
 
 
@@ -583,9 +743,8 @@ async def metadata_worker_loop(
         state.log_event(filename, "metadata", "searching")
 
         try:
-            lm = _get_lookup_module()
             stem = Path(filename).stem
-            prod_name = lm.extract_production_name(filename)
+            prod_name = extract_production_name(filename)
             job.meta_production_name = prod_name
 
             candidates = await asyncio.to_thread(
@@ -840,7 +999,6 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             pid_str = form.get("pouet_id", "")
             try:
                 pid = int(pid_str)
-                lm = _get_lookup_module()
                 meta = await asyncio.to_thread(_fetch_pouet_by_id, pid)
                 if meta:
                     job.meta_confirmed = meta

@@ -58,8 +58,10 @@ the video payload with:
 - **Parallelized Encoding** — multiple GOP blocks are encoded in parallel.
 
 
-Why a custom container beats Matroska / MP4 / AVI for this use case is
-argued in [`docs/FORMAT.md`](./docs/FORMAT.md).
+Why a custom container? Three reasons: **lossless** (every pixel bit-identical to source),
+**way smaller** (zstd + pre-filter + Opus ≈ 6× smaller than raw AVI), and
+**streamable** (per-GOP index lets a browser range-request one GOP at a time).
+Full argument in [`docs/FORMAT.md`](./docs/FORMAT.md).
 
 #### Compression benchmarks
 
@@ -71,12 +73,12 @@ All files are lossless — bit-identical to the source.
 
 > **ZMBV vs. ZMBZ:** the legacy `ZMBV` codec (DOSBox) used a stateful
 > zlib decoder inside an `.avi` container. The modern `ZMBZ` codec
-> keeps zlib as an option (mode 0, the closest proxy for the legacy
-> codec's compression) alongside zstd (mode 1). All `.zmbc` files in
+> keeps zlib as an option (via `--mode zlib`, the closest proxy for the legacy
+> codec's compression) alongside zstd (the default). All `.zmbc` files in
 > this benchmark use the `ZMBZ` codec.
 
-**Zstd vs. zlib (video codec)** — mode 1 (zstd) produces files ~25%
-smaller than mode 0 (zlib) by weighted average (617 → 464 MiB across
+**Zstd vs. zlib (video codec)** — zstd produces files ~25%
+smaller than zlib by weighted average (617 → 464 MiB across
 all 18 captures). The most dramatic gains are on high-motion XRGB8888
 captures where zstd's dictionary-based compression and the `SUB` planar
 pre-filter have the most data to exploit (drift_002: −93 %, drift_001:
@@ -88,7 +90,7 @@ efficiently.
 reduces the audio payload by 72–86 %, translating to significant total
 file-size savings on audio-heavy captures where the audio track dominates
 (e.g. 1337: 96 MB FLAC → 25 MB Opus, −74 %). Video payload is identical
-between the two variants (both use zstd mode 1).
+between the two variants (both use zstd).
 
 **RAW ZMBV-in-AVI vs. repack (legacy pipeline)** — the
 `scripts/zmbv-repack.sh` helper converts the original DOSBox ZMBV-in-AVI
@@ -100,7 +102,7 @@ the `.zmbc` pipeline is the recommended path.
 
 **Key takeaways:**
 
-- **Zstd (mode 1) is the recommended default.** Weighted average 25 %
+- **Zstd is the recommended default.** Weighted average 25 %
   space saving over zlib with nearly identical decode speed and memory
   footprint.
 - **Opus is worth it when audio dominates.** FLAC is the default for
@@ -187,7 +189,7 @@ cargo build --release --workspace
 Encode any container `ffmpeg` can read (`mp4`, `mkv`, `avi`, …):
 
 ```bash
-zmbc-encoder pack --from-video input.avi -o demo.zmbc -m 1
+zmbc-encoder pack --from-video input.avi -o demo.zmbc
 ```
 
 Play it:
@@ -214,8 +216,8 @@ Subcommands:
     Streaming: one GOP in memory at a time, no OOM on long captures.
   - `--input` (advanced) reads a hand-built flat binary of zlib chunk
     payloads.
-  - `-m 0` (zlib baseline) or `-m 1` (zstd, recommended). M1 compresses
-    ~25% better than M0 at the cost of ~2.2× longer encode time; decode
+    - `--mode zlib` (zlib legacy) for compatibility; default is zstd (recommended). Zstd compresses
+    ~25% better than zlib at the cost of ~2.2× longer encode time; decode
     speed and memory are nearly identical between the two.
   - `--keyframe-interval N` sets the GOP size.
   - `--zstd-level N` / `--zlib-level N` override compression levels.
@@ -319,13 +321,12 @@ Matroska (AVI cannot carry FLAC).
 
 | Script | Purpose |
 |---|---|
-| `zmbv-import.sh` | Batch inspect + repack every legacy `.avi` in a directory |
-| `zmbv-repack.sh` | Repack one DOSBox ZMBV+PCM `.avi` → optimized ZMBV+FLAC `.mkv` |
-| `zmbc-encode.sh` | Batch-encode to `.zmbc` in both modes, parallel, with GOP/Opus variants |
-| `zmbv-benchmark.sh` | Compression benchmarks + HTML reports (also accepts `avi-repack/*.mkv` inputs) |
-| `zmbv-gen-fixtures.sh` | Generate test fixtures from lavfi patterns and raw captures |
-| `zmbc-concat.sh` | FFprobe-based sub-batching helper — emits `avi-zmbc/<family>-concat[—opusN].zmbc` per `—from-video` ≥2 sub-batch (the multi-input concat code path). Pairs with `./scripts/zmbc-encode.sh verify` for the CRC/decode walk. |
-| `check-doc-drift.sh` / `check-mermaid.sh` / `large-fixture-guard.sh` | CI / pre-commit guards |
+| `scripts/zmbv-import.sh` | Batch inspect + repack every legacy `.avi` in a directory |
+| `scripts/zmbv-repack.sh` | Repack one DOSBox ZMBV+PCM `.avi` → optimized ZMBV+FLAC `.mkv` |
+| `scripts/zmbc-encode.sh` | Batch-encode to `.zmbc` in both modes, parallel, with GOP/Opus variants |
+| `scripts/zmbc-concat.sh` | FFprobe-based sub-batching helper — emits `avi-zmbc/<family>-concat[—opusN].zmbc` per `—from-video` ≥2 sub-batch (the multi-input concat code path). Pairs with `./scripts/zmbc-encode.sh verify` for the CRC/decode walk. |
+
+[`scripts/local/`](scripts/local/) contains personal/development scripts: compression benchmarks (`zmbv-benchmark.sh`), historical benchmark tracking, and GOP data generation. These depend on local capture directories and aren't needed to use the project.
 
 ## Workspace
 
@@ -349,7 +350,6 @@ Matroska (AVI cannot carry FLAC).
 | [`docs/ROADMAP.md`](./docs/ROADMAP.md) | Prioritized open items + audit trail |
 | [`docs/TESTS.md`](./docs/TESTS.md) | Test catalogue and how to run it |
 | [`docs/COMPRESSION_BENCHMARK.md`](./docs/COMPRESSION_BENCHMARK.md) | kf256 compression benchmarks (zstd vs. zlib, FLAC vs. Opus, raw vs. repack) |
-| [`SPEC.md`](./SPEC.md) | Project objective and requirements |
 | [`CHANGELOG.md`](./CHANGELOG.md) | Notable changes per release |
 | [`VERSIONING.md`](./VERSIONING.md) | SemVer policy, crate vs. wire-format versions |
 | [`SECURITY.md`](./SECURITY.md) | Vulnerability disclosure policy |

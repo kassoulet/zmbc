@@ -74,7 +74,7 @@
 //! This module is wired in by the dispatcher in `main.rs`'s
 //! `run_encode_dispatch`. With streaming-only encode-path consolidation the `--streaming` CLI flag
 //! is gone — `pack --from-video` always uses this path. All other CLI
-//! knobs (`--mode`, `--no-audio`, `--force-pal8`,
+//! knobs (`--mode zlib`, `--no-audio`, `--force-pal8`,
 //! `--keyframe-interval`, `--zstd-level`, `--audio-codec`, `--opus-bitrate`,
 //! `--report`, `--no-footer-index`)
 //! work identically.
@@ -120,7 +120,7 @@ pub(crate) fn run_encode_from_video(
     video_paths: &[String],
     external_audio: Option<&str>,
     output_path: &str,
-    mode: u8,
+    compression: CompressionType,
     no_audio: bool,
     emit_footer: bool,
     keyframe_interval: usize,
@@ -403,9 +403,13 @@ pub(crate) fn run_encode_from_video(
     // ── 8. GOP interval ───────────────────────────────────────────────
     let interval_frames = keyframe_interval_frames(keyframe_interval, probe.framerate);
     eprintln!(
-        "[zmbc-encoder] writing zmbc: {} (mode {}, keyframe interval {} frames, {} input(s))",
+        "[zmbc-encoder] writing zmbc: {} ({}, keyframe interval {} frames, {} input(s))",
         output_path,
-        mode,
+        if compression == CompressionType::Zlib {
+            "zlib"
+        } else {
+            "zstd"
+        },
         interval_frames,
         video_paths.len()
     );
@@ -415,33 +419,6 @@ pub(crate) fn run_encode_from_video(
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
 
-    let compression = match mode {
-        0 => CompressionType::Zlib,
-        1 => CompressionType::Zstd,
-        _ => return Err(format!("invalid compression mode: {mode}")),
-    };
-
-    // Stamp 0 up front per the E5 spec note ("0 = streaming"
-    // sentinel) — we don't know the count until EOF. The reference
-    // path back-patches this at the end via
-    // `reconcile_written_frame_count`; the streaming path does
-    // the same.
-    // §6.35 milestone-1 uniform-writer contract: same value
-    // forwarded to both `per_gop_*` booleans since the CLI layer
-    // bundles the two flags together. Mirrors the `main.rs:1711`
-    // call site. The factory now lives in `header_factory.rs`
-    // (REFACTOR.md Task #3 closeout, 2026-07-20) — the
-    // `crate::build_header` reference resolves via the
-    // `pub(crate) use` re-export declared in `main.rs`.
-    //
-    // pass `multi_res` as `has_per_gop_variants` so the
-    // `FLAG_HAS_PER_GOP_VARIANTS` header bit is set when the file
-    // carries multi-resolution per-GOP data (the bin-wrapper at
-    // `crate::build_header` hardcodes `false` for the new param;
-    // the streaming path calls the factory from the library target).
-    // Note: use the full `zmbc_encoder::header_factory` path since
-    // `header_factory` is declared as `pub mod` in `lib.rs`, not in
-    // `main.rs`'s module tree.
     let header = zmbc_encoder::header_factory::build_header(
         header_width,
         header_height,
@@ -512,7 +489,6 @@ pub(crate) fn run_encode_from_video(
 
     // Capture encoding params for workers (all Copy).
     let w_pf = target_pf;
-    let w_comp = compression;
     let w_zstd = zstd_level;
     let w_zlib = zlib_level;
     let w_palette = palette_for_encoder;
@@ -538,7 +514,7 @@ pub(crate) fn run_encode_from_video(
                         gop_width,
                         gop_height,
                         w_pf,
-                        w_comp,
+                        compression,
                         w_zstd,
                         w_zlib,
                         &frames,

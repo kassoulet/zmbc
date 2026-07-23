@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! Footer seek index for `.zmbc` files — see [`SPEC.md`](../SPEC.md) §3.1
+//! Footer seek index for `.zmbc` files — see [`docs/FORMAT.md`](../docs/FORMAT.md).
 //! and [`docs/FORMAT.md`](../docs/FORMAT.md) §Footer Index.
 //!
 //! The footer is appended at EOF if the header's `FLAG_FOOTER_INDEX_PRESENT`

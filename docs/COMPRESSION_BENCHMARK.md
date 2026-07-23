@@ -8,17 +8,17 @@ See [`README.md`](../README.md) for the condensed takeaways.
 
 > **Note on ZMBV vs. ZMBZ:** the legacy `ZMBV` codec (DOSBox) used
 > a stateful zlib decoder inside an `.avi` container. The modern
-> `ZMBZ` codec keeps zlib as an option (mode 0, the closest proxy
-> for the legacy codec's compression) alongside zstd (mode 1). All
-> `.zmbc` files in this benchmark use the `ZMBZ` codec — the m0
-> (zlib) column is the apples-to-apples baseline with the legacy
+> `ZMBZ` codec keeps zlib as an option (via `--mode zlib`, the closest proxy
+> for the legacy codec's compression) alongside zstd (the default). All
+> `.zmbc` files in this benchmark use the `ZMBZ` codec — the zlib
+> column is the apples-to-apples baseline with the legacy
 > codec's compression engine, while the flatter container layout
 > (no RIFF/EBML framing) contributes a further ~2–5 % overhead
 > reduction.
 
 ## Zstd vs. zlib (video codec)
 
-| Fixture | Frames | Resolution | Format | m0 (zlib) | m1 (zstd) | Savings |
+| Fixture | Frames | Resolution | Format | zlib | zstd | Savings |
 |:---|---:|---:|:---|---:|---:|---:|
 | astral\_001 | 291 | 720×400 | XRGB8888 | 52 KB | 26 KB | 50% |
 | drift\_002 | 647 | 320×200 | XRGB8888 | 2.5 MB | 176 KB | 93% |
@@ -37,7 +37,7 @@ See [`README.md`](../README.md) for the condensed takeaways.
 
 ```mermaid
 flowchart LR
-  subgraph S["m0 (zlib) vs m1 (zstd) — size comparison"]
+  subgraph S["zlib vs zstd — size comparison"]
     direction TB
     A["astral_001: 52 KB → 26 KB"]
     B["drift_002: 2.5 MB → 176 KB"]
@@ -57,7 +57,7 @@ flowchart LR
 
 ## FLAC vs. Opus (audio codec)
 
-Video payload is identical between the two variants (both use zstd mode 1).
+Video payload is identical between the two variants (both use zstd).
 
 | Fixture | Video payload | Audio (FLAC) | Audio (Opus) | Audio savings |
 |:---|---:|---:|---:|---:|

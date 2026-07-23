@@ -105,8 +105,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   `pack --audio-codec opus --opus-bitrate 96`, then asserts
   `verify -i` exits 0, no `[FAIL]` block, the "bit-rot-free" summary
   line, and that the stale "FLAC magic" string never leaks into an
-  Opus-context output. End-to-end verified against the canonical
-  artifact via `bash scripts/zmbc-concat.sh --mode 1 --opus-bitrate
+  Opus-context output. End-to-end verified againstthe canonical artifact via `bash scripts/zmbc-concat.sh --opus-bitrate
   160`: `avi-zmbc/stuff-concat-opus160.zmbc` (48 MB, 15 GOPs, 3838
   frames) passes `verify -i` with `OK: 15/15 blocks clean; 3838
   frames walked; .zmbc file is bit-rot-free`. Full sweep on the 18
@@ -152,7 +151,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   `output_name`) live in `_zmbc-concat-lib.sh` and are shared with
   `tests/scripts/zmbc-concat_grouping.bats` so the bats tests pin the
   real orchestrator, not a copy-paste duplicate. CLI surface:
-  `--families <list>`, `--mode {0|1}`, `--opus-bitrate N`,
+  `--families <list>`, `--mode zlib`, `--opus-bitrate N`,
   `--no-verify`, `--dry-run` (probe + plan only, no encoding).
   Outputs land in `avi-zmbc/<family>-concat[-<spec>][-opusN].zmbc`
   and are picked up automatically by `scripts/zmbc-encode.sh verify`.

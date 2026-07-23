@@ -6,11 +6,11 @@
 # Output: zmbc-core/benches/data/{pal8,rgb565,xrgb8888}_*.bin
 #
 # Usage:
-#   scripts/gen_bench_gops.sh
+#   scripts/local/gen_bench_gops.sh
 
 set -euo pipefail
 
-PROJECT="$(cd "$(dirname "$0")/.." && pwd)"
+PROJECT="$(cd "$(dirname "$0")/../.." && pwd)"
 DATA_DIR="$PROJECT/zmbc-core/benches/data"
 mkdir -p "$DATA_DIR"
 

@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! [`FrameBlock`] — see [`SPEC.md`](../SPEC.md) §3.1.
+//! [`FrameBlock`] — see [`docs/FORMAT.md`](../docs/FORMAT.md).
 //!
 //! A `FrameBlock` is one timestamp-aligned (video ‖ audio) packet:
 //!

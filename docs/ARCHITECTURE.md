@@ -3,7 +3,7 @@
 > The single picture of how the system hangs together. Aimed at engineers
 > onboarding. For the wire-format byte-by-byte details see
 > [`FORMAT.md`](FORMAT.md); for the rules / requirements see
-> [`SPEC.md`](../SPEC.md); for the live point-in-time task list see
+> For the live point-in-time task list see
 > [`ROADMAP.md`](ROADMAP.md); for the external-dependency reference see
 > [`DEPS.md`](DEPS.md); for the project intro see
 > [`README.md`](../README.md).
@@ -647,7 +647,7 @@ If you just landed in the repo and want to understand it, read in this order:
 
 1. **[README.md](../README.md)** — what this project is, why it exists,
  quick install + run.
-2. **[SPEC.md](../SPEC.md)** — the rules + the requirements.
+2. **[FORMAT.md](FORMAT.md)** — the byte-level format specification.
 3. **[ARCHITECTURE.md](ARCHITECTURE.md)** (this file) — the system
  structure + data flows.
 4. **[docs/FORMAT.md](FORMAT.md)** — the byte-by-byte container

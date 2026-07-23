@@ -7,7 +7,7 @@
  * plus probes real AVI files from an optional input directory.
  *
  * Usage:
- *   node scripts/test-all-formats.mjs [options]
+ *   node zmbc-web-player/test-all-formats.mjs [options]
  *
  * Options:
  *   --wasm-dir <path>  Path to the WASM encoder package directory
@@ -37,7 +37,7 @@ function hasFlag(flag) {
 }
 
 if (hasFlag("--help") || hasFlag("-h")) {
-  console.log(`Usage: node scripts/test-all-formats.mjs [options]
+  console.log(`Usage: node zmbc-web-player/test-all-formats.mjs [options]
 
 Options:
   --wasm-dir <path>   WASM encoder package directory

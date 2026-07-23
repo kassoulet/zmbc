@@ -154,10 +154,11 @@ fn run_encoder_pack_opus(fixture: &Path, out: &Path, mode: u8, opus_bitrate: u32
         .args(["pack", "--from-video"])
         .arg(fixture)
         .args(["-o"])
-        .arg(out)
-        .args(["-m"])
-        .arg(mode.to_string())
-        .args(["--audio-codec", "opus"])
+        .arg(out);
+    if mode == 0 {
+        cmd.args(["--mode", "zlib"]);
+    }
+    cmd.args(["--audio-codec", "opus"])
         .args(["--opus-bitrate", &opus_bitrate.to_string()]);
     cmd.stdin(std::process::Stdio::null());
     let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");
@@ -268,7 +269,7 @@ fn e2e_verify_opus_codec_passes() {
         .expect("ffmpeg clip spawn");
     assert!(status.success(), "ffmpeg clip failed");
 
-    // Step 2: encode with Opus audio (mode 1 = zstd).
+    // Step 2: encode with Opus audio (zstd, default).
     eprintln!("[verify-opus] encoding with --audio-codec opus --opus-bitrate 96…");
     let zmbc_path = tmp.path().join("out_opus_m1.zmbc");
     run_encoder_pack_opus(&clipped_path, &zmbc_path, 1, 96);

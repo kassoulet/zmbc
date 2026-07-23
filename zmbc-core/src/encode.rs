@@ -247,7 +247,7 @@ pub struct ZmbzEncoder {
     palette: [u8; 768],
     have_keyframe: bool,
     /// Zstd compression level. `0` is mapped to `19` inside `compress()`
-    /// so that a plain `--mode 1` encoder actually compresses tighter
+    /// so that a plain zstd encoder actually compresses tighter
     /// than `CompressionType::Zlib`, instead of silently falling back
     /// to libzstd's default of level 3.
     zstd_level: i32,
@@ -313,7 +313,7 @@ impl ZmbzEncoder {
 
     /// Set the zlib compression level used by `compress()` when this
     /// encoder is in `CompressionType::Zlib` mode. A value of `0`
-    /// selects flate2's default (6). Only used with --mode 0 (zlib).
+    /// selects flate2's default (6). Only used with zlib compression.
     pub fn set_zlib_level(&mut self, level: i32) {
         self.zlib_level = level;
     }
@@ -472,8 +472,8 @@ impl ZmbzEncoder {
     /// `CompressionType::Zstd` encoder actually compresses tighter
     /// than `CompressionType::Zlib`, instead of silently falling back
     /// to libzstd's default of level 3. The previous version hardcoded
-    /// `0` (= level 3) at both call sites, which made Mode 1 files
-    /// 12–25% larger than Mode 0 on real captures (see ZSTD.md,
+    /// `0` (= level 3) at both call sites, which made zstd files
+    /// 12–25% larger than zlib on real captures (see ZSTD.md,
     /// since replaced by the OPUS.md-removal follow-ups in ).
     fn compress(&self, raw: &[u8]) -> Result<Vec<u8>, ZmbzError> {
         match self.compression {

@@ -103,17 +103,14 @@ pub(crate) enum Commands {
         #[arg(long, conflicts_with_all = ["input", "pixel_format"], requires = "from_video")]
         force_pal8: bool,
 
-        /// Compression mode: `--mode 1` (zstd) is recommended —
-        /// M1 has ~20-40% smaller output at level 19 and supports wasm.
-        /// `--mode 0` (zlib) is DEPRECATED for new encoding: passing it
-        /// still emits a valid `.zmbc` but triggers a one-line stderr
-        /// deprecation notice. The CLI default stays at `0` so Phase 1
-        /// (`ROADMAP `) introduces only the warning without changing
-        /// any default-driven behavior; `--mode 1` will become the
-        /// default in Phase 1b. Decoder support for legacy M0 zlib
+        /// Compression mode: `zstd` (default) or `zlib`.
+        /// zstd is recommended — ~25% smaller output at level 19 and
+        /// supports wasm. Use `zlib` only when you need maximum
+        /// compatibility with legacy decoders or prefer faster encode
+        /// times over smaller files. Decoder support for zlib `.zmbc`
         /// files is permanent.
-        #[arg(short = 'm', long, default_value = "0")]
-        mode: u8,
+        #[arg(long, default_value = "zstd", value_name = "MODE", value_parser = ["zlib", "zstd"])]
+        mode: String,
 
         /// Suppress footer-index emission (default = on). Without the
         /// footer, downstream consumers cannot use random-access
@@ -131,16 +128,13 @@ pub(crate) enum Commands {
         keyframe_interval: usize,
 
         /// Zstd compression level (0–22, default 19). 0 is mapped to 19
-        /// inside the encoder so plain `--mode 1` actually compresses tighter
-        /// than libzstd's default (level 3). Only used with --mode 1.
+        /// inside the encoder so the default actually compresses tighter
+        /// than libzstd's default (level 3). Ignored when --mode zlib.
         #[arg(long, default_value = "19")]
         zstd_level: i32,
 
         /// Zlib compression level (0–9, default 6). 0 is mapped to 6
-        /// inside the encoder. Only used with --mode 0. DEPRECATED —
-        /// emitting a stderr warning when explicitly set; --mode 0 is
-        /// itself deprecated in favour of --mode 1. See ROADMAP 
-        /// Phase 1.
+        /// inside the encoder. Only used with --mode zlib.
         #[arg(long, default_value = "6")]
         zlib_level: i32,
 

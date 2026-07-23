@@ -7,7 +7,7 @@
 //! first 30 frames to a tmp `clipped.mkv` so the test runs in ~2s
 //! rather than ~30s — well under typical CI push budgets) through
 //! the workspace
-//! `zmbc-encoder` CLI in **both modes** (Mode 0 = zlib, Mode 1 =
+//! `zmbc-encoder` CLI in **both modes** (zlib via `--mode zlib`, zstd via
 //! zstd), then decoding the resulting `.zmbc` back through
 //! `zmbc-core`'s public reader, must produce frame-0 RGBA bytes
 //! that are byte-exactly equal to a hand-derived golden.
@@ -297,19 +297,21 @@ fn clip_first_n_frames(src: &Path, n: u32, dst: &Path) {
 /// long-running encode's progress bar is visible (helpful when the
 /// test hangs).
 fn run_encoder_pack(fixture: &Path, out: &Path, mode: u8) {
-    let status = encoder_run()
-        .args(["pack", "--from-video"])
+    let mut cmd = encoder_run();
+    cmd.args(["pack", "--from-video"])
         .arg(fixture)
         .args(["-o"])
-        .arg(out)
-        .args(["-m"])
-        .arg(mode.to_string())
+        .arg(out);
+    if mode == 0 {
+        cmd.args(["--mode", "zlib"]);
+    }
+    let status = cmd
         .stdin(std::process::Stdio::null())
         .status()
-        .unwrap_or_else(|e| panic!("spawn cargo run --bin zmbc-encoder -m {mode} failed: {e}"));
+        .unwrap_or_else(|e| panic!("spawn cargo run --bin zmbc-encoder failed: {e}"));
     assert!(
         status.success(),
-        "zmbc-encoder -m {mode} exited with {status:?}; fixture={fixture}, out={out}",
+        "zmbc-encoder exited with {status:?}; fixture={fixture}, out={out}",
         fixture = fixture.display(),
         out = out.display(),
     );
@@ -368,7 +370,7 @@ fn decode_frame0_rgba(path: &Path, expected_frames: u32) -> Vec<u8> {
     // O.9b polymorphic dispatch: a `Frame` variant decodes via
     // `block.video_payload` directly; a `Gop` variant decodes the
     // entire GOP and returns the first frame's RGBA. The producer
-    // (CLI Mode 0/1) writes one of the two layouts — the dispatcher
+    // (CLI zlib/zstd) writes one of the two layouts — the dispatcher
     // here matches whichever landed on disk.
     let frame_pixels = match &block {
         ContainerBlock::Frame(fb) => {
@@ -542,7 +544,7 @@ fn pal8_1337_long_fixture_round_trip_byte_matches_golden_in_both_modes() {
     }
 
     eprintln!(
-        "[pal8_roundtrip] OK: both Mode 0 (zlib) and Mode 1 (zstd) produced RGBA \
+        "[pal8_roundtrip] OK: both zlib (--mode zlib) and zstd (default) produced RGBA \
          byte-equivalent to the ffmpeg-derived golden at frame 0 \
          ({expected_frames}-frame source). Action #2 regression guard green."
     );

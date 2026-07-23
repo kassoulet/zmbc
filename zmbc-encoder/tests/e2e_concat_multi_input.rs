@@ -227,8 +227,8 @@ fn run_encoder_concat(
     cmd.args([
         "-o",
         out.to_str().expect("UTF-8 output path"),
-        "-m",
-        "0",
+        "--mode",
+        "zlib",
         "--no-audio",
     ]);
     cmd.stdin(std::process::Stdio::null());
@@ -362,8 +362,8 @@ fn e2e_concat_loose_concat_rescales_to_first_input_dimensions() {
         .arg(&clip_b)
         .arg("-o")
         .arg(&out)
-        .arg("-m")
-        .arg("0")
+        .arg("--mode")
+        .arg("zlib")
         .arg("--no-audio")
         .arg("--loose-concat");
     cmd.stdin(std::process::Stdio::null());
@@ -448,8 +448,8 @@ fn e2e_concat_multi_res_keeps_per_input_dimensions() {
         .arg(&clip_b)
         .arg("-o")
         .arg(&out)
-        .arg("-m")
-        .arg("0")
+        .arg("--mode")
+        .arg("zlib")
         .arg("--no-audio")
         .arg("--multi-res");
     cmd.stdin(std::process::Stdio::null());
@@ -544,8 +544,8 @@ fn e2e_concat_multi_res_and_loose_concat_together() {
         .arg(&clip_b)
         .arg("-o")
         .arg(&out)
-        .arg("-m")
-        .arg("0")
+        .arg("--mode")
+        .arg("zlib")
         .arg("--no-audio")
         .arg("--multi-res")
         .arg("--loose-concat");

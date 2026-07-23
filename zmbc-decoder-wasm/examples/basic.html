@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>zmbc-decoder-wasm — basic example</title>
+<style>
+:root { color-scheme: light dark; }
+body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 720px; padding: 0 1rem;
+       background: #fff; color: #111; }
+@media (prefers-color-scheme: dark) { body { background: #16181d; color: #e8e8e8; } }
+h1 { margin-bottom: 0.2rem; }
+.subtitle { color: #888; margin-top: 0; font-size: 0.9rem; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+th, td { text-align: left; padding: 0.3rem 0.6rem; border-bottom: 1px solid #8883; font-family: monospace; font-size: 0.88rem; }
+th { font-weight: 600; color: #666; }
+canvas { border: 1px solid #8884; image-rendering: pixelated; max-width: 100%; height: auto; margin: 1rem 0; }
+.controls { display: flex; gap: 0.5rem; align-items: center; margin: 1rem 0; }
+button { padding: 0.4rem 0.8rem; cursor: pointer; font-family: inherit; }
+input[type=range] { flex: 1; }
+.frame-label { font-family: monospace; min-width: 8ch; text-align: right; }
+#drop-zone { border: 2px dashed #8886; border-radius: 0.5rem; padding: 3rem 1rem; text-align: center;
+             cursor: pointer; margin-bottom: 1rem; transition: border-color 0.2s; }
+#drop-zone:hover, #drop-zone.drag-over { border-color: #4a78c8; background: #4a78c811; }
+#drop-zone p { margin: 0.2rem; color: #888; }
+#status { font-family: monospace; font-size: 0.85rem; color: #888; margin: 0.5rem 0; }
+.error { color: #c33 !important; }
+</style>
+</head>
+<body>
+
+<h1>zmbc-decoder-wasm</h1>
+<p class="subtitle">Drop a <code>.zmbc</code> file to inspect and play it.</p>
+
+<div id="drop-zone">
+  <p><strong>Drop a .zmbc file here</strong></p>
+  <p>or click to browse</p>
+  <input type="file" id="file-input" accept=".zmbc" style="display:none">
+</div>
+
+<div id="status"></div>
+
+<div id="player" style="display:none">
+  <canvas id="canvas"></canvas>
+  <div class="controls">
+    <button id="btn-prev" title="Previous frame">◀</button>
+    <input type="range" id="scrubber" min="0" value="0" step="1">
+    <button id="btn-next" title="Next frame">▶</button>
+    <span class="frame-label" id="frame-label">0 / 0</span>
+    <button id="btn-auto" title="Auto-play">▶ Play</button>
+  </div>
+
+  <h2>Header</h2>
+  <table id="header-table"></table>
+
+  <h2>Metadata</h2>
+  <pre id="metadata-json" style="font-size:0.85rem;color:#888"></pre>
+
+  <h2>Footer index</h2>
+  <p id="index-summary" style="font-size:0.85rem;color:#888"></p>
+</div>
+
+<script type="module">
+// ── Build instructions ───────────────────────────────────────────────
+// 1. Build the wasm module:
+//      wasm-pack build --target web zmbc-decoder-wasm
+// 2. Serve this directory (wasm requires HTTP):
+//      python3 -m http.server 8000
+// 3. Open http://localhost:8000/examples/basic.html
+
+import init, { ZmbcWasmDecoder } from '../pkg/zmbc_decoder_wasm.js';
+
+const dropZone = document.getElementById('drop-zone');
+const fileInput = document.getElementById('file-input');
+const statusEl = document.getElementById('status');
+const playerEl = document.getElementById('player');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const scrubber = document.getElementById('scrubber');
+const frameLabel = document.getElementById('frame-label');
+const headerTable = document.getElementById('header-table');
+const metadataPre = document.getElementById('metadata-json');
+const indexSummary = document.getElementById('index-summary');
+
+let decoder = null;
+let header = null;
+let currentFrame = 0;
+let autoTimer = null;
+let playing = false;
+
+// ── Drop / file picker ────────────────────────────────────────────────
+dropZone.addEventListener('click', () => fileInput.click());
+dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('drag-over'); });
+dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
+dropZone.addEventListener('drop', e => { e.preventDefault(); dropZone.classList.remove('drag-over'); handleFile(e.dataTransfer.files[0]); });
+fileInput.addEventListener('change', () => { if (fileInput.files[0]) handleFile(fileInput.files[0]); });
+
+async function handleFile(file) {
+  if (!file.name.endsWith('.zmbc')) {
+    setStatus('Please drop a .zmbc file.', true);
+    return;
+  }
+  setStatus('Loading…');
+
+  try {
+    // Ensure the wasm module is initialized (idempotent).
+    await init();
+
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+
+    // ── 1. Create the stateful decoder ─────────────────────────────
+    decoder = new ZmbcWasmDecoder(bytes);
+    header = decoder.header;
+
+    // ── 2. Read header fields ──────────────────────────────────────
+    const fmtNames = { 0: 'Pal8', 16: 'RGB565', 17: 'RGB555', 32: 'XRGB8888', 24: 'RGB888' };
+    const compNames = { 0: 'Zlib', 1: 'Zstd' };
+    const audioNames = { 0: 'None', 1: 'FLAC', 2: 'Opus', 3: 'PCM' };
+    const flags = decoder.header.flags;
+
+    headerTable.innerHTML = [
+      ['Resolution', `${header.width} × ${header.height}`],
+      ['Pixel format', `${fmtNames[header.pixel_format] || header.pixel_format} (0x${header.pixel_format.toString(16)})`],
+      ['Framerate', `${header.framerate_num}/${header.framerate_den} (${(header.framerate_num / header.framerate_den).toFixed(4)} Hz)`],
+      ['Compression', `${compNames[header.compression] || header.compression}`],
+      ['Audio codec', `${audioNames[header.audio_codec] || header.audio_codec}`],
+      ['Audio channels', `${header.audio_channels}`],
+      ['Audio sample rate', `${header.audio_sample_rate} Hz`],
+      ['Audio bits', `${header.audio_bits_per_sample}`],
+      ['Frame count', `${header.frame_count}`],
+      ['Flags', `0x${flags.toString(16).padStart(2, '0')}`],
+      ['BPP', `${decoder.bpp}`],
+    ].map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join('');
+
+    // ── 3. Metadata JSON (if present) ──────────────────────────────
+    const metaJson = decoder.metadata_json;
+    metadataPre.textContent = metaJson
+      ? JSON.stringify(JSON.parse(metaJson), null, 2)
+      : '(none)';
+
+    // ── 4. Footer index ────────────────────────────────────────────
+    const index = decoder.footer_index;
+    if (index) {
+      const entries = Array.from(index);
+      indexSummary.textContent = `${entries.length} GOP entry(s). First offset: ${entries[0]?.offset || '—'}`;
+    } else {
+      indexSummary.textContent = '(no footer index)';
+    }
+
+    // ── 5. Setup canvas and scrubber ───────────────────────────────
+    canvas.width = header.width;
+    canvas.height = header.height;
+    scrubber.max = header.frame_count - 1;
+    scrubber.value = 0;
+    currentFrame = 0;
+
+    // ── 6. Decode and display frame 0 ──────────────────────────────
+    showFrame(0);
+
+    playerEl.style.display = 'block';
+    setStatus(`Loaded: ${header.width}×${header.height}, ${header.frame_count} frames, ${(file.size / 1024).toFixed(1)} KiB`);
+  } catch (e) {
+    setStatus(`Error: ${e}`, true);
+    console.error(e);
+  }
+}
+
+// ── Decode & display ──────────────────────────────────────────────────
+function showFrame(n) {
+  if (!decoder || n < 0 || n >= header.frame_count) return;
+  currentFrame = n;
+
+  const rgba = decoder.decode_frame(n);          // ← key API call: decode frame N to RGBA
+  const imageData = new ImageData(
+    new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength),
+    header.width,
+    header.height
+  );
+  ctx.putImageData(imageData, 0, 0);
+
+  scrubber.value = n;
+  frameLabel.textContent = `${n} / ${header.frame_count - 1}`;
+
+  // Audio: check if the GOP that produced this frame has audio data.
+  const audio = decoder.last_audio;
+  if (audio && audio.length > 0) {
+    const startFrame = decoder.last_audio_start_frame;
+    setStatus(`Frame ${n} — GOP audio available: ${audio.length} FLAC bytes (starts at frame ${startFrame})`);
+  }
+}
+
+// ── Controls ──────────────────────────────────────────────────────────
+scrubber.addEventListener('input', () => showFrame(Number(scrubber.value)));
+document.getElementById('btn-prev').addEventListener('click', () => showFrame(currentFrame - 1));
+document.getElementById('btn-next').addEventListener('click', () => showFrame(currentFrame + 1));
+
+const btnAuto = document.getElementById('btn-auto');
+btnAuto.addEventListener('click', () => {
+  if (playing) {
+    clearInterval(autoTimer);
+    playing = false;
+    btnAuto.textContent = '▶ Play';
+  } else {
+    const fps = header ? (header.framerate_num / header.framerate_den) : 30;
+    autoTimer = setInterval(() => {
+      const next = currentFrame + 1;
+      if (next >= header.frame_count) {
+        clearInterval(autoTimer);
+        playing = false;
+        btnAuto.textContent = '▶ Play';
+        return;
+      }
+      showFrame(next);
+    }, 1000 / fps);
+    playing = true;
+    btnAuto.textContent = '⏸ Pause';
+  }
+});
+
+// Keyboard shortcuts.
+document.addEventListener('keydown', e => {
+  if (!decoder) return;
+  if (e.key === 'ArrowLeft')  { e.preventDefault(); showFrame(currentFrame - 1); }
+  if (e.key === 'ArrowRight') { e.preventDefault(); showFrame(currentFrame + 1); }
+  if (e.key === 'Home')       { e.preventDefault(); showFrame(0); }
+  if (e.key === 'End')        { e.preventDefault(); showFrame(header.frame_count - 1); }
+  if (e.key === ' ')          { e.preventDefault(); btnAuto.click(); }
+});
+
+function setStatus(msg, isError = false) {
+  statusEl.textContent = msg;
+  statusEl.className = isError ? 'error' : '';
+}
+</script>
+
+</body>
+</html>

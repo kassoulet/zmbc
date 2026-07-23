@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# avi-to-mkv.sh — zmbc-farm wrapper for the MKV repack pipeline.
+# avi-to-mkv.sh — zmbc-encode-farm wrapper for the MKV repack pipeline.
 #
 # Called by the farm's MKV worker with:
 #   avi-to-mkv.sh <full-path-to-input.avi>

@@ -222,10 +222,11 @@ fn run_encoder_pack_opus(fixture: &Path, out: &Path, mode: u8, opus_bitrate: u32
         .args(["pack", "--from-video"])
         .arg(fixture)
         .args(["-o"])
-        .arg(out)
-        .args(["-m"])
-        .arg(mode.to_string())
-        .args(["--audio-codec", "opus"])
+        .arg(out);
+    if mode == 0 {
+        cmd.args(["--mode", "zlib"]);
+    }
+    cmd.args(["--audio-codec", "opus"])
         .args(["--opus-bitrate", &opus_bitrate.to_string()]);
     cmd.stdin(std::process::Stdio::null());
     let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");

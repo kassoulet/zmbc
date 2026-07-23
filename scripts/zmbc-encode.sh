@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# zmbc-encode — batch encode videos to .zmbc (mode 0 + mode 1).
+# zmbc-encode — batch encode videos to .zmbc (zlib + zstd).
 #
 # Usage:
 #   scripts/zmbc-encode.sh [options] [<input-file> ...]
@@ -46,8 +46,8 @@
 #   --no-report        Skip the per-output HTML report (default: report is ON)
 #   --kfN              Also encode 64/128/256-frame GOP variants (mode 0 + mode 1, 6 extra files per input)
 #   --opus-bitrate N   Opus bitrate in kbps (default: 160, only used with --opus)
-#  --zstd-level N          Zstd compression level (0-22, default 19) for mode 1
-#   --zlib-level N     Zlib compression level (0-9, default 6) for mode 0
+#  --zstd-level N          Zstd compression level (0-22, default 19) for zstd
+#   --zlib-level N     Zlib compression level (0-9, default 6) for zlib
 #   --max-jobs N, -j N
 #                      Max parallel encoder processes (default: auto = all
 #                      CPU cores). Each zmbc-encoder also internally uses
@@ -252,7 +252,7 @@ while [[ $# -gt 0 ]]; do
         --zlib-level) ZLIB_LEVEL="--zlib-level $2"; shift 2 ;;
         -h|--help)
             cat >&2 <<'EOF'
-zmbc-encode — batch encode videos to .zmbc (mode 0 + mode 1)
+zmbc-encode — batch encode videos to .zmbc (zlib + zstd)
               + verify integrity / full decoding of .zmbc files.
 
 Usage:
@@ -293,8 +293,8 @@ Options:
   --no-audio              Strip audio track
   --no-footer             Omit footer seek index
   --no-report             Skip the per-output HTML report (default: on)
-  --kfN                   Also encode 64/128/256-frame GOP variants (mode 0 + mode 1)
-  --zlib-level N          Zlib compression level (0-9, default 6) for mode 0
+  --kfN                   Also encode 64/128/256-frame GOP variants (zlib + zstd)
+  --zlib-level N          Zlib compression level (0-9, default 6) for zlib
   --max-jobs N, -j N     Max parallel encoder processes (default: auto = all
                           CPU cores). Each zmbc-encoder also internally uses
                           $(nproc)-2 worker threads, so lower values reduce
@@ -670,6 +670,11 @@ encode_group() {
         from_video_args+=(--from-video "$f")
     done
 
+    local compression_flag=()
+    if [[ $mode -eq 0 ]]; then
+        compression_flag=(--mode zlib)
+    fi
+
     local n=${#inputs[@]}
     if (( n == 1 )); then
         echo "  mode $mode: 1 input → $output"
@@ -680,11 +685,11 @@ encode_group() {
     if "$ENCODER" pack \
         "${from_video_args[@]}" \
         -o "$output" \
-        -m "$mode" \
         "${report_arg[@]}" \
         "${audio_codec_arg[@]}" \
         $ZSTD_LEVEL \
         $ZLIB_LEVEL \
+        "${compression_flag[@]}" \
         $FORCE_PAL8 \
         ${kfi_override:-$KEYFRAME_INTERVAL} \
         $NO_AUDIO \

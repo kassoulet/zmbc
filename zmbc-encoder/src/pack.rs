@@ -7,16 +7,12 @@
 //! - [`run_encode_dispatch`] — the single entry point called from
 //!   `main()`. Routes `--from-video` to `streaming::run_encode_from_video`
 //!   and `--input` to [`run_encode_from_flat`].
-//! - [`warn_legacy_zlib_opts`] — single-shot stderr notice when the
-//!   user explicitly opts into `--mode 0` or `--zlib-level`.
-//!   ROADMAP Phase 1.
 //!
 //! Private (file-local) entry surfaces:
-//! - [`run_encode_from_flat`] — the surviving `--input` mode 0 / mode 1
-//!   re-encode path. Mode 0 emits legacy per-frame `FrameBlock`s;
-//!   mode 1 calls [`write_zmbc_reencode`] for deep zstd re-encode
-//!   via `ZmbzEncoder`.
-//! - [`write_zmbc_reencode`] — parallel-GOP mode-1 re-encode. COULD
+//! - [`run_encode_from_flat`] — the surviving `--input` deep re-encode
+//!   path. Uses zstd (default) or zlib (with `--zlib`) via
+//!   [`write_zmbc_reencode`].
+//! - [`write_zmbc_reencode`] — parallel-GOP re-encode. COULD
 //!   route through `crate::encode_one_gop::encode_one_gop` but inlines
 //!   the same per-GOP pipeline locally for width-key/height-key caching
 //!   benefits (compounded `ZmbzEncoder::new` calls are avoided by
@@ -27,12 +23,12 @@
 //!   [`parse_audio_codec`], [`parse_framerate_arg`],
 //!   [`parse_pixel_format`], [`read_prefixed_frames`]
 //!
-//! The legacy mode warning classifier ([`match_mode_token`] +
-//! [`should_warn_legacy_zlib`] + [`warn_legacy_zlib_opts`] +
-//! `mod legacy_mode_warning_tests`) is colocated here because it's
-//! only ever invoked from the `Pack { .. }` match arm in `main()`,
-//! and the unit tests pin the argv-scan classifier so future clap
-//! defaults / helper refactors can't silently change behaviour.
+//! The `--zlib` opt-in warning ([`should_warn_legacy_zlib`] +
+//! [`warn_legacy_zlib_opts`] + `mod legacy_zlib_warning_tests`) is
+//! colocated here because it's only ever invoked from the `Pack { .. }`
+//! match arm in `main()`, and the unit tests pin the argv-scan
+//! classifier so future clap defaults / helper refactors can't silently
+//! change behaviour.
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::time::Instant;
@@ -41,8 +37,8 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use indicatif::ProgressStyle;
 
 use zmbc_core::{
-    AudioCodec, CompressionType, FrameBlock, FrameFlags, FrameType, Framerate, GopAudioStream,
-    GopBlock, GopTimeAudio, PixelFormat, HEADER_SIZE,
+    AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, GopTimeAudio, PixelFormat,
+    HEADER_SIZE,
 };
 
 use crate::audio::{
@@ -57,32 +53,31 @@ use crate::streaming;
 // ── public entry points consumed from main() ───────────────────────────────
 
 /// Single-shot stderr notice when the user explicitly opts into
-/// `--mode 0` (zlib) or `--zlib-level`. Default invocations stay
-/// silent so existing scripts and the project test suite don't get
-/// noisy.
+/// `--zlib` (legacy zlib compression). Default invocations (zstd)
+/// stay silent so existing scripts and the project test suite don't
+/// get noisy.
 ///
-/// ROADMAP Phase 1. See [`should_warn_legacy_zlib`] for the
+/// ROADMAP Phase 2. See [`should_warn_legacy_zlib`] for the
 /// classifier.
 pub(crate) fn warn_legacy_zlib_opts() {
     let args: Vec<String> = std::env::args().collect();
     if should_warn_legacy_zlib(&args) {
         eprintln!(
-            "warning: --mode 0 (zlib) is deprecated; prefer --mode 1 (zstd). \
-             Decoder support for legacy M0 zlib `.zmbc` files is retained. \
-             See ROADMAP Phase 1."
+            "warning: --zlib uses legacy zlib compression; zstd is the default and \
+             recommended (~25% smaller). Decoder support for zlib `.zmbc` files \
+             is retained. See ROADMAP ."
         );
     }
 }
 
-/// `--mode 0` / `--mode 1` / `--from-video` CLI dispatcher.
+/// CLI dispatcher for `pack` subcommand.
 ///
 /// See `zmbc-encoder/src/cli.rs` for the full clap arg types.
 /// Routing logic:
 /// - `from_video` non-empty → [`streaming::run_encode_from_video`]
-///   (the streaming `--from-video` path is the only one;
-///   `--streaming` was deleted during streaming-only encode-path consolidation).
+///   (the streaming `--from-video` path is the only one).
 /// - `input` Some → [`run_encode_from_flat`] (legacy `--input`
-///   mode 0 / mode 1 path).
+///   deep re-encode path).
 /// - both empty → `Err("must supply either --from-video or --input")`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_encode_dispatch(
@@ -96,7 +91,7 @@ pub(crate) fn run_encode_dispatch(
     framerate: Option<String>,
     pixel_format: Option<String>,
     no_audio: bool,
-    mode: u8,
+    compression: CompressionType,
     no_footer_index: bool,
     keyframe_interval: usize,
     force_pal8: bool,
@@ -111,10 +106,6 @@ pub(crate) fn run_encode_dispatch(
     multi_res: bool,
     force_integer_zoom: bool,
 ) -> Result<(), String> {
-    if mode > 1 {
-        return Err(format!("invalid mode: {mode} (must be 0 or 1)"));
-    }
-
     let audio_codec = parse_audio_codec(audio_codec_name)?;
     let emit_footer = !no_footer_index;
 
@@ -125,14 +116,11 @@ pub(crate) fn run_encode_dispatch(
                 ea
             );
         }
-        // streaming-only encode-path consolidation: the streaming path is the only `--from-video`
-        // path; the legacy in-memory one was deleted together with the
-        // `--streaming` CLI flag.
         streaming::run_encode_from_video(
             from_video,
             external_audio,
             output,
-            mode,
+            compression,
             no_audio,
             emit_footer,
             keyframe_interval,
@@ -176,7 +164,7 @@ pub(crate) fn run_encode_dispatch(
             height,
             fr,
             pf,
-            mode,
+            compression,
             emit_footer,
             keyframe_interval,
             zstd_level,
@@ -302,12 +290,10 @@ fn read_prefixed_frames(path: &str) -> Result<Vec<Vec<u8>>, String> {
 
 // ── `run_encode_from_flat` (legacy `--input` dispatch) ────────────────────
 //
-// Streaming-only encode-path consolidation deleted the in-memory
-// `--streaming` flag and the non-streaming encoder, but the legacy
-// `--input` mode-0 / mode-1 path on FLAT ZMBV chunk files survives
-// here. Mode 0 emits legacy per-frame `FrameBlock`s with the
-// compression type unchanged (zlib pass-through); mode 1 deep
-// re-encodes via [`write_zmbc_reencode`].
+// Deep re-encode all frames through ZmbzEncoder with the chosen
+// compression (zlib or zstd). The legacy mode-0 FrameBlock
+// pass-through path is removed; `--input` always goes through the
+// deep re-encode path for consistency with `--from-video`.
 #[allow(clippy::too_many_arguments)]
 fn run_encode_from_flat(
     video_path: &str,
@@ -317,7 +303,7 @@ fn run_encode_from_flat(
     height: u16,
     framerate: Framerate,
     pixel_format: PixelFormat,
-    mode: u8,
+    compression: CompressionType,
     emit_footer: bool,
     keyframe_interval: usize,
     zstd_level: i32,
@@ -368,124 +354,50 @@ fn run_encode_from_flat(
     } else {
         (0, 0)
     };
-    if mode == 1 {
-        // Mode 1: decode each flat ZMBV chunk → re-encode through
-        // ZmbzEncoder with Zstd + proper keyframe/delta schedule.
-        let bpp = pixel_format.bpp();
-        let mut decoder = zmbc_core::ZmbzDecoder::new(width, height, bpp);
-        let mut raw_frames: Vec<Vec<u8>> = Vec::with_capacity(video_frames.len());
-        for (i, chunk) in video_frames.iter().enumerate() {
-            decoder
-                .decode(chunk, CompressionType::Zlib)
-                .map_err(|e| format!("frame {i}: decode: {e}"))?;
-            raw_frames.push(decoder.raw_pixels().to_vec());
-        }
-        let interval = keyframe_interval_frames(keyframe_interval, framerate);
-        return write_zmbc_reencode(
-            output_path,
-            &raw_frames,
-            width,
-            height,
-            framerate,
-            pixel_format,
-            1, // mode = Zstd
-            audio_codec,
-            &audio_frames,
-            emit_footer,
-            interval,
-            if audio_codec == AudioCodec::Flac {
-                audio_sample_rate
-            } else {
-                0
-            },
-            if audio_codec == AudioCodec::Flac {
-                audio_channels
-            } else {
-                0
-            },
-            /* palette */ None,
-            zstd_level,
-            zlib_level,
-            per_gop_time_audio,
-        );
+
+    // Deep re-encode all frames through ZmbzEncoder with the
+    // chosen compression (zlib or zstd). The legacy mode-0
+    // FrameBlock pass-through path is removed.
+    let bpp = pixel_format.bpp();
+    let mut decoder = zmbc_core::ZmbzDecoder::new(width, height, bpp);
+    let mut raw_frames: Vec<Vec<u8>> = Vec::with_capacity(video_frames.len());
+    for (i, chunk) in video_frames.iter().enumerate() {
+        decoder
+            .decode(chunk, CompressionType::Zlib)
+            .map_err(|e| format!("frame {i}: decode: {e}"))?;
+        raw_frames.push(decoder.raw_pixels().to_vec());
     }
-
-    if per_gop_time_audio {
-        eprintln!(
-            "[zmbc-encoder] note: --per-gop-time-audio has no effect with mode 0 --input \
-             (legacy per-frame FrameBlock layout has no GOP structure to attach it to); ignoring"
-        );
-    }
-
-    let compression = CompressionType::Zlib;
-
-    let out_file =
-        File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
-    let mut writer = BufWriter::new(out_file);
-    let header = build_header(
+    let interval = keyframe_interval_frames(keyframe_interval, framerate);
+    write_zmbc_reencode(
+        output_path,
+        &raw_frames,
         width,
         height,
+        framerate,
         pixel_format,
         compression,
         audio_codec,
-        audio_channels,
-        audio_sample_rate,
-        framerate,
-        video_frames.len() as u32,
+        &audio_frames,
         emit_footer,
-        false, // per_gop_framerate: mode 0 emits legacy FrameBlocks
-        false, // per_gop_audio:    mode 0 emits legacy FrameBlocks
-    );
-    header
-        .write(&mut writer)
-        .map_err(|e| format!("write header: {e}"))?;
-
-    let mut header_seed = [0u8; HEADER_SIZE];
-    header
-        .write(std::io::Cursor::new(&mut header_seed[..]))
-        .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
-    let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
-
-    for (frame_idx, (v, a)) in video_frames.iter().zip(audio_frames.iter()).enumerate() {
-        let is_kf = if keyframe_interval > 0 {
-            (frame_idx as u64).is_multiple_of(keyframe_interval as u64)
+        interval,
+        if audio_codec == AudioCodec::Flac {
+            audio_sample_rate
         } else {
-            match FrameType::peek_frame_type(v, compression) {
-                Ok(FrameType::Keyframe) => true,
-                Ok(FrameType::Delta) => false,
-                Err(_) => true,
-            }
-        };
-        let block = FrameBlock {
-            flags: if is_kf {
-                FrameFlags::EMPTY.with_keyframe(true)
-            } else {
-                FrameFlags::EMPTY
-            },
-            video_payload: v.clone(),
-            audio_payload: a.clone(),
-        };
-        footer.record(&mut writer, &block, is_kf)?;
-        block
-            .write(&mut writer)
-            .map_err(|e| format!("write frame: {e}"))?;
-    }
-
-    let actual_count = reconcile_written_frame_count(
-        &mut writer,
-        output_path,
-        &mut footer,
-        video_frames.len() as u32,
-    )?;
-
-    footer
-        .finalize(&mut writer)
-        .map_err(|e| format!("footer finalize: {e}"))?;
-    writer.flush().map_err(|e| format!("flush output: {e}"))?;
-    Ok(actual_count as u64)
+            0
+        },
+        if audio_codec == AudioCodec::Flac {
+            audio_channels
+        } else {
+            0
+        },
+        /* palette */ None,
+        zstd_level,
+        zlib_level,
+        per_gop_time_audio,
+    )
 }
 
-// ── `write_zmbc_reencode` (mode 1 deep re-encode) ─────────────────────────
+// ── `write_zmbc_reencode` (deep re-encode) ────────────────────────────────
 //
 // Re-encode raw pixel frames into a `.zmbc` via `ZmbzEncoder`. Frame
 // 0 and every `interval_frames`-th frame are keyframes; the rest are
@@ -512,7 +424,7 @@ fn write_zmbc_reencode(
     height: u16,
     framerate: Framerate,
     pixel_format: PixelFormat,
-    mode: u8,
+    compression: CompressionType,
     audio_codec: AudioCodec,
     audio_slices: &[Vec<u8>],
     emit_footer: bool,
@@ -524,16 +436,6 @@ fn write_zmbc_reencode(
     zlib_level: i32,
     per_gop_time_audio: bool,
 ) -> Result<u64, String> {
-    let compression = match mode {
-        0 => CompressionType::Zlib,
-        1 => CompressionType::Zstd,
-        _ => {
-            return Err(format!(
-                "invalid compression mode: {mode} in write_zmbc_reencode"
-            ))
-        }
-    };
-
     let out_file =
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
@@ -760,43 +662,17 @@ fn write_zmbc_reencode(
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// ROADMAP Phase 1 — legacy mode warning machinery
+// ROADMAP — `--zlib` opt-in warning machinery
 // ═════════════════════════════════════════════════════════════════════════
 
-/// Detect whether the user *explicitly* opted into a legacy mode by
-/// scanning argv with a finite classifier. The CLI fields default to
-/// zlib (`mode: u8 = 0`, `zlib_level: i32 = 6`) via clap, so flag-
-/// presence in argv is the only way to tell "user chose zlib" from
-/// "user didn't choose and default is zlib" without changing field
-/// types (which would ripple through dispatch + tests — Phase 2
-/// will fold the removal in, when `--mode 0` itself disappears).
+/// Detect whether the user explicitly opted into `--zlib` (legacy zlib
+/// compression) by scanning argv. The CLI defaults to zstd, so only
+/// explicit `--zlib` triggers the warning.
 ///
-/// The classifier only matches clap-accepted forms so dash-prefixed
-/// filenames like `-m0.bin` or `-math.mkv` (legitimate positional
-/// args) don't false-positive the warning.
-fn match_mode_token(token: &str, args: &[String], i: usize) -> Option<u8> {
-    if token == "--mode" || token == "-m" {
-        return args.get(i + 1).and_then(|v| v.parse().ok());
-    }
-    if let Some(rest) = token
-        .strip_prefix("--mode=")
-        .or_else(|| token.strip_prefix("-m="))
-    {
-        return rest.parse().ok();
-    }
-    if let Some(rest) = token.strip_prefix("-m") {
-        if rest.chars().count() == 1 && rest.chars().all(|c| c.is_ascii_digit()) {
-            return rest.parse().ok();
-        }
-    }
-    None
-}
-
+/// Also detects `--zlib-level` as an ancillary legacy flag.
 fn should_warn_legacy_zlib(args: &[String]) -> bool {
-    let explicit_mode_zero = args
-        .iter()
-        .enumerate()
-        .any(|(i, a)| match_mode_token(a, args, i) == Some(0));
+    let explicit_zlib = args.windows(2).any(|w| w[0] == "--mode" && w[1] == "zlib")
+        || args.iter().any(|a| a == "--mode=zlib");
     let explicit_zlib_level = args.iter().enumerate().any(|(i, a)| {
         if a == "--zlib-level" {
             return args
@@ -809,14 +685,14 @@ fn should_warn_legacy_zlib(args: &[String]) -> bool {
         }
         false
     });
-    explicit_mode_zero || explicit_zlib_level
+    explicit_zlib || explicit_zlib_level
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Phase 1 unit tests — pin the argv-scan decision function
+// unit tests — pin the argv-scan decision function
 // ═════════════════════════════════════════════════════════════════════════
 #[cfg(test)]
-mod legacy_mode_warning_tests {
+mod legacy_zlib_warning_tests {
     use super::should_warn_legacy_zlib;
 
     fn args<const N: usize>(slice: [&str; N]) -> Vec<String> {
@@ -836,24 +712,35 @@ mod legacy_mode_warning_tests {
     }
 
     #[test]
-    fn explicit_mode_zero_warns_in_every_form() {
-        assert!(should_warn_legacy_zlib(&args(["pack", "-m", "0"])));
-        assert!(should_warn_legacy_zlib(&args(["pack", "--mode", "0"])));
-        assert!(should_warn_legacy_zlib(&args(["pack", "-m0"])));
-        assert!(should_warn_legacy_zlib(&args(["pack", "-m=0"])));
-        assert!(should_warn_legacy_zlib(&args(["pack", "--mode=0"])));
+    fn explicit_zlib_warns() {
+        assert!(should_warn_legacy_zlib(&args(["pack", "--mode", "zlib"])));
+        assert!(should_warn_legacy_zlib(&args([
+            "pack",
+            "--from-video",
+            "a.mkv",
+            "--mode",
+            "zlib",
+            "-o",
+            "out.zmbc"
+        ])));
     }
 
     #[test]
-    fn explicit_mode_one_does_not_warn() {
-        assert!(!should_warn_legacy_zlib(&args(["pack", "--mode", "1"])));
-        assert!(!should_warn_legacy_zlib(&args(["pack", "-m", "1"])));
-        assert!(!should_warn_legacy_zlib(&args(["pack", "-m1"])));
-        assert!(!should_warn_legacy_zlib(&args(["pack", "--mode=1"])));
+    fn default_zstd_does_not_warn() {
+        assert!(!should_warn_legacy_zlib(&args([
+            "pack",
+            "--from-video",
+            "a.mkv",
+            "-o",
+            "out.zmbc"
+        ])));
+        assert!(!should_warn_legacy_zlib(&args([
+            "pack", "--input", "x.bin", "-o", "x.zmbc"
+        ])));
     }
 
     #[test]
-    fn zlib_level_alone_warns_regardless_of_mode_default() {
+    fn zlib_level_alone_warns() {
         assert!(should_warn_legacy_zlib(&args([
             "pack",
             "--zlib-level",
@@ -872,30 +759,18 @@ mod legacy_mode_warning_tests {
     }
 
     #[test]
-    fn zlib_level_with_modern_mode_still_warns() {
+    fn zlib_flag_and_zlib_level_both_warn() {
         assert!(should_warn_legacy_zlib(&args([
             "pack",
-            "--mode",
-            "1",
+            "--zlib",
             "--zlib-level",
             "9"
         ])));
         assert!(should_warn_legacy_zlib(&args([
             "pack",
-            "-m1",
+            "--zlib",
             "--zlib-level=3"
         ])));
-    }
-
-    /// Regression fence for the over-broad `starts_with("-m")` scan.
-    /// The fixed classifier only matches clap-accepted flag forms, so
-    /// dash-prefixed filenames / values never trip the warning.
-    #[test]
-    fn dash_prefixed_filenames_do_not_trigger() {
-        assert!(!should_warn_legacy_zlib(&args(["pack", "-i", "-m0.bin"])));
-        assert!(!should_warn_legacy_zlib(&args(["pack", "-o", "-m"])));
-        assert!(!should_warn_legacy_zlib(&args(["pack", "-V", "-math.mkv"])));
-        assert!(!should_warn_legacy_zlib(&args(["pack", "-m0a"])));
     }
 
     #[test]

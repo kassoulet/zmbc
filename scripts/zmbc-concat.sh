@@ -10,7 +10,8 @@
 #     audio_codec | audio_sample_rate | audio_channels
 #
 # Sub-batches with ≥2 members are passed as `--from-video a b …`
-# to `zmbc-encoder pack -m <0|1> -o <output[-spec]>.zmbc`.
+# to `zmbc-encoder pack -o <output[-spec]>.zmbc`.
+# Pass `--zlib` for legacy zlib compression; default is zstd.
 # Sub-batches of size 1 are SKIPPED — a single-input concat is
 # byte-identical to a single-input encode and writing
 # `<family>-concat-<solo>.zmbc` would be misleading.
@@ -23,8 +24,8 @@
 # Usage:
 #   scripts/zmbc-concat.sh                    # default families (astral drift no stuff)
 #   scripts/zmbc-concat.sh --families astral  # subset
-#   scripts/zmbc-concat.sh --mode 0          # zlib (legacy M0)
-#   scripts/zmbc-concat.sh --mode 1          # zstd (modern M1, default)
+#   scripts/zmbc-concat.sh --zlib             # legacy zlib
+#   scripts/zmbc-concat.sh                     # zstd (default)
 #   scripts/zmbc-concat.sh --opus-bitrate 96 # override opus bitrate (default 160)
 #   scripts/zmbc-concat.sh --multi-res       # keep each input's native resolution in its own GOP
 #   scripts/zmbc-concat.sh --loose-concat    # allow mismatched inputs; re-encode to first spec
@@ -63,10 +64,10 @@ CARGO=${CARGO:-cargo}
 AVI_REPACK=${AVI_REPACK:-avi-repack}
 AVI_MZBC=${AVI_MZBC:-avi-zmbc}
 FAMILIES_DEFAULT="astral drift no stuff"
-DEFAULT_MODE=1
+DEFAULT_USE_ZLIB=0
 DEFAULT_OPUS_BITRATE=160
 
-MODE="$DEFAULT_MODE"
+USE_ZLIB="$DEFAULT_USE_ZLIB"
 FAMILIES="$FAMILIES_DEFAULT"
 OPUS_BITRATE="$DEFAULT_OPUS_BITRATE"
 DO_VERIFY=1
@@ -96,8 +97,16 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --families) FAMILIES="$2"; shift 2 ;;
         --families=*) FAMILIES="${1#*=}"; shift ;;
-        --mode) MODE="$2"; shift 2 ;;
-        --mode=*) MODE="${1#*=}"; shift ;;
+        --mode)
+            MODE_VAL="$2"
+            if [[ "$MODE_VAL" == "zlib" ]]; then
+                USE_ZLIB=1
+            elif [[ "$MODE_VAL" != "zstd" ]]; then
+                echo "zmbc-concat: invalid --mode '$MODE_VAL' (expected zlib or zstd)" >&2
+                exit 64
+            fi
+            shift 2
+            ;;
         --opus-bitrate) OPUS_BITRATE="$2"; shift 2 ;;
         --opus-bitrate=*) OPUS_BITRATE="${1#*=}"; shift ;;
         --multi-res) MULTI_RES=1; shift ;;
@@ -115,8 +124,8 @@ if [[ "$FAMILY_CONCAT" -eq 1 && ( "$MULTI_RES" -eq 1 || "$LOOSE_CONCAT" -eq 1 ) 
     echo "zmbc-concat: --family-concat implies --multi-res and --loose-concat; individual flags are ignored" >&2
 fi
 
-if [[ "$MODE" != "0" && "$MODE" != "1" ]]; then
-    echo "zmbc-concat: invalid --mode '$MODE' (expected 0 or 1)" >&2
+if [[ "$USE_ZLIB" != "0" && "$USE_ZLIB" != "1" ]]; then
+    echo "zmbc-concat: invalid --zlib '$USE_ZLIB' (expected 0 or 1)" >&2
     exit 2
 fi
 if ! command -v "$FFPROBE" >/dev/null 2>&1; then
@@ -140,7 +149,7 @@ verify_failed=0
 
 # ── main loop ────────────────────────────────────────────────────────
 echo "== zmbc-concat =="
-echo "  mode=$MODE  families=\"$FAMILIES\"  opus-bitrate=$OPUS_BITRATE"
+echo "  use_zlib=$USE_ZLIB  families=\"$FAMILIES\"  opus-bitrate=$OPUS_BITRATE"
 if [[ $FAMILY_CONCAT -eq 1 ]]; then
     echo "  family-concat=1 (implies --multi-res --loose-concat)"
 else
@@ -272,8 +281,10 @@ for family in $FAMILIES; do
         done
         echo "          → $out"
 
-        cmd=( "$CARGO" run --release --quiet --bin zmbc-encoder -- pack
-              -m "$MODE" )
+        cmd=( "$CARGO" run --release --quiet --bin zmbc-encoder -- pack )
+    if [[ $USE_ZLIB -eq 1 ]]; then
+        cmd+=( --mode zlib )
+    fi
         if [[ $FAMILY_CONCAT -eq 1 ]]; then
             cmd+=( --multi-res --loose-concat )
         else

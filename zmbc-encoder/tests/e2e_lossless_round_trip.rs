@@ -665,9 +665,10 @@ fn run_encoder_pack(
         .args(["pack", "--from-video"])
         .arg(clipped)
         .args(["-o"])
-        .arg(out)
-        .args(["-m"])
-        .arg(mode.to_string());
+        .arg(out);
+    if mode == 0 {
+        cmd.args(["--mode", "zlib"]);
+    }
     if keyframe_interval > 0 {
         cmd.args(["--keyframe-interval", &keyframe_interval.to_string()]);
     }

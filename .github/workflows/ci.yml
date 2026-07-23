@@ -293,4 +293,4 @@ jobs:
         # Override the job-level working-directory: zmbc-web-player so
         # this runs from the repo root where scripts/ lives.
         working-directory: .
-        run: node scripts/test-all-formats.mjs
+        run: node zmbc-web-player/test-all-formats.mjs

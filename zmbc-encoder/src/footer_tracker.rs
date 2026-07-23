@@ -248,6 +248,7 @@ impl FooterIndexTracker {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn record(
         &mut self,
         _buf: &mut BufWriter<File>,

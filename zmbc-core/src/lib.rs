@@ -14,7 +14,7 @@
 //! motion-vector / per-pixel XOR-delta / raw-block encoding with
 //! FFmpeg-style bw×bh block walks for bpp 8 / 15 / 16 / 32.
 //!
-//! See [`SPEC.md`](../SPEC.md) §3.1 for the wire layout.
+//! See [`docs/FORMAT.md`](../docs/FORMAT.md) for the wire layout.
 
 pub mod container_block;
 pub mod decode;

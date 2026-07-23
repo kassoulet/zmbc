@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! `.zmbc` header parsing & writing — see [`SPEC.md`](../SPEC.md) §3.1.
+//! `.zmbc` header parsing & writing — see [`docs/FORMAT.md`](../docs/FORMAT.md).
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{Read, Write};

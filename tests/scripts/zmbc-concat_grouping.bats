@@ -361,7 +361,7 @@ export ZMBC_STUB_OUTPUT_emptest_c_mkv=$'codec_type=video\nindex=0\npix_fmt=bgr0\
     [ "$status" -eq 0 ]
     [[ "$output" == *"zmbc-concat"* ]]
     [[ "$output" == *"--families"* ]]
-    [[ "$output" == *"--mode"* ]]
+    [[ "$output" == *"--zlib"* ]]
 }
 
 # Pin Ubuntu-22.04 / Debian 12 / macOS `head -n -1` portability:

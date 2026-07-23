@@ -190,7 +190,7 @@ fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String> {
 /// Compress `raw` with the project's zlib or zstd container (same
 /// [`CompressionType`] the GOP video stream uses). `zstd_level == 0` is
 /// mapped to `19` per the encoder's ordinary convention so plain
-/// `--mode 1` actually compresses tighter than libzstd's default level.
+/// zstd actually compresses tighter than libzstd's default level.
 /// `zlib_level == 0` is mapped to `6` (flate2's default).
 fn compress_zlib_or_zstd(
     raw: &[u8],
