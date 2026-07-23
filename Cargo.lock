@@ -5092,6 +5092,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zmbc-decoder-wasm"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+ "zmbc-core",
+ "zmbc-encoder",
+]
+
+[[package]]
 name = "zmbc-encoder"
 version = "0.1.0"
 dependencies = [
@@ -5132,31 +5144,6 @@ dependencies = [
  "opus",
  "png",
  "zmbc-core",
-]
-
-[[package]]
-name = "zmbc-server"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "js-sys",
- "wasm-bindgen",
- "wasm-bindgen-test",
- "zmbc-core",
- "zmbc-encoder",
-]
-
-[[package]]
-name = "zmbc-web-encoder"
-version = "0.1.0"
-dependencies = [
- "byteorder",
- "flacenc",
- "flate2",
- "js-sys",
- "wasm-bindgen",
- "zmbc-core",
- "zstd",
 ]
 
 [[package]]

@@ -28,11 +28,11 @@ export default defineConfig({
   resolve: {
     alias: {
       "zmbc-decoder-wasm": useDevWasm
-        ? path.resolve(__dirname, "pkg-dev")
-        : path.resolve(__dirname, "pkg"),
+        ? path.resolve(__dirname, "pkg-dev", "zmbc_decoder_wasm.js")
+        : path.resolve(__dirname, "pkg", "zmbc_decoder_wasm.js"),
       "zmbc-web-encoder": useDevEncoderWasm
-        ? path.resolve(__dirname, "pkg-encoder-dev")
-        : path.resolve(__dirname, "pkg-encoder"),
+        ? path.resolve(__dirname, "pkg-encoder-dev", "zmbc_web_encoder.js")
+        : path.resolve(__dirname, "pkg-encoder", "zmbc_web_encoder.js"),
     },
   }
 });
