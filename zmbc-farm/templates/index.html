@@ -1,6 +1,18 @@
 {% extends "base.html" %}
 {% block content %}
 <div id="main-content">
+  {% if pending_meta and pending_meta > 0 %}
+  <div class="alert alert-warning d-flex justify-content-between align-items-center">
+    <span>
+      <strong>{{ pending_meta }}</strong> file(s) waiting for metadata review.
+      {% if failed_meta %}
+      <span class="text-danger">{{ failed_meta }} failed.</span>
+      {% endif %}
+    </span>
+    <a href="/metadata" class="btn btn-warning btn-sm">Review Now</a>
+  </div>
+  {% endif %}
+
   <div class="row g-3 mb-4">
     <div class="col-md">
       <div class="card text-bg-primary">

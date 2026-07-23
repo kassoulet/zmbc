@@ -1,6 +1,7 @@
 scan_interval: 10
 mkv_workers: 4
 zmbc_workers: 2
+metadata_workers: 1
 mkv_command: "./avi-to-mkv.sh {input}"
 zmbc_command: "./avi-to-zmbc.sh {input}"
 data_dir: "./data"

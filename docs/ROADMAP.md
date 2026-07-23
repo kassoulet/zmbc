@@ -34,6 +34,38 @@ strip event is recorded inline in the §A tier Status: header below.
 *Kept here for historical context previously tracked in TASKS.md. **Old § IDs
 preserved on purpose** — search-by-commit and blame must remain stable.*
 
+- `[current]:` **zmbc-farm metadata integration shipped (2026-07-23):**
+  Integrated `scripts/lookup-metadata.py` (Pouët API) into the zmbc-farm
+  processing pipeline as a mandatory metadata-confirmation gate. New metadata
+  worker (`META-1`) asynchronously runs Pouët searches via `asyncio.to_thread`
+  and stores candidate lists on each job. Pipeline flow: file lands in
+  `incoming/` → scanner discovers → metadata worker searches Pouët
+  (primary + fallback names, deduped by `pouet_id`) → `meta_state:
+  "needs_review"` → user visits `/metadata` page → selects from candidate
+  radio buttons, enters a custom Pouët ID, or skips → `meta_state:
+  "confirmed"` → MKV/ZMBC pipelines auto-start.
+
+  **Files changed:**
+  - `zmbc-farm/app.py` (+90 lines): Job meta fields (`meta_state`,
+    `meta_candidates`, `meta_production_name`, `meta_confirmed`),
+    metadata queue + queued set, metadata worker loop, `_get_lookup_module()`
+    lazy import, `_fetch_pouet_candidates()` multi-name search,
+    `_fetch_pouet_by_id()` direct ID lookup, `/metadata` review page route,
+    `POST /api/metadata/confirm` endpoint (select/skip/pouet_id actions),
+    `POST /api/metadata/retry` endpoint (reset failed → pending),
+    dashboard metadata alert stats.
+  - `zmbc-farm/templates/metadata.html` (new): Review page with candidate
+    radio buttons, Pouët ID input, Confirm/Skip/Fetch buttons, retry section
+    for failed lookups.
+  - `zmbc-farm/templates/base.html`: Added "Metadata" nav link.
+  - `zmbc-farm/templates/index.html`: Metadata review alert banner.
+  - `zmbc-farm/config.yaml`: Added `metadata_workers: 1`.
+
+  **End-to-end test (verified):** Placed `1337.avi` and `xtal_004.avi` in
+  `incoming/` → scanner discovered → metadata worker found candidates ("1337"
+  by GlenZ, "Xtal" by Komplex) → confirmation API returned 303 redirect →
+  `meta_state` flipped to "confirmed" → MKV workers auto-started.
+
 - `[current]:` **streaming GOP pipeline for web encoder shipped
   (2026-07-22, commit `9ad2076`):** Restructured
   `zmbc-web-encoder/src/encoder.rs` from a two-pass in-memory pipeline

@@ -8,17 +8,19 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import jinja2
 import yaml
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 
 DEFAULT_CONFIG = {
     "scan_interval": 10,
     "mkv_workers": 4,
     "zmbc_workers": 2,
+    "metadata_workers": 1,
     "mkv_command": "./avi-to-mkv.sh {input}",
     "zmbc_command": "./avi-to-zmbc.sh {input}",
     "data_dir": "./data",
@@ -61,6 +63,11 @@ EMPTY_META: dict = {
 @dataclass
 class Job:
     filename: str
+    meta_state: str = "pending"  # pending, needs_review, confirmed, failed
+    meta_candidates: list[dict] = field(default_factory=list)
+    meta_production_name: str = ""
+    meta_confirmed: Optional[dict] = None
+    meta_cached: bool = False
     mkv_state: str = "queued"
     zmbc_state: str = "queued"
     mkv_start_time: Optional[float] = None
@@ -123,8 +130,10 @@ class AppState:
         self.events: deque[Event] = deque(maxlen=200)
         self.mkv_queue: asyncio.Queue[str] = asyncio.Queue()
         self.zmbc_queue: asyncio.Queue[str] = asyncio.Queue()
+        self.metadata_queue: asyncio.Queue[str] = asyncio.Queue()
         self.mkv_queued: set[str] = set()
         self.zmbc_queued: set[str] = set()
+        self.metadata_queued: set[str] = set()
 
     def log_event(self, filename: str, stage: str, status: str,
                   log_path: Optional[str] = None, error: Optional[str] = None) -> None:
@@ -347,8 +356,17 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 state.log_event(name, "scanner", "discovered", None)
                 found_new += 1
 
-        # 4) Queue any pending work
+        # 4) Queue metadata lookup for pending files
         for name, job in list(state.jobs.items()):
+            if job.meta_state == "pending" and name not in state.metadata_queued:
+                state.metadata_queue.put_nowait(name)
+                state.metadata_queued.add(name)
+                state.log_event(name, "metadata", "queued")
+
+        # 5) Queue MKV/ZMBC work only for confirmed-metadata files
+        for name, job in list(state.jobs.items()):
+            if job.meta_state != "confirmed":
+                continue
             if job.mkv_state == "queued" and name not in state.mkv_queued:
                 state.mkv_queue.put_nowait(name)
                 state.mkv_queued.add(name)
@@ -358,7 +376,7 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 state.zmbc_queued.add(name)
                 state.log_event(name, "zmbc", "queued")
 
-        # 5) Write out the latest report JSON
+        # 6) Write out the latest report JSON
         state.write_report_json(config["data_dir"])
 
         if found_new:
@@ -473,6 +491,129 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
         info.started_at = None
 
 
+# ── Metadata worker ───────────────────────────────────────────────────────
+
+# Lazy import of lookup-metadata functions
+_lookup_mod: t.Any = None
+
+
+def _get_lookup_module() -> t.Any:
+    """Import and cache the lookup-metadata module."""
+    global _lookup_mod
+    if _lookup_mod is not None:
+        return _lookup_mod
+    import importlib.util
+    scripts_dir = Path(__file__).parent.parent / "scripts"
+    spec = importlib.util.spec_from_file_location(
+        "lookup_metadata", scripts_dir / "lookup-metadata.py"
+    )
+    _lookup_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(_lookup_mod)
+    return _lookup_mod
+
+
+def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
+    """Fetch candidates from Pouët API (runs synchronously, call in thread pool)."""
+    lm = _get_lookup_module()
+    import time
+
+    all_candidates: list[tuple[dict, float]] = []
+    seen_ids: set[int] = set()
+
+    def _add(meta: dict, score: float) -> None:
+        pid = meta.get("pouet_id", 0)
+        if pid and pid not in seen_ids:
+            seen_ids.add(pid)
+            all_candidates.append((meta, score))
+
+    # Search primary name
+    time.sleep(lm.REQUEST_DELAY_SECONDS)
+    for meta, score in lm._search_candidates(prod_name):
+        _add(meta, score)
+
+    # Search fallback names for more candidates
+    fallbacks = lm._generate_fallback_names(stem)
+    for fb in fallbacks:
+        if fb == prod_name:
+            continue
+        time.sleep(lm.REQUEST_DELAY_SECONDS)
+        for meta, score in lm._search_candidates(fb):
+            _add(meta, score + 0.05)  # slight boost for fallback-derived matches
+
+    # Sort by score descending, then type priority
+    all_candidates.sort(key=lambda x: (-x[1], lm._type_priority(x[0].get("type", ""))))
+
+    return [{"meta": meta, "score": round(score, 3)} for meta, score in all_candidates]
+
+
+def _fetch_pouet_by_id(pouet_id: int) -> dict | None:
+    """Fetch a specific Pouët production by ID. Returns simplified metadata or None."""
+    lm = _get_lookup_module()
+    url = f"{lm.POUET_PROD_URL}{pouet_id}/"
+    data = lm.fetch_json(url)
+    if data and data.get("production"):
+        return lm._simplify_production(data["production"])
+    return None
+
+
+async def metadata_worker_loop(
+    state: AppState, config: dict, worker_id: str
+) -> None:
+    """Worker that runs Pouët metadata lookups for pending files."""
+    info = WorkerInfo(worker_id=worker_id, task_type="metadata")
+    state.workers[worker_id] = info
+    state.log_event(f"worker {worker_id}", "system", "started")
+
+    while True:
+        filename = await state.metadata_queue.get()
+        info.current_job = filename
+        info.started_at = time.time()
+
+        job = state.jobs.get(filename)
+        if job is None:
+            job = Job(filename=filename)
+            state.jobs[filename] = job
+
+        if job.meta_state in ("confirmed", "failed"):
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        job.meta_state = "searching"
+        state.log_event(filename, "metadata", "searching")
+
+        try:
+            lm = _get_lookup_module()
+            stem = Path(filename).stem
+            prod_name = lm.extract_production_name(filename)
+            job.meta_production_name = prod_name
+
+            candidates = await asyncio.to_thread(
+                _fetch_pouet_candidates, stem, prod_name
+            )
+            job.meta_candidates = candidates
+
+            if candidates:
+                state.log_event(
+                    filename, "metadata", "found_candidates",
+                    error=f"{len(candidates)} candidates"
+                )
+            else:
+                state.log_event(filename, "metadata", "no_candidates")
+
+            job.meta_state = "needs_review"
+
+        except Exception as exc:
+            job.meta_state = "failed"
+            state.log_event(
+                filename, "metadata", "failed", error=str(exc)[:200]
+            )
+            print(f"[metadata] {filename}: ERROR: {exc}")
+
+        info.current_job = None
+        info.started_at = None
+
+
 # ── Template rendering ───────────────────────────────────────────────────
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -499,6 +640,15 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         progress = state.get_pipeline_progress()
         eta_s = state.get_eta_seconds()
 
+        # Metadata review stats
+        pending_meta = sum(
+            1 for j in state.jobs.values()
+            if j.meta_state in ("needs_review", "searching", "pending")
+        )
+        failed_meta = sum(
+            1 for j in state.jobs.values() if j.meta_state == "failed"
+        )
+
         eta_str: Optional[str] = None
         if eta_s is not None:
             h = int(eta_s // 3600)
@@ -520,6 +670,8 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             eta=eta_str,
             workers=active_workers,
             recent=recent,
+            pending_meta=pending_meta,
+            failed_meta=failed_meta,
         )
 
     @app.get("/report", response_class=HTMLResponse)
@@ -571,6 +723,156 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         content = "\n\n".join(parts) if parts else "No log files found."
         return render_template("logs.html", request=request, filename=filename, log_content=content)
 
+    @app.get("/metadata", response_class=HTMLResponse)
+    async def metadata_review(request: Request):
+        """Page to review and confirm metadata for all pending files."""
+        pending = sorted(
+            [
+                {
+                    "filename": j.filename,
+                    "production_name": j.meta_production_name or "...",
+                    "candidates": j.meta_candidates,
+                    "state": j.meta_state,
+                }
+                for j in state.jobs.values()
+                if j.meta_state in ("needs_review", "searching")
+            ],
+            key=lambda x: x["filename"],
+        )
+        failed_meta = sorted(
+            [
+                {
+                    "filename": j.filename,
+                    "production_name": j.meta_production_name or "...",
+                    "state": j.meta_state,
+                }
+                for j in state.jobs.values()
+                if j.meta_state == "failed"
+            ],
+            key=lambda x: x["filename"],
+        )
+        confirmed = sum(
+            1 for j in state.jobs.values() if j.meta_state == "confirmed"
+        )
+        total = len(state.jobs)
+        return render_template(
+            "metadata.html",
+            request=request,
+            pending=pending,
+            failed_meta=failed_meta,
+            confirmed=confirmed,
+            total=total,
+        )
+
+    @app.post("/api/metadata/retry")
+    async def retry_metadata(request: Request):
+        """Reset a failed metadata lookup back to pending for retry."""
+        form = await request.form()
+        filename = form.get("filename", "")
+        referer = request.headers.get("referer", "/metadata")
+
+        if not filename:
+            return HTMLResponse("Missing filename", status_code=400)
+
+        job = state.jobs.get(filename)
+        if job is None:
+            return HTMLResponse(f"Unknown file: {filename}", status_code=404)
+
+        if job.meta_state != "failed":
+            return HTMLResponse(
+                f"File {filename} is not in failed state", status_code=400
+            )
+
+        # Reset to pending and clear the queued flag so scanner re-queues it
+        job.meta_state = "pending"
+        job.meta_production_name = ""
+        job.meta_candidates = []
+        state.metadata_queued.discard(filename)
+        state.log_event(filename, "metadata", "retry")
+
+        redirect_to = (
+            referer
+            if urlparse(referer).path in ("/metadata", "/")
+            else "/metadata"
+        )
+        return RedirectResponse(url=redirect_to, status_code=303)
+
+    @app.post("/api/metadata/confirm")
+    async def confirm_metadata(request: Request):
+        """Handle metadata confirmation: select candidate, skip, or enter pouet_id.
+
+        Form fields:
+          filename (required)
+          action: "select" | "skip" | "pouet_id"
+          candidate_index: int (for action="select")
+          pouet_id: int (for action="pouet_id")
+        """
+        form = await request.form()
+        filename = form.get("filename", "")
+        action = form.get("action", "")
+        referer = request.headers.get("referer", "/metadata")
+
+        if not filename:
+            return HTMLResponse("Missing filename", status_code=400)
+
+        job = state.jobs.get(filename)
+        if job is None:
+            return HTMLResponse(f"Unknown file: {filename}", status_code=404)
+
+        if action == "select":
+            idx_str = form.get("candidate_index", "")
+            try:
+                idx = int(idx_str)
+                if 0 <= idx < len(job.meta_candidates):
+                    selected = job.meta_candidates[idx]
+                    job.meta_confirmed = selected["meta"]
+                    job.meta_state = "confirmed"
+                    state.log_event(
+                        filename, "metadata", "confirmed",
+                        error=f"selected: {selected['meta'].get('title', '?')}"
+                    )
+                else:
+                    return HTMLResponse("Invalid candidate index", status_code=400)
+            except (ValueError, TypeError):
+                return HTMLResponse("Invalid candidate_index", status_code=400)
+
+        elif action == "pouet_id":
+            pid_str = form.get("pouet_id", "")
+            try:
+                pid = int(pid_str)
+                lm = _get_lookup_module()
+                meta = await asyncio.to_thread(_fetch_pouet_by_id, pid)
+                if meta:
+                    job.meta_confirmed = meta
+                    job.meta_state = "confirmed"
+                    job.meta_production_name = meta.get("title", "")
+                    state.log_event(
+                        filename, "metadata", "confirmed",
+                        error=f"custom pouet_id {pid}: {meta.get('title', '?')}"
+                    )
+                else:
+                    return HTMLResponse(
+                        f"Pouët ID {pid} not found", status_code=404
+                    )
+            except (ValueError, TypeError):
+                return HTMLResponse("Invalid pouet_id", status_code=400)
+
+        elif action == "skip":
+            job.meta_confirmed = {"_no_match": True}
+            job.meta_state = "confirmed"
+            state.log_event(filename, "metadata", "confirmed", error="skipped")
+
+        else:
+            return HTMLResponse(f"Unknown action: {action}", status_code=400)
+
+        # Redirect back to metadata page (or referring page)
+        redirect_to = (
+            referer
+            if urlparse(referer).path in ("/metadata", "/")
+            else "/metadata"
+        )
+        return RedirectResponse(url=redirect_to, status_code=303)
+
     @app.get("/api/status")
     async def api_status():
         return state.get_summary()
@@ -579,7 +881,13 @@ def create_app(state: AppState, config: dict) -> FastAPI:
     async def api_jobs():
         return {
             "jobs": [
-                {"file": j.filename, "mkv": j.mkv_state, "zmbc": j.zmbc_state}
+                {
+                    "file": j.filename,
+                    "mkv": j.mkv_state,
+                    "zmbc": j.zmbc_state,
+                    "meta": j.meta_state,
+                    "meta_prod": j.meta_production_name,
+                }
                 for j in sorted(state.jobs.values(), key=lambda x: x.filename)
             ],
         }
@@ -608,6 +916,8 @@ async def main():
         asyncio.create_task(worker_loop(state, config, f"MKV-{i + 1}", "mkv"))
     for i in range(config["zmbc_workers"]):
         asyncio.create_task(worker_loop(state, config, f"ZMBC-{i + 1}", "zmbc"))
+    for i in range(config["metadata_workers"]):
+        asyncio.create_task(metadata_worker_loop(state, config, f"META-{i + 1}"))
 
     import uvicorn
     app = create_app(state, config)
