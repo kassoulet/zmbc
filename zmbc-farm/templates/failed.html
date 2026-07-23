@@ -20,7 +20,16 @@
         <td><span class="badge {% if f.stage == 'mkv' %}bg-primary{% else %}bg-warning text-dark{% endif %}">{{ f.stage|upper }}</span></td>
         <td>{{ f.timestamp }}</td>
         <td><code class="text-danger small">{{ f.error }}</code></td>
-        <td><a href="{{ f.log_path }}" class="btn btn-sm btn-outline-danger">View Log</a></td>
+        <td>
+          <a href="{{ f.log_path }}" class="btn btn-sm btn-outline-danger">Log</a>
+          <form action="/api/jobs/remove" method="POST" style="display:inline;">
+            <input type="hidden" name="filename" value="{{ f.filename }}">
+            <button type="submit" class="btn btn-sm btn-outline-danger ms-1"
+                    onclick="return confirm('Remove {{ f.filename }} from the queue?')">
+              &#10005;
+            </button>
+          </form>
+        </td>
       </tr>
     {% endfor %}
     </tbody>

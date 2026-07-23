@@ -873,6 +873,45 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         )
         return RedirectResponse(url=redirect_to, status_code=303)
 
+    @app.post("/api/jobs/remove")
+    async def remove_job(request: Request):
+        """Remove a job from the queue and optionally delete its source file."""
+        form = await request.form()
+        filename = form.get("filename", "")
+        referer = request.headers.get("referer", "/")
+
+        if not filename:
+            return HTMLResponse("Missing filename", status_code=400)
+
+        # Log before removal
+        state.log_event(filename, "system", "removed")
+
+        # Also delete the source file so scanner doesn't re-discover it
+        incoming_dir = Path(
+            config.get("incoming_dir") or Path(config["data_dir"]) / "incoming"
+        )
+        src = incoming_dir / filename
+        try:
+            if src.exists():
+                src.unlink()
+        except OSError:
+            pass  # non-fatal
+
+        # Clean up queued flags
+        state.metadata_queued.discard(filename)
+        state.mkv_queued.discard(filename)
+        state.zmbc_queued.discard(filename)
+
+        # Remove from job list
+        state.jobs.pop(filename, None)
+
+        redirect_to = (
+            referer
+            if urlparse(referer).path in ("/metadata", "/failed", "/")
+            else "/"
+        )
+        return RedirectResponse(url=redirect_to, status_code=303)
+
     @app.get("/api/status")
     async def api_status():
         return state.get_summary()
