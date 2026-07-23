@@ -42,12 +42,13 @@ Already have DOSBox `.avi` files and not ready to convert? `scripts/zmbv-repack.
 
 ## Why a custom format?
 
-Three reasons:
+Five reasons:
 
 - Still **Lossless** — every pixel is bit-identical to the source. Every frame. No chroma subsampling, no rounding.
 - Way **Smaller** — zstd + planar pre-filter + Opus audio cuts a 2.1 GB raw DOSBox `.avi` to ~330 MB (6×).
-- Streamable & Seekable — per-GOP footer seek index lets a browser fetch exactly one GOP at a time via `Content-Range`. No full download.
-- Parallelized Encoding — multiple GOP blocks are encoded in parallel.
+- **Multi-file, multi-resolution** — a single `.zmbc` can hold multiple DOSBox captures at different resolutions, concatenated into one archive via `--multi-res`.
+- **Streamable & Seekable** — per-GOP footer seek index lets a browser fetch exactly one GOP at a time via `Content-Range`. No full download.
+- **Parallelized Encoding** — multiple GOP blocks are encoded in parallel.
 
 Full rationale in [`docs/FORMAT.md`](docs/FORMAT.md).
 
@@ -56,7 +57,7 @@ Full rationale in [`docs/FORMAT.md`](docs/FORMAT.md).
 ## Quick start
 
 ```bash
-# 1. Encode (zstd mode, recommended)
+# 1. Encode (zstd compression, default)
 zmbc-encoder pack --from-video demo.avi -o demo.zmbc
 
 # 2. Play it
@@ -95,7 +96,7 @@ zmbc-encoder pack --from-video video.avi -o output.zmbc [FLAGS]
 
 | Flag | Effect |
 |---|---|
-  | `--mode zlib` | Zlib (legacy) for compatibility; default is zstd (recommended, ~25% smaller) |
+| `--mode zlib` | Opt into zlib (legacy) for compatibility; default is zstd (recommended, ~25% smaller) |
 | `--audio-codec opus --opus-bitrate 160` | Opus audio (default: FLAC) |
 | `--keyframe-interval 256` | GOP size (default: 256) |
 | `--report report.html` | Self-contained HTML report with per-GOP stats |
@@ -122,7 +123,7 @@ Multiformat analyzer for both modern `.zmbc` and legacy DOSBox `.avi` files — 
 
 ## Compression
 
-Running 18 demoscene captures through both modes (`--keyframe-interval 256`):
+Running 18 demoscene captures through both compression types (`--keyframe-interval 256`):
 
 - **Zstd vs Zlib:** ~25% smaller by weighted average. Gains are largest on high-motion XRGB8888 content. Zstd is the default; use `--mode zlib` for zlib compatibility.
 - **Opus vs FLAC:** audio shrinks 72–86% at 160 kbps — transparent quality with lossless video.
