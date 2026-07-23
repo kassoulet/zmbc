@@ -7,7 +7,7 @@ versioning follows [Semantic Versioning 2.0](https://semver.org/) per
 [`VERSIONING.md`](./VERSIONING.md).
 
 All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
-`zmbc-inspect`, `zmbc-server`) are released in lockstep at the same version.
+`zmbc-inspect`, `zmbc-decoder-wasm`) are released in lockstep at the same version.
 
 ---
 
@@ -63,7 +63,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
     correctly.
   - **Scripts + tests** — `scripts/zmbc-concat.sh` +
     `scripts/_zmbc-concat-lib.sh` (FFprobe-based sub-batcher);
-    `tests/scripts/zmbc-concat_{grouping,print_help}.bats` (pin the
+    `tests/zmbc-concat_{grouping,print_help}.bats` (pin the
     pure helpers with an ffprobe stub);
     `zmbc-core/tests/multi_resolution_gop_round_trip.rs` (synthetic
     8×8 + 16×16 GOP round-trip);
@@ -149,7 +149,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   shipped** — bash wrapper around the streaming multi-input concatenation
   path (`--from-video a b …`). Pure helpers (`spec_key`, `probe_spec`,
   `output_name`) live in `_zmbc-concat-lib.sh` and are shared with
-  `tests/scripts/zmbc-concat_grouping.bats` so the bats tests pin the
+  `tests/zmbc-concat_grouping.bats` so the bats tests pin the
   real orchestrator, not a copy-paste duplicate. CLI surface:
   `--families <list>`, `--mode zlib`, `--opus-bitrate N`,
   `--no-verify`, `--dry-run` (probe + plan only, no encoding).
@@ -173,7 +173,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   formats. `decode_gop_atomic` refactored to route through
   `GopStreamDecoder` internally; the legacy `decode_frame` /
   `decode_range` wasm exports get the streaming path transitively.
-  All 9 direct call sites updated (`zmbc-server` ×3, `zmbc-player` ×3,
+  All 9 direct call sites updated (`zmbc-decoder-wasm` ×3, `zmbc-player` ×3,
   `zmbc-inspect` ×2, `zmbc-core/benches` ×1). Player seek/retreat
   hardened with an explicit out-of-range error in
   `zmbc-player/src/app.rs` (`PlayerApp::retreat` + `PlayerApp::seek_to`)
@@ -270,6 +270,28 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Changed
 
+- **`--mode zlib|zstd` CLI redesign** — Replaced the legacy `-m 0|1` /
+  `--mode 0|1` numeric flag with `--mode zlib|zstd` (default `zstd`).
+  `pack --mode zlib` opts into zlib compression; omitting the flag uses
+  zstd. The old `-m` short flag has no direct replacement — use the
+  long form. `warn_legacy_zlib_opts()` fires a stderr deprecation notice
+  when `--mode zlib` or `--zlib-level` is passed explicitly (default
+  invocations stay silent). Updated all scripts (`zmbc-concat.sh`,
+  `zmbc-encode.sh`, `avi-to-zmbc.sh`), all tests (`.arg("--mode").arg("zlib")`),
+  and all docs (README, ROADMAP, knowledge.md, DEPS, TESTS, REFACTOR).
+  The local benchmark scripts (`scripts/local/zmbv-benchmark.sh` +
+  `zmbv-historical-benchmark.sh`) were updated with ~250-line M0/M1 →
+  zlib/zstd rename, plus a critical bug fix where `[[ "$mode" == "0" ]]`
+  was never activating `--zlib` after the rename. Smoke-tested: both
+  `--mode zstd` (default, 24K) and `--mode zlib` (50K) encode a 3-second
+  testsrc clip with verify OK. The deprecation warning for zlib remains
+  active; full removal of the zlib encode path (Phase 2b) is deferred
+  to post-1.0.
+- **Encode-farm pipeline toggles** — Added `mkv_enabled: true` and
+  `zmbc_enabled: true` to `zmbc-encode-farm/config.yaml`. Disabling
+  either skips worker spawn for that pipeline while the scanner
+  continues queuing jobs.
+
 - **Audio GOP assembly** (`9a772b2`) — `to_vec()` clones replaced with
   `Vec::split_off()` reverse-extraction in `new_flac` / `new_opus`; peak
   encode memory for audio drops from ~2× to ~1× GOP PCM.
@@ -330,13 +352,13 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   - Headless screenshot backdoor (`ZMBC_PLAYER_SCREENSHOT=1`).
   - Seeking preserves playback state; audio plays through slider drags.
   - Per-frame PCM slicing via floor math from rational framerate.
-- **`zmbc-server` crate.** `wasm-bindgen` bindings exposing stateful
+- **`zmbc-decoder-wasm` crate.** `wasm-bindgen` bindings exposing stateful
   `ZmbcWasmDecoder` for range-requested GOP decoding.
 - **`zmbc-inspect` crate.** Multiformat analyzer: `zmbc` (modern),
   `avi` (legacy DOSBox ZMBV-in-AVI), `compare` (side-by-side HTML report).
   - Legacy stateful zlib decoder in `src/zmbv.rs`.
   - Default 16 evenly-spaced snapshots (`--select spaced`).
-- **`zmbc-web-player-simple`.** Minimal Vite + TypeScript shell consuming
+- **`zmbc-web-player (simple player route)`.** Minimal Vite + TypeScript shell consuming
   `.wasm`; WebGL nearest-neighbor rendering.
 - **`zmbc-web-player`.** Richer browse-and-watch shell with `manifest.json`
   landing page and deep-linkable `#/watch?url=...` playback URLs.

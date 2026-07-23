@@ -22,7 +22,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 DEFAULT_CONFIG = {
     "scan_interval": 10,
+    "mkv_enabled": True,
     "mkv_workers": 4,
+    "zmbc_enabled": True,
     "zmbc_workers": 2,
     "metadata_workers": 1,
     "mkv_command": "./avi-to-mkv.sh {input}",
@@ -1109,10 +1111,12 @@ async def main():
     state = AppState()
 
     asyncio.create_task(scanner_loop(state, config))
-    for i in range(config["mkv_workers"]):
-        asyncio.create_task(worker_loop(state, config, f"MKV-{i + 1}", "mkv"))
-    for i in range(config["zmbc_workers"]):
-        asyncio.create_task(worker_loop(state, config, f"ZMBC-{i + 1}", "zmbc"))
+    if config.get("mkv_enabled", True):
+        for i in range(config["mkv_workers"]):
+            asyncio.create_task(worker_loop(state, config, f"MKV-{i + 1}", "mkv"))
+    if config.get("zmbc_enabled", True):
+        for i in range(config["zmbc_workers"]):
+            asyncio.create_task(worker_loop(state, config, f"ZMBC-{i + 1}", "zmbc"))
     for i in range(config["metadata_workers"]):
         asyncio.create_task(metadata_worker_loop(state, config, f"META-{i + 1}"))
 

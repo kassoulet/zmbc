@@ -77,7 +77,6 @@ VERSION=$(grep -oE 'pub const VERSION: u16 = [0-9]+' zmbc-core/src/header.rs \
 
 # KEYFRAME_INTERVAL default — anchored strictly to the `fn keyframe_interval_frames`
 # declaration in zmbc-encoder/src/pack.rs (extracted from main.rs during
-# REFACTOR.md Task #4 split).
 grep -qE 'fn keyframe_interval_frames' zmbc-encoder/src/pack.rs \
     || { echo "ERROR: 'fn keyframe_interval_frames' anchor not found in zmbc-encoder/src/pack.rs" >&2; exit 2; }
 KF_DEFAULT=256

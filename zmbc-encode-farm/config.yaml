@@ -1,5 +1,8 @@
 scan_interval: 10
+# Pipeline toggles — set to false to skip an encoder entirely
+mkv_enabled: true
 mkv_workers: 4
+zmbc_enabled: true
 zmbc_workers: 2
 metadata_workers: 1
 mkv_command: "./avi-to-mkv.sh {input}"

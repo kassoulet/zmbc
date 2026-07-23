@@ -181,9 +181,9 @@ jobs:
       - name: Generate test fixtures for verify-all e2e test
         # Create a tiny 2-frame rgb565le video via ffmpeg's built-in
         # `color` source, then encode it with zmbc-encoder in both
-        # mode 0 (zlib) and mode 1 (zstd). The resulting .zmbc files
-        # are placed in avi-zmbc/ so the e2e_verify_all_fixtures test
-        # (which scans that directory) finds them.
+        # zlib (`--mode zlib`) and zstd (default). The resulting .zmbc
+        # files are placed in avi-zmbc/ so the e2e_verify_all_fixtures
+        # test (which scans that directory) finds them.
         run: |
           mkdir -p avi-zmbc
           ffmpeg -y -hide_banner -loglevel error \
@@ -192,10 +192,10 @@ jobs:
             avi-zmbc/test-fixture.avi
           cargo run --quiet --bin zmbc-encoder -- \
             pack --from-video avi-zmbc/test-fixture.avi \
-            -o avi-zmbc/test-fixture-m0.zmbc -m 0
+            -o avi-zmbc/test-fixture-zlib.zmbc --mode zlib
           cargo run --quiet --bin zmbc-encoder -- \
             pack --from-video avi-zmbc/test-fixture.avi \
-            -o avi-zmbc/test-fixture-m1.zmbc -m 1
+            -o avi-zmbc/test-fixture-zstd.zmbc
 
       - name: Run verify-all e2e test
         # Run the #[ignore]-gated e2e_verify_all_fixtures test which
@@ -213,32 +213,6 @@ jobs:
             -- --ignored --nocapture
 
   web:
-    name: zmbc-web-player (tsc + build)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: zmbc-web-player
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@v7
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: zmbc-web-player/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: TypeScript type check
-        run: npx tsc --noEmit
-
-      - name: Build the Vite app
-        run: npm run build
-
-  web-new:
     name: zmbc-web-player (tsc + build + wasm-encoder test)
     runs-on: ubuntu-latest
     defaults:
@@ -252,8 +226,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: zmbc-web-player/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -265,32 +237,18 @@ jobs:
         run: npm run build
 
       - name: Install Rust toolchain (reads rust-toolchain.toml)
-        # Pin to the workspace's exact Rust version (1.97.0) so the
-        # WASM encoder compiles against the same toolchain used by
-        # the `test` job's `cargo build --workspace --all-targets`.
         uses: dtolnay/rust-toolchain@master
 
       - name: Install wasm-pack and wasm32 target for WASM encoder test
-        # Needed to build the ZMBC Web Encoder WASM binary.
         run: |
           curl -sSfL https://rustwasm.github.io/wasm-pack/installer/init.sh \
             | sh -s -- -f -v 0.13.1
           rustup target add wasm32-unknown-unknown
 
       - name: Build WASM encoder
-        # Build the release WASM encoder with `--no-opt` (see package.json)
-        # to avoid the `WebAssembly.Table.grow()` bug. The all-format
-        # test script loads this binary.
         working-directory: zmbc-web-player
         run: npm run build:wasm-encoder
 
       - name: Test all pixel formats through WASM encoder
-        # Headless Node.js test in scripts/ that probes and encodes
-        # synthetic AVI files for every supported pixel format (pal8,
-        # rgb555, rgb565, rgb888, xrgb8888). Catches pixel format
-        # regressions like the biBitCount=32 mismatch that caused the
-        # "truncated frame" bug.
-        # Override the job-level working-directory: zmbc-web-player so
-        # this runs from the repo root where scripts/ lives.
         working-directory: .
         run: node zmbc-web-player/test-all-formats.mjs

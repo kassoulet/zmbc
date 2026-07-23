@@ -559,7 +559,7 @@ cd zmbc-web-player && npx vitest run
 
 ### Bash script tests (bats)
 
-Located in `tests/scripts/`. Pin the pure-bash helpers used by
+Located in `tests/`. Pin the pure-bash helpers used by
 `scripts/zmbc-concat.sh` (the §6.32 multi-input concat helper). Both suites
 `source` the real `scripts/_zmbc-concat-lib.sh` so they pin the orchestrator's
 actual behavior — no copy-paste drift.
@@ -582,9 +582,8 @@ CLI surface (`--families`, `--mode zlib`, `--opus-bitrate`, `--no-verify`,
 help printing via `sed '$d'`.
 
 **Run (requires `bats`):**
-```bash
-bats tests/scripts/zmbc-concat_grouping.bats
-bats tests/scripts/zmbc-concat_print_help.bats
+```bash    bats tests/zmbc-concat_grouping.bats
+    bats tests/zmbc-concat_print_help.bats
 ```
 
 ---

@@ -13,7 +13,10 @@
 scan_interval: 10
 
 # Worker counts — conservative for testing on a dev machine
+# Pipeline toggles — set to false to skip an encoder entirely
+mkv_enabled: true
 mkv_workers: 2
+zmbc_enabled: true
 zmbc_workers: 1
 
 # Pipeline commands (relative to zmbc-encode-farm/)

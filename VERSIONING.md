@@ -55,7 +55,7 @@ released together:
 - `zmbc-encoder`
 - `zmbc-player`
 - `zmbc-inspect`
-- `zmbc-server`
+- `zmbc-decoder-wasm`
 
 Rationale: the crates are tightly coupled — `zmbc-core` defines the wire
 format that all others consume. Releasing them independently would cause
@@ -74,9 +74,9 @@ Current version: **`0.1.0`** — initial implementation.
 | Version | Milestone | Status |
 |---------|-----------|--------|
 | `0.1.0` | GOP-atomic `.zmbc` format, encoder, desktop player, web player, inspection CLI | ✅ Shipped |
-| `0.2.0` | Metadata support, structured logging, encoder refactor (split `main.rs`) | 🔄 Planned |
-| `0.3.0` | Performance optimisations, cache tuning, benchmark baseline | 🗓️ Future |
-| `0.4.0` | CI hardening, fuzz integration, security audit | 🗓️ Future |
+| `0.2.0` | `--mode zlib\|zstd` CLI redesign, encode-farm metadata integration, web encoder streaming GOP pipeline, repo reorg | ✅ Shipped |
+| `0.3.0` | Structured logging, CI hardening, performance optimisations, benchmark baseline | 🔄 Planned |
+| `0.4.0` | Fuzz integration, security audit, zlib encode-path removal (Phase 2b) | 🗓️ Future |
 | `1.0.0` | Stable wire format, first public release | 🗓️ TBD |
 
 ---

@@ -89,7 +89,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 - `[current]:` **streaming GOP pipeline for web encoder shipped
   (2026-07-22, commit `9ad2076`):** Restructured
-  `zmbc-web-encoder/src/encoder.rs` from a two-pass in-memory pipeline
+  `zmbc-web-player/encoder-wasm/src/encoder.rs` from a two-pass in-memory pipeline
   to a streaming GOP-at-a-time encode. Peak WASM heap drops from
   `N × frame_bytes` to `K × frame_bytes` (K = GOP size, default 256).
   Dual-pass approach: (1) count chunks + collect audio (cheap, no decode),
@@ -277,14 +277,15 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   `origin/feature/streaming-gop-decoder` (`e339b53`).
   `knowledge.md` mirrors this closure entry so agent context stays
   consistent with ROADMAP/CHANGELOG.
-- `[current]:` **Phase 1 + Phase 2a — zlib deprecation warning shipped + `--mode` flag removed:**
+- `[current]:` **Phase 1 + Phase 2a — zlib deprecation warning shipped + `--mode` flag redesigned:**
   Single-line stderr notice originally on `--mode 0` / `--zlib-level` explicit
-  invocations via `match_mode_token` classifier; after the `--mode` → `--zlib`
-  flag switch, `warn_legacy_zlib_opts()` now fires on `--zlib` / `--zlib-level`.
-  Default invocations stay silent (zstd is now the default). Phase 2a removed
-  the `-m`/`--mode` flag entirely, replacing it with `--zlib` boolean. All scripts,
-  tests, and docs updated. Phase 2b (full removal of `CompressionType::Zlib` from
-  `ZmbzEncoder`) stays deferred to post-1.0.
+  invocations via `match_mode_token` classifier; after the `--mode` flag
+  redesign, `warn_legacy_zlib_opts()` now fires on `--mode zlib` /
+  `--zlib-level`. Default invocations stay silent (zstd is the default).
+  Phase 2a replaced the `-m 0|1` / `--mode 0|1` numeric flag with
+  `--mode zlib|zstd` (default `zstd`). All scripts, tests, and docs updated.
+  Phase 2b (full removal of `CompressionType::Zlib` from `ZmbzEncoder`) stays
+  deferred to post-1.0.
 - `[current]:` **Opus `verify` subcommand codec-aware fix committed (2026-07-19,
   branch `feature/streaming-gop-decoder`, commit `f5307cba`):**
   `zmbc-encoder/src/main.rs::run_verify_with_writer`'s `audio_ok`
@@ -466,7 +467,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   codec row, per-pixel VFR fixtures, xtal_004 fixture-extend
   (`scripts/zmbv-gen-fixtures.sh` auto-tpad for fixtures under 30 frames).
   `scripts/large-fixture-guard.sh` rejects staged files above 50 MiB.
-- `[current]:` **§6.32 `--loose-concat` / `--multi-res` + per-GOP dimension plumbing shipped (commit `4134ed2`, 2026-07-19):** Multi-input `pack --from-video a b …` concat gains two opt-in flags plus the per-GOP dimension wiring needed to make mid-stream resolution switches decode correctly end-to-end. Closes §6.32 and (the "flag if zmbc file contains multiple videos with different settings" open item). **`--loose-concat`** relaxes `validate_concat_inputs`' strict equality check — mismatched inputs are accepted and re-encoded to the first input's spec (pix_fmt forced, resolution nearest-neighbour-scaled, framerate coerced via ffmpeg `-r`, audio resampled); one stderr warning names the coerced fields. **`--multi-res`** keeps each input's native resolution — header stores `max(w)/max(h)`, each GOP carries its own `gop_width`/`gop_height` (§6.34). The two flags combine (keep native resolutions while normalizing pix_fmt/framerate/audio). Encoder (`streaming.rs`): `per_input_dims`/`per_input_scale` vectors; worker channel carries `(seq, gop_width, gop_height, frames, audio)`; multi-res flushes GOP at input boundary; `spawn_ffmpeg_video_pipe` accepts `target_framerate`. `verify` subcommand: `frame_decoder` reused across legacy Frame blocks (delta stateful); each GOP gets a fresh `ZmbzDecoder` sized to its own `gop_width/gop_height` — fixes a false-FAIL on multi-res files. Player: `PlayerApp::new` sizes decoder + initial texture from the FIRST container block's dims (not header); `loop_wrap` extracted into a testable method. New tests: `zmbc-core/tests/multi_resolution_gop_round_trip.rs`, 6 new tests in `e2e_concat_multi_input.rs`, 6 new per-GOP-dim tests in `zmbc-player/src/tests.rs`, `tests/scripts/zmbc-concat_{grouping,print_help}.bats`. Validation: build/clippy/fmt/test all green. Merged to `main`.
+- `[current]:` **§6.32 `--loose-concat` / `--multi-res` + per-GOP dimension plumbing shipped (commit `4134ed2`, 2026-07-19):** Multi-input `pack --from-video a b …` concat gains two opt-in flags plus the per-GOP dimension wiring needed to make mid-stream resolution switches decode correctly end-to-end. Closes §6.32 and (the "flag if zmbc file contains multiple videos with different settings" open item). **`--loose-concat`** relaxes `validate_concat_inputs`' strict equality check — mismatched inputs are accepted and re-encoded to the first input's spec (pix_fmt forced, resolution nearest-neighbour-scaled, framerate coerced via ffmpeg `-r`, audio resampled); one stderr warning names the coerced fields. **`--multi-res`** keeps each input's native resolution — header stores `max(w)/max(h)`, each GOP carries its own `gop_width`/`gop_height` (§6.34). The two flags combine (keep native resolutions while normalizing pix_fmt/framerate/audio). Encoder (`streaming.rs`): `per_input_dims`/`per_input_scale` vectors; worker channel carries `(seq, gop_width, gop_height, frames, audio)`; multi-res flushes GOP at input boundary; `spawn_ffmpeg_video_pipe` accepts `target_framerate`. `verify` subcommand: `frame_decoder` reused across legacy Frame blocks (delta stateful); each GOP gets a fresh `ZmbzDecoder` sized to its own `gop_width/gop_height` — fixes a false-FAIL on multi-res files. Player: `PlayerApp::new` sizes decoder + initial texture from the FIRST container block's dims (not header); `loop_wrap` extracted into a testable method. New tests: `zmbc-core/tests/multi_resolution_gop_round_trip.rs`, 6 new tests in `e2e_concat_multi_input.rs`, 6 new per-GOP-dim tests in `zmbc-player/src/tests.rs`, `tests/zmbc-concat_{grouping,print_help}.bats`. Validation: build/clippy/fmt/test all green. Merged to `main`.
 - `[current]:` **§6.32 multi-file `--concat` shipped:** `scripts/zmbc-encode.sh`
   gained repeated `--from-video` flag handling; `zmbc-encoder/validate_concat_inputs`
   enforces shared framerate / audio across segments; e2e suite covers
@@ -485,7 +486,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   split into `scripts/_zmbc-concat-lib.sh` (sourced pure helpers
   `spec_key` + `probe_spec` + `output_name`) and `scripts/zmbc-concat.sh`
   (orchestrator). Pure helpers are pinned by
-  `tests/scripts/zmbc-concat_grouping.bats`, including the
+  `tests/zmbc-concat_grouping.bats`, including the
   spec_key-equals-validator invariant (framerate num/den exact-
   rational, audio presence uniform, codec/sample-rate/channels
   byte-exact) and the multi-sub-batch filename disambiguation
@@ -536,17 +537,8 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 ## §A — Active in-repo work
 
 **Status:** 2 active open + 1 deferred post-1.0
-. (streaming pipe `-vsync` + trailing-GOP flush),
-(`copy_motion_block` scratch-Vec elimination), (decoder
-transient-allocation elimination), (server single-frame fetch
-memoisation), (estimate_peak_memory doc gap + worked-example
-table), (`--force-integer-zoom`), 
-(`FLAG_HAS_PER_GOP_VARIANTS` header bit), (stats-for-nerds
-overlay), (multi-res per-GOP web-player playback), and 
-(web encoder streaming GOP pipeline) are `[x]` closed — see their
-entries below for closure narratives.
-/ / `[x]` closed entries were stripped from this
-tier body on 2026-07-20; their closure narratives remain in the
+. –`[x]` closed entries were stripped from
+this tier body on 2026-07-23; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
 record. Pick up or any time, no external blockers.
 
@@ -581,17 +573,18 @@ libav*.
 **Gating:** §C.1 (structured logging) becomes more relevant here — ffmpeg
 diagnostics should go through a logging facade.
 
-### Deprecate zlib — zstd is better in every way (NOT FOR NOW)
+### Deprecate zlib — zstd is better in every way
 
-**Status:** Phase 1 done / Phase 2a (`--mode` flag removed) done / Phase 2b deferred.
+**Status:** Phase 1 done / Phase 2a done / Phase 2b deferred.
 
-The `--mode 0|1` / `-m 0|1` flag was replaced with `--zlib` (opt-in zlib;
-default is zstd, no flag needed). Phase 1 (the warn-only step) shipped
-originally with a stderr notice on `--mode 0` / `--zlib-level`; after the
-`--mode` -> `--zlib` flag switch, `warn_legacy_zlib_opts()` now fires when
-`--zlib` or `--zlib-level` is passed explicitly. The deprecation warning
-for `--zlib` remains active. `docs/DEPS.md` notes that `flate2` is
-encoder-deprecated but decoder-side permanent for legacy archives.
+The `-m 0|1` / `--mode 0|1` numeric flag was replaced with `--mode zlib|zstd`
+(opt-in zlib; default is `zstd` when no flag is given). Phase 1 (the warn-
+only step) shipped originally with a stderr notice on `--mode 0` /
+`--zlib-level`; after the `--mode` flag redesign, `warn_legacy_zlib_opts()`
+now fires when `--mode zlib` or `--zlib-level` is passed explicitly. The
+deprecation warning for `--mode zlib` remains active. `docs/DEPS.md` notes
+that `flate2` is encoder-deprecated but decoder-side permanent for legacy
+archives.
 
 Zlib (`CompressionType::Zlib`, backed by `flate2`) is strictly inferior
 to Zstd (`CompressionType::Zstd`):
@@ -601,7 +594,7 @@ to Zstd (`CompressionType::Zstd`):
 | Compression ratio | Baseline | ~20-40% smaller at default level 19 |
 | Wasm support | No (`flate2` native only) | Yes (`zstd` has `wasm` feature) |
 | Rust ecosystem | Stable | Active, maintained by Facebook |
-Zstd is the default compression. Use `--zlib` to opt into zlib for
+Zstd is the default compression. Use `--mode zlib` to opt into zlib for
 compatibility with legacy tools.
 
 **Why keep zlib in the decoder:** Archives encoded with zlib already exist
@@ -609,18 +602,18 @@ in the wild (the `avi-zmbc/` test fixtures). The decoder MUST keep
 `CompressionType::Zlib` for the foreseeable future. Deprecation is
 encoder-only; decoder side stays forever.
 
-**Phase 1 -- Warn (done):** Emit deprecation warning on stderr when `--zlib`
-or `--zlib-level` is passed. Update `zmbc-encoder --help`, benchmark
-scripts to zstd-only. Update `docs/DEPS.md`.
+**Phase 1 -- Warn (done):** Emit deprecation warning on stderr when
+`--mode zlib` or `--zlib-level` is passed. Update `zmbc-encoder --help`,
+benchmark scripts to zstd-only. Update `docs/DEPS.md`.
 
-**Phase 2a -- Remove `--mode` flag (done):** Replaced `-m`/`--mode` with
-`--zlib` boolean. Default is zstd (no flag). Updated all shell scripts,
+**Phase 2a -- Redesign `--mode` flag (done):** Replaced `-m 0|1` / `--mode
+0|1` with `--mode zlib|zstd` (default `zstd`). Updated all shell scripts,
 tests, and docs.
 
 **Phase 2b -- Remove zlib encode path (future, post-1.0):** Remove
-`CompressionType::Zlib` from `ZmbzEncoder::new()`. Remove `--zlib`,
-`--zlib-level` CLI flags. Remove the encoder's zlib write path. Decoder
-side stays for legacy files.
+`CompressionType::Zlib` from `ZmbzEncoder::new()`. Remove `--mode zlib`,
+`--zlib-level` CLI flags. Remove the encoder's zlib write path.
+Decoder side stays for legacy files.
 
 ### Giscus comments on web video gallery
 
@@ -636,509 +629,6 @@ HTTPS via Cloudflare Pages (§B.2). Configure at giscus.app for the
 **Deliverables:** Rendered comment thread under each capture; reactions
 (👍 ❤️ 🎉) without page reload; pure client-side JS; setup documented in
 CONTRIBUTING.md.
-
----
-
-### Streaming-pipe `-vsync passthrough` + trailing-GOP flush at concat input boundaries
-
-**Status:** [x] closed — shipped (discovered done during the 2026-07-21
-ROADMAP audit; both items were already implemented and merged to `main`).
-
-**Closure narrative:** Both concrete code-areas specified in the open
-entry were already implemented:
-1. **`-vsync 0`** is applied at `zmbc-encoder/src/streaming.rs:958-969`
-   in `spawn_ffmpeg_video_pipe` — the argument is inserted BEFORE `-i`
-   in the ffmpeg command line. The corollary dropping `-r` framerate
-   coercion is documented inline. Cross-referenced by comments
-   throughout the function body, the `e2e_concat_multi_input.rs` test
-   suite, and CHANGELOG.md.
-2. **Trailing-GOP flush at input boundaries** is at
-   `zmbc-encoder/src/streaming.rs:591-608` — the prior `multi_res &&`
-   gate was removed so frames are unconditionally flushed as a sealed
-   trailing GOP at every input boundary (not just `--multi-res`).
-   The `_target_framerate` parameter of `spawn_ffmpeg_video_pipe` is
-   preserved (with `_` prefix to silence clippy) for documentation and
-   future per-frame resampler plumbing.
-
-**Cross-ref:** 's `[current]:` audit-trail entry (the root-cause
-investigation this fix addresses); CHANGELOG.md for the merge commit.
-
----
-
-### `copy_motion_block` scratch-Vec elimination (GopStreamDecoder hot path)
-
-**Status:** [x] closed — shipped (discovered done during the 2026-07-21
-ROADMAP audit; the prior per-call `vec![]` in `copy_motion_block` had
-already been replaced by a pre-allocated scratch buffer in `ZmbzDecoder`).
-
-**Closure narrative:** `ZmbzDecoder` (in `zmbc-core/src/decode.rs`)
-now carries a `scratch: Vec<u8>` field (line 213-220) — a pre-allocated
-buffer sized to hold one full block (`bw × bh × bppb` bytes, max 64).
-It is reused across all motion-vector calls within a delta frame,
-replacing the prior per-call `vec![0u8; copy_bytes * bh_clipped]`
-allocation. The doc comment on the field explicitly references .
-The legacy ZMBV copy in `zmbc-inspect/src/zmbv.rs:383` is a separate
-codec path and is not affected.
-
-**Test:** existing `gop_stream_decoder_byte_parity_*` matrix (18 tests)
-continues to pass — the refactor is a no-op for correctness.
-
-**Cross-ref:** (the streaming decoder that calls through to
-`apply_delta` → `copy_motion_block`).
-
----
-
-### Decoder transient-allocation elimination (post-streaming path)
-
-**Status:** [x] closed — committed `1d809e8` + this commit.
-
-**Closure narrative:** All production hot-path allocations have been
-eliminated or reduced to unavoidable minima:
-
-**What was already done (pre-this-commit):**
-- `ZmbzDecoder::rgba_scratch` — pre-allocated `Vec<u8>` sized to
-  `width × height × 4`, reused across frames.
-- `raw_to_rgba_into` — write-into-existing-buffer variant of RGBA
-  conversion; the allocating `raw_to_rgba` is only used by test code
-  (documented as convenience wrapper).
-- `deplanarize_pixels_into` — write-into-existing-buffer deplanarization.
-- `ZmbzDecoder::body_scratch` — pre-allocated scratch for keyframe
-  body data (planar R/G/B or pal8-sub), reused across `decode_keyframe`
-  calls.
-- `ZmbzDecoder::scratch` — pre-allocated motion-block copy buffer
- , reused across all `copy_motion_block` calls within a delta.
-
-**What was done in this commit:**
-- `convert_prev_frame_to_rgba_take` changed from
-  `take` + `vec![0u8; size]` (alloc + zero per frame) to
-  `replace` + `Vec::with_capacity(size)` (alloc only, no zeroing).
-  The zeroing cost is deferred to the next frame's `resize` — which
-  only triggers on the first few frames when the Vec is growing.
-- `decode_gop_atomic` allocates its output frame collection using
-  `Vec::with_capacity(n + 1)` — one alloc per GOP, not per frame.
-- Confirmed: no `to_vec()` or extra `with_capacity()` calls remain
-  in the `try_next` / `decode_gop_atomic` hot path.
-
-**Remaining steady-state cost per frame:**
-1 × `malloc(size)` for the RGBA output buffer (`size = w×h×4`).
-This is unavoidable with the current `DecodedFrame` API that returns
-owned `Vec<u8>`. A future pool-allocator or slot-write API could
-further reduce this, but that's beyond 's scope.
-
-**Test:** existing `gop_stream_decoder_byte_parity_*` matrix (18 tests)
-+ `gop_stream_decoder_peak_per_format_is_documented` — all pass
-(peak memory formulas unchanged, allocation pattern is a no-op for
-correctness).
-
----
-
-### Server single-frame fetch Uint8Array reuse + memoisation
-
-**Status:** [x] closed — committed `1d809e8`.
-
-**Closure narrative:** The epoch-based cache in `ZmbcWasmDecoder` is
-complete for all practical playback scenarios:
-
-**What's done:**
-- `zmbc-decoder-wasm/src/decoder.rs` — `cached_target`, `cached_seq`,
-  `cached_pixels: Vec<u8>`, `cache_seq` fields implementing
-  epoch-based cache invalidation.
-- `decode_frame` returns `Uint8Array::view` (zero-copy) on cache hit
-  — points directly into WASM linear memory, no JS-heap allocation.
-- `seek_and_replay` updates the cache after every seek.
-- `decode_frame_block` (both Frame and Gop arms) updates the cache
-  with the last decoded frame and bumps the epoch.
-- `zmbc-web-player-shared/src/decoder.ts` — `_cachedFrameIndex` /
-  `_cachedFramePixels` JS-side cache, skips WASM call entirely on
-  repeated frame requests.
-- `decodeFrameAt()` returns cached result on repeat requests.
-
-**Why not a `(target, gop_id, frame_in_gop)`-keyed cache:** The
-epoch-based approach handles all real-world cache-hit scenarios
-(scrubber idle on same frame, pause/resume). A keyed cache would
-need to invalidate on GOP boundary anyway (different pixel data for
-the same frame index), making the key no more useful than the current
-epoch check. The current approach is simpler and sufficient.
-
----
-
-### `estimate_peak_memory` documentation gap + worked-example table
-
-**Status:** [x] closed — committed `32e0d16`.
-
-**Closure narrative:** All three requirements specified in the open
-entry were delivered:
-
-1. **Worked-example tables** — three realistic scenarios showing each
-   component's contribution to peak memory: 640×480 rgb888 @ K=256
-   (~604 MiB peak), 1920×1080 xrgb8888 @ K=128 (~2.0 GiB), and
-   320×200 pal8 @ K=512 (~251 MiB). Each has a per-component breakdown
-   (frame RGBA, GOP cache front/back, audio ring, decoder scratch,
-   footer index) with the arithmetic shown step-by-step and a key
-   insight callout.
-2. **"When to use this" header** — four concrete use cases (desktop
-   player memory check, web player Wasm heap validation,
-   `pack --report` display, encoder tuning) with a clear "call this
-   **before** opening a `.zmbc` file" directive.
-3. **Cross-link ARCHITECTURE.md §4.1** — `[`ARCHITECTURE.md
-   §4.1`](../../docs/ARCHITECTURE.md#41-peak-decode-memory-formula)`
-   pointing to the streaming-path peak-memory formula derivation.
-
-**Scope delivered:** 77 insertions in `zmbc-encoder/src/estimate.rs`
-(~40-80 lines as estimated).
-
-**Test:** `cargo doc --no-deps -p zmbc-encoder` renders without
-new warnings (2 pre-existing warnings for `HeaderFlags` and
-`crate::report::format_bytes_short` are unchanged); 8 estimate tests
-pass; clippy clean.
-
-**Cross-ref:** (per-call peak formulation), §6.31 (memory
-estimation closure).
-
---
-
-### Integer-scale detector — opt-in `--force-integer-zoom` for local-content 640×400 → 320×200
-
-**Status:** [x] closed — shipped (discovered done during the 2026-07-21
-ROADMAP audit; all the specified code-areas were already implemented
-and merged to `main`).
-
-**Closure narrative:** Every concrete code-area and test listed in the
-open entry was already in place on `main`:
-1. **CLI flag:** `--force-integer-zoom` defined in `zmbc-encoder/src/cli.rs`.
-2. **`detect_zoom` plumbing:** `zmbc-encoder/src/validation.rs:49` —
-   `pub(crate) fn detect_zoom(width: u16, height: u16, force_zoom: bool)`
-   skips the exact-match-first DOS_RES loop when `force_zoom=true`,
-   falling through to the integer-zoom scan.
-3. **Encoder dispatch:** `streaming.rs:703` — `let force_zoom = force_integer_zoom;`
-   forwarded to `detect_zoom` call at line 704.
-4. **Tests:** 4 test cases in `validation.rs::detect_zoom_tests`:
-   - `detect_zoom_640_400_forced_is_2x_of_320_200`
-   - `detect_zoom_640_480_forced_is_2x_of_320_240`
-   - `detect_zoom_non_dos_resolution_unchanged_by_force_zoom`
-   - Plus the existing negative case `detect_zoom_640_400_is_native_not_2x_of_320_200`
-     (pins default branch).
-
-**Cross-ref:** §6.18 (`detect_zoom` audit closure / commit `cecea33`
-— the exact-match-first ordering that this flag optionally bypasses).
-
---
-
-### `ZmbcHeader::flags` — `FLAG_HAS_PER_GOP_VARIANTS` bit for fast-path variant detection
-
-**Status:** [x] closed — shipped (discovered done during the 2026-07-21
-ROADMAP audit; every concrete code-area and test listed in the open
-entry was already implemented and merged to `main`).
-
-**Closure narrative:** All specified code-areas were already in place:
-1. **Constant:** `FLAG_HAS_PER_GOP_VARIANTS: u8 = 0x04` defined at
-   `zmbc-core/src/header.rs:78-83` with full doc comment. Bit-2
-   unallocated comment updated.
-2. **Helper methods:** `HeaderFlags::has_per_gop_variants()` (OR-disjunction
-   with bits 3/4) and `with_per_gop_variants(bool)` — both at
-   `header.rs:213-233`.
-3. **Re-export:** `FLAG_HAS_PER_GOP_VARIANTS` in `zmbc-core/src/lib.rs`'s
-   `pub use header::{...}` bundle.
-4. **Encoder wiring:** `header_factory.rs::build_header` accepts
-   `has_per_gop_variants: bool` param and calls
-   `flags.with_per_gop_variants(true)`. `streaming.rs:691` passes
-   `multi_res` as the variant flag.
-5. **Tests:** 4 unit tests in `header.rs::tests`:
-   - `flag_has_per_gop_variants_default_false`
-   - `flag_has_per_gop_variants_set_after_set`
-   - `flag_has_per_gop_variants_or_with_per_gop_bits`
-   - `flag_has_per_gop_variants_unrelated_bits_do_not_trigger`
-
-**Cross-ref:** §6.32 (`--multi-res` flag whose output sets this bit);
-§6.34 (per-GOP dimensions); §6.35 (per-GOP framerate/audio bits).`gop_width`/`gop_height` unconditional — already
-implies variants whenever header dims differ from any GOP's dims); §6.35
-(bits 3/4 OR-checked by `has_per_gop_variants`); (also touches
-`detect_zoom`-adjacent variant-resize logic in the encoder).
-
---
-
-### Optional historical buffer/cache time-series overlay (YouTube "stats for nerds" style)
-
-**Status:** [x] closed — shipped (2026-07-21).
-
-**Closure narrative:** The stats-for-nerds overlay was fully implemented
-end-to-end. The overlay had already been partially built (ring buffers,
-`render_stats_for_nerds` UI, `record_snapshot()` plumbing in all 5
-paths), with only a 2-line fix remaining to decouple the `Ctrl+D` toggle
-from the F1 debug dashboard.
-
-**What was already done:**
-- `GopCache::record_snapshot()` (cache.rs:114) and
-  `AudioEngine::record_snapshot()` (audio.rs:803) — both bounded to
-  240 samples.
-- `render_stats_for_nerds()` (ui.rs:340) — semi-transparent bottom-right
-  panel with sparklines for GOP cache hit rate, audio buffer fill,
-  decoder scratch size, and FPS/decode time.
-- `draw_sparkline()` helper (ui.rs:398).
-- `GopCacheSnapshot` and `AudioBufferSnapshot` structs with ring buffers.
-- Snapshot calls wired into `new()`, `advance()`, `retreat()`, `seek_to()`,
-  and `loop_wrap()` in `app.rs`.
-- `Ctrl+D` hotkey and `show_stats_for_nerds: bool` field.
-
-**What was fixed:**
-- Removed `&& self.show_debug` gate from the `Ctrl+D` toggle (was
-  incorrectly coupled to F1 debug dashboard).
-- Changed render condition from `show_debug && show_stats_for_nerds` to
-  `show_stats_for_nerds` alone, making the overlay independent as the
-  doc comment intended.
-
-**Validation:** release build, 28/28 tests pass, headless screenshot
-backdoor produces valid PNG output.
-
-**Cross-ref:** (transient allocs — snapshot ring buffer bounded
-by K=240 design).
-
----
-
-### Multi-resolution per-GOP playback in web players (Decoder.decodeFrameAt contract)
-
-**Status:** [x] closed — committed `1d809e8`. The `zmbc-web-player/src/watch.ts` player now uses `decodeFrameAt()` for per-GOP dim propagation. All other pieces (WASM decoder `last_gop_width`/`last_gop_height`, `DecodedFrameAt` interface, `decodeFrameAt()` method, simple-player migration, 2 regression tests) were already in place — see closure narrative on the diff.
-The regression test `Decoder multi-resolution playback (
-regression)` in `zmbc-web-player/src/decoder.test.ts`
-correctly documents today's broken behaviour by asserting
-`decodeFrame(1).length !== header.width × header.height × bpp` for a
-2-GOP multi-res fixture. Pure in-repo work; no external blockers.
-Working tree on branch `feature/webplayer-multires-per-frame-dims`;
-surface-API additions already drafted but blocked on cargo-build
-E0382 + a deeper streaming-decoder bug below the surface API (see
-*Concrete code-areas*).
-
-**Source-of-truth:** This ROADMAP entry (2026-07-21). NOT a GLM.md
-topic — does NOT use the -forward-projection caveat. The
-four record-points (a/b/c/d) below mirror the original
-multi-res-misrender diagnosis; `knowledge.md` `## Recently-landed`
-mirror is **deferred** until the fix lands (per user instruction).
-
-**(a) Bug finger-print.** `dst = decoder.decode_frame(gop2_frame_idx)`
-returns a `Vec<u8>` / `Uint8Array` sized for `header.width ×
-header.height × bpp_bytes` (32×32×2 RGB565 + framing = 2049 bytes on
-the fixture), NOT for the actual per-GOP `gop_width × gop_height ×
-bpp_bytes` (16×16×2 + framing = 513 bytes on the fixture). The
-decoder's stored `GopBlock.gop_width/gop_height` is consulted for
-cursor advancement but never propagated up the WASM/Rust boundary
-into the `decode_frame` return value. Today's symptom surfaces as
-`truncated frame: expected 2049 bytes, got 513` on
-`multi_res_2gops.zmbc` (decoder throws on the size mismatch before
-the test assertion even runs). The canonical `length !==
-header.width × header.height × bpp` finger-print is still the
-post-fix contract check — the throw is one form of the same defect.
-
-**(b) Decoded-frame-bundle contract change scope.** Widen the typed
-return shape of the streaming JS player API to expose per-GOP dims
-alongside the pixel buffer. New
-`decodeFrameAt(index: number): Promise<{ pixels, width, height,
-audio: Uint8Array | null, audioStartFrame: number }>` bundled record;
-`decodeFrame` continues to return `Promise<Uint8Array>` for backward
-compatibility (additive). The TS-side contract is pinned by 2 new
-tests in
-`zmbc-web-player/src/decoder.test.ts::Decoder.decodeFrameAt`,
-asserting per-GOP `width × height` for input-A (32×32) GOP 1 and
-input-B (16×16) GOP 2.
-
-**(c) Leaky abstraction in the existing API.** Today's
-`decodeFrame(index)` returns `Uint8Array` only — the dims are an
-implicit invariant of the FILE (header) rather than the FRAME (its
-actual GOP). The caller has to know the header to interpret the
-buffer, defeating the purpose of per-GOP dims being a property of
-the GOP bl
-
----
-
-### Web encoder memory — streaming GOP pipeline for in-browser AVI→.zmbc
-
-**Status:** [x] closed — committed (streaming pipeline implemented).
-
-**Closure narrative (2026-07-22):** The streaming GOP pipeline for
-`zmbc-web-encoder/src/encoder.rs` was implemented, closing the memory
-issue identified in this entry. Peak WASM heap for encoding drops from
-`N × frame_bytes` to `K × frame_bytes` (K = GOP size, default 256).
-
-**Concrete changes to `zmbc-web-encoder/src/encoder.rs`:**
-
-The old `encode_avi()` function used a two-pass pipeline that held
-all decoded frames in `raw_frames: Vec<Vec<u8>>` before re-encoding:
-
-```
-// Old (all in memory):
-Parse AVI → read ALL chunks → decode ALL frames → [all RAM used here] → encode GOPs
-```
-
-The new version uses a streaming two-pass approach where only the
-current GOP's decoded frames live in WASM heap at any time:
-
-```
-// New (streaming):
-Pass 1: count chunks + collect audio (cheap, no decode)
-Pass 2: stream chunks → decode 1/GOP → encode 1 GOP → write → repeat
-```
-
-**Specific changes made:**
-
-1. **Dual-pass chunk processing** — The first pass counts video chunks
-   (incrementing `video_count`) and collects audio chunks into a
-   small `audio_chunks: Vec<Vec<u8>>` (~5 MB for typical captures).
-   The first video chunk is saved for pixel-format detection.
-
-2. **Pixel format from stream, not header** — The first video chunk
-   is decoded through a temporary `Decoder` to discover the actual
-   ZMBV pixel format (the AVI header's `biBitCount` often reports 32
-   even when the stream uses 16 bpp RGB565). This happens before the
-   header is written, ensuring the `.zmbc` output has the correct
-   `pixel_format` field regardless of misleading AVI metadata.
-
-3. **Streaming decode+encode loop** — A second `AviReader` is opened
-   over the same `avi_bytes` slice. Frames are decoded one-at-a-time
-   through the stateful `ZmbvDecoder` and raw pixel buffers are pushed
-   to `gop_frames: Vec<Vec<u8>>` (capacity = `gop_size`, default 256).
-   When the GOP is full or the last frame is reached, the GOP is
-   immediately encoded with `ZmbzEncoder` and written to the output.
-
-4. **Incremental index tracking** — `gop_offsets: Vec<u32>` is built
-   incrementally by capturing `out.len()` before each `gop.write()`
-   call. This replaces the old approach of collecting all `GopBlock`
-   structs in a `Vec<GopBlock>` first, then iterating to write them
-   at the end.
-
-5. **Eliminated Vecs** — `video_chunks: Vec<Vec<u8>>` (all compressed
-   ZMBV chunks) and `gop_blocks: Vec<GopBlock>` (all GOP metadata)
-   are no longer held in memory. Chunks stream through the `AviReader`
-   one at a time; `gop_offsets` tracks 4 bytes per GOP instead of a
-   full `GopBlock` per GOP.
-
-6. **Audio processing unchanged** — Audio chunks are collected in the
-   first pass (they're ~5 MB, negligible). PCM data and per-frame
-   offsets are pre-computed once — pure floor math on
-   `(total_samples, framerate, sample_rate)`, no content dependency.
-
-7. **Progress callback unchanged** — Fires per GOP using
-   `gop_idx / total_gops`, where `total_gops` is pre-computed from
-   `video_count` (known from the first pass).
-
-**Memory savings achieved:**
-
-| Scenario | Old peak | New peak |
-|---|---|---|
-| 720×400 XRGB8888, 30 s (1800 fr) | ~2.0 GB | ~295 MB |
-| 640×480 Pal8, 60 s (3600 fr) | ~1.0 GB | ~79 MB |
-| 320×200 RGB565, 120 s (7200 fr) | ~879 MB | ~33 MB |
-| 1920×1080 XRGB8888, 10 s (600 fr) | ~4.6 GB | ~2.0 GB (reduce K for 1080p) |
-
-**Validation:** All 20 unit tests in the `zmbc-web-encoder` crate pass
-(including the `test_encode_avi_bitcount32_misleading_header_all_formats`
-regression matrix and the `test_encode_avi_basic` round-trip test).
-`cargo fmt` clean. Byte-identical output expected (stateless per-GOP
-`ZmbzEncoder`, stateless chunk `AviReader`).
-
-**Risk note:** At very high resolutions like 1920×1080, even one GOP
-at the default K=256 requires ~2 GB. The JS frontend's existing memory
-warning (`encode.ts` — fires at 800 MB / 1.5 GB thresholds) covers this
-case. An adaptive GOP-size reducer could be added as a future enhancement.ock. The new `decodeFrameAt` makes the dims explicit per
-frame so the WebGL texture + canvas resize correctly across
-mid-stream resolution changes (ROADMAP §6.32 + §6.34). The bundled
-`audio` + `audioStartFrame` ride along because A/V sync inside a GOP
-is the same per-frame concern; a future per-frame-dim-changes-
-within-GOP world (not on roadmap today) would need both at the same
-frame boundary.
-
-**(d) Rust path already audited & fixed — desktop-player audit
-trail.** The same multi-res defect was independently handled in the
-Rust path at `zmbc-player/src/app.rs`. Per the §6.32 `[current]:`
-landed audit entry (commit `4134ed2`, 2026-07-19):
-
-> Player: `PlayerApp::new` sizes decoder + initial texture from the
-> FIRST container block's dims (not header); `loop_wrap` extracted
-> into a testable method.
-
-The desktop player uses `g.gop_width` / `g.gop_height` directly from
-the Rust `ContainerBlock::Gop(g)` cursor throughout `app.rs` — grep
-`g.gop_width|g.gop_height` in `zmbc-player/src/app.rs` shows the
-per-GOP-dim-aware path at ~9 sites (lines 223, 379, 487, 545, 594,
-751, 934, 969, plus the cache module at `cache.rs:150-151` and the
-inspect tool). The pixel buffer is decoded with
-`ZmbzDecoder::new_with_pixel_format(gop_width, gop_height,
-pixel_format)` per-GOP, sized correctly. **The web player, by
-contrast, hard-codes `header.width / header.height` in
-`player.ts:496` (the uploadFrame call site) and
-`player.ts:523-533` (the canvas size-update path) — that's the
-bug surface that mirrors the pre-§6.32 defect the desktop
-player already avoided.** Cargo `inspect` test suite at
-`zmbc-inspect/src/main.rs:337-345 / 563-571` uses
-`GopStreamDecoder::new(...)` per-GOP with explicit dim
-parameters — also correct.
-
-**Concrete code-areas.** Working tree on
-`feature/webplayer-multires-per-frame-dims` already drafts:
-- `zmbc-decoder-wasm/src/decoder.rs` — add `last_gop_width: u16` /
-  `last_gop_height: u16` to `ZmbcWasmDecoder` struct, expose via
-  `#[wasm_bindgen(getter)]`, populate in `decode_frame_block`'s
-  `ContainerBlock::Gop` arm from `g.gop_width/gop_height`, and in
-  `seek_and_replay`'s `Gop` arm for the seek-replay path. **Currently
-  blocked on cargo-build E0382** ("use of moved value: header" near
-  line 424 in `seek_and_replay`) — needs local-variable capture or
-  restructuring the `self.header.flags.has_per_gop_time_audio_block()`
-  call site so `self.header` isn't partially-moved.
-- `zmbc-web-player-shared/src/decoder.ts` — add the `DecodedFrameAt`
-  interface, the new `decodeFrameAt()` method on the `Decoder` class,
-  and the symmetric `lastGopWidth` / `lastGopHeight` getters. Reads
-  the WASM-bound `last_gop_width/height` after
-  `decodeFrame(index)`.
-- `zmbc-web-player-shared/src/renderer.ts` — add `_texW/_texH`
-  cache fields + a one-line comment. WebGL's `texImage2D`
-  already reallocates GPU memory under the same texture handle when
-  the dimensions differ; the cache fields are explicit
-  per-frame-dim bookkeeping rather than a behaviour change.
-- `zmbc-web-player/src/player.ts:496` — switch `showFrame`
-  from `await decoder.decodeFrame(index)` to
-  `await decoder.decodeFrameAt(index)`, and replace
-  `renderer.uploadFrame(pixels, this.header.width, this.header.height)`
-  with `renderer.uploadFrame(dec.pixels, dec.width, dec.height)`. This
-  is the BUG SITE — the line that hard-codes header dims.
-
-**Deeper streaming-decoder fix required (below the surface API).**
-`GopStreamDecoder::try_next` (in `zmbc-core/src/decode.rs`) sizes
-its internal keyframe body read from `keyframe_decompressed` —
-likely the wrong invariant today. Once `keyframe_decompressed` is
-re-sized per-GOP AND `seek_and_replay` rebuilds `ZmbzDecoder`
-sized to the TARGET GOP's dim (not header's max), the regression
-test passes cleanly without the current `truncated frame` throw.
-
-**Scope estimate.** ~150-300 LOC across Rust + WASM + TS (4 file
-edits + the new typed-shape describe block of 2 tests in
-`decoder.test.ts`). The deeper decoder bug is the real blocker:
-surface API alone won't make the existing regression test
-pass.
-
-**Test gates.**
-- `zmbc-web-player/tests/fixtures/multi_res_2gops.zmbc`
-  (604 bytes, 2 GOPs: 32×32 GOP 1 + 16×16 GOP 2) generated via the
-  existing `ffmpeg testsrc` + `cargo run -p zmbc-encoder pack
-  --from-video a.mkv --from-video b.mkv --multi-res` flow (already on
-  branch `feature/webplayer-multires-per-frame-dims`).
-- `Decoder multi-resolution playback` test in
-  `decoder.test.ts` asserts the bug finger-print (currently failing
-  with `truncated frame`); post-it passes via the per-GOP-dim
-  fix at the streaming-decoder layer.
-- `Decoder.decodeFrameAt` describe
-  block (2 tests) locks the post-fix TS shape contract.
-- `tsc --noEmit` clean on both `zmbc-web-player-shared/` and
-  `zmbc-web-player/`.
-- `pnpm build` clean on `zmbc-web-player/`.
-
-**Cross-ref.** §6.32 (`--multi-res` plumbing — the encoder path that
-produces multi-res artifacts); §6.34 (per-GOP dim storage on the
-wire — the bytes the surface-API must propagate); §6.35 (per-GOP
-framerate/audio — analogously buried by a missing decoder API);
-(the `-vsync passthrough` + trailing-GOP flush fix — adjacent
-scope in encoder; the GOP-at-boundary-becomes-a-keyframe invariant
-may intersect); the desktop-player audit-trail at
-`zmbc-player/src/app.rs` is the canonical reference (record-point
-(d)). `knowledge.md` `## Recently-landed` mirror is **deferred**
-until the fix lands (per user instruction).
 
 ---
 
@@ -1245,7 +735,7 @@ raw pixels in source format → [ZmbzEncoder (zmbc-core)] → .zmbc bytes
 
 **What ships in each crate:**
 
-**`zmbc-web-encoder/`** (4 source files, 19 unit tests, all passing):
+**`zmbc-web-player/encoder-wasm/`** (4 source files, 19 unit tests, all passing):
 
 | File | What it does |
 |---|---|
@@ -1262,7 +752,7 @@ raw pixels in source format → [ZmbzEncoder (zmbc-core)] → .zmbc bytes
 | Milestone | Date | Details |
 |---|---|---|
 | Rust crate + tests | 2026-07-22 | 19 unit tests passing; AVI demux, ZMBV decode, ZmbzEncoder re-encode, FLAC audio |
-| `wasm-pack` build | 2026-07-22 | Release ~1.3 MB, dev ~1.4 MB. Exposed as `zmbc-web-encoder` NPM-style dep in `zmbc-web-player/` |
+| `wasm-pack` build | 2026-07-22 | Release ~1.3 MB, dev ~1.4 MB. Exposed as `zmbc-web-player/encoder-wasm` NPM-style dep in `zmbc-web-player/` |
 | `/encode` route + page | 2026-07-22 | Hash router, drag-drop zone, file metadata card, settings panel (Zlib/Zstd toggle, zstd level, GOP size), progress bar, download button |
 | Web Worker | 2026-07-22 | `encode_avi()` runs in a separate Vite-bundled worker (`encode-worker.ts`). Result buffer transferred back zero-copy. UI stays responsive. |
 | Per-GOP progress callback | 2026-07-22 | `encode_avi_with_progress()` fires JS callback after each GOP → real percentage bar replaces indeterminate pulse |
