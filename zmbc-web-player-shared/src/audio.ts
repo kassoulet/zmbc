@@ -8,7 +8,7 @@
  *
  * Lives in zmbc-web-player-shared so the simple and browse-and-watch
  * players share a single implementation (§6.11 dedup — was previously
- * duplicated byte-for-byte in zmbc-web-player-simple/src/player.ts and
+ * duplicated byte-for-byte in zmbc-web-player/src/player.ts and
  * zmbc-web-player/src/watch.ts).
  */
 export class AudioPlayer {

@@ -18,7 +18,7 @@ how to run them. Last updated 2026-07-19.
   - [zmbc-encoder — test fixtures](#zmbc-encoder--test-fixtures)
   - [zmbc-inspect](#zmbc-inspect)
   - [zmbc-player](#zmbc-player)
-  - [zmbc-server (WASM)](#zmbc-server-wasm)
+  - [zmbc-decoder-wasm (WASM)](#zmbc-decoder-wasm-wasm)
   - [TypeScript tests](#typescript-tests)
 - [Data fixtures reference](#data-fixtures-reference)
 - [Running specific test suites](#running-specific-test-suites)
@@ -32,7 +32,7 @@ how to run them. Last updated 2026-07-19.
 | `zmbc-encoder` | ~70 | 5 files, 20 tests | 19-fixture matrix | — |
 | `zmbc-inspect` | ~25 | — | — | — |
 | `zmbc-player` | ~21 | — | — | — |
-| `zmbc-server` | ~4 | — | — | — |
+| `zmbc-decoder-wasm` | ~4 | — | — | — |
 
 **Total: ~330 tests** (including `#[ignore]`d e2e and benchmarks).
 New since 2026-07-19: `multi_resolution_gop_round_trip.rs` (3 tests),
@@ -528,9 +528,9 @@ cargo test -p zmbc-player
 
 ---
 
-### zmbc-server (WASM)
+### zmbc-decoder-wasm (WASM)
 
-~4 unit tests in `zmbc-server/src/lib.rs` (behind `#[cfg(test)]`). Cover:
+~4 unit tests in `zmbc-decoder-wasm/src/lib.rs` (behind `#[cfg(test)]`). Cover:
 - `ZmbcWasmDecoder` construction with valid header bytes
 - `decode_frame` error on missing block data
 - `metadata_json` getter
@@ -538,7 +538,7 @@ cargo test -p zmbc-player
 
 **Run:**
 ```bash
-cargo test -p zmbc-server
+cargo test -p zmbc-decoder-wasm
 ```
 
 **Note:** WASM-specific browser tests live in the TypeScript layer (see below).
@@ -547,12 +547,12 @@ cargo test -p zmbc-server
 
 ### TypeScript tests
 
-#### `zmbc-web-player-simple/src/decoder.test.ts`
+#### `zmbc-web-player/src/decoder.test.ts`
 Unit tests for the `Decoder` TypeScript class. Tests the streaming decoder path (push GOP blocks, pull decoded frames).
 
 **Run:**
 ```bash
-cd zmbc-web-player-simple && npx vitest run
+cd zmbc-web-player && npx vitest run
 ```
 
 **Data:** Uses `tests/fixtures/gop_3frames.zmbc` — a small 3-frame test fixture.
@@ -601,7 +601,7 @@ bats tests/scripts/zmbc-concat_print_help.bats
 | `zmbc-encoder/test-fixtures/xtal_004_fixture.mkv` | Source MKV | Small | Short source clip |
 | `zmbc-encoder/test-fixtures/squeezed_007_fixture.mkv` | Source MKV | Small | Short source clip |
 | `zmbc-encoder/test-fixtures/dope_003_fixture.mkv` | Source MKV | Small | Short source clip |
-| `zmbc-web-player-simple/tests/fixtures/gop_3frames.zmbc` | Test .zmbc | Small | 3-frame GOP for TypeScript decoder tests |
+| `zmbc-web-player/tests/fixtures/gop_3frames.zmbc` | Test .zmbc | Small | 3-frame GOP for TypeScript decoder tests |
 | `zmbc-core/fuzz/corpus/*/` | Fuzz corpus | Varies | Seed inputs for fuzz targets |
 
 ### Gitignored fixtures (generated)
@@ -637,7 +637,7 @@ cargo test -p zmbc-encoder --lib                 # ~70 unit tests
 cargo test -p zmbc-encoder                       # unit + e2e (84 tests, some ignored)
 cargo test -p zmbc-inspect                       # ~25 tests
 cargo test -p zmbc-player                        # ~14 tests
-cargo test -p zmbc-server                        # ~4 tests
+cargo test -p zmbc-decoder-wasm                        # ~4 tests
 
 # ── Conformance vectors ─────────────────────────────────────
 cargo test -p zmbc-core --test conformance_vectors
@@ -663,7 +663,7 @@ cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_gop_block
 cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_seekable_reader
 
 # ── TypeScript ──────────────────────────────────────────────
-cd zmbc-web-player-simple && npx vitest run
+cd zmbc-web-player && npx vitest run
 ```
 
 ---

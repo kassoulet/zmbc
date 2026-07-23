@@ -32,9 +32,9 @@ updates:
           - "claxon"
           - "flacenc"
 
-  # ── npm (zmbc-web-player-simple) ─────────────────────────────────────────────
+  # ── npm (zmbc-web-player) ─────────────────────────────────────────────
   - package-ecosystem: npm
-    directory: /zmbc-web-player-simple
+    directory: /zmbc-web-player
     schedule:
       interval: weekly
       day: monday

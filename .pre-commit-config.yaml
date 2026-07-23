@@ -73,11 +73,11 @@ repos:
       # clippy: they are workspace-wide checks and can be tripped up by
       # unstaged changes during a partial commit.
       - id: web-tsc
-        name: tsc --noEmit (zmbc-web-player-simple)
-        entry: bash -c 'cd zmbc-web-player-simple && npx --yes tsc --noEmit'
+        name: tsc --noEmit (zmbc-web-player)
+        entry: bash -c 'cd zmbc-web-player && npx --yes tsc --noEmit'
         language: system
         types: [file]
-        files: ^zmbc-web-player-simple/
+        files: ^zmbc-web-player/
         pass_filenames: false
         stages: [pre-push]
 

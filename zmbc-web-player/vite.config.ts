@@ -11,7 +11,7 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
 // alias the relevant module import to it during tests.
 const useDevWasm =
   process.env.VITEST &&
-  fs.existsSync(path.resolve(__dirname, "pkg-dev", "zmbc_server.js"));
+  fs.existsSync(path.resolve(__dirname, "pkg-dev", "zmbc_decoder_wasm.js"));
 
 const useDevEncoderWasm =
   process.env.VITEST &&
@@ -23,11 +23,11 @@ export default defineConfig({
     target: "es2022",
   },
   optimizeDeps: {
-    exclude: ["zmbc-server", "zmbc-web-encoder"],
+    exclude: ["zmbc-decoder-wasm", "zmbc-web-encoder"],
   },
   resolve: {
     alias: {
-      "zmbc-server": useDevWasm
+      "zmbc-decoder-wasm": useDevWasm
         ? path.resolve(__dirname, "pkg-dev")
         : path.resolve(__dirname, "pkg"),
       "zmbc-web-encoder": useDevEncoderWasm

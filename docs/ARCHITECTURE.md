@@ -22,7 +22,7 @@ The architecture is intentionally narrow:
 
 | We DO | We DO NOT |
 |---|---|
-| A workspace of small native Rust crates + one wasm crate | Churn media into a different format on the way through |
+| A workspace of small native Rust crates + two wasm crates (decoder + encoder) | Churn media in a different format through the pipeline |
 | A self-describing 40-byte container header | Make the consumer pass `bpp` / `framerate` as out-of-band args |
 | An exact rational framerate (`num`/`den`, never decimal) | Quantize `5012/100` to `50.000` and cause cumulative drift |
 | A per-GOP continuous FLAC/Opus audio stream inline in the GOPBlock | Store audio and video in independent tracks and rely on the consumer to interpolate |
@@ -109,7 +109,7 @@ graph BT
 (native CLI)"] --> CORE
     PLAYER["zmbc-player
 (egui native)"] --> CORE
-    SERVER["zmbc-server
+    DECODER_WASM["zmbc-decoder-wasm
 (wasm-bindgen)"] --> CORE
     INSPECT["zmbc-inspect
 (native CLI)"] --> CORE
@@ -128,7 +128,8 @@ Per-crate one-liner, in build-dependency order:
 | `zmbc-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
 | `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (160 kbps). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
-| `zmbc-server` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shells in `zmbc-web-player-simple/` and `zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
+| `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
+| `zmbc-web-player/encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | Encoder crate: AVI (ZMBV)→.zmbc conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, and `encode_avi_with_progress()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build zmbc-web-player/encoder-wasm`. |
 | `zmbc-inspect` | native CLI binary | Multiformat analyzer. Three subcommands: `zmbc` (modern) → `SeekableZmbcReader` + `ZmbzDecoder` + snapshot HTML; `avi` (legacy) → `avi::AviReader` + `zmbv::Decoder` + motion-overlay HTML; `compare` (both) → side-by-side HTML with a top-of-page diff table. The only crate that holds the legacy zmbv decoder, in `src/zmbv.rs`. |
 
 ---
@@ -418,7 +419,7 @@ nearest-neighbor sampler"]
 ```
 
 > **Honest scope note.** Currently the web shell *still* full-file-fetches
-> the `.zmbc` and `bpp` is hardcoded to `16` in `bmbc-web-player/src/decoder.ts`
+> the `.zmbc` and `bpp` is hardcoded to `16` in `zmbc-web-player-shared/src/decoder.ts`
 > — the seek flow above is the design target, tracked in `` FH.4.
 > Until FH.4 lands, range-request streaming is a state capability that
 > the wasm bindings expose but the web shell hasn't adopted.
@@ -486,18 +487,18 @@ flowchart TB
     PLAY --> PLAY_UI["Desktop UI"]
     INSP --> INSP_BIN["$ZmbcInspect$"]
 
-    BUILD --> WASM["wasm-pack build zmbc-server"]
-    WASM --> WASM_OUT["zmbc_server_bg.wasm"]
+    BUILD --> WASM["wasm-pack build zmbc-decoder-wasm"]
+    WASM --> WASM_OUT["zmbc_decoder_wasm_bg.wasm"]
+    BUILD --> ENC_WASM["wasm-pack build zmbc-web-player/encoder-wasm"]
+    ENC_WASM --> ENC_WASM_OUT["zmbc_web_encoder_bg.wasm"]
 
-    WASM_OUT --> SIMPLE["zmbc-web-player-simple/
-(Vite + TS)
-minimal player"]
     WASM_OUT --> BROWSER["zmbc-web-player/
 (Vite + TS)
-browse/watch player"]
+browse / watch / player / encode"]
 
-    SIMPLE --> STATIC["Static browser build"]
-    BROWSER --> STATIC
+    ENC_WASM_OUT --> BROWSER
+
+    BROWSER --> STATIC["Static browser build"]
 ```
 
 CI gates (mirrored locally by prek) — deliberately cheap-first:
@@ -587,7 +588,7 @@ definition a bug, not a style issue.
  - **Codec types.** `ZmbzDecoder` / `ZmbzEncoder` (live under `zmbz` prefix; no `Zmbc*` alias — intentional: the codec layer stays `zmbz`).
  - **Container types.** `ZmbzHeader` → `ZmbcHeader`; `ZmbzReader` → `ZmbcReader`; `ZmbzIndex` → `ZmbcIndex`; `ZmbzError` → `ZmbcError` (symmetric `Zmbc*` aliases for the container layer).
  - **Seekable reader.** `SeekableZmbcReader` (already carries the `Zmbc` prefix directly — no alias needed).
- - `ZmbcWasmDecoder` (in `zmbc-server/src/lib.rs`) holds a `ZmbzDecoder` as its `decoder` field — the wasm binding is the only consumer of the symmetric container-codec pair in production today.
+ - `ZmbcWasmDecoder` (in `zmbc-decoder-wasm/src/lib.rs`) holds a `ZmbzDecoder` as its `decoder` field — the wasm binding is the only consumer of the symmetric container-codec pair in production today.
 
 ---
 
@@ -606,7 +607,7 @@ never OOM. The non-streaming `run_encode_from_video` path was removed;
 
 ### 8.2 Web-player range-request seek (`` FH.4)
 
-The `zmbc-server` wasm bindings expose a stateful `ZmbcWasmDecoder`
+The `zmbc-decoder-wasm` wasm bindings expose a stateful `ZmbcWasmDecoder`
 that's designed for the seek flow in §B.2, but the web shells still
 full-file-fetch the `.zmbc` and hardcode `bpp = 16`. The
 wiring is the next deliverable; the bindings are ready.
@@ -636,7 +637,7 @@ and Pixel Sample Layout (O.2a) + Spec Notes E2–E5 (O.7a).
 ### 8.6 Cloudflare deployment (Phase 3.3)
 
 The web player pipeline is shipped but the live deployment
-(`zmbc-web-player-simple/` and `zmbc-web-player/` → Cloudflare Pages) is gated on accounts.
+(`zmbc-web-player/` → Cloudflare Pages) is gated on accounts.
 
 ---
 
@@ -653,7 +654,7 @@ If you just landed in the repo and want to understand it, read in this order:
  spec.
 5. **[zmbc-core/src/lib.rs](../zmbc-core/src/lib.rs)** — the public
  surface area of the crate that everything depends on.
-6. **** — what still needs doing.
+6. **[ROADMAP.md](ROADMAP.md)** — what still needs doing.
 
 After those six the codebase should be navigable end-to-end. From there,
 read the relevant crate's `src/main.rs` for CLI surface, then dive

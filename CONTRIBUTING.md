@@ -19,11 +19,11 @@ non-trivial before investing significant effort.
 ### Building the WASM decoder
 
 ```bash
-wasm-pack build zmbc-server
+wasm-pack build zmbc-decoder-wasm
 ```
 
-Builds the `zmbc-server` crate as a `.wasm` binary consumed by the Vite +
-TypeScript web players in `zmbc-web-player-simple/` and `zmbc-web-player/`.
+Builds the `zmbc-decoder-wasm` crate as a `.wasm` binary consumed by the Vite +
+TypeScript web players in `zmbc-web-player/` and `zmbc-web-player/`.
 
 ### Pre-commit hooks
 

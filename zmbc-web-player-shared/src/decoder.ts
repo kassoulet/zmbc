@@ -1,4 +1,4 @@
-/// <reference path="./zmbc-server-shim.d.ts" />
+/// <reference path="./zmbc-decoder-wasm-shim.d.ts" />
 
 /**
  * Wasm decoder wrapper — loads .zmbc and decodes frames via stateful API.
@@ -545,7 +545,7 @@ export class Decoder {
    */
   async initWasm(moduleOrPath?: RequestInfo | ArrayBuffer | WebAssembly.Module): Promise<void> {
     if (this.wasm) return;
-    const mod: WasmModule = await import("zmbc-server");
+    const mod: WasmModule = await import("zmbc-decoder-wasm");
     if (moduleOrPath instanceof WebAssembly.Module) {
       // Synchronous initialisation avoids a V8/Node bug where async
       // instantiation from a Buffer/ArrayBuffer can misconfigure the
@@ -880,7 +880,7 @@ export class Decoder {
   }
 }
 
-type WasmModule = typeof import("zmbc-server");
+type WasmModule = typeof import("zmbc-decoder-wasm");
 
 function bppFromPixelFormat(pixel_format: number): number {
   switch (pixel_format) {

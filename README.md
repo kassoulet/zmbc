@@ -180,7 +180,7 @@ cargo build --release --workspace
 | `zmbc-encoder` | `target/release/zmbc-encoder` |
 | `zmbc-player` | `target/release/zmbc-player` |
 | `zmbc-inspect` | `target/release/zmbc-inspect` |
-| `zmbc-server` | `.wasm` only (built via `wasm-pack`) |
+| `zmbc-decoder-wasm` | `.wasm` only (built via `wasm-pack`) |
 
 ### Encode & play
 
@@ -295,7 +295,7 @@ All three take `-n/--frames` and `--select largest|spaced`
 
 ### Web players
 
-`zmbc-server` compiles the decoder to `wasm32-unknown-unknown` via
+`zmbc-decoder-wasm` compiles the decoder to `wasm32-unknown-unknown` via
 `wasm-bindgen`, exposing a stateful `ZmbcWasmDecoder` that stays warm
 across range-requested GOP decodes. Both browser shells stream `.zmbc`
 files over `Content-Range` — trailer → footer index → nearest prior
@@ -304,7 +304,7 @@ keyframe → forward decode — so the full file is never downloaded:
 - **`zmbc-web-player/`** — browse-and-watch experience: a
   `manifest.json`-driven landing page renders each capture as a card;
   clicking opens a deep-linkable `#/watch?url=...` player.
-- **`zmbc-web-player-simple/`** — the minimal single-file player.
+- **`zmbc-web-player/`** — the minimal single-file player.
 - **`zmbc-web-player-shared/`** — the shared TypeScript decoder /
   renderer / shaders library both shells consume (all format fields,
   including bpp, are derived from the `.zmbc` header).
@@ -335,9 +335,9 @@ Matroska (AVI cannot carry FLAC).
 | `zmbc-encoder` | CLI transcoder: `pack` / `info` / `verify` |
 | `zmbc-player` | Desktop player (`egui`/`eframe`) |
 | `zmbc-inspect` | Analyzer for `.zmbc` and legacy ZMBV-in-AVI |
-| `zmbc-server` | `wasm-bindgen` browser decoder bindings |
+| `zmbc-decoder-wasm` | `wasm-bindgen` browser decoder bindings |
 | `zmbc-web-player` | Browse-and-watch web shell (Vite + TypeScript) |
-| `zmbc-web-player-simple` | Minimal web shell |
+| `zmbc-web-player` | Minimal web shell |
 | `zmbc-web-player-shared` | Shared TS decoder/renderer library |
 
 ## Documentation

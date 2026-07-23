@@ -1,56 +1,8 @@
-/* Theme tokens. Default to dark; <html data-theme="light"> flips to light via the override block below. */
-:root {
-  --bg: #0a0a0a;
-  --bg-elevated: #111111;
-  --bg-card: #1a1a1a;
-  --bg-input: #1a1a1a;
-  --border: #333333;
-  --border-soft: #222222;
-  --text: #cccccc;
-  --text-bright: #eeeeee;
-  --text-muted: #888888;
-  --accent: #4a9;          /* shorthand for #44aa99 */
-  --accent-hover: #5bba8b;
-  --error: #c44;
-  --playlist-active-bg: #1a2a1a;
-}
+/* Simple player styles (self-contained, uses IDs unique to #app.simple-player). */
 
-:root[data-theme="light"] {
-  --bg: #fafafa;
-  --bg-elevated: #f0f0f0;
-  --bg-card: #ffffff;
-  --bg-input: #ffffff;
-  --border: #d0d0d0;
-  --border-soft: #e0e0e0;
-  --text: #1a1a1a;
-  --text-bright: #000000;
-  --text-muted: #666666;
-  --accent: #2a6e60;       /* darkened from #4a9 for WCAG AA contrast on white (~5.7:1) */
-  --accent-hover: #1a5547;
-  --error: #c44;
-  --playlist-active-bg: #e0f0e8;
-}
 
-* { margin: 0; padding: 0; box-sizing: border-box; }
 
-body {
-  background: var(--bg);
-  color: var(--text);
-  font-family: 'Courier New', monospace;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  min-height: 100vh;
-  overflow: hidden;
-}
 
-#app {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  width: 100%;
-  max-width: 1024px;
-}
 
 #viewport {
   width: 100%;
@@ -61,7 +13,7 @@ body {
   position: relative;
 }
 
-canvas {
+  #app.simple-player canvas {
   display: block;
   image-rendering: pixelated;
 }
@@ -80,7 +32,7 @@ canvas {
   margin-bottom: 6px;
 }
 
-button {
+  #app.simple-player button {
   background: var(--bg-card);
   color: var(--text-bright);
   border: 1px solid var(--border);
@@ -89,8 +41,8 @@ button {
   font-family: inherit;
   font-size: 13px;
 }
-button:hover { background: var(--bg-elevated); }
-button:active { background: var(--border); }
+  #app.simple-player button:hover { background: var(--bg-elevated); }
+  #app.simple-player button:active { background: var(--border); }
 
 #btn-theme {
   font-size: 16px;
@@ -98,7 +50,7 @@ button:active { background: var(--border); }
   line-height: 1;
 }
 
-input[type="range"] {
+  #app.simple-player input[type="range"] {
   flex: 1;
   accent-color: var(--accent);
 }

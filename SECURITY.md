@@ -35,7 +35,7 @@ Do **not** report security vulnerabilities via public GitHub issues.
 The following are **in scope**:
 - Buffer overflows, OOM crashes, or panics triggered by malformed `.zmbc`
   files
-- Unsafe code or memory safety issues in `zmbc-core`, `zmbc-server`, or
+- Unsafe code or memory safety issues in `zmbc-core`, `zmbc-decoder-wasm`, or
   the wasm decoder
 - Remote code execution vectors in the decoder or encoder
 - Audio or video payloads that cause excessive resource consumption (CPU,

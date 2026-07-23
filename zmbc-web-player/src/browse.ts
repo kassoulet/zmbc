@@ -63,7 +63,8 @@ export function renderBrowse(container: HTMLElement): void {
         <div class="browse-header-top">
           <h1>zmbv.tv</h1>
           <nav class="browse-nav">
-            <a href="#/encode" class="nav-link" id="nav-encode">⚡ Encode</a>
+            <a href="#/player" class="nav-link">▶ Player</a>
+            <a href="#/encode" class="nav-link">⚡ Encode</a>
           </nav>
         </div>
         <p class="tagline">Browse & watch pixel-perfect captures</p>

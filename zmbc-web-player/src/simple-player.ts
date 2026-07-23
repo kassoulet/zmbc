@@ -1,3 +1,4 @@
+import "./simple-player.css";
 /**
  * zmbv.tv web player — state machine tying the decoder, renderer, and UI.
  */
@@ -8,7 +9,6 @@ import { CRTPreset } from "zmbc-web-player-shared/shaders";
 import { AudioPlayer } from "zmbc-web-player-shared/audio";
 import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
 import JSZip from "jszip";
-import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { PlayerStats } from "zmbc-web-player-shared/player-stats";
 
 // ── Playlist types ──────────────────────────────────────────────────────
@@ -58,8 +58,10 @@ export class Player {
   private playlistEl: HTMLElement;
   private btnClearPlaylist: HTMLButtonElement;
   private btnExportPng: HTMLButtonElement;
-  private btnTheme: HTMLButtonElement;
   private stats: PlayerStats;
+
+  /** Bound keydown handler so we can remove it on destroy. */
+  private boundKeydown: (e: KeyboardEvent) => void;
 
   constructor() {
     const canvas = document.getElementById("canvas") as HTMLCanvasElement;
@@ -80,14 +82,13 @@ export class Player {
     this.playlistEl = document.getElementById("playlist-items") as HTMLElement;
     this.btnClearPlaylist = document.getElementById("btn-clear-playlist") as HTMLButtonElement;
     this.btnExportPng = document.getElementById("btn-export-png") as HTMLButtonElement;
-    this.btnTheme = document.getElementById("btn-theme") as HTMLButtonElement;
     this.stats = new PlayerStats({ parent: document.getElementById("app")! });
+    this.boundKeydown = this.makeKeydownHandler();
 
     this.bindEvents();
     window.addEventListener("resize", () => this.renderer.resize());
     this.bindDragDrop();
     this.renderPlaylist();
-    this.updateThemeButton();
   }
 
   // ── events ────────────────────────────────────────────────────────────
@@ -156,25 +157,13 @@ export class Player {
       this.exportPngSequence();
     });
 
-    this.btnTheme.addEventListener("click", () => {
-      toggleTheme();
-      this.updateThemeButton();
-    });
-
     this.selCrt.addEventListener("change", () => {
       this.renderer.crtPreset = this.selCrt.value as CRTPreset;
       this.showFrame(this.currentFrame);
     });
 
     // Keyboard shortcuts
-    document.addEventListener("keydown", (e) => {
-      const max = this.decoder.frameCount;
-      switch (e.key) {
-        case " ": e.preventDefault(); this.togglePlay(); break;
-        case "ArrowRight": this.playing = false; this.updatePlayButton(); this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1)); break;
-        case "ArrowLeft": this.playing = false; this.updatePlayButton(); this.seekTo(Math.max(0, this.currentFrame - 1)); break;
-      }
-    });
+    document.addEventListener("keydown", this.boundKeydown);
   }
 
   // ── drag-and-drop ──────────────────────────────────────────────────
@@ -602,9 +591,31 @@ export class Player {
   private setStatus(msg: string): void {
     this.statusText.textContent = msg;
   }
-  /** Reflect the current theme on the toolbar button: show the icon for
-   *  the OPPOSITE theme (target-state convention — sun means "click to go to light"). */
-  private updateThemeButton(): void {
-    this.btnTheme.textContent = getCurrentTheme() === "dark" ? "☀" : "🌙";
+
+  /**
+   * Create a bound keydown handler for keyboard shortcuts.
+   * Stored separately so it can be removed in destroy().
+   */
+  private makeKeydownHandler(): (e: KeyboardEvent) => void {
+    return (e: KeyboardEvent) => {
+      const max = this.decoder.frameCount;
+      switch (e.key) {
+        case " ": e.preventDefault(); this.togglePlay(); break;
+        case "ArrowRight": this.playing = false; this.updatePlayButton(); this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1)); break;
+        case "ArrowLeft": this.playing = false; this.updatePlayButton(); this.seekTo(Math.max(0, this.currentFrame - 1)); break;
+      }
+    };
+  }
+
+  /**
+   * Clean up animation frames, audio, and event listeners before the player
+   * is removed from the DOM by a route change. Called from main.ts.
+   */
+  destroy(): void {
+    this.playing = false;
+    cancelAnimationFrame(this.animId);
+    this.stats?.destroy();
+    this.stats = null as any;
+    document.removeEventListener("keydown", this.boundKeydown);
   }
 }

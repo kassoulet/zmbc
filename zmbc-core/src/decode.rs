@@ -3098,7 +3098,7 @@ mod tests {
         // walking multiple GOPs sequentially through ONE persistent
         // `ZmbzDecoder` with a fresh `GopStreamDecoder::new` per GOP.
         // This is exactly what `zmbc-player/src/cache.rs` and
-        // `zmbc-server/src/decoder.rs` do on every frame iteration:
+        // `zmbc-decoder-wasm/src/decoder.rs` do on every frame iteration:
         // decoder state (prev_frame / palette / have_keyframe) carries
         // across GOP boundaries the same way `raw_to_rgba` output does
         // at the tail of each delta walk. The single-GOP parity tests
@@ -3226,7 +3226,7 @@ mod tests {
         // Single `ZmbzDecoder` walks the same 3 GOPs via
         // `GopStreamDecoder::new(&mut dec_b, ...)` per GOP — exactly
         // the production call pattern in
-        // `zmbc-server/src/decoder.rs::*::try_next` and
+        // `zmbc-decoder-wasm/src/decoder.rs::*::try_next` and
         // `zmbc-player/src/cache.rs::warm_cache_for_gop`. State carries
         // across GOP boundaries because `dec_b` is borrowed by each
         // fresh `GopStreamDecoder`.

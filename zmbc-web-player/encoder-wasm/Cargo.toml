@@ -1,0 +1,22 @@
+[package]
+name = "zmbc-web-encoder"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2021"
+description = "WASM encoder: AVI (ZMBV) → .zmbc conversion in the browser"
+rust-version = "1.97.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zmbc-core = { path = "../../zmbc-core" }
+wasm-bindgen = "0.2"
+flate2 = "1"
+byteorder = "1.5"
+flacenc = "0.5.1"
+zstd = { version = "0.13", features = ["wasm"] }
+js-sys = "0.3"
+
+[package.metadata.docs.rs]
+default-target = "wasm32-unknown-unknown"

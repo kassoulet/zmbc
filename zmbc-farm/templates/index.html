@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block content %}
-<div id="main-content">
+<div id="main-content"
+     hx-get="/" hx-trigger="every 5s"
+     hx-select="#main-content" hx-target="#main-content"
+     hx-swap="innerHTML">
   {% if pending_meta and pending_meta > 0 %}
   <div class="alert alert-warning d-flex justify-content-between align-items-center">
     <span>

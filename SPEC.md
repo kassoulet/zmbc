@@ -145,8 +145,8 @@ by workspace audit — every crate compiles without any `unsafe` usage).
 
 | Dependency | Where used | Purpose |
 |---|---|---|
-| `wasm-pack` ≥ 0.12 | `zmbc-server` build | Compile Rust → `.wasm` for browser player |
-| `node` ≥ 18, `npm` | `zmbc-web-player-simple/`, `zmbc-web-player/` | TypeScript build, Vite dev server |
+| `wasm-pack` ≥ 0.12 | `zmbc-decoder-wasm` build | Compile Rust → `.wasm` for browser player |
+| `node` ≥ 18, `npm` | `zmbc-web-player/`, `zmbc-web-player/` | TypeScript build, Vite dev server |
 
 **Rust dependencies:** All audio/video processing is in-process via
 pure-Rust crates (`flacenc` for FLAC encode, `claxon` for FLAC decode,
@@ -281,7 +281,7 @@ paths and assert every yielded `pixels` buffer matches byte-for-byte:
   — 3 GOPs sequential through ONE persistent `ZmbzDecoder` per
   path with state carrying across boundaries — fences the actual
   production call pattern used by `zmbc-player/src/cache.rs` and
-  `zmbc-server/src/decoder.rs`.
+  `zmbc-decoder-wasm/src/decoder.rs`.
 - `gop_stream_decoder_byte_parity_xrgb8888_planar_no_sub_filter` —
   XRGB8888 planar on a clean body buffer (independent of the
   `_sub_filter` test; exercises `deplanarize_pixels` without

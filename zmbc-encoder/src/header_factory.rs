@@ -21,7 +21,7 @@
 //!
 //! Lives in the library target (`lib.rs`) so zmbc-encoder's own
 //! production paths AND cross-crate integration tests in
-//! `zmbc-server` / `zmbc-core` can route through the same factory
+//! `zmbc-decoder-wasm` / `zmbc-core` can route through the same factory
 //! (see those crates' `[dev-dependencies] zmbc-encoder = { workspace
 //! = true }` declarations).
 
@@ -65,7 +65,7 @@ pub const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 ///   `write_zmbc_reencode`, `streaming::run_encode_from_video`) pass
 ///   the `per_gop_time_audio` CLI flag uniformly to both `per_gop_*`
 ///   booleans since these flags travel together at the spec level.
-/// - WASM bound tests (cross-crate from `zmbc-server`) set `false`/
+/// - WASM bound tests (cross-crate from `zmbc-decoder-wasm`) set `false`/
 ///   for both since the wire-format fixtures don't exercise §6.35.
 /// - The wire-conformance test in `main.rs:5527` exercises the
 ///   `with_per_gop_audio(true)` only path with `with_per_gop_framerate(false)` —

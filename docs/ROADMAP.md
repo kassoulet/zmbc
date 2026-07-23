@@ -31,6 +31,27 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## Recently Landed (Audit Trail)
 
+- `[current]:` **Repo reorg (2026-07-22):** Four structural proposals from the
+  architecture review implemented:
+  
+  **①  → ** — renamed the wasm-bindgen decoder
+  crate so new contributors don't confuse it for an HTTP service. Directory
+  renamed, Cargo.toml/workspace members updated, all TS imports + vite aliases
+  + package.json deps + CI + docs refreshed across the workspace.
+  
+  **③ Simple player merged into gallery** —  deleted.
+   → ,  route added
+  to the hash router with inline HTML template, CSS scoped under .
+  Test fixtures preserved in .
+  
+  **④ Encoder moved into web player tree** —  →
+  . Cargo.toml path updated, wasm-pack build
+  scripts pointed at the new location.
+  
+  **⑤ Workspace exclusion** —  removed from workspace
+  members (wasm32-only crate).
+  
+
 *Kept here for historical context previously tracked in TASKS.md. **Old § IDs
 preserved on purpose** — search-by-commit and blame must remain stable.*
 
@@ -157,7 +178,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   `GopStreamDecoder::new(...)` + a `try_next()` loop internally, so
   the legacy `decode_frame` / `decode_range` wasm exports get the
   streaming path transitively. All 9 direct call sites across the
-  workspace (`zmbc-server/src/decoder.rs` ×3, `zmbc-player/src/{app,
+  workspace (`zmbc-decoder-wasm/src/decoder.rs` ×3, `zmbc-player/src/{app,
   main}.rs` ×3, `zmbc-inspect/src/main.rs` ×2,
   `zmbc-core/benches/codec_bench.rs` ×1) updated. Player seek/retreat
   hardened with an explicit `out-of-range` error message in
@@ -203,7 +224,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   - `b95f983 test(core): multi-GOP streaming decoder byte-parity
     fence — sequential decoder-state carry over 3 GOPs` — fences the
     actual production call pattern used by `zmbc-player/src/cache.rs`
-    and `zmbc-server/src/decoder.rs` (1 persistent `ZmbzDecoder` per
+    and `zmbc-decoder-wasm/src/decoder.rs` (1 persistent `ZmbzDecoder` per
     path, fresh `GopStreamDecoder::new` per GOP, state carries across
     boundaries).
   - `9952489 chore(fmt): cargo fmt --all — fix pre-existing fmt drift
@@ -420,7 +441,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   updated for 32/47-byte reachable lead-in sizes.
 - `[current]:` **§6.11 web-player dedup landed:** Extracted `AudioPlayer`,
   `escapeHtml`, `gopAudioOffset` to `zmbc-web-player-shared/`. Dropped inline
-  copies from `zmbc-web-player-simple/` + `zmbc-web-player/`. tsc --noEmit
+  copies from `zmbc-web-player/` + `zmbc-web-player/`. tsc --noEmit
   clean; vitest passes.
 - `[current]:` **§6.15 Inner-ZMBV chunk header SKIP bit shipped:** New
   `INNER_FLAG_SKIP_FRAME = 0x08` on per-delta chunks. 1-byte skip-frame deltas
@@ -432,7 +453,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   320×200, corrupting all XRGB8888/xtal_004 round-trips.
 - `[current]:` **§6.20 / §6.23 / §6.24 / §6.25 / §6.26 / §6.27 / §6.28 / §6.29:**
   Project-license files, .gitattributes + SECURITY.md, cargo-audit +
-  cargo-deny in CI, zmbc-player/src/main.rs split, zmbc-server/lib.rs split,
+  cargo-deny in CI, zmbc-player/src/main.rs split, zmbc-decoder-wasm/lib.rs split,
   panic-path hardening, README polish, MSRV policy (1.97.0).
 - `[current]:` **Format audit — header reorder (2026-07-16, `563ef95` / `4eace21`):**
   `AudioBitsPerSample` moved from `0x1F` to `0x0E`, grouping all audio fields
@@ -729,7 +750,7 @@ correctness).
 complete for all practical playback scenarios:
 
 **What's done:**
-- `zmbc-server/src/decoder.rs` — `cached_target`, `cached_seq`,
+- `zmbc-decoder-wasm/src/decoder.rs` — `cached_target`, `cached_seq`,
   `cached_pixels: Vec<u8>`, `cache_seq` fields implementing
   epoch-based cache invalidation.
 - `decode_frame` returns `Uint8Array::view` (zero-copy) on cache hit
@@ -888,7 +909,7 @@ by K=240 design).
 
 **Status:** [x] closed — committed `1d809e8`. The `zmbc-web-player/src/watch.ts` player now uses `decodeFrameAt()` for per-GOP dim propagation. All other pieces (WASM decoder `last_gop_width`/`last_gop_height`, `DecodedFrameAt` interface, `decodeFrameAt()` method, simple-player migration, 2 regression tests) were already in place — see closure narrative on the diff.
 The regression test `Decoder multi-resolution playback (
-regression)` in `zmbc-web-player-simple/src/decoder.test.ts`
+regression)` in `zmbc-web-player/src/decoder.test.ts`
 correctly documents today's broken behaviour by asserting
 `decodeFrame(1).length !== header.width × header.height × bpp` for a
 2-GOP multi-res fixture. Pure in-repo work; no external blockers.
@@ -925,7 +946,7 @@ audio: Uint8Array | null, audioStartFrame: number }>` bundled record;
 `decodeFrame` continues to return `Promise<Uint8Array>` for backward
 compatibility (additive). The TS-side contract is pinned by 2 new
 tests in
-`zmbc-web-player-simple/src/decoder.test.ts::Decoder.decodeFrameAt`,
+`zmbc-web-player/src/decoder.test.ts::Decoder.decodeFrameAt`,
 asserting per-GOP `width × height` for input-A (32×32) GOP 1 and
 input-B (16×16) GOP 2.
 
@@ -1062,7 +1083,7 @@ parameters — also correct.
 
 **Concrete code-areas.** Working tree on
 `feature/webplayer-multires-per-frame-dims` already drafts:
-- `zmbc-server/src/decoder.rs` — add `last_gop_width: u16` /
+- `zmbc-decoder-wasm/src/decoder.rs` — add `last_gop_width: u16` /
   `last_gop_height: u16` to `ZmbcWasmDecoder` struct, expose via
   `#[wasm_bindgen(getter)]`, populate in `decode_frame_block`'s
   `ContainerBlock::Gop` arm from `g.gop_width/gop_height`, and in
@@ -1081,7 +1102,7 @@ parameters — also correct.
   already reallocates GPU memory under the same texture handle when
   the dimensions differ; the cache fields are explicit
   per-frame-dim bookkeeping rather than a behaviour change.
-- `zmbc-web-player-simple/src/player.ts:496` — switch `showFrame`
+- `zmbc-web-player/src/player.ts:496` — switch `showFrame`
   from `await decoder.decodeFrame(index)` to
   `await decoder.decodeFrameAt(index)`, and replace
   `renderer.uploadFrame(pixels, this.header.width, this.header.height)`
@@ -1103,7 +1124,7 @@ surface API alone won't make the existing regression test
 pass.
 
 **Test gates.**
-- `zmbc-web-player-simple/tests/fixtures/multi_res_2gops.zmbc`
+- `zmbc-web-player/tests/fixtures/multi_res_2gops.zmbc`
   (604 bytes, 2 GOPs: 32×32 GOP 1 + 16×16 GOP 2) generated via the
   existing `ffmpeg testsrc` + `cargo run -p zmbc-encoder pack
   --from-video a.mkv --from-video b.mkv --multi-res` flow (already on
@@ -1115,8 +1136,8 @@ pass.
 - `Decoder.decodeFrameAt` describe
   block (2 tests) locks the post-fix TS shape contract.
 - `tsc --noEmit` clean on both `zmbc-web-player-shared/` and
-  `zmbc-web-player-simple/`.
-- `pnpm build` clean on `zmbc-web-player-simple/`.
+  `zmbc-web-player/`.
+- `pnpm build` clean on `zmbc-web-player/`.
 
 **Cross-ref.** §6.32 (`--multi-res` plumbing — the encoder path that
 produces multi-res artifacts); §6.34 (per-GOP dim storage on the
@@ -1141,7 +1162,7 @@ safe to scope down or drop if too-low-value.
 **Status:** [ ] open — Priority: Low — explicitly deferred per user direction.
 The migration scope (211 `eprintln!` sites across `zmbc-player`,
 `zmbc-encoder`, `zmbc-encoder/tests`, `zmbc-core/tests`, `zmbc-inspect`,
-`zmbc-server`, plus conformance / pal8 round-trip tests) was flagged as too
+`zmbc-decoder-wasm`, plus conformance / pal8 round-trip tests) was flagged as too
 wide for the current release. The call remains in the ROADMAP until the
 player gains a proper release workflow.
 
@@ -1196,7 +1217,7 @@ Four pieces, treated as one entry because they ship together:
   Wasm decode → WebGL render.
 
 The web-player pipeline is shipped but the live deployment
-(`zmbc-web-player-simple/` → Cloudflare Pages) is gated on accounts.
+(`zmbc-web-player/` → Cloudflare Pages) is gated on accounts.
 
 Cross-references: (giscus is client-side and works with any static
 host; no additional infra needed beyond what §B.2 already provides);

@@ -48,7 +48,7 @@ dependencies are transitive to all consumers unless otherwise noted.
 | [`opus`](https://crates.io/crates/opus) | 0.3 | Opus decode — decompresses per-GOP `gop_audio_payload` to PCM for audio output. *Also a dev-dep of zmbc-encoder.* |
 | `png` | 0.17 | PNG screenshot export (`ZMBC_PLAYER_SCREENSHOT=1`). |
 
-### zmbc-server (wasm)
+### zmbc-decoder-wasm (wasm)
 
 | Crate | Version | Purpose |
 |---|---|---|
@@ -77,11 +77,11 @@ These are not linked in release builds.
 |---|---|---|---|
 | `claxon` | 0.4 | zmbc-core (dev) | FLAC decode in `flac_audio_pipeline_round_trip.rs` integration test. |
 | `flacenc` | 0.5.1 | zmbc-core (dev) | FLAC encode in `multi_gop_flac_audio_slices.rs` integration test. |
-| `flate2` | 1 | zmbc-core (dev), zmbc-server (dev) | zlib compress for test fixture synthesis. |
+| `flate2` | 1 | zmbc-core (dev), zmbc-decoder-wasm (dev) | zlib compress for test fixture synthesis. |
 | `zstd` | 0.13 | zmbc-core (dev) | Zstd compress for test fixture synthesis. |
 | `opus` | 0.3 | zmbc-encoder (dev) | Opus decode in e2e audio pipeline test. |
-| [`wasm-bindgen-test`](https://crates.io/crates/wasm-bindgen-test) | 0.3 | zmbc-server (dev) | Running Rust tests under a Node.js wasm runtime. |
-| [`jszip`](https://crates.io/crates/jszip) | 3.10.1 | zmbc-web-player-simple (npm dev) | Used in vitest tests for binary fixture handling. |
+| [`wasm-bindgen-test`](https://crates.io/crates/wasm-bindgen-test) | 0.3 | zmbc-decoder-wasm (dev) | Running Rust tests under a Node.js wasm runtime. |
+| [`jszip`](https://crates.io/crates/jszip) | 3.10.1 | zmbc-web-player (npm dev) | Used in vitest tests for binary fixture handling. |
 
 ---
 
@@ -108,8 +108,8 @@ ffprobe -version >/dev/null                  # must exit 0
 |---|---|---|---|
 | **Rust toolchain** | All crates | `1.97.0` (pinned in [`rust-toolchain.toml`](../rust-toolchain.toml)) | Compiles all Rust crates. Managed via `rustup`. |
 | **Cargo** | All crates | Shipped with Rust toolchain | Build system for all Rust code. |
-| **`wasm-pack`** | zmbc-server (wasm) | ≥ 0.12 | Builds zmbc-server to `wasm32-unknown-unknown` for the web player. |
-| **Node.js** | zmbc-web-player-simple, zmbc-web-player | ≥ 18 | Runs the Vite dev server and builds the TypeScript web shells. |
+| **`wasm-pack`** | zmbc-decoder-wasm (wasm) | ≥ 0.12 | Builds zmbc-decoder-wasm to `wasm32-unknown-unknown` for the web player. |
+| **Node.js** | zmbc-web-player, zmbc-web-player | ≥ 18 | Runs the Vite dev server and builds the TypeScript web shells. |
 | **npm** | Web players | Shipped with Node.js | Installs npm dependencies for the web shells. |
 
 ---
@@ -122,7 +122,7 @@ These are internal workspace packages (not third-party):
 
 | Package | Location | Type |
 |---|---|---|
-| `zmbc-server` | `zmbc-web-player-simple/pkg` | Compiled wasm + JS bindings |
+| `zmbc-decoder-wasm` | `zmbc-web-player/pkg` | Compiled wasm + JS bindings |
 | `zmbc-web-player-shared` | `zmbc-web-player-shared/` | Shared TypeScript modules (decoder, renderer, shaders, audio, theme, dom) |
 
 ### Dev / build tools
@@ -134,7 +134,7 @@ These are internal workspace packages (not third-party):
 | [`vitest`](https://www.npmjs.com/package/vitest) | ^4.1 | Web players | Unit test runner for TypeScript modules. |
 | [`@types/node`](https://www.npmjs.com/package/@types/node) | ^26.1 | Web players | TypeScript type definitions for Node.js APIs (used in vitest environment). |
 | [`jsdom`](https://www.npmjs.com/package/jsdom) | ^29.1 | zmbc-web-player-shared | DOM environment for vitest (needed by `theme.test.ts`). |
-| [`jszip`](https://www.npmjs.com/package/jszip) | ^3.10 | zmbc-web-player-simple | Binary fixture handling in vitest tests. |
+| [`jszip`](https://www.npmjs.com/package/jszip) | ^3.10 | zmbc-web-player | Binary fixture handling in vitest tests. |
 
 ---
 

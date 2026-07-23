@@ -11,27 +11,99 @@ import { router, navigate } from "./router";
 import { renderBrowse } from "./browse";
 import { renderWatch } from "./watch";
 import { renderEncode } from "./encode";
+import { Player } from "./simple-player";
 import { toggleTheme, getCurrentTheme, onThemeChange } from "zmbc-web-player-shared/theme";
+
+/** Track the active simple-player instance for cleanup on route change. */
+let activeSimplePlayer: Player | null = null;
+
+const SIMPLE_PLAYER_HTML = `
+  <div id="viewport">
+    <canvas id="canvas"></canvas>
+    <div id="drop-zone">
+      <div id="drop-icon">⬇</div>
+      <div>Drop .zmbc file here</div>
+    </div>
+  </div>
+  <div id="controls">
+    <div id="control-bar">
+      <button id="btn-play">▶ Play</button>
+      <button id="btn-prev">◀</button>
+      <button id="btn-next">▶</button>
+      <input type="range" id="scrubber" min="0" max="100" value="0" />
+      <span id="frame-info">Frame 0 / 0</span>
+      <span id="res-info"></span>
+    </div>
+    <div id="status">
+      <span id="status-text">Drop a .zmbc file or load via URL</span>
+    </div>
+    <div id="load-section">
+      <input type="file" id="file-input" accept=".zmbc" multiple />
+      <label for="file-input" id="file-label">Choose .zmbc file</label>
+      <input type="text" id="url-input" placeholder="https://example.com/demo.zmbc" />
+      <button id="btn-load-url">Load URL</button>
+      <button id="btn-export-png" title="Export all frames as ZIP of PNGs">📦 Export PNGs</button>
+      <label class="crt-label" for="sel-crt">CRT:</label>
+      <select id="sel-crt">
+        <option value="off">Off</option>
+        <option value="scanline">Scanlines</option>
+        <option value="shadow-mask">Shadow Mask</option>
+        <option value="aperture-grille">Aperture Grille</option>
+        <option value="phosphor-rgb">Phosphor RGB</option>
+      </select>
+    </div>
+  </div>
+  <div id="playlist">
+    <div id="playlist-header">
+      <span>Playlist</span>
+      <button id="btn-clear-playlist" title="Clear playlist">✕</button>
+    </div>
+    <div id="playlist-items"></div>
+  </div>
+`;
 
 const app = document.getElementById("app");
 if (!app) {
   throw new Error("#app root element not found");
 }
 
+/** Render the standalone simple-player view (playlist, drag-drop, PNG export). */
+function renderSimplePlayer(): void {
+  app.innerHTML = SIMPLE_PLAYER_HTML;
+  app.className = "simple-player";
+  // The Player constructor grabs DOM elements by ID from the template above.
+  activeSimplePlayer = new Player();
+}
+
+/** Clean up the active simple-player instance before navigating away. */
+function destroySimplePlayer(): void {
+  if (activeSimplePlayer) {
+    activeSimplePlayer.destroy();
+    activeSimplePlayer = null;
+  }
+}
+
 router.onRoute((path, query) => {
+  destroySimplePlayer();
   app.innerHTML = "";
+  app.className = "";
   if (path === "/watch") {
     const url = query.get("url");
     if (!url) {
       renderBrowse(app);
       return;
     }
+    app.classList.add("watch");
     renderWatch(app, url);
   } else if (path === "/encode") {
+    app.classList.add("encode-page");
     renderEncode(app).catch((e) => {
       app.innerHTML = `<div class="encode-page"><div class="encode-status error">Error: ${e.message}</div></div>`;
     });
+  } else if (path === "/player") {
+    renderSimplePlayer();
   } else {
+    app.classList.add("browse");
     renderBrowse(app);
   }
 });

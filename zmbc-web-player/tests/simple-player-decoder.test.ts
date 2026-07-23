@@ -25,7 +25,7 @@ describe("Decoder GOP decoding", () => {
     // Tests use the dev wasm build (pkg-dev) to work around a Node/V8
     // issue with release-optimized wasm-bindgen externref tables.
     const wasmPath = fileURLToPath(
-      new URL("../pkg-dev/zmbc_server_bg.wasm", import.meta.url),
+      new URL("../pkg-dev/zmbc_decoder_wasm_bg.wasm", import.meta.url),
     );
     // Compile the module synchronously to avoid a V8/Node bug where async
     // instantiation from a Buffer/ArrayBuffer can misconfigure the externref
@@ -443,7 +443,7 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
 
 // ── multi-resolution .zmbc playback regression test ─────────────
 //
-// zmbc-web-player-simple silently mis-renders variable-resolution
+// zmbc-web-player silently mis-renders variable-resolution
 // .zmbc files because the player + decoder + renderer all hard-code
 // `header.width × header.height`. Per-GOP dimensions are present in
 // the wire format (ROADMAP §6.34: gop_width / gop_height in the
@@ -470,7 +470,7 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
 describe("Decoder multi-resolution playback", () => {
   it("decodeFrame on a frame from the 2nd GOP yields correct per-GOP buffer size, not header.max", async () => {
     const wasmPath = fileURLToPath(
-      new URL("../pkg-dev/zmbc_server_bg.wasm", import.meta.url),
+      new URL("../pkg-dev/zmbc_decoder_wasm_bg.wasm", import.meta.url),
     );
     // Synchronous Module compile works around the V8/Node externref-table
     // grow bug that fires under async instantiation from a Buffer source.
@@ -534,7 +534,7 @@ describe("Decoder multi-resolution playback", () => {
 describe("Decoder.decodeFrameAt", () => {
   it("returns per-GOP width/height for each frame in a 2-GOP multi-res fixture", async () => {
     const wasmPath = fileURLToPath(
-      new URL("../pkg-dev/zmbc_server_bg.wasm", import.meta.url),
+      new URL("../pkg-dev/zmbc_decoder_wasm_bg.wasm", import.meta.url),
     );
     const wasmModule = new WebAssembly.Module(readFileSync(wasmPath));
 
@@ -574,7 +574,7 @@ describe("Decoder.decodeFrameAt", () => {
 
   it("exposes lastGopWidth / lastGopHeight accessors matching the bundled shape", async () => {
     const wasmPath = fileURLToPath(
-      new URL("../pkg-dev/zmbc_server_bg.wasm", import.meta.url),
+      new URL("../pkg-dev/zmbc_decoder_wasm_bg.wasm", import.meta.url),
     );
     const wasmModule = new WebAssembly.Module(readFileSync(wasmPath));
 

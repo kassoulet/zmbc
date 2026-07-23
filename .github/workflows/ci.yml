@@ -159,7 +159,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Install wasm-pack and wasm32 target for wasm-bindgen-test
-        # T.5a: Close the wasm-bindgen-test CI gap. The zmbc-server
+        # T.5a: Close the wasm-bindgen-test CI gap. The zmbc-decoder-wasm
         # crate has a comprehensive wasm_tests module (streaming
         # decoder edge cases, multi-GOP frame-walk regression tests,
         # no-buffer sequential-decode panic guards) guarded by
@@ -172,8 +172,8 @@ jobs:
             | sh -s -- -f -v 0.13.1
           rustup target add wasm32-unknown-unknown
 
-      - name: Run wasm-bindgen-test (zmbc-server)
-        working-directory: zmbc-server
+      - name: Run wasm-bindgen-test (zmbc-decoder-wasm)
+        working-directory: zmbc-decoder-wasm
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           wasm-pack test --node
@@ -213,11 +213,11 @@ jobs:
             -- --ignored --nocapture
 
   web:
-    name: zmbc-web-player-simple (tsc + build)
+    name: zmbc-web-player (tsc + build)
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: zmbc-web-player-simple
+        working-directory: zmbc-web-player
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -227,7 +227,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: zmbc-web-player-simple/package-lock.json
+          cache-dependency-path: zmbc-web-player/package-lock.json
 
       - name: Install dependencies
         run: npm ci
