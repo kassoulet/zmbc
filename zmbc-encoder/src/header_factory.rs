@@ -118,7 +118,6 @@ pub fn build_header(
         flags,
         audio_bits_per_sample: if has_audio { AUDIO_BITS_PER_SAMPLE } else { 0 },
         display_aspect_ratio: auto_detect_par(width, height),
-        metadata_size: 0,
     }
 }
 

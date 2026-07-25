@@ -47,7 +47,6 @@ fn render_report_html_full_layout_round_trips() {
             mean_df_size_bytes: None,
             per_gop_stats: vec![],
             display_aspect_ratio: zmbc_core::PAR_SQUARE,
-            metadata_size: 0,
             memory_estimate: None,
         },
         conversion: ConversionStats {
@@ -840,7 +839,6 @@ fn make_full_layout_ctx() -> ReportContext {
             mean_df_size_bytes: None,
             per_gop_stats: vec![],
             display_aspect_ratio: zmbc_core::PAR_SQUARE,
-            metadata_size: 0,
             memory_estimate: None,
         },
         conversion: ConversionStats {

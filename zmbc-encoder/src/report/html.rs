@@ -281,7 +281,7 @@ fn render_output_section(output: &OutputStats) -> String {
                 output.file_size_bytes,
                 gop_count,
                 &output.per_gop_stats,
-                output.metadata_size,
+                0, // metadata_size removed from header
             ));
         }
     }
@@ -314,7 +314,7 @@ fn render_space_breakdown(
     file_size_bytes: u64,
     gop_count: usize,
     per_gop_stats: &[zmbc_core::GopStat],
-    metadata_size: u32,
+    _metadata_size: u32,
 ) -> String {
     use zmbc_core::HEADER_SIZE;
     use zmbc_core::INDEX_ENTRY_SIZE;
@@ -335,7 +335,7 @@ fn render_space_breakdown(
         + lead_in_total
         + index_total
         + TRAILER_SIZE as u64
-        + metadata_size as u64;
+        + _metadata_size as u64;
 
     // Audio payload = what's left after removing container overhead + video
     let known_total = container_overhead + total_video;

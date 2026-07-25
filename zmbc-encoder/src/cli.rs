@@ -14,6 +14,54 @@ pub(crate) struct Cli {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum TagAction {
+    /// Display all metadata tags from a `.zmbc` file.
+    Show {
+        /// Path to the `.zmbc` file.
+        #[arg(short, long)]
+        input: String,
+    },
+    /// Set metadata tags on a `.zmbc` file.
+    Set {
+        /// Path to the `.zmbc` file (modified in place).
+        #[arg(short, long)]
+        input: String,
+
+        /// Human-readable title (e.g. "Second Reality by Future Crew").
+        #[arg(long)]
+        title: Option<String>,
+
+        /// Author or group name (e.g. "Future Crew").
+        #[arg(long)]
+        author: Option<String>,
+
+        /// ISO 8601 capture date (e.g. "2025-03-15").
+        #[arg(long)]
+        date: Option<String>,
+
+        /// Short description for browse cards.
+        #[arg(long)]
+        description: Option<String>,
+
+        /// Comma-separated tags for filtering/grouping (e.g. "demoscene,dos,1993").
+        #[arg(long)]
+        tags: Option<String>,
+
+        /// Pouët prod ID for demoscene productions.
+        #[arg(long)]
+        pouet_id: Option<u32>,
+
+        /// Thumbnail keyframe index (0-based frame number).
+        #[arg(long)]
+        thumbnail_frame: Option<u32>,
+
+        /// Remove (clear) the metadata chunk entirely.
+        #[arg(long, conflicts_with_all = ["title", "author", "date", "description", "tags", "pouet_id", "thumbnail_frame"])]
+        clear: bool,
+    },
+}
+
+#[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Commands {
     /// Pack source captures into a.zmbc file.
@@ -154,88 +202,28 @@ pub(crate) enum Commands {
 
         /// Generate a self-contained HTML report (input probe, output stats,
         /// conversion stats, embedded PNG captures) to `<path>` after packing.
-        /// The flag is currently honoured only with `--from-video`; the
-        /// legacy `--input` flat-binary path is reported as not-supported in
-        /// stderr and emits no file. The Captures section embeds up to 10
-        /// evenly-spaced frames decoded from the just-written `.zmbc`
-        /// (frame 0 and the last frame are always included; every frame
-        /// is included when the source has fewer than 10 frames total)
-        /// — the same PNG encoder used by `zmbc-inspect`'s HTML reports.
         #[arg(long, value_name = "PATH")]
         report: Option<String>,
 
-        /// Number of frames captured in the encode-report HTML's
-        /// Captures section. Default tracks
-        /// [`MAX_CAPTURE_POINTS`](crate::report::MAX_CAPTURE_POINTS)
-        /// in `zmbc-encoder/src/report.rs` so bumping the
-        /// compile-time constant auto-updates the CLI default. Short
-        /// sources (`total_frames <= N`) include every frame
-        /// (no padding); long sources pick `N` evenly-spaced
-        /// captures across `[0, total_frames - 1]`. The flag has
-        /// no effect on the per-GOP chart or aggregate stats
-        /// sections — it only changes the embedded PNG count in
-        /// the Captures section.
+        /// Number of frames captured in the encode-report HTML's Captures section.
         #[arg(long, value_name = "N",
               default_value_t = crate::report::MAX_CAPTURE_POINTS)]
         report_frames: usize,
 
-        /// Emit the §6.35 per-GOP framerate/audio metadata block (15
-        /// bytes, appended after the existing 32-byte GOP lead-in) on
-        /// every GOP, and set both `HeaderFlags::PER_GOP_FRAMERATE`
-        /// and `HeaderFlags::PER_GOP_AUDIO` in the header. The
-        /// current writer is CFR / single-rate only, so every GOP's
-        /// block is a verbatim copy of the header's own
-        /// framerate/audio parameters — this flag exercises the wire
-        /// format + reader + `verify` audit path end-to-end; it does
-        /// not yet produce varying per-GOP values (real per-segment
-        /// VFR encoding is a follow-up, see ROADMAP §6.35).
+        /// Emit the §6.35 per-GOP framerate/audio metadata block on every GOP.
         #[arg(long)]
         per_gop_time_audio: bool,
 
-        /// Relax `--from-video` concat uniformity checks. Without
-        /// this flag, mismatched (width, height, pixel_format,
-        /// framerate, audio) inputs are hard-rejected up front.
-        /// With this flag, the **first input's spec is canonical** —
-        /// every subsequent input is re-encoded via per-input ffmpeg
-        /// invocation to match: pix_fmt forced to target, resolution
-        /// nearest-neighbour-scaled to target, framerate coerced
-        /// via ffmpeg `-r` (frames dropped or duplicated), audio
-        /// resampled to target sample_rate / channels and re-encoded
-        /// to the target codec. Mixed has_audio inputs are handled
-        /// by **first-input-wins**: if the first input has audio, all
-        /// subsequent inputs without audio emit silent padding; if
-        /// the first input has no audio, all audio is stripped.
-        ///
-        /// Trade-offs vs the default strict mode: per-input
-        /// framerate coercion is **lossy** (a 30 fps input in a
-        /// 60 fps batch drops 50% of its frames), audio resampling
-        /// is **lossy**, and resolution scaling can introduce
-        /// artefacts on non-integer ratios. Use this flag for
-        /// "test the multi-input concat path" workflows (e.g.
-        /// `scripts/zmbc-concat.sh`); the default strict mode is
-        /// the recommended production encode path.
+        /// Relax `--from-video` concat uniformity checks.
         #[arg(long)]
         loose_concat: bool,
 
-        /// Force integer-zoom detection even for native DOS resolutions
-        /// (e.g., 640×400 → 320×200). When set, the exact-match-first
-        /// check in `detect_zoom` is skipped so native DOS resolutions
-        /// are still integer-zoomed to a smaller base. Useful for
-        /// local-content workflows where 640×400 is known to be a
-        /// 2× capture of a 320×200 signal. Default: OFF.
+        /// Force integer-zoom detection even for native DOS resolutions.
         #[arg(long)]
         force_integer_zoom: bool,
 
         /// Allow each input in a multi-input `--from-video` concat to
-        /// keep its native resolution. The 40-byte header stores the
-        /// maximum width/height across all inputs, and each GOP block
-        /// stores its own `gop_width`/`gop_height` (§6.34). The player
-        /// sizes its decoder and texture upload from the per-GOP
-        /// dimensions, so resolution switches mid-stream are decoded
-        /// correctly. Inputs must still share pixel format, framerate,
-        /// and audio params. Can be combined with `--loose-concat` to
-        /// keep native resolutions while normalizing pixel format,
-        /// framerate, and audio to the first input's spec.
+        /// keep its native resolution.
         #[arg(long)]
         multi_res: bool,
     },
@@ -256,56 +244,24 @@ pub(crate) enum Commands {
         #[arg(long, default_value = "spaced")]
         select: String,
 
-        /// Print parsed footer index — total entries, keyframe indices,
-        /// per-frame byte offsets, and the trailer's stream CRC-32C.
-        /// The CRC is also recomputed from a fresh header+frame walk
-        /// and compared against the trailer-stored value so one-shot
-        /// corruption invisible to the per-frame CRC (or to the header
-        /// alone) surfaces as a clear `[MISMATCH]` line.
+        /// Print parsed footer index.
         #[arg(long)]
         footer_details: bool,
     },
 
+    /// Read / write metadata tags on a `.zmbc` file.
+    Tags {
+        #[command(subcommand)]
+        action: TagAction,
+    },
+
     /// Verify integrity + full decoding of a `.zmbc` file.
-    ///
-    /// Walk every container block end-to-end and exercise:
-    /// 1. **Whole-stream CRC-32C** vs footer trailer (validated at
-    ///    [`SeekableZmbcReader::new`] construction time).
-    /// 2. **Per-GOP CRC-32C** vs `(gop_video_payload ++ gop_audio_payload)`
-    ///    (validated by [`read_gop_block`] via [`next_frame`]).
-    /// 3. **Video decode** of every frame (keyframe + deltas) through
-    ///    [`ZmbzDecoder::decode_gop_atomic`] — surfaces layout /
-    ///    pixel-count / decompression-bomb issues invisible to the
-    ///    per-block CRC alone.
-    /// 4. **Audio FLAC pipeline** for every GOP — `gop_audio_payload`
-    ///    must decompress and start with `fLaC` + a valid
-    ///    STREAMINFO stub. Pure FLAC sample decode is exercised by
-    ///    the `flac_audio_pipeline_round_trip` integration test.
-    /// 5. **§6.35 per-GOP time/audio audit** — for every GOP whose
-    ///    `GopTimeAudio` block is present, compares it against the
-    ///    header's own framerate/audio fields; a mismatch found
-    ///    when the corresponding `HeaderFlags` bit is unset is a
-    ///    WARN (writer-contract violation — the header advertises
-    ///    "not per-GOP-varying" but a GOP disagrees). One batched
-    ///    summary line is always printed; per-GOP detail only with
-    ///    `--verbose`.
-    ///
-    /// Exit status: `0` if every block walks clean and the §6.35
-    /// audit finds no mismatches; `1` if any CRC mismatch, video
-    /// decode, audio payload, or audit mismatch is found.
-    /// Designed to be the canonical pre-flight check before
-    /// shipping an archive (a torn `.zmbc` mid-write, a stale
-    /// cache, or a bit-rot on disk surfaces here with the exact
-    /// block number where decoding broke).
     Verify {
         /// Path to the `.zmbc` file to verify (read-only; not mutated).
         #[arg(short, long)]
         input: String,
 
         /// Print full per-GOP §6.35 time/audio mismatch details.
-        /// Without this flag, mismatches are still detected and still
-        /// fail the exit code, but only the batched summary line is
-        /// printed — keeps a 1000-GOP capture's CI log readable.
         #[arg(long)]
         verbose: bool,
     },

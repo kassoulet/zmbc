@@ -156,7 +156,6 @@ pub fn build_context(
         memory_estimate,
         // Metadata size: not yet exposed through SeekableZmbcReader; 0 is
         // the correct default for files without a metadata block.
-        metadata_size: 0,
     };
 
     // Capture: `count` evenly-spaced captures covering the full

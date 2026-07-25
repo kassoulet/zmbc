@@ -118,7 +118,6 @@ pub struct OutputStats {
     pub display_aspect_ratio: u8,
     /// Size of the metadata block in bytes (0 = no metadata). Used to
     /// compute the container-overhead portion of the space breakdown.
-    pub metadata_size: u32,
     /// Estimated peak decode memory (§6.31). `None` when per-GOP stats or
     /// gop_count are unavailable (e.g. no footer index was written).
     pub memory_estimate: Option<MemoryReport>,

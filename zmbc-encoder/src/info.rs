@@ -6,7 +6,7 @@
 //! - `run_info` / `run_info_with_writer` — the CLI entry points that
 //!   dispatch to either the basic legend (`run_info_basic`) or the
 //!   footer-index diagnostic (`run_info_footer_details`).
-//! - `run_info_basic` — prints the 40-byte header summary (magic,
+//! - `run_info_basic` — prints the 36-byte header summary (magic,
 //!   version, resolution, pixel format, framerate, compression, audio,
 //!   flags, frame count).
 //! - `run_info_footer_details` — prints the parsed footer index, the
@@ -25,11 +25,8 @@ use std::fs::File;
 use std::io::Write;
 
 use zmbc_core::{
-    AudioCodec, CompressionType, IndexEntry, PixelFormat, SeekableZmbcReader, FOOTER_MAGIC,
-    FOOTER_MAGIC_ZSTD, PAR_4_3,
+    AudioCodec, CompressionType, IndexEntry, PixelFormat, SeekableZmbcReader, PAR_4_3,
 };
-
-use crate::footer_tracker::compute_stream_crc_via_walk;
 
 // ── Shared `emit!` macro ──────────────────────────────────────────────────
 //
@@ -71,7 +68,7 @@ pub(crate) use emit;
 /// per-GOP index. Each entry stores the on-disk size of one GOP unit;
 /// the absolute offset is `HEADER_SIZE + sum of preceding entry sizes`.
 fn gop_offset(entries: &[IndexEntry], idx: usize) -> u64 {
-    zmbc_core::header::HEADER_SIZE as u64
+    zmbc_core::header::FIRST_GOP_OFFSET
         + entries[..idx]
             .iter()
             .map(|e| e.keyframe_block_size as u64)
@@ -260,53 +257,20 @@ fn run_info_footer_details<W: Write>(
     }
 
     let index = seekable.index().expect("footer present per check above");
-    let trailer = &index.trailer;
     let file_size = seekable.file_size();
 
-    let magic_match = trailer.magic == FOOTER_MAGIC || trailer.magic == FOOTER_MAGIC_ZSTD;
-    emit!(
-        w,
-        "Footer Magic:        {} ({})",
-        String::from_utf8_lossy(&trailer.magic),
-        if magic_match {
-            if trailer.magic == FOOTER_MAGIC_ZSTD {
-                "matches FOOTER_MAGIC (zstd-compressed index)"
-            } else {
-                "matches FOOTER_MAGIC"
-            }
-        } else {
-            "INVALID, expected ZIDX or ZIDZ"
-        }
-    );
-    emit!(w, "Index Array Offset:  {}", trailer.index_start);
+    // the ZIDX chunk replaces the old flat trailer.
+    emit!(w, "ZIDX chunk offset:   {}", index.index_start());
     emit!(w, "Total Indexed:       {} entries", index.len());
     emit!(w, "File Size:           {} bytes", file_size);
     emit!(
         w,
-        "Stream CRC-32C:      0x{:08X}  (from trailer)",
-        trailer.stream_crc32c
+        "Stream CRC-32C:      0x{:08X} ",
+        index.stream_crc32c()
     );
 
-    // Verify the trailer's CRC against a fresh header+frame walk. The
-    // walk re-reads the file from byte 0 and accumulates CRC-32C over
-    // [header || each_frame_block_serialized_bytes] — the same domain
-    // the writer used in `FooterIndexTracker`. If the file is intact,
-    // these match; if anything in the stream has been silently mutated
-    // post-write, they diverge.
-    match compute_stream_crc_via_walk(path) {
-        Ok(computed) => {
-            let matches = computed == trailer.stream_crc32c;
-            emit!(
-                w,
-                "Recomputed CRC-32C:  0x{:08X}  [{}]",
-                computed,
-                if matches { "matches" } else { "MISMATCH" }
-            );
-        }
-        Err(e) => {
-            emit!(w, "Recomputed CRC-32C:  ERROR ({e})");
-        }
-    }
+    // global stream CRC has been removed. Per-chunk CRCs provide
+    // integrity; the trailer's stream_crc32c field is zero.
 
     // In the post-O.9 per-GOP index every entry corresponds to a keyframe
     // (the first frame of each GOP), so all entries are keyframes.

@@ -15,6 +15,7 @@ mod info;
 mod pack;
 mod report;
 mod streaming;
+mod tags;
 mod temp;
 mod validation;
 mod verify;
@@ -22,6 +23,7 @@ mod verify;
 use crate::audio::AUDIO_BITS_PER_SAMPLE;
 use crate::cli::{Cli, Commands};
 use crate::info::run_info;
+use crate::tags::{run_tags_set, run_tags_show};
 use crate::temp::{install_temp_signal_handlers, sweep_orphan_temp_dirs};
 use crate::verify::run_verify;
 
@@ -68,7 +70,6 @@ pub(crate) fn build_header(
         flags,
         audio_bits_per_sample: if has_audio { AUDIO_BITS_PER_SAMPLE } else { 0 },
         display_aspect_ratio: auto_detect_par(width, height),
-        metadata_size: 0,
     }
 }
 
@@ -174,5 +175,39 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Commands::Tags { action } => match action {
+            crate::cli::TagAction::Show { input } => {
+                if let Err(e) = run_tags_show(&input) {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            crate::cli::TagAction::Set {
+                input,
+                title,
+                author,
+                date,
+                description,
+                tags,
+                pouet_id,
+                thumbnail_frame,
+                clear,
+            } => {
+                if let Err(e) = run_tags_set(
+                    &input,
+                    title,
+                    author,
+                    date,
+                    description,
+                    tags,
+                    pouet_id,
+                    thumbnail_frame,
+                    clear,
+                ) {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        },
     }
 }

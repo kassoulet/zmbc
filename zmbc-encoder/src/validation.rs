@@ -150,7 +150,7 @@ pub(crate) fn validate_reencode_target(
 // coercion)":
 //
 // - Width / height — by default every input must probe to the same
-//   dimensions. The 40-byte header stores a single width/height for
+//   dimensions. The 36-byte header stores a single width/height for
 //   the whole `.zmbc`. Pass `--multi-res` to keep each input's native
 //   resolution (header becomes the max dimensions, per-GOP
 //   `gop_width`/`gop_height` carry each GOP's own dimensions). Pass

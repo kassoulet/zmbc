@@ -36,6 +36,7 @@ use std::time::Instant;
 use byteorder::{LittleEndian, ReadBytesExt};
 use indicatif::ProgressStyle;
 
+use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
     AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, GopTimeAudio, PixelFormat,
     HEADER_SIZE,
@@ -454,9 +455,15 @@ fn write_zmbc_reencode(
         per_gop_time_audio,
         per_gop_time_audio,
     );
+    // wrap header content (36 bytes = 40-byte header minus 4-byte MAGIC)
+    // in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
+    let mut header_bytes = Vec::new();
     header
-        .write(&mut writer)
-        .map_err(|e| format!("write header: {e}"))?;
+        .write(&mut header_bytes)
+        .map_err(|e| format!("serialize header: {e}"))?;
+    let header_content = &header_bytes[4..]; // strip 4-byte MAGIC
+    write_chunk(&mut writer, b"ZMBC", header_content)
+        .map_err(|e| format!("write header chunk: {e}"))?;
 
     let time_audio: Option<GopTimeAudio> = per_gop_time_audio.then(|| GopTimeAudio {
         gop_framerate_num: header.framerate.num,
@@ -614,9 +621,13 @@ fn write_zmbc_reencode(
         footer
             .record_gop_block(block)
             .map_err(|e| format!("GOP {chunk_idx}: footer record: {e}"))?;
+        // wrap GOP in a GOP\0 chunk.
+        let mut gop_bytes = Vec::new();
         block
-            .write(&mut writer)
-            .map_err(|e| format!("write GOP {chunk_idx}: {e}"))?;
+            .write(&mut gop_bytes)
+            .map_err(|e| format!("serialize GOP {chunk_idx}: {e}"))?;
+        write_chunk(&mut writer, b"GOP\0", &gop_bytes)
+            .map_err(|e| format!("write GOP {chunk_idx} chunk: {e}"))?;
         gop_total_bytes += block.video.gop_video_compressed as usize;
 
         if let Some(ref bar) = pb {
@@ -647,12 +658,8 @@ fn write_zmbc_reencode(
         elapsed.as_secs_f64(),
     );
 
-    let actual_count = reconcile_written_frame_count(
-        &mut writer,
-        output_path,
-        &mut footer,
-        raw_frames.len() as u32,
-    )?;
+    let actual_count =
+        reconcile_written_frame_count(&mut writer, &mut footer, raw_frames.len() as u32)?;
 
     footer
         .finalize(&mut writer)

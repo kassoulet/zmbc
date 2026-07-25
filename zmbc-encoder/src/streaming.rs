@@ -67,7 +67,7 @@
 //! path (both call the same [`crate::encode_one_gop`] helper per GOP
 //! and the same `FooterIndexTracker` to finalise the index). A diff
 //! between the two paths would surface in the per-GOP-block CRC
-//! (`GopBlock::gop_crc32c`) and the whole-stream CRC.
+//! (the same `encode_one_gop` helper per GOP and the same `FooterIndexTracker`).
 //!
 //! ## CLI surface
 //!
@@ -95,6 +95,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
+use zmbc_core::chunk::write_chunk;
 use zmbc_core::{AudioCodec, CompressionType, GopBlock, PixelFormat, HEADER_SIZE};
 
 use crate::audio::{extract_per_frame_audio_from_file, extract_per_frame_flac};
@@ -448,9 +449,15 @@ pub(crate) fn run_encode_from_video(
             gop_audio_sample_rate: header.audio_sample_rate,
             gop_audio_bits_per_sample: header.audio_bits_per_sample,
         });
+    // wrap header content (36 bytes = 40-byte header minus 4-byte MAGIC)
+    // in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
+    let mut header_bytes = Vec::new();
     header
-        .write(&mut writer)
-        .map_err(|e| format!("write header: {e}"))?;
+        .write(&mut header_bytes)
+        .map_err(|e| format!("serialize header: {e}"))?;
+    let header_content = &header_bytes[4..]; // strip 4-byte MAGIC
+    write_chunk(&mut writer, b"ZMBC", header_content)
+        .map_err(|e| format!("write header chunk: {e}"))?;
 
     let mut header_seed = [0u8; HEADER_SIZE];
     header
@@ -675,9 +682,13 @@ pub(crate) fn run_encode_from_video(
                             footer
                                 .record_gop_block(&block)
                                 .map_err(|e| format!("footer record: {e}"))?;
+                            // wrap GOP in a GOP\0 chunk.
+                            let mut gop_bytes = Vec::new();
                             block
-                                .write(&mut writer)
-                                .map_err(|e| format!("write GOP: {e}"))?;
+                                .write(&mut gop_bytes)
+                                .map_err(|e| format!("serialize GOP: {e}"))?;
+                            write_chunk(&mut writer, b"GOP\0", &gop_bytes)
+                                .map_err(|e| format!("write GOP chunk: {e}"))?;
                             total_frames += f_count;
                             gop_count += 1;
                             next_seq_to_write += 1;
@@ -758,9 +769,13 @@ pub(crate) fn run_encode_from_video(
             footer
                 .record_gop_block(&block)
                 .map_err(|e| format!("footer record: {e}"))?;
+            // wrap GOP in a GOP\0 chunk.
+            let mut gop_bytes = Vec::new();
             block
-                .write(&mut writer)
-                .map_err(|e| format!("write GOP: {e}"))?;
+                .write(&mut gop_bytes)
+                .map_err(|e| format!("serialize GOP: {e}"))?;
+            write_chunk(&mut writer, b"GOP\0", &gop_bytes)
+                .map_err(|e| format!("write GOP chunk: {e}"))?;
             total_frames += f_count;
             gop_count += 1;
             next_seq_to_write += 1;
@@ -794,7 +809,7 @@ pub(crate) fn run_encode_from_video(
     //
     // **BufWriter flush ordering note:** `reconcile_written_frame_count`
     // opens a separate `File` handle on `output_path` to write the 4-byte
-    // frame_count into the 40-byte header at offset `0x1B` (27). For
+    // frame_count into the 36-byte header at offset `0x1B` (27). For
     // small outputs the entire file (unpatched header + GOPs) still
     // sits in this `BufWriter`'s ~8 KiB RAM buffer. If we don't flush
     // FIRST, the trailing `writer.flush()` below ends up dumping the
@@ -807,7 +822,7 @@ pub(crate) fn run_encode_from_video(
         .flush()
         .map_err(|e| format!("flush before reconcile: {e}"))?;
     // Pass `0` as the declared frame count: the streaming path stamps
-    // `0 = unknown` into the 40-byte header upfront, so we MUST trigger
+    // `0 = unknown` into the 36-byte header upfront, so we MUST trigger
     // `reconcile_written_frame_count`'s back-patch (it only writes the
     // actual count to disk when `declared != actual`; passing
     // `total_frames` here would falsely satisfy that check and leave the
@@ -829,7 +844,7 @@ pub(crate) fn run_encode_from_video(
     // hashed byte-by-byte from the underlying writes, not derived from
     // this counter.
     footer.recorded_frame_count = total_frames as u32;
-    let actual_count = reconcile_written_frame_count(&mut writer, output_path, &mut footer, 0)?;
+    let actual_count = reconcile_written_frame_count(&mut writer, &mut footer, 0)?;
     debug_assert_eq!(actual_count as usize, total_frames);
 
     // ── 15. Finalize footer (writes Index Array + 16-byte trailer) ───

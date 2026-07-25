@@ -1,36 +1,27 @@
-//! `verify` subcommand — block-level integrity + codec-shape sanity check.
+//! `verify` subcommand — fourcc-chunked block-level integrity + codec-shape
+//! sanity check.
 //!
-//! Extracted from `main.rs` as part of REFACTOR.md task #4 (slice 2;
-//! slice 1 was the `info` subcommand module shipped in commit 792b5da).
 //! This module owns:
 //!
 //! - `run_verify` / `run_verify_with_writer` — the CLI entry points
-//!   that open the file via `SeekableZmbcReader`, exercise the
-//!   whole-stream CRC, walk every block, and report `[OK]/[FAIL]`
-//!   per GOP/Frame.
-//! - `run_verify_with_writer<W: Write>` — the testable writer
-//!   variant that takes any `&mut W`. The generic shape mirrors
-//!   `info::run_info_with_writer` so the printed surface is
-//!   byte-stable under test (existing `#[cfg(test)]` blocks in
-//!   `main.rs` pin it).
-//!
-//! Cross-module dependency: the `emit!` macro is re-exported as
-//! `pub(crate) use line;` by `info.rs`, so this module does
-//! `use crate::info::{line, ...}` to share the same `writeln!`
-//! shorthand used by the `info` and `verify` paths. The
-//! `compression_name` / `pixel_format_name` display helpers come
-//! from `info.rs` for the same reason — one canonical source.
+//!   that open the file, walk fourcc chunks via `read_chunk`, verify
+//!   each chunk's CRC-32C, decode video/audio payloads, and report
+//!   `[OK]/[FAIL]` per GOP.
 //!
 //! See the [`Verify`](crate::cli::Commands::Verify) variant in
 //! `Commands` for the high-level contract. The `&mut W: Write`
-//! shape pin's the wording now — locking the printed surface
-//! against future regressions is what the test suite in `main.rs`
+//! shape pins the wording — locking the printed surface against
+//! future regressions is what the test suite in `main.rs`
 //! `#[cfg(test)]` blocks verifies.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufReader, Cursor, Write};
 
-use zmbc_core::{decompress, AudioCodec, ContainerBlock, SeekableZmbcReader, ZmbzDecoder};
+use zmbc_core::{
+    chunk::{read_chunk, read_chunk_header, read_chunk_payload, verify_chunk_crc},
+    decompress, read_container_block, AudioCodec, ContainerBlock, ZmbzDecoder, ZmbzError,
+    ZmbzHeader,
+};
 
 use crate::info::{compression_name, emit, pixel_format_name};
 
@@ -39,14 +30,14 @@ pub(crate) fn run_verify(path: &str, verbose: bool) -> Result<(), String> {
     run_verify_with_writer(path, verbose, &mut stdout)
 }
 
-/// Walk every block in `path`, verifying whole-stream CRC +
-/// per-GOP CRC + video + audio. See `Verify` in `Commands` for
+/// Walk every fourcc chunk in `path`, verifying per-chunk CRC-32C +
+/// per-GOP video + audio decode. See `Verify` in `Commands` for
 /// the contract; the writer variant exists to make the per-line
 /// output byte-stable under test.
 ///
-/// `Ok(())`            — every block walked clean (file is
+/// `Ok(())`            — every chunk walked clean (file is
 ///                        bit-rot-free end-to-end).
-/// `Err(summary)`      — at least one block failed. Per-block
+/// `Err(summary)`      — at least one chunk failed. Per-chunk
 ///                        failure lines are already on `w`; the
 ///                        returned `Err` is a single-line summary
 ///                        suitable for the CLI's top-level
@@ -58,18 +49,39 @@ pub(crate) fn run_verify_with_writer<W: Write>(
     w: &mut W,
 ) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
-    // [`SeekableZmbcReader::new`] validates the whole-stream CRC
-    // against the trailer at construction time; a mismatch surfaces
-    // as `ZmbzError::StreamChecksumMismatch` which we surface verbatim.
-    let mut reader =
-        SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc '{path}': {e}"))?;
-    let header = reader.header().clone();
-    let stream_crc = reader.computed_stream_crc();
+    let mut reader = BufReader::new(file);
 
-    // Header summary (mirrors `run_info_basic`'s legend so the
-    // surface is uniform with `info`).
+    // ── 1. Read ZMBC header chunk ─────────────────────────────────────
+    let (hdr_name, hdr_content) =
+        read_chunk(&mut reader).map_err(|e| format!("read header chunk: {e}"))?;
+    if &hdr_name != b"ZMBC" {
+        return Err(format!(
+            "first chunk is '{}', expected 'ZMBC'",
+            String::from_utf8_lossy(&hdr_name)
+        ));
+    }
+    if hdr_content.len() < (zmbc_core::HEADER_SIZE - 4) {
+        return Err(format!(
+            "header content too short: {} bytes (expected {})",
+            hdr_content.len(),
+            zmbc_core::HEADER_SIZE - 4
+        ));
+    }
+
+    // Parse header: prepend MAGIC to the content so
+    // ZmbcHeader::read (which expects HEADER_SIZE bytes starting with MAGIC)
+    // works unchanged.
+    let mut full_hdr = Vec::with_capacity(zmbc_core::HEADER_SIZE);
+    full_hdr.extend_from_slice(b"ZMBC");
+    full_hdr.extend_from_slice(&hdr_content[..zmbc_core::HEADER_SIZE - 4]);
+    let header =
+        ZmbzHeader::read(&mut Cursor::new(&full_hdr)).map_err(|e| format!("bad header: {e}"))?;
+
+    // ── 2. Header summary ────────────────────────────────────────────
+    let file_size = reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0);
+
     emit!(w, "=== VERIFY: {path} ===");
-    emit!(w, "Magic:                ZMBC");
+    emit!(w, "Magic:                ZMBC (fourcc-chunked)");
     emit!(w, "Version:              {}", zmbc_core::VERSION);
     emit!(
         w,
@@ -126,94 +138,104 @@ pub(crate) fn run_verify_with_writer<W: Write>(
             header.frame_count.to_string()
         }
     );
+    emit!(w, "Footer:               fourcc-chunked (ZIDX at EOF)");
     emit!(
         w,
-        "Footer:               {}",
-        if reader.index().is_some() {
-            "present (random-access seek OK)"
-        } else {
-            "absent (streaming-only)"
-        }
+        "Integrity:            per-chunk CRC-32C (no global stream CRC)"
     );
-    if let Some(crc) = stream_crc {
-        emit!(w, "Stream CRC-32C:       0x{crc:08X}  [matches trailer]");
-    } else {
-        emit!(w, "Stream CRC-32C:       not computed (no parsed footer)");
-    }
-    emit!(w, "File Size:            {} bytes", reader.file_size());
+    emit!(w, "File Size:            {} bytes", file_size);
     emit!(w, "");
-    emit!(w, "Per-block walk (CRC + decode):");
+    emit!(w, "Per-chunk walk (CRC + decode):");
 
+    // ── 3. Per-chunk walk ────────────────────────────────────────────
     let mut total_blocks: usize = 0;
     let mut ok_blocks: usize = 0;
     let mut failed_blocks: usize = 0;
     let mut total_frames: u32 = 0;
     let mut failures: Vec<String> = Vec::new();
-    // §6.35 per-GOP time/audio audit accumulators.
     let mut fr_mismatches: Vec<String> = Vec::new();
     let mut audio_mismatches: Vec<String> = Vec::new();
-    // per-GOP dimension variant accumulator.
     let mut dim_mismatches: Vec<String> = Vec::new();
 
-    // Decoder reused across Frame blocks: legacy Frame blocks can be
-    // delta-encoded relative to the previous frame, so recreating the
-    // decoder for every block would break delta decoding. GOP blocks are
-    // self-contained and may have per-GOP dimensions, so each GOP gets its
-    // own local decoder.
-    let mut frame_decoder =
-        ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+    // Time/audio block expectation from header flags.
+    let expect_time_audio = header.flags.has_per_gop_time_audio_block();
 
-    while let Some(block) = reader
-        .next_frame()
-        .map_err(|e| format!("read block {total_blocks} failed: {e}"))?
-    {
-        total_blocks += 1;
-        let block_idx = total_blocks - 1;
-        match block {
-            ContainerBlock::Frame(f) => {
-                total_frames += 1;
-                let abs_frame = total_frames - 1;
-                let video_size = f.video_payload.len();
-                let frame_rgba_bytes = header.width as usize * header.height as usize * 4;
-                match frame_decoder.decode(&f.video_payload, header.compression) {
-                    Ok(frame) if frame.pixels.len() == frame_rgba_bytes => {
-                        emit!(
-                            w,
-                            "  [OK]   #{block_idx:>3}   F   frame={abs_frame}    video={video_size} B"
-                        );
-                        ok_blocks += 1;
-                    }
-                    Ok(frame) => {
-                        let got = frame.pixels.len();
-                        let msg = format!(
-                            "FrameBlock #{block_idx} (frame {abs_frame}): decoded RGBA is {got} bytes, expected {frame_rgba_bytes} (width × height × 4)"
-                        );
-                        emit!(w, "  [FAIL] #{block_idx:>3}   F   {msg}");
+    loop {
+        // Peek at the next chunk header name without consuming the payload.
+        let chunk_hdr = match read_chunk_header(&mut reader) {
+            Ok(h) => h,
+            Err(ZmbzError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break; // clean EOF
+            }
+            Err(e) => return Err(format!("read chunk header at block {total_blocks}: {e}")),
+        };
+
+        match &chunk_hdr.name {
+            b"GOP\0" => {
+                total_blocks += 1;
+                let block_idx = total_blocks - 1;
+
+                // Read payload + verify CRC.
+                let gop_content = match read_chunk_payload(&mut reader, chunk_hdr.length) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = format!("GOP #{block_idx}: read payload: {e}");
+                        emit!(w, "  [FAIL] #{block_idx:>3}   G   {msg}");
                         failures.push(msg);
                         failed_blocks += 1;
+                        break;
+                    }
+                };
+                let mut crc_failed = false;
+                if let Err(e) = verify_chunk_crc(&chunk_hdr, &gop_content) {
+                    let msg = format!("GOP #{block_idx}: {e}");
+                    emit!(w, "  [FAIL] #{block_idx:>3}   G   {msg}");
+                    failures.push(msg);
+                    failed_blocks += 1;
+                    crc_failed = true;
+                }
+
+                // Parse GopBlock from content via read_container_block.
+                let g = match read_container_block(
+                    &mut Cursor::new(&gop_content),
+                    block_idx as u64,
+                    header.max_video_payload_bytes(),
+                    expect_time_audio,
+                ) {
+                    Ok(Some(block)) => match block {
+                        ContainerBlock::Gop(g) => g,
+                        other => {
+                            let msg =
+                                format!("GOP #{block_idx}: expected GopBlock, got {:?}", other);
+                            emit!(w, "  [FAIL] #{block_idx:>3}   G   {msg}");
+                            failures.push(msg);
+                            failed_blocks += 1;
+                            continue;
+                        }
+                    },
+                    Ok(None) => {
+                        let msg = format!("GOP #{block_idx}: empty payload");
+                        emit!(w, "  [FAIL] #{block_idx:>3}   G   {msg}");
+                        failures.push(msg);
+                        failed_blocks += 1;
+                        continue;
                     }
                     Err(e) => {
-                        let msg = format!(
-                            "FrameBlock #{block_idx} (frame {abs_frame}): video decode failed: {e}"
-                        );
-                        emit!(w, "  [FAIL] #{block_idx:>3}   F   {msg}");
+                        let msg = format!("GOP #{block_idx}: parse: {e}");
+                        emit!(w, "  [FAIL] #{block_idx:>3}   G   {msg}");
                         failures.push(msg);
                         failed_blocks += 1;
+                        continue;
                     }
-                }
-            }
-            ContainerBlock::Gop(g) => {
+                };
+
                 let k = g.frame_count;
                 total_frames += k as u32;
                 let video_size = g.video.gop_video_payload.len();
                 let audio_size = g.audio.gop_audio_payload.len();
                 let audio_present = !g.audio.gop_audio_payload.is_empty();
 
-                // Video: full GOP-atomic decode via the public
-                // codec surface. Surfaces keyframe layout bugs,
-                // delta-opcode truncation, decompression-bomb
-                // oversize, pixel-count mismatch — none of which
-                // the per-GOP CRC alone catches.
+                // Video decode.
                 let mut decoder = ZmbzDecoder::new_with_pixel_format(
                     g.gop_width,
                     g.gop_height,
@@ -234,20 +256,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     Err(_) => false,
                 };
 
-                // Audio: per-codec sanity check. The GOP-level CRC-32C
-                // over (gop_video_payload ‖ gop_audio_payload) already
-                // covers encoded-byte integrity, so this only confirms
-                // the decompressed payload looks right for the
-                // declared codec. For Opus/Pcm there's no continuous
-                // stream-magic like FLAC's `fLaC`, so we use a
-                // presence check (any non-empty decompressed payload
-                // is valid). For `AudioCodec::None`, a non-empty
-                // payload signals header/payload mismatch and is
-                // treated as a hard fail. Full FLAC sample decode
-                // is exercised by the
-                // `flac_audio_pipeline_round_trip` integration test so
-                // we don't repeat that work here — this is the "is
-                // the audio payload wired up correctly" check.
+                // Audio sanity check (per codec).
                 let audio_ok = !audio_present
                     || match decompress(
                         &g.audio.gop_audio_payload,
@@ -255,54 +264,29 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                         g.audio.gop_audio_uncompressed as usize,
                     ) {
                         Ok(buf) => match header.audio_codec {
-                            // audio_present is true here (otherwise the
-                            // `!audio_present` outer arm short-circuits
-                            // to true). A non-empty payload with codec
-                            // `None` is a header/payload contract
-                            // violation — fail loudly.
                             AudioCodec::None => false,
                             AudioCodec::Flac => buf.starts_with(b"fLaC") && buf.len() >= 42,
-                            // Opus packets begin with a 1-byte TOC
-                            // header (RFC 6716). Pcm is raw samples.
-                            // Both have no continuous stream-magic like
-                            // `fLaC`, so a presence check (non-empty
-                            // decompressed payload) is the strongest
-                            // sanity we can do without a full decoder
-                            // round-trip — the GOP-level CRC + the
-                            // compression-decompress step already
-                            // caught encoded-byte corruption above.
                             AudioCodec::Opus | AudioCodec::Pcm => !buf.is_empty(),
                         },
                         Err(_) => false,
                     };
 
                 if video_ok && audio_ok {
-                    emit!(
-                        w,
-                        "  [OK]   #{block_idx:>3}   G   K={k} frames, video={video_size} B, audio={audio_size} B"
-                    );
-                    ok_blocks += 1;
-                } else {
+                    if !crc_failed {
+                        emit!(
+                            w,
+                            "  [OK]   #{block_idx:>3}   G   K={k} frames, video={video_size} B, audio={audio_size} B"
+                        );
+                        ok_blocks += 1;
+                    }
+                } else if !crc_failed {
                     let mut reasons = Vec::new();
                     if !video_ok {
                         reasons.push("video decode".to_string());
                     }
-                    // `audio_ok` is `!audio_present || …`, so `!audio_ok`
-                    // already guarantees `audio_present` — no need to
-                    // re-cheque for it here. The reason string branches
-                    // on `header.audio_codec` so an Opus/Pcm failure is
-                    // not mislabelled as "FLAC magic / size" (the
-                    // original bug this commit closes — see
-                    // ROADMAP ).
                     if !audio_ok {
-                        // audio_present is true here (otherwise the
-                        // outer `audio_ok` arm short-circuits to
-                        // true). A non-empty payload with codec
-                        // `None` is a header/payload mismatch.
                         let audio_reason = match header.audio_codec {
-                            AudioCodec::None => {
-                                "audio payload present with codec=None (header/payload mismatch)"
-                            }
+                            AudioCodec::None => "audio payload present with codec=None",
                             AudioCodec::Flac => "audio decode (FLAC magic / size)",
                             AudioCodec::Opus => "audio decode (Opus payload empty)",
                             AudioCodec::Pcm => "audio decode (PCM payload empty)",
@@ -310,39 +294,28 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                         reasons.push(audio_reason.to_string());
                     }
                     let msg = format!(
-                        "GopBlock #{block_idx} (K={k} frames): {} failed",
+                        "GOP #{block_idx} (K={k} frames): {} failed",
                         reasons.join(" + ")
                     );
                     emit!(
                         w,
-                        "  [FAIL] #{block_idx:>3}   G   K={k} frames, video={video_size} B, audio={audio_size} B  ({})",
-                        msg
+                        "  [FAIL] #{block_idx:>3}   G   K={k} frames, video={video_size} B, audio={audio_size} B  ({msg})"
                     );
                     failures.push(msg);
                     failed_blocks += 1;
                 }
 
-                // per-GOP dimension variant audit: if this GOP's
-                // dimensions differ from the header, the
-                // `FLAG_HAS_PER_GOP_VARIANTS` header bit (or one of the
-                // §6.35 bits that also trigger `has_per_gop_variants()`)
-                // MUST be set. A mismatch is a writer-contract violation.
+                // per-GOP dimension audit.
                 if (g.gop_width != header.width || g.gop_height != header.height)
                     && !header.flags.has_per_gop_variants()
                 {
                     dim_mismatches.push(format!(
-                        "GOP #{block_idx}: dimensions {}x{} differ from header {}x{} without \
-                         FLAG_HAS_PER_GOP_VARIANTS (0x04) or §6.35 per-GOP bits set",
+                        "GOP #{block_idx}: dimensions {}x{} differ from header {}x{}",
                         g.gop_width, g.gop_height, header.width, header.height
                     ));
                 }
 
-                // §6.35 per-GOP time/audio audit: compare against the
-                // header's own values whenever this GOP's block is
-                // present. A mismatch found when the corresponding
-                // HeaderFlags bit is unset is a writer-contract
-                // violation — the header advertises "not per-GOP-
-                // varying" but this GOP disagrees.
+                // §6.35 per-GOP time/audio audit.
                 if let Some(ta) = &g.time_audio {
                     let fr_differs = ta.gop_framerate_num != header.framerate.num
                         || ta.gop_framerate_den != header.framerate.den;
@@ -353,18 +326,12 @@ pub(crate) fn run_verify_with_writer<W: Write>(
 
                     if fr_differs && !header.flags.has_per_gop_framerate() {
                         fr_mismatches.push(format!(
-                            "GOP #{block_idx}: framerate {}/{} differs from header {}/{} \
-                             without PER_GOP_FRAMERATE flag set",
-                            ta.gop_framerate_num,
-                            ta.gop_framerate_den,
-                            header.framerate.num,
-                            header.framerate.den
+                            "GOP #{block_idx}: framerate differs from header without PER_GOP_FRAMERATE flag"
                         ));
                     }
                     if audio_differs && !header.flags.has_per_gop_audio() {
                         audio_mismatches.push(format!(
-                            "GOP #{block_idx}: audio params differ from header without \
-                             PER_GOP_AUDIO flag set"
+                            "GOP #{block_idx}: audio params differ from header without PER_GOP_AUDIO flag"
                         ));
                     }
                     if verbose {
@@ -384,18 +351,64 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     }
                 }
             }
+            b"ZIDX" => {
+                // Read index content + verify CRC.
+                let idx_content = read_chunk_payload(&mut reader, chunk_hdr.length)
+                    .map_err(|e| format!("read ZIDX payload: {e}"))?;
+                if let Err(e) = verify_chunk_crc(&chunk_hdr, &idx_content) {
+                    let msg = format!("ZIDX index: {e}");
+                    emit!(w, "  [FAIL] IDX   {msg}");
+                    failures.push(msg);
+                    failed_blocks += 1;
+                }
+
+                // Verify sentinel.
+                if idx_content.len() < 4 {
+                    emit!(
+                        w,
+                        "  [FAIL] IDX   index content too short ({} bytes)",
+                        idx_content.len()
+                    );
+                    failed_blocks += 1;
+                } else {
+                    let sentinel = &idx_content[idx_content.len() - 4..];
+                    let m = (idx_content.len() - 4) / 4;
+                    if sentinel == b"ZMBC" {
+                        emit!(w, "  [OK]   IDX   {m} entries + ZMBC sentinel");
+                        ok_blocks += 1;
+                    } else {
+                        emit!(
+                            w,
+                            "  [FAIL] IDX   bad sentinel: {:02X?} (expected ZMBC)",
+                            sentinel
+                        );
+                        failed_blocks += 1;
+                    }
+                    total_blocks += 1;
+                }
+                break; // ZIDX is always last
+            }
+            b"META" => {
+                // Metadata chunk: verify CRC, skip content.
+                let meta_content = read_chunk_payload(&mut reader, chunk_hdr.length)
+                    .map_err(|e| format!("read META payload: {e}"))?;
+                if let Err(e) = verify_chunk_crc(&chunk_hdr, &meta_content) {
+                    emit!(w, "  [FAIL] META  {e}");
+                    failed_blocks += 1;
+                } else {
+                    emit!(w, "  [OK]   META  {} bytes", meta_content.len());
+                    ok_blocks += 1;
+                }
+                total_blocks += 1;
+            }
             _ => {
-                let flags_byte = block.flags_byte();
-                let msg = format!(
-                    "Block #{block_idx}: unknown ContainerBlock variant (flags byte 0x{flags_byte:02X})"
-                );
-                emit!(w, "  [FAIL] #{block_idx:>3}   ?   {msg}");
-                failures.push(msg);
-                failed_blocks += 1;
+                // Unknown chunk: skip by length (forward-compatible).
+                let _ = read_chunk_payload(&mut reader, chunk_hdr.length);
             }
         }
     }
 
+    // ── 4. Audit summary ─────────────────────────────────────────────
     let audit_failed =
         !fr_mismatches.is_empty() || !audio_mismatches.is_empty() || !dim_mismatches.is_empty();
     if audit_failed {
@@ -403,9 +416,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
         emit!(
             w,
             "Per-GOP audit: {} dimension + {} framerate + {} audio mismatch(es) across {total_blocks} GOPs",
-            dim_mismatches.len(),
-            fr_mismatches.len(),
-            audio_mismatches.len()
+            dim_mismatches.len(), fr_mismatches.len(), audio_mismatches.len()
         );
         if verbose {
             for m in dim_mismatches
@@ -422,21 +433,21 @@ pub(crate) fn run_verify_with_writer<W: Write>(
     if failed_blocks == 0 && !audit_failed {
         emit!(
             w,
-            "OK: {ok_blocks}/{total_blocks} blocks clean; {total_frames} frames walked; .zmbc file is bit-rot-free."
+            "OK: {ok_blocks}/{total_blocks} chunks clean; {total_frames} frames walked; .zmbc file is bit-rot-free."
         );
         Ok(())
     } else {
         if failed_blocks > 0 {
             emit!(
                 w,
-                "FAIL: {failed_blocks}/{total_blocks} blocks corrupted; {total_frames} frames walked."
+                "FAIL: {failed_blocks}/{total_blocks} chunks corrupted; {total_frames} frames walked."
             );
             for entry in &failures {
                 emit!(w, "  -> {entry}");
             }
         }
         Err(format!(
-            "verify FAILED: {failed_blocks}/{total_blocks} blocks corrupted{}",
+            "verify FAILED: {failed_blocks}/{total_blocks} chunks corrupted{}",
             if audit_failed {
                 format!(
                     "; {} time/audio audit mismatch(es)",
