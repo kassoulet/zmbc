@@ -2,7 +2,7 @@
 //! `.zmbc` header parsing & writing — see [`docs/FORMAT.md`](../docs/FORMAT.md).
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 
 use crate::error::ZmbzError;
 
@@ -20,7 +20,7 @@ pub const VERSION: u16 = 1;
 
 /// Size of the fixed ZMBC header in bytes (SPEC §3.1).
 ///
-/// Layout, 40-byte total:
+/// Layout, 36-byte total:
 ///
 /// | Offset | Size | Field |
 /// |--------|------|----------------------------------|
@@ -39,15 +39,23 @@ pub const VERSION: u16 = 1;
 /// | `0x1B` | 4 | FrameCount (LE u32; 0=streaming) |
 /// | `0x1F` | 1 | HeaderFlags (bit0=footer) |
 /// | `0x20` | 1 | DisplayAspectRatio (0=square,1=4:3)|
-/// | `0x21` | 4 | MetadataSize (LE u32; 0=no metadata) |
-/// | `0x25` | 3 | Reserved (ignored on read) |
-pub const HEADER_SIZE: usize = 40;
+/// | `0x21` | 3 | Reserved (ignored on read) |
+pub const HEADER_SIZE: usize = 36;
+
+/// File-absolute byte offset where the first GOP chunk starts.
+///
+/// fourcc-chunked layout: the ZMBC chunk wraps the 32-byte header
+/// content in a 12-byte chunk header, so the first GOP starts at:
+/// `CHUNK_HEADER_SIZE + (HEADER_SIZE - MAGIC.len()) = 12 + 32 = 44`.
+pub const FIRST_GOP_OFFSET: u64 =
+    (crate::chunk::CHUNK_HEADER_SIZE as u64) + (HEADER_SIZE as u64 - MAGIC.len() as u64);
 
 /// Header flag bit 0 — emit a footer index at EOF.
 pub const FLAG_FOOTER_INDEX_PRESENT: u8 = 0x01;
 
-/// Header flag bit 1 — metadata block present between index and trailer.
-pub const FLAG_METADATA_PRESENT: u8 = 0x02;
+// Header flag bit 1 (formerly FLAG_METADATA_PRESENT) is now reserved.
+// With the fourcc-chunked container, metadata presence is determined by
+// walking chunks for a "META" fourcc, not by a header flag bit.
 
 /// Header flag bit 2 — per-GOP variant data is present in this file
 /// (e.g. multi-resolution via `--multi-res`, per-GOP framerate/audio via
@@ -287,16 +295,10 @@ impl HeaderFlags {
             Self(self.0 & !FLAG_FOOTER_INDEX_PRESENT)
         }
     }
-    pub fn has_metadata(self) -> bool {
-        (self.0 & FLAG_METADATA_PRESENT) != 0
-    }
-    pub fn with_metadata(self, on: bool) -> Self {
-        if on {
-            Self(self.0 | FLAG_METADATA_PRESENT)
-        } else {
-            Self(self.0 & !FLAG_METADATA_PRESENT)
-        }
-    }
+    /// `has_metadata` / `with_metadata` were removed — metadata
+    /// presence is determined by walking fourcc chunks for a `"META"`
+    /// chunk, not by a header flag bit. Bit 1 (formerly
+    /// `FLAG_METADATA_PRESENT`) is now reserved.
     pub fn has_per_gop_framerate(self) -> bool {
         (self.0 & FLAG_PER_GOP_FRAMERATE) != 0
     }
@@ -364,12 +366,11 @@ pub struct ZmbzHeader {
     pub audio_bits_per_sample: u8,
     /// Display aspect ratio: `PAR_SQUARE` (0x00) for square 1:1 pixels,
     /// `PAR_4_3` (0x01) for 4:3 stretched (DOS 320×200 / 640×400).
+    ///
+    /// `metadata_size` and `FLAG_METADATA_PRESENT` were removed —
+    /// the fourcc-chunked container makes metadata self-describing via
+    /// the `"META"` chunk wrapper.
     pub display_aspect_ratio: u8,
-    /// Size in bytes of the metadata block (0 = no metadata).
-    /// The metadata block sits between the footer index array and the
-    /// trailer. It consists of 4-byte magic "META" followed by
-    /// zstd-compressed JSON.
-    pub metadata_size: u32,
 }
 
 impl ZmbzHeader {
@@ -420,19 +421,16 @@ impl ZmbzHeader {
 
         let display_aspect_ratio = reader.read_u8()?;
 
-        // Metadata size: 4 bytes at offset 0x21..0x24 (was reserved).
-        let metadata_size = reader.read_u32::<LittleEndian>()?;
-
-        // Skip 3 remaining reserved bytes (offset 0x25..0x27).
+        // Skip 3 reserved bytes (offset 0x21..0x23).
         let mut reserved = [0u8; 3];
         reader.read_exact(&mut reserved)?;
 
         if let Some(first_nonzero) = reserved.iter().position(|&b| b != 0) {
-            let offset = 0x25 + first_nonzero;
+            let offset = 0x21 + first_nonzero;
             eprintln!(
                 "[zmbc-core] warning: non-zero reserved byte in .zmbc header at offset 0x{offset:02X} \
                  (value: 0x{:02X}); the file is either corrupted or encoded by a future format \
-                 version. The 37 documented bytes are still valid.",
+                 version. The 33 documented bytes are still valid.",
                 reserved[first_nonzero]
             );
         }
@@ -502,15 +500,9 @@ impl ZmbzHeader {
             return Err(ZmbzError::UnknownDisplayAspectRatio(display_aspect_ratio));
         }
 
-        // Metadata flag/size consistency: a file with metadata_size > 0
-        // must have FLAG_METADATA_PRESENT set, and vice versa.
-        let has_meta = (flags_byte & FLAG_METADATA_PRESENT) != 0;
-        if has_meta != (metadata_size > 0) {
-            return Err(ZmbzError::MetadataFlagMismatch {
-                flag_set: has_meta,
-                size: metadata_size,
-            });
-        }
+        // metadata is discovered via fourcc chunk walk, not
+        // a header flag bit. The former FLAG_METADATA_PRESENT (bit 1)
+        // is now reserved.
 
         Ok(ZmbzHeader {
             width,
@@ -525,13 +517,57 @@ impl ZmbzHeader {
             flags,
             audio_bits_per_sample,
             display_aspect_ratio,
-            metadata_size,
         })
     }
 
-    /// Write the header in canonical 40-byte ZMBC binary layout to `writer`.
-    /// Maximum bytes a single video payload should ever occupy.
-    /// Used as a parser-safety cap: `width × height × bpp × 4`.
+    /// Detect whether `data` starts with a fourcc-chunked ZMBC header.
+    ///
+    /// Both chunked and flat formats start with `"ZMBC"` at
+    /// byte 0. The discriminant is bytes 4–7 as a u32 LE:
+    /// - Chunked: `== 32` (the ZMBC chunk's content length = HEADER_SIZE - 4)
+    /// - Flat:    `== 1`  (VERSION u16 LE = 0x0001)
+    ///
+    /// Returns `false` when `data` is shorter than 8 bytes.
+    pub fn is_chunked(data: &[u8]) -> bool {
+        data.len() >= 8
+            && &data[0..4] == &MAGIC
+            && u32::from_le_bytes([data[4], data[5], data[6], data[7]])
+                == (HEADER_SIZE - MAGIC.len()) as u32
+    }
+
+    /// Auto-detect chunked vs flat format and read the header from a
+    /// byte buffer.
+    ///
+    /// For chunked format: expects at least [`FIRST_GOP_OFFSET`] bytes
+    /// (12-byte chunk header + 32-byte content). Strips the chunk
+    /// wrapper, prepends MAGIC, and parses.
+    ///
+    /// For flat format: expects at least [`HEADER_SIZE`] bytes and
+    /// parses directly.
+    ///
+    /// **Note:** This does NOT verify the chunk CRC-32C. Callers that
+    /// need CRC verification (e.g. stream-based readers) should use
+    /// [`Self::is_chunked`] for detection and handle the chunk read
+    /// themselves via [`crate::chunk::read_chunk`].
+    pub fn read_auto(buffer: &[u8]) -> Result<Self, ZmbzError> {
+        if Self::is_chunked(buffer) {
+            if buffer.len() < FIRST_GOP_OFFSET as usize {
+                return Err(ZmbzError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "buffer too small for chunked ZMBC header",
+                )));
+            }
+            let content = &buffer[crate::chunk::CHUNK_HEADER_SIZE..FIRST_GOP_OFFSET as usize];
+            let mut full = Vec::with_capacity(HEADER_SIZE);
+            full.extend_from_slice(&MAGIC);
+            full.extend_from_slice(content);
+            Self::read(&mut Cursor::new(&full))
+        } else {
+            Self::read(&mut Cursor::new(buffer))
+        }
+    }
+
+    /// Write the header in canonical 36-byte ZMBC binary layout to `writer`.
     ///
     /// Computed via `u64` to avoid overflow on 32-bit targets
     /// (wasm32). The result is cast to `usize` only after the
@@ -583,7 +619,6 @@ impl ZmbzHeader {
         writer.write_u32::<LittleEndian>(self.frame_count)?;
         writer.write_u8(self.flags.as_byte())?;
         writer.write_u8(self.display_aspect_ratio)?;
-        writer.write_u32::<LittleEndian>(self.metadata_size)?;
         writer.write_all(&[0u8; 3])?; // reserved
         Ok(())
     }
@@ -613,13 +648,12 @@ mod tests {
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 16,
             display_aspect_ratio: PAR_SQUARE,
-            metadata_size: 0,
         }
     }
 
     #[test]
-    fn header_size_is_40() {
-        assert_eq!(HEADER_SIZE, 40);
+    fn header_size_is_36() {
+        assert_eq!(HEADER_SIZE, 36);
         assert_eq!(MAGIC, *b"ZMBC");
         assert_eq!(VERSION, 1);
         assert_eq!(FLAG_FOOTER_INDEX_PRESENT, 0x01);
@@ -665,7 +699,6 @@ mod tests {
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 16,
             display_aspect_ratio: PAR_SQUARE,
-            metadata_size: 0,
         };
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
@@ -709,10 +742,8 @@ mod tests {
         assert_eq!(buf[31], 0x00);
         // 0x20 display_aspect_ratio = 0 (square)
         assert_eq!(buf[32], PAR_SQUARE);
-        // 0x21..0x25 metadata_size = 0 LE
-        assert_eq!(u32::from_le_bytes([buf[33], buf[34], buf[35], buf[36]]), 0);
-        // 0x25..0x28 reserved = 3 zero bytes
-        assert_eq!(&buf[37..40], &[0u8; 3]);
+        // 0x21..0x24 reserved = 3 zero bytes
+        assert_eq!(&buf[33..36], &[0u8; 3]);
     }
 
     #[test]
@@ -894,20 +925,14 @@ mod tests {
             .with_per_gop_framerate(true)
             .with_per_gop_audio(true)
             .has_per_gop_time_audio_block());
-        // Independent of unrelated bits (footer/metadata untouched).
-        let f = HeaderFlags::FOOTER_PRESENT
-            .with_metadata(true)
-            .with_per_gop_framerate(true);
+        // Independent of unrelated bits (footer untouched).
+        let f = HeaderFlags::FOOTER_PRESENT.with_per_gop_framerate(true);
         assert!(f.has_footer_index());
-        assert!(f.has_metadata());
         assert!(f.has_per_gop_time_audio_block());
     }
 
-    /// Build a minimal-valid 40-byte header buffer with the given
-    /// width/height/PAR/reserved override. The pixel format,
-    /// compression, audio codec, framerate, and other fields are
-    /// set to conformant defaults so the §3.2 validation passes
-    /// and the new PAR/reserved checks are exercised in isolation.
+    /// Build a minimal-valid 36-byte header buffer with the given
+    /// width/height/PAR/reserved override.
     fn make_header_buf(width: u16, height: u16, par: u8, reserved: [u8; 3]) -> Vec<u8> {
         let mut buf = vec![0u8; HEADER_SIZE];
         buf[..4].copy_from_slice(&MAGIC);
@@ -926,8 +951,8 @@ mod tests {
         // bytes 27..31 = frame_count (0 = streaming sentinel)
         // bytes 31..32 = flags + display_aspect_ratio placeholder
         buf[32] = par;
-        // metadata_size = 0 (bytes 33..37, u32 LE)
-        buf[37..40].copy_from_slice(&reserved);
+        // reserved = 3 zero bytes at 0x21..0x23
+        buf[33..36].copy_from_slice(&reserved);
         buf
     }
 
@@ -1179,19 +1204,17 @@ mod tests {
         // The explicit bit also works independently.
         let f = HeaderFlags::EMPTY
             .with_footer_index(true)
-            .with_metadata(true)
             .with_per_gop_variants(true);
         assert!(f.has_per_gop_variants());
         assert!(f.has_footer_index());
-        assert!(f.has_metadata());
     }
 
     #[test]
     fn flag_has_per_gop_variants_unrelated_bits_do_not_trigger() {
-        // Footer / metadata alone should NOT trigger.
+        // Footer alone should NOT trigger.
         let f = HeaderFlags::FOOTER_PRESENT;
         assert!(!f.has_per_gop_variants());
-        let f = HeaderFlags::EMPTY.with_metadata(true);
-        assert!(!f.has_per_gop_variants());
+        // the former FLAG_METADATA_PRESENT bit (bit 1) is now
+        // reserved — no explicit metadata-bit test needed (was removed).
     }
 }

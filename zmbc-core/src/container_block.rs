@@ -11,8 +11,8 @@
 //! pipeline.
 //!
 //! - **O.9b** ([`docs/FORMAT.md`](../docs/FORMAT.md) GOP Block Layout):
-//! per-GOP [`GopBlock`] — 32-byte lead-in
-//! (`flags(1) + gop_crc32c(4) + gop_video_(un)compressed(8) +
+//! per-GOP [`GopBlock`] — 28-byte lead-in (, was 32 bytes before
+//! gop_crc32c removal): `(flags(1) + gop_video_(un)compressed(8) +
 //! keyframe_decompressed(4) + frame_count(2) + gop_audio_(un)compressed(8)`)
 //! followed by one zlib/zstd stream spanning the GOP's keyframe + K-1
 //! deltas plus one continuous FLAC stream spanning the GOP's K
@@ -271,7 +271,6 @@ mod tests {
             flags: crate::header::HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,
             display_aspect_ratio: crate::header::PAR_SQUARE,
-            metadata_size: 0,
         }
         .write(&mut buf)
         .unwrap();
@@ -331,7 +330,7 @@ mod tests {
                 assert!(f1.is_keyframe());
 
                 assert_eq!(f2.video_payload, vec![4, 5, 6, 7]);
-                assert_eq!(f2.audio_payload, vec![]);
+                assert_eq!(f2.audio_payload, Vec::<u8>::new());
                 assert!(!f2.is_keyframe());
             }
             _ => panic!("expected two Frame variants, got {b1:?}, {b2:?}"),

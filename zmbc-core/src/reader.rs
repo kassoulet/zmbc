@@ -1,11 +1,11 @@
 #![allow(clippy::doc_lazy_continuation)]
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
+use crate::chunk::read_chunk;
 use crate::container_block::{read_container_block, ContainerBlock};
 use crate::error::ZmbzError;
-use crate::footer::Trailer;
-use crate::footer::TRAILER_SIZE;
-use crate::header::{ZmbzHeader, HEADER_SIZE};
+use crate::footer::ZmbzIndex;
+use crate::header::{ZmbzHeader, FIRST_GOP_OFFSET, HEADER_SIZE, MAGIC};
 
 /// A streaming reader for `.zmbc` files.
 ///
@@ -37,7 +37,7 @@ pub struct ZmbzReader<R: Read + Seek> {
     source: BufReader<R>,
     frame_index: u64,
     /// Number of bytes consumed from the stream by successful
-    /// `FrameBlock::read` calls plus the 32-byte header. Tracked
+    /// `FrameBlock::read` calls plus the header region. Tracked
     /// manually (not via `seek(SeekFrom::Current(0))`) so the
     /// BufReader's internal 8KB buffer is preserved across frame
     /// reads — `seek(Current(0))` would discard the buffer and force
@@ -47,8 +47,11 @@ pub struct ZmbzReader<R: Read + Seek> {
     /// reaches or exceeds this byte offset, or when fewer than 13
     /// bytes remain (the min FrameBlock lead-in size). Set when the
     /// header's `FLAG_FOOTER_INDEX_PRESENT` is set, so the Index
-    /// Array + Trailer bytes are not misread as frame blocks.
+    /// Array bytes are not misread as frame blocks.
     stream_end: Option<u64>,
+    /// true when the file uses fourcc-chunked format.
+    #[allow(dead_code)]
+    chunked: bool,
 }
 
 impl<R: Read + Seek> ZmbzReader<R> {
@@ -61,42 +64,64 @@ impl<R: Read + Seek> ZmbzReader<R> {
         let file_size = source.seek(SeekFrom::End(0))?;
         source.seek(SeekFrom::Start(0))?;
         let mut buf_reader = BufReader::new(source);
-        let header = ZmbzHeader::read(&mut buf_reader)?;
 
-        // If the header advertises a footer, compute where the frame
-        // block stream ends by reading the trailer's `index_start`
-        // field directly.
-        //
-        // **Why not compute from `frame_count`?** The footer index is
-        // per-GOP (one `IndexEntry` per GOP block), but `frame_count`
-        // counts *frames*, not GOPs. The previous code computed
-        // `frame_count * INDEX_ENTRY_SIZE + TRAILER_SIZE`, which is
-        // wrong for any file with `frame_count > 0` and GOPs larger
-        // than 1 frame — the computed footer size was too large,
-        // `stream_end` was set too early, and the reader stopped
-        // reading frame blocks prematurely, missing most of the file
-        // (GLM.md issue #4).
-        //
-        // The fix: always read the trailer from the end of the file to
-        // get `index_start` directly. This is what the `frame_count == 0`
-        // path already did, and what `SeekableZmbcReader` does too.
-        // The trailer is always the last `TRAILER_SIZE` bytes of the
-        // file when the footer flag is set.
+        // auto-detect chunked vs flat format.
+        // Both start with "ZMBC" at byte 0. Chunked: bytes 4-7 = length=32
+        // (u32 LE → 0x20 0x00 0x00 0x00). Flat: bytes 4-5 = VERSION=1
+        // (u16 LE → 0x01 0x00).
+        let mut probe = [0u8; 12];
+        let n = std::io::Read::read(&mut buf_reader, &mut probe)?;
+        if n < 12 {
+            return Err(ZmbzError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "file too small for header",
+            )));
+        }
+        buf_reader.seek(SeekFrom::Start(0))?;
+
+        let chunked = ZmbzHeader::is_chunked(&probe);
+
+        let header = if chunked {
+            // read ZMBC chunk, verify CRC, parse header from
+            // content (prepend MAGIC since ZmbzHeader::read expects 36 bytes).
+            let (name, content) = read_chunk(&mut buf_reader)?;
+            if &name != b"ZMBC" {
+                return Err(ZmbzError::BadMagic(name));
+            }
+            let mut full = Vec::with_capacity(HEADER_SIZE);
+            full.extend_from_slice(&MAGIC);
+            full.extend_from_slice(&content);
+            ZmbzHeader::read(&mut std::io::Cursor::new(&full))?
+        } else {
+            // Legacy flat format.
+            ZmbzHeader::read(&mut buf_reader)?
+        };
+
+        let base_offset = if chunked {
+            FIRST_GOP_OFFSET
+        } else {
+            HEADER_SIZE as u64
+        };
+
+        // Footer-awareness: use ZmbzIndex::parse_from_end (ZIDX
+        // chunk discovery) when the footer flag is set. The old Trailer
+        // path at EOF-16 is still handled as a legacy fallback inside
+        // parse_from_end.
         let stream_end = if header.flags.has_footer_index() {
-            if file_size >= HEADER_SIZE as u64 + TRAILER_SIZE as u64 {
-                buf_reader.seek(SeekFrom::Start(
-                    file_size.saturating_sub(TRAILER_SIZE as u64),
-                ))?;
-                let trailer = Trailer::read(&mut buf_reader)?;
-                buf_reader.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
-                Some(trailer.index_start.max(HEADER_SIZE as u64))
-            } else {
-                // File is too small to contain a trailer — treat as
-                // no footer boundary (the read will surface an error
-                // naturally when it hits EOF).
-                None
+            match ZmbzIndex::parse_from_end(&mut buf_reader, 0, file_size) {
+                Ok(idx) => {
+                    let end = idx.index_start();
+                    buf_reader.seek(SeekFrom::Start(base_offset))?;
+                    Some(end)
+                }
+                Err(_) => {
+                    // Footer corrupt — degrade gracefully.
+                    buf_reader.seek(SeekFrom::Start(base_offset))?;
+                    None
+                }
             }
         } else {
+            buf_reader.seek(SeekFrom::Start(base_offset))?;
             None
         };
 
@@ -104,9 +129,9 @@ impl<R: Read + Seek> ZmbzReader<R> {
             header,
             source: buf_reader,
             frame_index: 0,
-            // Header is already consumed by the time we get here.
-            bytes_read: HEADER_SIZE as u64,
+            bytes_read: base_offset,
             stream_end,
+            chunked,
         })
     }
 
@@ -207,7 +232,6 @@ mod tests {
             flags: crate::header::HeaderFlags::EMPTY,
             audio_bits_per_sample: 16,
             display_aspect_ratio: crate::header::PAR_SQUARE,
-            metadata_size: 0,
         }
     }
 
@@ -251,7 +275,7 @@ mod tests {
         match &fr2 {
             ContainerBlock::Frame(f) => {
                 assert_eq!(f.video_payload, vec![4, 5, 6]);
-                assert_eq!(f.audio_payload, vec![]);
+                assert_eq!(f.audio_payload, Vec::<u8>::new());
                 assert!(!f.is_keyframe());
             }
             other => panic!("expected Frame variant, got {other:?}"),
@@ -279,7 +303,6 @@ mod tests {
             flags: crate::header::HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,
             display_aspect_ratio: crate::header::PAR_SQUARE,
-            metadata_size: 0,
         };
         h.write(&mut buf).unwrap();
 

@@ -9,36 +9,21 @@
 
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
+use crate::chunk::read_chunk;
+#[cfg(test)]
+use crate::chunk::CHUNK_HEADER_SIZE;
 use crate::container_block::{read_container_block, ContainerBlock};
 use crate::decode::{DecodedFrame, ZmbzDecoder};
 use crate::error::ZmbzError;
 use crate::footer::ZmbzIndex;
 use crate::frame::FrameFlags;
 use crate::gop_block::{read_gop_block, GopTimeAudio};
-use crate::header::ZmbzHeader;
+use crate::header::{ZmbzHeader, FIRST_GOP_OFFSET, HEADER_SIZE};
 use crate::FrameBlock;
 
 /// Serialize any `ContainerBlock` back to its canonical wire bytes.
-/// Used by the stream-CRC walker so the same integrity calculation
-/// runs against legacy per-frame `Frame` and O.9b `Gop` variants uniformly.
-///
-/// **CRC-domain clarification (the asymmetry easy to flip).** The
-/// per-GopBlock [`crate::GopBlock::gop_crc32c`] field has its CRC
-/// taken over `(gop_video_payload ‖ gop_audio_payload)` ONLY — it
-/// does NOT cover the 32-byte GopBlock lead-in. The per-file
-/// `stream_crc32c` stamped in the trailer (and the value the walker
-/// here recomputes) DOES cover every on-disk byte: the lead-in +
-/// every gop_video_payload + every gop_audio_payload, in declared
-/// order. The two CRCs live at different granularities; both are
-/// required. A future maintainer touching this fn must keep the
-/// walker domain equal to `[header || every block.write() bytes]`,
-/// not `[header || every payload-only region]`, or every footer
-/// `StreamChecksumMismatch` check will start red-lighting valid
-/// files. Mirror of [`crate::gop_block::GopBlock::with_audio`]'s
-/// CRC computation confirms the per-GopBlock `gop_crc32c` domain.
-///
-/// Inner errors are surfaced so the caller can return them as
-/// [`ZmbzError::Io`] contexts to the user.
+/// (Kept for test helper backward compatibility.)
+#[allow(dead_code)]
 fn serialize_container_block_for_crc(
     block: &ContainerBlock,
     out: &mut Vec<u8>,
@@ -53,170 +38,101 @@ fn serialize_container_block_for_crc(
     })
 }
 
-/// Random-access `.zmbc` reader backed by `Read + Seek`.
-///
-/// Construct with [`SeekableZmbcReader::new`] — that reads the header
-/// and, when [`crate::header::FLAG_FOOTER_INDEX_PRESENT`] is set in
-/// the header, also parses the footer index by seeking to the end of
-/// the file. If the flag is clear, [`Self::index`] returns `None` and
-/// [`Self::seek_to_frame`] returns [`ZmbzError::NoFooterIndex`].
-///
-/// O.9b support: `next_frame` and `seek_to_frame` dispatch on the
-/// GOP_BLOCK bit of byte 0, so legacy per-frame files (per-frame) and O.9b
-/// files (per-GOP-atomic) share the same interface. The CRC walker
-/// in `new` and `seek_to_frame` walk the polymorphic
-/// [`ContainerBlock`] enum and serialize each variant back to its
-/// canonical wire bytes for the CRC calculation.
+/// Remove the global stream CRC walk + cache.
+/// each chunk carries its own CRC-32C, verified on read.
 pub struct SeekableZmbcReader<R: Read + Seek> {
     header: ZmbzHeader,
     source: BufReader<R>,
-    /// `Some(idx)` if the footer was parsed successfully —
-    /// `None` for files without `FLAG_FOOTER_INDEX_PRESENT` or
-    /// when the footer is corrupt/unreadable.
     index: Option<ZmbzIndex>,
-    /// Byte offset where frame blocks end. When a footer index
-    /// was parsed this is `index.index_start()`; otherwise it is
-    /// computed from `header.frame_count` (fallback).
+    /// Byte offset where frame blocks end (= index_start or file_size).
     stream_end: u64,
-    /// Total file size, captured at construction time so the parser
-    /// can validate offset bounds without re-seeking today.
+    /// Total file size, captured at construction time.
     file_size: u64,
-    /// Monotonically-increasing block counter for `next_frame()`
-    /// diagnostics — so CRC mismatches blame the correct unit
-    /// instead of always reporting unit 0. (Numbered per
-    /// container-block, not per-frame — the GOP-atomic case where one
-    /// container holds multiple frames.)
     next_block_index: u64,
-    /// Whole-stream CRC-32C recomputed and verified at construction
-    /// time whenever the footer index parses successfully. Cached so
-    /// `info --footer-details` (and any other caller that wants the
-    /// value) can avoid re-walking the file. `None` if no footer
-    /// was parsed (no `FLAG_FOOTER_INDEX_PRESENT`, or footer corrupt
-    /// and the graceful-degradation path ran) — in that case callers
-    /// either report "ABSENT" or fall back to walking themselves.
-    computed_stream_crc: Option<u32>,
+    /// true when the file uses fourcc-chunked format.
+    #[allow(dead_code)]
+    chunked: bool,
 }
 
 impl<R: Read + Seek> SeekableZmbcReader<R> {
     /// Read the header and (if the header advertises one) the footer
     /// index. The source must be at byte 0.
     ///
-    /// When `FLAG_FOOTER_INDEX_PRESENT` is set and a footer index is
-    /// parsed, this also verifies the whole-stream CRC-32C (§3.2): it
-    /// re-reads header + all frame blocks, computes the CRC, and
-    /// compares against the trailer's `stream_crc32c`. A mismatch is a
-    /// hard error ([`ZmbzError::StreamChecksumMismatch`]) — the reader
-    /// will not open a file with a corrupted stream CRC.
+    /// auto-detects fourcc-chunked vs legacy flat format by
+    /// peeking at the first 4 bytes. "ZMBC" → chunked (reads ZMBC
+    /// chunk wrapper, verifies CRC, parses 32-byte header content).
+    /// Otherwise → legacy flat format.
     pub fn new(mut source: R) -> Result<Self, ZmbzError> {
-        // Capture total size before consuming the header — `seek_to_end`
-        // is cheap on std `File`.
         let file_size = source.seek(std::io::SeekFrom::End(0))?;
         source.seek(std::io::SeekFrom::Start(0))?;
         let mut buf = BufReader::new(source);
 
-        let header = ZmbzHeader::read(&mut buf)?;
+        // Detect chunked vs flat: peek at first 4 bytes.
+        let mut probe = [0u8; 12];
+        let n = std::io::Read::read(&mut buf, &mut probe)?;
+        if n < 12 {
+            return Err(ZmbzError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "file too small for header",
+            )));
+        }
+        buf.seek(SeekFrom::Start(0))?;
+
+        let chunked = ZmbzHeader::is_chunked(&probe);
+
+        let header = if chunked {
+            // read ZMBC chunk, verify CRC, parse header from content.
+            // Prepend MAGIC since ZmbzHeader::read() expects 36 bytes.
+            let (name, content) = read_chunk(&mut buf)?;
+            if &name != b"ZMBC" {
+                return Err(ZmbzError::BadMagic(name));
+            }
+            let mut full = Vec::with_capacity(HEADER_SIZE);
+            full.extend_from_slice(&crate::header::MAGIC);
+            full.extend_from_slice(&content);
+            ZmbzHeader::read(&mut std::io::Cursor::new(&full))?
+        } else {
+            // Legacy flat format.
+            ZmbzHeader::read(&mut buf)?
+        };
 
         // ── Footer index parsing (best-effort) ──
-        //
-        // If the header advertises a footer index, try to parse it.
-        // When the footer is corrupt or unreadable, set `index = None`
-        // and fall back to a computed `stream_end` based on
-        // `header.frame_count` — the player can still stream frames
-        // sequentially, just without random-access seeking.
-        let (index, stream_end, computed_stream_crc) = if header.flags.has_footer_index() {
-            // Post-O.9 the index is per-GOP (not per-frame), so the
-            // header's `frame_count` no longer matches the entry count.
-            // Pass 0 as the declared GOP count to read all available
-            // entries; the stream CRC provides integrity.
+        let (index, stream_end) = if header.flags.has_footer_index() {
             match ZmbzIndex::parse_from_end(&mut buf, 0, file_size) {
                 Ok(mut idx) => {
-                    // Set declared_frames from the header so
-                    // gop_frame_count() and nearest_prior_keyframe()
-                    // work correctly for GOP-atomic files. parse_from_end
-                    // can't set this itself because it receives
-                    // declared_count=0 (read all entries regardless of
-                    // count), leaving declared_frames=0.
                     idx.declared_frames = header.frame_count;
 
-                    buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
-
-                    // Verify the whole-stream CRC-32C.
-                    let stored_crc = idx.trailer.stream_crc32c;
-                    let payload_cap = header.width as usize
-                        * header.height as usize
-                        * header.pixel_format.bpp_bytes()
-                        * 4;
-
-                    buf.seek(std::io::SeekFrom::Start(0))?;
-                    let mut header_bytes = [0u8; crate::header::HEADER_SIZE];
-                    std::io::Read::read_exact(&mut buf, &mut header_bytes)?;
-                    let mut crc = crc32c::crc32c(&header_bytes);
-
-                    buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
-                    let frame_bytes = idx
-                        .index_start()
-                        .saturating_sub(crate::header::HEADER_SIZE as u64);
-                    {
-                        let mut limited = (&mut buf).take(frame_bytes);
-                        let mut fi: u64 = 0;
-                        let expect_time_audio = header.flags.has_per_gop_time_audio_block();
-                        while let Some(block) =
-                            read_container_block(&mut limited, fi, payload_cap, expect_time_audio)?
-                        {
-                            let mut block_bytes = Vec::new();
-                            serialize_container_block_for_crc(&block, &mut block_bytes).map_err(
-                                |e| {
-                                    ZmbzError::Io(std::io::Error::new(
-                                        std::io::ErrorKind::InvalidData,
-                                        format!("serialize block {fi} for CRC: {e}"),
-                                    ))
-                                },
-                            )?;
-                            crc = crc32c::crc32c_append(crc, &block_bytes);
-                            fi += 1;
-                        }
+                    if chunked {
+                        // each GOP chunk has its own CRC, verified
+                        // on read. No global stream CRC walk needed.
+                        buf.seek(SeekFrom::Start(FIRST_GOP_OFFSET))?;
+                    } else {
+                        buf.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
                     }
-
-                    if crc != stored_crc {
-                        return Err(ZmbzError::StreamChecksumMismatch {
-                            header_crc: crc,
-                            footer_crc: stored_crc,
-                        });
-                    }
-
-                    // Cache the verified CRC. Callers that need to
-                    // display it (`info --footer-details`, audit
-                    // tooling, etc.) read it from `computed_stream_crc()`
-                    // — saving a second EOF-walk that the old code path
-                    // performed redundantly. The constructor already
-                    // verified `crc == stored_crc` for the file to open,
-                    // so attributing "[matches]" to the cached value is
-                    // exact, not a heuristic.
-                    let verified_crc = crc;
-                    buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
 
                     let index_start = idx.index_start();
-                    (Some(idx), index_start, Some(verified_crc))
+                    (Some(idx), index_start)
                 }
                 Err(_) => {
-                    // Footer corrupt or missing — degrade gracefully.
-                    let end = if header.frame_count > 0 {
-                        let footer_size = header.frame_count as u64
-                            * crate::footer::INDEX_ENTRY_SIZE as u64
-                            + crate::footer::TRAILER_SIZE as u64;
-                        file_size
-                            .saturating_sub(footer_size)
-                            .max(crate::header::HEADER_SIZE as u64)
+                    // Footer corrupt — degrade gracefully.
+                    let stream_pos = if chunked {
+                        FIRST_GOP_OFFSET
                     } else {
-                        file_size
+                        HEADER_SIZE as u64
                     };
-                    buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
-                    (None, end, None)
+                    let end = file_size;
+                    buf.seek(SeekFrom::Start(stream_pos))?;
+                    (None, end)
                 }
             }
         } else {
-            buf.seek(std::io::SeekFrom::Start(crate::header::HEADER_SIZE as u64))?;
-            (None, file_size, None)
+            let stream_pos = if chunked {
+                FIRST_GOP_OFFSET
+            } else {
+                HEADER_SIZE as u64
+            };
+            buf.seek(SeekFrom::Start(stream_pos))?;
+            (None, file_size)
         };
 
         Ok(Self {
@@ -226,7 +142,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             stream_end,
             file_size,
             next_block_index: 0,
-            computed_stream_crc,
+            chunked,
         })
     }
 
@@ -246,95 +162,74 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         self.file_size
     }
 
-    /// Whole-stream CRC-32C recomputed and verified against the
-    /// trailer at construction time, cached so callers (notably
-    /// `info --footer-details`) can read it without re-walking the
-    /// file. Returns `None` for files that didn't have a parsable
-    /// footer index — the constructor's graceful-degradation path
-    /// returns a streaming-only reader in that case and has no
-    /// CRC to cache.
-    ///
-    /// When this returns `Some(crc)`, it is **the same value** as
-    /// `index().expect("footer present").stream_crc32c()`, having
-    /// been verified equal to that stored value at construction.
-    /// Reporting it as `[matches]` in any printed surface is exact,
-    /// not a re-walked heuristic.
-    ///
-    /// **Precondition for `Some`:** `flags.has_footer_index()` was
-    /// `true` AND `ZmbzIndex::parse_from_end` succeeded (i.e. the
-    /// magic / index_start bounds / partition-sum checks all passed).
-    /// If those hold, the constructor ran its CRC walk over header +
-    /// every container block and validated equality with
-    /// `trailer.stream_crc32c`. Callers that already gate on those
-    /// preconditions (the `info` subcommand does both) can safely
-    /// `.expect()` this getter.
+    /// global stream CRC was removed. Each chunk has its own
+    /// CRC-32C, verified on read. Returns None.
     pub fn computed_stream_crc(&self) -> Option<u32> {
-        self.computed_stream_crc
+        None
     }
 
-    /// Sequential read compatibility — mirrors [`crate::ZmbzReader::next_frame`]
-    /// so the seekable reader is a drop-in upgrade. Returns the
-    /// polymorphic [`ContainerBlock`] enum: legacy per-frame files yield
-    /// `Frame`, O.9b files yield `Gop`.
+    /// Sequential read — returns the next [`ContainerBlock`].
+    ///
+    /// chunked format: reads the GOP\0 chunk (header + CRC-verified
+    /// payload), then parses the GopBlock from the payload.
+    /// Legacy flat format: dispatches on GOP_BLOCK bit as before.
     pub fn next_frame(&mut self) -> Result<Option<ContainerBlock>, ZmbzError> {
-        // Guard the stream boundary so we never wander into the index
-        // array / trailer and misinterpret footer bytes as a frame
-        // lead-in (which would yield a bogus huge `audio_size` and
-        // panic with UnexpectedEof on `read_exact`). Note we use
-        // `stream_position()` which discards the BufReader's internal
-        // 8 KiB buffer — that's the trade-off the seekable reader
-        // makes for random-access support; the streaming reader above
-        // tracks `bytes_read` manually to avoid this cost.
         if self.source.stream_position()? >= self.stream_end {
             return Ok(None);
         }
-        // §3.2 cap from header dimensions.
         let max_payload = self.header.width as usize
             * self.header.height as usize
             * self.header.pixel_format.bpp_bytes()
             * 4;
         let idx = self.next_block_index;
+
+        if self.chunked {
+            // Read GOP\0 chunk: header + CRC-verified payload.
+            let (name, payload) = match crate::chunk::read_chunk(&mut self.source) {
+                Ok(c) => c,
+                Err(_) => return Ok(None),
+            };
+            if &name != b"GOP\0" {
+                // Hit the ZIDX chunk or unknown chunk — end of GOPs.
+                return Ok(None);
+            }
+            let gop = read_gop_block(
+                &mut std::io::Cursor::new(&payload),
+                idx,
+                self.header.flags.has_per_gop_time_audio_block(),
+            )?
+            .ok_or(ZmbzError::EmptyFrame)?;
+            self.next_block_index += 1;
+            return Ok(Some(ContainerBlock::Gop(gop)));
+        }
+
+        // Legacy flat format.
         let result = read_container_block(
             &mut self.source,
             idx,
             max_payload,
             self.header.flags.has_per_gop_time_audio_block(),
         );
-        if result.is_ok() {
-            self.next_block_index += 1;
+        match result {
+            Ok(block) => {
+                self.next_block_index += 1;
+                Ok(block)
+            }
+            // When the footer index was advertised but is corrupt
+            // (degraded streaming-only mode), BlockSizeExceedsFile means
+            // we've read past the last frame into the index/trailer area —
+            // treat as graceful EOF. A valid frame block never exceeds the
+            // payload cap.
+            Err(ZmbzError::BlockSizeExceedsFile { .. })
+                if self.index.is_none() && self.header.flags.has_footer_index() =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
         }
-        result
     }
 
     /// Seek to `target_frame` and decode it.
-    ///
-    /// Returns [`ZmbzError::NoFooterIndex`] if the footer was corrupt at
-    /// open time (see [`Self::new`]) — random-access requires a valid
-    /// footer. The streaming [`Self::next_frame`] path remains usable
-    /// when seek is not.
-    ///
-    /// Algorithm (legacy per-frame / per-frame GOP layout):
-    /// 1. Validate `target_frame` is in range and the footer index is parsed.
-    /// 2. Find the nearest prior keyframe (linear walk backwards — keyed
-    /// frames in DOSBox-style ZMBV are typically a few blocks apart).
-    /// 3. Seek the underlying source to that keyframe's offset.
-    /// 4. Construct a fresh [`ZmbzDecoder`] — its inflater state and
-    /// `prev_frame` must match the keyframe that initializes them.
-    /// 5. Walk forward, decoding each frame, until `target_frame` is reached.
-    /// Return the decoded RGBA framebuffer.
-    ///
-    /// Algorithm (O.9b / per-GOP-atomic layout):
-    /// 1–4 are identical up to the seek step.
-    /// 5. Decode the entire GOP via [`ZmbzDecoder::decode_gop_atomic`].
-    /// Pick the decoded RGBA framebuffer at `target_frame`'s
-    /// `offset_in_gop`.
-    ///
-    /// The dispatch between the two layouts is on bit 2 of byte 0 at
-    /// `start_offset`. legacy per-frame writers never set this bit — so the
-    /// dispatch is unambiguous.
-    ///
-    /// This is the fast path the SPEC §3.1 web player uses: range-requests
-    /// only the trailer + index + keyframe + deltas-in-between.
     pub fn seek_to_frame(&mut self, target_frame: u64) -> Result<DecodedFrame, ZmbzError> {
         let index = self.index.as_ref().ok_or(ZmbzError::NoFooterIndex)?;
         let target_us = target_frame as usize;
@@ -356,22 +251,50 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                 target: target_frame,
             })?;
 
-        // Seek the underlying source to the chosen keyframe and lay down
-        // a fresh decoder that sees the keyframe first. We then peek
-        // byte 0 to decide between O.9b (GOP-atomic) and pre-O.9b
-        // (per-frame).
-        self.source.seek(std::io::SeekFrom::Start(start_offset))?;
+        self.source.seek(SeekFrom::Start(start_offset))?;
+
+        if self.chunked {
+            // read GOP\0 chunk, verify CRC, parse GopBlock from content.
+            let (name, payload) = read_chunk(&mut self.source)?;
+            if &name != b"GOP\0" {
+                return Err(ZmbzError::EmptyFrame);
+            }
+            let gop = read_gop_block(
+                &mut std::io::Cursor::new(&payload),
+                kf_idx as u64,
+                self.header.flags.has_per_gop_time_audio_block(),
+            )?
+            .ok_or(ZmbzError::EmptyFrame)?;
+            let k = gop.frame_count as usize;
+            let mut decoder = ZmbzDecoder::new(
+                gop.gop_width,
+                gop.gop_height,
+                self.header.pixel_format.bpp(),
+            );
+            let gop_start_frame = kf_idx * k;
+            let offset_in_gop = target_us
+                .saturating_sub(gop_start_frame)
+                .min(k.saturating_sub(1));
+            let frames = decoder.decode_gop_atomic(
+                &gop.video.gop_video_payload,
+                self.header.compression,
+                gop.video.gop_video_uncompressed,
+                gop.video.keyframe_decompressed,
+                k.saturating_sub(1) as u32,
+            )?;
+            return Ok(frames
+                .get(offset_in_gop)
+                .cloned()
+                .unwrap_or_else(|| frames.last().cloned().unwrap()));
+        }
+
+        // Legacy flat format path.
         let mut decoder = ZmbzDecoder::new(
             self.header.width,
             self.header.height,
             self.header.pixel_format.bpp(),
         );
-
         let max_payload = self.height_bpp4_payload_cap();
-
-        // Peek byte 0 to dispatch on the GOP_BLOCK bit. Restore the
-        // cursor via SeekFrom::Current(-1) so the chosen reader's
-        // read_u8 sees the byte at byte 0.
         let mut peek = [0u8; 1];
         let n = self.source.read(&mut peek)?;
         if n == 0 {
@@ -381,12 +304,6 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         let is_gop = peek[0] & FrameFlags::FRAME_FLAG_GOP_BLOCK != 0;
 
         if is_gop {
-            // O.9b per-GOP path. Read one GopBlock and decode all K
-            // frames; pick the one at `target_frame`'s offset_in_gop.
-            // The `gop_frame_count` from declared_frames may differ
-            // from the on-disk `gop.frame_count` — the on-disk value
-            // is authoritative (it's stamped in the GOP lead-in and
-            // validated by `read_gop_block`).
             let gop = read_gop_block(
                 &mut self.source,
                 kf_idx as u64,
@@ -411,14 +328,9 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                 .unwrap_or_else(|| frames.last().cloned().unwrap()));
         }
 
-        // Pre-O.9b per-frame path (legacy). The decoder will panic on
-        // a width/height / bpp mismatch with the first keyframe — but
-        // the inner keyframe header carries the authoritative `bpp`,
-        // so any disagreement is real corruption.
         let gop_sz = if index.declared_frames > 0 {
             index.gop_frame_count()
         } else {
-            // When declared_frames is unknown, assume each GOP is 1 frame.
             1usize
         };
         let gop_start_frame = kf_idx * gop_sz;
@@ -428,8 +340,6 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             None => return Err(ZmbzError::EmptyFrame),
         };
         let mut decoded = decoder.decode(&block.video_payload, self.header.compression)?;
-
-        // Then decode deltas within the GOP to reach the target frame.
         for i in 1..=offset_in_gop {
             let frame_abs = (gop_start_frame + i) as u64;
             let block = match FrameBlock::read(&mut self.source, frame_abs, max_payload)? {
@@ -466,10 +376,10 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
     /// invalidated by each `seek` — that's the standard trade-off
     /// the seekable reader already makes for random-access support.
     ///
-    /// Implementation cost: O(M) seeks + 32-byte reads (+15 more per
+    /// Implementation cost: O(M) seeks + 28-byte reads (+15 more per
     /// GOP when §6.35's per-GOP time/audio block is active) where M is
     /// the GOP count. For a 2-hour movie at the default ~10s GOP
-    /// interval (M ≈ 720) this is ≈23 KB of read traffic — cheap.
+    /// interval (M ≈ 720) this is ≈20 KB of read traffic — cheap.
     ///
     /// Per-GOP stats are derived from the on-disk lead-in (NOT
     /// from `declared_frames / entries.len()` — that ceiling-div
@@ -486,25 +396,26 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         let expect_time_audio = self.header.flags.has_per_gop_time_audio_block();
         let mut stats = Vec::with_capacity(n);
         for i in 0..n {
-            // `gop_offset(i)` returns `HEADER_SIZE + prefix_sum(entries[..i])`,
-            // which is the absolute byte offset of GOP `i`'s lead-in.
             let offset = index.gop_offset(i).expect("i in range of entries.len()");
             self.source.seek(SeekFrom::Start(offset))?;
-            // 32-byte GopBlock lead-in (see `gop_block::GopBlock`) —
-            // unconditional since §6.34 (commit `9a772b2`).
-            let mut lead_in = [0u8; 32];
+            // chunked: skip the 12-byte GOP\0 chunk header.
+            if self.chunked {
+                self.source.seek(SeekFrom::Current(12))?;
+            }
+            // 28-byte GopBlock lead-in.
+            let mut lead_in = [0u8; 28];
             self.source.read_exact(&mut lead_in)?;
-            // gop_video_compressed: u32 LE at offset 0x05.
+            // gop_video_compressed: u32 LE at offset 0x01.
             let video_compressed =
-                u32::from_le_bytes([lead_in[0x05], lead_in[0x06], lead_in[0x07], lead_in[0x08]]);
-            // gop_audio_compressed: u32 LE at offset 0x13.
+                u32::from_le_bytes([lead_in[0x01], lead_in[0x02], lead_in[0x03], lead_in[0x04]]);
+            // gop_audio_compressed: u32 LE at offset 0x0F.
             let audio_compressed =
-                u32::from_le_bytes([lead_in[0x13], lead_in[0x14], lead_in[0x15], lead_in[0x16]]);
-            // frame_count: u16 LE at offset 0x11.
-            let frame_count = u16::from_le_bytes([lead_in[0x11], lead_in[0x12]]);
+                u32::from_le_bytes([lead_in[0x0F], lead_in[0x10], lead_in[0x11], lead_in[0x12]]);
+            // frame_count: u16 LE at offset 0x0D.
+            let frame_count = u16::from_le_bytes([lead_in[0x0D], lead_in[0x0E]]);
 
             // §6.35: read the optional 15-byte block right after the
-            // 32-byte lead-in, or fall back to the header's uniform
+            // 28-byte lead-in, or fall back to the header's uniform
             // values so every caller gets a resolved per-GOP view.
             let (gop_framerate_num, gop_framerate_den, gop_audio_sample_rate) = if expect_time_audio
             {
@@ -591,7 +502,6 @@ mod tests {
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,
             display_aspect_ratio: crate::header::PAR_SQUARE,
-            metadata_size: 0,
         }
     }
 
@@ -693,22 +603,23 @@ mod tests {
         buf
     }
 
-    /// Build a minimal GOP-atomic `.zmbc` file: `gops` is
-    /// `(frame_count, time_audio)` per GOP, each with empty video/audio
-    /// payloads (sufficient for exercising `gop_stats`/`gop_pcm_offsets`,
-    /// which only read lead-in fields). Always emits a footer index.
+    /// Build a chunked GOP-atomic `.zmbc` file for testing.
     fn write_zmbc_gop(
         header_flags: HeaderFlags,
         gops: &[(u16, Option<crate::GopTimeAudio>)],
     ) -> Vec<u8> {
-        use crate::footer::{IndexEntry, Trailer};
+        use crate::chunk::write_chunk;
+        use crate::footer::ZIDX_SENTINEL;
         use crate::gop_block::{GopAudioStream, GopBlock, GopVideoStream};
 
         let mut header = make_header(8, 8, 0);
         header.flags = header_flags.with_footer_index(true);
+        let mut header_buf = Vec::new();
+        header.write(&mut header_buf).unwrap();
+        let header_content = header_buf[4..].to_vec(); // strip MAGIC
+
         let mut buf = Vec::new();
-        header.write(&mut buf).unwrap();
-        let mut crc = crc32c::crc32c(&buf[..HEADER_SIZE]);
+        write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
 
         let mut gop_sizes: Vec<u32> = Vec::new();
         for (frame_count, time_audio) in gops {
@@ -721,23 +632,19 @@ mod tests {
             let block =
                 GopBlock::with_audio(*frame_count, video, GopAudioStream::default(), 8, 8, 0xFF)
                     .with_time_audio(*time_audio);
-            let start = buf.len();
-            block.write(&mut buf).unwrap();
-            gop_sizes.push((buf.len() - start) as u32);
             let mut block_bytes = Vec::new();
             block.write(&mut block_bytes).unwrap();
-            crc = crc32c::crc32c_append(crc, &block_bytes);
+            let chunk_size = (CHUNK_HEADER_SIZE + block_bytes.len()) as u32;
+            write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
+            gop_sizes.push(chunk_size);
         }
 
-        let index_start = buf.len() as u64;
+        let mut zidx_content = Vec::new();
         for &size in &gop_sizes {
-            IndexEntry {
-                keyframe_block_size: size,
-            }
-            .write(&mut buf)
-            .unwrap();
+            zidx_content.extend_from_slice(&size.to_le_bytes());
         }
-        Trailer::new(index_start, crc).write(&mut buf).unwrap();
+        zidx_content.extend_from_slice(&ZIDX_SENTINEL);
+        write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
         buf
     }
 
@@ -953,7 +860,7 @@ mod tests {
     /// Regression: corrupt reserved header bytes (offset 0x21..0x27) must
     /// NOT shift the frame block read position. The scratch_pal8 encoder bug
     /// wrote non-zero bytes (0xF9 / 0x76) into the reserved region. The
-    /// reader consumes exactly 40 bytes for the header regardless of reserved
+    /// reader consumes exactly HEADER_SIZE (36) bytes for the header regardless of reserved
     /// byte values, so frame blocks that follow must still parse correctly.
     ///
     /// This guards the "non-zero reserved bytes" symptom. See also
@@ -976,15 +883,20 @@ mod tests {
         let mut buf = write_zmbc(&frames, false);
 
         // Sanity: reserved bytes start zero before corruption.
-        // (Offset 0x25 = byte 37; the 3 post-metadata reserved bytes.)
-        assert_eq!(&buf[37..40], &[0u8; 3], "precondition: reserved bytes zero");
+        // (Offset 0x21 = byte 33 in the 36-byte header; the 3 reserved bytes.)
+        let res_off = HEADER_SIZE - 3;
+        assert_eq!(
+            &buf[res_off..res_off + 3],
+            &[0u8; 3],
+            "precondition: reserved bytes zero"
+        );
 
-        // Corrupt reserved byte at offset 0x25 (byte 37) with 0xF9,
+        // Corrupt reserved byte at offset 0x21 (byte 33) with 0xF9,
         // matching the scratch_pal8 m0 fingerprint.
-        buf[37] = 0xF9;
+        buf[res_off] = 0xF9;
 
         // The reader must still parse the header and every frame block.
-        // The 40-byte header consumption is byte-accurate regardless of
+        // The HEADER_SIZE-byte header consumption is byte-accurate regardless of
         // reserved byte values.
         let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
         assert_eq!(reader.header().width, 8);
@@ -1038,18 +950,19 @@ mod tests {
         let mut buf = write_zmbc(&[(pixels, true)], false);
 
         // Sanity: reserved bytes start zero.
-        // (Offset 0x25 = byte 37; the 3 post-metadata reserved bytes.)
-        assert_eq!(&buf[37..40], &[0u8; 3], "precondition");
+        // (Offset 0x21 = byte 33 in the 36-byte header; the 3 reserved bytes.)
+        let res_off = HEADER_SIZE - 3;
+        assert_eq!(&buf[res_off..res_off + 3], &[0u8; 3], "precondition");
 
-        // Corrupt reserved byte at offset 0x25 (byte 37) with 0xF9
+        // Corrupt reserved byte at offset 0x21 (byte 33) with 0xF9
         // (scratch_pal8 m0 fingerprint).
-        buf[37] = 0xF9;
+        buf[res_off] = 0xF9;
 
         // Now overwrite the frame block's size field (u32 LE at header
         // offset + 1 byte for the flags byte) with the scratch_pal8
         // fingerprint value 0xd10c024f = 3,507,225,167 bytes.
-        // The frame block starts at byte 40 (after the 40-byte header).
-        // Offset: 40 (header) + 1 (flags byte) = 41.
+        // The frame block starts at byte HEADER_SIZE (36) (after the 36-byte header).
+        // Offset: HEADER_SIZE (36) + 1 (flags byte) = 37.
         let frame_size_offset = crate::header::HEADER_SIZE + 1;
         assert!(
             buf.len() > frame_size_offset + 4,
