@@ -788,9 +788,12 @@ and destruction levels.
 - Frame accumulator FBO for ghosting + burn-in effects
 - `egui::PaintCallback` overlay for GL post-process pass
 - Keyboard shortcuts: `C` cycle platform, `X` cycle details, `Z` cycle destruction
-- Full design spec at `docs/spec/CRT_SHADERS.md`
+- Full design spec at `docs/spec/CRT_SHADERS.md`  **Keyboard shortcuts:** `C` cycle platform, `X` cycle details, `Z` cycle destruction,
+  `V` toggle intensity settings panel (10 per-effect sliders), `F1` debug dashboard
+  (CRT preset/details/destruction/FPS impact), `Ctrl+D` stats-for-nerds overlay
+  (CRT GPU overhead sparkline).
 
-**Scope:** ~400-600 lines across `zmbc-player/src/crt.rs`, `app.rs`, `ui.rs`, `main.rs`
+  **Scope:** ~400-600 lines across `zmbc-player/src/crt.rs`, `app.rs`, `ui.rs`, `main.rs`
 
 **Cross-ref:** `docs/spec/CRT_SHADERS.md` (design specification)
 

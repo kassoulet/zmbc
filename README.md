@@ -116,7 +116,7 @@ Also: `info -i file.zmbc` (dump header + frame count) and `verify -i file.zmbc` 
 
 Nearest-neighbor rendering, keyboard-driven. Reads everything from the self-describing header — no CLI args for bpp or framerate.
 
-`Space` play/pause · `←→` step frame · `PgUp/Dn` ±10 · `1-4` speed · `F1` debug dashboard · `Ctrl+↑↓` volume
+`Space` play/pause · `←→` step frame · `PgUp/Dn` ±10 · `1-4` speed · `C` CRT platform · `X` CRT details · `Z` CRT destruction · `V` CRT settings · `F1` debug dashboard · `Ctrl+D` stats-for-nerds · `Ctrl+↑↓` volume
 
 ### Web player
 
