@@ -622,11 +622,11 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 ## §A — Active in-repo work
 
-**Status:** 2 active open + 1 deferred post-1.0
+**Status:** 3 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
-record. Pick up or any time, no external blockers.
+record. Pick up , , or any time, no external blockers.
 
 ### Desktop player: ffmpeg-backed general player (NOT FOR NOW)
 
@@ -757,6 +757,42 @@ file with GOP size 256). ~4,370 insertions across 64 files.
 **Key files:** `zmbc-core/src/chunk.rs` (new), `zmbc-core/src/{header,
 footer,gop_block,metadata,reader,seekable,error}.rs` (updated), `zmbc-encoder/src/{footer_tracker,verify,cli,info}.rs`
 (updated), `zmbc-decoder-wasm/src/{lib,decoder,legacy}.rs` (updated).
+
+### Desktop player CRT shaders — platform-specific emulation for MS-DOS, Amiga, C64
+
+**Status:** [ ] open — Priority: Medium
+
+Implement GPU-accelerated CRT shader post-processing for the desktop player
+(`zmbc-player/`), giving an authentic retro-CRT viewing experience for
+demoscene captures. Three platform presets, each with independent details
+and destruction levels.
+
+**Platform presets:**
+- **MS-DOS** (VGA monitor): 31 kHz, 0.28 mm dot triad shadow mask, thin scanlines, sharp RGBHV signal
+- **Amiga** (Commodore 1084S): 15 kHz, 0.4 mm slot mask, clean scanlines, warm RGB with PAL 50 Hz flicker
+- **C64** (Commodore 1702): 15 kHz composite, 0.6 mm coarse slot mask, thick soft scanlines, chroma artifacts & dot crawl
+
+**Details axis** (low/medium/high): Controls mask precision, scanline sharpness, convergence accuracy.
+- Low: Broad scanlines only
+- Medium: Visible phosphor mask pattern + bloom
+- High: Full per-subpixel mask, chromatic aberration, phosphor glow
+
+**Destruction axis** (low/medium/high): Controls age-related degradation.
+- Low: Subtle noise + vignette
+- Medium: Colour drift, interference lines, ghosting (5-10% afterimage)
+- High: Screen burn-in, geometry distortion, severe noise, chromatic aberration
+
+**Implementation:**
+- New `zmbc-player/src/crt.rs` module with `CrtRenderer` + `CrtPlatform`/`CrtDetails`/`CrtDestruction` enums
+- 9 compiled GLSL programs (3 platforms × 3 details levels) via `#define`-based code sharing
+- Frame accumulator FBO for ghosting + burn-in effects
+- `egui::PaintCallback` overlay for GL post-process pass
+- Keyboard shortcuts: `C` cycle platform, `X` cycle details, `Z` cycle destruction
+- Full design spec at `docs/spec/CRT_SHADERS.md`
+
+**Scope:** ~400-600 lines across `zmbc-player/src/crt.rs`, `app.rs`, `ui.rs`, `main.rs`
+
+**Cross-ref:** `docs/spec/CRT_SHADERS.md` (design specification)
 
 ---
 

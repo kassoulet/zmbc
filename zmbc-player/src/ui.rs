@@ -7,6 +7,7 @@ use png::Encoder as PngEncoder;
 use zmbc_core::{bpp_bytes, CompressionType};
 
 use crate::app::{PlayerApp, TIMING_WINDOW};
+use crate::crt::{CrtDetails, CrtIntensities, CrtPlatform};
 
 // ── Debug dashboard rendering (F1) ────────────────────────────────────────
 
@@ -232,6 +233,72 @@ impl PlayerApp {
                     per_frame, self.width, self.height, self.bpp
                 ));
 
+                // ── CRT shader post-processing ──
+                //
+                // Uses `self.crt` which is `Arc<Mutex<Option<CrtRenderer>>>`.
+                // The mutex lock here is acceptable: the F1 dashboard is only
+                // rendered on-demand, and access is single-threaded.
+                ui.separator();
+                ui.heading("CRT Shader");
+                let crt_active = self.crt_platform != CrtPlatform::Off;
+                if crt_active {
+                    ui.colored_label(Color32::from_rgb(80, 220, 120), "🟢 ACTIVE");
+                } else {
+                    ui.colored_label(Color32::from_gray(120), "⚫ off (C)");
+                }
+                ui.label(format!(
+                    "Platform:         {}",
+                    self.crt_platform.label(),
+                ));
+                ui.label(format!(
+                    "Details:          {}  ({:.0}%)",
+                    self.crt_details.label(),
+                    self.crt_details.factor() * 100.0,
+                ));
+                ui.label(format!(
+                    "Destruction:      {}  ({:.0}%)",
+                    self.crt_destruction.label(),
+                    self.crt_destruction.factor() * 100.0,
+                ));
+                // GPU renderer initialisation status.
+                let renderer_ready = self
+                    .crt
+                    .lock()
+                    .ok()
+                    .map_or(false, |g| g.is_some());
+                ui.label(format!(
+                    "Renderer:         {}",
+                    if renderer_ready { "initialised" } else { "lazy (first C key)" }
+                ));
+                // Shader layers active at this details level.
+                let shader_layers = match self.crt_details {
+                    CrtDetails::Low => "scanlines + noise + flicker + vignette",
+                    CrtDetails::Medium => "+ chromatic-aberration + bloom + phosphor-mask",
+                    CrtDetails::High => "+ full mask + composite-artifacts (all 10 layers)",
+                };
+                ui.label(
+                    egui::RichText::new(format!("Layers:           {shader_layers}"))
+                        .size(10.0)
+                        .color(Color32::from_gray(140)),
+                );
+                // Approximate GPU overhead estimate.
+                // CRT is GPU-accelerated (no CPU decode overhead).
+                // The effective decode budget is the target frame interval.
+                let target_ms =
+                    (1000.0 * self.framerate.den as f64) / self.framerate.num as f64;
+                ui.label(format!(
+                    "GPU overhead:     ~{:.0}% of {:.1} ms budget  (decode {:.1} ms)",
+                    if crt_active { 15.0 } else { 0.0 },
+                    target_ms,
+                    self.last_decode_ms,
+                ));
+                // Keyboard hints.
+                ui.label(
+                    egui::RichText::new("C=cycle platform  X=details  Z=destruction")
+                        .size(9.0)
+                        .color(Color32::from_gray(100)),
+                );
+
                 if let Some(ref audio) = self.audio {
                     ui.separator();
                     ui.heading("Audio Output");
@@ -328,6 +395,16 @@ impl PlayerApp {
                             None => "audio=none".to_string(),
                         };
                         ui.label(egui::RichText::new(audio_line).monospace());
+                        // ── CRT status line ──
+                        if self.crt_platform != CrtPlatform::Off {
+                            let crt_line = format!(
+                                "CRT: {}  details={}  destruction={}",
+                                self.crt_platform.label(),
+                                self.crt_details.label(),
+                                self.crt_destruction.label(),
+                            );
+                            ui.label(egui::RichText::new(crt_line).monospace());
+                        }
                     });
             });
     }
@@ -379,6 +456,27 @@ impl PlayerApp {
                             );
                         }
 
+                        // ── CRT GPU overhead estimate ──
+                        if !self.crt_overhead_history.is_empty() {
+                            let max_overhead = 20.0;
+                            let color = if *self.crt_overhead_history.back().unwrap_or(&0.0) > 0.0
+                            {
+                                Color32::from_rgb(240, 160, 60)
+                            } else {
+                                Color32::from_gray(80)
+                            };
+                            draw_sparkline(
+                                ui,
+                                "CRT GPU",
+                                self.crt_overhead_history.iter().copied(),
+                                max_overhead,
+                                0.0,
+                                color,
+                                spark_w,
+                                spark_h,
+                            );
+                        }
+
                         // ── Decoder scratch size ──
                         let scratch_kib = self.decoder.prev_frame_capacity() as f64 / 1024.0;
                         let label = format!(
@@ -417,6 +515,117 @@ impl PlayerApp {
                         });
                     });
             });
+    }
+
+        /// CRT intensity settings panel. Opened via `V` key.
+    /// Shows per-effect sliders (0.0–1.0) for each CRT shader layer.
+    /// Changes are synced to the GPU renderer in real time.
+    pub(crate) fn render_crt_settings(&mut self, ctx: &egui::Context) {
+        let mut open = self.crt_settings_open;
+        let crt_active = self.crt_platform != CrtPlatform::Off;
+        egui::Window::new("CRT Effect Settings")
+            .id(egui::Id::new("crt_settings"))
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(340.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                if !crt_active {
+                    ui.colored_label(
+                        Color32::from_rgb(200, 160, 60),
+                        "CRT is off — press C to enable",
+                    );
+                    ui.add_space(4.0);
+                } else {
+                    ui.colored_label(Color32::from_rgb(80, 220, 120), "🟢 ACTIVE");
+                }
+
+                ui.separator();
+
+                // Platform / details / destruction quick-reference.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Platform:").strong().size(11.0));
+                    ui.colored_label(
+                        Color32::from_rgb(110, 190, 240),
+                        self.crt_platform.label().to_uppercase(),
+                    );
+                    ui.separator();
+                    ui.label(egui::RichText::new("Details:").strong().size(11.0));
+                    ui.colored_label(
+                        Color32::from_rgb(110, 190, 240),
+                        self.crt_details.label(),
+                    );
+                    ui.separator();
+                    ui.label(egui::RichText::new("Wear:").strong().size(11.0));
+                    ui.colored_label(
+                        Color32::from_rgb(110, 190, 240),
+                        self.crt_destruction.label(),
+                    );
+                });
+
+                ui.separator();
+                ui.label(egui::RichText::new("Per-effect intensity").strong());
+                ui.label(
+                    egui::RichText::new("0% = off · 100% = full preset intensity")
+                        .size(9.0)
+                        .color(Color32::from_gray(130)),
+                );
+
+                // Helper: draw labeled slider with pct readout.
+                let mut changed = false;
+
+                macro_rules! intensity_slider {
+                    ($label:expr, $field:ident) => {{
+                        let pct = (self.crt_intensities.$field * 100.0).round() as u8;
+                        let resp = ui.add(
+                            egui::Slider::new(&mut self.crt_intensities.$field, 0.0..=1.0)
+                                .text(format!("{}  {pct}%", $label))
+                                .trailing_fill(true),
+                        );
+                        if resp.changed() {
+                            changed = true;
+                        }
+                    }};
+                }
+
+                intensity_slider!("🕶 Scanline", scanline);
+                intensity_slider!("✨ Bloom", bloom);
+                intensity_slider!("❄ Noise", noise);
+                intensity_slider!("⚡ Flicker", flicker);
+                intensity_slider!("🌑 Vignette", vignette);
+                intensity_slider!("🔬 Chromatic Aberration", chromatic);
+                intensity_slider!("🟢 Phosphor Mask", phosphor);
+                intensity_slider!("🌀 Geometry Warp", warp);
+                intensity_slider!("🎨 Color Drift", color_drift);
+                intensity_slider!("📺 Artifacts (C64)", artifacts_composite);
+
+                // Reset to defaults button
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("↺ Reset all").clicked() {
+                        self.crt_intensities = CrtIntensities::default();
+                        changed = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("V to toggle · C/X/Z for presets")
+                                .size(9.0)
+                                .color(Color32::from_gray(130)),
+                        );
+                    });
+                });
+
+                // Sync changed intensities to the GPU renderer.
+                if changed {
+                    if let Ok(mut guard) = self.crt.lock() {
+                        if let Some(ref mut crt) = *guard {
+                            crt.intensities = self.crt_intensities;
+                        }
+                    }
+                }
+            });
+        self.crt_settings_open = open;
     }
 
     /// In-app "Save Frame as PNG" panel.

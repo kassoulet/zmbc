@@ -7,8 +7,11 @@ use zmbc_core::{
     ZmbzEncoder,
 };
 
+use std::sync::{Arc, Mutex};
+
 use crate::app::{PlayerApp, ThemeMode, TIMING_WINDOW};
 use crate::cache::GopCache;
+use crate::crt::{CrtDestruction, CrtDetails, CrtIntensities, CrtPlatform};
 use crate::ui::ensure_png_ext;
 
 #[test]
@@ -81,6 +84,13 @@ fn make_test_app_with_dims(
         gop_cache: GopCache::new(),
         save_panel_open: false,
         save_filename: String::new(),
+        crt: Arc::new(Mutex::new(None)),
+        crt_platform: CrtPlatform::Off,
+        crt_details: CrtDetails::Low,
+        crt_destruction: CrtDestruction::Low,
+        crt_intensities: CrtIntensities::default(),
+        crt_settings_open: false,
+        crt_overhead_history: VecDeque::with_capacity(crate::app::TIMING_WINDOW),
         verbose: false,
         error_message: None,
     }

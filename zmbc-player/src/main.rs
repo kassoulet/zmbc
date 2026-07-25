@@ -2,6 +2,7 @@
 mod app;
 mod audio;
 mod cache;
+mod crt;
 mod screenshot;
 mod ui;
 
@@ -121,6 +122,10 @@ fn print_usage() {
     eprintln!("  M            mute / unmute audio");
     eprintln!("  P            open the in-app \"Save frame as PNG\" panel");
     eprintln!("  T            toggle theme (Dark / Light)");
+    eprintln!("  C            cycle CRT platform (off / msdos / amiga / c64)");
+    eprintln!("  X            cycle CRT details level (low / medium / high)");
+    eprintln!("  Z            cycle CRT destruction level (low / medium / high)");
+    eprintln!("  V            toggle CRT intensity settings panel (per-effect sliders)");
     eprintln!();
     eprintln!("Env:");
     eprintln!("  ZMBC_PLAYER_SCREENSHOT=N   decode frame N (0-indexed) of the .zmbc and");

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -12,6 +13,7 @@ use zmbc_core::{
 
 use crate::audio::AudioEngine;
 use crate::cache::GopCache;
+use crate::crt::{CrtDestruction, CrtDetails, CrtIntensities, CrtPlatform, CrtRenderer};
 
 /// Tracks the active polished theme (Dark / Light). The current cycle
 /// is two-state (`T` key); future cycles can be expanded to add a
@@ -139,11 +141,28 @@ pub(crate) struct PlayerApp {
     /// dashboard; can be toggled on/off at any time.
     pub(crate) show_stats_for_nerds: bool,
 
+    // ── CRT GPU overhead history (for stats-for-nerds sparkline) ──
+    /// Estimated GPU overhead percentage (0–100). Captured after each
+    /// frame advance/retreat/seek when `show_stats_for_nerds` is active.
+    pub(crate) crt_overhead_history: VecDeque<f64>,
+
     // ── verbose diagnostics ──
     pub(crate) verbose: bool,
 
     // ── GOP double-buffer cache (current + next GOP pre-decoded) ──
     pub(crate) gop_cache: GopCache,
+
+    // ── CRT shader post-processing ──
+    /// CRT renderer (lazily created on first use via PaintCallback).
+    /// Inner `None` = not yet initialised; `Some(...)` = ready.
+    pub(crate) crt: Arc<Mutex<Option<CrtRenderer>>>,
+    pub(crate) crt_platform: CrtPlatform,
+    pub(crate) crt_details: CrtDetails,
+    pub(crate) crt_destruction: CrtDestruction,
+    /// Per-effect intensity fine-tuning sliders.
+    pub(crate) crt_intensities: CrtIntensities,
+    /// `V` — toggle the CRT settings panel.
+    pub(crate) crt_settings_open: bool,
 
     // ── error state ──
     pub(crate) error_message: Option<String>,
@@ -308,6 +327,9 @@ impl PlayerApp {
         let initial_theme = ThemeMode::Dark;
         initial_theme.apply(&cc.egui_ctx);
 
+        // CRT shader renderer — lazily created on first use.
+        let crt = Arc::new(Mutex::new(None));
+
         let mut app = Self {
             frames,
             width: header.width,
@@ -342,6 +364,13 @@ impl PlayerApp {
             gop_cache,
             save_panel_open: false,
             save_filename,
+            crt,
+            crt_platform: CrtPlatform::Off,
+            crt_details: CrtDetails::Low,
+            crt_destruction: CrtDestruction::Low,
+            crt_intensities: CrtIntensities::default(),
+            crt_settings_open: false,
+            crt_overhead_history: VecDeque::with_capacity(TIMING_WINDOW),
             verbose,
             error_message: None,
         };
@@ -523,6 +552,7 @@ impl PlayerApp {
         if let Some(ref audio) = self.audio {
             audio.record_snapshot();
         }
+        self.record_crt_overhead();
         self.push_current_audio();
         if self.verbose && self.current_idx > 0 && self.current_idx.is_multiple_of(100) {
             self.log_gop_cache_stats();
@@ -724,6 +754,7 @@ impl PlayerApp {
         if let Some(ref audio) = self.audio {
             audio.record_snapshot();
         }
+        self.record_crt_overhead();
         // Only clear audio when paused — consistent with seek_to().
         if !self.playing {
             if let Some(ref audio) = self.audio {
@@ -882,6 +913,7 @@ impl PlayerApp {
         if let Some(ref audio) = self.audio {
             audio.record_snapshot();
         }
+        self.record_crt_overhead();
         // Always clear the audio ring buffer on seek — stale
         // samples from the previous position would play at the
         // wrong time, especially when seeking while playing.
@@ -942,6 +974,27 @@ impl PlayerApp {
         self.decode_times.push_back(ms);
         if self.decode_times.len() > TIMING_WINDOW {
             self.decode_times.pop_front();
+        }
+    }
+
+    /// Record an estimated CRT GPU overhead snapshot for the
+    /// stats-for-nerds sparkline. Estimate based on details level:
+    /// 0% (off), 5% (low), 10% (medium), 15% (high).
+    pub(crate) fn record_crt_overhead(&mut self) {
+        let overhead = if self.crt_platform == CrtPlatform::Off {
+            0.0
+        } else {
+            // Rough estimate: 5% per details tier, acknowledging that
+            // most effects are gateable per-slider.
+            match self.crt_details {
+                CrtDetails::Low => 5.0,
+                CrtDetails::Medium => 10.0,
+                CrtDetails::High => 15.0,
+            }
+        };
+        self.crt_overhead_history.push_back(overhead);
+        if self.crt_overhead_history.len() > TIMING_WINDOW {
+            self.crt_overhead_history.pop_front();
         }
     }
 
@@ -1055,6 +1108,7 @@ impl PlayerApp {
         if let Some(ref audio) = self.audio {
             audio.record_snapshot();
         }
+        self.record_crt_overhead();
         if self.audio_enabled {
             if let Some(ref audio) = self.audio {
                 audio.clear();
@@ -1068,6 +1122,10 @@ impl PlayerApp {
 // ── egui integration ───────────────────────────────────────────────────────
 
 impl eframe::App for PlayerApp {
+    fn on_exit(&mut self) {
+        // CRT GL resources are freed automatically when the context is destroyed.
+    }
+
     fn ui(&mut self, window_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // eframe 0.35 `App::ui(&mut self, ui: &mut Ui, _frame: &mut Frame)`
         // replaces `App::update(ctx, frame)` (see `eframe::App` doc
@@ -1219,6 +1277,39 @@ impl eframe::App for PlayerApp {
             if i.key_pressed(egui::Key::P) {
                 self.save_panel_open = true;
             }
+
+            // ── CRT shader shortcuts ──
+            if i.key_pressed(egui::Key::C) {
+                self.crt_platform = self.crt_platform.cycle();
+                if let Ok(mut guard) = self.crt.lock() {
+                    if let Some(ref mut crt) = *guard {
+                        crt.platform = self.crt_platform;
+                        // Sync any custom intensities set via the
+                        // settings panel while CRT was off.
+                        crt.intensities = self.crt_intensities;
+                    }
+                }
+            }
+            if self.crt_platform != CrtPlatform::Off && i.key_pressed(egui::Key::X) {
+                self.crt_details = self.crt_details.cycle();
+                if let Ok(mut guard) = self.crt.lock() {
+                    if let Some(ref mut crt) = *guard {
+                        crt.details = self.crt_details;
+                    }
+                }
+            }
+            if self.crt_platform != CrtPlatform::Off && i.key_pressed(egui::Key::Z) {
+                self.crt_destruction = self.crt_destruction.cycle();
+                if let Ok(mut guard) = self.crt.lock() {
+                    if let Some(ref mut crt) = *guard {
+                        crt.destruction = self.crt_destruction;
+                    }
+                }
+            }
+            // V — toggle CRT intensity settings panel
+            if i.key_pressed(egui::Key::V) {
+                self.crt_settings_open = !self.crt_settings_open;
+            }
         });
 
         // ── auto-playback ──
@@ -1260,6 +1351,9 @@ impl eframe::App for PlayerApp {
         }
         if self.save_panel_open {
             self.render_save_panel(ctx);
+        }
+        if self.crt_settings_open {
+            self.render_crt_settings(ctx);
         }
 
         // ── main UI ──
@@ -1334,9 +1428,21 @@ impl eframe::App for PlayerApp {
                         let h = self.height as f32 * scale;
                         ui.vertical_centered(|ui| {
                             ui.add_space(((total_h - h) / 2.0).max(0.0));
-                            ui.image(egui::ImageSource::Texture(
+                            let resp = ui.image(egui::ImageSource::Texture(
                                 egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h)),
                             ));
+                            // CRT shader overlay — only when active
+                            if self.crt_platform != CrtPlatform::Off {
+                                if let Some(callback) =
+                                    crate::crt::build_crt_callback(
+                                        resp.rect,
+                                        &self.crt,
+                                        tex.id(),
+                                    )
+                                {
+                                    ui.painter().add(egui::Shape::Callback(callback));
+                                }
+                            }
                             if self.ab_compare {
                                 ui.label(
                                     egui::RichText::new(
