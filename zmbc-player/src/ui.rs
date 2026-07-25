@@ -7,7 +7,7 @@ use png::Encoder as PngEncoder;
 use zmbc_core::{bpp_bytes, CompressionType};
 
 use crate::app::{PlayerApp, TIMING_WINDOW};
-use crate::crt::{CrtDetails, CrtIntensities, CrtPlatform};
+use crate::crt::{CrtDestruction, CrtDetails, CrtIntensities, CrtPlatform};
 
 // ── Debug dashboard rendering (F1) ────────────────────────────────────────
 
@@ -235,7 +235,8 @@ impl PlayerApp {
 
                 // ── CRT shader post-processing ──
                 //
-                // Uses `self.crt` which is `Arc<Mutex<Option<CrtRenderer>>>`.
+                // Uses `self.crt` which is `Arc<Mutex<(CrtPlatform, Option<CrtRenderer>)>>`.
+                // Tuple stores requested platform alongside the renderer.
                 // The mutex lock here is acceptable: the F1 dashboard is only
                 // rendered on-demand, and access is single-threaded.
                 ui.separator();
@@ -246,10 +247,7 @@ impl PlayerApp {
                 } else {
                     ui.colored_label(Color32::from_gray(120), "⚫ off (C)");
                 }
-                ui.label(format!(
-                    "Platform:         {}",
-                    self.crt_platform.label(),
-                ));
+                ui.label(format!("Platform:         {}", self.crt_platform.label(),));
                 ui.label(format!(
                     "Details:          {}  ({:.0}%)",
                     self.crt_details.label(),
@@ -261,14 +259,14 @@ impl PlayerApp {
                     self.crt_destruction.factor() * 100.0,
                 ));
                 // GPU renderer initialisation status.
-                let renderer_ready = self
-                    .crt
-                    .lock()
-                    .ok()
-                    .map_or(false, |g| g.is_some());
+                let renderer_ready = self.crt.lock().ok().map_or(false, |g| g.1.is_some());
                 ui.label(format!(
                     "Renderer:         {}",
-                    if renderer_ready { "initialised" } else { "lazy (first C key)" }
+                    if renderer_ready {
+                        "initialised"
+                    } else {
+                        "lazy (first C key)"
+                    }
                 ));
                 // Shader layers active at this details level.
                 let shader_layers = match self.crt_details {
@@ -284,8 +282,7 @@ impl PlayerApp {
                 // Approximate GPU overhead estimate.
                 // CRT is GPU-accelerated (no CPU decode overhead).
                 // The effective decode budget is the target frame interval.
-                let target_ms =
-                    (1000.0 * self.framerate.den as f64) / self.framerate.num as f64;
+                let target_ms = (1000.0 * self.framerate.den as f64) / self.framerate.num as f64;
                 ui.label(format!(
                     "GPU overhead:     ~{:.0}% of {:.1} ms budget  (decode {:.1} ms)",
                     if crt_active { 15.0 } else { 0.0 },
@@ -459,8 +456,7 @@ impl PlayerApp {
                         // ── CRT GPU overhead estimate ──
                         if !self.crt_overhead_history.is_empty() {
                             let max_overhead = 20.0;
-                            let color = if *self.crt_overhead_history.back().unwrap_or(&0.0) > 0.0
-                            {
+                            let color = if *self.crt_overhead_history.back().unwrap_or(&0.0) > 0.0 {
                                 Color32::from_rgb(240, 160, 60)
                             } else {
                                 Color32::from_gray(80)
@@ -517,109 +513,334 @@ impl PlayerApp {
             });
     }
 
-        /// CRT intensity settings panel. Opened via `V` key.
-    /// Shows per-effect sliders (0.0–1.0) for each CRT shader layer.
-    /// Changes are synced to the GPU renderer in real time.
+    /// CRT settings panel. Provides clickable platform buttons,
+    /// details/destruction level selectors, per-effect toggles with grouped
+    /// intensity sliders, and a master on/off. Opened via `V` key.
     pub(crate) fn render_crt_settings(&mut self, ctx: &egui::Context) {
         let mut open = self.crt_settings_open;
         let crt_active = self.crt_platform != CrtPlatform::Off;
+        let mut changed = false;
+
         egui::Window::new("CRT Effect Settings")
             .id(egui::Id::new("crt_settings"))
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(340.0)
+            .default_width(380.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                // ── 1. Master toggle ──
+                ui.horizontal(|ui| {
+                    let resp_off = ui.selectable_label(!crt_active, "⚫ Off")
+                        .on_hover_text("Disable all CRT effects. The video will display with nearest-neighbour pixel rendering, no post-processing.");
+                    if resp_off.clicked() && crt_active {
+                        self.crt_platform = CrtPlatform::Off;
+                        changed = true;
+                    }
+                    let resp_on = ui.selectable_label(crt_active, "🟢 On")
+                        .on_hover_text("Enable CRT shader post-processing. Applies scanlines, bloom, noise, and other CRT emulation effects to the video output.");
+                    if resp_on.clicked() && !crt_active {
+                        self.crt_platform = CrtPlatform::MsDos;
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // ── 2. Platform quick-select ──
+                ui.label(egui::RichText::new("Platform").strong().size(10.0));
+                ui.horizontal(|ui| {
+                    for &p in &[CrtPlatform::MsDos, CrtPlatform::Amiga, CrtPlatform::C64] {
+                        let selected = self.crt_platform == p;
+                        let color = if !crt_active {
+                            Color32::from_gray(100)
+                        } else if selected {
+                            Color32::from_rgb(110, 190, 240)
+                        } else {
+                            Color32::from_gray(160)
+                        };
+                        let tooltip = match p {
+                            CrtPlatform::MsDos =>
+                                "IBM PC VGA monitor (640×480). 31 kHz horizontal scan. 0.28 mm dot triad shadow mask. Thin scanlines, sharp RGBHV signal.",
+                            CrtPlatform::Amiga =>
+                                "Commodore 1084S RGB monitor (320×256/640×512). 15 kHz scan. 0.4 mm slot mask. Clean lines, PAL 50 Hz, slight composite artefacts on S-Video.",
+                            CrtPlatform::C64 =>
+                                "Commodore 1702 composite monitor (320×200). 15 kHz scan. 0.6 mm coarse slot mask. Thick soft scanlines, strong chroma artifacts, RF noise.",
+                            CrtPlatform::Off => unreachable!("Off not in platform loop"),
+                        };
+                        let label = format!(
+                            "{} {}",
+                            if selected { "●" } else { "○" },
+                            p.label()
+                        );
+                        if ui
+                            .selectable_label(selected, egui::RichText::new(&label).color(color))
+                            .on_hover_text(tooltip)
+                            .clicked()
+                            && self.crt_platform != p
+                        {
+                            self.crt_platform = p;
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // ── 3. Details & Destruction level buttons ──
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Details:").strong().size(10.0));
+                    for &d in &[CrtDetails::Low, CrtDetails::Medium, CrtDetails::High] {
+                        let selected = self.crt_details == d;
+                        let color = if !crt_active {
+                            Color32::from_gray(80)
+                        } else if selected {
+                            Color32::from_rgb(120, 200, 120)
+                        } else {
+                            Color32::from_gray(140)
+                        };
+                        let tooltip = match d {
+                            CrtDetails::Low =>
+                                "Broad scanlines only — 4 active shader layers. Minimal GPU impact (~5% overhead). Best for high-FPS playback or low-power GPUs.",
+                            CrtDetails::Medium =>
+                                "Adds visible phosphor mask pattern, bloom, and chromatic aberration — 7 active layers. Moderate GPU impact (~10% overhead).",
+                            CrtDetails::High =>
+                                "Full per-subpixel shadow mask, phosphor glow, composite artifacts, and all 10 shader layers enabled. Maximum fidelity (~15% overhead).",
+                        };
+                        if ui
+                            .selectable_label(
+                                selected,
+                                egui::RichText::new(d.label()).color(color),
+                            )
+                            .on_hover_text(tooltip)
+                            .clicked()
+                            && self.crt_details != d
+                        {
+                            self.crt_details = d;
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Wear:").strong().size(10.0));
+                    for &d in
+                        &[CrtDestruction::Low, CrtDestruction::Medium, CrtDestruction::High]
+                    {
+                        let selected = self.crt_destruction == d;
+                        let color = if !crt_active {
+                            Color32::from_gray(80)
+                        } else if selected {
+                            Color32::from_rgb(220, 160, 80)
+                        } else {
+                            Color32::from_gray(140)
+                        };
+                        let tooltip = match d {
+                            CrtDestruction::Low =>
+                                "Subtle noise and vignette only — 2 degradation effects. Clean vintage look with minimal visual interference.",
+                            CrtDestruction::Medium =>
+                                "Adds colour drift, moderate noise, flicker, and geometry warp — 5 effects. Simulates a well-used CRT with visible age.",
+                            CrtDestruction::High =>
+                                "Full degradation: screen burn-in, severe geometry distortion, heavy noise, chromatic aberration, colour drift, strong vignette — all 7 wear effects. Simulates a neglected CRT near end-of-life.",
+                        };
+                        if ui
+                            .selectable_label(
+                                selected,
+                                egui::RichText::new(d.label()).color(color),
+                            )
+                            .on_hover_text(tooltip)
+                            .clicked()
+                            && self.crt_destruction != d
+                        {
+                            self.crt_destruction = d;
+                            changed = true;
+                        }
+                    }
+                });
+
+                // ── 4. Platform info card ──
+                if crt_active {
+                    ui.add_space(2.0);
+                    let (platform_info, platform_tooltip) = match self.crt_platform {
+                        CrtPlatform::MsDos => (
+                            "VGA 640×480 · 31 kHz · 0.28 mm dot triad",
+                            "Standard IBM VGA monitor used with DOS PCs. 31 kHz horizontal scan rate, 0.28 mm dot pitch shadow mask. Scanlines are thin and the image is sharp.",
+                        ),
+                        CrtPlatform::Amiga => (
+                            "1084S · 15 kHz · 0.4 mm slot mask · PAL",
+                            "Commodore 1084S RGB monitor designed for the Amiga. 15 kHz horizontal scan, 0.4 mm slot mask, PAL colour encoding at 50 Hz.",
+                        ),
+                        CrtPlatform::C64 => (
+                            "1702 · 15 kHz · 0.6 mm slot · composite",
+                            "Commodore 1702 composite video monitor for the C64. 15 kHz horizontal scan, 0.6 mm coarse slot mask, composite video input with RF-style artifacts.",
+                        ),
+                        CrtPlatform::Off => ("", ""),
+                    };
+                    ui.label(
+                        egui::RichText::new(platform_info)
+                            .size(9.0)
+                            .color(Color32::from_gray(130)),
+                    )
+                    .on_hover_text(platform_tooltip);
+                }
+
+                ui.separator();
+
                 if !crt_active {
                     ui.colored_label(
                         Color32::from_rgb(200, 160, 60),
-                        "CRT is off — press C to enable",
+                        "CRT is off — toggle On above or press C",
                     );
                     ui.add_space(4.0);
-                } else {
-                    ui.colored_label(Color32::from_rgb(80, 220, 120), "🟢 ACTIVE");
                 }
 
-                ui.separator();
-
-                // Platform / details / destruction quick-reference.
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Platform:").strong().size(11.0));
-                    ui.colored_label(
-                        Color32::from_rgb(110, 190, 240),
-                        self.crt_platform.label().to_uppercase(),
+                // ── 5. Grouped effect sliders with per-effect toggles ──
+                if crt_active {
+                    ui.label(egui::RichText::new("Per-effect intensity").strong());
+                    ui.label(
+                        egui::RichText::new("Toggle ○/● then adjust slider")
+                            .size(9.0)
+                            .color(Color32::from_gray(130)),
                     );
-                    ui.separator();
-                    ui.label(egui::RichText::new("Details:").strong().size(11.0));
-                    ui.colored_label(
-                        Color32::from_rgb(110, 190, 240),
-                        self.crt_details.label(),
+                    ui.add_space(2.0);
+
+                    // Helper: category header with tooltip
+                    macro_rules! category {
+                        ($label:expr, $color:expr, $tooltip:expr) => {{
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new($label)
+                                    .size(10.0)
+                                    .strong()
+                                    .color($color),
+                            )
+                            .on_hover_text($tooltip);
+                        }};
+                    }
+
+                    // Helper: effect row with toggle button + slider + tooltip
+                    macro_rules! effect_row {
+                        ($label:expr, $field:ident, $tooltip:expr) => {{
+                            let on = self.crt_intensities.$field > 0.0;
+                            let toggle_label = if on { "●" } else { "○" };
+                            let toggle_color = if on {
+                                Color32::from_rgb(80, 200, 120)
+                            } else {
+                                Color32::from_gray(100)
+                            };
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                let toggle_resp = ui.selectable_label(
+                                    on,
+                                    egui::RichText::new(toggle_label)
+                                        .size(14.0)
+                                        .color(toggle_color),
+                                )
+                                .on_hover_text($tooltip);
+                                if toggle_resp.clicked() {
+                                    if on {
+                                        self.crt_intensities.$field = 0.0;
+                                    } else {
+                                        self.crt_intensities.$field = 1.0;
+                                    }
+                                    changed = true;
+                                }
+
+                                let pct = (self.crt_intensities.$field * 100.0).round() as u8;
+                                let slider_resp = ui.add_sized(
+                                    [ui.available_width() - 8.0, 16.0],
+                                    egui::Slider::new(&mut self.crt_intensities.$field, 0.0..=1.0)
+                                        .text(format!("{}  {pct}%", $label))
+                                        .trailing_fill(true),
+                                );
+                                if slider_resp.changed() {
+                                    changed = true;
+                                }
+                            });
+                        }};
+                    }
+
+                    category!("🖥 DISPLAY", Color32::from_rgb(110, 190, 240),
+                        "Core display-structure effects that simulate the CRT's physical screen surface: scanline pattern, phosphor glow, and RGB shadow/slot mask.");
+                    effect_row!(
+                        "Scanline", scanline,
+                        "Dark horizontal lines simulating CRT electron beam scan pattern. Thickness varies by platform: VGA (thin), Amiga (medium), C64 (thick)."
                     );
-                    ui.separator();
-                    ui.label(egui::RichText::new("Wear:").strong().size(11.0));
-                    ui.colored_label(
-                        Color32::from_rgb(110, 190, 240),
-                        self.crt_destruction.label(),
+                    effect_row!(
+                        "Bloom", bloom,
+                        "Bright areas glow and spread into neighbouring pixels, simulating high-voltage electron beam scatter on bright highlights."
                     );
-                });
+                    effect_row!(
+                        "Phosphor Mask", phosphor,
+                        "Visible RGB phosphor pattern: dot triad for VGA, slot mask for Amiga, coarse grain for C64. Most visible at close range."
+                    );
 
-                ui.separator();
-                ui.label(egui::RichText::new("Per-effect intensity").strong());
-                ui.label(
-                    egui::RichText::new("0% = off · 100% = full preset intensity")
-                        .size(9.0)
-                        .color(Color32::from_gray(130)),
-                );
+                    category!("📡 SIGNAL", Color32::from_rgb(200, 160, 80),
+                        "Signal-path effects that simulate the video transmission and encoding artefacts: analogue noise, refresh flicker, chroma separation errors, and composite encoding artifacts.");
+                    effect_row!(
+                        "Noise", noise,
+                        "Analog signal noise — random grain overlay simulating RF interference, thermal noise, and tape hiss at higher destruction levels."
+                    );
+                    effect_row!(
+                        "Flicker", flicker,
+                        "Subtle brightness oscillation at the display refresh rate (50 Hz PAL, 60 Hz NTSC). Most noticeable on large bright areas."
+                    );
+                    effect_row!(
+                        "Chromatic Aberration", chromatic,
+                        "Lens-like colour fringing: red/green/blue channels misalign slightly towards edges, mimicking cheap CRT lens optics."
+                    );
+                    effect_row!(
+                        "Artifacts (C64)", artifacts_composite,
+                        "Composite video artifacts from PAL/NTSC encoding: chroma subcarrier interference, dot crawl, and colour bleeding. C64 only."
+                    );
 
-                // Helper: draw labeled slider with pct readout.
-                let mut changed = false;
-
-                macro_rules! intensity_slider {
-                    ($label:expr, $field:ident) => {{
-                        let pct = (self.crt_intensities.$field * 100.0).round() as u8;
-                        let resp = ui.add(
-                            egui::Slider::new(&mut self.crt_intensities.$field, 0.0..=1.0)
-                                .text(format!("{}  {pct}%", $label))
-                                .trailing_fill(true),
-                        );
-                        if resp.changed() {
-                            changed = true;
-                        }
-                    }};
+                    category!("🔧 DEGRADATION", Color32::from_rgb(180, 120, 100),
+                        "Age-and-wear effects that simulate CRT component degradation over decades of use: phosphor burn, geometry drift, capacitor ageing, and electron gun misalignment.");
+                    effect_row!(
+                        "Vignette", vignette,
+                        "Progressive darkening towards screen corners simulating CRT beam angle falloff and age-related phosphor wear at edges."
+                    );
+                    effect_row!(
+                        "Geometry Warp", warp,
+                        "Subtle barrel/pincushion distortion pushing pixels outward from centre, mimicking imperfect CRT deflection yoke alignment."
+                    );
+                    effect_row!(
+                        "Color Drift", color_drift,
+                        "Red channel shifts warm, blue shifts cold — simulating aged capacitors and electron gun misalignment in old CRTs."
+                    );
                 }
 
-                intensity_slider!("🕶 Scanline", scanline);
-                intensity_slider!("✨ Bloom", bloom);
-                intensity_slider!("❄ Noise", noise);
-                intensity_slider!("⚡ Flicker", flicker);
-                intensity_slider!("🌑 Vignette", vignette);
-                intensity_slider!("🔬 Chromatic Aberration", chromatic);
-                intensity_slider!("🟢 Phosphor Mask", phosphor);
-                intensity_slider!("🌀 Geometry Warp", warp);
-                intensity_slider!("🎨 Color Drift", color_drift);
-                intensity_slider!("📺 Artifacts (C64)", artifacts_composite);
-
-                // Reset to defaults button
+                // ── 6. Reset all + keyboard hints ──
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("↺ Reset all").clicked() {
                         self.crt_intensities = CrtIntensities::default();
                         changed = true;
                     }
+                    if crt_active {
+                        ui.separator();
+                        if ui.button("⏻ Toggle Off").clicked() {
+                            self.crt_platform = CrtPlatform::Off;
+                            changed = true;
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new("V to toggle · C/X/Z for presets")
+                            egui::RichText::new("V = toggle panel · C/X/Z = cycle presets")
                                 .size(9.0)
                                 .color(Color32::from_gray(130)),
                         );
                     });
                 });
 
-                // Sync changed intensities to the GPU renderer.
+                // ── Sync state to GPU renderer ──
                 if changed {
                     if let Ok(mut guard) = self.crt.lock() {
-                        if let Some(ref mut crt) = *guard {
+                        guard.0 = self.crt_platform;
+                        if let Some(ref mut crt) = guard.1 {
+                            crt.platform = self.crt_platform;
+                            crt.details = self.crt_details;
+                            crt.destruction = self.crt_destruction;
                             crt.intensities = self.crt_intensities;
                         }
                     }

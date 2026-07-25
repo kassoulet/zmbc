@@ -530,7 +530,9 @@ impl CrtRenderer {
     pub(crate) fn set_video_dims(&mut self, _w: u32, _h: u32) {}
     /// Current video dimensions.
     #[allow(dead_code)]
-    pub(crate) fn video_dims(&self) -> (u32, u32) { (0, 0) }
+    pub(crate) fn video_dims(&self) -> (u32, u32) {
+        (0, 0)
+    }
 
     /// Render the CRT post-process pass within the given `rect`.
     /// `native_tex` is the glow native texture from egui's texture manager.
@@ -582,10 +584,7 @@ impl CrtRenderer {
                 vp_h as f32,
             );
             let elapsed = self.start_time.elapsed().as_secs_f64() as f32;
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_time").as_ref(),
-                elapsed,
-            );
+            gl.uniform_1_f32(gl.get_uniform_location(*prog, "u_time").as_ref(), elapsed);
             gl.uniform_1_f32(
                 gl.get_uniform_location(*prog, "u_details").as_ref(),
                 self.details.factor(),
@@ -597,7 +596,8 @@ impl CrtRenderer {
             // Per-effect intensity sliders
             let i = &self.intensities;
             gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_scanline_strength").as_ref(),
+                gl.get_uniform_location(*prog, "u_scanline_strength")
+                    .as_ref(),
                 i.scanline,
             );
             gl.uniform_1_f32(
@@ -609,19 +609,23 @@ impl CrtRenderer {
                 i.noise,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_flicker_strength").as_ref(),
+                gl.get_uniform_location(*prog, "u_flicker_strength")
+                    .as_ref(),
                 i.flicker,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_vignette_strength").as_ref(),
+                gl.get_uniform_location(*prog, "u_vignette_strength")
+                    .as_ref(),
                 i.vignette,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_chromatic_strength").as_ref(),
+                gl.get_uniform_location(*prog, "u_chromatic_strength")
+                    .as_ref(),
                 i.chromatic,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_phosphor_strength").as_ref(),
+                gl.get_uniform_location(*prog, "u_phosphor_strength")
+                    .as_ref(),
                 i.phosphor,
             );
             gl.uniform_1_f32(
@@ -633,7 +637,8 @@ impl CrtRenderer {
                 i.color_drift,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_artifact_strength").as_ref(),
+                gl.get_uniform_location(*prog, "u_artifact_strength")
+                    .as_ref(),
                 i.artifacts_composite,
             );
 
@@ -688,16 +693,28 @@ impl CrtRenderer {
 
 fn build_fragment_source(platform: CrtPlatform, details: CrtDetails) -> String {
     let platform_def = match platform {
-        CrtPlatform::MsDos => "#define PLATFORM_MSDOS 1\n#define PLATFORM_AMIGA 0\n#define PLATFORM_C64 0\n",
-        CrtPlatform::Amiga => "#define PLATFORM_MSDOS 0\n#define PLATFORM_AMIGA 1\n#define PLATFORM_C64 0\n",
-        CrtPlatform::C64 => "#define PLATFORM_MSDOS 0\n#define PLATFORM_AMIGA 0\n#define PLATFORM_C64 1\n",
+        CrtPlatform::MsDos => {
+            "#define PLATFORM_MSDOS 1\n#define PLATFORM_AMIGA 0\n#define PLATFORM_C64 0\n"
+        }
+        CrtPlatform::Amiga => {
+            "#define PLATFORM_MSDOS 0\n#define PLATFORM_AMIGA 1\n#define PLATFORM_C64 0\n"
+        }
+        CrtPlatform::C64 => {
+            "#define PLATFORM_MSDOS 0\n#define PLATFORM_AMIGA 0\n#define PLATFORM_C64 1\n"
+        }
         CrtPlatform::Off => unreachable!(), // Off uses no shader
     };
 
     let details_def = match details {
-        CrtDetails::Low => "#define DETAILS_LOW 1\n#define DETAILS_MEDIUM 0\n#define DETAILS_HIGH 0\n",
-        CrtDetails::Medium => "#define DETAILS_LOW 0\n#define DETAILS_MEDIUM 1\n#define DETAILS_HIGH 0\n",
-        CrtDetails::High => "#define DETAILS_LOW 0\n#define DETAILS_MEDIUM 0\n#define DETAILS_HIGH 1\n",
+        CrtDetails::Low => {
+            "#define DETAILS_LOW 1\n#define DETAILS_MEDIUM 0\n#define DETAILS_HIGH 0\n"
+        }
+        CrtDetails::Medium => {
+            "#define DETAILS_LOW 0\n#define DETAILS_MEDIUM 1\n#define DETAILS_HIGH 0\n"
+        }
+        CrtDetails::High => {
+            "#define DETAILS_LOW 0\n#define DETAILS_MEDIUM 0\n#define DETAILS_HIGH 1\n"
+        }
     };
 
     format!("{}\n{}\n{}", platform_def, details_def, CRT_FRAGMENT)
@@ -754,38 +771,41 @@ fn link_program(gl: &glow::Context, vs: &glow::Shader, fs: &glow::Shader) -> glo
 /// time (handles HiDPI scaling correctly).
 pub(crate) fn build_crt_callback(
     clip_rect: egui::Rect,
-    crt: &std::sync::Arc<std::sync::Mutex<Option<CrtRenderer>>>,
+    crt: &std::sync::Arc<std::sync::Mutex<(CrtPlatform, Option<CrtRenderer>)>>,
     egui_texture_id: egui::TextureId,
 ) -> Option<egui::PaintCallback> {
     let crt_arc = crt.clone();
     Some(egui::PaintCallback {
         rect: clip_rect,
-        callback: std::sync::Arc::new(
-            egui_glow::CallbackFn::new(Box::new(
-                move |info: egui::epaint::PaintCallbackInfo, painter: &egui_glow::Painter| {
-                    let gl: &glow::Context = painter.gl();
-                    // Lazily initialise the CRT renderer on first callback.
-                    {
-                        let mut guard = crt_arc.lock().unwrap();
-                        if guard.is_none() {
-                            *guard = Some(CrtRenderer::new(gl));
+        callback: std::sync::Arc::new(egui_glow::CallbackFn::new(Box::new(
+            move |info: egui::epaint::PaintCallbackInfo, painter: &egui_glow::Painter| {
+                let gl: &glow::Context = painter.gl();
+                // Lazily initialise the CRT renderer on first callback.
+                // Use the requested platform from the tuple to avoid
+                // creating the renderer with Off when the keyboard
+                // handler has already set a platform.
+                {
+                    let mut guard = crt_arc.lock().unwrap();
+                    if guard.1.is_none() {
+                        let mut renderer = CrtRenderer::new(gl);
+                        renderer.platform = guard.0;
+                        guard.1 = Some(renderer);
+                    }
+                }
+                let guard = crt_arc.lock().unwrap();
+                if let Some(ref crt) = guard.1 {
+                    if crt.is_active() {
+                        // Use clip_rect from PaintCallbackInfo — it is
+                        // already in physical pixels (HiDPI-safe).
+                        let pixel_rect = info.clip_rect;
+                        // Look up the glow native texture from egui's texture manager.
+                        if let Some(native_tex) = painter.texture(egui_texture_id) {
+                            crt.paint(gl, &pixel_rect, native_tex);
                         }
                     }
-                    let guard = crt_arc.lock().unwrap();
-                    if let Some(ref crt) = *guard {
-                        if crt.is_active() {
-                            // Use clip_rect from PaintCallbackInfo — it is
-                            // already in physical pixels (HiDPI-safe).
-                            let pixel_rect = info.clip_rect;
-                            // Look up the glow native texture from egui's texture manager.
-                            if let Some(native_tex) = painter.texture(egui_texture_id) {
-                                crt.paint(gl, &pixel_rect, native_tex);
-                            }
-                        }
-                    }
-                },
-            )),
-        ),
+                }
+            },
+        ))),
     })
 }
 

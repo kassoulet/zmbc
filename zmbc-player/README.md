@@ -15,13 +15,15 @@ zmbc-player demo.zmbc
 | `Space` | Play / pause |
 | `←` / `→` | Step ±1 frame |
 | `PgUp` / `PgDn` | Step ±10 frames |
+| `Shift+←` / `Shift+→` | Step ±10 frames (alias for PgUp / PgDn) |
 | `Home` / `End` | Jump to first / last frame |
 | `1`–`4` | Playback speed 0.5× / 1× / 2× / 4× |
 | `L` | Toggle loop |
 | `F` / `F11` | Fullscreen |
 | `Ctrl+↑` / `Ctrl+↓` | Volume ±10% |
 | `M` | Mute / unmute |
-| `F1` | Debug dashboard (per-GOP stats, CRC) |
+| `F1` | Debug dashboard (per-GOP stats, CRC, CRT info) |
+| `Ctrl+D` | Stats-for-nerds overlay (CRT GPU overhead sparkline) |
 | `O` | Codec-stats OSD overlay |
 | `B` | A/B side-by-side (current vs previous frame) |
 | `T` | Cycle Dark / Light theme |

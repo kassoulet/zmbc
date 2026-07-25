@@ -154,8 +154,10 @@ pub(crate) struct PlayerApp {
 
     // ── CRT shader post-processing ──
     /// CRT renderer (lazily created on first use via PaintCallback).
-    /// Inner `None` = not yet initialised; `Some(...)` = ready.
-    pub(crate) crt: Arc<Mutex<Option<CrtRenderer>>>,
+    /// Tuple stores `(requested_platform, Option<renderer>)` so the
+    /// lazy init can use the correct platform even when the renderer
+    /// hasn't been created yet.
+    pub(crate) crt: Arc<Mutex<(CrtPlatform, Option<CrtRenderer>)>>,
     pub(crate) crt_platform: CrtPlatform,
     pub(crate) crt_details: CrtDetails,
     pub(crate) crt_destruction: CrtDestruction,
@@ -328,7 +330,9 @@ impl PlayerApp {
         initial_theme.apply(&cc.egui_ctx);
 
         // CRT shader renderer — lazily created on first use.
-        let crt = Arc::new(Mutex::new(None));
+        // Tuple: (requested_platform, Option<renderer>). The platform is
+        // always synced by the keyboard handler so lazy init can pick it up.
+        let crt = Arc::new(Mutex::new((CrtPlatform::Off, None)));
 
         let mut app = Self {
             frames,
@@ -1282,7 +1286,8 @@ impl eframe::App for PlayerApp {
             if i.key_pressed(egui::Key::C) {
                 self.crt_platform = self.crt_platform.cycle();
                 if let Ok(mut guard) = self.crt.lock() {
-                    if let Some(ref mut crt) = *guard {
+                    guard.0 = self.crt_platform; // Always sync requested platform
+                    if let Some(ref mut crt) = guard.1 {
                         crt.platform = self.crt_platform;
                         // Sync any custom intensities set via the
                         // settings panel while CRT was off.
@@ -1293,7 +1298,7 @@ impl eframe::App for PlayerApp {
             if self.crt_platform != CrtPlatform::Off && i.key_pressed(egui::Key::X) {
                 self.crt_details = self.crt_details.cycle();
                 if let Ok(mut guard) = self.crt.lock() {
-                    if let Some(ref mut crt) = *guard {
+                    if let Some(ref mut crt) = guard.1 {
                         crt.details = self.crt_details;
                     }
                 }
@@ -1301,7 +1306,7 @@ impl eframe::App for PlayerApp {
             if self.crt_platform != CrtPlatform::Off && i.key_pressed(egui::Key::Z) {
                 self.crt_destruction = self.crt_destruction.cycle();
                 if let Ok(mut guard) = self.crt.lock() {
-                    if let Some(ref mut crt) = *guard {
+                    if let Some(ref mut crt) = guard.1 {
                         crt.destruction = self.crt_destruction;
                     }
                 }

@@ -84,7 +84,7 @@ fn make_test_app_with_dims(
         gop_cache: GopCache::new(),
         save_panel_open: false,
         save_filename: String::new(),
-        crt: Arc::new(Mutex::new(None)),
+        crt: Arc::new(Mutex::new((CrtPlatform::Off, None))),
         crt_platform: CrtPlatform::Off,
         crt_details: CrtDetails::Low,
         crt_destruction: CrtDestruction::Low,
