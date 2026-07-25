@@ -46,7 +46,7 @@ use claxon::FlacReader;
 /// fixture lives two levels up at `avi-zmbc/1337-m0.zmbc`.
 ///
 /// Returns `None` when the fixture is **missing *or* truncated to the
-/// 40-byte header only**. The header size is `HEADER_SIZE` from
+/// 36-byte header only**. The header size is `HEADER_SIZE` from
 /// `zmbc-core/src/header.rs`; anything ≤ that means there is no
 /// container-block payload to exercise the FLAC pipeline on. This
 /// case is morally equivalent to a missing fixture — both should skip
@@ -70,7 +70,7 @@ fn fixture_path() -> Option<std::path::PathBuf> {
 }
 
 /// Skip the test cleanly if the fixture is missing *or* truncated to
-/// the 40-byte header only (developer machine without a properly
+/// the 36-byte header only (developer machine without a properly
 /// generated `.zmbc`). When the fixture is present AND has at least
 /// one container-block byte past the header, the test MUST succeed —
 /// the bug is a hard error at runtime, not a warning.

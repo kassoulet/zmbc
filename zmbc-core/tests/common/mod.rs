@@ -195,7 +195,6 @@ pub fn build_synthetic_zmbc(
         frame_count: total_frames as u32,
         flags: HeaderFlags::FOOTER_PRESENT,
         display_aspect_ratio: zmbc_core::PAR_SQUARE,
-        metadata_size: 0,
     };
     header.write(&mut buf).unwrap();
 

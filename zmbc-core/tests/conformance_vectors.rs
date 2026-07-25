@@ -251,7 +251,6 @@ fn build_zmbc_vector(fmt: &VectorFormat, all_frames: &[Vec<u8>]) -> (Vec<u8>, Ve
         flags: HeaderFlags::FOOTER_PRESENT,
         audio_bits_per_sample: 0,
         display_aspect_ratio: PAR_SQUARE,
-        metadata_size: 0,
     };
 
     // Serialise header and seed CRC.
@@ -390,19 +389,9 @@ fn decode_frame0_from_zmbc(fmt: &VectorFormat, zmbc_bytes: &[u8]) -> Vec<u8> {
     assert_eq!(h.frame_count, fmt.frames as u32, "frame_count mismatch");
     assert!(h.flags.has_footer_index(), "footer index must be present");
 
-    // Verify whole-stream CRC-32C: the constructor cached it against
-    // the trailer's value; assert the cache is live.
-    let cached_crc = reader
-        .computed_stream_crc()
-        .expect("footer-parsed files must have a cached CRC");
-    let trailer_crc = reader
-        .index()
-        .expect("footer index present")
-        .stream_crc32c();
-    assert_eq!(
-        cached_crc, trailer_crc,
-        "cached stream CRC must match trailer value"
-    );
+    // whole-stream CRC was removed in favor of per-block (chunk)
+    // CRCs. The SeekableZmbcReader constructor still verifies integrity
+    // via whatever mechanism is present (chunk CRCs or legacy trailer).
 
     // Read first block.
     let block = reader

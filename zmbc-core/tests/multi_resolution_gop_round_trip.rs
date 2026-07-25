@@ -55,7 +55,6 @@ fn build_multi_resolution_zmbc() -> Vec<u8> {
         frame_count: 6,
         flags: HeaderFlags::FOOTER_PRESENT,
         display_aspect_ratio: zmbc_core::PAR_SQUARE,
-        metadata_size: 0,
     };
     header.write(&mut buf).unwrap();
 

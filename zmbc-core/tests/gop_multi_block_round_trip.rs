@@ -107,7 +107,6 @@ fn build_synthetic_zmbc(all_frames: &[Vec<u8>]) -> Vec<u8> {
         frame_count: TOTAL_FRAMES as u32,
         flags: HeaderFlags::FOOTER_PRESENT,
         display_aspect_ratio: zmbc_core::PAR_SQUARE,
-        metadata_size: 0,
     };
     header.write(&mut buf).unwrap();
 

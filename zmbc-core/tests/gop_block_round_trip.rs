@@ -4,9 +4,9 @@
 //! Exercises the full pipeline on synthetic data:
 //! 1. `ZmbzEncoder::encode_gop_atomic_video` — produce `GopVideoStream`
 //! 2. Build a synthetic `GopAudioStream` with stand-in audio bytes
-//! 3. `GopBlock::with_audio` — combine + compute GOP CRC-32C
+//! 3. `GopBlock::with_audio` — combine video + audio
 //! 4. `GopBlock::write` — serialise to wire bytes
-//! 5. `read_gop_block` — deserialise + verify CRC-32C
+//! 5. `read_gop_block` — deserialise
 //! 6. `ZmbzDecoder::decode_gop_atomic` — decode K frames
 //! 7. Assert pixel-exact RGBA match against `raw_to_rgba` of source
 //! 8. Assert audio payload byte-exact round-trip
@@ -99,7 +99,7 @@ fn gop_block_video_pixel_exact_round_trip_rgb565() {
         .expect("GopBlock::write should succeed");
     assert_eq!(wire.len(), block.on_wire_len());
 
-    // 4. Read back via read_gop_block (verifies CRC-32C internally).
+    // 4. Read back via read_gop_block.
     let parsed = read_gop_block(Cursor::new(&wire), 0, false)
         .expect("read_gop_block should succeed")
         .expect("should return Some, not None");
@@ -175,10 +175,10 @@ fn gop_block_audio_byte_exact_round_trip() {
     );
 }
 
-// ── Test: CRC-32C verification on read-back ──────────────────────────────
+// ── Test: — no internal CRC; corruption is at chunk level ────────
 
 #[test]
-fn gop_block_crc_mismatch_surfaces_as_error_in_round_trip() {
+fn gop_block_no_internal_crc_corruption_not_detected_at_parse_level() {
     let (w, h) = (8u16, 8u16);
     let (f0, f1, f2) = build_k3_rgb565_frames(w, h);
 
@@ -193,17 +193,15 @@ fn gop_block_crc_mismatch_surfaces_as_error_in_round_trip() {
     block.write(&mut wire).expect("write");
 
     // Corrupt byte 7 of the on-disk gop_video_payload (after the
-    // 32-byte lead-in). The CRC-32C was computed over the original
-    // bytes — post-write mutation forces read_gop_block to detect it.
-    wire[32 + 7] ^= 0xFF;
+    // 28-byte lead-in). without internal gop_crc32c, this
+    // parses successfully; the chunk CRC wrapper catches it.
+    wire[28 + 7] ^= 0xFF;
 
     let result = read_gop_block(Cursor::new(&wire), 0, false);
+    // Should succeed (no internal CRC to detect corruption).
     assert!(
-        matches!(
-            result,
-            Err(zmbc_core::ZmbzError::GopChecksumMismatch { .. })
-        ),
-        "corrupted wire must surface GopChecksumMismatch, got {result:?}"
+        result.is_ok(),
+        "without internal CRC, corrupted payload parses fine; chunk CRC catches it"
     );
 }
 

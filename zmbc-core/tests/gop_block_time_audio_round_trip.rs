@@ -5,11 +5,11 @@
 //! optional 15-byte per-GOP framerate/audio block specifically:
 //! 1. `GopBlock::with_audio(...).with_time_audio(Some(...))` — attach
 //!    the block.
-//! 2. `GopBlock::write` — serialise to wire bytes (47-byte lead-in).
-//! 3. `read_gop_block(..., true)` — deserialise + verify CRC-32C.
-//! 4. Assert round-trip equality and the 47-byte total.
+//! 2. `GopBlock::write` — serialise to wire bytes (43-byte lead-in ).
+//! 3. `read_gop_block(..., true)` — deserialise.
+//! 4. Assert round-trip equality and the 43-byte total.
 //! 5. A second case with `time_audio: None` + `read_gop_block(..., false)`
-//!    pinning the 32-byte case explicitly in this file too
+//!    pinning the 28-byte case explicitly in this file too
 //!    (belt-and-suspenders alongside `gop_block.rs`'s own unit tests).
 //!
 //! Run:
@@ -46,7 +46,7 @@ fn sample_time_audio() -> GopTimeAudio {
 }
 
 #[test]
-fn gop_block_with_time_audio_round_trips_at_47_bytes() {
+fn gop_block_with_time_audio_round_trips_at_43_bytes() {
     let video = build_k1_rgb565_video();
     let block = GopBlock::with_audio(1, video, GopAudioStream::default(), 8, 8, 0xFF)
         .with_time_audio(Some(sample_time_audio()));
@@ -58,9 +58,8 @@ fn gop_block_with_time_audio_round_trips_at_47_bytes() {
     assert_eq!(wire.len(), block.on_wire_len());
     assert_eq!(
         wire.len(),
-        47 + block.video.gop_video_payload.len(),
-        "lead-in must be 32 (base) + 15 (§6.35 block) = 47 bytes when \
-         time_audio is present"
+        43 + block.video.gop_video_payload.len(),
+        "lead-in must be 28 (base) + 15 (§6.35 block) = 43 bytes"
     );
 
     let parsed = read_gop_block(Cursor::new(&wire), 0, true)
@@ -71,7 +70,7 @@ fn gop_block_with_time_audio_round_trips_at_47_bytes() {
 }
 
 #[test]
-fn gop_block_without_time_audio_round_trips_at_32_bytes() {
+fn gop_block_without_time_audio_round_trips_at_28_bytes() {
     let video = build_k1_rgb565_video();
     let block =
         GopBlock::with_audio(1, video, GopAudioStream::default(), 8, 8, 0xFF).with_time_audio(None);
@@ -82,8 +81,8 @@ fn gop_block_without_time_audio_round_trips_at_32_bytes() {
         .expect("GopBlock::write should succeed");
     assert_eq!(
         wire.len(),
-        32 + block.video.gop_video_payload.len(),
-        "lead-in must stay 32 bytes when time_audio is absent"
+        28 + block.video.gop_video_payload.len(),
+        "lead-in must be 28 bytes when time_audio is absent"
     );
 
     let parsed = read_gop_block(Cursor::new(&wire), 0, false)

@@ -1,20 +1,17 @@
 #![allow(clippy::doc_lazy_continuation)]
 //! In-process integration test for the `--footer-details` wire-up.
 //!
-//! What changed: `run_info_footer_details` no longer opens the file
-//! a second time to recompute the whole-stream CRC-32C. It reads
-//! the value `SeekableZmbcReader::new` cached when it verified the
-//! trailer's stamp at construction time. This file locks down the
-//! reader-side contract that the CLI relies on:
+//! removed the global stream CRC in favor of per-block (chunk)
+//! CRCs. This file tests structural footer index invariants that remain
+//! valid: index entry counts, per-GOP size round-trips, partition
+//! invariant (sum of GOP sizes == frame region bytes), and GOP offset
+//! computation via prefix-sum.
 //!
 //! 1. Build a footered `.zmbc` in-process — header + N GOPs + index + trailer.
 //! 2. The footer index is **per-GOP** (current GOP-atomic/9b). Each index entry
 //! is a `u32 LE keyframe_block_size`. Reader computes each GOP's
 //! absolute offset via cumulative-sum of preceding sizes.
 //! 3. Open the file via `SeekableZmbcReader::new`. Assert:
-//! - The cached CRC is `Some(_)` (the construction-time walk ran).
-//! - Cached CRC equals `trailer.stream_crc32c` (the constructor
-//! verified equality, so this is on-disk truth — not a heuristic).
 //! - Partition invariant: Σ `keyframe_block_size` values
 //! == `(index_start - HEADER_SIZE)`.
 //! - Per-GOP relationship: `entries.len() × K == header.frame_count`
@@ -98,7 +95,6 @@ fn build_in_process_zmbc(num_gops: usize, frames_per_gop: usize) -> (Vec<u8>, Ve
         flags: HeaderFlags::FOOTER_PRESENT,
         audio_bits_per_sample: 0,
         display_aspect_ratio: PAR_SQUARE,
-        metadata_size: 0,
     };
     let mut buf: Vec<u8> = Vec::new();
     header.write(&mut buf).expect("write header");
@@ -183,23 +179,12 @@ fn footer_index_structural_invariants_for_uniform_gops() {
         "test fixture's footer flag must be set"
     );
 
-    // ── 2. Cached CRC must be live, and it must equal the trailer value. ──
-    let computed = reader
-        .computed_stream_crc()
-        .expect("SeekableZmbcReader::new verified the CRC at construction; should be cached");
-
+    // ── 2. Footer index structural checks ───────────────────────────
     let index = reader
         .index()
         .expect("footer present per header flag and explicitly assembled");
 
-    assert_eq!(
-        computed,
-        index.stream_crc32c(),
-        "cached CRC must equal trailer's stored CRC — the constructor verified equality \
-         before caching, so this is the on-disk truth"
-    );
-
-    // ── 3. Per-entry byte-exact round-trip on the index. ────────────────
+    // ── 3. Per-entry byte-exact round-trip
     assert_eq!(
         index.entries.len(),
         num_gops,
@@ -284,51 +269,21 @@ fn footer_index_gop_offset_matches_prefix_sum() {
     );
 }
 
-/// Wire-up-level stability: the cached CRC must be a deterministic
-/// function of the on-disk bytes — independent opens of the same
-/// bytes must yield the same value, and it must equal an independent
-/// same-domain recomputation.
-///
-/// This is the property `info --footer-details` (and any audit
-/// tooling) relies on: "I asked for the cached CRC; I will trust its
-/// value" needs that the cache never disagrees with the bytes it
-/// was sourced from.
+/// removed the global stream CRC — per-block (chunk) CRCs
+/// provide integrity checking. This test verifies that two independent
+/// opens of the same bytes produce consistent header and index results.
 #[test]
 fn computed_stream_crc_is_deterministic_across_reopens() {
-    let (bytes, gop_sizes) = build_in_process_zmbc(4, 8);
-    let crc_a = SeekableZmbcReader::new(Cursor::new(bytes.clone()))
-        .expect("open #1")
-        .computed_stream_crc()
-        .expect("crc on #1");
-    let crc_b = SeekableZmbcReader::new(Cursor::new(bytes.clone()))
-        .expect("open #2")
-        .computed_stream_crc()
-        .expect("crc on #2");
-    assert_eq!(
-        crc_a, crc_b,
-        "cached CRC must be a deterministic function of the on-disk bytes \
-         — `info --footer-details` now prints this directly without re-walking"
-    );
-    // Independent recompute from raw bytes. The CRC domain is
-    // `header || every (container block bytes)` — i.e. just the
-    // frame region. The Index Array + 16-byte Trailer are NOT in
-    // the domain. The constructor enforces this via
-    // `(idx.index_start() - HEADER_SIZE)` as the upper bound; we
-    // mirror that bound here by summing the GOP sizes the writer
-    // produced (the same vector the FooterIndexTracker accumulates).
-    // A previous version of this assertion walked `bytes.len()`
-    // from `HEADER_SIZE` onward and CRC'd index+trailer bytes too,
-    // causing the assertion to fail.
-    let frame_region_bytes: usize = gop_sizes.iter().map(|&s| s as usize).sum();
-    let frame_region_end = HEADER_SIZE + frame_region_bytes;
-    let mut crc = crc32c::crc32c(&bytes[..HEADER_SIZE]);
-    for chunk in bytes[HEADER_SIZE..frame_region_end].chunks(64 * 1024) {
-        crc = crc32c_append(crc, chunk);
-    }
-    assert_eq!(
-        crc_a, crc,
-        "cached CRC must equal an independent recomputation over the same CRC domain \
-         (header + frame region only; Index Array + Trailer are excluded — mirroring the \
-         constructor's walk in `seekable.rs`)"
-    );
+    let (bytes, _gop_sizes) = build_in_process_zmbc(4, 8);
+    let reader_a = SeekableZmbcReader::new(Cursor::new(bytes.clone())).expect("open #1");
+    let reader_b = SeekableZmbcReader::new(Cursor::new(bytes.clone())).expect("open #2");
+    // Both readers must parse the same header.
+    assert_eq!(reader_a.header().frame_count, reader_b.header().frame_count);
+    assert_eq!(reader_a.header().width, reader_b.header().width);
+    assert_eq!(reader_a.header().height, reader_b.header().height);
+    // Both readers must have the same number of index entries.
+    let idx_a = reader_a.index().expect("footer index on #1");
+    let idx_b = reader_b.index().expect("footer index on #2");
+    assert_eq!(idx_a.entries.len(), idx_b.entries.len());
+    assert_eq!(idx_a.entries.len(), 4, "4 GOPs expected");
 }
