@@ -188,6 +188,96 @@ body {
   letter-spacing: 0.5px;
 }
 
+/* ── Browse import drop zone ─────────────────────────────────────────── */
+
+.browse-import {
+  margin-bottom: 20px;
+}
+
+.drop-zone-mini {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px 20px;
+  border: 2px dashed var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  transition: all 0.2s ease;
+  position: relative;
+}
+
+.drop-zone-mini:hover {
+  border-color: var(--accent);
+  color: var(--text);
+  background: rgba(68, 170, 153, 0.04);
+}
+
+.drop-zone-mini.drag-active {
+  border-color: var(--accent);
+  background: rgba(68, 170, 153, 0.08);
+  color: var(--accent);
+}
+
+.drop-icon-mini {
+  font-size: 16px;
+  opacity: 0.6;
+  transition: opacity 0.2s ease;
+}
+
+.drop-zone-mini:hover .drop-icon-mini,
+.drop-zone-mini.drag-active .drop-icon-mini {
+  opacity: 1;
+}
+
+/* ── Card local variant ────────────────────────────────────────────── */
+
+.card.local {
+  position: relative;
+}
+
+.card.card-error {
+  opacity: 0.4;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.card-delete {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.65);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  opacity: 0;
+  transition: all 0.15s ease;
+  font-family: inherit;
+  line-height: 1;
+  z-index: 1;
+}
+
+.card.local:hover .card-delete,
+.card.local:focus-within .card-delete {
+  opacity: 1;
+}
+
+.card-delete:hover {
+  background: rgba(204, 68, 68, 0.7);
+  color: #fff;
+  border-color: var(--error);
+}
+
 /* ── Empty / loading / error states ──────────────────────────────────────── */
 
 .loading,
@@ -959,6 +1049,64 @@ body {
 
 .download-icon {
   font-size: 18px;
+}
+
+/* ── Save to collection ──────────────────────────────────────────── */
+
+.save-to-collection-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 14px 24px;
+  margin-top: 10px;
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: bold;
+  cursor: pointer;
+  letter-spacing: 0.8px;
+  transition: all 0.2s ease;
+}
+
+.save-to-collection-btn:hover:not(:disabled) {
+  background: var(--accent);
+  color: #0a0a0a;
+  box-shadow: 0 4px 16px rgba(68, 170, 153, 0.2);
+}
+
+.save-to-collection-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.save-to-collection-btn.saved {
+  border-color: #44aa66;
+  color: #44aa66;
+  opacity: 0.7;
+  cursor: default;
+}
+
+.save-status {
+  margin-top: 6px;
+  font-size: 12px;
+  text-align: center;
+  padding: 6px;
+  border-radius: 4px;
+}
+
+.save-status.success {
+  color: #44aa66;
+  background: rgba(68, 170, 102, 0.1);
+}
+
+.save-status.error {
+  color: var(--error);
+  background: rgba(204, 68, 68, 0.1);
 }
 
 .encode-another-btn {

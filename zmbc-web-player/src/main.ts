@@ -66,11 +66,13 @@ const app = document.getElementById("app");
 if (!app) {
   throw new Error("#app root element not found");
 }
+// Non-null root for use in closures where TS can't narrow.
+const root = app;
 
 /** Render the standalone simple-player view (playlist, drag-drop, PNG export). */
 function renderSimplePlayer(): void {
-  app.innerHTML = SIMPLE_PLAYER_HTML;
-  app.className = "simple-player";
+  root.innerHTML = SIMPLE_PLAYER_HTML;
+  root.className = "simple-player";
   // The Player constructor grabs DOM elements by ID from the template above.
   activeSimplePlayer = new Player();
 }
@@ -85,26 +87,28 @@ function destroySimplePlayer(): void {
 
 router.onRoute((path, query) => {
   destroySimplePlayer();
-  app.innerHTML = "";
-  app.className = "";
+  // Call browse view cleanup to revoke blob URLs before destroying DOM.
+  if ((root as any).__browseCleanup) (root as any).__browseCleanup();
+  root.innerHTML = "";
+  root.className = "";
   if (path === "/watch") {
     const url = query.get("url");
     if (!url) {
-      renderBrowse(app);
+      renderBrowse(root);
       return;
     }
-    app.classList.add("watch");
-    renderWatch(app, url);
+    root.classList.add("watch");
+    renderWatch(root, url);
   } else if (path === "/encode") {
-    app.classList.add("encode-page");
-    renderEncode(app).catch((e) => {
-      app.innerHTML = `<div class="encode-page"><div class="encode-status error">Error: ${e.message}</div></div>`;
+    root.classList.add("encode-page");
+    renderEncode(root).catch((e) => {
+      root.innerHTML = `<div class="encode-page"><div class="encode-status error">Error: ${e.message}</div></div>`;
     });
   } else if (path === "/player") {
     renderSimplePlayer();
   } else {
-    app.classList.add("browse");
-    renderBrowse(app);
+    root.classList.add("browse");
+    renderBrowse(root);
   }
 });
 

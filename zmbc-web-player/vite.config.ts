@@ -34,5 +34,9 @@ export default defineConfig({
         ? path.resolve(__dirname, "pkg-encoder-dev", "zmbc_web_encoder.js")
         : path.resolve(__dirname, "pkg-encoder", "zmbc_web_encoder.js"),
     },
-  }
+  },
+  test: {
+    // Exclude Playwright E2E tests from vitest.
+    exclude: ["**/*.spec.ts", "node_modules/**"],
+  },
 });

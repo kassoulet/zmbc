@@ -10,6 +10,7 @@ import init, {
   type AviMetadata,
 } from "zmbc-web-encoder";
 import { navigate } from "./router";
+import { addVideo, type StoredVideo } from "./storage";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -37,6 +38,7 @@ interface EncodeState {
   worker: Worker | null;     // active encode worker
   encodeStartTime: number;
   memoryWarningDismissed: boolean;
+  savedToCollection: boolean;
 }
 
 let state: EncodeState = {
@@ -52,6 +54,7 @@ let state: EncodeState = {
   worker: null,
   encodeStartTime: 0,
   memoryWarningDismissed: false,
+  savedToCollection: false,
 };
 
 // ── Memory estimation ───────────────────────────────────────────────────
@@ -95,6 +98,7 @@ export async function renderEncode(container: HTMLElement): Promise<void> {
     worker: null,
     encodeStartTime: 0,
     memoryWarningDismissed: false,
+    savedToCollection: false,
   };
 
   container.innerHTML = TEMPLATE;
@@ -247,6 +251,11 @@ const TEMPLATE = `
         <span class="download-icon">⬇</span>
         <span class="download-text">Download .zmbc</span>
       </button>
+      <button id="save-to-collection-btn" class="save-to-collection-btn">
+        <span class="download-icon">💾</span>
+        <span class="download-text">Save to Collection</span>
+      </button>
+      <div id="save-status" class="save-status" hidden></div>
       <button id="encode-another" class="encode-another-btn">Encode another file</button>
     </div>
     <div class="encode-hints">
@@ -264,6 +273,7 @@ function bindEvents(container: HTMLElement): void {
   const fileInput = document.getElementById("file-input") as HTMLInputElement;
   const encodeBtn = document.getElementById("encode-btn") as HTMLButtonElement;
   const downloadBtn = document.getElementById("download-btn") as HTMLButtonElement;
+  const saveBtn = document.getElementById("save-to-collection-btn") as HTMLButtonElement;
   const encodeAnother = document.getElementById("encode-another") as HTMLButtonElement;
   const backBtn = document.getElementById("encode-back") as HTMLButtonElement;
 
@@ -353,6 +363,9 @@ function bindEvents(container: HTMLElement): void {
     URL.revokeObjectURL(url);
   });
 
+  // ── Save to collection ────────────────────────────────────────────
+  saveBtn.addEventListener("click", () => saveToCollection());
+
   // ── Encode another ─────────────────────────────────────────────────
   encodeAnother.addEventListener("click", () => {
     state.worker?.terminate();
@@ -418,7 +431,14 @@ function handleFile(file: File): void {
     }
 
     state.metadata?.free();
-    const meta = probe_avi_details(bytes);
+    let meta: AviMetadata | null = null;
+    try {
+      meta = probe_avi_details(bytes) ?? null;
+    } catch {
+      // probe_avi_details throws on unparseable input (non-AVI garbage,
+      // truncated files, etc.) — treat as null so the UI shows the
+      // "Could not parse" error message below.
+    }
     state.metadata = meta ?? null;
 
     if (!meta) {
@@ -656,7 +676,6 @@ function finishEncoding(result: Uint8Array): void {
     progressSection.hidden = true;
     resultSection.hidden = false;
 
-    const inputSize = formatSize(state.aviBytes!.length);
     const resultDetail = document.getElementById("result-detail")!;
     const resultSize = formatSize(result.length);
     const ratio =
@@ -669,6 +688,10 @@ function finishEncoding(result: Uint8Array): void {
 
     const statusEl = document.getElementById("encode-status")!;
     statusEl.textContent = `Encoded in ${elapsed}s — ${resultSize} (saved ${ratio}%)`;
+
+    // Reset save-to-collection state for this new result.
+    state.savedToCollection = false;
+    updateSaveButton();
   }, 400);
 }
 
@@ -681,6 +704,98 @@ function failEncoding(message: string): void {
 
   const statusEl = document.getElementById("encode-status")!;
   statusEl.textContent = `Encoding failed: ${message}`;
+}
+
+// ── Save to collection ─────────────────────────────────────────────────
+
+/** Build the `addVideo` payload from encoder state — pure, no DOM or side
+ *  effects.  Exported so the metadata-extraction logic can be unit-tested
+ *  independently of the full save-to-collection UI flow. */
+export function buildSavePayload(
+  metadata: AviMetadata,
+  fileName: string,
+  result: Uint8Array,
+  compressionMode: number,
+): Omit<StoredVideo, "id" | "addedAt"> {
+  const baseName = fileName.replace(/\.avi$/i, "");
+  return {
+    title: baseName,
+    description: "",
+    tags: [],
+    zmbcBlob: new Blob([result as BlobPart], { type: "application/octet-stream" }),
+    thumbnailBlob: null,
+    fileSize: result.length,
+    width: metadata.width,
+    height: metadata.height,
+    frameCount: metadata.frame_count,
+    framerateNum: metadata.fps_num,
+    framerateDen: metadata.fps_den,
+    pixelFormat: 0x20, // XRGB8888 — the output format of the encoder
+    compression: compressionMode === 0 ? 0 : 1, // 0=zlib, 1=zstd
+    audioCodec: metadata.has_audio ? 1 : 0, // 1=FLAC, 0=none
+  };
+}
+
+/** Exported for testing — allows test code to manipulate the module-level
+ *  state before calling [`saveToCollection`]. */
+export function __setEncodeStateForTest(patch: Partial<EncodeState>): void {
+  Object.assign(state, patch);
+}
+
+/** Exported for testing — returns the current `savedToCollection` flag
+ *  so tests can verify the post-save state transition without exposing
+ *  the full `state` object. */
+export function __getSavedToCollectionForTest(): boolean {
+  return state.savedToCollection;
+}
+
+/** Save the current encode result to the local IndexedDB collection.
+ *  Exported for testing — called by the "Save to Collection" button
+ *  click handler in [`bindEvents`]. */
+export async function saveToCollection(): Promise<void> {
+  if (!state.result || state.savedToCollection) return;
+
+  const saveBtn = document.getElementById("save-to-collection-btn") as HTMLButtonElement;
+  const saveStatus = document.getElementById("save-status")!;
+  saveBtn.disabled = true;
+  saveBtn.querySelector(".download-text")!.textContent = "Saving…";
+
+  try {
+    const payload = buildSavePayload(
+      state.metadata!,
+      state.fileName,
+      state.result,
+      state.compressionMode,
+    );
+
+    await addVideo(payload);
+
+    state.savedToCollection = true;
+    saveStatus.hidden = false;
+    saveStatus.textContent = `✓ Saved "${payload.title}" to your collection.`;
+    saveStatus.className = "save-status success";
+    updateSaveButton();
+  } catch (err: any) {
+    saveStatus.hidden = false;
+    saveStatus.textContent = `Failed to save: ${err.message || "Unknown error"}`;
+    saveStatus.className = "save-status error";
+    saveBtn.disabled = false;
+    saveBtn.querySelector(".download-text")!.textContent = "Save to Collection";
+  }
+}
+
+function updateSaveButton(): void {
+  const saveBtn = document.getElementById("save-to-collection-btn") as HTMLButtonElement | null;
+  if (!saveBtn) return;
+  if (state.savedToCollection) {
+    saveBtn.disabled = true;
+    saveBtn.querySelector(".download-text")!.textContent = "Saved ✓";
+    saveBtn.classList.add("saved");
+  } else {
+    saveBtn.disabled = false;
+    saveBtn.querySelector(".download-text")!.textContent = "Save to Collection";
+    saveBtn.classList.remove("saved");
+  }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────

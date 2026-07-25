@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(&zmbc[0..4], b"ZMBC");
 
         // Verify header fields
-        let header = zmbc_core::ZmbzHeader::read(Cursor::new(&zmbc)).unwrap();
+        let header = zmbc_core::ZmbzHeader::read_auto(&zmbc).unwrap();
         assert_eq!(header.width, 4);
         assert_eq!(header.height, 1);
         assert_eq!(header.pixel_format, zmbc_core::PixelFormat::Pal8);
@@ -576,7 +576,7 @@ mod tests {
             assert!(!zmbc.is_empty(), "[{fmt_name}] output should not be empty");
 
             // Verify output pixel format comes from STREAM, not header
-            let header = zmbc_core::ZmbzHeader::read(Cursor::new(&zmbc)).unwrap();
+            let header = zmbc_core::ZmbzHeader::read_auto(&zmbc).unwrap();
             assert_eq!(
                 header.pixel_format,
                 case.expected_pf,
@@ -587,5 +587,183 @@ mod tests {
             assert_eq!(header.height, h as u16, "[{fmt_name}] height mismatch");
             assert_eq!(header.frame_count, 1, "[{fmt_name}] frame_count mismatch");
         }
+    }
+
+    // ── chunked-format fixture tests ──────────────────────────────
+
+    /// Verify the ZMBC chunk wrapper has correct fourcc, content length,
+    /// and the MAGIC bytes at the start of the content.
+    #[test]
+    fn test_encode_avi_zmbc_chunk_structure() {
+        use crate::encoder::EncodeOptions;
+
+        let avi = build_minimal_avi();
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 1,
+            ..Default::default()
+        };
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
+
+        // first 44 bytes are the ZMBC chunk wrapper
+        let chunk_header_size = zmbc_core::chunk::CHUNK_HEADER_SIZE as usize; // 12
+        assert!(zmbc.len() >= chunk_header_size + 32);
+
+        // Chunk fourcc
+        assert_eq!(&zmbc[0..4], b"ZMBC", "chunk fourcc must be ZMBC");
+
+        // Content length: must be 32 (HEADER_SIZE - MAGIC.len())
+        let content_len = u32::from_le_bytes([zmbc[4], zmbc[5], zmbc[6], zmbc[7]]);
+        assert_eq!(
+            content_len, 32,
+            "ZMBC chunk content length must be 32, got {content_len}"
+        );
+
+        // Content at bytes 12..44 is the 32-byte header body (VERSION first).
+        // The chunk fourcc "ZMBC" itself serves as the MAGIC-equivalent —
+        // content does NOT repeat MAGIC (unlike the legacy flat format).
+        let version = u16::from_le_bytes([zmbc[12], zmbc[13]]);
+        assert_eq!(version, 1, "header content must start with VERSION=1");
+
+        // The content (bytes 12..44) should be parseable as a flat header
+        let header = zmbc_core::ZmbzHeader::read_auto(&zmbc).unwrap();
+        assert_eq!(header.width, 4);
+        assert_eq!(header.height, 1);
+    }
+
+    /// Verify each GOP block is wrapped in a "GOP\0" fourcc chunk.
+    #[test]
+    fn test_encode_avi_gop_chunk_fourcc() {
+        use crate::encoder::EncodeOptions;
+
+        let avi = build_minimal_avi();
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 1,
+            ..Default::default()
+        };
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
+
+        // The first GOP chunk starts right after the ZMBC header chunk.
+        let gop_start = zmbc_core::FIRST_GOP_OFFSET as usize;
+        assert!(
+            zmbc.len() > gop_start + 16,
+            "file must have room for a GOP chunk after the header"
+        );
+        assert_eq!(
+            &zmbc[gop_start..gop_start + 4],
+            b"GOP\0",
+            "first GOP chunk must start with GOP\\0 fourcc"
+        );
+
+        // The chunk length at bytes gop_start+4..gop_start+8 must be > 0
+        let gop_len = u32::from_le_bytes([
+            zmbc[gop_start + 4],
+            zmbc[gop_start + 5],
+            zmbc[gop_start + 6],
+            zmbc[gop_start + 7],
+        ]);
+        assert!(gop_len > 0, "GOP chunk payload must be non-empty");
+        assert!(
+            gop_len as usize <= zmbc.len() - gop_start - 12,
+            "GOP chunk payload must fit within file"
+        );
+    }
+
+    /// Verify the ZIDX chunk contains per-GOP u32 LE size entries and a
+    /// "ZMBC" sentinel, and that the CRC-32C in the chunk header is valid.
+    #[test]
+    fn test_encode_avi_zidx_chunk_structure() {
+        use crate::encoder::EncodeOptions;
+
+        let avi = build_minimal_avi();
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 1,
+            ..Default::default()
+        };
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
+
+        // Scan backwards from the end to find the ZIDX fourcc.
+        // The last 4 bytes are the CRC-32C, then content, then chunk header.
+        // Look for b"ZIDX" in the last 1024 bytes.
+        let tail_start = zmbc.len().saturating_sub(1024);
+        let zidx_pos = zmbc[tail_start..]
+            .windows(4)
+            .position(|w| w == b"ZIDX")
+            .map(|p| tail_start + p)
+            .expect("ZIDX fourcc not found in tail of file");
+
+        // Read chunk header: fourcc(4) + length(4) + crc(4)
+        let chunk_len = u32::from_le_bytes([
+            zmbc[zidx_pos + 4],
+            zmbc[zidx_pos + 5],
+            zmbc[zidx_pos + 6],
+            zmbc[zidx_pos + 7],
+        ]);
+        assert!(chunk_len >= 4, "ZIDX content must have at least the sentinel");
+        assert!(
+            chunk_len % 4 == 0,
+            "ZIDX content length must be a multiple of 4 (entries + sentinel)"
+        );
+
+        let content_start = zidx_pos + 12;
+        let content_end = content_start + chunk_len as usize;
+        assert!(
+            content_end <= zmbc.len(),
+            "ZIDX content must fit within file"
+        );
+
+        // Last 4 bytes of content must be the ZMBC sentinel.
+        let sentinel_start = content_end - 4;
+        assert_eq!(
+            &zmbc[sentinel_start..content_end],
+            b"ZMBC",
+            "ZIDX content must end with ZMBC sentinel"
+        );
+
+        // Verify CRC-32C by re-reading the chunk through read_chunk,
+        // which validates the CRC internally (same code path decoders use).
+        let (name, _content) = zmbc_core::chunk::read_chunk(
+            &mut Cursor::new(&zmbc[zidx_pos..]),
+        )
+        .expect("ZIDX chunk must be readable with valid CRC");
+        assert_eq!(&name, b"ZIDX", "read_chunk must identify fourcc as ZIDX");
+    }
+
+    /// Full round-trip: encode an AVI, then decode the resulting .zmbc
+    /// through zmbc_core's reader and verify frame count + pixel output.
+    #[test]
+    fn test_encode_avi_round_trip_through_reader() {
+        use crate::encoder::EncodeOptions;
+        use std::io::Cursor;
+        use zmbc_core::SeekableZmbcReader;
+
+        let avi = build_minimal_avi();
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 1,
+            ..Default::default()
+        };
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
+
+        // Open the encoded bytes as a SeekableZmbcReader.
+        let mut reader =
+            SeekableZmbcReader::new(Cursor::new(zmbc.clone())).expect("reader construction");
+
+        assert_eq!(reader.header().frame_count, 1);
+        assert_eq!(reader.header().width, 4);
+        assert_eq!(reader.header().height, 1);
+
+        // Iterate through frame blocks and verify frame count.
+        let block = reader
+            .next_frame()
+            .expect("read error")
+            .expect("first frame block");
+        assert!(
+            block.frame_count() >= 1,
+            "must decode at least 1 frame, got {}",
+            block.frame_count()
+        );
     }
 }

@@ -6,7 +6,7 @@
  * Supports two loading modes:
  * 1. **Full-file** (`load()` / `loadFromArrayBuffer()`): fetches the entire
  *    `.zmbc` file, then decodes with O(1) sequential access.
- * 2. **Streaming** (`loadStreaming()`): fetches the 40-byte header and footer
+ * 2. **Streaming** (`loadStreaming()`): fetches the 36-byte header and footer
  *    index first, then fetches individual frame blocks on demand via HTTP
  *    `Range` / `Content-Range` headers (Phase 3.2).
  */
@@ -100,13 +100,23 @@ type WasmAPI = {
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
-/** Size of the fixed ZMBC header in bytes (SPEC §3.1).
- *  40 bytes: magic(4) + version(2) + width(2) + height(2) +
+/** chunked format: ZMBC chunk wrapper is 12 bytes (name + length + CRC)
+ *  wrapping 32 bytes of header content (HEADER_SIZE - MAGIC.len()).
+ *  Total first-chunk size = 12 + 32 = 44 bytes.
+ *  The legacy flat format header is 36 bytes (HEADER_SIZE). */
+const CHUNK_HEADER_SIZE = 12;
+/** Size of the flat ZMBC header content in bytes (§3.1, 36 bytes):
+ *  magic(4) + version(2) + width(2) + height(2) +
  *  pixel_format(1) + compression(1) + audio_codec(1) +
- *  audio_channels(1) + audio_sample_rate(4) + framerate_num(4) +
- *  framerate_den(4) + frame_count(4) + flags(1) +
- *  audio_bits_per_sample(1) + display_aspect_ratio(1) + reserved(7). */
-const HEADER_SIZE = 40;
+ *  audio_channels(1) + audio_bits_per_sample(1) + audio_sample_rate(4) +
+ *  framerate_num(4) + framerate_den(4) + frame_count(4) + flags(1) +
+ *  display_aspect_ratio(1) + reserved(3). */
+const HEADER_SIZE = 36;
+/** File-absolute byte offset where the first GOP chunk starts.
+ *  For chunked format: CHUNK_HEADER_SIZE + (HEADER_SIZE - 4) = 12 + 32 = 44.
+ *  For flat format: HEADER_SIZE = 36. */
+const FIRST_GOP_OFFSET = CHUNK_HEADER_SIZE + (HEADER_SIZE - 4);
+/** Old 16-byte trailer (pre-). Kept for legacy fallback only. */
 const TRAILER_SIZE = 16;
 const FOOTER_FLAG_OFFSET = 0x1F;
 const FOOTER_FLAG_MASK = 0x01;
@@ -240,12 +250,18 @@ export class ZmbcRemoteFile {
   fileSize: number = 0;
   /** Parsed header metadata. */
   header: HeaderInfo | null = null;
-  /** Raw 40-byte header bytes. */
+  /** Raw header bytes (44 for chunked, 36 for flat). */
   headerBytes: Uint8Array | null = null;
   /** Footer index entries (empty if no footer present). */
   indexEntries: FooterIndexEntry[] = [];
   /** Whether the server supports Range requests. */
   supportsRange: boolean = true;
+  /** true when the file uses fourcc-chunked format. */
+  private _isChunked: boolean = false;
+  /** byte offset where the ZIDX chunk (or legacy index) starts.
+   *  Used by fetchFrameBlock/fetchFrameRange as the end bound for the
+   *  last GOP instead of the hardcoded TRAILER_SIZE. */
+  private _frameRegionEnd: number = 0;
 
   private constructor(url: string) {
     this.url = url;
@@ -255,9 +271,10 @@ export class ZmbcRemoteFile {
   static async open(url: string): Promise<ZmbcRemoteFile> {
     const rf = new ZmbcRemoteFile(url);
 
-    // Probe: fetch first HEADER_SIZE bytes to get the header.
+    // fetch FIRST_GOP_OFFSET bytes to cover both chunked (44)
+    // and flat (36) header formats.
     try {
-      rf.headerBytes = await fetchRange(url, 0, HEADER_SIZE - 1);
+      rf.headerBytes = await fetchRange(url, 0, FIRST_GOP_OFFSET - 1);
       rf.supportsRange = true;
     } catch {
       // Server may not support Range — fall back to full-file fetch.
@@ -266,7 +283,7 @@ export class ZmbcRemoteFile {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const buf = await resp.arrayBuffer();
       const all = new Uint8Array(buf);
-      rf.headerBytes = all.slice(0, HEADER_SIZE);
+      rf.headerBytes = all.slice(0, FIRST_GOP_OFFSET);
       rf.fileSize = all.length;
       // Can't parse footer without full file; caller falls back to full-file mode.
       return rf;
@@ -275,10 +292,13 @@ export class ZmbcRemoteFile {
     // Determine file size.
     rf.fileSize = await rf.probeFileSize();
 
-    // Parse the header from the first HEADER_SIZE bytes.
+    // detect chunked format from header bytes.
+    rf._isChunked = ZmbcRemoteFile.isChunked(rf.headerBytes);
+
+    // Parse the header (auto-detects chunked vs flat).
     rf.header = rf.parseHeader(rf.headerBytes);
 
-    // Try to fetch the footer trailer (last TRAILER_SIZE bytes) and index.
+    // Try to fetch the footer index.
     await rf.fetchFooterIndex();
     return rf;
   }
@@ -305,17 +325,41 @@ export class ZmbcRemoteFile {
     return 0;
   }
 
-  /** Parse header metadata from raw bytes (40-byte ZMBC header, SPEC §3.1). */
+  /** detect whether the buffer starts with a fourcc-chunked ZMBC
+   *  header (bytes 0-3 = "ZMBC", bytes 4-7 as u32 LE = 32). */
+  private static isChunked(buf: Uint8Array): boolean {
+    if (buf.length < 8) return false;
+    const dv = new DataView(buf.buffer, buf.byteOffset, 8);
+    return buf[0] === 0x5A && buf[1] === 0x4D && buf[2] === 0x42 && buf[3] === 0x43
+        && dv.getUint32(4, true) === (HEADER_SIZE - 4);
+  }
+
+  /** Parse header metadata from raw bytes (36-byte ZMBC header, SPEC §3.1).
+   *  auto-detects chunked (44-byte ZMBC chunk) vs flat (36-byte) format. */
   parseHeader(buf: Uint8Array): HeaderInfo {
-    if (buf.length < HEADER_SIZE) {
-      throw new Error(`Invalid ZMBC header size: expected at least ${HEADER_SIZE} bytes, got ${buf.length}`);
+    // detect and unwrap chunked format.
+    let headerBuf: Uint8Array;
+    if (ZmbcRemoteFile.isChunked(buf)) {
+      if (buf.length < FIRST_GOP_OFFSET) {
+        throw new Error(`Invalid ZMBC chunk header: expected at least ${FIRST_GOP_OFFSET} bytes, got ${buf.length}`);
+      }
+      // Strip 12-byte chunk header, prepend MAGIC to get 36-byte flat header.
+      headerBuf = new Uint8Array(HEADER_SIZE);
+      headerBuf.set(new Uint8Array([0x5A, 0x4D, 0x42, 0x43]), 0); // "ZMBC"
+      headerBuf.set(buf.subarray(CHUNK_HEADER_SIZE, FIRST_GOP_OFFSET), 4);
+    } else {
+      if (buf.length < HEADER_SIZE) {
+        throw new Error(`Invalid ZMBC header size: expected at least ${HEADER_SIZE} bytes, got ${buf.length}`);
+      }
+      headerBuf = buf;
     }
 
-    if (buf[0] !== 0x5A || buf[1] !== 0x4D || buf[2] !== 0x42 || buf[3] !== 0x43) { // "ZMBC"
+    // Parse the 36-byte flat header.
+    if (headerBuf[0] !== 0x5A || headerBuf[1] !== 0x4D || headerBuf[2] !== 0x42 || headerBuf[3] !== 0x43) {
       throw new Error("Invalid ZMBC magic bytes: expected 'ZMBC'");
     }
 
-    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const dv = new DataView(headerBuf.buffer, headerBuf.byteOffset, headerBuf.byteLength);
 
     const version = dv.getUint16(4, true);
     if (version !== 1) {
@@ -382,12 +426,8 @@ export class ZmbcRemoteFile {
       throw new Error(`unknown display aspect ratio: 0x${display_aspect_ratio.toString(16).toUpperCase()} (expected PAR_SQUARE=0x00 or PAR_4_3=0x01)`);
     }
 
-    // Client-side security validation: verify metadata flag / size consistency.
-    const metadata_size = dv.getUint32(33, true);
-    const has_meta = (flags & 0x02) !== 0;
-    if (has_meta !== (metadata_size > 0)) {
-      throw new Error(`metadata flag / size mismatch: has_meta=${has_meta}, metadata_size=${metadata_size}`);
-    }
+    // metadata_size (was at offset 33) removed — metadata is
+    // discovered via fourcc chunk walk, not a header field.
 
     return {
       width,
@@ -406,14 +446,79 @@ export class ZmbcRemoteFile {
     };
   }
 
-  /** Fetch and parse the footer trailer + index entries. */
+  /** detect and parse the footer index (ZIDX chunk or legacy Trailer). */
   private async fetchFooterIndex(): Promise<void> {
-    if (this.fileSize < HEADER_SIZE + TRAILER_SIZE) return;
+    const minFileSize = this._isChunked
+      ? FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE + 4  // ZMBC chunk + ZIDX chunk header + sentinel
+      : HEADER_SIZE + TRAILER_SIZE;
+    if (this.fileSize < minFileSize) return;
 
     // Check the header flags byte for footer index presence.
-    const flags = this.headerBytes![FOOTER_FLAG_OFFSET];
+    // for chunked format the flags byte is at CHUNK_HEADER_SIZE + offset.
+    const flagsOff = this._isChunked ? CHUNK_HEADER_SIZE + FOOTER_FLAG_OFFSET : FOOTER_FLAG_OFFSET;
+    const flags = this.headerBytes![flagsOff];
     if (!(flags & FOOTER_FLAG_MASK)) return;
 
+    // try ZIDX chunk format first, then legacy Trailer fallback.
+    if (this._isChunked) {
+      await this.fetchZidxFooter();
+    } else {
+      await this.fetchLegacyTrailerFooter();
+    }
+  }
+
+  /** parse the ZIDX fourcc chunk at end of file. */
+  private async fetchZidxFooter(): Promise<void> {
+    // Read last 4 bytes to check for ZMBC sentinel.
+    const sentinelBytes = await fetchRange(this.url, this.fileSize - 4).catch(() => null);
+    if (!sentinelBytes || sentinelBytes.length < 4) return;
+    // Direct byte check for "ZMBC" — immune to buffer/offset issues.
+    if (sentinelBytes[0] !== 0x5A || sentinelBytes[1] !== 0x4D ||
+        sentinelBytes[2] !== 0x42 || sentinelBytes[3] !== 0x43) return;
+
+    // Search backwards for the ZIDX chunk header (12 bytes before the
+    // first entry). Read chunks of the file tail to find it.
+    // Simplified: read last ~256 bytes and scan for ZIDX fourcc.
+    const tailSize = Math.min(256, this.fileSize - FIRST_GOP_OFFSET);
+    const tailStart = this.fileSize - tailSize;
+    const tailBytes = await fetchRange(this.url, tailStart).catch(() => null);
+    if (!tailBytes) return;
+
+    // Scan for "ZIDX" fourcc in the tail.
+    let zidxOff = -1;
+    for (let i = 0; i <= tailBytes.length - 12; i++) {
+      if (tailBytes[i] === 0x5A && tailBytes[i+1] === 0x49 &&
+          tailBytes[i+2] === 0x44 && tailBytes[i+3] === 0x58) { // "ZIDX"
+        zidxOff = tailStart + i;
+        break;
+      }
+    }
+    if (zidxOff < 0) return;
+
+    // Parse the ZIDX chunk: 12-byte header + entries + 4-byte sentinel.
+    const zidxLocal = zidxOff - tailStart;
+    const td = new DataView(tailBytes.buffer, tailBytes.byteOffset + zidxLocal, 12);
+    const chunkLen = td.getUint32(4, true);
+    const entriesLen = chunkLen - 4; // exclude sentinel
+    if (entriesLen % INDEX_ENTRY_SIZE !== 0) return;
+    const entryCount = entriesLen / INDEX_ENTRY_SIZE;
+
+    // Parse entries from tail bytes.
+    this.indexEntries = [];
+    let cumulativeOffset = FIRST_GOP_OFFSET;
+    for (let e = 0; e < entryCount; e++) {
+      const off = zidxLocal + CHUNK_HEADER_SIZE + e * INDEX_ENTRY_SIZE;
+      const ed = new DataView(tailBytes.buffer, tailBytes.byteOffset + off, INDEX_ENTRY_SIZE);
+      const blockSize = ed.getUint32(0, true);
+      this.indexEntries.push({ offset: cumulativeOffset, is_keyframe: true });
+      cumulativeOffset += blockSize;
+    }
+    // Save where the ZIDX chunk starts (= end of last GOP).
+    this._frameRegionEnd = zidxOff;
+  }
+
+  /** Legacy Trailer format (pre-): 16-byte trailer at EOF. */
+  private async fetchLegacyTrailerFooter(): Promise<void> {
     // Fetch trailer (last TRAILER_SIZE bytes).
     let trailerBytes: Uint8Array;
     try {
@@ -439,10 +544,6 @@ export class ZmbcRemoteFile {
     }
 
     // Parse per-GOP index entries: each is 4 bytes (u32 LE keyframe_block_size).
-    // The index is per-GOP (one entry per GOP block), NOT per-frame.
-    // Each entry stores the on-disk byte size of the GOP unit; the
-    // reader computes each GOP's start offset as a cumulative sum.
-    // All entries are keyframes (every GOP opens with a keyframe).
     this.indexEntries = [];
     let cumulativeOffset = HEADER_SIZE;
     for (let pos = 0; pos + INDEX_ENTRY_SIZE <= indexSize; pos += INDEX_ENTRY_SIZE) {
@@ -454,6 +555,8 @@ export class ZmbcRemoteFile {
       });
       cumulativeOffset += blockSize;
     }
+    // Save where the index starts (= end of last frame/GOP).
+    this._frameRegionEnd = Number(indexStart);
   }
 
   /**
@@ -467,14 +570,15 @@ export class ZmbcRemoteFile {
       throw new Error(`frame ${index} out of range (${this.indexEntries.length} frames)`);
     }
     const start = this.indexEntries[index].offset;
-    // For the last entry, use the trailer start as the upper bound.
-    // The footer index + trailer sit after the last GOP block; fetching
-    // to `fileSize - 1` would pull in the footer bytes (corrupting the
-    // decode). The trailer is TRAILER_SIZE bytes at the end of the file.
-    const trailerStart = this.fileSize > TRAILER_SIZE ? this.fileSize - TRAILER_SIZE : 0;
+    // For the last entry, use the frame region end (ZIDX chunk start or
+    // legacy index_start) as the upper bound, falling back to TRAILER_SIZE
+    // estimate if unknown.
+    const regionEnd = this._frameRegionEnd > 0
+      ? this._frameRegionEnd
+      : (this.fileSize > TRAILER_SIZE ? this.fileSize - TRAILER_SIZE : 0);
     const end = index + 1 < this.indexEntries.length
       ? this.indexEntries[index + 1].offset - 1
-      : trailerStart > start ? trailerStart - 1 : this.fileSize - 1;
+      : regionEnd > start ? regionEnd - 1 : this.fileSize - 1;
     return fetchRange(this.url, start, end);
   }
 
@@ -487,10 +591,12 @@ export class ZmbcRemoteFile {
       throw new Error("index out of range");
     }
     const start = this.indexEntries[startIdx].offset;
-    const trailerStart = this.fileSize > TRAILER_SIZE ? this.fileSize - TRAILER_SIZE : 0;
+    const regionEnd = this._frameRegionEnd > 0
+      ? this._frameRegionEnd
+      : (this.fileSize > TRAILER_SIZE ? this.fileSize - TRAILER_SIZE : 0);
     const end = endIdx + 1 < this.indexEntries.length
       ? this.indexEntries[endIdx + 1].offset - 1
-      : trailerStart > start ? trailerStart - 1 : this.fileSize - 1;
+      : regionEnd > start ? regionEnd - 1 : this.fileSize - 1;
     return fetchRange(this.url, start, end);
   }
 }
@@ -570,7 +676,7 @@ export class Decoder {
 
   /**
    * Load a .zmbc from a URL using range-request streaming.
-   *     * Fetches only the 40-byte header and footer index eagerly; individual
+   *     * Fetches only the 36-byte header and footer index eagerly; individual
    * frame blocks are fetched on demand during playback (Phase 3.2).
    *
    * Falls back to full-file mode if the server doesn't support Range
@@ -639,6 +745,17 @@ export class Decoder {
 
   /**
    * Decode frame N.
+   *
+   * **WARNING:** The returned `Uint8Array` is a direct view into WASM linear
+   * memory. It is valid **only until the next call** to `decodeFrame`,
+   * `decodeFrameAt`, or `decodeFrameBlock`. If you need to retain the pixel
+   * data beyond the current event-loop tick (e.g. store it in a cache,
+   * transfer to a Web Worker, or use it after another decode call), you
+   * **must** copy it synchronously:
+   * ```ts
+   * const view = await decoder.decodeFrame(42);
+   * const copy = new Uint8Array(view); // safe to retain
+   * ```
    *
    * In full-file mode: O(1) sequential, index-based seek.
    * In streaming mode: fetches the frame block bytes on demand via
@@ -823,6 +940,15 @@ export class Decoder {
    * Frame N as the full bundled record, with per-GOP dims + optional audio.
    * Additive over [`decodeFrame`] — the existing `Promise<Uint8Array>` API
    * is unchanged for callers that don't need per-frame dim awareness.
+   *
+   * **WARNING:** The `pixels` field in the returned `DecodedFrameAt` is a
+   * direct view into WASM linear memory (same zero-copy semantics as
+   * [`decodeFrame`]). It is valid **only until the next decode call**. Copy
+   * it synchronously if you need to retain the buffer:
+   * ```ts
+   * const { pixels } = await decoder.decodeFrameAt(42);
+   * const safe = new Uint8Array(pixels);
+   * ```
    *
    * ROADMAP returns `{ pixels, width, height, audio, audioStartFrame }`
    * so the player can size the WebGL texture per frame for multi-res

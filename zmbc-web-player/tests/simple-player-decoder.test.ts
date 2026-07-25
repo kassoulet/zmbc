@@ -317,7 +317,7 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
   });
 
   it("rejects truncated/short buffers", () => {
-    const buf = new Uint8Array(39);
+    const buf = new Uint8Array(35); // HEADER_SIZE is 36 per 
     expect(() => parseHeader(buf)).toThrow(/Invalid ZMBC header size/);
   });
 
@@ -429,11 +429,15 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
     expect(() => parseHeader(buf)).toThrow(/invalid framerate/);
   });
 
-  it("rejects metadata flag / size mismatch", () => {
+  it("accepts metadata flag with zero metadata size", () => {
+    // removed metadata_size from the header; metadata is now discovered
+    // via fourcc chunk walk. FLAG_METADATA_PRESENT set on a header that has no
+    // metadata chunk is harmless — the walker will find nothing.
     const buf = makeValidHeaderBuf();
-    buf[31] = 0x02; // set FLAG_METADATA_PRESENT (0x02) on flags byte (offset 31)
-    buf[33] = 0x00; buf[34] = 0x00; buf[35] = 0x00; buf[36] = 0x00; // metadata_size = 0
-    expect(() => parseHeader(buf)).toThrow(/metadata flag \/ size mismatch/);
+    buf[31] = 0x02; // FLAG_METADATA_PRESENT (0x02) on flags byte (offset 31)
+    const info = parseHeader(buf);
+    expect(info.width).toBe(320);
+    expect(info.height).toBe(200);
   });
 
   it("rejects unknown display aspect ratio", () => {

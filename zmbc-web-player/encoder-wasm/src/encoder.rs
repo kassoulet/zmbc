@@ -6,9 +6,10 @@
 use crate::avi::{self, AviReader};
 use crate::zmbv::Decoder;
 use std::io::{Cursor, Write};
+use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
     compute_pcm_frame_offsets, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
-    GopVideoStream, HeaderFlags, PixelFormat, Trailer, ZmbzEncoder,
+    GopVideoStream, HeaderFlags, PixelFormat, ZmbzEncoder,
 };
 
 /// Options for the AVI → .zmbc conversion.
@@ -183,13 +184,18 @@ pub fn encode_avi(
         flags: header_flags,
         audio_bits_per_sample: audio_bps,
         display_aspect_ratio: zmbc_core::header::PAR_SQUARE,
-        metadata_size: 0,
     };
 
+    // wrap header content (32 bytes = 36-byte header minus 4-byte MAGIC)
+    // in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
     let mut out = Vec::new();
+    let mut header_bytes = Vec::new();
     header
-        .write(&mut out)
+        .write(&mut header_bytes)
         .map_err(|e| format!("header write: {e}"))?;
+    let header_content = &header_bytes[4..]; // strip MAGIC
+    write_chunk(&mut out, b"ZMBC", header_content)
+        .map_err(|e| format!("write header chunk: {e}"))?;
 
     // Re-open reader for the streaming decode+encode pass.
     let (mut reader, _, _) = AviReader::open(Cursor::new(avi_bytes))?;
@@ -273,9 +279,14 @@ pub fn encode_avi(
                 h,
                 zmbc_core::header::PAR_SQUARE,
             );
+            // wrap GOP in a GOP\0 chunk.
+            let mut gop_bytes = Vec::new();
+            gop
+                .write(&mut gop_bytes)
+                .map_err(|e| format!("GOP serialize at {frame_start}: {e}"))?;
             gop_offsets.push(out.len() as u32);
-            gop.write(&mut out)
-                .map_err(|e| format!("GOP write at {frame_start}: {e}"))?;
+            write_chunk(&mut out, b"GOP\0", &gop_bytes)
+                .map_err(|e| format!("write GOP chunk at {frame_start}: {e}"))?;
 
             // Reset for next GOP
             gop_frames.clear();
@@ -332,32 +343,30 @@ pub fn encode_avi(
             h,
             zmbc_core::header::PAR_SQUARE,
         );
+        // wrap GOP in a GOP\0 chunk.
+        let mut gop_bytes = Vec::new();
+        gop
+            .write(&mut gop_bytes)
+            .map_err(|e| format!("trailing GOP serialize: {e}"))?;
         gop_offsets.push(out.len() as u32);
-        gop.write(&mut out)
-            .map_err(|e| format!("trailing GOP write: {e}"))?;
+        write_chunk(&mut out, b"GOP\0", &gop_bytes)
+            .map_err(|e| format!("write trailing GOP chunk: {e}"))?;
     }
 
-    // ── 6. Footer index + trailer ───────────────────────────────────────
-    let index_start = out.len() as u64;
+    // ── 6. Footer index as ZIDX fourcc chunk ────────────────────
     let end_offset = out.len() as u32;
+    let mut index_content = Vec::with_capacity(gop_offsets.len() * 4 + 4);
     for i in 0..gop_offsets.len() {
-        let gop_size_bytes = if i + 1 < gop_offsets.len() {
+        let gop_size = if i + 1 < gop_offsets.len() {
             gop_offsets[i + 1] - gop_offsets[i]
         } else {
             end_offset - gop_offsets[i]
         };
-        let entry = zmbc_core::IndexEntry {
-            keyframe_block_size: gop_size_bytes,
-        };
-        entry
-            .write(&mut out)
-            .map_err(|e| format!("index entry write: {e}"))?;
+        index_content.extend_from_slice(&gop_size.to_le_bytes());
     }
-
-    let trailer = Trailer::new(index_start, 0);
-    trailer
-        .write(&mut out)
-        .map_err(|e| format!("trailer write: {e}"))?;
+    index_content.extend_from_slice(b"ZMBC"); // sentinel
+    write_chunk(&mut out, b"ZIDX", &index_content)
+        .map_err(|e| format!("write index chunk: {e}"))?;
 
     Ok(out)
 }

@@ -11,7 +11,7 @@
  * {
  *   "$schema": "./manifest.schema.json",
  *   "version": 1,
- *   "baseUrl": "https://assets.zmbv.tv/",
+ *   "baseUrl": "https://assets.zmbc.stream/",
  *   "entries": [
  *     {
  *       "url": "captures/demo.zmbc",
