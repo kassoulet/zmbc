@@ -65,7 +65,7 @@ AVI_REPACK=${AVI_REPACK:-avi-repack}
 AVI_MZBC=${AVI_MZBC:-avi-zmbc}
 FAMILIES_DEFAULT="astral drift no stuff"
 DEFAULT_USE_ZLIB=0
-DEFAULT_OPUS_BITRATE=160
+DEFAULT_OPUS_BITRATE=96
 
 USE_ZLIB="$DEFAULT_USE_ZLIB"
 FAMILIES="$FAMILIES_DEFAULT"
@@ -267,11 +267,7 @@ for family in $FAMILIES; do
 
         audio_args=()
         if [[ "$has_aud" == "1" ]]; then
-            if [[ "$ac" == "opus" ]]; then
-                audio_args=( --audio-codec opus --opus-bitrate "$OPUS_BITRATE" )
-            elif [[ "$ac" == "flac" ]]; then
-                audio_args=( --audio-codec flac )
-            fi
+            audio_args=( --audio-codec opus --opus-bitrate "$OPUS_BITRATE" )
         fi
 
         echo "   [emit] key=$key"

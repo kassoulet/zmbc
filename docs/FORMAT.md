@@ -531,8 +531,8 @@ block sizes, followed by a 4-byte `"ZMBC"` sentinel. The chunk's CRC-32C
 covers the entire content (index array + sentinel).
 
 The `"ZMBC"` sentinel at the end of the content (last 4 bytes before EOF)
-confirms the file is a complete `.zmbc`: a reader finds `b"ZIDX"` at
-`EOF − 12` and `b"ZMBC"` at `EOF − 4`.
+confirms the file is a complete `.zmbc`: a reader reads the **last 16 bytes** — a 16-byte trailer consisting of the 12-byte `"ZIDX"` chunk header +
+4-byte `"ZMBC"` sentinel — at EOF.
 
 **Number of GOPs:** `M = (chunk_content_length − 4) / 4` (subtract the
 4-byte sentinel).

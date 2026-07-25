@@ -120,6 +120,19 @@ class WorkerInfo:
 
 
 @dataclass
+class ConcatGroup:
+    """Tracks a group of files sharing a production name, encoded as one concatenated ZMBC."""
+    production_name: str
+    member_files: list[str] = field(default_factory=list)
+    mkv_completed: set[str] = field(default_factory=set)
+    mkv_total: int = 0
+    zmbc_state: str = "waiting"  # waiting, queued, running, completed, failed
+    zmbc_output: Optional[str] = None
+    zmbc_start_time: Optional[float] = None
+    zmbc_finish_time: Optional[float] = None
+
+
+@dataclass
 class Event:
     timestamp: float
     filename: str
@@ -137,9 +150,32 @@ class AppState:
         self.mkv_queue: asyncio.Queue[str] = asyncio.Queue()
         self.zmbc_queue: asyncio.Queue[str] = asyncio.Queue()
         self.metadata_queue: asyncio.Queue[str] = asyncio.Queue()
+        self.concat_groups: dict[str, ConcatGroup] = {}
+        self.concat_queue: asyncio.Queue[str] = asyncio.Queue()
+        self.concat_queued: set[str] = set()
         self.mkv_queued: set[str] = set()
         self.zmbc_queued: set[str] = set()
         self.metadata_queued: set[str] = set()
+
+    def get_concat_summary(self) -> dict:
+        """Return counts of concat group states."""
+        waiting = running = completed = failed = 0
+        for g in self.concat_groups.values():
+            if g.zmbc_state == "completed":
+                completed += 1
+            elif g.zmbc_state == "running":
+                running += 1
+            elif g.zmbc_state == "failed":
+                failed += 1
+            else:
+                waiting += 1
+        return {
+            "total": len(self.concat_groups),
+            "waiting": waiting,
+            "running": running,
+            "completed": completed,
+            "failed": failed,
+        }
 
     def log_event(self, filename: str, stage: str, status: str,
                   log_path: Optional[str] = None, error: Optional[str] = None) -> None:
@@ -369,7 +405,46 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 state.metadata_queued.add(name)
                 state.log_event(name, "metadata", "queued")
 
-        # 5) Queue MKV/ZMBC work only for confirmed-metadata files
+        # 5) Build concat groups from confirmed metadata
+        # Files sharing a confirmed production name with ≥2 members
+        # get encoded as one concatenated ZMBC instead of individually.
+        confirmed_groups: dict[str, set[str]] = {}
+        for name, job in list(state.jobs.items()):
+            if job.meta_state == "confirmed" and job.meta_confirmed:
+                title = job.meta_confirmed.get("title", "")
+                if title and not job.meta_confirmed.get("_no_match"):
+                    confirmed_groups.setdefault(title, set()).add(name)
+
+        in_concat_group: set[str] = set()
+        for prod_name, members in confirmed_groups.items():
+            if len(members) < 2:
+                continue
+            in_concat_group.update(members)
+
+            if prod_name not in state.concat_groups:
+                state.concat_groups[prod_name] = ConcatGroup(
+                    production_name=prod_name,
+                    member_files=sorted(members),
+                    mkv_total=len(members),
+                )
+            group = state.concat_groups[prod_name]
+
+            # Track MKV completion
+            for m in members:
+                job = state.jobs.get(m)
+                if job and job.mkv_state == "completed":
+                    group.mkv_completed.add(m)
+
+            # Queue concat when all MKVs done
+            if (len(group.mkv_completed) == group.mkv_total
+                    and group.zmbc_state == "waiting"
+                    and prod_name not in state.concat_queued):
+                state.concat_queue.put_nowait(prod_name)
+                state.concat_queued.add(prod_name)
+                group.zmbc_state = "queued"
+                state.log_event(prod_name, "concat", "queued")
+
+        # 6) Queue MKV + ZMBC work for confirmed-metadata files
         for name, job in list(state.jobs.items()):
             if job.meta_state != "confirmed":
                 continue
@@ -377,12 +452,14 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 state.mkv_queue.put_nowait(name)
                 state.mkv_queued.add(name)
                 state.log_event(name, "mkv", "queued")
-            if job.zmbc_state == "queued" and name not in state.zmbc_queued:
+            # Only queue INDIVIDUAL ZMBC for files not in a concat group
+            if job.zmbc_state == "queued" and name not in state.zmbc_queued \
+                    and name not in in_concat_group:
                 state.zmbc_queue.put_nowait(name)
                 state.zmbc_queued.add(name)
                 state.log_event(name, "zmbc", "queued")
 
-        # 6) Write out the latest report JSON
+        # 7) Write out the latest report JSON
         state.write_report_json(config["data_dir"])
 
         if found_new:
@@ -625,7 +702,18 @@ def _clean_name(raw: str) -> str:
 
 
 def _generate_fallback_names(stem: str) -> list[str]:
-    """Generate candidate production names from a raw filename stem."""
+    """Generate candidate production names from a raw filename stem.
+
+    The capture suffix (_001, _02, etc.) is stripped first so fallback
+    names don't include session numbers (e.g., "Blur 001" from
+    "astral_blur_001").
+    """
+    # Strip capture suffix before generating fallbacks
+    clean = stem
+    m = CAPTURE_SUFFIX_RE.search(stem)
+    if m:
+        clean = stem[: m.start()]
+
     candidates: list[str] = []
     seen: set[str] = set()
 
@@ -634,9 +722,9 @@ def _generate_fallback_names(stem: str) -> list[str]:
             seen.add(name)
             candidates.append(name)
 
-    _add(_raw_to_display(stem))
-    _add(_clean_name(stem))
-    parts = stem.split("_")
+    _add(_raw_to_display(clean))
+    _add(_clean_name(clean))
+    parts = clean.split("_")
     if len(parts) >= 3:
         inner = "_".join(parts[1:])
         _add(_raw_to_display(inner))
@@ -775,6 +863,159 @@ async def metadata_worker_loop(
         info.started_at = None
 
 
+# ── Concat worker ────────────────────────────────────────────────────────
+
+async def concat_worker_loop(
+    state: AppState, config: dict, worker_id: str
+) -> None:
+    """Worker that encodes grouped files as one concatenated ZMBC.
+
+    Gets a production name from the concat queue, waits for all member
+    MKV files to be completed, then runs:
+      zmbc-encoder pack --from-video <mkv1> <mkv2> --loose-concat -o <output>
+    """
+    data_dir = config["data_dir"]
+    data_dir_path = Path(data_dir)
+    outputs_dir = data_dir_path / "outputs" / "zmbc-tv"
+    mkv_output_dir = data_dir_path / "outputs" / "youtube-upload"
+
+    info = WorkerInfo(worker_id=worker_id, task_type="concat")
+    state.workers[worker_id] = info
+    state.log_event(f"worker {worker_id}", "system", "started")
+
+    while True:
+        prod_name = await state.concat_queue.get()
+        info.current_job = prod_name
+        info.started_at = time.time()
+
+        group = state.concat_groups.get(prod_name)
+        if group is None or group.zmbc_state not in ("waiting", "queued"):
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        group.zmbc_state = "running"
+        group.zmbc_start_time = time.time()
+        state.log_event(prod_name, "concat", "started")
+
+        # Build list of MKV input paths from member files
+        input_paths = []
+        for m in group.member_files:
+            mkv_stem = Path(m).stem
+            mkv_path = mkv_output_dir / f"{mkv_stem}.mkv"
+            if mkv_path.exists():
+                input_paths.append(str(mkv_path))
+            else:
+                # Fallback: check working/mkv
+                working_mkv = data_dir_path / "working" / "mkv" / f"{mkv_stem}.mkv"
+                if working_mkv.exists():
+                    input_paths.append(str(working_mkv))
+
+        if not input_paths:
+            group.zmbc_state = "failed"
+            group.zmbc_finish_time = time.time()
+            state.log_event(prod_name, "concat", "failed", error="no MKV inputs found")
+            # Mark member jobs as failed so they don't stay stuck as "queued"
+            for m in group.member_files:
+                member_job = state.jobs.get(m)
+                if member_job and member_job.zmbc_state != "completed":
+                    member_job.zmbc_state = "failed"
+                    member_job.zmbc_finish_time = group.zmbc_finish_time
+            state.write_report_json(config["data_dir"])
+            info.current_job = None
+            info.started_at = None
+            continue
+
+        # Build safe output filename from production name
+        safe_name = prod_name.replace(" ", "_").replace("/", "_").lower()
+        output_path = outputs_dir / f"{safe_name}.zmbc"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+
+        # Build encoder command with audio codec from config
+        audio_codec = config.get("concat_audio_codec", "opus")
+        opus_bitrate = config.get("concat_opus_bitrate", 96)
+        cmd = ["zmbc-encoder", "pack"]
+        for inp in input_paths:
+            cmd.extend(["--from-video", inp])
+        cmd.extend(["-o", str(output_path)])
+        cmd.extend(["--audio-codec", audio_codec])
+        if audio_codec == "opus":
+            cmd.extend(["--opus-bitrate", str(opus_bitrate)])
+        cmd.extend(["--loose-concat"])
+
+        log_file = data_dir_path / "logs" / f"{safe_name}.concat.log"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+
+        t0 = time.time()
+        try:
+            subprocess_env = os.environ.copy()
+            encoder_dir = "/home/gautier/target/release"
+            subprocess_env["PATH"] = f"{encoder_dir}:{subprocess_env.get('PATH', '')}"
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=subprocess_env,
+            )
+            stdout, stderr = await proc.communicate()
+            t1 = time.time()
+            rc = proc.returncode
+
+            stdout_str = stdout.decode(errors="replace")
+            stderr_str = stderr.decode(errors="replace")
+            log_content = (
+                f"Command: {' '.join(cmd)}\n"
+                f"Start: {datetime.fromtimestamp(t0)}\n"
+                f"End: {datetime.fromtimestamp(t1)}\n"
+                f"Exit code: {rc}\n"
+                f"Duration: {t1 - t0:.1f}s\n"
+                f"--- stdout ---\n"
+                f"{stdout_str}\n"
+                f"--- stderr ---\n"
+                f"{stderr_str}\n"
+            )
+            log_file.write_text(log_content)
+
+            if rc == 0:
+                group.zmbc_state = "completed"
+                group.zmbc_output = str(output_path)
+                group.zmbc_finish_time = t1
+                state.log_event(prod_name, "concat", "completed", str(log_file))
+                # Mark all member jobs as completed so dashboard/report show
+                # correct progress (individual ZMBC was skipped for them)
+                for m in group.member_files:
+                    member_job = state.jobs.get(m)
+                    if member_job:
+                        member_job.zmbc_state = "completed"
+                        member_job.zmbc_finish_time = t1
+            else:
+                error_msg = (stderr_str.strip() or stdout_str.strip() or f"exit code {rc}")[:200]
+                group.zmbc_state = "failed"
+                group.zmbc_finish_time = t1
+                state.log_event(prod_name, "concat", "failed", str(log_file), error_msg)
+                # Mark all member jobs as failed (but don't overwrite an
+                # already-completed individual encode)
+                for m in group.member_files:
+                    member_job = state.jobs.get(m)
+                    if member_job and member_job.zmbc_state != "completed":
+                        member_job.zmbc_state = "failed"
+                        member_job.zmbc_finish_time = t1
+        except Exception as exc:
+            t1 = time.time()
+            group.zmbc_state = "failed"
+            group.zmbc_finish_time = t1
+            log_file.write_text(
+                f"Command: {' '.join(cmd)}\n"
+                f"Exception: {exc}\n"
+            )
+            state.log_event(prod_name, "concat", "failed", str(log_file), str(exc)[:200])
+
+        state.write_report_json(config["data_dir"])
+        info.current_job = None
+        info.started_at = None
+
+
 # ── Template rendering ───────────────────────────────────────────────────
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -823,6 +1064,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
         active_workers = [w for w in state.workers.values() if w.current_job is not None]
         recent = list(state.events)[:20]
+        concat_summary = state.get_concat_summary()
 
         return render_template("index.html",
             request=request,
@@ -833,6 +1075,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             recent=recent,
             pending_meta=pending_meta,
             failed_meta=failed_meta,
+            concat=concat_summary,
         )
 
     @app.get("/report", response_class=HTMLResponse)
@@ -1119,6 +1362,8 @@ async def main():
             asyncio.create_task(worker_loop(state, config, f"ZMBC-{i + 1}", "zmbc"))
     for i in range(config["metadata_workers"]):
         asyncio.create_task(metadata_worker_loop(state, config, f"META-{i + 1}"))
+    for i in range(config.get("concat_workers", 1)):
+        asyncio.create_task(concat_worker_loop(state, config, f"CONCAT-{i + 1}"))
 
     import uvicorn
     app = create_app(state, config)

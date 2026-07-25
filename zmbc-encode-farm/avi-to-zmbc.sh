@@ -55,7 +55,7 @@ echo "avi-to-zmbc: $input → $output" >&2
 zmbc-encoder pack \
     --from-video "$input" \
     --output "$output" \
-    --audio-codec flac
+    --audio-codec opus --opus-bitrate 96
 
 # ── Report result ─────────────────────────────────────────────────────────
 if [[ -f "$output" ]]; then

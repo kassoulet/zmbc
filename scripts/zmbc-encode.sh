@@ -219,10 +219,9 @@ NO_AUDIO=""
 NO_FOOTER=""
 ZSTD_LEVEL=""
 ZLIB_LEVEL=""
-ENCODE_OPUS=0             # default OFF; --opus sets this to 1
 ENCODE_KF=0                # default OFF; --kfN sets this to 1
 KF_SIZES=(64 128 256)       # GOP sizes for --kfN variants
-OPUS_BITRATE=""            # default 160 kbps
+OPUS_BITRATE="--opus-bitrate 96"  # default 96 kbps
 GENERATE_REPORT=1        # default ON; --no-report sets this to 0
 GENERATE_SUMMARY_REPORT=1  # default ON; --no-summary-report sets this to 0
 SUMMARY_REPORT_PATH=""     # empty = $OUTPUT_DIR/index.html; set = custom path
@@ -242,7 +241,6 @@ while [[ $# -gt 0 ]]; do
         --no-audio) NO_AUDIO="--no-audio"; shift ;;
         --no-footer) NO_FOOTER="--no-footer"; shift ;;
         --no-report) GENERATE_REPORT=0; shift ;;
-        --opus) ENCODE_OPUS=1; shift ;;
         --kfN) ENCODE_KF=1; shift ;;
         --max-jobs) MAX_JOBS="$2"; shift 2 ;;
         -j) MAX_JOBS="$2"; shift 2 ;;
@@ -637,10 +635,10 @@ encode_group() {
         return 0
     fi
 
-    # Detect opus variant from the output filename: if it contains "-m1-opus",
-    # pass --audio-codec opus. Otherwise use the default (FLAC).
+    # Mode 1 (zstd) uses Opus audio by default. Mode 0 (zlib) still uses
+    # FLAC since zlib+opus is an unusual combination not worth testing.
     local audio_codec_arg=()
-    if [[ "$output" == *-m1-opus.zmbc ]]; then
+    if [[ $mode -eq 1 ]]; then
         audio_codec_arg=(--audio-codec opus $OPUS_BITRATE)
     fi
 
@@ -754,16 +752,6 @@ for group in "${INPUT_GROUPS[@]}"; do
             wait -n
         done
     done
-
-    if (( ENCODE_OPUS )); then
-        output="$OUTPUT_DIR/${stem}-m1-opus.zmbc"
-        GENERATED_ZMBCS+=("$output")
-        encode_group "1" "$output" "" "${files[@]}" &
-        # Throttle after launching the opus job
-        while (( $(jobs -r | wc -l) >= max_jobs )); do
-            wait -n
-        done
-    fi
 
     if (( ENCODE_KF )); then
         for kf_size in "${KF_SIZES[@]}"; do

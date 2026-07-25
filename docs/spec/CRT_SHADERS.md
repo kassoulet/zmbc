@@ -1,8 +1,9 @@
 # Desktop Player CRT Shaders — Design Specification
 
-**Status:** Draft  
-**Date:** 2026-07-25  
-**Target:** `zmbc-player/` (egui/eframe 0.35 desktop player)
+**Status:** Shipped  
+**Date:** 2026-07-25 (draft) → 2026-07-25 (shipped)  
+**Target:** `zmbc-player/` (egui/eframe 0.35 desktop player)  
+**Commit:** `1ab8ad7` (base implementation), subsequent commits for intensity sliders, debug info, overhead sparkline
 
 ---
 
@@ -151,6 +152,9 @@ Controls **age-related degradation and signal imperfections**. Higher values mak
 | `C` | Cycle CRT platform preset: `off → msdos → amiga → c64 → off` |
 | `X` | Cycle details level: `low → medium → high` (only when CRT is active) |
 | `Z` | Cycle destruction level: `low → medium → high` (only when CRT is active) |
+| `V` | Toggle CRT intensity settings panel (per-effect sliders) |
+| `F1` | Debug dashboard (includes CRT preset / details / destruction / FPS impact) |
+| `Ctrl+D` | Stats-for-nerds overlay (includes CRT GPU overhead sparkline) |
 
 ### 4.2 OSD display
 
@@ -160,14 +164,57 @@ Appended to the existing OSD overlay (`render_osd` in `ui.rs`) when CRT is activ
 CRT: msdos  details=high  destruction=low
 ```
 
-### 4.3 Settings panel (future)
+### 4.3 Intensity settings panel (`V` key)
 
-When the settings panel (`P` for save, a future `S` for settings) is extended, add a CRT tab with:
+Press **`V`** to open a floating panel with labeled sliders for each of the 10 composable
+CRT effects. Each slider ranges 0.0–1.0 and **multiplies** the effect's intensity within
+the current preset's details/destruction level:
 
-- Platform selector (radio buttons: off / msdos / amiga / c64)
-- Details slider (continuous 0.0–1.0 or stepped low/med/high)
-- Destruction slider (continuous 0.0–1.0 or stepped low/med/high)
-- Preview thumbnail showing current preset
+```
+effective_strength = u_details * per_effect_slider
+```
+
+| Effect | Slider default | Description |
+|---|---|---|
+| `Scanline strength` | 1.0 | Dark line visibility between rows |
+| `Bloom strength` | 1.0 | Bright pixel spread into neighbours |
+| `Noise strength` | 1.0 | White/gaussian noise overlay |
+| `Flicker strength` | 1.0 | 50/60 Hz brightness oscillation |
+| `Vignette strength` | 1.0 | Corner darkening (shadow mask curvature) |
+| `Chromatic aberration` | 1.0 | Per-channel UV offset (red/blue shift) |
+| `Phosphor mask strength` | 1.0 | Dot/slot/aperture mask visibility |
+| `Warp strength` | 1.0 | Barrel/pincushion geometry distortion |
+| `Colour drift strength` | 1.0 | Per-channel gain offset (R/G/B) |
+| `Composite artifacts` | 1.0 | C64 chroma artefacts, dot crawl, rainbowing |
+
+A **"Reset all"** button restores all sliders to 1.0. The panel includes a quick
+reference showing the current platform, details, and destruction level. When CRT is off,
+the panel displays "CRT is off — press C to enable."
+
+### 4.4 Debug dashboard (F1)
+
+The debug dashboard (`render_debug` in `ui.rs`) includes a CRT info section when active:
+
+```
+CRT: msdos  details=high  destruction=low  intensities={scanline:1.0, bloom:0.7, ...}
+```
+
+This is shown alongside the existing per-GOP stats, decode times, and cache hit rates.
+
+### 4.5 Stats-for-nerds overlay (`Ctrl+D`)
+
+The stats-for-nerds overlay includes an amber **CRT GPU** sparkline showing the estimated
+GPU overhead (0%, 5%, 10%, or 15% depending on details level). The sparkline maxes out
+at 20% so the 0–15% data range uses the full vertical space:
+
+| Details | Overhead estimate |
+|---|---|
+| Off | 0% (gray) |
+| Low | ~5% (amber) |
+| Medium | ~10% (amber) |
+| High | ~15% (amber) |
+
+Min overhead is 0%; max overhead is 20% (scale ceiling)
 
 ---
 
@@ -471,12 +518,38 @@ The accum_tex is initialized to black at startup and on platform preset change. 
 ```rust
 pub(crate) struct PlayerApp {
     // ... existing fields ...
-    pub(crate) crt: Option<CrtRenderer>,
+    /// CRT renderer (lazily created on first use via PaintCallback).
+    /// Inner `None` = not yet initialised; `Some(...)` = ready.
+    pub(crate) crt: Arc<Mutex<Option<CrtRenderer>>>,
     pub(crate) crt_platform: CrtPlatform,
     pub(crate) crt_details: CrtDetails,
     pub(crate) crt_destruction: CrtDestruction,
+    /// Per-effect intensity fine-tuning (10 sliders, 0.0–1.0).
+    pub(crate) crt_intensities: CrtIntensities,
+    /// V-key toggle for the settings panel.
+    pub(crate) crt_settings_open: bool,
+}
+
+/// Per-effect intensity multipliers.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CrtIntensities {
+    pub scanline_strength: f32,
+    pub bloom_strength: f32,
+    pub noise_strength: f32,
+    pub flicker_strength: f32,
+    pub vignette_strength: f32,
+    pub chromatic_aberration_strength: f32,
+    pub phosphor_mask_strength: f32,
+    pub warp_strength: f32,
+    pub color_drift_strength: f32,
+    pub composite_artifacts_strength: f32,
 }
 ```
+
+The CRT renderer is wrapped in `Arc<Mutex<Option<...>>>` so the `egui_glow::CallbackFn`
+closure (which runs on the glow thread) can access it without lifetime conflicts. It is
+lazily initialised — `Some(CrtRenderer)` is created on the first `C` keypress that enables
+CRT, not at player startup.
 
 ### 6.6 Keyboard handling (main.rs)
 
@@ -515,7 +588,38 @@ Added to `render_osd()` when `crt_platform != Off`, on a new line after the audi
   C            cycle CRT platform (off / msdos / amiga / c64)
   X            cycle CRT details level (low / medium / high)
   Z            cycle CRT destruction level (low / medium / high)
+  V            toggle CRT intensity settings panel (per-effect sliders)
 ```
+
+### 6.9 Intensity settings panel (`render_crt_settings` in ui.rs)
+
+Press `V` to toggle the CRT intensity settings panel. Implemented via a custom
+`render_crt_settings()` method on `PlayerApp` that renders 10 labeled sliders
+using a local `macro_rules! intensity_slider` helper. The panel includes:
+
+- 10 `egui::Slider::new(...)` controls (range 0.0–1.0, step 0.01)
+- A "Reset all" button that restores `CrtIntensities::default()`
+- A quick-ref showing current platform, details, destruction level
+- An "inactive" message when CRT is off
+- Sync to GPU renderer via `self.crt.lock()` when any slider changes
+
+### 6.10 Debug dashboard CRT info
+
+The `render_debug` method in `ui.rs` appends a CRT status line when `crt_platform != Off`:
+
+```
+CRT: msdos  details=high  destruction=low  FPS impact: ~10%
+```
+
+### 6.11 Stats-for-nerds CRT overhead sparkline
+
+The `render_stats_for_nerds` method in `ui.rs` draws an amber sparkline labeled "CRT GPU"
+next to the existing decode-time and audio-buffer sparklines. The data comes from
+`crt_overhead_history: VecDeque<f64>` on `PlayerApp`, recorded via `record_crt_overhead()`
+after each `advance()`, `retreat()`, `seek_to()`, and `loop_wrap()`.
+
+The sparkline maxes out at 20% so the 5%/10%/15% estimate tiers fill the vertical range
+readably. When CRT is off (0%), the sparkline draws gray instead of amber.
 
 ---
 

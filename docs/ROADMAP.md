@@ -42,7 +42,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
   **Chunk types:**
   - `"ZMBC"` — 36-byte header content (the fourcc itself serves as file magic)
-  - `"GOP\0"` — 28-byte lead-in + optional 15-byte `GopTimeAudio` + video +
+  - `"GOP\0"` — 28-byte lead-in + optional 15-byte `GopTimeAudio` (= 43-byte extended lead-in) + video +
     audio payloads
   - `"META"` — null-separated `name=value` metadata pairs
   - `"ZIDX"` — per-GOP index array + 4-byte `"ZMBC"` sentinel at EOF
