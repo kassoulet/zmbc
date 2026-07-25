@@ -31,6 +31,92 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## Recently Landed (Audit Trail)
 
+- `[current]:` **Fourcc-chunked container shipped (2026-07-25):**
+  Replaced the ad-hoc per-block CRC strategy (global `stream_crc32c` in the
+  trailer + per-GOP `gop_crc32c` inside each `GopBlock` lead-in) with a uniform
+  RIFF-inspired fourcc-chunked envelope around every top-level block. Each chunk
+  is a 12-byte header `[4-byte fourcc | 4-byte length u32 LE | 4-byte CRC-32C]`
+  followed by `length` bytes of content. Metadata is now updateable without
+  invalidating video/audio integrity checks — updating the `"META"` chunk only
+  re-computes its own CRC.
+
+  **Chunk types:**
+  - `"ZMBC"` — 36-byte header content (the fourcc itself serves as file magic)
+  - `"GOP\0"` — 28-byte lead-in + optional 15-byte `GopTimeAudio` + video +
+    audio payloads
+  - `"META"` — null-separated `name=value` metadata pairs
+  - `"ZIDX"` — per-GOP index array + 4-byte `"ZMBC"` sentinel at EOF
+
+  **Files changed (~4,370 insertions across 64 files):**
+
+  **`zmbc-core` (foundation):**
+  - New `chunk.rs` module: `ChunkHeader` type, `write_chunk`/`read_chunk`,
+    `verify_chunk_crc`, forward-compatible unknown-chunk skip API, 14 unit tests
+  - `header.rs`: Header content 40→36 bytes (removed `metadata_size`),
+    `HEADER_SIZE = 36`, `FIRST_GOP_OFFSET = 44`, `is_chunked()`/`read_auto()`
+    format auto-detection helpers
+  - `gop_block.rs`: Lead-in 32→28 bytes (`gop_crc32c` removed — CRC now in
+    `"GOP\0"` chunk wrapper); `on_wire_len()` updated (28 + optional 15-byte
+    `GopTimeAudio` + payloads)
+  - `footer.rs`: ZIDX fourcc chunk format with `parse_zidx_chunk()` for
+    backward-compat chunk discovery; legacy trailer format still readable
+  - `metadata.rs`: Null-separated `name=value` format replaces zstd-compressed
+    JSON (703 insertions, 703 deletions)
+  - `reader.rs`: Auto-detection dispatching between chunked vs flat format
+  - `seekable.rs`: Global stream CRC walk removed; `parse_zidx_chunk` for
+    chunk-based index discovery
+  - `error.rs`: `ChunkCrcMismatch` error type with `{ name, expected, computed }`
+  - `container_block.rs`: Updated chunk-aware reading
+  - `lib.rs`: `pub mod chunk` added; 16 re-exports
+  - 7 binary conformance vectors regenerated; all core tests updated
+
+  **`zmbc-encoder`:**
+  - `footer_tracker.rs` (278 ins): `compute_stream_crc_via_walk()` removed;
+    ZIDX chunk writer with `Writer::new(writer)` interface
+  - `verify.rs` (426 ins): Chunk-based per-block CRC verification — walks
+    chunks by fourcc, checks each CRC independently, prints per-block
+    PASS/FAIL; codec-aware audio_ok verification
+  - `info.rs` (54 ins): CRC display updated for chunked format
+  - `cli.rs` (164 ins): Updated for header/metadata changes
+  - `pack.rs`, `streaming.rs`, `header_factory.rs`, `main.rs`, `validation.rs`:
+    All updated for chunk-based writing
+  - Report module (`build.rs`, `html.rs`, `types.rs`, `tests.rs`):
+    `metadata_size`, `stream_crc32c`, `stream_crc_verified` fields removed
+
+  **`zmbc-decoder-wasm`:**
+  - `lib.rs` (595 ins): Chunk-aware reading — auto-detects chunked vs flat,
+    dispatches `read_container_block` accordingly
+  - `decoder.rs` (146 ins): Updated for chunked format detection
+  - `legacy.rs`: Updated for backward compat
+
+  **Web player:**
+  - `zmbc-web-player-shared/src/decoder.ts` (206 ins): Chunked format detection
+    + 36-byte header support
+  - `zmbc-web-player/src/browse.ts` (355 ins): Thumbnail decoding improvements
+  - `encode.ts`, `main.ts`, `manifest.ts`, `style.css`, `index.html`: Updates
+    for chunk format compatibility
+  - `encoder-wasm/src/encoder.rs`, `lib.rs`: Updated write path for chunked
+    output
+  - `tests/encode.test.ts` (320 ins), `simple-player-decoder.test.ts`: Updated
+    test expectations
+
+  **Docs:**
+  - `docs/FORMAT.md` (423 ins): Fully rewritten — fourcc-chunked container
+    specification, chunk header layout, chunk types table, metadata format,
+    updated Mermaid diagrams, field reference tables
+  - `docs/ARCHITECTURE.md` (32 ins): Updated for 36-byte header, 28-byte GOP
+    lead-in, per-chunk CRC-32C integrity invariants
+  - `docs/ROADMAP.md` (122 ins): design document
+  - `docs/TESTS.md`, `README.md`: Minor updates
+
+  **Infrastructure:**
+  - `scripts/check-doc-drift.sh`: Updated header size checks
+  - `Cargo.lock`, `package.json`, lock files: Updated dependency graphs
+
+  **Status:** ✅ Compiles cleanly, ✅ All ~303 workspace tests pass, ✅ Format
+  auto-detection (chunked vs flat legacy) verified, ✅ Conformance vectors
+  regenerated. Cross-ref: design in the §A tier below.
+
 - `[current]:` **Repo reorg (2026-07-22):** Four structural proposals from the
   architecture review implemented:
   
@@ -538,7 +624,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 **Status:** 2 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
-this tier body on 2026-07-23; their closure narratives remain in the
+this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
 record. Pick up or any time, no external blockers.
 
@@ -630,6 +716,48 @@ HTTPS via Cloudflare Pages (§B.2). Configure at giscus.app for the
 (👍 ❤️ 🎉) without page reload; pure client-side JS; setup documented in
 CONTRIBUTING.md.
 
+### Fourcc-chunked container — wrap all blocks in `[name / length / CRC32C / content]`
+
+**Status:** [x] closed — Priority: High
+
+Shipped 2026-07-25. See `[current]:` Fourcc-chunked container shipped
+entry in the **Recently Landed** audit trail above for full details.
+
+The design document below is preserved as a tombstoned reference for
+archaeology; the implementation matched the design closely.
+
+**Design summary:**
+
+Replaced the ad-hoc per-block CRC strategy (global `stream_crc32c` in the
+16-byte trailer + per-GOP `gop_crc32c` inside each `GopBlock` lead-in) with a
+uniform **RIFF-inspired chunk wrapper** around every top-level block:
+
+```
+[ 4-byte fourcc name ] [ 4-byte length (u32 LE) ] [ 4-byte CRC-32C ] [ content (length bytes) ]
+```
+
+Four chunk types: `"ZMBC"` (header, serves as file magic), `"GOP\0"` (GOP
+block), `"META"` (null-separated `name=value` metadata), `"ZIDX"` (footer
+index with `"ZMBC"` sentinel). No separate trailer — the ZIDX chunk's
+trailing `"ZMBC"` serves as the EOF identifier. Metadata is updateable
+without invalidating video/audio payload CRCs.
+
+**Removed:** `stream_crc32c`, `compute_stream_crc_via_walk()`,
+`FooterIndexTracker::stream_crc`, `SeekableReader::computed_stream_crc()`,
+report module's `stream_crc32c`/`stream_crc_verified` fields, GOP lead-in
+`gop_crc32c` (32→28 bytes), header `metadata_size` (40→36 bytes).
+
+**Added:** `ChunkHeader` type, `write_chunk`/`read_chunk` helpers, 14 chunk
+unit tests, format auto-detection (`is_chunked()`/`read_auto()`), null-
+separated `name=value` metadata format.
+
+**Net overhead:** ~12 bytes per block (216 bytes for a typical 60s 60-fps
+file with GOP size 256). ~4,370 insertions across 64 files.
+
+**Key files:** `zmbc-core/src/chunk.rs` (new), `zmbc-core/src/{header,
+footer,gop_block,metadata,reader,seekable,error}.rs` (updated), `zmbc-encoder/src/{footer_tracker,verify,cli,info}.rs`
+(updated), `zmbc-decoder-wasm/src/{lib,decoder,legacy}.rs` (updated).
+
 ---
 
 ## §C — Cosmetic / nice-to-have
@@ -656,10 +784,10 @@ since ffmpeg diagnostics should go through a logging facade.
 **Status:** [ ] open — Priority: Low
 
 Two small per-captain UX additions, grouped together since the store
-format is shared (`DocumentMetadata` zstd-json block before the footer):
+format is shared (`DocumentMetadata` null-separated name=value block before the footer):
 
 1. **Metadata tags:** Decide whether to add a small tags block (title,
-   author, capture date). Storage as zstd json before footer. Trade-off:
+   author, capture date). Storage as null-separated name=value before footer. Trade-off:
    extra bytes per file vs discoverability.
 2. **Store keyframe number to use as screenshot:** So that downstream
    tools (`zmbc-web-player` thumbnails, `zmbc-inspect`'s default

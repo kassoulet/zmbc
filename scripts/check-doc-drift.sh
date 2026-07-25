@@ -31,16 +31,16 @@ MAX_DIMENSION=$(grep -oE 'pub const MAX_DIMENSION: u16 = [0-9]+' zmbc-core/src/h
     | grep -oE '= [0-9]+' | grep -oE '[0-9]+' | head -1)
 [[ -n "$MAX_DIMENSION" ]] || { echo "ERROR: MAX_DIMENSION not extractable from zmbc-core/src/header.rs" >&2; exit 2; }
 
-# GOP_LEAD_IN — extracted via an anchored grep on the `32-byte lead-in`
+# GOP_LEAD_IN — extracted via an anchored grep on the `28-byte lead-in`
 # comments in zmbc-core/src/gop_block.rs (the value is hardcoded — no pub const
-# exists). The anchor is strict-only: matches the canonical `32-byte lead-in`
-# / `32 bytes, fixed` prose; intentionally does NOT match `32 + payload`
+# exists). The anchor is strict-only: matches the canonical `28-byte lead-in`
+# / `28 bytes, fixed` prose; intentionally does NOT match `28 + payload`
 # calculation sites elsewhere in the file so that source-side rename/delete
 # of the lead-in comment produces an extraction failure (exit 2).
-grep -qE 'Lead-in byte layout \(32 bytes, fixed\)' zmbc-core/src/gop_block.rs \
-    || { echo "ERROR: GOP_LEAD_IN '32-byte lead-in' anchor not found in zmbc-core/src/gop_block.rs" >&2; exit 2; }
-GOP_LEAD_IN=32
-GOP_LEAD_IN_SOURCE='zmbc-core/src/gop_block.rs: `32-byte lead-in` anchor'
+grep -qE 'Lead-in byte layout \(28 bytes, fixed\)' zmbc-core/src/gop_block.rs \
+    || { echo "ERROR: GOP_LEAD_IN '28-byte lead-in' anchor not found in zmbc-core/src/gop_block.rs" >&2; exit 2; }
+GOP_LEAD_IN=28
+GOP_LEAD_IN_SOURCE='zmbc-core/src/gop_block.rs: `28-byte lead-in` anchor'
 
 # GOP_LEAD_IN_WITH_TIME_AUDIO — §6.35's optional 15-byte per-GOP
 # framerate/audio block, present iff either HeaderFlags::PER_GOP_FRAMERATE
@@ -49,10 +49,10 @@ GOP_LEAD_IN_SOURCE='zmbc-core/src/gop_block.rs: `32-byte lead-in` anchor'
 # is unconditional (see the historical note in docs/FORMAT.md), so this
 # is the ONLY other reachable lead-in size in this codebase — a 27 or
 # 42-byte lead-in is never produced or expected.
-grep -qE '§6\.35 extended lead-in \(47 bytes total\)' zmbc-core/src/gop_block.rs \
-    || { echo "ERROR: GOP_LEAD_IN_WITH_TIME_AUDIO '47 bytes total' anchor not found in zmbc-core/src/gop_block.rs" >&2; exit 2; }
-GOP_LEAD_IN_WITH_TIME_AUDIO=47
-GOP_LEAD_IN_WITH_TIME_AUDIO_SOURCE='zmbc-core/src/gop_block.rs: `§6.35 extended lead-in (47 bytes total)` anchor'
+grep -qE '§6\.35 extended lead-in \(43 bytes total\)' zmbc-core/src/gop_block.rs \
+    || { echo "ERROR: GOP_LEAD_IN_WITH_TIME_AUDIO '43 bytes total' anchor not found in zmbc-core/src/gop_block.rs" >&2; exit 2; }
+GOP_LEAD_IN_WITH_TIME_AUDIO=43
+GOP_LEAD_IN_WITH_TIME_AUDIO_SOURCE='zmbc-core/src/gop_block.rs: `§6.35 extended lead-in (43 bytes total)` anchor'
 
 # TRAILER_SIZE — zmbc-core/src/footer.rs
 TRAILER_SIZE=$(grep -oE 'pub const TRAILER_SIZE: usize = [0-9]+' zmbc-core/src/footer.rs \
@@ -155,9 +155,11 @@ for doc in "${DOCS[@]}"; do
     # MAX_DIMENSION: suspiciously large integer 65535 should not appear as a
     # `dimension cap`.
     assert_lacks "MAX_DIMENSION" "$doc" "65535×65535"
-    # GOP_LEAD_IN: anything other than 32 should not appear as the lead-in size.
+    # GOP_LEAD_IN: anything other than 28 should not appear as the lead-in size.
     assert_lacks "GOP_LEAD_IN" "$doc" "16-byte lead-in"
     assert_lacks "GOP_LEAD_IN" "$doc" "27-byte lead-in"
+    assert_lacks "GOP_LEAD_IN" "$doc" "32-byte lead-in"
+    # GOP_LEAD_IN_WITH_TIME_AUDIO: 42-byte is a stale value from an earlier
     # GOP_LEAD_IN_WITH_TIME_AUDIO: 42-byte is a stale value from an earlier
     # draft that assumed §6.34's dims block was itself flag-gated (it
     # isn't — see docs/FORMAT.md's §6.34 historical note) — must never

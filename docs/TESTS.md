@@ -298,7 +298,7 @@ Located in `zmbc-core/fuzz/fuzz_targets/`. Use `cargo-fuzz` (requires nightly).
 | Target | What it fuzzes | Corpus |
 |--------|---------------|--------|
 | `fuzz_header` | `ZmbcHeader::read` — random 40+ byte buffers; must reject invalid headers with `ZmbzError`, never panic | 5 seeds |
-| `fuzz_gop_block` | `read_gop_block` — random bytes after a valid 32-byte lead-in; must handle truncated/corrupt payloads | 1 seed |
+| `fuzz_gop_block` | `read_gop_block` — random bytes after a valid 28-byte lead-in; must handle truncated/corrupt payloads | 1 seed |
 | `fuzz_seekable_reader` | `SeekableZmbcReader::new` + `seek_to_frame` — random byte sequences; must reject invalid inputs, never panic | 15 seeds |
 
 Run (e.g.):

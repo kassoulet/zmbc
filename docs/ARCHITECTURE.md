@@ -23,10 +23,10 @@ The architecture is intentionally narrow:
 | We DO | We DO NOT |
 |---|---|
 | A workspace of small native Rust crates + two wasm crates (decoder + encoder) | Churn media in a different format through the pipeline |
-| A self-describing 40-byte container header | Make the consumer pass `bpp` / `framerate` as out-of-band args |
+| A self-describing 36-byte container header | Make the consumer pass `bpp` / `framerate` as out-of-band args |
 | An exact rational framerate (`num`/`den`, never decimal) | Quantize `5012/100` to `50.000` and cause cumulative drift |
 | A per-GOP continuous FLAC/Opus audio stream inline in the GOPBlock | Store audio and video in independent tracks and rely on the consumer to interpolate |
-| A CRC-32C per GOP + a whole-stream CRC-32C | Trust TCP / TLS / external `.sha256` sidecars for integrity |
+| A per-chunk CRC-32C (fourcc-chunked container, ) | Trust TCP / TLS / external `.sha256` sidecars for integrity |
 | A seekable footer index for range-request streaming | Charge consumers a full-file download |
 | Range-request streaming in the browser player | Run a server at point of decode |
 | Encode-time concatenation of multi-file captures into one `.zmbc` (per-GOP dimensions absorb resolution switches; `--loose-concat` re-encodes mismatched inputs, `--multi-res` keeps native resolutions per GOP) | Chain separate files at playback time or require playlist sidecars for multi-part captures |
@@ -136,9 +136,9 @@ Per-crate one-liner, in build-dependency order:
 
 ## 4. The `.zmbc` container at the architecture level
 
-A `.zmbc` file is a **flat-binary stream**: 40-byte header, then a
+A `.zmbc` file is a **flat-binary stream**: 36-byte header, then a
 sequence of `GOPBlock`s (one per GOP, each carrying keyframe + N − 1
-deltas inside a single 32-byte-lead-in container with one continuous
+deltas inside a single 28-byte-lead-in container with one continuous
 FLAC audio stream), then an optional per-GOP footer seek index. No
 chunks, no boxes, no matryoshka layers. The full byte layout is in
 [`docs/FORMAT.md`](FORMAT.md) under **GOP Block Layout — exactly
@@ -147,18 +147,18 @@ one `GOPBlock` per GOP**; at the architecture level only the
 
 ```mermaid
 block
-    block["Header (40 bytes)"]
+    block["Header (36 bytes)"]
         columns 4
         Magic("ZMBC") Version("1") Width Height
         PixelFormat("pal8/RGB555/...") Compression("zlib/zstd") AudioCodec("None/FLAC/Opus/PCM") AudioChannels
         AudioBitsPerSample AudioSampleRate FramerateNum FramerateDen FrameCount
-        Flags DisplayAspectRatio MetadataSize Reserved(3 bytes)
+        Flags DisplayAspectRatio Reserved(3 bytes)
     end
 
     block["GOPBlock (one per GOP)"]
         columns 2
-        LeadIn["32-byte lead-in"]
-        LeadInContent["flags + gop_crc32c +
+        LeadIn["28-byte lead-in"]
+        LeadInContent["flags +
 gop_video_compressed +
 gop_video_uncompressed +
 keyframe_decompressed +
@@ -208,6 +208,9 @@ Users can estimate the memory needed to decode and play a `.zmbc` file
 from header fields alone — no need to decompress the file first. The
 peak resident set is dominated by the GOP cache (front buffer holds one
 full GOP's worth of decoded RGBA frames) and the audio ring buffer.
+
+> **GOP lead-in size:** The GOP lead-in is 28 bytes, or 43-byte with
+> the optional §6.35 `GopTimeAudio` block (28 + 15).
 
 > **Multi-resolution note (§6.32 `--multi-res`):** When a `.zmbc`
 > carries per-GOP dimensions that differ from the header's `max(w)/max(h)`,
@@ -344,7 +347,7 @@ flowchart LR
 (planar+zstd codec)"]
     AUDIOENC --> WRITER
     ZMBZ --> WRITER["ZmbcWriter"]
-    WRITER --> HEADER["[Header 40 bytes]"]
+    WRITER --> HEADER["[Header 36 bytes]"]
     WRITER --> BLOCKS["[GOPBlocks ...]"]
     WRITER --> FOOTER["[Footer Index] (opt)"]
     WRITER --> TRAILER["[Trailer + CRC]"]
@@ -537,13 +540,10 @@ definition a bug, not a style issue.
 
 ### 7.2 Integrity invariants
 
-- **Per-GOP CRC-32C** is mandatory, refined in O.9b).
- It is verified at the GOP boundary over the byte domain
- `gop_video_payload ‖ gop_audio_payload` — one uniform CRC per GOP
- (see [`docs/FORMAT.md`](FORMAT.md) §Parser Safety). A mismatch
- is a hard read error, never a warning.
-- **Whole-stream CRC-32C** is mandatory when the footer is present.
- `SeekableZmbcReader::new` recomputes and rejects on mismatch.
+- **Per-chunk CRC-32C.** Every top-level block is wrapped in a
+ fourcc-chunked `[name / length / CRC-32C / content]` envelope.
+ Each chunk's CRC is verified independently at parse time as a hard
+ error — see [`ChunkCrcMismatch`][../zmbc-core/src/error.rs].
 - **No unbounded decompress.** Per-GOP decompression is bounded by
  `gop_video_uncompressed` (declared by the keyframe block, hard
  error on mismatch). Per-keyframe body bytes are bounded by

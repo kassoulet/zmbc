@@ -40,15 +40,22 @@ Already have DOSBox `.avi` files and not ready to convert? `scripts/zmbv-repack.
 
 ---
 
-## Why a custom format?
+## Why a new codec?
 
-Five reasons:
+ZMBZ is:
 
 - Still **Lossless** — every pixel is bit-identical to the source. Every frame. No chroma subsampling, no rounding.
 - Way **Smaller** — zstd + planar pre-filter + Opus audio cuts a 2.1 GB raw DOSBox `.avi` to ~330 MB (6×).
+
+## Why a new container?
+
+The goal was to create a web streaming platform. We created ZMBC because:
+
+- No existing container is simple enough for lightweight, zero-dependency Wasm.
 - **Multi-file, multi-resolution** — a single `.zmbc` can hold multiple DOSBox captures at different resolutions, concatenated into one archive via `--multi-res`.
 - **Streamable & Seekable** — per-GOP footer seek index lets a browser fetch exactly one GOP at a time via `Content-Range`. No full download.
 - **Parallelized Encoding** — multiple GOP blocks are encoded in parallel.
+
 
 Full rationale in [`docs/FORMAT.md`](docs/FORMAT.md).
 
