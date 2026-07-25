@@ -62,7 +62,7 @@
                 &nbsp;score: {{ c.score }}
               </small>
               {% if c.meta.groups %}
-              <br><small class="text-muted">Group: {{ c.meta.groups|join(", ") }}</small>
+              <br><small class="text-muted">Group: <strong>{{ c.meta.groups|join(", ") }}</strong></small>
               {% endif %}
               {% if c.meta.platforms %}
               <br><small class="text-muted">Platform: {{ c.meta.platforms|join(", ") }}</small>
