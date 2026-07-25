@@ -79,6 +79,11 @@ pub fn parse_footer_index(buffer: &[u8]) -> JsValue {
 
 /// Decode frames starting at a specific byte offset. Routes through the
 /// polymorphic reader so GOP bodies land in `decode_gop_atomic`.
+///
+/// note: `byte_offset` is a caller-supplied absolute byte position.
+/// For chunked files, callers should pass offsets computed from
+/// `FIRST_GOP_OFFSET` (44), not `HEADER_SIZE` (36). The JS side's
+/// `footer_index()` getter on `ZmbcWasmDecoder` returns chunked-aware offsets.
 #[wasm_bindgen]
 pub fn decode_range(
     buffer: &[u8],
@@ -86,8 +91,8 @@ pub fn decode_range(
     max_frames: u32,
     bpp: u8,
 ) -> Result<Uint8Array, JsValue> {
-    let header =
-        zmbc_core::ZmbcHeader::read(&mut Cursor::new(buffer)).map_err(|e| e.to_string())?;
+    // auto-detect chunked format.
+    let header = crate::decoder::read_header_from_buffer(buffer)?;
 
     let mut decoder = zmbc_core::ZmbzDecoder::try_new(header.width, header.height, bpp)
         .ok_or_else(|| format!("unsupported bpp: {bpp} (expected 8, 15, 16, 24, or 32"))?;
@@ -155,14 +160,19 @@ pub fn decode_range(
 /// `decode_gop_atomic` and the picked slot is `frame_index % gop_frame_count`.
 #[wasm_bindgen]
 pub fn decode_frame(buffer: &[u8], frame_index: u32, bpp: u8) -> Result<Uint8Array, JsValue> {
-    let header =
-        zmbc_core::ZmbcHeader::read(&mut Cursor::new(buffer)).map_err(|e| e.to_string())?;
+    // auto-detect chunked format.
+    let header = crate::decoder::read_header_from_buffer(buffer)?;
 
     let mut decoder = zmbc_core::ZmbzDecoder::try_new(header.width, header.height, bpp)
         .ok_or_else(|| format!("unsupported bpp: {bpp} (expected 8, 15, 16, 24, or 32"))?;
 
     let video_cap = header.max_video_payload_bytes();
-    let mut cursor = Cursor::new(&buffer[zmbc_core::HEADER_SIZE..]);
+    let base_offset = if crate::decoder::buffer_is_chunked(buffer) {
+        zmbc_core::FIRST_GOP_OFFSET as usize
+    } else {
+        zmbc_core::HEADER_SIZE
+    };
+    let mut cursor = Cursor::new(&buffer[base_offset..]);
     let mut current_frame: u32 = 0;
     let mut last_pixels: Option<Vec<u8>> = None;
     while current_frame <= frame_index {

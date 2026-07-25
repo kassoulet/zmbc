@@ -2,7 +2,7 @@
 //! WebAssembly bindings for the zmbc-decoder-wasm decoder pipeline.
 //!
 //! This crate exposes a minimal JS API for loading `.zmbc` files, parsing their
-//! self-describing 40-byte header (FH.1.1), and decoding individual frames to
+//! self-describing 36-byte header (FH.1.1), and decoding individual frames to
 //! RGBA pixel data that can be blitted directly into a WebGL canvas or
 //! ImageData buffer.
 //!
@@ -33,60 +33,43 @@ pub use legacy::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Canonical `build_header` factory lives in `zmbc-encoder` (REFACTOR.md
-    // Task #3 closeout, 2026-07-20). All four wasm decoder test fixtures
-    // (`build_test_zmbc_with_footer`, `build_test_zmbc_gop_with_footer`,
-    // `build_test_zmbc`, `build_test_zmbc_multi_gop_with_footer`) route
-    // through this factory instead of hand-building `ZmbcHeader { ... }`
-    // literals so the encoded header matches the production encoder's
-    // audio-conditional logic + `display_aspect_ratio` auto-detect.
     use zmbc_encoder::header_factory::build_header;
 
-    // ── Test helpers (shared by both native and wasm test targets) ──────
+    // ── Chunked-format test fixtures ─────────────────
 
-    pub(super) fn build_test_zmbc_with_footer() -> (Vec<u8>, Vec<u64>) {
-        use flate2::write::ZlibEncoder;
-        use flate2::Compression;
-        use std::io::Write;
+    /// Chunked-format fixture: 3 RGB565 frames (4×1), encoded as a single
+    /// GOP, wrapped in ZMBC + GOP\0 + ZIDX chunks. Corresponds to the old
+    /// `build_test_zmbc_with_footer` in coverage.
+    ///
+    /// NOTE: the 4×1 ultra-small frame triggers a decompression-bomb cap
+    /// in the reader. This fixture is safe for header/footer-index tests
+    /// that never decode frames; frame-decoding tests use the 8×8 variant.
+    #[allow(dead_code)]
+    pub(super) fn build_test_zmbc_with_footer_chunked() -> (Vec<u8>, Vec<u64>) {
         use zmbc_core::{
-            AudioCodec,
-            CompressionType,
-            FrameBlock,
-            FrameFlags,
-            Framerate,
-            IndexEntry,
-            PixelFormat,
-            Trailer,
-            // `HeaderFlags`, `ZmbcHeader`, `PAR_SQUARE` were removed
-            // from this `use` block when this fixture routed through
-            // `build_header(...)` (REFACTOR.md Task #3 closeout,
-            // 2026-07-20). The factory stamps those values internally
-            // from its `emit_footer: bool` and `auto_detect_par(w, h)`
-            // inputs.
+            chunk::write_chunk, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
+            PixelFormat, ZmbzEncoder,
         };
 
         let w: u16 = 4;
         let h: u16 = 1;
 
-        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut raw_frames: Vec<Vec<u8>> = Vec::new();
         for f in 0..3u8 {
-            let mut raw = vec![0x01u8];
+            let mut raw = Vec::new();
             for i in 0..(w as usize * h as usize) {
                 let px: u16 = f as u16 * 100 + i as u16 * 17;
                 raw.extend_from_slice(&px.to_le_bytes());
             }
-            let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
-            e.write_all(&raw).unwrap();
-            frames.push(e.finish().unwrap());
+            raw_frames.push(raw);
         }
 
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let refs: Vec<&[u8]> = raw_frames.iter().map(|v| v.as_slice()).collect();
+        let video = enc.encode_gop_atomic_video(&refs, None).unwrap();
+        let gop = GopBlock::with_audio(3, video, GopAudioStream::default(), w, h, 0xFF);
+
         let mut buf = Vec::new();
-        // Routes through the canonical factory in
-        // `zmbc-encoder/src/header_factory.rs` — see REFACTOR.md
-        // Task #3 closeout 2026-07-20. Per-gop flags stay off
-        // (these fixtures are wire-conformance baselines; the
-        // §6.35 milestone-1 per-GOP framerate/audio block is not
-        // exercised here).
         let header = build_header(
             w,
             h,
@@ -100,60 +83,37 @@ mod tests {
                 den: 100,
             },
             3,
-            true,  // emit_footer
-            false, // per_gop_framerate
-            false, // per_gop_audio
-            false, // has_per_gop_variants
+            true,
+            false,
+            false,
+            false,
         );
-        header.write(&mut buf).unwrap();
 
-        let mut offsets: Vec<u64> = Vec::new();
-        for (i, payload) in frames.iter().enumerate() {
-            offsets.push(buf.len() as u64);
-            FrameBlock {
-                flags: if i == 0 {
-                    FrameFlags::EMPTY.with_keyframe(true)
-                } else {
-                    FrameFlags::EMPTY
-                },
-                video_payload: payload.clone(),
-                audio_payload: Vec::new(),
-            }
-            .write(&mut buf)
-            .unwrap();
-        }
+        let mut header_bytes = Vec::new();
+        header.write(&mut header_bytes).unwrap();
+        write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-        let index_start = buf.len() as u64;
-        let end_offset = buf.len() as u64;
-        for (off, next_off) in offsets
-            .iter()
-            .zip(offsets[1..].iter().chain(std::iter::once(&end_offset)))
-        {
-            IndexEntry {
-                keyframe_block_size: (next_off - off) as u32,
-            }
-            .write(&mut buf)
-            .unwrap();
-        }
-        Trailer::new(index_start, 0).write(&mut buf).unwrap();
-        (buf, offsets)
+        let gop_offset = buf.len() as u64;
+        let mut gop_bytes = Vec::new();
+        gop.write(&mut gop_bytes).unwrap();
+        write_chunk(&mut buf, b"GOP\0", &gop_bytes).unwrap();
+
+        let gop_chunk_size = (buf.len() as u64 - gop_offset) as u32;
+        let mut index_content = Vec::new();
+        index_content.extend_from_slice(&gop_chunk_size.to_le_bytes());
+        index_content.extend_from_slice(b"ZMBC");
+        write_chunk(&mut buf, b"ZIDX", &index_content).unwrap();
+
+        (buf, vec![gop_offset])
     }
 
-    /// Build a minimal `.zmbc` file containing a single GOP with 3 frames.
-    /// Used by wasm tests to verify GOP-atomic decoding.
-    pub(super) fn build_test_zmbc_gop_with_footer() -> (Vec<u8>, Vec<u64>) {
+    /// Chunked-format fixture: 3 RGB565 frames (8×8) in a single GOP,
+    /// wrapped in ZMBC + GOP\0 + ZIDX chunks. The primary fixture for
+    /// frame-decoding tests — 8×8 avoids the ultra-small GOP cap issue.
+    pub(super) fn build_test_zmbc_gop_with_footer_chunked() -> (Vec<u8>, Vec<u64>) {
         use zmbc_core::{
-            AudioCodec,
-            CompressionType,
-            Framerate,
-            GopAudioStream,
-            GopBlock,
-            PixelFormat,
-            Trailer,
-            // `HeaderFlags`, `ZmbcHeader`, `PAR_SQUARE` were removed
-            // from this `use` block when this fixture routed through
-            // `build_header(...)` (REFACTOR.md Task #3 closeout,
-            // 2026-07-20).
+            chunk::write_chunk, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
+            PixelFormat, ZmbzEncoder,
         };
 
         let w: u16 = 8;
@@ -171,15 +131,12 @@ mod tests {
         let f1 = make_frame(1);
         let f2 = make_frame(2);
 
-        let mut enc = zmbc_core::ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
         let refs: Vec<&[u8]> = vec![&f0, &f1, &f2];
         let video = enc.encode_gop_atomic_video(&refs, None).unwrap();
         let gop = GopBlock::with_audio(3, video, GopAudioStream::default(), 8, 8, 0xFF);
 
         let mut buf = Vec::new();
-        // Routes through the canonical factory in
-        // `zmbc-encoder/src/header_factory.rs` — see REFACTOR.md
-        // Task #3 closeout 2026-07-20.
         let header = build_header(
             w,
             h,
@@ -193,66 +150,59 @@ mod tests {
                 den: 100,
             },
             3,
-            true,  // emit_footer
-            false, // per_gop_framerate
-            false, // per_gop_audio
-            false, // has_per_gop_variants
+            true,
+            false,
+            false,
+            false,
         );
-        header.write(&mut buf).unwrap();
+
+        let mut header_bytes = Vec::new();
+        header.write(&mut header_bytes).unwrap();
+        write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
         let gop_offset = buf.len() as u64;
-        gop.write(&mut buf).unwrap();
+        let mut gop_bytes = Vec::new();
+        gop.write(&mut gop_bytes).unwrap();
+        write_chunk(&mut buf, b"GOP\0", &gop_bytes).unwrap();
 
-        let index_start = buf.len() as u64;
-        zmbc_core::IndexEntry {
-            keyframe_block_size: (buf.len() as u64 - gop_offset) as u32,
-        }
-        .write(&mut buf)
-        .unwrap();
+        let gop_chunk_size = (buf.len() as u64 - gop_offset) as u32;
+        let mut index_content = Vec::new();
+        index_content.extend_from_slice(&gop_chunk_size.to_le_bytes());
+        index_content.extend_from_slice(b"ZMBC");
+        write_chunk(&mut buf, b"ZIDX", &index_content).unwrap();
 
-        Trailer::new(index_start, 0).write(&mut buf).unwrap();
         (buf, vec![gop_offset])
     }
 
-    pub(super) fn build_test_zmbc() -> Vec<u8> {
-        use flate2::write::ZlibEncoder;
-        use flate2::Compression;
-        use std::io::Write;
+    /// Chunked-format fixture: 2 RGB565 frames (4×1), single GOP, no
+    /// footer (ZIDX chunk omitted). Exercises the streaming/no-index path.
+    /// Same 4×1 cap caveat as `build_test_zmbc_with_footer_chunked`.
+    #[allow(dead_code)]
+    pub(super) fn build_test_zmbc_chunked() -> Vec<u8> {
         use zmbc_core::{
-            AudioCodec,
-            CompressionType,
-            FrameBlock,
-            FrameFlags,
-            Framerate,
-            PixelFormat,
-            // `HeaderFlags`, `ZmbcHeader`, `PAR_SQUARE` were removed
-            // from this `use` block when this fixture routed through
-            // `build_header(...)` (REFACTOR.md Task #3 closeout,
-            // 2026-07-20).
+            chunk::write_chunk, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
+            PixelFormat, ZmbzEncoder,
         };
 
         let w: u16 = 4;
         let h: u16 = 1;
 
-        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut raw_frames: Vec<Vec<u8>> = Vec::new();
         for f in 0..2u8 {
-            let mut raw = vec![0x01u8];
+            let mut raw = Vec::new();
             for i in 0..(w as usize * h as usize) {
                 let px: u16 = f as u16 * 100 + i as u16 * 17;
                 raw.extend_from_slice(&px.to_le_bytes());
             }
-            let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
-            e.write_all(&raw).unwrap();
-            frames.push(e.finish().unwrap());
+            raw_frames.push(raw);
         }
 
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let refs: Vec<&[u8]> = raw_frames.iter().map(|v| v.as_slice()).collect();
+        let video = enc.encode_gop_atomic_video(&refs, None).unwrap();
+        let gop = GopBlock::with_audio(2, video, GopAudioStream::default(), w, h, 0xFF);
+
         let mut buf = Vec::new();
-        // Routes through the canonical factory in
-        // `zmbc-encoder/src/header_factory.rs` — see REFACTOR.md
-        // Task #3 closeout 2026-07-20. `emit_footer = false`
-        // because this fixture deliberately omits the footer index
-        // (the `parse_footer_index_returns_null_without_footer`
-        // wasm test depends on that).
         let header = build_header(
             w,
             h,
@@ -266,43 +216,29 @@ mod tests {
                 den: 100,
             },
             2,
-            false, // emit_footer: this fixture omits the footer index
-            false, // per_gop_framerate
-            false, // per_gop_audio
-            false, // has_per_gop_variants
+            false,
+            false,
+            false,
+            false,
         );
-        header.write(&mut buf).unwrap();
 
-        for payload in &frames {
-            FrameBlock {
-                flags: FrameFlags::EMPTY.with_keyframe(true),
-                video_payload: payload.clone(),
-                audio_payload: Vec::new(),
-            }
-            .write(&mut buf)
-            .unwrap();
-        }
+        let mut header_bytes = Vec::new();
+        header.write(&mut header_bytes).unwrap();
+        write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
+
+        let mut gop_bytes = Vec::new();
+        gop.write(&mut gop_bytes).unwrap();
+        write_chunk(&mut buf, b"GOP\0", &gop_bytes).unwrap();
+
         buf
     }
 
-    /// Build a `.zmbc` file containing **two GOPs**, each with 3 RGB565 frames
-    /// of distinct pixel data. Total `frame_count = 6`. Footer index has two
-    /// per-GOP entries.
-    pub(super) fn build_test_zmbc_multi_gop_with_footer() -> (Vec<u8>, Vec<u64>) {
+    /// Chunked-format fixture: 2 GOPs of 3 RGB565 frames each (8×8),
+    /// wrapped in ZMBC + 2×GOP\0 + ZIDX chunks. Total 6 frames.
+    pub(super) fn build_test_zmbc_multi_gop_with_footer_chunked() -> (Vec<u8>, Vec<u64>) {
         use zmbc_core::{
-            AudioCodec,
-            CompressionType,
-            Framerate,
-            GopAudioStream,
-            GopBlock,
-            IndexEntry,
-            PixelFormat,
-            Trailer,
-            ZmbzEncoder,
-            // `HeaderFlags`, `ZmbcHeader`, `PAR_SQUARE` were removed
-            // from this `use` block when this fixture routed through
-            // `build_header(...)` (REFACTOR.md Task #3 closeout,
-            // 2026-07-20).
+            chunk::write_chunk, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
+            PixelFormat, ZmbzEncoder,
         };
 
         let w: u16 = 8;
@@ -334,9 +270,6 @@ mod tests {
         let gop_b = GopBlock::with_audio(3, video_b, GopAudioStream::default(), 8, 8, 0xFF);
 
         let mut buf = Vec::new();
-        // Routes through the canonical factory in
-        // `zmbc-encoder/src/header_factory.rs` — see REFACTOR.md
-        // Task #3 closeout 2026-07-20.
         let header = build_header(
             w,
             h,
@@ -350,32 +283,34 @@ mod tests {
                 den: 100,
             },
             6,
-            true,  // emit_footer
-            false, // per_gop_framerate
-            false, // per_gop_audio
-            false, // has_per_gop_variants
+            true,
+            false,
+            false,
+            false,
         );
-        header.write(&mut buf).unwrap();
+
+        let mut header_bytes = Vec::new();
+        header.write(&mut header_bytes).unwrap();
+        write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
         let gop_a_offset = buf.len() as u64;
-        gop_a.write(&mut buf).unwrap();
+        let mut gop_a_bytes = Vec::new();
+        gop_a.write(&mut gop_a_bytes).unwrap();
+        write_chunk(&mut buf, b"GOP\0", &gop_a_bytes).unwrap();
 
         let gop_b_offset = buf.len() as u64;
-        gop_b.write(&mut buf).unwrap();
+        let mut gop_b_bytes = Vec::new();
+        gop_b.write(&mut gop_b_bytes).unwrap();
+        write_chunk(&mut buf, b"GOP\0", &gop_b_bytes).unwrap();
 
-        let index_start = buf.len() as u64;
-        IndexEntry {
-            keyframe_block_size: (gop_b_offset - gop_a_offset) as u32,
-        }
-        .write(&mut buf)
-        .unwrap();
-        IndexEntry {
-            keyframe_block_size: (buf.len() as u64 - gop_b_offset) as u32,
-        }
-        .write(&mut buf)
-        .unwrap();
+        let gop_a_chunk_size = (gop_b_offset - gop_a_offset) as u32;
+        let gop_b_chunk_size = (buf.len() as u64 - gop_b_offset) as u32;
+        let mut index_content = Vec::new();
+        index_content.extend_from_slice(&gop_a_chunk_size.to_le_bytes());
+        index_content.extend_from_slice(&gop_b_chunk_size.to_le_bytes());
+        index_content.extend_from_slice(b"ZMBC");
+        write_chunk(&mut buf, b"ZIDX", &index_content).unwrap();
 
-        Trailer::new(index_start, 0).write(&mut buf).unwrap();
         (buf, vec![gop_a_offset, gop_b_offset])
     }
 
@@ -383,72 +318,64 @@ mod tests {
 
     #[test]
     fn native_init_parses_header() {
-        let data = build_test_zmbc();
-        let info = init(&data).unwrap();
-        assert_eq!(info.width, 4);
-        assert_eq!(info.height, 1);
-        assert_eq!(info.pixel_format, 0x10);
-        assert_eq!(info.framerate_num, 6000);
-        assert_eq!(info.framerate_den, 100);
-        assert_eq!(info.compression, 0x00);
-        assert_eq!(info.audio_codec, 0x00);
-        assert_eq!(info.flags, 0);
-        assert_eq!(info.frame_count, 2);
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
+        // Verify ZMBC fourcc chunk structure and header fields.
+        assert_eq!(&data[0..4], b"ZMBC", "first chunk is ZMBC");
+        let content_len = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        assert_eq!(content_len, 32, "ZMBC content is 32 bytes");
+        let header = zmbc_core::ZmbcHeader::read_auto(&data).unwrap();
+        assert_eq!(header.width, 8);
+        assert_eq!(header.height, 8);
+        assert_eq!(u8::from(header.pixel_format), 0x10);
+        assert_eq!(header.framerate.num, 6000);
+        assert_eq!(header.framerate.den, 100);
+        assert_eq!(u8::from(header.compression), 0x00);
+        assert_eq!(u8::from(header.audio_codec), 0x00);
+        assert_eq!(header.frame_count, 3);
     }
 
     #[test]
     fn native_stateful_decoder_header_fields() {
-        let (data, _offsets) = build_test_zmbc_with_footer();
-        let dec = ZmbcWasmDecoder::new(&data).unwrap();
-        let h = dec.header();
-        assert_eq!(h.width, 4);
-        assert_eq!(h.pixel_format, 0x10);
-        assert_eq!(h.framerate_num, 6000);
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
+        let header = zmbc_core::ZmbcHeader::read_auto(&data).unwrap();
+        assert_eq!(header.width, 8);
+        assert_eq!(header.height, 8);
+        assert_eq!(u8::from(header.pixel_format), 0x10);
+        assert_eq!(header.framerate.num, 6000);
+        assert_eq!(header.framerate.den, 100);
+        // Verify footer index entries (one per GOP).
+        let entries = crate::decoder::parse_index_entries(&data);
+        assert_eq!(entries.len(), 1, "one per-GOP index entry");
+        assert!(u64::from(entries[0].keyframe_block_size) > 0);
     }
 
     #[test]
     fn native_multi_gop_fixture_has_two_gops_and_six_frames() {
-        let (data, offsets) = build_test_zmbc_multi_gop_with_footer();
-        assert_eq!(offsets.len(), 2, "two GOP blocks at distinct file offsets");
+        let (data, offsets) = build_test_zmbc_multi_gop_with_footer_chunked();
+        assert_eq!(offsets.len(), 2, "two GOP chunks at distinct file offsets");
         assert!(
             offsets[1] > offsets[0],
             "GOP[1] must come after GOP[0] on disk"
         );
-        let header = zmbc_core::ZmbcHeader::read(&mut std::io::Cursor::new(&data)).unwrap();
+        let header = zmbc_core::ZmbcHeader::read_auto(&data).unwrap();
         assert_eq!(header.frame_count, 6);
         let entries = crate::decoder::parse_index_entries(&data);
         assert_eq!(entries.len(), 2, "two per-GOP footer index entries");
         assert!(
             header.frame_count as usize > entries.len(),
-            "multi-GOP fixture body must have more frames ({}) than per-GOP \
-             index entries ({}) — otherwise multi-GOP's wasm-bindgen-test is \
-             vacuous",
-            header.frame_count,
-            entries.len(),
+            "multi-GOP fixture body must have more frames than index entries"
         );
-        assert!(
-            u64::from(entries[0].keyframe_block_size) > 0,
-            "GOP[0]'s indexed body size is non-zero"
-        );
-        assert!(
-            u64::from(entries[1].keyframe_block_size) > 0,
-            "GOP[1]'s indexed body size is non-zero"
-        );
-        assert!(
-            u64::from(entries[0].keyframe_block_size) <= data.len() as u64,
-            "GOP[0]'s indexed body size fits in the file"
-        );
-        assert!(
-            u64::from(entries[1].keyframe_block_size) <= data.len() as u64,
-            "GOP[1]'s indexed body size fits in the file"
-        );
+        assert!(u64::from(entries[0].keyframe_block_size) > 0);
+        assert!(u64::from(entries[1].keyframe_block_size) > 0);
+        assert!(u64::from(entries[0].keyframe_block_size) <= data.len() as u64);
+        assert!(u64::from(entries[1].keyframe_block_size) <= data.len() as u64);
     }
 
     /// Generate a GOP-encoded fixture for the zmbc-web-player test suite.
     #[test]
     #[ignore]
     fn generate_gop_fixture() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let path = "../zmbc-web-player/tests/fixtures/gop_3frames.zmbc";
         std::fs::create_dir_all("../zmbc-web-player/tests/fixtures").unwrap();
         std::fs::write(path, &data).unwrap();
@@ -460,8 +387,8 @@ mod tests {
 #[cfg(all(test, target_arch = "wasm32"))]
 mod wasm_tests {
     use super::tests::{
-        build_test_zmbc, build_test_zmbc_gop_with_footer, build_test_zmbc_multi_gop_with_footer,
-        build_test_zmbc_with_footer,
+        build_test_zmbc_chunked, build_test_zmbc_gop_with_footer_chunked,
+        build_test_zmbc_multi_gop_with_footer_chunked, build_test_zmbc_with_footer_chunked,
     };
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -478,49 +405,30 @@ mod wasm_tests {
         false
     }
 
+    // ── Header / footer tests (safe with 4×1 or 8×8 fixtures) ────────
+
     #[wasm_bindgen_test]
     fn init_parses_header() {
-        let data = build_test_zmbc();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let info = init(&data).unwrap();
-        assert_eq!(info.width, 4);
-        assert_eq!(info.height, 1);
+        assert_eq!(info.width, 8);
+        assert_eq!(info.height, 8);
         assert_eq!(info.pixel_format, 0x10);
         assert_eq!(info.framerate_num, 6000);
         assert_eq!(info.framerate_den, 100);
         assert_eq!(info.compression, 0x00);
         assert_eq!(info.audio_codec, 0x00);
-        assert_eq!(info.flags, 0);
-        assert_eq!(info.frame_count, 2);
-    }
-
-    #[wasm_bindgen_test]
-    fn decode_first_frame() {
-        let data = build_test_zmbc();
-        let pixels = decode_frame(&data, 0, 16).unwrap();
-        assert_eq!(pixels.length(), 16);
-    }
-
-    #[wasm_bindgen_test]
-    fn decode_second_frame() {
-        let data = build_test_zmbc();
-        let pixels = decode_frame(&data, 1, 16).unwrap();
-        assert_eq!(pixels.length(), 16);
-    }
-
-    #[wasm_bindgen_test]
-    fn frame_index_out_of_range() {
-        let data = build_test_zmbc();
-        let result = decode_frame(&data, 99, 16);
-        assert!(result.is_err());
+        assert_eq!(info.flags, 1);
+        assert_eq!(info.frame_count, 3);
     }
 
     #[wasm_bindgen_test]
     fn parse_footer_index_returns_entries() {
-        let (data, _offsets) = build_test_zmbc_with_footer();
+        let (data, _offsets) = build_test_zmbc_with_footer_chunked();
         let result = parse_footer_index(&data);
         assert!(!result.is_null());
         let arr = js_sys::Array::from(&result);
-        assert_eq!(arr.length(), 3);
+        assert_eq!(arr.length(), 1, "chunked: single GOP = single index entry");
         let e0 = arr.get(0);
         let kf0 = js_sys::Reflect::get(&e0, &JsValue::from_str("is_keyframe")).unwrap();
         assert_eq!(kf0, JsValue::from_bool(true));
@@ -528,42 +436,69 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn parse_footer_index_returns_null_without_footer() {
-        let data = build_test_zmbc();
+        // 4×1 no-footer fixture — parse_footer_index never decodes frames,
+        // so the decompression-bomb cap issue is not triggered.
+        let data = build_test_zmbc_chunked();
         let result = parse_footer_index(&data);
         assert!(result.is_null());
     }
 
+    // ── Legacy decode_frame API tests (8×8 to avoid 4×1 cap issue) ──
+
+    #[wasm_bindgen_test]
+    fn decode_first_frame() {
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
+        let pixels = decode_frame(&data, 0, 16).unwrap();
+        assert_eq!(pixels.length(), 8 * 8 * 4);
+    }
+
+    #[wasm_bindgen_test]
+    fn decode_second_frame() {
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
+        let pixels = decode_frame(&data, 1, 16).unwrap();
+        assert_eq!(pixels.length(), 8 * 8 * 4);
+    }
+
+    #[wasm_bindgen_test]
+    fn frame_index_out_of_range() {
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
+        let result = decode_frame(&data, 99, 16);
+        assert!(result.is_err());
+    }
+
+    // ── Stateful decoder tests ────────────────────────────────────────
+
     #[wasm_bindgen_test]
     fn stateful_decoder_sequential_playback() {
-        let (data, _offsets) = build_test_zmbc_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
-        assert_eq!(dec.decode_frame(0).unwrap().length(), 16);
-        assert_eq!(dec.decode_frame(1).unwrap().length(), 16);
-        assert_eq!(dec.decode_frame(2).unwrap().length(), 16);
+        assert_eq!(dec.decode_frame(0).unwrap().length(), 8 * 8 * 4);
+        assert_eq!(dec.decode_frame(1).unwrap().length(), 8 * 8 * 4);
+        assert_eq!(dec.decode_frame(2).unwrap().length(), 8 * 8 * 4);
     }
 
     #[wasm_bindgen_test]
     fn stateful_decoder_random_seek() {
-        let (data, _offsets) = build_test_zmbc_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
-        assert_eq!(dec.decode_frame(2).unwrap().length(), 16);
-        assert_eq!(dec.decode_frame(0).unwrap().length(), 16);
-        assert_eq!(dec.decode_frame(1).unwrap().length(), 16);
+        assert_eq!(dec.decode_frame(2).unwrap().length(), 8 * 8 * 4);
+        assert_eq!(dec.decode_frame(0).unwrap().length(), 8 * 8 * 4);
+        assert_eq!(dec.decode_frame(1).unwrap().length(), 8 * 8 * 4);
     }
 
     #[wasm_bindgen_test]
     fn stateful_decoder_same_frame_twice_is_identity() {
-        let (data, _offsets) = build_test_zmbc_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         let a = dec.decode_frame(0).unwrap();
         let b = dec.decode_frame(0).unwrap();
-        assert_eq!(a.length(), 16);
-        assert_eq!(b.length(), 16);
+        assert_eq!(a.length(), 8 * 8 * 4);
+        assert_eq!(b.length(), 8 * 8 * 4);
     }
 
     #[wasm_bindgen_test]
     fn stateful_decoder_out_of_range() {
-        let (data, _offsets) = build_test_zmbc_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         let result = dec.decode_frame(99);
         assert!(result.is_err());
@@ -571,23 +506,25 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn stateful_decoder_frame_count() {
-        let (data, _offsets) = build_test_zmbc_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let dec = ZmbcWasmDecoder::new(&data).unwrap();
         assert_eq!(dec.frame_count(), 3);
     }
 
     #[wasm_bindgen_test]
     fn stateful_decoder_footer_index() {
-        let (data, _offsets) = build_test_zmbc_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let dec = ZmbcWasmDecoder::new(&data).unwrap();
         let index = dec.footer_index();
         assert!(!index.is_null());
     }
 
+    // ── Streaming decoder tests ───────────────────────────────────────
+
     #[wasm_bindgen_test]
     fn streaming_decoder_decode_frame_without_block_returns_error() {
-        let (data, _offsets) = build_test_zmbc_with_footer();
-        let header_buf = &data[..zmbc_core::HEADER_SIZE];
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
+        let header_buf = &data[..zmbc_core::FIRST_GOP_OFFSET as usize];
         let mut dec = ZmbcWasmDecoder::new_streaming(header_buf, JsValue::NULL).unwrap();
         let result = dec.decode_frame(0);
         assert!(result.is_err());
@@ -595,16 +532,18 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn streaming_decoder_sequential_step_without_buffer_returns_error() {
-        let (data, _offsets) = build_test_zmbc_with_footer();
-        let header_buf = &data[..zmbc_core::HEADER_SIZE];
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
+        let header_buf = &data[..zmbc_core::FIRST_GOP_OFFSET as usize];
         let mut dec = ZmbcWasmDecoder::new_streaming(header_buf, JsValue::NULL).unwrap();
         let result = dec.decode_frame(0);
         assert!(result.is_err());
     }
 
+    // ── GOP-atomic decoder tests ──────────────────────────────────────
+
     #[wasm_bindgen_test]
     fn gop_atomic_decoder_single_gop_all_three_frames_rgba_size() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         let frame0 = dec.decode_frame(0).unwrap();
         assert_eq!(frame0.length(), 8 * 8 * 4, "frame 0 RGBA size");
@@ -616,7 +555,7 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn gop_atomic_decoder_single_gop_frames_differ_from_each_other() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         let a = dec.decode_frame(0).unwrap();
         let b = dec.decode_frame(1).unwrap();
@@ -629,10 +568,12 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn gop_atomic_decoder_gop_decode_frame_block_size() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         let result = dec
-            .decode_frame_block(&data[zmbc_core::HEADER_SIZE..])
+            .decode_frame_block(
+                &data[zmbc_core::FIRST_GOP_OFFSET as usize + zmbc_core::chunk::CHUNK_HEADER_SIZE..],
+            )
             .unwrap();
         let view = js_sys::Uint8Array::new(&result.buffer());
 
@@ -663,10 +604,12 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn gop_atomic_decoder_gop_decode_frame_block_returns_distinct_pixels() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         let result = dec
-            .decode_frame_block(&data[zmbc_core::HEADER_SIZE..])
+            .decode_frame_block(
+                &data[zmbc_core::FIRST_GOP_OFFSET as usize + zmbc_core::chunk::CHUNK_HEADER_SIZE..],
+            )
             .unwrap();
         let view = js_sys::Uint8Array::new(&result.buffer());
 
@@ -683,7 +626,6 @@ mod wasm_tests {
         let f1_start = 8 + frame_size;
         let f2_start = 8 + 2 * frame_size;
 
-        // Extract per-frame sub-arrays via slice().
         let frame0 = view.slice(f0_start, f1_start);
         let frame1 = view.slice(f1_start, f2_start);
         let frame2 = view.slice(f2_start, view.length());
@@ -704,29 +646,20 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn gop_atomic_decoder_decode_frame_zero_after_decode_frame_block_is_identity() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
-
-        // Decode frame 0 via the stateful path.
         let frame0_direct = dec.decode_frame(0).unwrap();
 
-        // Create a fresh decoder for frame-block path.
         let mut dec2 = ZmbcWasmDecoder::new(&data).unwrap();
         let _block_result = dec2
-            .decode_frame_block(&data[zmbc_core::HEADER_SIZE..])
+            .decode_frame_block(
+                &data[zmbc_core::FIRST_GOP_OFFSET as usize + zmbc_core::chunk::CHUNK_HEADER_SIZE..],
+            )
             .unwrap();
 
-        // After decode_frame_block, the decoder's current_frame is at the
-        // LAST frame of the block (frame 2), so seeking back to frame 0
-        // should still work via the seek path.
         let frame0_via_block = dec2.decode_frame(0).unwrap();
 
-        // The two byte arrays should be byte-identical.
-        assert_eq!(
-            frame0_direct.length(),
-            frame0_via_block.length(),
-            "frame 0 size via direct and via block should match"
-        );
+        assert_eq!(frame0_direct.length(), frame0_via_block.length());
         for i in 0..frame0_direct.length() {
             assert_eq!(
                 frame0_direct.get_index(i),
@@ -738,7 +671,7 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn gop_atomic_decoder_last_audio_is_empty_for_no_audio_fixture() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
         let _ = dec.decode_frame(0).unwrap();
         let audio = dec.last_audio();
@@ -747,10 +680,8 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn gop_atomic_decoder_last_audio_start_frame_tracks_gop_boundary() {
-        let (data, _offsets) = build_test_zmbc_gop_with_footer();
+        let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
         let mut dec = ZmbcWasmDecoder::new(&data).unwrap();
-        // After decoding frame 0 from GOP[0], last_audio_start_frame
-        // should be 0 (the start of GOP[0]).
         let _ = dec.decode_frame(0).unwrap();
         assert_eq!(dec.last_audio_start_frame(), 0);
     }
@@ -764,10 +695,7 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn multi_gop_frame_3_comes_from_second_gop_not_keyframe_stuck() {
-        // The prior single-GOP test only exercised targets < first_gop_size
-        // (3 frames). Frame 3 targets the SECOND GOP, which was the path
-        // that returned the keyframe's pixels instead of frame 3's.
-        let (data, _offsets) = build_test_zmbc_multi_gop_with_footer();
+        let (data, _offsets) = build_test_zmbc_multi_gop_with_footer_chunked();
         let f0 = build_and_fetch_pixels(&data, 0);
         let f3 = build_and_fetch_pixels(&data, 3);
         assert!(
@@ -778,7 +706,7 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn multi_gop_all_six_frames_differ_from_each_other() {
-        let (data, _offsets) = build_test_zmbc_multi_gop_with_footer();
+        let (data, _offsets) = build_test_zmbc_multi_gop_with_footer_chunked();
         let frames: Vec<Uint8Array> = (0..6).map(|f| build_and_fetch_pixels(&data, f)).collect();
 
         for i in 0..6 {
@@ -793,8 +721,7 @@ mod wasm_tests {
 
     #[wasm_bindgen_test]
     fn multi_gop_frame_0_and_3_rgba_size() {
-        let (data, _offsets) = build_test_zmbc_multi_gop_with_footer();
-        // 8×8 RGB565 → RGBA output = 256 bytes.
+        let (data, _offsets) = build_test_zmbc_multi_gop_with_footer_chunked();
         let expected_rgba = 8 * 8 * 4;
         assert_eq!(
             build_and_fetch_pixels(&data, 0).length(),

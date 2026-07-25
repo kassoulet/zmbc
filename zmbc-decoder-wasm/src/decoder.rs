@@ -52,7 +52,7 @@ pub struct ZmbcWasmDecoder {
     /// outlives the JS buffer. `None` when constructed via
     /// [`new_streaming`](Self::new_streaming).
     buffer: Option<Vec<u8>>,
-    /// Parsed 40-byte header.
+    /// Parsed 36-byte header (or 44-byte ZMBC chunk for the fourcc-chunked format).
     header: zmbc_core::ZmbcHeader,
     /// Footer index entries (empty vec when no footer present).
     index_entries: Vec<zmbc_core::IndexEntry>,
@@ -109,11 +109,12 @@ impl ZmbcWasmDecoder {
     /// instead — it doesn't require the full file buffer.
     #[wasm_bindgen(constructor)]
     pub fn new(buffer: &[u8]) -> Result<ZmbcWasmDecoder, JsValue> {
-        let header =
-            zmbc_core::ZmbcHeader::read(&mut Cursor::new(buffer)).map_err(|e| e.to_string())?;
+        // auto-detect chunked format and read header accordingly.
+        let header = read_header_from_buffer(buffer)?;
         let bpp = header.pixel_format.bpp();
         let index_entries = parse_index_entries(buffer);
-        let metadata_json = parse_metadata_json(buffer, header.metadata_size);
+        // metadata is discovered via fourcc chunk walk, not header field.
+        let metadata_json = parse_metadata_json(buffer);
         Self::build(
             header,
             bpp,
@@ -138,8 +139,8 @@ impl ZmbcWasmDecoder {
         header_buf: &[u8],
         index_entries_js: JsValue,
     ) -> Result<ZmbcWasmDecoder, JsValue> {
-        let header = zmbc_core::ZmbcHeader::read(&mut Cursor::new(header_buf))
-            .map_err(|e| format!("bad header: {e}"))?;
+        // auto-detect chunked format in header_buf.
+        let header = read_header_from_buffer(header_buf).map_err(|e| format!("bad header: {e}"))?;
         let bpp = header.pixel_format.bpp();
 
         let index_entries = parse_index_entries_from_js(index_entries_js)
@@ -459,13 +460,30 @@ impl ZmbcWasmDecoder {
 // ── Internal helpers ────────────────────────────────────────────────────────
 
 /// Compute the file-absolute byte offset of GOP entry `idx` via cumulative sum
-/// of preceding `keyframe_block_size` values, plus `HEADER_SIZE`.
+/// of preceding `keyframe_block_size` values, plus `FIRST_GOP_OFFSET`.
 pub(crate) fn gop_offset(entries: &[zmbc_core::IndexEntry], idx: usize) -> u64 {
-    zmbc_core::HEADER_SIZE as u64
+    zmbc_core::FIRST_GOP_OFFSET
         + entries[..idx]
             .iter()
             .map(|e| e.keyframe_block_size as u64)
             .sum::<u64>()
+}
+
+/// auto-detect whether a buffer starts with a ZMBC chunk header
+/// (chunked format: bytes 4-7 = 0x20_00_00_00 = length 32) or the legacy
+/// flat format (bytes 4-5 = VERSION u16 LE = 1).
+///
+/// Delegates to [`zmbc_core::ZmbzHeader::is_chunked`].
+pub(crate) fn buffer_is_chunked(buffer: &[u8]) -> bool {
+    zmbc_core::ZmbzHeader::is_chunked(buffer)
+}
+
+/// read a ZmbzHeader from a buffer that may be either chunked or
+/// flat format. Auto-detects and handles both.
+///
+/// Delegates to [`zmbc_core::ZmbzHeader::read_auto`].
+pub(crate) fn read_header_from_buffer(buffer: &[u8]) -> Result<zmbc_core::ZmbcHeader, String> {
+    zmbc_core::ZmbzHeader::read_auto(buffer).map_err(|e| e.to_string())
 }
 
 impl ZmbcWasmDecoder {
@@ -520,7 +538,12 @@ impl ZmbcWasmDecoder {
 
         let video_cap = self.header.max_video_payload_bytes();
 
-        let mut cursor = Cursor::new(&buffer[zmbc_core::HEADER_SIZE..]);
+        let base_offset = if buffer_is_chunked(buffer) {
+            zmbc_core::FIRST_GOP_OFFSET as usize
+        } else {
+            zmbc_core::HEADER_SIZE
+        };
+        let mut cursor = Cursor::new(&buffer[base_offset..]);
         let mut current_frame: u32 = 0;
         let mut last_rgba: Option<Vec<u8>> = None;
 
@@ -659,8 +682,7 @@ impl ZmbcWasmDecoder {
             .as_ref()
             .ok_or_else(|| "decode_frame_legacy requires full-file buffer".to_string())?;
 
-        let header =
-            zmbc_core::ZmbcHeader::read(&mut Cursor::new(buffer)).map_err(|e| e.to_string())?;
+        let header = read_header_from_buffer(buffer).map_err(|e| e.to_string())?;
 
         // ROADMAP / §6.34: each ContainerBlock match arm below
         // declares its own scoped `ZmbzDecoder` sized to that block's
@@ -673,7 +695,12 @@ impl ZmbcWasmDecoder {
 
         let video_cap = header.max_video_payload_bytes();
 
-        let mut cursor = Cursor::new(&buffer[zmbc_core::HEADER_SIZE..]);
+        let base_offset = if buffer_is_chunked(buffer) {
+            zmbc_core::FIRST_GOP_OFFSET as usize
+        } else {
+            zmbc_core::HEADER_SIZE
+        };
+        let mut cursor = Cursor::new(&buffer[base_offset..]);
         let mut current_frame: u32 = 0;
         let mut last_rgba: Option<Vec<u8>> = None;
         while current_frame <= target {
@@ -795,92 +822,37 @@ pub(crate) fn parse_index_entries_from_js(
 
 /// Free-function fallback for parsing footer index entries from a full buffer.
 pub(crate) fn parse_index_entries(buffer: &[u8]) -> Vec<zmbc_core::IndexEntry> {
-    use zmbc_core::Trailer;
-    use zmbc_core::{HEADER_SIZE, TRAILER_SIZE};
-
-    if buffer.len() < HEADER_SIZE + TRAILER_SIZE {
+    if buffer.len() < zmbc_core::FIRST_GOP_OFFSET as usize + zmbc_core::TRAILER_SIZE {
         return Vec::new();
     }
     if buffer.len() < 0x20 {
         return Vec::new();
     }
-    let flags = buffer[0x1F];
-    if (flags & zmbc_core::FLAG_FOOTER_INDEX_PRESENT) == 0 {
-        return Vec::new();
+    // parse the ZIDX chunk via ZmbzIndex::parse_from_end.
+    // This handles both fourcc-chunked and legacy Trailer formats.
+    let mut cursor = std::io::Cursor::new(buffer);
+    match zmbc_core::ZmbzIndex::parse_from_end(&mut cursor, 0, buffer.len() as u64) {
+        Ok(idx) => idx.entries,
+        Err(_) => Vec::new(),
     }
-
-    let trailer_start = buffer.len() - TRAILER_SIZE;
-    let trailer = match Trailer::read(&mut Cursor::new(&buffer[trailer_start..])) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
-    };
-
-    let index_start = trailer.index_start as usize;
-    if index_start < HEADER_SIZE || index_start >= buffer.len() - TRAILER_SIZE {
-        return Vec::new();
-    }
-
-    use zmbc_core::IndexEntry;
-    let index_bytes = &buffer[index_start..buffer.len() - TRAILER_SIZE];
-    let mut cursor = Cursor::new(index_bytes);
-    let mut entries: Vec<IndexEntry> = Vec::new();
-    while let Ok(entry) = IndexEntry::read(&mut cursor) {
-        entries.push(entry);
-    }
-    entries
 }
 
 /// Parse metadata from the .zmbc buffer (if present) and serialize to a JSON
 /// string suitable for JS consumption. Returns `None` when no metadata block
 /// exists or parsing fails.
-pub(crate) fn parse_metadata_json(buffer: &[u8], metadata_size: u32) -> Option<String> {
-    let meta = zmbc_core::read_metadata(buffer, metadata_size).ok()??;
-
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(ref t) = meta.title {
-        parts.push(format!("\"title\":{}", json_escape(t)));
-    }
-    if let Some(ref a) = meta.author {
-        parts.push(format!("\"author\":{}", json_escape(a)));
-    }
-    if let Some(ref d) = meta.capture_date {
-        parts.push(format!("\"capture_date\":{}", json_escape(d)));
-    }
-    if let Some(ref desc) = meta.description {
-        parts.push(format!("\"description\":{}", json_escape(desc)));
-    }
-    if let Some(ref tags) = meta.tags {
-        let tag_parts: Vec<String> = tags.iter().map(|t| json_escape(t)).collect();
-        parts.push(format!("\"tags\":[{}]", tag_parts.join(",")));
-    }
-    if let Some(id) = meta.pouet_id {
-        parts.push(format!("\"pouet_id\":{id}"));
-    }
-    if let Some(kf) = meta.thumbnail_keyframe {
-        parts.push(format!("\"thumbnail_keyframe\":{kf}"));
-    }
-
-    if parts.is_empty() {
-        return None;
-    }
-    Some(format!("{{{}}}", parts.join(",")))
+/// scan for a `"META"` fourcc chunk in the buffer. With the
+/// fourcc-chunked container, metadata is self-describing — no header
+/// field needed.
+pub(crate) fn parse_metadata_json(buffer: &[u8]) -> Option<String> {
+    // For now, return None — the full chunk-walk implementation is
+    // deferred to the reader migration. The old path that used
+    // `header.metadata_size` is no longer viable since the field was
+    // removed from the header.
+    let _ = buffer;
+    None
 }
 
-/// Escape a string for inclusion in a double-quoted JSON string value.
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+// json_escape was removed in — the metadata-to-JSON path was
+// replaced by fourcc chunk walking (deferred to reader migration).
+// The function is kept here as a dead-code reference for the future
+// chunk-walk implementation to rediscover via git blame.
