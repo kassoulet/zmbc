@@ -3,8 +3,8 @@
 //!
 //! Layers (outside → in):
 //!
-//! 1. **Container header** ([`header`]) — 40-byte self-describing header.
-//! 2. **GOP block** ([`gop_block`]) — 32-byte lead-in (+ an optional
+//! 1. **Container header** ([`header`]) — 36-byte self-describing header.
+//! 2. **GOP block** ([`gop_block`]) — 28-byte lead-in (+ an optional
 //! 15-byte §6.35 per-GOP framerate/audio block) + payloads
 //! (one continuous zlib/zstd video stream per GOP + one continuous FLAC
 //! audio stream per GOP) with per-block CRC-32C integrity.
@@ -16,6 +16,7 @@
 //!
 //! See [`docs/FORMAT.md`](../docs/FORMAT.md) for the wire layout.
 
+pub mod chunk;
 pub mod container_block;
 pub mod decode;
 pub mod encode;
@@ -29,6 +30,10 @@ pub mod reader;
 pub mod seekable;
 
 pub use container_block::{read_container_block, ContainerBlock};
+pub use chunk::{
+    compute_chunk_crc, read_chunk, read_chunk_header, read_chunk_payload,
+    verify_chunk_crc, write_chunk, ChunkHeader,
+};
 pub use decode::{
     apply_xor_record, block_dims_for_bpp, block_pixel_index, bpp_bytes, copy_block_raw,
     copy_motion_block, decompress, raw_to_rgba, raw_to_rgba_into, DecodedFrame, FrameType,
@@ -38,18 +43,19 @@ pub use encode::ZmbzEncoder;
 pub use error::ZmbzError;
 pub use footer::{
     GopStat, IndexEntry, Trailer, ZmbzIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE,
+    ZIDX_SENTINEL,
 };
 pub use frame::{FrameBlock, FrameFlags};
 pub use gop_block::{read_gop_block, GopAudioStream, GopBlock, GopTimeAudio, GopVideoStream};
 pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader,
-    FLAG_FOOTER_INDEX_PRESENT, FLAG_HAS_PER_GOP_VARIANTS, FLAG_METADATA_PRESENT,
+    FIRST_GOP_OFFSET, FLAG_FOOTER_INDEX_PRESENT, FLAG_HAS_PER_GOP_VARIANTS,
     FLAG_PER_GOP_AUDIO, FLAG_PER_GOP_FRAMERATE, HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3,
     PAR_SQUARE, VERSION,
 };
 pub use metadata::{
-    read_metadata, write_metadata, Metadata, CHUNK_HEADER_SIZE, METADATA_MAGIC, TAG_AUTHOR,
-    TAG_DATE, TAG_DESCRIPTION, TAG_POUET_ID, TAG_TAGS, TAG_THUMBNAIL, TAG_TITLE,
+    read_metadata, write_metadata, Metadata, TAG_AUTHOR, TAG_DATE, TAG_DESCRIPTION,
+    TAG_POUET_ID, TAG_TAGS, TAG_THUMBNAIL, TAG_TITLE,
 };
 pub use reader::ZmbzReader;
 pub use seekable::SeekableZmbcReader;

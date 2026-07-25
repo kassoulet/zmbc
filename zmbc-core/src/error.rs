@@ -79,25 +79,13 @@ pub enum ZmbzError {
     FrameOutOfRange { target: u64, count: u64 },
     /// `nearest_prior_keyframe` returned `None` (no keyframe at or before target).
     NoKeyframeInIndex { target: u64 },
-    /// Stream CRC-32C over header + frame blocks did not match the trailer.
-    StreamChecksumMismatch { header_crc: u32, footer_crc: u32 },
+    /// global stream CRC was removed — each chunk has its own CRC-32C.
 
     // ── Decoder (delta opcode) ─────────────────────────────────────────
     /// Inner-ZMBV delta opcode stream contained an unrecognised opcode byte.
     UnknownDeltaOpcode(u8),
 
     // ── GOP-atomic (O.9) ────────────────────────────────────────────────
-    /// Per-GOP CRC-32C computed at GOP boundary did not match the
-    /// `gop_crc32c` field stored in the keyframe block.
-    ///
-    /// Domain (in declared order): gop_video_payload ‖
-    /// keyframe_audio_payload ‖ delta_1_audio_payload ‖... ‖
-    /// delta_n_audio_payload. Mismatch is a hard read error.
-    GopChecksumMismatch {
-        gop_index: u64,
-        expected: u32,
-        got: u32,
-    },
     /// `read_gop_atomic` hit EOF mid-keyframe-lead-in (no full 21-byte
     /// lead-in consumed) — clean end-of-stream; surfaces as `Ok(None)`
     /// at the API layer.
@@ -124,12 +112,22 @@ pub enum ZmbzError {
     // ── Metadata (§6.5) ────────────────────────────────────────────
     /// Metadata block magic bytes did not match `b"META"`.
     BadMetadataMagic([u8; 4]),
-    /// Claimed metadata_size extends past EOF.
+    /// with the fourcc-chunked container, metadata presence is
+    /// determined by walking chunks for a `"META"` fourcc. The former
+    /// `MetadataSizePastEof` and `MetadataFlagMismatch` variants were
+    /// removed — `metadata_size` no longer exists in the header.
     MetadataTruncated { size: usize, file_size: usize },
     /// Metadata JSON is malformed.
     MetadataBadChunk { tag: [u8; 4], reason: String },
-    /// Metadata flag bit is inconsistent with metadata_size.
-    MetadataFlagMismatch { flag_set: bool, size: u32 },
+
+    // ── Fourcc-chunked container ────────────────────────────
+    /// A chunk's CRC-32C did not match the computed value over its
+    /// content. The chunk name identifies which block is corrupted.
+    ChunkCrcMismatch {
+        name: [u8; 4],
+        expected: u32,
+        computed: u32,
+    },
 }
 
 impl std::fmt::Display for ZmbzError {
@@ -228,22 +226,11 @@ impl std::fmt::Display for ZmbzError {
             Self::NoKeyframeInIndex { target } => {
                 write!(f, "no keyframe at or before frame {target} in index")
             }
-            Self::StreamChecksumMismatch {
-                header_crc,
-                footer_crc,
-            } => write!(
-                f,
-                "stream CRC-32C mismatch (computed 0x{header_crc:08X}, footer 0x{footer_crc:08X})"
-            ),
 
             // ── Decoder ──
             Self::UnknownDeltaOpcode(b) => write!(f, "unknown delta opcode: 0x{b:02X}"),
 
             // ── GOP-atomic (O.9) ──
-            Self::GopChecksumMismatch { gop_index, expected, got } => write!(
-                f,
-                "GOP {gop_index} CRC-32C mismatch (expected 0x{expected:08X}, got 0x{got:08X})"
-            ),
             Self::GopTruncatedLeadIn => {
                 write!(f, "GOP keyframe lead-in truncated (clean EOF mid-read)")
             }
@@ -273,10 +260,19 @@ impl std::fmt::Display for ZmbzError {
             Self::MetadataBadChunk { tag, reason } => {
                 write!(f, "metadata chunk '{}' error: {reason}", String::from_utf8_lossy(tag))
             }
-            Self::MetadataFlagMismatch { flag_set, size } => write!(
-                f,
-                "metadata flag mismatch: flag_set={flag_set}, metadata_size={size}"
-            ),
+
+            // ── Chunk ──
+            Self::ChunkCrcMismatch {
+                name,
+                expected,
+                computed,
+            } => {
+                let n = String::from_utf8_lossy(name);
+                write!(
+                    f,
+                    "chunk '{n}' CRC-32C mismatch (expected 0x{expected:08X}, computed 0x{computed:08X})"
+                )
+            }
         }
     }
 }
@@ -365,16 +361,7 @@ mod tests {
                 count: 50,
             },
             ZmbzError::NoKeyframeInIndex { target: 7 },
-            ZmbzError::StreamChecksumMismatch {
-                header_crc: 1,
-                footer_crc: 2,
-            },
             ZmbzError::UnknownDeltaOpcode(0x04),
-            ZmbzError::GopChecksumMismatch {
-                gop_index: 0,
-                expected: 1,
-                got: 2,
-            },
             ZmbzError::GopTruncatedLeadIn,
             ZmbzError::GopInnerByteRangeInvalid {
                 keyframe_decompressed: 8000,
@@ -391,9 +378,10 @@ mod tests {
                 tag: *b"XXXX",
                 reason: "payload too long".into(),
             },
-            ZmbzError::MetadataFlagMismatch {
-                flag_set: true,
-                size: 0,
+            ZmbzError::ChunkCrcMismatch {
+                name: *b"GOP\0",
+                expected: 1,
+                computed: 2,
             },
         ];
         for e in samples {
