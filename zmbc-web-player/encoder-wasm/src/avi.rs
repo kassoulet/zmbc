@@ -126,42 +126,40 @@ impl<R: Read + Seek> AviReader<R> {
     /// ANY chunk — video (`00dc`/`00db`), audio (`01wb`/`01bd`), or other.
     /// Returns `None` when all chunks have been consumed.
     pub fn next_chunk(&mut self) -> Result<Option<([u8; 4], Vec<u8>)>, String> {
-        loop {
-            if self.movi_remaining == 0 {
-                return Ok(None);
-            }
-
-            let mut tag = [0u8; 4];
-            match self.inner.read_exact(&mut tag) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                Err(e) => return Err(format!("AVI: read chunk tag: {e}")),
-            }
-            let size = self
-                .inner
-                .read_u32::<LittleEndian>()
-                .map_err(|e| format!("AVI: read chunk size: {e}"))?;
-            if size as usize > MAX_CHUNK_BYTES {
-                return Err(format!(
-                    "AVI: chunk size {size} exceeds {MAX_CHUNK_BYTES}-byte safety cap (likely malformed)"
-                ));
-            }
-            let padded = size as u64 + (size as u64 & 1);
-
-            let mut payload = vec![0u8; size as usize];
-            if size > 0 {
-                self.inner
-                    .read_exact(&mut payload)
-                    .map_err(|e| format!("AVI: read chunk payload ({size} bytes): {e}"))?;
-            }
-            if padded > size as u64 {
-                let mut pad = [0u8; 1];
-                let _ = self.inner.read_exact(&mut pad);
-            }
-            self.movi_remaining = self.movi_remaining.saturating_sub(8 + padded);
-
-            return Ok(Some((tag, payload)));
+        if self.movi_remaining == 0 {
+            return Ok(None);
         }
+
+        let mut tag = [0u8; 4];
+        match self.inner.read_exact(&mut tag) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(format!("AVI: read chunk tag: {e}")),
+        }
+        let size = self
+            .inner
+            .read_u32::<LittleEndian>()
+            .map_err(|e| format!("AVI: read chunk size: {e}"))?;
+        if size as usize > MAX_CHUNK_BYTES {
+            return Err(format!(
+                "AVI: chunk size {size} exceeds {MAX_CHUNK_BYTES}-byte safety cap (likely malformed)"
+            ));
+        }
+        let padded = size as u64 + (size as u64 & 1);
+
+        let mut payload = vec![0u8; size as usize];
+        if size > 0 {
+            self.inner
+                .read_exact(&mut payload)
+                .map_err(|e| format!("AVI: read chunk payload ({size} bytes): {e}"))?;
+        }
+        if padded > size as u64 {
+            let mut pad = [0u8; 1];
+            let _ = self.inner.read_exact(&mut pad);
+        }
+        self.movi_remaining = self.movi_remaining.saturating_sub(8 + padded);
+
+        Ok(Some((tag, payload)))
     }
 
     /// Yield raw compressed video chunk payloads (`00dc`/`00db`) in order,

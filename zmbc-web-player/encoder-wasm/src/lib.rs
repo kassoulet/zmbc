@@ -7,6 +7,7 @@
 mod avi;
 mod encoder;
 mod zmbv;
+mod zoom;
 
 use wasm_bindgen::prelude::*;
 
@@ -701,7 +702,10 @@ mod tests {
             zmbc[zidx_pos + 6],
             zmbc[zidx_pos + 7],
         ]);
-        assert!(chunk_len >= 4, "ZIDX content must have at least the sentinel");
+        assert!(
+            chunk_len >= 4,
+            "ZIDX content must have at least the sentinel"
+        );
         assert!(
             chunk_len % 4 == 0,
             "ZIDX content length must be a multiple of 4 (entries + sentinel)"
@@ -724,10 +728,8 @@ mod tests {
 
         // Verify CRC-32C by re-reading the chunk through read_chunk,
         // which validates the CRC internally (same code path decoders use).
-        let (name, _content) = zmbc_core::chunk::read_chunk(
-            &mut Cursor::new(&zmbc[zidx_pos..]),
-        )
-        .expect("ZIDX chunk must be readable with valid CRC");
+        let (name, _content) = zmbc_core::chunk::read_chunk(&mut Cursor::new(&zmbc[zidx_pos..]))
+            .expect("ZIDX chunk must be readable with valid CRC");
         assert_eq!(&name, b"ZIDX", "read_chunk must identify fourcc as ZIDX");
     }
 

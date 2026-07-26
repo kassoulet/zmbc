@@ -5,7 +5,21 @@
 
 use crate::avi::{self, AviReader};
 use crate::zmbv::Decoder;
+use crate::zoom::detect_zoom_content_from_rgba_frames;
 use std::io::{Cursor, Write};
+
+/// Known DOS display resolutions used to validate detected zoom bases.
+const DOS_RESOLUTIONS: [(u16, u16); 6] = [
+    (320, 200),
+    (320, 240),
+    (320, 400),
+    (360, 240),
+    (640, 400),
+    (640, 480),
+];
+
+/// Number of frames to sample for content-based zoom detection.
+const ZOOM_SAMPLE_COUNT: usize = 5;
 use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
     compute_pcm_frame_offsets, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
@@ -115,7 +129,27 @@ pub fn encode_avi(
             .ok_or_else(|| format!("unsupported ZMBV pixel format from stream: {actual_fmt}"))?;
     }
 
-    // ── 4. Audio processing (if present) ────────────────────────────────
+    // ── 4. Content-based integer-zoom detection ─────────────────────────
+    // The AVI header dimensions may be a pre-scaled capture (e.g. 640×400
+    // that is actually a 2× scaled 320×200 source). Sample decoded RGBA
+    // frames and look for N×N repeating pixel blocks to decide.
+    let (header_w, header_h, zoom_factor) =
+        match detect_zoom_from_avi(avi_bytes, w, h, total_frames) {
+            Ok(Some((base_w, base_h))) => {
+                eprintln!(
+                    "[encoder-wasm] content-detect rescale: {}x{} → {}x{} ({}× zoom)",
+                    w,
+                    h,
+                    base_w,
+                    base_h,
+                    w / base_w
+                );
+                (base_w, base_h, (w / base_w) as usize)
+            }
+            _ => (w, h, 1usize),
+        };
+
+    // ── 5. Audio processing (if present) ────────────────────────────────
     // Use the audio chunks collected in the first pass (small, ~5 MB for
     // typical captures — negligible compared to video frame buffers).
     let audio_codec = match (&audio_info, audio_chunks.is_empty()) {
@@ -143,7 +177,7 @@ pub fn encode_avi(
         if let (Some(audio), false) = (&audio_info, audio_chunks.is_empty()) {
             let pcm = avi::concat_audio_chunks(&audio_chunks);
             let frame_len = 2 * (audio.channels as usize);
-            if pcm.len() % frame_len != 0 {
+            if !pcm.len().is_multiple_of(frame_len) {
                 return Err(format!(
                     "PCM data length {} not aligned to frame size {} ({}ch × 16-bit)",
                     pcm.len(),
@@ -172,8 +206,8 @@ pub fn encode_avi(
 
     let header_flags = HeaderFlags::EMPTY.with_footer_index(true);
     let header = zmbc_core::ZmbzHeader {
-        width: w,
-        height: h,
+        width: header_w,
+        height: header_h,
         pixel_format,
         compression: options.compression,
         audio_codec,
@@ -220,6 +254,19 @@ pub fn encode_avi(
                 format!("frame {global_frame_idx}: no raw frame after decode (no keyframe yet)")
             })?
             .to_vec();
+        let bpp_bytes = bytes_per_pixel_for_bpp(zmbv_decoder.bpp());
+        let raw = if zoom_factor > 1 {
+            nearest_neighbor_downscale_raw(
+                &raw,
+                w as usize,
+                h as usize,
+                bpp_bytes,
+                header_w as usize,
+                header_h as usize,
+            )
+        } else {
+            raw
+        };
         gop_frames.push(raw);
         global_frame_idx += 1;
 
@@ -240,7 +287,8 @@ pub fn encode_avi(
             };
 
             // Encode video
-            let mut encoder = ZmbzEncoder::new(w, h, pixel_format, options.compression);
+            let mut encoder =
+                ZmbzEncoder::new(header_w, header_h, pixel_format, options.compression);
             if options.compression == CompressionType::Zstd {
                 encoder.set_zstd_level(options.zstd_level);
             } else {
@@ -275,14 +323,13 @@ pub fn encode_avi(
                 gop_frame_count,
                 gop_video_stream,
                 gop_audio_stream,
-                w,
-                h,
+                header_w,
+                header_h,
                 zmbc_core::header::PAR_SQUARE,
             );
             // wrap GOP in a GOP\0 chunk.
             let mut gop_bytes = Vec::new();
-            gop
-                .write(&mut gop_bytes)
+            gop.write(&mut gop_bytes)
                 .map_err(|e| format!("GOP serialize at {frame_start}: {e}"))?;
             gop_offsets.push(out.len() as u32);
             write_chunk(&mut out, b"GOP\0", &gop_bytes)
@@ -311,7 +358,7 @@ pub fn encode_avi(
             None
         };
 
-        let mut encoder = ZmbzEncoder::new(w, h, pixel_format, options.compression);
+        let mut encoder = ZmbzEncoder::new(header_w, header_h, pixel_format, options.compression);
         if options.compression == CompressionType::Zstd {
             encoder.set_zstd_level(options.zstd_level);
         } else {
@@ -339,14 +386,13 @@ pub fn encode_avi(
             gop_frame_count,
             gop_video_stream,
             gop_audio_stream,
-            w,
-            h,
+            header_w,
+            header_h,
             zmbc_core::header::PAR_SQUARE,
         );
         // wrap GOP in a GOP\0 chunk.
         let mut gop_bytes = Vec::new();
-        gop
-            .write(&mut gop_bytes)
+        gop.write(&mut gop_bytes)
             .map_err(|e| format!("trailing GOP serialize: {e}"))?;
         gop_offsets.push(out.len() as u32);
         write_chunk(&mut out, b"GOP\0", &gop_bytes)
@@ -371,6 +417,106 @@ pub fn encode_avi(
     Ok(out)
 }
 
+/// Detect integer zoom by sampling decoded RGBA frames from the AVI.
+/// Returns the base (downscaled) dimensions if a consistent zoom factor
+/// is found, otherwise `None`.
+fn detect_zoom_from_avi(
+    avi_bytes: &[u8],
+    width: u16,
+    height: u16,
+    total_frames: u32,
+) -> Result<Option<(u16, u16)>, String> {
+    if total_frames == 0 || width == 0 || height == 0 {
+        return Ok(None);
+    }
+
+    // Sample positions spread across the stream, avoiding the very
+    // first/last frames.
+    let mut sample_indices: Vec<usize> = (1..=ZOOM_SAMPLE_COUNT)
+        .map(|i| {
+            let fraction = i as f64 / (ZOOM_SAMPLE_COUNT as f64 + 1.0);
+            ((total_frames as f64 * fraction) as usize).min(total_frames as usize - 1)
+        })
+        .collect();
+    sample_indices.sort();
+    sample_indices.dedup();
+
+    let (mut reader, _, _) = AviReader::open(Cursor::new(avi_bytes))?;
+    let mut decoder = Decoder::new(width, height);
+    let mut samples: Vec<Vec<u8>> = Vec::new();
+    let mut frame_idx: usize = 0;
+
+    while let Some((tag, payload)) = reader.next_chunk()? {
+        if &tag != b"00dc" && &tag != b"00db" {
+            continue;
+        }
+
+        let frame = decoder
+            .decode(&payload)
+            .map_err(|e| format!("zoom probe decode error at frame {frame_idx}: {e}"))?;
+
+        if sample_indices.contains(&frame_idx) {
+            samples.push(frame.rgba);
+        }
+
+        frame_idx += 1;
+        if frame_idx > sample_indices.last().copied().unwrap_or(0) {
+            break;
+        }
+    }
+
+    let zoom = detect_zoom_content_from_rgba_frames(&samples, width as usize, height as usize);
+    Ok(zoom.and_then(|n| {
+        let base_w = width / (n as u16);
+        let base_h = height / (n as u16);
+        if DOS_RESOLUTIONS
+            .iter()
+            .any(|&(w, h)| w == base_w && h == base_h)
+        {
+            Some((base_w, base_h))
+        } else {
+            None
+        }
+    }))
+}
+
+/// Bytes per pixel for the ZMBV decoder's `bpp` value.
+fn bytes_per_pixel_for_bpp(bpp: u8) -> usize {
+    match bpp {
+        8 => 1,
+        15 | 16 => 2,
+        24 => 3,
+        32 => 4,
+        _ => 4,
+    }
+}
+
+/// Nearest-neighbour downscale of a raw pixel buffer. `src_w`/`src_h`
+/// are the source dimensions, `dst_w`/`dst_h` the desired output
+/// dimensions. `bpp_bytes` is the size of one pixel in bytes.
+fn nearest_neighbor_downscale_raw(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    bpp_bytes: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
+    if dst_w == src_w && dst_h == src_h {
+        return src.to_vec();
+    }
+    let mut dst = Vec::with_capacity(dst_w * dst_h * bpp_bytes);
+    for y in 0..dst_h {
+        let src_y = (y * src_h / dst_h).min(src_h - 1);
+        for x in 0..dst_w {
+            let src_x = (x * src_w / dst_w).min(src_w - 1);
+            let src_off = (src_y * src_w + src_x) * bpp_bytes;
+            dst.extend_from_slice(&src[src_off..src_off + bpp_bytes]);
+        }
+    }
+    dst
+}
+
 /// Slice PCM data into per-frame byte ranges for a specific GOP.
 /// Uses pre-computed `offsets` (shared across all GOPs, computed once).
 /// `frame_start` and `frame_end` are indices into the full video.
@@ -391,8 +537,7 @@ fn slice_audio_for_gop(
     }
 
     let mut slices = Vec::with_capacity(frame_end - frame_start);
-    for i in frame_start..frame_end {
-        let (start, end) = offsets[i];
+    for (start, end) in &offsets[frame_start..frame_end] {
         let byte_start = start * frame_len;
         let byte_end = end * frame_len;
         let slice = pcm_data[byte_start..byte_end].to_vec();
