@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "build:wasm": "cd .. && npx wasm-pack build zmbc-decoder-wasm --target web --out-dir $PWD/zmbc-web-player/pkg",
+    "build:wasm": "cd .. && npx wasm-pack build zmbc-decoder-wasm --dev --target web --out-dir $PWD/zmbc-web-player/pkg",
     "build:wasm-dev": "cd .. && npx wasm-pack build zmbc-decoder-wasm --dev --target web --out-dir $PWD/zmbc-web-player/pkg-dev",
     "build:wasm-encoder": "cd .. && npx wasm-pack build zmbc-web-player/encoder-wasm --target web --out-dir $PWD/zmbc-web-player/pkg-encoder",
     "build:wasm-encoder-dev": "cd .. && npx wasm-pack build zmbc-web-player/encoder-wasm --dev --target web --out-dir $PWD/zmbc-web-player/pkg-encoder-dev",
