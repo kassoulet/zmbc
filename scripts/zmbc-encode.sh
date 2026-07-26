@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# zmbc-encode — batch encode videos to .zmbc (zlib + zstd).
+# zmbc-encode — batch encode videos to .zmbc (zstd + Opus by default, zlib optional).
 #
 # Usage:
 #   scripts/zmbc-encode.sh [options] [<input-file> ...]
@@ -13,16 +13,17 @@
 # argument like `stuff_*.mkv` is glob-expanded by the calling shell, so
 # `scripts/zmbc-encode.sh stuff_*.mkv` triggers the same grouping.
 # Each input file (or group) is encoded with the selected modes/audio
-# codecs + GOP variants:
+# codecs + GOP variants. By default only the modern zstd + Opus track is
+# produced:
+#   avi-zmbc/<stem>-m1.zmbc       (zstd deep-pack, Opus audio, 500-frame GOP)
+#   avi-zmbc/<stem>-m1-kf64.zmbc  (zstd deep-pack, Opus audio, 64-frame GOP) — only with --kfN
+#   avi-zmbc/<stem>-m1-kf128.zmbc (zstd deep-pack, Opus audio, 128-frame GOP) — only with --kfN
+#   avi-zmbc/<stem>-m1-kf256.zmbc (zstd deep-pack, Opus audio, 256-frame GOP) — only with --kfN
+# The legacy zlib + FLAC baseline can still be produced with --legacy-zlib:
 #   avi-zmbc/<stem>-m0.zmbc       (zlib baseline, FLAC audio, 500-frame GOP)
-#   avi-zmbc/<stem>-m1.zmbc       (zstd deep-pack, FLAC audio, 500-frame GOP)
 #   avi-zmbc/<stem>-m0-kf64.zmbc  (zlib baseline, FLAC audio, 64-frame GOP) — only with --kfN
-#   avi-zmbc/<stem>-m1-kf64.zmbc  (zstd deep-pack, FLAC audio, 64-frame GOP) — only with --kfN
 #   avi-zmbc/<stem>-m0-kf128.zmbc (zlib baseline, FLAC audio, 128-frame GOP) — only with --kfN
-#   avi-zmbc/<stem>-m1-kf128.zmbc (zstd deep-pack, FLAC audio, 128-frame GOP) — only with --kfN
 #   avi-zmbc/<stem>-m0-kf256.zmbc (zlib baseline, FLAC audio, 256-frame GOP) — only with --kfN
-#   avi-zmbc/<stem>-m1-kf256.zmbc (zstd deep-pack, FLAC audio, 256-frame GOP) — only with --kfN
-#   avi-zmbc/<stem>-m1-opus.zmbc  (zstd deep-pack, Opus audio @ 160 kbps) — only with --opus
 # The report path is derived from the .zmbc output path by replacing the
 # `.zmbc` extension with `.html`. Use --no-report to skip them, or
 # --report-dir DIR to write all reports into a single folder instead of
@@ -44,10 +45,11 @@
 #   --no-audio         Strip audio track
 #   --no-footer        Omit footer seek index (disables random-access)
 #   --no-report        Skip the per-output HTML report (default: report is ON)
-#   --kfN              Also encode 64/128/256-frame GOP variants (mode 0 + mode 1, 6 extra files per input)
-#   --opus-bitrate N   Opus bitrate in kbps (default: 160, only used with --opus)
+#   --kfN              Also encode 64/128/256-frame GOP variants (3 extra files per input)
+#   --legacy-zlib      Also encode the legacy zlib + FLAC baseline (off by default)
+#   --opus-bitrate N   Opus bitrate in kbps (default: 96)
 #  --zstd-level N          Zstd compression level (0-22, default 19) for zstd
-#   --zlib-level N     Zlib compression level (0-9, default 6) for zlib
+#   --zlib-level N     Zlib compression level (0-9, default 6) for zlib (only with --legacy-zlib)
 #   --max-jobs N, -j N
 #                      Max parallel encoder processes (default: auto = all
 #                      CPU cores). Each zmbc-encoder also internally uses
@@ -219,6 +221,7 @@ NO_AUDIO=""
 NO_FOOTER=""
 ZSTD_LEVEL=""
 ZLIB_LEVEL=""
+LEGACY_ZLIB=0              # default OFF; --legacy-zlib enables mode 0 (zlib+FLAC)
 ENCODE_KF=0                # default OFF; --kfN sets this to 1
 KF_SIZES=(64 128 256)       # GOP sizes for --kfN variants
 OPUS_BITRATE="--opus-bitrate 96"  # default 96 kbps
@@ -242,6 +245,7 @@ while [[ $# -gt 0 ]]; do
         --no-footer) NO_FOOTER="--no-footer"; shift ;;
         --no-report) GENERATE_REPORT=0; shift ;;
         --kfN) ENCODE_KF=1; shift ;;
+        --legacy-zlib) LEGACY_ZLIB=1; shift ;;
         --max-jobs) MAX_JOBS="$2"; shift 2 ;;
         -j) MAX_JOBS="$2"; shift 2 ;;
         -j[0-9]*) MAX_JOBS="${1#-j}"; shift ;;
@@ -263,15 +267,17 @@ Positional arguments (optional):
   Inputs sharing prefix_NNN.ext are auto-grouped — stuff_001 stuff_002
   stuff_003 produces one .zmbc per mode via repeated --from-video (§6.32).
 
-Each input is encoded with two modes × four GOP sizes:
-  avi-zmbc/<stem>-m0.zmbc       (zlib baseline, 500-frame GOP)
-  avi-zmbc/<stem>-m1.zmbc       (zstd deep-pack, 500-frame GOP)
-  avi-zmbc/<stem>-m0-kf64.zmbc  (zlib baseline,  64-frame GOP) — only with --kfN
-  avi-zmbc/<stem>-m1-kf64.zmbc  (zstd deep-pack,  64-frame GOP) — only with --kfN
-  avi-zmbc/<stem>-m0-kf128.zmbc (zlib baseline, 128-frame GOP) — only with --kfN
-  avi-zmbc/<stem>-m1-kf128.zmbc (zstd deep-pack, 128-frame GOP) — only with --kfN
-  avi-zmbc/<stem>-m0-kf256.zmbc (zlib baseline, 256-frame GOP) — only with --kfN
-  avi-zmbc/<stem>-m1-kf256.zmbc (zstd deep-pack, 256-frame GOP) — only with --kfN
+Each input is encoded with zstd + Opus by default:
+  avi-zmbc/<stem>-m1.zmbc       (zstd deep-pack, Opus audio, 500-frame GOP)
+  avi-zmbc/<stem>-m1-kf64.zmbc  (zstd deep-pack, Opus audio,  64-frame GOP) — only with --kfN
+  avi-zmbc/<stem>-m1-kf128.zmbc (zstd deep-pack, Opus audio, 128-frame GOP) — only with --kfN
+  avi-zmbc/<stem>-m1-kf256.zmbc (zstd deep-pack, Opus audio, 256-frame GOP) — only with --kfN
+
+With --legacy-zlib, also produce the zlib + FLAC baseline:
+  avi-zmbc/<stem>-m0.zmbc       (zlib baseline, FLAC audio, 500-frame GOP)
+  avi-zmbc/<stem>-m0-kf64.zmbc  (zlib baseline, FLAC audio,  64-frame GOP) — only with --kfN
+  avi-zmbc/<stem>-m0-kf128.zmbc (zlib baseline, FLAC audio, 128-frame GOP) — only with --kfN
+  avi-zmbc/<stem>-m0-kf256.zmbc (zlib baseline, FLAC audio, 256-frame GOP) — only with --kfN
 
 `verify` reads each .zmbc, walks every block, and checks:
   - whole-stream CRC-32C vs the trailer
@@ -291,8 +297,9 @@ Options:
   --no-audio              Strip audio track
   --no-footer             Omit footer seek index
   --no-report             Skip the per-output HTML report (default: on)
-  --kfN                   Also encode 64/128/256-frame GOP variants (zlib + zstd)
-  --zlib-level N          Zlib compression level (0-9, default 6) for zlib
+  --kfN                   Also encode 64/128/256-frame GOP variants
+  --legacy-zlib           Also encode the legacy zlib + FLAC baseline
+  --zlib-level N          Zlib compression level (0-9, default 6) for zlib (requires --legacy-zlib)
   --max-jobs N, -j N     Max parallel encoder processes (default: auto = all
                           CPU cores). Each zmbc-encoder also internally uses
                           $(nproc)-2 worker threads, so lower values reduce
@@ -741,7 +748,15 @@ for group in "${INPUT_GROUPS[@]}"; do
         echo "=== $stem (${n} files: $(basename "${files[0]}") ... $(basename "${files[-1]}")) ==="
     fi
 
-    for mode in 0 1; do
+    # Default encode set: zstd + Opus. Legacy zlib + FLAC is opt-in
+    # via --legacy-zlib so the default workflow produces the modern
+    # format only.
+    default_modes=(1)
+    if (( LEGACY_ZLIB )); then
+        default_modes=(0 1)
+    fi
+
+    for mode in "${default_modes[@]}"; do
         output="$OUTPUT_DIR/${stem}-m${mode}.zmbc"
         GENERATED_ZMBCS+=("$output")
 
@@ -755,7 +770,11 @@ for group in "${INPUT_GROUPS[@]}"; do
 
     if (( ENCODE_KF )); then
         for kf_size in "${KF_SIZES[@]}"; do
-            for mode in 0 1; do
+            kf_modes=(1)
+            if (( LEGACY_ZLIB )); then
+                kf_modes=(0 1)
+            fi
+            for mode in "${kf_modes[@]}"; do
                 output="$OUTPUT_DIR/${stem}-m${mode}-kf${kf_size}.zmbc"
                 GENERATED_ZMBCS+=("$output")
                 encode_group "$mode" "$output" "--keyframe-interval $kf_size" "${files[@]}" &

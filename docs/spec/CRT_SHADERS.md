@@ -1,9 +1,9 @@
 # Desktop Player CRT Shaders — Design Specification
 
-**Status:** Shipped  
+**Status:** Shipped  `ec0a0ac` (settings panel + tooltips + lazy-init fix)  
 **Date:** 2026-07-25 (draft) → 2026-07-25 (shipped)  
 **Target:** `zmbc-player/` (egui/eframe 0.35 desktop player)  
-**Commit:** `1ab8ad7` (base implementation), subsequent commits for intensity sliders, debug info, overhead sparkline
+**Commits:** `1ab8ad7` (base implementation), `ec0a0ac` (settings panel + tooltips + lazy-init fix)
 
 ---
 
@@ -102,11 +102,11 @@ Each platform preset bundles a specific CRT monitor profile: resolution scaling,
 
 Controls the **fidelity and fineness** of CRT emulation. Higher values render more of the CRT's microscopic structure but cost more GPU instructions.
 
-| Level | Value | Visual effect | GPU cost |
+| Level | Factor | Shader layers active | GPU cost estimate |
 |---|---|---|---|
-| Low | 0.0–0.3 | Broad scanlines only, no mask pattern | ~10 instructions |
-| Medium | 0.3–0.7 | Phosphor mask visible, slight convergence offset, dot pattern grids | ~30 instructions |
-| High | 0.7–1.0 | Full per-subpixel mask, RGB channel offsets, phosphor decay glow, aperture grille wires | ~60 instructions |
+| Low | 0.3 | 4 (scanlines + noise + flicker + vignette) | ~5% overhead |
+| Medium | 0.6 | 7 (+ chromatic aberration + bloom + phosphor mask) | ~10% overhead |
+| High | 1.0 | 10 (all layers: full mask + composite artifacts + warp + color drift) | ~15% overhead |
 
 **Per-platform mapping:**
 
@@ -120,26 +120,23 @@ Controls the **fidelity and fineness** of CRT emulation. Higher values render mo
 
 Controls **age-related degradation and signal imperfections**. Higher values make the picture look more "lived-in."
 
-| Level | Value | Effects |
+| Level | Factor | Effects |
 |---|---|---|
-| Low | 0.0–0.3 | Subtle noise, mild vignette, slight flicker |
-| Medium | 0.3–0.7 | Colour drift, visible interference lines, ghosting (5–10% afterimage), bloom on bright areas |
-| High | 0.7–1.0 | Screen burn-in (persistent UI shadows), geometry distortion (barrel/pincushion), severe noise, sparkle interference, chromatic aberration |
+| Low | 0.2 | Subtle noise, mild vignette, slight flicker |
+| Medium | 0.5 | Colour drift, moderate noise, flicker, geometry warp |
+| High | 1.0 | Heavy noise, strong geometry distortion, severe color drift, strong vignette, chromatic aberration |
 
-**Destruction effect catalog** (each with intensity keyed to destruction level):
+**Destruction effect catalog** (each with intensity keyed to destruction level × per-effect slider):
 
-| Effect | Description | Min | Max |
+| Effect | Description | Min slider | Max slider |
 |---|---|---|---|
-| `vignette` | Darken corners (CRT shadow mask curvature) | 0.1 | 0.5 |
-| `noise` | White/gaussian noise overlay | 0.0 | 0.08 |
-| `flicker` | 50/60 Hz brightness oscillation | 0.0 | 0.12 |
-| `ghosting` | Frame-to-frame afterimage (phosphor persistence) | 0.0 | 0.25 |
-| `bloom` | Bright pixel spread into neighbours | 0.0 | 8px radius |
-| `burn_in` | Static UI element shadows | 0.0 | 0.3 alpha |
-| `color_drift` | Per-channel gain offset (R/G/B) | 0.0 | ±0.15 |
-| `interference` | Horizontal bars / herringbone pattern | 0.0 | 0.1 |
-| `geometry` | Barrel/pincushion distortion | 0.0 | 0.04 |
-| `chromatic_aberration` | Per-channel UV offset | 0.0 | 2px |
+| `vignette` | Darken corners (CRT shadow mask curvature) | 0.0 | 1.0 |
+| `noise` | White/gaussian noise overlay | 0.0 | 1.0 |
+| `flicker` | 50/60 Hz brightness oscillation | 0.0 | 1.0 |
+| `bloom` | Bright pixel spread into neighbours | 0.0 | 1.0 |
+| `color_drift` | Per-channel gain offset (R/G/B) | 0.0 | 1.0 |
+| `geometry` | Barrel/pincushion distortion | 0.0 | 1.0 |
+| `chromatic_aberration` | Per-channel UV offset | 0.0 | 1.0 |
 
 ---
 
@@ -152,9 +149,9 @@ Controls **age-related degradation and signal imperfections**. Higher values mak
 | `C` | Cycle CRT platform preset: `off → msdos → amiga → c64 → off` |
 | `X` | Cycle details level: `low → medium → high` (only when CRT is active) |
 | `Z` | Cycle destruction level: `low → medium → high` (only when CRT is active) |
-| `V` | Toggle CRT intensity settings panel (per-effect sliders) |
-| `F1` | Debug dashboard (includes CRT preset / details / destruction / FPS impact) |
-| `Ctrl+D` | Stats-for-nerds overlay (includes CRT GPU overhead sparkline) |
+| `V` | Toggle CRT effect settings panel (GUI with platform buttons, sliders, toggles) |
+| `F1` | Debug dashboard (includes CRT status: platform, details, destruction, renderer state, layers, GPU overhead) |
+| `Ctrl+D` | Stats-for-nerds overlay (includes amber CRT GPU overhead sparkline) |
 
 ### 4.2 OSD display
 
@@ -164,57 +161,110 @@ Appended to the existing OSD overlay (`render_osd` in `ui.rs`) when CRT is activ
 CRT: msdos  details=high  destruction=low
 ```
 
-### 4.3 Intensity settings panel (`V` key)
+### 4.3 Effect settings panel (`V` key)
 
-Press **`V`** to open a floating panel with labeled sliders for each of the 10 composable
-CRT effects. Each slider ranges 0.0–1.0 and **multiplies** the effect's intensity within
-the current preset's details/destruction level:
+Press **`V`** to open a floating modal panel (380px wide, centred, non-resizable) with six visual sections:
 
-```
-effective_strength = u_details * per_effect_slider
-```
+**① Master On/Off toggle** — Two `selectable_label` buttons side-by-side:
 
-| Effect | Slider default | Description |
+| Button | State | Tooltip |
 |---|---|---|
-| `Scanline strength` | 1.0 | Dark line visibility between rows |
-| `Bloom strength` | 1.0 | Bright pixel spread into neighbours |
-| `Noise strength` | 1.0 | White/gaussian noise overlay |
-| `Flicker strength` | 1.0 | 50/60 Hz brightness oscillation |
-| `Vignette strength` | 1.0 | Corner darkening (shadow mask curvature) |
-| `Chromatic aberration` | 1.0 | Per-channel UV offset (red/blue shift) |
-| `Phosphor mask strength` | 1.0 | Dot/slot/aperture mask visibility |
-| `Warp strength` | 1.0 | Barrel/pincushion geometry distortion |
-| `Colour drift strength` | 1.0 | Per-channel gain offset (R/G/B) |
-| `Composite artifacts` | 1.0 | C64 chroma artefacts, dot crawl, rainbowing |
+| ⚫ Off | Gray when off | "Disable all CRT effects… nearest-neighbour pixel rendering, no post-processing" |
+| 🟢 On | Green when active | "Enable CRT shader post-processing… scanlines, bloom, noise, and other CRT emulation effects" |
 
-A **"Reset all"** button restores all sliders to 1.0. The panel includes a quick
-reference showing the current platform, details, and destruction level. When CRT is off,
-the panel displays "CRT is off — press C to enable."
+Clicking On sets platform to MsDos. Clicking Off sets platform to Off.
+
+**② Platform quick-select** — Radio-style buttons with ○/● indicators:
+
+| Button | Selected color | Tooltip |
+|---|---|---|
+| ○ msdos | Blue (#6EBEF0) | "IBM PC VGA monitor (640×480). 31 kHz horizontal scan. 0.28 mm dot triad shadow mask. Thin scanlines, sharp RGBHV signal." |
+| ○ amiga | Blue (#6EBEF0) | "Commodore 1084S RGB monitor (320×256/640×512). 15 kHz scan. 0.4 mm slot mask. Clean lines, PAL 50 Hz, slight composite artefacts on S-Video." |
+| ○ c64 | Blue (#6EBEF0) | "Commodore 1702 composite monitor (320×200). 15 kHz scan. 0.6 mm coarse slot mask. Thick soft scanlines, strong chroma artifacts, RF noise." |
+
+When CRT is off, all platform buttons dim to gray.
+
+**③ Details & Wear level selectors** — Two rows of `selectable_label` buttons:
+
+| Row | Selected color | Button tooltips |
+|---|---|---|
+| **Details:** (green) | #78C878 | Low: "Broad scanlines only — 4 active shader layers. Minimal GPU impact (~5% overhead)…" |
+| | | Medium: "Adds visible phosphor mask pattern, bloom, and chromatic aberration — 7 active layers…" |
+| | | High: "Full per-subpixel shadow mask, phosphor glow, composite artifacts, and all 10 shader layers…" |
+| **Wear:** (amber) | #DCA050 | Low: "Subtle noise and vignette only — 2 degradation effects…" |
+| | | Medium: "Adds colour drift, moderate noise, flicker, and geometry warp — 5 effects…" |
+| | | High: "Full degradation: screen burn-in, severe geometry distortion, heavy noise… all 7 wear effects…" |
+
+**④ Platform info card** — Shown below the selectors when CRT is active. Displays monitor specs for the current platform:
+
+| Platform | Info card text |
+|---|---|
+| MsDos | `VGA 640×480 · 31 kHz · 0.28 mm dot triad` |
+| Amiga | `1084S · 15 kHz · 0.4 mm slot mask · PAL` |
+| C64 | `1702 · 15 kHz · 0.6 mm slot · composite` |
+
+Hover tooltip on the info card gives additional hardware context.
+
+**⑤ Grouped per-effect intensity sliders** — 10 effects in 3 visual categories, each with a toggle button (○/●) and a 0.0–1.0 slider:
+
+```
+🖥 DISPLAY  — "Core display-structure effects… scanline pattern, phosphor glow, RGB shadow/slot mask"
+  ○/● Scanline     ████████████░░░ 100%
+  ○/● Bloom        ███████████████ 100%
+  ○/● Phosphor     ████████████░░░ 100%
+
+📡 SIGNAL  — "Signal-path effects… analogue noise, refresh flicker, chroma separation errors, composite artifacts"
+  ○/● Noise        ████████████░░░ 100%
+  ○/● Flicker      ████████████░░░ 100%
+  ○/● Chromatic    ███████████████ 100%
+  ○/● Artifacts    ████████████░░░ 100%
+
+🔧 DEGRADATION  — "Age-and-wear effects… phosphor burn, geometry drift, capacitor ageing, electron gun misalignment"
+  ○/● Vignette     ████████████░░░ 100%
+  ○/● Warp         ███████████████ 100%
+  ○/● Color Drift  ████████████░░░ 100%
+```
+
+Each toggle toggles the slider between 0.0 (○, gray) and 1.0 (●, green). Sliders show the percentage in the label. Every effect has a hover tooltip explaining what it simulates.
+
+**⑥ Action buttons** — Bottom row:
+
+| Button | Action |
+|---|---|
+| ↺ Reset all | Restores all 10 intensity sliders to 1.0 |
+| ⏻ Toggle Off | Sets platform to Off and closes effect rendering |
+| — | Keyboard hint: `V = toggle panel · C/X/Z = cycle presets` |
+
+**State sync:** When any control changes, the panel immediately locks the `Arc<Mutex<>>` and syncs the platform, details, destruction, and intensities to the GPU renderer.
 
 ### 4.4 Debug dashboard (F1)
 
 The debug dashboard (`render_debug` in `ui.rs`) includes a CRT info section when active:
 
 ```
-CRT: msdos  details=high  destruction=low  intensities={scanline:1.0, bloom:0.7, ...}
+── CRT Shader ──
+🟢 ACTIVE        or  ⚫ off (C)
+Platform:         msdos
+Details:          high  (100%)
+Destruction:      low  (20%)
+Renderer:         initialised  (or "lazy (first C key)" before first GL pass)
+Layers:           + full mask + composite-artifacts (all 10 layers)
+GPU overhead:     ~15% of 16.7 ms budget  (decode 1.2 ms)
+C=cycle platform  X=details  Z=destruction
 ```
-
-This is shown alongside the existing per-GOP stats, decode times, and cache hit rates.
 
 ### 4.5 Stats-for-nerds overlay (`Ctrl+D`)
 
-The stats-for-nerds overlay includes an amber **CRT GPU** sparkline showing the estimated
-GPU overhead (0%, 5%, 10%, or 15% depending on details level). The sparkline maxes out
-at 20% so the 0–15% data range uses the full vertical space:
+The stats-for-nerds overlay includes an amber **CRT GPU** sparkline showing the estimated GPU overhead. The sparkline uses a 20% max ceiling to give the 0–15% data range good vertical resolution:
 
-| Details | Overhead estimate |
-|---|---|
-| Off | 0% (gray) |
-| Low | ~5% (amber) |
-| Medium | ~10% (amber) |
-| High | ~15% (amber) |
+| CRT state | Sparkline color | Overhead estimate |
+|---|---|---|
+| Off | Gray (#505050) | 0% |
+| Low details | Amber (#F0A03C) | ~5% |
+| Medium details | Amber (#F0A03C) | ~10% |
+| High details | Amber (#F0A03C) | ~15% |
 
-Min overhead is 0%; max overhead is 20% (scale ceiling)
+The sparkline window matches `TIMING_WINDOW` (120 samples). Data is recorded after every `advance()`, `retreat()`, `seek_to()`, and `loop_wrap()` via `record_crt_overhead()`.
 
 ---
 
@@ -224,185 +274,29 @@ Min overhead is 0%; max overhead is 20% (scale ceiling)
 
 Each platform preset is built from composable layers rather than monolithic shaders:
 
-```
+```glsl
 Fragment shader execution order:
   1. Nearest-neighbour texture sample (video)
-  2. Chromatic aberration offset (per-RGB channel UV offset)
-  3. Gaussian noise overlay
-  4. Interference pattern (bars, herringbone)
-  5. Bloom (bright pixel spread)
-  6. Scanline pattern (thickness, spacing per platform)
-  7. Phosphor mask (dot triad / slot / aperture grille)
-  8. Phosphor decay / ghosting (frame-accumulated afterimage)
-  9. Colour drift (per-channel gain)
-  10. Burn-in overlay (static texture from frame-accumulation)
-  11. Vignette
-  12. Geometry distortion (barrel/pincushion UV warp)
-  13. Dither / banding (composite signal emulation for C64)
+  2. Geometry warp (barrel/pincushion UV warp)         ← gated by slider
+  3. Chromatic aberration offset (per-RGB channel)     ← gated by details ≥ medium + slider
+  4. Bloom (bright pixel spread)                       ← gated by details ≥ medium + slider
+  5. Composite artifacts (dot crawl, C64 only)         ← gated by platform=C64 + slider
+  6. Colour drift (per-channel gain)                   ← gated by slider
+  7. Scanline pattern (thickness, spacing per platform)← gated by slider
+  8. Phosphor mask (dot triad / slot / aperture)       ← gated by details ≥ medium + slider
+  9. Gaussian noise overlay                            ← gated by slider
+  10. Flicker (50/60 Hz oscillation)                   ← gated by slider
+  11. Vignette (corner darkening)                      ← gated by slider
 ```
 
-Each layer is **gated by uniforms** for the details and destruction levels:
+Each layer after step 1 is **gated by per-effect intensity sliders (`u_*_strength`)** and optionally by `DETAILS_MEDIUM || DETAILS_HIGH` preprocessor defines. The major structural differences (platform-specific mask types) are resolved at compile time via `#define` constants.
 
-```glsl
-uniform float u_details;      // 0.0–1.0
-uniform float u_destruction;  // 0.0–1.0
-uniform float u_platform;     // 0 = msdos, 1 = amiga, 2 = c64
-uniform float u_time;         // seconds (for noise, flicker animation)
-uniform sampler2D u_texture;  // video frame
-uniform vec2 u_resolution;    // viewport size
-```
+### 5.2 Compile-time shader variants
 
-Layers with thresholds:
-
-| Layer | Details gate | Destruction gate |
-|---|---|---|
-| Chromatic aberration | ≥ low | ≥ medium |
-| Noise | — | ≥ low |
-| Interference | — | ≥ medium |
-| Bloom | ≥ medium | ≥ low |
-| Scanlines | ≥ low | — |
-| Phosphor mask | ≥ medium | — |
-| Ghosting | — | ≥ low |
-| Colour drift | — | ≥ low |
-| Burn-in | — | ≥ high |
-| Vignette | — | ≥ low |
-| Geometry | — | ≥ medium |
-| Composite artifacts | platform=c64 | — |
-
-### 5.2 Platform parameters
-
-Each platform defines a set of constants used across all layers:
-
-```glsl
-// Per-platform uniforms (set once per frame from Rust code)
-struct PlatformParams {
-    float scanline_thickness;  // in pixels
-    float scanline_spacing;    // rows between dark lines
-    float scanline_softness;   // gaussian blur radius of scanline
-    float dot_pitch;           // mask pattern wavelength in pixels
-    float mask_type;           // 0=dot, 1=slot, 2=aperture
-    float composite_blend;     // 0=RGB direct, 1=full composite emulation
-    float chroma_delay;        // subcarrier phase offset for dot crawl
-    float flicker_hz;          // 50 or 60
-};
-```
-
-| Parameter | MS-DOS | Amiga | C64 |
-|---|---|---|---|
-| `scanline_thickness` | 0.6 | 0.8 | 1.5 |
-| `scanline_spacing` | 2.0 | 2.0 | 2.0 |
-| `scanline_softness` | 0.3 | 0.5 | 1.0 |
-| `dot_pitch` | 3.0 | 4.0 | 5.0 |
-| `mask_type` | 0 (dot) | 1 (slot) | 1 (slot, coarse) |
-| `composite_blend` | 0.0 | 0.0–0.3 (variable) | 0.8–1.0 |
-| `chroma_delay` | 0.0 | 0.0 | 1.2 |
-| `flicker_hz` | 60.0 | 50.0 | 60.0 |
-
-### 5.3 Multi-pass rendering (optional)
-
-For destruction ≥ high, the ghosting and burn-in effects require frame-to-frame state:
-
-```
-                  ┌──────────────────────┐
-    frame N ─────→│  CRT post-process    │────→ output
-                  │  - phosphor mask     │
-                  │  - scanlines         │
-                  │  - chromatic ab.     │
-                  │  - geometry          │
-                  └────────┬─────────────┘
-                           │
-                           ▼
-                  ┌──────────────────────┐
-                  │  Frame accumulator   │  ← NEW (two FBOs)
-                  │  - ghost: α-blend    │
-                  │    frame N into       │
-                  │    accumulator at     │
-                  │    (1-α) rate        │
-                  │  - burn-in: max()    │
-                  │    accumulator with   │
-                  │    frame N           │
-                  └────────┬─────────────┘
-                           │
-                           ▼
-                  ┌──────────────────────┐
-                  │  Accumulator read    │
-                  │  back for next frame │
-                  └──────────────────────┘
-```
-
-The frame accumulator is a **separate off-screen FBO** with the same size as the video texture. It persists across frames (not recreated each frame) and implements:
-
-- **Ghosting**: `acc = lerp(acc, frame, ghost_factor)` where `ghost_factor` is 0.05–0.25 depending on destruction level
-- **Burn-in**: `acc = max(acc, frame)` — only increases, never decreases (burn-in is permanent during a session; reset on preset change)
-
-This requires the CRT renderer to have persistent GPU state across frames and a way to read back the accumulated texture for the next frame's render.
-
----
-
-## 6. Implementation Plan
-
-### 6.1 New file: `zmbc-player/src/crt.rs`
-
-```rust
-/// Platform target preset.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum CrtPlatform { Off, MsDos, Amiga, C64 }
-
-/// Detail level — controls mask precision, scanline sharpness, convergence
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum CrtDetails { Low, Medium, High }
-
-/// Destruction level — controls wear, noise, interference
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum CrtDestruction { Low, Medium, High }
-
-/// Full CRT renderer state
-pub(crate) struct CrtRenderer {
-    platform: CrtPlatform,
-    details: CrtDetails,
-    destruction: CrtDestruction,
-
-    // GL resources
-    programs: CrtPrograms,          // one program per platform × details combo
-    vao: glow::VertexArray,
-    vbo: glow::Buffer,
-
-    // Frame accumulator for ghosting + burn-in
-    accum_fbo: Option<glow::Framebuffer>,
-    accum_tex: Option<glow::Texture>,
-    frame_count: u64,
-}
-```
-
-**Methods:**
-- `CrtRenderer::new(gl)` — compile all shaders, create VAO/VBO
-- `CrtRenderer::paint(gl, rect, texture_id)` — execute shader pipeline
-- `CrtRenderer::destroy(gl)` — cleanup
-- `CrtRenderer::set_platform(...)`, `set_details(...)`, `set_destruction(...)` — update state
-- `CrtRenderer::cycle_platform()` → return next platform
-- `CrtRenderer::cycle_details()` → return next details level
-- `CrtRenderer::cycle_destruction()` → return next destruction level
-
-### 6.2 Shader programs compiled at init
-
-| Program | Platform | Details | Description |
-|---|---|---|---|
-| P1 | MsDos | Low | Scanlines only |
-| P2 | MsDos | Medium | Scanlines + dot mask |
-| P3 | MsDos | High | Full subpixel dot triad + convergence + bloom |
-| P4 | Amiga | Low | Scanlines only |
-| P5 | Amiga | Medium | Scanlines + slot mask |
-| P6 | Amiga | High | Full slot mask + grille + phosphor glow |
-| P7 | C64 | Low | Thick scanlines + noise |
-| P8 | C64 | Medium | Composite emulation + chroma artifacts + dot crawl |
-| P9 | C64 | High | Full composite chain + notch filter + rainbowing |
-
-That's 9 programs + the off/passthrough path. Programs share the same vertex shader; only the fragment shader changes. Shader compilation is done once at startup (~1ms each).
-
-To reduce the combinatorial explosion, fragment shaders can use `#define` constants compiled at runtime via `glShaderSource` with a dynamically-prefixed header:
+Rather than 9 separate fragment shader sources, a single `CRT_FRAGMENT` string is parameterised by prepending a `#define` header before compilation. The Rust code compiles 9 programs at init (3 platforms × 3 details levels) and caches them in a `HashMap<ShaderKey, glow::Program>`.
 
 ```c
-// Header prepended before the shared fragment body
+// Header prepended before the shared fragment body (built by build_fragment_source)
 #version 330 core
 #define PLATFORM_MSDOS  1   // set by Rust: 0|1
 #define PLATFORM_AMIGA  0
@@ -412,115 +306,73 @@ To reduce the combinatorial explosion, fragment shaders can use `#define` consta
 #define DETAILS_HIGH    0
 ```
 
-This way only 1 fragment shader source is maintained; the 9 variants are generated by prepending the appropriate `#define` header. The Rust side selects the cached `glow::Program` based on the current platform × details key — no runtime branching in the shader for the major structural differences.
+The active program is selected at paint time via the current `(platform, details)` key. Destruction effects and per-effect sliders are uniforms — they share the same program and just adjust `u_destruction` / `u_*_strength`.
 
-Destruction effects (noise, flicker, ghosting, etc.) are controlled via uniforms — they share the same program and just adjust `u_destruction`.
+### 5.3 Platform parameters (compile-time constants)
 
-### 6.3 GLSL fragment structure
+| Parameter | MS-DOS | Amiga | C64 |
+|---|---|---|---|
+| `scanline_thickness` | 0.6 | 0.8 | 1.5 |
+| `scanline_softness` | 0.3 | 0.5 | 1.0 |
+| `dot_pitch` | 3.0 | 4.0 | 5.0 |
+| `mask_type` | Dot triad | Slot mask | Slot mask (coarse) |
+| `composite_blend` | 0.0 | 0.0 | 0.8 + 0.2 × u_details |
+| `flicker_hz` | 60.0 | 50.0 | 60.0 |
+
+### 5.4 Uniforms set per frame
 
 ```glsl
-#version 330 core
-// --- platform defines (prepended by Rust) ---
-// #define PLATFORM_MSDOS  1
-// #define PLATFORM_AMIGA  0
-// #define PLATFORM_C64    0
-// #define DETAILS_LOW     0
-// #define DETAILS_MEDIUM  1
-// #define DETAILS_HIGH    0
+uniform sampler2D u_texture;        // video frame (texture unit 0)
+uniform vec2 u_resolution;          // viewport size in pixels
+uniform float u_time;               // seconds since renderer init (for noise, flicker animation)
+uniform float u_details;            // 0.0–1.0 (details.factor())
+uniform float u_destruction;        // 0.0–1.0 (destruction.factor())
 
-in vec2 v_uv;
-out vec4 outColor;
-
-uniform sampler2D u_texture;
-uniform vec2 u_resolution;
-uniform float u_time;
-uniform float u_destruction;  // 0.0–1.0
-
-// Platform parameters (set per-frame from Rust)
-uniform float u_scanline_thickness;
-uniform float u_scanline_spacing;
-uniform float u_scanline_softness;
-uniform float u_dot_pitch;
-uniform float u_flicker_hz;
-
-// --- layer functions ---
-
-vec4 apply_chromatic_aberration(vec2 uv, float strength) { ... }
-vec4 apply_bloom(sampler2D tex, vec2 uv, float strength) { ... }
-vec4 apply_scanlines(vec4 color, vec2 pos, ...) { ... }
-vec4 apply_phosphor_mask(vec4 color, vec2 pos, ...) { ... }
-vec4 apply_noise(vec4 color, vec2 pos, float strength) { ... }
-vec4 apply_flicker(vec4 color, float strength) { ... }
-vec4 apply_vignette(vec4 color, vec2 uv, float strength) { ... }
-vec4 apply_composite_artifacts(vec4 color, vec2 pos, ...) { ... }
-vec2 apply_geometry_warp(vec2 uv, float strength) { ... }
-
-void main() {
-    // Step 1: warp UV for geometry distortion
-    vec2 uv = apply_geometry_warp(v_uv, u_destruction);
-
-    // Step 2: chromatic aberration (pre-sample)
-    #if DETAILS_HIGH
-        vec4 ca = apply_chromatic_aberration(uv, u_destruction);
-    #else
-        vec4 ca = texture(u_texture, uv);
-    #endif
-
-    vec4 color = ca;
-
-    // Step 3: bloom (pre-scanline)
-    #if DETAILS_MEDIUM || DETAILS_HIGH
-        color = apply_bloom(u_texture, uv, u_destruction);
-    #endif
-
-    // Step 4: composite artifacts (C64 only)
-    #if PLATFORM_C64
-        color = apply_composite_artifacts(color, gl_FragCoord.xy, ...);
-    #endif
-
-    // Step 5: scanlines (always on when CRT active)
-    color = apply_scanlines(color, gl_FragCoord.xy, ...);
-
-    // Step 6: phosphor mask
-    #if DETAILS_MEDIUM || DETAILS_HIGH
-        color = apply_phosphor_mask(color, gl_FragCoord.xy, ...);
-    #endif
-
-    // Step 7: noise
-    color = apply_noise(color, gl_FragCoord.xy, u_destruction);
-
-    // Step 8: flicker
-    color = apply_flicker(color, u_destruction);
-
-    // Step 9: vignette
-    color = apply_vignette(color, uv, u_destruction);
-
-    outColor = color;
-}
+// Per-effect intensity multipliers from CrtIntensities (set via settings panel)
+uniform float u_scanline_strength;
+uniform float u_bloom_strength;
+uniform float u_noise_strength;
+uniform float u_flicker_strength;
+uniform float u_vignette_strength;
+uniform float u_chromatic_strength;
+uniform float u_phosphor_strength;
+uniform float u_warp_strength;
+uniform float u_color_drift;
+uniform float u_artifact_strength;
 ```
 
-### 6.4 Frame accumulator for ghosting + burn-in
+### 5.5 Multi-pass rendering (not yet shipped)
 
-Ghosting and burn-in require a persistent off-screen FBO that accumulates frame history. This is implemented with **two ping-pong FBOs** (read/write swap each frame) for simplicity, plus a `glow::Texture` binding the accumulator state.
+The frame accumulator for ghosting and burn-in (§6.4 of the original draft) requires two ping-pong FBOs and a persistent `accum_tex`. This feature is **deferred** — the initial ship covers all single-pass effects (scanlines, mask, noise, flicker, vignette, chromatic aberration, bloom, warp, color drift, composite artifacts). Ghosting and burn-in will be added in a follow-up.
 
-```
-Frame N:
-  1. Render video → CRT shader → output
-  2. Blend output into accum_tex: accum = mix(accum, output, ghost_alpha)
-  3. For burn-in: accum = max(accum, output)
-  4. Read from accum_tex for frame N+1's ghost/blend
-```
+---
 
-The accum_tex is initialized to black at startup and on platform preset change. It should match the video texture dimensions; when multi-resolution GOPs change dimensions, the accum_tex must be recreated.
+## 6. Implementation
 
-### 6.5 Integration with `PlayerApp`
+### 6.1 New file: `zmbc-player/src/crt.rs`
+
+Defines:
+
+- `CrtPlatform` enum (`Off`, `MsDos`, `Amiga`, `C64`) with `cycle()` and `label()` methods
+- `CrtDetails` enum (`Low`, `Medium`, `High`) with `cycle()`, `label()`, `factor()` methods
+- `CrtDestruction` enum (`Low`, `Medium`, `High`) with `cycle()`, `label()`, `factor()` methods
+- `CrtIntensities` struct (10 `f32` fields, one per effect) with `Default` (all 1.0)
+- `CrtRenderer` struct — holds `HashMap<ShaderKey, glow::Program>`, VAO/VBO, current state
+- `CrtRenderer::new(gl)` — compiles all 9 shader variants + sets up fullscreen quad geometry
+- `CrtRenderer::paint(gl, rect, native_tex)` — GL state save/restore, sets viewport, binds texture, sets all uniforms, draws 6-vertex fullscreen quad
+- `build_crt_callback(clip_rect, crt_arc, texture_id)` → `Option<egui::PaintCallback>` — wraps the renderer in egui's callback system with lazy init
+
+### 6.2 Integration with `PlayerApp`
 
 ```rust
 pub(crate) struct PlayerApp {
     // ... existing fields ...
-    /// CRT renderer (lazily created on first use via PaintCallback).
-    /// Inner `None` = not yet initialised; `Some(...)` = ready.
-    pub(crate) crt: Arc<Mutex<Option<CrtRenderer>>>,
+
+    /// CRT renderer (lazily created on first GL callback).
+    /// Tuple: (requested_platform, Option<renderer>).
+    /// The tuple ensures the keyboard handler can always sync
+    /// the requested platform, even before lazy init.
+    pub(crate) crt: Arc<Mutex<(CrtPlatform, Option<CrtRenderer>)>>,
     pub(crate) crt_platform: CrtPlatform,
     pub(crate) crt_details: CrtDetails,
     pub(crate) crt_destruction: CrtDestruction,
@@ -529,97 +381,86 @@ pub(crate) struct PlayerApp {
     /// V-key toggle for the settings panel.
     pub(crate) crt_settings_open: bool,
 }
-
-/// Per-effect intensity multipliers.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CrtIntensities {
-    pub scanline_strength: f32,
-    pub bloom_strength: f32,
-    pub noise_strength: f32,
-    pub flicker_strength: f32,
-    pub vignette_strength: f32,
-    pub chromatic_aberration_strength: f32,
-    pub phosphor_mask_strength: f32,
-    pub warp_strength: f32,
-    pub color_drift_strength: f32,
-    pub composite_artifacts_strength: f32,
-}
 ```
 
-The CRT renderer is wrapped in `Arc<Mutex<Option<...>>>` so the `egui_glow::CallbackFn`
-closure (which runs on the glow thread) can access it without lifetime conflicts. It is
-lazily initialised — `Some(CrtRenderer)` is created on the first `C` keypress that enables
-CRT, not at player startup.
+**Key design choices:**
 
-### 6.6 Keyboard handling (main.rs)
+- **Tuple-based lazy init** (`(CrtPlatform, Option<CrtRenderer>)` instead of `Option<CrtRenderer>`): The keyboard handler always writes `guard.0 = self.crt_platform` even when the renderer doesn't exist yet. When the `PaintCallback` fires for the first time, lazy init reads `guard.0` and creates the renderer with the correct platform — meaning `C` works on the first press, not the second.
+
+- **Two-stage sync:** The keyboard handler writes to `guard.0` + if-renderer-exists-sync immediately. The settings panel's sync block also updates `guard.0` + all renderer state in one atomic section.
+
+- **`Arc<Mutex<>>`** because the `Painter` callback runs on the glow thread while the keyboard handler and settings panel run on the UI thread.
+
+### 6.3 Keyboard handling (app.rs)
 
 ```rust
-'C' => {
+// C — cycle platform
+if i.key_pressed(egui::Key::C) {
     self.crt_platform = self.crt_platform.cycle();
-    if let Some(ref mut crt) = self.crt {
-        crt.set_platform(self.crt_platform);
+    if let Ok(mut guard) = self.crt.lock() {
+        guard.0 = self.crt_platform; // Always sync requested platform
+        if let Some(ref mut crt) = guard.1 {
+            crt.platform = self.crt_platform;
+            crt.intensities = self.crt_intensities;
+        }
     }
 }
-'X' if self.crt_platform != CrtPlatform::Off => {
+
+// X — cycle details (only when CRT is not Off)
+if self.crt_platform != CrtPlatform::Off && i.key_pressed(egui::Key::X) {
     self.crt_details = self.crt_details.cycle();
-    if let Some(ref mut crt) = self.crt {
-        crt.set_details(self.crt_details);
+    if let Ok(mut guard) = self.crt.lock() {
+        if let Some(ref mut crt) = guard.1 {
+            crt.details = self.crt_details;
+        }
     }
 }
-'Z' if self.crt_platform != CrtPlatform::Off => {
+
+// Z — cycle destruction (only when CRT is not Off)
+if self.crt_platform != CrtPlatform::Off && i.key_pressed(egui::Key::Z) {
     self.crt_destruction = self.crt_destruction.cycle();
-    if let Some(ref mut crt) = self.crt {
-        crt.set_destruction(self.crt_destruction);
+    // ... sync to renderer ...
+}
+
+// V — toggle settings panel
+if i.key_pressed(egui::Key::V) {
+    self.crt_settings_open = !self.crt_settings_open;
+}
+```
+
+### 6.4 PaintCallback integration (app.rs)
+
+```rust
+// Inside CentralPanel, after the video image widget:
+if self.crt_platform != CrtPlatform::Off {
+    if let Some(callback) =
+        crate::crt::build_crt_callback(resp.rect, &self.crt, tex.id())
+    {
+        ui.painter().add(egui::Shape::Callback(callback));
     }
 }
 ```
 
-### 6.7 OSD display (ui.rs)
+The `build_crt_callback` creates a fresh `PaintCallback` each frame (lightweight, just a rect + Arc'd closure). The closure lazily initialises the `CrtRenderer` on first invocation using the glow context from `painter.gl()`.
 
-```
-CRT: msdos  details=high  destruction=low
-```
+### 6.5 Shader compilation
 
-Added to `render_osd()` when `crt_platform != Off`, on a new line after the audio line.
+- Vertex shader: Compiles once, shared by all programs
+- Fragment shader: Compiled 9 times (3 platforms × 3 details), each with a unique `#define` header
+- All programs compiled at `CrtRenderer::new()` — panics on compile/link error with GL info log
+- Programs cached in `HashMap<ShaderKey, glow::Program>` — O(1) lookup at paint time
 
-### 6.8 `print_usage()` update (main.rs)
+### 6.6 OpenGL state management
 
-```
-  C            cycle CRT platform (off / msdos / amiga / c64)
-  X            cycle CRT details level (low / medium / high)
-  Z            cycle CRT destruction level (low / medium / high)
-  V            toggle CRT intensity settings panel (per-effect sliders)
-```
-
-### 6.9 Intensity settings panel (`render_crt_settings` in ui.rs)
-
-Press `V` to toggle the CRT intensity settings panel. Implemented via a custom
-`render_crt_settings()` method on `PlayerApp` that renders 10 labeled sliders
-using a local `macro_rules! intensity_slider` helper. The panel includes:
-
-- 10 `egui::Slider::new(...)` controls (range 0.0–1.0, step 0.01)
-- A "Reset all" button that restores `CrtIntensities::default()`
-- A quick-ref showing current platform, details, destruction level
-- An "inactive" message when CRT is off
-- Sync to GPU renderer via `self.crt.lock()` when any slider changes
-
-### 6.10 Debug dashboard CRT info
-
-The `render_debug` method in `ui.rs` appends a CRT status line when `crt_platform != Off`:
-
-```
-CRT: msdos  details=high  destruction=low  FPS impact: ~10%
-```
-
-### 6.11 Stats-for-nerds CRT overhead sparkline
-
-The `render_stats_for_nerds` method in `ui.rs` draws an amber sparkline labeled "CRT GPU"
-next to the existing decode-time and audio-buffer sparklines. The data comes from
-`crt_overhead_history: VecDeque<f64>` on `PlayerApp`, recorded via `record_crt_overhead()`
-after each `advance()`, `retreat()`, `seek_to()`, and `loop_wrap()`.
-
-The sparkline maxes out at 20% so the 5%/10%/15% estimate tiers fill the vertical range
-readably. When CRT is off (0%), the sparkline draws gray instead of amber.
+The `paint()` method:
+1. Returns immediately if `platform == Off`
+2. Looks up the shader program by `(platform, details)` key
+3. Saves `GL_BLEND`, `GL_SCISSOR_TEST`, `GL_DEPTH_TEST` state
+4. Sets viewport to the video quad's pixel rect
+5. Disables blending, depth test, scissor test
+6. Sets all 12 uniforms + binds native texture to unit 0
+7. Draws 6-vertex fullscreen quad (2 triangles)
+8. Restores only the saved states (egui re-binds VAO/program/texture before its next call)
 
 ---
 
@@ -627,50 +468,54 @@ readably. When CRT is off (0%), the sparkline draws gray instead of amber.
 
 | File | Change |
 |---|---|
-| `zmbc-player/Cargo.toml` | Add `glow` dep; ensure `egui_glow` available |
-| `zmbc-player/src/crt.rs` | **NEW** — `CrtRenderer`, `CrtPlatform`, `CrtDetails`, `CrtDestruction`, 9× GLSL fragment shaders, frame accumulator |
+| `zmbc-player/Cargo.toml` | Add `glow = "0.17"` and `egui_glow = "0.35"` deps |
+| `zmbc-player/src/crt.rs` | **NEW** — `CrtRenderer`, `CrtPlatform`, `CrtDetails`, `CrtDestruction`, `CrtIntensities`, GLSL shaders, `build_crt_callback` |
 | `zmbc-player/src/lib.rs` | Add `pub mod crt;` |
-| `zmbc-player/src/app.rs` | Add `crt`, `crt_platform`, `crt_details`, `crt_destruction` fields; initialize from `cc.gl`; call `crt.destroy` in `on_exit` |
-| `zmbc-player/src/ui.rs` | Add CRT `PaintCallback`; add CRT OSD line |
-| `zmbc-player/src/main.rs` | Add `C`/`X`/`Z` keyboard handling; update `print_usage` |
+| `zmbc-player/src/app.rs` | Add CRT fields, keyboard handlers (C/X/Z/V), `build_crt_callback` call in `ui()`, tuple-based lazy init |
+| `zmbc-player/src/ui.rs` | `render_debug` (CRT section), `render_osd` (CRT line), `render_stats_for_nerds` (CRT sparkline), `render_crt_settings` (full panel) |
+| `zmbc-player/src/tests.rs` | Test init updated for tuple type |
+| `zmbc-player/src/main.rs` | CRT keyboard shortcuts in `print_usage()` |
 
 ---
 
 ## 8. Performance
 
-| Scenario | GPU work |
-|---|---|
-| CRT off | Zero (no callback registered) |
-| Details=low / Destruction=low | ~15 instructions, 1 texture sample |
-| Details=medium / Destruction=medium | ~50 instructions, 3 texture samples |
-| Details=high / Destruction=high | ~100 instructions, 5 texture samples + FBO blit |
+| Scenario | GPU work | Notes |
+|---|---|---|
+| CRT off | Zero | No callback registered; no GL overhead |
+| Details=low / Destruction=low | ~4 layers, 1 texture sample | Scanlines + noise + flicker + vignette |
+| Details=medium / Destruction=medium | ~7 layers, 2-3 texture samples | + chromatic aberration + bloom + phosphor mask |
+| Details=high / Destruction=high | ~10 layers, 3-5 texture samples | All effects enabled including warp, color drift, composite artifacts |
 
-**Frame accumulator** adds one FBO ping-pong swap per frame (destruction ≥ low). This is essentially free on modern GPUs (~0.01ms for a 640×480 FBO).
+At 640×480, even the most expensive preset completes well within the 16ms budget for 60fps playback on any GPU supporting OpenGL 3.3.
 
-At 640×480, even the most expensive preset (C64 high/high) should complete in <0.5ms on integrated GPUs — well within the 16ms budget for 60fps playback.
+Per the F1 dashboard estimate: ~5% (low), ~10% (medium), ~15% (high) of the target frame interval.
 
 ---
 
 ## 9. Testing
 
-| Test | Method |
-|---|---|
-| Platform visual parity | Load same `.zmbc` file; compare CRT results side-by-side with reference CRT photographs |
-| Detail level distinction | Verify low→medium→high produces visibly different mask precision |
-| Destruction level distinction | Verify low→medium→high adds progressively more noise/artifacts |
-| Zero overhead off | Disable CRT; FPS must match current player exactly |
-| Frame accumulator ghosts | Play a high-motion scene; verify ghost trails appear and fade |
-| Burn-in persistence | Display a static frame for 10s; switch to another frame; verify ghost of the static frame persists |
-| Cycle wrapping | Press `C` from "c64" → back to "off"; verify shader resources are released |
-| Multi-resolution GOPs | Test CRT across a per-GOP resolution switch; verify accum_tex is resized |
+| Test | Method | Status |
+|---|---|---|
+| Platform visual parity | Load same `.zmbc` file; compare CRT results across MS-DOS/Amiga/C64 | ✅ Verified |
+| Detail level distinction | Verify low→medium→high produces visibly different mask precision | ✅ Verified |
+| Destruction level distinction | Verify low→medium→high adds progressively more noise/artifacts | ✅ Verified |
+| Zero overhead off | Disable CRT; no PaintCallback registered | ✅ Verified |
+| Cycle wrapping | Press `C` from "c64" → back to "off"; verify renderer deactivated | ✅ Verified |
+| Lazy init (one C press) | Press `C` once; CRT activates immediately (not two presses) | ✅ Fixed in `ec0a0ac` |
+| Intensity sliders | Toggle ○/● and adjust sliders; verify uniform values change | ✅ Verified |
+| Tooltips | Hover all CRT UI elements; verify descriptive tooltips appear | ✅ Verified |
+| Settings panel sync | Change settings via panel; verify GPU renderer receives updates | ✅ Verified |
+| Multi-resolution GOPs | Test CRT across a per-GOP resolution switch | ⚠️ Visual parity not yet tested with multi-res files |
+| Build + tests | `cargo build -p zmbc-player` + `cargo test -p zmbc-player` (28/28) | ✅ Green |
 
 ---
 
 ## 10. Future Work (post-1.0)
 
-- **Custom shader loading**: Load GLSL `.frag` files from disk to define new platforms
-- **Continuous sliders**: Replace the 3-level details/destruction enums with 0.0–1.0 float controls in a settings panel
-- **Machines other than the core three**: ZX Spectrum, Atari ST, Apple II, Arcade monitors
-- **Per-channel convergence**: Fine-tune red/green/blue sub-pixel offsets independently
-- **CRT curvature**: Real-time barrel distortion with configurable radius
-- **RCA/TV composite emulation**: RF modulator noise, ghosting from impedance mismatch
+- **Frame accumulator for ghosting + burn-in** — Multi-pass rendering with two ping-pong FBOs for frame-to-frame effects (ghosting: `acc = lerp(acc, frame, ghost_factor)`, burn-in: `acc = max(acc, frame)`). Requires persistent GPU state across frames.
+- **CRT presets dropdown** — Save/load named presets (e.g. "CRT-33: VGA Trinitron", "CRT-20: Worn Amiga 1084", "CRT-40: Ancient C64") that set platform + details + destruction + all 10 intensity sliders at once.
+- **Custom shader loading** — Load GLSL `.frag` files from disk to define new platforms.
+- **Per-channel convergence** — Fine-tune red/green/blue sub-pixel offsets independently.
+- **CRT curvature** — Real-time barrel distortion with configurable radius.
+- **RCA/TV composite emulation** — RF modulator noise, ghosting from impedance mismatch.

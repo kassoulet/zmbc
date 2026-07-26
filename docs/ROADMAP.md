@@ -31,6 +31,39 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## Recently Landed (Audit Trail)
 
+- `[current]:` **Concat frame-count drift fix shipped (2026-07-26):**
+  Closed the 2-frame drift bug seen on opus-concat artifacts
+  (`avi-zmbc/stuff-concat-opus160.zmbc`): `header.frame_count` was 3838
+  vs `sum(nb_read_packets) = 3836` = +2. Root cause: ffmpeg's rawvideo
+  pipe defaulted to CFR sync mode, duplicating the last video frame
+  whenever the MKV container duration exceeded the last frame's PTS.
+
+  **Two changes in `zmbc-encoder/src/streaming.rs`:**
+  1. **`-vsync 0`** (`-fps_mode passthrough`) added BEFORE the first
+     `-i` in `spawn_ffmpeg_video_pipe`. ffmpeg now passes through each
+     input's exact `nb_read_packets` decoded frames without CFR
+     duplication. Cross-version spelling supported since ffmpeg ≥ 4.x.
+  2. **Input-boundary GOP flush** made unconditional (previously gated
+     on `--multi-res`). Every input transition now flushes any
+     accumulated `gop_frames` as a sealed trailing GOP whose first
+     frame is a fresh keyframe — input N+1's frames decode against
+     input N+1's own keyframe, not as a delta against input N's last
+     frame state.
+
+  **Regression test:** `e2e_concat_non_integer_fps_avoids_frame_drift`
+  encodes two 30000/1001 fps testsrc clips via `pack --from-video`
+  and asserts `header.frame_count == sum(nb_read_packets)`. The
+  non-integer framerate amplifies CFR duplication risk — the canonical
+  pre-reproducer. All 8 concat e2e tests pass (including
+  streaming-decoder byte-parity across the GOP boundary).
+
+  **Closes the deferred recommendation.** The `_target_framerate`
+  parameter is preserved (always `Some(...)`) for documentation and so
+  a future per-frame resampler can pick up the loose-concat freedom
+  without re-plumbing the signature. The previous `-r num/den`
+  framerate coercion was removed because ffmpeg 5+ rejects the
+  combination of `-r` with `-vsync passthrough`.
+
 - `[current]:` **Fourcc-chunked container shipped (2026-07-25):**
   Replaced the ad-hoc per-block CRC strategy (global `stream_crc32c` in the
   trailer + per-GOP `gop_crc32c` inside each `GopBlock` lead-in) with a uniform
