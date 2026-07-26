@@ -2,6 +2,7 @@ import asyncio
 import json as json_lib
 import os
 import re
+import signal
 import time
 import typing as t
 import urllib.error
@@ -2672,6 +2673,16 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 # ── Main ─────────────────────────────────────────────────────────────────
 
 async def main():
+    # Ignore SIGHUP so the server doesn't quit when run in background
+    # (e.g. via nohup or systemd). Uvicorn's Server.serve() installs
+    # its own SIGINT/SIGTERM handlers, but does not manage SIGHUP,
+    # which can cause an immediate clean shutdown when stdin is not
+    # a TTY (e.g. pipe closed, /dev/null).
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    except AttributeError:
+        pass  # SIGHUP not available on all platforms (e.g. Windows)
+
     config = load_config(os.environ.get("ZMBC_FARM_CONFIG"))
     ensure_dirs(config)
     state = AppState()
