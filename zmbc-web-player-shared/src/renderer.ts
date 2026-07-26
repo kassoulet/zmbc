@@ -84,17 +84,54 @@ export class Renderer {
    *  the GPU-side storage automatically when the dimensions differ from
    *  the prior upload — that's the multi-res path: a 32×32 GOP
    *  followed by a 16×16 GOP reuses the same texture handle, the driver
-   *  resizes the underlying memory. ROADMAP . */
+   *  resizes the underlying memory. ROADMAP .
+   *
+   *  Defensively validates the pixel buffer size before uploading to avoid
+   *  `INVALID_OPERATION: texImage2D: ArrayBufferView not big enough for
+   *  request` errors when the per-GOP dimensions reported by the decoder
+   *  transiently disagree with the actual frame buffer size (e.g. during
+   *  multi-res GOP boundary transitions or background-decode races).
+   *  When the buffer is undersized, clamps the height to what the buffer
+   *  can actually fill and logs a warning for debugging. */
   uploadFrame(pixels: Uint8Array, width: number, height: number): void {
     const gl = this.gl;
+    const expected = width * height * 4;
 
+    // Defensive clamp: if the pixel buffer is smaller than expected,
+    // reduce the upload height to match the available data. This prevents
+    // WebGL `INVALID_OPERATION` errors from transient multi-res dimension
+    // mismatches while still rendering the partial frame correctly.
+    //
+    // We keep `videoW`/`videoH` at the ORIGINAL dimensions so the canvas
+    // doesn't visually resize (which would cause an ugly pop). The clamped
+    // texture is sampled at normal UV coordinates, showing only the top
+    // portion of the frame — less jarring than a canvas resize.
+    let uploadW = width;
+    let uploadH = height;
+    if (pixels.length < expected) {
+      const actualH = Math.floor(pixels.length / (width * 4));
+      if (actualH > 0) {
+        uploadH = actualH;
+        console.warn(
+          `Renderer: pixel buffer ${pixels.length}B undersized for ${width}×${height}` +
+          ` (need ${expected}B) — clamped to ${width}×${uploadH}`
+        );
+      } else {
+        // Can't fill even one full row — skip this frame entirely.
+        console.warn(`Renderer: pixel buffer too small (${pixels.length}B for ${width}×${height}) — skipping frame`);
+        return;
+      }
+    }
+
+    // Keep videoW/videoH at the INTENDED dimensions to prevent canvas
+    // resize pops. Only the texture allocation uses the clamped size.
     this.videoW = width;
     this.videoH = height;
-    this._texW = width;
-    this._texH = height;
+    this._texW = uploadW;
+    this._texH = uploadH;
 
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, uploadW, uploadH, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
 
     this.draw();
   }

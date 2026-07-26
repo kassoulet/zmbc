@@ -484,7 +484,13 @@ export class ZmbcRemoteFile {
     }
   }
 
-  /** parse the ZIDX fourcc chunk at end of file. */
+  /** parse the ZIDX fourcc chunk at end of file.
+   *
+   *  Uses a doubling tail scan to find the "ZIDX" fourcc: starts reading
+   *  the last 256 bytes, doubling the window until the ZIDX chunk header
+   *  is found or we've scanned the entire framestream region. This handles
+   *  files with many GOP entries where the ZIDX chunk exceeds 256 bytes
+   *  (each GOP adds 4 bytes to the index). */
   private async fetchZidxFooter(): Promise<void> {
     // Read last 4 bytes to check for ZMBC sentinel.
     const sentinelBytes = await fetchRange(this.url, this.fileSize - 4).catch(() => null);
@@ -493,24 +499,34 @@ export class ZmbcRemoteFile {
     if (sentinelBytes[0] !== 0x5A || sentinelBytes[1] !== 0x4D ||
         sentinelBytes[2] !== 0x42 || sentinelBytes[3] !== 0x43) return;
 
-    // Search backwards for the ZIDX chunk header (12 bytes before the
-    // first entry). Read chunks of the file tail to find it.
-    // Simplified: read last ~256 bytes and scan for ZIDX fourcc.
-    const tailSize = Math.min(256, this.fileSize - FIRST_GOP_OFFSET);
-    const tailStart = this.fileSize - tailSize;
-    const tailBytes = await fetchRange(this.url, tailStart).catch(() => null);
-    if (!tailBytes) return;
-
-    // Scan for "ZIDX" fourcc in the tail.
+    // Doubling tail scan: read increasingly large tails until we find
+    // the "ZIDX" fourcc or exhaust the framestream region.
+    const maxTail = this.fileSize - FIRST_GOP_OFFSET;
+    let tailSize = 256;
     let zidxOff = -1;
-    for (let i = 0; i <= tailBytes.length - 12; i++) {
-      if (tailBytes[i] === 0x5A && tailBytes[i+1] === 0x49 &&
-          tailBytes[i+2] === 0x44 && tailBytes[i+3] === 0x58) { // "ZIDX"
-        zidxOff = tailStart + i;
-        break;
+    let tailStart = 0;
+    let tailBytes: Uint8Array | null = null;
+
+    while (tailSize <= maxTail) {
+      tailStart = this.fileSize - tailSize;
+      tailBytes = await fetchRange(this.url, tailStart).catch(() => null);
+      if (!tailBytes) return;
+
+      // Scan for "ZIDX" fourcc in the tail.
+      for (let i = 0; i <= tailBytes.length - 12; i++) {
+        if (tailBytes[i] === 0x5A && tailBytes[i+1] === 0x49 &&
+            tailBytes[i+2] === 0x44 && tailBytes[i+3] === 0x58) { // "ZIDX"
+          zidxOff = tailStart + i;
+          break;
+        }
       }
+      if (zidxOff >= 0) break;
+
+      // Double the tail window for the next attempt, cap at maxTail.
+      tailSize = Math.min(tailSize * 2, maxTail);
     }
-    if (zidxOff < 0) return;
+
+    if (zidxOff < 0 || !tailBytes) return;
 
     // Parse the ZIDX chunk: 12-byte header + entries + 4-byte sentinel.
     const zidxLocal = zidxOff - tailStart;
@@ -1011,18 +1027,7 @@ export class Decoder {
 
     // ── Try swapping in a pre-decoded next queue (decode-ahead) ────────
     if (this._nextQueue.length > 0 && index >= this._nextQueueStartFrame) {
-      this._frameQueue = this._nextQueue;
-      this._queueStartFrame = this._nextQueueStartFrame;
-      this._lastAudio = this._nextQueueAudio;
-      this._currentGopWidth = this._nextQueueGopWidth;
-      this._currentGopHeight = this._nextQueueGopHeight;
-      this._cumulativeFrameCount = this._queueStartFrame + this._frameQueue.length;
-      this._nextQueue = [];
-      this._nextQueueStartFrame = -1;
-      this._nextQueueAudio = null;
-      this._nextQueueGopWidth = 0;
-      this._nextQueueGopHeight = 0;
-
+      this._swapInNextQueue();
       // Start pre-fetch + background decode for the block after this.
       if (this._currentBlockIndex + 1 < this.remote!.indexEntries.length) {
         this._currentBlockIndex++;
@@ -1050,7 +1055,49 @@ export class Decoder {
         this._nextQueueGopHeight = 0;
       }
 
-      // Use pre-fetched bytes if available for this block, otherwise fetch.
+      // If the background decode has already completed for this block,
+      // swap in its result and skip the synchronous fetch+decode.
+      if (this._nextQueue.length > 0 && this._nextQueueStartFrame === this._cumulativeFrameCount) {
+        this._swapInNextQueue();
+        // Kick off pre-fetch + background decode for the next block.
+        this._kickOffPrefetchAndBackgroundDecode();
+
+        if (this.frameInQueue(index)) {
+          this._currentFrame = index;
+          return this._frameQueue[index - this._queueStartFrame];
+        }
+        // Frame not in this block — continue to next block.
+        continue;
+      }
+
+      // If the background decode is IN FLIGHT for this block (common race:
+      // the sync path caught up before the background decode finished),
+      // wait for it instead of double-fetching and double-decoding.
+      // This prevents the "ArrayBuffer at index 0 is already detached"
+      // error that occurs when both paths try to transfer the same
+      // ArrayBuffer to the Web Worker.
+      if (this._prefetchBlockIndex === this._currentBlockIndex && this._prefetchBlockBytes !== null) {
+        await this._backgroundDecodePromise;
+        // After the background decode completes, nextQueue should be populated.
+        if (this._nextQueue.length > 0 && this._nextQueueStartFrame === this._cumulativeFrameCount) {
+          this._swapInNextQueue();
+          this._kickOffPrefetchAndBackgroundDecode();
+
+          if (this.frameInQueue(index)) {
+            this._currentFrame = index;
+            return this._frameQueue[index - this._queueStartFrame];
+          }
+          continue;
+        }
+        // Background decode failed — reset pre-fetch so fallback does
+        // a fresh fetch instead of re-using a detached ArrayBuffer.
+        this._prefetchBlockBytes = null;
+        this._prefetchBlockIndex = -1;
+      }
+
+      // Fallback: use pre-fetched bytes if available for this block,
+      // otherwise fetch fresh. The _prefetchBlockIndex check ensures
+      // we only consume the pre-fetch for the block it was intended for.
       let blockBytes: Uint8Array;
       if (this._prefetchBlockIndex === this._currentBlockIndex && this._prefetchBlockBytes !== null) {
         blockBytes = await this._prefetchBlockBytes;
@@ -1098,6 +1145,23 @@ export class Decoder {
     this._backgroundDecodePromise = this._decodeNextBlockInBackground();
   }
 
+  /** Swap the pre-decoded `_nextQueue` into the active frame queue.
+   *  Resets all `_nextQueue*` fields. Callers must verify the next queue
+   *  is populated and targets the correct block before calling this. */
+  private _swapInNextQueue(): void {
+    this._frameQueue = this._nextQueue;
+    this._queueStartFrame = this._nextQueueStartFrame;
+    this._lastAudio = this._nextQueueAudio;
+    this._currentGopWidth = this._nextQueueGopWidth;
+    this._currentGopHeight = this._nextQueueGopHeight;
+    this._cumulativeFrameCount = this._queueStartFrame + this._frameQueue.length;
+    this._nextQueue = [];
+    this._nextQueueStartFrame = -1;
+    this._nextQueueAudio = null;
+    this._nextQueueGopWidth = 0;
+    this._nextQueueGopHeight = 0;
+  }
+
   /** Async background task: decode the next GOP block and store its
    *  frames + metadata in `_nextQueue*` fields. Failures are caught
    *  and silently discarded — the next frame request falls through
@@ -1137,6 +1201,10 @@ export class Decoder {
       }
     } catch (e) {
       // Background decode failed — swap path falls through to sync fetch.
+      // Clear the pre-fetch state so the sync fallback doesn't try to
+      // re-use the already-transferred (detached) ArrayBuffer.
+      this._prefetchBlockBytes = null;
+      this._prefetchBlockIndex = -1;
       this._nextQueue = [];
       this._nextQueueStartFrame = -1;
       this._nextQueueAudio = null;
