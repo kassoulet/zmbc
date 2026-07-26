@@ -171,6 +171,7 @@ class AppState:
         self.mkv_queued: set[str] = set()
         self.zmbc_queued: set[str] = set()
         self.metadata_queued: set[str] = set()
+        self.worker_tasks: dict[str, asyncio.Task] = {}  # for restart endpoint
 
     def get_concat_summary(self) -> dict:
         """Return counts of concat group states."""
@@ -1107,8 +1108,12 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             zmbc_elapsed = None
             if job.mkv_state == "running" and job.mkv_start_time:
                 mkv_elapsed = now - job.mkv_start_time
+            elif job.mkv_state == "completed" and job.mkv_start_time and job.mkv_finish_time:
+                mkv_elapsed = job.mkv_finish_time - job.mkv_start_time
             if job.zmbc_state == "running" and job.zmbc_start_time:
                 zmbc_elapsed = now - job.zmbc_start_time
+            elif job.zmbc_state == "completed" and job.zmbc_start_time and job.zmbc_finish_time:
+                zmbc_elapsed = job.zmbc_finish_time - job.zmbc_start_time
 
             per_task.append({
                 "filename": job.filename,
@@ -1517,6 +1522,72 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             message=msg,
         )
 
+    @app.post("/api/restart")
+    async def restart_workers(request: Request):
+        """Cancel and recreate all worker loops with current config.
+        Pipeline toggles (mkv_enabled, zmbc_enabled) take effect immediately.
+        """
+        referer = request.headers.get("referer", "/settings")
+
+        # Cancel all existing worker tasks (exclude scanner + concat if they
+        # should keep running — we restart all task-type workers)
+        cancelled = 0
+        for name, task in list(state.worker_tasks.items()):
+            if not task.done():
+                task.cancel()
+                cancelled += 1
+        state.worker_tasks.clear()
+
+        # Clear queues to prevent stale jobs from being picked up
+        for q in (state.mkv_queue, state.zmbc_queue,
+                  state.metadata_queue, state.concat_queue):
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+        # Reset queued flags so scanner re-queues them
+        state.mkv_queued.clear()
+        state.zmbc_queued.clear()
+        state.metadata_queued.clear()
+        state.concat_queued.clear()
+
+        # Recreate worker tasks with current config
+        new_workers = 0
+        if config.get("mkv_enabled", True):
+            for i in range(config["mkv_workers"]):
+                wid = f"MKV-{i + 1}"
+                t = asyncio.create_task(worker_loop(state, config, wid, "mkv"))
+                state.worker_tasks[wid] = t
+                new_workers += 1
+        if config.get("zmbc_enabled", True):
+            for i in range(config["zmbc_workers"]):
+                wid = f"ZMBC-{i + 1}"
+                t = asyncio.create_task(worker_loop(state, config, wid, "zmbc"))
+                state.worker_tasks[wid] = t
+                new_workers += 1
+        for i in range(config["metadata_workers"]):
+            wid = f"META-{i + 1}"
+            t = asyncio.create_task(metadata_worker_loop(state, config, wid))
+            state.worker_tasks[wid] = t
+            new_workers += 1
+        for i in range(config.get("concat_workers", 1)):
+            wid = f"CONCAT-{i + 1}"
+            t = asyncio.create_task(concat_worker_loop(state, config, wid))
+            state.worker_tasks[wid] = t
+            new_workers += 1
+
+        state.log_event("api", "system", "restarted",
+            error=f"cancelled {cancelled}, started {new_workers} workers")
+
+        redirect_to = (
+            referer
+            if urlparse(referer).path in ("/settings", "/")
+            else "/settings"
+        )
+        return RedirectResponse(url=redirect_to, status_code=303)
+
     @app.get("/api/workers")
     async def api_workers():
         return {
@@ -1539,14 +1610,22 @@ async def main():
     asyncio.create_task(scanner_loop(state, config))
     if config.get("mkv_enabled", True):
         for i in range(config["mkv_workers"]):
-            asyncio.create_task(worker_loop(state, config, f"MKV-{i + 1}", "mkv"))
+            wid = f"MKV-{i + 1}"
+            t = asyncio.create_task(worker_loop(state, config, wid, "mkv"))
+            state.worker_tasks[wid] = t
     if config.get("zmbc_enabled", True):
         for i in range(config["zmbc_workers"]):
-            asyncio.create_task(worker_loop(state, config, f"ZMBC-{i + 1}", "zmbc"))
+            wid = f"ZMBC-{i + 1}"
+            t = asyncio.create_task(worker_loop(state, config, wid, "zmbc"))
+            state.worker_tasks[wid] = t
     for i in range(config["metadata_workers"]):
-        asyncio.create_task(metadata_worker_loop(state, config, f"META-{i + 1}"))
+        wid = f"META-{i + 1}"
+        t = asyncio.create_task(metadata_worker_loop(state, config, wid))
+        state.worker_tasks[wid] = t
     for i in range(config.get("concat_workers", 1)):
-        asyncio.create_task(concat_worker_loop(state, config, f"CONCAT-{i + 1}"))
+        wid = f"CONCAT-{i + 1}"
+        t = asyncio.create_task(concat_worker_loop(state, config, wid))
+        state.worker_tasks[wid] = t
 
     import uvicorn
     app = create_app(state, config)
