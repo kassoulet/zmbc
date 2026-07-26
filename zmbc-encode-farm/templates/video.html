@@ -132,7 +132,7 @@
                   {% if job.mkv_state == "completed" %}
                     <span class="badge bg-success">Completed</span>
                     {% if job.mkv_meta.output_size %}
-                      <span class="text-muted ms-2 small">{{ (job.mkv_meta.output_size / 1024)|round(0)|int }} KB</span>
+                      <span class="text-muted ms-2 small">{{ "%.1f"|format(job.mkv_meta.output_size / 1048576) }} MB</span>
                     {% endif %}
                   {% elif job.mkv_state == "running" %}
                     <span class="badge bg-info">Running</span>
@@ -158,7 +158,7 @@
                   {% elif job.zmbc_state == "completed" %}
                     <span class="badge bg-success">Completed</span>
                     {% if job.zmbc_meta.output_size %}
-                      <span class="text-muted ms-2 small">{{ (job.zmbc_meta.output_size / 1024)|round(0)|int }} KB</span>
+                      <span class="text-muted ms-2 small">{{ "%.1f"|format(job.zmbc_meta.output_size / 1048576) }} MB</span>
                     {% endif %}
                   {% elif job.zmbc_state == "running" %}
                     <span class="badge bg-info">Running</span>

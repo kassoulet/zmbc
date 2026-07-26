@@ -218,6 +218,54 @@
             </div>
           </div>
         </div>
+
+        <!-- Audio Codec -->
+        <hr class="my-3">
+        <h6 class="fw-semibold mb-3">&#x1F50A; Audio Codec</h6>
+        <p class="small text-muted mb-3">Audio codec used for concat encodes (individual encodes use Opus @ 96 kbps via avi-to-zmbc.sh).</p>
+        <div class="row g-3">
+          <div class="col-md-6">
+            <label class="form-label fw-semibold" for="concat_audio_codec">Codec</label>
+            <select class="form-select" id="concat_audio_codec" name="concat_audio_codec">
+              <option value="opus" {% if config.concat_audio_codec == "opus" %}selected{% endif %}>Opus (default, good quality/size)</option>
+              <option value="flac" {% if config.concat_audio_codec == "flac" %}selected{% endif %}>FLAC (lossless, larger)</option>
+              <option value="pcm" {% if config.concat_audio_codec == "pcm" %}selected{% endif %}>PCM (uncompressed, largest)</option>
+              <option value="none" {% if config.concat_audio_codec == "none" %}selected{% endif %}>No audio (video only)</option>
+            </select>
+          </div>
+          <div class="col-md-6" id="opus_bitrate_group">
+            <label class="form-label fw-semibold" for="concat_opus_bitrate">
+              Opus Bitrate
+              <span class="badge bg-secondary ms-1" id="opus_bitrate_badge">{{ config.concat_opus_bitrate }}</span>
+            </label>
+            <div class="d-flex align-items-center gap-2">
+              <input type="range" class="form-range" id="concat_opus_bitrate"
+                     name="concat_opus_bitrate" min="32" max="512" step="16"
+                     value="{{ config.concat_opus_bitrate }}"
+                     oninput="document.getElementById('opus_bitrate_val').textContent=this.value + ' kbps';
+                              document.getElementById('opus_bitrate_badge').textContent=this.value;">
+              <span class="fw-bold text-nowrap" id="opus_bitrate_val" style="min-width: 3em;">{{ config.concat_opus_bitrate }} kbps</span>
+            </div>
+            <div class="d-flex justify-content-between small text-muted mt-1">
+              <span>32 kbps (low)</span>
+              <span>512 kbps (transparent)</span>
+            </div>
+          </div>
+        </div>
+        <script>
+        document.getElementById('concat_audio_codec').addEventListener('change', function() {
+          var group = document.getElementById('opus_bitrate_group');
+          group.style.display = this.value === 'opus' ? '' : 'none';
+        });
+        // Initial state
+        (function() {
+          var sel = document.getElementById('concat_audio_codec');
+          var group = document.getElementById('opus_bitrate_group');
+          if (sel && group) {
+            group.style.display = sel.value === 'opus' ? '' : 'none';
+          }
+        })();
+        </script>
       </div>
     </div>
 

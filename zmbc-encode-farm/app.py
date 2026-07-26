@@ -313,6 +313,30 @@ class AppState:
                 pass
         return None
 
+    @staticmethod
+    def _parse_zoom_factor(zoom_info: Optional[str]) -> Optional[str]:
+        """Extract the integer zoom factor from a zoom info log line.
+
+        Handles formats like:
+          auto-rescale: 640x480 -> 320x240 (2x zoom, nearest-neighbour)
+          [zoom-debug] ambiguous DOS res 640x400
+
+        Returns "Nx" (e.g. "2x", "4x") or "native" for 1x or None.
+        """
+        if not zoom_info:
+            return None
+        # Look for (Nx zoom) or (N× zoom) pattern
+        m = re.search(r"\((\d+)\s*[x×]\s*zoom", zoom_info, re.IGNORECASE)
+        if m:
+            factor = int(m.group(1))
+            if factor >= 2:
+                return f"{factor}×"
+            return "native"
+        # Check for "native" keyword
+        if "native" in zoom_info.lower():
+            return "native"
+        return None
+
     def build_report(self, data_dir: str = "") -> dict:
         """Build the full processing report from all jobs.
 
@@ -340,6 +364,12 @@ class AppState:
 
         for job in sorted(self.jobs.values(), key=lambda x: x.filename):
             row = job.mixdown_meta()
+            # Try to extract zoom info for the per-file table
+            if data_dir:
+                zoom = self._extract_zoom_info(job.filename, "zmbc", data_dir)
+                if zoom:
+                    row["zoom_info"] = zoom
+                    row["integer_zoom"] = self._parse_zoom_factor(zoom)
             # Concat group membership
             row["concat_group"] = None
             for g in self.concat_groups.values():
@@ -392,6 +422,7 @@ class AppState:
                         zoom = self._extract_zoom_info(m, "zmbc", data_dir)
                         if zoom:
                             row["zoom_info"] = zoom
+                            row["integer_zoom"] = self._parse_zoom_factor(zoom)
                     members.append(row)
                     if row.get("input_size"):
                         total_input += row["input_size"]
@@ -2326,19 +2357,24 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 if pouet_meta.get("ranked") is not None:
                     entry["ranked"] = pouet_meta["ranked"]
 
-            # Look for a thumbnail in the youtube-upload directory
-            thumb_stem = stem
-            for possible_thumb in [
-                youtube_dir / f"{thumb_stem}" / f"{thumb_stem}.thumb.png",
-                youtube_dir / f"{thumb_stem}.png",
-            ]:
-                if possible_thumb.exists():
-                    try:
-                        thumb_rel = str(possible_thumb.relative_to(youtube_dir))
-                        entry["thumbnail"] = f"/youtube-upload/{thumb_rel}"
-                    except ValueError:
-                        pass
-                    break
+            # Look for a thumbnail: try zmbc-tv directory first, then youtube-upload
+            thumb_rel = state._find_thumbnail(f)
+            if thumb_rel:
+                entry["thumbnail"] = f"/zmbc-tv/{thumb_rel}"
+            else:
+                # Fallback: check youtube-upload for legacy thumbnails
+                thumb_stem = stem
+                for possible_thumb in [
+                    youtube_dir / f"{thumb_stem}" / f"{thumb_stem}.thumb.png",
+                    youtube_dir / f"{thumb_stem}.png",
+                ]:
+                    if possible_thumb.exists():
+                        try:
+                            thumb_rel_yt = str(possible_thumb.relative_to(youtube_dir))
+                            entry["thumbnail"] = f"/youtube-upload/{thumb_rel_yt}"
+                        except ValueError:
+                            pass
+                        break
 
             entries.append(entry)
 

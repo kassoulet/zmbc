@@ -91,6 +91,117 @@
   </div>
   {% endif %}
 
+  <!-- ── Concat Groups Section ── -->
+  {% if report.concat_groups %}
+  <h3 class="mb-3 d-flex align-items-center gap-2">
+    <span>&#8734;</span> Production Groups
+    <small class="text-muted fw-normal fs-6 ms-2">{{ report.concat_groups|length }} group(s)</small>
+  </h3>
+
+  {% for g in report.concat_groups %}
+  {% set group_id = "group-" + g.production_name|replace(" ", "_")|replace("/", "_")|lower %}
+  <div class="card mb-4
+    {%- if g.zmbc_state == 'completed' %} border-success
+    {%- elif g.zmbc_state == 'failed' %} border-danger
+    {%- elif g.zmbc_state == 'running' %} border-info
+    {%- else %} border-secondary{% endif %}">
+    <div class="card-header d-flex align-items-center gap-2
+      {%- if g.zmbc_state == 'completed' %} bg-success text-white
+      {%- elif g.zmbc_state == 'failed' %} bg-danger text-white
+      {%- else %} bg-light{% endif %}">
+      <a name="{{ group_id }}"></a>
+      <span class="fw-semibold">{{ g.production_name }}</span>
+      <span class="badge
+        {%- if g.zmbc_state == 'completed' %} bg-light text-dark
+        {%- elif g.zmbc_state == 'failed' %} bg-light text-danger
+        {%- elif g.zmbc_state == 'running' %} bg-info text-dark
+        {%- else %} bg-secondary{% endif %}">{{ g.zmbc_state }}</span>
+      <span class="ms-auto small">
+        {% if g.total_input_size and g.output_size %}
+          {{ (g.total_input_size / 1048576)|round(1) }} MB &rarr;
+          {{ (g.output_size / 1048576)|round(1) }} MB
+          {% if g.compression_ratio %}
+            <span class="fw-bold">&times;{{ "%.2f"|format(g.compression_ratio) }}</span>
+          {% endif %}
+        {% endif %}
+      </span>
+    </div>
+    <div class="card-body p-0">
+      <!-- Member files table -->
+      <table class="table table-sm table-hover align-middle mb-0">
+        <thead class="table-light">
+          <tr>
+            <th class="ps-3" style="width: 25%;">Member File</th>
+            <th>Source</th>
+            <th>Video</th>
+            <th>Frames</th>
+            <th>FPS</th>
+            <th>Duration</th>
+            <th>Size</th>
+            <th class="pe-3">Zoom</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for m in g.members %}
+          <tr>
+            <td class="ps-3"><a href="/video/{{ m.filename }}"><code>{{ m.filename }}</code></a></td>
+            <td>
+              {% if m.width and m.height %}
+                {{ m.width }}&times;{{ m.height }}
+              {% else %}&mdash;{% endif %}
+            </td>
+            <td>
+              <small>
+                {% if m.video_codec %}<code>{{ m.video_codec }}</code>{% endif %}
+                {% if m.audio_codec and m.audio_codec != "none" %}
+                  <span class="text-muted ms-1">+{{ m.audio_codec }}</span>
+                {% endif %}
+              </small>
+            </td>
+            <td>{{ "{:,}".format(m.frame_count) if m.frame_count else "&mdash;"|safe }}</td>
+            <td>{{ "%.3f"|format(m.fps) if m.fps else "&mdash;"|safe }}</td>
+            <td>{{ "%.1f"|format(m.duration_seconds) if m.duration_seconds else "&mdash;"|safe }}s</td>
+            <td>
+              {% if m.input_size %}
+                <span class="text-muted">{{ "%.1f"|format(m.input_size / 1048576) }} MB</span>
+              {% else %}&mdash;{% endif %}
+            </td>
+            <td class="pe-3">
+              {% if m.integer_zoom %}
+                <span class="fw-semibold text-info">{{ m.integer_zoom }}</span>
+              {% elif m.width and m.height %}
+                <span class="text-muted small">1&times; (native)</span>
+              {% else %}&mdash;{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+
+      <!-- Output ZMBC characteristics -->
+      {% if g.output_header and g.output_header.width %}
+      <div class="border-top bg-light px-3 py-2 small">
+        <div class="d-flex align-items-center gap-3 flex-wrap">
+          <span class="fw-semibold text-muted">Output ZMBC:</span>
+          <span>{{ g.output_header.width }}&times;{{ g.output_header.height }}</span>
+          <span class="text-muted">&middot;</span>
+          <span>{{ "{:,}".format(g.output_header.frame_count) if g.output_header.frame_count else "?" }} frames</span>
+          <span class="text-muted">&middot;</span>
+          <span>{{ "%.3f"|format(g.output_header.fps) if g.output_header.fps else "?" }} fps</span>
+          <span class="text-muted">&middot;</span>
+          <span>Pixel: <code>{{ g.output_header.pixel_format or "?" }}</code></span>
+          <span class="text-muted">&middot;</span>
+          <span>Compression: <code>{{ g.output_header.compression or "?" }}</code></span>
+          <span class="text-muted">&middot;</span>
+          <span>Audio: {{ g.output_header.audio_codec or "none" }}</span>
+        </div>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+  {% endfor %}
+  {% endif %}
+
   <!-- Processing timeline -->
   {% if t.mkv_time_s > 0 or t.zmbc_time_s > 0 %}
   <div class="card mb-4">
@@ -124,30 +235,45 @@
           <thead class="table-dark">
             <tr>
               <th>File</th>
-              <th>Resolution</th>
+              <th>Group</th>
+              <th>Source Res</th>
+              <th>Zoom</th>
               <th>Frames</th>
               <th>FPS</th>
               <th>Duration</th>
               <th>Input</th>
-              <th>MKV</th>
-              <th>MKV &Delta;</th>
               <th>ZMBC</th>
-              <th>ZMBC &Delta;</th>
-              <th>Encode Times</th>
+              <th>&times;&darr;</th>
+              <th>Time</th>
               <th>Status</th>
             </tr>
           </thead>
           <tbody>
           {% for f in report.files %}
-            <tr>
+            <tr class="{% if f.concat_group %}table-info{% endif %}">
               <td><a href="/video/{{ f.filename }}"><code>{{ f.filename }}</code></a></td>
+              <td>
+                {% if f.concat_group %}
+                  <a href="#group-{{ f.concat_group.production_name|replace(' ', '_')|replace('/', '_')|lower }}"
+                     class="text-info text-decoration-none small">
+                    &#8734; {{ f.concat_group.production_name }}
+                  </a>
+                {% else %}&mdash;{% endif %}
+              </td>
               <td>
                 {% if f.width and f.height %}
                 {{ f.width }}&times;{{ f.height }}
                 {% else %}&mdash;{% endif %}
               </td>
-              <td>{{ f.frame_count or ("&mdash;"|safe) }}</td>
-              <td>{{ f.fps or ("&mdash;"|safe) }}</td>
+              <td>
+                {% if f.integer_zoom %}
+                  <span class="fw-semibold text-info">{{ f.integer_zoom }}</span>
+                {% elif f.width and f.height %}
+                  <span class="text-muted small">1&times;</span>
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>{{ "{:,}".format(f.frame_count) if f.frame_count else "&mdash;"|safe }}</td>
+              <td>{{ "%.3f"|format(f.fps) if f.fps else "&mdash;"|safe }}</td>
               <td>
                 {% if f.duration_seconds %}
                 {{ "%.1f"|format(f.duration_seconds) }}s
@@ -155,44 +281,43 @@
               </td>
               <td>
                 {% if f.input_size %}
-                <span class="text-muted">{{ (f.input_size / 1024)|round(0)|int }} KB</span>
+                <span class="text-muted">{{ "%.1f"|format(f.input_size / 1048576) }} MB</span>
                 {% else %}&mdash;{% endif %}
               </td>
               <td>
-                {% if f.mkv_output_size %}
-                {{ (f.mkv_output_size / 1024)|round(0)|int }} KB
+                {% if f.concat_group %}
+                  <span class="text-info small">grouped</span>
+                {% elif f.zmbc_output_size %}
+                  {{ "%.1f"|format(f.zmbc_output_size / 1048576) }} MB
                 {% else %}&mdash;{% endif %}
               </td>
               <td>
-                {% if f.mkv_ratio is not none %}
-                <span class="{% if f.mkv_ratio < 1 %}text-success{% else %}text-danger{% endif %}">
-                  &times;{{ "%.2f"|format(f.mkv_ratio) }}
-                </span>
+                {% if f.concat_group %}
+                  &mdash;
+                {% elif f.zmbc_ratio is not none %}
+                  {% set inv = 1.0 / f.zmbc_ratio if f.zmbc_ratio > 0 else 0 %}
+                  <span class="{% if inv > 1 %}text-success{% else %}text-danger{% endif %}">
+                    &times;{{ "%.1f"|format(inv) }}
+                  </span>
                 {% else %}&mdash;{% endif %}
               </td>
               <td>
-                {% if f.zmbc_output_size %}
-                {{ (f.zmbc_output_size / 1024)|round(0)|int }} KB
+                {% if f.zmbc_time_s %}
+                  <small class="text-muted">{{ "%.1f"|format(f.zmbc_time_s) }}s</small>
                 {% else %}&mdash;{% endif %}
               </td>
               <td>
-                {% if f.zmbc_ratio is not none %}
-                <span class="{% if f.zmbc_ratio < 1 %}text-success{% else %}text-danger{% endif %}">
-                  &times;{{ "%.2f"|format(f.zmbc_ratio) }}
-                </span>
-                {% else %}&mdash;{% endif %}
-              </td>
-              <td>
-                {% if f.mkv_time_s or f.zmbc_time_s %}
-                <small class="text-muted">
-                  {% if f.mkv_state == "completed" %}{{ "%.1f"|format(f.mkv_time_s) }}s (M){% endif %}
-                  {% if f.mkv_state == "completed" and f.zmbc_state == "completed" %} / {% endif %}
-                  {% if f.zmbc_state == "completed" %}{{ "%.1f"|format(f.zmbc_time_s) }}s (Z){% endif %}
-                </small>
-                {% else %}&mdash;{% endif %}
-              </td>
-              <td>
-                {% if f.mkv_state == "completed" and f.zmbc_state == "completed" %}
+                {% if f.concat_group %}
+                  {% if f.concat_group.zmbc_state == "completed" %}
+                    <span class="badge bg-success">Concat</span>
+                  {% elif f.concat_group.zmbc_state == "failed" %}
+                    <span class="badge bg-danger">Concat</span>
+                  {% elif f.concat_group.zmbc_state == "running" %}
+                    <span class="badge bg-info">Concat</span>
+                  {% else %}
+                    <span class="badge bg-secondary">Concat</span>
+                  {% endif %}
+                {% elif f.mkv_state == "completed" and f.zmbc_state == "completed" %}
                   <span class="badge bg-success">Done</span>
                 {% elif f.mkv_state == "failed" or f.zmbc_state == "failed" %}
                   <span class="badge bg-danger">Failed</span>

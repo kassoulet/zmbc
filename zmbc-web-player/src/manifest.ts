@@ -93,7 +93,15 @@ export interface Manifest {
  * @param url Manifest URL (defaults to `./manifest.json`).
  * @throws If the manifest cannot be fetched or its version is unsupported.
  */
-export async function loadManifest(url = "./manifest.json"): Promise<Manifest> {
+export async function loadManifest(url?: string): Promise<Manifest> {
+  // When served from a subdirectory (e.g., /player/), resolve manifest from
+  // the server root so the farm's /manifest.json endpoint is always found.
+  if (url === undefined) {
+    const fromRoot = new URL("/manifest.json", window.location.origin);
+    // If we're at /player/something, use root; otherwise use relative.
+    const isSubdir = window.location.pathname.startsWith("/player");
+    url = isSubdir ? fromRoot.href : "./manifest.json";
+  }
   const resp = await fetch(url);
   if (!resp.ok) {
     throw new Error(`Failed to load manifest: HTTP ${resp.status}`);
@@ -122,6 +130,7 @@ export async function loadManifest(url = "./manifest.json"): Promise<Manifest> {
     return {
       ...entry,
       url: new URL(entry.url, base).href,
+      thumbnail: entry.thumbnail ? new URL(entry.thumbnail, base).href : undefined,
     };
   });
 
