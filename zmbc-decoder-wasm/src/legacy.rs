@@ -44,6 +44,7 @@ pub fn init(buffer: &[u8]) -> Result<HeaderInfo, JsValue> {
         flags: header.flags.as_byte(),
         audio_bits_per_sample: header.audio_bits_per_sample,
         frame_count,
+        display_aspect_ratio: header.display_aspect_ratio,
     })
 }
 

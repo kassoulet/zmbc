@@ -30,6 +30,9 @@ pub struct HeaderInfo {
     pub flags: u8,
     pub audio_bits_per_sample: u8,
     pub frame_count: u32,
+    /// Display aspect ratio: PAR_SQUARE (0x00) or PAR_4_3 (0x01).
+    /// Maps to the corresponding constant from zmbc_core.
+    pub display_aspect_ratio: u8,
 }
 
 // ── Stateful decoder (Phase 3.1 — persistent ZmbzDecoder) ───────────────────
@@ -223,6 +226,7 @@ impl ZmbcWasmDecoder {
             flags: self.header.flags.as_byte(),
             audio_bits_per_sample: self.header.audio_bits_per_sample,
             frame_count: self.frame_count(),
+            display_aspect_ratio: self.header.display_aspect_ratio,
         }
     }
 
