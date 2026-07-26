@@ -67,25 +67,50 @@ fi
 echo "avi-to-mkv: $input → $output" >&2
 "$repack_sh" "$input" "$output"
 
-# ── Extract keyframe thumbnail (when enabled) ───────────────────────────────
+# ── Extract multiple screenshots (when enabled) ────────────────────────────
+# Extracts 16 evenly-spaced frames from the source AVI as PNG candidates
+# for browsing thumbnails. Also writes `{stem}.thumb.png` (first frame)
+# for backward compatibility with the web player's card thumbnails.
 if [[ "${ZMBC_FARM_EXTRACT_THUMBNAILS:-true}" == "true" ]]; then
-    # Extract the first I-frame (keyframe) as a PNG thumbnail
-    if command -v ffmpeg >/dev/null 2>&1; then
-        echo "avi-to-mkv: extracting thumbnail → $thumb" >&2
-        if ! ffmpeg -y -i "$input" \
-            -vf "select=eq(pict_type\\,I)" \
-            -vframes 1 \
-            "$thumb" 2>/tmp/ffmpeg_keyframe_err.$$; then
-            # Fallback: extract first frame if keyframe selection fails
-            echo "avi-to-mkv: keyframe extraction failed, fallback to first frame" >&2
-            ffmpeg -y -i "$input" -vframes 1 "$thumb" 2>/tmp/ffmpeg_fallback_err.$$ ||
-                echo "avi-to-mkv: thumbnail extraction failed (see /tmp/ffmpeg_*_err.$$)" >&2
+    if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+        # Get frame count via ffprobe (guarded against pipefail)
+        nb_frames=$(ffprobe -v quiet -print_format json -show_streams "$input" 2>/dev/null \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); s=[s for s in d.get('streams',[]) if s.get('codec_type')=='video']; print(s[0].get('nb_frames',0) if s else 0)" 2>/dev/null) || nb_frames=0
+        nb_frames=${nb_frames:-0}
+        if [[ "$nb_frames" -gt 0 ]]; then
+            num_candidates=16
+            step=$(( nb_frames / num_candidates ))
+            [[ "$step" -lt 1 ]] && step=1
+            echo "avi-to-mkv: extracting $num_candidates screenshots ($nb_frames frames, step=$step) → $video_dir/" >&2
+            # Extract evenly-spaced frames using ffmpeg's select filter
+            if ! ffmpeg -y -i "$input" \
+                -vf "select='not(mod(n,${step}))',setpts=N/FRAME_RATE/TB" \
+                -vsync 0 \
+                -frame_pts 1 \
+                "$video_dir/frame_%05d.png" 2>/dev/null; then
+                echo "avi-to-mkv: multi-frame extraction failed, falling back to single thumbnail" >&2
+                # Fallback: just extract the first frame
+                ffmpeg -y -i "$input" -vframes 1 "$thumb" 2>/dev/null || true
+            fi
+            # Count extracted frames (guarded against pipefail when no matches)
+            extracted_count=$(find "$video_dir" -maxdepth 1 -name 'frame_*.png' 2>/dev/null | wc -l) || extracted_count=0
+            echo "avi-to-mkv: extracted $extracted_count screenshot PNGs" >&2
+        else
+            echo "avi-to-mkv: could not determine frame count, extracting single thumbnail" >&2
+            ffmpeg -y -i "$input" -vframes 1 "$thumb" 2>/dev/null || true
+        fi
+        # Ensure the legacy .thumb.png exists (copy from first frame)
+        if [[ ! -f "$thumb" ]]; then
+            first_frame=$(find "$video_dir" -maxdepth 1 -name 'frame_*.png' 2>/dev/null | head -1) || first_frame=
+            if [[ -n "$first_frame" ]]; then
+                cp "$first_frame" "$thumb"
+            fi
         fi
         if [[ -f "$thumb" ]]; then
             echo "avi-to-mkv: thumbnail done — $(wc -c < "$thumb") bytes" >&2
         fi
     else
-        echo "avi-to-mkv: ffmpeg not found, skipping thumbnail" >&2
+        echo "avi-to-mkv: ffmpeg/ffprobe not found, skipping screenshots" >&2
     fi
 fi
 

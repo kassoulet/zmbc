@@ -300,14 +300,23 @@ class AppState:
         return None
 
     def _extract_zoom_info(self, filename: str, stage: str, data_dir: str) -> Optional[str]:
-        """Parse zoom/scaling info from a job's encoder log."""
+        """Parse zoom/scaling info from a job's encoder log.
+
+        Matches lines like:
+          [zmbc-encoder] auto-rescale: 640x480 → 320x240 (2× zoom, nearest-neighbour)
+          [zoom-debug] ambiguous DOS res 640x400
+        """
         p = log_path(data_dir, filename, stage)
         if p.exists():
             try:
                 text = p.read_text()
                 for line in text.split("\n"):
                     lower = line.lower()
-                    if "[zoom" in lower or "native" in lower and "res" in lower:
+                    # Check for zoom-related lines:
+                    #   "[zoom" matches [zoom-debug] lines
+                    #   "× zoom" matches auto-rescale lines like "(2× zoom, ...)"
+                    #   "zoom:" matches ffmpeg zoom/scale info
+                    if "[zoom" in lower or "× zoom" in lower:
                         return line.strip()
             except OSError:
                 pass
@@ -575,7 +584,12 @@ class AppState:
 
             entries: list[dict] = []
 
-            # Collect from concat groups first
+            # Collect from concat groups first.
+            # Use the concat group name as the display title (not the Pouët title)
+            # to avoid duplicate titles when a concat output and an individual
+            # encode resolve to the same Pouët production (e.g. "Astral" vs
+            # "Astral Blur"). The Pouët metadata is still available via the
+            # manifest entry's other fields (platform, type, group, etc.).
             in_concat_zmbc: set[str] = set()
             for group_name, group in self.concat_groups.items():
                 if group.zmbc_state == "completed" and group.zmbc_output:
@@ -587,7 +601,7 @@ class AppState:
                         thumb = self._find_thumbnail(output_path)
                         entries.append(self._build_manifest_entry(
                             url=output_path.name,
-                            title=pouet_meta.get("title", group_name),
+                            title=group_name,  # prefer group name over Pouët title
                             header_info=header_info,
                             pouet_meta=pouet_meta,
                             file_size=output_path.stat().st_size,
@@ -1309,6 +1323,13 @@ def _simplify_production(prod: dict) -> dict:
         for p in (prod.get("platforms") or {}).values()
         if isinstance(p, dict) and p.get("name")
     ]
+    # voteavg from the Pouët API is a string (e.g. "7.8"); convert to float.
+    raw_vote = prod.get("voteavg", 0)
+    try:
+        vote_avg = float(raw_vote)
+    except (ValueError, TypeError):
+        vote_avg = 0
+
     return {
         "title": prod.get("name", ""),
         "pouet_id": int(prod["id"]) if str(prod.get("id", "0")).isdigit() else 0,
@@ -1319,8 +1340,8 @@ def _simplify_production(prod: dict) -> dict:
         "author": groups[0] if groups else None,
         "platforms": platforms,
         "download": prod.get("download", ""),
-        "vote_avg": prod.get("voteavg", 0),
-        "popularity": prod.get("voteavg", 0),
+        "vote_avg": vote_avg,
+        "popularity": vote_avg,
         "release_party": prod.get("party", {}).get("name") if isinstance(prod.get("party"), dict) else None,
         "compo": prod.get("compo", {}).get("name") if isinstance(prod.get("compo"), dict) else None,
         "ranked": prod.get("rank", None),
@@ -2060,6 +2081,265 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             concat_group=concat_group,
             datetime=datetime,
         )
+
+    @app.get("/edit/{filename:path}", response_class=HTMLResponse)
+    async def edit_video(request: Request, filename: str):
+        """Page to edit encoded video metadata and select thumbnails."""
+        # Find the .zmbc output file
+        outputs_dir = Path(config["data_dir"]) / "outputs" / "zmbc-tv"
+        stem = Path(filename).stem
+        job = state.jobs.get(filename)
+
+        # Check multiple possible output locations
+        zmbc_path = None
+        for cand in [
+            outputs_dir / filename,
+            outputs_dir / f"{stem}.zmbc",
+            outputs_dir / stem / f"{stem}.zmbc",
+        ]:
+            if cand.is_file():
+                zmbc_path = cand
+                break
+
+        # Also check concat outputs
+        if not zmbc_path:
+            for g in state.concat_groups.values():
+                if g.zmbc_output:
+                    p = Path(g.zmbc_output)
+                    if p.name == filename or p.stem == stem:
+                        zmbc_path = p
+                        break
+
+        if not zmbc_path:
+            return HTMLResponse(f"Output not found: {filename}", status_code=404)
+
+        header_info = _get_zmbc_header_info(str(zmbc_path))
+        pouet_meta = job.meta_confirmed if (job and job.meta_confirmed) else {}
+
+        entry = {
+            "url": zmbc_path.name,
+            "title": pouet_meta.get("title", stem),
+            "description": pouet_meta.get("type", ""),
+            "group": pouet_meta.get("author") or (pouet_meta.get("groups") or [None])[0],
+            "platform": (pouet_meta.get("platforms") or [None])[0],
+            "type": pouet_meta.get("type"),
+            "releaseDate": pouet_meta.get("release_date"),
+            "releaseParty": pouet_meta.get("release_party"),
+            "compo": pouet_meta.get("compo"),
+            "ranked": pouet_meta.get("ranked"),
+            "popularity": pouet_meta.get("popularity"),
+            "width": header_info.get("width"),
+            "height": header_info.get("height"),
+            "frameCount": header_info.get("frame_count"),
+            "framerateNum": header_info.get("framerate_num"),
+            "framerateDen": header_info.get("framerate_den"),
+            "audioCodec": header_info.get("audio_codec"),
+            "fileSize": zmbc_path.stat().st_size if zmbc_path.exists() else None,
+        }
+        entry = {k: v for k, v in entry.items() if v is not None}
+
+        # Scan for thumbnail candidates
+        parent_dir = zmbc_path.parent
+        thumbnail_candidates = []
+        if parent_dir.exists():
+            for fc in sorted(parent_dir.glob("frame_*.png")):
+                try:
+                    url_path = str(fc.relative_to(outputs_dir))
+                except ValueError:
+                    url_path = fc.name
+                frame_match = re.search(r"frame_(\d+)", fc.stem)
+                frame = int(frame_match.group(1)) if frame_match else 0
+                thumbnail_candidates.append({
+                    "url": f"/zmbc-tv/{url_path}",
+                    "frame": frame,
+                    "selected": False,
+                })
+
+        thumb = state._find_thumbnail(zmbc_path)
+        if thumb:
+            # Add cache-busting ts so browser re-fetches after edits
+            entry["thumbnail"] = f"/zmbc-tv/{thumb}?ts={int(time.time())}"
+            for tc in thumbnail_candidates:
+                if thumb in tc["url"]:
+                    tc["selected"] = True
+
+        saved = request.query_params.get("saved", "") == "1"
+
+        return render_template("edit.html",
+            request=request,
+            entry=entry,
+            thumbnail_candidates=thumbnail_candidates,
+            saved=saved,
+        )
+
+    @app.post("/api/metadata/save")
+    async def save_metadata(request: Request):
+        """Save edited metadata for an encoded video."""
+        form = await request.form()
+        filename = form.get("filename", "")
+        if not filename:
+            return HTMLResponse("Missing filename", status_code=400)
+
+        meta = {
+            "title": form.get("title", ""),
+            "description": form.get("description", ""),
+            "author": form.get("group") or form.get("description"),
+            "platform": form.get("platform"),
+            "type": form.get("type"),
+            "release_date": form.get("releaseDate"),
+            "release_party": form.get("releaseParty"),
+            "compo": form.get("compo"),
+        }
+
+        ranked = form.get("ranked")
+        if ranked:
+            try:
+                meta["ranked"] = int(ranked)
+            except (ValueError, TypeError):
+                pass
+        popularity = form.get("popularity")
+        if popularity:
+            try:
+                meta["popularity"] = float(popularity)
+            except (ValueError, TypeError):
+                pass
+
+        meta = {k: v for k, v in meta.items() if v}
+
+        stem = Path(filename).stem
+        for job_filename, job in list(state.jobs.items()):
+            if job_filename.startswith(stem) or job_filename == filename:
+                if job.meta_state != "confirmed":
+                    job.meta_state = "confirmed"
+                if not job.meta_confirmed:
+                    job.meta_confirmed = {}
+                job.meta_confirmed.update(meta)
+                state.log_event(job_filename, "edit", "metadata saved")
+                break
+
+        # Update .meta.json file alongside output
+        outputs_dir = Path(config["data_dir"]) / "outputs" / "zmbc-tv"
+        for cand in [
+            outputs_dir / filename,
+            outputs_dir / f"{stem}.zmbc",
+            outputs_dir / stem / f"{stem}.zmbc",
+        ]:
+            if cand.is_file():
+                prod_name = meta.get("title", stem)
+                state._write_video_metadata(str(cand), prod_name)
+                break
+
+        # Handle thumbnail selection
+        thumbnail_frame = form.get("thumbnail_frame", "")
+        if thumbnail_frame:
+            try:
+                tf = int(thumbnail_frame)
+                # Find the zmbc output locally
+                frame_parent_dir = outputs_dir / stem
+                for cand in [outputs_dir / stem, outputs_dir]:
+                    if cand.exists():
+                        frame_parent_dir = cand
+                        break
+                if frame_parent_dir.exists():
+                    for fc in sorted(frame_parent_dir.glob("frame_*.png")):
+                        # Parse the frame number from the filename
+                        fm = re.search(r"frame_?(\d+)", fc.stem)
+                        if fm and int(fm.group(1)) == tf:
+                            # Copy the selected frame as the new .thumb.png
+                            # Save alongside the frame files in the per-video folder
+                            # so _find_thumbnail can find it relative to the .zmbc output.
+                            thumb_path = fc.parent / f"{stem}.thumb.png"
+                            if thumb_path != fc:
+                                import shutil
+                                shutil.copy2(str(fc), str(thumb_path))
+                            break
+            except (ValueError, TypeError, OSError):
+                pass
+
+        state._write_catalog_json(config["data_dir"])
+        return RedirectResponse(url=f"/edit/{filename}?saved=1", status_code=303)
+
+    @app.post("/api/thumbnail/generate")
+    async def generate_thumbnails(request: Request):
+        """Generate thumbnail candidates from the source AVI file."""
+        form = await request.form()
+        filename = form.get("filename", "")
+        if not filename:
+            return JSONResponse({"error": "Missing filename"}, status_code=400)
+
+        stem = Path(filename).stem
+        incoming_dir = Path(config.get("incoming_dir") or Path(config["data_dir"]) / "incoming")
+        outputs_dir = Path(config["data_dir"]) / "outputs" / "zmbc-tv"
+        video_dir = outputs_dir / stem
+        video_dir.mkdir(parents=True, exist_ok=True)
+
+        # Try to find source AVI file
+        avi_path = incoming_dir / f"{stem}.avi"
+        if not avi_path.exists():
+            for jf in state.jobs:
+                if jf.startswith(stem):
+                    avi_path = incoming_dir / jf
+                    if avi_path.exists():
+                        break
+
+        if not avi_path.exists():
+            return JSONResponse({
+                "error": f"Source AVI not found for {stem}. Try re-encoding with thumbnails enabled."
+            }, status_code=404)
+
+        import subprocess
+        try:
+            # Get frame count via ffprobe
+            probe = subprocess.run(
+                ["ffprobe", "-v", "quiet", "-print_format", "json",
+                 "-show_streams", str(avi_path)],
+                capture_output=True, text=True, timeout=30,
+            )
+            data = json_lib.loads(probe.stdout)
+            nb_frames = 0
+            for s in data.get("streams", []):
+                if s.get("codec_type") == "video":
+                    nf = s.get("nb_frames")
+                    if nf:
+                        nb_frames = int(nf)
+                    break
+
+            if nb_frames <= 0:
+                return JSONResponse({"error": "Could not determine frame count"}, status_code=400)
+
+            num_candidates = 16
+            step = max(1, nb_frames // num_candidates)
+
+            # Clean old candidates
+            for old in video_dir.glob("frame_*.png"):
+                old.unlink()
+
+            ffmpeg_cmd = [
+                "ffmpeg", "-i", str(avi_path),
+                "-vf", f"select='not(mod(n,{step}))',setpts=N/FRAME_RATE/TB",
+                "-vsync", "0",
+                "-frame_pts", "1",
+                str(video_dir / "frame_%05d.png"),
+            ]
+            subprocess.run(ffmpeg_cmd, capture_output=True, timeout=300)
+
+            candidates = []
+            for fc in sorted(video_dir.glob("frame_*.png")):
+                try:
+                    url_path = str(fc.relative_to(outputs_dir))
+                except ValueError:
+                    url_path = fc.name
+                frame_match = re.search(r"frame_(\d+)", fc.stem)
+                frame = int(frame_match.group(1)) if frame_match else 0
+                candidates.append({
+                    "url": f"/zmbc-tv/{url_path}",
+                    "frame": frame,
+                })
+
+            return JSONResponse({"candidates": candidates})
+
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=500)
 
     @app.get("/api/jobs/{filename:path}")
     async def api_job_detail(filename: str):
