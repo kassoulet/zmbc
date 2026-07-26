@@ -165,6 +165,9 @@ pub(crate) struct PlayerApp {
     pub(crate) crt_intensities: CrtIntensities,
     /// `V` — toggle the CRT settings panel.
     pub(crate) crt_settings_open: bool,
+    /// Index into `crt::crt_presets()` of the currently applied preset.
+    /// `None` = custom (manual tweaks since last preset was applied).
+    pub(crate) crt_preset_index: Option<usize>,
 
     // ── error state ──
     pub(crate) error_message: Option<String>,
@@ -374,6 +377,7 @@ impl PlayerApp {
             crt_destruction: CrtDestruction::Low,
             crt_intensities: CrtIntensities::default(),
             crt_settings_open: false,
+            crt_preset_index: None,
             crt_overhead_history: VecDeque::with_capacity(TIMING_WINDOW),
             verbose,
             error_message: None,
@@ -1285,6 +1289,7 @@ impl eframe::App for PlayerApp {
             // ── CRT shader shortcuts ──
             if i.key_pressed(egui::Key::C) {
                 self.crt_platform = self.crt_platform.cycle();
+                self.crt_preset_index = None; // manual change → custom
                 if let Ok(mut guard) = self.crt.lock() {
                     guard.0 = self.crt_platform; // Always sync requested platform
                     if let Some(ref mut crt) = guard.1 {
@@ -1297,6 +1302,7 @@ impl eframe::App for PlayerApp {
             }
             if self.crt_platform != CrtPlatform::Off && i.key_pressed(egui::Key::X) {
                 self.crt_details = self.crt_details.cycle();
+                self.crt_preset_index = None; // manual change → custom
                 if let Ok(mut guard) = self.crt.lock() {
                     if let Some(ref mut crt) = guard.1 {
                         crt.details = self.crt_details;
@@ -1305,6 +1311,7 @@ impl eframe::App for PlayerApp {
             }
             if self.crt_platform != CrtPlatform::Off && i.key_pressed(egui::Key::Z) {
                 self.crt_destruction = self.crt_destruction.cycle();
+                self.crt_preset_index = None; // manual change → custom
                 if let Ok(mut guard) = self.crt.lock() {
                     if let Some(ref mut crt) = guard.1 {
                         crt.destruction = self.crt_destruction;

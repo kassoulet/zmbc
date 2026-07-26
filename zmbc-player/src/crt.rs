@@ -43,6 +43,209 @@ impl CrtPlatform {
     }
 }
 
+// ── Named presets ───────────────────────────────────────────────────────────
+
+/// A named CRT preset that sets platform, details, destruction, and all 10
+/// intensity sliders at once. Used by the presets ComboBox in the settings
+/// panel. Presets cover common historical CRT states.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CrtPreset {
+    pub(crate) name: &'static str,
+    pub(crate) platform: CrtPlatform,
+    pub(crate) details: CrtDetails,
+    pub(crate) destruction: CrtDestruction,
+    pub(crate) intensities: CrtIntensities,
+}
+
+/// All defined CRT presets. Returned as a slice for iteration.
+pub(crate) fn crt_presets() -> [CrtPreset; 9] {
+    [
+        // ── MS-DOS / VGA ──
+        CrtPreset {
+            name: "CRT-33 Trinitron",
+            platform: CrtPlatform::MsDos,
+            details: CrtDetails::High,
+            destruction: CrtDestruction::Low,
+            intensities: CrtIntensities {
+                scanline: 1.0,
+                bloom: 0.5,
+                noise: 0.0,
+                flicker: 0.1,
+                vignette: 0.2,
+                chromatic: 0.3,
+                phosphor: 1.0,
+                warp: 0.0,
+                color_drift: 0.0,
+                artifacts_composite: 0.0,
+                ghosting: 0.0,
+                burn_in: 0.0,
+            },
+        },
+        CrtPreset {
+            name: "CRT-26 VGA Workhorse",
+            platform: CrtPlatform::MsDos,
+            details: CrtDetails::Medium,
+            destruction: CrtDestruction::Medium,
+            intensities: CrtIntensities {
+                scanline: 1.0,
+                bloom: 0.7,
+                noise: 0.3,
+                flicker: 0.2,
+                vignette: 0.4,
+                chromatic: 0.5,
+                phosphor: 0.8,
+                warp: 0.2,
+                color_drift: 0.3,
+                artifacts_composite: 0.0,
+                ghosting: 0.0,
+                burn_in: 0.0,
+            },
+        },
+        CrtPreset {
+            name: "CRT-20 Flickering VGA",
+            platform: CrtPlatform::MsDos,
+            details: CrtDetails::Low,
+            destruction: CrtDestruction::High,
+            intensities: CrtIntensities {
+                scanline: 0.6,
+                bloom: 0.3,
+                noise: 1.0,
+                flicker: 1.0,
+                vignette: 0.8,
+                chromatic: 1.0,
+                phosphor: 0.3,
+                warp: 0.8,
+                color_drift: 1.0,
+                artifacts_composite: 0.0,
+                ghosting: 0.0,
+                burn_in: 0.0,
+            },
+        },
+        // ── Amiga ──
+        CrtPreset {
+            name: "CRT-40 A1200",
+            platform: CrtPlatform::Amiga,
+            details: CrtDetails::High,
+            destruction: CrtDestruction::Low,
+            intensities: CrtIntensities {
+                scanline: 1.0,
+                bloom: 0.4,
+                noise: 0.0,
+                flicker: 0.2,
+                vignette: 0.3,
+                chromatic: 0.2,
+                phosphor: 1.0,
+                warp: 0.0,
+                color_drift: 0.0,
+                artifacts_composite: 0.1,
+                ghosting: 0.0,
+                burn_in: 0.0,
+            },
+        },
+        CrtPreset {
+            name: "CRT-36 Amiga 1084S",
+            platform: CrtPlatform::Amiga,
+            details: CrtDetails::Medium,
+            destruction: CrtDestruction::Medium,
+            intensities: CrtIntensities {
+                scanline: 1.0,
+                bloom: 0.6,
+                noise: 0.2,
+                flicker: 0.3,
+                vignette: 0.5,
+                chromatic: 0.4,
+                phosphor: 0.7,
+                warp: 0.3,
+                color_drift: 0.4,
+                artifacts_composite: 0.3,
+                ghosting: 0.0,
+                burn_in: 0.0,
+            },
+        },
+        CrtPreset {
+            name: "CRT-30 Amiga Composite",
+            platform: CrtPlatform::Amiga,
+            details: CrtDetails::Low,
+            destruction: CrtDestruction::High,
+            intensities: CrtIntensities {
+                scanline: 0.7,
+                bloom: 0.8,
+                noise: 1.0,
+                flicker: 0.8,
+                vignette: 0.9,
+                chromatic: 1.0,
+                phosphor: 0.3,
+                warp: 0.7,
+                color_drift: 1.0,
+                artifacts_composite: 1.0,
+                ghosting: 0.0,
+                burn_in: 0.0,
+            },
+        },
+        // ── C64 ──
+        CrtPreset {
+            name: "CRT-64 Breadbin",
+            platform: CrtPlatform::C64,
+            details: CrtDetails::High,
+            destruction: CrtDestruction::Low,
+            intensities: CrtIntensities {
+                scanline: 1.0,
+                bloom: 0.6,
+                noise: 0.0,
+                flicker: 0.1,
+                vignette: 0.3,
+                chromatic: 0.2,
+                phosphor: 1.0,
+                warp: 0.0,
+                color_drift: 0.0,
+                artifacts_composite: 0.5,
+                ghosting: 0.0,
+                burn_in: 0.0,
+            },
+        },
+        CrtPreset {
+            name: "CRT-60 C64 Composite",
+            platform: CrtPlatform::C64,
+            details: CrtDetails::Medium,
+            destruction: CrtDestruction::Medium,
+            intensities: CrtIntensities {
+                scanline: 1.0,
+                bloom: 0.8,
+                noise: 0.4,
+                flicker: 0.3,
+                vignette: 0.6,
+                chromatic: 0.5,
+                phosphor: 0.7,
+                warp: 0.3,
+                color_drift: 0.5,
+                artifacts_composite: 0.8,
+                ghosting: 0.3,
+                burn_in: 0.2,
+            },
+        },
+        CrtPreset {
+            name: "CRT-50 Ancient C64",
+            platform: CrtPlatform::C64,
+            details: CrtDetails::Low,
+            destruction: CrtDestruction::High,
+            intensities: CrtIntensities {
+                scanline: 0.5,
+                bloom: 1.0,
+                noise: 1.0,
+                flicker: 0.8,
+                vignette: 1.0,
+                chromatic: 1.0,
+                phosphor: 0.2,
+                warp: 1.0,
+                color_drift: 1.0,
+                artifacts_composite: 1.0,
+                ghosting: 0.5,
+                burn_in: 0.3,
+            },
+        },
+    ]
+}
+
 // ── Per-effect intensity sliders ───────────────────────────────────────────
 
 /// Per-effect intensity fine-tuning (0.0–1.0). Each field corresponds to a
@@ -61,6 +264,12 @@ pub(crate) struct CrtIntensities {
     pub(crate) warp: f32,
     pub(crate) color_drift: f32,
     pub(crate) artifacts_composite: f32,
+    /// Ghost trail persistence (0.0–1.0). At 1.0, 30% of the previous
+    /// frame is retained, creating a phosphor-like afterimage trail.
+    pub(crate) ghosting: f32,
+    /// Burn-in strength (0.0–1.0). Permanent max-brightness accumulation
+    /// simulating CRT phosphor burn from static UI elements.
+    pub(crate) burn_in: f32,
 }
 
 impl Default for CrtIntensities {
@@ -76,6 +285,8 @@ impl Default for CrtIntensities {
             warp: 1.0,
             color_drift: 1.0,
             artifacts_composite: 1.0,
+            ghosting: 0.0,
+            burn_in: 0.0,
         }
     }
 }
@@ -168,6 +379,33 @@ void main() {
 
 /// Fragment shader skeleton. The Rust side prepends `#define` constants
 /// for the active platform and details level before compiling.
+/// Blend shader for ghosting + burn-in accumulator passes.
+/// Used in three modes controlled by `u_mode`:
+///   0: ghost — `out = mix(accum, current, u_ghost_factor)`
+///   1: burn — `out = max(accum, current)`
+///   2: composite — `out = mix(current, accum, u_burn_strength)`
+const BLEND_FRAGMENT: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 outColor;
+uniform int u_mode;
+uniform float u_ghost_factor;
+uniform float u_burn_strength;
+uniform sampler2D u_accum;
+uniform sampler2D u_current;
+
+void main() {
+    vec4 accum = texture(u_accum, v_uv);
+    vec4 cur = texture(u_current, v_uv);
+    if (u_mode == 0) {
+        outColor = mix(accum, cur, u_ghost_factor);
+    } else if (u_mode == 1) {
+        outColor = max(accum, cur);
+    } else {
+        outColor = mix(cur, accum, u_burn_strength);
+    }
+}
+"#;
+
 const CRT_FRAGMENT: &str = r#"#version 330 core
 // --- platform defines (prepended by Rust) ---
 // #define PLATFORM_MSDOS  1
@@ -465,6 +703,25 @@ pub(crate) struct CrtRenderer {
     pub(crate) intensities: CrtIntensities,
     /// Time accumulator for animated effects (noise, flicker).
     start_time: std::time::Instant,
+    // ── Frame accumulator resources (§6.4 ghosting + burn-in) ──
+    /// Temporary off-screen FBO for raw CRT output.
+    temp_fbo: Option<glow::Framebuffer>,
+    temp_tex: Option<glow::Texture>,
+    /// Ghost-accumulator ping-pong FBOs (2 textures).
+    ghost_fbos: [Option<glow::Framebuffer>; 2],
+    ghost_texs: [Option<glow::Texture>; 2],
+    ghost_read: usize,
+    ghost_write: usize,
+    /// Burn-in ping-pong FBOs (2 textures, permanent max accumulation).
+    burn_fbos: [Option<glow::Framebuffer>; 2],
+    burn_texs: [Option<glow::Texture>; 2],
+    burn_read: usize,
+    burn_write: usize,
+    /// Blend program for ghosting/burn-in passes (shares vertex shader).
+    blend_prog: glow::Program,
+    /// Cached dimensions for lazy FBO resize.
+    accum_w: u32,
+    accum_h: u32,
 }
 
 impl CrtRenderer {
@@ -511,6 +768,13 @@ impl CrtRenderer {
             gl.bind_vertex_array(None);
         }
 
+        // Compile the blend shader (shared vertex + separate fragment).
+        let blend_fs = compile_fragment(gl, BLEND_FRAGMENT);
+        let blend_prog = link_program(gl, &vs, &blend_fs);
+        unsafe {
+            gl.delete_shader(blend_fs);
+        }
+
         Self {
             programs,
             vao,
@@ -521,6 +785,19 @@ impl CrtRenderer {
             destruction: CrtDestruction::Low,
             intensities: CrtIntensities::default(),
             start_time: std::time::Instant::now(),
+            temp_fbo: None,
+            temp_tex: None,
+            ghost_fbos: [None, None],
+            ghost_texs: [None, None],
+            ghost_read: 0,
+            ghost_write: 1,
+            burn_fbos: [None, None],
+            burn_texs: [None, None],
+            burn_read: 0,
+            burn_write: 1,
+            blend_prog,
+            accum_w: 0,
+            accum_h: 0,
         }
     }
 
@@ -536,7 +813,22 @@ impl CrtRenderer {
 
     /// Render the CRT post-process pass within the given `rect`.
     /// `native_tex` is the glow native texture from egui's texture manager.
-    pub(crate) fn paint(&self, gl: &glow::Context, rect: &egui::Rect, native_tex: glow::Texture) {
+    ///
+    /// When ghosting or burn-in is active, this performs a multi-pass
+    /// pipeline:
+    ///   Pass 1: CRT effects → off-screen temp FBO
+    ///   Pass 2: Ghost blend → ghost accumulator FBO (ping-pong)
+    ///   Pass 3: Burn-in max → burn FBO (ping-pong, permanent max)
+    ///   Pass 4: Compose ghost + burn → screen
+    ///
+    /// When both are zero, the original single-pass directly to screen is used.
+    pub(crate) fn paint(
+        &mut self,
+        gl: &glow::Context,
+        rect: &egui::Rect,
+        native_tex: glow::Texture,
+        screen_height_px: f32,
+    ) {
         if self.platform == CrtPlatform::Off {
             return;
         }
@@ -545,142 +837,434 @@ impl CrtRenderer {
             platform: self.platform,
             details: self.details,
         };
-        let Some(prog) = self.programs.get(&key) else {
+        let Some(prog) = self.programs.get(&key).copied() else {
             return;
         };
 
+        let vp_w = rect.width() as u32;
+        let vp_h = rect.height() as u32;
+        let ghost_slider = self.intensities.ghosting;
+        let burn_strength = self.intensities.burn_in;
+        // Remap ghosting slider (0.0–1.0) to mix factor for the shader.
+        // At ghost=0: mix_factor=1.0 → mix(accum, current, 1.0) = current (no ghost)
+        // At ghost=1: mix_factor=0.7 → mix(accum, current, 0.7) = 70% current + 30% ghost
+        let ghost_mix = 1.0 - ghost_slider * 0.3;
+
         unsafe {
-            // Save state
-            let prev_blend = gl.get_parameter_i32(glow::BLEND);
-            let prev_scissor = gl.get_parameter_i32(glow::SCISSOR_TEST);
-            let prev_depth = gl.get_parameter_i32(glow::DEPTH_TEST);
+            // Save state (is_enabled is the correct query for capabilities).
+            let prev_blend = gl.is_enabled(glow::BLEND);
+            let prev_scissor = gl.is_enabled(glow::SCISSOR_TEST);
+            let prev_depth = gl.is_enabled(glow::DEPTH_TEST);
+            let prev_fbo = gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) as u32;
+            let prev_fbo_handle = std::num::NonZeroU32::new(prev_fbo).map(glow::NativeFramebuffer);
 
-            // Set up
-            gl.use_program(Some(*prog));
-            gl.bind_vertex_array(Some(self.vao));
-
-            // Viewport = rect in screen coords
-            let vp_x = rect.min.x as i32;
-            let vp_y = rect.min.y as i32;
-            let vp_w = rect.width() as i32;
-            let vp_h = rect.height() as i32;
-            gl.viewport(vp_x, vp_y, vp_w, vp_h);
-
-            // Disable blending, depth, scissor for the CRT pass
-            if prev_blend != 0 {
+            // Disable blend, depth, scissor for our passes
+            if prev_blend {
                 gl.disable(glow::BLEND);
             }
-            if prev_depth != 0 {
+            if prev_depth {
                 gl.disable(glow::DEPTH_TEST);
             }
-            if prev_scissor != 0 {
+            if prev_scissor {
                 gl.disable(glow::SCISSOR_TEST);
             }
 
-            // Set uniforms
-            gl.uniform_2_f32(
-                gl.get_uniform_location(*prog, "u_resolution").as_ref(),
-                vp_w as f32,
-                vp_h as f32,
-            );
-            let elapsed = self.start_time.elapsed().as_secs_f64() as f32;
-            gl.uniform_1_f32(gl.get_uniform_location(*prog, "u_time").as_ref(), elapsed);
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_details").as_ref(),
-                self.details.factor(),
-            );
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_destruction").as_ref(),
-                self.destruction.factor(),
-            );
-            // Per-effect intensity sliders
-            let i = &self.intensities;
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_scanline_strength")
-                    .as_ref(),
-                i.scanline,
-            );
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_bloom_strength").as_ref(),
-                i.bloom,
-            );
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_noise_strength").as_ref(),
-                i.noise,
-            );
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_flicker_strength")
-                    .as_ref(),
-                i.flicker,
-            );
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_vignette_strength")
-                    .as_ref(),
-                i.vignette,
-            );
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_chromatic_strength")
-                    .as_ref(),
-                i.chromatic,
-            );
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_phosphor_strength")
-                    .as_ref(),
-                i.phosphor,
-            );
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_warp_strength").as_ref(),
-                i.warp,
-            );
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_color_drift").as_ref(),
-                i.color_drift,
-            );
-            gl.uniform_1_f32(
-                gl.get_uniform_location(*prog, "u_artifact_strength")
-                    .as_ref(),
-                i.artifacts_composite,
-            );
+            gl.bind_vertex_array(Some(self.vao));
 
-            // Bind the video texture to texture unit 0
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(native_tex));
-            gl.uniform_1_i32(
-                gl.get_uniform_location(*prog, "u_texture").as_ref(),
-                0, // texture unit index
-            );
+            let needs_accum = ghost_slider > 0.001 || burn_strength > 0.001;
 
-            // Draw
-            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            if needs_accum {
+                self.ensure_accum_size(gl, vp_w, vp_h);
 
-            // Restore state (skip VAO/program — egui re-binds them
-            // each frame before its next draw call).
-            if prev_blend != 0 {
+                // ── Pass 1: render CRT effects to temp FBO ──
+                gl.bind_framebuffer(glow::FRAMEBUFFER, self.temp_fbo);
+                gl.viewport(0, 0, vp_w as i32, vp_h as i32);
+                self.draw_crt(gl, prog, vp_w, vp_h, native_tex);
+
+                // ── Pass 2: ghost blend → ghost_fbo[ghost_write] ──
+                gl.bind_framebuffer(glow::FRAMEBUFFER, self.ghost_fbos[self.ghost_write]);
+                gl.viewport(0, 0, vp_w as i32, vp_h as i32);
+                self.draw_blend(
+                    gl,
+                    0, // u_mode = ghost (mix)
+                    self.ghost_texs[self.ghost_read].unwrap(),
+                    self.temp_tex.unwrap(),
+                    ghost_mix,
+                    0.0,
+                );
+
+                // ── Pass 3: burn-in max → burn_fbo[burn_write] ──
+                if burn_strength > 0.001 {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, self.burn_fbos[self.burn_write]);
+                    gl.viewport(0, 0, vp_w as i32, vp_h as i32);
+                    self.draw_blend(
+                        gl,
+                        1, // u_mode = burn (max)
+                        self.burn_texs[self.burn_read].unwrap(),
+                        self.temp_tex.unwrap(),
+                        0.0,
+                        0.0,
+                    );
+                }
+
+                // ── Pass 4: compose ghost + burn to screen ──
+                // Render back to whatever framebuffer egui had bound.
+                gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo_handle);
+                let vp_x = rect.min.x as i32;
+                // OpenGL viewport origin is bottom-left; egui coords are top-down.
+                let vp_y = (screen_height_px - rect.max.y) as i32;
+                gl.viewport(vp_x, vp_y, vp_w as i32, vp_h as i32);
+                if burn_strength > 0.001 {
+                    // Composite: mix(ghost, burn, burn_strength)
+                    self.draw_blend(
+                        gl,
+                        2, // u_mode = composite
+                        self.ghost_texs[self.ghost_write].unwrap(),
+                        self.burn_texs[self.burn_write].unwrap(),
+                        0.0,
+                        burn_strength,
+                    );
+                } else {
+                    // No burn-in active, just copy ghost to screen
+                    self.draw_blend(
+                        gl,
+                        0, // ghost mode = copy (ghost_factor=1 → out=current = ghost)
+                        self.ghost_texs[self.ghost_read].unwrap(),
+                        self.ghost_texs[self.ghost_write].unwrap(),
+                        1.0, // ghost_factor=1 → mix(accum, ghost, 1) = ghost
+                        0.0,
+                    );
+                }
+
+                // Swap accum indices for next frame
+                self.ghost_read = self.ghost_write;
+                self.ghost_write = 1 - self.ghost_write;
+                self.burn_read = self.burn_write;
+                self.burn_write = 1 - self.burn_write;
+            } else {
+                // ── Single-pass: CRT directly to whatever framebuffer egui had bound ──
+                gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo_handle);
+                let vp_x = rect.min.x as i32;
+                // OpenGL viewport origin is bottom-left; egui coords are top-down.
+                let vp_y = (screen_height_px - rect.max.y) as i32;
+                gl.viewport(vp_x, vp_y, vp_w as i32, vp_h as i32);
+                self.draw_crt(gl, prog, vp_w, vp_h, native_tex);
+            }
+
+            // Restore state
+            if prev_blend {
                 gl.enable(glow::BLEND);
             }
-            if prev_depth != 0 {
+            if prev_depth {
                 gl.enable(glow::DEPTH_TEST);
             }
-            if prev_scissor != 0 {
+            if prev_scissor {
                 gl.enable(glow::SCISSOR_TEST);
             }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo_handle);
+            gl.use_program(None);
+            gl.bind_vertex_array(None);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, None);
         }
     }
 
-    /// Destroy all GPU resources. Call from `App::on_exit`.
-    /// Note: currently unused since `eframe::App::on_exit` in 0.35
-    /// doesn't provide the glow context. Resources are freed when
-    /// the GL context is destroyed.
+    /// Destroy all GPU resources.
     #[allow(dead_code)]
-    pub(crate) fn destroy(&self, gl: &glow::Context) {
+    pub(crate) fn destroy(&mut self, gl: &glow::Context) {
         unsafe {
             for prog in self.programs.values() {
                 gl.delete_program(*prog);
             }
             gl.delete_shader(self.vs);
+            gl.delete_program(self.blend_prog);
             gl.delete_vertex_array(self.vao);
             gl.delete_buffer(self.vbo);
+            // Destroy FBOs and textures
+            self.destroy_fbos(gl);
         }
+    }
+
+    fn destroy_fbos(&mut self, gl: &glow::Context) {
+        unsafe {
+            for i in 0..2 {
+                if let Some(fbo) = self.ghost_fbos[i] {
+                    gl.delete_framebuffer(fbo);
+                }
+                if let Some(tex) = self.ghost_texs[i] {
+                    gl.delete_texture(tex);
+                }
+                if let Some(fbo) = self.burn_fbos[i] {
+                    gl.delete_framebuffer(fbo);
+                }
+                if let Some(tex) = self.burn_texs[i] {
+                    gl.delete_texture(tex);
+                }
+            }
+            if let Some(fbo) = self.temp_fbo {
+                gl.delete_framebuffer(fbo);
+            }
+            if let Some(tex) = self.temp_tex {
+                gl.delete_texture(tex);
+            }
+        }
+        self.temp_fbo = None;
+        self.temp_tex = None;
+        self.ghost_fbos = [None, None];
+        self.ghost_texs = [None, None];
+        self.burn_fbos = [None, None];
+        self.burn_texs = [None, None];
+        self.accum_w = 0;
+        self.accum_h = 0;
+    }
+
+    /// Create or resize all accumulator FBOs to match `(w, h)`.
+    fn ensure_accum_size(&mut self, gl: &glow::Context, w: u32, h: u32) {
+        if w == self.accum_w && h == self.accum_h {
+            return;
+        }
+
+        // Save the currently bound FBO before destroying old resources so
+        // we can restore it afterwards instead of leaving the default
+        // framebuffer bound.
+        let prev_fbo = unsafe { gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) as u32 };
+        let prev_fbo_handle = std::num::NonZeroU32::new(prev_fbo).map(glow::NativeFramebuffer);
+
+        // Destroy old resources if any.
+        self.destroy_fbos(gl);
+
+        unsafe {
+            let make_tex = || -> glow::Texture {
+                let tex = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::NEAREST as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::NEAREST as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_S,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_T,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                // Clear texture to black so first-frame reads are predictable
+                let prev_unpack = gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                let clear_pixels = vec![0u8; (w * h * 4) as usize];
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(clear_pixels.as_slice())),
+                );
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, prev_unpack);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                tex
+            };
+
+            // Temp texture (CRT output buffer)
+            let temp_tex = make_tex();
+            let temp_fbo = gl.create_framebuffer().unwrap();
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(temp_fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(temp_tex),
+                0,
+            );
+            self.temp_tex = Some(temp_tex);
+            self.temp_fbo = Some(temp_fbo);
+
+            // Ghost accumulator FBOs (ping-pong)
+            for i in 0..2 {
+                let tex = make_tex();
+                let fbo = gl.create_framebuffer().unwrap();
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(tex),
+                    0,
+                );
+                self.ghost_texs[i] = Some(tex);
+                self.ghost_fbos[i] = Some(fbo);
+            }
+
+            // Burn-in accumulator FBOs (ping-pong)
+            for i in 0..2 {
+                let tex = make_tex();
+                let fbo = gl.create_framebuffer().unwrap();
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(tex),
+                    0,
+                );
+                self.burn_texs[i] = Some(tex);
+                self.burn_fbos[i] = Some(fbo);
+            }
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo_handle);
+        }
+        self.accum_w = w;
+        self.accum_h = h;
+        self.ghost_read = 0;
+        self.ghost_write = 1;
+        self.burn_read = 0;
+        self.burn_write = 1;
+    }
+
+    /// Draw the CRT shader pass into the currently bound framebuffer.
+    unsafe fn draw_crt(
+        &self,
+        gl: &glow::Context,
+        prog: glow::Program,
+        w: u32,
+        h: u32,
+        native_tex: glow::Texture,
+    ) {
+        gl.use_program(Some(prog));
+        gl.uniform_2_f32(
+            gl.get_uniform_location(prog, "u_resolution").as_ref(),
+            w as f32,
+            h as f32,
+        );
+        let elapsed = self.start_time.elapsed().as_secs_f64() as f32;
+        gl.uniform_1_f32(gl.get_uniform_location(prog, "u_time").as_ref(), elapsed);
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_details").as_ref(),
+            self.details.factor(),
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_destruction").as_ref(),
+            self.destruction.factor(),
+        );
+        let i = &self.intensities;
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_scanline_strength")
+                .as_ref(),
+            i.scanline,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_bloom_strength").as_ref(),
+            i.bloom,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_noise_strength").as_ref(),
+            i.noise,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_flicker_strength").as_ref(),
+            i.flicker,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_vignette_strength")
+                .as_ref(),
+            i.vignette,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_chromatic_strength")
+                .as_ref(),
+            i.chromatic,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_phosphor_strength")
+                .as_ref(),
+            i.phosphor,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_warp_strength").as_ref(),
+            i.warp,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_color_drift").as_ref(),
+            i.color_drift,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(prog, "u_artifact_strength")
+                .as_ref(),
+            i.artifacts_composite,
+        );
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(native_tex));
+        gl.uniform_1_i32(gl.get_uniform_location(prog, "u_texture").as_ref(), 0);
+        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+    }
+
+    /// Draw the blend shader pass into the currently bound framebuffer.
+    /// Samples `accum_tex` and `current_tex`, outputs the blended result.
+    unsafe fn draw_blend(
+        &self,
+        gl: &glow::Context,
+        mode: i32,
+        accum_tex: glow::Texture,
+        current_tex: glow::Texture,
+        ghost_factor: f32,
+        burn_strength: f32,
+    ) {
+        gl.use_program(Some(self.blend_prog));
+        gl.uniform_1_i32(
+            gl.get_uniform_location(self.blend_prog, "u_mode").as_ref(),
+            mode,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(self.blend_prog, "u_ghost_factor")
+                .as_ref(),
+            ghost_factor,
+        );
+        gl.uniform_1_f32(
+            gl.get_uniform_location(self.blend_prog, "u_burn_strength")
+                .as_ref(),
+            burn_strength,
+        );
+        // Texture unit 0: accum (previous ghost or burn texture)
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(accum_tex));
+        gl.uniform_1_i32(
+            gl.get_uniform_location(self.blend_prog, "u_accum").as_ref(),
+            0,
+        );
+        // Texture unit 1: current (CRT output or ghost output)
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(current_tex));
+        gl.uniform_1_i32(
+            gl.get_uniform_location(self.blend_prog, "u_current")
+                .as_ref(),
+            1,
+        );
+        gl.draw_arrays(glow::TRIANGLES, 0, 6);
     }
 
     /// True when the CRT effect is active (not off).
@@ -792,15 +1376,15 @@ pub(crate) fn build_crt_callback(
                         guard.1 = Some(renderer);
                     }
                 }
-                let guard = crt_arc.lock().unwrap();
-                if let Some(ref crt) = guard.1 {
+                let mut guard = crt_arc.lock().unwrap();
+                if let Some(ref mut crt) = guard.1 {
                     if crt.is_active() {
                         // Use clip_rect from PaintCallbackInfo — it is
                         // already in physical pixels (HiDPI-safe).
                         let pixel_rect = info.clip_rect;
                         // Look up the glow native texture from egui's texture manager.
                         if let Some(native_tex) = painter.texture(egui_texture_id) {
-                            crt.paint(gl, &pixel_rect, native_tex);
+                            crt.paint(gl, &pixel_rect, native_tex, info.screen_size_px[1] as f32);
                         }
                     }
                 }

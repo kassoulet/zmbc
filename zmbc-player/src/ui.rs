@@ -7,7 +7,7 @@ use png::Encoder as PngEncoder;
 use zmbc_core::{bpp_bytes, CompressionType};
 
 use crate::app::{PlayerApp, TIMING_WINDOW};
-use crate::crt::{CrtDestruction, CrtDetails, CrtIntensities, CrtPlatform};
+use crate::crt::{crt_presets, CrtDestruction, CrtDetails, CrtIntensities, CrtPlatform};
 
 // ── Debug dashboard rendering (F1) ────────────────────────────────────────
 
@@ -259,7 +259,7 @@ impl PlayerApp {
                     self.crt_destruction.factor() * 100.0,
                 ));
                 // GPU renderer initialisation status.
-                let renderer_ready = self.crt.lock().ok().map_or(false, |g| g.1.is_some());
+                let renderer_ready = self.crt.lock().ok().is_some_and(|g| g.1.is_some());
                 ui.label(format!(
                     "Renderer:         {}",
                     if renderer_ready {
@@ -520,6 +520,7 @@ impl PlayerApp {
         let mut open = self.crt_settings_open;
         let crt_active = self.crt_platform != CrtPlatform::Off;
         let mut changed = false;
+        let mut from_preset = false;
 
         egui::Window::new("CRT Effect Settings")
             .id(egui::Id::new("crt_settings"))
@@ -544,6 +545,49 @@ impl PlayerApp {
                         changed = true;
                     }
                 });
+
+                // ── 1b. Presets dropdown ──
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new("Preset").strong().size(10.0));
+                {
+                    let presets = crt_presets();
+                    let current_label = self
+                        .crt_preset_index
+                        .and_then(|i| presets.get(i))
+                        .map_or("Custom…", |p| p.name);
+                    egui::ComboBox::new("crt_preset", "")
+                        .selected_text(current_label)
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            let custom_selected = self.crt_preset_index.is_none();
+                            if ui
+                                .selectable_label(custom_selected, "Custom…")
+                                .clicked()
+                            {
+                                self.crt_preset_index = None;
+                            }
+                            for (i, preset) in presets.iter().enumerate() {
+                                let selected = self.crt_preset_index == Some(i);
+                                let label = format!(
+                                    "{}  ({} · {} · {})",
+                                    preset.name,
+                                    preset.platform.label(),
+                                    preset.details.label(),
+                                    preset.destruction.label(),
+                                );
+                                if ui.selectable_label(selected, &label).clicked() {
+                                    // Apply the preset immediately.
+                                    self.crt_platform = preset.platform;
+                                    self.crt_details = preset.details;
+                                    self.crt_destruction = preset.destruction;
+                                    self.crt_intensities = preset.intensities;
+                                    self.crt_preset_index = Some(i);
+                                    changed = true;
+                                    from_preset = true;
+                                }
+                            }
+                        });
+                }
 
                 ui.add_space(4.0);
 
@@ -808,6 +852,17 @@ impl PlayerApp {
                         "Color Drift", color_drift,
                         "Red channel shifts warm, blue shifts cold — simulating aged capacitors and electron gun misalignment in old CRTs."
                     );
+
+                    category!("👻 GHOSTING", Color32::from_rgb(140, 160, 200),
+                        "Frame-to-frame persistence effects: ghost trails from slow phosphor decay and permanent burn-in from static UI elements. Requires multi-pass GPU rendering.");
+                    effect_row!(
+                        "Ghost Trails", ghosting,
+                        "Phosphor persistence afterimage: moving bright objects leave a fading trail for ~3-5 frames. At 100%, 30% of the previous frame is retained each frame."
+                    );
+                    effect_row!(
+                        "Burn-In", burn_in,
+                        "Permanent max-brightness accumulation: static UI elements (scores, borders, DOS prompts) leave a permanent ghost that never fades. Simulates decades of CRT phosphor wear."
+                    );
                 }
 
                 // ── 6. Reset all + keyboard hints ──
@@ -835,6 +890,9 @@ impl PlayerApp {
 
                 // ── Sync state to GPU renderer ──
                 if changed {
+                    if !from_preset {
+                        self.crt_preset_index = None;
+                    }
                     if let Ok(mut guard) = self.crt.lock() {
                         guard.0 = self.crt_platform;
                         if let Some(ref mut crt) = guard.1 {

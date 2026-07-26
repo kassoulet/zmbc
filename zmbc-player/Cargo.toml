@@ -16,3 +16,6 @@ png = "0.18"
 # CRT shader post-processing - matching eframe's glow backend
 glow = "0.17"
 egui_glow = "0.35"
+
+[dev-dependencies]
+tempfile = "3"

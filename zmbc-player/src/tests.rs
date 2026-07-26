@@ -90,6 +90,7 @@ fn make_test_app_with_dims(
         crt_destruction: CrtDestruction::Low,
         crt_intensities: CrtIntensities::default(),
         crt_settings_open: false,
+        crt_preset_index: None,
         crt_overhead_history: VecDeque::with_capacity(crate::app::TIMING_WINDOW),
         verbose: false,
         error_message: None,

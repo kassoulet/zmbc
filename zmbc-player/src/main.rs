@@ -4,6 +4,7 @@ mod audio;
 mod cache;
 mod crt;
 mod screenshot;
+mod smoke;
 mod ui;
 
 use std::fs::File;
@@ -14,6 +15,7 @@ use zmbc_core::ZmbcReader;
 
 use crate::app::PlayerApp;
 use crate::screenshot::{try_backdoor, RunOutcome};
+use crate::smoke::{try_headless_smoke, SmokeOutcome};
 
 // ── Entry point ────────────────────────────────────────────────────────────
 
@@ -45,6 +47,18 @@ fn main() -> Result<(), eframe::Error> {
         Ok(RunOutcome::NotApplicable) => {}
         Err(e) => {
             eprintln!("screenshot error: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    // ── Headless smoke-test backdoor: see `smoke::try_headless_smoke`
+    // ── for the no-window decode-N-frames path. Activated by
+    // ── `ZMBC_PLAYER_HEADLESS_FRAMES`. Exits before eframe.
+    match try_headless_smoke(&args) {
+        Ok(SmokeOutcome::Handled) => return Ok(()),
+        Ok(SmokeOutcome::NotApplicable) => {}
+        Err(e) => {
+            eprintln!("headless smoke error: {e}");
             std::process::exit(1);
         }
     }
@@ -131,6 +145,10 @@ fn print_usage() {
     eprintln!("  ZMBC_PLAYER_SCREENSHOT=N   decode frame N (0-indexed) of the .zmbc and");
     eprintln!("                              write <out.png>; exit before eframe.");
     eprintln!("                              e.g. ZMBC_PLAYER_SCREENSHOT=5 for the 6th frame.");
+    eprintln!();
+    eprintln!("  ZMBC_PLAYER_HEADLESS_FRAMES=N");
+    eprintln!("                              decode up to N frames without a window");
+    eprintln!("                              (N=0 decodes all frames).");
 }
 
 #[cfg(test)]
