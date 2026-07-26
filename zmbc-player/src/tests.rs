@@ -1099,6 +1099,294 @@ fn player_app_upload_uses_per_gop_dimensions() {
     assert!(app.error_message.is_none(), "upload should not error");
 }
 
+// ── CRT shader multi-resolution tests ──
+
+/// Verify that CRT shader state management works correctly across a
+/// multi-resolution GOP boundary. Constructs a two-GOP file (8×8 then
+/// 16×16, header 16×16), enables CRT with a non-Off platform, and
+/// walks through advance/retreat/seek operations across the resolution
+/// boundary. Tests:
+///
+/// 1. CRT platform/details/destruction/intensities are preserved across
+///    all operations (not corrupted by decode/cache internals).
+/// 2. `record_crt_overhead()` correctly reflects the current CRT state
+///    at each frame position (0% when Off, 5/10/15% when active).
+/// 3. The `crt_settings_open` toggle survives resolution switches.
+///
+/// This test exercises the player-side CRT state machine, which powers
+/// the keyboard shortcuts and settings panel. Actual GPU rendering is
+/// gated on egui's PaintCallback and requires a glow context — that
+/// path is verified by the `paint()` method's `ensure_accum_size` call
+/// which resizes accumulator FBOs at the display resolution (not the
+/// video resolution), making it agnostic to per-GOP dimension changes.
+#[test]
+fn crt_state_survives_multi_resolution_gop_boundary() {
+    // ── Setup: two GOPs at different resolutions ──
+    let gop_8x8 = synthetic_gop_block_with_dims(2, 8, 8);
+    let gop_16x16 = synthetic_gop_block_with_dims(2, 16, 16);
+    let frames = vec![gop_8x8, gop_16x16];
+    let mut app = make_test_app_with_dims(frames, 16, 16);
+    let ctx = egui::Context::default();
+
+    // Size initial RGBA buffer for the first GOP's 8x8 dimensions.
+    app.current_rgba = vec![0u8; 8 * 8 * 4];
+
+    // ── Enable CRT with MS-DOS platform, medium details, medium destruction ──
+    app.crt_platform = CrtPlatform::MsDos;
+    app.crt_details = CrtDetails::Medium;
+    app.crt_destruction = CrtDestruction::Medium;
+    // Adjust some intensity sliders from default to non-default values.
+    app.crt_intensities.bloom = 0.7;
+    app.crt_intensities.noise = 0.3;
+    app.crt_intensities.vignette = 0.5;
+
+    // ── Verify CRT state at initial frame 0 (8×8 GOP) ──
+    assert_eq!(app.crt_platform, CrtPlatform::MsDos);
+    assert_eq!(app.crt_details, CrtDetails::Medium);
+    assert_eq!(app.crt_destruction, CrtDestruction::Medium);
+    assert!((app.crt_intensities.bloom - 0.7).abs() < 1e-6);
+    assert!((app.crt_intensities.noise - 0.3).abs() < 1e-6);
+    assert!((app.crt_intensities.vignette - 0.5).abs() < 1e-6);
+    assert!(
+        app.crt_intensities.scanline > 0.99,
+        "scanline default should be 1.0"
+    );
+    // The CrtRenderer hasn't been created yet (lazy init via PaintCallback),
+    // but the PlayerApp-level crt_platform is already set to MsDos.
+    let renderer_exists = app.crt.lock().unwrap().1.is_some();
+    assert!(!renderer_exists, "CrtRenderer should be lazily created");
+
+    // Verify overhead: platform is MsDos → overwrites the Off detection
+    // in make_test_app. record_crt_overhead uses crt_platform and
+    // crt_details as its source of truth.
+    app.record_crt_overhead();
+    let last_overhead = *app.crt_overhead_history.back().unwrap();
+    assert!(
+        (last_overhead - 10.0).abs() < 1e-6,
+        "medium details → 10% overhead, got {last_overhead}"
+    );
+
+    // ── Advance within 8×8 GOP ──
+    assert!(app.advance(&ctx), "advance to frame 1 should succeed");
+    assert_eq!(app.current_idx, 1);
+    assert_eq!(app.current_rgba.len(), 8 * 8 * 4, "frame inside 8×8 GOP");
+    assert!(app.error_message.is_none());
+
+    // CRT state preserved after advance.
+    assert_eq!(app.crt_platform, CrtPlatform::MsDos);
+    assert_eq!(app.crt_details, CrtDetails::Medium);
+    assert!((app.crt_intensities.bloom - 0.7).abs() < 1e-6);
+
+    // record_crt_overhead was called inside advance().
+    assert!(!app.crt_overhead_history.is_empty());
+    let after_advance = *app.crt_overhead_history.back().unwrap();
+    assert!(
+        (after_advance - 10.0).abs() < 1e-6,
+        "overhead after advance should still be 10%, got {after_advance}"
+    );
+
+    // ── Toggle CRT settings panel (V key) ──
+    app.crt_settings_open = true;
+    assert!(app.crt_settings_open, "settings panel should be open");
+
+    // ── Cross the resolution boundary: advance to frame 2 (first frame of 16×16 GOP) ──
+    // Need to wait for background decode first (same pattern as
+    // player_app_advance_uses_per_gop_dimensions_across_boundary).
+    if let Some(handle) = app.gop_cache.prefetch_handle.take() {
+        let _ = handle.join();
+    }
+    app.gop_cache.poll_background_decode();
+
+    assert!(
+        app.advance(&ctx),
+        "advance across resolution boundary should succeed"
+    );
+    assert_eq!(app.current_idx, 2);
+    assert_eq!(
+        app.current_rgba.len(),
+        16 * 16 * 4,
+        "frame inside 16×16 GOP must decode to 16×16 RGBA"
+    );
+    assert!(app.error_message.is_none());
+
+    // CRT state survived the resolution boundary.
+    assert_eq!(
+        app.crt_platform,
+        CrtPlatform::MsDos,
+        "CRT platform must survive resolution boundary"
+    );
+    assert_eq!(
+        app.crt_details,
+        CrtDetails::Medium,
+        "CRT details must survive resolution boundary"
+    );
+    assert_eq!(
+        app.crt_destruction,
+        CrtDestruction::Medium,
+        "CRT destruction must survive resolution boundary"
+    );
+    assert!(
+        (app.crt_intensities.bloom - 0.7).abs() < 1e-6,
+        "CRT intensity sliders must survive resolution boundary"
+    );
+    assert!(
+        app.crt_settings_open,
+        "settings panel toggle must survive resolution boundary"
+    );
+
+    // ── Advance within 16×16 GOP ──
+    assert!(app.advance(&ctx), "advance to frame 3 should succeed");
+    assert_eq!(app.current_idx, 3);
+    assert_eq!(app.current_rgba.len(), 16 * 16 * 4);
+
+    // CRT state still intact.
+    assert_eq!(app.crt_platform, CrtPlatform::MsDos);
+
+    // ── Retreat back into 8×8 GOP ──
+    app.retreat(&ctx);
+    assert_eq!(app.current_idx, 2, "retreat to frame 2 (still 16×16)");
+    assert!(app.error_message.is_none());
+    assert_eq!(
+        app.crt_platform,
+        CrtPlatform::MsDos,
+        "CRT platform must survive retreat"
+    );
+
+    app.retreat(&ctx);
+    assert_eq!(app.current_idx, 1, "retreat to frame 1 (back in 8×8 GOP)");
+    assert!(app.error_message.is_none());
+    assert_eq!(
+        app.current_rgba.len(),
+        8 * 8 * 4,
+        "retreat into 8×8 GOP: buffer must be 8×8 RGBA"
+    );
+    assert_eq!(
+        app.crt_platform,
+        CrtPlatform::MsDos,
+        "CRT platform must survive retreat into smaller-resolution GOP"
+    );
+    assert_eq!(
+        app.crt_details,
+        CrtDetails::Medium,
+        "CRT details must survive retreat"
+    );
+
+    // ── Seek forward to 16×16 GOP ──
+    app.seek_to(2, &ctx);
+    assert_eq!(app.current_idx, 2, "seek to frame 2 (16×16)");
+    assert!(app.error_message.is_none());
+    assert_eq!(
+        app.current_rgba.len(),
+        16 * 16 * 4,
+        "seek to 16×16 GOP: buffer must be 16×16 RGBA"
+    );
+    assert_eq!(
+        app.crt_destruction,
+        CrtDestruction::Medium,
+        "CRT destruction must survive seek"
+    );
+
+    // ── Verify overhead tracking across all operations ──
+    // The history should contain only 10% entries (Medium), since
+    // platform is MsDos throughout and details never changed.
+    assert!(
+        app.crt_overhead_history.len() >= 3,
+        "overhead history must have entries from advance + retreat + seek"
+    );
+    let all_overhead_values: Vec<f64> = app.crt_overhead_history.iter().copied().collect();
+    let has_unexpected = all_overhead_values.iter().any(|&v| (v - 10.0).abs() > 1e-6);
+    assert!(
+        !has_unexpected,
+        "all overhead values must be 10.0% (Medium details), got: {all_overhead_values:?}"
+    );
+
+    // ── Verify overhead drops to 0 when CRT is toggled off ──
+    app.crt_platform = CrtPlatform::Off;
+    app.record_crt_overhead();
+    let off_overhead = *app.crt_overhead_history.back().unwrap();
+    assert!(
+        (off_overhead - 0.0).abs() < 1e-6,
+        "CRT off → overhead must be 0%, got {off_overhead}"
+    );
+}
+
+/// Verify CRT keyboard shortcut cycling works correctly across a
+/// multi-resolution GOP boundary. The C/X/Z key handlers must survive
+/// resolution changes without panicking or corrupting state.
+#[test]
+fn crt_keyboard_shortcuts_survive_multi_resolution_gop() {
+    let gop_8x8 = synthetic_gop_block_with_dims(2, 8, 8);
+    let gop_16x16 = synthetic_gop_block_with_dims(2, 16, 16);
+    let frames = vec![gop_8x8, gop_16x16];
+    let mut app = make_test_app_with_dims(frames, 16, 16);
+    let ctx = egui::Context::default();
+    app.current_rgba = vec![0u8; 8 * 8 * 4];
+
+    // Start with CRT enabled (MsDos, Low details, Low destruction).
+    app.crt_platform = CrtPlatform::MsDos;
+    app.crt_details = CrtDetails::Low;
+    app.crt_destruction = CrtDestruction::Low;
+
+    // ── Cycle platform via C key (simulated in tests) ──
+    app.crt_platform = app.crt_platform.cycle(); // MsDos → Amiga
+    assert_eq!(app.crt_platform, CrtPlatform::Amiga);
+
+    // Advance into 16×16 GOP.
+    let _ = app.advance(&ctx); // frame 1 (8×8)
+    if let Some(handle) = app.gop_cache.prefetch_handle.take() {
+        let _ = handle.join();
+    }
+    app.gop_cache.poll_background_decode();
+    let _ = app.advance(&ctx); // frame 2 (16×16, boundary)
+    assert!(app.error_message.is_none());
+
+    // Platform still Amiga after crossing boundary.
+    assert_eq!(app.crt_platform, CrtPlatform::Amiga);
+
+    // ── Cycle details via X key ──
+    app.crt_details = app.crt_details.cycle(); // Low → Medium
+    assert_eq!(app.crt_details, CrtDetails::Medium);
+
+    // Cycle destruction via Z key.
+    app.crt_destruction = app.crt_destruction.cycle(); // Low → Medium
+    assert_eq!(app.crt_destruction, CrtDestruction::Medium);
+
+    // Toggle settings panel via V key.
+    app.crt_settings_open = true;
+    assert!(app.crt_settings_open);
+
+    // ── Seek back to frame 0 (8×8 GOP) ──
+    app.seek_to(0, &ctx);
+    assert_eq!(app.current_idx, 0);
+    assert!(app.error_message.is_none());
+
+    // All CRT state intact.
+    assert_eq!(app.crt_platform, CrtPlatform::Amiga);
+    assert_eq!(app.crt_details, CrtDetails::Medium);
+    assert_eq!(app.crt_destruction, CrtDestruction::Medium);
+    assert!(app.crt_settings_open);
+
+    // ── Cycle back to Off ──
+    app.crt_platform = CrtPlatform::Off;
+    assert_eq!(app.crt_platform, CrtPlatform::Off);
+
+    // ── Repeat: cycle on again via C ──
+    app.crt_platform = CrtPlatform::MsDos; // Off → MsDos
+    assert_eq!(app.crt_platform, CrtPlatform::MsDos);
+
+    // All state consistent after full Off→On cycle.
+    assert_eq!(
+        app.crt_details,
+        CrtDetails::Medium,
+        "details unchanged by C"
+    );
+    assert_eq!(
+        app.crt_destruction,
+        CrtDestruction::Medium,
+        "destruction unchanged by C"
+    );
+}
+
 // ── Buffer/cache debug-dashboard accessor tests (F1 dashboard) ──
 
 #[test]

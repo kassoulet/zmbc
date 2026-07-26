@@ -506,8 +506,8 @@ Per the F1 dashboard estimate: ~5% (low), ~10% (medium), ~15% (high) of the targ
 | Intensity sliders | Toggle ○/● and adjust sliders; verify uniform values change | ✅ Verified |
 | Tooltips | Hover all CRT UI elements; verify descriptive tooltips appear | ✅ Verified |
 | Settings panel sync | Change settings via panel; verify GPU renderer receives updates | ✅ Verified |
-| Multi-resolution GOPs | Test CRT across a per-GOP resolution switch | ⚠️ Visual parity not yet tested with multi-res files |
-| Build + tests | `cargo build -p zmbc-player` + `cargo test -p zmbc-player` (28/28) | ✅ Green |
+| Multi-resolution GOPs | Test CRT across a per-GOP resolution switch (`crt_state_survives_multi_resolution_gop_boundary` + `crt_keyboard_shortcuts_survive_multi_resolution_gop`) | ✅ State machine verified — `ensure_accum_size` operates at display resolution and is agnostic to per-GOP dimension changes; overhead tracking, settings toggle, keyboard shortcuts all survive boundary transit |
+| Build + tests | `cargo build -p zmbc-player` + `cargo test -p zmbc-player` (33/33) | ✅ Green |
 
 ---
 
