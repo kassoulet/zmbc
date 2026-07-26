@@ -50,12 +50,35 @@ stem=$(basename -- "$input" .avi)
 stem=${stem%.*}
 output="$outputs_dir/${stem}.zmbc"
 
+# ── Build encoder args ─────────────────────────────────────────────────────
+extra_args=()
+
+# Multi-resolution: keep each input's native resolution in concat encodes
+if [[ "${ZMBC_FARM_MULTI_RES:-false}" == "true" ]]; then
+    extra_args+=("--multi-res")
+    echo "avi-to-zmbc: --multi-res enabled" >&2
+fi
+
+# Force integer-zoom detection: detect integer scaling even for native DOS res
+if [[ "${ZMBC_FARM_FORCE_INTEGER_ZOOM:-false}" == "true" ]]; then
+    extra_args+=("--force-integer-zoom")
+    echo "avi-to-zmbc: --force-integer-zoom enabled" >&2
+fi
+
+# Zstd compression level (1=fast, 19=best)
+zstd_level="${ZMBC_FARM_ZSTD_LEVEL:-19}"
+if [[ "$zstd_level" != "19" ]]; then
+    extra_args+=(--zstd-level "$zstd_level")
+    echo "avi-to-zmbc: --zstd-level $zstd_level" >&2
+fi
+
 # ── Run the encoder ───────────────────────────────────────────────────────
 echo "avi-to-zmbc: $input → $output" >&2
 zmbc-encoder pack \
     --from-video "$input" \
     --output "$output" \
-    --audio-codec opus --opus-bitrate 96
+    --audio-codec opus --opus-bitrate 96 \
+    "${extra_args[@]}"
 
 # ── Report result ─────────────────────────────────────────────────────────
 if [[ -f "$output" ]]; then

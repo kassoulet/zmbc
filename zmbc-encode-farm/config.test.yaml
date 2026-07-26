@@ -19,6 +19,15 @@ mkv_workers: 2
 zmbc_enabled: true
 zmbc_workers: 1
 
+# Multi-resolution support — keep each input's native resolution in concat encodes
+multi_res: true
+
+# Force integer-zoom detection — detect integer scaling even for native DOS res
+force_integer_zoom: false
+
+# Zstd compression level: 1 (fast) for testing, 19 (best) for production
+zstd_level: 1
+
 # Pipeline commands (relative to zmbc-encode-farm/)
 mkv_command: "./avi-to-mkv.sh {input}"
 zmbc_command: "./avi-to-zmbc.sh {input}"

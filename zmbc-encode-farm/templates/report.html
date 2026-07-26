@@ -140,7 +140,7 @@
           <tbody>
           {% for f in report.files %}
             <tr>
-              <td><code>{{ f.filename }}</code></td>
+              <td><a href="/video/{{ f.filename }}"><code>{{ f.filename }}</code></a></td>
               <td>
                 {% if f.width and f.height %}
                 {{ f.width }}&times;{{ f.height }}

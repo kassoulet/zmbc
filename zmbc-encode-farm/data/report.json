@@ -1,0 +1,24 @@
+{
+  "generated_at": "2026-07-26T10:08:50.663391Z",
+  "summary": {
+    "total": 0,
+    "queued": 0,
+    "running": 0,
+    "completed": 0,
+    "failed": 0
+  },
+  "totals": {
+    "input_bytes": 0,
+    "mkv_bytes": 0,
+    "zmbc_bytes": 0,
+    "mkv_time_s": 0.0,
+    "zmbc_time_s": 0.0,
+    "frame_count": 0,
+    "file_count": 0,
+    "mkv_done": 0,
+    "zmbc_done": 0,
+    "mkv_savings_pct": null,
+    "zmbc_savings_pct": null
+  },
+  "files": []
+}

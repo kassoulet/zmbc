@@ -1,0 +1,412 @@
+{% extends "base.html" %}
+{% block content %}
+<div id="main-content">
+  <nav aria-label="breadcrumb" class="mb-3">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">Dashboard</a></li>
+      <li class="breadcrumb-item active">{{ filename }}</li>
+    </ol>
+  </nav>
+
+  <div class="d-flex justify-content-between align-items-start mb-4">
+    <h2 class="mb-0"><code>{{ filename }}</code></h2>
+    <div>
+      <form action="/api/jobs/remove" method="POST" style="display:inline;">
+        <input type="hidden" name="filename" value="{{ filename }}">
+        <button type="submit" class="btn btn-sm btn-outline-danger"
+                onclick="return confirm('Remove {{ filename }} from the queue?')">
+          &#10005; Remove
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <div class="row g-3 mb-4">
+
+    <!-- ── Video Info Card ── -->
+    <div class="col-md-6">
+      <div class="card h-100">
+        <div class="card-header d-flex align-items-center gap-2">
+          <span>🎬</span>
+          <span class="fw-semibold">Video Info</span>
+          {% if meta.width and meta.height %}
+          <span class="badge bg-light text-dark ms-auto">{{ meta.width }}&times;{{ meta.height }}</span>
+          {% endif %}
+        </div>
+        <div class="card-body">
+          <table class="table table-sm table-borderless mb-0">
+            <tbody>
+              <tr>
+                <td class="text-muted" style="width: 140px;">Resolution</td>
+                <td class="fw-semibold">
+                  {% if meta.width and meta.height %}
+                    {{ meta.width }} &times; {{ meta.height }}
+                  {% else %}&mdash;{% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td class="text-muted">Frame Count</td>
+                <td>
+                  {% if meta.frame_count %}
+                    {{ "{:,}".format(meta.frame_count) }}
+                  {% else %}&mdash;{% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td class="text-muted">Framerate</td>
+                <td>
+                  {% if meta.fps %}
+                    {% if meta.fps is string %}
+                      {{ meta.fps }}
+                    {% else %}
+                      {{ "%.3f"|format(meta.fps) }} fps
+                    {% endif %}
+                  {% else %}&mdash;{% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td class="text-muted">Duration</td>
+                <td>
+                  {% if meta.duration_seconds %}
+                    {{ "%.1f"|format(meta.duration_seconds) }}s
+                  {% else %}&mdash;{% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td class="text-muted">Video Codec</td>
+                <td><code>{{ meta.video_codec or "&mdash;" }}</code></td>
+              </tr>
+              <tr>
+                <td class="text-muted">Audio Codec</td>
+                <td><code>{{ meta.audio_codec or "&mdash;" }}</code></td>
+              </tr>
+              <tr>
+                <td class="text-muted">Input Size</td>
+                <td>
+                  {% if meta.input_size %}
+                    {{ (meta.input_size / 1048576)|round(2) }} MB
+                  {% else %}&mdash;{% endif %}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── Pipeline Status Card ── -->
+    <div class="col-md-6">
+      <div class="card h-100">
+        <div class="card-header d-flex align-items-center gap-2">
+          <span>🔧</span>
+          <span class="fw-semibold">Pipeline Status</span>
+        </div>
+        <div class="card-body">
+          <table class="table table-sm table-borderless mb-0">
+            <tbody>
+              <tr>
+                <td class="text-muted" style="width: 140px;">Metadata</td>
+                <td>
+                  {% if job.meta_state == "confirmed" %}
+                    <span class="badge bg-success">Confirmed</span>
+                  {% elif job.meta_state == "needs_review" %}
+                    <span class="badge bg-warning text-dark">Needs Review</span>
+                  {% elif job.meta_state == "searching" %}
+                    <span class="badge bg-info">Searching...</span>
+                  {% elif job.meta_state == "failed" %}
+                    <span class="badge bg-danger">Failed</span>
+                  {% elif job.meta_state == "pending" %}
+                    <span class="badge bg-secondary">Pending</span>
+                  {% else %}
+                    <span class="badge bg-secondary">{{ job.meta_state }}</span>
+                  {% endif %}
+
+                  {% if job.meta_confirmed and not job.meta_confirmed.get('_no_match') %}
+                    <span class="text-muted ms-2 small">{{ job.meta_confirmed.get('title', '') }}</span>
+                  {% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td class="text-muted">MKV</td>
+                <td>
+                  {% if job.mkv_state == "completed" %}
+                    <span class="badge bg-success">Completed</span>
+                    {% if job.mkv_meta.output_size %}
+                      <span class="text-muted ms-2 small">{{ (job.mkv_meta.output_size / 1024)|round(0)|int }} KB</span>
+                    {% endif %}
+                  {% elif job.mkv_state == "running" %}
+                    <span class="badge bg-info">Running</span>
+                  {% elif job.mkv_state == "failed" %}
+                    <span class="badge bg-danger">Failed</span>
+                  {% else %}
+                    <span class="badge bg-secondary">{{ job.mkv_state|capitalize }}</span>
+                  {% endif %}
+                  {% if job.mkv_finish_time %}
+                    <span class="text-muted ms-2 small">{{ datetime.fromtimestamp(job.mkv_finish_time).strftime('%H:%M:%S') }}</span>
+                  {% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td class="text-muted">ZMBC</td>
+                <td>
+                  {% if concat_group %}
+                    <span class="badge bg-info">Concat Group</span>
+                    <span class="text-muted ms-2 small">
+                      <a href="/video/{{ concat_group.member_files|first }}">{{ concat_group.production_name }}</a>
+                      ({{ concat_group.member_count }} files, state: {{ concat_group.zmbc_state }})
+                    </span>
+                  {% elif job.zmbc_state == "completed" %}
+                    <span class="badge bg-success">Completed</span>
+                    {% if job.zmbc_meta.output_size %}
+                      <span class="text-muted ms-2 small">{{ (job.zmbc_meta.output_size / 1024)|round(0)|int }} KB</span>
+                    {% endif %}
+                  {% elif job.zmbc_state == "running" %}
+                    <span class="badge bg-info">Running</span>
+                  {% elif job.zmbc_state == "failed" %}
+                    <span class="badge bg-danger">Failed</span>
+                  {% else %}
+                    <span class="badge bg-secondary">{{ job.zmbc_state|capitalize }}</span>
+                  {% endif %}
+                  {% if job.zmbc_finish_time %}
+                    <span class="text-muted ms-2 small">{{ datetime.fromtimestamp(job.zmbc_finish_time).strftime('%H:%M:%S') }}</span>
+                  {% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td class="text-muted">Timing</td>
+                <td>
+                  {% if job.mkv_meta.encode_time_seconds and job.zmbc_meta.encode_time_seconds %}
+                    <span class="small">
+                      MKV: {{ "%.1f"|format(job.mkv_meta.encode_time_seconds) }}s
+                      &middot;
+                      ZMBC: {{ "%.1f"|format(job.zmbc_meta.encode_time_seconds) }}s
+                    </span>
+                  {% elif job.mkv_meta.encode_time_seconds %}
+                    <span class="small">MKV: {{ "%.1f"|format(job.mkv_meta.encode_time_seconds) }}s</span>
+                  {% elif job.zmbc_meta.encode_time_seconds %}
+                    <span class="small">ZMBC: {{ "%.1f"|format(job.zmbc_meta.encode_time_seconds) }}s</span>
+                  {% else %}&mdash;{% endif %}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="row g-3 mb-4">
+
+    <!-- ── Production Metadata Card ── -->
+    <div class="col-md-6">
+      <div class="card h-100">
+        <div class="card-header d-flex align-items-center gap-2">
+          <span>🏷️</span>
+          <span class="fw-semibold">Production Metadata</span>
+          {% if job.meta_production_name %}
+          <span class="badge bg-light text-dark ms-auto">{{ job.meta_production_name }}</span>
+          {% endif %}
+        </div>
+        <div class="card-body">
+          {% if job.meta_state == "confirmed" and job.meta_confirmed and not job.meta_confirmed.get('_no_match') %}
+            {% set m = job.meta_confirmed %}
+            <table class="table table-sm table-borderless mb-0">
+              <tbody>
+                {% if m.title %}
+                <tr>
+                  <td class="text-muted" style="width: 140px;">Title</td>
+                  <td class="fw-semibold">{{ m.title }}</td>
+                </tr>
+                {% endif %}
+                {% if m.pouet_id %}
+                <tr>
+                  <td class="text-muted">Pouët ID</td>
+                  <td>
+                    <a href="https://www.pouet.net/prod.php?which={{ m.pouet_id }}" target="_blank" rel="noopener">
+                      #{{ m.pouet_id }}
+                    </a>
+                  </td>
+                </tr>
+                {% endif %}
+                {% if m.type %}
+                <tr>
+                  <td class="text-muted">Type</td>
+                  <td><span class="badge {% if m.type == 'demo' %}bg-success{% elif m.type in ('64k','4k','intro') %}bg-info text-dark{% else %}bg-secondary{% endif %}">{{ m.type }}</span></td>
+                </tr>
+                {% endif %}
+                {% if m.author %}
+                <tr>
+                  <td class="text-muted">Author / Group</td>
+                  <td>{{ m.author }}</td>
+                </tr>
+                {% endif %}
+                {% if m.groups %}
+                <tr>
+                  <td class="text-muted">Groups</td>
+                  <td>{{ m.groups|join(", ") }}</td>
+                </tr>
+                {% endif %}
+                {% if m.release_date %}
+                <tr>
+                  <td class="text-muted">Release Date</td>
+                  <td>{{ m.release_date[:10] if m.release_date|length > 10 else m.release_date }}</td>
+                </tr>
+                {% endif %}
+                {% if m.platforms %}
+                <tr>
+                  <td class="text-muted">Platform</td>
+                  <td>{{ m.platforms|join(", ") }}</td>
+                </tr>
+                {% endif %}
+                {% if m.vote_avg %}
+                <tr>
+                  <td class="text-muted">Pouët Rating</td>
+                  <td>{{ "%.1f"|format(m.vote_avg) }} / 10</td>
+                </tr>
+                {% endif %}
+              </tbody>
+            </table>
+          {% elif job.meta_state == "confirmed" and job.meta_confirmed and job.meta_confirmed.get('_no_match') %}
+            <p class="text-muted mb-0"><em>Skipped — no matching production found.</em></p>
+          {% elif job.meta_state == "needs_review" %}
+            <p class="text-muted mb-0">
+              <em>Pending review.</em>
+              <a href="/metadata" class="btn btn-sm btn-warning ms-2">Review</a>
+            </p>
+          {% else %}
+            <p class="text-muted mb-0"><em>No production metadata yet.</em></p>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+
+    <!-- ── Encode Settings Card ── -->
+    <div class="col-md-6">
+      <div class="card h-100">
+        <div class="card-header d-flex align-items-center gap-2">
+          <span>⚙️</span>
+          <span class="fw-semibold">Encode Settings</span>
+          <span class="badge bg-light text-dark ms-auto">farm config</span>
+        </div>
+        <div class="card-body">
+          <table class="table table-sm table-borderless mb-0">
+            <tbody>
+              <tr>
+                <td class="text-muted" style="width: 180px;">Multi-resolution</td>
+                <td>
+                  {% if settings.multi_res %}
+                    <span class="badge bg-success">Enabled</span>
+                    <small class="text-muted ms-1">Each input keeps native resolution</small>
+                  {% else %}
+                    <span class="badge bg-secondary">Disabled</span>
+                    <small class="text-muted ms-1">All inputs forced to first input's res</small>
+                  {% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td class="text-muted">Force integer zoom</td>
+                <td>
+                  {% if settings.force_integer_zoom %}
+                    <span class="badge bg-success">Enabled</span>
+                    <small class="text-muted ms-1">Detect integer scaling even for native DOS res</small>
+                  {% else %}
+                    <span class="badge bg-secondary">Disabled</span>
+                    <small class="text-muted ms-1">Only detect zoom for ambiguous resolutions</small>
+                  {% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td class="text-muted">Audio Codec</td>
+                <td><code>{{ settings.audio_codec }}</code>
+                  {% if settings.audio_codec == "opus" %}
+                    <span class="text-muted ms-1 small">@ {{ settings.opus_bitrate }} kbps</span>
+                  {% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td class="text-muted">ZMBC Mode</td>
+                <td><code>zstd</code>{% if settings.zstd_level is defined %} @ level {{ settings.zstd_level }}{% endif %}</td>
+              </tr>
+              <tr>
+                <td class="text-muted">Pipelines</td>
+                <td>
+                  {% if settings.mkv_enabled %}
+                    <span class="badge bg-success">MKV repack</span>
+                  {% else %}
+                    <span class="badge bg-secondary">MKV disabled</span>
+                  {% endif %}
+                  {% if settings.zmbc_enabled %}
+                    <span class="badge bg-warning text-dark">ZMBC encode</span>
+                  {% else %}
+                    <span class="badge bg-secondary">ZMBC disabled</span>
+                  {% endif %}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- ── Compression Comparison ── -->
+  {% if meta.input_size %}
+  <div class="card mb-4">
+    <div class="card-header d-flex align-items-center gap-2">
+      <span>📦</span>
+      <span class="fw-semibold">Compression</span>
+    </div>
+    <div class="card-body">
+      <div class="d-flex align-items-center mb-2">
+        <span class="me-2 fw-semibold" style="min-width: 80px;">Source</span>
+        <div class="progress flex-grow-1" style="height: 24px;">
+          <div class="progress-bar bg-secondary" role="progressbar" style="width: 100%;">
+            {{ (meta.input_size / 1048576)|round(2) }} MB
+          </div>
+        </div>
+      </div>
+      <div class="d-flex align-items-center mb-2">
+        <span class="me-2 fw-semibold" style="min-width: 80px;">MKV</span>
+        <div class="progress flex-grow-1" style="height: 24px;">
+          {% set mkv_pct = (job.mkv_meta.output_size / meta.input_size * 100) if meta.input_size and job.mkv_meta.output_size else 0 %}
+          <div class="progress-bar bg-success" role="progressbar" style="width: {{ mkv_pct }}%;">
+            {% if mkv_pct > 15 %}{{ (job.mkv_meta.output_size / 1048576)|round(2) }} MB{% endif %}
+          </div>
+        </div>
+        <span class="ms-2 text-nowrap text-success fw-semibold small">&minus;{{ "%.1f"|format(100 - mkv_pct) }}%</span>
+      </div>
+      <div class="d-flex align-items-center">
+        <span class="me-2 fw-semibold" style="min-width: 80px;">ZMBC</span>
+        <div class="progress flex-grow-1" style="height: 24px;">
+          {% set zmbc_pct = (job.zmbc_meta.output_size / meta.input_size * 100) if meta.input_size and job.zmbc_meta.output_size else 0 %}
+          <div class="progress-bar bg-warning" role="progressbar" style="width: {{ zmbc_pct }}%;">
+            {% if zmbc_pct > 15 %}{{ (job.zmbc_meta.output_size / 1048576)|round(2) }} MB{% endif %}
+          </div>
+        </div>
+        <span class="ms-2 text-nowrap text-warning fw-semibold small">&minus;{{ "%.1f"|format(100 - zmbc_pct) }}%</span>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  <!-- ── Logs ── -->
+  <div class="card mb-4">
+    <div class="card-header d-flex align-items-center gap-2">
+      <span>📋</span>
+      <span class="fw-semibold">Logs</span>
+    </div>
+    <div class="card-body">
+      <div class="d-flex gap-2">
+        <a href="/logs/{{ filename }}" class="btn btn-outline-secondary btn-sm">View Full Logs</a>
+        {% if concat_group %}
+        <a href="/logs/{{ concat_group.production_name }}" class="btn btn-outline-info btn-sm">Concat Log</a>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <a href="/" class="btn btn-secondary">Back to Dashboard</a>
+</div>
+{% endblock %}

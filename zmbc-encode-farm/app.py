@@ -27,6 +27,9 @@ DEFAULT_CONFIG = {
     "zmbc_enabled": True,
     "zmbc_workers": 2,
     "metadata_workers": 1,
+    "multi_res": True,
+    "force_integer_zoom": False,
+    "zstd_level": 19,
     "mkv_command": "./avi-to-mkv.sh {input}",
     "zmbc_command": "./avi-to-zmbc.sh {input}",
     "data_dir": "./data",
@@ -511,6 +514,9 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
         try:
             subprocess_env = os.environ.copy()
             subprocess_env["ZMBC_FARM_DATA_DIR"] = data_dir
+            subprocess_env["ZMBC_FARM_MULTI_RES"] = str(config.get("multi_res", True)).lower()
+            subprocess_env["ZMBC_FARM_FORCE_INTEGER_ZOOM"] = str(config.get("force_integer_zoom", False)).lower()
+            subprocess_env["ZMBC_FARM_ZSTD_LEVEL"] = str(config.get("zstd_level", 19))
             encoder_dir = "/home/gautier/target/release"
             subprocess_env["PATH"] = f"{encoder_dir}:{subprocess_env.get('PATH', '')}"
             proc = await asyncio.create_subprocess_shell(
@@ -942,6 +948,13 @@ async def concat_worker_loop(
         if audio_codec == "opus":
             cmd.extend(["--opus-bitrate", str(opus_bitrate)])
         cmd.extend(["--loose-concat"])
+        if config.get("multi_res", True):
+            cmd.append("--multi-res")
+        if config.get("force_integer_zoom", False):
+            cmd.append("--force-integer-zoom")
+        zstd_level = config.get("zstd_level", 19)
+        if zstd_level != 19:
+            cmd.extend(["--zstd-level", str(zstd_level)])
 
         log_file = data_dir_path / "logs" / f"{safe_name}.concat.log"
         log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1333,6 +1346,83 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 for j in sorted(state.jobs.values(), key=lambda x: x.filename)
             ],
         }
+
+    @app.get("/video/{filename:path}", response_class=HTMLResponse)
+    async def video_info(request: Request, filename: str):
+        """Page showing detailed info, metadata and settings for a single file."""
+        job = state.jobs.get(filename)
+        if job is None:
+            return HTMLResponse(f"Unknown file: {filename}", status_code=404)
+
+        meta = job.mixdown_meta()
+
+        # Build encoding settings summary
+        settings = {
+            "multi_res": config.get("multi_res", True),
+            "force_integer_zoom": config.get("force_integer_zoom", False),
+            "zstd_level": config.get("zstd_level", 19),
+            "audio_codec": config.get("concat_audio_codec", "opus"),
+            "opus_bitrate": config.get("concat_opus_bitrate", 96),
+            "mkv_enabled": config.get("mkv_enabled", True),
+            "zmbc_enabled": config.get("zmbc_enabled", True),
+        }
+
+        # Check if this file was consumed by a concat group
+        concat_group = None
+        for g in state.concat_groups.values():
+            if filename in g.member_files:
+                concat_group = {
+                    "production_name": g.production_name,
+                    "zmbc_state": g.zmbc_state,
+                    "zmbc_output": g.zmbc_output,
+                    "member_count": len(g.member_files),
+                }
+                break
+
+        return render_template("video.html",
+            request=request,
+            filename=filename,
+            job=job,
+            meta=meta,
+            settings=settings,
+            concat_group=concat_group,
+            datetime=datetime,
+        )
+
+    @app.get("/api/jobs/{filename:path}")
+    async def api_job_detail(filename: str):
+        """JSON detail for a single job."""
+        job = state.jobs.get(filename)
+        if job is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+
+        meta = job.mixdown_meta()
+
+        # Try to parse zoom info from log files
+        zoom_info = {}
+        for stage in ("mkv", "zmbc"):
+            p = log_path(config["data_dir"], filename, stage)
+            if p.exists():
+                text = p.read_text()
+                for line in text.split("\n"):
+                    if "[zoom" in line.lower():
+                        zoom_info[stage] = line.strip()
+                    if "native" in line.lower() and "res" in line.lower():
+                        zoom_info[stage] = line.strip()
+
+        return JSONResponse({
+            "filename": filename,
+            "meta": meta,
+            "mkv_state": job.mkv_state,
+            "zmbc_state": job.zmbc_state,
+            "meta_state": job.meta_state,
+            "meta_production_name": job.meta_production_name or None,
+            "meta_confirmed": job.meta_confirmed,
+            "meta_candidates": job.meta_candidates,
+            "mkv_meta": job.mkv_meta,
+            "zmbc_meta": job.zmbc_meta,
+            "zoom_info": zoom_info,
+        })
 
     @app.get("/api/workers")
     async def api_workers():

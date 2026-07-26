@@ -9,6 +9,18 @@ concat_workers: 1
 # Audio codec for concat encodes: flac (default) or opus
 concat_audio_codec: flac
 concat_opus_bitrate: 96
+
+# Multi-resolution support — keep each input's native resolution in concat encodes
+multi_res: true
+
+# Force integer-zoom detection — even for native DOS resolutions, detect integer
+# scaling (e.g. 640x400 detecting as 2× of 320×200) and encode at the native
+# resolution for better compression on content with block-aligned upscaling.
+force_integer_zoom: false
+
+# Zstd compression level: 1 (fast) for testing, 19 (best) for production
+zstd_level: 19
+
 mkv_command: "./avi-to-mkv.sh {input}"
 zmbc_command: "./avi-to-zmbc.sh {input}"
 data_dir: "./data"
