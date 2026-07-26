@@ -19,6 +19,22 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ["zmbc-decoder-wasm", "zmbc-web-encoder"],
   },
+  server: {
+    proxy: {
+      "/manifest.json": {
+        target: "http://localhost:8000",
+        changeOrigin: true,
+      },
+      "/zmbc-tv": {
+        target: "http://localhost:8000",
+        changeOrigin: true,
+      },
+      "/data": {
+        target: "http://localhost:8000",
+        changeOrigin: true,
+      },
+    },
+  },
   resolve: {
     alias: {
       "zmbc-decoder-wasm": path.resolve(

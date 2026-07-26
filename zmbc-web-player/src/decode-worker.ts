@@ -1,0 +1,150 @@
+/**
+ * Decode worker — runs the WASM ZMBC decoder off the main thread.
+ *
+ * Protocol (request/response with `id` matching):
+ *
+ *   Main → Worker:
+ *     { id, type: "initWasm",           module?: WebAssembly.Module }
+ *     { id, type: "loadFromArrayBuffer", buffer: ArrayBuffer }       ← transferred
+ *     { id, type: "loadStreaming",       headerBytes: Uint8Array, indexEntries: FooterIndexEntry[] }
+ *     { id, type: "decodeFrame",         index: number }
+ *     { id, type: "decodeFrameBlock",    blockBytes: ArrayBuffer }   ← transferred
+ *     { id, type: "resetState",          headerBytes: Uint8Array, indexEntries: FooterIndexEntry[] }
+ *
+ *   Worker → Main:
+ *     { id, type: "initialized" }
+ *     { id, type: "loaded",              header, bpp, frameCount, metadataJson, footerIndex }
+ *     { id, type: "streamingLoaded" }
+ *     { id, type: "frameDecoded",        pixels: Uint8Array, lastAudio, lastAudioStartFrame, lastGopWidth, lastGopHeight }
+ *     { id, type: "blockDecoded",        allPixels: Uint8Array, lastAudio, lastAudioStartFrame, lastGopWidth, lastGopHeight }
+ *     { id, type: "stateReset" }
+ *     { id, type: "error",              message }
+ *
+ * Transferables are used for large ArrayBuffers to avoid copies across
+ * the thread boundary: blockBytes → worker, allPixels ← worker.
+ */
+
+// ── Types (declared inline — no import from shared package needed for the
+//    worker's separate Vite compilation context) ──────────────────────────
+
+interface FooterIndexEntry {
+  offset: number;
+  is_keyframe: boolean;
+}
+
+// ── Worker state ───────────────────────────────────────────────────────
+
+let wasm: any = null;
+let stateful: any = null;
+
+// ── Message handler ────────────────────────────────────────────────────
+
+self.onmessage = async (e: MessageEvent) => {
+  const { id, type, ...data } = e.data;
+
+  try {
+    switch (type) {
+      // ── Init ────────────────────────────────────────────────────────
+      case "initWasm": {
+        const mod = await import("zmbc-decoder-wasm");
+        if (data.module instanceof WebAssembly.Module) {
+          mod.initSync({ module: data.module });
+        } else {
+          await mod.default();
+        }
+        wasm = mod;
+        self.postMessage({ id, type: "initialized" });
+        break;
+      }
+
+      // ── Full-file load ──────────────────────────────────────────────
+      case "loadFromArrayBuffer": {
+        const buf = new Uint8Array(data.buffer);
+        stateful = new wasm.ZmbcWasmDecoder(buf);
+        const footerIndex: FooterIndexEntry[] = stateful.footer_index ?? [];
+        self.postMessage({
+          id,
+          type: "loaded",
+          header: stateful.header,
+          bpp: stateful.bpp,
+          frameCount: stateful.frame_count,
+          metadataJson: stateful.metadata_json,
+          footerIndex,
+        });
+        break;
+      }
+
+      // ── Streaming load ──────────────────────────────────────────────
+      case "loadStreaming": {
+        const hb = new Uint8Array(data.headerBytes);
+        const entries = data.indexEntries as FooterIndexEntry[];
+        stateful = wasm.ZmbcWasmDecoder.newStreaming(hb, entries);
+        self.postMessage({ id, type: "streamingLoaded" });
+        break;
+      }
+
+      // ── Decode single frame (full-file mode) ────────────────────────
+      case "decodeFrame": {
+        const pixels: Uint8Array = stateful.decode_frame(data.index);
+        // Must copy out of WASM linear memory — transferring the WASM
+        // memory ArrayBuffer would destroy the instance.
+        const copy = pixels.slice(0);
+        const lastAudio: Uint8Array = stateful.last_audio;
+        const audioCopy = lastAudio?.length > 0 ? lastAudio.slice(0) : null;
+        const transfers1: Transferable[] = [copy.buffer];
+        if (audioCopy) transfers1.push(audioCopy.buffer);
+        self.postMessage(
+          {
+            id,
+            type: "frameDecoded",
+            pixels: copy,
+            lastAudio: audioCopy,
+            lastAudioStartFrame: stateful.last_audio_start_frame,
+            lastGopWidth: stateful.last_gop_width,
+            lastGopHeight: stateful.last_gop_height,
+          } as any,
+          transfers1 as any,
+        );
+        break;
+      }
+
+      // ── Decode GOP block (streaming mode) ───────────────────────────
+      case "decodeFrameBlock": {
+        const blockBytes = new Uint8Array(data.blockBytes);
+        const allPixels: Uint8Array = stateful.decode_frame_block(blockBytes);
+        const allCopy = allPixels.slice(0);
+        const lastAudio: Uint8Array = stateful.last_audio;
+        const audioCopy = lastAudio?.length > 0 ? lastAudio.slice(0) : null;
+        const transfers2: Transferable[] = [allCopy.buffer];
+        if (audioCopy) transfers2.push(audioCopy.buffer);
+        self.postMessage(
+          {
+            id,
+            type: "blockDecoded",
+            allPixels: allCopy,
+            lastAudio: audioCopy,
+            lastAudioStartFrame: stateful.last_audio_start_frame,
+            lastGopWidth: stateful.last_gop_width,
+            lastGopHeight: stateful.last_gop_height,
+          } as any,
+          transfers2 as any,
+        );
+        break;
+      }
+
+      // ── Reset streaming state (seek) ────────────────────────────────
+      case "resetState": {
+        const hb = new Uint8Array(data.headerBytes);
+        const entries = data.indexEntries as FooterIndexEntry[];
+        stateful = wasm.ZmbcWasmDecoder.newStreaming(hb, entries);
+        self.postMessage({ id, type: "stateReset" });
+        break;
+      }
+
+      default:
+        self.postMessage({ id, type: "error", message: `Unknown message type: ${type}` });
+    }
+  } catch (e: any) {
+    self.postMessage({ id, type: "error", message: e.message ?? String(e) });
+  }
+};

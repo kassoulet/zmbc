@@ -35,6 +35,8 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <button id="next" class="control-btn" title="Next frame (Right Arrow)" aria-label="Next frame">▶</button>
         <input type="range" id="scrubber" min="0" max="0" value="0" class="scrubber">
         <span id="info" class="frame-info">Frame 0 / 0</span>
+        <button id="btn-info" class="control-btn" title="Video details (F1)" aria-label="Show video details">ℹ️</button>
+        <button id="btn-stats" class="control-btn" title="Stats for nerds (Ctrl+D)" aria-label="Toggle decode stats">📊</button>
         <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
         <select id="crt" class="control-select">
           <option value="off">No CRT</option>
@@ -48,8 +50,11 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <span>Space: Play/Pause</span>
         <span>← →: Step</span>
         <span>F: Fullscreen</span>
+        <span>F1: Details</span>
+        <span>Ctrl+D: Stats</span>
       </div>
       <div id="status" class="status">Loading…</div>
+      <div id="details-overlay" class="details-overlay" style="display:none"></div>
     </div>
   `;
 
@@ -63,8 +68,12 @@ export function renderWatch(container: HTMLElement, url: string): void {
 
   const canvas = document.getElementById("canvas") as HTMLCanvasElement;
   const renderer = new Renderer(canvas);
-  const decoder = new Decoder();
-  const app = new WatchApp(decoder, renderer, url, container);
+  const decodeWorker = new Worker(
+    new URL("./decode-worker.ts", import.meta.url),
+    { type: "module" },
+  );
+  const decoder = new Decoder(decodeWorker);
+  const app = new WatchApp(decoder, renderer, url, container, true);
   (container as any).__watchApp = app;
   app.init().catch((e) => setStatus(`Error: ${e.message}`));
 }
@@ -79,6 +88,8 @@ class WatchApp {
 
   /** Public so renderWatch can access it for debug / stats cleanup. */
   stats: PlayerStats | null = null;
+  /** Whether the decoder is backed by a Web Worker. */
+  private hasWorker: boolean;
   private container: HTMLElement;
 
   constructor(
@@ -86,9 +97,14 @@ class WatchApp {
     private renderer: Renderer,
     private url: string,
     container: HTMLElement,
+    hasWorker?: boolean,
   ) {
+    this.hasWorker = hasWorker ?? false;
     this.container = container;
   }
+
+  /** Details overlay visible? */
+  private detailsVisible = false;
 
   async init(): Promise<void> {
     await this.decoder.initWasm();
@@ -105,6 +121,7 @@ class WatchApp {
     setStatus(
       this.decoder.streaming ? "Streaming (range-request)" : "Loaded"
     );
+    this.updateDetailsOverlay();
   }
 
   private bindEvents(): void {
@@ -145,6 +162,14 @@ class WatchApp {
       }
     });
 
+    // Details overlay toggle (button + F1)
+    const btnInfo = getEl<HTMLButtonElement>("btn-info");
+    btnInfo.addEventListener("click", () => this.toggleDetails());
+
+    // Stats overlay toggle (button)
+    const btnStats = getEl<HTMLButtonElement>("btn-stats");
+    btnStats.addEventListener("click", () => this.stats?.toggle());
+
     document.addEventListener("keydown", (e) => {
       switch (e.key) {
         case " ":
@@ -163,12 +188,21 @@ class WatchApp {
           break;
         case "f":
         case "F":
-          if (document.fullscreenElement) {
+          if (!e.ctrlKey && document.fullscreenElement) {
             document.exitFullscreen();
-          } else {
+          } else if (!e.ctrlKey) {
             document.getElementById("viewport")?.requestFullscreen();
           }
           break;
+        case "F1":
+          e.preventDefault();
+          this.toggleDetails();
+          break;
+      }
+      // Ctrl+D for stats
+      if (e.ctrlKey && e.key === "d") {
+        e.preventDefault();
+        this.stats?.toggle();
       }
     });
   }
@@ -226,6 +260,132 @@ class WatchApp {
     this.showFrame(frame).catch((e) => setStatus(`Decode error: ${e.message}`));
   }
 
+  /** Toggle the video details overlay. */
+  private toggleDetails(): void {
+    this.detailsVisible = !this.detailsVisible;
+    const el = document.getElementById("details-overlay");
+    if (el) {
+      el.style.display = this.detailsVisible ? "block" : "none";
+    }
+    if (this.detailsVisible) {
+      this.updateDetailsOverlay();
+    }
+  }
+
+  /** Rebuild the details overlay content from current decoder state. */
+  private updateDetailsOverlay(): void {
+    try {
+      this._updateDetailsOverlayImpl();
+    } catch (e: any) {
+      console.warn("Details overlay render error:", e);
+    }
+  }
+
+  private _updateDetailsOverlayImpl(): void {
+    const el = document.getElementById("details-overlay");
+    if (!el || !this.header) return;
+
+    const h = this.header;
+    const dimW = this.decoder.lastGopWidth || h.width;
+    const dimH = this.decoder.lastGopHeight || h.height;
+
+    const safeNum = (v: any, fallback: number = 0): number =>
+      typeof v === "number" && !Number.isNaN(v) ? v : fallback;
+
+    const pixelFormatLabel = (fmt: any): string => {
+      fmt = safeNum(fmt);
+      switch (fmt) {
+        case 0x08: return "pal8 (8-bit indexed)";
+        case 0x0F: return "RGB555 (15-bit)";
+        case 0x10: return "RGB565 (16-bit)";
+        case 0x18: return "RGB888 (24-bit)";
+        case 0x20: return "XRGB8888 (32-bit)";
+        default: return `0x${fmt.toString(16)}`;
+      }
+    };
+
+    const audioLabel = (codec: any): string => {
+      codec = safeNum(codec);
+      switch (codec) {
+        case 0x00: return "None";
+        case 0x01: return "FLAC";
+        case 0x02: return "PCM";
+        case 0x03: return "Opus";
+        default: return `Unknown (0x${codec.toString(16)})`;
+      }
+    };
+
+    const compressionLabel = (c: any): string => {
+      c = safeNum(c);
+      switch (c) {
+        case 0x00: return "Zlib";
+        case 0x01: return "Zstd";
+        default: return `Unknown (0x${c.toString(16)})`;
+      }
+    };
+
+    el.innerHTML = `
+      <div class="details-section">
+        <div class="details-row">
+          <span class="details-label">Resolution</span>
+          <span class="details-value">${dimW} × ${dimH}${h.width !== dimW || h.height !== dimH ? ` <span class="details-note">(max ${h.width}×${h.height})</span>` : ""}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Framerate</span>
+          <span class="details-value">${h.framerate_num} / ${h.framerate_den} (${(h.framerate_num / h.framerate_den).toFixed(4)} Hz)</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Pixel format</span>
+          <span class="details-value">${pixelFormatLabel(h.pixel_format)}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Compression</span>
+          <span class="details-value">${compressionLabel(h.compression)}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Audio</span>
+          <span class="details-value">${h.audio_codec !== 0
+            ? `${audioLabel(h.audio_codec)} · ${h.audio_channels}ch · ${h.audio_sample_rate} Hz · ${h.audio_bits_per_sample} bit`
+            : "None"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Frames</span>
+          <span class="details-value">${this.decoder.frameCount}</span>
+        </div>
+      </div>
+      <div class="details-section">
+        <div class="details-row">
+          <span class="details-label">Mode</span>
+          <span class="details-value">${this.decoder.streaming ? "Streaming (range-request)" : "Full-file"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Decoder</span>
+          <span class="details-value">${this.hasWorker ? "Web Worker" : "Main thread"}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">GOP Width</span>
+          <span class="details-value">${dimW} px</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">GOP Height</span>
+          <span class="details-value">${dimH} px</span>
+        </div>
+      </div>
+      ${this.decoder.totalGopBlocks > 0 ? `
+      <div class="details-section">
+        <div class="details-row">
+          <span class="details-label">GOP Block</span>
+          <span class="details-value">${this.decoder.currentGopBlock + 1} / ${this.decoder.totalGopBlocks}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Frame range</span>
+          <span class="details-value">${this.decoder.currentGopStartFrame + 1}–${this.decoder.currentGopStartFrame + this.decoder.currentGopFrameCount} (${this.decoder.currentGopFrameCount} frames)</span>
+        </div>
+      </div>
+      ` : ""}
+    `;
+  }
+
   /** Clean up the WatchApp — destroy stats overlay and cancel animation. */
   destroy(): void {
     this.playing = false;
@@ -248,6 +408,11 @@ class WatchApp {
     getEl<HTMLInputElement>("scrubber").value = String(index);
     getEl<HTMLSpanElement>("info").textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
     this.stats?.recordDecode(decodeMs, index, this.decoder.frameCount, dec.width, dec.height);
+
+    // Keep the details overlay live during playback.
+    if (this.detailsVisible) {
+      this.updateDetailsOverlay();
+    }
 
     const audio = this.decoder.lastAudio;
     if (audio && audio.length > 0) {

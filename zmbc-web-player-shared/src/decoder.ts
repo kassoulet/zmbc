@@ -446,7 +446,13 @@ export class ZmbcRemoteFile {
     };
   }
 
-  /** detect and parse the footer index (ZIDX chunk or legacy Trailer). */
+  /** detect and parse the footer index (ZIDX chunk or legacy Trailer).
+   *
+   *  First checks the header flags byte for `FLAG_FOOTER_INDEX_PRESENT`.
+   *  If set, parses the footer index eagerly. If not set, still attempts
+   *  a fallback tail scan for a ZIDX fourcc — some encoders write the
+   *  ZIDX chunk without setting the header flag (e.g. files encoded
+   *  before the ZIDX feature was fully wired). */
   private async fetchFooterIndex(): Promise<void> {
     const minFileSize = this._isChunked
       ? FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE + 4  // ZMBC chunk + ZIDX chunk header + sentinel
@@ -457,12 +463,23 @@ export class ZmbcRemoteFile {
     // for chunked format the flags byte is at CHUNK_HEADER_SIZE + offset.
     const flagsOff = this._isChunked ? CHUNK_HEADER_SIZE + FOOTER_FLAG_OFFSET : FOOTER_FLAG_OFFSET;
     const flags = this.headerBytes![flagsOff];
-    if (!(flags & FOOTER_FLAG_MASK)) return;
+    if (flags & FOOTER_FLAG_MASK) {
+      // try ZIDX chunk format first, then legacy Trailer fallback.
+      if (this._isChunked) {
+        await this.fetchZidxFooter();
+      } else {
+        await this.fetchLegacyTrailerFooter();
+      }
+      return;
+    }
 
-    // try ZIDX chunk format first, then legacy Trailer fallback.
-    if (this._isChunked) {
+    // Fallback: header flag not set, but try a tail scan for ZIDX anyway.
+    // Some files have a ZIDX chunk at EOF despite the flag being 0.
+    // This is a best-effort scan — if it fails, the file falls back to
+    // full-file mode (no streaming, but still decodable).
+    if (this._isChunked && this.fileSize >= FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE + 4) {
       await this.fetchZidxFooter();
-    } else {
+    } else if (!this._isChunked && this.fileSize >= HEADER_SIZE + TRAILER_SIZE) {
       await this.fetchLegacyTrailerFooter();
     }
   }
@@ -604,6 +621,27 @@ export class ZmbcRemoteFile {
 // ── Decoder ─────────────────────────────────────────────────────────────────
 
 export class Decoder {
+  /** If provided, all WASM decode calls are proxied to this Web Worker. */
+  private _worker: Worker | null = null;
+  /** Monotonic message ID counter for worker request/response matching. */
+  private _workerMsgId = 0;
+  /** Pending worker requests keyed by message ID. */
+  private _workerPending = new Map<
+    number,
+    { resolve: (v: any) => void; reject: (e: Error) => void }
+  >();
+  /** Cached values from the worker (replaces direct `stateful.*` reads). */
+  private _workerState: {
+    bpp: number;
+    frameCount: number;
+    footerIndex: FooterIndexEntry[];
+    metadataJson: string | null;
+    lastAudio: Uint8Array | null;
+    lastAudioStartFrame: number;
+    lastGopWidth: number;
+    lastGopHeight: number;
+  } | null = null;
+
   private wasm: WasmAPI | null = null;
   /** Stateful decoder (Phase 3.1). Null if using legacy fallback. */
   private stateful: ZmbcWasmDecoder | null = null;
@@ -640,6 +678,76 @@ export class Decoder {
   private _cachedFrameIndex: number = -1;
   /** @private */
   private _cachedFramePixels: Uint8Array | null = null;
+  /** Pre-fetched raw bytes for the next GOP block (streaming mode).
+   *  Starts as soon as the current block is decoded, so network I/O for
+   *  the next block overlaps with the player rendering the current one. */
+  private _prefetchBlockBytes: Promise<Uint8Array> | null = null;
+  /** Block index that `_prefetchBlockBytes` corresponds to. */
+  private _prefetchBlockIndex: number = -1;
+  /** Fire-and-forget promise that decodes the next GOP block in the
+   *  background while the player renders frames from the current queue. */
+  private _backgroundDecodePromise: Promise<void> | null = null;
+  /** Pre-decoded frames for the next GOP block (populated by background
+   *  decode). Swapped into `_frameQueue` when the current queue is
+   *  exhausted, eliminating decode stutter at GOP boundaries. */
+  private _nextQueue: Uint8Array[] = [];
+  /** First frame number of `_nextQueue`. */
+  private _nextQueueStartFrame: number = -1;
+  /** Audio bytes from the next GOP block. */
+  private _nextQueueAudio: Uint8Array | null = null;
+  /** GOP width for the next queue (multi-res). */
+  private _nextQueueGopWidth: number = 0;
+  /** GOP height for the next queue (multi-res). */
+  private _nextQueueGopHeight: number = 0;
+  /** Stashed width of the current GOP block. Persists across background
+   *  decodes so `lastGopWidth` never points to a future GOP. */
+  private _currentGopWidth: number = 0;
+  /** Stashed height of the current GOP block. */
+  private _currentGopHeight: number = 0;
+
+  /**
+   * @param worker Optional Web Worker for off-main-thread WASM decode.
+   *   When provided, all expensive decode calls are proxied to this worker.
+   *   When omitted (e.g. tests), the decoder falls back to direct WASM calls.
+   */
+  constructor(worker?: Worker) {
+    if (worker) {
+      this._worker = worker;
+      this._worker.onmessage = (e: MessageEvent) => {
+        const { id, type, ...data } = e.data;
+        const pending = this._workerPending.get(id);
+        if (!pending) return;
+        this._workerPending.delete(id);
+        if (type === "error") {
+          pending.reject(new Error(data.message ?? "Worker decode error"));
+        } else {
+          pending.resolve({ type, ...data });
+        }
+      };
+      this._worker.onerror = (e: ErrorEvent) => {
+        console.error("Decode worker error:", e.message);
+      };
+    }
+  }
+
+  /**
+   * Post a message to the worker and wait for a matching response.
+   * @returns The response payload (without `id`/`type`).
+   */
+  private _callWorker(
+    type: string,
+    payload: any,
+    transfer?: Transferable[],
+  ): Promise<any> {
+    if (!this._worker) {
+      return Promise.reject(new Error("Decode worker not available"));
+    }
+    return new Promise((resolve, reject) => {
+      const id = this._workerMsgId++;
+      this._workerPending.set(id, { resolve, reject });
+      this._worker!.postMessage({ id, type, ...payload }, transfer ?? []);
+    });
+  }
 
   /**
    * Initialise the WASM module.
@@ -650,6 +758,16 @@ export class Decoder {
    * bug where the externref table fails to grow.
    */
   async initWasm(moduleOrPath?: RequestInfo | ArrayBuffer | WebAssembly.Module): Promise<void> {
+    if (this._worker) {
+      // Worker mode: init WASM inside the worker.
+      const payload: any = {};
+      if (moduleOrPath instanceof WebAssembly.Module) {
+        payload.module = moduleOrPath;
+      }
+      await this._callWorker("initWasm", payload);
+      return;
+    }
+
     if (this.wasm) return;
     const mod: WasmModule = await import("zmbc-decoder-wasm");
     if (moduleOrPath instanceof WebAssembly.Module) {
@@ -698,9 +816,15 @@ export class Decoder {
     }
 
     // Build a streaming decoder from header + index entries.
-    this._header = this.remote.header || this.remote.parseHeader(this.remote.headerBytes!);
+    this._header = (this.remote.header ?? this.remote.parseHeader(this.remote.headerBytes!)) as HeaderInfo;
 
-    if (this.wasm) {
+    if (this._worker) {
+      // Worker mode: create streaming decoder inside the worker.
+      await this._callWorker("loadStreaming", {
+        headerBytes: this.remote.headerBytes!,
+        indexEntries: this.remote.indexEntries,
+      });
+    } else if (this.wasm) {
       try {
         this.stateful = this.wasm.ZmbcWasmDecoder.newStreaming(
           this.remote.headerBytes!,
@@ -719,26 +843,45 @@ export class Decoder {
   }
 
   /** Load from an ArrayBuffer (e.g., FileReader). */
-  loadFromArrayBuffer(buf: ArrayBuffer): HeaderInfo {
+  async loadFromArrayBuffer(buf: ArrayBuffer): Promise<HeaderInfo> {
     this.buffer = buf;
     this._currentFrame = -1;
+
+    if (this._worker) {
+      // Worker mode: transfer buffer to worker.
+      const resp = await this._callWorker("loadFromArrayBuffer", { buffer: buf }, [buf]);
+      this._header = resp.header;
+      this._workerState = {
+        bpp: resp.bpp,
+        frameCount: resp.frameCount,
+        footerIndex: resp.footerIndex ?? [],
+        metadataJson: resp.metadataJson ?? null,
+        lastAudio: null,
+        lastAudioStartFrame: 0,
+        lastGopWidth: this._header!.width,
+        lastGopHeight: this._header!.height,
+      };
+      return this._header!;
+    }
+
     if (!this.wasm) throw new Error("Wasm not initialized. Call initWasm() first.");
 
     // Try stateful decoder first (Phase 3.1).
     try {
       this.stateful = new this.wasm.ZmbcWasmDecoder(new Uint8Array(buf));
       this._header = this.stateful.header;
-      return this._header;
+      return this._header!;
     } catch {
       // Fall back to legacy free-function API.
       this.stateful = null;
       this._header = this.wasm.init(new Uint8Array(buf));
-      return this._header;
+      return this._header!;
     }
   }
 
   /** BPP derived from header at construction time. */
   get bpp(): number {
+    if (this._worker && this._workerState) return this._workerState.bpp;
     if (this.stateful) return this.stateful.bpp;
     return this._header ? bppFromPixelFormat(this._header.pixel_format) : 32;
   }
@@ -763,8 +906,23 @@ export class Decoder {
    * sequential playback or fetches the keyframe range for seeks.
    */
   async decodeFrame(index: number): Promise<Uint8Array> {
+    // ── Worker mode (full-file) ──────────────────────────────────────
+    if (this._worker && this._workerState && !this.stateful) {
+      const resp = await this._callWorker("decodeFrame", { index });
+      this._lastAudio = resp.lastAudio ?? null;
+      this._lastAudioStartFrame = resp.lastAudioStartFrame;
+      if (this._workerState) {
+        this._workerState.lastAudio = resp.lastAudio ?? null;
+        this._workerState.lastAudioStartFrame = resp.lastAudioStartFrame;
+        this._workerState.lastGopWidth = resp.lastGopWidth;
+        this._workerState.lastGopHeight = resp.lastGopHeight;
+      }
+      this._currentFrame = index;
+      return resp.pixels;
+    }
+
     // ── Streaming mode ────────────────────────────────────────────────
-    if (this._streaming && this.remote && this.stateful) {
+    if (this._streaming && this.remote && (this.stateful || this._worker)) {
       return this.decodeFrameStreaming(index);
     }
 
@@ -805,6 +963,40 @@ export class Decoder {
    * Sequential playback reuses the queued frames; seeks reset the queue
    * and walk forward from the first GOP.
    */
+  /** Decode a GOP block's raw bytes and return the full result bundle.
+   *  Calls the worker when available, otherwise direct WASM. */
+  private async _decodeBlock(
+    blockBytes: Uint8Array,
+  ): Promise<{
+    allPixels: Uint8Array;
+    lastAudio: Uint8Array | null;
+    lastGopWidth: number;
+    lastGopHeight: number;
+  }> {
+    if (this._worker) {
+      const resp = await this._callWorker(
+        "decodeFrameBlock",
+        { blockBytes: blockBytes.buffer },
+        [blockBytes.buffer],
+      );
+      return {
+        allPixels: resp.allPixels,
+        lastAudio: resp.lastAudio ?? null,
+        lastGopWidth: resp.lastGopWidth,
+        lastGopHeight: resp.lastGopHeight,
+      };
+    }
+    // Direct WASM path.
+    const allPixels = this.stateful!.decode_frame_block(blockBytes);
+    const lastAudio = this.stateful!.last_audio as Uint8Array;
+    return {
+      allPixels,
+      lastAudio: lastAudio?.length > 0 ? new Uint8Array(lastAudio) : null,
+      lastGopWidth: this.stateful!.last_gop_width as number,
+      lastGopHeight: this.stateful!.last_gop_height as number,
+    };
+  }
+
   private async decodeFrameStreaming(index: number): Promise<Uint8Array> {
     if (this.frameInQueue(index)) {
       this._currentFrame = index;
@@ -817,11 +1009,66 @@ export class Decoder {
       this.resetStreamingState();
     }
 
+    // ── Try swapping in a pre-decoded next queue (decode-ahead) ────────
+    if (this._nextQueue.length > 0 && index >= this._nextQueueStartFrame) {
+      this._frameQueue = this._nextQueue;
+      this._queueStartFrame = this._nextQueueStartFrame;
+      this._lastAudio = this._nextQueueAudio;
+      this._currentGopWidth = this._nextQueueGopWidth;
+      this._currentGopHeight = this._nextQueueGopHeight;
+      this._cumulativeFrameCount = this._queueStartFrame + this._frameQueue.length;
+      this._nextQueue = [];
+      this._nextQueueStartFrame = -1;
+      this._nextQueueAudio = null;
+      this._nextQueueGopWidth = 0;
+      this._nextQueueGopHeight = 0;
+
+      // Start pre-fetch + background decode for the block after this.
+      if (this._currentBlockIndex + 1 < this.remote!.indexEntries.length) {
+        this._currentBlockIndex++;
+        this._kickOffPrefetchAndBackgroundDecode();
+      }
+
+      if (this.frameInQueue(index)) {
+        this._currentFrame = index;
+        return this._frameQueue[index - this._queueStartFrame];
+      }
+    }
+
+    // ── Synchronous path: fetch + decode block by block ──────────────
     while (this._currentBlockIndex + 1 < this.remote!.indexEntries.length) {
       this._currentBlockIndex++;
-      const blockBytes = await this.remote!.fetchFrameBlock(this._currentBlockIndex);
-      const allPixels = this.stateful!.decode_frame_block(blockBytes);
-      this.pushBlockFrames(allPixels);
+
+      // Discard stale background-decode result if it decoded the same
+      // block we're about to fetch synchronously (prevents wrong re-swap
+      // after the sync path catches up).
+      if (this._nextQueue.length > 0 && this._nextQueueStartFrame < this._cumulativeFrameCount) {
+        this._nextQueue = [];
+        this._nextQueueStartFrame = -1;
+        this._nextQueueAudio = null;
+        this._nextQueueGopWidth = 0;
+        this._nextQueueGopHeight = 0;
+      }
+
+      // Use pre-fetched bytes if available for this block, otherwise fetch.
+      let blockBytes: Uint8Array;
+      if (this._prefetchBlockIndex === this._currentBlockIndex && this._prefetchBlockBytes !== null) {
+        blockBytes = await this._prefetchBlockBytes;
+        this._prefetchBlockBytes = null;
+        this._prefetchBlockIndex = -1;
+      } else {
+        // Stale pre-fetch (leftover from a prior seek) — discard and fetch fresh.
+        this._prefetchBlockBytes?.catch(() => {});
+        this._prefetchBlockBytes = null;
+        this._prefetchBlockIndex = -1;
+        blockBytes = await this.remote!.fetchFrameBlock(this._currentBlockIndex);
+      }
+
+      const result = await this._decodeBlock(blockBytes);
+      this.pushBlockFrames(result.allPixels, result.lastAudio, result.lastGopWidth, result.lastGopHeight);
+
+      // Kick off pre-fetch + background decode for the next block.
+      this._kickOffPrefetchAndBackgroundDecode();
 
       if (this.frameInQueue(index)) {
         this._currentFrame = index;
@@ -832,6 +1079,72 @@ export class Decoder {
     throw new Error(`frame ${index} out of range`);
   }
 
+  /** Start a background pre-fetch + decode for the next GOP block.
+   *  Network I/O and WASM decode happen off the critical playback path.
+   *  If the background decode completes before the current queue is
+   *  exhausted, the next frame request hits the `_nextQueue` swap path. */
+  private _kickOffPrefetchAndBackgroundDecode(): void {
+    const nextBlockIdx = this._currentBlockIndex + 1;
+    if (nextBlockIdx >= this.remote!.indexEntries.length) return;
+
+    // Start pre-fetch if not already in flight.
+    if (this._prefetchBlockIndex !== nextBlockIdx || this._prefetchBlockBytes === null) {
+      this._prefetchBlockIndex = nextBlockIdx;
+      this._prefetchBlockBytes = this.remote!.fetchFrameBlock(nextBlockIdx);
+    }
+
+    // Fire-and-forget background decode: awaits the pre-fetched bytes,
+    // then decodes and stores the result in `_nextQueue*` fields.
+    this._backgroundDecodePromise = this._decodeNextBlockInBackground();
+  }
+
+  /** Async background task: decode the next GOP block and store its
+   *  frames + metadata in `_nextQueue*` fields. Failures are caught
+   *  and silently discarded — the next frame request falls through
+   *  to the synchronous fetch+decode path.
+   *
+   *  Uses `_prefetchBlockIndex` (not `_currentBlockIndex`) because the
+   *  pre-fetch is for the NEXT block, one ahead of the current one. */
+  private async _decodeNextBlockInBackground(): Promise<void> {
+    const targetIdx = this._prefetchBlockIndex;
+    if (targetIdx < 0 || targetIdx >= this.remote!.indexEntries.length) return;
+
+    const promise = this._prefetchBlockBytes;
+    if (!promise) return;
+
+    try {
+      const blockBytes = await promise;
+      const result = await this._decodeBlock(blockBytes);
+      const allPixels = result.allPixels;
+
+      const view = new DataView(allPixels.buffer, allPixels.byteOffset, allPixels.byteLength);
+      const count = view.getUint32(0, true);
+      if (count === 0) return;
+
+      const audioLen = view.getUint32(4, true);
+      this._nextQueueAudio = result.lastAudio;
+      this._nextQueueGopWidth = result.lastGopWidth;
+      this._nextQueueGopHeight = result.lastGopHeight;
+
+      const pixelOffset = 8 + audioLen;
+      const payload = allPixels.subarray(pixelOffset);
+      const frameSize = Math.floor(payload.length / count);
+
+      this._nextQueue = [];
+      this._nextQueueStartFrame = this._cumulativeFrameCount;
+      for (let i = 0; i < count; i++) {
+        this._nextQueue.push(new Uint8Array(payload.subarray(i * frameSize, (i + 1) * frameSize)));
+      }
+    } catch (e) {
+      // Background decode failed — swap path falls through to sync fetch.
+      this._nextQueue = [];
+      this._nextQueueStartFrame = -1;
+      this._nextQueueAudio = null;
+      this._nextQueueGopWidth = 0;
+      this._nextQueueGopHeight = 0;
+    }
+  }
+
   private frameInQueue(index: number): boolean {
     return (
       this._frameQueue.length > 0 &&
@@ -840,7 +1153,12 @@ export class Decoder {
     );
   }
 
-  private pushBlockFrames(allPixels: Uint8Array): void {
+  private pushBlockFrames(
+    allPixels: Uint8Array,
+    lastAudio?: Uint8Array | null,
+    lastGopWidth?: number,
+    lastGopHeight?: number,
+  ): void {
     const view = new DataView(allPixels.buffer, allPixels.byteOffset, allPixels.byteLength);
     const count = view.getUint32(0, true);
     if (count === 0) {
@@ -865,6 +1183,15 @@ export class Decoder {
       this._frameQueue.push(new Uint8Array(frame));
     }
     this._cumulativeFrameCount += count;
+    // Stash GOP dimensions so background decode doesn't overwrite our getters.
+    // Use provided values (worker mode) or read from stateful decoder.
+    if (lastGopWidth !== undefined && lastGopHeight !== undefined) {
+      this._currentGopWidth = lastGopWidth;
+      this._currentGopHeight = lastGopHeight;
+    } else if (this.stateful) {
+      this._currentGopWidth = this.stateful.last_gop_width as number;
+      this._currentGopHeight = this.stateful.last_gop_height as number;
+    }
   }
 
   private resetStreamingState(): void {
@@ -874,7 +1201,26 @@ export class Decoder {
     this._cumulativeFrameCount = 0;
     this._currentFrame = -1;
     this._lastAudio = null;
-    if (this.wasm && this.remote) {
+    this._currentGopWidth = 0;
+    this._currentGopHeight = 0;
+    // Swallow any stale pre-fetch rejection (e.g. network blip after seek).
+    this._prefetchBlockBytes?.catch(() => {});
+    this._prefetchBlockBytes = null;
+    this._prefetchBlockIndex = -1;
+    // Clear any in-flight background decode and its result queue.
+    this._backgroundDecodePromise = null;
+    this._nextQueue = [];
+    this._nextQueueStartFrame = -1;
+    this._nextQueueAudio = null;
+    this._nextQueueGopWidth = 0;
+    this._nextQueueGopHeight = 0;
+    if (this._worker && this.remote) {
+      // Worker mode: reset streaming decoder inside the worker.
+      this._callWorker("resetState", {
+        headerBytes: this.remote.headerBytes!,
+        indexEntries: this.remote.indexEntries,
+      }).catch(() => {});
+    } else if (this.wasm && this.remote) {
       this.stateful = this.wasm.ZmbcWasmDecoder.newStreaming(
         this.remote.headerBytes!,
         this.remote.indexEntries,
@@ -887,12 +1233,14 @@ export class Decoder {
   }
 
   get frameCount(): number {
+    if (this._worker && this._workerState) return this._workerState.frameCount;
     if (this.stateful) return this.stateful.frame_count;
     if (this._header) return this._header.frame_count;
     return 0;
   }
 
   get footerIndex(): FooterIndexEntry[] {
+    if (this._worker && this._workerState) return this._workerState.footerIndex;
     if (this.stateful) return this.stateful.footer_index ?? [];
     if (this.remote) return this.remote.indexEntries;
     if (!this.wasm || !this.buffer) return [];
@@ -909,6 +1257,7 @@ export class Decoder {
 
   /** Frame number of the first frame of the GOP that produced lastAudio. */
   get lastAudioStartFrame(): number {
+    if (this._worker && this._workerState) return this._workerState.lastAudioStartFrame;
     if (this.stateful) return this.stateful.last_audio_start_frame as number;
     // In streaming mode the queue start frame is the GOP's first frame.
     return this._queueStartFrame >= 0 ? this._queueStartFrame : 0;
@@ -917,23 +1266,61 @@ export class Decoder {
   /** Metadata JSON string from the .zmbc file's embedded metadata block,
    *  or null if none present. */
   get metadata_json(): string | null {
+    if (this._worker && this._workerState) return this._workerState.metadataJson;
     if (this.stateful) return this.stateful.metadata_json;
     return null;
   }
 
   /** Width (px) of the most recently decoded GOP block's frames. Equal to
    *  `header.width` for single-res files; tracks each GOP's own dims for
-   *  multi-res files. ROADMAP / §6.34. */
+   *  multi-res files. ROADMAP / §6.34.
+   *
+   *  Uses the stashed `_currentGop*` values so that a background decode
+   *  of the next GOP doesn't overwrite the getter while the player is
+   *  still serving frames from the current GOP. */
   get lastGopWidth(): number {
+    if (this._currentGopWidth > 0) return this._currentGopWidth;
+    if (this._worker && this._workerState && this._workerState.lastGopWidth > 0) return this._workerState.lastGopWidth;
     if (this.stateful) return this.stateful.last_gop_width as number;
     return this._header ? this._header.width : 0;
   }
 
   /** Height (px) of the most recently decoded GOP block's frames. Symmetric
-   *  with [`lastGopWidth`]. ROADMAP / §6.34. */
+   *  with [`lastGopWidth`]. ROADMAP / §6.34.
+   *
+   *  Uses the stashed `_currentGop*` values so that a background decode
+   *  of the next GOP doesn't overwrite the getter while the player is
+   *  still serving frames from the current GOP. */
   get lastGopHeight(): number {
+    if (this._currentGopHeight > 0) return this._currentGopHeight;
+    if (this._worker && this._workerState && this._workerState.lastGopHeight > 0) return this._workerState.lastGopHeight;
     if (this.stateful) return this.stateful.last_gop_height as number;
     return this._header ? this._header.height : 0;
+  }
+
+  /** Index (0-based) of the currently playing GOP block in streaming mode.
+   *  Returns 0 for full-file mode or before any block has been decoded. */
+  get currentGopBlock(): number {
+    return Math.max(0, this._currentBlockIndex);
+  }
+
+  /** Total number of GOP blocks in the file (from the footer index).
+   *  Returns 0 in full-file mode or when no index is available. */
+  get totalGopBlocks(): number {
+    if (this.remote) return this.remote.indexEntries.length;
+    return 0;
+  }
+
+  /** Absolute frame number of the first frame in the currently loaded GOP
+   *  block. Returns 0 in full-file mode or before any block is loaded. */
+  get currentGopStartFrame(): number {
+    return Math.max(0, this._queueStartFrame);
+  }
+
+  /** Number of frames in the currently loaded GOP block.
+   *  Returns 0 in full-file mode or before any block is loaded. */
+  get currentGopFrameCount(): number {
+    return this._frameQueue.length;
   }
 
   /**
@@ -988,7 +1375,12 @@ export class Decoder {
     let height: number;
     let audio: Uint8Array | null;
     let audioStartFrame: number;
-    if (this.stateful) {
+    if (this._worker && this._workerState) {
+      width = this._workerState.lastGopWidth;
+      height = this._workerState.lastGopHeight;
+      audio = this._workerState.lastAudio;
+      audioStartFrame = this._workerState.lastAudioStartFrame;
+    } else if (this.stateful) {
       width = this.stateful.last_gop_width as number;
       height = this.stateful.last_gop_height as number;
       const a = this.stateful.last_audio as Uint8Array;
