@@ -91,10 +91,26 @@ pub fn planarize_pixels(src: &[u8], bppb: usize) -> Vec<u8> {
     let mut planes = vec![0u8; n * 3];
     let (r_plane, rest) = planes.split_at_mut(n);
     let (g_plane, b_plane) = rest.split_at_mut(n);
-    for (i, chunk) in src.chunks_exact(bppb).enumerate() {
-        r_plane[i] = chunk[2]; // R
-        g_plane[i] = chunk[1]; // G
-        b_plane[i] = chunk[0]; // B
+    if bppb == 3 {
+        for (i, chunk) in src.chunks_exact(3).enumerate() {
+            let chunk_arr: &[u8; 3] = chunk.try_into().unwrap();
+            r_plane[i] = chunk_arr[2]; // R
+            g_plane[i] = chunk_arr[1]; // G
+            b_plane[i] = chunk_arr[0]; // B
+        }
+    } else if bppb == 4 {
+        for (i, chunk) in src.chunks_exact(4).enumerate() {
+            let chunk_arr: &[u8; 4] = chunk.try_into().unwrap();
+            r_plane[i] = chunk_arr[2]; // R
+            g_plane[i] = chunk_arr[1]; // G
+            b_plane[i] = chunk_arr[0]; // B
+        }
+    } else {
+        for (i, chunk) in src.chunks_exact(bppb).enumerate() {
+            r_plane[i] = chunk[2]; // R
+            g_plane[i] = chunk[1]; // G
+            b_plane[i] = chunk[0]; // B
+        }
     }
     planes
 }

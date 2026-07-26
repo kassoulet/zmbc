@@ -108,17 +108,42 @@ pub fn deplanarize_pixels_into(planes: &[u8], n: usize, bppb: usize, dest: &mut 
     );
     let (r_plane, rest) = planes.split_at(n);
     let (g_plane, b_plane) = rest.split_at(n);
-    for (i, chunk) in dest[..n * bppb].chunks_exact_mut(bppb).enumerate() {
-        let r = r_plane[i];
-        let g = g_plane[i];
-        let b = b_plane[i];
-        chunk[0] = b;
-        chunk[1] = g;
-        chunk[2] = r;
-        // X channel (offset 3) stays 0 for XRGB8888; for RGB888 (bppb=3)
-        // chunk has exactly 3 bytes so there is no offset 3.
-        if bppb == 4 {
-            chunk[3] = 0;
+    let r_plane = &r_plane[..n];
+    let g_plane = &g_plane[..n];
+    let b_plane = &b_plane[..n];
+
+    if bppb == 3 {
+        for (i, chunk) in dest[..n * 3].chunks_exact_mut(3).enumerate() {
+            let chunk_arr: &mut [u8; 3] = chunk.try_into().unwrap();
+            let r = r_plane[i];
+            let g = g_plane[i];
+            let b = b_plane[i];
+            chunk_arr[0] = b;
+            chunk_arr[1] = g;
+            chunk_arr[2] = r;
+        }
+    } else if bppb == 4 {
+        for (i, chunk) in dest[..n * 4].chunks_exact_mut(4).enumerate() {
+            let chunk_arr: &mut [u8; 4] = chunk.try_into().unwrap();
+            let r = r_plane[i];
+            let g = g_plane[i];
+            let b = b_plane[i];
+            chunk_arr[0] = b;
+            chunk_arr[1] = g;
+            chunk_arr[2] = r;
+            chunk_arr[3] = 0;
+        }
+    } else {
+        for (i, chunk) in dest[..n * bppb].chunks_exact_mut(bppb).enumerate() {
+            let r = r_plane[i];
+            let g = g_plane[i];
+            let b = b_plane[i];
+            chunk[0] = b;
+            chunk[1] = g;
+            chunk[2] = r;
+            if bppb == 4 {
+                chunk[3] = 0;
+            }
         }
     }
 }
@@ -1247,51 +1272,60 @@ pub fn raw_to_rgba_into(raw: &[u8], bpp: u8, palette: &[u8; 768], dest: &mut [u8
     match bpp {
         8 => {
             for (idx, out_chunk) in raw.iter().zip(dest.chunks_exact_mut(4)) {
+                let out_arr: &mut [u8; 4] = out_chunk.try_into().unwrap();
                 let pi = *idx as usize * 3;
-                out_chunk[0] = palette[pi];
-                out_chunk[1] = palette[pi + 1];
-                out_chunk[2] = palette[pi + 2];
-                out_chunk[3] = 255;
+                out_arr[0] = palette[pi];
+                out_arr[1] = palette[pi + 1];
+                out_arr[2] = palette[pi + 2];
+                out_arr[3] = 255;
             }
         }
         15 => {
             for (chunk, out_chunk) in raw.chunks_exact(2).zip(dest.chunks_exact_mut(4)) {
-                let p = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let chunk_arr: &[u8; 2] = chunk.try_into().unwrap();
+                let out_arr: &mut [u8; 4] = out_chunk.try_into().unwrap();
+                let p = u16::from_le_bytes(*chunk_arr);
                 let r = ((p >> 10) & 0x1F) as u8;
                 let g = ((p >> 5) & 0x1F) as u8;
                 let b = (p & 0x1F) as u8;
-                out_chunk[0] = (r << 3) | (r >> 2);
-                out_chunk[1] = (g << 3) | (g >> 2);
-                out_chunk[2] = (b << 3) | (b >> 2);
-                out_chunk[3] = 255;
+                out_arr[0] = (r << 3) | (r >> 2);
+                out_arr[1] = (g << 3) | (g >> 2);
+                out_arr[2] = (b << 3) | (b >> 2);
+                out_arr[3] = 255;
             }
         }
         16 => {
             for (chunk, out_chunk) in raw.chunks_exact(2).zip(dest.chunks_exact_mut(4)) {
-                let p = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let chunk_arr: &[u8; 2] = chunk.try_into().unwrap();
+                let out_arr: &mut [u8; 4] = out_chunk.try_into().unwrap();
+                let p = u16::from_le_bytes(*chunk_arr);
                 let r = ((p >> 11) & 0x1F) as u8;
                 let g = ((p >> 5) & 0x3F) as u8;
                 let b = (p & 0x1F) as u8;
-                out_chunk[0] = (r << 3) | (r >> 2);
-                out_chunk[1] = (g << 2) | (g >> 4);
-                out_chunk[2] = (b << 3) | (b >> 2);
-                out_chunk[3] = 255;
+                out_arr[0] = (r << 3) | (r >> 2);
+                out_arr[1] = (g << 2) | (g >> 4);
+                out_arr[2] = (b << 3) | (b >> 2);
+                out_arr[3] = 255;
             }
         }
         24 => {
             for (chunk, out_chunk) in raw.chunks_exact(3).zip(dest.chunks_exact_mut(4)) {
-                out_chunk[0] = chunk[2]; // R
-                out_chunk[1] = chunk[1]; // G
-                out_chunk[2] = chunk[0]; // B
-                out_chunk[3] = 255;
+                let chunk_arr: &[u8; 3] = chunk.try_into().unwrap();
+                let out_arr: &mut [u8; 4] = out_chunk.try_into().unwrap();
+                out_arr[0] = chunk_arr[2]; // R
+                out_arr[1] = chunk_arr[1]; // G
+                out_arr[2] = chunk_arr[0]; // B
+                out_arr[3] = 255;
             }
         }
         32 => {
             for (chunk, out_chunk) in raw.chunks_exact(4).zip(dest.chunks_exact_mut(4)) {
-                out_chunk[0] = chunk[2]; // R
-                out_chunk[1] = chunk[1]; // G
-                out_chunk[2] = chunk[0]; // B
-                out_chunk[3] = 255; // A (discard X)
+                let chunk_arr: &[u8; 4] = chunk.try_into().unwrap();
+                let out_arr: &mut [u8; 4] = out_chunk.try_into().unwrap();
+                out_arr[0] = chunk_arr[2]; // R
+                out_arr[1] = chunk_arr[1]; // G
+                out_arr[2] = chunk_arr[0]; // B
+                out_arr[3] = 255; // A (discard X)
             }
         }
         _ => {}
