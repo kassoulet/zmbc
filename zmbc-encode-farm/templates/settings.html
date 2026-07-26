@@ -35,6 +35,29 @@
   {% endif %}
 
   <form method="POST" action="/settings">
+    <!-- Paths -->
+    <div class="card mb-4">
+      <div class="card-header">
+        <h5 class="card-title mb-0">
+          <span class="me-2">&#x1F4C1;</span> Paths
+        </h5>
+      </div>
+      <div class="card-body">
+        <dl class="row mb-0">
+          <dt class="col-sm-3 text-muted">Input directory</dt>
+          <dd class="col-sm-9"><code>{{ config.incoming_dir or (config.data_dir ~ '/incoming') }}</code></dd>
+          <dt class="col-sm-3 text-muted">Data directory</dt>
+          <dd class="col-sm-9"><code>{{ config.data_dir }}</code></dd>
+          <dt class="col-sm-3 text-muted">MKV outputs</dt>
+          <dd class="col-sm-9"><code>{{ config.data_dir }}/outputs/youtube-upload/</code></dd>
+          <dt class="col-sm-3 text-muted">ZMBC outputs</dt>
+          <dd class="col-sm-9"><code>{{ config.data_dir }}/outputs/zmbc-tv/</code></dd>
+          <dt class="col-sm-3 text-muted">Logs</dt>
+          <dd class="col-sm-9"><code>{{ config.data_dir }}/logs/</code></dd>
+        </dl>
+      </div>
+    </div>
+
     <!-- Compression -->
     <div class="card mb-4">
       <div class="card-header">
@@ -176,6 +199,21 @@
                      {% if config.force_integer_zoom %}checked{% endif %}>
               <label class="form-check-label small" for="force_integer_zoom">
                 {% if config.force_integer_zoom %}On{% else %}Off{% endif %}
+              </label>
+            </div>
+          </div>
+
+          <div class="list-group-item d-flex justify-content-between align-items-center py-3">
+            <div>
+              <strong>Extract Thumbnails</strong>
+              <br><small class="text-muted">Extract a keyframe PNG thumbnail from source videos (requires ffmpeg). Stored alongside MKV output.</small>
+            </div>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" role="switch"
+                     id="extract_thumbnails" name="extract_thumbnails"
+                     {% if config.extract_thumbnails %}checked{% endif %}>
+              <label class="form-check-label small" for="extract_thumbnails">
+                {% if config.extract_thumbnails %}On{% else %}Off{% endif %}
               </label>
             </div>
           </div>

@@ -655,11 +655,11 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 ## §A — Active in-repo work
 
-**Status:** 3 active open + 1 deferred post-1.0
+**Status:** 4 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
-record. Pick up , , or any time, no external blockers.
+record. Pick up , , , or any time, no external blockers.
 
 ### Desktop player: ffmpeg-backed general player (NOT FOR NOW)
 
@@ -829,6 +829,66 @@ and destruction levels.
   **Scope:** ~400-600 lines across `zmbc-player/src/crt.rs`, `app.rs`, `ui.rs`, `main.rs`
 
 **Cross-ref:** `docs/spec/CRT_SHADERS.md` (design specification)
+
+### S3 bucket management tool — upload portal + webplayer CDN
+
+**Status:** [ ] open — Priority: Medium — gated on §B.2 (Cloudflare deploy).
+
+Design and build a tool (CLI + optional web UI) to list, manage, and
+upload `.zmbc` videos to S3-compatible object storage. Two buckets:
+
+- **Upload bucket** (`zmbv-uploads`): Receives encoded `.zmbc` files
+  from the encode farm or from users who encode locally. Write-only
+  for unauthenticated users (with size/type limits); read/write for
+  the operator.
+- **CDN bucket** (`zmbv-cdn`): Public-read bucket served by the
+  webplayer. Files are synced from the upload bucket after a review/
+  publish step. HTTPS + CORS + `Range` request headers enabled.
+
+**Design deliverables:**
+
+1. **CLI tool** (`zmbc-s3` or similar):
+   - `zmbc-s3 list [--bucket uploads|cdn]` — list files with metadata
+     (size, encoding version, upload date, thumbnail reference)
+   - `zmbc-s3 upload <file.zmbc> [--publish]` — upload to upload
+     bucket; `--publish` also syncs to CDN bucket
+   - `zmbc-s3 publish <filename>` — promote from upload to CDN
+   - `zmbc-s3 rm <filename>` — remove from either bucket
+   - Config via env vars (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+     `ZMBC_S3_ENDPOINT`, `ZMBC_S3_REGION`, `ZMBC_S3_UPLOAD_BUCKET`,
+     `ZMBC_S3_CDN_BUCKET`)
+
+2. **Web upload portal** (optional, adds to `zmbc-encode-farm` or
+   a new `zmbc-web-portal` service):
+   - Drag-and-drop upload with progress bars
+   - File size validation (reject > N MiB before upload starts)
+   - Upload to S3 presigned POST (no server-side buffering)
+   - List/delete own uploads
+
+3. **Webplayer integration**:
+   - `manifest.json` generator that scans the CDN bucket and produces
+     the capture manifest consumed by `zmbc-web-player/`
+   - `Range` request support for streaming `.zmbc` files
+
+4. **Pipeline integration**:
+   - `zmbc-encode-farm` can auto-upload completed encodes to the
+     upload bucket (config toggle)
+   - Concat group outputs also auto-uploaded
+
+**Tech stack considerations:**
+- Rust `aws-sdk-s3` (via `aws-config` + `aws-sdk-s3` crates) for the
+  CLI tool
+- Python `boto3` for farm integration (or subprocess to the Rust CLI)
+- S3-compatible: AWS S3, Cloudflare R2 (§B.2), Backblaze B2, MinIO
+  (local dev)
+
+**Gating:** Requires §B.2 (Cloudflare deployment) for the CDN bucket.
+The upload bucket and CLI tool can be designed/built independently
+with any S3-compatible provider (MinIO for dev, real provider for
+production).
+
+**Scope note:** ~40-60 person-hours for Rust CLI + farm integration;
++20-30 for the web upload portal.
 
 ---
 

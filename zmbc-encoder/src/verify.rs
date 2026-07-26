@@ -273,9 +273,16 @@ pub(crate) fn run_verify_with_writer<W: Write>(
 
                 if video_ok && audio_ok {
                     if !crc_failed {
+                        let dim_flag =
+                            if g.gop_width != header.width || g.gop_height != header.height {
+                                "  [MULTI-RES]"
+                            } else {
+                                ""
+                            };
                         emit!(
                             w,
-                            "  [OK]   #{block_idx:>3}   G   K={k} frames, video={video_size} B, audio={audio_size} B"
+                            "  [OK]   #{block_idx:>3}   G   K={k} frames  {}x{}  video={video_size} B  audio={audio_size} B{}",
+                            g.gop_width, g.gop_height, dim_flag
                         );
                         ok_blocks += 1;
                     }
@@ -299,7 +306,8 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     );
                     emit!(
                         w,
-                        "  [FAIL] #{block_idx:>3}   G   K={k} frames, video={video_size} B, audio={audio_size} B  ({msg})"
+                        "  [FAIL] #{block_idx:>3}   G   K={k} frames  {}x{}  video={video_size} B  audio={audio_size} B  ({msg})",
+                        g.gop_width, g.gop_height
                     );
                     failures.push(msg);
                     failed_blocks += 1;
@@ -450,7 +458,8 @@ pub(crate) fn run_verify_with_writer<W: Write>(
             "verify FAILED: {failed_blocks}/{total_blocks} chunks corrupted{}",
             if audit_failed {
                 format!(
-                    "; {} time/audio audit mismatch(es)",
+                    "; {} dim + {} time/audio audit mismatch(es)",
+                    dim_mismatches.len(),
                     fr_mismatches.len() + audio_mismatches.len()
                 )
             } else {

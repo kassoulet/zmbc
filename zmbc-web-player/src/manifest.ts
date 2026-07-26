@@ -56,6 +56,22 @@ export interface ManifestEntry {
   pixelFormat?: number;
   compression?: number;
   audioCodec?: number;
+  /** Demoscene group / production team. */
+  group?: string;
+  /** Target platform (e.g. "MS-DOS", "Amiga", "C64"). */
+  platform?: string;
+  /** Production type (e.g. "demo", "64k", "intro"). */
+  type?: string;
+  /** Release date from Pouët. */
+  releaseDate?: string;
+  /** Release party where the production was first shown. */
+  releaseParty?: string;
+  /** Competition name (if released at a party compo). */
+  compo?: string;
+  /** Ranking in the competition. */
+  ranked?: number;
+  /** Popularity score (Pouët vote average, 0-10). */
+  popularity?: number;
 }
 
 export interface Manifest {

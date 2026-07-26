@@ -44,7 +44,8 @@
           {% for c in item.candidates %}
           <label class="list-group-item list-group-item-action d-flex align-items-center candidate-option" for="candidate_{{ outer_loop.index0 }}_{{ loop.index0 }}">
             <input type="radio" name="candidate_index" value="{{ loop.index0 }}" id="candidate_{{ outer_loop.index0 }}_{{ loop.index0 }}"
-                   class="form-check-input me-3" required>
+                   class="form-check-input me-3" required
+                   onchange="this.closest('form').querySelector('[name=action][value=select]').click()">
             <div class="flex-grow-1">
               <strong>{{ c.meta.title }}</strong>
               {% if c.meta.pouet_id %}

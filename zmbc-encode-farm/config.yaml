@@ -1,30 +1,17 @@
 scan_interval: 10
-# Pipeline toggles — set to false to skip an encoder entirely
-mkv_enabled: true
+mkv_enabled: false
 mkv_workers: 4
 zmbc_enabled: true
-zmbc_workers: 2
+zmbc_workers: 4
 metadata_workers: 1
+multi_res: true
+force_integer_zoom: true
+zstd_level: 1
+extract_thumbnails: true
+mkv_command: ./avi-to-mkv.sh {input}
+zmbc_command: ./avi-to-zmbc.sh {input}
+data_dir: /path/to/checkout
+incoming_dir: /path/to/checkout
 concat_workers: 1
-# Audio codec for concat encodes: flac (default) or opus
 concat_audio_codec: flac
 concat_opus_bitrate: 96
-
-# Multi-resolution support — keep each input's native resolution in concat encodes
-multi_res: true
-
-# Force integer-zoom detection — even for native DOS resolutions, detect integer
-# scaling (e.g. 640x400 detecting as 2× of 320×200) and encode at the native
-# resolution for better compression on content with block-aligned upscaling.
-force_integer_zoom: false
-
-# Zstd compression level: 1 (fast) for testing, 19 (best) for production
-zstd_level: 19
-
-# Extract keyframe thumbnails from source videos (requires ffmpeg)
-extract_thumbnails: true
-
-mkv_command: "./avi-to-mkv.sh {input}"
-zmbc_command: "./avi-to-zmbc.sh {input}"
-data_dir: "./data"
-incoming_dir: "./incoming"

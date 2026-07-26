@@ -183,6 +183,8 @@
                   <span class="badge bg-info">Running</span>
                 {% elif t.mkv_state == "failed" %}
                   <span class="badge bg-danger">Failed</span>
+                {% elif t.mkv_state == "queued" and not mkv_enabled %}
+                  <span class="badge bg-secondary" title="MKV pipeline is disabled in Settings">Disabled</span>
                 {% elif t.mkv_state == "queued" %}
                   <span class="badge bg-secondary">Queued</span>
                 {% else %}
@@ -201,6 +203,8 @@
                   <span class="badge bg-info">Running</span>
                 {% elif t.zmbc_state == "failed" %}
                   <span class="badge bg-danger">Failed</span>
+                {% elif t.zmbc_state == "queued" and not zmbc_enabled %}
+                  <span class="badge bg-secondary" title="ZMBC pipeline is disabled in Settings">Disabled</span>
                 {% elif t.zmbc_state == "queued" %}
                   <span class="badge bg-secondary">Queued</span>
                 {% else %}

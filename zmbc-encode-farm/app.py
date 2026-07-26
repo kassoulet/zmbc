@@ -17,7 +17,9 @@ from urllib.parse import urlparse
 import jinja2
 import yaml
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 
 DEFAULT_CONFIG = {
@@ -395,6 +397,131 @@ def log_path(data_dir: str, filename: str, stage: str) -> Path:
     return Path(data_dir) / "logs" / f"{filename}.{stage}.log"
 
 
+def extract_avi_metadata(filepath: str) -> dict:
+    """Use ffprobe to extract video metadata from an AVI file.
+    Returns an EMPTY_META dict populated with whatever ffprobe reports.
+    """
+    meta = dict(EMPTY_META)
+    try:
+        import subprocess
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "quiet",
+                "-print_format", "json",
+                "-show_streams", "-show_format",
+                filepath,
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode != 0:
+            return meta
+        data = json_lib.loads(proc.stdout)
+        # File-level metadata (input size via stat, not format.size which is unreliable)
+        try:
+            meta["input_size"] = os.path.getsize(filepath)
+        except OSError:
+            pass
+        format_info = data.get("format", {})
+        duration_str = format_info.get("duration")
+        if duration_str:
+            try:
+                meta["duration_seconds"] = float(duration_str)
+            except (ValueError, TypeError):
+                pass
+        # Stream-level metadata — prefer the first video stream
+        for stream in data.get("streams", []):
+            codec_type = stream.get("codec_type")
+            if codec_type == "video":
+                meta["width"] = stream.get("width")
+                meta["height"] = stream.get("height")
+                meta["video_codec"] = stream.get("codec_name")
+                # nb_frames from ffprobe (reliable for AVI)
+                nf = stream.get("nb_frames")
+                if nf is not None:
+                    try:
+                        meta["frame_count"] = int(nf)
+                    except (ValueError, TypeError):
+                        pass
+                # r_frame_rate / avg_frame_rate are fractions like "30000/1001"
+                for key in ("avg_frame_rate", "r_frame_rate"):
+                    fps_str = stream.get(key, "0/1")
+                    if "/" in fps_str:
+                        try:
+                            num, den = fps_str.split("/")
+                            if int(den) != 0:
+                                meta["fps"] = round(int(num) / int(den), 3)
+                                break
+                        except (ValueError, ZeroDivisionError, TypeError):
+                            pass
+            elif codec_type == "audio":
+                if meta["audio_codec"] is None:
+                    meta["audio_codec"] = stream.get("codec_name")
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError, json_lib.JSONDecodeError):
+        pass
+    return meta
+
+
+def _parse_zmbc_info_output(output: str) -> dict:
+    """Parse the output of `zmbc-encoder info -i <file>` into a metadata dict.
+
+    Returns keys: width, height, frame_count, fps, framerate_num, framerate_den,
+    pixel_format, compression, audio_codec, duration_seconds, file_size.
+    """
+    meta: dict = {}
+    for line in output.splitlines():
+        line = line.strip()
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key = key.strip().lower().replace(" ", "_")
+        value = value.strip()
+
+        res_m = re.match(r"(\d+)x(\d+)", value)
+        if key == "resolution" and res_m:
+            meta["width"] = int(res_m.group(1))
+            meta["height"] = int(res_m.group(2))
+        elif key == "frame_count":
+            parts = value.split()
+            if parts:
+                try:
+                    meta["frame_count"] = int(parts[0])
+                except (ValueError, IndexError):
+                    pass
+        elif key == "pixel_format":
+            meta["pixel_format"] = value.split("(")[0].strip()
+        elif key == "compression":
+            meta["compression"] = value
+        elif key == "audio":
+            meta["audio_codec"] = "none" if "None" in value else value.split()[0].rstrip("-– ")
+        elif key == "framerate":
+            fr_m = re.match(r"(\d+)/(\d+)", value)
+            if fr_m:
+                meta["framerate_num"] = int(fr_m.group(1))
+                meta["framerate_den"] = int(fr_m.group(2))
+                meta["fps"] = meta["framerate_num"] / meta["framerate_den"] if meta["framerate_den"] else 0
+    return meta
+
+
+def _get_zmbc_header_info(filepath: str) -> dict:
+    """Run `zmbc-encoder info -i <filepath>` and parse the output.
+    Returns a dict with metadata keys or empty dict on failure.
+    """
+    import subprocess
+    try:
+        encoder_dir = "/home/gautier/target/release"
+        env = os.environ.copy()
+        env["PATH"] = f"{encoder_dir}:{env.get('PATH', '')}"
+        proc = subprocess.run(
+            ["zmbc-encoder", "info", "-i", filepath],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+        if proc.returncode != 0:
+            return {}
+        return _parse_zmbc_info_output(proc.stdout)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return {}
+
+
 def _parse_meta_basename(filename: str) -> tuple[Optional[str], Optional[str]]:
     """Given a meta filename like 'astral_001.meta.mkv.json', return ("astral_001.avi", "mkv")."""
     for stage in ("mkv", "zmbc"):
@@ -457,7 +584,14 @@ async def scanner_loop(state: AppState, config: dict) -> None:
         for f in sorted(incoming_dir.glob("*.avi")):
             name = f.name
             if name not in state.jobs:
-                state.jobs[name] = Job(filename=name)
+                job = Job(filename=name)
+                # Extract AVI metadata via ffprobe so the report has
+                # width/height/frame_count/fps immediately (doesn't depend
+                # on MKV or ZMBC pipeline completing).
+                avi_meta = extract_avi_metadata(str(f))
+                if any(v is not None for v in avi_meta.values()):
+                    job.mkv_meta = avi_meta
+                state.jobs[name] = job
                 state.log_event(name, "scanner", "discovered", None)
                 found_new += 1
 
@@ -866,6 +1000,10 @@ def _simplify_production(prod: dict) -> dict:
         "platforms": platforms,
         "download": prod.get("download", ""),
         "vote_avg": prod.get("voteavg", 0),
+        "popularity": prod.get("voteavg", 0),
+        "release_party": prod.get("party", {}).get("name") if isinstance(prod.get("party"), dict) else None,
+        "compo": prod.get("compo", {}).get("name") if isinstance(prod.get("compo"), dict) else None,
+        "ranked": prod.get("rank", None),
     }
 
 
@@ -1140,6 +1278,24 @@ def render_template(name: str, **context: t.Any) -> HTMLResponse:
 def create_app(state: AppState, config: dict) -> FastAPI:
     app = FastAPI(title="ZMBC Farm Dashboard")
 
+    # CORS: allow the web player (any origin) to fetch manifest + .zmbc files.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # ── Static file serving for encoded outputs ───────────────────────
+    data_dir_path = Path(config["data_dir"])
+    zmbc_outputs_dir = data_dir_path / "outputs" / "zmbc-tv"
+    youtube_outputs_dir = data_dir_path / "outputs" / "youtube-upload"
+    if zmbc_outputs_dir.exists():
+        app.mount("/zmbc-tv", StaticFiles(directory=str(zmbc_outputs_dir)), name="zmbc-tv")
+    if youtube_outputs_dir.exists():
+        app.mount("/youtube-upload", StaticFiles(directory=str(youtube_outputs_dir)), name="youtube-upload")
+
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request):
         summary = state.get_summary()
@@ -1206,6 +1362,8 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             failed_meta=failed_meta,
             concat=concat_summary,
             per_task=per_task,
+            mkv_enabled=config.get("mkv_enabled", True),
+            zmbc_enabled=config.get("zmbc_enabled", True),
         )
 
     @app.get("/report", response_class=HTMLResponse)
@@ -1584,6 +1742,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         config["zmbc_enabled"] = form.get("zmbc_enabled") == "on"
         config["multi_res"] = form.get("multi_res") == "on"
         config["force_integer_zoom"] = form.get("force_integer_zoom") == "on"
+        config["extract_thumbnails"] = form.get("extract_thumbnails") == "on"
 
         # Worker counts
         for key in ("mkv_workers", "zmbc_workers"):
@@ -1695,6 +1854,138 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 for w in sorted(state.workers.values(), key=lambda x: x.worker_id)
             ],
         }
+
+    # ── Web player manifest ───────────────────────────────────────────
+
+    @app.get("/manifest.json")
+    async def web_player_manifest():
+        """Generate a web-player-compatible manifest.json listing all
+        available .zmbc outputs from the farm's zmbc-tv directory.
+
+        Compatible with zmbc-web-player's Manifest schema (version 1).
+        Each entry includes video metadata extracted via zmbc-encoder info.
+        """
+        data_dir_path = Path(config["data_dir"])
+        outputs_dir = data_dir_path / "outputs" / "zmbc-tv"
+        youtube_dir = data_dir_path / "outputs" / "youtube-upload"
+
+        if not outputs_dir.exists():
+            return JSONResponse({
+                "version": 1,
+                "title": "ZMBC Farm Outputs",
+                "description": "No encoded videos available yet.",
+                "entries": [],
+            })
+
+        entries = []
+
+        # Scan for .zmbc files: both top-level (concat outputs) and
+        # per-video folders (individual encodes).
+        for f in sorted(outputs_dir.rglob("*.zmbc")):
+            # Skip files in per-video subdirectories — use the top-level
+            # concat output when both exist.
+            if f.parent != outputs_dir and (outputs_dir / f.name).exists():
+                continue
+
+            # Derive display title from filename
+            stem = f.stem
+            title = stem.replace("_", " ").replace("-", " ").title().strip()
+
+            # Build relative URL path for the static file mount
+            rel_path = str(f.relative_to(outputs_dir))
+            url = f"/zmbc-tv/{rel_path}"
+
+            # Extract video metadata via zmbc-encoder info
+            info = _get_zmbc_header_info(str(f))
+
+            entry = {
+                "url": url,
+                "title": title,
+                "description": f"Encoded by ZMBC Farm on {datetime.fromtimestamp(f.stat().st_mtime).strftime('%Y-%m-%d')}",
+            }
+
+            if info.get("width"):
+                entry["width"] = info["width"]
+            if info.get("height"):
+                entry["height"] = info["height"]
+            if info.get("frame_count"):
+                entry["frameCount"] = info["frame_count"]
+            if info.get("framerate_num"):
+                entry["framerateNum"] = info["framerate_num"]
+            if info.get("framerate_den"):
+                entry["framerateDen"] = info["framerate_den"]
+            if info.get("pixel_format"):
+                entry["pixelFormat"] = info["pixel_format"]
+            if info.get("compression"):
+                entry["compression"] = info["compression"]
+            if info.get("audio_codec"):
+                entry["audioCodec"] = info["audio_codec"]
+
+            # ── Pouët metadata from farm job state ───────────────────
+            pouet_meta = None
+            # For individual encodes: job name is "stem.avi"
+            job = state.jobs.get(f"{stem}.avi")
+            if job and job.meta_state == "confirmed" and job.meta_confirmed:
+                pouet_meta = job.meta_confirmed
+            else:
+                # For concat outputs: find the group by matching production name
+                for g in state.concat_groups.values():
+                    safe_prod = g.production_name.replace(" ", "_").replace("/", "_").lower()
+                    if safe_prod == stem:
+                        # Use the first member's confirmed metadata
+                        for m in g.member_files:
+                            mjob = state.jobs.get(m)
+                            if mjob and mjob.meta_state == "confirmed" and mjob.meta_confirmed:
+                                pouet_meta = mjob.meta_confirmed
+                                break
+                        break
+
+            if pouet_meta:
+                # Override the filename-derived title with the real Pouët title
+                if pouet_meta.get("title"):
+                    entry["title"] = pouet_meta["title"]
+                # Demoscene metadata fields
+                if pouet_meta.get("groups"):
+                    entry["group"] = pouet_meta["groups"][0]
+                    entry["tags"] = pouet_meta["groups"]
+                if pouet_meta.get("platforms"):
+                    entry["platform"] = pouet_meta["platforms"][0]
+                if pouet_meta.get("type"):
+                    entry["type"] = pouet_meta["type"]
+                if pouet_meta.get("release_date"):
+                    entry["releaseDate"] = pouet_meta["release_date"]
+                if pouet_meta.get("popularity"):
+                    entry["popularity"] = pouet_meta["popularity"]
+                if pouet_meta.get("release_party"):
+                    entry["releaseParty"] = pouet_meta["release_party"]
+                if pouet_meta.get("compo"):
+                    entry["compo"] = pouet_meta["compo"]
+                if pouet_meta.get("ranked") is not None:
+                    entry["ranked"] = pouet_meta["ranked"]
+
+            # Look for a thumbnail in the youtube-upload directory
+            thumb_stem = stem
+            for possible_thumb in [
+                youtube_dir / f"{thumb_stem}" / f"{thumb_stem}.thumb.png",
+                youtube_dir / f"{thumb_stem}.png",
+            ]:
+                if possible_thumb.exists():
+                    try:
+                        thumb_rel = str(possible_thumb.relative_to(youtube_dir))
+                        entry["thumbnail"] = f"/youtube-upload/{thumb_rel}"
+                    except ValueError:
+                        pass
+                    break
+
+            entries.append(entry)
+
+        return JSONResponse({
+            "version": 1,
+            "title": "ZMBC Farm Outputs",
+            "description": f"{len(entries)} encoded video(s) from the ZMBC encode farm.",
+            "baseUrl": "/",
+            "entries": entries,
+        })
 
     return app
 
