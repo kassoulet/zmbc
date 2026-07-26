@@ -181,7 +181,7 @@ fn render_diff_table(left: &Summary, right: &Summary) -> String {
     out
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
 pub struct Snapshot {
     pub index: usize,
     pub compressed_size: u32,

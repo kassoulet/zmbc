@@ -17,7 +17,7 @@ use report::{
     render_compare_html, render_html, ComparisonSide, FormatKind, OwnedFormatKind, Snapshot,
 };
 use stats::{summarize, FrameRecord, MotionStats};
-use zmbc_core::{decompress, ContainerBlock, GopStreamDecoder, ZmbcReader, ZmbzDecoder};
+use zmbc_core::{decompress, ContainerBlock, GopStreamDecoder, SeekableZmbcReader, ZmbzDecoder};
 use zmbv::Decoder;
 
 const SNAPSHOT_SCALE: u32 = 4;
@@ -39,7 +39,7 @@ enum Commands {
     Zmbc {
         /// Input.zmbc file.
         input: String,
-        /// Output HTML report path. Defaults to `<input-stem>.report.html`.
+        /// Output report path. Defaults to `<input-stem>.report.html` or `.report.json` with `--json`.
         #[arg(short, long)]
         output: Option<String>,
         /// Number of snapshots to render.
@@ -51,12 +51,15 @@ enum Commands {
         /// Benchmark mode: decode all frames, report timing + exit (no HTML).
         #[arg(long)]
         bench: bool,
+        /// Emit a JSON report instead of HTML.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect a ZMBV-encoded AVI capture (legacy DOSBox/FFmpeg dialect).
     Avi {
         /// Input.avi file with a ZMBV video stream.
         input: String,
-        /// Output HTML report path. Defaults to `<input-stem>.report.html`.
+        /// Output report path. Defaults to `<input-stem>.report.html` or `.report.json` with `--json`.
         #[arg(short, long)]
         output: Option<String>,
         /// Number of snapshots to render.
@@ -65,6 +68,9 @@ enum Commands {
         /// Frame selection mode: "largest" (by compressed size) or "spaced" (evenly).
         #[arg(long, default_value = "spaced")]
         select: String,
+        /// Emit a JSON report instead of HTML.
+        #[arg(long)]
+        json: bool,
     },
     /// Side-by-side compare of a.zmbc container against a ZMBV-in-AVI capture.
     Compare {
@@ -81,6 +87,9 @@ enum Commands {
         /// Frame selection mode: "largest" (by compressed size) or "spaced" (evenly).
         #[arg(long, default_value = "spaced")]
         select: String,
+        /// Emit a JSON report instead of HTML.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -100,11 +109,12 @@ fn run(cli: &Cli) -> Result<(), String> {
             frames,
             select,
             bench,
+            json,
         } => {
             if *bench {
                 bench_zmbc(input)
             } else {
-                inspect_zmbc(input, output.as_deref(), *frames, select)
+                inspect_zmbc(input, output.as_deref(), *frames, select, *json)
             }
         }
         Commands::Avi {
@@ -112,14 +122,16 @@ fn run(cli: &Cli) -> Result<(), String> {
             output,
             frames,
             select,
-        } => inspect_avi(input, output.as_deref(), *frames, select),
+            json,
+        } => inspect_avi(input, output.as_deref(), *frames, select, *json),
         Commands::Compare {
             modern,
             legacy,
             output,
             frames,
             select,
-        } => inspect_compare(modern, legacy, output.as_deref(), *frames, select),
+            json,
+        } => inspect_compare(modern, legacy, output.as_deref(), *frames, select, *json),
     }
 }
 
@@ -130,20 +142,13 @@ fn inspect_zmbc(
     output: Option<&str>,
     frames_n: usize,
     select: &str,
+    json: bool,
 ) -> Result<(), String> {
     let output_path = output
         .map(str::to_owned)
-        .unwrap_or_else(|| default_output_path(input));
-
+        .unwrap_or_else(|| default_output_path(input, json));
     let data = scan_zmbc(input, frames_n, select)?;
-    let html = render_html(
-        input,
-        data.fmt(),
-        &data.summary,
-        &data.records,
-        &data.snapshots,
-    );
-    std::fs::write(&output_path, html).map_err(|e| format!("write {output_path}: {e}"))?;
+    write_single_report(&output_path, input, &data, json)?;
     eprintln!(
         "Wrote {output_path} (ZMBC, {} frames, {}x{} @ {}bpp, {:.2} fps, {} snapshot(s))",
         data.records.len(),
@@ -163,20 +168,13 @@ fn inspect_avi(
     output: Option<&str>,
     frames_n: usize,
     select: &str,
+    json: bool,
 ) -> Result<(), String> {
     let output_path = output
         .map(str::to_owned)
-        .unwrap_or_else(|| default_output_path(input));
-
+        .unwrap_or_else(|| default_output_path(input, json));
     let data = scan_avi(input, frames_n, select)?;
-    let html = render_html(
-        input,
-        data.fmt(),
-        &data.summary,
-        &data.records,
-        &data.snapshots,
-    );
-    std::fs::write(&output_path, html).map_err(|e| format!("write {output_path}: {e}"))?;
+    write_single_report(&output_path, input, &data, json)?;
     eprintln!(
         "Wrote {output_path} (ZMBV-in-AVI, {} frames, {}x{} @ {}bpp, {:.2} fps, {} snapshot(s))",
         data.records.len(),
@@ -189,6 +187,31 @@ fn inspect_avi(
     Ok(())
 }
 
+/// Write the JSON or HTML representation of a single-file scan.
+fn write_single_report(
+    output_path: &str,
+    input: &str,
+    data: &OwnedSide,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        let report = SingleReportJson::from_side(data);
+        let json =
+            serde_json::to_string_pretty(&report).map_err(|e| format!("serialize JSON: {e}"))?;
+        std::fs::write(output_path, json).map_err(|e| format!("write {output_path}: {e}"))?;
+    } else {
+        let html = render_html(
+            input,
+            data.fmt(),
+            &data.summary,
+            &data.records,
+            &data.snapshots,
+        );
+        std::fs::write(output_path, html).map_err(|e| format!("write {output_path}: {e}"))?;
+    }
+    Ok(())
+}
+
 // ── subcommand: compare ─────────────────────────────────────────────────────
 
 fn inspect_compare(
@@ -197,6 +220,7 @@ fn inspect_compare(
     output: Option<&str>,
     frames_n: usize,
     select: &str,
+    json: bool,
 ) -> Result<(), String> {
     let output_path = output.map(str::to_owned).unwrap_or_else(|| {
         let modern_stem = Path::new(modern_path)
@@ -207,7 +231,8 @@ fn inspect_compare(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("legacy");
-        format!("{modern_stem}-{legacy_stem}.compare.html")
+        let ext = if json { "json" } else { "html" };
+        format!("{modern_stem}-{legacy_stem}.compare.{ext}")
     });
 
     // Scan both files end-to-end (no skipping — the zmbv decoder needs every
@@ -236,8 +261,15 @@ fn inspect_compare(
         snapshots: &right.snapshots,
     };
 
-    let html = render_compare_html(&title, &left_side, &right_side);
-    std::fs::write(&output_path, html).map_err(|e| format!("write {output_path}: {e}"))?;
+    if json {
+        let report = CompareReportJson::from_sides(&left, &right);
+        let json =
+            serde_json::to_string_pretty(&report).map_err(|e| format!("serialize JSON: {e}"))?;
+        std::fs::write(&output_path, json).map_err(|e| format!("write {output_path}: {e}"))?;
+    } else {
+        let html = render_compare_html(&title, &left_side, &right_side);
+        std::fs::write(&output_path, html).map_err(|e| format!("write {output_path}: {e}"))?;
+    }
     eprintln!(
         "Wrote {output_path} (compare: {} vs {}, {} + {} snapshots)",
         modern_path,
@@ -267,9 +299,49 @@ impl OwnedSide {
     }
 }
 
+/// JSON representation of a single-file inspection report.
+#[derive(serde::Serialize)]
+struct SingleReportJson<'a> {
+    format: &'static str,
+    summary: &'a stats::Summary,
+    records: &'a [FrameRecord],
+    snapshots: &'a [report::Snapshot],
+}
+
+impl<'a> SingleReportJson<'a> {
+    fn from_side(side: &'a OwnedSide) -> Self {
+        let format = match side.fmt {
+            OwnedFormatKind::Zmbc { .. } => "zmbc",
+            OwnedFormatKind::Avi { .. } => "avi",
+        };
+        Self {
+            format,
+            summary: &side.summary,
+            records: &side.records,
+            snapshots: &side.snapshots,
+        }
+    }
+}
+
+/// JSON representation of a side-by-side comparison report.
+#[derive(serde::Serialize)]
+struct CompareReportJson<'a> {
+    left: SingleReportJson<'a>,
+    right: SingleReportJson<'a>,
+}
+
+impl<'a> CompareReportJson<'a> {
+    fn from_sides(left: &'a OwnedSide, right: &'a OwnedSide) -> Self {
+        Self {
+            left: SingleReportJson::from_side(left),
+            right: SingleReportJson::from_side(right),
+        }
+    }
+}
+
 fn scan_zmbc(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, String> {
     let file = File::open(input).map_err(|e| format!("open {input}: {e}"))?;
-    let mut reader = ZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
+    let mut reader = SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
     let header = reader.header().clone();
 
     // Pass 1: collect one FrameRecord per video frame, expanding each
@@ -522,7 +594,7 @@ fn scan_avi(input: &str, frames_n: usize, select: &str) -> Result<OwnedSide, Str
 
 fn bench_zmbc(input: &str) -> Result<(), String> {
     let file = File::open(input).map_err(|e| format!("open {input}: {e}"))?;
-    let mut reader = ZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
+    let mut reader = SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
     let header = reader.header().clone();
 
     // Pass 1: collect all blocks
@@ -603,10 +675,11 @@ fn pick_snapshots(records: &[FrameRecord], n: usize, select: &str) -> Vec<usize>
 /// pads raw pixels to multiples of these dims before deltacompressing.
 const BLOCK_DIMS_ZMBC: (u16, u16) = (16, 16);
 
-fn default_output_path(input: &str) -> String {
+fn default_output_path(input: &str, json: bool) -> String {
     let stem = Path::new(input)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    format!("{stem}.report.html")
+    let ext = if json { "json" } else { "html" };
+    format!("{stem}.report.{ext}")
 }

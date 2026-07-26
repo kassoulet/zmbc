@@ -7,7 +7,7 @@
 //! The modern ZMBC dialect in `zmbc-core` does not — so for `.zmbc`
 //! inputs `MotionStats::default()` (all zero) is the right initial state.
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct FrameRecord {
     pub index: usize,
     pub compressed_size: u32,
@@ -17,7 +17,7 @@ pub struct FrameRecord {
 /// Aggregated motion-block statistics from all decoded delta frames in
 /// a `ZMBV-in-AVI` capture. All counts run cumulatively; `avg_magnitude()`
 /// averages the vector magnitudes of moved/diff blocks.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub struct MotionStats {
     pub total_blocks: u64,
     pub static_blocks: u64,
@@ -71,7 +71,7 @@ fn pct(n: u64, total: u64) -> f64 {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Summary {
     pub width: u16,
     pub height: u16,
