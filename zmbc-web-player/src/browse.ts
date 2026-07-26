@@ -4,6 +4,9 @@
  * Draws from two sources:
  *  1. Remote entries listed in `manifest.json`
  *  2. Local entries stored in IndexedDB (added via encode page or drag-drop)
+ *
+ * Features: text search, category filters (platform, type, group),
+ * active filter chips, result count.
  */
 
 import { navigate } from "./router";
@@ -92,11 +95,23 @@ async function loadLocalThumbnail(
   await loadThumbnail(blobUrl, imgEl);
 }
 
+// ── Filter state ───────────────────────────────────────────────────────
+
+interface FilterState {
+  query: string;
+  platforms: string[];
+  types: string[];
+  groups: string[];
+}
+
+let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [] };
+
 // ── Render ─────────────────────────────────────────────────────────────
 
 export function renderBrowse(container: HTMLElement): void {
   // Clean up any blob URLs from a previous browse render.
   revokeAllBlobUrls();
+  _filterState = { query: "", platforms: [], types: [], groups: [] };
 
   // Stash the cleanup function so the router can call it when
   // navigating away (prevents blob URL leaks on browse → watch).
@@ -124,6 +139,49 @@ export function renderBrowse(container: HTMLElement): void {
         </div>
       </div>
 
+      <!-- ── Filter bar ── -->
+      <div class="filter-bar" id="filter-bar">
+        <div class="filter-search">
+          <span class="filter-search-icon">🔍</span>
+          <input type="text" id="filter-search-input"
+                 class="filter-search-input"
+                 placeholder="Search demos by title, group, platform…"
+                 aria-label="Search demos" />
+          <button id="filter-clear-search" class="filter-clear-btn" aria-label="Clear search">✕</button>
+        </div>
+        <div class="filter-categories" id="filter-categories">
+          <div class="filter-dropdown-group">
+            <label class="filter-dropdown-label">Platform</label>
+            <div class="filter-dropdown" id="filter-platform">
+              <button class="filter-dropdown-toggle" data-target="platform" aria-label="Filter by platform">
+                All <span class="dropdown-arrow">▾</span>
+              </button>
+              <div class="filter-dropdown-menu" id="filter-platform-menu"></div>
+            </div>
+          </div>
+          <div class="filter-dropdown-group">
+            <label class="filter-dropdown-label">Type</label>
+            <div class="filter-dropdown" id="filter-type">
+              <button class="filter-dropdown-toggle" data-target="type" aria-label="Filter by type">
+                All <span class="dropdown-arrow">▾</span>
+              </button>
+              <div class="filter-dropdown-menu" id="filter-type-menu"></div>
+            </div>
+          </div>
+          <div class="filter-dropdown-group">
+            <label class="filter-dropdown-label">Group</label>
+            <div class="filter-dropdown" id="filter-group">
+              <button class="filter-dropdown-toggle" data-target="group" aria-label="Filter by group">
+                All <span class="dropdown-arrow">▾</span>
+              </button>
+              <div class="filter-dropdown-menu" id="filter-group-menu"></div>
+            </div>
+          </div>
+        </div>
+        <div class="filter-active" id="filter-active"></div>
+        <div class="filter-count" id="filter-count"></div>
+      </div>
+
       <div class="browse-grid" id="grid">
         <div class="loading">Loading…</div>
       </div>
@@ -139,39 +197,303 @@ export function renderBrowse(container: HTMLElement): void {
   ])
     .then(([manifest, localVideos]) => {
       applyHeader(manifest.title, manifest.description);
-      const cards = buildCards(manifest.entries, localVideos);
-      if (cards.length === 0) {
+      // Build all cards (including hidden ones for data storage).
+      const allEntries: { card: HTMLElement; entry: ManifestEntry | StoredVideoSummary }[] = [];
+      for (const entry of manifest.entries) {
+        allEntries.push({ card: makeManifestCard(entry), entry });
+      }
+      for (const video of localVideos) {
+        allEntries.push({ card: makeLocalCard(video), entry: video });
+      }
+
+      if (allEntries.length === 0) {
         grid.innerHTML = renderEmpty();
         return;
       }
+
+      // Store all entries on the grid for filtering.
+      (grid as any).__allEntries = allEntries;
       grid.innerHTML = "";
-      cards.forEach((card) => grid.appendChild(card));
+      allEntries.forEach(({ card }) => grid.appendChild(card));
+
+      // Build filter options from manifest entries.
+      buildFilterOptions(manifest.entries);
+      bindFilters(grid);
+      applyFilters(grid);
     })
     .catch((err) => {
       grid.innerHTML = renderError(err);
     });
 }
 
-// ── Card building ──────────────────────────────────────────────────────
+// ── Filter logic ───────────────────────────────────────────────────────
 
-function buildCards(
-  manifestEntries: ManifestEntry[],
-  localVideos: StoredVideoSummary[],
-): HTMLElement[] {
-  const cards: HTMLElement[] = [];
+function buildFilterOptions(entries: ManifestEntry[]): void {
+  const platforms = new Set<string>();
+  const types = new Set<string>();
+  const groups = new Set<string>();
 
-  // Manifest entries first.
-  for (const entry of manifestEntries) {
-    cards.push(makeManifestCard(entry));
+  for (const e of entries) {
+    if (e.platform) platforms.add(e.platform);
+    if (e.type) types.add(e.type);
+    if (e.group) groups.add(e.group);
   }
 
-  // Local entries — each gets a blob URL for thumbnail + playback.
-  for (const video of localVideos) {
-    cards.push(makeLocalCard(video));
-  }
+  const sorted = (set: Set<string>) => Array.from(set).sort((a, b) => a.localeCompare(b));
 
-  return cards;
+  populateMenu("filter-platform-menu", sorted(platforms), "platforms");
+  populateMenu("filter-type-menu", sorted(types), "types");
+  populateMenu("filter-group-menu", sorted(groups), "groups");
 }
+
+function populateMenu(menuId: string, items: string[], stateKey: keyof FilterState): void {
+  const menu = document.getElementById(menuId);
+  if (!menu) return;
+
+  const allLabel = document.createElement("label");
+  allLabel.className = "filter-option";
+  const allRadio = document.createElement("input");
+  allRadio.type = "radio";
+  allRadio.name = menuId;
+  allRadio.value = "";
+  allRadio.checked = true;
+  allRadio.className = "filter-radio";
+  allRadio.addEventListener("change", () => {
+    (_filterState as any)[stateKey] = [];
+    applyFilters(document.getElementById("grid")!);
+  });
+  allLabel.appendChild(allRadio);
+  const allSpan = document.createElement("span");
+  allSpan.textContent = "All";
+  allLabel.appendChild(allSpan);
+  menu.appendChild(allLabel);
+
+  for (const item of items) {
+    const label = document.createElement("label");
+    label.className = "filter-option";
+    label.innerHTML = `<input type="checkbox" value="${escapeHtml(item)}" class="filter-check" /> <span>${escapeHtml(item)}</span>`;
+    const cb = label.querySelector(".filter-check") as HTMLInputElement;
+    cb.addEventListener("change", () => {
+      const arr = (_filterState as any)[stateKey] as string[];
+      if (cb.checked) {
+        arr.push(item);
+        // Uncheck "All" when a specific filter is active.
+        const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
+        if (allRadio) allRadio.checked = false;
+      } else {
+        const idx = arr.indexOf(item);
+        if (idx !== -1) arr.splice(idx, 1);
+        // Re-check "All" if nothing selected.
+        const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
+        if (arr.length === 0 && allRadio) allRadio.checked = true;
+      }
+      applyFilters(document.getElementById("grid")!);
+    });
+    menu.appendChild(label);
+  }
+}
+
+function bindFilters(grid: HTMLElement): void {
+  // Search input
+  const searchInput = document.getElementById("filter-search-input") as HTMLInputElement | null;
+  const clearBtn = document.getElementById("filter-clear-search") as HTMLButtonElement | null;
+
+  const onSearch = () => {
+    _filterState.query = (searchInput?.value || "").toLowerCase().trim();
+    if (clearBtn) {
+      clearBtn.style.display = _filterState.query ? "block" : "none";
+    }
+    applyFilters(grid);
+  };
+
+  searchInput?.addEventListener("input", onSearch);
+  clearBtn?.addEventListener("click", () => {
+    if (searchInput) {
+      searchInput.value = "";
+      onSearch();
+    }
+  });
+
+  // Dropdown toggles — close on outside click
+  document.addEventListener("click", (e) => {
+    const target = e.target as HTMLElement;
+    if (target.closest(".filter-dropdown")) return;
+    document.querySelectorAll(".filter-dropdown.open").forEach((el) => el.classList.remove("open"));
+  });
+
+  document.querySelectorAll(".filter-dropdown-toggle").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const parent = (e.currentTarget as HTMLElement).closest(".filter-dropdown")!;
+      parent.classList.toggle("open");
+      // Close siblings
+      document.querySelectorAll(".filter-dropdown.open").forEach((el) => {
+        if (el !== parent) el.classList.remove("open");
+      });
+    });
+  });
+
+  // Keyboard navigation
+  searchInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      searchInput.value = "";
+      onSearch();
+    }
+  });
+}
+
+function applyFilters(grid: HTMLElement): void {
+  const allEntries: { card: HTMLElement; entry: ManifestEntry | StoredVideoSummary }[] =
+    (grid as any).__allEntries || [];
+  const query = _filterState.query.toLowerCase();
+  const platforms = _filterState.platforms;
+  const types = _filterState.types;
+  const groups = _filterState.groups;
+
+  let matchCount = 0;
+
+  for (const { card, entry } of allEntries) {
+    const title = (entry.title || "").toLowerCase();
+    const desc = ((entry as ManifestEntry).description || "").toLowerCase();
+    const group = ((entry as ManifestEntry).group || "").toLowerCase();
+    const platform = ((entry as ManifestEntry).platform || "").toLowerCase();
+    const type = ((entry as ManifestEntry).type || "").toLowerCase();
+
+    // Text search
+    let visible = true;
+    if (query) {
+      visible =
+        title.includes(query) ||
+        desc.includes(query) ||
+        group.includes(query) ||
+        platform.includes(query) ||
+        type.includes(query);
+    }
+
+    // Platform filter
+    if (visible && platforms.length > 0) {
+      visible = platforms.some((p) => platform === p.toLowerCase());
+    }
+
+    // Type filter
+    if (visible && types.length > 0) {
+      visible = types.some((t) => type === t.toLowerCase());
+    }
+
+    // Group filter
+    if (visible && groups.length > 0) {
+      visible = groups.some((g) => group === g.toLowerCase());
+    }
+
+    card.classList.toggle("filter-hidden", !visible);
+    if (visible) matchCount++;
+  }
+
+  // Update count badge
+  updateCount(allEntries.length, matchCount);
+
+  // Update active filter chips
+  updateActiveChips();
+}
+
+function updateCount(total: number, match: number): void {
+  const el = document.getElementById("filter-count");
+  if (!el) return;
+  if (match === total) {
+    el.textContent = `${total} demo${total !== 1 ? "s" : ""}`;
+    el.className = "filter-count";
+  } else {
+    el.textContent = `${match} / ${total} demo${total !== 1 ? "s" : ""}`;
+    el.className = "filter-count filter-count-active";
+  }
+}
+
+// ── Active filter chips ────────────────────────────────────────────────
+
+let _chipDirty = true;
+
+function updateActiveChips(): void {
+  if (!_chipDirty) return;
+  requestAnimationFrame(() => {
+    _chipDirty = false;
+    renderChips();
+  });
+}
+
+function renderChips(): void {
+  const el = document.getElementById("filter-active");
+  if (!el) return;
+
+  const chips: { label: string; category: string; value: string }[] = [];
+
+  for (const p of _filterState.platforms) chips.push({ label: p, category: "platform", value: p });
+  for (const t of _filterState.types) chips.push({ label: t, category: "type", value: t });
+  for (const g of _filterState.groups) chips.push({ label: g, category: "group", value: g });
+
+  if (chips.length === 0) {
+    el.innerHTML = "";
+    el.style.display = "none";
+    return;
+  }
+
+  el.style.display = "flex";
+  el.innerHTML = chips.map((chip) =>
+    `<span class="filter-chip" data-category="${escapeHtml(chip.category)}" data-value="${escapeHtml(chip.value)}">
+      ${escapeHtml(chip.label)}
+      <button class="filter-chip-remove" aria-label="Remove ${escapeHtml(chip.label)} filter">✕</button>
+    </span>`
+  ).join("");
+
+  // Bind remove buttons
+  el.querySelectorAll(".filter-chip-remove").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const chip = (btn as HTMLElement).closest(".filter-chip") as HTMLElement;
+      const category = chip.dataset.category as keyof FilterState;
+      const value = chip.dataset.value || "";
+
+      const arr = _filterState[category] as string[];
+      const idx = arr.indexOf(value);
+      if (idx !== -1) arr.splice(idx, 1);
+
+      // Uncheck the corresponding checkbox in the dropdown.
+      const menuId = `filter-${category}-menu`;
+      const menu = document.getElementById(menuId);
+      if (menu) {
+        const cb = menu.querySelector(`input[value="${escapeHtml(value)}"]`) as HTMLInputElement;
+        if (cb) cb.checked = false;
+        // If no filters left, check the "All" radio.
+        const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
+        if (arr.length === 0 && allRadio) allRadio.checked = true;
+      }
+
+      applyFilters(document.getElementById("grid")!);
+    });
+  });
+
+  // "Clear all" button
+  if (chips.length > 1) {
+    const clearAll = document.createElement("button");
+    clearAll.className = "filter-chip filter-chip-clear-all";
+    clearAll.textContent = "✕ Clear all";
+    clearAll.addEventListener("click", () => {
+      _filterState.platforms = [];
+      _filterState.types = [];
+      _filterState.groups = [];
+
+      // Uncheck all checkboxes, re-check all radios.
+      document.querySelectorAll(".filter-dropdown-menu").forEach((menu) => {
+        menu.querySelectorAll('input[type="checkbox"]').forEach((cb) => ((cb as HTMLInputElement).checked = false));
+        const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
+        if (allRadio) allRadio.checked = true;
+      });
+
+      applyFilters(document.getElementById("grid")!);
+    });
+    el.appendChild(clearAll);
+  }
+}
+
+// ── Card building ──────────────────────────────────────────────────────
 
 function makeManifestCard(entry: ManifestEntry): HTMLElement {
   const card = document.createElement("div");
@@ -183,7 +505,7 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
     ? `<img class="card-thumb" src="${encodeURI(entry.thumbnail)}" alt="" loading="lazy">`
     : `<div class="card-thumb placeholder">▶</div>`;
 
-  card.innerHTML = cardInnerHtml(entry.title, entry.description || "", entry.tags || [], entry, thumbHtml);
+  card.innerHTML = cardInnerHtml(entry, thumbHtml);
 
   const imgEl = card.querySelector(".card-thumb") as HTMLImageElement | null;
   if (imgEl && imgEl.classList.contains("placeholder")) {
@@ -206,7 +528,7 @@ function makeLocalCard(video: StoredVideoSummary): HTMLElement {
   const thumbHtml = `<div class="card-thumb placeholder">▶</div>`;
 
   card.innerHTML =
-    cardInnerHtml(video.title, video.description, video.tags, video, thumbHtml) +
+    cardInnerHtml(video, thumbHtml) +
     `<button class="card-delete" title="Remove from collection" aria-label="Remove ${escapeHtml(video.title)}">✕</button>`;
 
   // Generate a blob URL for this local video.
@@ -244,9 +566,19 @@ function makeLocalCard(video: StoredVideoSummary): HTMLElement {
       }
       removeVideo(video.id).then(() => {
         card.remove();
-        // If no cards remain, show empty state.
+        // Remove from all entries store.
         const grid = document.getElementById("grid");
-        if (grid && grid.querySelectorAll(".card").length === 0) {
+        if (grid) {
+          const allEntries = (grid as any).__allEntries as any[] || [];
+          const idx = allEntries.findIndex((e: any) => e.entry === video);
+          if (idx !== -1) allEntries.splice(idx, 1);
+          // Update count.
+          const total = allEntries.length;
+          const visible = allEntries.filter((e: any) => !e.card.classList.contains("filter-hidden")).length;
+          updateCount(total, visible);
+        }
+        // If no cards remain, show empty state.
+        if (grid && grid.querySelectorAll(".card:not(.filter-hidden)").length === 0) {
           grid.innerHTML = renderEmpty();
         }
       }).catch(() => {});
@@ -257,25 +589,39 @@ function makeLocalCard(video: StoredVideoSummary): HTMLElement {
 }
 
 function cardInnerHtml(
-  title: string,
-  description: string,
-  tags: string[],
-  meta: { width?: number; height?: number; frameCount?: number; framerateNum?: number; framerateDen?: number; pixelFormat?: number },
+  entry: ManifestEntry | StoredVideoSummary,
   thumbHtml: string,
 ): string {
+  const me = entry as ManifestEntry;
+  const tags: string[] = me.tags || [];
   const tagsHtml = tags.length
     ? `<div class="card-tags">${tags
         .map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`)
         .join("")}</div>`
     : "";
 
+  // Additional metadata badges for richer cards.
+  const badges: string[] = [];
+  if (me.platform) badges.push(`<span class="card-badge platform">${escapeHtml(me.platform)}</span>`);
+  if (me.type) badges.push(`<span class="card-badge type">${escapeHtml(me.type)}</span>`);
+
+  const badgesHtml = badges.length ? `<div class="card-badges">${badges.join("")}</div>` : "";
+
+  // Group attribution.
+  const groupHtml = me.group
+    ? `<span class="card-group">by ${escapeHtml(me.group)}</span>`
+    : "";
+
   return `
     ${thumbHtml}
     <div class="card-body">
-      <h3 class="card-title">${escapeHtml(title)}</h3>
-      <p class="card-desc">${escapeHtml(description || "")}</p>
+      ${badgesHtml}
+      <h3 class="card-title">${escapeHtml(me.title)}</h3>
+      ${groupHtml}
+      <p class="card-desc">${escapeHtml(me.description || "")}</p>
       ${tagsHtml}
-      <div class="card-meta">${formatMeta(meta)}</div>
+      <div class="card-meta">${formatMeta(me)}</div>
+      ${me.popularity ? `<div class="card-rating">★ ${me.popularity.toFixed(1)} / 10</div>` : ""}
     </div>
   `;
 }
@@ -336,7 +682,7 @@ async function importFiles(fileList: FileList, container: HTMLElement): Promise<
     if (!file.name.toLowerCase().endsWith(".zmbc")) continue;
 
     const blob = new Blob([file], { type: "application/octet-stream" });
-    const baseName = file.name.replace(/\.zmbc$/i, "");
+    const baseName = file.name.replace(/\\.zmbc$/i, "");
 
     // Extract metadata by decoding the header.
     let meta: {
@@ -383,6 +729,11 @@ async function importFiles(fileList: FileList, container: HTMLElement): Promise<
       });
 
       const card = makeLocalCard(summary);
+
+      // Add to the all-entries store.
+      const allEntries = (grid as any).__allEntries as any[] || [];
+      allEntries.push({ card, entry: summary });
+
       grid.appendChild(card);
     } catch (err) {
       console.error(`Failed to save "${file.name}" to collection:`, err);
@@ -420,7 +771,7 @@ function enhanceCardWithMetadata(
     const tagsDiv = document.createElement("div");
     tagsDiv.className = "card-tags";
     tagsDiv.innerHTML = meta.tags
-      .map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`)
+      .map((tag) => `<span class=\"tag\">${escapeHtml(tag)}</span>`)
       .join("");
     body.appendChild(tagsDiv);
   }

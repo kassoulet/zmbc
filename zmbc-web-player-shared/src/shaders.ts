@@ -23,13 +23,17 @@ void main() {
 }
 `;
 
-/** CRT full-screen pass vertex shader (shared by all presets). */
+/** CRT full-screen pass vertex shader (shared by all presets).
+ *  Flips Y in the UV mapping to match the texcoord convention used by
+ *  the main render pass (bottom-of-screen → top-of-texture), compensating
+ *  for WebGL's bottom-to-top pixel upload order. Without this flip the
+ *  CRT pass renders the video frame inverted. */
 export const CRT_VERTEX = `#version 300 es
 in vec2 a_pos;
 out vec2 v_uv;
 void main() {
   gl_Position = vec4(a_pos, 0.0, 1.0);
-  v_uv = a_pos * 0.5 + 0.5;
+  v_uv = a_pos * vec2(0.5, -0.5) + 0.5;
 }
 `;
 

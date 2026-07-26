@@ -39,7 +39,7 @@ describe("Decoder GOP decoding", () => {
 
     const decoder = new Decoder();
     await decoder.initWasm(wasmModule);
-    decoder.loadFromArrayBuffer(
+    await decoder.loadFromArrayBuffer(
       buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
     );
 
@@ -492,7 +492,7 @@ describe("Decoder multi-resolution playback", () => {
 
     const decoder = new Decoder();
     await decoder.initWasm(wasmModule);
-    const header = decoder.loadFromArrayBuffer(
+    const header = await decoder.loadFromArrayBuffer(
       buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
     );
 
@@ -554,7 +554,7 @@ describe("Decoder.decodeFrameAt", () => {
 
     const decoder = new Decoder();
     await decoder.initWasm(wasmModule);
-    decoder.loadFromArrayBuffer(
+    await decoder.loadFromArrayBuffer(
       buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
     );
 
@@ -594,7 +594,7 @@ describe("Decoder.decodeFrameAt", () => {
 
     const decoder = new Decoder();
     await decoder.initWasm(wasmModule);
-    decoder.loadFromArrayBuffer(
+    await decoder.loadFromArrayBuffer(
       buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
     );
 

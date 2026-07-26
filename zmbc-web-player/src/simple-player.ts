@@ -22,7 +22,7 @@ interface PlaylistTrack {
 // ── Player ──────────────────────────────────────────────────────────────
 
 export class Player {
-  private decoder = new Decoder();
+  private decoder: Decoder;
   private renderer: Renderer;
   private header: HeaderInfo | null = null;
 
@@ -64,6 +64,11 @@ export class Player {
   private boundKeydown: (e: KeyboardEvent) => void;
 
   constructor() {
+    const decodeWorker = new Worker(
+      new URL("./decode-worker.ts", import.meta.url),
+      { type: "module" },
+    );
+    this.decoder = new Decoder(decodeWorker);
     const canvas = document.getElementById("canvas") as HTMLCanvasElement;
     this.renderer = new Renderer(canvas);
 
@@ -217,7 +222,7 @@ export class Player {
     try {
       await this.decoder.initWasm();
       const buf = await file.arrayBuffer();
-      this.header = this.decoder.loadFromArrayBuffer(buf);
+      this.header = await this.decoder.loadFromArrayBuffer(buf);
       await this.onLoaded();
     } catch (e: any) {
       this.setStatus(`Error: ${e.message}`);
