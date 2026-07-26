@@ -193,6 +193,28 @@ class AppState:
             "failed": failed,
         }
 
+    def propagate_metadata_to_group(self, group_name: str,
+                                      meta_confirmed: dict,
+                                      meta_production_name: str) -> int:
+        """Propagate confirmed metadata to all members of a concat group
+        that don't already have confirmed metadata. Returns the number of
+        members that were updated.
+        """
+        group = self.concat_groups.get(group_name)
+        if not group:
+            return 0
+        count = 0
+        for m in group.member_files:
+            j = self.jobs.get(m)
+            if j and j.meta_state != "confirmed":
+                j.meta_state = "confirmed"
+                j.meta_confirmed = meta_confirmed
+                if meta_production_name:
+                    j.meta_production_name = meta_production_name
+                self.log_event(m, "metadata", "propagated")
+                count += 1
+        return count
+
     def log_event(self, filename: str, stage: str, status: str,
                   log_path: Optional[str] = None, error: Optional[str] = None) -> None:
         self.events.appendleft(Event(
@@ -452,6 +474,17 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                     mkv_total=len(members),
                 )
             group = state.concat_groups[prod_name]
+
+            # Propagate confirmed metadata across all group members
+            confirmed_meta = None
+            for m in members:
+                j = state.jobs.get(m)
+                if j and j.meta_state == "confirmed" and j.meta_confirmed:
+                    confirmed_meta = (j.meta_confirmed, j.meta_production_name)
+                    break
+            if confirmed_meta:
+                meta_confirmed, meta_prod_name = confirmed_meta
+                state.propagate_metadata_to_group(prod_name, meta_confirmed, meta_prod_name or "")
 
             # Track MKV completion
             for m in members:
@@ -1328,6 +1361,20 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         else:
             return HTMLResponse(f"Unknown action: {action}", status_code=400)
 
+        # If the confirmed file belongs to a concat group, propagate
+        # the confirmed metadata to all other group members immediately.
+        for g in state.concat_groups.values():
+            if filename in g.member_files:
+                cnt = state.propagate_metadata_to_group(
+                    g.production_name,
+                    job.meta_confirmed or {},
+                    job.meta_production_name or "",
+                )
+                if cnt:
+                    state.log_event(f"group {g.production_name}", "metadata", "propagated",
+                        error=f"confirmed {filename}, synced {cnt} members")
+                break
+
         # Redirect back to metadata page (or referring page)
         redirect_to = (
             referer
@@ -1500,6 +1547,15 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         config["zmbc_enabled"] = form.get("zmbc_enabled") == "on"
         config["multi_res"] = form.get("multi_res") == "on"
         config["force_integer_zoom"] = form.get("force_integer_zoom") == "on"
+
+        # Worker counts
+        for key in ("mkv_workers", "zmbc_workers"):
+            val = form.get(key, "")
+            if val:
+                try:
+                    config[key] = max(0, min(16, int(val)))
+                except (ValueError, TypeError):
+                    pass
 
         # Save to YAML file
         try:
