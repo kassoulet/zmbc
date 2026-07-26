@@ -1,14 +1,12 @@
 scan_interval: 10
-mkv_enabled: true
+mkv_enabled: false
 mkv_workers: 2
 zmbc_enabled: true
-zmbc_workers: 1
+zmbc_workers: 4
 metadata_workers: 1
 multi_res: true
 force_integer_zoom: false
-zstd_level: 5
-
-# Extract keyframe thumbnails from source videos (requires ffmpeg)
+zstd_level: 1
 extract_thumbnails: true
 mkv_command: ./avi-to-mkv.sh {input}
 zmbc_command: ./avi-to-zmbc.sh {input}

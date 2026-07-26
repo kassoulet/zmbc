@@ -137,11 +137,10 @@ class WorkerInfo:
 
 @dataclass
 class ConcatGroup:
-    """Tracks a group of files sharing a production name, encoded as one concatenated ZMBC."""
+    """Tracks a group of files sharing a production name, encoded as one
+    concatenated ZMBC directly from source AVI files (no MKV dependency)."""
     production_name: str
     member_files: list[str] = field(default_factory=list)
-    mkv_completed: set[str] = field(default_factory=set)
-    mkv_total: int = 0
     zmbc_state: str = "waiting"  # waiting, queued, running, completed, failed
     zmbc_output: Optional[str] = None
     zmbc_start_time: Optional[float] = None
@@ -353,6 +352,31 @@ class AppState:
             pass
 
 
+def _auto_scale_workers(state: AppState, config: dict) -> int:
+    """Spawn additional workers of each type based on current config.
+    Only scales up (does NOT kill existing workers).
+    Returns total number of new workers spawned.
+    """
+    spawned = 0
+    spec: list[tuple[str, bool, int, t.Any, tuple]] = [
+        ("MKV", config.get("mkv_enabled", True), config["mkv_workers"], worker_loop, ("mkv",)),
+        ("ZMBC", config.get("zmbc_enabled", True), config["zmbc_workers"], worker_loop, ("zmbc",)),
+        ("META", True, config["metadata_workers"], metadata_worker_loop, ()),
+        ("CONCAT", True, config.get("concat_workers", 1), concat_worker_loop, ()),
+    ]
+    for prefix, enabled, desired, loop_fn, extra_args in spec:
+        if not enabled:
+            continue
+        current = sum(1 for k in state.worker_tasks if k.startswith(f"{prefix}-"))
+        if desired > current:
+            for i in range(current, desired):
+                wid = f"{prefix}-{i + 1}"
+                t = asyncio.create_task(loop_fn(state, config, wid, *extra_args))
+                state.worker_tasks[wid] = t
+                spawned += 1
+    return spawned
+
+
 def ensure_dirs(config: dict) -> None:
     base = Path(config["data_dir"])
     for sub in [
@@ -451,12 +475,17 @@ async def scanner_loop(state: AppState, config: dict) -> None:
         # are auto-grouped so multi-part captures are grouped even before review.
         groups: dict[str, set[str]] = {}
         for name, job in list(state.jobs.items()):
-            # Group by confirmed metadata title (preferred)
+            # Group by confirmed metadata title (preferred).
+            # This is tracked separately from the production-name group so
+            # files with different confirmed titles (multi-part captures)
+            # still get concat-grouped by their shared production name.
             if job.meta_state == "confirmed" and job.meta_confirmed:
                 title = job.meta_confirmed.get("title", "")
                 if title and not job.meta_confirmed.get("_no_match"):
                     groups.setdefault(title, set()).add(name)
-                    continue
+                    # NOTE: no 'continue' here — fall through to also add
+                    # to the production-name group so multi-part captures
+                    # with different Pouët titles still concat-group.
             # Group by extracted production name (auto-group)
             pname = job.meta_production_name or extract_production_name(name)
             if pname:
@@ -472,7 +501,6 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 state.concat_groups[prod_name] = ConcatGroup(
                     production_name=prod_name,
                     member_files=sorted(members),
-                    mkv_total=len(members),
                 )
             group = state.concat_groups[prod_name]
 
@@ -487,14 +515,13 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 meta_confirmed, meta_prod_name = confirmed_meta
                 state.propagate_metadata_to_group(prod_name, meta_confirmed, meta_prod_name or "")
 
-            # Track MKV completion
-            for m in members:
-                job = state.jobs.get(m)
-                if job and job.mkv_state == "completed":
-                    group.mkv_completed.add(m)
-
-            # Queue concat when all MKVs done
-            if (len(group.mkv_completed) == group.mkv_total
+            # Queue concat as soon as all members have confirmed metadata
+            # (directly from source AVI files, no MKV dependency).
+            all_confirmed = all(
+                state.jobs.get(m) and state.jobs[m].meta_state == "confirmed"
+                for m in members
+            )
+            if (all_confirmed
                     and group.zmbc_state == "waiting"
                     and prod_name not in state.concat_queued):
                 state.concat_queue.put_nowait(prod_name)
@@ -503,15 +530,16 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 state.log_event(prod_name, "concat", "queued")
 
         # 6) Queue MKV + ZMBC work for confirmed-metadata files
+        # Respect pipeline toggles so settings take effect without restart.
         for name, job in list(state.jobs.items()):
             if job.meta_state != "confirmed":
                 continue
-            if job.mkv_state == "queued" and name not in state.mkv_queued:
+            if config.get("mkv_enabled", True) and job.mkv_state == "queued" and name not in state.mkv_queued:
                 state.mkv_queue.put_nowait(name)
                 state.mkv_queued.add(name)
                 state.log_event(name, "mkv", "queued")
             # Only queue INDIVIDUAL ZMBC for files not in a concat group
-            if job.zmbc_state == "queued" and name not in state.zmbc_queued \
+            if config.get("zmbc_enabled", True) and job.zmbc_state == "queued" and name not in state.zmbc_queued \
                     and name not in in_concat_group:
                 state.zmbc_queue.put_nowait(name)
                 state.zmbc_queued.add(name)
@@ -542,6 +570,18 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
 
     while True:
         filename = await queue.get()
+
+        # If the pipeline is disabled, skip this job and clear the queued
+        # flag so the scanner can re-queue it when re-enabled.
+        if not config.get(f"{task_type}_enabled", True):
+            if task_type == "mkv":
+                state.mkv_queued.discard(filename)
+            else:
+                state.zmbc_queued.discard(filename)
+            info.current_job = None
+            info.started_at = None
+            continue
+
         info.current_job = filename
         info.started_at = time.time()
 
@@ -932,14 +972,14 @@ async def concat_worker_loop(
 ) -> None:
     """Worker that encodes grouped files as one concatenated ZMBC.
 
-    Gets a production name from the concat queue, waits for all member
-    MKV files to be completed, then runs:
-      zmbc-encoder pack --from-video <mkv1> <mkv2> --loose-concat -o <output>
+    Gets a production name from the concat queue, reads source AVI files
+    directly from the incoming directory (no MKV dependency), and runs:
+      zmbc-encoder pack --from-video <avi1> <avi2> --loose-concat -o <output>
     """
     data_dir = config["data_dir"]
     data_dir_path = Path(data_dir)
     outputs_dir = data_dir_path / "outputs" / "zmbc-tv"
-    mkv_output_dir = data_dir_path / "outputs" / "youtube-upload"
+    incoming_dir = Path(config.get("incoming_dir") or data_dir_path / "incoming")
 
     info = WorkerInfo(worker_id=worker_id, task_type="concat")
     state.workers[worker_id] = info
@@ -960,23 +1000,18 @@ async def concat_worker_loop(
         group.zmbc_start_time = time.time()
         state.log_event(prod_name, "concat", "started")
 
-        # Build list of MKV input paths from member files
+        # Build list of source AVI input paths from incoming dir
         input_paths = []
         for m in group.member_files:
-            mkv_stem = Path(m).stem
-            mkv_path = mkv_output_dir / f"{mkv_stem}.mkv"
-            if mkv_path.exists():
-                input_paths.append(str(mkv_path))
-            else:
-                # Fallback: check working/mkv
-                working_mkv = data_dir_path / "working" / "mkv" / f"{mkv_stem}.mkv"
-                if working_mkv.exists():
-                    input_paths.append(str(working_mkv))
+            avi_path = incoming_dir / m
+            if avi_path.exists():
+                input_paths.append(str(avi_path))
 
         if not input_paths:
             group.zmbc_state = "failed"
             group.zmbc_finish_time = time.time()
-            state.log_event(prod_name, "concat", "failed", error="no MKV inputs found")
+            state.log_event(prod_name, "concat", "failed",
+                error=f"no AVI inputs found in {incoming_dir}")
             # Mark member jobs as failed so they don't stay stuck as "queued"
             for m in group.member_files:
                 member_job = state.jobs.get(m)
@@ -1569,6 +1604,12 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 workers_running=bool(state.workers),
                 error=f"Failed to write config: {exc}",
             )
+
+        # Auto-scale workers based on new config
+        # Spawns additional workers if counts increased — doesn't kill existing ones.
+        spawned = _auto_scale_workers(state, config)
+        if spawned:
+            msg += f" Started {spawned} new worker(s)."
 
         state.log_event("settings", "system", "updated",
             error=f"zstd_level={config['zstd_level']}, mkv={config['mkv_enabled']}, zmbc={config['zmbc_enabled']}")

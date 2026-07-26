@@ -82,9 +82,9 @@
       </div>
       <div class="card-body">
         <div class="alert alert-info small mb-3">
-          &#x2139;&#xFE0F; Pipeline toggles and worker counts take effect on <strong>next farm restart</strong>.
-          Currently running jobs finish under previous config.
-          <strong>Multi-res / Force zoom / zstd level</strong> take effect immediately for new encodes.
+          &#x2139;&#xFE0F; All settings take effect <strong>immediately</strong>.
+          Disabling a pipeline prevents new jobs from being queued (running jobs finish).
+          Increasing worker counts spawns additional workers right away.
         </div>
 
         <div class="list-group list-group-flush">
@@ -183,36 +183,14 @@
       </div>
     </div>
 
-    <!-- Pipeline restart -->
-    <div class="card mb-4 border-warning">
-      <div class="card-header bg-warning text-dark">
-        <h5 class="card-title mb-0">
-          <span class="me-2">&#x26A0;&#xFE0F;</span> Apply Pipeline Changes
-        </h5>
-      </div>
-      <div class="card-body">
-        <p class="mb-2">
-          Changes to <strong>MKV Pipeline</strong> and <strong>ZMBC Pipeline</strong> toggles
-          require restarting the worker loops. Save settings first, then click below.
-        </p>
-        <div class="d-flex gap-2">
-          <button type="submit" class="btn btn-primary btn-lg px-4">
-            &#x1F4BE; Save Settings
-          </button>
-          <button type="submit" name="action" value="restart" class="btn btn-warning btn-lg px-4"
-                  formaction="/api/restart" formmethod="POST"
-                  onclick="return confirm('Restart all worker loops? Running jobs will be interrupted.')">
-            &#x1F504; Restart Now
-          </button>
-          <a href="/" class="btn btn-outline-secondary btn-lg px-4">
-            Cancel
-          </a>
-        </div>
-        <small class="text-muted mt-2 d-block">
-          Restarting cancels running tasks, clears queues, and recreates all workers.
-          Queued jobs will be re-discovered by the scanner.
-        </small>
-      </div>
+    <!-- Save / Cancel -->
+    <div class="d-flex gap-2 mb-4">
+      <button type="submit" class="btn btn-primary btn-lg px-4">
+        &#x1F4BE; Save Settings
+      </button>
+      <a href="/" class="btn btn-outline-secondary btn-lg px-4">
+        Cancel
+      </a>
     </div>
   </form>
 </div>
