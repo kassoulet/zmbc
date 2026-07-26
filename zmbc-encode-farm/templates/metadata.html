@@ -13,6 +13,7 @@
   </div>
 
   {% for item in pending %}
+  {% set outer_loop = loop %}
   <div class="card mb-3">
     <div class="card-header d-flex justify-content-between align-items-center">
       <span>
@@ -41,8 +42,8 @@
         {% if item.candidates %}
         <div class="list-group mb-3">
           {% for c in item.candidates %}
-          <label class="list-group-item list-group-item-action d-flex align-items-center candidate-option">
-            <input type="radio" name="candidate_index" value="{{ loop.index0 }}"
+          <label class="list-group-item list-group-item-action d-flex align-items-center candidate-option" for="candidate_{{ outer_loop.index0 }}_{{ loop.index0 }}">
+            <input type="radio" name="candidate_index" value="{{ loop.index0 }}" id="candidate_{{ outer_loop.index0 }}_{{ loop.index0 }}"
                    class="form-check-input me-3" required>
             <div class="flex-grow-1">
               <strong>{{ c.meta.title }}</strong>
@@ -79,10 +80,10 @@
 
         <div class="row g-2 align-items-end">
           <div class="col-md-4">
-            <label class="form-label small text-muted">Or enter Pouët ID:</label>
+            <label class="form-label small text-muted" for="pouet_id_{{ loop.index0 }}">Or enter Pouët ID:</label>
             <div class="input-group">
               <span class="input-group-text">#</span>
-              <input type="number" name="pouet_id" class="form-control"
+              <input type="number" name="pouet_id" id="pouet_id_{{ loop.index0 }}" class="form-control"
                      placeholder="e.g. 26623" min="1">
               <button type="submit" name="action" value="pouet_id"
                       class="btn btn-outline-primary">Fetch</button>
