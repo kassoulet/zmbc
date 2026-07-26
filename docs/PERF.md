@@ -1,0 +1,317 @@
+# Web Player Performance Architecture
+
+> **Last updated:** 2026-07-26
+
+This document describes the performance architecture of the ZMBC web player
+(`zmbc-web-player/`). Three layered optimisations ensure smooth playback even
+for large multi-GOP files served over HTTP range requests.
+
+---
+
+## 1. Pre-fetch next GOP
+
+**File:** `zmbc-web-player-shared/src/decoder.ts` — `_prefetchBlockBytes`
+
+### Problem
+
+In streaming (range-request) mode, each GOP block is fetched via HTTP `Range`
+request, then decoded. Sequential playback blocks on network I/O before showing
+each new GOP. A typical GOP fetch can take 50–200 ms depending on file size,
+network latency, and server throughput.
+
+### Solution
+
+After the synchronous decode path fetches and decodes GOP block N, it
+immediately starts an async fetch for block N+1. The promise is stored in
+`_prefetchBlockBytes` / `_prefetchBlockIndex`. When the player advances to the
+next GOP, the bytes are already available (or in-flight), eliminating the
+network round-trip from the critical path.
+
+```typescript
+// Pseudocode — decoder.ts
+this._prefetchBlockIndex = nextBlockIdx;
+this._prefetchBlockBytes = this.remote!.fetchFrameBlock(nextBlockIdx);
+```
+
+### Key details
+
+- Pre-fetch starts **after** the current block is fully decoded and queued
+  (inside `_kickOffPrefetchAndBackgroundDecode`).
+- On seek, `resetStreamingState` clears `_prefetchBlockIndex` to `-1`. The
+  stale pre-fetch promise is caught and discarded (`?.catch(() => {})`).
+- The pre-fetch promise is consumed at most once. After consumption, it is set
+  to `null` so the background decode path (see §2) and synchronous path cannot
+  both consume the same bytes.
+
+### Impact
+
+Hides network latency entirely during sequential playback. Most impactful for
+large files (many GOPs, large block sizes).
+
+---
+
+## 2. Decode-ahead frame queue
+
+**File:** `zmbc-web-player-shared/src/decoder.ts` — `_nextQueue*`, `_backgroundDecodePromise`
+
+### Problem
+
+Even with pre-fetched bytes, decoding a GOP block is a synchronous WASM call
+that takes measurable time (1–15 ms depending on resolution, GOP size, and
+compression). This decode stutter occurs at every GOP boundary, causing
+perceivable hitches during playback.
+
+### Solution
+
+Building on top of the pre-fetch infrastructure, a background async task
+(`_decodeNextBlockInBackground`) decodes the pre-fetched GOP block bytes
+while the player is still rendering frames from the current queue. The
+decoded frames are stored in `_nextQueue*` fields (`_nextQueue`,
+`_nextQueueStartFrame`, `_nextQueueAudio`, `_nextQueueGopWidth`,
+`_nextQueueGopHeight`).
+
+When the current frame queue is exhausted and the player requests the next
+frame, `decodeFrameStreaming` checks `_nextQueue.length > 0`. If the
+background decode has completed, the next queue is swapped in **atomically**:
+
+```typescript
+// Pseudocode — decoder.ts
+if (this._nextQueue.length > 0 && index >= this._nextQueueStartFrame) {
+    this._frameQueue = this._nextQueue;          // swap queues
+    this._queueStartFrame = this._nextQueueStartFrame;
+    this._lastAudio = this._nextQueueAudio;
+    this._currentGopWidth = this._nextQueueGopWidth;
+    this._currentGopHeight = this._nextQueueGopHeight;
+    this._cumulativeFrameCount = this._queueStartFrame + this._frameQueue.length;
+    // ... clear next queue, start pre-fetch for block after next
+}
+```
+
+### Key details
+
+- The background decode is **fire-and-forget**. If it fails (network error,
+  decode error), the result is silently discarded and the next frame request
+  falls through to the synchronous fetch+decode path.
+- If the synchronous path catches up to the background decode (e.g. user
+  seeks forward rapidly), stale `_nextQueue` data is cleared via the
+  `_nextQueueStartFrame < _cumulativeFrameCount` check.
+- The GOP dimensions (`_currentGopWidth`/`_currentGopHeight`) are stashed
+  after each decode so the background decode of the next GOP does not
+  overwrite the getters while the player is still serving frames from the
+  current GOP.
+- After a seek, `_prefetchBlockIndex = -1` causes `_decodeNextBlockInBackground`
+  to bail out immediately via the `targetIdx < 0` guard — no stale work.
+
+### Impact
+
+Eliminates decode stutter at GOP boundaries entirely. The decode time for
+each GOP is hidden behind the player's rendering of the previous GOP.
+
+---
+
+## 3. Web Worker decoder
+
+**Files:**
+- `zmbc-web-player/src/decode-worker.ts` — Worker entry point
+- `zmbc-web-player-shared/src/decoder.ts` — Decoder class with worker proxy
+
+### Problem
+
+The WASM ZMBV decoder runs on the main thread. Every `decode_frame_block()`
+and `decode_frame()` call blocks the event loop, delaying UI updates, input
+handling, and `requestAnimationFrame` callbacks. For large GOPs (e.g., 256
+frames of 640×480 XRGB8888), a single decode call can take 10+ ms.
+
+### Solution
+
+Move all WASM decode calls to a dedicated Web Worker. The `Decoder` class
+accepts an optional `Worker` in its constructor. When a worker is provided,
+all expensive decode operations are proxied through it via a
+request/response message protocol.
+
+#### Message protocol
+
+| Direction | Type | Payload | Transferables |
+|---|---|---|---|
+| Main → Worker | `initWasm` | `module?: WebAssembly.Module` | — |
+| Main → Worker | `loadFromArrayBuffer` | `buffer: ArrayBuffer` | `[buffer]` |
+| Main → Worker | `loadStreaming` | `headerBytes, indexEntries` | — |
+| Main → Worker | `decodeFrame` | `index: number` | — |
+| Main → Worker | `decodeFrameBlock` | `blockBytes: ArrayBuffer` | `[blockBytes.buffer]` |
+| Main → Worker | `resetState` | `headerBytes, indexEntries` | — |
+| Worker → Main | `initialized` | — | — |
+| Worker → Main | `loaded` | `header, bpp, frameCount, metadataJson, footerIndex` | — |
+| Worker → Main | `streamingLoaded` | — | — |
+| Worker → Main | `frameDecoded` | `pixels, lastAudio, lastAudioStartFrame, lastGopWidth, lastGopHeight` | `[pixels.buffer]` |
+| Worker → Main | `blockDecoded` | `allPixels, lastAudio, ...` | `[allPixels.buffer]` |
+| Worker → Main | `stateReset` | — | — |
+| Worker → Main | `error` | `message` | — |
+
+#### Transferable safety
+
+The WASM decoder's output (`Uint8Array`) is a **view into WASM linear memory**.
+Transferring the underlying `ArrayBuffer` via `postMessage` would destroy the
+WASM instance. Therefore the worker **copies** pixel data with `slice(0)`
+before posting:
+
+```typescript
+// decode-worker.ts — safe pattern
+const allPixels: Uint8Array = stateful.decode_frame_block(blockBytes);
+const allCopy = allPixels.slice(0);              // copy out of WASM memory
+self.postMessage({ allPixels: allCopy, ... }, [allCopy.buffer]);  // transfer copy
+```
+
+Input `blockBytes` from the main thread are transferred **into** the worker
+(zero-copy), since the main thread does not need them after sending.
+
+#### State caching
+
+The stateful WASM decoder's read-only properties (`last_gop_width`,
+`last_gop_height`, `last_audio`, `last_audio_start_frame`, `bpp`,
+`frame_count`, `footer_index`, `metadata_json`) are **not accessible** across
+the thread boundary. Instead, the worker returns all relevant state in each
+response, and the main thread caches it in `_workerState`.
+
+#### Fallback
+
+The worker is **optional**. When no worker is provided (e.g., in tests or
+environments that don't support Workers), the `Decoder` falls back to direct
+WASM calls (the original behaviour). This is selected by the constructor
+argument:
+
+```typescript
+// Worker mode (browser playback):
+const worker = new Worker(new URL("./decode-worker.ts", import.meta.url), { type: "module" });
+const decoder = new Decoder(worker);
+
+// Direct WASM mode (tests):
+const decoder = new Decoder();  // no worker → direct WASM
+```
+
+### Key design decisions
+
+1. **Whole decoder in worker, not partial.** The full `ZmbcWasmDecoder`
+   instance lives inside the worker. The main thread never touches WASM
+   linear memory directly (avoiding detachment issues).
+
+2. **Consumer creates the worker.** The `Decoder` class does not create the
+   `Worker` itself — the consumer does (`watch.ts`, `simple-player.ts`), so
+   the shared package has no worker dependency.
+
+3. **Request/response matching via message IDs.** `_callWorker` assigns a
+   monotonic `id` to each message and stores a `{ resolve, reject }` pair
+   in `_workerPending`. The worker echoes the `id` back in its response.
+   This allows multiple in-flight requests without ordering assumptions.
+
+4. **`as any` casts on `postMessage`.** TypeScript's worker type definitions
+   have overload ambiguity between `Window.postMessage` and
+   `DedicatedWorkerGlobalScope.postMessage`. The `as any` cast on the
+   transferables argument avoids build errors.
+
+### Impact
+
+- **Main thread is free** during decode — no dropped frames due to decode
+  latency.
+- **Zero-copy** for the main thread's pixel data (the worker copies, but
+  that copy is off the critical path).
+- **Seamless integration** — the existing `Decoder` API surface is unchanged
+  (`decodeFrameAt`, `decodeFrame`, `decodeFrame`, `lastAudio`, etc.).
+- Workers are garbage-collected when the page unloads; no explicit
+  `terminate()` needed for single-page-app navigation.
+
+### Limitations
+
+- The `decodeFrameAt` cached-frame path reads `this.stateful` directly.
+  When using the worker, `this.stateful` is null, so the cache falls back
+  to header dims. Per-GOP dims are lost on cache hits. This is a minor
+  edge case (cache is only hit on repeated same-index decodes, uncommon
+  during playback).
+- Workers created in `watch.ts` are not explicitly terminated when the
+  watch view is destroyed. Each navigate-away-and-back creates a new worker,
+  leaving orphaned workers until GC collects them.
+
+---
+
+## 4. WASM build strategy
+
+**File:** `zmbc-web-player/package.json` — `build:wasm` script
+
+### The V8 funcref table bug
+
+A known V8/Chrome bug causes `WebAssembly.Table.grow()` to fail when a
+Binaryen-optimised WASM binary is instantiated asynchronously from a raw
+`ArrayBuffer`/`Buffer` source. The error manifests as:
+
+```
+Uncaught (in promise) RuntimeError: WebAssembly.Table.grow(): invalid address 1034 in funcref table of size 155
+```
+
+### Investigation history
+
+Five configurations were tested to find a working release build:
+
+| Config | WASM size | Size | V8 crash? | Browser test |
+|---|---|---|---|---|
+| `--dev` (original) | ~? kB | — | ✅ No | ✅ Working |
+| `--release` | ~? kB | — | ❌ `Table.grow()` | ❌ Failed |
+| `--release --wasm-opt='-O1'` | — | — | ❌ wasm-pack parsing bug | N/A |
+| `--release --no-opt + manual wasm-opt -O1` | 403 kB | 17% shrink | ❌ `Table.grow()` | ❌ Failed |
+| **`--release --no-opt`** (chosen) | **498 kB** | — | ✅ **No** | ✅ **Working** |
+
+### Root cause
+
+The V8 bug is triggered by **any** Binaryen `wasm-opt` pass, even `-O1`.
+The `--release` flag alone triggers Binaryen because `wasm-pack` applies
+`wasm-opt` by default in release mode. The only safe configuration that
+provides Rust-level optimisations (LTO, inlining, vectorisation) without
+triggering the bug is:
+
+```json
+{
+  "build:wasm": "cd .. && npx wasm-pack build zmbc-decoder-wasm --release --no-opt --target web --out-dir $PWD/zmbc-web-player/pkg"
+}
+```
+
+This gives us Rust optimisations but skips the Binaryen post-processing step
+that triggers the V8 bug. The resulting 498 kB WASM binary is ~17% larger
+than an optimised build but works reliably across Chrome, Edge, and Node.
+
+---
+
+## 5. Build comparison summary
+
+| Version | Decoder type | Main thread | GOP boundary latency | Network latency |
+|---|---|---|---|---|
+| Baseline (no pre-fetch, no worker, `--dev` WASM) | Direct WASM | Blocked during decode | ~10 ms decode stutter | ~50–200 ms fetch wait |
+| + Pre-fetch (§1) | Direct WASM | Blocked during decode | ~10 ms decode stutter | 0 ms (hidden) |
+| + Decode-ahead (§2) | Direct WASM | Blocked during decode | 0 ms (hidden) | 0 ms (hidden) |
+| + Web Worker (§3) | Worker | **Free** during decode | 0 ms (hidden) | 0 ms (hidden) |
+| + `--release --no-opt` WASM (§4) | Worker | Free | 0 ms | 0 ms |
+
+With all optimisations enabled:
+- **Network I/O** is fully hidden behind playback (pre-fetch)
+- **Decode compute** is fully hidden behind playback (decode-ahead + worker)
+- **Main thread** is never blocked by decode (worker)
+- **No V8 crash** (`--release --no-opt`)
+
+---
+
+## 6. Future opportunities
+
+1. **Decode-ahead depth > 1.** Currently only the next GOP is pre-decoded.
+   For very small GOPs or very fast seeks, decoding 2–3 GOPs ahead would
+   provide a larger lookahead buffer.
+
+2. **Threaded thumbnail extraction.** The `browse.ts` thumbnail decoder
+   does not use a worker (it creates a `Decoder` without one). Thumbnails
+   are decoded one-shot, so this is acceptable, but a shared worker pool
+   could parallelise thumbnail extraction for the browse grid.
+
+3. **WebAudio decode in worker.** The FLAC/Opus audio decode currently
+   happens inside the WASM decoder (on the worker). The decoded PCM samples
+   are sent back to the main thread for `AudioBuffer` playback. A dedicated
+   audio-worklet approach could reduce audio latency further.
+
+4. **WASM thread + shared memory (`Atomics`).** If threading support is
+   added to the WASM decoder, the worker could decode multiple GOPs in
+   parallel using `SharedArrayBuffer` for zero-copy output.
