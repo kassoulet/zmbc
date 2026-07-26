@@ -75,6 +75,25 @@ if [[ "$zstd_level" != "19" ]]; then
     echo "avi-to-zmbc: --zstd-level $zstd_level" >&2
 fi
 
+# ── Extract keyframe thumbnail (when enabled) ───────────────────────────────
+thumb="$video_dir/${stem}.thumb.png"
+if [[ "${ZMBC_FARM_EXTRACT_THUMBNAILS:-true}" == "true" ]]; then
+    if command -v ffmpeg >/dev/null 2>&1; then
+        echo "avi-to-zmbc: extracting thumbnail → $thumb" >&2
+        if ! ffmpeg -y -i "$input" \
+            -vf "select=eq(pict_type\\,I)" \
+            -vframes 1 \
+            "$thumb" 2>/dev/null; then
+            echo "avi-to-zmbc: thumbnail extraction failed (see /tmp/ffmpeg_*_err.$$)" >&2
+        fi
+        if [[ -f "$thumb" ]]; then
+            echo "avi-to-zmbc: thumbnail done — $(wc -c < "$thumb") bytes" >&2
+        fi
+    else
+        echo "avi-to-zmbc: ffmpeg not found, skipping thumbnail" >&2
+    fi
+fi
+
 # ── Run the encoder ───────────────────────────────────────────────────────
 echo "avi-to-zmbc: $input → $output" >&2
 zmbc-encoder pack \

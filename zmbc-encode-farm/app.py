@@ -33,6 +33,8 @@ DEFAULT_CONFIG = {
     "force_integer_zoom": False,
     "zstd_level": 19,
     "extract_thumbnails": True,
+    "concat_audio_codec": "opus",
+    "concat_opus_bitrate": 96,
     "mkv_command": "./avi-to-mkv.sh {input}",
     "zmbc_command": "./avi-to-zmbc.sh {input}",
     "data_dir": "./data",
@@ -229,19 +231,26 @@ class AppState:
         ))
 
     def get_summary(self) -> dict:
+        """Count summary across all jobs.
+
+        A job is "completed" when at least one pipeline finished successfully
+        and no pipeline is failing or running. This handles the common case
+        where MKV is disabled but ZMBC is done (or vice versa).
+        """
         total = len(self.jobs)
         q = r = c = f = 0
         for job in self.jobs.values():
-            both_done = job.mkv_state in ("completed", "failed") and job.zmbc_state in ("completed", "failed")
             any_fail = job.mkv_state == "failed" or job.zmbc_state == "failed"
             any_run = job.mkv_state == "running" or job.zmbc_state == "running"
-            if both_done:
-                if any_fail:
-                    f += 1
-                else:
-                    c += 1
+            both_queued = job.mkv_state == "queued" and job.zmbc_state == "queued"
+            if any_fail and not any_run:
+                f += 1
             elif any_run:
                 r += 1
+            elif both_queued:
+                q += 1
+            elif job.mkv_state == "completed" or job.zmbc_state == "completed":
+                c += 1
             else:
                 q += 1
         return {"total": total, "queued": q, "running": r, "completed": c, "failed": f}
@@ -290,8 +299,27 @@ class AppState:
             pass
         return None
 
-    def build_report(self) -> dict:
-        """Build the full processing report from all jobs."""
+    def _extract_zoom_info(self, filename: str, stage: str, data_dir: str) -> Optional[str]:
+        """Parse zoom/scaling info from a job's encoder log."""
+        p = log_path(data_dir, filename, stage)
+        if p.exists():
+            try:
+                text = p.read_text()
+                for line in text.split("\n"):
+                    lower = line.lower()
+                    if "[zoom" in lower or "native" in lower and "res" in lower:
+                        return line.strip()
+            except OSError:
+                pass
+        return None
+
+    def build_report(self, data_dir: str = "") -> dict:
+        """Build the full processing report from all jobs.
+
+        Args:
+            data_dir: Optional data directory path for extracting zoom info
+                       from encoder log files.
+        """
         rows = []
         totals: dict = {
             "input_bytes": 0,
@@ -304,8 +332,24 @@ class AppState:
             "mkv_done": 0,
             "zmbc_done": 0,
         }
+
+        # Track which files belong to concat groups
+        in_concat_group: set[str] = set()
+        for g in self.concat_groups.values():
+            in_concat_group.update(g.member_files)
+
         for job in sorted(self.jobs.values(), key=lambda x: x.filename):
             row = job.mixdown_meta()
+            # Concat group membership
+            row["concat_group"] = None
+            for g in self.concat_groups.values():
+                if job.filename in g.member_files:
+                    row["concat_group"] = {
+                        "production_name": g.production_name,
+                        "zmbc_state": g.zmbc_state,
+                        "member_count": len(g.member_files),
+                    }
+                    break
             rows.append(row)
             if row["input_size"]:
                 totals["input_bytes"] += row["input_size"]
@@ -334,6 +378,49 @@ class AppState:
             if totals["zmbc_bytes"] > 0:
                 zmbc_savings_pct = round((1 - totals["zmbc_bytes"] / totals["input_bytes"]) * 100, 1)
 
+        # Build concat group sections with member file details
+        concat_sections = []
+        for group_name, group in sorted(self.concat_groups.items()):
+            members = []
+            total_input = 0
+            for m in sorted(group.member_files):
+                job = self.jobs.get(m)
+                if job:
+                    row = job.mixdown_meta()
+                    # Try to extract zoom info from ZMBC log
+                    if data_dir:
+                        zoom = self._extract_zoom_info(m, "zmbc", data_dir)
+                        if zoom:
+                            row["zoom_info"] = zoom
+                    members.append(row)
+                    if row.get("input_size"):
+                        total_input += row["input_size"]
+
+            output_size = None
+            output_header = None
+            if group.zmbc_output:
+                try:
+                    output_size = Path(group.zmbc_output).stat().st_size
+                except OSError:
+                    pass
+                # Get ZMBC header metadata so report shows output video characteristics
+                try:
+                    output_header = _get_zmbc_header_info(group.zmbc_output)
+                except Exception:
+                    pass
+
+            section = {
+                "production_name": group.production_name,
+                "zmbc_state": group.zmbc_state,
+                "member_count": len(members),
+                "total_input_size": total_input,
+                "output_size": output_size,
+                "compression_ratio": round(output_size / total_input, 4) if output_size and total_input else None,
+                "members": members,
+                "output_header": output_header or {},
+            }
+            concat_sections.append(section)
+
         return {
             "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "summary": self.get_summary(),
@@ -343,15 +430,184 @@ class AppState:
                 "zmbc_savings_pct": zmbc_savings_pct,
             },
             "files": rows,
+            "concat_groups": concat_sections,
         }
 
-    def write_report_json(self, data_dir: str) -> None:
-        """Write the current processing report to disk."""
+    def _build_manifest_entry(self, url: str, title: str,
+                                 header_info: dict, pouet_meta: dict,
+                                 file_size: int,
+                                 thumbnail: Optional[str] = None) -> dict:
+        """Build a dict matching the web player's ManifestEntry schema."""
+        entry: dict = {
+            "url": url,
+            "title": title,
+            "description": pouet_meta.get("type", ""),
+            "tags": [],
+            "width": header_info.get("width"),
+            "height": header_info.get("height"),
+            "frameCount": header_info.get("frame_count"),
+            "framerateNum": header_info.get("framerate_num"),
+            "framerateDen": header_info.get("framerate_den"),
+            "pixelFormat": header_info.get("pixel_format"),
+            "compression": header_info.get("compression"),
+            "audioCodec": header_info.get("audio_codec"),
+            "group": pouet_meta.get("author") or (pouet_meta.get("groups") or [None])[0],
+            "platform": (pouet_meta.get("platforms") or [None])[0],
+            "type": pouet_meta.get("type"),
+            "releaseDate": pouet_meta.get("release_date"),
+            "releaseParty": pouet_meta.get("release_party"),
+            "compo": pouet_meta.get("compo"),
+            "ranked": pouet_meta.get("ranked"),
+            "popularity": pouet_meta.get("popularity"),
+            "fileSize": file_size,
+        }
+        if thumbnail:
+            entry["thumbnail"] = thumbnail
+        return {k: v for k, v in entry.items() if v is not None}
+
+    def _find_thumbnail(self, output_path: Path) -> Optional[str]:
+        """Look for a thumbnail PNG file associated with a .zmbc output.
+
+        Returns a URL path relative to /zmbc-tv/ for the web player,
+        or None if no thumbnail exists.
+        """
+        output_stem = output_path.stem
+        parent_dir = output_path.parent
+        for thumb_candidate in [
+            parent_dir / f"{output_stem}.thumb.png",
+            parent_dir / output_stem / f"{output_stem}.thumb.png",
+        ]:
+            try:
+                if thumb_candidate.is_file():
+                    # Compute relative path from outputs/zmbc-tv/
+                    base = parent_dir if parent_dir.name == "zmbc-tv" else parent_dir.parent
+                    return str(thumb_candidate.relative_to(base))
+            except (OSError, ValueError):
+                pass
+        return None
+
+    def _lookup_pouet_meta(self, prod_name: str) -> dict:
+        """Look up Pouët metadata for a production name.
+
+        Checks concat group members first, then individual jobs.
+        """
+        group = self.concat_groups.get(prod_name)
+        if group:
+            for m in group.member_files:
+                job = self.jobs.get(m)
+                if job and job.meta_confirmed:
+                    return job.meta_confirmed
+        # No concat group — search individual jobs
+        for job in self.jobs.values():
+            if job.meta_production_name == prod_name and job.meta_confirmed:
+                return job.meta_confirmed
+        return {}
+
+    def _write_video_metadata(self, output_path: str, prod_name: str) -> None:
+        """Write a .meta.json file alongside a .zmbc output for the web player.
+
+        Combines ZMBC header info (resolution, frames, fps, codec) with Pouët
+        enrichment metadata into a single JSON file compatible with the web
+        player's ManifestEntry schema.
+        """
         try:
-            report = self.build_report()
+            out = Path(output_path)
+            if not out.exists():
+                return
+            header_info = _get_zmbc_header_info(str(out))
+            pouet_meta = self._lookup_pouet_meta(prod_name)
+            thumb = self._find_thumbnail(out)
+            entry = self._build_manifest_entry(
+                url=out.name,
+                title=pouet_meta.get("title", prod_name),
+                header_info=header_info,
+                pouet_meta=pouet_meta,
+                file_size=out.stat().st_size,
+                thumbnail=thumb,
+            )
+            out.with_suffix(".meta.json").write_text(json_lib.dumps(entry, indent=2))
+        except OSError:
+            pass
+
+    def _write_catalog_json(self, data_dir: str) -> None:
+        """Write a global catalog.json in outputs/zmbc-tv/ listing all
+        encoded .zmbc files with their metadata.
+
+        Compatible with the web player's Manifest schema (version 1).
+        The catalog is stamped to disk so it can be served as a static
+        file via /zmbc-tv/catalog.json.
+        """
+        try:
+            outputs_dir = Path(data_dir) / "outputs" / "zmbc-tv"
+            if not outputs_dir.exists():
+                return
+
+            entries: list[dict] = []
+
+            # Collect from concat groups first
+            in_concat_zmbc: set[str] = set()
+            for group_name, group in self.concat_groups.items():
+                if group.zmbc_state == "completed" and group.zmbc_output:
+                    output_path = Path(group.zmbc_output)
+                    if output_path.exists():
+                        in_concat_zmbc.add(output_path.name)
+                        header_info = _get_zmbc_header_info(str(output_path))
+                        pouet_meta = self._lookup_pouet_meta(group_name)
+                        thumb = self._find_thumbnail(output_path)
+                        entries.append(self._build_manifest_entry(
+                            url=output_path.name,
+                            title=pouet_meta.get("title", group_name),
+                            header_info=header_info,
+                            pouet_meta=pouet_meta,
+                            file_size=output_path.stat().st_size,
+                            thumbnail=thumb,
+                        ))
+
+            # Collect individual .zmbc outputs (not part of concat groups)
+            for zmbc_file in sorted(outputs_dir.glob("*.zmbc")):
+                if zmbc_file.name in in_concat_zmbc:
+                    continue
+                try:
+                    header_info = _get_zmbc_header_info(str(zmbc_file))
+                    stem = zmbc_file.stem
+                    pouet_meta = {}
+                    for job in self.jobs.values():
+                        if job.filename.startswith(stem) and job.meta_confirmed:
+                            pouet_meta = job.meta_confirmed
+                            break
+                    thumb = self._find_thumbnail(zmbc_file)
+                    entries.append(self._build_manifest_entry(
+                        url=zmbc_file.name,
+                        title=pouet_meta.get("title", stem),
+                        header_info=header_info,
+                        pouet_meta=pouet_meta,
+                        file_size=zmbc_file.stat().st_size,
+                        thumbnail=thumb,
+                    ))
+                except OSError:
+                    pass
+
+            catalog = {
+                "version": 1,
+                "title": "ZMBC Farm Outputs",
+                "description": "Encoded demoscene captures from the encoding farm",
+                "baseUrl": "/zmbc-tv/",
+                "entries": entries,
+            }
+            catalog_path = outputs_dir / "catalog.json"
+            catalog_path.write_text(json_lib.dumps(catalog, indent=2))
+        except OSError:
+            pass
+
+    def write_report_json(self, data_dir: str) -> None:
+        """Write the current processing report and catalog to disk."""
+        try:
+            report = self.build_report(data_dir=data_dir)
             (Path(data_dir) / "report.json").write_text(json_lib.dumps(report, indent=2))
         except OSError:
             pass
+        # Keep catalog in sync with report
+        self._write_catalog_json(data_dir)
 
 
 def _auto_scale_workers(state: AppState, config: dict) -> int:
@@ -779,11 +1035,44 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                 setattr(job, attr_finish, t1)
                 state.log_event(filename, task_type, "completed", str(log_file))
 
-                # Try to load structured metadata emitted by the script
-                meta_file = data_dir_path / "done" / task_type / f"{Path(filename).stem}.meta.{task_type}.json"
-                meta = state.load_meta_file(meta_file, task_type)
-                if meta:
-                    setattr(job, meta_attr, meta)
+                # Build structured metadata from the output file + existing AVI info.
+                # We don't rely on shell scripts writing .meta.json files —
+                # compute it here so the report always has rich data.
+                output_dir = data_dir_path / "outputs" / ("zmbc-tv" if task_type == "zmbc" else "youtube-upload")
+                output_stem = Path(filename).stem
+                # Check per-video folder first, then flat directory
+                output_candidates = [
+                    output_dir / output_stem / f"{output_stem}.{'zmbc' if task_type == 'zmbc' else 'mkv'}",
+                    output_dir / f"{output_stem}.{'zmbc' if task_type == 'zmbc' else 'mkv'}",
+                ]
+                output_size = None
+                for out_path in output_candidates:
+                    try:
+                        if out_path.is_file():
+                            output_size = out_path.stat().st_size
+                            break
+                    except OSError:
+                        pass
+
+                # Start from whatever AVI metadata we already have (width,height,fps,etc.)
+                meta = dict(job.mkv_meta if task_type == "zmbc" else EMPTY_META)
+                meta["output_size"] = output_size
+                if output_size and meta.get("input_size"):
+                    meta["compression_ratio"] = round(output_size / meta["input_size"], 4)
+                meta["encode_time_seconds"] = t1 - t0
+                meta["completed_at"] = datetime.fromtimestamp(t1).isoformat()
+                setattr(job, meta_attr, meta)
+
+                # Write per-video .meta.json for individual ZMBC encodes
+                if task_type == "zmbc" and output_size is not None:
+                    prod_name = job.meta_production_name or extract_production_name(filename)
+                    for out_path in output_candidates:
+                        try:
+                            if out_path.is_file():
+                                state._write_video_metadata(str(out_path), prod_name)
+                                break
+                        except OSError:
+                            pass
             else:
                 error_msg = (stderr_str.strip() or stdout_str.strip() or f"exit code {rc}")[:200]
                 setattr(job, attr_state, "failed")
@@ -1224,13 +1513,45 @@ async def concat_worker_loop(
                 group.zmbc_output = str(output_path)
                 group.zmbc_finish_time = t1
                 state.log_event(prod_name, "concat", "completed", str(log_file))
-                # Mark all member jobs as completed so dashboard/report show
+                # Build structured metadata for the concat output
+                concat_meta = dict(EMPTY_META)
+                try:
+                    if output_path.is_file():
+                        concat_meta["output_size"] = output_path.stat().st_size
+                except OSError:
+                    pass
+                concat_meta["encode_time_seconds"] = t1 - t0
+                concat_meta["completed_at"] = datetime.fromtimestamp(t1).isoformat()
+                # Use the first member's AVI metadata for width/height/fps.
+                # Sum all member input sizes for the concat compression ratio.
+                total_input = 0
+                first_avi_meta = None
+                for m in group.member_files:
+                    member_job = state.jobs.get(m)
+                    if member_job:
+                        sz = member_job.mkv_meta.get("input_size")
+                        if sz:
+                            total_input += sz
+                        if first_avi_meta is None and member_job.mkv_meta.get("width"):
+                            first_avi_meta = member_job.mkv_meta
+                if first_avi_meta:
+                    for key in ("input_size", "width", "height", "frame_count", "fps", "video_codec", "audio_codec"):
+                        val = first_avi_meta.get(key)
+                        if val is not None and concat_meta.get(key) is None:
+                            concat_meta[key] = val
+                if total_input:
+                    concat_meta["input_size"] = total_input
+                if concat_meta.get("output_size") and total_input:
+                    concat_meta["compression_ratio"] = round(concat_meta["output_size"] / total_input, 4)
+
+                # Mark all member jobs as completed with metadata so dashboard/report show
                 # correct progress (individual ZMBC was skipped for them)
                 for m in group.member_files:
                     member_job = state.jobs.get(m)
                     if member_job:
                         member_job.zmbc_state = "completed"
                         member_job.zmbc_finish_time = t1
+                        member_job.zmbc_meta = dict(concat_meta)
             else:
                 error_msg = (stderr_str.strip() or stdout_str.strip() or f"exit code {rc}")[:200]
                 group.zmbc_state = "failed"
@@ -1252,6 +1573,32 @@ async def concat_worker_loop(
                 f"Exception: {exc}\n"
             )
             state.log_event(prod_name, "concat", "failed", str(log_file), str(exc)[:200])
+
+        # Extract thumbnail for concat output (when enabled)
+        if group.zmbc_state == "completed" and config.get("extract_thumbnails", True):
+            # Use the first input AVI to extract a keyframe thumbnail
+            first_input = input_paths[0] if input_paths else None
+            if first_input:
+                thumb_path = output_path.with_suffix(".thumb.png")
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "ffmpeg", "-y", "-i", first_input,
+                        "-vf", "select=eq(pict_type\\,I)",
+                        "-vframes", "1",
+                        str(thumb_path),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await proc.wait()
+                    if thumb_path.is_file():
+                        print(f"[concat] thumbnail extracted → {thumb_path} ({thumb_path.stat().st_size} bytes)")
+                except (OSError, FileNotFoundError):
+                    pass
+
+        # Write per-video .meta.json after concat completes
+        # (catalog is updated inside write_report_json)
+        if group.zmbc_state == "completed":
+            state._write_video_metadata(str(output_path), prod_name)
 
         state.write_report_json(config["data_dir"])
         info.current_job = None
@@ -1295,6 +1642,11 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         app.mount("/zmbc-tv", StaticFiles(directory=str(zmbc_outputs_dir)), name="zmbc-tv")
     if youtube_outputs_dir.exists():
         app.mount("/youtube-upload", StaticFiles(directory=str(youtube_outputs_dir)), name="youtube-upload")
+
+    # ── Web player static files ───────────────────────────────────────
+    web_player_dist = Path(__file__).parent.parent / "zmbc-web-player" / "dist"
+    if web_player_dist.exists():
+        app.mount("/player", StaticFiles(directory=str(web_player_dist), html=True), name="web-player")
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request):
@@ -1368,12 +1720,12 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
     @app.get("/report", response_class=HTMLResponse)
     async def report_page(request: Request):
-        report = state.build_report()
+        report = state.build_report(data_dir=config["data_dir"])
         return render_template("report.html", request=request, report=report)
 
     @app.get("/api/report")
     async def api_report():
-        return JSONResponse(state.build_report())
+        return JSONResponse(state.build_report(data_dir=config["data_dir"]))
 
     @app.get("/failed", response_class=HTMLResponse)
     async def failed_page(request: Request):
@@ -1728,6 +2080,17 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         form = await request.form()
         msg = "Settings saved."
 
+        # Audio codec
+        audio_codec = form.get("concat_audio_codec", "")
+        if audio_codec in ("opus", "flac", "pcm", "none"):
+            config["concat_audio_codec"] = audio_codec
+        opus_bitrate_str = form.get("concat_opus_bitrate", "")
+        if opus_bitrate_str:
+            try:
+                config["concat_opus_bitrate"] = max(32, min(512, int(opus_bitrate_str)))
+            except (ValueError, TypeError):
+                pass
+
         # Zstd level
         zstd_str = form.get("zstd_level", "")
         if zstd_str:
@@ -1771,7 +2134,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             msg += f" Started {spawned} new worker(s)."
 
         state.log_event("settings", "system", "updated",
-            error=f"zstd_level={config['zstd_level']}, mkv={config['mkv_enabled']}, zmbc={config['zmbc_enabled']}")
+            error=f"zstd_level={config['zstd_level']}, audio={config.get('concat_audio_codec','opus')}, mkv={config['mkv_enabled']}, zmbc={config['zmbc_enabled']}")
 
         return render_template("settings.html",
             request=request,
