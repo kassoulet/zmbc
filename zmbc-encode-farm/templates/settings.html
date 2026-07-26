@@ -1,0 +1,177 @@
+{% extends "base.html" %}
+{% block content %}
+<div id="main-content">
+  <nav aria-label="breadcrumb" class="mb-3">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">Dashboard</a></li>
+      <li class="breadcrumb-item active">Settings</li>
+    </ol>
+  </nav>
+
+  <div class="d-flex justify-content-between align-items-center mb-4">
+    <h2 class="mb-0">Farm Settings</h2>
+    <span class="text-muted small">Config: <code>{{ config._config_path }}</code></span>
+  </div>
+
+  {% if message %}
+  <div class="alert alert-success alert-dismissible fade show" role="alert">
+    {{ message }}
+    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+  </div>
+  {% endif %}
+
+  {% if error %}
+  <div class="alert alert-danger alert-dismissible fade show" role="alert">
+    {{ error }}
+    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+  </div>
+  {% endif %}
+
+  {% if not workers_running %}
+  <div class="alert alert-warning">
+    <strong>No workers running.</strong> The farm server is running but no worker loops are active.
+    Settings will be applied on next restart.
+  </div>
+  {% endif %}
+
+  <form method="POST" action="/settings">
+    <!-- Compression -->
+    <div class="card mb-4">
+      <div class="card-header">
+        <h5 class="card-title mb-0">
+          <span class="me-2">&#x1F4E6;</span> Compression
+        </h5>
+      </div>
+      <div class="card-body">
+        <div class="mb-3">
+          <label class="form-label fw-semibold" for="zstd_level">
+            Zstd Compression Level
+            <span class="badge bg-secondary ms-1" id="zstd_badge">{{ config.zstd_level }}</span>
+          </label>
+          <div class="d-flex align-items-center gap-3">
+            <input type="range" class="form-range flex-grow-1" id="zstd_level"
+                   name="zstd_level" min="1" max="19" step="1"
+                   value="{{ config.zstd_level }}"
+                   oninput="document.getElementById('zstd_val').textContent=this.value;
+                            document.getElementById('zstd_badge').textContent=this.value;">
+            <span class="fw-bold text-nowrap" id="zstd_val" style="min-width: 2.5em;">{{ config.zstd_level }}</span>
+            <span class="small text-muted text-nowrap">
+              {% if config.zstd_level <= 3 %}
+              &#x26A1; Fast
+              {% elif config.zstd_level <= 10 %}
+              &#x2696;&#xFE0F; Balanced
+              {% else %}
+              &#x1F4AA; Maximum
+              {% endif %}
+            </span>
+          </div>
+          <div class="d-flex justify-content-between small text-muted mt-1">
+            <span>1 (fastest)</span>
+            <span>19 (best compression)</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Pipelines -->
+    <div class="card mb-4">
+      <div class="card-header">
+        <h5 class="card-title mb-0">
+          <span class="me-2">&#x1F527;</span> Pipeline Toggles
+        </h5>
+      </div>
+      <div class="card-body">
+        <div class="alert alert-info small mb-3">
+          &#x2139;&#xFE0F; <strong>MKV / ZMBC</strong> toggles take effect on <strong>next farm restart</strong>.
+          Currently running jobs finish under previous config.
+          <strong>Multi-res / Force zoom</strong> take effect immediately for new encodes.
+        </div>
+
+        <div class="list-group list-group-flush">
+          <div class="list-group-item d-flex justify-content-between align-items-center py-3">
+            <div>
+              <strong>MKV Pipeline</strong>
+              <br><small class="text-muted">Encode AVIs to H.264 MKV for YouTube upload. Workers: {{ config.mkv_workers }}</small>
+            </div>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" role="switch"
+                     id="mkv_enabled" name="mkv_enabled"
+                     {% if config.mkv_enabled %}checked{% endif %}>
+              <label class="form-check-label small" for="mkv_enabled">
+                {% if config.mkv_enabled %}On{% else %}Off{% endif %}
+              </label>
+            </div>
+          </div>
+
+          <div class="list-group-item d-flex justify-content-between align-items-center py-3">
+            <div>
+              <strong>ZMBC Pipeline</strong>
+              <br><small class="text-muted">Encode AVIs or MKVs to ZMBC format. Workers: {{ config.zmbc_workers }}</small>
+            </div>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" role="switch"
+                     id="zmbc_enabled" name="zmbc_enabled"
+                     {% if config.zmbc_enabled %}checked{% endif %}>
+              <label class="form-check-label small" for="zmbc_enabled">
+                {% if config.zmbc_enabled %}On{% else %}Off{% endif %}
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Encoding Options -->
+    <div class="card mb-4">
+      <div class="card-header">
+        <h5 class="card-title mb-0">
+          <span class="me-2">&#x2699;&#xFE0F;</span> Encoding Options
+        </h5>
+      </div>
+      <div class="card-body">
+        <div class="list-group list-group-flush">
+          <div class="list-group-item d-flex justify-content-between align-items-center py-3">
+            <div>
+              <strong>Multi-Resolution</strong>
+              <br><small class="text-muted">Keep each input's native resolution in concat encodes instead of forcing a single resolution</small>
+            </div>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" role="switch"
+                     id="multi_res" name="multi_res"
+                     {% if config.multi_res %}checked{% endif %}>
+              <label class="form-check-label small" for="multi_res">
+                {% if config.multi_res %}On{% else %}Off{% endif %}
+              </label>
+            </div>
+          </div>
+
+          <div class="list-group-item d-flex justify-content-between align-items-center py-3">
+            <div>
+              <strong>Force Integer Zoom</strong>
+              <br><small class="text-muted">Detect integer scaling even for native DOS resolutions (e.g. 640x400 detecting as 2x of 320x200)</small>
+            </div>
+            <div class="form-check form-switch mb-0">
+              <input class="form-check-input" type="checkbox" role="switch"
+                     id="force_integer_zoom" name="force_integer_zoom"
+                     {% if config.force_integer_zoom %}checked{% endif %}>
+              <label class="form-check-label small" for="force_integer_zoom">
+                {% if config.force_integer_zoom %}On{% else %}Off{% endif %}
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Actions -->
+    <div class="d-flex gap-2 mb-4">
+      <button type="submit" class="btn btn-primary btn-lg px-4">
+        &#x1F4BE; Save Settings
+      </button>
+      <a href="/" class="btn btn-outline-secondary btn-lg px-4">
+        Cancel
+      </a>
+    </div>
+  </form>
+</div>
+{% endblock %}

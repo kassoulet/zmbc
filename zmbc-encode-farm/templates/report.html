@@ -146,8 +146,8 @@
                 {{ f.width }}&times;{{ f.height }}
                 {% else %}&mdash;{% endif %}
               </td>
-              <td>{{ f.frame_count or "&mdash;" }}</td>
-              <td>{{ f.fps or "&mdash;" }}</td>
+              <td>{{ f.frame_count or ("&mdash;"|safe) }}</td>
+              <td>{{ f.fps or ("&mdash;"|safe) }}</td>
               <td>
                 {% if f.duration_seconds %}
                 {{ "%.1f"|format(f.duration_seconds) }}s

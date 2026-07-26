@@ -40,16 +40,28 @@ DEFAULT_CONFIG = {
 def load_config(path: Optional[str] = None) -> dict:
     if path is None:
         path = os.environ.get("ZMBC_FARM_CONFIG", "config.yaml")
-    if not os.path.exists(path):
-        return dict(DEFAULT_CONFIG)
-    with open(path) as f:
-        cfg = yaml.safe_load(f) or {}
     result = dict(DEFAULT_CONFIG)
-    result.update((k, v) for k, v in cfg.items() if v is not None)
+    result["_config_path"] = str(Path(path).resolve())
+    if os.path.exists(path):
+        with open(path) as f:
+            cfg = yaml.safe_load(f) or {}
+        result.update((k, v) for k, v in cfg.items() if v is not None)
     result["data_dir"] = str(Path(result["data_dir"]).resolve())
     if result.get("incoming_dir"):
         result["incoming_dir"] = str(Path(result["incoming_dir"]).resolve())
     return result
+
+
+def save_config(config: dict) -> None:
+    """Write the current config dict back to the YAML file.
+    Preserves all non-internal keys (those not starting with '_').
+    """
+    path = config.get("_config_path")
+    if not path:
+        return
+    out = {k: v for k, v in config.items() if not k.startswith("_")}
+    with open(path, "w") as f:
+        yaml.dump(out, f, default_flow_style=False, sort_keys=False)
 
 
 # ── Rich metadata schema (empty sentinel for missing data) ────────────────
@@ -408,18 +420,26 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 state.metadata_queued.add(name)
                 state.log_event(name, "metadata", "queued")
 
-        # 5) Build concat groups from confirmed metadata
-        # Files sharing a confirmed production name with ≥2 members
+        # 5) Build concat groups from confirmed metadata + filename-based groups
+        # Files sharing a confirmed production name with >=2 members
         # get encoded as one concatenated ZMBC instead of individually.
-        confirmed_groups: dict[str, set[str]] = {}
+        # Additionally, files sharing an extracted production name (from filename)
+        # are auto-grouped so multi-part captures are grouped even before review.
+        groups: dict[str, set[str]] = {}
         for name, job in list(state.jobs.items()):
+            # Group by confirmed metadata title (preferred)
             if job.meta_state == "confirmed" and job.meta_confirmed:
                 title = job.meta_confirmed.get("title", "")
                 if title and not job.meta_confirmed.get("_no_match"):
-                    confirmed_groups.setdefault(title, set()).add(name)
+                    groups.setdefault(title, set()).add(name)
+                    continue
+            # Group by extracted production name (auto-group)
+            pname = job.meta_production_name or extract_production_name(name)
+            if pname:
+                groups.setdefault(pname, set()).add(name)
 
         in_concat_group: set[str] = set()
-        for prod_name, members in confirmed_groups.items():
+        for prod_name, members in groups.items():
             if len(members) < 2:
                 continue
             in_concat_group.update(members)
@@ -1079,6 +1099,27 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         recent = list(state.events)[:20]
         concat_summary = state.get_concat_summary()
 
+        # Per-task progress: each job's MKV and ZMBC state with timing
+        per_task = []
+        for job in sorted(state.jobs.values(), key=lambda x: x.filename):
+            now = time.time()
+            mkv_elapsed = None
+            zmbc_elapsed = None
+            if job.mkv_state == "running" and job.mkv_start_time:
+                mkv_elapsed = now - job.mkv_start_time
+            if job.zmbc_state == "running" and job.zmbc_start_time:
+                zmbc_elapsed = now - job.zmbc_start_time
+
+            per_task.append({
+                "filename": job.filename,
+                "meta_state": job.meta_state,
+                "meta_production_name": job.meta_production_name or "",
+                "mkv_state": job.mkv_state,
+                "mkv_elapsed": mkv_elapsed,
+                "zmbc_state": job.zmbc_state,
+                "zmbc_elapsed": zmbc_elapsed,
+            })
+
         return render_template("index.html",
             request=request,
             summary=summary,
@@ -1089,6 +1130,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             pending_meta=pending_meta,
             failed_meta=failed_meta,
             concat=concat_summary,
+            per_task=per_task,
         )
 
     @app.get("/report", response_class=HTMLResponse)
@@ -1423,6 +1465,57 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             "zmbc_meta": job.zmbc_meta,
             "zoom_info": zoom_info,
         })
+
+    @app.get("/settings", response_class=HTMLResponse)
+    async def settings_page(request: Request):
+        """Page to view and update farm configuration."""
+        return render_template("settings.html",
+            request=request,
+            config=config,
+            workers_running=bool(state.workers),
+        )
+
+    @app.post("/settings", response_class=HTMLResponse)
+    async def settings_update(request: Request):
+        """Update farm configuration from form submission."""
+        form = await request.form()
+        msg = "Settings saved."
+
+        # Zstd level
+        zstd_str = form.get("zstd_level", "")
+        if zstd_str:
+            try:
+                val = int(zstd_str)
+                config["zstd_level"] = max(1, min(19, val))
+            except (ValueError, TypeError):
+                pass
+
+        # Pipeline toggles
+        config["mkv_enabled"] = form.get("mkv_enabled") == "on"
+        config["zmbc_enabled"] = form.get("zmbc_enabled") == "on"
+        config["multi_res"] = form.get("multi_res") == "on"
+        config["force_integer_zoom"] = form.get("force_integer_zoom") == "on"
+
+        # Save to YAML file
+        try:
+            save_config(config)
+        except OSError as exc:
+            return render_template("settings.html",
+                request=request,
+                config=config,
+                workers_running=bool(state.workers),
+                error=f"Failed to write config: {exc}",
+            )
+
+        state.log_event("settings", "system", "updated",
+            error=f"zstd_level={config['zstd_level']}, mkv={config['mkv_enabled']}, zmbc={config['zmbc_enabled']}")
+
+        return render_template("settings.html",
+            request=request,
+            config=config,
+            workers_running=bool(state.workers),
+            message=msg,
+        )
 
     @app.get("/api/workers")
     async def api_workers():
