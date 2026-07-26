@@ -17,6 +17,19 @@ use std::io::Write;
 use zmbc_core::PixelFormat;
 
 use crate::ffmpeg::VideoProbe;
+use crate::temp::TempDir;
+
+/// Known DOS display resolutions. Used by `detect_zoom` and the
+/// content-based zoom detection to decide whether a source is already
+/// at a native size or could be an integer zoom of a smaller base.
+pub(crate) const DOS_RESOLUTIONS: [(u16, u16); 6] = [
+    (320, 200),
+    (320, 240),
+    (320, 400),
+    (360, 240),
+    (640, 400),
+    (640, 480),
+];
 
 // ── `detect_zoom` ─────────────────────────────────────────────────────────
 //
@@ -46,15 +59,14 @@ use crate::ffmpeg::VideoProbe;
 // opt-in downscaling of native DOS resolutions like 640×400 → 320×200
 // for local-content workflows where the user knows the source is a
 // 2× capture of a 320×200 signal.
+/// True if the supplied dimensions exactly match a known DOS resolution.
+pub(crate) fn is_dos_resolution(width: u16, height: u16) -> bool {
+    DOS_RESOLUTIONS
+        .iter()
+        .any(|&(w, h)| w == width && h == height)
+}
+
 pub(crate) fn detect_zoom(width: u16, height: u16, force_zoom: bool) -> Option<(u16, u16)> {
-    const DOS_RES: [(u16, u16); 6] = [
-        (320, 200),
-        (320, 240),
-        (320, 400),
-        (360, 240),
-        (640, 400),
-        (640, 480),
-    ];
     // When `force_zoom` is true, skip the exact-match-first
     // loop so native DOS resolutions (e.g., 640×400) can still be
     // integer-zoomed down to a smaller base (e.g., 320×200).
@@ -62,7 +74,7 @@ pub(crate) fn detect_zoom(width: u16, height: u16, force_zoom: bool) -> Option<(
         // A source that exactly matches a DOS resolution is native —
         // no rescaling needed, even if a smaller DOS resolution also
         // divides it evenly.
-        for &(bw, bh) in &DOS_RES {
+        for &(bw, bh) in &DOS_RESOLUTIONS {
             if width == bw && height == bh {
                 return None;
             }
@@ -71,7 +83,7 @@ pub(crate) fn detect_zoom(width: u16, height: u16, force_zoom: bool) -> Option<(
     // Otherwise, look for an integer zoom factor (≥ 2×). Process in
     // descending resolution order so larger base-res matches win
     // when multiple candidates divide the source evenly.
-    for &(bw, bh) in DOS_RES.iter().rev() {
+    for &(bw, bh) in DOS_RESOLUTIONS.iter().rev() {
         if width.is_multiple_of(bw) && height.is_multiple_of(bh) && width / bw == height / bh {
             let scale = width / bw;
             if scale >= 2 {
@@ -80,6 +92,374 @@ pub(crate) fn detect_zoom(width: u16, height: u16, force_zoom: bool) -> Option<(
         }
     }
     None
+}
+
+// ── Content-based integer-zoom detection ───────────────────────────────────
+//
+// The dimension-only `detect_zoom` cannot distinguish a true native
+// DOS resolution (e.g., 640×400) from a 2× scaled capture of a smaller
+// DOS resolution (e.g., 320×200). To resolve that ambiguity we sample
+// decoded frames and look for N×N blocks of nearly-identical pixels.
+//
+// This module is used by `zmbc-encoder/src/streaming.rs` and is kept
+// in `validation.rs` so both the desktop encoder and any future crate
+// can share it.
+
+/// Number of frames to sample for content-based zoom detection.
+const ZOOM_SAMPLE_COUNT: usize = 5;
+/// RGB channel difference that still counts as "the same" pixel. This
+/// absorbs mild re-compression artifacts while keeping the false-
+/// positive rate low for native high-resolution content.
+const ZOOM_CONTENT_TOLERANCE: u8 = 4;
+/// Minimum fraction of uniform N×N blocks required to declare a frame
+/// zoomed by factor N.
+const ZOOM_UNIFORM_THRESHOLD: f64 = 0.95;
+/// Minimum fraction of valid (non-solid) sample frames that must
+/// agree on the same zoom factor for the vote to be accepted.
+const ZOOM_VOTE_THRESHOLD: f64 = 0.50;
+
+/// Try to detect an integer zoom by sampling several frames from the
+/// video with `ffmpeg` and analyzing their pixel content.
+///
+/// Returns `Some((base_w, base_h))` when the sampled frames consistently
+/// contain N×N repeating pixel blocks, otherwise `None`.
+pub(crate) fn detect_zoom_content_video(
+    video_path: &str,
+    width: u16,
+    height: u16,
+    duration_secs: f64,
+) -> Result<Option<(u16, u16)>, String> {
+    if width == 0 || height == 0 || duration_secs <= 0.0 {
+        return Ok(None);
+    }
+
+    let frames = sample_video_frames_rgba(video_path, width, height, duration_secs)?;
+    if frames.is_empty() {
+        return Ok(None);
+    }
+
+    eprintln!(
+        "[zoom-debug] sampled {} frames for {width}x{height}",
+        frames.len()
+    );
+    let zoom = detect_zoom_content_from_rgba_frames(&frames, width as usize, height as usize);
+    eprintln!("[zoom-debug] detect_zoom_content_from_rgba_frames -> {zoom:?}");
+    Ok(zoom.and_then(|n| {
+        let base_w = width / (n as u16);
+        let base_h = height / (n as u16);
+        // Only accept a zoom whose base dimensions are a known DOS
+        // resolution. This prevents accidental downscaling to weird
+        // arbitrary sizes.
+        if is_dos_resolution(base_w, base_h) {
+            Some((base_w, base_h))
+        } else {
+            None
+        }
+    }))
+}
+
+/// Sample up to `ZOOM_SAMPLE_COUNT` raw RGBA frames from the video
+/// using `ffmpeg` fast-seek. Frames are spread evenly across the
+/// duration, avoiding the very first and last frames where seek may
+/// be unreliable.
+fn sample_video_frames_rgba(
+    video_path: &str,
+    width: u16,
+    height: u16,
+    duration_secs: f64,
+) -> Result<Vec<Vec<u8>>, String> {
+    use std::process::{Command, Stdio};
+
+    let staging = TempDir::new("zmbc-zoom-probe");
+    let mut frames = Vec::with_capacity(ZOOM_SAMPLE_COUNT);
+    let expected_bytes = width as usize * height as usize * 4;
+
+    for i in 1..=ZOOM_SAMPLE_COUNT {
+        let fraction = i as f64 / (ZOOM_SAMPLE_COUNT as f64 + 1.0);
+        let seek_secs = duration_secs * fraction;
+        let out_path = staging.path().join(format!("frame_{i}.raw"));
+
+        let status = Command::new("ffmpeg")
+            .arg("-y")
+            .args(["-hide_banner", "-loglevel", "error", "-nostats"])
+            // Place `-ss` AFTER `-i` so ffmpeg decodes up to the seek
+            // point from a keyframe rather than fast-seeking, which can
+            // land on non-keyframes and produce blank/corrupt probe
+            // frames. Slower, but accuracy matters more than speed here.
+            .args(["-i", video_path])
+            .arg("-ss")
+            .arg(seek_secs.to_string())
+            .args(["-an", "-frames:v", "1"])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
+            .arg(&out_path)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("failed to spawn ffmpeg for zoom probe: {e}"))?
+            .status;
+
+        if !status.success() {
+            continue;
+        }
+
+        let raw = match std::fs::read(&out_path) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+
+        // Guard against short reads (e.g. failed seek produced a partial
+        // frame).
+        if raw.len() < expected_bytes {
+            continue;
+        }
+        frames.push(raw);
+    }
+
+    Ok(frames)
+}
+
+/// Vote across several RGBA frames to determine an integer zoom factor.
+///
+/// Each non-solid frame contributes a zoom vote (`1` means native).
+/// If a single zoom factor `N >= 2` wins with a strict majority of the
+/// valid votes, that factor is returned.
+pub(crate) fn detect_zoom_content_from_rgba_frames(
+    frames: &[Vec<u8>],
+    width: usize,
+    height: usize,
+) -> Option<usize> {
+    let mut native_votes = 0usize;
+    let mut zoom_votes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut valid = 0usize;
+
+    for frame in frames {
+        if frame.len() < width * height * 4 {
+            continue;
+        }
+        if is_solid_frame(frame, width, height) {
+            continue;
+        }
+        valid += 1;
+
+        match detect_zoom_content_frame(frame, width, height) {
+            Some(n) if n >= 2 => {
+                *zoom_votes.entry(n).or_insert(0) += 1;
+            }
+            _ => {
+                native_votes += 1;
+            }
+        }
+    }
+
+    if valid == 0 {
+        return None;
+    }
+
+    // If native content is the plurality, no zoom.
+    if native_votes * 2 > valid {
+        return None;
+    }
+
+    // Require a strict majority of all valid votes for a zoom factor.
+    let threshold = (valid as f64 * ZOOM_VOTE_THRESHOLD).ceil() as usize;
+    let mut candidates: Vec<_> = zoom_votes.into_iter().collect();
+    candidates.sort_by_key(|b| std::cmp::Reverse(b.1));
+    if let Some((n, count)) = candidates.first() {
+        if *count >= threshold {
+            return Some(*n);
+        }
+    }
+
+    None
+}
+
+/// Analyze a single RGBA frame and return the largest integer zoom
+/// factor `N` in `{4, 3, 2}` for which >95 % of N×N blocks are uniform.
+fn detect_zoom_content_frame(pixels: &[u8], width: usize, height: usize) -> Option<usize> {
+    for &n in &[4usize, 3, 2] {
+        if !width.is_multiple_of(n) || !height.is_multiple_of(n) {
+            continue;
+        }
+        let blocks_w = width / n;
+        let blocks_h = height / n;
+        let total_blocks = blocks_w * blocks_h;
+        if total_blocks == 0 {
+            continue;
+        }
+
+        let mut uniform = 0usize;
+        for by in 0..blocks_h {
+            for bx in 0..blocks_w {
+                if block_is_uniform(pixels, width, bx * n, by * n, n) {
+                    uniform += 1;
+                }
+            }
+        }
+
+        if (uniform as f64) / (total_blocks as f64) > ZOOM_UNIFORM_THRESHOLD {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// True if all pixels inside an N×N block differ from the block's
+/// top-left pixel by no more than `ZOOM_CONTENT_TOLERANCE` in every
+/// channel.
+fn block_is_uniform(pixels: &[u8], width: usize, x0: usize, y0: usize, n: usize) -> bool {
+    let stride = width * 4;
+    let tl = y0 * stride + x0 * 4;
+    let tl_r = pixels[tl];
+    let tl_g = pixels[tl + 1];
+    let tl_b = pixels[tl + 2];
+
+    for dy in 0..n {
+        for dx in 0..n {
+            let idx = (y0 + dy) * stride + (x0 + dx) * 4;
+            let r = pixels[idx];
+            let g = pixels[idx + 1];
+            let b = pixels[idx + 2];
+            if r.max(tl_r) - r.min(tl_r) > ZOOM_CONTENT_TOLERANCE
+                || g.max(tl_g) - g.min(tl_g) > ZOOM_CONTENT_TOLERANCE
+                || b.max(tl_b) - b.min(tl_b) > ZOOM_CONTENT_TOLERANCE
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// A "solid" frame is one where every sampled pixel is within the
+/// tolerance of the first sampled pixel. Solid frames are skipped so
+/// they don't bias the vote toward a zoom factor.
+///
+/// This helper only operates on RGBA buffers (4 bytes per pixel) as
+/// produced by the zoom-probe ffmpeg pipeline; other layouts are not
+/// supported.
+fn is_solid_frame(pixels: &[u8], _width: usize, _height: usize) -> bool {
+    let first = &pixels[..4];
+    let tolerance = ZOOM_CONTENT_TOLERANCE as usize;
+    let pixel_count = pixels.len() / 4;
+    if pixel_count == 0 {
+        return true;
+    }
+    // Sample up to 32 pixels spread evenly across the frame.
+    let step = (pixel_count / 32).max(1);
+    for i in (0..pixel_count).step_by(step) {
+        let chunk = &pixels[i * 4..i * 4 + 4];
+        if (chunk[0].max(first[0]) - chunk[0].min(first[0])) as usize > tolerance
+            || (chunk[1].max(first[1]) - chunk[1].min(first[1])) as usize > tolerance
+            || (chunk[2].max(first[2]) - chunk[2].min(first[2])) as usize > tolerance
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// ── Content-based zoom detection unit tests ───────────────────────────────
+#[cfg(test)]
+mod zoom_content_tests {
+    use super::detect_zoom_content_from_rgba_frames;
+
+    fn make_native_rgba(width: usize, height: usize) -> Vec<u8> {
+        // Checkerboard-ish pattern: every pixel is different from its
+        // neighbours, so no 2×2 block is uniform.
+        let mut pixels = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.push(((x * 17 + y * 31) & 0xFF) as u8);
+                pixels.push(((x * 47 + y * 11) & 0xFF) as u8);
+                pixels.push(((x * 73 + y * 53) & 0xFF) as u8);
+                pixels.push(255);
+            }
+        }
+        pixels
+    }
+
+    fn make_scaled_rgba(base_w: usize, base_h: usize, scale: usize) -> Vec<u8> {
+        let mut base = Vec::with_capacity(base_w * base_h * 4);
+        for y in 0..base_h {
+            for x in 0..base_w {
+                base.push(((x * 19 + y * 23) & 0xFF) as u8);
+                base.push(((x * 41 + y * 29) & 0xFF) as u8);
+                base.push(((x * 67 + y * 59) & 0xFF) as u8);
+                base.push(255);
+            }
+        }
+
+        let width = base_w * scale;
+        let height = base_h * scale;
+        let mut pixels = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let bx = x / scale;
+                let by = y / scale;
+                let off = (by * base_w + bx) * 4;
+                pixels.push(base[off]);
+                pixels.push(base[off + 1]);
+                pixels.push(base[off + 2]);
+                pixels.push(base[off + 3]);
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn native_frame_is_not_detected_as_zoomed() {
+        let frame = make_native_rgba(16, 16);
+        assert_eq!(detect_zoom_content_from_rgba_frames(&[frame], 16, 16), None);
+    }
+
+    #[test]
+    fn scaled_2x_frame_detected_as_2x() {
+        let frame = make_scaled_rgba(4, 4, 2);
+        assert_eq!(
+            detect_zoom_content_from_rgba_frames(&[frame], 8, 8),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn scaled_3x_frame_detected_as_3x() {
+        let frame = make_scaled_rgba(4, 4, 3);
+        assert_eq!(
+            detect_zoom_content_from_rgba_frames(&[frame], 12, 12),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn scaled_4x_frame_detected_as_4x() {
+        let frame = make_scaled_rgba(4, 4, 4);
+        assert_eq!(
+            detect_zoom_content_from_rgba_frames(&[frame], 16, 16),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn solid_frame_is_skipped_and_does_not_vote() {
+        let native = make_native_rgba(8, 8);
+        let solid = vec![128u8; 8 * 8 * 4];
+        let frames = vec![solid, native];
+        assert_eq!(detect_zoom_content_from_rgba_frames(&frames, 8, 8), None);
+    }
+
+    #[test]
+    fn mixed_native_and_scaled_majority_wins() {
+        let native = make_native_rgba(8, 8);
+        let scaled = make_scaled_rgba(4, 4, 2);
+        // 2 native + 3 scaled -> scaled wins majority.
+        let frames = vec![
+            scaled.clone(),
+            scaled.clone(),
+            scaled,
+            native.clone(),
+            native,
+        ];
+        assert_eq!(detect_zoom_content_from_rgba_frames(&frames, 8, 8), Some(2));
+    }
 }
 
 // ── `clip_to_block_aligned` ───────────────────────────────────────────────

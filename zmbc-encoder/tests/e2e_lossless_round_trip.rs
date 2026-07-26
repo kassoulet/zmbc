@@ -221,14 +221,13 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         per_gop_time_audio: false,
     },
     // ── XRGB8888 (bgr0) fixture (real-world avi-repack) ───────────────
-    // xtal_004 is a real DOSBox capture at native 640 × 400.
-    // Before the two-pass detect_zoom fix (commit cecea33), 640×400
-    // was falsely detected as a 2× zoom of 320×200 and rescaled,
-    // causing dimension mismatches against the 640×400 reference
-    // frames. The fix's exact-match pass now correctly returns None
-    // (no rescale), so reference dimensions match the encoded .zmbc
-    // exactly. The fixture is
-    // auto-extended to ≥30 frames at fixture-generation time by
+    // xtal_004 is a real DOSBox capture at 640 × 400. The content-
+    // based zoom probe detects whether it is a 2× integer
+    // zoom of 320×200 and rescales accordingly. The e2e test reads
+    // the encoded .zmbc header dimensions and scales reference
+    // frames to match, so both the native and downscaled outcomes
+    // are validated byte-for-byte. The fixture is auto-extended to
+    // ≥30 frames at fixture-generation time by
     // `scripts/zmbv-gen-fixtures.sh` (tpad=clone re-encode) so the
     // e2e matrix's `ENCODE_WINDOW_FRAMES = 30` clip-cap no longer
     // skips this row.
@@ -1528,9 +1527,22 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
             // Reference extraction uses the spec's reference_pix_fmt.
             // For pal8, this is "rgba" (direct RGBA comparison); for
             // others it's the source pix_fmt.
+            //
+            // Use the ENCODED dimensions (from the .zmbc header), not
+            // the source fixture dimensions, because the encoder's
+            // content-based zoom detection may downscale integer-zoomed
+            // captures (e.g. 640×400 → 320×200). Reference frames are
+            // nearest-neighbour-scaled to the encoded size so the
+            // byte-exact comparison remains meaningful.
             let ref_pix_fmt = spec.reference_pix_fmt();
-            let ref_bytes_per_frame = spec.reference_bytes_per_frame(dims.width, dims.height);
-            let all_raw = extract_all_raw_frames(&clipped_path, ref_pix_fmt, tmp.path());
+            let ref_bytes_per_frame = spec.reference_bytes_per_frame(header.width, header.height);
+            let all_raw = extract_all_raw_frames(
+                &clipped_path,
+                ref_pix_fmt,
+                tmp.path(),
+                header.width,
+                header.height,
+            );
             let raw_expected_len = ref_bytes_per_frame * ENCODE_WINDOW_FRAMES as usize;
             assert_eq!(
                 all_raw.len(),
@@ -1540,7 +1552,13 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
                 raw_expected_len,
                 ENCODE_WINDOW_FRAMES
             );
-            let png_dir = render_all_reference_pngs(&clipped_path, ref_pix_fmt, tmp.path());
+            let png_dir = render_all_reference_pngs(
+                &clipped_path,
+                ref_pix_fmt,
+                tmp.path(),
+                header.width,
+                header.height,
+            );
 
             let mut fixture_pass = true;
             let mut fixture_compared = 0usize;
@@ -1699,8 +1717,10 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
                 pix_fmt: spec.pix_fmt.to_string(),
                 mode_label: format!("{mode}"),
                 keyframe_interval_label: kf_label,
-                width: dims.width,
-                height: dims.height,
+                // Report the encoded dimensions, which may differ from the
+                // source dimensions after integer-zoom downscaling.
+                width: header.width,
+                height: header.height,
                 frames_encoded: ENCODE_WINDOW_FRAMES,
                 all_pass: fixture_pass,
                 frames_compared_count: fixture_compared,
@@ -1808,7 +1828,17 @@ fn extract_source_pcm(
 
 /// Extract ALL source frames linearly to a single raw file, bypassing
 /// ffmpeg's `select='eq(n,N)'` filter which DROPS ZMBV temporal state.
-fn extract_all_raw_frames(fixture: &Path, pix_fmt: &str, temp_dir: &Path) -> Vec<u8> {
+///
+/// If `out_width`/`out_height` differ from the source dimensions, the
+/// frames are scaled with nearest-neighbour interpolation to match the
+/// encoder's own integer-zoom downscale path.
+fn extract_all_raw_frames(
+    fixture: &Path,
+    pix_fmt: &str,
+    temp_dir: &Path,
+    out_width: u16,
+    out_height: u16,
+) -> Vec<u8> {
     let suffix = temp_dir.join(format!(
         "e2e_lossless_raw_batch_{}.bin",
         TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -1818,6 +1848,8 @@ fn extract_all_raw_frames(fixture: &Path, pix_fmt: &str, temp_dir: &Path) -> Vec
         .args(["-i"])
         .arg(fixture)
         .args(["-vsync", "0"])
+        .args(["-sws_flags", "neighbor+bitexact"])
+        .args(["-s", &format!("{out_width}x{out_height}")])
         .args(["-f", "rawvideo", "-pix_fmt", pix_fmt])
         .arg(&suffix)
         .stdin(std::process::Stdio::null());
@@ -1833,7 +1865,17 @@ fn extract_all_raw_frames(fixture: &Path, pix_fmt: &str, temp_dir: &Path) -> Vec
 }
 
 /// Render the full source to a numbered-PNG directory via a single ffmpeg call.
-fn render_all_reference_pngs(fixture: &Path, _pix_fmt: &str, temp_dir: &Path) -> PathBuf {
+///
+/// If `out_width`/`out_height` differ from the source dimensions, the
+/// frames are scaled with nearest-neighbour interpolation to match the
+/// encoded output dimensions used in the HTML report.
+fn render_all_reference_pngs(
+    fixture: &Path,
+    _pix_fmt: &str,
+    temp_dir: &Path,
+    out_width: u16,
+    out_height: u16,
+) -> PathBuf {
     let dir = temp_dir.join(format!(
         "e2e_lossless_pngs_{}",
         TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -1845,6 +1887,8 @@ fn render_all_reference_pngs(fixture: &Path, _pix_fmt: &str, temp_dir: &Path) ->
         .args(["-i"])
         .arg(fixture)
         .args(["-vsync", "0"])
+        .args(["-sws_flags", "neighbor+bitexact"])
+        .args(["-s", &format!("{out_width}x{out_height}")])
         .args(["-f", "image2", "-start_number", "0"])
         .arg(&pattern)
         .stdin(std::process::Stdio::null());

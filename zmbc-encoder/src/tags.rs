@@ -78,6 +78,7 @@ pub(crate) fn run_tags_show_with_writer<W: Write>(path: &str, w: &mut W) -> Resu
 
 // ── Set ──────────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_tags_set(
     path: &str,
     title: Option<String>,

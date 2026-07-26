@@ -107,7 +107,10 @@ use crate::ffmpeg::{
 use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
 use crate::pack::{effective_audio_sample_rate, keyframe_interval_frames};
 use crate::temp::TempDir;
-use crate::validation::{detect_zoom, validate_concat_inputs, validate_reencode_target};
+use crate::validation::{
+    detect_zoom, detect_zoom_content_video, is_dos_resolution, validate_concat_inputs,
+    validate_reencode_target,
+};
 
 /// `--from-video` entry point.
 ///
@@ -235,9 +238,10 @@ pub(crate) fn run_encode_from_video(
     // all inputs already share the same resolution.
     let (bw, bh) = zmbc_core::block_dims_for_bpp(target_pf.bpp());
     let mut per_input_dims: Vec<(u16, u16)> = Vec::with_capacity(probes.len());
-    for p in &probes {
+    for (input_idx, p) in probes.iter().enumerate() {
         let mut w = p.width;
         let mut h = p.height;
+        // 1) dimension-only zoom detection (cheap)
         if let Some((native_w, native_h)) = detect_zoom(p.width, p.height, force_zoom) {
             w = native_w;
             h = native_h;
@@ -247,6 +251,32 @@ pub(crate) fn run_encode_from_video(
                 p.height,
                 p.width / native_w
             );
+        } else if is_dos_resolution(p.width, p.height) && p.duration_secs > 0.0 {
+            eprintln!(
+                "[zoom-debug] ambiguous DOS res {}x{}, attempting content detection",
+                p.width, p.height
+            );
+            // 2) ambiguous native DOS resolution (e.g. 640×400 could be
+            //    native or a 2× scaled 320×200). Probe decoded pixels to
+            //    decide.
+            let video_path = &video_paths[input_idx];
+            match detect_zoom_content_video(video_path, p.width, p.height, p.duration_secs) {
+                Ok(Some((native_w, native_h))) => {
+                    w = native_w;
+                    h = native_h;
+                    eprintln!(
+                        "[zmbc-encoder] content-detect rescale: {}x{} → {native_w}x{native_h} \
+                         ({}× zoom, nearest-neighbour)",
+                        p.width,
+                        p.height,
+                        p.width / native_w
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[zmbc-encoder] content zoom probe failed, ignoring: {e}");
+                }
+            }
         }
         let (clipped_w, clipped_h) = crate::validation::clip_to_block_aligned(w, h, bw, bh);
         if clipped_w != w || clipped_h != h {

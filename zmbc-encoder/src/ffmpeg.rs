@@ -51,8 +51,10 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
             "v:0",
             "-show_entries",
             "stream=width,height,avg_frame_rate,pix_fmt",
+            "-show_entries",
+            "format=duration,bit_rate,format_name",
             "-of",
-            "csv=p=0",
+            "default=nk=0:nw=1",
         ])
         .arg(video_path)
         .output()
@@ -67,41 +69,40 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
     }
 
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut parts = text.trim().split(',');
-    let width: u32 = parts
-        .next()
+    let fields = parse_ffprobe_key_value(&text);
+
+    let width: u32 = fields
+        .get("width")
         .ok_or_else(|| format!("ffprobe: missing width in {text:?}"))?
-        .trim()
         .parse()
         .map_err(|e| format!("ffprobe: bad width: {e}"))?;
-    let height: u32 = parts
-        .next()
+    let height: u32 = fields
+        .get("height")
         .ok_or_else(|| format!("ffprobe: missing height in {text:?}"))?
-        .trim()
         .parse()
         .map_err(|e| format!("ffprobe: bad height: {e}"))?;
-    let pix_fmt_str = parts
-        .next()
+    let pix_fmt_str = fields
+        .get("pix_fmt")
         .ok_or_else(|| format!("ffprobe: missing pix_fmt in {text:?}"))?
-        .trim();
+        .as_str();
     let pixel_format = PixelFormat::from_pix_fmt(pix_fmt_str).ok_or_else(|| {
         format!(
             "ffprobe: pix_fmt {pix_fmt_str:?} is not a supported ZMBC pixel format. \
              Re-encode through ffmpeg with a supported pix_fmt (pal8, rgb555, rgb565, bgra)"
         )
     })?;
-    let rate = parts
-        .next()
+    let rate = fields
+        .get("avg_frame_rate")
         .ok_or_else(|| format!("ffprobe: missing avg_frame_rate in {text:?}"))?
-        .trim();
-    // Format-CSV columns 5/6/7: duration / bit_rate / format_name.
+        .as_str();
+    // Format fields: duration / bit_rate / format_name.
     // Populated by the second `-show_entries format=...` clause in the
     // ffprobe invocation above. The originals (and pre-O.9b versions)
     // only parsed stream= and discarded the format= fields; the HTML
     // report's `InputStats` needs all three to fill the input section.
-    let duration_str = parts.next().unwrap_or("").trim();
-    let bitrate_str = parts.next().unwrap_or("").trim();
-    let container_str = parts.next().unwrap_or("").trim();
+    let duration_str = fields.get("duration").map(String::as_str).unwrap_or("");
+    let bitrate_str = fields.get("bit_rate").map(String::as_str).unwrap_or("");
+    let container_str = fields.get("format_name").map(String::as_str).unwrap_or("");
     let (num, den) = parse_frame_rate_str(rate)?;
     let width_u16 =
         u16::try_from(width).map_err(|_| format!("video width {width} exceeds u16 max"))?;
@@ -145,6 +146,24 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
         total_bitrate,
         audio_codec,
     })
+}
+
+/// Parse `ffprobe -of default=nk=1:nw=1` output into a key/value map.
+/// Empty lines and unknown keys are ignored. The value is everything
+/// after the first `=` on a line, preserving characters such as commas
+/// in container names (e.g. `format_name=matroska,webm`).
+fn parse_ffprobe_key_value(output: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            map.insert(key.trim().to_string(), value.trim().to_string());
+        }
+    }
+    map
 }
 
 /// Parse an `ffprobe`-style `avg_frame_rate` value (e.g. `30000/1001` or
@@ -680,4 +699,44 @@ fn write_wav_header(
 
     std::fs::write(path, &wav).map_err(|e| format!("write wav '{}': {e}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod ffprobe_key_value_tests {
+    use super::parse_ffprobe_key_value;
+
+    #[test]
+    fn basic_width_height_pix_fmt() {
+        let input = "width=640\nheight=400\npix_fmt=bgr0";
+        let map = parse_ffprobe_key_value(input);
+        assert_eq!(map.get("width"), Some(&"640".to_string()));
+        assert_eq!(map.get("height"), Some(&"400".to_string()));
+        assert_eq!(map.get("pix_fmt"), Some(&"bgr0".to_string()));
+    }
+
+    #[test]
+    fn preserves_commas_in_container_name() {
+        let input = "format_name=matroska,webm\nduration=0.502000\nbit_rate=14415426";
+        let map = parse_ffprobe_key_value(input);
+        assert_eq!(map.get("format_name"), Some(&"matroska,webm".to_string()));
+        assert_eq!(map.get("duration"), Some(&"0.502000".to_string()));
+        assert_eq!(map.get("bit_rate"), Some(&"14415426".to_string()));
+    }
+
+    #[test]
+    fn ignores_blank_lines_and_missing_equals() {
+        let input = "width=640\n\nheight=400\nfoobar\npix_fmt=bgr0";
+        let map = parse_ffprobe_key_value(input);
+        assert_eq!(map.get("width"), Some(&"640".to_string()));
+        assert_eq!(map.get("height"), Some(&"400".to_string()));
+        assert_eq!(map.get("pix_fmt"), Some(&"bgr0".to_string()));
+        assert!(!map.contains_key("foobar"));
+    }
+
+    #[test]
+    fn value_with_equals_sign_is_preserved_after_first_split() {
+        let input = "some_key=a=b=c";
+        let map = parse_ffprobe_key_value(input);
+        assert_eq!(map.get("some_key"), Some(&"a=b=c".to_string()));
+    }
 }
