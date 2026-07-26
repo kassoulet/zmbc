@@ -5,12 +5,11 @@ import { defineConfig } from "vite";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
-// Tests use unoptimized dev wasm builds to work around a Node/V8 issue
-// where release-optimized wasm-bindgen externref tables fail to grow.
-// If a pkg-dev directory exists (built by `npm run build:wasm-dev`),
-// alias the relevant module import to it during tests.
+// Use unoptimized dev wasm builds in development and test environments to
+// work around a Node/V8 issue where release-optimized wasm-bindgen externref
+// tables fail to grow. Production builds always use the release package.
 const useDevWasm =
-  process.env.VITEST &&
+  (process.env.NODE_ENV === "development" || process.env.VITEST) &&
   fs.existsSync(path.resolve(__dirname, "pkg-dev", "zmbc_decoder_wasm.js"));
 
 const useDevEncoderWasm =
