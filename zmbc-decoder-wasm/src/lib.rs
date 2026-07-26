@@ -28,10 +28,23 @@ pub use decoder::*;
 pub mod legacy;
 pub use legacy::*;
 
+use wasm_bindgen::prelude::*;
+
+/// Install the panic hook on module instantiation so that Rust panics in
+/// WASM produce readable `console.error` messages instead of the cryptic
+/// `WebAssembly.Table.get(): invalid address` trap.
+#[wasm_bindgen(start)]
+pub fn start() {
+    console_error_panic_hook::set_once();
+}
+
 // ── tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    // This import is only used by the wasm32-only nested `wasm_tests`
+    // submodule; it is intentionally unused in native test builds.
+    #[allow(unused_imports)]
     use super::*;
     use zmbc_encoder::header_factory::build_header;
 
@@ -231,6 +244,92 @@ mod tests {
         write_chunk(&mut buf, b"GOP\0", &gop_bytes).unwrap();
 
         buf
+    }
+
+    /// Chunked-format fixture: 2 GOPs of 1 RGB565 frame each at different
+    /// resolutions (32×32 and 16×16), wrapped in ZMBC + 2×GOP\0 + ZIDX
+    /// chunks. Used by the web-player multi-res regression tests.
+    pub(super) fn build_test_zmbc_multi_res_2gops_chunked() -> (Vec<u8>, Vec<u64>) {
+        use zmbc_core::{
+            chunk::write_chunk, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
+            PixelFormat, ZmbzEncoder,
+        };
+
+        let make_frame = |f: u8, w: u16, h: u16| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(w as usize * h as usize * 2);
+            for i in 0..(w as usize * h as usize) {
+                let px: u16 = ((f as u16) << 8) | ((i as u16) & 0xFF);
+                raw.extend_from_slice(&px.to_le_bytes());
+            }
+            raw
+        };
+
+        let f0_32 = make_frame(0, 32, 32);
+        let f1_16 = make_frame(1, 16, 16);
+
+        let mut enc_32 = ZmbzEncoder::new(32, 32, PixelFormat::Rgb565, CompressionType::Zlib);
+        let refs_32: Vec<&[u8]> = vec![&f0_32];
+        let video_32 = enc_32.encode_gop_atomic_video(&refs_32, None).unwrap();
+        let gop_32 = GopBlock::with_audio(1, video_32, GopAudioStream::default(), 32, 32, 0xFF);
+
+        let mut enc_16 = ZmbzEncoder::new(16, 16, PixelFormat::Rgb565, CompressionType::Zlib);
+        let refs_16: Vec<&[u8]> = vec![&f1_16];
+        let video_16 = enc_16.encode_gop_atomic_video(&refs_16, None).unwrap();
+        let gop_16 = GopBlock::with_audio(1, video_16, GopAudioStream::default(), 16, 16, 0xFF);
+
+        let mut buf = Vec::new();
+        let header = build_header(
+            32,
+            32,
+            PixelFormat::Rgb565,
+            CompressionType::Zlib,
+            AudioCodec::None,
+            0,
+            0,
+            Framerate {
+                num: 6000,
+                den: 100,
+            },
+            2,
+            true,
+            false,
+            false,
+            false,
+        );
+
+        let mut header_bytes = Vec::new();
+        header.write(&mut header_bytes).unwrap();
+        write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
+
+        let gop_32_offset = buf.len() as u64;
+        let mut gop_32_bytes = Vec::new();
+        gop_32.write(&mut gop_32_bytes).unwrap();
+        write_chunk(&mut buf, b"GOP\0", &gop_32_bytes).unwrap();
+
+        let gop_16_offset = buf.len() as u64;
+        let mut gop_16_bytes = Vec::new();
+        gop_16.write(&mut gop_16_bytes).unwrap();
+        write_chunk(&mut buf, b"GOP\0", &gop_16_bytes).unwrap();
+
+        let gop_32_chunk_size = (gop_16_offset - gop_32_offset) as u32;
+        let gop_16_chunk_size = (buf.len() as u64 - gop_16_offset) as u32;
+        let mut index_content = Vec::new();
+        index_content.extend_from_slice(&gop_32_chunk_size.to_le_bytes());
+        index_content.extend_from_slice(&gop_16_chunk_size.to_le_bytes());
+        index_content.extend_from_slice(b"ZMBC");
+        write_chunk(&mut buf, b"ZIDX", &index_content).unwrap();
+
+        (buf, vec![gop_32_offset, gop_16_offset])
+    }
+
+    /// Generate the multi-res 2-GOP fixture used by zmbc-web-player tests.
+    #[test]
+    #[ignore]
+    fn generate_multi_res_fixture() {
+        let (data, _offsets) = build_test_zmbc_multi_res_2gops_chunked();
+        let path = "../zmbc-web-player/tests/fixtures/multi_res_2gops.zmbc";
+        std::fs::create_dir_all("../zmbc-web-player/tests/fixtures").unwrap();
+        std::fs::write(path, &data).unwrap();
     }
 
     /// Chunked-format fixture: 2 GOPs of 3 RGB565 frames each (8×8),

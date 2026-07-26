@@ -29,11 +29,11 @@ pub mod metadata;
 pub mod reader;
 pub mod seekable;
 
-pub use container_block::{read_container_block, ContainerBlock};
 pub use chunk::{
-    compute_chunk_crc, read_chunk, read_chunk_header, read_chunk_payload,
-    verify_chunk_crc, write_chunk, ChunkHeader,
+    compute_chunk_crc, read_chunk, read_chunk_header, read_chunk_payload, verify_chunk_crc,
+    write_chunk, ChunkHeader,
 };
+pub use container_block::{read_container_block, ContainerBlock};
 pub use decode::{
     apply_xor_record, block_dims_for_bpp, block_pixel_index, bpp_bytes, copy_block_raw,
     copy_motion_block, decompress, raw_to_rgba, raw_to_rgba_into, DecodedFrame, FrameType,
@@ -48,14 +48,13 @@ pub use footer::{
 pub use frame::{FrameBlock, FrameFlags};
 pub use gop_block::{read_gop_block, GopAudioStream, GopBlock, GopTimeAudio, GopVideoStream};
 pub use header::{
-    AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader,
-    FIRST_GOP_OFFSET, FLAG_FOOTER_INDEX_PRESENT, FLAG_HAS_PER_GOP_VARIANTS,
-    FLAG_PER_GOP_AUDIO, FLAG_PER_GOP_FRAMERATE, HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3,
-    PAR_SQUARE, VERSION,
+    AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader, FIRST_GOP_OFFSET,
+    FLAG_FOOTER_INDEX_PRESENT, FLAG_HAS_PER_GOP_VARIANTS, FLAG_PER_GOP_AUDIO,
+    FLAG_PER_GOP_FRAMERATE, HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3, PAR_SQUARE, VERSION,
 };
 pub use metadata::{
-    read_metadata, write_metadata, Metadata, TAG_AUTHOR, TAG_DATE, TAG_DESCRIPTION,
-    TAG_POUET_ID, TAG_TAGS, TAG_THUMBNAIL, TAG_TITLE,
+    read_metadata, write_metadata, Metadata, TAG_AUTHOR, TAG_DATE, TAG_DESCRIPTION, TAG_POUET_ID,
+    TAG_TAGS, TAG_THUMBNAIL, TAG_TITLE,
 };
 pub use reader::ZmbzReader;
 pub use seekable::SeekableZmbcReader;

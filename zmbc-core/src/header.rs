@@ -530,7 +530,7 @@ impl ZmbzHeader {
     /// Returns `false` when `data` is shorter than 8 bytes.
     pub fn is_chunked(data: &[u8]) -> bool {
         data.len() >= 8
-            && &data[0..4] == &MAGIC
+            && data[0..4] == MAGIC
             && u32::from_le_bytes([data[4], data[5], data[6], data[7]])
                 == (HEADER_SIZE - MAGIC.len()) as u32
     }

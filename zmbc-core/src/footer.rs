@@ -210,7 +210,7 @@ impl ZmbzIndex {
         // Parse entries from content, excluding the 4-byte sentinel.
         let entries_bytes = chunk_length.saturating_sub(4) as usize;
         let entry_count = entries_bytes / INDEX_ENTRY_SIZE;
-        if entries_bytes % INDEX_ENTRY_SIZE != 0 {
+        if !entries_bytes.is_multiple_of(INDEX_ENTRY_SIZE) {
             return Err(ZmbzError::FooterIndexTruncated {
                 expected_bytes: 0,
                 got_bytes: entries_bytes,

@@ -136,10 +136,7 @@ pub fn read_chunk_header(mut reader: impl Read) -> Result<ChunkHeader, ZmbzError
 ///
 /// Does NOT verify the CRC — callers who need integrity checking should
 /// call [`verify_chunk_crc`] after reading.
-pub fn read_chunk_payload(
-    mut reader: impl Read,
-    length: u32,
-) -> Result<Vec<u8>, ZmbzError> {
+pub fn read_chunk_payload(mut reader: impl Read, length: u32) -> Result<Vec<u8>, ZmbzError> {
     let mut buf = vec![0u8; length as usize];
     reader.read_exact(&mut buf)?;
     Ok(buf)
@@ -153,9 +150,7 @@ pub fn read_chunk_payload(
 /// For forward-compatible skipping of unknown chunk types, use
 /// [`read_chunk_header`] + [`read_chunk_payload`] + [`verify_chunk_crc`]
 /// separately so you can skip the payload without reading it.
-pub fn read_chunk(
-    mut reader: impl Read,
-) -> Result<([u8; 4], Vec<u8>), ZmbzError> {
+pub fn read_chunk(mut reader: impl Read) -> Result<([u8; 4], Vec<u8>), ZmbzError> {
     let header = read_chunk_header(&mut reader)?;
     let payload = read_chunk_payload(&mut reader, header.length)?;
     verify_chunk_crc(&header, &payload)?;

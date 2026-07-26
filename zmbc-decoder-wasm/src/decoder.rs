@@ -6,7 +6,7 @@
 //! parsing, GOP offset computation). The standalone wasm exports live in
 //! `lib.rs` alongside the test suites.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 use js_sys::{Array, Object, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -94,6 +94,64 @@ pub struct ZmbcWasmDecoder {
     /// Epoch counter: incremented on every `decode_frame_block` /
     /// `seek_and_replay` call. Cache hits require `cache_seq == cached_seq`.
     cache_seq: u32,
+}
+
+/// If `bytes` begins with a fourcc `GOP\0` chunk header, return the raw
+/// payload inside the chunk. Otherwise return the bytes unchanged, which
+/// supports the legacy raw-block API used by existing unit tests.
+fn block_payload_from_bytes(bytes: &[u8]) -> &[u8] {
+    if !bytes.starts_with(b"GOP\0") || bytes.len() < 12 {
+        return bytes;
+    }
+    let chunk_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if bytes.len() < 12 + chunk_len {
+        return bytes;
+    }
+    &bytes[12..12 + chunk_len]
+}
+
+/// Read the next data block from a (possibly fourcc-chunked) stream.
+///
+/// For flat files this delegates to [`zmbc_core::read_container_block`].
+/// For chunked files it walks chunks, skips metadata/unknown chunks, and
+/// returns the first GOP/Frame chunk payload as a [`ContainerBlock`].
+/// Returns `None` at EOF or when the `ZIDX` footer chunk is reached.
+fn read_next_data_block<R: Read + std::io::Seek>(
+    cursor: &mut R,
+    current_frame: u32,
+    video_cap: usize,
+    expect_time_audio: bool,
+    is_chunked: bool,
+) -> Result<Option<zmbc_core::ContainerBlock>, JsValue> {
+    if !is_chunked {
+        return zmbc_core::read_container_block(
+            &mut *cursor,
+            current_frame as u64,
+            video_cap,
+            expect_time_audio,
+        )
+        .map_err(|e| e.to_string().into());
+    }
+
+    loop {
+        let (name, payload) = match zmbc_core::read_chunk(&mut *cursor) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        match &name {
+            b"GOP\0" | b"FRAM" => {
+                return zmbc_core::read_container_block(
+                    &mut Cursor::new(payload),
+                    current_frame as u64,
+                    video_cap,
+                    expect_time_audio,
+                )
+                .map_err(|e| e.to_string().into());
+            }
+            b"ZIDX" => return Ok(None),
+            _ => continue,
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -309,7 +367,12 @@ impl ZmbcWasmDecoder {
         let next_frame = self.current_frame.map_or(0, |c| c + 1);
         let video_cap = self.header.max_video_payload_bytes();
 
-        let mut cursor = Cursor::new(block_bytes);
+        // the streaming path may receive either a raw GOP block or a
+        // full fourcc chunk (`GOP\0` header + payload + CRC). Strip the
+        // chunk envelope if present; leave raw blocks untouched for backward
+        // compatibility with existing unit tests.
+        let block_payload = block_payload_from_bytes(block_bytes);
+        let mut cursor = Cursor::new(block_payload);
         let block = zmbc_core::read_container_block(
             &mut cursor,
             next_frame as u64,
@@ -538,7 +601,8 @@ impl ZmbcWasmDecoder {
 
         let video_cap = self.header.max_video_payload_bytes();
 
-        let base_offset = if buffer_is_chunked(buffer) {
+        let is_chunked = buffer_is_chunked(buffer);
+        let base_offset = if is_chunked {
             zmbc_core::FIRST_GOP_OFFSET as usize
         } else {
             zmbc_core::HEADER_SIZE
@@ -548,19 +612,19 @@ impl ZmbcWasmDecoder {
         let mut last_rgba: Option<Vec<u8>> = None;
 
         while current_frame <= target {
-            let block = zmbc_core::read_container_block(
+            let block = read_next_data_block(
                 &mut cursor,
-                current_frame as u64,
+                current_frame,
                 video_cap,
                 self.header.flags.has_per_gop_time_audio_block(),
-            )
-            .map_err(|e| e.to_string())?
+                is_chunked,
+            )?
             .ok_or_else(|| format!("EOF during seek replay at frame {current_frame}/{target}"))?;
 
             let advance = match &block {
                 zmbc_core::ContainerBlock::Frame(_) => 1u32,
                 zmbc_core::ContainerBlock::Gop(g) => g.frame_count as u32,
-                _ => block.frame_count() as u32,
+                _ => block.frame_count(),
             };
             let rgba = match block {
                 zmbc_core::ContainerBlock::Frame(f) => {
@@ -715,7 +779,7 @@ impl ZmbcWasmDecoder {
             let advance = match &block {
                 zmbc_core::ContainerBlock::Frame(_) => 1u32,
                 zmbc_core::ContainerBlock::Gop(g) => g.frame_count as u32,
-                _ => block.frame_count() as u32,
+                _ => block.frame_count(),
             };
             let rgba = match block {
                 zmbc_core::ContainerBlock::Frame(f) => {
