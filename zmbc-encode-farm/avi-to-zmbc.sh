@@ -44,11 +44,14 @@ fi
 # ── Determine output paths ────────────────────────────────────────────────
 data_dir="${ZMBC_FARM_DATA_DIR:-./data}"
 outputs_dir="$data_dir/outputs/zmbc-tv"
-mkdir -p "$outputs_dir"
 
 stem=$(basename -- "$input" .avi)
 stem=${stem%.*}
-output="$outputs_dir/${stem}.zmbc"
+
+# Per-video folder: group ZMBC and metadata together
+video_dir="$outputs_dir/$stem"
+mkdir -p "$video_dir"
+output="$video_dir/${stem}.zmbc"
 
 # ── Build encoder args ─────────────────────────────────────────────────────
 extra_args=()

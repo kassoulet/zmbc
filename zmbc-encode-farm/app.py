@@ -30,6 +30,7 @@ DEFAULT_CONFIG = {
     "multi_res": True,
     "force_integer_zoom": False,
     "zstd_level": 19,
+    "extract_thumbnails": True,
     "mkv_command": "./avi-to-mkv.sh {input}",
     "zmbc_command": "./avi-to-zmbc.sh {input}",
     "data_dir": "./data",
@@ -571,6 +572,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
             subprocess_env["ZMBC_FARM_MULTI_RES"] = str(config.get("multi_res", True)).lower()
             subprocess_env["ZMBC_FARM_FORCE_INTEGER_ZOOM"] = str(config.get("force_integer_zoom", False)).lower()
             subprocess_env["ZMBC_FARM_ZSTD_LEVEL"] = str(config.get("zstd_level", 19))
+            subprocess_env["ZMBC_FARM_EXTRACT_THUMBNAILS"] = str(config.get("extract_thumbnails", True)).lower()
             encoder_dir = "/home/gautier/target/release"
             subprocess_env["PATH"] = f"{encoder_dir}:{subprocess_env.get('PATH', '')}"
             proc = await asyncio.create_subprocess_shell(

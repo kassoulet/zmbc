@@ -1,39 +1,16 @@
-# zmbc-encode-farm test configuration
-#
-# Processes AVI files from avi-raw/ through both pipelines.
-# Usage:
-#   cd zmbc-encode-farm
-#   ZMBC_FARM_CONFIG=config.test.yaml python app.py
-#
-# Or with the default config loading:
-#   cp config.test.yaml config.yaml
-#   python app.py
-
-# Scan incoming every 10 seconds
 scan_interval: 10
-
-# Worker counts — conservative for testing on a dev machine
-# Pipeline toggles — set to false to skip an encoder entirely
 mkv_enabled: true
 mkv_workers: 2
 zmbc_enabled: true
 zmbc_workers: 1
-
-# Multi-resolution support — keep each input's native resolution in concat encodes
+metadata_workers: 1
 multi_res: true
-
-# Force integer-zoom detection — detect integer scaling even for native DOS res
 force_integer_zoom: false
+zstd_level: 5
 
-# Zstd compression level: 1 (fast) for testing, 19 (best) for production
-zstd_level: 1
-
-# Pipeline commands (relative to zmbc-encode-farm/)
-mkv_command: "./avi-to-mkv.sh {input}"
-zmbc_command: "./avi-to-zmbc.sh {input}"
-
-# Data directory — stores working/done/failed/outputs
-data_dir: "./data-test"
-
-# Incoming directory — absolute path to the raw AVI captures
-incoming_dir: "/path/to/checkout"
+# Extract keyframe thumbnails from source videos (requires ffmpeg)
+extract_thumbnails: true
+mkv_command: ./avi-to-mkv.sh {input}
+zmbc_command: ./avi-to-zmbc.sh {input}
+data_dir: /path/to/checkout
+incoming_dir: /path/to/checkout

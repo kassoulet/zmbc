@@ -20,6 +20,7 @@
 #   *   — anything zmbv-repack.sh or ffmpeg returns
 
 set -euo pipefail
+trap 'rm -f /tmp/ffmpeg_*_err.$$' EXIT
 
 # ── Argument parsing ─────────────────────────────────────────────────────
 if [[ $# -ne 1 ]]; then
@@ -42,11 +43,15 @@ fi
 # ── Determine output paths ────────────────────────────────────────────────
 data_dir="${ZMBC_FARM_DATA_DIR:-./data}"
 outputs_dir="$data_dir/outputs/youtube-upload"
-mkdir -p "$outputs_dir"
 
 stem=$(basename -- "$input" .avi)
 stem=${stem%.*}
-output="$outputs_dir/${stem}.mkv"
+
+# Per-video folder: group MKV, thumbnail, and metadata together
+video_dir="$outputs_dir/$stem"
+mkdir -p "$video_dir"
+output="$video_dir/${stem}.mkv"
+thumb="$video_dir/${stem}.thumb.png"
 
 # ── Locate zmbv-repack.sh ─────────────────────────────────────────────────
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -61,6 +66,28 @@ fi
 # ── Run the repack ────────────────────────────────────────────────────────
 echo "avi-to-mkv: $input → $output" >&2
 "$repack_sh" "$input" "$output"
+
+# ── Extract keyframe thumbnail (when enabled) ───────────────────────────────
+if [[ "${ZMBC_FARM_EXTRACT_THUMBNAILS:-true}" == "true" ]]; then
+    # Extract the first I-frame (keyframe) as a PNG thumbnail
+    if command -v ffmpeg >/dev/null 2>&1; then
+        echo "avi-to-mkv: extracting thumbnail → $thumb" >&2
+        if ! ffmpeg -y -i "$input" \
+            -vf "select=eq(pict_type\\,I)" \
+            -vframes 1 \
+            "$thumb" 2>/tmp/ffmpeg_keyframe_err.$$; then
+            # Fallback: extract first frame if keyframe selection fails
+            echo "avi-to-mkv: keyframe extraction failed, fallback to first frame" >&2
+            ffmpeg -y -i "$input" -vframes 1 "$thumb" 2>/tmp/ffmpeg_fallback_err.$$ ||
+                echo "avi-to-mkv: thumbnail extraction failed (see /tmp/ffmpeg_*_err.$$)" >&2
+        fi
+        if [[ -f "$thumb" ]]; then
+            echo "avi-to-mkv: thumbnail done — $(wc -c < "$thumb") bytes" >&2
+        fi
+    else
+        echo "avi-to-mkv: ffmpeg not found, skipping thumbnail" >&2
+    fi
+fi
 
 # ── Report result ─────────────────────────────────────────────────────────
 if [[ -f "$output" ]]; then
