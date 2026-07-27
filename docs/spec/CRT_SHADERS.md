@@ -137,6 +137,8 @@ Controls **age-related degradation and signal imperfections**. Higher values mak
 | `color_drift` | Per-channel gain offset (R/G/B) | 0.0 | 1.0 |
 | `geometry` | Barrel/pincushion distortion | 0.0 | 1.0 |
 | `chromatic_aberration` | Per-channel UV offset | 0.0 | 1.0 |
+| `ghosting` | Frame-to-frame afterimage (phosphor persistence trail) | 0.0 | 1.0 |
+| `burn_in` | Permanent max-brightness accumulation from static elements | 0.0 | 1.0 |
 
 ---
 
@@ -193,7 +195,7 @@ When CRT is off, all platform buttons dim to gray.
 | | | High: "Full per-subpixel shadow mask, phosphor glow, composite artifacts, and all 10 shader layers…" |
 | **Wear:** (amber) | #DCA050 | Low: "Subtle noise and vignette only — 2 degradation effects…" |
 | | | Medium: "Adds colour drift, moderate noise, flicker, and geometry warp — 5 effects…" |
-| | | High: "Full degradation: screen burn-in, severe geometry distortion, heavy noise… all 7 wear effects…" |
+| | | High: "Full degradation: screen burn-in, severe geometry distortion, heavy noise, ghosting… all 9 wear effects…" |
 
 **④ Platform info card** — Shown below the selectors when CRT is active. Displays monitor specs for the current platform:
 
@@ -205,7 +207,7 @@ When CRT is off, all platform buttons dim to gray.
 
 Hover tooltip on the info card gives additional hardware context.
 
-**⑤ Grouped per-effect intensity sliders** — 10 effects in 3 visual categories, each with a toggle button (○/●) and a 0.0–1.0 slider:
+**⑤ Grouped per-effect intensity sliders** — 12 effects in 3 visual categories, each with a toggle button (○/●) and a 0.0–1.0 slider:
 
 ```
 🖥 DISPLAY  — "Core display-structure effects… scanline pattern, phosphor glow, RGB shadow/slot mask"
@@ -223,6 +225,8 @@ Hover tooltip on the info card gives additional hardware context.
   ○/● Vignette     ████████████░░░ 100%
   ○/● Warp         ███████████████ 100%
   ○/● Color Drift  ████████████░░░ 100%
+  ○/● Ghosting     ████████████░░░ 100%
+  ○/● Burn-in      ████████████░░░ 100%
 ```
 
 Each toggle toggles the slider between 0.0 (○, gray) and 1.0 (●, green). Sliders show the percentage in the label. Every effect has a hover tooltip explaining what it simulates.
@@ -231,7 +235,7 @@ Each toggle toggles the slider between 0.0 (○, gray) and 1.0 (●, green). Sli
 
 | Button | Action |
 |---|---|
-| ↺ Reset all | Restores all 10 intensity sliders to 1.0 |
+| ↺ Reset all | Restores all 12 intensity sliders to 1.0 |
 | ⏻ Toggle Off | Sets platform to Off and closes effect rendering |
 | — | Keyboard hint: `V = toggle panel · C/X/Z = cycle presets` |
 
@@ -341,9 +345,15 @@ uniform float u_color_drift;
 uniform float u_artifact_strength;
 ```
 
-### 5.5 Multi-pass rendering (not yet shipped)
+### 5.5 Multi-pass rendering (shipped)
 
-The frame accumulator for ghosting and burn-in (§6.4 of the original draft) requires two ping-pong FBOs and a persistent `accum_tex`. This feature is **deferred** — the initial ship covers all single-pass effects (scanlines, mask, noise, flicker, vignette, chromatic aberration, bloom, warp, color drift, composite artifacts). Ghosting and burn-in will be added in a follow-up.
+The frame accumulator for ghosting and burn-in uses two ping-pong FBOs per effect (ghost + burn) and a persistent `temp_tex` for intermediate CRT output. Each effect has its own pair of read/write textures swapped every frame to avoid allocating new textures per frame.
+
+**Ghosting:** `out = mix(accum, current, ghost_factor)` where `ghost_factor = 1.0 - slider × 0.3` — at max slider, 70% current + 30% ghost.
+**Burn-in:** `out = max(accum, current)` — permanent once set, never decreases within a session.
+**Composite:** `out = mix(current, burn_accum, burn_strength)` — blends the burn-in accumulator over the ghost accumulator for the final output.
+
+When both ghosting and burn-in sliders are 0, the entire multi-pass pipeline is skipped and a single CRT pass renders directly to the framebuffer — zero overhead when disabled.
 
 ---
 
@@ -356,7 +366,7 @@ Defines:
 - `CrtPlatform` enum (`Off`, `MsDos`, `Amiga`, `C64`) with `cycle()` and `label()` methods
 - `CrtDetails` enum (`Low`, `Medium`, `High`) with `cycle()`, `label()`, `factor()` methods
 - `CrtDestruction` enum (`Low`, `Medium`, `High`) with `cycle()`, `label()`, `factor()` methods
-- `CrtIntensities` struct (10 `f32` fields, one per effect) with `Default` (all 1.0)
+- `CrtIntensities` struct (12 `f32` fields: scanline, bloom, noise, flicker, vignette, chromatic, phosphor, warp, color_drift, artifacts_composite, ghosting, burn_in) with `Default` (all 1.0, ghosting/burn_in default 0.0)
 - `CrtRenderer` struct — holds `HashMap<ShaderKey, glow::Program>`, VAO/VBO, current state
 - `CrtRenderer::new(gl)` — compiles all 9 shader variants + sets up fullscreen quad geometry
 - `CrtRenderer::paint(gl, rect, native_tex)` — GL state save/restore, sets viewport, binds texture, sets all uniforms, draws 6-vertex fullscreen quad
@@ -513,9 +523,7 @@ Per the F1 dashboard estimate: ~5% (low), ~10% (medium), ~15% (high) of the targ
 
 ## 10. Future Work (post-1.0)
 
-- **Frame accumulator for ghosting + burn-in** — Multi-pass rendering with two ping-pong FBOs for frame-to-frame effects (ghosting: `acc = lerp(acc, frame, ghost_factor)`, burn-in: `acc = max(acc, frame)`). Requires persistent GPU state across frames.
-- **CRT presets dropdown** — Save/load named presets (e.g. "CRT-33: VGA Trinitron", "CRT-20: Worn Amiga 1084", "CRT-40: Ancient C64") that set platform + details + destruction + all 10 intensity sliders at once.
 - **Custom shader loading** — Load GLSL `.frag` files from disk to define new platforms.
 - **Per-channel convergence** — Fine-tune red/green/blue sub-pixel offsets independently.
-- **CRT curvature** — Real-time barrel distortion with configurable radius.
+- **CRT curvature slider** — Real-time barrel distortion with configurable radius.
 - **RCA/TV composite emulation** — RF modulator noise, ghosting from impedance mismatch.

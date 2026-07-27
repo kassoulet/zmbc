@@ -31,6 +31,28 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## Recently Landed (Audit Trail)
 
+- `[current]:` **Desktop player CRT shaders — ghosting, burn-in, settings panel, presets — shipped (2026-07-27):**
+  GPU-accelerated CRT post-processing for the desktop player (`zmbc-player/`)
+  is now fully implemented, including the previously-deferred frame accumulator
+  for ghosting and burn-in.
+
+  **Implementation:**
+  - `zmbc-player/src/crt.rs` (940 lines): `CrtRenderer` with 9 compiled GLSL
+    programs (3 platforms × 3 details), per-effect intensity sliders, 9 named
+    presets (3 per platform), full multi-pass pipeline for ghosting + burn-in
+  - `CRT_FRAGMENT` shader: geometry warp → chromatic aberration → bloom →
+    composite artifacts → colour drift → scanlines → phosphor mask → noise →
+    flicker → vignette (10 layers, gated by uniforms + `#define` compile flags)
+  - `BLEND_FRAGMENT` shader: 3 modes — ghost (mix), burn (max), composite
+  - Frame accumulator: ping-pong FBOs for ghost + burn, lazy initialisation,
+    auto-resize on dimension change, fallback to single-pass when effects are 0
+  - Keyboard shortcuts: C (cycle platform), X (cycle details), Z (cycle
+    destruction), V (settings panel), F1 (debug), Ctrl+D (GPU sparkline)
+
+  **Files:** `zmbc-player/src/crt.rs`, `zmbc-player/src/app.rs` (wiring),
+  `zmbc-player/src/ui.rs` (settings panel, OSD, debug dashboard, sparkline).
+  Cross-ref: `docs/spec/CRT_SHADERS.md`.
+
 - `[current]:` **Studio page shipped (2026-07-27):** Added `#/studio?url=...` route
   to the web player (`zmbc-web-player/src/studio.ts`). Features:
   - Metadata editing form (title, description, group, platform, type, release details)
@@ -690,11 +712,11 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 ## §A — Active in-repo work
 
-**Status:** 4 active open + 1 deferred post-1.0
+**Status:** 3 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
-record. Pick up , , , or any time, no external blockers.
+record. Pick up , , or any time, no external blockers.
 
 ### Desktop player: ffmpeg-backed general player (NOT FOR NOW)
 
@@ -828,7 +850,7 @@ footer,gop_block,metadata,reader,seekable,error}.rs` (updated), `zmbc-encoder/sr
 
 ### Desktop player CRT shaders — platform-specific emulation for MS-DOS, Amiga, C64
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] closed — Priority: Medium (shipped 2026-07-27)
 
 Implement GPU-accelerated CRT shader post-processing for the desktop player
 (`zmbc-player/`), giving an authentic retro-CRT viewing experience for
