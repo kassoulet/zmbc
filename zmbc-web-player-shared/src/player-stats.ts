@@ -22,8 +22,13 @@ export class PlayerStats {
   /** Rolling window of frame decode times (ms). */
   private decodeTimes: number[] = [];
 
+  /** Stored display aspect ratio (0x00=square, 0x01=4:3). */
+  private _displayAspectRatio: number = -1;
+
   // DOM elements for live stats
   private elFrame: HTMLElement;
+  private elViewport: HTMLElement;
+  private elAspectRatio: HTMLElement;
   private elRes: HTMLElement;
   private elDecode: HTMLElement;
   private elFps: HTMLElement;
@@ -36,6 +41,8 @@ export class PlayerStats {
     this.overlay.className = "stats-for-nerds";
     this.overlay.innerHTML = `
       <div class="stats-row"><span class="stats-label">Frame</span><span class="stats-value" id="stats-frame">-</span></div>
+      <div class="stats-row"><span class="stats-label">Viewport</span><span class="stats-value" id="stats-viewport">-</span></div>
+      <div class="stats-row"><span class="stats-label">Aspect</span><span class="stats-value" id="stats-aspect">-</span></div>
       <div class="stats-row"><span class="stats-label">Resolution</span><span class="stats-value" id="stats-res">-</span></div>
       <div class="stats-row"><span class="stats-label">Decode</span><span class="stats-value" id="stats-decode">-</span></div>
       <div class="stats-row"><span class="stats-label">FPS</span><span class="stats-value" id="stats-fps">-</span></div>
@@ -44,6 +51,8 @@ export class PlayerStats {
     this.container.appendChild(this.overlay);
 
     this.elFrame = this.overlay.querySelector("#stats-frame")!;
+    this.elViewport = this.overlay.querySelector("#stats-viewport")!;
+    this.elAspectRatio = this.overlay.querySelector("#stats-aspect")!;
     this.elRes = this.overlay.querySelector("#stats-res")!;
     this.elDecode = this.overlay.querySelector("#stats-decode")!;
     this.elFps = this.overlay.querySelector("#stats-fps")!;
@@ -68,6 +77,11 @@ export class PlayerStats {
       this.decodeTimes.shift();
     }
     this.updateDisplay(frameIndex, totalFrames, width, height);
+  }
+
+  /** Set the display aspect ratio value (0x00=square, 0x01=4:3). */
+  set displayAspectRatio(ratio: number) {
+    this._displayAspectRatio = ratio;
   }
 
   /** Toggle overlay visibility. */
@@ -104,6 +118,20 @@ export class PlayerStats {
 
   private updateDisplay(frameIndex: number, totalFrames: number,
                         width: number, height: number): void {
+    // Compute viewport dimensions from the #viewport element.
+    const viewport = document.getElementById("viewport");
+    const vpRect = viewport?.getBoundingClientRect();
+    const vpW = vpRect ? Math.round(vpRect.width) : 0;
+    const vpH = vpRect ? Math.round(vpRect.height) : 0;
+    this.elViewport.textContent = vpW > 0 && vpH > 0 ? `${vpW} × ${vpH} px` : "-";
+
+    // Display aspect ratio label
+    switch (this._displayAspectRatio) {
+      case 0x00: this.elAspectRatio.textContent = "1:1"; break;
+      case 0x01: this.elAspectRatio.textContent = "4:3"; break;
+      default: this.elAspectRatio.textContent = "-"; break;
+    }
+
     this.elFrame.textContent = `${frameIndex + 1} / ${totalFrames}`;
     this.elRes.textContent = `${width}×${height}`;
 

@@ -131,6 +131,7 @@ class WatchApp {
     await this.decoder.initWasm();
     this.header = await this.decoder.loadStreaming(this.url);
     this.stats = new PlayerStats({ parent: this.container });
+    this.stats.displayAspectRatio = this.header!.display_aspect_ratio;
     const fc = this.decoder.frameCount;
     const scrubber = getEl<HTMLInputElement>("scrubber");
     scrubber.max = String(fc > 0 ? fc - 1 : 0);
@@ -417,6 +418,15 @@ class WatchApp {
       }
     };
 
+    const aspectRatioLabel = (dar: any): string => {
+      dar = safeNum(dar);
+      switch (dar) {
+        case 0x00: return "1:1 (square pixels)";
+        case 0x01: return "4:3";
+        default: return `Unknown (0x${dar.toString(16)})`;
+      }
+    };
+
     const viewport = document.getElementById("viewport");
     const viewportRect = viewport?.getBoundingClientRect();
     const vpW = viewportRect ? Math.round(viewportRect.width) : 0;
@@ -431,6 +441,10 @@ class WatchApp {
         <div class="details-row">
           <span class="details-label">Framerate</span>
           <span class="details-value">${h.framerate_num} / ${h.framerate_den} (${(h.framerate_num / h.framerate_den).toFixed(4)} Hz)</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Aspect ratio</span>
+          <span class="details-value">${aspectRatioLabel(h.display_aspect_ratio)}</span>
         </div>
         <div class="details-row">
           <span class="details-label">Pixel format</span>

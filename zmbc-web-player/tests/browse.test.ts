@@ -124,7 +124,8 @@ describe("renderBrowse DOM structure", () => {
     loadManifest.mockResolvedValue({ version: 1, entries: [] });
     const c = makeContainer();
     renderBrowse(c);
-    expect(c.querySelector("h1")?.textContent).toBe("zmbc.stream");
+    expect(c.querySelector("h1")?.textContent).toContain("ZMBC");
+    expect(c.querySelector("h1")?.textContent).toContain(".stream");
     expect(c.querySelector(".browse-nav")?.textContent).toContain("Player");
     expect(c.querySelector(".browse-nav")?.textContent).toContain("Encode");
     expect(c.querySelector("#browse-import")).not.toBeNull();

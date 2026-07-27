@@ -672,7 +672,7 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
   const editBtn = document.createElement("button");
   editBtn.className = "card-edit";
   editBtn.title = "Edit metadata";
-  editBtn.setAttribute("aria-label", `Edit metadata for ${entry.title}`);
+  editBtn.setAttribute("aria-label", `Edit metadata for ${escapeHtml(entry.title)}`);
   editBtn.textContent = "✏️";
   editBtn.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -708,7 +708,7 @@ function makeLocalCard(video: StoredVideoSummary): HTMLElement {
   const editBtn = document.createElement("button");
   editBtn.className = "card-edit";
   editBtn.title = "Edit metadata";
-  editBtn.setAttribute("aria-label", `Edit metadata for ${video.title}`);
+  editBtn.setAttribute("aria-label", `Edit metadata for ${escapeHtml(video.title)}`);
   editBtn.textContent = "✏️";
   editBtn.addEventListener("click", (e) => {
     e.stopPropagation();

@@ -253,6 +253,7 @@ export class Player {
     const fc = this.decoder.frameCount;
     this.scrubber.max = String(fc > 0 ? fc - 1 : 0);
     this.scrubber.value = "0";
+    this.stats.displayAspectRatio = this.header.display_aspect_ratio;
     this.resInfo.textContent = `${this.header.width}×${this.header.height} | ${this.header.framerate_num}/${this.header.framerate_den} Hz (${(this.header.framerate_num / this.header.framerate_den).toFixed(4)} Hz) | ${fc} fr`;
     this.setStatus("Loaded");
     await this.showFrame(0);
