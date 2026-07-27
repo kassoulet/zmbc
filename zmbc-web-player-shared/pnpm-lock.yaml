@@ -8,9 +8,9 @@ importers:
 
   .:
     dependencies:
-      zmbc-server:
-        specifier: file:../zmbc-web-player-simple/pkg
-        version: file:../zmbc-web-player-simple/pkg
+      zmbc-decoder-wasm:
+        specifier: file:../zmbc-web-player/pkg
+        version: file:../zmbc-web-player/pkg
     devDependencies:
       jsdom:
         specifier: ^29.1.1
@@ -741,8 +741,8 @@ packages:
   xmlchars@2.2.0:
     resolution: {integrity: sha512-JZnDKK8B0RCDw84FNdDAIpZK+JuJw+s7Lz8nksI7SIuU3UXJJslUthsi+uWBUYOwPFwW7W7PRLRfUKpxjtjFCw==}
 
-  zmbc-server@file:../zmbc-web-player-simple/pkg:
-    resolution: {directory: ../zmbc-web-player-simple/pkg, type: directory}
+  zmbc-decoder-wasm@file:../zmbc-web-player/pkg:
+    resolution: {directory: ../zmbc-web-player/pkg, type: directory}
 
 snapshots:
 
@@ -1299,4 +1299,4 @@ snapshots:
 
   xmlchars@2.2.0: {}
 
-  zmbc-server@file:../zmbc-web-player-simple/pkg: {}
+  zmbc-decoder-wasm@file:../zmbc-web-player/pkg: {}
