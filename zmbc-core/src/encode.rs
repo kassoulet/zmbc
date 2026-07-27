@@ -92,24 +92,27 @@ pub fn planarize_pixels(src: &[u8], bppb: usize) -> Vec<u8> {
     let (r_plane, rest) = planes.split_at_mut(n);
     let (g_plane, b_plane) = rest.split_at_mut(n);
     if bppb == 3 {
-        for (i, chunk) in src.chunks_exact(3).enumerate() {
+        let chunks = src.chunks_exact(3);
+        for ((chunk, r), (g, b)) in chunks.zip(r_plane).zip(g_plane.iter_mut().zip(b_plane)) {
             let chunk_arr: &[u8; 3] = chunk.try_into().unwrap();
-            r_plane[i] = chunk_arr[2]; // R
-            g_plane[i] = chunk_arr[1]; // G
-            b_plane[i] = chunk_arr[0]; // B
+            *r = chunk_arr[2]; // R
+            *g = chunk_arr[1]; // G
+            *b = chunk_arr[0]; // B
         }
     } else if bppb == 4 {
-        for (i, chunk) in src.chunks_exact(4).enumerate() {
+        let chunks = src.chunks_exact(4);
+        for ((chunk, r), (g, b)) in chunks.zip(r_plane).zip(g_plane.iter_mut().zip(b_plane)) {
             let chunk_arr: &[u8; 4] = chunk.try_into().unwrap();
-            r_plane[i] = chunk_arr[2]; // R
-            g_plane[i] = chunk_arr[1]; // G
-            b_plane[i] = chunk_arr[0]; // B
+            *r = chunk_arr[2]; // R
+            *g = chunk_arr[1]; // G
+            *b = chunk_arr[0]; // B
         }
     } else {
-        for (i, chunk) in src.chunks_exact(bppb).enumerate() {
-            r_plane[i] = chunk[2]; // R
-            g_plane[i] = chunk[1]; // G
-            b_plane[i] = chunk[0]; // B
+        let chunks = src.chunks_exact(bppb);
+        for ((chunk, r), (g, b)) in chunks.zip(r_plane).zip(g_plane.iter_mut().zip(b_plane)) {
+            *r = chunk[2]; // R
+            *g = chunk[1]; // G
+            *b = chunk[0]; // B
         }
     }
     planes
@@ -119,12 +122,17 @@ pub fn planarize_pixels(src: &[u8], bppb: usize) -> Vec<u8> {
 /// filtered[0] = raw[0]; filtered[i] = raw[i] − raw[i−1] (wrapping u8).
 /// Optimized by Bolt: Uses `chunks_exact_mut` to partition the plane
 /// into exact row slices, completely eliminating any indexing bounds checks on slice boundaries.
+#[allow(clippy::needless_range_loop)]
 pub fn sub_filter_plane(plane: &mut [u8], width: usize, height: usize) {
     for row_slice in plane.chunks_exact_mut(width).take(height) {
-        for i in (1..width).rev() {
-            row_slice[i] = row_slice[i].wrapping_sub(row_slice[i - 1]);
+        if width > 1 {
+            let mut prev = row_slice[0];
+            for i in 1..width {
+                let curr = row_slice[i];
+                row_slice[i] = curr.wrapping_sub(prev);
+                prev = curr;
+            }
         }
-        // row_slice[0] stays unchanged.
     }
 }
 
