@@ -17,7 +17,7 @@ export default defineConfig({
     target: "es2022",
   },
   optimizeDeps: {
-    exclude: ["zmbc-decoder-wasm", "zmbc-web-encoder"],
+    exclude: ["zmbc-decoder-wasm", "zmbc-web-encoder", "zmbc-web-player-shared"],
   },
   server: {
     proxy: {
@@ -45,6 +45,12 @@ export default defineConfig({
       "zmbc-web-encoder": useDevEncoderWasm
         ? path.resolve(__dirname, "pkg-encoder-dev", "zmbc_web_encoder.js")
         : path.resolve(__dirname, "pkg-encoder", "zmbc_web_encoder.js"),
+      "zmbc-web-player-shared": path.resolve(
+        __dirname,
+        "..",
+        "zmbc-web-player-shared",
+        "src",
+      ),
     },
   },
   test: {
