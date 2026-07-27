@@ -36,7 +36,13 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <button id="play" class="control-btn" title="Play/Pause (Space)" aria-label="Play video">▶ Play</button>
         <button id="prev" class="control-btn" title="Previous frame (Left Arrow)" aria-label="Previous frame">◀</button>
         <button id="next" class="control-btn" title="Next frame (Right Arrow)" aria-label="Next frame">▶</button>
-        <input type="range" id="scrubber" min="0" max="0" value="0" class="scrubber">
+        <div class="scrubber-wrapper" id="scrubber-wrapper">
+          <input type="range" id="scrubber" min="0" max="0" value="0" class="scrubber">
+          <div class="scrubber-preview" id="scrubber-preview" style="display:none">
+            <canvas id="scrubber-preview-canvas"></canvas>
+            <span id="scrubber-preview-label" class="scrubber-preview-label">Frame 0</span>
+          </div>
+        </div>
         <span id="info" class="frame-info">Frame 0 / 0</span>
         <button id="btn-info" class="control-btn" title="Video details (F1)" aria-label="Show video details">ℹ️</button>
         <button id="btn-stats" class="control-btn" title="Stats for nerds (Ctrl+D)" aria-label="Toggle decode stats">📊</button>
@@ -64,9 +70,11 @@ export function renderWatch(container: HTMLElement, url: string): void {
   document.getElementById("back")!.addEventListener("click", () => navigate("/"));
 
   // Clean up any previous WatchApp instance before creating a new one.
-  let prevApp = (container as any).__watchApp as WatchApp | undefined;
-  if (prevApp) {
-    prevApp.destroy();
+  // Uses the `__watchCleanup` callback (main.ts route handler calls it for
+  // route-navigation cleanup; this handles same-route re-entry, e.g. user
+  // clicks from one watch URL to another without going through the router).
+  if ((container as any).__watchCleanup) {
+    (container as any).__watchCleanup();
   }
 
   const canvas = document.getElementById("canvas") as HTMLCanvasElement;
@@ -77,7 +85,7 @@ export function renderWatch(container: HTMLElement, url: string): void {
   );
   const decoder = new Decoder(decodeWorker);
   const app = new WatchApp(decoder, renderer, url, container, true);
-  (container as any).__watchApp = app;
+  (container as any).__watchCleanup = () => app.destroy();
   app.init().catch((e) => setStatus(`Error: ${e.message}`));
 }
 
@@ -95,6 +103,9 @@ class WatchApp {
    *  (`_cumulativeFrameCount`, `_currentBlockIndex`, `_frameQueue`).
    *  When set, `loop()` skips the frame and tries again next cycle. */
   private _decodingFrame = false;
+
+  /** Debounce timer for scrubber preview decode. */
+  private _previewTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Public so renderWatch can access it for debug / stats cleanup. */
   stats: PlayerStats | null = null;
@@ -175,6 +186,69 @@ class WatchApp {
     // Details overlay toggle (button + F1)
     const btnInfo = getEl<HTMLButtonElement>("btn-info");
     btnInfo.addEventListener("click", () => this.toggleDetails());
+
+    // Scrubber preview — YouTube-style thumbnail on hover
+    const scrubberWrapper = document.getElementById("scrubber-wrapper");
+    if (scrubberWrapper) {
+      const preview = document.getElementById("scrubber-preview") as HTMLElement;
+      const previewCanvas = document.getElementById("scrubber-preview-canvas") as HTMLCanvasElement;
+      const previewLabel = document.getElementById("scrubber-preview-label") as HTMLElement;
+      const pctx = previewCanvas.getContext("2d");
+
+      scrubberWrapper.addEventListener("mouseenter", () => {
+        preview.style.display = "block";
+      });
+
+      scrubberWrapper.addEventListener("mousemove", (e) => {
+        const rect = scrubberWrapper.getBoundingClientRect();
+        const fraction = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const fc = this.decoder.frameCount;
+        const frame = Math.round(fraction * (fc - 1));
+
+        // Position the preview centred above the cursor.
+        preview.style.left = `${fraction * 100}%`;
+        previewLabel.textContent = `Frame ${frame + 1}`;
+
+        // Debounce decode — only fire after 40 ms of stationary hover.
+        if (this._previewTimer) clearTimeout(this._previewTimer);
+        this._previewTimer = setTimeout(async () => {
+          if (!this.header || !pctx) return;
+          try {
+            const dec = await this.decoder.decodeFrameAt(frame);
+            // If the timer was cleared while decoding, discard.
+            if (!this._previewTimer) return;
+
+            const previewW = 160;
+            const previewH = Math.round(dec.height * (previewW / dec.width));
+            previewCanvas.width = previewW;
+            previewCanvas.height = previewH;
+
+            // Render at full res, then scale down to preview size.
+            const tempC = document.createElement("canvas");
+            tempC.width = dec.width;
+            tempC.height = dec.height;
+            const tempCtx = tempC.getContext("2d")!;
+            const imgData = new ImageData(
+              new Uint8ClampedArray(dec.pixels),
+              dec.width,
+              dec.height,
+            );
+            tempCtx.putImageData(imgData, 0, 0);
+            pctx.drawImage(tempC, 0, 0, previewW, previewH);
+          } catch {
+            // Ignore decode errors (seek during playback, etc.).
+          }
+        }, 40);
+      });
+
+      scrubberWrapper.addEventListener("mouseleave", () => {
+        preview.style.display = "none";
+        if (this._previewTimer) {
+          clearTimeout(this._previewTimer);
+          this._previewTimer = null;
+        }
+      });
+    }
 
     // Stats overlay toggle (button)
     const btnStats = getEl<HTMLButtonElement>("btn-stats");
@@ -343,6 +417,11 @@ class WatchApp {
       }
     };
 
+    const viewport = document.getElementById("viewport");
+    const viewportRect = viewport?.getBoundingClientRect();
+    const vpW = viewportRect ? Math.round(viewportRect.width) : 0;
+    const vpH = viewportRect ? Math.round(viewportRect.height) : 0;
+
     el.innerHTML = `
       <div class="details-section">
         <div class="details-row">
@@ -382,6 +461,10 @@ class WatchApp {
           <span class="details-value">${this.hasWorker ? "Web Worker" : "Main thread"}</span>
         </div>
         <div class="details-row">
+          <span class="details-label">Viewport</span>
+          <span class="details-value">${vpW} × ${vpH} px</span>
+        </div>
+        <div class="details-row">
           <span class="details-label">GOP Width</span>
           <span class="details-value">${dimW} px</span>
         </div>
@@ -409,6 +492,11 @@ class WatchApp {
   destroy(): void {
     this.playing = false;
     cancelAnimationFrame(this.animId);
+    this.audio.close();
+    if (this._previewTimer) {
+      clearTimeout(this._previewTimer);
+      this._previewTimer = null;
+    }
     this.stats?.destroy();
     this.stats = null;
   }

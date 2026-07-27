@@ -72,6 +72,10 @@ export interface ManifestEntry {
   ranked?: number;
   /** Popularity score (Pouët vote average, 0-10). */
   popularity?: number;
+  /** If true, this entry appears in the featured hero section at the top
+   *  of the browse page. Featured entries get larger cards with a
+   *  horizontal-scroll hero layout. */
+  featured?: boolean;
 }
 
 export interface Manifest {

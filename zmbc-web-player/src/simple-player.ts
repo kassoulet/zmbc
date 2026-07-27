@@ -619,6 +619,7 @@ export class Player {
   destroy(): void {
     this.playing = false;
     cancelAnimationFrame(this.animId);
+    this.audio.close();
     this.stats?.destroy();
     this.stats = null as any;
     document.removeEventListener("keydown", this.boundKeydown);

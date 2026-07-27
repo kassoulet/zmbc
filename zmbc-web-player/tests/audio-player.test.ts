@@ -1,0 +1,338 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * Unit tests for AudioPlayer — sequential-playback optimization, cache
+ * behaviour, and cleanup.
+ *
+ * The Web Audio API (AudioContext, AudioBufferSourceNode, AudioBuffer)
+ * is mocked via vi.stubGlobal so tests can verify call counts without
+ * needing a real browser audio stack.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { AudioPlayer } from "zmbc-web-player-shared/audio";
+
+// ── Mock Web Audio API types ───────────────────────────────────────────
+
+class MockAudioBufferSourceNode {
+  buffer: AudioBuffer | null = null;
+  connect = vi.fn().mockReturnThis();
+  start = vi.fn();
+  stop = vi.fn();
+}
+
+class MockAudioBuffer {
+  duration = 1;
+  numberOfChannels = 2;
+  sampleRate = 44100;
+  getChannelData() {
+    return new Float32Array(0);
+  }
+}
+
+/** All sources created by the mock AudioContext, indexed in creation order. */
+let createdSources: MockAudioBufferSourceNode[] = [];
+
+class MockAudioContext {
+  state: AudioContextState = "running";
+  currentTime = 0;
+  destination = {};
+  createBufferSource = vi.fn(() => {
+    const src = new MockAudioBufferSourceNode();
+    createdSources.push(src);
+    return src as unknown as AudioBufferSourceNode;
+  });
+  decodeAudioData = vi.fn(
+    (_buf: ArrayBuffer): Promise<AudioBuffer> =>
+      Promise.resolve(new MockAudioBuffer() as unknown as AudioBuffer),
+  );
+  resume = vi.fn();
+  close = vi.fn();
+}
+
+let audioCtx: MockAudioContext;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  createdSources = [];
+  audioCtx = new MockAudioContext();
+  // Use a regular function (not arrow) so `new AudioContext()` works —
+  // arrow functions are not constructors in JavaScript.
+  vi.stubGlobal("AudioContext", vi.fn(function () { return audioCtx as unknown as AudioContext; }));
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+/** Flush the microtask queue. Use this after calling `play()` to let the
+ *  async `decodeAudioData().then(...)` callback fire. */
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Constructor / close
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("AudioPlayer constructor / close", () => {
+  it("close() cleans up all internal state without throwing", () => {
+    const p = new AudioPlayer();
+    expect(() => p.close()).not.toThrow();
+    // Can be called multiple times (idempotent).
+    expect(() => p.close()).not.toThrow();
+  });
+
+  it("close() after play() calls AudioContext.close()", () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array([0x66, 0x4C, 0x61, 0x43]); // "fLaC"
+    // Call play to create AudioContext
+    p.play(bytes);
+    p.close();
+    expect(audioCtx.close).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// First play()
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("first play() call", () => {
+  it("creates AudioContext lazily on first play", () => {
+    const p = new AudioPlayer();
+    expect((p as any).ctx).toBeNull();
+    const bytes = new Uint8Array(10);
+    p.play(bytes);
+    // AudioContext should be created by ensureCtx()
+    expect((audioCtx as any).state).toBe("running");
+  });
+
+  it("calls decodeAudioData with the provided bytes", () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+    p.play(bytes);
+    expect(audioCtx.decodeAudioData).toHaveBeenCalledTimes(1);
+  });
+
+  it("sets the playing key early to prevent redundant async decodes", async () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+
+    // First play: synchronous, starts async decodeAudioData.
+    // _playingKey is set BEFORE decodeAudioData is called.
+    p.play(bytes);
+    expect(audioCtx.decodeAudioData).toHaveBeenCalledTimes(1);
+
+    // Let the first async decode complete (creates the source).
+    await flushMicrotasks();
+
+    // Second play with same bytes within 50ms:
+    // Should return early WITHOUT calling decodeAudioData again.
+    p.play(bytes);
+    expect(audioCtx.decodeAudioData).toHaveBeenCalledTimes(1);
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+  });
+
+  it("creates an AudioBufferSourceNode after async decode completes", async () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+    p.play(bytes);
+    expect(audioCtx.createBufferSource).not.toHaveBeenCalled();
+
+    await flushMicrotasks();
+
+    // After the microtask queue is drained, playBuffer() should have been called.
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+    expect(createdSources[0].start).toHaveBeenCalledWith(0, 0);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Sequential-playback optimization
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("sequential-playback optimization", () => {
+  it("skips source restart when same bytes called within 50ms", async () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+
+    // First play: start async decode.
+    p.play(bytes);
+    await flushMicrotasks();
+    // Now the source should be playing (created by playBuffer).
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+
+    // Second play with same bytes at the same fake time (gap = 0ms < 50ms).
+    p.play(bytes);
+
+    // Should NOT have created a new source (early-return).
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+    // Should NOT have called decodeAudioData again (cache hit + early-return).
+    expect(audioCtx.decodeAudioData).toHaveBeenCalledTimes(1);
+    // The original source should NOT have been stopped.
+    expect(createdSources[0].stop).not.toHaveBeenCalled();
+  });
+
+  it("does not restart source when gap is < 50ms (e.g. 16ms = 60fps)", async () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+
+    p.play(bytes);
+    await flushMicrotasks();
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+
+    // Advance fake clock by 16ms (≈ 60fps frame interval).
+    vi.advanceTimersByTime(16);
+
+    p.play(bytes);
+
+    // Should still early-return (16ms < 50ms).
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+    expect(audioCtx.decodeAudioData).toHaveBeenCalledTimes(1);
+    expect(createdSources[0].stop).not.toHaveBeenCalled();
+  });
+
+  it("restarts source when same bytes called after >= 50ms gap (seek within GOP)", async () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+
+    p.play(bytes);
+    await flushMicrotasks();
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+
+    // Advance fake clock by 100ms (well beyond 50ms threshold).
+    vi.advanceTimersByTime(100);
+
+    p.play(bytes);
+
+    // Should have created a NEW source (seek restart).
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(2);
+    // Should NOT have called decodeAudioData again (cache hit).
+    expect(audioCtx.decodeAudioData).toHaveBeenCalledTimes(1);
+    // The OLD source should have been stopped.
+    expect(createdSources[0].stop).toHaveBeenCalledTimes(1);
+    // The NEW source should start from the new offset.
+    expect(createdSources[1].start).toHaveBeenCalledWith(0, 0);
+  });
+
+  it("uses seek offset when restarting after >= 50ms gap", async () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+
+    p.play(bytes, 0);
+    await flushMicrotasks();
+    expect(createdSources[0].start).toHaveBeenCalledWith(0, 0);
+
+    // Advance 100ms (seek gap).
+    vi.advanceTimersByTime(100);
+
+    const seekOffset = 2.5; // seconds into the GOP
+    p.play(bytes, seekOffset);
+
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(2);
+    expect(createdSources[1].start).toHaveBeenCalledWith(0, seekOffset);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// GOP change (different audio bytes)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("GOP change (different audio bytes)", () => {
+  it("restarts source with new bytes even within 50ms window", async () => {
+    const p = new AudioPlayer();
+    const gop1Bytes = new Uint8Array(10);
+    const gop2Bytes = new Uint8Array(20);
+
+    p.play(gop1Bytes);
+    await flushMicrotasks();
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+
+    // Same fake time (gap = 0ms < 50ms), but different bytes = new GOP.
+    p.play(gop2Bytes);
+    // Await the async decode so the new source is created.
+    await flushMicrotasks();
+
+    // Should have created a new source (GOP changed).
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(2);
+    // Should have called decodeAudioData for the new GOP.
+    expect(audioCtx.decodeAudioData).toHaveBeenCalledTimes(2);
+    // Old source should be stopped.
+    expect(createdSources[0].stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-uses cached buffer when GOP bytes match a previously decoded GOP", async () => {
+    const p = new AudioPlayer();
+    const gop1Bytes = new Uint8Array(10);
+
+    // Play GOP 1 → async decode → cache.
+    p.play(gop1Bytes);
+    await flushMicrotasks();
+    expect(audioCtx.decodeAudioData).toHaveBeenCalledTimes(1);
+
+    // Advance clock beyond 50ms so we don't early-return.
+    vi.advanceTimersByTime(100);
+
+    // Play GOP 1 again → should hit cache, NOT call decodeAudioData.
+    p.play(gop1Bytes);
+    await flushMicrotasks();
+
+    expect(audioCtx.decodeAudioData).toHaveBeenCalledTimes(1); // no new decode
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(2); // new source
+    expect(createdSources[1].start).toHaveBeenCalledWith(0, 0);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// AudioContext suspended
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("AudioContext suspended", () => {
+  it("calls resume() when context is suspended before early-return check", async () => {
+    audioCtx.state = "suspended";
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+
+    p.play(bytes);
+    expect(audioCtx.resume).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Edge cases
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("edge cases", () => {
+  it("play then close then play again re-creates AudioContext", async () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+
+    p.play(bytes);
+    await flushMicrotasks();
+    p.close();
+    expect(audioCtx.close).toHaveBeenCalledTimes(1);
+
+    // Stub a fresh AudioContext for the second play.
+    const audioCtx2 = new MockAudioContext();
+    vi.stubGlobal(
+      "AudioContext",
+      vi.fn(function () { return audioCtx2 as unknown as AudioContext; }),
+    );
+
+    const bytes2 = new Uint8Array(20);
+    p.play(bytes2);
+    await flushMicrotasks();
+
+    // After close+re-play, a new AudioContext should be created.
+    expect(audioCtx2.decodeAudioData).toHaveBeenCalledTimes(1);
+    expect(audioCtx2.createBufferSource).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles empty Uint8Array gracefully", () => {
+    const p = new AudioPlayer();
+    const empty = new Uint8Array(0);
+    expect(() => p.play(empty)).not.toThrow();
+  });
+});

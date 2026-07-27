@@ -115,8 +115,14 @@ export function renderBrowse(container: HTMLElement): void {
   _filterState = { query: "", platforms: [], types: [], groups: [] };
 
   // Stash the cleanup function so the router can call it when
-  // navigating away (prevents blob URL leaks on browse → watch).
-  (container as any).__browseCleanup = revokeAllBlobUrls;
+  // navigating away (prevents blob URL leaks and stops featured auto-advance).
+  (container as any).__browseCleanup = () => {
+    revokeAllBlobUrls();
+    if (_featuredInterval) {
+      clearInterval(_featuredInterval);
+      _featuredInterval = null;
+    }
+  };
 
   container.innerHTML = `
     <div class="browse">
@@ -143,6 +149,9 @@ export function renderBrowse(container: HTMLElement): void {
                  class="file-input" aria-label="Import .zmbc files" />
         </div>
       </div>
+
+      <!-- ── Featured hero section ── -->
+      <div class="featured-section" id="featured-section"></div>
 
       <!-- ── Filter bar ── -->
       <div class="filter-bar" id="filter-bar">
@@ -194,6 +203,7 @@ export function renderBrowse(container: HTMLElement): void {
   `;
 
   const grid = document.getElementById("grid")!;
+  const featuredContainer = document.getElementById("featured-section");
   bindImport(container);
 
   Promise.all([
@@ -202,7 +212,11 @@ export function renderBrowse(container: HTMLElement): void {
   ])
     .then(([manifest, localVideos]) => {
       applyHeader(manifest.title, manifest.description);
-      // Build all cards (including hidden ones for data storage).
+
+      // Separate featured entries.
+      const featuredEntries = manifest.entries.filter((e) => e.featured);
+
+      // Build all cards.
       const allEntries: { card: HTMLElement; entry: ManifestEntry | StoredVideoSummary }[] = [];
       for (const entry of manifest.entries) {
         allEntries.push({ card: makeManifestCard(entry), entry });
@@ -214,6 +228,13 @@ export function renderBrowse(container: HTMLElement): void {
       if (allEntries.length === 0) {
         grid.innerHTML = renderEmpty();
         return;
+      }
+
+      // Render featured hero section if there are featured entries.
+      if (featuredContainer && featuredEntries.length > 0) {
+        renderFeaturedSection(featuredContainer, featuredEntries);
+      } else if (featuredContainer) {
+        featuredContainer.style.display = "none";
       }
 
       // Store all entries on the grid for filtering.
@@ -229,6 +250,141 @@ export function renderBrowse(container: HTMLElement): void {
     .catch((err) => {
       grid.innerHTML = renderError(err);
     });
+}
+
+// ── Featured hero section ────────────────────────────────────────────────
+
+let _featuredInterval: ReturnType<typeof setInterval> | null = null;
+
+function renderFeaturedSection(
+  container: HTMLElement,
+  entries: ManifestEntry[],
+): void {
+  // Clear any previous auto-advance timer.
+  if (_featuredInterval) {
+    clearInterval(_featuredInterval);
+    _featuredInterval = null;
+  }
+
+  container.style.display = "block";
+
+  // Build track HTML: each featured entry is a slide.
+  const slidesHtml = entries.map((entry, idx) => {
+    const thumbStyle = entry.thumbnail
+      ? `background-image: url("${encodeURI(entry.thumbnail)}");`
+      : "";
+    const badges: string[] = [];
+    if (entry.platform) badges.push(entry.platform);
+    if (entry.type) badges.push(entry.type);
+    if (entry.group) badges.push(entry.group);
+    const badgesHtml = badges.length
+      ? `<div class="featured-badges">${badges.map((b) => `<span>${escapeHtml(b)}</span>`).join("")}</div>`
+      : "";
+    const ratingHtml = entry.popularity
+      ? `<span class="featured-rating">★ ${entry.popularity.toFixed(1)}</span>`
+      : "";
+    return `<div class="featured-slide" data-url="${escapeHtml(entry.url)}" data-index="${idx}" role="button" tabindex="0">
+      <div class="featured-slide-bg" style="${thumbStyle}"></div>
+      <div class="featured-slide-overlay">
+        <div class="featured-slide-content">
+          ${badgesHtml}
+          <h2 class="featured-slide-title">${escapeHtml(entry.title)}</h2>
+          ${entry.description ? `<p class="featured-slide-desc">${escapeHtml(entry.description)}</p>` : ""}
+          <div class="featured-slide-meta">
+            ${ratingHtml}
+            <span class="featured-meta-text">${formatMeta(entry)}</span>
+          </div>
+        </div>
+      </div>
+      ${idx === 0 ? '<div class="featured-indicator featured-indicator-active"></div>' : '<div class="featured-indicator"></div>'}
+    </div>`;
+  }).join("");
+
+  // Dots navigation.
+  const dotsHtml = entries.map((_, idx) =>
+    `<button class="featured-dot${idx === 0 ? " active" : ""}" data-index="${idx}" aria-label="Go to slide ${idx + 1}"></button>`
+  ).join("");
+
+  container.innerHTML = `
+    <div class="featured-container">
+      <div class="featured-header">
+        <h2 class="featured-heading">⭐ Featured</h2>
+        <div class="featured-dots">${dotsHtml}</div>
+      </div>
+      <div class="featured-track-wrapper">
+        <button class="featured-arrow featured-arrow-prev" aria-label="Previous featured">◀</button>
+        <div class="featured-track" id="featured-track">
+          ${slidesHtml}
+        </div>
+        <button class="featured-arrow featured-arrow-next" aria-label="Next featured">▶</button>
+      </div>
+    </div>
+  `;
+
+  // Bind navigation.
+  const track = container.querySelector(".featured-track") as HTMLElement;
+  const slides = track.querySelectorAll(".featured-slide");
+  const dots = container.querySelectorAll(".featured-dot");
+  const prevBtn = container.querySelector(".featured-arrow-prev") as HTMLButtonElement;
+  const nextBtn = container.querySelector(".featured-arrow-next") as HTMLButtonElement;
+
+  let currentIndex = 0;
+
+  function goToSlide(index: number): void {
+    if (index < 0) index = slides.length - 1;
+    if (index >= slides.length) index = 0;
+    currentIndex = index;
+    track.style.transform = `translateX(-${currentIndex * 100}%)`;
+    dots.forEach((d, i) => d.classList.toggle("active", i === currentIndex));
+  }
+
+  // Click slide to watch.
+  slides.forEach((slide) => {
+    const url = (slide as HTMLElement).dataset.url;
+    slide.addEventListener("click", () => {
+      if (url) navigate(`/watch?url=${encodeURIComponent(url)}`);
+    });
+    slide.addEventListener("keydown", (e: Event) => {
+      const ke = e as KeyboardEvent;
+      if (ke.key === "Enter" || ke.key === " ") {
+        ke.preventDefault();
+        if (url) navigate(`/watch?url=${encodeURIComponent(url)}`);
+      }
+    });
+  });
+
+  prevBtn.addEventListener("click", () => goToSlide(currentIndex - 1));
+  nextBtn.addEventListener("click", () => goToSlide(currentIndex + 1));
+  dots.forEach((dot) => {
+    dot.addEventListener("click", () => {
+      goToSlide(parseInt((dot as HTMLElement).dataset.index || "0", 10));
+    });
+  });
+
+  // Keyboard arrow navigation when track is focused.
+  track.addEventListener("keydown", (e: Event) => {
+    const ke = e as KeyboardEvent;
+    if (ke.key === "ArrowLeft") { ke.preventDefault(); goToSlide(currentIndex - 1); }
+    if (ke.key === "ArrowRight") { ke.preventDefault(); goToSlide(currentIndex + 1); }
+  });
+
+  // Auto-advance only when hovering. No autoplay on idle — the carousel
+  // stays still until the user interacts with it (arrows, dots, keyboard,
+  // or hovering over the track).
+  container.addEventListener("mouseenter", () => {
+    if (!_featuredInterval) {
+      _featuredInterval = setInterval(() => goToSlide(currentIndex + 1), 6000);
+    }
+  });
+  container.addEventListener("mouseleave", () => {
+    if (_featuredInterval) {
+      clearInterval(_featuredInterval);
+      _featuredInterval = null;
+    }
+  });
+
+  // Arrow/dot clicks are one-shot — go to slide and stay there.
+  // No auto-advance resumes after manual interaction.
 }
 
 // ── Filter logic ───────────────────────────────────────────────────────

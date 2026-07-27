@@ -502,6 +502,11 @@ class AppState:
         }
         if thumbnail:
             entry["thumbnail"] = thumbnail
+        # Mark as featured for top-rated productions (popularity on 0-1 scale
+        # from Pouët vote averages, normalized to 1.0 max).
+        pop = pouet_meta.get("popularity")
+        if pop is not None and pop >= 0.8:
+            entry["featured"] = True
         return {k: v for k, v in entry.items() if v is not None}
 
     def _find_thumbnail(self, output_path: Path) -> Optional[str]:
@@ -2446,6 +2451,8 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                     entry["releaseDate"] = pouet_meta["release_date"]
                 if pouet_meta.get("popularity"):
                     entry["popularity"] = pouet_meta["popularity"]
+                    if pouet_meta["popularity"] >= 0.8:
+                        entry["featured"] = True
                 if pouet_meta.get("release_party"):
                     entry["releaseParty"] = pouet_meta["release_party"]
                 if pouet_meta.get("compo"):

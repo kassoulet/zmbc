@@ -88,9 +88,10 @@ function destroySimplePlayer(): void {
 
 router.onRoute((path, query) => {
   destroySimplePlayer();
-  // Call cleanup for any view that registered one (browse, studio).
+  // Call cleanup for any view that registered one (browse, studio, watch).
   if ((root as any).__browseCleanup) (root as any).__browseCleanup();
   if ((root as any).__studioCleanup) (root as any).__studioCleanup();
+  if ((root as any).__watchCleanup) (root as any).__watchCleanup();
   root.innerHTML = "";
   root.className = "";
   if (path === "/watch") {
