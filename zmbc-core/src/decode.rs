@@ -113,31 +113,25 @@ pub fn deplanarize_pixels_into(planes: &[u8], n: usize, bppb: usize, dest: &mut 
     let b_plane = &b_plane[..n];
 
     if bppb == 3 {
-        for (i, chunk) in dest[..n * 3].chunks_exact_mut(3).enumerate() {
+        let chunks = dest[..n * 3].chunks_exact_mut(3);
+        for ((chunk, &r), (&g, &b)) in chunks.zip(r_plane).zip(g_plane.iter().zip(b_plane)) {
             let chunk_arr: &mut [u8; 3] = chunk.try_into().unwrap();
-            let r = r_plane[i];
-            let g = g_plane[i];
-            let b = b_plane[i];
             chunk_arr[0] = b;
             chunk_arr[1] = g;
             chunk_arr[2] = r;
         }
     } else if bppb == 4 {
-        for (i, chunk) in dest[..n * 4].chunks_exact_mut(4).enumerate() {
+        let chunks = dest[..n * 4].chunks_exact_mut(4);
+        for ((chunk, &r), (&g, &b)) in chunks.zip(r_plane).zip(g_plane.iter().zip(b_plane)) {
             let chunk_arr: &mut [u8; 4] = chunk.try_into().unwrap();
-            let r = r_plane[i];
-            let g = g_plane[i];
-            let b = b_plane[i];
             chunk_arr[0] = b;
             chunk_arr[1] = g;
             chunk_arr[2] = r;
             chunk_arr[3] = 0;
         }
     } else {
-        for (i, chunk) in dest[..n * bppb].chunks_exact_mut(bppb).enumerate() {
-            let r = r_plane[i];
-            let g = g_plane[i];
-            let b = b_plane[i];
+        let chunks = dest[..n * bppb].chunks_exact_mut(bppb);
+        for ((chunk, &r), (&g, &b)) in chunks.zip(r_plane).zip(g_plane.iter().zip(b_plane)) {
             chunk[0] = b;
             chunk[1] = g;
             chunk[2] = r;
