@@ -204,10 +204,8 @@ impl GopCache {
         if next_unit >= frames.len() {
             return;
         }
-        // Only prefetch GOP blocks — Frame blocks are cheap to decode inline.
-        let zmbc_core::ContainerBlock::Gop(g) = &frames[next_unit] else {
-            return;
-        };
+        // Only prefetch GOP blocks.
+        let zmbc_core::ContainerBlock::Gop(g) = &frames[next_unit];
         let n_minus_one = (g.frame_count as u32).saturating_sub(1);
         let payload = g.video.gop_video_payload.clone();
         let uncompressed = g.video.gop_video_uncompressed;

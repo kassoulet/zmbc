@@ -22,8 +22,10 @@ export interface StoredVideo {
   tags: string[];
   /** The raw .zmbc file bytes. */
   zmbcBlob: Blob;
-  /** Optional PNG thumbnail blob (generated from keyframe). */
+  /** Optional thumbnail blob (generated from keyframe, PNG or AVIF). */
   thumbnailBlob: Blob | null;
+  /** MIME type of the thumbnail blob ("image/png", "image/avif", or ""). */
+  thumbnailMime: string;
   /** ISO-8601 timestamp of when the video was added. */
   addedAt: string;
   /** Byte length of the .zmbc blob. */
@@ -48,6 +50,8 @@ export interface StoredVideoSummary {
   tags: string[];
   addedAt: string;
   fileSize: number;
+  /** MIME type of the thumbnail blob ("image/png", "image/avif", or ""). */
+  thumbnailMime: string;
   width: number;
   height: number;
   frameCount: number;
@@ -134,6 +138,7 @@ export async function listVideos(): Promise<StoredVideoSummary[]> {
           pixelFormat: v.pixelFormat,
           compression: v.compression,
           audioCodec: v.audioCodec,
+          thumbnailMime: v.thumbnailMime,
         })
       );
       resolve(summaries);

@@ -3,7 +3,7 @@
 //!
 //! Called by `streaming::run_encode_from_video` (the only `--from-video`
 //! path; see streaming-only encode-path consolidation) via its worker
-//! thread pool. The legacy `--input` mode-1 deep re-encode path
+//! thread pool. The `--input` deep re-encode path
 //! ([`pack::write_zmbc_reencode`]) inlines the same per-GOP encoding
 //! logic instead of calling this helper, so it stays in lockstep whenever
 //! `ZmbzEncoder::encode_gop_atomic_video` or `splice_gop_atomic_audio`

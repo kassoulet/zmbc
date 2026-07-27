@@ -38,3 +38,16 @@ zmbc-web-player/pkg-dev/
 zmbc-web-player/pkg-encoder/
 zmbc-web-player/pkg-encoder-dev/
 zmbc-web-player-shared/package-lock.json
+
+# ── Generated test fixtures and artifacts ──────────────────────────────────
+fixture.zmbc
+minimal.avi
+data/
+test-results/
+zmbc-web-player/test-results/
+zmbc-inspect/inspect_test*.html
+
+# ── Encode farm runtime outputs (logs, encoded files) ──────────────────────
+zmbc-encode-farm/data/logs/
+zmbc-encode-farm/data/outputs/
+zmbc-encode-farm/data/report.json

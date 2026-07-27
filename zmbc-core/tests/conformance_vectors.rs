@@ -276,8 +276,8 @@ fn build_zmbc_vector(fmt: &VectorFormat, all_frames: &[Vec<u8>]) -> (Vec<u8>, Ve
             gop_frames.len() as u16,
             video_stream,
             GopAudioStream::default(),
-            8,
-            8,
+            fmt.width,
+            fmt.height,
             0xFF,
         );
 
@@ -399,30 +399,20 @@ fn decode_frame0_from_zmbc(fmt: &VectorFormat, zmbc_bytes: &[u8]) -> Vec<u8> {
         .expect("next_frame")
         .expect("frame 0 present");
 
+    let ContainerBlock::Gop(gb) = &block;
     let mut decoder = ZmbzDecoder::new_with_pixel_format(fmt.width, fmt.height, fmt.pixel_format);
 
-    match &block {
-        ContainerBlock::Frame(fb) => {
-            decoder
-                .decode(&fb.video_payload, h.compression)
-                .expect("decode FrameBlock")
-                .pixels
-        }
-        ContainerBlock::Gop(gb) => {
-            let n_minus_one = (gb.frame_count as u32).saturating_sub(1);
-            let frames = decoder
-                .decode_gop_atomic(
-                    &gb.video.gop_video_payload,
-                    h.compression,
-                    gb.video.gop_video_uncompressed,
-                    gb.video.keyframe_decompressed,
-                    n_minus_one,
-                )
-                .expect("decode GopBlock");
-            frames[0].pixels.clone()
-        }
-        _ => panic!("unknown ContainerBlock variant"),
-    }
+    let n_minus_one = (gb.frame_count as u32).saturating_sub(1);
+    let frames = decoder
+        .decode_gop_atomic(
+            &gb.video.gop_video_payload,
+            h.compression,
+            gb.video.gop_video_uncompressed,
+            gb.video.keyframe_decompressed,
+            n_minus_one,
+        )
+        .expect("decode GopBlock");
+    frames[0].pixels.clone()
 }
 
 /// Decode a specific frame by seeking via `SeekableZmbcReader::seek_to_frame`.

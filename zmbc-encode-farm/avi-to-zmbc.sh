@@ -76,11 +76,23 @@ if [[ "$zstd_level" != "19" ]]; then
 fi
 
 # ── Extract multiple screenshots (when enabled) ────────────────────────────
-# Extracts 16 evenly-spaced frames from the source AVI as PNG candidates
-# for browsing thumbnails. Also writes `{stem}.thumb.png` (first frame)
-# for backward compatibility with the web player's card thumbnails.
+# Extracts 16 evenly-spaced frames from the source AVI as AVIF candidates
+# (falling back to PNG if the libaom-av1 encoder is unavailable).
+# Also writes `{stem}.thumb.avif` (or `{stem}.thumb.png` if falling back)
+# for the web player's card thumbnails.
 if [[ "${ZMBC_FARM_EXTRACT_THUMBNAILS:-true}" == "true" ]]; then
     if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+        # Probe for AVIF encoder availability. If missing, fall back to PNG.
+        avif_ext="avif"
+        avif_enc=""
+        if ffmpeg -encoders 2>/dev/null | grep -q libaom-av1; then
+            avif_enc="-c:v libaom-av1 -still-picture 1 -pix_fmt yuv420p"
+            fmt="AVIF"
+        else
+            echo "avi-to-zmbc: libaom-av1 not available, falling back to PNG thumbnails" >&2
+            fmt="PNG"
+        fi
+
         # Get frame count via ffprobe (guarded against pipefail)
         nb_frames=$(ffprobe -v quiet -print_format json -show_streams "$input" 2>/dev/null \
             | python3 -c "import sys,json; d=json.load(sys.stdin); s=[s for s in d.get('streams',[]) if s.get('codec_type')=='video']; print(s[0].get('nb_frames',0) if s else 0)" 2>/dev/null) || nb_frames=0
@@ -95,27 +107,31 @@ if [[ "${ZMBC_FARM_EXTRACT_THUMBNAILS:-true}" == "true" ]]; then
                 -vf "select='not(mod(n,${step}))',setpts=N/FRAME_RATE/TB" \
                 -vsync 0 \
                 -frame_pts 1 \
-                "$video_dir/frame_%05d.png" 2>/dev/null; then
+                $avif_enc \
+                "$video_dir/frame_%05d.${avif_ext}" 2>/dev/null; then
                 echo "avi-to-zmbc: multi-frame extraction failed, falling back to single thumbnail" >&2
                 # Fallback: just extract the first frame
-                ffmpeg -y -i "$input" -vframes 1 "$video_dir/${stem}.thumb.png" 2>/dev/null || true
+                ffmpeg -y -i "$input" -vframes 1 $avif_enc \
+                    "$video_dir/${stem}.thumb.${avif_ext}" 2>/dev/null || true
             fi
             # Count extracted frames (guarded against pipefail when no matches)
-            extracted_count=$(find "$video_dir" -maxdepth 1 -name 'frame_*.png' 2>/dev/null | wc -l) || extracted_count=0
-            echo "avi-to-zmbc: extracted $extracted_count screenshot PNGs" >&2
+            extracted_count=$(find "$video_dir" -maxdepth 1 -name "frame_*.${avif_ext}" 2>/dev/null | wc -l) || extracted_count=0
+            echo "avi-to-zmbc: extracted $extracted_count screenshot ${fmt}s" >&2
         else
             echo "avi-to-zmbc: could not determine frame count, extracting single thumbnail" >&2
-            ffmpeg -y -i "$input" -vframes 1 "$video_dir/${stem}.thumb.png" 2>/dev/null || true
+            ffmpeg -y -i "$input" -vframes 1 $avif_enc \
+                "$video_dir/${stem}.thumb.${avif_ext}" 2>/dev/null || true
         fi
-        # Ensure the legacy .thumb.png exists (copy from first frame)
-        if [[ ! -f "$video_dir/${stem}.thumb.png" ]]; then
-            first_frame=$(find "$video_dir" -maxdepth 1 -name 'frame_*.png' 2>/dev/null | head -1) || first_frame=
+        # Ensure the .thumb file exists (copy from first frame)
+        thumb_file="$video_dir/${stem}.thumb.${avif_ext}"
+        if [[ ! -f "$thumb_file" ]]; then
+            first_frame=$(find "$video_dir" -maxdepth 1 -name "frame_*.${avif_ext}" 2>/dev/null | head -1) || first_frame=
             if [[ -n "$first_frame" ]]; then
-                cp "$first_frame" "$video_dir/${stem}.thumb.png"
+                cp "$first_frame" "$thumb_file"
             fi
         fi
-        if [[ -f "$video_dir/${stem}.thumb.png" ]]; then
-            echo "avi-to-zmbc: thumbnail done — $(wc -c < "$video_dir/${stem}.thumb.png") bytes" >&2
+        if [[ -f "$thumb_file" ]]; then
+            echo "avi-to-zmbc: thumbnail done — $(wc -c < "$thumb_file") bytes" >&2
         fi
     else
         echo "avi-to-zmbc: ffmpeg/ffprobe not found, skipping screenshots" >&2

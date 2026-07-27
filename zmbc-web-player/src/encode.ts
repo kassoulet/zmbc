@@ -724,6 +724,7 @@ export function buildSavePayload(
     tags: [],
     zmbcBlob: new Blob([result as BlobPart], { type: "application/octet-stream" }),
     thumbnailBlob: null,
+    thumbnailMime: "",
     fileSize: result.length,
     width: metadata.width,
     height: metadata.height,

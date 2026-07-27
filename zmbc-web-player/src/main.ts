@@ -11,6 +11,7 @@ import { router, navigate } from "./router";
 import { renderBrowse } from "./browse";
 import { renderWatch } from "./watch";
 import { renderEncode } from "./encode";
+import { renderStudio } from "./studio";
 import { Player } from "./simple-player";
 import { toggleTheme, getCurrentTheme, onThemeChange } from "zmbc-web-player-shared/theme";
 
@@ -87,8 +88,9 @@ function destroySimplePlayer(): void {
 
 router.onRoute((path, query) => {
   destroySimplePlayer();
-  // Call browse view cleanup to revoke blob URLs before destroying DOM.
+  // Call cleanup for any view that registered one (browse, studio).
   if ((root as any).__browseCleanup) (root as any).__browseCleanup();
+  if ((root as any).__studioCleanup) (root as any).__studioCleanup();
   root.innerHTML = "";
   root.className = "";
   if (path === "/watch") {
@@ -103,6 +105,16 @@ router.onRoute((path, query) => {
     root.classList.add("encode-page");
     renderEncode(root).catch((e) => {
       root.innerHTML = `<div class="encode-page"><div class="encode-status error">Error: ${e.message}</div></div>`;
+    });
+  } else if (path === "/studio") {
+    const url = query.get("url");
+    if (!url) {
+      renderBrowse(root);
+      return;
+    }
+    root.classList.add("studio-page");
+    renderStudio(root, url).catch((e) => {
+      root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${e.message}</div></div>`;
     });
   } else if (path === "/player") {
     renderSimplePlayer();

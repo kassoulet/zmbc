@@ -123,7 +123,7 @@ fn build_synthetic_zmbc(all_frames: &[Vec<u8>]) -> Vec<u8> {
             .encode_gop_atomic_video(&refs, None)
             .expect("encode GOP video");
 
-        let block = GopBlock::with_audio(K, video, GopAudioStream::default(), 8, 8, 0xFF);
+        let block = GopBlock::with_audio(K, video, GopAudioStream::default(), W, H, 0xFF);
         let block_start = buf.len() as u64;
         block.write(&mut buf).unwrap();
         gop_block_sizes.push((buf.len() as u64 - block_start) as u32);
@@ -156,31 +156,19 @@ fn decode_all_frames(zmbc: &[u8]) -> Vec<Vec<u8>> {
 
     let mut all_rgba: Vec<Vec<u8>> = Vec::new();
     while let Some(block) = reader.next_frame().expect("next_frame") {
-        match block {
-            zmbc_core::ContainerBlock::Frame(f) => {
-                let df = decoder
-                    .decode(&f.video_payload, compression)
-                    .expect("decode Frame");
-                all_rgba.push(df.pixels);
-            }
-            zmbc_core::ContainerBlock::Gop(g) => {
-                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                let decoded = decoder
-                    .decode_gop_atomic(
-                        &g.video.gop_video_payload,
-                        compression,
-                        g.video.gop_video_uncompressed,
-                        g.video.keyframe_decompressed,
-                        n_minus_one,
-                    )
-                    .expect("decode GOP");
-                for df in decoded {
-                    all_rgba.push(df.pixels);
-                }
-            }
-            // ContainerBlock is #[non_exhaustive]; future wire layouts
-            // would land here. Today only Frame and Gop are defined.
-            _ => {}
+        let zmbc_core::ContainerBlock::Gop(g) = block;
+        let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+        let decoded = decoder
+            .decode_gop_atomic(
+                &g.video.gop_video_payload,
+                compression,
+                g.video.gop_video_uncompressed,
+                g.video.keyframe_decompressed,
+                n_minus_one,
+            )
+            .expect("decode GOP");
+        for df in decoded {
+            all_rgba.push(df.pixels);
         }
     }
     all_rgba

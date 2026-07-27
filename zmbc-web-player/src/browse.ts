@@ -13,6 +13,7 @@ import { navigate } from "./router";
 import { loadManifest, ManifestEntry } from "./manifest";
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
+import { canvasToDataURL } from "zmbc-web-player-shared/image-format";
 import {
   listVideos,
   getVideoUrl,
@@ -78,7 +79,7 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
       header.height,
     );
     ctx.putImageData(imgData, 0, 0);
-    imgEl.src = canvas.toDataURL("image/png");
+    imgEl.src = canvasToDataURL(canvas);
     imgEl.classList.remove("placeholder");
     return meta;
   } catch {
@@ -121,13 +122,17 @@ export function renderBrowse(container: HTMLElement): void {
     <div class="browse">
       <header class="browse-header">
         <div class="browse-header-top">
-          <h1>zmbc.stream</h1>
+          <h1>
+            <span class="logo-3d">ZMBC</span>
+            <span class="logo-sub">.stream</span>
+          </h1>
           <nav class="browse-nav">
             <a href="#/player" class="nav-link">▶ Player</a>
             <a href="#/encode" class="nav-link">⚡ Encode</a>
+            <a href="#/studio" class="nav-link">✏️ Studio</a>
           </nav>
         </div>
-        <p class="tagline">Browse & watch pixel-perfect captures</p>
+        <p class="tagline">Lossless video streaming</p>
       </header>
 
       <div class="browse-import" id="browse-import">
@@ -507,6 +512,18 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
 
   card.innerHTML = cardInnerHtml(entry, thumbHtml);
 
+  // Edit button overlay
+  const editBtn = document.createElement("button");
+  editBtn.className = "card-edit";
+  editBtn.title = "Edit metadata";
+  editBtn.setAttribute("aria-label", `Edit metadata for ${entry.title}`);
+  editBtn.textContent = "✏️";
+  editBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    navigate(`/studio?url=${encodeURIComponent(entry.url)}`);
+  });
+  card.appendChild(editBtn);
+
   const imgEl = card.querySelector(".card-thumb") as HTMLImageElement | null;
   if (imgEl && imgEl.classList.contains("placeholder")) {
     loadThumbnail(entry.url, imgEl).then((meta) => {
@@ -530,6 +547,22 @@ function makeLocalCard(video: StoredVideoSummary): HTMLElement {
   card.innerHTML =
     cardInnerHtml(video, thumbHtml) +
     `<button class="card-delete" title="Remove from collection" aria-label="Remove ${escapeHtml(video.title)}">✕</button>`;
+
+  // Edit button overlay (added after blob URL resolves below)
+  const editBtn = document.createElement("button");
+  editBtn.className = "card-edit";
+  editBtn.title = "Edit metadata";
+  editBtn.setAttribute("aria-label", `Edit metadata for ${video.title}`);
+  editBtn.textContent = "✏️";
+  editBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    // Navigate to studio with blob URL
+    const blobUrl = (card as any).__blobUrl as string | undefined;
+    if (blobUrl) {
+      navigate(`/studio?url=${encodeURIComponent(blobUrl)}`);
+    }
+  });
+  card.appendChild(editBtn);
 
   // Generate a blob URL for this local video.
   getVideoUrl(video.id).then((blobUrl) => {
@@ -717,6 +750,7 @@ async function importFiles(fileList: FileList, container: HTMLElement): Promise<
         tags: [],
         zmbcBlob: blob,
         thumbnailBlob: null,
+        thumbnailMime: "",
         fileSize: blob.size,
         width: meta?.width ?? 0,
         height: meta?.height ?? 0,

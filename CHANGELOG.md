@@ -48,7 +48,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
     `spawn_ffmpeg_video_pipe` accepts a `target_framerate` for
     per-input `-r num/den` coercion.
   - **`verify` subcommand decoder split** — `frame_decoder` is reused
-    across legacy Frame blocks (delta-encoded, stateful); each GOP
+    across all GOPs (stateful per-GOP); each GOP
     block gets a fresh `ZmbzDecoder` sized to its own
     `gop_width/gop_height`. Fixes a false-FAIL on multi-res files
     where the old code compared GOP decode output against
@@ -318,9 +318,9 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 ### Added
 
 - **GOP-atomic container format (O.9b).** Stream of `GOPBlock`s, each
-  containing a 27-byte lead-in (flags, CRC-32C, video sizes, frame count,
+  containing a 28-byte lead-in (flags, video sizes, frame count,
   audio sizes) followed by compressed video + audio payloads. Eliminated
-  per-frame `DeltaFrameBlock` units — one FLAC stream per GOP.
+  per-frame FLAC audio layout — one continuous FLAC stream per GOP.
 - **Self-describing 40-byte header** — magic (`ZMBC`), version, width/height,
   pixel format (pal8/RGB555/RGB565/RGB888/XRGB8888), compression type
   (Zlib/Zstd), audio codec (None/FLAC), exact rational framerate
@@ -355,8 +355,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 - **`zmbc-decoder-wasm` crate.** `wasm-bindgen` bindings exposing stateful
   `ZmbcWasmDecoder` for range-requested GOP decoding.
 - **`zmbc-inspect` crate.** Multiformat analyzer: `zmbc` (modern),
-  `avi` (legacy DOSBox ZMBV-in-AVI), `compare` (side-by-side HTML report).
-  - Legacy stateful zlib decoder in `src/zmbv.rs`.
+  `zmbc` subcommand (`.zmbc` decode + snapshot HTML report).
   - Default 16 evenly-spaced snapshots (`--select spaced`).
 - **`zmbc-web-player (simple player route)`.** Minimal Vite + TypeScript shell consuming
   `.wasm`; WebGL nearest-neighbor rendering.

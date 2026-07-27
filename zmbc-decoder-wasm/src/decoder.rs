@@ -122,7 +122,6 @@ fn block_payload_from_bytes(bytes: &[u8]) -> &[u8] {
 fn read_next_data_block<R: Read + std::io::Seek>(
     cursor: &mut R,
     current_frame: u32,
-    video_cap: usize,
     expect_time_audio: bool,
     is_chunked: bool,
 ) -> Result<Option<zmbc_core::ContainerBlock>, JsValue> {
@@ -130,7 +129,6 @@ fn read_next_data_block<R: Read + std::io::Seek>(
         return zmbc_core::read_container_block(
             &mut *cursor,
             current_frame as u64,
-            video_cap,
             expect_time_audio,
         )
         .map_err(|e| e.to_string().into());
@@ -146,7 +144,6 @@ fn read_next_data_block<R: Read + std::io::Seek>(
                 return zmbc_core::read_container_block(
                     &mut Cursor::new(payload),
                     current_frame as u64,
-                    video_cap,
                     expect_time_audio,
                 )
                 .map_err(|e| e.to_string().into());
@@ -353,8 +350,7 @@ impl ZmbcWasmDecoder {
     ///
     /// The caller is responsible for fetching the right bytes (e.g. via
     /// `Content-Range: bytes=<offset>-<end>`) and passing them here. The
-    /// block may be either a legacy per-frame `FrameBlock` or an O.9b
-    /// per-GOP `GopBlock`; the on-disk GOP-block discriminator bit
+    /// block is a per-GOP `GopBlock`; the on-disk GOP-block discriminator bit
     /// selects the decoded path.
     ///
     /// Returns a `Uint8Array` whose layout is:
@@ -363,14 +359,12 @@ impl ZmbcWasmDecoder {
     ///   bytes 8..8+N: raw FLAC audio bytes (N = audio payload length)
     ///   bytes 8+N.. : concatenated RGBA pixels for every decoded frame
     ///
-    /// For a `FrameBlock` the count is 1. For a `GopBlock` the count is the
+    /// For a `GopBlock` the count is the
     /// number of frames in the GOP, allowing the caller to buffer and step
     /// through individual frames without fetching a new block on every tick.
     #[wasm_bindgen]
     pub fn decode_frame_block(&mut self, block_bytes: &[u8]) -> Result<Uint8Array, JsValue> {
         let next_frame = self.current_frame.map_or(0, |c| c + 1);
-        let video_cap = self.header.max_video_payload_bytes();
-
         // the streaming path may receive either a raw GOP block or a
         // full fourcc chunk (`GOP\0` header + payload + CRC). Strip the
         // chunk envelope if present; leave raw blocks untouched for backward
@@ -380,39 +374,12 @@ impl ZmbcWasmDecoder {
         let block = zmbc_core::read_container_block(
             &mut cursor,
             next_frame as u64,
-            video_cap,
             self.header.flags.has_per_gop_time_audio_block(),
         )
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "decodeFrameBlock: empty payload".to_string())?;
 
         let (frame_count, audio_flac, pixels) = match block {
-            zmbc_core::ContainerBlock::Frame(f) => {
-                // ROADMAP legacy per-frame block — dims are the
-                // header's, not per-GOP, so recreate the inner
-                // ZmbzDecoder at header dims for fresh prev_frame state.
-                self.decoder =
-                    ZmbzDecoder::try_new(self.header.width, self.header.height, self.bpp)
-                        .ok_or_else(|| {
-                            "failed to create decoder for streaming Frame".to_string()
-                        })?;
-                let decoded = self
-                    .decoder
-                    .decode(&f.video_payload, self.header.compression)
-                    .map_err(|e| e.to_string())?;
-                // A per-frame block (legacy ZMBV) carries the header's
-                // dimensions, not a per-GOP dim. See ROADMAP .
-                self.last_gop_width = self.header.width;
-                self.last_gop_height = self.header.height;
-                // cache the decoded frame's RGBA for zero-copy
-                // re-requests via `decode_frame`. Bump epoch so the cache
-                // key is fresh for this block's data.
-                self.cache_seq += 1;
-                self.cached_target = next_frame;
-                self.cached_seq = self.cache_seq;
-                self.cached_pixels = decoded.pixels;
-                (1u32, Vec::new(), std::mem::take(&mut self.cached_pixels))
-            }
             zmbc_core::ContainerBlock::Gop(g) => {
                 // ROADMAP / §6.34: size the inner ZmbzDecoder to
                 // the current GOP's gop_width × gop_height so multi-res
@@ -494,11 +461,6 @@ impl ZmbcWasmDecoder {
                 };
 
                 (frame_count, audio_flac, pixels)
-            }
-            _ => {
-                return Err(JsValue::from(
-                    "unknown ContainerBlock variant — file may be from a newer format version",
-                ))
             }
         };
 
@@ -603,8 +565,6 @@ impl ZmbcWasmDecoder {
         self.decoder = ZmbzDecoder::try_new(self.header.width, self.header.height, self.bpp)
             .ok_or_else(|| "failed to create decoder for seek".to_string())?;
 
-        let video_cap = self.header.max_video_payload_bytes();
-
         let is_chunked = buffer_is_chunked(buffer);
         let base_offset = if is_chunked {
             zmbc_core::FIRST_GOP_OFFSET as usize
@@ -619,110 +579,85 @@ impl ZmbcWasmDecoder {
             let block = read_next_data_block(
                 &mut cursor,
                 current_frame,
-                video_cap,
                 self.header.flags.has_per_gop_time_audio_block(),
                 is_chunked,
             )?
             .ok_or_else(|| format!("EOF during seek replay at frame {current_frame}/{target}"))?;
 
             let advance = match &block {
-                zmbc_core::ContainerBlock::Frame(_) => 1u32,
                 zmbc_core::ContainerBlock::Gop(g) => g.frame_count as u32,
-                _ => block.frame_count(),
             };
-            let rgba = match block {
-                zmbc_core::ContainerBlock::Frame(f) => {
-                    // Legacy per-frame block: dims == header dims.
-                    // ROADMAP — size the inner ZmbzDecoder to
-                    // header dims for fresh prev_frame state.
-                    self.decoder =
-                        ZmbzDecoder::try_new(self.header.width, self.header.height, self.bpp)
-                            .ok_or_else(|| "failed to create decoder for seek Frame".to_string())?;
-                    self.last_gop_width = self.header.width;
-                    self.last_gop_height = self.header.height;
-                    self.decoder
-                        .decode(&f.video_payload, self.header.compression)
-                        .map_err(|e| e.to_string())?
-                        .pixels
-                }
-                zmbc_core::ContainerBlock::Gop(g) => {
-                    // ROADMAP / §6.34: size the inner
-                    // ZmbzDecoder to this GOP's gop_width /
-                    // gop_height so multi-res full-file seeks
-                    // resolve to per-GOP-sized RGBA outputs. Each
-                    // GOP block starts with a keyframe that fully
-                    // overwrites prev_frame, so recreating per GOP
-                    // is safe and correct.
-                    self.decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, self.bpp)
-                        .ok_or_else(|| "failed to create decoder for seek GOP".to_string())?;
-                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                    let is_target_gop =
-                        target >= current_frame && target < current_frame.saturating_add(advance);
-                    if is_target_gop {
-                        // Prepare audio for the target GOP.
-                        self.last_audio_start_frame = current_frame;
-                        if !g.audio.gop_audio_payload.is_empty() {
-                            let cap = self.header.max_audio_payload_bytes();
-                            match zmbc_core::decompress(
-                                &g.audio.gop_audio_payload,
-                                self.header.compression,
-                                cap,
-                            ) {
-                                Ok(d) => self.last_audio = d,
-                                Err(e) => {
-                                    eprintln!(
-                                        "audio decompress error at frame {current_frame}: {e}"
-                                    );
-                                    self.last_audio.clear();
-                                }
+            let zmbc_core::ContainerBlock::Gop(g) = block;
+            let rgba = {
+                // ROADMAP / §6.34: size the inner
+                // ZmbzDecoder to this GOP's gop_width /
+                // gop_height so multi-res full-file seeks
+                // resolve to per-GOP-sized RGBA outputs. Each
+                // GOP block starts with a keyframe that fully
+                // overwrites prev_frame, so recreating per GOP
+                // is safe and correct.
+                self.decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, self.bpp)
+                    .ok_or_else(|| "failed to create decoder for seek GOP".to_string())?;
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let is_target_gop =
+                    target >= current_frame && target < current_frame.saturating_add(advance);
+                if is_target_gop {
+                    // Prepare audio for the target GOP.
+                    self.last_audio_start_frame = current_frame;
+                    if !g.audio.gop_audio_payload.is_empty() {
+                        let cap = self.header.max_audio_payload_bytes();
+                        match zmbc_core::decompress(
+                            &g.audio.gop_audio_payload,
+                            self.header.compression,
+                            cap,
+                        ) {
+                            Ok(d) => self.last_audio = d,
+                            Err(e) => {
+                                eprintln!("audio decompress error at frame {current_frame}: {e}");
+                                self.last_audio.clear();
                             }
-                        } else {
-                            self.last_audio.clear();
                         }
-                    }
-                    let decompressed = zmbc_core::decompress(
-                        &g.video.gop_video_payload,
-                        self.header.compression,
-                        g.video.gop_video_uncompressed as usize,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let mut stream = zmbc_core::GopStreamDecoder::new(
-                        &mut self.decoder,
-                        &decompressed,
-                        g.video.keyframe_decompressed,
-                        n_minus_one,
-                    );
-                    let slot = if is_target_gop {
-                        Some((target - current_frame) as usize)
                     } else {
-                        None
-                    };
-                    let mut last_pixels: Option<Vec<u8>> = None;
-                    let mut idx = 0usize;
-                    while let Some(df) = stream.try_next().map_err(|e| e.to_string())? {
-                        if let Some(s) = slot {
-                            if idx == s {
-                                last_pixels = Some(df.pixels);
-                                break;
-                            }
-                        } else {
-                            last_pixels = Some(df.pixels);
-                        }
-                        idx += 1;
+                        self.last_audio.clear();
                     }
-                    // ROADMAP / §6.34: capture the actual
-                    // per-GOP dims so the JS player can size the
-                    // WebGL texture correctly per frame. Critical
-                    // for multi-res files where per-GOP dims vary.
-                    self.last_gop_width = g.gop_width;
-                    self.last_gop_height = g.gop_height;
-                    last_pixels.ok_or_else(|| "GOP decode returned zero frames".to_string())?
                 }
-                _ => {
-                    return Err(JsValue::from(
-                        "unknown ContainerBlock variant — file may be from a newer format version",
-                    ))
+                let decompressed = zmbc_core::decompress(
+                    &g.video.gop_video_payload,
+                    self.header.compression,
+                    g.video.gop_video_uncompressed as usize,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut stream = zmbc_core::GopStreamDecoder::new(
+                    &mut self.decoder,
+                    &decompressed,
+                    g.video.keyframe_decompressed,
+                    n_minus_one,
+                );
+                let slot = if is_target_gop {
+                    Some((target - current_frame) as usize)
+                } else {
+                    None
+                };
+                let mut last_pixels: Option<Vec<u8>> = None;
+                let mut idx = 0usize;
+                while let Some(df) = stream.try_next().map_err(|e| e.to_string())? {
+                    if let Some(s) = slot {
+                        if idx == s {
+                            last_pixels = Some(df.pixels);
+                            break;
+                        }
+                    } else {
+                        last_pixels = Some(df.pixels);
+                    }
+                    idx += 1;
                 }
+                // ROADMAP / §6.34: capture the actual
+                // per-GOP dims so the JS player can size the
+                // WebGL texture correctly per frame. Critical
+                // for multi-res files where per-GOP dims vary.
+                self.last_gop_width = g.gop_width;
+                self.last_gop_height = g.gop_height;
+                last_pixels.ok_or_else(|| "GOP decode returned zero frames".to_string())?
             };
             last_rgba = Some(rgba);
             current_frame = current_frame.saturating_add(advance);
@@ -742,7 +677,7 @@ impl ZmbcWasmDecoder {
         Ok(unsafe { Uint8Array::view(&self.cached_pixels) })
     }
 
-    /// Legacy O(n) decode from frame 0 (fallback when no footer index present).
+    /// O(n) decode from frame 0 (fallback when no footer index present).
     #[allow(dead_code)]
     fn decode_frame_legacy(&self, target: u32) -> Result<Uint8Array, JsValue> {
         let buffer = self
@@ -752,16 +687,10 @@ impl ZmbcWasmDecoder {
 
         let header = read_header_from_buffer(buffer).map_err(|e| e.to_string())?;
 
-        // ROADMAP / §6.34: each ContainerBlock match arm below
-        // declares its own scoped `ZmbzDecoder` sized to that block's
-        // own width/height (Frame arms at header dims; Gop arms at
-        // each GOP's gop_width/gop_height). The previous single-init
-        // at function-top used header-only dims, which would corrupt
-        // multi-res file playback. Removal of the function-top init
-        // also silences the clippy `-D unused-assignments` lint that
-        // flagged the per-arm overwrite as a dead init.
-
-        let video_cap = header.max_video_payload_bytes();
+        // ROADMAP / §6.34: each GopBlock match arm declares its
+        // own scoped `ZmbzDecoder` sized to that GOP's gop_width /
+        // gop_height. The previous single-init at function-top used
+        // header-only dims, which would corrupt multi-res file playback.
 
         let base_offset = if buffer_is_chunked(buffer) {
             zmbc_core::FIRST_GOP_OFFSET as usize
@@ -775,84 +704,54 @@ impl ZmbcWasmDecoder {
             let block = zmbc_core::read_container_block(
                 &mut cursor,
                 current_frame as u64,
-                video_cap,
                 self.header.flags.has_per_gop_time_audio_block(),
             )
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("legacy walk: EOF at frame {current_frame}/{target}"))?;
             let advance = match &block {
-                zmbc_core::ContainerBlock::Frame(_) => 1u32,
                 zmbc_core::ContainerBlock::Gop(g) => g.frame_count as u32,
-                _ => block.frame_count(),
             };
-            let rgba = match block {
-                zmbc_core::ContainerBlock::Frame(f) => {
-                    // ROADMAP legacy per-frame block — dims
-                    // are the header's, so recreate the inner
-                    // ZmbzDecoder (local in this legacy fallback)
-                    // at header dims.                        // ROADMAP legacy per-frame block —
-                    // dims are header dims for this opcode. Declare
-                    // a function-scoped (mutable, single-use —
-                    // `ZmbzDecoder::decode` takes `&mut self`)
-                    // decoder local.
-                    let mut decoder = ZmbzDecoder::try_new(header.width, header.height, self.bpp)
-                        .ok_or_else(|| {
-                        "failed to create decoder for fallback Frame".to_string()
-                    })?;
-                    let df = decoder
-                        .decode(&f.video_payload, header.compression)
-                        .map_err(|e| e.to_string())?;
-                    df.pixels
-                }
-                zmbc_core::ContainerBlock::Gop(g) => {
-                    // ROADMAP / §6.34: size the inner
-                    // ZmbzDecoder (local in this legacy fallback)
-                    // to this GOP's gop_width / gop_height.                        // ROADMAP / §6.34: this GOP carries
-                    // its own gop_width / gop_height — declare a
-                    // mutable local sized to those dims so the
-                    // GopStreamDecoder can reuse it intra-block.
-                    let mut decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, self.bpp)
-                        .ok_or_else(|| "failed to create decoder for fallback GOP".to_string())?;
-                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                    let end_frame = current_frame.saturating_add(advance);
-                    let is_target_gop = target >= current_frame && target < end_frame;
-                    let decompressed = zmbc_core::decompress(
-                        &g.video.gop_video_payload,
-                        header.compression,
-                        g.video.gop_video_uncompressed as usize,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let mut stream = zmbc_core::GopStreamDecoder::new(
-                        &mut decoder,
-                        &decompressed,
-                        g.video.keyframe_decompressed,
-                        n_minus_one,
-                    );
-                    let slot = if is_target_gop {
-                        Some((target - current_frame) as usize)
-                    } else {
-                        None
-                    };
-                    let mut last_pixels: Option<Vec<u8>> = None;
-                    let mut idx = 0usize;
-                    while let Some(df) = stream.try_next().map_err(|e| e.to_string())? {
-                        if let Some(s) = slot {
-                            if idx == s {
-                                last_pixels = Some(df.pixels);
-                                break;
-                            }
-                        } else {
+            let zmbc_core::ContainerBlock::Gop(g) = block;
+            let rgba = {
+                // ROADMAP / §6.34: size the inner
+                // ZmbzDecoder (local in this legacy fallback)
+                // to this GOP's gop_width / gop_height.
+                let mut decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, self.bpp)
+                    .ok_or_else(|| "failed to create decoder for fallback GOP".to_string())?;
+                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+                let end_frame = current_frame.saturating_add(advance);
+                let is_target_gop = target >= current_frame && target < end_frame;
+                let decompressed = zmbc_core::decompress(
+                    &g.video.gop_video_payload,
+                    header.compression,
+                    g.video.gop_video_uncompressed as usize,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut stream = zmbc_core::GopStreamDecoder::new(
+                    &mut decoder,
+                    &decompressed,
+                    g.video.keyframe_decompressed,
+                    n_minus_one,
+                );
+                let slot = if is_target_gop {
+                    Some((target - current_frame) as usize)
+                } else {
+                    None
+                };
+                let mut last_pixels: Option<Vec<u8>> = None;
+                let mut idx = 0usize;
+                while let Some(df) = stream.try_next().map_err(|e| e.to_string())? {
+                    if let Some(s) = slot {
+                        if idx == s {
                             last_pixels = Some(df.pixels);
+                            break;
                         }
-                        idx += 1;
+                    } else {
+                        last_pixels = Some(df.pixels);
                     }
-                    last_pixels.ok_or_else(|| "GOP decode returned zero frames".to_string())?
+                    idx += 1;
                 }
-                _ => {
-                    return Err(JsValue::from(
-                        "unknown ContainerBlock variant — file may be from a newer format version",
-                    ))
-                }
+                last_pixels.ok_or_else(|| "GOP decode returned zero frames".to_string())?
             };
             last_rgba = Some(rgba);
             current_frame = current_frame.saturating_add(advance);

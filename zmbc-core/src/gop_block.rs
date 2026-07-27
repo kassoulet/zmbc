@@ -2,8 +2,7 @@
 //! One [`GopBlock`] per GOP — see [`docs/FORMAT.md`](../docs/FORMAT.md).
 //!
 //! Per O.9b, the `.zmbc` v1 frame block is collapsed from the prior
-//! "1 `KeyframeFrameBlock` + N − 1 `DeltaFrameBlock`s per GOP" shape
-//! into a single `GopBlock` per GOP. The
+//! per-frame block layout into a single `GopBlock` per GOP. The
 //! per-Δ audio slice is **eliminated entirely**, replaced by **one
 //! continuous FLAC stream per GOP** (`gop_audio_payload`) so the
 //! `fLaC` + STREAMINFO header is paid once per GOP rather than once
@@ -56,7 +55,56 @@ use byteorder::{LittleEndian, WriteBytesExt};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::error::ZmbzError;
-use crate::frame::FrameFlags;
+
+// ── FrameFlags ──────────────────────────────────────────────────────────
+
+/// Container-layer per-frame flag byte (used in the GOP-atomic GopBlock
+/// lead-in).
+///
+/// | Bit | Meaning |
+/// |-----|---------|
+/// | 0 | Keyframe (`0x01`) |
+/// | 1 | Reserved |
+/// | 2 | GOP-block layout (`0x04`) |
+/// | 3–7 | Reserved (zero) |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameFlags(u8);
+
+#[allow(non_upper_case_globals)]
+impl FrameFlags {
+    /// Keyframe bit (bit 0).
+    pub const FRAME_FLAG_KEYFRAME: u8 = 0x01;
+    /// GOP-block bit (bit 2) — set on every [`crate::GopBlock`] lead-in.
+    pub const FRAME_FLAG_GOP_BLOCK: u8 = 0x04;
+
+    // Named convenience constructors (replacing the old `pub const` style).
+    /// No flags set (delta frame).
+    pub const EMPTY: Self = Self(0);
+    /// Keyframe block.
+    pub const KEYFRAME: Self = Self(Self::FRAME_FLAG_KEYFRAME);
+    /// GOP-atomic keyframe block — set on every [`GopBlock`] lead-in.
+    pub const KEYFRAME_GOP: Self = Self(Self::FRAME_FLAG_KEYFRAME | Self::FRAME_FLAG_GOP_BLOCK);
+
+    /// Construct from a raw byte.
+    pub fn from_byte(b: u8) -> Self {
+        Self(b)
+    }
+
+    /// Extract the raw byte.
+    pub fn as_byte(self) -> u8 {
+        self.0
+    }
+
+    /// True if the keyframe bit is set.
+    pub fn is_keyframe(self) -> bool {
+        self.0 & Self::FRAME_FLAG_KEYFRAME != 0
+    }
+
+    /// True if the GOP-block bit is set.
+    pub fn is_gop_block(self) -> bool {
+        self.0 & Self::FRAME_FLAG_GOP_BLOCK != 0
+    }
+}
 
 // ── GopVideoStream ────────────────────────────────────────────────────────
 
@@ -169,9 +217,8 @@ impl GopTimeAudio {
 
 // ── GopBlock ──────────────────────────────────────────────────────────────
 
-/// One GOP's worth of bytes — exactly one `GopBlock` per GOP. Replaces the
-/// O.9 `KeyframeFrameBlock + (N − 1) DeltaFrameBlock`s shape (removed
-/// in the GOP-atomic cleanup — superseded by GopBlock).
+/// One GOP's worth of bytes — exactly one `GopBlock` per GOP (collapsed
+/// from the prior per-frame block layout in the O.9b GOP-atomic cleanup).
 ///
 /// **Integrity:** The `"GOP\0"` fourcc chunk wrapper provides
 /// CRC-32C over the entire serialized content. The former internal

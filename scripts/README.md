@@ -8,8 +8,6 @@ Batch shell scripts for working with the ZMBC pipeline.
 |---|---|
 | `zmbc-encode.sh` | Batch-encode `.mkv` → `.zmbc` with GOP/Opus variants in parallel |
 | `zmbc-concat.sh` | Concatenate multi-file captures into one `.zmbc` (probes + groups by spec) |
-| `zmbv-repack.sh` | Repack one legacy DOSBox `.avi` → optimized FLAC `.mkv` |
-| `zmbv-import.sh` | Batch inspect + repack every legacy `.avi` in a directory |
 
 ## CI / dev
 

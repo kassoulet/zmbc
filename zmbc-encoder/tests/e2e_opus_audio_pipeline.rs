@@ -482,52 +482,42 @@ fn e2e_opus_audio_encode_decode_round_trip() {
         .next_frame()
         .expect("next_frame should not surface fixture errors")
     {
-        match block {
-            ContainerBlock::Gop(g) => {
-                gop_count += 1;
-                if g.audio.gop_audio_payload.is_empty() {
-                    continue;
-                }
-                audio_block_count += 1;
-
-                let cap = g.audio.gop_audio_uncompressed as usize;
-                let decompressed =
-                    zmbc_core::decompress(&g.audio.gop_audio_payload, compression, cap)
-                        .unwrap_or_else(|e| {
-                            panic!(
-                        "GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}"
-                    )
-                        });
-
-                // Verify it's an Ogg Opus stream.
-                let magic = &decompressed[..4.min(decompressed.len())];
-                assert!(
-                    magic == b"OggS",
-                    "GOP {gop_count}: decompressed payload must start with 'OggS'; \
-                     got {:02X?}",
-                    magic
-                );
-
-                // Decode at the canonical Opus rate (48000 Hz).
-                let samples = decode_ogg_opus(&decompressed, OPUS_DECODE_RATE, ch_cfg, channels)
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "GOP {gop_count}: decode_ogg_opus failed on {} B: {e}",
-                            decompressed.len()
-                        )
-                    });
-
-                assert!(
-                    !samples.is_empty(),
-                    "GOP {gop_count}: decoded Opus PCM must be non-empty"
-                );
-                all_decoded.extend_from_slice(&samples);
-            }
-            ContainerBlock::Frame(_) => {
-                // O.9b encoder only emits GopBlocks.
-            }
-            _ => panic!("unknown ContainerBlock variant — file may be from a newer version"),
+        let ContainerBlock::Gop(g) = block;
+        gop_count += 1;
+        if g.audio.gop_audio_payload.is_empty() {
+            continue;
         }
+        audio_block_count += 1;
+
+        let cap = g.audio.gop_audio_uncompressed as usize;
+        let decompressed = zmbc_core::decompress(&g.audio.gop_audio_payload, compression, cap)
+            .unwrap_or_else(|e| {
+                panic!("GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}")
+            });
+
+        // Verify it's an Ogg Opus stream.
+        let magic = &decompressed[..4.min(decompressed.len())];
+        assert!(
+            magic == b"OggS",
+            "GOP {gop_count}: decompressed payload must start with 'OggS'; \
+             got {:02X?}",
+            magic
+        );
+
+        // Decode at the canonical Opus rate (48000 Hz).
+        let samples = decode_ogg_opus(&decompressed, OPUS_DECODE_RATE, ch_cfg, channels)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "GOP {gop_count}: decode_ogg_opus failed on {} B: {e}",
+                    decompressed.len()
+                )
+            });
+
+        assert!(
+            !samples.is_empty(),
+            "GOP {gop_count}: decoded Opus PCM must be non-empty"
+        );
+        all_decoded.extend_from_slice(&samples);
     }
 
     assert!(gop_count > 0, "must contain at least one GopBlock");

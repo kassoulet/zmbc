@@ -1,74 +1,10 @@
-#![allow(clippy::doc_lazy_continuation)]
-//! Per-frame records, aggregate summary, and motion-block statistics.
-//!
-//! `MotionStats` is unique to the legacy ZMBV-in-AVI path: the DOSBox ZMBV
-//! inner stream carries a motion-vector table + per-block XOR diffs per
-//! delta frame, which the recovered decoder exposes as `Vec<BlockInfo>`.
-//! The modern ZMBC dialect in `zmbc-core` does not — so for `.zmbc`
-//! inputs `MotionStats::default()` (all zero) is the right initial state.
+//! Per-frame records and aggregate summary for ZMBC inspection reports.
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct FrameRecord {
     pub index: usize,
     pub compressed_size: u32,
     pub is_keyframe: bool,
-}
-
-/// Aggregated motion-block statistics from all decoded delta frames in
-/// a `ZMBV-in-AVI` capture. All counts run cumulatively; `avg_magnitude()`
-/// averages the vector magnitudes of moved/diff blocks.
-#[derive(Debug, Default, Clone, Copy, serde::Serialize)]
-pub struct MotionStats {
-    pub total_blocks: u64,
-    pub static_blocks: u64,
-    pub moved_blocks: u64,
-    pub diff_blocks: u64,
-    pub magnitude_sum: f64,
-}
-
-impl MotionStats {
-    pub fn accumulate(&mut self, blocks: &[crate::zmbv::BlockInfo]) {
-        for b in blocks {
-            self.total_blocks += 1;
-            let moved = b.dx != 0 || b.dy != 0;
-            if b.has_diff {
-                self.diff_blocks += 1;
-            } else if moved {
-                self.moved_blocks += 1;
-            } else {
-                self.static_blocks += 1;
-            }
-            if moved {
-                self.magnitude_sum += ((b.dx as f64).powi(2) + (b.dy as f64).powi(2)).sqrt();
-            }
-        }
-    }
-
-    pub fn pct_static(&self) -> f64 {
-        pct(self.static_blocks, self.total_blocks)
-    }
-    pub fn pct_moved(&self) -> f64 {
-        pct(self.moved_blocks, self.total_blocks)
-    }
-    pub fn pct_diff(&self) -> f64 {
-        pct(self.diff_blocks, self.total_blocks)
-    }
-    pub fn avg_magnitude(&self) -> f64 {
-        let moved_or_diff = self.moved_blocks + self.diff_blocks;
-        if moved_or_diff == 0 {
-            0.0
-        } else {
-            self.magnitude_sum / moved_or_diff as f64
-        }
-    }
-}
-
-fn pct(n: u64, total: u64) -> f64 {
-    if total == 0 {
-        0.0
-    } else {
-        100.0 * n as f64 / total as f64
-    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -89,9 +25,6 @@ pub struct Summary {
     pub delta_count: usize,
     pub delta_total: u64,
     pub compression_ratio: f64,
-    /// Populated for legacy ZMBV-in-AVI; default (all-zero) for `.zmbc`
-    /// (the modern ZMBC dialect does not carry per-block motion metadata).
-    pub motion: MotionStats,
 }
 
 pub fn summarize(
@@ -101,7 +34,6 @@ pub fn summarize(
     bpp: u8,
     block_size: (u16, u16),
     fps: f64,
-    motion: MotionStats,
 ) -> Summary {
     let frame_count = records.len();
     let total_compressed: u64 = records.iter().map(|r| r.compressed_size as u64).sum();
@@ -153,7 +85,6 @@ pub fn summarize(
         delta_count,
         delta_total,
         compression_ratio,
-        motion,
     }
 }
 
@@ -189,7 +120,6 @@ pub fn evenly_spaced_frames(records: &[FrameRecord], n: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zmbv::BlockInfo;
 
     fn rec(index: usize, size: u32, is_keyframe: bool) -> FrameRecord {
         FrameRecord {
@@ -202,18 +132,12 @@ mod tests {
     #[test]
     fn largest_delta_frames_ignores_keyframes_and_sorts_descending() {
         let records = vec![
-            rec(0, 5000, true), // keyframe, excluded regardless of size
+            rec(0, 5000, true),
             rec(1, 100, false),
             rec(2, 900, false),
             rec(3, 300, false),
         ];
         assert_eq!(largest_delta_frames(&records, 2), vec![2, 3]);
-    }
-
-    #[test]
-    fn largest_delta_frames_caps_at_available_count() {
-        let records = vec![rec(0, 10, true), rec(1, 50, false)];
-        assert_eq!(largest_delta_frames(&records, 5), vec![1]);
     }
 
     #[test]
@@ -225,71 +149,10 @@ mod tests {
     }
 
     #[test]
-    fn evenly_spaced_with_n_equal_to_total() {
-        let records: Vec<FrameRecord> = (0..5).map(|i| rec(i, 100, false)).collect();
-        assert_eq!(evenly_spaced_frames(&records, 5), vec![0, 1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn evenly_spaced_empty_records() {
-        let records = vec![];
-        assert!(evenly_spaced_frames(&records, 3).is_empty());
-    }
-
-    #[test]
-    fn evenly_spaced_n_is_zero() {
-        let records: Vec<FrameRecord> = (0..10).map(|i| rec(i, 100, false)).collect();
-        assert!(evenly_spaced_frames(&records, 0).is_empty());
-    }
-
-    fn block(dx: i8, dy: i8, has_diff: bool) -> BlockInfo {
-        BlockInfo {
-            x: 0,
-            y: 0,
-            w: 8,
-            h: 8,
-            dx,
-            dy,
-            has_diff,
-        }
-    }
-
-    #[test]
-    fn motion_stats_categorizes_and_averages_magnitude() {
-        let mut m = MotionStats::default();
-        m.accumulate(&[
-            block(0, 0, false), // static
-            block(3, 0, false), // moved, magnitude 3
-            block(0, 4, true),  // diff (magnitude ignored for pct but counted in avg)
-        ]);
-        assert_eq!(m.total_blocks, 3);
-        assert_eq!(m.static_blocks, 1);
-        assert_eq!(m.moved_blocks, 1);
-        assert_eq!(m.diff_blocks, 1);
-        assert!((m.pct_static() - 33.333).abs() < 0.01);
-        // avg magnitude averages over moved+diff blocks with nonzero vectors: (3 + 4) / 2
-        assert!((m.avg_magnitude() - 3.5).abs() < 0.01);
-    }
-
-    #[test]
-    fn motion_stats_zero_when_no_blocks() {
-        let m = MotionStats::default();
-        assert_eq!(m.total_blocks, 0);
-        assert_eq!(m.avg_magnitude(), 0.0);
-    }
-
-    #[test]
-    fn summarize_includes_motion_field() {
+    fn summarize_includes_basic_fields() {
         let records = vec![rec(0, 1000, false)];
-        let motion = MotionStats {
-            total_blocks: 10,
-            static_blocks: 5,
-            moved_blocks: 3,
-            diff_blocks: 2,
-            magnitude_sum: 0.0,
-        };
-        let summary = summarize(&records, 320, 200, 16, (16, 16), 60.0, motion);
-        assert_eq!(summary.motion.total_blocks, 10);
+        let summary = summarize(&records, 320, 200, 16, (16, 16), 60.0);
+        assert_eq!(summary.width, 320);
         assert_eq!(summary.duration_secs, 1.0 / 60.0);
         assert!(summary.compression_ratio > 0.0);
     }

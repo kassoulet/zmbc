@@ -1,16 +1,12 @@
 //! End-to-end regression tests for the `zmbc-inspect` subcommands.
 //!
 //! These tests exercise the **binary CLI** by spawning
-//! `CARGO_BIN_EXE_zmbc-inspect` with the `zmbc`, `avi`, and `compare`
-//! subcommands. They lock down:
+//! `CARGO_BIN_EXE_zmbc-inspect` with the `zmbc` subcommand. They lock
+//! down:
 //!
 //! 1. `zmbc-inspect zmbc <file>` writes a valid HTML report for a
-//!    modern `.zmbc` container.
-//! 2. `zmbc-inspect avi <file>` writes a valid HTML report for a legacy
-//!    ZMBV-in-AVI capture.
-//! 3. `zmbc-inspect compare <modern.zmbc> <legacy.avi>` writes a valid
-//!    side-by-side comparison HTML report.
-//! 4. `--bench` runs to completion for the `zmbc` subcommand.
+//!    `.zmbc` container.
+//! 2. `--bench` runs to completion for the `zmbc` subcommand.
 //!
 //! All fixtures are built in-process using the public `zmbc_core` API and
 //! a minimal RIFF/AVI writer, so the tests do not depend on ffmpeg or the
@@ -34,11 +30,6 @@ use zmbc_core::{
 // pixel value 0x0820. zmbc_core::raw_to_rgba converts RGB565 to
 // (R=8, G=4, B=0, A=255).
 const EXPECTED_ZMBC_FIRST_PIXEL: [u8; 4] = [8, 4, 0, 255];
-
-// Expected first-pixel RGBA for the .avi ZMBV-in-AVI fixture.
-// Frame 0 sets palette entry 0 to (50, 100, 150) and the first raw
-// pixel value is 0, so raw_to_rgba produces (R=50, G=100, B=150, A=255).
-const EXPECTED_AVI_FIRST_PIXEL: [u8; 4] = [50, 100, 150, 255];
 
 // ── Per-test-process temp dir ───────────────────────────────────────────
 
@@ -247,119 +238,6 @@ fn build_flat_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
     path
 }
 
-// ── Minimal RIFF/AVI + raw ZMBV builder ───────────────────────────────────
-
-/// Build a minimal ZMBV-in-AVI file with `frame_count` keyframes.
-/// Each frame is an uncompressed 8-bit palettized raw keyframe, which is
-/// the simplest valid ZMBV bitstream and avoids having to implement a
-/// legacy ZMBV encoder in the test.
-fn build_zmbv_avi(dir: &Path, frame_count: usize) -> PathBuf {
-    let width: i32 = 16;
-    let height: i32 = 16;
-
-    let mut video_chunks: Vec<Vec<u8>> = Vec::with_capacity(frame_count);
-    for frame_id in 0..frame_count {
-        video_chunks.push(build_raw_zmbv_keyframe(
-            width as u16,
-            height as u16,
-            frame_id as u8,
-        ));
-    }
-
-    let avi = make_avi(width, height, 60, 1, &video_chunks);
-    let path = dir.join("inspect_test.avi");
-    std::fs::write(&path, &avi).expect("write .avi");
-    path
-}
-
-fn build_raw_zmbv_keyframe(width: u16, height: u16, frame_id: u8) -> Vec<u8> {
-    let mut palette = [0u8; 768];
-    // Give each frame a slightly different palette entry so snapshots differ.
-    palette[0..3].copy_from_slice(&[
-        frame_id.wrapping_add(50),
-        frame_id.wrapping_add(100),
-        frame_id.wrapping_add(150),
-    ]);
-
-    let pixel_count = (width as usize) * (height as usize);
-    let mut pixels = vec![0u8; pixel_count];
-    for (i, px) in pixels.iter_mut().enumerate() {
-        *px = ((i + frame_id as usize) % 256) as u8;
-    }
-
-    // ZMBV keyframe chunk: flags=0x01, version 0.1, comp=0 (uncompressed),
-    // fmt=4 (8 bpp), bw, bh.
-    let mut chunk = vec![0x01u8, 0, 1, 0, 4, 8, 8];
-    chunk.extend_from_slice(&palette);
-    chunk.extend_from_slice(&pixels);
-    chunk
-}
-
-fn make_avi(
-    width: i32,
-    height: i32,
-    dw_rate: u32,
-    dw_scale: u32,
-    video_chunks: &[Vec<u8>],
-) -> Vec<u8> {
-    let mut avih = vec![0u8; 56];
-    avih[0..4].copy_from_slice(&(1_000_000u32 / 60).to_le_bytes());
-
-    let mut strh = vec![0u8; 56];
-    strh[0..4].copy_from_slice(b"vids");
-    strh[4..8].copy_from_slice(b"ZMBV");
-    strh[20..24].copy_from_slice(&dw_scale.to_le_bytes());
-    strh[24..28].copy_from_slice(&dw_rate.to_le_bytes());
-
-    let mut strf = vec![0u8; 40];
-    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
-    strf[4..8].copy_from_slice(&width.to_le_bytes());
-    strf[8..12].copy_from_slice(&height.to_le_bytes());
-    strf[14..16].copy_from_slice(&8u16.to_le_bytes());
-    strf[16..20].copy_from_slice(b"ZMBV");
-
-    let strl = list(
-        b"strl",
-        &[chunk(b"strh", &strh), chunk(b"strf", &strf)].concat(),
-    );
-    let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), strl].concat());
-
-    let mut movi_content = Vec::new();
-    for vc in video_chunks {
-        movi_content.extend_from_slice(&chunk(b"00dc", vc));
-    }
-    let movi = list(b"movi", &movi_content);
-
-    let mut form = Vec::new();
-    form.extend_from_slice(b"AVI ");
-    form.extend_from_slice(&hdrl);
-    form.extend_from_slice(&movi);
-
-    let mut out = Vec::new();
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(form.len() as u32).to_le_bytes());
-    out.extend_from_slice(&form);
-    out
-}
-
-fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(tag);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(payload);
-    if payload.len() % 2 == 1 {
-        out.push(0);
-    }
-    out
-}
-
-fn list(list_type: &[u8; 4], content: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(list_type);
-    payload.extend_from_slice(content);
-    chunk(b"LIST", &payload)
-}
-
 // ── JSON report helpers ───────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -385,7 +263,6 @@ struct JsonSummary {
 
 #[derive(Debug, Deserialize)]
 struct JsonSnapshot {
-    index: usize,
     compressed_size: u32,
     png_base64: String,
 }
@@ -519,79 +396,6 @@ fn e2e_inspect_zmbc_legacy_flat_writes_html_report() {
 }
 
 #[test]
-fn e2e_inspect_avi_writes_html_report() {
-    let tmp = TestTempDir::new("inspect_avi");
-    let avi_path = build_zmbv_avi(tmp.path(), 5);
-
-    let report_path = tmp.path().join("inspect_test.report.html");
-    let (ok, _stdout, stderr) = run_inspect(&[
-        "avi",
-        avi_path.to_str().unwrap(),
-        "--output",
-        report_path.to_str().unwrap(),
-    ]);
-    assert!(ok, "zmbc-inspect avi should exit 0; stderr:\n{stderr}");
-    assert!(report_path.exists(), "HTML report should be written");
-
-    let html = std::fs::read_to_string(&report_path).expect("read report");
-    assert!(
-        html.contains("ZMBV-in-AVI Inspection Report"),
-        "report should identify itself as ZMBV-in-AVI\n{html}"
-    );
-    assert!(
-        html.contains("DOSBox/FFmpeg ZMBV"),
-        "report should name the inner codec\n{html}"
-    );
-    assert!(
-        html.contains("Summary"),
-        "report should have a Summary section\n{html}"
-    );
-    assert!(
-        html.contains("Frame size over time"),
-        "report should have a frame-size chart\n{html}"
-    );
-}
-
-#[test]
-fn e2e_inspect_compare_writes_html_report() {
-    let tmp = TestTempDir::new("inspect_compare");
-    let zmbc_path = build_chunked_zmbc(tmp.path(), &[4, 4, 4]);
-    let avi_path = build_zmbv_avi(tmp.path(), 12);
-
-    let report_path = tmp.path().join("inspect_test-inspect_test.compare.html");
-    let (ok, _stdout, stderr) = run_inspect(&[
-        "compare",
-        zmbc_path.to_str().unwrap(),
-        avi_path.to_str().unwrap(),
-        "--output",
-        report_path.to_str().unwrap(),
-    ]);
-    assert!(ok, "zmbc-inspect compare should exit 0; stderr:\n{stderr}");
-    assert!(
-        report_path.exists(),
-        "compare HTML report should be written"
-    );
-
-    let html = std::fs::read_to_string(&report_path).expect("read report");
-    assert!(
-        html.contains("Compare:"),
-        "report should identify itself as a comparison\n{html}"
-    );
-    assert!(
-        html.contains("Quick comparison"),
-        "report should have a diff table\n{html}"
-    );
-    assert!(
-        html.contains("Modern (.zmbc)"),
-        "report should label the modern side\n{html}"
-    );
-    assert!(
-        html.contains("Legacy (ZMBV-in-AVI)"),
-        "report should label the legacy side\n{html}"
-    );
-}
-
-#[test]
 fn e2e_inspect_missing_file_exits_nonzero() {
     let tmp = TestTempDir::new("inspect_missing");
     let missing = tmp.path().join("not_here.zmbc");
@@ -701,83 +505,4 @@ fn e2e_inspect_zmbc_legacy_flat_json_summary_and_snapshots() {
     let first = &report.snapshots[0];
     let (_w, _h, pixels) = decode_snapshot(&first.png_base64);
     assert_eq!(&pixels[0..4], &EXPECTED_ZMBC_FIRST_PIXEL);
-}
-
-#[test]
-fn e2e_inspect_avi_json_summary_and_snapshots() {
-    let tmp = TestTempDir::new("inspect_avi_json");
-    let avi_path = build_zmbv_avi(tmp.path(), 5);
-
-    let report_path = tmp.path().join("inspect_test.report.json");
-    let (ok, _stdout, stderr) = run_inspect(&[
-        "avi",
-        "--json",
-        avi_path.to_str().unwrap(),
-        "--output",
-        report_path.to_str().unwrap(),
-    ]);
-    assert!(
-        ok,
-        "zmbc-inspect avi --json should exit 0; stderr:\n{stderr}"
-    );
-    assert!(report_path.exists(), "JSON report should be written");
-
-    let report = load_json_report(&report_path);
-    assert_eq!(report.format, "avi");
-    assert_eq!(report.summary.width, 16);
-    assert_eq!(report.summary.height, 16);
-    assert_eq!(report.summary.bpp, 8);
-    assert!((report.summary.fps - 60.0).abs() < 0.01);
-    assert_eq!(report.summary.frame_count, 5);
-    assert!(report.summary.total_compressed > 0);
-
-    assert_eq!(report.snapshots.len(), 5);
-    for (i, snapshot) in report.snapshots.iter().enumerate() {
-        assert!(snapshot.compressed_size > 0);
-        let (w, h, pixels) = decode_snapshot(&snapshot.png_base64);
-        assert_eq!(w, 64, "snapshot width should be 16*4 after upscale");
-        assert_eq!(h, 64, "snapshot height should be 16*4 after upscale");
-        assert_eq!(pixels.len(), (64 * 64 * 4) as usize);
-        assert_eq!(snapshot.index, i, "snapshot index should match frame order");
-        if i == 0 {
-            assert_eq!(&pixels[0..4], &EXPECTED_AVI_FIRST_PIXEL);
-        }
-    }
-}
-
-#[test]
-fn e2e_inspect_compare_json_summaries() {
-    let tmp = TestTempDir::new("inspect_compare_json");
-    let zmbc_path = build_chunked_zmbc(tmp.path(), &[4, 4, 4]);
-    let avi_path = build_zmbv_avi(tmp.path(), 12);
-
-    let report_path = tmp.path().join("inspect_test-inspect_test.compare.json");
-    let (ok, _stdout, stderr) = run_inspect(&[
-        "compare",
-        "--json",
-        zmbc_path.to_str().unwrap(),
-        avi_path.to_str().unwrap(),
-        "--output",
-        report_path.to_str().unwrap(),
-    ]);
-    assert!(
-        ok,
-        "zmbc-inspect compare --json should exit 0; stderr:\n{stderr}"
-    );
-    assert!(
-        report_path.exists(),
-        "compare JSON report should be written"
-    );
-
-    let text = std::fs::read_to_string(&report_path).expect("read compare JSON report");
-    let json: serde_json::Value = serde_json::from_str(&text).expect("parse compare JSON report");
-    let left = json.get("left").expect("compare report has left side");
-    let right = json.get("right").expect("compare report has right side");
-
-    assert_eq!(left["format"], "zmbc");
-    assert_eq!(right["format"], "avi");
-    assert_eq!(left["summary"]["frame_count"], 12);
-    assert_eq!(right["summary"]["frame_count"], 12);
-    assert_eq!(left["summary"]["bpp"], 16);
-    assert_eq!(right["summary"]["bpp"], 8);
 }

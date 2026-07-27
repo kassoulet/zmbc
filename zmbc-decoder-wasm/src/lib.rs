@@ -25,9 +25,6 @@
 mod decoder;
 pub use decoder::*;
 
-pub mod legacy;
-pub use legacy::*;
-
 use wasm_bindgen::prelude::*;
 
 /// Install the panic hook on module instantiation so that Rust panics in

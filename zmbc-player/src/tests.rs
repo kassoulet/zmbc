@@ -12,14 +12,14 @@ use std::sync::{Arc, Mutex};
 use crate::app::{PlayerApp, ThemeMode, TIMING_WINDOW};
 use crate::cache::GopCache;
 use crate::crt::{CrtDestruction, CrtDetails, CrtIntensities, CrtPlatform};
-use crate::ui::ensure_png_ext;
+use crate::ui::ensure_image_ext;
 
 #[test]
-fn ensure_png_ext_appends_only_when_missing() {
-    assert_eq!(ensure_png_ext("a"), "a.png");
-    assert_eq!(ensure_png_ext("a.png"), "a.png");
-    assert_eq!(ensure_png_ext("a.PNG"), "a.PNG"); // case-insensitive match keeps input
-    assert_eq!(ensure_png_ext("/tmp/path.bmp"), "/tmp/path.bmp.png");
+fn ensure_image_ext_appends_only_when_missing() {
+    assert_eq!(ensure_image_ext("a"), "a.png");
+    assert_eq!(ensure_image_ext("a.png"), "a.png");
+    assert_eq!(ensure_image_ext("a.PNG"), "a.PNG"); // case-insensitive match keeps input
+    assert_eq!(ensure_image_ext("/tmp/path.bmp"), "/tmp/path.bmp.png");
 }
 
 /// Build a minimal `PlayerApp` with the given frame list, suitable for
@@ -133,35 +133,6 @@ fn synthetic_gop_block_with_dims(k: u16, w: u16, h: u16) -> zmbc_core::Container
     ))
 }
 
-/// Build a synthetic FrameBlock with a single frame.
-fn synthetic_frame_block(is_keyframe: bool) -> zmbc_core::ContainerBlock {
-    use zmbc_core::FrameBlock;
-
-    let n = (32u16 * 32) as usize;
-    let pixels: Vec<u8> = (0..n)
-        .flat_map(|px| {
-            let v = (px & 0xFF) as u16;
-            let px_val: u16 = ((v & 0x1F) << 11) | ((v & 0x3F) << 5) | (v & 0x1F);
-            px_val.to_le_bytes()
-        })
-        .collect();
-    let mut enc = ZmbzEncoder::new(32, 32, PixelFormat::Rgb565, CompressionType::Zlib);
-    let chunk = if is_keyframe {
-        enc.encode_keyframe(&pixels, None).unwrap()
-    } else {
-        enc.encode_delta(&pixels).unwrap()
-    };
-    zmbc_core::ContainerBlock::Frame(FrameBlock {
-        flags: if is_keyframe {
-            zmbc_core::FrameFlags::KEYFRAME
-        } else {
-            zmbc_core::FrameFlags::EMPTY
-        },
-        video_payload: chunk,
-        audio_payload: vec![],
-    })
-}
-
 // ── frame_for_idx tests (GOP cache indexing depends on this) ──
 
 #[test]
@@ -195,24 +166,6 @@ fn frame_for_idx_multi_gop_crosses_boundaries_correctly() {
     // GOP 2 (K=2): frames 8-9
     assert_eq!(app.frame_for_idx(8), (2, 0));
     assert_eq!(app.frame_for_idx(9), (2, 1));
-}
-
-#[test]
-fn frame_for_idx_mixed_frame_and_gop_blocks() {
-    // Mix: Frame (K=1), GOP (K=3), Frame (K=1).
-    let blocks = vec![
-        synthetic_frame_block(true), // GOP-like keyframe block
-        synthetic_gop_block(3),
-        synthetic_frame_block(true),
-    ];
-    let app = make_test_app(blocks);
-    // Frame block at unit 0 → frame 0
-    assert_eq!(app.frame_for_idx(0), (0, 0));
-    // GOP block at unit 1 → frames 1-3
-    assert_eq!(app.frame_for_idx(1), (1, 0));
-    assert_eq!(app.frame_for_idx(3), (1, 2));
-    // Frame block at unit 2 → frame 4
-    assert_eq!(app.frame_for_idx(4), (2, 0));
 }
 
 #[test]
@@ -303,26 +256,6 @@ fn keyframe_indices_are_correct_for_multi_gop_file() {
         vec![0, 3, 8],
         "keyframe_indices must mark the start of each GOP"
     );
-}
-
-#[test]
-fn keyframe_indices_are_correct_for_mixed_frame_gop_file() {
-    // Frame (KF), GOP (K=3), Frame (KF) — all blocks that carry a
-    // keyframe. Delta-only Frame blocks are not keyframes and would
-    // not appear in the index. Use only keyframe-carrying blocks to
-    // avoid creating delta frames without a prior keyframe (which
-    // causes NoKeyframeYet in the encoder).
-    let blocks = vec![
-        synthetic_frame_block(true), // unit 0: 1 frame, KF at frame 0
-        synthetic_gop_block(3),      // unit 1: 3 frames, KF at frame 1
-        synthetic_frame_block(true), // unit 2: 1 frame, KF at frame 4
-    ];
-    let app = make_test_app(blocks);
-    // Cumulative frame offset at each keyframe:
-    // unit 0: cum=0, push(0), cum+=1 → cum=1
-    // unit 1: cum=1, push(1), cum+=3 → cum=4
-    // unit 2: cum=4, push(4), cum+=1 → cum=5
-    assert_eq!(app.keyframe_indices, vec![0, 1, 4]);
 }
 
 /// Verify the GOP cache correctly transitions through 3+ GOPs using

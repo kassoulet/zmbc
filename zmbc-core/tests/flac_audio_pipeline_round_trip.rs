@@ -14,10 +14,8 @@
 //! saw zlib magic bytes (0x78 0x9C) instead of `fLaC` and reported
 //! "invalid stream header" at every GOP boundary.
 //!
-//! The fix threads the file's compression codec through `AudioEngine`
-//! and branches on block variant: `GopBlock` → decompress first, then
-//! feed to FlacReader. `FrameBlock` → raw passthrough (legacy
-//! legacy per-frame wire format).
+//! The fix threads the file's compression codec through `AudioEngine`:
+//! decompress the per-GOP audio payload, then feed to FlacReader.
 //!
 //! ## Test design
 //!
@@ -116,98 +114,74 @@ fn flac_audio_pipeline_round_trip_on_real_fixture() {
         .next_frame()
         .expect("next_frame should not surface fixture errors")
     {
-        match block {
-            zmbc_core::ContainerBlock::Frame(f) => {
-                // Legacy per-frame FLAC slice — should be raw (no
-                // compression) per the pre-O.9b wire format. The 1337
-                // fixture is O.9b, so this branch is expected to be
-                // empty in practice.
-                if !f.audio_payload.is_empty() {
-                    // No `mut` needed: only `streaminfo()` is called
-                    // (which is `&self`). The GopBlock branch below
-                    // does need `mut` for `samples()`.
-                    let fr = FlacReader::new(Cursor::new(&f.audio_payload))
-                        .expect("legacy Frame audio must be a valid FLAC stream");
-                    let _ = fr.streaminfo();
-                }
-            }
-            zmbc_core::ContainerBlock::Gop(g) => {
-                gop_count += 1;
-                let cap = g.audio.gop_audio_uncompressed as usize;
-                // Step 1: decompress using the lead-in's declared
-                // `gop_audio_uncompressed` as the §3.2 bomb cap.
-                //
-                // **Semantics note:** `gop_audio_uncompressed` is the
-                // size of the *decoded PCM* (per the wire format),
-                // not the size of the *decompressed FLAC stream*.
-                // FLAC is always ≤ its decoded PCM in size (it's a
-                // lossless audio codec that compresses bytes, not
-                // samples), so `gop_audio_uncompressed` is a valid
-                // **upper bound** for the FLAC-stream decompress
-                // even though the two values are not equal. The cap
-                // exists to reject a malicious .zmbc that crafts a
-                // tiny `gop_audio_payload` decompressing to
-                // gigabytes — not to assert equality.
-                let decompressed = zmbc_core::decompress(
-                    &g.audio.gop_audio_payload,
-                    compression,
-                    cap,
-                )
-                .unwrap_or_else(|e| {
-                    panic!("GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}")
-                });
-                assert!(
-                    decompressed.len() <= cap,
-                    "GOP {gop_count}: decompressed FLAC stream size \
+        let zmbc_core::ContainerBlock::Gop(g) = block;
+        gop_count += 1;
+        let cap = g.audio.gop_audio_uncompressed as usize;
+        // Step 1: decompress using the lead-in's declared
+        // `gop_audio_uncompressed` as the §3.2 bomb cap.
+        //
+        // **Semantics note:** `gop_audio_uncompressed` is the
+        // size of the *decoded PCM* (per the wire format),
+        // not the size of the *decompressed FLAC stream*.
+        // FLAC is always ≤ its decoded PCM in size (it's a
+        // lossless audio codec that compresses bytes, not
+        // samples), so `gop_audio_uncompressed` is a valid
+        // **upper bound** for the FLAC-stream decompress
+        // even though the two values are not equal. The cap
+        // exists to reject a malicious .zmbc that crafts a
+        // tiny `gop_audio_payload` decompressing to
+        // gigabytes — not to assert equality.
+        let decompressed = zmbc_core::decompress(&g.audio.gop_audio_payload, compression, cap)
+            .unwrap_or_else(|e| {
+                panic!("GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}")
+            });
+        assert!(
+            decompressed.len() <= cap,
+            "GOP {gop_count}: decompressed FLAC stream size \
                      ({}) must be ≤ gop_audio_uncompressed cap ({cap}); \
                      this would indicate an encoder bug or a swap of \
                      the FLAC-stream and PCM size fields",
-                    decompressed.len()
-                );
-                // Sanity: a real FLAC stream is at least the 4-byte
-                // `fLaC` magic + a 38-byte STREAMINFO block = 42 bytes
-                // minimum. A 0-byte or near-0-byte result is
-                // suspicious (likely an empty/corrupt payload).
-                assert!(
-                    decompressed.len() >= 42,
-                    "GOP {gop_count}: decompressed FLAC stream is \
+            decompressed.len()
+        );
+        // Sanity: a real FLAC stream is at least the 4-byte
+        // `fLaC` magic + a 38-byte STREAMINFO block = 42 bytes
+        // minimum. A 0-byte or near-0-byte result is
+        // suspicious (likely an empty/corrupt payload).
+        assert!(
+            decompressed.len() >= 42,
+            "GOP {gop_count}: decompressed FLAC stream is \
                      suspiciously small ({} bytes); expected at least \
                      the 4-byte `fLaC` magic + 38-byte STREAMINFO",
-                    decompressed.len()
-                );
+            decompressed.len()
+        );
 
-                // Step 2: assert the magic bytes are `fLaC` (the bug
-                // would surface as a different magic — e.g. 0x78 0x9C
-                // for zlib).
-                assert!(
-                    decompressed.starts_with(b"fLaC"),
-                    "GOP {gop_count}: decompressed bytes must start with \
+        // Step 2: assert the magic bytes are `fLaC` (the bug
+        // would surface as a different magic — e.g. 0x78 0x9C
+        // for zlib).
+        assert!(
+            decompressed.starts_with(b"fLaC"),
+            "GOP {gop_count}: decompressed bytes must start with \
                      `fLaC` magic; got {:02X?} (first 4 bytes)",
-                    &decompressed[..4.min(decompressed.len())]
-                );
+            &decompressed[..4.min(decompressed.len())]
+        );
 
-                // Step 3: feed to FlacReader and assert no error and
-                // non-empty PCM.
-                let mut fr = FlacReader::new(Cursor::new(&decompressed))
-                    .unwrap_or_else(|e| panic!("GOP {gop_count}: FlacReader::new failed: {e}"));
-                let info = fr.streaminfo();
-                assert!(info.sample_rate > 0, "GOP {gop_count}: zero sample rate");
-                assert!(info.channels > 0, "GOP {gop_count}: zero channels");
+        // Step 3: feed to FlacReader and assert no error and
+        // non-empty PCM.
+        let mut fr = FlacReader::new(Cursor::new(&decompressed))
+            .unwrap_or_else(|e| panic!("GOP {gop_count}: FlacReader::new failed: {e}"));
+        let info = fr.streaminfo();
+        assert!(info.sample_rate > 0, "GOP {gop_count}: zero sample rate");
+        assert!(info.channels > 0, "GOP {gop_count}: zero channels");
 
-                let pcm: Vec<i32> = fr
-                    .samples()
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap_or_else(|e| panic!("GOP {gop_count}: samples() failed: {e}"));
-                assert!(
-                    !pcm.is_empty(),
-                    "GOP {gop_count}: decoded PCM must be non-empty"
-                );
-                total_pcm_samples += pcm.len() as u64;
-            }
-            // `ContainerBlock` is `#[non_exhaustive]` — future wire
-            // layouts would land here. Today only Frame | Gop.
-            _ => panic!("unknown ContainerBlock variant — file may be from a newer format version"),
-        }
+        let pcm: Vec<i32> = fr
+            .samples()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|e| panic!("GOP {gop_count}: samples() failed: {e}"));
+        assert!(
+            !pcm.is_empty(),
+            "GOP {gop_count}: decoded PCM must be non-empty"
+        );
+        total_pcm_samples += pcm.len() as u64;
     }
 
     assert!(
@@ -240,20 +214,19 @@ fn fixture_gop_audio_uncompressed_is_consistent() {
         .next_frame()
         .expect("next_frame should not surface fixture errors")
     {
-        if let zmbc_core::ContainerBlock::Gop(g) = block {
-            if !g.audio.gop_audio_payload.is_empty() {
-                assert!(
-                    g.audio.gop_audio_uncompressed > 0,
-                    "GOP with non-empty gop_audio_payload must have \
+        let zmbc_core::ContainerBlock::Gop(g) = block;
+        if !g.audio.gop_audio_payload.is_empty() {
+            assert!(
+                g.audio.gop_audio_uncompressed > 0,
+                "GOP with non-empty gop_audio_payload must have \
                      non-zero gop_audio_uncompressed; got {}",
-                    g.audio.gop_audio_uncompressed
-                );
-                assert_eq!(
-                    g.audio.gop_audio_compressed as usize,
-                    g.audio.gop_audio_payload.len(),
-                    "gop_audio_compressed must equal gop_audio_payload.len()"
-                );
-            }
+                g.audio.gop_audio_uncompressed
+            );
+            assert_eq!(
+                g.audio.gop_audio_compressed as usize,
+                g.audio.gop_audio_payload.len(),
+                "gop_audio_compressed must equal gop_audio_payload.len()"
+            );
         }
     }
 }

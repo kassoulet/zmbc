@@ -907,10 +907,10 @@ impl PlayerApp {
         self.crt_settings_open = open;
     }
 
-    /// In-app "Save Frame as PNG" panel.
+    /// In-app "Save Frame as PNG/AVIF" panel.
     pub(crate) fn render_save_panel(&mut self, ctx: &egui::Context) {
         let mut open = self.save_panel_open;
-        egui::Window::new("Save Frame as PNG")
+        egui::Window::new("Save Frame as PNG/AVIF")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
@@ -925,13 +925,22 @@ impl PlayerApp {
                     ui.colored_label(Color32::from_rgb(220, 80, 80), "Filename is empty.");
                     return;
                 }
-                // Append .png if the user did not.
-                let target = ensure_png_ext(&self.save_filename);
+                // Append .png (or .avif if the user typed .avif) if the user did not provide an extension.
+                let target = ensure_image_ext(&self.save_filename);
                 let path = PathBuf::from(&target);
 
                 ui.horizontal(|ui| {
                     if ui.button(format!("💾 Save → {}", path.display())).clicked() {
-                        match write_png_rgba(&path, self.width, self.height, &self.current_rgba) {
+                        let result = if path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("avif"))
+                        {
+                            write_avif_rgba(&path, self.width, self.height, &self.current_rgba)
+                        } else {
+                            write_png_rgba(&path, self.width, self.height, &self.current_rgba)
+                        };
+                        match result {
                             Ok(()) => {
                                 self.error_message = Some(format!("💾 saved {}", path.display()));
                                 self.save_panel_open = false;
@@ -1018,12 +1027,33 @@ pub(crate) fn draw_sparkline(
     });
 }
 
-pub(crate) fn ensure_png_ext(s: &str) -> String {
-    if s.to_ascii_lowercase().ends_with(".png") {
+pub(crate) fn ensure_image_ext(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with(".png") || lower.ends_with(".avif") {
         s.to_string()
     } else {
         format!("{s}.png")
     }
+}
+
+pub(crate) fn write_avif_rgba(
+    path: &Path,
+    width: u16,
+    height: u16,
+    rgba: &[u8],
+) -> Result<(), String> {
+    use ravif::{Encoder, Img};
+    use rgb::FromSlice;
+
+    let img = Img::new(rgba.as_rgba(), width as usize, height as usize);
+    let encoded = Encoder::new()
+        .with_quality(85.0)
+        .with_speed(4)
+        .encode_rgba(img)
+        .map_err(|e| format!("avif encode: {e}"))?;
+
+    std::fs::write(path, &encoded.avif_file).map_err(|e| format!("write {path:?}: {e}"))?;
+    Ok(())
 }
 
 pub(crate) fn write_png_rgba(

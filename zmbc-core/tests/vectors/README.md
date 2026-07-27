@@ -58,7 +58,7 @@ cargo test -p zmbc-core --test conformance_vectors \
    compression, framerate, frame count, footer flag.
 2. **Whole-stream CRC-32C** — matches the trailer's stored value.
 3. **Frame 0 RGBA** — decoded via `SeekableZmbcReader::next_frame` +
-   `ZmbzDecoder::decode_gop_atomic` (or `FrameBlock::decode`), compared
+   `ZmbzDecoder::decode_gop_atomic`, compared
    byte-for-byte against the committed `.rgba` golden.
 4. **Seek accuracy** (seek vector only) — `seek_to_frame(N)` at five
    targets across the GOP schedule, each checked byte-exact against its

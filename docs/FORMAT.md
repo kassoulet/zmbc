@@ -606,7 +606,7 @@ uploads), so readers **must not trust size fields blindly**:
 
 ## Inner Video Bitstream
 
-Each `KeyframeFrameBlock`'s `gop_video_payload` is **one** compressed inner-ZMBV
+Each GOP block's `gop_video_payload` is **one** compressed inner-ZMBV
 stream covering the GOP's keyframe plus every nested delta — the inner
 streams are concatenated uncompressed-byte-for-byte in delta order inside the
 GOP's compressed payload. The compressed stream is a private dialect

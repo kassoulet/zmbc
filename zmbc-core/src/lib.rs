@@ -22,7 +22,6 @@ pub mod decode;
 pub mod encode;
 pub mod error;
 pub mod footer;
-pub mod frame;
 pub mod gop_block;
 pub mod header;
 pub mod metadata;
@@ -45,7 +44,6 @@ pub use footer::{
     GopStat, IndexEntry, Trailer, ZmbzIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE,
     ZIDX_SENTINEL,
 };
-pub use frame::{FrameBlock, FrameFlags};
 pub use gop_block::{read_gop_block, GopAudioStream, GopBlock, GopTimeAudio, GopVideoStream};
 pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader, FIRST_GOP_OFFSET,

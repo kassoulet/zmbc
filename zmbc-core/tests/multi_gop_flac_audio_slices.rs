@@ -1,3 +1,4 @@
+#![allow(clippy::doc_lazy_continuation)]
 //! Multi-GOP `.zmbc` with FLAC audio — verify every frame gets a
 //! non-empty audio slice and that video frames round-trip correctly.
 //!
@@ -41,7 +42,7 @@ const GOP_COUNT: usize = 3;
 const K: u16 = 3;
 const TOTAL_FRAMES: usize = GOP_COUNT * K as usize;
 
-// ── Helpers ─────────────────────────────────────────────────────────────-
+// ── Helpers ──────────────────────────────────────────────────────────────
 
 /// Verify every frame in a multi-GOP `.zmbc` gets a non-empty audio slice.
 fn run_audio_test(compression: CompressionType) {
@@ -63,71 +64,53 @@ fn run_audio_test(compression: CompressionType) {
 
     let mut global_frame = 0usize;
     while let Some(block) = reader.next_frame().expect("walk blocks") {
-        match block {
-            ContainerBlock::Gop(g) => {
-                let k = g.frame_count as usize;
-                let gop_start_frame = global_frame;
+        let ContainerBlock::Gop(g) = block;
+        let k = g.frame_count as usize;
+        let gop_start_frame = global_frame;
 
-                // Decompress the GOP's continuous FLAC stream.
-                let decompressed = zmbc_core::decompress(
-                    &g.audio.gop_audio_payload,
-                    header.compression,
-                    g.audio.gop_audio_uncompressed as usize,
-                )
-                .expect("decompress GOP audio");
+        // Decompress the GOP's continuous FLAC stream.
+        let decompressed = zmbc_core::decompress(
+            &g.audio.gop_audio_payload,
+            header.compression,
+            g.audio.gop_audio_uncompressed as usize,
+        )
+        .expect("decompress GOP audio");
 
-                // Decode to interleaved PCM samples.
-                let mut flac_reader =
-                    FlacReader::new(Cursor::new(&decompressed)).expect("FlacReader open");
-                let pcm: Vec<i32> = flac_reader
-                    .samples()
-                    .collect::<Result<Vec<_>, _>>()
-                    .expect("decode FLAC samples");
+        // Decode to interleaved PCM samples.
+        let mut flac_reader = FlacReader::new(Cursor::new(&decompressed)).expect("FlacReader open");
+        let pcm: Vec<i32> = flac_reader
+            .samples()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("decode FLAC samples");
 
-                // Split the continuous PCM stream into per-frame slices using
-                // the same R.8 floor math the player uses. `pcm` contains
-                // only this GOP's audio, so offsets are relative to the
-                // GOP's first sample.
-                let gop_start_samples = zmbc_core::cumulative_samples(
-                    gop_start_frame,
-                    header.framerate,
-                    DEFAULT_SAMPLE_RATE,
-                );
-                for f in 0..k {
-                    let frame_n = gop_start_frame + f;
-                    let start = zmbc_core::cumulative_samples(
-                        frame_n,
-                        header.framerate,
-                        DEFAULT_SAMPLE_RATE,
-                    )
+        // Split the continuous PCM stream into per-frame slices using
+        // the same R.8 floor math the player uses. `pcm` contains
+        // only this GOP's audio, so offsets are relative to the
+        // GOP's first sample.
+        let gop_start_samples =
+            zmbc_core::cumulative_samples(gop_start_frame, header.framerate, DEFAULT_SAMPLE_RATE);
+        for f in 0..k {
+            let frame_n = gop_start_frame + f;
+            let start =
+                zmbc_core::cumulative_samples(frame_n, header.framerate, DEFAULT_SAMPLE_RATE)
                     .saturating_sub(gop_start_samples);
-                    let end = zmbc_core::cumulative_samples(
-                        frame_n + 1,
-                        header.framerate,
-                        DEFAULT_SAMPLE_RATE,
-                    )
+            let end =
+                zmbc_core::cumulative_samples(frame_n + 1, header.framerate, DEFAULT_SAMPLE_RATE)
                     .saturating_sub(gop_start_samples)
                     .min(pcm.len() / DEFAULT_CHANNELS as usize);
-                    let slice =
-                        &pcm[start * DEFAULT_CHANNELS as usize..end * DEFAULT_CHANNELS as usize];
-                    assert!(
-                        !slice.is_empty(),
-                        "frame {frame_n} (GOP {gop_start_frame}, offset {f}) has empty audio slice"
-                    );
-                    assert_eq!(
-                        slice.len(),
-                        (end - start) * DEFAULT_CHANNELS as usize,
-                        "frame {frame_n} audio slice must match expected channel count"
-                    );
-                }
-
-                global_frame += k;
-            }
-            ContainerBlock::Frame(_) => {
-                panic!("expected only GOP blocks in this synthetic file");
-            }
-            _ => panic!("unknown ContainerBlock variant"),
+            let slice = &pcm[start * DEFAULT_CHANNELS as usize..end * DEFAULT_CHANNELS as usize];
+            assert!(
+                !slice.is_empty(),
+                "frame {frame_n} (GOP {gop_start_frame}, offset {f}) has empty audio slice"
+            );
+            assert_eq!(
+                slice.len(),
+                (end - start) * DEFAULT_CHANNELS as usize,
+                "frame {frame_n} audio slice must match expected channel count"
+            );
         }
+
+        global_frame += k;
     }
 
     assert_eq!(global_frame, TOTAL_FRAMES, "walked all frames");
@@ -152,47 +135,37 @@ fn run_video_test(compression: CompressionType) {
 
     let mut global_frame = 0usize;
     while let Some(block) = reader.next_frame().expect("walk blocks") {
-        match block {
-            ContainerBlock::Gop(g) => {
-                let k = g.frame_count as usize;
+        let ContainerBlock::Gop(g) = block;
+        let k = g.frame_count as usize;
 
-                // Decode the GOP-atomic video stream and compare each frame
-                // to the original synthetic RGB565 frame.
-                let mut decoder = ZmbzDecoder::new_with_pixel_format(
-                    header.width,
-                    header.height,
-                    header.pixel_format,
-                );
-                let decoded = decoder
-                    .decode_gop_atomic(
-                        &g.video.gop_video_payload,
-                        header.compression,
-                        g.video.gop_video_uncompressed,
-                        g.video.keyframe_decompressed,
-                        g.frame_count as u32 - 1,
-                    )
-                    .expect("decode GOP video");
+        // Decode the GOP-atomic video stream and compare each frame
+        // to the original synthetic RGB565 frame.
+        let mut decoder =
+            ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+        let decoded = decoder
+            .decode_gop_atomic(
+                &g.video.gop_video_payload,
+                header.compression,
+                g.video.gop_video_uncompressed,
+                g.video.keyframe_decompressed,
+                g.frame_count as u32 - 1,
+            )
+            .expect("decode GOP video");
 
-                assert_eq!(decoded.len(), k, "GOP must decode to {k} frames");
+        assert_eq!(decoded.len(), k, "GOP must decode to {k} frames");
 
-                for (f, decoded_frame) in decoded.iter().enumerate() {
-                    let expected_raw = &all_frames[global_frame + f];
-                    let expected_rgba = zmbc_core::raw_to_rgba(expected_raw, 16, &[0u8; 768]);
-                    assert_eq!(
-                        decoded_frame.pixels,
-                        expected_rgba,
-                        "frame {} (GOP {global_frame}, offset {f}) pixels must round-trip",
-                        global_frame + f
-                    );
-                }
-
-                global_frame += k;
-            }
-            ContainerBlock::Frame(_) => {
-                panic!("expected only GOP blocks in this synthetic file");
-            }
-            _ => panic!("unknown ContainerBlock variant"),
+        for (f, decoded_frame) in decoded.iter().enumerate() {
+            let expected_raw = &all_frames[global_frame + f];
+            let expected_rgba = zmbc_core::raw_to_rgba(expected_raw, 16, &[0u8; 768]);
+            assert_eq!(
+                decoded_frame.pixels,
+                expected_rgba,
+                "frame {} (GOP {global_frame}, offset {f}) pixels must round-trip",
+                global_frame + f
+            );
         }
+
+        global_frame += k;
     }
 
     assert_eq!(global_frame, TOTAL_FRAMES, "walked all frames");

@@ -253,7 +253,7 @@ describe("buildSavePayload", () => {
     expect(buf).toEqual(bytes);
   });
 
-  it("sets description to empty, tags to empty, thumbnailBlob to null", async () => {
+  it("sets description to empty, tags to empty, thumbnailBlob to null, thumbnailMime to empty", async () => {
     const { buildSavePayload } = await import("../src/encode");
     const meta = makeMeta();
 
@@ -262,6 +262,7 @@ describe("buildSavePayload", () => {
     expect(payload.description).toBe("");
     expect(payload.tags).toEqual([]);
     expect(payload.thumbnailBlob).toBeNull();
+    expect(payload.thumbnailMime).toBe("");
   });
 
   it("handles 0 frame count and zero-size result", async () => {

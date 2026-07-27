@@ -124,7 +124,7 @@ Nearest-neighbor rendering, keyboard-driven. Reads everything from the self-desc
 
 ### Inspector (`zmbc-inspect`)
 
-Multiformat analyzer for both modern `.zmbc` and legacy DOSBox `.avi` files — frame-size charts, decoded snapshots, CRC verification, side-by-side comparison reports.
+Multiformat analyzer for `.zmbc` files — frame-size charts, decoded snapshots, CRC verification.
 
 ---
 
@@ -147,7 +147,7 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 | `zmbc-core` | Container + codec library (also compiles to wasm32) |
 | `zmbc-encoder` | CLI transcoder: `pack` / `info` / `verify` |
 | `zmbc-player` | Desktop viewer (`egui`/`eframe`) |
-| `zmbc-inspect` | Multiformat analyzer for `.zmbc` and legacy `.avi` |
+| `zmbc-inspect` | Multiformat analyzer for `.zmbc` |
 | `zmbc-decoder-wasm` | `wasm-bindgen` browser decoder |
 | `zmbc-web-player` | Browse-and-watch web app (Vite + TypeScript) |
 | `zmbc-web-player-shared` | Shared TS decoder/renderer/shaders |
@@ -160,7 +160,7 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 |---|---|
 | `scripts/zmbc-encode.sh` | Batch-encode with GOP/Opus variants in parallel |
 | `scripts/zmbc-concat.sh` | Concatenate multi-file captures into one `.zmbc` |
-| `scripts/zmbv-repack.sh` | Repack legacy DOSBox `.avi` → optimized `.mkv` |
+
 
 [`scripts/local/`](scripts/local/) contains personal/development scripts: compression benchmarks, historical benchmark tracking, and GOP data generation. These depend on local capture directories and aren't needed to use the project.
 

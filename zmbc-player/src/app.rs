@@ -57,7 +57,7 @@ pub(crate) const TIMING_WINDOW: usize = 120;
 const PAGE_STEP: u64 = 10;
 
 pub(crate) struct PlayerApp {
-    /// Container blocks (`Frame` or `Gop`) collected from the file.
+    /// Container blocks (`Gop`) collected from the file.
     /// Each block contributes `block.frame_count()` frames; we index
     /// by frame number via `frame_for_idx(target)` so the player
     /// doesn't care whether the file is per-frame or per-GOP.
@@ -190,9 +190,7 @@ impl PlayerApp {
         let mut reader =
             SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc file: {e}"))?;
 
-        // Walk all container units. Each unit may be a per-frame
-        // `FrameBlock` (pre-O.9b) or a per-GOP `GopBlock` (O.9b);
-        // the polymorphic reader abstracts the distinction.
+        // Walk all container units (GopBlock — O.9b+ only).
         let mut frames: Vec<zmbc_core::ContainerBlock> = Vec::new();
         while let Some(block) = reader
             .next_frame()
@@ -218,10 +216,8 @@ impl PlayerApp {
         );
 
         // Build keyframe_indices as cumulative frame offsets where each
-        // keyframe-bearing unit begins. For Frame variants every block
-        // can be a keyframe (matches the legacy <Vec<usize> of unit
-        // indices when frame_count==1 everywhere); for Gop variants
-        // each GOP pushes one entry (the GOP's first frame).
+        // keyframe-bearing unit begins. Each GOP pushes one entry
+        // (the GOP's first frame).
         let mut keyframe_indices: Vec<u64> = Vec::new();
         let mut cum: u64 = 0;
         for block in &frames {
@@ -249,10 +245,8 @@ impl PlayerApp {
         // the first GOP may be smaller (or equal). Using the header
         // here would try to decode a smaller GOP at the larger header
         // resolution and fail.
-        let (first_w, first_h) = match &frames[0] {
-            zmbc_core::ContainerBlock::Gop(g) => (g.gop_width, g.gop_height),
-            _ => (header.width, header.height),
-        };
+        let zmbc_core::ContainerBlock::Gop(first_gop) = &frames[0];
+        let (first_w, first_h) = (first_gop.gop_width, first_gop.gop_height);
         let mut decoder = ZmbzDecoder::new_with_pixel_format(first_w, first_h, header.pixel_format);
 
         // Pre-populated GOP cache (populated during first-frame decode so
@@ -263,39 +257,27 @@ impl PlayerApp {
         // First frame: route through the polymorphic decoder. For a GOP,
         // only the first decoded frame is needed (every GOP opens with
         // its keyframe).
-        let first_rgba = match &frames[0] {
-            zmbc_core::ContainerBlock::Frame(f) => decoder
-                .decode(&f.video_payload, compression)
-                .map_err(|e| format!("failed to decode first frame: {e}"))?,
-            zmbc_core::ContainerBlock::Gop(g) => {
-                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                let decoded = decoder
-                    .decode_gop_atomic(
-                        &g.video.gop_video_payload,
-                        compression,
-                        g.video.gop_video_uncompressed,
-                        g.video.keyframe_decompressed,
-                        n_minus_one,
-                    )
-                    .map_err(|e| format!("failed to decode first GOP: {e}"))?;
-                // Cache ALL decoded frames so advance() can index by raw
-                // GOP offset (0..K-1). Must be populated before consuming
-                // frame 0 from `decoded`.
-                gop_cache.front = decoded.iter().map(|f| f.pixels.clone()).collect();
-                gop_cache.front_unit = 0;
-                decoded
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| "GOP decode returned zero frames".to_string())?
-            }
-            // `ContainerBlock` is `#[non_exhaustive]` — future wire layouts
-            // would land here. Today only Frame and Gop are defined.
-            _ => {
-                return Err(
-                    "unknown ContainerBlock variant — file may be from a newer format version"
-                        .to_string(),
+        let first_rgba = {
+            let zmbc_core::ContainerBlock::Gop(g) = &frames[0];
+            let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+            let decoded = decoder
+                .decode_gop_atomic(
+                    &g.video.gop_video_payload,
+                    compression,
+                    g.video.gop_video_uncompressed,
+                    g.video.keyframe_decompressed,
+                    n_minus_one,
                 )
-            }
+                .map_err(|e| format!("failed to decode first GOP: {e}"))?;
+            // Cache ALL decoded frames so advance() can index by raw
+            // GOP offset (0..K-1). Must be populated before consuming
+            // frame 0 from `decoded`.
+            gop_cache.front = decoded.iter().map(|f| f.pixels.clone()).collect();
+            gop_cache.front_unit = 0;
+            decoded
+                .into_iter()
+                .next()
+                .ok_or_else(|| "GOP decode returned zero frames".to_string())?
         };
         let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -412,117 +394,98 @@ impl PlayerApp {
         let target = self.current_idx + 1;
         let (unit_idx, offset) = self.frame_for_idx(target);
         let block = &self.frames[unit_idx];
-        let frame_rgba = match block {
-            zmbc_core::ContainerBlock::Frame(f) => {
-                match self.decoder.decode(&f.video_payload, self.compression) {
-                    Ok(df) => df.pixels,
-                    Err(e) => {
-                        self.error_message = Some(e.to_string());
-                        return false;
-                    }
-                }
-            }
-            zmbc_core::ContainerBlock::Gop(g) => {
-                // Read per-GOP dimensions — fall back to header values
-                // for backward compat (gop_par == 0xFF means inherit).
-                let gop_w = g.gop_width;
-                let gop_h = g.gop_height;
-                // Extract GOP data (owned copies) while `block` borrows
-                // self.frames. We need owned values because the cache-miss
-                // path below will mutably borrow self.
-                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                let gop_payload = g.video.gop_video_payload.clone();
-                let gop_uncompressed = g.video.gop_video_uncompressed;
-                let gop_keyframe = g.video.keyframe_decompressed;
-                let gop_frame_count = g.frame_count;
-                // Use cached decoded frames if we're still in the same GOP block.
-                // Cache is populated on the first advance into a GOP; subsequent
-                // advances within the same GOP index into it O(1) instead of
-                // re-decoding all K frames (the hang bug: each advance previously
-                // decoded the entire GOP via decode_gop_atomic).
-                let cache_miss =
-                    unit_idx != self.gop_cache.front_unit || self.gop_cache.front.is_empty();
-                if cache_miss {
-                    self.gop_cache.misses += 1;
+        let zmbc_core::ContainerBlock::Gop(g) = block;
+        let frame_rgba = {
+            // Read per-GOP dimensions — fall back to header values
+            // for backward compat (gop_par == 0xFF means inherit).
+            let gop_w = g.gop_width;
+            let gop_h = g.gop_height;
+            // Extract GOP data (owned copies) while `block` borrows
+            // self.frames. We need owned values because the cache-miss
+            // path below will mutably borrow self.
+            let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+            let gop_payload = g.video.gop_video_payload.clone();
+            let gop_uncompressed = g.video.gop_video_uncompressed;
+            let gop_keyframe = g.video.keyframe_decompressed;
+            let gop_frame_count = g.frame_count;
+            // Use cached decoded frames if we're still in the same GOP block.
+            // Cache is populated on the first advance into a GOP; subsequent
+            // advances within the same GOP index into it O(1) instead of
+            // re-decoding all K frames (the hang bug: each advance previously
+            // decoded the entire GOP via decode_gop_atomic).
+            let cache_miss =
+                unit_idx != self.gop_cache.front_unit || self.gop_cache.front.is_empty();
+            if cache_miss {
+                self.gop_cache.misses += 1;
 
-                    // Poll any completed background decode so the back
-                    // buffer is ready before we check for a swap.
-                    self.poll_background_decode();
+                // Poll any completed background decode so the back
+                // buffer is ready before we check for a swap.
+                self.poll_background_decode();
 
-                    // Double-buffer: try swapping the back buffer (pre-decoded
-                    // next GOP) into the front. If the back buffer is ready
-                    // for this unit, we avoid blocking inline decode entirely.
-                    if self.gop_cache.back_unit == unit_idx && !self.gop_cache.back.is_empty() {
-                        // Swap front ↔ back atomically.
-                        self.gop_cache.front = std::mem::take(&mut self.gop_cache.back);
-                        self.gop_cache.front_unit = unit_idx;
-                        self.gop_cache.back_unit = usize::MAX;
-                        if self.verbose {
-                            eprintln!(
-                                "[video] GOP double-buffer swap: unit={unit_idx} K={} target={target}",
-                                gop_frame_count
-                            );
-                        }
-                    } else {
-                        // Back buffer not ready — inline decode (only for
-                        // the very first GOP or if the background thread
-                        // hasn't finished yet).
-                        self.decoder =
-                            ZmbzDecoder::new_with_pixel_format(gop_w, gop_h, self.pixel_format);
-                        let decode_t0 = Instant::now();
-                        let frames = match self.decoder.decode_gop_atomic(
-                            &gop_payload,
-                            self.compression,
-                            gop_uncompressed,
-                            gop_keyframe,
-                            n_minus_one,
-                        ) {
-                            Ok(f) => f,
-                            Err(e) => {
-                                self.error_message = Some(e.to_string());
-                                return false;
-                            }
-                        };
-                        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
-                        self.gop_cache.front = frames.into_iter().map(|f| f.pixels).collect();
-                        self.gop_cache.front_unit = unit_idx;
-                        if self.verbose {
-                            eprintln!(
-                                "[video] GOP cache inline decode: unit={unit_idx} K={} target={target} decode={decode_ms:.2}ms cache_size={}",
-                                gop_frame_count,
-                                self.gop_cache.front.len()
-                            );
-                        }
-                    }
-                    // Kick background decode for the next GOP so it's
-                    // ready in the back buffer before the next boundary.
-                    self.kick_background_decode(unit_idx + 1);
-                } else {
-                    self.gop_cache.hits += 1;
+                // Double-buffer: try swapping the back buffer (pre-decoded
+                // next GOP) into the front. If the back buffer is ready
+                // for this unit, we avoid blocking inline decode entirely.
+                if self.gop_cache.back_unit == unit_idx && !self.gop_cache.back.is_empty() {
+                    // Swap front ↔ back atomically.
+                    self.gop_cache.front = std::mem::take(&mut self.gop_cache.back);
+                    self.gop_cache.front_unit = unit_idx;
+                    self.gop_cache.back_unit = usize::MAX;
                     if self.verbose {
                         eprintln!(
-                            "[video] GOP cache hit: unit={unit_idx} offset={offset} target={target}"
+                            "[video] GOP double-buffer swap: unit={unit_idx} K={} target={target}",
+                            gop_frame_count
+                        );
+                    }
+                } else {
+                    // Back buffer not ready — inline decode (only for
+                    // the very first GOP or if the background thread
+                    // hasn't finished yet).
+                    self.decoder =
+                        ZmbzDecoder::new_with_pixel_format(gop_w, gop_h, self.pixel_format);
+                    let decode_t0 = Instant::now();
+                    let frames = match self.decoder.decode_gop_atomic(
+                        &gop_payload,
+                        self.compression,
+                        gop_uncompressed,
+                        gop_keyframe,
+                        n_minus_one,
+                    ) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            self.error_message = Some(e.to_string());
+                            return false;
+                        }
+                    };
+                    let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+                    self.gop_cache.front = frames.into_iter().map(|f| f.pixels).collect();
+                    self.gop_cache.front_unit = unit_idx;
+                    if self.verbose {
+                        eprintln!(
+                            "[video] GOP cache inline decode: unit={unit_idx} K={} target={target} decode={decode_ms:.2}ms cache_size={}",
+                            gop_frame_count,
+                            self.gop_cache.front.len()
                         );
                     }
                 }
-                match self.gop_cache.front.get(offset) {
-                    Some(pixels) => pixels.clone(),
-                    None => {
-                        self.error_message = Some(format!(
-                            "GOP unit {unit_idx} (K={gop_frame_count}) has no slot {offset} for target {target}",
-                        ));
-                        return false;
-                    }
+                // Kick background decode for the next GOP so it's
+                // ready in the back buffer before the next boundary.
+                self.kick_background_decode(unit_idx + 1);
+            } else {
+                self.gop_cache.hits += 1;
+                if self.verbose {
+                    eprintln!(
+                        "[video] GOP cache hit: unit={unit_idx} offset={offset} target={target}"
+                    );
                 }
             }
-            // ContainerBlock is #[non_exhaustive]; future wire layouts
-            // would land here. Today only Frame and Gop are defined.
-            _ => {
-                self.error_message = Some(
-                    "unknown ContainerBlock variant — file may be from a newer format version"
-                        .to_string(),
-                );
-                return false;
+            match self.gop_cache.front.get(offset) {
+                Some(pixels) => pixels.clone(),
+                None => {
+                    self.error_message = Some(format!(
+                        "GOP unit {unit_idx} (K={gop_frame_count}) has no slot {offset} for target {target}",
+                    ));
+                    return false;
+                }
             }
         };
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -532,10 +495,9 @@ impl PlayerApp {
         let prev_rgba = std::mem::replace(&mut self.current_rgba, frame_rgba);
         self.previous_rgba = Some(prev_rgba);
         if let Some(prev) = self.previous_rgba.as_ref() {
-            let (w, h) = match &self.frames[self.frame_for_idx(self.current_idx).0] {
-                zmbc_core::ContainerBlock::Gop(g) => (g.gop_width as usize, g.gop_height as usize),
-                _ => (self.width as usize, self.height as usize),
-            };
+            let (wu, _) = self.frame_for_idx(self.current_idx);
+            let zmbc_core::ContainerBlock::Gop(prev_gop) = &self.frames[wu];
+            let (w, h) = (prev_gop.gop_width as usize, prev_gop.gop_height as usize);
             let prev_img = ColorImage::from_rgba_unmultiplied([w, h], prev);
             self.previous_texture = Some(ctx.load_texture(
                 "zmbv-frame-prev",
@@ -594,7 +556,7 @@ impl PlayerApp {
     /// Spawn a background thread to decode the GOP block at `next_unit`
     /// into the back buffer. Delegates to `GopCache::kick_decode`.
     /// Per-GOP dimensions are read from the GopBlock; falls back to
-    /// header dimensions for Frame blocks (which are decoded inline).
+    /// header dimensions (used when per-GOP dimensions are not available).
     pub(crate) fn kick_background_decode(&mut self, next_unit: usize) {
         let (gop_w, gop_h) = match self.frames.get(next_unit) {
             Some(zmbc_core::ContainerBlock::Gop(g)) => (g.gop_width, g.gop_height),
@@ -645,10 +607,8 @@ impl PlayerApp {
         // the wire format stores them per-GOP for future multi-res files).
         let (kf_w, kf_h) = {
             let (kf_unit, _) = self.frame_for_idx(kf_cum);
-            match &self.frames[kf_unit] {
-                zmbc_core::ContainerBlock::Gop(g) => (g.gop_width, g.gop_height),
-                _ => (self.width, self.height),
-            }
+            let zmbc_core::ContainerBlock::Gop(kf_gop) = &self.frames[kf_unit];
+            (kf_gop.gop_width, kf_gop.gop_height)
         };
         self.decoder = ZmbzDecoder::new_with_pixel_format(kf_w, kf_h, self.pixel_format);
 
@@ -661,86 +621,59 @@ impl PlayerApp {
             let block = &self.frames[unit_idx];
             let block_count = block.frame_count() as u64;
             let t0 = Instant::now();
-            match block {
-                zmbc_core::ContainerBlock::Frame(f) => {
-                    let df = self.decoder.decode(&f.video_payload, compression);
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    match df {
-                        Ok(f) if current_cum == target => {
-                            self.current_rgba = f.pixels;
-                            final_ms = ms;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            self.error_message = Some(format!(
-                                "decode error during retreat at frame {current_cum}: {e}"
-                            ));
-                            return;
-                        }
-                    }
-                }
-                zmbc_core::ContainerBlock::Gop(g) => {
-                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                    let dec = decompress(
-                        &g.video.gop_video_payload,
-                        compression,
-                        g.video.gop_video_uncompressed as usize,
+            let zmbc_core::ContainerBlock::Gop(g) = block;
+            let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+            let dec = decompress(
+                &g.video.gop_video_payload,
+                compression,
+                g.video.gop_video_uncompressed as usize,
+            );
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match dec {
+                Ok(data) => {
+                    let mut stream = GopStreamDecoder::new(
+                        &mut self.decoder,
+                        &data,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
                     );
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    match dec {
-                        Ok(data) => {
-                            let mut stream = GopStreamDecoder::new(
-                                &mut self.decoder,
-                                &data,
-                                g.video.keyframe_decompressed,
-                                n_minus_one,
-                            );
-                            // Stream to the slot at `target`; decoder state
-                            // is advanced in-place, no full-Vec allocation.
-                            let slot = (target - current_cum) as usize;
-                            let mut idx = 0usize;
-                            let mut found = false;
-                            loop {
-                                match stream.try_next() {
-                                    Ok(Some(df)) => {
-                                        if idx == slot {
-                                            self.current_rgba = df.pixels;
-                                            final_ms = ms;
-                                            found = true;
-                                            break;
-                                        }
-                                        idx += 1;
-                                    }
-                                    Ok(None) => break,
-                                    Err(e) => {
-                                        self.error_message = Some(format!(
-                                            "decode error during retreat at GOP frame {current_cum}: {e}"
-                                        ));
-                                        return;
-                                    }
+                    // Stream to the slot at `target`; decoder state
+                    // is advanced in-place, no full-Vec allocation.
+                    let slot = (target - current_cum) as usize;
+                    let mut idx = 0usize;
+                    let mut found = false;
+                    loop {
+                        match stream.try_next() {
+                            Ok(Some(df)) => {
+                                if idx == slot {
+                                    self.current_rgba = df.pixels;
+                                    final_ms = ms;
+                                    found = true;
+                                    break;
                                 }
+                                idx += 1;
                             }
-                            if !found {
+                            Ok(None) => break,
+                            Err(e) => {
                                 self.error_message = Some(format!(
-                                    "GOP at frame {current_cum}: offset {slot} out of range (K={})",
-                                    g.frame_count
+                                    "decode error during retreat at GOP frame {current_cum}: {e}"
                                 ));
                                 return;
                             }
                         }
-                        Err(e) => {
-                            self.error_message = Some(format!(
-                                "decode error during retreat at GOP frame {current_cum}: {e}"
-                            ));
-                            return;
-                        }
+                    }
+                    if !found {
+                        self.error_message = Some(format!(
+                            "GOP at frame {current_cum}: offset {slot} out of range (K={})",
+                            g.frame_count
+                        ));
+                        return;
                     }
                 }
-                _ => {
-                    self.error_message = Some(
-                        "unknown ContainerBlock variant — file may be from a newer format version"
-                            .to_string(),
-                    );
+                Err(e) => {
+                    self.error_message = Some(format!(
+                        "decode error during retreat at GOP frame {current_cum}: {e}"
+                    ));
                     return;
                 }
             }
@@ -808,10 +741,8 @@ impl PlayerApp {
         // share header dimensions; stored per-GOP for future multi-res).
         let (kf_w, kf_h) = {
             let (kf_unit, _) = self.frame_for_idx(kf_cum);
-            match &self.frames[kf_unit] {
-                zmbc_core::ContainerBlock::Gop(g) => (g.gop_width, g.gop_height),
-                _ => (self.width, self.height),
-            }
+            let zmbc_core::ContainerBlock::Gop(kf_gop) = &self.frames[kf_unit];
+            (kf_gop.gop_width, kf_gop.gop_height)
         };
         self.decoder = ZmbzDecoder::new_with_pixel_format(kf_w, kf_h, self.pixel_format);
         let compression = self.compression;
@@ -823,89 +754,61 @@ impl PlayerApp {
             let block = &self.frames[unit_idx];
             let block_count = block.frame_count() as u64;
             let t0 = Instant::now();
-            match block {
-                zmbc_core::ContainerBlock::Frame(f) => {
-                    let df = self.decoder.decode(&f.video_payload, self.compression);
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    match df {
-                        Ok(f) if current_cum == target => {
-                            self.current_rgba = f.pixels;
-                            final_ms = ms;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            self.error_message = Some(format!(
-                                "decode error during seek at frame {current_cum}: {e}"
-                            ));
-                            return;
-                        }
-                    }
-                    let _ = compression;
-                }
-                zmbc_core::ContainerBlock::Gop(g) => {
-                    let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                    let dec = decompress(
-                        &g.video.gop_video_payload,
-                        self.compression,
-                        g.video.gop_video_uncompressed as usize,
+            let zmbc_core::ContainerBlock::Gop(g) = block;
+            let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+            let dec = decompress(
+                &g.video.gop_video_payload,
+                self.compression,
+                g.video.gop_video_uncompressed as usize,
+            );
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match dec {
+                Ok(data) => {
+                    let mut stream = GopStreamDecoder::new(
+                        &mut self.decoder,
+                        &data,
+                        g.video.keyframe_decompressed,
+                        n_minus_one,
                     );
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    match dec {
-                        Ok(data) => {
-                            let mut stream = GopStreamDecoder::new(
-                                &mut self.decoder,
-                                &data,
-                                g.video.keyframe_decompressed,
-                                n_minus_one,
-                            );
-                            let slot = (target - current_cum) as usize;
-                            let mut idx = 0usize;
-                            let mut found = false;
-                            loop {
-                                match stream.try_next() {
-                                    Ok(Some(df)) => {
-                                        if idx == slot {
-                                            self.current_rgba = df.pixels;
-                                            final_ms = ms;
-                                            found = true;
-                                            break;
-                                        }
-                                        idx += 1;
-                                    }
-                                    Ok(None) => break,
-                                    Err(e) => {
-                                        self.error_message = Some(format!(
-                                            "decode error during seek at GOP frame {current_cum}: {e}"
-                                        ));
-                                        return;
-                                    }
+                    let slot = (target - current_cum) as usize;
+                    let mut idx = 0usize;
+                    let mut found = false;
+                    loop {
+                        match stream.try_next() {
+                            Ok(Some(df)) => {
+                                if idx == slot {
+                                    self.current_rgba = df.pixels;
+                                    final_ms = ms;
+                                    found = true;
+                                    break;
                                 }
+                                idx += 1;
                             }
-                            if !found {
+                            Ok(None) => break,
+                            Err(e) => {
                                 self.error_message = Some(format!(
-                                    "GOP at frame {current_cum}: offset {slot} out of range (K={})",
-                                    g.frame_count
+                                    "decode error during seek at GOP frame {current_cum}: {e}"
                                 ));
                                 return;
                             }
                         }
-                        Err(e) => {
-                            self.error_message = Some(format!(
-                                "decode error during seek at GOP frame {current_cum}: {e}"
-                            ));
-                            return;
-                        }
                     }
-                    let _ = compression;
+                    if !found {
+                        self.error_message = Some(format!(
+                            "GOP at frame {current_cum}: offset {slot} out of range (K={})",
+                            g.frame_count
+                        ));
+                        return;
+                    }
                 }
-                _ => {
-                    self.error_message = Some(
-                        "unknown ContainerBlock variant — file may be from a newer format version"
-                            .to_string(),
-                    );
+                Err(e) => {
+                    self.error_message = Some(format!(
+                        "decode error during seek at GOP frame {current_cum}: {e}"
+                    ));
                     return;
                 }
             }
+            let _ = compression;
             current_cum += block_count;
         }
         self.current_idx = target;
@@ -1018,10 +921,11 @@ impl PlayerApp {
         // share header dimensions; stored per-GOP for future multi-res).
         let (upload_w, upload_h) = {
             let (unit_idx, _) = self.frame_for_idx(self.current_idx);
-            match &self.frames[unit_idx] {
-                zmbc_core::ContainerBlock::Gop(g) => (g.gop_width as usize, g.gop_height as usize),
-                _ => (self.width as usize, self.height as usize),
-            }
+            let zmbc_core::ContainerBlock::Gop(upload_gop) = &self.frames[unit_idx];
+            (
+                upload_gop.gop_width as usize,
+                upload_gop.gop_height as usize,
+            )
         };
         let img = ColorImage::from_rgba_unmultiplied([upload_w, upload_h], &self.current_rgba);
         let handle = ctx.load_texture(
@@ -1051,51 +955,35 @@ impl PlayerApp {
         self.log_gop_cache_stats();
         self.invalidate_gop_cache();
         let compression = self.compression;
-        // Read per-GOP dimensions from the first unit's GopBlock
-        // (or fall back to header dimensions for Frame blocks).
-        let (fw, fh) = match &self.frames[0] {
-            zmbc_core::ContainerBlock::Gop(g) => (g.gop_width, g.gop_height),
-            _ => (self.width, self.height),
-        };
+        // Read per-GOP dimensions from the first unit's GopBlock.
+        let zmbc_core::ContainerBlock::Gop(loop_first_gop) = &self.frames[0];
+        let (fw, fh) = (loop_first_gop.gop_width, loop_first_gop.gop_height);
         self.decoder = ZmbzDecoder::new_with_pixel_format(fw, fh, self.pixel_format);
         let t0 = Instant::now();
-        // Dispatch correctly for GOP vs Frame (the polymorphic
-        // video_payload() + single-frame decode() path doesn't
-        // work for GOP blocks — it would feed the entire GOP's
-        // compressed stream to decode(), hitting the §3.2 bomb
-        // cap or producing garbled pixels).
-        let frame = match &self.frames[0] {
-            zmbc_core::ContainerBlock::Frame(f) => self
-                .decoder
-                .decode(&f.video_payload, compression)
-                .map_err(|e| format!("decode error on loop: {e}")),
-            zmbc_core::ContainerBlock::Gop(g) => {
-                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                let frames = self.decoder.decode_gop_atomic(
-                    &g.video.gop_video_payload,
-                    compression,
-                    g.video.gop_video_uncompressed,
-                    g.video.keyframe_decompressed,
-                    n_minus_one,
-                );
-                // Cache the decoded frames for subsequent advances.
-                if let Ok(f) = &frames {
-                    let rgbs: Vec<Vec<u8>> = f.iter().map(|df| df.pixels.clone()).collect();
-                    self.gop_cache.front = rgbs;
-                    self.gop_cache.front_unit = 0;
-                }
-                frames
-                    .map_err(|e| format!("decode error on loop: {e}"))
-                    .and_then(|f| {
-                        f.into_iter()
-                            .next()
-                            .ok_or_else(|| "GOP decode returned zero frames".to_string())
-                    })
+        // Dispatch correctly for the polymorphic video_payload() path.
+        let frame = {
+            let zmbc_core::ContainerBlock::Gop(g) = &self.frames[0];
+            let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+            let frames = self.decoder.decode_gop_atomic(
+                &g.video.gop_video_payload,
+                compression,
+                g.video.gop_video_uncompressed,
+                g.video.keyframe_decompressed,
+                n_minus_one,
+            );
+            // Cache the decoded frames for subsequent advances.
+            if let Ok(f) = &frames {
+                let rgbs: Vec<Vec<u8>> = f.iter().map(|df| df.pixels.clone()).collect();
+                self.gop_cache.front = rgbs;
+                self.gop_cache.front_unit = 0;
             }
-            _ => Err(
-                "unknown ContainerBlock variant — file may be from a newer format version"
-                    .to_string(),
-            ),
+            frames
+                .map_err(|e| format!("decode error on loop: {e}"))
+                .and_then(|f| {
+                    f.into_iter()
+                        .next()
+                        .ok_or_else(|| "GOP decode returned zero frames".to_string())
+                })
         };
         let frame = match frame {
             Ok(f) => f,

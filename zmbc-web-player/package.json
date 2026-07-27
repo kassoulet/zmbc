@@ -9,8 +9,8 @@
     "preview": "vite preview",
     "build:wasm": "cd .. && npx wasm-pack build zmbc-decoder-wasm --release --no-opt --target web --out-dir $PWD/zmbc-web-player/pkg",
     "build:wasm-dev": "cd .. && npx wasm-pack build zmbc-decoder-wasm --dev --target web --out-dir $PWD/zmbc-web-player/pkg-dev",
-    "build:wasm-encoder": "cd .. && npx wasm-pack build zmbc-web-player/encoder-wasm --target web --out-dir $PWD/zmbc-web-player/pkg-encoder",
-    "build:wasm-encoder-dev": "cd .. && npx wasm-pack build zmbc-web-player/encoder-wasm --dev --target web --out-dir $PWD/zmbc-web-player/pkg-encoder-dev",
+    "build:wasm-encoder": "cd .. && npx wasm-pack build zmbc-encoder-wasm --target web --out-dir $PWD/zmbc-web-player/pkg-encoder",
+    "build:wasm-encoder-dev": "cd .. && npx wasm-pack build zmbc-encoder-wasm --dev --target web --out-dir $PWD/zmbc-web-player/pkg-encoder-dev",
     "pretest": "pnpm build:wasm-encoder-dev",
     "test": "vitest run",
     "test:e2e": "playwright test"

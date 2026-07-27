@@ -172,7 +172,7 @@ impl From<PixelFormat> for u8 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionType {
-    /// Legacy Zlib — pass-through raw ZMBV container blocks.
+    /// Zlib compression (deprecated for encoding — decoder support retained).
     Zlib = 0x00,
     /// Modern Zstd — deep-packed delta frame optimisation.
     Zstd = 0x01,

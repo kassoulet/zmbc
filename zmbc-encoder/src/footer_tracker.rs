@@ -3,7 +3,7 @@ use std::io::{BufWriter, Write};
 
 use crc32c::crc32c_append;
 use zmbc_core::chunk::{write_chunk, CHUNK_HEADER_SIZE};
-use zmbc_core::{FrameBlock, GopBlock, IndexEntry};
+use zmbc_core::{GopBlock, IndexEntry};
 
 // ── Frame-count reconciliation (R.11) ────────────────────────────────────
 
@@ -139,25 +139,20 @@ impl FooterIndexTracker {
     pub(crate) fn record(
         &mut self,
         _buf: &mut BufWriter<File>,
-        block: &FrameBlock,
+        _block_size: u32,
         is_keyframe: bool,
     ) -> Result<(), String> {
         self.recorded_frame_count += 1;
         if !self.emit {
             return Ok(());
         }
-        let mut block_bytes = Vec::new();
-        block
-            .write(&mut block_bytes)
-            .map_err(|e| format!("serialize block for CRC: {e}"))?;
-        let block_size = block_bytes.len() as u32;
 
         // On a keyframe boundary, flush the completed GOP into the index.
         if is_keyframe && self.has_pending {
             self.flush_pending_gop();
         }
 
-        self.current_gop_size += block_size;
+        self.current_gop_size += _block_size;
         self.has_pending = true;
 
         Ok(())

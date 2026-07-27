@@ -199,19 +199,10 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 let g = match read_container_block(
                     &mut Cursor::new(&gop_content),
                     block_idx as u64,
-                    header.max_video_payload_bytes(),
                     expect_time_audio,
                 ) {
                     Ok(Some(block)) => match block {
                         ContainerBlock::Gop(g) => g,
-                        other => {
-                            let msg =
-                                format!("GOP #{block_idx}: expected GopBlock, got {:?}", other);
-                            emit!(w, "  [FAIL] #{block_idx:>3}   G   {msg}");
-                            failures.push(msg);
-                            failed_blocks += 1;
-                            continue;
-                        }
                     },
                     Ok(None) => {
                         let msg = format!("GOP #{block_idx}: empty payload");

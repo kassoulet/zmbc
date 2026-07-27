@@ -188,80 +188,53 @@ impl AudioEngine {
                 continue;
             }
             let k = block.frame_count() as usize;
-            match block {
-                zmbc_core::ContainerBlock::Frame(_) => {
-                    if payload.len() % 2 != 0 {
-                        eprintln!(
-                            "PCM frame {cur_frame}: payload size {} not multiple of 2",
-                            payload.len()
-                        );
-                        frame_audio.push(Vec::new());
-                    } else {
-                        let samples: Vec<i16> = payload
-                            .chunks_exact(2)
-                            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        frame_audio.push(samples);
-                    }
-                    cur_frame += 1;
-                }
-                zmbc_core::ContainerBlock::Gop(g) => {
-                    // Use R.8 floor math for per-frame sample boundaries,
-                    // matching the FLAC decoder path.
-                    if payload.len() % 2 != 0 {
-                        eprintln!(
-                            "PCM GOP at frame {cur_frame}: payload size {} not multiple of 2",
-                            payload.len()
-                        );
-                        frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
-                    } else {
-                        let total_samples = payload.len() / 2;
-                        let has_rate =
-                            framerate.num != 0 && framerate.den != 0 && audio_sample_rate > 0;
-                        let bounds: Vec<(usize, usize)> = if has_rate {
-                            gop_frame_sample_bounds(
-                                k,
-                                total_samples,
-                                ch,
-                                cur_frame,
-                                framerate,
-                                audio_sample_rate,
-                                g.time_audio,
+            let zmbc_core::ContainerBlock::Gop(g) = block;
+            // Use R.8 floor math for per-frame sample boundaries,
+            // matching the FLAC decoder path.
+            if payload.len() % 2 != 0 {
+                eprintln!(
+                    "PCM GOP at frame {cur_frame}: payload size {} not multiple of 2",
+                    payload.len()
+                );
+                frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
+            } else {
+                let total_samples = payload.len() / 2;
+                let has_rate = framerate.num != 0 && framerate.den != 0 && audio_sample_rate > 0;
+                let bounds: Vec<(usize, usize)> = if has_rate {
+                    gop_frame_sample_bounds(
+                        k,
+                        total_samples,
+                        ch,
+                        cur_frame,
+                        framerate,
+                        audio_sample_rate,
+                        g.time_audio,
+                    )
+                } else {
+                    // No valid framerate — fall back to even-split.
+                    let ppf = total_samples / k;
+                    (0..k)
+                        .map(|f| {
+                            (
+                                f * ppf,
+                                if f == k - 1 {
+                                    total_samples
+                                } else {
+                                    (f + 1) * ppf
+                                },
                             )
-                        } else {
-                            // No valid framerate — fall back to even-split.
-                            let ppf = total_samples / k;
-                            (0..k)
-                                .map(|f| {
-                                    (
-                                        f * ppf,
-                                        if f == k - 1 {
-                                            total_samples
-                                        } else {
-                                            (f + 1) * ppf
-                                        },
-                                    )
-                                })
-                                .collect()
-                        };
-                        for (start, end) in bounds {
-                            let samples: Vec<i16> = payload[start * 2..end * 2]
-                                .chunks_exact(2)
-                                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                                .collect();
-                            frame_audio.push(samples);
-                        }
-                    }
-                    cur_frame += k as u64;
-                }
-                _ => {
-                    eprintln!("unknown ContainerBlock variant at frame {cur_frame} — file may be from a newer format version");
-                    let k = block.frame_count() as usize;
-                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
-                    cur_frame += k as u64;
-                    continue;
+                        })
+                        .collect()
+                };
+                for (start, end) in bounds {
+                    let samples: Vec<i16> = payload[start * 2..end * 2]
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    frame_audio.push(samples);
                 }
             }
+            cur_frame += k as u64;
         }
         if frame_audio.iter().all(|a| a.is_empty()) {
             return None;
@@ -325,32 +298,15 @@ impl AudioEngine {
                 cur_frame += k as u64;
                 continue;
             }
-            let time_audio = match block {
-                zmbc_core::ContainerBlock::Gop(g) => g.time_audio,
-                _ => None,
-            };
-            let decode_result: Result<(Vec<i16>, u32, u16), String> = match block {
-                zmbc_core::ContainerBlock::Gop(g) => {
-                    let cap = g.audio.gop_audio_uncompressed as usize;
-                    match zmbc_core::decompress(payload, compression, cap) {
-                        Ok(d) => decode_ogg_opus(
-                            &d,
-                            OPUS_DECODE_RATE,
-                            ch_cfg,
-                            max_frame_samples,
-                            verbose,
-                        ),
-                        Err(e) => Err(format!("decompress ({compression:?}): {e}")),
+            let zmbc_core::ContainerBlock::Gop(opus_gop) = block;
+            let time_audio = opus_gop.time_audio;
+            let decode_result: Result<(Vec<i16>, u32, u16), String> = {
+                let cap = opus_gop.audio.gop_audio_uncompressed as usize;
+                match zmbc_core::decompress(payload, compression, cap) {
+                    Ok(d) => {
+                        decode_ogg_opus(&d, OPUS_DECODE_RATE, ch_cfg, max_frame_samples, verbose)
                     }
-                }
-                _ => {
-                    eprintln!(
-                        "[audio] Opus: unsupported ContainerBlock variant at frame {cur_frame}"
-                    );
-                    let k = block.frame_count() as usize;
-                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
-                    cur_frame += k as u64;
-                    continue;
+                    Err(e) => Err(format!("decompress ({compression:?}): {e}")),
                 }
             };
             match decode_result {
@@ -414,21 +370,16 @@ impl AudioEngine {
         )
     }
 
-    /// FLAC payload: per-frame FLAC slice in legacy format; per-GOP
-    /// continuous FLAC stream in O.9b. Decode each FLAC stream
-    /// independently and split into K per-frame audio slices for GOPs.
+    /// FLAC payload: per-GOP continuous FLAC stream. Decode each FLAC
+    /// stream independently and split into K per-frame audio slices.
     ///
-    /// `compression` is the file's video compression codec. The O.9b
-    /// GOP audio payload (`gop_audio_payload`) is the
+    /// The GOP audio payload (`gop_audio_payload`) is the
     /// **zlib/zstd-compressed** continuous FLAC stream — the encoder
     /// wraps it in the same compression as video. We must decompress
     /// before handing to `claxon::FlacReader`, or FlacReader sees
     /// zlib/zstd magic bytes (0x78 0x9C or 0x28 0xB5 0x2F 0xFD)
     /// instead of `fLaC` and surfaces "Ill-formed FLAC stream:
     /// invalid stream header" (the original bug, fixed here).
-    ///
-    /// legacy per-frame per-Frame blocks carry an **uncompressed** FLAC slice
-    /// (the legacy wire format), so we pass them through raw.
     fn new_flac(
         frames: &[zmbc_core::ContainerBlock],
         framerate: zmbc_core::Framerate,
@@ -449,12 +400,6 @@ impl AudioEngine {
                 cur_frame += k as u64;
                 continue;
             }
-            // Branch on block variant: GOP audio is compressed, Frame
-            // audio (legacy pre-O.9b) is raw. Both arms feed directly
-            // into the polymorphic `decode_flac_slice(impl AsRef<[u8]>)`
-            // — no per-frame Vec allocation for the raw FrameBlock
-            // path.
-            //
             // For GopBlock we use `gop_audio_uncompressed` (from the
             // lead-in) as the §3.2 bomb-cap for `decompress` rather
             // than `0` (unlimited). The lead-in's declared
@@ -462,25 +407,14 @@ impl AudioEngine {
             // malicious .zmbc with a tiny compressed payload that
             // decompresses to gigabytes is rejected before it can OOM
             // the player.
-            let time_audio = match block {
-                zmbc_core::ContainerBlock::Gop(g) => g.time_audio,
-                _ => None,
-            };
-            let decode_result: Result<(Vec<i16>, u32, u16), String> = match block {
-                zmbc_core::ContainerBlock::Gop(g) => {
-                    let cap = g.audio.gop_audio_uncompressed as usize;
-                    match zmbc_core::decompress(payload, compression, cap) {
-                        Ok(d) => decode_flac_slice(&d),
-                        Err(e) => Err(format!("decompress ({compression:?}): {e}")),
-                    }
-                }
-                zmbc_core::ContainerBlock::Frame(_) => decode_flac_slice(payload),
-                _ => {
-                    eprintln!("unknown ContainerBlock variant at frame {cur_frame} — file may be from a newer format version");
-                    let k = block.frame_count() as usize;
-                    frame_audio.extend(std::iter::repeat_n(Vec::new(), k));
-                    cur_frame += k as u64;
-                    continue;
+            let zmbc_core::ContainerBlock::Gop(flac2_gop) = block;
+            let time_audio = flac2_gop.time_audio;
+            let decode_result: Result<(Vec<i16>, u32, u16), String> = {
+                let zmbc_core::ContainerBlock::Gop(g) = block;
+                let cap = g.audio.gop_audio_uncompressed as usize;
+                match zmbc_core::decompress(payload, compression, cap) {
+                    Ok(d) => decode_flac_slice(&d),
+                    Err(e) => Err(format!("decompress ({compression:?}): {e}")),
                 }
             };
             match decode_result {
@@ -839,7 +773,7 @@ impl AudioEngine {
 /// `i16` samples + the STREAMINFO sample rate + channel count.
 ///
 /// Polymorphic over `impl AsRef<[u8]>` so the call site can pass either
-/// a borrowed `&[u8]` (FrameBlock raw passthrough, no allocation) or
+/// a borrowed `&[u8]` (raw passthrough, no allocation) or
 /// a `&Vec<u8>` (GopBlock after `decompress`). This avoids the per-frame
 /// `payload.to_vec()` allocation that would otherwise burn 600+ Vecs
 /// for a 30-fps capture.

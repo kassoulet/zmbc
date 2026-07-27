@@ -11,9 +11,6 @@
   <div class="d-flex justify-content-between align-items-start mb-4">
     <h2 class="mb-0"><code>{{ filename }}</code></h2>
     <div>
-      <a href="/edit/{{ filename }}" class="btn btn-sm btn-outline-warning me-1">
-        &#9998; Edit
-      </a>
       <form action="/api/jobs/remove" method="POST" style="display:inline;">
         <input type="hidden" name="filename" value="{{ filename }}">
         <button type="submit" class="btn btn-sm btn-outline-danger"
@@ -274,8 +271,7 @@
             <p class="text-muted mb-0"><em>Skipped — no matching production found.</em></p>
           {% elif job.meta_state == "needs_review" %}
             <p class="text-muted mb-0">
-              <em>Pending review.</em>
-              <a href="/metadata" class="btn btn-sm btn-warning ms-2">Review</a>
+              <em>Pending review — use <a href="/player/#/studio" target="_blank">Studio</a> to confirm metadata.</em>
             </p>
           {% else %}
             <p class="text-muted mb-0"><em>No production metadata yet.</em></p>

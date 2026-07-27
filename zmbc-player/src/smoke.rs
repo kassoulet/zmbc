@@ -55,20 +55,11 @@ pub(crate) fn try_headless_smoke(args: &[String]) -> Result<SmokeOutcome, String
 /// Decode up to `max_frames` frames (0 = all) of `input.zmbc`. Returns
 /// the number of frames actually decoded plus the total frame count
 /// from the header.
-///
-/// The implementation intentionally mirrors the screenshot backdoor:
-/// Frame blocks feed the persistent delta decoder, GOP blocks are
-/// self-contained and recreate the decoder with the per-GOP dimensions.
 pub(crate) fn smoke_decode(input: &Path, max_frames: u64) -> Result<(u64, u64), String> {
     let file = File::open(input).map_err(|e| format!("open {input:?}: {e}"))?;
     let mut reader = SeekableZmbcReader::new(file).map_err(|e| format!("read {input:?}: {e}"))?;
     let header = reader.header().clone();
 
-    // Lazily initialize the decoder and track its dimensions so that
-    // delta state is preserved across consecutive legacy Frame blocks
-    // while every GOP still gets a fresh decoder sized to its own
-    // resolution.
-    let mut decoder: Option<ZmbzDecoder> = None;
     let mut decoded: u64 = 0;
 
     while let Some(block) = reader.next_frame().map_err(|e| format!("walk: {e}"))? {
@@ -76,62 +67,30 @@ pub(crate) fn smoke_decode(input: &Path, max_frames: u64) -> Result<(u64, u64), 
             break;
         }
 
-        match block {
-            ContainerBlock::Frame(f) => {
-                let dec = decoder.get_or_insert_with(|| {
-                    ZmbzDecoder::new_with_pixel_format(
-                        header.width,
-                        header.height,
-                        header.pixel_format,
-                    )
-                });
-                dec.decode(&f.video_payload, header.compression)
-                    .map_err(|e| format!("decode frame {decoded}: {e}"))?;
-                decoded += 1;
-            }
-            ContainerBlock::Gop(g) => {
-                let mut dec = ZmbzDecoder::new_with_pixel_format(
-                    g.gop_width,
-                    g.gop_height,
-                    header.pixel_format,
-                );
-                let data = decompress(
-                    &g.video.gop_video_payload,
-                    header.compression,
-                    g.video.gop_video_uncompressed as usize,
-                )
-                .map_err(|e| format!("decompress GOP at frame {decoded}: {e}"))?;
-                let n_minus_one = (g.frame_count as u32).saturating_sub(1);
-                let mut stream = GopStreamDecoder::new(
-                    &mut dec,
-                    &data,
-                    g.video.keyframe_decompressed,
-                    n_minus_one,
-                );
-                loop {
-                    match stream.try_next() {
-                        Ok(Some(_df)) => {
-                            decoded += 1;
-                            if max_frames > 0 && decoded >= max_frames {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            return Err(format!("decode GOP at frame {decoded}: {e}"));
-                        }
+        let ContainerBlock::Gop(g) = block;
+        let mut dec =
+            ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, header.pixel_format);
+        let data = decompress(
+            &g.video.gop_video_payload,
+            header.compression,
+            g.video.gop_video_uncompressed as usize,
+        )
+        .map_err(|e| format!("decompress GOP at frame {decoded}: {e}"))?;
+        let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+        let mut stream =
+            GopStreamDecoder::new(&mut dec, &data, g.video.keyframe_decompressed, n_minus_one);
+        loop {
+            match stream.try_next() {
+                Ok(Some(_df)) => {
+                    decoded += 1;
+                    if max_frames > 0 && decoded >= max_frames {
+                        break;
                     }
                 }
-                // GOPs are self-contained; do not keep a GOP-sized decoder
-                // around for subsequent legacy Frame blocks. A following
-                // Frame block will lazily create a header-sized decoder.
-                decoder = None;
-            }
-            _ => {
-                return Err(
-                    "unknown ContainerBlock variant — file may be from a newer format version"
-                        .to_string(),
-                );
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(format!("decode GOP at frame {decoded}: {e}"));
+                }
             }
         }
     }

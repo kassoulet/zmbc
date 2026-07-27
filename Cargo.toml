@@ -8,7 +8,7 @@ members = [
 ]
 exclude = [
     # wasm32-only encoder crate — not part of the workspace.  Build via:
-    #   wasm-pack build zmbc-web-player/encoder-wasm --target web --out-dir <path>
-    "zmbc-web-player/encoder-wasm",
+    #   wasm-pack build zmbc-encoder-wasm --target web --out-dir <path>
+    "zmbc-encoder-wasm",
 ]
 resolver = "2"

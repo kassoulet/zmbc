@@ -49,9 +49,7 @@ fn run_single_gop_audio_round_trip(compression: CompressionType) {
         .expect("read block")
         .expect("file contains one GOP block");
 
-    let ContainerBlock::Gop(g) = block else {
-        panic!("expected a GOP block");
-    };
+    let ContainerBlock::Gop(g) = block;
 
     // Decompress the GOP's continuous FLAC stream.
     let decompressed = zmbc_core::decompress(

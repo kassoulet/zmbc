@@ -98,21 +98,13 @@ fn per_gop_dimensions_round_trip() {
     let blocks: Vec<ContainerBlock> = std::iter::from_fn(|| reader.next_frame().unwrap()).collect();
     assert_eq!(blocks.len(), 2, "expected two GOP blocks");
 
-    match &blocks[0] {
-        ContainerBlock::Gop(g) => {
-            assert_eq!(g.gop_width, 8, "GOP 0 width must be 8");
-            assert_eq!(g.gop_height, 8, "GOP 0 height must be 8");
-        }
-        _ => panic!("block 0 must be a GOP"),
-    }
+    let ContainerBlock::Gop(g0) = &blocks[0];
+    assert_eq!(g0.gop_width, 8, "GOP 0 width must be 8");
+    assert_eq!(g0.gop_height, 8, "GOP 0 height must be 8");
 
-    match &blocks[1] {
-        ContainerBlock::Gop(g) => {
-            assert_eq!(g.gop_width, 16, "GOP 1 width must be 16");
-            assert_eq!(g.gop_height, 16, "GOP 1 height must be 16");
-        }
-        _ => panic!("block 1 must be a GOP"),
-    }
+    let ContainerBlock::Gop(g1) = &blocks[1];
+    assert_eq!(g1.gop_width, 16, "GOP 1 width must be 16");
+    assert_eq!(g1.gop_height, 16, "GOP 1 height must be 16");
 }
 
 #[test]
@@ -125,49 +117,41 @@ fn decode_each_gop_with_its_own_dimensions() {
     let blocks: Vec<ContainerBlock> = std::iter::from_fn(|| reader.next_frame().unwrap()).collect();
 
     // GOP 0: 8x8
-    match &blocks[0] {
-        ContainerBlock::Gop(g) => {
-            let mut decoder = ZmbzDecoder::new_with_pixel_format(8, 8, PixelFormat::Rgb565);
-            let frames = decoder
-                .decode_gop_atomic(
-                    &g.video.gop_video_payload,
-                    compression,
-                    g.video.gop_video_uncompressed,
-                    g.video.keyframe_decompressed,
-                    g.frame_count as u32 - 1,
-                )
-                .expect("decode GOP 0");
-            assert_eq!(frames.len(), 3);
-            for f in &frames {
-                assert_eq!(f.pixels.len(), 8 * 8 * 4, "GOP 0 frame must be 8x8 RGBA");
-            }
-        }
-        _ => panic!("block 0 must be a GOP"),
+    let ContainerBlock::Gop(g0) = &blocks[0];
+    let mut decoder = ZmbzDecoder::new_with_pixel_format(8, 8, PixelFormat::Rgb565);
+    let frames0 = decoder
+        .decode_gop_atomic(
+            &g0.video.gop_video_payload,
+            compression,
+            g0.video.gop_video_uncompressed,
+            g0.video.keyframe_decompressed,
+            g0.frame_count as u32 - 1,
+        )
+        .expect("decode GOP 0");
+    assert_eq!(frames0.len(), 3);
+    for f in &frames0 {
+        assert_eq!(f.pixels.len(), 8 * 8 * 4, "GOP 0 frame must be 8x8 RGBA");
     }
 
     // GOP 1: 16x16
-    match &blocks[1] {
-        ContainerBlock::Gop(g) => {
-            let mut decoder = ZmbzDecoder::new_with_pixel_format(16, 16, PixelFormat::Rgb565);
-            let frames = decoder
-                .decode_gop_atomic(
-                    &g.video.gop_video_payload,
-                    compression,
-                    g.video.gop_video_uncompressed,
-                    g.video.keyframe_decompressed,
-                    g.frame_count as u32 - 1,
-                )
-                .expect("decode GOP 1");
-            assert_eq!(frames.len(), 3);
-            for f in &frames {
-                assert_eq!(
-                    f.pixels.len(),
-                    16 * 16 * 4,
-                    "GOP 1 frame must be 16x16 RGBA"
-                );
-            }
-        }
-        _ => panic!("block 1 must be a GOP"),
+    let ContainerBlock::Gop(g1) = &blocks[1];
+    let mut decoder1 = ZmbzDecoder::new_with_pixel_format(16, 16, PixelFormat::Rgb565);
+    let frames1 = decoder1
+        .decode_gop_atomic(
+            &g1.video.gop_video_payload,
+            compression,
+            g1.video.gop_video_uncompressed,
+            g1.video.keyframe_decompressed,
+            g1.frame_count as u32 - 1,
+        )
+        .expect("decode GOP 1");
+    assert_eq!(frames1.len(), 3);
+    for f in &frames1 {
+        assert_eq!(
+            f.pixels.len(),
+            16 * 16 * 4,
+            "GOP 1 frame must be 16x16 RGBA"
+        );
     }
 }
 
@@ -216,6 +200,5 @@ fn decode_gop_with_wrong_dimensions_fails_or_mismatches() {
                 }
             }
         }
-        _ => panic!("block 0 must be a GOP"),
     }
 }

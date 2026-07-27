@@ -72,12 +72,11 @@ Each source file in `zmbc-core/src/` has a `#[cfg(test)] mod tests` block.
 | `header.rs` | 21 | Header serialise/deserialise, magic validation, pixel format enums, framerate, FLAC STREAMINFO probe, reserved-bit rejection, dimension cap `MAX_DIMENSION=8192`, CRC domain |
 | `encode.rs` | 22 | All five pixel formats (pal8/RGB555/RGB565/RGB888/XRGB8888) through `encode_gop_atomic_video`, keyframe + delta frames, skip-blocks, empty-frames error paths, K=1 single-frame GOP, Zlib + Zstd compression |
 | `decode.rs` | 19 | `ZmbzDecoder::decode_gop_atomic` for all pixel formats, `decode` for per-frame blocks, `peek_frame_type`, `frame_diff` helpers, pixel-format dispatch |
-| `frame.rs` | 9 | `raw_to_rgba` for all BPP values, palette-backed pal8 → RGBA, byte-order correctness |
 | `gop_block.rs` | 8 | GOP lead-in serialise, CRC-32C computation/verification, `read_gop_block`, `GopBlock::write` + `on_wire_len` |
 | `footer.rs` | 14 | Footer index parse-from-end, IndexEntry serialise, Trailer write/read, per-GOP offset derivation, `index_start` invariant, whole-stream CRC |
 | `seekable.rs` | 10 | `SeekableZmbcReader::seek_to_frame` at first/middle/last boundaries, cross-GOP seek, `next_frame` walk, GOP cache hit/miss, header clone safety |
-| `reader.rs` | 6 | `ZmbcReader` streaming path, `next_frame` with Frame/Gop dispatch, zero-length file, truncated header |
-| `container_block.rs` | 4 | `ContainerBlock` enum dispatch (FrameBlock / GopBlock), `#[non_exhaustive]` forward-compat |
+| `reader.rs` | 6 | `ZmbcReader` streaming path, `next_frame` GopBlock dispatch, zero-length file, truncated header |
+| `container_block.rs` | 4 | `ContainerBlock` enum (GopBlock only), `#[non_exhaustive]` forward-compat |
 | `metadata.rs` | 16 | Metadata block encoding/decoding, UTF-8 validation, key-value round-trip, empty and oversize metadata rejection |
 | `error.rs` | 2 | Error display formatting, error conversion |
 
@@ -491,8 +490,6 @@ Unit tests in `zmbc-inspect/src/`:
 
 | File | Tests | What they cover |
 |------|-------|----------------|
-| `avi.rs` | 4 | AVI RIFF parser: chunk parsing, ZMBV stream detection |
-| `zmbv.rs` | 12 | Legacy DOSBox ZMBV decoder: keyframe/delta decompress, pal8/RGB565/RGB555/RGB888/XRGB8888, `peek_frame_type` |
 | `render.rs` | 2 | PNG/HTML frame rendering |
 | `stats.rs` | 9 | Frame statistics, compression ratio, per-frame breakdown |
 | `report.rs` | ~20 | Report generation (HTML/text), header dump, per-frame stats table |

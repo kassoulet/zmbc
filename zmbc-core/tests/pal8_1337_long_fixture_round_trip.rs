@@ -365,48 +365,22 @@ fn decode_frame0_rgba(path: &Path, expected_frames: u32) -> Vec<u8> {
         .next_frame()
         .expect("next_frame frame 0 read")
         .expect("frame 0 present despite header.frame_count > 0");
-    let mut decoder =
-        ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
-    // O.9b polymorphic dispatch: a `Frame` variant decodes via
-    // `block.video_payload` directly; a `Gop` variant decodes the
-    // entire GOP and returns the first frame's RGBA. The producer
-    // (CLI zlib/zstd) writes one of the two layouts — the dispatcher
-    // here matches whichever landed on disk.
-    let frame_pixels = match &block {
-        ContainerBlock::Frame(fb) => {
-            decoder
-                .decode(&fb.video_payload, header.compression)
-                .expect("decode frame 0 payload (FrameBlock path)")
-                .pixels
-        }
-        ContainerBlock::Gop(gb) => {
-            let mut dec = ZmbzDecoder::new_with_pixel_format(
-                header.width,
-                header.height,
-                header.pixel_format,
-            );
-            let frames = dec
-                .decode_gop_atomic(
-                    &gb.video.gop_video_payload,
-                    header.compression,
-                    gb.video.gop_video_uncompressed,
-                    gb.video.keyframe_decompressed,
-                    gb.frame_count.saturating_sub(1) as u32,
-                )
-                .expect("decode frame 0 payload (GopBlock path)");
-            frames[0].pixels.clone()
-        }
-        // `ContainerBlock` is `#[non_exhaustive]` to reserve the right
-        // to add new wire layouts in a forward-compatible way
-        // (e.g. a B-frame GOP shape). Today's writer only emits
-        // `Frame` or `Gop`, so the wildcard is dead weight in
-        // practice — but we keep it explicit rather than
-        // `unreachable!()` so adding a new variant doesn't blow up
-        // the integration test prematurely.
-        _ => panic!(
-            "decode_frame0_rgba: unknown ContainerBlock variant — \
-                 forward-incompatible writer?"
-        ),
+    let frame_pixels = {
+        let gb = match &block {
+            ContainerBlock::Gop(gb) => gb,
+        };
+        let mut dec =
+            ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+        let frames = dec
+            .decode_gop_atomic(
+                &gb.video.gop_video_payload,
+                header.compression,
+                gb.video.gop_video_uncompressed,
+                gb.video.keyframe_decompressed,
+                gb.frame_count.saturating_sub(1) as u32,
+            )
+            .expect("decode frame 0 payload (GopBlock path)");
+        frames[0].pixels.clone()
     };
     assert_eq!(
         frame_pixels.len(),

@@ -704,9 +704,7 @@ fn assert_time_audio_uniform_contract(zmbc_path: &Path, label: &str) {
 
     let mut gop_count = 0usize;
     while let Some(block) = reader.next_frame().expect("read block") {
-        let zmbc_core::ContainerBlock::Gop(g) = block else {
-            panic!("{label}: expected only GopBlocks, found a legacy FrameBlock");
-        };
+        let zmbc_core::ContainerBlock::Gop(g) = block;
         gop_count += 1;
         let ta = g.time_audio.unwrap_or_else(|| {
             panic!(
@@ -824,7 +822,7 @@ struct DecodedFrameMeta {
 /// Walk every ContainerBlock in `.zmbc` and decode the audio to bytes
 /// at the source's native bit depth. For GopBlocks, decompress
 /// `gop_audio_payload` and decode the FLAC stream via claxon. For
-/// legacy FrameBlocks, the audio payload is already raw FLAC (not
+/// the pre-GOP-atomic format, the audio payload is already raw FLAC (not
 /// wrapped in zlib/zstd). Returns an empty Vec when the file has no
 /// audio.
 ///
@@ -877,39 +875,15 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path, bits_per_sample: u8) -> Vec<u8> {
     let mut audio_gop_count: usize = 0;
 
     for block in &header_and_blocks.1 {
-        match block {
-            ContainerBlock::Gop(g) => {
-                gop_count += 1;
-                if !g.audio.gop_audio_payload.is_empty() {
-                    audio_gop_count += 1;
-                    let cap = g.audio.gop_audio_uncompressed as usize;
-                    match zmbc_core::decompress(&g.audio.gop_audio_payload, compression, cap) {
-                        Ok(decompressed) => match FlacReader::new(Cursor::new(&decompressed)) {
-                            Ok(mut flac_reader) => {
-                                let _info = flac_reader.streaminfo();
-                                let samples: Vec<i32> = flac_reader
-                                    .samples()
-                                    .map(|s| s.expect("claxon sample"))
-                                    .collect();
-                                all_samples.extend(samples);
-                            }
-                            Err(e) => eprintln!(
-                                "[zmbc_audio] claxon failed on {} B decompressed: {e}",
-                                decompressed.len()
-                            ),
-                        },
-                        Err(e) => eprintln!(
-                            "[zmbc_audio] decompress failed on {} B payload \
-                             (cap={cap}): {e}",
-                            g.audio.gop_audio_payload.len()
-                        ),
-                    }
-                }
-            }
-            ContainerBlock::Frame(f) if !f.audio_payload.is_empty() => {
-                audio_gop_count += 1;
-                match FlacReader::new(Cursor::new(&f.audio_payload)) {
+        let ContainerBlock::Gop(g) = block;
+        gop_count += 1;
+        if !g.audio.gop_audio_payload.is_empty() {
+            audio_gop_count += 1;
+            let cap = g.audio.gop_audio_uncompressed as usize;
+            match zmbc_core::decompress(&g.audio.gop_audio_payload, compression, cap) {
+                Ok(decompressed) => match FlacReader::new(Cursor::new(&decompressed)) {
                     Ok(mut flac_reader) => {
+                        let _info = flac_reader.streaminfo();
                         let samples: Vec<i32> = flac_reader
                             .samples()
                             .map(|s| s.expect("claxon sample"))
@@ -917,13 +891,16 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path, bits_per_sample: u8) -> Vec<u8> {
                         all_samples.extend(samples);
                     }
                     Err(e) => eprintln!(
-                        "[zmbc_audio] claxon failed on FrameBlock {} B \
-                         payload: {e}",
-                        f.audio_payload.len()
+                        "[zmbc_audio] claxon failed on {} B decompressed: {e}",
+                        decompressed.len()
                     ),
-                }
+                },
+                Err(e) => eprintln!(
+                    "[zmbc_audio] decompress failed on {} B payload \
+                             (cap={cap}): {e}",
+                    g.audio.gop_audio_payload.len()
+                ),
             }
-            _ => {}
         }
     }
 
@@ -973,37 +950,23 @@ fn decode_all_frames(zmbc_path: &Path) -> (zmbc_core::ZmbzHeader, Vec<DecodedFra
     let mut out: Vec<DecodedFrameMeta> = Vec::with_capacity(header.frame_count as usize);
     let mut frame_idx: u32 = 0;
     while let Some(block) = reader.next_frame().expect("next_frame") {
-        match &block {
-            ContainerBlock::Frame(fb) => {
-                let df = decoder
-                    .decode(&fb.video_payload, header.compression)
-                    .expect("decode FrameBlock");
-                out.push(DecodedFrameMeta {
-                    index: frame_idx,
-                    rgba: df.pixels,
-                });
-                frame_idx += 1;
-            }
-            ContainerBlock::Gop(gb) => {
-                let n_minus_one = (gb.frame_count as u32).saturating_sub(1);
-                let frames = decoder
-                    .decode_gop_atomic(
-                        &gb.video.gop_video_payload,
-                        header.compression,
-                        gb.video.gop_video_uncompressed,
-                        gb.video.keyframe_decompressed,
-                        n_minus_one,
-                    )
-                    .expect("decode GopBlock");
-                for df in frames {
-                    out.push(DecodedFrameMeta {
-                        index: frame_idx,
-                        rgba: df.pixels,
-                    });
-                    frame_idx += 1;
-                }
-            }
-            _ => {}
+        let ContainerBlock::Gop(gb) = &block;
+        let n_minus_one = (gb.frame_count as u32).saturating_sub(1);
+        let frames = decoder
+            .decode_gop_atomic(
+                &gb.video.gop_video_payload,
+                header.compression,
+                gb.video.gop_video_uncompressed,
+                gb.video.keyframe_decompressed,
+                n_minus_one,
+            )
+            .expect("decode GopBlock");
+        for df in frames {
+            out.push(DecodedFrameMeta {
+                index: frame_idx,
+                rgba: df.pixels,
+            });
+            frame_idx += 1;
         }
     }
     (header, out)
@@ -1948,9 +1911,9 @@ fn read_reference_png_by_index(dir: &Path, idx: u32) -> String {
 //     outcomes driven by `GopStreamDecoder`'s own error envelope
 //     preserves its identity as a regression fence for that exact
 //     boundary.
-//   - **Skips the FrameBlock arm**. `run_encoder_pack` only emits
-//     current-version `GopBlock` streams; legacy FrameBlock parity
-//     coverage is already provided by the synthetic parity tests.
+//   - **Only deals with `GopBlock` streams.** `run_encoder_pack` only emits
+//     current-version `GopBlock` streams; parity coverage is already provided
+//     by the synthetic parity tests.
 //
 // See ROADMAP and the audit note on multi-video streaming
 // decoder coverage for context.
@@ -2120,72 +2083,69 @@ fn e2e_streaming_decoder_byte_parity_for_matrix() {
             let mut frame_idx: u32 = 0;
             let mut gop_count: usize = 0;
             while let Some(block) = reader.next_frame().expect("next_frame") {
-                if let ContainerBlock::Gop(gb) = &block {
-                    gop_count += 1;
-                    let n_minus_one = (gb.frame_count as u32).saturating_sub(1);
+                let ContainerBlock::Gop(gb) = &block;
+                gop_count += 1;
+                let n_minus_one = (gb.frame_count as u32).saturating_sub(1);
 
-                    // Bulk path: collect all K frames via the public
-                    // Vec-returning API.
-                    let atomic_frames = atomic_decoder
-                        .decode_gop_atomic(
-                            &gb.video.gop_video_payload,
-                            compression,
-                            gb.video.gop_video_uncompressed,
-                            gb.video.keyframe_decompressed,
-                            n_minus_one,
-                        )
-                        .unwrap_or_else(|e| {
-                            panic!("{label}: GOP #{gop_count} decode_gop_atomic: {e}")
-                        });
-
-                    // Streaming path: decompress + construct
-                    // GopStreamDecoder + loop `try_next()` until `None`.
-                    // Deliberately no pre-flight `len() == gop_video_uncompressed`
-                    // assertion — that check lives inside `decode_gop_atomic`
-                    // and we want the streaming path's error envelope to
-                    // be exercised independently by `GopStreamDecoder`'s
-                    // own trailing-bytes cursor check.
-                    let decompressed = decompress(
+                // Bulk path: collect all K frames via the public
+                // Vec-returning API.
+                let atomic_frames = atomic_decoder
+                    .decode_gop_atomic(
                         &gb.video.gop_video_payload,
                         compression,
-                        gb.video.gop_video_uncompressed as usize,
-                    )
-                    .unwrap_or_else(|e| panic!("{label}: GOP #{gop_count} decompress: {e}"));
-                    let mut stream = GopStreamDecoder::new(
-                        &mut streaming_decoder,
-                        &decompressed,
+                        gb.video.gop_video_uncompressed,
                         gb.video.keyframe_decompressed,
                         n_minus_one,
-                    );
-                    let mut streaming_frames: Vec<DecodedFrame> = Vec::new();
-                    loop {
-                        match stream.try_next() {
-                            Ok(Some(f)) => streaming_frames.push(f),
-                            Ok(None) => break,
-                            Err(e) => {
-                                panic!("{label}: GOP #{gop_count} GopStreamDecoder::try_next: {e}")
-                            }
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: GOP #{gop_count} decode_gop_atomic: {e}"));
+
+                // Streaming path: decompress + construct
+                // GopStreamDecoder + loop `try_next()` until `None`.
+                // Deliberately no pre-flight `len() == gop_video_uncompressed`
+                // assertion — that check lives inside `decode_gop_atomic`
+                // and we want the streaming path's error envelope to
+                // be exercised independently by `GopStreamDecoder`'s
+                // own trailing-bytes cursor check.
+                let decompressed = decompress(
+                    &gb.video.gop_video_payload,
+                    compression,
+                    gb.video.gop_video_uncompressed as usize,
+                )
+                .unwrap_or_else(|e| panic!("{label}: GOP #{gop_count} decompress: {e}"));
+                let mut stream = GopStreamDecoder::new(
+                    &mut streaming_decoder,
+                    &decompressed,
+                    gb.video.keyframe_decompressed,
+                    n_minus_one,
+                );
+                let mut streaming_frames: Vec<DecodedFrame> = Vec::new();
+                loop {
+                    match stream.try_next() {
+                        Ok(Some(f)) => streaming_frames.push(f),
+                        Ok(None) => break,
+                        Err(e) => {
+                            panic!("{label}: GOP #{gop_count} GopStreamDecoder::try_next: {e}")
                         }
                     }
+                }
 
-                    assert_eq!(
-                        atomic_frames.len(),
-                        streaming_frames.len(),
-                        "{label}: GOP #{gop_count} yield count mismatch: \
+                assert_eq!(
+                    atomic_frames.len(),
+                    streaming_frames.len(),
+                    "{label}: GOP #{gop_count} yield count mismatch: \
                          decode_gop_atomic returned {}, streaming returned {} \
                          (expected equal; n_minus_one={n_minus_one})",
-                        atomic_frames.len(),
-                        streaming_frames.len()
-                    );
-                    for (i, (a, s)) in atomic_frames
-                        .iter()
-                        .zip(streaming_frames.iter())
-                        .enumerate()
-                    {
-                        assert_frames_byte_equal(a, s, &label, frame_idx + i as u32, gop_count);
-                    }
-                    frame_idx += gb.frame_count as u32;
+                    atomic_frames.len(),
+                    streaming_frames.len()
+                );
+                for (i, (a, s)) in atomic_frames
+                    .iter()
+                    .zip(streaming_frames.iter())
+                    .enumerate()
+                {
+                    assert_frames_byte_equal(a, s, &label, frame_idx + i as u32, gop_count);
                 }
+                frame_idx += gb.frame_count as u32;
             }
 
             total_gops += gop_count;

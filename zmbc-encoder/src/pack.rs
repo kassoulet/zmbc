@@ -1,4 +1,4 @@
-//! `pack` subcommand dispatch + the legacy `--input` mode encoders.
+//! `pack` subcommand dispatch + the `--input` mode encoder path.
 //!
 //! Extracted from `zmbc-encoder/src/main.rs` during the REFACTOR.md
 //! Task #4 split (2026-07-20).
@@ -77,7 +77,7 @@ pub(crate) fn warn_legacy_zlib_opts() {
 /// Routing logic:
 /// - `from_video` non-empty → [`streaming::run_encode_from_video`]
 ///   (the streaming `--from-video` path is the only one).
-/// - `input` Some → [`run_encode_from_flat`] (legacy `--input`
+/// - `input` Some → [`run_encode_from_flat`] (the `--input`
 ///   deep re-encode path).
 /// - both empty → `Err("must supply either --from-video or --input")`.
 #[allow(clippy::too_many_arguments)]
@@ -289,12 +289,12 @@ fn read_prefixed_frames(path: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(frames)
 }
 
-// ── `run_encode_from_flat` (legacy `--input` dispatch) ────────────────────
+// ── `run_encode_from_flat` (the `--input` dispatch) ───────────────────────────
 //
 // Deep re-encode all frames through ZmbzEncoder with the chosen
-// compression (zlib or zstd). The legacy mode-0 FrameBlock
-// pass-through path is removed; `--input` always goes through the
-// deep re-encode path for consistency with `--from-video`.
+// compression (zlib or zstd). The old mode-0 pass-through path is
+// removed; `--input` always goes through the deep re-encode path
+// for consistency with `--from-video`.
 #[allow(clippy::too_many_arguments)]
 fn run_encode_from_flat(
     video_path: &str,
@@ -357,8 +357,7 @@ fn run_encode_from_flat(
     };
 
     // Deep re-encode all frames through ZmbzEncoder with the
-    // chosen compression (zlib or zstd). The legacy mode-0
-    // FrameBlock pass-through path is removed.
+    // chosen compression (zlib or zstd).
     let bpp = pixel_format.bpp();
     let mut decoder = zmbc_core::ZmbzDecoder::new(width, height, bpp);
     let mut raw_frames: Vec<Vec<u8>> = Vec::with_capacity(video_frames.len());

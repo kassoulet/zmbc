@@ -436,7 +436,7 @@ impl ZmbzEncoder {
             // `framebuffer × 4` (a delta with raw-block fallbacks or a planar
             // keyframe body). Anything strictly larger than the cap is rejected
             // as `InvalidData`. The previous cap (`chunk.len() × 64.max(1 MB)`)
-            // was the LEGACY per-FrameBlock cap — it rejected valid high-res
+            // was the old per-chunk cap — it rejected valid high-res
             // deltas (e.g. 1920×1080 pal8 → ~8 MB).
             //
             // The cap is per-frame: keyframes (i == 0) carry a 1-byte flags
@@ -536,7 +536,7 @@ impl ZmbzEncoder {
     /// setting flags bit 2 (`SUB_FILTER_FLAG`) when sub is used.
     ///
     /// Returns a compressed inner-ZMBV byte stream ready to drop into
-    /// a [`crate::frame::FrameBlock`]'s `video_payload`.
+    /// a GopBlock's `video_payload`.
     pub fn encode_keyframe(
         &mut self,
         raw_pixels: &[u8],

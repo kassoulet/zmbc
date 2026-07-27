@@ -396,16 +396,15 @@ fn e2e_concat_loose_concat_rescales_to_first_input_dimensions() {
 
     let mut gop_idx = 0usize;
     while let Some(block) = reader.next_frame().expect("next_frame") {
-        if let ContainerBlock::Gop(gb) = &block {
-            assert_eq!(
-                (gb.gop_width, gb.gop_height),
-                (64, 48),
-                "GOP {gop_idx}: loose-concat should force all GOPs to first input dims, got ({}x{})",
-                gb.gop_width,
-                gb.gop_height
-            );
-            gop_idx += 1;
-        }
+        let ContainerBlock::Gop(gb) = &block;
+        assert_eq!(
+            (gb.gop_width, gb.gop_height),
+            (64, 48),
+            "GOP {gop_idx}: loose-concat should force all GOPs to first input dims, got ({}x{})",
+            gb.gop_width,
+            gb.gop_height
+        );
+        gop_idx += 1;
     }
     assert!(gop_idx >= 1, "expected at least 1 GOP, got {gop_idx}");
 
@@ -482,17 +481,16 @@ fn e2e_concat_multi_res_keeps_per_input_dimensions() {
 
     let mut gop_idx = 0usize;
     while let Some(block) = reader.next_frame().expect("next_frame") {
-        if let ContainerBlock::Gop(gb) = &block {
-            let expected = if gop_idx == 0 { (64, 48) } else { (96, 72) };
-            assert_eq!(
-                (gb.gop_width, gb.gop_height),
-                expected,
-                "GOP {gop_idx}: expected dimensions {expected:?}, got ({}, {})",
-                gb.gop_width,
-                gb.gop_height
-            );
-            gop_idx += 1;
-        }
+        let ContainerBlock::Gop(gb) = &block;
+        let expected = if gop_idx == 0 { (64, 48) } else { (96, 72) };
+        assert_eq!(
+            (gb.gop_width, gb.gop_height),
+            expected,
+            "GOP {gop_idx}: expected dimensions {expected:?}, got ({}, {})",
+            gb.gop_width,
+            gb.gop_height
+        );
+        gop_idx += 1;
     }
     assert!(
         gop_idx >= 2,
@@ -586,17 +584,16 @@ fn e2e_concat_multi_res_and_loose_concat_together() {
     // pixel format is used for the whole stream.
     let mut gop_idx = 0usize;
     while let Some(block) = reader.next_frame().expect("next_frame") {
-        if let ContainerBlock::Gop(gb) = &block {
-            let expected = if gop_idx == 0 { (64, 48) } else { (96, 72) };
-            assert_eq!(
-                (gb.gop_width, gb.gop_height),
-                expected,
-                "GOP {gop_idx}: expected dimensions {expected:?}, got ({}, {})",
-                gb.gop_width,
-                gb.gop_height
-            );
-            gop_idx += 1;
-        }
+        let ContainerBlock::Gop(gb) = &block;
+        let expected = if gop_idx == 0 { (64, 48) } else { (96, 72) };
+        assert_eq!(
+            (gb.gop_width, gb.gop_height),
+            expected,
+            "GOP {gop_idx}: expected dimensions {expected:?}, got ({}, {})",
+            gb.gop_width,
+            gb.gop_height
+        );
+        gop_idx += 1;
     }
     assert!(
         gop_idx >= 2,
@@ -787,87 +784,84 @@ fn e2e_concat_streaming_decoder_byte_parity_across_gop_boundary() {
     let mut gop_count: usize = 0;
     let mut frame_idx: u32 = 0;
     while let Some(block) = reader.next_frame().expect("next_frame") {
-        if let ContainerBlock::Gop(gb) = &block {
-            gop_count += 1;
-            let n_minus_one = (gb.frame_count as u32).saturating_sub(1);
-            let label = if gop_count == 1 {
-                "input-A".to_string()
-            } else {
-                format!("input-{}", (b'A' + (gop_count - 1) as u8) as char)
-            };
+        let ContainerBlock::Gop(gb) = &block;
+        gop_count += 1;
+        let n_minus_one = (gb.frame_count as u32).saturating_sub(1);
+        let label = if gop_count == 1 {
+            "input-A".to_string()
+        } else {
+            format!("input-{}", (b'A' + (gop_count - 1) as u8) as char)
+        };
 
-            eprintln!(
-                "[e2e-concat-streaming] GOP #{gop_count} ({label}, \
+        eprintln!(
+            "[e2e-concat-streaming] GOP #{gop_count} ({label}, \
                  frame_count={}, keyframe_decompressed={})",
-                gb.frame_count, gb.video.keyframe_decompressed,
-            );
+            gb.frame_count, gb.video.keyframe_decompressed,
+        );
 
-            // ── Bulk path ────────────────────────────────────────────
-            let atomic_frames = atomic_decoder
-                .decode_gop_atomic(
-                    &gb.video.gop_video_payload,
-                    compression,
-                    gb.video.gop_video_uncompressed,
-                    gb.video.keyframe_decompressed,
-                    n_minus_one,
-                )
-                .unwrap_or_else(|e| {
-                    panic!("GOP #{gop_count} ({label}) decode_gop_atomic failed: {e}")
-                });
-
-            // ── Streaming path ───────────────────────────────────────
-            // Deliberately no pre-flight `len() == gop_video_uncompressed`
-            // check mirroring `decode_gop_atomic`'s internal pre-flight —
-            // we want `GopStreamDecoder::try_next`'s own trailing-bytes
-            // cursor check to be independently validated.
-            let decompressed = decompress(
+        // ── Bulk path ────────────────────────────────────────────
+        let atomic_frames = atomic_decoder
+            .decode_gop_atomic(
                 &gb.video.gop_video_payload,
                 compression,
-                gb.video.gop_video_uncompressed as usize,
-            )
-            .unwrap_or_else(|e| panic!("GOP #{gop_count} ({label}) decompress failed: {e}"));
-            let mut stream = GopStreamDecoder::new(
-                &mut streaming_decoder,
-                &decompressed,
+                gb.video.gop_video_uncompressed,
                 gb.video.keyframe_decompressed,
                 n_minus_one,
-            );
-            let mut streaming_frames: Vec<DecodedFrame> = Vec::new();
-            loop {
-                match stream.try_next() {
-                    Ok(Some(f)) => streaming_frames.push(f),
-                    Ok(None) => break,
-                    Err(e) => panic!("GOP #{gop_count} ({label}) GopStreamDecoder::try_next: {e}"),
-                }
-            }
+            )
+            .unwrap_or_else(|e| panic!("GOP #{gop_count} ({label}) decode_gop_atomic failed: {e}"));
 
-            // ── Assert frame count + byte-equality ───────────────────
-            assert_eq!(
-                atomic_frames.len(),
-                streaming_frames.len(),
-                "GOP #{gop_count} ({label}) yield count mismatch: \
+        // ── Streaming path ───────────────────────────────────────
+        // Deliberately no pre-flight `len() == gop_video_uncompressed`
+        // check mirroring `decode_gop_atomic`'s internal pre-flight —
+        // we want `GopStreamDecoder::try_next`'s own trailing-bytes
+        // cursor check to be independently validated.
+        let decompressed = decompress(
+            &gb.video.gop_video_payload,
+            compression,
+            gb.video.gop_video_uncompressed as usize,
+        )
+        .unwrap_or_else(|e| panic!("GOP #{gop_count} ({label}) decompress failed: {e}"));
+        let mut stream = GopStreamDecoder::new(
+            &mut streaming_decoder,
+            &decompressed,
+            gb.video.keyframe_decompressed,
+            n_minus_one,
+        );
+        let mut streaming_frames: Vec<DecodedFrame> = Vec::new();
+        loop {
+            match stream.try_next() {
+                Ok(Some(f)) => streaming_frames.push(f),
+                Ok(None) => break,
+                Err(e) => panic!("GOP #{gop_count} ({label}) GopStreamDecoder::try_next: {e}"),
+            }
+        }
+
+        // ── Assert frame count + byte-equality ───────────────────
+        assert_eq!(
+            atomic_frames.len(),
+            streaming_frames.len(),
+            "GOP #{gop_count} ({label}) yield count mismatch: \
                  decode_gop_atomic returned {}, streaming returned {} \
                  (expected equal; n_minus_one={n_minus_one}). This is the \
                  cross-input transition surface when input {prev_label}'s \
                  last frame meets input {label}'s first keyframe.",
-                atomic_frames.len(),
-                streaming_frames.len(),
-                prev_label = if gop_count > 1 {
-                    (b'A' + (gop_count - 2) as u8) as char
-                } else {
-                    '-'
-                },
-            );
-            for (i, (a, s)) in atomic_frames
-                .iter()
-                .zip(streaming_frames.iter())
-                .enumerate()
-            {
-                assert_frames_byte_equal_concat(a, s, frame_idx + i as u32, gop_count);
-            }
-
-            frame_idx += gb.frame_count as u32;
+            atomic_frames.len(),
+            streaming_frames.len(),
+            prev_label = if gop_count > 1 {
+                (b'A' + (gop_count - 2) as u8) as char
+            } else {
+                '-'
+            },
+        );
+        for (i, (a, s)) in atomic_frames
+            .iter()
+            .zip(streaming_frames.iter())
+            .enumerate()
+        {
+            assert_frames_byte_equal_concat(a, s, frame_idx + i as u32, gop_count);
         }
+
+        frame_idx += gb.frame_count as u32;
     }
 
     // Sanity: ensure frame counter matches header.frame_count so the

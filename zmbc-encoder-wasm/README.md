@@ -26,7 +26,7 @@ const result = await encode_avi_with_progress(
 ## Build
 
 ```bash
-wasm-pack build --target web zmbc-web-player/encoder-wasm
+wasm-pack build --target web zmbc-encoder-wasm
 ```
 
 ## Test

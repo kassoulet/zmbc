@@ -5,9 +5,7 @@ import re
 import signal
 import time
 import typing as t
-import urllib.error
-import urllib.parse
-import urllib.request
+import sqlite3
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -507,7 +505,7 @@ class AppState:
         return {k: v for k, v in entry.items() if v is not None}
 
     def _find_thumbnail(self, output_path: Path) -> Optional[str]:
-        """Look for a thumbnail PNG file associated with a .zmbc output.
+        """Look for a thumbnail AVIF file associated with a .zmbc output.
 
         Returns a URL path relative to /zmbc-tv/ for the web player,
         or None if no thumbnail exists.
@@ -515,8 +513,8 @@ class AppState:
         output_stem = output_path.stem
         parent_dir = output_path.parent
         for thumb_candidate in [
-            parent_dir / f"{output_stem}.thumb.png",
-            parent_dir / output_stem / f"{output_stem}.thumb.png",
+            parent_dir / f"{output_stem}.thumb.avif",
+            parent_dir / output_stem / f"{output_stem}.thumb.avif",
         ]:
             try:
                 if thumb_candidate.is_file():
@@ -1147,13 +1145,104 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
 
 # ── Metadata worker ───────────────────────────────────────────────────────
 
-# ── Pouët API constants + utility functions ─────────────────────────────
+# ── Local Pouët SQLite database ────────────────────────────────────────
 # Inlined from scripts/local/lookup-metadata.py (removed 2026-07-23).
+# Rewritten to use a local SQLite dump instead of the HTTP API.
 
-POUET_SEARCH_URL = "https://api.pouet.net/v1/search/prod/"
-POUET_PROD_URL = "https://api.pouet.net/v1/prod/"
-REQUEST_DELAY_SECONDS = 0.5  # Be polite to the API
-USER_AGENT = "zmbc-metadata-lookup/1.0 (demoscene capture tool)"
+POUET_DB_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "..", "pouet", "dump", "pouet.sqlite",
+)
+
+
+class PouetDB:
+    """Read-only wrapper around the Pouët production SQLite database.
+
+    Creates a fresh connection per call — safe for multi-threaded access
+    since the DB is read-only and in WAL mode.
+    """
+
+    def __init__(self, db_path: str = POUET_DB_PATH):
+        self._db_path = db_path
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _fts_query(self, name: str) -> str:
+        """Build an FTS5 query from a free-form name string."""
+        tokens = [w.strip() for w in name.lower().split() if w.strip()]
+        if not tokens:
+            return ""
+        return " OR ".join(f'"{t}"*' for t in tokens)
+
+    def search(self, name: str, max_results: int = 30) -> list[dict]:
+        """Search productions by name using FTS5 + LIKE fallback."""
+        conn = self._connect()
+        try:
+            seen: set[int] = set()
+            rows: list[dict] = []
+
+            # 1) FTS5 prefix search (fast, ranked by relevance)
+            fts_q = self._fts_query(name)
+            if fts_q:
+                try:
+                    cur = conn.execute(
+                        """SELECT p.* FROM productions p
+                           JOIN productions_fts fts ON p.id = fts.rowid
+                           WHERE productions_fts MATCH ?
+                           ORDER BY rank
+                           LIMIT ?""",
+                        (fts_q, max_results),
+                    )
+                    for r in cur.fetchall():
+                        row = dict(r)
+                        seen.add(row["id"])
+                        rows.append(row)
+                except sqlite3.OperationalError:
+                    pass  # FTS5 may not be available; fall through to LIKE
+
+            # 2) LIKE fallback/expansion for broader results
+            if len(rows) < max_results:
+                like = f"%{name.lower().strip()}%"
+                cur = conn.execute(
+                    "SELECT * FROM productions WHERE LOWER(name) LIKE ? ORDER BY name LIMIT ?",
+                    (like, max_results),
+                )
+                for r in cur.fetchall():
+                    row = dict(r)
+                    if row["id"] not in seen:
+                        seen.add(row["id"])
+                        rows.append(row)
+
+            return rows[:max_results]
+        finally:
+            conn.close()
+
+    def fetch_by_id(self, pouet_id: int) -> dict | None:
+        """Fetch a single production by Pouët ID."""
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "SELECT * FROM productions WHERE id = ?", (pouet_id,)
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+
+# Module-level singleton so worker threads share the same path
+_POUET_DB: PouetDB | None = None
+
+
+def _get_pouet_db() -> PouetDB:
+    global _POUET_DB
+    if _POUET_DB is None:
+        _POUET_DB = PouetDB()
+    return _POUET_DB
+
 
 # Capture-session suffix pattern: _NN or _NNN or _NNNN at end of stem
 CAPTURE_SUFFIX_RE = re.compile(r"_(0?\d{1,4})$")
@@ -1212,36 +1301,60 @@ def extract_production_name(filename: str) -> str:
     return name.title()
 
 
-def _fetch_json(url: str, params: dict[str, str] | None = None) -> dict | None:
-    """Fetch a JSON response from a URL with optional query parameters."""
-    if params:
-        qs = urllib.parse.urlencode(params)
-        full_url = f"{url}?{qs}"
-    else:
-        full_url = url
-    req = urllib.request.Request(full_url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json_lib.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, json_lib.JSONDecodeError, OSError) as exc:
-        print(f"  [WARN] API request failed for {full_url}: {exc}")
-        return None
+def _row_to_api_prod(row: dict) -> dict:
+    """Convert a SQLite row dict to the format expected by _simplify_production.
+
+    The SQLite table stores parsed/renamed fields (e.g. release_date vs
+    releaseDate, groups_json vs groups). This function reconstructs a dict
+    that matches the original Pouët API response format so
+    _simplify_production() can process it unchanged.
+    """
+    # Parse JSON fields back to their original types
+    groups = []
+    if row.get("groups_json"):
+        try:
+            groups = json_lib.loads(row["groups_json"])
+        except (json_lib.JSONDecodeError, TypeError):
+            groups = []
+
+    platforms = {}
+    if row.get("platforms_json"):
+        try:
+            platforms = json_lib.loads(row["platforms_json"])
+        except (json_lib.JSONDecodeError, TypeError):
+            platforms = {}
+
+    return {
+        "name": row.get("name", ""),
+        "id": str(row.get("id", 0)),
+        "type": row.get("type", ""),
+        "groups": groups,
+        "platforms": platforms,
+        "releaseDate": row.get("release_date", ""),
+        "addedDate": row.get("added_date", ""),
+        "download": row.get("download", ""),
+        "screenshot": row.get("screenshot", ""),
+        "voteavg": str(row.get("vote_avg", 0)),
+        "popularity": row.get("popularity", 0),
+        "party": {"name": row.get("party_name", "")} if row.get("party_name") else {},
+        "compo": {"name": row.get("compo_name", "")} if row.get("compo_name") else {},
+        "rank": row.get("rank"),
+    }
 
 
 def _search_candidates(name: str, max_results: int = 10) -> list[tuple[dict, float]]:
-    """Search Pouët and return ALL candidates scoring above threshold."""
-    data = _fetch_json(POUET_SEARCH_URL, {"q": name})
-    if not data or not data.get("success"):
-        return []
-    results = data.get("results")
-    if not results:
-        return []
+    """Search local Pouët DB and return candidates scoring above threshold."""
+    pouet_db = _get_pouet_db()
+    results = pouet_db.search(name, max_results=max_results * 3)
+
     scored: list[tuple[float, dict]] = []
-    for prod_id, prod in results.items():
-        prod_name = prod.get("name", "")
+    for row in results:
+        prod_name = row.get("name", "")
         score = _name_similarity(name, prod_name)
         if score >= 0.3:
+            prod = _row_to_api_prod(row)
             scored.append((score, prod))
+
     if not scored:
         return []
     scored.sort(key=lambda x: (-x[0], _type_priority(x[1].get("type", ""))))
@@ -1350,7 +1463,10 @@ def _simplify_production(prod: dict) -> dict:
 
 
 def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
-    """Fetch candidates from Pouët API (runs synchronously, call in thread pool)."""
+    """Fetch candidates from local Pouët DB (runs synchronously, call in thread pool).
+
+    No API rate-limiting needed — queries are local SQLite.
+    """
     all_candidates: list[tuple[dict, float]] = []
     seen_ids: set[int] = set()
 
@@ -1360,8 +1476,7 @@ def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
             seen_ids.add(pid)
             all_candidates.append((meta, score))
 
-    # Search primary name
-    time.sleep(REQUEST_DELAY_SECONDS)
+    # Search primary name (no delay — local DB)
     for meta, score in _search_candidates(prod_name):
         _add(meta, score)
 
@@ -1370,7 +1485,6 @@ def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
     for fb in fallbacks:
         if fb == prod_name:
             continue
-        time.sleep(REQUEST_DELAY_SECONDS)
         for meta, score in _search_candidates(fb):
             _add(meta, score + 0.05)
 
@@ -1380,11 +1494,12 @@ def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
 
 
 def _fetch_pouet_by_id(pouet_id: int) -> dict | None:
-    """Fetch a specific Pouët production by ID. Returns simplified metadata or None."""
-    url = f"{POUET_PROD_URL}{pouet_id}/"
-    data = _fetch_json(url)
-    if data and data.get("production"):
-        return _simplify_production(data["production"])
+    """Fetch a specific Pouët production by ID from local SQLite DB."""
+    pouet_db = _get_pouet_db()
+    row = pouet_db.fetch_by_id(pouet_id)
+    if row:
+        prod = _row_to_api_prod(row)
+        return _simplify_production(prod)
     return None
 
 
@@ -1632,7 +1747,7 @@ async def concat_worker_loop(
             # Use the first input AVI to extract a keyframe thumbnail
             first_input = input_paths[0] if input_paths else None
             if first_input:
-                thumb_path = output_path.with_suffix(".thumb.png")
+                thumb_path = output_path.with_suffix(".thumb.avif")
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         "ffmpeg", "-y", "-i", first_input,
@@ -1819,47 +1934,6 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 parts.append(f"===== {stage.upper()} LOG =====\n\n{p.read_text()}")
         content = "\n\n".join(parts) if parts else "No log files found."
         return render_template("logs.html", request=request, filename=filename, log_content=content)
-
-    @app.get("/metadata", response_class=HTMLResponse)
-    async def metadata_review(request: Request):
-        """Page to review and confirm metadata for all pending files."""
-        pending = sorted(
-            [
-                {
-                    "filename": j.filename,
-                    "production_name": j.meta_production_name or "...",
-                    "candidates": j.meta_candidates,
-                    "state": j.meta_state,
-                }
-                for j in state.jobs.values()
-                if j.meta_state in ("needs_review", "searching")
-            ],
-            key=lambda x: x["filename"],
-        )
-        failed_meta = sorted(
-            [
-                {
-                    "filename": j.filename,
-                    "production_name": j.meta_production_name or "...",
-                    "state": j.meta_state,
-                }
-                for j in state.jobs.values()
-                if j.meta_state == "failed"
-            ],
-            key=lambda x: x["filename"],
-        )
-        confirmed = sum(
-            1 for j in state.jobs.values() if j.meta_state == "confirmed"
-        )
-        total = len(state.jobs)
-        return render_template(
-            "metadata.html",
-            request=request,
-            pending=pending,
-            failed_meta=failed_meta,
-            confirmed=confirmed,
-            total=total,
-        )
 
     @app.post("/api/metadata/retry")
     async def retry_metadata(request: Request):
@@ -2082,265 +2156,6 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             concat_group=concat_group,
             datetime=datetime,
         )
-
-    @app.get("/edit/{filename:path}", response_class=HTMLResponse)
-    async def edit_video(request: Request, filename: str):
-        """Page to edit encoded video metadata and select thumbnails."""
-        # Find the .zmbc output file
-        outputs_dir = Path(config["data_dir"]) / "outputs" / "zmbc-tv"
-        stem = Path(filename).stem
-        job = state.jobs.get(filename)
-
-        # Check multiple possible output locations
-        zmbc_path = None
-        for cand in [
-            outputs_dir / filename,
-            outputs_dir / f"{stem}.zmbc",
-            outputs_dir / stem / f"{stem}.zmbc",
-        ]:
-            if cand.is_file():
-                zmbc_path = cand
-                break
-
-        # Also check concat outputs
-        if not zmbc_path:
-            for g in state.concat_groups.values():
-                if g.zmbc_output:
-                    p = Path(g.zmbc_output)
-                    if p.name == filename or p.stem == stem:
-                        zmbc_path = p
-                        break
-
-        if not zmbc_path:
-            return HTMLResponse(f"Output not found: {filename}", status_code=404)
-
-        header_info = _get_zmbc_header_info(str(zmbc_path))
-        pouet_meta = job.meta_confirmed if (job and job.meta_confirmed) else {}
-
-        entry = {
-            "url": zmbc_path.name,
-            "title": pouet_meta.get("title", stem),
-            "description": pouet_meta.get("type", ""),
-            "group": pouet_meta.get("author") or (pouet_meta.get("groups") or [None])[0],
-            "platform": (pouet_meta.get("platforms") or [None])[0],
-            "type": pouet_meta.get("type"),
-            "releaseDate": pouet_meta.get("release_date"),
-            "releaseParty": pouet_meta.get("release_party"),
-            "compo": pouet_meta.get("compo"),
-            "ranked": pouet_meta.get("ranked"),
-            "popularity": pouet_meta.get("popularity"),
-            "width": header_info.get("width"),
-            "height": header_info.get("height"),
-            "frameCount": header_info.get("frame_count"),
-            "framerateNum": header_info.get("framerate_num"),
-            "framerateDen": header_info.get("framerate_den"),
-            "audioCodec": header_info.get("audio_codec"),
-            "fileSize": zmbc_path.stat().st_size if zmbc_path.exists() else None,
-        }
-        entry = {k: v for k, v in entry.items() if v is not None}
-
-        # Scan for thumbnail candidates
-        parent_dir = zmbc_path.parent
-        thumbnail_candidates = []
-        if parent_dir.exists():
-            for fc in sorted(parent_dir.glob("frame_*.png")):
-                try:
-                    url_path = str(fc.relative_to(outputs_dir))
-                except ValueError:
-                    url_path = fc.name
-                frame_match = re.search(r"frame_(\d+)", fc.stem)
-                frame = int(frame_match.group(1)) if frame_match else 0
-                thumbnail_candidates.append({
-                    "url": f"/zmbc-tv/{url_path}",
-                    "frame": frame,
-                    "selected": False,
-                })
-
-        thumb = state._find_thumbnail(zmbc_path)
-        if thumb:
-            # Add cache-busting ts so browser re-fetches after edits
-            entry["thumbnail"] = f"/zmbc-tv/{thumb}?ts={int(time.time())}"
-            for tc in thumbnail_candidates:
-                if thumb in tc["url"]:
-                    tc["selected"] = True
-
-        saved = request.query_params.get("saved", "") == "1"
-
-        return render_template("edit.html",
-            request=request,
-            entry=entry,
-            thumbnail_candidates=thumbnail_candidates,
-            saved=saved,
-        )
-
-    @app.post("/api/metadata/save")
-    async def save_metadata(request: Request):
-        """Save edited metadata for an encoded video."""
-        form = await request.form()
-        filename = form.get("filename", "")
-        if not filename:
-            return HTMLResponse("Missing filename", status_code=400)
-
-        meta = {
-            "title": form.get("title", ""),
-            "description": form.get("description", ""),
-            "author": form.get("group") or form.get("description"),
-            "platform": form.get("platform"),
-            "type": form.get("type"),
-            "release_date": form.get("releaseDate"),
-            "release_party": form.get("releaseParty"),
-            "compo": form.get("compo"),
-        }
-
-        ranked = form.get("ranked")
-        if ranked:
-            try:
-                meta["ranked"] = int(ranked)
-            except (ValueError, TypeError):
-                pass
-        popularity = form.get("popularity")
-        if popularity:
-            try:
-                meta["popularity"] = float(popularity)
-            except (ValueError, TypeError):
-                pass
-
-        meta = {k: v for k, v in meta.items() if v}
-
-        stem = Path(filename).stem
-        for job_filename, job in list(state.jobs.items()):
-            if job_filename.startswith(stem) or job_filename == filename:
-                if job.meta_state != "confirmed":
-                    job.meta_state = "confirmed"
-                if not job.meta_confirmed:
-                    job.meta_confirmed = {}
-                job.meta_confirmed.update(meta)
-                state.log_event(job_filename, "edit", "metadata saved")
-                break
-
-        # Update .meta.json file alongside output
-        outputs_dir = Path(config["data_dir"]) / "outputs" / "zmbc-tv"
-        for cand in [
-            outputs_dir / filename,
-            outputs_dir / f"{stem}.zmbc",
-            outputs_dir / stem / f"{stem}.zmbc",
-        ]:
-            if cand.is_file():
-                prod_name = meta.get("title", stem)
-                state._write_video_metadata(str(cand), prod_name)
-                break
-
-        # Handle thumbnail selection
-        thumbnail_frame = form.get("thumbnail_frame", "")
-        if thumbnail_frame:
-            try:
-                tf = int(thumbnail_frame)
-                # Find the zmbc output locally
-                frame_parent_dir = outputs_dir / stem
-                for cand in [outputs_dir / stem, outputs_dir]:
-                    if cand.exists():
-                        frame_parent_dir = cand
-                        break
-                if frame_parent_dir.exists():
-                    for fc in sorted(frame_parent_dir.glob("frame_*.png")):
-                        # Parse the frame number from the filename
-                        fm = re.search(r"frame_?(\d+)", fc.stem)
-                        if fm and int(fm.group(1)) == tf:
-                            # Copy the selected frame as the new .thumb.png
-                            # Save alongside the frame files in the per-video folder
-                            # so _find_thumbnail can find it relative to the .zmbc output.
-                            thumb_path = fc.parent / f"{stem}.thumb.png"
-                            if thumb_path != fc:
-                                import shutil
-                                shutil.copy2(str(fc), str(thumb_path))
-                            break
-            except (ValueError, TypeError, OSError):
-                pass
-
-        state._write_catalog_json(config["data_dir"])
-        return RedirectResponse(url=f"/edit/{filename}?saved=1", status_code=303)
-
-    @app.post("/api/thumbnail/generate")
-    async def generate_thumbnails(request: Request):
-        """Generate thumbnail candidates from the source AVI file."""
-        form = await request.form()
-        filename = form.get("filename", "")
-        if not filename:
-            return JSONResponse({"error": "Missing filename"}, status_code=400)
-
-        stem = Path(filename).stem
-        incoming_dir = Path(config.get("incoming_dir") or Path(config["data_dir"]) / "incoming")
-        outputs_dir = Path(config["data_dir"]) / "outputs" / "zmbc-tv"
-        video_dir = outputs_dir / stem
-        video_dir.mkdir(parents=True, exist_ok=True)
-
-        # Try to find source AVI file
-        avi_path = incoming_dir / f"{stem}.avi"
-        if not avi_path.exists():
-            for jf in state.jobs:
-                if jf.startswith(stem):
-                    avi_path = incoming_dir / jf
-                    if avi_path.exists():
-                        break
-
-        if not avi_path.exists():
-            return JSONResponse({
-                "error": f"Source AVI not found for {stem}. Try re-encoding with thumbnails enabled."
-            }, status_code=404)
-
-        import subprocess
-        try:
-            # Get frame count via ffprobe
-            probe = subprocess.run(
-                ["ffprobe", "-v", "quiet", "-print_format", "json",
-                 "-show_streams", str(avi_path)],
-                capture_output=True, text=True, timeout=30,
-            )
-            data = json_lib.loads(probe.stdout)
-            nb_frames = 0
-            for s in data.get("streams", []):
-                if s.get("codec_type") == "video":
-                    nf = s.get("nb_frames")
-                    if nf:
-                        nb_frames = int(nf)
-                    break
-
-            if nb_frames <= 0:
-                return JSONResponse({"error": "Could not determine frame count"}, status_code=400)
-
-            num_candidates = 16
-            step = max(1, nb_frames // num_candidates)
-
-            # Clean old candidates
-            for old in video_dir.glob("frame_*.png"):
-                old.unlink()
-
-            ffmpeg_cmd = [
-                "ffmpeg", "-i", str(avi_path),
-                "-vf", f"select='not(mod(n,{step}))',setpts=N/FRAME_RATE/TB",
-                "-vsync", "0",
-                "-frame_pts", "1",
-                str(video_dir / "frame_%05d.png"),
-            ]
-            subprocess.run(ffmpeg_cmd, capture_output=True, timeout=300)
-
-            candidates = []
-            for fc in sorted(video_dir.glob("frame_*.png")):
-                try:
-                    url_path = str(fc.relative_to(outputs_dir))
-                except ValueError:
-                    url_path = fc.name
-                frame_match = re.search(r"frame_(\d+)", fc.stem)
-                frame = int(frame_match.group(1)) if frame_match else 0
-                candidates.append({
-                    "url": f"/zmbc-tv/{url_path}",
-                    "frame": frame,
-                })
-
-            return JSONResponse({"candidates": candidates})
-
-        except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=500)
 
     @app.get("/api/jobs/{filename:path}")
     async def api_job_detail(filename: str):
@@ -2646,7 +2461,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 # Fallback: check youtube-upload for legacy thumbnails
                 thumb_stem = stem
                 for possible_thumb in [
-                    youtube_dir / f"{thumb_stem}" / f"{thumb_stem}.thumb.png",
+                    youtube_dir / f"{thumb_stem}" / f"{thumb_stem}.thumb.avif",
                     youtube_dir / f"{thumb_stem}.png",
                 ]:
                     if possible_thumb.exists():

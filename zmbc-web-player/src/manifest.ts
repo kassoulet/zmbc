@@ -102,7 +102,7 @@ export async function loadManifest(url?: string): Promise<Manifest> {
     const isSubdir = window.location.pathname.startsWith("/player");
     url = isSubdir ? fromRoot.href : "./manifest.json";
   }
-  const resp = await fetch(url);
+  const resp = await fetch(url, { signal: AbortSignal.timeout(10_000) });
   if (!resp.ok) {
     throw new Error(`Failed to load manifest: HTTP ${resp.status}`);
   }

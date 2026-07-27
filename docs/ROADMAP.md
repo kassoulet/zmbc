@@ -31,6 +31,41 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## Recently Landed (Audit Trail)
 
+- `[current]:` **Studio page shipped (2026-07-27):** Added `#/studio?url=...` route
+  to the web player (`zmbc-web-player/src/studio.ts`). Features:
+  - Metadata editing form (title, description, group, platform, type, release details)
+  - Pouët API search widget (client-side, with CORS-aware graceful fallback and manual ID entry)
+  - Thumbnail selector using the WASM decoder (decodes 16 evenly-spaced frames)
+  - Save as downloadable `.meta.json` sidecar file
+  - Read-only video info card (resolution, frames, fps, pixel format, compression, audio)
+  - Cleanup registration (`__studioCleanup`) to free WASM decoder memory on route change
+  - Entry points: ✏️ button on each browse card, ✏️ Edit link in watch page header, ✏️ Studio nav link
+
+  **Files:** `zmbc-web-player/src/studio.ts`, `zmbc-web-player/src/main.ts` (route),
+  `zmbc-web-player/src/style.css` (studio styles).
+
+- `[current]:` **Farm stripped of metadata editing UI (2026-07-27):** Removed
+  the video metadata editing and Pouët review UI from the encode farm (moved to studio).
+  - Removed templates: `edit.html`, `metadata.html`
+  - Removed routes: `/metadata` GET, `/edit/{filename}` GET,
+    `/api/metadata/save` POST, `/api/thumbnail/generate` POST
+  - Updated `base.html` (removed Metadata nav link), `index.html` (simplified alert),
+    `video.html` (removed Edit button, linked to Studio for review)
+  - **Kept in farm:** Pouët API functions, `metadata_worker_loop` (auto-discovery),
+    `/api/metadata/confirm` and `/api/metadata/retry` endpoints (Pouët ID assignment),
+    `_write_video_metadata()` and `_write_catalog_json()` (output generation),
+    `settings.html` template (farm infrastructure config)
+
+  Farm now focuses purely on the encode pipeline. Metadata editing/review is the
+  studio's responsibility.
+
+- `[current]:` **Architecture split — four-service model documented (2026-07-27):**
+  The project's services are now explicitly split into:
+  - **farm** → local encode pipeline (no UI beyond pipeline dashboard)
+  - **web-player** → zmbc.stream (browse, watch, encode, studio, player)
+  - **studio** → currently a `#/studio` route in web-player; future `studio.zmbc.stream`
+  - **media** → static file server for `.zmbc`, `.meta.json`, thumbnails, catalog
+
 - `[current]:` **Concat frame-count drift fix shipped (2026-07-26):**
   Closed the 2-frame drift bug seen on opus-concat artifacts
   (`avi-zmbc/stuff-concat-opus160.zmbc`): `header.frame_count` was 3838
@@ -120,7 +155,7 @@ strip event is recorded inline in the §A tier Status: header below.
   - `lib.rs` (595 ins): Chunk-aware reading — auto-detects chunked vs flat,
     dispatches `read_container_block` accordingly
   - `decoder.rs` (146 ins): Updated for chunked format detection
-  - `legacy.rs`: Updated for backward compat
+  - `decoder.rs`: Updated for chunked format detection
 
   **Web player:**
   - `zmbc-web-player-shared/src/decoder.ts` (206 ins): Chunked format detection
@@ -128,7 +163,7 @@ strip event is recorded inline in the §A tier Status: header below.
   - `zmbc-web-player/src/browse.ts` (355 ins): Thumbnail decoding improvements
   - `encode.ts`, `main.ts`, `manifest.ts`, `style.css`, `index.html`: Updates
     for chunk format compatibility
-  - `encoder-wasm/src/encoder.rs`, `lib.rs`: Updated write path for chunked
+  - `zmbc-encoder-wasm/src/encoder.rs`, `lib.rs`: Updated write path for chunked
     output
   - `tests/encode.test.ts` (320 ins), `simple-player-decoder.test.ts`: Updated
     test expectations
@@ -208,7 +243,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
 
 - `[current]:` **streaming GOP pipeline for web encoder shipped
   (2026-07-22, commit `9ad2076`):** Restructured
-  `zmbc-web-player/encoder-wasm/src/encoder.rs` from a two-pass in-memory pipeline
+  `zmbc-encoder-wasm/src/encoder.rs` from a two-pass in-memory pipeline
   to a streaming GOP-at-a-time encode. Peak WASM heap drops from
   `N × frame_bytes` to `K × frame_bytes` (K = GOP size, default 256).
   Dual-pass approach: (1) count chunks + collect audio (cheap, no decode),
@@ -586,7 +621,7 @@ preserved on purpose** — search-by-commit and blame must remain stable.*
   codec row, per-pixel VFR fixtures, xtal_004 fixture-extend
   (`scripts/zmbv-gen-fixtures.sh` auto-tpad for fixtures under 30 frames).
   `scripts/large-fixture-guard.sh` rejects staged files above 50 MiB.
-- `[current]:` **§6.32 `--loose-concat` / `--multi-res` + per-GOP dimension plumbing shipped (commit `4134ed2`, 2026-07-19):** Multi-input `pack --from-video a b …` concat gains two opt-in flags plus the per-GOP dimension wiring needed to make mid-stream resolution switches decode correctly end-to-end. Closes §6.32 and (the "flag if zmbc file contains multiple videos with different settings" open item). **`--loose-concat`** relaxes `validate_concat_inputs`' strict equality check — mismatched inputs are accepted and re-encoded to the first input's spec (pix_fmt forced, resolution nearest-neighbour-scaled, framerate coerced via ffmpeg `-r`, audio resampled); one stderr warning names the coerced fields. **`--multi-res`** keeps each input's native resolution — header stores `max(w)/max(h)`, each GOP carries its own `gop_width`/`gop_height` (§6.34). The two flags combine (keep native resolutions while normalizing pix_fmt/framerate/audio). Encoder (`streaming.rs`): `per_input_dims`/`per_input_scale` vectors; worker channel carries `(seq, gop_width, gop_height, frames, audio)`; multi-res flushes GOP at input boundary; `spawn_ffmpeg_video_pipe` accepts `target_framerate`. `verify` subcommand: `frame_decoder` reused across legacy Frame blocks (delta stateful); each GOP gets a fresh `ZmbzDecoder` sized to its own `gop_width/gop_height` — fixes a false-FAIL on multi-res files. Player: `PlayerApp::new` sizes decoder + initial texture from the FIRST container block's dims (not header); `loop_wrap` extracted into a testable method. New tests: `zmbc-core/tests/multi_resolution_gop_round_trip.rs`, 6 new tests in `e2e_concat_multi_input.rs`, 6 new per-GOP-dim tests in `zmbc-player/src/tests.rs`, `tests/zmbc-concat_{grouping,print_help}.bats`. Validation: build/clippy/fmt/test all green. Merged to `main`.
+- `[current]:` **§6.32 `--loose-concat` / `--multi-res` + per-GOP dimension plumbing shipped (commit `4134ed2`, 2026-07-19):** Multi-input `pack --from-video a b …` concat gains two opt-in flags plus the per-GOP dimension wiring needed to make mid-stream resolution switches decode correctly end-to-end. Closes §6.32 and (the "flag if zmbc file contains multiple videos with different settings" open item). **`--loose-concat`** relaxes `validate_concat_inputs`' strict equality check — mismatched inputs are accepted and re-encoded to the first input's spec (pix_fmt forced, resolution nearest-neighbour-scaled, framerate coerced via ffmpeg `-r`, audio resampled); one stderr warning names the coerced fields. **`--multi-res`** keeps each input's native resolution — header stores `max(w)/max(h)`, each GOP carries its own `gop_width`/`gop_height` (§6.34). The two flags combine (keep native resolutions while normalizing pix_fmt/framerate/audio). Encoder (`streaming.rs`): `per_input_dims`/`per_input_scale` vectors; worker channel carries `(seq, gop_width, gop_height, frames, audio)`; multi-res flushes GOP at input boundary; `spawn_ffmpeg_video_pipe` accepts `target_framerate`. `verify` subcommand: `frame_decoder` reused across each GOP's delta frames (stateful within GOP); each GOP gets a fresh `ZmbzDecoder` sized to its own `gop_width/gop_height` — fixes a false-FAIL on multi-res files. Player: `PlayerApp::new` sizes decoder + initial texture from the FIRST container block's dims (not header); `loop_wrap` extracted into a testable method. New tests: `zmbc-core/tests/multi_resolution_gop_round_trip.rs`, 6 new tests in `e2e_concat_multi_input.rs`, 6 new per-GOP-dim tests in `zmbc-player/src/tests.rs`, `tests/zmbc-concat_{grouping,print_help}.bats`. Validation: build/clippy/fmt/test all green. Merged to `main`.
 - `[current]:` **§6.32 multi-file `--concat` shipped:** `scripts/zmbc-encode.sh`
   gained repeated `--from-video` flag handling; `zmbc-encoder/validate_concat_inputs`
   enforces shared framerate / audio across segments; e2e suite covers
@@ -894,7 +929,7 @@ production).
 
 ## §C — Cosmetic / nice-to-have
 
-**Status:** 2 open. Last-priority parking lot. Pick up when there's time;
+**Status:** 3 open. Last-priority parking lot. Pick up when there's time;
 safe to scope down or drop if too-low-value.
 
 ### §C.1 Structured logging
@@ -928,6 +963,51 @@ format is shared (`DocumentMetadata` null-separated name=value block before the 
 
 Re-evaluate once a sentence is taken on whether the UX gain is worth the
 schema cost; if not, both items drop together.
+
+### §C.3 Use AVIF to store thumbnails / screenshots
+
+**Status:** [ ] open — Priority: Low
+
+All thumbnails and screenshots across the project are currently stored as
+**PNG** (lossless). For demoscene captures (solid colours, sharp edges,
+limited palette), AVIF offers significantly better compression than PNG at
+perceptually lossless quality.
+
+**Current PNG usage:**
+- Studio thumbnail candidates — `canvas.toDataURL("image/png")`
+- Browse card thumbnails — `canvas.toDataURL("image/png")`
+- Desktop player screenshots — `screenshot.rs` writes PNG directly
+- Report snapshots — `write_png` → `data:image/png;base64,…`
+- Farm output thumbnails — PNG files alongside `.zmbc` outputs
+- Local storage — `thumbnailBlob` typed as PNG in IndexedDB
+
+**AVIF advantages:**
+- ~50% smaller files vs PNG at equivalent visual quality for palette/flat-colour content
+- Lossy + lossless modes (lossless is ~20% smaller than PNG)
+- HDR and wide-gamut support (relevant for future XRGB8888 captures)
+- WASM decoders available (`libavif` via `avif-wasm` or `@cloudflare/avif`)
+- Supported in all modern browsers (Chrome 85+, Firefox 93+, Safari 16.1+)
+
+**Scope:**
+1. **Browser-side canvas → AVIF** — `canvas.toBlob(resolve, "image/avif")`
+   works in Chrome 100+/Firefox 107+ (check runtime support with
+   `canvas.toBlob(fn, "image/avif", quality)`). Degrade gracefully to PNG
+   when AVIF is not available.
+2. **Desktop player screenshot** — Add AVIF encoding via `ravif` crate
+   (Rust AVIF encoder, Apache-2.0/MIT, no system `libavif` dependency).
+3. **Rust reports** — Replace `png` crate with `ravif` for report snapshots.
+4. **Farm output** — Change thumbnail extension from `.png` to `.avif` in
+   `_write_metadata_and_thumbnails()` and `_find_thumbnail()`.
+5. **Storage format** — Keep `thumbnailBlob` as generic `Blob` (already is),
+   add `thumbnailMime: "image/avif" | "image/png"` field to
+   `StoredVideo` for correct `Content-Type` on re-serve.
+
+**Non-goals:**
+- Do NOT convert existing `.png` thumbnails on disk — backward compat only.
+- Do NOT add AVIF to the `.zmbc` container itself — this is purely for
+  sidecar thumbnails / screenshots.
+- Do NOT block §B.2 (Cloudflare deploy) on AVIF support — thumbnail format
+  is independent of hosting.
 
 ---
 
@@ -995,7 +1075,7 @@ raw pixels in source format → [ZmbzEncoder (zmbc-core)] → .zmbc bytes
 
 **What ships in each crate:**
 
-**`zmbc-web-player/encoder-wasm/`** (4 source files, 19 unit tests, all passing):
+**`zmbc-encoder-wasm/`** (4 source files, 19 unit tests, all passing):
 
 | File | What it does |
 |---|---|
@@ -1012,7 +1092,7 @@ raw pixels in source format → [ZmbzEncoder (zmbc-core)] → .zmbc bytes
 | Milestone | Date | Details |
 |---|---|---|
 | Rust crate + tests | 2026-07-22 | 19 unit tests passing; AVI demux, ZMBV decode, ZmbzEncoder re-encode, FLAC audio |
-| `wasm-pack` build | 2026-07-22 | Release ~1.3 MB, dev ~1.4 MB. Exposed as `zmbc-web-player/encoder-wasm` NPM-style dep in `zmbc-web-player/` |
+| `wasm-pack` build | 2026-07-22 | Release ~1.3 MB, dev ~1.4 MB. Exposed as `zmbc-encoder-wasm` NPM-style dep in `zmbc-web-player/` |
 | `/encode` route + page | 2026-07-22 | Hash router, drag-drop zone, file metadata card, settings panel (Zlib/Zstd toggle, zstd level, GOP size), progress bar, download button |
 | Web Worker | 2026-07-22 | `encode_avi()` runs in a separate Vite-bundled worker (`encode-worker.ts`). Result buffer transferred back zero-copy. UI stays responsive. |
 | Per-GOP progress callback | 2026-07-22 | `encode_avi_with_progress()` fires JS callback after each GOP → real percentage bar replaces indeterminate pulse |

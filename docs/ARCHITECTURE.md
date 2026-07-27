@@ -44,26 +44,26 @@ pedestrian, and the user's captures stay bit-identical every time.
 The most important architectural fact about this project is that **two
 different codecs live in it** and they are NEVER to be confused:
 
-### 2.1 `zbmv` — the legacy DOSBox codec (decode-only here)
+### 2.1 `zmbv` — the legacy DOSBox codec (decode-only — removed)
 
-- Lives in **`zmbc-inspect/src/zmbv.rs`** — recovered from the pre-rename
- `zmbv-inspect` commit `f623abb~10`.
-- Stateful across a stream: one **continuous zlib inflate window**,
- flushed at each frame boundary with `Z_SYNC_FLUSH`, reset only on a
- keyframe.
-- Delta frame = motion-vector table (raster block order) + XOR diffs of
- the per-block bytes.
-- Used as the DOSBox / FFmpeg ZMBV bitstream carried inside legacy `.avi`
- captures (mounted with the fourcc `ZMBV` inside the RIFF `movi` list).
-- The codebase only consumes it: decode-only, for inspection + verification
- that a legacy capture still decodes.
-- **We do not re-encode it** into the new container (see §2.2). It would
- violate state-isolation rules to put a stateful-zlib bitstream inside
- a stateless-frame container.
+The legacy DOSBox ZMBV decoder (`zmbv.rs`) and AVI RIFF reader
+(`avi.rs`) were part of `zmbc-inspect` for side-by-side HTML report
+comparison. Both modules have been **removed** — the inspect tool now
+focuses solely on the modern `.zmbc` container format.
+
+The legacy codec was stateful across a stream (one continuous zlib
+inflate window), used as the DOSBox / FFmpeg ZMBV bitstream carried
+inside `.avi` captures. Re-encoding into the new container was never
+supported — the stateful-zlib bitstream cannot be placed inside the
+stateless-per-frame ZMBC container.
+
+For reference, the removed modules live in the `main` branch's git
+history; the pre-rename commit `f623abb~10` in `zmbv-inspect` was
+the last revision that carried a working decoder.
 
 ### 2.2 `zmbz` — the new planar+zstd codec (encode + decode)
 
-- Lives in **`zmbc-core/src/{decode.rs, encode.rs}`** as `ZmbzDecoder` / `ZmbzEncoder` (renamed from the historical `ZmbvDecoder` / `ZmbvEncoder` in the §8.4 naming audit). Container types (`ZmbzHeader`, `ZmbzReader`, `ZmbzIndex`, `ZmbzError`) carry symmetric `Zmbc*` re-exports (`ZmbcHeader`, `ZmbcReader`, `ZmbcIndex`, `ZmbcError`) for the container layer. Codec types (`ZmbzDecoder`, `ZmbzEncoder`) use the `Zmbz` prefix directly (no `Zmbc*` alias — the codec layer stays under `zmbz`).
+- Lives in **`zmbc-core/src/{decode.rs, encode.rs}`** as `ZmbzDecoder` / `ZmbzEncoder` (renamed from the historical `ZmbvDecoder` / `ZmbvEncoder` in the §9.4 naming audit (resolved)). Container types (`ZmbzHeader`, `ZmbzReader`, `ZmbzIndex`, `ZmbzError`) carry symmetric `Zmbc*` re-exports (`ZmbcHeader`, `ZmbcReader`, `ZmbcIndex`, `ZmbcError`) for the container layer. Codec types (`ZmbzDecoder`, `ZmbzEncoder`) use the `Zmbz` prefix directly (no `Zmbc*` alias — the codec layer stays under `zmbz`).
 - The "z" stands for "planar+zstd" but the codec spec is actually more
  general: each frame is **independently compressed** (no cross-frame
  zlib / zstd state), with optional zlib or zstd per frame as marked in
@@ -85,10 +85,9 @@ different codecs live in it** and they are NEVER to be confused:
  payload; it will error on the very first byte.
 - Any tool that claims "real ZMBV" / "DOSBox ZMBV" / "private dialect"
  must use the matching decoder, or it is by definition wrong.
-- `zmbc-inspect`'s `avi` subcommand selects the legacy decoder
- automatically based on the AVI fourcc; its `zmbc` subcommand selects
- the new decoder based on the `.zmbc` magic. There is **no** code path
- that crosses them — the boundary is a hard switch.
+- The legacy `zmbv` decoder and `avi` subcommand have been **removed**
+ from `zmbc-inspect`. The tool now inspects only the modern `.zmbc`
+ container format.
 
 ---
 
@@ -97,7 +96,7 @@ different codecs live in it** and they are NEVER to be confused:
 ```mermaid
 graph BT
     subgraph CORE["zmbc-core"]
-        H["Header / FrameBlock / Footer index"]
+        H["Header / GOPBlock / Footer index"]
         CODEC["ZmbzDecoder / ZmbzEncoder
 (planar+zstd codec)"]
         READER["SeekableZmbcReader
@@ -114,11 +113,7 @@ graph BT
     INSPECT["zmbc-inspect
 (native CLI)"] --> CORE
 
-    INSPECT --> LEGACY["zmbc-inspect/src/zmbv.rs
-(legacy DOSBox codec)"]
-
     style CORE fill:#1a1a2e,stroke:#e94560,stroke-width:2px
-    style LEGACY fill:#16213e,stroke:#0f3460
 ```
 
 Per-crate one-liner, in build-dependency order:
@@ -129,12 +124,121 @@ Per-crate one-liner, in build-dependency order:
 | `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (160 kbps). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
 | `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
-| `zmbc-web-player/encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | Encoder crate: AVI (ZMBV)→.zmbc conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, and `encode_avi_with_progress()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build zmbc-web-player/encoder-wasm`. |
-| `zmbc-inspect` | native CLI binary | Multiformat analyzer. Three subcommands: `zmbc` (modern) → `SeekableZmbcReader` + `ZmbzDecoder` + snapshot HTML; `avi` (legacy) → `avi::AviReader` + `zmbv::Decoder` + motion-overlay HTML; `compare` (both) → side-by-side HTML with a top-of-page diff table. The only crate that holds the legacy zmbv decoder, in `src/zmbv.rs`. |
+| `zmbc-encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | Encoder crate: AVI (ZMBV)→.zmbc conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, and `encode_avi_with_progress()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build zmbc-encoder-wasm`. |
+| `zmbc-inspect` | native CLI binary | Multiformat analyzer for `.zmbc` files. Supports `zmbc` subcommand → `SeekableZmbcReader` + `ZmbzDecoder` + snapshot HTML. The legacy `avi` and `compare` subcommands (with `zmbv::Decoder` and `AviReader`) were removed in the cleanup. |
 
 ---
 
-## 4. The `.zmbc` container at the architecture level
+## 4. Service architecture
+
+The project is organized as four distinct services that map to separate
+subdomains. In production these would each live on their own host; in
+development they can all run locally:
+
+| Service | Target host | Role |
+|---|---|---|
+| **farm** | `farm.local` | Encode pipeline + Pouët auto-discovery |
+| **web-player** | `zmbc.stream` | Browse grid, watch page, in-browser encoder, standalone player, studio |
+| **studio** | `studio.zmbc.stream` (future) | Pouët metadata search, edit, thumbnail picker, `.meta.json` save — currently a `#/studio` route in web-player |
+| **media** | `media.zmbc.stream` | Static file server for `.zmbc`, `.meta.json`, thumbnails, `catalog.json` |
+
+```mermaid
+flowchart LR
+    subgraph FARM["farm.local"]
+        ENC["Scanner + encode workers
+(MKV / ZMBC / Concat)"]
+        META["Metadata worker
+(Pouët auto-discovery)"]
+        WRITEMETA["Write .meta.json
++ catalog.json"]
+    end
+
+    subgraph MEDIA["media.zmbc.stream"]
+        FILES[".zmbc files
+.meta.json sidecars
+thumbnails
+catalog.json"]
+    end
+
+    subgraph PLAYER["zmbc.stream (web-player)"]
+        BROWSE["Browse grid"]
+        WATCH["Watch + player"]
+        ENCODER["In-browser encoder"]
+        STUDIO["Studio (#/studio)
+(metadata edit)"]
+    end
+
+    FARM -->|"writes .zmbc + .meta.json + thumbnails"| MEDIA
+    MEDIA -->|"serves files"| PLAYER
+    PLAYER -->|"reads .zmbc via range requests"| MEDIA
+    PLAYER -.->|"calls Pouët API
+(client-side, CORS)"| POUET["api.pouet.net"]
+```
+
+### 4.1 Farm — encode pipeline
+
+The farm (`zmbc-encode-farm/`) is a Python FastAPI application with
+background workers that scan an incoming directory, auto-discover Pouët
+metadata (from a local SQLite dump, not the HTTP API), and encode captures
+through two optional pipelines (MKV for YouTube, ZMBC for the web player).
+Multi-file captures get concatenated into a single `.zmbc` via the concat
+worker. The farm writes `.meta.json` sidecar files and a global
+`catalog.json` alongside the encoded outputs.
+
+**Key characteristics:**
+- No metadata editing UI — that's the studio's job
+- Retains `/api/metadata/confirm` and `/api/metadata/retry` endpoints
+  for Pouët ID → production assignment
+- `settings.html` template for pipeline infrastructure config (zstd level,
+  audio codec, worker count)
+- Pouët lookups use a local SQLite database (`pouet/dump/pouet.sqlite`,
+  102,506 productions) with FTS5 full-text search
+
+### 4.2 Web player — browse, watch, encode, studio
+
+The web player (`zmbc-web-player/`) is a Vite + TypeScript shell that
+consumes the `.wasm` decoder. Routes:
+- `#/` — browse grid, reads `catalog.json` from the media server
+- `#/watch?url=...` — playback page with WASM decoder + WebGL renderer
+- `#/encode` — in-browser AVI→ZMBC encoder (Web Worker)
+- `#/studio?url=...` — metadata editing (see §4.3)
+- `#/player` — standalone player for direct `.zmbc` URL input
+
+**Key characteristics:**
+- Range-request streaming of `.zmbc` files from the media server
+- Shared decoder/renderer library in `zmbc-web-player-shared/`
+- Desktop player (`zmbc-player/`) is a separate native egui binary
+
+### 4.3 Studio — metadata editing
+
+The studio (`#/studio` route, future `studio.zmbc.stream`) is the place
+where users edit video metadata, search Pouët, pick thumbnails, and save
+`.meta.json` sidecars. It uses the WASM decoder to generate thumbnail
+candidates by decoding 16 evenly-spaced frames client-side.
+
+**Key characteristics:**
+- Queries the Pouët API directly from the browser (client-side,
+  with CORS-aware graceful fallback)
+- Downloads `.meta.json` files that users place alongside their `.zmbc`
+  files on the media server
+- The same Pouët search + thumbnail generation that farm's `edit.html`
+  used to provide — now fully client-side
+
+### 4.4 Media — static file storage
+
+The media server (`media.zmbc.stream`, currently a local directory) is
+an S3-compatible object storage bucket (or a simple static file server)
+that hosts `.zmbc` files, `.meta.json` sidecars, thumbnail PNGs, and
+the `catalog.json` index file.
+
+**Key characteristics:**
+- Requires `Range` request support for streaming
+- Uploaded by the farm (encode outputs) or manual uploads
+- Future: dedicated `zmbc-s3` CLI tool for management
+
+---
+
+## 5. The `.zmbc` container at the architecture level
 
 A `.zmbc` file is a **flat-binary stream**: 36-byte header, then a
 sequence of `GOPBlock`s (one per GOP, each carrying keyframe + N − 1
@@ -202,7 +306,7 @@ Two things are worth flagging that don't show in the diagram:
  from the per-GOP stream rather than from frame 0. This is what lets
  the seekable reader jump to an arbitrary GOP without a session setup.
 
-### 4.1 Peak decode memory formula
+### 5.1 Peak decode memory formula
 
 Users can estimate the memory needed to decode and play a `.zmbc` file
 from header fields alone — no need to decompress the file first. The
@@ -328,13 +432,13 @@ peak ≈                                               ≈ 502 MiB
 
 ---
 
-## 5. Data-flow paths (the four pipelines)
+## 6. Data-flow paths (the four pipelines)
 
 The architecture unfolds into four distinct end-to-end flows. Drawing
 each is the fastest way to see where the boundaries are and where
 bugs / cleanup work belong.
 
-### 5.1 Encode: source → `.zmbc`
+### 6.1 Encode: source → `.zmbc`
 
 ```mermaid
 flowchart LR
@@ -375,14 +479,14 @@ Key facts:
  channel carries `(seq, gop_width, gop_height, frames, audio)` per
  GOP.
 
-### 5.2 Desktop playback: `.zmbc` → screen
+### 6.2 Desktop playback: `.zmbc` → screen
 
 ```mermaid
 flowchart LR
     ZMBC["demo.zmbc"] --> READER["ZmbcReader"]
     READER --> SEEK["SeekableZmbcReader
 seek_to_frame"]
-    SEEK --> STREAM["FrameBlock stream"]
+    SEEK --> STREAM["GOP block stream"]
     STREAM --> DECODE["ZmbzDecoder::decode
 (video payload)"]
     DECODE --> RGBA["RGBA8888
@@ -400,7 +504,7 @@ Hot-keys (M / O / B / T / P / ±10 / Screenshot env) live in
 jump to the nearest prior keyframe, then decodes forward — never from
 frame 0, never based on `frame_count` alone.
 
-### 5.3 Web playback: `.zmbc` → browser canvas
+### 6.3 Web playback: `.zmbc` → browser canvas
 
 ```mermaid
 flowchart TD
@@ -427,51 +531,38 @@ nearest-neighbor sampler"]
 > Until FH.4 lands, range-request streaming is a state capability that
 > the wasm bindings expose but the web shell hasn't adopted.
 
-### 5.4 Inspection: `.zmbc` and/or `.avi` → HTML report
+### 6.4 Inspection: `.zmbc` and/or `.avi` → HTML report
 
 ```mermaid
 flowchart LR
-    subgraph INPUT["Inputs"]
-        MODERN["modern.zmbc"]
-        LEGACY["legacy.avi"]
-    end
-
-    subgraph DECODE["Decode"]
-        M1["ZmbcReader + ZmbzDecoder"]
-        L1["AviReader + zmbv::Decoder"]
+    subgraph DEOCODE["Decode"]
+        M1["SeekableZmbcReader + ZmbzDecoder"]
     end
 
     subgraph REPORT["Report Generation"]
         SCAN["scan_zmbc()"]
-        DIFF["render_diff_table
-(compare only)"]
-        HTML["render_compare_html
-(two stacked reports)"]
+        HTML["render_html
+(embeds base64 PNG snapshots)"]
     end
 
-    MODERN --> M1
-    LEGACY --> L1
+    INPUT["demo.zmbc"] --> M1
     M1 --> SCAN
-    L1 --> SCAN
     SCAN --> HTML
-    DIFF --> HTML
     HTML --> OUT["demo.report.html"]
 
-    style INPUT fill:#1a1a2e,stroke:#e94560
-    style DECODE fill:#16213e,stroke:#0f3460
+    style DEOCODE fill:#16213e,stroke:#0f3460
     style REPORT fill:#0f3460,stroke:#533483
 ```
 
-The `compare` subcommand runs both scans, then emits a side-by-side HTML
-report with a top-of-page diff table (resolution / bpp / block size /
-fps / frame count / total size / compression ratio) and the two
-single-file reports stacked beneath. Useful for verifying that a round-trip
-encode preserved every dimension / field that the legacy capture
-carried.
+The `zmbc` subcommand emits a single self-contained HTML report with
+frame-size distribution charts, decoded snapshots (as base64-embedded
+PNG), and CRC verification. The legacy `avi` and `compare` subcommands
+were removed; for historical AVI comparison, use the archived
+`zmbc-inspect` binary from before commit `a321b94`.
 
 ---
 
-## 6. Build pipeline
+## 7. Build pipeline
 
 ```mermaid
 flowchart TB
@@ -492,7 +583,7 @@ flowchart TB
 
     BUILD --> WASM["wasm-pack build zmbc-decoder-wasm"]
     WASM --> WASM_OUT["zmbc_decoder_wasm_bg.wasm"]
-    BUILD --> ENC_WASM["wasm-pack build zmbc-web-player/encoder-wasm"]
+    BUILD --> ENC_WASM["wasm-pack build zmbc-encoder-wasm"]
     ENC_WASM --> ENC_WASM_OUT["zmbc_web_encoder_bg.wasm"]
 
     WASM_OUT --> BROWSER["zmbc-web-player/
@@ -520,13 +611,13 @@ The prek pre-commit mirrors steps 1 + 2 locally; `cargo test` and
 
 ---
 
-## 7. Invariants the architecture enforces
+## 8. Invariants the architecture enforces
 
 The design intends — and the code paths intend — to keep these
 **non-negotiable** invariants. Any code that violates one is by
 definition a bug, not a style issue.
 
-### 7.1 Container invariants
+### 8.1 Container invariants
 
 - **Magic.** Every `.zmbc` file starts with the 4-byte ASCII magic at
  offset 0. Wrong magic → `ZmbzError::BadMagic(magic: [u8; 4])`.
@@ -538,7 +629,7 @@ definition a bug, not a style issue.
  uint32 pair is the source of truth; never convert through floating
  point for cadence math.
 
-### 7.2 Integrity invariants
+### 8.2 Integrity invariants
 
 - **Per-chunk CRC-32C.** Every top-level block is wrapped in a
  fourcc-chunked `[name / length / CRC-32C / content]` envelope.
@@ -554,11 +645,10 @@ definition a bug, not a style issue.
  by **`framebuffer_size × 4`** — the worst-case ~3× bppb=1 per-pixel
  XOR plus 1× headroom for raw-block fallbacks (see
  [`docs/FORMAT.md`](FORMAT.md) §Parser Safety for the formal
- derivation). Both the legacy `FrameBlock::read` path and the new
- `GopUnit`-via-`read_gop` path cleanup — superseded by `GopBlock`)
+ derivation). The `GopBlock::read` path
  reject sizes exceeding remaining file bytes.
 
-### 7.3 Audio invariants
+### 8.3 Audio invariants
 
 - **Lockstep by deterministic math.** Per-frame audio boundaries are
  derived from the header's exact rational framerate via
@@ -577,14 +667,11 @@ definition a bug, not a style issue.
   > the per-GOP breakdown in `pack --report` for real measurements per
   > capture.
 
-### 7.4 Codec-stack invariants
+### 8.4 Codec-stack invariants
 
-- **Legacy vs new dispatch.** `zmbc-inspect`'s `avi` subcommand uses
- `zmbv::Decoder`; its `zmbc` subcommand uses `ZmbzDecoder`. There is
- no code path that calls them on the wrong input.
-- **State isolation.** The new codec is stateless across frames; the
- legacy codec is stateful (continuous zlib stream). Putting either on
- the wrong stream will either error fast or decode garbage silently.- **Re-export aliasing is symmetric across the type families** (resolved in §8.4):
+- **State isolation.** The new codec is stateless across frames. The
+ legacy codec was stateful (continuous zlib stream) and has been removed
+ along with the `avi`/`compare` subcommands from `zmbc-inspect`.- **Re-export aliasing is symmetric across the type families** (resolved in §9.4):
  - **Codec types.** `ZmbzDecoder` / `ZmbzEncoder` (live under `zmbz` prefix; no `Zmbc*` alias — intentional: the codec layer stays `zmbz`).
  - **Container types.** `ZmbzHeader` → `ZmbcHeader`; `ZmbzReader` → `ZmbcReader`; `ZmbzIndex` → `ZmbcIndex`; `ZmbzError` → `ZmbcError` (symmetric `Zmbc*` aliases for the container layer).
  - **Seekable reader.** `SeekableZmbcReader` (already carries the `Zmbc` prefix directly — no alias needed).
@@ -592,33 +679,33 @@ definition a bug, not a style issue.
 
 ---
 
-## 8. Open architectural issues (must-fix before any release)
+## 9. Open architectural issues (must-fix before any release)
 
 These are the **architectural** issues — not just bug fixes — that decide
 whether the codebase is "an experimental project" vs "a shippable
 preservation pipeline". Each blocks a non-cosmetic downstream capability.
 
-### 8.1 Encode memory explosion (CRITICAL — `` top priority) — RESOLVED
+### 9.1 Encode memory explosion (CRITICAL — `` top priority) — RESOLVED
 
 The streaming-only encode path (commit series ending at the current
 HEAD) processes one GOP at a time via an `ffmpeg` pipe so long captures
 never OOM. The non-streaming `run_encode_from_video` path was removed;
 `--streaming` is now the only `--from-video` path.
 
-### 8.2 Web-player range-request seek (`` FH.4)
+### 9.2 Web-player range-request seek (`` FH.4)
 
 The `zmbc-decoder-wasm` wasm bindings expose a stateful `ZmbcWasmDecoder`
 that's designed for the seek flow in §B.2, but the web shells still
 full-file-fetch the `.zmbc` and hardcode `bpp = 16`. The
 wiring is the next deliverable; the bindings are ready.
 
-### 8.3 `peek_frame_type` misclassification (`` O.1) — RESOLVED
+### 9.3 `peek_frame_type` misclassification (`` O.1) — RESOLVED
 
 Fixed in commit `2111bc5`: `peek_frame_type` now reads exactly 1 byte
 directly from the decompressor (no cap needed). The old 64 KiB cap bug
 is fixed.
 
-### 8.4 Naming consistency (audit in this conversation) — RESOLVED
+### 9.4 Naming consistency (audit in this conversation) — RESOLVED
 
 `zmbv` / `zmbz` / `zmbc` are used inconsistently across docs, type
 names, and the on-disk magic. Until the rename-scope is decided and
@@ -626,7 +713,7 @@ applied, an in-the-loop reader has to track which prefix means what on
 each line. See the audit (40+ findings) for the canonical mapping
 suggestion and the per-class action list.
 
-### 8.5 FORMAT.md sync (`` O.8) — RESOLVED
+### 9.5 FORMAT.md sync (`` O.8) — RESOLVED
 
 The untracked conflict file was dropped per O.8 (the rewrite was
 factually mixed — fabricated identifiers, wrong §7.5 claim, stale
@@ -634,14 +721,14 @@ naming). The tracked `docs/FORMAT.md` is now the single source of
 truth, synced with the GOP-atomic GopBlock layout, per-GOP footer index,
 and Pixel Sample Layout (O.2a) + Spec Notes E2–E5 (O.7a).
 
-### 8.6 Cloudflare deployment (Phase 3.3)
+### 9.6 Cloudflare deployment (Phase 3.3)
 
 The web player pipeline is shipped but the live deployment
 (`zmbc-web-player/` → Cloudflare Pages) is gated on accounts.
 
 ---
 
-## 9. Where to read next (engineer onboarding path)
+## 10. Where to read next (engineer onboarding path)
 
 If you just landed in the repo and want to understand it, read in this order:
 

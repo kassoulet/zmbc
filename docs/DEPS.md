@@ -61,11 +61,11 @@ dependencies are transitive to all consumers unless otherwise noted.
 | Crate | Version | Purpose |
 |---|---|---|
 | `zmbc-core` | — | (internal path dep) Container parsing + codec decode for ZMBC files. |
-| `clap` | 4 (derive) | CLI argument parsing (`zmbc`, `avi`, `compare` subcommands). |
+| `clap` | 4 (derive) | CLI argument parsing (`zmbc` subcommand). |
 | `png` | 0.17 | PNG encoding for snapshot frames in HTML reports. |
 | `base64` | 0.22 | Base64-encode PNG snapshots for inline `data:` URIs. |
-| `flate2` | 1 | zlib decompression for legacy DOSBox ZMBV-in-AVI payloads (`src/zmbv.rs`). |
-| `byteorder` | 1.5 | Little-endian read/write for legacy AVI RIFF chunk parsing. |
+| `flate2` | 1 | zlib decompression for `CompressionType::Zlib` payloads (inspect reads legacy `.zmbc` files). |
+| `byteorder` | 1.5 | Little-endian read/write for flat binary container parsing. |
 
 ---
 

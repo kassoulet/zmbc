@@ -54,7 +54,15 @@ async function encodeAndWait(page: import("@playwright/test").Page) {
 
 /** Click "Save to Collection" and wait for confirmation. */
 async function saveToCollection(page: import("@playwright/test").Page) {
+  // Wait for the result section to fully appear (including its 0.4s
+  // fadeSlideIn animation). The save button is at the bottom of the
+  // result section — Playwright auto-scrolls to make it visible.
+  await page.locator("#result-section").waitFor({ state: "visible", timeout: 10_000 });
+
+  // Wait for the save button to be visible and enabled before clicking.
+  await page.locator("#save-to-collection-btn").waitFor({ state: "visible", timeout: 10_000 });
   await page.locator("#save-to-collection-btn").click();
+
   // The button text changes to "Saved ✓" and the save-status shows success.
   await expect(
     page.locator("#save-to-collection-btn .download-text"),
@@ -107,6 +115,17 @@ test.describe("encode → save → browse E2E", () => {
   test("browse page shows empty state when collection is empty", async ({
     page,
   }) => {
+    // Intercept manifest fetch and return empty entries so the test is
+    // deterministic regardless of whether the encode farm is running or
+    // has entries in its manifest.
+    await page.route("**/manifest.json", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ version: 1, entries: [] }),
+      });
+    });
+
     // Navigate directly to browse — no videos stored in this isolated context.
     await page.goto("/#/");
     // The empty state should be visible.
