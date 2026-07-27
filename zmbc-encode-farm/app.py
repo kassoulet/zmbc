@@ -963,11 +963,11 @@ async def scanner_loop(state: AppState, config: dict) -> None:
                 group.zmbc_state = "queued"
                 state.log_event(prod_name, "concat", "queued")
 
-        # 6) Queue MKV + ZMBC work for confirmed-metadata files
+        # 6) Queue MKV + ZMBC work (no longer requires confirmed metadata).
+        # Encoding starts immediately after discovery; Pouët metadata
+        # enrichment runs in parallel and is attached to the output later.
         # Respect pipeline toggles so settings take effect without restart.
         for name, job in list(state.jobs.items()):
-            if job.meta_state != "confirmed":
-                continue
             if config.get("mkv_enabled", True) and job.mkv_state == "queued" and name not in state.mkv_queued:
                 state.mkv_queue.put_nowait(name)
                 state.mkv_queued.add(name)
@@ -1940,7 +1940,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         """Reset a failed metadata lookup back to pending for retry."""
         form = await request.form()
         filename = form.get("filename", "")
-        referer = request.headers.get("referer", "/metadata")
+        referer = request.headers.get("referer", "/")
 
         if not filename:
             return HTMLResponse("Missing filename", status_code=400)
@@ -1963,8 +1963,8 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
         redirect_to = (
             referer
-            if urlparse(referer).path in ("/metadata", "/")
-            else "/metadata"
+            if urlparse(referer).path == "/"
+            else "/"
         )
         return RedirectResponse(url=redirect_to, status_code=303)
 
@@ -1981,7 +1981,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         form = await request.form()
         filename = form.get("filename", "")
         action = form.get("action", "")
-        referer = request.headers.get("referer", "/metadata")
+        referer = request.headers.get("referer", "/")
 
         if not filename:
             return HTMLResponse("Missing filename", status_code=400)
@@ -2049,11 +2049,11 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                         error=f"confirmed {filename}, synced {cnt} members")
                 break
 
-        # Redirect back to metadata page (or referring page)
+        # Redirect back to referring page (or home)
         redirect_to = (
             referer
-            if urlparse(referer).path in ("/metadata", "/")
-            else "/metadata"
+            if urlparse(referer).path == "/"
+            else "/"
         )
         return RedirectResponse(url=redirect_to, status_code=303)
 
@@ -2091,7 +2091,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
         redirect_to = (
             referer
-            if urlparse(referer).path in ("/metadata", "/failed", "/")
+            if urlparse(referer).path in ("/failed", "/")
             else "/"
         )
         return RedirectResponse(url=redirect_to, status_code=303)
