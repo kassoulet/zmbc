@@ -694,6 +694,14 @@ export class Decoder {
   private _cachedFrameIndex: number = -1;
   /** @private */
   private _cachedFramePixels: Uint8Array | null = null;
+  /** GOP width at the time `_cachedFramePixels` was produced. Stored
+   *  alongside the cached pixels so the cache hit path can return the
+   *  correct GOP dimensions even when `_currentGopWidth` is 0 (e.g.
+   *  after a reset). Without this, the fallback to `_header.width`
+   *  returns the header's max dims instead of the actual GOP dims. */
+  private _cachedFrameWidth: number = 0;
+  /** GOP height at the time `_cachedFramePixels` was produced. */
+  private _cachedFrameHeight: number = 0;
   /** Pre-fetched raw bytes for the next GOP block (streaming mode).
    *  Starts as soon as the current block is decoded, so network I/O for
    *  the next block overlaps with the player rendering the current one. */
@@ -1350,7 +1358,8 @@ export class Decoder {
     if (this._currentGopWidth > 0) return this._currentGopWidth;
     if (this._worker && this._workerState && this._workerState.lastGopWidth > 0) return this._workerState.lastGopWidth;
     if (this.stateful) return this.stateful.last_gop_width as number;
-    return this._header ? this._header.width : 0;
+    const fallback = this._header ? this._header.width : 0;
+    return fallback;
   }
 
   /** Height (px) of the most recently decoded GOP block's frames. Symmetric
@@ -1363,7 +1372,8 @@ export class Decoder {
     if (this._currentGopHeight > 0) return this._currentGopHeight;
     if (this._worker && this._workerState && this._workerState.lastGopHeight > 0) return this._workerState.lastGopHeight;
     if (this.stateful) return this.stateful.last_gop_height as number;
-    return this._header ? this._header.height : 0;
+    const fallback = this._header ? this._header.height : 0;
+    return fallback;
   }
 
   /** Index (0-based) of the currently playing GOP block in streaming mode.
@@ -1418,17 +1428,22 @@ export class Decoder {
     // re-entering WASM or allocating a new JS buffer. The Rust-side
     // `cached_rgba` + `Uint8Array::view` already avoids re-decoding and
     // copying, but this JS cache skips the WASM call entirely.
+    //
+    // Dimensions come from `_cachedFrameWidth`/`_cachedFrameHeight`
+    // (stored alongside the pixel buffer when it was produced) rather than
+    // `stateful.last_gop_*` or `_header.width` — the header only knows the
+    // file's max dimensions for multi-res files (ROADMAP §6.34), whereas
+    // the cached dims capture the exact GOP dimensions from the original
+    // decode. ROADMAP .
     if (this._cachedFrameIndex === index && this._cachedFramePixels !== null) {
-      const cachedWidth = this.stateful
-        ? (this.stateful.last_gop_width as number)
+      const cachedWidth = this._cachedFrameWidth > 0
+        ? this._cachedFrameWidth
         : (this._header ? this._header.width : 0);
-      const cachedHeight = this.stateful
-        ? (this.stateful.last_gop_height as number)
+      const cachedHeight = this._cachedFrameHeight > 0
+        ? this._cachedFrameHeight
         : (this._header ? this._header.height : 0);
       const cachedAudio = this._lastAudio;
-      const cachedAudioStart = this.stateful
-        ? (this.stateful.last_audio_start_frame as number)
-        : this._lastAudioStartFrame;
+      const cachedAudioStart = this._lastAudioStartFrame;
       return { pixels: this._cachedFramePixels, width: cachedWidth, height: cachedHeight, audio: cachedAudio, audioStartFrame: cachedAudioStart };
     }
 
@@ -1454,6 +1469,17 @@ export class Decoder {
       const a = this.stateful.last_audio as Uint8Array;
       audio = a && a.length > 0 ? new Uint8Array(a) : null;
       audioStartFrame = this.stateful.last_audio_start_frame as number;
+    } else if (this._streaming) {
+      // Streaming mode (worker or direct WASM): the GETTERS
+      // `lastGopWidth`/`lastGopHeight` check `_currentGopWidth` first
+      // (set by `pushBlockFrames`/`_swapInNextQueue`), then fall back
+      // to decoder state. This captures the correct per-GOP dimensions
+      // for multi-res files instead of falling through to `_header.width`.
+      width = this.lastGopWidth;
+      height = this.lastGopHeight;
+      audio = this._lastAudio;
+      audioStartFrame = this.lastAudioStartFrame;
+
     } else {
       // Legacy free-function path: WASM doesn't expose last_gop_*; fall
       // back to header dims (multi-res unsupported in legacy mode).
@@ -1462,6 +1488,10 @@ export class Decoder {
       audio = this._lastAudio;
       audioStartFrame = this._lastAudioStartFrame;
     }
+    // Store GOP dims alongside the cached pixel buffer so the cache hit
+    // path returns correct dimensions even after a streaming reset.
+    this._cachedFrameWidth = width;
+    this._cachedFrameHeight = height;
     return { pixels, width, height, audio, audioStartFrame };
   }
 }

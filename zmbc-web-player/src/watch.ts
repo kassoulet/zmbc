@@ -85,6 +85,13 @@ class WatchApp {
   private animId = 0;
   private header: HeaderInfo | null = null;
   private audio = new AudioPlayer();
+  /** Guards against concurrent `showFrame` calls during playback.
+   *  Since `showFrame` awaits network + WASM decode, multiple
+   *  `requestAnimationFrame` callbacks can fire during a single
+   *  decode, causing a race on the Decoder's streaming state
+   *  (`_cumulativeFrameCount`, `_currentBlockIndex`, `_frameQueue`).
+   *  When set, `loop()` skips the frame and tries again next cycle. */
+  private _decodingFrame = false;
 
   /** Public so renderWatch can access it for debug / stats cleanup. */
   stats: PlayerStats | null = null;
@@ -234,6 +241,15 @@ class WatchApp {
 
   private loop(): void {
     if (!this.playing || !this.header) return;
+
+    // Skip this frame if the previous decode is still in flight.
+    // Without this guard, multiple `requestAnimationFrame` callbacks fire
+    // during a single async `showFrame` (which awaits range-request + WASM
+    // decode), causing concurrent mutations of the Decoder's streaming state.
+    if (this._decodingFrame) {
+      this.animId = requestAnimationFrame(() => this.loop());
+      return;
+    }
 
     const interval = (1000 * this.header.framerate_den) / this.header.framerate_num;
     const now = performance.now();
@@ -396,29 +412,34 @@ class WatchApp {
 
   private async showFrame(index: number): Promise<void> {
     if (!this.header) return;
-    const t0 = performance.now();
-    // ROADMAP use `decodeFrameAt()` to receive per-GOP dims alongside
-    // the pixel buffer, so the WebGL texture + canvas can resize when the
-    // underlying container's GOPs carry different dimensions (multi-res files
-    // per ROADMAP §6.34 / ). `decodeFrame()` remains in the API but only
-    // returns the pixel buffer — single-res callers can keep using it.
-    const dec = await this.decoder.decodeFrameAt(index);
-    const decodeMs = performance.now() - t0;
-    this.renderer.uploadFrame(dec.pixels, dec.width, dec.height);
-    getEl<HTMLInputElement>("scrubber").value = String(index);
-    getEl<HTMLSpanElement>("info").textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
-    this.stats?.recordDecode(decodeMs, index, this.decoder.frameCount, dec.width, dec.height);
+    this._decodingFrame = true;
+    try {
+      const t0 = performance.now();
+      // ROADMAP use `decodeFrameAt()` to receive per-GOP dims alongside
+      // the pixel buffer, so the WebGL texture + canvas can resize when the
+      // underlying container's GOPs carry different dimensions (multi-res files
+      // per ROADMAP §6.34 / ). `decodeFrame()` remains in the API but only
+      // returns the pixel buffer — single-res callers can keep using it.
+      const dec = await this.decoder.decodeFrameAt(index);
+      const decodeMs = performance.now() - t0;
+      this.renderer.uploadFrame(dec.pixels, dec.width, dec.height);
+      getEl<HTMLInputElement>("scrubber").value = String(index);
+      getEl<HTMLSpanElement>("info").textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
+      this.stats?.recordDecode(decodeMs, index, this.decoder.frameCount, dec.width, dec.height);
 
-    // Keep the details overlay live during playback.
-    if (this.detailsVisible) {
-      this.updateDetailsOverlay();
-    }
+      // Keep the details overlay live during playback.
+      if (this.detailsVisible) {
+        this.updateDetailsOverlay();
+      }
 
-    const audio = this.decoder.lastAudio;
-    if (audio && audio.length > 0) {
-      const gopStart = this.decoder.lastAudioStartFrame;
-      const offset = gopAudioOffset(index, gopStart, this.header!);
-      this.audio.play(audio, offset);
+      const audio = this.decoder.lastAudio;
+      if (audio && audio.length > 0) {
+        const gopStart = this.decoder.lastAudioStartFrame;
+        const offset = gopAudioOffset(index, gopStart, this.header!);
+        this.audio.play(audio, offset);
+      }
+    } finally {
+      this._decodingFrame = false;
     }
   }
 }
