@@ -101,10 +101,10 @@ in Rust. Here's the quantified split:
 |---|---|---|---|
 | **True codec** | `zmbc-core/src/decode.rs`<br>`zmbc-core/src/encode.rs` | 3,696 + 1,695 = **5,391** | ZMBZ pixel decode/encode: zstd/zlib decompress, planar deplanarize, palette apply, delta apply (motion-vector / XOR / RAW / SKIP), raw-to-RGBA conversion. Nothing here touches the network, the DOM, or a Web Worker. |
 | **WASM bridge** | `zmbc-decoder-wasm/src/decoder.rs` | **879** | Stateful `ZmbcWasmDecoder` wrapper — exposes the codec to JS via `wasm-bindgen`. Manages seek-and-replay, per-GOP-dim tracking, single-frame memoisation. Transports raw bytes across the JS↔WASM boundary. |
-| **WASM exports + test fixtures** | `zmbc-decoder-wasm/src/lib.rs` | **833** | Test fixture generators (used by both native and WASM test targets), the legacy free-function API exports, and the `validate_header_bytes` standalone wasm export (eliminates the previously-duplicated header parse). The fixture generators account for ~430 of these lines. |
-| **Browser orchestration** | `zmbc-web-player-shared/src/decoder.ts` | **1,537** | Everything **except** pixel decode — see breakdown below. |
+| **WASM exports + test fixtures** | `zmbc-decoder-wasm/src/lib.rs` | **868** | Test fixture generators (used by both native and WASM test targets), the legacy free-function API exports, and the `validate_header_bytes` standalone wasm export (eliminates the previously-duplicated header parse). The fixture generators account for ~430 of these lines. |
+| **Browser orchestration** | `zmbc-web-player-shared/src/decoder.ts` | **1,566** | Everything **except** pixel decode — see breakdown below. |
 
-**Breakdown of `decoder.ts` (1,537 lines) by category:**
+**Breakdown of `decoder.ts` (1,566 lines) by category:**
 
 | Category | Lines | Could it move to WASM? |
 |---|---|---|
@@ -125,9 +125,9 @@ in Rust. Here's the quantified split:
 | Public API (`decodeFrame`, `decodeFrameAt`, getters) | ~130 | **No** — routes between worker, streaming, and full-file paths based on runtime state |
 | Constants & inner-chunk flag introspection | ~80 | Already mirrored — intentional cross-language test helpers |
 | **Subtotal: Lifecycle & API (mixed)** | **~430** | |
-| **Comments, whitespace, blank lines** | **~290** | — |
+| **Comments, whitespace, blank lines** | **~315** | — |
 
-**Key takeaway:** ~1,100 of the 1,537 lines in `decoder.ts` are pure
+**Key takeaway:** ~1,100 of the 1,566 lines in `decoder.ts` are pure
 browser orchestration that **cannot** move to WASM (HTTP I/O, streaming
 state machine, Web Worker proxy). ~150 lines are duplicated from Rust
 (the `parseHeader` function and constants) — a deliberate tradeoff that
