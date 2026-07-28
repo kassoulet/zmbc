@@ -13,6 +13,31 @@ import { AudioPlayer } from "zmbc-web-player-shared/audio";
 
 // ── Mock Web Audio API types ───────────────────────────────────────────
 
+/** Mock AudioParam (the `.gain` property of a GainNode). */
+class MockAudioParam {
+  private _value = 1;
+  get value(): number {
+    return this._value;
+  }
+  set value(v: number) {
+    this._value = v;
+  }
+  setValueAtTime = vi.fn((v: number, _t: number) => {
+    this._value = v;
+    return this as unknown as AudioParam;
+  });
+  linearRampToValueAtTime = vi.fn((v: number, _t: number) => {
+    this._value = v;
+    return this as unknown as AudioParam;
+  });
+}
+
+class MockGainNode {
+  gain = new MockAudioParam() as unknown as AudioParam;
+  connect = vi.fn().mockReturnThis();
+  disconnect = vi.fn();
+}
+
 class MockAudioBufferSourceNode {
   buffer: AudioBuffer | null = null;
   connect = vi.fn().mockReturnThis();
@@ -31,6 +56,8 @@ class MockAudioBuffer {
 
 /** All sources created by the mock AudioContext, indexed in creation order. */
 let createdSources: MockAudioBufferSourceNode[] = [];
+/** All gain nodes created by the mock AudioContext. */
+let createdGains: MockGainNode[] = [];
 
 class MockAudioContext {
   state: AudioContextState = "running";
@@ -40,6 +67,11 @@ class MockAudioContext {
     const src = new MockAudioBufferSourceNode();
     createdSources.push(src);
     return src as unknown as AudioBufferSourceNode;
+  });
+  createGain = vi.fn(() => {
+    const g = new MockGainNode();
+    createdGains.push(g);
+    return g as unknown as GainNode;
   });
   decodeAudioData = vi.fn(
     (_buf: ArrayBuffer): Promise<AudioBuffer> =>
@@ -54,6 +86,7 @@ let audioCtx: MockAudioContext;
 beforeEach(() => {
   vi.useFakeTimers();
   createdSources = [];
+  createdGains = [];
   audioCtx = new MockAudioContext();
   // Use a regular function (not arrow) so `new AudioContext()` works —
   // arrow functions are not constructors in JavaScript.

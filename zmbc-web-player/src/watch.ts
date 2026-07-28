@@ -1,5 +1,9 @@
 /**
  * Watch view — single-capture player with basic transport controls.
+ *
+ * Details overlay: shows video metadata AND live performance stats
+ * (decode time, FPS) in a single panel toggled by ℹ️ / F1. The separate
+ * "Stats for nerds" overlay has been absorbed into details.
  */
 
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
@@ -7,9 +11,11 @@ import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset } from "zmbc-web-player-shared/shaders";
 import { AudioPlayer } from "zmbc-web-player-shared/audio";
 import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
-import { PlayerStats } from "zmbc-web-player-shared/player-stats";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
+
+/** How many decode-time samples to keep for the rolling FPS estimate. */
+const TIMING_WINDOW = 120;
 
 export function renderWatch(container: HTMLElement, url: string): void {
   const rawName = url.split("/").pop() || url;
@@ -45,7 +51,6 @@ export function renderWatch(container: HTMLElement, url: string): void {
         </div>
         <span id="info" class="frame-info">Frame 0 / 0</span>
         <button id="btn-info" class="control-btn" title="Video details (F1)" aria-label="Show video details">ℹ️</button>
-        <button id="btn-stats" class="control-btn" title="Stats for nerds (Ctrl+D)" aria-label="Toggle decode stats">📊</button>
         <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
         <select id="crt" class="control-select">
           <option value="off">No CRT</option>
@@ -60,7 +65,6 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <span>← →: Step</span>
         <span>F: Fullscreen</span>
         <span>F1: Details</span>
-        <span>Ctrl+D: Stats</span>
       </div>
       <div id="status" class="status">Loading…</div>
       <div id="details-overlay" class="details-overlay" style="display:none"></div>
@@ -107,11 +111,14 @@ class WatchApp {
   /** Debounce timer for scrubber preview decode. */
   private _previewTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** Public so renderWatch can access it for debug / stats cleanup. */
-  stats: PlayerStats | null = null;
   /** Whether the decoder is backed by a Web Worker. */
   private hasWorker: boolean;
   private container: HTMLElement;
+
+  // ── Decode-performance tracking (live stats in details overlay) ───
+
+  /** Rolling window of frame decode latencies (ms). */
+  private _decodeTimes: number[] = [];
 
   constructor(
     private decoder: Decoder,
@@ -130,8 +137,6 @@ class WatchApp {
   async init(): Promise<void> {
     await this.decoder.initWasm();
     this.header = await this.decoder.loadStreaming(this.url);
-    this.stats = new PlayerStats({ parent: this.container });
-    this.stats.displayAspectRatio = this.header!.display_aspect_ratio;
     const fc = this.decoder.frameCount;
     const scrubber = getEl<HTMLInputElement>("scrubber");
     scrubber.max = String(fc > 0 ? fc - 1 : 0);
@@ -251,10 +256,6 @@ class WatchApp {
       });
     }
 
-    // Stats overlay toggle (button)
-    const btnStats = getEl<HTMLButtonElement>("btn-stats");
-    btnStats.addEventListener("click", () => this.stats?.toggle());
-
     document.addEventListener("keydown", (e) => {
       switch (e.key) {
         case " ":
@@ -283,11 +284,6 @@ class WatchApp {
           e.preventDefault();
           this.toggleDetails();
           break;
-      }
-      // Ctrl+D for stats
-      if (e.ctrlKey && e.key === "d") {
-        e.preventDefault();
-        this.stats?.toggle();
       }
     });
   }
@@ -366,7 +362,7 @@ class WatchApp {
     }
   }
 
-  /** Rebuild the details overlay content from current decoder state. */
+  /** Rebuild the details overlay content from current decoder state + live stats. */
   private updateDetailsOverlay(): void {
     try {
       this._updateDetailsOverlayImpl();
@@ -432,8 +428,25 @@ class WatchApp {
     const vpW = viewportRect ? Math.round(viewportRect.width) : 0;
     const vpH = viewportRect ? Math.round(viewportRect.height) : 0;
 
+    // ── Live performance stats ────────────────────────────────────
+    const decodeLast = this._decodeTimes.length > 0
+      ? this._decodeTimes[this._decodeTimes.length - 1]
+      : 0;
+    let fpsEstimate = "-";
+    if (this._decodeTimes.length >= 2) {
+      const sum = this._decodeTimes.reduce((a, b) => a + b, 0);
+      const avg = sum / this._decodeTimes.length;
+      fpsEstimate = avg > 0 ? `${(1000 / avg).toFixed(1)}` : "-";
+    }
+
+    // ── Cache state ────────────────────────────────────────────
+    const frameQueueLen = this.decoder.frameQueueLength;
+    const nextQueueLen = this.decoder.nextQueueLength;
+    const cacheHit = this.decoder.lastFrameCacheHit;
+
     el.innerHTML = `
       <div class="details-section">
+        <div class="details-section-title">Video</div>
         <div class="details-row">
           <span class="details-label">Resolution</span>
           <span class="details-value">${dimW} × ${dimH}${h.width !== dimW || h.height !== dimH ? ` <span class="details-note">(max ${h.width}×${h.height})</span>` : ""}</span>
@@ -466,6 +479,7 @@ class WatchApp {
         </div>
       </div>
       <div class="details-section">
+        <div class="details-section-title">Stream</div>
         <div class="details-row">
           <span class="details-label">Mode</span>
           <span class="details-value">${this.decoder.streaming ? "Streaming (range-request)" : "Full-file"}</span>
@@ -489,8 +503,9 @@ class WatchApp {
       </div>
       ${this.decoder.totalGopBlocks > 0 ? `
       <div class="details-section">
+        <div class="details-section-title">GOP</div>
         <div class="details-row">
-          <span class="details-label">GOP Block</span>
+          <span class="details-label">Block</span>
           <span class="details-value">${this.decoder.currentGopBlock + 1} / ${this.decoder.totalGopBlocks}</span>
         </div>
         <div class="details-row">
@@ -499,10 +514,56 @@ class WatchApp {
         </div>
       </div>
       ` : ""}
+      <div class="details-section">
+        <div class="details-section-title">Performance</div>
+        <div class="details-row">
+          <span class="details-label">Decode</span>
+          <span class="details-value">${decodeLast.toFixed(1)} ms</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">FPS (rolling)</span>
+          <span class="details-value">${fpsEstimate}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Samples</span>
+          <span class="details-value">${this._decodeTimes.length}</span>
+        </div>
+      </div>
+      <div class="details-section">
+        <div class="details-section-title">Cache</div>
+        <div class="details-row">
+          <span class="details-label">Frame buf.</span>
+          <span class="details-value">${frameQueueLen}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Pre-decode</span>
+          <span class="details-value">${nextQueueLen}${nextQueueLen > 0 ? ' <span class="details-note">ready</span>' : ''}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Frame cache</span>
+          <span class="details-value">${cacheHit ? '<span style="color:#44aa66">✓ hit</span>' : 'miss'}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Audio FLAC</span>
+          <span class="details-value">${this.audio.hasCachedBuffer ? '<span style="color:#44aa66">✓</span>' : '—'}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Buf dur.</span>
+          <span class="details-value">${this.audio.cachedBufferDuration > 0 ? this.audio.cachedBufferDuration.toFixed(1) + ' s' : '—'}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Audio ctx</span>
+          <span class="details-value">${this.audio.contextState ?? '—'}</span>
+        </div>
+        <div class="details-row">
+          <span class="details-label">Audio src</span>
+          <span class="details-value">${this.audio.hasActiveSource ? '<span style="color:#44aa66">active</span>' : 'idle'}</span>
+        </div>
+      </div>
     `;
   }
 
-  /** Clean up the WatchApp — destroy stats overlay and cancel animation. */
+  /** Clean up the WatchApp — cancel animation and release audio. */
   destroy(): void {
     this.playing = false;
     cancelAnimationFrame(this.animId);
@@ -511,8 +572,6 @@ class WatchApp {
       clearTimeout(this._previewTimer);
       this._previewTimer = null;
     }
-    this.stats?.destroy();
-    this.stats = null;
   }
 
   private async showFrame(index: number): Promise<void> {
@@ -530,7 +589,12 @@ class WatchApp {
       this.renderer.uploadFrame(dec.pixels, dec.width, dec.height);
       getEl<HTMLInputElement>("scrubber").value = String(index);
       getEl<HTMLSpanElement>("info").textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
-      this.stats?.recordDecode(decodeMs, index, this.decoder.frameCount, dec.width, dec.height);
+
+      // Track decode timing for live stats in details overlay.
+      this._decodeTimes.push(decodeMs);
+      if (this._decodeTimes.length > TIMING_WINDOW) {
+        this._decodeTimes.shift();
+      }
 
       // Keep the details overlay live during playback.
       if (this.detailsVisible) {
@@ -557,4 +621,3 @@ function setStatus(msg: string): void {
 function getEl<T extends HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
 }
-

@@ -1213,42 +1213,7 @@ body {
   }
 }
 
-/* ── Stats-for-nerds overlay ─────────────────────────────── */
-.stats-for-nerds {
-  position: fixed;
-  bottom: 8px;
-  right: 8px;
-  z-index: 100;
-  background: rgba(0, 0, 0, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 4px;
-  padding: 6px 10px;
-  font-family: 'Courier New', monospace;
-  font-size: 11px;
-  color: #cccccc;
-  line-height: 1.6;
-  user-select: text;
-  -webkit-user-select: text;
-  cursor: default;
-}
-
-.stats-row {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  white-space: nowrap;
-}
-
-.stats-label {
-  color: #888888;
-}
-
-.stats-value {
-  color: #cccccc;
-  text-align: right;
-}
-
-/* ── Details overlay ──────────────────────────────────────────────── */
+/* ── Details overlay (merged video info + stats) ───────────────── */
 .details-overlay {
   position: fixed;
   top: 60px;
@@ -1264,7 +1229,7 @@ body {
   line-height: 1.7;
   user-select: text;
   -webkit-user-select: text;
-  min-width: 220px;
+  min-width: 240px;
   animation: fadeSlideIn 0.15s ease;
   cursor: default;
 }
@@ -1279,6 +1244,14 @@ body {
   margin-bottom: 0;
   padding-bottom: 0;
   border-bottom: none;
+}
+
+.details-section-title {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 1.2px;
+  color: rgba(255, 255, 255, 0.25);
+  margin-bottom: 4px;
 }
 
 .details-row {

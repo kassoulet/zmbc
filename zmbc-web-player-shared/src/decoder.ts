@@ -1378,6 +1378,33 @@ export class Decoder {
 
   /** Index (0-based) of the currently playing GOP block in streaming mode.
    *  Returns 0 for full-file mode or before any block has been decoded. */
+  // ── Cache/buffer introspection (displayed in player details overlay) ──
+
+  /** Number of frames currently buffered in the active GOP frame queue
+   *  (streaming mode). During sequential playback this equals the current
+   *  GOP's frame count. Drops to 0 across GOP boundaries until the new
+   *  block is fetched and decoded. */
+  get frameQueueLength(): number {
+    return this._frameQueue.length;
+  }
+
+  /** Number of frames pre-decoded in the background queue (streaming mode).
+   *  When > 0, the next GOP block has been fetched and decoded ahead of
+   *  time, eliminating decode stutter at GOP boundaries. When 0, the next
+   *  GOP boundary will require a synchronous fetch+decode, which may cause
+   *  a brief pause. */
+  get nextQueueLength(): number {
+    return this._nextQueue.length;
+  }
+
+  /** Whether the most recent `decodeFrame` or `decodeFrameAt` call
+   *  returned a cached result. This is true when the same frame is
+   *  requested twice within the same GOP window (e.g. scrubber pause,
+   *  re-render). A cache hit means zero WASM work was done. */
+  get lastFrameCacheHit(): boolean {
+    return this._cachedFrameIndex >= 0 && this._cachedFrameIndex === this._currentFrame;
+  }
+
   get currentGopBlock(): number {
     return Math.max(0, this._currentBlockIndex);
   }

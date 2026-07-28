@@ -6,6 +6,13 @@
  * decoded AudioBuffer keyed by (byteOffset, byteLength) so re-plays of the
  * same GOP are O(1).
  *
+ * **GOP-boundary crossfade:** When transitioning between GOP blocks, the
+ * old source is faded out over 80 ms while the new source fades in over
+ * 20 ms. This masks the silence gap that would otherwise occur at GOP
+ * boundaries (the "hic-hup") — the gap is caused by decode latency
+ * (fetching + decoding the next GOP block) which causes the old audio to
+ * play past its buffer end before the new source starts producing audio.
+ *
  * Lives in zmbc-web-player-shared so the simple and browse-and-watch
  * players share a single implementation (§6.11 dedup — was previously
  * duplicated byte-for-byte in zmbc-web-player/src/player.ts and
@@ -14,6 +21,10 @@
 export class AudioPlayer {
   private ctx: AudioContext | null = null;
   private _src: AudioBufferSourceNode | null = null;
+  /** Gain node for the currently playing source. Used for crossfade at
+   *  GOP boundaries — faded out over CROSSFADE_MS when a new GOP starts,
+   *  then disconnected and garbage-collected. */
+  private _gain: GainNode | null = null;
   private _cachedBuffer: AudioBuffer | null = null;
   private _cachedKey: string | null = null;
   /** Key of the audio data currently being played (for sequential-playback
@@ -22,6 +33,11 @@ export class AudioPlayer {
   /** `performance.now()` timestamp of the most recent `play()` call. Used
    *  to distinguish sequential playback from seeks within the same GOP. */
   private _lastPlayTime: number = 0;
+
+  /** Duration (seconds) of the crossfade ramp when transitioning between
+   *  GOP blocks. The old source is faded out over this duration while the
+   *  new source fades in — the overlap masks the decode-latency gap. */
+  private static readonly CROSSFADE_MS = 0.08;
 
   private ensureCtx(): AudioContext {
     if (!this.ctx) this.ctx = new AudioContext();
@@ -40,6 +56,10 @@ export class AudioPlayer {
    *  only restarted when the GOP changes (different audio bytes) or when the
    *  caller is seeking within the same GOP (time gap ≥ 50 ms from the last
    *  `play()` call).
+   *
+   *  **GOP-boundary crossfade:** When transitioning to a new GOP's audio, the
+   *  old source is faded out over 80 ms and the new source fades in over 20 ms.
+   *  This masks the decode-latency gap that occurs at GOP boundaries.
    *
    *  Caches the decoded AudioBuffer so re-plays of the same GOP are O(1).
    *  Returns immediately; audio plays asynchronously. */
@@ -74,22 +94,43 @@ export class AudioPlayer {
     this._playingKey = key;
 
     const playBuffer = (ab: AudioBuffer) => {
-      // ── GOP-boundary transition ──────────────────────────────────
-      // Schedule the OLD source to stop 10 ms in the future and start
-      // the NEW source at the same audio-clock time.  The brief overlap
-      // masks both the abrupt-stop click AND the dead-air gap that
-      // would otherwise occur at GOP boundaries (the "hic-hup").
-      const now = ctx.currentTime;
-      const oldSrc = this._src;
-      if (oldSrc) {
-        try { oldSrc.stop(now + 0.01); } catch { /* already ended */ }
+      const crossfadeMs = AudioPlayer.CROSSFADE_MS; // 80 ms
+      const fadeInMs = 0.02; // 20 ms — quick fade-in to avoid startup pop
+      const ctxNow = ctx.currentTime;
+
+      // ── Crossfade: fade out old source ──────────────────────────────
+      // If there's a currently playing source, fade its gain to 0 over
+      // crossfadeMs, then stop it. This masks the decode-latency gap
+      // that occurs at GOP boundaries ("hic-hup"), and also prevents
+      // the abrupt-stop click from stopping a running audio source.
+      if (this._src && this._gain) {
+        // Capture the current gain value (may be < 1 if a previous fade
+        // is still in progress) and ramp to 0.
+        this._gain.gain.setValueAtTime(this._gain.gain.value, ctxNow);
+        this._gain.gain.linearRampToValueAtTime(0, ctxNow + crossfadeMs);
+        try {
+          this._src.stop(ctxNow + crossfadeMs + 0.01);
+        } catch {
+          /* already ended */
+        }
       }
+
+      // ── Start new source with fade-in ──────────────────────────────
+      // Create a new gain node for the incoming GOP's audio, starting
+      // at 0 and ramping to 1 over fadeInMs. The brief fade-in prevents
+      // a startup pop/click when the new buffer begins playing.
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0, ctxNow);
+      gain.gain.linearRampToValueAtTime(1, ctxNow + fadeInMs);
+
       const src = ctx.createBufferSource();
       src.buffer = ab;
-      src.connect(ctx.destination);
+      src.connect(gain);
+      gain.connect(ctx.destination);
       this._src = src;
+      this._gain = gain;
       this._playingKey = key;
-      src.start(now, offsetSeconds);
+      src.start(ctxNow, offsetSeconds);
     };
 
     if (useCached) {
@@ -110,7 +151,50 @@ export class AudioPlayer {
       .catch(() => { /* ignore decode errors */ });
   }
 
+  // ── Cache/state introspection (displayed in player details overlay) ──
+
+  /** Whether the AudioContext has been created (i.e. audio has been played). */
+  get hasContext(): boolean {
+    return this.ctx !== null;
+  }
+
+  /** The AudioContext state ("running", "suspended", "closed"), or null if
+   *  no context has been created yet. */
+  get contextState(): AudioContextState | null {
+    return this.ctx?.state ?? null;
+  }
+
+  /** Whether a decoded AudioBuffer is cached for the last decoded GOP.
+   *  When true, replaying the same GOP audio is O(1) — no FLAC decode. */
+  get hasCachedBuffer(): boolean {
+    return this._cachedBuffer !== null && this._cachedKey !== null;
+  }
+
+  /** Whether an AudioBufferSourceNode is currently active (playing or
+   *  scheduled to play). False after close() or when idle. */
+  get hasActiveSource(): boolean {
+    return this._src !== null;
+  }
+
+  /** Duration (seconds) of the cached AudioBuffer, or 0 if none cached.
+   *  Represents the length of the most recently decoded GOP's FLAC audio. */
+  get cachedBufferDuration(): number {
+    return this._cachedBuffer?.duration ?? 0;
+  }
+
   close(): void {
+    // Disconnect and release the gain node before nulling the source.
+    // This prevents a brief pop from a partially-faded source when the
+    // player is destroyed mid-playback (e.g. route change).
+    if (this._gain) {
+      try {
+        this._gain.gain.setValueAtTime(0, this.ctx?.currentTime ?? 0);
+        this._gain.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this._gain = null;
+    }
     this._src = null;
     this._cachedBuffer = null;
     this._cachedKey = null;

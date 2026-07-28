@@ -62,6 +62,7 @@ const SIMPLE_PLAYER_HTML = `
     </div>
     <div id="playlist-items"></div>
   </div>
+  <div id="details-overlay" class="details-overlay" style="display:none"></div>
 `;
 
 const app = document.getElementById("app");
