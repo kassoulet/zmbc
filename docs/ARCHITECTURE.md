@@ -89,6 +89,53 @@ the last revision that carried a working decoder.
  from `zmbc-inspect`. The tool now inspects only the modern `.zmbc`
  container format.
 
+### 2.4 Codec vs orchestration — what "decoder.ts" actually is
+
+A common onboarding question is: "Why is `zmbc-web-player-shared/src/decoder.ts`
+~1,500 lines if all the pixel decoding lives in Rust WASM?" The answer is
+that `decoder.ts` is **not a decoder** in the codec sense — it's a browser
+orchestration layer. The actual pixel-for-pixel decompression lives entirely
+in Rust. Here's the quantified split:
+
+| Layer | File(s) | Lines | What it does |
+|---|---|---|---|
+| **True codec** | `zmbc-core/src/decode.rs`<br>`zmbc-core/src/encode.rs` | 3,696 + 1,695 = **5,391** | ZMBZ pixel decode/encode: zstd/zlib decompress, planar deplanarize, palette apply, delta apply (motion-vector / XOR / RAW / SKIP), raw-to-RGBA conversion. Nothing here touches the network, the DOM, or a Web Worker. |
+| **WASM bridge** | `zmbc-decoder-wasm/src/decoder.rs` | **879** | Stateful `ZmbcWasmDecoder` wrapper — exposes the codec to JS via `wasm-bindgen`. Manages seek-and-replay, per-GOP-dim tracking, single-frame memoisation. Transports raw bytes across the JS↔WASM boundary. |
+| **WASM exports + test fixtures** | `zmbc-decoder-wasm/src/lib.rs` | **833** | Test fixture generators (used by both native and WASM test targets), the legacy free-function API exports, and the `validate_header_bytes` standalone wasm export (eliminates the previously-duplicated header parse). The fixture generators account for ~430 of these lines. |
+| **Browser orchestration** | `zmbc-web-player-shared/src/decoder.ts` | **1,537** | Everything **except** pixel decode — see breakdown below. |
+
+**Breakdown of `decoder.ts` (1,537 lines) by category:**
+
+| Category | Lines | Could it move to WASM? |
+|---|---|---|
+| HTTP Range-request I/O (`fetchRange`, `probeFileSize`, constructor) | ~50 | **No** — WASM can't make HTTP requests |
+| Remote-file streaming init (`ZmbcRemoteFile.open`) | ~50 | **No** — browser `fetch()` API |
+| Header validation (`parseHeader`) — duplicated from Rust | ~100 | **No** — used before WASM module loads (streaming path validates header bytes to give early errors without requiring WASM) |
+| Footer-index discovery — doubling tail scan over HTTP Range (`fetchZidxFooter`, `fetchLegacyTrailerFooter`) | ~120 | **No** — the doubling scan is HTTP-driven without the full buffer |
+| On-demand GOP fetching (`fetchFrameBlock`, `fetchFrameRange`) | ~50 | **No** — `fetch()` + `Content-Range` |
+| **Subtotal: I/O (cannot move)** | **~370** | |
+| Streaming state machine (`decodeFrameStreaming` — frame queue, prefetch, background decode, queue swap) | ~220 | **No** — async orchestration of browser primitives (fetch, postMessage, AnimationFrame) |
+| Decode-ahead scheduling (`_kickOffPrefetchAndBackgroundDecode`, `_decodeNextBlockInBackground`) | ~60 | **No** — fire-and-forget promises, catch-and-discard error handling |
+| Queue management (`_swapInNextQueue`, `pushBlockFrames`, `frameInQueue`, `resetStreamingState`) | ~100 | **No** — manages JS arrays of Uint8Arrays that the player consumes synchronously |
+| Worker proxy (`_callWorker`, message routing, transferable management) | ~70 | **No** — WASM can't create or manage Web Workers |
+| **Subtotal: Streaming orchestration (cannot move)** | **~450** | |
+| Web Worker state caching (`_workerState`, worker-mode getter routing) | ~60 | **No** — JS-side worker coordination |
+| Frame cache + audio state tracking (`_cachedFrameIndex`, `_lastAudio`, `_lastAudioStartFrame`, GOP dimension stashing) | ~80 | **Partly** — single-frame cache already exists in WASM (`cached_pixels` in `decoder.rs`). TS cache avoids re-entering WASM for repeated frame requests (e.g. scrubber idle), while the WASM cache exists within a single decode call. The stashed GOP dimensions (`_currentGopWidth`/`_currentGopHeight`) protect against a race where the background decode of the *next* GOP overwrites the getters while the player still serves frames from the *current* GOP — WASM has no concept of "stashed vs live" for async JS consumers. |
+| Full-file load + streaming init (`load`, `loadFromArrayBuffer`, `loadStreaming`) | ~80 | **Partly** — header validation is duplicated; the rest is fetch/worker orchestration |
+| Public API (`decodeFrame`, `decodeFrameAt`, getters) | ~130 | **No** — routes between worker, streaming, and full-file paths based on runtime state |
+| Constants & inner-chunk flag introspection | ~80 | Already mirrored — intentional cross-language test helpers |
+| **Subtotal: Lifecycle & API (mixed)** | **~430** | |
+| **Comments, whitespace, blank lines** | **~290** | — |
+
+**Key takeaway:** ~1,100 of the 1,537 lines in `decoder.ts` are pure
+browser orchestration that **cannot** move to WASM (HTTP I/O, streaming
+state machine, Web Worker proxy). ~150 lines are duplicated from Rust
+(the `parseHeader` function and constants) — a deliberate tradeoff that
+lets the streaming path report meaningful errors before loading the WASM
+module. The actual pixel decode is 0 lines in TypeScript — it all happens
+in `zmbc-core/src/decode.rs` (3,696 lines) + `zmbc-core/src/encode.rs`
+(1,695 lines).
+
 ---
 
 ## 3. Workspace + crate graph
