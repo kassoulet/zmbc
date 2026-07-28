@@ -3,11 +3,13 @@ import "./simple-player.css";
  * zmbv.tv web player — state machine tying the decoder, renderer, and UI.
  */
 
+import { setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset } from "zmbc-web-player-shared/shaders";
 import { AudioPlayer } from "zmbc-web-player-shared/audio";
 import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
+import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay";
 import JSZip from "jszip";
 import { canvasToBlob, isAvifSupported } from "zmbc-web-player-shared/image-format";
 
@@ -182,42 +184,23 @@ export class Player {
 
   // ── drag-and-drop ──────────────────────────────────────────────────
 
-  private dragDepth = 0;
-
   private bindDragDrop(): void {
-    document.addEventListener("dragenter", (e) => {
-      e.preventDefault();
-      this.dragDepth++;
-      document.body.classList.add("drag-over");
-    });
-    document.addEventListener("dragover", (e) => {
-      e.preventDefault();
-    });
-    document.addEventListener("dragleave", (e) => {
-      this.dragDepth--;
-      if (this.dragDepth <= 0) {
-        this.dragDepth = 0;
-        document.body.classList.remove("drag-over");
-      }
-    });
-    document.addEventListener("drop", (e) => {
-      e.preventDefault();
-      this.dragDepth = 0;
-      document.body.classList.remove("drag-over");
-
-      const files = e.dataTransfer?.files;
-      if (files && files.length > 0) {
-        let added = 0;
-        for (let i = 0; i < files.length; i++) {
-          if (files[i].name.toLowerCase().endsWith(".zmbc")) {
-            this.addToPlaylist(files[i]);
-            added++;
+    setupDropZone(document.body, {
+      activeClass: "drag-over",
+      onDrop: (files) => {
+        if (files && files.length > 0) {
+          let added = 0;
+          for (let i = 0; i < files.length; i++) {
+            if (files[i].name.toLowerCase().endsWith(".zmbc")) {
+              this.addToPlaylist(files[i]);
+              added++;
+            }
+          }
+          if (added === 0) {
+            this.setStatus("Only .zmbc files are supported");
           }
         }
-        if (added === 0) {
-          this.setStatus("Only .zmbc files are supported");
-        }
-      }
+      },
     });
   }
 
@@ -566,188 +549,33 @@ export class Player {
     const dimW = this.decoder.lastGopWidth || h.width;
     const dimH = this.decoder.lastGopHeight || h.height;
 
-    const safeNum = (v: any, fallback: number = 0): number =>
-      typeof v === "number" && !Number.isNaN(v) ? v : fallback;
-
-    const pixelFormatLabel = (fmt: any): string => {
-      fmt = safeNum(fmt);
-      switch (fmt) {
-        case 0x08: return "pal8 (8-bit indexed)";
-        case 0x0F: return "RGB555 (15-bit)";
-        case 0x10: return "RGB565 (16-bit)";
-        case 0x18: return "RGB888 (24-bit)";
-        case 0x20: return "XRGB8888 (32-bit)";
-        default: return `0x${fmt.toString(16)}`;
-      }
-    };
-
-    const audioLabel = (codec: any): string => {
-      codec = safeNum(codec);
-      switch (codec) {
-        case 0x00: return "None";
-        case 0x01: return "FLAC";
-        case 0x02: return "PCM";
-        case 0x03: return "Opus";
-        default: return `Unknown (0x${codec.toString(16)})`;
-      }
-    };
-
-    const compressionLabel = (c: any): string => {
-      c = safeNum(c);
-      switch (c) {
-        case 0x00: return "Zlib";
-        case 0x01: return "Zstd";
-        default: return `Unknown (0x${c.toString(16)})`;
-      }
-    };
-
-    const aspectRatioLabel = (dar: any): string => {
-      dar = safeNum(dar);
-      switch (dar) {
-        case 0x00: return "1:1 (square pixels)";
-        case 0x01: return "4:3";
-        default: return `Unknown (0x${dar.toString(16)})`;
-      }
-    };
-
     const viewport = document.getElementById("viewport");
     const viewportRect = viewport?.getBoundingClientRect();
     const vpW = viewportRect ? Math.round(viewportRect.width) : 0;
     const vpH = viewportRect ? Math.round(viewportRect.height) : 0;
 
-    // ── Live performance stats ────────────────────────────────────
-    const decodeLast = this._decodeTimes.length > 0
-      ? this._decodeTimes[this._decodeTimes.length - 1]
-      : 0;
-    let fpsEstimate = "-";
-    if (this._decodeTimes.length >= 2) {
-      const sum = this._decodeTimes.reduce((a, b) => a + b, 0);
-      const avg = sum / this._decodeTimes.length;
-      fpsEstimate = avg > 0 ? `${(1000 / avg).toFixed(1)}` : "-";
-    }
-
-    // ── Cache state ────────────────────────────────────────────
-    const frameQueueLen = this.decoder.frameQueueLength;
-    const nextQueueLen = this.decoder.nextQueueLength;
-    const cacheHit = this.decoder.lastFrameCacheHit;
-
-    el.innerHTML = `
-      <div class="details-section">
-        <div class="details-section-title">Video</div>
-        <div class="details-row">
-          <span class="details-label">Resolution</span>
-          <span class="details-value">${dimW} × ${dimH}${h.width !== dimW || h.height !== dimH ? ` <span class="details-note">(max ${h.width}×${h.height})</span>` : ""}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Framerate</span>
-          <span class="details-value">${h.framerate_num} / ${h.framerate_den} (${(h.framerate_num / h.framerate_den).toFixed(4)} Hz)</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Aspect ratio</span>
-          <span class="details-value">${aspectRatioLabel(h.display_aspect_ratio)}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Pixel format</span>
-          <span class="details-value">${pixelFormatLabel(h.pixel_format)}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Compression</span>
-          <span class="details-value">${compressionLabel(h.compression)}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Audio</span>
-          <span class="details-value">${h.audio_codec !== 0
-            ? `${audioLabel(h.audio_codec)} · ${h.audio_channels}ch · ${h.audio_sample_rate} Hz · ${h.audio_bits_per_sample} bit`
-            : "None"}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Frames</span>
-          <span class="details-value">${this.decoder.frameCount}</span>
-        </div>
-      </div>
-      <div class="details-section">
-        <div class="details-section-title">Stream</div>
-        <div class="details-row">
-          <span class="details-label">Mode</span>
-          <span class="details-value">${this.decoder.streaming ? "Streaming (range-request)" : "Full-file"}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Decoder</span>
-          <span class="details-value">Web Worker</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Viewport</span>
-          <span class="details-value">${vpW} × ${vpH} px</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">GOP Width</span>
-          <span class="details-value">${dimW} px</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">GOP Height</span>
-          <span class="details-value">${dimH} px</span>
-        </div>
-      </div>
-      ${this.decoder.totalGopBlocks > 0 ? `
-      <div class="details-section">
-        <div class="details-section-title">GOP</div>
-        <div class="details-row">
-          <span class="details-label">Block</span>
-          <span class="details-value">${this.decoder.currentGopBlock + 1} / ${this.decoder.totalGopBlocks}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Frame range</span>
-          <span class="details-value">${this.decoder.currentGopStartFrame + 1}–${this.decoder.currentGopStartFrame + this.decoder.currentGopFrameCount} (${this.decoder.currentGopFrameCount} frames)</span>
-        </div>
-      </div>
-      ` : ""}
-      <div class="details-section">
-        <div class="details-section-title">Performance</div>
-        <div class="details-row">
-          <span class="details-label">Decode</span>
-          <span class="details-value">${decodeLast.toFixed(1)} ms</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">FPS (rolling)</span>
-          <span class="details-value">${fpsEstimate}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Samples</span>
-          <span class="details-value">${this._decodeTimes.length}</span>
-        </div>
-      </div>
-      <div class="details-section">
-        <div class="details-section-title">Cache</div>
-        <div class="details-row">
-          <span class="details-label">Frame buf.</span>
-          <span class="details-value">${frameQueueLen}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Pre-decode</span>
-          <span class="details-value">${nextQueueLen}${nextQueueLen > 0 ? ' <span class="details-note">ready</span>' : ''}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Frame cache</span>
-          <span class="details-value">${cacheHit ? '<span style="color:#44aa66">✓ hit</span>' : 'miss'}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Audio FLAC</span>
-          <span class="details-value">${this.audio.hasCachedBuffer ? '<span style="color:#44aa66">✓</span>' : '—'}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Buf dur.</span>
-          <span class="details-value">${this.audio.cachedBufferDuration > 0 ? this.audio.cachedBufferDuration.toFixed(1) + ' s' : '—'}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Audio ctx</span>
-          <span class="details-value">${this.audio.contextState ?? '—'}</span>
-        </div>
-        <div class="details-row">
-          <span class="details-label">Audio src</span>
-          <span class="details-value">${this.audio.hasActiveSource ? '<span style="color:#44aa66">active</span>' : 'idle'}</span>
-        </div>
-      </div>
-    `;
+    el.innerHTML = buildDetailsOverlayHTML({
+      header: h,
+      dimW,
+      dimH,
+      frameCount: this.decoder.frameCount,
+      streaming: this.decoder.streaming,
+      decoderLabel: "Web Worker",
+      vpW,
+      vpH,
+      totalGopBlocks: this.decoder.totalGopBlocks,
+      currentGopBlock: this.decoder.currentGopBlock,
+      currentGopStartFrame: this.decoder.currentGopStartFrame,
+      currentGopFrameCount: this.decoder.currentGopFrameCount,
+      decodeTimes: this._decodeTimes,
+      frameQueueLen: this.decoder.frameQueueLength,
+      nextQueueLen: this.decoder.nextQueueLength,
+      cacheHit: this.decoder.lastFrameCacheHit,
+      hasCachedAudio: this.audio.hasCachedBuffer,
+      cachedAudioDuration: this.audio.cachedBufferDuration,
+      audioContextState: this.audio.contextState,
+      audioSourceActive: this.audio.hasActiveSource,
+    });
   }
 
   // ── PNG export ──────────────────────────────────────────────────────

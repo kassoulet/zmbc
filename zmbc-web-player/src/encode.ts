@@ -5,6 +5,7 @@
  * responsive during long encodes on large files.
  */
 
+import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import init, {
   probe_avi_details,
   type AviMetadata,
@@ -280,30 +281,11 @@ function bindEvents(container: HTMLElement): void {
   backBtn.addEventListener("click", () => navigate("/"));
 
   // ── Drop zone ──────────────────────────────────────────────────────
-  let dragDepth = 0;
-
-  dropZone.addEventListener("dragenter", (e) => {
-    e.preventDefault();
-    dragDepth++;
-    dropZone.classList.add("drag-active");
-  });
-
-  dropZone.addEventListener("dragover", (e) => e.preventDefault());
-
-  dropZone.addEventListener("dragleave", () => {
-    dragDepth--;
-    if (dragDepth <= 0) {
-      dragDepth = 0;
-      dropZone.classList.remove("drag-active");
-    }
-  });
-
-  dropZone.addEventListener("drop", (e) => {
-    e.preventDefault();
-    dragDepth = 0;
-    dropZone.classList.remove("drag-active");
-    const file = e.dataTransfer?.files?.[0];
-    if (file) handleFile(file);
+  setupDropZone(dropZone, {
+    onDrop: (files) => {
+      const file = files?.[0];
+      if (file) handleFile(file);
+    },
   });
 
   dropZone.addEventListener("click", () => fileInput.click());
@@ -801,9 +783,4 @@ function updateSaveButton(): void {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+// (formatSize moved to zmbc-web-player-shared/dom-helpers.ts)

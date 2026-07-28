@@ -12,8 +12,10 @@
 import { navigate } from "./router";
 import { loadManifest, ManifestEntry } from "./manifest";
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
+import { setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { canvasToDataURL } from "zmbc-web-player-shared/image-format";
+import { pixelFormatShortLabel } from "zmbc-web-player-shared/format-helpers";
 import {
   listVideos,
   getVideoUrl,
@@ -906,27 +908,10 @@ function bindImport(container: HTMLElement): void {
   const dropZone = document.getElementById("browse-drop")!;
   const fileInput = document.getElementById("browse-file-input") as HTMLInputElement;
 
-  let dragDepth = 0;
-
-  dropZone.addEventListener("dragenter", (e) => {
-    e.preventDefault();
-    dragDepth++;
-    dropZone.classList.add("drag-active");
-  });
-  dropZone.addEventListener("dragover", (e) => e.preventDefault());
-  dropZone.addEventListener("dragleave", () => {
-    dragDepth--;
-    if (dragDepth <= 0) {
-      dragDepth = 0;
-      dropZone.classList.remove("drag-active");
-    }
-  });
-  dropZone.addEventListener("drop", (e) => {
-    e.preventDefault();
-    dragDepth = 0;
-    dropZone.classList.remove("drag-active");
-    const files = e.dataTransfer?.files;
-    if (files) importFiles(files, container);
+  setupDropZone(dropZone, {
+    onDrop: (files) => {
+      if (files) importFiles(files, container);
+    },
   });
   dropZone.addEventListener("click", () => fileInput.click());
   fileInput.addEventListener("change", () => {
@@ -1239,20 +1224,9 @@ function formatMeta(entry: {
     parts.push(`${formatDuration(seconds)} @ ${fps.toFixed(2)} fps`);
   }
   if (entry.pixelFormat !== undefined && entry.pixelFormat !== 0) {
-    parts.push(pixelFormatLabel(entry.pixelFormat));
+    parts.push(pixelFormatShortLabel(entry.pixelFormat));
   }
   return parts.join(" · ");
-}
-
-function pixelFormatLabel(fmt: number): string {
-  switch (fmt) {
-    case 0x08: return "pal8";
-    case 0x0f: return "rgb555";
-    case 0x10: return "rgb565";
-    case 0x18: return "rgb888";
-    case 0x20: return "xrgb8888";
-    default: return `0x${fmt.toString(16).padStart(2, "0")}`;
-  }
 }
 
 function formatDuration(seconds: number): string {

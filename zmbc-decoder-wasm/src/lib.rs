@@ -35,6 +35,41 @@ pub fn start() {
     console_error_panic_hook::set_once();
 }
 
+/// Validate a `.zmbc` header buffer (36-byte flat or 44-byte chunked) and
+/// return a [`HeaderInfo`] struct. Returns a JS `Error` on malformed input.
+///
+/// This is the **single source of truth** for header validation on the JS
+/// side — the streaming pipeline calls this after fetching the header bytes
+/// instead of duplicating the validation logic in TypeScript. Previously
+/// [`crate::decoder::ZmbcRemoteFile::parseHeader`] in `decoder.ts` maintained
+/// a separate re-implementation of this function (~100 lines), which drifts
+/// when the format spec evolves.
+///
+/// The function delegates to [`crate::decoder::read_header_from_buffer`]
+/// which auto-detects chunked vs flat format and parses the full 36-byte
+/// header, including all validation (magic, version, pixel format,
+/// compression, audio codec, dimensions, framerate, display aspect ratio).
+#[wasm_bindgen]
+pub fn validate_header_bytes(header_buf: &[u8]) -> Result<HeaderInfo, JsValue> {
+    let header =
+        crate::decoder::read_header_from_buffer(header_buf).map_err(|e| JsValue::from_str(&e))?;
+    Ok(HeaderInfo {
+        width: header.width,
+        height: header.height,
+        pixel_format: u8::from(header.pixel_format),
+        compression: u8::from(header.compression),
+        audio_codec: u8::from(header.audio_codec),
+        audio_channels: header.audio_channels,
+        audio_sample_rate: header.audio_sample_rate,
+        framerate_num: header.framerate.num,
+        framerate_den: header.framerate.den,
+        flags: header.flags.as_byte(),
+        audio_bits_per_sample: header.audio_bits_per_sample,
+        frame_count: header.frame_count,
+        display_aspect_ratio: header.display_aspect_ratio,
+    })
+}
+
 // ── tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

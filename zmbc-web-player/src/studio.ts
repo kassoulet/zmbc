@@ -14,9 +14,12 @@
  * The .meta.json follows the ManifestEntry schema from manifest.ts.
  */
 
+import { TIMEOUT_META_SIDECAR, TIMEOUT_FILE_PROBE, TIMEOUT_POUET_API } from "zmbc-web-player-shared/timeouts";
+import { formatSize } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { canvasToDataURL } from "zmbc-web-player-shared/image-format";
+import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
 
 // ── Constants ──────────────────────────────────────────────────────────
@@ -401,7 +404,7 @@ async function loadMetaSidecar(): Promise<void> {
   // Derive .meta.json URL from the .zmbc URL
   const metaUrl = state.url.replace(/\.zmbc(?:\?.*)?$/, ".meta.json");
   try {
-    const resp = await fetch(metaUrl, { signal: AbortSignal.timeout(5000) });
+    const resp = await fetch(metaUrl, { signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR) });
     if (resp.ok) {
       state.originalMeta = (await resp.json()) as VideoMeta;
       // Deep-clone for editing
@@ -481,41 +484,12 @@ function renderVideoInfo(): void {
   setText("info-audio", audioLabel(h.audio_codec));
 
   // File size via fetch Content-Length (best-effort)
-  fetch(state.url, { method: "HEAD", signal: AbortSignal.timeout(3000) })
+  fetch(state.url, { method: "HEAD", signal: AbortSignal.timeout(TIMEOUT_FILE_PROBE) })
     .then((resp) => {
       const len = resp.headers.get("Content-Length");
       if (len) setText("info-file-size", formatSize(parseInt(len, 10)));
     })
     .catch(() => {});
-}
-
-function pixelFormatLabel(fmt: number): string {
-  switch (fmt) {
-    case 0x08: return "pal8 (8-bit)";
-    case 0x0f: return "RGB555 (15-bit)";
-    case 0x10: return "RGB565 (16-bit)";
-    case 0x18: return "RGB888 (24-bit)";
-    case 0x20: return "XRGB8888 (32-bit)";
-    default: return `0x${fmt.toString(16)}`;
-  }
-}
-
-function compressionLabel(c: number): string {
-  switch (c) {
-    case 0: return "Zlib";
-    case 1: return "Zstd";
-    default: return `Unknown (0x${c.toString(16)})`;
-  }
-}
-
-function audioLabel(codec: number): string {
-  switch (codec) {
-    case 0: return "None";
-    case 1: return "FLAC";
-    case 2: return "PCM";
-    case 3: return "Opus";
-    default: return `Unknown (0x${codec.toString(16)})`;
-  }
 }
 
 // ── Thumbnail generation ───────────────────────────────────────────────
@@ -662,7 +636,7 @@ async function searchPouet(query: string): Promise<void> {
 
   try {
     const resp = await fetch(`${POUET_SEARCH_URL}?q=${encodeURIComponent(query)}`, {
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(TIMEOUT_POUET_API),
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
@@ -722,7 +696,7 @@ async function fetchPouetById(id: number): Promise<void> {
 
   try {
     const resp = await fetch(`${POUET_PROD_URL}${id}/`, {
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(TIMEOUT_POUET_API),
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
@@ -1090,8 +1064,4 @@ function getVisibility(): "public" | "private" | "unlisted" {
   return (checked?.value as "public" | "private" | "unlisted") || "public";
 }
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+

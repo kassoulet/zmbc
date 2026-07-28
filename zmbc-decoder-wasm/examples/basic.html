@@ -114,7 +114,11 @@ async function handleFile(file) {
     header = decoder.header;
 
     // ── 2. Read header fields ──────────────────────────────────────
-    const fmtNames = { 0: 'Pal8', 16: 'RGB565', 17: 'RGB555', 32: 'XRGB8888', 24: 'RGB888' };
+    // NOTE: These pixel-format/compression/audio values must match the
+    // ZMBC header enum values in zmbc-core/src/header.rs AND the shared
+    // label functions in zmbc-web-player-shared/src/format-helpers.ts.
+    // Pixel Format: 0x08=Pal8, 0x0F=RGB555, 0x10=RGB565, 0x18=RGB888, 0x20=XRGB8888
+    const fmtNames = { 0x08: 'Pal8', 0x0F: 'RGB555', 0x10: 'RGB565', 0x18: 'RGB888', 0x20: 'XRGB8888' };
     const compNames = { 0: 'Zlib', 1: 'Zstd' };
     const audioNames = { 0: 'None', 1: 'FLAC', 2: 'Opus', 3: 'PCM' };
     const flags = decoder.header.flags;

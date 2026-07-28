@@ -13,10 +13,13 @@
  *   window.ZMBC_CDN_BASE_URL     — CDN base URL for watch/studio links
  */
 
+import { TIMEOUT_S3_PRESIGNED } from "zmbc-web-player-shared/timeouts";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
+import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
 import { addVideo } from "./storage";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
+import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-web-encoder";
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -121,30 +124,12 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   // Drop zone
   const dropZone = document.getElementById("upload-drop-zone")!;
   const fileInput = document.getElementById("upload-file-input") as HTMLInputElement;
-  let dragDepth = 0;
 
-  dropZone.addEventListener("dragenter", (e) => {
-    e.preventDefault();
-    dragDepth++;
-    dropZone.classList.add("drag-active");
-  });
-
-  dropZone.addEventListener("dragover", (e) => e.preventDefault());
-
-  dropZone.addEventListener("dragleave", () => {
-    dragDepth--;
-    if (dragDepth <= 0) {
-      dragDepth = 0;
-      dropZone.classList.remove("drag-active");
-    }
-  });
-
-  dropZone.addEventListener("drop", (e) => {
-    e.preventDefault();
-    dragDepth = 0;
-    dropZone.classList.remove("drag-active");
-    const file = e.dataTransfer?.files?.[0];
-    if (file) handleFile(file);
+  setupDropZone(dropZone, {
+    onDrop: (files) => {
+      const file = files?.[0];
+      if (file) handleFile(file);
+    },
   });
 
   dropZone.addEventListener("click", () => {
@@ -634,27 +619,6 @@ function updateFileInfo(): void {
   infoEl.hidden = false;
 }
 
-function pixelFormatLabel(fmt: number): string {
-  switch (fmt) {
-    case 0x08: return "pal8 (8-bit)";
-    case 0x0f: return "RGB555 (15-bit)";
-    case 0x10: return "RGB565 (16-bit)";
-    case 0x18: return "RGB888 (24-bit)";
-    case 0x20: return "XRGB8888 (32-bit)";
-    default: return `0x${fmt.toString(16)}`;
-  }
-}
-
-function audioLabel(codec: number): string {
-  switch (codec) {
-    case 0: return "None";
-    case 1: return "FLAC";
-    case 2: return "PCM";
-    case 3: return "Opus";
-    default: return `Unknown (0x${codec.toString(16)})`;
-  }
-}
-
 // ── AVI Transcode (Web Worker) ────────────────────────────────────────
 
 function startAviTranscode(): void {
@@ -902,7 +866,7 @@ async function uploadToS3(): Promise<void> {
         fileSize,
         contentType: "application/octet-stream",
       }),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
     });
 
     if (!resp.ok) {
@@ -1127,8 +1091,4 @@ function updateUI(): void {
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+

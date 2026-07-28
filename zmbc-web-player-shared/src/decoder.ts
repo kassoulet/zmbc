@@ -1,5 +1,7 @@
 /// <reference path="./zmbc-decoder-wasm-shim.d.ts" />
 
+import { bppFromPixelFormat } from "./format-helpers";
+
 /**
  * Wasm decoder wrapper — loads .zmbc and decodes frames via stateful API.
  *
@@ -94,9 +96,19 @@ interface WasmFallback {
   decode_range(buffer: Uint8Array, byte_offset: number, max_frames: number, bpp: number): Uint8Array;
 }
 
-type WasmAPI = {
+/** Modern wasm-bindgen exports (stateful decoder + standalone helpers). */
+interface WasmApiExports {
+  /** Stateful decoder class for full-file and streaming decode. */
   ZmbcWasmDecoder: ZmbcWasmDecoder & { new(buffer: Uint8Array): ZmbcWasmDecoder };
-} & WasmFallback;
+  /**
+   * Validate a .zmbc header buffer and return parsed HeaderInfo.
+   * Replaces the duplicated ~100-line `ZmbcRemoteFile.parseHeader()` in TS
+   * with a single WASM call that delegates to `zmbc_core::ZmbcHeader::read_auto()`.
+   */
+  validate_header_bytes(headerBuf: Uint8Array): HeaderInfo;
+}
+
+type WasmAPI = WasmApiExports & WasmFallback;
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -295,8 +307,10 @@ export class ZmbcRemoteFile {
     // detect chunked format from header bytes.
     rf._isChunked = ZmbcRemoteFile.isChunked(rf.headerBytes);
 
-    // Parse the header (auto-detects chunked vs flat).
-    rf.header = rf.parseHeader(rf.headerBytes);
+    // NOTE: header parsing is NOT done here. The caller (Decoder.loadStreaming)
+    // calls the WASM `validate_header_bytes()` after initWasm(). This eliminates
+    // the duplicated ~100-line parseHeader() reimplementation from decoder.ts.
+    // The TS parseHeader() is kept as a public method for test backward compat.
 
     // Try to fetch the footer index.
     await rf.fetchFooterIndex();
@@ -839,8 +853,33 @@ export class Decoder {
       return this.load(url);
     }
 
-    // Build a streaming decoder from header + index entries.
-    this._header = (this.remote.header ?? this.remote.parseHeader(this.remote.headerBytes!)) as HeaderInfo;
+    // Parse header via WASM — eliminates the ~100-line duplicated
+    // `parseHeader()` reimplementation. The WASM function
+    // `validate_header_bytes()` delegates to
+    // `zmbc_core::ZmbcHeader::read_auto()` which is the single source
+    // of truth for header validation.
+    if (this.wasm) {
+      try {
+        this._header = this.wasm.validate_header_bytes(this.remote.headerBytes!);
+      } catch (e) {
+        // WASM header validation failed — fall back to full-file fetch.
+        // This is a defensive path; normally the header bytes are valid.
+        console.warn("Header validation failed via WASM — falling back to full-file:", e);
+        this._streaming = false;
+        this.remote = null;
+        return this.load(url);
+      }
+    } else if (this.remote.headerBytes) {
+      // Fallback: use the TS parser (defensive — wasm should always be
+      // available after initWasm()).
+      this._header = this.remote.parseHeader(this.remote.headerBytes);
+    }
+    if (this._header === null) {
+      // Extra safety: if header validation produced null, fall back.
+      this._streaming = false;
+      this.remote = null;
+      return this.load(url);
+    }
 
     if (this._worker) {
       // Worker mode: create streaming decoder inside the worker.
@@ -1525,13 +1564,3 @@ export class Decoder {
 
 type WasmModule = typeof import("zmbc-decoder-wasm");
 
-function bppFromPixelFormat(pixel_format: number): number {
-  switch (pixel_format) {
-    case 0x08: return 8;
-    case 0x0F: return 15;
-    case 0x10: return 16;
-    case 0x18: return 24;
-    case 0x20: return 32;
-    default: return 32;
-  }
-}

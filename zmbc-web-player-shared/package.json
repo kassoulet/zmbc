@@ -7,7 +7,11 @@
     "./audio": "./src/audio.ts",
     "./audio-sync": "./src/audio-sync.ts",
     "./decoder": "./src/decoder.ts",
+    "./details-overlay": "./src/details-overlay.ts",
+    "./format-helpers": "./src/format-helpers.ts",
     "./dom": "./src/dom.ts",
+    "./dom-helpers": "./src/dom-helpers.ts",
+    "./timeouts": "./src/timeouts.ts",
     "./renderer": "./src/renderer.ts",
     "./shaders": "./src/shaders.ts",
     "./theme": "./src/theme.ts"

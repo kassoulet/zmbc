@@ -33,6 +33,8 @@
  * ```
  */
 
+import { TIMEOUT_CATALOG } from "zmbc-web-player-shared/timeouts";
+
 /** Current manifest wire version. */
 export const MANIFEST_VERSION = 1;
 
@@ -109,7 +111,7 @@ export async function loadManifest(url?: string): Promise<Manifest> {
     const isSubdir = window.location.pathname.startsWith("/player");
     url = isSubdir ? fromRoot.href : "./manifest.json";
   }
-  const resp = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  const resp = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
   if (!resp.ok) {
     throw new Error(`Failed to load manifest: HTTP ${resp.status}`);
   }

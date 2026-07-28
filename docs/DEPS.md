@@ -164,9 +164,7 @@ CI installs these via the `apt-get` step in [`.github/workflows/ci.yml`](../.git
 | `libssl-dev` | eframe (networking) | TLS for any network features. |
 | `libgtk-3-dev` | eframe (file dialog) | Native file-open/save dialogs (optional, egui fallback present). |
 | `libasound2-dev` | cpal | ALSA audio backend. |
-| `ffmpeg` | zmbc-encoder | Runtime dependency (see §C above). Also provides the `libavcodec` development headers if needed. |
-
----
+| `ffmpeg` | zmbc-encoder | Runtime dependency (see §C above). Also provides the `libavcodec` development headers if needed. |---
 
 ## G. CI-only dependencies
 
@@ -200,3 +198,52 @@ Zlib, Unicode-3.0, CC0-1.0, 0BSD, BSL-1.0.
 
 No copyleft (GPL/LGPL/AGPL) dependencies are admitted. This is enforced by
 `cargo deny` in CI.
+
+---
+
+## J. Browser API dependencies (web-player orchestration)
+
+The web player (`zmbc-web-player/`) and its shared library
+(`zmbc-web-player-shared/`) rely on browser APIs that are **not** Rust
+crates or npm packages — they are platform capabilities required at
+runtime. See [ARCHITECTURE.md §2.4](ARCHITECTURE.md#24-codec-vs-orchestration--what-decoderts-actually-is)
+for a quantified breakdown of the ~1,100-line browser orchestration layer
+vs the true codec.
+
+Each row below lists the API, the file(s) that consume it directly, and
+what it enables. Absence of any one of these (e.g. a headless environment
+without WebGL) disables the corresponding feature but does not crash the
+app — every dependency is failable at the constructor / first-use call
+site.
+
+| API | File(s) | Role |
+|---|---|---|
+| **`WebAssembly`** | `decoder.ts` (via `wasm-bindgen` generated code) | Foundation API — loads and instantiates the compiled `zmbc_decoder_wasm_bg.wasm` binary. Every `initWasm()` call eventually reaches `WebAssembly.instantiate()` (or `WebAssembly.instantiateStreaming()`). Without `WebAssembly` in the global scope, no decoder, encoder, or renderer can initialise — **hard requirement** for all web-player routes. |
+| **`fetch()`** | `decoder.ts`, `browse.ts`, `watch.ts`, `studio.ts`, `upload.ts`, `manifest.ts` | HTTP I/O for `.zmbc` file data (with `Range`/`Content-Range` headers), `catalog.json`, `.meta.json` sidecars, and Pouët API queries. The streaming pipeline in `decoder.ts::ZmbcRemoteFile` sends `Range` requests for header bytes followed by per-GOP block fetches — every frame served to the decoder arrives through a `fetch()` call. |
+| **`Web Worker`** (`new Worker()`, `postMessage()`, `onmessage`) | `watch.ts`, `simple-player.ts`, `browse.ts`, `encode.ts`, `upload.ts`, `decode-worker.ts`, `encode-worker.ts` | Off-main-thread WASM decode (watch, browse thumbnails) and AVI→ZMBC encode (encode, upload). The main thread sends raw block bytes via `postMessage()` and receives decoded RGBA frames back — the animation loop never blocks on WASM. |
+| **`requestAnimationFrame()`** | `watch.ts`, `simple-player.ts`, `browse.ts` | Browser-composited animation loop for playback. Each frame reads the next decoded frame from the queue and uploads it to WebGL. Falls back gracefully when the tab is backgrounded (browser throttles to ~1 fps). |
+| **`AudioContext`** / Web Audio API (`decodeAudioData()`, `AudioBufferSourceNode`, `GainNode`, `createBufferSource()`, `AudioBuffer`) | `audio.ts` (shared), `audio-player.test.ts` | Decodes per-GOP FLAC bytes into PCM `AudioBuffer`s, manages GOP-boundary crossfade via `GainNode` gain ramps, and drives physical audio output. Created lazily on first `play()` call; state-managed through `resume()`/`close()`. |
+| **`WebGL2RenderingContext`** (`canvas.getContext("webgl2")`, `texImage2D()`, shader compilation) | `renderer.ts`, `shaders.ts` | GPU-accelerated nearest-neighbour texture upload and optional CRT-post-processing fragment shaders. `canvas.getContext("webgl2")` is called once in the constructor; failure throws early and prevents playback. |
+| **`URL.createObjectURL()`** | `studio.ts`, `browse.ts`, `encode.ts`, `simple-player.ts`, `upload.ts`, `storage.ts` | Creates downloadable blob URLs for encoded `.zmbc` files, `.meta.json` sidecars, and IndexedDB-stored videos. Each `createObjectURL()` call is paired with a `revokeObjectURL()` on cleanup or download. |
+| **`localStorage`** | `theme.ts` | Persists the user's light/dark theme preference across sessions. Accessed via `localStorage.getItem()`/`setItem()` with a try/catch guard for private-browsing modes where writes throw. |
+| **`indexedDB`** | `storage.ts`, `upload.ts` | Offline-capable storage for uploaded `.zmbc` files. Used as a fallback when S3 upload is unavailable (local dev) or as the primary store for in-browser encodes. Backs the browse grid's "Local" section. |
+| **`canvas.toBlob()`** | `image-format.ts` | Encodes canvas pixels to PNG or AVIF for thumbnail generation (studio thumbnail picker, browse card captures). Attempts `image/avif` first with a PNG fallback. |
+| **`AbortSignal.timeout()`** | `manifest.ts`, `studio.ts`, `browse.ts` | HTTP request timeout (typically 3–10 s) to prevent hung fetches from blocking the UI indefinitely. Used by `catalog.json` fetch, `.meta.json` fetch, and Pouët API calls. |
+| **`HTMLCanvasElement`** | `renderer.ts`, `image-format.ts` | The rendering surface. Created by the player HTML template; sized by `Renderer.resize()` for integer-scale factor. Also used in `image-format.ts` as an off-screen canvas for `toBlob()` thumbnail extraction. |
+| **`performance.now()`** | `audio.ts` | High-resolution timestamp for sequential-playback optimisation — distinguishes frame-by-frame advances (< 50 ms between calls) from seek-based restarts. |
+
+**Key architectural invariants:**
+
+- Every API in this table is accessed exclusively from the **browser main
+ thread** or from a **dedicated Web Worker** — never from within WASM
+ linear memory. The WASM decoder (`zmbc-decoder-wasm/`) has zero knowledge
+ of `fetch()`, `AudioContext`, or `WebGL2RenderingContext`.
+- The `fetch()` + `Range` header combination is the **only** data transport
+ for streaming playback. No WebSocket, no Media Source Extension, no
+ custom protocol handler.
+- Audio is routed through `AudioContext.decodeAudioData()` (the browser's
+ built-in FLAC decoder for per-GOP FLAC bytes) rather than a custom WASM
+ FLAC pipeline — the browser already ships a hardware-accelerated
+ decoder.
+- `WebGL2RenderingContext` is **always** the rendering target. There is no
+ 2D canvas fallback; on systems without WebGL2 the player throws early.
