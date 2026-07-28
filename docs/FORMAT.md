@@ -520,7 +520,7 @@ from its start.
 keyframes-only video frames. The header enforces audio_channels /
 audio_sample_rate / audio_bits_per_sample = 0 — readers treat empty
 audio fields uniformly via `InvalidAudioParams` rejection at open time
-(`zmbc-core/src/header.rs::ZmbzHeader::read`).
+(`zmbc-core/src/header.rs::ZmbcHeader::read`).
 ### Footer — `"ZIDX"` index chunk
 
 Written after encoding, once every GOP's size is known. The footer is a
@@ -978,7 +978,7 @@ block, no separate `audio_track = none` header field beyond
 `AudioCodec = None` (header byte `0x0C`). When `AudioCodec = None`, the
 GOPBlock's audio fields are zeroed uniformly and `gop_audio_payload` is
 absent; `frame_count` still describes the GOP's video frames.
-Per `zmbc-core/src/header.rs::ZmbzHeader::read`, `audio_channels` /
+Per `zmbc-core/src/header.rs::ZmbcHeader::read`, `audio_channels` /
 `audio_sample_rate` / `audio_bits_per_sample` MUST be `0` when
 `AudioCodec` is `None`, or the header is rejected via
 `InvalidAudioParams`. The lockstep invariant is preserved intra-GOP:
@@ -1022,7 +1022,7 @@ wrapper name. The pre-T.8 header was 32 bytes; the current header
 content is 36 bytes (48 bytes on disk with chunk wrapper). The growth
 is **not forward-compatible**: a pre-T.8 reader
 that strictly expects a 32-byte header will reject a post-T.8 file
-(`zmbc-core/src/header.rs::ZmbzHeader::read` reads exactly
+(`zmbc-core/src/header.rs::ZmbcHeader::read` reads exactly
 `HEADER_SIZE = 40` bytes and returns `UnexpectedEof` on a 32-byte
 header). Likewise, a post-T.8 reader will reject a 32-byte header
 written by a pre-T.8 tool. **Writers** MUST emit the 40-byte header
@@ -1040,7 +1040,7 @@ reader currently emits the "non-zero reserved byte" warning — readers
 silently ignore the reserved range per the documented contract;
 tightening the warning is a follow-up hardening task. The
 `display_aspect_ratio` byte itself is hard-validated at write time
-(`ZmbzHeader::write` calls `writer.write_u8(self.display_aspect_ratio)`
+(`ZmbcHeader::write` calls `writer.write_u8(self.display_aspect_ratio)`
 unconditionally), but no value range is enforced on the wire — any
 `u8` is accepted. Tools that produce non-conformant values
 (e.g. `0xFF`) will be persisted; readers will fall back to

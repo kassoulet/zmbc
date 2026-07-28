@@ -17,8 +17,6 @@
 //! Both tests run against zlib and zstd compression to ensure the
 //! container round-trips correctly for either codec.
 
-#![allow(clippy::doc_lazy_continuation)]
-
 mod common;
 
 use std::io::Cursor;

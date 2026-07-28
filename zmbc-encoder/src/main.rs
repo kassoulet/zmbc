@@ -182,28 +182,26 @@ fn main() {
                     std::process::exit(1);
                 }
             }
-            crate::cli::TagAction::Set {
-                input,
-                title,
-                author,
-                date,
-                description,
-                tags,
-                pouet_id,
-                thumbnail_frame,
-                clear,
-            } => {
-                if let Err(e) = run_tags_set(
-                    &input,
-                    title,
-                    author,
-                    date,
-                    description,
-                    tags,
-                    pouet_id,
-                    thumbnail_frame,
-                    clear,
-                ) {
+            crate::cli::TagAction::Set { input, meta, clear } => {
+                // Parse --meta key=value pairs
+                let entries: Result<Vec<(String, String)>, String> = meta
+                    .iter()
+                    .map(|kv| {
+                        kv.split_once('=')
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .ok_or_else(|| {
+                                format!("invalid --meta format: '{kv}' (expected KEY=VALUE)")
+                            })
+                    })
+                    .collect();
+                let entries = match entries {
+                    Ok(e) => e,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                if let Err(e) = run_tags_set(&input, entries, clear) {
                     eprintln!("Error: {e}");
                     std::process::exit(1);
                 }

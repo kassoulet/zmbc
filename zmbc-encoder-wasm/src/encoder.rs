@@ -4,9 +4,9 @@
 //! re-encodes as .zmbc with GOP-atomic video + per-frame FLAC audio.
 
 use crate::avi::{self, AviReader};
-use crate::zmbv::Decoder;
 use crate::zoom::detect_zoom_content_from_rgba_frames;
 use std::io::{Cursor, Write};
+use zmbv_decoder::Decoder;
 
 /// Known DOS display resolutions used to validate detected zoom bases.
 const DOS_RESOLUTIONS: [(u16, u16); 6] = [
@@ -205,7 +205,7 @@ pub fn encode_avi(
     let audio_bps = audio_info.as_ref().map(|a| a.bits_per_sample).unwrap_or(0);
 
     let header_flags = HeaderFlags::EMPTY.with_footer_index(true);
-    let header = zmbc_core::ZmbzHeader {
+    let header = zmbc_core::ZmbcHeader {
         width: header_w,
         height: header_h,
         pixel_format,

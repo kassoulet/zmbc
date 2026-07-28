@@ -32,10 +32,11 @@ DEFAULT_CONFIG = {
     "force_integer_zoom": False,
     "zstd_level": 19,
     "extract_thumbnails": True,
+    "thumb_interval": 1,
     "concat_audio_codec": "opus",
     "concat_opus_bitrate": 96,
-    "mkv_command": "./avi-to-mkv.sh {input}",
-    "zmbc_command": "./avi-to-zmbc.sh {input}",
+    "mkv_command": os.path.join(os.path.dirname(os.path.abspath(__file__)), "avi-to-mkv.sh {input}"),
+    "zmbc_command": os.path.join(os.path.dirname(os.path.abspath(__file__)), "avi-to-zmbc.sh {input}"),
     "data_dir": "./data",
     "incoming_dir": None,
 }
@@ -1052,6 +1053,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
             subprocess_env["ZMBC_FARM_FORCE_INTEGER_ZOOM"] = str(config.get("force_integer_zoom", False)).lower()
             subprocess_env["ZMBC_FARM_ZSTD_LEVEL"] = str(config.get("zstd_level", 19))
             subprocess_env["ZMBC_FARM_EXTRACT_THUMBNAILS"] = str(config.get("extract_thumbnails", True)).lower()
+            subprocess_env["ZMBC_FARM_THUMB_INTERVAL"] = str(config.get("thumb_interval", 1))
             encoder_dir = "/home/gautier/target/release"
             subprocess_env["PATH"] = f"{encoder_dir}:{subprocess_env.get('PATH', '')}"
             proc = await asyncio.create_subprocess_shell(
@@ -2238,6 +2240,13 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         config["multi_res"] = form.get("multi_res") == "on"
         config["force_integer_zoom"] = form.get("force_integer_zoom") == "on"
         config["extract_thumbnails"] = form.get("extract_thumbnails") == "on"
+        thumb_interval_str = form.get("thumb_interval", "")
+        if thumb_interval_str:
+            try:
+                val = float(thumb_interval_str)
+                config["thumb_interval"] = max(0.5, min(10.0, val))
+            except (ValueError, TypeError):
+                pass
 
         # Worker counts
         for key in ("mkv_workers", "zmbc_workers"):

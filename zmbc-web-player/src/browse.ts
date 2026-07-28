@@ -103,16 +103,17 @@ interface FilterState {
   platforms: string[];
   types: string[];
   groups: string[];
+  visibility: string; // "public" | "unlisted" | "private" | "all"
 }
 
-let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [] };
+let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [], visibility: "public" };
 
 // ── Render ─────────────────────────────────────────────────────────────
 
 export function renderBrowse(container: HTMLElement): void {
   // Clean up any blob URLs from a previous browse render.
   revokeAllBlobUrls();
-  _filterState = { query: "", platforms: [], types: [], groups: [] };
+  _filterState = { query: "", platforms: [], types: [], groups: [], visibility: "public" };
 
   // Stash the cleanup function so the router can call it when
   // navigating away (prevents blob URL leaks and stops featured auto-advance).
@@ -122,6 +123,10 @@ export function renderBrowse(container: HTMLElement): void {
       clearInterval(_featuredInterval);
       _featuredInterval = null;
     }
+    // Clear any pending status banner auto-hide timers.
+    for (const t of _importStatusTimers) clearTimeout(t);
+    _importStatusTimers = [];
+    hideImportStatus();
   };
 
   container.innerHTML = `
@@ -136,6 +141,7 @@ export function renderBrowse(container: HTMLElement): void {
             <a href="#/player" class="nav-link">▶ Player</a>
             <a href="#/encode" class="nav-link">⚡ Encode</a>
             <a href="#/studio" class="nav-link">✏️ Studio</a>
+            <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
           </nav>
         </div>
         <p class="tagline">Lossless video streaming</p>
@@ -144,9 +150,17 @@ export function renderBrowse(container: HTMLElement): void {
       <div class="browse-import" id="browse-import">
         <div class="drop-zone-mini" id="browse-drop">
           <span class="drop-icon-mini">⬇</span>
-          <span>Drop .zmbc files here to add to collection</span>
-          <input type="file" id="browse-file-input" accept=".zmbc" multiple
-                 class="file-input" aria-label="Import .zmbc files" />
+          <span>Drop <code>.zmbc</code> or <code>.avi</code> files here to add to collection</span>
+          <input type="file" id="browse-file-input" accept=".zmbc,.avi" multiple
+                 class="file-input" aria-label="Import .zmbc or .avi files" />
+        </div>
+        <!-- Status banner + progress bar for AVI transcoding -->
+        <div id="browse-import-status" class="browse-import-status" hidden></div>
+        <div id="browse-import-progress" class="browse-import-progress" hidden>
+          <div class="browse-import-progress-track">
+            <div class="browse-import-progress-fill" id="browse-import-progress-fill"></div>
+          </div>
+          <span class="browse-import-progress-pct" id="browse-import-progress-pct">0%</span>
         </div>
       </div>
 
@@ -163,6 +177,12 @@ export function renderBrowse(container: HTMLElement): void {
                  aria-label="Search demos" />
           <button id="filter-clear-search" class="filter-clear-btn" aria-label="Clear search">✕</button>
         </div>
+        <div class="filter-visibility" id="filter-visibility">
+            <button class="vis-pill active" data-vis="public">🌐 Public</button>
+            <button class="vis-pill" data-vis="unlisted">🔗 Unlisted</button>
+            <button class="vis-pill" data-vis="private">🔒 Private</button>
+            <button class="vis-pill" data-vis="all">All</button>
+          </div>
         <div class="filter-categories" id="filter-categories">
           <div class="filter-dropdown-group">
             <label class="filter-dropdown-label">Platform</label>
@@ -216,7 +236,7 @@ export function renderBrowse(container: HTMLElement): void {
       // Separate featured entries.
       const featuredEntries = manifest.entries.filter((e) => e.featured);
 
-      // Build all cards.
+      // Build all cards (visibility filtering happens in applyFilters).
       const allEntries: { card: HTMLElement; entry: ManifestEntry | StoredVideoSummary }[] = [];
       for (const entry of manifest.entries) {
         allEntries.push({ card: makeManifestCard(entry), entry });
@@ -501,6 +521,20 @@ function bindFilters(grid: HTMLElement): void {
       onSearch();
     }
   });
+
+  // Visibility pill buttons
+  document.querySelectorAll(".vis-pill").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      const pill = e.currentTarget as HTMLElement;
+      const vis = pill.dataset.vis || "public";
+      if (vis === _filterState.visibility) return;
+      _filterState.visibility = vis;
+      document.querySelectorAll(".vis-pill").forEach((p) => p.classList.remove("active"));
+      pill.classList.add("active");
+      _chipDirty = true;
+      applyFilters(grid);
+    });
+  });
 }
 
 function applyFilters(grid: HTMLElement): void {
@@ -544,6 +578,14 @@ function applyFilters(grid: HTMLElement): void {
     // Group filter
     if (visible && groups.length > 0) {
       visible = groups.some((g) => group === g.toLowerCase());
+    }
+
+    // Visibility filter
+    const visFilter = _filterState.visibility;
+    if (visible && visFilter !== "all") {
+      const entryVis = (entry as any).visibility;
+      const effectiveVis = entryVis || "public";
+      visible = effectiveVis === visFilter;
     }
 
     card.classList.toggle("filter-hidden", !visible);
@@ -591,6 +633,16 @@ function renderChips(): void {
   for (const t of _filterState.types) chips.push({ label: t, category: "type", value: t });
   for (const g of _filterState.groups) chips.push({ label: g, category: "group", value: g });
 
+  // Visibility chip (show only when not "public", the default)
+  if (_filterState.visibility !== "public") {
+    const visLabel =
+      _filterState.visibility === "all" ? "All visibilities" :
+      _filterState.visibility === "unlisted" ? "🔗 Unlisted" :
+      _filterState.visibility === "private" ? "🔒 Private" :
+      _filterState.visibility;
+    chips.push({ label: visLabel, category: "visibility", value: _filterState.visibility });
+  }
+
   if (chips.length === 0) {
     el.innerHTML = "";
     el.style.display = "none";
@@ -612,19 +664,27 @@ function renderChips(): void {
       const category = chip.dataset.category as keyof FilterState;
       const value = chip.dataset.value || "";
 
-      const arr = _filterState[category] as string[];
-      const idx = arr.indexOf(value);
-      if (idx !== -1) arr.splice(idx, 1);
+      if (category === "visibility") {
+        // Visibility is a single-value filter, not an array.
+        _filterState.visibility = "public";
+        document.querySelectorAll(".vis-pill").forEach((p) => p.classList.remove("active"));
+        const publicPill = document.querySelector('.vis-pill[data-vis="public"]');
+        if (publicPill) publicPill.classList.add("active");
+      } else {
+        const arr = _filterState[category] as unknown as string[];
+        const idx = arr.indexOf(value);
+        if (idx !== -1) arr.splice(idx, 1);
 
-      // Uncheck the corresponding checkbox in the dropdown.
-      const menuId = `filter-${category}-menu`;
-      const menu = document.getElementById(menuId);
-      if (menu) {
-        const cb = menu.querySelector(`input[value="${escapeHtml(value)}"]`) as HTMLInputElement;
-        if (cb) cb.checked = false;
-        // If no filters left, check the "All" radio.
-        const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
-        if (arr.length === 0 && allRadio) allRadio.checked = true;
+        // Uncheck the corresponding checkbox in the dropdown.
+        const menuId = `filter-${category}-menu`;
+        const menu = document.getElementById(menuId);
+        if (menu) {
+          const cb = menu.querySelector(`input[value="${escapeHtml(value)}"]`) as HTMLInputElement;
+          if (cb) cb.checked = false;
+          // If no filters left, check the "All" radio.
+          const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
+          if (arr.length === 0 && allRadio) allRadio.checked = true;
+        }
       }
 
       applyFilters(document.getElementById("grid")!);
@@ -640,6 +700,7 @@ function renderChips(): void {
       _filterState.platforms = [];
       _filterState.types = [];
       _filterState.groups = [];
+      _filterState.visibility = "public";
 
       // Uncheck all checkboxes, re-check all radios.
       document.querySelectorAll(".filter-dropdown-menu").forEach((menu) => {
@@ -647,6 +708,11 @@ function renderChips(): void {
         const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
         if (allRadio) allRadio.checked = true;
       });
+
+      // Reset visibility pills.
+      document.querySelectorAll(".vis-pill").forEach((p) => p.classList.remove("active"));
+      const publicPill = document.querySelector('.vis-pill[data-vis="public"]');
+      if (publicPill) publicPill.classList.add("active");
 
       applyFilters(document.getElementById("grid")!);
     });
@@ -796,6 +862,14 @@ function cardInnerHtml(
 
   const badgesHtml = badges.length ? `<div class="card-badges">${badges.join("")}</div>` : "";
 
+  // Visibility badge
+  const visibility = (entry as any).visibility;
+  const visBadgeHtml = (visibility && visibility !== "public")
+    ? `<span class="card-visibility-badge vis-${visibility}">${
+        visibility === "unlisted" ? "🔗 Unlisted" : "🔒 Private"
+      }</span>`
+    : "";
+
   // Group attribution.
   const groupHtml = me.group
     ? `<span class="card-group">by ${escapeHtml(me.group)}</span>`
@@ -805,6 +879,7 @@ function cardInnerHtml(
     ${thumbHtml}
     <div class="card-body">
       ${badgesHtml}
+      ${visBadgeHtml}
       <h3 class="card-title">${escapeHtml(me.title)}</h3>
       ${groupHtml}
       <p class="card-desc">${escapeHtml(me.description || "")}</p>
@@ -868,10 +943,17 @@ async function importFiles(fileList: FileList, container: HTMLElement): Promise<
   }
 
   for (const file of fileList) {
-    if (!file.name.toLowerCase().endsWith(".zmbc")) continue;
+    const ext = file.name.split(".").pop()?.toLowerCase() || "";
+
+    if (ext === "avi") {
+      await transcodeAndImportAvi(file);
+      continue;
+    }
+
+    if (ext !== "zmbc") continue;
 
     const blob = new Blob([file], { type: "application/octet-stream" });
-    const baseName = file.name.replace(/\\.zmbc$/i, "");
+    const baseName = file.name.replace(/\.zmbc$/i, "");
 
     // Extract metadata by decoding the header.
     let meta: {
@@ -916,6 +998,7 @@ async function importFiles(fileList: FileList, container: HTMLElement): Promise<
         pixelFormat: meta?.pixelFormat ?? 0,
         compression: meta?.compression ?? 0,
         audioCodec: meta?.audioCodec ?? 0,
+        visibility: "public",
       });
 
       const card = makeLocalCard(summary);
@@ -929,6 +1012,178 @@ async function importFiles(fileList: FileList, container: HTMLElement): Promise<
       console.error(`Failed to save "${file.name}" to collection:`, err);
       // Continue with remaining files.
     }
+  }
+}
+
+// ── AVI transcode & import ────────────────────────────────────────────
+
+/** Keep track of status banner auto-hide timers so they can be cleared on route change. */
+let _importStatusTimers: ReturnType<typeof setTimeout>[] = [];
+
+function showImportStatus(html: string, className: string = "info", progressPct?: number): void {
+  const el = document.getElementById("browse-import-status");
+  if (!el) return;
+  el.innerHTML = html;
+  el.className = `browse-import-status ${className}`;
+  el.hidden = false;
+
+  // Update progress bar if a percentage is provided (and status is "progress").
+  const progressFill = document.getElementById("browse-import-progress-fill");
+  const progressPctEl = document.getElementById("browse-import-progress-pct");
+  const progressWrap = document.getElementById("browse-import-progress");
+  if (progressFill && progressPctEl && progressWrap) {
+    if (className === "progress" && progressPct !== undefined) {
+      progressWrap.hidden = false;
+      progressFill.style.width = `${Math.round(progressPct * 100)}%`;
+      progressPctEl.textContent = `${Math.round(progressPct * 100)}%`;
+    } else {
+      progressWrap.hidden = true;
+      progressFill.style.width = "0%";
+    }
+  }
+}
+
+function hideImportStatus(): void {
+  const el = document.getElementById("browse-import-status");
+  if (el) {
+    el.hidden = true;
+    el.innerHTML = "";
+  }
+  const progressWrap = document.getElementById("browse-import-progress");
+  if (progressWrap) {
+    progressWrap.hidden = true;
+  }
+}
+
+/**
+ * Transcode an .avi file to .zmbc and add it to the local collection.
+ * Uses the same encode-worker.ts Web Worker as the Encode page.
+ */
+async function transcodeAndImportAvi(file: File): Promise<void> {
+  const grid = document.getElementById("grid")!;
+
+  const baseName = file.name.replace(/\.avi$/i, "");
+  showImportStatus(
+    `<span class="browse-import-spinner"></span> Transcoding <strong>${escapeHtml(file.name)}</strong>…`,
+    "progress",
+    0,  // Start progress bar at 0%
+  );
+
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+
+    // Encode via worker (same worker the encode page uses).
+    const zmbcBytes = await new Promise<Uint8Array>((resolve, reject) => {
+      const worker = new Worker(
+        new URL("./encode-worker.ts", import.meta.url),
+        { type: "module" },
+      );
+
+      worker.onmessage = (e) => {
+        const msg = e.data;
+        switch (msg.type) {
+          case "progress":
+            // Update the progress bar with per-GOP progress.
+            showImportStatus(
+              `<span class="browse-import-spinner"></span> Transcoding <strong>${escapeHtml(file.name)}</strong>…`,
+              "progress",
+              msg.progress,
+            );
+            break;
+          case "result":
+            resolve(msg.zmbcBytes as Uint8Array);
+            break;
+          case "error":
+            reject(new Error(msg.message || "Transcode failed"));
+            break;
+        }
+        worker.terminate();
+      };
+
+      worker.onerror = (err) => {
+        reject(new Error(err.message || "Worker error"));
+        worker.terminate();
+      };
+
+      worker.postMessage({
+        type: "encode",
+        aviBytes: bytes,
+        compressionMode: 1, // zstd
+        zstdLevel: 19,
+        gopSize: 256,
+      });
+    });
+
+    showImportStatus(
+      `<span class="browse-import-check">✓</span> Saving <strong>${escapeHtml(baseName)}</strong> to collection…`,
+      "progress",
+    );
+
+    // Save to local collection.
+    const blob = new Blob([zmbcBytes as BlobPart], { type: "application/octet-stream" });
+
+    let meta: {
+      width: number; height: number; frameCount: number;
+      framerateNum: number; framerateDen: number;
+      pixelFormat: number; compression: number; audioCodec: number;
+    } | null = null;
+
+    try {
+      const blobUrl = URL.createObjectURL(blob);
+      const decoder = new Decoder();
+      const header = await decoder.loadStreaming(blobUrl);
+      URL.revokeObjectURL(blobUrl);
+      meta = {
+        width: header.width,
+        height: header.height,
+        frameCount: decoder.frameCount,
+        framerateNum: header.framerate_num,
+        framerateDen: header.framerate_den,
+        pixelFormat: header.pixel_format,
+        compression: header.compression,
+        audioCodec: header.audio_codec,
+      };
+    } catch {
+      // Proceed without metadata if header can't be read.
+    }
+
+    const summary = await addVideo({
+      title: baseName,
+      description: "",
+      tags: [],
+      zmbcBlob: blob,
+      thumbnailBlob: null,
+      thumbnailMime: "",
+      fileSize: blob.size,
+      width: meta?.width ?? 0,
+      height: meta?.height ?? 0,
+      frameCount: meta?.frameCount ?? 0,
+      framerateNum: meta?.framerateNum ?? 1,
+      framerateDen: meta?.framerateDen ?? 1,
+      pixelFormat: meta?.pixelFormat ?? 0,
+      compression: meta?.compression ?? 0,        audioCodec: meta?.audioCodec ?? 0,
+        visibility: "public",
+      });
+
+    // Add card to grid.
+    const card = makeLocalCard(summary);
+    const allEntries = (grid as any).__allEntries as any[] || [];
+    allEntries.push({ card, entry: summary });
+    grid.appendChild(card);
+
+    showImportStatus(
+      `✓ Transcoded <strong>${escapeHtml(file.name)}</strong> → <strong>${escapeHtml(baseName)}.zmbc</strong> and saved to collection.`,
+      "success",
+    );
+
+    // Auto-hide the status after a few seconds. Timer gets cleared on route change.
+    _importStatusTimers.push(setTimeout(hideImportStatus, 5000));
+  } catch (e: any) {
+    showImportStatus(
+      `✗ Failed to transcode <strong>${escapeHtml(file.name)}</strong>: ${escapeHtml(e.message || "Unknown error")}`,
+      "error",
+    );
+    _importStatusTimers.push(setTimeout(hideImportStatus, 8000));
   }
 }
 

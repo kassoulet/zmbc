@@ -45,6 +45,8 @@ interface VideoMeta {
   thumbnail?: string;
   /** Keyframe index used for thumbnail (optional, for regeneration). */
   thumbnail_keyframe?: number;
+  /** Visibility: "public" (default), "private", or "unlisted". */
+  visibility?: "public" | "private" | "unlisted";
   /** Pouët ID for provenance. */
   pouet_id?: number;
   /** Any extra fields from manifest (width, height, etc.) are read-only. */
@@ -171,6 +173,9 @@ const TEMPLATE = `
     <span class="logo-sub">zmbc.stream</span>
     <span class="studio-title">Studio</span>
     <span id="studio-status" class="studio-status">Loading…</span>
+    <nav class="studio-nav">
+      <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
+    </nav>
   </header>
 
   <div class="studio-content">
@@ -246,6 +251,35 @@ const TEMPLATE = `
               <div class="studio-field">
                 <label for="meta-platform" class="studio-label">Platform</label>
                 <input type="text" id="meta-platform" class="studio-input" placeholder="e.g. MS-DOS, Amiga, C64" />
+              </div>
+              <div class="studio-field">
+                <label class="studio-label">Visibility</label>
+                <div class="visibility-selector" id="visibility-selector">
+                  <label class="visibility-option" data-value="public">
+                    <input type="radio" name="meta-visibility" value="public" checked />
+                    <span class="vis-icon">🌐</span>
+                    <div class="vis-info">
+                      <span class="vis-label">Public</span>
+                      <span class="vis-desc">Shown to everyone on the browse page</span>
+                    </div>
+                  </label>
+                  <label class="visibility-option" data-value="unlisted">
+                    <input type="radio" name="meta-visibility" value="unlisted" />
+                    <span class="vis-icon">🔗</span>
+                    <div class="vis-info">
+                      <span class="vis-label">Unlisted</span>
+                      <span class="vis-desc">Hidden from browse, accessible via direct link</span>
+                    </div>
+                  </label>
+                  <label class="visibility-option" data-value="private">
+                    <input type="radio" name="meta-visibility" value="private" />
+                    <span class="vis-icon">🔒</span>
+                    <div class="vis-info">
+                      <span class="vis-label">Private</span>
+                      <span class="vis-desc">Hidden everywhere (requires direct URL access)</span>
+                    </div>
+                  </label>
+                </div>
               </div>
             </div>
           </div>
@@ -402,6 +436,7 @@ function populateForm(): void {
   setVal("meta-type", m.type || "");
   setVal("meta-group", m.group || "");
   setVal("meta-platform", m.platform || "");
+  setVisibility(m.visibility || "public");
   setVal("meta-release-date", m.releaseDate || "");
   setVal("meta-release-party", m.releaseParty || "");
   setVal("meta-compo", m.compo || "");
@@ -418,6 +453,7 @@ function readForm(): VideoMeta {
   m.type = getVal("meta-type") || undefined;
   m.group = getVal("meta-group") || undefined;
   m.platform = getVal("meta-platform") || undefined;
+  m.visibility = getVisibility();
   m.releaseDate = getVal("meta-release-date") || undefined;
   m.releaseParty = getVal("meta-release-party") || undefined;
   m.compo = getVal("meta-compo") || undefined;
@@ -1036,6 +1072,22 @@ function getVal(id: string): string {
 function setText(id: string, text: string): void {
   const el = document.getElementById(id);
   if (el) el.textContent = text;
+}
+
+/** Set visibility radio in the form. */
+function setVisibility(val: string): void {
+  const radio = document.querySelector(
+    `#visibility-selector input[value="${val}"]`
+  ) as HTMLInputElement | null;
+  if (radio) radio.checked = true;
+}
+
+/** Read visibility radio from the form. */
+function getVisibility(): "public" | "private" | "unlisted" {
+  const checked = document.querySelector(
+    '#visibility-selector input[name="meta-visibility"]:checked'
+  ) as HTMLInputElement | null;
+  return (checked?.value as "public" | "private" | "unlisted") || "public";
 }
 
 function formatSize(bytes: number): string {

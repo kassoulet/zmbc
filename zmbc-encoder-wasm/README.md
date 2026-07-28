@@ -1,4 +1,4 @@
-# zmbc-web-encoder
+# zmbc-encoder-wasm
 
 In-browser `.zmbc` encoder — converts DOSBox AVI (ZMBV codec) to `.zmbc` entirely in the browser via WebAssembly.
 
@@ -7,7 +7,7 @@ Runs in a Web Worker so the UI stays responsive. Uses a streaming GOP pipeline: 
 ## API
 
 ```js
-import init, { encode_avi_with_progress } from './pkg-encoder/zmbc_web_encoder.js';
+import init, { encode_avi_with_progress } from 'zmbc-web-encoder';
 
 await init();
 

@@ -106,7 +106,7 @@ impl Trailer {
     }
 }
 
-// ── ZmbzIndex ──────────────────────────────────────────────────────────────
+// ── ZmbcIndex ──────────────────────────────────────────────────────────────
 
 /// A footer index parsed from the ZIDX chunk at the end of a `.zmbc` file.
 ///
@@ -119,7 +119,7 @@ impl Trailer {
 /// requires knowing the implied GOP size in frames (derived from the
 /// header's `frame_count` divided by the index count).
 #[derive(Debug, Clone)]
-pub struct ZmbzIndex {
+pub struct ZmbcIndex {
     /// Absolute byte offset where the ZIDX chunk (or legacy index array) starts.
     pub index_start: u64,
     pub entries: Vec<IndexEntry>,
@@ -129,7 +129,7 @@ pub struct ZmbzIndex {
     pub chunked: bool,
 }
 
-impl ZmbzIndex {
+impl ZmbcIndex {
     /// Parse the ZIDX fourcc chunk from the end of `source`.
     ///
     /// The ZIDX chunk is at EOF with format:
@@ -615,7 +615,7 @@ mod tests {
         let buf = build_chunked_zmbc(&[10, 20, 30], 3);
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
-        let idx = ZmbzIndex::parse_from_end(&mut cursor, 3, total).unwrap();
+        let idx = ZmbcIndex::parse_from_end(&mut cursor, 3, total).unwrap();
         assert_eq!(idx.len(), 3);
         assert_eq!(
             idx.entries[0].keyframe_block_size,
@@ -646,7 +646,7 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let total = cursor.get_ref().len() as u64;
         assert!(matches!(
-            ZmbzIndex::parse_from_end(&mut cursor, 1, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 1, total),
             Err(ZmbzError::FooterIndexTruncated { .. })
         ));
     }
@@ -667,7 +667,7 @@ mod tests {
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbzIndex::parse_from_end(&mut cursor, 1, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 1, total),
             Err(ZmbzError::FooterIndexOutOfBounds { .. })
         ));
     }
@@ -687,7 +687,7 @@ mod tests {
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbzIndex::parse_from_end(&mut cursor, 1, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 1, total),
             Err(ZmbzError::FooterIndexOutOfBounds { .. })
         ));
     }
@@ -707,7 +707,7 @@ mod tests {
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbzIndex::parse_from_end(&mut cursor, 1, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 1, total),
             Err(ZmbzError::FooterIndexOutOfBounds { .. })
         ));
     }
@@ -718,7 +718,7 @@ mod tests {
         let buf = build_chunked_zmbc(&[12, 24, 36], 0);
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
-        let idx = ZmbzIndex::parse_from_end(&mut cursor, 0, total).unwrap();
+        let idx = ZmbcIndex::parse_from_end(&mut cursor, 0, total).unwrap();
         assert_eq!(idx.len(), 3);
         assert_eq!(
             idx.entries[0].keyframe_block_size,
@@ -749,7 +749,7 @@ mod tests {
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbzIndex::parse_from_end(&mut cursor, 5, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 5, total),
             Err(ZmbzError::FooterIndexWrongCount {
                 header_count: 5,
                 trailer_count: 1,
@@ -772,14 +772,14 @@ mod tests {
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbzIndex::parse_from_end(&mut cursor, 1, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 1, total),
             Err(ZmbzError::BadFooterMagic(_))
         ));
     }
 
     #[test]
     fn prefix_sum_handles_empty_and_single_element_indices() {
-        let empty = ZmbzIndex {
+        let empty = ZmbcIndex {
             index_start: 0,
             entries: vec![],
             declared_frames: 0,
@@ -787,7 +787,7 @@ mod tests {
         };
         let _ = empty;
 
-        let single = ZmbzIndex {
+        let single = ZmbcIndex {
             index_start: 0,
             entries: vec![IndexEntry {
                 keyframe_block_size: 42,

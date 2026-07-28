@@ -103,12 +103,12 @@ impl TestTempDir {
     fn new(prefix: &str) -> Self {
         let pid = std::process::id();
         let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("zmbv_test_{prefix}_{pid}_{counter}"));
-        let keep = std::env::var_os("ZMBV_KEEP_TMP").is_some();
+        let path = std::env::temp_dir().join(format!("zmbc_test_{prefix}_{pid}_{counter}"));
+        let keep = std::env::var_os("ZMBC_KEEP_TMP").is_some();
         std::fs::create_dir_all(&path).expect("create test temp dir");
         if keep {
             eprintln!(
-                "[verify-opus] ZMBV_KEEP_TMP=1, keeping temp dir: {}",
+                "[verify-opus] ZMBC_KEEP_TMP=1, keeping temp dir: {}",
                 path.display()
             );
         }

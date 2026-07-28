@@ -13,7 +13,7 @@
 //!
 //! If a future regression flips that dispatch (e.g. blanket
 //! `remove_dir_all` everywhere), the pre-fix behavior would surface
-//! `ENOTDIR` warnings on every `zmbv_*.zmbc` plain file in /tmp
+//! `ENOTDIR` warnings on every `zmbc_*.zmbc` plain file in /tmp
 //! written without a `TempDir` wrapper. This test exercises the
 //! file-arm specifically, catching any drift in one command.
 //!
@@ -22,7 +22,7 @@
 //! 1. Pick a definitely-dead PID (`999_999_999`, above the Linux
 //!    `pid_max` default of `4_194_304`) so the `/proc/<pid>` liveliness
 //!    check (Linux-only) returns false and does NOT skip our fake.
-//! 2. Write `zmbv_test_sweep_e2e_<pid>_<counter>` into `$TMPDIR`.
+//! 2. Write `zmbc_test_sweep_e2e_<pid>_<counter>` into `$TMPDIR`.
 //! 3. Set the mtime to 120 s in the past (older than
 //!    `SWEEP_MIN_AGE_SECS = 60`) so the age guard passes.
 //! 4. Sanity: file exists before the run.
@@ -93,7 +93,7 @@ fn touch_modified(path: &Path, time: SystemTime) -> std::io::Result<()> {
 
 #[test]
 #[ignore = "e2e sweep dispatch: requires $TMPDIR writeable + PID 999_999_999 not live"]
-fn sweep_deletes_stale_zmbv_file_in_tmp() {
+fn sweep_deletes_stale_zmbc_file_in_tmp() {
     // Defensive: skip if the chosen PID happens to be live on this host.
     // Linux-only; on macOS/Windows the sweep's liveness check is
     // skipped (falls back to age-only deletion) so the test still
@@ -112,12 +112,13 @@ fn sweep_deletes_stale_zmbv_file_in_tmp() {
 
     let tmp = std::env::temp_dir();
 
-    // Match the encoder TempDir template (`zmbv_<prefix>_<pid>_<counter>`)
-    // AND the test-template (`zmbv_test_<prefix>_<pid>_<counter>`) so the
-    // sweep's `strip_prefix("zmbv_test_")` / `strip_prefix("zmbv_")`
+    // Match both encoder TempDir templates: new (`zmbc_<prefix>_<pid>_<counter>`)
+    // and old (`zmbv_<prefix>_<pid>_<counter>`), plus the test template
+    // (`zmbc_test_<prefix>_<pid>_<counter>`) so the sweep's
+    // `strip_prefix("zmbc_test_")` / `strip_prefix("zmbc_")` / `strip_prefix("zmbv_")`
     // filter accepts us. The "test" prefix signals "this isn't an
     // encoder-owned live dir" to anyone scanning /tmp.
-    let fake_name = format!("zmbv_test_sweep_e2e_{DEAD_PID}_{:04}", unique_counter());
+    let fake_name = format!("zmbc_test_sweep_e2e_{DEAD_PID}_{:04}", unique_counter());
     let fake = tmp.join(&fake_name);
 
     // Seed the file with a few bytes (something real — no zero-byte
@@ -173,14 +174,14 @@ fn sweep_deletes_stale_zmbv_file_in_tmp() {
     // got rid of it.
     assert!(
         !fake.exists(),
-        "[sweep-e2e] FAIL: expected sweep_orphan_temp_dirs to delete stale `zmbv_` file at {}.\n\
+        "[sweep-e2e] FAIL: expected sweep_orphan_temp_dirs to delete stale `zmbc_` file at {}.\n\
          The file is still present after the binary ran, which means:\n\
          - (a) the `entry.file_type()` dispatch regressed to blanket `remove_dir_all` \
          (pre-fix ENOTDIR warnings), OR\n\
          - (b) the SWEEP_MIN_AGE_SECS age guard skipped this file (mtime drifted), OR\n\
          - (c) the /proc/<pid> liveness check misidentified the embedded pid as live \
          (PID recycled — extremely unlikely with 999_999_999).\n\
-         Re-run with ZMBV_KEEP_TMP=1 to keep your fake file for inspection.",
+         Re-run with ZMBC_KEEP_TMP=1 to keep your fake file for inspection.",
         fake.display(),
     );
     eprintln!(
@@ -204,7 +205,7 @@ fn stale_age_human(t: SystemTime) -> String {
 /// run with `--ignored` to lock the full dispatch surface.
 #[test]
 #[ignore = "e2e sweep dispatch (directory arm) — locked behind --ignored"]
-fn sweep_deletes_stale_zmbv_directory_in_tmp() {
+fn sweep_deletes_stale_zmbc_directory_in_tmp() {
     #[cfg(target_os = "linux")]
     {
         let proc_path = format!("/proc/{DEAD_PID}");
@@ -215,7 +216,7 @@ fn sweep_deletes_stale_zmbv_directory_in_tmp() {
     }
 
     let tmp = std::env::temp_dir();
-    let fake_dir_name = format!("zmbv_test_sweep_e2e_dir_{DEAD_PID}_{:04}", unique_counter());
+    let fake_dir_name = format!("zmbc_test_sweep_e2e_dir_{DEAD_PID}_{:04}", unique_counter());
     let fake_dir = tmp.join(&fake_dir_name);
     std::fs::create_dir_all(&fake_dir).expect("[sweep-e2e] seed fake dir");
     // Drop a sentinel file inside so empty-dir edge cases don't trivially pass.
@@ -238,7 +239,7 @@ fn sweep_deletes_stale_zmbv_directory_in_tmp() {
 
     assert!(
         !fake_dir.exists(),
-        "[sweep-e2e] FAIL: expected sweep to delete stale `zmbv_` directory at {}",
+        "[sweep-e2e] FAIL: expected sweep to delete stale `zmbc_` directory at {}",
         fake_dir.display(),
     );
 }

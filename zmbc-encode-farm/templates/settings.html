@@ -206,7 +206,7 @@
           <div class="list-group-item d-flex justify-content-between align-items-center py-3">
             <div>
               <strong>Extract Thumbnails</strong>
-              <br><small class="text-muted">Extract a keyframe PNG thumbnail from source videos (requires ffmpeg). Stored alongside MKV output.</small>
+              <br><small class="text-muted">Extract animated frame thumbnails from source videos (requires ffmpeg).</small>
             </div>
             <div class="form-check form-switch mb-0">
               <input class="form-check-input" type="checkbox" role="switch"
@@ -215,6 +215,22 @@
               <label class="form-check-label small" for="extract_thumbnails">
                 {% if config.extract_thumbnails %}On{% else %}Off{% endif %}
               </label>
+            </div>
+          </div>
+
+          <div class="list-group-item py-3">
+            <div>
+              <strong>Thumbnail Interval</strong>
+              <br><small class="text-muted">Seconds between each thumbnail frame. Lower = more frames, higher = fewer. Default 1s.</small>
+            </div>
+            <div class="row g-2 mt-1">
+              <div class="col-auto d-flex align-items-center gap-2" style="min-width: 200px;">
+                <input type="range" class="form-range" id="thumb_interval"
+                       name="thumb_interval" min="0.5" max="10" step="0.5"
+                       value="{{ config.thumb_interval }}"
+                       oninput="document.getElementById('thumb_interval_val').textContent = this.value + 's';">
+                <span class="fw-bold text-nowrap" id="thumb_interval_val" style="min-width: 3em;">{{ config.thumb_interval }}s</span>
+              </div>
             </div>
           </div>
         </div>

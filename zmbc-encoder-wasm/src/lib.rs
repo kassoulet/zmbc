@@ -6,7 +6,6 @@
 
 mod avi;
 mod encoder;
-mod zmbv;
 mod zoom;
 
 use wasm_bindgen::prelude::*;
@@ -389,7 +388,7 @@ mod tests {
         assert_eq!(&zmbc[0..4], b"ZMBC");
 
         // Verify header fields
-        let header = zmbc_core::ZmbzHeader::read_auto(&zmbc).unwrap();
+        let header = zmbc_core::ZmbcHeader::read_auto(&zmbc).unwrap();
         assert_eq!(header.width, 4);
         assert_eq!(header.height, 1);
         assert_eq!(header.pixel_format, zmbc_core::PixelFormat::Pal8);
@@ -577,7 +576,7 @@ mod tests {
             assert!(!zmbc.is_empty(), "[{fmt_name}] output should not be empty");
 
             // Verify output pixel format comes from STREAM, not header
-            let header = zmbc_core::ZmbzHeader::read_auto(&zmbc).unwrap();
+            let header = zmbc_core::ZmbcHeader::read_auto(&zmbc).unwrap();
             assert_eq!(
                 header.pixel_format,
                 case.expected_pf,
@@ -627,7 +626,7 @@ mod tests {
         assert_eq!(version, 1, "header content must start with VERSION=1");
 
         // The content (bytes 12..44) should be parseable as a flat header
-        let header = zmbc_core::ZmbzHeader::read_auto(&zmbc).unwrap();
+        let header = zmbc_core::ZmbcHeader::read_auto(&zmbc).unwrap();
         assert_eq!(header.width, 4);
         assert_eq!(header.height, 1);
     }

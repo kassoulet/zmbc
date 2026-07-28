@@ -1358,7 +1358,7 @@ mod tests {
     }
 
     /// Helper: zlib-wrap a raw keyframe payload (flags+palette+pixels).
-    fn zmbv_keyframe(flags: u8, palette: Option<&[u8; 768]>, pixels: &[u8]) -> Vec<u8> {
+    fn zmbz_keyframe(flags: u8, palette: Option<&[u8; 768]>, pixels: &[u8]) -> Vec<u8> {
         let mut raw = vec![flags];
         if let Some(pal) = palette {
             raw.extend_from_slice(pal);
@@ -1500,7 +1500,7 @@ mod tests {
         palette[0..3].copy_from_slice(&[255, 0, 0]); // red
         palette[3..6].copy_from_slice(&[0, 255, 0]); // green
         let pixels: Vec<u8> = vec![0, 1];
-        let compressed = zmbv_keyframe(0x03, Some(&palette), &pixels);
+        let compressed = zmbz_keyframe(0x03, Some(&palette), &pixels);
 
         let mut dec = ZmbzDecoder::new(2, 1, 8);
         let frame = dec.decode(&compressed, CompressionType::Zlib).unwrap();
@@ -1515,7 +1515,7 @@ mod tests {
         // Keyframe-wrapped chunk.
         let palette = [0u8; 768];
         let pixels = vec![0u8; 1];
-        let kf_chunk = zmbv_keyframe(0x03, Some(&palette), &pixels);
+        let kf_chunk = zmbz_keyframe(0x03, Some(&palette), &pixels);
         let ty = FrameType::peek_frame_type(&kf_chunk, CompressionType::Zlib).unwrap();
         assert_eq!(ty, FrameType::Keyframe);
 
@@ -1605,7 +1605,7 @@ mod tests {
         // (Keyframe without palette) while injecting 768 bytes of
         // palette data would skip the palette read and the decoder
         // would report TruncatedFrame on the pixel data.
-        let kf = zmbv_keyframe(0x03, Some(&palette), &pixels);
+        let kf = zmbz_keyframe(0x03, Some(&palette), &pixels);
 
         let mut dec = ZmbzDecoder::new(w, h, 8);
         dec.decode(&kf, CompressionType::Zlib).unwrap();
@@ -1640,7 +1640,7 @@ mod tests {
         let pixels = vec![0u8; 4];
         // 0x03 = Keyframe | HasPalette — see raw_block_opcode_replaces_block
         // for the full explanation.
-        let kf = zmbv_keyframe(0x03, Some(&palette), &pixels);
+        let kf = zmbz_keyframe(0x03, Some(&palette), &pixels);
 
         let mut dec = ZmbzDecoder::new(w, h, 8);
         dec.decode(&kf, CompressionType::Zlib).unwrap();
@@ -1812,7 +1812,7 @@ mod tests {
         let pixels_keyframe: Vec<u8> = (0..w as usize * h as usize)
             .flat_map(|_| 0xFFFFu16.to_le_bytes())
             .collect();
-        let kf_chunk = zmbv_keyframe(0x01, None, &pixels_keyframe); // 0x01 = KEYFRAME, no palette
+        let kf_chunk = zmbz_keyframe(0x01, None, &pixels_keyframe); // 0x01 = KEYFRAME, no palette
         dec.decode(&kf_chunk, CompressionType::Zlib).unwrap();
 
         // Snapshot prev_frame bytes for byte-exact comparison post-skip.
@@ -1852,7 +1852,7 @@ mod tests {
         let mut palette = [0u8; 768];
         palette[0..3].copy_from_slice(&[255, 0, 0]);
         let pixels: Vec<u8> = vec![0; w as usize * h as usize];
-        let kf = zmbv_keyframe(0x03, Some(&palette), &pixels); // 0x03 = KEYFRAME | HAS_PALETTE
+        let kf = zmbz_keyframe(0x03, Some(&palette), &pixels); // 0x03 = KEYFRAME | HAS_PALETTE
         dec.decode(&kf, CompressionType::Zlib).unwrap();
 
         // 0x0A = SKIP | HAS_PALETTE. apply_delta's SKIP check fires
@@ -3429,7 +3429,7 @@ mod tests {
         let pixels = vec![0u8; 8 * 8];
         let mut palette = [0u8; 768];
         palette[0..3].copy_from_slice(&[255, 0, 0]); // entry 0 = red
-        let kf_chunk = zmbv_keyframe(0x03, Some(&palette), &pixels);
+        let kf_chunk = zmbz_keyframe(0x03, Some(&palette), &pixels);
         // Pal8 → 1-byte index per pixel, all-zero → palette entry 0 = red.
         let d_chunk = zlib_compress(&[DELTA_MARKER, OP_SKIP]);
         let kf_decompressed: Vec<u8> = {
@@ -3517,7 +3517,7 @@ mod tests {
         let pixels = vec![0u8; 8 * 8];
         let mut palette = [0u8; 768];
         palette[0..3].copy_from_slice(&[255, 0, 0]);
-        let kf_chunk = zmbv_keyframe(0x03, Some(&palette), &pixels);
+        let kf_chunk = zmbz_keyframe(0x03, Some(&palette), &pixels);
         let d_inner = [DELTA_MARKER, 0x04u8, OP_SKIP];
         let d_chunk = zlib_compress(&d_inner);
         let kf_decompressed: Vec<u8> = {

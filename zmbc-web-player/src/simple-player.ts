@@ -10,6 +10,7 @@ import { AudioPlayer } from "zmbc-web-player-shared/audio";
 import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
 import JSZip from "jszip";
 import { PlayerStats } from "zmbc-web-player-shared/player-stats";
+import { canvasToBlob, isAvifSupported } from "zmbc-web-player-shared/image-format";
 
 // ── Playlist types ──────────────────────────────────────────────────────
 
@@ -519,7 +520,7 @@ export class Player {
 
   // ── PNG export ──────────────────────────────────────────────────────
 
-  /** Export all frames as a ZIP of PNG images. */
+  /** Export all frames as a ZIP of images (AVIF with PNG fallback). */
   private async exportPngSequence(): Promise<void> {
     if (!this.header || this.decoder.frameCount === 0) {
       this.setStatus("No frames to export");
@@ -552,14 +553,13 @@ export class Player {
         const imgData = new ImageData(new Uint8ClampedArray(pixels), w, h);
         ctx.putImageData(imgData, 0, 0);
 
-        // Convert canvas to PNG blob.
-        const blob = await new Promise<Blob | null>((resolve) =>
-          canvas.toBlob(resolve, "image/png")
-        );
-        if (!blob) throw new Error("Failed to create PNG blob");
+        // Convert canvas to AVIF blob (with PNG fallback).
+        const blob = await canvasToBlob(canvas);
+        if (!blob) throw new Error("Failed to create image blob");
 
-        // Add to ZIP.
-        const frameName = `frame_${String(i).padStart(digits, "0")}.png`;
+        // Use .avif extension when AVIF is supported, else .png.
+        const ext = isAvifSupported() ? "avif" : "png";
+        const frameName = `frame_${String(i).padStart(digits, "0")}.${ext}`;
         zip.file(frameName, blob);
 
         // Update progress every 10 frames.
@@ -585,7 +585,8 @@ export class Player {
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
 
-      this.setStatus(`Exported ${fc} frames as PNGs`);
+      const fmt = isAvifSupported() ? "AVIF" : "PNG";
+      this.setStatus(`Exported ${fc} frames as ${fmt}s`);
     } catch (e: any) {
       this.setStatus(`Export error: ${e.message}`);
     } finally {

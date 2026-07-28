@@ -10,6 +10,7 @@ rust-version = "1.97.0"
 crate-type = ["cdylib"]
 
 [dependencies]
+zmbv-decoder = { path = "../../zmbv-decoder" }
 zmbc-core = { path = "../../zmbc-core" }
 wasm-bindgen = "0.2"
 flate2 = "1"

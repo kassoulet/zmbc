@@ -76,6 +76,9 @@ export interface ManifestEntry {
    *  of the browse page. Featured entries get larger cards with a
    *  horizontal-scroll hero layout. */
   featured?: boolean;
+  /** Visibility: "public" (default, shown to all), "private" (hidden), or
+   *  "unlisted" (accessible via URL, not listed in browse). */
+  visibility?: "public" | "private" | "unlisted";
 }
 
 export interface Manifest {

@@ -135,9 +135,9 @@ fn encoder_run() -> Command {
 // `Option<PathBuf>` + `take()` pattern is retained for double-Drop
 // safety against concurrent unwinding during panics.
 //
-// The prefix uses `zmbv_test_` instead of `zmbv_` so the encoder's
-// startup sweep (which matches BOTH prefixes) cleans test orphans
-// alongside encoder orphans.
+// The prefix uses `zmbc_test_` to distinguish from the encoder's
+// `zmbc_` prefix so the encoder's startup sweep (which matches BOTH
+// `zmbc_test_` and `zmbc_`) cleans test orphans alongside encoder orphans.
 
 struct TestTempDir {
     /// `Some` until `Drop` fires; `take()` defends against
@@ -154,12 +154,12 @@ impl TestTempDir {
     fn new(prefix: &str) -> Self {
         let pid = std::process::id();
         let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("zmbv_test_{prefix}_{pid}_{counter}"));
-        let keep = std::env::var_os("ZMBV_KEEP_TMP").is_some();
+        let path = std::env::temp_dir().join(format!("zmbc_test_{prefix}_{pid}_{counter}"));
+        let keep = std::env::var_os("ZMBC_KEEP_TMP").is_some();
         std::fs::create_dir_all(&path).expect("create test temp dir");
         if keep {
             eprintln!(
-                "[zmbv-test] ZMBV_KEEP_TMP=1, keeping temp dir: {}",
+                "[zmbc-test] ZMBC_KEEP_TMP=1, keeping temp dir: {}",
                 path.display()
             );
         }
@@ -189,7 +189,7 @@ impl Drop for TestTempDir {
         };
         if let Err(e) = std::fs::remove_dir_all(&path) {
             eprintln!(
-                "[zmbv-test] warning: failed to clean temp dir {}: {e}",
+                "[zmbc-test] warning: failed to clean temp dir {}: {e}",
                 path.display()
             );
         }
@@ -366,9 +366,7 @@ fn decode_frame0_rgba(path: &Path, expected_frames: u32) -> Vec<u8> {
         .expect("next_frame frame 0 read")
         .expect("frame 0 present despite header.frame_count > 0");
     let frame_pixels = {
-        let gb = match &block {
-            ContainerBlock::Gop(gb) => gb,
-        };
+        let ContainerBlock::Gop(gb) = &block;
         let mut dec =
             ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
         let frames = dec
@@ -504,8 +502,8 @@ fn pal8_1337_long_fixture_round_trip_byte_matches_golden_in_both_modes() {
                  first_diverging_byte={first_diff:?}\n\
                  total_diff_bytes={diff_count}/{EXPECTED_RGBA_BYTES}\n\
                  fresh .zmbc kept at: {out}\n\n\
-                 Re-run with ZMBV_KEEP_TMP=1 to keep the .zmbc output for inspection:\n  \
-                 ZMBV_KEEP_TMP=1 cargo test -p zmbc-core \\\n  \
+                 Re-run with ZMBC_KEEP_TMP=1 to keep the .zmbc output for inspection:\n  \
+                 ZMBC_KEEP_TMP=1 cargo test -p zmbc-core \\\n  \
                  --test pal8_1337_long_fixture_round_trip -- --nocapture\n\n\
                  See zmbc-core/tests/golden/README.md for the golden-regen recipe.",
                 out = out.display(),

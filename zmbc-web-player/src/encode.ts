@@ -734,6 +734,7 @@ export function buildSavePayload(
     pixelFormat: 0x20, // XRGB8888 — the output format of the encoder
     compression: compressionMode === 0 ? 0 : 1, // 0=zlib, 1=zstd
     audioCodec: metadata.has_audio ? 1 : 0, // 1=FLAC, 0=none
+    visibility: "public",
   };
 }
 

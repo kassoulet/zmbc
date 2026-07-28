@@ -12,6 +12,7 @@ import { renderBrowse } from "./browse";
 import { renderWatch } from "./watch";
 import { renderEncode } from "./encode";
 import { renderStudio } from "./studio";
+import { renderUpload } from "./upload";
 import { Player } from "./simple-player";
 import { toggleTheme, getCurrentTheme, onThemeChange } from "zmbc-web-player-shared/theme";
 
@@ -90,6 +91,7 @@ router.onRoute((path, query) => {
   destroySimplePlayer();
   // Call cleanup for any view that registered one (browse, studio, watch).
   if ((root as any).__browseCleanup) (root as any).__browseCleanup();
+  if ((root as any).__uploadCleanup) (root as any).__uploadCleanup();
   if ((root as any).__studioCleanup) (root as any).__studioCleanup();
   if ((root as any).__watchCleanup) (root as any).__watchCleanup();
   root.innerHTML = "";
@@ -116,6 +118,11 @@ router.onRoute((path, query) => {
     root.classList.add("studio-page");
     renderStudio(root, url).catch((e) => {
       root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${e.message}</div></div>`;
+    });
+  } else if (path === "/upload") {
+    root.classList.add("upload-page");
+    renderUpload(root).catch((e) => {
+      root.innerHTML = `<div class="upload-page"><div class="upload-status error">Error: ${e.message}</div></div>`;
     });
   } else if (path === "/player") {
     renderSimplePlayer();

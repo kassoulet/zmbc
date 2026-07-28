@@ -349,10 +349,10 @@ impl HeaderFlags {
     }
 }
 
-// ── ZmbzHeader ────────────────────────────────────────────────────────────
+// ── ZmbcHeader ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ZmbzHeader {
+pub struct ZmbcHeader {
     pub width: u16,
     pub height: u16,
     pub pixel_format: PixelFormat,
@@ -373,7 +373,7 @@ pub struct ZmbzHeader {
     pub display_aspect_ratio: u8,
 }
 
-impl ZmbzHeader {
+impl ZmbcHeader {
     /// Read and validate a ZMBC header from `reader`. Returns the parsed
     /// header or a [`ZmbzError`] if magic, version, format, compression,
     /// or audio codec byte are unrecognised.
@@ -504,7 +504,7 @@ impl ZmbzHeader {
         // a header flag bit. The former FLAG_METADATA_PRESENT (bit 1)
         // is now reserved.
 
-        Ok(ZmbzHeader {
+        Ok(ZmbcHeader {
             width,
             height,
             pixel_format,
@@ -631,8 +631,8 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn sample() -> ZmbzHeader {
-        ZmbzHeader {
+    fn sample() -> ZmbcHeader {
+        ZmbcHeader {
             width: 320,
             height: 200,
             pixel_format: PixelFormat::Rgb565,
@@ -665,7 +665,7 @@ mod tests {
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
         assert_eq!(buf.len(), HEADER_SIZE);
-        let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
+        let parsed = ZmbcHeader::read(Cursor::new(&buf)).unwrap();
         assert_eq!(parsed, h);
     }
 
@@ -683,7 +683,7 @@ mod tests {
 
     #[test]
     fn header_layout_byte_for_byte() {
-        let h = ZmbzHeader {
+        let h = ZmbcHeader {
             width: 320,
             height: 200,
             pixel_format: PixelFormat::Rgb565,
@@ -750,7 +750,7 @@ mod tests {
     fn header_bad_magic() {
         let mut buf = vec![0u8; HEADER_SIZE];
         buf[..4].copy_from_slice(b"XXXX");
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::BadMagic(_)) => {}
             other => panic!("expected BadMagic, got {other:?}"),
         }
@@ -761,7 +761,7 @@ mod tests {
         let mut buf = vec![0u8; HEADER_SIZE];
         buf[..4].copy_from_slice(&MAGIC);
         buf[4..6].copy_from_slice(&9999u16.to_le_bytes());
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::UnsupportedVersion(v)) => assert_eq!(v, 9999),
             other => panic!("expected UnsupportedVersion, got {other:?}"),
         }
@@ -773,7 +773,7 @@ mod tests {
         h.width = 0;
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::InvalidDimensions {
                 width: 0,
                 height: _,
@@ -788,7 +788,7 @@ mod tests {
         h.height = 0;
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::InvalidDimensions {
                 width: _,
                 height: 0,
@@ -804,7 +804,7 @@ mod tests {
         h.framerate.num = 0;
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::InvalidFramerate { num: 0, den: _ }) => {}
             other => panic!("expected InvalidFramerate, got {other:?}"),
         }
@@ -814,7 +814,7 @@ mod tests {
         h.framerate.den = 0;
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::InvalidFramerate { num: _, den: 0 }) => {}
             other => panic!("expected InvalidFramerate, got {other:?}"),
         }
@@ -827,7 +827,7 @@ mod tests {
         // audio_channels is 2 from sample() — should be rejected.
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::InvalidAudioParams { .. }) => {}
             other => panic!("expected InvalidAudioParams, got {other:?}"),
         }
@@ -838,7 +838,7 @@ mod tests {
         h.audio_bits_per_sample = 0;
         let mut buf2 = Vec::new();
         h.write(&mut buf2).unwrap();
-        let parsed = ZmbzHeader::read(Cursor::new(&buf2)).unwrap();
+        let parsed = ZmbcHeader::read(Cursor::new(&buf2)).unwrap();
         assert_eq!(parsed.audio_codec, AudioCodec::None);
         assert_eq!(parsed.audio_channels, 0);
         assert_eq!(parsed.audio_sample_rate, 0);
@@ -851,7 +851,7 @@ mod tests {
         buf[..4].copy_from_slice(&MAGIC);
         buf[4..6].copy_from_slice(&VERSION.to_le_bytes());
         buf[10] = 0x77; // invalid pixel format byte
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::UnknownPixelFormat(0x77)) => {}
             other => panic!("expected UnknownPixelFormat, got {other:?}"),
         }
@@ -867,7 +867,7 @@ mod tests {
                         // ever inspects the audio codec byte.
         buf[11] = 0x00; // CompressionType::Zlib
         buf[12] = 0xAB;
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::UnknownAudioCodec(0xAB)) => {}
             other => panic!("expected UnknownAudioCodec, got {other:?}"),
         }
@@ -880,7 +880,7 @@ mod tests {
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
         assert_eq!(buf[31], FLAG_FOOTER_INDEX_PRESENT);
-        let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
+        let parsed = ZmbcHeader::read(Cursor::new(&buf)).unwrap();
         assert!(parsed.flags.has_footer_index());
         assert_eq!(parsed.flags, HeaderFlags::FOOTER_PRESENT);
     }
@@ -892,7 +892,7 @@ mod tests {
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
         assert_eq!(buf[31], FLAG_PER_GOP_FRAMERATE);
-        let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
+        let parsed = ZmbcHeader::read(Cursor::new(&buf)).unwrap();
         assert!(parsed.flags.has_per_gop_framerate());
         assert!(!parsed.flags.has_per_gop_audio());
     }
@@ -904,7 +904,7 @@ mod tests {
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
         assert_eq!(buf[31], FLAG_PER_GOP_AUDIO);
-        let parsed = ZmbzHeader::read(Cursor::new(&buf)).unwrap();
+        let parsed = ZmbcHeader::read(Cursor::new(&buf)).unwrap();
         assert!(parsed.flags.has_per_gop_audio());
         assert!(!parsed.flags.has_per_gop_framerate());
     }
@@ -962,14 +962,14 @@ mod tests {
         // is now enforced on read. 0x02 is not a valid PAR value and
         // must be rejected with `UnknownDisplayAspectRatio(0x02)`.
         let buf = make_header_buf(320, 200, 0x02, [0u8; 3]);
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::UnknownDisplayAspectRatio(0x02)) => {}
             other => panic!("expected UnknownDisplayAspectRatio(0x02), got {other:?}"),
         }
 
         // 0xFF (a "definitely malformed" value) is also rejected.
         let buf = make_header_buf(320, 200, 0xFF, [0u8; 3]);
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::UnknownDisplayAspectRatio(0xFF)) => {}
             other => panic!("expected UnknownDisplayAspectRatio(0xFF), got {other:?}"),
         }
@@ -978,7 +978,7 @@ mod tests {
         // valid options, so an operator hitting this in production
         // knows exactly what to fix.
         let buf = make_header_buf(320, 200, 0x77, [0u8; 3]);
-        let err = ZmbzHeader::read(Cursor::new(&buf))
+        let err = ZmbcHeader::read(Cursor::new(&buf))
             .expect_err("0x77 should be rejected as unknown PAR");
         let msg = format!("{err}");
         assert!(
@@ -993,7 +993,7 @@ mod tests {
         // Both valid values round-trip cleanly.
         for &valid in &[PAR_SQUARE, PAR_4_3] {
             let buf = make_header_buf(320, 200, valid, [0u8; 3]);
-            let parsed = ZmbzHeader::read(Cursor::new(&buf)).expect("valid PAR value should parse");
+            let parsed = ZmbcHeader::read(Cursor::new(&buf)).expect("valid PAR value should parse");
             assert_eq!(parsed.display_aspect_ratio, valid);
             assert_eq!(parsed.width, 320);
             assert_eq!(parsed.height, 200);
@@ -1012,7 +1012,7 @@ mod tests {
             *b = 0xA0 + i as u8;
         }
         let buf = make_header_buf(320, 200, PAR_SQUARE, reserved);
-        let parsed = ZmbzHeader::read(Cursor::new(&buf))
+        let parsed = ZmbcHeader::read(Cursor::new(&buf))
             .expect("non-zero reserved bytes should NOT be a hard error");
         assert_eq!(parsed.width, 320);
         assert_eq!(parsed.height, 200);
@@ -1025,7 +1025,7 @@ mod tests {
             r[0] = 0x01;
             r
         });
-        let parsed2 = ZmbzHeader::read(Cursor::new(&buf))
+        let parsed2 = ZmbcHeader::read(Cursor::new(&buf))
             .expect("single non-zero reserved byte should NOT be a hard error");
         assert_eq!(parsed2.width, 320);
         assert_eq!(parsed2.height, 200);
@@ -1033,7 +1033,7 @@ mod tests {
         // All-zero reserved bytes produce no warning.
         let buf = make_header_buf(320, 200, PAR_SQUARE, [0u8; 3]);
         let parsed3 =
-            ZmbzHeader::read(Cursor::new(&buf)).expect("zero reserved bytes should parse cleanly");
+            ZmbcHeader::read(Cursor::new(&buf)).expect("zero reserved bytes should parse cleanly");
         assert_eq!(parsed3.width, 320);
         assert_eq!(parsed3.height, 200);
     }
@@ -1045,7 +1045,7 @@ mod tests {
         h.audio_bits_per_sample = 0;
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
-        match ZmbzHeader::read(Cursor::new(&buf)) {
+        match ZmbcHeader::read(Cursor::new(&buf)) {
             Err(ZmbzError::InvalidAudioParams { bits: 0, .. }) => {}
             other => panic!("expected InvalidAudioParams for PCM with bits=0, got {other:?}"),
         }
@@ -1054,7 +1054,7 @@ mod tests {
         h.audio_bits_per_sample = 16;
         let mut buf2 = Vec::new();
         h.write(&mut buf2).unwrap();
-        let parsed = ZmbzHeader::read(Cursor::new(&buf2)).unwrap();
+        let parsed = ZmbcHeader::read(Cursor::new(&buf2)).unwrap();
         assert_eq!(parsed.audio_codec, AudioCodec::Pcm);
         assert_eq!(parsed.audio_bits_per_sample, 16);
     }
@@ -1069,7 +1069,7 @@ mod tests {
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
         assert!(matches!(
-            ZmbzHeader::read(Cursor::new(&buf)),
+            ZmbcHeader::read(Cursor::new(&buf)),
             Err(ZmbzError::InvalidAudioParams { .. })
         ));
 
@@ -1079,7 +1079,7 @@ mod tests {
         let mut buf2 = Vec::new();
         h2.write(&mut buf2).unwrap();
         assert!(matches!(
-            ZmbzHeader::read(Cursor::new(&buf2)),
+            ZmbcHeader::read(Cursor::new(&buf2)),
             Err(ZmbzError::InvalidAudioParams { .. })
         ));
 
@@ -1089,7 +1089,7 @@ mod tests {
         let mut buf3 = Vec::new();
         h3.write(&mut buf3).unwrap();
         assert!(matches!(
-            ZmbzHeader::read(Cursor::new(&buf3)),
+            ZmbcHeader::read(Cursor::new(&buf3)),
             Err(ZmbzError::InvalidAudioParams { .. })
         ));
 
@@ -1099,7 +1099,7 @@ mod tests {
         let mut buf4 = Vec::new();
         h4.write(&mut buf4).unwrap();
         assert!(matches!(
-            ZmbzHeader::read(Cursor::new(&buf4)),
+            ZmbcHeader::read(Cursor::new(&buf4)),
             Err(ZmbzError::InvalidAudioParams { .. })
         ));
     }

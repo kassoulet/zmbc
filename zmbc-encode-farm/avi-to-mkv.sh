@@ -88,18 +88,18 @@ if [[ "${ZMBC_FARM_EXTRACT_THUMBNAILS:-true}" == "true" ]]; then
         # Recompute thumb path with the correct extension for this encoder.
         thumb="$video_dir/${stem}.thumb.${avif_ext}"
 
-        # Get frame count via ffprobe (guarded against pipefail)
-        nb_frames=$(ffprobe -v quiet -print_format json -show_streams "$input" 2>/dev/null \
-            | python3 -c "import sys,json; d=json.load(sys.stdin); s=[s for s in d.get('streams',[]) if s.get('codec_type')=='video']; print(s[0].get('nb_frames',0) if s else 0)" 2>/dev/null) || nb_frames=0
-        nb_frames=${nb_frames:-0}
-        if [[ "$nb_frames" -gt 0 ]]; then
-            num_candidates=16
-            step=$(( nb_frames / num_candidates ))
-            [[ "$step" -lt 1 ]] && step=1
-            echo "avi-to-mkv: extracting $num_candidates screenshots ($nb_frames frames, step=$step) → $video_dir/" >&2
-            # Extract evenly-spaced frames using ffmpeg's select filter
+        # Get video duration via ffprobe (guarded against pipefail)
+        duration=$(ffprobe -v quiet -print_format json -show_format "$input" 2>/dev/null \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('format',{}).get('duration',0))" 2>/dev/null) || duration=0
+        duration=${duration:-0}
+        # Time interval between thumbnails (seconds). Configurable via env var.
+        thumb_interval="${ZMBC_FARM_THUMB_INTERVAL:-1}"
+        if (( $(echo "$duration > 0" | bc -l 2>/dev/null || echo 0) )); then
+            echo "avi-to-mkv: extracting screenshots every ${thumb_interval}s (duration=${duration}s) → $video_dir/" >&2
+            # Extract frames at fixed time intervals using ffmpeg's fps filter.
+            # "fps=1/${interval}" produces one frame every N seconds.
             if ! ffmpeg -y -i "$input" \
-                -vf "select='not(mod(n,${step}))',setpts=N/FRAME_RATE/TB" \
+                -vf "fps=1/${thumb_interval}" \
                 -vsync 0 \
                 -frame_pts 1 \
                 $avif_enc \
@@ -113,7 +113,7 @@ if [[ "${ZMBC_FARM_EXTRACT_THUMBNAILS:-true}" == "true" ]]; then
             extracted_count=$(find "$video_dir" -maxdepth 1 -name "frame_*.${avif_ext}" 2>/dev/null | wc -l) || extracted_count=0
             echo "avi-to-mkv: extracted $extracted_count screenshot ${fmt}s" >&2
         else
-            echo "avi-to-mkv: could not determine frame count, extracting single thumbnail" >&2
+            echo "avi-to-mkv: could not determine duration, extracting single thumbnail" >&2
             ffmpeg -y -i "$input" -vframes 1 $avif_enc "$thumb" 2>/dev/null || true
         fi
         # Ensure the thumb file exists (copy from first frame)

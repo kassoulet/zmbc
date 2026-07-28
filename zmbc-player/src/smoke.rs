@@ -105,7 +105,7 @@ mod tests {
     use zmbc_core::{
         chunk::{write_chunk, CHUNK_HEADER_SIZE},
         AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, GopVideoStream,
-        HeaderFlags, PixelFormat, ZmbzEncoder, ZmbzHeader,
+        HeaderFlags, PixelFormat, ZmbcHeader, ZmbzEncoder,
     };
 
     /// Encode a synthetic GOP of `k` frames at `w×h` in RGB565 / zlib.
@@ -131,7 +131,7 @@ mod tests {
     /// Write a minimal chunked `.zmbc` file containing the provided GOPs.
     fn write_test_zmbc(path: &std::path::Path, width: u16, height: u16, gops: &[GopBlock]) {
         let total_frames: u32 = gops.iter().map(|g| g.frame_count as u32).sum();
-        let header = ZmbzHeader {
+        let header = ZmbcHeader {
             width,
             height,
             pixel_format: PixelFormat::Rgb565,

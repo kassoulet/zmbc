@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 // ── Temp directory with Drop cleanup + signal-aware sweep ─────────────────
 //
-// **Location:** `${TMPDIR:-/tmp}/zmbv_{prefix}_{pid}_{counter}`. Resolved
+// **Location:** `${TMPDIR:-/tmp}/zmbc_{prefix}_{pid}_{counter}`. Resolved
 // via [`std::env::temp_dir`] so the policy respects `TMPDIR` on
 // macOS/Linux, `TMP`/`TEMP` on Windows, and falls back to `/tmp` only
 // when none is set.
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 //   * Drop + the signal handler share a process-global registry; only
 //     one of them gets to actually `remove_dir_all`. The other
 //     observes the path is gone and silently exits.
-//   * Set `ZMBV_KEEP_TMP=1` to disable cleanup (useful for post-mortem
+//   * Set `ZMBC_KEEP_TMP=1` to disable cleanup (useful for post-mortem
 //     debugging — the path is eprintln'd at creation time).
 //
 // **Signal handling:** `install_temp_signal_handlers()` (called once
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 //
 // **Startup sweep:** `sweep_orphan_temp_dirs()` (also called once from
 // `fn main()`) walks `${TMPDIR:-/tmp}` and removes any
-// `zmbv_*` / `zmbv_test_*` directory whose embedded PID is no longer
+// `zmbc_*` / `zmbc_test_*` directory whose embedded PID is no longer
 // alive AND whose mtime is at least 60 s old. The 60-second age
 // guard prevents accidental cleanup of a fresh dir whose PID wrapped
 // to a different, unrelated process after the original owner died.
@@ -65,7 +65,7 @@ pub(crate) struct TempDir {
     /// against loss-the-race-to-the-signal-handler cases.
     path: Option<PathBuf>,
     /// True if `Drop` should leave the directory on disk. When the
-    /// `ZMBV_KEEP_TMP` env var is set, the directory is preserved
+    /// `ZMBC_KEEP_TMP` env var is set, the directory is preserved
     /// AND the path is eprintln'd at creation time so a developer
     /// running with the var set can find it without a debugger.
     keep_on_drop: bool,
@@ -75,11 +75,11 @@ impl TempDir {
     pub(crate) fn new(prefix: &str) -> Self {
         let pid = std::process::id();
         let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("zmbv_{prefix}_{pid}_{counter}"));
-        let keep_on_drop = std::env::var_os("ZMBV_KEEP_TMP").is_some();
+        let path = std::env::temp_dir().join(format!("zmbc_{prefix}_{pid}_{counter}"));
+        let keep_on_drop = std::env::var_os("ZMBC_KEEP_TMP").is_some();
         std::fs::create_dir_all(&path).ok();
         // Register ONLY for directories we're actually planning to
-        // clean. `ZMBV_KEEP_TMP=1` paths are preserved for
+        // clean. `ZMBC_KEEP_TMP=1` paths are preserved for
         // post-mortem debugging by design — adding them to the
         // registry would let `install_temp_signal_handlers`'s
         // watcher (SIGINT/SIGTERM/SIGHUP/SIGQUIT) and the next-run
@@ -95,7 +95,7 @@ impl TempDir {
         }
         if keep_on_drop {
             eprintln!(
-                "[zmbv] temp dir created (ZMBV_KEEP_TMP=1, NOT cleaning on drop): {}",
+                "[zmbc-encoder] temp dir created (ZMBC_KEEP_TMP=1, NOT cleaning on drop): {}",
                 path.display()
             );
         }
@@ -175,7 +175,7 @@ pub(crate) fn install_temp_signal_handlers() {
         if let Err(e) = signal_flag::register(sig, Arc::clone(&flag)) {
             eprintln!(
                 "[zmbc-encoder] warning: cannot install signal handler for {sig}: {e}; \
-                 Ctrl+C may leave orphan temp dirs behind. Set ZMBV_KEEP_TMP=1 to inspect."
+                 Ctrl+C may leave orphan temp dirs behind. Set ZMBC_KEEP_TMP=1 to inspect."
             );
             return;
         }
@@ -215,8 +215,8 @@ pub(crate) fn install_temp_signal_handlers() {
         .expect("spawn temp-cleanup watcher thread");
 }
 
-/// Walk `${TMPDIR:-/tmp}` once and remove any `zmbv_*` /
-/// `zmbv_test_*` directory whose embedded PID is no longer alive AND
+/// Walk `${TMPDIR:-/tmp}` once and remove any `zmbc_*` /
+/// `zmbc_test_*` directory whose embedded PID is no longer alive AND
 /// whose mtime is at least [`SWEEP_MIN_AGE_SECS`] seconds old. The age
 /// guard prevents accidental cleanup of a fresh dir whose PID
 /// wrapped to a different, unrelated process after the original owner
@@ -251,9 +251,12 @@ pub(crate) fn sweep_orphan_temp_dirs() {
             Ok(s) => s,
             Err(_) => continue,
         };
-        // Match both prefixes: encoder (`zmbv_<prefix>_<pid>_<counter>`)
-        // and test (`zmbv_test_<pid>_<counter>`).
-        let stripped = if let Some(s) = name.strip_prefix("zmbv_test_") {
+        // Match both encoder prefix conventions: new (`zmbc_<prefix>_<pid>_<counter>`)
+        // and old (`zmbv_<prefix>_<pid>_<counter>`), plus test
+        // (`zmbc_test_<pid>_<counter>`).
+        let stripped = if let Some(s) = name.strip_prefix("zmbc_test_") {
+            s
+        } else if let Some(s) = name.strip_prefix("zmbc_") {
             s
         } else if let Some(s) = name.strip_prefix("zmbv_") {
             s
@@ -280,9 +283,10 @@ pub(crate) fn sweep_orphan_temp_dirs() {
         // trailing counter rather than by index from the start. The
         // pid is always the second-to-last underscore-separated segment,
         // regardless of whether the prefix is
-        //   * `zmbv_<X>_<pid>_<counter>`     — encoder (3-segment stripped)
-        //   * `zmbv_test_<X>_<pid>_<counter>`— test (4-segment stripped)
-        //   * `zmbv_<X>...<Y>_<pid>_<counter>` — any future prefix
+        //   * `zmbc_<X>_<pid>_<counter>`     — encoder new convention (3-segment stripped)
+        //   * `zmbv_<X>_<pid>_<counter>`     — encoder old convention (3-segment stripped)
+        //   * `zmbc_test_<X>_<pid>_<counter>` — test (4-segment stripped)
+        //   * `zmbc_<X>...<Y>_<pid>_<counter>` — any future prefix
         // `rsplit('_').nth(1)` is single-pass, allocation-free, and
         // robust to the entire prefix taxonomy without re-running the
         // parser or trying multiple positions.

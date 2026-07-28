@@ -19,7 +19,7 @@ use flacenc::source::MemSource;
 
 use zmbc_core::{
     footer::{IndexEntry, Trailer},
-    header::{AudioCodec, Framerate, HeaderFlags, ZmbzHeader},
+    header::{AudioCodec, Framerate, HeaderFlags, ZmbcHeader},
     CompressionType, GopAudioStream, GopBlock, GopVideoStream, PixelFormat, ZmbzEncoder,
 };
 
@@ -182,7 +182,7 @@ pub fn build_synthetic_zmbc(
 
     // Serialize header + GOP blocks + footer index.
     let mut buf = Vec::new();
-    let header = ZmbzHeader {
+    let header = ZmbcHeader {
         width,
         height,
         pixel_format: PixelFormat::Rgb565,

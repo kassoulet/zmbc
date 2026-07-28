@@ -3,6 +3,11 @@
 //! metadata lives in a `"META"` fourcc chunk. Because the global
 //! stream CRC was removed, replacing the META chunk does not invalidate
 //! any existing integrity checks — each chunk carries its own CRC-32C.
+//!
+//! §C.2: metadata is a generic string→string map (`Vec<(String, String)>`).
+//! There are no typed fields — every entry is a free-form key-value pair.
+//! Well-known keys (title, author, capture_date, etc.) are conventions,
+//! not enforced by the data model.
 
 use std::fs;
 use std::io::{Cursor, Write};
@@ -12,8 +17,7 @@ use zmbc_core::{
         read_chunk, read_chunk_header, read_chunk_payload, verify_chunk_crc, write_chunk,
         CHUNK_HEADER_SIZE,
     },
-    read_metadata, write_metadata, Metadata, TAG_AUTHOR, TAG_DATE, TAG_DESCRIPTION, TAG_POUET_ID,
-    TAG_TAGS, TAG_THUMBNAIL, TAG_TITLE,
+    read_metadata, write_metadata, Metadata,
 };
 
 use crate::info::emit;
@@ -32,40 +36,12 @@ pub(crate) fn run_tags_show_with_writer<W: Write>(path: &str, w: &mut W) -> Resu
     match meta {
         Some(m) => {
             emit!(w, "=== TAGS: {path} ===");
-            if let Some(ref title) = m.title {
-                emit!(w, "{TAG_TITLE:>16}: {title}");
-            }
-            if let Some(ref author) = m.author {
-                emit!(w, "{TAG_AUTHOR:>16}: {author}");
-            }
-            if let Some(ref date) = m.capture_date {
-                emit!(w, "{TAG_DATE:>16}: {date}");
-            }
-            if let Some(ref desc) = m.description {
-                emit!(w, "{TAG_DESCRIPTION:>16}: {desc}");
-            }
-            if let Some(ref tags) = m.tags {
-                emit!(w, "{TAG_TAGS:>16}: {}", tags.join(", "));
-            }
-            if let Some(id) = m.pouet_id {
-                emit!(w, "{TAG_POUET_ID:>16}: {id}");
-            }
-            if let Some(kf) = m.thumbnail_keyframe {
-                emit!(w, "{TAG_THUMBNAIL:>16}: {kf}");
-            }
-            for (key, value) in &m.custom {
-                emit!(w, "{key:>16}: {value}");
-            }
-            if m.title.is_none()
-                && m.author.is_none()
-                && m.capture_date.is_none()
-                && m.description.is_none()
-                && m.tags.is_none()
-                && m.pouet_id.is_none()
-                && m.thumbnail_keyframe.is_none()
-                && m.custom.is_empty()
-            {
-                emit!(w, "(no tags set)");
+            if m.entries.is_empty() {
+                emit!(w, "(empty)");
+            } else {
+                for (key, value) in &m.entries {
+                    emit!(w, "{key:>16}: {value}");
+                }
             }
             Ok(())
         }
@@ -78,16 +54,13 @@ pub(crate) fn run_tags_show_with_writer<W: Write>(path: &str, w: &mut W) -> Resu
 
 // ── Set ──────────────────────────────────────────────────────────────────
 
-#[allow(clippy::too_many_arguments)]
+/// Set metadata entries on a `.zmbc` file.
+///
+/// - `entries`: key-value pairs to insert/replace.
+/// - `clear`: when true, remove the META chunk entirely (ignores entries).
 pub(crate) fn run_tags_set(
     path: &str,
-    title: Option<String>,
-    author: Option<String>,
-    date: Option<String>,
-    description: Option<String>,
-    tags: Option<String>,
-    pouet_id: Option<u32>,
-    thumbnail_frame: Option<u32>,
+    entries: Vec<(String, String)>,
     clear: bool,
 ) -> Result<(), String> {
     let data = fs::read(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
@@ -95,39 +68,17 @@ pub(crate) fn run_tags_set(
     let new_meta = if clear {
         None // remove the META chunk entirely
     } else {
-        // Read existing metadata and merge with provided values.
+        // Read existing metadata and merge with provided entries.
         let existing = find_and_parse_metadata(&data)?;
         let mut meta = existing.unwrap_or_default();
 
-        if let Some(v) = title {
-            meta.title = if v.is_empty() { None } else { Some(v) };
-        }
-        if let Some(v) = author {
-            meta.author = if v.is_empty() { None } else { Some(v) };
-        }
-        if let Some(v) = date {
-            meta.capture_date = if v.is_empty() { None } else { Some(v) };
-        }
-        if let Some(v) = description {
-            meta.description = if v.is_empty() { None } else { Some(v) };
-        }
-        if let Some(v) = tags {
-            if v.is_empty() {
-                meta.tags = None;
+        for (key, value) in entries {
+            if value.is_empty() {
+                // Empty value = remove the key
+                meta.entries.retain(|(k, _)| k != &key);
             } else {
-                meta.tags = Some(
-                    v.split(',')
-                        .map(|t| t.trim().to_string())
-                        .filter(|t| !t.is_empty())
-                        .collect(),
-                );
+                meta.insert(key, value);
             }
-        }
-        if let Some(v) = pouet_id {
-            meta.pouet_id = Some(v);
-        }
-        if let Some(v) = thumbnail_frame {
-            meta.thumbnail_keyframe = Some(v);
         }
 
         Some(meta)
@@ -251,32 +202,11 @@ fn rewrite_with_metadata(data: &[u8], new_meta: Option<&Metadata>) -> Result<Vec
 
 /// One-line summary of metadata for confirmation output.
 fn summarize_meta(meta: &Metadata) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if meta.title.is_some() {
-        parts.push("title".into());
-    }
-    if meta.author.is_some() {
-        parts.push("author".into());
-    }
-    if meta.capture_date.is_some() {
-        parts.push("date".into());
-    }
-    if meta.description.is_some() {
-        parts.push("description".into());
-    }
-    if meta.tags.is_some() {
-        parts.push("tags".into());
-    }
-    if meta.pouet_id.is_some() {
-        parts.push("pouet_id".into());
-    }
-    if meta.thumbnail_keyframe.is_some() {
-        parts.push("thumbnail_frame".into());
-    }
-    if parts.is_empty() {
+    let keys: Vec<&str> = meta.entries.iter().map(|(k, _)| k.as_str()).collect();
+    if keys.is_empty() {
         "(empty)".into()
     } else {
-        parts.join(", ")
+        keys.join(", ")
     }
 }
 
@@ -312,64 +242,46 @@ mod tests {
 
     #[test]
     fn show_parses_title_and_author() {
-        let meta_bytes = write_metadata(&Metadata {
-            title: Some("Test Demo".into()),
-            author: Some("Test Group".into()),
-            ..Default::default()
-        });
+        let meta = Metadata::from_pairs(&[("title", "Test Demo"), ("author", "Test Group")]);
+        let meta_bytes = write_metadata(&meta);
         let data = make_test_zmbc(&meta_bytes);
         let parsed = find_and_parse_metadata(&data).unwrap().unwrap();
-        assert_eq!(parsed.title.as_deref(), Some("Test Demo"));
-        assert_eq!(parsed.author.as_deref(), Some("Test Group"));
+        assert_eq!(parsed.get("title"), Some("Test Demo"));
+        assert_eq!(parsed.get("author"), Some("Test Group"));
     }
 
     #[test]
     fn show_parses_pouet_id_and_tags() {
-        let meta_bytes = write_metadata(&Metadata {
-            pouet_id: Some(62),
-            tags: Some(vec!["demo".into(), "dos".into()]),
-            ..Default::default()
-        });
+        let meta = Metadata::from_pairs(&[("pouet_id", "62"), ("tags", "demo,dos")]);
+        let meta_bytes = write_metadata(&meta);
         let data = make_test_zmbc(&meta_bytes);
         let parsed = find_and_parse_metadata(&data).unwrap().unwrap();
-        assert_eq!(parsed.pouet_id, Some(62));
-        assert_eq!(parsed.tags, Some(vec!["demo".into(), "dos".into()]));
+        assert_eq!(parsed.get("pouet_id"), Some("62"));
+        assert_eq!(parsed.get("tags"), Some("demo,dos"));
     }
 
     #[test]
     fn rewrite_adds_metadata_to_empty_file() {
         let original = make_test_zmbc(&[]);
-        let new_meta = Metadata {
-            title: Some("New Title".into()),
-            ..Default::default()
-        };
+        let new_meta = Metadata::single("title", "New Title");
         let rewritten = rewrite_with_metadata(&original, Some(&new_meta)).unwrap();
         let parsed = find_and_parse_metadata(&rewritten).unwrap().unwrap();
-        assert_eq!(parsed.title.as_deref(), Some("New Title"));
+        assert_eq!(parsed.get("title"), Some("New Title"));
     }
 
     #[test]
     fn rewrite_replaces_existing_metadata() {
-        let old_meta = write_metadata(&Metadata {
-            title: Some("Old".into()),
-            ..Default::default()
-        });
+        let old_meta = write_metadata(&Metadata::single("title", "Old Title"));
         let original = make_test_zmbc(&old_meta);
-        let new_meta = Metadata {
-            title: Some("New".into()),
-            ..Default::default()
-        };
+        let new_meta = Metadata::single("title", "New Title");
         let rewritten = rewrite_with_metadata(&original, Some(&new_meta)).unwrap();
         let parsed = find_and_parse_metadata(&rewritten).unwrap().unwrap();
-        assert_eq!(parsed.title.as_deref(), Some("New"));
+        assert_eq!(parsed.get("title"), Some("New Title"));
     }
 
     #[test]
     fn rewrite_removes_metadata_when_none() {
-        let old_meta = write_metadata(&Metadata {
-            title: Some("Gone".into()),
-            ..Default::default()
-        });
+        let old_meta = write_metadata(&Metadata::single("title", "Gone"));
         let original = make_test_zmbc(&old_meta);
         let rewritten = rewrite_with_metadata(&original, None).unwrap();
         let parsed = find_and_parse_metadata(&rewritten).unwrap();
@@ -388,11 +300,8 @@ mod tests {
 
     #[test]
     fn tags_show_writer_output() {
-        let meta_bytes = write_metadata(&Metadata {
-            title: Some("Hello".into()),
-            author: Some("World".into()),
-            ..Default::default()
-        });
+        let meta = Metadata::from_pairs(&[("title", "Hello"), ("author", "World")]);
+        let meta_bytes = write_metadata(&meta);
         let data = make_test_zmbc(&meta_bytes);
 
         // Write the test data to a temp file, then read it with run_tags_show_with_writer.

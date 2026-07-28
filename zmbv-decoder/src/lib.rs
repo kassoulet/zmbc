@@ -1,11 +1,15 @@
 //! Self-contained ZMBV bitstream decoder (keyframes + delta/motion frames).
 //!
-//! Forked from `zmbc-inspect/src/zmbv.rs` with added `raw_frame_ref()`
-//! and `palette_ref()` methods for passing decoded pixels directly to
-//! `ZmbzEncoder` without RGBA conversion.
+//! Extracted from `zmbc-encoder-wasm/src/zmbv.rs` into its own crate so it
+//! can be reused independently. Provides a stateful [`Decoder`] that must be
+//! fed every frame of a video in order (delta frames motion-reference the
+//! previously decoded frame, and the zlib inflate window carries over between
+//! frames).
 
 use flate2::{Decompress, FlushDecompress, Status};
 use zmbc_core::PixelFormat;
+
+// ── Error type ───────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub enum Error {
@@ -39,6 +43,8 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+// ── Public types ─────────────────────────────────────────────────────────
+
 /// Per-block motion/diff metadata for a decoded delta frame.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockInfo {
@@ -59,6 +65,8 @@ pub struct DecodedFrame {
     /// Empty for keyframes (no motion blocks).
     pub blocks: Vec<BlockInfo>,
 }
+
+// ── Stateful decoder ─────────────────────────────────────────────────────
 
 /// Stateful decoder — must be fed every frame of a video in order (delta
 /// frames motion-reference the previously decoded frame, and the zlib
@@ -346,6 +354,8 @@ impl Decoder {
     }
 }
 
+// ── Private helpers ──────────────────────────────────────────────────────
+
 /// Feed `input` through a persistent zlib inflate stream using Z_SYNC_FLUSH
 /// semantics (mirrors DOSBox/FFmpeg's ZMBV decoder).
 fn inflate_sync(inflater: &mut Decompress, input: &[u8]) -> Result<Vec<u8>, Error> {
@@ -481,6 +491,8 @@ pub fn raw_to_rgba(raw: &[u8], bpp: u8, palette: &[u8; 768]) -> Vec<u8> {
     zmbc_core::raw_to_rgba(raw, bpp, palette)
 }
 
+// ── Tests ────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,6 +558,7 @@ mod tests {
         chunk
     }
 
+    #[allow(dead_code)]
     fn delta_chunk(
         enc: &mut TestEncoder,
         has_deltapal: bool,
@@ -566,6 +579,7 @@ mod tests {
         chunk
     }
 
+    #[allow(dead_code)]
     fn vec_pair(dx: i8, dy: i8, has_diff: bool) -> [u8; 2] {
         let v0 = ((dx as i32) << 1) as u8 | (has_diff as u8);
         let v1 = ((dy as i32) << 1) as u8;
@@ -594,7 +608,7 @@ mod tests {
 
     #[test]
     fn raw_frame_ref_returns_none_before_keyframe() {
-        let mut dec = Decoder::new(8, 8);
+        let dec = Decoder::new(8, 8);
         assert!(dec.raw_frame_ref().is_none());
     }
 

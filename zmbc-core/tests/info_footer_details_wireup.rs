@@ -159,7 +159,7 @@ fn build_in_process_zmbc(num_gops: usize, frames_per_gop: usize) -> (Vec<u8>, Ve
 /// - Cached CRC is exposed.
 /// - Cached CRC equals trailer-stored CRC (the constructor verified it).
 /// - Sum of GOP sizes equals the on-disk frame region bytes
-/// (the partition validation `ZmbzIndex::parse_from_end` enforces).
+/// (the partition validation `ZmbcIndex::parse_from_end` enforces).
 /// - GOP count × implied K matches `header.frame_count` for evenly-
 /// divisible inputs.
 #[test]
@@ -207,7 +207,7 @@ fn footer_index_structural_invariants_for_uniform_gops() {
     assert_eq!(
         cumulative, frame_region,
         "sum of per-GOP block sizes must equal index_start - HEADER_SIZE \
-         (the partition validation `ZmbzIndex::parse_from_end` rejects files that violate this)"
+         (the partition validation `ZmbcIndex::parse_from_end` rejects files that violate this)"
     );
 
     // ── 5. Per-GOP relationship: M × K == header.frame_count. ──────────

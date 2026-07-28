@@ -10,7 +10,7 @@ use std::io::{Cursor, Read};
 
 use js_sys::{Array, Object, Uint8Array};
 use wasm_bindgen::prelude::*;
-use zmbc_core::ZmbzDecoder;
+use zmbc_core::{read_chunk, read_chunk_header, read_chunk_payload, read_metadata, ZmbzDecoder};
 
 // ── Public types ────────────────────────────────────────────────────────────
 
@@ -502,17 +502,17 @@ pub(crate) fn gop_offset(entries: &[zmbc_core::IndexEntry], idx: usize) -> u64 {
 /// (chunked format: bytes 4-7 = 0x20_00_00_00 = length 32) or the legacy
 /// flat format (bytes 4-5 = VERSION u16 LE = 1).
 ///
-/// Delegates to [`zmbc_core::ZmbzHeader::is_chunked`].
+/// Delegates to [`zmbc_core::ZmbcHeader::is_chunked`].
 pub(crate) fn buffer_is_chunked(buffer: &[u8]) -> bool {
-    zmbc_core::ZmbzHeader::is_chunked(buffer)
+    zmbc_core::ZmbcHeader::is_chunked(buffer)
 }
 
-/// read a ZmbzHeader from a buffer that may be either chunked or
+/// read a ZmbcHeader from a buffer that may be either chunked or
 /// flat format. Auto-detects and handles both.
 ///
-/// Delegates to [`zmbc_core::ZmbzHeader::read_auto`].
+/// Delegates to [`zmbc_core::ZmbcHeader::read_auto`].
 pub(crate) fn read_header_from_buffer(buffer: &[u8]) -> Result<zmbc_core::ZmbcHeader, String> {
-    zmbc_core::ZmbzHeader::read_auto(buffer).map_err(|e| e.to_string())
+    zmbc_core::ZmbcHeader::read_auto(buffer).map_err(|e| e.to_string())
 }
 
 impl ZmbcWasmDecoder {
@@ -795,10 +795,10 @@ pub(crate) fn parse_index_entries(buffer: &[u8]) -> Vec<zmbc_core::IndexEntry> {
     if buffer.len() < 0x20 {
         return Vec::new();
     }
-    // parse the ZIDX chunk via ZmbzIndex::parse_from_end.
+    // parse the ZIDX chunk via ZmbcIndex::parse_from_end.
     // This handles both fourcc-chunked and legacy Trailer formats.
     let mut cursor = std::io::Cursor::new(buffer);
-    match zmbc_core::ZmbzIndex::parse_from_end(&mut cursor, 0, buffer.len() as u64) {
+    match zmbc_core::ZmbcIndex::parse_from_end(&mut cursor, 0, buffer.len() as u64) {
         Ok(idx) => idx.entries,
         Err(_) => Vec::new(),
     }
@@ -807,19 +807,73 @@ pub(crate) fn parse_index_entries(buffer: &[u8]) -> Vec<zmbc_core::IndexEntry> {
 /// Parse metadata from the .zmbc buffer (if present) and serialize to a JSON
 /// string suitable for JS consumption. Returns `None` when no metadata block
 /// exists or parsing fails.
+///
 /// scan for a `"META"` fourcc chunk in the buffer. With the
 /// fourcc-chunked container, metadata is self-describing — no header
 /// field needed.
 pub(crate) fn parse_metadata_json(buffer: &[u8]) -> Option<String> {
-    // For now, return None — the full chunk-walk implementation is
-    // deferred to the reader migration. The old path that used
-    // `header.metadata_size` is no longer viable since the field was
-    // removed from the header.
-    let _ = buffer;
-    None
+    let mut cursor = Cursor::new(buffer);
+
+    // Read the ZMBC header chunk first.
+    let (name, _payload) = read_chunk(&mut cursor).ok()?;
+    if &name != b"ZMBC" {
+        return None;
+    }
+
+    // Walk chunks looking for META.
+    loop {
+        let hdr = read_chunk_header(&mut cursor).ok()?;
+        match &hdr.name {
+            b"META" => {
+                let content = read_chunk_payload(&mut cursor, hdr.length).ok()?;
+                let meta = read_metadata(&content).ok()?;
+                return Some(metadata_to_json(&meta));
+            }
+            b"ZIDX" => return None, // end of chunks, no META found
+            _ => {
+                // Skip unknown/GOP chunks.
+                let _ = read_chunk_payload(&mut cursor, hdr.length);
+            }
+        }
+    }
 }
 
-// json_escape was removed in — the metadata-to-JSON path was
-// replaced by fourcc chunk walking (deferred to reader migration).
-// The function is kept here as a dead-code reference for the future
-// chunk-walk implementation to rediscover via git blame.
+/// Build a minimal JSON string from metadata entries.
+fn metadata_to_json(meta: &zmbc_core::Metadata) -> String {
+    if meta.entries.is_empty() {
+        return "{}".to_string();
+    }
+    let mut json = String::with_capacity(meta.entries.len() * 64);
+    json.push('{');
+    for (i, (key, value)) in meta.entries.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push('"');
+        json.push_str(&json_escape(key));
+        json.push_str(":\"");
+        json.push_str(&json_escape(value));
+        json.push('"');
+    }
+    json.push('}');
+    json
+}
+
+/// Escape a string for JSON embedding.
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}

@@ -63,7 +63,7 @@ the last revision that carried a working decoder.
 
 ### 2.2 `zmbz` — the new planar+zstd codec (encode + decode)
 
-- Lives in **`zmbc-core/src/{decode.rs, encode.rs}`** as `ZmbzDecoder` / `ZmbzEncoder` (renamed from the historical `ZmbvDecoder` / `ZmbvEncoder` in the §9.4 naming audit (resolved)). Container types (`ZmbzHeader`, `ZmbzReader`, `ZmbzIndex`, `ZmbzError`) carry symmetric `Zmbc*` re-exports (`ZmbcHeader`, `ZmbcReader`, `ZmbcIndex`, `ZmbcError`) for the container layer. Codec types (`ZmbzDecoder`, `ZmbzEncoder`) use the `Zmbz` prefix directly (no `Zmbc*` alias — the codec layer stays under `zmbz`).
+- Lives in **`zmbc-core/src/{decode.rs, encode.rs}`** as `ZmbzDecoder` / `ZmbzEncoder` (renamed from the historical `ZmbvDecoder` / `ZmbvEncoder` in the §9.4 naming audit (resolved)). Container types (`ZmbcReader`, `ZmbcHeader`, `ZmbcIndex`) use `Zmbc` as the canonical name with `Zmbz*` backward-compat aliases. `ZmbzError` keeps `Zmbz` as the canonical name (shared codec+container error). Codec types (`ZmbzDecoder`, `ZmbzEncoder`) use the `Zmbz` prefix directly (no `Zmbc*` alias — the codec layer stays under `zmbz`).
 - The "z" stands for "planar+zstd" but the codec spec is actually more
  general: each frame is **independently compressed** (no cross-frame
  zlib / zstd state), with optional zlib or zstd per frame as marked in
@@ -233,8 +233,8 @@ the `catalog.json` index file.
 
 **Key characteristics:**
 - Requires `Range` request support for streaming
-- Uploaded by the farm (encode outputs) or manual uploads
-- Future: dedicated `zmbc-s3` CLI tool for management
+- Uploaded by the farm (batch encode outputs) or via the studio upload portal
+- Studio upload portal (`#/upload`) uses presigned POST to write to the store
 
 ---
 
@@ -673,7 +673,7 @@ definition a bug, not a style issue.
  legacy codec was stateful (continuous zlib stream) and has been removed
  along with the `avi`/`compare` subcommands from `zmbc-inspect`.- **Re-export aliasing is symmetric across the type families** (resolved in §9.4):
  - **Codec types.** `ZmbzDecoder` / `ZmbzEncoder` (live under `zmbz` prefix; no `Zmbc*` alias — intentional: the codec layer stays `zmbz`).
- - **Container types.** `ZmbzHeader` → `ZmbcHeader`; `ZmbzReader` → `ZmbcReader`; `ZmbzIndex` → `ZmbcIndex`; `ZmbzError` → `ZmbcError` (symmetric `Zmbc*` aliases for the container layer).
+ - **Container types.** `ZmbcReader`, `ZmbcHeader`, `ZmbcIndex` are the canonical names (`.zmbc` container types). `ZmbzHeader` → `ZmbcHeader`; `ZmbzIndex` → `ZmbcIndex` (symmetric backward-compat aliases). `ZmbzError` stays canonical (shared codec+container); `ZmbcError` is the backward-compat alias.
  - **Seekable reader.** `SeekableZmbcReader` (already carries the `Zmbc` prefix directly — no alias needed).
  - `ZmbcWasmDecoder` (in `zmbc-decoder-wasm/src/lib.rs`) holds a `ZmbzDecoder` as its `decoder` field — the wasm binding is the only consumer of the symmetric container-codec pair in production today.
 

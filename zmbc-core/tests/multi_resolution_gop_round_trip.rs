@@ -16,7 +16,7 @@
 use std::io::Cursor;
 use zmbc_core::{
     footer::{IndexEntry, Trailer},
-    header::{AudioCodec, Framerate, HeaderFlags, ZmbzHeader},
+    header::{AudioCodec, Framerate, HeaderFlags, ZmbcHeader},
     CompressionType, ContainerBlock, GopAudioStream, GopBlock, GopVideoStream, PixelFormat,
     SeekableZmbcReader, ZmbzDecoder, ZmbzEncoder,
 };
@@ -42,7 +42,7 @@ fn build_multi_resolution_zmbc() -> Vec<u8> {
     let mut buf = Vec::new();
 
     // Header: largest dimensions present in the stream.
-    let header = ZmbzHeader {
+    let header = ZmbcHeader {
         width: 16,
         height: 16,
         pixel_format: PixelFormat::Rgb565,

@@ -27,36 +27,13 @@ pub(crate) enum TagAction {
         #[arg(short, long)]
         input: String,
 
-        /// Human-readable title (e.g. "Second Reality by Future Crew").
-        #[arg(long)]
-        title: Option<String>,
-
-        /// Author or group name (e.g. "Future Crew").
-        #[arg(long)]
-        author: Option<String>,
-
-        /// ISO 8601 capture date (e.g. "2025-03-15").
-        #[arg(long)]
-        date: Option<String>,
-
-        /// Short description for browse cards.
-        #[arg(long)]
-        description: Option<String>,
-
-        /// Comma-separated tags for filtering/grouping (e.g. "demoscene,dos,1993").
-        #[arg(long)]
-        tags: Option<String>,
-
-        /// Pouët prod ID for demoscene productions.
-        #[arg(long)]
-        pouet_id: Option<u32>,
-
-        /// Thumbnail keyframe index (0-based frame number).
-        #[arg(long)]
-        thumbnail_frame: Option<u32>,
+        /// Key=value metadata pair. Repeatable: `--meta key=value --meta key2=value2`.
+        /// Use `--meta key=` to remove a key (empty value).
+        #[arg(long = "meta", value_name = "KEY=VALUE", number_of_values = 1)]
+        meta: Vec<String>,
 
         /// Remove (clear) the metadata chunk entirely.
-        #[arg(long, conflicts_with_all = ["title", "author", "date", "description", "tags", "pouet_id", "thumbnail_frame"])]
+        #[arg(long, conflicts_with = "meta")]
         clear: bool,
     },
 }

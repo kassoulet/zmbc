@@ -211,7 +211,7 @@ pub fn sort_palette_by_luma_with_map(palette: &[u8; 768]) -> ([u8; 768], [u8; 25
 /// `encode_gop_atomic_video` — picks the cap to cover the
 /// worst-case `keyframe_decompressed + (K − 1) × framebuffer × 4`,
 /// or some smaller bound such as `chunk.len() × 64`).
-fn decompress_inner_zmbv_chunk(
+fn decompress_inner_zmbz_chunk(
     data: &[u8],
     compression: CompressionType,
     max_output: usize,
@@ -457,7 +457,7 @@ impl ZmbzEncoder {
                 0
             };
             let max_output = (1 + palette_overhead + framebuffer).max(framebuffer * 4);
-            raw_frames.push(decompress_inner_zmbv_chunk(
+            raw_frames.push(decompress_inner_zmbz_chunk(
                 chunk,
                 self.compression,
                 max_output,

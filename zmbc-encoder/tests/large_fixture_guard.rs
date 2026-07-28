@@ -49,7 +49,7 @@ impl TestRepo {
     fn new(label: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("zmbv_test_lfg_{label}_{pid}_{n}"));
+        let dir = std::env::temp_dir().join(format!("zmbc_test_lfg_{label}_{pid}_{n}"));
         fs::create_dir_all(&dir).expect("mkdir tempdir");
         Self::init(&dir);
         Self { path: dir }

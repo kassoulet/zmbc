@@ -19,8 +19,8 @@ use std::io::{BufReader, Cursor, Write};
 
 use zmbc_core::{
     chunk::{read_chunk, read_chunk_header, read_chunk_payload, verify_chunk_crc},
-    decompress, read_container_block, AudioCodec, ContainerBlock, ZmbzDecoder, ZmbzError,
-    ZmbzHeader,
+    decompress, read_container_block, AudioCodec, ContainerBlock, ZmbcHeader, ZmbzDecoder,
+    ZmbzError,
 };
 
 use crate::info::{compression_name, emit, pixel_format_name};
@@ -75,7 +75,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
     full_hdr.extend_from_slice(b"ZMBC");
     full_hdr.extend_from_slice(&hdr_content[..zmbc_core::HEADER_SIZE - 4]);
     let header =
-        ZmbzHeader::read(&mut Cursor::new(&full_hdr)).map_err(|e| format!("bad header: {e}"))?;
+        ZmbcHeader::read(&mut Cursor::new(&full_hdr)).map_err(|e| format!("bad header: {e}"))?;
 
     // ── 2. Header summary ────────────────────────────────────────────
     let file_size = reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0);

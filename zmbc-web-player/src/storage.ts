@@ -31,6 +31,9 @@ export interface StoredVideo {
   /** Byte length of the .zmbc blob. */
   fileSize: number;
 
+  /** Visibility: "public" (default), "private", or "unlisted". */
+  visibility: "public" | "private" | "unlisted";
+
   /** Header-derived metadata (may be partial). */
   width: number;
   height: number;
@@ -52,6 +55,7 @@ export interface StoredVideoSummary {
   fileSize: number;
   /** MIME type of the thumbnail blob ("image/png", "image/avif", or ""). */
   thumbnailMime: string;
+  visibility: "public" | "private" | "unlisted";
   width: number;
   height: number;
   frameCount: number;
@@ -139,6 +143,7 @@ export async function listVideos(): Promise<StoredVideoSummary[]> {
           compression: v.compression,
           audioCodec: v.audioCodec,
           thumbnailMime: v.thumbnailMime,
+          visibility: v.visibility ?? "public",
         })
       );
       resolve(summaries);

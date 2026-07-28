@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "zmbv-decoder",
     "zmbc-core",
     "zmbc-encoder",
     "zmbc-player",

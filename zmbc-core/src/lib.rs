@@ -10,7 +10,7 @@
 //! audio stream per GOP) with per-block CRC-32C integrity.
 //! 3. **Footer seek index** ([`footer`]) — optional index + trailer at EOF
 //! for `seek_to_frame` random-access.
-//! 4. **Inner ZMBV codec** ([`decode`] / [`encode`]) — keyframe +
+//! 4. **Inner ZMBZ codec** ([`decode`] / [`encode`]) — keyframe +
 //! motion-vector / per-pixel XOR-delta / raw-block encoding with
 //! FFmpeg-style bw×bh block walks for bpp 8 / 15 / 16 / 32.
 //!
@@ -41,28 +41,27 @@ pub use decode::{
 pub use encode::ZmbzEncoder;
 pub use error::ZmbzError;
 pub use footer::{
-    GopStat, IndexEntry, Trailer, ZmbzIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE,
+    GopStat, IndexEntry, Trailer, ZmbcIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE,
     ZIDX_SENTINEL,
 };
 pub use gop_block::{read_gop_block, GopAudioStream, GopBlock, GopTimeAudio, GopVideoStream};
 pub use header::{
-    AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbzHeader, FIRST_GOP_OFFSET,
+    AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbcHeader, FIRST_GOP_OFFSET,
     FLAG_FOOTER_INDEX_PRESENT, FLAG_HAS_PER_GOP_VARIANTS, FLAG_PER_GOP_AUDIO,
     FLAG_PER_GOP_FRAMERATE, HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3, PAR_SQUARE, VERSION,
 };
 pub use metadata::{
-    read_metadata, write_metadata, Metadata, TAG_AUTHOR, TAG_DATE, TAG_DESCRIPTION, TAG_POUET_ID,
-    TAG_TAGS, TAG_THUMBNAIL, TAG_TITLE,
+    read_metadata, write_metadata, Metadata, TAG_AUTHOR, TAG_DATE, TAG_DESCRIPTION, TAG_TAGS,
+    TAG_THUMBNAIL, TAG_TITLE,
 };
-pub use reader::ZmbzReader;
+pub use reader::ZmbcReader;
 pub use seekable::SeekableZmbcReader;
 
-// ── Renamed exports (ZMBZ → ZMBC) ─────────────────────────────────────────
+// ── Backward-compat aliases ─────────────────────────────────────────────
 
 pub use error::ZmbzError as ZmbcError;
-pub use footer::ZmbzIndex as ZmbcIndex;
-pub use header::ZmbzHeader as ZmbcHeader;
-pub use reader::ZmbzReader as ZmbcReader;
+pub use footer::ZmbcIndex as ZmbzIndex;
+pub use header::ZmbcHeader as ZmbzHeader;
 
 /// Trailer magic for zstd-compressed indexes (same value as FOOTER_MAGIC
 /// in the current format; reserved for future format evolution).

@@ -10,9 +10,9 @@ use crate::chunk::CHUNK_HEADER_SIZE;
 use crate::container_block::{read_container_block, ContainerBlock};
 use crate::decode::{DecodedFrame, ZmbzDecoder};
 use crate::error::ZmbzError;
-use crate::footer::ZmbzIndex;
+use crate::footer::ZmbcIndex;
 use crate::gop_block::{read_gop_block, GopTimeAudio};
-use crate::header::{ZmbzHeader, FIRST_GOP_OFFSET, HEADER_SIZE};
+use crate::header::{ZmbcHeader, FIRST_GOP_OFFSET, HEADER_SIZE};
 
 /// Serialize any `ContainerBlock` back to its canonical wire bytes.
 #[allow(dead_code)]
@@ -31,9 +31,9 @@ fn serialize_container_block_for_crc(
 
 /// Random-access reader for `.zmbc` files.
 pub struct SeekableZmbcReader<R: Read + Seek> {
-    header: ZmbzHeader,
+    header: ZmbcHeader,
     source: BufReader<R>,
-    index: Option<ZmbzIndex>,
+    index: Option<ZmbcIndex>,
     stream_end: u64,
     file_size: u64,
     next_block_index: u64,
@@ -57,7 +57,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         }
         buf.seek(SeekFrom::Start(0))?;
 
-        let chunked = ZmbzHeader::is_chunked(&probe);
+        let chunked = ZmbcHeader::is_chunked(&probe);
 
         let header = if chunked {
             let (name, content) = read_chunk(&mut buf)?;
@@ -67,13 +67,13 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             let mut full = Vec::with_capacity(HEADER_SIZE);
             full.extend_from_slice(&crate::header::MAGIC);
             full.extend_from_slice(&content);
-            ZmbzHeader::read(&mut std::io::Cursor::new(&full))?
+            ZmbcHeader::read(&mut std::io::Cursor::new(&full))?
         } else {
-            ZmbzHeader::read(&mut buf)?
+            ZmbcHeader::read(&mut buf)?
         };
 
         let (index, stream_end) = if header.flags.has_footer_index() {
-            match ZmbzIndex::parse_from_end(&mut buf, 0, file_size) {
+            match ZmbcIndex::parse_from_end(&mut buf, 0, file_size) {
                 Ok(mut idx) => {
                     idx.declared_frames = header.frame_count;
 
@@ -118,12 +118,12 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
     }
 
     /// Borrow the parsed header.
-    pub fn header(&self) -> &ZmbzHeader {
+    pub fn header(&self) -> &ZmbcHeader {
         &self.header
     }
 
     /// Parsed footer index, if present.
-    pub fn index(&self) -> Option<&ZmbzIndex> {
+    pub fn index(&self) -> Option<&ZmbcIndex> {
         self.index.as_ref()
     }
 
@@ -340,8 +340,8 @@ mod tests {
     use crate::header::{AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat};
     use std::io::Cursor;
 
-    fn make_header(width: u16, height: u16, count: u32) -> ZmbzHeader {
-        ZmbzHeader {
+    fn make_header(width: u16, height: u16, count: u32) -> ZmbcHeader {
+        ZmbcHeader {
             width,
             height,
             pixel_format: PixelFormat::Rgb565,

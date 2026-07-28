@@ -5510,6 +5510,8 @@ dependencies = [
  "indicatif",
  "opus",
  "png",
+ "ravif",
+ "rgb",
  "signal-hook",
  "zmbc-core",
  "zstd",
@@ -5524,6 +5526,8 @@ dependencies = [
  "clap",
  "flate2",
  "png",
+ "ravif",
+ "rgb",
  "serde",
  "serde_json",
  "zmbc-core",
@@ -5543,6 +5547,14 @@ dependencies = [
  "ravif",
  "rgb",
  "tempfile",
+ "zmbc-core",
+]
+
+[[package]]
+name = "zmbv-decoder"
+version = "0.1.0"
+dependencies = [
+ "flate2",
  "zmbc-core",
 ]
 

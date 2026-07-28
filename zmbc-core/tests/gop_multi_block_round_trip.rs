@@ -88,13 +88,13 @@ fn build_all_frames() -> Vec<Vec<u8>> {
 fn build_synthetic_zmbc(all_frames: &[Vec<u8>]) -> Vec<u8> {
     use zmbc_core::{
         footer::{IndexEntry, Trailer},
-        header::{AudioCodec, Framerate, HeaderFlags, ZmbzHeader},
+        header::{AudioCodec, Framerate, HeaderFlags, ZmbcHeader},
     };
 
     let mut buf = Vec::new();
 
     // ── 1. Header ──
-    let header = ZmbzHeader {
+    let header = ZmbcHeader {
         width: W,
         height: H,
         pixel_format: PixelFormat::Rgb565,

@@ -434,12 +434,12 @@ impl TestTempDir {
     fn new(prefix: &str) -> Self {
         let pid = std::process::id();
         let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("zmbv_test_{prefix}_{pid}_{counter}"));
-        let keep = std::env::var_os("ZMBV_KEEP_TMP").is_some();
+        let path = std::env::temp_dir().join(format!("zmbc_test_{prefix}_{pid}_{counter}"));
+        let keep = std::env::var_os("ZMBC_KEEP_TMP").is_some();
         std::fs::create_dir_all(&path).expect("create test temp dir");
         if keep {
             eprintln!(
-                "[e2e-lossless] ZMBV_KEEP_TMP=1, keeping temp dir: {}",
+                "[e2e-lossless] ZMBC_KEEP_TMP=1, keeping temp dir: {}",
                 path.display()
             );
         }
@@ -837,7 +837,7 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path, bits_per_sample: u8) -> Vec<u8> {
     use std::io::Cursor;
     use zmbc_core::{ContainerBlock, SeekableZmbcReader, ZmbcReader};
 
-    let header_and_blocks: (zmbc_core::ZmbzHeader, Vec<zmbc_core::ContainerBlock>) =
+    let header_and_blocks: (zmbc_core::ZmbcHeader, Vec<zmbc_core::ContainerBlock>) =
         match std::fs::File::open(zmbc_path) {
             Ok(f) => match SeekableZmbcReader::new(f) {
                 Ok(mut reader) => {
@@ -938,7 +938,7 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path, bits_per_sample: u8) -> Vec<u8> {
 }
 
 /// Walk every ContainerBlock in `.zmbc` and decode to RGBA in frame order.
-fn decode_all_frames(zmbc_path: &Path) -> (zmbc_core::ZmbzHeader, Vec<DecodedFrameMeta>) {
+fn decode_all_frames(zmbc_path: &Path) -> (zmbc_core::ZmbcHeader, Vec<DecodedFrameMeta>) {
     use zmbc_core::{ContainerBlock, SeekableZmbcReader, ZmbzDecoder};
 
     let f = std::fs::File::open(zmbc_path).expect("open .zmbc");
@@ -1709,8 +1709,8 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
         failed.is_empty(),
         "{}/{} frames failed the lossless round-trip:\n{}\n\n\
          Report (always written, even on failure): {}\n\
-         Re-run with ZMBV_KEEP_TMP=1 to keep the .zmbc and clipped .mkv for inspection:\n  \
-         ZMBV_KEEP_TMP=1 cargo test -p zmbc-encoder \\\n  \
+         Re-run with ZMBC_KEEP_TMP=1 to keep the .zmbc and clipped .mkv for inspection:\n  \
+         ZMBC_KEEP_TMP=1 cargo test -p zmbc-encoder \\\n  \
          --test e2e_lossless_round_trip -- --nocapture",
         failed.len(),
         total_frames,

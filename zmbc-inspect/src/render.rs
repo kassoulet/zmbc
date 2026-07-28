@@ -1,4 +1,7 @@
-//! Snapshot rendering — nearest-neighbor upscale + PNG base64 encoding.
+//! Snapshot rendering — nearest-neighbor upscale + image encoding.
+//!
+//! Supports both PNG (lossless) and AVIF (lossy, ~50% smaller for
+//! demoscene content). AVIF encoding is exposed via [`encode_avif_base64`].
 //!
 //! No motion-block overlay (legacy ZMBV-in-AVI support removed).
 
@@ -9,6 +12,19 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 pub fn render_snapshot(rgba: &[u8], width: u16, height: u16, scale: u32) -> Result<String, String> {
     let (buf, out_w, out_h) = upscale_nn(rgba, width as u32, height as u32, scale);
     encode_png_base64(&buf, out_w, out_h)
+}
+
+/// Same as [`render_snapshot`] but encodes as AVIF instead of PNG.
+/// ~50% smaller files at 0.85 quality for palette / flat-colour content.
+#[allow(dead_code)]
+pub fn render_snapshot_avif(
+    rgba: &[u8],
+    width: u16,
+    height: u16,
+    scale: u32,
+) -> Result<String, String> {
+    let (buf, out_w, out_h) = upscale_nn(rgba, width as u32, height as u32, scale);
+    encode_avif_base64(&buf, out_w, out_h)
 }
 
 fn upscale_nn(rgba: &[u8], width: u32, height: u32, scale: u32) -> (Vec<u8>, u32, u32) {
@@ -49,6 +65,32 @@ fn encode_png_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, Str
     Ok(STANDARD.encode(&out))
 }
 
+/// Encode a flat RGBA buffer through [`ravif`] (AVIF) → base64 → `String`
+/// for `<img src="data:image/avif;base64,...">` embedding.
+#[allow(dead_code)]
+fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, String> {
+    use ravif::{Encoder, Img};
+    use rgb::FromSlice;
+
+    let expected = (width as usize) * (height as usize) * 4;
+    if rgba.len() != expected {
+        return Err(format!(
+            "encode_avif_base64: rgba.len()={} != width*height*4={}",
+            rgba.len(),
+            expected
+        ));
+    }
+
+    let img = Img::new(rgba.as_rgba(), width as usize, height as usize);
+    let encoded = Encoder::new()
+        .with_quality(85.0)
+        .with_speed(4)
+        .encode_rgba(img)
+        .map_err(|e| format!("AVIF encode: {e}"))?;
+
+    Ok(STANDARD.encode(&encoded.avif_file))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,5 +101,17 @@ mod tests {
         let b64 = render_snapshot(&rgba, 4, 4, 1).unwrap();
         let bytes = STANDARD.decode(&b64).unwrap();
         assert!(bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn renders_avif_base64() {
+        let rgba = vec![0u8; 4 * 4 * 4];
+        let b64 = render_snapshot_avif(&rgba, 4, 4, 1).unwrap();
+        let bytes = STANDARD.decode(&b64).unwrap();
+        // AVIF files start with the `ftyp` box containing "avif"
+        assert!(
+            bytes.windows(4).any(|w| w == b"avif"),
+            "AVIF output should contain the avif brand"
+        );
     }
 }

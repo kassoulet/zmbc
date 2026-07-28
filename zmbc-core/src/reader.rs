@@ -4,9 +4,9 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use crate::chunk::{read_chunk, CHUNK_HEADER_SIZE};
 use crate::container_block::{read_container_block, ContainerBlock};
 use crate::error::ZmbzError;
-use crate::footer::ZmbzIndex;
+use crate::footer::ZmbcIndex;
 use crate::gop_block::read_gop_block;
-use crate::header::{ZmbzHeader, FIRST_GOP_OFFSET, HEADER_SIZE, MAGIC};
+use crate::header::{ZmbcHeader, FIRST_GOP_OFFSET, HEADER_SIZE, MAGIC};
 
 /// A streaming reader for `.zmbc` files.
 ///
@@ -16,8 +16,8 @@ use crate::header::{ZmbzHeader, FIRST_GOP_OFFSET, HEADER_SIZE, MAGIC};
 /// **Footer-aware:** if the header's `FLAG_FOOTER_INDEX_PRESENT` bit is
 /// set, the reader stops at the start of the Index Array and never reads
 /// the Trailer bytes as a frame block.
-pub struct ZmbzReader<R: Read + Seek> {
-    header: ZmbzHeader,
+pub struct ZmbcReader<R: Read + Seek> {
+    header: ZmbcHeader,
     source: BufReader<R>,
     frame_index: u64,
     bytes_read: u64,
@@ -25,7 +25,7 @@ pub struct ZmbzReader<R: Read + Seek> {
     chunked: bool,
 }
 
-impl<R: Read + Seek> ZmbzReader<R> {
+impl<R: Read + Seek> ZmbcReader<R> {
     /// Construct a new `ZmbcReader` by reading and validating the header from `source`.
     pub fn new(mut source: R) -> Result<Self, ZmbzError> {
         let file_size = source.seek(SeekFrom::End(0))?;
@@ -42,7 +42,7 @@ impl<R: Read + Seek> ZmbzReader<R> {
         }
         buf_reader.seek(SeekFrom::Start(0))?;
 
-        let chunked = ZmbzHeader::is_chunked(&probe);
+        let chunked = ZmbcHeader::is_chunked(&probe);
 
         let header = if chunked {
             let (name, content) = read_chunk(&mut buf_reader)?;
@@ -52,9 +52,9 @@ impl<R: Read + Seek> ZmbzReader<R> {
             let mut full = Vec::with_capacity(HEADER_SIZE);
             full.extend_from_slice(&MAGIC);
             full.extend_from_slice(&content);
-            ZmbzHeader::read(&mut std::io::Cursor::new(&full))?
+            ZmbcHeader::read(&mut std::io::Cursor::new(&full))?
         } else {
-            ZmbzHeader::read(&mut buf_reader)?
+            ZmbcHeader::read(&mut buf_reader)?
         };
 
         let base_offset = if chunked {
@@ -64,7 +64,7 @@ impl<R: Read + Seek> ZmbzReader<R> {
         };
 
         let stream_end = if header.flags.has_footer_index() {
-            match ZmbzIndex::parse_from_end(&mut buf_reader, 0, file_size) {
+            match ZmbcIndex::parse_from_end(&mut buf_reader, 0, file_size) {
                 Ok(idx) => {
                     let end = idx.index_start();
                     buf_reader.seek(SeekFrom::Start(base_offset))?;
@@ -91,7 +91,7 @@ impl<R: Read + Seek> ZmbzReader<R> {
     }
 
     /// Borrow the parsed header.
-    pub fn header(&self) -> &ZmbzHeader {
+    pub fn header(&self) -> &ZmbcHeader {
         &self.header
     }
 
@@ -186,8 +186,8 @@ mod tests {
     use crate::header::{AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat};
     use std::io::Cursor;
 
-    fn sample_header() -> ZmbzHeader {
-        ZmbzHeader {
+    fn sample_header() -> ZmbcHeader {
+        ZmbcHeader {
             width: 320,
             height: 200,
             pixel_format: PixelFormat::Rgb565,
@@ -244,7 +244,7 @@ mod tests {
         let gop2 = build_gop_block(&mut enc, 3, 1);
         gop2.write(&mut buf).unwrap();
 
-        let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
+        let mut reader = ZmbcReader::new(Cursor::new(buf)).unwrap();
         assert_eq!(reader.header().width, 320);
         assert_eq!(reader.header().height, 200);
 
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn empty_file_after_header_returns_no_frames() {
         let mut buf = Vec::new();
-        let h = ZmbzHeader {
+        let h = ZmbcHeader {
             width: 640,
             height: 480,
             pixel_format: PixelFormat::Rgb565,
@@ -282,7 +282,7 @@ mod tests {
             display_aspect_ratio: crate::header::PAR_SQUARE,
         };
         h.write(&mut buf).unwrap();
-        let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
+        let mut reader = ZmbcReader::new(Cursor::new(buf)).unwrap();
         assert!(reader.next_frame().unwrap().is_none());
     }
 
@@ -301,7 +301,7 @@ mod tests {
         let gop = build_gop_block(&mut enc, 1, 0);
         gop.write(&mut buf).unwrap();
 
-        let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
+        let mut reader = ZmbcReader::new(Cursor::new(buf)).unwrap();
         let parsed = reader.next_frame().unwrap().expect("GOP must dispatch");
         match &parsed {
             ContainerBlock::Gop(g) => {
@@ -347,7 +347,7 @@ mod tests {
         .unwrap();
         Trailer::new(index_start, 0).write(&mut buf).unwrap();
 
-        let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
+        let mut reader = ZmbcReader::new(Cursor::new(buf)).unwrap();
         assert!(reader.header().flags.has_footer_index());
 
         let fr1 = reader.next_frame().unwrap().unwrap();
@@ -377,7 +377,7 @@ mod tests {
         let index_start = buf.len() as u64;
         Trailer::new(index_start, 0).write(&mut buf).unwrap();
 
-        let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
+        let mut reader = ZmbcReader::new(Cursor::new(buf)).unwrap();
         assert!(reader.next_frame().unwrap().is_none());
     }
 
@@ -443,7 +443,7 @@ mod tests {
         zidx_content.extend_from_slice(&ZIDX_SENTINEL);
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
 
-        let mut reader = ZmbzReader::new(Cursor::new(buf)).unwrap();
+        let mut reader = ZmbcReader::new(Cursor::new(buf)).unwrap();
         let mut total_frames = 0usize;
         while let Some(block) = reader.next_frame().unwrap() {
             match block {
