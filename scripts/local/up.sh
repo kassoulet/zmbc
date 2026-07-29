@@ -128,10 +128,11 @@ check_prereqs() {
 
     # MinIO Client (optional — works with any S3-compatible store including RustFS)
     # Note: some systems ship GNU Midnight Commander as 'mc'. We verify by
-    # checking whether the MinIO-specific 'alias' subcommand exists.
+    # checking the version string for "MinIO" (Midnight Commander doesn't
+    # mention MinIO in its --version output).
     HAS_MC=false
     if command -v mc &>/dev/null; then
-        if mc alias set --help >/dev/null 2>&1; then
+        if mc --version 2>&1 | grep -qi minio; then
             info "MinIO Client (mc) available — will auto-configure bucket"
             HAS_MC=true
         else
@@ -214,7 +215,7 @@ start_rustfs() {
     local alive=false
     while [ $i -lt $retries ]; do
         local code
-        code=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:${RUSTFS_PORT_API}/" 2>/dev/null || echo "000")
+        code=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:${RUSTFS_PORT_API}/" 2>/dev/null) || code="000"
         if [ "$code" != "000" ]; then
             if [ "$alive" = false ]; then
                 alive=true
@@ -255,7 +256,7 @@ setup_bucket() {
     info "Setting up S3 bucket '${S3_BUCKET}'…"
 
     # Configure mc alias (--api S3v4 required for RustFS)
-    mc alias set local "http://localhost:${RUSTFS_PORT_API}" "$RUSTFS_ACCESS_KEY" "$RUSTFS_SECRET_KEY" --api S3v4 > /dev/null 2>&1
+    mc alias set local "http://localhost:${RUSTFS_PORT_API}" "$RUSTFS_ACCESS_KEY" "$RUSTFS_SECRET_KEY" --api S3v4 > /dev/null 2>&1 || true
 
     # Create bucket (ignore "already exists" error)
     mc mb "local/${S3_BUCKET}" 2>/dev/null || true
