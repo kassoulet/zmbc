@@ -45,8 +45,19 @@ function revokeAllBlobUrls(): void {
 
 // ── Thumbnail helpers ──────────────────────────────────────────────────
 
+/** Maximum number of animated preview frames to decode (capped to reduce
+ *  WASM heap / decode time). 8 frames at ~150 ms each = ~1.2 s loop. */
+const ANIM_PREVIEW_FRAMES = 8;
+
+/** Interval (ms) between animated preview frames. */
+const ANIM_FRAME_MS = 150;
+
 /** Decode a thumbnail from a URL (remote or blob) into a data URL on the
- *  given image element.  Returns parsed ZmbcMetadata if available. */
+ *  given image element.  Returns parsed ZmbcMetadata if available.
+ *
+ *  Also decodes extra frames for a hover preview animation (stored on
+ *  the image element's parent card as `__animFrames`). The animation
+ *  plays on mouseover and stops on mouseleave. */
 async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<ZmbcMetadata | null> {
   try {
     const decoder = new Decoder();
@@ -67,22 +78,79 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
     }
 
     const frameIdx = meta?.thumbnail_keyframe ?? 0;
-
-    const pixels = await decoder.decodeFrame(frameIdx);
-    // Copy out of WASM memory before it's invalidated.
-    const safe = new Uint8Array(pixels);
     const canvas = document.createElement("canvas");
     canvas.width = header.width;
     canvas.height = header.height;
     const ctx = canvas.getContext("2d")!;
-    const imgData = new ImageData(
-      new Uint8ClampedArray(safe.buffer, safe.byteOffset, safe.byteLength),
-      header.width,
-      header.height,
-    );
-    ctx.putImageData(imgData, 0, 0);
-    imgEl.src = canvasToDataURL(canvas);
-    imgEl.classList.remove("placeholder");
+
+    // ── Decode static frame ──
+    {
+      const pixels = await decoder.decodeFrame(frameIdx);
+      const safe = new Uint8Array(pixels);
+      const imgData = new ImageData(
+        new Uint8ClampedArray(safe.buffer, safe.byteOffset, safe.byteLength),
+        header.width,
+        header.height,
+      );
+      ctx.putImageData(imgData, 0, 0);
+      imgEl.src = canvasToDataURL(canvas);
+      imgEl.classList.remove("placeholder");
+    }
+
+    // ── Decode extra frames for hover animation ──
+    const totalFrames = Math.min(decoder.frameCount, ANIM_PREVIEW_FRAMES);
+    if (totalFrames > 1) {
+      const animFrames: string[] = [];
+
+      for (let i = 0; i < totalFrames; i++) {
+        const framePixels = await decoder.decodeFrame(i);
+        const safeFrame = new Uint8Array(framePixels);
+        const frameData = new ImageData(
+          new Uint8ClampedArray(safeFrame.buffer, safeFrame.byteOffset, safeFrame.byteLength),
+          header.width,
+          header.height,
+        );
+        ctx.putImageData(frameData, 0, 0);
+        animFrames.push(canvasToDataURL(canvas));
+      }
+
+      // Store frames on the card element for playback.
+      const card = imgEl.closest(".card") as HTMLElement | null;
+      if (card) {
+        (card as any).__animFrames = animFrames;
+        (card as any).__animTimer = null;
+
+        // Mouseover: start cycling through animated frames.
+        card.addEventListener("mouseenter", () => {
+          const timer = (card as any).__animTimer;
+          if (timer !== null) return; // Already animating.
+          const frames: string[] = (card as any).__animFrames;
+          if (!frames || frames.length < 2) return;
+
+          // Skip past the static frame (index 0) so the first
+          // animated frame is different from the static thumbnail.
+          let idx = 1 % frames.length;
+
+          (card as any).__animTimer = setInterval(() => {
+            imgEl.src = frames[idx];
+            idx = (idx + 1) % frames.length;
+          }, ANIM_FRAME_MS);
+        });
+
+        // Mouseleave: restore static frame, stop cycling.
+        card.addEventListener("mouseleave", () => {
+          const timer = (card as any).__animTimer;
+          if (timer !== null) {
+            clearInterval(timer);
+            (card as any).__animTimer = null;
+          }
+          // Restore static thumbnail.
+          imgEl.src = (card as any).__animFrames[0];
+
+        });
+      }
+    }
+
     return meta;
   } catch {
     return null;
@@ -118,12 +186,21 @@ export function renderBrowse(container: HTMLElement): void {
   _filterState = { query: "", platforms: [], types: [], groups: [], visibility: "public" };
 
   // Stash the cleanup function so the router can call it when
-  // navigating away (prevents blob URL leaks and stops featured auto-advance).
+  // navigating away (prevents blob URL leaks, stops featured auto-advance,
+  // and clears card hover animation timers).
   (container as any).__browseCleanup = () => {
     revokeAllBlobUrls();
     if (_featuredInterval) {
       clearInterval(_featuredInterval);
       _featuredInterval = null;
+    }
+    // Clear any active card hover animation timers.
+    const cards = container.querySelectorAll(".card");
+    for (const card of cards) {
+      const timer = (card as any).__animTimer;
+      if (timer !== null && timer !== undefined) {
+        clearInterval(timer);
+      }
     }
     // Clear any pending status banner auto-hide timers.
     for (const t of _importStatusTimers) clearTimeout(t);

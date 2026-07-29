@@ -277,6 +277,8 @@ body {
   object-fit: cover;
 }
 
+
+
 .card-thumb.placeholder {
   transition: color 0.15s ease;
 }
