@@ -1,9 +1,9 @@
-# ARCHITECTURE — zmbc.stream
+# ARCHITECTURE — ZMBC Video Platform
 
-> The single picture of how the system hangs together. Aimed at engineers
-> onboarding. For the wire-format byte-by-byte details see
-> [`FORMAT.md`](FORMAT.md); for the rules / requirements see
-> For the live point-in-time task list see
+> The single picture of how the system hangs together, using the
+> [`zmbc.stream`](https://zmbc.stream) deployment as an example.
+> Aimed at engineers onboarding. For the wire-format byte-by-byte details
+> see [`FORMAT.md`](FORMAT.md); for the live point-in-time task list see
 > [`ROADMAP.md`](ROADMAP.md); for the external-dependency reference see
 > [`DEPS.md`](DEPS.md); for the project intro see
 > [`README.md`](../README.md).
@@ -14,8 +14,8 @@
 
 The architecture is evolving toward a multi-service deployment with
 several planned additions beyond the current encode + play pipeline.
-The diagram below shows the **target state** — what the system will
-look like once all §A items in the roadmap are implemented:
+The diagram below shows the **target state** for an example deployment
+(using `zmbc.stream` hostnames as a concrete reference):
 
 ```mermaid
 flowchart LR
@@ -96,11 +96,12 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 ![#555](https://placehold.co/12x12/555/555) External.
 
 > **Note on bucket architecture:** The `upload.zmbc.stream` and `media.zmbc.stream`
-> buckets are separate S3 buckets. Uploads land in `upload.zmbc.stream` via
-> presigned POST. A lightweight worker (Cloud Run function or farm endpoint)
-> copies the object to `media.zmbc.stream` on completion, then deletes the
-> upload copy. This keeps the write-facing surface (presigned POST ACL)
-> isolated from the serving surface (public-read ACL).
+> buckets are separate S3 buckets (names reflect the zmbc.stream deployment).
+> Uploads land in `upload.zmbc.stream` via presigned POST. A lightweight
+> worker (Cloud Run function or farm endpoint) copies the object to
+> `media.zmbc.stream` on completion, then deletes the upload copy. This keeps
+> the write-facing surface (presigned POST ACL) isolated from the serving
+> surface (public-read ACL). Downstream deployments can use any bucket names.
 
 | Component | Status | Roadmap ref |
 |---|---|---|
@@ -119,11 +120,13 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 
 ## 1. What we're building, and what we're not
 
-`zmbc.stream` is a **1:1-pixel preservation playback** pipeline permanent for
-demoscene captures (MS-DOS, Amiga, arcade). The architecture decision tree
-starts from one question: **"can this capture round-trip through a standard
-container without losing information?"** When the answer is no (and for
-50.12 Hz / `pal8` / `RGB555` it almost always is), we ship our own.
+This repo provides a **1:1-pixel preservation playback platform** for
+archiving DOSBox, Amiga, and arcade captures. The example deployment at
+`zmbc.stream` shows the system in action with a gallery of demoscene
+captures. The architecture decision tree starts from one question:
+**"can this capture round-trip through a standard container without
+losing information?"** When the answer is no (and for 50.12 Hz / `pal8` /
+`RGB555` it almost always is), we ship our own.
 
 The architecture is intentionally narrow:
 
@@ -424,7 +427,9 @@ worker. The farm writes `.meta.json` sidecar files and a global
 ### 4.2 Web player — browse, watch, encode, studio
 
 The web player (`zmbc-web-player/`) is a Vite + TypeScript shell that
-consumes the `.wasm` decoder. Routes:
+consumes the `.wasm` decoder. In the `zmbc.stream` deployment it serves
+from `https://zmbc.stream`; downstream operators can deploy it at any
+domain. Routes:
 - `#/` — browse grid, reads `catalog.json` from the media server
 - `#/watch?url=...` — playback page with WASM decoder + WebGL renderer
 - `#/encode` — in-browser AVI→ZMBC encoder (Web Worker)
@@ -438,10 +443,9 @@ consumes the `.wasm` decoder. Routes:
 
 ### 4.3 Studio — metadata editing
 
-The studio (`#/studio` route, future `studio.zmbc.stream`) is the place
-where users edit video metadata, search Pouët, pick thumbnails, and save
-`.meta.json` sidecars. It uses the WASM decoder to generate thumbnail
-candidates by decoding 16 evenly-spaced frames client-side.
+The studio (`#/studio` route, future `studio.zmbc.stream` in the
+zmbc.stream deployment) is the place where users edit video metadata,
+search Pouët, pick thumbnails, and save `.meta.json` sidecars.
 
 **Key characteristics:**
 - Queries the Pouët API directly from the browser (client-side,
@@ -453,10 +457,9 @@ candidates by decoding 16 evenly-spaced frames client-side.
 
 ### 4.4 Media — static file storage
 
-The media server (`media.zmbc.stream`, currently a local directory) is
-an S3-compatible object storage bucket (or a simple static file server)
-that hosts `.zmbc` files, `.meta.json` sidecars, thumbnail PNGs, and
-the `catalog.json` index file.
+The media server (serving as `media.zmbc.stream` in the zmbc.stream
+deployment, or any S3-compatible bucket) hosts `.zmbc` files,
+`.meta.json` sidecars, thumbnail PNGs, and the `catalog.json` index file.
 
 **Key characteristics:**
 - Requires `Range` request support for streaming
