@@ -86,7 +86,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 5 active open + 1 deferred post-1.0
+**Status:** 7 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -240,26 +240,69 @@ central SSO (OAuth 2.0 Authorization Code flow) — into the web player.
 Enables users to log in with their pouët.net credentials and perform
 authorised actions (upload, edit metadata, comment).
 
+**Two-phase plan:**
+
+**Phase 0 — Mock JWT token (ship first, develop locally):**
+Build the entire auth UI shell and auth-gate infrastructure using a mock
+JWT before touching any SceneID OAuth endpoints. This lets us develop and
+test all auth-dependent UI (login button, session UI, upload/studio gates)
+without needing OAuth client registration or internet access.
+
+- Add a lightweight JWT utility module (`zmbc-web-player/src/auth.ts`):
+  - `generateMockToken(payload)` — creates a signed JWT using a local
+    secret key (HMAC-SHA256, hardcoded dev key). Payload includes
+    `sub`, `name`, `preferred_username`, `email`, `picture`, `iat`, `exp`
+  - `verifyToken(token)` — validates the JWT signature and expiry,
+    returns decoded payload or null
+  - `getCurrentUser()` — reads token from sessionStorage, verifies,
+    returns user object `{ id, name, username, email, avatar }`
+  - `setSession(token)` / `clearSession()` — store/clear in sessionStorage
+- Add a **mock login flow** that simulates the SceneID OAuth redirect:
+  - "Sign in with SceneID (Mock)" button in the header
+  - Clicking it opens a modal/overlay where the user can select a
+    mock identity from a predefined list of test users (admin, editor,
+    viewer) or enter custom display name / username
+  - On confirm, `generateMockToken()` is called, the token is stored
+    in sessionStorage, and the UI updates to show logged-in state
+  - The mock login uses `window.location.hash` instead of a real
+    redirect — no page reload, instant feedback
+- Add **auth-gate wrappers** for routes that require login:
+  - `upload.ts` — check `getCurrentUser()` before allowing upload;
+    show "Sign in to upload" prompt if not authenticated
+  - `studio.ts` — check `getCurrentUser()` before opening metadata
+    editing; show "Sign in to edit metadata" prompt
+  - Header — show user avatar + name dropdown when logged in, or
+    "Sign in" button when logged out
+- Add a **dev-only mock toggle** — gated on `window.location.hostname ===
+  'localhost'` or a `VITE_MOCK_AUTH=true` env var, so the mock UI never
+  appears in production
+- **Tests** — unit tests for JWT utility (generate + verify round-trip,
+  expiry rejection, tampered token rejection); integration tests for
+  auth gate behavior (upload blocked without auth, allowed with auth)
+
+**Phase 1 — Real SceneID OAuth (replace mock):**
+Once the auth shell is tested with mock tokens, swap in the real SceneID
+OAuth flow. The `auth.ts` module's interface stays the same — only the
+`setSession`/`clearSession`/`getCurrentUser` internals change.
+
 **Key endpoints** (standard OAuth 2.0):
 - Authorize: `https://id.scene.org/oauth/authorize/`
 - Token: `https://id.scene.org/oauth/token/`
 - API: `https://id.scene.org/api/3.0/me/` (returns display name, user ID)
 
-**Scope items:**
+**Scope items (Phase 1):**
 1. **OAuth client registration** — contact SceneID admins to register
    zmbc.stream, obtain client ID + secret for the web player domain
-2. **Login button** — "Sign in with SceneID" in the web player header
-   (watch page, studio, upload portal). Redirects to SceneID, handles
-   callback with auth code exchange
-3. **Session management** — store access token in browser session
-   (sessionStorage, not localStorage); auto-refresh on page reload via
-   SceneID's token lifecycle
+2. **Login button** — swap mock modal for real OAuth redirect to
+   `id.scene.org/oauth/authorize/`. Handles callback with auth code
+   exchange (via a small backend proxy or PKCE flow)
+3. **Session management** — store SceneID access token in sessionStorage;
+   auto-refresh on page reload via SceneID's token lifecycle
 4. **Scoped access** — `basic` scope (display name, user ID) for most
-   actions; `user:email` scope requested only for upload/studio
-   operations where pouët.net identity verification matters
-5. **Authorized actions** — gate upload portal and studio metadata
-   editing behind SceneID login. Read-only browse/watch remain public
-6. **UI** — show logged-in user's display name + avatar in header;
+   actions; `user:email` scope for upload/studio where identity matters
+5. **Authorized actions** — reuse auth-gate wrappers from Phase 0;
+   same UX, real SceneID identity
+6. **UI** — show logged-in user's display name + avatar from SceneID;
    logout button clears session
 7. **Documentation** — add SceneID registration steps to CONTRIBUTING.md
    and deploy docs
@@ -271,12 +314,14 @@ pouët.net, demoparty websites, and demoscene tools. Using it means:
 - Pouët metadata edits can be linked to the correct pouët.net user
 - Upload attribution is backed by SceneID's established identity system
 
-**Gating:** (upload portal) needed for upload-gated actions.
-The SceneID login button + session management can ship independently
-on watch/studio pages before the upload gate is wired in.
+**Gating:** Phase 0 has no external dependencies — mock JWT works fully
+locally with `up.sh`. Phase 1 gated on (upload portal) and SceneID
+client registration.
 
-**Scope note:** ~16-24 person-hours for OAuth integration + login UI
-+ session management; +8-12h for gating upload/studio behind auth.
+**Scope note:** ~8-12 person-hours for Phase 0 (JWT module + auth UI +
+gate wrappers + mock login flow + tests). ~16-24 person-hours for Phase 1
+(real OAuth integration + login UI + session management); +8-12h for
+gating upload/studio behind auth.
 
 ### Catalog update after upload — Upstash Redis
 
@@ -324,6 +369,464 @@ catalog regeneration is a no-op without S3 media.
 
 **Scope note:** ~8-12 person-hours for Upstash integration + publish
 + catalog worker; +4-6h for browser-side TTL checks and deployment docs.
+
+### Redis-powered social & analytics features
+
+**Status:** [ ] open — Priority: Medium — Gated on (Upstash Redis
+instance configured with REST URL + token).
+
+Once Upstash Redis is in place for catalog updates, the same
+Redis instance can power a set of lightweight social and analytics features
+that make the site feel alive without adding a full backend database.
+
+All features use Upstash's HTTP/REST API — no persistent TCP connections,
+no server-side daemon needed.
+
+**Feature list:**
+
+1. **Greets (like) button** — Demoscene terminology for "like." SceneID-
+   authenticated users can "greet" a capture. Stored as a Redis Set per video
+   (`greets:{video_id}` — set of user IDs) for dedup + atomic count via
+   `SCARD`. Button shows greet count + toggled state per user.
+   - `SADD greets:{video_id} {user_id}` — add greet (toggle on)
+   - `SREM greets:{video_id} {user_id}` — remove greet (toggle off)
+   - `SCARD greets:{video_id}` — get greet count
+   - `SISMEMBER greets:{video_id} {user_id}` — check if user greeted
+   - Displayed as ❤️ or 👏 or 🖐️ (demoscene hand) button on watch page
+   - Batch-scanned on browse page load: `GREETS_VIDEOS_PER_PAGE=24` keys
+     fetched via `MGET SCARD` pipeline for grid display
+
+2. **Rate limits for upload** — Prevent upload portal abuse without a
+   dedicated auth backend. Redis sliding-window rate limiter per SceneID
+   user:
+   - Key: `ratelimit:upload:{user_id}:{window_timestamp}`
+   - Uses `INCR` + `EXPIRE` (or Lua scripting for atomicity)
+   - Configurable limits: e.g., 10 uploads per hour, 50 per day
+   - HTTP 429 response from the presigned POST proxy if rate exceeded
+   - Limits exposed in upload portal UI ("3 of 10 uploads remaining this
+     hour")
+
+3. **Watchers now** — Real-time "N people watching this" counter displayed
+   on the watch page. Uses a Redis key with a short TTL per video:
+   - Key: `watching:{video_id}` — `INCR` on watch page mount, `DECR` on
+     unmount
+   - TTL refresh on each heartbeat (e.g., 60s TTL, heartbeat every 30s)
+   - Periodic cleanup via key expiration (no explicit GC needed)
+   - Displayed as "N watching now" badge below the video player
+   - Also exposes a global `watching:total` key for "N people watching
+     zmbc.stream right now" in the footer
+
+4. **Trending this week** — Redis sorted set that aggregates engagement
+   signals into a weekly trending score:
+   - Key: `trending:weekly` — `ZINCRBY` on each greet + watch event
+   - Score formula: `weighted_score = (greets × 10) + (watches × 1)`
+   - Weekly decay: a background worker or cron resets the key every
+     Sunday at 00:00 UTC (or uses a composite key `trending:2026-W31`
+     for historical trend data)
+   - `ZREVRANGE trending:weekly 0 19` returns top 20 trending videos
+   - Displayed as a "Trending this week" section on the browse page
+     (between hero and grid, or as a sidebar section)
+
+5. **Save viewed state** — Per-user set of watched video IDs, displayed
+   as a "watched" badge on browse cards and a "Continue watching" section:
+   - Key: `viewed:{user_id}` — Redis Set of `{video_id}` strings
+   - `SADD viewed:{user_id} {video_id}` when user watches ≥50% of video
+   - `SISMEMBER viewed:{user_id} {video_id}` checked on browse card render
+   - `SMEMBERS viewed:{user_id}` for "Continue watching" section
+   - Optionally store watch progress as a Hash:
+     `viewed:progress:{user_id}:{video_id} → { "pct": 75, "updated": "..." }`
+   - Badge on card: ✓ Watched dot or overlay in top-right corner
+   - "Continue watching" section on browse page top, sorted by most recent
+
+**Redis key namespace summary:**
+
+| Feature | Key pattern | Data type | Example |
+|---|---|---|---|
+| Greets | `greets:{video_id}` | Set | `greets:andropolis` → `{"user42", "user99"}` |
+| Rate limit | `ratelimit:upload:{uid}:{window}` | String | `ratelimit:upload:user42:1722300000` → `"3"` |
+| Watchers | `watching:{video_id}` | String | `watching:andropolis` → `"12"` |
+| Trending | `trending:weekly` | Sorted Set | `trending:weekly` → andropolis: 142, xtal: 89 |
+| Viewed | `viewed:{user_id}` | Set | `viewed:user42` → `{"andropolis", "xtal"}` |
+| Progress | `viewed:progress:{uid}:{vid}` | Hash | `viewed:progress:u42:andropolis` → `{pct: 75}` |
+
+**UI considerations:**
+- All Redis-backed features should degrade gracefully if Redis is
+  unreachable (show 0 counts, hide buttons, fall back to static state)
+- Watchers count uses a debounced heartbeat (batch updates, don't fire
+  INCR on every render tick)
+- Greets button should be optimistic UI (toggle instantly, roll back on
+  error)
+- Trending section should cache its ZREVRANGE result in a client-side
+  variable per page load (not re-fetch on every render)
+
+**Gating:** (Upstash Redis catalog update) must be operational
+for the Redis instance + REST URL to exist. Features can ship incrementally
+once Redis is available — greets and watched state can ship together,
+trending and watchers can follow.
+
+**Scope note:** ~4-6 person-hours per feature (greets, rate limit,
+watchers, trending, viewed) = ~20-30h total. Features can be shipped
+independently in any order once Redis is available.
+
+### Upload security — presigned URL hardening + JWT gate
+
+**Status:** [ ] open — Priority: High
+
+Hardening the upload portal's S3 presigned URL flow against abuse. Three
+layers of defence enforced at the backend that generates the presigned POST:
+
+**1. Size constraints embedded in presigned policy**
+
+When the backend generates the presigned POST URL, the policy document must
+include `content-length-range` to reject oversized payloads before they
+reach S3:
+- `["content-length-range", 1, 536870912]` — minimum 1 byte, maximum
+  **500 MB** (well above any reasonable `.zmbc` capture; demoscene/.zmbc
+  are typically 1-50 MB)
+- The 500 MB limit covers worst-case long-play captures with continuous
+  FLAC audio. Reject anything larger at the S3 API layer — no backend
+  processing needed.
+
+**2. Strict MIME type restriction**
+
+The presigned POST policy must include an exact-match condition on
+`Content-Type`:
+- `["eq", "$Content-Type", "application/octet-stream"]` for `.zmbc` files
+- `["eq", "$Content-Type", "image/avif"]` for thumbnail uploads (future)
+- `["eq", "$Content-Type", "application/json"]` for `.meta.json` sidecar
+- The upload portal sends the matching `Content-Type` as a form field in
+  the POST body; S3 enforces the match before accepting the upload
+- This prevents attackers from uploading `.html` / `.js` / `.php` payloads
+  with disguised extensions
+
+**3. Short TTL — presigned URL expires in 5 minutes**
+
+- The presigned POST URL is generated with an expiration of **300 seconds
+  (5 minutes)** from issuance
+- The upload portal must start the upload within this window or request a
+  fresh URL
+- If the user is still filling in metadata or picking a file, the portal
+  shows a "URL expired — click to refresh" button rather than failing
+  silently on submit
+- 5 minutes is long enough for the file upload itself (even 500 MB over a
+  decent connection) but short enough to prevent replay attacks from a
+  leaked URL in browser devtools / HAR captures
+
+**4. JWT-gated presigned URL issuance**
+
+A lightweight backend API (Cloud Run / serverless function) handles all
+presigned URL generation. The frontend never talks to S3 directly for
+write operations:
+
+```
+User → Frontend (upload.ts) → Backend /api/presign-upload → S3 PUT (via presigned POST)
+```
+
+Flow:
+1. User authenticates via SceneID — JWT stored in sessionStorage
+2. User drags a file onto the upload portal
+3. Frontend sends POST to `/api/presign-upload` with:
+   - `Authorization: Bearer <SceneID JWT>`
+   - `{ "fileName": "andropolis.zmbc", "contentType": "application/octet-stream", "fileSize": 12345678 }`
+4. Backend verifies:
+   - JWT signature is valid (using SceneID public key or shared secret)
+   - JWT is not expired
+   - User has permission to upload (SceneID scope check)
+   - Rate limit not exceeded
+5. Backend generates S3 presigned POST with:
+   - Policy conditions: `content-length-range` (1-500 MB), `Content-Type` match
+   - Expiration: 5 minutes from now
+6. Backend returns `{ "uploadUrl": "...", "formFields": { ... }, "expiresIn": 300 }`
+7. Frontend submits the presigned POST to S3 with the file
+
+**Backend implementation options:**
+- **Cloud Run service** (recommended) — small Rust or Node.js service that
+  uses the S3 SDK to generate presigned POST URLs. Stateless, scales to
+  zero, cold-start ~1s. Deployed alongside nginx or as a separate service.
+- **Farm endpoint** — add `/api/presign-upload` to the existing FastAPI farm.
+  Simple since it's already Python with `boto3`-compatible S3 client
+  (`aioboto3` or `s3fs`). Only works if the farm is publicly reachable.
+- **Serverless function** — Vercel Edge Function or AWS Lambda for truly
+  zero-infrastructure presigned URL generation
+
+**Env vars for the backend:**
+
+| Variable | Example | Purpose |
+|---|---|---|
+| `S3_REGION` | `us-east-1` | S3 region |
+| `S3_ACCESS_KEY` | `AKIA...` | S3 access key (write-capable) |
+| `S3_SECRET_KEY` | `...` | S3 secret key |
+| `UPLOAD_BUCKET` | `upload.zmbc.stream` | Bucket to receive uploads |
+| `SCENEID_JWKS_URL` | `https://id.scene.org/.well-known/jwks.json` | SceneID public key for JWT verification |
+| `MAX_UPLOAD_SIZE` | `536870912` | Maximum upload size (500 MB) |
+| `PRESIGNED_URL_TTL` | `300` | Presigned URL lifetime in seconds |
+
+**Gating:** (upload portal frontend) for the API endpoint that the
+frontend calls. (SceneID auth) for the JWT verification and user
+identity. §B.2 (S3 bucket) for the actual S3 endpoint. b (upload
+rate limits) is an optional dependency — rate limiting can ship in a
+second iteration.
+
+**5. Read-only Redis token for static frontend**
+
+The static web player SPA must only use a **read-only Upstash Redis HTTP
+token** when making Redis queries directly from the browser. This prevents
+any frontend-originated data tampering if the token is leaked via browser
+devtools, XSS, or HAR captures.
+
+**Separation of concerns:**
+
+| Token type | Used by | Capabilities | Commands |
+|---|---|---|---|
+| **Read-only** | Static web player (browser) | Read social & catalog data | `GET`, `SCARD`, `SISMEMBER`, `ZREVRANGE`, `SMEMBERS`, `TTL`, `EXISTS` |
+| **Full access** | Backend (farm / Cloud Run) | Write catalog, manage state | `SET`, `SADD`, `INCR`, `PUBLISH`, `EXPIRE`, `ZINCRBY`, `DEL` |
+
+**How it works with Upstash:**
+
+Upstash Redis supports **read-only REST tokens** natively. When creating
+the Upstash Redis database, generate two tokens:
+- **Default token** — full read/write access (store as env var in the
+  backend: `UPSTASH_REDIS_WRITE_TOKEN`)
+- **Read-only token** — restricted to read commands only (store as env
+  var in the web player build: `UPSTASH_REDIS_READ_TOKEN`)
+
+The read-only token is exposed to the browser (e.g., via a global
+`window.__REDIS_READ_TOKEN` set at build time or served from a runtime
+config endpoint). Even if leaked, an attacker can only read data — they
+cannot mutate greets, increment watchers, publish catalog updates, or
+modify any Redis state.
+
+**Scope items:**
+1. **Upstash setup** — during Redis instance creation, generate
+   both a default token and a read-only token. Document both in
+   deploy/README.md with clear warnings about which goes where
+2. **Backend env var** — rename the default Redis token to
+   `UPSTASH_REDIS_WRITE_TOKEN` in the presigned URL backend and
+   catalog worker
+3. **Frontend env var** — add `VITE_UPSTASH_REDIS_READ_TOKEN` to the
+   Vite build. The static app injects `VITE_UPSTASH_REDIS_READ_TOKEN`
+   at build time via `.env` or at runtime via a `/config.js` script
+   served by nginx
+4. **Code audit** — ensure all frontend Redis calls
+   use the read-only token. Write operations (`SADD`, `INCR`, etc.)
+   must never appear in client-side code — they must go through the
+   backend API (presigned URL endpoint for rate limits, or a
+   dedicated reaction API for greets)
+5. **Graceful degradation** — if the read-only token is missing or
+   expired, all Redis-backed features show zeroes/hide gracefully
+   (same as the existing degradation pattern)
+
+**Gating:** (Upstash Redis instance) must exist for the read-only
+token to be available. backend API must be operational to handle
+write operations that the frontend cannot perform directly.
+
+**Scope note:** ~2-3 person-hours for token generation + env var audit
++ frontend injection. The real cost is the backend API for write
+operations (covered in scope). This item is primarily a security
+audit + config change, not a feature build.
+
+**6. Rate-limited greets (likes) at the API level**
+
+The backend API that handles greet toggles (`/api/greet`) must enforce
+per-user rate limiting to prevent bot abuse and vote manipulation.
+Unlike the upload rate limiter which has a high tolerance
+(10 uploads/hour), the greets rate limiter must be much stricter since
+liking is a low-cost, high-frequency action.
+
+**Rate limit rules:**
+
+| Rule | Limit | Rationale |
+|---|---|---|
+| Per-user, per-video | 1 greet toggle per 10 seconds | Prevents rapid toggle spam (un-greet/re-greet) |
+| Per-user, global | 60 greet actions per hour | Prevents bulk scripted greeting of many videos |
+| Per-video, global | 500 greets per hour | Prevents coordinated vote manipulation on a single capture |
+
+**Implementation (Redis-based, in the backend API):**
+
+All three rules use the same sliding-window Redis pattern as b:
+
+```
+# Per-user, per-video (10s cooldown)
+key: ratelimit:greet:{user_id}:{video_id}
+SET key 1 EX 10 NX  →  if returns OK, allowed; if nil, blocked
+
+# Per-user, global (60/h)
+key: ratelimit:greet:user:{user_id}:{hour_window}
+INCR key, EXPIRE key 3600  →  if value > 60, blocked
+
+# Per-video, global (500/h)
+key: ratelimit:greet:video:{video_id}:{hour_window}
+INCR key, EXPIRE key 3600  →  if value > 500, blocked
+```
+
+**API response on rate limit:**
+
+- HTTP 429 with JSON body:
+  ```json
+  {
+    "error": "rate_limited",
+    "retryAfter": 8,
+    "rule": "per_user_per_video"
+  }
+  ```
+- The frontend displays a brief non-blocking toast: "Slow down! Wait 8s
+  before greeting again"
+- The greet button optimistically toggles (as per a design), but if
+  the 429 comes back, it rolls back to the previous state
+
+**Scope items:**
+1. Add `POST /api/greet` endpoint to the backend API (same service as
+   presigned URL issuer, or a new route on it)
+2. Implement the three rate limit rules in Redis using the write token
+   (the frontend can only read greet counts via the read-only token)
+3. Wire the frontend greet button to call `POST /api/greet` with the
+   SceneID JWT (`Authorization: Bearer`), instead of writing to Redis
+   directly
+4. Implement rollback on 429: optimistic toggle → revert on rate limit
+5. Add rate limit headers to the response (`X-RateLimit-Remaining`,
+   `X-RateLimit-Reset`) for debugging and monitoring
+
+**Gating:** backend API must exist for the greet endpoint to live
+on. (Upstash Redis) for the rate limit counters. (SceneID)
+for authenticated user identity. b rate limit pattern can be reused
+(reduces implementation time).
+
+**Scope note:** ~4-6 person-hours for the greet API endpoint + rate limit
+rules + frontend wiring. Reuses the Redis rate limit pattern from b.
+
+**7. Strict CORS policy — no wildcard on write endpoints**
+
+All backend API endpoints (`/api/presign-upload`, `/api/greet`, etc.) and
+S3 write endpoints must use an explicit origin allowlist, never
+`Access-Control-Allow-Origin: *`.
+
+- **Cloud Run (backend API):** set `Access-Control-Allow-Origin:
+  https://zmbc.stream` (plus `http://localhost:5173` for dev). Reject
+  all other origins with a 403 or omit CORS headers so the browser blocks
+  the cross-origin request.
+- **OVH S3 / RustFS (upload bucket):** the CORS configuration on the
+  `upload.zmbc.stream` bucket must list the exact allowed origins, not `*`.
+  Update the bucket CORS XML (already in deploy docs) from
+  `<AllowedOrigin>*</AllowedOrigin>` to
+  `<AllowedOrigin>https://zmbc.stream</AllowedOrigin>`.
+- **Preflight handling:** ensure `OPTIONS` requests return the restricted
+  `Access-Control-Allow-Origin` header, not a dynamic echo of the
+  `Origin` request header (which would allow any origin).
+- **Read endpoints** (media bucket, CDN) can keep `*` since they serve
+  public content and the browser's Same-Origin Policy isn't relevant for
+  `<video>` / `<img>` tags. Write endpoints must be locked down.
+
+**Scope items:**
+1. Update Cloud Run backend CORS middleware to check origin against
+   allowlist, return 403 for disallowed origins
+2. Update S3 bucket CORS XML (deploy docs + up.sh) to restrict
+   `upload.zmbc.stream` write operations to `https://zmbc.stream`
+3. Add `http://localhost:5173` to the allowlist for local dev
+4. Document the CORS policy in deploy/README.md with a warning about
+   the security implications of widening it
+
+**Gating:** backend API must exist. §B.2 (S3 bucket) for the
+bucket CORS config. Can be audited and locked down independently once
+the S3 bucket exists.
+
+**Scope note:** ~1-2 person-hours for CORS config changes across Cloud
+Run + S3 + deploy docs. Quick win with high security impact.
+
+**8. OAuth state parameter — prevent CSRF login hijacking**
+
+When redirecting the user to SceneID for OAuth login, the
+`state` parameter in the OAuth authorize request must be a cryptographically
+random, single-use token. This prevents CSRF-based login hijacking where an
+attacker initiates an OAuth flow and tricks the victim into completing it.
+
+**Flow:**
+1. Frontend generates a random 32-byte state value via
+   `crypto.getRandomValues(new Uint8Array(32))`, hex-encodes it
+2. State is stored in sessionStorage keyed as `oauth_state`
+3. Frontend redirects to SceneID: `id.scene.org/oauth/authorize/?state=<state>&...`
+4. SceneID redirects back to `zmbc.stream/callback?state=<returned_state>&code=...`
+5. Frontend compares `returned_state` against `sessionStorage.oauth_state`
+6. If mismatch → abort login, show error, clear state from sessionStorage
+7. If match → proceed with auth code exchange, clear state from sessionStorage
+
+**Additional hardening:**
+- State token expires after 10 minutes (set a timeout on the sessionStorage
+  item). If the user takes longer than 10 minutes to complete the OAuth
+  flow, they need to restart.
+- The state token is single-use: cleared from sessionStorage immediately
+  after verification, so it cannot be replayed.
+- The state token is not derived from user input or any predictable value
+  (timestamp, user ID, etc.) — it's pure cryptographic randomness.
+
+**Scope items:**
+1. Add `generateOAuthState()` to `auth.ts` — uses `crypto.getRandomValues`
+2. Store state in sessionStorage before SceneID redirect
+3. Add state verification in the OAuth callback handler
+4. Add 10-minute expiry with a `setTimeout` cleanup
+5. Unit test: state generates correctly, state verification rejects mismatch
+
+**Gating:** Phase 1 (real SceneID OAuth). The state parameter is a
+standard OAuth 2.0 requirement — it should be implemented as part of the
+Phase 1 OAuth integration, not as a separate item. Listed here for
+visibility.
+
+**Scope note:** ~1-2 person-hours for the state generation + verification
+logic. Essential for OAuth security; skipping it is a high-severity
+vulnerability.
+
+**9. Token storage — sessionStorage or HttpOnly cookie**
+
+The SceneID JWT must be stored in a way that prevents XSS-based token
+theft. Two options, listed in order of preference:
+
+**Option A (recommended): HttpOnly, Secure, SameSite=Strict cookie**
+- After the OAuth callback, the Cloud Run backend sets the JWT in an
+  HttpOnly cookie (`Set-Cookie: session=<jwt>; HttpOnly; Secure;
+  SameSite=Strict; Path=/; Max-Age=86400`)
+- The frontend never touches the JWT directly — it's automatically sent
+  with same-origin requests via the `Cookie` header
+- Pros: invisible to XSS, automatically scoped to `zmbc.stream`, no
+  JavaScript access needed
+- Cons: requires the backend to set the cookie (adds complexity to the
+  OAuth callback handler), doesn't work across subdomains without
+  additional config
+
+**Option B (fallback): sessionStorage**
+- After the OAuth callback, the frontend stores the JWT in sessionStorage
+  (not localStorage!)
+- sessionStorage is cleared when the tab or window is closed — automatic
+  logout on tab close
+- Pros: simple, works entirely client-side, no backend changes needed
+- Cons: vulnerable to XSS (any injected script can read sessionStorage),
+  persists only per-tab (user must re-auth if they open a new tab)
+
+**What to avoid:**
+- **localStorage** — persists until explicitly cleared, survives tab
+  close. A single XSS vulnerability leaks the token permanently until
+  the user clears their browser data.
+- **URL fragments / query parameters** — leaked via Referer header,
+  browser history, server logs
+- **IndexedDB** — same XSS exposure as sessionStorage, with more complex
+  API and no automatic cleanup on tab close
+
+**Scope items:**
+1. Decide on storage strategy (recommended: Option A with Option B as
+   fallback for the mock JWT Phase 0)
+2. For Phase 0 (mock JWT): store in sessionStorage (simple, aligns with
+   the client-side mock auth design)
+3. For Phase 1 (real SceneID): use HttpOnly cookie set by the backend
+   OAuth callback handler
+4. Add a `clearSession()` helper that works for both strategies (clears
+   cookie by setting `Max-Age=0`, or removes sessionStorage key)
+5. Document the storage strategy and its security properties in
+   deploy/README.md and CONTRIBUTING.md
+
+**Gating:** (SceneID auth) — Phase 0 uses sessionStorage (included
+in the existing scope), Phase 1 requires the backend OAuth handler.
+
+**Scope note:** Included in the existing Phase 1 estimate (the OAuth
+callback handler must store the token somehow). The cookie approach adds
+~2-3h to the Phase 1 backend work.
 
 ---
 
