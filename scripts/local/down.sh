@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# down.sh — Teardown local zmbv.tv development infrastructure
+# down.sh — Teardown local zmbc.stream development infrastructure
 #
 # Stops all services started by up.sh:
 #   1. Farm  (kill Python process)
@@ -54,7 +54,7 @@ err()   { echo -e "${RED}[err]${NC}   $*" >&2; }
 # ── Confirmation ────────────────────────────────────────────────────────────
 if [ "$FORCE" != true ]; then
     echo ""
-    warn "This will stop all local zmbv.tv services and optionally clean data."
+    warn "This will stop all local zmbc.stream services and optionally clean data."
     echo ""
     read -rp "Continue? [y/N] " reply
     case "$reply" in

@@ -1,5 +1,5 @@
 /**
- * Theme management for the zmbv.tv web players.
+ * Theme management for the zmbc.stream web players.
  *
  * Single source of truth for the active light/dark mode. Both web
  * packages import from here (§6.11 dedup pattern — no per-package

@@ -1,4 +1,4 @@
-# Roadmap — zmbv.tv
+# Roadmap — zmbc.stream
 
 Forward-looking work for the project, organised by **tier**. The single source
 of truth for both open items and the historical audit trail (the

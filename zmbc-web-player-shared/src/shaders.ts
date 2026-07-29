@@ -1,5 +1,5 @@
 /**
- * WebGL fragment shaders for the zmbv.tv player.
+ * WebGL fragment shaders for the zmbc.stream player.
  */
 
 /** Nearest-neighbor texture sampling — no interpolation, pure pixel edges. */

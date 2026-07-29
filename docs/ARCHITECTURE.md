@@ -1,4 +1,4 @@
-# ARCHITECTURE — zmbv.tv
+# ARCHITECTURE — zmbc.stream
 
 > The single picture of how the system hangs together. Aimed at engineers
 > onboarding. For the wire-format byte-by-byte details see
@@ -119,7 +119,7 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 
 ## 1. What we're building, and what we're not
 
-`zmbv.tv` is a **1:1-pixel preservation playback** pipeline permanent for
+`zmbc.stream` is a **1:1-pixel preservation playback** pipeline permanent for
 demoscene captures (MS-DOS, Amiga, arcade). The architecture decision tree
 starts from one question: **"can this capture round-trip through a standard
 container without losing information?"** When the answer is no (and for

@@ -1,4 +1,4 @@
-# Test Suite — zmbv.tv
+# Test Suite — zmbc.stream
 
 This document catalogues every test in the workspace, the data they use, and
 how to run them. Last updated 2026-07-19.

@@ -1,6 +1,6 @@
 import "./simple-player.css";
 /**
- * zmbv.tv web player — state machine tying the decoder, renderer, and UI.
+ * zmbc.stream web player — state machine tying the decoder, renderer, and UI.
  */
 
 import { setupDropZone } from "zmbc-web-player-shared/dom-helpers";

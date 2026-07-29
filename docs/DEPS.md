@@ -1,4 +1,4 @@
-# External Dependencies — zmbv.tv
+# External Dependencies — zmbc.stream
 
 This file lists every third-party dependency in the project, organized by
 category and linked to its use site. The project deliberately minimizes

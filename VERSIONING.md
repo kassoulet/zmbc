@@ -1,4 +1,4 @@
-# Versioning Policy — zmbv.tv
+# Versioning Policy — zmbc.stream
 
 > Defines how crate versions, wire-format versions, and release tags relate.
 > Status: **pre-1.0, active development**. Adopted at 2026-07-15.

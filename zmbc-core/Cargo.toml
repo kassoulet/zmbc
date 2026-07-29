@@ -3,7 +3,7 @@ name = "zmbc-core"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 edition = "2021"
-description = "Shared core library for the zmbv.tv pipeline — ZMBC format types, header parsing, and frame iteration"
+description = "Shared core library for the zmbc.stream pipeline — ZMBC format types, header parsing, and frame iteration"
 rust-version = "1.97.0"
 
 [features]

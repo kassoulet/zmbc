@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# up.sh — Launch local zmbv.tv development infrastructure
+# up.sh — Launch local zmbc.stream development infrastructure
 #
 # Starts three services:
 #   1. RustFS (S3-compatible object store) → http://localhost:9000
@@ -412,7 +412,7 @@ start_web() {
 # ── Main ────────────────────────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}╔═══════════════════════════════════════════════════╗${NC}"
-echo -e "${GREEN}║    zmbv.tv — Local Dev Infra (RustFS + podman)   ║${NC}"
+echo -e "${GREEN}║    zmbc.stream — Local Dev Infra (RustFS + podman)   ║${NC}"
 echo -e "${GREEN}╚═══════════════════════════════════════════════════╝${NC}"
 echo ""
 

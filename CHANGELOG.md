@@ -1,4 +1,4 @@
-# Changelog — zmbv.tv
+# Changelog — zmbc.stream
 
 All notable changes to this project are documented here.
 
