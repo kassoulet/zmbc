@@ -86,11 +86,11 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 7 active open + 1 deferred post-1.0
+**Status:** 6 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
-record. Pick up any time; and are gated on §B.2 (S3 bucket).
+record. Pick up any time; is gated on §B.2 (S3 bucket).
 
 ### Desktop player: ffmpeg-backed general player (NOT FOR NOW)
 
@@ -164,21 +164,6 @@ tests, and docs.
 `CompressionType::Zlib` from `ZmbzEncoder::new()`. Remove `--mode zlib`,
 `--zlib-level` CLI flags. Remove the encoder's zlib write path.
 Decoder side stays for files.
-
-### Giscus comments on web video gallery
-
-**Status:** [ ] open — Priority: Medium.
-
-Integrate [giscus](https://giscus.app/) — comments via GitHub Discussions —
-into the `zmbc-web-player/` watch view.
-
-**Setup:** Public repo, Discussions enabled, giscus GitHub App installed,
-HTTPS on the web player host. Configure at giscus.app for the
-`data-repo-id`, `data-category-id` mapping parameters.
-
-**Deliverables:** Rendered comment thread under each capture; reactions
-(👍 ❤️ 🎉) without page reload; pure client-side JS; setup documented in
-CONTRIBUTING.md.
 
 ### Studio upload portal + S3 CDN
 
@@ -958,9 +943,7 @@ Four pieces, treated as one entry because they ship together:
 The web player (nginx + Vite-built SPA) proxies media requests to the
 S3 bucket or accesses it directly via CORS presigned URLs.
 
-Cross-references: (upload portal writes to S3); (giscus
-comments only need the web player host to have HTTPS — independent of
-§B.2).
+Cross-references: (upload portal writes to S3).
 
 ## Format Constants Reference
 
