@@ -10,6 +10,116 @@
 
 ---
 
+## 0. Planned ecosystem (future state)
+
+The architecture is evolving toward a multi-service deployment with
+several planned additions beyond the current encode + play pipeline.
+The diagram below shows the **target state** — what the system will
+look like once all §A items in the roadmap are implemented:
+
+```mermaid
+flowchart LR
+    subgraph CLIENTS["Clients"]
+        WEB["Web Player
+zmbc.stream\nbrowse / watch / encode"]
+        STUDIO["Studio
+studio.zmbc.stream\nmetadata edit / upload"]
+        DESKTOP["Desktop Player
+zmbc-player\nnative egui"]
+        FARM["Farm
+farm.local\nencode pipeline"]
+    end
+
+    subgraph AUTH["Authentication"]
+        SCENEID["SceneID
+id.scene.org\nOAuth 2.0 SSO"]
+        JWT["Backend API
+api.zmbc.stream\nJWT verification\npresigned URL issuer\ngreet handler"]
+    end
+
+    subgraph STORAGE["Object Storage"]
+        MEDIA["Media Bucket
+media.zmbc.stream\n.zmbc + thumbnails\n+ catalog.json"]
+        UPLOAD_BUCKET["Upload Bucket
+upload.zmbc.stream\npresigned POST"]
+    end
+
+    subgraph DATA["Data Layer"]
+        REDIS["Upstash Redis
+serverless\ncatalog pub/sub\ngreets · watchers\ntrending · rate limits\nviewed state"]
+    end
+
+    subgraph EXTERNAL["External"]
+        POUET["Pouët API
+api.pouet.net\nmetadata search"]
+        GISCUS["Giscus
+GitHub Discussions\ncomments"]
+    end
+
+    %% Auth flows
+    WEB -->|"OAuth login"| SCENEID
+    STUDIO -->|"OAuth login"| SCENEID
+    WEB -->|"Bearer JWT"| JWT
+    STUDIO -->|"Bearer JWT"| JWT
+    JWT -->|"verify signature"| SCENEID
+
+    %% Upload flow
+    FARM -->|"writes to local disk"| STUDIO
+    STUDIO -->|"presigned POST (JWT)"| JWT
+    JWT -->|"presigned URL (5min)"| STUDIO
+    STUDIO -->|"uploads .zmbc"| UPLOAD_BUCKET
+    UPLOAD_BUCKET -->|"moved to media"| MEDIA
+
+    %% Redis flows
+    JWT -->|"write token"| REDIS
+    WEB -->|"read-only token"| REDIS
+    STUDIO -->|"read-only token"| REDIS
+
+    %% Media serving
+    MEDIA -->|"range requests"| WEB
+    MEDIA -->|"range requests"| DESKTOP
+
+    %% External API
+    STUDIO -->|"CORS"| POUET
+    WEB -->|"giscus widget"| GISCUS
+
+    style CLIENTS fill:#1a1a2e,stroke:#e94560
+    style AUTH fill:#16213e,stroke:#0f3460
+    style STORAGE fill:#0f3460,stroke:#533483
+    style DATA fill:#2d1b69,stroke:#e94560
+    style EXTERNAL fill:#1a1a2e,stroke:#555
+```
+
+**Legend:** Solid lines = current or near-term planned. Dashed lines =
+future (gated on §B.2 S3 bucket, SceneID, Upstash Redis).
+Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
+![#16213e](https://placehold.co/12x12/16213e/16213e) Auth,
+![#0f3460](https://placehold.co/12x12/0f3460/0f3460) Storage,
+![#2d1b69](https://placehold.co/12x12/2d1b69/2d1b69) Data layer,
+![#555](https://placehold.co/12x12/555/555) External.
+
+> **Note on bucket architecture:** The `upload.zmbc.stream` and `media.zmbc.stream`
+> buckets are separate S3 buckets. Uploads land in `upload.zmbc.stream` via
+> presigned POST. A lightweight worker (Cloud Run function or farm endpoint)
+> copies the object to `media.zmbc.stream` on completion, then deletes the
+> upload copy. This keeps the write-facing surface (presigned POST ACL)
+> isolated from the serving surface (public-read ACL).
+
+| Component | Status | Roadmap ref |
+|---|---|---|
+| Web player (browse/watch/encode) | ✅ Shipped | — |
+| Studio (metadata editing) | ✅ Shipped | — |
+| Desktop player | ✅ Shipped | (ideas) |
+| Farm (encode pipeline) | ✅ Shipped | — |
+| Media bucket (S3) | ❌ Blocked | §B.2 |
+| Upload bucket (S3) | ❌ Blocked | §B.2 |
+| SceneID OAuth | 🔜 Planned | |
+| Backend API (JWT gate + presign + greets) | 🔜 Planned | |
+| Upstash Redis (catalog + social) | 🔜 Planned | , |
+| Giscus comments | 💡 Idea | (ideas) |
+
+---
+
 ## 1. What we're building, and what we're not
 
 `zmbv.tv` is a **1:1-pixel preservation playback** pipeline permanent for
@@ -188,6 +298,12 @@ development they can all run locally:
 | **web-player** | `zmbc.stream` | Browse grid, watch page, in-browser encoder, standalone player, studio |
 | **studio** | `studio.zmbc.stream` (future) | Pouët metadata search, edit, thumbnail picker, `.meta.json` save — currently a `#/studio` route in web-player |
 | **media** | `media.zmbc.stream` | Static file server for `.zmbc`, `.meta.json`, thumbnails, `catalog.json` |
+| **auth**
+(planned) | `api.zmbc.stream` | Backend API: JWT verification, presigned URL issuance (`/api/presign-upload`), greet handling (`/api/greet`) |
+| **redis**
+(planned) | Upstash | Serverless Redis: catalog pub/sub, greets set, watchers counter, trending sorted set, rate limits, viewed state |
+
+### Current data flow (today)
 
 ```mermaid
 flowchart LR
@@ -200,7 +316,7 @@ flowchart LR
 + catalog.json"]
     end
 
-    subgraph MEDIA["media.zmbc.stream"]
+    subgraph LOCAL["Local output dir"]
         FILES[".zmbc files
 .meta.json sidecars
 thumbnails
@@ -212,14 +328,81 @@ catalog.json"]
         WATCH["Watch + player"]
         ENCODER["In-browser encoder"]
         STUDIO["Studio (#/studio)
-(metadata edit)"]
+(metadata edit / upload)"]
     end
 
-    FARM -->|"writes .zmbc + .meta.json + thumbnails"| MEDIA
-    MEDIA -->|"serves files"| PLAYER
-    PLAYER -->|"reads .zmbc via range requests"| MEDIA
-    PLAYER -.->|"calls Pouët API
-(client-side, CORS)"| POUET["api.pouet.net"]
+    FARM -->|"writes"| LOCAL
+    LOCAL -->|"operator uploads via #/upload"| STUDIO
+    STUDIO -->|"presigned POST"| S3["S3 Bucket
+(upload.zmbc.stream)"]
+    S3 -->|"serves via range requests"| PLAYER
+    PLAYER -.->|"CORS"| POUET["Pouët API
+api.pouet.net"]
+```
+
+### Planned data flow (with auth + Redis)
+
+```mermaid
+flowchart LR
+    subgraph PLAYER["zmbc.stream (web-player)"]
+        BROWSE["Browse grid"]
+        WATCH["Watch + player"]
+        STUDIO2["Studio (#/studio)
+(metadata edit)"]
+        UPLOAD2["Upload portal
+(#/upload)"]
+    end
+
+    subgraph API["api.zmbc.stream (backend)"]
+        PRESIGN["/api/presign-upload
+JWT-gated"]
+        GREET["/api/greet
+rate-limited"]
+        CATALOG["Catalog worker
+(regenerate.json)"]
+    end
+
+    subgraph S3["S3 Object Storage"]
+        MEDIA["media.zmbc.stream\n.zmbc · thumbnails
+· meta.json · catalog.json"]
+        UPLOAD["upload.zmbc.stream\npresigned POST target"]
+    end
+
+    subgraph REDIS["Upstash Redis"]
+        CAT_PUBSUB["Catalog pub/sub"]
+        GREETS_SET["Greets Set (per video)"]
+        WATCHERS["Watchers counter"]
+        TRENDING["Trending sorted set"]
+        RATELIMIT["Rate limit counters"]
+        VIEWED["Viewed Set (per user)"]
+    end
+
+    subgraph AUTH["SceneID"]
+        SCENEID["id.scene.org\nOAuth 2.0"]
+    end
+
+    %% Auth
+    PLAYER -->|"OAuth redirect"| SCENEID
+    PLAYER -->|"Bearer JWT"| API
+
+    %% Upload
+    UPLOAD2 -->|"POST /api/presign-upload"| PRESIGN
+    PRESIGN -->|"verify JWT"| SCENEID
+    PRESIGN -->|"presigned URL (5min)"| UPLOAD2
+    UPLOAD2 -->|"presigned POST"| UPLOAD
+    UPLOAD --->|"moved"| MEDIA
+
+    %% Redis reads (read-only token)
+    PLAYER -.->|"GET, SCARD, ZREVRANGE"| REDIS
+
+    %% Redis writes (backend token)
+    API -->|"SADD, INCR, PUBLISH"| REDIS
+
+    %% Media serving
+    MEDIA -->|"range requests"| PLAYER
+
+    %% External
+    PLAYER -.->|"CORS"| POUET["Pouët API\napi.pouet.net"]
 ```
 
 ### 4.1 Farm — encode pipeline
