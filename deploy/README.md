@@ -18,8 +18,7 @@ backend, using **podman** and **podman-compose**.
                    ┌──────▼──────────────────┐
                    │  S3-compatible          │
                    │  object store           │
-                   │  (e.g. RustFS, MinIO,   │
-                   │   AWS S3)               │
+                   │  (e.g. RustFS, AWS S3)  │
                    └─────────────────────────┘
                           ▲
                           │ S3 API
@@ -34,7 +33,7 @@ backend, using **podman** and **podman-compose**.
 - **web** — nginx container serving the built web player SPA, proxying media
   requests to the S3-compatible object store
 - **S3-compatible object store** — provides the media bucket. Any S3-compatible
-  backend works: **RustFS** (recommended for local dev), MinIO, AWS S3, etc.
+  backend works: **RustFS** (recommended for local dev), AWS S3, etc.
 - **encode farm** — stays **local** (not containerized); uploads output files
   directly to S3 via the `object_store` crate (Rust subprocess)
 
@@ -63,34 +62,41 @@ The S3 bucket uses these object prefixes:
 ## S3 Bucket Setup (One-Time)
 
 These steps are provider-specific but follow the same pattern for any
-S3-compatible store. Below is a generic example using MinIO Client (`mc`):
+S3-compatible store. Below is a generic example using curl with AWS SigV4:
 
 ```bash
-# 1. Configure mc with your S3 credentials
-mc alias set my-s3 https://s3.REGION.example.com \
-  YOUR_ACCESS_KEY YOUR_SECRET_KEY --api S3v4
+# 1. Configure your S3 credentials
+export AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY
+export AWS_SECRET_ACCESS_KEY=YOUR_SECRET_KEY
 
 # 2. Create bucket
-mc mb my-s3/zmbc
+curl -X PUT \
+  --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  https://s3.REGION.example.com/zmbc
 
 # 3. Set public-read policy
-mc anonymous set download my-s3/zmbc
+curl -X PUT \
+  --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::zmbc/*"}]}' \
+  https://s3.REGION.example.com/zmbc?policy
 
 # 4. Set CORS policy (required for browser access)
-cat > cors.json <<'EOF'
-{
-  "CORSRules": [{
-    "AllowedOrigins": ["*"],
-    "AllowedMethods": ["GET", "HEAD", "PUT", "POST"],
-    "AllowedHeaders": ["*"],
-    "ExposeHeaders": ["Accept-Ranges", "Content-Range", "Content-Length"]
-  }]
-}
-EOF
-mc admin bucket cors import my-s3/zmbc cors.json
+curl -X PUT \
+  --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  -H "Content-Type: application/xml" \
+  -d '<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>POST</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>' \
+  https://s3.REGION.example.com/zmbc?cors
 
 # 5. Upload a test file
-mc cp demo.zmbc my-s3/zmbc/zmbc-tv/
+curl -X PUT \
+  --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  -T demo.zmbc \
+  https://s3.REGION.example.com/zmbc/zmbc-tv/demo.zmbc
 ```
 
 ## Quick Start
@@ -163,9 +169,9 @@ podman-compose up -d
 
 ## Local Dev
 
-For local development without a cloud provider, use either **RustFS** or
-**MinIO** as a drop-in S3 backend. There is also a convenience script that
-starts all services automatically (see below).
+For local development without a cloud provider, use **RustFS** as a
+drop-in S3 backend. There is also a convenience script that starts all
+services automatically (see below).
 
 ### Option 1: RustFS (recommended)
 
@@ -199,21 +205,7 @@ export S3_SECRET_KEY=rustfsadmin
 export S3_REGION=us-east-1
 ```
 
-### Option 2: MinIO
 
-```bash
-# Run MinIO locally
-podman run -d -p 9000:9000 -p 9001:9001 \
-  -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-  minio/minio server /data --console-address ":9001"
-
-# Set env vars for local dev
-export MEDIA_BASE_URL=http://localhost:9000
-export S3_BUCKET=zmbc
-export S3_ACCESS_KEY=minioadmin
-export S3_SECRET_KEY=minioadmin
-export S3_REGION=us-east-1
-```
 
 ### One-command setup (all services)
 
@@ -224,8 +216,8 @@ RustFS, the encode farm, and the webplayer dev server all at once:
 bash scripts/local/up.sh
 ```
 
-This starts everything, creates the S3 bucket automatically (if `mc` is
-installed), and sets all env vars. Press `Ctrl+C` to stop.
+This starts everything, creates the S3 bucket automatically, and sets all
+env vars. Press `Ctrl+C` to stop.
 
 See [`scripts/local/README.md`](../scripts/local/README.md) for details and
 configuration options.

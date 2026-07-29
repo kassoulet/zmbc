@@ -25,8 +25,8 @@ bash scripts/local/down.sh --clean
 
 1. **Pre-flight checks** — verifies podman, python3 + uvicorn, node + npm
 2. **RustFS** — starts an S3-compatible object store container via podman (port
-   9000, console on 9001), creates the `zmbc` bucket, sets public-read + CORS
-   policy using MinIO Client (`mc`)
+   9000, console on 9001), creates the `zmbc` bucket with public-read + CORS
+   policy via the S3 REST API (curl --aws-sigv4)
 3. **Farm** — starts the Python FastAPI encode farm (port 8000) in the background,
    with `S3_ACCESS_KEY`/`S3_SECRET_KEY` pointing at the local RustFS instance
 4. **Web** — starts the Vite dev server (port 5173) in the **foreground** with
@@ -41,8 +41,8 @@ Press `Ctrl+C` to stop everything (runs through the same cleanup).
 | **podman** ≥ 4.x | **Yes** | Container runtime for RustFS |
 | **python3** ≥ 3.10 | **Yes** | Runs the encode farm |
 | **node** ≥ 18 | **Yes** | Runs the Vite dev server |
-| **MinIO Client (`mc`)** | Recommended | Used for automatic bucket setup; without it, you must create the bucket manually |
 | `pip install -r zmbc-encode-farm/requirements.txt` | **Yes** | Installs uvicorn + farm deps |
+| **curl** ≥ 7.75 with SigV4 | **Yes** | Used for automatic S3 bucket setup via `--aws-sigv4` |
 
 ### Configuration (via env vars)
 
@@ -57,16 +57,34 @@ Press `Ctrl+C` to stop everything (runs through the same cleanup).
 | `FARM_CONFIG` | `zmbc-encode-farm/config.yaml` | Farm config path |
 | `WEB_PORT` | `5173` | Vite dev server port |
 
-### Manual bucket setup (without `mc`)
+### Manual bucket setup (without curl --aws-sigv4)
 
-If you don't have the MinIO Client installed, `up.sh` will warn and skip
-automatic bucket creation. After RustFS is running, create the bucket manually:
+If `up.sh` detects that curl doesn't support `--aws-sigv4` (need curl ≥ 7.75),
+it will skip automatic bucket setup. After RustFS is running, you can create
+the bucket manually:
 
 ```bash
-# Install mc: https://min.io/docs/minio/linux/reference/minio-mc.html
-mc alias set local http://localhost:9000 rustfsadmin rustfsadmin --api S3v4
-mc mb local/zmbc
-mc anonymous set download local/zmbc
+# Create bucket
+curl -X PUT \
+  --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "rustfsadmin:rustfsadmin" \
+  http://localhost:9000/zmbc
+
+# Set public-read policy
+curl -X PUT \
+  --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "rustfsadmin:rustfsadmin" \
+  -H "Content-Type: application/json" \
+  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::zmbc/*"}]}' \
+  http://localhost:9000/zmbc?policy
+
+# Set CORS policy
+curl -X PUT \
+  --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "rustfsadmin:rustfsadmin" \
+  -H "Content-Type: application/xml" \
+  -d '<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>POST</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>' \
+  http://localhost:9000/zmbc?cors
 ```
 
 ## Benchmark Scripts

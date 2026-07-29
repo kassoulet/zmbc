@@ -161,12 +161,11 @@ start_rustfs() {
     info "Starting RustFS S3-compatible object store…"
 
     # Create data + logs directories
-    mkdir -p "$RUSTFS_DATA_DIR"/{rustfs0,rustfs1,rustfs2,rustfs3}
+    mkdir -p "$RUSTFS_DATA_DIR"
     mkdir -p "$RUSTFS_LOGS_DIR"
 
     # Set ownership to RustFS container user (UID:GID 10001:10001)
-    # podman's :Z,U flag handles this automatically in rootless mode,
-    # but we also chown as a safety net.
+    # podman's :Z flag handles SELinux relabeling automatically.
     if command -v podman &>/dev/null && podman info 2>/dev/null | grep -q rootless; then
         # Rootless podman: allow the container user to write
         chmod -R 755 "$RUSTFS_DATA_DIR" "$RUSTFS_LOGS_DIR" 2>/dev/null || true
@@ -175,17 +174,15 @@ start_rustfs() {
     # Remove any existing container with the same name
     $CONTAINER_CMD rm -f "$RUSTFS_CONTAINER_NAME" 2>/dev/null || true
 
-    # Run RustFS via podman with :Z,U volume labels for SELinux + user remapping
+    # Run RustFS via podman
+    # NOTE: Single-volume mode (no RUSTFS_VOLUMES) for local dev — RustFS's
+    # erasure-coded multi-volume mode requires distinct physical disks.
     $CONTAINER_CMD run -d --name "$RUSTFS_CONTAINER_NAME" \
         -p "$RUSTFS_PORT_API:9000" \
         -p "$RUSTFS_PORT_CONSOLE:9001" \
         -e "RUSTFS_ACCESS_KEY=$RUSTFS_ACCESS_KEY" \
         -e "RUSTFS_SECRET_KEY=$RUSTFS_SECRET_KEY" \
-        -e "RUSTFS_VOLUMES=/data/rustfs{0..3}" \
-        -v "$RUSTFS_DATA_DIR/rustfs0:/data/rustfs0:Z,U" \
-        -v "$RUSTFS_DATA_DIR/rustfs1:/data/rustfs1:Z,U" \
-        -v "$RUSTFS_DATA_DIR/rustfs2:/data/rustfs2:Z,U" \
-        -v "$RUSTFS_DATA_DIR/rustfs3:/data/rustfs3:Z,U" \
+        -v "$RUSTFS_DATA_DIR:/data:Z,U" \
         -v "$RUSTFS_LOGS_DIR:/app/logs:Z,U" \
         docker.io/rustfs/rustfs:latest \
         > /dev/null
