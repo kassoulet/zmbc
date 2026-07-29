@@ -372,25 +372,32 @@ access keys. CORS policy must allow the web player's origin.
 **Setup steps (one-time):**
 
 ```bash
-# 1. Configure your S3 provider (example with MinIO Client)
-mc alias set my-s3 https://s3.REGION.example.com \
-  $S3_ACCESS_KEY $S3_SECRET_KEY --api S3v4
-mc mb my-s3/zmbc
-mc anonymous set download my-s3/zmbc
+# 1. Create bucket
+curl -X PUT \
+  --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
+  --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
+  "https://s3.REGION.example.com/${S3_BUCKET:-zmbc}"
 
-# 2. Set CORS policy
-cat > cors.json <<EOF
-{
-  "CORSRules": [{
-    "AllowedOrigins": ["*"],
-    "AllowedMethods": ["GET", "HEAD", "PUT", "POST"],
-    "AllowedHeaders": ["*"],
-    "ExposeHeaders": ["Accept-Ranges", "Content-Range", "Content-Length"]
-  }]
-}
-EOF
-mc admin bucket cors import my-s3/zmbc cors.json
+# 2. Set public-read bucket policy
+curl -X PUT \
+  --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
+  --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::'"${S3_BUCKET:-zmbc}"'/*"}]}' \
+  "https://s3.REGION.example.com/${S3_BUCKET:-zmbc}?policy"
 
-# 3. Upload test file
-mc cp demo.zmbc my-s3/zmbc/zmbc-tv/
+# 3. Set CORS policy (required for browser access)
+curl -X PUT \
+  --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
+  --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
+  -H "Content-Type: application/xml" \
+  -d '<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>POST</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>' \
+  "https://s3.REGION.example.com/${S3_BUCKET:-zmbc}?cors"
+
+# 4. Upload test file
+curl -X PUT \
+  --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
+  --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
+  -T demo.zmbc \
+  "https://s3.REGION.example.com/${S3_BUCKET:-zmbc}/zmbc-tv/demo.zmbc"
 ```
