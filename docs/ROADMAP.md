@@ -236,7 +236,7 @@ backend for local dev (e.g. RustFS, MinIO).
 
 ##    §C — Cosmetic / nice-to-have
 
-**Status:** 1 open (§C.2). Last-priority parking lot. Pick up when there's time;
+**Status:** 2 open (§C.2, §C.3). Last-priority parking lot. Pick up when there's time;
 safe to scope down or drop if too-low-value.
 
 ### §C.2 Metadata UX — title/author/date tags + default-screenshot keyframe
@@ -256,6 +256,44 @@ format is shared (`DocumentMetadata` null-separated name=value block before the 
 
 Re-evaluate once a sentence is taken on whether the UX gain is worth the
 schema cost; if not, both items drop together.
+
+### §C.3 Browse card thumbnail animation on hover
+
+**Status:** [ ] open — Priority: Low
+
+Browse cards (`zmbc-web-player-shared/src/thumbnail-grid.ts`) currently
+show a static PNG/AVIF thumbnail image. Enhance with a hover animation
+that briefly plays the source video starting from the thumbnail's keyframe:
+
+1. **Static thumbnail** (current) — keeps the existing thumbnail as the
+   default card image. Loaded from the `.meta.json` sidecar or generated
+   from the index frame.
+2. **Hover animation** — when the user mouses over a card, swap the
+   thumbnail for a short autoplaying clip (a few seconds of playback
+   starting at the keyframe). Uses the WASM decoder to decode a burst of
+   frames from the `.zmbc` file and render them onto a `<canvas>` or
+   inline video element.
+3. **Performance considerations:**
+   - Pre-decode the hover burst in a Web Worker so the first hover is
+     snappy.
+   - Limit each animation to ~2-3 seconds of playback at full framerate
+     (~60-180 frames depending on FPS).
+   - Throttle hover events to avoid excessive decoding when the user
+     rapidly brushes across cards.
+   - Cache decoded frame sequences in memory (IndexedDB as backing store
+     for large bursts).
+   - Fall back to static image if WASM decoder is not loaded yet.
+4. **Optional:** Crossfade transition between static image and first
+   animation frame for a polished feel.
+
+**Inspiration:** pouët.net's browse grid uses click-to-play, but many
+modern demoscene/video galleries (Vimeo grid view, YouTube search
+results) animate on hover. This brings the browse page closer to that
+UX standard.
+
+**Scope note:** ~8-16 person-hours for basic implementation (Web Worker
++ canvas swap + hover throttle). Crossfade + IndexedDB caching are
+stretch goals (+4-8h).
 
 ---
 
