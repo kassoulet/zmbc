@@ -516,7 +516,16 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
  "zmbc-core",
+ "zmbv-decoder",
  "zstd",
+]
+
+[[package]]
+name = "zmbv-decoder"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "zmbc-core",
 ]
 
 [[package]]
