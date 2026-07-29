@@ -1,9 +1,7 @@
 /**
  * Browse view — landing page that lists available captures as cards.
  *
- * Draws from two sources:
- *  1. Remote entries listed in `manifest.json`
- *  2. Local entries stored in IndexedDB (added via encode page or drag-drop)
+ * Draws from `manifest.json` entries served by the CMS.
  *
  * Features: text search, category filters (platform, type, group),
  * active filter chips, result count.
@@ -12,41 +10,15 @@
 import { navigate } from "./router";
 import { loadManifest, ManifestEntry } from "./manifest";
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
-import { setupDropZone } from "zmbc-web-player-shared/dom-helpers";
+
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { canvasToDataURL } from "zmbc-web-player-shared/image-format";
 import { pixelFormatShortLabel } from "zmbc-web-player-shared/format-helpers";
-import {
-  listVideos,
-  getVideoUrl,
-  removeVideo,
-  addVideo,
-  StoredVideoSummary,
-} from "./storage";
 import {
   getBrowsePreferences,
   saveBrowsePreferences,
   hasWatched,
 } from "zmbc-web-player-shared/user-preferences";
-
-/** Track all blob URLs created by this module so they can be revoked
- *  when the browse view is torn down. */
-let _activeBlobUrls: string[] = [];
-
-function trackBlobUrl(url: string): void {
-  _activeBlobUrls.push(url);
-}
-
-function untrackBlobUrl(url: string): void {
-  _activeBlobUrls = _activeBlobUrls.filter((u) => u !== url);
-}
-
-function revokeAllBlobUrls(): void {
-  for (const url of _activeBlobUrls) {
-    URL.revokeObjectURL(url);
-  }
-  _activeBlobUrls = [];
-}
 
 // ── Thumbnail helpers ──────────────────────────────────────────────────
 
@@ -162,15 +134,6 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
   }
 }
 
-/** Generate a thumbnail for a local stored-video card by decoding
- *  frame 0 from the .zmbc blob URL. */
-async function loadLocalThumbnail(
-  imgEl: HTMLImageElement,
-  blobUrl: string,
-): Promise<void> {
-  await loadThumbnail(blobUrl, imgEl);
-}
-
 // ── Filter state ───────────────────────────────────────────────────────
 
 interface FilterState {
@@ -186,8 +149,6 @@ let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [
 // ── Render ─────────────────────────────────────────────────────────────
 
 export function renderBrowse(container: HTMLElement): void {
-  // Clean up any blob URLs from a previous browse render.
-  revokeAllBlobUrls();
   // Restore saved filter preferences, falling back to defaults.
   const savedPrefs = getBrowsePreferences();
   _filterState = {
@@ -204,7 +165,6 @@ export function renderBrowse(container: HTMLElement): void {
   // navigating away (prevents blob URL leaks, stops featured auto-advance,
   // and clears card hover animation timers).
   (container as any).__browseCleanup = () => {
-    revokeAllBlobUrls();
     if (_featuredInterval) {
       clearInterval(_featuredInterval);
       _featuredInterval = null;
@@ -217,10 +177,6 @@ export function renderBrowse(container: HTMLElement): void {
         clearInterval(timer);
       }
     }
-    // Clear any pending status banner auto-hide timers.
-    for (const t of _importStatusTimers) clearTimeout(t);
-    _importStatusTimers = [];
-    hideImportStatus();
   };
 
   container.innerHTML = `
@@ -241,23 +197,6 @@ export function renderBrowse(container: HTMLElement): void {
         </div>
         <p class="tagline">Lossless video streaming</p>
       </header>
-
-      <div class="browse-import" id="browse-import">
-        <div class="drop-zone-mini" id="browse-drop">
-          <span class="drop-icon-mini">⬇</span>
-          <span>Drop <code>.zmbc</code> or <code>.avi</code> files here to add to collection</span>
-          <input type="file" id="browse-file-input" accept=".zmbc,.avi" multiple
-                 class="file-input" aria-label="Import .zmbc or .avi files" />
-        </div>
-        <!-- Status banner + progress bar for AVI transcoding -->
-        <div id="browse-import-status" class="browse-import-status" hidden></div>
-        <div id="browse-import-progress" class="browse-import-progress" hidden>
-          <div class="browse-import-progress-track">
-            <div class="browse-import-progress-fill" id="browse-import-progress-fill"></div>
-          </div>
-          <span class="browse-import-progress-pct" id="browse-import-progress-pct">0%</span>
-        </div>
-      </div>
 
       <!-- ── Featured hero section ── -->
       <div class="featured-section" id="featured-section"></div>
@@ -319,25 +258,18 @@ export function renderBrowse(container: HTMLElement): void {
 
   const grid = document.getElementById("grid")!;
   const featuredContainer = document.getElementById("featured-section");
-  bindImport(container);
 
-  Promise.all([
-    loadManifest().catch(() => ({ version: 1, entries: [] as ManifestEntry[], title: undefined, description: undefined })),
-    listVideos().catch(() => [] as StoredVideoSummary[]),
-  ])
-    .then(([manifest, localVideos]) => {
+  loadManifest()
+    .then((manifest) => {
       applyHeader(manifest.title, manifest.description);
 
       // Separate featured entries.
       const featuredEntries = manifest.entries.filter((e) => e.featured);
 
       // Build all cards (visibility filtering happens in applyFilters).
-      const allEntries: { card: HTMLElement; entry: ManifestEntry | StoredVideoSummary }[] = [];
+      const allEntries: { card: HTMLElement; entry: ManifestEntry }[] = [];
       for (const entry of manifest.entries) {
         allEntries.push({ card: makeManifestCard(entry), entry });
-      }
-      for (const video of localVideos) {
-        allEntries.push({ card: makeLocalCard(video), entry: video });
       }
 
       if (allEntries.length === 0) {
@@ -633,7 +565,7 @@ function bindFilters(grid: HTMLElement): void {
 }
 
 function applyFilters(grid: HTMLElement): void {
-  const allEntries: { card: HTMLElement; entry: ManifestEntry | StoredVideoSummary }[] =
+  const allEntries: { card: HTMLElement; entry: ManifestEntry }[] =
     (grid as any).__allEntries || [];
 
   // Persist current filter state to localStorage.
@@ -866,93 +798,8 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
   return card;
 }
 
-function makeLocalCard(video: StoredVideoSummary): HTMLElement {
-  const card = document.createElement("div");
-  card.className = "card local";
-  card.setAttribute("role", "button");
-  card.tabIndex = 0;
-
-  const thumbHtml = `<div class="card-thumb placeholder">▶</div>`;
-
-  card.innerHTML =
-    cardInnerHtml(video, thumbHtml) +
-    `<button class="card-delete" title="Remove from collection" aria-label="Remove ${escapeHtml(video.title)}">✕</button>`;
-
-  // Edit button overlay (added after blob URL resolves below)
-  const editBtn = document.createElement("button");
-  editBtn.className = "card-edit";
-  editBtn.title = "Edit metadata";
-  editBtn.setAttribute("aria-label", `Edit metadata for ${escapeHtml(video.title)}`);
-  editBtn.textContent = "✏️";
-  editBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    // Navigate to studio with blob URL
-    const blobUrl = (card as any).__blobUrl as string | undefined;
-    if (blobUrl) {
-      navigate(`/studio?url=${encodeURIComponent(blobUrl)}`);
-    }
-  });
-  card.appendChild(editBtn);
-
-  // Generate a blob URL for this local video.
-  getVideoUrl(video.id).then((blobUrl) => {
-    if (!blobUrl) {
-      // IndexedDB read failed — mark the card as broken.
-      card.classList.add("card-error");
-      card.setAttribute("role", "presentation");
-      card.removeAttribute("tabIndex");
-      return;
-    }
-    // Store the blob URL for later cleanup.
-    (card as any).__blobUrl = blobUrl;
-    trackBlobUrl(blobUrl);
-
-    // Lazy-load thumbnail.
-    const imgEl = card.querySelector(".card-thumb") as HTMLImageElement | null;
-    if (imgEl?.classList.contains("placeholder")) {
-      loadLocalThumbnail(imgEl, blobUrl).catch(() => {});
-    }
-
-    const open = () => navigate(`/watch?url=${encodeURIComponent(blobUrl)}`);
-    bindCardClick(card, open);
-  });
-
-  // Delete button — revoke blob URL on removal.
-  const deleteBtn = card.querySelector(".card-delete") as HTMLButtonElement | null;
-  if (deleteBtn) {
-    deleteBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const blobUrl = (card as any).__blobUrl as string | undefined;
-      if (blobUrl) {
-        URL.revokeObjectURL(blobUrl);
-        untrackBlobUrl(blobUrl);
-      }
-      removeVideo(video.id).then(() => {
-        card.remove();
-        // Remove from all entries store.
-        const grid = document.getElementById("grid");
-        if (grid) {
-          const allEntries = (grid as any).__allEntries as any[] || [];
-          const idx = allEntries.findIndex((e: any) => e.entry === video);
-          if (idx !== -1) allEntries.splice(idx, 1);
-          // Update count.
-          const total = allEntries.length;
-          const visible = allEntries.filter((e: any) => !e.card.classList.contains("filter-hidden")).length;
-          updateCount(total, visible);
-        }
-        // If no cards remain, show empty state.
-        if (grid && grid.querySelectorAll(".card:not(.filter-hidden)").length === 0) {
-          grid.innerHTML = renderEmpty();
-        }
-      }).catch(() => {});
-    });
-  }
-
-  return card;
-}
-
 function cardInnerHtml(
-  entry: ManifestEntry | StoredVideoSummary,
+  entry: ManifestEntry,
   thumbHtml: string,
 ): string {
   const me = entry as ManifestEntry;
@@ -1006,276 +853,6 @@ function bindCardClick(card: HTMLElement, handler: () => void): void {
       handler();
     }
   });
-}
-
-// ── Import .zmbc files ─────────────────────────────────────────────────
-
-function bindImport(container: HTMLElement): void {
-  const dropZone = document.getElementById("browse-drop")!;
-  const fileInput = document.getElementById("browse-file-input") as HTMLInputElement;
-
-  setupDropZone(dropZone, {
-    onDrop: (files) => {
-      if (files) importFiles(files, container);
-    },
-  });
-  dropZone.addEventListener("click", () => fileInput.click());
-  fileInput.addEventListener("change", () => {
-    if (fileInput.files) importFiles(fileInput.files, container);
-    fileInput.value = "";
-  });
-}
-
-async function importFiles(fileList: FileList, container: HTMLElement): Promise<void> {
-  const grid = document.getElementById("grid")!;
-  // Remove empty state if present.
-  if (grid.querySelector(".empty")) {
-    grid.innerHTML = "";
-  }
-
-  for (const file of fileList) {
-    const ext = file.name.split(".").pop()?.toLowerCase() || "";
-
-    if (ext === "avi") {
-      await transcodeAndImportAvi(file);
-      continue;
-    }
-
-    if (ext !== "zmbc") continue;
-
-    const blob = new Blob([file], { type: "application/octet-stream" });
-    const baseName = file.name.replace(/\.zmbc$/i, "");
-
-    // Extract metadata by decoding the header.
-    let meta: {
-      width: number; height: number; frameCount: number;
-      framerateNum: number; framerateDen: number;
-      pixelFormat: number; compression: number; audioCodec: number;
-    } | null = null;
-
-    try {
-      const blobUrl = URL.createObjectURL(blob);
-      const decoder = new Decoder();
-      const header = await decoder.loadStreaming(blobUrl);
-      URL.revokeObjectURL(blobUrl);
-      meta = {
-        width: header.width,
-        height: header.height,
-        frameCount: decoder.frameCount,
-        framerateNum: header.framerate_num,
-        framerateDen: header.framerate_den,
-        pixelFormat: header.pixel_format,
-        compression: header.compression,
-        audioCodec: header.audio_codec,
-      };
-    } catch {
-      // Proceed without metadata if header can't be read.
-    }
-
-    try {
-      const summary = await addVideo({
-        title: baseName,
-        description: "",
-        tags: [],
-        zmbcBlob: blob,
-        thumbnailBlob: null,
-        thumbnailMime: "",
-        fileSize: blob.size,
-        width: meta?.width ?? 0,
-        height: meta?.height ?? 0,
-        frameCount: meta?.frameCount ?? 0,
-        framerateNum: meta?.framerateNum ?? 1,
-        framerateDen: meta?.framerateDen ?? 1,
-        pixelFormat: meta?.pixelFormat ?? 0,
-        compression: meta?.compression ?? 0,
-        audioCodec: meta?.audioCodec ?? 0,
-        visibility: "public",
-      });
-
-      const card = makeLocalCard(summary);
-
-      // Add to the all-entries store.
-      const allEntries = (grid as any).__allEntries as any[] || [];
-      allEntries.push({ card, entry: summary });
-
-      grid.appendChild(card);
-    } catch (err) {
-      console.error(`Failed to save "${file.name}" to collection:`, err);
-      // Continue with remaining files.
-    }
-  }
-}
-
-// ── AVI transcode & import ────────────────────────────────────────────
-
-/** Keep track of status banner auto-hide timers so they can be cleared on route change. */
-let _importStatusTimers: ReturnType<typeof setTimeout>[] = [];
-
-function showImportStatus(html: string, className: string = "info", progressPct?: number): void {
-  const el = document.getElementById("browse-import-status");
-  if (!el) return;
-  el.innerHTML = html;
-  el.className = `browse-import-status ${className}`;
-  el.hidden = false;
-
-  // Update progress bar if a percentage is provided (and status is "progress").
-  const progressFill = document.getElementById("browse-import-progress-fill");
-  const progressPctEl = document.getElementById("browse-import-progress-pct");
-  const progressWrap = document.getElementById("browse-import-progress");
-  if (progressFill && progressPctEl && progressWrap) {
-    if (className === "progress" && progressPct !== undefined) {
-      progressWrap.hidden = false;
-      progressFill.style.width = `${Math.round(progressPct * 100)}%`;
-      progressPctEl.textContent = `${Math.round(progressPct * 100)}%`;
-    } else {
-      progressWrap.hidden = true;
-      progressFill.style.width = "0%";
-    }
-  }
-}
-
-function hideImportStatus(): void {
-  const el = document.getElementById("browse-import-status");
-  if (el) {
-    el.hidden = true;
-    el.innerHTML = "";
-  }
-  const progressWrap = document.getElementById("browse-import-progress");
-  if (progressWrap) {
-    progressWrap.hidden = true;
-  }
-}
-
-/**
- * Transcode an .avi file to .zmbc and add it to the local collection.
- * Uses the same encode-worker.ts Web Worker as the Encode page.
- */
-async function transcodeAndImportAvi(file: File): Promise<void> {
-  const grid = document.getElementById("grid")!;
-
-  const baseName = file.name.replace(/\.avi$/i, "");
-  showImportStatus(
-    `<span class="browse-import-spinner"></span> Transcoding <strong>${escapeHtml(file.name)}</strong>…`,
-    "progress",
-    0,  // Start progress bar at 0%
-  );
-
-  try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-
-    // Encode via worker (same worker the encode page uses).
-    const zmbcBytes = await new Promise<Uint8Array>((resolve, reject) => {
-      const worker = new Worker(
-        new URL("./encode-worker.ts", import.meta.url),
-        { type: "module" },
-      );
-
-      worker.onmessage = (e) => {
-        const msg = e.data;
-        switch (msg.type) {
-          case "progress":
-            // Update the progress bar with per-GOP progress.
-            showImportStatus(
-              `<span class="browse-import-spinner"></span> Transcoding <strong>${escapeHtml(file.name)}</strong>…`,
-              "progress",
-              msg.progress,
-            );
-            break;
-          case "result":
-            resolve(msg.zmbcBytes as Uint8Array);
-            break;
-          case "error":
-            reject(new Error(msg.message || "Transcode failed"));
-            break;
-        }
-        worker.terminate();
-      };
-
-      worker.onerror = (err) => {
-        reject(new Error(err.message || "Worker error"));
-        worker.terminate();
-      };
-
-      worker.postMessage({
-        type: "encode",
-        aviBytes: bytes,
-        compressionMode: 1, // zstd
-        zstdLevel: 19,
-        gopSize: 256,
-      });
-    });
-
-    showImportStatus(
-      `<span class="browse-import-check">✓</span> Saving <strong>${escapeHtml(baseName)}</strong> to collection…`,
-      "progress",
-    );
-
-    // Save to local collection.
-    const blob = new Blob([zmbcBytes as BlobPart], { type: "application/octet-stream" });
-
-    let meta: {
-      width: number; height: number; frameCount: number;
-      framerateNum: number; framerateDen: number;
-      pixelFormat: number; compression: number; audioCodec: number;
-    } | null = null;
-
-    try {
-      const blobUrl = URL.createObjectURL(blob);
-      const decoder = new Decoder();
-      const header = await decoder.loadStreaming(blobUrl);
-      URL.revokeObjectURL(blobUrl);
-      meta = {
-        width: header.width,
-        height: header.height,
-        frameCount: decoder.frameCount,
-        framerateNum: header.framerate_num,
-        framerateDen: header.framerate_den,
-        pixelFormat: header.pixel_format,
-        compression: header.compression,
-        audioCodec: header.audio_codec,
-      };
-    } catch {
-      // Proceed without metadata if header can't be read.
-    }
-
-    const summary = await addVideo({
-      title: baseName,
-      description: "",
-      tags: [],
-      zmbcBlob: blob,
-      thumbnailBlob: null,
-      thumbnailMime: "",
-      fileSize: blob.size,
-      width: meta?.width ?? 0,
-      height: meta?.height ?? 0,
-      frameCount: meta?.frameCount ?? 0,
-      framerateNum: meta?.framerateNum ?? 1,
-      framerateDen: meta?.framerateDen ?? 1,
-      pixelFormat: meta?.pixelFormat ?? 0,
-      compression: meta?.compression ?? 0,        audioCodec: meta?.audioCodec ?? 0,
-        visibility: "public",
-      });
-
-    // Add card to grid.
-    const card = makeLocalCard(summary);
-    const allEntries = (grid as any).__allEntries as any[] || [];
-    allEntries.push({ card, entry: summary });
-    grid.appendChild(card);
-
-    showImportStatus(
-      `✓ Transcoded <strong>${escapeHtml(file.name)}</strong> → <strong>${escapeHtml(baseName)}.zmbc</strong> and saved to collection.`,
-      "success",
-    );
-
-    // Auto-hide the status after a few seconds. Timer gets cleared on route change.
-    _importStatusTimers.push(setTimeout(hideImportStatus, 5000));
-  } catch (e: any) {
-    showImportStatus(
-      `✗ Failed to transcode <strong>${escapeHtml(file.name)}</strong>: ${escapeHtml(e.message || "Unknown error")}`,
-      "error",
-    );
-    _importStatusTimers.push(setTimeout(hideImportStatus, 8000));
-  }
 }
 
 // ── Metadata enhancement ───────────────────────────────────────────────
@@ -1354,7 +931,7 @@ function renderEmpty(): string {
   return `
     <div class="empty">
       <p>Your collection is empty.</p>
-      <p>Drop <code>.zmbc</code> files above, or <a href="#/encode">encode an AVI</a> to get started.</p>
+      <p><a href="#/encode">Encode an AVI</a> or <a href="#/upload">upload a <code>.zmbc</code> file</a> to get started.</p>
     </div>
   `;
 }

@@ -3,9 +3,7 @@
  *
  * Route: `#/upload`
  *
- * Uploads .zmbc files to an S3-compatible object store via presigned POST
- * when a server endpoint is configured, or falls back to the local
- * IndexedDB collection.
+ * Uploads .zmbc files to an S3-compatible object store via presigned POST.
  *
  * Config (set before page load):
  *   window.ZMBC_S3_UPLOAD_URL    — presigned POST endpoint
@@ -17,7 +15,6 @@ import { TIMEOUT_S3_PRESIGNED } from "zmbc-web-player-shared/timeouts";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
-import { addVideo } from "./storage";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-web-encoder";
@@ -32,10 +29,8 @@ interface UploadState {
   frameCount: number;
   uploading: boolean;
   progress: number;          // 0–1
-  uploadMode: "s3" | "local";
   result: "idle" | "done" | "error";
   resultMessage: string;
-  savedVideoId: string | null;
   /** CDN/media URL for S3 uploads — used to redirect to studio after upload. */
   mediaUrl: string | null;
   // ── AVI transcode state ──
@@ -68,10 +63,8 @@ const DEFAULT_STATE: UploadState = {
   frameCount: 0,
   uploading: false,
   progress: 0,
-  uploadMode: window.ZMBC_S3_UPLOAD_URL ? "s3" : "local",
   result: "idle",
   resultMessage: "",
-  savedVideoId: null,
   mediaUrl: null,
   aviMeta: null,
   encoding: false,
@@ -117,9 +110,6 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   document.getElementById("upload-back")!.addEventListener("click", () => {
     navigate("/");
   });
-
-  // Mode toggle
-  bindModeToggle();
 
   // Drop zone
   const dropZone = document.getElementById("upload-drop-zone")!;
@@ -195,13 +185,12 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.encodeProgress = 0;
     state.result = "idle";
     state.progress = 0;
-    state.savedVideoId = null;
     state.mediaUrl = null;
     updateUI();
     statusEl.textContent = "Drop a .zmbc or .avi file to begin";
     document.getElementById("upload-progress-section")!.hidden = true;
     document.getElementById("upload-result-section")!.hidden = true;
-    document.getElementById("upload-mode-section")!.classList.remove("dimmed");
+
   };
 
   document.getElementById("upload-change-btn")!.addEventListener("click", resetToIdle);
@@ -209,11 +198,11 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
 
   // Open actions
   document.getElementById("upload-open-watch")!.addEventListener("click", () => {
-    const url = state.mediaUrl || (state.savedVideoId ? `local:${state.savedVideoId}` : null);
+    const url = state.mediaUrl;
     if (url) navigate(`/watch?url=${encodeURIComponent(url)}`);
   });
   document.getElementById("upload-open-studio")!.addEventListener("click", () => {
-    const url = state.mediaUrl || (state.savedVideoId ? `local:${state.savedVideoId}` : null);
+    const url = state.mediaUrl;
     if (url) {
       navigate(`/studio?url=${encodeURIComponent(url)}`);
     } else if (state.file) {
@@ -232,7 +221,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     encoderNotice.innerHTML =
       "⚠ AVI-to-ZMBC transcoding is not available (encoder WASM not loaded). " +
       "You can still upload .zmbc files.";
-    document.getElementById("upload-mode-section")!.after(encoderNotice);
+    document.getElementById("upload-content")!.appendChild(encoderNotice);
   }
 
   statusEl.textContent = "Drop a .zmbc or .avi file to begin";
@@ -252,7 +241,7 @@ const TEMPLATE = `
 
   <div class="upload-content">
     <div class="upload-tagline">
-      Upload your .zmbc captures — or .avi files to transcode — to the media server or save them locally.
+      Upload your .zmbc captures — or .avi files to transcode — to the media server.
     </div>
 
     <!-- ── Drop Zone ── -->
@@ -301,22 +290,7 @@ const TEMPLATE = `
       </div>
     </div>
 
-    <!-- ── Mode Toggle ── -->
-    <div id="upload-mode-section" class="upload-mode-section">
-      <div class="upload-mode-toggle">
-        <span class="upload-mode-label">Upload to</span>
-        <button id="upload-mode-s3" class="upload-mode-btn active" data-mode="s3">
-          ☁ S3 / Media Server
-        </button>
-        <button id="upload-mode-local" class="upload-mode-btn" data-mode="local">
-          💾 Local Collection
-        </button>
-      </div>
-      <p id="upload-mode-note" class="upload-mode-note">
-        Uploads to your S3-compatible media storage. Configure via
-        <code>ZMBC_S3_UPLOAD_URL</code>.
-      </p>
-    </div>
+
 
     <!-- ── File Info ── -->
     <div id="upload-file-info" class="upload-file-info" hidden>
@@ -374,39 +348,6 @@ const TEMPLATE = `
   </div>
 </div>
 `;
-
-// ── Mode Toggle ────────────────────────────────────────────────────────
-
-function bindModeToggle(): void {
-  const s3Btn = document.getElementById("upload-mode-s3")!;
-  const localBtn = document.getElementById("upload-mode-local")!;
-  const note = document.getElementById("upload-mode-note")!;
-
-  const updateMode = (mode: "s3" | "local") => {
-    state.uploadMode = mode;
-    s3Btn.classList.toggle("active", mode === "s3");
-    localBtn.classList.toggle("active", mode === "local");
-
-    if (mode === "s3") {
-      const bucket = window.ZMBC_S3_UPLOAD_BUCKET || "media server";
-      note.innerHTML = `Uploads to <strong>${escapeHtml(bucket)}</strong> via presigned POST.`;
-      if (!window.ZMBC_S3_UPLOAD_URL) {
-        note.innerHTML +=
-          ' <span class="upload-mode-warning">⚠ Not configured — set <code>ZMBC_S3_UPLOAD_URL</code>.</span>';
-      }
-    } else {
-      note.textContent = "Saved to your browser's local collection (IndexedDB). Accessible from the browse view.";
-    }
-  };
-
-  s3Btn.addEventListener("click", () => updateMode("s3"));
-  localBtn.addEventListener("click", () => updateMode("local"));
-
-  // Set initial mode based on config
-  if (!window.ZMBC_S3_UPLOAD_URL) {
-    updateMode("local");
-  }
-}
 
 // ── File Handling ──────────────────────────────────────────────────────
 
@@ -635,7 +576,7 @@ function startAviTranscode(): void {
     compression: state.compressionMode === 1 ? "zstd" : "zlib",
     zstdLevel: state.zstdLevel,
     gopSize: state.gopSize,
-    uploadMode: state.uploadMode,
+
   });
 
   state.encoding = true;
@@ -837,26 +778,18 @@ async function startUpload(): Promise<void> {
 
   const progressSection = document.getElementById("upload-progress-section")!;
   const resultSection = document.getElementById("upload-result-section")!;
-  const actions = document.getElementById("upload-actions")!;
-  const modeSection = document.getElementById("upload-mode-section")!;
   const dropZone = document.getElementById("upload-drop-zone")!;
   const startBtn = document.getElementById("upload-start-btn") as HTMLButtonElement;
   const changeBtn = document.getElementById("upload-change-btn") as HTMLButtonElement;
 
   dropZone.classList.add("uploading");
-  actions.hidden = true;
-  modeSection.classList.add("dimmed");
   startBtn.disabled = true;
   changeBtn.disabled = true;
   progressSection.hidden = false;
   resultSection.hidden = true;
 
   try {
-    if (state.uploadMode === "s3") {
-      await uploadToS3();
-    } else {
-      await saveToLocal();
-    }
+    await uploadToS3();
 
     state.result = "done";
     showResult(true);
@@ -999,63 +932,6 @@ async function uploadToS3(): Promise<void> {
   }, 1800);
 }
 
-// ── Local Save (Fallback / Alternative) ────────────────────────────────
-
-async function saveToLocal(): Promise<void> {
-  const baseName = (state.file?.name || "untitled").replace(/\.zmbc$/i, "");
-  const fileSizeKB = (state.bytes!.length / 1024).toFixed(0);
-  console.log(`[upload] Saving to local: "${baseName}.zmbc" (${fileSizeKB} KB)`);
-
-  updateProgress(0.1, "Saving to local collection…");
-
-  const h = state.header;
-
-  const payload = {
-    title: baseName,
-    description: "",
-    tags: [] as string[],
-    zmbcBlob: new Blob([state.bytes!.buffer as ArrayBuffer], { type: "application/octet-stream" }),
-    thumbnailBlob: null,
-    thumbnailMime: "",
-    fileSize: state.bytes!.length,
-    width: h?.width ?? 0,
-    height: h?.height ?? 0,
-    frameCount: state.frameCount,
-    framerateNum: h?.framerate_num ?? 0,
-    framerateDen: h?.framerate_den ?? 1,
-    pixelFormat: h?.pixel_format ?? 0x20,
-    compression: h?.compression ?? 1,
-    audioCodec: h?.audio_codec ?? 0,
-    visibility: "public" as const,
-  };
-
-  // Fall back to AVI metadata when .zmbc header isn't available
-  // (shouldn't happen for encoded bytes, but be defensive)
-  if (!state.header && state.aviMeta) {
-    payload.width = state.aviMeta.width;
-    payload.height = state.aviMeta.height;
-    payload.frameCount = state.aviMeta.frame_count;
-    payload.framerateNum = state.aviMeta.fps_num;
-    payload.framerateDen = state.aviMeta.fps_den;
-    payload.compression = state.compressionMode;
-    payload.audioCodec = state.aviMeta.has_audio ? 1 : 0;
-  }
-
-  if (!state.header && !state.aviMeta) {
-    console.error("[upload] Cannot save: no metadata available");
-    throw new Error("Cannot save to local collection: no metadata available.");
-  }
-
-  updateProgress(0.5, "Writing to IndexedDB…");
-  console.log("[upload] Writing to IndexedDB…");
-  const video = await addVideo(payload);
-
-  state.savedVideoId = video.id;
-  console.log(`[upload] Saved to local: video.id=${video.id}`);
-
-  updateProgress(1.0, "Saved to local collection!");
-}
-
 // ── Progress Updates ───────────────────────────────────────────────────
 
 function updateProgress(pct: number, text: string): void {
@@ -1081,7 +957,6 @@ function showResult(success: boolean): void {
   const resultDetail = document.getElementById("upload-result-detail")!;
   const resultActions = document.getElementById("upload-result-actions")!;
   const errorActions = document.getElementById("upload-error-actions")!;
-  const modeSection = document.getElementById("upload-mode-section")!;
 
   setTimeout(() => {
     progressSection.hidden = true;
@@ -1091,18 +966,8 @@ function showResult(success: boolean): void {
       resultCard.className = "upload-result-card success";
       resultIcon.textContent = "✓";
       resultIcon.className = "upload-result-icon success";
-
-      const mode = state.uploadMode === "s3" ? "uploaded to media server" : "saved to local collection";
       resultTitle.textContent = "Upload complete!";
-
-      let detail = `${escapeHtml(state.file?.name || "")} ${mode}.`;
-      if (state.uploadMode === "local" && state.savedVideoId) {
-        detail += " You can now watch it, edit metadata, or browse your collection.";
-      } else if (state.uploadMode === "s3") {
-        detail += " Redirecting to studio for metadata editing…";
-      }
-      resultDetail.innerHTML = detail;
-
+      resultDetail.innerHTML = `${escapeHtml(state.file?.name || "")} uploaded to media server. Redirecting to studio for metadata editing…`;
       resultActions.hidden = false;
       errorActions.hidden = true;
     } else {
@@ -1111,12 +976,9 @@ function showResult(success: boolean): void {
       resultIcon.className = "upload-result-icon error";
       resultTitle.textContent = "Upload failed";
       resultDetail.textContent = state.resultMessage;
-
       resultActions.hidden = true;
       errorActions.hidden = false;
     }
-
-    modeSection.classList.remove("dimmed");
   }, 300);
 }
 
