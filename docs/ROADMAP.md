@@ -1,4 +1,4 @@
-# Roadmap — zmbc.stream
+# Roadmap — ZMBC Video Platform
 
 Forward-looking work for the project, organised by **tier**. The single source
 of truth for both open items and the historical audit trail (the
