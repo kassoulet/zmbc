@@ -136,6 +136,7 @@ const TEMPLATE = `
   <header class="watch-header">
     <button id="encode-back" class="back-btn">← Back</button>
     <span class="watch-title">ZMBC Encoder</span>
+    <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
   </header>
 
   <div class="encode-content">

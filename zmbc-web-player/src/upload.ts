@@ -247,6 +247,7 @@ const TEMPLATE = `
     <span class="logo-3d">ZMBC</span>
     <span class="logo-sub">zmbc.stream</span>
     <span class="watch-title">Upload Portal</span>
+    <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
   </header>
 
   <div class="upload-content">

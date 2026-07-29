@@ -178,6 +178,7 @@ const TEMPLATE = `
     <span id="studio-status" class="studio-status">Loading…</span>
     <nav class="studio-nav">
       <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
+      <a href="#/about" class="nav-link">ℹ️ About</a>
     </nav>
   </header>
 

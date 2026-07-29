@@ -221,6 +221,7 @@ export function renderBrowse(container: HTMLElement): void {
             <a href="#/encode" class="nav-link">⚡ Encode</a>
             <a href="#/studio" class="nav-link">✏️ Studio</a>
             <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
+            <a href="#/about" class="nav-link">ℹ️ About</a>
           </nav>
         </div>
         <p class="tagline">Lossless video streaming</p>

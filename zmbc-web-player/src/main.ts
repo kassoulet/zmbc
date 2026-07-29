@@ -15,6 +15,7 @@ import { renderStudio } from "./studio";
 import { renderUpload } from "./upload";
 import { Player } from "./simple-player";
 import { renderStress } from "./stress";
+import { renderAbout } from "./about";
 import { toggleTheme, getCurrentTheme, onThemeChange } from "zmbc-web-player-shared/theme";
 
 /** Track the active simple-player instance for cleanup on route change. */
@@ -98,6 +99,7 @@ router.onRoute((path, query) => {
   if ((root as any).__uploadCleanup) (root as any).__uploadCleanup();
   if ((root as any).__studioCleanup) (root as any).__studioCleanup();
   if ((root as any).__watchCleanup) (root as any).__watchCleanup();
+  if ((root as any).__aboutCleanup) (root as any).__aboutCleanup();
   root.innerHTML = "";
   root.className = "";
   if (path === "/watch") {
@@ -133,6 +135,9 @@ router.onRoute((path, query) => {
     renderStress(root).catch((e) => {
       root.innerHTML = `<div class="stress"><div class="stress-error">Error: ${e.message}</div></div>`;
     });
+  } else if (path === "/about") {
+    root.classList.add("about");
+    renderAbout(root);
   } else if (path === "/player") {
     renderSimplePlayer();
   } else {
