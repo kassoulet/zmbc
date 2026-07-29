@@ -31,6 +31,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-07-29 | — | Cargo.toml dependency path fix (`../../`→`../`) for `zmbc-encoder-wasm`; WASM encoder rebuilt (dev+release); E2E verification: `test_demo.avi` (320×240, 10 frames) and `minimal.avi` (4×1, pal8) encoded & play back in browser; vitest 131/131, cargo test ~380/380, clippy clean. |
 | 2026-07-28 | §9.4 | Naming audit — ZmbzHeader/ZmbzIndex → ZmbcHeader/ZmbcIndex; ZMBV_KEEP_TMP → ZMBC_KEEP_TMP; zmbv_* prefixes → zmbc_*; doc sweep. |
 | 2026-07-28 | §C.3 | AVIF for thumbnails/screenshots — browser canvas, desktop player, Rust reports, farm. All shipped. |
 | 2026-07-28 | | Studio upload + AVI→ZMBC transcode-on-upload & browse AVI drop zone (formerly ). |
