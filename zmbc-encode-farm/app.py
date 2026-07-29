@@ -5,7 +5,8 @@ import re
 import signal
 import time
 import typing as t
-import sqlite3
+import urllib.parse
+import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1152,103 +1153,12 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
 
 # ── Metadata worker ───────────────────────────────────────────────────────
 
-# ── Local Pouët SQLite database ────────────────────────────────────────
-# Inlined from scripts/local/lookup-metadata.py (removed 2026-07-23).
-# Rewritten to use a local SQLite dump instead of the HTTP API.
+# ── Pouët API client ────────────────────────────────────────────────────
+# Calls api.pouet.net directly. No local database caching.
 
-POUET_DB_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "..", "pouet", "dump", "pouet.sqlite",
-)
-
-
-class PouetDB:
-    """Read-only wrapper around the Pouët production SQLite database.
-
-    Creates a fresh connection per call — safe for multi-threaded access
-    since the DB is read-only and in WAL mode.
-    """
-
-    def __init__(self, db_path: str = POUET_DB_PATH):
-        self._db_path = db_path
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
-
-    def _fts_query(self, name: str) -> str:
-        """Build an FTS5 query from a free-form name string."""
-        tokens = [w.strip() for w in name.lower().split() if w.strip()]
-        if not tokens:
-            return ""
-        return " OR ".join(f'"{t}"*' for t in tokens)
-
-    def search(self, name: str, max_results: int = 30) -> list[dict]:
-        """Search productions by name using FTS5 + LIKE fallback."""
-        conn = self._connect()
-        try:
-            seen: set[int] = set()
-            rows: list[dict] = []
-
-            # 1) FTS5 prefix search (fast, ranked by relevance)
-            fts_q = self._fts_query(name)
-            if fts_q:
-                try:
-                    cur = conn.execute(
-                        """SELECT p.* FROM productions p
-                           JOIN productions_fts fts ON p.id = fts.rowid
-                           WHERE productions_fts MATCH ?
-                           ORDER BY rank
-                           LIMIT ?""",
-                        (fts_q, max_results),
-                    )
-                    for r in cur.fetchall():
-                        row = dict(r)
-                        seen.add(row["id"])
-                        rows.append(row)
-                except sqlite3.OperationalError:
-                    pass  # FTS5 may not be available; fall through to LIKE
-
-            # 2) LIKE fallback/expansion for broader results
-            if len(rows) < max_results:
-                like = f"%{name.lower().strip()}%"
-                cur = conn.execute(
-                    "SELECT * FROM productions WHERE LOWER(name) LIKE ? ORDER BY name LIMIT ?",
-                    (like, max_results),
-                )
-                for r in cur.fetchall():
-                    row = dict(r)
-                    if row["id"] not in seen:
-                        seen.add(row["id"])
-                        rows.append(row)
-
-            return rows[:max_results]
-        finally:
-            conn.close()
-
-    def fetch_by_id(self, pouet_id: int) -> dict | None:
-        """Fetch a single production by Pouët ID."""
-        conn = self._connect()
-        try:
-            cur = conn.execute(
-                "SELECT * FROM productions WHERE id = ?", (pouet_id,)
-            )
-            row = cur.fetchone()
-            return dict(row) if row else None
-        finally:
-            conn.close()
-
-
-# Module-level singleton so worker threads share the same path
-_POUET_DB: PouetDB | None = None
-
-
-def _get_pouet_db() -> PouetDB:
-    global _POUET_DB
-    if _POUET_DB is None:
-        _POUET_DB = PouetDB()
-    return _POUET_DB
+POUET_SEARCH_URL = "https://api.pouet.net/v1/search/prod/"
+POUET_PROD_URL = "https://api.pouet.net/v1/prod/"
+POUET_API_TIMEOUT = 15
 
 
 # Capture-session suffix pattern: _NN or _NNN or _NNNN at end of stem
@@ -1308,64 +1218,39 @@ def extract_production_name(filename: str) -> str:
     return name.title()
 
 
-def _row_to_api_prod(row: dict) -> dict:
-    """Convert a SQLite row dict to the format expected by _simplify_production.
+def _search_pouet_api(name: str, max_results: int = 10) -> list[tuple[dict, float]]:
+    """Search Pouët HTTP API and return candidates scoring above threshold.
 
-    The SQLite table stores parsed/renamed fields (e.g. release_date vs
-    releaseDate, groups_json vs groups). This function reconstructs a dict
-    that matches the original Pouët API response format so
-    _simplify_production() can process it unchanged.
+    Calls the public api.pouet.net search endpoint. Runs synchronously
+    (call via asyncio.to_thread for async contexts). Rate-limit friendly:
+    at most one request per scan cycle.
     """
-    # Parse JSON fields back to their original types
-    groups = []
-    if row.get("groups_json"):
-        try:
-            groups = json_lib.loads(row["groups_json"])
-        except (json_lib.JSONDecodeError, TypeError):
-            groups = []
+    url = f"{POUET_SEARCH_URL}?q={urllib.parse.quote(name)}"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "zmbv-encode-farm/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=POUET_API_TIMEOUT) as resp:
+            data = json_lib.loads(resp.read())
+    except Exception:
+        return []
 
-    platforms = {}
-    if row.get("platforms_json"):
-        try:
-            platforms = json_lib.loads(row["platforms_json"])
-        except (json_lib.JSONDecodeError, TypeError):
-            platforms = {}
-
-    return {
-        "name": row.get("name", ""),
-        "id": str(row.get("id", 0)),
-        "type": row.get("type", ""),
-        "groups": groups,
-        "platforms": platforms,
-        "releaseDate": row.get("release_date", ""),
-        "addedDate": row.get("added_date", ""),
-        "download": row.get("download", ""),
-        "screenshot": row.get("screenshot", ""),
-        "voteavg": str(row.get("vote_avg", 0)),
-        "popularity": row.get("popularity", 0),
-        "party": {"name": row.get("party_name", "")} if row.get("party_name") else {},
-        "compo": {"name": row.get("compo_name", "")} if row.get("compo_name") else {},
-        "rank": row.get("rank"),
-    }
-
-
-def _search_candidates(name: str, max_results: int = 10) -> list[tuple[dict, float]]:
-    """Search local Pouët DB and return candidates scoring above threshold."""
-    pouet_db = _get_pouet_db()
-    results = pouet_db.search(name, max_results=max_results * 3)
-
+    results = data.get("results") or []
     scored: list[tuple[float, dict]] = []
-    for row in results:
-        prod_name = row.get("name", "")
+
+    for item in results:
+        prod = item.get("prod", item)
+        prod_name = prod.get("name", "")
         score = _name_similarity(name, prod_name)
         if score >= 0.3:
-            prod = _row_to_api_prod(row)
-            scored.append((score, prod))
+            simplified = _simplify_production(prod)
+            scored.append((score, simplified))
 
     if not scored:
         return []
     scored.sort(key=lambda x: (-x[0], _type_priority(x[1].get("type", ""))))
-    return [(_simplify_production(p), s) for s, p in scored[:max_results]]
+    return scored[:max_results]
 
 
 def _raw_to_display(raw: str) -> str:
@@ -1470,9 +1355,11 @@ def _simplify_production(prod: dict) -> dict:
 
 
 def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
-    """Fetch candidates from local Pouët DB (runs synchronously, call in thread pool).
+    """Fetch candidates from Pouët HTTP API (runs synchronously, call in thread pool).
 
-    No API rate-limiting needed — queries are local SQLite.
+    Calls the public api.pouet.net search endpoint directly. Uses the
+    primary production name and fallback names derived from the filename
+    stem to find candidates.
     """
     all_candidates: list[tuple[dict, float]] = []
     seen_ids: set[int] = set()
@@ -1483,16 +1370,18 @@ def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
             seen_ids.add(pid)
             all_candidates.append((meta, score))
 
-    # Search primary name (no delay — local DB)
-    for meta, score in _search_candidates(prod_name):
+    # Search primary name via HTTP API
+    for meta, score in _search_pouet_api(prod_name):
         _add(meta, score)
 
-    # Search fallback names for more candidates
+    # Search fallback names for more candidates.
+    # Small inter-request delay to avoid rate-limiting on the Pouët API.
     fallbacks = _generate_fallback_names(stem)
     for fb in fallbacks:
         if fb == prod_name:
             continue
-        for meta, score in _search_candidates(fb):
+        time.sleep(0.1)
+        for meta, score in _search_pouet_api(fb):
             _add(meta, score + 0.05)
 
     # Sort by score descending, then type priority
@@ -1501,13 +1390,18 @@ def _fetch_pouet_candidates(stem: str, prod_name: str) -> list[dict]:
 
 
 def _fetch_pouet_by_id(pouet_id: int) -> dict | None:
-    """Fetch a specific Pouët production by ID from local SQLite DB."""
-    pouet_db = _get_pouet_db()
-    row = pouet_db.fetch_by_id(pouet_id)
-    if row:
-        prod = _row_to_api_prod(row)
-        return _simplify_production(prod)
-    return None
+    """Fetch a specific Pouët production by ID from the HTTP API."""
+    url = f"{POUET_PROD_URL}{pouet_id}/"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "zmbv-encode-farm/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=POUET_API_TIMEOUT) as resp:
+            prod = json_lib.loads(resp.read())
+    except Exception:
+        return None
+    return _simplify_production(prod)
 
 
 async def metadata_worker_loop(
