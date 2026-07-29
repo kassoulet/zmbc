@@ -11,7 +11,7 @@
 #
 # Sub-batches with ≥2 members are passed as `--from-video a b …`
 # to `zmbc-encoder pack -o <output[-spec]>.zmbc`.
-# Pass `--zlib` for legacy zlib compression; default is zstd.
+# Pass `--zlib` for zlib compression; default is zstd.
 # Sub-batches of size 1 are SKIPPED — a single-input concat is
 # byte-identical to a single-input encode and writing
 # `<family>-concat-<solo>.zmbc` would be misleading.
@@ -24,7 +24,7 @@
 # Usage:
 #   scripts/zmbc-concat.sh                    # default families (astral drift no stuff)
 #   scripts/zmbc-concat.sh --families astral  # subset
-#   scripts/zmbc-concat.sh --zlib             # legacy zlib
+#   scripts/zmbc-concat.sh --zlib             # zlib
 #   scripts/zmbc-concat.sh                     # zstd (default)
 #   scripts/zmbc-concat.sh --opus-bitrate 96 # override opus bitrate (default 160)
 #   scripts/zmbc-concat.sh --multi-res       # keep each input's native resolution in its own GOP

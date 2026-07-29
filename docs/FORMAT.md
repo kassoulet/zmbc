@@ -13,7 +13,7 @@ short on, and why a custom format was the right call.
 
 ### 1. Pixel-perfect preservation demands self-description
 
-Legacy captures arrive in non-standard dimensions (320×200, 384×272, arcade
+Captures arrive in non-standard dimensions (320×200, 384×272, arcade
 layouts) and non-standard pixel formats (pal8, RGB555, RGB565, RGB888,
 XRGB8888). Standard containers bury the pixel format in codec-private data or
 don't carry it at all — decoders guess `bpp` from a CLI argument or a filename
@@ -24,7 +24,7 @@ header so no out-of-band knowledge is needed to decode correctly.
 ### 2. No existing container is simple enough for zero-dependency Wasm
 
 The web player compiles the entire decoder to WebAssembly and range-requests the
-file from Cloudflare R2. Parsing EBML/Matroska or ISOBMFF/MP4 in Wasm requires
+file from S3-compatible object storage. Parsing EBML/Matroska or ISOBMFF/MP4 in Wasm requires
 shipping a non-trivial parser (extra KiB, extra attack surface). AVI's RIFF
 chunking is simpler but still requires walking LIST/movi trees with 8-byte
 alignment padding. `.zmbc` is a **flat binary**: header → frame blocks → footer.
@@ -264,7 +264,7 @@ all other resolutions default to `PAR_SQUARE`. The field exists so the
 **player doesn't have to guess** from `width/height` alone — a 320×240
 framebuffer is genuinely 4:3 (square pixels) and would be displayed
 incorrectly if the player assumed "320 → 4:3". A reader that ignores
-`display_aspect_ratio` reverts to the legacy "320/640 → 4:3 else square"
+`display_aspect_ratio` reverts to the "320/640 → 4:3 else square"
 heuristic and may display the wrong aspect ratio for non-DOS captures.
 
 The 3 reserved bytes at `0x21..0x23` (within the 36-byte header content) are reserved for future header
@@ -935,7 +935,7 @@ tightening the validation is a follow-up hardening task.
 Semantics section above) with a single `fLaC` magic (4 bytes) + mandatory
 STREAMINFO metadata block (~38 bytes payload) + its own per-stream frame
 headers. The fixed per-GOP cost is **~42 bytes** — down from
-~`42 × frame_count` bytes under the legacy per-frame layout.At the default GOP interval of 256 frames (`K = 256`), that's ~42 bytes per 4–5 s of video — rather than the **~2.0–2.5 KiB/s** that
+~`42 × frame_count` bytes under the per-frame layout.At the default GOP interval of 256 frames (`K = 256`), that's ~42 bytes per 4–5 s of video — rather than the **~2.0–2.5 KiB/s** that
 the prior per-frame layout paid at the same GOP size. This per-GOP
 overhead is accepted by design because (a) the FLAC stream is
 self-contained per GOP, so a reader can decode any GOP's audio in

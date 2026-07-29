@@ -896,7 +896,7 @@ fn e2e_concat_streaming_decoder_byte_parity_across_gop_boundary() {
 //   1. `cmd.args(["-vsync", "0"])` is now passed BEFORE the first
 //      `-i` so ffmpeg passes through each input's exact
 //      `nb_read_packets` decoded frames without any CFR duplication.
-//      (`-vsync 0` is the legacy spelling of `-fps_mode passthrough`;
+//      (`-vsync 0` is the previous spelling of `-fps_mode passthrough`;
 //      former supported by ffmpeg >= 4.x per DEPS.md, latter is an
 //      alias in ffmpeg 5+. `-vsync 0` is the safer cross-version
 //      spelling here.)
@@ -917,7 +917,7 @@ fn e2e_concat_streaming_decoder_byte_parity_across_gop_boundary() {
 //   1. `cmd.args(["-vsync", "0"])` is now passed BEFORE the first
 //      `-i` so ffmpeg passes through each input's exact
 //      `nb_read_packets` decoded frames without any CFR duplication.
-//      (`-vsync 0` is the legacy spelling of `-fps_mode passthrough`;
+//      (`-vsync 0` is the previous spelling of `-fps_mode passthrough`;
 //      former supported by ffmpeg >= 4.x per DEPS.md, latter is an
 //      alias in ffmpeg 5+. `-vsync 0` is the safer cross-version
 //      spelling here.)

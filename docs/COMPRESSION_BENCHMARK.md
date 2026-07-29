@@ -1,17 +1,17 @@
 # kf256 Compression benchmarks — raw data
 
-Real-world results from 18 legacy demoscene and DOS captures encoded at
+Real-world results from 18 demoscene and DOS captures encoded at
 `--keyframe-interval 256` in both modes. All files are lossless — bit-identical
 to the source.
 
 See [`README.md`](../README.md) for the condensed takeaways.
 
-> **Note on ZMBV vs. ZMBZ:** the legacy `ZMBV` codec (DOSBox) used
+> **Note on ZMBV vs. ZMBZ:** the prior `ZMBV` codec (DOSBox) used
 > a stateful zlib decoder inside an `.avi` container. The modern
 > `ZMBZ` codec keeps zlib as an option (via `--mode zlib`, the closest proxy
-> for the legacy codec's compression) alongside zstd (the default). All
+> for the prior codec's compression) alongside zstd (the default). All
 > `.zmbc` files in this benchmark use the `ZMBZ` codec — the zlib
-> column is the apples-to-apples baseline with the legacy
+> column is the apples-to-apples baseline with the prior
 > codec's compression engine, while the flatter container layout
 > (no RIFF/EBML framing) contributes a further ~2–5 % overhead
 > reduction.
@@ -65,7 +65,7 @@ Video payload is identical between the two variants (both use zstd).
 | dope\_003 | 66 MB | 9.6 MB | 2.6 MB | −72 % |
 | stuff | 49 MB | 14 KB | 2 KB | −86 % |
 
-## RAW ZMBV-in-AVI vs. repack (legacy pipeline)
+## RAW ZMBV-in-AVI vs. repack (pipeline)
 
 The `scripts/zmbv-repack.sh` helper converts the original DOSBox ZMBV-in-AVI
 captures into Matroska+FLAC containers with max-level zlib re-compression.

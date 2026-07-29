@@ -88,7 +88,7 @@ interface ZmbcWasmDecoder {
   readonly last_gop_height: number;
 }
 
-/** Legacy free-function API (fallback when stateful decoder isn't available). */
+/** Free-function API (fallback when stateful decoder isn't available). */
 interface WasmFallback {
   init(buffer: Uint8Array): HeaderInfo;
   decode_frame(buffer: Uint8Array, index: number, bpp: number): Uint8Array;
@@ -115,7 +115,7 @@ type WasmAPI = WasmApiExports & WasmFallback;
 /** chunked format: ZMBC chunk wrapper is 12 bytes (name + length + CRC)
  *  wrapping 32 bytes of header content (HEADER_SIZE - MAGIC.len()).
  *  Total first-chunk size = 12 + 32 = 44 bytes.
- *  The legacy flat format header is 36 bytes (HEADER_SIZE). */
+ *  The flat format header is 36 bytes (HEADER_SIZE). */
 const CHUNK_HEADER_SIZE = 12;
 /** Size of the flat ZMBC header content in bytes (§3.1, 36 bytes):
  *  magic(4) + version(2) + width(2) + height(2) +
@@ -128,7 +128,7 @@ const HEADER_SIZE = 36;
  *  For chunked format: CHUNK_HEADER_SIZE + (HEADER_SIZE - 4) = 12 + 32 = 44.
  *  For flat format: HEADER_SIZE = 36. */
 const FIRST_GOP_OFFSET = CHUNK_HEADER_SIZE + (HEADER_SIZE - 4);
-/** Old 16-byte trailer (pre-). Kept for legacy fallback only. */
+/** Old 16-byte trailer (pre-). Kept for fallback only. */
 const TRAILER_SIZE = 16;
 const FOOTER_FLAG_OFFSET = 0x1F;
 const FOOTER_FLAG_MASK = 0x01;
@@ -270,7 +270,7 @@ export class ZmbcRemoteFile {
   supportsRange: boolean = true;
   /** true when the file uses fourcc-chunked format. */
   private _isChunked: boolean = false;
-  /** byte offset where the ZIDX chunk (or legacy index) starts.
+  /** byte offset where the ZIDX chunk (or index) starts.
    *  Used by fetchFrameBlock/fetchFrameRange as the end bound for the
    *  last GOP instead of the hardcoded TRAILER_SIZE. */
   private _frameRegionEnd: number = 0;
@@ -460,7 +460,7 @@ export class ZmbcRemoteFile {
     };
   }
 
-  /** detect and parse the footer index (ZIDX chunk or legacy Trailer).
+  /** detect and parse the footer index (ZIDX chunk or flat Trailer).
    *
    *  First checks the header flags byte for `FLAG_FOOTER_INDEX_PRESENT`.
    *  If set, parses the footer index eagerly. If not set, still attempts
@@ -478,11 +478,11 @@ export class ZmbcRemoteFile {
     const flagsOff = this._isChunked ? CHUNK_HEADER_SIZE + FOOTER_FLAG_OFFSET : FOOTER_FLAG_OFFSET;
     const flags = this.headerBytes![flagsOff];
     if (flags & FOOTER_FLAG_MASK) {
-      // try ZIDX chunk format first, then legacy Trailer fallback.
+      // try ZIDX chunk format first, then flat Trailer fallback.
       if (this._isChunked) {
         await this.fetchZidxFooter();
       } else {
-        await this.fetchLegacyTrailerFooter();
+        await this.fetchTrailerFooter();
       }
       return;
     }
@@ -494,7 +494,7 @@ export class ZmbcRemoteFile {
     if (this._isChunked && this.fileSize >= FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE + 4) {
       await this.fetchZidxFooter();
     } else if (!this._isChunked && this.fileSize >= HEADER_SIZE + TRAILER_SIZE) {
-      await this.fetchLegacyTrailerFooter();
+      await this.fetchTrailerFooter();
     }
   }
 
@@ -564,8 +564,8 @@ export class ZmbcRemoteFile {
     this._frameRegionEnd = zidxOff;
   }
 
-  /** Legacy Trailer format (pre-): 16-byte trailer at EOF. */
-  private async fetchLegacyTrailerFooter(): Promise<void> {
+  /** Flat format (pre-): 16-byte trailer at EOF. */
+  private async fetchTrailerFooter(): Promise<void> {
     // Fetch trailer (last TRAILER_SIZE bytes).
     let trailerBytes: Uint8Array;
     try {
@@ -618,7 +618,7 @@ export class ZmbcRemoteFile {
     }
     const start = this.indexEntries[index].offset;
     // For the last entry, use the frame region end (ZIDX chunk start or
-    // legacy index_start) as the upper bound, falling back to TRAILER_SIZE
+    // index_start) as the upper bound, falling back to TRAILER_SIZE
     // estimate if unknown.
     const regionEnd = this._frameRegionEnd > 0
       ? this._frameRegionEnd
@@ -673,9 +673,9 @@ export class Decoder {
   } | null = null;
 
   private wasm: WasmAPI | null = null;
-  /** Stateful decoder (Phase 3.1). Null if using legacy fallback. */
+  /** Stateful decoder (Phase 3.1). Null if using fallback. */
   private stateful: ZmbcWasmDecoder | null = null;
-  /** Fallback: full buffer for legacy free-function API. */
+  /** Fallback: full buffer for free-function API. */
   private buffer: ArrayBuffer | null = null;
   private _header: HeaderInfo | null = null;
   /** Remote file handle for streaming mode. */
@@ -695,7 +695,7 @@ export class Decoder {
   /** Raw FLAC audio bytes from the most recent GOP block (null if no audio). */
   private _lastAudio: Uint8Array | null = null;
   /** Absolute frame number of the GOP that produced `_lastAudio`. Used by
-   *  the legacy free-function fallback path in `decodeFrameAt` to provide
+   *  the free-function fallback path in `decodeFrameAt` to provide
    *  `audioStartFrame` when the stateful WASM decoder isn't available.
    *  ROADMAP . Initialised to 0; updated alongside `_lastAudio` in
    *  the stateful full-file / streaming GOP-block decode paths. */
@@ -935,7 +935,7 @@ export class Decoder {
       this._header = this.stateful.header;
       return this._header!;
     } catch {
-      // Fall back to legacy free-function API.
+      // Fall back to free-function API.
       this.stateful = null;
       this._header = this.wasm.init(new Uint8Array(buf));
       return this._header!;
@@ -1003,7 +1003,7 @@ export class Decoder {
       return result;
     }
 
-    // ── Legacy fallback ──────────────────────────────────────────────
+    // ── Free-function fallback ──────────────────────────────────────────────
     if (!this.wasm || !this.buffer || !this._header) throw new Error("Not loaded");
     const bytes = new Uint8Array(this.buffer);
     const footerIndex = this.wasm.parse_footer_index(bytes);
@@ -1547,8 +1547,8 @@ export class Decoder {
       audioStartFrame = this.lastAudioStartFrame;
 
     } else {
-      // Legacy free-function path: WASM doesn't expose last_gop_*; fall
-      // back to header dims (multi-res unsupported in legacy mode).
+      // Free-function path: WASM doesn't expose last_gop_*; fall
+      // back to header dims (multi-res unsupported in flat mode).
       width = this._header ? this._header.width : 0;
       height = this._header ? this._header.height : 0;
       audio = this._lastAudio;

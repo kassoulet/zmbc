@@ -985,7 +985,7 @@ fn spawn_ffmpeg_video_pipe(
         // exceeds the video track's last-decoded-PTS (a common
         // chunked-muxed-audio artifact) — observed in
         // `avi-zmbc/stuff-concat-opus160.zmbc` as a +2 frame drift
-        // (3838 = 1469 + 2367 + 2). The legacy `-vsync 0` spelling
+        // (3838 = 1469 + 2367 + 2). The previous `-vsync 0` spelling
         // is supported by ffmpeg ≥ 4.x (DEPS.md); the modern
         // `-fps_mode passthrough` is an alias in ffmpeg 5+. Both
         // spellings sit "before -i" per the ffmpeg global-option

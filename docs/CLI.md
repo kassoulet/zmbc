@@ -1,0 +1,285 @@
+# CLI Reference — `zmbc-encoder`
+
+The `zmbc-encoder` binary is the primary tool for creating and inspecting
+`.zmbc` container files. It has four subcommands: `pack`, `info`, `tags`,
+and `verify`.
+
+---
+
+## Global options
+
+```
+zmbc-encoder <COMMAND> [OPTIONS]
+```
+
+Run `zmbc-encoder --help` for the full usage at any time.
+
+---
+
+## `pack` — Encode or re-encode `.zmbc` files
+
+The `pack` subcommand has three mutually exclusive input sources:
+
+| Input flag | Source type | Auto-detects |
+|---|---|---|
+| `--from-video <FILE>…` | Source video (AVI, MKV, MP4…) via ffmpeg | Resolution, framerate, pixel format, audio |
+| `--from-zmbc <FILE>` | Existing `.zmbc` file for re-encode | All params from source header |
+| `--input <FILE>` | Flat size-prefixed binary (advanced/testing) | Nothing — all params required |
+
+### `--from-zmbc` — Re-encode an existing `.zmbc`
+
+Re-encode an existing `.zmbc` file with new compression or audio codec.
+All encoding parameters are **auto-detected** from the source file's header
+and can be overridden with the flags below.
+
+```bash
+# Change compression: zlib → zstd
+zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc --mode zstd
+
+# Change audio codec: FLAC → Opus at 96 kbps
+zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc \
+    --audio-codec opus --opus-bitrate 96
+
+# Strip audio entirely
+zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc \
+    --audio-codec flac   # source has no audio → output has no audio
+
+# Both recompress + change audio
+zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc \
+    --mode zstd --audio-codec opus --opus-bitrate 96
+
+# Custom keyframe interval
+zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc \
+    --mode zstd --keyframe-interval 128
+```
+
+**Supported pixel formats:** RGB555, RGB565, RGB888, XRGB8888, Pal8 (with
+palette preservation — first GOP's palette is used for all keyframes).
+
+**Known limitations:**
+- **Palette changes mid-stream** (a `.zmbc` with different palettes per GOP)
+  are not supported. An error is raised if a pixel from a later GOP doesn't
+  match the first GOP's palette.
+- **`--opus-bitrate`** is wired through to the Opus encoder (use
+  `--audio-codec opus --opus-bitrate <KBPS>`).
+
+### `--from-video` — Encode from source video
+
+Encode a video file (AVI, MKV, MP4, etc.) by piping raw frames through
+ffmpeg. Supports concatenation of multiple input files.
+
+```bash
+# Single input
+zmbc-encoder pack --from-video capture.avi -o archive.zmbc
+
+# Concatenate multiple inputs (all must share same format)
+zmbc-encoder pack --from-video clip1.avi clip2.avi -o merged.zmbc
+
+# Loose concat — re-encode mismatched inputs to first input's spec
+zmbc-encoder pack --from-video a.mkv b.avi -o combined.zmbc --loose-concat
+
+# Multi-resolution concat — keep each input's native resolution
+zmbc-encoder pack --from-video a.mkv b.mkv -o combined.zmbc --multi-res
+
+# External audio track replacement
+zmbc-encoder pack --from-video video.avi -o out.zmbc \
+    --external-audio soundtrack.flac
+
+# Opus audio at 96 kbps
+zmbc-encoder pack --from-video capture.avi -o out.zmbc \
+    --audio-codec opus --opus-bitrate 96
+
+# Force pal8 quantization (lossy — use only for real 8-bit captures)
+zmbc-encoder pack --from-video capture.avi -o out.zmbc --force-pal8
+```
+
+### `--input` — Encode from flat binary (advanced)
+
+Encode pre-demuxed size-prefixed frame chunks. Used by unit tests and
+advanced workflows where ffmpeg is not available or desirable.
+
+```bash
+zmbc-encoder pack --input frames.bin -o out.zmbc \
+    --width 320 --height 200 \
+    --framerate 30000/1001 \
+    --pixel-format xrgb8888
+```
+
+### Common `pack` flags
+
+These flags work with all three input modes (`--from-video`,
+`--from-zmbc`, `--input`) unless noted:
+
+| Flag | Default | Description |
+|---|---|---|
+| `-o, --output <PATH>` | _(required)_ | Output `.zmbc` path |
+| `--mode <MODE>` | `zstd` | Compression: `zlib` or `zstd` |
+| `--keyframe-interval <N>` | `0` (auto ≈10s) | Every Nth frame is a keyframe |
+| `--audio-codec <CODEC>` | `flac` | Audio codec: `flac` or `opus` |
+| `--opus-bitrate <KBPS>` | `160` | Opus encoding bitrate (kbps) |
+| `--no-footer-index` | _(off)_ | Suppress seek-index emission |
+| `--zstd-level <N>` | `19` | Zstd level (0–22; 0→19) |
+| `--zlib-level <N>` | `6` | Zlib level (0–9; 0→6) |
+| `--per-gop-time-audio` | _(off)_ | Emit per-GOP framerate/audio block |
+| `--report <PATH>` | _(off)_ | Generate HTML encode report (`--from-video` only) |
+| `--report-frames <N>` | _(auto)_ | Captures in HTML report |
+| `--no-audio` | _(off)_ | Suppress audio extraction (`--from-video`) |
+| `--external-audio <FILE>` | _(off)_ | Replace audio track (`--from-video`) |
+| `--force-pal8` | _(off)_ | Force 8-bit palettised encode (`--from-video`) |
+| `--force-integer-zoom` | _(off)_ | Force integer-zoom PAR detection (`--from-video`) |
+| `--loose-concat` | _(off)_ | Allow mismatched concat inputs (`--from-video`) |
+| `--multi-res` | _(off)_ | Preserve per-input resolution in concat (`--from-video`) |
+| `-w, --width <N>` | _(auto)_ | Width in pixels (`--input` only) |
+| `-H, --height <N>` | _(auto)_ | Height in pixels (`--input` only) |
+| `--framerate <NUM/DEN>` | _(auto)_ | Exact rational framerate (`--input` only) |
+| `--pixel-format <FMT>` | _(auto)_ | Pixel format (`--input` only) |
+| `--audio <FILE>` | _(off)_ | Per-frame FLAC audio binary (`--input` only) |
+
+---
+
+## `info` — Display `.zmbc` header and footer
+
+Read and display the self-describing header of a `.zmbc` file, and
+optionally the per-GOP seek index from the footer.
+
+```bash
+# Basic header info
+zmbc-encoder info -i capture.zmbc
+
+# With footer index details
+zmbc-encoder info -i capture.zmbc --footer-details
+
+# Show only the 3 largest GOPs
+zmbc-encoder info -i capture.zmbc --footer-details -n 3 --select largest
+
+# Show 5 evenly-spaced GOP entries
+zmbc-encoder info -i capture.zmbc --footer-details -n 5 --select spaced
+```
+
+**Output shows:** magic, version, resolution, pixel format, framerate
+(exact rational), compression, audio codec + params, flags, frame count,
+and (with `--footer-details`) the ZIDX chunk offset, per-GOP sizes,
+and keyframe indices.
+
+### `info` flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `-i, --input <PATH>` | _(required)_ | Path to `.zmbc` file |
+| `-n, --frames <N>` | `0` (all) | Number of GOP entries to display |
+| `--select <MODE>` | `spaced` | GOP selection: `largest` or `spaced` |
+| `--footer-details` | _(off)_ | Print parsed footer index |
+
+---
+
+## `tags` — Read/write metadata tags
+
+Metadata is stored as a `META` fourcc chunk (key=value pairs separated
+by null bytes).
+
+### tags show
+
+```bash
+zmbc-encoder tags show -i capture.zmbc
+```
+
+### tags set
+
+```bash
+# Set a single key
+zmbc-encoder tags set -i capture.zmbc --meta title="My Demo"
+
+# Set multiple keys
+zmbc-encoder tags set -i capture.zmbc \
+    --meta title="My Demo" \
+    --meta author="Handle" \
+    --meta description="A 64k intro from 2024"
+
+# Remove a key (empty value)
+zmbc-encoder tags set -i capture.zmbc --meta title=
+
+# Remove all metadata
+zmbc-encoder tags set -i capture.zmbc --clear
+```
+
+### `tags` flags
+
+| Flag | Description |
+|---|---|
+| `-i, --input <PATH>` | Path to `.zmbc` file |
+| `--meta <KEY=VALUE>` | Key=value pair (repeatable) |
+| `--clear` | Remove entire metadata chunk |
+
+---
+
+## `verify` — Integrity check
+
+Walk every fourcc chunk in the `.zmbc` file, verify per-chunk CRC-32C,
+decode every video + audio payload, and report bit-rot status.
+
+```bash
+# Basic verification
+zmbc-encoder verify -i capture.zmbc
+
+# Verbose — print per-GOP §6.35 time/audio details
+zmbc-encoder verify -i capture.zmbc --verbose
+```
+
+**Exit code:** `0` if all chunks are clean and no audit mismatches found.
+Non-zero otherwise (the first failing line names the corrupted chunk).
+
+### `verify` flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `-i, --input <PATH>` | _(required)_ | Path to `.zmbc` file |
+| `--verbose` | _(off)_ | Print per-GOP time/audio mismatch details |
+
+---
+
+## Quick reference table
+
+```
+zmbc-encoder pack --from-video <AVI…>  -o <OUT> [FLAGS]   # Encode from source
+zmbc-encoder pack --from-zmbc <ZMBC>   -o <OUT> [FLAGS]   # Re-encode existing
+zmbc-encoder pack --input <BIN>        -o <OUT> [FLAGS]   # Encode from flat binary
+zmbc-encoder info    -i <ZMBC> [FLAGS]                       # Show header info
+zmbc-encoder tags    show  -i <ZMBC>                         # Show metadata
+zmbc-encoder tags    set   -i <ZMBC> --meta K=V [--meta …]  # Set metadata
+zmbc-encoder verify  -i <ZMBC> [FLAGS]                       # Integrity check
+```
+
+## Examples
+
+### Common workflows
+
+```bash
+# 1. Encode a DOSBox capture from AVI to .zmbc
+zmbc-encoder pack --from-video dosbox.avi -o capture.zmbc
+
+# 2. Recompress an existing .zmbc from zlib to zstd
+zmbc-encoder pack --from-zmbc old.zmbc -o new.zmbc --mode zstd
+
+# 3. Convert audio from FLAC to Opus in an existing .zmbc
+zmbc-encoder pack --from-zmbc capture.zmbc -o smaller.zmbc \
+    --audio-codec opus --opus-bitrate 96
+
+# 4. Verify a .zmbc file is healthy
+zmbc-encoder verify -i capture.zmbc
+
+# 5. Inspect a .zmbc header
+zmbc-encoder info -i capture.zmbc --footer-details
+
+# 6. Add metadata to a .zmbc file
+zmbc-encoder tags set -i capture.zmbc \
+    --meta title="My Demo" \
+    --meta platform="MS-DOS" \
+    --meta type="64k intro"
+
+# 7. Concatenate two captures into one .zmbc
+zmbc-encoder pack --from-video part1.avi part2.avi -o merged.zmbc
+
+# 8. Replace the audio track of a video
+zmbc-encoder pack --from-video video.avi -o out.zmbc \
+    --external-audio replacement.flac
+```

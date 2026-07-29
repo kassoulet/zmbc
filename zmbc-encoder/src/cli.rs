@@ -60,6 +60,8 @@ pub(crate) enum Commands {
         /// framerate coercion). Audio is normalized to the first
         /// input's sample_rate / channels / codec; inputs without
         /// audio produce silence.
+        ///
+        /// Mutually exclusive with --from-zmbc and --input.
         #[arg(
             short = 'V',
             long = "from-video",
@@ -68,10 +70,16 @@ pub(crate) enum Commands {
         )]
         from_video: Vec<String>,
 
-        /// Flat binary of size-prefixed ZMBV zlib chunks (legacy / advanced;
+        /// Re-encode an existing .zmbc file, optionally with different
+        /// compression or audio codec. Mutually exclusive with
+        /// --from-video and --input.
+        #[arg(long, value_name = "ZMBC", conflicts_with_all = ["from_video", "input"])]
+        from_zmbc: Option<String>,
+
+        /// Flat binary of size-prefixed ZMBV zlib chunks (advanced;
         /// used by unit tests). Each chunk is `[u32 LE size][payload]`.
-        /// Required unless --from-video is set.
-        #[arg(short, long, value_name = "BIN", conflicts_with = "from_video")]
+        /// Required unless --from-video or --from-zmbc is set.
+        #[arg(short, long, value_name = "BIN", conflicts_with_all = ["from_video", "from_zmbc"])]
         input: Option<String>,
 
         /// Output.zmbc path.
@@ -131,7 +139,7 @@ pub(crate) enum Commands {
         /// Compression mode: `zstd` (default) or `zlib`.
         /// zstd is recommended — ~25% smaller output at level 19 and
         /// supports wasm. Use `zlib` only when you need maximum
-        /// compatibility with legacy decoders or prefer faster encode
+        /// compatibility with decoders or prefer faster encode
         /// times over smaller files. Decoder support for zlib `.zmbc`
         /// files is permanent.
         #[arg(long, default_value = "zstd", value_name = "MODE", value_parser = ["zlib", "zstd"])]
@@ -140,14 +148,14 @@ pub(crate) enum Commands {
         /// Suppress footer-index emission (default = on). Without the
         /// footer, downstream consumers cannot use random-access
         /// `seek_to_frame` on the resulting.zmbc. Useful only when the
-        /// target is pipe-to-transcode or when matching a legacy
+        /// target is pipe-to-transcode or when matching a
         /// pre-footer writer.
         #[arg(long)]
         no_footer_index: bool,
 
         /// Keyframe interval in frames. For `--from-video`, `0` (default)
         /// selects ~10 seconds (`round(10 × fps)`); `N > 0` makes every Nth
-        /// frame a keyframe. For the legacy `--input` path this overrides the
+        /// frame a keyframe. For the `--input` path this overrides the
         /// container keyframe flag with the same GOP pattern.
         #[arg(long, value_name = "N", default_value = "0")]
         keyframe_interval: usize,

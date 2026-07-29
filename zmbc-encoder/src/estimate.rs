@@ -156,7 +156,7 @@ impl MemoryReport {
 ///
 /// > **Streaming-path note:** Under `GopStreamDecoder`, the
 /// > 2 GiB GOP cache terms disappear — peak drops to `~2.75×` frame
-/// > RGBA = ~22 MiB. The estimate above models the legacy bulk-decode
+/// > RGBA = ~22 MiB. The estimate above models the bulk-decode
 /// > path; the streaming path's peak is documented in
 /// > [`GopStreamDecoder` in `zmbc-core`].
 ///

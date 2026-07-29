@@ -139,8 +139,8 @@ describe("Stream section", () => {
   });
 
   it("shows decoder label", () => {
-    const html = buildDetailsOverlayHTML(makeData({ decoderLabel: "Legacy (fallback)" }));
-    expect(html).toContain("Legacy (fallback)");
+    const html = buildDetailsOverlayHTML(makeData({ decoderLabel: "Pre-chunked (fallback)" }));
+    expect(html).toContain("Pre-chunked (fallback)");
   });
 
   it("shows viewport dimensions", () => {

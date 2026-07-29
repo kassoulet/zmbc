@@ -28,7 +28,7 @@ pub const FOOTER_MAGIC: [u8; 4] = *b"ZIDX";
 /// Size of one index entry: `u32 LE keyframe_block_size` = 4 bytes.
 pub const INDEX_ENTRY_SIZE: usize = 4;
 
-/// Size of the legacy file-absolute trailer block (pre-).
+/// Size of the flat-format file-absolute trailer block (pre-).
 /// Kept for transitional backward-compat in tests only.
 pub const TRAILER_SIZE: usize = 16;
 
@@ -120,12 +120,12 @@ impl Trailer {
 /// header's `frame_count` divided by the index count).
 #[derive(Debug, Clone)]
 pub struct ZmbcIndex {
-    /// Absolute byte offset where the ZIDX chunk (or legacy index array) starts.
+    /// Absolute byte offset where the ZIDX chunk (or flat index array) starts.
     pub index_start: u64,
     pub entries: Vec<IndexEntry>,
     pub declared_frames: u32,
     /// true if parsed from a ZIDX fourcc chunk (chunk-wrapped entries).
-    /// False for legacy Trailer format (flat block sizes).
+    /// False for flat Trailer format (flat block sizes).
     pub chunked: bool,
 }
 
@@ -157,16 +157,16 @@ impl ZmbcIndex {
             }
         }
 
-        // Fall back to legacy Trailer format (pre-).
-        // Minimum legacy file: HEADER_SIZE (36) + TRAILER_SIZE (16) = 52 bytes.
-        let legacy_min = crate::header::HEADER_SIZE as u64 + TRAILER_SIZE as u64;
-        if total_file_size < legacy_min {
+        // Fall back to flat Trailer format (pre-).
+        // Minimum flat file: HEADER_SIZE (36) + TRAILER_SIZE (16) = 52 bytes.
+        let flat_min = crate::header::HEADER_SIZE as u64 + TRAILER_SIZE as u64;
+        if total_file_size < flat_min {
             return Err(ZmbzError::FooterIndexTruncated {
-                expected_bytes: legacy_min as usize,
+                expected_bytes: flat_min as usize,
                 got_bytes: total_file_size as usize,
             });
         }
-        Self::parse_legacy_trailer(source, declared_count, total_file_size)
+        Self::parse_flat_trailer(source, declared_count, total_file_size)
     }
 
     /// Parse the ZIDX fourcc chunk ("ZMBC" sentinel at EOF).
@@ -354,8 +354,8 @@ impl ZmbcIndex {
             .sum()
     }
 
-    /// Parse legacy Trailer format (pre-, "ZIDX" magic at EOF).
-    fn parse_legacy_trailer<R: Read + Seek>(
+    /// Parse flat Trailer format (pre-, "ZIDX" magic at EOF).
+    fn parse_flat_trailer<R: Read + Seek>(
         source: &mut R,
         declared_count: u32,
         total_file_size: u64,
@@ -419,7 +419,7 @@ impl ZmbcIndex {
                 trailer_count: entries.len(),
             });
         }
-        // Legacy: store trailer.index_start so gop_offset uses HEADER_SIZE.
+        // Flat: store trailer.index_start so gop_offset uses HEADER_SIZE.
         Ok(Self {
             index_start: trailer.index_start,
             entries,
@@ -433,7 +433,7 @@ impl ZmbcIndex {
     pub fn stream_crc32c(&self) -> u32 {
         0
     }
-    /// Absolute byte offset where the ZIDX chunk starts (or legacy index_start).
+    /// Absolute byte offset where the ZIDX chunk starts (or flat index_start).
     pub fn index_start(&self) -> u64 {
         self.index_start
     }

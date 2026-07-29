@@ -51,6 +51,8 @@ export function renderWatch(container: HTMLElement, url: string): void {
           </div>
         </div>
         <span id="info" class="frame-info">Frame 0 / 0</span>
+        <label for="volume" class="volume-label" id="volume-label" title="Volume">🔊</label>
+        <input type="range" id="volume" class="volume-slider" min="0" max="1" step="0.05" value="1" title="Volume">
         <button id="btn-info" class="control-btn" title="Video details (F1)" aria-label="Show video details">ℹ️</button>
         <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
         <select id="crt" class="control-select">
@@ -188,6 +190,15 @@ class WatchApp {
       } else {
         document.getElementById("viewport")?.requestFullscreen();
       }
+    });
+
+    // Volume slider
+    const volumeSlider = getEl<HTMLInputElement>("volume");
+    const volumeLabel = getEl<HTMLElement>("volume-label");
+    volumeSlider.addEventListener("input", () => {
+      const v = parseFloat(volumeSlider.value);
+      this.audio.volume = v;
+      volumeLabel.textContent = v < 0.01 ? "🔇" : v < 0.4 ? "🔉" : "🔊";
     });
 
     // Details overlay toggle (button + F1)

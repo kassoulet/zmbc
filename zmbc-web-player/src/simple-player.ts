@@ -101,6 +101,15 @@ export class Player {
     this.btnExportPng = document.getElementById("btn-export-png") as HTMLButtonElement;
     this.boundKeydown = this.makeKeydownHandler();
 
+    // Volume slider
+    const volSlider = document.getElementById("s-volume") as HTMLInputElement;
+    const volLabel = document.getElementById("s-volume-label") as HTMLElement;
+    volSlider.addEventListener("input", () => {
+      const v = parseFloat(volSlider.value);
+      this.audio.volume = v;
+      volLabel.textContent = v < 0.01 ? "🔇" : v < 0.4 ? "🔉" : "🔊";
+    });
+
     this.bindEvents();
     window.addEventListener("resize", () => this.renderer.resize());
     this.bindDragDrop();

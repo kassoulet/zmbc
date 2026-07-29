@@ -3,7 +3,7 @@
 //! Supports both PNG (lossless) and AVIF (lossy, ~50% smaller for
 //! demoscene content). AVIF encoding is exposed via [`encode_avif_base64`].
 //!
-//! No motion-block overlay (legacy ZMBV-in-AVI support removed).
+//! No motion-block overlay (ZMBV-in-AVI support removed).
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 

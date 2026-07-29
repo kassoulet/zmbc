@@ -621,7 +621,7 @@ mod tests {
 
         // Content at bytes 12..44 is the 32-byte header body (VERSION first).
         // The chunk fourcc "ZMBC" itself serves as the MAGIC-equivalent —
-        // content does NOT repeat MAGIC (unlike the legacy flat format).
+        // content does NOT repeat MAGIC (unlike the flat format).
         let version = u16::from_le_bytes([zmbc[12], zmbc[13]]);
         assert_eq!(version, 1, "header content must start with VERSION=1");
 

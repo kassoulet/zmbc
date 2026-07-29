@@ -177,7 +177,7 @@ pub(crate) fn extract_per_frame_flac(
 /// are in `[-32768, 32767]`. We preserve full `i32` precision here so the
 /// downstream re-encode step (via `flacenc`) can apply dithering /
 /// bias control as appropriate.
-fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String> {
+pub(crate) fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String> {
     let mut reader =
         claxon::FlacReader::new(flac_stream).map_err(|e| format!("claxon open: {e}"))?;
     let mut samples: Vec<i32> = Vec::new();

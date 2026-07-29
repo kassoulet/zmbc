@@ -467,7 +467,7 @@ mod zoom_content_tests {
 // Floor-clip a (width, height) pair to the nearest multiple of the
 // codec block size for that pixel format. Mirrors the existing
 // width-side clipping in `zmbc-core/src/encode.rs` §3.2/R.6 — we
-// extend it to height for legacy DOS transcode sources where
+// extend it to height for dos transcode sources where
 // `probe.height % bh != 0` (empirical failure case:
 // `avi-repack/no_003.mkv` / `stuff_002.mkv` (640×511) with bh=4
 // clips to 640×508, dropping 3 trailing rows).
@@ -475,7 +475,7 @@ mod zoom_content_tests {
 // Floor semantics (lose pixels) rather than ceil (add black pad).
 // Matches what DOSBox captures would do internally when capturing
 // mode-X split-screen residue, avoids speculative content, and is
-// the convention used for legacy capture workflows. A future
+// the convention used for capture workflows. A future
 // "preserve all source pixels, accept black padding" mode would
 // invert the math here to a `+ bh - 1` rounding.
 //
@@ -741,7 +741,7 @@ pub(crate) fn validate_concat_inputs_with_writer<W: Write>(
 //
 // Locks the floor-clip semantics + the `width % bw == 0` pass-through
 // so a future refactor that swaps floor for ceil (lossless but
-// speculative black padding) can't silently regress the legacy
+// speculative black padding) can't silently regress the
 // DOS-capture convention.
 #[cfg(test)]
 mod block_align_tests {

@@ -25,6 +25,13 @@ export class AudioPlayer {
    *  GOP boundaries — faded out over CROSSFADE_MS when a new GOP starts,
    *  then disconnected and garbage-collected. */
   private _gain: GainNode | null = null;
+  /** Master volume gain node — sits between `_gain` and `ctx.destination`.
+   *  Created lazily alongside the AudioContext. Its value is set by the
+   *  volume slider (0.0–1.0). Persists across GOP transitions so the user's
+   *  volume setting survives source swaps. */
+  private _volumeGain: GainNode | null = null;
+  /** Current volume level (0.0–1.0). Default 1.0. */
+  private _volume: number = 1.0;
   private _cachedBuffer: AudioBuffer | null = null;
   private _cachedKey: string | null = null;
   /** Key of the audio data currently being played (for sequential-playback
@@ -39,9 +46,37 @@ export class AudioPlayer {
    *  new source fades in — the overlap masks the decode-latency gap. */
   private static readonly CROSSFADE_MS = 0.08;
 
+  /** Get or create the AudioContext + master volume gain node. */
   private ensureCtx(): AudioContext {
-    if (!this.ctx) this.ctx = new AudioContext();
+    if (!this.ctx) {
+      this.ctx = new AudioContext();
+      this._volumeGain = this.ctx.createGain();
+      this._volumeGain.gain.value = this._volume;
+      this._volumeGain.connect(this.ctx.destination);
+    }
     return this.ctx;
+  }
+
+  /** Get or create just the master volume gain (no AudioContext creation). */
+  private ensureVolumeGain(): GainNode | null {
+    if (!this._volumeGain && this.ctx) {
+      this._volumeGain = this.ctx.createGain();
+      this._volumeGain.gain.value = this._volume;
+      this._volumeGain.connect(this.ctx.destination);
+    }
+    return this._volumeGain;
+  }
+
+  /** Get/set the master volume level (0.0 = silent, 1.0 = full). */
+  get volume(): number {
+    return this._volume;
+  }
+
+  set volume(v: number) {
+    this._volume = Math.max(0, Math.min(1, v));
+    if (this._volumeGain) {
+      this._volumeGain.gain.value = this._volume;
+    }
   }
 
   /** Decode and play raw FLAC bytes at the given offset (seconds).
@@ -126,7 +161,13 @@ export class AudioPlayer {
       const src = ctx.createBufferSource();
       src.buffer = ab;
       src.connect(gain);
-      gain.connect(ctx.destination);
+      // Connect through the master volume gain node.
+      const volGain = this.ensureVolumeGain();
+      if (volGain) {
+        gain.connect(volGain);
+      } else {
+        gain.connect(ctx.destination);
+      }
       this._src = src;
       this._gain = gain;
       this._playingKey = key;
@@ -196,6 +237,8 @@ export class AudioPlayer {
       this._gain = null;
     }
     this._src = null;
+    this._gain = null;
+    this._volumeGain = null;
     this._cachedBuffer = null;
     this._cachedKey = null;
     this._playingKey = null;

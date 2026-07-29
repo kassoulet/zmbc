@@ -61,32 +61,32 @@ echo "PASS: --kfN default is m1-only"
 cleanup
 tmp_dir="$(mktemp -d)"
 
-echo "=== --legacy-zlib produces both m0 and m1 ==="
+echo "=== --zlib produces both m0 and m1 ==="
 bash "$encoder_script" \
     --output-dir "$tmp_dir" \
     --no-report \
     --no-summary-report \
-    --legacy-zlib \
+    --zlib \
     "$fixture"
 [[ -f "$tmp_dir/${stem}-m1.zmbc" ]]
 [[ -f "$tmp_dir/${stem}-m0.zmbc" ]]
-echo "PASS: --legacy-zlib produces m0 and m1"
+echo "PASS: --zlib produces m0 and m1"
 
 cleanup
 tmp_dir="$(mktemp -d)"
 
-echo "=== --legacy-zlib --kfN produces all variant files ==="
+echo "=== --zlib --kfN produces all variant files ==="
 bash "$encoder_script" \
     --output-dir "$tmp_dir" \
     --no-report \
     --no-summary-report \
-    --legacy-zlib \
+    --zlib \
     --kfN \
     "$fixture"
 for suffix in m1 m0 m1-kf64 m0-kf64 m1-kf128 m0-kf128 m1-kf256 m0-kf256; do
     [[ -f "$tmp_dir/${stem}-${suffix}.zmbc" ]]
 done
-echo "PASS: --legacy-zlib --kfN produces all variants"
+echo "PASS: --zlib --kfN produces all variants"
 
 echo ""
 echo "All zmbc-encode default tests passed."

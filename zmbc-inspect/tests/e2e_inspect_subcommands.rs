@@ -167,7 +167,7 @@ fn build_chunked_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
     path
 }
 
-/// Build a legacy flat-format `.zmbc` (pre-) with the same GOP
+/// Build a flat `.zmbc` (pre-) with the same GOP
 /// payload layout but no fourcc-chunked envelope.
 fn build_flat_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
     let width = 16u16;
@@ -356,8 +356,8 @@ fn e2e_inspect_zmbc_bench_runs() {
 }
 
 #[test]
-fn e2e_inspect_zmbc_legacy_flat_writes_html_report() {
-    let tmp = TestTempDir::new("inspect_zmbc_legacy_flat");
+fn e2e_inspect_zmbc_flat_writes_html_report() {
+    let tmp = TestTempDir::new("inspect_zmbc_flat");
     let zmbc_path = build_flat_zmbc(tmp.path(), &[4, 4, 4]);
 
     let report_path = tmp.path().join("inspect_test_flat.report.html");
@@ -369,11 +369,11 @@ fn e2e_inspect_zmbc_legacy_flat_writes_html_report() {
     ]);
     assert!(
         ok,
-        "zmbc-inspect zmbc should exit 0 on legacy flat file; stderr:\n{stderr}"
+        "zmbc-inspect zmbc should exit 0 on flat file; stderr:\n{stderr}"
     );
     assert!(
         report_path.exists(),
-        "HTML report should be written for legacy flat file"
+        "HTML report should be written for flat file"
     );
 
     let html = std::fs::read_to_string(&report_path).expect("read report");
@@ -479,8 +479,8 @@ fn e2e_inspect_zmbc_json_default_output_path() {
 }
 
 #[test]
-fn e2e_inspect_zmbc_legacy_flat_json_summary_and_snapshots() {
-    let tmp = TestTempDir::new("inspect_zmbc_legacy_flat_json");
+fn e2e_inspect_zmbc_flat_json_summary_and_snapshots() {
+    let tmp = TestTempDir::new("inspect_zmbc_flat_json");
     let zmbc_path = build_flat_zmbc(tmp.path(), &[4, 4, 4]);
 
     let report_path = tmp.path().join("inspect_test_flat.report.json");
@@ -493,7 +493,7 @@ fn e2e_inspect_zmbc_legacy_flat_json_summary_and_snapshots() {
     ]);
     assert!(
         ok,
-        "zmbc-inspect zmbc --json should exit 0 on legacy flat file; stderr:\n{stderr}"
+        "zmbc-inspect zmbc --json should exit 0 on flat file; stderr:\n{stderr}"
     );
     assert!(report_path.exists(), "JSON report should be written");
 

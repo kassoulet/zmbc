@@ -1,6 +1,7 @@
 # zmbc.stream — Deployment
 
-Deploy the web player and RustFS S3 media server using **podman** and **podman-compose**.
+Deploy the web player with any **S3-compatible object store** as the media
+backend, using **podman** and **podman-compose**.
 
 ## Architecture
 
@@ -12,40 +13,36 @@ Deploy the web player and RustFS S3 media server using **podman** and **podman-c
                    ┌──────▼───────┐
                    │  nginx (web) │  ← Vite-built SPA
                    └──────┬───────┘
-                          │ proxy_pass to RustFS
+                          │ proxy_pass to S3
                           │
-                   ┌──────▼───────┐
-                   │  rustfs (s3) │  ← S3-compatible object store
-                   └──┬───────┬───┘
-                      │       │
-                      │       │ S3 API (port 9000)
-                      │       │
-              ┌───────▼───┐ ┌─▼──────────────┐
-              │ RustFS    │ │  encode farm   │ ← LOCAL (not containerized)
-              │ internal  │ │  ─ uploads via │
-              │ data      │ │  S3 API (Rust  │
-              │ store     │ │  object_store) │
-              └───────────┘ │                │
-                            └────────────────┘
-                                   │
-                                   │ mc-init (one-shot)
-                                   ▼
-                            ┌──────────────┐
-                            │  Bucket init │ ← Creates "zmbc" bucket
-                            └──────────────┘
+                   ┌──────▼──────────────────┐
+                   │  S3-compatible          │
+                   │  object store           │
+                   │  (e.g. MinIO, AWS S3)   │
+                   └─────────────────────────┘
+                          ▲
+                          │ S3 API
+              ┌───────────┴──────────────┐
+              │  encode farm             │ ← LOCAL (not containerized)
+              │  ─ uploads via           │
+              │  S3 API (Rust            │
+              │  object_store crate)     │
+              └──────────────────────────┘
 ```
 
-- **web** — nginx container serving the built web player SPA, proxying media requests to RustFS
-- **rustfs** — [RustFS](https://github.com/rustfs/rustfs), a high-performance S3-compatible object storage server written in Rust. Replaces the previous static-web-server
-- **mc-init** — one-shot MinIO Client container that creates the `zmbc` S3 bucket on first startup
-- **encode farm** — stays **local** (not containerized); uploads output to RustFS via the `object_store` crate (Rust subprocess)
+- **web** — nginx container serving the built web player SPA, proxying media
+  requests to the S3-compatible object store
+- **S3-compatible object store** — provides the media bucket. Any S3-compatible
+  backend works: MinIO (local dev), AWS S3, etc.
+- **encode farm** — stays **local** (not containerized); uploads output files
+  directly to S3 via the `object_store` crate (Rust subprocess)
 
 ### Bucket layout
 
-RustFS serves a single bucket named **`zmbc`** with these object prefixes:
+The S3 bucket uses these object prefixes:
 
 ```
-zmbc/
+{BUCKET}/
 ├── zmbc-tv/manifest.json        # Global video catalog
 ├── zmbc-tv/demo.zmbc            # Encoded video files
 ├── data/demo/.meta.json         # Per-video enriched metadata
@@ -54,56 +51,77 @@ zmbc/
 └── ...
 ```
 
-This mirrors the original data directory layout for backward compatibility.
-
 ## Prerequisites
 
 - [Podman](https://podman.io/) ≥ 4.x
 - [podman-compose](https://github.com/containers/podman-compose) (or `pip install podman-compose`)
+- **S3-compatible object store** with a bucket created, public-read access
+  configured, and CORS policy set
 - Encode farm running locally (see project root README)
+
+## S3 Bucket Setup (One-Time)
+
+These steps are provider-specific but follow the same pattern for any
+S3-compatible store. Below is a generic example using MinIO Client (`mc`):
+
+```bash
+# 1. Configure mc with your S3 credentials
+mc alias set my-s3 https://s3.REGION.example.com \
+  YOUR_ACCESS_KEY YOUR_SECRET_KEY --api S3v4
+
+# 2. Create bucket
+mc mb my-s3/zmbc
+
+# 3. Set public-read policy
+mc anonymous set download my-s3/zmbc
+
+# 4. Set CORS policy (required for browser access)
+cat > cors.json <<'EOF'
+{
+  "CORSRules": [{
+    "AllowedOrigins": ["*"],
+    "AllowedMethods": ["GET", "HEAD", "PUT", "POST"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["Accept-Ranges", "Content-Range", "Content-Length"]
+  }]
+}
+EOF
+mc admin bucket cors import my-s3/zmbc cors.json
+
+# 5. Upload a test file
+mc cp demo.zmbc my-s3/zmbc/zmbc-tv/
+```
 
 ## Quick Start
 
-1. **Prepare the RustFS data directory:**
-
-   RustFS runs as non-root user `UID 10001:GID 10001` inside the container.
-   Ensure the data directory is owned by this user:
-
-   ```bash
-   mkdir -p data/rustfs
-   sudo chown 10001:10001 data/rustfs
-   ```
-
-2. **Copy and tweak env vars:**
+1. **Copy and configure environment:**
 
    ```bash
    cp .env.example .env
-   # Edit WEB_PORT, RUSTFS_S3_PORT, SHARED_DATA_DIR as needed
+   # Fill in:
+   #   MEDIA_BASE_URL  — your S3 endpoint (e.g. https://s3.REGION.example.com)
+   #   S3_BUCKET       — your bucket name (e.g. zmbc)
+   #   S3_ACCESS_KEY   — your S3 access key
+   #   S3_SECRET_KEY   — your S3 secret key
+   #   S3_REGION       — your S3 region
    ```
 
-3. **Start the services:**
+2. **Start the web player:**
 
    ```bash
    podman-compose up -d
    ```
 
-   This starts nginx, RustFS, and the mc-init container (which creates the
-   `zmbc` bucket and sets it to public-read).
+   This starts nginx, which serves the SPA and proxies media requests to
+   your S3 bucket.
 
-4. **Open the web player:**
+3. **Open the web player:**
 
    ```
    http://localhost:80
    ```
 
-5. **Access the RustFS management console:**
-
-   ```
-   http://localhost:9001
-   ```
-   Default login: `rustfsadmin` / `rustfsadmin`
-
-6. **Stop:**
+4. **Stop:**
 
    ```bash
    podman-compose down
@@ -111,17 +129,22 @@ This mirrors the original data directory layout for backward compatibility.
 
 ## Configuration
 
-| Env var | Default | Description |
-|---------|---------|-------------|
-| `WEB_PORT` | `80` | Port for the web player (nginx) |
-| `RUSTFS_S3_PORT` | `9000` | Port for the RustFS S3 API |
-| `RUSTFS_CONSOLE_PORT` | `9001` | Port for the RustFS management console |
-| `SHARED_DATA_DIR` | `../data` | Path to the encode farm's output directory |
-| `RUSTFS_DATA_DIR` | `../data/rustfs` | RustFS object storage directory |
-| `RUSTFS_ACCESS_KEY` | `rustfsadmin` | S3 API access key |
-| `RUSTFS_SECRET_KEY` | `rustfsadmin` | S3 API secret key |
-| `MEDIA_BASE_URL` | `http://rustfs:9000` | Internal URL of the RustFS S3 API |
-| `NODE_VERSION` | `22` | Node.js version for the build stage |
+| Env var | Required | Description |
+|---------|----------|-------------|
+| `WEB_PORT` | No (default `80`) | Port for the web player (nginx) |
+| `MEDIA_BASE_URL` | **Yes** | S3 API endpoint (e.g. `https://s3.REGION.example.com`) |
+| `S3_BUCKET` | **Yes** | S3 bucket name (e.g. `zmbc`) |
+| `S3_REGION` | **Yes** | S3 region (e.g. `us-east-1`) |
+| `S3_ACCESS_KEY` | **Yes** | S3 access key (from your provider) |
+| `S3_SECRET_KEY` | **Yes** | S3 secret key (from your provider) |
+| `NODE_VERSION` | No (default `22`) | Node.js version for the build stage |
+| `ZMBC_S3_UPLOAD_URL` | For upload portal | Presigned POST endpoint URL |
+| `ZMBC_CDN_BASE_URL` | For CDN links | Public CDN base for watch/studio links |
+
+> **Note:** `S3_ACCESS_KEY` and `S3_SECRET_KEY` are not directly used by nginx
+> (which proxies public reads). They are required by the Rust `object_store`
+> crate for write operations (farm uploads, presigned URLs). Set them in the
+> farm's environment or the web player container if using presigned uploads.
 
 ## Building the Web Player
 
@@ -137,61 +160,35 @@ podman-compose build web
 podman-compose up -d
 ```
 
-## Media Server — RustFS
+## Local Dev with MinIO
 
-The media server is [RustFS](https://github.com/rustfs/rustfs), a high-performance
-S3-compatible object storage server written in Rust. It replaces the previous
-`static-web-server` (static file server).
-
-### Key features
-
-- **S3-compatible API** — use any S3 SDK or CLI tool (`aws-sdk-s3`, `object_store`,
-  `mc`, `aws-cli`, `boto3`) to interact with the media store
-- **Range request support** — required for streaming .zmbc playback (S3 natively
-  supports Range requests)
-- **Management console** — web UI at port 9001 for browsing objects and configuring
-  the server
-- **Presigned URLs** — generate temporary access URLs for browser uploads
-
-### Interacting with RustFS
-
-Using MinIO Client (`mc`):
+For local development without a cloud provider, use **MinIO** as a
+drop-in S3 backend:
 
 ```bash
-mc alias set zmbc http://localhost:9000 rustfsadmin rustfsadmin --api S3v4
-mc ls zmbc/zmbc
-mc cp demo.zmbc zmbc/zmbc/zmbc-tv/
+# Run MinIO locally
+podman run -d -p 9000:9000 -p 9001:9001 \
+  -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+  minio/minio server /data --console-address ":9001"
+
+# Set env vars for local dev
+export MEDIA_BASE_URL=http://localhost:9000
+export S3_BUCKET=zmbc
+export S3_ACCESS_KEY=minioadmin
+export S3_SECRET_KEY=minioadmin
+export S3_REGION=us-east-1
 ```
 
-Using the `object_store` crate (Rust):
+## Troubleshooting
 
-```rust
-use object_store::ObjectStore;
-use object_store::aws::AmazonS3Builder;
+**CORS errors in browser:** Ensure the S3 bucket has CORS configuration
+as shown in the setup steps above. The `AllowedOrigins` should match your
+web player's origin (or use `"*"` for development).
 
-let store = AmazonS3Builder::new()
-    .with_bucket_name("zmbc")
-    .with_endpoint("http://localhost:9000")
-    .with_access_key_id("rustfsadmin")
-    .with_secret_access_key("rustfsadmin")
-    .with_allow_http(true)
-    .build()?;
-```
+**Range request not working:** Verify that `proxy_set_header Range $http_range`
+is present in the nginx config. S3 natively supports Range requests — the
+issue is usually a missing header passthrough.
 
-### Troubleshooting
-
-**Permission denied when starting RustFS:** Ensure the `RUSTFS_DATA_DIR` host
-directory is owned by UID 10001:GID 10001:
-
-```bash
-sudo chown -R 10001:10001 data/rustfs
-```
-
-**Buckets not created:** If the `mc-init` container failed, run it manually:
-
-```bash
-podman-compose run mc-init
-```
-
-**Uploads fail with 403:** The bucket is set to public-read for serving files.
-For write operations, use the access keys (`RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY`).
+**Upload fails with 403:** The bucket is set to public-read for serving files.
+For write operations (farm uploads, presigned POST), you MUST use the access
+keys (`S3_ACCESS_KEY` / `S3_SECRET_KEY`).

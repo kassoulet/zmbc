@@ -103,7 +103,7 @@ zmbc-encoder pack --from-video video.avi -o output.zmbc [FLAGS]
 
 | Flag | Effect |
 |---|---|
-| `--mode zlib` | Opt into zlib (legacy) for compatibility; default is zstd (recommended, ~25% smaller) |
+| `--mode zlib` | Opt into zlib for compatibility; default is zstd (recommended, ~25% smaller) |
 | `--audio-codec opus --opus-bitrate 160` | Opus audio (default: FLAC) |
 | `--keyframe-interval 256` | GOP size (default: 256) |
 | `--report report.html` | Self-contained HTML report with per-GOP stats |

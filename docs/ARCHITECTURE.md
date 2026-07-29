@@ -12,7 +12,7 @@
 
 ## 1. What we're building, and what we're not
 
-`zmbv.tv` is a **1:1-pixel preservation playback** pipeline for legacy
+`zmbv.tv` is a **1:1-pixel preservation playback** pipeline permanent for
 demoscene captures (MS-DOS, Amiga, arcade). The architecture decision tree
 starts from one question: **"can this capture round-trip through a standard
 container without losing information?"** When the answer is no (and for
@@ -44,14 +44,14 @@ pedestrian, and the user's captures stay bit-identical every time.
 The most important architectural fact about this project is that **two
 different codecs live in it** and they are NEVER to be confused:
 
-### 2.1 `zmbv` — the legacy DOSBox codec (decode-only — removed)
+### 2.1 `zmbv` — the prior DOSBox codec (decode-only — removed)
 
-The legacy DOSBox ZMBV decoder (`zmbv.rs`) and AVI RIFF reader
+The prior DOSBox ZMBV decoder (`zmbv.rs`) and AVI RIFF reader
 (`avi.rs`) were part of `zmbc-inspect` for side-by-side HTML report
 comparison. Both modules have been **removed** — the inspect tool now
 focuses solely on the modern `.zmbc` container format.
 
-The legacy codec was stateful across a stream (one continuous zlib
+The prior codec was stateful across a stream (one continuous zlib
 inflate window), used as the DOSBox / FFmpeg ZMBV bitstream carried
 inside `.avi` captures. Re-encoding into the new container was never
 supported — the stateful-zlib bitstream cannot be placed inside the
@@ -81,7 +81,7 @@ the last revision that carried a working decoder.
 
 - A decoder for the new codec **cannot** decode a DOSBox
  `b"ZMBV"` fourcc'd chunk; it will error on the very first byte.
-- A decoder for the legacy codec **cannot** decode a `.zmbc` video
+- A decoder for the prior codec **cannot** decode a `.zmbc` video
  payload; it will error on the very first byte.
 - Any tool that claims "real ZMBV" / "DOSBox ZMBV" / "private dialect"
  must use the matching decoder, or it is by definition wrong.
@@ -101,7 +101,7 @@ in Rust. Here's the quantified split:
 |---|---|---|---|
 | **True codec** | `zmbc-core/src/decode.rs`<br>`zmbc-core/src/encode.rs` | 3,696 + 1,695 = **5,391** | ZMBZ pixel decode/encode: zstd/zlib decompress, planar deplanarize, palette apply, delta apply (motion-vector / XOR / RAW / SKIP), raw-to-RGBA conversion. Nothing here touches the network, the DOM, or a Web Worker. |
 | **WASM bridge** | `zmbc-decoder-wasm/src/decoder.rs` | **879** | Stateful `ZmbcWasmDecoder` wrapper — exposes the codec to JS via `wasm-bindgen`. Manages seek-and-replay, per-GOP-dim tracking, single-frame memoisation. Transports raw bytes across the JS↔WASM boundary. |
-| **WASM exports + test fixtures** | `zmbc-decoder-wasm/src/lib.rs` | **868** | Test fixture generators (used by both native and WASM test targets), the legacy free-function API exports, and the `validate_header_bytes` standalone wasm export (eliminates the previously-duplicated header parse). The fixture generators account for ~430 of these lines. |
+| **WASM exports + test fixtures** | `zmbc-decoder-wasm/src/lib.rs` | **868** | Test fixture generators (used by both native and WASM test targets), the free-function API exports, and the `validate_header_bytes` standalone wasm export (eliminates the previously-duplicated header parse). The fixture generators account for ~430 of these lines. |
 | **Browser orchestration** | `zmbc-web-player-shared/src/decoder.ts` | **1,566** | Everything **except** pixel decode — see breakdown below. |
 
 **Breakdown of `decoder.ts` (1,566 lines) by category:**
@@ -111,7 +111,7 @@ in Rust. Here's the quantified split:
 | HTTP Range-request I/O (`fetchRange`, `probeFileSize`, constructor) | ~50 | **No** — WASM can't make HTTP requests |
 | Remote-file streaming init (`ZmbcRemoteFile.open`) | ~50 | **No** — browser `fetch()` API |
 | Header validation (`parseHeader`) — duplicated from Rust | ~100 | **No** — used before WASM module loads (streaming path validates header bytes to give early errors without requiring WASM) |
-| Footer-index discovery — doubling tail scan over HTTP Range (`fetchZidxFooter`, `fetchLegacyTrailerFooter`) | ~120 | **No** — the doubling scan is HTTP-driven without the full buffer |
+| Footer-index discovery — doubling tail scan over HTTP Range (`fetchZidxFooter`, `fetchPreviousTrailerFooter`) | ~120 | **No** — the doubling scan is HTTP-driven without the full buffer |
 | On-demand GOP fetching (`fetchFrameBlock`, `fetchFrameRange`) | ~50 | **No** — `fetch()` + `Content-Range` |
 | **Subtotal: I/O (cannot move)** | **~370** | |
 | Streaming state machine (`decodeFrameStreaming` — frame queue, prefetch, background decode, queue swap) | ~220 | **No** — async orchestration of browser primitives (fetch, postMessage, AnimationFrame) |
@@ -407,9 +407,9 @@ code path. At 640×480, peak video drops from ~256 MB (K=256 GOP-atomic
 `Vec<DecodedFrame>`) to ~1.5–3.4 MB across formats. The audio ring
 buffer term (below) is unchanged.
 
-#### Bulk-decode (legacy) path formula
+#### Bulk-decode path formula
 
-The formula below models the legacy bulk-decode path (`decode_gop_atomic`
+The formula below models the bulk-decode path (`decode_gop_atomic`
 returning `Vec<DecodedFrame>` of length K — the `Vec` is gone after
 streaming adoption, but `estimate_peak_memory` still returns this as a
 worst-case pre-flight budget for callers that need it).
@@ -444,7 +444,7 @@ peak ≈ W × H × 4 × (1 + 2K)                   ← video (front + front-cach
       + num_gops × 4                           ← index
 ```
 
-**Worked example (bulk-decode legacy path) — 640×400 pal8, 48 kHz mono, 256-frame GOPs, double-buffer:**
+**Worked example (bulk-decode path) — 640×400 pal8, 48 kHz mono, 256-frame GOPs, double-buffer:**
 
 ```
 frame_rgba       = 640 × 400 × 4         =  1,024,000 B  ≈   1.0 MiB
@@ -457,7 +457,7 @@ footer_index     = 100 × 4               =       400 B    ≈   0.0 MiB
 peak ≈                                               ≈ 502 MiB
 ```
 
-> **Key insight (bulk-decode legacy): the GOP cache is the dominant term.**
+> **Key insight (bulk-decode): the GOP cache is the dominant term.**
 > At 640×400 with K=256, the double-buffer GOP cache alone is ~500 MiB.
 > Halving the keyframe interval to K=250 roughly halves peak memory.
 > For browser playback, keep K small enough that the Wasm heap (typically
@@ -717,7 +717,7 @@ definition a bug, not a style issue.
 ### 8.4 Codec-stack invariants
 
 - **State isolation.** The new codec is stateless across frames. The
- legacy codec was stateful (continuous zlib stream) and has been removed
+ prior codec was stateful (continuous zlib stream) and has been removed
  along with the `avi`/`compare` subcommands from `zmbc-inspect`.- **Re-export aliasing is symmetric across the type families** (resolved in §9.4):
  - **Codec types.** `ZmbzDecoder` / `ZmbzEncoder` (live under `zmbz` prefix; no `Zmbc*` alias — intentional: the codec layer stays `zmbz`).
  - **Container types.** `ZmbcReader`, `ZmbcHeader`, `ZmbcIndex` are the canonical names (`.zmbc` container types). `ZmbzHeader` → `ZmbcHeader`; `ZmbzIndex` → `ZmbcIndex` (symmetric backward-compat aliases). `ZmbzError` stays canonical (shared codec+container); `ZmbcError` is the backward-compat alias.
@@ -768,10 +768,14 @@ naming). The tracked `docs/FORMAT.md` is now the single source of
 truth, synced with the GOP-atomic GopBlock layout, per-GOP footer index,
 and Pixel Sample Layout (O.2a) + Spec Notes E2–E5 (O.7a).
 
-### 9.6 Cloudflare deployment (Phase 3.3)
+### 9.6 S3-compatible object storage (media bucket)
 
-The web player pipeline is shipped but the live deployment
-(`zmbc-web-player/` → Cloudflare Pages) is gated on accounts.
+The project uses an S3-compatible object store as the production media
+backend. Any S3-compatible provider works (MinIO for local dev, AWS S3, etc.).
+The web player (nginx + Vite-built SPA)
+proxies media requests to the S3 bucket. The bucket creation and S3
+access key setup are gated on having an account with an S3-compatible
+provider.
 
 ---
 

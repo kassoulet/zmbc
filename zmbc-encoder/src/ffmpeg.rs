@@ -3,7 +3,7 @@
 //!
 //! All functions in this module shell out to `ffmpeg` or `ffprobe`
 //! binaries on the host system. They are used by both the streaming
-//! `--from-video` path and the legacy `--input` path.
+//! `--from-video` path and the `--input` path.
 
 use std::path::Path;
 use std::process::{Command, Stdio};

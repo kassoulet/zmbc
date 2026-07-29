@@ -391,7 +391,7 @@ fn decode_frame0_from_zmbc(fmt: &VectorFormat, zmbc_bytes: &[u8]) -> Vec<u8> {
 
     // whole-stream CRC was removed in favor of per-block (chunk)
     // CRCs. The SeekableZmbcReader constructor still verifies integrity
-    // via whatever mechanism is present (chunk CRCs or legacy trailer).
+    // via whatever mechanism is present (chunk CRCs or flat trailer).
 
     // Read first block.
     let block = reader

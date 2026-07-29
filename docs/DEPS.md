@@ -17,7 +17,7 @@ dependencies are transitive to all consumers unless otherwise noted.
 |---|---|---|
 | [`byteorder`](https://crates.io/crates/byteorder) | 1 | Little-endian read/write for the flat binary container (header, GOP lead-in, footer index, trailer). |
 | [`crc32c`](https://crates.io/crates/crc32c) | 0.6 | Per-GOP CRC-32C (GopBlock lead-in) + whole-stream CRC-32C (trailer). Hardware-accelerated when available. |
-| [`flate2`](https://crates.io/crates/flate2) | 1 | zlib decompression for `CompressionType::Zlib` payloads (keyframes + delta frames + audio). **Encoder-side `flate2` is deprecated** (ROADMAP Phase 1) — `--mode zlib` emits a stderr warning; zstd is the default and recommended path. Decoder-side support is permanent for legacy `.zmbc` files. |
+| [`flate2`](https://crates.io/crates/flate2) | 1 | zlib decompression for `CompressionType::Zlib` payloads (keyframes + delta frames + audio). **Encoder-side `flate2` is deprecated** (ROADMAP Phase 1) — `--mode zlib` emits a stderr warning; zstd is the default and recommended path. Decoder-side support is permanent for `.zmbc` files. |
 | [`zstd`](https://crates.io/crates/zstd) | 0.13 | Zstd decompression for `CompressionType::Zstd` payloads. Compiles for `wasm32-unknown-unknown` via the `wasm` feature. |
 
 ### zmbc-encoder

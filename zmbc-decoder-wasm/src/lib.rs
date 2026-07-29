@@ -16,7 +16,7 @@
 //!   decoder just advances one frame. Random seeks use the footer index to find
 //!   the nearest keyframe and replay forward.
 //!
-//! - **`legacy`** — legacy standalone wasm exports (`init`, `parse_footer_index`,
+//! - **`legacy`** — standalone wasm exports (`init`, `parse_footer_index`,
 //!   `decode_range`, `decode_frame`) for backward compatibility.
 //!
 //! - **`lib.rs` (this file)** — module declarations and re-exports; test suites
@@ -574,7 +574,7 @@ mod wasm_tests {
         assert!(result.is_null());
     }
 
-    // ── Legacy decode_frame API tests (8×8 to avoid 4×1 cap issue) ──
+    // ── decode_frame API tests (8×8 to avoid 4×1 cap issue) ──
 
     #[wasm_bindgen_test]
     fn decode_first_frame() {

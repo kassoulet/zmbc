@@ -101,7 +101,7 @@ pub struct ZmbcWasmDecoder {
 
 /// If `bytes` begins with a fourcc `GOP\0` chunk header, return the raw
 /// payload inside the chunk. Otherwise return the bytes unchanged, which
-/// supports the legacy raw-block API used by existing unit tests.
+/// supports the raw-block API used by existing unit tests.
 fn block_payload_from_bytes(bytes: &[u8]) -> &[u8] {
     if !bytes.starts_with(b"GOP\0") || bytes.len() < 12 {
         return bytes;
@@ -499,7 +499,7 @@ pub(crate) fn gop_offset(entries: &[zmbc_core::IndexEntry], idx: usize) -> u64 {
 }
 
 /// auto-detect whether a buffer starts with a ZMBC chunk header
-/// (chunked format: bytes 4-7 = 0x20_00_00_00 = length 32) or the legacy
+/// (chunked format: bytes 4-7 = 0x20_00_00_00 = length 32) or the
 /// flat format (bytes 4-5 = VERSION u16 LE = 1).
 ///
 /// Delegates to [`zmbc_core::ZmbcHeader::is_chunked`].
@@ -679,11 +679,11 @@ impl ZmbcWasmDecoder {
 
     /// O(n) decode from frame 0 (fallback when no footer index present).
     #[allow(dead_code)]
-    fn decode_frame_legacy(&self, target: u32) -> Result<Uint8Array, JsValue> {
+    fn decode_frame_fallback(&self, target: u32) -> Result<Uint8Array, JsValue> {
         let buffer = self
             .buffer
             .as_ref()
-            .ok_or_else(|| "decode_frame_legacy requires full-file buffer".to_string())?;
+            .ok_or_else(|| "decode_frame_fallback requires full-file buffer".to_string())?;
 
         let header = read_header_from_buffer(buffer).map_err(|e| e.to_string())?;
 
@@ -707,14 +707,14 @@ impl ZmbcWasmDecoder {
                 self.header.flags.has_per_gop_time_audio_block(),
             )
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("legacy walk: EOF at frame {current_frame}/{target}"))?;
+            .ok_or_else(|| format!("walk: EOF at frame {current_frame}/{target}"))?;
             let advance = match &block {
                 zmbc_core::ContainerBlock::Gop(g) => g.frame_count as u32,
             };
             let zmbc_core::ContainerBlock::Gop(g) = block;
             let rgba = {
                 // ROADMAP / §6.34: size the inner
-                // ZmbzDecoder (local in this legacy fallback)
+                // ZmbzDecoder (local in this fallback)
                 // to this GOP's gop_width / gop_height.
                 let mut decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, self.bpp)
                     .ok_or_else(|| "failed to create decoder for fallback GOP".to_string())?;
@@ -757,7 +757,7 @@ impl ZmbcWasmDecoder {
             current_frame = current_frame.saturating_add(advance);
         }
 
-        let rgba = last_rgba.ok_or_else(|| "no frames decoded in legacy walk".to_string())?;
+        let rgba = last_rgba.ok_or_else(|| "no frames decoded in walk".to_string())?;
         let out = Uint8Array::new_with_length(rgba.len() as u32);
         out.copy_from(&rgba);
         Ok(out)
@@ -796,7 +796,7 @@ pub(crate) fn parse_index_entries(buffer: &[u8]) -> Vec<zmbc_core::IndexEntry> {
         return Vec::new();
     }
     // parse the ZIDX chunk via ZmbcIndex::parse_from_end.
-    // This handles both fourcc-chunked and legacy Trailer formats.
+    // This handles both fourcc-chunked and flat Trailer formats.
     let mut cursor = std::io::Cursor::new(buffer);
     match zmbc_core::ZmbcIndex::parse_from_end(&mut cursor, 0, buffer.len() as u64) {
         Ok(idx) => idx.entries,

@@ -86,7 +86,7 @@ while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
             printf 'large-fixture-guard: ERROR: %s is %s MiB (limit %d MiB)\n' \
                 "$f" "$mb" "$THRESHOLD_MIB" >&2
             printf 'large-fixture-guard:        remove it, add it to .gitignore,\n' >&2
-            printf 'large-fixture-guard:        or migrate to Git LFS / Cloudflare R2.\n' >&2
+            printf 'large-fixture-guard:        or migrate to Git LFS / S3 object storage.\n' >&2
             failed=1
         fi
     done <<< "$files"

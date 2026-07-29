@@ -14,6 +14,7 @@ import { renderEncode } from "./encode";
 import { renderStudio } from "./studio";
 import { renderUpload } from "./upload";
 import { Player } from "./simple-player";
+import { renderStress } from "./stress";
 import { toggleTheme, getCurrentTheme, onThemeChange } from "zmbc-web-player-shared/theme";
 
 /** Track the active simple-player instance for cleanup on route change. */
@@ -45,6 +46,8 @@ const SIMPLE_PLAYER_HTML = `
       <input type="text" id="url-input" placeholder="https://example.com/demo.zmbc" />
       <button id="btn-load-url">Load URL</button>
       <button id="btn-export-png" title="Export all frames as ZIP of PNGs">📦 Export PNGs</button>
+      <label for="s-volume" class="volume-label" id="s-volume-label" title="Volume">🔊</label>
+      <input type="range" id="s-volume" class="volume-slider" min="0" max="1" step="0.05" value="1" title="Volume">
       <label class="crt-label" for="sel-crt">CRT:</label>
       <select id="sel-crt">
         <option value="off">Off</option>
@@ -124,6 +127,11 @@ router.onRoute((path, query) => {
     root.classList.add("upload-page");
     renderUpload(root).catch((e) => {
       root.innerHTML = `<div class="upload-page"><div class="upload-status error">Error: ${e.message}</div></div>`;
+    });
+  } else if (path === "/stress") {
+    root.classList.add("stress");
+    renderStress(root).catch((e) => {
+      root.innerHTML = `<div class="stress"><div class="stress-error">Error: ${e.message}</div></div>`;
     });
   } else if (path === "/player") {
     renderSimplePlayer();

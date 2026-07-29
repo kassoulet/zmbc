@@ -2474,7 +2474,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             if thumb_rel:
                 entry["thumbnail"] = f"/zmbc-tv/{thumb_rel}"
             else:
-                # Fallback: check youtube-upload for legacy thumbnails
+                # Fallback: check youtube-upload for prior thumbnails
                 thumb_stem = stem
                 for possible_thumb in [
                     youtube_dir / f"{thumb_stem}" / f"{thumb_stem}.thumb.avif",

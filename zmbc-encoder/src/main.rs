@@ -92,13 +92,10 @@ fn main() {
 
     let cli = Cli::parse();
 
-    // ROADMAP warn when user explicitly opts into legacy zlib
-    // compression (zstd is the default).
-    crate::pack::warn_legacy_zlib_opts();
-
     match cli.command {
         Commands::Pack {
             from_video,
+            from_zmbc,
             input,
             output,
             width,
@@ -124,6 +121,7 @@ fn main() {
             force_integer_zoom,
         } => match crate::pack::run_encode_dispatch(
             &from_video,
+            from_zmbc.as_deref(),
             input.as_deref(),
             audio.as_deref(),
             external_audio.as_deref(),

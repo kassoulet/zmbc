@@ -23,12 +23,6 @@
 //!   [`parse_audio_codec`], [`parse_framerate_arg`],
 //!   [`parse_pixel_format`], [`read_prefixed_frames`]
 //!
-//! The `--zlib` opt-in warning ([`should_warn_legacy_zlib`] +
-//! [`warn_legacy_zlib_opts`] + `mod legacy_zlib_warning_tests`) is
-//! colocated here because it's only ever invoked from the `Pack { .. }`
-//! match arm in `main()`, and the unit tests pin the argv-scan
-//! classifier so future clap defaults / helper refactors can't silently
-//! change behaviour.
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::time::Instant;
@@ -38,9 +32,103 @@ use indicatif::ProgressStyle;
 
 use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
-    AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, GopTimeAudio, PixelFormat,
+    compute_pcm_frame_offsets, decompress, AudioCodec, CompressionType, ContainerBlock, Framerate,
+    GopAudioStream, GopBlock, GopTimeAudio, PixelFormat, SeekableZmbcReader, ZmbzDecoder,
     HEADER_SIZE,
 };
+
+/// Quantize RGBA pixels (from `DecodedFrame.pixels`) back to pal8 indexed
+/// format (1 byte per pixel) using a linear scan of the 256-entry palette.
+///
+/// Each 4-byte RGBA pixel is mapped to its palette index. This is
+/// lossless because the RGBA data was originally generated from the
+/// same palette — every RGBA value is an exact match for one entry.
+fn quantize_rgba_to_pal8(rgba: &[u8], palette: &[u8; 768]) -> Result<Vec<u8>, String> {
+    debug_assert!(rgba.len() % 4 == 0, "RGBA data must be 4-byte aligned");
+    let n = rgba.len() / 4;
+    let mut out = Vec::with_capacity(n);
+    for px in rgba.chunks_exact(4) {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
+        let mut found = None;
+        // Linear scan over 256 palette entries — fast for any
+        // realistic frame size (16×16 = 256 px × 256 = 65K cmps).
+        for i in 0..256u16 {
+            let idx = i as usize * 3;
+            if palette[idx] == r && palette[idx + 1] == g && palette[idx + 2] == b {
+                found = Some(i as u8);
+                break;
+            }
+        }
+        match found {
+            Some(idx) => out.push(idx),
+            None => {
+                return Err(format!(
+                    "RGBA pixel (R={r}, G={g}, B={b}) not found in 256-color palette; \
+                     file may have mid-stream palette changes that are not yet supported"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Convert RGBA pixels (4 bytes/pixel from `DecodedFrame`) back to the
+/// native pixel format expected by `ZmbzEncoder`.
+fn rgba_to_native(rgba: &[u8], pf: PixelFormat) -> Result<Vec<u8>, String> {
+    debug_assert!(rgba.len() % 4 == 0, "RGBA data must be 4-byte aligned");
+    let n = rgba.len() / 4;
+    match pf {
+        PixelFormat::Pal8 => {
+            Err("pal8 re-encode uses quantize_rgba_to_pal8, not rgba_to_native".into())
+        }
+        PixelFormat::Rgb555 => {
+            let mut out = Vec::with_capacity(n * 2);
+            for px in rgba.chunks_exact(4) {
+                let r = (px[0] >> 3) as u16;
+                let g = (px[1] >> 3) as u16;
+                let b = (px[2] >> 3) as u16;
+                let v = (r << 10) | (g << 5) | b;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        PixelFormat::Rgb565 => {
+            let mut out = Vec::with_capacity(n * 2);
+            for px in rgba.chunks_exact(4) {
+                let r = (px[0] >> 3) as u16;
+                let g = (px[1] >> 2) as u16;
+                let b = (px[2] >> 3) as u16;
+                let v = (r << 11) | (g << 5) | b;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        PixelFormat::Rgb888 => {
+            // Encoder expects BGR (native on-disk byte order).
+            let mut out = Vec::with_capacity(n * 3);
+            for px in rgba.chunks_exact(4) {
+                out.push(px[2]); // B
+                out.push(px[1]); // G
+                out.push(px[0]); // R
+            }
+            Ok(out)
+        }
+        PixelFormat::Xrgb8888 => {
+            // Encoder expects BGRA (native on-disk byte order).
+            // Raw decoded output is RGBA; swap R↔B for encoder.
+            let mut out = Vec::with_capacity(n * 4);
+            for px in rgba.chunks_exact(4) {
+                out.push(px[2]); // B
+                out.push(px[1]); // G
+                out.push(px[0]); // R
+                out.push(px[3]); // A
+            }
+            Ok(out)
+        }
+    }
+}
 
 use crate::audio::{
     probe_flac_streaminfo, splice_gop_atomic_audio, AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS,
@@ -49,27 +137,10 @@ use crate::audio::{
 use crate::audio_codec_has_audio;
 use crate::build_header;
 use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
+use crate::info::{compression_name, pixel_format_name};
 use crate::streaming;
 
 // ── public entry points consumed from main() ───────────────────────────────
-
-/// Single-shot stderr notice when the user explicitly opts into
-/// `--zlib` (legacy zlib compression). Default invocations (zstd)
-/// stay silent so existing scripts and the project test suite don't
-/// get noisy.
-///
-/// ROADMAP Phase 2. See [`should_warn_legacy_zlib`] for the
-/// classifier.
-pub(crate) fn warn_legacy_zlib_opts() {
-    let args: Vec<String> = std::env::args().collect();
-    if should_warn_legacy_zlib(&args) {
-        eprintln!(
-            "warning: --zlib uses legacy zlib compression; zstd is the default and \
-             recommended (~25% smaller). Decoder support for zlib `.zmbc` files \
-             is retained. See ROADMAP ."
-        );
-    }
-}
 
 /// CLI dispatcher for `pack` subcommand.
 ///
@@ -77,12 +148,15 @@ pub(crate) fn warn_legacy_zlib_opts() {
 /// Routing logic:
 /// - `from_video` non-empty → [`streaming::run_encode_from_video`]
 ///   (the streaming `--from-video` path is the only one).
+/// - `from_zmbc` Some → [`run_encode_from_zmbc`] (re-encode existing
+///   `.zmbc` with new compression/audio codec).
 /// - `input` Some → [`run_encode_from_flat`] (the `--input`
 ///   deep re-encode path).
-/// - both empty → `Err("must supply either --from-video or --input")`.
+/// - all empty → `Err("must supply --from-video, --from-zmbc, or --input")`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_encode_dispatch(
     from_video: &[String],
+    from_zmbc: Option<&str>,
     input: Option<&str>,
     audio: Option<&str>,
     external_audio: Option<&str>,
@@ -110,7 +184,29 @@ pub(crate) fn run_encode_dispatch(
     let audio_codec = parse_audio_codec(audio_codec_name)?;
     let emit_footer = !no_footer_index;
 
-    if !from_video.is_empty() {
+    if let Some(zmbc_path) = from_zmbc {
+        run_encode_from_zmbc(
+            zmbc_path,
+            output,
+            compression,
+            emit_footer,
+            keyframe_interval,
+            audio_codec,
+            opus_bitrate,
+            zstd_level,
+            zlib_level,
+            per_gop_time_audio,
+        )
+        .map(|n| {
+            eprintln!(
+                "Wrote {} (re-encoded from {}) — {} frame(s){}",
+                output,
+                zmbc_path,
+                n,
+                if emit_footer { ", footer index" } else { "" },
+            );
+        })
+    } else if !from_video.is_empty() {
         if let Some(ea) = external_audio {
             eprintln!(
                 "[zmbc-encoder] --external-audio {} will replace all per-video audio tracks",
@@ -191,7 +287,7 @@ pub(crate) fn run_encode_dispatch(
             );
         })
     } else {
-        Err("must supply either --from-video or --input".into())
+        Err("must supply --from-video, --from-zmbc, or --input".into())
     }
 }
 
@@ -394,7 +490,218 @@ fn run_encode_from_flat(
         zstd_level,
         zlib_level,
         per_gop_time_audio,
+        160, // opus_bitrate: FLAC-only path, value is unused
     )
+}
+
+// ── `run_encode_from_zmbc` (the `--from-zmbc` dispatch) ────────────────────
+//
+// Open an existing `.zmbc` file, decode all frames + audio, and
+// re-encode with the chosen compression and audio codec.
+#[allow(clippy::too_many_arguments)]
+fn run_encode_from_zmbc(
+    input_path: &str,
+    output_path: &str,
+    compression: CompressionType,
+    emit_footer: bool,
+    keyframe_interval: usize,
+    audio_codec: AudioCodec,
+    opus_bitrate: u32,
+    zstd_level: i32,
+    zlib_level: i32,
+    per_gop_time_audio: bool,
+) -> Result<u64, String> {
+    let file = File::open(input_path).map_err(|e| format!("cannot open '{input_path}': {e}"))?;
+    let mut reader = SeekableZmbcReader::new(BufReader::new(file))
+        .map_err(|e| format!("read '{input_path}': {e}"))?;
+    let header = reader.header().clone();
+
+    let width = header.width;
+    let height = header.height;
+    let pixel_format = header.pixel_format;
+    let framerate = header.framerate;
+    let src_compression = header.compression;
+    let src_audio_has_audio = header.audio_codec != AudioCodec::None;
+    let src_sample_rate = header.audio_sample_rate;
+    let src_channels = header.audio_channels;
+    let _src_bits_per_sample = header.audio_bits_per_sample;
+
+    eprintln!(
+        "[zmbc-encoder] reading .zmbc source: {}x{} {} @ {}/{}, {} frame(s)",
+        width,
+        height,
+        pixel_format_name(pixel_format),
+        framerate.num,
+        framerate.den,
+        header.frame_count,
+    );
+
+    // Walk all GOPs, decode frames + audio.
+    let mut raw_frames: Vec<Vec<u8>> = Vec::new();
+    let mut audio_slices: Vec<Vec<u8>> = Vec::new();
+    let mut decoder = ZmbzDecoder::new_with_pixel_format(width, height, pixel_format);
+
+    // For pal8 sources, capture the palette from the decoder after the
+    // first keyframe. write_zmbc_reencode emits this palette at every
+    // keyframe boundary. For multi-palette sources, only the first
+    // palette is used — this is a known limitation.
+    let mut palette_for_encoder: Option<[u8; 768]> = None;
+    let is_pal8 = pixel_format == PixelFormat::Pal8;
+
+    let mut gop_idx: usize = 0;
+    loop {
+        let block = match reader.next_frame() {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(e) => return Err(format!("read GOP #{gop_idx}: {e}")),
+        };
+        let ContainerBlock::Gop(g) = &block;
+        let k = g.frame_count as u32;
+
+        if is_pal8 {
+            // Pal8: decode via decode_gop_atomic (returns RGBA), then
+            // quantize each RGBA pixel back to a palette index using
+            // the palette captured from the decoder.
+            let decoded = decoder
+                .decode_gop_atomic(
+                    &g.video.gop_video_payload,
+                    src_compression,
+                    g.video.gop_video_uncompressed,
+                    g.video.keyframe_decompressed,
+                    k.saturating_sub(1),
+                )
+                .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
+
+            // Capture palette after processing the GOP (decoder state
+            // includes the palette from the last keyframe in this GOP).
+            if palette_for_encoder.is_none() {
+                palette_for_encoder = Some(*decoder.palette());
+            }
+
+            // Quantize RGBA → indexed using the captured palette.
+            // Must use the same palette for all frames within a GOP.
+            let pal = palette_for_encoder.as_ref().unwrap();
+            for frame in decoded {
+                let indexed = quantize_rgba_to_pal8(&frame.pixels, pal)
+                    .map_err(|e| format!("quantize GOP #{gop_idx}: {e}"))?;
+                raw_frames.push(indexed);
+            }
+        } else {
+            // Non-pal8: decode via decode_gop_atomic (returns RGBA)
+            // and convert to native pixel format.
+            let decoded = decoder
+                .decode_gop_atomic(
+                    &g.video.gop_video_payload,
+                    src_compression,
+                    g.video.gop_video_uncompressed,
+                    g.video.keyframe_decompressed,
+                    k.saturating_sub(1),
+                )
+                .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
+            for frame in decoded {
+                let native = rgba_to_native(&frame.pixels, pixel_format)
+                    .map_err(|e| format!("convert frame GOP #{gop_idx}: {e}"))?;
+                raw_frames.push(native);
+            }
+        }
+
+        // Decode audio: decompress GOP audio → decode FLAC → split into
+        // per-frame PCM segments → re-encode each as per-frame FLAC.
+        if src_audio_has_audio && !g.audio.gop_audio_payload.is_empty() {
+            let decompressed = decompress(
+                &g.audio.gop_audio_payload,
+                src_compression,
+                g.audio.gop_audio_uncompressed as usize,
+            )
+            .map_err(|e| format!("decompress audio GOP #{gop_idx}: {e}"))?;
+
+            // Decode FLAC → PCM.
+            let pcm = crate::audio::decode_flac_to_pcm(&decompressed)
+                .map_err(|e| format!("decode audio GOP #{gop_idx}: {e}"))?;
+
+            // Split into per-frame PCM segments using R.8 floor math.
+            let total_samples = pcm.len(); // number of i32 interleaved samples
+            let offsets = compute_pcm_frame_offsets(
+                total_samples / src_channels as usize,
+                framerate,
+                src_sample_rate,
+            );
+
+            let mut frame_start = 0usize;
+            for _ in 0..k as usize {
+                if frame_start < offsets.len() {
+                    let (s, e) = offsets[frame_start];
+                    frame_start += 1;
+                    let sample_count = e - s;
+                    let pcm_bytes: Vec<u8> = pcm[s * src_channels as usize..]
+                        .iter()
+                        .take(sample_count * src_channels as usize)
+                        .flat_map(|&s| (s as i16).to_le_bytes())
+                        .collect();
+                    let flac =
+                        crate::audio::encode_pcm_to_flac(&pcm_bytes, src_sample_rate, src_channels)
+                            .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
+                    audio_slices.push(flac);
+                } else {
+                    audio_slices.push(Vec::new());
+                }
+            }
+        } else {
+            for _ in 0..k {
+                audio_slices.push(Vec::new());
+            }
+        }
+
+        gop_idx += 1;
+    }
+
+    eprintln!(
+        "[zmbc-encoder] decoded {} frames from {input_path} → re-encoding with {}/{}",
+        raw_frames.len(),
+        compression_name(compression),
+        audio_codec_name(audio_codec),
+    );
+
+    let interval = keyframe_interval_frames(keyframe_interval, framerate);
+    let has_audio = audio_codec_has_audio(audio_codec) && src_audio_has_audio;
+    write_zmbc_reencode(
+        output_path,
+        &raw_frames,
+        width,
+        height,
+        framerate,
+        pixel_format,
+        compression,
+        if has_audio {
+            audio_codec
+        } else {
+            AudioCodec::None
+        },
+        &audio_slices,
+        emit_footer,
+        interval,
+        if has_audio {
+            effective_audio_sample_rate(audio_codec, src_sample_rate)
+        } else {
+            0
+        },
+        if has_audio { src_channels } else { 0 },
+        palette_for_encoder.as_ref(),
+        zstd_level,
+        zlib_level,
+        per_gop_time_audio,
+        opus_bitrate,
+    )
+}
+
+/// Human-readable name for an [`AudioCodec`].
+fn audio_codec_name(c: AudioCodec) -> &'static str {
+    match c {
+        AudioCodec::None => "no audio",
+        AudioCodec::Flac => "flac",
+        AudioCodec::Pcm => "pcm",
+        AudioCodec::Opus => "opus",
+    }
 }
 
 // ── `write_zmbc_reencode` (deep re-encode) ────────────────────────────────
@@ -435,6 +742,7 @@ fn write_zmbc_reencode(
     zstd_level: i32,
     zlib_level: i32,
     per_gop_time_audio: bool,
+    opus_bitrate: u32,
 ) -> Result<u64, String> {
     let out_file =
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
@@ -560,7 +868,7 @@ fn write_zmbc_reencode(
                             zstd_level,
                             w_zlib,
                             audio_codec,
-                            160,
+                            opus_bitrate,
                         )
                         .map_err(|e| format!("GOP {gop_idx}: splice_gop_atomic_audio: {e}"))?
                     } else {
@@ -665,122 +973,4 @@ fn write_zmbc_reencode(
         .map_err(|e| format!("footer finalize: {e}"))?;
     writer.flush().map_err(|e| format!("flush output: {e}"))?;
     Ok(actual_count as u64)
-}
-
-// ═════════════════════════════════════════════════════════════════════════
-// ROADMAP — `--zlib` opt-in warning machinery
-// ═════════════════════════════════════════════════════════════════════════
-
-/// Detect whether the user explicitly opted into `--zlib` (legacy zlib
-/// compression) by scanning argv. The CLI defaults to zstd, so only
-/// explicit `--zlib` triggers the warning.
-///
-/// Also detects `--zlib-level` as an ancillary legacy flag.
-fn should_warn_legacy_zlib(args: &[String]) -> bool {
-    let explicit_zlib = args.windows(2).any(|w| w[0] == "--mode" && w[1] == "zlib")
-        || args.iter().any(|a| a == "--mode=zlib");
-    let explicit_zlib_level = args.iter().enumerate().any(|(i, a)| {
-        if a == "--zlib-level" {
-            return args
-                .get(i + 1)
-                .and_then(|v| v.parse::<i32>().ok())
-                .is_some();
-        }
-        if let Some(rest) = a.strip_prefix("--zlib-level=") {
-            return !rest.is_empty() && rest.parse::<i32>().is_ok();
-        }
-        false
-    });
-    explicit_zlib || explicit_zlib_level
-}
-
-// ═════════════════════════════════════════════════════════════════════════
-// unit tests — pin the argv-scan decision function
-// ═════════════════════════════════════════════════════════════════════════
-#[cfg(test)]
-mod legacy_zlib_warning_tests {
-    use super::should_warn_legacy_zlib;
-
-    fn args<const N: usize>(slice: [&str; N]) -> Vec<String> {
-        slice.into_iter().map(String::from).collect()
-    }
-
-    #[test]
-    fn default_invocation_does_not_warn() {
-        assert!(!should_warn_legacy_zlib(&[]));
-        assert!(!should_warn_legacy_zlib(&args([
-            "pack",
-            "--from-video",
-            "a.mkv",
-            "-o",
-            "out.zmbc"
-        ])));
-    }
-
-    #[test]
-    fn explicit_zlib_warns() {
-        assert!(should_warn_legacy_zlib(&args(["pack", "--mode", "zlib"])));
-        assert!(should_warn_legacy_zlib(&args([
-            "pack",
-            "--from-video",
-            "a.mkv",
-            "--mode",
-            "zlib",
-            "-o",
-            "out.zmbc"
-        ])));
-    }
-
-    #[test]
-    fn default_zstd_does_not_warn() {
-        assert!(!should_warn_legacy_zlib(&args([
-            "pack",
-            "--from-video",
-            "a.mkv",
-            "-o",
-            "out.zmbc"
-        ])));
-        assert!(!should_warn_legacy_zlib(&args([
-            "pack", "--input", "x.bin", "-o", "x.zmbc"
-        ])));
-    }
-
-    #[test]
-    fn zlib_level_alone_warns() {
-        assert!(should_warn_legacy_zlib(&args([
-            "pack",
-            "--zlib-level",
-            "9"
-        ])));
-        assert!(should_warn_legacy_zlib(&args(["pack", "--zlib-level=9"])));
-        assert!(!should_warn_legacy_zlib(&args([
-            "pack",
-            "--zlib-level",
-            "abc"
-        ])));
-        assert!(!should_warn_legacy_zlib(&args([
-            "pack",
-            "--zlib-level=abc"
-        ])));
-    }
-
-    #[test]
-    fn zlib_flag_and_zlib_level_both_warn() {
-        assert!(should_warn_legacy_zlib(&args([
-            "pack",
-            "--zlib",
-            "--zlib-level",
-            "9"
-        ])));
-        assert!(should_warn_legacy_zlib(&args([
-            "pack",
-            "--zlib",
-            "--zlib-level=3"
-        ])));
-    }
-
-    #[test]
-    fn empty_zlib_level_does_not_trigger() {
-        assert!(!should_warn_legacy_zlib(&args(["pack", "--zlib-level="])));
-    }
 }

@@ -2,7 +2,7 @@
 #
 # zmbv-benchmark — pack every test fixture through the modern ZMBC zstd compression,
 # compare against original and repacked sources, and print a report.
-# The legacy zlib baseline is available via --legacy-zlib for historical comparison.
+# The zlib baseline is available via --zlib for historical comparison.
 #
 # Usage:
 #   scripts/local/zmbv-benchmark.sh [options] [<input-file> ...]
@@ -12,11 +12,11 @@
 #   - zmbc-encoder/test-fixtures/generated/*.mkv   (longer 60s clips)
 #   - avi-raw/*.avi                             (original DOSBox captures)
 #
-# For each input, the script creates (zstd is default; zlib requires --legacy-zlib):
+# For each input, the script creates (zstd is default; zlib requires --zlib):
 #   <stem>_zstd.zmbc   — ZMBC zstd
-#   <stem>_zlib.zmbc   — ZMBC zlib (only with --legacy-zlib)
+#   <stem>_zlib.zmbc   — ZMBC zlib (only with --zlib)
 #   <stem>_zstd.html   — per-pack HTML report for zstd (zmbc-encoder --report)
-#   <stem>_zlib.html   — per-pack HTML report for zlib (zmbc-encoder --report, only with --legacy-zlib)
+#   <stem>_zlib.html   — per-pack HTML report for zlib (zmbc-encoder --report, only with --zlib)
 # The per-pack reports use the same sibling-of-.zmbc layout as
 # scripts/zmbc-encode.sh, and accept the same --no-report / --report-dir
 # overrides for batch control.
@@ -67,7 +67,7 @@ OUTPUT_DIR="$project_root/benchmark-output/$TIMESTAMP"
 ARCHIVE_DIR=""    # set to reports/... when --archive is used
 ARCHIVE_ENABLED=1     # default ON; --no-archive sets to 0
 SKIP_ZSTD=false
-LEGACY_ZLIB=false     # default OFF; --legacy-zlib enables legacy zlib baseline
+ZLIB_MODE=false     # default OFF; --zlib enables zlib baseline
 GENERATE_REPORT=1       # default ON; --no-report sets this to 0
 REPORT_DIR=""           # empty = sibling-of-.zmbc (default); set = custom dir
 
@@ -76,7 +76,7 @@ show_help() {
     cat <<'EOF'
 zmbv-benchmark — pack every test fixture through the modern ZMBC zstd compression,
 compare against original and repacked sources, and print a report.
-The legacy zlib baseline is available via --legacy-zlib for historical comparison.
+The zlib baseline is available via --zlib for historical comparison.
 
 Usage:
   scripts/local/zmbv-benchmark.sh [options] [<input-file> ...]
@@ -100,7 +100,7 @@ Options:
                       every input. Benchmark markdown report still
                       written.
   --skip-zstd           Skip zstd packing to save time
-  --legacy-zlib       Also benchmark the legacy zlib baseline (off by default)
+  --zlib       Also benchmark the zlib baseline (off by default)
   --archive           Save run to reports/ for historical tracking (default)
   --no-archive         Skip archiving this run
   -h, --help          Show this help
@@ -118,7 +118,7 @@ while [[ $# -gt 0 ]]; do
         --archive) ARCHIVE_ENABLED=1; shift ;;
         --no-archive) ARCHIVE_ENABLED=0; shift ;;
         --skip-zstd) SKIP_ZSTD=true; shift ;;
-        --legacy-zlib) LEGACY_ZLIB=true; shift ;;
+        --zlib) ZLIB_MODE=true; shift ;;
         -h|--help) show_help; exit 0 ;;
         --) shift; break ;;
         -*)
@@ -427,9 +427,9 @@ benchmark_one() {
         fi
     fi
 
-    # -- zlib (legacy baseline, off by default) ──────────────
+    # -- zlib (zlib baseline, off by default) ──────────────
     local zlib_size="" zlib_time="" zlib_dec_time="" zlib_dec_mem=""
-    if $LEGACY_ZLIB; then
+    if $ZLIB_MODE; then
         local zlib_out="$OUTPUT_DIR/${stem}_zlib.zmbc"
         IFS='|' read -r zlib_size zlib_time <<< "$(pack_one "$input" "$zlib_out" zlib "zlib")"
         if [[ -n "$zlib_size" && "$zlib_size" != "FAIL" ]]; then

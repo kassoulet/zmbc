@@ -75,7 +75,7 @@ strip event is recorded inline in the §A tier Status: header below.
 | — | T.8/T.7 | Display Aspect Ratio (PAR 4:3) byte + auto-rescale for zoomed DOS captures. |
 | — | — | Default GOP size changed to 256 frames (was `round(10 × fps)`). |
 | — | — | `--zlib-level` plumbing, dead-encoder fix, batch-script parallelism, `--kf50` variants, Opus audio. |
-| — | `7e7a41a` | Historic-comment cleanup: `pre-O.9b` → `legacy per-frame`, clippy silence. |
+| — | `7e7a41a` | Historic-comment cleanup: `pre-O.9b` → `per-frame`, clippy silence. |
 | — | `a321b94` | Docs & Workspace consolidation: dropped `web/`, deleted `TASKS.md`, introduced `knowledge.md`. |
 
 ---
@@ -86,7 +86,7 @@ strip event is recorded inline in the §A tier Status: header below.
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
-record. Pick up any time; and are gated on §B.2 (Cloudflare deploy).
+record. Pick up any time; and are gated on §B.2 (S3 bucket).
 
 ### Desktop player: ffmpeg-backed general player (NOT FOR NOW)
 
@@ -126,7 +126,7 @@ diagnostics should go through a logging facade.
 The `-m 0|1` / `--mode 0|1` numeric flag was replaced with `--mode zlib|zstd`
 (opt-in zlib; default is `zstd` when no flag is given). Phase 1 (the warn-
 only step) shipped originally with a stderr notice on `--mode 0` /
-`--zlib-level`; after the `--mode` flag redesign, `warn_legacy_zlib_opts()`
+`--zlib-level`; after the `--mode` flag redesign, `warn_zlib_opts()`
 now fires when `--mode zlib` or `--zlib-level` is passed explicitly. The
 deprecation warning for `--mode zlib` remains active. `docs/DEPS.md` notes
 that `flate2` is encoder-deprecated but decoder-side permanent for legacy
@@ -141,7 +141,7 @@ to Zstd (`CompressionType::Zstd`):
 | Wasm support | No (`flate2` native only) | Yes (`zstd` has `wasm` feature) |
 | Rust ecosystem | Stable | Active, maintained by Facebook |
 Zstd is the default compression. Use `--mode zlib` to opt into zlib for
-compatibility with legacy tools.
+compatibility with tools.
 
 **Why keep zlib in the decoder:** Archives encoded with zlib already exist
 in the wild (the `avi-zmbc/` test fixtures). The decoder MUST keep
@@ -159,17 +159,17 @@ tests, and docs.
 **Phase 2b -- Remove zlib encode path (future, post-1.0):** Remove
 `CompressionType::Zlib` from `ZmbzEncoder::new()`. Remove `--mode zlib`,
 `--zlib-level` CLI flags. Remove the encoder's zlib write path.
-Decoder side stays for legacy files.
+Decoder side stays for files.
 
 ### Giscus comments on web video gallery
 
-**Status:** [ ] open — Priority: Medium — gated on §B.2 (Cloudflare deploy).
+**Status:** [ ] open — Priority: Medium.
 
 Integrate [giscus](https://giscus.app/) — comments via GitHub Discussions —
 into the `zmbc-web-player/` watch view.
 
 **Setup:** Public repo, Discussions enabled, giscus GitHub App installed,
-HTTPS via Cloudflare Pages (§B.2). Configure at giscus.app for the
+HTTPS on the web player host. Configure at giscus.app for the
 `data-repo-id`, `data-category-id` mapping parameters.
 
 **Deliverables:** Rendered comment thread under each capture; reactions
@@ -255,14 +255,12 @@ and destruction levels.
 
   **Scope:** ~400-600 lines across `zmbc-player/src/crt.rs`, `app.rs`, `ui.rs`, `main.rs`
 
-**Cross-ref:** `docs/spec/CRT_SHADERS.md` (design specification)
+**Cross-ref:** `docs/spec/CRT_SHADERS.md` (design specification)### Studio upload portal + S3 CDN
 
-### Studio upload portal + webplayer CDN
-
-**Status:** [ ] open — Priority: Medium — Upload portal frontend shipped (`#/upload` route, drag-and-drop, progress bar, presigned POST, WASM header parsing, auto-redirect to studio). CDN deployment gated on §B.2 (Cloudflare deploy).
+**Status:** [ ] open — Priority: Medium — Upload portal frontend shipped (`#/upload` route, drag-and-drop, progress bar, presigned POST, WASM header parsing, auto-redirect to studio). S3 CDN deployment gated on §B.2 (S3 bucket setup).
 
 Design and build the studio upload portal (`#/upload` route) and wire it
-through to the S3-compatible media store (RustFS). Uploaded files are then
+through to an S3-compatible object store. Uploaded files are then
 available for metadata editing in the studio and streaming in the web player.
 
 **Architecture:**
@@ -272,7 +270,7 @@ upload). Completed encodes are uploaded directly via the **studio** web
 portal (`#/upload`) by the operator:
 
 ```
-Batch encode: farm → local disk → operator picks files → studio upload (#/upload) → RustFS
+Batch encode: farm → local disk → operator picks files → studio upload (#/upload) → S3
 Metadata:     studio (#/studio?url=...) → operator edits metadata → download .meta.json sidecar
 ```
 
@@ -280,16 +278,17 @@ Metadata:     studio (#/studio?url=...) → operator edits metadata → download
 
 1. **Upload portal** (`zmbc-web-player/src/upload.ts`, `#/upload`):
    - Drag-and-drop `.zmbc` file upload with progress bar
-   - Presigned POST to RustFS (S3-compatible media server)
+   - Presigned POST to S3 endpoint
    - Header parsing via WASM decoder for file metadata display
    - Local IndexedDB fallback for offline/dev use
    - Auto-redirect to studio (`#/studio?url=...`) after upload for metadata
      editing
 
 2. **Webplayer integration**:
-   - `manifest.json` / `catalog.json` generator that scans the RustFS
+   - `manifest.json` / `catalog.json` generator that scans the S3
      bucket and produces the capture manifest consumed by `zmbc-web-player/`
-   - `Range` request support for streaming `.zmbc` files
+   - `Range` request support for streaming `.zmbc` files (S3 native)
+
 3. **Farm integration**:
    - Farm writes completed encodes to a local output directory
    - A script scans the output directory and lists new `.zmbc` files
@@ -300,15 +299,13 @@ Metadata:     studio (#/studio?url=...) → operator edits metadata → download
 - Rust `object_store` crate for all S3 interactions (farm uploads, catalog
   generation). `object_store` provides a uniform async trait-based API across
   AWS S3, GCS, Azure, and any S3-compatible provider — no Python boto3.
-- Upload portal uses a presigned POST endpoint served by the farm or a
-  lightweight stub; falls back to browser's IndexedDB when no S3 is available
-- S3-compatible: Cloudflare R2 (§B.2), MinIO (local dev), RustFS, Garage
+- Upload portal uses presigned POST to the S3 bucket; falls back to
+  browser's IndexedDB when no S3 endpoint is configured
 - All `object_store` backends are interchangeable via endpoint URL
 
-**Gating:** Requires §B.2 (Cloudflare deployment) for the CDN bucket.
-The upload portal can be designed/built independently with MinIO or RustFS
-with any S3-compatible provider (MinIO for dev, real provider for
-production).
+**Gating:** Requires §B.2 (S3 bucket setup) for the media store.
+The upload portal can be designed/built independently with any S3-compatible
+backend for local dev (e.g. MinIO).
 
 **Scope note:** ~40-60 person-hours for Rust CLI + farm integration;
 +20-30 for the web upload portal.
@@ -388,7 +385,7 @@ authenticated users (private).
 - No per-user access control lists. Just the three-tier visibility model.
 
 **Gating:** Independent of §B.2 for the metadata + UI work. Server-side
-enforcement (private ≠ no public read) is gated on §B.2.
+enforcement (private ≠ no public read) is gated on §B.2 (S3 bucket policies).
 
 ---
 
@@ -459,13 +456,13 @@ All 5 scope items delivered:
 **Non-goals restated:**
 - Existing `.png` thumbnails on disk are NOT converted — backward compat only
 - AVIF is NOT used inside the `.zmbc` container — purely for sidecar assets
-- AVIF adoption does NOT block §B.2 (Cloudflare deploy) — thumbnail format is independent of hosting
+- AVIF adoption does NOT block §B.2 (thumbnail format is independent of hosting)
 
 ---
 
 ## §B — Blocked (external resources)
 
-**Status:** 3 blocked items. Cannot make progress without external input.
+**Status:** 2 blocked items. Cannot make progress without external input.
 
 ### §B.1 Zero screen tearing, no interleaving artifacts, no timing drift over 5+ minute playback
 
@@ -476,24 +473,30 @@ R.1, R.8 (lockstep audio math via `cumulative_samples()`), and R.9 are
 resolved — re-encode pipeline + clock math + audio fix remain installed.
 Only the human-eye + capture-card visual check remains outstanding.
 
-### §B.2 Cloudflare deployment (Phase 3.3)
+### §B.2 S3-compatible object storage — media bucket
 
-**Status:** [~] blocked on Cloudflare accounts + domain + R2 bucket.
+**Status:** [~] blocked on S3 account + access keys + bucket creation.
+
+The project uses an **S3-compatible object store** as the production media
+backend. Any provider supporting the S3 API works (MinIO for local dev, AWS S3, etc.).
 
 Four pieces, treated as one entry because they ship together:
 
-- **§B.2.a** Configure Cloudflare Pages for static site hosting.
-- **§B.2.b** Set up Cloudflare R2 bucket for `.zmbc` assets.
-- **§B.2.c** Wire range-request support (CORS, `Range` headers) on R2.
-- **§B.2.d** Deploy and validate end-to-end — load `.zmbc` from R2 →
-  Wasm decode → WebGL render.
+- **§B.2.a** Create an S3 bucket (`zmbc`) in the desired region.
+- **§B.2.b** Generate S3 access key + secret key via the provider's console.
+- **§B.2.c** Configure bucket CORS policy and public-read ACL.
+- **§B.2.d** Deploy and validate end-to-end — upload `.zmbc` to S3 →
+  nginx proxy → Wasm decode → WebGL render.
 
-The web-player pipeline is shipped but the live deployment
-(`zmbc-web-player/` → Cloudflare Pages) is gated on accounts.
+**Endpoint format:** `https://s3.REGION.example.com/BUCKET/...` (path-style)
 
-Cross-references: (giscus is client-side and works with any static
-host; no additional infra needed beyond what §B.2 already provides);
-ARCHITECTURE.md §8.6 for the original architectural context.
+**Web player hosting** is separate from the S3 bucket (not gated on this item).
+The web player (nginx + Vite-built SPA) proxies media requests to the
+S3 bucket or accesses it directly via CORS presigned URLs.
+
+Cross-references: (upload portal writes to S3); (giscus
+comments only need the web player host to have HTTPS — independent of
+§B.2).
 
 ### §B.3 In-browser wasm encoder (custom Rust ZMBV decoder)
 
@@ -600,3 +603,44 @@ per-GOP time/audio is active), **16-byte** trailer, max fixture size
 | [`docs/FORMAT.md`](./FORMAT.md) | Byte-by-byte container spec. | §6 (max-dim rule, `2111bc5`); §E2 (reserved-bit contract); §E8 (forward_readable SKIP). |
 | [`docs/DEPS.md`](./DEPS.md) | External dependency reference. | Runtime + dev + CI tools. |
 | [`knowledge.md`](../knowledge.md) | Agent-context mirror of this file | Same §A/§B/§C scheme + per-commit archaeology. |
+
+## S3 Configuration Reference
+
+| Variable | Description |
+|---|---|
+| `S3_REGION` | Object storage region (e.g. `us-east-1`) |
+| `S3_BUCKET` | Bucket name (e.g. `zmbc`) |
+| `S3_ACCESS_KEY` | S3 access key (generated by provider) |
+| `S3_SECRET_KEY` | S3 secret key (generated by provider) |
+| `MEDIA_BASE_URL` | S3 API endpoint used by nginx proxy_pass |
+| `ZMBC_S3_UPLOAD_URL` | Upload portal presigned POST endpoint |
+| `ZMBC_CDN_BASE_URL` | Public CDN base URL for watch/studio links |
+
+**Bucket policy:** Public-read for serving files. Write operations use
+access keys. CORS policy must allow the web player's origin.
+
+**Setup steps (one-time):**
+
+```bash
+# 1. Configure your S3 provider (example with MinIO Client)
+mc alias set my-s3 https://s3.REGION.example.com \
+  $S3_ACCESS_KEY $S3_SECRET_KEY --api S3v4
+mc mb my-s3/zmbc
+mc anonymous set download my-s3/zmbc
+
+# 2. Set CORS policy
+cat > cors.json <<EOF
+{
+  "CORSRules": [{
+    "AllowedOrigins": ["*"],
+    "AllowedMethods": ["GET", "HEAD", "PUT", "POST"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["Accept-Ranges", "Content-Range", "Content-Length"]
+  }]
+}
+EOF
+mc admin bucket cors import my-s3/zmbc cors.json
+
+# 3. Upload test file
+mc cp demo.zmbc my-s3/zmbc/zmbc-tv/
+```
