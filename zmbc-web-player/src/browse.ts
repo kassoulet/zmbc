@@ -38,7 +38,7 @@ const ANIM_FRAME_MS = 150;
 async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<ZmbcMetadata | null> {
   try {
     const decoder = new Decoder();
-    await decoder.loadStreaming(url);
+    await decoder.load(url);
     if (decoder.frameCount === 0) return null;
 
     const header = decoder.getHeader();
