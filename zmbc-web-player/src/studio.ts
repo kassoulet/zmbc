@@ -18,14 +18,11 @@ import { TIMEOUT_META_SIDECAR, TIMEOUT_FILE_PROBE, TIMEOUT_POUET_API } from "zmb
 import { formatSize } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
-import { canvasToDataURL } from "zmbc-web-player-shared/image-format";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
-/** Number of evenly-spaced thumbnail candidates to pre-generate. */
-const THUMBNAIL_CANDIDATES = 16;
 /** Pouët API endpoints. */
 const POUET_SEARCH_URL = "https://api.pouet.net/v1/search/prod/";
 const POUET_PROD_URL = "https://api.pouet.net/v1/prod/";
@@ -75,13 +72,6 @@ interface PouetCandidate {
   score: number;
 }
 
-/** Thumbnail candidate info. */
-interface ThumbnailCandidate {
-  frame: number;
-  dataUrl: string;
-  selected: boolean;
-}
-
 // ── State ──────────────────────────────────────────────────────────────
 
 interface StudioState {
@@ -90,7 +80,6 @@ interface StudioState {
   decoder: Decoder | null;
   originalMeta: VideoMeta | null;   // as loaded from .meta.json
   meta: VideoMeta | null;           // current edited values
-  thumbnailCandidates: ThumbnailCandidate[];
   selectedThumbnailFrame: number | null;
   /** Current frame displayed in the live preview canvas. */
   previewFrame: number;
@@ -108,7 +97,6 @@ let state: StudioState = {
   decoder: null,
   originalMeta: null,
   meta: null,
-  thumbnailCandidates: [],
   selectedThumbnailFrame: null,
   previewFrame: 0,
   pouetCandidates: [],
@@ -154,8 +142,8 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
     // 4. Show video info card
     renderVideoInfo();
 
-    // 5. Generate thumbnail candidates (async, shows spinner)
-    generateThumbnailCandidates();
+    // 5. Set up the live preview canvas and scrubber
+    setupLivePreview();
 
     statusEl.textContent = "Ready";
     statusEl.className = "studio-status ready";
@@ -403,10 +391,7 @@ const TEMPLATE = `
               <div class="thumbnail-placeholder">No thumbnail selected</div>
             </div>
 
-            <!-- Quick-select candidate grid (pre-generated evenly-spaced frames) -->
-            <div id="thumbnail-grid" class="thumbnail-grid">
-              <div class="thumbnail-loading">Generating candidates…</div>
-            </div>
+
           </div>
         </section>
       </div>
@@ -556,27 +541,26 @@ async function showPreviewFrame(frameIndex: number): Promise<void> {
   }
 }
 
-// ── Thumbnail generation ───────────────────────────────────────────────
+// ── Live preview setup (no auto-generated candidates) ──────────────────────
 
-async function generateThumbnailCandidates(): Promise<void> {
+async function setupLivePreview(): Promise<void> {
   const decoder = state.decoder;
   const header = state.header;
   if (!decoder || !header) return;
 
-  const gridEl = document.getElementById("thumbnail-grid");
   const canvEl = document.getElementById("studio-thumb-canvas") as HTMLCanvasElement | null;
-  if (!gridEl) return;
+  if (!canvEl) return;
 
   const frameCount = decoder.frameCount;
-  if (frameCount === 0) {
-    gridEl.innerHTML = `<div class="thumbnail-loading">No frames available.</div>`;
-    return;
-  }
+  if (frameCount === 0) return;
 
-  // ── Set up the live preview ─────────────────────────────────────────
+  // Restore saved keyframe selection, or start at frame 0
   const existingKeyframe = state.meta?.thumbnail_keyframe ?? null;
   const initialFrame = existingKeyframe ?? 0;
   state.previewFrame = initialFrame;
+  if (existingKeyframe !== null) {
+    state.selectedThumbnailFrame = existingKeyframe;
+  }
 
   // Configure the scrubber
   const scrubber = document.getElementById("studio-thumb-scrubber") as HTMLInputElement;
@@ -585,134 +569,25 @@ async function generateThumbnailCandidates(): Promise<void> {
     scrubber.value = String(initialFrame);
   }
 
-  // Show the initial frame on the live preview canvas
-  if (canvEl) {
-    // Set a fixed display size so the canvas fills the card nicely.
-    const maxPreviewW = 300;
-    const maxPreviewH = 200;
-    const scale = Math.min(maxPreviewW / header.width, maxPreviewH / header.height, 1);
-    canvEl.style.width = `${Math.round(header.width * scale)}px`;
-    canvEl.style.height = `${Math.round(header.height * scale)}px`;
-  }
-  showPreviewFrame(initialFrame);
+  // Set display size so the canvas fills the card nicely
+  const maxPreviewW = 300;
+  const maxPreviewH = 200;
+  const scale = Math.min(maxPreviewW / header.width, maxPreviewH / header.height, 1);
+  canvEl.style.width = `${Math.round(header.width * scale)}px`;
+  canvEl.style.height = `${Math.round(header.height * scale)}px`;
 
-  // ── Pre-generate evenly-spaced candidates for the quick-select grid ─
-  gridEl.innerHTML = `<div class="thumbnail-loading">Generating ${THUMBNAIL_CANDIDATES} candidates…</div>`;
-
-  const candidates: ThumbnailCandidate[] = [];
-
-  const step = Math.max(1, Math.floor(frameCount / THUMBNAIL_CANDIDATES));
-  const indices: number[] = [];
-  for (let i = 0; i < THUMBNAIL_CANDIDATES && indices.length < THUMBNAIL_CANDIDATES; i++) {
-    const frame = Math.min(i * step, frameCount - 1);
-    indices.push(frame);
-  }
-  // Always include the existing keyframe if not already in the list
-  if (existingKeyframe !== null && !indices.includes(existingKeyframe)) {
-    indices[indices.length - 1] = existingKeyframe;
-  }
-
-  const uniqueIndices = [...new Set(indices)].sort((a, b) => a - b);
-
-  for (const frameIdx of uniqueIndices) {
-    try {
-      const result = await decoder.decodeFrameAt(frameIdx);
-      const safe = new Uint8Array(result.pixels);
-      const tmpC = document.createElement("canvas");
-      tmpC.width = result.width;
-      tmpC.height = result.height;
-      const ctx = tmpC.getContext("2d")!;
-      const imgData = new ImageData(
-        new Uint8ClampedArray(safe.buffer, safe.byteOffset, safe.byteLength),
-        result.width,
-        result.height,
-      );
-      ctx.putImageData(imgData, 0, 0);
-      const dataUrl = canvasToDataURL(tmpC);
-
-      candidates.push({
-        frame: frameIdx,
-        dataUrl,
-        selected: existingKeyframe === frameIdx,
-      });
-    } catch {
-      // Skip frames that fail to decode
-    }
-  }
-
-  state.thumbnailCandidates = candidates;
-
-  // Set selected from existing meta or fall back to first candidate
-  if (existingKeyframe !== null) {
-    state.selectedThumbnailFrame = existingKeyframe;
-  } else if (candidates.length > 0) {
-    state.selectedThumbnailFrame = candidates[0].frame;
-    candidates[0].selected = true;
-  }
-
-  renderThumbnailGrid();
-}
-
-function renderThumbnailGrid(): void {
-  const gridEl = document.getElementById("thumbnail-grid");
-  const currentEl = document.getElementById("thumbnail-current");
-  if (!gridEl || !currentEl) return;
-
-  if (state.thumbnailCandidates.length === 0) {
-    gridEl.innerHTML = `<div class="thumbnail-loading">No candidates generated.</div>`;
-    return;
-  }
-
-  // Update the selected-thumbnail preview badge.
+  // Show initial frame and update selected-thumbnail display
+  await showPreviewFrame(initialFrame);
   updateSelectedThumbnailDisplay();
-
-  // Render grid
-  gridEl.innerHTML = state.thumbnailCandidates
-    .map(
-      (tc) => `
-    <div class="thumbnail-option ${tc.selected ? "selected" : ""}"
-         data-frame="${tc.frame}">
-      <img src="${tc.dataUrl}" alt="Frame ${tc.frame}" loading="lazy"
-           class="thumbnail-img" style="image-rendering: pixelated;" />
-      <div class="thumbnail-frame-label">#${tc.frame}</div>
-    </div>
-  `
-    )
-    .join("");
-
-  // Bind click — clicking a candidate selects it AND jumps the live preview to that frame
-  gridEl.querySelectorAll(".thumbnail-option").forEach((el) => {
-    el.addEventListener("click", () => {
-      const frame = parseInt((el as HTMLElement).dataset.frame || "0", 10);
-      selectThumbnailFrame(frame);
-      // Also show the frame in the live preview for confirmation.
-      showPreviewFrame(frame);
-    });
-  });
 }
 
-/** Mark a frame as the selected thumbnail and update all displays. */
+/** Mark a frame as the selected thumbnail and update the display. */
 function selectThumbnailFrame(frame: number): void {
   state.selectedThumbnailFrame = frame;
-
-  // Update candidate grid selection.
-  const gridEl = document.getElementById("thumbnail-grid");
-  if (gridEl) {
-    gridEl.querySelectorAll(".thumbnail-option").forEach((e) => {
-      const f = parseInt((e as HTMLElement).dataset.frame || "-1", 10);
-      e.classList.toggle("selected", f === frame);
-    });
-  }
-
-  // Update candidates array.
-  for (const tc of state.thumbnailCandidates) {
-    tc.selected = tc.frame === frame;
-  }
-
   updateSelectedThumbnailDisplay();
 }
 
-/** Refresh the "selected thumbnail" preview badge. */
+/** Refresh the "selected thumbnail" display badge. */
 function updateSelectedThumbnailDisplay(): void {
   const currentEl = document.getElementById("thumbnail-current");
   if (!currentEl) return;
@@ -720,26 +595,13 @@ function updateSelectedThumbnailDisplay(): void {
   const selectedFrame = state.selectedThumbnailFrame;
 
   if (selectedFrame !== null) {
-    // Try to find a pre-generated candidate; if not found, show placeholder.
-    const tc = state.thumbnailCandidates.find((c) => c.frame === selectedFrame);
-    if (tc) {
-      currentEl.style.display = "block";
-      currentEl.innerHTML = `
-        <div class="thumbnail-current-header">
-          <span class="thumbnail-current-badge">Selected: Frame #${tc.frame}</span>
-        </div>
-        <img src="${tc.dataUrl}" alt="Selected thumbnail" class="thumbnail-current-img"
-             style="image-rendering: pixelated;" />
-      `;
-    } else {
-      currentEl.style.display = "block";
-      currentEl.innerHTML = `
-        <div class="thumbnail-current-header">
-          <span class="thumbnail-current-badge">Selected: Frame #${selectedFrame}</span>
-        </div>
-        <div class="thumbnail-current-placeholder">✓ Frame ${selectedFrame} picked</div>
-      `;
-    }
+    currentEl.style.display = "block";
+    currentEl.innerHTML = `
+      <div class="thumbnail-current-header">
+        <span class="thumbnail-current-badge">Selected: Frame #${selectedFrame}</span>
+      </div>
+      <div class="thumbnail-current-placeholder">✓ Frame ${selectedFrame} picked</div>
+    `;
   } else {
     currentEl.style.display = "none";
     currentEl.innerHTML = `<div class="thumbnail-placeholder">No thumbnail selected</div>`;
