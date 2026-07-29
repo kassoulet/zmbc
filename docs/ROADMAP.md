@@ -86,7 +86,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 3 active open + 1 deferred post-1.0
+**Status:** 4 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -230,6 +230,53 @@ The upload portal can be designed/built independently with any S3-compatible
 backend for local dev (e.g. RustFS, MinIO).
 
 **Scope note:** ~20-30 person-hours for the web upload portal.
+
+### SceneID authentication — pouët.net SSO for studio + upload
+
+**Status:** [ ] open — Priority: Medium
+
+Integrate [SceneID](https://id.scene.org/docs/) — the demoscene community's
+central SSO (OAuth 2.0 Authorization Code flow) — into the web player.
+Enables users to log in with their pouët.net credentials and perform
+authorised actions (upload, edit metadata, comment).
+
+**Key endpoints** (standard OAuth 2.0):
+- Authorize: `https://id.scene.org/oauth/authorize/`
+- Token: `https://id.scene.org/oauth/token/`
+- API: `https://id.scene.org/api/3.0/me/` (returns display name, user ID)
+
+**Scope items:**
+1. **OAuth client registration** — contact SceneID admins to register
+   zmbc.stream, obtain client ID + secret for the web player domain
+2. **Login button** — "Sign in with SceneID" in the web player header
+   (watch page, studio, upload portal). Redirects to SceneID, handles
+   callback with auth code exchange
+3. **Session management** — store access token in browser session
+   (sessionStorage, not localStorage); auto-refresh on page reload via
+   SceneID's token lifecycle
+4. **Scoped access** — `basic` scope (display name, user ID) for most
+   actions; `user:email` scope requested only for upload/studio
+   operations where pouët.net identity verification matters
+5. **Authorized actions** — gate upload portal and studio metadata
+   editing behind SceneID login. Read-only browse/watch remain public
+6. **UI** — show logged-in user's display name + avatar in header;
+   logout button clears session
+7. **Documentation** — add SceneID registration steps to CONTRIBUTING.md
+   and deploy docs
+
+**Why SceneID (not a general OAuth provider):** The site targets the
+international demoscene community. SceneID is the de facto SSO for
+pouët.net, demoparty websites, and demoscene tools. Using it means:
+- Users already have accounts — no new registration friction
+- Pouët metadata edits can be linked to the correct pouët.net user
+- Upload attribution is backed by SceneID's established identity system
+
+**Gating:** (upload portal) needed for upload-gated actions.
+The SceneID login button + session management can ship independently
+on watch/studio pages before the upload gate is wired in.
+
+**Scope note:** ~16-24 person-hours for OAuth integration + login UI
++ session management; +8-12h for gating upload/studio behind auth.
 
 ---
 
