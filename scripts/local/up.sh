@@ -126,24 +126,12 @@ check_prereqs() {
         ok_flag=false
     fi
 
-    # MinIO Client (optional — works with any S3-compatible store including RustFS)
-    # Note: some systems ship GNU Midnight Commander as 'mc'. We verify by
-    # checking the version string for "MinIO" (Midnight Commander doesn't
-    # mention MinIO in its --version output).
-    HAS_MC=false
-    if command -v mc &>/dev/null; then
-        if mc --version 2>&1 | grep -qi minio; then
-            info "MinIO Client (mc) available — will auto-configure bucket"
-            HAS_MC=true
-        else
-            warn "'mc' found but it's not the MinIO Client (it's $(mc --version 2>&1 | head -1))."
-            warn "  Bucket setup requires the actual MinIO Client:"
-            warn "    https://min.io/docs/minio/linux/reference/minio-mc.html"
-        fi
-    fi
-    if [ "$HAS_MC" != true ]; then
-        warn "MinIO Client (mc) not found. Bucket setup will be manual."
-        warn "  Install: https://min.io/docs/minio/linux/reference/minio-mc.html"
+    # curl must support --aws-sigv4 (curl ≥ 7.75) for S3 bucket setup
+    # Note: --version doesn't list this feature; check --help all instead.
+    if curl --help all | grep -q aws-sigv4; then
+        info "curl supports --aws-sigv4 — will auto-configure S3 bucket"
+    else
+        warn "curl is too old for --aws-sigv4 (need ≥ 7.75). Bucket setup will be manual."
     fi
 
     # Port collision checks
@@ -244,46 +232,84 @@ start_rustfs() {
 }
 
 setup_bucket() {
-    if [ "$HAS_MC" != true ]; then
-        warn "Skipping bucket setup (mc not available)"
-        warn "  After RustFS starts, run:"
-        warn "    mc alias set local http://localhost:${RUSTFS_PORT_API} ${RUSTFS_ACCESS_KEY} ${RUSTFS_SECRET_KEY} --api S3v4"
-        warn "    mc mb local/${S3_BUCKET}"
-        warn "    mc anonymous set download local/${S3_BUCKET}"
-        return
+    info "Setting up S3 bucket '${S3_BUCKET}' via S3 REST API…"
+
+    local api_base="http://localhost:${RUSTFS_PORT_API}"
+    local auth_args=(--aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" --user "${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}")
+
+    # ── Create bucket ────────────────────────────────────────────────
+    info "  Creating bucket '${S3_BUCKET}'…"
+    if curl -s -X PUT "${auth_args[@]}" "${api_base}/${S3_BUCKET}" > /dev/null 2>&1; then
+        ok "  Bucket '${S3_BUCKET}' created"
+    else
+        warn "  Could not create bucket (may already exist — that's fine)."
     fi
 
-    info "Setting up S3 bucket '${S3_BUCKET}'…"
-
-    # Configure mc alias (--api S3v4 required for RustFS)
-    mc alias set local "http://localhost:${RUSTFS_PORT_API}" "$RUSTFS_ACCESS_KEY" "$RUSTFS_SECRET_KEY" --api S3v4 > /dev/null 2>&1 || true
-
-    # Create bucket (ignore "already exists" error)
-    mc mb "local/${S3_BUCKET}" 2>/dev/null || true
-
-    # Set public-read policy
-    mc anonymous set download "local/${S3_BUCKET}" > /dev/null 2>&1
-
-    # Set CORS policy
-    cat > /tmp/zmbv-cors.json <<'CORS_EOF'
+    # ── Set public-read bucket policy ────────────────────────────────
+    info "  Setting public-read bucket policy…"
+    local policy
+    policy=$(cat <<POLICY_EOF
 {
-  "CORSRules": [{
-    "AllowedOrigins": ["*"],
-    "AllowedMethods": ["GET", "HEAD", "PUT", "POST"],
-    "AllowedHeaders": ["*"],
-    "ExposeHeaders": ["Accept-Ranges", "Content-Range", "Content-Length"]
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": "*",
+    "Action": "s3:GetObject",
+    "Resource": "arn:aws:s3:::${S3_BUCKET}/*"
   }]
 }
-CORS_EOF
-    if mc admin bucket cors import "local/${S3_BUCKET}" /tmp/zmbv-cors.json 2>/dev/null; then
-        ok "CORS policy applied to bucket '${S3_BUCKET}'"
+POLICY_EOF
+)
+    if curl -s -X PUT "${auth_args[@]}" \
+        -H "Content-Type: application/json" \
+        -d "$policy" \
+        "${api_base}/${S3_BUCKET}?policy" > /dev/null 2>&1; then
+        ok "  Bucket policy set to public-read"
     else
-        warn "Could not set CORS policy via mc admin (RustFS may not support this API)."
-        warn "  If the upload portal shows CORS errors, configure CORS manually."
+        warn "  Could not set bucket policy (RustFS may use a different mechanism)."
     fi
-    rm -f /tmp/zmbv-cors.json
 
-    ok "Bucket '${S3_BUCKET}' ready (public-read, CORS configured)"
+    # ── Set CORS policy ──────────────────────────────────────────────
+    info "  Setting CORS policy…"
+    local cors_xml
+    cors_xml=$(cat <<'CORS_XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <CORSRule>
+    <AllowedOrigin>*</AllowedOrigin>
+    <AllowedMethod>GET</AllowedMethod>
+    <AllowedMethod>HEAD</AllowedMethod>
+    <AllowedMethod>PUT</AllowedMethod>
+    <AllowedMethod>POST</AllowedMethod>
+    <AllowedHeader>*</AllowedHeader>
+    <ExposeHeader>Accept-Ranges</ExposeHeader>
+    <ExposeHeader>Content-Range</ExposeHeader>
+    <ExposeHeader>Content-Length</ExposeHeader>
+  </CORSRule>
+</CORSConfiguration>
+CORS_XML
+)
+    if curl -s -X PUT "${auth_args[@]}" \
+        -H "Content-Type: application/xml" \
+        -d "$cors_xml" \
+        "${api_base}/${S3_BUCKET}?cors" > /dev/null 2>&1; then
+        ok "  CORS policy applied"
+    else
+        warn "  Could not set CORS policy (RustFS may not support this API)."
+        warn "  If the upload portal shows CORS errors, configure CORS manually:"
+        warn "    https://docs.aws.amazon.com/AmazonS3/latest/userguide/cors.html"
+    fi
+
+    # ── Verify ───────────────────────────────────────────────────────
+    info "  Verifying bucket access…"
+    if curl -s -o /dev/null -w "%{http_code}" "${api_base}/${S3_BUCKET}" 2>/dev/null | grep -q "200\|403"; then
+        ok "Bucket '${S3_BUCKET}' is accessible"
+    else
+        warn "  Bucket may not be fully configured yet."
+    fi
+
+    echo ""
+    ok "S3 bucket setup complete."
 }
 
 # ── Service: Farm ───────────────────────────────────────────────────────────
