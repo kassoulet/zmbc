@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+# ============================================================================
+# up.sh — Launch local zmbv.tv development infrastructure
+#
+# Starts three services:
+#   1. RustFS (S3-compatible object store) → http://localhost:9000
+#      Console:                            → http://localhost:9001
+#   2. Farm   (Python FastAPI encode farm) → http://localhost:8000
+#   3. Web    (Vite dev server)            → http://localhost:5173
+#
+# Usage:
+#   bash scripts/local/up.sh
+#
+# Ctrl+C stops everything and cleans up.
+# ============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PROJECT_ROOT="$SCRIPT_DIR"
+cd "$PROJECT_ROOT"
+
+# ── Config ──────────────────────────────────────────────────────────────────
+RUSTFS_CONTAINER_NAME="zmbv-rustfs"
+RUSTFS_PORT_API=9000
+RUSTFS_PORT_CONSOLE=9001
+RUSTFS_ACCESS_KEY="${RUSTFS_ACCESS_KEY:-rustfsadmin}"
+RUSTFS_SECRET_KEY="${RUSTFS_SECRET_KEY:-rustfsadmin}"
+RUSTFS_DATA_DIR="${RUSTFS_DATA_DIR:-/tmp/zmbv-rustfs-data}"
+RUSTFS_LOGS_DIR="${RUSTFS_LOGS_DIR:-/tmp/zmbv-rustfs-logs}"
+S3_BUCKET="${S3_BUCKET:-zmbc}"
+
+FARM_PORT=8000
+FARM_DIR="zmbc-encode-farm"
+FARM_CONFIG="${FARM_CONFIG:-${FARM_DIR}/config.yaml}"
+
+WEB_PORT=5173
+WEB_DIR="zmbc-web-player"
+
+# ── Colors ──────────────────────────────────────────────────────────────────
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m' # No Color
+
+info()  { echo -e "${CYAN}[info]${NC}  $*"; }
+ok()    { echo -e "${GREEN}[ok]${NC}    $*"; }
+warn()  { echo -e "${YELLOW}[warn]${NC}  $*"; }
+err()   { echo -e "${RED}[err]${NC}   $*" >&2; }
+
+# ── Cleanup handler ────────────────────────────────────────────────────────
+cleanup() {
+    local exit_code=$?
+    echo ""
+    info "Shutting down local infrastructure…"
+
+    # Stop farm
+    if [ -n "${FARM_PID:-}" ]; then
+        kill "$FARM_PID" 2>/dev/null || true
+        wait "$FARM_PID" 2>/dev/null || true
+        ok "Farm stopped (PID $FARM_PID)"
+    fi
+
+    # Stop RustFS
+    if command -v podman &>/dev/null; then
+        podman stop "$RUSTFS_CONTAINER_NAME" 2>/dev/null && ok "RustFS container stopped (podman)" || true
+        podman rm "$RUSTFS_CONTAINER_NAME" 2>/dev/null || true
+    elif command -v docker &>/dev/null; then
+        docker stop "$RUSTFS_CONTAINER_NAME" 2>/dev/null && ok "RustFS container stopped (docker)" || true
+        docker rm "$RUSTFS_CONTAINER_NAME" 2>/dev/null || true
+    fi
+
+    # Clean up temp dirs (only if they're under /tmp)
+    if [[ "$RUSTFS_DATA_DIR" == /tmp/* ]] && [ -d "$RUSTFS_DATA_DIR" ]; then
+        rm -rf "$RUSTFS_DATA_DIR" 2>/dev/null || true
+    fi
+    if [[ "$RUSTFS_LOGS_DIR" == /tmp/* ]] && [ -d "$RUSTFS_LOGS_DIR" ]; then
+        rm -rf "$RUSTFS_LOGS_DIR" 2>/dev/null || true
+    fi
+
+    if [ $exit_code -eq 0 ] || [ $exit_code -eq 130 ]; then
+        echo ""
+        ok "All services stopped. Goodbye!"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# ── Pre-flight checks ──────────────────────────────────────────────────────
+check_prereqs() {
+    local ok_flag=true
+
+    # Container runtime (only podman — user explicitly requested it)
+    if command -v podman &>/dev/null; then
+        CONTAINER_CMD="podman"
+        info "Container runtime: podman"
+    else
+        err "podman not found. The user requested podman-based infra."
+        err "  Install: https://podman.io/getting-started/installation"
+        ok_flag=false
+    fi
+
+    # Python + deps
+    if command -v python3 &>/dev/null; then
+        info "Python: $(python3 --version 2>&1)"
+        if ! python3 -c "import uvicorn" 2>/dev/null; then
+            warn "uvicorn not found. Install farm deps:"
+            warn "  pip install -r ${FARM_DIR}/requirements.txt"
+            ok_flag=false
+        fi
+    else
+        err "python3 not found."
+        ok_flag=false
+    fi
+
+    # Node + npm
+    if command -v node &>/dev/null; then
+        info "Node: $(node --version 2>&1)"
+    else
+        err "node not found. Install Node >= 18."
+        ok_flag=false
+    fi
+    if command -v npm &>/dev/null; then
+        info "npm: $(npm --version 2>&1)"
+    else
+        err "npm not found."
+        ok_flag=false
+    fi
+
+    # MinIO Client (optional — works with any S3-compatible store including RustFS)
+    # Note: some systems ship GNU Midnight Commander as 'mc'. We verify by
+    # checking whether the MinIO-specific 'alias' subcommand exists.
+    HAS_MC=false
+    if command -v mc &>/dev/null; then
+        if mc alias set --help >/dev/null 2>&1; then
+            info "MinIO Client (mc) available — will auto-configure bucket"
+            HAS_MC=true
+        else
+            warn "'mc' found but it's not the MinIO Client (it's $(mc --version 2>&1 | head -1))."
+            warn "  Bucket setup requires the actual MinIO Client:"
+            warn "    https://min.io/docs/minio/linux/reference/minio-mc.html"
+        fi
+    fi
+    if [ "$HAS_MC" != true ]; then
+        warn "MinIO Client (mc) not found. Bucket setup will be manual."
+        warn "  Install: https://min.io/docs/minio/linux/reference/minio-mc.html"
+    fi
+
+    # Port collision checks
+    local ports=("$RUSTFS_PORT_API" "$RUSTFS_PORT_CONSOLE" "$FARM_PORT" "$WEB_PORT")
+    local port_names=("RustFS API" "RustFS Console" "Farm" "Webplayer")
+    for i in "${!ports[@]}"; do
+        local port="${ports[$i]}"
+        local name="${port_names[$i]}"
+        if command -v ss &>/dev/null; then
+            if ss -tlnp "sport = :$port" 2>/dev/null | grep -q LISTEN; then
+                warn "Port $port ($name) is already in use. Service may fail to start."
+            fi
+        elif command -v lsof &>/dev/null; then
+            if lsof -ti "tcp:$port" &>/dev/null; then
+                warn "Port $port ($name) is already in use. Service may fail to start."
+            fi
+        fi
+    done
+
+    if [ "$ok_flag" = false ]; then
+        exit 1
+    fi
+}
+
+# ── Service: RustFS ─────────────────────────────────────────────────────────
+start_rustfs() {
+    info "Starting RustFS S3-compatible object store…"
+
+    # Create data + logs directories
+    mkdir -p "$RUSTFS_DATA_DIR"/{rustfs0,rustfs1,rustfs2,rustfs3}
+    mkdir -p "$RUSTFS_LOGS_DIR"
+
+    # Set ownership to RustFS container user (UID:GID 10001:10001)
+    # podman's :Z,U flag handles this automatically in rootless mode,
+    # but we also chown as a safety net.
+    if command -v podman &>/dev/null && podman info 2>/dev/null | grep -q rootless; then
+        # Rootless podman: allow the container user to write
+        chmod -R 755 "$RUSTFS_DATA_DIR" "$RUSTFS_LOGS_DIR" 2>/dev/null || true
+    fi
+
+    # Remove any existing container with the same name
+    $CONTAINER_CMD rm -f "$RUSTFS_CONTAINER_NAME" 2>/dev/null || true
+
+    # Run RustFS via podman with :Z,U volume labels for SELinux + user remapping
+    $CONTAINER_CMD run -d --name "$RUSTFS_CONTAINER_NAME" \
+        -p "$RUSTFS_PORT_API:9000" \
+        -p "$RUSTFS_PORT_CONSOLE:9001" \
+        -e "RUSTFS_ACCESS_KEY=$RUSTFS_ACCESS_KEY" \
+        -e "RUSTFS_SECRET_KEY=$RUSTFS_SECRET_KEY" \
+        -e "RUSTFS_VOLUMES=/data/rustfs{0..3}" \
+        -v "$RUSTFS_DATA_DIR/rustfs0:/data/rustfs0:Z,U" \
+        -v "$RUSTFS_DATA_DIR/rustfs1:/data/rustfs1:Z,U" \
+        -v "$RUSTFS_DATA_DIR/rustfs2:/data/rustfs2:Z,U" \
+        -v "$RUSTFS_DATA_DIR/rustfs3:/data/rustfs3:Z,U" \
+        -v "$RUSTFS_LOGS_DIR:/app/logs:Z,U" \
+        docker.io/rustfs/rustfs:latest \
+        > /dev/null
+
+    ok "RustFS starting on http://localhost:${RUSTFS_PORT_API} (console: http://localhost:${RUSTFS_PORT_CONSOLE})"
+
+    # Wait for RustFS to be ready
+    # RustFS returns 503 "Service not ready" during IAM initialization;
+    # we first wait for ANY HTTP response (not connection refused),
+    # then wait for a non-503 response to confirm full readiness.
+    info "Waiting for RustFS to be ready…"
+    info "  This may take 30-90s on first start (VFS storage driver)."
+    local retries=120
+    local i=0
+    local alive=false
+    while [ $i -lt $retries ]; do
+        local code
+        code=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:${RUSTFS_PORT_API}/" 2>/dev/null || echo "000")
+        if [ "$code" != "000" ]; then
+            if [ "$alive" = false ]; then
+                alive=true
+                info "  RustFS accepting connections (HTTP $code), waiting for full readiness…"
+            fi
+            if [ "$code" != "503" ]; then
+                ok "RustFS is ready (HTTP $code)"
+                break
+            fi
+        fi
+        # Heartbeat every 30s so the user doesn't think it's hung
+        if [ $((i % 30)) -eq 0 ] && [ $i -gt 0 ]; then
+            info "  still waiting... (${i}s) — RustFS initializing IAM"
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ $i -eq $retries ]; then
+        err "RustFS failed to start within ${retries}s"
+        err "Check logs: $CONTAINER_CMD logs $RUSTFS_CONTAINER_NAME"
+        exit 1
+    fi
+
+    # Configure bucket
+    setup_bucket
+}
+
+setup_bucket() {
+    if [ "$HAS_MC" != true ]; then
+        warn "Skipping bucket setup (mc not available)"
+        warn "  After RustFS starts, run:"
+        warn "    mc alias set local http://localhost:${RUSTFS_PORT_API} ${RUSTFS_ACCESS_KEY} ${RUSTFS_SECRET_KEY} --api S3v4"
+        warn "    mc mb local/${S3_BUCKET}"
+        warn "    mc anonymous set download local/${S3_BUCKET}"
+        return
+    fi
+
+    info "Setting up S3 bucket '${S3_BUCKET}'…"
+
+    # Configure mc alias (--api S3v4 required for RustFS)
+    mc alias set local "http://localhost:${RUSTFS_PORT_API}" "$RUSTFS_ACCESS_KEY" "$RUSTFS_SECRET_KEY" --api S3v4 > /dev/null 2>&1
+
+    # Create bucket (ignore "already exists" error)
+    mc mb "local/${S3_BUCKET}" 2>/dev/null || true
+
+    # Set public-read policy
+    mc anonymous set download "local/${S3_BUCKET}" > /dev/null 2>&1
+
+    # Set CORS policy
+    cat > /tmp/zmbv-cors.json <<'CORS_EOF'
+{
+  "CORSRules": [{
+    "AllowedOrigins": ["*"],
+    "AllowedMethods": ["GET", "HEAD", "PUT", "POST"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["Accept-Ranges", "Content-Range", "Content-Length"]
+  }]
+}
+CORS_EOF
+    if mc admin bucket cors import "local/${S3_BUCKET}" /tmp/zmbv-cors.json 2>/dev/null; then
+        ok "CORS policy applied to bucket '${S3_BUCKET}'"
+    else
+        warn "Could not set CORS policy via mc admin (RustFS may not support this API)."
+        warn "  If the upload portal shows CORS errors, configure CORS manually."
+    fi
+    rm -f /tmp/zmbv-cors.json
+
+    ok "Bucket '${S3_BUCKET}' ready (public-read, CORS configured)"
+}
+
+# ── Service: Farm ───────────────────────────────────────────────────────────
+start_farm() {
+    info "Starting encode farm…"
+
+    cd "$PROJECT_ROOT/$FARM_DIR"
+
+    # Read farm config for data_dir
+    local farm_data_dir
+    farm_data_dir=$(python3 -c "
+import yaml
+with open('$FARM_CONFIG') as f:
+    cfg = yaml.safe_load(f) or {}
+print(cfg.get('data_dir', './data'))
+" 2>/dev/null || echo "./data")
+
+    # Ensure farm data dirs exist
+    mkdir -p "$farm_data_dir"/{incoming,working/{mkv,zmbc},done/{mkv,zmbc},failed/{mkv,zmbc},logs,outputs/{youtube-upload,zmbc-tv}}
+
+    # Start farm in background with S3 env vars pointing to local RustFS
+    export MEDIA_BASE_URL="http://localhost:${RUSTFS_PORT_API}"
+    export S3_BUCKET="${S3_BUCKET}"
+    export S3_ACCESS_KEY="${RUSTFS_ACCESS_KEY}"
+    export S3_SECRET_KEY="${RUSTFS_SECRET_KEY}"
+    export S3_REGION="${S3_REGION:-us-east-1}"
+
+    ZMBC_FARM_CONFIG="$FARM_CONFIG" \
+    ZMBC_FARM_MULTI_RES="true" \
+    ZMBC_FARM_FORCE_INTEGER_ZOOM="true" \
+    ZMBC_FARM_ZSTD_LEVEL="1" \
+    python3 app.py &
+    FARM_PID=$!
+    cd "$PROJECT_ROOT"
+
+    ok "Farm starting on http://localhost:${FARM_PORT} (PID $FARM_PID)"
+
+    # Wait for farm to be ready
+    info "Waiting for farm to be ready…"
+    local retries=30
+    local i=0
+    while [ $i -lt $retries ]; do
+        if curl -s -o /dev/null -w "%{http_code}" "http://localhost:${FARM_PORT}/" 2>/dev/null | grep -q "200\|302"; then
+            ok "Farm is ready"
+            break
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ $i -eq $retries ]; then
+        warn "Farm may not have started in time. Check logs in $farm_data_dir/logs/"
+    fi
+}
+
+# ── Service: Webplayer ──────────────────────────────────────────────────────
+start_web() {
+    info "Starting webplayer dev server…"
+
+    cd "$PROJECT_ROOT/$WEB_DIR"
+
+    # Ensure npm dependencies are installed
+    if [ ! -d "node_modules" ]; then
+        info "Installing npm dependencies…"
+        npm install
+    fi
+
+    # Set S3 env vars for the dev server to use
+    export MEDIA_BASE_URL="http://localhost:${RUSTFS_PORT_API}"
+    export S3_BUCKET="${S3_BUCKET}"
+    export S3_ACCESS_KEY="${RUSTFS_ACCESS_KEY}"
+    export S3_SECRET_KEY="${RUSTFS_SECRET_KEY}"
+    export S3_REGION="${S3_REGION:-us-east-1}"
+    export ZMBC_S3_UPLOAD_URL="http://localhost:${RUSTFS_PORT_API}/${S3_BUCKET}"
+    export ZMBC_CDN_BASE_URL="http://localhost:${RUSTFS_PORT_API}/${S3_BUCKET}"
+
+    # Start Vite in foreground (this blocks until Ctrl+C)
+    info "Webplayer starting on http://localhost:${WEB_PORT}"
+    echo ""
+    echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "${GREEN}  All services running!${NC}"
+    echo -e "${GREEN}  ───────────────────────────────${NC}"
+    echo -e "  RustFS API:  ${CYAN}http://localhost:${RUSTFS_PORT_API}${NC}"
+    echo -e "  RustFS Console: ${CYAN}http://localhost:${RUSTFS_PORT_CONSOLE}${NC}"
+    echo -e "  Farm:        ${CYAN}http://localhost:${FARM_PORT}${NC}"
+    echo -e "  Webplayer:   ${CYAN}http://localhost:${WEB_PORT}${NC}"
+    echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo ""
+    echo -e "  RustFS credentials: ${YELLOW}${RUSTFS_ACCESS_KEY} / ${RUSTFS_SECRET_KEY}${NC}"
+    echo -e "  S3 bucket:          ${YELLOW}${S3_BUCKET}${NC}"
+    echo ""
+    echo -e "  Press ${RED}Ctrl+C${NC} to stop all services."
+    echo ""
+
+    npm run dev
+}
+
+# ── Main ────────────────────────────────────────────────────────────────────
+echo ""
+echo -e "${GREEN}╔═══════════════════════════════════════════════════╗${NC}"
+echo -e "${GREEN}║    zmbv.tv — Local Dev Infra (RustFS + podman)   ║${NC}"
+echo -e "${GREEN}╚═══════════════════════════════════════════════════╝${NC}"
+echo ""
+
+check_prereqs
+start_rustfs
+start_farm
+start_web

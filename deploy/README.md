@@ -18,7 +18,8 @@ backend, using **podman** and **podman-compose**.
                    ┌──────▼──────────────────┐
                    │  S3-compatible          │
                    │  object store           │
-                   │  (e.g. MinIO, AWS S3)   │
+                   │  (e.g. RustFS, MinIO,   │
+                   │   AWS S3)               │
                    └─────────────────────────┘
                           ▲
                           │ S3 API
@@ -33,7 +34,7 @@ backend, using **podman** and **podman-compose**.
 - **web** — nginx container serving the built web player SPA, proxying media
   requests to the S3-compatible object store
 - **S3-compatible object store** — provides the media bucket. Any S3-compatible
-  backend works: MinIO (local dev), AWS S3, etc.
+  backend works: **RustFS** (recommended for local dev), MinIO, AWS S3, etc.
 - **encode farm** — stays **local** (not containerized); uploads output files
   directly to S3 via the `object_store` crate (Rust subprocess)
 
@@ -160,10 +161,45 @@ podman-compose build web
 podman-compose up -d
 ```
 
-## Local Dev with MinIO
+## Local Dev
 
-For local development without a cloud provider, use **MinIO** as a
-drop-in S3 backend:
+For local development without a cloud provider, use either **RustFS** or
+**MinIO** as a drop-in S3 backend. There is also a convenience script that
+starts all services automatically (see below).
+
+### Option 1: RustFS (recommended)
+
+[RustFS](https://github.com/rustfs/rustfs) is an S3-compatible object store
+written in Rust — Apache 2.0 licensed, lightweight, and purpose-built for
+local development. Run via podman:
+
+```bash
+# Create data directories
+mkdir -p /tmp/zmbv-rustfs-data/{rustfs0,rustfs1,rustfs2,rustfs3}
+mkdir -p /tmp/zmbv-rustfs-logs
+
+# Run RustFS via podman
+podman run -d --name zmbv-rustfs \
+  -p 9000:9000 -p 9001:9001 \
+  -e RUSTFS_ACCESS_KEY=rustfsadmin \
+  -e RUSTFS_SECRET_KEY=rustfsadmin \
+  -e RUSTFS_VOLUMES=/data/rustfs{0..3} \
+  -v /tmp/zmbv-rustfs-data/rustfs0:/data/rustfs0:Z,U \
+  -v /tmp/zmbv-rustfs-data/rustfs1:/data/rustfs1:Z,U \
+  -v /tmp/zmbv-rustfs-data/rustfs2:/data/rustfs2:Z,U \
+  -v /tmp/zmbv-rustfs-data/rustfs3:/data/rustfs3:Z,U \
+  -v /tmp/zmbv-rustfs-logs:/app/logs:Z,U \
+  rustfs/rustfs:latest
+
+# Set env vars for local dev
+export MEDIA_BASE_URL=http://localhost:9000
+export S3_BUCKET=zmbc
+export S3_ACCESS_KEY=rustfsadmin
+export S3_SECRET_KEY=rustfsadmin
+export S3_REGION=us-east-1
+```
+
+### Option 2: MinIO
 
 ```bash
 # Run MinIO locally
@@ -178,6 +214,21 @@ export S3_ACCESS_KEY=minioadmin
 export S3_SECRET_KEY=minioadmin
 export S3_REGION=us-east-1
 ```
+
+### One-command setup (all services)
+
+For the quickest local dev experience, use the convenience script that starts
+RustFS, the encode farm, and the webplayer dev server all at once:
+
+```bash
+bash scripts/local/up.sh
+```
+
+This starts everything, creates the S3 bucket automatically (if `mc` is
+installed), and sets all env vars. Press `Ctrl+C` to stop.
+
+See [`scripts/local/README.md`](../scripts/local/README.md) for details and
+configuration options.
 
 ## Troubleshooting
 

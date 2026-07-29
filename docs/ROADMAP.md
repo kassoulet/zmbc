@@ -32,6 +32,7 @@ strip event is recorded inline in the §A tier Status: header below.
 | Date | ID | Summary |
 |---|---|---|
 | 2026-07-29 | — | Cargo.toml dependency path fix (`../../`→`../`) for `zmbc-encoder-wasm`; WASM encoder rebuilt (dev+release); E2E verification: `test_demo.avi` (320×240, 10 frames) and `minimal.avi` (4×1, pal8) encoded & play back in browser; vitest 131/131, cargo test ~380/380, clippy clean. |
+| 2026-07-29 | §C.1 | Structured logging — `log` + `env_logger`/`wasm-logger` facade across 6 Rust crates (~120 `eprintln!` → `log::*!`); `RUST_LOG`-based filtering; WASM logger init; help/usage text and test diagnostics kept as `eprintln!`. |
 | 2026-07-28 | §9.4 | Naming audit — ZmbzHeader/ZmbzIndex → ZmbcHeader/ZmbcIndex; ZMBV_KEEP_TMP → ZMBC_KEEP_TMP; zmbv_* prefixes → zmbc_*; doc sweep. |
 | 2026-07-28 | §C.3 | AVIF for thumbnails/screenshots — browser canvas, desktop player, Rust reports, farm. All shipped. |
 | 2026-07-28 | | Studio upload + AVI→ZMBC transcode-on-upload & browse AVI drop zone (formerly ). |
@@ -176,86 +177,7 @@ HTTPS on the web player host. Configure at giscus.app for the
 (👍 ❤️ 🎉) without page reload; pure client-side JS; setup documented in
 CONTRIBUTING.md.
 
-### Fourcc-chunked container — wrap all blocks in `[name / length / CRC32C / content]`
-
-**Status:** [x] closed — Priority: High
-
-Shipped 2026-07-25. See `[current]:` Fourcc-chunked container shipped
-entry in the **Recently Landed** audit trail above for full details.
-
-The design document below is preserved as a tombstoned reference for
-archaeology; the implementation matched the design closely.
-
-**Design summary:**
-
-Replaced the ad-hoc per-block CRC strategy (global `stream_crc32c` in the
-16-byte trailer + per-GOP `gop_crc32c` inside each `GopBlock` lead-in) with a
-uniform **RIFF-inspired chunk wrapper** around every top-level block:
-
-```
-[ 4-byte fourcc name ] [ 4-byte length (u32 LE) ] [ 4-byte CRC-32C ] [ content (length bytes) ]
-```
-
-Four chunk types: `"ZMBC"` (header, serves as file magic), `"GOP\0"` (GOP
-block), `"META"` (null-separated `name=value` metadata), `"ZIDX"` (footer
-index with `"ZMBC"` sentinel). No separate trailer — the ZIDX chunk's
-trailing `"ZMBC"` serves as the EOF identifier. Metadata is updateable
-without invalidating video/audio payload CRCs.
-
-**Removed:** `stream_crc32c`, `compute_stream_crc_via_walk()`,
-`FooterIndexTracker::stream_crc`, `SeekableReader::computed_stream_crc()`,
-report module's `stream_crc32c`/`stream_crc_verified` fields, GOP lead-in
-`gop_crc32c` (32→28 bytes), header `metadata_size` (40→36 bytes).
-
-**Added:** `ChunkHeader` type, `write_chunk`/`read_chunk` helpers, 14 chunk
-unit tests, format auto-detection (`is_chunked()`/`read_auto()`), null-
-separated `name=value` metadata format.
-
-**Net overhead:** ~12 bytes per block (216 bytes for a typical 60s 60-fps
-file with GOP size 256). ~4,370 insertions across 64 files.
-
-**Key files:** `zmbc-core/src/chunk.rs` (new), `zmbc-core/src/{header,
-footer,gop_block,metadata,reader,seekable,error}.rs` (updated), `zmbc-encoder/src/{footer_tracker,verify,cli,info}.rs`
-(updated), `zmbc-decoder-wasm/src/{lib,decoder,legacy}.rs` (updated).
-
-### Desktop player CRT shaders — platform-specific emulation for MS-DOS, Amiga, C64
-
-**Status:** [x] closed — Priority: Medium (shipped 2026-07-27)
-
-Implement GPU-accelerated CRT shader post-processing for the desktop player
-(`zmbc-player/`), giving an authentic retro-CRT viewing experience for
-demoscene captures. Three platform presets, each with independent details
-and destruction levels.
-
-**Platform presets:**
-- **MS-DOS** (VGA monitor): 31 kHz, 0.28 mm dot triad shadow mask, thin scanlines, sharp RGBHV signal
-- **Amiga** (Commodore 1084S): 15 kHz, 0.4 mm slot mask, clean scanlines, warm RGB with PAL 50 Hz flicker
-- **C64** (Commodore 1702): 15 kHz composite, 0.6 mm coarse slot mask, thick soft scanlines, chroma artifacts & dot crawl
-
-**Details axis** (low/medium/high): Controls mask precision, scanline sharpness, convergence accuracy.
-- Low: Broad scanlines only
-- Medium: Visible phosphor mask pattern + bloom
-- High: Full per-subpixel mask, chromatic aberration, phosphor glow
-
-**Destruction axis** (low/medium/high): Controls age-related degradation.
-- Low: Subtle noise + vignette
-- Medium: Colour drift, interference lines, ghosting (5-10% afterimage)
-- High: Screen burn-in, geometry distortion, severe noise, chromatic aberration
-
-**Implementation:**
-- New `zmbc-player/src/crt.rs` module with `CrtRenderer` + `CrtPlatform`/`CrtDetails`/`CrtDestruction` enums
-- 9 compiled GLSL programs (3 platforms × 3 details levels) via `#define`-based code sharing
-- Frame accumulator FBO for ghosting + burn-in effects
-- `egui::PaintCallback` overlay for GL post-process pass
-- Keyboard shortcuts: `C` cycle platform, `X` cycle details, `Z` cycle destruction
-- Full design spec at `docs/spec/CRT_SHADERS.md`  **Keyboard shortcuts:** `C` cycle platform, `X` cycle details, `Z` cycle destruction,
-  `V` toggle intensity settings panel (10 per-effect sliders), `F1` debug dashboard
-  (CRT preset/details/destruction/FPS impact), `Ctrl+D` stats-for-nerds overlay
-  (CRT GPU overhead sparkline).
-
-  **Scope:** ~400-600 lines across `zmbc-player/src/crt.rs`, `app.rs`, `ui.rs`, `main.rs`
-
-**Cross-ref:** `docs/spec/CRT_SHADERS.md` (design specification)### Studio upload portal + S3 CDN
+### Studio upload portal + S3 CDN
 
 **Status:** [ ] open — Priority: Medium — Upload portal frontend shipped (`#/upload` route, drag-and-drop, progress bar, presigned POST, WASM header parsing, auto-redirect to studio). S3 CDN deployment gated on §B.2 (S3 bucket setup).
 
@@ -305,108 +227,17 @@ Metadata:     studio (#/studio?url=...) → operator edits metadata → download
 
 **Gating:** Requires §B.2 (S3 bucket setup) for the media store.
 The upload portal can be designed/built independently with any S3-compatible
-backend for local dev (e.g. MinIO).
+backend for local dev (e.g. RustFS, MinIO).
 
 **Scope note:** ~40-60 person-hours for Rust CLI + farm integration;
 +20-30 for the web upload portal.
 
-### Studio upload + AVI→ZMBC transcode-on-upload
-
-**Status:** [x] closed — Priority: Medium (shipped 2026-07-28)
-
-Extend the studio app (`#/studio` route) to allow users to upload `.zmbc`
-files directly to a media storage bucket, and to transcode local AVI (ZMBV)
-captures to `.zmbc` during the upload flow.
-
-**Upload flow for existing `.zmbc` files:**
-- Drag-and-drop zone (or file picker) accepting `.zmbc` files
-- Upload to S3-compatible storage (same upload bucket as 's `zmbv-uploads`)
-- Progress bar during upload
-- On completion: write `.meta.json` sidecar, trigger catalog refresh,
-  navigate to watch page
-- File size validation before upload starts
-
-**Transcode-on-upload flow for `.avi` (ZMBV codec) files:**
-- Accept `.avi` files via the same drop zone
-- Detect ZMBV codec stream via `probe_avi()` (reusing the existing WASM
-  encoder probe from the `/encode` route)
-- Show file metadata card (resolution, frames, fps, pixel format, audio info)
-- Transcode in-browser using the existing `zmbc-encoder-wasm` Web Worker
-  pipeline (`encode-worker.ts`), reusing the streaming GOP pipeline
-- Show per-GOP progress during transcode
-- On completion: auto-upload the resulting `.zmbc` to the storage bucket,
-  then open the studio metadata editor to fill in title/author/description
-  before finalising
-
-**Architecture notes:**
-- Reuses the existing WASM encoder worker (`encode-worker.ts`) from the
-  `/encode` route — no new Rust code needed for ZMBV→ZMBC transcode
-- Reuses the S3 upload infrastructure from (Rust `object_store` crate
-  — CLI or farm subprocess)
-- Upload bucket is shared with the farm pipeline output
-- Metadata editing step uses the already-shipped studio metadata form
-  (`studio.ts`)
-- Transcode happens entirely in the browser (no server-side processing)
-- Upload bucket must accept `.zmbc` and `.meta.json` files with appropriate
-  `Content-Type` headers
-
-**Gating:** (S3 bucket/upload infrastructure) must ship first for the
-storage target. Transcode-only (download the result) can ship independently
-of .
-
-### Video visibility (public / private / unlisted)
-
-**Status:** [x] Phase 1 shipped (2026-07-28) — type defs, studio UI, browse filter, encode default. Phase 2 (server-side enforcement) gated on §B.2. — Priority: Medium
-
-Add a `visibility` field to video metadata (`public` / `private` / `unlisted`)
-so captures can be hidden from the browse grid and direct discovery while
-remaining accessible to anyone with the URL (unlisted) or restricted to
-authenticated users (private).
-
-**UI scope:**
-- Visibility selector in the studio metadata editing form (radio group or
-  dropdown alongside title/description)
-- Filter chips on the browse page to show/hide private/unlisted videos
-- Visual indicator on browse cards (padlock icon, "Unlisted" badge)
-- Default: `public` for all existing videos (no migration needed)
-
-**Data scope:**
-- `visibility` field in `.meta.json` sidecar files
-- `visibility` field in the local IndexedDB storage (`StoredVideo` type)
-- `visibility` column in the farm's pipeline metadata
-
-**Server/media scope (future, gated on §B.2):**
-- S3 bucket policies to block public read on `private` objects
-- Signed URL or token-based access for `private` videos
-- Unlisted: no index listing but open URL access
-
-**Non-goals (Phase 1):**
-- No authentication / user accounts. `private` is a no-op without auth.
-- No per-user access control lists. Just the three-tier visibility model.
-
-**Gating:** Independent of §B.2 for the metadata + UI work. Server-side
-enforcement (private ≠ no public read) is gated on §B.2 (S3 bucket policies).
-
 ---
 
-## §C — Cosmetic / nice-to-have
+##    §C — Cosmetic / nice-to-have
 
-**Status:** 2 open (§C.1, §C.2) + 1 shipped (§C.3). Last-priority parking lot. Pick up when there's time;
+**Status:** 1 open (§C.2). Last-priority parking lot. Pick up when there's time;
 safe to scope down or drop if too-low-value.
-
-### §C.1 Structured logging
-
-**Status:** [ ] open — Priority: Low — explicitly deferred per user direction.
-The migration scope (211 `eprintln!` sites across `zmbc-player`,
-`zmbc-encoder`, `zmbc-encoder/tests`, `zmbc-core/tests`, `zmbc-inspect`,
-`zmbc-decoder-wasm`, plus conformance / pal8 round-trip tests) was flagged as too
-wide for the current release. The call remains in the ROADMAP until the
-player gains a proper release workflow.
-
-The project uses raw `eprintln!` for all diagnostics. When this lands,
-add a lightweight logging facade (`log` + `env_logger` or `tracing`).
-Becomes more relevant once (ffmpeg-backed desktop player) ships,
-since ffmpeg diagnostics should go through a logging facade.
 
 ### §C.2 Metadata UX — title/author/date tags + default-screenshot keyframe
 
@@ -425,38 +256,6 @@ format is shared (`DocumentMetadata` null-separated name=value block before the 
 
 Re-evaluate once a sentence is taken on whether the UX gain is worth the
 schema cost; if not, both items drop together.
-
-### §C.3 Use AVIF to store thumbnails / screenshots
-
-**Status:** [x] shipped (2026-07-28) — Priority: Low
-
-All 5 scope items delivered:
-
-| # | Item | Status |
-|---|---|---|
-| 1 | Browser canvas → AVIF (`canvasToBlob`/`canvasToDataURL` with PNG fallback) | ✅ `image-format.ts` shipped |
-| 2 | Desktop player screenshot (`write_avif_rgba` via `ravif`) | ✅ `screenshot.rs` + `ui.rs` shipped |
-| 3 | Rust reports (`encode_avif_base64` via `ravif` in encoder + inspect) | ✅ `report/png.rs` + `render.rs` shipped |
-| 4 | Farm output (`.thumb.avif` file generation + discovery) | ✅ `app.py` already ships `.avif` thumbnails |
-| 5 | Storage format (`thumbnailMime` field on `StoredVideo`) | ✅ `storage.ts` already has `thumbnailMime` |
-
-**Key files:**
-- `zmbc-web-player-shared/src/image-format.ts` — `canvasToBlob()`, `canvasToDataURL()`, `isAvifSupported()`
-- `zmbc-player/src/ui.rs` — `write_avif_rgba()` via `ravif::Encoder` (quality 85.0, speed 4)
-- `zmbc-player/src/screenshot.rs` — `decode_to_png` supports `.avif` extension
-- `zmbc-encoder/src/report/png.rs` — `encode_avif_base64()`
-- `zmbc-inspect/src/render.rs` — `render_snapshot_avif()`, `encode_avif_base64()`
-- `zmbc-web-player/src/simple-player.ts` — `exportPngSequence` uses `canvasToBlob()` (AVIF with PNG fallback)
-- `zmbc-encode-farm/app.py` — writes `.thumb.avif` files
-
-**Verification:**
-- TypeScript: `tsc --noEmit` ✅ 0 errors, `vitest` ✅ 131/131 passed
-- Rust: `cargo build -p zmbc-encoder -p zmbc-inspect` ✅ compiles with `ravif` + `rgb`
-
-**Non-goals restated:**
-- Existing `.png` thumbnails on disk are NOT converted — backward compat only
-- AVIF is NOT used inside the `.zmbc` container — purely for sidecar assets
-- AVIF adoption does NOT block §B.2 (thumbnail format is independent of hosting)
 
 ---
 
@@ -478,7 +277,7 @@ Only the human-eye + capture-card visual check remains outstanding.
 **Status:** [~] blocked on S3 account + access keys + bucket creation.
 
 The project uses an **S3-compatible object store** as the production media
-backend. Any provider supporting the S3 API works (MinIO for local dev, AWS S3, etc.).
+backend. Any provider supporting the S3 API works (RustFS for local dev, AWS S3, etc.).
 
 Four pieces, treated as one entry because they ship together:
 
@@ -497,93 +296,6 @@ S3 bucket or accesses it directly via CORS presigned URLs.
 Cross-references: (upload portal writes to S3); (giscus
 comments only need the web player host to have HTTPS — independent of
 §B.2).
-
-### §B.3 In-browser wasm encoder (custom Rust ZMBV decoder)
-
-**Status:** [x] done — core crate, encode page (Web Worker, progress
-callback, 14 e2e tests), audio metadata, theme consistency,
-memory-limit warning, responsive CSS, flacenc wasm bugfix, favicon fix,
-and keyboard shortcuts all shipped. The original ffmpeg.wasm approach
-was replaced with a pure Rust ZMBV decoder (see architecture change
-below).
-
-**Architecture change (2026-07-22):** The original plan called for a
-custom `ffmpeg.wasm-core` build with `--enable-decoder=zmbv` — a ~5 MB
-wasm binary requiring Docker + Emscripten. Instead, we fork the existing
-Rust ZMBV decoder (`zmbc-inspect/src/zmbv.rs`) + AVI RIFF reader
-(`zmbc-inspect/src/avi.rs`) into a dedicated crate. This avoids ffmpeg
-entirely:
-
-```
-AVI bytes → [AviReader (pure Rust)] → [ZmbvDecoder (pure Rust)] →
-raw pixels in source format → [ZmbzEncoder (zmbc-core)] → .zmbc bytes
-```
-
-**Advantages over ffmpeg.wasm:**
-| Metric | ffmpeg.wasm approach | Custom Rust approach |
-|---|---|---|
-| Wasm binary size | ~5 MB | ~1.3 MB (release) |
-| Build complexity | Docker + Emscripten toolchain | `cargo build` (same as rest of workspace) |
-| Browser threading | SharedArrayBuffer + COOP/COEP headers required | Web Worker (off-main-thread) + main-thread probe |
-| Pixel format mapping | Rawvideo → must detect + convert | Raw pixels in ZMBV source format — direct input to ZmbzEncoder |
-| New deps | ffmpeg.wasm npm package + custom build infra | None (all crates already in workspace) |
-
-**What ships in each crate:**
-
-**`zmbc-encoder-wasm/`** (4 source files, 19 unit tests, all passing):
-
-| File | What it does |
-|---|---|
-| `src/avi.rs` | AVI RIFF reader with audio stream parsing. |
-| `src/zmbv.rs` | ZMBV bitstream decoder with `raw_frame_ref()` / `palette_ref()`. |
-| `src/encoder.rs` | Full pipeline: AVI demux → ZMBV decode → per-GOP encode → FLAC audio → .zmbc assembly. Accepts optional `&mut dyn FnMut(f64)` for per-GOP progress reporting. |
-| `src/lib.rs` | `#[wasm_bindgen]` surface: `encode_avi()`, `encode_avi_with_progress()` (with JS callback), `probe_avi()`, `probe_avi_details() -> AviMetadata`. |
-
-**Dependencies:** `zmbc-core`, `wasm-bindgen`, `flate2`, `byteorder`,
-`flacenc`, `zstd` (all already in the workspace).
-
-**What's shipped (2026-07-22):**
-
-| Milestone | Date | Details |
-|---|---|---|
-| Rust crate + tests | 2026-07-22 | 19 unit tests passing; AVI demux, ZMBV decode, ZmbzEncoder re-encode, FLAC audio |
-| `wasm-pack` build | 2026-07-22 | Release ~1.3 MB, dev ~1.4 MB. Exposed as `zmbc-encoder-wasm` NPM-style dep in `zmbc-web-player/` |
-| `/encode` route + page | 2026-07-22 | Hash router, drag-drop zone, file metadata card, settings panel (Zlib/Zstd toggle, zstd level, GOP size), progress bar, download button |
-| Web Worker | 2026-07-22 | `encode_avi()` runs in a separate Vite-bundled worker (`encode-worker.ts`). Result buffer transferred back zero-copy. UI stays responsive. |
-| Per-GOP progress callback | 2026-07-22 | `encode_avi_with_progress()` fires JS callback after each GOP → real percentage bar replaces indeterminate pulse |
-| e2e tests | 2026-07-22 | 14 vitest tests: probe, metadata, encode round-trip, progress callback, audio fixture, memory estimation |
-| Audio metadata display | 2026-07-22 | `audio_bits_per_sample` added to `AviMetadata` wasm struct; file info card now shows `"PCM N-bit · Mono/Stereo · X kHz"` |
-| Audio fixture e2e test | 2026-07-22 | `buildAviWithAudio()` fixture with PCM 16-bit stereo 44.1kHz stream; test asserts `has_audio`, `channels`, `sample_rate`, `bits_per_sample` |
-| Encode page theme consistency | 2026-07-22 | Header uses shared `watch-header`/`watch-title` classes; full-width `--bg-elevated` header matches watch page; stale mobile CSS cleaned up |
-| Memory-limit warning | 2026-07-22 | `estimatePeakMemory()` with 4 Bpp + 20% overhead formula; amber/red warning banner with dismiss; encode button blocked until dismissed |
-| Responsive CSS polish | 2026-07-22 | Comprehensive mobile styles at 640px and 400px breakpoints: drop zone, file info, settings, buttons, progress, memory warning, result section. Touch-friendly sizing and tighter spacing. |
-| flacenc wasm bugfix | 2026-07-22 | `flacenc` crashed on wasm32-unknown-unknown with I/O error from `std::thread::available_parallelism()`. Fixed by setting `multithread = false` on encoder config. Verified via browser e2e encode test. |
-| zmbc-encode-farm test config | 2026-07-22 | Created `config.test.yaml` pointing incoming_dir at `avi-raw/`, wrapper scripts `avi-to-mkv.sh` and `avi-to-zmbc.sh`, added `ZMBC_FARM_CONFIG` env var support. |
-| Memory-warning e2e test | 2026-07-22 | Uploaded 226 MB / 50,815-frame `1337.avi`; verified red danger banner (~24.5 GB estimate), encode button disabled, dismiss re-enables. |
-| Round-trip verification | 2026-07-22 | Encoded `astral_001.avi` → `.zmbc` via CLI, verified 2/2 clean blocks, CRC-32C match, 291 frames walked, player decode OK. |
-| Favicon 404 fix | 2026-07-22 | Added inline SVG data-URI favicon (teal `Z` on rounded square) to suppress browser's automatic `/favicon.ico` request which returned 404. |
-| Keyboard shortcuts | 2026-07-22 | `Ctrl+E` navigates to encode page from anywhere (guarded against input fields); `Escape` cancels in-progress encoding. Keyboard hints shown at bottom of page. |
-
-**Deeper architecture:**
-
-1. **`encode-worker.ts`** — Web Worker that dynamically imports the
-   encoder wasm, initialises it once (`wasmReady` flag), calls
-   `encode_avi_with_progress()` with a JS callback that posts
-   `{ type: "progress", progress }` messages to the main thread.
-2. **Main thread** (`encode.ts`) — `startEncoding()` spawns the worker,
-   sends the AVI bytes (copied, not transferred — keeps `length` for
-   result comparison), handles progress messages to update the bar,
-   and receives the result buffer (transferred, zero-copy). Worker is
-   terminated on completion, error, or page re-render.
-3. **Rust callback** (`encoder.rs`) — `encode_avi()` accepts
-   `Option<&mut dyn FnMut(f64)>`. `total_gops = frames.len().div_ceil(gop_size)`;
-   `cb(gop_idx / total_gops)` fires after each GOP. Wrapped in
-   `lib.rs` via `js_sys::Function::call1()` for the wasm export.
-
-**Cross-refs:** §C.2 (metadata UX — title/author/date tags in the
-encode UI, relevant for the post-encode metadata editor).
-
----
 
 ## Format Constants Reference
 
