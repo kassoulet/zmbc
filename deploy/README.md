@@ -181,19 +181,15 @@ local development. Run via podman:
 
 ```bash
 # Create data directories
-mkdir -p /tmp/zmbv-rustfs-data/{rustfs0,rustfs1,rustfs2,rustfs3}
-mkdir -p /tmp/zmbv-rustfs-logs
+mkdir -p /tmp/zmbv-rustfs-data /tmp/zmbv-rustfs-logs
 
-# Run RustFS via podman
+# Run RustFS via podman (single-volume mode — erasure-coded multi-volume
+# requires distinct physical disks and is not needed for local dev)
 podman run -d --name zmbv-rustfs \
   -p 9000:9000 -p 9001:9001 \
   -e RUSTFS_ACCESS_KEY=rustfsadmin \
   -e RUSTFS_SECRET_KEY=rustfsadmin \
-  -e RUSTFS_VOLUMES=/data/rustfs{0..3} \
-  -v /tmp/zmbv-rustfs-data/rustfs0:/data/rustfs0:Z,U \
-  -v /tmp/zmbv-rustfs-data/rustfs1:/data/rustfs1:Z,U \
-  -v /tmp/zmbv-rustfs-data/rustfs2:/data/rustfs2:Z,U \
-  -v /tmp/zmbv-rustfs-data/rustfs3:/data/rustfs3:Z,U \
+  -v /tmp/zmbv-rustfs-data:/data:Z,U \
   -v /tmp/zmbv-rustfs-logs:/app/logs:Z,U \
   rustfs/rustfs:latest
 
@@ -204,8 +200,6 @@ export S3_ACCESS_KEY=rustfsadmin
 export S3_SECRET_KEY=rustfsadmin
 export S3_REGION=us-east-1
 ```
-
-
 
 ### One-command setup (all services)
 
