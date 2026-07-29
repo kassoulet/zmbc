@@ -132,14 +132,26 @@ export async function loadManifest(url?: string): Promise<Manifest> {
   const base = data.baseUrl
     ? new URL(data.baseUrl, manifestUrl).href
     : manifestUrl;
+
+  /** Strip the origin for same-origin URLs so hash parameters stay clean. */
+  function toRelative(url: string): string {
+    try {
+      const parsed = new URL(url);
+      if (parsed.origin === window.location.origin) {
+        return parsed.pathname + parsed.search + parsed.hash;
+      }
+    } catch { /* keep as-is */ }
+    return url;
+  }
+
   const entries = data.entries.map((entry, idx) => {
     if (!entry || typeof entry.url !== "string" || typeof entry.title !== "string") {
       throw new Error(`Manifest entry ${idx} is missing required fields (url, title).`);
     }
     return {
       ...entry,
-      url: new URL(entry.url, base).href,
-      thumbnail: entry.thumbnail ? new URL(entry.thumbnail, base).href : undefined,
+      url: toRelative(new URL(entry.url, base).href),
+      thumbnail: entry.thumbnail ? toRelative(new URL(entry.thumbnail, base).href) : undefined,
     };
   });
 
