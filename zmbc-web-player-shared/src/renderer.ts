@@ -80,11 +80,27 @@ export class Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
+  /** Set a fixed viewport size (from the header's max dimensions for
+   *  multi-res files). Once set, the canvas stays at these dimensions
+   *  regardless of individual frame sizes — smaller GOP frames are
+   *  nearest-neighbour scaled to fill the viewport by the WebGL shader. */
+  setViewport(w: number, h: number): void {
+    this.videoW = w;
+    this.videoH = h;
+    this.resize();
+  }
+
   /** Upload RGBA pixel data and draw. WebGL's `texImage2D` reallocates
    *  the GPU-side storage automatically when the dimensions differ from
    *  the prior upload — that's the multi-res path: a 32×32 GOP
    *  followed by a 16×16 GOP reuses the same texture handle, the driver
    *  resizes the underlying memory. ROADMAP .
+   *
+   *  The viewport (`videoW`/`videoH`) stays pinned to the header's max
+   *  dimensions (set via [`Renderer.setViewport`]) so the canvas never
+   *  resizes when a different-resolution GOP plays — the WebGL nearest-
+   *  neighbour sampler stretches the (potentially smaller) texture to
+   *  fill the fixed viewport.
    *
    *  Defensively validates the pixel buffer size before uploading to avoid
    *  `INVALID_OPERATION: texImage2D: ArrayBufferView not big enough for
@@ -123,10 +139,18 @@ export class Renderer {
       }
     }
 
-    // Keep videoW/videoH at the INTENDED dimensions to prevent canvas
-    // resize pops. Only the texture allocation uses the clamped size.
-    this.videoW = width;
-    this.videoH = height;
+    // NOTE: videoW/videoH are NOT updated here — they are pinned to the
+    // header's max dimensions by [`Renderer.setViewport`] so the viewport
+    // stays fixed even when individual GOP frames have different sizes.
+    // Only the texture allocation dimensions are updated.
+    //
+    // Defensive fallback: if setViewport() hasn't been called yet (e.g.
+    // tests that create a Renderer and call uploadFrame directly), use
+    // the frame's own dimensions as the viewport size.
+    if (this.videoW === 0) {
+      this.videoW = width;
+      this.videoH = height;
+    }
     this._texW = uploadW;
     this._texH = uploadH;
 

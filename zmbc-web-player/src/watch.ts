@@ -149,6 +149,9 @@ class WatchApp {
   async init(): Promise<void> {
     await this.decoder.initWasm();
     this.header = await this.decoder.loadStreaming(this.url);
+    // Pin viewport to the header's max dimensions so multi-res files
+    // don't cause the canvas to resize between GOPs of different sizes.
+    this.renderer.setViewport(this.header.width, this.header.height);
     const fc = this.decoder.frameCount;
     const scrubber = getEl<HTMLInputElement>("scrubber");
     scrubber.max = String(fc > 0 ? fc - 1 : 0);

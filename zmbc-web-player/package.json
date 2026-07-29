@@ -13,6 +13,7 @@
     "build:wasm-encoder-dev": "cd .. && npx wasm-pack build zmbc-encoder-wasm --dev --target web --out-dir $PWD/zmbc-web-player/pkg-encoder-dev",
     "pretest": "pnpm build:wasm-encoder-dev",
     "test": "vitest run",
+    "test:all": "vitest run && cd ../zmbc-web-player-shared && vitest run",
     "test:e2e": "playwright test"
   },
   "dependencies": {

@@ -250,6 +250,10 @@ export class Player {
   private async onLoaded(): Promise<void> {
     if (!this.header) return;
 
+    // Pin viewport to the header's max dimensions so multi-res files
+    // don't cause the canvas to resize between GOPs of different sizes.
+    this.renderer.setViewport(this.header.width, this.header.height);
+
     this.currentFrame = 0;
     const fc = this.decoder.frameCount;
     this.scrubber.max = String(fc > 0 ? fc - 1 : 0);
