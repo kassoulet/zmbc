@@ -625,6 +625,19 @@ function updateFileInfo(): void {
 function startAviTranscode(): void {
   if (!state.bytes || !state.aviMeta || state.encoding || state.uploading) return;
 
+  const meta = state.aviMeta;
+  console.log("[upload] Starting AVI transcode", {
+    file: state.file?.name,
+    size: state.file ? `${(state.file.size / 1024 / 1024).toFixed(1)} MB` : "?",
+    resolution: `${meta.width}×${meta.height}`,
+    frames: meta.frame_count,
+    fps: `${meta.fps_num}/${meta.fps_den}`,
+    compression: state.compressionMode === 1 ? "zstd" : "zlib",
+    zstdLevel: state.zstdLevel,
+    gopSize: state.gopSize,
+    uploadMode: state.uploadMode,
+  });
+
   state.encoding = true;
   state.encodeProgress = 0;
 
@@ -653,7 +666,6 @@ function startAviTranscode(): void {
   progressFill.style.width = "30%";
   progressText.textContent = "Initializing encoder…";
 
-  const meta = state.aviMeta;
   const fps = meta.fps_num / meta.fps_den;
   const seconds = meta.frame_count / fps;
   progressDetail.textContent = `${meta.frame_count.toLocaleString()} frames · ${seconds.toFixed(1)}s · ${meta.width}×${meta.height}`;
@@ -674,19 +686,26 @@ function startAviTranscode(): void {
         progressFill.style.width = `${pct}%`;
         progressPct.textContent = `${pct}%`;
         progressText.textContent = `Transcoding… ${pct}%`;
+        // Log at milestones to avoid noise (every 10%, plus first/last)
+        if (pct === 0 || pct === 100 || pct % 10 === 0) {
+          console.log(`[upload] Transcode progress: ${pct}%`);
+        }
         break;
 
       case "result":
+        console.log("[upload] Transcode result received from worker");
         finishAviTranscode(msg.zmbcBytes as Uint8Array);
         break;
 
       case "error":
+        console.error("[upload] Transcode error from worker:", msg.message);
         failAviTranscode(msg.message);
         break;
     }
   };
 
   worker.onerror = (err) => {
+    console.error("[upload] Worker error event:", err.message || "Unknown");
     failAviTranscode(err.message || "Worker error");
   };
 
@@ -699,6 +718,8 @@ function startAviTranscode(): void {
     zstdLevel: state.zstdLevel,
     gopSize: state.gopSize,
   });
+
+  console.log("[upload] Worker posted — waiting for response…");
 }
 
 function finishAviTranscode(zmbcBytes: Uint8Array): void {
@@ -707,16 +728,25 @@ function finishAviTranscode(zmbcBytes: Uint8Array): void {
   state.encoding = false;
   state.encodedZmbcBytes = zmbcBytes;
 
+  const kbSize = (zmbcBytes.length / 1024).toFixed(0);
+  console.log(`[upload] Transcode complete: ${kbSize} KB — starting upload phase`);
+
   // Check if the user navigated away while encoding was in progress
   const container = document.querySelector(".upload-page");
   const abortSignal = (container as any)?.__uploadAbort?.signal;
-  if (abortSignal?.aborted) return;
+  if (abortSignal?.aborted) {
+    console.log("[upload] Aborted after transcode, skipping upload");
+    return;
+  }
 
   const progressFill = document.getElementById("upload-progress-fill");
   const progressText = document.getElementById("upload-progress-text");
   const progressPct = document.getElementById("upload-progress-pct");
 
-  if (!progressFill || !progressText || !progressPct) return; // DOM gone
+  if (!progressFill || !progressText || !progressPct) {
+    console.log("[upload] DOM gone after transcode, skipping upload");
+    return; // DOM gone
+  }
 
   progressFill.classList.remove("progress-indeterminate");
   progressFill.style.width = "100%";
@@ -776,6 +806,7 @@ function finishAviTranscode(zmbcBytes: Uint8Array): void {
 }
 
 function failAviTranscode(message: string): void {
+  console.error("[upload] Transcode failed:", message);
   state.worker?.terminate();
   state.worker = null;
   state.encoding = false;
@@ -849,16 +880,19 @@ async function uploadToS3(): Promise<void> {
     throw new Error("S3 upload URL not configured (ZMBC_S3_UPLOAD_URL)");
   }
 
+  const fileName = state.file!.name;
+  const fileSize = state.file!.size;
+  const fileSizeMB = (fileSize / 1024 / 1024).toFixed(1);
+  console.log(`[upload] S3 upload: "${fileName}" (${fileSizeMB} MB) to ${uploadUrl}`);
+
   updateProgress(0.05, "Requesting upload token…");
 
   // 1. Fetch presigned POST details
-  const fileName = state.file!.name;
-  const fileSize = state.file!.size;
   let presignedUrl: string;
   let presignedFields: Record<string, string> = {};
 
   try {
-    // The server should return a presigned POST URL and fields
+    console.log("[upload] Requesting presigned POST token…");
     const resp = await fetch(uploadUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -878,14 +912,18 @@ async function uploadToS3(): Promise<void> {
     const data = await resp.json();
     presignedUrl = data.url || data.presigned_url || uploadUrl;
     presignedFields = data.fields || {};
+    console.log("[upload] Presigned token received");
   } catch (e: any) {
     if (e.name === "TimeoutError") {
+      console.error("[upload] Presigned request timed out");
       throw new Error("Presigned POST request timed out. Is the server running?");
     }
+    console.error("[upload] Presigned request failed:", e.message);
     throw e;
   }
 
   updateProgress(0.1, "Uploading to media server…");
+  console.log("[upload] Starting XHR upload…");
 
   // 2. Upload via XMLHttpRequest for progress tracking
   const formData = new FormData();
@@ -903,15 +941,24 @@ async function uploadToS3(): Promise<void> {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", presignedUrl, true);
 
+    let lastLoggedPct = -1;
+
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) {
         const pct = 0.1 + (e.loaded / e.total) * 0.85; // 10%–95%
         updateProgress(pct, `Uploading… ${Math.round(pct * 100)}%`);
+        // Log at 25%, 50%, 75%, 95% milestones
+        const milestone = Math.round(pct * 100);
+        if (milestone >= lastLoggedPct + 25) {
+          lastLoggedPct = milestone - (milestone % 25);
+          console.log(`[upload] Upload progress: ${lastLoggedPct}% (${(e.loaded / 1024 / 1024).toFixed(1)} MB / ${(e.total / 1024 / 1024).toFixed(1)} MB)`);
+        }
       }
     };
 
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
+        console.log("[upload] XHR upload complete");
         updateProgress(1.0, "Upload complete!");
         resolve();
       } else {
@@ -920,12 +967,19 @@ async function uploadToS3(): Promise<void> {
           const body = JSON.parse(xhr.responseText);
           if (body.message) msg = body.message;
         } catch {}
+        console.error("[upload] Upload HTTP error:", xhr.status, msg);
         reject(new Error(msg));
       }
     };
 
-    xhr.onerror = () => reject(new Error("Network error during upload"));
-    xhr.ontimeout = () => reject(new Error("Upload timed out"));
+    xhr.onerror = () => {
+      console.error("[upload] XHR network error");
+      reject(new Error("Network error during upload"));
+    };
+    xhr.ontimeout = () => {
+      console.error("[upload] XHR upload timed out");
+      reject(new Error("Upload timed out"));
+    };
     xhr.timeout = 600000; // 10 min
 
     xhr.send(formData);
@@ -937,6 +991,7 @@ async function uploadToS3(): Promise<void> {
   const cdnBase = (window.ZMBC_CDN_BASE_URL || "").replace(/\/+$/, "");
   const objectKey = `zmbc-tv/${state.file!.name}`;
   state.mediaUrl = cdnBase ? `${cdnBase}/${objectKey}` : `/${objectKey}`;
+  console.log("[upload] Media URL:", state.mediaUrl);
 
   // After S3 upload success, auto-redirect to studio for metadata editing
   setTimeout(() => {
@@ -947,10 +1002,13 @@ async function uploadToS3(): Promise<void> {
 // ── Local Save (Fallback / Alternative) ────────────────────────────────
 
 async function saveToLocal(): Promise<void> {
+  const baseName = (state.file?.name || "untitled").replace(/\.zmbc$/i, "");
+  const fileSizeKB = (state.bytes!.length / 1024).toFixed(0);
+  console.log(`[upload] Saving to local: "${baseName}.zmbc" (${fileSizeKB} KB)`);
+
   updateProgress(0.1, "Saving to local collection…");
 
   const h = state.header;
-  const baseName = (state.file?.name || "untitled").replace(/\.zmbc$/i, "");
 
   const payload = {
     title: baseName,
@@ -971,8 +1029,6 @@ async function saveToLocal(): Promise<void> {
     visibility: "public" as const,
   };
 
-  updateProgress(0.5, "Writing to IndexedDB…");
-
   // Fall back to AVI metadata when .zmbc header isn't available
   // (shouldn't happen for encoded bytes, but be defensive)
   if (!state.header && state.aviMeta) {
@@ -986,12 +1042,16 @@ async function saveToLocal(): Promise<void> {
   }
 
   if (!state.header && !state.aviMeta) {
+    console.error("[upload] Cannot save: no metadata available");
     throw new Error("Cannot save to local collection: no metadata available.");
   }
 
+  updateProgress(0.5, "Writing to IndexedDB…");
+  console.log("[upload] Writing to IndexedDB…");
   const video = await addVideo(payload);
 
   state.savedVideoId = video.id;
+  console.log(`[upload] Saved to local: video.id=${video.id}`);
 
   updateProgress(1.0, "Saved to local collection!");
 }
