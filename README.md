@@ -1,17 +1,15 @@
-# ZMBC — Archive DOSBox captures at a fraction of the size
+# ZMBC Video Platform — Archive, serve, and play pixel-perfect captures
 
 [![CI](https://github.com/kassoulet/zmbv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kassoulet/zmbv/actions)
 [![Rust](https://img.shields.io/badge/MSRV-1.97.0-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue)](LICENSE-MIT)
 
-**A custom video container and codec for archiving DOSBox, Amiga, and arcade captures — 5× smaller than raw `.avi`, streamable from a browser, and provably pixel-perfect every frame.**
-
-<p align="center">
-  <img src="docs/assets/hero.png" alt="Pixel-perfect frame decoded from a .zmbc demoscene capture" width="768">
-</p>
-
-> ⚠️ **Pre-1.0.** The wire format is still evolving in place. No backward-compatibility shims.
+> **⚠️ Pre-1.0.** The wire format is still evolving in place. No backward-compatibility shims.
 > Pin to a commit if you need stability.
+
+**A complete toolkit for encoding, serving, and playing `.zmbc` video files — lossless, streamable, and 5× smaller than raw DOSBox/Amiga captures.** This repo provides the platform: the container format, the codec, the encoder CLI, a desktop player, and a browser-based streaming web app. Everything you need to build your own `.zmbc` archive and viewing site.
+
+[`zmbc.stream`](https://zmbc.stream) is an example deployment of this platform — an online gallery of demoscene captures. The platform is designed so you can stand up your own instance with different branding, S3 buckets, and content.
 
 ---
 
@@ -40,22 +38,24 @@ Already have DOSBox `.avi` files and not ready to convert? `scripts/zmbv-repack.
 
 ---
 
-## Why a new codec?
+## Why this platform exists
 
-ZMBZ is:
+### Why a new codec?
 
-- Still **Lossless** — every pixel is bit-identical to the source. Every frame. No chroma subsampling, no rounding.
-- Way **Smaller** — zstd + planar pre-filter + Opus audio cuts a 2.1 GB raw DOSBox `.avi` to ~330 MB (6×).
+ZMBZ (planar+zstd) is:
 
-## Why a new container?
+- **Lossless** — every pixel is bit-identical to the source. No chroma subsampling, no rounding.
+- **Compact** — zstd + planar pre-filter + Opus audio cuts a 2.1 GB raw DOSBox `.avi` to ~330 MB (6×).
 
-The goal was to create a web streaming platform. We created ZMBC because:
+### Why a new container?
 
-- No existing container is simple enough for lightweight, zero-dependency Wasm.
-- **Multi-file, multi-resolution** — a single `.zmbc` can hold multiple DOSBox captures at different resolutions, concatenated into one archive via `--multi-res`.
+ZMBC was designed to be the simplest possible container that can be decoded in a browser with zero server-side infrastructure:
+
+- **No existing container** is simple enough for lightweight, zero-dependency Wasm decode.
+- **Multi-file, multi-resolution** — a single `.zmbc` can hold multiple captures at different resolutions, concatenated into one archive via `--multi-res`.
 - **Streamable & Seekable** — per-GOP footer seek index lets a browser fetch exactly one GOP at a time via `Content-Range`. No full download.
+- **Self-describing** — the 36-byte header carries everything a decoder needs (resolution, framerate, audio config). No out-of-band metadata.
 - **Parallelized Encoding** — multiple GOP blocks are encoded in parallel.
-
 
 Full rationale in [`docs/FORMAT.md`](docs/FORMAT.md).
 
@@ -86,7 +86,7 @@ Version: 1
 Resolution: 320x200
 Pixel Format: XRGB8888 (0x20, 32 bpp)
 Framerate: 5012/100 (50.1200 Hz, exact rational)
-Compression: Zlib (0x00)
+Compression: Zstd (0x01)
 Audio: FLAC — 2 ch, 44100 Hz, 16 bit
 Frame Count: 1234
 ```
@@ -103,28 +103,47 @@ zmbc-encoder pack --from-video video.avi -o output.zmbc [FLAGS]
 
 | Flag | Effect |
 |---|---|
-| `--mode zlib` | Opt into zlib for compatibility; default is zstd (recommended, ~25% smaller) |
 | `--audio-codec opus --opus-bitrate 160` | Opus audio (default: FLAC) |
 | `--keyframe-interval 256` | GOP size (default: 256) |
 | `--report report.html` | Self-contained HTML report with per-GOP stats |
 | `--multi-res` | Keep each input's native resolution per GOP |
 | `--loose-concat` | Coerce mismatched inputs to common spec |
+| `--mode zlib` | Opt into zlib for compatibility (default: zstd) |
 
 Also: `info -i file.zmbc` (dump header + frame count) and `verify -i file.zmbc` (CRC + decode walk).
 
-### Player (`zmbc-player`)
+### Desktop player (`zmbc-player`)
 
-Nearest-neighbor rendering, keyboard-driven. Reads everything from the self-describing header — no CLI args for bpp or framerate.
+Nearest-neighbor rendering, keyboard-driven. Reads everything from the self-describing header — no CLI args for `bpp` or `framerate`.
 
 `Space` play/pause · `←→` step frame · `PgUp/Dn` ±10 · `1-4` speed · `C` CRT platform · `X` CRT details · `Z` CRT destruction · `V` CRT settings · `F1` debug dashboard · `Ctrl+D` stats-for-nerds · `Ctrl+↑↓` volume
 
 ### Web player
 
-`zmbc-web-player/` — a Vite + TypeScript browser shell. Streams `.zmbc` files over `Content-Range` (trailer → index → keyframe → forward decode). No full download. `manifest.json`-driven landing page with deep-linkable playback URLs.
+`zmbc-web-player/` — a Vite + TypeScript browser shell that streams `.zmbc` files over HTTP `Content-Range` (trailer → index → keyframe → forward decode). No full download. Includes:
+
+- **Browse grid** — reads `manifest.json` / `catalog.json` from a media server
+- **Watch page** — WASM decoder + WebGL renderer, range-request streaming
+- **In-browser encoder** — AVI → ZMBC conversion via Web Worker
+- **Upload portal** — drag-and-drop `.zmbc` upload via presigned POST to S3
+- **Studio** — Pouët metadata search, thumbnail picker, `.meta.json` editor
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §4 for the full service architecture.
 
 ### Inspector (`zmbc-inspect`)
 
 Multiformat analyzer for `.zmbc` files — frame-size charts, decoded snapshots, CRC verification.
+
+---
+
+## Deployments
+
+| Deployment | Description | Source |
+|---|---|---|
+| **`zmbc.stream`** | Online demoscene capture gallery | This repo (example config in `deploy/`) |
+| **Your site** | Fork this repo, configure env vars, drop in your `.zmbc` files | Downstream guide (coming soon — scope 4) |
+
+This repo is the **platform** — `zmbc.stream` is one deployment of it. You can fork this repo, set your own S3 buckets, brand name, and auth provider, and run your own `.zmbc` site. See the downstream onboarding guide (coming soon) for details.
 
 ---
 
@@ -149,8 +168,10 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 | `zmbc-player` | Desktop viewer (`egui`/`eframe`) |
 | `zmbc-inspect` | Multiformat analyzer for `.zmbc` |
 | `zmbc-decoder-wasm` | `wasm-bindgen` browser decoder |
+| `zmbc-encoder-wasm` | `wasm-bindgen` browser encoder |
 | `zmbc-web-player` | Browse-and-watch web app (Vite + TypeScript) |
 | `zmbc-web-player-shared` | Shared TS decoder/renderer/shaders |
+| `zmbc-encode-farm` | Python FastAPI batch encode pipeline |
 
 ---
 
@@ -160,9 +181,9 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 |---|---|
 | `scripts/zmbc-encode.sh` | Batch-encode with GOP/Opus variants in parallel |
 | `scripts/zmbc-concat.sh` | Concatenate multi-file captures into one `.zmbc` |
+| `scripts/local/up.sh` | Launch local dev infra (RustFS S3 + farm + web player) |
 
-
-[`scripts/local/`](scripts/local/) contains personal/development scripts: compression benchmarks, historical benchmark tracking, and GOP data generation. These depend on local capture directories and aren't needed to use the project.
+[`scripts/local/`](scripts/local/) contains development scripts: local infra, compression benchmarks, historical benchmark tracking, and GOP data generation.
 
 ---
 
@@ -170,11 +191,13 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 
 | Doc | What's in it |
 |---|---|
-| [`docs/FORMAT.md`](docs/FORMAT.md) | Byte-level `.zmbc` spec |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System design, crate graph, pipelines |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System design, crate graph, pipelines, planned ecosystem |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Prioritized open items + audit trail |
+| [`docs/FORMAT.md`](docs/FORMAT.md) | Byte-level `.zmbc` container spec |
 | [`docs/TESTS.md`](docs/TESTS.md) | Test catalogue |
 | [`docs/COMPRESSION_BENCHMARK.md`](docs/COMPRESSION_BENCHMARK.md) | Per-fixture compression data |
+| [`docs/KANBAN.md`](docs/KANBAN.md) | Visual kanban board + Gantt chart |
+| [`docs/DEPS.md`](docs/DEPS.md) | External dependency reference |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor guidelines |
 
 ---
