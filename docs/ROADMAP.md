@@ -813,6 +813,66 @@ in the existing scope), Phase 1 requires the backend OAuth handler.
 callback handler must store the token somehow). The cookie approach adds
 ~2-3h to the Phase 1 backend work.
 
+**10. S3 Lifecycle rules — auto-abort incomplete multipart uploads**
+
+When a client starts a presigned POST multipart upload but never completes
+it (browser crash, tab closed mid-upload, network interruption), the
+partial upload parts remain in the S3 bucket indefinitely, consuming
+storage and leaving dangling state. S3 Lifecycle Rules configured on the
+`upload.zmbc.stream` bucket automatically detect and abort such orphans.
+
+**Configuration:**
+
+```xml
+<LifecycleConfiguration>
+  <Rule>
+    <ID>Abort incomplete multipart uploads after 1 day</ID>
+    <Filter><Prefix></Prefix></Filter>
+    <Status>Enabled</Status>
+    <AbortIncompleteMultipartUpload>
+      <DaysAfterInitiation>1</DaysAfterInitiation>
+    </AbortIncompleteMultipartUpload>
+  </Rule>
+</LifecycleConfiguration>
+```
+
+- 1-day expiry is generous enough that a legitimate upload that stalls
+  can be retried within the same day, but aggressive enough that orphans
+  don't linger for weeks.
+- The lifecycle rule applies to the entire bucket (empty `<Prefix>`).
+  All incomplete uploads are eligible, regardless of object key.
+- No cleanup script or manual intervention needed — S3 runs the rule
+  once per day.
+
+**Apply via curl:**
+
+```bash
+curl -X PUT \
+  --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
+  --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
+  -H "Content-Type: application/xml" \
+  -d '... lifecycle XML ...' \
+  "https://s3.REGION.example.com/${UPLOAD_BUCKET:-upload.zmbc.stream}?lifecycle"
+```
+
+**Deploy docs update:** Add the lifecycle rule setup step to the S3
+configuration section in `deploy/README.md` and `scripts/local/up.sh`.
+
+**Scope items:**
+1. Add lifecycle rule XML to the S3 configuration section in
+   `deploy/README.md`
+2. Optionally wire the lifecycle rule into `scripts/local/up.sh` for
+   RustFS local dev (if RustFS supports `?lifecycle` — check docs)
+3. Document in CONTRIBUTING.md that this is an S3-native feature and
+   downstream operators should configure it on their own buckets
+
+**Gating:** §B.2 (S3 bucket) for the production `upload.zmbc.stream`
+bucket. For local dev with RustFS, lifecycle rules may not be supported
+— document as a best-effort config.
+
+**Scope note:** ~1 hour for the lifecycle XML + deploy docs + up.sh
+update. Simple config change, no code.
+
 ### Generic platform audit — decouple repo from zmbc.stream
 
 **Status:** [ ] open — Priority: Medium
