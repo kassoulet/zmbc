@@ -301,6 +301,56 @@ export function renderAbout(container: HTMLElement): void {
           </div>
         </div>
 
+        <!-- ── Component versions ──────────────────────────── -->
+        <div class="about-card about-versions">
+          <h2 class="about-card-title">Component Versions</h2>
+          <div class="about-versions-table">
+            <div class="about-version-row about-version-header">
+              <span class="about-version-component">Component</span>
+              <span class="about-version-ver">Version</span>
+              <span class="about-version-size">Size</span>
+            </div>
+            <div class="about-version-row">
+              <span class="about-version-component">zmbc-core</span>
+              <span class="about-version-ver">0.1.0</span>
+              <span class="about-version-size">—</span>
+            </div>
+            <div class="about-version-row">
+              <span class="about-version-component">zmbc-decoder-wasm</span>
+              <span class="about-version-ver">0.1.0</span>
+              <span class="about-version-size">463 KB</span>
+            </div>
+            <div class="about-version-row">
+              <span class="about-version-component">zmbc-encoder-wasm</span>
+              <span class="about-version-ver">0.1.0</span>
+              <span class="about-version-size">1.1 MB</span>
+            </div>
+            <div class="about-version-row">
+              <span class="about-version-component">zmbc-player (desktop)</span>
+              <span class="about-version-ver">0.1.0</span>
+              <span class="about-version-size">—</span>
+            </div>
+            <div class="about-version-row">
+              <span class="about-version-component">zmbc-encoder (CLI)</span>
+              <span class="about-version-ver">0.1.0</span>
+              <span class="about-version-size">—</span>
+            </div>
+            <div class="about-version-row">
+              <span class="about-version-component">zmbc-web-player-shared</span>
+              <span class="about-version-ver">0.1.0</span>
+              <span class="about-version-size">280 KB</span>
+            </div>
+            <div class="about-version-row">
+              <span class="about-version-component">zmbc-web-player (build)</span>
+              <span class="about-version-ver">0.1.0</span>
+              <span class="about-version-size">1.8 MB</span>
+            </div>
+          </div>
+          <p class="about-version-note">
+            WASM decoder: 463 KB binary + 28 KB JS glue · Encoder: 1.1 MB binary + 15 KB JS glue
+          </p>
+        </div>
+
         <div class="about-links">
           <a href="#/" class="about-btn-primary">← Back to Browse</a>
           <a href="https://github.com/kassoulet/zmbv" class="about-btn-secondary" target="_blank" rel="noopener">GitHub ↗</a>
