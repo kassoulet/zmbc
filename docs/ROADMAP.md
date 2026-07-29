@@ -86,7 +86,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 4 active open + 1 deferred post-1.0
+**Status:** 5 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -277,6 +277,53 @@ on watch/studio pages before the upload gate is wired in.
 
 **Scope note:** ~16-24 person-hours for OAuth integration + login UI
 + session management; +8-12h for gating upload/studio behind auth.
+
+### Catalog update after upload — Upstash Redis
+
+**Status:** [ ] open — Priority: Medium
+
+When a new `.zmbc` file is uploaded (via `#/upload`), the browse page
+catalog (`manifest.json` / `catalog.json`) must be updated so the file
+appears in the browse grid immediately without a manual rebuild. Use
+[Upstash Redis](https://upstash.com/) as a lightweight pub/sub or
+key-value notification layer to trigger catalog regeneration.
+
+**Why Upstash Redis:**
+- **Serverless-native** — works with HTTP API, no persistent TCP connection
+  needed. Ideal for the web player's serverless/static-hosting architecture
+- **Free tier** — 256 MB data, 500K commands/month, 10 GB bandwidth — more
+  than enough for catalog notifications
+- **Pub/Sub model** — upload portal publishes a "catalog:update" event;
+  the farm (or a lightweight catalog worker) subscribes and regenerates
+  `manifest.json` via S3 ListObjects
+- **Key-value store** — can cache the current catalog.json TTL (e.g.,
+  `SET catalog:ttl 86400`) for the web player to know when to refresh
+
+**Scope items:**
+1. **Upstash Redis instance** — create a free-tier database, obtain
+   REST URL + token. Document in deploy/README.md
+2. **Upload portal publish** — after successful upload, `upload.ts`
+   publishes `{"event": "upload", "key": "{platform}/{compo}/{name}.zmbc"}`
+   to Upstash Redis via `PUBLISH catalog:updates <message>`
+3. **Catalog worker** — subscribe handler that, on `catalog:updates`:
+   - Calls S3 ListObjects on `media.zmbc.stream` to enumerate all `.zmbc`
+     files (or uses the farm's existing catalog generator)
+   - Regenerates `manifest.json` / `catalog.json` and uploads to S3
+   - Sets `catalog:last_updated` timestamp for monitoring
+4. **Browser-side TTL** — `browse.ts` / `manifest.ts` checks
+   `catalog:ttl` from Upstash (or HTTP `Cache-Control` on manifest fetch);
+   if stale, re-fetches the manifest. Avoids hard-refresh for the user
+5. **Alternative: webhook approach** — if Upstash Redis is too heavy
+   for this use case, use a simple HTTP webhook from the upload portal
+   to the farm's `/api/catalog/refresh` endpoint. Redis is preferred
+   because the farm may not be publicly reachable in production
+
+**Gating:** (upload portal) must be functional. Upstash Redis
+instance can be created independently without §B.2 (S3 bucket), but
+catalog regeneration is a no-op without S3 media.
+
+**Scope note:** ~8-12 person-hours for Upstash integration + publish
++ catalog worker; +4-6h for browser-side TTL checks and deployment docs.
 
 ---
 
