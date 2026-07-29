@@ -21,12 +21,12 @@ backend, using **podman** and **podman-compose**.
                    │  (e.g. RustFS, AWS S3)  │
                    └─────────────────────────┘
                           ▲
-                          │ S3 API
+                          │ Upload portal (presigned POST)
               ┌───────────┴──────────────┐
               │  encode farm             │ ← LOCAL (not containerized)
-              │  ─ uploads via           │
-              │  S3 API (Rust            │
-              │  object_store crate)     │
+              │  ─ writes .zmbc files   │
+              │  to local disk           │
+              │  (outputs/zmbc-tv/)      │
               └──────────────────────────┘
 ```
 
@@ -34,8 +34,9 @@ backend, using **podman** and **podman-compose**.
   requests to the S3-compatible object store
 - **S3-compatible object store** — provides the media bucket. Any S3-compatible
   backend works: **RustFS** (recommended for local dev), AWS S3, etc.
-- **encode farm** — stays **local** (not containerized); uploads output files
-  directly to S3 via the `object_store` crate (Rust subprocess)
+- **encode farm** — stays **local** (not containerized); writes output files to
+  local disk. Uploading to S3 is handled by the **operator** via the web upload
+  portal (`#/upload` in the web player)
 
 ### Bucket layout
 
@@ -73,15 +74,15 @@ export AWS_SECRET_ACCESS_KEY=YOUR_SECRET_KEY
 curl -X PUT \
   --aws-sigv4 "aws:amz:us-east-1:s3" \
   --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
-  https://s3.REGION.example.com/zmbc
+  https://s3.REGION.example.com/media.zmbc.stream
 
-# 3. Set public-read policy
+# 3. Set public-read policy on media bucket
 curl -X PUT \
   --aws-sigv4 "aws:amz:us-east-1:s3" \
   --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::zmbc/*"}]}' \
-  https://s3.REGION.example.com/zmbc?policy
+  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::media.zmbc.stream/*"}]}' \
+  https://s3.REGION.example.com/media.zmbc.stream?policy
 
 # 4. Set CORS policy (required for browser access)
 curl -X PUT \
@@ -89,14 +90,20 @@ curl -X PUT \
   --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
   -H "Content-Type: application/xml" \
   -d '<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>POST</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>' \
-  https://s3.REGION.example.com/zmbc?cors
+  https://s3.REGION.example.com/media.zmbc.stream?cors
 
-# 5. Upload a test file
+# 5. (Optional) Create upload bucket for the upload portal
+curl -X PUT \
+  --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  https://s3.REGION.example.com/upload.zmbc.stream
+
+# 6. Upload a test file
 curl -X PUT \
   --aws-sigv4 "aws:amz:us-east-1:s3" \
   --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
   -T demo.zmbc \
-  https://s3.REGION.example.com/zmbc/zmbc-tv/demo.zmbc
+  https://s3.REGION.example.com/media.zmbc.stream/zmbc-tv/demo.zmbc
 ```
 
 ## Quick Start
@@ -107,7 +114,8 @@ curl -X PUT \
    cp .env.example .env
    # Fill in:
    #   MEDIA_BASE_URL  — your S3 endpoint (e.g. https://s3.REGION.example.com)
-   #   S3_BUCKET       — your bucket name (e.g. zmbc)
+   #   MEDIA_BUCKET    — media bucket name (e.g. media.zmbc.stream)
+   #   UPLOAD_BUCKET   — upload bucket name (e.g. upload.zmbc.stream)
    #   S3_ACCESS_KEY   — your S3 access key
    #   S3_SECRET_KEY   — your S3 secret key
    #   S3_REGION       — your S3 region
@@ -140,7 +148,8 @@ curl -X PUT \
 |---------|----------|-------------|
 | `WEB_PORT` | No (default `80`) | Port for the web player (nginx) |
 | `MEDIA_BASE_URL` | **Yes** | S3 API endpoint (e.g. `https://s3.REGION.example.com`) |
-| `S3_BUCKET` | **Yes** | S3 bucket name (e.g. `zmbc`) |
+| `MEDIA_BUCKET` | **Yes** | S3 bucket for serving media (e.g. `media.zmbc.stream`) |
+| `UPLOAD_BUCKET` | No (default `upload.zmbc.stream`) | S3 bucket for upload portal |
 | `S3_REGION` | **Yes** | S3 region (e.g. `us-east-1`) |
 | `S3_ACCESS_KEY` | **Yes** | S3 access key (from your provider) |
 | `S3_SECRET_KEY` | **Yes** | S3 secret key (from your provider) |
@@ -149,9 +158,8 @@ curl -X PUT \
 | `ZMBC_CDN_BASE_URL` | For CDN links | Public CDN base for watch/studio links |
 
 > **Note:** `S3_ACCESS_KEY` and `S3_SECRET_KEY` are not directly used by nginx
-> (which proxies public reads). They are required by the Rust `object_store`
-> crate for write operations (farm uploads, presigned URLs). Set them in the
-> farm's environment or the web player container if using presigned uploads.
+> (which proxies public reads). They are needed by the web upload portal for
+> presigned POST uploads. Set them in the web player container's environment.
 
 ## Building the Web Player
 
@@ -195,7 +203,8 @@ podman run -d --name zmbv-rustfs \
 
 # Set env vars for local dev
 export MEDIA_BASE_URL=http://localhost:9000
-export S3_BUCKET=zmbc
+export MEDIA_BUCKET=media.zmbc.stream
+export UPLOAD_BUCKET=upload.zmbc.stream
 export S3_ACCESS_KEY=rustfsadmin
 export S3_SECRET_KEY=rustfsadmin
 export S3_REGION=us-east-1

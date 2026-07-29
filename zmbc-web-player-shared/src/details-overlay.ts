@@ -112,12 +112,8 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
         <span class="details-value">${data.vpW} × ${data.vpH} px</span>
       </div>
       <div class="details-row">
-        <span class="details-label">GOP Width</span>
-        <span class="details-value">${data.dimW} px</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">GOP Height</span>
-        <span class="details-value">${data.dimH} px</span>
+        <span class="details-label">GOP</span>
+        <span class="details-value">${data.dimW} x ${data.dimH}px</span>
       </div>
     </div>
     ${data.totalGopBlocks > 1 ? `

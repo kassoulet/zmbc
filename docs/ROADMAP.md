@@ -33,6 +33,9 @@ strip event is recorded inline in the §A tier Status: header below.
 |---|---|---|
 | 2026-07-29 | — | Cargo.toml dependency path fix (`../../`→`../`) for `zmbc-encoder-wasm`; WASM encoder rebuilt (dev+release); E2E verification: `test_demo.avi` (320×240, 10 frames) and `minimal.avi` (4×1, pal8) encoded & play back in browser; vitest 131/131, cargo test ~380/380, clippy clean. |
 | 2026-07-29 | §C.1 | Structured logging — `log` + `env_logger`/`wasm-logger` facade across 6 Rust crates (~120 `eprintln!` → `log::*!`); `RUST_LOG`-based filtering; WASM logger init; help/usage text and test diagnostics kept as `eprintln!`. |
+| 2026-07-29 | Farm | Replaced local Pouët SQLite DB (PouetDB class) with direct HTTP API calls to api.pouet.net. Removed 120+ lines of SQLite code. |
+| 2026-07-29 | §C.3 | Browse card thumbnail hover animation — 8-frame cycling at 150ms, mouseenter/mouseleave, full-file load() instead of loadStreaming() to avoid noisy range-request warning. |
+| 2026-07-29 | — | IndexedDB storage removed — media lives in S3 only. Deleted storage.ts + 5 test files, removed save-to-collection from encode.ts, simplified upload.ts and browse.ts. |
 | 2026-07-28 | §9.4 | Naming audit — ZmbzHeader/ZmbzIndex → ZmbcHeader/ZmbcIndex; ZMBV_KEEP_TMP → ZMBC_KEEP_TMP; zmbv_* prefixes → zmbc_*; doc sweep. |
 | 2026-07-28 | §C.3 | AVIF for thumbnails/screenshots — browser canvas, desktop player, Rust reports, farm. All shipped. |
 | 2026-07-28 | | Studio upload + AVI→ZMBC transcode-on-upload & browse AVI drop zone (formerly ). |
@@ -202,7 +205,6 @@ Metadata:     studio (#/studio?url=...) → operator edits metadata → download
    - Drag-and-drop `.zmbc` file upload with progress bar
    - Presigned POST to S3 endpoint
    - Header parsing via WASM decoder for file metadata display
-   - Local IndexedDB fallback for offline/dev use
    - Auto-redirect to studio (`#/studio?url=...`) after upload for metadata
      editing
 
@@ -218,25 +220,22 @@ Metadata:     studio (#/studio?url=...) → operator edits metadata → download
      portal
 
 **Tech stack considerations:**
-- Rust `object_store` crate for all S3 interactions (farm uploads, catalog
-  generation). `object_store` provides a uniform async trait-based API across
-  AWS S3, GCS, Azure, and any S3-compatible provider — no Python boto3.
-- Upload portal uses presigned POST to the S3 bucket; falls back to
-  browser's IndexedDB when no S3 endpoint is configured
-- All `object_store` backends are interchangeable via endpoint URL
+- Upload portal uses presigned POST to the S3 bucket
+- The farm is local-only — it writes `.zmbc` + `.meta.json` + thumbnails to
+  local disk. Uploading to S3 is handled by the web upload portal (operator
+  picks files from the farm's output directory and uploads via the UI).
 
 **Gating:** Requires §B.2 (S3 bucket setup) for the media store.
 The upload portal can be designed/built independently with any S3-compatible
 backend for local dev (e.g. RustFS, MinIO).
 
-**Scope note:** ~40-60 person-hours for Rust CLI + farm integration;
-+20-30 for the web upload portal.
+**Scope note:** ~20-30 person-hours for the web upload portal.
 
 ---
 
 ##    §C — Cosmetic / nice-to-have
 
-**Status:** 2 open (§C.2, §C.3). Last-priority parking lot. Pick up when there's time;
+**Status:** 2 open (§C.2, §C.4). Last-priority parking lot. Pick up when there's time;
 safe to scope down or drop if too-low-value.
 
 ### §C.2 Metadata UX — title/author/date tags + default-screenshot keyframe
@@ -257,43 +256,74 @@ format is shared (`DocumentMetadata` null-separated name=value block before the 
 Re-evaluate once a sentence is taken on whether the UX gain is worth the
 schema cost; if not, both items drop together.
 
-### §C.3 Browse card thumbnail animation on hover
+### §C.4 S3 media key prefix — `{platform}/{compo}/{name}`
 
 **Status:** [ ] open — Priority: Low
 
-Browse cards (`zmbc-web-player-shared/src/thumbnail-grid.ts`) currently
-show a static PNG/AVIF thumbnail image. Enhance with a hover animation
-that briefly plays the source video starting from the thumbnail's keyframe:
+Reorganise the S3 bucket object key layout from flat `zmbc-tv/{name}.zmbc`
+to a hierarchical `{platform}/{compo}/{name}.zmbc` structure:
 
-1. **Static thumbnail** (current) — keeps the existing thumbnail as the
-   default card image. Loaded from the `.meta.json` sidecar or generated
-   from the index frame.
-2. **Hover animation** — when the user mouses over a card, swap the
-   thumbnail for a short autoplaying clip (a few seconds of playback
-   starting at the keyframe). Uses the WASM decoder to decode a burst of
-   frames from the `.zmbc` file and render them onto a `<canvas>` or
-   inline video element.
-3. **Performance considerations:**
-   - Pre-decode the hover burst in a Web Worker so the first hover is
-     snappy.
-   - Limit each animation to ~2-3 seconds of playback at full framerate
-     (~60-180 frames depending on FPS).
-   - Throttle hover events to avoid excessive decoding when the user
-     rapidly brushes across cards.
-   - Cache decoded frame sequences in memory (IndexedDB as backing store
-     for large bursts).
-   - Fall back to static image if WASM decoder is not loaded yet.
-4. **Optional:** Crossfade transition between static image and first
-   animation frame for a polished feel.
+```
+# Current (flat)
+media.zmbc.stream/
+  zmbc-tv/andropolis.zmbc
+  zmbc-tv/astral_blur.zmbc
+  data/andropolis/.meta.json
+  data/andropolis/thumb.avif
 
-**Inspiration:** pouët.net's browse grid uses click-to-play, but many
-modern demoscene/video galleries (Vimeo grid view, YouTube search
-results) animate on hover. This brings the browse page closer to that
-UX standard.
+# Proposed (hierarchical)
+media.zmbc.stream/
+  dos/
+    andropolis/
+      andropolis.zmbc
+      .meta.json
+      thumb.avif
+  amiga/
+    xtal/
+      xtal_004.zmbc
+      .meta.json
+      thumb.avif
+```
 
-**Scope note:** ~8-16 person-hours for basic implementation (Web Worker
-+ canvas swap + hover throttle). Crossfade + IndexedDB caching are
-stretch goals (+4-8h).
+**Scope items:**
+- Update farm output directories and catalog generator (`app.py`) to write
+  into `{platform}/{compo}/` based on Pouët metadata
+- Update `upload.ts` object key construction to use platform/compo from
+  file metadata (or manual selection during upload)
+- Update `manifest.ts`, `browse.ts`, and `watch.ts` URL resolution to
+  handle the new prefix (backward compat with flat paths via fallback)
+- Update nginx proxy paths if needed
+- Add a `platform` + `compo` fields to the manifest entry schema and
+  studio metadata form
+
+**Design note:** The `zmbc-tv/` prefix was a placeholder from early
+farm directory layout. The new schema mirrors industry convention
+(Pouët's own ID → platform → group → demo) and keeps related assets
+(colocated `.zmbc` + `.meta.json` + thumbnail) under the same prefix.
+The `/data/` bucket path becomes implicit — each video's metadata and
+thumbnails live alongside the `.zmbc` file in its prefix.
+
+**Gating:** (upload portal) needed for manual uploads; the farm
+can write to the new layout independently once the output path logic
+is updated.
+
+### §C.3 Browse card thumbnail animation on hover [closed]
+
+**Status:** [x] closed — Priority: Low (shipped 2026-07-29)
+
+Implementation in `zmbc-web-player/src/browse.ts`:
+- `ANIM_PREVIEW_FRAMES = 8` frames decoded per card
+- `__animFrames` array stored on card element
+- `mouseenter` starts `setInterval` cycling at `ANIM_FRAME_MS = 150ms`
+- `mouseleave` stops timer and restores static thumbnail
+- Decodes from WASM decoder during `loadThumbnail()` — no Web Worker
+- Simple `setInterval` cycling, no crossfade, no IndexedDB cache
+
+**Design note:** Switched from `loadStreaming()` to `load()` for thumbnail
+loading to avoid wasted HEAD/Range probes and the associated warning.
+Thumbnails decode multiple frames anyway, so the full file is always needed.
+
+---
 
 ---
 
@@ -359,7 +389,8 @@ per-GOP time/audio is active), **16-byte** trailer, max fixture size
 | Variable | Description |
 |---|---|
 | `S3_REGION` | Object storage region (e.g. `us-east-1`) |
-| `S3_BUCKET` | Bucket name (e.g. `zmbc`) |
+| `MEDIA_BUCKET` | Media bucket name (e.g. `media.zmbc.stream`) |
+| `UPLOAD_BUCKET` | Upload bucket name (e.g. `upload.zmbc.stream`) |
 | `S3_ACCESS_KEY` | S3 access key (generated by provider) |
 | `S3_SECRET_KEY` | S3 secret key (generated by provider) |
 | `MEDIA_BASE_URL` | S3 API endpoint used by nginx proxy_pass |
@@ -376,28 +407,34 @@ access keys. CORS policy must allow the web player's origin.
 curl -X PUT \
   --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
-  "https://s3.REGION.example.com/${S3_BUCKET:-zmbc}"
+  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.zmbc.stream}"
 
-# 2. Set public-read bucket policy
+# 2. Set public-read bucket policy on media bucket
 curl -X PUT \
   --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::'"${S3_BUCKET:-zmbc}"'/*"}]}' \
-  "https://s3.REGION.example.com/${S3_BUCKET:-zmbc}?policy"
+  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::'"${MEDIA_BUCKET:-media.zmbc.stream}"'/*"}]}' \
+  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.zmbc.stream}?policy"
 
-# 3. Set CORS policy (required for browser access)
+# 3. Set CORS policy on media bucket (required for browser access)
 curl -X PUT \
   --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
   -H "Content-Type: application/xml" \
   -d '<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>POST</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>' \
-  "https://s3.REGION.example.com/${S3_BUCKET:-zmbc}?cors"
+  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.zmbc.stream}?cors"
 
-# 4. Upload test file
+# 4. Create upload bucket for the upload portal
+curl -X PUT \
+  --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
+  --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
+  "https://s3.REGION.example.com/${UPLOAD_BUCKET:-upload.zmbc.stream}"
+
+# 5. Upload test file to media bucket
 curl -X PUT \
   --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
   -T demo.zmbc \
-  "https://s3.REGION.example.com/${S3_BUCKET:-zmbc}/zmbc-tv/demo.zmbc"
+  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.zmbc.stream}/zmbc-tv/demo.zmbc"
 ```

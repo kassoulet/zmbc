@@ -31,8 +31,8 @@ services:
       # S3-compatible object store endpoint — serves .zmbc, thumbnails,
       # metadata. Example: https://s3.REGION.example.com
       MEDIA_BASE_URL: "${MEDIA_BASE_URL:?MEDIA_BASE_URL is required}"
-      # S3 bucket name (default: zmbc).
-      S3_BUCKET: "${S3_BUCKET:-zmbc}"
+      # S3 bucket for serving media (default: media.zmbc.stream).
+      MEDIA_BUCKET: "${MEDIA_BUCKET:-media.zmbc.stream}"
     restart: unless-stopped
     networks:
       - zmbc-net

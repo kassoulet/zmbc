@@ -280,7 +280,8 @@ the `catalog.json` index file.
 
 **Key characteristics:**
 - Requires `Range` request support for streaming
-- Uploaded by the farm (batch encode outputs) or via the studio upload portal
+- Written to local disk by the farm (batch encode outputs). Uploaded to S3
+  by the operator via the studio upload portal
 - Studio upload portal (`#/upload`) uses presigned POST to write to the store
 
 ---

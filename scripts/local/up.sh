@@ -27,7 +27,8 @@ RUSTFS_ACCESS_KEY="${RUSTFS_ACCESS_KEY:-rustfsadmin}"
 RUSTFS_SECRET_KEY="${RUSTFS_SECRET_KEY:-rustfsadmin}"
 RUSTFS_DATA_DIR="${RUSTFS_DATA_DIR:-/tmp/zmbv-rustfs-data}"
 RUSTFS_LOGS_DIR="${RUSTFS_LOGS_DIR:-/tmp/zmbv-rustfs-logs}"
-S3_BUCKET="${S3_BUCKET:-zmbc}"
+MEDIA_BUCKET="${MEDIA_BUCKET:-media.zmbc.stream}"
+UPLOAD_BUCKET="${UPLOAD_BUCKET:-upload.zmbc.stream}"
 
 FARM_PORT=8000
 FARM_DIR="zmbc-encode-farm"
@@ -224,52 +225,53 @@ start_rustfs() {
         exit 1
     fi
 
-    # Configure bucket
-    setup_bucket
+    # Configure buckets
+    setup_buckets
 }
 
-setup_bucket() {
-    info "Setting up S3 bucket '${S3_BUCKET}' via S3 REST API…"
-
+setup_buckets() {
     local api_base="http://localhost:${RUSTFS_PORT_API}"
     local auth_args=(--aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" --user "${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}")
 
-    # ── Create bucket ────────────────────────────────────────────────
-    info "  Creating bucket '${S3_BUCKET}'…"
-    if curl -s -X PUT "${auth_args[@]}" "${api_base}/${S3_BUCKET}" > /dev/null 2>&1; then
-        ok "  Bucket '${S3_BUCKET}' created"
-    else
-        warn "  Could not create bucket (may already exist — that's fine)."
-    fi
+    for bucket_name in "$MEDIA_BUCKET" "$UPLOAD_BUCKET"; do
+        info "Setting up S3 bucket '${bucket_name}'…"
 
-    # ── Set public-read bucket policy ────────────────────────────────
-    info "  Setting public-read bucket policy…"
-    local policy
-    policy=$(cat <<POLICY_EOF
+        # ── Create bucket ────────────────────────────────────────────
+        info "  Creating bucket '${bucket_name}'…"
+        if curl -s -X PUT "${auth_args[@]}" "${api_base}/${bucket_name}" > /dev/null 2>&1; then
+            ok "  Bucket '${bucket_name}' created"
+        else
+            warn "  Could not create bucket (may already exist — that's fine)."
+        fi
+
+        # ── Set public-read bucket policy ────────────────────────────
+        info "  Setting public-read bucket policy…"
+        local policy
+        policy=$(cat <<POLICY_EOF
 {
   "Version": "2012-10-17",
   "Statement": [{
     "Effect": "Allow",
     "Principal": "*",
     "Action": "s3:GetObject",
-    "Resource": "arn:aws:s3:::${S3_BUCKET}/*"
+    "Resource": "arn:aws:s3:::${bucket_name}/*"
   }]
 }
 POLICY_EOF
 )
-    if curl -s -X PUT "${auth_args[@]}" \
-        -H "Content-Type: application/json" \
-        -d "$policy" \
-        "${api_base}/${S3_BUCKET}?policy" > /dev/null 2>&1; then
-        ok "  Bucket policy set to public-read"
-    else
-        warn "  Could not set bucket policy (RustFS may use a different mechanism)."
-    fi
+        if curl -s -X PUT "${auth_args[@]}" \
+            -H "Content-Type: application/json" \
+            -d "$policy" \
+            "${api_base}/${bucket_name}?policy" > /dev/null 2>&1; then
+            ok "  Bucket policy set to public-read"
+        else
+            warn "  Could not set bucket policy (RustFS may use a different mechanism)."
+        fi
 
-    # ── Set CORS policy ──────────────────────────────────────────────
-    info "  Setting CORS policy…"
-    local cors_xml
-    cors_xml=$(cat <<'CORS_XML'
+        # ── Set CORS policy ──────────────────────────────────────────
+        info "  Setting CORS policy…"
+        local cors_xml
+        cors_xml=$(cat <<'CORS_XML'
 <?xml version="1.0" encoding="UTF-8"?>
 <CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <CORSRule>
@@ -286,26 +288,28 @@ POLICY_EOF
 </CORSConfiguration>
 CORS_XML
 )
-    if curl -s -X PUT "${auth_args[@]}" \
-        -H "Content-Type: application/xml" \
-        -d "$cors_xml" \
-        "${api_base}/${S3_BUCKET}?cors" > /dev/null 2>&1; then
-        ok "  CORS policy applied"
-    else
-        warn "  Could not set CORS policy (RustFS may not support this API)."
-        warn "  If the upload portal shows CORS errors, configure CORS manually:"
-        warn "    https://docs.aws.amazon.com/AmazonS3/latest/userguide/cors.html"
-    fi
+        if curl -s -X PUT "${auth_args[@]}" \
+            -H "Content-Type: application/xml" \
+            -d "$cors_xml" \
+            "${api_base}/${bucket_name}?cors" > /dev/null 2>&1; then
+            ok "  CORS policy applied"
+        else
+            warn "  Could not set CORS policy (RustFS may not support this API)."
+            warn "  If the upload portal shows CORS errors, configure CORS manually:"
+            warn "    https://docs.aws.amazon.com/AmazonS3/latest/userguide/cors.html"
+        fi
 
-    # ── Verify ───────────────────────────────────────────────────────
-    info "  Verifying bucket access…"
-    if curl -s -o /dev/null -w "%{http_code}" "${api_base}/${S3_BUCKET}" 2>/dev/null | grep -q "200\|403"; then
-        ok "Bucket '${S3_BUCKET}' is accessible"
-    else
-        warn "  Bucket may not be fully configured yet."
-    fi
+        # ── Verify ───────────────────────────────────────────────────
+        info "  Verifying bucket access…"
+        if curl -s -o /dev/null -w "%{http_code}" "${api_base}/${bucket_name}" 2>/dev/null | grep -q "200\|403"; then
+            ok "Bucket '${bucket_name}' is accessible"
+        else
+            warn "  Bucket may not be fully configured yet."
+        fi
 
-    echo ""
+        echo ""
+    done
+
     ok "S3 bucket setup complete."
 }
 
@@ -329,7 +333,7 @@ print(cfg.get('data_dir', './data'))
 
     # Start farm in background with S3 env vars pointing to local RustFS
     export MEDIA_BASE_URL="http://localhost:${RUSTFS_PORT_API}"
-    export S3_BUCKET="${S3_BUCKET}"
+    export MEDIA_BUCKET="${MEDIA_BUCKET}"
     export S3_ACCESS_KEY="${RUSTFS_ACCESS_KEY}"
     export S3_SECRET_KEY="${RUSTFS_SECRET_KEY}"
     export S3_REGION="${S3_REGION:-us-east-1}"
@@ -375,12 +379,13 @@ start_web() {
 
     # Set S3 env vars for the dev server to use
     export MEDIA_BASE_URL="http://localhost:${RUSTFS_PORT_API}"
-    export S3_BUCKET="${S3_BUCKET}"
+    export MEDIA_BUCKET="${MEDIA_BUCKET}"
+    export UPLOAD_BUCKET="${UPLOAD_BUCKET}"
     export S3_ACCESS_KEY="${RUSTFS_ACCESS_KEY}"
     export S3_SECRET_KEY="${RUSTFS_SECRET_KEY}"
     export S3_REGION="${S3_REGION:-us-east-1}"
-    export ZMBC_S3_UPLOAD_URL="http://localhost:${RUSTFS_PORT_API}/${S3_BUCKET}"
-    export ZMBC_CDN_BASE_URL="http://localhost:${RUSTFS_PORT_API}/${S3_BUCKET}"
+    export ZMBC_S3_UPLOAD_URL="http://localhost:${RUSTFS_PORT_API}/${UPLOAD_BUCKET}"
+    export ZMBC_CDN_BASE_URL="http://localhost:${RUSTFS_PORT_API}/${MEDIA_BUCKET}"
 
     # Start Vite in foreground (this blocks until Ctrl+C)
     info "Webplayer starting on http://localhost:${WEB_PORT}"
@@ -395,7 +400,8 @@ start_web() {
     echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
     echo -e "  RustFS credentials: ${YELLOW}${RUSTFS_ACCESS_KEY} / ${RUSTFS_SECRET_KEY}${NC}"
-    echo -e "  S3 bucket:          ${YELLOW}${S3_BUCKET}${NC}"
+    echo -e "  Media bucket:       ${YELLOW}${MEDIA_BUCKET}${NC}"
+    echo -e "  Upload bucket:      ${YELLOW}${UPLOAD_BUCKET}${NC}"
     echo ""
     echo -e "  Press ${RED}Ctrl+C${NC} to stop all services."
     echo ""

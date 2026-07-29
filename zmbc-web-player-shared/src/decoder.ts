@@ -137,6 +137,11 @@ const FOOTER_FLAG_MASK = 0x01;
  *  The index is per-GOP (one entry per GOP block), NOT per-frame. */
 const INDEX_ENTRY_SIZE = 4;
 
+/** Minimum byte range to fetch in a single Range request.
+ *  Smaller GOP blocks are batched together to amortize HTTP request
+ *  overhead and improve connection utilization. */
+const MIN_BATCH_FETCH_SIZE = 250_000;
+
 // ── Inner-ZMBV chunk flag byte (per-delta short-circuit, §6.15) ────────────
 
 /**
@@ -718,10 +723,24 @@ export class Decoder {
   private _cachedFrameHeight: number = 0;
   /** Pre-fetched raw bytes for the next GOP block (streaming mode).
    *  Starts as soon as the current block is decoded, so network I/O for
-   *  the next block overlaps with the player rendering the current one. */
+   *  the next block overlaps with the player rendering the current one.
+   *  Points to the immediately next block (current + 1) in the prefetch
+   *  pipeline; kept for backward compat with _decodeNextBlockInBackground. */
   private _prefetchBlockBytes: Promise<Uint8Array> | null = null;
   /** Block index that `_prefetchBlockBytes` corresponds to. */
   private _prefetchBlockIndex: number = -1;
+  /** Pre-fetched raw bytes for GOP blocks beyond the immediately next one.
+   *  Populated by `_ensurePrefetchPipeline` for blocks up to 3 ahead,
+   *  giving a buffer against network latency spikes. Entries for blocks
+   *  at or before `_currentBlockIndex` are pruned on each pipeline fill. */
+  private _prefetchQueue: Array<{index: number; bytes: Promise<Uint8Array>}> = [];
+  /** How many GOP blocks ahead to pre-fetch. A depth of 3 means blocks
+   *  N+1, N+2, N+3 are fetched in parallel while block N plays. */
+  /** Cache of GOP block raw bytes fetched via batch Range requests.
+   *  Populated by `_fetchBlockBatch`; consumed by `_getBlockBytes`.
+   *  Cleared on seek via `resetStreamingState`. */
+  private _gopBuffer: Map<number, Uint8Array> = new Map();
+  private static readonly PREFETCH_DEPTH = 3;
   /** Fire-and-forget promise that decodes the next GOP block in the
    *  background while the player renders frames from the current queue. */
   private _backgroundDecodePromise: Promise<void> | null = null;
@@ -1078,7 +1097,7 @@ export class Decoder {
       // Start pre-fetch + background decode for the block after this.
       if (this._currentBlockIndex + 1 < this.remote!.indexEntries.length) {
         this._currentBlockIndex++;
-        this._kickOffPrefetchAndBackgroundDecode();
+        this._ensurePrefetchPipeline();
       }
 
       if (this.frameInQueue(index)) {
@@ -1107,7 +1126,7 @@ export class Decoder {
       if (this._nextQueue.length > 0 && this._nextQueueStartFrame === this._cumulativeFrameCount) {
         this._swapInNextQueue();
         // Kick off pre-fetch + background decode for the next block.
-        this._kickOffPrefetchAndBackgroundDecode();
+        this._ensurePrefetchPipeline();
 
         if (this.frameInQueue(index)) {
           this._currentFrame = index;
@@ -1117,52 +1136,17 @@ export class Decoder {
         continue;
       }
 
-      // If the background decode is IN FLIGHT for this block (common race:
-      // the sync path caught up before the background decode finished),
-      // wait for it instead of double-fetching and double-decoding.
-      // This prevents the "ArrayBuffer at index 0 is already detached"
-      // error that occurs when both paths try to transfer the same
-      // ArrayBuffer to the Web Worker.
-      if (this._prefetchBlockIndex === this._currentBlockIndex && this._prefetchBlockBytes !== null) {
-        await this._backgroundDecodePromise;
-        // After the background decode completes, nextQueue should be populated.
-        if (this._nextQueue.length > 0 && this._nextQueueStartFrame === this._cumulativeFrameCount) {
-          this._swapInNextQueue();
-          this._kickOffPrefetchAndBackgroundDecode();
-
-          if (this.frameInQueue(index)) {
-            this._currentFrame = index;
-            return this._frameQueue[index - this._queueStartFrame];
-          }
-          continue;
-        }
-        // Background decode failed — reset pre-fetch so fallback does
-        // a fresh fetch instead of re-using a detached ArrayBuffer.
-        this._prefetchBlockBytes = null;
-        this._prefetchBlockIndex = -1;
-      }
-
-      // Fallback: use pre-fetched bytes if available for this block,
-      // otherwise fetch fresh. The _prefetchBlockIndex check ensures
-      // we only consume the pre-fetch for the block it was intended for.
-      let blockBytes: Uint8Array;
-      if (this._prefetchBlockIndex === this._currentBlockIndex && this._prefetchBlockBytes !== null) {
-        blockBytes = await this._prefetchBlockBytes;
-        this._prefetchBlockBytes = null;
-        this._prefetchBlockIndex = -1;
-      } else {
-        // Stale pre-fetch (leftover from a prior seek) — discard and fetch fresh.
-        this._prefetchBlockBytes?.catch(() => {});
-        this._prefetchBlockBytes = null;
-        this._prefetchBlockIndex = -1;
-        blockBytes = await this.remote!.fetchFrameBlock(this._currentBlockIndex);
-      }
+      // Use the prefetch pipeline (up to PREFETCH_DEPTH ahead) if available,
+      // otherwise fetch fresh. The multi-depth queue provides a buffer
+      // against network latency spikes — blocks N+1, N+2, N+3 are fetched
+      // in parallel while block N plays.
+      const blockBytes = await this._getBlockBytes(this._currentBlockIndex);
 
       const result = await this._decodeBlock(blockBytes);
       this.pushBlockFrames(result.allPixels, result.lastAudio, result.lastGopWidth, result.lastGopHeight);
 
       // Kick off pre-fetch + background decode for the next block.
-      this._kickOffPrefetchAndBackgroundDecode();
+      this._ensurePrefetchPipeline();
 
       if (this.frameInQueue(index)) {
         this._currentFrame = index;
@@ -1173,23 +1157,127 @@ export class Decoder {
     throw new Error(`frame ${index} out of range`);
   }
 
-  /** Start a background pre-fetch + decode for the next GOP block.
-   *  Network I/O and WASM decode happen off the critical playback path.
-   *  If the background decode completes before the current queue is
-   *  exhausted, the next frame request hits the `_nextQueue` swap path. */
-  private _kickOffPrefetchAndBackgroundDecode(): void {
-    const nextBlockIdx = this._currentBlockIndex + 1;
-    if (nextBlockIdx >= this.remote!.indexEntries.length) return;
+  /** Fill the prefetch pipeline up to PREFETCH_DEPTH blocks ahead.
+   *  Network I/O for multiple upcoming GOP blocks happens in parallel
+   *  while the current block is playing, providing a buffer against
+   *  network latency spikes. Also kicks off background decode for the
+   *  immediately next block. */
+  private _ensurePrefetchPipeline(): void {
+    const remote = this.remote;
+    if (!remote) return;
+    const maxTarget = Math.min(
+      this._currentBlockIndex + Decoder.PREFETCH_DEPTH,
+      remote.indexEntries.length - 1,
+    );
 
-    // Start pre-fetch if not already in flight.
-    if (this._prefetchBlockIndex !== nextBlockIdx || this._prefetchBlockBytes === null) {
-      this._prefetchBlockIndex = nextBlockIdx;
-      this._prefetchBlockBytes = this.remote!.fetchFrameBlock(nextBlockIdx);
+    // Remove stale entries (blocks at or before current).
+    this._prefetchQueue = this._prefetchQueue.filter(p => p.index > this._currentBlockIndex);
+
+    // Fill pipeline up to maxTarget, skipping blocks already in the
+    // GOP buffer (from a prior batch-fetch) or prefetch queue.
+    for (let idx = this._currentBlockIndex + 1; idx <= maxTarget; idx++) {
+      if (!this._prefetchQueue.some(p => p.index === idx) && !this._gopBuffer.has(idx)) {
+        const bytes = remote.fetchFrameBlock(idx);
+        this._prefetchQueue.push({ index: idx, bytes });
+        // Keep _prefetchBlockBytes pointing to the immediately next block
+        // for backward compat with the background decode path.
+        if (idx === this._currentBlockIndex + 1) {
+          this._prefetchBlockIndex = idx;
+          this._prefetchBlockBytes = bytes;
+        }
+      }
     }
 
-    // Fire-and-forget background decode: awaits the pre-fetched bytes,
-    // then decodes and stores the result in `_nextQueue*` fields.
+    // Kick off background decode for the next block.
     this._backgroundDecodePromise = this._decodeNextBlockInBackground();
+  }
+
+  /** Fetch raw bytes for a GOP block, checking caches first then
+   *  batch-fetching ≥250 KB of contiguous blocks in one Range request.
+   *
+   *  Priority order:
+   *  1. Prefetch pipeline (in-flight HTTP promise, any depth).
+   *  2. GOP buffer (already-downloaded bytes from a prior batch-fetch).
+   *  3. Batch fetch: fetches a range covering enough consecutive blocks
+   *     to reach `MIN_BATCH_FETCH_SIZE`, caches the extras for free. */
+  private async _getBlockBytes(blockIndex: number): Promise<Uint8Array> {
+    // 1. Check the prefetch pipeline first (in-flight, any prefetch depth).
+    const prefetched = this._prefetchQueue.find(p => p.index === blockIndex);
+    if (prefetched) {
+      this._prefetchQueue = this._prefetchQueue.filter(p => p.index !== blockIndex);
+      try {
+        return await prefetched.bytes;
+      } catch {
+        // Pre-fetch failed — fall through to cached or batch-fetch.
+      }
+    }
+
+    // 2. Check the GOP buffer (already downloaded, synchronous).
+    const cached = this._gopBuffer.get(blockIndex);
+    if (cached) {
+      this._gopBuffer.delete(blockIndex);
+      return cached;
+    }
+
+    // 3. Not cached anywhere — batch-fetch a range of at least MIN_BATCH_FETCH_SIZE.
+    return this._fetchBlockBatch(blockIndex);
+  }
+
+  /** Fetch a range of consecutive GOP blocks whose total (compressed)
+   *  byte size is at least `MIN_BATCH_FETCH_SIZE`. Returns the requested
+   *  block's bytes directly and caches the extra blocks in `_gopBuffer`
+   *  so subsequent `_getBlockBytes` calls hit the cache instead of
+   *  issuing separate Range requests. */
+  private async _fetchBlockBatch(startIndex: number): Promise<Uint8Array> {
+    const remote = this.remote!;
+    const entries = remote.indexEntries;
+
+    // Scan forward from startIndex until we have at least MIN_BATCH_FETCH_SIZE
+    // bytes of compressed GOP data (or we've reached the last entry).
+    let endIndex = startIndex;
+    let accumulatedBytes = 0;
+    while (endIndex < entries.length) {
+      const blockEnd = endIndex + 1 < entries.length
+        ? entries[endIndex + 1].offset
+        : remote.fileSize;
+      accumulatedBytes += blockEnd - entries[endIndex].offset;
+      if (accumulatedBytes >= MIN_BATCH_FETCH_SIZE) break;
+      endIndex++;
+    }
+
+    // Cap endIndex — if the remaining blocks are smaller than
+    // MIN_BATCH_FETCH_SIZE, endIndex may have advanced past the last
+    // valid entry during the accumulation scan.
+    if (endIndex >= entries.length) endIndex = entries.length - 1;
+
+    // Fetch the entire range in one Range request.
+    const batchBytes = await remote.fetchFrameRange(startIndex, endIndex);
+
+    // Split the contiguous response into individual GOP block slices.
+    // batchBytes starts at entries[startIndex].offset, so each block N's
+    // bytes are at local offset (entries[N].offset - entries[startIndex].offset).
+    let localOffset = 0;
+    for (let idx = startIndex; idx <= endIndex; idx++) {
+      const blockEndInRange = idx + 1 <= endIndex
+        ? entries[idx + 1].offset - entries[startIndex].offset
+        : batchBytes.length;
+
+      // Copy the block slice into a fresh Uint8Array so the subarray
+      // doesn't pin the entire parent buffer in memory.
+      const blockSlice = new Uint8Array(batchBytes.subarray(localOffset, blockEndInRange));
+
+      if (idx !== startIndex) {
+        // Extra blocks: cache for later consumption.
+        this._gopBuffer.set(idx, blockSlice);
+      }
+      localOffset = blockEndInRange;
+    }
+
+    // The first block (startIndex) is the requested one — return directly.
+    const firstBlockEnd = startIndex + 1 <= endIndex
+      ? entries[startIndex + 1].offset - entries[startIndex].offset
+      : batchBytes.length;
+    return new Uint8Array(batchBytes.subarray(0, firstBlockEnd));
   }
 
   /** Swap the pre-decoded `_nextQueue` into the active frame queue.
@@ -1322,6 +1410,10 @@ export class Decoder {
     this._prefetchBlockBytes?.catch(() => {});
     this._prefetchBlockBytes = null;
     this._prefetchBlockIndex = -1;
+    // Clear the multi-depth prefetch queue (stale after seek).
+    this._prefetchQueue = [];
+    // Clear the GOP block byte cache (stale after seek).
+    this._gopBuffer.clear();
     // Clear any in-flight background decode and its result queue.
     this._backgroundDecodePromise = null;
     this._nextQueue = [];

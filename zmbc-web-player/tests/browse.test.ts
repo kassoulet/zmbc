@@ -5,23 +5,10 @@
  * Uses jsdom for DOM manipulation.  The WASM-dependent `Decoder`, router,
  * and manifest loader are mocked.
  *
- * Local IndexedDB card rendering and blob URL lifecycle are tested
- * separately (storage.test.ts) and via browser-use E2E.
- *
  * @vitest-environment jsdom
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi, test } from "vitest";
-import "fake-indexeddb/auto";
-
-// ═══════════════════════════════════════════════════════════════════
-// NOTE: Local IndexedDB card rendering, importFiles, and blob URL
-// lifecycle (track/untrack/revoke) require browser-level E2E testing
-// because Node's URL.createObjectURL rejects fake-indexeddb Blobs.
-// Those scenarios are listed as test.todo below so the gap is
-// visible in test reports.  storage.test.ts covers the IndexedDB
-// layer independently.
-// ═══════════════════════════════════════════════════════════════════
 
 // ── Hoisted mocks ──────────────────────────────────────────────────
 
@@ -32,16 +19,6 @@ const { navigate, loadManifest } = vi.hoisted(() => ({
 
 vi.mock("../src/router", () => ({ navigate }));
 vi.mock("../src/manifest", () => ({ loadManifest }));
-
-// listVideos uses fake-indexeddb which relies on macrotasks (setTimeout).
-// Mock it to resolve instantly as a microtask, consistent with loadManifest.
-vi.mock("../src/storage", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/storage")>();
-  return {
-    ...actual,
-    listVideos: vi.fn().mockResolvedValue([]),
-  };
-});
 
 const { MockDecoder, resetDecoderProto } = vi.hoisted(() => {
   class _MockDecoder {
@@ -128,9 +105,8 @@ describe("renderBrowse DOM structure", () => {
     expect(c.querySelector("h1")?.textContent).toContain(".stream");
     expect(c.querySelector(".browse-nav")?.textContent).toContain("Player");
     expect(c.querySelector(".browse-nav")?.textContent).toContain("Encode");
-    expect(c.querySelector("#browse-import")).not.toBeNull();
-    expect(c.querySelector("#browse-drop")).not.toBeNull();
     expect(c.querySelector("#grid")).not.toBeNull();
+    expect(c.querySelector("#featured-section")).not.toBeNull();
   });
 
   it("stashes __browseCleanup on container", () => {
@@ -279,22 +255,6 @@ describe("formatMeta via card rendering", () => {
     await flush();
     expect(c.querySelector(".card-meta")?.textContent).toContain("0x42");
   });
-});
-
-// ═══════════════════════════════════════════════════════════════════
-describe("TODO: local card + import + blob URL lifecycle", () => {
-  test.todo("local card rendering from IndexedDB entries");
-  test.todo("importFiles — drag-drop .zmbc files adds cards and IndexedDB entries");
-  test.todo("importFiles — skips non-.zmbc files");
-  test.todo("importFiles — continues past metadata extraction failure");
-  test.todo("importFiles — continues past addVideo failure (error isolation)");
-  test.todo("local card delete removes from DOM and IndexedDB");
-  test.todo("empty state shown after deleting last local card");
-  test.todo("blob URL lifecycle — trackBlobUrl on local card render");
-  test.todo("blob URL lifecycle — untrackBlobUrl + revoke on delete");
-  test.todo("blob URL lifecycle — __browseCleanup revokes all tracked URLs");
-  test.todo("card-error class when getVideoUrl returns undefined");
-  test.todo("merges manifest + local entries with correct ordering");
 });
 
 // ═══════════════════════════════════════════════════════════════════

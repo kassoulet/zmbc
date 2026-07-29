@@ -54,40 +54,54 @@ Press `Ctrl+C` to stop everything (runs through the same cleanup).
 | `RUSTFS_SECRET_KEY` | `rustfsadmin` | RustFS root secret key |
 | `RUSTFS_DATA_DIR` | `/tmp/zmbv-rustfs-data` | Where RustFS stores data on disk |
 | `RUSTFS_LOGS_DIR` | `/tmp/zmbv-rustfs-logs` | Where RustFS writes logs |
-| `S3_BUCKET` | `zmbc` | S3 bucket name |
+| `MEDIA_BUCKET` | `media.zmbc.stream` | S3 bucket for serving .zmbc media files |
+| `UPLOAD_BUCKET` | `upload.zmbc.stream` | S3 bucket for upload portal |
 | `S3_REGION` | `us-east-1` | S3 region |
 | `FARM_CONFIG` | `zmbc-encode-farm/config.yaml` | Farm config path |
 | `WEB_PORT` | `5173` | Vite dev server port |
 
 ### Manual bucket setup
 
-`up.sh` auto-configures the S3 bucket automatically (see pre-flight check
-above). If you need to set it up by hand — or if you're using an older curl
+`up.sh` auto-configures both S3 buckets automatically (see pre-flight check
+above). If you need to set them up by hand — or if you're using an older curl
 that lacks `--aws-sigv4` (upgrade to ≥ 7.75 recommended) — run these commands
 after RustFS is ready:
 
 ```bash
-# Create bucket
+# Create media bucket (serves .zmbc files, thumbnails, metadata)
 curl -X PUT \
   --aws-sigv4 "aws:amz:us-east-1:s3" \
   --user "rustfsadmin:rustfsadmin" \
-  http://localhost:9000/zmbc
+  http://localhost:9000/media.zmbc.stream
 
-# Set public-read policy
+# Create upload bucket (receives uploads via the portal)
+curl -X PUT \
+  --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "rustfsadmin:rustfsadmin" \
+  http://localhost:9000/upload.zmbc.stream
+
+# Set public-read policy on media bucket
 curl -X PUT \
   --aws-sigv4 "aws:amz:us-east-1:s3" \
   --user "rustfsadmin:rustfsadmin" \
   -H "Content-Type: application/json" \
-  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::zmbc/*"}]}' \
-  http://localhost:9000/zmbc?policy
+  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::media.zmbc.stream/*"}]}' \
+  http://localhost:9000/media.zmbc.stream?policy
 
-# Set CORS policy
+# Set CORS policy on both buckets
 curl -X PUT \
   --aws-sigv4 "aws:amz:us-east-1:s3" \
   --user "rustfsadmin:rustfsadmin" \
   -H "Content-Type: application/xml" \
   -d '<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>POST</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>' \
-  http://localhost:9000/zmbc?cors
+  http://localhost:9000/media.zmbc.stream?cors
+
+curl -X PUT \
+  --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "rustfsadmin:rustfsadmin" \
+  -H "Content-Type: application/xml" \
+  -d '<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>POST</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>' \
+  http://localhost:9000/upload.zmbc.stream?cors
 ```
 
 ## Benchmark Scripts

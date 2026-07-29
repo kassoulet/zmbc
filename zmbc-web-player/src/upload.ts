@@ -832,7 +832,8 @@ async function uploadToS3(): Promise<void> {
       body: JSON.stringify({
         filename: fileName,
         fileSize,
-        contentType: "application/octet-stream",
+        contentType: getUploadHeaders(fileName).contentType,
+        cacheControl: getUploadHeaders(fileName).cacheControl,
       }),
       signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
     });
@@ -866,8 +867,15 @@ async function uploadToS3(): Promise<void> {
     formData.append(key, value);
   }
 
+  // Add Content-Type and Cache-Control as S3 object metadata (form fields).
+  // These are passed as part of the POST so S3 sets them as HTTP headers
+  // on the stored object — critical for CDN caching behaviour.
+  const { contentType, cacheControl } = getUploadHeaders(fileName);
+  formData.append("Content-Type", contentType);
+  formData.append("Cache-Control", cacheControl);
+
   // The file must be the last field for S3-compatible presigned POST
-  const blob = new Blob([state.bytes!.buffer as ArrayBuffer], { type: "application/octet-stream" });
+  const blob = new Blob([state.bytes!.buffer as ArrayBuffer], { type: contentType });
   formData.append("file", blob, fileName);
 
   await new Promise<void>((resolve, reject) => {
@@ -1013,5 +1021,42 @@ function updateUI(): void {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
+
+/**
+ * Map a file name to the Content-Type and Cache-Control headers that should
+ * be set on the uploaded S3 object.
+ *
+ *   .zmbc        → application/octet-stream, immutable (cached forever)
+ *   .thumb.avif  → image/avif,                  immutable (cached forever)
+ *   .meta.json   → application/json,            short TTL + stale-while-revalidate
+ */
+function getUploadHeaders(fileName: string): {
+  contentType: string;
+  cacheControl: string;
+} {
+  if (fileName.endsWith(".meta.json")) {
+    return {
+      contentType: "application/json",
+      cacheControl: "public, max-age=86400, stale-while-revalidate=3600",
+    };
+  }
+  if (fileName.endsWith(".thumb.avif")) {
+    return {
+      contentType: "image/avif",
+      cacheControl: "public, max-age=31536000, immutable",
+    };
+  }
+  if (fileName.endsWith(".thumb.png")) {
+    return {
+      contentType: "image/png",
+      cacheControl: "public, max-age=31536000, immutable",
+    };
+  }
+  // Default: .zmbc and everything else
+  return {
+    contentType: "application/octet-stream",
+    cacheControl: "public, max-age=31536000, immutable",
+  };
+}
 
 
