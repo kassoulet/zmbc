@@ -23,6 +23,11 @@ import {
   addVideo,
   StoredVideoSummary,
 } from "./storage";
+import {
+  getBrowsePreferences,
+  saveBrowsePreferences,
+  hasWatched,
+} from "zmbc-web-player-shared/user-preferences";
 
 /** Track all blob URLs created by this module so they can be revoked
  *  when the browse view is torn down. */
@@ -183,7 +188,17 @@ let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [
 export function renderBrowse(container: HTMLElement): void {
   // Clean up any blob URLs from a previous browse render.
   revokeAllBlobUrls();
-  _filterState = { query: "", platforms: [], types: [], groups: [], visibility: "public" };
+  // Restore saved filter preferences, falling back to defaults.
+  const savedPrefs = getBrowsePreferences();
+  _filterState = {
+    query: savedPrefs.query ?? "",
+    platforms: savedPrefs.platforms ?? [],
+    types: savedPrefs.types ?? [],
+    groups: savedPrefs.groups ?? [],
+    visibility: (["public", "unlisted", "private", "all"] as const).includes(savedPrefs.visibility as any)
+      ? savedPrefs.visibility as "public" | "unlisted" | "private" | "all"
+      : "public",
+  };
 
   // Stash the cleanup function so the router can call it when
   // navigating away (prevents blob URL leaks, stops featured auto-advance,
@@ -620,6 +635,15 @@ function bindFilters(grid: HTMLElement): void {
 function applyFilters(grid: HTMLElement): void {
   const allEntries: { card: HTMLElement; entry: ManifestEntry | StoredVideoSummary }[] =
     (grid as any).__allEntries || [];
+
+  // Persist current filter state to localStorage.
+  saveBrowsePreferences({
+    query: _filterState.query,
+    platforms: _filterState.platforms,
+    types: _filterState.types,
+    groups: _filterState.groups,
+    visibility: _filterState.visibility as "public" | "unlisted" | "private" | "all",
+  });
   const query = _filterState.query.toLowerCase();
   const platforms = _filterState.platforms;
   const types = _filterState.types;
@@ -807,6 +831,10 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
   card.className = "card";
   card.setAttribute("role", "button");
   card.tabIndex = 0;
+
+  // Add a "seen" badge if the user has watched this video before.
+  const seen = hasWatched(entry.url);
+  if (seen) card.classList.add("seen");
 
   const thumbHtml = entry.thumbnail
     ? `<img class="card-thumb" src="${encodeURI(entry.thumbnail)}" alt="" loading="lazy">`

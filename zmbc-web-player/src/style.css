@@ -564,6 +564,33 @@ body {
   border-color: var(--error);
 }
 
+/* ── Card seen badge (watched videos) ──────────────────────────────── */
+
+.card.seen {
+  opacity: 0.75;
+}
+
+.card.seen::after {
+  content: "👁️";
+  position: absolute;
+  top: 6px;
+  right: 36px;
+  font-size: 12px;
+  opacity: 0.6;
+  pointer-events: none;
+  z-index: 2;
+  filter: grayscale(0.3);
+}
+
+.card.seen:hover {
+  opacity: 1;
+}
+
+.card.seen:hover::after {
+  opacity: 1;
+  filter: none;
+}
+
 /* ── Card edit button (studio entry) ────────────────────────────────── */
 
 .card-edit {
@@ -808,6 +835,14 @@ body {
   width: 160px;
   height: auto;
   image-rendering: auto;
+}
+
+.scrubber-preview-grid {
+  display: none;
+  width: 160px;
+  height: 120px;
+  image-rendering: auto;
+  background-repeat: no-repeat;
 }
 
 .scrubber-preview-label {
@@ -2575,22 +2610,44 @@ body {
 
 .thumbnail-current {
   margin-bottom: 8px;
-  text-align: center;
+}
+
+.thumbnail-current-header {
+  display: flex;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.thumbnail-current-badge {
+  font-size: 11px;
+  color: var(--accent);
+  font-weight: bold;
+  letter-spacing: 0.3px;
 }
 
 .thumbnail-current-img {
   max-width: 100%;
-  max-height: 140px;
+  max-height: 120px;
   border: 2px solid var(--accent);
   border-radius: 4px;
   display: block;
-  margin: 0 auto 4px;
+  margin: 0 auto;
 }
 
 .thumbnail-current-label {
   font-size: 11px;
   color: var(--accent);
   text-align: center;
+}
+
+.thumbnail-current-placeholder {
+  padding: 12px;
+  text-align: center;
+  font-size: 11px;
+  color: #44aa66;
+  background: rgba(68, 170, 102, 0.06);
+  border: 1px dashed rgba(68, 170, 102, 0.3);
+  border-radius: 4px;
 }
 
 .thumbnail-placeholder {
@@ -2607,6 +2664,62 @@ body {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(80px, 1fr));
   gap: 6px;
+}
+
+/* ── Studio live preview canvas ──────────────────────────────────────── */
+
+.studio-thumb-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+  border-radius: 4px;
+  margin-bottom: 10px;
+  min-height: 100px;
+  overflow: hidden;
+}
+
+.studio-thumb-canvas {
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.studio-thumb-nav {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.studio-thumb-frame-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 110px;
+  text-align: center;
+}
+
+.studio-thumb-scrubber {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+  margin-bottom: 12px;
+}
+
+/* Small button variant used in the thumbnail nav */
+.studio-btn-small {
+  padding: 4px 10px;
+  font-size: 11px;
+  min-width: 32px;
+}
+
+/* Full-width button variant for "Select" */
+.studio-btn-full {
+  width: 100%;
+  margin-bottom: 12px;
+  justify-content: center;
 }
 
 .thumbnail-loading {

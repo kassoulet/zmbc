@@ -24,7 +24,7 @@ import { navigate } from "./router";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
-/** Number of evenly-spaced thumbnail candidates to generate. */
+/** Number of evenly-spaced thumbnail candidates to pre-generate. */
 const THUMBNAIL_CANDIDATES = 16;
 /** Pouët API endpoints. */
 const POUET_SEARCH_URL = "https://api.pouet.net/v1/search/prod/";
@@ -92,6 +92,8 @@ interface StudioState {
   meta: VideoMeta | null;           // current edited values
   thumbnailCandidates: ThumbnailCandidate[];
   selectedThumbnailFrame: number | null;
+  /** Current frame displayed in the live preview canvas. */
+  previewFrame: number;
   pouetCandidates: PouetCandidate[];
   pouetSearching: boolean;
   pouetLastQuery: string;
@@ -108,6 +110,7 @@ let state: StudioState = {
   meta: null,
   thumbnailCandidates: [],
   selectedThumbnailFrame: null,
+  previewFrame: 0,
   pouetCandidates: [],
   pouetSearching: false,
   pouetLastQuery: "",
@@ -373,12 +376,34 @@ const TEMPLATE = `
           <div class="studio-card-header">
             <span>🖼️</span>
             <span class="fw-semibold">Thumbnail</span>
-            <span class="studio-badge-readonly">click to select</span>
+            <span class="studio-badge-readonly">pick any frame</span>
           </div>
           <div class="studio-card-body">
-            <div id="thumbnail-current" class="thumbnail-current">
+            <!-- Live preview canvas -->
+            <div class="studio-thumb-preview">
+              <canvas id="studio-thumb-canvas" class="studio-thumb-canvas"></canvas>
+            </div>
+
+            <!-- Frame scrubber + nav -->
+            <div class="studio-thumb-nav">
+              <button id="studio-thumb-prev" class="studio-btn studio-btn-small" title="Previous frame">◀</button>
+              <span id="studio-thumb-frame-label" class="studio-thumb-frame-label">Frame 0 / 0</span>
+              <button id="studio-thumb-next" class="studio-btn studio-btn-small" title="Next frame">▶</button>
+            </div>
+            <input type="range" id="studio-thumb-scrubber" class="studio-thumb-scrubber"
+                   min="0" max="0" value="0" />
+
+            <!-- Select button -->
+            <button id="studio-thumb-select-btn" class="studio-btn studio-btn-primary studio-btn-full">
+              📷 Select Current Frame as Thumbnail
+            </button>
+
+            <!-- Current selected thumbnail preview -->
+            <div id="thumbnail-current" class="thumbnail-current" style="display:none">
               <div class="thumbnail-placeholder">No thumbnail selected</div>
             </div>
+
+            <!-- Quick-select candidate grid (pre-generated evenly-spaced frames) -->
             <div id="thumbnail-grid" class="thumbnail-grid">
               <div class="thumbnail-loading">Generating candidates…</div>
             </div>
@@ -493,6 +518,44 @@ function renderVideoInfo(): void {
     .catch(() => {});
 }
 
+// ── Live preview ──────────────────────────────────────────────────────
+
+/** Show a decoded frame on the live preview canvas. */
+async function showPreviewFrame(frameIndex: number): Promise<void> {
+  const decoder = state.decoder;
+  const canvas = document.getElementById("studio-thumb-canvas") as HTMLCanvasElement | null;
+  if (!decoder || !canvas) return;
+
+  const fc = decoder.frameCount;
+  if (fc === 0) return;
+
+  const idx = Math.max(0, Math.min(fc - 1, frameIndex));
+  state.previewFrame = idx;
+
+  try {
+    const result = await decoder.decodeFrameAt(idx);
+    const ctx = canvas.getContext("2d")!;
+    canvas.width = result.width;
+    canvas.height = result.height;
+    const imgData = new ImageData(
+      new Uint8ClampedArray(result.pixels),
+      result.width,
+      result.height,
+    );
+    ctx.putImageData(imgData, 0, 0);
+
+    // Update label
+    const label = document.getElementById("studio-thumb-frame-label");
+    if (label) label.textContent = `Frame ${idx + 1} / ${fc}`;
+
+    // Update scrubber
+    const scrubber = document.getElementById("studio-thumb-scrubber") as HTMLInputElement | null;
+    if (scrubber) scrubber.value = String(idx);
+  } catch {
+    // Ignore decode errors
+  }
+}
+
 // ── Thumbnail generation ───────────────────────────────────────────────
 
 async function generateThumbnailCandidates(): Promise<void> {
@@ -501,9 +564,8 @@ async function generateThumbnailCandidates(): Promise<void> {
   if (!decoder || !header) return;
 
   const gridEl = document.getElementById("thumbnail-grid");
+  const canvEl = document.getElementById("studio-thumb-canvas") as HTMLCanvasElement | null;
   if (!gridEl) return;
-
-  gridEl.innerHTML = `<div class="thumbnail-loading">Generating ${THUMBNAIL_CANDIDATES} candidates…</div>`;
 
   const frameCount = decoder.frameCount;
   if (frameCount === 0) {
@@ -511,10 +573,34 @@ async function generateThumbnailCandidates(): Promise<void> {
     return;
   }
 
-  const candidates: ThumbnailCandidate[] = [];
+  // ── Set up the live preview ─────────────────────────────────────────
   const existingKeyframe = state.meta?.thumbnail_keyframe ?? null;
+  const initialFrame = existingKeyframe ?? 0;
+  state.previewFrame = initialFrame;
 
-  // Evenly spaced frames (or just use frame 0 if single frame)
+  // Configure the scrubber
+  const scrubber = document.getElementById("studio-thumb-scrubber") as HTMLInputElement;
+  if (scrubber) {
+    scrubber.max = String(frameCount - 1);
+    scrubber.value = String(initialFrame);
+  }
+
+  // Show the initial frame on the live preview canvas
+  if (canvEl) {
+    // Set a fixed display size so the canvas fills the card nicely.
+    const maxPreviewW = 300;
+    const maxPreviewH = 200;
+    const scale = Math.min(maxPreviewW / header.width, maxPreviewH / header.height, 1);
+    canvEl.style.width = `${Math.round(header.width * scale)}px`;
+    canvEl.style.height = `${Math.round(header.height * scale)}px`;
+  }
+  showPreviewFrame(initialFrame);
+
+  // ── Pre-generate evenly-spaced candidates for the quick-select grid ─
+  gridEl.innerHTML = `<div class="thumbnail-loading">Generating ${THUMBNAIL_CANDIDATES} candidates…</div>`;
+
+  const candidates: ThumbnailCandidate[] = [];
+
   const step = Math.max(1, Math.floor(frameCount / THUMBNAIL_CANDIDATES));
   const indices: number[] = [];
   for (let i = 0; i < THUMBNAIL_CANDIDATES && indices.length < THUMBNAIL_CANDIDATES; i++) {
@@ -526,24 +612,23 @@ async function generateThumbnailCandidates(): Promise<void> {
     indices[indices.length - 1] = existingKeyframe;
   }
 
-  // Deduplicate and sort
   const uniqueIndices = [...new Set(indices)].sort((a, b) => a - b);
 
   for (const frameIdx of uniqueIndices) {
     try {
       const result = await decoder.decodeFrameAt(frameIdx);
       const safe = new Uint8Array(result.pixels);
-      const canvas = document.createElement("canvas");
-      canvas.width = result.width;
-      canvas.height = result.height;
-      const ctx = canvas.getContext("2d")!;
+      const tmpC = document.createElement("canvas");
+      tmpC.width = result.width;
+      tmpC.height = result.height;
+      const ctx = tmpC.getContext("2d")!;
       const imgData = new ImageData(
         new Uint8ClampedArray(safe.buffer, safe.byteOffset, safe.byteLength),
         result.width,
         result.height,
       );
       ctx.putImageData(imgData, 0, 0);
-      const dataUrl = canvasToDataURL(canvas);
+      const dataUrl = canvasToDataURL(tmpC);
 
       candidates.push({
         frame: frameIdx,
@@ -557,7 +642,7 @@ async function generateThumbnailCandidates(): Promise<void> {
 
   state.thumbnailCandidates = candidates;
 
-  // Set selected
+  // Set selected from existing meta or fall back to first candidate
   if (existingKeyframe !== null) {
     state.selectedThumbnailFrame = existingKeyframe;
   } else if (candidates.length > 0) {
@@ -578,17 +663,8 @@ function renderThumbnailGrid(): void {
     return;
   }
 
-  // Render current thumbnail
-  const selected = state.thumbnailCandidates.find((c) => c.selected);
-  if (selected) {
-    currentEl.innerHTML = `
-      <img src="${selected.dataUrl}" alt="Selected thumbnail" class="thumbnail-current-img"
-           style="image-rendering: pixelated;" />
-      <div class="thumbnail-current-label">Frame #${selected.frame}</div>
-    `;
-  } else {
-    currentEl.innerHTML = `<div class="thumbnail-placeholder">No thumbnail selected</div>`;
-  }
+  // Update the selected-thumbnail preview badge.
+  updateSelectedThumbnailDisplay();
 
   // Render grid
   gridEl.innerHTML = state.thumbnailCandidates
@@ -604,25 +680,70 @@ function renderThumbnailGrid(): void {
     )
     .join("");
 
-  // Bind click
+  // Bind click — clicking a candidate selects it AND jumps the live preview to that frame
   gridEl.querySelectorAll(".thumbnail-option").forEach((el) => {
     el.addEventListener("click", () => {
-      gridEl.querySelectorAll(".thumbnail-option").forEach((e) => e.classList.remove("selected"));
-      el.classList.add("selected");
       const frame = parseInt((el as HTMLElement).dataset.frame || "0", 10);
-      state.selectedThumbnailFrame = frame;
-
-      // Update current display
-      const tc = state.thumbnailCandidates.find((c) => c.frame === frame);
-      if (tc) {
-        currentEl.innerHTML = `
-          <img src="${tc.dataUrl}" alt="Selected thumbnail" class="thumbnail-current-img"
-               style="image-rendering: pixelated;" />
-          <div class="thumbnail-current-label">Frame #${tc.frame}</div>
-        `;
-      }
+      selectThumbnailFrame(frame);
+      // Also show the frame in the live preview for confirmation.
+      showPreviewFrame(frame);
     });
   });
+}
+
+/** Mark a frame as the selected thumbnail and update all displays. */
+function selectThumbnailFrame(frame: number): void {
+  state.selectedThumbnailFrame = frame;
+
+  // Update candidate grid selection.
+  const gridEl = document.getElementById("thumbnail-grid");
+  if (gridEl) {
+    gridEl.querySelectorAll(".thumbnail-option").forEach((e) => {
+      const f = parseInt((e as HTMLElement).dataset.frame || "-1", 10);
+      e.classList.toggle("selected", f === frame);
+    });
+  }
+
+  // Update candidates array.
+  for (const tc of state.thumbnailCandidates) {
+    tc.selected = tc.frame === frame;
+  }
+
+  updateSelectedThumbnailDisplay();
+}
+
+/** Refresh the "selected thumbnail" preview badge. */
+function updateSelectedThumbnailDisplay(): void {
+  const currentEl = document.getElementById("thumbnail-current");
+  if (!currentEl) return;
+
+  const selectedFrame = state.selectedThumbnailFrame;
+
+  if (selectedFrame !== null) {
+    // Try to find a pre-generated candidate; if not found, show placeholder.
+    const tc = state.thumbnailCandidates.find((c) => c.frame === selectedFrame);
+    if (tc) {
+      currentEl.style.display = "block";
+      currentEl.innerHTML = `
+        <div class="thumbnail-current-header">
+          <span class="thumbnail-current-badge">Selected: Frame #${tc.frame}</span>
+        </div>
+        <img src="${tc.dataUrl}" alt="Selected thumbnail" class="thumbnail-current-img"
+             style="image-rendering: pixelated;" />
+      `;
+    } else {
+      currentEl.style.display = "block";
+      currentEl.innerHTML = `
+        <div class="thumbnail-current-header">
+          <span class="thumbnail-current-badge">Selected: Frame #${selectedFrame}</span>
+        </div>
+        <div class="thumbnail-current-placeholder">✓ Frame ${selectedFrame} picked</div>
+      `;
+    }
+  } else {
+    currentEl.style.display = "none";
+    currentEl.innerHTML = `<div class="thumbnail-placeholder">No thumbnail selected</div>`;
+  }
 }
 
 // ── Pouët search ──────────────────────────────────────────────────────
@@ -974,6 +1095,48 @@ function bindEvents(): void {
   idInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") doFetchId();
   });
+
+  // ── Live preview controls ──────────────────────────────────────────
+  const prevBtn = document.getElementById("studio-thumb-prev") as HTMLButtonElement;
+  const nextBtn = document.getElementById("studio-thumb-next") as HTMLButtonElement;
+  const scrubber = document.getElementById("studio-thumb-scrubber") as HTMLInputElement;
+  const selectBtn = document.getElementById("studio-thumb-select-btn") as HTMLButtonElement;
+
+  if (prevBtn) {
+    prevBtn.addEventListener("click", () => {
+      const fc = state.decoder?.frameCount ?? 0;
+      const prev = Math.max(0, state.previewFrame - 1);
+      if (prev !== state.previewFrame) showPreviewFrame(prev);
+    });
+  }
+
+  if (nextBtn) {
+    nextBtn.addEventListener("click", () => {
+      const fc = state.decoder?.frameCount ?? 0;
+      const next = Math.min(fc - 1, state.previewFrame + 1);
+      if (next !== state.previewFrame) showPreviewFrame(next);
+    });
+  }
+
+  if (scrubber) {
+    scrubber.addEventListener("input", () => {
+      const frame = parseInt(scrubber.value, 10);
+      showPreviewFrame(frame);
+    });
+  }
+
+  if (selectBtn) {
+    selectBtn.addEventListener("click", () => {
+      const frame = state.previewFrame;
+      selectThumbnailFrame(frame);
+      // Update status to confirm selection.
+      const statusEl = document.getElementById("studio-save-status");
+      if (statusEl) {
+        statusEl.textContent = `🖼️ Thumbnail set to frame ${frame}`;
+        statusEl.className = "studio-save-status success";
+      }
+    });
+  }
 
   // Auto-search with extracted name on load
   const autoName = extractTitle(state.url);

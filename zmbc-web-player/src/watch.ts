@@ -14,6 +14,8 @@ import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
 import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
+import { generateThumbnailGrid, getGridCell, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
+import { markWatched } from "zmbc-web-player-shared/user-preferences";
 
 /** How many decode-time samples to keep for the rolling FPS estimate. */
 const TIMING_WINDOW = 120;
@@ -47,7 +49,10 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <div class="scrubber-wrapper" id="scrubber-wrapper">
           <input type="range" id="scrubber" min="0" max="0" value="0" class="scrubber">
           <div class="scrubber-preview" id="scrubber-preview" style="display:none">
-            <canvas id="scrubber-preview-canvas"></canvas>
+            <div class="scrubber-preview-cell" id="scrubber-preview-cell">
+              <canvas id="scrubber-preview-canvas"></canvas>
+              <div id="scrubber-preview-grid" class="scrubber-preview-grid"></div>
+            </div>
             <span id="scrubber-preview-label" class="scrubber-preview-label">Frame 0</span>
           </div>
         </div>
@@ -112,6 +117,9 @@ class WatchApp {
    *  When set, `loop()` skips the frame and tries again next cycle. */
   private _decodingFrame = false;
 
+  /** Pre-generated 160×120 AVIF thumbnail grid for instant scrubber previews. */
+  private _thumbGrid: ThumbnailGrid | null = null;
+
   /** Debounce timer for scrubber preview decode. */
   private _previewTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -153,6 +161,12 @@ class WatchApp {
       this.decoder.streaming ? "Streaming (range-request)" : "Loaded"
     );
     this.updateDetailsOverlay();
+
+    // Mark this video as watched in user preferences.
+    markWatched(this.url);
+
+    // Generate thumbnail grid in the background (fire-and-forget).
+    this._generateThumbnailGrid();
   }
 
   private bindEvents(): void {
@@ -211,6 +225,7 @@ class WatchApp {
     if (scrubberWrapper) {
       const preview = document.getElementById("scrubber-preview") as HTMLElement;
       const previewCanvas = document.getElementById("scrubber-preview-canvas") as HTMLCanvasElement;
+      const previewGrid = document.getElementById("scrubber-preview-grid") as HTMLElement;
       const previewLabel = document.getElementById("scrubber-preview-label") as HTMLElement;
       const pctx = previewCanvas.getContext("2d");
 
@@ -228,13 +243,31 @@ class WatchApp {
         preview.style.left = `${fraction * 100}%`;
         previewLabel.textContent = `Frame ${frame + 1}`;
 
-        // Debounce decode — only fire after 40 ms of stationary hover.
+        // ── Grid path: instant CSS clip from pre-built AVIF grid ──────────
+        const grid = this._thumbGrid;
+        if (grid) {
+          const cell = getGridCell(grid, frame);
+          if (cell) {
+            previewGrid.style.display = "block";
+            previewCanvas.style.display = "none";
+            previewGrid.style.backgroundImage = `url("${grid.dataUrl}")`;
+            previewGrid.style.backgroundPosition = `-${cell.x}px -${cell.y}px`;
+            previewGrid.style.backgroundSize = `${grid.cols * grid.cellW}px ${grid.rows * grid.cellH}px`;
+            previewGrid.style.width = `${grid.cellW}px`;
+            previewGrid.style.height = `${grid.cellH}px`;
+            return;
+          }
+        }
+
+        // ── Fallback path: per-hover WASM decode ───────────────────────────
+        previewGrid.style.display = "none";
+        previewCanvas.style.display = "block";
+
         if (this._previewTimer) clearTimeout(this._previewTimer);
         this._previewTimer = setTimeout(async () => {
           if (!this.header || !pctx) return;
           try {
             const dec = await this.decoder.decodeFrameAt(frame);
-            // If the timer was cleared while decoding, discard.
             if (!this._previewTimer) return;
 
             const previewW = 160;
@@ -242,7 +275,6 @@ class WatchApp {
             previewCanvas.width = previewW;
             previewCanvas.height = previewH;
 
-            // Render at full res, then scale down to preview size.
             const tempC = document.createElement("canvas");
             tempC.width = dec.width;
             tempC.height = dec.height;
@@ -255,7 +287,7 @@ class WatchApp {
             tempCtx.putImageData(imgData, 0, 0);
             pctx.drawImage(tempC, 0, 0, previewW, previewH);
           } catch {
-            // Ignore decode errors (seek during playback, etc.).
+            // Ignore decode errors.
           }
         }, 40);
       });
@@ -421,11 +453,26 @@ class WatchApp {
     });
   }
 
+  /** Generate the thumbnail grid in the background. */
+  private async _generateThumbnailGrid(): Promise<void> {
+    try {
+      this._thumbGrid = await generateThumbnailGrid(this.decoder);
+      // Status badge: show grid stats when done.
+      const grid = this._thumbGrid;
+      if (grid) {
+        setStatus(`${this.decoder.streaming ? "Streaming (range-request)" : "Loaded"} · ${grid.thumbCount} thumbnails`);
+      }
+    } catch {
+      // Grid generation failed silently — scrubber falls back to per-frame decode.
+    }
+  }
+
   /** Clean up the WatchApp — cancel animation and release audio. */
   destroy(): void {
     this.playing = false;
     cancelAnimationFrame(this.animId);
     this.audio.close();
+    this._thumbGrid = null;
     if (this._previewTimer) {
       clearTimeout(this._previewTimer);
       this._previewTimer = null;
