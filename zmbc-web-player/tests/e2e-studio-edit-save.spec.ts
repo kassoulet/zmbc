@@ -185,7 +185,9 @@ test.describe("studio → edit → save E2E", () => {
 
     // Verify read-only technical fields are absent (no sidecar was loaded)
     expect(parsed.width).toBeUndefined();
-    expect(parsed.thumbnail_keyframe).toBeUndefined(); // no thumbnail was selected
+    // The studio's thumbnail grid defaults to frame 0 when no thumbnail
+    // is explicitly selected.
+    expect(parsed.thumbnail_keyframe).toBe(0);
 
     // 5 — Verify save status shows success message
     await expect(page.locator("#studio-save-status")).toContainText("Saved", {
