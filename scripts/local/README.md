@@ -23,10 +23,12 @@ bash scripts/local/down.sh --clean
 
 ### What `up.sh` does
 
-1. **Pre-flight checks** — verifies podman, python3 + uvicorn, node + npm
+1. **Pre-flight checks** — verifies podman, python3 + uvicorn, node + npm, and
+   curl ≥ 7.75 (for `--aws-sigv4` S3 bucket setup)
 2. **RustFS** — starts an S3-compatible object store container via podman (port
-   9000, console on 9001), creates the `zmbc` bucket with public-read + CORS
-   policy via the S3 REST API (curl --aws-sigv4)
+   9000, console on 9001) in single-volume mode. On first start, RustFS
+   initializes IAM — the script waits up to 120s with a progress message every
+   30s (actual first start: ~2–10s, up to 30–90s on a fresh start with VFS storage driver)
 3. **Farm** — starts the Python FastAPI encode farm (port 8000) in the background,
    with `S3_ACCESS_KEY`/`S3_SECRET_KEY` pointing at the local RustFS instance
 4. **Web** — starts the Vite dev server (port 5173) in the **foreground** with
@@ -57,11 +59,12 @@ Press `Ctrl+C` to stop everything (runs through the same cleanup).
 | `FARM_CONFIG` | `zmbc-encode-farm/config.yaml` | Farm config path |
 | `WEB_PORT` | `5173` | Vite dev server port |
 
-### Manual bucket setup (without curl --aws-sigv4)
+### Manual bucket setup
 
-If `up.sh` detects that curl doesn't support `--aws-sigv4` (need curl ≥ 7.75),
-it will skip automatic bucket setup. After RustFS is running, you can create
-the bucket manually:
+`up.sh` auto-configures the S3 bucket automatically (see pre-flight check
+above). If you need to set it up by hand — or if you're using an older curl
+that lacks `--aws-sigv4` (upgrade to ≥ 7.75 recommended) — run these commands
+after RustFS is ready:
 
 ```bash
 # Create bucket
