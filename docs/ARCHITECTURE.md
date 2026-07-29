@@ -52,8 +52,6 @@ serverless\ncatalog pub/sub\ngreets · watchers\ntrending · rate limits\nviewed
     subgraph EXTERNAL["External"]
         POUET["Pouët API
 api.pouet.net\nmetadata search"]
-        GISCUS["Giscus
-GitHub Discussions\ncomments"]
     end
 
     %% Auth flows
@@ -81,7 +79,6 @@ GitHub Discussions\ncomments"]
 
     %% External API
     STUDIO -->|"CORS"| POUET
-    WEB -->|"giscus widget"| GISCUS
 
     style CLIENTS fill:#1a1a2e,stroke:#e94560
     style AUTH fill:#16213e,stroke:#0f3460
@@ -116,7 +113,7 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 | SceneID OAuth | 🔜 Planned | |
 | Backend API (JWT gate + presign + greets) | 🔜 Planned | |
 | Upstash Redis (catalog + social) | 🔜 Planned | , |
-| Giscus comments | 💡 Idea | (ideas) |
+
 
 ---
 
