@@ -86,7 +86,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 6 active open + 1 deferred post-1.0
+**Status:** 7 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -812,6 +812,96 @@ in the existing scope), Phase 1 requires the backend OAuth handler.
 **Scope note:** Included in the existing Phase 1 estimate (the OAuth
 callback handler must store the token somehow). The cookie approach adds
 ~2-3h to the Phase 1 backend work.
+
+### Generic platform audit — decouple repo from zmbc.stream
+
+**Status:** [ ] open — Priority: Medium
+
+This repo should be a **generic ZMBC video platform** — a reusable toolkit
+that any project can fork or vendor to build their own `.zmbc` streaming
+site. `zmbc.stream` is one downstream deployment, not the identity of the
+repo. Most of the documentation and code currently assumes `zmbc.stream`
+is the only consumer; this item audits and refactors everything to make
+the separation explicit.
+
+**Why this matters:**
+
+- **Third-party adoption.** A demoparty, a retrogaming museum, or a
+  personal archive site should be able to stand up a ZMBC player just by
+  configuring env vars and dropping in their `.zmbc` files — not by
+  forking and editing strings.
+- **Clear boundaries.** Separating "platform code" from "deployment
+  config" makes it obvious where to make changes for a different brand,
+  different auth provider, different S3 bucket layout.
+- **Sustainability.** The platform can evolve independently of
+  `zmbc.stream`'s specific feature requests. `zmbc.stream` becomes a thin
+  config layer on top.
+
+**Scope items:**
+
+1. **Doc audit — remove `zmbc.stream`-specific framing from platform docs.**
+   Every doc in `docs/` and the root `README.md` should be reviewed for
+   language that assumes this repo *is* `zmbc.stream`. Replace with
+   project-neutral language where appropriate. The README should open
+   with "This repo provides the ZMBC video platform — a complete toolkit
+   for encoding, serving, and playing `.zmbc` files in the browser."
+   rather than "zmbc.stream is a playback pipeline..."
+
+   1a. Root `README.md` — rewrite opening paragraph to position this as
+       the platform repo, mention `zmbc.stream` as one deployment example.
+   1b. `docs/ARCHITECTURE.md` — ensure §0 ecosystem diagram uses
+       `zmbc.stream` as an *example* deployment, not the only target.
+   1c. `docs/ROADMAP.md` — this file already says "Roadmap — zmbc.stream"
+       at the top; change to "Roadmap — ZMBC Video Platform".
+   1d. `docs/KANBAN.md` — same title treatment.
+   1e. `knowledge.md` — rewrite intro to position as generic platform.
+
+2. **Configurability audit — identify hardcoded `zmbc.stream` references
+   in source code.**
+   - Search all `.ts`, `.rs`, `.py`, `.sh`, `.html`, `.yaml` files for
+     hardcoded `zmbc.stream` strings that should be env-var-driven.
+   - Candidates: CDN base URL, OAuth redirect URI, CORS origins, S3
+     bucket names, nginx `server_name`, Vite build config.
+   - Move hardcoded strings into `VITE_*` env vars for the web player
+     and config files / env vars for the farm and nginx.
+
+3. **Env-var reference doc.** Create a consolidated env-var reference
+   that lists every configuration point a downstream operator needs to
+   set to deploy their own ZMBC site. Include defaults where sensible.
+
+4. **Downstream onboarding guide.** Add a section to `CONTRIBUTING.md`
+   (or a new `docs/DOWNSTREAM.md`) that explains how to:
+   - Fork the repo and set up a local dev environment
+   - Configure env vars for a different brand name, CDN URL, S3 buckets
+   - Replace the auth provider (swap SceneID for a generic OAuth or
+     skip auth entirely)
+   - Customize the UI look and feel (CSS variables, logo swaps)
+   - Keep up with upstream changes
+
+5. **Code structure audit — isolate deployment-specific code.**
+   - Consider a `deploy/` directory structure that separates "platform
+     config" (what nginx looks like, what `up.sh` does) from "deployment
+     config" (specific to `zmbc.stream`).
+   - The `deploy/` directory currently holds production-ish config;
+     label it clearly as "example deployment config for zmbc.stream"
+     and provide override hooks for downstream operators.
+
+**Non-goals (what this item is NOT):**
+
+- This is NOT a refactor of the Rust codec or container format — those
+  are already generic.
+- This is NOT about removing `zmbc.stream` references entirely — the
+  example deployment docs for `zmbc.stream` should remain, but clearly
+  labeled as an example.
+- This is NOT about building a plugin system or package registry — just
+  documentation and configuration hygiene.
+
+**Gating:** None — fully in-repo work. Can be done incrementally in any
+order. Items 1 and 2 can start immediately.
+
+**Scope note:** ~8-12 person-hours for the doc audit + configurability
+sweep (items 1-3); +4-6h for downstream guide (item 4); +4-8h for code
+structure audit (item 5). Total ~16-26h.
 
 ---
 
