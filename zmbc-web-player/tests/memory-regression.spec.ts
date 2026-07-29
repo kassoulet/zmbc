@@ -480,6 +480,86 @@ test.describe("concurrent page memory", () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
+//  Concurrent studio + watch — thumbnail grid generation + playback
+// ══════════════════════════════════════════════════════════════════════════
+
+test.describe("concurrent studio + watch page memory", () => {
+  /**
+   * Maximum process-wide JS heap for studio + watch page simultaneously.
+   *
+   * The studio page decodes ~50 frames for the thumbnail grid (sequential
+   * WASM decode calls), each allocating a temporary Uint8Array + canvas.
+   * The peak during generation is transient and bounded to ~5-8 MB extra
+   * on top of the baseline. Combined with the watch page playing audio,
+   * the expected range is ~25-35 MB.
+   *
+   * Threshold at 60 MB provides >1.7× headroom over the expected range
+   * to accommodate dev WASM builds, Chrome version differences, and the
+   * temporary allocation burst during thumbnail generation.
+   */
+  const MAX_CONCURRENT_STUDIO_WATCH_MB = 60;
+
+  test("studio page generating thumbnails + watch page playing audio stays under aggregate heap", async ({
+    page,
+    context,
+  }) => {
+    test.setTimeout(120_000);
+
+    // ── Page 1: Studio with audio-enabled .zmbc ──────────────
+    const studioPage = page;
+    await serveZmbcWithRangeSupport(studioPage, ZMBC_AUDIO_BODY);
+
+    await studioPage.goto("/#/studio?url=/fixtures/tiny_audio.zmbc");
+    await studioPage.waitForLoadState("networkidle");
+
+    // Wait for studio to be fully ready (WASM decoder + metadata loaded).
+    await expect(studioPage.locator("#studio-status")).toContainText("Ready", {
+      timeout: 30_000,
+    });
+    // Wait for thumbnail candidates to finish rendering in the grid.
+    // The studio generates them asynchronously after the "Ready" state.
+    // Each candidate is an <img class="thumbnail-img"> inside #thumbnail-grid.
+    await expect(
+      studioPage.locator(".thumbnail-img").first(),
+    ).toBeVisible({ timeout: 30_000 });
+
+    // ── Page 2: Watch page with audio-enabled .zmbc ──────────
+    const watchPage = await context.newPage();
+    await serveZmbcWithRangeSupport(watchPage, ZMBC_AUDIO_BODY);
+
+    await watchPage.goto("/#/watch?url=/fixtures/tiny_audio.zmbc");
+    await watchPage.waitForLoadState("networkidle");
+
+    await expect(watchPage.locator("#status")).not.toContainText("Loading", { timeout: 20_000 });
+    await expect(watchPage.locator("#status")).not.toContainText("Error", { timeout: 10_000 });
+    await expect(watchPage.locator("#status")).toContainText("Streaming", { timeout: 5_000 });
+    await expect(watchPage.locator("#info")).toBeVisible({ timeout: 10_000 });
+    // Let the watch page settle after initial decode and audio setup.
+    await watchPage.waitForTimeout(3000);
+
+    // ── Measure the process-wide heap ─────────────────────────
+    const studioHeap = await getUsedJsHeapMb(studioPage);
+    const watchHeap = await getUsedJsHeapMb(watchPage);
+
+    if (studioHeap === null || watchHeap === null) {
+      await watchPage.close();
+      test.skip(true, "performance.memory not available (non-Chromium?)");
+      return;
+    }
+
+    // Use max() since Chrome may share a renderer process.
+    const aggregate = Math.max(studioHeap, watchHeap);
+    expect(
+      aggregate,
+      `Concurrent studio+watch: max(${studioHeap.toFixed(2)}, ${watchHeap.toFixed(2)}) = ${aggregate.toFixed(2)} MB exceeded ${MAX_CONCURRENT_STUDIO_WATCH_MB} MB`,
+    ).toBeLessThanOrEqual(MAX_CONCURRENT_STUDIO_WATCH_MB);
+
+    // Clean up the watch page.
+    await watchPage.close();
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
 //  Encode page — idle after AVI load
 // ══════════════════════════════════════════════════════════════════════════
 

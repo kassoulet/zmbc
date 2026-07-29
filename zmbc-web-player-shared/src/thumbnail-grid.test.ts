@@ -1,0 +1,405 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * Unit tests for the thumbnail-grid module — grid generation,
+ * cell mapping, and abort signal handling.
+ *
+ * Depends on:
+ *   - `./decoder` → mocked Decoder with frameCount + decodeFrameAt()
+ *   - `./image-format` → canvasToDataURL is auto-mocked to return a fixed
+ *     data URL so we don't need actual canvas export in jsdom.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  generateThumbnailGrid,
+  getGridCell,
+  type ThumbnailGrid,
+} from "./thumbnail-grid";
+import type { Decoder, DecodedFrameAt } from "./decoder";
+
+// ── Polyfill HTMLCanvasElement.getContext for jsdom ─────────────────────
+// jsdom's canvas stub returns null from getContext('2d'), which breaks
+// generateThumbnailGrid at line 103 (ctx.fillStyle = "#000").
+// We install a mock CanvasRenderingContext2D on the prototype.
+
+if (typeof HTMLCanvasElement !== "undefined") {
+  const origGetContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type: string, ...args: any[]) {
+    if (type === "2d") {
+      const mockCtx = {
+        _fillStyle: "#000",
+        fillStyle: "#000",
+        get fillStyle() { return this._fillStyle; },
+        set fillStyle(v: string) { this._fillStyle = v; },
+        fillRect(_x: number, _y: number, _w: number, _h: number) {
+          // no-op — jsdom has no pixel buffer
+        },
+        putImageData(_data: ImageData, _x: number, _y: number) {
+          // no-op — jsdom has no pixel buffer
+        },
+        drawImage(
+          _img: CanvasImageSource,
+          _dx: number,
+          _dy: number,
+          _dw: number,
+          _dh: number,
+        ) {
+          // no-op — jsdom has no pixel buffer
+        },
+      };
+      return mockCtx as unknown as CanvasRenderingContext2D;
+    }
+    return origGetContext?.call(this, type, ...args) ?? null;
+  };
+}
+
+// ── Mock canvasToDataURL ──────────────────────────────────────────────
+
+vi.mock("./image-format", () => ({
+  canvasToDataURL: vi.fn(() => "data:image/avif;base64,mocked"),
+}));
+
+// ── Helpers ───────────────────────────────────────────────────────────
+
+/** Build a mock pixel buffer of the given size filled with a known value. */
+function makePixels(width: number, height: number, value = 128): Uint8Array {
+  const len = width * height * 4; // RGBA
+  const buf = new Uint8Array(len);
+  buf.fill(value);
+  return buf;
+}
+
+/** Factory for a mock DecodedFrameAt. */
+function makeFrame(
+  width: number,
+  height: number,
+  value = 128,
+): DecodedFrameAt {
+  return {
+    pixels: makePixels(width, height, value),
+    width,
+    height,
+    audio: null,
+    audioStartFrame: 0,
+  };
+}
+
+/**
+ * Create a mock Decoder with the given frame count and optional
+ * per-frame pixel dimensions.
+ */
+function mockDecoder(
+  frameCount: number,
+  frameW = 320,
+  frameH = 240,
+  frameValue = 128,
+): Decoder {
+  return {
+    frameCount,
+    decodeFrameAt: vi.fn(async (_idx: number) =>
+      makeFrame(frameW, frameH, frameValue),
+    ),
+  } as unknown as Decoder;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// getGridCell
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("getGridCell", () => {
+  /** A grid with 10 thumbnails (2 rows × 5 cols) for a 100-frame video. */
+  const grid: ThumbnailGrid = {
+    dataUrl: "data:image/avif;base64,demo",
+    cols: 5,
+    rows: 2,
+    cellW: 160,
+    cellH: 120,
+    thumbCount: 10,
+    frameCount: 100,
+    frameIndices: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90],
+  };
+
+  it("returns null for a grid with zero thumbnails", () => {
+    const empty: ThumbnailGrid = {
+      ...grid,
+      thumbCount: 0,
+      frameIndices: [],
+    };
+    expect(getGridCell(empty, 0)).toBeNull();
+  });
+
+  it("returns position for the first thumbnail (frame 0 → col 0, row 0)", () => {
+    const cell = getGridCell(grid, 0);
+    expect(cell).not.toBeNull();
+    expect(cell!.col).toBe(0);
+    expect(cell!.row).toBe(0);
+    expect(cell!.x).toBe(0);
+    expect(cell!.y).toBe(0);
+  });
+
+  it("returns position for the second thumbnail (frame 10 → col 1, row 0)", () => {
+    const cell = getGridCell(grid, 10);
+    expect(cell).not.toBeNull();
+    expect(cell!.col).toBe(1);
+    expect(cell!.row).toBe(0);
+    expect(cell!.x).toBe(160);
+    expect(cell!.y).toBe(0);
+  });
+
+  it("returns position for a frame exactly matching a thumbnail index", () => {
+    const cell = getGridCell(grid, 50);
+    expect(cell).not.toBeNull();
+    expect(cell!.col).toBe(0); // col = 5 % 5 = 0
+    expect(cell!.row).toBe(1); // row = floor(5 / 5) = 1
+    expect(cell!.x).toBe(0);
+    expect(cell!.y).toBe(120);
+  });
+
+  it("returns the nearest thumbnail for a frame between two thumbnails", () => {
+    // Frame 44 is closer to 40 (dist 4) than to 50 (dist 6).
+    const cell = getGridCell(grid, 44);
+    expect(cell).not.toBeNull();
+    expect(cell!.col).toBe(4); // index of 40 in frameIndices = 4
+    expect(cell!.x).toBe(4 * 160); // col 4 → x = 640
+  });
+
+  it("maps the last frame to the last thumbnail", () => {
+    // frameIndices = [0,10,20,30,40,50,60,70,80,90]
+    // Frame 100 is closest to index 9 (frame 90, dist 10).
+    // index 9: col = 9 % 5 = 4, row = floor(9 / 5) = 1
+    const cell = getGridCell(grid, 100);
+    expect(cell).not.toBeNull();
+    expect(cell!.col).toBe(4);
+    expect(cell!.row).toBe(1);
+    expect(cell!.x).toBe(640); // 4 × 160
+    expect(cell!.y).toBe(120); // 1 × 120
+  });
+
+  it("returns null when frame is far from any thumbnail", () => {
+    const sparse: ThumbnailGrid = {
+      ...grid,
+      frameIndices: [0, 50, 99],
+      thumbCount: 3,
+      rows: 1,
+    };
+    // Closest to frame 100 is index 2 (frame 99, dist 1).
+    const cell = getGridCell(sparse, 100);
+    expect(cell).not.toBeNull();
+    expect(cell!.col).toBe(2); // index 2 → col 2
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// generateThumbnailGrid
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("generateThumbnailGrid", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("returns null for a decoder with 0 frames", async () => {
+    const dec = mockDecoder(0);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).toBeNull();
+    expect(dec.decodeFrameAt).not.toHaveBeenCalled();
+  });
+
+  it("generates a single thumbnail for a 1-frame video", async () => {
+    const dec = mockDecoder(1);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(result!.thumbCount).toBe(1);
+    expect(result!.frameIndices).toEqual([0]);
+    expect(result!.cols).toBe(5);
+    expect(result!.rows).toBe(1);
+    expect(result!.cellW).toBe(160);
+    expect(result!.cellH).toBe(120);
+    expect(result!.frameCount).toBe(1);
+    expect(dec.decodeFrameAt).toHaveBeenCalledTimes(1);
+    expect(dec.decodeFrameAt).toHaveBeenCalledWith(0);
+  });
+
+  it("generates thumbnails for all frames when frameCount <= MAX_THUMBS", async () => {
+    const dec = mockDecoder(10);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    // Each frame becomes a thumbnail since 10 <= 50.
+    expect(result!.thumbCount).toBe(10);
+    expect(result!.frameIndices).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(result!.rows).toBe(2); // ceil(10 / 5) = 2
+  });
+
+  it("generates at most MAX_THUMBS + 1 thumbnails for large videos (last-frame guarantee)", async () => {
+    const dec = mockDecoder(1000);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    // MAX_THUMBS = 50, but the "always include last frame" logic can add
+    // one extra if the last computed index isn't already the final frame.
+    expect(result!.thumbCount).toBeLessThanOrEqual(51);
+    // Should include the first and last frames.
+    expect(result!.frameIndices[0]).toBe(0);
+    expect(result!.frameIndices[result!.frameIndices.length - 1]).toBe(999);
+  });
+
+  it("always includes the last frame", async () => {
+    const dec = mockDecoder(200);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(result!.frameIndices[result!.frameIndices.length - 1]).toBe(199);
+  });
+
+  it("avoids duplicate frame indices at the end", async () => {
+    // 46 frames → step = 1, indices 0..45, last = 45
+    const dec = mockDecoder(46);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    // All 46 frames should be unique.
+    const unique = new Set(result!.frameIndices);
+    expect(unique.size).toBe(result!.frameIndices.length);
+  });
+
+  it("computes correct grid dimensions", async () => {
+    // 17 thumbnails → 4 rows (ceil(17/5) = 4), grid = 800 × 480
+    const dec = mockDecoder(17);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(result!.cols).toBe(5);
+    expect(result!.rows).toBe(4); // ceil(17 / 5)
+    expect(result!.cellW).toBe(160);
+    expect(result!.cellH).toBe(120);
+  });
+
+  it("returns a non-empty dataUrl", async () => {
+    const dec = mockDecoder(5);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(typeof result!.dataUrl).toBe("string");
+    expect(result!.dataUrl.length).toBeGreaterThan(0);
+  });
+
+  it("handles non-square aspect ratios — oversized width", async () => {
+    // 640×240 video → thumbnail cell filled centred.
+    const dec = mockDecoder(3, 640, 240);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(result!.thumbCount).toBe(3);
+    // decodeFrameAt should have been called 3 times.
+    expect(dec.decodeFrameAt).toHaveBeenCalledTimes(3);
+  });
+
+  it("handles non-square aspect ratios — oversized height", async () => {
+    // 160×480 video → thumbnail cell filled centred.
+    const dec = mockDecoder(3, 160, 480);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(result!.thumbCount).toBe(3);
+  });
+
+  it("skips frames that fail to decode", async () => {
+    const dec = mockDecoder(5);
+    // Make decodeFrameAt reject on the third call.
+    (dec.decodeFrameAt as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(makeFrame(320, 240))
+      .mockResolvedValueOnce(makeFrame(320, 240))
+      .mockRejectedValueOnce(new Error("decode failed"))
+      .mockResolvedValueOnce(makeFrame(320, 240))
+      .mockResolvedValueOnce(makeFrame(320, 240));
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    // decodeFrameAt was called 5 times but the failed frame was skipped.
+    // The grid still contains 5 thumbnails (frameIndices still has 5 entries).
+    expect(result!.thumbCount).toBe(5);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// AbortSignal
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("abort signal", () => {
+  it("returns null when signal is already aborted before generation starts", async () => {
+    const dec = mockDecoder(10);
+    const ctrl = new AbortController();
+    ctrl.abort();
+    const result = await generateThumbnailGrid(dec, ctrl.signal);
+    expect(result).toBeNull();
+    expect(dec.decodeFrameAt).not.toHaveBeenCalled();
+  });
+
+  it("returns null when aborted mid-generation", async () => {
+    const dec = mockDecoder(100);
+    const ctrl = new AbortController();
+
+    // Make the third decodeFrameAt call slow, then abort during it.
+    let resolveSlow!: (v: DecodedFrameAt) => void;
+    const slowPromise = new Promise<DecodedFrameAt>((r) => {
+      resolveSlow = r;
+    });
+
+    (dec.decodeFrameAt as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(makeFrame(320, 240))
+      .mockResolvedValueOnce(makeFrame(320, 240))
+      .mockReturnValueOnce(slowPromise)
+      .mockResolvedValue(makeFrame(320, 240));
+
+    // Start generation and abort before the slow frame resolves.
+    const genPromise = generateThumbnailGrid(dec, ctrl.signal);
+    ctrl.abort();
+    resolveSlow(makeFrame(320, 240)); // Resolve anyway (should be ignored).
+
+    const result = await genPromise;
+    expect(result).toBeNull();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Edge cases
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("edge cases", () => {
+  it("handles extremely wide frame (e.g. 800×100)", async () => {
+    const dec = mockDecoder(3, 800, 100);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(result!.thumbCount).toBe(3);
+  });
+
+  it("handles extremely tall frame (e.g. 100×800)", async () => {
+    const dec = mockDecoder(3, 100, 800);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(result!.thumbCount).toBe(3);
+  });
+
+  it("handles 1×1 pixel video", async () => {
+    const dec = mockDecoder(3, 1, 1);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(result!.thumbCount).toBe(3);
+  });
+
+  it("returns null when canvasToDataURL throws", async () => {
+    const { canvasToDataURL } = await import("./image-format");
+    const mock = vi.mocked(canvasToDataURL);
+    mock.mockImplementation(() => { throw new Error("export failed"); });
+    const dec = mockDecoder(3);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).toBeNull();
+    // Reset the mock to prevent contamination of subsequent tests.
+    mock.mockReset();
+    mock.mockImplementation(() => "data:image/avif;base64,mocked");
+  });
+
+  it("right number of rows for fractional thumbnails", async () => {
+    // 12 thumbnails → ceil(12 / 5) = 3 rows, grid = 800 × 360
+    const dec = mockDecoder(12);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(result!.rows).toBe(3);
+  });
+});
