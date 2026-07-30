@@ -13,10 +13,10 @@ AVI (avi-raw/)
  │                                           ├── {name}.mkv
  │                                           └── {name}.thumb.png
  │
- └─> [ZMBC worker] ──> avi-to-zmbc.sh ──> outputs/zmbc-tv/{name}/
+ └─> [ZMBC worker] ──> avi-to-zmbc.sh ──> outputs/lowres-stream/{name}/
  │                                           └── {name}.zmbc
  │
- └─> [Concat worker] ──> zmbc-encoder pack ──> outputs/zmbc-tv/{prod_name}.zmbc
+ └─> [Concat worker] ──> zmbc-encoder pack ──> outputs/lowres-stream/{prod_name}.zmbc
                                                 (for multi-part productions)
 ```
 

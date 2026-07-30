@@ -514,7 +514,7 @@ class AppState:
     def _find_thumbnail(self, output_path: Path) -> Optional[str]:
         """Look for a thumbnail AVIF file associated with a .zmbc output.
 
-        Returns a URL path relative to /zmbc-tv/ for the web player,
+        Returns a URL path relative to /lowres-stream/ for the web player,
         or None if no thumbnail exists.
         """
         output_stem = output_path.stem
@@ -525,8 +525,8 @@ class AppState:
         ]:
             try:
                 if thumb_candidate.is_file():
-                    # Compute relative path from outputs/zmbc-tv/
-                    base = parent_dir if parent_dir.name == "zmbc-tv" else parent_dir.parent
+                    # Compute relative path from outputs/lowres-stream/
+                    base = parent_dir if parent_dir.name == "lowres-stream" else parent_dir.parent
                     return str(thumb_candidate.relative_to(base))
             except (OSError, ValueError):
                 pass
@@ -576,15 +576,15 @@ class AppState:
             pass
 
     def _write_catalog_json(self, data_dir: str) -> None:
-        """Write a global catalog.json in outputs/zmbc-tv/ listing all
+        """Write a global catalog.json in outputs/lowres-stream/ listing all
         encoded .zmbc files with their metadata.
 
         Compatible with the web player's Manifest schema (version 1).
         The catalog is stamped to disk so it can be served as a static
-        file via /zmbc-tv/catalog.json.
+        file via /lowres-stream/catalog.json.
         """
         try:
-            outputs_dir = Path(data_dir) / "outputs" / "zmbc-tv"
+            outputs_dir = Path(data_dir) / "outputs" / "lowres-stream"
             if not outputs_dir.exists():
                 return
 
@@ -642,7 +642,7 @@ class AppState:
                 "version": 1,
                 "title": "ZMBC Farm Outputs",
                 "description": "Encoded demoscene captures from the encoding farm",
-                "baseUrl": "/zmbc-tv/",
+                "baseUrl": "/lowres-stream/",
                 "entries": entries,
             }
             catalog_path = outputs_dir / "catalog.json"
@@ -693,7 +693,7 @@ def ensure_dirs(config: dict) -> None:
         "done/mkv", "done/zmbc",
         "failed/mkv", "failed/zmbc",
         "logs",
-        "outputs/youtube-upload", "outputs/zmbc-tv",
+        "outputs/youtube-upload", "outputs/lowres-stream",
     ]:
         (base / sub).mkdir(parents=True, exist_ok=True)
     incoming = Path(config["incoming_dir"]) if config.get("incoming_dir") else base / "incoming"
@@ -1090,7 +1090,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                 # Build structured metadata from the output file + existing AVI info.
                 # We don't rely on shell scripts writing .meta.json files —
                 # compute it here so the report always has rich data.
-                output_dir = data_dir_path / "outputs" / ("zmbc-tv" if task_type == "zmbc" else "youtube-upload")
+                output_dir = data_dir_path / "outputs" / ("lowres-stream" if task_type == "zmbc" else "youtube-upload")
                 output_stem = Path(filename).stem
                 # Check per-video folder first, then flat directory
                 output_candidates = [
@@ -1474,7 +1474,7 @@ async def concat_worker_loop(
     """
     data_dir = config["data_dir"]
     data_dir_path = Path(data_dir)
-    outputs_dir = data_dir_path / "outputs" / "zmbc-tv"
+    outputs_dir = data_dir_path / "outputs" / "lowres-stream"
     incoming_dir = Path(config.get("incoming_dir") or data_dir_path / "incoming")
 
     info = WorkerInfo(worker_id=worker_id, task_type="concat")
@@ -1705,10 +1705,10 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
     # ── Static file serving for encoded outputs ───────────────────────
     data_dir_path = Path(config["data_dir"])
-    zmbc_outputs_dir = data_dir_path / "outputs" / "zmbc-tv"
+    zmbc_outputs_dir = data_dir_path / "outputs" / "lowres-stream"
     youtube_outputs_dir = data_dir_path / "outputs" / "youtube-upload"
     if zmbc_outputs_dir.exists():
-        app.mount("/zmbc-tv", StaticFiles(directory=str(zmbc_outputs_dir)), name="zmbc-tv")
+        app.mount("/lowres-stream", StaticFiles(directory=str(zmbc_outputs_dir)), name="lowres-stream")
     if youtube_outputs_dir.exists():
         app.mount("/youtube-upload", StaticFiles(directory=str(youtube_outputs_dir)), name="youtube-upload")
 
@@ -2258,13 +2258,13 @@ def create_app(state: AppState, config: dict) -> FastAPI:
     @app.get("/manifest.json")
     async def web_player_manifest():
         """Generate a web-player-compatible manifest.json listing all
-        available .zmbc outputs from the farm's zmbc-tv directory.
+        available .zmbc outputs from the farm's lowres-stream directory.
 
         Compatible with zmbc-web-player's Manifest schema (version 1).
         Each entry includes video metadata extracted via zmbc-encoder info.
         """
         data_dir_path = Path(config["data_dir"])
-        outputs_dir = data_dir_path / "outputs" / "zmbc-tv"
+        outputs_dir = data_dir_path / "outputs" / "lowres-stream"
         youtube_dir = data_dir_path / "outputs" / "youtube-upload"
 
         if not outputs_dir.exists():
@@ -2291,7 +2291,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
             # Build relative URL path for the static file mount
             rel_path = str(f.relative_to(outputs_dir))
-            url = f"/zmbc-tv/{rel_path}"
+            url = f"/lowres-stream/{rel_path}"
 
             # Extract video metadata via zmbc-encoder info
             info = _get_zmbc_header_info(str(f))
@@ -2363,10 +2363,10 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                 if pouet_meta.get("ranked") is not None:
                     entry["ranked"] = pouet_meta["ranked"]
 
-            # Look for a thumbnail: try zmbc-tv directory first, then youtube-upload
+            # Look for a thumbnail: try lowres-stream directory first, then youtube-upload
             thumb_rel = state._find_thumbnail(f)
             if thumb_rel:
-                entry["thumbnail"] = f"/zmbc-tv/{thumb_rel}"
+                entry["thumbnail"] = f"/lowres-stream/{thumb_rel}"
             else:
                 # Fallback: check youtube-upload for prior thumbnails
                 thumb_stem = stem

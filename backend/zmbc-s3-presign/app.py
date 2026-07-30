@@ -16,7 +16,7 @@ Environment variables:
   S3_REGION           — AWS region                         [default: us-east-1]
   S3_ENDPOINT_URL     — Custom endpoint (for RustFS, MinIO, etc.)
   UPLOAD_BUCKET       — Bucket to receive uploads          [default: upload.lowres.stream]
-  OBJECT_KEY_PREFIX   — Prefix prepended to every object key [default: zmbc-tv/]
+  OBJECT_KEY_PREFIX   — Prefix prepended to every object key [default: lowres-stream/]
   PORT                — HTTP listen port                    [default: 8001]
 
 Usage:
@@ -44,7 +44,7 @@ SECRET_KEY = os.environ.get("S3_SECRET_KEY", "rustfsadmin")
 REGION = os.environ.get("S3_REGION", "us-east-1")
 ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL", None)
 UPLOAD_BUCKET = os.environ.get("UPLOAD_BUCKET", "upload.lowres.stream")
-OBJECT_KEY_PREFIX = os.environ.get("OBJECT_KEY_PREFIX", "zmbc-tv/")
+OBJECT_KEY_PREFIX = os.environ.get("OBJECT_KEY_PREFIX", "lowres-stream/")
 PORT = int(os.environ.get("PORT", "8001"))
 
 # ── FastAPI app ───────────────────────────────────────────────────────────────

@@ -17,6 +17,7 @@ import { Player } from "./simple-player";
 import { renderStress } from "./stress";
 import { renderAbout } from "./about";
 import { toggleTheme, getCurrentTheme, onThemeChange } from "zmbc-web-player-shared/theme";
+import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
 import { isMockAuthEnabled, renderAuthButton } from "./auth";
 
 /** Track the active simple-player instance for cleanup on route change. */
@@ -159,6 +160,57 @@ if (themeToggle) {
     toggleTheme();   // onThemeChange subscription below also fires
   });
   onThemeChange(updateIcon);
+}
+
+// ── Accent colour picker ────────────────────────────────────────────────
+
+// Initialise accent colour from stored preference (or gold default).
+initColour();
+
+renderColourPicker();
+
+/** Fixed-position colour preset picker, rendered outside #app so it
+ *  survives route changes (same pattern as the theme toggle). */
+function renderColourPicker(): void {
+  const existing = document.getElementById("colour-picker");
+  if (existing) existing.remove();
+
+  const container = document.createElement("div");
+  container.id = "colour-picker";
+  container.className = "colour-picker";
+  container.setAttribute("aria-label", "Accent colour");
+  container.setAttribute("title", "Accent colour");
+
+  const current = getCurrentColour();
+
+  for (const preset of VALID_PRESETS) {
+    const btn = document.createElement("button");
+    btn.className = "colour-swatch";
+    if (preset === current) btn.classList.add("active");
+    btn.setAttribute("data-preset", preset);
+    btn.setAttribute("aria-label", PRESET_LABELS[preset]);
+    btn.setAttribute("title", PRESET_LABELS[preset]);
+
+    if (preset === "rainbow") {
+      // Render the rainbow swatch as a conic-gradient via inline style
+      // (the CSS fallback handles non-supporting browsers).
+      btn.style.background = "conic-gradient(red, yellow, lime, cyan, blue, magenta, red)";
+    } else {
+      btn.style.background = PRESET_SWATCH[preset];
+    }
+
+    btn.addEventListener("click", () => {
+      setColour(preset);
+      // Update active state on all swatches
+      container.querySelectorAll(".colour-swatch").forEach((el) => {
+        el.classList.toggle("active", el.getAttribute("data-preset") === preset);
+      });
+    });
+
+    container.appendChild(btn);
+  }
+
+  document.body.appendChild(container);
 }
 
 // Auth button (sign-in / user dropdown) — rendered as a fixed-position

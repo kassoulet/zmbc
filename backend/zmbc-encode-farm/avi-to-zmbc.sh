@@ -10,7 +10,7 @@
 #
 # This script:
 #   1. Runs zmbc-encoder pack --from-video to produce a .zmbc file
-#   2. Places the output in $ZMBC_FARM_DATA_DIR/outputs/zmbc-tv/
+#   2. Places the output in $ZMBC_FARM_DATA_DIR/outputs/lowres-stream/
 #   3. Exits 0 on success, nonzero on failure
 #
 # Exit codes:
@@ -43,7 +43,7 @@ fi
 
 # ── Determine output paths ────────────────────────────────────────────────
 data_dir="${ZMBC_FARM_DATA_DIR:-./data}"
-outputs_dir="$data_dir/outputs/zmbc-tv"
+outputs_dir="$data_dir/outputs/lowres-stream"
 
 stem=$(basename -- "$input" .avi)
 stem=${stem%.*}

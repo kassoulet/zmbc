@@ -31,6 +31,8 @@ strip event is recorded inline in the §A tier Status: header below.
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-07-30 | §C.5 | Colour highlight selector — accent colour picker with 5 presets (gold, cyan, magenta, green, rainbow auto-cycle), `colour.ts` shared module exported from `zmbc-web-player-shared`, fixed-position swatch UI in page header, `prefers-reduced-motion`/`prefers-contrast` respect for rainbow animation. Shipped across frontend. |
+| 2026-07-30 | — | S3 object key prefix rename: `zmbc-tv` → `lowres-stream` sweep across farm (`app.py`, `avi-to-zmbc.sh`, `specs.md`), deploy (`up.sh`, `nginx.conf`, `compose.yaml`), presign (`app.py`), docs (`DOWNSTREAM.md`, `ROADMAP.md` §C.4), and frontend (`vite.config.ts`, `upload.ts`). Consistent naming across all services. |
 | 2026-07-30 | Presign | S3 presigned POST relay service — `backend/zmbc-s3-presign/` lightweight FastAPI endpoint using boto3 `put_object` with SigV4. Returns `{ url, fields, bucket, objectKey }` compatible with upload portal's presigned-POST contract, then relays the file to S3. Integrated into `up.sh` as a managed service on port 8001. Full E2E verified: health check, credential exchange, relay upload, file accessible at CDN URL. `cargo test --workspace` passes. |
 | 2026-07-29 | — | Cargo.toml dependency path fix (`../../`→`../`) for `zmbc-encoder-wasm`; WASM encoder rebuilt (dev+release); E2E verification: `test_demo.avi` (320×240, 10 frames) and `minimal.avi` (4×1, pal8) encoded & play back in browser; vitest 131/131, cargo test ~380/380, clippy clean. |
 | 2026-07-29 | §C.1 | Structured logging — `log` + `env_logger`/`wasm-logger` facade across 6 Rust crates (~120 `eprintln!` → `log::*!`); `RUST_LOG`-based filtering; WASM logger init; help/usage text and test diagnostics kept as `eprintln!`. |
@@ -1022,7 +1024,7 @@ for finalising repo reorg and deployment config isolation).
 
 ##    §C — Cosmetic / nice-to-have
 
-**Status:** 2 open (§C.2, §C.4). Last-priority parking lot. Pick up when there's time;
+**Status:** 2 open (§C.2, §C.4). §C.5 shipped. Last-priority parking lot. Pick up when there's time;
 safe to scope down or drop if too-low-value.
 
 ### §C.2 Metadata UX — title/author/date tags + default-screenshot keyframe
@@ -1047,14 +1049,14 @@ schema cost; if not, both items drop together.
 
 **Status:** [ ] open — Priority: Low
 
-Reorganise the S3 bucket object key layout from flat `zmbc-tv/{name}.zmbc`
+Reorganise the S3 bucket object key layout from flat `lowres-stream/{name}.zmbc`
 to a hierarchical `{platform}/{compo}/{name}.zmbc` structure:
 
 ```
 # Current (flat)
 media.lowres.stream/
-  zmbc-tv/andropolis.zmbc
-  zmbc-tv/astral_blur.zmbc
+  lowres-stream/andropolis.zmbc
+  lowres-stream/astral_blur.zmbc
   data/andropolis/.meta.json
   data/andropolis/thumb.avif
 
@@ -1083,7 +1085,7 @@ media.lowres.stream/
 - Add a `platform` + `compo` fields to the manifest entry schema and
   studio metadata form
 
-**Design note:** The `zmbc-tv/` prefix was a placeholder from early
+**Design note:** The `lowres-stream/` prefix was a placeholder from early
 farm directory layout. The new schema mirrors industry convention
 (Pouët's own ID → platform → group → demo) and keeps related assets
 (colocated `.zmbc` + `.meta.json` + thumbnail) under the same prefix.
@@ -1112,7 +1114,7 @@ Thumbnails decode multiple frames anyway, so the full file is always needed.
 
 ### §C.5 Colour highlight selector — user-customisable accent hue
 
-**Status:** [ ] open — Priority: Low
+**Status:** [x] shipped — Priority: Low (2026-07-30)
 
 Add a settings control that lets the user pick a highlight/accent colour
 for the web player UI. Currently the accent is a fixed gold/amber
@@ -1242,5 +1244,5 @@ curl -X PUT \
   --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
   -T demo.zmbc \
-  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.lowres.stream}/zmbc-tv/demo.zmbc"
+  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.lowres.stream}/lowres-stream/demo.zmbc"
 ```

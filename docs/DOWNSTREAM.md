@@ -381,7 +381,7 @@ Farm workflow:
 2. Metadata worker auto-discovers Pouët production candidates
 3. Operator reviews candidates via the farm dashboard (port 8000)
 4. Confirmed jobs start → MKV/ZMBC pipeline generates output files
-5. Output: `.zmbc` + `.meta.json` + thumbnails in `outputs/zmbc-tv/`
+5. Output: `.zmbc` + `.meta.json` + thumbnails in `outputs/lowres-stream/`
 6. Operator uploads these via the upload portal (or a bulk upload script)
 
 ### 6.3 Direct S3 Upload (Scripted)

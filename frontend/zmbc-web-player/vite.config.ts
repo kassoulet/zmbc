@@ -141,12 +141,12 @@ export default defineConfig({
         changeOrigin: true,
       },
       // Media files (.zmbc, thumbnails, metadata) go through RustFS (S3).
-      // Rewrite /zmbc-tv/* → /media.lowres.stream/zmbc-tv/* so the
+      // Rewrite /lowres-stream/* → /media.lowres.stream/lowres-stream/* so the
       // request hits the correct S3 bucket in the local RustFS instance.
-      "/zmbc-tv": {
+      "/lowres-stream": {
         target: "http://localhost:9000",
         changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/zmbc-tv/, `/${MEDIA_BUCKET}/zmbc-tv`),
+        rewrite: (path) => path.replace(/^\/lowres-stream/, `/${MEDIA_BUCKET}/lowres-stream`),
       },
       "/data": {
         target: "http://localhost:9000",

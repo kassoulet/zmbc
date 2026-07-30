@@ -14,7 +14,9 @@
     "./timeouts": "./src/timeouts.ts",
     "./renderer": "./src/renderer.ts",
     "./shaders": "./src/shaders.ts",
-    "./theme": "./src/theme.ts"
+    "./theme": "./src/theme.ts",
+    "./colour": "./src/colour.ts",
+    "./user-preferences": "./src/user-preferences.ts"
   },
   "dependencies": {
     "zmbc-decoder-wasm": "file:../zmbc-web-player/pkg"

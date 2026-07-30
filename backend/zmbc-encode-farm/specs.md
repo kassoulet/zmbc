@@ -104,7 +104,7 @@ logs/
 
 outputs/
     youtube-upload/
-    zmbc-tv/
+    lowres-stream/
 
 Job Discovery
 

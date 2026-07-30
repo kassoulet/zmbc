@@ -207,7 +207,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     if (url) {
       navigate(`/studio?url=${encodeURIComponent(url)}`);
     } else if (state.file) {
-      navigate(`/studio?url=${encodeURIComponent("/zmbc-tv/" + state.file.name)}`);
+      navigate(`/studio?url=${encodeURIComponent("/lowres-stream/" + state.file.name)}`);
     }
   });
   document.getElementById("upload-open-browse")!.addEventListener("click", () => {
@@ -955,7 +955,7 @@ async function uploadToS3(): Promise<void> {
 
   // Compute the media URL for redirecting to studio
   const cdnBase = (window.ZMBC_CDN_BASE_URL || "").replace(/\/+$/, "");
-  const objectKey = `zmbc-tv/${state.file!.name}`;
+  const objectKey = `lowres-stream/${state.file!.name}`;
   state.mediaUrl = cdnBase ? `${cdnBase}/${objectKey}` : `/${objectKey}`;
   console.log("[upload] Media URL:", state.mediaUrl);
 
