@@ -14,19 +14,13 @@
  * The .meta.json follows the ManifestEntry schema from manifest.ts.
  */
 
-import { TIMEOUT_META_SIDECAR, TIMEOUT_FILE_PROBE, TIMEOUT_POUET_API } from "zmbc-web-player-shared/timeouts";
+import { TIMEOUT_META_SIDECAR, TIMEOUT_FILE_PROBE, TIMEOUT_S3_PRESIGNED } from "zmbc-web-player-shared/timeouts";
 import { formatSize } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
-import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
 import { isMockAuthEnabled, requireAuth } from "./auth";
-
-// ── Constants ──────────────────────────────────────────────────────────
-
-/** Pouët API endpoints. */
-const POUET_SEARCH_URL = "https://api.pouet.net/v1/search/prod/";
-const POUET_PROD_URL = "https://api.pouet.net/v1/prod/";
+import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -54,25 +48,6 @@ interface VideoMeta {
   [key: string]: unknown;
 }
 
-/** A scored candidate from Pouët search. */
-interface PouetCandidate {
-  meta: {
-    title: string;
-    pouet_id: number;
-    type: string;
-    release_date: string;
-    groups: string[];
-    author: string | null;
-    platforms: string[];
-    release_party: string | null;
-    compo: string | null;
-    ranked: number | null;
-    vote_avg: number;
-    popularity: number;
-  };
-  score: number;
-}
-
 // ── State ──────────────────────────────────────────────────────────────
 
 interface StudioState {
@@ -84,10 +59,8 @@ interface StudioState {
   selectedThumbnailFrame: number | null;
   /** Current frame displayed in the live preview canvas. */
   previewFrame: number;
-  pouetCandidates: PouetCandidate[];
-  pouetSearching: boolean;
-  pouetLastQuery: string;
-  pouetError: string | null;
+  /** Shared Pouët search instance. */
+  pouet: PouetSearch;
   saving: boolean;
   saved: boolean;
 }
@@ -100,10 +73,7 @@ let state: StudioState = {
   meta: null,
   selectedThumbnailFrame: null,
   previewFrame: 0,
-  pouetCandidates: [],
-  pouetSearching: false,
-  pouetLastQuery: "",
-  pouetError: null,
+  pouet: new PouetSearch(applyPouetCandidate),
   saving: false,
   saved: false,
 };
@@ -160,10 +130,23 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
     // 3. Populate the form
     populateForm();
 
-    // 4. Show video info card
+    // 4. Set up Pouët search with bound events
+    state.pouet.bindEvents();
+
+    // Auto-search with extracted name on load
+    const autoName = extractTitle(state.url);
+    if (autoName && !state.originalMeta?.pouet_id) {
+      const searchInput = document.getElementById("pouet-search-input") as HTMLInputElement | null;
+      if (searchInput) {
+        searchInput.value = autoName;
+        setTimeout(() => state.pouet.search(autoName), 500);
+      }
+    }
+
+    // 5. Show video info card
     renderVideoInfo();
 
-    // 5. Set up the live preview canvas and scrubber
+    // 6. Set up the live preview canvas and scrubber
     setupLivePreview();
 
     statusEl.textContent = "Ready";
@@ -448,11 +431,17 @@ const TEMPLATE = `
     <!-- ── Action Bar ── -->
     <div class="studio-actions">
       <button id="studio-save-btn" class="studio-btn studio-btn-primary studio-btn-lg">
-        💾 Save .meta.json
+        💾 Update
       </button>
+      <a id="studio-watch-btn" class="studio-btn studio-btn-watch studio-btn-lg" style="display:none" href="javascript:void(0)">
+        ▶ Watch now
+      </a>
       <span id="studio-save-status" class="studio-save-status"></span>
       <button id="studio-reset-btn" class="studio-btn studio-btn-outline">Reset</button>
     </div>
+
+    <!-- ── Toast Notification ── -->
+    <div id="studio-toast" class="toast" role="alert" aria-live="polite"></div>
   </div>
 </div>
 `;
@@ -658,103 +647,7 @@ function updateSelectedThumbnailDisplay(): void {
   }
 }
 
-// ── Pouët search ──────────────────────────────────────────────────────
-
-async function searchPouet(query: string): Promise<void> {
-  if (!query.trim()) return;
-
-  state.pouetSearching = true;
-  state.pouetLastQuery = query;
-  state.pouetError = null;
-  updatePouetStatus("Searching…", "searching");
-
-  try {
-    const resp = await fetch(`${POUET_SEARCH_URL}?q=${encodeURIComponent(query)}`, {
-      signal: AbortSignal.timeout(TIMEOUT_POUET_API),
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-    const data = await resp.json();
-    if (!data.success || !data.results) {
-      state.pouetCandidates = [];
-      updatePouetStatus("No results found.", "empty");
-      renderPouetResults();
-      return;
-    }
-
-    // Score and sort candidates
-    const scored: { meta: any; score: number }[] = [];
-    for (const [prodId, prod] of Object.entries(data.results) as [string, any][]) {
-      const prodName: string = prod.name || "";
-      const score = nameSimilarity(query, prodName);
-      if (score >= 0.3) {
-        scored.push({
-          meta: simplifyProduction(prod, parseInt(prodId, 10)),
-          score,
-        });
-      }
-    }
-
-    scored.sort((a, b) => b.score - a.score);
-
-    state.pouetCandidates = scored;
-    updatePouetStatus(
-      scored.length > 0
-        ? `Found ${scored.length} candidate${scored.length !== 1 ? "s" : ""}`
-        : "No close matches found.",
-      scored.length > 0 ? "found" : "empty"
-    );
-    renderPouetResults();
-  } catch (e: any) {
-    if (e.name === "TimeoutError") {
-      state.pouetError = "Search timed out. The Pouët API may not support browser CORS — try entering a Pouët ID directly.";
-    } else if (e.message?.includes("Failed to fetch") || e.message?.includes("NetworkError")) {
-      state.pouetError = "Cannot reach Pouët API from the browser (CORS). Enter a Pouët ID manually, or we'll add a server proxy later.";
-    } else {
-      state.pouetError = `Search failed: ${e.message}`;
-    }
-    updatePouetStatus(state.pouetError, "error");
-    state.pouetCandidates = [];
-    renderPouetResults();
-  } finally {
-    state.pouetSearching = false;
-  }
-}
-
-async function fetchPouetById(id: number): Promise<void> {
-  if (!id || id <= 0) return;
-
-  state.pouetSearching = true;
-  state.pouetError = null;
-  updatePouetStatus(`Fetching Pouët #${id}…`, "searching");
-
-  try {
-    const resp = await fetch(`${POUET_PROD_URL}${id}/`, {
-      signal: AbortSignal.timeout(TIMEOUT_POUET_API),
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-    const data = await resp.json();
-    if (!data.production) {
-      updatePouetStatus(`Production #${id} not found.`, "empty");
-      return;
-    }
-
-    const simplified = simplifyProduction(data.production, id);
-    state.pouetCandidates = [{ meta: simplified, score: 1.0 }];
-    updatePouetStatus(`Found: ${simplified.title}`, "found");
-    renderPouetResults();
-  } catch (e: any) {
-    if (e.name === "TimeoutError" || e.message?.includes("Failed to fetch")) {
-      state.pouetError = "Cannot reach Pouët API from the browser (CORS). Enter a Pouët ID manually, or we'll add a server proxy later.";
-    } else {
-      state.pouetError = `Fetch failed: ${e.message}`;
-    }
-    updatePouetStatus(state.pouetError, "error");
-  } finally {
-    state.pouetSearching = false;
-  }
-}
+// ── Pouët apply (studio-specific) ─────────────────────────────────────
 
 function applyPouetCandidate(candidate: PouetCandidate): void {
   const m = candidate.meta;
@@ -775,139 +668,10 @@ function applyPouetCandidate(candidate: PouetCandidate): void {
 
   state.meta = meta;
   populateForm();
-}
 
-function renderPouetResults(): void {
-  const el = document.getElementById("pouet-results");
-  if (!el) return;
-
-  if (state.pouetCandidates.length === 0) {
-    el.innerHTML = "";
-    return;
-  }
-
-  el.innerHTML = state.pouetCandidates
-    .map(
-      (pc, idx) => `
-    <div class="pouet-candidate" data-index="${idx}">
-      <div class="pouet-candidate-header">
-        <strong>${escapeHtml(pc.meta.title)}</strong>
-        ${pc.meta.pouet_id ? `<span class="badge">#${pc.meta.pouet_id}</span>` : ""}
-        <span class="pouet-score">${(pc.score * 100).toFixed(0)}% match</span>
-      </div>
-      <div class="pouet-candidate-details">
-        by ${escapeHtml(pc.meta.author || "?")}
-        ${pc.meta.release_date ? `(${pc.meta.release_date.slice(0, 10)})` : ""}
-        · <span class="type-badge type-${pc.meta.type || "unknown"}">${escapeHtml(pc.meta.type || "?")}</span>
-        ${pc.meta.vote_avg ? `· ★ ${pc.meta.vote_avg.toFixed(1)} / 10` : ""}
-      </div>
-      ${pc.meta.groups?.length ? `<div class="pouet-candidate-meta">Group: ${escapeHtml(pc.meta.groups.join(", "))}</div>` : ""}
-      ${pc.meta.platforms?.length ? `<div class="pouet-candidate-meta">Platform: ${escapeHtml(pc.meta.platforms.join(", "))}</div>` : ""}
-      <button class="studio-btn studio-btn-small studio-btn-primary apply-pouet-btn" data-index="${idx}">
-        Apply
-      </button>
-    </div>
-  `
-    )
-    .join("");
-
-  // Bind Apply buttons
-  el.querySelectorAll(".apply-pouet-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = parseInt((btn as HTMLElement).dataset.index || "0", 10);
-      const candidate = state.pouetCandidates[idx];
-      if (candidate) {
-        applyPouetCandidate(candidate);
-        // Scroll to form
-        document.getElementById("meta-title")?.scrollIntoView({ behavior: "smooth" });
-        document.getElementById("meta-title")?.focus();
-      }
-    });
-  });
-}
-
-function updatePouetStatus(msg: string, type: string): void {
-  const el = document.getElementById("pouet-status");
-  if (!el) return;
-  el.textContent = msg;
-  el.className = `pouet-status pouet-status-${type}`;
-  el.style.display = "block";
-}
-
-// ── Pouët helpers (ported from farm) ────────────────────────────────────
-
-function nameSimilarity(a: string, b: string): number {
-  const aL = a.toLowerCase().trim();
-  const bL = b.toLowerCase().trim();
-  if (aL === bL) return 1.0;
-  if (aL.includes(bL) || bL.includes(aL)) {
-    const longer = Math.max(aL.length, bL.length);
-    const shorter = Math.min(aL.length, bL.length);
-    return longer > 0 ? 0.8 * (shorter / longer) : 0.8;
-  }
-  const distance = levenshtein(aL, bL);
-  const maxLen = Math.max(aL.length, bL.length);
-  return maxLen === 0 ? 1.0 : 1.0 - distance / maxLen;
-}
-
-function levenshtein(s1: string, s2: string): number {
-  if (s1.length < s2.length) return levenshtein(s2, s1);
-  if (s2.length === 0) return s1.length;
-  let prev = Array.from({ length: s2.length + 1 }, (_, i) => i);
-  for (let i = 0; i < s1.length; i++) {
-    const curr = [i + 1];
-    for (let j = 0; j < s2.length; j++) {
-      const cost = s1[i] === s2[j] ? 0 : 1;
-      curr.push(Math.min(prev[j + 1] + 1, curr[j] + 1, prev[j] + cost));
-    }
-    prev = curr;
-  }
-  return prev[prev.length - 1];
-}
-
-function simplifyProduction(prod: any, id: number): any {
-  const groups: string[] = [];
-  if (prod.groups) {
-    for (const g of prod.groups) {
-      if (typeof g === "string") groups.push(g);
-      else if (g?.name) groups.push(g.name);
-    }
-  }
-
-  const platforms: string[] = [];
-  if (prod.platforms) {
-    if (Array.isArray(prod.platforms)) {
-      for (const p of prod.platforms) {
-        if (typeof p === "string") platforms.push(p);
-        else if (p?.name) platforms.push(p.name);
-      }
-    } else {
-      // Object with numeric keys
-      for (const p of Object.values(prod.platforms) as any[]) {
-        if (p?.name) platforms.push(p.name);
-      }
-    }
-  }
-
-  const rawVote = prod.voteavg ?? 0;
-  const voteAvg = typeof rawVote === "number" ? rawVote : parseFloat(rawVote) || 0;
-
-  return {
-    title: prod.name || "",
-    pouet_id: id,
-    type: prod.type || "",
-    release_date: prod.releaseDate || "",
-    added_date: prod.addedDate || "",
-    groups,
-    author: groups[0] || null,
-    platforms,
-    download: prod.download || "",
-    vote_avg: voteAvg,
-    popularity: voteAvg,
-    release_party: prod?.party?.name || null,
-    compo: prod?.compo?.name || null,
-    ranked: prod?.rank ?? null,
-  };
+  // Scroll to form
+  document.getElementById("meta-title")?.scrollIntoView({ behavior: "smooth" });
+  document.getElementById("meta-title")?.focus();
 }
 
 // ── Save ────────────────────────────────────────────────────────────────
@@ -945,33 +709,100 @@ async function saveMeta(): Promise<void> {
   const btn = document.getElementById("studio-save-btn") as HTMLButtonElement;
   const statusEl = document.getElementById("studio-save-status")!;
   if (btn) btn.disabled = true;
-  statusEl.textContent = "Building…";
+  statusEl.textContent = "Building metadata…";
   statusEl.className = "studio-save-status";
 
   try {
     const payload = buildMetaPayload();
     const json = JSON.stringify(payload, null, 2);
+    const blob = new Blob([json], { type: "application/json" });
 
-    // Generate the filename
+    // Derive the .meta.json filename from the .zmbc URL
     const metaFilename = (state.url.split("/").pop() || "video.zmbc").replace(/\.zmbc$/i, ".meta.json");
 
-    // Create a download blob
-    const blob = new Blob([json], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = metaFilename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    // Upload to lowres via the presign relay
+    const uploadUrl = window.ZMBC_S3_UPLOAD_URL;
+    if (!uploadUrl) {
+      throw new Error("S3 upload URL not configured (ZMBC_S3_UPLOAD_URL)");
+    }
+
+    statusEl.textContent = "Requesting upload token…";
+
+    // 1. Fetch presigned POST details
+    let presignedUrl: string;
+    let presignedFields: Record<string, string> = {};
+
+    const resp = await fetch(uploadUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: metaFilename,
+        fileSize: blob.size,
+        contentType: "application/json",
+        cacheControl: "public, max-age=86400, stale-while-revalidate=3600",
+      }),
+      signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
+    });
+
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(`Presigned POST request failed (HTTP ${resp.status}): ${text}`);
+    }
+
+    const data = await resp.json();
+    presignedUrl = data.url || data.presigned_url || uploadUrl;
+    presignedFields = data.fields || {};
+
+    statusEl.textContent = "Uploading metadata to media server…";
+
+    // 2. Upload via XMLHttpRequest
+    const formData = new FormData();
+    for (const [key, value] of Object.entries(presignedFields)) {
+      formData.append(key, value);
+    }
+    formData.append("Content-Type", "application/json");
+    formData.append("Cache-Control", "public, max-age=86400, stale-while-revalidate=3600");
+    formData.append("file", blob, metaFilename);
+
+    await new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", presignedUrl, true);
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) resolve();
+        else reject(new Error(`Upload failed (HTTP ${xhr.status})`));
+      };
+      xhr.onerror = () => reject(new Error("Network error during upload"));
+      xhr.ontimeout = () => reject(new Error("Upload timed out"));
+      xhr.timeout = 60000;
+      xhr.send(formData);
+    });
+
+    // Compute the CDN URL for the metadata
+    const cdnBase = (window.ZMBC_CDN_BASE_URL || "").replace(/\/+$/, "");
+    const objectKey = `lowres-stream/${metaFilename}`;
+    const metaCdnUrl = cdnBase ? `${cdnBase}/${objectKey}` : `/${objectKey}`;
 
     state.saved = true;
-    state.originalMeta = JSON.parse(json); // shallow copy for reset reference
-    statusEl.textContent = "✅ Saved — .meta.json downloaded. Place it alongside the .zmbc file on your media server.";
+    // Update originalMeta so the reset button references the saved version
+    state.originalMeta = JSON.parse(json);
+    statusEl.textContent = `✅ Metadata uploaded: ${metaFilename}`;
     statusEl.className = "studio-save-status success";
+
+    // Show the "Watch now" link pointing to the watch page
+    const watchBtn = document.getElementById("studio-watch-btn") as HTMLAnchorElement | null;
+    if (watchBtn) {
+      const watchUrl = `#/watch?url=${encodeURIComponent(state.url)}`;
+      watchBtn.href = watchUrl;
+      watchBtn.style.display = "inline-flex";
+    }
+
+    // Show a temporary toast notification
+    showNotification(`✅ Metadata saved — ${metaFilename} uploaded to media server`);
+
+    // The next loadMetaSidecar() call will fetch the freshly-uploaded .meta.json
+    // from the same URL path, so subsequent edits start from the server version.
   } catch (e: any) {
-    statusEl.textContent = `❌ Error: ${e.message}`;
+    statusEl.textContent = `❌ Upload failed: ${e.message}`;
     statusEl.className = "studio-save-status error";
   } finally {
     state.saving = false;
@@ -982,32 +813,6 @@ async function saveMeta(): Promise<void> {
 // ── Event binding ──────────────────────────────────────────────────────
 
 function bindEvents(): void {
-  // Pouët search
-  const searchInput = document.getElementById("pouet-search-input") as HTMLInputElement;
-  const searchBtn = document.getElementById("pouet-search-btn") as HTMLButtonElement;
-  const idInput = document.getElementById("pouet-id-input") as HTMLInputElement;
-  const idFetchBtn = document.getElementById("pouet-id-fetch-btn") as HTMLButtonElement;
-
-  const doSearch = () => {
-    const q = searchInput.value.trim();
-    if (q) searchPouet(q);
-  };
-
-  searchBtn.addEventListener("click", doSearch);
-  searchInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") doSearch();
-  });
-
-  const doFetchId = () => {
-    const id = parseInt(idInput.value, 10);
-    if (id > 0) fetchPouetById(id);
-  };
-
-  idFetchBtn.addEventListener("click", doFetchId);
-  idInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") doFetchId();
-  });
-
   // ── Live preview controls ──────────────────────────────────────────
   const prevBtn = document.getElementById("studio-thumb-prev") as HTMLButtonElement;
   const nextBtn = document.getElementById("studio-thumb-next") as HTMLButtonElement;
@@ -1048,14 +853,6 @@ function bindEvents(): void {
         statusEl.className = "studio-save-status success";
       }
     });
-  }
-
-  // Auto-search with extracted name on load
-  const autoName = extractTitle(state.url);
-  if (autoName && !state.originalMeta?.pouet_id) {
-    searchInput.value = autoName;
-    // Debounced auto-search after a short delay
-    setTimeout(() => doSearch(), 500);
   }
 
   // Save button
@@ -1105,6 +902,41 @@ function cleanupDecoder(): void {
     try { (state.decoder as any).free?.(); } catch { /* ignore */ }
     state.decoder = null;
   }
+}
+
+// ── Toast Notification ────────────────────────────────────────────────
+
+/**
+ * Show a temporary toast notification that auto-fades after 3.5 seconds.
+ * Multiple calls reset the timer so rapid saves don't stack toasts.
+ */
+let _toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function showNotification(message: string): void {
+  const toast = document.getElementById("studio-toast");
+  if (!toast) return;
+
+  // Clear any existing timer
+  if (_toastTimer) {
+    clearTimeout(_toastTimer);
+    _toastTimer = null;
+  }
+
+  // Reset animation by removing/re-adding the element
+  toast.classList.remove("toast-visible");
+  toast.textContent = message;
+
+  // Force reflow so the class removal takes effect before adding it back
+  void toast.offsetWidth;
+
+  // Show the toast
+  toast.classList.add("toast-visible");
+
+  // Auto-dismiss after 3.5s
+  _toastTimer = setTimeout(() => {
+    toast.classList.remove("toast-visible");
+    _toastTimer = null;
+  }, 3500);
 }
 
 // ── DOM helpers ────────────────────────────────────────────────────────

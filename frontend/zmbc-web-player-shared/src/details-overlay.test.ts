@@ -49,6 +49,10 @@ function makeData(overrides?: Partial<DetailsOverlayData>): DetailsOverlayData {
     cachedAudioDuration: 4.3,
     audioContextState: "running",
     audioSourceActive: true,
+    gopCacheSize: 0,
+    gopCacheBytes: 0,
+    prefetchQueueLen: 0,
+    bandwidthEstimate: 0,
     ...overrides,
   };
 }
@@ -259,13 +263,15 @@ describe("Cache section", () => {
 
   it("shows '✓' for audio FLAC when hasCachedAudio is true", () => {
     const html = buildDetailsOverlayHTML(makeData({ hasCachedAudio: true }));
-    expect(html).toContain("✓");
-    expect(html).not.toContain("—");
+    // The Audio FLAC row shows a green checkmark.
+    expect(html).toContain("Audio FLAC");
+    expect(html).toMatch(/#44aa66.*✓/);
   });
 
   it("shows '—' for audio FLAC when hasCachedAudio is false", () => {
     const html = buildDetailsOverlayHTML(makeData({ hasCachedAudio: false }));
-    expect(html).toContain("—");
+    // Check specifically that the Audio FLAC row shows em-dash
+    expect(html).toMatch(/Audio FLAC[\s\S]*—/);
   });
 
   it("shows buffer duration in seconds when > 0", () => {
@@ -317,13 +323,15 @@ describe("Layout", () => {
     expect(html).toContain("Cache");
   });
 
-  it("renders 4 section titles (no GOP) when totalGopBlocks <= 1", () => {
+  it("renders 5 section titles (no GOP + Performance Plot) when totalGopBlocks <= 1", () => {
     const html = buildDetailsOverlayHTML(makeData({ totalGopBlocks: 1 }));
     expect(html).toContain("Video");
     expect(html).toContain("Stream");
     expect(html).toContain("Performance");
     expect(html).toContain("Cache");
-    // No GOP section
-    expect(html.match(/details-section-title/g)!.length).toBe(4);
+    expect(html).toContain("Performance Plot");
+    // No GOP section is rendered (only when totalGopBlocks > 1)
+    expect(html).not.toContain("class=\"details-section-title\">GOP");
+    expect(html.match(/details-section-title/g)!.length).toBe(5);
   });
 });

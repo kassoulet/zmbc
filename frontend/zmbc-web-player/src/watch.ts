@@ -16,6 +16,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
 import { generateThumbnailGrid, getGridCell, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
 import { markWatched } from "zmbc-web-player-shared/user-preferences";
+import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
 
 /** How many decode-time samples to keep for the rolling FPS estimate. */
 const TIMING_WINDOW = 120;
@@ -35,7 +36,8 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <button id="back" class="back-btn">← Back</button>
         <span class="logo-3d">lowres</span>
         <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
-        <span class="watch-title" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+        <span class="watch-title" id="watch-title" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+        <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
         <a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata">✏️ Edit</a>
         <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
       </header>
@@ -131,6 +133,13 @@ class WatchApp {
 
   /** Rolling window of frame decode latencies (ms). */
   private _decodeTimes: number[] = [];
+  /** Plot history: array of [gopCacheSize, bandwidthKBps, decodeMs, frameQueueLen, nextQueueLen].
+   *  Kept for the performance plot canvas. Max ~300 samples (5 min @ 1 Hz).
+   *  Bandwidth comes from `decoder.bandwidthEstimate` (accurate sliding-window
+   *  measurement, not a cache-delta heuristic). */
+  private _plotHistory: number[][] = [];
+  /** Timer handle for periodic performance plot redraw. */
+  private _perfPlotTimer: ReturnType<typeof requestAnimationFrame> | null = null;
 
   constructor(
     private decoder: Decoder,
@@ -165,11 +174,59 @@ class WatchApp {
     );
     this.updateDetailsOverlay();
 
+    // Start periodic performance monitoring (cached scrubber, plot).
+    this._startPerfMonitoring();
+
     // Mark this video as watched in user preferences.
     markWatched(this.url);
 
+    // Load .meta.json sidecar in the background (fire-and-forget).
+    this._loadSidecar();
+
     // Generate thumbnail grid in the background (fire-and-forget).
     this._generateThumbnailGrid();
+  }
+
+  /** Fetch the .meta.json sidecar and update the header with metadata. */
+  private async _loadSidecar(): Promise<void> {
+    try {
+      // Derive .meta.json URL from the .zmbc URL
+      const metaUrl = this.url.replace(/\.zmbc(?:\?.*)?$/, ".meta.json");
+      if (metaUrl === this.url) return; // URL didn't end in .zmbc
+
+      const resp = await fetch(metaUrl, {
+        signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR),
+      });
+      if (!resp.ok) return;
+
+      const meta: Record<string, unknown> = await resp.json();
+
+      // Update header title
+      const titleEl = document.getElementById("watch-title");
+      if (titleEl && meta.title && typeof meta.title === "string") {
+        titleEl.textContent = meta.title;
+        titleEl.title = meta.title;
+      }
+
+      // Show subtitle with group/platform description
+      const subtitleEl = document.getElementById("watch-subtitle");
+      if (!subtitleEl) return;
+
+      const parts: string[] = [];
+      if (meta.group && typeof meta.group === "string") parts.push(meta.group);
+      if (meta.platform && typeof meta.platform === "string") parts.push(meta.platform);
+      if (meta.type && typeof meta.type === "string") parts.push(meta.type);
+      if (meta.description && typeof meta.description === "string") {
+        parts.push(meta.description);
+      }
+
+      if (parts.length > 0) {
+        subtitleEl.textContent = parts.join(" · ");
+        subtitleEl.style.display = "";
+      }
+    } catch {
+      // Sidecar not available — fine, header stays as filename
+    }
   }
 
   private bindEvents(): void {
@@ -453,7 +510,209 @@ class WatchApp {
       cachedAudioDuration: this.audio.cachedBufferDuration,
       audioContextState: this.audio.contextState,
       audioSourceActive: this.audio.hasActiveSource,
+      gopCacheSize: this.decoder.gopCacheSize,
+      gopCacheBytes: this.decoder.gopCacheBytes,
+      prefetchQueueLen: this.decoder.prefetchQueueLength,
+      bandwidthEstimate: this.decoder.bandwidthEstimate,
     });
+
+    // Redraw the performance plot whenever the overlay is rebuilt.
+    this._drawPerfPlot();
+  }
+
+  /** Start periodic performance monitoring: collect plot samples, draw
+   *  cached scrubber regions, and redraw the performance plot canvas.
+   *  Runs at 2 Hz via setInterval to keep overhead low. */
+  private _startPerfMonitoring(): void {
+    // Collect first sample immediately.
+    this._collectPlotSample();
+
+    // Schedule periodic sampling and redraws at 2 Hz.
+    // Uses setInterval instead of requestAnimationFrame because these
+    // operations require layout queries (getBoundingClientRect) and
+    // canvas redraws that don't need to sync with the display refresh.
+    this._perfPlotTimer = window.setInterval(() => {
+      if (!this.header) return;
+      this._collectPlotSample();
+      this._drawCachedScrubber();
+      this._drawPerfPlot();
+    }, 500);
+  }
+
+  /** Collect a performance data sample and push to plot history.
+   *  Bandwidth comes from `decoder.bandwidthEstimate` which tracks
+   *  actual Range-request completed bytes over a 2-second sliding
+   *  window — not a heuristic based on GOP cache delta. */
+  private _collectPlotSample(): void {
+    if (!this.decoder.streaming) return;
+
+    const decodeMs = this._decodeTimes.length > 0
+      ? this._decodeTimes[this._decodeTimes.length - 1]
+      : 0;
+
+    this._plotHistory.push([
+      this.decoder.gopCacheSize,
+      this.decoder.bandwidthEstimate / 1024, // KB/s
+      decodeMs,
+      this.decoder.frameQueueLength,
+      this.decoder.nextQueueLength,
+    ]);
+
+    // Keep max ~300 samples (5 min @ 1 Hz, 2.5 min @ 2 Hz).
+    if (this._plotHistory.length > 300) {
+      this._plotHistory.shift();
+    }
+  }
+
+  /** Draw cached GOP regions on the scrubber track as colored segments.
+   *  Creates or reuses a background canvas element inside the scrubber wrapper.
+   *  The canvas sits behind the native range input and gets drawn with
+   *  accent-colored bars where GOP blocks are cached in the raw-buffer. */
+  private _drawCachedScrubber(): void {
+    if (!this.decoder.streaming || !this.header) return;
+
+    const wrapper = document.getElementById("scrubber-wrapper");
+    if (!wrapper) return;
+
+    // Find or create the cache-overlay canvas.
+    let overlay = wrapper.querySelector(".scrubber-cache-overlay") as HTMLCanvasElement | null;
+    if (!overlay) {
+      overlay = document.createElement("canvas");
+      overlay.className = "scrubber-cache-overlay";
+      overlay.style.position = "absolute";
+      overlay.style.top = "50%";
+      overlay.style.left = "0";
+      overlay.style.right = "0";
+      overlay.style.height = "4px";
+      overlay.style.transform = "translateY(-50%)";
+      overlay.style.pointerEvents = "none";
+      overlay.style.zIndex = "1";
+      overlay.style.borderRadius = "2px";
+      wrapper.insertBefore(overlay, wrapper.firstChild);
+    }
+
+    const rect = wrapper.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width));
+    const h = 4;
+    if (overlay.width !== w || overlay.height !== h) {
+      overlay.width = w;
+      overlay.height = h;
+    }
+
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+
+    // Clear.
+    ctx.clearRect(0, 0, w, h);
+
+    const ranges = this.decoder.cachedBlockRanges;
+    if (ranges.length === 0) return;
+
+    const totalBlocks = this.decoder.totalGopBlocks;
+    if (totalBlocks <= 0) return;
+
+    // Draw a thin accent bar for each cached GOP block.
+    ctx.fillStyle = "rgba(212, 148, 58, 0.6)";
+    for (const r of ranges) {
+      const x = (r.blockIndex / totalBlocks) * w;
+      const bw = Math.max(2, w / totalBlocks);
+      ctx.fillRect(Math.round(x), 0, Math.round(bw), h);
+    }
+
+    // Highlight the currently-active GOP block.
+    const curBlock = this.decoder.currentGopBlock;
+    ctx.fillStyle = "rgba(212, 148, 58, 0.9)";
+    const cx = (curBlock / totalBlocks) * w;
+    const cbw2 = Math.max(2, w / totalBlocks);
+    ctx.fillRect(Math.round(cx), 0, Math.round(cbw2), h);
+  }
+
+  /** Draw the performance plot on the perf-plot canvas in the details overlay.
+   *  Shows three metrics over time: GOP cache size (green area), bandwidth
+   *  (blue line), and decode time (orange line). */
+  private _drawPerfPlot(): void {
+    const canvas = document.getElementById("perf-plot-canvas") as HTMLCanvasElement | null;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    const data = this._plotHistory;
+    if (data.length < 2) {
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "rgba(255,255,255,0.15)";
+      ctx.font = "10px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("Collecting data…", w / 2, h / 2 + 3);
+      return;
+    }
+
+    ctx.clearRect(0, 0, w, h);
+
+    // Compute max values for normalization.
+    let maxCache = 0;
+    let maxBW = 0;
+    let maxDecode = 0;
+    for (const s of data) {
+      if (s[0] > maxCache) maxCache = s[0];
+      if (s[1] > maxBW) maxBW = s[1];
+      if (s[2] > maxDecode) maxDecode = s[2];
+    }
+    if (maxCache === 0) maxCache = 1;
+    if (maxBW === 0) maxBW = 1;
+    if (maxDecode === 0) maxDecode = 1;
+
+    const plotW = w - 2;
+    const plotH = h - 2;
+    const pad = 1;
+
+    // ── Cache size (green area) ──
+    ctx.beginPath();
+    ctx.moveTo(pad, pad + plotH);
+    for (let i = 0; i < data.length; i++) {
+      const x = pad + (i / (data.length - 1)) * plotW;
+      const y = pad + plotH - (data[i][0] / maxCache) * plotH;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(pad + plotW, pad + plotH);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(68, 170, 102, 0.15)";
+    ctx.fill();
+
+    // ── Bandwidth (blue line) ──
+    ctx.beginPath();
+    for (let i = 0; i < data.length; i++) {
+      const x = pad + (i / (data.length - 1)) * plotW;
+      const y = pad + plotH - (data[i][1] / maxBW) * plotH;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = "rgba(110, 190, 240, 0.8)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // ── Decode time (orange line) ──
+    ctx.beginPath();
+    for (let i = 0; i < data.length; i++) {
+      const x = pad + (i / (data.length - 1)) * plotW;
+      const y = pad + plotH - (data[i][2] / maxDecode) * plotH;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = "rgba(212, 148, 58, 0.8)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // ── Labels ──
+    ctx.fillStyle = "rgba(255,255,255,0.2)";
+    ctx.font = "8px monospace";
+    ctx.textAlign = "left";
+    ctx.fillText(`cache:${maxCache}`, 2, 8);
+    ctx.textAlign = "right";
+    ctx.fillText(`bw:${maxBW.toFixed(0)}K`, w - 2, 8);
+    ctx.textAlign = "left";
+    ctx.fillText(`dec:${maxDecode.toFixed(0)}ms`, 2, h - 2);
   }
 
   /** Generate the thumbnail grid in the background. */
@@ -474,6 +733,10 @@ class WatchApp {
   destroy(): void {
     this.playing = false;
     cancelAnimationFrame(this.animId);
+    if (this._perfPlotTimer !== null) {
+      clearInterval(this._perfPlotTimer);
+      this._perfPlotTimer = null;
+    }
     this.audio.close();
     this._thumbGrid = null;
     if (this._previewTimer) {
@@ -514,6 +777,12 @@ class WatchApp {
         const gopStart = this.decoder.lastAudioStartFrame;
         const offset = gopAudioOffset(index, gopStart, this.header!);
         this.audio.play(audio, offset);
+      }
+      // Refresh the prefetch pipeline during playback to ensure the
+      // next GOP block's fetch+decode starts well before the current
+      // frame queue is exhausted. This mitigates GOP-boundary hiccups.
+      if (this.decoder.streaming) {
+        this.decoder.refreshPrefetch();
       }
     } finally {
       this._decodingFrame = false;

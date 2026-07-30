@@ -16,6 +16,7 @@
     "./shaders": "./src/shaders.ts",
     "./theme": "./src/theme.ts",
     "./colour": "./src/colour.ts",
+    "./pouet": "./src/pouet.ts",
     "./user-preferences": "./src/user-preferences.ts"
   },
   "dependencies": {

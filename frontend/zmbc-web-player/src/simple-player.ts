@@ -588,6 +588,10 @@ export class Player {
       cachedAudioDuration: this.audio.cachedBufferDuration,
       audioContextState: this.audio.contextState,
       audioSourceActive: this.audio.hasActiveSource,
+      gopCacheSize: this.decoder.gopCacheSize,
+      gopCacheBytes: this.decoder.gopCacheBytes,
+      prefetchQueueLen: this.decoder.prefetchQueueLength,
+      bandwidthEstimate: 0,
     });
   }
 

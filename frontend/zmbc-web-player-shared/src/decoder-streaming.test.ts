@@ -604,3 +604,182 @@ describe("_gopBufferOrder tracking", () => {
     expect(decoder._gopBufferOrder.includes(7)).toBe(false);
   });
 });
+
+
+// ═══════════════════════════════════════════════════════════════════════
+// Cache introspection getters (gopCacheSize, gopCacheBytes,
+// prefetchQueueLength, cachedBlockRanges, bandwidthEstimate)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("cache introspection getters", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  describe("gopCacheSize", () => {
+    it("returns 0 when _gopBuffer is empty", () => {
+      const { decoder } = createStreamingDecoder();
+      expect(decoder.gopCacheSize).toBe(0);
+    });
+
+    it("returns the correct count of cached GOP blocks", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._gopBuffer.set(3, new Uint8Array(100));
+      decoder._gopBuffer.set(7, new Uint8Array(200));
+      decoder._gopBuffer.set(12, new Uint8Array(300));
+      expect(decoder.gopCacheSize).toBe(3);
+    });
+
+    it("decreases after a cached block is consumed", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._gopBuffer.set(5, new Uint8Array(50));
+      decoder._gopBuffer.set(6, new Uint8Array(60));
+      expect(decoder.gopCacheSize).toBe(2);
+      decoder._gopBuffer.delete(5);
+      expect(decoder.gopCacheSize).toBe(1);
+    });
+  });
+
+  describe("gopCacheBytes", () => {
+    it("returns 0 when _gopBuffer is empty", () => {
+      const { decoder } = createStreamingDecoder();
+      expect(decoder.gopCacheBytes).toBe(0);
+    });
+
+    it("returns sum of all cached block byte lengths", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._gopBuffer.set(2, new Uint8Array(1024));
+      decoder._gopBuffer.set(5, new Uint8Array(2048));
+      decoder._gopBuffer.set(8, new Uint8Array(4096));
+      expect(decoder.gopCacheBytes).toBe(1024 + 2048 + 4096);
+    });
+
+    it("returns correct sum after eviction removes some blocks", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._gopBuffer.set(0, new Uint8Array(512));
+      decoder._gopBuffer.set(1, new Uint8Array(1024));
+      decoder._gopBuffer.set(2, new Uint8Array(2048));
+      expect(decoder.gopCacheBytes).toBe(512 + 1024 + 2048);
+      decoder._gopBuffer.delete(1);
+      expect(decoder.gopCacheBytes).toBe(512 + 2048);
+    });
+
+    it("handles single block correctly", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._gopBuffer.set(42, new Uint8Array(7777));
+      expect(decoder.gopCacheBytes).toBe(7777);
+    });
+  });
+
+  describe("prefetchQueueLength", () => {
+    it("returns 0 when _prefetchQueue is empty", () => {
+      const { decoder } = createStreamingDecoder();
+      expect(decoder.prefetchQueueLength).toBe(0);
+    });
+
+    it("returns the number of in-flight prefetch entries", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._prefetchQueue = [
+        { index: 3, bytes: Promise.resolve(new Uint8Array(1)) },
+        { index: 4, bytes: Promise.resolve(new Uint8Array(1)) },
+        { index: 5, bytes: Promise.resolve(new Uint8Array(1)) },
+      ];
+      expect(decoder.prefetchQueueLength).toBe(3);
+    });
+
+    it("decreases when a prefetch entry is consumed", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._prefetchQueue = [
+        { index: 10, bytes: Promise.resolve(new Uint8Array(1)) },
+        { index: 11, bytes: Promise.resolve(new Uint8Array(1)) },
+      ];
+      expect(decoder.prefetchQueueLength).toBe(2);
+      decoder._prefetchQueue = decoder._prefetchQueue.filter(
+        (p: any) => p.index !== 10,
+      );
+      expect(decoder.prefetchQueueLength).toBe(1);
+    });
+
+    it("reflects pipeline fill after _ensurePrefetchPipeline", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._currentBlockIndex = 0;
+      decoder._ensurePrefetchPipeline();
+      expect(decoder.prefetchQueueLength).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  describe("cachedBlockRanges", () => {
+    it("returns empty array when _gopBuffer is empty", () => {
+      const { decoder } = createStreamingDecoder();
+      expect(decoder.cachedBlockRanges).toEqual([]);
+    });
+
+    it("returns correct {blockIndex, byteLength} for all cached entries", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._gopBuffer.set(1, new Uint8Array(100));
+      decoder._gopBuffer.set(3, new Uint8Array(200));
+      decoder._gopBuffer.set(5, new Uint8Array(300));
+
+      const ranges = decoder.cachedBlockRanges;
+      expect(ranges).toHaveLength(3);
+
+      // Sort by blockIndex for deterministic order assertion.
+      const sorted = [...ranges].sort((a, b) => a.blockIndex - b.blockIndex);
+      expect(sorted[0]).toEqual({ blockIndex: 1, byteLength: 100 });
+      expect(sorted[1]).toEqual({ blockIndex: 3, byteLength: 200 });
+      expect(sorted[2]).toEqual({ blockIndex: 5, byteLength: 300 });
+    });
+
+    it("updates after block is evicted from _gopBuffer", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._gopBuffer.set(2, new Uint8Array(50));
+      decoder._gopBuffer.set(4, new Uint8Array(150));
+      expect(decoder.cachedBlockRanges).toHaveLength(2);
+
+      decoder._gopBuffer.delete(2);
+      const ranges = decoder.cachedBlockRanges;
+      expect(ranges).toHaveLength(1);
+      expect(ranges[0].blockIndex).toBe(4);
+      expect(ranges[0].byteLength).toBe(150);
+    });
+
+    it("returns fresh array each call (caller can mutate safely)", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._gopBuffer.set(0, new Uint8Array(10));
+
+      const first = decoder.cachedBlockRanges;
+      const second = decoder.cachedBlockRanges;
+
+      expect(first).not.toBe(second); // different array instances
+      expect(first).toEqual(second);   // same content
+    });
+  });
+
+  describe("bandwidthEstimate", () => {
+    it("returns 0 when no fetches have been recorded", () => {
+      const { decoder } = createStreamingDecoder();
+      expect(decoder.bandwidthEstimate).toBe(0);
+    });
+
+    it("returns positive value after _recordFetch is called", () => {
+      const { decoder } = createStreamingDecoder();
+      // Simulate a fetch of 256 KB.
+      decoder._recordFetch(256 * 1024);
+      expect(decoder.bandwidthEstimate).toBeGreaterThan(0);
+    });
+
+    it("computes bandwidth from multiple fetch samples", () => {
+      const { decoder } = createStreamingDecoder();
+      // Record two fetches of 128 KB each. Since _recordFetch uses
+      // performance.now() (not fake timers), both samples land at the
+      // same instant. The pre-window estimate spreads totalBytes
+      // across the 2-second window: (128+128)*1024 / 2 = 131072 B/s.
+      decoder._recordFetch(128 * 1024);
+      decoder._recordFetch(128 * 1024);
+      const bw = decoder.bandwidthEstimate;
+      // Should be a positive, finite number.
+      expect(bw).toBeGreaterThan(0);
+      expect(bw).toBeLessThan(Infinity);
+    });
+  });
+});

@@ -13,12 +13,12 @@
 
 import { TIMEOUT_S3_PRESIGNED } from "zmbc-web-player-shared/timeouts";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
+import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
-import { escapeHtml } from "zmbc-web-player-shared/dom";
-import { isMockAuthEnabled, requireAuth } from "./auth";
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-web-encoder";
+import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -44,6 +44,9 @@ interface UploadState {
   zstdLevel: number;
   gopSize: number;
   encoderWasmReady: boolean;
+  // ── Pouët state ──
+  pouet: PouetSearch;
+  appliedPouetId: number | null;
 }
 
 declare global {
@@ -73,9 +76,11 @@ const DEFAULT_STATE: UploadState = {
   encodedZmbcBytes: null,
   worker: null,
   compressionMode: 1,
-  zstdLevel: 19,
+  zstdLevel: 1,
   gopSize: 256,
   encoderWasmReady: false,
+  pouet: new PouetSearch(applyUploadPouet),
+  appliedPouetId: null,
 };
 
 let state: UploadState = { ...DEFAULT_STATE };
@@ -135,8 +140,17 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   // Upload button (for .zmbc files)
   document.getElementById("upload-start-btn")!.addEventListener("click", startUpload);
 
+  // Save as button (download .zmbc locally)
+  document.getElementById("upload-save-btn")!.addEventListener("click", saveAs);
+
   // Transcode button (for .avi files)
   document.getElementById("upload-transcode-btn")!.addEventListener("click", startAviTranscode);
+
+  // Download result buttons
+  document.getElementById("upload-download-btn")!.addEventListener("click", downloadZmbc);
+  document.getElementById("upload-download-meta-btn")!.addEventListener("click", downloadZmbcWithMeta);
+  document.getElementById("upload-reveal-meta-btn")!.addEventListener("click", revealMetaEditor);
+  // start-over-btn is wired to resetToIdle below (after resetToIdle is defined)
 
   // Compression toggle
   const compToggle = document.getElementById("upload-comp-toggle")!;
@@ -191,11 +205,18 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     statusEl.textContent = "Drop a .zmbc or .avi file to begin";
     document.getElementById("upload-progress-section")!.hidden = true;
     document.getElementById("upload-result-section")!.hidden = true;
-
+    // Also hide transcode result and meta section
+    const transcodeResult = document.getElementById("upload-transcode-result");
+    if (transcodeResult) transcodeResult.hidden = true;
+    const metaSection = document.getElementById("upload-meta-section");
+    if (metaSection) metaSection.style.display = "none";
   };
 
   document.getElementById("upload-change-btn")!.addEventListener("click", resetToIdle);
   document.getElementById("upload-change-btn-2")?.addEventListener("click", resetToIdle);
+
+  // Start-over from transcode result — reuse resetToIdle (defined above)
+  document.getElementById("upload-start-over-btn")!.addEventListener("click", resetToIdle);
 
   // Open actions
   document.getElementById("upload-open-watch")!.addEventListener("click", () => {
@@ -240,9 +261,9 @@ const TEMPLATE = `
     <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
   </header>
 
-  <div class="upload-content">
+  <div class="upload-content" id="upload-content">
     <div class="upload-tagline">
-      Upload your .zmbc or .avi captures to the demoscene gallery.
+      Upload your .zmbc or .avi captures to lowres.stream.
     </div>
 
     <!-- ── Drop Zone ── -->
@@ -258,6 +279,7 @@ const TEMPLATE = `
         </div>
         <p class="upload-drop-text">Drop a .zmbc or .avi file here</p>
         <p class="upload-drop-hint">or click to browse</p>
+        <p class="upload-drop-types">Supported: .zmbc &amp; .avi — <span class="avi-note">AVI files are transcoded to .zmbc</span></p>
         <input type="file" id="upload-file-input" accept=".zmbc,.avi" class="file-input"
                aria-label="Choose a .zmbc or .avi file to upload" />
       </div>
@@ -278,8 +300,8 @@ const TEMPLATE = `
       <div class="setting-row" id="upload-zstd-level-row">
         <label class="setting-label" for="upload-zstd-level">Zstd level</label>
         <div class="range-group">
-          <input type="range" id="upload-zstd-level" class="setting-range" min="1" max="22" value="19" />
-          <span class="range-value" id="upload-zstd-level-val">19</span>
+          <input type="range" id="upload-zstd-level" class="setting-range" min="1" max="22" value="1" />
+          <span class="range-value" id="upload-zstd-level-val">1</span>
         </div>
       </div>
       <div class="setting-row">
@@ -293,24 +315,174 @@ const TEMPLATE = `
 
 
 
-    <!-- ── File Info ── -->
-    <div id="upload-file-info" class="upload-file-info" hidden>
+    <!-- ── File Info ── -->      <div id="upload-file-info" class="upload-file-info" hidden>
       <div class="upload-file-info-header">
         <span class="upload-file-info-name" id="upload-file-name"></span>
         <span class="upload-file-info-size" id="upload-file-size"></span>
       </div>
       <div class="upload-file-info-grid" id="upload-file-info-grid"></div>
+
+      <!-- ── Metadata Editor ── -->
+      <div id="upload-meta-section" class="upload-meta-section" style="display:none">
+        <div class="studio-layout">
+          <div class="studio-col studio-col-main">
+
+            <!-- Pouët Search -->
+            <section class="studio-card">
+              <div class="studio-card-header">
+                <span>🔍</span>
+                <span class="fw-semibold">Pouët Production Lookup</span>
+              </div>
+              <div class="studio-card-body">
+                <div class="pouet-search-row">
+                  <input type="text" id="pouet-search-input" class="studio-input"
+                         placeholder="Search Pouët by production name…"
+                         aria-label="Search Pouët" />
+                  <button id="pouet-search-btn" class="studio-btn studio-btn-primary">Search</button>
+                </div>
+                <div class="pouet-id-row">
+                  <label class="studio-label-sm">Or enter Pouët ID:</label>
+                  <div class="pouet-id-group">
+                    <span class="pouet-id-prefix">#</span>
+                    <input type="number" id="pouet-id-input" class="studio-input studio-input-sm"
+                           placeholder="e.g. 26623" min="1" />
+                    <button id="pouet-id-fetch-btn" class="studio-btn studio-btn-outline">Fetch</button>
+                  </div>
+                </div>
+                <div id="pouet-status" class="pouet-status"></div>
+                <div id="pouet-results" class="pouet-results"></div>
+              </div>
+            </section>
+
+            <!-- Basic Metadata -->
+            <section class="studio-card">
+              <div class="studio-card-header">
+                <span>🏷️</span>
+                <span class="fw-semibold">Basic Metadata</span>
+              </div>
+              <div class="studio-card-body">
+                <div class="studio-field">
+                  <label for="meta-title" class="studio-label">Title</label>
+                  <input type="text" id="meta-title" class="studio-input" placeholder="Production title" required />
+                </div>
+                <div class="studio-row">
+                  <div class="studio-field">
+                    <label for="meta-description" class="studio-label">Description / Type</label>
+                    <input type="text" id="meta-description" class="studio-input" placeholder="e.g. demo, 64k, intro" />
+                  </div>
+                  <div class="studio-field">
+                    <label for="meta-type" class="studio-label">Category</label>
+                    <select id="meta-type" class="studio-select">
+                      <option value="">—</option>
+                      <option value="demo">Demo</option>
+                      <option value="64k">64k Intro</option>
+                      <option value="4k">4k Intro</option>
+                      <option value="intro">Intro</option>
+                      <option value="128k">128k</option>
+                      <option value="invitation">Invitation</option>
+                      <option value="music">Music</option>
+                      <option value="bbstro">BBStro</option>
+                      <option value="c64demo">C64 Demo</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="studio-row">
+                  <div class="studio-field">
+                    <label for="meta-group" class="studio-label">Group / Author</label>
+                    <input type="text" id="meta-group" class="studio-input" placeholder="Production group" />
+                  </div>
+                  <div class="studio-field">
+                    <label for="meta-platform" class="studio-label">Platform</label>
+                    <input type="text" id="meta-platform" class="studio-input" placeholder="e.g. MS-DOS, Amiga, C64" />
+                  </div>
+                  <div class="studio-field">
+                    <label class="studio-label">Visibility</label>
+                    <div class="visibility-selector" id="visibility-selector">
+                      <label class="visibility-option" data-value="public">
+                        <input type="radio" name="meta-visibility" value="public" checked />
+                        <span class="vis-icon">🌐</span>
+                        <div class="vis-info">
+                          <span class="vis-label">Public</span>
+                          <span class="vis-desc">Shown to everyone on the browse page</span>
+                        </div>
+                      </label>
+                      <label class="visibility-option" data-value="unlisted">
+                        <input type="radio" name="meta-visibility" value="unlisted" />
+                        <span class="vis-icon">🔗</span>
+                        <div class="vis-info">
+                          <span class="vis-label">Unlisted</span>
+                          <span class="vis-desc">Hidden from browse, accessible via direct link</span>
+                        </div>
+                      </label>
+                      <label class="visibility-option" data-value="private">
+                        <input type="radio" name="meta-visibility" value="private" />
+                        <span class="vis-icon">🔒</span>
+                        <div class="vis-info">
+                          <span class="vis-label">Private</span>
+                          <span class="vis-desc">Hidden everywhere (requires direct URL access)</span>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Release Details -->
+            <section class="studio-card">
+              <div class="studio-card-header">
+                <span>📅</span>
+                <span class="fw-semibold">Release Details</span>
+              </div>
+              <div class="studio-card-body">
+                <div class="studio-row">
+                  <div class="studio-field">
+                    <label for="meta-release-date" class="studio-label">Release Date</label>
+                    <input type="date" id="meta-release-date" class="studio-input" />
+                  </div>
+                  <div class="studio-field">
+                    <label for="meta-release-party" class="studio-label">Release Party</label>
+                    <input type="text" id="meta-release-party" class="studio-input" placeholder="e.g. The Gathering" />
+                  </div>
+                </div>
+                <div class="studio-row">
+                  <div class="studio-field">
+                    <label for="meta-compo" class="studio-label">Competition</label>
+                    <input type="text" id="meta-compo" class="studio-input" placeholder="Compo name" />
+                  </div>
+                  <div class="studio-row studio-row-narrow">
+                    <div class="studio-field">
+                      <label for="meta-ranked" class="studio-label">Rank</label>
+                      <input type="number" id="meta-ranked" class="studio-input" min="1" placeholder="e.g. 1" />
+                    </div>
+                    <div class="studio-field">
+                      <label for="meta-popularity" class="studio-label">Popularity ⭐</label>
+                      <input type="number" id="meta-popularity" class="studio-input" min="0" max="10" step="0.1" placeholder="0–10" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+          </div>
+        </div>
+      </div>
+
       <div id="upload-actions" class="upload-actions">
         <button id="upload-start-btn" class="upload-btn upload-btn-primary" disabled>
           <span class="upload-btn-icon">⬆</span>
-          <span class="upload-btn-text">Upload</span>
+          <span class="upload-btn-text">Upload to lowres</span>
+        </button>
+        <button id="upload-save-btn" class="upload-btn upload-btn-outline" hidden>
+          <span class="upload-btn-icon">💾</span>
+          <span class="upload-btn-text">Save as</span>
         </button>
         <button id="upload-transcode-btn" class="upload-btn upload-btn-accent" hidden>
           <span class="upload-btn-icon">⚡</span>
-          <span class="upload-btn-text">Transcode &amp; Upload</span>
+          <span class="upload-btn-text">Transcode</span>
         </button>
         <button id="upload-change-btn" class="upload-btn upload-btn-outline">
-          Change file
+          Cancel
         </button>
       </div>
     </div>
@@ -343,9 +515,41 @@ const TEMPLATE = `
       </div>
       <div id="upload-error-actions" class="upload-error-actions" hidden>
         <button id="upload-retry-btn" class="upload-btn upload-btn-primary">🔄 Retry</button>
-        <button id="upload-change-btn-2" class="upload-btn upload-btn-outline">Choose different file</button>
+        <button id="upload-change-btn-2" class="upload-btn upload-btn-outline">Cancel</button>
       </div>
     </div>
+
+    <!-- ── Transcode Download Result ── -->
+    <div id="upload-transcode-result" class="upload-transcode-result" hidden>
+      <div class="upload-result-card success">
+        <div class="upload-result-icon success">✓</div>
+        <div class="upload-result-body">
+          <span class="upload-result-title">Transcode complete!</span>
+          <span class="upload-result-detail" id="upload-transcode-detail"></span>
+        </div>
+      </div>
+      <div class="upload-transcode-info" id="upload-transcode-info"></div>
+      <div class="upload-transcode-actions">
+        <button id="upload-download-btn" class="upload-btn upload-btn-primary">
+          <span class="upload-btn-icon">💾</span>
+          <span class="upload-btn-text">Download .zmbc</span>
+        </button>
+        <button id="upload-download-meta-btn" class="upload-btn upload-btn-secondary">
+          <span class="upload-btn-icon">📦</span>
+          <span class="upload-btn-text">Download with metadata</span>
+        </button>
+        <button id="upload-reveal-meta-btn" class="upload-btn upload-btn-ghost">
+          <span class="upload-btn-icon">✏️</span>
+          <span class="upload-btn-text">Edit metadata</span>
+        </button>
+        <button id="upload-start-over-btn" class="upload-btn upload-btn-ghost" style="margin-top:4px">
+          Start over
+        </button>
+      </div>
+    </div>
+
+    <!-- ── Toast Notification ── -->
+    <div id="upload-toast" class="toast" role="alert" aria-live="polite"></div>
   </div>
 </div>
 `;
@@ -353,11 +557,20 @@ const TEMPLATE = `
 // ── File Handling ──────────────────────────────────────────────────────
 
 async function handleFile(file: File): Promise<void> {
+  const statusEl = document.getElementById("upload-status")!;
+
+  const ext = file.name.split(".").pop()?.toLowerCase() || "";
+
+  // Reject unsupported file types
+  if (ext !== "zmbc" && ext !== "avi") {
+    statusEl.textContent = `Unsupported file type: .${ext} — only .zmbc and .avi files are accepted.`;
+    statusEl.className = "upload-status error";
+    return;
+  }
+
   state.file = file;
   state.result = "idle";
   state.progress = 0;
-
-  const ext = file.name.split(".").pop()?.toLowerCase() || "";
 
   if (ext === "avi") {
     await handleAviFile(file);
@@ -367,7 +580,6 @@ async function handleFile(file: File): Promise<void> {
   // ── .zmbc flow ──
   state.fileType = "zmbc";
 
-  const statusEl = document.getElementById("upload-status")!;
   statusEl.textContent = "Reading file…";
 
   try {
@@ -406,6 +618,11 @@ async function handleFile(file: File): Promise<void> {
     updateFileInfo();
     updateAviSettings(false);
     updateUI();
+    showMetaSection();
+    prefillMetaTitle(file.name);
+    // Auto-search Pouët after a short delay
+    setTimeout(() => autoSearchPouet(), 800);
+    state.pouet.bindEvents();
   } catch (e: any) {
     statusEl.textContent = `Error reading file: ${e.message}`;
     statusEl.className = "upload-status error";
@@ -453,12 +670,23 @@ async function handleAviFile(file: File): Promise<void> {
     }
 
     state.aviMeta = meta;
-    statusEl.textContent = `Ready to transcode: ${file.name}`;
-    statusEl.className = "upload-status ready";
 
+    // Show file info + settings + transcode button — wait for user click
     updateAviInfo(meta);
     updateAviSettings(true);
     updateUI();
+
+    console.log("[upload] AVI parsed, waiting for user to click Transcode:", {
+      file: file.name,
+      size: `${(file.size / 1024 / 1024).toFixed(1)} MB`,
+      resolution: `${meta.width}×${meta.height}`,
+      frames: meta.frame_count,
+      fps: `${meta.fps_num}/${meta.fps_den}`,
+      audio: meta.has_audio ? `${meta.audio_channels}ch ${meta.audio_sample_rate}Hz` : "none",
+    });
+
+    statusEl.textContent = `AVI parsed: ${file.name} (${meta.width}×${meta.height}, ${meta.frame_count} frames) — click Transcode to encode`;
+    statusEl.className = "upload-status ready";
   } catch (e: any) {
     statusEl.textContent = `Error reading AVI: ${e.message}`;
     statusEl.className = "upload-status error";
@@ -566,17 +794,6 @@ function updateFileInfo(): void {
 
 function startAviTranscode(): void {
   if (!state.bytes || !state.aviMeta || state.encoding || state.uploading) return;
-  // Auth gate: require sign-in before transcode
-  if (isMockAuthEnabled()) {
-    requireAuth(
-      document.getElementById("upload-content") || document.body,
-      "transcode AVI files",
-    ).then((allowed) => {
-      if (!allowed) return;
-      doTranscode();
-    });
-    return;
-  }
   doTranscode();
 }
 
@@ -584,7 +801,9 @@ function doTranscode(): void {
   if (!state.bytes || !state.aviMeta || state.encoding || state.uploading) return;
 
   const meta = state.aviMeta;
-  console.log("[upload] Starting AVI transcode", {
+  const startTime = performance.now();
+  const t = () => ((performance.now() - startTime) / 1000).toFixed(1);
+  console.log(`[upload] [0.0s] Starting AVI transcode`, {
     file: state.file?.name,
     size: state.file ? `${(state.file.size / 1024 / 1024).toFixed(1)} MB` : "?",
     resolution: `${meta.width}×${meta.height}`,
@@ -593,7 +812,6 @@ function doTranscode(): void {
     compression: state.compressionMode === 1 ? "zstd" : "zlib",
     zstdLevel: state.zstdLevel,
     gopSize: state.gopSize,
-
   });
 
   state.encoding = true;
@@ -602,7 +820,6 @@ function doTranscode(): void {
   const settingsEl = document.getElementById("upload-avi-settings")!;
   const progressSection = document.getElementById("upload-progress-section")!;
   const actions = document.getElementById("upload-actions")!;
-  const modeSection = document.getElementById("upload-mode-section")!;
   const dropZone = document.getElementById("upload-drop-zone")!;
   const transcodeBtn = document.getElementById("upload-transcode-btn") as HTMLButtonElement;
   const changeBtn = document.getElementById("upload-change-btn") as HTMLButtonElement;
@@ -613,7 +830,6 @@ function doTranscode(): void {
   dropZone.classList.add("uploading");
   transcodeBtn.disabled = true;
   changeBtn.disabled = true;
-  modeSection.classList.add("dimmed");
 
   const progressFill = document.getElementById("upload-progress-fill")!;
   const progressText = document.getElementById("upload-progress-text")!;
@@ -628,46 +844,62 @@ function doTranscode(): void {
   const seconds = meta.frame_count / fps;
   progressDetail.textContent = `${meta.frame_count.toLocaleString()} frames · ${seconds.toFixed(1)}s · ${meta.width}×${meta.height}`;
 
+  console.log(`[upload] [${t()}s] Creating Web Worker…`);
   const worker = new Worker(
     new URL("./encode-worker.ts", import.meta.url),
     { type: "module" },
   );
   state.worker = worker;
 
+  let _progressStartLogged = false;
+  let _lastLoggedPct = -1;
+
   worker.onmessage = (e) => {
     const msg = e.data;
     switch (msg.type) {
       case "progress":
+        if (!_progressStartLogged) {
+          _progressStartLogged = true;
+          console.log(`[upload] [${t()}s] First progress message received from worker: ${Math.round(msg.progress * 100)}%`);
+        }
         progressFill.classList.remove("progress-indeterminate");
         const pct = Math.round(msg.progress * 100);
         state.encodeProgress = msg.progress;
         progressFill.style.width = `${pct}%`;
         progressPct.textContent = `${pct}%`;
         progressText.textContent = `Transcoding… ${pct}%`;
-        // Log at milestones to avoid noise (every 10%, plus first/last)
-        if (pct === 0 || pct === 100 || pct % 10 === 0) {
-          console.log(`[upload] Transcode progress: ${pct}%`);
+        // Log at milestones (every 10% plus first/last)
+        if (pct >= _lastLoggedPct + 10 || pct === 0 || pct === 100) {
+          _lastLoggedPct = pct - (pct % 10);
+          console.log(`[upload] [${t()}s] Transcode progress: ${pct}%`);
         }
         break;
 
       case "result":
-        console.log("[upload] Transcode result received from worker");
+        const resultKb = msg.zmbcBytes ? (msg.zmbcBytes.length / 1024).toFixed(0) : "?";
+        console.log(`[upload] [${t()}s] Transcode result received — ${(msg.zmbcBytes?.length || 0).toLocaleString()} bytes (${resultKb} KB)`);
         finishAviTranscode(msg.zmbcBytes as Uint8Array);
         break;
 
       case "error":
-        console.error("[upload] Transcode error from worker:", msg.message);
+        console.error(`[upload] [${t()}s] Transcode error from worker:`, msg.message);
         failAviTranscode(msg.message);
         break;
     }
   };
 
   worker.onerror = (err) => {
-    console.error("[upload] Worker error event:", err.message || "Unknown");
+    console.error(`[upload] [${t()}s] Worker error event:`, err.message || "Unknown");
     failAviTranscode(err.message || "Worker error");
   };
 
+  worker.onmessageerror = (err) => {
+    console.error(`[upload] [${t()}s] Worker messageerror:`, err);
+  };
+
   progressText.textContent = "Encoding…";
+
+  console.log(`[upload] [${t()}s] Posting message to worker (aviBytes=${(state.bytes?.length || 0).toLocaleString()} bytes, compressionMode=${state.compressionMode}, zstdLevel=${state.zstdLevel}, gopSize=${state.gopSize})`);
 
   worker.postMessage({
     type: "encode",
@@ -677,7 +909,7 @@ function doTranscode(): void {
     gopSize: state.gopSize,
   });
 
-  console.log("[upload] Worker posted — waiting for response…");
+  console.log(`[upload] [${t()}s] Worker posted — waiting for response…`);
 }
 
 function finishAviTranscode(zmbcBytes: Uint8Array): void {
@@ -687,39 +919,33 @@ function finishAviTranscode(zmbcBytes: Uint8Array): void {
   state.encodedZmbcBytes = zmbcBytes;
 
   const kbSize = (zmbcBytes.length / 1024).toFixed(0);
-  console.log(`[upload] Transcode complete: ${kbSize} KB — starting upload phase`);
+  console.log(`[upload] Transcode complete: ${kbSize} KB`);
 
-  // Check if the user navigated away while encoding was in progress
+  // Check if user navigated away
   const container = document.querySelector(".upload-page");
   const abortSignal = (container as any)?.__uploadAbort?.signal;
-  if (abortSignal?.aborted) {
-    console.log("[upload] Aborted after transcode, skipping upload");
-    return;
-  }
+  if (abortSignal?.aborted) return;
 
   const progressFill = document.getElementById("upload-progress-fill");
   const progressText = document.getElementById("upload-progress-text");
   const progressPct = document.getElementById("upload-progress-pct");
 
-  if (!progressFill || !progressText || !progressPct) {
-    console.log("[upload] DOM gone after transcode, skipping upload");
-    return; // DOM gone
-  }
+  if (!progressFill || !progressText || !progressPct) return;
 
   progressFill.classList.remove("progress-indeterminate");
   progressFill.style.width = "100%";
   progressPct.textContent = "100%";
-  progressText.textContent = "Transcode complete! Starting upload…";
+  progressText.textContent = "Transcode complete!";
 
-  // Auto-start upload with the encoded .zmbc bytes
   const baseName = (state.file?.name || "untitled").replace(/\.avi$/i, "");
   const zmbcFileName = `${baseName}.zmbc`;
 
   // Replace state with the encoded .zmbc
   state.fileType = "zmbc";
   state.bytes = zmbcBytes;
+  state.file = new File([zmbcBytes as BlobPart], zmbcFileName, { type: "application/octet-stream" });
 
-  // Re-read header from encoded bytes
+  // Re-read header from encoded bytes (async, best-effort)
   (async () => {
     try {
       if (abortSignal?.aborted) return;
@@ -746,20 +972,10 @@ function finishAviTranscode(zmbcBytes: Uint8Array): void {
     }
 
     if (abortSignal?.aborted) return;
-
-    // Now start the upload with the encoded .zmbc bytes
-    // Check DOM still exists before proceeding
     if (!document.getElementById("upload-progress-section")) return;
 
-    const originalFile = state.file;
-    state.file = new File([zmbcBytes as BlobPart], zmbcFileName, { type: "application/octet-stream" });
-
-    await startUpload();
-
-    // Restore original file reference for display
-    if (!state.mediaUrl && originalFile) {
-      state.file = originalFile;
-    }
+    // Show the download result card
+    showTranscodeResult(zmbcBytes, zmbcFileName, abortSignal);
   })();
 }
 
@@ -788,15 +1004,6 @@ function failAviTranscode(message: string): void {
 
 async function startUpload(): Promise<void> {
   if (!state.bytes || !state.file || state.uploading) return;
-  // Auth gate: require sign-in before upload
-  if (isMockAuthEnabled()) {
-    const allowed = await requireAuth(
-      document.getElementById("upload-content") || document.body,
-      "upload files",
-    );
-    if (!allowed) return;
-  }
-
   state.uploading = true;
   state.progress = 0;
   state.result = "idle";
@@ -855,7 +1062,7 @@ async function uploadToS3(): Promise<void> {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        filename: fileName,
+        filename: sanitizeFilename(fileName),
         fileSize,
         contentType: getUploadHeaders(fileName).contentType,
         cacheControl: getUploadHeaders(fileName).cacheControl,
@@ -953,16 +1160,58 @@ async function uploadToS3(): Promise<void> {
 
   updateProgress(1.0, "Upload complete!");
 
-  // Compute the media URL for redirecting to studio
+  // Compute the media URL from the backend's returned objectKey
+  // (single source of truth — backend sanitizes the filename for S3)
   const cdnBase = (window.ZMBC_CDN_BASE_URL || "").replace(/\/+$/, "");
-  const objectKey = `lowres-stream/${state.file!.name}`;
+  const objectKey = presignedFields["key"] || `lowres-stream/${sanitizeFilename(state.file!.name)}`;
   state.mediaUrl = cdnBase ? `${cdnBase}/${objectKey}` : `/${objectKey}`;
   console.log("[upload] Media URL:", state.mediaUrl);
+
+  // Upload .meta.json after the .zmbc succeeds
+  updateProgress(0.96, "Uploading metadata…");
+  try {
+    await uploadMetaSidecar();
+    console.log("[upload] .meta.json uploaded");
+  } catch (metaErr: any) {
+    console.warn("[upload] .meta.json upload failed (non-fatal):", metaErr.message);
+  }
+
+  updateProgress(1.0, "All done!");
+
+  // Show a temporary toast notification
+  showNotification(`✅ Uploaded — ${state.file!.name} sent to media server`);
 
   // After S3 upload success, auto-redirect to studio for metadata editing
   setTimeout(() => {
     navigate(`/studio?url=${encodeURIComponent(state.mediaUrl!)}`);
   }, 1800);
+}
+
+// ── Toast Notification ────────────────────────────────────────────────
+
+let _uploadToastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function showNotification(message: string): void {
+  const toast = document.getElementById("upload-toast");
+  if (!toast) return;
+
+  if (_uploadToastTimer) {
+    clearTimeout(_uploadToastTimer);
+    _uploadToastTimer = null;
+  }
+
+  toast.classList.remove("toast-visible");
+  toast.textContent = message;
+
+  // Force reflow so the class removal takes effect before adding it back
+  void toast.offsetWidth;
+
+  toast.classList.add("toast-visible");
+
+  _uploadToastTimer = setTimeout(() => {
+    toast.classList.remove("toast-visible");
+    _uploadToastTimer = null;
+  }, 3500);
 }
 
 // ── Progress Updates ───────────────────────────────────────────────────
@@ -1021,6 +1270,7 @@ function updateUI(): void {
   const fileInfo = document.getElementById("upload-file-info")!;
   const actions = document.getElementById("upload-actions")!;
   const startBtn = document.getElementById("upload-start-btn") as HTMLButtonElement;
+  const saveBtn = document.getElementById("upload-save-btn") as HTMLButtonElement;
   const transcodeBtn = document.getElementById("upload-transcode-btn") as HTMLButtonElement;
   const dropZone = document.getElementById("upload-drop-zone")!;
 
@@ -1035,17 +1285,372 @@ function updateUI(): void {
 
   // Show/hide appropriate action buttons based on file type
   const isAvi = state.fileType === "avi";
-  startBtn.hidden = isAvi;
+  const isZmbc = state.fileType === "zmbc";
+
+  startBtn.hidden = !isZmbc;
+  saveBtn.hidden = !isZmbc;
   transcodeBtn.hidden = !isAvi;
   actions.hidden = false;
 
   startBtn.disabled = state.uploading || state.encoding;
+  saveBtn.disabled = state.uploading || state.encoding;
   transcodeBtn.disabled = state.uploading || state.encoding || !state.encoderWasmReady;
 
   updateCompressionUI();
 }
 
+// ── Pouët Apply (upload-specific) ─────────────────────────────────────
+
+function applyUploadPouet(candidate: PouetCandidate): void {
+  const m = candidate.meta;
+  state.appliedPouetId = m.pouet_id;
+  const getVal = (id: string): string =>
+    (document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null)?.value || "";
+
+  const setVal = (id: string, val: string): void => {
+    const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+    if (el) el.value = val;
+  };
+
+  setVal("meta-title", m.title || getVal("meta-title"));
+  setVal("meta-description", m.type || getVal("meta-description"));
+  setVal("meta-type", m.type || getVal("meta-type"));
+  setVal("meta-group", m.author || (m.groups?.[0]) || getVal("meta-group"));
+  setVal("meta-platform", m.platforms?.[0] || getVal("meta-platform"));
+  setVal("meta-release-date", m.release_date || getVal("meta-release-date"));
+  setVal("meta-release-party", m.release_party || getVal("meta-release-party"));
+  setVal("meta-compo", m.compo || getVal("meta-compo"));
+  if (m.ranked != null) setVal("meta-ranked", String(m.ranked));
+  if (m.popularity != null) setVal("meta-popularity", String(m.popularity));
+
+  document.getElementById("meta-title")?.scrollIntoView({ behavior: "smooth" });
+  document.getElementById("meta-title")?.focus();
+}
+
+// ── Metadata Helpers ─────────────────────────────────────────────────
+
+/** Show the metadata form and pre-fill title from filename. */
+function showMetaSection(): void {
+  const metaSection = document.getElementById("upload-meta-section");
+  if (metaSection) metaSection.style.display = "block";
+}
+
+function autoSearchPouet(): void {
+  const titleEl = document.getElementById("meta-title") as HTMLInputElement | null;
+  if (!titleEl || !titleEl.value.trim()) return;
+  const searchInput = document.getElementById("pouet-search-input") as HTMLInputElement | null;
+  if (!searchInput) return;
+  searchInput.value = titleEl.value.trim();
+  state.pouet.search(searchInput.value);
+}
+
+function prefillMetaTitle(filename: string): void {
+  const titleEl = document.getElementById("meta-title") as HTMLInputElement | null;
+  if (!titleEl || titleEl.value) return; // Don't overwrite if already set
+  const title = filename
+    .replace(/\.(zmbc|avi)$/i, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim();
+  titleEl.value = title;
+}
+
+/** Build .meta.json payload from the upload metadata form. */
+function buildMetaPayload(): Record<string, unknown> {
+  const getVal = (id: string): string =>
+    (document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null)?.value || "";
+
+  const payload: Record<string, unknown> = {
+    title: getVal("meta-title") || state.file?.name?.replace(/\.(zmbc|avi)$/i, "") || "Untitled",
+  };
+
+  const desc = getVal("meta-description");
+  if (desc) payload.description = desc;
+
+  const group = getVal("meta-group");
+  if (group) payload.group = group;
+
+  const platform = getVal("meta-platform");
+  if (platform) payload.platform = platform;
+
+  const type = getVal("meta-type");
+  if (type) payload.type = type;
+
+  // Visibility
+  const visRadio = document.querySelector(
+    '#visibility-selector input[name="meta-visibility"]:checked'
+  ) as HTMLInputElement | null;
+  if (visRadio?.value) payload.visibility = visRadio.value;
+
+  // Release details
+  const releaseDate = getVal("meta-release-date");
+  if (releaseDate) payload.releaseDate = releaseDate;
+
+  const releaseParty = getVal("meta-release-party");
+  if (releaseParty) payload.releaseParty = releaseParty;
+
+  const compo = getVal("meta-compo");
+  if (compo) payload.compo = compo;
+
+  const ranked = getVal("meta-ranked");
+  if (ranked) payload.ranked = parseInt(ranked, 10);
+
+  const popularity = getVal("meta-popularity");
+  if (popularity) payload.popularity = parseFloat(popularity);
+
+  // Pouët ID from state (set by applyPouetCandidate)
+  if (state.appliedPouetId != null) {
+    payload.pouet_id = state.appliedPouetId;
+  }
+
+  return payload;
+}
+
+/** Upload .meta.json sidecar to S3 alongside the .zmbc file. */
+async function uploadMetaSidecar(): Promise<void> {
+  const uploadUrl = window.ZMBC_S3_UPLOAD_URL;
+  if (!uploadUrl) {
+    throw new Error("S3 upload URL not configured");
+  }
+
+  const payload = buildMetaPayload();
+  const json = JSON.stringify(payload, null, 2);
+  const blob = new Blob([json], { type: "application/json" });
+  const metaFilename = (state.file?.name || "video.zmbc").replace(/\.zmbc$/i, ".meta.json");
+
+  // 1. Fetch presigned POST details
+  const resp = await fetch(uploadUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      filename: metaFilename,
+      fileSize: blob.size,
+      contentType: "application/json",
+      cacheControl: "public, max-age=86400, stale-while-revalidate=3600",
+    }),
+    signal: AbortSignal.timeout(TIMEOUT_S3_PRESIGNED),
+  });
+
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => "");
+    throw new Error(`Presigned POST for .meta.json failed (HTTP ${resp.status}): ${text}`);
+  }
+
+  const data = await resp.json();
+  const presignedUrl = data.url || data.presigned_url || uploadUrl;
+  const presignedFields: Record<string, string> = data.fields || {};
+
+  // 2. Upload via XHR
+  const formData = new FormData();
+  for (const [key, value] of Object.entries(presignedFields)) {
+    formData.append(key, value);
+  }
+  formData.append("Content-Type", "application/json");
+  formData.append("Cache-Control", "public, max-age=86400, stale-while-revalidate=3600");
+  formData.append("file", blob, metaFilename);
+
+  await new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", presignedUrl, true);
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else reject(new Error(`Meta upload failed (HTTP ${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error("Network error during meta upload"));
+    xhr.ontimeout = () => reject(new Error("Meta upload timed out"));
+    xhr.timeout = 30000;
+    xhr.send(formData);
+  });
+}
+
+// ── Transcode Result (Download-only mode, ) ─────────────────────
+
+/** Show the transcode download result card after AVI encoding completes. */
+function showTranscodeResult(
+  zmbcBytes: Uint8Array,
+  zmbcFileName: string,
+  abortSignal?: AbortSignal,
+): void {
+  // Hide progress, show result card
+  const progressSection = document.getElementById("upload-progress-section");
+  const transcodeResult = document.getElementById("upload-transcode-result");
+  if (!progressSection || !transcodeResult) return;
+
+  progressSection.hidden = true;
+  transcodeResult.hidden = false;
+
+  // Re-read header from encoded bytes (already done in finishAviTranscode)
+  // Populate the info grid
+  const infoEl = document.getElementById("upload-transcode-info");
+  if (infoEl) {
+    const h = state.header;
+    const rows: { label: string; value: string }[] = [];
+    rows.push({ label: "Format", value: ".zmbc" });
+    rows.push({ label: "Size", value: formatSize(zmbcBytes.length) });
+    if (h) {
+      rows.push({ label: "Resolution", value: `${h.width} × ${h.height}` });
+      rows.push({ label: "Frames", value: state.frameCount.toLocaleString() });
+      const fps = h.framerate_num / h.framerate_den;
+      rows.push({ label: "Framerate", value: `${h.framerate_num}/${h.framerate_den} (${fps.toFixed(4)} Hz)` });
+    } else {
+      rows.push({ label: "Resolution", value: state.aviMeta ? `${state.aviMeta.width}×${state.aviMeta.height}` : "?" });
+      rows.push({ label: "Frames", value: state.aviMeta?.frame_count.toLocaleString() || "?" });
+    }
+    rows.push({ label: "Compression", value: state.compressionMode === 1 ? "Zstd" : "Zlib" });
+
+    infoEl.innerHTML = rows
+      .map(
+        (r) => `
+      <div class="upload-transcode-info-cell">
+        <span class="upload-transcode-info-label">${r.label}</span>
+        <span class="upload-transcode-info-value">${r.value}</span>
+      </div>
+    `,
+      )
+      .join("");
+  }
+
+  // Update detail text
+  const detailEl = document.getElementById("upload-transcode-detail");
+  if (detailEl) {
+    const kbSize = (zmbcBytes.length / 1024).toFixed(0);
+    const seconds = state.aviMeta
+      ? (state.aviMeta.frame_count / (state.aviMeta.fps_num / state.aviMeta.fps_den)).toFixed(1)
+      : "?";
+    detailEl.textContent = `${zmbcFileName} · ${kbSize} KB · ${seconds}s`;
+  }
+
+  // Hide the upload actions (upload-to-lowres / save-as are for .zmbc direct upload)
+  const actions = document.getElementById("upload-actions");
+  if (actions) actions.hidden = true;
+  const fileInfo = document.getElementById("upload-file-info");
+  if (fileInfo) fileInfo.hidden = true;
+
+  // Show metadata editor + update UI for upload/save buttons
+  // Also update the file info grid to show .zmbc info instead of AVI info
+  updateFileInfo();
+  showMetaSection();
+  prefillMetaTitle(zmbcFileName);
+  updateUI();
+  state.pouet.bindEvents();
+  setTimeout(() => autoSearchPouet(), 800);
+
+  const statusEl = document.getElementById("upload-status");
+  if (statusEl) {
+    statusEl.textContent = `Download ${zmbcFileName} or add metadata first, then download with metadata.`;
+    statusEl.className = "upload-status ready";
+  }
+
+  console.log(`[upload] Download result shown: ${zmbcFileName} (${(zmbcBytes.length / 1024).toFixed(0)} KB)`);
+}
+
+/** Download just the .zmbc file. */
+function downloadZmbc(): void {
+  if (!state.bytes) return;
+  const fileName = state.file?.name || "transcoded.zmbc";
+  const blob = new Blob([state.bytes.buffer as ArrayBuffer], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  console.log(`[upload] Downloaded: ${fileName}`);
+  showNotification(`💾 Downloaded ${fileName}`);
+}
+
+/** Download .zmbc + .meta.json (trigger two downloads).
+ * Browsers queue or show multiple downloads from the same user gesture,
+ * so most users get both files. If the second is blocked, clicking the
+ * button again triggers just the .meta.json (the .zmbc is already saved).
+ */
+function downloadZmbcWithMeta(): void {
+  if (!state.bytes) return;
+
+  const baseName = (state.file?.name || "transcoded").replace(/\.zmbc$/i, "");
+  const metaFileName = `${baseName}.meta.json`;
+
+  // 1. Download .zmbc immediately
+  downloadZmbc();
+
+  // 2. Build and trigger .meta.json download
+  const payload = buildMetaPayload();
+  const json = JSON.stringify(payload, null, 2);
+  const metaBlob = new Blob([json], { type: "application/json" });
+  const metaUrl = URL.createObjectURL(metaBlob);
+
+  const a = document.createElement("a");
+  a.href = metaUrl;
+  a.download = metaFileName;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+
+  // Clean up
+  setTimeout(() => {
+    document.body.removeChild(a);
+    URL.revokeObjectURL(metaUrl);
+    console.log(`[upload] Downloads triggered: .zmbc + ${metaFileName}`);
+    showNotification(`📦 Downloads started: ${state.file?.name || "video.zmbc"} + ${metaFileName}`);
+  }, 500);
+}
+
+/** Reveal the metadata editor below the download result. */
+function revealMetaEditor(): void {
+  showMetaSection();
+  const metaSection = document.getElementById("upload-meta-section");
+  if (metaSection) {
+    metaSection.scrollIntoView({ behavior: "smooth" });
+    document.getElementById("meta-title")?.focus();
+  }
+}
+
+// ── Save As (Download) ────────────────────────────────────────────────
+
+function saveAs(): void {
+  if (!state.bytes) return;
+
+  const fileName = state.file?.name || "untitled.zmbc";
+  const blob = new Blob([state.bytes.buffer as ArrayBuffer], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+
+  const statusEl = document.getElementById("upload-status");
+  if (statusEl) {
+    statusEl.textContent = `Saved ${fileName}`;
+    statusEl.className = "upload-status ready";
+  }
+}
+
 // ── Helpers ────────────────────────────────────────────────────────────
+
+/**
+ * Sanitize a filename for safe use in S3 object keys and URLs.
+ * Strips any directory components (path traversal protection)
+ * and removes `..`, `.`, and empty segments.
+ */
+function sanitizeFilename(name: string): string {
+  // Normalise separators: Windows backslash → forward slash
+  const normalized = name.replace(/\\/g, "/");
+  // Split, collapse, strip dot-segments
+  const parts = normalized.split("/").filter((p) => p !== "." && p !== ".." && p !== "");
+
+  // Only the final component is the filename
+  const safe = parts.length > 0 ? parts[parts.length - 1] : "uploaded_file.zmbc";
+
+  // Reject hidden files or empty names
+  if (!safe || safe.startsWith(".")) return "uploaded_file.zmbc";
+  return safe;
+}
+
 
 /**
  * Map a file name to the Content-Type and Cache-Control headers that should
@@ -1083,5 +1688,3 @@ function getUploadHeaders(fileName: string): {
     cacheControl: "public, max-age=31536000, immutable",
   };
 }
-
-

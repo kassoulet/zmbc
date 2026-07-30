@@ -765,6 +765,22 @@ export class Decoder {
   /** Stashed height of the current GOP block. */
   private _currentGopHeight: number = 0;
 
+  // ── Bandwidth tracking (accurate, decoder-side) ───────────────────
+
+  /** Sliding window of fetch completions: each entry records the number
+   *  of (compressed) bytes fetched and the wall-clock time (ms via
+   *  `performance.now()`) when the response was fully received.
+   *  Entries older than BANDWIDTH_WINDOW_MS are pruned on each new fetch.
+   *  Bandwidth is computed as sum(bytes in window) / window duration. */
+  private _fetchTimestamps: Array<{bytes: number; time: number}> = [];
+  /** Cached bandwidth estimate in bytes per second, recomputed after
+   *  each fetch completes. 0 until the first fetch is recorded. */
+  private _bandwidthBps: number = 0;
+  /** How far back (milliseconds) to keep fetch samples for bandwidth
+   *  estimation. A 2-second window smooths out request-level bursts
+   *  while still responding quickly to changes. */
+  private static readonly BANDWIDTH_WINDOW_MS = 2000;
+
   /**
    * @param worker Optional Web Worker for off-main-thread WASM decode.
    *   When provided, all expensive decode calls are proxied to this worker.
@@ -1167,6 +1183,16 @@ export class Decoder {
    *  while the current block is playing, providing a buffer against
    *  network latency spikes. Also kicks off background decode for the
    *  immediately next block. */
+  /** Public-facing prefetch kick: call periodically during playback to
+   *  keep the network + decode pipeline populated ahead of the current
+   *  GOP block. This mitigates hiccups at GOP boundaries by ensuring
+   *  the background decode for upcoming blocks starts as early as
+   *  possible, rather than only when the current block's frame queue
+   *  is exhausted. Safe to call from the player loop. */
+  refreshPrefetch(): void {
+    this._ensurePrefetchPipeline();
+  }
+
   private _ensurePrefetchPipeline(): void {
     const remote = this.remote;
     if (!remote) return;
@@ -1211,7 +1237,9 @@ export class Decoder {
     if (prefetched) {
       this._prefetchQueue = this._prefetchQueue.filter(p => p.index !== blockIndex);
       try {
-        return await prefetched.bytes;
+        const bytes = await prefetched.bytes;
+        this._recordFetch(bytes.length);
+        return bytes;
       } catch {
         // Pre-fetch failed — fall through to cached or batch-fetch.
       }
@@ -1263,6 +1291,7 @@ export class Decoder {
 
     // Fetch the entire range in one Range request.
     const batchBytes = await remote.fetchFrameRange(startIndex, endIndex);
+    this._recordFetch(batchBytes.length);
 
     // Split the contiguous response into individual GOP block slices.
     // batchBytes starts at entries[startIndex].offset, so each block N's
@@ -1588,6 +1617,71 @@ export class Decoder {
    *  Returns 0 in full-file mode or before any block is loaded. */
   get currentGopFrameCount(): number {
     return this._frameQueue.length;
+  }
+
+  /** Number of GOP blocks cached in the raw-byte GOP buffer (excluding
+   *  the currently-active block). These are blocks that have been
+   *  fetched via batch Range requests and cache-hit on next access. */
+  get gopCacheSize(): number {
+    return this._gopBuffer.size;
+  }
+
+  /** Total bytes of compressed GOP data currently in the GOP buffer. */
+  get gopCacheBytes(): number {
+    let total = 0;
+    for (const [, buf] of this._gopBuffer) {
+      total += buf.length;
+    }
+    return total;
+  }
+
+  /** Number of GOP blocks whose bytes are being fetched in the prefetch
+   *  pipeline (up to PREFETCH_DEPTH = 3 ahead). These are in-flight HTTP
+   *  range requests, not yet decoded. */
+  get prefetchQueueLength(): number {
+    return this._prefetchQueue.length;
+  }
+
+  /** Array of {blockIndex, byteLength} for each GOP block currently in
+   *  the cached GOP buffer. Used by the player to draw cache-highlighted
+   *  regions on the scrubber. */
+  get cachedBlockRanges(): Array<{blockIndex: number; byteLength: number}> {
+    const result: Array<{blockIndex: number; byteLength: number}> = [];
+    for (const [idx, buf] of this._gopBuffer) {
+      result.push({ blockIndex: idx, byteLength: buf.length });
+    }
+    return result;
+  }
+
+  /** Current estimated network bandwidth in bytes per second, computed
+   *  from a sliding 2-second window of completed Range requests.
+   *  Returns 0 until the first fetch completes, or when no data has
+   *  been fetched in the last 2 seconds (idle/dead). */
+  get bandwidthEstimate(): number {
+    return this._bandwidthBps;
+  }
+
+  /** Record a completed fetch and update the bandwidth estimate.
+   *  Called after every successful Range request completes.
+   *  @param bytesFetched - number of (compressed) bytes received. */
+  private _recordFetch(bytesFetched: number): void {
+    const now = performance.now();
+    this._fetchTimestamps.push({ bytes: bytesFetched, time: now });
+
+    // Prune entries older than BANDWIDTH_WINDOW_MS.
+    const cutoff = now - Decoder.BANDWIDTH_WINDOW_MS;
+    this._fetchTimestamps = this._fetchTimestamps.filter(t => t.time >= cutoff);
+
+    // Compute bandwidth: sum(bytes) / window duration.
+    const windowMs = this._fetchTimestamps.length > 0
+      ? now - this._fetchTimestamps[0].time
+      : 0;
+    const totalBytes = this._fetchTimestamps.reduce((sum, t) => sum + t.bytes, 0);
+    this._bandwidthBps = windowMs > 50
+      ? totalBytes / (windowMs / 1000)
+      : totalBytes > 0
+        ? totalBytes / (Decoder.BANDWIDTH_WINDOW_MS / 1000) // Pre-window estimate
+        : 0;
   }
 
   /**

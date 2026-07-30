@@ -32,6 +32,14 @@ export interface DetailsOverlayData {
   cachedAudioDuration: number;
   audioContextState: AudioContextState | null;
   audioSourceActive: boolean;
+  /** Number of GOP blocks cached in raw-byte buffer. */
+  gopCacheSize: number;
+  /** Total bytes of compressed GOP data in buffer. */
+  gopCacheBytes: number;
+  /** Number of in-flight prefetch requests. */
+  prefetchQueueLen: number;
+  /** Estimated network bandwidth (KB/s) from recent fetches. */
+  bandwidthEstimate: number;
 }
 
 
@@ -159,6 +167,18 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
         <span class="details-value">${data.nextQueueLen}${data.nextQueueLen > 0 ? ' <span class="details-note">ready</span>' : ''}</span>
       </div>
       <div class="details-row">
+        <span class="details-label">GOP cache</span>
+        <span class="details-value">${data.gopCacheSize} blocks (${(data.gopCacheBytes / 1024).toFixed(0)} KB)</span>
+      </div>
+      <div class="details-row">
+        <span class="details-label">Prefetch</span>
+        <span class="details-value">${data.prefetchQueueLen} in-flight</span>
+      </div>
+      <div class="details-row">
+        <span class="details-label">Bandwidth</span>
+        <span class="details-value">${data.bandwidthEstimate > 0 ? `${(data.bandwidthEstimate / 1024).toFixed(0)} KB/s` : '—'}</span>
+      </div>
+      <div class="details-row">
         <span class="details-label">Frame cache</span>
         <span class="details-value">${data.cacheHit ? '<span style="color:#44aa66">✓ hit</span>' : 'miss'}</span>
       </div>
@@ -178,6 +198,10 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
         <span class="details-label">Audio src</span>
         <span class="details-value">${srcState}</span>
       </div>
+    </div>
+    <div class="details-section">
+      <div class="details-section-title">Performance Plot</div>
+      <canvas id="perf-plot-canvas" class="perf-plot-canvas" width="280" height="100"></canvas>
     </div>
   `;
 }
