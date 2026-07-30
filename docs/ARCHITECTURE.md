@@ -1,7 +1,7 @@
 # ARCHITECTURE — ZMBC Video Platform
 
 > The single picture of how the system hangs together, using the
-> [`zmbc.stream`](https://zmbc.stream) deployment as an example.
+> [`lowres.stream`](https://lowres.stream) deployment as an example.
 > Aimed at engineers onboarding. For the wire-format byte-by-byte details
 > see [`FORMAT.md`](FORMAT.md); for the live point-in-time task list see
 > [`ROADMAP.md`](ROADMAP.md); for the external-dependency reference see
@@ -15,15 +15,15 @@
 The architecture is evolving toward a multi-service deployment with
 several planned additions beyond the current encode + play pipeline.
 The diagram below shows the **target state** for an example deployment
-(using `zmbc.stream` hostnames as a concrete reference):
+(using `lowres.stream` hostnames as a concrete reference):
 
 ```mermaid
 flowchart LR
     subgraph CLIENTS["Clients"]
         WEB["Web Player
-zmbc.stream\nbrowse / watch / encode"]
+lowres.stream\nbrowse / watch / encode"]
         STUDIO["Studio
-studio.zmbc.stream\nmetadata edit / upload"]
+studio.lowres.stream\nmetadata edit / upload"]
         DESKTOP["Desktop Player
 zmbc-player\nnative egui"]
         FARM["Farm
@@ -34,14 +34,14 @@ farm.local\nencode pipeline"]
         SCENEID["SceneID
 id.scene.org\nOAuth 2.0 SSO"]
         JWT["Backend API
-api.zmbc.stream\nJWT verification\npresigned URL issuer\ngreet handler"]
+api.lowres.stream\nJWT verification\npresigned URL issuer\ngreet handler"]
     end
 
     subgraph STORAGE["Object Storage"]
         MEDIA["Media Bucket
-media.zmbc.stream\n.zmbc + thumbnails\n+ catalog.json"]
+media.lowres.stream\n.zmbc + thumbnails\n+ catalog.json"]
         UPLOAD_BUCKET["Upload Bucket
-upload.zmbc.stream\npresigned POST"]
+upload.lowres.stream\npresigned POST"]
     end
 
     subgraph DATA["Data Layer"]
@@ -95,11 +95,11 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 ![#2d1b69](https://placehold.co/12x12/2d1b69/2d1b69) Data layer,
 ![#555](https://placehold.co/12x12/555/555) External.
 
-> **Note on bucket architecture:** The `upload.zmbc.stream` and `media.zmbc.stream`
-> buckets are separate S3 buckets (names reflect the zmbc.stream deployment).
-> Uploads land in `upload.zmbc.stream` via presigned POST. A lightweight
+> **Note on bucket architecture:** The `upload.lowres.stream` and `media.lowres.stream`
+> buckets are separate S3 buckets (names reflect the lowres.stream deployment).
+> Uploads land in `upload.lowres.stream` via presigned POST. A lightweight
 > worker (Cloud Run function or farm endpoint) copies the object to
-> `media.zmbc.stream` on completion, then deletes the upload copy. This keeps
+> `media.lowres.stream` on completion, then deletes the upload copy. This keeps
 > the write-facing surface (presigned POST ACL) isolated from the serving
 > surface (public-read ACL). Downstream deployments can use any bucket names.
 
@@ -122,7 +122,7 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 
 This repo provides a **1:1-pixel preservation playback platform** for
 archiving DOSBox, Amiga, and arcade captures. The example deployment at
-`zmbc.stream` shows the system in action with a gallery of demoscene
+`lowres.stream` shows the system in action with a gallery of demoscene
 captures. The architecture decision tree starts from one question:
 **"can this capture round-trip through a standard container without
 losing information?"** When the answer is no (and for 50.12 Hz / `pal8` /
@@ -133,7 +133,7 @@ The architecture is intentionally narrow:
 | We DO | We DO NOT |
 |---|---|
 | A workspace of small native Rust crates + two wasm crates (decoder + encoder) | Churn media in a different format through the pipeline |
-| A self-describing 36-byte container header | Make the consumer pass `bpp` / `framerate` as out-of-band args |
+| A container header that carries pixel format and exact framerate | Make the consumer pass `bpp` / `framerate` as out-of-band args |
 | An exact rational framerate (`num`/`den`, never decimal) | Quantize `5012/100` to `50.000` and cause cumulative drift |
 | A per-GOP continuous FLAC/Opus audio stream inline in the GOPBlock | Store audio and video in independent tracks and rely on the consumer to interpolate |
 | A per-chunk CRC-32C (fourcc-chunked container, ) | Trust TCP / TLS / external `.sha256` sidecars for integrity |
@@ -173,7 +173,7 @@ the last revision that carried a working decoder.
 
 ### 2.2 `zmbz` — the new planar+zstd codec (encode + decode)
 
-- Lives in **`zmbc-core/src/{decode.rs, encode.rs}`** as `ZmbzDecoder` / `ZmbzEncoder` (renamed from the historical `ZmbvDecoder` / `ZmbvEncoder` in the §9.4 naming audit (resolved)). Container types (`ZmbcReader`, `ZmbcHeader`, `ZmbcIndex`) use `Zmbc` as the canonical name with `Zmbz*` backward-compat aliases. `ZmbzError` keeps `Zmbz` as the canonical name (shared codec+container error). Codec types (`ZmbzDecoder`, `ZmbzEncoder`) use the `Zmbz` prefix directly (no `Zmbc*` alias — the codec layer stays under `zmbz`).
+- Lives in **`crates/zmbc-core/src/{decode.rs, encode.rs}`** as `ZmbzDecoder` / `ZmbzEncoder` (renamed from the historical `ZmbvDecoder` / `ZmbvEncoder` in the §9.4 naming audit (resolved)). Container types (`ZmbcReader`, `ZmbcHeader`, `ZmbcIndex`) use `Zmbc` as the canonical name with `Zmbz*` backward-compat aliases. `ZmbzError` keeps `Zmbz` as the canonical name (shared codec+container error). Codec types (`ZmbzDecoder`, `ZmbzEncoder`) use the `Zmbz` prefix directly (no `Zmbc*` alias — the codec layer stays under `zmbz`).
 - The "z" stands for "planar+zstd" but the codec spec is actually more
  general: each frame is **independently compressed** (no cross-frame
  zlib / zstd state), with optional zlib or zstd per frame as marked in
@@ -201,7 +201,7 @@ the last revision that carried a working decoder.
 
 ### 2.4 Codec vs orchestration — what "decoder.ts" actually is
 
-A common onboarding question is: "Why is `zmbc-web-player-shared/src/decoder.ts`
+A common onboarding question is: "Why is `frontend/zmbc-web-player-shared/src/decoder.ts`
 ~1,500 lines if all the pixel decoding lives in Rust WASM?" The answer is
 that `decoder.ts` is **not a decoder** in the codec sense — it's a browser
 orchestration layer. The actual pixel-for-pixel decompression lives entirely
@@ -209,10 +209,10 @@ in Rust. Here's the quantified split:
 
 | Layer | File(s) | Lines | What it does |
 |---|---|---|---|
-| **True codec** | `zmbc-core/src/decode.rs`<br>`zmbc-core/src/encode.rs` | 3,696 + 1,695 = **5,391** | ZMBZ pixel decode/encode: zstd/zlib decompress, planar deplanarize, palette apply, delta apply (motion-vector / XOR / RAW / SKIP), raw-to-RGBA conversion. Nothing here touches the network, the DOM, or a Web Worker. |
-| **WASM bridge** | `zmbc-decoder-wasm/src/decoder.rs` | **879** | Stateful `ZmbcWasmDecoder` wrapper — exposes the codec to JS via `wasm-bindgen`. Manages seek-and-replay, per-GOP-dim tracking, single-frame memoisation. Transports raw bytes across the JS↔WASM boundary. |
-| **WASM exports + test fixtures** | `zmbc-decoder-wasm/src/lib.rs` | **868** | Test fixture generators (used by both native and WASM test targets), the free-function API exports, and the `validate_header_bytes` standalone wasm export (eliminates the previously-duplicated header parse). The fixture generators account for ~430 of these lines. |
-| **Browser orchestration** | `zmbc-web-player-shared/src/decoder.ts` | **1,566** | Everything **except** pixel decode — see breakdown below. |
+| **True codec** | `crates/zmbc-core/src/decode.rs`<br>`crates/zmbc-core/src/encode.rs` | 3,696 + 1,695 = **5,391** | ZMBZ pixel decode/encode: zstd/zlib decompress, planar deplanarize, palette apply, delta apply (motion-vector / XOR / RAW / SKIP), raw-to-RGBA conversion. Nothing here touches the network, the DOM, or a Web Worker. |
+| **WASM bridge** | `crates/zmbc-decoder-wasm/src/decoder.rs` | **879** | Stateful `ZmbcWasmDecoder` wrapper — exposes the codec to JS via `wasm-bindgen`. Manages seek-and-replay, per-GOP-dim tracking, single-frame memoisation. Transports raw bytes across the JS↔WASM boundary. |
+| **WASM exports + test fixtures** | `crates/zmbc-decoder-wasm/src/lib.rs` | **868** | Test fixture generators (used by both native and WASM test targets), the free-function API exports, and the `validate_header_bytes` standalone wasm export (eliminates the previously-duplicated header parse). The fixture generators account for ~430 of these lines. |
+| **Browser orchestration** | `frontend/zmbc-web-player-shared/src/decoder.ts` | **1,566** | Everything **except** pixel decode — see breakdown below. |
 
 **Breakdown of `decoder.ts` (1,566 lines) by category:**
 
@@ -243,7 +243,7 @@ state machine, Web Worker proxy). ~150 lines are duplicated from Rust
 (the `parseHeader` function and constants) — a deliberate tradeoff that
 lets the streaming path report meaningful errors before loading the WASM
 module. The actual pixel decode is 0 lines in TypeScript — it all happens
-in `zmbc-core/src/decode.rs` (3,696 lines) + `zmbc-core/src/encode.rs`
+in `crates/zmbc-core/src/decode.rs` (3,696 lines) + `crates/zmbc-core/src/encode.rs`
 (1,695 lines).
 
 ---
@@ -280,7 +280,7 @@ Per-crate one-liner, in build-dependency order:
 | `zmbc-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
 | `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (160 kbps). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
-| `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
+| `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `frontend/zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
 | `zmbc-encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | Encoder crate: AVI (ZMBV)→.zmbc conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, and `encode_avi_with_progress()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build zmbc-encoder-wasm`. |
 | `zmbc-inspect` | native CLI binary | Multiformat analyzer for `.zmbc` files. Supports `zmbc` subcommand → `SeekableZmbcReader` + `ZmbzDecoder` + snapshot HTML. The legacy `avi` and `compare` subcommands (with `zmbv::Decoder` and `AviReader`) were removed in the cleanup. |
 
@@ -295,11 +295,11 @@ development they can all run locally:
 | Service | Target host | Role |
 |---|---|---|
 | **farm** | `farm.local` | Encode pipeline + Pouët auto-discovery |
-| **web-player** | `zmbc.stream` | Browse grid, watch page, in-browser encoder, standalone player, studio |
-| **studio** | `studio.zmbc.stream` (future) | Pouët metadata search, edit, thumbnail picker, `.meta.json` save — currently a `#/studio` route in web-player |
-| **media** | `media.zmbc.stream` | Static file server for `.zmbc`, `.meta.json`, thumbnails, `catalog.json` |
+| **web-player** | `lowres.stream` | Browse grid, watch page, in-browser encoder, standalone player, studio |
+| **studio** | `studio.lowres.stream` (future) | Pouët metadata search, edit, thumbnail picker, `.meta.json` save — currently a `#/studio` route in web-player |
+| **media** | `media.lowres.stream` | Static file server for `.zmbc`, `.meta.json`, thumbnails, `catalog.json` |
 | **auth**
-(planned) | `api.zmbc.stream` | Backend API: JWT verification, presigned URL issuance (`/api/presign-upload`), greet handling (`/api/greet`) |
+(planned) | `api.lowres.stream` | Backend API: JWT verification, presigned URL issuance (`/api/presign-upload`), greet handling (`/api/greet`) |
 | **redis**
 (planned) | Upstash | Serverless Redis: catalog pub/sub, greets set, watchers counter, trending sorted set, rate limits, viewed state |
 
@@ -323,7 +323,7 @@ thumbnails
 catalog.json"]
     end
 
-    subgraph PLAYER["zmbc.stream (web-player)"]
+    subgraph PLAYER["lowres.stream (web-player)"]
         BROWSE["Browse grid"]
         WATCH["Watch + player"]
         ENCODER["In-browser encoder"]
@@ -334,7 +334,7 @@ catalog.json"]
     FARM -->|"writes"| LOCAL
     LOCAL -->|"operator uploads via #/upload"| STUDIO
     STUDIO -->|"presigned POST"| S3["S3 Bucket
-(upload.zmbc.stream)"]
+(upload.lowres.stream)"]
     S3 -->|"serves via range requests"| PLAYER
     PLAYER -.->|"CORS"| POUET["Pouët API
 api.pouet.net"]
@@ -344,7 +344,7 @@ api.pouet.net"]
 
 ```mermaid
 flowchart LR
-    subgraph PLAYER["zmbc.stream (web-player)"]
+    subgraph PLAYER["lowres.stream (web-player)"]
         BROWSE["Browse grid"]
         WATCH["Watch + player"]
         STUDIO2["Studio (#/studio)
@@ -353,7 +353,7 @@ flowchart LR
 (#/upload)"]
     end
 
-    subgraph API["api.zmbc.stream (backend)"]
+    subgraph API["api.lowres.stream (backend)"]
         PRESIGN["/api/presign-upload
 JWT-gated"]
         GREET["/api/greet
@@ -363,9 +363,9 @@ rate-limited"]
     end
 
     subgraph S3["S3 Object Storage"]
-        MEDIA["media.zmbc.stream\n.zmbc · thumbnails
+        MEDIA["media.lowres.stream\n.zmbc · thumbnails
 · meta.json · catalog.json"]
-        UPLOAD["upload.zmbc.stream\npresigned POST target"]
+        UPLOAD["upload.lowres.stream\npresigned POST target"]
     end
 
     subgraph REDIS["Upstash Redis"]
@@ -407,7 +407,7 @@ rate-limited"]
 
 ### 4.1 Farm — encode pipeline
 
-The farm (`zmbc-encode-farm/`) is a Python FastAPI application with
+The farm (`backend/zmbc-encode-farm/`) is a Python FastAPI application with
 background workers that scan an incoming directory, auto-discover Pouët
 metadata (from a local SQLite dump, not the HTTP API), and encode captures
 through two optional pipelines (MKV for YouTube, ZMBC for the web player).
@@ -426,9 +426,9 @@ worker. The farm writes `.meta.json` sidecar files and a global
 
 ### 4.2 Web player — browse, watch, encode, studio
 
-The web player (`zmbc-web-player/`) is a Vite + TypeScript shell that
-consumes the `.wasm` decoder. In the `zmbc.stream` deployment it serves
-from `https://zmbc.stream`; downstream operators can deploy it at any
+The web player (`frontend/zmbc-web-player/`) is a Vite + TypeScript shell that
+consumes the `.wasm` decoder. In the `lowres.stream` deployment it serves
+from `https://lowres.stream`; downstream operators can deploy it at any
 domain. Routes:
 - `#/` — browse grid, reads `catalog.json` from the media server
 - `#/watch?url=...` — playback page with WASM decoder + WebGL renderer
@@ -438,13 +438,13 @@ domain. Routes:
 
 **Key characteristics:**
 - Range-request streaming of `.zmbc` files from the media server
-- Shared decoder/renderer library in `zmbc-web-player-shared/`
-- Desktop player (`zmbc-player/`) is a separate native egui binary
+- Shared decoder/renderer library in `frontend/zmbc-web-player-shared/`
+- Desktop player (`crates/zmbc-player/`) is a separate native egui binary
 
 ### 4.3 Studio — metadata editing
 
-The studio (`#/studio` route, future `studio.zmbc.stream` in the
-zmbc.stream deployment) is the place where users edit video metadata,
+The studio (`#/studio` route, future `studio.lowres.stream` in the
+lowres.stream deployment) is the place where users edit video metadata,
 search Pouët, pick thumbnails, and save `.meta.json` sidecars.
 
 **Key characteristics:**
@@ -457,7 +457,7 @@ search Pouët, pick thumbnails, and save `.meta.json` sidecars.
 
 ### 4.4 Media — static file storage
 
-The media server (serving as `media.zmbc.stream` in the zmbc.stream
+The media server (serving as `media.lowres.stream` in the lowres.stream
 deployment, or any S3-compatible bucket) hosts `.zmbc` files,
 `.meta.json` sidecars, thumbnail PNGs, and the `catalog.json` index file.
 
@@ -471,7 +471,7 @@ deployment, or any S3-compatible bucket) hosts `.zmbc` files,
 
 ## 5. The `.zmbc` container at the architecture level
 
-A `.zmbc` file is a **flat-binary stream**: 36-byte header, then a
+A `.zmbc` file is a **flat-binary stream**: header, then a
 sequence of `GOPBlock`s (one per GOP, each carrying keyframe + N − 1
 deltas inside a single 28-byte-lead-in container with one continuous
 FLAC audio stream), then an optional per-GOP footer seek index. No
@@ -482,7 +482,7 @@ one `GOPBlock` per GOP**; at the architecture level only the
 
 ```mermaid
 block
-    block["Header (36 bytes)"]
+    block["Header"]
         columns 4
         Magic("ZMBC") Version("1") Width Height
         PixelFormat("pal8/RGB555/...") Compression("zlib/zstd") AudioCodec("None/FLAC/Opus/PCM") AudioChannels
@@ -559,7 +559,7 @@ dimensions for a smaller GOP would false-FAIL (output pixel count
 > mismatch) — fixed in commit `4134ed2`.
 
 The formula below has been implemented as a reusable library function:
-[`zmbc-encoder/src/estimate.rs`](../zmbc-encoder/src/estimate.rs) exposes
+[`crates/zmbc-encoder/src/estimate.rs`](../crates/zmbc-encoder/src/estimate.rs) exposes
 `pub fn estimate_peak_memory(…) -> MemoryReport` with an `ESTIMATOR_VERSION`
 constant (currently `1`) that can be bumped when the formula changes. The
 `pack --report` output includes an "Estimated peak decode memory" subsection
@@ -682,7 +682,7 @@ flowchart LR
 (planar+zstd codec)"]
     AUDIOENC --> WRITER
     ZMBZ --> WRITER["ZmbcWriter"]
-    WRITER --> HEADER["[Header 36 bytes]"]
+    WRITER --> HEADER["Header"]
     WRITER --> BLOCKS["[GOPBlocks ...]"]
     WRITER --> FOOTER["[Footer Index] (opt)"]
     WRITER --> TRAILER["[Trailer + CRC]"]
@@ -730,8 +730,7 @@ TextureHandle
 (claxon/opus → FLAC/Opus → PCM)"]
 ```
 
-Hot-keys (M / O / B / T / P / ±10 / Screenshot env) live in
-`zmbc-player/src/main.rs`. The seekable path uses the footer index to
+Hot-keys (M / O / B / T / P / ±10 / Screenshot env) livein `crates/zmbc-player/src/main.rs`. The seekable path uses the footer index to
 jump to the nearest prior keyframe, then decodes forward — never from
 frame 0, never based on `frame_count` alone.
 
@@ -757,7 +756,7 @@ nearest-neighbor sampler"]
 ```
 
 > **Honest scope note.** Currently the web shell *still* full-file-fetches
-> the `.zmbc` and `bpp` is hardcoded to `16` in `zmbc-web-player-shared/src/decoder.ts`
+> the `.zmbc` and `bpp` is hardcoded to `16` in `frontend/zmbc-web-player-shared/src/decoder.ts`
 > — the seek flow above is the design target, tracked in `` FH.4.
 > Until FH.4 lands, range-request streaming is a state capability that
 > the wasm bindings expose but the web shell hasn't adopted.
@@ -812,12 +811,12 @@ flowchart TB
     PLAY --> PLAY_UI["Desktop UI"]
     INSP --> INSP_BIN["$ZmbcInspect$"]
 
-    BUILD --> WASM["wasm-pack build zmbc-decoder-wasm"]
+    BUILD --> WASM["wasm-pack build crates/zmbc-decoder-wasm"]
     WASM --> WASM_OUT["zmbc_decoder_wasm_bg.wasm"]
-    BUILD --> ENC_WASM["wasm-pack build zmbc-encoder-wasm"]
+    BUILD --> ENC_WASM["wasm-pack build crates/zmbc-encoder-wasm"]
     ENC_WASM --> ENC_WASM_OUT["zmbc_web_encoder_bg.wasm"]
 
-    WASM_OUT --> BROWSER["zmbc-web-player/
+    WASM_OUT --> BROWSER["frontend/zmbc-web-player/
 (Vite + TS)
 browse / watch / player / encode"]
 
@@ -865,7 +864,7 @@ definition a bug, not a style issue.
 - **Per-chunk CRC-32C.** Every top-level block is wrapped in a
  fourcc-chunked `[name / length / CRC-32C / content]` envelope.
  Each chunk's CRC is verified independently at parse time as a hard
- error — see [`ChunkCrcMismatch`][../zmbc-core/src/error.rs].
+ error — see [`ChunkCrcMismatch`][../crates/zmbc-core/src/error.rs].
 - **No unbounded decompress.** Per-GOP decompression is bounded by
  `gop_video_uncompressed` (declared by the keyframe block, hard
  error on mismatch). Per-keyframe body bytes are bounded by
@@ -906,7 +905,7 @@ definition a bug, not a style issue.
  - **Codec types.** `ZmbzDecoder` / `ZmbzEncoder` (live under `zmbz` prefix; no `Zmbc*` alias — intentional: the codec layer stays `zmbz`).
  - **Container types.** `ZmbcReader`, `ZmbcHeader`, `ZmbcIndex` are the canonical names (`.zmbc` container types). `ZmbzHeader` → `ZmbcHeader`; `ZmbzIndex` → `ZmbcIndex` (symmetric backward-compat aliases). `ZmbzError` stays canonical (shared codec+container); `ZmbcError` is the backward-compat alias.
  - **Seekable reader.** `SeekableZmbcReader` (already carries the `Zmbc` prefix directly — no alias needed).
- - `ZmbcWasmDecoder` (in `zmbc-decoder-wasm/src/lib.rs`) holds a `ZmbzDecoder` as its `decoder` field — the wasm binding is the only consumer of the symmetric container-codec pair in production today.
+ - `ZmbcWasmDecoder` (in `crates/zmbc-decoder-wasm/src/lib.rs`) holds a `ZmbzDecoder` as its `decoder` field — the wasm binding is the only consumer of the symmetric container-codec pair in production today.
 
 ---
 
@@ -974,18 +973,19 @@ If you just landed in the repo and want to understand it, read in this order:
  structure + data flows.
 4. **[docs/FORMAT.md](FORMAT.md)** — the byte-by-byte container
  spec.
-5. **[zmbc-core/src/lib.rs](../zmbc-core/src/lib.rs)** — the public
+5. **[crates/zmbc-core/src/lib.rs](../crates/zmbc-core/src/lib.rs)** — the public
  surface area of the crate that everything depends on.
 6. **[ROADMAP.md](ROADMAP.md)** — what still needs doing.
 
 After those six the codebase should be navigable end-to-end. From there,
 read the relevant crate's `src/main.rs` for CLI surface, then dive
-into the `zmbc-core/src/{header,frame,footer,decode,encode,reader,
+into the `crates/zmbc-core/src/{header,frame,footer,decode,encode,reader,
 seekable,error}.rs` modules for the implementation.
 
 ---
 
 ## Format constants (reference)
 
-The .zmbc container (Version 1) uses magic bytes ZMBC, max dimension 8192,
-GOP default of 256 frames, and fixture guard threshold of 50 MiB.
+The .zmbc container (Version 1) uses a 36-byte header with magic bytes ZMBC,
+max dimension 8192, GOP default of 256 frames, and fixture guard threshold
+of 50 MiB.

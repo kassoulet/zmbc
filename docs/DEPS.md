@@ -1,4 +1,4 @@
-# External Dependencies — zmbc.stream
+# External Dependencies — ZMBC Video Platform
 
 This file lists every third-party dependency in the project, organized by
 category and linked to its use site. The project deliberately minimizes

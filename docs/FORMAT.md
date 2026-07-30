@@ -115,7 +115,7 @@ content before the header is written.
 | Fourcc | Block | Content | CRC behaviour |
 |---|---|---|---|
 | `"ZMBC"` | Header | 32 bytes: `VERSION` through `reserved`. The 4-byte `"ZMBC"` fourcc itself serves as file magic. | One-time write |
-| `"GOP\0"` | GOP block | 28-byte lead-in + optional 15-byte §6.35 `GopTimeAudio` + `gop_video_payload` + `gop_audio_payload` | CRC-32C over the entire content (lead-in + time-audio + video + audio). |
+| `"GOP\0"` | GOP block | 28-byte lead-in (`GOP_LEADIN_SIZE` in `zmbc-core/src/gop_block.rs`) + optional 15-byte §6.35 `GopTimeAudio` + `gop_video_payload` + `gop_audio_payload` | CRC-32C over the entire content (lead-in + time-audio + video + audio). |
 | `"META"` | Metadata | Null-separated `name=value` pairs (e.g. `title=My Capture\0author=Alice\0`). No internal magic — the fourcc suffices. | **Re-computed** whenever metadata is updated |
 | "ZIDX" | Footer index | Array of u32 LE per-GOP block sizes, followed by a 4-byte `"ZMBC"` sentinel. The sentinel at the end of the content (last 4 bytes before EOF) lets a reader confirm the file is a complete `.zmbc`. | CRC-32C over the entire content (index array + sentinel) |
 
@@ -165,13 +165,13 @@ empty metadata content gracefully.
 
 The first 4 bytes of the file are `b"ZMBC"` — serving as both the
 fourcc chunk type and the file magic. A reader confirms the file is
-a `.zmbc` by reading the first chunk header, then reads the 36-byte header
+a `.zmbc` by reading the first chunk header, then reads the header
 content (VERSION onward).
 
 **Why `"ZMBC"` as the first chunk name:** `b"ZMBC"` at byte 0 serves as
 both the chunk type identifier AND the familiar file magic — tools that
 check for the `"ZMBC"` signature at offset 0 work unchanged. The 4-byte
-`"ZMBC"` is the chunk fourcc; the header content is the remaining 36
+`"ZMBC"` is the chunk fourcc; the header content is 32
 bytes.
 
 **Net overhead:** 12 bytes per block. For a typical 60-second 60-fps file
@@ -186,10 +186,10 @@ A `.zmbc` file is a sequence of fourcc-wrapped chunks (see [Fourcc-Chunked
 Container](#fourcc-chunked-container-a17) above):
 **`["ZMBC" chunk] → ["GOP\0" chunks …] → ["META" chunk?] → ["ZIDX" chunk?]`**.
 
-### Header — 36 bytes content, wrapped in a `"ZMBC"` chunk
+### Header — wrapped in a `"ZMBC"` chunk
 
 The header chunk is always the first block in the file. Its fourcc
-`b"ZMBC"` serves as both chunk type and file magic. The content is 36 bytes
+`b"ZMBC"` serves as both chunk type and file magic. The content is 32 bytes
 of header fields (VERSION through reserved):
 
 ```mermaid
@@ -244,7 +244,7 @@ an exact numerator/denominator pair, so NTSC-derived rates (`30000/1001`,
 
 ### Display Aspect Ratio (PAR)
 
-The header byte at offset `0x1C` (within the 36-byte header content) is the **Pixel Aspect Ratio (PAR) hint**.
+The header byte at offset `0x1C` (within the header content) is the **Pixel Aspect Ratio (PAR) hint**.
 PAR describes the shape of an individual pixel relative to the displayed
 output; the **Display Aspect Ratio (DAR)** is then derived as
 `DAR = (width × PAR) / height` — equivalently `DAR = SAR × PAR` where
@@ -267,8 +267,8 @@ incorrectly if the player assumed "320 → 4:3". A reader that ignores
 `display_aspect_ratio` reverts to the "320/640 → 4:3 else square"
 heuristic and may display the wrong aspect ratio for non-DOS captures.
 
-The 3 reserved bytes at `0x21..0x23` (within the 36-byte header content) are reserved for future header
-extensions. Metadata has since claimed `0x21..0x24` (4 bytes, u32 LE). See E6 below for the writer/reader contract on reserved bytes.
+The 3 reserved bytes at `0x21..0x23` (within the header content) are reserved for future header
+extensions. See E6 below for the writer/reader contract on reserved bytes.
 
 ### GOP Block Layout — one `"GOP\0"` chunk per GOP
 
@@ -294,13 +294,16 @@ packet-beta
 
 | Size | Field | Notes |
 |------|--------------------------|-------|
-| 1 | `flags` | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bit 2 = GOPBlock layout marker (`FRAME_FLAG_GOP_BLOCK = 0x04` in `zmbc-core/src/container_block.rs`, **must** be set on every GOPBlock); bits 1, 3–7 reserved (see E2) |
+| 1 | `flags` | u8 bit 0 = keyframe (set on **every** GOPBlock — each GOP opens with a keyframe); bit 2 = GOPBlock layout marker (`FRAME_FLAG_GOP_BLOCK = 0x04` in `zmbc-core/src/gop_block.rs`, **must** be set on every GOPBlock); bits 1, 3–7 reserved (see E2) |
 | 4 | `gop_video_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
 | 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; required by Zstd, also caps the 8192 max pixel dimension; decompressed output for the §3.2 bomb check |
 | 4 | `keyframe_decompressed` | u32 LE — within the decompressed `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body. Tells the decoder where delta 1's opcode stream starts. |
 | 2 | `frame_count` | u16 LE — number of video frames in this GOP. Typically `K` (= `--keyframe-interval`), but the **last** GOP in the file may carry `frame_count <= K` for a non-multiple-of-`K` total frame count. u16 caps at 65,535 — far above the practical max (~500 at 10s GOP, 60 fps). |
 | 4 | `gop_audio_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP audio stream. **`0` if `AudioCodec = None`.** |
 | 4 | `gop_audio_uncompressed` | u32 LE — PCM bytes of the decoded GOP audio stream. **`0` if `AudioCodec = None`.** Caps the post-decompression PCM size for the bomb check. |
+| 2 | `gop_width` | u16 LE — actual width of this GOP's frames. MUST be ≤ header `width`. |
+| 2 | `gop_height` | u16 LE — actual height of this GOP's frames. MUST be ≤ header `height`. |
+| 1 | `gop_par` | u8 — pixel aspect ratio for this GOP (same encoding as header's `display_aspect_ratio` byte). `0xFF` = inherit from header. |
 
 After the lead-in, in declared order:
 
@@ -924,7 +927,7 @@ tightening the validation is a follow-up hardening task.
 | Bit | Constant | Status |
 |---|---|---|
 | 0 (`0x01`) | `FLAG_FOOTER_INDEX_PRESENT` | taken |
-| 1 (`0x02`) | `FLAG_METADATA_PRESENT` | taken |
+| 1 (`0x02`) | — | reserved |
 | 2 (`0x04`) | — | reserved / unallocated (originally proposed for §6.34's per-GOP dimensions; never implemented as a flag — see the §6.34 historical note above) |
 | 3 (`0x08`) | `FLAG_PER_GOP_FRAMERATE` | §6.35 |
 | 4 (`0x10`) | `FLAG_PER_GOP_AUDIO` | §6.35 |
@@ -936,7 +939,7 @@ Semantics section above) with a single `fLaC` magic (4 bytes) + mandatory
 STREAMINFO metadata block (~38 bytes payload) + its own per-stream frame
 headers. The fixed per-GOP cost is **~42 bytes** — down from
 ~`42 × frame_count` bytes under the per-frame layout.At the default GOP interval of 256 frames (`K = 256`), that's ~42 bytes per 4–5 s of video — rather than the **~2.0–2.5 KiB/s** that
-the prior per-frame layout paid at the same GOP size. This per-GOP
+the per-frame layout paid at the same GOP size. This per-GOP
 overhead is accepted by design because (a) the FLAC stream is
 self-contained per GOP, so a reader can decode any GOP's audio in
 isolation after loading that GOP, and (b) per-frame PCM boundaries are
@@ -1015,25 +1018,24 @@ instead of overflowing — the parser's non-zero branch makes no attempt
 to recover from a near-max declared count, while the `0` branch
 degrades gracefully regardless of file size.
 
-**E6 — Header content is 36 bytes.** The fourcc-chunked
+**E6 — HEADER_SIZE = 36.** The 36-byte fourcc-chunked
 container (see [Fourcc-Chunked Container](#fourcc-chunked-container-a17))
 moves the 4-byte `"ZMBC"` magic from the header content into the chunk
-wrapper name. The pre-T.8 header was 32 bytes; the current header
-content is 36 bytes (48 bytes on disk with chunk wrapper). The growth
-is **not forward-compatible**: a pre-T.8 reader
-that strictly expects a 32-byte header will reject a post-T.8 file
-(`zmbc-core/src/header.rs::ZmbcHeader::read` reads exactly
-`HEADER_SIZE = 40` bytes and returns `UnexpectedEof` on a 32-byte
-header). Likewise, a post-T.8 reader will reject a 32-byte header
-written by a pre-T.8 tool. **Writers** MUST emit the 40-byte header
-verbatim: 1 PAR byte (one of `PAR_SQUARE = 0x00`, `PAR_4_3 = 0x01`)
-followed by exactly 7 zero bytes of reserved space. **Readers** MUST
-ignore the 7 reserved bytes (currently `0` on every conformant file);
-if any reserved byte is non-zero, the file is either corrupted or
-encoded by a future format version — readers SHOULD treat the file as
-malformed-but-loadable (proceed with the documented 33 known bytes and
-log a warning) rather than hard-rejecting. The reserved range is
-**not** a forward-compatibilityshim for new feature flags (those go in `Header.Flags` at offset `0x1F`); it is structural padding that
+wrapper name. `zmbc-core/src/header.rs::ZmbcHeader::read` always
+expects `HEADER_SIZE = 36` bytes (4-byte MAGIC prepended internally
+by `read_auto` + 32 bytes of field content). The on-disk ZMBC chunk
+is 44 bytes (12-byte chunk wrapper + 32-byte field content). The
+field content itself ends with 3 reserved bytes at offsets `0x1D`–
+`0x1F`. **Writers** MUST write the 32-byte field content verbatim:
+VERSION through `display_aspect_ratio` (29 known bytes) followed by
+exactly 3 zero bytes of reserved space. **Readers** MUST ignore the 3
+reserved bytes (currently `0` on every conformant file); if any
+reserved byte is non-zero, the file is either corrupted or encoded by
+a future format version — readers SHOULD treat the file as
+malformed-but-loadable (proceed with the documented 29 known bytes
+and log a warning) rather than hard-rejecting. The reserved range is
+**not** a forward-compatibility shim for new feature flags (those go
+in `Header.Flags` at offset `0x1F`); it is structural padding that
 lets the header round to a power-of-2-friendly size without committing
 to a particular feature layout. **Current implementation gap:** no
 reader currently emits the "non-zero reserved byte" warning — readers

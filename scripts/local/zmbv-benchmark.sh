@@ -1039,7 +1039,7 @@ best_dec = max((d for d in archives if d["zstd_dec_raw"] is not None), key=lambd
 
 html = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<title>Benchmark History — zmbc.stream</title>
+<title>Benchmark History — lowres.stream</title>
 <style>
 :root {{ color-scheme: light dark; }}
 body {{ font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1200px; padding: 0 1rem;

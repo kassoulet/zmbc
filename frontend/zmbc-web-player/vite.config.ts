@@ -1,0 +1,169 @@
+import fs from    "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+import { defineConfig, type Plugin } from "vite";
+
+// ── Default site title ──────────────────────────────────────────────────
+// Set a default for VITE_SITE_TITLE so HTML env var replacement (%VITE_SITE_TITLE%)
+// works even without a .env file. Downstream operators override via .env or
+// env var. Must be set on process.env for Vite's HTML plugin, AND via define
+// for TypeScript import.meta.env resolution.
+const SITE_TITLE_DEFAULT = "lowres.stream";
+process.env.VITE_SITE_TITLE = process.env.VITE_SITE_TITLE || SITE_TITLE_DEFAULT;
+
+const __dirname = fileURLToPath(new URL(".", import.meta.url));
+
+// ── Virtual module: component versions ─────────────────────────────────
+// Scans Cargo.toml, package.json, and WASM binaries at build time so the
+// About page table stays in sync without manual updates.
+
+const VERSION_MODULE_ID = "virtual:zmbc-versions";
+const RESOLVED_VERSION_MODULE = "\0" + VERSION_MODULE_ID;
+
+function readVersion(filePath: string): string {
+  try {
+    const content = fs.readFileSync(filePath, "utf-8");
+    const match = content.match(/^version\s*=\s*"([^"]+)"/m);
+    if (match) return match[1];
+    // Try JSON format (package.json)
+    const pkg = JSON.parse(content);
+    return pkg.version || "?";
+  } catch {
+    return "?";
+  }
+}
+
+function fileSizeKB(filePath: string): string | null {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return null;
+    const kb = st.size / 1024;
+    if (kb < 1) return `${Math.round(st.size)} B`;
+    if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+    return `${(kb / 1024).toFixed(1)} MB`;
+  } catch {
+    return null;
+  }
+}
+
+function versionsPlugin(): Plugin {
+  return {
+    name: "zmbc-versions",
+    resolveId(id) {
+      if (id === VERSION_MODULE_ID) return RESOLVED_VERSION_MODULE;
+    },
+    load(id) {
+      if (id !== RESOLVED_VERSION_MODULE) return;
+
+      const ROOT = path.resolve(__dirname, "..", "..");
+
+      // Read versions
+      const coreVer = readVersion(path.join(ROOT, "crates", "zmbc-core", "Cargo.toml"));
+      const decWasmVer = readVersion(path.join(ROOT, "crates", "zmbc-decoder-wasm", "Cargo.toml"));
+      const encWasmVer = readVersion(path.join(ROOT, "crates", "zmbc-encoder-wasm", "Cargo.toml"));
+      const playerVer = readVersion(path.join(ROOT, "crates", "zmbc-player", "Cargo.toml"));
+      const encoderVer = readVersion(path.join(ROOT, "crates", "zmbc-encoder", "Cargo.toml"));
+      const sharedVer = readVersion(path.join(__dirname, "..", "zmbc-web-player-shared", "package.json"));
+      const webVer = readVersion(path.join(__dirname, "package.json"));
+
+      // WASM binary sizes
+      const decWasmSize = fileSizeKB(path.join(__dirname, "pkg", "zmbc_decoder_wasm_bg.wasm"));
+      const decJsSize = fileSizeKB(path.join(__dirname, "pkg", "zmbc_decoder_wasm.js"));
+      const encWasmSize = fileSizeKB(path.join(__dirname, "pkg-encoder", "zmbc_web_encoder_bg.wasm"));
+      const encJsSize = fileSizeKB(path.join(__dirname, "pkg-encoder", "zmbc_web_encoder.js"));
+
+      // Build component rows
+      const rows = [
+        { name: "zmbc-core", version: coreVer, size: "—" },
+        { name: "zmbc-decoder-wasm", version: decWasmVer, size: decWasmSize ?? "—" },
+        { name: "zmbc-encoder-wasm", version: encWasmVer, size: encWasmSize ?? "—" },
+        { name: "zmbc-player (desktop)", version: playerVer, size: "—" },
+        { name: "zmbc-encoder (CLI)", version: encoderVer, size: "—" },
+        { name: "zmbc-web-player-shared", version: sharedVer, size: "—" },
+        { name: "zmbc-web-player (build)", version: webVer, size: "—" },
+      ];
+
+      // Build note string for WASM binaries
+      const notes = [];
+      if (decWasmSize && decJsSize) {
+        notes.push(`WASM decoder: ${decWasmSize} binary + ${decJsSize} JS glue`);
+      } else if (decWasmSize) {
+        notes.push(`WASM decoder: ${decWasmSize}`);
+      }
+      if (encWasmSize && encJsSize) {
+        notes.push(`Encoder: ${encWasmSize} binary + ${encJsSize} JS glue`);
+      } else if (encWasmSize) {
+        notes.push(`Encoder: ${encWasmSize}`);
+      }
+      const versionNotes = notes.length > 0 ? notes.join(" · ") : "";
+
+      return `
+export const components = ${JSON.stringify(rows)};
+export const versionNotes = ${JSON.stringify(versionNotes)};
+`;
+    },
+  };
+}
+
+// Encoder WASM: use the dev (unoptimized) build for dev/test (npx vite,
+// vitest, Playwright E2E) to avoid the wasm-bindgen externref table grow
+// bug (WebAssembly.Table.grow(): failed to grow table by N) that affects
+// release-optimized wasm in certain V8/Chrome environments.
+// The production build (pnpm build → NODE_ENV=production) uses the
+// release-optimized build from pkg-encoder/.
+const useDevEncoderWasm =
+  process.env.NODE_ENV !== "production" &&
+  fs.existsSync(path.resolve(__dirname, "pkg-encoder-dev", "zmbc_web_encoder.js"));
+
+export default defineConfig({
+  define: {
+    "import.meta.env.VITE_SITE_TITLE":
+      JSON.stringify(process.env.VITE_SITE_TITLE),
+  },
+  plugins: [versionsPlugin()],
+  base: "./",
+  build: {
+    target: "es2022",
+  },
+  optimizeDeps: {
+    exclude: ["zmbc-decoder-wasm", "zmbc-web-encoder", "zmbc-web-player-shared"],
+  },
+  server: {
+    proxy: {
+      "/manifest.json": {
+        target: "http://localhost:8000",
+        changeOrigin: true,
+      },
+      "/zmbc-tv": {
+        target: "http://localhost:8000",
+        changeOrigin: true,
+      },
+      "/data": {
+        target: "http://localhost:8000",
+        changeOrigin: true,
+      },
+    },
+  },
+  resolve: {
+    alias: {
+      "zmbc-decoder-wasm": path.resolve(
+        __dirname,
+        "pkg",
+        "zmbc_decoder_wasm.js",
+      ),
+      "zmbc-web-encoder": useDevEncoderWasm
+        ? path.resolve(__dirname, "pkg-encoder-dev", "zmbc_web_encoder.js")
+        : path.resolve(__dirname, "pkg-encoder", "zmbc_web_encoder.js"),
+      "zmbc-web-player-shared": path.resolve(
+        __dirname,
+        "..",
+        "zmbc-web-player-shared",
+        "src",
+      ),
+    },
+  },
+  test: {
+    // Exclude Playwright E2E tests from vitest.
+    exclude: ["**/*.spec.ts", "node_modules/**"],
+  },
+});

@@ -74,19 +74,19 @@ repos:
       # unstaged changes during a partial commit.
       - id: web-tsc
         name: tsc --noEmit (zmbc-web-player)
-        entry: bash -c 'cd zmbc-web-player && npx --yes tsc --noEmit'
+        entry: bash -c 'cd frontend/zmbc-web-player && npx --yes tsc --noEmit'
         language: system
         types: [file]
-        files: ^zmbc-web-player/
+        files: ^frontend/zmbc-web-player/
         pass_filenames: false
         stages: [pre-push]
 
       - id: web-tsc-new
         name: tsc --noEmit (zmbc-web-player)
-        entry: bash -c 'cd zmbc-web-player && npx --yes tsc --noEmit'
+        entry: bash -c 'cd frontend/zmbc-web-player && npx --yes tsc --noEmit'
         language: system
         types: [file]
-        files: ^zmbc-web-player/
+        files: ^frontend/zmbc-web-player/
         pass_filenames: false
         stages: [pre-push]
 

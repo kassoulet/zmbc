@@ -1,4 +1,4 @@
-# Changelog — zmbc.stream
+# Changelog — ZMBC Video Platform
 
 All notable changes to this project are documented here.
 

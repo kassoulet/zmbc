@@ -1,0 +1,47 @@
+[package]
+name = "zmbc-core"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2021"
+description = "Shared core library for the ZMBC Video Platform — format types, header parsing, and frame iteration"
+rust-version = "1.97.0"
+
+[features]
+# Optional: emit a warning (via eprintln!) when a GOP's decoded pixel buffer
+# exceeds MEMORY_BUDGET_WARN_BYTES (1 GiB by default). Useful for catching
+# misconfigured keyframe intervals on memory-constrained targets.
+memory-budget-assert = []
+
+[dependencies]
+byteorder = "1"
+crc32c = "0.6"
+flate2 = "1"
+zstd = { version = "0.13", features = ["wasm"] }
+
+[dev-dependencies]
+# Used by the FLAC audio pipeline integration test
+# (tests/flac_audio_pipeline_round_trip.rs) to decode the
+# decompressed gop_audio_payload and verify the full
+# decompress → FlacReader → PCM pipeline works end-to-end on a
+# real fixture.
+claxon = "0.4"
+# Used by tests/multi_gop_flac_audio_slices.rs to synthesize a
+# multi-GOP .zmbc with real FLAC audio payloads.
+flacenc = "0.5.1"
+# Used by the same test to compress the synthesized FLAC streams.
+flate2 = "1"
+# Used by tests/multi_gop_flac_audio_slices.rs to compress the
+# synthesized FLAC streams with zstd.
+zstd = "0.13"
+# (No other dev-deps.) Cross-binary integration tests that need to
+# spawn `zmbc-encoder` do so via `cargo run --bin zmbc-encoder`
+# from `env!("CARGO")` — Cargo's workspace resolver finds the
+# binary by name without any dev-dep declaration.
+
+# Criterion micro-benchmarks for the codec + per-frame math hot paths.
+# Run via: cargo bench -p zmbc-core
+criterion = { version = "0.8", features = ["html_reports"] }
+
+[[bench]]
+name = "codec_bench"
+harness = false

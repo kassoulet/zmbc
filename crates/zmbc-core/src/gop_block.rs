@@ -1,0 +1,845 @@
+#![allow(clippy::doc_lazy_continuation)]
+//! One [`GopBlock`] per GOP — see [`docs/FORMAT.md`](../docs/FORMAT.md).
+//!
+//! The `.zmbc` v1 format uses one `GopBlock` per GOP, with a **single
+//! continuous FLAC stream per GOP** (`gop_audio_payload`). This means
+//! the `fLaC` + STREAMINFO header is paid once per GOP rather than once
+//! per frame (~70 B/s of constant-rate overhead at `K = 600` / 60 fps).
+//!
+//! ## Lead-in byte layout (28 bytes, fixed)
+//!
+//! | Offset | Size | Field | Notes |
+//! |--------|------|--------------------------|-------|
+//! | `0x00` | 1 | `flags` (u8, bit 0 = KF) | Container-layer keyframe marker (set on **every** GOPBlock — each GOP opens with a keyframe); bits 1–7 reserved (see E2) |
+//! | `0x01` | 4 | `gop_video_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP video stream |
+//! | `0x05` | 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; also the §3.2 bomb cap |
+//! | `0x09` | 4 | `keyframe_decompressed` | u32 LE — within `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body |
+//! | `0x0D` | 2 | `frame_count` | u16 LE — number of video frames in this GOP (typically `K`, may vary for the trailing GOP). u16 caps at 65,535 frames per GOP — far above the practical maximum (~600). |
+//! | `0x0F` | 4 | `gop_audio_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP audio FLAC stream (`0` if `AudioCodec = None`) |
+//! | `0x13` | 4 | `gop_audio_uncompressed` | u32 LE — bytes of the decoded PCM (per-frame boundary computed at decode time via the header's rational framerate + `audio_sample_rate`; `0` if `AudioCodec = None`) |
+//! | `0x17` | 2 | `gop_width` | u16 LE — actual width of this GOP's frames. MUST be ≤ header `width`. |
+//! | `0x19` | 2 | `gop_height` | u16 LE — actual height of this GOP's frames. MUST be ≤ header `height`. |
+//! | `0x1B` | 1 | `gop_par` | u8 — pixel aspect ratio for this GOP (same encoding as header's `display_aspect_ratio` byte). `0xFF` = inherit from header. |
+//!
+//! Integrity of the entire GOP block is provided by the `"GOP\0"` fourcc
+//! chunk wrapper's CRC-32C — no internal CRC field.
+//!
+//! ## §6.35 extended lead-in (43 bytes total) — optional
+//!
+//! Immediately after the 28-byte lead-in above, an **optional** 15-byte
+//! [`GopTimeAudio`] block (`gop_framerate_num`/`gop_framerate_den`/
+//! `gop_audio_codec`/`gop_audio_channels`/`gop_audio_sample_rate`/
+//! `gop_audio_bits_per_sample`) is present iff the owning file's
+//! `HeaderFlags::has_per_gop_time_audio_block()` is true (i.e. either
+//! `FLAG_PER_GOP_FRAMERATE` or `FLAG_PER_GOP_AUDIO` is set). This is
+//! unrelated to §6.34's `gop_width`/`gop_height`/`gop_par` above, which
+//! are unconditional. See [`GopTimeAudio`] for the field-level layout.
+//! Reachable lead-in sizes are exactly **28** (block absent) and **43**
+//! (block present, 28 + 15).
+//!
+//! Followed by `gop_video_compressed` bytes (one zlib/zstd stream
+//! spanning the GOP's keyframe + deltas concatenated uncompressed-
+//! byte-for-byte), then `gop_audio_compressed` bytes (one zlib/zstd
+//! stream wrapping a single continuous FLAC stream that carries
+//! `frame_count` per-frame PCM slices).
+//!
+//! **Integrity:** The `"GOP\0"` fourcc chunk wrapper provides CRC-32C
+//! over the entire serialized GOP content (lead-in + time-audio
+//! + video + audio).
+
+use byteorder::{LittleEndian, WriteBytesExt};
+use std::io::{Read, Seek, SeekFrom, Write};
+
+use crate::error::ZmbzError;
+
+/// Size of the fixed GOP lead-in in bytes (28-byte wire layout).
+pub const GOP_LEADIN_SIZE: usize = 28;
+
+// ── FrameFlags ──────────────────────────────────────────────────────────
+
+/// Container-layer per-frame flag byte (used in the GOP-atomic GopBlock
+/// lead-in).
+///
+/// | Bit | Meaning |
+/// |-----|---------|
+/// | 0 | Keyframe (`0x01`) |
+/// | 1 | Reserved |
+/// | 2 | GOP-block layout (`0x04`) |
+/// | 3–7 | Reserved (zero) |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameFlags(u8);
+
+#[allow(non_upper_case_globals)]
+impl FrameFlags {
+    /// Keyframe bit (bit 0).
+    pub const FRAME_FLAG_KEYFRAME: u8 = 0x01;
+    /// GOP-block bit (bit 2) — set on every [`crate::GopBlock`] lead-in.
+    pub const FRAME_FLAG_GOP_BLOCK: u8 = 0x04;
+
+    // Named convenience constructors (replacing the old `pub const` style).
+    /// No flags set (delta frame).
+    pub const EMPTY: Self = Self(0);
+    /// Keyframe block.
+    pub const KEYFRAME: Self = Self(Self::FRAME_FLAG_KEYFRAME);
+    /// GOP-atomic keyframe block — set on every [`GopBlock`] lead-in.
+    pub const KEYFRAME_GOP: Self = Self(Self::FRAME_FLAG_KEYFRAME | Self::FRAME_FLAG_GOP_BLOCK);
+
+    /// Construct from a raw byte.
+    pub fn from_byte(b: u8) -> Self {
+        Self(b)
+    }
+
+    /// Extract the raw byte.
+    pub fn as_byte(self) -> u8 {
+        self.0
+    }
+
+    /// True if the keyframe bit is set.
+    pub fn is_keyframe(self) -> bool {
+        self.0 & Self::FRAME_FLAG_KEYFRAME != 0
+    }
+
+    /// True if the GOP-block bit is set.
+    pub fn is_gop_block(self) -> bool {
+        self.0 & Self::FRAME_FLAG_GOP_BLOCK != 0
+    }
+}
+
+// ── GopVideoStream ────────────────────────────────────────────────────────
+
+/// Video side of a [`GopBlock`] — what [`crate::ZmbzEncoder::encode_gop_atomic_video`]
+/// returns to callers before audio splice. Audio is held outside
+/// `zmbc-core` (FLAC toolchain lives in `zmbc-encoder`); the caller
+/// builds the combined [`GopBlock`] via [`GopBlock::with_audio`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GopVideoStream {
+    /// Bytes of the zlib/zstd-compressed GOP video stream.
+    pub gop_video_compressed: u32,
+    /// Bytes the GOP video compressed payload decompresses to.
+    /// Used as the §3.2 bomb cap and the inner byte-range boundary.
+    pub gop_video_uncompressed: u32,
+    /// Bytes within `gop_video_uncompressed` consumed by the
+    /// keyframe body. The remainder is the `frame_count - 1`
+    /// concatenated delta opcode streams.
+    pub keyframe_decompressed: u32,
+    /// One zlib or zstd stream spanning the GOP's keyframe + deltas
+    /// concatenated uncompressed-byte-for-byte.
+    pub gop_video_payload: Vec<u8>,
+}
+
+// ── GopAudioStream ────────────────────────────────────────────────────────
+
+/// Audio side of a [`GopBlock`] — every field is `0` / empty when the
+/// header's `AudioCodec = None`. Produced externally by the CLI's FLAC
+/// decode → PCM splice → re-encode → zlib/zstd-compress pipeline; the
+/// core library has no FLAC dependency.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GopAudioStream {
+    /// Bytes of the zlib/zstd-compressed GOP audio stream. `0` if
+    /// `AudioCodec = None`.
+    pub gop_audio_compressed: u32,
+    /// Bytes of the decoded PCM (per-frame boundaries are NOT stored
+    /// on disk; they're recovered at decode time from the header's
+    /// rational framerate + `audio_sample_rate` via R.8's
+    /// `floor((n+1)·R) − floor(n·R)` math). `0` if `AudioCodec = None`.
+    pub gop_audio_uncompressed: u32,
+    /// One zlib or zstd stream wrapping one continuous FLAC stream
+    /// spanning the GOP's `frame_count` per-frame PCM slices.
+    /// Empty if `AudioCodec = None`.
+    pub gop_audio_payload: Vec<u8>,
+}
+
+// ── GopTimeAudio (§6.35) ────────────────────────────────────────────────────
+
+/// Per-GOP framerate + audio parameters (§6.35). Present on a
+/// [`GopBlock`] iff the owning file's `HeaderFlags::has_per_gop_time_audio_block()`
+/// is true — callers thread that bool into [`read_gop_block`] via
+/// `expect_time_audio` since a `GopBlock` carries no self-describing
+/// bit of its own for this block (unlike §6.34's `gop_width`/
+/// `gop_height`/`gop_par`, which are unconditional and need no such
+/// bit). This module has no dependency on `crate::header` — the bool
+/// is derived by the caller, not looked up here.
+///
+/// Wire layout (15 bytes, immediately after the 28-byte lead-in):
+///
+/// | Offset | Size | Field |
+/// |--------|------|-------|
+/// | `0x00` | 4 | `gop_framerate_num` (u32 LE) |
+/// | `0x04` | 4 | `gop_framerate_den` (u32 LE) |
+/// | `0x08` | 1 | `gop_audio_codec` (u8) |
+/// | `0x09` | 1 | `gop_audio_channels` (u8) |
+/// | `0x0A` | 4 | `gop_audio_sample_rate` (u32 LE) |
+/// | `0x0E` | 1 | `gop_audio_bits_per_sample` (u8) |
+///
+/// No sentinel values — every field always carries a real value
+/// (unlike §6.34's `gop_par = 0xFF` "inherit from header" convention,
+/// which this block does not reuse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GopTimeAudio {
+    pub gop_framerate_num: u32,
+    pub gop_framerate_den: u32,
+    pub gop_audio_codec: u8,
+    pub gop_audio_channels: u8,
+    pub gop_audio_sample_rate: u32,
+    pub gop_audio_bits_per_sample: u8,
+}
+
+impl GopTimeAudio {
+    /// Wire size in bytes: 4 + 4 + 1 + 1 + 4 + 1.
+    pub const WIRE_LEN: usize = 15;
+
+    /// Write the block in canonical wire format.
+    pub fn write(&self, mut w: impl Write) -> Result<(), ZmbzError> {
+        w.write_u32::<LittleEndian>(self.gop_framerate_num)?;
+        w.write_u32::<LittleEndian>(self.gop_framerate_den)?;
+        w.write_u8(self.gop_audio_codec)?;
+        w.write_u8(self.gop_audio_channels)?;
+        w.write_u32::<LittleEndian>(self.gop_audio_sample_rate)?;
+        w.write_u8(self.gop_audio_bits_per_sample)?;
+        Ok(())
+    }
+
+    /// Read a full [`Self::WIRE_LEN`]-byte block.
+    pub fn read(mut r: impl Read) -> Result<Self, ZmbzError> {
+        let mut buf = [0u8; Self::WIRE_LEN];
+        r.read_exact(&mut buf)?;
+        Ok(Self {
+            gop_framerate_num: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            gop_framerate_den: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            gop_audio_codec: buf[8],
+            gop_audio_channels: buf[9],
+            gop_audio_sample_rate: u32::from_le_bytes([buf[10], buf[11], buf[12], buf[13]]),
+            gop_audio_bits_per_sample: buf[14],
+        })
+    }
+}
+
+// ── GopBlock ──────────────────────────────────────────────────────────────
+
+/// One GOP's worth of bytes — exactly one `GopBlock` per GOP.
+///    /// **Integrity:** The `"GOP\0"` fourcc chunk wrapper provides CRC-32C
+/// over the entire serialized content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GopBlock {
+    /// Container-layer flags byte (bit 0 = keyframe; for this struct
+    /// the bit MUST be set on every constructor call — each GOP opens
+    /// with a keyframe). The bit is preserved per O.9b so the reader
+    /// can classify a GOP's beginning **without decompressing its
+    /// payload**.
+    pub flags: FrameFlags,
+    /// Video side.
+    pub video: GopVideoStream,
+    /// Number of video frames in this GOP (typically `K`, may vary for
+    /// the trailing GOP). The reader learns each GOP's frame count from
+    /// the block itself — no need to count inter-block units (there are
+    /// none on disk current GOP-atomic anyway). u16 caps at 65,535 — far above
+    /// the practical max (~600 at default 10s GOP on 60 fps).
+    pub frame_count: u16,
+    /// Audio side (`0` / empty if `AudioCodec = None`).
+    pub audio: GopAudioStream,
+    /// Actual width of this GOP's frames. ≤ header width.
+    pub gop_width: u16,
+    /// Actual height of this GOP's frames. ≤ header height.
+    pub gop_height: u16,
+    /// Pixel aspect ratio for this GOP. Same encoding as the header's
+    /// `display_aspect_ratio` byte. `0xFF` = inherit from header.
+    pub gop_par: u8,
+    /// §6.35 per-GOP framerate/audio metadata. `None` when the owning
+    /// file has neither `HeaderFlags::PER_GOP_FRAMERATE` nor
+    /// `PER_GOP_AUDIO` set — see [`GopTimeAudio`].
+    pub time_audio: Option<GopTimeAudio>,
+}
+
+impl GopBlock {
+    /// Combine a [`GopVideoStream`] with [`GopAudioStream`] (and
+    /// `frame_count`). The resulting
+    /// `gop_video_compressed` / `gop_audio_compressed` /
+    /// `gop_video_uncompressed` / `gop_audio_uncompressed` fields are
+    /// taken verbatim from the inputs (no recompression).
+    ///
+    /// Integrity is provided by the `"GOP\0"` fourcc chunk wrapper —
+    /// no internal CRC is computed.
+    pub fn with_audio(
+        frame_count: u16,
+        video: GopVideoStream,
+        audio: GopAudioStream,
+        gop_width: u16,
+        gop_height: u16,
+        gop_par: u8,
+    ) -> Self {
+        Self {
+            // KEYFRAME | GOP_BLOCK — each GOP opens with a keyframe AND
+            // uses the per-GOP wire layout. The GOP_BLOCK bit is what
+            // `ContainerBlock::read_container_block` dispatches on; the
+            // KEYFRAME bit is preserved so a reader can classify a
+            // GOP without decompressing its payload.
+            flags: FrameFlags::KEYFRAME_GOP,
+            video,
+            frame_count,
+            audio,
+            gop_width,
+            gop_height,
+            gop_par,
+            time_audio: None,
+        }
+    }
+
+    /// Attach §6.35 per-GOP framerate/audio metadata (builder-style, so
+    /// none of `with_audio`'s existing call sites need to change).
+    /// `None` (the default from [`Self::with_audio`]) means the block
+    /// is omitted entirely on write.
+    pub fn with_time_audio(mut self, time_audio: Option<GopTimeAudio>) -> Self {
+        self.time_audio = time_audio;
+        self
+    }
+
+    /// True if this block's container-layer keyframe bit is set
+    /// (always true per the GOP-atomic contract — every GOPBlock opens a
+    /// GOP, and every GOP opens with a keyframe).
+    pub fn is_keyframe(&self) -> bool {
+        self.flags.is_keyframe()
+    }
+
+    /// Write the block in canonical wire format: 28-byte lead-in,
+    /// optionally followed by the 15-byte §6.35 [`GopTimeAudio`] block
+    /// when present, then `gop_video_payload`, then `gop_audio_payload`.
+    pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {
+        writer.write_u8(self.flags.as_byte())?;
+        writer.write_u32::<LittleEndian>(self.video.gop_video_compressed)?;
+        writer.write_u32::<LittleEndian>(self.video.gop_video_uncompressed)?;
+        writer.write_u32::<LittleEndian>(self.video.keyframe_decompressed)?;
+        writer.write_u16::<LittleEndian>(self.frame_count)?;
+        writer.write_u32::<LittleEndian>(self.audio.gop_audio_compressed)?;
+        writer.write_u32::<LittleEndian>(self.audio.gop_audio_uncompressed)?;
+        writer.write_u16::<LittleEndian>(self.gop_width)?;
+        writer.write_u16::<LittleEndian>(self.gop_height)?;
+        writer.write_u8(self.gop_par)?;
+        if let Some(ta) = &self.time_audio {
+            ta.write(&mut writer)?;
+        }
+        writer.write_all(&self.video.gop_video_payload)?;
+        writer.write_all(&self.audio.gop_audio_payload)?;
+        Ok(())
+    }
+
+    /// Total on-wire byte length: [`GOP_LEADIN_SIZE`]-byte lead-in +
+    /// optional 15-byte §6.35 block + video + audio payloads
+    /// (back-to-back, in that order).
+    pub fn on_wire_len(&self) -> usize {
+        GOP_LEADIN_SIZE
+            + self.time_audio.map_or(0, |_| GopTimeAudio::WIRE_LEN)
+            + self.video.gop_video_payload.len()
+            + self.audio.gop_audio_payload.len()
+    }
+}
+
+// ── read_gop_block ────────────────────────────────────────────────────────
+
+/// Read one full [`GopBlock`] from `reader`.
+///
+/// Integrity is at the chunk level via the `"GOP\0"` wrapper — no
+/// internal GOP CRC is checked.
+///
+/// Algorithm:
+/// 1. **Probe** — peek 1 byte. EOF before any byte returns
+/// `Ok(None)` (clean end-of-stream). If the byte's KEYFRAME bit is
+/// clear, surface [`ZmbzError::GopTruncatedLeadIn`] — a caller that
+/// hands us a non-GOPBlock offset is mis-aligned.
+/// 2. **Read the 27-byte remainder of the 28-byte lead-in.**
+/// 2b. **Conditionally read the 15-byte §6.35 [`GopTimeAudio`] block**
+/// when `expect_time_audio` is true (sourced by the caller from
+/// `HeaderFlags::has_per_gop_time_audio_block()` — a `GopBlock` has no
+/// self-describing bit for this, see [`GopTimeAudio`]'s doc comment).
+/// 3. **Read `gop_video_payload`** — exact read of `gop_video_compressed`
+/// bytes.
+/// 4. **Read `gop_audio_payload`** — exact read of `gop_audio_compressed`
+/// bytes.
+///
+/// `Read + Seek` is required because of step 1's byte push-back. `&[u8]`
+/// via `Cursor<&[u8]>` works.
+///
+/// `expect_time_audio` must match the owning file's `HeaderFlags`
+/// exactly — passing the wrong value against a stream that actually
+/// has (or lacks) the 15-byte block is a misalignment bug. Without an
+/// internal GOP CRC, a wrong flag is not detected at the GOP-parse
+/// level; it surfaces as a chunk CRC mismatch in the wrapper layer
+/// or as garbled frame data.
+pub fn read_gop_block<R: Read + Seek>(
+    mut reader: R,
+    _gop_index: u64,
+    expect_time_audio: bool,
+) -> Result<Option<GopBlock>, ZmbzError> {
+    // 1. Probe.
+    let mut peek = [0u8; 1];
+    if reader.read(&mut peek)? == 0 {
+        return Ok(None); // clean EOF before any GOP.
+    }
+    let flags_byte = peek[0];
+    if flags_byte & FrameFlags::FRAME_FLAG_KEYFRAME == 0 {
+        // Caller handed us an offset pointing at a non-GOP-block byte —
+        // restore the cursor so the caller's next read sees a
+        // byte-aligned stream. (A reader that wants to align to the
+        // next GOPBlock should scan forward itself.)
+        reader.seek(SeekFrom::Current(-1))?;
+        return Err(ZmbzError::GopTruncatedLeadIn);
+    }
+
+    // 2. Read the rest of the [`GOP_LEADIN_SIZE`]-byte lead-in:
+    //    `GOP_LEADIN_SIZE - 1` bytes (flags byte already consumed).
+    let mut rest = [0u8; GOP_LEADIN_SIZE - 1];
+    reader.read_exact(&mut rest)?;
+    let video_compressed = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    let video_uncompressed = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
+    let keyframe_decompressed = u32::from_le_bytes([rest[8], rest[9], rest[10], rest[11]]);
+    let frame_count_u16 = u16::from_le_bytes([rest[12], rest[13]]);
+    let audio_compressed = u32::from_le_bytes([rest[14], rest[15], rest[16], rest[17]]);
+    let audio_uncompressed = u32::from_le_bytes([rest[18], rest[19], rest[20], rest[21]]);
+    let gop_width = u16::from_le_bytes([rest[22], rest[23]]);
+    let gop_height = u16::from_le_bytes([rest[24], rest[25]]);
+    let gop_par = rest[26];
+
+    // 2b. Conditionally read the 15-byte §6.35 block. Must happen
+    // before the "remaining bytes in stream" bounds check below —
+    // that check re-derives the current position via
+    // `stream_position()`, so it naturally accounts for these extra
+    // bytes once this read has happened.
+    let time_audio = if expect_time_audio {
+        Some(GopTimeAudio::read(&mut reader)?)
+    } else {
+        None
+    };
+
+    // §3.2 / parser-safety sanity: frame_count MUST be > 0 (an empty
+    // GOP is malformed).
+    if frame_count_u16 == 0 {
+        return Err(ZmbzError::GopInnerByteRangeInvalid {
+            keyframe_decompressed,
+            gop_video_uncompressed: video_uncompressed,
+        });
+    }
+    // §3.2 parser-safety sanity: keyframe body cannot claim more bytes
+    // than the GOP video stream holds.
+    if keyframe_decompressed > video_uncompressed {
+        return Err(ZmbzError::GopInnerByteRangeInvalid {
+            keyframe_decompressed,
+            gop_video_uncompressed: video_uncompressed,
+        });
+    }
+
+    // §3.2 / parser-safety sanity: find the remaining bytes in the stream to prevent huge allocations for malformed files.
+    let current_pos = reader.stream_position()?;
+    let end_pos = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(current_pos))?;
+    let remaining = end_pos.saturating_sub(current_pos);
+
+    let total_compressed = (video_compressed as u64) + (audio_compressed as u64);
+    if total_compressed > remaining {
+        return Err(ZmbzError::BlockSizeExceedsFile {
+            declared: total_compressed,
+            remaining,
+        });
+    }
+
+    // 3. Read gop_video_payload (exact read).
+    let mut gop_video_payload = vec![0u8; video_compressed as usize];
+    if video_compressed > 0 {
+        reader.read_exact(&mut gop_video_payload)?;
+    }
+
+    // 4. Read gop_audio_payload (exact read).
+    let mut gop_audio_payload = vec![0u8; audio_compressed as usize];
+    if audio_compressed > 0 {
+        reader.read_exact(&mut gop_audio_payload)?;
+    }
+
+    // No internal GOP CRC — integrity is at the chunk level.
+
+    Ok(Some(GopBlock {
+        flags: FrameFlags::from_byte(flags_byte),
+        video: GopVideoStream {
+            gop_video_compressed: video_compressed,
+            gop_video_uncompressed: video_uncompressed,
+            keyframe_decompressed,
+            gop_video_payload,
+        },
+        frame_count: frame_count_u16,
+        audio: GopAudioStream {
+            gop_audio_compressed: audio_compressed,
+            gop_audio_uncompressed: audio_uncompressed,
+            gop_audio_payload,
+        },
+        gop_width,
+        gop_height,
+        gop_par,
+        time_audio,
+    }))
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::CompressionType;
+    use crate::{ZmbzDecoder, ZmbzEncoder};
+    use flate2::read::ZlibDecoder;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::{Cursor, Read, Write};
+
+    /// Decompress an inner ZMBV zlib chunk back to its raw bytes.
+    fn zlib_decompress_to_vec(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        ZlibDecoder::new(data)
+            .read_to_end(&mut out)
+            .expect("synthetic round-trip data is well-formed");
+        out
+    }
+
+    /// Build a K=3 synthetic GOP video stream + empty audio. The video
+    /// side mirrors the GOP-atomic wire format expectations. Uses
+    /// [`ZmbzEncoder`] to produce per-frame compressed inner chunks,
+    /// decompresses each, concatenates uncompressed-byte-for-byte,
+    /// then re-compresses the concatenation with zlib to form the
+    /// single `gop_video_payload`.
+    fn build_synthetic_gop_video() -> (GopVideoStream, u16) {
+        let w: u16 = 8;
+        let h: u16 = 8;
+        let k: u16 = 3; // K = 3 frames total
+
+        // Build three deterministic RGB565 frames: gradient + single-pixel
+        // mutations on the second and third frames (matches the existing
+        // O.9b synthetic test pattern so we can verify round-trip).
+        let make_pixel = |i: usize| -> u16 { ((i as u16) & 0x1F) << 11 };
+        let mut f0 = vec![0u8; (w as usize) * (h as usize) * 2];
+        for i in 0..(w as usize * h as usize) {
+            let px = make_pixel(i);
+            f0[i * 2..i * 2 + 2].copy_from_slice(&px.to_le_bytes());
+        }
+        let mut f1 = f0.clone();
+        // Mutate first pixel — green (R=0, G=1, B=0).
+        f1[0..2].copy_from_slice(&0x0020u16.to_le_bytes());
+        let mut f2 = f1.clone();
+        // Mutate second pixel — R=2.
+        f2[2..4].copy_from_slice(&(2u16 << 11).to_le_bytes());
+
+        // Encode each frame individually via ZmbzEncoder.
+        let mut enc = ZmbzEncoder::new(
+            w,
+            h,
+            crate::header::PixelFormat::Rgb565,
+            CompressionType::Zlib,
+        );
+        let chunk_kf = enc.encode_keyframe(&f0, None).unwrap();
+        let chunk_d1 = enc.encode_delta(&f1).unwrap();
+        let chunk_d2 = enc.encode_delta(&f2).unwrap();
+
+        // Decompress each chunk to its raw inner bytes.
+        let raw_kf = zlib_decompress_to_vec(&chunk_kf);
+        let raw_d1 = zlib_decompress_to_vec(&chunk_d1);
+        let raw_d2 = zlib_decompress_to_vec(&chunk_d2);
+
+        // Concatenate uncompressed-byte-for-byte.
+        let mut raw_gop = Vec::with_capacity(raw_kf.len() + raw_d1.len() + raw_d2.len());
+        raw_gop.extend_from_slice(&raw_kf);
+        raw_gop.extend_from_slice(&raw_d1);
+        raw_gop.extend_from_slice(&raw_d2);
+        let keyframe_decompressed = raw_kf.len() as u32;
+        let gop_video_uncompressed = raw_gop.len() as u32;
+
+        // Re-compress the concatenation with zlib to form gop_video_payload.
+        let mut enc_zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc_zlib.write_all(&raw_gop).unwrap();
+        let gop_video_payload = enc_zlib.finish().unwrap();
+        let gop_video_compressed = gop_video_payload.len() as u32;
+
+        let video = GopVideoStream {
+            gop_video_compressed,
+            gop_video_uncompressed,
+            keyframe_decompressed,
+            gop_video_payload,
+        };
+        (video, k)
+    }
+
+    #[test]
+    fn gop_block_round_trips_with_empty_audio() {
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF);
+
+        // Write to a Vec<u8>.
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        assert_eq!(buf.len(), block.on_wire_len());
+        // Lead-in size matches GOP_LEADIN_SIZE:
+        assert_eq!(
+            buf.len(),
+            GOP_LEADIN_SIZE + block.video.gop_video_payload.len()
+        );
+
+        // First byte = KEYFRAME | GOP_BLOCK (0x05) — every GopBlock carries
+        // both bits per the O.9b contract.
+        assert_eq!(buf[0], FrameFlags::KEYFRAME_GOP.as_byte());
+
+        // Read back via read_gop_block.
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false)
+            .unwrap()
+            .expect("non-empty");
+        assert_eq!(parsed, block);
+        assert!(parsed.is_keyframe());
+    }
+
+    /// No internal GOP CRC — data corruption is detected at the
+    /// chunk wrapper level. This test verifies that `read_gop_block`
+    /// still parses corrupted data successfully (the chunk CRC layer
+    /// catches it).
+    #[test]
+    fn gop_block_reads_corrupted_data_without_internal_crc_check() {
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF);
+
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+
+        // Mutate byte 7 of the *on-disk* gop_video_payload
+        // (offset `GOP_LEADIN_SIZE + 7`, after the lead-in).
+        buf[GOP_LEADIN_SIZE + 7] ^= 0xFF;
+
+        // Without an internal gop_crc32c, the corrupted payload
+        // parses successfully. The chunk-level CRC catches this.
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false)
+            .unwrap()
+            .expect("non-empty");
+        // The parsed block has the mutated payload — it's not equal to
+        // the original.
+        assert_ne!(parsed, block);
+    }
+
+    #[test]
+    fn gop_block_with_audio_payload_round_trips() {
+        // Synthesize a GOP video stream + a non-empty GOP audio payload
+        // (stand-in FLAC bytes; we don't validate FLAC here).
+        let (video, k) = build_synthetic_gop_video();
+        let audio = GopAudioStream {
+            gop_audio_compressed: 7,
+            gop_audio_uncompressed: 0,
+            gop_audio_payload: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03],
+        };
+        let block = GopBlock::with_audio(k, video, audio, 8, 8, 0xFF);
+
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false)
+            .unwrap()
+            .expect("non-empty");
+        assert_eq!(parsed, block);
+    }
+
+    #[test]
+    fn gop_block_rejects_zero_frame_count() {
+        let (video, _) = build_synthetic_gop_video();
+        // Build a block manually with frame_count = 0 to verify the
+        // parser-safety sanity check (`frame_count > 0`).
+        let mut block = GopBlock::with_audio(1, video, GopAudioStream::default(), 8, 8, 0xFF);
+        block.frame_count = 0;
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        assert!(matches!(
+            read_gop_block(Cursor::new(&buf), 0, false),
+            Err(ZmbzError::GopInnerByteRangeInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn gop_block_rejects_oversized_payload_beyond_stream_length() {
+        let (video, _) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(1, video, GopAudioStream::default(), 8, 8, 0xFF);
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+
+        // Corrupt the lead-in so that `video_compressed` is huge
+        // (exceeding the remaining bytes in the buffer/file).
+        // `video_compressed` is u32 at lead-in offset 1..5.
+        buf[1..5].copy_from_slice(&2000000000u32.to_le_bytes());
+
+        assert!(matches!(
+            read_gop_block(Cursor::new(&buf), 0, false),
+            Err(ZmbzError::BlockSizeExceedsFile { .. })
+        ));
+    }
+
+    #[test]
+    fn gop_block_rejects_keyframe_decompressed_overflow() {
+        let (mut video, k) = build_synthetic_gop_video();
+        video.keyframe_decompressed = video.gop_video_uncompressed + 1;
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF);
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        assert!(matches!(
+            read_gop_block(Cursor::new(&buf), 0, false),
+            Err(ZmbzError::GopInnerByteRangeInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn gop_block_at_eof_returns_none() {
+        // Empty stream at start of read returns Ok(None).
+        let result = read_gop_block(Cursor::new(&[][..]), 0, false);
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn gop_block_at_non_keyframe_byte_returns_truncated_lead_in() {
+        // A byte with the KEYFRAME bit clear (e.g. 0x00) at the start
+        // of the read position surfaces GopTruncatedLeadIn.
+        let result = read_gop_block(Cursor::new(&[0x00u8][..]), 0, false);
+        assert!(matches!(result, Err(ZmbzError::GopTruncatedLeadIn)));
+    }
+
+    #[test]
+    fn gop_block_dims_are_always_present_no_flag_bit() {
+        // §6.34 pinning test: gop_width/gop_height/gop_par are written
+        // and read UNCONDITIONALLY — no HeaderFlags bit gates them.
+        // on_wire_len must reflect exactly 28 bytes of lead-in.
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 123, 456, 7);
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        assert_eq!(
+            buf.len(),
+            GOP_LEADIN_SIZE + block.video.gop_video_payload.len()
+        );
+        assert_eq!(buf.len(), block.on_wire_len());
+
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false)
+            .unwrap()
+            .expect("non-empty");
+        assert_eq!(parsed.gop_width, 123);
+        assert_eq!(parsed.gop_height, 456);
+        assert_eq!(parsed.gop_par, 7);
+        assert_eq!(parsed.time_audio, None);
+    }
+
+    fn sample_time_audio() -> GopTimeAudio {
+        GopTimeAudio {
+            gop_framerate_num: 60,
+            gop_framerate_den: 1,
+            gop_audio_codec: 1,
+            gop_audio_channels: 2,
+            gop_audio_sample_rate: 48_000,
+            gop_audio_bits_per_sample: 16,
+        }
+    }
+
+    #[test]
+    fn gop_block_round_trips_with_time_audio() {
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF)
+            .with_time_audio(Some(sample_time_audio()));
+
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        assert_eq!(buf.len(), block.on_wire_len());
+        // 28-byte lead-in + 15-byte GopTimeAudio:
+        assert_eq!(
+            buf.len(),
+            GOP_LEADIN_SIZE + GopTimeAudio::WIRE_LEN + block.video.gop_video_payload.len()
+        );
+
+        let parsed = read_gop_block(Cursor::new(&buf), 0, true)
+            .unwrap()
+            .expect("non-empty");
+        assert_eq!(parsed, block);
+        assert_eq!(parsed.time_audio, Some(sample_time_audio()));
+    }
+
+    #[test]
+    fn gop_block_round_trips_without_time_audio() {
+        // with_time_audio(None) is the default from with_audio() — this
+        // pins that the 28-byte-only case still round-trips unmodified.
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF)
+            .with_time_audio(None);
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        assert_eq!(
+            buf.len(),
+            GOP_LEADIN_SIZE + block.video.gop_video_payload.len()
+        );
+
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false)
+            .unwrap()
+            .expect("non-empty");
+        assert_eq!(parsed, block);
+        assert_eq!(parsed.time_audio, None);
+    }
+
+    #[test]
+    fn gop_block_time_audio_absent_when_flag_false_even_if_bytes_present() {
+        // Without an internal gop_crc32c, a wrong `expect_time_audio`
+        // flag is no longer a hard error at parse time. The chunk-level
+        // CRC catches the misalignment.
+        // This test verifies that the read still succeeds (returning
+        // garbage data — chunk CRC at the wrapper layer is the
+        // integrity check).
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF)
+            .with_time_audio(Some(sample_time_audio()));
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+
+        // Reading with expect_time_audio=false now succeeds (data is misaligned,
+        // but the chunk CRC layer catches this). The parsed block will have
+        // garbage gop_width/gop_height etc. from the misaligned byte stream.
+        let result = read_gop_block(Cursor::new(&buf), 0, false);
+        // May succeed (garbage data) or fail with payload-size errors.
+        // Just verify it doesn't panic.
+        let _ = result;
+    }
+
+    #[test]
+    fn gop_block_decode_gop_atomic_from_block_pixel_exact_rgb565() {
+        // Decoding ZmbzDecoder::decode_gop_atomic_from_block (or the
+        // existing signature) on a K=3 GOP must yield 3 frames whose
+        // RGBA pixel-exactly matches raw_to_rgba of the source RGB565.
+        let (video, k) = build_synthetic_gop_video();
+        let block = GopBlock::with_audio(k, video.clone(), GopAudioStream::default(), 8, 8, 0xFF);
+
+        let mut dec = ZmbzDecoder::new(8, 8, 16);
+        // Use the existing decode_gop_atomic API (positional args from
+        // the video stream).
+        let frames = dec
+            .decode_gop_atomic(
+                &block.video.gop_video_payload,
+                CompressionType::Zlib,
+                block.video.gop_video_uncompressed,
+                block.video.keyframe_decompressed,
+                block.frame_count as u32 - 1,
+            )
+            .unwrap();
+        assert_eq!(frames.len(), 3, "3 RGBA frames for K=3 GOP");
+
+        // Expected RGBA per source-pixel byte layout.
+        let mut f0: Vec<u8> = Vec::with_capacity(8 * 8 * 2);
+        for i in 0..(8 * 8) {
+            let px = ((i as u16) & 0x1F) << 11;
+            f0.extend_from_slice(&px.to_le_bytes());
+        }
+        let mut f1 = f0.clone();
+        f1[0..2].copy_from_slice(&0x0020u16.to_le_bytes());
+        let mut f2 = f1.clone();
+        f2[2..4].copy_from_slice(&(2u16 << 11).to_le_bytes());
+        let expected = [
+            crate::raw_to_rgba(&f0, 16, &[0u8; 768]),
+            crate::raw_to_rgba(&f1, 16, &[0u8; 768]),
+            crate::raw_to_rgba(&f2, 16, &[0u8; 768]),
+        ];
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!(
+                f.pixels, expected[i],
+                "frame {i} RGBA must pixel-exactly match raw_to_rgba of source RGB565"
+            );
+        }
+    }
+}

@@ -86,7 +86,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 7 active open + 1 deferred post-1.0
+**Status:** 8 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -103,7 +103,7 @@ existing egui/eframe desktop player that decodes only `.zmbc` files via
 `zmbc-core`. Serves as a reference implementation. Workspace `Cargo.toml`
 and CI scripts need updating to reflect the rename.
 
-2. **Create a new `zmbc-player/` that also uses ffmpeg as a decoding
+2. **Create a new `crates/zmbc-player/` that also uses ffmpeg as a decoding
 backend** to support playing any video format — MP4, MKV, AVI, MOV, etc.
 
 **Two architectural approaches:**
@@ -186,7 +186,7 @@ Metadata:     studio (#/studio?url=...) → operator edits metadata → download
 
 **Design deliverables:**
 
-1. **Upload portal** (`zmbc-web-player/src/upload.ts`, `#/upload`):
+1. **Upload portal** (`frontend/zmbc-web-player/src/upload.ts`, `#/upload`):
    - Drag-and-drop `.zmbc` file upload with progress bar
    - Presigned POST to S3 endpoint
    - Header parsing via WASM decoder for file metadata display
@@ -233,7 +233,7 @@ JWT before touching any SceneID OAuth endpoints. This lets us develop and
 test all auth-dependent UI (login button, session UI, upload/studio gates)
 without needing OAuth client registration or internet access.
 
-- Add a lightweight JWT utility module (`zmbc-web-player/src/auth.ts`):
+- Add a lightweight JWT utility module (`frontend/zmbc-web-player/src/auth.ts`):
   - `generateMockToken(payload)` — creates a signed JWT using a local
     secret key (HMAC-SHA256, hardcoded dev key). Payload includes
     `sub`, `name`, `preferred_username`, `email`, `picture`, `iat`, `exp`
@@ -277,7 +277,7 @@ OAuth flow. The `auth.ts` module's interface stays the same — only the
 
 **Scope items (Phase 1):**
 1. **OAuth client registration** — contact SceneID admins to register
-   zmbc.stream, obtain client ID + secret for the web player domain
+   lowres.stream, obtain client ID + secret for the web player domain
 2. **Login button** — swap mock modal for real OAuth redirect to
    `id.scene.org/oauth/authorize/`. Handles callback with auth code
    exchange (via a small backend proxy or PKCE flow)
@@ -336,7 +336,7 @@ key-value notification layer to trigger catalog regeneration.
    publishes `{"event": "upload", "key": "{platform}/{compo}/{name}.zmbc"}`
    to Upstash Redis via `PUBLISH catalog:updates <message>`
 3. **Catalog worker** — subscribe handler that, on `catalog:updates`:
-   - Calls S3 ListObjects on `media.zmbc.stream` to enumerate all `.zmbc`
+   - Calls S3 ListObjects on `media.lowres.stream` to enumerate all `.zmbc`
      files (or uses the farm's existing catalog generator)
    - Regenerates `manifest.json` / `catalog.json` and uploads to S3
    - Sets `catalog:last_updated` timestamp for monitoring
@@ -399,7 +399,7 @@ no server-side daemon needed.
    - Periodic cleanup via key expiration (no explicit GC needed)
    - Displayed as "N watching now" badge below the video player
    - Also exposes a global `watching:total` key for "N people watching
-     zmbc.stream right now" in the footer
+     lowres.stream right now" in the footer
 
 4. **Trending this week** — Redis sorted set that aggregates engagement
    signals into a weekly trending score:
@@ -541,7 +541,7 @@ Flow:
 | `S3_REGION` | `us-east-1` | S3 region |
 | `S3_ACCESS_KEY` | `AKIA...` | S3 access key (write-capable) |
 | `S3_SECRET_KEY` | `...` | S3 secret key |
-| `UPLOAD_BUCKET` | `upload.zmbc.stream` | Bucket to receive uploads |
+| `UPLOAD_BUCKET` | `upload.lowres.stream` | Bucket to receive uploads |
 | `SCENEID_JWKS_URL` | `https://id.scene.org/.well-known/jwks.json` | SceneID public key for JWT verification |
 | `MAX_UPLOAD_SIZE` | `536870912` | Maximum upload size (500 MB) |
 | `PRESIGNED_URL_TTL` | `300` | Presigned URL lifetime in seconds |
@@ -686,14 +686,14 @@ S3 write endpoints must use an explicit origin allowlist, never
 `Access-Control-Allow-Origin: *`.
 
 - **Cloud Run (backend API):** set `Access-Control-Allow-Origin:
-  https://zmbc.stream` (plus `http://localhost:5173` for dev). Reject
+  https://lowres.stream` (plus `http://localhost:5173` for dev). Reject
   all other origins with a 403 or omit CORS headers so the browser blocks
   the cross-origin request.
 - **OVH S3 / RustFS (upload bucket):** the CORS configuration on the
-  `upload.zmbc.stream` bucket must list the exact allowed origins, not `*`.
+  `upload.lowres.stream` bucket must list the exact allowed origins, not `*`.
   Update the bucket CORS XML (already in deploy docs) from
   `<AllowedOrigin>*</AllowedOrigin>` to
-  `<AllowedOrigin>https://zmbc.stream</AllowedOrigin>`.
+  `<AllowedOrigin>https://lowres.stream</AllowedOrigin>`.
 - **Preflight handling:** ensure `OPTIONS` requests return the restricted
   `Access-Control-Allow-Origin` header, not a dynamic echo of the
   `Origin` request header (which would allow any origin).
@@ -705,7 +705,7 @@ S3 write endpoints must use an explicit origin allowlist, never
 1. Update Cloud Run backend CORS middleware to check origin against
    allowlist, return 403 for disallowed origins
 2. Update S3 bucket CORS XML (deploy docs + up.sh) to restrict
-   `upload.zmbc.stream` write operations to `https://zmbc.stream`
+   `upload.lowres.stream` write operations to `https://lowres.stream`
 3. Add `http://localhost:5173` to the allowlist for local dev
 4. Document the CORS policy in deploy/README.md with a warning about
    the security implications of widening it
@@ -729,7 +729,7 @@ attacker initiates an OAuth flow and tricks the victim into completing it.
    `crypto.getRandomValues(new Uint8Array(32))`, hex-encodes it
 2. State is stored in sessionStorage keyed as `oauth_state`
 3. Frontend redirects to SceneID: `id.scene.org/oauth/authorize/?state=<state>&...`
-4. SceneID redirects back to `zmbc.stream/callback?state=<returned_state>&code=...`
+4. SceneID redirects back to `lowres.stream/callback?state=<returned_state>&code=...`
 5. Frontend compares `returned_state` against `sessionStorage.oauth_state`
 6. If mismatch → abort login, show error, clear state from sessionStorage
 7. If match → proceed with auth code exchange, clear state from sessionStorage
@@ -770,7 +770,7 @@ theft. Two options, listed in order of preference:
   SameSite=Strict; Path=/; Max-Age=86400`)
 - The frontend never touches the JWT directly — it's automatically sent
   with same-origin requests via the `Cookie` header
-- Pros: invisible to XSS, automatically scoped to `zmbc.stream`, no
+- Pros: invisible to XSS, automatically scoped to `lowres.stream`, no
   JavaScript access needed
 - Cons: requires the backend to set the cookie (adds complexity to the
   OAuth callback handler), doesn't work across subdomains without
@@ -819,7 +819,7 @@ When a client starts a presigned POST multipart upload but never completes
 it (browser crash, tab closed mid-upload, network interruption), the
 partial upload parts remain in the S3 bucket indefinitely, consuming
 storage and leaving dangling state. S3 Lifecycle Rules configured on the
-`upload.zmbc.stream` bucket automatically detect and abort such orphans.
+`upload.lowres.stream` bucket automatically detect and abort such orphans.
 
 **Configuration:**
 
@@ -852,7 +852,7 @@ curl -X PUT \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
   -H "Content-Type: application/xml" \
   -d '... lifecycle XML ...' \
-  "https://s3.REGION.example.com/${UPLOAD_BUCKET:-upload.zmbc.stream}?lifecycle"
+  "https://s3.REGION.example.com/${UPLOAD_BUCKET:-upload.lowres.stream}?lifecycle"
 ```
 
 **Deploy docs update:** Add the lifecycle rule setup step to the S3
@@ -866,102 +866,156 @@ configuration section in `deploy/README.md` and `scripts/local/up.sh`.
 3. Document in CONTRIBUTING.md that this is an S3-native feature and
    downstream operators should configure it on their own buckets
 
-**Gating:** §B.2 (S3 bucket) for the production `upload.zmbc.stream`
+**Gating:** §B.2 (S3 bucket) for the production `upload.lowres.stream`
 bucket. For local dev with RustFS, lifecycle rules may not be supported
 — document as a best-effort config.
 
 **Scope note:** ~1 hour for the lifecycle XML + deploy docs + up.sh
 update. Simple config change, no code.
 
-### Generic platform audit — decouple repo from zmbc.stream
+### Per-GOP pixel format — auto-detect PAL8 when colors ≤ 256, or encode & pick smaller
 
 **Status:** [ ] open — Priority: Medium
 
+When encoding a GOP, automatically choose the optimal pixel format per GOP
+based on color complexity. Two approaches, implementable independently:
+
+**Approach A — threshold-based (simpler):**
+Count unique colors in each GOP's frame data. If ≤ 256, encode the GOP as
+PAL8 (8-bit paletted, 1 Bpp + 768-byte palette). Otherwise use the original
+RGB format (RGB555/RGB565/RGB888/XRGB8888).
+
+**Approach B — encode-and-compare (more thorough):**
+Encode the GOP in both the original pixel format AND PAL8, then pick
+whichever produces a smaller compressed payload. This catches edge cases
+where PAL8 is larger (e.g., high-frequency dithering that quantizes poorly)
+or where PAL8 is tiny (solid-color demoscene captions/text screens).
+
+**Format impact:**
+Currently, `PixelFormat` is global in the 36-byte header (§3.1 byte `0x0A`).
+Per-GOP pixel format switching requires a per-GOP pixel format byte. Two
+options:
+
+1. **Optional `gop_pixel_format` byte** — add a 1-byte field gated by a new
+   `HeaderFlags` bit (e.g., bit 5). When absent → all GOPs use header's
+   global pixel format. When present → each GOP's lead-in carries an extra
+   byte at the end declaring its own format. Minimal wire-format change,
+   backward compatible (old decoders see the flag bit zero and use the
+   header value).
+
+2. **Per-GOP format by header-level flag** — keep pixel format global in
+   the header; the encoder sets it to `PAL8` only if *every* GOP in the
+   file has ≤ 256 colors. Simpler but less flexible (can't mix PAL8 and
+   RGB GOPs in a single file).
+
+Both approaches reuse the existing PAL8 encoder path (`quantize_rgba_to_pal8`
+in `zmbc-encoder/src/pack.rs`), luma-sort palette logic (`sort_palette_by_luma`
+in `zmbc-core/src/encode.rs`), and the ffmpeg `palettegen`/`paletteuse`
+pipeline already wired up in `zmbc-encoder/src/streaming.rs`.
+
+**Implementation sketch:**
+
+1. **Format:** add `gop_pixel_format` byte (gated by `HeaderFlags` bit 5)
+   to the GOP lead-in, after `gop_par` at offset `0x1C`. New lead-in size:
+   28 bytes without, 29 bytes with.
+2. **Encoder (`streaming.rs`):**
+   - After assembling a GOP's decoded frames in RGBA, count unique colors
+     via a `FxHashSet<u32>` or similar.
+   - If ≤ 256: quantize to PAL8 (`quantize_rgba_to_pal8`), sort palette
+     by luma, encode keyframe + deltas in PAL8 via `ZmbzEncoder`.
+   - If > 256: encode in the original pixel format as today.
+   - (Approach B) Try both, compare compressed sizes, pick winner.
+3. **Decoder (`decode.rs` / `gop_block.rs`):**
+   - Read `gop_pixel_format` from lead-in when HeaderFlags bit 5 is set.
+   - Size the decoder and palette (if PAL8) per GOP's format.
+4. **Header factory:** ensure header `pixel_format` is set to the greedy
+   maximum (e.g., if any GOP uses XRGB8888, header says XRGB8888) or to
+   a sentinel that means "per-GOP format is in effect."
+
+**Caveats:**
+- PAL8 quantization is lossy for sources with > 256 colors (must never be
+  used for those). Approach A is safe (threshold gate). Approach B is also
+  safe (compares, won't pick PAL8 if quantized output is garbage).
+- Color counting at 60 fps is CPU work. For Approach A, short-circuit:
+  count until we exceed 256 and bail out early.
+- The ffmpeg `palettegen`/`paletteuse` pipeline is currently used for
+  PAL8 source files. This feature would need to invoke it for RGB sources
+  too — or use an in-process quantizer to avoid the ffmpeg round-trip.
+
+**Related prior art:**
+- §6.34: Per-GOP dimensions (`gop_width`/`gop_height`/`gop_par`) —
+  precedent for per-GOP metadata in the lead-in.
+- §6.35: Per-GOP framerate/audio — precedent for optional lead-in blocks
+  gated by `HeaderFlags` bits.
+- PAL8 palette luma-sort (already in `zmbc-core/src/encode.rs`).
+
+**Gating:** None — purely in-repo encoder work.
+
+**Scope note:** ~8-12 person-hours for Approach A (threshold), +4-8h for
+Approach B (encode-and-compare). Plus format spec update, tests, and
+documentation.
+
+### Generic platform audit — decouple repo from lowres.stream
+
+**Status:** [ ] open — Priority: Medium — Items 1a-1e ✅, Item 4 ✅, Items 2&5 partially done.
+
 This repo should be a **generic ZMBC video platform** — a reusable toolkit
 that any project can fork or vendor to build their own `.zmbc` streaming
-site. `zmbc.stream` is one downstream deployment, not the identity of the
-repo. Most of the documentation and code currently assumes `zmbc.stream`
+site. `lowres.stream` is one downstream deployment, not the identity of the
+repo. Most of the documentation and code currently assumes `lowres.stream`
 is the only consumer; this item audits and refactors everything to make
 the separation explicit.
 
-**Why this matters:**
+**Progress:**
 
-- **Third-party adoption.** A demoparty, a retrogaming museum, or a
-  personal archive site should be able to stand up a ZMBC player just by
-  configuring env vars and dropping in their `.zmbc` files — not by
-  forking and editing strings.
-- **Clear boundaries.** Separating "platform code" from "deployment
-  config" makes it obvious where to make changes for a different brand,
-  different auth provider, different S3 bucket layout.
-- **Sustainability.** The platform can evolve independently of
-  `zmbc.stream`'s specific feature requests. `zmbc.stream` becomes a thin
-  config layer on top.
+1. **Doc audit — remove `lowres.stream`-specific framing from platform docs.** ✅ **Done**
 
-**Scope items:**
+   1a. Root `README.md` — rewritten as generic platform intro (`b298e7e`).
+   1b. `docs/ARCHITECTURE.md` — ecosystem diagram reframed as example (`9c72c02`).
+   1c. `docs/ROADMAP.md` — title changed to "Roadmap — ZMBC Video Platform" (`f11e77e`).
+   1d. `docs/KANBAN.md` — same title treatment (`acb3c28`).
+   1e. `knowledge.md` — intro rewritten as generic platform (`b298e7e`).
 
-1. **Doc audit — remove `zmbc.stream`-specific framing from platform docs.**
-   Every doc in `docs/` and the root `README.md` should be reviewed for
-   language that assumes this repo *is* `zmbc.stream`. Replace with
-   project-neutral language where appropriate. The README should open
-   with "This repo provides the ZMBC video platform — a complete toolkit
-   for encoding, serving, and playing `.zmbc` files in the browser."
-   rather than "zmbc.stream is a playback pipeline..."
+2. **Configurability audit — identify hardcoded `lowres.stream` references
+   in source code.** ✅ **Hardcoded source references cleaned up.**
+   - Searched all `.ts`, `.rs`, `.py`, `.sh`, `.html`, `.yaml` files for
+     hardcoded `lowres.stream` strings.
+   - Fixed: `shaders.ts` docstring, `theme.ts` docstring, `nginx.conf`
+     header, farm `index.html` link text, `manifest.json` title.
+   - Remaining `lowres.stream` references in docs are contextual defaults
+     or canonical schema URLs — acceptable for an example deployment.
+   - Rust codec crates (`crates/`) have zero hardcoded `lowres.stream` refs.
 
-   1a. Root `README.md` — rewrite opening paragraph to position this as
-       the platform repo, mention `zmbc.stream` as one deployment example.
-   1b. `docs/ARCHITECTURE.md` — ensure §0 ecosystem diagram uses
-       `zmbc.stream` as an *example* deployment, not the only target.
-   1c. `docs/ROADMAP.md` — this file already says "Roadmap — zmbc.stream"
-       at the top; change to "Roadmap — ZMBC Video Platform".
-   1d. `docs/KANBAN.md` — same title treatment.
-   1e. `knowledge.md` — rewrite intro to position as generic platform.
+3. **Env-var reference doc.** ✅ **Covered by `docs/DOWNSTREAM.md` §2.**
+   The downstream guide contains a consolidated env-var reference covering
+   all subsystems (core, web player, farm, scripts) with defaults.
 
-2. **Configurability audit — identify hardcoded `zmbc.stream` references
-   in source code.**
-   - Search all `.ts`, `.rs`, `.py`, `.sh`, `.html`, `.yaml` files for
-     hardcoded `zmbc.stream` strings that should be env-var-driven.
-   - Candidates: CDN base URL, OAuth redirect URI, CORS origins, S3
-     bucket names, nginx `server_name`, Vite build config.
-   - Move hardcoded strings into `VITE_*` env vars for the web player
-     and config files / env vars for the farm and nginx.
+4. **Downstream onboarding guide.** ✅ **Done (`docs/DOWNSTREAM.md`).**
+   Complete guide covering: fork & clone, local dev quick start, env vars
+   reference, rebranding (including `VITE_SITE_TITLE`), S3 setup, deployment,
+   adding content, manifest schema, security checklist, troubleshooting,
+   feature matrix, fork hygiene, and upgrading.
 
-3. **Env-var reference doc.** Create a consolidated env-var reference
-   that lists every configuration point a downstream operator needs to
-   set to deploy their own ZMBC site. Include defaults where sensible.
-
-4. **Downstream onboarding guide.** Add a section to `CONTRIBUTING.md`
-   (or a new `docs/DOWNSTREAM.md`) that explains how to:
-   - Fork the repo and set up a local dev environment
-   - Configure env vars for a different brand name, CDN URL, S3 buckets
-   - Replace the auth provider (swap SceneID for a generic OAuth or
-     skip auth entirely)
-   - Customize the UI look and feel (CSS variables, logo swaps)
-   - Keep up with upstream changes
-
-5. **Code structure audit — isolate deployment-specific code.**
-   - Consider a `deploy/` directory structure that separates "platform
-     config" (what nginx looks like, what `up.sh` does) from "deployment
-     config" (specific to `zmbc.stream`).
-   - The `deploy/` directory currently holds production-ish config;
-     label it clearly as "example deployment config for zmbc.stream"
-     and provide override hooks for downstream operators.
+5. **Code structure audit — isolate deployment-specific code.** 🔜 **In progress.**
+   - Repo reorg (crates → `crates/`, frontend → `frontend/`, backend →
+     `backend/`, deploy → `backend/deploy/`) is staged but not yet committed.
+   - Remaining: commit the reorg, finalise deployment config separation.
 
 **Non-goals (what this item is NOT):**
 
 - This is NOT a refactor of the Rust codec or container format — those
   are already generic.
-- This is NOT about removing `zmbc.stream` references entirely — the
-  example deployment docs for `zmbc.stream` should remain, but clearly
+- This is NOT about removing `lowres.stream` references entirely — the
+  example deployment docs for `lowres.stream` should remain, but clearly
   labeled as an example.
 - This is NOT about building a plugin system or package registry — just
   documentation and configuration hygiene.
 
 **Gating:** None — fully in-repo work. Can be done incrementally in any
-order. Items 1 and 2 can start immediately.
+order.
 
-**Scope note:** ~8-12 person-hours for the doc audit + configurability
-sweep (items 1-3); +4-6h for downstream guide (item 4); +4-8h for code
-structure audit (item 5). Total ~16-26h.
+**Scope note:** ~12-16 person-hours (items 1-4 done; item 5 remaining: ~4-8h
+for finalising repo reorg and deployment config isolation).
 
 ---
 
@@ -997,14 +1051,14 @@ to a hierarchical `{platform}/{compo}/{name}.zmbc` structure:
 
 ```
 # Current (flat)
-media.zmbc.stream/
+media.lowres.stream/
   zmbc-tv/andropolis.zmbc
   zmbc-tv/astral_blur.zmbc
   data/andropolis/.meta.json
   data/andropolis/thumb.avif
 
 # Proposed (hierarchical)
-media.zmbc.stream/
+media.lowres.stream/
   dos/
     andropolis/
       andropolis.zmbc
@@ -1043,7 +1097,7 @@ is updated.
 
 **Status:** [x] closed — Priority: Low (shipped 2026-07-29)
 
-Implementation in `zmbc-web-player/src/browse.ts`:
+Implementation in `frontend/zmbc-web-player/src/browse.ts`:
 - `ANIM_PREVIEW_FRAMES = 8` frames decoded per card
 - `__animFrames` array stored on card element
 - `mouseenter` starts `setInterval` cycling at `ANIM_FRAME_MS = 150ms`
@@ -1119,8 +1173,8 @@ per-GOP time/audio is active), **16-byte** trailer, max fixture size
 | Variable | Description |
 |---|---|
 | `S3_REGION` | Object storage region (e.g. `us-east-1`) |
-| `MEDIA_BUCKET` | Media bucket name (e.g. `media.zmbc.stream`) |
-| `UPLOAD_BUCKET` | Upload bucket name (e.g. `upload.zmbc.stream`) |
+| `MEDIA_BUCKET` | Media bucket name (e.g. `media.lowres.stream`) |
+| `UPLOAD_BUCKET` | Upload bucket name (e.g. `upload.lowres.stream`) |
 | `S3_ACCESS_KEY` | S3 access key (generated by provider) |
 | `S3_SECRET_KEY` | S3 secret key (generated by provider) |
 | `MEDIA_BASE_URL` | S3 API endpoint used by nginx proxy_pass |
@@ -1137,15 +1191,15 @@ access keys. CORS policy must allow the web player's origin.
 curl -X PUT \
   --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
-  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.zmbc.stream}"
+  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.lowres.stream}"
 
 # 2. Set public-read bucket policy on media bucket
 curl -X PUT \
   --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::'"${MEDIA_BUCKET:-media.zmbc.stream}"'/*"}]}' \
-  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.zmbc.stream}?policy"
+  -d '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::'"${MEDIA_BUCKET:-media.lowres.stream}"'/*"}]}' \
+  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.lowres.stream}?policy"
 
 # 3. Set CORS policy on media bucket (required for browser access)
 curl -X PUT \
@@ -1153,18 +1207,18 @@ curl -X PUT \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
   -H "Content-Type: application/xml" \
   -d '<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>POST</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>' \
-  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.zmbc.stream}?cors"
+  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.lowres.stream}?cors"
 
 # 4. Create upload bucket for the upload portal
 curl -X PUT \
   --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
-  "https://s3.REGION.example.com/${UPLOAD_BUCKET:-upload.zmbc.stream}"
+  "https://s3.REGION.example.com/${UPLOAD_BUCKET:-upload.lowres.stream}"
 
 # 5. Upload test file to media bucket
 curl -X PUT \
   --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
   --user "${S3_ACCESS_KEY}:${S3_SECRET_KEY}" \
   -T demo.zmbc \
-  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.zmbc.stream}/zmbc-tv/demo.zmbc"
+  "https://s3.REGION.example.com/${MEDIA_BUCKET:-media.lowres.stream}/zmbc-tv/demo.zmbc"
 ```

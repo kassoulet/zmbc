@@ -173,7 +173,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
 
       - name: Run wasm-bindgen-test (zmbc-decoder-wasm)
-        working-directory: zmbc-decoder-wasm
+        working-directory: crates/zmbc-decoder-wasm
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           wasm-pack test --node
@@ -217,7 +217,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: zmbc-web-player
+        working-directory: frontend/zmbc-web-player
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -246,9 +246,9 @@ jobs:
           rustup target add wasm32-unknown-unknown
 
       - name: Build WASM encoder
-        working-directory: zmbc-web-player
+        working-directory: frontend/zmbc-web-player
         run: npm run build:wasm-encoder
 
       - name: Test all pixel formats through WASM encoder
         working-directory: .
-        run: node zmbc-web-player/test-all-formats.mjs
+        run: node frontend/zmbc-web-player/test-all-formats.mjs

@@ -1,15 +1,15 @@
 [workspace]
 members = [
-    "zmbv-decoder",
-    "zmbc-core",
-    "zmbc-encoder",
-    "zmbc-player",
-    "zmbc-decoder-wasm",
-    "zmbc-inspect",
+    "crates/zmbv-decoder",
+    "crates/zmbc-core",
+    "crates/zmbc-encoder",
+    "crates/zmbc-player",
+    "crates/zmbc-decoder-wasm",
+    "crates/zmbc-inspect",
 ]
 exclude = [
     # wasm32-only encoder crate — not part of the workspace.  Build via:
-    #   wasm-pack build zmbc-encoder-wasm --target web --out-dir <path>
-    "zmbc-encoder-wasm",
+    #   wasm-pack build crates/zmbc-encoder-wasm --target web --out-dir <path>
+    "crates/zmbc-encoder-wasm",
 ]
 resolver = "2"

@@ -1,0 +1,606 @@
+/**
+ * @vitest-environment node
+ *
+ * Unit tests for the Decoder streaming state machine.
+ *
+ * Covers:
+ *   - _fetchBlockBatch batch-fetch caching
+ *   - _gopBuffer FIFO eviction (GOP_BUFFER_MAX_SIZE enforcement)
+ *   - Prefetch pipeline (_ensurePrefetchPipeline fill/prune)
+ *   - Background decode swap (_swapInNextQueue state transfer)
+ *   - Seek resetStreamingState clears all buffers and queues
+ *
+ * These tests use synthetic mock data — no WASM, no network, no DOM.
+ * The Decoder is cast to `any` to access private streaming helpers.
+ */
+import { describe, expect, it, vi, beforeEach } from "vitest";
+import { Decoder, FooterIndexEntry } from "./decoder";
+
+// ── Mock factory ─────────────────────────────────────────────────────────
+//
+// Builds a minimal ZmbcRemoteFile-like object with sequential GOP index
+// entries, synthetic byte offsets, and noop/controllable fetch methods.
+
+const GOP_COUNT = 50;
+const GOP_BLOCK_SIZE = 4096; // 4 KB per compressed GOP block
+
+/** Build a footer index with `count` sequential entries. */
+function makeMockIndexEntries(count: number): FooterIndexEntry[] {
+  const entries: FooterIndexEntry[] = [];
+  let offset = 44; // header chunk size
+  for (let i = 0; i < count; i++) {
+    entries.push({ offset, is_keyframe: true });
+    offset += GOP_BLOCK_SIZE;
+  }
+  return entries;
+}
+
+/** Create a minimal mock remote file for streaming tests. */
+function makeMockRemote() {
+  const entries = makeMockIndexEntries(GOP_COUNT);
+  const fileSize = entries[entries.length - 1].offset + GOP_BLOCK_SIZE + 64; // + trailer overhead
+
+  const mockRemote = {
+    url: "mock://test.zmbc",
+    fileSize,
+    header: null,
+    headerBytes: new Uint8Array(44),
+    indexEntries: entries,
+    supportsRange: true,
+    _isChunked: true,
+    _frameRegionEnd: fileSize - 64,
+
+    /** Fetch a single block's bytes — returns a fixed-size Uint8Array. */
+    fetchFrameBlock: vi.fn(async (index: number): Promise<Uint8Array> => {
+      const start = entries[index].offset;
+      const end = index + 1 < entries.length
+        ? entries[index + 1].offset - 1
+        : fileSize - 65;
+      const len = end - start + 1;
+      const buf = new Uint8Array(len);
+      buf[0] = index; // tag first byte with block index for test assertions
+      return buf;
+    }),
+
+    /** Fetch a range of blocks — concatenated block slices. */
+    fetchFrameRange: vi.fn(async (startIdx: number, endIdx: number): Promise<Uint8Array> => {
+      const startOff = entries[startIdx].offset;
+      const endOff = endIdx + 1 < entries.length
+        ? entries[endIdx + 1].offset - 1
+        : fileSize - 65;
+      const len = endOff - startOff + 1;
+      const buf = new Uint8Array(len);
+      for (let i = startIdx; i <= endIdx; i++) {
+        const blockOff = entries[i].offset - startOff;
+        buf[blockOff] = i; // tag with block index
+      }
+      return buf;
+    }),
+  };
+  return { mockRemote, entries };
+}
+
+// ── Decoder construction helper ─────────────────────────────────────────
+
+/** Create a Decoder and initialise its streaming internals with a mock
+ *  remote file. Returns the decoder cast to `any` for accessing private
+ *  streaming state-machine methods and fields directly. */
+function createStreamingDecoder(): {
+  decoder: any;
+  remote: typeof makeMockRemote extends (...args: any[]) => infer R ? R : never;
+} {
+  const { mockRemote, entries } = makeMockRemote();
+  const decoder = new Decoder() as any;
+
+  // Bypass normal initWasm / loadStreaming — set up streaming state directly.
+  decoder._streaming = true;
+  decoder.remote = mockRemote;
+  decoder._header = {
+    width: 320,
+    height: 200,
+    framerate_num: 60,
+    framerate_den: 1,
+    pixel_format: 0x10, // RGB565
+    compression: 0x00,
+    audio_codec: 0x00,
+    audio_channels: 0,
+    audio_sample_rate: 0,
+    audio_bits_per_sample: 0,
+    flags: 0x01,
+    frame_count: GOP_COUNT,
+    display_aspect_ratio: 0x00,
+  };
+
+  return { decoder, remote: mockRemote };
+}
+
+/** Synthesise a block-decoder result as returned by `_decodeBlock`.
+ *  `frameCount` frames of `frameSize` bytes each. */
+function makeBlockResult(
+  frameCount: number,
+  frameSize: number = 320 * 200 * 4,
+) {
+  const audioLen = 0;
+  const pixelsLen = frameCount * frameSize;
+  const totalLen = 8 + audioLen + pixelsLen;
+  const allPixels = new Uint8Array(totalLen);
+  const view = new DataView(allPixels.buffer);
+  view.setUint32(0, frameCount, true);  // frame count
+  view.setUint32(4, audioLen, true);    // audio length
+  return {
+    allPixels,
+    lastAudio: null as Uint8Array | null,
+    lastGopWidth: 320,
+    lastGopHeight: 200,
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// _fetchBlockBatch — batch caching
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("_fetchBlockBatch batch-fetch caching", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("returns the requested block's bytes and caches extras in _gopBuffer", async () => {
+    const { decoder, remote } = createStreamingDecoder();
+
+    // Fetch block 0 — should batch-fetch a range and cache extras.
+    const result = await decoder._fetchBlockBatch(0);
+
+    // The first block's bytes are returned directly.
+    expect(result).toBeInstanceOf(Uint8Array);
+
+    // Extras should be cached in _gopBuffer.
+    expect(decoder._gopBuffer.size).toBeGreaterThan(0);
+
+    // The first extra block (index > 0) should be in the buffer.
+    const firstExtraIdx = Array.from(decoder._gopBuffer.keys())[0];
+    expect(firstExtraIdx).toBeGreaterThan(0);
+
+    // fetchFrameRange was called exactly once for this batch.
+    expect(remote.fetchFrameRange).toHaveBeenCalledTimes(1);
+  });
+
+  it("subsequent _getBlockBytes consumes from _gopBuffer without new HTTP request", async () => {
+    const { decoder, remote } = createStreamingDecoder();
+
+    // Prime the cache by fetching block 0 (batch-fetches extras).
+    await decoder._fetchBlockBatch(0);
+    const cachedCount = decoder._gopBuffer.size;
+    expect(cachedCount).toBeGreaterThan(0);
+
+    // Get the first cached block index.
+    const cachedIdx = Array.from(decoder._gopBuffer.keys())[0];
+
+    // Consume from cache — should not call fetchFrameRange again.
+    const cached = await decoder._getBlockBytes(cachedIdx);
+
+    expect(cached).toBeInstanceOf(Uint8Array);
+    // fetchFrameRange was called only by _fetchBlockBatch, not by _getBlockBytes.
+    expect(remote.fetchFrameRange).toHaveBeenCalledTimes(1);
+    // The block index tag should match.
+    expect(cached[0]).toBe(cachedIdx);
+
+    // Entry is removed from gopBuffer after consumption.
+    expect(decoder._gopBuffer.has(cachedIdx)).toBe(false);
+  });
+
+  it("fallback path: prefetch miss + cache miss triggers a new batch fetch", async () => {
+    const { decoder, remote } = createStreamingDecoder();
+
+    // Request a block that's not in the prefetch queue or gopBuffer.
+    const result = await decoder._getBlockBytes(10);
+
+    expect(result).toBeInstanceOf(Uint8Array);
+    // fetchFrameRange should have been called for the new batch.
+    expect(remote.fetchFrameRange).toHaveBeenCalledTimes(1);
+    // The returned block's tag should be 10.
+    expect(result[0]).toBe(10);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// _gopBuffer FIFO eviction
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("_gopBuffer FIFO eviction (GOP_BUFFER_MAX_SIZE)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("evicts oldest entries when buffer exceeds GOP_BUFFER_MAX_SIZE", async () => {
+    const { decoder } = createStreamingDecoder();
+    const MAX = (Decoder as any).GOP_BUFFER_MAX_SIZE;
+    expect(MAX).toBeGreaterThan(0);
+
+    // Manually fill _gopBuffer with MAX + 5 entries.
+    for (let i = 0; i < MAX + 5; i++) {
+      decoder._gopBuffer.set(i, new Uint8Array([i]));
+      decoder._gopBufferOrder.push(i);
+      decoder._pruneGopBuffer();
+    }
+
+    // Buffer size should be capped at MAX.
+    expect(decoder._gopBuffer.size).toBe(MAX);
+
+    // The first 5 entries should have been evicted.
+    for (let i = 0; i < 5; i++) {
+      expect(decoder._gopBuffer.has(i)).toBe(false);
+    }
+
+    // The last MAX entries should still be present.
+    for (let i = 5; i < MAX + 5; i++) {
+      expect(decoder._gopBuffer.has(i)).toBe(true);
+    }
+  });
+
+  it("does not evict entries that were already consumed (removed from order array)", async () => {
+    const { decoder } = createStreamingDecoder();
+    const MAX = (Decoder as any).GOP_BUFFER_MAX_SIZE;
+
+    // Fill to exactly MAX entries.
+    for (let i = 0; i < MAX; i++) {
+      decoder._gopBuffer.set(i, new Uint8Array([i]));
+      decoder._gopBufferOrder.push(i);
+    }
+    // size = MAX, order = [0, 1, ..., MAX-1]
+
+    // "Consume" entry 0 properly (entry IS present, so indexOf finds it).
+    decoder._gopBuffer.delete(0);
+    const idx0 = decoder._gopBufferOrder.indexOf(0);
+    decoder._gopBufferOrder.splice(idx0, 1);
+    // size = MAX-1, order = [1, 2, ..., MAX-1]
+
+    // Add two entries to push past MAX and trigger eviction.
+    decoder._gopBuffer.set(MAX, new Uint8Array([MAX]));
+    decoder._gopBufferOrder.push(MAX);
+    decoder._gopBuffer.set(MAX + 1, new Uint8Array([MAX + 1]));
+    decoder._gopBufferOrder.push(MAX + 1);
+    // size = MAX+1 > MAX → eviction fires
+    decoder._pruneGopBuffer();
+
+    // Entry 1 is the oldest unconsumed entry → evicted.
+    expect(decoder._gopBuffer.has(1)).toBe(false);
+    // Entry 0 was already consumed → not expected to survive.
+    expect(decoder._gopBuffer.has(0)).toBe(false);
+
+    // Entries 2..MAX+1 survive (excluding consumed 0 and evicted 1).
+    for (let i = 2; i <= MAX + 1; i++) {
+      expect(decoder._gopBuffer.has(i)).toBe(true);
+    }
+    expect(decoder._gopBuffer.size).toBe(MAX);
+  });
+
+  it("_fetchBlockBatch triggers eviction when buffer is full", async () => {
+    const { decoder } = createStreamingDecoder();
+    const MAX = (Decoder as any).GOP_BUFFER_MAX_SIZE;
+
+    // Fill _gopBuffer to capacity by repeated batch fetches.
+    // Each call to _fetchBlockBatch may cache 1+ extras.
+    // We make many sequential calls until the buffer fills up.
+    for (let i = 0; i < GOP_COUNT; i++) {
+      await decoder._fetchBlockBatch(i);
+    }
+
+    // Buffer should never exceed MAX.
+    expect(decoder._gopBuffer.size).toBeLessThanOrEqual(MAX);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Prefetch pipeline (_ensurePrefetchPipeline)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("_ensurePrefetchPipeline", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("fills the _prefetchQueue up to PREFETCH_DEPTH ahead of the current block", () => {
+    const { decoder, remote } = createStreamingDecoder();
+    const PREFETCH_DEPTH = (Decoder as any).PREFETCH_DEPTH;
+    expect(PREFETCH_DEPTH).toBeGreaterThan(0);
+
+    // Set current block to 5.
+    decoder._currentBlockIndex = 5;
+
+    decoder._ensurePrefetchPipeline();
+
+    // Should have filled prefetchQueue with blocks up to current + DEPTH.
+    expect(decoder._prefetchQueue.length).toBeGreaterThanOrEqual(1);
+    expect(decoder._prefetchQueue.length).toBeLessThanOrEqual(PREFETCH_DEPTH);
+
+    // All entries should be ahead of current block.
+    for (const entry of decoder._prefetchQueue) {
+      expect(entry.index).toBeGreaterThan(5);
+    }
+  });
+
+  it("prunes stale entries (blocks at or before current block)", () => {
+    const { decoder } = createStreamingDecoder();
+
+    // Populate prefetchQueue with a mix of stale and current entries.
+    decoder._prefetchQueue = [
+      { index: 2, bytes: Promise.resolve(new Uint8Array(1)) },
+      { index: 3, bytes: Promise.resolve(new Uint8Array(1)) },
+      { index: 7, bytes: Promise.resolve(new Uint8Array(1)) },
+      { index: 8, bytes: Promise.resolve(new Uint8Array(1)) },
+    ];
+    decoder._currentBlockIndex = 5;
+
+    decoder._ensurePrefetchPipeline();
+
+    // Stale entries (indices 2, 3) should be pruned.
+    const remainingIndices = decoder._prefetchQueue.map((p: any) => p.index);
+    expect(remainingIndices).not.toContain(2);
+    expect(remainingIndices).not.toContain(3);
+
+    // Entries ahead of current block may remain or be extended.
+    for (const idx of remainingIndices) {
+      expect(idx).toBeGreaterThan(5);
+    }
+  });
+
+  it("skips blocks already in _gopBuffer (avoids duplicate fetch)", () => {
+    const { decoder } = createStreamingDecoder();
+
+    // Add block 6 to gopBuffer.
+    decoder._gopBuffer.set(6, new Uint8Array([6]));
+    decoder._currentBlockIndex = 5;
+
+    decoder._ensurePrefetchPipeline();
+
+    // Block 6 should not be in the prefetch queue (it's already in gopBuffer).
+    const inPrefetch = decoder._prefetchQueue.some((p: any) => p.index === 6);
+    expect(inPrefetch).toBe(false);
+  });
+
+  it("sets _prefetchBlockBytes to the immediately next block", () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._currentBlockIndex = 10;
+
+    decoder._ensurePrefetchPipeline();
+
+    // _prefetchBlockIndex should point to the immediately next block.
+    if (decoder._prefetchQueue.length > 0) {
+      expect(decoder._prefetchBlockIndex).toBe(11);
+      expect(decoder._prefetchBlockBytes).toBeInstanceOf(Promise);
+    }
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Background decode swap (_swapInNextQueue)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("_swapInNextQueue", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("moves pre-decoded next queue into active frame queue and resets next-queue fields", () => {
+    const { decoder } = createStreamingDecoder();
+
+    // Set up synthetic pre-decoded frames.
+    const frameSize = 320 * 200 * 4;
+    const frameCount = 8;
+    const frames: Uint8Array[] = [];
+    for (let i = 0; i < frameCount; i++) {
+      frames.push(new Uint8Array(frameSize));
+      frames[i][0] = i; // tag with frame index
+    }
+
+    decoder._nextQueue = frames;
+    decoder._nextQueueStartFrame = 16;
+    decoder._nextQueueAudio = new Uint8Array([1, 2, 3]);
+    decoder._nextQueueGopWidth = 160;
+    decoder._nextQueueGopHeight = 120;
+    decoder._cumulativeFrameCount = 8; // previous cumulative count
+
+    decoder._swapInNextQueue();
+
+    // Active queue should now be the next queue.
+    expect(decoder._frameQueue).toEqual(frames);
+    expect(decoder._queueStartFrame).toBe(16);
+    expect(decoder._lastAudio).toEqual(new Uint8Array([1, 2, 3]));
+    expect(decoder._currentGopWidth).toBe(160);
+    expect(decoder._currentGopHeight).toBe(120);
+
+    // Cumulative count should be updated.
+    expect(decoder._cumulativeFrameCount).toBe(16 + frameCount);
+
+    // Next queue fields should be reset.
+    expect(decoder._nextQueue).toEqual([]);
+    expect(decoder._nextQueueStartFrame).toBe(-1);
+    expect(decoder._nextQueueAudio).toBeNull();
+    expect(decoder._nextQueueGopWidth).toBe(0);
+    expect(decoder._nextQueueGopHeight).toBe(0);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// resetStreamingState — seek cleanup
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("resetStreamingState (seek cleanup)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("clears all streaming buffers, queues, and caches on seek", () => {
+    const { decoder } = createStreamingDecoder();
+
+    // Populate streaming state with synthetic data.
+    decoder._frameQueue = [new Uint8Array(10), new Uint8Array(10)];
+    decoder._queueStartFrame = 5;
+    decoder._currentBlockIndex = 2;
+    decoder._cumulativeFrameCount = 10;
+    decoder._currentFrame = 7;
+    decoder._lastAudio = new Uint8Array([1, 2, 3]);
+    decoder._currentGopWidth = 160;
+    decoder._currentGopHeight = 120;
+    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array(1));
+    decoder._prefetchBlockIndex = 3;
+    decoder._prefetchQueue = [
+      { index: 3, bytes: Promise.resolve(new Uint8Array(1)) },
+      { index: 4, bytes: Promise.resolve(new Uint8Array(1)) },
+    ];
+    decoder._gopBuffer.set(42, new Uint8Array([42]));
+    decoder._gopBufferOrder = [42];
+    decoder._backgroundDecodePromise = Promise.resolve();
+    decoder._nextQueue = [new Uint8Array(10)];
+    decoder._nextQueueStartFrame = 10;
+    decoder._nextQueueAudio = new Uint8Array([4, 5, 6]);
+    decoder._nextQueueGopWidth = 160;
+    decoder._nextQueueGopHeight = 120;
+
+    decoder.resetStreamingState();
+
+    // All streaming state should be cleared.
+    expect(decoder._frameQueue).toEqual([]);
+    expect(decoder._queueStartFrame).toBe(-1);
+    expect(decoder._currentBlockIndex).toBe(-1);
+    expect(decoder._cumulativeFrameCount).toBe(0);
+    expect(decoder._currentFrame).toBe(-1);
+    expect(decoder._lastAudio).toBeNull();
+    expect(decoder._currentGopWidth).toBe(0);
+    expect(decoder._currentGopHeight).toBe(0);
+    expect(decoder._prefetchBlockBytes).toBeNull();
+    expect(decoder._prefetchBlockIndex).toBe(-1);
+    expect(decoder._prefetchQueue).toEqual([]);
+    expect(decoder._gopBuffer.size).toBe(0);
+    expect(decoder._gopBufferOrder).toEqual([]);
+    expect(decoder._backgroundDecodePromise).toBeNull();
+    expect(decoder._nextQueue).toEqual([]);
+    expect(decoder._nextQueueStartFrame).toBe(-1);
+    expect(decoder._nextQueueAudio).toBeNull();
+    expect(decoder._nextQueueGopWidth).toBe(0);
+    expect(decoder._nextQueueGopHeight).toBe(0);
+  });
+
+  it("can be called multiple times without error (idempotent)", () => {
+    const { decoder } = createStreamingDecoder();
+
+    // First call — state is already clean from construction.
+    decoder.resetStreamingState();
+
+    // Second call — should not throw.
+    expect(() => decoder.resetStreamingState()).not.toThrow();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Frame queue helpers (frameInQueue, pushBlockFrames)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("frame queue helpers", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("frameInQueue returns true when index is within the active queue range", () => {
+    const { decoder } = createStreamingDecoder();
+
+    decoder._frameQueue = [new Uint8Array(10), new Uint8Array(10), new Uint8Array(10)];
+    decoder._queueStartFrame = 5;
+
+    expect(decoder.frameInQueue(5)).toBe(true);
+    expect(decoder.frameInQueue(6)).toBe(true);
+    expect(decoder.frameInQueue(7)).toBe(true);
+    expect(decoder.frameInQueue(4)).toBe(false);
+    expect(decoder.frameInQueue(8)).toBe(false);
+  });
+
+  it("frameInQueue returns false for empty queue", () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._frameQueue = [];
+    decoder._queueStartFrame = -1;
+
+    expect(decoder.frameInQueue(0)).toBe(false);
+    expect(decoder.frameInQueue(1)).toBe(false);
+  });
+
+  it("pushBlockFrames updates _queueStartFrame and _frameQueue", () => {
+    const { decoder } = createStreamingDecoder();
+
+    decoder._cumulativeFrameCount = 0;
+    const result = makeBlockResult(8, 100);
+
+    decoder.pushBlockFrames(result.allPixels, null, 320, 200);
+
+    expect(decoder._queueStartFrame).toBe(0);
+    expect(decoder._frameQueue.length).toBe(8);
+    expect(decoder._lastAudio).toBeNull();
+  });
+
+  it("pushBlockFrames throws on zero-frame block", () => {
+    const { decoder } = createStreamingDecoder();
+    const result = makeBlockResult(0, 100);
+
+    expect(() => decoder.pushBlockFrames(result.allPixels)).toThrow(
+      /zero frames/,
+    );
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// GopBufferOrder — order tracking consistency
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("_gopBufferOrder tracking", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("insertion order matches eviction order (FIFO)", () => {
+    const { decoder } = createStreamingDecoder();
+
+    // Insert 3 entries in order.
+    for (const idx of [10, 20, 30]) {
+      decoder._gopBuffer.set(idx, new Uint8Array([idx]));
+      decoder._gopBufferOrder.push(idx);
+    }
+
+    expect(decoder._gopBufferOrder).toEqual([10, 20, 30]);
+
+    // prunGopBuffer with MAX=3 should evict the oldest (10).
+    // Temporarily lower the effective max for this test.
+    // We'll just add one more entry to trigger eviction.
+    decoder._gopBuffer.set(40, new Uint8Array([40]));
+    decoder._gopBufferOrder.push(40);
+    // Simulate what _pruneGopBuffer does when size=4 > max=3:
+    while (decoder._gopBuffer.size > 3 && decoder._gopBufferOrder.length > 0) {
+      const oldest = decoder._gopBufferOrder.shift()!;
+      if (decoder._gopBuffer.has(oldest)) {
+        decoder._gopBuffer.delete(oldest);
+      }
+    }
+
+    // 10 should be evicted (oldest).
+    expect(decoder._gopBuffer.has(10)).toBe(false);
+    // 20, 30, 40 should survive.
+    expect(decoder._gopBuffer.has(20)).toBe(true);
+    expect(decoder._gopBuffer.has(30)).toBe(true);
+    expect(decoder._gopBuffer.has(40)).toBe(true);
+    expect(decoder._gopBufferOrder).toEqual([20, 30, 40]);
+  });
+
+  it("consume via _getBlockBytes removes from order array", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    // Manually insert into gopBuffer and order.
+    decoder._gopBuffer.set(7, new Uint8Array([7]));
+    decoder._gopBufferOrder.push(7);
+
+    // Consume via _getBlockBytes (the cache-hit path).
+    const result = await decoder._getBlockBytes(7);
+
+    expect(result[0]).toBe(7);
+    // Entry should be removed from both map and order.
+    expect(decoder._gopBuffer.has(7)).toBe(false);
+    expect(decoder._gopBufferOrder.includes(7)).toBe(false);
+  });
+});

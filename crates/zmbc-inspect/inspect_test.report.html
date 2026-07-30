@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ZMBC Inspection Report — /tmp/zmbv_test_inspect_zmbc_1140745_4/inspect_test.zmbc</title>
+<style>
+:root { color-scheme: light dark; }
+body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1160px; padding: 0 1rem;
+       background: #fff; color: #111; }
+@media (prefers-color-scheme: dark) { body { background: #16181d; color: #e8e8e8; } }
+h1 { margin-bottom: 0.2rem; }
+.subtitle { color: #888; margin-top: 0; font-family: monospace; }
+h2 { margin-top: 2.2rem; border-bottom: 1px solid #8888; padding-bottom: 0.3rem; }
+table.summary { border-collapse: collapse; width: 100%; }
+table.summary th, table.summary td { text-align: left; padding: 0.35rem 0.8rem; border-bottom: 1px solid #8883; }
+table.summary th { width: 260px; font-weight: 600; color: #666; }
+@media (prefers-color-scheme: dark) { table.summary th { color: #aaa; } }
+.chart { width: 100%; height: auto; }
+.axis { stroke: #8888; stroke-width: 1; }
+.axis-label { font-size: 11px; fill: #888; }
+.size-line { fill: none; stroke: #4a90d9; stroke-width: 1.2; }
+.avg-line { fill: none; stroke: #e08a2e; stroke-width: 2; opacity: 0.85; }
+.keyframe-dot { fill: #d94a4a; }
+.legend { font-size: 0.9rem; color: #888; }
+.legend .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin: 0 4px 0 12px; vertical-align: middle; }
+.swatch.size-line, .swatch.avg-line { border-radius: 0; height: 2px; width: 16px; }
+.swatch.keyframe-dot { border-radius: 50%; background: #d94a4a; }
+.swatch.size-line { background: #4a90d9; }
+.swatch.avg-line { background: #e08a2e; }
+.swatch.block-static { background: rgb(90,90,90); }
+.swatch.block-moved { background: rgb(255,214,0); }
+.swatch.block-diff { background: rgb(255,45,45); }
+.swatch.block-vector { background: rgb(0,220,255); }
+.snapshots { display: flex; flex-wrap: wrap; gap: 1.2rem; }
+.snapshot { margin: 0; max-width: 100%; }
+.snapshot img { max-width: 100%; height: auto; border: 1px solid #8884; image-rendering: pixelated; }
+.snapshot figcaption { font-size: 0.85rem; color: #888; margin-top: 0.3rem; max-width: 480px; }
+</style>
+</head><body>
+<h1>ZMBC Inspection Report</h1>
+<p class="subtitle">/tmp/zmbv_test_inspect_zmbc_1140745_4/inspect_test.zmbc</p>
+<h2>Format</h2>
+<table class="summary">
+<tr><th>Magic</th><td>ZMBC</td></tr>
+<tr><th>Version</th><td>1</td></tr>
+<tr><th>Resolution</th><td>16x16</td></tr>
+<tr><th>Pixel Format</th><td>RGB565 (0x10, 16 bpp)</td></tr>
+<tr><th>Framerate</th><td>60/1  (60.0000 Hz)</td></tr>
+<tr><th>Compression</th><td>Zlib (0x00)</td></tr>
+<tr><th>Audio</th><td>None (video only)</td></tr>
+<tr><th>Flags</th><td>0x01 (footer index present)</td></tr>
+</table>
+<h2>Summary</h2>
+<table class="summary">
+<tr><th>Resolution</th><td>16x16 @ 16bpp</td></tr>
+<tr><th>Block size</th><td>16x16</td></tr>
+<tr><th>Frame rate</th><td>60.00 fps</td></tr>
+<tr><th>Duration</th><td>0.20 s</td></tr>
+<tr><th>Frame count</th><td>12</td></tr>
+<tr><th>Total compressed size</th><td>692 (0.00 MiB)</td></tr>
+<tr><th>Frame size (avg / min / max)</th><td>58 / 57 / 58 bytes</td></tr>
+<tr><th>Keyframes</th><td>3 frames, 58 bytes avg, 173 bytes total</td></tr>
+<tr><th>Delta frames</th><td>9 frames, 58 bytes avg, 519 bytes total</td></tr>
+<tr><th>Compression ratio</th><td>8.88x (raw / compressed)</td></tr>
+</table>
+<h2>Frame size over time</h2>
+<svg viewBox="0 0 1100 320" class="chart">
+<line x1="60" y1="20" x2="60" y2="280" class="axis"/>
+<line x1="60" y1="280" x2="1080" y2="280" class="axis"/>
+<text x="4" y="20" class="axis-label">58B</text>
+<text x="4" y="280" class="axis-label">0</text>
+<text x="60" y="310" class="axis-label">frame 0</text>
+<text x="1080" y="310" class="axis-label" text-anchor="end">frame 11</text>
+<polyline points="60.00,20.00 152.73,20.00 245.45,20.00 338.18,20.00 430.91,20.00 523.64,20.00 616.36,20.00 709.09,20.00 801.82,24.48 894.55,24.48 987.27,24.48 1080.00,24.48 " class="size-line"/>
+<polyline points="60.00,20.00 152.73,20.00 245.45,20.00 338.18,20.00 430.91,20.00 523.64,20.00 616.36,20.90 709.09,21.79 801.82,22.69 894.55,23.59 987.27,24.48 1080.00,24.48 " class="avg-line"/>
+<circle cx="60.00" cy="20.00" r="3" class="keyframe-dot"/>
+<circle cx="430.91" cy="20.00" r="3" class="keyframe-dot"/>
+<circle cx="801.82" cy="24.48" r="3" class="keyframe-dot"/>
+
+</svg>
+<p class="legend"><span class="swatch size-line"></span> per-frame size &nbsp; <span class="swatch avg-line"></span> rolling avg (window=5) &nbsp; <span class="swatch keyframe-dot"></span> keyframe</p>
+<h2>Frame snapshots</h2>
+<div class="snapshots">
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjElEQVR4nO3WIQ6AMADF0EImxr25N2hwc0va5yCbqVj+mIOHj8na97V4fq/7J3IFQG7A/fvVG6BSAOSOdoBcAZBrByBXAOTaAcgVALl2AHIFQK4dgFwBkGsHIFcA5NoByBUAuXYAcgVArh2AXAGQawcgVwDk2gHIFQC5dgByBUCuHYBcAZBrByBXAORetaoUtLzqknAAAAAASUVORK5CYII=" alt="frame 0">
+<figcaption>frame #0 — 58 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjElEQVR4nO3WoQ6AMBTF0EKegP/mv0GDmyNpj4NspmK5w3DzcrD2fS6e/9f9HbkCIDdwfX71BqgUALmtHSBXAOTaAcgVALl2AHIFQK4dgFwBkGsHIFcA5NoByBUAuXYAcgVArh2AXAGQawcgVwDk2gHIFQC5dgByBUCuHYBcAZBrByBXAOTaAcgVALkHrGMUdHtmfOAAAAAASUVORK5CYII=" alt="frame 1">
+<figcaption>frame #1 — 58 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjklEQVR4nO3WIQ6AMADF0EIm4AYcmHuDBje3pH0OspmK5Y9r8PBxMPd9Tp5f6/6OXAGQG3D/fvUGqBQAua0dIFcA5NoByBUAuXYAcgVArh2AXAGQawcgVwDk2gHIFQC5dgByBUCuHYBcAZBrByBXAOTaAcgVALl2AHIFQK4dgFwBkGsHIFcA5NoByBUAuRfIOBU0DICCHQAAAABJRU5ErkJggg==" alt="frame 2">
+<figcaption>frame #2 — 58 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjUlEQVR4nO3WIQ6AMADF0EImwHFo7g0a3NyS9jnIZiqWP67Bw8fB3Pc5eX6t+ztyBUBuwP371RugUgDktnaAXAGQawcgVwDk2gHIFQC5dgByBUCuHYBcAZBrByBXAOTaAcgVALl2AHIFQK4dgFwBkGsHIFcA5NoByBUAuXYAcgVArh2AXAGQawcgVwDkXr7xFPTpCp8DAAAAAElFTkSuQmCC" alt="frame 3">
+<figcaption>frame #3 — 58 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjUlEQVR4nO3WIQ6AMADF0EImhuPQ3Bs0uDmS9jnIZiqWP87Jzctk7ftYPP+v+ztyBUBuwPX51RugUgDktnaAXAGQawcgVwDk2gHIFQC5dgByBUCuHYBcAZBrByBXAOTaAcgVALl2AHIFQK4dgFwBkGsHIFcA5NoByBUAuXYAcgVArh2AXAGQawcgVwDkHkN8FRSR2ZSNAAAAAElFTkSuQmCC" alt="frame 4">
+<figcaption>frame #4 — 58 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjklEQVR4nO3WIQ6AMADF0EImxg04MPcGDW6OpH0OspmK5Y9zcvMyWfs+Fs//6/6OXAGQG3B9fvUGqBQAua0dIFcA5NoByBUAuXYAcgVArh2AXAGQawcgVwDk2gHIFQC5dgByBUCuHYBcAZBrByBXAOTaAcgVALl2AHIFQK4dgFwBkGsHIFcA5NoByBUAuQdMwxVU7BwFsAAAAABJRU5ErkJggg==" alt="frame 5">
+<figcaption>frame #5 — 58 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjElEQVR4nO3WIQ6AMADF0EImxr25N2hwc0va5yCbqVj+YPLwMVn7vhbP73X/RK4AyA24f796A1QKgNzRDpArAHLtAOQKgFw7ALkCINcOQK4AyLUDkCsAcu0A5AqAXDsAuQIg1w5ArgDItQOQKwBy7QDkCoBcOwC5AiDXDkCuAMi1A5ArAHLtAOQKgNwLMO4UlPyM/SUAAAAASUVORK5CYII=" alt="frame 6">
+<figcaption>frame #6 — 58 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjElEQVR4nO3WIQ6AMADF0EImxr25N2hwc0va5yCbqVj+mJOHj8na97V4fq/7J3IFQG7A/fvVG6BSAOSOdoBcAZBrByBXAOTaAcgVALl2AHIFQK4dgFwBkGsHIFcA5NoByBUAuXYAcgVArh2AXAGQawcgVwDk2gHIFQC5dgByBUCuHYBcAZBrByBXAOReOjUU1G+Mi2QAAAAASUVORK5CYII=" alt="frame 7">
+<figcaption>frame #7 — 58 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAj0lEQVR4nO3WIQ6AMADF0EImIOEAHJh7gwY3R9I+B9lMxfLHeXDzsjH3vU+e/9f9FbkCIDfg+vzqDVApAHJLO0CuAMi1A5ArAHLtAOQKgFw7ALkCINcOQK4AyLUDkCsAcu0A5AqAXDsAuQIg1w5ArgDItQOQKwBy7QDkCoBcOwC5AiDXDkCuAMi1A5ArAHIP0T8VdLURA9gAAAAASUVORK5CYII=" alt="frame 8">
+<figcaption>frame #8 — 57 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjklEQVR4nO3WIQ6AMADF0EImIEFwaO4NGtwcSfscZDMVyx/nwc3Lxtz3Pnn+X/dX5AqA3IDr86s3QKUAyC3tALkCINcOQK4AyLUDkCsAcu0A5AqAXDsAuQIg1w5ArgDItQOQKwBy7QDkCoBcOwC5AiDXDkCuAMi1A5ArAHLtAOQKgFw7ALkCINcOQK4AyD3H+BU0BcCXxwAAAABJRU5ErkJggg==" alt="frame 9">
+<figcaption>frame #9 — 57 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjUlEQVR4nO3WIQ6AMADF0EImRsKxuTdocHMk7XOQzVQsf8yTm5fJ2vexeP5f93fkCoDcgOvzqzdApQDIbe0AuQIg1w5ArgDItQOQKwBy7QDkCoBcOwC5AiDXDkCuAMi1A5ArAHLtAOQKgFw7ALkCINcOQK4AyLUDkCsAcu0A5AqAXDsAuQIg1w5ArgDIPb6xFPRKHIQJAAAAAElFTkSuQmCC" alt="frame 10">
+<figcaption>frame #10 — 57 bytes</figcaption>
+</figure>
+<figure class="snapshot">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAjUlEQVR4nO3WIQ6AMADF0EImIOHY3Bs0uLkl7XOQzVQsf3Dx8HEw931Onl/r/o5cAZAbcP9+9QaoFAC5rR0gVwDk2gHIFQC5dgByBUCuHYBcAZBrByBXAOTaAcgVALl2AHIFQK4dgFwBkGsHIFcA5NoByBUAuXYAcgVArh2AXAGQawcgVwDk2gHIFQC5F7VqFLQR4Qr4AAAAAElFTkSuQmCC" alt="frame 11">
+<figcaption>frame #11 — 57 bytes</figcaption>
+</figure>
+</div>
+</body></html>

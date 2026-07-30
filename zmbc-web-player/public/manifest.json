@@ -1,8 +1,0 @@
-{
-  "$schema": "./manifest.schema.json",
-  "version": 1,
-  "title": "zmbc.stream Archive",
-  "description": "A curated selection of pixel-perfect demoscene and DOS captures.",
-  "baseUrl": "./",
-  "entries": []
-}

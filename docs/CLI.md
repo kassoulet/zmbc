@@ -139,7 +139,7 @@ These flags work with all three input modes (`--from-video`,
 
 ## `info` — Display `.zmbc` header and footer
 
-Read and display the self-describing header of a `.zmbc` file, and
+Read and display the header of a `.zmbc` file, and
 optionally the per-GOP seek index from the footer.
 
 ```bash

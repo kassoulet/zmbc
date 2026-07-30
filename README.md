@@ -7,9 +7,9 @@
 > **⚠️ Pre-1.0.** The wire format is still evolving in place. No backward-compatibility shims.
 > Pin to a commit if you need stability.
 
-**A complete toolkit for encoding, serving, and playing `.zmbc` video files — lossless, streamable, and 5× smaller than raw DOSBox/Amiga captures.** This repo provides the platform: the container format, the codec, the encoder CLI, a desktop player, and a browser-based streaming web app. Everything you need to build your own `.zmbc` archive and viewing site.
+**A complete toolkit for encoding, serving, and playing `.zmbc` video files — lossless, streamable, and 5× smaller than raw DOSBox/Amiga captures.** This repo provides everything you need to build your own `.zmbc` archive and viewing site: the container format, the codec, the encoder CLI, a desktop player, and a browser-based streaming web app.
 
-[`zmbc.stream`](https://zmbc.stream) is an example deployment of this platform — an online gallery of demoscene captures. The platform is designed so you can stand up your own instance with different branding, S3 buckets, and content.
+[`lowres.stream`](https://lowres.stream) is an example deployment of this platform. Fork the repo, swap the branding and S3 buckets, and you have your own site.
 
 ---
 
@@ -49,12 +49,11 @@ ZMBZ (planar+zstd) is:
 
 ### Why a new container?
 
-ZMBC was designed to be the simplest possible container that can be decoded in a browser with zero server-side infrastructure:
+No existing container meets every requirement simultaneously — Matroska/MP4 need non-trivial parsers in Wasm, AVI doesn't carry pixel format or exact framerate, and none provide per-block CRC integrity. ZMBC was designed from scratch for browser-based, zero-server playback:
 
-- **No existing container** is simple enough for lightweight, zero-dependency Wasm decode.
-- **Multi-file, multi-resolution** — a single `.zmbc` can hold multiple captures at different resolutions, concatenated into one archive via `--multi-res`.
+- **Zero-dependency Wasm decode** — no tree walking, no chunk IDs, no padding. A few `read_u32_le` calls.
+- **Multi-file, multi-resolution** — a single `.zmbc` can hold captures at different resolutions concatenated via `--multi-res`.
 - **Streamable & Seekable** — per-GOP footer seek index lets a browser fetch exactly one GOP at a time via `Content-Range`. No full download.
-- **Self-describing** — the 36-byte header carries everything a decoder needs (resolution, framerate, audio config). No out-of-band metadata.
 - **Parallelized Encoding** — multiple GOP blocks are encoded in parallel.
 
 Full rationale in [`docs/FORMAT.md`](docs/FORMAT.md).
@@ -114,13 +113,13 @@ Also: `info -i file.zmbc` (dump header + frame count) and `verify -i file.zmbc` 
 
 ### Desktop player (`zmbc-player`)
 
-Nearest-neighbor rendering, keyboard-driven. Reads everything from the self-describing header — no CLI args for `bpp` or `framerate`.
+Nearest-neighbor rendering, keyboard-driven. No CLI args needed — everything the player needs is in the file header.
 
 `Space` play/pause · `←→` step frame · `PgUp/Dn` ±10 · `1-4` speed · `C` CRT platform · `X` CRT details · `Z` CRT destruction · `V` CRT settings · `F1` debug dashboard · `Ctrl+D` stats-for-nerds · `Ctrl+↑↓` volume
 
 ### Web player
 
-`zmbc-web-player/` — a Vite + TypeScript browser shell that streams `.zmbc` files over HTTP `Content-Range` (trailer → index → keyframe → forward decode). No full download. Includes:
+`frontend/zmbc-web-player/` — a Vite + TypeScript browser shell that streams `.zmbc` files over HTTP `Content-Range` (trailer → index → keyframe → forward decode). No full download. Includes:
 
 - **Browse grid** — reads `manifest.json` / `catalog.json` from a media server
 - **Watch page** — WASM decoder + WebGL renderer, range-request streaming
@@ -140,10 +139,10 @@ Multiformat analyzer for `.zmbc` files — frame-size charts, decoded snapshots,
 
 | Deployment | Description | Source |
 |---|---|---|
-| **`zmbc.stream`** | Online demoscene capture gallery | This repo (example config in `deploy/`) |
-| **Your site** | Fork this repo, configure env vars, drop in your `.zmbc` files | Downstream guide (coming soon — scope 4) |
+| **`lowres.stream`** | Online demoscene capture gallery | This repo (example config in `backend/deploy/`) |
+| **Your site** | Fork this repo, configure env vars, drop in your `.zmbc` files | [`docs/DOWNSTREAM.md`](docs/DOWNSTREAM.md) |
 
-This repo is the **platform** — `zmbc.stream` is one deployment of it. You can fork this repo, set your own S3 buckets, brand name, and auth provider, and run your own `.zmbc` site. See the downstream onboarding guide (coming soon) for details.
+This repo is the **platform** — `lowres.stream` is one deployment of it. You can fork this repo, set your own S3 buckets, brand name, and auth provider, and run your own `.zmbc` site. See the [downstream onboarding guide](docs/DOWNSTREAM.md) for details.
 
 ---
 
@@ -161,17 +160,18 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 
 ## Crate map
 
-| Crate | Role |
-|---|---|
-| `zmbc-core` | Container + codec library (also compiles to wasm32) |
-| `zmbc-encoder` | CLI transcoder: `pack` / `info` / `verify` |
-| `zmbc-player` | Desktop viewer (`egui`/`eframe`) |
-| `zmbc-inspect` | Multiformat analyzer for `.zmbc` |
-| `zmbc-decoder-wasm` | `wasm-bindgen` browser decoder |
-| `zmbc-encoder-wasm` | `wasm-bindgen` browser encoder |
-| `zmbc-web-player` | Browse-and-watch web app (Vite + TypeScript) |
-| `zmbc-web-player-shared` | Shared TS decoder/renderer/shaders |
-| `zmbc-encode-farm` | Python FastAPI batch encode pipeline |
+| Crate | Directory | Role |
+|---|---|---|
+| `zmbc-core` | `crates/zmbc-core` | Container + codec library (also compiles to wasm32) |
+| `zmbc-encoder` | `crates/zmbc-encoder` | CLI transcoder: `pack` / `info` / `verify` |
+| `zmbc-player` | `crates/zmbc-player` | Desktop viewer (`egui`/`eframe`) |
+| `zmbc-inspect` | `crates/zmbc-inspect` | Multiformat analyzer for `.zmbc` |
+| `zmbc-decoder-wasm` | `crates/zmbc-decoder-wasm` | `wasm-bindgen` browser decoder |
+| `zmbc-encoder-wasm` | `crates/zmbc-encoder-wasm` | `wasm-bindgen` browser encoder |
+| `zmbc-web-player` | `frontend/zmbc-web-player` | Browse-and-watch web app (Vite + TypeScript) |
+| `zmbc-web-player-shared` | `frontend/zmbc-web-player-shared` | Shared TS decoder/renderer/shaders |
+| `zmbc-encode-farm` | `backend/zmbc-encode-farm` | Python FastAPI batch encode pipeline |
+| `backend/deploy` | `backend/deploy` | Docker Compose + nginx + Containerfile |
 
 ---
 
@@ -198,7 +198,7 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 | [`docs/COMPRESSION_BENCHMARK.md`](docs/COMPRESSION_BENCHMARK.md) | Per-fixture compression data |
 | [`docs/KANBAN.md`](docs/KANBAN.md) | Visual kanban board + Gantt chart |
 | [`docs/DEPS.md`](docs/DEPS.md) | External dependency reference |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor guidelines |
+| [`CONTRIBUTING.md`](docs/CONTRIBUTING.md) | Contributor guidelines |
 
 ---
 

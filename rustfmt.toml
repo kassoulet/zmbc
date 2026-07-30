@@ -1,4 +1,4 @@
-# Rustfmt configuration for the zmbc.stream workspace.
+# Rustfmt configuration for the ZMBC Video Platform workspace.
 #
 # This file lets `rustfmt --check` (and the pre-commit hook) pick up the
 # edition automatically instead of hard-coding it in `.pre-commit-config.yaml`.

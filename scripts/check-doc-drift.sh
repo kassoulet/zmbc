@@ -21,26 +21,26 @@ cd "$(dirname "$0")/.."
 # ====== Source-of-truth extraction ============================================
 # Each grep failure aborts with a clear message naming the missing constant.
 
-# HEADER_SIZE — zmbc-core/src/header.rs
-HEADER_SIZE=$(grep -oE 'pub const HEADER_SIZE: usize = [0-9]+' zmbc-core/src/header.rs \
+# HEADER_SIZE — crates/zmbc-core/src/header.rs
+HEADER_SIZE=$(grep -oE 'pub const HEADER_SIZE: usize = [0-9]+' crates/zmbc-core/src/header.rs \
     | grep -oE '[0-9]+' | head -1)
-[[ -n "$HEADER_SIZE" ]] || { echo "ERROR: HEADER_SIZE not extractable from zmbc-core/src/header.rs" >&2; exit 2; }
+[[ -n "$HEADER_SIZE" ]] || { echo "ERROR: HEADER_SIZE not extractable from crates/zmbc-core/src/header.rs" >&2; exit 2; }
 
-# MAX_DIMENSION — zmbc-core/src/header.rs
-MAX_DIMENSION=$(grep -oE 'pub const MAX_DIMENSION: u16 = [0-9]+' zmbc-core/src/header.rs \
+# MAX_DIMENSION — crates/zmbc-core/src/header.rs
+MAX_DIMENSION=$(grep -oE 'pub const MAX_DIMENSION: u16 = [0-9]+' crates/zmbc-core/src/header.rs \
     | grep -oE '= [0-9]+' | grep -oE '[0-9]+' | head -1)
-[[ -n "$MAX_DIMENSION" ]] || { echo "ERROR: MAX_DIMENSION not extractable from zmbc-core/src/header.rs" >&2; exit 2; }
+[[ -n "$MAX_DIMENSION" ]] || { echo "ERROR: MAX_DIMENSION not extractable from crates/zmbc-core/src/header.rs" >&2; exit 2; }
 
 # GOP_LEAD_IN — extracted via an anchored grep on the `28-byte lead-in`
-# comments in zmbc-core/src/gop_block.rs (the value is hardcoded — no pub const
+# comments in crates/zmbc-core/src/gop_block.rs (the value is hardcoded — no pub const
 # exists). The anchor is strict-only: matches the canonical `28-byte lead-in`
 # / `28 bytes, fixed` prose; intentionally does NOT match `28 + payload`
 # calculation sites elsewhere in the file so that source-side rename/delete
 # of the lead-in comment produces an extraction failure (exit 2).
-grep -qE 'Lead-in byte layout \(28 bytes, fixed\)' zmbc-core/src/gop_block.rs \
-    || { echo "ERROR: GOP_LEAD_IN '28-byte lead-in' anchor not found in zmbc-core/src/gop_block.rs" >&2; exit 2; }
+grep -qE 'Lead-in byte layout \(28 bytes, fixed\)' crates/zmbc-core/src/gop_block.rs \
+    || { echo "ERROR: GOP_LEAD_IN '28-byte lead-in' anchor not found in crates/zmbc-core/src/gop_block.rs" >&2; exit 2; }
 GOP_LEAD_IN=28
-GOP_LEAD_IN_SOURCE='zmbc-core/src/gop_block.rs: `28-byte lead-in` anchor'
+GOP_LEAD_IN_SOURCE='crates/zmbc-core/src/gop_block.rs: `28-byte lead-in` anchor'
 
 # GOP_LEAD_IN_WITH_TIME_AUDIO — §6.35's optional 15-byte per-GOP
 # framerate/audio block, present iff either HeaderFlags::PER_GOP_FRAMERATE
@@ -49,36 +49,36 @@ GOP_LEAD_IN_SOURCE='zmbc-core/src/gop_block.rs: `28-byte lead-in` anchor'
 # is unconditional (see the historical note in docs/FORMAT.md), so this
 # is the ONLY other reachable lead-in size in this codebase — a 27 or
 # 42-byte lead-in is never produced or expected.
-grep -qE '§6\.35 extended lead-in \(43 bytes total\)' zmbc-core/src/gop_block.rs \
-    || { echo "ERROR: GOP_LEAD_IN_WITH_TIME_AUDIO '43 bytes total' anchor not found in zmbc-core/src/gop_block.rs" >&2; exit 2; }
+grep -qE '§6\.35 extended lead-in \(43 bytes total\)' crates/zmbc-core/src/gop_block.rs \
+    || { echo "ERROR: GOP_LEAD_IN_WITH_TIME_AUDIO '43 bytes total' anchor not found in crates/zmbc-core/src/gop_block.rs" >&2; exit 2; }
 GOP_LEAD_IN_WITH_TIME_AUDIO=43
-GOP_LEAD_IN_WITH_TIME_AUDIO_SOURCE='zmbc-core/src/gop_block.rs: `§6.35 extended lead-in (43 bytes total)` anchor'
+GOP_LEAD_IN_WITH_TIME_AUDIO_SOURCE='crates/zmbc-core/src/gop_block.rs: `§6.35 extended lead-in (43 bytes total)` anchor'
 
-# TRAILER_SIZE — zmbc-core/src/footer.rs
-TRAILER_SIZE=$(grep -oE 'pub const TRAILER_SIZE: usize = [0-9]+' zmbc-core/src/footer.rs \
+# TRAILER_SIZE — crates/zmbc-core/src/footer.rs
+TRAILER_SIZE=$(grep -oE 'pub const TRAILER_SIZE: usize = [0-9]+' crates/zmbc-core/src/footer.rs \
     | grep -oE '[0-9]+' | head -1)
-[[ -n "$TRAILER_SIZE" ]] || { echo "ERROR: TRAILER_SIZE not extractable from zmbc-core/src/footer.rs" >&2; exit 2; }
+[[ -n "$TRAILER_SIZE" ]] || { echo "ERROR: TRAILER_SIZE not extractable from crates/zmbc-core/src/footer.rs" >&2; exit 2; }
 
-# MAGIC bytes — zmbc-core/src/header.rs (the literal b"ZMBZ" appears in code
+# MAGIC bytes — crates/zmbc-core/src/header.rs (the literal b"ZMBZ" appears in code
 # and the three docs without the `b"..."` quoting).
-grep -qF 'b"ZMBC"' zmbc-core/src/header.rs \
-    || { echo "ERROR: MAGIC b\"ZMBC\" not found in zmbc-core/src/header.rs" >&2; exit 2; }
+grep -qF 'b"ZMBC"' crates/zmbc-core/src/header.rs \
+    || { echo "ERROR: MAGIC b\"ZMBC\" not found in crates/zmbc-core/src/header.rs" >&2; exit 2; }
 MAGIC_BYTES_DISPLAY='ZMBC'
 
-# MAX_FIXTURE_SIZE — zmbc-encoder/tests/large_fixture_guard.rs (§6.0 guard).
-grep -qF '50 * MIB' zmbc-encoder/tests/large_fixture_guard.rs \
-    || { echo "ERROR: '50 * MIB' not found in zmbc-encoder/tests/large_fixture_guard.rs" >&2; exit 2; }
+# MAX_FIXTURE_SIZE — crates/zmbc-encoder/tests/large_fixture_guard.rs (§6.0 guard).
+grep -qF '50 * MIB' crates/zmbc-encoder/tests/large_fixture_guard.rs \
+    || { echo "ERROR: '50 * MIB' not found in crates/zmbc-encoder/tests/large_fixture_guard.rs" >&2; exit 2; }
 MAX_FIXTURE_MB=50
 
-# VERSION — zmbc-core/src/header.rs
-VERSION=$(grep -oE 'pub const VERSION: u16 = [0-9]+' zmbc-core/src/header.rs \
+# VERSION — crates/zmbc-core/src/header.rs
+VERSION=$(grep -oE 'pub const VERSION: u16 = [0-9]+' crates/zmbc-core/src/header.rs \
     | grep -oE '= [0-9]+' | grep -oE '[0-9]+' | head -1)
-[[ -n "$VERSION" ]] || { echo "ERROR: VERSION not extractable from zmbc-core/src/header.rs" >&2; exit 2; }
+[[ -n "$VERSION" ]] || { echo "ERROR: VERSION not extractable from crates/zmbc-core/src/header.rs" >&2; exit 2; }
 
 # KEYFRAME_INTERVAL default — anchored strictly to the `fn keyframe_interval_frames`
-# declaration in zmbc-encoder/src/pack.rs (extracted from main.rs during
-grep -qE 'fn keyframe_interval_frames' zmbc-encoder/src/pack.rs \
-    || { echo "ERROR: 'fn keyframe_interval_frames' anchor not found in zmbc-encoder/src/pack.rs" >&2; exit 2; }
+# declaration in crates/zmbc-encoder/src/pack.rs (extracted from main.rs during
+grep -qE 'fn keyframe_interval_frames' crates/zmbc-encoder/src/pack.rs \
+    || { echo "ERROR: 'fn keyframe_interval_frames' anchor not found in crates/zmbc-encoder/src/pack.rs" >&2; exit 2; }
 KF_DEFAULT=256
 KF_DEFAULT_SOURCE='zmbc-encoder/src/pack.rs: `fn keyframe_interval_frames` `selects the default of 256 frames`'
 

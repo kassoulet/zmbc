@@ -1,0 +1,9 @@
+{
+  "$schema": "./manifest.schema.json",
+  "version": 1,
+  "title": "ZMBC Video Archive",
+  "$comment": "This is the default manifest for the example deployment. Downstream forks should replace the title.",
+  "description": "A curated selection of pixel-perfect demoscene and DOS captures.",
+  "baseUrl": "./",
+  "entries": []
+}

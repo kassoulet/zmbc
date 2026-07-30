@@ -14,7 +14,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 project_root="$(cd "$script_dir/.." && pwd)"
 encoder_script="$project_root/scripts/zmbc-encode.sh"
-fixture="$project_root/zmbc-encoder/test-fixtures/xtal_004_fixture.mkv"
+fixture="$project_root/crates/zmbc-encoder/test-fixtures/xtal_004_fixture.mkv"
 
 if [[ ! -f "$fixture" ]]; then
     echo "fixture not found: $fixture" >&2

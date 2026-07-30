@@ -1,0 +1,95 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://lowres.stream/manifest.schema.json",
+  "title": "ZMBC Web Player Manifest",
+  "description": "Manifest format for the zmbc-web-player browse-and-watch index.",
+  "type": "object",
+  "required": ["version", "entries"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Manifest format version. Must be 1."
+    },
+    "title": {
+      "type": "string",
+      "description": "Optional title shown on the browse landing page."
+    },
+    "description": {
+      "type": "string",
+      "description": "Optional description shown on the browse landing page."
+    },
+    "baseUrl": {
+      "type": "string",
+      "description": "Optional base URL used to resolve relative entry URLs. Defaults to the manifest's own URL."
+    },
+    "entries": {
+      "type": "array",
+      "description": "List of available .zmbc captures.",
+      "items": {
+        "type": "object",
+        "required": ["url", "title"],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "URL or relative path to the .zmbc file."
+          },
+          "title": {
+            "type": "string",
+            "description": "Display title for the capture."
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional short description."
+          },
+          "thumbnail": {
+            "type": "string",
+            "description": "Optional URL or relative path to a thumbnail image."
+          },
+          "tags": {
+            "type": "array",
+            "description": "Optional list of tags for filtering/grouping.",
+            "items": { "type": "string" }
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Video width in pixels."
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Video height in pixels."
+          },
+          "frameCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Total number of frames."
+          },
+          "framerateNum": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Framerate numerator."
+          },
+          "framerateDen": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Framerate denominator."
+          },
+          "pixelFormat": {
+            "type": "integer",
+            "description": "Pixel format byte as stored in the ZMBC header."
+          },
+          "compression": {
+            "type": "integer",
+            "description": "Compression type byte as stored in the ZMBC header."
+          },
+          "audioCodec": {
+            "type": "integer",
+            "description": "Audio codec byte as stored in the ZMBC header."
+          }
+        }
+      }
+    }
+  }
+}

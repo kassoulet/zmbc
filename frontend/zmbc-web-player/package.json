@@ -1,0 +1,33 @@
+{
+  "name": "zmbc-web-player",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "build:wasm": "cd ../.. && npx wasm-pack build crates/zmbc-decoder-wasm --release --no-opt --target web --out-dir $PWD/frontend/zmbc-web-player/pkg",
+    "build:wasm-dev": "cd ../.. && npx wasm-pack build crates/zmbc-decoder-wasm --dev --target web --out-dir $PWD/frontend/zmbc-web-player/pkg-dev",
+    "build:wasm-encoder": "cd ../.. && npx wasm-pack build crates/zmbc-encoder-wasm --target web --out-dir $PWD/frontend/zmbc-web-player/pkg-encoder",
+    "build:wasm-encoder-dev": "cd ../.. && npx wasm-pack build crates/zmbc-encoder-wasm --dev --target web --out-dir $PWD/frontend/zmbc-web-player/pkg-encoder-dev",
+    "pretest": "npm run build:wasm-encoder-dev",
+    "test": "vitest run",
+    "test:all": "vitest run && cd ../zmbc-web-player-shared && vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "zmbc-decoder-wasm": "file:./pkg",
+    "zmbc-web-encoder": "file:./pkg-encoder",
+    "zmbc-web-player-shared": "file:../zmbc-web-player-shared"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.61.1",
+    "@types/node": "^26.1.1",
+    "jsdom": "^29.1.1",
+    "jszip": "^3.10.1",
+    "typescript": "^7.0",
+    "vite": "^8.1.4",
+    "vitest": "^4.1.10"
+  }
+}
