@@ -185,7 +185,7 @@ export function renderBrowse(container: HTMLElement): void {
       <header class="browse-header">
         <div class="browse-header-top">
           <h1>
-            <span class="logo-3d">ZMBC</span>
+            <span class="logo-3d">lowres</span>
             <span class="logo-sub">.stream</span>
           </h1>
           <nav class="browse-nav">
@@ -196,7 +196,7 @@ export function renderBrowse(container: HTMLElement): void {
             <a href="#/about" class="nav-link">ℹ️ About</a>
           </nav>
         </div>
-        <p class="tagline">Lossless video streaming</p>
+        <p class="tagline">Pixel-perfect demoscene captures</p>
       </header>
 
       <!-- ── Featured hero section ── -->

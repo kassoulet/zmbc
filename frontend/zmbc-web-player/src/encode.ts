@@ -131,12 +131,13 @@ const TEMPLATE = `
 <div class="encode-page">
   <header class="watch-header">
     <button id="encode-back" class="back-btn">← Back</button>
-    <span class="watch-title">ZMBC Encoder</span>
+    <span class="logo-3d">lowres</span>
+    <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
     <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
   </header>
 
   <div class="encode-content">
-    <div class="encode-tagline">Convert AVI captures to compressed .zmbc</div>
+    <div class="encode-tagline">Encode demoscene captures — AVI to pixel-perfect .zmbc</div>
 
     <div class="drop-zone" id="drop-zone">
       <div class="drop-zone-content">

@@ -1110,6 +1110,27 @@ Implementation in `frontend/zmbc-web-player/src/browse.ts`:
 loading to avoid wasted HEAD/Range probes and the associated warning.
 Thumbnails decode multiple frames anyway, so the full file is always needed.
 
+### §C.5 Colour highlight selector — user-customisable accent hue
+
+**Status:** [ ] open — Priority: Low
+
+Add a settings control that lets the user pick a highlight/accent colour
+for the web player UI. Currently the accent is a fixed gold/amber
+(`#d4943a`) defined as `--accent` in the CSS root — a colour picker or
+preset palette would let users personalise the look.
+
+**Scope items:**
+- Add a colour picker or preset swatch selector to the theme/settings UI
+- Store preference in localStorage (same pattern as `zmbc-theme`)
+- Apply the chosen hue as a CSS custom property override on `:root`,
+  propagating to all `--accent`-dependent styles (logo glow, buttons,
+  cards, progress bars, filter pills, etc.)
+- Preset palette: gold (default), cyan, magenta, green, and a
+  "rainbow" auto-cycling mode
+- Respect `prefers-reduced-motion` for the rainbow auto-cycle
+
+**Scope note:** ~4-6 person-hours. Pure frontend, no backend changes.
+
 ---
 
 ---

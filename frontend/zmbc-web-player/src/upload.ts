@@ -234,7 +234,7 @@ const TEMPLATE = `
 <div class="upload-page">
   <header class="watch-header">
     <button id="upload-back" class="back-btn">← Back</button>
-    <span class="logo-3d">ZMBC</span>
+    <span class="logo-3d">lowres</span>
     <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
     <span class="watch-title">Upload Portal</span>
     <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
@@ -242,7 +242,7 @@ const TEMPLATE = `
 
   <div class="upload-content">
     <div class="upload-tagline">
-      Upload your .zmbc captures — or .avi files to transcode — to the media server.
+      Upload your .zmbc or .avi captures to the demoscene gallery.
     </div>
 
     <!-- ── Drop Zone ── -->

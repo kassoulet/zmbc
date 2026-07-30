@@ -33,7 +33,7 @@ export function renderWatch(container: HTMLElement, url: string): void {
     <div class="watch">
       <header class="watch-header">
         <button id="back" class="back-btn">← Back</button>
-        <span class="logo-3d">ZMBC</span>
+        <span class="logo-3d">lowres</span>
         <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
         <span class="watch-title" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
         <a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata">✏️ Edit</a>

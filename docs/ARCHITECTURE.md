@@ -8,6 +8,11 @@
 > [`DEPS.md`](DEPS.md); for the project intro see
 > [`README.md`](../README.md).
 
+**Downstream deployment:** The primary deployment of this platform is
+**lowres** at [`lowres.stream`](https://lowres.stream) — a demoscene capture
+gallery. The architecture described here is platform-generic; `lowres.stream`
+hostnames are used throughout as a concrete deployment reference.
+
 ---
 
 ## 0. Planned ecosystem (future state)

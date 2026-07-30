@@ -206,9 +206,9 @@ export function renderAbout(container: HTMLElement): void {
       <div class="about-hero">
         <div class="about-logo-wrapper">
           <div class="about-logo-glow"></div>
-          <span class="about-logo-3d">ZMBC</span>
+          <span class="about-logo-3d">lowres</span>
         </div>
-        <p class="about-subtitle">Lossless video streaming for demoscene captures</p>
+        <p class="about-subtitle">Pixel-perfect demoscene captures</p>
       </div>
 
       <div class="about-body">
@@ -226,8 +226,8 @@ export function renderAbout(container: HTMLElement): void {
           </p>
         </div>
 
-        <!-- ── Live demo: player in action ──────────────────────────────── -->
-        <div class="about-demo">
+        <!-- ── Live demo: player in action ────────────────────────────────
+        <div class="about-demo" display="none">
           <div class="about-demo-header">
             <span class="about-demo-icon">▶</span>
             <span class="about-demo-title">Live Demo</span>
@@ -255,8 +255,7 @@ export function renderAbout(container: HTMLElement): void {
           <div class="about-demo-status" id="demo-status">
             <span class="demo-spinner"></span> Initializing decoder…
           </div>
-        </div>
-
+        </div> -->
         <div class="about-features">
           <div class="about-feature">
             <span class="about-feature-icon">🎯</span>
@@ -268,10 +267,11 @@ export function renderAbout(container: HTMLElement): void {
           <div class="about-feature">
             <span class="about-feature-icon">🔊</span>
             <div>
-              <strong>Lossless Audio</strong>
+              <strong>High-Quality Audio</strong>
               <span>Continuous FLAC or Opus streams synced exactly to video framerate</span>
             </div>
           </div>
+          <!--
           <div class="about-feature">
             <span class="about-feature-icon">📦</span>
             <div>
@@ -279,6 +279,7 @@ export function renderAbout(container: HTMLElement): void {
               <span>40-byte header with all format info — decode without external metadata</span>
             </div>
           </div>
+          -->
           <div class="about-feature">
             <span class="about-feature-icon">🖥️</span>
             <div>

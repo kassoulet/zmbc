@@ -126,7 +126,6 @@ body {
   font-size: 32px;
   font-weight: 700;
   color: #f5f5f5;
-  text-transform: uppercase;
   letter-spacing: 3px;
   line-height: 1;
   user-select: none;
@@ -150,28 +149,51 @@ body {
 }
 
 .logo-3d:hover {
-  color: #ffffff;
+  --hue: 0;
   text-shadow:
-    1px 1px 1px #b0a898,
-    1px 2px 1px #b0a898,
-    1px 3px 1px #b0a898,
-    1px 4px 1px #b0a898,
-    1px 5px 1px #b0a898,
-    1px 6px 1px #b0a898,
-    1px 7px 1px #b0a898,
-    1px 8px 1px #b0a898,
-    1px 9px 1px #b0a898,
-    1px 10px 1px #b0a898,
+    /* Close extrusion — gradient rainbow, 4° hue per layer (~36° total) */
+    1px 1px 1px hsl(calc(var(--hue) + 0), 85%, 60%),
+    1px 2px 1px hsl(calc(var(--hue) + 4), 85%, 55%),
+    1px 3px 1px hsl(calc(var(--hue) + 8), 85%, 55%),
+    1px 4px 1px hsl(calc(var(--hue) + 12), 80%, 55%),
+    1px 5px 1px hsl(calc(var(--hue) + 16), 75%, 50%),
+    1px 6px 1px hsl(calc(var(--hue) + 20), 80%, 50%),
+    1px 7px 1px hsl(calc(var(--hue) + 24), 85%, 55%),
+    1px 8px 1px hsl(calc(var(--hue) + 28), 80%, 60%),
+    1px 9px 1px hsl(calc(var(--hue) + 32), 75%, 60%),
+    1px 10px 1px hsl(calc(var(--hue) + 36), 80%, 60%),
+    /* Glow / bloom — soaked in the same gradient hues, soft via large blur */
+    1px 12px 8px hsl(calc(var(--hue) + 0), 85%, 60%),
+    1px 16px 16px hsl(calc(var(--hue) + 18), 80%, 50%),
+    1px 24px 32px hsl(calc(var(--hue) + 36), 80%, 60%),
+    /* Dark ambient shadow for depth */
     1px 18px 6px rgba(16,16,16,0.5),
     1px 22px 10px rgba(16,16,16,0.3),
     1px 25px 35px rgba(16,16,16,0.2),
     1px 30px 60px rgba(16,16,16,0.4);
-  animation: none;  /* Freeze on hover so the interaction feels stable */
+  animation: shiftGradient3d 3s linear infinite;
+}
+
+/* ── Animated gradient rainbow — each shadow layer gets a different hue,
+   creating a full-spectrum gradient across the 3D extrusion depth.
+   The entire gradient shifts as --hue cycles 0→360°. ── */
+@property --hue {
+  syntax: '<number>';
+  initial-value: 0;
+  inherits: false;
+}
+
+@keyframes shiftGradient3d {
+  to { --hue: 360; }
 }
 
 /* Respect reduced-motion preferences */
 @media (prefers-reduced-motion: reduce) {
-  .logo-3d {
+  .logo-3d,
+  .logo-3d:hover,
+  .watch-header .logo-3d:hover,
+  .studio-header .logo-3d:hover,
+  .about-logo-3d:hover {
     animation: none;
   }
 }
@@ -695,13 +717,19 @@ body {
 
 .watch-header .logo-3d:hover,
 .studio-header .logo-3d:hover {
-  color: #ffffff;
+  --hue: 0;
   text-shadow:
-    1px 1px 1px #b0a898,
-    1px 2px 1px #b0a898,
-    1px 3px 1px #b0a898,
-    1px 4px 1px #b0a898,
+    /* Compact extrusion — 4 close layers, 12° hue per layer (~36° total) */
+    1px 1px 1px hsl(calc(var(--hue) + 0), 85%, 60%),
+    1px 2px 1px hsl(calc(var(--hue) + 12), 80%, 55%),
+    1px 3px 1px hsl(calc(var(--hue) + 24), 80%, 50%),
+    1px 4px 1px hsl(calc(var(--hue) + 36), 80%, 60%),
+    /* Glow for compact logo */
+    1px 6px 6px hsl(calc(var(--hue) + 0), 85%, 60%),
+    1px 10px 12px hsl(calc(var(--hue) + 18), 80%, 55%),
+    /* Dark ambient shadow for depth */
     1px 8px 3px rgba(16,16,16,0.3);
+  animation: shiftGradient3d 3s linear infinite;
 }
 
 /* ── Watch view ─────────────────────────────────────────────────────────── */
@@ -4340,7 +4368,7 @@ body {
 .about-logo-3d {
   font-family: var(--font-pixel);
   font-size: 120px;
-  font-weight: 700;
+  font-weight: 400;
   color: #f5f5f5;
   text-transform: uppercase;
   letter-spacing: 12px;
@@ -4373,28 +4401,32 @@ body {
 }
 
 .about-logo-3d:hover {
-  color: #ffffff;
+  --hue: 0;
   text-shadow:
-    2px 2px 1px #b0a898,
-    2px 4px 1px #b0a898,
-    2px 6px 1px #b0a898,
-    2px 8px 1px #b0a898,
-    2px 10px 1px #b0a898,
-    2px 12px 1px #b0a898,
-    2px 14px 1px #b0a898,
-    2px 16px 1px #b0a898,
-    2px 18px 1px #b0a898,
-    2px 20px 1px #b0a898,
-    2px 22px 1px #b0a898,
-    2px 24px 1px #b0a898,
-    2px 26px 1px #b0a898,
-    2px 28px 1px #b0a898,
-    2px 30px 1px #b0a898,
-    2px 36px 8px rgba(16,16,16,0.5),
-    2px 44px 14px rgba(16,16,16,0.3),
-    2px 50px 40px rgba(16,16,16,0.3),
-    2px 60px 70px rgba(16,16,16,0.5);
-  animation: none;
+    /* Close extrusion — gradient rainbow, 3° hue per layer (exactly 36° total) */
+    2px 2px 1px hsl(calc(var(--hue) + 0), 85%, 60%),
+    2px 4px 1px hsl(calc(var(--hue) + 3), 85%, 58%),
+    2px 6px 1px hsl(calc(var(--hue) + 6), 85%, 55%),
+    2px 8px 1px hsl(calc(var(--hue) + 9), 85%, 55%),
+    2px 10px 1px hsl(calc(var(--hue) + 12), 80%, 55%),
+    2px 12px 1px hsl(calc(var(--hue) + 15), 75%, 50%),
+    2px 14px 1px hsl(calc(var(--hue) + 18), 75%, 50%),
+    2px 16px 1px hsl(calc(var(--hue) + 21), 80%, 50%),
+    2px 18px 1px hsl(calc(var(--hue) + 24), 80%, 50%),
+    2px 20px 1px hsl(calc(var(--hue) + 27), 85%, 55%),
+    2px 22px 1px hsl(calc(var(--hue) + 30), 80%, 60%),
+    2px 24px 1px hsl(calc(var(--hue) + 33), 75%, 60%),
+    2px 26px 1px hsl(calc(var(--hue) + 36), 85%, 60%),
+    /* Glow / bloom */
+    2px 30px 8px hsl(calc(var(--hue) + 0), 85%, 60%),
+    2px 36px 16px hsl(calc(var(--hue) + 18), 80%, 50%),
+    2px 46px 24px hsl(calc(var(--hue) + 36), 80%, 60%),
+    /* Dark ambient shadow for depth */
+    2px 32px 8px rgba(16,16,16,0.5),
+    2px 40px 14px rgba(16,16,16,0.3),
+    2px 46px 40px rgba(16,16,16,0.3),
+    2px 56px 70px rgba(16,16,16,0.5);
+  animation: shiftGradient3d 3s linear infinite;
 }
 
 @keyframes aboutLogoFloat {
@@ -4454,7 +4486,7 @@ body {
   color: var(--accent);
   margin-bottom: 16px;
   letter-spacing: 1px;
-  text-transform: uppercase;
+  /*text-transform: uppercase;*/
   font-weight: 700;
 }
 
@@ -4892,24 +4924,31 @@ body {
   }
 
   .about-logo-3d:hover {
+    --hue: 0;
     text-shadow:
-      1px 1px 1px #b0a898,
-      1px 2px 1px #b0a898,
-      1px 3px 1px #b0a898,
-      1px 4px 1px #b0a898,
-      1px 5px 1px #b0a898,
-      1px 6px 1px #b0a898,
-      1px 7px 1px #b0a898,
-      1px 8px 1px #b0a898,
-      1px 9px 1px #b0a898,
-      1px 10px 1px #b0a898,
-      1px 12px 1px #b0a898,
-      1px 14px 1px #b0a898,
-      1px 16px 1px #b0a898,
+      /* Close extrusion — gradient rainbow, 3° hue per layer (~36° total) */
+      1px 1px 1px hsl(calc(var(--hue) + 0), 85%, 60%),
+      1px 2px 1px hsl(calc(var(--hue) + 3), 85%, 58%),
+      1px 3px 1px hsl(calc(var(--hue) + 6), 85%, 55%),
+      1px 4px 1px hsl(calc(var(--hue) + 9), 80%, 55%),
+      1px 5px 1px hsl(calc(var(--hue) + 12), 80%, 50%),
+      1px 6px 1px hsl(calc(var(--hue) + 15), 75%, 50%),
+      1px 7px 1px hsl(calc(var(--hue) + 18), 80%, 50%),
+      1px 8px 1px hsl(calc(var(--hue) + 21), 80%, 50%),
+      1px 9px 1px hsl(calc(var(--hue) + 24), 85%, 55%),
+      1px 10px 1px hsl(calc(var(--hue) + 27), 80%, 55%),
+      1px 12px 1px hsl(calc(var(--hue) + 30), 75%, 60%),
+      1px 14px 1px hsl(calc(var(--hue) + 33), 80%, 60%),
+      1px 16px 1px hsl(calc(var(--hue) + 36), 85%, 60%),
+      /* Glow for mobile logo */
+      1px 10px 8px hsl(calc(var(--hue) + 0), 85%, 60%),
+      1px 16px 14px hsl(calc(var(--hue) + 18), 80%, 50%),
+      /* Dark ambient shadow for depth */
       1px 20px 6px rgba(16,16,16,0.5),
       1px 24px 10px rgba(16,16,16,0.3),
       1px 28px 24px rgba(16,16,16,0.3),
       1px 34px 48px rgba(16,16,16,0.5);
+    animation: shiftGradient3d 3s linear infinite;
   }
 
   .about-logo-glow {

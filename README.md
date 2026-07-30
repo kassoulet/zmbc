@@ -9,7 +9,7 @@
 
 **A complete toolkit for encoding, serving, and playing `.zmbc` video files — lossless, streamable, and 5× smaller than raw DOSBox/Amiga captures.** This repo provides everything you need to build your own `.zmbc` archive and viewing site: the container format, the codec, the encoder CLI, a desktop player, and a browser-based streaming web app.
 
-[`lowres.stream`](https://lowres.stream) is an example deployment of this platform. Fork the repo, swap the branding and S3 buckets, and you have your own site.
+**Downstream deployment:** [**lowres**](https://lowres.stream) — a demoscene capture gallery — is the primary deployment of this platform. Fork the repo, swap the branding and S3 buckets, and you have your own site.
 
 ---
 

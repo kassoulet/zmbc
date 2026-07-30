@@ -4,6 +4,13 @@ Thanks for your interest! This is a pre-1.0 project — the wire format is
 still redefined in place — so please open an issue to discuss anything
 non-trivial before investing significant effort.
 
+**Downstream deployment:** The primary deployment of this platform is
+**lowres** at [`lowres.stream`](https://lowres.stream) — a demoscene capture
+gallery. The project itself is a generic ZMBC video platform; `lowres.stream`
+is one downstream instance using it. When contributing, keep this distinction
+in mind: code should remain platform-generic, with deployment-specific config
+isolated to env vars and deploy scripts.
+
 ## Setup
 
 - **Rust** — the toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml)

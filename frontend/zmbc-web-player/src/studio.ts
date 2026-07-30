@@ -185,7 +185,7 @@ const GUEST_TEMPLATE = `
 <div class="studio">
   <header class="studio-header">
     <button id="studio-guest-back" class="back-btn">← Back</button>
-    <span class="logo-3d">ZMBC</span>
+    <span class="logo-3d">lowres</span>
     <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
     <span class="studio-title">Studio</span>
     <span class="studio-status">Sign in required</span>
@@ -211,7 +211,7 @@ const TEMPLATE = `
 <div class="studio">
   <header class="studio-header">
     <button id="studio-back" class="back-btn">← Back</button>
-    <span class="logo-3d">ZMBC</span>
+    <span class="logo-3d">lowres</span>
     <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
     <span class="studio-title">Studio</span>
     <span id="studio-status" class="studio-status">Loading…</span>
