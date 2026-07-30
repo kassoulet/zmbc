@@ -31,6 +31,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-07-30 | Presign | S3 presigned POST relay service — `backend/zmbc-s3-presign/` lightweight FastAPI endpoint using boto3 `put_object` with SigV4. Returns `{ url, fields, bucket, objectKey }` compatible with upload portal's presigned-POST contract, then relays the file to S3. Integrated into `up.sh` as a managed service on port 8001. Full E2E verified: health check, credential exchange, relay upload, file accessible at CDN URL. `cargo test --workspace` passes. |
 | 2026-07-29 | — | Cargo.toml dependency path fix (`../../`→`../`) for `zmbc-encoder-wasm`; WASM encoder rebuilt (dev+release); E2E verification: `test_demo.avi` (320×240, 10 frames) and `minimal.avi` (4×1, pal8) encoded & play back in browser; vitest 131/131, cargo test ~380/380, clippy clean. |
 | 2026-07-29 | §C.1 | Structured logging — `log` + `env_logger`/`wasm-logger` facade across 6 Rust crates (~120 `eprintln!` → `log::*!`); `RUST_LOG`-based filtering; WASM logger init; help/usage text and test diagnostics kept as `eprintln!`. |
 | 2026-07-29 | Farm | Replaced local Pouët SQLite DB (PouetDB class) with direct HTTP API calls to api.pouet.net. Removed 120+ lines of SQLite code. |
@@ -167,7 +168,7 @@ Decoder side stays for files.
 
 ### Studio upload portal + S3 CDN
 
-**Status:** [ ] open — Priority: Medium — Upload portal frontend shipped (`#/upload` route, drag-and-drop, progress bar, presigned POST, WASM header parsing, auto-redirect to studio). S3 CDN deployment gated on §B.2 (S3 bucket setup).
+**Status:** [ ] open — Priority: Medium — Upload portal frontend shipped (`#/upload` route, drag-and-drop, progress bar, presigned POST, WASM header parsing, auto-redirect to studio). **Dev backend shipped**: `backend/zmbc-s3-presign/` FastAPI relay service, integrated into `up.sh` on port 8001, writes to media bucket directly via boto3 `put_object`. Production presigned URL hardening gated on + §B.2.
 
 Design and build the studio upload portal (`#/upload` route) and wire it
 through to an S3-compatible object store. Uploaded files are then

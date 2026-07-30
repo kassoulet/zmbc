@@ -11,7 +11,8 @@
   --accent-hover: #e0a84c;
   --error: #cc4444;
   --font-mono: 'Courier New', Courier, monospace;
-  --font-pixel: 'Alfa Slab One', 'Silkscreen', 'Courier New', monospace;
+  /*--font-pixel: 'Alfa Slab One', 'Silkscreen', 'Courier New', monospace;*/
+  --font-pixel: 'Bitcount Grid Double', 'Jersey 10', 'Alfa Slab One', 'Silkscreen', 'Courier New', monospace;
 }
 
 /* ── Dark theme ──────────────────────────────────────────────────────────── */

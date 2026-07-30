@@ -41,9 +41,13 @@ frontend/zmbc-web-player/pkg-encoder-dev/
 frontend/zmbc-web-player/test-results/
 frontend/zmbc-web-player-shared/package-lock.json
 
+# ── Python virtual environments ────────────────────────────────────────────
+.venv/
+
 # ── Generated test fixtures and artifacts ──────────────────────────────────
 fixture.zmbc
 minimal.avi
+tiny_audio.zmbc
 data/
 test-results/
 zmbc-inspect/inspect_test*.html

@@ -119,6 +119,10 @@ export default defineConfig({
   define: {
     "import.meta.env.VITE_SITE_TITLE":
       JSON.stringify(process.env.VITE_SITE_TITLE),
+    "window.ZMBC_S3_UPLOAD_URL":
+      JSON.stringify(process.env.ZMBC_S3_UPLOAD_URL || ""),
+    "window.ZMBC_CDN_BASE_URL":
+      JSON.stringify(process.env.ZMBC_CDN_BASE_URL || ""),
   },
   plugins: [versionsPlugin()],
   base: "./",
