@@ -1024,10 +1024,54 @@ for finalising repo reorg and deployment config isolation).
 
 ##    §C — Cosmetic / nice-to-have
 
-**Status:** 2 open (§C.2, §C.4). §C.5 shipped. Last-priority parking lot. Pick up when there's time;
+**Status:** 3 open (§C.2, §C.4, §C.6). §C.5 shipped. Last-priority parking lot. Pick up when there's time;
 safe to scope down or drop if too-low-value.
 
+### §C.6 Settings popup — unify colour picker + theme toggle behind a gear icon
+
+**Status:** [ ] open — Priority: Low
+
+Replace the two always-visible fixed-position UI elements (theme toggle and
+colour swatch picker) with a single **gear icon** button (⚙) that opens a
+compact popup overlay containing both controls. The popup features a clean
+card-style layout with labelled sections and a close button. Clicking outside
+the popup or pressing Escape dismisses it. Reduces visual clutter in the
+page header and establishes a pattern for future app-wide settings (e.g.
+auth account info, playback prefs).
+
+**Design:**
+- **Gear button** — fixed top-right (same position as current theme toggle),
+  subtle monochrome icon, transitions to accent colour on hover
+- **Popup panel** — pinned below the gear button (top-right of viewport),
+  ~260px wide card with elevated background, border, shadow. Split into
+  two labelled sections:
+  1. **Theme** — single row with icon + "Light" / "Dark" toggle buttons
+  2. **Accent** — colour swatch row (5 presets, same as current) with
+     "Accent" label above
+- **Close** — ✕ button in popup header; Escape key; click-outside-to-dismiss
+- **Animations** — popup fades + slides in from the gear button anchor
+
+**Implementation sketch:**
+1. `index.html` — replace `<button id="theme-toggle">` with
+   `<button id="settings-btn">⚙</button>`
+2. `main.ts` — add `renderSettingsPopup()` that:
+   - Creates the gear button with click handler
+   - On click, creates/removes a popup element from `document.body`
+   - Popup contains theme section (reuses `toggleTheme()`/
+     `getCurrentTheme()` imports) and accent section (reuses `setColour()`/
+     `VALID_PRESETS`/`PRESET_SWATCH` imports)
+   - Handles Escape and click-outside-to-dismiss
+3. `style.css` — add `.settings-btn`, `.settings-popup`, `.settings-popup-content`,
+   `.settings-popup-section` styles; remove `.theme-toggle-btn` and the fixed
+   `.colour-picker` styles
+
+**Gating:** None — purely in-repo frontend work.
+
+**Scope note:** ~3-5 person-hours for the popup logic + CSS + cleanup of old styles.
+
 ### §C.2 Metadata UX — title/author/date tags + default-screenshot keyframe
+
+**Status:** [ ] open — Priority: Low
 
 **Status:** [ ] open — Priority: Low
 

@@ -16,7 +16,7 @@ import { renderUpload } from "./upload";
 import { Player } from "./simple-player";
 import { renderStress } from "./stress";
 import { renderAbout } from "./about";
-import { toggleTheme, getCurrentTheme, onThemeChange } from "zmbc-web-player-shared/theme";
+import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
 import { isMockAuthEnabled, renderAuthButton } from "./auth";
 
@@ -148,69 +148,173 @@ router.onRoute((path, query) => {
   }
 });
 
-// Theme toggle (fixed top-right). Registered once on startup; persists across
-// router innerHTML resets because the button lives outside #app in index.html.
-const themeToggle = document.getElementById("theme-toggle");
-if (themeToggle) {
-  const updateIcon = (t: "light" | "dark") => {
-    themeToggle.textContent = t === "dark" ? "☀" : "🌙";
-  };
-  updateIcon(getCurrentTheme());
-  themeToggle.addEventListener("click", () => {
-    toggleTheme();   // onThemeChange subscription below also fires
-  });
-  onThemeChange(updateIcon);
-}
-
-// ── Accent colour picker ────────────────────────────────────────────────
+// ── Settings popup ─────────────────────────────────────────────────────────
 
 // Initialise accent colour from stored preference (or gold default).
 initColour();
 
-renderColourPicker();
+/** Render the settings gear button and popup. The button lives outside #app
+ *  in index.html so it survives route changes. */
+renderSettingsPopup();
 
-/** Fixed-position colour preset picker, rendered outside #app so it
- *  survives route changes (same pattern as the theme toggle). */
-function renderColourPicker(): void {
-  const existing = document.getElementById("colour-picker");
-  if (existing) existing.remove();
+function renderSettingsPopup(): void {
+  const btn = document.getElementById("settings-btn");
+  if (!btn) return;
 
-  const container = document.createElement("div");
-  container.id = "colour-picker";
-  container.className = "colour-picker";
-  container.setAttribute("aria-label", "Accent colour");
-  container.setAttribute("title", "Accent colour");
+  let popup: HTMLElement | null = null;
 
-  const current = getCurrentColour();
-
-  for (const preset of VALID_PRESETS) {
-    const btn = document.createElement("button");
-    btn.className = "colour-swatch";
-    if (preset === current) btn.classList.add("active");
-    btn.setAttribute("data-preset", preset);
-    btn.setAttribute("aria-label", PRESET_LABELS[preset]);
-    btn.setAttribute("title", PRESET_LABELS[preset]);
-
-    if (preset === "rainbow") {
-      // Render the rainbow swatch as a conic-gradient via inline style
-      // (the CSS fallback handles non-supporting browsers).
-      btn.style.background = "conic-gradient(red, yellow, lime, cyan, blue, magenta, red)";
-    } else {
-      btn.style.background = PRESET_SWATCH[preset];
+  const closePopup = (): void => {
+    if (popup) {
+      popup.remove();
+      popup = null;
+      btn.classList.remove("active");
     }
+  };
 
-    btn.addEventListener("click", () => {
-      setColour(preset);
-      // Update active state on all swatches
-      container.querySelectorAll(".colour-swatch").forEach((el) => {
-        el.classList.toggle("active", el.getAttribute("data-preset") === preset);
-      });
+  const openPopup = (): void => {
+    closePopup(); // remove any existing first
+
+    popup = document.createElement("div");
+    popup.className = "settings-popup";
+    popup.setAttribute("role", "dialog");
+    popup.setAttribute("aria-label", "Settings");
+
+    const content = document.createElement("div");
+    content.className = "settings-popup-content";
+
+    // ── Header ────────────────────────────────────────────────────────
+    const header = document.createElement("div");
+    header.className = "settings-popup-header";
+
+    const title = document.createElement("span");
+    title.className = "settings-popup-title";
+    title.textContent = "Settings";
+
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "settings-popup-close";
+    closeBtn.textContent = "✕";
+    closeBtn.setAttribute("aria-label", "Close settings");
+    closeBtn.addEventListener("click", closePopup);
+
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+    content.appendChild(header);
+
+    // ── Theme section ──────────────────────────────────────────────────
+    const themeSection = document.createElement("div");
+    themeSection.className = "settings-popup-section";
+
+    const themeLabel = document.createElement("span");
+    themeLabel.className = "settings-popup-label";
+    themeLabel.textContent = "Theme";
+    themeSection.appendChild(themeLabel);
+
+    const themeRow = document.createElement("div");
+    themeRow.className = "settings-popup-theme-row";
+
+    const lightBtn = document.createElement("button");
+    lightBtn.className = "settings-popup-theme-btn";
+    lightBtn.textContent = "☀ Light";
+    lightBtn.setAttribute("data-theme", "light");
+
+    const darkBtn = document.createElement("button");
+    darkBtn.className = "settings-popup-theme-btn";
+    darkBtn.textContent = "🌙 Dark";
+    darkBtn.setAttribute("data-theme", "dark");
+
+    const updateThemeBtns = (t: "light" | "dark"): void => {
+      lightBtn.classList.toggle("active", t === "light");
+      darkBtn.classList.toggle("active", t === "dark");
+    };
+    updateThemeBtns(getCurrentTheme());
+
+    lightBtn.addEventListener("click", () => {
+      if (getCurrentTheme() !== "light") {
+        toggleTheme();
+        updateThemeBtns("light");
+      }
+    });
+    darkBtn.addEventListener("click", () => {
+      if (getCurrentTheme() !== "dark") {
+        toggleTheme();
+        updateThemeBtns("dark");
+      }
     });
 
-    container.appendChild(btn);
-  }
+    themeRow.appendChild(lightBtn);
+    themeRow.appendChild(darkBtn);
+    themeSection.appendChild(themeRow);
+    content.appendChild(themeSection);
 
-  document.body.appendChild(container);
+    // ── Accent colour section ──────────────────────────────────────────
+    const colourSection = document.createElement("div");
+    colourSection.className = "settings-popup-section";
+
+    const colourLabel = document.createElement("span");
+    colourLabel.className = "settings-popup-label";
+    colourLabel.textContent = "Accent";
+    colourSection.appendChild(colourLabel);
+
+    const swatchRow = document.createElement("div");
+    swatchRow.className = "settings-popup-swatch-row";
+
+    const current = getCurrentColour();
+
+    for (const preset of VALID_PRESETS) {
+      const swatch = document.createElement("button");
+      swatch.className = "colour-swatch";
+      if (preset === current) swatch.classList.add("active");
+      swatch.setAttribute("data-preset", preset);
+      swatch.setAttribute("aria-label", PRESET_LABELS[preset]);
+      swatch.setAttribute("title", PRESET_LABELS[preset]);
+
+      if (preset === "rainbow") {
+        swatch.style.background = "conic-gradient(red, yellow, lime, cyan, blue, magenta, red)";
+      } else {
+        swatch.style.background = PRESET_SWATCH[preset];
+      }
+
+      swatch.addEventListener("click", () => {
+        setColour(preset);
+        swatchRow.querySelectorAll(".colour-swatch").forEach((el) => {
+          el.classList.toggle("active", el.getAttribute("data-preset") === preset);
+        });
+      });
+
+      swatchRow.appendChild(swatch);
+    }
+
+    colourSection.appendChild(swatchRow);
+    content.appendChild(colourSection);
+
+    popup.appendChild(content);
+    document.body.appendChild(popup);
+    btn.classList.add("active");
+  };
+
+  // Toggle on gear button click
+  btn.addEventListener("click", () => {
+    if (popup) {
+      closePopup();
+    } else {
+      openPopup();
+    }
+  });
+
+  // Close on Escape
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && popup) {
+      closePopup();
+    }
+  });
+
+  // Close on click outside
+  document.addEventListener("click", (e) => {
+    if (!popup) return;
+    const target = e.target as Node;
+    if (popup.contains(target) || btn.contains(target)) return;
+    closePopup();
+  });
 }
 
 // Auth button (sign-in / user dropdown) — rendered as a fixed-position
