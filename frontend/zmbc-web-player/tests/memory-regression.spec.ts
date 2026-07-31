@@ -19,11 +19,15 @@
  */
 
 import { test, expect } from "@playwright/test";
+import { createHmac } from "crypto";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
+
+/** Mock auth secret — must match the one in auth.ts. */
+const MOCK_SECRET = "zmbc-mock-auth-dev-secret-2026";
 
 /** Path to the test AVI fixture (pal8, 4×1, single keyframe). */
 const TEST_AVI = resolve(__dirname, "fixtures", "minimal.avi");
@@ -499,6 +503,60 @@ test.describe("concurrent studio + watch page memory", () => {
    */
   const MAX_CONCURRENT_STUDIO_WATCH_MB = 60;
 
+  /**
+   * Generate a valid HMAC-SHA256 mock JWT using Node's crypto (no browser APIs).
+   * Must match the token format produced by auth.ts's generateMockToken().
+   */
+  function generateMockToken(): string {
+    const header = { alg: "HS256", typ: "JWT" };
+    const now = Math.floor(Date.now() / 1000);
+    const payload = {
+      sub: "test_user",
+      name: "Test User",
+      preferred_username: "test",
+      email: "test@zmbc.test",
+      picture: "🧪",
+      iat: now,
+      exp: now + 86400,
+    };
+    const b64url = (s: string) =>
+      Buffer.from(s, "utf-8")
+        .toString("base64")
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+    const hb = b64url(JSON.stringify(header));
+    const pb = b64url(JSON.stringify(payload));
+    const sig = createHmac("sha256", MOCK_SECRET)
+      .update(`${hb}.${pb}`)
+      .digest("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    return `${hb}.${pb}.${sig}`;
+  }
+
+  /**
+   * Sign in a mock user so the studio auth gate passes during E2E tests.
+   *
+   * First navigates to the browse page to establish a localhost origin
+   * (sessionStorage is denied on about:blank), then injects the token,
+   * then navigates to the target studio URL.
+   */
+  async function signInMockUserAndNavigate(
+    page: import("@playwright/test").Page,
+    studioUrl: string,
+  ): Promise<void> {
+    await page.goto("/#/");
+    await page.waitForLoadState("domcontentloaded");
+    const token = generateMockToken();
+    await page.evaluate(
+      (t) => sessionStorage.setItem("zmbc-auth-token", t),
+      token,
+    );
+    await page.goto(studioUrl);
+  }
+
   test("studio page generating thumbnails + watch page playing audio stays under aggregate heap", async ({
     page,
     context,
@@ -509,7 +567,7 @@ test.describe("concurrent studio + watch page memory", () => {
     const studioPage = page;
     await serveZmbcWithRangeSupport(studioPage, ZMBC_AUDIO_BODY);
 
-    await studioPage.goto("/#/studio?url=/fixtures/tiny_audio.zmbc");
+    await signInMockUserAndNavigate(studioPage, "/#/studio?url=/fixtures/tiny_audio.zmbc");
     await studioPage.waitForLoadState("networkidle");
 
     // Wait for studio to be fully ready (WASM decoder + metadata loaded).

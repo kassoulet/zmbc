@@ -586,22 +586,20 @@ async function handleFile(file: File): Promise<void> {
     const bytes = new Uint8Array(await file.arrayBuffer());
     state.bytes = bytes;
 
-    // Parse header via WASM decoder
+    // Parse header via WASM decoder.
+    // Use loadFromArrayBuffer() because the file is already fully in memory —
+    // loadStreaming() would attempt Range requests on a blob:// URL which
+    // browsers (especially Chrome) do not support, causing the ZIDX doubling
+    // tail scan to fetch the full file repeatedly (appears as a hang).
     const decoder = new Decoder();
     await decoder.initWasm();
 
-    // Read just the header by creating a blob URL for the bytes
-    const blob = new Blob([bytes], { type: "application/octet-stream" });
-    const url = URL.createObjectURL(blob);
-
     let header: HeaderInfo | null = null;
     try {
-      header = await decoder.loadStreaming(url);
+      header = await decoder.loadFromArrayBuffer(bytes.buffer);
     } catch {
       // Fallback: try to read header directly
     }
-
-    URL.revokeObjectURL(url);
 
     if (header) {
       state.header = header;
@@ -955,10 +953,7 @@ function finishAviTranscode(zmbcBytes: Uint8Array): void {
 
       if (abortSignal?.aborted) { (decoder as any).free?.(); return; }
 
-      const blob = new Blob([zmbcBytes as BlobPart], { type: "application/octet-stream" });
-      const url = URL.createObjectURL(blob);
-      const header = await decoder.loadStreaming(url);
-      URL.revokeObjectURL(url);
+      const header = await decoder.loadFromArrayBuffer(zmbcBytes.buffer as ArrayBuffer);
 
       if (abortSignal?.aborted) { (decoder as any).free?.(); return; }
 

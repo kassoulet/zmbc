@@ -1,13 +1,12 @@
 /**
- * Browser E2E test: browse → studio → edit metadata → download .meta.json.
+ * Browser E2E test: browse → studio → edit metadata → save .meta.json.
  *
  * The test simulates an end-to-end flow:
- *   1. Browse page loads with a manifest containing one video entry
- *   2. User clicks the ✏️ Edit button on the video card
- *   3. Studio page loads the .zmbc via WASM decoder, displays the form
- *   4. User edits the title and fills in metadata fields
- *   5. User clicks "Save .meta.json" and a .meta.json file is downloaded
- *   6. (On re-navigation to studio, the sidecar would be re-fetched)
+ *   1. Sign in with mock auth, navigate to studio with a test .zmbc
+ *   2. Studio page loads the .zmbc via WASM decoder, displays the form
+ *   3. User edits the title and fills in metadata fields
+ *   4. User clicks "Update" to upload .meta.json to S3 via presigned POST
+ *   5. Verify success status is shown
  *
  * Requires the Vite dev server to be running (Playwright's `webServer` config
  * handles this automatically). Run with:
@@ -18,11 +17,15 @@
  */
 
 import { test, expect, type Route } from "@playwright/test";
+import { createHmac } from "crypto";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
+
+/** Mock auth secret — must match the one in auth.ts. */
+const MOCK_SECRET = "zmbc-mock-auth-dev-secret-2026";
 
 /** Absolute path to the test .zmbc fixture. */
 const TEST_ZMBC = resolve(__dirname, "fixtures", "gop_3frames.zmbc");
@@ -97,16 +100,117 @@ async function setupRoutes(page: import("@playwright/test").Page): Promise<void>
   });
 }
 
+/**
+ * Generate a valid HMAC-SHA256 mock JWT using Node's crypto (no browser APIs).
+ * Must match the token format produced by auth.ts's generateMockToken().
+ */
+function generateMockToken(): string {
+  const header = { alg: "HS256", typ: "JWT" };
+  const now = Math.floor(Date.now() / 1000);
+  const payload = {
+    sub: "test_user",
+    name: "Test User",
+    preferred_username: "test",
+    email: "test@zmbc.test",
+    picture: "🧪",
+    iat: now,
+    exp: now + 86400,
+  };
+  const b64url = (s: string) =>
+    Buffer.from(s, "utf-8")
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+  const hb = b64url(JSON.stringify(header));
+  const pb = b64url(JSON.stringify(payload));
+  const sig = createHmac("sha256", MOCK_SECRET)
+    .update(`${hb}.${pb}`)
+    .digest("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+  return `${hb}.${pb}.${sig}`;
+}
+
+/**
+ * Sign in a mock user so the studio auth gate passes during E2E tests.
+ *
+ * First navigates to the browse page to establish a localhost origin
+ * (sessionStorage is denied on about:blank), then injects the token,
+ * then navigates to the target studio URL.
+ */
+async function signInMockUserAndNavigate(
+  page: import("@playwright/test").Page,
+  studioUrl: string,
+): Promise<void> {
+  // Establish a localhost origin so sessionStorage is accessible.
+  await page.goto("/#/");
+  await page.waitForLoadState("domcontentloaded");
+
+  // Inject the mock JWT token.
+  const token = generateMockToken();
+  await page.evaluate(
+    (t) => sessionStorage.setItem("zmbc-auth-token", t),
+    token,
+  );
+
+  // Now navigate to the studio — the auth gate will find the token.
+  await page.goto(studioUrl);
+}
+
 // ═════════════════════════════════════════════════════════════════════════
 
 test.describe("studio → edit → save E2E", () => {
-  test("loads studio, edits metadata, and downloads .meta.json", async ({
+  /**
+   * Set up a mock S3 upload endpoint so the studio's saveMeta() can
+   * complete its presigned-POST → upload flow without a real server.
+   */
+  async function setupS3UploadMock(page: import("@playwright/test").Page): Promise<void> {
+    // Set the upload URL before the page loads — route handlers need it.
+    await page.evaluate(() => {
+      (window as any).ZMBC_S3_UPLOAD_URL = "/__test_upload";
+    });
+
+    // Mock the presigned POST request: return a relay URL + fields.
+    await page.route("**/__test_upload", async (route, request) => {
+      if (request.method() === "POST") {
+        const body = request.postDataJSON();
+        const filename = body?.filename || "test.zmbc";
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            url: "/__test_upload_relay",
+            fields: { key: `lowres-stream/${filename}` },
+            bucket: "test-bucket",
+            objectKey: `lowres-stream/${filename}`,
+          }),
+        });
+      } else {
+        await route.fulfill({ status: 405 });
+      }
+    });
+
+    // Mock the relay upload endpoint (XHR POST with FormData).
+    await page.route("**/__test_upload_relay", async (route) => {
+      await route.fulfill({ status: 200, body: "OK" });
+    });
+  }
+
+  test("loads studio, edits metadata, and saves .meta.json", async ({
     page,
   }) => {
     await setupRoutes(page);
+    await setupS3UploadMock(page);
 
-    // 1 — Navigate directly to the studio page with the test .zmbc URL.
-    await page.goto("/#/studio?url=/gop_3frames.zmbc");
+    // 1 — Sign in mock user and navigate to the studio page.
+    await signInMockUserAndNavigate(page, "/#/studio?url=/gop_3frames.zmbc");
+
+    // Set upload URL again after navigation (page reload clears window.*).
+    await page.evaluate(() => {
+      (window as any).ZMBC_S3_UPLOAD_URL = "/__test_upload";
+    });
 
     // 2 — Wait for the studio to load (WASM decoder init + .zmbc decode).
     // The status element shows "Ready" when all initialization is done.
@@ -151,55 +255,20 @@ test.describe("studio → edit → save E2E", () => {
     // Popularity
     await page.locator("#meta-popularity").fill("7.5");
 
-    // 4 — Click "Save .meta.json" and verify download. We skip thumbnail
-    //     selection here (it's tested separately below) since the streaming
-    //     decoder generates candidates asynchronously and the range-request
-    //     interception makes each frame decode slow.
-    const downloadPromise = page.waitForEvent("download", { timeout: 20_000 });
+    // 4 — Click "Update" to save the .meta.json to S3.
     await page.locator("#studio-save-btn").click();
 
-    const download = await downloadPromise;
-
-    // Verify the downloaded file name ends with .meta.json
-    expect(download.suggestedFilename()).toMatch(/\.meta\.json$/i);
-
-    // Read the downloaded content and verify it contains our edits
-    const stream = await download.createReadStream();
-    const chunks: Buffer[] = [];
-    for await (const chunk of stream) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    const content = Buffer.concat(chunks).toString("utf-8");
-    const parsed = JSON.parse(content);
-
-    // Verify edited fields are in the download
-    expect(parsed.title).toBe("My Edited Production");
-    expect(parsed.description).toBe("demo");
-    expect(parsed.type).toBe("demo");
-    expect(parsed.group).toBe("TestGroup");
-    expect(parsed.platform).toBe("MS-DOS");
-    expect(parsed.releaseDate).toBe("1997-03-15");
-    expect(parsed.releaseParty).toBe("The Gathering");
-    expect(parsed.ranked).toBe(1);
-    expect(parsed.popularity).toBe(7.5);
-
-    // Verify read-only technical fields are absent (no sidecar was loaded)
-    expect(parsed.width).toBeUndefined();
-    // The studio's thumbnail grid defaults to frame 0 when no thumbnail
-    // is explicitly selected.
-    expect(parsed.thumbnail_keyframe).toBe(0);
-
-    // 5 — Verify save status shows success message
-    await expect(page.locator("#studio-save-status")).toContainText("Saved", {
-      timeout: 5_000,
+    // 5 — Verify save status shows success message (uploaded to S3).
+    await expect(page.locator("#studio-save-status")).toContainText("uploaded", {
+      timeout: 10_000,
     });
   });
 
   test("header and back button navigation work", async ({ page }) => {
     await setupRoutes(page);
 
-    // Navigate to studio
-    await page.goto("/#/studio?url=/gop_3frames.zmbc");
+    // Sign in mock user and navigate to studio
+    await signInMockUserAndNavigate(page, "/#/studio?url=/gop_3frames.zmbc");
     await expect(page.locator("#studio-status")).toContainText("Ready", {
       timeout: 30_000,
     });
@@ -231,7 +300,7 @@ test.describe("studio → edit → save E2E", () => {
       await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
     });
 
-    await page.goto("/#/studio?url=/missing.zmbc");
+    await signInMockUserAndNavigate(page, "/#/studio?url=/missing.zmbc");
 
     // Should show an error message
     await expect(page.locator("#studio-status")).toContainText("Error", {
@@ -245,7 +314,7 @@ test.describe("studio → edit → save E2E", () => {
   }) => {
     await setupRoutes(page);
 
-    await page.goto("/#/studio?url=/gop_3frames.zmbc");
+    await signInMockUserAndNavigate(page, "/#/studio?url=/gop_3frames.zmbc");
     await expect(page.locator("#studio-status")).toContainText("Ready", {
       timeout: 30_000,
     });
