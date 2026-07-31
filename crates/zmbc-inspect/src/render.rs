@@ -65,17 +65,18 @@ fn encode_png_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, Str
     Ok(STANDARD.encode(&out))
 }
 
-/// Encode a flat RGBA buffer through [`ravif`] (AVIF) → base64 → `String`
-/// for `<img src="data:image/avif;base64,...">` embedding.
-#[allow(dead_code)]
-fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, String> {
+/// Encode a flat RGBA buffer through [`ravif`] (AVIF) → raw file bytes.
+///
+/// This is the file-writing variant; [`encode_avif_base64`] wraps it for
+/// `<img src="data:image/avif;base64,...">` embedding.
+pub fn encode_avif(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     use ravif::{Encoder, Img};
     use rgb::FromSlice;
 
     let expected = (width as usize) * (height as usize) * 4;
     if rgba.len() != expected {
         return Err(format!(
-            "encode_avif_base64: rgba.len()={} != width*height*4={}",
+            "encode_avif: rgba.len()={} != width*height*4={}",
             rgba.len(),
             expected
         ));
@@ -88,7 +89,41 @@ fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, St
         .encode_rgba(img)
         .map_err(|e| format!("AVIF encode: {e}"))?;
 
-    Ok(STANDARD.encode(&encoded.avif_file))
+    Ok(encoded.avif_file)
+}
+
+/// Encode a flat RGBA buffer through [`ravif`] (AVIF) → base64 → `String`
+/// for `<img src="data:image/avif;base64,...">` embedding.
+#[allow(dead_code)]
+fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, String> {
+    let bytes = encode_avif(rgba, width, height)?;
+    Ok(STANDARD.encode(&bytes))
+}
+
+/// Nearest-neighbour **downscale** an RGBA buffer to `out_w` × `out_h`.
+///
+/// thumbgrid cells: each GOP keyframe is downscaled to a fixed
+/// cell size before grid composition. Nearest-neighbour keeps palette /
+/// flat-colour demoscene content crisp (matches the codebase's
+/// [`upscale_nn`] choice) and is trivially fast.
+pub fn downscale_nn(rgba: &[u8], width: u32, height: u32, out_w: u32, out_h: u32) -> Vec<u8> {
+    if out_w == width && out_h == height {
+        return rgba.to_vec();
+    }
+    if out_w == 0 || out_h == 0 || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
+    for y in 0..out_h {
+        let src_y = (y * height) / out_h;
+        for x in 0..out_w {
+            let src_x = (x * width) / out_w;
+            let src_idx = (src_y * width + src_x) as usize * 4;
+            let dst_idx = (y * out_w + x) as usize * 4;
+            out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

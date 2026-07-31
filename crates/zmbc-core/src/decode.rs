@@ -1199,6 +1199,53 @@ pub fn decompress(
     }
 }
 
+/// Streaming-decompress only the **first `limit` bytes** of a `.zmbc`
+/// payload (zlib or zstd), then stop — the **keyframe early-stop**.
+///
+/// Each GOP's video payload is a single compressed stream spanning
+/// `keyframe ++ delta_1 ++ … ++ delta_{N-1}` (concatenated
+/// uncompressed-byte-for-byte). When only the keyframe is needed (per-GOP
+/// thumbnails, PDQ screening, moderation email stills), decompressing
+/// just `[0..limit]` avoids decoding every delta frame in the GOP —
+/// the compressed cost is bounded by the keyframe's share of the stream.
+///
+/// `limit` is typically the lead-in's `keyframe_decompressed` field. The
+/// returned buffer has at most `limit` bytes; callers must not treat a
+/// short buffer as an error by itself (the compressed stream may finish
+/// early on a trailing partial GOP).
+///
+/// No decompression-bomb cap is needed here because `limit` is itself the
+/// cap — the reader stops consuming at `limit` bytes regardless of how
+/// large the full stream would have been.
+pub fn decompress_prefix(
+    data: &[u8],
+    compression: CompressionType,
+    limit: usize,
+) -> Result<Vec<u8>, ZmbzError> {
+    match compression {
+        CompressionType::Zlib => {
+            let decoder = ZlibDecoder::new(data);
+            let mut out = Vec::with_capacity(limit);
+            decoder
+                .take(limit as u64)
+                .read_to_end(&mut out)
+                .map_err(ZmbzError::Io)?;
+            Ok(out)
+        }
+        CompressionType::Zstd => {
+            let decoder = ZstdDecoder::new(data).map_err(|e| {
+                ZmbzError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
+            let mut out = Vec::with_capacity(limit);
+            decoder
+                .take(limit as u64)
+                .read_to_end(&mut out)
+                .map_err(ZmbzError::Io)?;
+            Ok(out)
+        }
+    }
+}
+
 fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, ZmbzError> {
     if max_output == 0 {
         let mut decoder = ZlibDecoder::new(data);
@@ -1439,6 +1486,47 @@ mod tests {
         let compressed = zlib_compress(&[]);
         let decompressed = decompress(&compressed, CompressionType::Zlib, 0).expect("empty ok");
         assert!(decompressed.is_empty());
+    }
+
+    #[test]
+    fn decompress_prefix_returns_only_first_limit_bytes_zlib() {
+        // keyframe early-stop: a single zlib stream over
+        // `keyframe ++ deltas`; reading `[0..limit]` must yield exactly
+        // the first `limit` decompressed bytes and never the deltas.
+        let original: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
+        let compressed = zlib_compress(&original);
+        for limit in [1usize, 64, 512, 4096] {
+            let prefix = decompress_prefix(&compressed, CompressionType::Zlib, limit).unwrap();
+            assert_eq!(prefix, &original[..limit], "zlib prefix limit={limit}");
+        }
+    }
+
+    #[test]
+    fn decompress_prefix_returns_only_first_limit_bytes_zstd() {
+        let original: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
+        let compressed = zstd_compress(&original);
+        for limit in [1usize, 64, 512, 4096] {
+            let prefix = decompress_prefix(&compressed, CompressionType::Zstd, limit).unwrap();
+            assert_eq!(prefix, &original[..limit], "zstd prefix limit={limit}");
+        }
+    }
+
+    #[test]
+    fn decompress_prefix_limit_above_payload_returns_whole_payload() {
+        // A limit larger than the decompressed stream is not an error —
+        // the caller (thumbgrid) treats a short buffer as a trailing
+        // partial GOP. Here limit=8192 on a 4096-byte payload.
+        let original: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
+        let compressed = zlib_compress(&original);
+        let prefix = decompress_prefix(&compressed, CompressionType::Zlib, 8192).unwrap();
+        assert_eq!(prefix, original);
+    }
+
+    #[test]
+    fn decompress_prefix_handles_empty_payload() {
+        let compressed = zlib_compress(&[]);
+        let prefix = decompress_prefix(&compressed, CompressionType::Zlib, 100).unwrap();
+        assert!(prefix.is_empty());
     }
 
     #[test]

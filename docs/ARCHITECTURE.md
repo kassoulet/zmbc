@@ -38,13 +38,13 @@ farm.local\nencode pipeline"]
     subgraph AUTH["Authentication"]
         SCENEID["SceneID
 id.scene.org\nOAuth 2.0 SSO"]
-        JWT["Media API (Cloud Run)
-api.lowres.stream\nJWT verification\npresigned URL issuer\nupload validation"]
+        JWT["SceneID JWT verify
+api.lowres.stream"]
     end
 
-    subgraph DATAAPI["Data API"]
-        WORKER["Worker / Pages Function
-D1 binding\ncatalog · greets\nwatchers · trending\nrate limits · viewed"]
+    subgraph DATAAPI["API — one Cloudflare Worker (workers-rs)"]
+        WORKER["D1 + R2 bindings
+presign · upload validate\nGOP thumbnail sheets\ncatalog · greets\nwatchers · trending\nrate limits · viewed"]
     end
 
     subgraph STORAGE["Object Storage"]
@@ -109,20 +109,21 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 ![#2d1b69](https://placehold.co/12x12/2d1b69/2d1b69) Data layer,
 ![#555](https://placehold.co/12x12/555/555) External.
 
-> **Note on the two APIs:** the split is not arbitrary. D1 is reachable only
-> from the Cloudflare runtime through a binding — there is no browser-safe
-> credential and no useful way for Cloud Run to be a D1 client — so the Worker
-> owns every query and is the only place SQL exists. Cloud Run keeps the work
-> that genuinely needs it: presigned URL issuance and the decode-heavy upload
-> validation and thumbnailing, which do not belong in a Worker. When
-> an upload passes validation, Cloud Run calls the Worker's internal endpoint
-> and the catalog row is written through in the same transaction —
-> there is no catalog regeneration job and nothing to invalidate.
+> **Note on the single API:** D1 is reachable only from the Cloudflare runtime
+> through a binding — there is no browser-safe credential — so the Worker owns
+> every query and is the only place SQL exists. It also owns the decode-heavy
+> work: `zmbc-core` already builds to wasm32, so a `workers-rs` Worker runs the
+> *same Rust* as `zmbc-inspect` for upload validation and per-GOP thumbnail
+> sheets. That was benchmarked before being adopted — see for the numbers
+> and the two constraints it imposes (`ravif` speed 10, 64-GOP sheet shards).
+> Because validation and the catalog write happen in one request, the row is
+> written through in a local transaction: no internal service hop, no
+> regeneration job, nothing to invalidate.
 
 > **Note on bucket architecture:** The `upload.lowres.stream` and `media.lowres.stream`
 > buckets are separate S3 buckets (names reflect the lowres.stream deployment).
 > Uploads land in `upload.lowres.stream` via presigned POST. A lightweight
-> worker (Cloud Run function or farm endpoint) copies the object to
+> worker (the Worker API, or a farm endpoint) copies the object to
 > `media.lowres.stream` on completion, then deletes the upload copy. This keeps
 > the write-facing surface (presigned POST ACL) isolated from the serving
 > surface (public-read ACL). Downstream deployments can use any bucket names.
@@ -136,8 +137,7 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 | Media bucket (S3) | ❌ Blocked | §B.2 |
 | Upload bucket (S3) | ❌ Blocked | §B.2 |
 | SceneID OAuth | 🔜 Planned | |
-| Media API — Cloud Run (JWT gate + presign + validation) | 🔜 Planned | , |
-| Data API — Worker with D1 binding | 🔜 Planned | |
+| API — one Worker (`workers-rs`, D1 + R2 bindings) | 🔜 Planned | , , |
 | Cloudflare D1 (catalog + social) | 🔜 Planned | , |
 
 
@@ -404,20 +404,16 @@ flowchart LR
 (#/upload)"]
     end
 
-    subgraph API["api.lowres.stream (Cloud Run)"]
+    subgraph WORKER["API — one Worker (workers-rs, D1 + R2 bindings)"]
         PRESIGN["/api/presign-upload
 JWT-gated"]
         VALIDATE["/api/upload-complete
-validate + thumbnail"]
-    end
-
-    subgraph WORKER["Data API (Worker, D1 binding)"]
+validate + GOP sheets
++ catalog write-through"]
         CATAPI["/api/catalog
 read"]
         GREET["/api/greet
 JWT + rate-limited"]
-        INTERNAL["/api/internal/catalog
-write-through"]
     end
 
     subgraph S3["S3 Object Storage"]
@@ -445,7 +441,7 @@ write-through"]
 
     %% Auth
     PLAYER -->|"OAuth redirect"| SCENEID
-    PLAYER -->|"Bearer JWT"| API
+    PLAYER -->|"Bearer JWT"| WORKER
 
     %% Upload
     UPLOAD2 -->|"POST /api/presign-upload"| PRESIGN
@@ -454,11 +450,10 @@ write-through"]
     UPLOAD2 -->|"presigned POST"| UPLOAD
     UPLOAD --->|"moved"| MEDIA
 
-    %% Data API — the browser holds no DB credential; the Worker owns all SQL
+    %% One API — the browser holds no DB credential; the Worker owns all SQL
     PLAYER -->|"HTTP + Bearer JWT"| WORKER
     UPLOAD2 -->|"POST /api/upload-complete"| VALIDATE
-    VALIDATE -->|"on valid verdict
-(service credential)"| INTERNAL
+    VALIDATE -->|"sheets (R2 binding)"| MEDIA
     WORKER -->|"D1 binding — the only client"| D1
 
     %% Media serving

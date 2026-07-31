@@ -26,6 +26,9 @@ Usage:
 """
 
 import os
+import asyncio
+import subprocess
+import tempfile
 import logging
 
 import boto3
@@ -46,6 +49,59 @@ ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL", None)
 UPLOAD_BUCKET = os.environ.get("UPLOAD_BUCKET", "upload.lowres.stream")
 OBJECT_KEY_PREFIX = os.environ.get("OBJECT_KEY_PREFIX", "lowres-stream/")
 PORT = int(os.environ.get("PORT", "8001"))
+
+# ── server-side upload validation + thumbnails ───────────────────────
+# Before relaying a `.zmbc` upload to S3, the relay runs the fast
+# accept/reject checks (`zmbc-inspect validate` — header chunk + ZIDX
+# walk + first-GOP CRC spot-check) on a temp file. Invalid or corrupt
+# uploads are rejected with 422 and never reach the bucket, so the
+# catalog / CDN can never serve a bad file.
+#
+# After validation passes, the relay also renders the per-GOP keyframe
+# thumbnails (`zmbc-inspect thumbgrid`) and stores the AVIF contact
+# sheet + layout.json alongside the `.zmbc` — the canonical server-side
+# grid that moderation email and PDQ screening consume.
+#
+#   ZMBC_INSPECT_BIN  — path to the `zmbc-inspect` binary (default:
+#                       `zmbc-inspect` on PATH).
+#   VALIDATE_UPLOADS  — "0" disables validation entirely (dev escape
+#                       hatch; not recommended). Default: enabled.
+#   VALIDATE_TIMEOUT_S— per-file validation timeout (default: 60s).
+#   GENERATE_THUMBGRID— "0" skips thumbnail generation (default:
+#                       enabled). Best-effort: a thumbgrid failure logs
+#                       an error but does NOT reject the (already
+#                       validated) `.zmbc` upload.
+#   THUMBGRID_MAX_GOPS— caps GOP keyframes rendered into one grid so the
+#                       AVIF encode stays bounded on long captures
+#                       (default: 96 ≈ 12 rows @ 8 cols). 0 = all.
+#   THUMBGRID_COLS / THUMBGRID_CELL_W / THUMBGRID_CELL_H — grid shape.
+#   THUMBGRID_TIMEOUT_S — per-file thumbgrid timeout (default: 120s).
+ZMBC_INSPECT_BIN = os.environ.get("ZMBC_INSPECT_BIN", "zmbc-inspect")
+VALIDATE_UPLOADS = os.environ.get("VALIDATE_UPLOADS", "1") == "1"
+try:
+    VALIDATE_TIMEOUT_S = float(os.environ.get("VALIDATE_TIMEOUT_S", "60"))
+except ValueError:
+    log.warning("VALIDATE_TIMEOUT_S=%r is not numeric — using 60",
+                os.environ.get("VALIDATE_TIMEOUT_S"))
+    VALIDATE_TIMEOUT_S = 60.0
+# A non-positive timeout would make every validation TimeoutExpired → 503.
+VALIDATE_TIMEOUT_S = max(VALIDATE_TIMEOUT_S, 1.0)
+
+GENERATE_THUMBGRID = os.environ.get("GENERATE_THUMBGRID", "1") == "1"
+try:
+    THUMBGRID_MAX_GOPS = int(os.environ.get("THUMBGRID_MAX_GOPS", "96"))
+    THUMBGRID_COLS = int(os.environ.get("THUMBGRID_COLS", "8"))
+    THUMBGRID_CELL_W = int(os.environ.get("THUMBGRID_CELL_W", "160"))
+    THUMBGRID_CELL_H = int(os.environ.get("THUMBGRID_CELL_H", "120"))
+    THUMBGRID_TIMEOUT_S = float(os.environ.get("THUMBGRID_TIMEOUT_S", "120"))
+except ValueError:
+    log.warning("thumbgrid env config not numeric — using defaults")
+    THUMBGRID_MAX_GOPS = 96
+    THUMBGRID_COLS = 8
+    THUMBGRID_CELL_W = 160
+    THUMBGRID_CELL_H = 120
+    THUMBGRID_TIMEOUT_S = 120.0
+THUMBGRID_TIMEOUT_S = max(THUMBGRID_TIMEOUT_S, 1.0)
 
 # ── FastAPI app ───────────────────────────────────────────────────────────────
 
@@ -83,6 +139,131 @@ def get_s3_client():
         log.info("S3 client initialised — endpoint=%s bucket=%s",
                  ENDPOINT_URL or f"s3.{REGION}.amazonaws.com", UPLOAD_BUCKET)
     return _s3_client
+
+
+# ── upload validation + thumbnails ──────────────────────────────────────
+
+
+def write_temp_zmbc(data: bytes) -> str:
+    """Write the upload body to one temp `.zmbc` file.
+
+    The same temp file is reused for both validation and thumbgrid
+    rendering so the upload body is only written to disk once (up to
+    500 MB per the presign policy).
+    """
+    with tempfile.NamedTemporaryFile(
+        prefix="zmbc-upload-", suffix=".zmbc", delete=False
+    ) as tf:
+        tf.write(data)
+        return tf.name
+
+
+def validate_zmbc(path: str) -> tuple[bool, str]:
+    """Run `zmbc-inspect validate` on the uploaded temp file.
+
+    Returns ``(ok, detail)`` — ``detail`` carries the validator's reason
+    on rejection (first failed check) or the VALID summary on success.
+
+    Raises ``HTTPException(503)`` if validation is configured but the
+    validator binary cannot be executed (fail-closed: we must never
+    silently accept an unvalidated upload).
+    """
+    try:
+        proc = subprocess.run(
+            [ZMBC_INSPECT_BIN, "validate", path],
+            capture_output=True,
+            text=True,
+            timeout=VALIDATE_TIMEOUT_S,
+        )
+        if proc.returncode == 0:
+            return True, (proc.stdout or "").strip()
+        reason = (proc.stderr or proc.stdout or "").strip()
+        # Log the exit code so a misconfigured/stale validator binary
+        # (e.g. one without the `validate` subcommand, exit 2) is
+        # distinguishable from a genuinely invalid file (exit 1).
+        log.warning(
+            "Validator rejected key: exit=%d reason=%s",
+            proc.returncode,
+            reason.splitlines()[0] if reason else "(no output)",
+        )
+        return False, reason or f"validator exited with code {proc.returncode}"
+    except FileNotFoundError:
+        log.error(
+            "zmbc-inspect binary '%s' not found — refusing unvalidated upload "
+            "(set ZMBC_INSPECT_BIN or VALIDATE_UPLOADS=0)",
+            ZMBC_INSPECT_BIN,
+        )
+        raise HTTPException(status_code=503, detail="upload validator unavailable")
+    except subprocess.TimeoutExpired:
+        log.error("zmbc-inspect validate timed out after %.0fs", VALIDATE_TIMEOUT_S)
+        raise HTTPException(status_code=503, detail="upload validator timed out")
+
+
+def generate_thumbgrid(src_path: str) -> tuple[bytes, bytes] | None:
+    """Render the per-GOP keyframe grid for the validated temp `.zmbc`.
+
+    Runs ``zmbc-inspect thumbgrid`` on the given temp file (reused from
+    validation — the body is never written to disk twice) and returns
+    ``(avif_bytes, layout_json_bytes)``. Best-effort: returns ``None``
+    (with a logged error) on any failure — the caller has already
+    validated the file, so thumbnails are supplementary and must never
+    block the upload.
+    """
+    out_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="zmbc-thumbgrid-", suffix=".avif", delete=False
+        ) as tf:
+            out_path = tf.name
+        cmd = [
+            ZMBC_INSPECT_BIN, "thumbgrid", src_path,
+            "--output", out_path,
+            "--max-gops", str(THUMBGRID_MAX_GOPS),
+            "--cols", str(THUMBGRID_COLS),
+            "--cell-w", str(THUMBGRID_CELL_W),
+            "--cell-h", str(THUMBGRID_CELL_H),
+        ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=THUMBGRID_TIMEOUT_S,
+        )
+        if proc.returncode != 0:
+            reason = (proc.stderr or proc.stdout or "").strip()
+            log.error("thumbgrid failed (exit=%d): %s", proc.returncode,
+                      reason.splitlines()[0] if reason else "(no output)")
+            return None
+
+        avif = open(out_path, "rb").read()
+        layout = open(out_path + ".layout.json", "rb").read()
+        # Report the ACTUAL rendered GOP count from the layout descriptor
+        # (the cap may exceed the file's real GOP count).
+        try:
+            import json as _json
+            rendered = _json.loads(layout.decode("utf-8", "replace")).get("gop_count")
+        except Exception:
+            rendered = None
+        log.info("thumbgrid rendered: %s GOPs → %d-byte AVIF + %d-byte layout",
+                 rendered if rendered is not None else "?", len(avif), len(layout))
+        return avif, layout
+    except FileNotFoundError:
+        log.error("zmbc-inspect binary '%s' not found — skipping thumbgrid",
+                  ZMBC_INSPECT_BIN)
+        return None
+    except subprocess.TimeoutExpired:
+        log.error("thumbgrid timed out after %.0fs — skipping", THUMBGRID_TIMEOUT_S)
+        return None
+    except OSError as exc:
+        log.error("thumbgrid I/O error: %s — skipping", exc)
+        return None
+    finally:
+        for p in (src_path, out_path, out_path + ".layout.json" if out_path else None):
+            if p:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
 
 # ── Request / response schemas ────────────────────────────────────────────────
@@ -155,20 +336,93 @@ async def upload_file(
     body = await file.read()
     size_kb = len(body) / 1024
 
+    # Normalize the object key: the presign negotiation always builds
+    # `{OBJECT_KEY_PREFIX}{filename}`, so a bare-filename key (missing
+    # the prefix) indicates a non-conforming client — prepend the
+    # prefix rather than letting the object land at bucket root.
+    if not key.startswith(OBJECT_KEY_PREFIX):
+        log.warning("Key '%s' missing prefix — prepending '%s'", key, OBJECT_KEY_PREFIX)
+        key = f"{OBJECT_KEY_PREFIX}{key}"
+
     log.info("Relay upload: key=%s filename=%s content-type=%s size=%.1f KB",
              key, file.filename or "?", content_type, size_kb)
 
+    is_zmbc = key.lower().endswith(".zmbc")
+    if is_zmbc and not body:
+        raise HTTPException(status_code=422, detail="empty upload")
+    tmp_path = None
     try:
-        client.put_object(
-            Bucket=UPLOAD_BUCKET,
-            Key=key,
-            Body=body,
-            ContentType=content_type,
-            CacheControl=cache_control,
-        )
-    except Exception as exc:
-        log.error("S3 put_object failed: key=%s error=%s", key, exc)
-        raise HTTPException(status_code=500, detail=f"S3 upload failed: {exc}")
+        # ── server-side validation before the object hits S3 ──
+        # Only `.zmbc` payloads are validated; sidecars (.meta.json,
+        # thumbnails) pass through as before. The upload body is written
+        # to ONE temp file, reused by validation AND thumbgrid, so a
+        # 500 MB upload is never written to disk twice.
+        if VALIDATE_UPLOADS and is_zmbc:
+            tmp_path = await asyncio.to_thread(write_temp_zmbc, body)
+            ok, detail = await asyncio.to_thread(validate_zmbc, tmp_path)
+            if not ok:
+                log.warning("Upload rejected by validator: key=%s reason=%s", key, detail)
+                raise HTTPException(status_code=422, detail=f"invalid .zmbc: {detail}")
+            log.info("Upload validated: key=%s — %s", key,
+                     detail.splitlines()[0] if detail else "OK")
+
+        # Run the sync boto3 put in a worker thread — it must not stall
+        # the event loop (same reasoning as validate/thumbgrid).
+        try:
+            await asyncio.to_thread(
+                client.put_object,
+                Bucket=UPLOAD_BUCKET,
+                Key=key,
+                Body=body,
+                ContentType=content_type,
+                CacheControl=cache_control,
+            )
+        except Exception as exc:
+            log.error("S3 put_object failed: key=%s error=%s", key, exc)
+            raise HTTPException(status_code=500, detail=f"S3 upload failed: {exc}")
+
+        # ── server-side thumbgrid alongside the .zmbc ─────────
+        # Best-effort: the .zmbc is already in the bucket; a thumbgrid
+        # failure must never fail the upload (logged above/below). Grid
+        # key follows the CLI naming: `<stem>-thumbgrid.avif` + layout.
+        if GENERATE_THUMBGRID and VALIDATE_UPLOADS and is_zmbc:
+            # tmp_path is guaranteed set here — the thumbgrid block
+            # shares the exact gate (`VALIDATE_UPLOADS and is_zmbc`)
+            # that creates it above.
+            assert tmp_path is not None
+            result = await asyncio.to_thread(generate_thumbgrid, tmp_path)
+            if result is not None:
+                avif_bytes, layout_bytes = result
+                stem = key[: -len(".zmbc")]
+                thumb_key = f"{stem}-thumbgrid.avif"
+                layout_key = f"{thumb_key}.layout.json"
+                try:
+                    await asyncio.to_thread(
+                        client.put_object,
+                        Bucket=UPLOAD_BUCKET,
+                        Key=thumb_key,
+                        Body=avif_bytes,
+                        ContentType="image/avif",
+                        CacheControl="public, max-age=31536000, immutable",
+                    )
+                    await asyncio.to_thread(
+                        client.put_object,
+                        Bucket=UPLOAD_BUCKET,
+                        Key=layout_key,
+                        Body=layout_bytes,
+                        ContentType="application/json",
+                        CacheControl="public, max-age=31536000, immutable",
+                    )
+                    log.info("Thumbgrid stored: %s + %s", thumb_key, layout_key)
+                except Exception as exc:
+                    log.error("Thumbgrid S3 put failed (non-fatal): key=%s error=%s",
+                              thumb_key, exc)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     log.info("S3 upload complete: key=%s size=%.1f KB", key, size_kb)
     return {"status": "ok", "key": key, "size": len(body)}

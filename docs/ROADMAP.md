@@ -31,6 +31,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-07-31 | /| **API consolidated onto one Cloudflare Worker (`workers-rs`)** — supersedes the two-API split recorded in the row below, same day. That split existed only because thumbnail generation was *assumed* not to fit a Worker; the assumption was benchmarked and disproved. Measured on `1337-m1.zmbc` (31 MB, 199 GOPs): `ravif` 0.13 compiles clean for `wasm32-unknown-unknown`, and the AVIF encode — not the 199 keyframe decodes — is the entire cost (86 s of a 76 s CLI run at `with_speed(4)`). Two changes make it fit: **speed 10** (5.5 s vs 86.1 s for 4.4× the bytes — ~6.4 KB per thumbnail) and **64-GOP sheet sharding** (1.78 s, 40 MB peak, O(1) per invocation), landing inside the *default* 30 s / 128 MB Worker limits with no raised limit needed. Sharding is mandatory, not an optimisation: allows 500 MB uploads ≈ 3,200 GOPs, which is a single 1280×48,000 sheet otherwise. Consolidating removes the `/api/internal/catalog` endpoint and its service credential (validation and the catalog write are now one local transaction), drops SigV4 and access keys for R2 in favour of a binding, and lets the Worker run the *same Rust* as `zmbc-inspect` since `zmbc-core` already targets wasm32. The Python presign relay stays as the local-dev path. |
 | 2026-07-31 | /| **Data layer: Upstash Redis → Cloudflare D1 (planning change, nothing was implemented)** — the planned catalog + social store moves to serverless SQLite, consolidating the stack on Cloudflare alongside Pages and R2. Key consequence: **D1 has no browser-safe credential**, so the item 5 design that embedded a read-only Redis token in the SPA is gone — a Cloudflare Worker with a D1 binding becomes the sole database client and the only data API, while Cloud Run keeps presign and the decode-heavy validation. Catalog freshness switches from pub/sub + regeneration to **write-through**: the server-side check inserts the row transactionally on a valid verdict, so the catalog is never stale, is idempotent on `object_key`, and has no rewrite race. Redis' free TTL is replaced by explicit expiry columns on `watching`/`rate_limits` plus a housekeeping cron (correctness lives in the `WHERE` clause). Trending stops being a maintained sorted set and becomes a join. Static `manifest.json` remains fully supported for forks that run no Worker. |
 | 2026-07-31 | | **Static-host deployment — configurable media base URL** — the SPA reached media only through same-origin paths that nginx `proxy_pass`ed, hard-wiring a reverse proxy into every deployment. New `frontend/zmbc-web-player/src/media-base.ts` resolves media against `ZMBC_MEDIA_BASE_URL` (runtime `window.*` first, build-time `define` fallback); empty = same-origin, so the proxy topology is byte-for-byte unchanged. `loadManifest()`, the upload portal and the studio go through it. Added `.github/workflows/deploy-web-player.yml` (opt-in on `PAGES_PROJECT`, fails when the media base is empty — otherwise the bundled `public/manifest.json` placeholder silently shadows the real catalog) and `public/_headers` mirroring the nginx security headers. Fixed two latent bugs: Vite's `define` was keyed on `window.ZMBC_*`, folding every read to the build-time literal and making the documented runtime-injection path (and the studio E2E's upload-URL stub) a no-op; and the documented CORS `ExposeHeaders` list omitted `Content-Length`/`Accept-Ranges`, which breaks cross-origin seeking with no console error. 21 unit tests added; docs updated across `DOWNSTREAM.md` §2.2/§4.2/§4.5/§5.3 and `ARCHITECTURE.md` §4. |
 | 2026-07-31 | — | **Web encoder progress — probe-phase reporting + floor clamp** — WASM encoder's `encode_avi_with_progress` fired progress only per-GOP, but the pre-GOP content-zoom probe decodes ~5/6 of the stream, freezing the bar ~194 s on `the-wild-bunch.avi` (17,367 frames) with the dev build. `encoder.rs` now reports throttled probe-phase progress (initial tick at 1%, probe ticks mapped into [0.02, 0.42), park at 42%, GOP phase [0.42, 1.0)); `encode.ts` + `upload.ts` floor early ticks at `Math.max(5, …)`. Regression fences: `encode.test.ts` unit test (320-frame synthetic AVI — first tick 0.01, monotonic, >2×GOPs ticks, ends 1.0) + `upload-transcode-progress.spec.ts` E2E (real `#/upload` flow — first displayed tick in [5,10], monotonic, ends 100%, 320 frames). First tick 194 s → 0.3 s (dev) / 816 ms (release); release full encode 360.5 s, no externref bug in this Chrome environment. |
@@ -349,13 +350,27 @@ never ship to a client. The architecture therefore splits:
 
 | Surface | Runtime | Responsibility |
 |---|---|---|
-| **Data API** | Cloudflare Worker / Pages Function, D1 binding | All catalog + social reads and writes. The only D1 client. |
-| **Media/heavy API** | Google Cloud Run | Presign, server-side validation and thumbnails — work that needs ffmpeg/decode and does not belong in a Worker. |
+| **API** | Cloudflare Worker (`workers-rs`), D1 + R2 bindings | Everything: catalog + social reads and writes, presign/upload auth, upload validation and per-GOP thumbnail sheets. |
 
-Cloud Run never talks to D1 directly. When it needs a write (an upload passing
-validation), it calls the Worker's internal endpoint with a service credential.
-Keeping every write behind one D1 client is what makes the write-through below
-transactional.
+> **Updated 2026-07-31 — this was a two-API split; it is now one.** The
+> original plan kept Google Cloud Run for presign and the decode-heavy
+> work, on the assumption that thumbnail generation could not fit
+> a Worker. That assumption was benchmarked and disproved (see ):
+> with `ravif` at speed 10 and a 64-GOP sheet shard, a sheet costs
+> 1.78 s and 40 MB — inside the default Worker limits, bounded
+> regardless of input size.
+>
+> Collapsing to one runtime removes real complexity rather than moving
+> it: the `/api/internal/catalog` endpoint and its service credential
+> disappear, because the process that validates the upload is the same
+> process that holds the D1 binding. R2 stops needing SigV4 signing and
+> access keys — it is a binding too, with no cross-cloud hop and no
+> egress. And since `zmbc-core` already builds to wasm32, the Worker
+> runs the *same Rust* as `zmbc-inspect` instead of a second
+> implementation.
+
+The cost is that the Python relay (`backend/zmbc-s3-presign/`) is superseded in
+production by Rust. It stays as the local-dev path.
 
 **Write-through on upload — no pub/sub, no polling, no regeneration job.**
 
@@ -363,15 +378,19 @@ The catalog row is written *as part of* accepting the upload, so the catalog is
 never stale and there is nothing to invalidate:
 
 ```
-Browser → Cloud Run  /api/presign-upload  
-Browser → R2         presigned POST
-Browser → Cloud Run  /api/upload-complete 
-         Cloud Run   → Worker /api/internal/catalog   (service credential)
-                        BEGIN;
-                          INSERT INTO catalog (...) ON CONFLICT(object_key) DO UPDATE ...;
-                          UPDATE catalog_meta SET version = version + 1;
-                        COMMIT;
+Browser → Worker  /api/presign-upload   
+Browser → R2      presigned POST / direct
+Browser → Worker  /api/upload-complete  
+         Worker   validate → sheets → R2 (binding) → D1 (binding):
+                    BEGIN;
+                      INSERT INTO catalog (...) ON CONFLICT(object_key) DO UPDATE ...;
+                      UPDATE catalog_meta SET version = version + 1;
+                    COMMIT;
 ```
+
+One runtime, so the transaction is local — there is no service-credentialed
+hop between the process that decides an upload is valid and the process that
+records it.
 
 Properties this buys:
 - **Never stale** — the row exists before the upload is reported as successful.
@@ -386,10 +405,12 @@ Properties this buys:
 1. **D1 database + schema** — create the database, apply the `catalog` and
    `catalog_meta` tables (schema in ), wire the binding. Migrations live
    in the repo as plain `.sql` files.
-2. **Worker data API** — `GET /api/catalog` (paginated, filterable) and
-   `POST /api/internal/catalog` (service-credential-gated write-through).
-3. **Cloud Run → Worker call** — the validation path calls the internal
-   endpoint on a valid verdict. Retries are safe (idempotent).
+2. **Worker API** (`workers-rs`) — `GET /api/catalog` (paginated, filterable),
+   `POST /api/presign-upload`, `POST /api/upload-complete`, and the social
+   endpoints. D1 + R2 bindings; no S3 credentials anywhere.
+3. **Write-through in the upload-complete handler** — validate, write
+   the sheets to R2, insert the catalog row, all in one request. Retries are
+   safe (idempotent on `object_key`).
 4. **Frontend catalog source** — `manifest.ts` gains an optional API source
    alongside the existing static `manifest.json`, selected by a configured API
    base URL, mirroring how `ZMBC_MEDIA_BASE_URL` selects the media source
@@ -507,7 +528,7 @@ only housekeeping, so a missed run degrades storage, never answers.
    - `POST /api/greet` on the Worker; JWT-gated and rate-limited
 
 2. **Rate limits for upload** — Fixed-window limiter per SceneID user, enforced
-   by the Worker before Cloud Run issues a presigned URL.
+   by the Worker before it issues a presigned URL.
    - `INSERT INTO rate_limits (…, count) VALUES (…, 1)
       ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1
       RETURNING count` — atomic increment and read in one statement
@@ -618,9 +639,8 @@ The presigned POST policy must include an exact-match condition on
 
 **4. JWT-gated presigned URL issuance**
 
-A lightweight backend API (Cloud Run / serverless function) handles all
-presigned URL generation. The frontend never talks to S3 directly for
-write operations:
+The **Worker API** handles all presigned URL generation. The frontend
+never talks to R2/S3 directly for write operations:
 
 ```
 User → Frontend (upload.ts) → Backend /api/presign-upload → S3 PUT (via presigned POST)
@@ -644,9 +664,14 @@ Flow:
 7. Frontend submits the presigned POST to S3 with the file
 
 **Backend implementation options:**
-- **Cloud Run service** (recommended) — small Rust or Node.js service that
-  uses the S3 SDK to generate presigned POST URLs. Stateless, scales to
-  zero, cold-start ~1s. Deployed alongside nginx or as a separate service.
+- **Cloudflare Worker, `workers-rs`** (chosen — see ) — with an **R2
+  binding** the presign step can often be skipped entirely: the Worker writes
+  the object itself, no SigV4, no access keys. Presigned URLs remain available
+  (via `aws4fetch`) for large direct-to-bucket uploads that should not stream
+  through the Worker.
+- **Cloud Run service** — small Rust or Node.js service using the S3 SDK.
+  Stateless, scales to zero, cold-start ~1s. Superseded by the Worker, which
+  removes the cross-cloud hop and the credential.
 - **Farm endpoint** — add `/api/presign-upload` to the existing FastAPI farm.
   Simple since it's already Python with `boto3`-compatible S3 client
   (`aioboto3` or `s3fs`). Only works if the farm is publicly reachable.
@@ -686,8 +711,8 @@ second iteration.
 | Surface | Reaches the database via | Trust |
 |---|---|---|
 | Static web player (browser) | Nothing. Calls the Worker's HTTP API. | Untrusted. Carries a SceneID JWT identifying the *user*, never a database credential. |
-| Worker data API | D1 **binding** — a platform capability, not a secret in a bundle | Trusted. The only D1 client; owns all SQL. |
-| Cloud Run (presign, validation) | Calls the Worker's internal endpoint with a service credential | Trusted, but still not a D1 client — every write goes through one door. |
+| Worker API | D1 + R2 **bindings** — platform capabilities, not secrets in a bundle | Trusted. The only D1 client; owns all SQL, validation and thumbnailing. |
+| Farm / operator tooling | Direct S3 credentials for bulk media writes; no database access at all | Trusted, offline. Never a D1 client. |
 
 The security property becomes structural rather than policy-based: a
 compromised browser cannot issue *any* query, well-formed or not, because no
@@ -704,9 +729,9 @@ JWT greet this key?") instead of per-command in a token scope.
 3. **Per-operation authorisation** — every mutating Worker endpoint verifies
    the SceneID JWT, checks the user may perform *that* action on *that*
    object, then applies the rate limit.
-4. **Service credential for Cloud Run** — the internal write-through endpoint
-   authenticates Cloud Run with a shared secret or mTLS and is not
-   routable from the public internet.
+4. **No internal service credential needed** — validation and the catalog
+   write happen in the same Worker request, so there is no
+   cross-service hop to authenticate and no internal endpoint to expose.
 5. **Graceful degradation** — if the API is unreachable or unconfigured, all
    social features show zeroes or hide, and the site remains a working static
    player.
@@ -773,7 +798,7 @@ the cron; correctness comes from `window_start`, not from the sweep.
 
 **Scope items:**
 1. Add `POST /api/greet` to the **Worker** data API — it needs the D1
-   binding, so it belongs there rather than on Cloud Run
+   binding, so it belongs there rather than on a separate service
 2. Implement the three rate limit rules against the `rate_limits` table,
    reusing the limiter
 3. Wire the frontend greet button to call `POST /api/greet` with the
@@ -796,7 +821,7 @@ All backend API endpoints (`/api/presign-upload`, `/api/greet`, etc.) and
 S3 write endpoints must use an explicit origin allowlist, never
 `Access-Control-Allow-Origin: *`.
 
-- **Cloud Run (backend API):** set `Access-Control-Allow-Origin:
+- **Worker API:** set `Access-Control-Allow-Origin:
   https://lowres.stream` (plus `http://localhost:5173` for dev). Reject
   all other origins with a 403 or omit CORS headers so the browser blocks
   the cross-origin request.
@@ -813,7 +838,7 @@ S3 write endpoints must use an explicit origin allowlist, never
   `<video>` / `<img>` tags. Write endpoints must be locked down.
 
 **Scope items:**
-1. Update Cloud Run backend CORS middleware to check origin against
+1. Update the Worker's CORS middleware to check origin against
    allowlist, return 403 for disallowed origins
 2. Update S3 bucket CORS XML (deploy docs + up.sh) to restrict
    `upload.lowres.stream` write operations to `https://lowres.stream`
@@ -876,7 +901,7 @@ The SceneID JWT must be stored in a way that prevents XSS-based token
 theft. Two options, listed in order of preference:
 
 **Option A (recommended): HttpOnly, Secure, SameSite=Strict cookie**
-- After the OAuth callback, the Cloud Run backend sets the JWT in an
+- After the OAuth callback, the Worker sets the JWT in an
   HttpOnly cookie (`Set-Cookie: session=<jwt>; HttpOnly; Secure;
   SameSite=Strict; Path=/; Max-Age=86400`)
 - The frontend never touches the JWT directly — it's automatically sent
@@ -1462,7 +1487,10 @@ path, ~6-8h for the studio grid slider UX, ~4-6h for tests.
 
 ### Server-side thumbnail generation + fast .zmbc validation (upload moderation)
 
-**Status:** [ ] open — Priority: High
+**Status:** [x] partially closed (2026-07-31) — validation endpoint +
+keyframe-early-stop CLI shipped; server-side thumbgrid-at-upload shipped
+in the presign relay; the Worker path (2b) remains open as the
+production superseder — Priority: High
 
 Generate **one thumbnail per GOP on the server** at upload time — not in
 the browser — so uploaded content is verified and moderated server-side,
@@ -1515,7 +1543,16 @@ at the actual decoded video content and decide. Two concrete needs:
 
 1. **Fast validation endpoint** (in the presign/upload backend or a
    lightweight validator service — `backend/zmbc-s3-presign` currently
-   has zero validation):
+   has zero validation): **[x] SHIPPED 2026-07-31** — the relay now
+   shells out to `zmbc-inspect validate` (temp file + subprocess) before
+   `put_object`, rejecting `.zmbc` uploads with 422 on the first failed
+   check and 503 (fail-closed) when the validator binary is
+   unavailable. Env: `ZMBC_INSPECT_BIN`, `VALIDATE_UPLOADS=0` disables,
+   `VALIDATE_TIMEOUT_S`. Wired into `up.sh start_presign` (auto-builds
+   via `cargo build -p zmbc-inspect` + `cargo metadata` target-dir
+   resolution). E2E: valid 31 MB fixture → 200 + object present,
+   corrupted GOP payload → 422 + absent (404). Non-`.zmbc` sidecars
+   (.meta.json, thumbnails) bypass validation.
    - Read the `"ZMBC"` header chunk: magic, version, dimensions,
      pixel format / compression / audio enums (reject unknown enum
      bytes — `ZmbcHeader::read` already hard-rejects them), sane
@@ -1543,18 +1580,101 @@ at the actual decoded video content and decide. Two concrete needs:
    - Compose the GOP thumbnails into the AVIF grid (same layout
      descriptor) so the studio slider and moderation UI share one
      artifact.
-   - Run at upload: the presign relay (or a post-upload worker)
-     generates the grid and stores it alongside the object
-     (`{name}-gopgrid.avif` + layout descriptor), keeping the
-     client/browser out of the trust path entirely.
+   - Run at upload: the grid is generated server-side and stored
+     alongside the object (`{name}-thumbgrid.avif` + layout descriptor),
+     keeping the client/browser out of the trust path entirely.
+   - **[x] SHIPPED 2026-07-31** — `zmbc-inspect thumbgrid`
+     (keyframe-only decode via `decompress_prefix` early-stop + AVIF
+     contact sheet + `layout.json` with per-cell `gop_index`/`col`/`row`
+     + `total_gops` + `source_width`/`source_height`/`aspect_ratio` +
+     per-cell `gop_width`/`gop_height` for multi-res files), plus the
+     presign-relay wiring: after `validate`
+     passes, `backend/zmbc-s3-presign/app.py` runs `thumbgrid` on the
+     same temp file and stores `<stem>-thumbgrid.avif` +
+     `<stem>-thumbgrid.avif.layout.json` (image/avif + application/json,
+     immutable cache) in the same bucket, best-effort/non-fatal.
+     Grid-scale concern addressed with `--max-gops` (default 96 ≈ 12
+     rows @ 8 cols; 0 = all) — the break happens BEFORE keyframe
+     extraction so capped runs do no wasted decompress work; `total_gops`
+     in layout.json lets consumers distinguish a capped preview from the
+     full set. Env: `GENERATE_THUMBGRID`, `THUMBGRID_MAX_GOPS`,
+     `THUMBGRID_COLS`, `THUMBGRID_CELL_W/H`, `THUMBGRID_TIMEOUT_S`
+     (all exported by `up.sh start_presign`). The upload body is
+     written to ONE temp `.zmbc` reused by validation AND thumbgrid
+     (no double disk write); all S3 puts run via `asyncio.to_thread`.
+     E2E on live RustFS: andropolis-m1.zmbc (76 GOPs) → validated →
+     "thumbgrid rendered: 76 GOPs → 280816-byte AVIF + 7230-byte
+     layout" → stored → 200 OK, all three objects verified present via
+     authenticated HEAD. Note: the grid here is ONE capped sheet per
+     file; the Worker path (2b) still supersedes this with
+     fixed-64-cell sheet sharding + `with_speed(10)` for production.
+
+2b. **Runtime: a Rust Cloudflare Worker (`workers-rs`)** — decided
+   2026-07-31, measured, not assumed.
+
+   This is the one part of the API that looked like it could not run on
+   a Worker, so it was benchmarked before committing to it. `zmbc-core`
+   is already Rust and already builds to wasm32, so a `workers-rs`
+   Worker can call the same `decompress_prefix` keyframe early-stop and
+   `ravif` encoder as the CLI — one implementation, native and edge.
+
+   **Measured on `avi-zmbc/1337-m1.zmbc` (31 MB, 50,815 frames, 199
+   GOPs), native release, rust 1.97.0:**
+
+   | What | Result |
+   |---|---|
+   | `ravif` 0.13 (`default-features = false`) for `wasm32-unknown-unknown` | compiles clean |
+   | `zmbc-inspect thumbgrid` end-to-end (speed 4) | 75.6 s CPU, 186 MB peak RSS |
+   | AVIF encode alone, 1280×3000, speed 4 | 86 s → **the encode is essentially the whole cost**; 199 keyframe decodes are noise beside it |
+
+   The default `with_speed(4)` in `render.rs::encode_avif` is what makes
+   it look infeasible. The speed lever, same 1280×3000 sheet:
+
+   | ravif speed | encode | output |
+   |---|---|---|
+   | 4 (current) | 86.1 s | 290 KB |
+   | 6 | 33.5 s | 539 KB |
+   | 8 | 21.1 s | 541 KB |
+   | **10** | **5.5 s** | 1.28 MB |
+
+   Speed 10 is **15× faster** for 4.4× the bytes — and 1.28 MB across
+   199 cells is ~6.4 KB per thumbnail, which is fine for a contact
+   sheet of 160×120 cells. Quality 85 is retained.
+
+   **Two changes are required for the Worker path** (a Worker gets
+   128 MB memory and 30 s CPU by default, 5 min max on paid):
+
+   - **Use `with_speed(10)` for the server grid.** Keep speed 4 for the
+     CLI and farm, where wall-clock does not matter. This must be a
+     parameter of `encode_avif`, not a second copy of it.
+   - **Shard the sheet — mandatory, not an optimisation.** caps
+     uploads at 500 MB, which is ~3,200 GOPs, i.e. a single
+     1280×48,000 sheet. Memory and CPU both scale with GOP count, so one
+     sheet per file does not bound anything. Emit a fixed **64 cells per
+     sheet** (8×8, 1280×960) and as many sheets as the file needs:
+
+     | sheet | encode (speed 10) | output | peak RSS |
+     |---|---|---|---|
+     | 1280×3000 (199 GOPs, one sheet) | 6.0 s | 1.28 MB | 108 MB |
+     | **1280×960 (64-GOP shard)** | **1.78 s** | 407 KB | **40 MB** |
+     | 1280×480 (32-GOP shard) | 0.94 s | 210 KB | 24 MB |
+
+     A 64-GOP shard is 1.78 s and 40 MB — **O(1) per invocation
+     regardless of input length**, with room for the WASM slowdown
+     (~2-3× on this kind of code) inside even the *default* 30 s CPU
+     limit, so the raised limit is not needed. Shards are independent,
+     so long files fan out across invocations. The layout descriptor
+     grows a `sheet_index` field.
 
 3. **Where it plugs in:**
-   - `backend/zmbc-s3-presign/app.py` — add a validation + thumbnail
-     step in the relay before `put_object` (or a sibling
-     `/api/validate-zmbc` endpoint the frontend can hit).
-   - CLI: add a `zmbc-inspect validate` + `zmbc-inspect thumbgrid`
-     subcommand so the same logic is testable locally and reusable by
+   - **Worker** (`workers-rs`) — the upload-complete path validates and
+     generates the sheets, writing them to R2 and the catalog row to D1
+     through bindings. Same Rust code as the CLI.
+   - CLI: `zmbc-inspect validate` + `zmbc-inspect thumbgrid` (shipped
+     2026-07-31) so the same logic is testable locally and reusable by
      the farm.
+   - `backend/zmbc-s3-presign/app.py` — the Python relay keeps the dev
+     path working; the Worker supersedes it in production.
    - The farm already has `_find_thumbnail` / `extract_thumbnails`
      wiring — reuse its output conventions.
 
@@ -1578,14 +1698,18 @@ at the actual decoded video content and decide. Two concrete needs:
 - (client/CLI AVIF grid), (upload security: MIME/size/ttl),
   (upload portal)
 
-**Gating:** None for the CLI/validator pieces (pure in-repo). The
-server-side endpoint needs the presign backend to be deployable
-.
+**Gating:** None for the CLI/validator pieces (pure in-repo, shipped).
+The Worker path needs (D1 + the Worker itself) for the catalog
+write-through, and an R2 binding for the sheet writes.
 
 **Scope note:** ~4-6 person-hours for fast validation (header + ZIDX +
-first-GOP CRC, `zmbc-inspect validate`), ~6-10h for the keyframe
-early-stop extractor + per-GOP AVIF thumbnails + grid, ~4-6h for the
-server endpoint + tests, ~2h for deployment docs.
+first-GOP CRC, `zmbc-inspect validate`) — **shipped 2026-07-31**;
+~6-10h for the keyframe early-stop extractor + per-GOP AVIF thumbnails
++ grid — **shipped 2026-07-31** (`zmbc-inspect thumbgrid`); ~6-10h for
+the `workers-rs` Worker (crate scaffold, R2 + D1 bindings, sheet
+sharding, speed parameter on `encode_avif`) + tests; ~2h for deployment
+docs. The Worker reuses the CLI's logic rather than reimplementing it,
+so the incremental cost is the harness, not the algorithm.
 
 ---
 
@@ -1685,9 +1809,9 @@ catalog.
 - The validation endpoint returns a verdict (valid / invalid); on
   **valid + (if moderation is enabled) approved**, the same request path
   writes the catalog row.
-- **Mechanism — write-through into D1**. On a valid verdict, Cloud Run
-  calls the Worker's internal endpoint, which inserts the row and bumps the
-  catalog version in one transaction:
+- **Mechanism — write-through into D1**. The Worker validates the
+  upload and, on a valid verdict, inserts the row and bumps the catalog
+  version in the same request:
 
   ```sql
   INSERT INTO catalog (object_key, title, …) VALUES (…)
@@ -1710,8 +1834,8 @@ catalog.
   title, dims, frame count, duration, thumbnail ref (the AVIF grid),
   `platform`/`compo` from the §C.4 key scheme, and `moderated`.
 - **Idempotency**: `ON CONFLICT(object_key)` makes a retried validation a
-  no-op update rather than a duplicate entry — important because the Cloud Run
-  → Worker call must be safely retryable.
+  no-op update rather than a duplicate entry — important because the upload
+  handler must be safely retryable.
 - **Validation-before-catalog**: never insert a file that failed the 
   check; the verdict gates the write.
 - **Static-manifest deployments**: a fork running no Worker keeps the farm's

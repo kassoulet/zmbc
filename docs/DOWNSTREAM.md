@@ -604,7 +604,8 @@ script using `s3 ls --recursive`.
 | Encode farm (batch) | ✅ Works | Python deps + ffmpeg |
 | Desktop player | ✅ Works | Native binary |
 | SceneID auth | 🔜 Planned | Backend API + OAuth client |
-| Social features (greets, viewed, trending) | 🔜 Planned | Cloudflare D1 + a Worker data API. Optional — the site works as a pure static player without it. |
+| Social features (greets, viewed, trending) | 🔜 Planned | Cloudflare D1 + the Worker API. Optional — the site works as a pure static player without it. |
+| Server-side upload validation + thumbnails | 🔜 Planned | The same Worker (`workers-rs`, ). Available today as the `zmbc-inspect validate` / `thumbgrid` CLI. |
 | AVIF thumbnails | 🔜 Planned | None (optional) |
 
 ---
