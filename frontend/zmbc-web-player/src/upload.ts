@@ -21,6 +21,7 @@ import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint } from "./media-base";
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-web-encoder";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
+import { parseGopStats, type GopStatsResult, pixelFormatLabel as gopPixelLabel } from "zmbc-web-player-shared/gop-stats";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -202,6 +203,8 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     // Also hide transcode result and meta section
     const transcodeResult = document.getElementById("upload-transcode-result");
     if (transcodeResult) transcodeResult.hidden = true;
+    const gopPanel = document.getElementById("upload-gop-panel");
+    if (gopPanel) gopPanel.hidden = true;
     const metaSection = document.getElementById("upload-meta-section");
     if (metaSection) metaSection.style.display = "none";
   };
@@ -310,6 +313,35 @@ const TEMPLATE = `
     </div>
 
 
+
+    <!-- ── Advanced GOP Info Panel ── -->
+    <div id="upload-gop-panel" class="gop-info-panel" hidden>
+      <button class="gop-info-toggle" id="upload-gop-toggle" aria-expanded="false">
+        <span class="gop-info-toggle-icon" aria-hidden="true">▸</span>
+        <span>Advanced Info</span>
+        <span class="gop-info-toggle-summary" id="upload-gop-toggle-summary"></span>
+      </button>
+      <div class="gop-info-body" id="upload-gop-body" hidden>
+        <div class="gop-info-chart-wrap">
+          <canvas id="upload-gop-chart" class="gop-info-chart" role="img" aria-label="GOP size bar chart"></canvas>
+        </div>
+        <div class="gop-info-table-wrap">
+          <table class="gop-info-table" id="upload-gop-table">
+            <thead>
+              <tr>
+                <th scope="col">GOP</th>
+                <th scope="col">Size</th>
+                <th scope="col">Frames</th>
+                <th scope="col">Dimensions</th>
+                <th scope="col">Pixel Fmt</th>
+                <th scope="col">Notes</th>
+              </tr>
+            </thead>
+            <tbody id="upload-gop-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
 
     <!-- ── File Info ── -->      <div id="upload-file-info" class="upload-file-info" hidden>
       <div class="upload-file-info-header">
@@ -581,6 +613,7 @@ async function handleFile(file: File): Promise<void> {
     }
 
     updateFileInfo();
+    showGopPanel(bytes);
     updateAviSettings(false);
     updateUI();
     showMetaSection();
@@ -713,6 +746,170 @@ function updateAviSettings(show: boolean): void {
 function updateCompressionUI(): void {
   const row = document.getElementById("upload-zstd-level-row")!;
   row.style.display = state.compressionMode === 1 ? "flex" : "none";
+}
+
+// ── Advanced GOP Info Panel ───────────────────────────────────────────
+
+function showGopPanel(bytes: Uint8Array): void {
+  const panel = document.getElementById("upload-gop-panel");
+  const toggle = document.getElementById("upload-gop-toggle");
+  const body = document.getElementById("upload-gop-body");
+  const summary = document.getElementById("upload-gop-toggle-summary");
+  if (!panel || !toggle || !body || !summary) return;
+
+  const stats = parseGopStats(bytes);
+  if (!stats || stats.gops.length <= 1) return;
+
+  panel.hidden = false;
+  summary.textContent = `${stats.totalGops} GOPs · ${stats.totalFrames} frames`;
+
+  // Toggle collapse
+  const icon = toggle.querySelector(".gop-info-toggle-icon")!;
+  let expanded = false;
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.onclick = () => {
+    expanded = !expanded;
+    body.hidden = !expanded;
+    icon.textContent = expanded ? "▾" : "▸";
+    toggle.setAttribute("aria-expanded", String(expanded));
+    if (expanded) {
+      renderGopChart(stats);
+      renderGopTable(stats);
+    }
+  };
+}
+
+function renderGopChart(stats: GopStatsResult): void {
+  const canvas = document.getElementById("upload-gop-chart") as HTMLCanvasElement | null;
+  if (!canvas) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const width = canvas.parentElement!.clientWidth;
+  const barH = 6;
+  const rowH = barH + 2;
+  const pad = { top: 8, right: 8, bottom: 20, left: 50 };
+  const height = pad.top + stats.gops.length * rowH + pad.bottom;
+
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+
+  const ctx = canvas.getContext("2d")!;
+  ctx.scale(dpr, dpr);
+
+  // Background — use the page background colour for theme consistency
+  ctx.fillStyle = getComputedStyle(document.body).getPropertyValue("--bg").trim() || "#d4d0c8";
+  ctx.fillRect(0, 0, width, height);
+
+  // Chart area
+  const chartW = width - pad.left - pad.right;
+  const sizes = stats.gops.map(g => g.chunkSize);
+  const maxSize = Math.max(...sizes);
+
+  // Find where pixel format changes
+  const changeIdxs = new Set<number>();
+  let prevPf = stats.gops[0]?.pixelFormat ?? stats.header.pixel_format;
+  for (let i = 1; i < stats.gops.length; i++) {
+    const pf = stats.gops[i].pixelFormat ?? stats.header.pixel_format;
+    if (pf !== prevPf) { changeIdxs.add(i); prevPf = pf; }
+  }
+
+  // Bars
+  for (let i = 0; i < stats.gops.length; i++) {
+    const w = Math.max(1, (sizes[i] / maxSize) * chartW);
+    const x = pad.left;
+    const y = pad.top + i * rowH;
+
+    const changed = changeIdxs.has(i);
+    if (changed) {
+      ctx.fillStyle = "rgba(240,200,60,0.3)";
+      ctx.fillRect(pad.left, y - 1, chartW, rowH);
+    }
+
+    // Color by pixel format
+    const pf = stats.gops[i].pixelFormat ?? stats.header.pixel_format;
+    const colors: Record<number, string> = { 0x08: "#6abf69", 0x0F: "#4fc3f7", 0x10: "#4fc3f7", 0x18: "#ff8a65", 0x20: "#ba68c8" };
+    ctx.fillStyle = changed ? "#f0c820" : (colors[pf] || "#888");
+    ctx.fillRect(x, y, w, barH);
+  }
+
+  // X axis labels (every 5th GOP plus first/last)
+  ctx.fillStyle = "#888";
+  ctx.font = "9px monospace";
+  ctx.textAlign = "center";
+  const labelSet = new Set<number>();
+  for (let i = 0; i < stats.gops.length; i += Math.max(1, Math.ceil(stats.gops.length / 12))) labelSet.add(i);
+  labelSet.add(0);
+  labelSet.add(stats.gops.length - 1);
+  for (const i of labelSet) {
+    const y = pad.top + i * rowH + barH / 2 + 3;
+    ctx.fillText(`${i}`, pad.left - 6, y);
+  }
+
+  // Size labels
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#aaa";
+  ctx.font = "8px monospace";
+  const labelEvery = Math.max(1, Math.ceil(stats.gops.length / 8));
+  for (let i = 0; i < stats.gops.length; i += labelEvery) {
+    const kb = (sizes[i] / 1024).toFixed(0);
+    const w = (sizes[i] / maxSize) * chartW;
+    ctx.fillText(`${kb} KB`, pad.left + w + 3, pad.top + i * rowH + barH - 1);
+  }
+
+  // Legend
+  ctx.font = "9px monospace";
+  const legend = [
+    { color: "#f0c820", label: "format change" },
+  ];
+  let lx = pad.left;
+  for (const l of legend) {
+    ctx.fillStyle = l.color;
+    ctx.fillRect(lx, height - 14, 10, 10);
+    ctx.fillStyle = "#aaa";
+    ctx.fillText(l.label, lx + 13, height - 5);
+    lx += 100;
+  }
+}
+
+function renderGopTable(stats: GopStatsResult): void {
+  const tbody = document.getElementById("upload-gop-tbody");
+  if (!tbody) return;
+
+  let prevPf: number | null = null;
+  let prevW: number | null = null;
+  let prevH: number | null = null;
+
+  tbody.innerHTML = stats.gops.map((g, i) => {
+    const pf = g.pixelFormat ?? stats.header.pixel_format;
+    const pfChanged = prevPf !== null && prevPf !== pf;
+    const dimChanged = (prevW !== null && (prevW !== g.width || prevH !== g.height));
+    const changed = pfChanged || dimChanged;
+    prevPf = pf;
+    prevW = g.width;
+    prevH = g.height;
+
+    const notes: string[] = [];
+    if (pfChanged) notes.push(`fmt: ${gopPixelLabel(prevPf!)} → ${gopPixelLabel(pf)}`);
+    if (dimChanged) notes.push(`${prevW}×${prevH} → ${g.width}×${g.height}`);
+    if (g.framerateNum != null) notes.push(`${g.framerateNum}/${g.framerateDen} fps`);
+    if (g.audioCodec != null && g.audioCodec !== 0) notes.push(`audio chg`);
+
+    const rowClass = changed ? "gop-info-changed" : "";
+    const sizeLabel = g.chunkSize >= 1048576
+      ? `${(g.chunkSize / 1048576).toFixed(1)} MB`
+      : `${(g.chunkSize / 1024).toFixed(0)} KB`;
+
+    return `<tr class="${rowClass}">
+      <td>${i}</td>
+      <td>${sizeLabel}</td>
+      <td>${g.frameCount}</td>
+      <td>${g.width}×${g.height}</td>
+      <td>${gopPixelLabel(pf)}</td>
+      <td>${notes.join(" · ")}</td>
+    </tr>`;
+  }).join("");
 }
 
 // ── File Info Display ─────────────────────────────────────────────────
@@ -1491,6 +1688,9 @@ function showTranscodeResult(
   const fileInfo = document.getElementById("upload-file-info");
   if (fileInfo) fileInfo.hidden = true;
 
+  // Show advanced GOP info panel for the transcoded .zmbc
+  showGopPanel(zmbcBytes);
+
   // Show metadata editor + update UI for upload/save buttons
   // Also update the file info grid to show .zmbc info instead of AVI info
   updateFileInfo();
@@ -1499,6 +1699,7 @@ function showTranscodeResult(
   updateUI();
   state.pouet.bindEvents();
   setTimeout(() => autoSearchPouet(), 800);
+  showGopPanel(zmbcBytes);
 
   const statusEl = document.getElementById("upload-status");
   if (statusEl) {

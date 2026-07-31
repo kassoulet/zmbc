@@ -17,7 +17,8 @@
     "./theme": "./src/theme.ts",
     "./colour": "./src/colour.ts",
     "./pouet": "./src/pouet.ts",
-    "./user-preferences": "./src/user-preferences.ts"
+    "./user-preferences": "./src/user-preferences.ts",
+    "./gop-stats": "./src/gop-stats.ts"
   },
   "dependencies": {
     "zmbc-decoder-wasm": "file:../zmbc-web-player/pkg"

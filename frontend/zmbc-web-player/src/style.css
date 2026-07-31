@@ -5964,3 +5964,133 @@ html.colour-rainbow {
     font-size: 13px;
   }
 }
+
+/* ── Advanced GOP Info Panel (upload page) ────────────────────────────── */
+
+.gop-info-panel {
+  margin-top: 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  animation: fadeSlideIn 0.3s ease;
+}
+
+.gop-info-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 14px;
+  background: var(--bg-elevated);
+  border: none;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+
+.gop-info-toggle:hover {
+  background: var(--bg);
+}
+
+.gop-info-toggle-icon {
+  font-size: 10px;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+  flex-shrink: 0;
+}
+
+.gop-info-toggle-summary {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.gop-info-body {
+  animation: fadeSlideIn 0.2s ease;
+}
+
+.gop-info-chart-wrap {
+  padding: 12px 14px 8px;
+  border-bottom: 1px solid var(--border);
+  max-height: 600px;
+  overflow: auto;
+}
+
+.gop-info-chart {
+  display: block;
+  width: 100%;
+  image-rendering: pixelated;
+}
+
+.gop-info-table-wrap {
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 0;
+}
+
+.gop-info-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.gop-info-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 10px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.gop-info-table td {
+  padding: 4px 10px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.08);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.gop-info-table tbody tr:hover {
+  background: rgba(212, 148, 58, 0.04);
+}
+
+.gop-info-table tr.gop-info-changed {
+  background: rgba(240, 200, 32, 0.06);
+}
+
+.gop-info-table tr.gop-info-changed td:first-child {
+  border-left: 3px solid #f0c820;
+}
+
+.gop-info-table td:last-child {
+  color: var(--text-muted);
+  font-size: 10px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── Dark theme GOP panel tweaks ─────────────────────────────────────── */
+
+[data-theme="dark"] .gop-info-table-wrap {
+  scrollbar-color: var(--border) var(--bg);
+}
+
+[data-theme="dark"] .gop-info-table tbody tr:hover {
+  background: rgba(212, 148, 58, 0.06);
+}
+
