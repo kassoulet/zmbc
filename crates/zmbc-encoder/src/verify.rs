@@ -19,8 +19,8 @@ use std::io::{BufReader, Cursor, Write};
 
 use zmbc_core::{
     chunk::{read_chunk, read_chunk_header, read_chunk_payload, verify_chunk_crc},
-    decompress, read_container_block, AudioCodec, ContainerBlock, ZmbcHeader, ZmbzDecoder,
-    ZmbzError,
+    decompress, read_container_block, AudioCodec, ContainerBlock, PixelFormat, ZmbcHeader,
+    ZmbzDecoder, ZmbzError,
 };
 
 use crate::info::{compression_name, emit, pixel_format_name};
@@ -227,12 +227,19 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 let audio_size = g.audio.gop_audio_payload.len();
                 let audio_present = !g.audio.gop_audio_payload.is_empty();
 
-                // Video decode.
-                let mut decoder = ZmbzDecoder::new_with_pixel_format(
-                    g.gop_width,
-                    g.gop_height,
-                    header.pixel_format,
-                );
+                // Video decode.  When the file has per-GOP pixel formats
+                //, each GOP was
+                // potentially encoded with a different pixel format
+                // (e.g. PAL8 for low-colour GOPs inside an XRGB8888
+                // file).  Respect the per-GOP field; fall back to the
+                // header's global pixel format otherwise.
+                let gop_pf = if let Some(fmt_byte) = g.gop_pixel_format {
+                    PixelFormat::try_from(fmt_byte).unwrap_or(header.pixel_format)
+                } else {
+                    header.pixel_format
+                };
+                let mut decoder =
+                    ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, gop_pf);
                 let frame_rgba_bytes = g.gop_width as usize * g.gop_height as usize * 4;
                 let video_ok = match decoder.decode_gop_atomic(
                     &g.video.gop_video_payload,

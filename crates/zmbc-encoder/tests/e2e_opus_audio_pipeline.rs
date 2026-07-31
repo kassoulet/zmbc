@@ -293,9 +293,13 @@ fn decode_ogg_opus(
                 let packet = &ogg_data[pkt_start..data_start + seg_offset];
                 pkt_start = data_start + seg_offset;
                 packet_count += 1;
-                if packet_count <= 2 {
-                    // OpusHead + OpusTags — skip.
-                    continue;
+                // Check packet magic to identify header pages — don't rely on
+                // fixed index (OpusTags may have been stripped per ).
+                if packet.len() >= 8 {
+                    let magic = &packet[..8];
+                    if magic == b"OpusHead" || magic == b"OpusTags" {
+                        continue;
+                    }
                 }
                 if !packet.is_empty() {
                     match decoder.decode(packet, &mut out_buf, false) {

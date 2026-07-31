@@ -651,7 +651,92 @@ pub(crate) fn encode_pcm_to_opus(
     let opus_bytes =
         std::fs::read(&out_path).map_err(|e| format!("read opus '{}': {e}", out_path.display()))?;
 
-    Ok(opus_bytes)
+    // strip the redundant OpusTags Ogg page.  Every GOP carries
+    // an identical OpusTags page (vendor string + comment list) because
+    // ffmpeg -f ogg produces a self-contained stream per invocation.
+    // Stripping it saves ~50–200 bytes per GOP with no effect on
+    // decoding — the OpusHead page (codec config) is preserved.
+    let stripped = strip_opus_tags(&opus_bytes);
+    if stripped.len() < opus_bytes.len() {
+        eprintln!(
+            "[zmbc-encoder] stripped OpusTags page: {} → {} bytes ({} saved)",
+            opus_bytes.len(),
+            stripped.len(),
+            opus_bytes.len() - stripped.len()
+        );
+    }
+
+    Ok(stripped)
+}
+
+/// Strip the OpusTags Ogg page from an Ogg Opus stream.
+///
+/// Walks Ogg pages sequentially from the start of `ogg_bytes`.  When a
+/// page whose segment data begins with `"OpusTags"` is found, that
+/// entire page (Ogg header + segment table + payload) is removed.
+/// The OpusHead page (codec config) and all audio data pages are
+/// preserved.  Empty input, single-page streams, and streams with no
+/// OpusTags page are returned unchanged.
+///
+/// # Ogg page layout
+///
+/// | Offset | Size | Field |
+/// |--------|------|-------|
+/// | 0      | 4    | `"OggS"` capture pattern |
+/// | 4      | 1    | version (0) |
+/// | 5      | 1    | header type flags |
+/// | 6      | 8    | granule position (i64 LE) |
+/// | 14     | 4    | serial number (u32 LE) |
+/// | 18     | 4    | page sequence number (u32 LE) |
+/// | 22     | 4    | CRC32 (u32 LE) |
+/// | 26     | 1    | `page_segments` (N) |
+/// | 27     | N    | segment table (N × u8) |
+/// | 27+N   | …    | segment data |
+fn strip_opus_tags(ogg_bytes: &[u8]) -> Vec<u8> {
+    if ogg_bytes.is_empty() {
+        return ogg_bytes.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(ogg_bytes.len());
+    let mut pos: usize = 0;
+    let mut found_tags = false;
+
+    while pos + 27 <= ogg_bytes.len() {
+        if &ogg_bytes[pos..pos + 4] != b"OggS" {
+            break; // not an Ogg page — stop
+        }
+        let n_segments = ogg_bytes[pos + 26] as usize;
+        let segment_table_end = pos + 27 + n_segments;
+        if segment_table_end > ogg_bytes.len() {
+            break;
+        }
+        // Sum segment sizes to get payload length.
+        let payload_len: usize = ogg_bytes[pos + 27..segment_table_end]
+            .iter()
+            .map(|&s| s as usize)
+            .sum();
+        let page_end = segment_table_end + payload_len;
+        if page_end > ogg_bytes.len() {
+            break;
+        }
+
+        // Check if this page is the OpusTags page.
+        let data_start = pos + 27 + n_segments;
+        let is_tags =
+            data_start + 8 <= page_end && &ogg_bytes[data_start..data_start + 8] == b"OpusTags";
+
+        if is_tags {
+            found_tags = true;
+        } else {
+            out.extend_from_slice(&ogg_bytes[pos..page_end]);
+        }
+        pos = page_end;
+    }
+
+    if !found_tags {
+        return ogg_bytes.to_vec(); // unchanged
+    }
+    out
 }
 
 /// Write a RIFF WAV file from PCM s16le data. Simple header: 16-bit mono/stereo,
@@ -699,6 +784,168 @@ fn write_wav_header(
 
     std::fs::write(path, &wav).map_err(|e| format!("write wav '{}': {e}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod strip_opus_tags_tests {
+    use super::strip_opus_tags;
+
+    /// Build a minimal Ogg page with the given sequence number and payload.
+    ///
+    /// The page header fields are all zero/default except for the capture
+    /// pattern, serial number (fixed at 1), sequence number, and segment
+    /// count. The CRC field is zero — `strip_opus_tags` doesn't validate
+    /// checksums.
+    fn make_ogg_page(seqno: u32, data: &[u8]) -> Vec<u8> {
+        let mut segments = Vec::new();
+        let mut remaining = data.len();
+        if remaining == 0 {
+            segments.push(0);
+        } else {
+            while remaining > 0 {
+                let chunk = std::cmp::min(remaining, 255);
+                segments.push(chunk as u8);
+                remaining -= chunk;
+            }
+        }
+
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS");
+        page.push(0); // version
+        page.push(0); // flags
+        page.extend_from_slice(&0u64.to_le_bytes()); // granule
+        page.extend_from_slice(&1u32.to_le_bytes()); // serial
+        page.extend_from_slice(&seqno.to_le_bytes()); // seqno
+        page.extend_from_slice(&0u32.to_le_bytes()); // CRC
+        page.push(segments.len() as u8); // page_segments
+        page.extend_from_slice(&segments); // segment table
+        page.extend_from_slice(data); // payload
+        page
+    }
+
+    /// Minimal valid OpusHead: 19 bytes (magic + version + channels + …).
+    const OPUS_HEAD: &[u8] = b"OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00";
+    /// Minimal OpusTags: 16 bytes (magic + empty vendor string + zero comments).
+    const OPUS_TAGS: &[u8] = b"OpusTags\x00\x00\x00\x00\x00\x00\x00\x00";
+    /// Arbitrary 8-byte audio data (does not start with "OpusTags").
+    const OPUS_AUDIO: &[u8] = b"\x00\x01\x02\x03\x04\x05\x06\x07";
+
+    // ── happy-path tests ──────────────────────────────────────────
+
+    #[test]
+    fn strips_opus_tags_page_from_three_page_stream() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&make_ogg_page(0, OPUS_HEAD));
+        stream.extend_from_slice(&make_ogg_page(1, OPUS_TAGS));
+        stream.extend_from_slice(&make_ogg_page(2, OPUS_AUDIO));
+
+        let out = strip_opus_tags(&stream);
+
+        // Expected: page 0 (OpusHead) + page 2 (audio), page 1 removed.
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&make_ogg_page(0, OPUS_HEAD));
+        expected.extend_from_slice(&make_ogg_page(2, OPUS_AUDIO));
+        assert_eq!(out, expected);
+
+        // Spot-check: first page seqno = 0, data = OpusHead.
+        let page0_overhead = 27 + (out[26] as usize); // header + segment table
+        assert_eq!(&out[18..22], &0u32.to_le_bytes(), "page 0 seqno");
+        assert_eq!(
+            &out[page0_overhead..page0_overhead + OPUS_HEAD.len()],
+            OPUS_HEAD,
+            "page 0 data"
+        );
+
+        // Spot-check: second page seqno = 2 (gap from removed page 1).
+        let p2_start = make_ogg_page(0, OPUS_HEAD).len();
+        assert_eq!(
+            &out[p2_start + 18..p2_start + 22],
+            &2u32.to_le_bytes(),
+            "page 2 seqno"
+        );
+        let p2_overhead = 27 + (out[p2_start + 26] as usize);
+        let p2_payload_start = p2_start + p2_overhead;
+        assert_eq!(
+            &out[p2_payload_start..p2_payload_start + OPUS_AUDIO.len()],
+            OPUS_AUDIO,
+            "page 2 data"
+        );
+    }
+
+    // ── edge-case tests ───────────────────────────────────────────
+
+    #[test]
+    fn empty_input_returns_empty() {
+        let out = strip_opus_tags(&[]);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn single_page_without_opus_tags_is_unchanged() {
+        let stream = make_ogg_page(0, OPUS_HEAD);
+        let out = strip_opus_tags(&stream);
+        assert_eq!(out, stream);
+    }
+
+    #[test]
+    fn stream_without_opus_tags_is_unchanged() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&make_ogg_page(0, OPUS_HEAD));
+        stream.extend_from_slice(&make_ogg_page(1, OPUS_AUDIO));
+        stream.extend_from_slice(&make_ogg_page(2, OPUS_AUDIO));
+
+        let out = strip_opus_tags(&stream);
+        assert_eq!(out, stream);
+    }
+
+    // ── robustness tests: truncated input ─────────────────────────
+
+    #[test]
+    fn truncated_segment_table_returns_stream_unchanged() {
+        let mut stream = make_ogg_page(0, OPUS_HEAD);
+
+        // Build a page whose header claims 5 segments but the segment
+        // table itself is truncated (only 2 bytes provided).
+        let mut bad_page = make_ogg_page(1, OPUS_TAGS);
+        bad_page[26] = 5; // claim 5 segments
+        bad_page.truncate(27 + 2); // only 2 bytes of segment table
+        stream.extend_from_slice(&bad_page);
+
+        let out = strip_opus_tags(&stream);
+        // When no OpusTags page is found (the parser breaks on the
+        // malformed page before reaching one), the original input is
+        // returned unchanged.
+        assert_eq!(out, stream);
+    }
+
+    #[test]
+    fn truncated_payload_returns_stream_unchanged() {
+        let mut stream = make_ogg_page(0, OPUS_HEAD);
+
+        // Build a page whose segment table sum exceeds the remaining
+        // bytes (payload itself is truncated).
+        let mut bad_page = make_ogg_page(1, OPUS_TAGS);
+        let trunc_len = bad_page.len() - 5; // chop off last 5 bytes
+        bad_page.truncate(trunc_len);
+        stream.extend_from_slice(&bad_page);
+
+        let out = strip_opus_tags(&stream);
+        // When no OpusTags page is found (the parser breaks on the
+        // malformed page before reaching one), the original input is
+        // returned unchanged.
+        assert_eq!(out, stream);
+    }
+
+    // ── robustness test: non-Ogg prefix ───────────────────────────
+
+    #[test]
+    fn non_ogg_prefix_returns_input_unchanged() {
+        // 30 bytes starting with something other than "OggS" — the
+        // while loop enters (≥27 bytes) and hits the non-OggS break.
+        let input = [0u8; 30];
+        let out = strip_opus_tags(&input);
+        assert_eq!(out, input.as_slice());
+    }
 }
 
 #[cfg(test)]
