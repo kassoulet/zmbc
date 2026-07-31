@@ -13,6 +13,21 @@ isolated to env vars and deploy scripts.
 
 ## Setup
 
+**One command:** [`scripts/dev/setup.sh`](scripts/dev/setup.sh) installs all
+dependencies and builds every project in the monorepo — Rust workspace, WASM
+packages, Python backends, and the frontend.  Run it first:
+
+```bash
+bash scripts/dev/setup.sh
+```
+
+Pass `--check` for a dry-run, or `--rust` / `--wasm` / `--python` / `--web`
+to build individual scopes.  `--release` switches to optimized profiles.
+
+---
+
+Manual setup details:
+
 - **Rust** — the toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml)
   (currently 1.97.0); `rustup` picks it up automatically.
 - **ffmpeg ≥ 4.x with the `zmbv` codec** (encoder ingest only):

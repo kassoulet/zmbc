@@ -143,6 +143,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
 
         let mut header_bytes = Vec::new();
@@ -207,6 +208,7 @@ mod tests {
             },
             3,
             true,
+            false,
             false,
             false,
             false,
@@ -276,6 +278,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
 
         let mut header_bytes = Vec::new();
@@ -335,6 +338,7 @@ mod tests {
             },
             2,
             true,
+            false,
             false,
             false,
             false,
@@ -426,6 +430,7 @@ mod tests {
             },
             6,
             true,
+            false,
             false,
             false,
             false,
