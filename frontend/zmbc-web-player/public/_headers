@@ -17,3 +17,21 @@
 # revalidated or a deploy would not be visible until caches expire.
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
+
+# .zmbc payloads are write-once, and the player fetches them as many small
+# HTTP Range requests — without an explicit lifetime every seek back into an
+# already-played GOP is a fresh origin round-trip. Covers any .zmbc shipped in
+# the build output (e.g. public/fixtures/).
+#
+# NOTE: media for a real deployment is served from the media bucket/CDN, NOT by
+# this host, so this rule does not reach it. Set the equivalent there — as S3
+# object metadata (`--cache-control` at upload) or a CDN cache rule. The nginx
+# deploy path sets it in the `map $uri $media_cache_control` block in
+# backend/deploy/{prod,staging}/nginx.conf; keep the three in sync.
+/*.zmbc
+  Cache-Control: public, max-age=31536000, immutable
+
+# The catalog must revalidate, or a newly published video would not appear
+# until caches expire.
+/manifest.json
+  Cache-Control: no-cache
