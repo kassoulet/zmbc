@@ -1,8 +1,7 @@
 {
   "$schema": "./manifest.schema.json",
   "version": 1,
-  "title": "ZMBC Video Archive",
-  "$comment": "This is the default manifest for the example deployment. Downstream forks should replace the title.",
+  "$comment": "This is the default manifest for the example deployment. No 'title' is set on purpose: browse.ts only replaces the styled h1 logo with plain text when a title is present, so omitting it keeps the branded logo on the landing page. Downstream forks may add a title to override it.",
   "description": "A curated selection of pixel-perfect demoscene and DOS captures.",
   "baseUrl": "./",
   "entries": []

@@ -155,5 +155,15 @@ export async function loadManifest(url?: string): Promise<Manifest> {
     };
   });
 
-  return { version: MANIFEST_VERSION, baseUrl: base, entries };
+  // Propagate title/description so browse.ts applyHeader() can override the
+  // styled h1 logo / tagline when a fork supplies them (manifest.schema.json
+  // documents them as "Optional title/description shown on the browse landing
+  // page"). Previously these were dropped here, making the override impossible.
+  return {
+    version: MANIFEST_VERSION,
+    baseUrl: base,
+    entries,
+    title: data.title,
+    description: data.description,
+  };
 }

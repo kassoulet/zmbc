@@ -162,7 +162,7 @@ function drawFallbackPlaceholder(canvas: HTMLCanvasElement): void {
   ctx.font = "10px monospace";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText("ZMBC DEMO", w / 2, h / 2 - 6);
+  ctx.fillText("LOWRES DEMO", w / 2, h / 2 - 6);
   ctx.fillStyle = "rgba(255,255,255,0.4)";
   ctx.font = "8px monospace";
   ctx.fillText("player preview", w / 2, h / 2 + 10);
@@ -216,13 +216,15 @@ export function renderAbout(container: HTMLElement): void {
           <h2 class="about-card-title">What is ZMBC?</h2>
           <p class="about-text">
             A modern, lossless video container purpose-built for 1:1 pixel-perfect
-            playback of legacy demoscene, DOS, and Amiga captures. Every frame is
+            playback of legacy MS-DOS, C64 and Amiga demoscene captures. Every frame is
             bit-exact — no chroma subsampling, no temporal prediction, no quality loss.
           </p>
           <p class="about-text">
-            Built with a self-describing 36-byte header, per-frame CRC-32C integrity,
-            rational framerate precision, and continuous FLAC or Opus audio. The format
-            is designed for archival-quality preservation of retro computing content.
+            ZMBC files are transcoded from ZMBV .avi created by emulators surch as DOSBox,
+            Vice or UAE, offering the same pixel-perfect pristine playback, but from 3x to 6x smaller.
+          </p>
+          <p class="about-text">
+            <strong>lowres.steam</strong> is an online video platform decidated to ZMBC videos.
           </p>
         </div>
 
@@ -268,18 +270,9 @@ export function renderAbout(container: HTMLElement): void {
             <span class="about-feature-icon">🔊</span>
             <div>
               <strong>High-Quality Audio</strong>
-              <span>Continuous FLAC or Opus streams synced exactly to video framerate</span>
+              <span>Transparent Opus streams synced exactly to video framerate</span>
             </div>
           </div>
-          <!--
-          <div class="about-feature">
-            <span class="about-feature-icon">📦</span>
-            <div>
-              <strong>Self-Describing</strong>
-              <span>40-byte header with all format info — decode without external metadata</span>
-            </div>
-          </div>
-          -->
           <div class="about-feature">
             <span class="about-feature-icon">🖥️</span>
             <div>
@@ -298,7 +291,7 @@ export function renderAbout(container: HTMLElement): void {
             <span class="about-feature-icon">⚡</span>
             <div>
               <strong>In-Browser Encode</strong>
-              <span>Encode AVI→ZMBC directly in the browser via WebAssembly worker</span>
+              <span>Encode AVI→ZMBC directly in the browser</span>
             </div>
           </div>
         </div>

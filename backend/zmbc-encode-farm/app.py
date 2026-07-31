@@ -640,7 +640,6 @@ class AppState:
 
             catalog = {
                 "version": 1,
-                "title": "ZMBC Farm Outputs",
                 "description": "Encoded demoscene captures from the encoding farm",
                 "baseUrl": "/lowres-stream/",
                 "entries": entries,
@@ -2270,7 +2269,6 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         if not outputs_dir.exists():
             return JSONResponse({
                 "version": 1,
-                "title": "ZMBC Farm Outputs",
                 "description": "No encoded videos available yet.",
                 "entries": [],
             })
@@ -2386,7 +2384,6 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
         return JSONResponse({
             "version": 1,
-            "title": "ZMBC Farm Outputs",
             "description": f"{len(entries)} encoded video(s) from the ZMBC encode farm.",
             "baseUrl": "/",
             "entries": entries,

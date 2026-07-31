@@ -6,10 +6,12 @@
  *   - `probe_avi()`        — quick ZMBV detection
  *   - `probe_avi_details()` — full metadata extraction
  *   - `encode_avi()`         — full AVI → .zmbc conversion
- *   - `encode_avi_with_progress()`  — same, with per-GOP progress callback
- *   - progress callback fires exactly once (1 GOP)
+ *   - `encode_avi_with_progress()`  — same, with progress callback that
+ *     fires during the zoom-probe phase AND per-GOP (monotonic → 1.0)
+ *   - DOSBox zero-length `00dc` chunk regression (empty "screen unchanged"
+ *     markers are skipped, matching ffmpeg's demuxer)
  *
- * The fixture is built in pure TypeScript so there are no external fixture
+ * The fixtures are built in pure TypeScript so there are no external fixture
  * file dependencies.
  */
 
@@ -22,6 +24,8 @@ import {
   buildMultiFrameAvi,
   buildAviWithAudio,
   buildRgb565Bitcount32Avi,
+  buildAviWithEmptyChunks,
+  buildAviAllEmptyChunks,
 } from "./_avi-fixtures";
 
 // ── Wasm module load (dev build, works around V8/Node externref bug) ──
@@ -231,8 +235,16 @@ describe("zmbc-web-encoder wasm API", () => {
     const progressFn = vi.fn();
     const zmbc = encode_avi_with_progress(aviBytes, 0, 6, 1, progressFn);
 
-    expect(progressFn).toHaveBeenCalledTimes(1);
-    expect(progressFn).toHaveBeenCalledWith(1.0);
+    // Progress now fires during the zoom-probe phase (initial tick, probe
+    // ticks, probe-completion park at 0.42) AND on each completed GOP,
+    // ending at exactly 1.0. Must be monotonic non-decreasing.
+    const values = progressFn.mock.calls.map((c) => c[0] as number);
+    expect(values.length).toBeGreaterThanOrEqual(2);
+    expect(values[0]).toBeGreaterThan(0);
+    expect(values[values.length - 1]).toBe(1.0);
+    for (let i = 1; i < values.length; i++) {
+      expect(values[i]).toBeGreaterThanOrEqual(values[i - 1]);
+    }
 
     assertValidZmbcHeader(zmbc, {
       width: 4,
@@ -251,15 +263,66 @@ describe("zmbc-web-encoder wasm API", () => {
     const progressFn = vi.fn();
     const zmbc = encode_avi_with_progress(multiAvi, 0, 6, 1, progressFn);
 
-    expect(progressFn).toHaveBeenCalledTimes(3);
-    expect(progressFn.mock.calls[0][0]).toBeCloseTo(1 / 3, 2);
-    expect(progressFn.mock.calls[1][0]).toBeCloseTo(2 / 3, 2);
-    expect(progressFn.mock.calls[2][0]).toBe(1.0);
+    // GOP ticks are mapped into the [0.42, 1.0) window (the probe phase owns
+    // [0.02, 0.42)); the final three ticks must be the per-GOP values
+    // 0.42 + 0.58·(1/3), 0.42 + 0.58·(2/3), 1.0, in order and monotonic.
+    const values = progressFn.mock.calls.map((c) => c[0] as number);
+    expect(values.length).toBeGreaterThan(3);
+    expect(values[values.length - 3]).toBeCloseTo(0.42 + 0.58 * (1 / 3), 2);
+    expect(values[values.length - 2]).toBeCloseTo(0.42 + 0.58 * (2 / 3), 2);
+    expect(values[values.length - 1]).toBe(1.0);
+    for (let i = 1; i < values.length; i++) {
+      expect(values[i]).toBeGreaterThanOrEqual(values[i - 1]);
+    }
 
     assertValidZmbcHeader(zmbc, {
       width: 4,
       height: 1,
       frameCount: 3,
+      compression: 0, // Zlib
+    });
+  });
+
+  it("encode_avi_with_progress fires early and monotonically for many-frame AVIs (probe-phase regression)", async () => {
+    const { default: init, encode_avi_with_progress } = await import("zmbc-web-encoder");
+    await init(wasmModule);
+
+    // 320 frames, GOP size 64 → 5 GOPs. The content-zoom probe pass decodes
+    // ~5/6 of the stream BEFORE the first GOP is encoded, so the progress
+    // callback must fire many times during the probe phase — not just once
+    // per GOP. This locks in the probe-phase reporting fix that stopped
+    // large files (e.g. the-wild-bunch.avi) from showing a frozen progress
+    // bar for ~3 minutes before the first tick.
+    const manyAvi = buildMultiFrameAvi(320);
+    const gopSize = 64;
+    const totalGops = Math.ceil(320 / gopSize);
+
+    const progressFn = vi.fn();
+    const zmbc = encode_avi_with_progress(manyAvi, 0, 6, gopSize, progressFn);
+
+    const values = progressFn.mock.calls.map((c) => c[0] as number);
+
+    // Early tick: the first callback is the ~1% initial tick emitted before
+    // the probe phase — not the first GOP completion (~54%).
+    expect(values[0]).toBeCloseTo(0.01, 2);
+
+    // Probe-phase reporting: far more ticks than the 5 GOP completions
+    // (throttled probe ticks + initial tick + park at 0.42 + GOP ticks).
+    expect(values.length).toBeGreaterThan(totalGops * 2);
+
+    // Monotonic non-decreasing across all phases.
+    for (let i = 1; i < values.length; i++) {
+      expect(values[i]).toBeGreaterThanOrEqual(values[i - 1]);
+    }
+
+    // Ends at exactly 1.0 with per-GOP ticks in the [0.42, 1.0) window.
+    expect(values[values.length - 1]).toBe(1.0);
+    expect(values[values.length - totalGops]).toBeCloseTo(0.42 + 0.58 * (1 / totalGops), 2);
+
+    assertValidZmbcHeader(zmbc, {
+      width: 4,
+      height: 1,
+      frameCount: 320,
       compression: 0, // Zlib
     });
   });
@@ -278,5 +341,62 @@ describe("zmbc-web-encoder wasm API", () => {
       compression: 1, // Zstd
       pixelFormat: 0x10, // Rgb565, not 0x08 (Pal8) or 0x20 (Xrgb8888)
     });
+  });
+
+  // ── DOSBox zero-length video chunks regression (§2026-07-31) ─────────
+  // Real DOSBox captures contain empty `00dc` chunks ("screen unchanged"
+  // markers). ffmpeg's demuxer drops them; the WASM encoder must too, or
+  // the ZMBV decoder fails with "empty frame payload". This regression
+  // covers the fix end-to-end through the wasm module.
+
+  it("probe_avi_details skips DOSBox zero-length video chunks", async () => {
+    const { default: init, probe_avi_details } = await import("zmbc-web-encoder");
+    await init(wasmModule);
+
+    const avi = buildAviWithEmptyChunks();
+    const meta = probe_avi_details(avi);
+    expect(meta).not.toBeUndefined();
+    expect(meta!.is_zmbv).toBe(true);
+    // 3 chunks (keyframe, empty, keyframe) → 2 real frames.
+    expect(meta!.frame_count).toBe(2);
+
+    meta!.free();
+  });
+
+  it("encode_avi skips DOSBox zero-length video chunks", async () => {
+    const { default: init, encode_avi } = await import("zmbc-web-encoder");
+    await init(wasmModule);
+
+    const avi = buildAviWithEmptyChunks();
+    // Must not throw "empty frame payload"; frame_count = 2, not 3.
+    const zmbc = encode_avi(avi, 1, 19, 1);
+
+    assertValidZmbcHeader(zmbc, {
+      width: 4,
+      height: 1,
+      frameCount: 2,
+      compression: 1, // Zstd
+    });
+  });
+
+  it("probe_avi_details reports 0 frames for all-empty AVI", async () => {
+    const { default: init, probe_avi_details } = await import("zmbc-web-encoder");
+    await init(wasmModule);
+
+    // Degenerate edge case: every video chunk is zero-length.
+    const avi = buildAviAllEmptyChunks();
+    const meta = probe_avi_details(avi);
+    expect(meta).not.toBeUndefined();
+    expect(meta!.frame_count).toBe(0);
+    meta!.free();
+  });
+
+  it("encode_avi rejects all-empty AVI with a clean error", async () => {
+    const { default: init, encode_avi } = await import("zmbc-web-encoder");
+    await init(wasmModule);
+
+    // No real frames after skipping the empty chunks → the encoder must
+    // fail with a clear error, not panic or emit a corrupt file.
+    expect(() => encode_avi(buildAviAllEmptyChunks(), 1, 19, 1)).toThrow(/0 video frames/);
   });
 });

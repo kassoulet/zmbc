@@ -148,8 +148,10 @@ pub fn probe_avi_details(avi_bytes: &[u8]) -> Result<Option<AviMetadata>, JsValu
 
     // Count frames
     let mut frame_count: u32 = 0;
-    while let Some((tag, _)) = reader.next_chunk().map_err(|e| JsValue::from_str(&e))? {
-        if &tag == b"00dc" || &tag == b"00db" {
+    while let Some((tag, payload)) = reader.next_chunk().map_err(|e| JsValue::from_str(&e))? {
+        // Skip zero-length chunks (DOSBox "screen unchanged" markers) so
+        // the reported count matches what encode_avi actually produces.
+        if (&tag == b"00dc" || &tag == b"00db") && !payload.is_empty() {
             frame_count += 1;
         }
     }
@@ -730,6 +732,96 @@ mod tests {
         let (name, _content) = zmbc_core::chunk::read_chunk(&mut Cursor::new(&zmbc[zidx_pos..]))
             .expect("ZIDX chunk must be readable with valid CRC");
         assert_eq!(&name, b"ZIDX", "read_chunk must identify fourcc as ZIDX");
+    }
+
+    /// Regression: DOSBox ZMBV AVIs contain zero-length `00dc` chunks
+    /// ("screen unchanged" markers). ffmpeg's AVI demuxer drops them
+    /// entirely, so encode_avi must skip them — otherwise the ZMBV
+    /// decoder fails with `empty frame payload` (e.g. the-wild-bunch.avi
+    /// has one such chunk at frame 1).
+    #[test]
+    fn test_encode_avi_skips_zero_length_video_chunks() {
+        use crate::encoder::EncodeOptions;
+
+        // Two pal8 keyframes with different pixels, separated by a
+        // zero-length 00dc chunk (the DOSBox "unchanged screen" marker).
+        let w: i32 = 4;
+        let h: i32 = 1;
+
+        let mut palette = [0u8; 768];
+        palette[0..12].copy_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+
+        let kf1_pixels = vec![0u8, 1, 2, 3];
+        let kf1_comp = compress_zlib(&[&palette[..], &kf1_pixels].concat());
+        let mut kf1 = vec![0x01u8, 0, 1, 1, 4, 4, 4]; // flags=keyframe, v0.1, zlib, pal8
+        kf1.extend_from_slice(&kf1_comp);
+
+        let kf2_comp = compress_zlib(&[&palette[..], &[0u8, 0, 0, 0]].concat());
+        let mut kf2 = vec![0x01u8, 0, 1, 1, 4, 4, 4];
+        kf2.extend_from_slice(&kf2_comp);
+
+        // AVI header (4x1, pal8)
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&25_000u32.to_le_bytes());
+
+        let mut strh = vec![0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"ZMBV");
+        strh[20..24].copy_from_slice(&100u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&6000u32.to_le_bytes());
+
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&w.to_le_bytes());
+        strf[8..12].copy_from_slice(&h.to_le_bytes());
+        strf[14..16].copy_from_slice(&8u16.to_le_bytes());
+        strf[16..20].copy_from_slice(b"ZMBV");
+
+        let strl = list(
+            b"strl",
+            &[chunk(b"strh", &strh), chunk(b"strf", &strf)].concat(),
+        );
+        let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), strl].concat());
+
+        let empty: Vec<u8> = Vec::new();
+        let movi_content = [
+            chunk(b"00dc", &kf1),
+            chunk(b"00dc", &empty),
+            chunk(b"00dc", &kf2),
+        ]
+        .concat();
+        let movi = list(b"movi", &movi_content);
+
+        let mut form = Vec::new();
+        form.extend_from_slice(b"AVI ");
+        form.extend_from_slice(&hdrl);
+        form.extend_from_slice(&movi);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(form.len() as u32).to_le_bytes());
+        out.extend_from_slice(&form);
+
+        // probe_avi_details must also skip the empty chunk.
+        let meta = probe_avi_details(&out).unwrap().unwrap();
+        assert_eq!(meta.frame_count, 2, "probe must skip zero-length chunk");
+
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 1,
+            ..Default::default()
+        };
+        let zmbc = crate::encoder::encode_avi(&out, &opts, None)
+            .unwrap_or_else(|e| panic!("encode_avi must skip zero-length chunks, got: {e}"));
+
+        let header = zmbc_core::ZmbcHeader::read_auto(&zmbc).unwrap();
+        assert_eq!(
+            header.frame_count, 2,
+            "empty chunk must be skipped, not counted as a frame"
+        );
+        assert_eq!(header.width, 4);
+        assert_eq!(header.height, 1);
+        assert_eq!(header.pixel_format, zmbc_core::PixelFormat::Pal8);
     }
 
     /// Full round-trip: encode an AVI, then decode the resulting .zmbc

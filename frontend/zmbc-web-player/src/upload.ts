@@ -147,9 +147,9 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   document.getElementById("upload-transcode-btn")!.addEventListener("click", startAviTranscode);
 
   // Download result buttons
-  document.getElementById("upload-download-btn")!.addEventListener("click", downloadZmbc);
-  document.getElementById("upload-download-meta-btn")!.addEventListener("click", downloadZmbcWithMeta);
-  document.getElementById("upload-reveal-meta-btn")!.addEventListener("click", revealMetaEditor);
+  document.getElementById("upload-download-btn")?.addEventListener("click", downloadZmbc);
+  document.getElementById("upload-download-meta-btn")?.addEventListener("click", downloadZmbcWithMeta);
+  document.getElementById("upload-reveal-meta-btn")?.addEventListener("click", revealMetaEditor);
   // start-over-btn is wired to resetToIdle below (after resetToIdle is defined)
 
   // Compression toggle
@@ -216,7 +216,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   document.getElementById("upload-change-btn-2")?.addEventListener("click", resetToIdle);
 
   // Start-over from transcode result — reuse resetToIdle (defined above)
-  document.getElementById("upload-start-over-btn")!.addEventListener("click", resetToIdle);
+  document.getElementById("upload-start-over-btn")?.addEventListener("click", resetToIdle);
 
   // Open actions
   document.getElementById("upload-open-watch")!.addEventListener("click", () => {
@@ -475,7 +475,7 @@ const TEMPLATE = `
         </button>
         <button id="upload-save-btn" class="upload-btn upload-btn-outline" hidden>
           <span class="upload-btn-icon">💾</span>
-          <span class="upload-btn-text">Save as</span>
+          <span class="upload-btn-text">Save zmbc video</span>
         </button>
         <button id="upload-transcode-btn" class="upload-btn upload-btn-accent" hidden>
           <span class="upload-btn-icon">⚡</span>
@@ -516,35 +516,6 @@ const TEMPLATE = `
       <div id="upload-error-actions" class="upload-error-actions" hidden>
         <button id="upload-retry-btn" class="upload-btn upload-btn-primary">🔄 Retry</button>
         <button id="upload-change-btn-2" class="upload-btn upload-btn-outline">Cancel</button>
-      </div>
-    </div>
-
-    <!-- ── Transcode Download Result ── -->
-    <div id="upload-transcode-result" class="upload-transcode-result" hidden>
-      <div class="upload-result-card success">
-        <div class="upload-result-icon success">✓</div>
-        <div class="upload-result-body">
-          <span class="upload-result-title">Transcode complete!</span>
-          <span class="upload-result-detail" id="upload-transcode-detail"></span>
-        </div>
-      </div>
-      <div class="upload-transcode-info" id="upload-transcode-info"></div>
-      <div class="upload-transcode-actions">
-        <button id="upload-download-btn" class="upload-btn upload-btn-primary">
-          <span class="upload-btn-icon">💾</span>
-          <span class="upload-btn-text">Download .zmbc</span>
-        </button>
-        <button id="upload-download-meta-btn" class="upload-btn upload-btn-secondary">
-          <span class="upload-btn-icon">📦</span>
-          <span class="upload-btn-text">Download with metadata</span>
-        </button>
-        <button id="upload-reveal-meta-btn" class="upload-btn upload-btn-ghost">
-          <span class="upload-btn-icon">✏️</span>
-          <span class="upload-btn-text">Edit metadata</span>
-        </button>
-        <button id="upload-start-over-btn" class="upload-btn upload-btn-ghost" style="margin-top:4px">
-          Start over
-        </button>
       </div>
     </div>
 
@@ -861,7 +832,11 @@ function doTranscode(): void {
           console.log(`[upload] [${t()}s] First progress message received from worker: ${Math.round(msg.progress * 100)}%`);
         }
         progressFill.classList.remove("progress-indeterminate");
-        const pct = Math.round(msg.progress * 100);
+        // Floor the first ticks to mitigate the jump from the indeterminate
+        // pulse (which animates ~10–60%) down to the very early probe-phase
+        // ticks (1–5%). The CSS width transition smooths the remaining
+        // shrink — purely cosmetic.
+        const pct = Math.max(0, Math.round(msg.progress * 100));
         state.encodeProgress = msg.progress;
         progressFill.style.width = `${pct}%`;
         progressPct.textContent = `${pct}%`;

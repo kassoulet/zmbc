@@ -172,6 +172,59 @@ export function buildMultiFrameAvi(count: number): Uint8Array {
   return chunk(TAG_RIFF, form);
 }
 
+/** Build an AVI containing DOSBox-style zero-length video chunks.
+ *
+ * Real DOSBox captures write empty `00dc` chunks ("screen unchanged"
+ * markers) when the frame is identical to the previous one. ffmpeg's AVI
+ * demuxer drops them entirely; the WASM encoder must do the same or the
+ * ZMBV decoder fails with EmptyFrame ("empty frame payload").
+ *
+ * Chunk layout: keyframe → EMPTY 00dc → keyframe (3 chunks, 2 real frames).
+ * The expected frame_count after the skip fix is 2, matching ffmpeg.
+ */
+export function buildAviWithEmptyChunks(): Uint8Array {
+  const hdrl = buildAviHdrl();
+  const frame = buildZmbvKeyframe();
+  const empty = new Uint8Array(0);
+
+  const movi = list(TYPE_MOVI, new Uint8Array([
+    ...chunk(TAG_00DC, frame),
+    ...chunk(TAG_00DC, empty), // zero-length "screen unchanged" marker
+    ...chunk(TAG_00DC, frame),
+  ]));
+
+  const form = new Uint8Array(4 + hdrl.length + movi.length);
+  form.set(TAG_AVI, 0);
+  form.set(hdrl, 4);
+  form.set(movi, 4 + hdrl.length);
+
+  return chunk(TAG_RIFF, form);
+}
+
+/** Build a degenerate AVI where every video chunk is zero-length.
+ *
+ * Edge case for the empty-chunk fix: an all-empty video stream has zero
+ * real frames. `probe_avi_details` must report `frame_count = 0` (and
+ * `encode_avi` must fail cleanly with "AVI contains 0 video frames"
+ * rather than panicking).
+ */
+export function buildAviAllEmptyChunks(): Uint8Array {
+  const hdrl = buildAviHdrl();
+  const empty = new Uint8Array(0);
+
+  const movi = list(TYPE_MOVI, new Uint8Array([
+    ...chunk(TAG_00DC, empty),
+    ...chunk(TAG_00DC, empty),
+  ]));
+
+  const form = new Uint8Array(4 + hdrl.length + movi.length);
+  form.set(TAG_AVI, 0);
+  form.set(hdrl, 4);
+  form.set(movi, 4 + hdrl.length);
+
+  return chunk(TAG_RIFF, form);
+}
+
 /** Build a minimal AVI with a ZMBV video stream and a PCM audio stream.
  *
  * Video: pal8 4×1, 60 fps, single uncompressed keyframe

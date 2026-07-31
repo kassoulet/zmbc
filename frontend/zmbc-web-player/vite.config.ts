@@ -106,16 +106,6 @@ export const versionNotes = ${JSON.stringify(versionNotes)};
   };
 }
 
-// Encoder WASM: use the dev (unoptimized) build for dev/test (npx vite,
-// vitest, Playwright E2E) to avoid the wasm-bindgen externref table grow
-// bug (WebAssembly.Table.grow(): failed to grow table by N) that affects
-// release-optimized wasm in certain V8/Chrome environments.
-// The production build (pnpm build → NODE_ENV=production) uses the
-// release-optimized build from pkg-encoder/.
-const useDevEncoderWasm =
-  process.env.NODE_ENV !== "production" &&
-  fs.existsSync(path.resolve(__dirname, "pkg-encoder-dev", "zmbc_web_encoder.js"));
-
 export default defineConfig({
   define: {
     "import.meta.env.VITE_SITE_TITLE":
@@ -162,9 +152,11 @@ export default defineConfig({
         "pkg",
         "zmbc_decoder_wasm.js",
       ),
-      "zmbc-web-encoder": useDevEncoderWasm
-        ? path.resolve(__dirname, "pkg-encoder-dev", "zmbc_web_encoder.js")
-        : path.resolve(__dirname, "pkg-encoder", "zmbc_web_encoder.js"),
+      "zmbc-web-encoder": path.resolve(
+        __dirname,
+        "pkg-encoder",
+        "zmbc_web_encoder.js",
+      ),
       "zmbc-web-player-shared": path.resolve(
         __dirname,
         "..",

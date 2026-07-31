@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://lowres.stream/manifest.schema.json",
-  "title": "ZMBC Web Player Manifest",
-  "description": "Manifest format for the zmbc-web-player browse-and-watch index.",
+  "title": "lowres.stream Web Player Manifest",
+  "description": "Manifest format for the lowres.stream web player browse-and-watch index.",
   "type": "object",
   "required": ["version", "entries"],
   "properties": {

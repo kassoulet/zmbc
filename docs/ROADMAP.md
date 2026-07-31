@@ -31,6 +31,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-07-31 | — | **Web encoder progress — probe-phase reporting + floor clamp** — WASM encoder's `encode_avi_with_progress` fired progress only per-GOP, but the pre-GOP content-zoom probe decodes ~5/6 of the stream, freezing the bar ~194 s on `the-wild-bunch.avi` (17,367 frames) with the dev build. `encoder.rs` now reports throttled probe-phase progress (initial tick at 1%, probe ticks mapped into [0.02, 0.42), park at 42%, GOP phase [0.42, 1.0)); `encode.ts` + `upload.ts` floor early ticks at `Math.max(5, …)`. Regression fences: `encode.test.ts` unit test (320-frame synthetic AVI — first tick 0.01, monotonic, >2×GOPs ticks, ends 1.0) + `upload-transcode-progress.spec.ts` E2E (real `#/upload` flow — first displayed tick in [5,10], monotonic, ends 100%, 320 frames). First tick 194 s → 0.3 s (dev) / 816 ms (release); release full encode 360.5 s, no externref bug in this Chrome environment. |
 | 2026-07-30 | — | **Performance plot + cached scrubber + accurate bandwidth tracking** — Decoder-side sliding-window bandwidth estimator (`_recordFetch`, `BANDWIDTH_WINDOW_MS=2000`) replaces heuristic GOP-cache-delta estimation. Cache introspection getters (`gopCacheSize`, `gopCacheBytes`, `prefetchQueueLength`, `cachedBlockRanges`) on the Decoder. Performance plot canvas in details overlay showing cache/bandwidth/decode-time curves. Cached scrubber overlay shows accent-colored GOP cache bars on the timeline. GOP boundary hiccup fix: `refreshPrefetch()` called after each frame decode. 18 new unit tests for cache/bandwidth getters. Test fixes: `makeData()` defaults for new fields, stricter audio-FLAC assertion. |
 | 2026-07-30 | §C.5 | Colour highlight selector — accent colour picker with 5 presets (gold, cyan, magenta, green, rainbow auto-cycle), `colour.ts` shared module exported from `zmbc-web-player-shared`, fixed-position swatch UI in page header, `prefers-reduced-motion`/`prefers-contrast` respect for rainbow animation. Shipped across frontend. |
 | 2026-07-30 | — | S3 object key prefix rename: `zmbc-tv` → `lowres-stream` sweep across farm (`app.py`, `avi-to-zmbc.sh`, `specs.md`), deploy (`up.sh`, `nginx.conf`, `compose.yaml`), presign (`app.py`), docs (`DOWNSTREAM.md`, `ROADMAP.md` §C.4), and frontend (`vite.config.ts`, `upload.ts`). Consistent naming across all services. |
@@ -90,7 +91,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 8 active open + 1 deferred post-1.0
+**Status:** 9 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -1019,7 +1020,88 @@ the separation explicit.
 order.
 
 **Scope note:** ~12-16 person-hours (items 1-4 done; item 5 remaining: ~4-8h
-for finalising repo reorg and deployment config isolation).
+for finalising repo reorg and deployment config separation.
+
+### Multi-AVI drop in upload portal — encode multiple .avi files into one .zmbc
+
+**Status:** [ ] open — Priority: Medium
+
+The upload portal (`#/upload`) currently accepts only a single AVI file at a
+time. Dropping multiple `.avi` files should be allowed, and they should be
+concatenated into a single `.zmbc` output (one file per dropped AVI → one
+multi-GOP `.zmbc`).
+
+**Motivation:** Demoscene captures often span multiple AVI files (e.g.,
+separate captures for each part of a demo competition entry at a party). The
+user should be able to drop them all at once, transcode them as a group, and
+get one `.zmbc` file back.
+
+**Design:**
+
+1. **Drop zone — accept multiple files:**
+   - `handleFile()` currently takes `files?.[0]` — change to iterate over
+     all dropped files
+   - Filter to only `.avi` (ZMBV) files; show a warning if any non-AVI files
+     are in the batch
+   - Display a file list widget showing each file's name, size, and probe
+     summary (resolution, frame count, duration)
+   - Allow reordering the file list (drag-to-reorder within the list widget)
+     so the user controls the concat order
+
+2. **Multi-AVI transcode flow:**
+   - The encode worker (`encode-worker.ts`) currently accepts a single
+     `aviBytes` — it needs a new code path for multi-AVI input
+   - Option A (simpler): Transcode each AVI independently in sequence,
+     concatenating the resulting `.zmbc` byte streams on the JS side.
+     The WASM encoder's `encode_avi()` is called N times; the JS side
+     concatenates the GOP blocks and rebuilds the header/ZIDX footer.
+   - Option B (cleaner): Add a new WASM encoder entry point
+     `encode_avis(aviBytesArray, ...)` that handles multi-input internally.
+     Shares the same streaming GOP pipeline, flushing a GOP at each input
+     boundary. Produces a properly-constructed single `.zmbc` output.
+   - Option A is simpler to implement but fragile (header rebuild on JS
+     side). Option B is more robust and mirrors how the CLI encoder's
+     `pack --from-video a b …` already works.
+
+3. **Progress tracking:**
+   - Show per-file progress ("Transcoding file 2/4…") plus overall progress
+   - Each file's GOPs contribute proportionally to the overall progress bar
+   - Display aggregate stats (total frames, total duration, combined size)
+
+4. **UI:**
+   - Drop zone text updated: "Drop .zmbc or .avi files here" (plural)
+   - Multi-file list widget below the drop zone, shown when >1 AVI is
+     dropped
+   - Per-file remove button (×) to exclude individual files from the batch
+   - "Transcode all" button replaces the single-file "Transcode" button
+   - Settings (compression mode, zstd level, GOP size) apply to all files
+
+5. **Edge cases:**
+   - Mixed resolutions: use the CLI encoder's `--loose-concat` logic —
+     coerce all inputs to the first file's resolution via nearest-neighbour
+     scaling. Or use `--multi-res` per-GOP dimensions if the user wants to
+     preserve native resolutions.
+   - Mixed framerates: coerce to the first file's framerate (like the CLI
+     encoder's per-input `-r num/den` coercion).
+   - Mixed audio: resample to the first file's sample rate. Files without
+     audio get silent PCM padding for their frame slots.
+   - Large batches: the WASM encoder's streaming pipeline already
+     handles memory well (one GOP at a time). Multi-file does not increase
+     peak memory — each file is decoded+encoded sequentially.
+
+**Related prior art:**
+- CLI encoder multi-input concat: `pack --from-video a b …` + `--loose-concat`
+  / `--multi-res` (§6.32, commit `4134ed2`)
+- WASM encoder streaming GOP pipeline — the per-GOP memory model
+  naturally supports multi-input
+- `zmbc-concat.sh` script — CLI-side multi-file concat helper
+
+**Gating:** None — purely frontend + WASM encoder work. The CLI concat
+infrastructure is already shipped.
+
+**Scope note:** ~8-12 person-hours for Option A (JS-side concat), ~16-24h
+for Option B (new WASM multi-input API). Plus UI work for the file list
+widget (~4-6h) and tests (~4-6h).t config isolation).
 
 ---
 

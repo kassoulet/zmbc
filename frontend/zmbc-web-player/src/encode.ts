@@ -588,7 +588,11 @@ function startEncoding(): void {
     switch (msg.type) {
       case "progress":
         progressFill.classList.remove("progress-indeterminate");
-        const pct = Math.round(msg.progress * 100);
+        // Floor the first ticks to mitigate the jump from the indeterminate
+        // pulse (which animates ~10–60%) down to the very early probe-phase
+        // ticks (1–5%). The CSS width transition smooths the remaining
+        // shrink — purely cosmetic.
+        const pct = Math.max(5, Math.round(msg.progress * 100));
         progressFill.style.width = `${pct}%`;
         progressText.textContent = `Encoding… ${pct}%`;
         break;

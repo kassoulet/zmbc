@@ -8,7 +8,7 @@ AVI
  │      └─> youtube-upload/
  │
  └─> ZMBC (ZMBC + Opus)
-        └─> zmbc.tv/
+        └─> lowres.stream/
 
 
 This is not a transcoding framework, media manager, or distributed cluster system.
@@ -71,7 +71,7 @@ ZMBC encoding
   ↓
 Opus audio encoding
   ↓
-zmbc.tv/
+lowres.stream/
 
 
 Command:

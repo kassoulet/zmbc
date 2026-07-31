@@ -20,6 +20,23 @@ const DOS_RESOLUTIONS: [(u16, u16); 6] = [
 
 /// Number of frames to sample for content-based zoom detection.
 const ZOOM_SAMPLE_COUNT: usize = 5;
+
+/// Progress-reporting phase windows (fractions of total work).
+///
+/// The encoder runs three sequential phases before the first progress
+/// callback would otherwise fire:
+///   1. First pass — cheap chunk count + audio collect (no decode).
+///   2. Zoom probe — decodes up to ~5/6 of the stream to detect
+///      pre-scaled captures. This is the long silent stretch that made
+///      large files look hung (e.g. 3+ minutes on the-wild-bunch.avi).
+///   3. Streaming GOP encode — the actual re-encode pass.
+///
+/// Progress is reported inside each phase so the bar moves continuously:
+///   [0.00, START)         initial tick (first pass)
+///   [START,  PROBE_END)   zoom probe
+///   [PROBE_END, 1.00)     streaming GOP encode
+const PROGRESS_PROBE_START: f64 = 0.02;
+const PROGRESS_PROBE_END: f64 = 0.42;
 use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
     compute_pcm_frame_offsets, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
@@ -59,6 +76,11 @@ pub fn encode_avi(
     options: &EncodeOptions,
     mut progress_callback: Option<&mut dyn FnMut(f64)>,
 ) -> Result<Vec<u8>, String> {
+    // Initial tick so the bar leaves 0% immediately, before the first pass.
+    if let Some(ref mut cb) = progress_callback {
+        cb(PROGRESS_PROBE_START * 0.5);
+    }
+
     // ── 1. Parse AVI header ─────────────────────────────────────────────
     let (mut reader, avi_info, audio_info) = AviReader::open(Cursor::new(avi_bytes))?;
 
@@ -100,6 +122,14 @@ pub fn encode_avi(
 
     while let Some((tag, payload)) = reader.next_chunk()? {
         if &tag == b"00dc" || &tag == b"00db" {
+            // Zero-length video chunks are DOSBox "screen unchanged"
+            // markers (the frame is identical to the previous one).
+            // ffmpeg's AVI demuxer drops them entirely, so we must too —
+            // otherwise the ZMBV decoder fails with EmptyFrame and the
+            // transcode aborts (e.g. the-wild-bunch.avi, andropolis.avi).
+            if payload.is_empty() {
+                continue;
+            }
             video_count += 1;
             if first_chunk.is_none() {
                 first_chunk = Some(payload);
@@ -133,8 +163,18 @@ pub fn encode_avi(
     // The AVI header dimensions may be a pre-scaled capture (e.g. 640×400
     // that is actually a 2× scaled 320×200 source). Sample decoded RGBA
     // frames and look for N×N repeating pixel blocks to decide.
-    let (header_w, header_h, zoom_factor) =
-        match detect_zoom_from_avi(avi_bytes, w, h, total_frames) {
+    //
+    // The probe decodes most of the stream, so progress is forwarded into
+    // the [PROGRESS_PROBE_START, PROGRESS_PROBE_END) window — otherwise
+    // large files show a frozen bar for minutes before the first GOP.
+    let (header_w, header_h, zoom_factor) = {
+        let mut map_probe = |f: f64| {
+            if let Some(ref mut cb) = progress_callback {
+                let clamped = f.clamp(0.0, 1.0);
+                cb(PROGRESS_PROBE_START + (PROGRESS_PROBE_END - PROGRESS_PROBE_START) * clamped);
+            }
+        };
+        match detect_zoom_from_avi(avi_bytes, w, h, total_frames, Some(&mut map_probe)) {
             Ok(Some((base_w, base_h))) => {
                 eprintln!(
                     "[encoder-wasm] content-detect rescale: {}x{} → {}x{} ({}× zoom)",
@@ -147,7 +187,15 @@ pub fn encode_avi(
                 (base_w, base_h, (w / base_w) as usize)
             }
             _ => (w, h, 1usize),
-        };
+        }
+    };
+
+    // Probe phase finished — park the bar at the probe-window ceiling so the
+    // GOP phase continues from here (keeps the bar strictly monotonic even
+    // though the probe only decodes ~5/6 of the stream).
+    if let Some(ref mut cb) = progress_callback {
+        cb(PROGRESS_PROBE_END);
+    }
 
     // ── 5. Audio processing (if present) ────────────────────────────────
     // Use the audio chunks collected in the first pass (small, ~5 MB for
@@ -241,6 +289,13 @@ pub fn encode_avi(
 
     while let Some((tag, payload)) = reader.next_chunk()? {
         if &tag != b"00dc" && &tag != b"00db" {
+            continue;
+        }
+        // DOSBox writes zero-length video chunks as "screen unchanged"
+        // markers; ffmpeg's demuxer drops them (verified: ffprobe reads
+        // 17367 frames from a 17368-chunk the-wild-bunch.avi). Skipping
+        // keeps the .zmbc frame count aligned with the CLI/ffmpeg path.
+        if payload.is_empty() {
             continue;
         }
 
@@ -340,7 +395,10 @@ pub fn encode_avi(
 
             gop_idx += 1;
             if let Some(ref mut cb) = progress_callback {
-                cb(gop_idx as f64 / total_gops as f64);
+                let gop_frac = gop_idx as f64 / total_gops as f64;
+                // Map GOP progress into the [PROGRESS_PROBE_END, 1.0) window
+                // so the overall bar stays monotonic with the probe phase.
+                cb(PROGRESS_PROBE_END + (1.0 - PROGRESS_PROBE_END) * gop_frac);
             }
         }
     }
@@ -425,6 +483,7 @@ fn detect_zoom_from_avi(
     width: u16,
     height: u16,
     total_frames: u32,
+    mut progress: Option<&mut dyn FnMut(f64)>,
 ) -> Result<Option<(u16, u16)>, String> {
     if total_frames == 0 || width == 0 || height == 0 {
         return Ok(None);
@@ -446,8 +505,17 @@ fn detect_zoom_from_avi(
     let mut samples: Vec<Vec<u8>> = Vec::new();
     let mut frame_idx: usize = 0;
 
+    // Throttle probe progress callbacks: ~100 ticks total regardless of file
+    // size, so large files don't flood postMessage with a per-frame message.
+    let total = total_frames.max(1) as usize;
+    let progress_step = (total / 100).max(1);
+
     while let Some((tag, payload)) = reader.next_chunk()? {
         if &tag != b"00dc" && &tag != b"00db" {
+            continue;
+        }
+        // Skip DOSBox "screen unchanged" zero-length markers.
+        if payload.is_empty() {
             continue;
         }
 
@@ -460,6 +528,13 @@ fn detect_zoom_from_avi(
         }
 
         frame_idx += 1;
+        if let Some(ref mut cb) = progress {
+            // Emit only on step boundaries (plus the final frame of the probe
+            // window) to keep the progress stream smooth but bounded.
+            if frame_idx % progress_step == 0 || frame_idx >= total.saturating_sub(1) {
+                cb(frame_idx as f64 / total as f64);
+            }
+        }
         if frame_idx > sample_indices.last().copied().unwrap_or(0) {
             break;
         }

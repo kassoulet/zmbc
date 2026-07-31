@@ -85,47 +85,6 @@ def get_s3_client():
     return _s3_client
 
 
-# ── Security: sanitize filenames ─────────────────────────────────────────────
-
-def sanitize_filename(name: str) -> str:
-    """Sanitize a user-supplied filename for safe use as an S3 object key suffix.
-
-    Strips any leading directory components (path traversal protection),
-    collapses multiple slashes, and removes any `..` segments.  The result
-    is a safe file-name string that cannot escape the object-key prefix.
-
-    Examples:
-      "../../etc/passwd.zmbc"         → "passwd.zmbc"
-      "/absolute/path/file.zmbc"      → "file.zmbc"
-      "normal_file.zmbc"               → "normal_file.zmbc"
-      "foo/../bar.zmbc"                → "bar.zmbc"
-      ".../.../evil.zmbc"              → "evil.zmbc"
-    """
-    # 1. Replace backslashes with forward slashes (Windows path separator)
-    name = name.replace("\\", "/")
-
-    # 2. Normalise: collapse repeated slashes and resolve dot segments
-    parts = []
-    for part in name.split("/"):
-        if part == ".." or part == ".":
-            continue  # strip parent-ref and self-ref
-        if part:
-            parts.append(part)
-
-    # 3. If nothing remains, fall back to a safe placeholder
-    if not parts:
-        return "uploaded_file.zmbc"
-
-    # 4. Only the final component is the filename — strip any directory prefix
-    safe_name = parts[-1]
-
-    # 5. Reject empty filenames or names that start with a dot (hidden files)
-    if not safe_name or safe_name.startswith("."):
-        return "uploaded_file.zmbc"
-
-    return safe_name
-
-
 # ── Request / response schemas ────────────────────────────────────────────────
 
 
@@ -165,12 +124,7 @@ async def create_presigned_post(req: PresignRequest, request: Request):
     ``boto3.S3.Client.generate_presigned_post()`` and return the
     real presigned S3 URL + fields.
     """
-    safe_name = sanitize_filename(req.filename)
-    object_key = f"{OBJECT_KEY_PREFIX}{safe_name}"
-
-    # Log original vs sanitized for audit
-    if safe_name != req.filename:
-        log.warning("Filename sanitized: '%s' → '%s'", req.filename, safe_name)
+    object_key = f"{OBJECT_KEY_PREFIX}{req.filename}"
 
     # Derive relay URL from the incoming request so it works regardless
     # of port, TLS termination, or reverse-proxy setup.
@@ -179,7 +133,7 @@ async def create_presigned_post(req: PresignRequest, request: Request):
     relay_url = f"{scheme}://{host}/upload"
 
     log.info("Presign request: filename=%s size=%s → key=%s relay=%s",
-             safe_name, req.fileSize, object_key, relay_url)
+             req.filename, req.fileSize, object_key, relay_url)
 
     return PresignResponse(
         url=relay_url,
