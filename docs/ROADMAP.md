@@ -31,6 +31,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-07-31 | — | **Web player streaming & cache utilization audit — byte cache was never used during playback.** The player has two caches — the in-flight prefetch queue and the bounded raw-byte `_gopBuffer` — and in steady state the prefetch queue served everything while `_gopBuffer` stayed empty, so everything wired to `_gopBuffer` read zero exactly when playback was healthy. `bandwidthEstimate` read ~0 (`_recordFetch` lived only in `_getBlockBytes`, but playback consumes blocks via `_decodeNextBlockInBackground` → `_swapInNextQueue`, and the queue entry was then dropped by the prune filter); `gopCacheSize`/`gopCacheBytes`/`cachedBlockRanges` reported an empty cache, blanking the cached-scrubber bars and the perf plot's cache area. `_gopBuffer` also could not serve the seek-back its 20-entry size was chosen for — entries were deleted on read *and* the buffer was cleared on any backward seek. Now: bytes are recorded and retained where the request is created (accounting independent of the consuming path); `_gopBuffer` is a keep-on-read LRU bounded by **bytes** (24 MB, vs an entry count that meant ~1 MB/block at GOP 500 but ~140 KB at `--kfN` 64) and survives seeks, since compressed GOP bytes are position-independent. Two correctness fixes retention forced: `_decodeBlock` was *transferring* `blockBytes.buffer` to the worker (detaching it — retaining that array would have cached a zero-length buffer, which is why the cache was consume-on-read), so the worker now gets a copy; and because blocks now persist the prefetch fill loop's skip-resident branch left `_prefetchBlockIndex` stale, which `_decodeNextBlockInBackground` never validated — it would decode an already-played block and label its frames as the upcoming GOP, serving wrong pixels (pointer now advances for resident blocks, plus a fence refusing any block but `_currentBlockIndex + 1`; both regressions verified to fail against the unfixed code). Deploy side: media had `proxy_cache off` and no Cache-Control while static assets got `expires 1y`, so every re-fetched range hit the origin — `.zmbc` now `immutable`, `manifest.json` `no-cache`, rest 300s, via `map $uri` rather than `if { add_header }` (an `add_header` inside `if` starts a fresh header set and would silently drop the CORS headers range playback needs); mirrored in `public/_headers`. Also fixed both Containerfiles' `envsubst` allowlists, which omitted `${OBJECT_KEY_PREFIX}` (and staging listed `${S3_BUCKET}` while its template uses `${MEDIA_BUCKET}`) — either would have emitted a literal `${VAR}` into the generated config. Corrected the module doc claiming all chunks batch to ≥256 KB (only the cold-start/seek-miss path batches; benign at default GOP sizes, not for `--kfN`). 253 vitest passing; both nginx configs pass `nginx -t` and the map was checked against a live nginx. **Deferred: ** (two whole GOPs of RGBA held in memory), **** (empty prod `OBJECT_KEY_PREFIX`). |
 | 2026-07-31 | | **Generic platform audit — shipped.** See `[current]:` entry in knowledge.md. |
 | 2026-07-31 | | **Per-GOP PAL8 auto-detection — shipped.** Encoder counts unique colours per GOP; re-encodes ≤256-colour GOPs as PAL8 with a luma-sorted palette. Adds `FLAG_PER_GOP_PIXEL_FORMAT` (bit 5), `gop_pixel_format: Option<u8>` on `GopBlock`, header flags back-patch in `footer_tracker.rs`. Gated behind `--no-per-gop-pal8-detect` (default on). |
 | 2026-07-31 | | **Write metadata into the .zmbc META chunk — shipped.** CLI `pack --meta KEY=VALUE` writes a META chunk after the header. WASM encoder: `metadata_json` param on `encode_avi` / `encode_avi_with_progress`. WASM decoder: `parse_metadata_json` exported for upload portal prefill. Farm: `_stamp_zmbc_meta_chunk()` stamps Pouët const fields via `tags set` after encode (non-blocking, `asyncio.to_thread`). |
@@ -97,7 +98,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 13 active open + 1 deferred post-1.0
+**Status:** 15 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -2003,6 +2004,80 @@ static-host project itself — all of §B.2.
 
 **Cross-references:** §B.2 (media bucket), (upload portal), 
 (presign backend — unchanged by this item).
+
+---
+
+### Streaming playback holds two whole GOPs of RGBA — undoes at the WASM→JS boundary
+
+**Status:** [ ] open — Priority: Medium — deferred from the 2026-07-31
+streaming/cache audit (see `Recently Landed`)
+
+introduced `GopStreamDecoder` specifically to stop buffering a whole GOP
+of decoded frames, dropping peak decode memory from `K × framebuffer`
+(quoted there as `256 × ~1 MB = ~256 MB at 640×480`) to a small per-call
+peak. On the **streaming web-player path that win is given straight back** —
+not in the decoder's working set, but in the output buffer.
+
+**Where it goes wrong:**
+1. `crates/zmbc-decoder-wasm/src/decoder.rs::decode_frame_block` drives
+   `GopStreamDecoder` correctly, then accumulates every frame into a single
+   `pixels: Vec<u8>` and returns the whole GOP to JS. Output is always RGBA
+   (4 B/px) regardless of source pixel format.
+2. `zmbc-web-player-shared/src/decoder.ts::pushBlockFrames` copies that into
+   per-frame `Uint8Array`s, and the player holds **two** such queues at once
+   — `_frameQueue` plus the decode-ahead `_nextQueue`.
+
+So the resident cost is `2 × GOP × width × height × 4`. At the default
+500-frame GOP (`scripts/zmbc-encode.sh`): ~128 MB/queue at 320×200,
+~614 MB/queue at 640×480. The second figure is not survivable in a browser
+tab; the first is heavy for what it buys.
+
+**Shape of the fix:**
+- Deliver frames out of `decode_frame_block` incrementally instead of as one
+  whole-GOP buffer, and hold a bounded frame *window* rather than a full GOP
+  in `_frameQueue` / `_nextQueue`.
+- This is a real API change across `decoder.rs`, `decoder.ts` and
+  `zmbc-web-player/src/decode-worker.ts` (the worker transfers the pixel
+  buffer across the postMessage boundary), so it wants its own design pass
+  rather than an incremental patch — hence deferred rather than folded into
+  the audit fixes.
+- **Size the work against real content first.** The impact is ~5× smaller at
+  320×200 than at 640×480, and lowres.stream content skews small; if nothing
+  in the catalog approaches 640×480 this is a tuning exercise, not an
+  architecture change.
+
+**Note:** the raw-byte cache (`_gopBuffer`) is a separate, already-bounded
+budget (24 MB of *compressed* bytes) and is not the concern here.
+
+**Cross-references:** (`GopStreamDecoder`, the invariant this breaks),
+(the analogous encoder-side streaming fix), §6.31
+(`estimate_peak_memory()` — the accounting this should feed into).
+
+---
+
+### Prod deploy defaults `OBJECT_KEY_PREFIX` to empty, colliding with the SPA location
+
+**Status:** [ ] open — Priority: Medium — small, but breaks `nginx -t` on a
+default prod bring-up
+
+`backend/deploy/prod/compose.yaml` defaults `OBJECT_KEY_PREFIX` to `""`,
+while `backend/deploy/prod/nginx.conf` uses it as
+`location /${OBJECT_KEY_PREFIX}`. With an empty prefix that renders as
+`location /`, which duplicates the SPA catch-all in the same server block —
+nginx refuses to start on a duplicate location. Staging is unaffected: it
+defaults the prefix to `lowres-stream/`.
+
+**Decide, then fix accordingly** — this is a deployment-topology question,
+not just a typo:
+- If prod is *meant* to serve media prefix-less from the bucket root, the
+  nginx template needs restructuring so the media proxy and the SPA
+  catch-all cannot collide (e.g. an exact-match or regex location for media
+  file extensions).
+- If prod is meant to carry a prefix like staging, the compose default is
+  simply wrong and should match.
+
+**Cross-references:** (generic-platform audit, which introduced the
+configurable prefix), (static-host deployment).
 
 ---
 
