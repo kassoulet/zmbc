@@ -31,7 +31,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 | Date | ID | Summary |
 |---|---|---|
-| 2026-07-31 | /| **API consolidated onto one Cloudflare Worker (`workers-rs`)** — supersedes the two-API split recorded in the row below, same day. That split existed only because thumbnail generation was *assumed* not to fit a Worker; the assumption was benchmarked and disproved. Measured on `1337-m1.zmbc` (31 MB, 199 GOPs): `ravif` 0.13 compiles clean for `wasm32-unknown-unknown`, and the AVIF encode — not the 199 keyframe decodes — is the entire cost (86 s of a 76 s CLI run at `with_speed(4)`). Two changes make it fit: **speed 10** (5.5 s vs 86.1 s for 4.4× the bytes — ~6.4 KB per thumbnail) and **64-GOP sheet sharding** (1.78 s, 40 MB peak, O(1) per invocation), landing inside the *default* 30 s / 128 MB Worker limits with no raised limit needed. Sharding is mandatory, not an optimisation: allows 500 MB uploads ≈ 3,200 GOPs, which is a single 1280×48,000 sheet otherwise. Consolidating removes the `/api/internal/catalog` endpoint and its service credential (validation and the catalog write are now one local transaction), drops SigV4 and access keys for R2 in favour of a binding, and lets the Worker run the *same Rust* as `zmbc-inspect` since `zmbc-core` already targets wasm32. The Python presign relay stays as the local-dev path. |
+| 2026-07-31 | /| **API consolidated onto one Cloudflare Worker (`workers-rs`), thumbnail sheets encoded as WebP lossless** — supersedes the two-API split recorded in the row below, same day. That split existed only because thumbnail generation was *assumed* not to fit a Worker. Benchmarked over 17 local captures (two samplings: 13 sheets / 468 keyframe cells production-shaped, and 70 sheets / 3,968 cells deep-sampled): **WebP lossless matches AVIF on total size** (1.00× / 1.03×) while encoding in **4–7 ms/sheet against AVIF's 741–1015 ms** (~150×), bit-exact, and applicable to every sheet. AVIF compresses truecolour better per unit content (Xrgb8888 0.45×, Rgb565 0.31×) but costs ~1 s/sheet — the right trade for a static asset, the wrong one on the upload path. PNG8 indexed is smallest where it applies but a sheet mixes up to 64 per-GOP palettes, so it is lossless on only 8/13 and 52/70 sheets and never for Rgb565; a PNG8-else-WebP hybrid saves just 8–10% for 4× the encode time and two code paths. PNG24 is dominated ~2× everywhere. **64-cell sheet sharding stays**, now justified by the grid buffer rather than the encoder: 500 MB uploads ≈ 3,200 GOPs ⇒ a 1280×48,000 RGBA buffer ≈ 245 MB, over the Worker's 128 MB limit. Dropping rav1e takes the Worker bundle from 0.62 MB to ~0.36 MB gzip (~12% of the 3 MiB Free tier). Consolidating also removes the `/api/internal/catalog` endpoint and its service credential, and drops SigV4/access keys for R2 in favour of a binding. Unmeasured: cold-start instantiation for a ~1 MB module. |
 | 2026-07-31 | /| **Data layer: Upstash Redis → Cloudflare D1 (planning change, nothing was implemented)** — the planned catalog + social store moves to serverless SQLite, consolidating the stack on Cloudflare alongside Pages and R2. Key consequence: **D1 has no browser-safe credential**, so the item 5 design that embedded a read-only Redis token in the SPA is gone — a Cloudflare Worker with a D1 binding becomes the sole database client and the only data API, while Cloud Run keeps presign and the decode-heavy validation. Catalog freshness switches from pub/sub + regeneration to **write-through**: the server-side check inserts the row transactionally on a valid verdict, so the catalog is never stale, is idempotent on `object_key`, and has no rewrite race. Redis' free TTL is replaced by explicit expiry columns on `watching`/`rate_limits` plus a housekeeping cron (correctness lives in the `WHERE` clause). Trending stops being a maintained sorted set and becomes a join. Static `manifest.json` remains fully supported for forks that run no Worker. |
 | 2026-07-31 | | **Static-host deployment — configurable media base URL** — the SPA reached media only through same-origin paths that nginx `proxy_pass`ed, hard-wiring a reverse proxy into every deployment. New `frontend/zmbc-web-player/src/media-base.ts` resolves media against `ZMBC_MEDIA_BASE_URL` (runtime `window.*` first, build-time `define` fallback); empty = same-origin, so the proxy topology is byte-for-byte unchanged. `loadManifest()`, the upload portal and the studio go through it. Added `.github/workflows/deploy-web-player.yml` (opt-in on `PAGES_PROJECT`, fails when the media base is empty — otherwise the bundled `public/manifest.json` placeholder silently shadows the real catalog) and `public/_headers` mirroring the nginx security headers. Fixed two latent bugs: Vite's `define` was keyed on `window.ZMBC_*`, folding every read to the build-time literal and making the documented runtime-injection path (and the studio E2E's upload-URL stub) a no-op; and the documented CORS `ExposeHeaders` list omitted `Content-Length`/`Accept-Ranges`, which breaks cross-origin seeking with no console error. 21 unit tests added; docs updated across `DOWNSTREAM.md` §2.2/§4.2/§4.5/§5.3 and `ARCHITECTURE.md` §4. |
 | 2026-07-31 | — | **Web encoder progress — probe-phase reporting + floor clamp** — WASM encoder's `encode_avi_with_progress` fired progress only per-GOP, but the pre-GOP content-zoom probe decodes ~5/6 of the stream, freezing the bar ~194 s on `the-wild-bunch.avi` (17,367 frames) with the dev build. `encoder.rs` now reports throttled probe-phase progress (initial tick at 1%, probe ticks mapped into [0.02, 0.42), park at 42%, GOP phase [0.42, 1.0)); `encode.ts` + `upload.ts` floor early ticks at `Math.max(5, …)`. Regression fences: `encode.test.ts` unit test (320-frame synthetic AVI — first tick 0.01, monotonic, >2×GOPs ticks, ends 1.0) + `upload-transcode-progress.spec.ts` E2E (real `#/upload` flow — first displayed tick in [5,10], monotonic, ends 100%, 320 frames). First tick 194 s → 0.3 s (dev) / 816 ms (release); release full encode 360.5 s, no externref bug in this Chrome environment. |
@@ -356,8 +356,8 @@ never ship to a client. The architecture therefore splits:
 > original plan kept Google Cloud Run for presign and the decode-heavy
 > work, on the assumption that thumbnail generation could not fit
 > a Worker. That assumption was benchmarked and disproved (see ):
-> with `ravif` at speed 10 and a 64-GOP sheet shard, a sheet costs
-> 1.78 s and 40 MB — inside the default Worker limits, bounded
+> with WebP lossless and a 64-GOP sheet shard, a sheet costs ~7 ms —
+> inside the default Worker limits by three orders of magnitude, bounded
 > regardless of input size.
 >
 > Collapsing to one runtime removes real complexity rather than moving
@@ -1574,9 +1574,10 @@ at the actual decoded video content and decide. Two concrete needs:
 
 2. **Server-side per-GOP thumbnail extraction** (one per GOP):
    - For each GOP, use the keyframe early-stop above; decode just the
-     keyframe, downscale, and render a small AVIF via the existing
-     `render_snapshot_avif` / `encode_avif_base64` (`ravif`)
-     machinery in `crates/zmbc-inspect/src/render.rs`.
+     keyframe and downscale. Cells are composed into a sheet and encoded
+     once per sheet — WebP lossless on the Worker path (2b), `ravif`
+     AVIF on the CLI/farm path where wall-clock does not matter
+     (`crates/zmbc-inspect/src/render.rs`).
    - Compose the GOP thumbnails into the AVIF grid (same layout
      descriptor) so the studio slider and moderation UI share one
      artifact.
@@ -1607,64 +1608,85 @@ at the actual decoded video content and decide. Two concrete needs:
      layout" → stored → 200 OK, all three objects verified present via
      authenticated HEAD. Note: the grid here is ONE capped sheet per
      file; the Worker path (2b) still supersedes this with
-     fixed-64-cell sheet sharding + `with_speed(10)` for production.
+     fixed-64-cell sheet sharding + WebP lossless for production.
 
-2b. **Runtime: a Rust Cloudflare Worker (`workers-rs`)** — decided
-   2026-07-31, measured, not assumed.
+2b. **Runtime: a Rust Cloudflare Worker (`workers-rs`), encoding WebP** —
+   decided 2026-07-31, measured across the local corpus, not assumed.
 
-   This is the one part of the API that looked like it could not run on
-   a Worker, so it was benchmarked before committing to it. `zmbc-core`
-   is already Rust and already builds to wasm32, so a `workers-rs`
-   Worker can call the same `decompress_prefix` keyframe early-stop and
-   `ravif` encoder as the CLI — one implementation, native and edge.
+   `zmbc-core` already builds to wasm32, so a `workers-rs` Worker runs the
+   same `decompress_prefix` keyframe early-stop as the CLI — one
+   implementation, native and edge.
 
-   **Measured on `avi-zmbc/1337-m1.zmbc` (31 MB, 50,815 frames, 199
-   GOPs), native release, rust 1.97.0:**
+   **Codec: WebP lossless** (`image-webp`), replacing AVIF for the sheets.
 
-   | What | Result |
-   |---|---|
-   | `ravif` 0.13 (`default-features = false`) for `wasm32-unknown-unknown` | compiles clean |
-   | `zmbc-inspect thumbgrid` end-to-end (speed 4) | 75.6 s CPU, 186 MB peak RSS |
-   | AVIF encode alone, 1280×3000, speed 4 | 86 s → **the encode is essentially the whole cost**; 199 keyframe decodes are noise beside it |
+   Corpus: 17 `.zmbc` files, keyframes decoded via the early-stop,
+   downscaled nearest-neighbour to 160×120, composed into 8-col sheets of
+   ≤64 cells. Two samplings — **A** one cell per GOP keyframe
+   (production-shaped; 13 sheets / 468 cells) and **B** 8 frames per GOP
+   (70 sheets / 3,968 cells; larger but biased toward lossless, because
+   near-duplicate cells in one sheet reward long-range matching). Native
+   release, rust 1.97.0. Totals, and per-sheet encode time:
 
-   The default `with_speed(4)` in `render.rs::encode_avif` is what makes
-   it look infeasible. The speed lever, same 1280×3000 sheet:
+   | codec | fidelity | A size | B size | ms/sheet | applies to |
+   |---|---|---|---|---|---|
+   | AVIF q85 speed 10 | lossy | 2.80 MB | 22.72 MB | 741–1015 | all sheets |
+   | **WebP lossless** | **exact** | **2.79 MB** | **23.33 MB** | **4–7** | **all sheets** |
+   | PNG24 | exact | 5.49 MB | 46.37 MB | 2–4 | all sheets |
+   | PNG8 indexed | exact | 0.74 MB | 5.75 MB | 23–32 | 8/13 · 52/70 |
 
-   | ravif speed | encode | output |
+   **Why WebP wins the tradeoff:** it matches AVIF on total size (1.00× on
+   A, 1.03× on B) while being **~150× faster to encode**, bit-exact, and
+   applicable to every sheet. AVIF's compression is genuinely better per
+   unit of content — it wins truecolour decisively (Xrgb8888 0.45×,
+   Rgb565 0.31× vs WebP) — but pays ~1 s/sheet for it. That is a fine
+   trade for a static asset built once; it is the wrong trade for an
+   upload-path Worker.
+
+   Content splits sharply by pixel format, which is why the aggregate is a
+   wash (median bytes per cell, corpus A / B):
+
+   | pixfmt | AVIF | WebP | PNG24 | PNG8 |
+   |---|---|---|---|---|
+   | Pal8 | 6486 / 6199 | **2875 / 2396** | 8087 / 7497 | 2120 / 1882 |
+   | Xrgb8888 | **5110 / 4872** | 10849 / 10728 | 17891 / 17747 | 3016 / 2848 (partial) |
+   | Rgb565 | **6944 / 6876** | 21733 / 21949 | 31703 / 32673 | n/a |
+
+   **PNG8 was evaluated and rejected**, though it is the smallest codec
+   where it applies. A sheet mixes up to 64 per-GOP palettes, so it is
+   lossless only when the composed sheet has ≤256 distinct colours —
+   8/13 sheets in A, 52/70 in B, and never for Rgb565. A
+   "PNG8-where-possible, else WebP" hybrid saves only **8–10%** overall
+   (the large >256-colour sheets fall back to WebP anyway) for 4× the
+   encode time and two code paths. Not worth it. PNG24 is dominated
+   outright — ~2× WebP everywhere.
+
+   **Sheet sharding stays at 64 cells — but for the grid buffer, not the
+   encoder.** The original justification was fitting rav1e inside 30 s
+   CPU, which WebP makes moot. It survives because caps uploads at
+   500 MB ≈ 3,200 GOPs: a single 1280×48,000 RGBA grid buffer is ~245 MB
+   and alone exceeds the Worker's 128 MB limit. A 64-cell shard is O(1)
+   per invocation regardless of input length, and shards are independent
+   so long files fan out. The layout descriptor grows a `sheet_index`
+   field.
+
+   **WASM binary budget** (opt-level="z", LTO, panic=abort, strip;
+   Cloudflare's limit is 3 MiB gzip on Free, 10 MiB on Paid):
+
+   | payload | raw | gzip |
    |---|---|---|
-   | 4 (current) | 86.1 s | 290 KB |
-   | 6 | 33.5 s | 539 KB |
-   | 8 | 21.1 s | 541 KB |
-   | **10** | **5.5 s** | 1.28 MB |
+   | `image-webp` alone | 0.04 MB | 0.02 MB |
+   | `png` alone | 0.09 MB | 0.05 MB |
+   | `ravif`/rav1e alone | 0.73 MB | 0.26 MB |
+   | `zmbc-core` + png | 0.28 MB | 0.10 MB |
+   | full Worker: `workers-rs` + R2 binding + core + png + ravif | 1.90 MB | 0.62 MB |
 
-   Speed 10 is **15× faster** for 4.4× the bytes — and 1.28 MB across
-   199 cells is ~6.4 KB per thumbnail, which is fine for a contact
-   sheet of 160×120 cells. Quality 85 is retained.
+   Dropping ravif removes the largest codec dependency: the Worker lands
+   near **0.36 MB gzip**, ~12% of the Free-tier budget. `wasm-opt` was not
+   run, so these are upper bounds.
 
-   **Two changes are required for the Worker path** (a Worker gets
-   128 MB memory and 30 s CPU by default, 5 min max on paid):
-
-   - **Use `with_speed(10)` for the server grid.** Keep speed 4 for the
-     CLI and farm, where wall-clock does not matter. This must be a
-     parameter of `encode_avif`, not a second copy of it.
-   - **Shard the sheet — mandatory, not an optimisation.** caps
-     uploads at 500 MB, which is ~3,200 GOPs, i.e. a single
-     1280×48,000 sheet. Memory and CPU both scale with GOP count, so one
-     sheet per file does not bound anything. Emit a fixed **64 cells per
-     sheet** (8×8, 1280×960) and as many sheets as the file needs:
-
-     | sheet | encode (speed 10) | output | peak RSS |
-     |---|---|---|---|
-     | 1280×3000 (199 GOPs, one sheet) | 6.0 s | 1.28 MB | 108 MB |
-     | **1280×960 (64-GOP shard)** | **1.78 s** | 407 KB | **40 MB** |
-     | 1280×480 (32-GOP shard) | 0.94 s | 210 KB | 24 MB |
-
-     A 64-GOP shard is 1.78 s and 40 MB — **O(1) per invocation
-     regardless of input length**, with room for the WASM slowdown
-     (~2-3× on this kind of code) inside even the *default* 30 s CPU
-     limit, so the raised limit is not needed. Shards are independent,
-     so long files fan out across invocations. The layout descriptor
-     grows a `sheet_index` field.
+   **Unmeasured:** module instantiation cost for a ~1 MB Worker. Cloudflare
+   caches compiled modules across invocations so it should be a one-time
+   cost, but it needs a cold-start check on real infrastructure.
 
 3. **Where it plugs in:**
    - **Worker** (`workers-rs`) — the upload-complete path validates and
