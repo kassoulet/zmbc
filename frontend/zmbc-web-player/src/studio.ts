@@ -720,32 +720,10 @@ async function saveMeta(): Promise<void> {
     // Derive the .meta.json filename from the .zmbc URL
     const metaFilename = (state.url.split("/").pop() || "video.zmbc").replace(/\.zmbc$/i, ".meta.json");
 
-    // Upload to lowres via the presign relay, or fall back to download
-    // when the S3 upload URL isn't configured (local dev without up.sh).
+    // Upload to lowres via the presign relay
     const uploadUrl = window.ZMBC_S3_UPLOAD_URL;
     if (!uploadUrl) {
-      // Fallback: download the .meta.json file locally.
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = metaFilename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-
-      state.saved = true;
-      state.originalMeta = JSON.parse(json);
-      statusEl.textContent = `💾 Downloaded: ${metaFilename}`;
-      statusEl.className = "studio-save-status success";
-
-      const watchBtn = document.getElementById("studio-watch-btn") as HTMLAnchorElement | null;
-      if (watchBtn) {
-        watchBtn.href = `#/watch?url=${encodeURIComponent(state.url)}`;
-        watchBtn.style.display = "inline-flex";
-      }
-      showNotification(`💾 Saved locally — ${metaFilename} downloaded`);
-      return;
+      throw new Error("S3 upload URL not configured (ZMBC_S3_UPLOAD_URL)");
     }
 
     statusEl.textContent = "Requesting upload token…";
