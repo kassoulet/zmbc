@@ -87,7 +87,10 @@ function makeMockRemote() {
  *  streaming state-machine methods and fields directly. */
 function createStreamingDecoder(): {
   decoder: any;
-  remote: typeof makeMockRemote extends (...args: any[]) => infer R ? R : never;
+  // `makeMockRemote` returns `{ mockRemote, entries }`; this helper hands back
+  // the mock itself, so index into the return type rather than aliasing the
+  // whole wrapper (which made every `remote.fetchFrame*` access a type error).
+  remote: ReturnType<typeof makeMockRemote>["mockRemote"];
 } {
   const { mockRemote, entries } = makeMockRemote();
   const decoder = new Decoder() as any;
@@ -144,38 +147,35 @@ describe("_fetchBlockBatch batch-fetch caching", () => {
     vi.clearAllMocks();
   });
 
-  it("returns the requested block's bytes and caches extras in _gopBuffer", async () => {
+  it("returns the requested block's bytes and caches the whole batch in _gopBuffer", async () => {
     const { decoder, remote } = createStreamingDecoder();
 
-    // Fetch block 0 — should batch-fetch a range and cache extras.
+    // Fetch block 0 — should batch-fetch a range and cache every block in it.
     const result = await decoder._fetchBlockBatch(0);
 
     // The first block's bytes are returned directly.
     expect(result).toBeInstanceOf(Uint8Array);
 
-    // Extras should be cached in _gopBuffer.
-    expect(decoder._gopBuffer.size).toBeGreaterThan(0);
-
-    // The first extra block (index > 0) should be in the buffer.
-    const firstExtraIdx = Array.from(decoder._gopBuffer.keys())[0];
-    expect(firstExtraIdx).toBeGreaterThan(0);
+    // Every block in the batch is retained, including the requested one —
+    // `_getBlockBytes` keeps entries on read, so block 0 stays cached too.
+    expect(decoder._gopBuffer.size).toBeGreaterThan(1);
+    expect(decoder._gopBuffer.has(0)).toBe(true);
+    expect(decoder._gopBuffer.has(1)).toBe(true);
 
     // fetchFrameRange was called exactly once for this batch.
     expect(remote.fetchFrameRange).toHaveBeenCalledTimes(1);
   });
 
-  it("subsequent _getBlockBytes consumes from _gopBuffer without new HTTP request", async () => {
+  it("subsequent _getBlockBytes reads _gopBuffer without a new HTTP request, and retains the entry", async () => {
     const { decoder, remote } = createStreamingDecoder();
 
-    // Prime the cache by fetching block 0 (batch-fetches extras).
+    // Prime the cache by fetching block 0 (batch-fetches a range).
     await decoder._fetchBlockBatch(0);
-    const cachedCount = decoder._gopBuffer.size;
-    expect(cachedCount).toBeGreaterThan(0);
+    expect(decoder._gopBuffer.size).toBeGreaterThan(0);
 
-    // Get the first cached block index.
-    const cachedIdx = Array.from(decoder._gopBuffer.keys())[0];
+    const cachedIdx = Array.from(decoder._gopBuffer.keys())[1];
 
-    // Consume from cache — should not call fetchFrameRange again.
+    // Read from cache — should not call fetchFrameRange again.
     const cached = await decoder._getBlockBytes(cachedIdx);
 
     expect(cached).toBeInstanceOf(Uint8Array);
@@ -184,8 +184,15 @@ describe("_fetchBlockBatch batch-fetch caching", () => {
     // The block index tag should match.
     expect(cached[0]).toBe(cachedIdx);
 
-    // Entry is removed from gopBuffer after consumption.
-    expect(decoder._gopBuffer.has(cachedIdx)).toBe(false);
+    // Entry is KEPT after reading, so a later seek back into this block is
+    // free. It also becomes most-recently-used.
+    expect(decoder._gopBuffer.has(cachedIdx)).toBe(true);
+    expect(decoder._gopBufferOrder[decoder._gopBufferOrder.length - 1]).toBe(cachedIdx);
+
+    // A second read still costs no request.
+    const again = await decoder._getBlockBytes(cachedIdx);
+    expect(again[0]).toBe(cachedIdx);
+    expect(remote.fetchFrameRange).toHaveBeenCalledTimes(1);
   });
 
   it("fallback path: prefetch miss + cache miss triggers a new batch fetch", async () => {
@@ -203,90 +210,71 @@ describe("_fetchBlockBatch batch-fetch caching", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// _gopBuffer FIFO eviction
+// _gopBuffer byte-bounded LRU eviction
 // ═══════════════════════════════════════════════════════════════════════
 
-describe("_gopBuffer FIFO eviction (GOP_BUFFER_MAX_SIZE)", () => {
+describe("_gopBuffer LRU eviction (GOP_BUFFER_MAX_BYTES)", () => {
+  /** Bytes per synthetic block used by these tests. */
+  const BLOCK = 1024 * 1024; // 1 MB, ~ a real 500-frame GOP block
+  /** How many BLOCK-sized entries fit under the ceiling. */
+  const CAPACITY = Math.floor((Decoder as any).GOP_BUFFER_MAX_BYTES / BLOCK);
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("evicts oldest entries when buffer exceeds GOP_BUFFER_MAX_SIZE", async () => {
+  it("is bounded by bytes, not by entry count", () => {
     const { decoder } = createStreamingDecoder();
-    const MAX = (Decoder as any).GOP_BUFFER_MAX_SIZE;
-    expect(MAX).toBeGreaterThan(0);
+    expect((Decoder as any).GOP_BUFFER_MAX_BYTES).toBeGreaterThan(0);
+    expect(CAPACITY).toBeGreaterThan(1);
 
-    // Manually fill _gopBuffer with MAX + 5 entries.
-    for (let i = 0; i < MAX + 5; i++) {
-      decoder._gopBuffer.set(i, new Uint8Array([i]));
-      decoder._gopBufferOrder.push(i);
-      decoder._pruneGopBuffer();
+    // Many small blocks: entry count far exceeds the old 20-entry cap, but
+    // total bytes stay tiny, so nothing should be evicted.
+    for (let i = 0; i < 200; i++) {
+      decoder._storeBlock(i, new Uint8Array(16));
     }
+    expect(decoder._gopBuffer.size).toBe(200);
 
-    // Buffer size should be capped at MAX.
-    expect(decoder._gopBuffer.size).toBe(MAX);
-
-    // The first 5 entries should have been evicted.
-    for (let i = 0; i < 5; i++) {
-      expect(decoder._gopBuffer.has(i)).toBe(false);
+    // Few large blocks: entry count is low but bytes exceed the ceiling, so
+    // eviction must fire.
+    const { decoder: d2 } = createStreamingDecoder();
+    for (let i = 0; i < CAPACITY + 4; i++) {
+      d2._storeBlock(i, new Uint8Array(BLOCK));
     }
-
-    // The last MAX entries should still be present.
-    for (let i = 5; i < MAX + 5; i++) {
-      expect(decoder._gopBuffer.has(i)).toBe(true);
-    }
+    expect(d2._gopBuffer.size).toBeLessThanOrEqual(CAPACITY);
+    expect(d2.gopCacheBytes).toBeLessThanOrEqual((Decoder as any).GOP_BUFFER_MAX_BYTES);
   });
 
-  it("does not evict entries that were already consumed (removed from order array)", async () => {
+  it("evicts least-recently-used entries first", () => {
     const { decoder } = createStreamingDecoder();
-    const MAX = (Decoder as any).GOP_BUFFER_MAX_SIZE;
 
-    // Fill to exactly MAX entries.
-    for (let i = 0; i < MAX; i++) {
-      decoder._gopBuffer.set(i, new Uint8Array([i]));
-      decoder._gopBufferOrder.push(i);
+    // Fill to capacity.
+    for (let i = 0; i < CAPACITY; i++) {
+      decoder._storeBlock(i, new Uint8Array(BLOCK));
     }
-    // size = MAX, order = [0, 1, ..., MAX-1]
+    expect(decoder._gopBuffer.has(0)).toBe(true);
 
-    // "Consume" entry 0 properly (entry IS present, so indexOf finds it).
-    decoder._gopBuffer.delete(0);
-    const idx0 = decoder._gopBufferOrder.indexOf(0);
-    decoder._gopBufferOrder.splice(idx0, 1);
-    // size = MAX-1, order = [1, 2, ..., MAX-1]
+    // Re-read block 0 so it is no longer the least-recently-used, then add a
+    // new block to force one eviction.
+    decoder._touchBlock(0);
+    decoder._storeBlock(CAPACITY, new Uint8Array(BLOCK));
 
-    // Add two entries to push past MAX and trigger eviction.
-    decoder._gopBuffer.set(MAX, new Uint8Array([MAX]));
-    decoder._gopBufferOrder.push(MAX);
-    decoder._gopBuffer.set(MAX + 1, new Uint8Array([MAX + 1]));
-    decoder._gopBufferOrder.push(MAX + 1);
-    // size = MAX+1 > MAX → eviction fires
-    decoder._pruneGopBuffer();
-
-    // Entry 1 is the oldest unconsumed entry → evicted.
+    // Block 0 survives because it was touched; block 1 (now LRU) is evicted.
+    expect(decoder._gopBuffer.has(0)).toBe(true);
     expect(decoder._gopBuffer.has(1)).toBe(false);
-    // Entry 0 was already consumed → not expected to survive.
-    expect(decoder._gopBuffer.has(0)).toBe(false);
-
-    // Entries 2..MAX+1 survive (excluding consumed 0 and evicted 1).
-    for (let i = 2; i <= MAX + 1; i++) {
-      expect(decoder._gopBuffer.has(i)).toBe(true);
-    }
-    expect(decoder._gopBuffer.size).toBe(MAX);
+    expect(decoder._gopBuffer.has(CAPACITY)).toBe(true);
   });
 
-  it("_fetchBlockBatch triggers eviction when buffer is full", async () => {
+  it("keeps the cache within the ceiling across many batch fetches", async () => {
     const { decoder } = createStreamingDecoder();
-    const MAX = (Decoder as any).GOP_BUFFER_MAX_SIZE;
 
-    // Fill _gopBuffer to capacity by repeated batch fetches.
-    // Each call to _fetchBlockBatch may cache 1+ extras.
-    // We make many sequential calls until the buffer fills up.
     for (let i = 0; i < GOP_COUNT; i++) {
       await decoder._fetchBlockBatch(i);
     }
 
-    // Buffer should never exceed MAX.
-    expect(decoder._gopBuffer.size).toBeLessThanOrEqual(MAX);
+    expect(decoder.gopCacheBytes).toBeLessThanOrEqual((Decoder as any).GOP_BUFFER_MAX_BYTES);
+    // Recency list must not accumulate stale indices beyond the map.
+    expect(decoder._gopBufferOrder.length).toBe(decoder._gopBuffer.size);
   });
 });
 
@@ -471,14 +459,32 @@ describe("resetStreamingState (seek cleanup)", () => {
     expect(decoder._prefetchBlockBytes).toBeNull();
     expect(decoder._prefetchBlockIndex).toBe(-1);
     expect(decoder._prefetchQueue).toEqual([]);
-    expect(decoder._gopBuffer.size).toBe(0);
-    expect(decoder._gopBufferOrder).toEqual([]);
     expect(decoder._backgroundDecodePromise).toBeNull();
     expect(decoder._nextQueue).toEqual([]);
     expect(decoder._nextQueueStartFrame).toBe(-1);
     expect(decoder._nextQueueAudio).toBeNull();
     expect(decoder._nextQueueGopWidth).toBe(0);
     expect(decoder._nextQueueGopHeight).toBe(0);
+  });
+
+  it("preserves the raw-byte GOP cache across a seek", async () => {
+    const { decoder, remote } = createStreamingDecoder();
+
+    decoder._gopBuffer.set(42, new Uint8Array([42]));
+    decoder._gopBufferOrder = [42];
+
+    decoder.resetStreamingState();
+
+    // Compressed GOP bytes are position-independent, so they survive a seek —
+    // this is what makes seeking back into a recently-played block free.
+    expect(decoder._gopBuffer.has(42)).toBe(true);
+    expect(decoder._gopBufferOrder).toEqual([42]);
+
+    // And reading it after the seek costs no HTTP request.
+    const bytes = await decoder._getBlockBytes(42);
+    expect(bytes[0]).toBe(42);
+    expect(remote.fetchFrameRange).not.toHaveBeenCalled();
+    expect(remote.fetchFrameBlock).not.toHaveBeenCalled();
   });
 
   it("can be called multiple times without error (idempotent)", () => {
@@ -588,20 +594,22 @@ describe("_gopBufferOrder tracking", () => {
     expect(decoder._gopBufferOrder).toEqual([20, 30, 40]);
   });
 
-  it("consume via _getBlockBytes removes from order array", async () => {
+  it("read via _getBlockBytes retains the entry and marks it most-recently-used", async () => {
     const { decoder } = createStreamingDecoder();
 
-    // Manually insert into gopBuffer and order.
-    decoder._gopBuffer.set(7, new Uint8Array([7]));
-    decoder._gopBufferOrder.push(7);
+    // Manually insert three entries; 7 is the least-recently-used.
+    decoder._storeBlock(7, new Uint8Array([7]));
+    decoder._storeBlock(8, new Uint8Array([8]));
+    decoder._storeBlock(9, new Uint8Array([9]));
+    expect(decoder._gopBufferOrder).toEqual([7, 8, 9]);
 
-    // Consume via _getBlockBytes (the cache-hit path).
+    // Read via _getBlockBytes (the cache-hit path).
     const result = await decoder._getBlockBytes(7);
 
     expect(result[0]).toBe(7);
-    // Entry should be removed from both map and order.
-    expect(decoder._gopBuffer.has(7)).toBe(false);
-    expect(decoder._gopBufferOrder.includes(7)).toBe(false);
+    // Entry is retained for later seek-back, and moves to the MRU end.
+    expect(decoder._gopBuffer.has(7)).toBe(true);
+    expect(decoder._gopBufferOrder).toEqual([8, 9, 7]);
   });
 });
 
@@ -781,5 +789,130 @@ describe("cache introspection getters", () => {
       expect(bw).toBeGreaterThan(0);
       expect(bw).toBeLessThan(Infinity);
     });
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Prefetch instrumentation — bytes are accounted for and retained no
+// matter which path consumes the block.
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("prefetch accounting", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** Await every in-flight prefetch promise so their `.then` hooks run. */
+  async function settlePrefetch(decoder: any): Promise<void> {
+    await Promise.allSettled(decoder._prefetchQueue.map((p: any) => p.bytes));
+  }
+
+  it("records bandwidth for blocks consumed by the background-decode path", async () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._currentBlockIndex = 5;
+
+    decoder._ensurePrefetchPipeline();
+    await settlePrefetch(decoder);
+
+    // Regression: `_recordFetch` used to live only in `_getBlockBytes`, but
+    // steady-state playback consumes prefetched blocks via
+    // `_decodeNextBlockInBackground` → `_swapInNextQueue`, which never enters
+    // `_getBlockBytes`. Those bytes went uncounted, so bandwidthEstimate read
+    // ~0 exactly when playback was healthy.
+    expect(decoder._fetchTimestamps.length).toBeGreaterThan(0);
+    expect(decoder.bandwidthEstimate).toBeGreaterThan(0);
+  });
+
+  it("counts each prefetched block exactly once, even when read back via _getBlockBytes", async () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._currentBlockIndex = 5;
+
+    decoder._ensurePrefetchPipeline();
+    await settlePrefetch(decoder);
+
+    const samplesAfterPrefetch = decoder._fetchTimestamps.length;
+    expect(samplesAfterPrefetch).toBeGreaterThan(0);
+
+    // Consuming through _getBlockBytes must not double-count: the pipeline's
+    // own `.then` already recorded these bytes.
+    await decoder._getBlockBytes(6);
+    expect(decoder._fetchTimestamps.length).toBe(samplesAfterPrefetch);
+  });
+
+  it("retains prefetched blocks in the byte cache, so the cache is non-empty during playback", async () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._currentBlockIndex = 5;
+
+    decoder._ensurePrefetchPipeline();
+    await settlePrefetch(decoder);
+
+    // Regression: `_gopBuffer` was only ever populated by `_fetchBlockBatch`,
+    // so during steady-state playback (where the prefetch pipeline serves
+    // everything) gopCacheSize / cachedBlockRanges reported an empty cache and
+    // the cached-scrubber bars stayed blank.
+    expect(decoder.gopCacheSize).toBeGreaterThan(0);
+    expect(decoder.gopCacheBytes).toBeGreaterThan(0);
+    expect(decoder.cachedBlockRanges.length).toBeGreaterThan(0);
+    expect(decoder._gopBuffer.has(6)).toBe(true);
+  });
+
+  it("advances the next-block pointer when the block is resident but not queued", async () => {
+    const { decoder, remote } = createStreamingDecoder();
+
+    // Reproduce the post-seek shape: a seek clears `_prefetchQueue` but now
+    // retains `_gopBuffer`, so upcoming blocks are resident yet unqueued.
+    // (`_fetchBlockBatch` leaves the same shape — it caches a whole batch
+    // without creating any queue entries.)
+    decoder._storeBlock(7, new Uint8Array([7]));
+    decoder._storeBlock(8, new Uint8Array([8]));
+    decoder._prefetchQueue = [];
+    decoder._currentBlockIndex = 6;
+    decoder._prefetchBlockIndex = 6; // stale: block 6 has already been played
+    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
+
+    decoder._ensurePrefetchPipeline();
+
+    // Regression: the fill loop used to skip resident blocks outright, leaving
+    // _prefetchBlockIndex pointing at already-played block 6 — which
+    // _decodeNextBlockInBackground would decode and mislabel as the upcoming
+    // GOP, serving wrong frames.
+    expect(decoder._prefetchBlockIndex).toBe(7);
+    const pointed = await decoder._prefetchBlockBytes;
+    expect(pointed[0]).toBe(7);
+
+    // And it reused the cached bytes rather than re-fetching them.
+    expect(remote.fetchFrameBlock).not.toHaveBeenCalledWith(7);
+  });
+
+  it("background decode refuses to run on any block but the immediate next one", async () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._currentBlockIndex = 6;
+
+    // Point the pipeline at a stale (already-played) block.
+    decoder._prefetchBlockIndex = 6;
+    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
+    const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
+
+    await decoder._decodeNextBlockInBackground();
+
+    // The fence must short-circuit before decoding anything.
+    expect(decodeSpy).not.toHaveBeenCalled();
+    expect(decoder._nextQueue).toEqual([]);
+    expect(decoder._nextQueueStartFrame).toBe(-1);
+  });
+
+  it("does not re-request a block already resident in the byte cache", async () => {
+    const { decoder, remote } = createStreamingDecoder();
+    decoder._currentBlockIndex = 5;
+
+    decoder._ensurePrefetchPipeline();
+    await settlePrefetch(decoder);
+    const callsAfterFirstFill = remote.fetchFrameBlock.mock.calls.length;
+
+    // Re-filling the pipeline at the same position must skip resident blocks.
+    decoder._ensurePrefetchPipeline();
+    await settlePrefetch(decoder);
+
+    expect(remote.fetchFrameBlock.mock.calls.length).toBe(callsAfterFirstFill);
   });
 });

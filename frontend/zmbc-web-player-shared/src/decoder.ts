@@ -8,8 +8,20 @@ import { bppFromPixelFormat } from "./format-helpers";
  * The web player MUST use **streaming mode** (`loadStreaming()`) for all
  * HTTP-backed loads: fetches the 36-byte header and footer index first,
  * then fetches individual GOP frame blocks on demand via HTTP `Range` /
- * `Content-Range` headers. Chunks are batched together in requests of at
- * least 256 KB to amortize HTTP overhead.
+ * `Content-Range` headers.
+ *
+ * Two fetch paths exist, and they batch differently:
+ *   - the **prefetch pipeline** (`_ensurePrefetchPipeline`, the steady-state
+ *     path) issues one Range request per GOP block, no batching. At the
+ *     default GOP sizes a single block is already ~0.5-1 MB, so it clears
+ *     `MIN_BATCH_FETCH_SIZE` on its own;
+ *   - the **cold-start / seek-miss path** (`_fetchBlockBatch`) coalesces
+ *     consecutive blocks until it has at least `MIN_BATCH_FETCH_SIZE`, which
+ *     is what keeps small-GOP files (e.g. the `--kfN` 64-frame variants,
+ *     ~140 KB/block) from issuing a request per block.
+ *
+ * Fetched blocks are retained in a byte-bounded LRU (`_gopBuffer`) so seeking
+ * back into a recently-played block costs no HTTP request.
  *
  * A full-file `load()` is retained only for `loadFromArrayBuffer()` — used
  * when the file is already in memory (e.g. FileReader for drag-and-drop).
@@ -728,20 +740,20 @@ export class Decoder {
   private _prefetchQueue: Array<{index: number; bytes: Promise<Uint8Array>}> = [];
   /** How many GOP blocks ahead to pre-fetch. A depth of 3 means blocks
    *  N+1, N+2, N+3 are fetched in parallel while block N plays. */
-  /** Maximum number of GOP block entries in `_gopBuffer`. Once this
-   *  limit is reached, the oldest entries are evicted (FIFO). 20 entries
-   *  is enough to cover `PREFETCH_DEPTH` (3) plus headroom for seek-back
-   *  within recently-fetched blocks. */
-  private static readonly GOP_BUFFER_MAX_SIZE = 20;
+  /** Byte ceiling for `_gopBuffer`. Once exceeded, least-recently-used
+   *  blocks are evicted. 24 MB holds ~24 blocks at the default 500-frame
+   *  GOP (~1 MB/block) — enough to cover `PREFETCH_DEPTH` (3) plus real
+   *  headroom for seeking back into recently-played blocks. */
+  private static readonly GOP_BUFFER_MAX_BYTES = 24 * 1024 * 1024;
 
-  /** Cache of GOP block raw bytes fetched via batch Range requests.
-   *  Populated by `_fetchBlockBatch`; consumed by `_getBlockBytes`.
-   *  Cleared on seek via `resetStreamingState`. */
+  /** Cache of GOP block raw (compressed) bytes.
+   *  Populated by the prefetch pipeline and by `_fetchBlockBatch`; read —
+   *  and retained — by `_getBlockBytes`. Survives seeks: the bytes are
+   *  position-independent, so only decode-derived state is reset. */
   private _gopBuffer: Map<number, Uint8Array> = new Map();
-  /** Tracks insertion order of GOP buffer entries for FIFO eviction.
-   *  Appended on set in `_fetchBlockBatch`; removed on consume in
-   *  `_getBlockBytes`. When the buffer exceeds `GOP_BUFFER_MAX_SIZE`,
-   *  the oldest entries are evicted. */
+  /** Recency list for `_gopBuffer` (least-recently-used first). Maintained
+   *  by `_touchBlock` on every insert and every read; drained by
+   *  `_pruneGopBuffer` when the cache exceeds `GOP_BUFFER_MAX_BYTES`. */
   private _gopBufferOrder: number[] = [];
   private static readonly PREFETCH_DEPTH = 3;
   /** Fire-and-forget promise that decodes the next GOP block in the
@@ -1077,10 +1089,17 @@ export class Decoder {
     lastGopHeight: number;
   }> {
     if (this._worker) {
+      // Transfer a *copy* of the compressed block, not the caller's buffer.
+      // Transferring `blockBytes.buffer` itself would detach it, and since
+      // `_gopBuffer` retains blocks for seek-back reuse (see `_getBlockBytes`)
+      // the retained entry would silently become a zero-length detached
+      // buffer. One memcpy of a compressed GOP block (~0.5-1 MB at the
+      // default 500-frame GOP) is negligible against decoding its frames.
+      const owned = new Uint8Array(blockBytes);
       const resp = await this._callWorker(
         "decodeFrameBlock",
-        { blockBytes: blockBytes.buffer },
-        [blockBytes.buffer],
+        { blockBytes: owned.buffer },
+        [owned.buffer],
       );
       return {
         allPixels: resp.allPixels,
@@ -1204,18 +1223,49 @@ export class Decoder {
     // Remove stale entries (blocks at or before current).
     this._prefetchQueue = this._prefetchQueue.filter(p => p.index > this._currentBlockIndex);
 
-    // Fill pipeline up to maxTarget, skipping blocks already in the
-    // GOP buffer (from a prior batch-fetch) or prefetch queue.
+    // Fill pipeline up to maxTarget. A block that is already queued or
+    // already resident in the byte cache needs no new request, but it MUST
+    // still update the next-block pointer below — see the comment there.
     for (let idx = this._currentBlockIndex + 1; idx <= maxTarget; idx++) {
-      if (!this._prefetchQueue.some(p => p.index === idx) && !this._gopBuffer.has(idx)) {
-        const bytes = remote.fetchFrameBlock(idx);
+      const queued = this._prefetchQueue.find(p => p.index === idx);
+      const resident = this._gopBuffer.get(idx);
+
+      let bytes: Promise<Uint8Array>;
+      if (queued) {
+        bytes = queued.bytes;
+      } else if (resident) {
+        // Already downloaded and retained — reuse it rather than re-fetching.
+        bytes = Promise.resolve(resident);
+      } else {
+        // Instrument + retain at the point the request is created, so the
+        // accounting is independent of which path later consumes it. The
+        // background-decode path (`_decodeNextBlockInBackground`) awaits this
+        // promise directly and never enters `_getBlockBytes`, so recording
+        // there alone missed every block consumed during steady-state
+        // playback — bandwidthEstimate read ~0 exactly when playback was
+        // healthy.
+        bytes = remote.fetchFrameBlock(idx).then(b => {
+          this._recordFetch(b.length);
+          this._storeBlock(idx, b);
+          return b;
+        });
+        // Mark the promise as handled so a prefetch that is pruned below
+        // (or dropped on seek) without ever being awaited cannot surface as
+        // an unhandled rejection. Awaiters still observe the rejection.
+        bytes.catch(() => {});
         this._prefetchQueue.push({ index: idx, bytes });
-        // Keep _prefetchBlockBytes pointing to the immediately next block
-        // for backward compat with the background decode path.
-        if (idx === this._currentBlockIndex + 1) {
-          this._prefetchBlockIndex = idx;
-          this._prefetchBlockBytes = bytes;
-        }
+      }
+
+      // Point the background-decode path at the immediately next block.
+      // This must happen even when the block needed no fetch: now that
+      // `_gopBuffer` retains blocks across reads, the next block is usually
+      // already resident, and skipping this would leave `_prefetchBlockIndex`
+      // pointing at an already-played block — which
+      // `_decodeNextBlockInBackground` would then decode and mislabel as the
+      // upcoming GOP, serving wrong frames.
+      if (idx === this._currentBlockIndex + 1) {
+        this._prefetchBlockIndex = idx;
+        this._prefetchBlockBytes = bytes;
       }
     }
 
@@ -1233,28 +1283,25 @@ export class Decoder {
    *     to reach `MIN_BATCH_FETCH_SIZE`, caches the extras for free. */
   private async _getBlockBytes(blockIndex: number): Promise<Uint8Array> {
     // 1. Check the prefetch pipeline first (in-flight, any prefetch depth).
+    //    Bytes are recorded and retained by the pipeline's own `.then`
+    //    (see `_ensurePrefetchPipeline`), so nothing is accounted here.
     const prefetched = this._prefetchQueue.find(p => p.index === blockIndex);
     if (prefetched) {
       this._prefetchQueue = this._prefetchQueue.filter(p => p.index !== blockIndex);
       try {
-        const bytes = await prefetched.bytes;
-        this._recordFetch(bytes.length);
-        return bytes;
+        return await prefetched.bytes;
       } catch {
         // Pre-fetch failed — fall through to cached or batch-fetch.
       }
     }
 
     // 2. Check the GOP buffer (already downloaded, synchronous).
+    //    Kept on read, not consumed: these are raw compressed bytes, so they
+    //    stay valid for a later seek back into the same block. Reading marks
+    //    the entry most-recently-used for LRU eviction.
     const cached = this._gopBuffer.get(blockIndex);
     if (cached) {
-      this._gopBuffer.delete(blockIndex);
-      // Remove from order-tracking array so _pruneGopBuffer doesn't
-      // try to evict an already-consumed entry.
-      const orderIdx = this._gopBufferOrder.indexOf(blockIndex);
-      if (orderIdx >= 0) {
-        this._gopBufferOrder.splice(orderIdx, 1);
-      }
+      this._touchBlock(blockIndex);
       return cached;
     }
 
@@ -1306,13 +1353,10 @@ export class Decoder {
       // doesn't pin the entire parent buffer in memory.
       const blockSlice = new Uint8Array(batchBytes.subarray(localOffset, blockEndInRange));
 
-      if (idx !== startIndex) {
-        // Extra blocks: cache for later consumption.
-        this._gopBuffer.set(idx, blockSlice);
-        this._gopBufferOrder.push(idx);
-        // Prune oldest entries if the buffer exceeds the size cap.
-        this._pruneGopBuffer();
-      }
+      // Retain every block in the batch, including the requested one —
+      // `_getBlockBytes` keeps entries on read, so caching `startIndex` too
+      // means an immediate seek back into it costs no HTTP request.
+      this._storeBlock(idx, blockSlice);
       localOffset = blockEndInRange;
     }
 
@@ -1350,6 +1394,13 @@ export class Decoder {
   private async _decodeNextBlockInBackground(): Promise<void> {
     const targetIdx = this._prefetchBlockIndex;
     if (targetIdx < 0 || targetIdx >= this.remote!.indexEntries.length) return;
+
+    // Fence: only ever pre-decode the block immediately after the current one.
+    // `_nextQueueStartFrame` is assigned `_cumulativeFrameCount` below, i.e.
+    // "the frames right after the current queue" — so decoding any other block
+    // would label the wrong pixels with the wrong frame numbers. Cheap guard
+    // against `_prefetchBlockIndex` drifting out of sync with playback.
+    if (targetIdx !== this._currentBlockIndex + 1) return;
 
     const promise = this._prefetchBlockBytes;
     if (!promise) return;
@@ -1440,19 +1491,40 @@ export class Decoder {
     }
   }
 
-  /** Evict the oldest entries from `_gopBuffer` when the buffer
-   *  exceeds `GOP_BUFFER_MAX_SIZE`. Removes entries that were least
-   *  recently inserted (FIFO) and not yet consumed. Called after each
-   *  `set()` in `_fetchBlockBatch`. */
+  /** Insert (or refresh) a GOP block's raw bytes in the byte cache and
+   *  evict down to the byte ceiling. Safe to call repeatedly for the same
+   *  index — the newest bytes win and the entry becomes most-recently-used. */
+  private _storeBlock(blockIndex: number, bytes: Uint8Array): void {
+    this._gopBuffer.set(blockIndex, bytes);
+    this._touchBlock(blockIndex);
+    this._pruneGopBuffer();
+  }
+
+  /** Mark `blockIndex` most-recently-used in the recency list. */
+  private _touchBlock(blockIndex: number): void {
+    const at = this._gopBufferOrder.indexOf(blockIndex);
+    if (at >= 0) this._gopBufferOrder.splice(at, 1);
+    this._gopBufferOrder.push(blockIndex);
+  }
+
+  /** Evict least-recently-used entries until `_gopBuffer` fits within
+   *  `GOP_BUFFER_MAX_BYTES`.
+   *
+   *  Bounded by bytes rather than entry count: a fixed entry count means
+   *  wildly different memory depending on GOP size (~1 MB/block at the
+   *  default 500-frame GOP vs ~140 KB/block for the `--kfN` 64-frame
+   *  variants), so an entry cap either wastes the budget or blows it. */
   private _pruneGopBuffer(): void {
-    while (this._gopBuffer.size > Decoder.GOP_BUFFER_MAX_SIZE) {
-      const oldest = this._gopBufferOrder.shift();
-      if (oldest === undefined) break;
-      // Only delete if still present (may have been consumed already
-      // via _getBlockBytes, which removes from order on consume).
-      if (this._gopBuffer.has(oldest)) {
-        this._gopBuffer.delete(oldest);
-      }
+    let total = 0;
+    for (const [, buf] of this._gopBuffer) total += buf.length;
+
+    while (total > Decoder.GOP_BUFFER_MAX_BYTES && this._gopBufferOrder.length > 1) {
+      const lru = this._gopBufferOrder.shift();
+      if (lru === undefined) break;
+      const victim = this._gopBuffer.get(lru);
+      if (victim === undefined) continue;
+      total -= victim.length;
+      this._gopBuffer.delete(lru);
     }
   }
 
@@ -1471,9 +1543,11 @@ export class Decoder {
     this._prefetchBlockIndex = -1;
     // Clear the multi-depth prefetch queue (stale after seek).
     this._prefetchQueue = [];
-    // Clear the GOP block byte cache and insertion-order tracker (stale after seek).
-    this._gopBuffer.clear();
-    this._gopBufferOrder = [];
+    // NOTE: `_gopBuffer` is deliberately NOT cleared. It holds raw compressed
+    // GOP bytes, which are position-independent and remain valid across a
+    // seek — retaining them is what makes seeking back into recently-played
+    // blocks free. Only decode-derived state (frame queues, the stateful WASM
+    // decoder below) is genuinely stale after a seek.
     // Clear any in-flight background decode and its result queue.
     this._backgroundDecodePromise = null;
     this._nextQueue = [];
@@ -1635,9 +1709,13 @@ export class Decoder {
     return total;
   }
 
-  /** Number of GOP blocks whose bytes are being fetched in the prefetch
-   *  pipeline (up to PREFETCH_DEPTH = 3 ahead). These are in-flight HTTP
-   *  range requests, not yet decoded. */
+  /** Number of GOP blocks tracked by the prefetch pipeline (up to
+   *  PREFETCH_DEPTH = 3 ahead).
+   *
+   *  NOTE: an entry here is *not* necessarily still in flight — a completed
+   *  prefetch stays queued until consumed or pruned, and on completion its
+   *  bytes also land in `_gopBuffer`. Use `gopCacheSize` for bytes known to
+   *  be resident; treat the two as overlapping, not disjoint. */
   get prefetchQueueLength(): number {
     return this._prefetchQueue.length;
   }
