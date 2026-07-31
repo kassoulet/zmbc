@@ -20,6 +20,7 @@ import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
 import { isMockAuthEnabled, requireAuth } from "./auth";
+import { uploadEndpoint } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -721,7 +722,7 @@ async function saveMeta(): Promise<void> {
     const metaFilename = (state.url.split("/").pop() || "video.zmbc").replace(/\.zmbc$/i, ".meta.json");
 
     // Upload to lowres via the presign relay
-    const uploadUrl = window.ZMBC_S3_UPLOAD_URL;
+    const uploadUrl = uploadEndpoint();
     if (!uploadUrl) {
       throw new Error("S3 upload URL not configured (ZMBC_S3_UPLOAD_URL)");
     }
@@ -776,11 +777,6 @@ async function saveMeta(): Promise<void> {
       xhr.timeout = 60000;
       xhr.send(formData);
     });
-
-    // Compute the CDN URL for the metadata
-    const cdnBase = (window.ZMBC_CDN_BASE_URL || "").replace(/\/+$/, "");
-    const objectKey = `lowres-stream/${metaFilename}`;
-    const metaCdnUrl = cdnBase ? `${cdnBase}/${objectKey}` : `/${objectKey}`;
 
     state.saved = true;
     // Update originalMeta so the reset button references the saved version

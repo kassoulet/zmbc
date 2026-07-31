@@ -308,6 +308,30 @@ development they can all run locally:
 | **redis**
 (planned) | Upstash | Serverless Redis: catalog pub/sub, greets set, watchers counter, trending sorted set, rate limits, viewed state |
 
+### How media reaches the browser
+
+The **media** service is an object store, not an application, and the player
+talks to it in one of two ways. Both are supported; the SPA bundle is identical
+either way, and the choice is expressed entirely by whether
+`ZMBC_MEDIA_BASE_URL` is set (see
+`frontend/zmbc-web-player/src/media-base.ts`).
+
+1. **Reverse proxy** — nginx or Caddy serves the SPA and proxies
+   `/manifest.json` and `/lowres-stream/*` to the store. Media is same-origin,
+   so no CORS is involved and media paths stay relative. This is what
+   `backend/deploy/prod/` builds, and what the Vite dev server emulates.
+
+2. **Static host, direct read** — the SPA is published to a static host
+   (Cloudflare Pages, Vercel, Netlify, S3 website hosting) with no server in the
+   path, and the browser reads media straight from the store's public base URL.
+   The store must allow the site's origin in CORS **and** expose
+   `Content-Range`, `Content-Length` and `Accept-Ranges`, or Range-based seeking
+   breaks. The upstream `lowres.stream` instance uses this topology.
+
+Nothing above is provider-specific: any S3-compatible store works for media, and
+any static host works for the bundle. See `docs/DOWNSTREAM.md` §4.5 and §5 for
+the per-provider details.
+
 ### Current data flow (today)
 
 ```mermaid

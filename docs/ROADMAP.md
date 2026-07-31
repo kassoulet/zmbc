@@ -31,6 +31,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-07-31 | | **Static-host deployment — configurable media base URL** — the SPA reached media only through same-origin paths that nginx `proxy_pass`ed, hard-wiring a reverse proxy into every deployment. New `frontend/zmbc-web-player/src/media-base.ts` resolves media against `ZMBC_MEDIA_BASE_URL` (runtime `window.*` first, build-time `define` fallback); empty = same-origin, so the proxy topology is byte-for-byte unchanged. `loadManifest()`, the upload portal and the studio go through it. Added `.github/workflows/deploy-web-player.yml` (opt-in on `PAGES_PROJECT`, fails when the media base is empty — otherwise the bundled `public/manifest.json` placeholder silently shadows the real catalog) and `public/_headers` mirroring the nginx security headers. Fixed two latent bugs: Vite's `define` was keyed on `window.ZMBC_*`, folding every read to the build-time literal and making the documented runtime-injection path (and the studio E2E's upload-URL stub) a no-op; and the documented CORS `ExposeHeaders` list omitted `Content-Length`/`Accept-Ranges`, which breaks cross-origin seeking with no console error. 21 unit tests added; docs updated across `DOWNSTREAM.md` §2.2/§4.2/§4.5/§5.3 and `ARCHITECTURE.md` §4. |
 | 2026-07-31 | — | **Web encoder progress — probe-phase reporting + floor clamp** — WASM encoder's `encode_avi_with_progress` fired progress only per-GOP, but the pre-GOP content-zoom probe decodes ~5/6 of the stream, freezing the bar ~194 s on `the-wild-bunch.avi` (17,367 frames) with the dev build. `encoder.rs` now reports throttled probe-phase progress (initial tick at 1%, probe ticks mapped into [0.02, 0.42), park at 42%, GOP phase [0.42, 1.0)); `encode.ts` + `upload.ts` floor early ticks at `Math.max(5, …)`. Regression fences: `encode.test.ts` unit test (320-frame synthetic AVI — first tick 0.01, monotonic, >2×GOPs ticks, ends 1.0) + `upload-transcode-progress.spec.ts` E2E (real `#/upload` flow — first displayed tick in [5,10], monotonic, ends 100%, 320 frames). First tick 194 s → 0.3 s (dev) / 816 ms (release); release full encode 360.5 s, no externref bug in this Chrome environment. |
 | 2026-07-30 | — | **Performance plot + cached scrubber + accurate bandwidth tracking** — Decoder-side sliding-window bandwidth estimator (`_recordFetch`, `BANDWIDTH_WINDOW_MS=2000`) replaces heuristic GOP-cache-delta estimation. Cache introspection getters (`gopCacheSize`, `gopCacheBytes`, `prefetchQueueLength`, `cachedBlockRanges`) on the Decoder. Performance plot canvas in details overlay showing cache/bandwidth/decode-time curves. Cached scrubber overlay shows accent-colored GOP cache bars on the timeline. GOP boundary hiccup fix: `refreshPrefetch()` called after each frame decode. 18 new unit tests for cache/bandwidth getters. Test fixes: `makeData()` defaults for new fields, stricter audio-FLAC assertion. |
 | 2026-07-30 | §C.5 | Colour highlight selector — accent colour picker with 5 presets (gold, cyan, magenta, green, rainbow auto-cycle), `colour.ts` shared module exported from `zmbc-web-player-shared`, fixed-position swatch UI in page header, `prefers-reduced-motion`/`prefers-contrast` respect for rainbow animation. Shipped across frontend. |
@@ -638,10 +639,10 @@ liking is a low-cost, high-frequency action.
 
 All three rules use the same sliding-window Redis pattern as b:
 
-```
 # Per-user, per-video (10s cooldown)
 key: ratelimit:greet:{user_id}:{video_id}
 SET key 1 EX 10 NX  →  if returns OK, allowed; if nil, blocked
+```
 
 # Per-user, global (60/h)
 key: ratelimit:greet:user:{user_id}:{hour_window}
@@ -1709,6 +1710,49 @@ threshold-match store + screening integration into the upload verdict +
 ~6-8h for duplicate-upload detection UI/flow + ~4-6h for legal/
 reporting integration notes + tests. **Total: ~24-36h.**
 
+### Static-host deployment — configurable media base URL
+
+**Status:** [x] shipped (frontend + CI + docs) — Priority: Medium — remaining
+work is operator-side (§B.2)
+
+The SPA used to reach media only through same-origin paths
+(`/manifest.json`, `/lowres-stream/*`), which resolve solely because nginx
+`proxy_pass`es them. That hard-wired a reverse proxy into every deployment and
+ruled out static hosts. Media can now be addressed against a configurable
+absolute base URL instead, so the same bundle runs behind a proxy *or* on a
+static host reading straight from the object store.
+
+**Shipped:**
+1. `frontend/zmbc-web-player/src/media-base.ts` — single accessor for the four
+   deployment globals. Runtime `window.ZMBC_*` wins; the build-time env var
+   baked in by Vite's `define` is the fallback. Empty media base = same-origin,
+   so the proxy topology is unchanged.
+2. `loadManifest()` resolves its default URL against the media base; the upload
+   portal and studio build links through the same helper.
+3. `.github/workflows/deploy-web-player.yml` — opt-in static-host deploy
+   (skipped unless the repo sets `PAGES_PROJECT`), fails the build when
+   `ZMBC_MEDIA_BASE_URL` is empty.
+4. `frontend/zmbc-web-player/public/_headers` — security headers for hosts that
+   read that file, mirroring `backend/deploy/prod/nginx.conf`.
+5. Docs: `DOWNSTREAM.md` §2.2, §4.2, §4.5, §5.3; `ARCHITECTURE.md` §4.
+
+**Two bugs found and fixed on the way:**
+- Vite's `define` was configured on `window.ZMBC_*` expressions. Because
+  `define` is a text substitution, every read was folded to the build-time
+  literal, so the runtime `<script>`-injection path documented in
+  `DOWNSTREAM.md` §2.2 silently did nothing (and the studio E2E's
+  `window.ZMBC_S3_UPLOAD_URL` stub was inert). Now defined as
+  `__ZMBC_*__` and read through the accessors.
+- The documented CORS `ExposeHeaders` list had only `Content-Range`.
+  Cross-origin Range playback also needs `Content-Length` and `Accept-Ranges`,
+  or seeking fails with no console error.
+
+**Still operator-side:** bucket creation, CORS, public custom domain, and the
+static-host project itself — all of §B.2.
+
+**Cross-references:** §B.2 (media bucket), (upload portal), 
+(presign backend — unchanged by this item).
+
 ---
 
 ##    §C — Cosmetic / nice-to-have
@@ -1968,8 +2012,20 @@ Four pieces, treated as one entry because they ship together:
 **Endpoint format:** `https://s3.REGION.example.com/BUCKET/...` (path-style)
 
 **Web player hosting** is separate from the S3 bucket (not gated on this item).
-The web player (nginx + Vite-built SPA) proxies media requests to the
-S3 bucket or accesses it directly via CORS presigned URLs.
+Two topologies are supported, and the SPA bundle is identical in both — the
+only difference is whether `ZMBC_MEDIA_BASE_URL` is set:
+
+- **Reverse proxy** — nginx (`backend/deploy/prod/`) serves the SPA and
+  `proxy_pass`es media to the store. Media is same-origin; no CORS involved.
+- **Static host** — the bundle is published to any static host (Cloudflare
+  Pages, Vercel, Netlify, S3 website hosting) and the browser reads media
+  directly from the store's public base URL. Requires bucket CORS exposing
+  `Content-Range`, `Content-Length` and `Accept-Ranges`, or seeking breaks.
+
+**Note on §B.2.c:** public-read is provider-specific. The bucket-policy JSON
+below is an AWS mechanism; Cloudflare R2 has no per-object ACL and instead
+requires a public custom domain (or the managed `r2.dev` subdomain) attached to
+the bucket. See `docs/DOWNSTREAM.md` §4.5.
 
 Cross-references: (upload portal writes to S3).
 

@@ -83,3 +83,55 @@ describe("loadManifest", () => {
     );
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════
+// Default manifest URL — same-origin vs. static host + object store.
+describe("loadManifest default URL", () => {
+  afterEach(() => {
+    delete window.ZMBC_MEDIA_BASE_URL;
+  });
+
+  it("resolves relative to the page when media is same-origin", async () => {
+    stubFetch({ version: 1, entries: [] });
+
+    await loadManifest();
+
+    expect(fetch).toHaveBeenCalledWith("./manifest.json", expect.anything());
+  });
+
+  it("fetches from the media base when one is configured", async () => {
+    // Without this the bundled public/manifest.json copy would be served by
+    // the static host and silently shadow the real catalog.
+    window.ZMBC_MEDIA_BASE_URL = "https://media.example.org/";
+    stubFetch({ version: 1, entries: [] });
+
+    await loadManifest();
+
+    expect(fetch).toHaveBeenCalledWith(
+      "https://media.example.org/manifest.json",
+      expect.anything(),
+    );
+  });
+
+  it("keeps cross-origin entry URLs absolute", async () => {
+    window.ZMBC_MEDIA_BASE_URL = "https://media.example.org";
+    stubFetch({
+      version: 1,
+      entries: [
+        { url: "lowres-stream/a.zmbc", title: "A", thumbnail: "lowres-stream/a.avif" },
+      ],
+    });
+
+    const manifest = await loadManifest();
+
+    // toRelative() strips the origin only for same-origin URLs, so these must
+    // survive intact — a relative path would hit the static host, not the
+    // object store.
+    expect(manifest.entries[0].url).toBe(
+      "https://media.example.org/lowres-stream/a.zmbc",
+    );
+    expect(manifest.entries[0].thumbnail).toBe(
+      "https://media.example.org/lowres-stream/a.avif",
+    );
+  });
+});

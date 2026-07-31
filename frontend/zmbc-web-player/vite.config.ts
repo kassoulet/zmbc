@@ -110,10 +110,27 @@ export default defineConfig({
   define: {
     "import.meta.env.VITE_SITE_TITLE":
       JSON.stringify(process.env.VITE_SITE_TITLE),
-    "window.ZMBC_S3_UPLOAD_URL":
+    // Build-time deployment config, read through src/media-base.ts.
+    //
+    // These are deliberately NOT defined as `window.ZMBC_*`: `define` is a
+    // text substitution, so defining the window expression would replace
+    // every read of it with a literal and make runtime injection (a
+    // `<script>` block or config.js at serve time) a silent no-op. The
+    // accessors in media-base.ts check `window.*` first, then fall back to
+    // these.
+    //
+    // ZMBC_MEDIA_BASE_URL is the base for reading media. Empty = same-origin
+    // (reverse proxy, or the dev-server proxy configured below). Set it when
+    // deploying to a static host with no proxy hop, e.g.
+    // ZMBC_MEDIA_BASE_URL=https://media.example.org.
+    __ZMBC_S3_UPLOAD_URL__:
       JSON.stringify(process.env.ZMBC_S3_UPLOAD_URL || ""),
-    "window.ZMBC_CDN_BASE_URL":
+    __ZMBC_S3_UPLOAD_BUCKET__:
+      JSON.stringify(process.env.ZMBC_S3_UPLOAD_BUCKET || ""),
+    __ZMBC_CDN_BASE_URL__:
       JSON.stringify(process.env.ZMBC_CDN_BASE_URL || ""),
+    __ZMBC_MEDIA_BASE_URL__:
+      JSON.stringify(process.env.ZMBC_MEDIA_BASE_URL || ""),
   },
   plugins: [versionsPlugin()],
   base: "./",

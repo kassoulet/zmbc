@@ -1,0 +1,133 @@
+/**
+ * Deployment configuration — media base URL and upload endpoint.
+ *
+ * The SPA can be served two ways, and both must keep working:
+ *
+ *   1. **Behind a reverse proxy** (nginx, Caddy, the Vite dev server) that
+ *      forwards `/manifest.json` and `/lowres-stream/*` to the object store.
+ *      Media is same-origin, the media base is empty, and every path stays
+ *      relative. This is the default.
+ *
+ *   2. **On a static host** (Cloudflare Pages, Vercel, Netlify, S3 website
+ *      hosting…) with no proxy hop. Media then lives on a different origin —
+ *      an object store's public custom domain — and must be addressed
+ *      absolutely. Set `ZMBC_MEDIA_BASE_URL` to that origin.
+ *
+ * Cross-origin serving additionally requires the bucket to allow the SPA's
+ * origin in CORS and to expose `Content-Range`, `Content-Length` and
+ * `Accept-Ranges`, otherwise Range-based seeking breaks. See
+ * `docs/DOWNSTREAM.md` §4.2.
+ *
+ * ## How configuration reaches the browser
+ *
+ * Two mechanisms, checked in this order:
+ *
+ *   1. **Runtime** — `window.ZMBC_*`, set by a `<script>` block or a
+ *      `config.js` injected at serve time. Wins when present, so one build
+ *      artifact can be promoted across environments.
+ *   2. **Build time** — the matching `ZMBC_*` env var, baked in by Vite's
+ *      `define` (see `vite.config.ts`).
+ *
+ * These must be read through the accessors below. Reading
+ * `window.ZMBC_FOO` directly does *not* work: Vite's `define` text-substitutes
+ * that exact expression with the build-time literal, so the runtime value is
+ * never consulted and mechanism 1 silently does nothing.
+ */
+
+declare global {
+  interface Window {
+    ZMBC_S3_UPLOAD_URL?: string;
+    ZMBC_S3_UPLOAD_BUCKET?: string;
+    ZMBC_CDN_BASE_URL?: string;
+    ZMBC_MEDIA_BASE_URL?: string;
+  }
+}
+
+// Build-time values injected by Vite's `define`. Declared, never imported —
+// they are replaced with string literals during the build. The `typeof`
+// guards keep the module usable in plain test environments where the
+// substitution has not run.
+declare const __ZMBC_MEDIA_BASE_URL__: string;
+declare const __ZMBC_CDN_BASE_URL__: string;
+declare const __ZMBC_S3_UPLOAD_URL__: string;
+declare const __ZMBC_S3_UPLOAD_BUCKET__: string;
+
+/** Runtime `window` value if set, otherwise the build-time default. */
+function setting(runtime: string | undefined, buildTime: string): string {
+  return runtime || buildTime || "";
+}
+
+/** Strip trailing slashes so joins never produce a double slash. */
+function normalise(base: string): string {
+  return base.replace(/\/+$/, "");
+}
+
+/** True for URLs that already carry their own origin or scheme. */
+function isAbsolute(path: string): boolean {
+  return /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(path) || path.startsWith("data:");
+}
+
+/** Join a base and a path, tolerating a leading slash on either side. */
+function join(base: string, path: string): string {
+  if (isAbsolute(path)) return path;
+  if (!base) return path;
+  return `${base}/${path.replace(/^\/+/, "")}`;
+}
+
+/**
+ * Base URL for reading media, without a trailing slash.
+ *
+ * @returns The configured base, or `""` when media is same-origin.
+ */
+export function mediaBase(): string {
+  const buildTime =
+    typeof __ZMBC_MEDIA_BASE_URL__ === "string" ? __ZMBC_MEDIA_BASE_URL__ : "";
+  return normalise(setting(window.ZMBC_MEDIA_BASE_URL, buildTime));
+}
+
+/**
+ * Base URL for links handed to the user after an upload, without a trailing
+ * slash. Falls back to {@link mediaBase} so a deployment that serves and links
+ * from the same origin only has to configure one variable.
+ */
+export function linkBase(): string {
+  const buildTime =
+    typeof __ZMBC_CDN_BASE_URL__ === "string" ? __ZMBC_CDN_BASE_URL__ : "";
+  return normalise(setting(window.ZMBC_CDN_BASE_URL, buildTime)) || mediaBase();
+}
+
+/**
+ * Presigned-POST endpoint for the upload portal.
+ *
+ * @returns The configured endpoint, or `""` when uploads are not configured.
+ */
+export function uploadEndpoint(): string {
+  const buildTime =
+    typeof __ZMBC_S3_UPLOAD_URL__ === "string" ? __ZMBC_S3_UPLOAD_URL__ : "";
+  return setting(window.ZMBC_S3_UPLOAD_URL, buildTime);
+}
+
+/** Bucket name shown in the upload UI. Cosmetic only. */
+export function uploadBucket(): string {
+  const buildTime =
+    typeof __ZMBC_S3_UPLOAD_BUCKET__ === "string" ? __ZMBC_S3_UPLOAD_BUCKET__ : "";
+  return setting(window.ZMBC_S3_UPLOAD_BUCKET, buildTime);
+}
+
+/**
+ * Resolve a media path against {@link mediaBase}.
+ *
+ * With no base configured the path is returned unchanged, so same-origin
+ * deployments behave exactly as they did before this indirection existed.
+ * Already-absolute paths are passed through untouched.
+ *
+ * @param path Root-relative media path, e.g. `/lowres-stream/demo.zmbc`.
+ */
+export function resolveMediaUrl(path: string): string {
+  return join(mediaBase(), path);
+}
+
+/** Resolve a post-upload link path against {@link linkBase}. */
+export function resolveLinkUrl(path: string): string {
+  return join(linkBase(), path);
+}

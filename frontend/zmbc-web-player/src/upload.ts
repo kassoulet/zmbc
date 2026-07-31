@@ -9,6 +9,7 @@
  *   window.ZMBC_S3_UPLOAD_URL    — presigned POST endpoint
  *   window.ZMBC_S3_UPLOAD_BUCKET — bucket name for display
  *   window.ZMBC_CDN_BASE_URL     — CDN base URL for watch/studio links
+ *   window.ZMBC_MEDIA_BASE_URL   — media base URL (see `./media-base`)
  */
 
 import { TIMEOUT_S3_PRESIGNED } from "zmbc-web-player-shared/timeouts";
@@ -16,6 +17,7 @@ import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
+import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint } from "./media-base";
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-web-encoder";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
@@ -47,14 +49,6 @@ interface UploadState {
   // ── Pouët state ──
   pouet: PouetSearch;
   appliedPouetId: number | null;
-}
-
-declare global {
-  interface Window {
-    ZMBC_S3_UPLOAD_URL?: string;
-    ZMBC_S3_UPLOAD_BUCKET?: string;
-    ZMBC_CDN_BASE_URL?: string;
-  }
 }
 
 // ── State ──────────────────────────────────────────────────────────────
@@ -228,7 +222,9 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     if (url) {
       navigate(`/studio?url=${encodeURIComponent(url)}`);
     } else if (state.file) {
-      navigate(`/studio?url=${encodeURIComponent("/lowres-stream/" + state.file.name)}`);
+      navigate(
+        `/studio?url=${encodeURIComponent(resolveMediaUrl("/lowres-stream/" + state.file.name))}`,
+      );
     }
   });
   document.getElementById("upload-open-browse")!.addEventListener("click", () => {
@@ -1010,7 +1006,7 @@ async function startUpload(): Promise<void> {
 // ── S3 Upload (Presigned POST) ────────────────────────────────────────
 
 async function uploadToS3(): Promise<void> {
-  const uploadUrl = window.ZMBC_S3_UPLOAD_URL;
+  const uploadUrl = uploadEndpoint();
   if (!uploadUrl) {
     throw new Error("S3 upload URL not configured (ZMBC_S3_UPLOAD_URL)");
   }
@@ -1132,9 +1128,8 @@ async function uploadToS3(): Promise<void> {
 
   // Compute the media URL from the backend's returned objectKey
   // (single source of truth — backend sanitizes the filename for S3)
-  const cdnBase = (window.ZMBC_CDN_BASE_URL || "").replace(/\/+$/, "");
   const objectKey = presignedFields["key"] || `lowres-stream/${sanitizeFilename(state.file!.name)}`;
-  state.mediaUrl = cdnBase ? `${cdnBase}/${objectKey}` : `/${objectKey}`;
+  state.mediaUrl = resolveLinkUrl(`/${objectKey}`);
   console.log("[upload] Media URL:", state.mediaUrl);
 
   // Upload .meta.json after the .zmbc succeeds
@@ -1378,7 +1373,7 @@ function buildMetaPayload(): Record<string, unknown> {
 
 /** Upload .meta.json sidecar to S3 alongside the .zmbc file. */
 async function uploadMetaSidecar(): Promise<void> {
-  const uploadUrl = window.ZMBC_S3_UPLOAD_URL;
+  const uploadUrl = uploadEndpoint();
   if (!uploadUrl) {
     throw new Error("S3 upload URL not configured");
   }

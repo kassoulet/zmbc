@@ -34,6 +34,7 @@
  */
 
 import { TIMEOUT_CATALOG } from "zmbc-web-player-shared/timeouts";
+import { mediaBase } from "./media-base";
 
 /** Current manifest wire version. */
 export const MANIFEST_VERSION = 1;
@@ -99,17 +100,25 @@ export interface Manifest {
 /**
  * Load a manifest JSON file.
  *
- * @param url Manifest URL (defaults to `./manifest.json`).
+ * @param url Manifest URL. Defaults to the media base (see `./media-base`) —
+ *            i.e. `./manifest.json` for same-origin deployments.
  * @throws If the manifest cannot be fetched or its version is unsupported.
  */
 export async function loadManifest(url?: string): Promise<Manifest> {
-  // When served from a subdirectory (e.g., /player/), resolve manifest from
-  // the server root so the farm's /manifest.json endpoint is always found.
   if (url === undefined) {
-    const fromRoot = new URL("/manifest.json", window.location.origin);
-    // If we're at /player/something, use root; otherwise use relative.
-    const isSubdir = window.location.pathname.startsWith("/player");
-    url = isSubdir ? fromRoot.href : "./manifest.json";
+    const base = mediaBase();
+    if (base) {
+      // Media lives on another origin (static host + object store): the
+      // manifest comes from there, never from the bundled public/ copy.
+      url = `${base}/manifest.json`;
+    } else {
+      // When served from a subdirectory (e.g., /player/), resolve manifest from
+      // the server root so the farm's /manifest.json endpoint is always found.
+      const fromRoot = new URL("/manifest.json", window.location.origin);
+      // If we're at /player/something, use root; otherwise use relative.
+      const isSubdir = window.location.pathname.startsWith("/player");
+      url = isSubdir ? fromRoot.href : "./manifest.json";
+    }
   }
   const resp = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
   if (!resp.ok) {

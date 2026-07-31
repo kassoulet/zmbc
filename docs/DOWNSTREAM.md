@@ -71,8 +71,9 @@ cp backend/deploy/staging/.env.example .env
 
 | Variable | Required | Default | What it does |
 |---|---|---|---|
-| `MEDIA_BASE_URL` | ⚠️ Yes | — | S3-compatible object store endpoint. Example: `https://s3.us-east-1.amazonaws.com` |
-| `MEDIA_BUCKET` | ⚠️ Yes | `media.lowres.stream` | S3 bucket for serving `.zmbc` files, thumbnails, and `catalog.json` |
+| `ZMBC_MEDIA_BASE_URL` | Static host only | — | Public base URL the browser reads media from, e.g. `https://media.my-site.example`. Leave unset behind a reverse proxy — paths then stay same-origin. See §5.3. |
+| `MEDIA_BASE_URL` | Reverse proxy only | — | S3-compatible object store endpoint for nginx `proxy_pass`. Example: `https://s3.us-east-1.amazonaws.com` |
+| `MEDIA_BUCKET` | Reverse proxy only | `media.lowres.stream` | S3 bucket for serving `.zmbc` files, thumbnails, and `catalog.json` |
 | `S3_REGION` | Yes | `us-east-1` | S3 region for path-style addressing |
 | `S3_ACCESS_KEY` | Yes | — | Write-capable S3 access key (farm uploads, presigned URL backend) |
 | `S3_SECRET_KEY` | Yes | — | Paired secret key |
@@ -80,46 +81,59 @@ cp backend/deploy/staging/.env.example .env
 | `UPLOAD_BUCKET` | No | `upload.lowres.stream` | Bucket for the upload portal's presigned POST flow |
 | `NODE_VERSION` | No | `22` | Node.js version for the Docker build stage |
 
-### 2.2 Web Player Globals (VM-level)
+### 2.2 Web Player Deployment Config
 
-The web player reads these from `window.*` globals. They must be injected
-into the SPA at serve time. The nginx config (`backend/deploy/staging/nginx.conf`) uses
-`envsubst` to template a small inline script into the HTML — add these to
-the `environment` block in `backend/deploy/staging/compose.yaml`:
+| Variable / global | Purpose |
+|---|---|
+| `ZMBC_MEDIA_BASE_URL` | Public base URL the browser reads media from. Empty = same-origin (reverse proxy). |
+| `ZMBC_CDN_BASE_URL` | Base for watch/studio links generated after an upload. Defaults to `ZMBC_MEDIA_BASE_URL`; set it only if links should point somewhere else. |
+| `ZMBC_S3_UPLOAD_URL` | Presigned POST endpoint for the upload portal |
+| `ZMBC_S3_UPLOAD_BUCKET` | Bucket name shown in the upload UI (cosmetic) |
+
+These reach the browser two ways, resolved by
+`frontend/zmbc-web-player/src/media-base.ts`:
+
+**1. Build time (recommended)** — set the env var before `npm run build` and
+Vite bakes it into the bundle:
+
+```bash
+ZMBC_MEDIA_BASE_URL=https://media.my-site.example \
+ZMBC_S3_UPLOAD_URL=https://api.my-site.example/presign \
+  npm run build
+```
+
+**2. Runtime** — assign the matching `window.*` global before the app script
+runs, from a server-side templating step or a `config.js`. A runtime value
+overrides the build-time one, so a single artifact can be promoted across
+environments:
+
+```html
+<script>
+  window.ZMBC_MEDIA_BASE_URL = "https://media.my-site.example";
+  window.ZMBC_S3_UPLOAD_URL = "https://api.my-site.example/presign";
+  window.ZMBC_S3_UPLOAD_BUCKET = "upload.my-site.example";
+</script>
+```
+
+> **Read these through the accessors in `media-base.ts`, never as
+> `window.ZMBC_FOO` directly.** Vite's `define` performs a text substitution:
+> a direct read gets replaced with the build-time literal at compile time, so
+> the runtime global is never consulted and mechanism 2 silently does nothing.
+> The accessors exist to check `window.*` first and fall back to the baked-in
+> value.
+
+For the Docker/nginx path, pass them through the `environment` block in
+`backend/deploy/staging/compose.yaml` so they are present for the build stage:
 
 ```yaml
 # compose.yaml
 services:
   web:
     environment:
+      ZMBC_MEDIA_BASE_URL: "${ZMBC_MEDIA_BASE_URL}"
       ZMBC_S3_UPLOAD_URL: "${ZMBC_S3_UPLOAD_URL}"
-      ZMBC_CDN_BASE_URL: "${ZMBC_CDN_BASE_URL:-https://s3.amazonaws.com/media.my-site.example}"
       ZMBC_S3_UPLOAD_BUCKET: "${ZMBC_S3_UPLOAD_BUCKET:-upload.my-site.example}"
 ```
-
-Then in your `.env`:
-```bash
-ZMBC_S3_UPLOAD_URL=https://s3.amazonaws.com/upload.my-site.example
-ZMBC_CDN_BASE_URL=https://s3.amazonaws.com/media.my-site.example
-ZMBC_S3_UPLOAD_BUCKET=upload.my-site.example
-```
-
-For manual/non-Docker deploys, inject them via a server-side templating
-step or a `config.js` file:
-
-```html
-<script>
-  window.ZMBC_S3_UPLOAD_URL = "https://s3.amazonaws.com/upload.my-site.example";
-  window.ZMBC_CDN_BASE_URL = "https://s3.amazonaws.com/media.my-site.example";
-  window.ZMBC_S3_UPLOAD_BUCKET = "upload.my-site.example";
-</script>
-```
-
-| Global | Purpose |
-|---|---|
-| `window.ZMBC_S3_UPLOAD_URL` | Presigned POST endpoint for the upload portal |
-| `window.ZMBC_S3_UPLOAD_BUCKET` | Bucket name shown in the upload UI |
-| `window.ZMBC_CDN_BASE_URL` | CDN base URL for watch/studio links after upload |
 
 ### 2.3 Encode Farm Variables
 
@@ -244,12 +258,22 @@ Both buckets need CORS headers. Example for AWS S3:
       "AllowedOrigins": ["https://my-site.example"],
       "AllowedMethods": ["GET", "HEAD", "POST"],
       "AllowedHeaders": ["*"],
-      "ExposeHeaders": ["Content-Range"],
+      "ExposeHeaders": ["Content-Range", "Content-Length", "Accept-Ranges"],
       "MaxAgeSeconds": 3600
     }
   ]
 }
 ```
+
+> ⚠️ **`ExposeHeaders` matters for seeking.** The player streams `.zmbc` files
+> with Range requests. On a cross-origin bucket (the static-host topology in
+> §5.3) the browser hides every response header from JavaScript unless it is
+> listed here, so an incomplete list produces a site that loads and plays from
+> the start but cannot seek — with no console error to explain why. All three
+> of `Content-Range`, `Content-Length` and `Accept-Ranges` are required.
+>
+> This does not apply when the SPA is served behind a reverse proxy (§5.1/§5.2),
+> because media is then same-origin and CORS is not involved at all.
 
 ### 4.3 Bucket Policy (Public Read)
 
@@ -287,7 +311,34 @@ lifecycle rule:
 </LifecycleConfiguration>
 ```
 
-### 4.5 Local Dev S3 (RustFS)
+### 4.5 Provider Notes
+
+Any S3-compatible store works. What differs between them is the endpoint form
+and how a bucket is made publicly readable — the §4.3 bucket-policy JSON is an
+AWS mechanism and does not apply everywhere.
+
+| Provider | Endpoint form | Public read |
+|---|---|---|
+| AWS S3 | `https://s3.{region}.amazonaws.com/{bucket}` | Bucket policy (§4.3) |
+| Cloudflare R2 | `https://{account}.r2.cloudflarestorage.com/{bucket}` (S3 API, writes only) | Attach a **public custom domain** to the bucket, or enable the managed `r2.dev` subdomain. R2 has no per-object ACL and ignores §4.3. |
+| MinIO | `https://{host}:9000/{bucket}` | Bucket policy (§4.3) |
+| RustFS (local dev) | `http://localhost:9000/{bucket}` | Open by default |
+
+Two URLs are in play for any provider, and they are not interchangeable:
+
+- the **S3 API endpoint**, used by the farm and the presign relay to *write*
+  (`S3_ENDPOINT_URL`, with access keys);
+- the **public base URL**, used by the browser to *read*
+  (`ZMBC_MEDIA_BASE_URL`, no credentials).
+
+On AWS these can be the same host. On R2 they are always different: the
+`r2.cloudflarestorage.com` endpoint is credentialed and is **not** the URL to
+hand to the browser — use the bucket's custom domain there.
+
+Whatever the provider, set CORS per §4.2 before pointing the SPA at it
+cross-origin.
+
+### 4.6 Local Dev S3 (RustFS)
 
 For local development, `backend/deploy/dev/up.sh` starts a RustFS S3-compatible
 server with the correct bucket layout automatically:
@@ -303,6 +354,20 @@ This creates `media.lowres.stream` and `upload.lowres.stream` buckets on
 ---
 
 ## 5. Deployment
+
+There are two supported topologies. Both are first-class; pick based on whether
+you want to run a server.
+
+| | **Reverse proxy** (§5.1–5.2) | **Static host** (§5.3) |
+|---|---|---|
+| SPA served by | nginx / Caddy container | Cloudflare Pages, Vercel, Netlify, S3 website hosting… |
+| Media reaches the browser | proxied through the same origin | directly from the object store, cross-origin |
+| Media base URL | unset (paths stay relative) | `ZMBC_MEDIA_BASE_URL` → the bucket's public URL |
+| Bucket CORS | not involved | **required**, including `ExposeHeaders` (§4.2) |
+| You operate | a server, TLS certs, the proxy config | nothing |
+
+The SPA itself is identical in both cases — the only difference is whether
+`ZMBC_MEDIA_BASE_URL` is set. See `frontend/zmbc-web-player/src/media-base.ts`.
 
 ### 5.1 Docker Compose (Production)
 
@@ -334,23 +399,76 @@ The nginx config (`backend/deploy/staging/nginx.conf`) serves:
 
 Update the `proxy_pass` URLs to point to your S3 endpoint.
 
-### 5.3 Manual Deploy (No Docker)
+### 5.3 Static Host + Object Store (No Server)
+
+The SPA is a plain static bundle and the player streams `.zmbc` files straight
+from the object store with Range requests, so no proxy is needed. This is how
+the upstream `lowres.stream` instance runs: **Cloudflare Pages** for the bundle,
+**Cloudflare R2** for the media.
 
 ```bash
-# Build the web player
+# 1. Point the SPA at the bucket's PUBLIC base URL (not the S3 API endpoint —
+#    see §4.5). This is baked into the bundle at build time.
+export ZMBC_MEDIA_BASE_URL=https://media.my-site.example
+
+# 2. Optional: the upload portal (#/upload) needs a presign endpoint
+export ZMBC_S3_UPLOAD_URL=https://api.my-site.example/presign
+
+# 3. Build
 cd frontend/zmbc-web-player
-npm run build       # outputs to dist/
+npm run build:wasm && npm run build:wasm-encoder
+npm run build            # outputs to dist/
 
-# Serve with any static file server
-npx serve dist/ -l 8080
-
-# Or deploy to Cloudflare Pages, Vercel, Netlify, S3 static hosting...
+# 4. Publish dist/ anywhere
+npx wrangler pages deploy dist --project-name=my-site   # Cloudflare Pages
+# or: npx vercel deploy --prod dist
+# or: npx netlify deploy --prod --dir dist
+# or: aws s3 sync dist/ s3://my-site.example/
 ```
 
-For the media proxy (Range request support), you'll need either:
-- Direct S3 URLs (configure `MEDIA_BASE_URL` to the bucket endpoint)
-- A CDN that supports Range requests (CloudFront, bunny.net, etc.)
-- A reverse proxy (nginx, Caddy) configured per `backend/deploy/staging/nginx.conf`
+Prerequisites on the bucket:
+
+- CORS allowing your site's origin, **with the `ExposeHeaders` list from
+  §4.2** — omit it and seeking breaks silently.
+- Public read, by whatever mechanism the provider offers (§4.5). On R2 that
+  means attaching a custom domain to the bucket.
+
+> ⚠️ **Set `ZMBC_MEDIA_BASE_URL`, or the site will look fine and serve the wrong
+> content.** `frontend/zmbc-web-player/public/manifest.json` is a placeholder
+> that ships in `dist/`. With no media base configured the SPA falls back to
+> same-origin paths, loads that placeholder from the static host, and shows an
+> empty or stale catalog with no error. The deploy workflow in
+> `.github/workflows/deploy-web-player.yml` fails the build rather than let this
+> ship.
+
+Routing needs no configuration: the app uses hash routes (`#/watch?url=…`), so
+there are no server-side rewrite rules to add. Security headers come from
+`frontend/zmbc-web-player/public/_headers` on hosts that read that file
+(Pages, Netlify); configure the equivalent elsewhere.
+
+#### Continuous deployment
+
+`.github/workflows/deploy-web-player.yml` builds the WASM decoder + encoder,
+builds the bundle, and publishes it. It is skipped unless the repository
+defines a `PAGES_PROJECT` variable, so forks never deploy by accident. The
+workflow header lists the variables and secrets it expects. Only its final
+step is host-specific — replace it to deploy somewhere other than Pages.
+
+### 5.4 Manual Deploy (No Docker, Same-Origin)
+
+To serve the bundle and the media from one origin without containers, leave
+`ZMBC_MEDIA_BASE_URL` unset and put a proxy in front:
+
+```bash
+cd frontend/zmbc-web-player
+npm run build       # outputs to dist/
+npx serve dist/ -l 8080
+```
+
+You then need something to answer `/manifest.json` and `/lowres-stream/*` with
+Range support — a reverse proxy configured per
+`backend/deploy/staging/nginx.conf`, or a CDN that forwards Range requests
+(CloudFront, bunny.net, etc.).
 
 ---
 
@@ -460,7 +578,10 @@ script using `s3 ls --recursive`.
 
 | Symptom | Likely Cause | Fix |
 |---|---|---|
-| Web player shows "Range-request streaming is not available" | S3/nginx missing `Accept-Ranges: bytes` header | Check CORS exposes `Content-Range`; verify nginx/cloudfront config |
+| Web player shows "Range-request streaming is not available" | S3/nginx missing `Accept-Ranges: bytes` header | Check CORS exposes `Content-Range`, `Content-Length` **and** `Accept-Ranges` (§4.2); verify nginx/cloudfront config |
+| Playback starts but seeking does nothing, no console error | Cross-origin bucket CORS omits `ExposeHeaders` — the browser hides the Range response headers from JS | Add all three headers from §4.2 |
+| Browse grid shows stale or placeholder content on a static host | `ZMBC_MEDIA_BASE_URL` unset, so the bundled `public/manifest.json` placeholder is served instead of the real catalog | Set it at build time (§5.3) |
+| `window.ZMBC_*` set in a `<script>` has no effect | Reading the global directly instead of via `media-base.ts` — Vite's `define` folded the read to the build-time literal | Use the `media-base.ts` accessors (§2.2) |
 | Upload fails with 403 | Presigned URL expired or S3 credentials wrong | Check `S3_ACCESS_KEY`/`S3_SECRET_KEY`; reduce clock skew |
 | "No footer index found" | `.zmbc` file encoded without `--footer-index` (default off?) | Re-encode with `--footer-index` (it's the default) |
 | Browse grid empty | `catalog.json` missing or wrong URL | Verify `MEDIA_BASE_URL` + bucket has `catalog.json` |
@@ -475,7 +596,8 @@ script using `s3 ls --recursive`.
 | Feature | Status | Configuration Needed |
 |---|---|---|
 | Browse grid | ✅ Works | `catalog.json` in media bucket |
-| Watch page (streaming) | ✅ Works | S3 with Range support |
+| Watch page (streaming) | ✅ Works | S3 with Range support; cross-origin also needs the §4.2 `ExposeHeaders` |
+| Static hosting (Pages/Vercel/Netlify/S3) | ✅ Works | `ZMBC_MEDIA_BASE_URL` + bucket CORS (§5.3) |
 | In-browser encoder | ✅ Works | WASM binaries built |
 | Upload portal | ✅ Works | Presigned POST endpoint, S3 bucket |
 | Studio (metadata editor) | ✅ Works | Pouët API (public, no key needed) |
