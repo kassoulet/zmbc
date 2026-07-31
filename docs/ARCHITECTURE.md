@@ -115,7 +115,8 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 > work: `zmbc-core` already builds to wasm32, so a `workers-rs` Worker runs the
 > *same Rust* as `zmbc-inspect` for upload validation and per-GOP thumbnail
 > sheets. That was benchmarked before being adopted — see for the numbers
-> and the two constraints it imposes (`ravif` speed 10, 64-GOP sheet shards).
+> and the two constraints it imposes (WebP lossless rather than AVIF on this
+> path, and 64-GOP sheet shards).
 > Because validation and the catalog write happen in one request, the row is
 > written through in a local transaction: no internal service hop, no
 > regeneration job, nothing to invalidate.
