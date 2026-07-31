@@ -31,6 +31,9 @@ strip event is recorded inline in the §A tier Status: header below.
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-07-31 | | **Generic platform audit — shipped.** See `[current]:` entry in knowledge.md. |
+| 2026-07-31 | | **Per-GOP PAL8 auto-detection — shipped.** Encoder counts unique colours per GOP; re-encodes ≤256-colour GOPs as PAL8 with a luma-sorted palette. Adds `FLAG_PER_GOP_PIXEL_FORMAT` (bit 5), `gop_pixel_format: Option<u8>` on `GopBlock`, header flags back-patch in `footer_tracker.rs`. Gated behind `--no-per-gop-pal8-detect` (default on). |
+| 2026-07-31 | | **Write metadata into the .zmbc META chunk — shipped.** CLI `pack --meta KEY=VALUE` writes a META chunk after the header. WASM encoder: `metadata_json` param on `encode_avi` / `encode_avi_with_progress`. WASM decoder: `parse_metadata_json` exported for upload portal prefill. Farm: `_stamp_zmbc_meta_chunk()` stamps Pouët const fields via `tags set` after encode (non-blocking, `asyncio.to_thread`). |
 | 2026-07-31 | /| **API consolidated onto one Cloudflare Worker (`workers-rs`); thumbnail sheets encode as WebP lossy q75, falling back to indexed PNG8 when smaller** — supersedes the two-API split recorded below, same day. The split assumed thumbnailing could not fit a Worker; benchmarked over 17 captures (13 sheets / 468 keyframe cells production-shaped, 70 sheets / 3,968 cells deep-sampled) and disproved. Chosen strategy is **0.42× / 0.39× the size of WebP-lossless-everywhere at 53-81 ms/sheet**; PNG8 wins 7/13 and 46/70 sheets, so it is the common case rather than an edge case. Quality was verified by eye on rendered samples across all three pixel formats: no visible difference between q75 and q90 at half the bytes. AVIF was rejected despite better truecolour compression (Xrgb8888 0.45×, Rgb565 0.31× vs lossless) because it costs ~1 s/sheet and lossy WebP q75 beats it on both axes (0.58× size, ~10× faster); AVIF quality is also free of charge on speed (q40 and q85 both ~0.97 s), so it cannot be tuned into range. Lossy on palettised content is counterproductive — VP8's YUV420 chroma subsampling floors the error regardless of quality (mean Δ 5.66 at q50 → 4.14 at q90 on `1337-m1`) and is bigger than lossless there — which the PNG8 branch covers. `gamut-webp` supplies both modes in one pure-Rust wasm32 crate at 0.04 MB gzip, vs `ravif` 0.26 MB. 64-cell sharding stays, justified by the 245 MB grid buffer at 500 MB uploads rather than the encoder. Pre-ship gate: `gamut-webp` is v0.3.0 — samples decoded clean under libwebp, but a full conformance + browser-decode run is required. |
 | 2026-07-31 | /| **Data layer: Upstash Redis → Cloudflare D1 (planning change, nothing was implemented)** — the planned catalog + social store moves to serverless SQLite, consolidating the stack on Cloudflare alongside Pages and R2. Key consequence: **D1 has no browser-safe credential**, so the item 5 design that embedded a read-only Redis token in the SPA is gone — a Cloudflare Worker with a D1 binding becomes the sole database client and the only data API, while Cloud Run keeps presign and the decode-heavy validation. Catalog freshness switches from pub/sub + regeneration to **write-through**: the server-side check inserts the row transactionally on a valid verdict, so the catalog is never stale, is idempotent on `object_key`, and has no rewrite race. Redis' free TTL is replaced by explicit expiry columns on `watching`/`rate_limits` plus a housekeeping cron (correctness lives in the `WHERE` clause). Trending stops being a maintained sorted set and becomes a join. Static `manifest.json` remains fully supported for forks that run no Worker. |
 | 2026-07-31 | | **Static-host deployment — configurable media base URL** — the SPA reached media only through same-origin paths that nginx `proxy_pass`ed, hard-wiring a reverse proxy into every deployment. New `frontend/zmbc-web-player/src/media-base.ts` resolves media against `ZMBC_MEDIA_BASE_URL` (runtime `window.*` first, build-time `define` fallback); empty = same-origin, so the proxy topology is byte-for-byte unchanged. `loadManifest()`, the upload portal and the studio go through it. Added `.github/workflows/deploy-web-player.yml` (opt-in on `PAGES_PROJECT`, fails when the media base is empty — otherwise the bundled `public/manifest.json` placeholder silently shadows the real catalog) and `public/_headers` mirroring the nginx security headers. Fixed two latent bugs: Vite's `define` was keyed on `window.ZMBC_*`, folding every read to the build-time literal and making the documented runtime-injection path (and the studio E2E's upload-URL stub) a no-op; and the documented CORS `ExposeHeaders` list omitted `Content-Length`/`Accept-Ranges`, which breaks cross-origin seeking with no console error. 21 unit tests added; docs updated across `DOWNSTREAM.md` §2.2/§4.2/§4.5/§5.3 and `ARCHITECTURE.md` §4. |
@@ -94,7 +97,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 16 active open + 1 deferred post-1.0
+**Status:** 13 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -1011,7 +1014,7 @@ update. Simple config change, no code.
 
 ### Per-GOP pixel format — auto-detect PAL8 when colors ≤ 256, or encode & pick smaller
 
-**Status:** [~] format changes landed, encoder auto-detection pending — Priority: Medium
+**Status:** [x] closed — Priority: Medium — Format changes + encoder auto-detection shipped 2026-07-31 (commit `9405f10`). See Recently Landed.
 
 When encoding a GOP, automatically choose the optimal pixel format per GOP
 based on color complexity. Two approaches, implementable independently:
@@ -1206,7 +1209,7 @@ widget (~4-6h) and tests (~4-6h).
 
 ### Write metadata into the .zmbc META chunk — file-level traceability, read-on-upload
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] closed — Priority: Medium — Shipped 2026-07-31 (commit `9405f10`). See Recently Landed.
 
 Write constant (immutable) metadata into the `.zmbc` file's own `"META"`
 chunk at transcode/import time so each video file carries its provenance
