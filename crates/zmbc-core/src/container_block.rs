@@ -77,6 +77,10 @@ impl ContainerBlock {
 /// `block_index` is passed through to [`read_gop_block`] so CRC mismatches
 /// can be reported against the right unit number.
 ///
+/// `expect_per_gop_pixel_format` is forwarded to [`read_gop_block`] —
+/// callers source it from the owning file's
+/// `HeaderFlags::has_per_gop_pixel_format()`.
+///
 /// `expect_time_audio` is forwarded to [`read_gop_block`] — callers source
 /// it from the owning file's `HeaderFlags::has_per_gop_time_audio_block()`.
 ///
@@ -84,6 +88,7 @@ impl ContainerBlock {
 pub fn read_container_block<R: Read + Seek>(
     mut source: R,
     block_index: u64,
+    expect_per_gop_pixel_format: bool,
     expect_time_audio: bool,
 ) -> Result<Option<ContainerBlock>, ZmbzError> {
     // Peek one byte to detect clean EOF.
@@ -96,7 +101,12 @@ pub fn read_container_block<R: Read + Seek>(
     source.seek(SeekFrom::Current(-1))?;
 
     // GOP block path.
-    let gop = read_gop_block(source, block_index, expect_time_audio)?;
+    let gop = read_gop_block(
+        source,
+        block_index,
+        expect_per_gop_pixel_format,
+        expect_time_audio,
+    )?;
     Ok(gop.map(ContainerBlock::Gop))
 }
 
@@ -124,7 +134,7 @@ mod tests {
     fn reads_o9b_gop_block_layout() {
         let buf = write_gop_block_fixture();
         let mut cursor = Cursor::new(&buf);
-        let block = read_container_block(&mut cursor, 0, false)
+        let block = read_container_block(&mut cursor, 0, false, false)
             .unwrap()
             .expect("non-empty");
         match &block {
@@ -136,14 +146,14 @@ mod tests {
                 assert_eq!(g.audio.gop_audio_payload, Vec::<u8>::new());
             }
         }
-        let eof = read_container_block(&mut cursor, 1, false).unwrap();
+        let eof = read_container_block(&mut cursor, 1, false, false).unwrap();
         assert!(eof.is_none());
     }
 
     #[test]
     fn empty_stream_returns_none() {
         let mut cursor = Cursor::new(&[][..]);
-        let result = read_container_block(&mut cursor, 0, false).unwrap();
+        let result = read_container_block(&mut cursor, 0, false, false).unwrap();
         assert!(result.is_none());
     }
 }

@@ -24,18 +24,22 @@
 //! Integrity of the entire GOP block is provided by the `"GOP\0"` fourcc
 //! chunk wrapper's CRC-32C — no internal CRC field.
 //!
-//! ## §6.35 extended lead-in (43 bytes total) — optional
+//! ## extended lead-in (29 bytes) — optional per-GOP pixel format
 //!
-//! Immediately after the 28-byte lead-in above, an **optional** 15-byte
-//! [`GopTimeAudio`] block (`gop_framerate_num`/`gop_framerate_den`/
-//! `gop_audio_codec`/`gop_audio_channels`/`gop_audio_sample_rate`/
-//! `gop_audio_bits_per_sample`) is present iff the owning file's
-//! `HeaderFlags::has_per_gop_time_audio_block()` is true (i.e. either
-//! `FLAG_PER_GOP_FRAMERATE` or `FLAG_PER_GOP_AUDIO` is set). This is
-//! unrelated to §6.34's `gop_width`/`gop_height`/`gop_par` above, which
-//! are unconditional. See [`GopTimeAudio`] for the field-level layout.
-//! Reachable lead-in sizes are exactly **28** (block absent) and **43**
-//! (block present, 28 + 15).
+//! When the owning file's `HeaderFlags::has_per_gop_pixel_format()` is
+//! true, a 1-byte `gop_pixel_format` field follows `gop_par` at offset
+//! `0x1C`. The byte holds a `PixelFormat` value (e.g. `0x08` = PAL8,
+//! `0x10` = RGB565). When the flag is clear, all GOPs use the header's
+//! global `pixel_format` and this byte is absent.
+//!
+//! ## §6.35 extended lead-in (43 bytes total) — optional per-GOP framerate/audio
+//!
+//! After the 28-byte lead-in (and after the optional 
+//! `gop_pixel_format` byte when present), an **optional** 15-byte
+//! [`GopTimeAudio`] block is present iff
+//! `HeaderFlags::has_per_gop_time_audio_block()` is true.
+//! Reachable lead-in sizes: **28** (neither), **29** (pixel format only),
+//! **43** (time-audio only), **44** (both).
 //!
 //! Followed by `gop_video_compressed` bytes (one zlib/zstd stream
 //! spanning the GOP's keyframe + deltas concatenated uncompressed-
@@ -248,6 +252,13 @@ pub struct GopBlock {
     /// file has neither `HeaderFlags::PER_GOP_FRAMERATE` nor
     /// `PER_GOP_AUDIO` set — see [`GopTimeAudio`].
     pub time_audio: Option<GopTimeAudio>,
+    /// per-GOP pixel format. `None` = inherit from the header's
+    /// global `PixelFormat` (the byte is absent on disk). When the
+    /// owning file's `HeaderFlags::has_per_gop_pixel_format()` is true,
+    /// this carries the `PixelFormat` byte for this GOP's video
+    /// payload; the 1-byte field is written to (and read from) the
+    /// wire at offset `0x1C` (after `gop_par`).
+    pub gop_pixel_format: Option<u8>,
 }
 
 impl GopBlock {
@@ -281,6 +292,7 @@ impl GopBlock {
             gop_height,
             gop_par,
             time_audio: None,
+            gop_pixel_format: None,
         }
     }
 
@@ -293,6 +305,14 @@ impl GopBlock {
         self
     }
 
+    /// Attach per-GOP pixel format (builder-style). `None` (the
+    /// default) means inherit from the header and the byte is absent
+    /// on disk.
+    pub fn with_per_gop_pixel_format(mut self, gop_pixel_format: Option<u8>) -> Self {
+        self.gop_pixel_format = gop_pixel_format;
+        self
+    }
+
     /// True if this block's container-layer keyframe bit is set
     /// (always true per the GOP-atomic contract — every GOPBlock opens a
     /// GOP, and every GOP opens with a keyframe).
@@ -301,8 +321,10 @@ impl GopBlock {
     }
 
     /// Write the block in canonical wire format: 28-byte lead-in,
-    /// optionally followed by the 15-byte §6.35 [`GopTimeAudio`] block
-    /// when present, then `gop_video_payload`, then `gop_audio_payload`.
+    /// optionally followed by the 1-byte `gop_pixel_format` field
+    /// (when [`Self::gop_pixel_format`] is `Some`), optionally followed
+    /// by the 15-byte §6.35 [`GopTimeAudio`] block when present, then
+    /// `gop_video_payload`, then `gop_audio_payload`.
     pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {
         writer.write_u8(self.flags.as_byte())?;
         writer.write_u32::<LittleEndian>(self.video.gop_video_compressed)?;
@@ -314,6 +336,9 @@ impl GopBlock {
         writer.write_u16::<LittleEndian>(self.gop_width)?;
         writer.write_u16::<LittleEndian>(self.gop_height)?;
         writer.write_u8(self.gop_par)?;
+        if let Some(fmt) = self.gop_pixel_format {
+            writer.write_u8(fmt)?;
+        }
         if let Some(ta) = &self.time_audio {
             ta.write(&mut writer)?;
         }
@@ -323,10 +348,12 @@ impl GopBlock {
     }
 
     /// Total on-wire byte length: [`GOP_LEADIN_SIZE`]-byte lead-in +
+    /// optional 1-byte `gop_pixel_format` (when `Some`) +
     /// optional 15-byte §6.35 block + video + audio payloads
     /// (back-to-back, in that order).
     pub fn on_wire_len(&self) -> usize {
         GOP_LEADIN_SIZE
+            + self.gop_pixel_format.map_or(0, |_| 1)
             + self.time_audio.map_or(0, |_| GopTimeAudio::WIRE_LEN)
             + self.video.gop_video_payload.len()
             + self.audio.gop_audio_payload.len()
@@ -346,10 +373,11 @@ impl GopBlock {
 /// clear, surface [`ZmbzError::GopTruncatedLeadIn`] — a caller that
 /// hands us a non-GOPBlock offset is mis-aligned.
 /// 2. **Read the 27-byte remainder of the 28-byte lead-in.**
-/// 2b. **Conditionally read the 15-byte §6.35 [`GopTimeAudio`] block**
-/// when `expect_time_audio` is true (sourced by the caller from
-/// `HeaderFlags::has_per_gop_time_audio_block()` — a `GopBlock` has no
-/// self-describing bit for this, see [`GopTimeAudio`]'s doc comment).
+/// 2b. **Conditionally read the `gop_pixel_format` byte**
+/// when `expect_per_gop_pixel_format` is true (sourced by the caller
+/// from `HeaderFlags::has_per_gop_pixel_format()`).
+/// 2c. **Conditionally read the 15-byte §6.35 [`GopTimeAudio`] block**
+/// when `expect_time_audio` is true.
 /// 3. **Read `gop_video_payload`** — exact read of `gop_video_compressed`
 /// bytes.
 /// 4. **Read `gop_audio_payload`** — exact read of `gop_audio_compressed`
@@ -357,16 +385,10 @@ impl GopBlock {
 ///
 /// `Read + Seek` is required because of step 1's byte push-back. `&[u8]`
 /// via `Cursor<&[u8]>` works.
-///
-/// `expect_time_audio` must match the owning file's `HeaderFlags`
-/// exactly — passing the wrong value against a stream that actually
-/// has (or lacks) the 15-byte block is a misalignment bug. Without an
-/// internal GOP CRC, a wrong flag is not detected at the GOP-parse
-/// level; it surfaces as a chunk CRC mismatch in the wrapper layer
-/// or as garbled frame data.
 pub fn read_gop_block<R: Read + Seek>(
     mut reader: R,
     _gop_index: u64,
+    expect_per_gop_pixel_format: bool,
     expect_time_audio: bool,
 ) -> Result<Option<GopBlock>, ZmbzError> {
     // 1. Probe.
@@ -398,7 +420,16 @@ pub fn read_gop_block<R: Read + Seek>(
     let gop_height = u16::from_le_bytes([rest[24], rest[25]]);
     let gop_par = rest[26];
 
-    // 2b. Conditionally read the 15-byte §6.35 block. Must happen
+    // 2b. Conditionally read the gop_pixel_format byte.
+    let gop_pixel_format = if expect_per_gop_pixel_format {
+        let mut buf = [0u8; 1];
+        reader.read_exact(&mut buf)?;
+        Some(buf[0])
+    } else {
+        None
+    };
+
+    // 2c. Conditionally read the 15-byte §6.35 block. Must happen
     // before the "remaining bytes in stream" bounds check below —
     // that check re-derives the current position via
     // `stream_position()`, so it naturally accounts for these extra
@@ -472,6 +503,7 @@ pub fn read_gop_block<R: Read + Seek>(
         gop_height,
         gop_par,
         time_audio,
+        gop_pixel_format,
     }))
 }
 
@@ -582,7 +614,7 @@ mod tests {
         assert_eq!(buf[0], FrameFlags::KEYFRAME_GOP.as_byte());
 
         // Read back via read_gop_block.
-        let parsed = read_gop_block(Cursor::new(&buf), 0, false)
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false, false)
             .unwrap()
             .expect("non-empty");
         assert_eq!(parsed, block);
@@ -607,7 +639,7 @@ mod tests {
 
         // Without an internal gop_crc32c, the corrupted payload
         // parses successfully. The chunk-level CRC catches this.
-        let parsed = read_gop_block(Cursor::new(&buf), 0, false)
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false, false)
             .unwrap()
             .expect("non-empty");
         // The parsed block has the mutated payload — it's not equal to
@@ -630,7 +662,7 @@ mod tests {
         let mut buf = Vec::new();
         block.write(&mut buf).unwrap();
 
-        let parsed = read_gop_block(Cursor::new(&buf), 0, false)
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false, false)
             .unwrap()
             .expect("non-empty");
         assert_eq!(parsed, block);
@@ -646,7 +678,7 @@ mod tests {
         let mut buf = Vec::new();
         block.write(&mut buf).unwrap();
         assert!(matches!(
-            read_gop_block(Cursor::new(&buf), 0, false),
+            read_gop_block(Cursor::new(&buf), 0, false, false),
             Err(ZmbzError::GopInnerByteRangeInvalid { .. })
         ));
     }
@@ -664,7 +696,7 @@ mod tests {
         buf[1..5].copy_from_slice(&2000000000u32.to_le_bytes());
 
         assert!(matches!(
-            read_gop_block(Cursor::new(&buf), 0, false),
+            read_gop_block(Cursor::new(&buf), 0, false, false),
             Err(ZmbzError::BlockSizeExceedsFile { .. })
         ));
     }
@@ -677,7 +709,7 @@ mod tests {
         let mut buf = Vec::new();
         block.write(&mut buf).unwrap();
         assert!(matches!(
-            read_gop_block(Cursor::new(&buf), 0, false),
+            read_gop_block(Cursor::new(&buf), 0, false, false),
             Err(ZmbzError::GopInnerByteRangeInvalid { .. })
         ));
     }
@@ -685,7 +717,7 @@ mod tests {
     #[test]
     fn gop_block_at_eof_returns_none() {
         // Empty stream at start of read returns Ok(None).
-        let result = read_gop_block(Cursor::new(&[][..]), 0, false);
+        let result = read_gop_block(Cursor::new(&[][..]), 0, false, false);
         assert!(matches!(result, Ok(None)));
     }
 
@@ -693,7 +725,7 @@ mod tests {
     fn gop_block_at_non_keyframe_byte_returns_truncated_lead_in() {
         // A byte with the KEYFRAME bit clear (e.g. 0x00) at the start
         // of the read position surfaces GopTruncatedLeadIn.
-        let result = read_gop_block(Cursor::new(&[0x00u8][..]), 0, false);
+        let result = read_gop_block(Cursor::new(&[0x00u8][..]), 0, false, false);
         assert!(matches!(result, Err(ZmbzError::GopTruncatedLeadIn)));
     }
 
@@ -712,13 +744,14 @@ mod tests {
         );
         assert_eq!(buf.len(), block.on_wire_len());
 
-        let parsed = read_gop_block(Cursor::new(&buf), 0, false)
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false, false)
             .unwrap()
             .expect("non-empty");
         assert_eq!(parsed.gop_width, 123);
         assert_eq!(parsed.gop_height, 456);
         assert_eq!(parsed.gop_par, 7);
         assert_eq!(parsed.time_audio, None);
+        assert_eq!(parsed.gop_pixel_format, None);
     }
 
     fn sample_time_audio() -> GopTimeAudio {
@@ -747,7 +780,7 @@ mod tests {
             GOP_LEADIN_SIZE + GopTimeAudio::WIRE_LEN + block.video.gop_video_payload.len()
         );
 
-        let parsed = read_gop_block(Cursor::new(&buf), 0, true)
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false, true)
             .unwrap()
             .expect("non-empty");
         assert_eq!(parsed, block);
@@ -768,7 +801,7 @@ mod tests {
             GOP_LEADIN_SIZE + block.video.gop_video_payload.len()
         );
 
-        let parsed = read_gop_block(Cursor::new(&buf), 0, false)
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false, false)
             .unwrap()
             .expect("non-empty");
         assert_eq!(parsed, block);
@@ -792,7 +825,7 @@ mod tests {
         // Reading with expect_time_audio=false now succeeds (data is misaligned,
         // but the chunk CRC layer catches this). The parsed block will have
         // garbage gop_width/gop_height etc. from the misaligned byte stream.
-        let result = read_gop_block(Cursor::new(&buf), 0, false);
+        let result = read_gop_block(Cursor::new(&buf), 0, false, false);
         // May succeed (garbage data) or fail with payload-size errors.
         // Just verify it doesn't panic.
         let _ = result;

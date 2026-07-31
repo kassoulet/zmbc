@@ -49,6 +49,9 @@ pub struct EncodeOptions {
     pub zstd_level: i32,
     pub zlib_level: i32,
     pub gop_size: u32,
+    /// metadata entries to write into the META chunk.
+    /// Each entry is a `(key, value)` pair stored as `key=value\0` in the chunk.
+    pub metadata: Vec<(String, String)>,
 }
 
 impl Default for EncodeOptions {
@@ -58,6 +61,7 @@ impl Default for EncodeOptions {
             zstd_level: 19,
             zlib_level: 6,
             gop_size: 256,
+            metadata: Vec::new(),
         }
     }
 }
@@ -278,6 +282,16 @@ pub fn encode_avi(
     let header_content = &header_bytes[4..]; // strip MAGIC
     write_chunk(&mut out, b"ZMBC", header_content)
         .map_err(|e| format!("write header chunk: {e}"))?;
+
+    // write META chunk after header if metadata was provided.
+    if !options.metadata.is_empty() {
+        let meta = zmbc_core::Metadata::from_pairs(&options.metadata);
+        let meta_content = zmbc_core::write_metadata(&meta);
+        if !meta_content.is_empty() {
+            write_chunk(&mut out, b"META", &meta_content)
+                .map_err(|e| format!("write META chunk: {e}"))?;
+        }
+    }
 
     // Re-open reader for the streaming decode+encode pass.
     let (mut reader, _, _) = AviReader::open(Cursor::new(avi_bytes))?;

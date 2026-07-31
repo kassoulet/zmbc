@@ -11,6 +11,7 @@ import { defineConfig, type Plugin } from "vite";
 const SITE_TITLE_DEFAULT = "lowres.stream";
 process.env.VITE_SITE_TITLE = process.env.VITE_SITE_TITLE || SITE_TITLE_DEFAULT;
 const MEDIA_BUCKET = process.env.MEDIA_BUCKET || "media.lowres.stream";
+const OBJECT_KEY_PREFIX = process.env.OBJECT_KEY_PREFIX || "lowres-stream/";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
@@ -148,12 +149,17 @@ export default defineConfig({
         changeOrigin: true,
       },
       // Media files (.zmbc, thumbnails, metadata) go through RustFS (S3).
-      // Rewrite /lowres-stream/* → /media.lowres.stream/lowres-stream/* so the
-      // request hits the correct S3 bucket in the local RustFS instance.
-      "/lowres-stream": {
+      // Rewrite /{prefix}/* → /{MEDIA_BUCKET}/{prefix}/* so the request hits
+      // the correct S3 bucket in the local RustFS instance.
+      // The prefix is configurable via OBJECT_KEY_PREFIX (default "lowres-stream/").
+      [`/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`]: {
         target: "http://localhost:9000",
         changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/lowres-stream/, `/${MEDIA_BUCKET}/lowres-stream`),
+        rewrite: (path) =>
+          path.replace(
+            new RegExp(`^/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`),
+            `/${MEDIA_BUCKET}/${OBJECT_KEY_PREFIX.replace(/\/$/, "")}`,
+          ),
       },
       "/data": {
         target: "http://localhost:9000",

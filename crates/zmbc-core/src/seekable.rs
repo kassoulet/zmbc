@@ -155,6 +155,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             let gop = read_gop_block(
                 &mut std::io::Cursor::new(&payload),
                 idx,
+                self.header.flags.has_per_gop_pixel_format(),
                 self.header.flags.has_per_gop_time_audio_block(),
             )?
             .ok_or(ZmbzError::EmptyFrame)?;
@@ -166,6 +167,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         let result = read_container_block(
             &mut self.source,
             idx,
+            self.header.flags.has_per_gop_pixel_format(),
             self.header.flags.has_per_gop_time_audio_block(),
         );
         match result {
@@ -215,6 +217,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             let gop = read_gop_block(
                 &mut std::io::Cursor::new(&payload),
                 kf_idx as u64,
+                self.header.flags.has_per_gop_pixel_format(),
                 self.header.flags.has_per_gop_time_audio_block(),
             )?
             .ok_or(ZmbzError::EmptyFrame)?;
@@ -231,6 +234,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             let gop = read_gop_block(
                 &mut self.source,
                 kf_idx as u64,
+                self.header.flags.has_per_gop_pixel_format(),
                 self.header.flags.has_per_gop_time_audio_block(),
             )?
             .ok_or(ZmbzError::EmptyFrame)?;
@@ -273,6 +277,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         };
         let n = index.entries.len();
         let expect_time_audio = self.header.flags.has_per_gop_time_audio_block();
+        let expect_pixel_format = self.header.flags.has_per_gop_pixel_format();
         let mut stats = Vec::with_capacity(n);
         for i in 0..n {
             let offset = index.gop_offset(i).expect("i in range of entries.len()");
@@ -287,6 +292,12 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             let audio_compressed =
                 u32::from_le_bytes([lead_in[0x0F], lead_in[0x10], lead_in[0x11], lead_in[0x12]]);
             let frame_count = u16::from_le_bytes([lead_in[0x0D], lead_in[0x0E]]);
+
+            // skip the gop_pixel_format byte when the flag is set,
+            // so GopTimeAudio::read starts at the right offset.
+            if expect_pixel_format {
+                self.source.seek(SeekFrom::Current(1))?;
+            }
 
             let (gop_framerate_num, gop_framerate_den, gop_audio_sample_rate) = if expect_time_audio
             {

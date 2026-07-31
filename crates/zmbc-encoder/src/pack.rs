@@ -186,6 +186,8 @@ pub(crate) fn run_encode_dispatch(
     loose_concat: bool,
     multi_res: bool,
     force_integer_zoom: bool,
+    per_gop_pal8_detect: bool,
+    meta_pairs: &[(String, String)],
 ) -> Result<(), String> {
     let audio_codec = parse_audio_codec(audio_codec_name)?;
     let emit_footer = !no_footer_index;
@@ -238,6 +240,8 @@ pub(crate) fn run_encode_dispatch(
             per_gop_time_audio,
             loose_concat,
             multi_res,
+            per_gop_pal8_detect,
+            meta_pairs,
         )
     } else if let Some(input_path) = input {
         if let Some(rp) = report_path {
@@ -971,8 +975,12 @@ fn write_zmbc_reencode(
         elapsed.as_secs_f64(),
     );
 
-    let actual_count =
-        reconcile_written_frame_count(&mut writer, &mut footer, raw_frames.len() as u32)?;
+    let actual_count = reconcile_written_frame_count(
+        &mut writer,
+        &mut footer,
+        raw_frames.len() as u32,
+        false, // no per-GOP pixel format auto-detection in re-encode path
+    )?;
 
     footer
         .finalize(&mut writer)

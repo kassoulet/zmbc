@@ -27,6 +27,18 @@ use crate::tags::{run_tags_set, run_tags_show};
 use crate::temp::{install_temp_signal_handlers, sweep_orphan_temp_dirs};
 use crate::verify::run_verify;
 
+/// Parse `--meta key=value` CLI args into `Vec<(String, String)>`.
+/// Errors on malformed entries (missing `=`) — consistent with `tags set`.
+fn parse_meta_pairs(raw: &[String]) -> Result<Vec<(String, String)>, String> {
+    raw.iter()
+        .map(|kv| {
+            kv.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .ok_or_else(|| format!("invalid --meta format: '{kv}' (expected KEY=VALUE)"))
+        })
+        .collect()
+}
+
 /// Build a [`ZmbcHeader`] from the common encoding-scoped parameters.
 /// This is the binary-crate wrapper; cross-crate consumers
 /// use `zmbc_encoder::header_factory::build_header` directly.
@@ -119,6 +131,8 @@ fn main() {
             loose_concat,
             multi_res,
             force_integer_zoom,
+            no_per_gop_pal8_detect,
+            meta,
         } => match crate::pack::run_encode_dispatch(
             &from_video,
             from_zmbc.as_deref(),
@@ -149,6 +163,14 @@ fn main() {
             loose_concat,
             multi_res,
             force_integer_zoom,
+            !no_per_gop_pal8_detect, // auto-detection enabled by default
+            &match parse_meta_pairs(&meta) {
+                Ok(pairs) => pairs,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            },
         ) {
             Ok(()) => {}
             Err(e) => {

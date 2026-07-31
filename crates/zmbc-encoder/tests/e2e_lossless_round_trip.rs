@@ -674,6 +674,10 @@ fn run_encoder_pack(
     if per_gop_time_audio {
         cmd.arg("--per-gop-time-audio");
     }
+    // disable per-GOP PAL8 auto-detection for lossless round-trip
+    // tests — auto-detection would re-encode low-colour GOPs as PAL8,
+    // breaking the byte-exact comparison against the source pixel format.
+    cmd.arg("--no-per-gop-pal8-detect");
     cmd.stdin(std::process::Stdio::null());
     let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");
     assert!(

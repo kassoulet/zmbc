@@ -199,6 +199,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 let g = match read_container_block(
                     &mut Cursor::new(&gop_content),
                     block_idx as u64,
+                    header.flags.has_per_gop_pixel_format(),
                     expect_time_audio,
                 ) {
                     Ok(Some(block)) => match block {

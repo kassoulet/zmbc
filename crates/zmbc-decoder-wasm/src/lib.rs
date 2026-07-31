@@ -35,6 +35,17 @@ pub fn start() {
     console_error_panic_hook::set_once();
 }
 
+/// Parse metadata from a `.zmbc` byte buffer and return it as a JSON string.
+/// Returns `null` when no `"META"` chunk is present or parsing fails.
+///
+/// This is a standalone function — no decoder construction required.
+/// Use this in the upload portal to prefill metadata forms from the uploaded
+/// file's own META chunk before the file is stored.
+#[wasm_bindgen]
+pub fn parse_metadata_json(buffer: &[u8]) -> Option<String> {
+    crate::decoder::parse_metadata_json(buffer)
+}
+
 /// Validate a `.zmbc` header buffer (36-byte flat or 44-byte chunked) and
 /// return a [`HeaderInfo`] struct. Returns a JS `Error` on malformed input.
 ///

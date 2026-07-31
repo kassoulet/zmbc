@@ -828,6 +828,84 @@ def _get_zmbc_header_info(filepath: str) -> dict:
         return {}
 
 
+def _stamp_zmbc_meta_chunk(zmbc_path: str, pouet_meta: dict) -> None:
+    """Stamp Pouët const fields into the .zmbc file's META chunk.
+
+    Calls `zmbc-encoder tags set --input <path> --meta key=value ...` to embed
+    constant metadata (title, author, type, platform, pouet_id, etc.) inside the
+    .zmbc file itself so every copy of the file carries its provenance.
+
+    Never stamps runtime state (views, greets, watchers, storage keys).
+    Fails silently — the .meta.json sidecar is the authoritative fallback.
+    """
+    import subprocess
+
+    # Constant fields only — never runtime state.
+    const_fields: dict[str, t.Any] = {}
+    title = pouet_meta.get("title", "").strip()
+    if title:
+        const_fields["title"] = title
+    author = pouet_meta.get("author", "").strip() or (
+        (pouet_meta.get("groups") or [None])[0] or ""
+    ).strip()
+    if author:
+        const_fields["author"] = author
+    pt = pouet_meta.get("type", "").strip()
+    if pt:
+        const_fields["type"] = pt
+    platform = (pouet_meta.get("platforms") or [None])[0]
+    if platform:
+        const_fields["platform"] = str(platform).strip()
+    pid = pouet_meta.get("pouet_id", 0)
+    if pid:
+        const_fields["pouet_id"] = str(pid)
+    rel = pouet_meta.get("release_date", "").strip()
+    if rel:
+        const_fields["release_date"] = rel
+    party = pouet_meta.get("release_party", "").strip()
+    if party:
+        const_fields["release_party"] = party
+    compo = pouet_meta.get("compo", "").strip()
+    if compo:
+        const_fields["compo"] = compo
+    ranked = pouet_meta.get("ranked")
+    if ranked is not None:
+        const_fields["ranked"] = str(ranked)
+    pop = pouet_meta.get("popularity")
+    if pop is not None and pop:
+        const_fields["popularity"] = str(pop)
+    # capture_date: ISO-8601 UTC timestamp so the file records when it was encoded.
+    const_fields["capture_date"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    if not const_fields:
+        return
+
+    # Build tags set command: zmbc-encoder tags set --input <path> --meta k=v ...
+    cmd = ["zmbc-encoder", "tags", "set", "--input", zmbc_path]
+    for k, v in const_fields.items():
+        cmd.extend(["--meta", f"{k}={v}"])
+
+    try:
+        encoder_dir = "/home/gautier/target/release"
+        env = os.environ.copy()
+        env["PATH"] = f"{encoder_dir}:{env.get('PATH', '')}"
+        # Offload the subprocess to a thread so we never block the async event loop.
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        if proc.returncode == 0:
+            print(f"[farm] stamped META chunk on {os.path.basename(zmbc_path)}: {len(const_fields)} field(s)")
+        else:
+            print(f"[farm] tags set failed for {os.path.basename(zmbc_path)} (exit {proc.returncode}): {proc.stderr.strip()[:200]}")
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+        print(f"[farm] tags set skipped for {os.path.basename(zmbc_path)}: {exc}")
+
+
 def _parse_meta_basename(filename: str) -> tuple[Optional[str], Optional[str]]:
     """Given a meta filename like 'astral_001.meta.mkv.json', return ("astral_001.avi", "mkv")."""
     for stage in ("mkv", "zmbc"):
@@ -1121,6 +1199,9 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                         try:
                             if out_path.is_file():
                                 state._write_video_metadata(str(out_path), prod_name)
+                                # stamp Pouët const fields into the .zmbc META chunk.
+                                if job.meta_confirmed:
+                                    _stamp_zmbc_meta_chunk(str(out_path), job.meta_confirmed)
                                 break
                         except OSError:
                             pass
@@ -1667,6 +1748,10 @@ async def concat_worker_loop(
         # (catalog is updated inside write_report_json)
         if group.zmbc_state == "completed":
             state._write_video_metadata(str(output_path), prod_name)
+            # stamp Pouët const fields into the concat .zmbc META chunk.
+            pouet_meta = state._lookup_pouet_meta(prod_name)
+            if pouet_meta:
+                _stamp_zmbc_meta_chunk(str(output_path), pouet_meta)
 
         state.write_report_json(config["data_dir"])
         info.current_job = None

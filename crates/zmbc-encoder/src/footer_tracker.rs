@@ -9,15 +9,24 @@ use zmbc_core::{GopBlock, IndexEntry};
 
 /// Assert `footer.entries.len() == declared` and, if they disagree (should
 /// never happen in the current code but guards against future bugs),
-/// back-patch the on-disk header's `frame_count` field at offset `0x1B`.
+/// back-patch the on-disk header's `frame_count` field at content offset
+/// `0x17` (file offset `0x23`) and, when `has_per_gop_pixel_format` is
+/// true, the flags byte at content offset `0x1B` (file offset `0x27`).
 ///
 /// When the footer tracker was constructed with `emit = false` its
 /// entries vec stays empty — there is nothing to reconcile, and the
 /// header's `frame_count` is always the declared value.
+///
+/// The `has_per_gop_pixel_format` parameter gates a second
+/// back-patch that sets [`zmbc_core::FLAG_PER_GOP_PIXEL_FORMAT`] in the
+/// header's flags byte. Both patches (frame_count + flags) are applied
+/// before a single CRC recomputation so the ZMBC chunk CRC is correct
+/// in one pass.
 pub(crate) fn reconcile_written_frame_count(
     writer: &mut BufWriter<File>,
     footer: &mut FooterIndexTracker,
     declared: u32,
+    has_per_gop_pixel_format: bool,
 ) -> Result<u32, String> {
     use std::io::Seek;
     // Flush any in-flight GOP so the index is in its final state.
@@ -54,9 +63,21 @@ pub(crate) fn reconcile_written_frame_count(
     // so the chunk CRC-32C at file offset 8..11 is now stale. Recompte
     // the CRC from the header content snapshot stored at construction
     // time (frame_count at content offset 0x17), with frame_count patched
-    // to the actual value.
+    // to the actual value and, when `has_per_gop_pixel_format` is true,
+    // the flags byte at content offset 0x1B patched with the
+    // FLAG_PER_GOP_PIXEL_FORMAT bit.
     let mut content = footer.header_content;
     content[0x17..0x1B].copy_from_slice(&actual.to_le_bytes());
+    if has_per_gop_pixel_format {
+        content[0x1B] |= zmbc_core::FLAG_PER_GOP_PIXEL_FORMAT;
+        // Also back-patch the on-disk flags byte at file offset 0x27.
+        writer
+            .seek(std::io::SeekFrom::Start(0x27))
+            .map_err(|e| format!("seek to header flags byte: {e}"))?;
+        writer
+            .write_all(&[content[0x1B]])
+            .map_err(|e| format!("write per-GOP pixel format flag: {e}"))?;
+    }
     let new_crc = crc32c_append(0, &content);
     writer
         .seek(std::io::SeekFrom::Start(8))

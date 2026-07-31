@@ -11,5 +11,5 @@ fuzz_target!(|data: &[u8]| {
     // (rather than hardcoding one value) so corpus mutation exercises
     // both the §6.35-block-present and -absent code paths.
     let expect_time_audio = data.first().is_some_and(|b| b & 0x01 != 0);
-    let _ = read_gop_block(Cursor::new(data), 0, expect_time_audio);
+    let _ = read_gop_block(Cursor::new(data), 0, false, expect_time_audio);
 });

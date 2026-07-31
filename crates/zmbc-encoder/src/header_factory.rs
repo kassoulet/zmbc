@@ -89,6 +89,7 @@ pub fn build_header(
     per_gop_framerate: bool,
     per_gop_audio: bool,
     has_per_gop_variants: bool,
+    has_per_gop_pixel_format: bool,
 ) -> ZmbcHeader {
     let has_audio = audio_codec_has_audio(audio_codec);
     let mut flags = if emit_footer {
@@ -104,6 +105,9 @@ pub fn build_header(
     }
     if has_per_gop_variants {
         flags = flags.with_per_gop_variants(true);
+    }
+    if has_per_gop_pixel_format {
+        flags = flags.with_per_gop_pixel_format(true);
     }
     ZmbcHeader {
         width,

@@ -62,7 +62,7 @@ fn gop_block_with_time_audio_round_trips_at_43_bytes() {
         "lead-in must be 28 (base) + 15 (§6.35 block) = 43 bytes"
     );
 
-    let parsed = read_gop_block(Cursor::new(&wire), 0, true)
+    let parsed = read_gop_block(Cursor::new(&wire), 0, false, true)
         .expect("read_gop_block should succeed")
         .expect("should return Some, not None");
     assert_eq!(parsed, block, "full GopBlock must round-trip byte-exact");
@@ -85,7 +85,7 @@ fn gop_block_without_time_audio_round_trips_at_28_bytes() {
         "lead-in must be 28 bytes when time_audio is absent"
     );
 
-    let parsed = read_gop_block(Cursor::new(&wire), 0, false)
+    let parsed = read_gop_block(Cursor::new(&wire), 0, false, false)
         .expect("read_gop_block should succeed")
         .expect("should return Some, not None");
     assert_eq!(parsed, block);

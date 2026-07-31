@@ -8,6 +8,7 @@ Batch shell scripts for working with the ZMBC pipeline.
 |---|---|
 | `zmbc-encode.sh` | Batch-encode `.mkv` → `.zmbc` with GOP/Opus variants in parallel |
 | `zmbc-concat.sh` | Concatenate multi-file captures into one `.zmbc` (probes + groups by spec) |
+| `clear.sh` | Remove local dev junk (`node_modules`, `.venv`, `target/`, wasm `pkg*`, caches; `--data` for farm/benchmark data) |
 
 ## CI / dev
 

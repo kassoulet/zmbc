@@ -33,6 +33,9 @@ impl CompressionMode {
 /// - `compression_mode`: 0 = Zlib, 1 = Zstd.
 /// - `zstd_level`: Zstd compression level (1–22). Ignored for Zlib. 0 = default (19).
 /// - `gop_size`: Number of frames per GOP. 0 = default (256).
+/// - `metadata_json`: Optional JSON string of metadata key-value pairs
+///   to write into the .zmbc META chunk. Example:
+///   `{"title":"My Demo","author":"Alice"}`. Pass `null` or omit for no metadata.
 ///
 /// Returns the complete .zmbc file bytes.
 #[wasm_bindgen]
@@ -41,8 +44,16 @@ pub fn encode_avi(
     compression_mode: u8,
     zstd_level: i32,
     gop_size: u32,
+    metadata_json: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
-    encode_avi_impl(avi_bytes, compression_mode, zstd_level, gop_size, None)
+    encode_avi_impl(
+        avi_bytes,
+        compression_mode,
+        zstd_level,
+        gop_size,
+        None,
+        metadata_json,
+    )
 }
 
 /// Encode an AVI file with per-GOP progress reporting.
@@ -57,6 +68,7 @@ pub fn encode_avi_with_progress(
     zstd_level: i32,
     gop_size: u32,
     progress_callback: js_sys::Function,
+    metadata_json: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
     encode_avi_impl(
         avi_bytes,
@@ -64,7 +76,28 @@ pub fn encode_avi_with_progress(
         zstd_level,
         gop_size,
         Some(progress_callback),
+        metadata_json,
     )
+}
+
+/// Parse a JSON object of string→string into a Vec of (key, value) pairs.
+/// Non-string values (numbers, booleans) are converted to their string
+/// representation so they fit the META chunk's `key=value\0` format.
+fn parse_metadata_from_json(json: &str) -> Result<Vec<(String, String)>, JsValue> {
+    let parsed: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| JsValue::from_str(&format!("metadata JSON: {e}")))?;
+    let obj = parsed.as_object().ok_or_else(|| {
+        JsValue::from_str("metadata JSON must be an object of string→string pairs")
+    })?;
+    let mut pairs = Vec::with_capacity(obj.len());
+    for (k, v) in obj {
+        let val_str = match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        pairs.push((k.clone(), val_str));
+    }
+    Ok(pairs)
 }
 
 fn encode_avi_impl(
@@ -73,6 +106,7 @@ fn encode_avi_impl(
     zstd_level: i32,
     gop_size: u32,
     progress_callback: Option<js_sys::Function>,
+    metadata_json: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
     let compression = match compression_mode {
         0 => zmbc_core::CompressionType::Zlib,
@@ -84,12 +118,19 @@ fn encode_avi_impl(
         }
     };
 
+    // parse metadata JSON into key-value pairs.
+    let metadata = match metadata_json {
+        Some(ref json) if !json.is_empty() => parse_metadata_from_json(json)?,
+        _ => Vec::new(),
+    };
+
     let gop_size = if gop_size == 0 { 256 } else { gop_size };
     let options = encoder::EncodeOptions {
         compression,
         zstd_level,
         zlib_level: 6,
         gop_size,
+        metadata,
     };
 
     // Wrap the optional JS callback into a Rust closure.

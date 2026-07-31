@@ -117,6 +117,7 @@ impl<R: Read + Seek> ZmbcReader<R> {
         let block = read_container_block(
             &mut self.source,
             idx,
+            self.header.flags.has_per_gop_pixel_format(),
             self.header.flags.has_per_gop_time_audio_block(),
         )?;
         if let Some(ref b) = block {
@@ -150,6 +151,7 @@ impl<R: Read + Seek> ZmbcReader<R> {
                     let gop = read_gop_block(
                         &mut std::io::Cursor::new(&payload),
                         idx,
+                        self.header.flags.has_per_gop_pixel_format(),
                         self.header.flags.has_per_gop_time_audio_block(),
                     )?
                     .ok_or(ZmbzError::EmptyFrame)?;

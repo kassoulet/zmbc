@@ -160,6 +160,7 @@ fn run_encoder_pack_opus(fixture: &Path, out: &Path, mode: u8, opus_bitrate: u32
     }
     cmd.args(["--audio-codec", "opus"])
         .args(["--opus-bitrate", &opus_bitrate.to_string()]);
+    cmd.arg("--no-per-gop-pal8-detect");
     cmd.stdin(std::process::Stdio::null());
     let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");
     assert!(

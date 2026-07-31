@@ -122,6 +122,7 @@ fn block_payload_from_bytes(bytes: &[u8]) -> &[u8] {
 fn read_next_data_block<R: Read + std::io::Seek>(
     cursor: &mut R,
     current_frame: u32,
+    expect_per_gop_pixel_format: bool,
     expect_time_audio: bool,
     is_chunked: bool,
 ) -> Result<Option<zmbc_core::ContainerBlock>, JsValue> {
@@ -129,6 +130,7 @@ fn read_next_data_block<R: Read + std::io::Seek>(
         return zmbc_core::read_container_block(
             &mut *cursor,
             current_frame as u64,
+            expect_per_gop_pixel_format,
             expect_time_audio,
         )
         .map_err(|e| e.to_string().into());
@@ -144,6 +146,7 @@ fn read_next_data_block<R: Read + std::io::Seek>(
                 return zmbc_core::read_container_block(
                     &mut Cursor::new(payload),
                     current_frame as u64,
+                    expect_per_gop_pixel_format,
                     expect_time_audio,
                 )
                 .map_err(|e| e.to_string().into());
@@ -374,6 +377,7 @@ impl ZmbcWasmDecoder {
         let block = zmbc_core::read_container_block(
             &mut cursor,
             next_frame as u64,
+            self.header.flags.has_per_gop_pixel_format(),
             self.header.flags.has_per_gop_time_audio_block(),
         )
         .map_err(|e| e.to_string())?
@@ -579,6 +583,7 @@ impl ZmbcWasmDecoder {
             let block = read_next_data_block(
                 &mut cursor,
                 current_frame,
+                self.header.flags.has_per_gop_pixel_format(),
                 self.header.flags.has_per_gop_time_audio_block(),
                 is_chunked,
             )?
@@ -704,6 +709,7 @@ impl ZmbcWasmDecoder {
             let block = zmbc_core::read_container_block(
                 &mut cursor,
                 current_frame as u64,
+                self.header.flags.has_per_gop_pixel_format(),
                 self.header.flags.has_per_gop_time_audio_block(),
             )
             .map_err(|e| e.to_string())?
@@ -811,7 +817,14 @@ pub(crate) fn parse_index_entries(buffer: &[u8]) -> Vec<zmbc_core::IndexEntry> {
 /// scan for a `"META"` fourcc chunk in the buffer. With the
 /// fourcc-chunked container, metadata is self-describing — no header
 /// field needed.
-pub(crate) fn parse_metadata_json(buffer: &[u8]) -> Option<String> {
+/// Parse metadata from the .zmbc buffer (if present) and serialize to a JSON
+/// string suitable for JS consumption. Returns `None` when no metadata block
+/// exists or parsing fails.
+///
+/// scan for a `"META"` fourcc chunk in the buffer. With the
+/// fourcc-chunked container, metadata is self-describing — no header
+/// field needed.
+pub fn parse_metadata_json(buffer: &[u8]) -> Option<String> {
     let mut cursor = Cursor::new(buffer);
 
     // Read the ZMBC header chunk first.

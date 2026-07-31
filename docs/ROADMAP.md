@@ -1011,43 +1011,26 @@ update. Simple config change, no code.
 
 ### Per-GOP pixel format — auto-detect PAL8 when colors ≤ 256, or encode & pick smaller
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [~] format changes landed, encoder auto-detection pending — Priority: Medium
 
 When encoding a GOP, automatically choose the optimal pixel format per GOP
 based on color complexity. Two approaches, implementable independently:
 
-**Approach A — threshold-based (simpler):**
+**Format change (done):** `FLAG_PER_GOP_PIXEL_FORMAT` (bit 5, 0x20) added
+with `HeaderFlags::has_per_gop_pixel_format()` / `with_per_gop_pixel_format()`.
+GOP lead-in carries optional 1-byte `gop_pixel_format` after `gop_par` gated
+by the flag. `GopBlock::gop_pixel_format: Option<u8>`. `read_gop_block` /
+`read_container_block` threaded with `expect_per_gop_pixel_format`. All
+callers updated. `gop_stats()` handles the byte correctly.
+
+**Approach A — threshold-based (simpler, not yet implemented):**
 Count unique colors in each GOP's frame data. If ≤ 256, encode the GOP as
 PAL8 (8-bit paletted, 1 Bpp + 768-byte palette). Otherwise use the original
 RGB format (RGB555/RGB565/RGB888/XRGB8888).
 
 **Approach B — encode-and-compare (more thorough):**
 Encode the GOP in both the original pixel format AND PAL8, then pick
-whichever produces a smaller compressed payload. This catches edge cases
-where PAL8 is larger (e.g., high-frequency dithering that quantizes poorly)
-or where PAL8 is tiny (solid-color demoscene captions/text screens).
-
-**Format impact:**
-Currently, `PixelFormat` is global in the 36-byte header (§3.1 byte `0x0A`).
-Per-GOP pixel format switching requires a per-GOP pixel format byte. Two
-options:
-
-1. **Optional `gop_pixel_format` byte** — add a 1-byte field gated by a new
-   `HeaderFlags` bit (e.g., bit 5). When absent → all GOPs use header's
-   global pixel format. When present → each GOP's lead-in carries an extra
-   byte at the end declaring its own format. Minimal wire-format change,
-   backward compatible (old decoders see the flag bit zero and use the
-   header value).
-
-2. **Per-GOP format by header-level flag** — keep pixel format global in
-   the header; the encoder sets it to `PAL8` only if *every* GOP in the
-   file has ≤ 256 colors. Simpler but less flexible (can't mix PAL8 and
-   RGB GOPs in a single file).
-
-Both approaches reuse the existing PAL8 encoder path (`quantize_rgba_to_pal8`
-in `zmbc-encoder/src/pack.rs`), luma-sort palette logic (`sort_palette_by_luma`
-in `zmbc-core/src/encode.rs`), and the ffmpeg `palettegen`/`paletteuse`
-pipeline already wired up in `zmbc-encoder/src/streaming.rs`.
+whichever produces a smaller compressed payload.
 
 **Implementation sketch:**
 
@@ -1093,14 +1076,12 @@ documentation.
 
 ### Generic platform audit — decouple repo from lowres.stream
 
-**Status:** [ ] open — Priority: Medium — Items 1a-1e ✅, Item 4 ✅, Items 2&5 partially done.
+**Status:** [x] closed — Priority: Medium — Items 1-4 ✅, Item 5 ✅. Completed 2026-07-31.
 
 This repo should be a **generic ZMBC video platform** — a reusable toolkit
 that any project can fork or vendor to build their own `.zmbc` streaming
 site. `lowres.stream` is one downstream deployment, not the identity of the
-repo. Most of the documentation and code currently assumes `lowres.stream`
-is the only consumer; this item audits and refactors everything to make
-the separation explicit.
+repo.
 
 **Progress:**
 
@@ -1113,29 +1094,20 @@ the separation explicit.
    1e. `knowledge.md` — intro rewritten as generic platform (`b298e7e`).
 
 2. **Configurability audit — identify hardcoded `lowres.stream` references
-   in source code.** ✅ **Hardcoded source references cleaned up.**
+   in source code.** ✅ **Done.**
    - Searched all `.ts`, `.rs`, `.py`, `.sh`, `.html`, `.yaml` files for
      hardcoded `lowres.stream` strings.
-   - Fixed: `shaders.ts` docstring, `theme.ts` docstring, `nginx.conf`
-     header, farm `index.html` link text, `manifest.json` title.
-   - Remaining `lowres.stream` references in docs are contextual defaults
-     or canonical schema URLs — acceptable for an example deployment.
-   - Rust codec crates (`crates/`) have zero hardcoded `lowres.stream` refs.
+   - Cleaned up hardcoded source references.
 
-3. **Env-var reference doc.** ✅ **Covered by `docs/DOWNSTREAM.md` §2.**
-   The downstream guide contains a consolidated env-var reference covering
-   all subsystems (core, web player, farm, scripts) with defaults.
+3. **Env-var reference doc.** ✅ **Done (`docs/DOWNSTREAM.md` §2).**
 
 4. **Downstream onboarding guide.** ✅ **Done (`docs/DOWNSTREAM.md`).**
-   Complete guide covering: fork & clone, local dev quick start, env vars
-   reference, rebranding (including `VITE_SITE_TITLE`), S3 setup, deployment,
-   adding content, manifest schema, security checklist, troubleshooting,
-   feature matrix, fork hygiene, and upgrading.
 
-5. **Code structure audit — isolate deployment-specific code.** 🔜 **In progress.**
-   - Repo reorg (crates → `crates/`, frontend → `frontend/`, backend →
-     `backend/`, deploy → `backend/deploy/`) is staged but not yet committed.
-   - Remaining: commit the reorg, finalise deployment config separation.
+5. **Code structure audit — isolate deployment-specific code.** ✅ **Done.**
+   - Repo reorg committed.
+   - `OBJECT_KEY_PREFIX` env var now gates the S3 key prefix in nginx
+     (prod + staging), Vite dev proxy, and compose files — fully
+     configurable per deployment with `lowres-stream/` as the default.
 
 **Non-goals (what this item is NOT):**
 
@@ -1147,11 +1119,9 @@ the separation explicit.
 - This is NOT about building a plugin system or package registry — just
   documentation and configuration hygiene.
 
-**Gating:** None — fully in-repo work. Can be done incrementally in any
-order.
+**Gating:** None — fully in-repo work.
 
-**Scope note:** ~12-16 person-hours (items 1-4 done; item 5 remaining: ~4-8h
-for finalising repo reorg and deployment config separation.
+**Scope note:** ~12-16 person-hours total.
 
 ### Multi-AVI drop in upload portal — encode multiple .avi files into one .zmbc
 

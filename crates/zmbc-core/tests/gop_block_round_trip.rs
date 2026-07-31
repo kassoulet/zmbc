@@ -100,7 +100,7 @@ fn gop_block_video_pixel_exact_round_trip_rgb565() {
     assert_eq!(wire.len(), block.on_wire_len());
 
     // 4. Read back via read_gop_block.
-    let parsed = read_gop_block(Cursor::new(&wire), 0, false)
+    let parsed = read_gop_block(Cursor::new(&wire), 0, false, false)
         .expect("read_gop_block should succeed")
         .expect("should return Some, not None");
     assert_eq!(parsed, block, "parsed block must equal original");
@@ -160,7 +160,7 @@ fn gop_block_audio_byte_exact_round_trip() {
         .write(&mut wire)
         .expect("GopBlock::write should succeed");
 
-    let parsed = read_gop_block(Cursor::new(&wire), 0, false)
+    let parsed = read_gop_block(Cursor::new(&wire), 0, false, false)
         .expect("read_gop_block should succeed")
         .expect("should return Some");
 
@@ -197,7 +197,7 @@ fn gop_block_no_internal_crc_corruption_not_detected_at_parse_level() {
     // parses successfully; the chunk CRC wrapper catches it.
     wire[28 + 7] ^= 0xFF;
 
-    let result = read_gop_block(Cursor::new(&wire), 0, false);
+    let result = read_gop_block(Cursor::new(&wire), 0, false, false);
     // Should succeed (no internal CRC to detect corruption).
     assert!(
         result.is_ok(),
@@ -246,7 +246,7 @@ fn gop_block_k6_video_pixel_exact_round_trip_rgb565() {
     // Round-trip through wire.
     let mut wire = Vec::new();
     block.write(&mut wire).expect("write");
-    let parsed = read_gop_block(Cursor::new(&wire), 0, false)
+    let parsed = read_gop_block(Cursor::new(&wire), 0, false, false)
         .expect("read")
         .expect("Some");
     assert_eq!(parsed, block);

@@ -139,6 +139,8 @@ pub(crate) fn run_encode_from_video(
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
+    per_gop_pal8_detect: bool,
+    meta_pairs: &[(String, String)],
 ) -> Result<(), String> {
     let encode_start = Instant::now();
 
@@ -464,6 +466,7 @@ pub(crate) fn run_encode_from_video(
         per_gop_time_audio,
         per_gop_time_audio,
         multi_res,
+        false, // per-GOP pixel format flag — back-patched after encoding when any GOP uses PAL8
     );
 
     // §6.35 milestone-1 writer contract: every GOP's block is a
@@ -488,6 +491,16 @@ pub(crate) fn run_encode_from_video(
     let header_content = &header_bytes[4..]; // strip 4-byte MAGIC
     write_chunk(&mut writer, b"ZMBC", header_content)
         .map_err(|e| format!("write header chunk: {e}"))?;
+
+    // ── write META chunk after header if metadata was provided ──
+    if !meta_pairs.is_empty() {
+        let meta = zmbc_core::Metadata::from_pairs(meta_pairs);
+        let meta_content = zmbc_core::write_metadata(&meta);
+        if !meta_content.is_empty() {
+            write_chunk(&mut writer, b"META", &meta_content)
+                .map_err(|e| format!("write META chunk: {e}"))?;
+        }
+    }
 
     let mut header_seed = [0u8; HEADER_SIZE];
     header
@@ -534,6 +547,7 @@ pub(crate) fn run_encode_from_video(
     let w_audio_ch = probe.audio_channels;
     let w_opus_bitrate = opus_bitrate;
     let w_time_audio = time_audio;
+    let w_per_gop_pal8_detect = per_gop_pal8_detect;
 
     let mut workers = Vec::with_capacity(num_workers);
     for _ in 0..num_workers {
@@ -562,6 +576,7 @@ pub(crate) fn run_encode_from_video(
                         w_audio_ch,
                         w_opus_bitrate,
                         w_time_audio,
+                        w_per_gop_pal8_detect,
                     );
                     if tx.send((seq, result, frame_count)).is_err() {
                         break; // main thread dropped receiver
@@ -587,6 +602,9 @@ pub(crate) fn run_encode_from_video(
     let mut abs_frame: usize = 0;
     let mut total_frames: usize = 0;
     let mut gop_count: usize = 0;
+    // track whether any GOP was auto-detected as PAL8.
+    // If true, the header's per-GOP pixel format flag is back-patched.
+    let mut has_any_per_gop_pal8 = false;
 
     let mut next_seq_to_encode: usize = 0;
     let mut next_seq_to_write: usize = 0;
@@ -709,6 +727,8 @@ pub(crate) fn run_encode_from_video(
                         while let Some((res, f_count)) = pending_results.remove(&next_seq_to_write)
                         {
                             let block = res?;
+                            // track per-GOP pixel format for header back-patch.
+                            has_any_per_gop_pal8 |= block.gop_pixel_format.is_some();
                             footer
                                 .record_gop_block(&block)
                                 .map_err(|e| format!("footer record: {e}"))?;
@@ -796,6 +816,8 @@ pub(crate) fn run_encode_from_video(
 
         while let Some((res, f_count)) = pending_results.remove(&next_seq_to_write) {
             let block = res?;
+            // track per-GOP pixel format for header back-patch.
+            has_any_per_gop_pal8 |= block.gop_pixel_format.is_some();
             footer
                 .record_gop_block(&block)
                 .map_err(|e| format!("footer record: {e}"))?;
@@ -874,7 +896,12 @@ pub(crate) fn run_encode_from_video(
     // hashed byte-by-byte from the underlying writes, not derived from
     // this counter.
     footer.recorded_frame_count = total_frames as u32;
-    let actual_count = reconcile_written_frame_count(&mut writer, &mut footer, 0)?;
+    let actual_count = reconcile_written_frame_count(
+        &mut writer,
+        &mut footer,
+        0,
+        has_any_per_gop_pal8, // back-patch per-GOP pixel format flag when any GOP uses PAL8
+    )?;
     debug_assert_eq!(actual_count as usize, total_frames);
 
     // ── 15. Finalize footer (writes Index Array + 16-byte trailer) ───

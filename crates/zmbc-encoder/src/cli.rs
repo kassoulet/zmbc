@@ -211,6 +211,19 @@ pub(crate) enum Commands {
         /// keep its native resolution.
         #[arg(long)]
         multi_res: bool,
+
+        /// Disable per-GOP PAL8 auto-detection. By default, the
+        /// encoder counts unique colours per GOP and re-encodes low-colour
+        /// GOPs (≤256 unique colours) as PAL8 for better compression.
+        /// Pass this flag to keep the header's pixel format for every GOP.
+        #[arg(long)]
+        no_per_gop_pal8_detect: bool,
+
+        /// Write metadata into the .zmbc META chunk. Repeatable.
+        /// Format: `--meta key=value`. Example: `--meta title="My Demo"
+        /// --meta author=Alice --meta pouet_id=62`.
+        #[arg(long = "meta", value_name = "KEY=VALUE", number_of_values = 1)]
+        meta: Vec<String>,
     },
 
     /// Display header info for a.zmbc file.

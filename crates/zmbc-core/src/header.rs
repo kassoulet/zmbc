@@ -77,6 +77,12 @@ pub const FLAG_PER_GOP_FRAMERATE: u8 = 0x08;
 /// [`HeaderFlags::has_per_gop_time_audio_block`].
 pub const FLAG_PER_GOP_AUDIO: u8 = 0x10;
 
+/// Header flag bit 5 — per-GOP pixel format. When set, each GOP
+/// lead-in carries a 1-byte `gop_pixel_format` after `gop_par`, holding
+/// the `PixelFormat` byte for that GOP's video payload. When clear, all
+/// GOPs use the header's global `pixel_format`.
+pub const FLAG_PER_GOP_PIXEL_FORMAT: u8 = 0x20;
+
 /// Display aspect ratio: square 1:1 pixels (default).
 pub const PAR_SQUARE: u8 = 0x00;
 /// Display aspect ratio: 4:3 stretched (non-square pixels, e.g. DOS 320×200).
@@ -323,10 +329,13 @@ impl HeaderFlags {
     ///   from the header.
     /// - Bits 3/4 (`FLAG_PER_GOP_FRAMERATE` / `FLAG_PER_GOP_AUDIO`) also
     ///   imply per-GOP variant data is present (§6.35).
+    /// - Bit 5 (`FLAG_PER_GOP_PIXEL_FORMAT`) also implies per-GOP variant
+    ///   data is present.
     pub fn has_per_gop_variants(self) -> bool {
         (self.0 & FLAG_HAS_PER_GOP_VARIANTS) != 0
             || self.has_per_gop_framerate()
             || self.has_per_gop_audio()
+            || self.has_per_gop_pixel_format()
     }
     pub fn with_per_gop_variants(self, on: bool) -> Self {
         if on {
@@ -343,6 +352,22 @@ impl HeaderFlags {
     /// two checks itself.
     pub fn has_per_gop_time_audio_block(self) -> bool {
         self.has_per_gop_framerate() || self.has_per_gop_audio()
+    }
+
+    /// per-GOP pixel format. When set, the header's global
+    /// `pixel_format` is a sentinel (the greedy maximum across all GOPs)
+    /// and each GOP lead-in carries its own `gop_pixel_format` byte.
+    pub fn has_per_gop_pixel_format(self) -> bool {
+        (self.0 & FLAG_PER_GOP_PIXEL_FORMAT) != 0
+    }
+
+    /// Set or clear the per-GOP pixel format flag.
+    pub fn with_per_gop_pixel_format(self, on: bool) -> Self {
+        if on {
+            Self(self.0 | FLAG_PER_GOP_PIXEL_FORMAT)
+        } else {
+            Self(self.0 & !FLAG_PER_GOP_PIXEL_FORMAT)
+        }
     }
 }
 
@@ -1210,5 +1235,37 @@ mod tests {
         assert!(!f.has_per_gop_variants());
         // Bit 1 is reserved — metadata presence is determined by
         // walking fourcc chunks for a "META" chunk.
+    }
+
+    // ── per-GOP pixel format flag ───────────────────────────────
+
+    #[test]
+    fn flag_per_gop_pixel_format_round_trips() {
+        let f = HeaderFlags::EMPTY;
+        assert!(!f.has_per_gop_pixel_format());
+        let f = f.with_per_gop_pixel_format(true);
+        assert!(f.has_per_gop_pixel_format());
+        assert_eq!(f.as_byte(), FLAG_PER_GOP_PIXEL_FORMAT);
+        let f = f.with_per_gop_pixel_format(false);
+        assert!(!f.has_per_gop_pixel_format());
+    }
+
+    #[test]
+    fn flag_per_gop_pixel_format_triggers_variants() {
+        let f = HeaderFlags::EMPTY.with_per_gop_pixel_format(true);
+        assert!(f.has_per_gop_variants());
+    }
+
+    #[test]
+    fn flag_per_gop_pixel_format_with_footer() {
+        let f = HeaderFlags::FOOTER_PRESENT.with_per_gop_pixel_format(true);
+        assert!(f.has_footer_index());
+        assert!(f.has_per_gop_pixel_format());
+        assert!(f.has_per_gop_variants());
+        // Footer preserved, pixel format set.
+        assert_eq!(
+            f.as_byte(),
+            FLAG_FOOTER_INDEX_PRESENT | FLAG_PER_GOP_PIXEL_FORMAT
+        );
     }
 }
