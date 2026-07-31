@@ -604,7 +604,7 @@ script using `s3 ls --recursive`.
 | Encode farm (batch) | ✅ Works | Python deps + ffmpeg |
 | Desktop player | ✅ Works | Native binary |
 | SceneID auth | 🔜 Planned | Backend API + OAuth client |
-| Upstash Redis (social) | 🔜 Planned | Upstash REST token |
+| Social features (greets, viewed, trending) | 🔜 Planned | Cloudflare D1 + a Worker data API. Optional — the site works as a pure static player without it. |
 | AVIF thumbnails | 🔜 Planned | None (optional) |
 
 ---

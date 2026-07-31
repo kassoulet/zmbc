@@ -38,8 +38,13 @@ farm.local\nencode pipeline"]
     subgraph AUTH["Authentication"]
         SCENEID["SceneID
 id.scene.org\nOAuth 2.0 SSO"]
-        JWT["Backend API
-api.lowres.stream\nJWT verification\npresigned URL issuer\ngreet handler"]
+        JWT["Media API (Cloud Run)
+api.lowres.stream\nJWT verification\npresigned URL issuer\nupload validation"]
+    end
+
+    subgraph DATAAPI["Data API"]
+        WORKER["Worker / Pages Function
+D1 binding\ncatalog · greets\nwatchers · trending\nrate limits · viewed"]
     end
 
     subgraph STORAGE["Object Storage"]
@@ -50,8 +55,8 @@ upload.lowres.stream\npresigned POST"]
     end
 
     subgraph DATA["Data Layer"]
-        REDIS["Upstash Redis
-serverless\ncatalog pub/sub\ngreets · watchers\ntrending · rate limits\nviewed state"]
+        D1["Cloudflare D1
+serverless SQLite\ncatalog (source of truth)\ngreets · watchers\ntrending · rate limits\nviewed state"]
     end
 
     subgraph EXTERNAL["External"]
@@ -73,10 +78,13 @@ api.pouet.net\nmetadata search"]
     STUDIO -->|"uploads .zmbc"| UPLOAD_BUCKET
     UPLOAD_BUCKET -->|"moved to media"| MEDIA
 
-    %% Redis flows
-    JWT -->|"write token"| REDIS
-    WEB -->|"read-only token"| REDIS
-    STUDIO -->|"read-only token"| REDIS
+    %% Data flows — the Worker is the ONLY D1 client; no DB credential
+    %% ever reaches a browser.
+    WEB -->|"HTTP + Bearer JWT"| WORKER
+    STUDIO -->|"HTTP + Bearer JWT"| WORKER
+    JWT -->|"write-through on valid upload
+(service credential)"| WORKER
+    WORKER -->|"D1 binding"| D1
 
     %% Media serving
     MEDIA -->|"range requests"| WEB
@@ -87,18 +95,29 @@ api.pouet.net\nmetadata search"]
 
     style CLIENTS fill:#1a1a2e,stroke:#e94560
     style AUTH fill:#16213e,stroke:#0f3460
+    style DATAAPI fill:#16213e,stroke:#533483
     style STORAGE fill:#0f3460,stroke:#533483
     style DATA fill:#2d1b69,stroke:#e94560
     style EXTERNAL fill:#1a1a2e,stroke:#555
 ```
 
 **Legend:** Solid lines = current or near-term planned. Dashed lines =
-future (gated on §B.2 S3 bucket, SceneID, Upstash Redis).
+future (gated on §B.2 S3 bucket, SceneID, Cloudflare D1).
 Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
-![#16213e](https://placehold.co/12x12/16213e/16213e) Auth,
+![#16213e](https://placehold.co/12x12/16213e/16213e) Auth + Data API,
 ![#0f3460](https://placehold.co/12x12/0f3460/0f3460) Storage,
 ![#2d1b69](https://placehold.co/12x12/2d1b69/2d1b69) Data layer,
 ![#555](https://placehold.co/12x12/555/555) External.
+
+> **Note on the two APIs:** the split is not arbitrary. D1 is reachable only
+> from the Cloudflare runtime through a binding — there is no browser-safe
+> credential and no useful way for Cloud Run to be a D1 client — so the Worker
+> owns every query and is the only place SQL exists. Cloud Run keeps the work
+> that genuinely needs it: presigned URL issuance and the decode-heavy upload
+> validation and thumbnailing, which do not belong in a Worker. When
+> an upload passes validation, Cloud Run calls the Worker's internal endpoint
+> and the catalog row is written through in the same transaction —
+> there is no catalog regeneration job and nothing to invalidate.
 
 > **Note on bucket architecture:** The `upload.lowres.stream` and `media.lowres.stream`
 > buckets are separate S3 buckets (names reflect the lowres.stream deployment).
@@ -117,8 +136,9 @@ Subgraph colors: ![#1a1a2e](https://placehold.co/12x12/1a1a2e/1a1a2e) Clients,
 | Media bucket (S3) | ❌ Blocked | §B.2 |
 | Upload bucket (S3) | ❌ Blocked | §B.2 |
 | SceneID OAuth | 🔜 Planned | |
-| Backend API (JWT gate + presign + greets) | 🔜 Planned | |
-| Upstash Redis (catalog + social) | 🔜 Planned | , |
+| Media API — Cloud Run (JWT gate + presign + validation) | 🔜 Planned | , |
+| Data API — Worker with D1 binding | 🔜 Planned | |
+| Cloudflare D1 (catalog + social) | 🔜 Planned | , |
 
 
 ---
@@ -305,8 +325,10 @@ development they can all run locally:
 | **media** | `media.lowres.stream` | Static file server for `.zmbc`, `.meta.json`, thumbnails, `catalog.json` |
 | **auth**
 (planned) | `api.lowres.stream` | Backend API: JWT verification, presigned URL issuance (`/api/presign-upload`), greet handling (`/api/greet`) |
-| **redis**
-(planned) | Upstash | Serverless Redis: catalog pub/sub, greets set, watchers counter, trending sorted set, rate limits, viewed state |
+| **data API**
+(planned) | Cloudflare Worker / Pages Function | The only D1 client. Catalog reads + write-through, greets, watchers, trending, rate limits, viewed state |
+| **db**
+(planned) | Cloudflare D1 | Serverless SQLite: catalog table (source of truth), greets, viewed, watching, rate_limits |
 
 ### How media reaches the browser
 
@@ -369,7 +391,7 @@ catalog.json"]
 api.pouet.net"]
 ```
 
-### Planned data flow (with auth + Redis)
+### Planned data flow (with auth + D1)
 
 ```mermaid
 flowchart LR
@@ -382,28 +404,39 @@ flowchart LR
 (#/upload)"]
     end
 
-    subgraph API["api.lowres.stream (backend)"]
+    subgraph API["api.lowres.stream (Cloud Run)"]
         PRESIGN["/api/presign-upload
 JWT-gated"]
+        VALIDATE["/api/upload-complete
+validate + thumbnail"]
+    end
+
+    subgraph WORKER["Data API (Worker, D1 binding)"]
+        CATAPI["/api/catalog
+read"]
         GREET["/api/greet
-rate-limited"]
-        CATALOG["Catalog worker
-(regenerate.json)"]
+JWT + rate-limited"]
+        INTERNAL["/api/internal/catalog
+write-through"]
     end
 
     subgraph S3["S3 Object Storage"]
         MEDIA["media.lowres.stream\n.zmbc · thumbnails
-· meta.json · catalog.json"]
+· meta.json
+· manifest.json (no-Worker forks)"]
         UPLOAD["upload.lowres.stream\npresigned POST target"]
     end
 
-    subgraph REDIS["Upstash Redis"]
-        CAT_PUBSUB["Catalog pub/sub"]
-        GREETS_SET["Greets Set (per video)"]
-        WATCHERS["Watchers counter"]
-        TRENDING["Trending sorted set"]
-        RATELIMIT["Rate limit counters"]
-        VIEWED["Viewed Set (per user)"]
+    subgraph D1["Cloudflare D1 (serverless SQLite)"]
+        T_CATALOG["catalog
+(source of truth)"]
+        T_GREETS["greets"]
+        T_WATCHING["watching
+(expires_at)"]
+        T_RATE["rate_limits
+(window_start)"]
+        T_VIEWED["viewed
+(+ progress)"]
     end
 
     subgraph AUTH["SceneID"]
@@ -421,11 +454,12 @@ rate-limited"]
     UPLOAD2 -->|"presigned POST"| UPLOAD
     UPLOAD --->|"moved"| MEDIA
 
-    %% Redis reads (read-only token)
-    PLAYER -.->|"GET, SCARD, ZREVRANGE"| REDIS
-
-    %% Redis writes (backend token)
-    API -->|"SADD, INCR, PUBLISH"| REDIS
+    %% Data API — the browser holds no DB credential; the Worker owns all SQL
+    PLAYER -->|"HTTP + Bearer JWT"| WORKER
+    UPLOAD2 -->|"POST /api/upload-complete"| VALIDATE
+    VALIDATE -->|"on valid verdict
+(service credential)"| INTERNAL
+    WORKER -->|"D1 binding — the only client"| D1
 
     %% Media serving
     MEDIA -->|"range requests"| PLAYER

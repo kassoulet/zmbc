@@ -31,6 +31,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-07-31 | /| **Data layer: Upstash Redis → Cloudflare D1 (planning change, nothing was implemented)** — the planned catalog + social store moves to serverless SQLite, consolidating the stack on Cloudflare alongside Pages and R2. Key consequence: **D1 has no browser-safe credential**, so the item 5 design that embedded a read-only Redis token in the SPA is gone — a Cloudflare Worker with a D1 binding becomes the sole database client and the only data API, while Cloud Run keeps presign and the decode-heavy validation. Catalog freshness switches from pub/sub + regeneration to **write-through**: the server-side check inserts the row transactionally on a valid verdict, so the catalog is never stale, is idempotent on `object_key`, and has no rewrite race. Redis' free TTL is replaced by explicit expiry columns on `watching`/`rate_limits` plus a housekeeping cron (correctness lives in the `WHERE` clause). Trending stops being a maintained sorted set and becomes a join. Static `manifest.json` remains fully supported for forks that run no Worker. |
 | 2026-07-31 | | **Static-host deployment — configurable media base URL** — the SPA reached media only through same-origin paths that nginx `proxy_pass`ed, hard-wiring a reverse proxy into every deployment. New `frontend/zmbc-web-player/src/media-base.ts` resolves media against `ZMBC_MEDIA_BASE_URL` (runtime `window.*` first, build-time `define` fallback); empty = same-origin, so the proxy topology is byte-for-byte unchanged. `loadManifest()`, the upload portal and the studio go through it. Added `.github/workflows/deploy-web-player.yml` (opt-in on `PAGES_PROJECT`, fails when the media base is empty — otherwise the bundled `public/manifest.json` placeholder silently shadows the real catalog) and `public/_headers` mirroring the nginx security headers. Fixed two latent bugs: Vite's `define` was keyed on `window.ZMBC_*`, folding every read to the build-time literal and making the documented runtime-injection path (and the studio E2E's upload-URL stub) a no-op; and the documented CORS `ExposeHeaders` list omitted `Content-Length`/`Accept-Ranges`, which breaks cross-origin seeking with no console error. 21 unit tests added; docs updated across `DOWNSTREAM.md` §2.2/§4.2/§4.5/§5.3 and `ARCHITECTURE.md` §4. |
 | 2026-07-31 | — | **Web encoder progress — probe-phase reporting + floor clamp** — WASM encoder's `encode_avi_with_progress` fired progress only per-GOP, but the pre-GOP content-zoom probe decodes ~5/6 of the stream, freezing the bar ~194 s on `the-wild-bunch.avi` (17,367 frames) with the dev build. `encoder.rs` now reports throttled probe-phase progress (initial tick at 1%, probe ticks mapped into [0.02, 0.42), park at 42%, GOP phase [0.42, 1.0)); `encode.ts` + `upload.ts` floor early ticks at `Math.max(5, …)`. Regression fences: `encode.test.ts` unit test (320-frame synthetic AVI — first tick 0.01, monotonic, >2×GOPs ticks, ends 1.0) + `upload-transcode-progress.spec.ts` E2E (real `#/upload` flow — first displayed tick in [5,10], monotonic, ends 100%, 320 frames). First tick 194 s → 0.3 s (dev) / 816 ms (release); release full encode 360.5 s, no externref bug in this Chrome environment. |
 | 2026-07-30 | — | **Performance plot + cached scrubber + accurate bandwidth tracking** — Decoder-side sliding-window bandwidth estimator (`_recordFetch`, `BANDWIDTH_WINDOW_MS=2000`) replaces heuristic GOP-cache-delta estimation. Cache introspection getters (`gopCacheSize`, `gopCacheBytes`, `prefetchQueueLength`, `cachedBlockRanges`) on the Decoder. Performance plot canvas in details overlay showing cache/bandwidth/decode-time curves. Cached scrubber overlay shows accent-colored GOP cache bars on the timeline. GOP boundary hiccup fix: `refreshPrefetch()` called after each frame decode. 18 new unit tests for cache/bandwidth getters. Test fixes: `makeData()` defaults for new fields, stricter audio-FLAC assertion. |
@@ -314,153 +315,262 @@ gate wrappers + mock login flow + tests). ~16-24 person-hours for Phase 1
 (real OAuth integration + login UI + session management); +8-12h for
 gating upload/studio behind auth.
 
-### Catalog update after upload — Upstash Redis
+### Catalog update after upload — Cloudflare D1 write-through
 
 **Status:** [ ] open — Priority: Medium
 
-When a new `.zmbc` file is uploaded (via `#/upload`), the browse page
-catalog (`manifest.json` / `catalog.json`) must be updated so the file
-appears in the browse grid immediately without a manual rebuild. Use
-[Upstash Redis](https://upstash.com/) as a lightweight pub/sub or
-key-value notification layer to trigger catalog regeneration.
+When a new `.zmbc` file is uploaded (via `#/upload`), it must appear in the
+browse grid immediately, without a manual rebuild or a farm run. The data
+layer for this — and for the social features in — is
+**[Cloudflare D1](https://developers.cloudflare.com/d1/)**, serverless SQLite.
 
-**Why Upstash Redis:**
-- **Serverless-native** — works with HTTP API, no persistent TCP connection
-  needed. Ideal for the web player's serverless/static-hosting architecture
-- **Free tier** — 256 MB data, 500K commands/month, 10 GB bandwidth — more
-  than enough for catalog notifications
-- **Pub/Sub model** — upload portal publishes a "catalog:update" event;
-  the farm (or a lightweight catalog worker) subscribes and regenerates
-  `manifest.json` via S3 ListObjects
-- **Key-value store** — can cache the current catalog.json TTL (e.g.,
-  `SET catalog:ttl 86400`) for the web player to know when to refresh
+> **Supersedes the earlier Upstash Redis design (2026-07-31).** The catalog is
+> relational data with a natural primary key (the object key), which is a
+> better fit for SQL than for a key-value store, and D1 removes the separate
+> catalog-regeneration job entirely. The trade-offs are recorded under
+> "What D1 costs us" below.
+
+**Why D1:**
+- **Relational** — the catalog is a table. Filtering, sorting, pagination and
+  the joins (greets per entry, watched state per user) are queries, not
+  bespoke key-scan logic.
+- **Co-located with the SPA and the media** — same platform as Pages
+  and R2, so a Pages Function reaches it through a **binding**: no network
+  credential, no per-query egress.
+- **Free tier** — 5 GB storage, 5 M rows read/day, 100 K rows written/day.
+  Orders of magnitude beyond this workload.
+- **One store, not two** — catalog and social state share a database and can
+  be updated in a single transaction.
+
+**Access model — D1 is not reachable from a browser.** Unlike Upstash, D1 has
+no browser-safe REST token. It is reachable only from the Cloudflare runtime
+via a binding, or from the Cloudflare account REST API with a token that must
+never ship to a client. The architecture therefore splits:
+
+| Surface | Runtime | Responsibility |
+|---|---|---|
+| **Data API** | Cloudflare Worker / Pages Function, D1 binding | All catalog + social reads and writes. The only D1 client. |
+| **Media/heavy API** | Google Cloud Run | Presign, server-side validation and thumbnails — work that needs ffmpeg/decode and does not belong in a Worker. |
+
+Cloud Run never talks to D1 directly. When it needs a write (an upload passing
+validation), it calls the Worker's internal endpoint with a service credential.
+Keeping every write behind one D1 client is what makes the write-through below
+transactional.
+
+**Write-through on upload — no pub/sub, no polling, no regeneration job.**
+
+The catalog row is written *as part of* accepting the upload, so the catalog is
+never stale and there is nothing to invalidate:
+
+```
+Browser → Cloud Run  /api/presign-upload  
+Browser → R2         presigned POST
+Browser → Cloud Run  /api/upload-complete 
+         Cloud Run   → Worker /api/internal/catalog   (service credential)
+                        BEGIN;
+                          INSERT INTO catalog (...) ON CONFLICT(object_key) DO UPDATE ...;
+                          UPDATE catalog_meta SET version = version + 1;
+                        COMMIT;
+```
+
+Properties this buys:
+- **Never stale** — the row exists before the upload is reported as successful.
+- **Idempotent** — keyed on `object_key` via `ON CONFLICT`, so a retried
+  validation cannot duplicate an entry.
+- **Validation-gated** — a file that fails the check is never inserted,
+  so the catalog cannot advertise a broken capture.
+- **No concurrent-rewrite race** — the failure mode of rewriting a whole
+  `catalog.json` blob from several uploads at once simply does not arise.
 
 **Scope items:**
-1. **Upstash Redis instance** — create a free-tier database, obtain
-   REST URL + token. Document in deploy/README.md
-2. **Upload portal publish** — after successful upload, `upload.ts`
-   publishes `{"event": "upload", "key": "{platform}/{compo}/{name}.zmbc"}`
-   to Upstash Redis via `PUBLISH catalog:updates <message>`.
-   **Note:** superseded by mechanism B if that ships first — the
-   server-side check becomes the single publisher (no double-publish
-   race); the channel + payload shape stay identical
-3. **Catalog worker** — subscribe handler that, on `catalog:updates`:
-   - Calls S3 ListObjects on `media.lowres.stream` to enumerate all `.zmbc`
-     files (or uses the farm's existing catalog generator)
-   - Regenerates `manifest.json` / `catalog.json` and uploads to S3
-   - Sets `catalog:last_updated` timestamp for monitoring
-4. **Browser-side TTL** — `browse.ts` / `manifest.ts` checks
-   `catalog:ttl` from Upstash (or HTTP `Cache-Control` on manifest fetch);
-   if stale, re-fetches the manifest. Avoids hard-refresh for the user
-5. **Alternative: webhook approach** — if Upstash Redis is too heavy
-   for this use case, use a simple HTTP webhook from the upload portal
-   to the farm's `/api/catalog/refresh` endpoint. Redis is preferred
-   because the farm may not be publicly reachable in production
+1. **D1 database + schema** — create the database, apply the `catalog` and
+   `catalog_meta` tables (schema in ), wire the binding. Migrations live
+   in the repo as plain `.sql` files.
+2. **Worker data API** — `GET /api/catalog` (paginated, filterable) and
+   `POST /api/internal/catalog` (service-credential-gated write-through).
+3. **Cloud Run → Worker call** — the validation path calls the internal
+   endpoint on a valid verdict. Retries are safe (idempotent).
+4. **Frontend catalog source** — `manifest.ts` gains an optional API source
+   alongside the existing static `manifest.json`, selected by a configured API
+   base URL, mirroring how `ZMBC_MEDIA_BASE_URL` selects the media source
+   (`src/media-base.ts`, ).
+5. **Backfill** — one-off import of the existing farm-generated catalog into
+   D1.
 
-**Gating:** (upload portal) must be functional. Upstash Redis
-instance can be created independently without §B.2 (S3 bucket), but
-catalog regeneration is a no-op without S3 media.
+**Static `manifest.json` stays supported.** A fork that runs no Worker keeps
+today's behaviour: the farm generates `manifest.json`, the SPA reads it from
+the media base, and catalog updates require a farm run. D1 is an upgrade path,
+not a new requirement — same principle as , where the proxy and
+static-host topologies both remain first-class.
 
-**Scope note:** ~8-12 person-hours for Upstash integration + publish
-+ catalog worker; +4-6h for browser-side TTL checks and deployment docs.
+**What D1 costs us** (versus the Redis design it replaces):
+- **No pub/sub** — resolved by write-through above; nothing needs notifying.
+- **No native TTL** — ephemeral state (watcher counts, rate-limit windows)
+  needs an explicit timestamp column and periodic cleanup. See .
+- **No browser-direct reads** — every read goes through the Worker. This is
+  also a security *improvement*: no database credential of any kind reaches a
+  client. See item 5.
+- **Write throughput** — D1 serialises writes per database. Fine at this scale
+  (uploads are rare, greets are small), but a watchers-heartbeat design that
+  wrote on every tick would not be; accounts for this.
 
-### Redis-powered social & analytics features
+**Gating:** (upload portal). The D1 database can be created independently
+of §B.2, but write-through is a no-op until uploads land in R2. provides
+the validation verdict that triggers the write.
 
-**Status:** [ ] open — Priority: Medium — Gated on (Upstash Redis
-instance configured with REST URL + token).
+**Scope note:** ~6-10 person-hours for the D1 schema + Worker data API +
+write-through endpoint; +4-6h for the frontend catalog source and deployment
+docs. Cheaper than the Redis design it replaces — the catalog worker, the
+pub/sub channel and the browser TTL check all disappear.
 
-Once Upstash Redis is in place for catalog updates, the same
-Redis instance can power a set of lightweight social and analytics features
-that make the site feel alive without adding a full backend database.
+### D1-powered social & analytics features
 
-All features use Upstash's HTTP/REST API — no persistent TCP connections,
-no server-side daemon needed.
+**Status:** [ ] open — Priority: Medium — Gated on (D1 database +
+Worker data API).
+
+Once D1 and the Worker data API are in place for the catalog, the same
+database powers a set of lightweight social and analytics features that make
+the site feel alive without standing up a separate backend.
+
+**Every one of these goes through the Worker.** The browser holds no database
+credential and issues no queries; it calls the Worker's HTTP API, and the
+Worker owns the SQL. Reads that the SPA needs on every page (greet counts,
+watched state) are served as one batched query per page, not one per card.
+
+**Schema** — the whole data layer, including 's catalog:
+
+```sql
+-- catalog (source of truth; written through on upload)
+CREATE TABLE catalog (
+  object_key   TEXT PRIMARY KEY,        -- 'lowres-stream/andropolis.zmbc'
+  title        TEXT NOT NULL,
+  width        INTEGER, height INTEGER,
+  frame_count  INTEGER, duration_ms INTEGER,
+  thumbnail    TEXT,
+  platform     TEXT, compo TEXT,        -- §C.4 key scheme
+  pouet_id     INTEGER,
+  moderated    INTEGER NOT NULL DEFAULT 0,   -- 
+  created_at   INTEGER NOT NULL
+);
+CREATE TABLE catalog_meta (version INTEGER NOT NULL);
+
+-- Greets. Composite PK gives dedup for free.
+CREATE TABLE greets (
+  object_key TEXT NOT NULL, user_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY (object_key, user_id)
+);
+CREATE INDEX greets_by_key ON greets(object_key);
+
+-- Viewed state + progress. One row replaces Redis' Set + Hash.
+CREATE TABLE viewed (
+  user_id TEXT NOT NULL, object_key TEXT NOT NULL,
+  pct INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, object_key)
+);
+
+-- Ephemeral state. No TTL in D1 — expiry is a WHERE clause.
+CREATE TABLE watching (
+  object_key TEXT NOT NULL, session_id TEXT NOT NULL, expires_at INTEGER NOT NULL,
+  PRIMARY KEY (object_key, session_id)
+);
+CREATE INDEX watching_expiry ON watching(expires_at);
+
+CREATE TABLE rate_limits (
+  user_id TEXT NOT NULL, action TEXT NOT NULL,
+  window_start INTEGER NOT NULL, count INTEGER NOT NULL,
+  PRIMARY KEY (user_id, action, window_start)
+);
+```
+
+**Replacing Redis' TTL.** Redis expired `watching:` and `ratelimit:` keys for
+free. D1 has no TTL, so both tables carry an explicit expiry column: reads
+filter with `WHERE expires_at > ?`, and a Worker Cron Trigger deletes expired
+rows periodically. Correctness comes from the `WHERE` clause — the cron is
+only housekeeping, so a missed run degrades storage, never answers.
 
 **Feature list:**
 
 1. **Greets (like) button** — Demoscene terminology for "like." SceneID-
-   authenticated users can "greet" a capture. Stored as a Redis Set per video
-   (`greets:{video_id}` — set of user IDs) for dedup + atomic count via
-   `SCARD`. Button shows greet count + toggled state per user.
-   - `SADD greets:{video_id} {user_id}` — add greet (toggle on)
-   - `SREM greets:{video_id} {user_id}` — remove greet (toggle off)
-   - `SCARD greets:{video_id}` — get greet count
-   - `SISMEMBER greets:{video_id} {user_id}` — check if user greeted
-   - Displayed as ❤️ or 👏 or 🖐️ (demoscene hand) button on watch page
-   - Batch-scanned on browse page load: `GREETS_VIDEOS_PER_PAGE=24` keys
-     fetched via `MGET SCARD` pipeline for grid display
+   authenticated users can "greet" a capture. The composite primary key
+   `(object_key, user_id)` makes dedup a constraint rather than application
+   logic. Displayed as a ❤️ / 👏 / 🖐️ button on the watch page.
+   - Toggle on: `INSERT INTO greets VALUES (?, ?, ?) ON CONFLICT DO NOTHING`
+   - Toggle off: `DELETE FROM greets WHERE object_key = ? AND user_id = ?`
+   - Count + own state, one round trip:
+     ```sql
+     SELECT COUNT(*) AS n, MAX(user_id = ?) AS mine
+     FROM greets WHERE object_key = ?;
+     ```
+   - Browse grid: one query for the whole page, not one per card —
+     `SELECT object_key, COUNT(*) … WHERE object_key IN (…) GROUP BY 1`.
+     This is the join that the Redis design had to emulate with a pipeline.
+   - `POST /api/greet` on the Worker; JWT-gated and rate-limited
 
-2. **Rate limits for upload** — Prevent upload portal abuse without a
-   dedicated auth backend. Redis sliding-window rate limiter per SceneID
-   user:
-   - Key: `ratelimit:upload:{user_id}:{window_timestamp}`
-   - Uses `INCR` + `EXPIRE` (or Lua scripting for atomicity)
-   - Configurable limits: e.g., 10 uploads per hour, 50 per day
-   - HTTP 429 response from the presigned POST proxy if rate exceeded
-   - Limits exposed in upload portal UI ("3 of 10 uploads remaining this
-     hour")
+2. **Rate limits for upload** — Fixed-window limiter per SceneID user, enforced
+   by the Worker before Cloud Run issues a presigned URL.
+   - `INSERT INTO rate_limits (…, count) VALUES (…, 1)
+      ON CONFLICT(user_id, action, window_start) DO UPDATE SET count = count + 1
+      RETURNING count` — atomic increment and read in one statement
+   - Configurable, e.g. 10 uploads/hour, 50/day (two windows, two rows)
+   - HTTP 429 when exceeded; remaining quota surfaced in the upload UI
+     ("3 of 10 uploads remaining this hour")
+   - Expired windows are filtered by `window_start`, swept by the cron
 
-3. **Watchers now** — Real-time "N people watching this" counter displayed
-   on the watch page. Uses a Redis key with a short TTL per video:
-   - Key: `watching:{video_id}` — `INCR` on watch page mount, `DECR` on
-     unmount
-   - TTL refresh on each heartbeat (e.g., 60s TTL, heartbeat every 30s)
-   - Periodic cleanup via key expiration (no explicit GC needed)
-   - Displayed as "N watching now" badge below the video player
-   - Also exposes a global `watching:total` key for "N people watching
-     lowres.stream right now" in the footer
+3. **Watchers now** — "N people watching this" on the watch page. A row per
+   session with an expiry, rather than a counter that leaks when a tab dies:
+   - Heartbeat every 30 s: `INSERT … ON CONFLICT(object_key, session_id)
+     DO UPDATE SET expires_at = ?` (60 s ahead)
+   - Read: `SELECT COUNT(*) FROM watching WHERE object_key = ?
+     AND expires_at > ?`
+   - No explicit DECR on unmount — a closed tab simply stops heartbeating and
+     ages out. This is more robust than the Redis INCR/DECR pair, which
+     drifted permanently whenever an unmount was missed.
+   - **Write-volume caveat**: D1 serialises writes, and this is the only
+     feature here that writes on a timer. Budget it — heartbeat interval ×
+     concurrent viewers is the write rate. Ship it last, and raise the
+     interval (or drop the feature) if the numbers do not work.
 
-4. **Trending this week** — Redis sorted set that aggregates engagement
-   signals into a weekly trending score:
-   - Key: `trending:weekly` — `ZINCRBY` on each greet + watch event
-   - Score formula: `weighted_score = (greets × 10) + (watches × 1)`
-   - Weekly decay: a background worker or cron resets the key every
-     Sunday at 00:00 UTC (or uses a composite key `trending:2026-W31`
-     for historical trend data)
-   - `ZREVRANGE trending:weekly 0 19` returns top 20 trending videos
-   - Displayed as a "Trending this week" section on the browse page
-     (between hero and grid, or as a sidebar section)
+4. **Trending this week** — a query, not a maintained structure. The Redis
+   design needed `ZINCRBY` on every event plus a weekly reset job; in SQL the
+   score is derived from data already stored:
+   ```sql
+   SELECT c.object_key, COUNT(g.user_id) * 10 + COUNT(v.user_id) AS score
+   FROM catalog c
+   LEFT JOIN greets g ON g.object_key = c.object_key AND g.created_at > :week_ago
+   LEFT JOIN viewed v ON v.object_key = c.object_key AND v.updated_at > :week_ago
+   GROUP BY c.object_key ORDER BY score DESC LIMIT 20;
+   ```
+   - No reset job, no decay bookkeeping, and the window is a parameter — the
+     same query answers "this week" and "this month"
+   - Cache the result in the Worker (or a short `Cache-Control`) so the join
+     runs on a timer, not per page load
 
-5. **Save viewed state** — Per-user set of watched video IDs, displayed
-   as a "watched" badge on browse cards and a "Continue watching" section:
-   - Key: `viewed:{user_id}` — Redis Set of `{video_id}` strings
-   - `SADD viewed:{user_id} {video_id}` when user watches ≥50% of video
-   - `SISMEMBER viewed:{user_id} {video_id}` checked on browse card render
-   - `SMEMBERS viewed:{user_id}` for "Continue watching" section
-   - Optionally store watch progress as a Hash:
-     `viewed:progress:{user_id}:{video_id} → { "pct": 75, "updated": "..." }`
-   - Badge on card: ✓ Watched dot or overlay in top-right corner
-   - "Continue watching" section on browse page top, sorted by most recent
-
-**Redis key namespace summary:**
-
-| Feature | Key pattern | Data type | Example |
-|---|---|---|---|
-| Greets | `greets:{video_id}` | Set | `greets:andropolis` → `{"user42", "user99"}` |
-| Rate limit | `ratelimit:upload:{uid}:{window}` | String | `ratelimit:upload:user42:1722300000` → `"3"` |
-| Watchers | `watching:{video_id}` | String | `watching:andropolis` → `"12"` |
-| Trending | `trending:weekly` | Sorted Set | `trending:weekly` → andropolis: 142, xtal: 89 |
-| Viewed | `viewed:{user_id}` | Set | `viewed:user42` → `{"andropolis", "xtal"}` |
-| Progress | `viewed:progress:{uid}:{vid}` | Hash | `viewed:progress:u42:andropolis` → `{pct: 75}` |
+5. **Save viewed state** — per-user watch history, powering a "watched" badge
+   on browse cards and a "Continue watching" section. One row carries both
+   membership and progress, which Redis needed a Set plus a Hash for.
+   - `INSERT INTO viewed … ON CONFLICT(user_id, object_key)
+      DO UPDATE SET pct = ?, updated_at = ?` at ≥50 % watched
+   - Browse grid: one `WHERE user_id = ? AND object_key IN (…)` for the page
+   - "Continue watching": `WHERE user_id = ? AND pct < 95 ORDER BY updated_at
+     DESC LIMIT 12`
 
 **UI considerations:**
-- All Redis-backed features should degrade gracefully if Redis is
-  unreachable (show 0 counts, hide buttons, fall back to static state)
-- Watchers count uses a debounced heartbeat (batch updates, don't fire
-  INCR on every render tick)
-- Greets button should be optimistic UI (toggle instantly, roll back on
-  error)
-- Trending section should cache its ZREVRANGE result in a client-side
-  variable per page load (not re-fetch on every render)
+- All Worker-backed features must degrade gracefully when the API is
+  unreachable (show 0 counts, hide buttons, fall back to static state) — the
+  site must stay usable as a pure static player.
+- Batch per page, never per card: one greets query and one viewed query for
+  the whole grid.
+- Greets button uses optimistic UI (toggle instantly, roll back on error).
+- Watchers uses a debounced heartbeat; see the write-volume caveat above.
 
-**Gating:** (Upstash Redis catalog update) must be operational
-for the Redis instance + REST URL to exist. Features can ship incrementally
-once Redis is available — greets and watched state can ship together,
-trending and watchers can follow.
+**Gating:** (D1 database + Worker data API). Features can ship
+incrementally — greets and viewed state share the simplest shape and can go
+first; trending is then a pure read on top of them; watchers should go last
+because it is the only write-on-a-timer feature.
 
-**Scope note:** ~4-6 person-hours per feature (greets, rate limit,
-watchers, trending, viewed) = ~20-30h total. Features can be shipped
-independently in any order once Redis is available.
+**Scope note:** ~3-5 person-hours per feature = ~15-25h total, somewhat below
+the Redis estimate: trending stops being a maintained sorted set and becomes a
+query, and dedup/progress fall out of the schema instead of being coded.
 
 ### Upload security — presigned URL hardening + JWT gate
 
@@ -557,67 +667,57 @@ Flow:
 
 **Gating:** (upload portal frontend) for the API endpoint that the
 frontend calls. (SceneID auth) for the JWT verification and user
-identity. §B.2 (S3 bucket) for the actual S3 endpoint. b (upload
+identity. §B.2 (S3 bucket) for the actual S3 endpoint. (upload
 rate limits) is an optional dependency — rate limiting can ship in a
 second iteration.
 
-**5. Read-only Redis token for static frontend**
+**5. No database credential in the browser**
 
-The static web player SPA must only use a **read-only Upstash Redis HTTP
-token** when making Redis queries directly from the browser. This prevents
-any frontend-originated data tampering if the token is leaked via browser
-devtools, XSS, or HAR captures.
+> **Rewritten 2026-07-31.** This item used to specify a **read-only Upstash
+> Redis REST token** embedded in the SPA build
+> (`VITE_UPSTASH_REDIS_READ_TOKEN`), reasoning that a leaked read-only token
+> can only read. With the move to Cloudflare D1 that design is not
+> merely unnecessary — it is impossible, and the impossibility is an
+> improvement. D1 exposes no browser-safe token, so **no database credential
+> of any kind reaches a client.**
 
 **Separation of concerns:**
 
-| Token type | Used by | Capabilities | Commands |
-|---|---|---|---|
-| **Read-only** | Static web player (browser) | Read social & catalog data | `GET`, `SCARD`, `SISMEMBER`, `ZREVRANGE`, `SMEMBERS`, `TTL`, `EXISTS` |
-| **Full access** | Backend (farm / Cloud Run) | Write catalog, manage state | `SET`, `SADD`, `INCR`, `PUBLISH`, `EXPIRE`, `ZINCRBY`, `DEL` |
+| Surface | Reaches the database via | Trust |
+|---|---|---|
+| Static web player (browser) | Nothing. Calls the Worker's HTTP API. | Untrusted. Carries a SceneID JWT identifying the *user*, never a database credential. |
+| Worker data API | D1 **binding** — a platform capability, not a secret in a bundle | Trusted. The only D1 client; owns all SQL. |
+| Cloud Run (presign, validation) | Calls the Worker's internal endpoint with a service credential | Trusted, but still not a D1 client — every write goes through one door. |
 
-**How it works with Upstash:**
-
-Upstash Redis supports **read-only REST tokens** natively. When creating
-the Upstash Redis database, generate two tokens:
-- **Default token** — full read/write access (store as env var in the
-  backend: `UPSTASH_REDIS_WRITE_TOKEN`)
-- **Read-only token** — restricted to read commands only (store as env
-  var in the web player build: `UPSTASH_REDIS_READ_TOKEN`)
-
-The read-only token is exposed to the browser (e.g., via a global
-`window.__REDIS_READ_TOKEN` set at build time or served from a runtime
-config endpoint). Even if leaked, an attacker can only read data — they
-cannot mutate greets, increment watchers, publish catalog updates, or
-modify any Redis state.
+The security property becomes structural rather than policy-based: a
+compromised browser cannot issue *any* query, well-formed or not, because no
+endpoint accepts one. Authorisation is per-operation in the Worker ("may this
+JWT greet this key?") instead of per-command in a token scope.
 
 **Scope items:**
-1. **Upstash setup** — during Redis instance creation, generate
-   both a default token and a read-only token. Document both in
-   deploy/README.md with clear warnings about which goes where
-2. **Backend env var** — rename the default Redis token to
-   `UPSTASH_REDIS_WRITE_TOKEN` in the presigned URL backend and
-   catalog worker
-3. **Frontend env var** — add `VITE_UPSTASH_REDIS_READ_TOKEN` to the
-   Vite build. The static app injects `VITE_UPSTASH_REDIS_READ_TOKEN`
-   at build time via `.env` or at runtime via a `/config.js` script
-   served by nginx
-4. **Code audit** — ensure all frontend Redis calls
-   use the read-only token. Write operations (`SADD`, `INCR`, etc.)
-   must never appear in client-side code — they must go through the
-   backend API (presigned URL endpoint for rate limits, or a
-   dedicated reaction API for greets)
-5. **Graceful degradation** — if the read-only token is missing or
-   expired, all Redis-backed features show zeroes/hide gracefully
-   (same as the existing degradation pattern)
+1. **No secret in the bundle** — audit that the build injects no database
+   credential. Only public configuration (media base URL, API base URL) is
+   baked in; see `src/media-base.ts`.
+2. **Worker owns all SQL** — no query text or schema knowledge in client-side
+   code. The SPA calls named endpoints (`/api/greet`, `/api/catalog`), never a
+   query interface.
+3. **Per-operation authorisation** — every mutating Worker endpoint verifies
+   the SceneID JWT, checks the user may perform *that* action on *that*
+   object, then applies the rate limit.
+4. **Service credential for Cloud Run** — the internal write-through endpoint
+   authenticates Cloud Run with a shared secret or mTLS and is not
+   routable from the public internet.
+5. **Graceful degradation** — if the API is unreachable or unconfigured, all
+   social features show zeroes or hide, and the site remains a working static
+   player.
 
-**Gating:** (Upstash Redis instance) must exist for the read-only
-token to be available. backend API must be operational to handle
-write operations that the frontend cannot perform directly.
+**Gating:** (D1 + Worker data API). (SceneID) for the JWT the
+Worker verifies.
 
-**Scope note:** ~2-3 person-hours for token generation + env var audit
-+ frontend injection. The real cost is the backend API for write
-operations (covered in scope). This item is primarily a security
-audit + config change, not a feature build.
+**Scope note:** ~2-4 person-hours — an audit plus the Worker's auth
+middleware. The write-path API that used to be the expensive part of this item
+is now simply where the data layer lives, not extra work created by
+the security model.
 
 **6. Rate-limited greets (likes) at the API level**
 
@@ -635,23 +735,26 @@ liking is a low-cost, high-frequency action.
 | Per-user, global | 60 greet actions per hour | Prevents bulk scripted greeting of many videos |
 | Per-video, global | 500 greets per hour | Prevents coordinated vote manipulation on a single capture |
 
-**Implementation (Redis-based, in the backend API):**
+**Implementation (D1, in the Worker data API):**
 
-All three rules use the same sliding-window Redis pattern as b:
+All three rules reuse the `rate_limits` table and fixed-window pattern from
+— the same statement with a different `action` and window size, so
+there is one limiter implementation rather than three:
 
-# Per-user, per-video (10s cooldown)
-key: ratelimit:greet:{user_id}:{video_id}
-SET key 1 EX 10 NX  →  if returns OK, allowed; if nil, blocked
+```sql
+-- action = 'greet:{user}:{key}'    window = 10 s   limit = 1
+-- action = 'greet:user:{user}'     window = 1 h    limit = 60
+-- action = 'greet:video:{key}'     window = 1 h    limit = 500
+INSERT INTO rate_limits (user_id, action, window_start, count)
+VALUES (?, ?, ?, 1)
+ON CONFLICT(user_id, action, window_start)
+  DO UPDATE SET count = count + 1
+RETURNING count;          -- > limit  →  blocked
 ```
 
-# Per-user, global (60/h)
-key: ratelimit:greet:user:{user_id}:{hour_window}
-INCR key, EXPIRE key 3600  →  if value > 60, blocked
-
-# Per-video, global (500/h)
-key: ratelimit:greet:video:{video_id}:{hour_window}
-INCR key, EXPIRE key 3600  →  if value > 500, blocked
-```
+The three checks and the greet write happen in one Worker request, so a
+blocked greet never reaches the `greets` table. Expired windows are swept by
+the cron; correctness comes from `window_start`, not from the sweep.
 
 **API response on rate limit:**
 
@@ -665,28 +768,27 @@ INCR key, EXPIRE key 3600  →  if value > 500, blocked
   ```
 - The frontend displays a brief non-blocking toast: "Slow down! Wait 8s
   before greeting again"
-- The greet button optimistically toggles (as per a design), but if
+- The greet button optimistically toggles (as per design), but if
   the 429 comes back, it rolls back to the previous state
 
 **Scope items:**
-1. Add `POST /api/greet` endpoint to the backend API (same service as
-   presigned URL issuer, or a new route on it)
-2. Implement the three rate limit rules in Redis using the write token
-   (the frontend can only read greet counts via the read-only token)
+1. Add `POST /api/greet` to the **Worker** data API — it needs the D1
+   binding, so it belongs there rather than on Cloud Run
+2. Implement the three rate limit rules against the `rate_limits` table,
+   reusing the limiter
 3. Wire the frontend greet button to call `POST /api/greet` with the
-   SceneID JWT (`Authorization: Bearer`), instead of writing to Redis
-   directly
+   SceneID JWT (`Authorization: Bearer`). The browser has no database access
+   at all, so this is the only path a greet can take
 4. Implement rollback on 429: optimistic toggle → revert on rate limit
 5. Add rate limit headers to the response (`X-RateLimit-Remaining`,
    `X-RateLimit-Reset`) for debugging and monitoring
 
-**Gating:** backend API must exist for the greet endpoint to live
-on. (Upstash Redis) for the rate limit counters. (SceneID)
-for authenticated user identity. b rate limit pattern can be reused
-(reduces implementation time).
+**Gating:** (D1 + Worker data API) for the endpoint and the counters.
+(SceneID) for authenticated user identity. provides the limiter
+pattern (reduces implementation time).
 
-**Scope note:** ~4-6 person-hours for the greet API endpoint + rate limit
-rules + frontend wiring. Reuses the Redis rate limit pattern from b.
+**Scope note:** ~4-6 person-hours for the greet endpoint + rate limit rules +
+frontend wiring. Reuses the limiter.
 
 **7. Strict CORS policy — no wildcard on write endpoints**
 
@@ -1156,8 +1258,8 @@ the WASM encoder nor the web upload flow writes or reads it.
      the CLI `tags` subcommand and the web forms share one vocabulary
      instead of ad-hoc strings.
    - **Never** embed runtime state: view counts, greets, watchers,
-     progress, upload timestamps, storage keys. Those stay in Redis /
-     the manifest catalog, where they belong.
+     progress, upload timestamps, storage keys. Those stay in the D1
+     data layer or the manifest catalog, where they belong.
 
 3. **Read on upload — metadata first:**
    - `upload.ts`: when a `.zmbc` file is dropped, parse its `"META"` chunk
@@ -1575,51 +1677,59 @@ uploaded video appears in the browse grid without a manual rebuild.
 `catalog.json`) is only generated by the farm (`_write_catalog_json`,
 `/manifest.json` endpoint). Web-uploaded files go straight to S3 via the
 presign relay but never reach the catalog — so the browse page can't see
-them until a farm run or a manual rebuild. proposes Upstash Redis as
-the notification layer to trigger regeneration; this item makes the
-**server-side check the authority** that decides whether/when an upload
-enters the catalog.
+them until a farm run or a manual rebuild. This item makes the **server-side
+check the authority** that decides whether and when an upload enters the
+catalog.
 
 **Design:**
 - The validation endpoint returns a verdict (valid / invalid); on
   **valid + (if moderation is enabled) approved**, the same request path
-  appends the object to the catalog
-- **Catalog update mechanism** (pick per deployment):
-  - **A. Direct write** — the presign backend updates `manifest.json` /
-    `catalog.json` in S3 itself (ListObjects + rewrite, or append the
-    entry). Simplest; fine at low volume. Concurrency: last-writer-wins
-    acceptable, or guard with a version/ETag check
-  - **B. Pub/sub (preferred, ties into )** — the check publishes
-    's `{"event": "upload", "key": ...}` message on the
-    `catalog:updates` channel to Upstash Redis; the farm/catalog worker
-    (already specced in ) regenerates the manifest. Keeps the backend thin and avoids concurrent-rewrite races.
-    **Note:** mechanism B **supersedes** scope item 2's client-side
-    `upload.ts` publish — the server-side check is the single publisher,
-    so one upload triggers exactly one catalog-update event (no
-    double-publish race). It reuses 's `catalog:updates` channel and
-    payload shape so the worker contract stays single-sourced
-- **Entry fields**: the same manifest entry shape the farm writes — name,
-  URL (`lowres-stream/{key}`), dims, frame count, duration, thumbnail
-  ref (the AVIF grid), `platform`/`compo` from the §C.4 key scheme,
-  plus moderation status (`moderated: true/false` from )
-- **Idempotency**: re-running the check on the same key must not duplicate
-  catalog entries — key the manifest lookup by object key
-- **Validation-before-catalog**: never add a file to the catalog that
-  failed the check; the check result gates the catalog update
+  writes the catalog row.
+- **Mechanism — write-through into D1**. On a valid verdict, Cloud Run
+  calls the Worker's internal endpoint, which inserts the row and bumps the
+  catalog version in one transaction:
+
+  ```sql
+  INSERT INTO catalog (object_key, title, …) VALUES (…)
+    ON CONFLICT(object_key) DO UPDATE SET …;
+  UPDATE catalog_meta SET version = version + 1;
+  ```
+
+  There is no notification step and no regeneration job: the catalog *is* the
+  table, so the entry exists the moment the upload is accepted.
+
+  > **Supersedes the earlier A/B choice (2026-07-31).** This item previously
+  > offered *A. direct rewrite of `catalog.json` in S3* (last-writer-wins under
+  > concurrent uploads) or *B. publish to Upstash and let a worker regenerate*.
+  > With D1 both disappear — a row insert has neither the rewrite race of A nor
+  > the extra moving parts of B. It also settles scope item 2: the
+  > server-side check is the only writer, so a client can never publish a
+  > catalog event.
+
+- **Entry fields**: the `catalog` table columns — object key,
+  title, dims, frame count, duration, thumbnail ref (the AVIF grid),
+  `platform`/`compo` from the §C.4 key scheme, and `moderated`.
+- **Idempotency**: `ON CONFLICT(object_key)` makes a retried validation a
+  no-op update rather than a duplicate entry — important because the Cloud Run
+  → Worker call must be safely retryable.
+- **Validation-before-catalog**: never insert a file that failed the 
+  check; the verdict gates the write.
+- **Static-manifest deployments**: a fork running no Worker keeps the farm's
+  `manifest.json` flow — this item then applies only to the D1 path.
 
 **Related prior art:**
 - (server-side check — this item extends its verdict into catalog
-  writes), (Upstash catalog refresh — mechanism B), 
-  (moderation state — `moderated` field in the entry), (upload
-  portal), farm `_write_catalog_json` (entry shape reference)
+  writes), (D1 data layer + write-through contract), 
+  (moderation state — `moderated` column), (upload portal), farm
+  `_write_catalog_json` (entry shape reference)
 
-**Gating:** (the check itself). Mechanism B additionally needs
-(Upstash); mechanism A needs only the presign backend (shipped for
-dev). No hard blockers — this can ship with either mechanism.
+**Gating:** (the check itself) and (the D1 catalog table and the
+Worker's internal write endpoint).
 
-**Scope note:** ~3-5 person-hours for mechanism A (direct append/rewrite
-in the backend + idempotent keying) or ~2-3h to add the verdict
-publish hook on top of (mechanism B), + ~1-2h for tests.
+**Scope note:** ~2-4 person-hours — the verdict hook, the internal
+call to the Worker, and the idempotent upsert — plus ~1-2h for tests. Less
+than the mechanisms it replaces: there is no manifest rewrite to make
+concurrency-safe and no notification channel to operate.
 
 ---
 
