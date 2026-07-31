@@ -91,7 +91,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 9 active open + 1 deferred post-1.0
+**Status:** 12 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -1101,7 +1101,258 @@ infrastructure is already shipped.
 
 **Scope note:** ~8-12 person-hours for Option A (JS-side concat), ~16-24h
 for Option B (new WASM multi-input API). Plus UI work for the file list
-widget (~4-6h) and tests (~4-6h).t config isolation).
+widget (~4-6h) and tests (~4-6h).
+
+### Write metadata into the .zmbc META chunk — file-level traceability, read-on-upload
+
+**Status:** [ ] open — Priority: Medium
+
+Write constant (immutable) metadata into the `.zmbc` file's own `"META"`
+chunk at transcode/import time so each video file carries its provenance
+with it — and, on upload, read that metadata back out of the file first to
+prefill the portal/studio forms.
+
+**Motivation:** Today the `.meta.json` sidecar is the only home for
+descriptive metadata (title, group, platform, release info, …). The
+sidecar can be lost, renamed, or divorced from the file it describes, and
+a `.zmbc` file shared directly (downloaded, emailed, re-hosted) carries no
+traceability. The container already has a `"META"` fourcc chunk
+(, null-separated `name=value` pairs, updateable without
+invalidating payload CRCs) and a CLI `tags set` subcommand — but neither
+the WASM encoder nor the web upload flow writes or reads it.
+
+**Design:**
+
+1. **Write META chunk at transcode/import time (all three paths):**
+   - **CLI encoder (`pack`):** accept `--meta key=value` flags (repeatable)
+     or a `--meta-json file.json`; emit the `"META"` chunk after the
+     `ZMBC` header chunk, before the first `GOP\0` chunk (same position the
+     `tags set` subcommand already uses).
+   - **WASM encoder (`encode_avi` / `encode_avis`):** add an optional
+     `metadata` argument to the JS API; when present, `encoder.rs` embeds
+     the META chunk in the output buffer (mirror the CLI's
+     `write_metadata` + `write_chunk` flow).
+   - **Farm pipeline:** after Pouët metadata is confirmed (META-1 worker),
+     stamp the produced `.zmbc` with the confirmed const fields before
+     writing to the output directory — reuse the `tags set` code path.
+
+2. **Const fields only** — embed exactly the immutable provenance fields
+   the user has identified, nothing volatile:
+   - `title`, `author` / `group`, `category`/`type`, `platform`,
+     `release_date`, `release_party`, `compo`, `rank`/`popularity`,
+     `pouet_id`, `tags`, `capture_date`
+   - `rank`/`popularity` are **quasi-const**: immutable by hand, but
+     refreshed on a slow scheduled cadence by the monthly job —
+     the META chunk is re-writable without invalidating payload CRCs,
+     so a monthly in-place update is safe and doesn't violate the
+     const-fields rule.
+   - Add new well-known `TAG_*` constants for these keys in
+     `zmbc-core/src/metadata.rs` (currently only `title`, `author`,
+     `capture_date`, `description`, `tags`, `thumbnail_frame` exist) so
+     the CLI `tags` subcommand and the web forms share one vocabulary
+     instead of ad-hoc strings.
+   - **Never** embed runtime state: view counts, greets, watchers,
+     progress, upload timestamps, storage keys. Those stay in Redis /
+     the manifest catalog, where they belong.
+
+3. **Read on upload — metadata first:**
+   - `upload.ts`: when a `.zmbc` file is dropped, parse its `"META"` chunk
+     first (the WASM decoder already has `parse_metadata_json()` in
+     `zmbc-decoder-wasm/src/decoder.rs` — expose it via the JS surface)
+     and prefill the portal metadata form from the file's own tags before
+     falling back to the filename-derived title (`prefillMetaTitle`).
+   - After AVI→ZMBC transcode in the browser, write the (const) fields the
+     user has already filled in the portal into the produced file's META
+     chunk, so the downloaded result is self-describing.
+
+4. **Studio / player display (optional follow-on):**
+   - `studio.ts` could read the META chunk as a fallback source when no
+     `.meta.json` sidecar exists.
+   - `simple-player` / watch page could show the file's own title/group in
+     the info overlay.
+
+**Related prior art:**
+- `"META"` chunk format: `docs/FORMAT.md` (fourcc-chunked
+  container), `crates/zmbc-core/src/metadata.rs` (`Metadata`,
+  `write_metadata`/`read_metadata`, well-known `TAG_*` constants)
+- CLI `tags show` / `tags set` subcommand: `crates/zmbc-encoder/src/tags.rs`,
+  `docs/CLI.md`
+- WASM decoder metadata read: `parse_metadata_json()` in
+  `zmbc-decoder-wasm/src/decoder.rs` (currently `pub(crate)`, needs JS
+  export)
+- Upload portal metadata editing + `.meta.json` sidecar: , 
+- §C.2 (Metadata UX tags) also touches title/author/capture-date tag
+  handling — extends that vocabulary into the file's META chunk
+
+**Gating:** None — purely in-repo encoder + frontend work. The container
+format, CLI tooling, and WASM decoder read path already exist.
+
+**Scope note:** ~6-10 person-hours for encoder-side META write (CLI +
+WASM), ~4-6h for farm stamping, ~4-6h for upload read-prefill + tests.
+
+### Scheduled Pouët popularity refresh — monthly job to update stored ratings
+
+**Status:** [ ] open — Priority: Medium
+
+Add a scheduled job (monthly) that refreshes **popularity / vote-avg
+ratings from the Pouët API** for every video in the catalog, keeping the
+stored metadata (catalog entries, `.meta.json` sidecars, and — once 
+lands — the file's META chunk) in sync with pouët.net as production
+ratings drift over time.
+
+**Motivation:** Pouët popularity is not static — a production's vote
+average and vote count change as new users rate it. The platform stores
+`popularity` in the farm's catalog entries (used to mark featured
+productions, e.g. `popularity >= 0.8` at `app.py:2353`) and in the
+studio/upload metadata forms. If nothing ever refreshes it, the stored
+rating grows stale and "featured"/sort-by-popularity decisions drift
+from reality. Pouët itself is the canonical source — a monthly pull is
+cheap (one `GET /v1/prod/{id}` per production) and keeps the platform
+self-healing without manual re-edits.
+
+This job reconciles 's const-fields rule: `rank`/`popularity` are
+**quasi-const** — immutable by hand, but refreshed on this slow,
+scheduled monthly cadence. The META chunk is re-writable in place
+without invalidating payload CRCs, so the monthly update is safe.
+
+**Design:**
+
+1. **Job scheduler:**
+   - A monthly cron-like job (systemd timer / APScheduler inside the
+     farm / GitHub Actions scheduled workflow) that iterates the
+     catalog's productions that have a `pouet_id`.
+   - Configurable interval (default: 1st of month, 02:00) + a manual
+     trigger endpoint (`POST /api/pouet/refresh`) for on-demand runs.
+
+2. **Refresh path (reuse existing farm API code):**
+   - For each catalog entry with `pouet_id`, call the same
+     `_fetch_pouet_by_id()` helper the farm already uses
+     (`backend/zmbc-encode-farm/app.py:1391`) — no new HTTP plumbing.
+   - Update `popularity` (+ optionally `rank`/`ranked`, vote count if
+     the API exposes it) in:
+     - the catalog entry dict (`_write_catalog_json`),
+     - the video's `.meta.json` sidecar, and
+     - the `.zmbc` META chunk via the `tags set` path ('s write
+       machinery) — the META chunk is re-writable without invalidating
+       payload CRCs, so this is safe.
+   - Skip entries without `pouet_id` (can't refresh what isn't linked).
+
+3. **Rate limiting / API etiquette:**
+   - Insert the farm's existing 100 ms inter-request delay between
+     fetches (already used by `_search_pouet_api`) and cap concurrent
+     requests — a full catalog pull should stay a gentle trickle, not a
+     burst.
+   - Log a per-run summary (N refreshed, M skipped, E errors) and only
+     rewrite files whose popularity actually changed (avoid churning
+     git-tracked/uploaded artifacts for zero-diff runs).
+
+4. **Failure handling:**
+   - Errors are non-fatal: a production whose fetch fails keeps its
+     previous stored popularity and is reported in the run summary.
+   - Optional alerting (log line / exit code for CI) if the error rate
+     exceeds a threshold.
+
+**Related prior art:**
+- Farm Pouët API integration: `_fetch_pouet_by_id` (`app.py:1391`),
+  `_fetch_pouet_candidates` (`app.py:1356`), `_search_pouet_api`
+  (`app.py:1220`), Pouët metadata worker (`META-1`), catalog
+  `popularity` field + featured threshold (`app.py:2353`)
+- (META chunk write machinery) — this job is the natural
+  consumer/refresher of the `rank`/`popularity`/`pouet_id` fields 
+  embeds
+- (catalog update after upload) — a sibling catalog-refresh path
+
+**Gating:** None for the farm-side refresh (Pouët API is already in use).
+The META-chunk write portion is gated on 's write machinery; the
+catalog/sidecar refresh can ship independently.
+
+**Scope note:** ~4-6 person-hours for the scheduled job + refresh loop,
+~2-3h for the manual trigger endpoint + tests, ~1h for deployment docs
+(timer/service setup).
+
+### GOP slider thumbnails — one AVIF grid per file for easy thumbnail picking
+
+**Status:** [ ] open — Priority: Medium
+
+After import/transcoding, generate **one slider thumbnail per GOP** and
+compose them into a **single AVIF grid image** (contact sheet / sprite
+sheet) stored alongside the `.zmbc`. The studio's thumbnail picker and
+the watch page then slide over the grid instantly instead of decoding
+frames on demand, making "pick the main thumbnail" fast and visual.
+
+**Motivation:** The studio thumbnail selector (`studio.ts`) currently
+shows a single live preview driven by a frame scrubber + `decodeFrameAt`
+— every scrub position decodes a full frame in WASM. For a 3,800-frame
+capture (e.g. `stuff-concat-opus160.zmbc`) that's slow and jumpy, and
+nothing visual tells the user what each GOP region contains. A pre-
+generated grid of GOP thumbnails gives a filmstrip overview — one cell
+per GOP, i.e. one cell per fixed-size time slice (default 256 frames,
+gop_size configurable), not per detected scene — that slides smoothly.
+
+**Design:**
+
+1. **Per-GOP thumbnail extraction:**
+   - After transcode, grab one representative frame per GOP — the GOP's
+     first frame / keyframe (cheap: the ZIDX per-GOP seek index
+     gives exact GOP boundaries, so each thumbnail is one seek + one
+     decode instead of a full scan).
+   - Downscale to a small uniform cell size (e.g. 160×120 or 16:10
+     variant matching the source PAR).
+
+2. **AVIF grid composition:**
+   - Compose all GOP thumbnails into a single AVIF **grid image**
+     (fixed column count, e.g. 8 or 10 cols, rows filled in order;
+     store the exact layout so the slider can map grid cells → GOP
+     indices).
+   - **CLI / farm:** reuse the existing AVIF encoder in
+     `crates/zmbc-inspect/src/render.rs` (`render_snapshot_avif`,
+     `encode_avif_base64` via `ravif`) — add a grid variant that returns
+     one AVIF instead of base64.
+   - **WASM / browser:** use `canvas.toBlob("image/avif")` with a PNG
+     fallback (same pattern §C.3 already established) after the browser
+     transcode completes.
+   - Grid file name convention (e.g. `{name}-gopgrid.avif`) and layout
+     descriptor (`{cols, rows, cellW, cellH, count}`) stored either as a
+     small JSON sidecar or as META-chunk entries / `thumbnail_*
+     ` metadata.
+
+3. **Slider integration:**
+   - `studio.ts`: replace the scrubber-only flow with a **grid slider**
+     showing the AVIF grid scaled to a filmstrip; sliding maps position
+     → cell → GOP index → live preview via the existing
+     `showPreviewFrame()`/`decodeFrameAt()` path for the selected frame.
+   - The existing `thumbnail_keyframe` / `selectedThumbnailFrame`
+     metadata contract stays unchanged — the grid just makes the picking
+     UX instant.
+   - `watch.ts` / browse cards can reuse the same grid for hover filmstrip
+     previews (the §C.3 browse-card hover already does a small cycling
+     animation — a grid enables a smoother per-GOP strip).
+
+4. **Generation points (mirror 's three write paths):**
+   - CLI encoder `pack` post-step / `zmbc-inspect` snapshot command
+   - Farm pipeline (already has `_find_thumbnail` / `extract_thumbnails`
+     wiring — extend it to also emit the GOP grid)
+   - Browser transcode (WASM encoder + canvas AVIF)
+
+**Related prior art:**
+- AVIF pipeline already shipped (§C.3): browser `toBlob("image/avif")`,
+  desktop player, Rust reports, farm thumbnails; `ravif`-based
+  `render_snapshot_avif` in `crates/zmbc-inspect/src/render.rs`
+- Studio thumbnail selector + `thumbnail_keyframe`: `studio.ts`
+  (`showPreviewFrame`, `setupLivePreview`, `updateSelectedThumbnailDisplay`)
+- ZIDX per-GOP seek index — enables cheap one-seek-per-GOP
+  extraction
+- META chunk — a natural home for the grid layout descriptor
+- Farm `_find_thumbnail` / `extract_thumbnails` config
+  (`backend/zmbc-encode-farm/app.py:514`)
+
+**Gating:** None — AVIF machinery and the per-GOP seek index already
+ship. The WASM-side grid generation depends on browser AVIF support
+(fallback PNG acceptable).
+
+**Scope note:** ~8-12 person-hours for CLI/farm grid generation (extract +
+compose + layout descriptor), ~6-10h for the WASM/browser generation
+path, ~6-8h for the studio grid slider UX, ~4-6h for tests.
 
 ---
 
