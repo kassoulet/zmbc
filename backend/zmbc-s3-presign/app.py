@@ -27,6 +27,8 @@ Usage:
 
 import os
 import asyncio
+import json as json_lib
+import struct
 import subprocess
 import tempfile
 import logging
@@ -266,6 +268,135 @@ def generate_thumbgrid(src_path: str) -> tuple[bytes, bytes] | None:
                     pass
 
 
+# ── Manifest update (post-upload catalog) ──────────────────────────────────
+# After a .zmbc file is successfully uploaded to S3, the relay updates the
+# bucket's manifest.json so the web player's browse grid reflects the new
+# video without a manual catalog rebuild. The manifest sits at the bucket
+# root (alongside the OBJECT_KEY_PREFIX directory).
+
+MANIFEST_KEY = os.environ.get("MANIFEST_KEY", "manifest.json")
+UPLOAD_MANIFEST = os.environ.get("UPLOAD_MANIFEST", "1") == "1"
+
+
+def parse_zmbc_header_from_bytes(data: bytes) -> dict | None:
+    """Parse ZMBC header info from raw bytes (in-memory, no subprocess).
+
+    Returns a dict with width, height, frame_count, framerate_num,
+    framerate_den, pixel_format, compression, audio_codec, or None if the
+    data doesn't look like a valid ZMBC file.
+    """
+    if len(data) < 44:
+        return None
+    # Verify chunk envelope: fourcc "ZMBC" at offset 0.
+    if data[0:4] != b"ZMBC":
+        return None
+    # Content starts at offset 12 (past the 12-byte chunk envelope).
+    content = data[12:44]
+    if len(content) < 32:
+        return None
+
+    version, width, height, pixel_format, compression = struct.unpack_from(
+        "<HHHBB", content, 0
+    )
+    if version != 1:
+        return None
+
+    audio_codec, audio_channels, audio_bits, audio_sample_rate = (
+        struct.unpack_from("<BBBI", content, 8)
+    )
+    framerate_num, framerate_den, frame_count, flags, dar = struct.unpack_from(
+        "<IIIBB", content, 15
+    )
+
+    return {
+        "width": width,
+        "height": height,
+        "frameCount": frame_count,
+        "framerateNum": framerate_num,
+        "framerateDen": framerate_den,
+        "pixelFormat": pixel_format,
+        "compression": compression,
+        "audioCodec": audio_codec,
+    }
+
+
+async def update_manifest_in_s3(
+    client,
+    bucket: str,
+    object_key: str,
+    header_info: dict,
+    thumbgrid_key: str | None,
+) -> None:
+    """Read the bucket's manifest.json, upsert an entry for the new .zmbc,
+    and write it back. Best-effort: failures are logged but never fail the
+    upload (the file is already in the bucket)."""
+    try:
+        # 1. Read current manifest from S3 (or start fresh).
+        manifest: dict
+        try:
+            resp = await asyncio.to_thread(
+                client.get_object,
+                Bucket=bucket,
+                Key=MANIFEST_KEY,
+            )
+            body = await asyncio.to_thread(resp["Body"].read)
+            manifest = json_lib.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            # No existing manifest — create an empty one.
+            manifest = {
+                "version": 1,
+                "baseUrl": "/",
+                "entries": [],
+            }
+
+        entries: list[dict] = manifest.get("entries", [])
+
+        # 2. Derive display title from the object key stem.
+        stem = object_key.rsplit("/", 1)[-1]
+        if stem.endswith(".zmbc"):
+            stem = stem[:-5]
+        title = stem.replace("_", " ").replace("-", " ").title().strip()
+
+        # 3. Build the manifest entry.
+        entry: dict = {
+            "url": object_key,
+            "title": title,
+            **header_info,
+        }
+        if thumbgrid_key:
+            entry["thumbnail"] = thumbgrid_key
+
+        # 4. Upsert: replace existing entry with the same url, or append.
+        found = False
+        for i, existing in enumerate(entries):
+            if existing.get("url") == object_key:
+                entries[i] = entry
+                found = True
+                break
+        if not found:
+            entries.append(entry)
+
+        manifest["entries"] = entries
+
+        # 5. Write back to S3.
+        await asyncio.to_thread(
+            client.put_object,
+            Bucket=bucket,
+            Key=MANIFEST_KEY,
+            Body=json_lib.dumps(manifest, indent=2).encode("utf-8"),
+            ContentType="application/json",
+            CacheControl="no-cache",
+        )
+        log.info(
+            "Manifest updated: %s — %d entries total",
+            object_key,
+            len(entries),
+        )
+    except Exception as exc:
+        log.error("Manifest update failed (non-fatal): key=%s error=%s",
+                  object_key, exc)
+
+
 # ── Request / response schemas ────────────────────────────────────────────────
 
 
@@ -351,6 +482,7 @@ async def upload_file(
     if is_zmbc and not body:
         raise HTTPException(status_code=422, detail="empty upload")
     tmp_path = None
+    thumb_key: str | None = None
     try:
         # ── server-side validation before the object hits S3 ──
         # Only `.zmbc` payloads are validated; sidecars (.meta.json,
@@ -417,6 +549,18 @@ async def upload_file(
                 except Exception as exc:
                     log.error("Thumbgrid S3 put failed (non-fatal): key=%s error=%s",
                               thumb_key, exc)
+
+        # ── Update manifest.json so the web player sees the new video ──
+        if UPLOAD_MANIFEST and is_zmbc:
+            header_info = parse_zmbc_header_from_bytes(body)
+            if header_info:
+                await update_manifest_in_s3(
+                    client, UPLOAD_BUCKET, key, header_info, thumb_key
+                )
+            else:
+                log.warning(
+                    "Cannot parse ZMBC header for manifest update: key=%s", key
+                )
     finally:
         if tmp_path:
             try:

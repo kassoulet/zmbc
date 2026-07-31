@@ -828,7 +828,7 @@ def _get_zmbc_header_info(filepath: str) -> dict:
         return {}
 
 
-def _stamp_zmbc_meta_chunk(zmbc_path: str, pouet_meta: dict) -> None:
+async def _stamp_zmbc_meta_chunk(zmbc_path: str, pouet_meta: dict) -> None:
     """Stamp Pouët const fields into the .zmbc file's META chunk.
 
     Calls `zmbc-encoder tags set --input <path> --meta key=value ...` to embed
@@ -1201,7 +1201,7 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                                 state._write_video_metadata(str(out_path), prod_name)
                                 # stamp Pouët const fields into the .zmbc META chunk.
                                 if job.meta_confirmed:
-                                    _stamp_zmbc_meta_chunk(str(out_path), job.meta_confirmed)
+                                    await _stamp_zmbc_meta_chunk(str(out_path), job.meta_confirmed)
                                 break
                         except OSError:
                             pass
@@ -1751,7 +1751,7 @@ async def concat_worker_loop(
             # stamp Pouët const fields into the concat .zmbc META chunk.
             pouet_meta = state._lookup_pouet_meta(prod_name)
             if pouet_meta:
-                _stamp_zmbc_meta_chunk(str(output_path), pouet_meta)
+                await _stamp_zmbc_meta_chunk(str(output_path), pouet_meta)
 
         state.write_report_json(config["data_dir"])
         info.current_job = None
