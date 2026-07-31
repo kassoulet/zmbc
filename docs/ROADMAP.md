@@ -98,7 +98,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 15 active open + 1 deferred post-1.0
+**Status:** 14 active open + 1 deferred post-1.0 + 1 closed this session. shipped 2026-07-31 (commit `4805dbd`).
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -2083,51 +2083,43 @@ configurable prefix), (static-host deployment).
 
 ### Strip redundant Ogg/Opus headers per GOP — reduce per-GOP audio overhead
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] closed (2026-07-31, commit `4805dbd`) — Priority: Medium
 
 The Opus encoding path (`ffmpeg.rs:encode_pcm_to_opus()`) shells out to
 `ffmpeg -c:a libopus -f ogg`, which wraps each GOP's audio in an Ogg
-container. Every GOP gets a duplicate OpusHead (identification header,
-~19 bytes), OpusTags (vendor/comment string, ~50–200 bytes), and Ogg
-page framing overhead. For a 16-GOP file that's 16× the waste — the
-OpusHead and OpusTags are identical across all GOPs because the codec
-config (sample rate, channels, bitrate) is constant per encode.
+container. Every GOP gets a duplicate OpusTags page (vendor/comment string,
+~50–200 bytes). For a 16-GOP file that's 16× the waste — the tags are
+identical across all GOPs.
 
-Current Opus decode path (player + WASM) handles Ogg-wrapped Opus via
-`audiopus_sys` / browser `AudioDecoder` which parse Ogg pages natively.
-If we strip the headers, the decode path must also be updated to handle
-raw Opus packets or to inject the headers once at decode time.
+**Shipped approach: strip OpusTags, keep OpusHead + Ogg framing.**
+`strip_opus_tags()` walks Ogg pages, removes only the page whose data
+starts with `"OpusTags"`. The OpusHead page (codec config, ~19 bytes)
+and all audio data pages are preserved. At decode time no injection is
+needed — OpusHead is already at the start of every GOP stream.
 
-**Approach (preferred): strip Ogg headers, keep Opus packets**
-- After ffmpeg produces the Ogg stream, parse and strip the OpusHead
-  and OpusTags pages (first 2–3 Ogg pages), writing only the raw Opus
-  packet pages. These still have Ogg page framing (packet boundaries)
-  but without the redundant headers.
-- At decode time, prepend a cached OpusHead + OpusTags once before the
-  stream of packets.
-- Net saving: ~80–250 bytes per GOP, i.e. ~1–4 KB on a 16-GOP file.
-  Modest in absolute terms but the per-GOP duplication is unnecessary
-  and the headers are metadata, not audio.
+- `ffmpeg.rs`: `strip_opus_tags()` (51 lines) + `encode_pcm_to_opus()`
+  calls it, logging `N → M bytes (90 saved)`.
+- `ffmpeg.rs` tests: 7 unit tests with hand-crafted 3-page Ogg Opus
+  streams pinning the page boundary arithmetic.
+- `e2e_opus_audio_pipeline.rs`: `decode_ogg_opus()` now checks
+  OpusHead/OpusTags magic bytes instead of assuming fixed packet
+  positions — works with both stripped and unstripped streams.
+- **Real-world saving:** ~90 bytes per GOP (constant — the vendor
+  string + empty comment list in ffmpeg's default output). For a
+  200-GOP capture that's ~18 KB; more importantly, it eliminates
+  the per-GOP duplication of metadata that should appear once.
+- **Verify passes** (`cargo test --workspace` 0 failures), **desktop
+  player plays back** (headless screenshot written), **E2E Opus audio
+  round-trip test passes**.
 
-**Alternative: raw Opus packets (no Ogg at all)**
-- Use `-f opus` instead of `-f ogg` in the ffmpeg invocation. This
-  produces a raw Opus byte stream without Ogg framing.
-- Decode requires the `opus` crate's `packet::decode()` which needs
-  explicit packet boundaries. Without Ogg pages, the decoder must
-  either know the frame size ahead of time (depends on sample rate
-  and frame duration) or scan for sync codes.
-- The prior attempt at this was discarded (see comment in `ffmpeg.rs`
-  line 598–601) because Ogg framing provides unambiguous packet
-  boundaries. Raw Opus would need a side channel for frame sizes or
-  a TOC-parsing approach.
+**Deferred:** decode-time OpusHead injection for decoders that require
+self-contained streams (current decoders are fine — OpusHead is the
+first page of every GOP). Raw-Opus (`-f opus`) approach rejected
+because Ogg page framing provides unambiguous packet boundaries that
+audiopus_sys / browser AudioDecoder parse natively.
 
-**Scope:** ~8–16h. Gated on nothing — pure encoder/decoder work. The
-Ogg-header-strip approach (preferred) preserves the existing Ogg page
-framing that the decoder relies on while removing only the redundant
-identification metadata.
-
-**Cross-references:** §3.3 (per-GOP audio), `ffmpeg.rs:encode_pcm_to_opus()`,
-`audio.rs:GopAudioStream`.
+**Cross-references:** §3.3 (per-GOP audio), `ffmpeg.rs:encode_pcm_to_opus()`
++ `strip_opus_tags()`, `audio.rs:GopAudioStream`.
 
 ---
 
