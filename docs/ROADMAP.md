@@ -91,7 +91,7 @@ strip event is recorded inline in the §A tier Status: header below.
 
 ## §A — Active in-repo work
 
-**Status:** 12 active open + 1 deferred post-1.0
+**Status:** 14 active open + 1 deferred post-1.0
 . –`[x]` closed entries were stripped from
 this tier body on 2026-07-25; their closure narratives remain in the
 `[current]:` audit-trail entries above as canonical archaeology
@@ -1354,11 +1354,214 @@ ship. The WASM-side grid generation depends on browser AVIF support
 compose + layout descriptor), ~6-10h for the WASM/browser generation
 path, ~6-8h for the studio grid slider UX, ~4-6h for tests.
 
+### Server-side thumbnail generation + fast .zmbc validation (upload moderation)
+
+**Status:** [ ] open — Priority: High
+
+Generate **one thumbnail per GOP on the server** at upload time — not in
+the browser — so uploaded content is verified and moderated server-side,
+and reject malformed/malicious `.zmbc` files before they are served.
+
+**Motivation (security remediation):** Thumbnails generated client-side
+(the browser path, the studio picker) are not trustworthy for
+moderation: an attacker's browser can claim anything. To remediate
+against illegal/malicious uploads, the server must independently look
+at the actual decoded video content and decide. Two concrete needs:
+1. **Fast valid-`.zmbc` detection** — accept/reject an upload in
+   milliseconds without decoding everything.
+2. **Server-side per-GOP thumbnails** — one thumbnail per GOP, rendered
+   from the real content, so a human (or automated classifier) can
+   verify what was uploaded and pick the main thumbnail from real
+   frames.
+
+**Feasibility analysis (keyframe early-stop):**
+
+- **Every GOP opens with a keyframe.** The GOP lead-in's `flags` byte
+  has bit 0 = keyframe, set on **every** GOPBlock; the first frame of a
+  GOP is always a keyframe (`docs/FORMAT.md` §3.3).
+- **The keyframe is the PREFIX of one compressed stream.** The
+  `gop_video_payload` is a single zlib/zstd stream over
+  `keyframe ++ delta_1 ++ … ++ delta_{frame_count-1}`. The lead-in's
+  `keyframe_decompressed` field gives the byte boundary: bytes
+  `[0..keyframe_decompressed]` of the decompressed stream are the
+  keyframe body (flags byte, optional pal8 palette, then compressed
+  keyframe data).
+- **So: yes — read the beginning of the GOP's video payload, decompress
+  only up to `keyframe_decompressed`, and stop.** No delta decoding, no
+  full-GOP decompression. zstd supports frame-level streaming; zlib
+  inflate can stop early. Bounded work per GOP ≈ one keyframe's worth
+  of decompression + the inner-ZMBV keyframe decode + downscale.
+- **Where the compressed stream starts:** the video payload begins
+  after the 28-byte lead-in **plus** the optional 15-byte §6.35
+  `GopTimeAudio` block (gated by `HeaderFlags` bits 3/4,
+  `has_per_gop_time_audio_block`) — read the header flags first, then
+  skip lead-in + time-audio to land on `gop_video_payload`.
+- **GOP boundaries come free from the ZIDX seek index**: each
+  ZIDX entry is the GOP block size (4 bytes), so the validator can
+  seek straight to each GOP's chunk start without scanning frames.
+  Note the ZIDX sits at EOF and `gop_count` is not derivable from the
+  header (gop_size isn't stored) — reuse `ZmbcIndex::parse_from_end`
+  (already used by the decoder-wasm): seek to EOF, read the trailing
+  `"ZMBC"` sentinel, and walk the index entries backward to the chunk
+  header.
+
+**Design:**
+
+1. **Fast validation endpoint** (in the presign/upload backend or a
+   lightweight validator service — `backend/zmbc-s3-presign` currently
+   has zero validation):
+   - Read the `"ZMBC"` header chunk: magic, version, dimensions,
+     pixel format / compression / audio enums (reject unknown enum
+     bytes — `ZmbcHeader::read` already hard-rejects them), sane
+     `frame_count` bound.
+   - Walk the ZIDX chunk at EOF: entry count vs `frame_count`
+     consistency, sentinel presence. A missing footer index is itself a
+     reject case (`SeekableZmbcReader::index()` returns `None` for
+     malformed/incomplete uploads).
+   - Spot-check the first GOP chunk envelope + CRC-32C. Note the CRC is
+     over the GOP's full content, so verifying it costs one full GOP
+     read (usually ≈ one keyframe — small); if a strict sub-second
+     reject path is required, either accept that single bounded read or
+     state that the fast path skips CRC verification (header+ZIDX only)
+     and defers CRC to a background full scan. Reject files that fail
+     any check with a clear reason (reusable by a `zmbc-inspect
+     validate` subcommand).
+   - Target: accept/reject in well under a second even for large files
+     (no full decode on the reject path).
+
+2. **Server-side per-GOP thumbnail extraction** (one per GOP):
+   - For each GOP, use the keyframe early-stop above; decode just the
+     keyframe, downscale, and render a small AVIF via the existing
+     `render_snapshot_avif` / `encode_avif_base64` (`ravif`)
+     machinery in `crates/zmbc-inspect/src/render.rs`.
+   - Compose the GOP thumbnails into the AVIF grid (same layout
+     descriptor) so the studio slider and moderation UI share one
+     artifact.
+   - Run at upload: the presign relay (or a post-upload worker)
+     generates the grid and stores it alongside the object
+     (`{name}-gopgrid.avif` + layout descriptor), keeping the
+     client/browser out of the trust path entirely.
+
+3. **Where it plugs in:**
+   - `backend/zmbc-s3-presign/app.py` — add a validation + thumbnail
+     step in the relay before `put_object` (or a sibling
+     `/api/validate-zmbc` endpoint the frontend can hit).
+   - CLI: add a `zmbc-inspect validate` + `zmbc-inspect thumbgrid`
+     subcommand so the same logic is testable locally and reusable by
+     the farm.
+   - The farm already has `_find_thumbnail` / `extract_thumbnails`
+     wiring — reuse its output conventions.
+
+4. **Relation to ** generates the grid on the client/CLI for
+   UX; generates the same artifact **server-side for trust**. The
+   server grid can replace the client one for moderation, or both
+   can coexist (server = canonical, client = instant preview). Prefer
+   the server grid as the canonical artifact.
+
+**Related prior art:**
+- Format: `keyframe_decompressed` lead-in field + every-GOP-opens-with-
+  keyframe (`docs/FORMAT.md` §3.3), ZIDX per-GOP seek index
+- AVIF: `render_snapshot_avif` / `encode_avif_base64` (`ravif`) in
+  `crates/zmbc-inspect/src/render.rs`; §C.3 AVIF shipped
+- Seek: `SeekableZmbcReader::new()` parses the ZIDX internally and
+  exposes `index()` / `seek_to_frame` (`zmbc-core/src/seekable.rs`) —
+  a validator can reuse this higher-level wrapper instead of calling
+  `parse_from_end` directly
+- Header validation: `ZmbcHeader::read` hard-rejects unknown enums and
+  reserved flag bits (`zmbc-core/src/header.rs`)
+- (client/CLI AVIF grid), (upload security: MIME/size/ttl),
+  (upload portal)
+
+**Gating:** None for the CLI/validator pieces (pure in-repo). The
+server-side endpoint needs the presign backend to be deployable
+.
+
+**Scope note:** ~4-6 person-hours for fast validation (header + ZIDX +
+first-GOP CRC, `zmbc-inspect validate`), ~6-10h for the keyframe
+early-stop extractor + per-GOP AVIF thumbnails + grid, ~4-6h for the
+server endpoint + tests, ~2h for deployment docs.
+
+---
+
+### Moderation email notifications — notify moderators on every upload
+
+**Status:** [ ] open — Priority: High
+
+For security, every uploaded video must be brought to a human moderator's
+attention: send an **email to the moderation queue** containing the video
+info, the thumbnails, and a link to the video. The upload stays
+invisible to the public browse grid until a moderator approves it.
+
+**Trigger points:**
+- **Web uploads:** after the presign backend's `/upload` relay completes
+  `put_object` (`backend/zmbc-s3-presign/app.py`, ) — the natural
+  post-upload hook, already validated by 
+- **Farm encodes:** after transcode output is written (`_write_catalog_json`
+  / `_write_video_metadata`) for the batch pipeline — same email, same
+  queue
+
+**Email content:**
+- **Video info**: name, uploader, size, dimensions, frame count, duration,
+  pixel format, compression, audio codec — sourced from the header already
+  parsed by the browser's WASM header probe on upload (the portal submits
+  it as form fields alongside the file at `/upload`; the Python backend
+  must not call Rust `ZmbcHeader::read` directly — reuse the client-sent
+  fields or a small Rust helper/wasm wrapper), plus the META-chunk
+  const fields (title/group/platform/release) when present
+- **Thumbnails**: the server-side per-GOP AVIF grid (or the
+  keyframe-first still) embedded inline — **PNG fallback** for email
+  clients with spotty AVIF support (the §C.3 canvas `toBlob` pattern
+  already covers this); the stored grid stays AVIF
+- **Link to the video**: the watch URL (`#/watch?url=...`) so the moderator
+  can preview before approving
+
+**Delivery (provider):** no email infra exists in the repo today. Use
+**Resend** (transactional email API — generous free tier, simple REST/SDK,
+HTML + inline images) or plain **SMTP** via env vars. ~<100 emails/month
+at current volume — the free tier comfortably covers it. Config via env:
+`MODERATION_EMAIL_TO`, `RESEND_API_KEY` (or `SMTP_HOST`/`SMTP_USER`/
+`SMTP_PASS`).
+
+**Design:**
+- Non-blocking send — the upload response must not wait on the email
+  (fire-and-forget with a small retry queue, e.g. 3 attempts)
+- HTML email with the AVIF grid embedded as an `image/*` part (or linked
+  from the media CDN) + a moderation action link (approve/reject stub;
+  full approve/reject UI is out of scope here — see note)
+- No hard dependency: if no email provider is configured, log the
+  notification payload to the server log (dev mode) instead of failing
+- A `MODERATION_EMAIL_TO` unset state = moderation disabled (current
+  behavior) — the process becomes effective when the env is set
+
+**Moderation state (minimal):**
+- Upload lands at a **pending** object key prefix (e.g.
+  `pending/{name}.zmbc` — reconcile with the §C.4
+  `{platform}/{compo}/{name}` scheme, e.g. `pending/{platform}/{compo}/`)
+  or a `moderated: false` flag in the manifest entry; the email carries
+  the review link
+- Approve → move/link into the public catalog (`lowres-stream/`); reject →
+  delete or quarantine. A tiny `/api/moderate` endpoint (approve/reject)
+  in the presign backend is the minimum; a dashboard is future work
+
+**Related prior art:**
+- (server-side validation + thumbnails — the email's assets), 
+  (upload portal + relay), (upload security gates), (META
+  chunk const fields for video info), (AVIF grid layout)
+
+**Gating:** (thumbnails for the email) + relay (already
+shipped for dev). Email provider only needed for prod — dev falls back to
+log payload. No hard blockers.
+
+**Scope note:** ~4-6 person-hours for the email sender module (Resend or
+SMTP, HTML template, retry queue) + ~2-4h for the upload/farm hooks + ~2-3h
+for the pending/moderation state + `/api/moderate` stub + ~1-2h for tests
+and deploy docs.
+
 ---
 
 ##    §C — Cosmetic / nice-to-have
 
-**Status:** 3 open (§C.2, §C.4, §C.6). §C.5 shipped. Last-priority parking lot. Pick up when there's time;
+**Status:** 4 open (§C.2, §C.4, §C.6, §C.7). §C.5 shipped. Last-priority parking lot. Pick up when there's time;
 safe to scope down or drop if too-low-value.
 
 ### §C.6 Settings popup — unify colour picker + theme toggle behind a gear icon
@@ -1511,7 +1714,74 @@ preset palette would let users personalise the look.
 
 **Scope note:** ~4-6 person-hours. Pure frontend, no backend changes.
 
----
+### §C.7 Parallelize the web encoder — feasibility
+
+**Status:** [ ] open — Priority: Low
+
+Can the in-browser AVI→ZMBC encoder (`encode_avi` in `zmbc-encoder-wasm`)
+be parallelized to speed up large transcodes?
+
+**Current state (single-threaded):**
+- `encode-worker.ts` runs one Web Worker per encode; the WASM module is
+  single-threaded (no `rayon`, no `wasm_threads`; flacenc's
+  `multithread` is explicitly disabled because
+  `available_parallelism()` panics on wasm32).
+- The streaming GOP pipeline holds one GOP's worth of frames in
+  memory — peak RSS is already bounded to `K × frame_bytes`.
+- The zoom-probe phase decodes ~5/6 of the stream serially before the
+  first GOP is emitted (progress now reported, but still serial work).
+
+**Why it's feasible:** each GOP opens with a keyframe (flags bit 0 on
+every GOPBlock, §3.3), and the ZIDX seek index gives exact GOP
+boundaries. GOPs are therefore **independently decodable+encodable** —
+the classic GOP-level parallelism the container was designed for.
+
+**Option A — N Web Workers (recommended, simplest):**
+- Split the AVI frame stream into GOP-aligned ranges (frame ranges of
+  `gop_size` each), assign each range to its own Worker (each loads its
+  own WASM instance), and have the main thread concatenate the produced
+  GOP chunks in order, rebuilding header + ZIDX.
+- Each worker seeds its ZMBV decoder at its range's keyframe — no
+  cross-range decoder state needed (palettes ride in each keyframe).
+- Memory multiplier: N × (GOP buffer + WASM instance overhead). For 2-4
+  workers on typical captures this stays well within browser budgets.
+- Progress: aggregate each worker's fractional progress, weighted by
+  frames per range.
+
+**Option B — WASM threads (SharedArrayBuffer + pthreads):**
+- Compile with `wasm_threads`/`rayon`, requires COOP/COEP
+  cross-origin-isolation headers on the serving host. Heavier build,
+  more moving parts, and the wasm32 thread-pool + flacenc interactions
+  are risky. Probably not worth it vs Option A.
+
+**Option C — parallel across files (tie-in with ):**
+- When the upload portal transcodes a batch of AVIs, encode
+  each file in its own Worker concurrently. Simplest win — no intra-file
+  splitting needed.
+
+**Caveats to resolve during design:**
+- The zoom probe is global (samples across the whole stream) — decide
+  whether each worker re-probes its own slice or the main thread probes
+  once and broadcasts the result.
+- Audio: per-GOP FLAC slices are derived from pre-computed PCM offsets;
+  each worker needs its range's slice (no shared mutable state).
+- Output assembly must preserve GOP order (header `frame_count` and
+  ZIDX are order-sensitive).
+
+**Related prior art:**
+- Streaming GOP pipeline — per-worker memory model already
+  bounded; multi-GOP output is chunk-atomic
+- Multi-AVI drop — natural Option C pairing
+- Encode progress fix (probe-phase reporting) — progress plumbing to
+  aggregate across workers
+- `encode-worker.ts` single-worker protocol — extend, don't replace
+
+**Gating:** None — purely frontend + WASM build work. Best paired with
+(multi-AVI batch) for the Option C quick win.
+
+**Scope note:** ~8-16 person-hours for Option C (batch parallelism),
+~16-24h for Option A (intra-file GOP splitting + assembly), 20-40h for
+Option B (wasm threads — least recommended).
 
 ---
 
