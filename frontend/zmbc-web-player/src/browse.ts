@@ -36,8 +36,8 @@ const ANIM_FRAME_MS = 150;
  *  the image element's parent card as `__animFrames`). The animation
  *  plays on mouseover and stops on mouseleave. */
 async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<ZmbcMetadata | null> {
+  const decoder = new Decoder();
   try {
-    const decoder = new Decoder();
     await decoder.initWasm();
     await decoder.loadStreaming(url);
     if (decoder.frameCount === 0) return null;
@@ -132,6 +132,11 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
     return meta;
   } catch {
     return null;
+  } finally {
+    // wasm-bindgen objects aren't GC'd by JS — free the decoder's WASM
+    // resources on every path (thumbnails run per card, so this would
+    // otherwise leak one streaming decoder per card per render).
+    decoder.free();
   }
 }
 
@@ -148,6 +153,10 @@ interface FilterState {
 let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [], visibility: "public" };
 
 // ── Render ─────────────────────────────────────────────────────────────
+
+/** The document-level "close dropdown on outside click" handler, tracked so
+ *  `__browseCleanup` can detach it when navigating away. */
+let _browseDocClickHandler: ((e: Event) => void) | null = null;
 
 export function renderBrowse(container: HTMLElement): void {
   // Restore saved filter preferences, falling back to defaults.
@@ -169,6 +178,11 @@ export function renderBrowse(container: HTMLElement): void {
     if (_featuredInterval) {
       clearInterval(_featuredInterval);
       _featuredInterval = null;
+    }
+    // Detach the document-level dropdown-close listener.
+    if (_browseDocClickHandler) {
+      document.removeEventListener("click", _browseDocClickHandler);
+      _browseDocClickHandler = null;
     }
     // Clear any active card hover animation timers.
     const cards = container.querySelectorAll(".card");
@@ -523,12 +537,17 @@ function bindFilters(grid: HTMLElement): void {
     }
   });
 
-  // Dropdown toggles — close on outside click
-  document.addEventListener("click", (e) => {
+  // Dropdown toggles — close on outside click. Tracked module-level so
+  // `__browseCleanup` can detach it when navigating away.
+  if (_browseDocClickHandler) {
+    document.removeEventListener("click", _browseDocClickHandler);
+  }
+  _browseDocClickHandler = (e) => {
     const target = e.target as HTMLElement;
     if (target.closest(".filter-dropdown")) return;
     document.querySelectorAll(".filter-dropdown.open").forEach((el) => el.classList.remove("open"));
-  });
+  };
+  document.addEventListener("click", _browseDocClickHandler);
 
   document.querySelectorAll(".filter-dropdown-toggle").forEach((btn) => {
     btn.addEventListener("click", (e) => {

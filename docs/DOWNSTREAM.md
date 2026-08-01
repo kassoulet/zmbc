@@ -2,6 +2,13 @@
 
 > **Audience:** Engineers who want to fork this repo and deploy their own
 > `.zmbc` video archive, with their own branding, S3 buckets, and content.
+>
+> **Infra split (2026-08-01):** Roadmap references below to infra/platform
+> work now live in
+> [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and
+> [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md)
+> (milestones 0.1.0 / 0.2.0 / 0.3.0). § IDs kept verbatim; `ROADMAP.md`
+> here holds stubs pointing at them.
 
 This guide walks you through **forking this repo** → **configuring it for
 your site** → **rebranding the UI** → **deploying it** to serve your own
@@ -89,9 +96,12 @@ cp backend/deploy/staging/.env.example .env
 | `ZMBC_CDN_BASE_URL` | Base for watch/studio links generated after an upload. Defaults to `ZMBC_MEDIA_BASE_URL`; set it only if links should point somewhere else. |
 | `ZMBC_S3_UPLOAD_URL` | Presigned POST endpoint for the upload portal |
 | `ZMBC_S3_UPLOAD_BUCKET` | Bucket name shown in the upload UI (cosmetic) |
+| `ZMBC_TRANSCODE_DEFAULTS` | Optional JSON blob of default transcode settings, e.g. `{"compression":"zstd","zstdLevel":19,"gopSize":256}`. Pre-fills the `#/encode` and upload-portal transcode options; unset fields keep the built-in defaults. |
+| `ZMBC_TRANSCODE_FORCED` | Optional JSON blob of forced transcode settings (same shape). When ANY forced field is set, the transcode settings UI is hidden and the forced values are always used. |
 
-These reach the browser two ways, resolved by
-`frontend/zmbc-web-player/src/media-base.ts`:
+These reach the browser two ways, resolved by the accessors in
+`frontend/zmbc-web-player/src/media-base.ts` (URLs) and
+`frontend/zmbc-web-player/src/transcode-config.ts` (transcode settings):
 
 **1. Build time (recommended)** — set the env var before `npm run build` and
 Vite bakes it into the bundle:
@@ -112,11 +122,13 @@ environments:
   window.ZMBC_MEDIA_BASE_URL = "https://media.my-site.example";
   window.ZMBC_S3_UPLOAD_URL = "https://api.my-site.example/presign";
   window.ZMBC_S3_UPLOAD_BUCKET = "upload.my-site.example";
+  window.ZMBC_TRANSCODE_DEFAULTS = { "compression": "zstd", "zstdLevel": 19, "gopSize": 256 };
+  window.ZMBC_TRANSCODE_FORCED = { "compression": "zstd" }; // hides the transcode settings UI
 </script>
 ```
 
-> **Read these through the accessors in `media-base.ts`, never as
-> `window.ZMBC_FOO` directly.** Vite's `define` performs a text substitution:
+> **Read these through the accessors in `media-base.ts` / `transcode-config.ts`,
+> never as `window.ZMBC_FOO` directly.** Vite's `define` performs a text substitution:
 > a direct read gets replaced with the build-time literal at compile time, so
 > the runtime global is never consulted and mechanism 2 silently does nothing.
 > The accessors exist to check `window.*` first and fall back to the baked-in

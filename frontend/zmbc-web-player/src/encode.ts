@@ -11,8 +11,26 @@ import init, {
   type AviMetadata,
 } from "zmbc-web-encoder";
 import { navigate } from "./router";
+import {
+  compressionMode,
+  describeTranscodeSettings,
+  hasForcedTranscodeSettings,
+  resolveTranscodeSettings,
+  type TranscodeSettings,
+} from "./transcode-config";
 
 // ── Constants ──────────────────────────────────────────────────────────
+
+/** Built-in code defaults, used when no `ZMBC_TRANSCODE_*` config is set. */
+const CODE_DEFAULTS: TranscodeSettings = {
+  compression: "zstd",
+  zstdLevel: 19,
+  gopSize: 256,
+};
+
+/** Effective settings for this page: forced > configured defaults > code defaults. */
+const effectiveSettings = (): TranscodeSettings =>
+  resolveTranscodeSettings(CODE_DEFAULTS);
 
 /** Warn when estimated peak wasm heap exceeds this threshold. */
 const MEM_WARN_THRESHOLD = 800 * 1024 * 1024; // 800 MB
@@ -55,6 +73,29 @@ let state: EncodeState = {
   memoryWarningDismissed: false,
 };
 
+// ── Settings sync ───────────────────────────────────────────────────────
+
+/** Reflect the effective settings onto the settings controls. */
+function syncSettingsControls(container: HTMLElement): void {
+  const compToggle = container.querySelector("#comp-toggle");
+  compToggle?.querySelectorAll(".toggle-btn").forEach((btn) => {
+    const val = parseInt((btn as HTMLElement).dataset.value || "0", 10);
+    (btn as HTMLElement).classList.toggle("active", val === state.compressionMode);
+  });
+
+  const zstdSlider = container.querySelector("#zstd-level") as HTMLInputElement | null;
+  const zstdVal = container.querySelector("#zstd-level-val");
+  if (zstdSlider) {
+    zstdSlider.value = String(state.zstdLevel);
+    zstdSlider.min = "1";
+    zstdSlider.max = "22";
+  }
+  if (zstdVal) zstdVal.textContent = String(state.zstdLevel);
+
+  const gopInput = container.querySelector("#gop-size") as HTMLInputElement | null;
+  if (gopInput) gopInput.value = String(state.gopSize);
+}
+
 // ── Memory estimation ───────────────────────────────────────────────────
 
 /** Estimate peak wasm heap usage for an encode operation, in bytes.
@@ -83,12 +124,22 @@ export function estimatePeakMemory(
 export async function renderEncode(container: HTMLElement): Promise<void> {
   state.worker?.terminate();
 
+  // Tear down listeners from a previous in-place render ("Encode another"
+  // reuses this container) so window-level handlers don't accumulate.
+  const prevCleanup = (container as any).__encodeCleanup;
+  if (prevCleanup) prevCleanup();
+
+  // Free the previous AviMetadata wasm wrapper before discarding state
+  // (wasm-bindgen objects aren't garbage-collected by JS).
+  state.metadata?.free();
+
+  const settings = effectiveSettings();
   state = {
     aviBytes: null,
     metadata: null,
-    compressionMode: 1,
-    zstdLevel: 19,
-    gopSize: 256,
+    compressionMode: compressionMode(settings.compression),
+    zstdLevel: settings.zstdLevel,
+    gopSize: settings.gopSize,
     wasmReady: false,
     encoding: false,
     result: null,
@@ -99,6 +150,19 @@ export async function renderEncode(container: HTMLElement): Promise<void> {
   };
 
   container.innerHTML = TEMPLATE;
+
+  // Sync the settings controls to the effective defaults (config can override
+  // the baked-in code defaults), then apply forced-mode hiding.
+  syncSettingsControls(container);
+  if (hasForcedTranscodeSettings()) {
+    const optionsEl = container.querySelector(".encode-settings-options");
+    if (optionsEl) (optionsEl as HTMLElement).hidden = true;
+    const noteEl = container.querySelector(".encode-settings-locked-note");
+    if (noteEl) {
+      (noteEl as HTMLElement).hidden = false;
+      noteEl.textContent = `Settings locked by the operator: ${describeTranscodeSettings(settings)}`;
+    }
+  }
 
   container.querySelectorAll(".settings-section").forEach((el) => {
     const header = el.querySelector(".settings-section-header");
@@ -176,6 +240,7 @@ const TEMPLATE = `
     </div>
 
     <div id="settings-panel" class="settings-panel" hidden>
+      <div class="encode-settings-options">
       <h2 class="panel-title">Settings</h2>
 
       <div class="settings-section">
@@ -221,6 +286,9 @@ const TEMPLATE = `
           </div>
         </div>
       </div>
+      </div>
+
+      <p class="encode-settings-locked-note" hidden></p>
 
       <button id="encode-btn" class="encode-btn" disabled>
         <span class="encode-btn-icon">⚡</span>
@@ -352,11 +420,20 @@ function bindEvents(container: HTMLElement): void {
     }
   };
   window.addEventListener("keydown", onKeyDown);
-  // Clean up the listener when the view is torn down.
-  // Use MutationObserver or rely on router's innerHTML replacement.
-  // Since encode.ts doesn't have a teardown hook, we store the handler
-  // on the container so it can be removed if needed.
-  (container as any)._encodeKeydown = onKeyDown;
+  // Tear down the window listener when the view is torn down. main.ts invokes
+  // `__encodeCleanup` on route change (mirroring `__uploadCleanup`), and
+  // renderEncode invokes it before an in-place re-render.
+  (container as any).__encodeCleanup = () => {
+    window.removeEventListener("keydown", onKeyDown);
+    // A route change can land mid-encode or after a probe: terminate the
+    // in-flight worker and free the AviMetadata wasm wrapper (wasm-bindgen
+    // objects aren't GC'd by JS). renderEncode's in-place re-render path
+    // runs this via prevCleanup too.
+    state.worker?.terminate();
+    state.worker = null;
+    state.metadata?.free();
+    state.metadata = null;
+  };
 }
 
 // ── Cancel encoding ────────────────────────────────────────────────────

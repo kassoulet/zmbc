@@ -242,4 +242,25 @@ describe("setupDropZone", () => {
     zone.dispatchEvent(new DragEvent("dragenter", { dataTransfer: makeDataTransfer() }));
     expect(zone.classList.contains("drag-active")).toBe(true);
   });
+
+  // ── returned cleanup ──────────────────────────────────────────────
+
+  it("returns a cleanup that detaches all four listeners", () => {
+    const cleanup = setupDropZone(zone, { onDrop });
+
+    // Listeners active: dragenter toggles the class.
+    zone.dispatchEvent(new DragEvent("dragenter", { dataTransfer: makeDataTransfer() }));
+    expect(zone.classList.contains("drag-active")).toBe(true);
+
+    // After cleanup, none of the four listeners respond anymore.
+    cleanup();
+    zone.classList.remove("drag-active");
+    zone.dispatchEvent(new DragEvent("dragenter", { dataTransfer: makeDataTransfer() }));
+    expect(zone.classList.contains("drag-active")).toBe(false);
+
+    // The drop listener is detached too: onDrop must not fire.
+    const file = new File(["content"], "test.txt", { type: "text/plain" });
+    zone.dispatchEvent(new DragEvent("drop", { dataTransfer: makeDataTransfer([file]) }));
+    expect(onDrop).not.toHaveBeenCalled();
+  });
 });

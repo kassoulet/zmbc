@@ -43,6 +43,9 @@ const { MockDecoder, resetDecoderProto } = vi.hoisted(() => {
     }
     get metadata_json() { return null; }
     async decodeFrame(_i: number) { return new Uint8Array(16); }
+    // The real Decoder exposes free() to release wasm resources; loadThumbnail
+    // calls it in a finally block, so the mock must provide it.
+    free() {}
   }
 
   const _origLS = _MockDecoder.prototype.loadStreaming;

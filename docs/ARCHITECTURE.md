@@ -7,6 +7,13 @@
 > [`ROADMAP.md`](ROADMAP.md); for the external-dependency reference see
 > [`DEPS.md`](DEPS.md); for the project intro see
 > [`README.md`](../README.md).
+>
+> **Infra split (2026-08-01):** Roadmap references to infra/platform work
+> below (§B.2, , , , , , ) now live in
+> [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) and
+> [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md)
+> (milestones 0.1.0 / 0.2.0 / 0.3.0). § IDs kept verbatim; `ROADMAP.md`
+> here holds stubs pointing at them.
 
 **Downstream deployment:** The primary deployment of this platform is
 **lowres** at [`lowres.stream`](https://lowres.stream) — a demoscene capture
@@ -498,6 +505,10 @@ domain. Routes:
 **Key characteristics:**
 - Range-request streaming of `.zmbc` files from the media server
 - Shared decoder/renderer library in `frontend/zmbc-web-player-shared/`
+- Every routed view registers a `__<view>Cleanup` on its container (detaches
+  window/document listeners, frees wasm-bindgen objects) — see
+  [`docs/KANBAN.md`](./KANBAN.md) → "Frontend conventions — view teardown",
+  enforced by `tests/view-cleanup-convention.test.ts`
 - Desktop player (`crates/zmbc-player/`) is a separate native egui binary
 
 ### 4.3 Studio — metadata editing

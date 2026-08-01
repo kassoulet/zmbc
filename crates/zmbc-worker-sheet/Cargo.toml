@@ -1,0 +1,18 @@
+[package]
+name = "zmbc-worker-sheet"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2021"
+description = "Server-side per-GOP thumbnail sheet encoder for the Cloudflare Worker — keyframe early-stop extraction, 64-cell sheet sharding, WebP q75 with PNG8 fallback. Builds for native (tests) and wasm32-unknown-unknown (Worker)."
+rust-version = "1.97.0"
+
+[dependencies]
+zmbc-core = { path = "../zmbc-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.18"
+gamut-webp = "0.3.0"
+gamut-core = "2.0.1"
+
+[dev-dependencies]
+zmbc-core = { path = "../zmbc-core" }

@@ -271,11 +271,43 @@ def generate_thumbgrid(src_path: str) -> tuple[bytes, bytes] | None:
 # ── Manifest update (post-upload catalog) ──────────────────────────────────
 # After a .zmbc file is successfully uploaded to S3, the relay updates the
 # bucket's manifest.json so the web player's browse grid reflects the new
-# video without a manual catalog rebuild. The manifest sits at the bucket
-# root (alongside the OBJECT_KEY_PREFIX directory).
+# video without a manual catalog rebuild.
+#
+# The manifest lives at `{OBJECT_KEY_PREFIX}manifest.json` (default
+# `lowres-stream/manifest.json`) — the SAME key nginx proxies for
+# `/manifest.json` (backend/deploy/prod/nginx.conf and
+# backend/deploy/staging/nginx.conf) and the key documented as the global
+# catalog in backend/deploy/staging/README.md. Writing it at the bucket
+# root instead would make the catalog invisible to the web player.
 
-MANIFEST_KEY = os.environ.get("MANIFEST_KEY", "manifest.json")
+MANIFEST_KEY = os.environ.get(
+    "MANIFEST_KEY", f"{OBJECT_KEY_PREFIX}manifest.json"
+)
 UPLOAD_MANIFEST = os.environ.get("UPLOAD_MANIFEST", "1") == "1"
+
+# ── Startup self-check: MANIFEST_KEY vs nginx proxy target ──────────────
+# nginx proxies `/manifest.json` to `{OBJECT_KEY_PREFIX}manifest.json`
+# (backend/deploy/prod/nginx.conf and backend/deploy/staging/nginx.conf).
+# An explicitly overridden MANIFEST_KEY that points anywhere else would make
+# the web player fetch a key the relay never writes — an empty catalog that
+# only shows up at runtime. Warn loudly at startup so a misconfiguration is
+# caught on deploy, not after a user reports missing videos.
+def _check_manifest_key_alignment() -> None:
+    expected = f"{OBJECT_KEY_PREFIX}manifest.json"
+    if MANIFEST_KEY != expected:
+        log.warning(
+            "MANIFEST_KEY=%r does not match the key nginx proxies for "
+            "/manifest.json (%r) — the web player would not see the catalog. "
+            "Leave MANIFEST_KEY unset or set it to %r.",
+            MANIFEST_KEY, expected, expected,
+        )
+    else:
+        log.info(
+            "Manifest key aligned with nginx proxy target: %s", MANIFEST_KEY
+        )
+
+
+_check_manifest_key_alignment()
 
 
 def parse_zmbc_header_from_bytes(data: bytes) -> dict | None:

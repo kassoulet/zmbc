@@ -95,6 +95,20 @@ export async function renderStress(container: HTMLElement): Promise<void> {
     allFinished: false,
   };
 
+  // Register cleanup so main.ts can stop playback and free the WASM decoders
+  // on route change (wasm-bindgen objects aren't GC'd by JS).
+  (container as any).__stressCleanup = () => {
+    cancelAnimationFrame(state.animId);
+    if (state.statsTimer) {
+      clearInterval(state.statsTimer);
+      state.statsTimer = null;
+    }
+    for (const p of state.players) {
+      p.decoder.free();
+    }
+    state.players = [];
+  };
+
   try {
     const manifest = await loadManifest();
     let entries = manifest.entries.filter((e) => e.url && e.title);
@@ -143,6 +157,7 @@ export async function renderStress(container: HTMLElement): Promise<void> {
         await decoder.initWasm();
         header = await decoder.loadStreaming(entry.url);
       } catch (e: any) {
+        decoder.free();
         statsEl.textContent = `❌ ${e.message}`;
         return null;
       }
@@ -160,6 +175,7 @@ export async function renderStress(container: HTMLElement): Promise<void> {
       try {
         frame = await decoder.decodeFrameAt(0);
       } catch (e: any) {
+        decoder.free();
         statsEl.textContent = `❌ ${e.message}`;
         return null;
       }

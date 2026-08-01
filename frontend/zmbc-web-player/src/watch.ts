@@ -122,12 +122,50 @@ class WatchApp {
   /** Pre-generated 160×120 AVIF thumbnail grid for instant scrubber previews. */
   private _thumbGrid: ThumbnailGrid | null = null;
 
+  /** Abort controller for the in-flight thumbnail-grid generation, so
+   *  `destroy()` can cancel it (its dedicated decoder is freed by
+   *  `_generateThumbnailGrid`'s own `finally`). */
+  private _thumbGridAbort: AbortController | null = null;
+
   /** Debounce timer for scrubber preview decode. */
   private _previewTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Whether the decoder is backed by a Web Worker. */
   private hasWorker: boolean;
   private container: HTMLElement;
+
+  /** Bound handlers so `destroy()` can detach the window/document listeners. */
+  private readonly _onResize = (): void => this.renderer.resize();
+  private readonly _onKeydown = (e: KeyboardEvent): void => {
+    switch (e.key) {
+      case " ":
+        e.preventDefault();
+        this.togglePlay();
+        break;
+      case "ArrowLeft":
+        e.preventDefault();
+        this.pause();
+        this.seekTo(this.currentFrame - 1);
+        break;
+      case "ArrowRight":
+        e.preventDefault();
+        this.pause();
+        this.seekTo(this.currentFrame + 1);
+        break;
+      case "f":
+      case "F":
+        if (!e.ctrlKey && document.fullscreenElement) {
+          document.exitFullscreen();
+        } else if (!e.ctrlKey) {
+          document.getElementById("viewport")?.requestFullscreen();
+        }
+        break;
+      case "F1":
+        e.preventDefault();
+        this.toggleDetails();
+        break;
+    }
+  };
 
   // ── Decode-performance tracking (live stats in details overlay) ───
 
@@ -166,7 +204,7 @@ class WatchApp {
     scrubber.max = String(fc > 0 ? fc - 1 : 0);
     scrubber.value = "0";
     this.bindEvents();
-    window.addEventListener("resize", () => this.renderer.resize());
+    window.addEventListener("resize", this._onResize);
     await this.showFrame(0);
     this.renderer.resize();
     setStatus(
@@ -361,36 +399,7 @@ class WatchApp {
       });
     }
 
-    document.addEventListener("keydown", (e) => {
-      switch (e.key) {
-        case " ":
-          e.preventDefault();
-          this.togglePlay();
-          break;
-        case "ArrowLeft":
-          e.preventDefault();
-          this.pause();
-          this.seekTo(this.currentFrame - 1);
-          break;
-        case "ArrowRight":
-          e.preventDefault();
-          this.pause();
-          this.seekTo(this.currentFrame + 1);
-          break;
-        case "f":
-        case "F":
-          if (!e.ctrlKey && document.fullscreenElement) {
-            document.exitFullscreen();
-          } else if (!e.ctrlKey) {
-            document.getElementById("viewport")?.requestFullscreen();
-          }
-          break;
-        case "F1":
-          e.preventDefault();
-          this.toggleDetails();
-          break;
-      }
-    });
+    document.addEventListener("keydown", this._onKeydown);
   }
 
   private togglePlay(): void {
@@ -715,10 +724,33 @@ class WatchApp {
     ctx.fillText(`dec:${maxDecode.toFixed(0)}ms`, 2, h - 2);
   }
 
-  /** Generate the thumbnail grid in the background. */
+  /** Generate the thumbnail grid in the background.
+   *
+   *  Uses a DEDICATED `Decoder` instance (own worker + own streaming state)
+   *  rather than `this.decoder`. The streaming state machine
+   *  (`decodeFrameStreaming`: `_currentBlockIndex`, `_frameQueue`,
+   *  `_nextQueue`, prefetch pipeline) is NOT re-entrant — the grid decodes
+   *  ~51 far-flung frames across the whole file, and interleaving those with
+   *  playback's sequential `showFrame()` calls corrupts the shared state. A
+   *  mid-flight reset from a far seek leaves `_decodingFrame` set and the
+   *  rAF loop spinning forever — the "click Play and nothing happens" bug.
+   *  A separate instance keeps playback and thumbnail generation fully
+   *  independent. browse.ts uses the same per-card dedicated decoder.
+   */
   private async _generateThumbnailGrid(): Promise<void> {
+    this._thumbGridAbort?.abort();
+    const abort = new AbortController();
+    this._thumbGridAbort = abort;
+
+    const gridWorker = new Worker(
+      new URL("./decode-worker.ts", import.meta.url),
+      { type: "module" },
+    );
+    const gridDecoder = new Decoder(gridWorker);
     try {
-      this._thumbGrid = await generateThumbnailGrid(this.decoder);
+      await gridDecoder.initWasm();
+      await gridDecoder.loadStreaming(this.url);
+      this._thumbGrid = await generateThumbnailGrid(gridDecoder, abort.signal);
       // Status badge: show grid stats when done.
       const grid = this._thumbGrid;
       if (grid) {
@@ -726,6 +758,10 @@ class WatchApp {
       }
     } catch {
       // Grid generation failed silently — scrubber falls back to per-frame decode.
+    } finally {
+      // Free the dedicated decoder's WASM and terminate its worker.
+      gridDecoder.free();
+      if (this._thumbGridAbort === abort) this._thumbGridAbort = null;
     }
   }
 
@@ -743,6 +779,16 @@ class WatchApp {
       clearTimeout(this._previewTimer);
       this._previewTimer = null;
     }
+    window.removeEventListener("resize", this._onResize);
+    document.removeEventListener("keydown", this._onKeydown);
+    // Cancel thumbnail-grid generation (its dedicated decoder is freed by
+    // the generator's own `finally`).
+    this._thumbGridAbort?.abort();
+    this._thumbGridAbort = null;
+    // Free the WASM decoder (and its decode worker) — wasm-bindgen objects
+    // aren't GC'd by JS, so without this every watch visit leaks the
+    // decoder's full-file buffer clone and decode state.
+    this.decoder.free();
   }
 
   private async showFrame(index: number): Promise<void> {

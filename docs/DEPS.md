@@ -67,6 +67,35 @@ dependencies are transitive to all consumers unless otherwise noted.
 | `flate2` | 1 | zlib decompression for `CompressionType::Zlib` payloads (inspect reads legacy `.zmbc` files). |
 | `byteorder` | 1.5 | Little-endian read/write for flat binary container parsing. |
 
+### zmbc-worker-sheet
+
+The Worker path's shared algorithm crate (workspace member, builds for
+native tests and `wasm32-unknown-unknown`).
+
+| Crate | Version | Purpose |
+|---|---|---|
+| `zmbc-core` | — | (internal path dep) Container parsing, `decompress_prefix` keyframe early-stop, `SeekableZmbcReader` for the in-memory extractor. |
+| [`png`](https://crates.io/crates/png) | 0.18 | Indexed-PNG8 writing (`set_palette`/`set_trns`, 8-bit) — the exact-palette fallback codec. Also used in tests to round-trip-decode the PNG8 output. |
+| [`gamut-webp`](https://crates.io/crates/gamut-webp) | 0.3.0 | Pure-Rust VP8 intra WebP encoding — the primary sheet codec (lossy q75). |
+| `gamut-core` | 2.0.1 | `ImageRef`/`Rgba8`/`Dimensions` input types for `gamut-webp`. |
+| `serde` / `serde_json` | 1 | `SheetValidateOutcome` layout descriptor serialization. |
+
+### zmbc-worker (wasm)
+
+The Cloudflare Worker (`workers-rs`). **Not a workspace member** — build
+wasm32-only via `cargo build --target wasm32-unknown-unknown --release
+--manifest-path crates/zmbc-worker/Cargo.toml`.
+
+| Crate | Version | Purpose |
+|---|---|---|
+| `zmbc-core` | — | (internal path dep) Header/framerate types for the catalog row. |
+| `zmbc-worker-sheet` | — | (internal path dep) validate → extract → shard → encode pipeline. |
+| [`worker`](https://crates.io/crates/worker) | 0.8.5 | `workers-rs` runtime: `#[event(fetch)]`, Router, R2 `Bucket`/`Data`/`HttpMetadata`, D1 `D1Database`/`D1Type` (via the `d1` feature), `js_sys` re-export for the unix clock. |
+| `serde` / `serde_json` | 1 | Request body + response JSON. |
+
+Deployment config sample: `crates/zmbc-worker/wrangler.toml.example` (R2
+`ZMBC_BUCKET` + D1 `ZMBC_D1` bindings).
+
 ---
 
 ## B. Rust crate dependencies (dev/build only)

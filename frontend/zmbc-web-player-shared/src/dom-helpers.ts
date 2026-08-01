@@ -58,31 +58,44 @@ export interface DropZoneOptions {
  *   activeClass: "drag-over",
  * });
  * ```
+ *
+ * Returns a cleanup function that detaches all four listeners — call it
+ * when the zone is torn down (required when `zoneEl` is `document.body`,
+ * which persists across route changes).
  */
-export function setupDropZone(zoneEl: HTMLElement, options: DropZoneOptions): void {
+export function setupDropZone(zoneEl: HTMLElement, options: DropZoneOptions): () => void {
   const activeClass = options.activeClass ?? "drag-active";
   let dragDepth = 0;
 
-  zoneEl.addEventListener("dragenter", (e) => {
+  const onDragEnter = (e: DragEvent): void => {
     e.preventDefault();
     dragDepth++;
     zoneEl.classList.add(activeClass);
-  });
-
-  zoneEl.addEventListener("dragover", (e) => e.preventDefault());
-
-  zoneEl.addEventListener("dragleave", () => {
+  };
+  const onDragOver = (e: DragEvent): void => e.preventDefault();
+  const onDragLeave = (): void => {
     dragDepth--;
     if (dragDepth <= 0) {
       dragDepth = 0;
       zoneEl.classList.remove(activeClass);
     }
-  });
-
-  zoneEl.addEventListener("drop", (e) => {
+  };
+  const onDrop = (e: DragEvent): void => {
     e.preventDefault();
     dragDepth = 0;
     zoneEl.classList.remove(activeClass);
     options.onDrop(e.dataTransfer?.files ?? null);
-  });
+  };
+
+  zoneEl.addEventListener("dragenter", onDragEnter);
+  zoneEl.addEventListener("dragover", onDragOver);
+  zoneEl.addEventListener("dragleave", onDragLeave);
+  zoneEl.addEventListener("drop", onDrop);
+
+  return () => {
+    zoneEl.removeEventListener("dragenter", onDragEnter);
+    zoneEl.removeEventListener("dragover", onDragOver);
+    zoneEl.removeEventListener("dragleave", onDragLeave);
+    zoneEl.removeEventListener("drop", onDrop);
+  };
 }

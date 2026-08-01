@@ -6,10 +6,15 @@ members = [
     "crates/zmbc-player",
     "crates/zmbc-decoder-wasm",
     "crates/zmbc-inspect",
+    "crates/zmbc-worker-sheet",
 ]
 exclude = [
     # wasm32-only encoder crate — not part of the workspace.  Build via:
     #   wasm-pack build crates/zmbc-encoder-wasm --target web --out-dir <path>
     "crates/zmbc-encoder-wasm",
+    # wasm32-only Worker crate (workers-rs) — not part of the workspace.
+    #   cargo +1.97.0 build --target wasm32-unknown-unknown --release \
+    #       --manifest-path crates/zmbc-worker/Cargo.toml
+    "crates/zmbc-worker",
 ]
 resolver = "2"

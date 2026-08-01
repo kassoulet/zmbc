@@ -101,6 +101,9 @@ interface ZmbcWasmDecoder {
   /** Height (px) of the most recently decoded GOP block's frames;
    *  symmetric with [`last_gop_width`]. */
   readonly last_gop_height: number;
+  /** wasm-bindgen-generated: releases the Rust struct's WASM memory. Call
+   *  when the decoder is no longer needed. */
+  free(): void;
 }
 
 /** Free-function API (fallback when stateful decoder isn't available). */
@@ -816,6 +819,43 @@ export class Decoder {
         console.error("Decode worker error:", e.message);
       };
     }
+  }
+
+  /**
+   * Release WASM-side resources held by this decoder.
+   *
+   * wasm-bindgen objects are NOT garbage-collected by the JS engine: the
+   * `ZmbcWasmDecoder` wrapper (and, in worker mode, the worker process that
+   * holds the decoder state) must be explicitly freed, otherwise every
+   * decoder leaks its full-file buffer clone and decode state. Call this
+   * when the decoder is no longer needed — view teardown, thumbnail
+   * generation done, header-only probes. Safe to call multiple times.
+   */
+  free(): void {
+    if (this.stateful) {
+      this.stateful.free();
+      this.stateful = null;
+    }
+    if (this._worker) {
+      this._worker.terminate();
+      this._worker = null;
+      // Reject any in-flight worker requests so awaiting code doesn't hang.
+      for (const pending of this._workerPending.values()) {
+        pending.reject(new Error("Decoder freed"));
+      }
+      this._workerPending.clear();
+      this._workerState = null;
+    }
+    this.remote = null;
+    this.buffer = null;
+    this._gopBuffer.clear();
+    this._prefetchQueue = [];
+    this._frameQueue = [];
+    this._nextQueue = [];
+    // Swallow any rejection from an in-flight fire-and-forget background
+    // decode — it may resume after free() and touch the now-freed decoder.
+    this._backgroundDecodePromise?.catch(() => {});
+    this._backgroundDecodePromise = null;
   }
 
   /**

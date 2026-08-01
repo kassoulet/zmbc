@@ -31,6 +31,12 @@ export class Player {
   private renderer: Renderer;
   private header: HeaderInfo | null = null;
 
+  /** Bound resize handler so `destroy()` can detach it. */
+  private readonly _onResize = (): void => this.renderer.resize();
+
+  /** Cleanup for the document.body drop zone (detached in destroy()). */
+  private _dragDropCleanup: (() => void) | null = null;
+
   private playing = false;
   private currentFrame = 0;
   private lastFrameTime = 0;
@@ -111,7 +117,7 @@ export class Player {
     });
 
     this.bindEvents();
-    window.addEventListener("resize", () => this.renderer.resize());
+    window.addEventListener("resize", this._onResize);
     this.bindDragDrop();
     this.renderPlaylist();
   }
@@ -194,7 +200,9 @@ export class Player {
   // ── drag-and-drop ──────────────────────────────────────────────────
 
   private bindDragDrop(): void {
-    setupDropZone(document.body, {
+    // document.body persists across route changes, so keep the cleanup
+    // returned by setupDropZone and detach the listeners in destroy().
+    this._dragDropCleanup = setupDropZone(document.body, {
       activeClass: "drag-over",
       onDrop: (files) => {
         if (files && files.length > 0) {
@@ -604,6 +612,14 @@ export class Player {
       return;
     }
 
+    // Pause playback first: export decodes EVERY frame on the same streaming
+    // Decoder the play loop uses, and that state machine is NOT re-entrant.
+    // Decoding while `playLoop()` is mid-`showFrame` corrupts it (same bug
+    // class as the watch.ts thumbnail-grid race, 2026-08-01). Export gets
+    // exclusive decoder access.
+    this.playing = false;
+    this.updatePlayButton();
+
     const fc = this.decoder.frameCount;
     const w = this.header.width;
     const h = this.header.height;
@@ -623,8 +639,16 @@ export class Player {
       const digits = String(fc).length;
 
       for (let i = 0; i < fc; i++) {
-        // Decode frame to RGBA pixels.
-        const pixels = await this.decoder.decodeFrame(i);
+        // Decode frame to RGBA pixels, serialized through the same
+        // `pendingShowFrame` chain the play loop and seeks use. Even with
+        // playback paused, a user scrubbing mid-export would otherwise issue
+        // an overlapping decode on the non-re-entrant streaming decoder.
+        // `decodeP` is the typed Promise<Uint8Array>; `pendingShowFrame` stays
+        // Promise<void> and is neutralized against rejection so a failed
+        // export can't poison the playback chain with a rejected promise.
+        const decodeP = this.pendingShowFrame.then(() => this.decoder.decodeFrame(i));
+        this.pendingShowFrame = decodeP.then(() => undefined, () => undefined);
+        const pixels = await decodeP;
 
         // Create ImageData — copy from WASM buffer to avoid detachment risk.
         const imgData = new ImageData(new Uint8ClampedArray(pixels), w, h);
@@ -702,5 +726,14 @@ export class Player {
     this.audio.close();
     this._decodeTimes = [];
     document.removeEventListener("keydown", this.boundKeydown);
+    window.removeEventListener("resize", this._onResize);
+    if (this._dragDropCleanup) {
+      this._dragDropCleanup();
+      this._dragDropCleanup = null;
+    }
+    // Free the WASM decoder (and its decode worker) — wasm-bindgen objects
+    // aren't GC'd by JS, so without this every /player visit leaks the
+    // decoder's full-file buffer clone and decode state.
+    this.decoder.free();
   }
 }

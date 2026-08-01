@@ -446,7 +446,16 @@ export function renderAuthButton(headerEl: HTMLElement): void {
   authContainer.className = "auth-header-btn-container";
   headerEl.appendChild(authContainer);
 
+  /** Tracked outside-click listener so re-renders don't accumulate handlers. */
+  let outsideClickHandler: ((e: Event) => void) | null = null;
+
   const updateButton = async () => {
+    // Detach the previous dropdown's outside-click listener before re-rendering.
+    if (outsideClickHandler) {
+      document.removeEventListener("click", outsideClickHandler);
+      outsideClickHandler = null;
+    }
+
     const user = await getCurrentUser();
     authContainer.innerHTML = "";
 
@@ -493,11 +502,12 @@ export function renderAuthButton(headerEl: HTMLElement): void {
       });
 
       // Close dropdown on outside click
-      document.addEventListener("click", (e) => {
+      outsideClickHandler = (e) => {
         if (dropdownOpen && !dropdown.contains(e.target as Node)) {
           closeDropdown();
         }
-      });
+      };
+      document.addEventListener("click", outsideClickHandler);
 
       // Logout
       const logoutBtn = document.getElementById("auth-logout-btn")!;

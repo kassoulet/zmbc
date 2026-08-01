@@ -1,0 +1,141 @@
+/**
+ * Unit tests for the upload.ts forced-mode DOM wiring.
+ *
+ * When the operator forces transcode settings (via `ZMBC_TRANSCODE_FORCED`,
+ * read through `src/transcode-config.ts`), `renderUpload()` must:
+ *   - hide `#upload-avi-settings-options` (the Compression / Zstd / GOP rows),
+ *     and
+ *   - show `#upload-avi-settings-locked-note` describing the effective
+ *     settings.
+ *
+ * The upload page's `#upload-avi-settings` panel stays hidden until an AVI
+ * file is dropped (the panel-after-drop flow is E2E-covered only for
+ * `#/encode` in `encode-forced-settings.spec.ts`), so this unit test asserts
+ * the wiring on the `hidden` property of the inner elements directly, not
+ * computed visibility — same level as `encode-forced-mode.test.ts`.
+ *
+ * The `zmbc-web-encoder` WASM module is mocked so `renderUpload()`'s
+ * `await encoderInit()` resolves without loading real WASM. `PouetSearch`
+ * (constructed at module scope in `DEFAULT_STATE`) only stores its callback
+ * in the constructor, so it is jsdom-safe without mocking.
+ *
+ * @vitest-environment jsdom
+ */
+
+import { describe, it, expect, vi, afterEach } from "vitest";
+
+// Mock the encoder WASM module: `renderUpload` awaits `encoderInit()` (the
+// default export) at the top of the render path. `probe_avi_details` is only
+// used by the file-drop flow, never here.
+vi.mock("zmbc-web-encoder", () => ({
+  default: vi.fn(async () => {}),
+  probe_avi_details: vi.fn(() => null),
+}));
+
+import { renderUpload } from "../src/upload";
+
+// ── Helpers ────────────────────────────────────────────────────────────
+
+/** Create a container attached to the document (renderUpload reads elements
+ *  via `document.getElementById`), run the render, and return the container. */
+async function renderUploadIntoDocument(): Promise<HTMLElement> {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  await renderUpload(container);
+  return container;
+}
+
+function optionsEl(container: HTMLElement): HTMLElement {
+  const el = container.querySelector("#upload-avi-settings-options");
+  expect(el).not.toBeNull();
+  return el as HTMLElement;
+}
+
+function noteEl(container: HTMLElement): HTMLElement {
+  const el = container.querySelector("#upload-avi-settings-locked-note");
+  expect(el).not.toBeNull();
+  return el as HTMLElement;
+}
+
+/** Clear every runtime global and the DOM between tests. */
+afterEach(() => {
+  delete window.ZMBC_TRANSCODE_DEFAULTS;
+  delete window.ZMBC_TRANSCODE_FORCED;
+  document.body.innerHTML = "";
+});
+
+// ═══════════════════════════════════════════════════════════════════
+describe("renderUpload — forced transcode settings wiring", () => {
+  it("hides the options and shows the locked note when settings are forced", async () => {
+    window.ZMBC_TRANSCODE_FORCED = {
+      compression: "zstd",
+      zstdLevel: 19,
+      gopSize: 256,
+    };
+
+    const container = await renderUploadIntoDocument();
+
+    // Transcode rows hidden…
+    expect(optionsEl(container).hidden).toBe(true);
+    // …and the locked note visible with the effective settings.
+    const note = noteEl(container);
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toBe(
+      "Settings locked by the operator: Zstd · level 19 · 256 frames",
+    );
+  });
+
+  it("keeps the options visible and the note hidden when nothing is forced", async () => {
+    const container = await renderUploadIntoDocument();
+
+    expect(optionsEl(container).hidden).toBe(false);
+    expect(noteEl(container).hidden).toBe(true);
+  });
+
+  it("hides the options for a partial forced config (one field only)", async () => {
+    // Forcing any single field must trigger the hidden mode.
+    window.ZMBC_TRANSCODE_FORCED = { gopSize: 128 };
+
+    const container = await renderUploadIntoDocument();
+
+    expect(optionsEl(container).hidden).toBe(true);
+    expect(noteEl(container).hidden).toBe(false);
+  });
+
+  it("shows the note with the effective forced values, not the defaults", async () => {
+    window.ZMBC_TRANSCODE_DEFAULTS = { zstdLevel: 6 };
+    window.ZMBC_TRANSCODE_FORCED = { compression: "zlib", zstdLevel: 3, gopSize: 64 };
+
+    const container = await renderUploadIntoDocument();
+
+    expect(noteEl(container).textContent).toBe(
+      "Settings locked by the operator: Zlib · level 3 · 64 frames",
+    );
+  });
+
+  it("pre-fills the settings controls from ZMBC_TRANSCODE_DEFAULTS when not forced", async () => {
+    window.ZMBC_TRANSCODE_DEFAULTS = { compression: "zlib", zstdLevel: 6, gopSize: 128 };
+
+    const container = await renderUploadIntoDocument();
+
+    // Options stay visible when nothing is forced.
+    expect(optionsEl(container).hidden).toBe(false);
+    expect(noteEl(container).hidden).toBe(true);
+
+    // The controls reflect the configured defaults (slider + GOP input).
+    const zstdSlider = container.querySelector("#upload-zstd-level") as HTMLInputElement;
+    expect(zstdSlider.value).toBe("6");
+    const gopInput = container.querySelector("#upload-gop-size") as HTMLInputElement;
+    expect(gopInput.value).toBe("128");
+
+    // syncTranscodeControls marks the matching compression toggle active —
+    // zlib (data-value 0), not zstd (data-value 1). (We assert the toggle
+    // class rather than #upload-zstd-level-row's display because
+    // updateCompressionUI() only runs on toggle clicks / file handling, not
+    // during render.)
+    const zlibBtn = container.querySelector('#upload-comp-toggle .toggle-btn[data-value="0"]');
+    const zstdBtn = container.querySelector('#upload-comp-toggle .toggle-btn[data-value="1"]');
+    expect(zlibBtn?.classList.contains("active")).toBe(true);
+    expect(zstdBtn?.classList.contains("active")).toBe(false);
+  });
+});

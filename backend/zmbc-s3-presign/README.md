@@ -1,0 +1,75 @@
+# zmbc-s3-presign — Presigned POST upload relay
+
+Lightweight FastAPI service that receives presigned-POST-style requests from
+the web player's upload portal and relays each upload to an S3-compatible
+object store via `put_object` with SigV4.
+
+## Routes
+
+| Method | Path      | Purpose                                                                 |
+|--------|-----------|-------------------------------------------------------------------------|
+| `POST` | `/`       | Return `{ url, fields, bucket, objectKey }` — the upload portal calls this to "negotiate" upload credentials |
+| `POST` | `/upload` | Receive the actual multipart file upload, validate it, relay to S3      |
+| `GET`  | `/health` | Health-check / liveness probe                                          |
+
+## Environment variables
+
+| Env var                | Default                 | Description                                            |
+|------------------------|-------------------------|--------------------------------------------------------|
+| `S3_ACCESS_KEY`        | `rustfsadmin`           | S3 access key                                          |
+| `S3_SECRET_KEY`        | `rustfsadmin`           | S3 secret key                                          |
+| `S3_REGION`            | `us-east-1`             | AWS region                                             |
+| `S3_ENDPOINT_URL`      | —                       | Custom endpoint (RustFS, MinIO, etc.)                  |
+| `UPLOAD_BUCKET`        | `upload.lowres.stream`  | Bucket that receives uploads                           |
+| `OBJECT_KEY_PREFIX`    | `lowres-stream/`        | Prefix prepended to every object key                   |
+| `PORT`                 | `8001`                  | HTTP listen port                                       |
+| `MANIFEST_KEY`         | `{OBJECT_KEY_PREFIX}manifest.json` | S3 key of the global catalog manifest (see below) |
+| `UPLOAD_MANIFEST`      | `1`                     | `0` disables the post-upload manifest update           |
+| `ZMBC_INSPECT_BIN`     | `zmbc-inspect`          | Path to the `zmbc-inspect` binary used for validation  |
+| `VALIDATE_UPLOADS`     | `1`                     | `0` disables server-side `.zmbc` validation (dev escape hatch) |
+| `GENERATE_THUMBGRID`   | `1`                     | `0` skips thumbnail grid generation                    |
+| `THUMBGRID_MAX_GOPS` / `THUMBGRID_COLS` / `THUMBGRID_CELL_W` / `THUMBGRID_CELL_H` / `THUMBGRID_TIMEOUT_S` | 96 / 8 / 160 / 120 / 120 | Thumbgrid shape and timeout knobs |
+
+## Catalog manifest location
+
+After a `.zmbc` upload succeeds, the relay updates the bucket's `manifest.json`
+so the web player's browse grid reflects the new video without a manual
+catalog rebuild.
+
+**The manifest lives at `{OBJECT_KEY_PREFIX}manifest.json`** — the **same key
+nginx proxies `/manifest.json` to** in `backend/deploy/prod/nginx.conf` and
+`backend/deploy/staging/nginx.conf` (i.e. `lowres-stream/manifest.json` by
+default). This is also the key documented as the global catalog in
+`backend/deploy/staging/README.md`'s bucket layout.
+
+> ⚠️ **Why this matters:** if the manifest is written anywhere else — e.g. at
+> the bucket root as plain `manifest.json` — the web player fetches a key
+> nothing ever writes, gets a 404, and the catalog appears empty even though
+> videos exist in the bucket. Keep `MANIFEST_KEY` aligned with what nginx
+> proxies.
+
+### `MANIFEST_KEY` override
+
+`MANIFEST_KEY` defaults to `{OBJECT_KEY_PREFIX}manifest.json`, so in the
+common case you don't set it at all. It can be overridden via the environment
+for exotic layouts, but **it must remain the key nginx serves**.
+
+On startup the relay runs a self-check and logs:
+
+- `[INFO] Manifest key aligned with nginx proxy target: <key>` — when
+  `MANIFEST_KEY` matches `{OBJECT_KEY_PREFIX}manifest.json`; or
+- `[WARNING] MANIFEST_KEY=<key> does not match the key nginx proxies for
+  /manifest.json (<expected>) — the web player would not see the catalog.` —
+  when it does not. Heed this warning at deploy time; the symptom (empty
+  catalog) only shows up later in the browser.
+
+## Usage
+
+```bash
+python app.py
+# or
+uvicorn app:app --host 0.0.0.0 --port 8001
+```
+
+The local dev stack (`backend/deploy/dev/up.sh`) starts this service on port
+8001, pointed at the local RustFS instance on port 9000.

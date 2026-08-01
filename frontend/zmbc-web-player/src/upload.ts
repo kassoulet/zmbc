@@ -18,6 +18,13 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
 import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint } from "./media-base";
+import {
+  compressionMode,
+  describeTranscodeSettings,
+  hasForcedTranscodeSettings,
+  resolveTranscodeSettings,
+  type TranscodeSettings,
+} from "./transcode-config";
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-web-encoder";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
@@ -54,6 +61,17 @@ interface UploadState {
 
 // ── State ──────────────────────────────────────────────────────────────
 
+/** Built-in code defaults for the AVI transcode, when no `ZMBC_TRANSCODE_*` config is set. */
+const TRANSCODE_CODE_DEFAULTS: TranscodeSettings = {
+  compression: "zstd",
+  zstdLevel: 1,
+  gopSize: 256,
+};
+
+/** Effective transcode settings: forced > configured defaults > code defaults. */
+const effectiveTranscodeSettings = (): TranscodeSettings =>
+  resolveTranscodeSettings(TRANSCODE_CODE_DEFAULTS);
+
 const DEFAULT_STATE: UploadState = {
   file: null,
   bytes: null,
@@ -86,13 +104,31 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   // Terminate any previous worker
   state.worker?.terminate();
   state = { ...DEFAULT_STATE };
+  // Apply the effective (configured/forced) transcode settings on top of the
+  // per-page code defaults.
+  const transcodeSettings = effectiveTranscodeSettings();
+  state.compressionMode = compressionMode(transcodeSettings.compression);
+  state.zstdLevel = transcodeSettings.zstdLevel;
+  state.gopSize = transcodeSettings.gopSize;
   container.innerHTML = TEMPLATE;
+
+  syncTranscodeControls(container);
+  updateTranscodeSettingsVisibility(container);
 
   // Register cleanup so main.ts can terminate worker and free WASM on route change
   (container as any).__uploadCleanup = () => {
+    // Cancel the deferred auto-search — it must not fire on detached DOM
+    // after teardown (same class of leak as the studio auto-search timer).
+    if (_uploadAutoSearchTimer) {
+      clearTimeout(_uploadAutoSearchTimer);
+      _uploadAutoSearchTimer = null;
+    }
     state.worker?.terminate();
     state.worker = null;
     state.encoding = false;
+    // Free the AviMetadata wasm wrapper (wasm-bindgen objects aren't GC'd).
+    state.aviMeta?.free?.();
+    state.aviMeta = null;
     if ((container as any).__uploadAbort) {
       (container as any).__uploadAbort.abort();
     }
@@ -189,6 +225,7 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
     state.file = null;
     state.bytes = null;
     state.header = null;
+    state.aviMeta?.free?.();
     state.aviMeta = null;
     state.encodedZmbcBytes = null;
     state.encoding = false;
@@ -289,27 +326,30 @@ const TEMPLATE = `
     <!-- ── Settings Panel (AVI transcode) ── -->
     <div id="upload-avi-settings" class="upload-avi-settings" hidden>
       <h3 class="upload-settings-title">Transcode Settings</h3>
-      <div class="setting-row">
-        <label class="setting-label">Compression</label>
-        <div class="toggle-group" id="upload-comp-toggle">
-          <button class="toggle-btn" data-value="0">Zlib</button>
-          <button class="toggle-btn active" data-value="1">Zstd</button>
+      <div id="upload-avi-settings-options">
+        <div class="setting-row">
+          <label class="setting-label">Compression</label>
+          <div class="toggle-group" id="upload-comp-toggle">
+            <button class="toggle-btn" data-value="0">Zlib</button>
+            <button class="toggle-btn active" data-value="1">Zstd</button>
+          </div>
+        </div>
+        <div class="setting-row" id="upload-zstd-level-row">
+          <label class="setting-label" for="upload-zstd-level">Zstd level</label>
+          <div class="range-group">
+            <input type="range" id="upload-zstd-level" class="setting-range" min="1" max="22" value="1" />
+            <span class="range-value" id="upload-zstd-level-val">1</span>
+          </div>
+        </div>
+        <div class="setting-row">
+          <label class="setting-label" for="upload-gop-size">GOP size</label>
+          <div class="input-group">
+            <input type="number" id="upload-gop-size" class="setting-input" min="1" max="4096" value="256" />
+            <span class="input-suffix">frames</span>
+          </div>
         </div>
       </div>
-      <div class="setting-row" id="upload-zstd-level-row">
-        <label class="setting-label" for="upload-zstd-level">Zstd level</label>
-        <div class="range-group">
-          <input type="range" id="upload-zstd-level" class="setting-range" min="1" max="22" value="1" />
-          <span class="range-value" id="upload-zstd-level-val">1</span>
-        </div>
-      </div>
-      <div class="setting-row">
-        <label class="setting-label" for="upload-gop-size">GOP size</label>
-        <div class="input-group">
-          <input type="number" id="upload-gop-size" class="setting-input" min="1" max="4096" value="256" />
-          <span class="input-suffix">frames</span>
-        </div>
-      </div>
+      <p class="upload-settings-locked-note" id="upload-avi-settings-locked-note" hidden></p>
     </div>
 
 
@@ -581,6 +621,7 @@ async function handleFile(file: File): Promise<void> {
 
   statusEl.textContent = "Reading file…";
 
+  const decoder = new Decoder();
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
     state.bytes = bytes;
@@ -590,7 +631,6 @@ async function handleFile(file: File): Promise<void> {
     // loadStreaming() would attempt Range requests on a blob:// URL which
     // browsers (especially Chrome) do not support, causing the ZIDX doubling
     // tail scan to fetch the full file repeatedly (appears as a hang).
-    const decoder = new Decoder();
     await decoder.initWasm();
 
     let header: HeaderInfo | null = null;
@@ -618,12 +658,16 @@ async function handleFile(file: File): Promise<void> {
     updateUI();
     showMetaSection();
     prefillMetaTitle(file.name);
-    // Auto-search Pouët after a short delay
-    setTimeout(() => autoSearchPouet(), 800);
+    // Auto-search Pouët after a short delay (tracked so __uploadCleanup
+    // can cancel it — must not fire on detached DOM after teardown).
+    _uploadAutoSearchTimer = setTimeout(() => autoSearchPouet(), 800);
     state.pouet.bindEvents();
   } catch (e: any) {
     statusEl.textContent = `Error reading file: ${e.message}`;
     statusEl.className = "upload-status error";
+  } finally {
+    // Free the WASM decoder (full-file buffer clone) on every path.
+    decoder.free();
   }
 }
 
@@ -667,6 +711,8 @@ async function handleAviFile(file: File): Promise<void> {
       return;
     }
 
+    // Free any previous AviMetadata wrapper before replacing it.
+    state.aviMeta?.free?.();
     state.aviMeta = meta;
 
     // Show file info + settings + transcode button — wait for user click
@@ -741,6 +787,44 @@ function updateAviInfo(meta: AviMetadata): void {
 function updateAviSettings(show: boolean): void {
   const el = document.getElementById("upload-avi-settings")!;
   el.hidden = !show;
+  if (show) updateTranscodeSettingsVisibility(document);
+}
+
+/**
+ * Hide the transcode settings rows when the operator has forced settings,
+ * replacing them with a locked note describing what will be used.
+ */
+function updateTranscodeSettingsVisibility(root: Document | HTMLElement): void {
+  const forced = hasForcedTranscodeSettings();
+  const options = root.querySelector("#upload-avi-settings-options");
+  const note = root.querySelector("#upload-avi-settings-locked-note");
+  if (!options || !note) return;
+  (options as HTMLElement).hidden = forced;
+  (note as HTMLElement).hidden = !forced;
+  if (forced) {
+    note.textContent = `Settings locked by the operator: ${describeTranscodeSettings(effectiveTranscodeSettings())}`;
+  }
+}
+
+/** Reflect the effective transcode settings onto the settings controls. */
+function syncTranscodeControls(container: HTMLElement): void {
+  const compToggle = container.querySelector("#upload-comp-toggle");
+  compToggle?.querySelectorAll(".toggle-btn").forEach((btn) => {
+    const val = parseInt((btn as HTMLElement).dataset.value || "0", 10);
+    (btn as HTMLElement).classList.toggle("active", val === state.compressionMode);
+  });
+
+  const zstdSlider = container.querySelector("#upload-zstd-level") as HTMLInputElement | null;
+  const zstdVal = container.querySelector("#upload-zstd-level-val");
+  if (zstdSlider) {
+    zstdSlider.value = String(state.zstdLevel);
+    zstdSlider.min = "1";
+    zstdSlider.max = "22";
+  }
+  if (zstdVal) zstdVal.textContent = String(state.zstdLevel);
+
+  const gopInput = container.querySelector("#upload-gop-size") as HTMLInputElement | null;
+  if (gopInput) gopInput.value = String(state.gopSize);
 }
 
 function updateCompressionUI(): void {
@@ -1351,6 +1435,9 @@ async function uploadToS3(): Promise<void> {
 
 // ── Toast Notification ────────────────────────────────────────────────
 
+/** Deferred auto-search timer (see handleFile / showTranscodeResult). */
+let _uploadAutoSearchTimer: ReturnType<typeof setTimeout> | null = null;
+
 let _uploadToastTimer: ReturnType<typeof setTimeout> | null = null;
 
 function showNotification(message: string): void {
@@ -1698,7 +1785,8 @@ function showTranscodeResult(
   prefillMetaTitle(zmbcFileName);
   updateUI();
   state.pouet.bindEvents();
-  setTimeout(() => autoSearchPouet(), 800);
+  // Tracked so __uploadCleanup can cancel it (see the first auto-search site).
+  _uploadAutoSearchTimer = setTimeout(() => autoSearchPouet(), 800);
   showGopPanel(zmbcBytes);
 
   const statusEl = document.getElementById("upload-status");

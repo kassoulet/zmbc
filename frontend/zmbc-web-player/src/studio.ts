@@ -140,7 +140,9 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
       const searchInput = document.getElementById("pouet-search-input") as HTMLInputElement | null;
       if (searchInput) {
         searchInput.value = autoName;
-        setTimeout(() => state.pouet.search(autoName), 500);
+        // Track the timer so cleanupDecoder can cancel it if a later init
+        // step throws — otherwise it fires on detached DOM after teardown.
+        _autoSearchTimer = setTimeout(() => state.pouet.search(autoName), 500);
       }
     }
 
@@ -153,6 +155,10 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
     statusEl.textContent = "Ready";
     statusEl.className = "studio-status ready";
   } catch (e: any) {
+    // Free the decoder immediately on the error path — the studio can't
+    // recover from a load failure, so don't hold the full-file wasm buffer
+    // until route change (wasm-bindgen objects aren't GC'd by JS).
+    cleanupDecoder();
     statusEl.textContent = `Error: ${e.message}`;
     statusEl.className = "studio-status error";
     return;
@@ -160,6 +166,11 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
 
   // Bind events
   bindEvents();
+
+  // Show the "Watch now" link immediately — users land here right after an
+  // upload, and should be able to jump straight to the web player (watch
+  // page) without having to save metadata first.
+  updateWatchButton();
 }
 
 // ── Template ───────────────────────────────────────────────────────────
@@ -543,6 +554,18 @@ function renderVideoInfo(): void {
 
 // ── Live preview ──────────────────────────────────────────────────────
 
+/**
+ * Serializes live-preview decodes onto a single promise chain.
+ *
+ * The scrubber fires `input` events far faster than a WASM decode completes,
+ * and the streaming decoder's state machine (`_currentBlockIndex`,
+ * `_frameQueue`, `_nextQueue`, prefetch) is NOT re-entrant — overlapping
+ * `decodeFrameAt` calls corrupt it and the preview hangs. This is the same
+ * bug class as the watch.ts thumbnail-grid race (2026-08-01). Chaining means
+ * each queued frame decodes strictly after the previous one finishes.
+ */
+let _previewDecodeChain: Promise<void> = Promise.resolve();
+
 /** Show a decoded frame on the live preview canvas. */
 async function showPreviewFrame(frameIndex: number): Promise<void> {
   const decoder = state.decoder;
@@ -555,28 +578,34 @@ async function showPreviewFrame(frameIndex: number): Promise<void> {
   const idx = Math.max(0, Math.min(fc - 1, frameIndex));
   state.previewFrame = idx;
 
-  try {
-    const result = await decoder.decodeFrameAt(idx);
-    const ctx = canvas.getContext("2d")!;
-    canvas.width = result.width;
-    canvas.height = result.height;
-    const imgData = new ImageData(
-      new Uint8ClampedArray(result.pixels),
-      result.width,
-      result.height,
-    );
-    ctx.putImageData(imgData, 0, 0);
+  // Queue the decode after any in-flight one. If the decoder was freed by
+  // cleanupDecoder() while queued, decodeFrameAt throws and is swallowed by
+  // the catch below — a stale preview decode is harmless.
+  _previewDecodeChain = _previewDecodeChain.then(async () => {
+    try {
+      const result = await decoder.decodeFrameAt(idx);
+      const ctx = canvas.getContext("2d")!;
+      canvas.width = result.width;
+      canvas.height = result.height;
+      const imgData = new ImageData(
+        new Uint8ClampedArray(result.pixels),
+        result.width,
+        result.height,
+      );
+      ctx.putImageData(imgData, 0, 0);
 
-    // Update label
-    const label = document.getElementById("studio-thumb-frame-label");
-    if (label) label.textContent = `Frame ${idx + 1} / ${fc}`;
+      // Update label
+      const label = document.getElementById("studio-thumb-frame-label");
+      if (label) label.textContent = `Frame ${idx + 1} / ${fc}`;
 
-    // Update scrubber
-    const scrubber = document.getElementById("studio-thumb-scrubber") as HTMLInputElement | null;
-    if (scrubber) scrubber.value = String(idx);
-  } catch {
-    // Ignore decode errors
-  }
+      // Update scrubber
+      const scrubber = document.getElementById("studio-thumb-scrubber") as HTMLInputElement | null;
+      if (scrubber) scrubber.value = String(idx);
+    } catch {
+      // Ignore decode errors
+    }
+  });
+  return _previewDecodeChain;
 }
 
 // ── Live preview setup (no auto-generated candidates) ──────────────────────
@@ -784,13 +813,9 @@ async function saveMeta(): Promise<void> {
     statusEl.textContent = `✅ Metadata uploaded: ${metaFilename}`;
     statusEl.className = "studio-save-status success";
 
-    // Show the "Watch now" link pointing to the watch page
-    const watchBtn = document.getElementById("studio-watch-btn") as HTMLAnchorElement | null;
-    if (watchBtn) {
-      const watchUrl = `#/watch?url=${encodeURIComponent(state.url)}`;
-      watchBtn.href = watchUrl;
-      watchBtn.style.display = "inline-flex";
-    }
+    // Show the "Watch now" link pointing to the watch page (already visible
+    // from load; this just re-points it at the same URL after a re-save).
+    updateWatchButton();
 
     // Show a temporary toast notification
     showNotification(`✅ Metadata saved — ${metaFilename} uploaded to media server`);
@@ -807,6 +832,14 @@ async function saveMeta(): Promise<void> {
 }
 
 // ── Event binding ──────────────────────────────────────────────────────
+
+/** Point the "Watch now" button at the watch page for the current media URL. */
+function updateWatchButton(): void {
+  const watchBtn = document.getElementById("studio-watch-btn") as HTMLAnchorElement | null;
+  if (!watchBtn || !state.url) return;
+  watchBtn.href = `#/watch?url=${encodeURIComponent(state.url)}`;
+  watchBtn.style.display = "inline-flex";
+}
 
 function bindEvents(): void {
   // ── Live preview controls ──────────────────────────────────────────
@@ -894,6 +927,16 @@ function bindEvents(): void {
 // ── Cleanup ────────────────────────────────────────────────────────────
 
 function cleanupDecoder(): void {
+  // Cancel the deferred auto-search (it may be pending if a later init step
+  // threw, and must not fire on detached DOM after teardown).
+  if (_autoSearchTimer) {
+    clearTimeout(_autoSearchTimer);
+    _autoSearchTimer = null;
+  }
+  // Drop any queued preview decodes — the decoder below is freed, so stale
+  // chained decodes would only fail harmlessly; resetting the chain also
+  // keeps a re-render's first preview from waiting behind old queued work.
+  _previewDecodeChain = Promise.resolve();
   if (state.decoder) {
     try { (state.decoder as any).free?.(); } catch { /* ignore */ }
     state.decoder = null;
@@ -901,6 +944,9 @@ function cleanupDecoder(): void {
 }
 
 // ── Toast Notification ────────────────────────────────────────────────
+
+/** Deferred auto-search timer (see renderStudio). */
+let _autoSearchTimer: ReturnType<typeof setTimeout> | null = null;
 
 /**
  * Show a temporary toast notification that auto-fades after 3.5 seconds.

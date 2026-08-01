@@ -26,13 +26,25 @@ let _demoState: DemoState = {
   animTimer: null,
 };
 
+/** Lazy-demo IntersectionObserver; tracked so cleanupDemo can detach it. */
+let _demoObserver: IntersectionObserver | null = null;
+
 // ── Cleanup ─────────────────────────────────────────────────────────────
 
 function cleanupDemo(): void {
+  // Detach the lazy-demo observer if the view was torn down before the
+  // canvas scrolled into view (an IntersectionObserver keeps its callback
+  // alive until disconnect()).
+  if (_demoObserver) {
+    _demoObserver.disconnect();
+    _demoObserver = null;
+  }
   if (_demoState.animTimer) {
     clearInterval(_demoState.animTimer);
     _demoState.animTimer = null;
   }
+  // Free the WASM decoder (wasm-bindgen objects aren't GC'd by JS).
+  _demoState.decoder?.free?.();
   _demoState.decoder = null;
   _demoState.frames = [];
   _demoState.header = null;
@@ -44,8 +56,9 @@ function cleanupDemo(): void {
 async function initDemo(canvas: HTMLCanvasElement): Promise<void> {
   cleanupDemo();
 
+  let decoder: Decoder | null = null;
   try {
-    const decoder = new Decoder();
+    decoder = new Decoder();
     await decoder.initWasm();
     const header = await decoder.loadStreaming(DEMO_URL);
     const frameCount = decoder.frameCount;
@@ -91,6 +104,12 @@ async function initDemo(canvas: HTMLCanvasElement): Promise<void> {
     }, frameMs);
 
   } catch (e) {
+    // Free the decoder created on this attempt — wasm-bindgen objects aren't
+    // GC'd by JS, and one that failed init/decode must not leak (it lives in
+    // the local var pre-handoff, or in _demoState post-handoff).
+    decoder?.free?.();
+    _demoState.decoder = null;
+
     // Fallback: draw a stylish "demo unavailable" placeholder.
     drawFallbackPlaceholder(canvas);
 
@@ -181,18 +200,19 @@ function drawFallbackPlaceholder(canvas: HTMLCanvasElement): void {
 // ── Intersection observer: start demo when scrolled into view ────────────
 
 function observeDemo(canvas: HTMLCanvasElement): void {
-  const observer = new IntersectionObserver(
+  _demoObserver = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
         if (entry.isIntersecting) {
           initDemo(canvas).catch(() => {});
-          observer.disconnect();
+          _demoObserver?.disconnect();
+          _demoObserver = null;
         }
       }
     },
     { threshold: 0.3 },
   );
-  observer.observe(canvas);
+  _demoObserver.observe(canvas);
 }
 
 // ── Render ──────────────────────────────────────────────────────────────
