@@ -51,6 +51,9 @@ zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc \
 # Custom keyframe interval
 zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc \
     --mode zstd --keyframe-interval 128
+
+# Re-encode into a directory (auto-created): <dir>/<input-stem>.zmbc
+zmbc-encoder pack --from-zmbc input.zmbc -o outdir/   # → outdir/input.zmbc
 ```
 
 **Supported pixel formats:** RGB555, RGB565, RGB888, XRGB8888, Pal8 (with
@@ -72,14 +75,22 @@ ffmpeg. Supports concatenation of multiple input files.
 # Single input
 zmbc-encoder pack --from-video capture.avi -o archive.zmbc
 
+# Write output into a directory (auto-created): <dir>/<input-stem>.zmbc
+# A directory is selected when the path is an existing directory or ends in
+# `/` — a nonexistent `-o outdir` without a slash would create a *file*.
+zmbc-encoder pack --from-video capture.avi -o outdir/
+
+# Multi-input concat into a directory — named after the first input
+zmbc-encoder pack --from-video clip1.avi --from-video clip2.avi -o outdir/  # → outdir/clip1.zmbc
+
 # Concatenate multiple inputs (all must share same format)
-zmbc-encoder pack --from-video clip1.avi clip2.avi -o merged.zmbc
+zmbc-encoder pack --from-video clip1.avi --from-video clip2.avi -o merged.zmbc
 
 # Loose concat — re-encode mismatched inputs to first input's spec
-zmbc-encoder pack --from-video a.mkv b.avi -o combined.zmbc --loose-concat
+zmbc-encoder pack --from-video a.mkv --from-video b.avi -o combined.zmbc --loose-concat
 
 # Multi-resolution concat — keep each input's native resolution
-zmbc-encoder pack --from-video a.mkv b.mkv -o combined.zmbc --multi-res
+zmbc-encoder pack --from-video a.mkv --from-video b.mkv -o combined.zmbc --multi-res
 
 # External audio track replacement
 zmbc-encoder pack --from-video video.avi -o out.zmbc \

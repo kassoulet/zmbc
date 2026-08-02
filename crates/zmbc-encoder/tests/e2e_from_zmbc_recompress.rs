@@ -632,3 +632,47 @@ fn e2e_from_zmbc_recompress_flac_to_opus_uses_bitrate_flag() {
     let (vok_high, vout_high, _) = run_verify(&high);
     assert!(vok_high, "high bitrate verify: {vout_high}");
 }
+
+#[test]
+fn e2e_from_zmbc_output_accepts_directory() {
+    let tmp = TestTempDir::new("from_zmbc_output_dir");
+    let (source, total_frames, _width, _height, _pf) = build_zlib_zmbc(tmp.path(), &[4, 4]);
+
+    // `-o <dir>/` (trailing slash) selects folder mode: the directory is
+    // auto-created and the output file is `<dir>/<source-stem>.zmbc`.
+    let out_dir = tmp.path().join("encoded");
+    let out_dir_slash = format!("{}/", out_dir.display());
+    let (ok, _stdout, stderr) =
+        run_pack_from_zmbc(&source, Path::new(&out_dir_slash), &["--mode", "zstd"]);
+    assert!(
+        ok,
+        "pack --from-zmbc -o <dir>/ should exit 0; stderr:\n{stderr}"
+    );
+
+    // The output file is derived from the source stem.
+    let expected = out_dir.join("source.zmbc");
+    assert!(
+        expected.exists(),
+        "folder output should be derived from the input stem: {}",
+        expected.display()
+    );
+
+    // The derived output is a valid re-encode: frame count is preserved.
+    let (info_ok, info_stdout, info_stderr) = run_info(&expected, &[]);
+    assert!(info_ok, "info -i should exit 0; stderr:\n{info_stderr}");
+    assert!(
+        info_stdout.contains(&total_frames.to_string()),
+        "output should preserve frame count {total_frames}\n{info_stdout}"
+    );
+
+    // And it passes integrity verification.
+    let (verify_ok, verify_stdout, verify_stderr) = run_verify(&expected);
+    assert!(
+        verify_ok,
+        "verify -i should exit 0; stderr:\n{verify_stderr}"
+    );
+    assert!(
+        verify_stdout.contains("bit-rot-free"),
+        "verify should confirm file is clean\n{verify_stdout}"
+    );
+}

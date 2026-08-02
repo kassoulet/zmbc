@@ -25,6 +25,7 @@
 //!
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
 use std::time::Instant;
 
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -192,10 +193,15 @@ pub(crate) fn run_encode_dispatch(
     let audio_codec = parse_audio_codec(audio_codec_name)?;
     let emit_footer = !no_footer_index;
 
+    if from_video.is_empty() && from_zmbc.is_none() && input.is_none() {
+        return Err("must supply --from-video, --from-zmbc, or --input".into());
+    }
+    let output = resolve_output_path(output, from_video, from_zmbc, input)?;
+
     if let Some(zmbc_path) = from_zmbc {
         run_encode_from_zmbc(
             zmbc_path,
-            output,
+            &output,
             compression,
             emit_footer,
             keyframe_interval,
@@ -224,7 +230,7 @@ pub(crate) fn run_encode_dispatch(
         streaming::run_encode_from_video(
             from_video,
             external_audio,
-            output,
+            &output,
             compression,
             no_audio,
             emit_footer,
@@ -266,7 +272,7 @@ pub(crate) fn run_encode_dispatch(
         run_encode_from_flat(
             input_path,
             audio,
-            output,
+            &output,
             width,
             height,
             fr,
@@ -297,8 +303,67 @@ pub(crate) fn run_encode_dispatch(
             );
         })
     } else {
+        // Unreachable: the no-input check is hoisted to the top of this
+        // function. Kept as a defensive fallback.
         Err("must supply --from-video, --from-zmbc, or --input".into())
     }
+}
+
+// ── `--output` directory resolution ────────────────────────────────────────
+
+/// True when `--output` names a directory: either an existing directory,
+/// or a path ending in a separator (in which case the directory may not
+/// exist yet and is auto-created). Any other path is treated as a plain
+/// output file (previous behaviour).
+fn output_is_directory(output: &str) -> bool {
+    if output.ends_with('/') || output.ends_with('\\') {
+        return true;
+    }
+    std::fs::metadata(output)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+}
+
+/// Resolve the effective output path for the `pack` subcommand.
+///
+/// When `--output` names a directory (see [`output_is_directory`]), the
+/// real output file is `<dir>/<input-stem>.zmbc` and the directory is
+/// created if missing. The stem comes from the first `--from-video`
+/// input, else `--from-zmbc`, else `--input` — so a multi-input
+/// `--from-video a b -o dir/` concat lands in `dir/a.zmbc`. Non-directory
+/// `--output` values are returned unchanged.
+fn resolve_output_path(
+    output: &str,
+    from_video: &[String],
+    from_zmbc: Option<&str>,
+    input: Option<&str>,
+) -> Result<String, String> {
+    if !output_is_directory(output) {
+        return Ok(output.to_string());
+    }
+    std::fs::create_dir_all(output)
+        .map_err(|e| format!("cannot create output directory '{output}': {e}"))?;
+    let source = from_video
+        .first()
+        .map(String::as_str)
+        .or(from_zmbc)
+        .or(input)
+        .ok_or_else(|| {
+            // Defensive: the dispatch checks for at least one input before
+            // calling this, so this only fires for direct callers/tests.
+            "output is a directory but no input is available to derive the filename \
+             (pass --from-video, --from-zmbc, or --input)"
+                .to_string()
+        })?;
+    let stem = Path::new(source)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("cannot derive an output filename from input '{source}'"))?;
+    let dir = Path::new(output);
+    Ok(dir
+        .join(format!("{stem}.zmbc"))
+        .to_string_lossy()
+        .into_owned())
 }
 
 // ── private helpers ───────────────────────────────────────────────────────
@@ -994,4 +1059,104 @@ fn write_zmbc_reencode(
         .map_err(|e| format!("footer finalize: {e}"))?;
     writer.flush().map_err(|e| format!("flush output: {e}"))?;
     Ok(actual_count as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{output_is_directory, resolve_output_path};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Unique per-test temp dir (tests run in parallel within the process).
+    fn unique_dir(name: &str) -> std::path::PathBuf {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("zmbc_pack_{name}_{}_{n}", std::process::id()))
+    }
+
+    #[test]
+    fn output_is_directory_detects_existing_dir_and_trailing_slash() {
+        let dir = unique_dir("dir_detect");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(output_is_directory(dir.to_str().unwrap()));
+        assert!(output_is_directory(&format!("{}/", dir.display())));
+        // Non-existent path with a trailing separator is treated as a dir.
+        assert!(output_is_directory("/nonexistent-zmbc-outdir/"));
+        // Plain paths are not directories.
+        assert!(!output_is_directory("out.zmbc"));
+        assert!(!output_is_directory(dir.join("out.zmbc").to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_output_path_keeps_plain_file_unchanged() {
+        assert_eq!(
+            resolve_output_path("out.zmbc", &["a.avi".to_string()], None, None).unwrap(),
+            "out.zmbc"
+        );
+    }
+
+    #[test]
+    fn resolve_output_path_trailing_slash_creates_dir_and_derives_stem() {
+        let dir = unique_dir("trailing");
+        let out = format!("{}/", dir.display());
+        let resolved = resolve_output_path(&out, &["capture.avi".to_string()], None, None).unwrap();
+        assert_eq!(Path::new(&resolved), dir.join("capture.zmbc"));
+        assert!(dir.is_dir(), "directory should be auto-created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_output_path_existing_dir_without_slash() {
+        let dir = unique_dir("existing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolved = resolve_output_path(
+            dir.to_str().unwrap(),
+            &["capture.mkv".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(Path::new(&resolved), dir.join("capture.zmbc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_output_path_multi_input_uses_first_stem() {
+        let dir = unique_dir("multi");
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolved = resolve_output_path(
+            dir.to_str().unwrap(),
+            &["clip1.avi".to_string(), "clip2.avi".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(Path::new(&resolved), dir.join("clip1.zmbc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_output_path_uses_from_zmbc_and_input_stems() {
+        let dir = unique_dir("zmbc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        assert_eq!(
+            Path::new(&resolve_output_path(d, &[], Some("in.zmbc"), None).unwrap()),
+            dir.join("in.zmbc")
+        );
+        assert_eq!(
+            Path::new(&resolve_output_path(d, &[], None, Some("flat.bin")).unwrap()),
+            dir.join("flat.zmbc")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_output_path_directory_with_no_input_errors() {
+        let dir = unique_dir("noinput");
+        assert!(resolve_output_path(&format!("{}/", dir.display()), &[], None, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

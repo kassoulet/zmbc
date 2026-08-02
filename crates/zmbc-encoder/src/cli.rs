@@ -82,7 +82,11 @@ pub(crate) enum Commands {
         #[arg(short, long, value_name = "BIN", conflicts_with_all = ["from_video", "from_zmbc"])]
         input: Option<String>,
 
-        /// Output.zmbc path.
+        /// Output .zmbc path, or a directory to write into. A directory is
+        /// selected when the path is an existing directory or ends in a path
+        /// separator (`/`); it is auto-created and the real output file is
+        /// `<dir>/<input-stem>.zmbc`. With multiple `--from-video` inputs
+        /// (concat) the output takes the first input's stem.
         #[arg(short, long)]
         output: String,
 
