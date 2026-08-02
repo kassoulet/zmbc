@@ -1071,6 +1071,15 @@ pub(crate) fn run_encode_from_video(
             ctx.snapshots.len(),
             bytes as f64 / 1024.0
         );
+        // mirror the report's HTML Per-GOP table in the terminal —
+        // each GOP's resolution + pixel format (from its own lead-in),
+        // useful for heterogeneous variants concat without opening the
+        // HTML. Empty when the file has no per-GOP stats.
+        let per_gop_summary =
+            crate::report::render_per_gop_terminal_summary(&ctx.output.per_gop_stats);
+        if !per_gop_summary.is_empty() {
+            eprintln!("{per_gop_summary}");
+        }
     }
 
     Ok(())

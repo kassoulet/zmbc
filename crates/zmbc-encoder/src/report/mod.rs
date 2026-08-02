@@ -36,6 +36,8 @@
 //!
 //! Run: `cargo test -p zmbc-encoder --lib report::*`
 
+use zmbc_core::PixelFormat;
+
 pub mod build;
 pub mod html;
 pub mod png;
@@ -52,6 +54,41 @@ pub mod types;
 pub use build::{build_context, MAX_CAPTURE_POINTS};
 pub use html::render_report_html;
 pub use types::InputStats;
+
+/// Render the per-GOP detail section as a plain-text terminal summary
+/// (the non-HTML counterpart of the report's HTML Per-GOP table).
+///
+/// Each line shows the GOP index, frame count, and per-GOP
+/// resolution + pixel format from the GOP's own lead-in (heterogeneous
+/// variants concat: inputs can vary per GOP). Unknown dims/pf render as
+/// an em-dash. Returns an empty string when there are no stats (e.g. a
+/// file written without a footer index).
+pub(crate) fn render_per_gop_terminal_summary(per_gop_stats: &[zmbc_core::GopStat]) -> String {
+    if per_gop_stats.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Per-GOP detail (resolution + pixel format):\n");
+    out.push_str(&format!(
+        "  {:<8} {:<8} {:<12} {}\n",
+        "GOP #", "Frames", "Resolution", "Pix fmt"
+    ));
+    for (idx, g) in per_gop_stats.iter().enumerate() {
+        let resolution = if g.gop_width == 0 && g.gop_height == 0 {
+            "—".to_string()
+        } else {
+            format!("{}×{}", g.gop_width, g.gop_height)
+        };
+        let pf_name = match PixelFormat::try_from(g.gop_pixel_format) {
+            Ok(pf) => crate::info::pixel_format_name(pf).to_string(),
+            Err(_) => "—".to_string(),
+        };
+        out.push_str(&format!(
+            "  {:<8} {:<8} {:<12} {}\n",
+            idx, g.frame_count, resolution, pf_name
+        ));
+    }
+    out
+}
 
 // Test-only re-exports — needed by the #[cfg(test)] test module via use super::*;
 #[cfg(test)]

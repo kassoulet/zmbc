@@ -441,6 +441,53 @@ fn per_gop_table_renders_resolution_and_pixel_format() {
     assert!(!html2.contains("0×0"), "unknown dims must not render 0×0");
 }
 
+/// the terminal (non-HTML) per-GOP summary mirrors the HTML
+/// detail table — each GOP's own resolution + pixel format from its
+/// lead-in, in plain text for the encode stdout. Empty stats (no
+/// footer index) produce an empty string so the caller can skip the
+/// block entirely. Synthetic stats with unknown dims/pf show an
+/// em-dash, never 0×0.
+#[test]
+fn render_per_gop_terminal_summary_lists_resolution_and_pixel_format() {
+    use zmbc_core::GopStat;
+    let stats = vec![
+        GopStat::new_with_variants(
+            10,
+            1_000,
+            500,
+            320,
+            200,
+            PixelFormat::Rgb888 as u8,
+            60,
+            1,
+            0,
+        ),
+        GopStat::new_with_variants(10, 2_000, 500, 96, 72, PixelFormat::Rgb555 as u8, 60, 1, 0),
+    ];
+    let s = render_per_gop_terminal_summary(&stats);
+    assert!(s.contains("Per-GOP detail"), "section heading");
+    assert!(s.contains("GOP #"), "column header");
+    assert!(s.contains("Resolution"), "column header");
+    assert!(s.contains("Pix fmt"), "column header");
+    assert!(s.contains("320×200"), "row 0 resolution");
+    assert!(s.contains("96×72"), "row 1 resolution (variants concat)");
+    assert!(s.contains("RGB888"), "row 0 pixel format");
+    assert!(s.contains("RGB555"), "row 1 pixel format");
+    assert!(
+        s.contains("0") && s.contains("10"),
+        "GOP index + frame count rows present"
+    );
+
+    // Unknown dims/pf (synthetic/legacy stats) render an em-dash,
+    // never 0×0 / a bogus pf number.
+    let s2 = render_per_gop_terminal_summary(&[GopStat::new(10, 1_000, 500)]);
+    assert!(!s2.contains("0×0"), "unknown dims must not render 0×0");
+    assert!(s2.contains("—"), "unknown dims/pf render an em-dash");
+
+    // Empty stats (no footer index) → empty string.
+    assert_eq!(render_per_gop_terminal_summary(&[]), "");
+}
+
 /// With the cap dropped, the detail table renders ALL GOPs (no
 /// "Showing first 50 of N" note) and the chart is emitted above
 /// in inline-SVG form. A 60-GOP fixture shows 60 detail rows AND
