@@ -490,10 +490,12 @@ mod tests {
         assert_eq!(u8::from(header.pixel_format), 0x10);
         assert_eq!(header.framerate.num, 6000);
         assert_eq!(header.framerate.den, 100);
-        // Verify footer index entries (one per GOP).
-        let entries = crate::decoder::parse_index_entries(&data);
+        // Verify footer index entries (one per GOP). The fixture header has
+        // no FLAG_INDEX_FRAME_COUNTS, so entries parse as legacy 4-byte.
+        let entries = crate::decoder::parse_index_entries(&data, false);
         assert_eq!(entries.len(), 1, "one per-GOP index entry");
         assert!(u64::from(entries[0].keyframe_block_size) > 0);
+        assert_eq!(entries[0].frame_count, 0, "legacy entry has no frame count");
     }
 
     #[test]
@@ -506,7 +508,8 @@ mod tests {
         );
         let header = zmbc_core::ZmbcHeader::read_auto(&data).unwrap();
         assert_eq!(header.frame_count, 6);
-        let entries = crate::decoder::parse_index_entries(&data);
+        // Legacy 4-byte entries (fixture header has no frame-counts flag).
+        let entries = crate::decoder::parse_index_entries(&data, false);
         assert_eq!(entries.len(), 2, "two per-GOP footer index entries");
         assert!(
             header.frame_count as usize > entries.len(),

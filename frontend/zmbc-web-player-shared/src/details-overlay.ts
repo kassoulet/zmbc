@@ -45,6 +45,8 @@ export interface DetailsOverlayData {
   bgDecodesLaunched: number;
   /** Pre-decode requests suppressed by the dedup guard / byte ceiling. */
   bgDecodesSkipped: number;
+  /** Total GOP blocks decoded (sync + background) since load. */
+  totalDecodedBlocks: number;
   /** Estimated network bandwidth (KB/s) from recent fetches. */
   bandwidthEstimate: number;
 }
@@ -180,6 +182,10 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
       <div class="details-row">
         <span class="details-label">Pre-decode jobs</span>
         <span class="details-value">${data.bgDecodesLaunched} run <span class="details-note">${data.bgDecodesSkipped} deduped</span></span>
+      </div>
+      <div class="details-row">
+        <span class="details-label">Blocks decoded</span>
+        <span class="details-value" id="stat-blocks-decoded">${data.totalDecodedBlocks}</span>
       </div>
       <div class="details-row">
         <span class="details-label">GOP cache</span>

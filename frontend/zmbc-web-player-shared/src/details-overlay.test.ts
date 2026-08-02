@@ -55,6 +55,7 @@ function makeData(overrides?: Partial<DetailsOverlayData>): DetailsOverlayData {
     decodedQueueBytes: 0,
     bgDecodesLaunched: 0,
     bgDecodesSkipped: 0,
+    totalDecodedBlocks: 0,
     bandwidthEstimate: 0,
     ...overrides,
   };

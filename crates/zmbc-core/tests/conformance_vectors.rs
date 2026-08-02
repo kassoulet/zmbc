@@ -293,8 +293,11 @@ fn build_zmbc_vector(fmt: &VectorFormat, all_frames: &[Vec<u8>]) -> (Vec<u8>, Ve
     for &sz in &gop_sizes {
         let entry = IndexEntry {
             keyframe_block_size: sz,
+            frame_count: 0,
         };
-        entry.write(&mut buf).expect("IndexEntry::write");
+        entry
+            .write_legacy(&mut buf)
+            .expect("IndexEntry::write_legacy");
     }
     Trailer::new(index_start, crc)
         .write(&mut buf)

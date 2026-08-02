@@ -5,12 +5,26 @@
 //!
 //! ```text
 //! ZIDX chunk: 12-byte header (name=ZIDX, length, crc32c) + content
-//! Content: M × u32 LE entries (chunk-wrapped GOP sizes) + 4-byte ZMBC sentinel
+//! Content: M × 8-byte entries (chunk-wrapped GOP sizes + per-GOP frame
+//!          counts) + 4-byte ZMBC sentinel
 //! ```
 //!
 //! Each entry's `keyframe_block_size` is the on-disk byte size of a GOP chunk
 //! (12-byte chunk header + GopBlock bytes). The reader computes each GOP's
 //! start offset as `FIRST_GOP_OFFSET + cumulative sum`.
+//!
+//! ## Entry formats
+//!
+//! The on-disk entry size is discriminated by header flag bit 1
+//! ([`crate::header::FLAG_INDEX_FRAME_COUNTS`]):
+//!
+//! - **8-byte entry** (flag set): `u32 keyframe_block_size` +
+//!   `u16 frame_count` + `u16 reserved (0)`. `frame_count` lets readers map
+//!   a target frame to its containing GOP without decoding GOPs from block 0
+//!   (backward-seek optimization).
+//! - **4-byte entry** (flag clear, legacy): `u32 keyframe_block_size` only.
+//!   Per-GOP frame counts are unknown; readers derive a uniform GOP size from
+//!   `frame_count / gop_count`.
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -25,8 +39,13 @@ pub const ZIDX_SENTINEL: [u8; 4] = *b"ZMBC";
 /// ASCII `"ZIDX"` fourcc name for the footer index chunk.
 pub const FOOTER_MAGIC: [u8; 4] = *b"ZIDX";
 
-/// Size of one index entry: `u32 LE keyframe_block_size` = 4 bytes.
-pub const INDEX_ENTRY_SIZE: usize = 4;
+/// Size of one *current-format* index entry: `u32 keyframe_block_size` +
+/// `u16 frame_count` + `u16 reserved` = 8 bytes.
+pub const INDEX_ENTRY_SIZE: usize = 8;
+
+/// Size of one legacy index entry (`u32 keyframe_block_size` = 4 bytes).
+/// Kept for reading files written before `FLAG_INDEX_FRAME_COUNTS`.
+pub const LEGACY_INDEX_ENTRY_SIZE: usize = 4;
 
 /// Size of the file-absolute trailer block.
 /// Kept for transitional backward-compat in tests only.
@@ -41,21 +60,52 @@ pub const TRAILER_SIZE: usize = 16;
 /// `gop_audio_compressed` bytes). The reader computes the on-disk offset
 /// of GOP `j` as `HEADER_SIZE + Σ entries[i].keyframe_block_size` for
 /// `i in 0..j`.
+///
+/// `frame_count` is the number of video frames in that GOP. It is `0` for
+/// legacy 4-byte entries (unknown — the reader derives a uniform GOP size);
+/// for the current 8-byte format it is the GOP's authoritative frame count
+/// (mirrors the `GopBlock` lead-in's `frame_count`, u16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexEntry {
     pub keyframe_block_size: u32,
+    /// Frames in this GOP. `0` when unknown (legacy 4-byte entry).
+    pub frame_count: u16,
 }
 
 impl IndexEntry {
+    /// Write the current 8-byte wire form: `u32 size | u16 frame_count |
+    /// u16 reserved (zero)`.
     pub fn write(&self, mut writer: impl Write) -> Result<(), ZmbzError> {
         writer.write_u32::<LittleEndian>(self.keyframe_block_size)?;
+        writer.write_u16::<LittleEndian>(self.frame_count)?;
+        writer.write_u16::<LittleEndian>(0)?; // reserved
         Ok(())
     }
+    /// Read the current 8-byte wire form.
     pub fn read<R: Read>(reader: &mut R) -> Result<Self, ZmbzError> {
+        let keyframe_block_size = reader.read_u32::<LittleEndian>()?;
+        let frame_count = reader.read_u16::<LittleEndian>()?;
+        // Reserved u16: skip (unknown writers may not zero it).
+        let _reserved = reader.read_u16::<LittleEndian>()?;
+        Ok(Self {
+            keyframe_block_size,
+            frame_count,
+        })
+    }
+    /// Read the legacy 4-byte wire form (size only, frame count unknown).
+    pub fn read_legacy<R: Read>(reader: &mut R) -> Result<Self, ZmbzError> {
         let keyframe_block_size = reader.read_u32::<LittleEndian>()?;
         Ok(Self {
             keyframe_block_size,
+            frame_count: 0,
         })
+    }
+    /// Write the legacy 4-byte wire form: `u32 keyframe_block_size` only.
+    /// Used by test fixtures that build flat-trailer files predating
+    /// `FLAG_INDEX_FRAME_COUNTS`. The `frame_count` field is ignored.
+    pub fn write_legacy(&self, mut writer: impl Write) -> Result<(), ZmbzError> {
+        writer.write_u32::<LittleEndian>(self.keyframe_block_size)?;
+        Ok(())
     }
 }
 
@@ -133,16 +183,24 @@ impl ZmbcIndex {
     /// Parse the ZIDX fourcc chunk from the end of `source`.
     ///
     /// The ZIDX chunk is at EOF with format:
-    /// `[12-byte chunk header] [M × 4-byte entries] [4-byte ZMBC sentinel]`.
-    /// We search backwards in 4-byte steps from `file_size - 16` looking
-    /// for the "ZIDX" name, then validate the chunk header + CRC.
+    /// `[12-byte chunk header] [M × entries] [4-byte ZMBC sentinel]` where
+    /// each entry is 8 bytes when `has_frame_counts` is true (current
+    /// format) or 4 bytes when false (legacy). We search backwards in
+    /// 4-byte steps from `file_size - 16` looking for the "ZIDX" name, then
+    /// validate the chunk header + CRC.
     ///
     /// `declared_count` should equal the header's `frame_count` field.
     /// Pass 0 to read all available entries.
+    ///
+    /// `has_frame_counts` must come from the file's header
+    /// `HeaderFlags::has_index_frame_counts()` — it selects the entry
+    /// stride. Passing it from the header keeps the ZIDX chunk itself
+    /// self-consistent with the file's declared format.
     pub fn parse_from_end<R: Read + Seek>(
         source: &mut R,
         declared_count: u32,
         total_file_size: u64,
+        has_frame_counts: bool,
     ) -> Result<Self, ZmbzError> {
         // Try ZIDX fourcc chunk format first.
         // Minimum chunked file: ZMBC chunk (44) + ZIDX chunk with 0 entries
@@ -153,7 +211,12 @@ impl ZmbcIndex {
             let mut sentinel = [0u8; 4];
             source.read_exact(&mut sentinel)?;
             if sentinel == ZIDX_SENTINEL {
-                return Self::parse_zidx_chunk(source, declared_count, total_file_size);
+                return Self::parse_zidx_chunk(
+                    source,
+                    declared_count,
+                    total_file_size,
+                    has_frame_counts,
+                );
             }
         }
 
@@ -166,7 +229,7 @@ impl ZmbcIndex {
                 got_bytes: total_file_size as usize,
             });
         }
-        Self::parse_flat_trailer(source, declared_count, total_file_size)
+        Self::parse_flat_trailer(source, declared_count, total_file_size, has_frame_counts)
     }
 
     /// Parse the ZIDX fourcc chunk ("ZMBC" sentinel at EOF).
@@ -174,12 +237,26 @@ impl ZmbcIndex {
         source: &mut R,
         declared_count: u32,
         total_file_size: u64,
+        has_frame_counts: bool,
     ) -> Result<Self, ZmbzError> {
-        // Search backwards for the ZIDX chunk header.
-        let max_entries = (total_file_size.saturating_sub(FIRST_GOP_OFFSET) as usize) / 40;
+        // Search backwards for the ZIDX chunk header. The chunk sits at
+        // EOF occupying `12 + content_length` bytes; scanning from
+        // `total - 16` in 4-byte steps reaches its header at step
+        // `(content_length - 4) / 4 = entries × stride / 4`. Bound the
+        // scan depth by the estimated GOP count (each GOP unit is at
+        // least ~40 bytes on disk: 12-byte chunk header + 28-byte
+        // lead-in), scaled by the entry stride since 8-byte entries make
+        // the chunk ~2× longer than the legacy 4-byte form.
+        let max_gops = (total_file_size.saturating_sub(FIRST_GOP_OFFSET) as usize) / 40;
+        let stride = if has_frame_counts {
+            INDEX_ENTRY_SIZE
+        } else {
+            LEGACY_INDEX_ENTRY_SIZE
+        };
+        let scan_steps = max_gops.saturating_mul(stride) / LEGACY_INDEX_ENTRY_SIZE + 1;
         let mut index_start: Option<u64> = None;
         let mut chunk_length: u32 = 0;
-        for n in 0..=max_entries {
+        for n in 0..=scan_steps {
             let probe_off = total_file_size.saturating_sub(16 + (n as u64 * 4));
             if probe_off < FIRST_GOP_OFFSET {
                 break;
@@ -208,9 +285,16 @@ impl ZmbcIndex {
         verify_chunk_crc(&hdr, &content)?;
 
         // Parse entries from content, excluding the 4-byte sentinel.
+        // Entry stride depends on the header's FLAG_INDEX_FRAME_COUNTS bit
+        // (8 bytes current, 4 bytes legacy).
+        let stride = if has_frame_counts {
+            INDEX_ENTRY_SIZE
+        } else {
+            LEGACY_INDEX_ENTRY_SIZE
+        };
         let entries_bytes = chunk_length.saturating_sub(4) as usize;
-        let entry_count = entries_bytes / INDEX_ENTRY_SIZE;
-        if !entries_bytes.is_multiple_of(INDEX_ENTRY_SIZE) {
+        let entry_count = entries_bytes / stride;
+        if !entries_bytes.is_multiple_of(stride) {
             return Err(ZmbzError::FooterIndexTruncated {
                 expected_bytes: 0,
                 got_bytes: entries_bytes,
@@ -226,7 +310,7 @@ impl ZmbcIndex {
         let mut entries = Vec::with_capacity(entry_count);
         let mut cumulative: u64 = 0;
         for i in 0..entry_count {
-            let off = i * INDEX_ENTRY_SIZE;
+            let off = i * stride;
             let size = u32::from_le_bytes([
                 content[off],
                 content[off + 1],
@@ -239,9 +323,15 @@ impl ZmbcIndex {
                     index_start,
                 });
             }
+            let frame_count = if has_frame_counts {
+                u16::from_le_bytes([content[off + 4], content[off + 5]])
+            } else {
+                0
+            };
             cumulative = cumulative.saturating_add(size as u64);
             entries.push(IndexEntry {
                 keyframe_block_size: size,
+                frame_count,
             });
         }
 
@@ -280,15 +370,52 @@ impl ZmbcIndex {
         self.entries[idx].keyframe_block_size
     }
 
-    /// Number of frames per GOP derived from declared frame count.
+    /// True when the parsed entries carry per-GOP frame counts (current
+    /// 8-byte format). False for legacy 4-byte entries, where every entry's
+    /// `frame_count` is 0 and callers must fall back to the uniform
+    /// [`Self::gop_frame_count`] derivation.
+    pub fn has_frame_counts(&self) -> bool {
+        self.entries.first().map_or(false, |e| e.frame_count > 0)
+    }
+
+    /// Number of video frames in GOP `idx`, when the index carries
+    /// per-GOP frame counts. Returns 0 for legacy indexes (frame count
+    /// unknown) and for out-of-range indices.
+    pub fn frame_count_at(&self, idx: usize) -> u16 {
+        self.entries.get(idx).map_or(0, |e| e.frame_count)
+    }
+
+    /// Number of frames per GOP derived from declared frame count, for
+    /// legacy indexes where per-GOP counts are absent.
     ///
     /// Returns 0 when the declared frame count is unknown (0) or there
-    /// are no entries.
+    /// are no entries. Prefer [`Self::frame_count_at`] when
+    /// [`Self::has_frame_counts`] is true.
     pub fn gop_frame_count(&self) -> usize {
         if self.entries.is_empty() || self.declared_frames == 0 {
             return 0;
         }
         (self.declared_frames as usize).div_ceil(self.entries.len())
+    }
+
+    /// Absolute (0-indexed) frame number where GOP `idx` begins.
+    ///
+    /// Uses cumulative per-GOP frame counts when the index carries them;
+    /// otherwise falls back to the uniform `idx × frames_per_gop` estimate
+    /// (correct for evenly-divided GOP schedules, approximate when the
+    /// trailing GOP is shorter). Returns 0 for an out-of-range index.
+    pub fn gop_start_frame(&self, idx: usize) -> usize {
+        if idx >= self.entries.len() {
+            return 0;
+        }
+        if self.has_frame_counts() {
+            self.entries[..idx]
+                .iter()
+                .map(|e| e.frame_count as usize)
+                .sum()
+        } else {
+            idx * self.gop_frame_count()
+        }
     }
 
     /// File-absolute byte offset of GOP unit `idx` in the stream.
@@ -318,14 +445,28 @@ impl ZmbcIndex {
     /// Nearest prior keyframe for a given frame number.
     ///
     /// With the current GOP-atomic per-GOP index, each GOP starts with a keyframe.
-    /// The answer is therefore the GOP index that contains `target_frame`:
-    /// `target_frame / frames_per_gop`, clamped to the last GOP.
+    /// The answer is therefore the GOP index that contains `target_frame`.
+    ///
+    /// When the index carries per-GOP frame counts (current 8-byte format),
+    /// this walks cumulative frame counts to find the exact containing GOP —
+    /// correct even when GOP sizes vary (e.g. a shorter trailing GOP). For
+    /// legacy indexes it falls back to `target_frame / frames_per_gop`.
     pub fn nearest_prior_keyframe(&self, target_frame: usize) -> Option<usize> {
         if self.entries.is_empty() {
             return None;
         }
         if self.declared_frames > 0 && target_frame >= self.declared_frames as usize {
             return None;
+        }
+        if self.has_frame_counts() {
+            let mut acc: u64 = 0;
+            for (i, e) in self.entries.iter().enumerate() {
+                acc += e.frame_count as u64;
+                if (target_frame as u64) < acc {
+                    return Some(i);
+                }
+            }
+            return Some(self.entries.len() - 1);
         }
         if self.declared_frames == 0 || self.entries.is_empty() {
             return Some(0);
@@ -359,8 +500,14 @@ impl ZmbcIndex {
         source: &mut R,
         declared_count: u32,
         total_file_size: u64,
+        has_frame_counts: bool,
     ) -> Result<Self, ZmbzError> {
         use crate::header::HEADER_SIZE;
+        let stride = if has_frame_counts {
+            INDEX_ENTRY_SIZE
+        } else {
+            LEGACY_INDEX_ENTRY_SIZE
+        };
         source.seek(SeekFrom::End(-(TRAILER_SIZE as i64)))?;
         let trailer = Trailer::read(&mut *source)?;
         if trailer.index_start < HEADER_SIZE as u64
@@ -374,7 +521,7 @@ impl ZmbcIndex {
         let avail = total_file_size
             .saturating_sub(TRAILER_SIZE as u64)
             .saturating_sub(trailer.index_start);
-        let max_entries = (avail as usize) / INDEX_ENTRY_SIZE;
+        let max_entries = (avail as usize) / stride;
         let read_count = if declared_count == 0 {
             max_entries as u32
         } else {
@@ -382,7 +529,7 @@ impl ZmbcIndex {
         };
         if read_count == 0 && declared_count > 0 {
             return Err(ZmbzError::FooterIndexTruncated {
-                expected_bytes: declared_count as usize * INDEX_ENTRY_SIZE,
+                expected_bytes: declared_count as usize * stride,
                 got_bytes: avail as usize,
             });
         }
@@ -391,7 +538,13 @@ impl ZmbcIndex {
         let mut entries = Vec::with_capacity(read_count as usize);
         let mut cumulative: u64 = 0;
         for _ in 0..read_count {
-            let entry = IndexEntry::read(&mut *source)?;
+            // Entry stride depends on the header's FLAG_INDEX_FRAME_COUNTS
+            // bit, mirroring parse_zidx_chunk.
+            let entry = if has_frame_counts {
+                IndexEntry::read(&mut *source)?
+            } else {
+                IndexEntry::read_legacy(&mut *source)?
+            };
             if entry.keyframe_block_size == 0 {
                 return Err(ZmbzError::FooterIndexOutOfBounds {
                     offset: trailer.index_start,
@@ -518,11 +671,19 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    /// Frames per GOP used by `build_chunked_zmbc` for the per-GOP
+    /// frame-count entries.
+    const FRAMES_PER_GOP: u16 = 5;
+
     /// Build a chunked test fixture: ZMBC chunk (dummy 32-byte header) +
     /// GOP chunks + ZIDX chunk (entries + ZMBC sentinel).
     /// Each `gop_size` is the chunk **content** size; the ZIDX entries
     /// store the full chunk size (= CHUNK_HEADER_SIZE + gop_size).
-    fn build_chunked_zmbc(gop_sizes: &[u32], declared_count: u32) -> Vec<u8> {
+    ///
+    /// When `frame_counts` is true the entries are the current 8-byte form
+    /// with `FRAMES_PER_GOP` frames each; when false they are legacy 4-byte
+    /// size-only entries.
+    fn build_chunked_zmbc(gop_sizes: &[u32], declared_count: u32, frame_counts: bool) -> Vec<u8> {
         use crate::chunk::write_chunk;
         let mut buf = Vec::new();
         // ZMBC chunk: 32 bytes of zero header content.
@@ -537,11 +698,16 @@ mod tests {
             _total_gop_bytes += gop_size as u64;
         }
 
-        // Build ZIDX content: entries (full chunk sizes) + sentinel.
+        // Build ZIDX content: entries (full chunk sizes [+ frame counts])
+        // + sentinel.
         let mut zidx_content = Vec::new();
         for &gop_size in gop_sizes {
             let full_chunk_size = (CHUNK_HEADER_SIZE as u32).saturating_add(gop_size);
             zidx_content.extend_from_slice(&full_chunk_size.to_le_bytes());
+            if frame_counts {
+                zidx_content.extend_from_slice(&FRAMES_PER_GOP.to_le_bytes());
+                zidx_content.extend_from_slice(&0u16.to_le_bytes()); // reserved
+            }
         }
         zidx_content.extend_from_slice(&ZIDX_SENTINEL);
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
@@ -554,20 +720,39 @@ mod tests {
     fn footer_magic_constants_are_canonical() {
         assert_eq!(FOOTER_MAGIC, *b"ZIDX");
         assert_eq!(TRAILER_SIZE, 16);
-        assert_eq!(INDEX_ENTRY_SIZE, 4);
+        assert_eq!(INDEX_ENTRY_SIZE, 8);
+        assert_eq!(LEGACY_INDEX_ENTRY_SIZE, 4);
     }
 
     #[test]
     fn index_entry_round_trip_keyframe_block_size() {
         let entry = IndexEntry {
             keyframe_block_size: 0x1122_3344,
+            frame_count: 0xABCD,
         };
         let mut buf = Vec::new();
         entry.write(&mut buf).unwrap();
         assert_eq!(buf.len(), INDEX_ENTRY_SIZE);
         assert_eq!(&buf[..4], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(&buf[4..6], &0xABCDu16.to_le_bytes());
+        assert_eq!(&buf[6..8], &0u16.to_le_bytes());
         let parsed = IndexEntry::read(&mut Cursor::new(&buf)).unwrap();
         assert_eq!(parsed, entry);
+    }
+
+    #[test]
+    fn legacy_index_entry_reads_size_only_with_zero_frame_count() {
+        // Legacy 4-byte entry: size only; frame count is unknown (0).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        let parsed = IndexEntry::read_legacy(&mut Cursor::new(&buf)).unwrap();
+        assert_eq!(
+            parsed,
+            IndexEntry {
+                keyframe_block_size: 0x1122_3344,
+                frame_count: 0,
+            }
+        );
     }
 
     #[test]
@@ -576,10 +761,11 @@ mod tests {
         // rejection happens at the parse_from_end level.
         let entry = IndexEntry {
             keyframe_block_size: 0,
+            frame_count: 0,
         };
         let mut buf = Vec::new();
         entry.write(&mut buf).unwrap();
-        assert_eq!(buf, [0u8; 4]);
+        assert_eq!(buf, [0u8; 8]);
         let parsed = IndexEntry::read(&mut Cursor::new(&buf)).unwrap();
         assert_eq!(parsed, entry);
     }
@@ -611,12 +797,15 @@ mod tests {
     #[test]
     fn parse_from_end_round_trip_with_per_gop_sizes() {
         // GOP content sizes 10, 20, 30 → ZIDX entries store full chunk sizes:
-        // 12+10=22, 12+20=32, 12+30=42.
-        let buf = build_chunked_zmbc(&[10, 20, 30], 3);
+        // 12+10=22, 12+20=32, 12+30=42, each with FRAMES_PER_GOP frames.
+        let buf = build_chunked_zmbc(&[10, 20, 30], 3, true);
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
-        let idx = ZmbcIndex::parse_from_end(&mut cursor, 3, total).unwrap();
+        let idx = ZmbcIndex::parse_from_end(&mut cursor, 3, total, true).unwrap();
         assert_eq!(idx.len(), 3);
+        assert!(idx.has_frame_counts());
+        assert_eq!(idx.frame_count_at(0), FRAMES_PER_GOP);
+        assert_eq!(idx.frame_count_at(2), FRAMES_PER_GOP);
         assert_eq!(
             idx.entries[0].keyframe_block_size,
             CHUNK_HEADER_SIZE as u32 + 10
@@ -646,28 +835,81 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let total = cursor.get_ref().len() as u64;
         assert!(matches!(
-            ZmbcIndex::parse_from_end(&mut cursor, 1, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 1, total, false),
             Err(ZmbzError::FooterIndexTruncated { .. })
         ));
     }
 
     #[test]
+    fn parse_legacy_4byte_entries_yield_zero_frame_counts() {
+        // A legacy file (no FLAG_INDEX_FRAME_COUNTS) has 4-byte size-only
+        // entries. Parsing must succeed with frame_count 0 on every entry.
+        let buf = build_chunked_zmbc(&[10, 20, 30], 3, false);
+        let total = buf.len() as u64;
+        let mut cursor = Cursor::new(buf);
+        let idx = ZmbcIndex::parse_from_end(&mut cursor, 3, total, false).unwrap();
+        assert_eq!(idx.len(), 3);
+        assert!(!idx.has_frame_counts());
+        assert_eq!(idx.frame_count_at(0), 0);
+        assert_eq!(
+            idx.entries[0].keyframe_block_size,
+            CHUNK_HEADER_SIZE as u32 + 10
+        );
+        assert_eq!(idx.gop_start_frame(2), 2 * idx.gop_frame_count());
+    }
+
+    #[test]
+    fn nearest_prior_keyframe_uses_per_gop_frame_counts() {
+        // Variable GOP sizes [3, 2, 4] → frames 0..=2 in GOP 0, 3..=4 in
+        // GOP 1, 5..=8 in GOP 2. The cumulative walk must be exact.
+        let idx = ZmbcIndex {
+            index_start: 0,
+            entries: vec![
+                IndexEntry {
+                    keyframe_block_size: 100,
+                    frame_count: 3,
+                },
+                IndexEntry {
+                    keyframe_block_size: 100,
+                    frame_count: 2,
+                },
+                IndexEntry {
+                    keyframe_block_size: 100,
+                    frame_count: 4,
+                },
+            ],
+            declared_frames: 9,
+            chunked: true,
+        };
+        assert!(idx.has_frame_counts());
+        assert_eq!(idx.nearest_prior_keyframe(0), Some(0));
+        assert_eq!(idx.nearest_prior_keyframe(2), Some(0));
+        assert_eq!(idx.nearest_prior_keyframe(3), Some(1));
+        assert_eq!(idx.nearest_prior_keyframe(4), Some(1));
+        assert_eq!(idx.nearest_prior_keyframe(5), Some(2));
+        assert_eq!(idx.nearest_prior_keyframe(8), Some(2));
+        assert_eq!(idx.gop_start_frame(0), 0);
+        assert_eq!(idx.gop_start_frame(1), 3);
+        assert_eq!(idx.gop_start_frame(2), 5);
+        assert_eq!(idx.nearest_prior_keyframe(9), None); // past declared
+    }
+
+    #[test]
     fn parse_rejects_zero_size_entry() {
         // Build a chunked fixture where one entry has size 0.
-        // The ZIDX content has [0, 0, 0, 0] as entry + ZMBC sentinel.
+        // The ZIDX content has an 8-byte zero entry + ZMBC sentinel.
         use crate::chunk::write_chunk;
         let mut buf = Vec::new();
         let header_content = vec![0u8; crate::header::HEADER_SIZE - 4];
         write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
         write_chunk(&mut buf, b"GOP\0", &[0xAAu8; 30]).unwrap();
-        let mut zidx_content = vec![0u8; 4]; // zero-size entry
+        let mut zidx_content = vec![0u8; 8]; // zero-size entry (size=0, count=0, reserved=0)
         zidx_content.extend_from_slice(&ZIDX_SENTINEL);
-        // Corrupt: put the sentinel first to get a different error path
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbcIndex::parse_from_end(&mut cursor, 1, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 1, total, true),
             Err(ZmbzError::FooterIndexOutOfBounds { .. })
         ));
     }
@@ -682,12 +924,14 @@ mod tests {
         write_chunk(&mut buf, b"GOP\0", &[0xAAu8; 30]).unwrap();
         let mut zidx_content = Vec::new();
         zidx_content.extend_from_slice(&40u32.to_le_bytes()); // claims 40
+        zidx_content.extend_from_slice(&0u16.to_le_bytes()); // frame_count
+        zidx_content.extend_from_slice(&0u16.to_le_bytes()); // reserved
         zidx_content.extend_from_slice(&ZIDX_SENTINEL);
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbcIndex::parse_from_end(&mut cursor, 1, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 1, total, true),
             Err(ZmbzError::FooterIndexOutOfBounds { .. })
         ));
     }
@@ -702,12 +946,14 @@ mod tests {
         write_chunk(&mut buf, b"GOP\0", &[0xAAu8; 30]).unwrap();
         let mut zidx_content = Vec::new();
         zidx_content.extend_from_slice(&100u32.to_le_bytes()); // claims 100
+        zidx_content.extend_from_slice(&0u16.to_le_bytes());
+        zidx_content.extend_from_slice(&0u16.to_le_bytes());
         zidx_content.extend_from_slice(&ZIDX_SENTINEL);
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbcIndex::parse_from_end(&mut cursor, 1, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 1, total, true),
             Err(ZmbzError::FooterIndexOutOfBounds { .. })
         ));
     }
@@ -715,10 +961,10 @@ mod tests {
     #[test]
     fn parse_streaming_count_zero_reads_all_available_entries() {
         // GOP content sizes 12, 24, 36 → full chunk sizes: 24, 36, 48.
-        let buf = build_chunked_zmbc(&[12, 24, 36], 0);
+        let buf = build_chunked_zmbc(&[12, 24, 36], 0, true);
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
-        let idx = ZmbcIndex::parse_from_end(&mut cursor, 0, total).unwrap();
+        let idx = ZmbcIndex::parse_from_end(&mut cursor, 0, total, true).unwrap();
         assert_eq!(idx.len(), 3);
         assert_eq!(
             idx.entries[0].keyframe_block_size,
@@ -745,11 +991,11 @@ mod tests {
 
     #[test]
     fn parse_rejects_wrong_count() {
-        let buf = build_chunked_zmbc(&[16], 5);
+        let buf = build_chunked_zmbc(&[16], 5, true);
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbcIndex::parse_from_end(&mut cursor, 5, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 5, total, true),
             Err(ZmbzError::FooterIndexWrongCount {
                 header_count: 5,
                 trailer_count: 1,
@@ -767,12 +1013,14 @@ mod tests {
         write_chunk(&mut buf, b"GOP\0", &[0xAAu8; 16]).unwrap();
         let mut zidx_content = Vec::new();
         zidx_content.extend_from_slice(&16u32.to_le_bytes());
+        zidx_content.extend_from_slice(&0u16.to_le_bytes());
+        zidx_content.extend_from_slice(&0u16.to_le_bytes());
         zidx_content.extend_from_slice(b"XXXX"); // bad sentinel
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
         let total = buf.len() as u64;
         let mut cursor = Cursor::new(buf);
         assert!(matches!(
-            ZmbcIndex::parse_from_end(&mut cursor, 1, total),
+            ZmbcIndex::parse_from_end(&mut cursor, 1, total, true),
             Err(ZmbzError::BadFooterMagic(_))
         ));
     }
@@ -791,6 +1039,7 @@ mod tests {
             index_start: 0,
             entries: vec![IndexEntry {
                 keyframe_block_size: 42,
+                frame_count: 0,
             }],
             declared_frames: 1,
             chunked: false,

@@ -758,7 +758,7 @@ fn write_zmbc_reencode(
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
 
-    let header = build_header(
+    let mut header = build_header(
         width,
         height,
         pixel_format,
@@ -772,6 +772,13 @@ fn write_zmbc_reencode(
         per_gop_time_audio,
         per_gop_time_audio,
     );
+    // Footer-index entries carry per-GOP frame counts (8-byte entries,
+    // FLAG_INDEX_FRAME_COUNTS) whenever a footer is emitted, so backward
+    // seeks can jump straight to the containing GOP instead of decoding
+    // from block 0. See `FooterIndexTracker::finalize`.
+    if emit_footer {
+        header.flags = header.flags.with_index_frame_counts(true);
+    }
     // wrap header content (36 bytes = 40-byte header minus 4-byte MAGIC)
     // in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
     let mut header_bytes = Vec::new();

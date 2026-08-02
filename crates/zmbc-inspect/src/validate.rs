@@ -68,8 +68,13 @@ pub(crate) fn run_validate(input: &str, verbose: bool) -> Result<(), String> {
     // auto-derive mode (entry count is derived from the partition,
     // not compared against a declared value); the real frame_count is
     // cross-checked against it below.
-    let mut index = ZmbcIndex::parse_from_end(&mut reader, 0, file_size)
-        .map_err(|e| format!("footer index: {e}"))?;
+    let mut index = ZmbcIndex::parse_from_end(
+        &mut reader,
+        0,
+        file_size,
+        header.flags.has_index_frame_counts(),
+    )
+    .map_err(|e| format!("footer index: {e}"))?;
     index.declared_frames = header.frame_count;
 
     if header.frame_count == 0 {

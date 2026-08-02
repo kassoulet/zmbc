@@ -618,6 +618,7 @@ export class Player {
       decodedQueueBytes: this.decoder.decodedQueueBytes,
       bgDecodesLaunched: this.decoder.backgroundDecodesLaunched,
       bgDecodesSkipped: this.decoder.backgroundDecodesSkipped,
+      totalDecodedBlocks: this.decoder.totalDecodedBlocks,
       bandwidthEstimate: 0,
     });
   }

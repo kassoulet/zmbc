@@ -73,7 +73,12 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         };
 
         let (index, stream_end) = if header.flags.has_footer_index() {
-            match ZmbcIndex::parse_from_end(&mut buf, 0, file_size) {
+            match ZmbcIndex::parse_from_end(
+                &mut buf,
+                0,
+                file_size,
+                header.flags.has_index_frame_counts(),
+            ) {
                 Ok(mut idx) => {
                     idx.declared_frames = header.frame_count;
 
@@ -221,8 +226,8 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                 self.header.flags.has_per_gop_time_audio_block(),
             )?
             .ok_or(ZmbzError::EmptyFrame)?;
-            let gop_sz = index.gop_frame_count();
-            (gop, kf_idx * gop_sz)
+            let gop_start = index.gop_start_frame(kf_idx as usize);
+            (gop, gop_start)
         } else {
             let mut peek = [0u8; 1];
             let n = self.source.read(&mut peek)?;
@@ -238,8 +243,8 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                 self.header.flags.has_per_gop_time_audio_block(),
             )?
             .ok_or(ZmbzError::EmptyFrame)?;
-            let gop_sz = index.gop_frame_count();
-            (gop, kf_idx * gop_sz)
+            let gop_start = index.gop_start_frame(kf_idx as usize);
+            (gop, gop_start)
         };
 
         let k = gop.frame_count as usize;
@@ -429,10 +434,12 @@ mod tests {
 
             let index_start = buf.len() as u64;
             for &size in &gop_sizes {
+                // Legacy 4-byte entries (flat trailer, no frame-counts flag).
                 IndexEntry {
                     keyframe_block_size: size,
+                    frame_count: 0,
                 }
-                .write(&mut buf)
+                .write_legacy(&mut buf)
                 .unwrap();
             }
             Trailer::new(index_start, 0).write(&mut buf).unwrap();
@@ -478,6 +485,79 @@ mod tests {
         let mut zidx_content = Vec::new();
         for &size in &gop_sizes {
             zidx_content.extend_from_slice(&size.to_le_bytes());
+        }
+        zidx_content.extend_from_slice(&ZIDX_SENTINEL);
+        write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+        buf
+    }
+
+    /// Chunked file with real encoded frames and **current 8-byte** ZIDX
+    /// entries (`u32 size | u16 frame_count | u16 reserved`) + the
+    /// `FLAG_INDEX_FRAME_COUNTS` header bit. Each frame is encoded with a
+    /// distinct RGB565 red value (`fi + 1`, fi = global frame index) so a
+    /// decoded frame's red channel uniquely identifies which frame was
+    /// returned — used to prove `seek_to_frame` lands on the exact frame
+    /// even with varying GOP sizes (short trailing GOPs).
+    fn write_zmbc_gop_chunked_frame_counts(gops: &[u16]) -> Vec<u8> {
+        use crate::chunk::write_chunk;
+        use crate::encode::ZmbzEncoder;
+        use crate::footer::ZIDX_SENTINEL;
+        use crate::gop_block::{GopAudioStream, GopBlock};
+
+        let width: u16 = 8;
+        let height: u16 = 8;
+        let pixel_format = PixelFormat::Rgb565;
+        let compression = CompressionType::Zlib;
+        let total_frames: u32 = gops.iter().map(|&n| n as u32).sum();
+
+        let mut header = make_header(width, height, total_frames);
+        header.flags = HeaderFlags::FOOTER_PRESENT.with_index_frame_counts(true);
+        let mut header_buf = Vec::new();
+        header.write(&mut header_buf).unwrap();
+        let header_content = header_buf[4..].to_vec();
+
+        let mut buf = Vec::new();
+        write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
+
+        let mut encoder = ZmbzEncoder::new(width, height, pixel_format, compression);
+        let mut gop_entries: Vec<(u32, u16)> = Vec::new();
+        let mut global_fi: u16 = 0;
+        for &frame_count in gops {
+            let mut frames: Vec<Vec<u8>> = Vec::with_capacity(frame_count as usize);
+            for _ in 0..frame_count {
+                let red_5 = (global_fi as u16 + 1) & 0x1F;
+                let color = red_5 << 11; // RGB565: red in the top 5 bits
+                let bytes = color.to_le_bytes();
+                let mut raw = Vec::with_capacity(width as usize * height as usize * 2);
+                for _ in 0..(width as usize * height as usize) {
+                    raw.extend_from_slice(&bytes);
+                }
+                frames.push(raw);
+                global_fi += 1;
+            }
+            let slices: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
+            let video = encoder.encode_gop_atomic_video(&slices, None).unwrap();
+            let block = GopBlock::with_audio(
+                frame_count,
+                video,
+                GopAudioStream::default(),
+                width,
+                height,
+                0xFF,
+            );
+            let mut block_bytes = Vec::new();
+            block.write(&mut block_bytes).unwrap();
+            let chunk_size = (CHUNK_HEADER_SIZE + block_bytes.len()) as u32;
+            write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
+            gop_entries.push((chunk_size, frame_count));
+        }
+
+        // ZIDX chunk: 8-byte entries (size | frame_count | reserved) + sentinel.
+        let mut zidx_content = Vec::new();
+        for (size, frame_count) in &gop_entries {
+            zidx_content.extend_from_slice(&size.to_le_bytes());
+            zidx_content.extend_from_slice(&frame_count.to_le_bytes());
+            zidx_content.extend_from_slice(&0u16.to_le_bytes()); // reserved
         }
         zidx_content.extend_from_slice(&ZIDX_SENTINEL);
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
@@ -552,6 +632,29 @@ mod tests {
         for target in 0..frames.len() as u64 {
             let frame = reader.seek_to_frame(target).unwrap();
             assert_eq!(frame.pixels.len(), 8 * 8 * 4);
+        }
+    }
+
+    #[test]
+    fn seek_to_frame_uses_per_gop_frame_counts_for_variable_gop_sizes() {
+        // GOPs [3, 2, 4] → 9 frames: frames 0-2 in GOP 0, 3-4 in GOP 1,
+        // 5-8 in GOP 2. The short trailing GOPs prove `gop_start_frame`
+        // (cumulative frame counts) + `offset_in_gop` land on the exact
+        // frame, not the uniform-estimate offset.
+        let buf = write_zmbc_gop_chunked_frame_counts(&[3, 2, 4]);
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
+        assert!(reader.index().unwrap().has_frame_counts());
+
+        for fi in 0..9u16 {
+            let frame = reader.seek_to_frame(fi as u64).unwrap();
+            assert_eq!(frame.pixels.len(), 8 * 8 * 4);
+            // Frame fi was encoded with red_5 = fi + 1; RGB565 red upscales.
+            let red_5 = fi + 1;
+            let expected_r = (((red_5 << 3) | (red_5 >> 2)) & 0xFF) as u8;
+            assert_eq!(
+                frame.pixels[0], expected_r,
+                "seek to frame {fi} returned the wrong frame (wrong GOP or offset)"
+            );
         }
     }
 

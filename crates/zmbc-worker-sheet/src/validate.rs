@@ -63,8 +63,13 @@ pub fn validate_zmbc(bytes: &[u8]) -> Result<ValidateOutcome, String> {
     // ── 2. ZIDX walk at EOF ──────────────────────────────────────────
     // Passing 0 declared_frames selects parse_from_end's auto-derive mode;
     // the real frame_count is cross-checked against it below.
-    let mut index = ZmbcIndex::parse_from_end(&mut cur, 0, file_size)
-        .map_err(|e| format!("footer index: {e}"))?;
+    let mut index = ZmbcIndex::parse_from_end(
+        &mut cur,
+        0,
+        file_size,
+        header.flags.has_index_frame_counts(),
+    )
+    .map_err(|e| format!("footer index: {e}"))?;
     index.declared_frames = header.frame_count;
 
     if header.frame_count == 0 {

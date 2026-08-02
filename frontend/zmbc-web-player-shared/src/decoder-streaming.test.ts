@@ -1475,3 +1475,200 @@ describe("decoded-GOP memory", () => {
     });
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════
+// Per-GOP frame counts — backward-seek jump (8-byte index entries)
+// ═══════════════════════════════════════════════════════════════════════
+//
+// The footer index now carries per-GOP frame counts (current 8-byte
+// entries, header FLAG_INDEX_FRAME_COUNTS). A seek maps its target frame
+// to the containing GOP via cumulative counts and jumps straight there
+// instead of decoding every GOP linearly from block 0 (the deferred
+// backward-seek optimization). Legacy 4-byte indexes (no counts) keep the
+// old reset-to-block-0 behaviour.
+
+describe("per-GOP frame counts (backward-seek jump)", () => {
+  const FRAMES_PER_GOP = 8;
+  const GOPS = 10;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** Build entries carrying per-GOP frame counts (8-byte format). */
+  function makeFrameCountEntries(count: number): FooterIndexEntry[] {
+    const entries: FooterIndexEntry[] = [];
+    let offset = 44;
+    for (let i = 0; i < count; i++) {
+      entries.push({ offset, is_keyframe: true, frame_count: FRAMES_PER_GOP });
+      offset += GOP_BLOCK_SIZE;
+    }
+    return entries;
+  }
+
+  /** A streaming decoder whose index carries per-GOP frame counts. */
+  function createFrameCountDecoder(): { decoder: any; remote: any } {
+    const { decoder, remote } = createStreamingDecoder();
+    decoder.remote.indexEntries = makeFrameCountEntries(GOPS);
+    decoder._header.frame_count = FRAMES_PER_GOP * GOPS;
+    return { decoder, remote };
+  }
+
+  it("detects frame counts from the first entry", () => {
+    const { decoder } = createFrameCountDecoder();
+    expect(decoder._indexHasFrameCounts()).toBe(true);
+    // Legacy size-only entries → false.
+    const { decoder: legacy } = createStreamingDecoder();
+    expect(legacy._indexHasFrameCounts()).toBe(false);
+  });
+
+  it("maps a target frame to its containing GOP via cumulative counts", () => {
+    const { decoder } = createFrameCountDecoder();
+    expect(decoder._blockIndexForFrame(0)).toBe(0);
+    expect(decoder._blockIndexForFrame(7)).toBe(0);
+    expect(decoder._blockIndexForFrame(8)).toBe(1);
+    expect(decoder._blockIndexForFrame(60)).toBe(7); // 7×8=56 ≤ 60 < 64
+    expect(decoder._blockIndexForFrame(79)).toBe(9);
+    expect(decoder._blockIndexForFrame(999)).toBe(9); // clamped to last
+  });
+
+  it("computes cumulative frame counts (prefix sums)", () => {
+    const { decoder } = createFrameCountDecoder();
+    expect(decoder._prefixFrameCount(0)).toBe(0);
+    expect(decoder._prefixFrameCount(1)).toBe(8);
+    expect(decoder._prefixFrameCount(7)).toBe(56);
+    expect(decoder._prefixFrameCount(10)).toBe(80);
+  });
+
+  it("handles variable GOP sizes exactly", () => {
+    const { decoder } = createStreamingDecoder();
+    // GOP sizes [3, 2, 4] → frames 0-2, 3-4, 5-8.
+    decoder.remote.indexEntries = [
+      { offset: 44, is_keyframe: true, frame_count: 3 },
+      { offset: 144, is_keyframe: true, frame_count: 2 },
+      { offset: 244, is_keyframe: true, frame_count: 4 },
+    ];
+    decoder._header.frame_count = 9;
+    expect(decoder._blockIndexForFrame(2)).toBe(0);
+    expect(decoder._blockIndexForFrame(3)).toBe(1);
+    expect(decoder._blockIndexForFrame(5)).toBe(2);
+    expect(decoder._prefixFrameCount(1)).toBe(3);
+    expect(decoder._prefixFrameCount(2)).toBe(5);
+    expect(decoder._prefixFrameCount(3)).toBe(9);
+  });
+
+  it("backward seek jumps straight to the containing GOP", async () => {
+    const { decoder } = createFrameCountDecoder();
+
+    const decodeSpy = vi.spyOn(decoder, "_decodeBlock").mockImplementation(
+      async (bytes: any) => makeBlockResult(FRAMES_PER_GOP),
+    );
+
+    // Fresh decoder, seek to frame 60 (block 7). The optimization must
+    // decode block 7 (plus the next block in the background), never
+    // blocks 0..7 linearly.
+    const pixels = await decoder.decodeFrameStreaming(60);
+
+    expect(pixels).toBeInstanceOf(Uint8Array);
+    const decodedBlocks = decodeSpy.mock.calls.map((c: any) => c[0][0]);
+    expect(decodedBlocks).not.toContain(0);
+    expect(decodedBlocks).toContain(7);
+    expect(decoder._currentBlockIndex).toBe(7);
+    expect(decoder._queueStartFrame).toBe(56);
+    expect(decoder.frameInQueue(60)).toBe(true);
+  });
+
+  it("backward seek past the current queue also jumps", async () => {
+    const { decoder } = createFrameCountDecoder();
+
+    const decodeSpy = vi.spyOn(decoder, "_decodeBlock").mockImplementation(
+      async (bytes: any) => makeBlockResult(FRAMES_PER_GOP),
+    );
+
+    // Simulate having played block 5 (frames 40-47).
+    decoder._currentBlockIndex = 5;
+    decoder._queueStartFrame = 40;
+    decoder._cumulativeFrameCount = 48;
+
+    // Seek back to frame 8 (block 1) — must jump, not re-decode 0,1.
+    await decoder.decodeFrameStreaming(8);
+
+    const decodedBlocks = decodeSpy.mock.calls.map((c: any) => c[0][0]);
+    expect(decodedBlocks).not.toContain(0);
+    expect(decodedBlocks).toContain(1);
+    expect(decoder._currentBlockIndex).toBe(1);
+    expect(decoder._queueStartFrame).toBe(8);
+  });
+
+  it("far-forward seek jumps ahead without decoding intermediate GOPs", async () => {
+    const { decoder } = createFrameCountDecoder();
+
+    const decodeSpy = vi.spyOn(decoder, "_decodeBlock").mockImplementation(
+      async (bytes: any) => makeBlockResult(FRAMES_PER_GOP),
+    );
+
+    // Played block 0; target is block 7 — 6 blocks ahead.
+    decoder._currentBlockIndex = 0;
+    decoder._queueStartFrame = 0;
+    decoder._cumulativeFrameCount = 8;
+
+    await decoder.decodeFrameStreaming(60);
+
+    const decodedBlocks = decodeSpy.mock.calls.map((c: any) => c[0][0]);
+    expect(decodedBlocks).toContain(7);
+    expect(decodedBlocks).not.toContain(1);
+    expect(decoder._currentBlockIndex).toBe(7);
+  });
+
+  it("sequential frame advance never re-jumps within the current block", async () => {
+    const { decoder } = createFrameCountDecoder();
+
+    const decodeSpy = vi.spyOn(decoder, "_decodeBlock").mockImplementation(
+      async (bytes: any) => makeBlockResult(FRAMES_PER_GOP),
+    );
+
+    // Playing block 0's frames one by one must not trigger a jump per
+    // frame — only the block-0 decode (plus the block-1 background
+    // decode), never 8 decodes.
+    for (let f = 0; f < 8; f++) {
+      await decoder.decodeFrameStreaming(f);
+    }
+    const decodedBlocks = decodeSpy.mock.calls.map((c: any) => c[0][0]);
+    expect(decodedBlocks).toEqual([0, 1]);
+    expect(decoder._currentBlockIndex).toBe(0);
+  });
+
+  it("legacy indexes (no frame counts) still reset to block 0 on backward seek", async () => {
+    const { decoder } = createStreamingDecoder();
+    // 6 GOPs × 8 frames = 48, legacy size-only entries. Keep the mock's
+    // GOP_BLOCK_SIZE spacing so its batch-tag geometry stays aligned.
+    decoder.remote.indexEntries = [
+      { offset: 44, is_keyframe: true },
+      { offset: 44 + GOP_BLOCK_SIZE, is_keyframe: true },
+      { offset: 44 + 2 * GOP_BLOCK_SIZE, is_keyframe: true },
+      { offset: 44 + 3 * GOP_BLOCK_SIZE, is_keyframe: true },
+      { offset: 44 + 4 * GOP_BLOCK_SIZE, is_keyframe: true },
+      { offset: 44 + 5 * GOP_BLOCK_SIZE, is_keyframe: true },
+    ];
+    decoder._header.frame_count = 48;
+
+    const decodeSpy = vi.spyOn(decoder, "_decodeBlock").mockImplementation(
+      async (bytes: any) => makeBlockResult(FRAMES_PER_GOP),
+    );
+
+    // Played block 5; seek back to frame 8 (block 1).
+    decoder._currentBlockIndex = 5;
+    decoder._queueStartFrame = 40;
+    decoder._cumulativeFrameCount = 48;
+
+    await decoder.decodeFrameStreaming(8);
+
+    // No frame counts → full reset, linear decode from block 0: blocks
+    // 0, 1 (plus block 2 in the background).
+    const decodedBlocks = decodeSpy.mock.calls.map((c: any) => c[0][0]);
+    expect(decodedBlocks[0]).toBe(0);
+    expect(decodedBlocks).toContain(1);
+    expect(decoder._currentBlockIndex).toBe(1);
+    expect(decoder._queueStartFrame).toBe(8);
+  });
+});

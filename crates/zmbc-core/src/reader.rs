@@ -64,7 +64,12 @@ impl<R: Read + Seek> ZmbcReader<R> {
         };
 
         let stream_end = if header.flags.has_footer_index() {
-            match ZmbcIndex::parse_from_end(&mut buf_reader, 0, file_size) {
+            match ZmbcIndex::parse_from_end(
+                &mut buf_reader,
+                0,
+                file_size,
+                header.flags.has_index_frame_counts(),
+            ) {
                 Ok(idx) => {
                     let end = idx.index_start();
                     buf_reader.seek(SeekFrom::Start(base_offset))?;
@@ -337,15 +342,18 @@ mod tests {
         let gop0_size = (block2_start - block1_start) as u32;
         let gop1_size = (buf.len() as u64 - block2_start) as u32;
         let index_start = buf.len() as u64;
+        // Legacy 4-byte entries (flat trailer, no frame-counts flag).
         IndexEntry {
             keyframe_block_size: gop0_size,
+            frame_count: 0,
         }
-        .write(&mut buf)
+        .write_legacy(&mut buf)
         .unwrap();
         IndexEntry {
             keyframe_block_size: gop1_size,
+            frame_count: 0,
         }
-        .write(&mut buf)
+        .write_legacy(&mut buf)
         .unwrap();
         Trailer::new(index_start, 0).write(&mut buf).unwrap();
 

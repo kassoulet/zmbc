@@ -15,6 +15,36 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **Deferred backward-seek optimization — per-GOP frame counts in the
+  footer index** (2026-08-02): the `"ZIDX"` footer index entries grow
+  from 4 to 8 bytes (`u32 keyframe_block_size | u16 frame_count | u16
+  reserved`), gated by new header flag bit 1 `FLAG_INDEX_FRAME_COUNTS`.
+  Each entry now carries its GOP's frame count, so readers can map any
+  target frame to its containing GOP via cumulative prefix sums instead
+  of decoding GOPs linearly from block 0 (a far seek into a long file no
+  longer replays every GOP since the start).
+  - **Wire format**: `zmbc-core` `IndexEntry` gains `frame_count`;
+    `ZmbcIndex::parse_from_end` reads 8-byte or legacy 4-byte entries
+    per the header flag; new accessors `frame_count_at`,
+    `gop_start_frame`, and an exact cumulative-count
+    `nearest_prior_keyframe`. Legacy 4-byte files still parse
+    (uniform GOP-size fallback).
+  - **Encoders**: `zmbc-encoder` (`pack` / streaming) and
+    `zmbc-encoder-wasm` set the flag and write 8-byte entries with each
+    GOP's real frame count.
+  - **Decoders**: `zmbc-decoder-wasm` parses with the flag and exposes
+    `frame_count` in `footer_index` / `parse_index_entries`;
+    `zmbc-inspect` and `zmbc-worker-sheet` validate both entry strides.
+  - **Web player**: `ZmbcRemoteFile` parses 8-byte ZIDX/flat entries via
+    the flags byte (also fixing a chunked-format flags-byte offset bug
+    that read the reserved region and relied on the tail-scan fallback),
+    and `Decoder.decodeFrameStreaming` jumps straight to the target's
+    GOP on backward / far-forward seeks — no full linear decode from
+    block 0.
+  - **Tests**: dual-stride core footer tests + legacy compat; 9 new TS
+    unit tests for frame-count mapping and the seek jump; full cargo,
+    TS unit, and Playwright suites green.
+
 - **§6.32 `--loose-concat` / `--multi-res` + per-GOP dimension
   plumbing** (commit `4134ed2`, 2026-07-19, on
   `feature/streaming-gop-decoder` → merged to `main`): Multi-input

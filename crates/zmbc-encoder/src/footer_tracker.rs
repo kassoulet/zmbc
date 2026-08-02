@@ -115,6 +115,9 @@ pub(crate) struct FooterIndexTracker {
     /// Accumulated `keyframe_block_size` for the current GOP (in bytes).
     /// Pushed into `entries` when the next GOP begins.
     current_gop_size: u32,
+    /// Frame count accumulated for the current GOP (per-frame `record`
+    /// path only — `record_gop_block` stores the whole-GOP count directly).
+    current_gop_frame_count: u16,
     /// True once we have recorded at least one frame (so there is a GOP to
     /// flush on the next keyframe boundary or in `finalize`).
     has_pending: bool,
@@ -139,6 +142,7 @@ impl FooterIndexTracker {
             entries: Vec::new(),
             emit,
             current_gop_size: 0,
+            current_gop_frame_count: 0,
             has_pending: false,
             recorded_frame_count: 0,
             header_content,
@@ -150,8 +154,10 @@ impl FooterIndexTracker {
         if self.has_pending {
             self.entries.push(IndexEntry {
                 keyframe_block_size: self.current_gop_size,
+                frame_count: self.current_gop_frame_count,
             });
             self.current_gop_size = 0;
+            self.current_gop_frame_count = 0;
             self.has_pending = false;
         }
     }
@@ -174,6 +180,7 @@ impl FooterIndexTracker {
         }
 
         self.current_gop_size += _block_size;
+        self.current_gop_frame_count = self.current_gop_frame_count.saturating_add(1).min(u16::MAX);
         self.has_pending = true;
 
         Ok(())
@@ -193,10 +200,13 @@ impl FooterIndexTracker {
             .write(&mut block_bytes)
             .map_err(|e| format!("serialize GopBlock: {e}"))?;
         // GOP block is wrapped in a 12-byte chunk header on disk.
-        // Store the chunk-wrapped size so seekers compute correct offsets.
+        // Store the chunk-wrapped size so seekers compute correct offsets,
+        // plus the GOP's frame count so backward seeks can map a target
+        // frame to its containing GOP without decoding from block 0.
         let chunk_size = CHUNK_HEADER_SIZE as u32 + block_bytes.len() as u32;
         self.entries.push(IndexEntry {
             keyframe_block_size: chunk_size,
+            frame_count: block.frame_count,
         });
         Ok(())
     }
@@ -214,11 +224,17 @@ impl FooterIndexTracker {
         }
         self.flush_pending_gop();
 
-        // Build index content: M u32 LE entries + 4-byte ZMBC sentinel.
-        let content_len = self.entries.len() * 4 + 4;
+        // Build index content: M × 8-byte entries (`u32 size | u16
+        // frame_count | u16 reserved`) + 4-byte ZMBC sentinel. The
+        // header's FLAG_INDEX_FRAME_COUNTS bit is set by the encoder
+        // (build_header/emit_footer call sites) so readers parse with
+        // the 8-byte stride.
+        let content_len = self.entries.len() * 8 + 4;
         let mut content = Vec::with_capacity(content_len);
         for entry in &self.entries {
             content.extend_from_slice(&entry.keyframe_block_size.to_le_bytes());
+            content.extend_from_slice(&entry.frame_count.to_le_bytes());
+            content.extend_from_slice(&0u16.to_le_bytes()); // reserved
         }
         content.extend_from_slice(b"ZMBC"); // sentinel
 

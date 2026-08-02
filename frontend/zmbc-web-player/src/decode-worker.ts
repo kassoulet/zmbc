@@ -30,6 +30,9 @@
 interface FooterIndexEntry {
   offset: number;
   is_keyframe: boolean;
+  /** Per-GOP frame count (current 8-byte index entries only). Absent/0
+   *  for legacy 4-byte entries. Passed through to the WASM decoder. */
+  frame_count?: number;
 }
 
 // ── Worker state ───────────────────────────────────────────────────────

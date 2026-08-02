@@ -53,8 +53,19 @@ pub const FIRST_GOP_OFFSET: u64 =
 /// Header flag bit 0 — emit a footer index at EOF.
 pub const FLAG_FOOTER_INDEX_PRESENT: u8 = 0x01;
 
-// Header flag bit 1 is reserved — metadata presence is determined by
-// walking chunks for a "META" fourcc, not by a header flag bit.
+/// Header flag bit 1 — the footer index ZIDX entries carry per-GOP frame
+/// counts (8-byte entries: `u32 keyframe_block_size | u16 frame_count |
+/// u16 reserved`). When clear, entries are the legacy 4-byte `u32
+/// keyframe_block_size` form and per-GOP frame counts are unknown (readers
+/// fall back to deriving a uniform GOP size from `frame_count / gop_count`).
+///
+/// Backward-seek optimization: with per-GOP frame counts a reader can map a
+/// target frame to its containing GOP in O(1) via cumulative frame-count
+/// prefix sums, instead of decoding GOPs linearly from block 0 to learn
+/// where each GOP starts. See [`docs/FORMAT.md`](docs/FORMAT.md) §Footer
+/// index. Metadata presence is still determined by walking chunks for a
+/// `"META"` fourcc, not by a header flag bit.
+pub const FLAG_INDEX_FRAME_COUNTS: u8 = 0x02;
 
 /// Header flag bit 2 — per-GOP variant data is present in this file
 /// (e.g. multi-resolution via `--multi-res`, per-GOP framerate/audio via
@@ -300,8 +311,22 @@ impl HeaderFlags {
             Self(self.0 & !FLAG_FOOTER_INDEX_PRESENT)
         }
     }
+    /// True when the footer index entries carry per-GOP frame counts
+    /// (`FLAG_INDEX_FRAME_COUNTS`, 8-byte entries). Clear → legacy
+    /// 4-byte size-only entries.
+    pub fn has_index_frame_counts(self) -> bool {
+        (self.0 & FLAG_INDEX_FRAME_COUNTS) != 0
+    }
+    /// Set or clear the per-GOP frame-counts index flag.
+    pub fn with_index_frame_counts(self, on: bool) -> Self {
+        if on {
+            Self(self.0 | FLAG_INDEX_FRAME_COUNTS)
+        } else {
+            Self(self.0 & !FLAG_INDEX_FRAME_COUNTS)
+        }
+    }
     /// Metadata presence is determined by walking fourcc chunks for a
-    /// `"META"` chunk, not by a header flag bit. Bit 1 is reserved.
+    /// `"META"` chunk, not by a header flag bit.
     pub fn has_per_gop_framerate(self) -> bool {
         (self.0 & FLAG_PER_GOP_FRAMERATE) != 0
     }

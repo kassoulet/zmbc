@@ -117,7 +117,7 @@ content before the header is written.
 | `"ZMBC"` | Header | 32 bytes: `VERSION` through `reserved`. The 4-byte `"ZMBC"` fourcc itself serves as file magic. | One-time write |
 | `"GOP\0"` | GOP block | 28-byte lead-in (`GOP_LEADIN_SIZE` in `zmbc-core/src/gop_block.rs`) + optional 15-byte §6.35 `GopTimeAudio` + `gop_video_payload` + `gop_audio_payload` | CRC-32C over the entire content (lead-in + time-audio + video + audio). |
 | `"META"` | Metadata | Null-separated `name=value` pairs (e.g. `title=My Capture\0author=Alice\0`). No internal magic — the fourcc suffices. | **Re-computed** whenever metadata is updated |
-| "ZIDX" | Footer index | Array of u32 LE per-GOP block sizes, followed by a 4-byte `"ZMBC"` sentinel. The sentinel at the end of the content (last 4 bytes before EOF) lets a reader confirm the file is a complete `.zmbc`. | CRC-32C over the entire content (index array + sentinel) |
+| "ZIDX" | Footer index | Per-GOP index entries followed by a 4-byte `"ZMBC"` sentinel. Current-format entries are 8 bytes (`u32 LE keyframe_block_size | u16 LE frame_count | u16 LE reserved`); the `frame_count` lets readers map a target frame to its containing GOP without decoding GOPs from block 0 (backward-seek optimization). Legacy files (header flag bit 1 clear) use 4-byte `u32 LE keyframe_block_size` entries, from which readers derive a uniform GOP size. The sentinel at the end of the content (last 4 bytes before EOF) lets a reader confirm the file is a complete `.zmbc`. | CRC-32C over the entire content (index array + sentinel) |
 
 ### Metadata Format — null-separated `name=value`
 
@@ -228,7 +228,7 @@ fourcc, not part of the header content):
 | `0x0F` | 4 | Framerate Numerator | u32 LE (e.g. `30000`) |
 | `0x13` | 4 | Framerate Denominator | u32 LE (e.g. `1001`) — **exact rational, no drift** |
 | `0x17` | 4 | Frame Count | u32 LE; `0` = unknown / still streaming |
-| `0x1B` | 1 | Flags | bit0 = footer index present |
+| `0x1B` | 1 | Flags | bit0 = footer index present · bit1 = index entries carry per-GOP frame counts (8-byte `"ZIDX"` entries; legacy 4-byte when clear — see the Footer section below) |
 | `0x1C` | 1 | **Display Aspect Ratio** | `0x00` `PAR_SQUARE` (1:1 pixels, default) · `0x01` `PAR_4_3` (non-square pixels — DOS 320×200 / 640×400; see [Display Aspect Ratio (PAR)](#display-aspect-ratio-par) below) |
 | `0x1D` | 3 | **Reserved** | MUST be `0x00`; readers ignore (see E6 below) |
 
@@ -529,16 +529,27 @@ audio fields uniformly via `InvalidAudioParams` rejection at open time
 Written after encoding, once every GOP's size is known. The footer is a
 single fourcc-wrapped `"ZIDX"` chunk at EOF:
 
-**`"ZIDX"` chunk content:** `(M × 4) + 4` bytes — `M` u32 LE per-GOP
-block sizes, followed by a 4-byte `"ZMBC"` sentinel. The chunk's CRC-32C
+**`"ZIDX"` chunk content:** `(M × stride) + 4` bytes — `M` per-GOP index
+entries followed by a 4-byte `"ZMBC"` sentinel. The chunk's CRC-32C
 covers the entire content (index array + sentinel).
 
 The `"ZMBC"` sentinel at the end of the content (last 4 bytes before EOF)
 confirms the file is a complete `.zmbc`: a reader reads the **last 16 bytes** — a 16-byte trailer consisting of the 12-byte `"ZIDX"` chunk header +
 4-byte `"ZMBC"` sentinel — at EOF.
 
-**Number of GOPs:** `M = (chunk_content_length − 4) / 4` (subtract the
-4-byte sentinel).
+**Entry format — gated by header flag bit 1 (`FLAG_INDEX_FRAME_COUNTS`):**
+
+* **8-byte entry (bit 1 set — current format):** `u32 LE keyframe_block_size`
+  + `u16 LE frame_count` + `u16 LE reserved (0)`. `frame_count` mirrors the
+  GOP lead-in's count, so a reader can locate the GOP containing any target
+  frame via cumulative frame-count prefix sums — far/backward seeks no
+  longer need to decode GOPs linearly from block 0.
+* **4-byte entry (bit 1 clear — legacy):** `u32 LE keyframe_block_size`
+  only. Per-GOP frame counts are unknown; readers fall back to a uniform
+  GOP size of `frame_count / gop_count`.
+
+**Number of GOPs:** `M = (chunk_content_length − 4) / stride` (subtract
+the 4-byte sentinel; `stride` is 8 or 4 per the flag above).
 
 **Discovery.** A reader reads the 12-byte `"ZIDX"` chunk header at EOF,
 computes `M` from the content length, and reads the index. To fetch any
@@ -546,15 +557,18 @@ GOP in a single HTTP range request, the reader computes the offset by
 summing preceding sizes: the start of GOP `K` is `header_chunk_size +
 Σ size[i] for i in 0..K-1`.
 
-**Seek to absolute frame N.** Same two paths as before (constant GOP size
-`K` via `N / K`, or varying GOP size via cumulative scan).
+**Seek to absolute frame N.** With per-GOP frame counts (8-byte entries),
+walk cumulative counts to find the containing GOP in O(M) — exact even
+for varying GOP sizes (e.g. a shorter trailing GOP) — then fetch that
+GOP and decode forward within it. For legacy 4-byte entries, fall back to
+the uniform `N / K` estimate or a cumulative scan.
 
 **Authority:** the `"ZIDX"` chunk is authoritative for the actual number
 of GOPs in the file. The header's `frame_count` is an informational hint
 and may disagree with `M × typical_gop_size`.
 
 **Streaming files** (`frame_count = 0`): the reader reads the 12-byte
-`"ZIDX"` chunk header at EOF and computes `M = (content_length − 4) / 4`.
+`"ZIDX"` chunk header at EOF and computes `M = (content_length − 4) / stride`.
 
 ---
 
@@ -927,7 +941,7 @@ tightening the validation is a follow-up hardening task.
 | Bit | Constant | Status |
 |---|---|---|
 | 0 (`0x01`) | `FLAG_FOOTER_INDEX_PRESENT` | taken |
-| 1 (`0x02`) | — | reserved |
+| 1 (`0x02`) | `FLAG_INDEX_FRAME_COUNTS` | taken — `"ZIDX"` entries carry per-GOP frame counts (8-byte entries; legacy 4-byte when clear) — see the Footer section |
 | 2 (`0x04`) | — | reserved / unallocated (originally proposed for §6.34's per-GOP dimensions; never implemented as a flag — see the §6.34 historical note above) |
 | 3 (`0x08`) | `FLAG_PER_GOP_FRAMERATE` | §6.35 |
 | 4 (`0x10`) | `FLAG_PER_GOP_AUDIO` | §6.35 |

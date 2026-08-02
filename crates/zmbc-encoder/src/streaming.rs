@@ -452,7 +452,7 @@ pub(crate) fn run_encode_from_video(
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
 
-    let header = zmbc_encoder::header_factory::build_header(
+    let mut header = zmbc_encoder::header_factory::build_header(
         header_width,
         header_height,
         target_pf,
@@ -468,6 +468,13 @@ pub(crate) fn run_encode_from_video(
         multi_res,
         false, // per-GOP pixel format flag — back-patched after encoding when any GOP uses PAL8
     );
+    // Footer-index entries carry per-GOP frame counts (8-byte entries,
+    // FLAG_INDEX_FRAME_COUNTS) whenever a footer is emitted, so backward
+    // seeks can jump straight to the containing GOP instead of decoding
+    // from block 0. See `FooterIndexTracker::finalize`.
+    if emit_footer {
+        header.flags = header.flags.with_index_frame_counts(true);
+    }
 
     // §6.35 milestone-1 writer contract: every GOP's block is a
     // verbatim copy of the header's own framerate/audio params — the

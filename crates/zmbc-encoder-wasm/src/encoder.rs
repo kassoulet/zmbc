@@ -256,7 +256,12 @@ pub fn encode_avi(
     let audio_sample_rate = audio_info.as_ref().map(|a| a.sample_rate).unwrap_or(0);
     let audio_bps = audio_info.as_ref().map(|a| a.bits_per_sample).unwrap_or(0);
 
-    let header_flags = HeaderFlags::EMPTY.with_footer_index(true);
+    // Footer-index entries carry per-GOP frame counts (8-byte entries,
+    // FLAG_INDEX_FRAME_COUNTS) so backward seeks can jump straight to the
+    // containing GOP instead of decoding from block 0.
+    let header_flags = HeaderFlags::EMPTY
+        .with_footer_index(true)
+        .with_index_frame_counts(true);
     let header = zmbc_core::ZmbcHeader {
         width: header_w,
         height: header_h,
@@ -298,6 +303,7 @@ pub fn encode_avi(
     let mut zmbv_decoder = Decoder::new(w, h);
     let mut gop_frames: Vec<Vec<u8>> = Vec::with_capacity(gop_size_usize);
     let mut gop_offsets: Vec<u32> = Vec::new();
+    let mut gop_frame_counts: Vec<u16> = Vec::new();
     let mut global_frame_idx: usize = 0;
     let mut gop_idx: u32 = 0;
 
@@ -401,6 +407,7 @@ pub fn encode_avi(
             gop.write(&mut gop_bytes)
                 .map_err(|e| format!("GOP serialize at {frame_start}: {e}"))?;
             gop_offsets.push(out.len() as u32);
+            gop_frame_counts.push(gop_frame_count);
             write_chunk(&mut out, b"GOP\0", &gop_bytes)
                 .map_err(|e| format!("write GOP chunk at {frame_start}: {e}"))?;
 
@@ -467,20 +474,27 @@ pub fn encode_avi(
         gop.write(&mut gop_bytes)
             .map_err(|e| format!("trailing GOP serialize: {e}"))?;
         gop_offsets.push(out.len() as u32);
+        gop_frame_counts.push(gop_frame_count);
         write_chunk(&mut out, b"GOP\0", &gop_bytes)
             .map_err(|e| format!("write trailing GOP chunk: {e}"))?;
     }
 
     // ── 6. Footer index as ZIDX fourcc chunk ────────────────────
+    // Entries are the current 8-byte form (`u32 size | u16 frame_count |
+    // u16 reserved`) matching the FLAG_INDEX_FRAME_COUNTS header bit set
+    // above.
     let end_offset = out.len() as u32;
-    let mut index_content = Vec::with_capacity(gop_offsets.len() * 4 + 4);
+    let mut index_content = Vec::with_capacity(gop_offsets.len() * 8 + 4);
     for i in 0..gop_offsets.len() {
         let gop_size = if i + 1 < gop_offsets.len() {
             gop_offsets[i + 1] - gop_offsets[i]
         } else {
             end_offset - gop_offsets[i]
         };
+        let frame_count = gop_frame_counts.get(i).copied().unwrap_or(0);
         index_content.extend_from_slice(&gop_size.to_le_bytes());
+        index_content.extend_from_slice(&frame_count.to_le_bytes());
+        index_content.extend_from_slice(&0u16.to_le_bytes()); // reserved
     }
     index_content.extend_from_slice(b"ZMBC"); // sentinel
     write_chunk(&mut out, b"ZIDX", &index_content)

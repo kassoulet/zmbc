@@ -227,8 +227,9 @@ fn build_flat_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
     for size in &gop_sizes {
         IndexEntry {
             keyframe_block_size: *size,
+            frame_count: 0,
         }
-        .write(&mut buf)
+        .write_legacy(&mut buf)
         .unwrap();
     }
     Trailer::new(index_start, 0).write(&mut buf).unwrap();

@@ -483,6 +483,7 @@ function populateMenu(menuId: string, items: string[], stateKey: keyof FilterSta
   allRadio.className = "filter-radio";
   allRadio.addEventListener("change", () => {
     (_filterState as any)[stateKey] = [];
+    _chipDirty = true;
     applyFilters(document.getElementById("grid")!);
   });
   allLabel.appendChild(allRadio);
@@ -510,6 +511,12 @@ function populateMenu(menuId: string, items: string[], stateKey: keyof FilterSta
         const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
         if (arr.length === 0 && allRadio) allRadio.checked = true;
       }
+      // Chips must re-render on every selection change — previously only
+      // the visibility pills marked the chip row dirty, so chips never
+      // appeared for checkbox selections (the chip row silently desynced
+      // from the filter state). Surfaced by the OPUS-REVIEW finding-6 e2e
+      // regression test.
+      _chipDirty = true;
       applyFilters(document.getElementById("grid")!);
     });
     menu.appendChild(label);
@@ -727,7 +734,13 @@ function renderChips(): void {
         const publicPill = document.querySelector('.vis-pill[data-vis="public"]');
         if (publicPill) publicPill.classList.add("active");
       } else {
-        const arr = _filterState[category] as unknown as string[];
+        // The chip's data-category is the singular menu name ("platform");
+        // _filterState is keyed by the plural ("platforms"). Mismatching
+        // them made `arr` undefined here and every platform/type/group chip
+        // removal threw TypeError — dead code until the _chipDirty fix made
+        // those chips renderable (surfaced by the finding-6 e2e test).
+        const stateKey = `${category}s` as keyof FilterState;
+        const arr = _filterState[stateKey] as unknown as string[];
         const idx = arr.indexOf(value);
         if (idx !== -1) arr.splice(idx, 1);
 
@@ -749,6 +762,7 @@ function renderChips(): void {
         }
       }
 
+      _chipDirty = true;
       applyFilters(document.getElementById("grid")!);
     });
   });
@@ -776,6 +790,7 @@ function renderChips(): void {
       const publicPill = document.querySelector('.vis-pill[data-vis="public"]');
       if (publicPill) publicPill.classList.add("active");
 
+      _chipDirty = true;
       applyFilters(document.getElementById("grid")!);
     });
     el.appendChild(clearAll);

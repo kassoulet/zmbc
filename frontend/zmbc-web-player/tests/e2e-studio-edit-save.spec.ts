@@ -63,8 +63,31 @@ const FAKE_MANIFEST = {
  * regardless of what the dev server or encode farm serve.
  */
 async function setupRoutes(page: import("@playwright/test").Page): Promise<void> {
-  // Serve the test .zmbc for any .zmbc request
+  // Serve the test .zmbc for any .zmbc request. The web player streams via
+  // HTTP Range requests, so the mock must answer them with 206 + Content-Range
+  // slices — a full-body 200 for a bounded range makes the decoder's Range
+  // verification throw ("server ignored the Range header").
   await page.route("**/*.zmbc", async (route: Route) => {
+    const range = route.request().headers()["range"];
+    if (range) {
+      const m = range.match(/bytes=(\d+)-(\d*)/);
+      if (m) {
+        const start = parseInt(m[1], 10);
+        const end = m[2] ? parseInt(m[2], 10) : ZMBC_BODY.length - 1;
+        const slice = ZMBC_BODY.subarray(start, Math.min(end + 1, ZMBC_BODY.length));
+        await route.fulfill({
+          status: 206,
+          contentType: "application/octet-stream",
+          headers: {
+            "Content-Range": `bytes ${start}-${start + slice.length - 1}/${ZMBC_BODY.length}`,
+            "Accept-Ranges": "bytes",
+            "Content-Length": String(slice.length),
+          },
+          body: slice,
+        });
+        return;
+      }
+    }
     await route.fulfill({
       status: 200,
       contentType: "application/octet-stream",

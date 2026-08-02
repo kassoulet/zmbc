@@ -137,14 +137,15 @@ fn build_in_process_zmbc(num_gops: usize, frames_per_gop: usize) -> (Vec<u8>, Ve
         buf.extend_from_slice(&block_bytes);
     }
 
-    // Index Array (4 bytes per entry) + Trailer (16 bytes).
+    // Index Array (legacy 4-byte entries) + Trailer (16 bytes).
     let index_start = buf.len() as u64;
     for sz in &gop_sizes {
         IndexEntry {
             keyframe_block_size: *sz,
+            frame_count: 0,
         }
-        .write(&mut buf)
-        .expect("IndexEntry::write must succeed");
+        .write_legacy(&mut buf)
+        .expect("IndexEntry::write_legacy must succeed");
     }
     Trailer::new(index_start, crc)
         .write(&mut buf)

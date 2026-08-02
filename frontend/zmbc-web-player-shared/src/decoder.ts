@@ -60,6 +60,12 @@ export interface ZmbcMetadata {
 export interface FooterIndexEntry {
   offset: number;
   is_keyframe: boolean;
+  /** Number of video frames in this GOP (current 8-byte index entries
+   *  only). Absent or 0 for legacy 4-byte entries, where readers fall
+   *  back to a uniform GOP size derived from `frame_count / gop_count`.
+   *  Per-GOP counts let far seeks map a target frame to its containing
+   *  GOP without decoding GOPs linearly from block 0. */
+  frame_count?: number;
 }
 
 /** Bundled per-frame record returned by `Decoder.decodeFrameAt()`.
@@ -148,10 +154,18 @@ const FIRST_GOP_OFFSET = CHUNK_HEADER_SIZE + (HEADER_SIZE - 4);
 const TRAILER_SIZE = 16;
 const FOOTER_FLAG_OFFSET = 0x1F;
 const FOOTER_FLAG_MASK = 0x01;
+/** Header flag bit 1 — index entries carry per-GOP frame counts
+ *  (8-byte entries: `u32 size | u16 frame_count | u16 reserved`).
+ *  Mirrors `zmbc_core::FLAG_INDEX_FRAME_COUNTS` in `crates/zmbc-core/src/header.rs`. */
+const FLAG_INDEX_FRAME_COUNTS_MASK = 0x02;
 
-/** Per-GOP footer index entry size: 4 bytes (u32 LE keyframe_block_size).
- *  The index is per-GOP (one entry per GOP block), NOT per-frame. */
-const INDEX_ENTRY_SIZE = 4;
+/** Per-GOP footer index entry size (current 8-byte format: u32 size |
+ *  u16 frame_count | u16 reserved). The index is per-GOP (one entry per
+ *  GOP block), NOT per-frame. */
+const INDEX_ENTRY_SIZE = 8;
+/** Legacy 4-byte entry (u32 size only), used when the header's
+ *  `FLAG_INDEX_FRAME_COUNTS` bit is clear. */
+const LEGACY_INDEX_ENTRY_SIZE = 4;
 
 /** Minimum byte range to fetch in a single Range request (256 KB).
  *  Smaller GOP blocks are batched together to amortize HTTP request
@@ -316,6 +330,10 @@ export class ZmbcRemoteFile {
    *  Used by fetchFrameBlock/fetchFrameRange as the end bound for the
    *  last GOP instead of the hardcoded TRAILER_SIZE. */
   private _frameRegionEnd: number = 0;
+  /** True when the footer index entries carry per-GOP frame counts
+   *  (header `FLAG_INDEX_FRAME_COUNTS` bit set). Selects the 8-byte vs
+   *  legacy 4-byte entry stride during ZIDX / flat-trailer parsing. */
+  private _indexHasFrameCounts: boolean = false;
 
   private constructor(url: string) {
     this.url = url;
@@ -507,9 +525,16 @@ export class ZmbcRemoteFile {
     if (this.fileSize < minFileSize) return;
 
     // Check the header flags byte for footer index presence.
-    // For chunked format the flags byte is at CHUNK_HEADER_SIZE + offset.
-    const flagsOff = this._isChunked ? CHUNK_HEADER_SIZE + FOOTER_FLAG_OFFSET : FOOTER_FLAG_OFFSET;
+    // For the fourcc-chunked format the 32-byte ZMBC chunk content is the
+    // flat header MINUS the 4-byte magic (the chunk name serves as the
+    // magic), so the flags byte sits 4 bytes earlier than in a flat header
+    // (content offset 0x1B, not 0x1F). Reading at the wrong offset landed in
+    // the reserved region and silently reported no footer index.
+    const flagsOff = this._isChunked
+      ? CHUNK_HEADER_SIZE + FOOTER_FLAG_OFFSET - 4
+      : FOOTER_FLAG_OFFSET;
     const flags = this.headerBytes![flagsOff];
+    this._indexHasFrameCounts = (flags & FLAG_INDEX_FRAME_COUNTS_MASK) !== 0;
     if (flags & FOOTER_FLAG_MASK) {
       // Try ZIDX chunk format first, then flat Trailer fallback.
       if (this._isChunked) {
@@ -545,9 +570,13 @@ export class ZmbcRemoteFile {
         sentinelBytes[2] !== 0x42 || sentinelBytes[3] !== 0x43) return;
 
     // Doubling tail scan: read increasingly large tails until we find
-    // the "ZIDX" fourcc or exhaust the framestream region.
+    // the "ZIDX" fourcc or exhaust the framestream region. The initial
+    // window is 256 bytes, clamped to the framestream region so tiny
+    // files (e.g. a 3-frame 8×8 fixture under 300 bytes) still get one
+    // scan pass instead of silently reporting no footer.
     const maxTail = this.fileSize - FIRST_GOP_OFFSET;
-    let tailSize = 256;
+    if (maxTail <= 0) return;
+    let tailSize = Math.min(256, maxTail);
     let zidxOff = -1;
     let tailStart = 0;
     let tailBytes: Uint8Array | null = null;
@@ -578,17 +607,25 @@ export class ZmbcRemoteFile {
     const td = new DataView(tailBytes.buffer, tailBytes.byteOffset + zidxLocal, 12);
     const chunkLen = td.getUint32(4, true);
     const entriesLen = chunkLen - 4; // exclude sentinel
-    if (entriesLen % INDEX_ENTRY_SIZE !== 0) return;
-    const entryCount = entriesLen / INDEX_ENTRY_SIZE;
+    // Entry stride is 8 bytes when the header's FLAG_INDEX_FRAME_COUNTS bit
+    // is set (current format), else legacy 4-byte size-only entries.
+    const entrySize = this._indexHasFrameCounts ? INDEX_ENTRY_SIZE : LEGACY_INDEX_ENTRY_SIZE;
+    if (entriesLen % entrySize !== 0) return;
+    const entryCount = entriesLen / entrySize;
 
     // Parse entries from tail bytes.
     this.indexEntries = [];
     let cumulativeOffset = FIRST_GOP_OFFSET;
     for (let e = 0; e < entryCount; e++) {
-      const off = zidxLocal + CHUNK_HEADER_SIZE + e * INDEX_ENTRY_SIZE;
-      const ed = new DataView(tailBytes.buffer, tailBytes.byteOffset + off, INDEX_ENTRY_SIZE);
+      const off = zidxLocal + CHUNK_HEADER_SIZE + e * entrySize;
+      const ed = new DataView(tailBytes.buffer, tailBytes.byteOffset + off, entrySize);
       const blockSize = ed.getUint32(0, true);
-      this.indexEntries.push({ offset: cumulativeOffset, is_keyframe: true });
+      const frameCount = this._indexHasFrameCounts ? ed.getUint16(4, true) : 0;
+      this.indexEntries.push({
+        offset: cumulativeOffset,
+        is_keyframe: true,
+        frame_count: frameCount > 0 ? frameCount : undefined,
+      });
       cumulativeOffset += blockSize;
     }
     // Save where the ZIDX chunk starts (= end of last GOP).
@@ -621,15 +658,20 @@ export class ZmbcRemoteFile {
       return;
     }
 
-    // Parse per-GOP index entries: each is 4 bytes (u32 LE keyframe_block_size).
+    // Parse per-GOP index entries. Entry stride is 8 bytes when the
+    // header's FLAG_INDEX_FRAME_COUNTS bit is set (current format), else
+    // legacy 4-byte size-only entries.
+    const entrySize = this._indexHasFrameCounts ? INDEX_ENTRY_SIZE : LEGACY_INDEX_ENTRY_SIZE;
     this.indexEntries = [];
     let cumulativeOffset = HEADER_SIZE;
-    for (let pos = 0; pos + INDEX_ENTRY_SIZE <= indexSize; pos += INDEX_ENTRY_SIZE) {
-      const idv = new DataView(indexBytes.buffer, indexBytes.byteOffset + pos, INDEX_ENTRY_SIZE);
+    for (let pos = 0; pos + entrySize <= indexSize; pos += entrySize) {
+      const idv = new DataView(indexBytes.buffer, indexBytes.byteOffset + pos, entrySize);
       const blockSize = idv.getUint32(0, true);
+      const frameCount = this._indexHasFrameCounts ? idv.getUint16(4, true) : 0;
       this.indexEntries.push({
         offset: cumulativeOffset,
         is_keyframe: true,
+        frame_count: frameCount > 0 ? frameCount : undefined,
       });
       cumulativeOffset += blockSize;
     }
@@ -814,6 +856,13 @@ export class Decoder {
   private _bgDecodesLaunched: number = 0;
   /** @see _bgDecodesLaunched */
   private _bgDecodesSkipped: number = 0;
+  /** Total GOP blocks decoded (sync + background) since load. Incremented
+   *  at the single `_decodeBlock` chokepoint. With per-GOP frame counts in
+   *  the footer index, a far backward seek decodes only the target block
+   *  (+ one prefetch), so this counter stays flat regardless of seek
+   *  distance — the deferred backward-seek optimization's observable
+   *  signature. Surfaced in the details overlay. */
+  private _totalDecodedBlocks: number = 0;
   /** Pre-decoded frames for the next GOP block (populated by background
    *  decode). Swapped into `_frameQueue` when the current queue is
    *  exhausted, eliminating decode stutter at GOP boundaries. */
@@ -1003,6 +1052,7 @@ export class Decoder {
     // OPUS-REVIEW finding 9g).
     this._bgDecodesLaunched = 0;
     this._bgDecodesSkipped = 0;
+    this._totalDecodedBlocks = 0;
 
     this.remote = await ZmbcRemoteFile.open(url);
 
@@ -1066,6 +1116,7 @@ export class Decoder {
   async loadFromArrayBuffer(buf: ArrayBuffer): Promise<HeaderInfo> {
     this.buffer = buf;
     this._currentFrame = -1;
+    this._totalDecodedBlocks = 0;
 
     if (this._worker) {
       // Worker mode: transfer buffer to worker.
@@ -1193,6 +1244,7 @@ export class Decoder {
     lastGopWidth: number;
     lastGopHeight: number;
   }> {
+    this._totalDecodedBlocks++;
     if (this._worker) {
       // Transfer a *copy* of the compressed block, not the caller's buffer.
       // Transferring `blockBytes.buffer` itself would detach it, and since
@@ -1230,9 +1282,25 @@ export class Decoder {
       return this._frameQueue[index - this._queueStartFrame];
     }
 
-    // Going backwards or jumping to an unknown position: reset and
-    // search from the first GOP.
-    if (index < this._queueStartFrame) {
+    // ── Backward / far-forward seek ──────────────────────────────────
+    // With per-GOP frame counts in the footer index (current 8-byte
+    // format), map the target frame to its containing GOP and jump
+    // straight there — no linear decode of every GOP from block 0 (the
+    // deferred backward-seek optimization). Falls back to a full reset
+    // (decode from the first GOP) for legacy 4-byte indexes, whose
+    // per-GOP frame counts are unknown.
+    if (this._indexHasFrameCounts()) {
+      const targetBlock = this._blockIndexForFrame(index);
+      const isBackward = index < this._queueStartFrame;
+      const isFresh = this._currentBlockIndex < 0;
+      const isFarForward = targetBlock > this._currentBlockIndex + 1;
+      if (isBackward || isFresh || isFarForward) {
+        this.resetStreamingState();
+        // The sync loop below increments before decoding, so back up one.
+        this._currentBlockIndex = targetBlock - 1;
+        this._cumulativeFrameCount = this._prefixFrameCount(targetBlock);
+      }
+    } else if (index < this._queueStartFrame) {
       this.resetStreamingState();
     }
 
@@ -1635,6 +1703,60 @@ export class Decoder {
     return targetIdx === this._currentBlockIndex + 1;
   }
 
+  /** True when the footer index carries per-GOP frame counts (current
+   *  8-byte entries). False for legacy 4-byte indexes, where every
+   *  entry's frame count is unknown (0/undefined). */
+  private _indexHasFrameCounts(): boolean {
+    const entries = this.remote?.indexEntries;
+    return entries ? entries.length > 0 && (entries[0].frame_count ?? 0) > 0 : false;
+  }
+
+  /** Uniform frames-per-GOP estimate for legacy indexes (per-GOP frame
+   *  counts unknown): `frame_count / gop_count` rounded up. Returns 0
+   *  when the header frame count or GOP count is unavailable. */
+  private _legacyFramesPerGop(): number {
+    const entries = this.remote?.indexEntries ?? [];
+    const total = this._header?.frame_count ?? 0;
+    if (entries.length === 0 || total === 0) return 0;
+    return Math.ceil(total / entries.length);
+  }
+
+  /** Cumulative frame count up to (but not including) GOP block
+   *  `blockIdx`. Uses per-GOP frame counts when available; falls back to
+   *  the uniform `blockIdx × frames_per_gop` estimate for legacy
+   *  indexes. Returns 0 for the first block and out-of-range inputs. */
+  private _prefixFrameCount(blockIdx: number): number {
+    const entries = this.remote?.indexEntries ?? [];
+    if (blockIdx <= 0 || entries.length === 0) return 0;
+    if (this._indexHasFrameCounts()) {
+      let acc = 0;
+      for (let i = 0; i < Math.min(blockIdx, entries.length); i++) {
+        acc += entries[i].frame_count ?? 0;
+      }
+      return acc;
+    }
+    return blockIdx * this._legacyFramesPerGop();
+  }
+
+  /** Index of the GOP block containing frame `frameIndex`, or the last
+   *  block when out of range. Exact with per-GOP frame counts (walks
+   *  cumulative counts); a uniform estimate for legacy indexes. */
+  private _blockIndexForFrame(frameIndex: number): number {
+    const entries = this.remote?.indexEntries ?? [];
+    if (entries.length === 0) return 0;
+    if (this._indexHasFrameCounts()) {
+      let acc = 0;
+      for (let i = 0; i < entries.length; i++) {
+        acc += entries[i].frame_count ?? 0;
+        if (frameIndex < acc) return i;
+      }
+      return entries.length - 1;
+    }
+    const framesPerGop = this._legacyFramesPerGop();
+    if (framesPerGop <= 0) return 0;
+    return Math.min(Math.floor(frameIndex / framesPerGop), entries.length - 1);
+  }
+
   private frameInQueue(index: number): boolean {
     return (
       this._frameQueue.length > 0 &&
@@ -1927,6 +2049,12 @@ export class Decoder {
    *  @see backgroundDecodesLaunched */
   get backgroundDecodesSkipped(): number {
     return this._bgDecodesSkipped;
+  }
+
+  /** Total GOP blocks decoded (sync + background) since load.
+   *  @see _totalDecodedBlocks */
+  get totalDecodedBlocks(): number {
+    return this._totalDecodedBlocks;
   }
 
   /** Total bytes of compressed GOP data currently in the GOP buffer. */

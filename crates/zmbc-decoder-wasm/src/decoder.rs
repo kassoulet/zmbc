@@ -173,7 +173,7 @@ impl ZmbcWasmDecoder {
         // auto-detect chunked format and read header accordingly.
         let header = read_header_from_buffer(buffer)?;
         let bpp = header.pixel_format.bpp();
-        let index_entries = parse_index_entries(buffer);
+        let index_entries = parse_index_entries(buffer, header.flags.has_index_frame_counts());
         // metadata is discovered via fourcc chunk walk, not header field.
         let metadata_json = parse_metadata_json(buffer);
         Self::build(
@@ -301,6 +301,12 @@ impl ZmbcWasmDecoder {
                 &obj,
                 &JsValue::from_str("is_keyframe"),
                 &JsValue::from_bool(true),
+            )
+            .ok();
+            js_sys::Reflect::set(
+                &obj,
+                &JsValue::from_str("frame_count"),
+                &JsValue::from_f64(f64::from(self.index_entries[i].frame_count)),
             )
             .ok();
             arr.set(i as u32, obj.into());
@@ -786,15 +792,30 @@ pub(crate) fn parse_index_entries_from_js(
             .as_f64()
             .ok_or_else(|| format!("index entry {i} 'offset' is not a number"))?
             as u64;
+        // Optional per-GOP frame count (current 8-byte index format).
+        // Absent or 0 → legacy 4-byte entry with unknown frame count.
+        let frame_count = js_sys::Reflect::get(&entry, &JsValue::from_str("frame_count"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, 65535.0) as u16;
         entries.push(zmbc_core::IndexEntry {
             keyframe_block_size: offset as u32,
+            frame_count,
         });
     }
     Ok(entries)
 }
 
 /// Free-function fallback for parsing footer index entries from a full buffer.
-pub(crate) fn parse_index_entries(buffer: &[u8]) -> Vec<zmbc_core::IndexEntry> {
+///
+/// `has_frame_counts` selects the entry stride and must come from the
+/// buffer's header (`HeaderFlags::has_index_frame_counts()`): true →
+/// current 8-byte entries, false → legacy 4-byte entries.
+pub(crate) fn parse_index_entries(
+    buffer: &[u8],
+    has_frame_counts: bool,
+) -> Vec<zmbc_core::IndexEntry> {
     if buffer.len() < zmbc_core::FIRST_GOP_OFFSET as usize + zmbc_core::TRAILER_SIZE {
         return Vec::new();
     }
@@ -804,7 +825,12 @@ pub(crate) fn parse_index_entries(buffer: &[u8]) -> Vec<zmbc_core::IndexEntry> {
     // parse the ZIDX chunk via ZmbcIndex::parse_from_end.
     // This handles both fourcc-chunked and flat Trailer formats.
     let mut cursor = std::io::Cursor::new(buffer);
-    match zmbc_core::ZmbcIndex::parse_from_end(&mut cursor, 0, buffer.len() as u64) {
+    match zmbc_core::ZmbcIndex::parse_from_end(
+        &mut cursor,
+        0,
+        buffer.len() as u64,
+        has_frame_counts,
+    ) {
         Ok(idx) => idx.entries,
         Err(_) => Vec::new(),
     }

@@ -135,12 +135,13 @@ fn build_synthetic_zmbc(all_frames: &[Vec<u8>]) -> Vec<u8> {
     let index_start = buf.len() as u64;
     let crc = crc32c::crc32c(&buf[..index_start as usize]);
 
-    // ── 4. Footer index ──
+    // ── 4. Footer index (flat trailer, legacy 4-byte entries) ──
     for &size in &gop_block_sizes {
         IndexEntry {
             keyframe_block_size: size,
+            frame_count: 0,
         }
-        .write(&mut buf)
+        .write_legacy(&mut buf)
         .unwrap();
     }
     Trailer::new(index_start, crc).write(&mut buf).unwrap();
