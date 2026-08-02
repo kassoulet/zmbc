@@ -26,7 +26,7 @@
 //! 3. Set the mtime to 120 s in the past (older than
 //!    `SWEEP_MIN_AGE_SECS = 60`) so the age guard passes.
 //! 4. Sanity: file exists before the run.
-//! 5. Spawn `zmbc-encoder pack --help` (exits cleanly without touching
+//! 5. Spawn `zmbc-encoder encode --help` (exits cleanly without touching
 //!    ffmpeg/ffprobe; the sweep runs at the very start of `fn main`,
 //!    before any subcommand dispatch).
 //! 6. Assert: file is gone after the run.

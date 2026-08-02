@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! End-to-end integration test for ROADMAP §6.32 — `pack --from-video`
+//! End-to-end integration test for ROADMAP §6.32 — `encode --from-video`
 //! repeated for multi-file concat.
 //!
 //! What this exercises:
@@ -982,7 +982,7 @@ fn e2e_encode_rename_pack_is_rejected_and_help_lists_encode() {
 // fixtures in `zmbc-core/src/decode.rs::tests` + the recently-added
 // `e2e_streaming_decoder_byte_parity_for_matrix` over E2E_FIXTURES).
 //
-// The concat code path is interesting because each `pack --from-video a b …`
+// The concat code path is interesting because each `encode --from-video a b …`
 // iterates produces a sequence of GOPs in the same .zmbc where:
 //   - GOP #0 → input A's frames (entire content; first GOP is a keyframe)
 //   - GOP #1 → input B's frames (full content again — encoder emits a
@@ -1046,7 +1046,7 @@ fn assert_frames_byte_equal_concat(
 }
 
 /// Two compatible testsrc clips (same dims/fps/pix_fmt) encode via
-/// `pack --from-video a b …` into a single `.zmbc`. The test walks
+/// `encode --from-video a b …` into a single `.zmbc`. The test walks
 /// every GOP with BOTH decoders (bulk `decode_gop_atomic` + streaming
 /// `GopStreamDecoder::try_next`), asserting byte-equality of every
 /// yielded `DecodedFrame.pixels` — including at the GOP #0 → GOP #1

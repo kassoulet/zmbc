@@ -10,7 +10,7 @@
 //!
 //! 1. Decodes the fixture via `ffmpeg -c copy` (stream-copy preserves
 //!    the source byte-for-byte).
-//! 2. Re-encodes the first N frames through `zmbc-encoder pack`.
+//! 2. Re-encodes the first N frames through `zmbc-encoder encode`.
 //! 3. Decodes the resulting `.zmbc` back through the public
 //!    `SeekableZmbcReader` + `ZmbzDecoder` API.
 //! 4. Compares every sampled frame pixel-exact against an ffmpeg
@@ -682,7 +682,7 @@ fn run_encoder_pack(
     let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");
     assert!(
         status.success(),
-        "zmbc-encoder pack {} -> {} (mode={mode}, kf={keyframe_interval}, \
+        "zmbc-encoder encode {} -> {} (mode={mode}, kf={keyframe_interval}, \
          per_gop_time_audio={per_gop_time_audio}) failed",
         clipped.display(),
         out.display()

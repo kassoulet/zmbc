@@ -1,7 +1,7 @@
-//! End-to-end regression tests for the `pack --from-zmbc` subcommand.
+//! End-to-end regression tests for the `encode --from-zmbc` subcommand.
 //!
 //! These tests exercise the **binary CLI** by spawning
-//! `CARGO_BIN_EXE_zmbc-encoder` with the `pack --from-zmbc` subcommand.
+//! `CARGO_BIN_EXE_zmbc-encoder` with the `encode --from-zmbc` subcommand.
 //! They verify:
 //!
 //! 1. Re-compressing a `.zmbc` from zlib → zstd produces a valid output.
@@ -393,7 +393,7 @@ fn e2e_from_zmbc_recompress_zlib_to_zstd() {
     let (ok, _stdout, stderr) = run_pack_from_zmbc(&source, &output, &["--mode", "zstd"]);
     assert!(
         ok,
-        "pack --from-zmbc --mode zstd should exit 0; stderr:\n{stderr}"
+        "encode --from-zmbc --mode zstd should exit 0; stderr:\n{stderr}"
     );
 
     // Verify output exists and is non-empty.
@@ -413,7 +413,7 @@ fn e2e_from_zmbc_output_has_correct_compression_and_frame_count() {
 
     let output = tmp.path().join("recompressed.zmbc");
     let (ok, _stdout, stderr) = run_pack_from_zmbc(&source, &output, &["--mode", "zstd"]);
-    assert!(ok, "pack --from-zmbc should exit 0; stderr:\n{stderr}");
+    assert!(ok, "encode --from-zmbc should exit 0; stderr:\n{stderr}");
 
     // Check the output with `info`.
     let (info_ok, info_stdout, info_stderr) = run_info(&output, &[]);
@@ -458,7 +458,7 @@ fn e2e_from_zmbc_output_passes_verify() {
         &output,
         &["--mode", "zstd", "--keyframe-interval", "4"],
     );
-    assert!(ok, "pack --from-zmbc should exit 0; stderr:\n{stderr}");
+    assert!(ok, "encode --from-zmbc should exit 0; stderr:\n{stderr}");
 
     // Verify the recompressed file is bit-rot-free.
     let (verify_ok, verify_stdout, verify_stderr) = run_verify(&output);
@@ -493,7 +493,7 @@ fn e2e_from_zmbc_preserves_keyframe_interval() {
     );
     assert!(
         ok,
-        "pack --from-zmbc --keyframe-interval 1 should exit 0; stderr:\n{stderr}"
+        "encode --from-zmbc --keyframe-interval 1 should exit 0; stderr:\n{stderr}"
     );
 
     // Verify frame count.
@@ -511,7 +511,10 @@ fn e2e_from_zmbc_missing_source_exits_nonzero() {
     let missing = tmp.path().join("nonexistent.zmbc");
     let output = tmp.path().join("out.zmbc");
     let (ok, _stdout, stderr) = run_pack_from_zmbc(&missing, &output, &["--mode", "zstd"]);
-    assert!(!ok, "pack --from-zmbc on missing file should exit non-zero");
+    assert!(
+        !ok,
+        "encode --from-zmbc on missing file should exit non-zero"
+    );
     assert!(
         stderr.contains("cannot open") || stderr.contains("Error:"),
         "stderr should report the missing file; got:\n{stderr}"
@@ -539,7 +542,7 @@ fn e2e_from_zmbc_recompress_flac_to_opus_with_bitrate() {
     );
     assert!(
         ok,
-        "pack --from-zmbc --audio-codec opus --opus-bitrate 96 should exit 0; stderr:\n{stderr}"
+        "encode --from-zmbc --audio-codec opus --opus-bitrate 96 should exit 0; stderr:\n{stderr}"
     );
 
     // Verify output exists and is non-empty.
@@ -646,7 +649,7 @@ fn e2e_from_zmbc_output_accepts_directory() {
         run_pack_from_zmbc(&source, Path::new(&out_dir_slash), &["--mode", "zstd"]);
     assert!(
         ok,
-        "pack --from-zmbc -o <dir>/ should exit 0; stderr:\n{stderr}"
+        "encode --from-zmbc -o <dir>/ should exit 0; stderr:\n{stderr}"
     );
 
     // The output file is derived from the source stem.

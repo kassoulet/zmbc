@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! HTML report generation for `zmbc-encoder pack --report <path>`.
+//! HTML report generation for `zmbc-encoder encode --report <path>`.
 //!
 //! Mirrors `zmbc-inspect`'s HTML output style but the report's content
 //! comes from the encode-time provenance the inspector can't see:

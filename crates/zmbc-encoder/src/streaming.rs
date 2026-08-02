@@ -1,5 +1,5 @@
 #![allow(clippy::doc_lazy_continuation)]
-//! Streaming encoder for `zmbc-encoder pack --from-video`.
+//! Streaming encoder for `zmbc-encoder encode --from-video`.
 //!
 //! This is the **only** `--from-video` encoding path — see streaming-only encode-path consolidation
 //! (the prior non-streaming in-memory path was deleted at the same time
@@ -73,7 +73,7 @@
 //!
 //! This module is wired in by the dispatcher in `main.rs`'s
 //! `run_encode_dispatch`. With streaming-only encode-path consolidation the `--streaming` CLI flag
-//! is gone — `pack --from-video` always uses this path. All other CLI
+//! is gone — `encode --from-video` always uses this path. All other CLI
 //! knobs (`--mode zlib`, `--no-audio`, `--force-pal8`,
 //! `--keyframe-interval`, `--zstd-level`, `--audio-codec`, `--opus-bitrate`,
 //! `--report`, `--no-footer-index`)

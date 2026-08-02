@@ -1,4 +1,4 @@
-//! HTML rendering engine for `zmbc-encoder pack --report <path>`.
+//! HTML rendering engine for `zmbc-encoder encode --report <path>`.
 //!
 //! Contains the [`render_report_html`] entry point plus all section
 //! renderers (`render_input_section`, `render_output_section`, …), the

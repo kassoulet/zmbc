@@ -11,7 +11,7 @@
 //! worst-case GOP (largest resolution, most frames, highest audio rate)
 //! drives the peak.
 //!
-//! The output is consumed by `zmbc-encoder`'s `pack --report` HTML report.
+//! The output is consumed by `zmbc-encoder`'s `encode --report` HTML report.
 //! No external crate dependencies beyond `zmbc-core`.
 
 use zmbc_core::{GopStat, PixelFormat};
@@ -112,7 +112,7 @@ impl MemoryReport {
 ///   exceeds the system's free memory, fall back to single-buffer mode.
 /// - **Web player (Wasm):** Validate that the peak fits within the Wasm
 ///   heap's expected budget (~128–256 MiB) before starting playback.
-/// - **`pack --report`:** Display a per-component breakdown so users can
+/// - **`encode --report`:** Display a per-component breakdown so users can
 ///   see which term dominates (typically GOP cache at high K or audio
 ///   ring at high sample rates).
 /// - **Encoder tuning:** Compare memory impact of different keyframe

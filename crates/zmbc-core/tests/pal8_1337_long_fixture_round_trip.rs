@@ -291,14 +291,14 @@ fn clip_first_n_frames(src: &Path, n: u32, dst: &Path) {
     );
 }
 
-/// Spawn `zmbc-encoder pack --from-video fixture -o out -m mode` via
+/// Spawn `zmbc-encoder encode --from-video fixture -o out -m mode` via
 /// `cargo run --bin zmbc-encoder` and panic with a clear diagnostic
 /// on non-zero exit. Inherits stdout from the test runner so a
 /// long-running encode's progress bar is visible (helpful when the
 /// test hangs).
 fn run_encoder_pack(fixture: &Path, out: &Path, mode: u8) {
     let mut cmd = encoder_run();
-    cmd.args(["pack", "--from-video"])
+    cmd.args(["encode", "--from-video"])
         .arg(fixture)
         .args(["-o"])
         .arg(out);
