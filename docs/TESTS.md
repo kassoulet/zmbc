@@ -29,12 +29,12 @@ how to run them. Last updated 2026-07-19.
 | Crate | Unit tests (inline) | Integration tests | E2E tests | Fuzz |
 |-------|--------------------|--------------------|-----------|------|
 | `zmbc-core` | ~134 | 9 files, 27 tests | — | 3 targets |
-| `zmbc-encoder` | ~70 | 5 files, 20 tests | 19-fixture matrix | — |
+| `zmbc-encoder` | ~120 | 5 files, 20 tests | 19-fixture matrix | — |
 | `zmbc-inspect` | ~25 | — | — | — |
 | `zmbc-player` | ~21 | — | — | — |
 | `zmbc-decoder-wasm` | ~4 | — | — | — |
 
-**Total: ~330 tests** (including `#[ignore]`d e2e and benchmarks).
+**Total: ~380 tests** (including `#[ignore]`d e2e and benchmarks).
 New since 2026-07-19: `multi_resolution_gop_round_trip.rs` (3 tests),
 6 new `e2e_concat_multi_input.rs` tests, 6 new `zmbc-player/src/tests.rs`
 per-GOP-dimension tests, 2 bats suites (`zmbc-concat_grouping.bats` +
@@ -314,7 +314,7 @@ cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_header -- -max_total_time=60
 
 ### zmbc-encoder — unit tests (inline)
 
-Located in `zmbc-encoder/src/main.rs` (in `#[cfg(test)]` blocks) and `zmbc-encoder/src/report.rs`. Approximately 70 tests.
+Located in `zmbc-encoder/src/main.rs` (in `#[cfg(test)]` blocks) and `zmbc-encoder/src/report.rs`. Approximately 120 tests.
 
 Key test families in `main.rs`:
 
@@ -328,6 +328,13 @@ Key test families in `main.rs`:
 | `pack_video_only` | 1 | Video-only (no audio) encode round-trip |
 | `e2e_lavfi_*` | ~6 | E2E tests using `ffmpeg lavfi` to generate test patterns, then encode/decode/verify (requires ffmpeg) |
 | `e2e_fixture_*` | ~5 | E2E tests against generated fixture MKVs (dope, squeezed, xtal) |
+
+Report tests (in `zmbc-encoder/src/report/tests.rs`):
+
+| Test | What it covers |
+|------|---------------|
+| `per_gop_table_renders_resolution_and_pixel_format` | HTML Per-GOP detail table renders each GOP's own resolution + pixel format from `GopStat::gop_width`/`gop_height`/`gop_pixel_format`; synthetic stats with unknown dims render an em-dash, never `0×0` |
+| `render_per_gop_terminal_summary_lists_resolution_and_pixel_format` | Terminal (non-HTML) per-GOP summary mirrors the HTML table — a plain-text `GOP # / Frames / Resolution / Pix fmt` block with each GOP's dims + format from its lead-in, em-dash for unknown values, empty string when there are no stats (no footer index) |
 
 **Data:** Synthetic for inline tests (deterministic RGB565/RGB888/pal8 frames). External fixture MKVs for e2e tests (see [test fixtures](#zmbc-encoder--test-fixtures)).
 
