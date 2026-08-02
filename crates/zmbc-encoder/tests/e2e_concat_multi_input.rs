@@ -630,6 +630,92 @@ fn e2e_concat_pixel_format_mismatch_is_rejected() {
     eprintln!("[e2e-concat] pixel-format-mismatch reject PASS");
 }
 
+/// Bare `--report` into a folder output: `-o <dir>/ --report` must write
+/// `<dir>/<input-stem>.zmbc` AND derive the HTML report path
+/// `<dir>/<input-stem>.html` (one report per input in folder mode).
+///
+/// Uses a small testsrc clip whose low colour count may trigger the
+/// encoder's per-GOP PAL8 auto-detection (— pal8 GOPs under an
+/// RGB24 header), the exact case the `seek_to_frame` per-GOP pixel-format
+/// fix covers (see `seek_to_frame_honors_per_gop_pixel_format` in
+/// zmbc-core), since the report capture decodes via `seek_to_frame`.
+#[test]
+fn e2e_pack_bare_report_into_folder_output() {
+    if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
+        eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
+        return;
+    }
+
+    let tmp = TestTempDir::new("e2e_report_folder");
+    let clip = tmp.path().join("capture.mkv");
+    let out_dir = tmp.path().join("encoded");
+    let out_dir_slash = format!("{}/", out_dir.display());
+
+    generate_test_clip(&clip, 64, 48, 30, 1, "rgb24", 1.0);
+    let n = clip_frame_count(&clip);
+    assert!(n > 0, "ffmpeg produced an empty source clip");
+
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .arg("pack")
+        .arg("--from-video")
+        .arg(&clip)
+        .arg("-o")
+        .arg(&out_dir_slash)
+        .arg("--mode")
+        .arg("zlib")
+        .arg("--no-audio")
+        .arg("--report");
+    cmd.stdin(std::process::Stdio::null());
+    let output = cmd.output().expect("spawn cargo run --bin zmbc-encoder");
+    assert!(
+        output.status.success(),
+        "zmbc-encoder pack -o <dir>/ --report failed (status={}):\nStderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    // Folder mode: the .zmbc lands at <dir>/<input-stem>.zmbc.
+    let zmbc = out_dir.join("capture.zmbc");
+    assert!(
+        zmbc.exists(),
+        "folder output .zmbc should exist: {}",
+        zmbc.display()
+    );
+    assert_eq!(
+        zmbc_frame_count(&zmbc),
+        n,
+        "folder output frame_count should match the source ({n})"
+    );
+
+    // Bare --report derives <dir>/<input-stem>.html next to the .zmbc.
+    let report = out_dir.join("capture.html");
+    assert!(
+        report.exists(),
+        "bare --report should derive the report path next to the .zmbc: {}",
+        report.display()
+    );
+    let html = std::fs::read_to_string(&report).expect("read report html");
+    assert!(
+        html.contains("<html") && html.contains("</html>"),
+        "report should be complete HTML; got {} bytes",
+        html.len()
+    );
+    // Self-contained report embeds the PNG captures as base64.
+    assert!(
+        html.len() > 4096,
+        "report should embed real capture data, got only {} bytes",
+        html.len()
+    );
+
+    eprintln!(
+        "[e2e-report-folder] PASS: {n} frames → {} + {} (derived report)",
+        zmbc.display(),
+        report.display()
+    );
+}
+
 // ── Streaming-decoder byte-parity across the concat GOP boundary ────────
 //
 // Audit follow-up to the streaming GOP decoder coverage matrix: the

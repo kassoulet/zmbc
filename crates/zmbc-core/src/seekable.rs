@@ -226,7 +226,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                 self.header.flags.has_per_gop_time_audio_block(),
             )?
             .ok_or(ZmbzError::EmptyFrame)?;
-            let gop_start = index.gop_start_frame(kf_idx as usize);
+            let gop_start = index.gop_start_frame(kf_idx);
             (gop, gop_start)
         } else {
             let mut peek = [0u8; 1];
@@ -243,7 +243,7 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                 self.header.flags.has_per_gop_time_audio_block(),
             )?
             .ok_or(ZmbzError::EmptyFrame)?;
-            let gop_start = index.gop_start_frame(kf_idx as usize);
+            let gop_start = index.gop_start_frame(kf_idx);
             (gop, gop_start)
         };
 
@@ -532,7 +532,7 @@ mod tests {
         for &frame_count in gops {
             let mut frames: Vec<Vec<u8>> = Vec::with_capacity(frame_count as usize);
             for _ in 0..frame_count {
-                let red_5 = (global_fi as u16 + 1) & 0x1F;
+                let red_5 = (global_fi + 1) & 0x1F;
                 let color = red_5 << 11; // RGB565: red in the top 5 bits
                 let bytes = color.to_le_bytes();
                 let mut raw = Vec::with_capacity(width as usize * height as usize * 2);

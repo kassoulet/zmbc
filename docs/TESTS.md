@@ -122,6 +122,7 @@ counts; the post-audit-followup matrix is enumerated below.
 |------|------|---------|---------------|
 | `e2e_streaming_decoder_byte_parity_for_matrix` | `e2e_lossless_round_trip.rs` | 58.44 s | Walks the 22-fixture `E2E_FIXTURES` matrix through `GopStreamDecoder::try_next` and asserts byte-equality against `decode_gop_atomic` for each fixture |
 | `e2e_concat_streaming_decoder_byte_parity_across_gop_boundary` | `e2e_concat_multi_input.rs` | 0.80 s | Exercises GopStreamDecoder across the `e2e_concat_multi_input` flow at the GOP boundary where input N's last frame meets input N+1's first keyframe |
+| `e2e_pack_bare_report_into_folder_output` | `e2e_concat_multi_input.rs` | ~8 s | `pack -o <dir>/ --report` (bare) writes `<dir>/<input-stem>.zmbc` and derives `<dir>/<input-stem>.html` — the folder-output + report-capture path end-to-end (report capture decodes via `seek_to_frame`, exercising the per-GOP PAL8 fix) |
 
 Both e2e tests are gated by `ffmpeg_available()` / `ffprobe_available()`
 and require fixture MKVs in `test-fixtures/`. Run with

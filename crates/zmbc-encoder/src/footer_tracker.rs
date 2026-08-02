@@ -180,7 +180,7 @@ impl FooterIndexTracker {
         }
 
         self.current_gop_size += _block_size;
-        self.current_gop_frame_count = self.current_gop_frame_count.saturating_add(1).min(u16::MAX);
+        self.current_gop_frame_count = self.current_gop_frame_count.saturating_add(1);
         self.has_pending = true;
 
         Ok(())

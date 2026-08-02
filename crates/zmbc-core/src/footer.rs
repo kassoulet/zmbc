@@ -375,7 +375,7 @@ impl ZmbcIndex {
     /// `frame_count` is 0 and callers must fall back to the uniform
     /// [`Self::gop_frame_count`] derivation.
     pub fn has_frame_counts(&self) -> bool {
-        self.entries.first().map_or(false, |e| e.frame_count > 0)
+        self.entries.first().is_some_and(|e| e.frame_count > 0)
     }
 
     /// Number of video frames in GOP `idx`, when the index carries
