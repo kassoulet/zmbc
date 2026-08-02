@@ -38,6 +38,13 @@ export interface DetailsOverlayData {
   gopCacheBytes: number;
   /** Number of in-flight prefetch requests. */
   prefetchQueueLen: number;
+  /** Resident decoded RGBA (active + decode-ahead queue), in bytes. This is
+   *  the dominant memory term during playback — ROADMAP . */
+  decodedQueueBytes: number;
+  /** Background GOP pre-decodes launched; should track GOP boundaries. */
+  bgDecodesLaunched: number;
+  /** Pre-decode requests suppressed by the dedup guard / byte ceiling. */
+  bgDecodesSkipped: number;
   /** Estimated network bandwidth (KB/s) from recent fetches. */
   bandwidthEstimate: number;
 }
@@ -165,6 +172,14 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
       <div class="details-row">
         <span class="details-label">Pre-decode</span>
         <span class="details-value">${data.nextQueueLen}${data.nextQueueLen > 0 ? ' <span class="details-note">ready</span>' : ''}</span>
+      </div>
+      <div class="details-row">
+        <span class="details-label">Decoded buf.</span>
+        <span class="details-value">${(data.decodedQueueBytes / (1024 * 1024)).toFixed(1)} MB</span>
+      </div>
+      <div class="details-row">
+        <span class="details-label">Pre-decode jobs</span>
+        <span class="details-value">${data.bgDecodesLaunched} run <span class="details-note">${data.bgDecodesSkipped} deduped</span></span>
       </div>
       <div class="details-row">
         <span class="details-label">GOP cache</span>

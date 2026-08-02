@@ -42,6 +42,7 @@ is unchanged (historical record).
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-08-02 | — | **Web player served the wrong GOP during playback — the decode-ahead fanned out once per rendered frame.** Reported as "the first GOP works, then the second plays in a loop". `_ensurePrefetchPipeline` ended with an unconditional `_decodeNextBlockInBackground()`, and `watch.ts::showFrame` calls `refreshPrefetch()` on **every rendered frame** (the 2026-07-30 GOP-boundary hiccup fix). The decode worker is a single `onmessage` handler with a synchronous `decode_frame_block`, so at the default 500-frame GOP one GOP of playback posted ~500 whole-GOP decode jobs for the *same* block into a queue draining a few per second — each allocating `K × W × H × 4` (128 MB at 320×200, 614 MB at 640×480). The worker fell permanently behind and stale results kept installing themselves as `_nextQueue` labelled with the *current* `_cumulativeFrameCount`, so the swap path served already-played pixels as the upcoming GOP. Reproduced deterministically in a unit test driving `decodeFrameStreaming` frame-by-frame across 5 GOPs: the committed code played blocks **0, 1, 3, 5, 7** (GOP 2 skipped, 52 decodes for 40 frames); fixed code plays 0–4 in order. Same root cause made seeks appear frozen — `resetStreamingState`'s `resetState` message queued *behind* the backlog. Fix: `_maybeStartBackgroundDecode` allows one in-flight decode per block (block index + monotonic token, so a straggler settling after a seek cannot free its successor's slot), skips entirely when `_nextQueue` already holds the block, and the `_decodeNextBlockInBackground` fence is now re-checked after *each* await plus in the `catch` (an unfenced failure path was wiping the successor's prefetch pointer). Fetches were already deduped against `_prefetchQueue`/`_gopBuffer`; only the decode side was not. **partially addressed:** `pushBlockFrames` and the background install now hold `subarray` views into the decoded block instead of copying every frame out (peak was transiently *three* GOPs, not two), and a new `DECODED_LOOKAHEAD_MAX_BYTES` (192 MB) refuses the decode-ahead queue for GOPs too large to double-buffer, capping decoded residency at 2 × 192 MB — 640×480 at K=500 wanted 1.2 GB. New `decodedQueueBytes` / `backgroundDecodesLaunched` / `backgroundDecodesSkipped` getters surface all three in the details overlay; the launch counter tracking the *frame* count is the signature of this bug class. 278 shared + 159 player vitest passing. |
 | 2026-07-31 | — | **Web player streaming & cache utilization audit — byte cache was never used during playback.** The player has two caches — the in-flight prefetch queue and the bounded raw-byte `_gopBuffer` — and in steady state the prefetch queue served everything while `_gopBuffer` stayed empty, so everything wired to `_gopBuffer` read zero exactly when playback was healthy. `bandwidthEstimate` read ~0 (`_recordFetch` lived only in `_getBlockBytes`, but playback consumes blocks via `_decodeNextBlockInBackground` → `_swapInNextQueue`, and the queue entry was then dropped by the prune filter); `gopCacheSize`/`gopCacheBytes`/`cachedBlockRanges` reported an empty cache, blanking the cached-scrubber bars and the perf plot's cache area. `_gopBuffer` also could not serve the seek-back its 20-entry size was chosen for — entries were deleted on read *and* the buffer was cleared on any backward seek. Now: bytes are recorded and retained where the request is created (accounting independent of the consuming path); `_gopBuffer` is a keep-on-read LRU bounded by **bytes** (24 MB, vs an entry count that meant ~1 MB/block at GOP 500 but ~140 KB at `--kfN` 64) and survives seeks, since compressed GOP bytes are position-independent. Two correctness fixes retention forced: `_decodeBlock` was *transferring* `blockBytes.buffer` to the worker (detaching it — retaining that array would have cached a zero-length buffer, which is why the cache was consume-on-read), so the worker now gets a copy; and because blocks now persist the prefetch fill loop's skip-resident branch left `_prefetchBlockIndex` stale, which `_decodeNextBlockInBackground` never validated — it would decode an already-played block and label its frames as the upcoming GOP, serving wrong pixels (pointer now advances for resident blocks, plus a fence refusing any block but `_currentBlockIndex + 1`; both regressions verified to fail against the unfixed code). Deploy side: media had `proxy_cache off` and no Cache-Control while static assets got `expires 1y`, so every re-fetched range hit the origin — `.zmbc` now `immutable`, `manifest.json` `no-cache`, rest 300s, via `map $uri` rather than `if { add_header }` (an `add_header` inside `if` starts a fresh header set and would silently drop the CORS headers range playback needs); mirrored in `public/_headers`. Also fixed both Containerfiles' `envsubst` allowlists, which omitted `${OBJECT_KEY_PREFIX}` (and staging listed `${S3_BUCKET}` while its template uses `${MEDIA_BUCKET}`) — either would have emitted a literal `${VAR}` into the generated config. Corrected the module doc claiming all chunks batch to ≥256 KB (only the cold-start/seek-miss path batches; benign at default GOP sizes, not for `--kfN`). 253 vitest passing; both nginx configs pass `nginx -t` and the map was checked against a live nginx. **Deferred: ** (two whole GOPs of RGBA held in memory), **** (empty prod `OBJECT_KEY_PREFIX`). |
 | 2026-07-31 | | **Generic platform audit — shipped.** See `[current]:` entry in knowledge.md. |
 | 2026-07-31 | | **Per-GOP PAL8 auto-detection — shipped.** Encoder counts unique colours per GOP; re-encodes ≤256-colour GOPs as PAL8 with a luma-sorted palette. Adds `FLAG_PER_GOP_PIXEL_FORMAT` (bit 5), `gop_pixel_format: Option<u8>` on `GopBlock`, header flags back-patch in `footer_tracker.rs`. Gated behind `--no-per-gop-pal8-detect` (default on). |
@@ -661,6 +662,23 @@ static-host project itself — all of §B.2.
 **Status:** [ ] open — Priority: Medium — deferred from the 2026-07-31
 streaming/cache audit (see `Recently Landed`)
 
+> **Partially addressed 2026-08-02.** Two bounded measures landed with the
+> GOP-loop fix, short of the API change below:
+> 1. `pushBlockFrames` and the background-decode install now push `subarray`
+>    views into the decoded block instead of copying every frame out of it.
+>    Peak was transiently **three** GOPs (the block plus a full duplicate of
+>    all its frames), not two; it is now the two queues themselves.
+> 2. `Decoder.DECODED_LOOKAHEAD_MAX_BYTES` (192 MB) refuses the decode-ahead
+>    queue when a GOP's decoded size exceeds it — admitting 320×200/320×240 at
+>    K=500 (~128–154 MB) while refusing the 640×480 double buffer that wanted
+>    1.2 GB. Over the ceiling, GOP boundaries fall back to a synchronous
+>    decode; the fetch pipeline keeps running so the bytes are warm.
+>
+> The `decodedQueueBytes` getter (details overlay: "Decoded buf.") supplies
+> the real-content sizing this entry asks for below. **Still open:** the
+> incremental-delivery API change, which is what actually removes the
+> whole-GOP buffer rather than bounding it.
+
 introduced `GopStreamDecoder` specifically to stop buffering a whole GOP
 of decoded frames, dropping peak decode memory from `K × framebuffer`
 (quoted there as `256 × ~1 MB = ~256 MB at 640×480`) to a small per-call
@@ -672,9 +690,11 @@ not in the decoder's working set, but in the output buffer.
    `GopStreamDecoder` correctly, then accumulates every frame into a single
    `pixels: Vec<u8>` and returns the whole GOP to JS. Output is always RGBA
    (4 B/px) regardless of source pixel format.
-2. `zmbc-web-player-shared/src/decoder.ts::pushBlockFrames` copies that into
+2. `zmbc-web-player-shared/src/decoder.ts::pushBlockFrames` hands that out as
    per-frame `Uint8Array`s, and the player holds **two** such queues at once
-   — `_frameQueue` plus the decode-ahead `_nextQueue`.
+   — `_frameQueue` plus the decode-ahead `_nextQueue`. (The frames are views
+   into the decoded block as of 2026-08-02, so the queues no longer duplicate
+   it — but a whole GOP is still resident, which is the point of this entry.)
 
 So the resident cost is `2 × GOP × width × height × 4`. At the default
 500-frame GOP (`scripts/zmbc-encode.sh`): ~128 MB/queue at 320×200,

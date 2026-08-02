@@ -916,3 +916,562 @@ describe("prefetch accounting", () => {
     expect(remote.fetchFrameBlock.mock.calls.length).toBe(callsAfterFirstFill);
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════
+// Background-decode fence race — the "second GOP plays in a loop" bug
+// ═══════════════════════════════════════════════════════════════════════
+//
+// `_decodeNextBlockInBackground` checks the fence (`targetIdx ===
+// _currentBlockIndex + 1`) BEFORE its awaits, but labels its result with
+// `_cumulativeFrameCount` AFTER them. If the sync path (`decodeFrameStreaming`)
+// advances past the block while the fetch/decode is in flight, the decoded
+// pixels get labeled with the NEXT block's start frame. The swap path then
+// serves the already-played GOP's pixels as the upcoming GOP — the video
+// appears to replay the second GOP in a loop.
+
+describe("_decodeNextBlockInBackground fence race (GOP loop)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("does not even decode when the sync path advanced before the fetch resolved", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    // Playback is at block 5; its 8 frames are queued (cumulative = 8).
+    decoder._currentBlockIndex = 5;
+    decoder._cumulativeFrameCount = 8;
+    decoder._prefetchBlockIndex = 6;
+    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
+    const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
+
+    const bgPromise = decoder._decodeNextBlockInBackground();
+
+    // The sync path catches up while the fetch is still pending.
+    decoder._currentBlockIndex = 6;
+    decoder._cumulativeFrameCount = 16;
+
+    await bgPromise;
+
+    // The post-fetch fence must short-circuit before decoding anything.
+    expect(decodeSpy).not.toHaveBeenCalled();
+    expect(decoder._nextQueue).toEqual([]);
+    expect(decoder._nextQueueStartFrame).toBe(-1);
+  });
+
+  it("discards a decode that completes after the sync path advanced past its block", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    decoder._currentBlockIndex = 5;
+    decoder._cumulativeFrameCount = 8;
+    decoder._prefetchBlockIndex = 6;
+    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
+
+    // The decode itself hangs until we release it.
+    let resolveDecode!: (v: unknown) => void;
+    const pendingDecode = new Promise((res) => {
+      resolveDecode = res;
+    });
+    const decodeSpy = vi.spyOn(decoder, "_decodeBlock").mockReturnValue(
+      pendingDecode as any,
+    );
+
+    const bgPromise = decoder._decodeNextBlockInBackground();
+
+    // Flush microtasks: the fetch resolves, the post-fetch fence passes
+    // (block 6 is still the immediate next), and the decode starts — hanging
+    // on pendingDecode while playback is mid-block-5. (One flush is enough:
+    // the bg decode's resume job is queued before this test's `await`, and
+    // microtasks run FIFO, so the decode is guaranteed to be in-flight now.)
+    await Promise.resolve();
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+
+    // The sync path catches up DURING the decode: block 6 is fetched+
+    // decoded synchronously, advancing the current block AND cumulative count.
+    decoder._currentBlockIndex = 6;
+    decoder._cumulativeFrameCount = 16;
+
+    // Only NOW does the slow background decode for block 6 complete.
+    resolveDecode(makeBlockResult(8));
+    await bgPromise;
+
+    // The stale result must NOT be installed: labeling block 6's pixels with
+    // the now-advanced `_cumulativeFrameCount` (16) would make the swap path
+    // replay block 6 as if it were block 7 — the GOP-loop symptom.
+    expect(decoder._nextQueue).toEqual([]);
+    expect(decoder._nextQueueStartFrame).toBe(-1);
+    expect(decoder._nextQueueAudio).toBeNull();
+  });
+
+  it("still installs the background decode when the sync path has NOT advanced", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    decoder._currentBlockIndex = 5;
+    decoder._cumulativeFrameCount = 8;
+    decoder._prefetchBlockIndex = 6;
+    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
+
+    vi.spyOn(decoder, "_decodeBlock").mockReturnValue(
+      Promise.resolve(makeBlockResult(8)) as any,
+    );
+
+    await decoder._decodeNextBlockInBackground();
+
+    // Sync path untouched — the result is valid and must be installed,
+    // labeled with the current cumulative count (the start of block 6).
+    expect(decoder._nextQueue.length).toBe(8);
+    expect(decoder._nextQueueStartFrame).toBe(8);
+  });
+
+  it("discards a stale older decode instead of clobbering a newer valid one", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    decoder._currentBlockIndex = 5;
+    decoder._cumulativeFrameCount = 8;
+    decoder._prefetchBlockIndex = 6;
+    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
+
+    // Older decode (block 6) hangs...
+    let resolveOld!: (v: unknown) => void;
+    const oldPending = new Promise((res) => {
+      resolveOld = res;
+    });
+    const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
+    decodeSpy.mockReturnValueOnce(oldPending as any);
+
+    const oldBg = decoder._decodeNextBlockInBackground();
+    // Flush: the old decode passes the post-fetch fence and starts decoding
+    // (see the sibling test for why one microtask flush is deterministic).
+    await Promise.resolve();
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+
+    // Sync path advances; the pipeline re-points at block 7 and a NEWER
+    // background decode launches and completes.
+    decoder._currentBlockIndex = 6;
+    decoder._cumulativeFrameCount = 16;
+    decoder._prefetchBlockIndex = 7;
+    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([7]));
+    decodeSpy.mockReturnValueOnce(Promise.resolve(makeBlockResult(8)) as any);
+    await decoder._decodeNextBlockInBackground();
+
+    // Newer result is correctly installed, labeled at frame 16.
+    expect(decoder._nextQueue.length).toBe(8);
+    expect(decoder._nextQueueStartFrame).toBe(16);
+
+    // The stale older decode finally completes — it must not clobber the
+    // newer queue with block-6 pixels labeled as frame 16.
+    resolveOld(makeBlockResult(8));
+    await oldBg;
+
+    expect(decoder._nextQueue.length).toBe(8);
+    expect(decoder._nextQueueStartFrame).toBe(16);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Background-decode deduplication — the root cause of the GOP loop
+// ═══════════════════════════════════════════════════════════════════════
+//
+// `watch.ts::showFrame` calls `refreshPrefetch()` on EVERY rendered frame,
+// and `_ensurePrefetchPipeline` used to end with an unconditional
+// `_decodeNextBlockInBackground()`. The decode worker is single-threaded and
+// `decode_frame_block` is synchronous inside it, so at the default 500-frame
+// GOP one GOP of playback posted ~500 full-GOP decode jobs for the SAME block
+// into a queue that drains a few per second. The worker fell permanently
+// behind, every job allocated a whole GOP of RGBA (128 MB at 320×200), and
+// stale results kept landing — which is what made the second GOP replay.
+
+/** Flush all pending microtasks (and the macrotask queue). The prefetch fill
+ *  wraps `fetchFrameBlock` in a `.then`, so the background decode needs more
+ *  than a single microtask tick to reach its `_decodeBlock` call. */
+function flush(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+describe("background-decode deduplication", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("launches only one decode when refreshPrefetch is called once per frame", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    // Playback sits inside block 0; its 8 frames are queued.
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+
+    // The decode never settles, so every call sees an in-flight decode.
+    const decodeSpy = vi
+      .spyOn(decoder, "_decodeBlock")
+      .mockReturnValue(new Promise(() => {}) as any);
+
+    // One `refreshPrefetch()` per rendered frame, as watch.ts does.
+    for (let i = 0; i < 50; i++) decoder.refreshPrefetch();
+    await flush();
+
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not relaunch a decode when _nextQueue already holds the next block", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+    // Block 1 is already decoded and waiting to be swapped in.
+    decoder._nextQueue = [new Uint8Array(4), new Uint8Array(4)];
+    decoder._nextQueueStartFrame = 8;
+
+    const decodeSpy = vi
+      .spyOn(decoder, "_decodeBlock")
+      .mockReturnValue(new Promise(() => {}) as any);
+
+    decoder.refreshPrefetch();
+    await flush();
+
+    expect(decodeSpy).not.toHaveBeenCalled();
+  });
+
+  it("launches a new decode once the current block advances", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+
+    const decodeSpy = vi
+      .spyOn(decoder, "_decodeBlock")
+      .mockReturnValue(new Promise(() => {}) as any);
+
+    decoder.refreshPrefetch();
+    await flush();
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+
+    // The sync path advances to block 1 — block 2 is now the one to pre-decode.
+    decoder._currentBlockIndex = 1;
+    decoder._cumulativeFrameCount = 16;
+    decoder.refreshPrefetch();
+    await flush();
+
+    expect(decodeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries after a failed decode instead of wedging the pipeline", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+
+    const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
+    decodeSpy.mockRejectedValueOnce(new Error("worker died"));
+    decodeSpy.mockReturnValue(new Promise(() => {}) as any);
+
+    decoder.refreshPrefetch();
+    await flush();
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+
+    // The in-flight marker must have been released by the failure.
+    decoder.refreshPrefetch();
+    await flush();
+
+    expect(decodeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not let a stale failing decode clear state seeded after it started", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    decoder._currentBlockIndex = 5;
+    decoder._cumulativeFrameCount = 8;
+    decoder._prefetchBlockIndex = 6;
+    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
+
+    // The block-6 decode hangs until we reject it.
+    let rejectOld!: (e: unknown) => void;
+    const oldPending = new Promise((_res, rej) => {
+      rejectOld = rej;
+    });
+    vi.spyOn(decoder, "_decodeBlock").mockReturnValueOnce(oldPending as any);
+
+    const oldBg = decoder._decodeNextBlockInBackground();
+    await Promise.resolve();
+
+    // The sync path advances past block 6 and the pipeline re-points at
+    // block 7, whose decode has already landed.
+    decoder._currentBlockIndex = 6;
+    decoder._cumulativeFrameCount = 16;
+    decoder._prefetchBlockIndex = 7;
+    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([7]));
+    decoder._nextQueue = [new Uint8Array(4), new Uint8Array(4)];
+    decoder._nextQueueStartFrame = 16;
+
+    // The stale block-6 decode now fails. Its cleanup must not touch state
+    // that belongs to block 7 — otherwise the seek/advance path is forced
+    // into a redundant synchronous fetch + decode.
+    rejectOld(new Error("worker died"));
+    await oldBg;
+
+    expect(decoder._nextQueue.length).toBe(2);
+    expect(decoder._nextQueueStartFrame).toBe(16);
+    expect(decoder._prefetchBlockIndex).toBe(7);
+    expect(decoder._prefetchBlockBytes).not.toBeNull();
+  });
+
+  it("clears the in-flight marker on resetStreamingState", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+
+    const decodeSpy = vi
+      .spyOn(decoder, "_decodeBlock")
+      .mockReturnValue(new Promise(() => {}) as any);
+
+    decoder.refreshPrefetch();
+    await flush();
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+
+    // A seek resets streaming state; the pipeline must be able to restart
+    // even though the pre-seek decode is still in flight.
+    decoder.resetStreamingState();
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+    decoder.refreshPrefetch();
+    await flush();
+
+    expect(decodeSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Sequential playback across GOP boundaries — the reported symptom
+// ═══════════════════════════════════════════════════════════════════════
+//
+// Drives `decodeFrame` frame by frame exactly as `watch.ts::showFrame` does
+// (decode, then `refreshPrefetch()`), across several GOPs, with a decode slow
+// enough that background jobs land after playback has moved on. The reported
+// bug was that the first GOP played correctly and the second then repeated
+// forever, so this asserts every frame comes from the block it belongs to.
+
+describe("sequential playback across GOP boundaries", () => {
+  const FRAMES_PER_GOP = 8;
+  const FRAME_SIZE = 4;
+  const GOPS = 5;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("never replays a GOP while playing straight through", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    // Decode is slow relative to the frame loop, so background jobs settle
+    // after playback has already advanced — the window the bug lived in.
+    vi.spyOn(decoder, "_decodeBlock").mockImplementation(async (bytes: any) => {
+      const blockIndex = bytes[0];
+      await new Promise((r) => setTimeout(r, 2));
+      const result = makeBlockResult(FRAMES_PER_GOP, FRAME_SIZE);
+      // Stamp every frame with the block it came from.
+      const payload = result.allPixels.subarray(8);
+      for (let i = 0; i < FRAMES_PER_GOP; i++) payload[i * FRAME_SIZE] = blockIndex;
+      return result;
+    });
+
+    const seen: number[] = [];
+    for (let frame = 0; frame < FRAMES_PER_GOP * GOPS; frame++) {
+      const pixels = await decoder.decodeFrameStreaming(frame);
+      seen.push(pixels[0]);
+      // watch.ts calls this after every rendered frame.
+      decoder.refreshPrefetch();
+    }
+
+    // Frame N must come from block floor(N / FRAMES_PER_GOP).
+    const expected = Array.from(
+      { length: FRAMES_PER_GOP * GOPS },
+      (_, i) => Math.floor(i / FRAMES_PER_GOP),
+    );
+    expect(seen).toEqual(expected);
+  });
+
+  it("decode count scales with GOPs, not with frames", async () => {
+    const { decoder } = createStreamingDecoder();
+
+    const decodeSpy = vi
+      .spyOn(decoder, "_decodeBlock")
+      .mockImplementation(async (bytes: any) => {
+        const blockIndex = bytes[0];
+        await new Promise((r) => setTimeout(r, 2));
+        const result = makeBlockResult(FRAMES_PER_GOP, FRAME_SIZE);
+        const payload = result.allPixels.subarray(8);
+        for (let i = 0; i < FRAMES_PER_GOP; i++) payload[i * FRAME_SIZE] = blockIndex;
+        return result;
+      });
+
+    for (let frame = 0; frame < FRAMES_PER_GOP * GOPS; frame++) {
+      await decoder.decodeFrameStreaming(frame);
+      decoder.refreshPrefetch();
+    }
+
+    // 40 frames touch 5 blocks (plus one pre-decoded past the end). Without
+    // the dedup guard the frame loop posted one decode per *frame*, so this
+    // was ~40. The 2× allowance is the sync path racing a background decode
+    // that has not finished: this test drives frames with no pacing, so the
+    // 2 ms decode always loses. Under real playback a GOP lasts seconds and
+    // the background decode wins, giving one decode per block.
+    const frames = FRAMES_PER_GOP * GOPS;
+    expect(decodeSpy.mock.calls.length).toBeLessThanOrEqual(2 * (GOPS + 1));
+    expect(decodeSpy.mock.calls.length).toBeLessThan(frames);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Decoded-GOP memory (ROADMAP )
+// ═══════════════════════════════════════════════════════════════════════
+//
+// `decode_frame_block` returns a whole GOP of RGBA, and the player holds two
+// such queues (`_frameQueue` + `_nextQueue`). At the default 500-frame GOP
+// that is ~128 MB per queue at 320×200 and ~614 MB at 640×480. Two bounded
+// measures short of 's cross-language redesign: don't copy the payload
+// a second time, and refuse the decode-ahead queue when a GOP is too large.
+
+describe("decoded-GOP memory", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  describe("decodedQueueBytes", () => {
+    it("is 0 with no frames queued", () => {
+      const { decoder } = createStreamingDecoder();
+      expect(decoder.decodedQueueBytes).toBe(0);
+    });
+
+    it("counts both the active and the decode-ahead queue", () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._frameQueue = [new Uint8Array(100), new Uint8Array(100)];
+      decoder._nextQueue = [new Uint8Array(50)];
+      expect(decoder.decodedQueueBytes).toBe(250);
+    });
+  });
+
+  describe("background-decode counters", () => {
+    it("reports one launch and the rest skipped across a GOP of frames", async () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._currentBlockIndex = 0;
+      decoder._cumulativeFrameCount = 8;
+      vi.spyOn(decoder, "_decodeBlock").mockReturnValue(new Promise(() => {}) as any);
+
+      for (let i = 0; i < 50; i++) decoder.refreshPrefetch();
+      await flush();
+
+      // Diagnostic for the GOP-loop class of bug: on the unfixed code the
+      // launch count climbed once per rendered frame.
+      expect(decoder.backgroundDecodesLaunched).toBe(1);
+      expect(decoder.backgroundDecodesSkipped).toBe(49);
+    });
+  });
+
+  describe("payload retention", () => {
+    it("pushBlockFrames does not copy the pixel payload", () => {
+      const { decoder } = createStreamingDecoder();
+      const result = makeBlockResult(4, 16);
+
+      decoder.pushBlockFrames(result.allPixels, null, 320, 200);
+
+      // Frames must be views into the decoded block, not fresh copies —
+      // copying doubles peak memory for a whole GOP of RGBA.
+      expect(decoder._frameQueue).toHaveLength(4);
+      for (const frame of decoder._frameQueue) {
+        expect(frame.buffer).toBe(result.allPixels.buffer);
+      }
+    });
+
+    it("the background decode does not copy the pixel payload", async () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._currentBlockIndex = 5;
+      decoder._cumulativeFrameCount = 8;
+      decoder._prefetchBlockIndex = 6;
+      decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
+
+      const result = makeBlockResult(4, 16);
+      vi.spyOn(decoder, "_decodeBlock").mockResolvedValue(result as any);
+
+      await decoder._decodeNextBlockInBackground();
+
+      expect(decoder._nextQueue).toHaveLength(4);
+      for (const frame of decoder._nextQueue) {
+        expect(frame.buffer).toBe(result.allPixels.buffer);
+      }
+    });
+
+    it("keeps frame pixels intact when read back out of the queue", () => {
+      const { decoder } = createStreamingDecoder();
+      const frameSize = 4;
+      const result = makeBlockResult(3, frameSize);
+      // Tag each frame so a mis-sliced view is visible.
+      const payload = result.allPixels.subarray(8);
+      for (let i = 0; i < 3; i++) payload[i * frameSize] = 0xa0 + i;
+
+      decoder.pushBlockFrames(result.allPixels, null, 320, 200);
+
+      expect(decoder._frameQueue[0][0]).toBe(0xa0);
+      expect(decoder._frameQueue[1][0]).toBe(0xa1);
+      expect(decoder._frameQueue[2][0]).toBe(0xa2);
+      expect(decoder._frameQueue[0]).toHaveLength(frameSize);
+    });
+  });
+
+  describe("decode-ahead ceiling", () => {
+    it("skips the decode-ahead queue when a GOP exceeds the byte ceiling", async () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._currentBlockIndex = 0;
+      decoder._cumulativeFrameCount = 8;
+      // A GOP whose decoded size is over the ceiling: holding two of these
+      // is what makes a 640×480/500-frame file unplayable in a tab.
+      decoder._currentGopDecodedBytes = Decoder.DECODED_LOOKAHEAD_MAX_BYTES + 1;
+
+      const decodeSpy = vi
+        .spyOn(decoder, "_decodeBlock")
+        .mockReturnValue(new Promise(() => {}) as any);
+
+      decoder.refreshPrefetch();
+      await flush();
+
+      expect(decodeSpy).not.toHaveBeenCalled();
+    });
+
+    it("still pre-decodes a GOP within the ceiling", async () => {
+      const { decoder } = createStreamingDecoder();
+      decoder._currentBlockIndex = 0;
+      decoder._cumulativeFrameCount = 8;
+      decoder._currentGopDecodedBytes = 1024;
+
+      const decodeSpy = vi
+        .spyOn(decoder, "_decodeBlock")
+        .mockReturnValue(new Promise(() => {}) as any);
+
+      decoder.refreshPrefetch();
+      await flush();
+
+      expect(decodeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("records the decoded size of the current GOP", () => {
+      const { decoder } = createStreamingDecoder();
+      const result = makeBlockResult(4, 16);
+
+      decoder.pushBlockFrames(result.allPixels, null, 320, 200);
+
+      expect(decoder._currentGopDecodedBytes).toBe(4 * 16);
+    });
+
+    it("still fetches ahead when the decode-ahead queue is suppressed", async () => {
+      const { decoder, remote } = createStreamingDecoder();
+      decoder._currentBlockIndex = 0;
+      decoder._cumulativeFrameCount = 8;
+      decoder._currentGopDecodedBytes = Decoder.DECODED_LOOKAHEAD_MAX_BYTES + 1;
+
+      decoder.refreshPrefetch();
+      await flush();
+
+      // The byte cache must keep working — only the decode is skipped, so
+      // the sync path at the GOP boundary still hits warm bytes.
+      expect(remote.fetchFrameBlock).toHaveBeenCalled();
+    });
+  });
+});

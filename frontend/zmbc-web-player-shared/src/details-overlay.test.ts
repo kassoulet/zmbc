@@ -52,6 +52,9 @@ function makeData(overrides?: Partial<DetailsOverlayData>): DetailsOverlayData {
     gopCacheSize: 0,
     gopCacheBytes: 0,
     prefetchQueueLen: 0,
+    decodedQueueBytes: 0,
+    bgDecodesLaunched: 0,
+    bgDecodesSkipped: 0,
     bandwidthEstimate: 0,
     ...overrides,
   };
@@ -249,6 +252,19 @@ describe("Cache section", () => {
     const html = buildDetailsOverlayHTML(makeData({ nextQueueLen: 0 }));
     expect(html).toContain("0");
     expect(html).not.toContain("ready");
+  });
+
+  it("shows decoded-RGBA residency in MB", () => {
+    const html = buildDetailsOverlayHTML(makeData({ decodedQueueBytes: 128 * 1024 * 1024 }));
+    expect(html).toContain("128.0 MB");
+  });
+
+  it("shows pre-decode job counts", () => {
+    const html = buildDetailsOverlayHTML(
+      makeData({ bgDecodesLaunched: 3, bgDecodesSkipped: 1497 }),
+    );
+    expect(html).toContain("3 run");
+    expect(html).toContain("1497 deduped");
   });
 
   it("shows '✓ hit' for frame cache when cacheHit is true", () => {

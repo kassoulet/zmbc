@@ -599,6 +599,9 @@ export class Player {
       gopCacheSize: this.decoder.gopCacheSize,
       gopCacheBytes: this.decoder.gopCacheBytes,
       prefetchQueueLen: this.decoder.prefetchQueueLength,
+      decodedQueueBytes: this.decoder.decodedQueueBytes,
+      bgDecodesLaunched: this.decoder.backgroundDecodesLaunched,
+      bgDecodesSkipped: this.decoder.backgroundDecodesSkipped,
       bandwidthEstimate: 0,
     });
   }

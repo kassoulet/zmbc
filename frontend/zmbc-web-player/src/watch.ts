@@ -364,6 +364,21 @@ class WatchApp {
         if (this._previewTimer) clearTimeout(this._previewTimer);
         this._previewTimer = setTimeout(async () => {
           if (!this.header || !pctx) return;
+          // The streaming decoder's state machine is NOT re-entrant, and this
+          // fallback shares `this.decoder` with playback/seek (`showFrame`).
+          // Two guards close BOTH directions of the race:
+          //   1. If a playback/seek decode is already in flight, skip the
+          //      hover preview — the next `mousemove` re-arms the timer.
+          //   2. Claim `_decodingFrame` for the duration of this preview
+          //      decode (cleared in `finally`) so the play loop's own
+          //      `_decodingFrame` guard also skips — otherwise a rAF tick
+          //      inside this (long, streaming far-seek) decode would start a
+          //      concurrent showFrame on the same decoder. Same bug class as
+          //      the thumbnail-grid race; the grid path above is the primary
+          //      one, this fallback only runs while the grid is still
+          //      generating or failed.
+          if (this._decodingFrame) return;
+          this._decodingFrame = true;
           try {
             const dec = await this.decoder.decodeFrameAt(frame);
             if (!this._previewTimer) return;
@@ -386,6 +401,8 @@ class WatchApp {
             pctx.drawImage(tempC, 0, 0, previewW, previewH);
           } catch {
             // Ignore decode errors.
+          } finally {
+            this._decodingFrame = false;
           }
         }, 40);
       });
@@ -522,6 +539,9 @@ class WatchApp {
       gopCacheSize: this.decoder.gopCacheSize,
       gopCacheBytes: this.decoder.gopCacheBytes,
       prefetchQueueLen: this.decoder.prefetchQueueLength,
+      decodedQueueBytes: this.decoder.decodedQueueBytes,
+      bgDecodesLaunched: this.decoder.backgroundDecodesLaunched,
+      bgDecodesSkipped: this.decoder.backgroundDecodesSkipped,
       bandwidthEstimate: this.decoder.bandwidthEstimate,
     });
 
