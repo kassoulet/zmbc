@@ -137,7 +137,7 @@ fn sweep_deletes_stale_zmbc_file_in_tmp() {
         fake.display()
     );
 
-    // Run the binary. `pack --help` exits 0 without touching
+    // Run the binary. `encode --help` exits 0 without touching
     // ffmpeg/ffprobe or wait status checks; the sweep runs at the
     // very start of `fn main()`, BEFORE any subcommand dispatch, so
     // the bogus-or-clean invocation both trigger the sweep.
@@ -147,18 +147,18 @@ fn sweep_deletes_stale_zmbc_file_in_tmp() {
     // [package].name.
     let bin = env!("CARGO_BIN_EXE_zmbc-encoder");
     eprintln!(
-        "[sweep-e2e] seeded fake at {} ({}); spawning {bin} pack --help",
+        "[sweep-e2e] seeded fake at {} ({}); spawning {bin} encode --help",
         fake.display(),
         stale_age_human(stale),
     );
     let run_status = Command::new(bin)
-        .arg("pack")
+        .arg("encode")
         .arg("--help")
         .stdin(std::process::Stdio::null())
         .status()
         .expect("[sweep-e2e] spawn zmbc-encoder binary");
 
-    // The exit code isn't informative — `pack --help` exits 0;
+    // The exit code isn't informative — `encode --help` exits 0;
     // either way the sweep has run inside `fn main()`.
     eprintln!(
         "[sweep-e2e] binary exit status: {} ({})",
@@ -231,7 +231,7 @@ fn sweep_deletes_stale_zmbc_directory_in_tmp() {
 
     let bin = env!("CARGO_BIN_EXE_zmbc-encoder");
     let _ = Command::new(bin)
-        .arg("pack")
+        .arg("encode")
         .arg("--help")
         .stdin(std::process::Stdio::null())
         .status()

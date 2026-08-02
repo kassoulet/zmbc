@@ -661,7 +661,7 @@ fn run_encoder_pack(
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
-        .args(["pack", "--from-video"])
+        .args(["encode", "--from-video"])
         .arg(clipped)
         .args(["-o"])
         .arg(out);

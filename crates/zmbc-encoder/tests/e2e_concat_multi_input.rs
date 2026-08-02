@@ -208,10 +208,11 @@ fn zmbc_frame_count(zmbc: &Path) -> u32 {
 
 // ── Encoder invocation ─────────────────────────────────────────────────
 
-/// Run `cargo run --bin zmbc-encoder pack --from-video a b … -o out -m 0`
-/// from the workspace root. When `expected_failure_in_stderr` is
-/// `Some(needle)`, asserts the binary exits non-zero AND its stderr
-/// contains `needle`. When `None`, asserts exit success.
+/// Run `cargo run --bin zmbc-encoder encode --from-video a b … -o out
+/// --concat` from the workspace root. When
+/// `expected_failure_in_stderr` is `Some(needle)`, asserts the binary
+/// exits non-zero AND its stderr contains `needle`. When `None`,
+/// asserts exit success.
 fn run_encoder_concat(
     inputs: &[&Path],
     out: &Path,
@@ -220,7 +221,8 @@ fn run_encoder_concat(
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
-        .arg("pack");
+        .arg("encode")
+        .arg("--concat");
     for input in inputs {
         cmd.arg("--from-video").arg(input);
     }
@@ -355,7 +357,8 @@ fn e2e_concat_loose_concat_rescales_to_first_input_dimensions() {
     let mut cmd = std::process::Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
-        .arg("pack")
+        .arg("encode")
+        .arg("--concat")
         .arg("--from-video")
         .arg(&clip_a)
         .arg("--from-video")
@@ -440,7 +443,8 @@ fn e2e_concat_multi_res_keeps_per_input_dimensions() {
     let mut cmd = std::process::Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
-        .arg("pack")
+        .arg("encode")
+        .arg("--concat")
         .arg("--from-video")
         .arg(&clip_a)
         .arg("--from-video")
@@ -535,7 +539,8 @@ fn e2e_concat_multi_res_and_loose_concat_together() {
     let mut cmd = std::process::Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
-        .arg("pack")
+        .arg("encode")
+        .arg("--concat")
         .arg("--from-video")
         .arg(&clip_a)
         .arg("--from-video")
@@ -658,7 +663,7 @@ fn e2e_pack_bare_report_into_folder_output() {
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
-        .arg("pack")
+        .arg("encode")
         .arg("--from-video")
         .arg(&clip)
         .arg("-o")
@@ -671,7 +676,7 @@ fn e2e_pack_bare_report_into_folder_output() {
     let output = cmd.output().expect("spawn cargo run --bin zmbc-encoder");
     assert!(
         output.status.success(),
-        "zmbc-encoder pack -o <dir>/ --report failed (status={}):\nStderr:\n{}",
+        "zmbc-encoder encode -o <dir>/ --report failed (status={}):\nStderr:\n{}",
         output.status,
         String::from_utf8_lossy(&output.stderr),
     );
@@ -716,21 +721,22 @@ fn e2e_pack_bare_report_into_folder_output() {
     );
 }
 
-/// `--batch` mode with a bare-list `--from-video a b` (single flag,
+/// `--no-concat` mode with a bare-list `--from-video a b` (single flag,
 /// multiple values — the shell-expanded-glob form) writes **one output
 /// per input** inside the `--output` directory instead of concatenating:
-/// `-o <dir>/ --from-video a b --batch` → `<dir>/a.zmbc` + `<dir>/b.zmbc`,
-/// each carrying its own source frame count (not the sum).
+/// `-o <dir>/ --from-video a b --no-concat` → `<dir>/a.zmbc` +
+/// `<dir>/b.zmbc`, each carrying its own source frame count (not the
+/// sum). `--no-concat` is the forced form of the default auto mode.
 ///
 /// Exercises two things at once:
 ///   1. The `num_args = 1..` `--from-video` form, so a shell-expanded
-///      glob (`pack --from-video *.avi …`) parses without an
+///      glob (`encode --from-video *.avi …`) parses without an
 ///      "unexpected argument" error.
-///   2. The `--batch` dispatch branch: each input is a single-input
+///   2. The `--no-concat` dispatch branch: each input is a single-input
 ///      encode (no concat uniformity checks), so mismatched inputs
 ///      encode independently.
 #[test]
-fn e2e_batch_mode_bare_list_one_output_per_input() {
+fn e2e_no_concat_bare_list_one_output_per_input() {
     if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
         eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
         return;
@@ -755,7 +761,7 @@ fn e2e_batch_mode_bare_list_one_output_per_input() {
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
-        .arg("pack")
+        .arg("encode")
         .arg("--from-video")
         .arg(&clip_a)
         .arg(&clip_b)
@@ -764,12 +770,12 @@ fn e2e_batch_mode_bare_list_one_output_per_input() {
         .arg("--mode")
         .arg("zlib")
         .arg("--no-audio")
-        .arg("--batch");
+        .arg("--no-concat");
     cmd.stdin(std::process::Stdio::null());
     let output = cmd.output().expect("spawn cargo run --bin zmbc-encoder");
     assert!(
         output.status.success(),
-        "zmbc-encoder pack --from-video a b -o <dir>/ --batch failed (status={}):\nStderr:\n{}",
+        "zmbc-encoder encode --from-video a b -o <dir>/ --no-concat failed (status={}):\nStderr:\n{}",
         output.status,
         String::from_utf8_lossy(&output.stderr),
     );
@@ -809,6 +815,100 @@ fn e2e_batch_mode_bare_list_one_output_per_input() {
         n_a,
         zmbc_b.display(),
         n_b,
+    );
+}
+
+/// Default **auto** mode with a `prefix_NNN` sequence: a bare glob of
+/// `astral_001.avi astral_002.avi astral_003.avi solo.avi -o <dir>/`
+/// (no `--concat`/`--no-concat`) must detect the sequence and concat it
+/// into `<dir>/astral.zmbc` (summed frame count) while the unrelated
+/// `solo.avi` encodes independently into `<dir>/solo.zmbc` — the
+/// flagship UX of the `encode` redesign.
+#[test]
+fn e2e_auto_mode_detects_sequence_and_encodes_solos() {
+    if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
+        eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
+        return;
+    }
+
+    let tmp = TestTempDir::new("e2e_auto_seq");
+    let out_dir = tmp.path().join("encoded");
+    let out_dir_slash = format!("{}/", out_dir.display());
+
+    // Three `astral_00N` sequence members + one unrelated solo, all in
+    // the same directory (the shell-glob shape from the real workflow).
+    let seq_files: Vec<std::path::PathBuf> = ["astral_001.avi", "astral_002.avi", "astral_003.avi"]
+        .iter()
+        .map(|n| tmp.path().join(n))
+        .collect();
+    let solo = tmp.path().join("solo.avi");
+    for f in &seq_files {
+        generate_test_clip(f, 64, 48, 30, 1, "rgb24", 1.0);
+    }
+    generate_test_clip(&solo, 64, 48, 30, 1, "rgb24", 1.0);
+
+    let mut total_seq = 0u32;
+    for f in &seq_files {
+        total_seq += clip_frame_count(f);
+    }
+    let n_solo = clip_frame_count(&solo);
+    assert!(total_seq > 0 && n_solo > 0, "ffmpeg produced empty clips");
+
+    // Bare glob: ONE --from-video flag carrying all four values, no
+    // concat/no-concat flag → auto mode.
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .arg("encode")
+        .arg("--from-video");
+    for f in &seq_files {
+        cmd.arg(f);
+    }
+    cmd.arg(&solo)
+        .arg("-o")
+        .arg(&out_dir_slash)
+        .arg("--mode")
+        .arg("zlib")
+        .arg("--no-audio");
+    cmd.stdin(std::process::Stdio::null());
+    let output = cmd.output().expect("spawn cargo run --bin zmbc-encoder");
+    assert!(
+        output.status.success(),
+        "zmbc-encoder encode auto mode failed (status={}):\nStderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    // Sequence → <dir>/astral.zmbc with the SUMMED frame count.
+    let seq_zmbc = out_dir.join("astral.zmbc");
+    assert!(
+        seq_zmbc.exists(),
+        "detected sequence should concat into astral.zmbc: {}",
+        seq_zmbc.display()
+    );
+    assert_eq!(
+        zmbc_frame_count(&seq_zmbc),
+        total_seq,
+        "astral.zmbc frame_count={} != {total_seq} (sum of the sequence)",
+        zmbc_frame_count(&seq_zmbc)
+    );
+
+    // Solo → <dir>/solo.zmbc with its own frame count (NOT the sum).
+    let solo_zmbc = out_dir.join("solo.zmbc");
+    assert!(
+        solo_zmbc.exists(),
+        "unrelated file should encode independently: {}",
+        solo_zmbc.display()
+    );
+    assert_eq!(
+        zmbc_frame_count(&solo_zmbc),
+        n_solo,
+        "solo.zmbc frame_count should be the solo's own ({n_solo})"
+    );
+
+    eprintln!(
+        "[e2e-auto-seq] PASS: {total_seq} frames (astral 3-file seq) → astral.zmbc; \
+         {n_solo} frames → solo.zmbc"
     );
 }
 

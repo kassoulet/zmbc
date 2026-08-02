@@ -338,7 +338,7 @@ fn build_audio_zmbc(dir: &Path, frames_per_gop: &[usize]) -> (PathBuf, u32, u16,
 fn run_pack_from_zmbc(source: &Path, output: &Path, extra_args: &[&str]) -> (bool, String, String) {
     let bin = env!("CARGO_BIN_EXE_zmbc-encoder");
     let mut cmd = Command::new(bin);
-    cmd.args(["pack", "--from-zmbc"]);
+    cmd.args(["encode", "--from-zmbc"]);
     cmd.arg(source);
     cmd.arg("-o").arg(output);
     for arg in extra_args {
@@ -347,7 +347,7 @@ fn run_pack_from_zmbc(source: &Path, output: &Path, extra_args: &[&str]) -> (boo
     cmd.stdin(std::process::Stdio::null());
     let result = cmd
         .output()
-        .unwrap_or_else(|e| panic!("spawn zmbc-encoder pack --from-zmbc: {e}"));
+        .unwrap_or_else(|e| panic!("spawn zmbc-encoder encode --from-zmbc: {e}"));
     let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
     (result.status.success(), stdout, stderr)

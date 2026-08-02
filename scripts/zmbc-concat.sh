@@ -10,7 +10,7 @@
 #     audio_codec | audio_sample_rate | audio_channels
 #
 # Sub-batches with ≥2 members are passed as `--from-video a b …`
-# to `zmbc-encoder pack -o <output[-spec]>.zmbc`.
+# to `zmbc-encoder encode --concat -o <output[-spec]>.zmbc`.
 # Pass `--zlib` for zlib compression; default is zstd.
 # Sub-batches of size 1 are SKIPPED — a single-input concat is
 # byte-identical to a single-input encode and writing
@@ -277,7 +277,7 @@ for family in $FAMILIES; do
         done
         echo "          → $out"
 
-        cmd=( "$CARGO" run --release --quiet --bin zmbc-encoder -- pack )
+        cmd=( "$CARGO" run --release --quiet --bin zmbc-encoder -- encode --concat )
     if [[ $USE_ZLIB -eq 1 ]]; then
         cmd+=( --mode zlib )
     fi

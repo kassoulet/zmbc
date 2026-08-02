@@ -105,7 +105,7 @@ fn main() {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Pack {
+        Commands::Encode {
             from_video,
             from_zmbc,
             input,
@@ -132,7 +132,8 @@ fn main() {
             multi_res,
             force_integer_zoom,
             no_per_gop_pal8_detect,
-            batch,
+            concat,
+            no_concat,
             meta,
         } => match crate::pack::run_encode_dispatch(
             &from_video,
@@ -172,7 +173,8 @@ fn main() {
                     std::process::exit(1);
                 }
             },
-            batch,
+            concat,
+            no_concat,
         ) {
             Ok(()) => {}
             Err(e) => {

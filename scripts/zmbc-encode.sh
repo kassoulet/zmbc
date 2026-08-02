@@ -680,14 +680,22 @@ encode_group() {
         compression_flag=(--mode zlib)
     fi
 
+    # Multi-input buckets are explicit concatenations (each group is
+    # one .zmbc with N GOPs), so force --concat; the default auto mode
+    # would otherwise treat non-prefix files as independent encodes.
+    local concat_flag=()
     local n=${#inputs[@]}
+    if (( n > 1 )); then
+        concat_flag=(--concat)
+    fi
     if (( n == 1 )); then
         echo "  mode $mode: 1 input → $output"
     else
         echo "  mode $mode: ${n} inputs → $output"
     fi
     # shellcheck disable=SC2086
-    if "$ENCODER" pack \
+    if "$ENCODER" encode \
+        "${concat_flag[@]}" \
         "${from_video_args[@]}" \
         -o "$output" \
         "${report_arg[@]}" \

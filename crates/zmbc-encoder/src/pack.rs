@@ -1,12 +1,12 @@
-//! `pack` subcommand dispatch + the `--input` mode encoder path.
+//! `encode` subcommand dispatch + the `--input` mode encoder path.
 //!
 //! Extracted from `zmbc-encoder/src/main.rs` during the REFACTOR.md
 //! Task #4 split (2026-07-20).
 //!
 //! Public (bin-target) entry surfaces:
 //! - [`run_encode_dispatch`] — the single entry point called from
-//!   `main()`. Routes `--from-video` to `streaming::run_encode_from_video`
-//!   and `--input` to [`run_encode_from_flat`].
+//!   `main()`. Routes `--from-video` (concat/no-concat/auto) and
+//!   `--input` to [`run_encode_from_flat`].
 //!
 //! Private (file-local) entry surfaces:
 //! - [`run_encode_from_flat`] — the surviving `--input` deep re-encode
@@ -149,12 +149,12 @@ use crate::streaming;
 
 // ── public entry points consumed from main() ───────────────────────────────
 
-/// CLI dispatcher for `pack` subcommand.
+/// CLI dispatcher for `encode` subcommand.
 ///
 /// See `zmbc-encoder/src/cli.rs` for the full clap arg types.
 /// Routing logic:
-/// - `from_video` non-empty → [`streaming::run_encode_from_video`]
-///   (the streaming `--from-video` path is the only one).
+/// - `from_video` non-empty → [`run_encode_from_video_dispatch`]
+///   (`--concat` / `--no-concat` / auto sequence detection).
 /// - `from_zmbc` Some → [`run_encode_from_zmbc`] (re-encode existing
 ///   `.zmbc` with new compression/audio codec).
 /// - `input` Some → [`run_encode_from_flat`] (the `--input`
@@ -189,7 +189,8 @@ pub(crate) fn run_encode_dispatch(
     force_integer_zoom: bool,
     per_gop_pal8_detect: bool,
     meta_pairs: &[(String, String)],
-    batch: bool,
+    concat: bool,
+    no_concat: bool,
 ) -> Result<(), String> {
     let audio_codec = parse_audio_codec(audio_codec_name)?;
     let emit_footer = !no_footer_index;
@@ -197,19 +198,20 @@ pub(crate) fn run_encode_dispatch(
     if from_video.is_empty() && from_zmbc.is_none() && input.is_none() {
         return Err("must supply --from-video, --from-zmbc, or --input".into());
     }
-    // --batch: encode each --from-video input into its own output file
-    // inside the --output directory instead of concatenating them.
-    if batch {
-        if loose_concat || multi_res {
-            eprintln!(
-                "[zmbc-encoder] note: --loose-concat/--multi-res have no effect with --batch \
-                 (each input encodes independently)"
-            );
-        }
-        return run_encode_batch_from_video(
+    if !from_video.is_empty() {
+        // --from-video: concat / no-concat / auto (sequence detection).
+        let mode = if no_concat {
+            ConcatMode::NoConcat
+        } else if concat {
+            ConcatMode::Concat
+        } else {
+            ConcatMode::Auto
+        };
+        return run_encode_from_video_dispatch(
             from_video,
             external_audio,
             output,
+            mode,
             compression,
             no_audio,
             emit_footer,
@@ -223,6 +225,8 @@ pub(crate) fn run_encode_dispatch(
             report_path,
             report_frames,
             per_gop_time_audio,
+            loose_concat,
+            multi_res,
             per_gop_pal8_detect,
             meta_pairs,
         );
@@ -258,35 +262,6 @@ pub(crate) fn run_encode_dispatch(
                 if emit_footer { ", footer index" } else { "" },
             );
         })
-    } else if !from_video.is_empty() {
-        if let Some(ea) = external_audio {
-            eprintln!(
-                "[zmbc-encoder] --external-audio {} will replace all per-video audio tracks",
-                ea
-            );
-        }
-        streaming::run_encode_from_video(
-            from_video,
-            external_audio,
-            &output,
-            compression,
-            no_audio,
-            emit_footer,
-            keyframe_interval,
-            force_pal8,
-            force_integer_zoom,
-            zstd_level,
-            zlib_level,
-            audio_codec,
-            opus_bitrate,
-            report_path.as_deref(),
-            report_frames,
-            per_gop_time_audio,
-            loose_concat,
-            multi_res,
-            per_gop_pal8_detect,
-            meta_pairs,
-        )
     } else if let Some(input_path) = input {
         if let Some(rp) = report_path.as_deref() {
             if !rp.is_empty() {
@@ -349,12 +324,178 @@ pub(crate) fn run_encode_dispatch(
     }
 }
 
-// ── `--batch` (one output per input) ───────────────────────────────────────
+// ── `--from-video` concat-mode dispatch ────────────────────────────────────
 
-/// Encode every `--from-video` input into its own output file inside the
-/// `--output` directory (`<dir>/<input-stem>.zmbc` each), instead of
-/// concatenating them into one file. This is the batch mode requested for
-/// `pack --from-video 'dir/*.avi' -o out/ --batch`: each input is a
+/// How multiple `--from-video` inputs are combined.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConcatMode {
+    /// Auto: detect `prefix_NNN.ext` sequences and concat each detected
+    /// group; unrelated files encode individually.
+    Auto,
+    /// Force concat: every input becomes one `.zmbc`.
+    Concat,
+    /// Force no concat: every input becomes its own `.zmbc`.
+    NoConcat,
+}
+
+/// Route a `--from-video` encode by [`ConcatMode`].
+#[allow(clippy::too_many_arguments)]
+fn run_encode_from_video_dispatch(
+    from_video: &[String],
+    external_audio: Option<&str>,
+    output: &str,
+    mode: ConcatMode,
+    compression: CompressionType,
+    no_audio: bool,
+    emit_footer: bool,
+    keyframe_interval: usize,
+    force_pal8: bool,
+    force_integer_zoom: bool,
+    zstd_level: i32,
+    zlib_level: i32,
+    audio_codec: AudioCodec,
+    opus_bitrate: u32,
+    report_path: Option<&str>,
+    report_frames: usize,
+    per_gop_time_audio: bool,
+    loose_concat: bool,
+    multi_res: bool,
+    per_gop_pal8_detect: bool,
+    meta_pairs: &[(String, String)],
+) -> Result<(), String> {
+    match mode {
+        ConcatMode::NoConcat => run_encode_no_concat(
+            from_video,
+            external_audio,
+            output,
+            compression,
+            no_audio,
+            emit_footer,
+            keyframe_interval,
+            force_pal8,
+            force_integer_zoom,
+            zstd_level,
+            zlib_level,
+            audio_codec,
+            opus_bitrate,
+            report_path,
+            report_frames,
+            per_gop_time_audio,
+            per_gop_pal8_detect,
+            meta_pairs,
+        ),
+        ConcatMode::Concat => {
+            // Force concat: one output for all inputs, named after the
+            // first input's stem (or the explicit -o file).
+            let output = resolve_output_path(output, from_video, None, None)?;
+            let report_path = match report_path {
+                Some("") => Some(derive_report_path(&output)),
+                other => other.map(str::to_owned),
+            };
+            if let Some(ea) = external_audio {
+                eprintln!(
+                    "[zmbc-encoder] --external-audio {} will replace all per-video audio tracks",
+                    ea
+                );
+            }
+            streaming::run_encode_from_video(
+                from_video,
+                external_audio,
+                &output,
+                compression,
+                no_audio,
+                emit_footer,
+                keyframe_interval,
+                force_pal8,
+                force_integer_zoom,
+                zstd_level,
+                zlib_level,
+                audio_codec,
+                opus_bitrate,
+                report_path.as_deref(),
+                report_frames,
+                per_gop_time_audio,
+                loose_concat,
+                multi_res,
+                per_gop_pal8_detect,
+                meta_pairs,
+            )
+        }
+        ConcatMode::Auto => {
+            let groups = detect_sequences(from_video);
+            if groups.len() <= 1 {
+                // Single logical unit: encode (or concat the detected
+                // sequence) into one output. A detected sequence is named
+                // by its prefix (astral_001..006 → astral.zmbc); a single
+                // unrelated file by its own stem.
+                let unit = groups.first().cloned().unwrap_or_default();
+                let stem = unit_output_stem(&unit);
+                let output = resolve_output_path_with_stem(output, &stem)?;
+                let report_path = match report_path {
+                    Some("") => Some(derive_report_path(&output)),
+                    other => other.map(str::to_owned),
+                };
+                if let Some(ea) = external_audio {
+                    eprintln!(
+                        "[zmbc-encoder] --external-audio {} will replace all per-video audio tracks",
+                        ea
+                    );
+                }
+                streaming::run_encode_from_video(
+                    &unit,
+                    external_audio,
+                    &output,
+                    compression,
+                    no_audio,
+                    emit_footer,
+                    keyframe_interval,
+                    force_pal8,
+                    force_integer_zoom,
+                    zstd_level,
+                    zlib_level,
+                    audio_codec,
+                    opus_bitrate,
+                    report_path.as_deref(),
+                    report_frames,
+                    per_gop_time_audio,
+                    loose_concat,
+                    multi_res,
+                    per_gop_pal8_detect,
+                    meta_pairs,
+                )
+            } else {
+                // Multiple independent units: one <dir>/<stem>.zmbc per
+                // unit (detected sequences concat within the unit).
+                run_encode_auto_groups(
+                    &groups,
+                    external_audio,
+                    output,
+                    compression,
+                    no_audio,
+                    emit_footer,
+                    keyframe_interval,
+                    force_pal8,
+                    force_integer_zoom,
+                    zstd_level,
+                    zlib_level,
+                    audio_codec,
+                    opus_bitrate,
+                    report_path,
+                    report_frames,
+                    per_gop_time_audio,
+                    loose_concat,
+                    multi_res,
+                    per_gop_pal8_detect,
+                    meta_pairs,
+                )
+            }
+        }
+    }
+}
+
+/// `--no-concat`: encode every input into its own output file inside the
+/// `--output` directory (`<dir>/<input-stem>.zmbc` each), even detected
+/// sequences whose members would otherwise concat. Each input is a
 /// single-input encode, so a mixed-resolution/framerate set encodes
 /// independently (no concat uniformity checks apply).
 ///
@@ -362,7 +503,7 @@ pub(crate) fn run_encode_dispatch(
 /// input; an explicit `--report PATH` is rejected because a single path
 /// cannot hold N reports.
 #[allow(clippy::too_many_arguments)]
-fn run_encode_batch_from_video(
+fn run_encode_no_concat(
     from_video: &[String],
     external_audio: Option<&str>,
     output: &str,
@@ -384,20 +525,21 @@ fn run_encode_batch_from_video(
 ) -> Result<(), String> {
     if from_video.is_empty() {
         // The dispatch's no-input check fires only when ALL sources are
-        // empty, so a `--batch --from-zmbc x` / `--batch --input x` would
-        // otherwise reach here with an empty list and silently do nothing.
-        return Err("--batch requires --from-video inputs".into());
+        // empty, so a `--no-concat --from-zmbc x` / `--no-concat --input x`
+        // would otherwise reach here with an empty list and silently do
+        // nothing.
+        return Err("--no-concat requires --from-video inputs".into());
     }
     if !output_is_directory(output) {
         return Err(format!(
-            "--batch requires --output to be a directory (existing directory or trailing '/'); \
+            "--no-concat requires --output to be a directory (existing directory or trailing '/'); \
              got '{output}'"
         ));
     }
     if let Some(rp) = report_path {
         if !rp.is_empty() {
             return Err(format!(
-                "--batch with --report {rp}: an explicit report path cannot hold N reports; \
+                "--no-concat with --report {rp}: an explicit report path cannot hold N reports; \
                  use bare --report to write one <dir>/<input-stem>.html per input"
             ));
         }
@@ -444,6 +586,145 @@ fn run_encode_batch_from_video(
     Ok(())
 }
 
+/// Auto mode with multiple independent units: encode each detected
+/// sequence (≥2 members) into `<dir>/<prefix>.zmbc`, and each unrelated
+/// file into `<dir>/<stem>.zmbc`. Requires `--output` to be a directory.
+#[allow(clippy::too_many_arguments)]
+fn run_encode_auto_groups(
+    groups: &[Vec<String>],
+    external_audio: Option<&str>,
+    output: &str,
+    compression: CompressionType,
+    no_audio: bool,
+    emit_footer: bool,
+    keyframe_interval: usize,
+    force_pal8: bool,
+    force_integer_zoom: bool,
+    zstd_level: i32,
+    zlib_level: i32,
+    audio_codec: AudioCodec,
+    opus_bitrate: u32,
+    report_path: Option<&str>,
+    report_frames: usize,
+    per_gop_time_audio: bool,
+    loose_concat: bool,
+    multi_res: bool,
+    per_gop_pal8_detect: bool,
+    meta_pairs: &[(String, String)],
+) -> Result<(), String> {
+    if !output_is_directory(output) {
+        return Err(format!(
+            "multiple videos encode to one .zmbc each; --output must be a directory \
+             (existing directory or trailing '/'), or pass --concat for a single file. \
+             Got '{output}'"
+        ));
+    }
+    if let Some(rp) = report_path {
+        if !rp.is_empty() {
+            return Err(format!(
+                "explicit --report path cannot hold N reports for {group_count} outputs; \
+                 use bare --report to write one <dir>/<stem>.html per output",
+                group_count = groups.len(),
+            ));
+        }
+    }
+    std::fs::create_dir_all(output)
+        .map_err(|e| format!("cannot create output directory '{output}': {e}"))?;
+
+    if let Some(ea) = external_audio {
+        eprintln!(
+            "[zmbc-encoder] --external-audio {} will replace all per-video audio tracks",
+            ea
+        );
+    }
+
+    for unit in groups {
+        let stem = unit_output_stem(unit);
+        let out_path =
+            resolve_output_path_with_stem(output, &stem).map_err(|e| format!("{stem}: {e}"))?;
+        let report = report_path.map(|_| derive_report_path(&out_path));
+        streaming::run_encode_from_video(
+            unit,
+            external_audio,
+            &out_path,
+            compression,
+            no_audio,
+            emit_footer,
+            keyframe_interval,
+            force_pal8,
+            force_integer_zoom,
+            zstd_level,
+            zlib_level,
+            audio_codec,
+            opus_bitrate,
+            report.as_deref(),
+            report_frames,
+            per_gop_time_audio,
+            loose_concat,
+            multi_res,
+            per_gop_pal8_detect,
+            meta_pairs,
+        )
+        .map_err(|e| format!("{}: {e}", unit.first().map(String::as_str).unwrap_or("?")))?;
+    }
+    Ok(())
+}
+
+// ── Sequence auto-detection ────────────────────────────────────────────────
+
+/// Split a file name like `astral_003.avi` into its prefix (`astral`) and
+/// numeric suffix (`3`). Returns `None` when the file name has no
+/// `_<digits>` suffix (e.g. `andropolis.avi`, `13:37.avi`).
+fn split_sequence_name(file_name: &str) -> Option<(&str, u64)> {
+    let stem = Path::new(file_name).file_stem()?.to_str()?;
+    let (prefix, num) = stem.rsplit_once('_')?;
+    if prefix.is_empty() {
+        return None;
+    }
+    let num: u64 = num.parse().ok()?;
+    Some((prefix, num))
+}
+
+/// Group `--from-video` inputs into concat units. Files sharing a
+/// `prefix_NNN.ext` stem **in the same directory** form one unit (the
+/// detected sequence, numerically sorted); all other files are their own
+/// single-file unit. Order is input order; each unit's members are sorted
+/// by the numeric suffix.
+fn detect_sequences(inputs: &[String]) -> Vec<Vec<String>> {
+    // Sequence key (`directory/prefix`) → members, in first-seen order.
+    // The directory is part of the key so `dir1/astral_001.avi` and
+    // `dir2/astral_002.avi` are NOT merged into one concat unit.
+    let mut units: Vec<(String, Vec<String>)> = Vec::new();
+    for input in inputs {
+        let file_name = input.rsplit('/').next().unwrap_or(input);
+        if let Some((prefix, _)) = split_sequence_name(file_name) {
+            let dir = Path::new(input)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let key = format!("seq:{dir}/{prefix}");
+            match units.iter_mut().find(|(k, _)| k == &key) {
+                Some((_, members)) => members.push(input.clone()),
+                None => units.push((key, vec![input.clone()])),
+            }
+        } else {
+            units.push((format!("solo:{}", units.len()), vec![input.clone()]));
+        }
+    }
+    // Sort sequence members numerically by their numeric suffix (all
+    // members of a seq group share directory + prefix by construction).
+    for (key, members) in &mut units {
+        if key.starts_with("seq:") {
+            members.sort_by_key(|m| {
+                split_sequence_name(m.rsplit('/').next().unwrap_or(m))
+                    .map(|(_, n)| n)
+                    .unwrap_or(0)
+            });
+        }
+    }
+    units.into_iter().map(|(_, members)| members).collect()
+}
+
 // ── `--output` directory resolution ────────────────────────────────────────
 
 /// True when `--output` names a directory: either an existing directory,
@@ -459,14 +740,14 @@ fn output_is_directory(output: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Resolve the effective output path for the `pack` subcommand.
+/// Resolve the effective output path for the `encode` subcommand.
 ///
 /// When `--output` names a directory (see [`output_is_directory`]), the
-/// real output file is `<dir>/<input-stem>.zmbc` and the directory is
-/// created if missing. The stem comes from the first `--from-video`
-/// input, else `--from-zmbc`, else `--input` — so a multi-input
-/// `--from-video a b -o dir/` concat lands in `dir/a.zmbc`. Non-directory
-/// `--output` values are returned unchanged.
+/// real output file is `<dir>/<stem>.zmbc` and the directory is created
+/// if missing. The stem comes from the first `--from-video` input, else
+/// `--from-zmbc`, else `--input` — so a multi-input `--from-video a b
+/// -o dir/` concat lands in `dir/a.zmbc`. Non-directory `--output`
+/// values are returned unchanged.
 fn resolve_output_path(
     output: &str,
     from_video: &[String],
@@ -494,11 +775,44 @@ fn resolve_output_path(
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| format!("cannot derive an output filename from input '{source}'"))?;
+    resolve_output_path_with_stem(output, stem)
+}
+
+/// Like [`resolve_output_path`] but with an explicit output stem, used
+/// by auto mode where a detected sequence is named by its prefix
+/// (`astral_001..006` → `<dir>/astral.zmbc`) rather than the first
+/// member's full stem.
+fn resolve_output_path_with_stem(output: &str, stem: &str) -> Result<String, String> {
+    if !output_is_directory(output) {
+        return Ok(output.to_string());
+    }
+    std::fs::create_dir_all(output)
+        .map_err(|e| format!("cannot create output directory '{output}': {e}"))?;
     let dir = Path::new(output);
     Ok(dir
         .join(format!("{stem}.zmbc"))
         .to_string_lossy()
         .into_owned())
+}
+
+/// Output stem for a concat unit in auto mode. A detected sequence
+/// (≥2 members sharing a `prefix_NNN.ext` pattern) is named by its
+/// prefix (`astral_001..006` → `astral`); a single unrelated file is
+/// named by its own stem. Falls back to the first member's stem for
+/// an empty/non-matching unit.
+fn unit_output_stem(unit: &[String]) -> String {
+    if let Some(first) = unit.first() {
+        let file_name = first.rsplit('/').next().unwrap_or(first);
+        if unit.len() >= 2 {
+            if let Some((prefix, _)) = split_sequence_name(file_name) {
+                return prefix.to_string();
+            }
+        }
+        if let Some(stem) = Path::new(first).file_stem().and_then(|s| s.to_str()) {
+            return stem.to_string();
+        }
+    }
+    "output".to_string()
 }
 
 /// Derive the HTML report path from a resolved `.zmbc` output by swapping
@@ -1209,7 +1523,9 @@ fn write_zmbc_reencode(
 
 #[cfg(test)]
 mod tests {
-    use super::{derive_report_path, output_is_directory, resolve_output_path};
+    use super::{
+        derive_report_path, output_is_directory, resolve_output_path, resolve_output_path_with_stem,
+    };
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1319,16 +1635,16 @@ mod tests {
         assert_eq!(derive_report_path("outdir/nodot"), "outdir/nodot.html");
     }
 
-    // ── --batch mode ───────────────────────────────────────────────────
+    // ── --no-concat mode ───────────────────────────────────────────────
 
-    use super::run_encode_batch_from_video;
+    use super::{detect_sequences, run_encode_no_concat, split_sequence_name, unit_output_stem};
     use zmbc_core::{AudioCodec, CompressionType};
 
-    /// --batch requires the --output to be a directory — a plain-file
+    /// --no-concat requires the --output to be a directory — a plain-file
     /// output cannot hold N per-input outputs.
     #[test]
-    fn batch_requires_directory_output() {
-        let err = run_encode_batch_from_video(
+    fn no_concat_requires_directory_output() {
+        let err = run_encode_no_concat(
             &["a.avi".to_string()],
             None,
             "out.zmbc", // plain file → must error before any encode
@@ -1350,18 +1666,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.contains("--batch requires --output to be a directory"),
+            err.contains("--no-concat requires --output to be a directory"),
             "unexpected error: {err}"
         );
     }
 
-    /// --batch with no --from-video inputs must error — a
-    /// `--batch --from-zmbc x` / `--batch --input x` combo would
-    /// otherwise reach the batch branch with an empty list and
-    /// silently encode nothing.
+    /// --no-concat with no --from-video inputs must error — a
+    /// `--no-concat --from-zmbc x` / `--no-concat --input x` combo would
+    /// otherwise reach the branch with an empty list and silently encode
+    /// nothing.
     #[test]
-    fn batch_without_from_video_inputs_errors() {
-        let err = run_encode_batch_from_video(
+    fn no_concat_without_from_video_inputs_errors() {
+        let err = run_encode_no_concat(
             &[],
             None,
             "outdir/",
@@ -1383,17 +1699,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.contains("--batch requires --from-video inputs"),
+            err.contains("--no-concat requires --from-video inputs"),
             "unexpected error: {err}"
         );
     }
 
-    /// --batch with an explicit --report PATH is rejected (one path
+    /// --no-concat with an explicit --report PATH is rejected (one path
     /// cannot hold N reports); only bare --report is allowed.
     #[test]
-    fn batch_rejects_explicit_report_path() {
-        let dir = unique_dir("batch_report");
-        let err = run_encode_batch_from_video(
+    fn no_concat_rejects_explicit_report_path() {
+        let dir = unique_dir("no_concat_report");
+        let err = run_encode_no_concat(
             &["a.avi".to_string()],
             None,
             &format!("{}/", dir.display()),
@@ -1418,6 +1734,91 @@ mod tests {
             err.contains("explicit report path cannot hold N reports"),
             "unexpected error: {err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Sequence auto-detection ────────────────────────────────────────
+
+    #[test]
+    fn split_sequence_name_matches_numeric_suffix() {
+        assert_eq!(split_sequence_name("astral_003.avi"), Some(("astral", 3)));
+        assert_eq!(split_sequence_name("no_001.avi"), Some(("no", 1)));
+        // Non-numeric suffix, no suffix, or odd names → None.
+        assert_eq!(split_sequence_name("andropolis.avi"), None);
+        assert_eq!(split_sequence_name("13:37.avi"), None);
+        assert_eq!(split_sequence_name("test_demo.avi"), None);
+        assert_eq!(split_sequence_name("the-wild-bunch.avi"), None);
+        assert_eq!(split_sequence_name("_001.avi"), None);
+    }
+
+    #[test]
+    fn detect_sequences_groups_shared_prefix_and_sorts_numerically() {
+        let groups = detect_sequences(&[
+            "astral_006.avi".to_string(),
+            "astral_001.avi".to_string(),
+            "andropolis.avi".to_string(),
+            "astral_004.avi".to_string(),
+            "13:37.avi".to_string(),
+        ]);
+        // Two units: the astral sequence (numerically sorted) and two solos.
+        assert_eq!(groups.len(), 3);
+        assert_eq!(
+            groups[0],
+            ["astral_001.avi", "astral_004.avi", "astral_006.avi"]
+        );
+        assert_eq!(groups[1], ["andropolis.avi"]);
+        assert_eq!(groups[2], ["13:37.avi"]);
+    }
+
+    #[test]
+    fn detect_sequences_keeps_input_order_for_solos() {
+        let groups = detect_sequences(&[
+            "b.avi".to_string(),
+            "a.avi".to_string(),
+            "no_003.avi".to_string(),
+            "no_002.avi".to_string(),
+        ]);
+        assert_eq!(groups[0], ["b.avi"]);
+        assert_eq!(groups[1], ["a.avi"]);
+        // The no_002/no_003 pair sorted numerically.
+        assert_eq!(groups[2], ["no_002.avi", "no_003.avi"]);
+    }
+
+    /// Same `prefix_NNN` stem in DIFFERENT directories must NOT merge
+    /// into one concat unit — a glob across folders (`./**/astral_*.avi`)
+    /// would otherwise concatenate unrelated captures.
+    #[test]
+    fn detect_sequences_scopes_groups_to_the_same_directory() {
+        let groups = detect_sequences(&[
+            "dir1/astral_001.avi".to_string(),
+            "dir2/astral_002.avi".to_string(),
+            "dir1/astral_003.avi".to_string(),
+        ]);
+        // Three independent units: dir1's astral pair + dir2's lone file.
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0], ["dir1/astral_001.avi", "dir1/astral_003.avi"]);
+        assert_eq!(groups[1], ["dir2/astral_002.avi"]);
+    }
+
+    #[test]
+    fn unit_output_stem_uses_prefix_for_sequences_and_stem_for_solos() {
+        assert_eq!(
+            unit_output_stem(&["astral_001.avi".to_string(), "astral_004.avi".to_string()]),
+            "astral"
+        );
+        assert_eq!(
+            unit_output_stem(&["andropolis.avi".to_string()]),
+            "andropolis"
+        );
+        assert_eq!(unit_output_stem(&["no_003.avi".to_string()]), "no_003");
+    }
+
+    #[test]
+    fn resolve_output_path_with_stem_derives_prefixed_name() {
+        let dir = unique_dir("stem");
+        let resolved =
+            resolve_output_path_with_stem(&format!("{}/", dir.display()), "astral").unwrap();
+        assert_eq!(Path::new(&resolved), dir.join("astral.zmbc"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

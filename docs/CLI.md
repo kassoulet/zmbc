@@ -1,7 +1,7 @@
 # CLI Reference — `zmbc-encoder`
 
 The `zmbc-encoder` binary is the primary tool for creating and inspecting
-`.zmbc` container files. It has four subcommands: `pack`, `info`, `tags`,
+`.zmbc` container files. It has four subcommands: `encode`, `info`, `tags`,
 and `verify`.
 
 ---
@@ -16,15 +16,36 @@ Run `zmbc-encoder --help` for the full usage at any time.
 
 ---
 
-## `pack` — Encode or re-encode `.zmbc` files
+## `encode` — Encode or re-encode `.zmbc` files
 
-The `pack` subcommand has three mutually exclusive input sources:
+The `encode` subcommand has three mutually exclusive input sources:
 
 | Input flag | Source type | Auto-detects |
 |---|---|---|
 | `--from-video <FILE>…` | Source video (AVI, MKV, MP4…) via ffmpeg | Resolution, framerate, pixel format, audio |
 | `--from-zmbc <FILE>` | Existing `.zmbc` file for re-encode | All params from source header |
 | `--input <FILE>` | Flat size-prefixed binary (advanced/testing) | Nothing — all params required |
+
+### Multiple inputs: concat vs per-input (auto-detection)
+
+When several `--from-video` files are given, the default (**auto**) mode
+detects numbered sequences and concatenates each group:
+
+- Files sharing a `prefix_NNN.ext` pattern in the same directory form one
+  **detected sequence** and are concatenated into `<dir>/<prefix>.zmbc`
+  (members numerically sorted, e.g. `astral_001.avi … astral_006.avi`
+  → `astral.zmbc`).
+- Every other file encodes **independently** into `<dir>/<stem>.zmbc`.
+
+Two flags force the behavior instead of relying on detection:
+
+| Flag | Effect |
+|---|---|
+| `--concat` | Force concat: **all** inputs become one `.zmbc` (named after the first input's stem). |
+| `--no-concat` | Force per-input: **each** input becomes its own `<dir>/<input-stem>.zmbc` (no concat uniformity checks, so mixed resolutions/framerates/pixel formats are fine). |
+
+`--no-concat` requires `--output` to be a directory. `--batch` is no
+longer needed — it is folded into `--no-concat`.
 
 ### `--from-zmbc` — Re-encode an existing `.zmbc`
 
@@ -34,26 +55,26 @@ and can be overridden with the flags below.
 
 ```bash
 # Change compression: zlib → zstd
-zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc --mode zstd
+zmbc-encoder encode --from-zmbc input.zmbc -o output.zmbc --mode zstd
 
 # Change audio codec: FLAC → Opus at 96 kbps
-zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc \
+zmbc-encoder encode --from-zmbc input.zmbc -o output.zmbc \
     --audio-codec opus --opus-bitrate 96
 
 # Strip audio entirely
-zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc \
+zmbc-encoder encode --from-zmbc input.zmbc -o output.zmbc \
     --audio-codec flac   # source has no audio → output has no audio
 
 # Both recompress + change audio
-zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc \
+zmbc-encoder encode --from-zmbc input.zmbc -o output.zmbc \
     --mode zstd --audio-codec opus --opus-bitrate 96
 
 # Custom keyframe interval
-zmbc-encoder pack --from-zmbc input.zmbc -o output.zmbc \
+zmbc-encoder encode --from-zmbc input.zmbc -o output.zmbc \
     --mode zstd --keyframe-interval 128
 
 # Re-encode into a directory (auto-created): <dir>/<input-stem>.zmbc
-zmbc-encoder pack --from-zmbc input.zmbc -o outdir/   # → outdir/input.zmbc
+zmbc-encoder encode --from-zmbc input.zmbc -o outdir/   # → outdir/input.zmbc
 ```
 
 **Supported pixel formats:** RGB555, RGB565, RGB888, XRGB8888, Pal8 (with
@@ -73,47 +94,48 @@ ffmpeg. Supports concatenation of multiple input files.
 
 ```bash
 # Single input
-zmbc-encoder pack --from-video capture.avi -o archive.zmbc
+zmbc-encoder encode --from-video capture.avi -o archive.zmbc
 
 # Write output into a directory (auto-created): <dir>/<input-stem>.zmbc
 # A directory is selected when the path is an existing directory or ends in
 # `/` — a nonexistent `-o outdir` without a slash would create a *file*.
-zmbc-encoder pack --from-video capture.avi -o outdir/
+zmbc-encoder encode --from-video capture.avi -o outdir/
 
-# Multi-input concat into a directory — named after the first input
-zmbc-encoder pack --from-video clip1.avi --from-video clip2.avi -o outdir/  # → outdir/clip1.zmbc
-
-# Batch: one output per input in the directory (no concat — each input
-# encodes independently, so mixed formats/resolutions/framerates are fine).
+# No-concat: one output per input in the directory (each input encodes
+# independently, so mixed formats/resolutions/framerates are fine).
 # A bare-list --from-video also works (shell-expanded glob form).
-zmbc-encoder pack --from-video a.avi b.avi c.avi -o outdir/ --batch  # → outdir/a.zmbc + outdir/b.zmbc + outdir/c.zmbc
-zmbc-encoder pack --from-video ./*.avi -o outdir/ --batch            # shell-expanded glob, one .zmbc per .avi
+zmbc-encoder encode --from-video a.avi b.avi c.avi -o outdir/ --no-concat  # → outdir/a.zmbc + outdir/b.zmbc + outdir/c.zmbc
+zmbc-encoder encode --from-video ./*.avi -o outdir/ --no-concat            # shell-expanded glob, one .zmbc per .avi
+
+# Auto-detection: a prefix_NNN sequence is concatenated by default
+zmbc-encoder encode --from-video astral_001.avi astral_002.avi astral_003.avi -o outdir/
+#   → outdir/astral.zmbc (all three concatenated, numerically sorted)
 
 # Report next to the output — bare --report derives <output-stem>.html
-zmbc-encoder pack --from-video capture.avi -o outdir/ --report   # → outdir/capture.html
-zmbc-encoder pack --from-video capture.avi -o out.zmbc --report  # → out.html
-# In batch mode, bare --report writes one <dir>/<input-stem>.html per input.
-zmbc-encoder pack --from-video a.avi b.avi -o outdir/ --batch --report  # → outdir/a.html + outdir/b.html
+zmbc-encoder encode --from-video capture.avi -o outdir/ --report   # → outdir/capture.html
+zmbc-encoder encode --from-video capture.avi -o out.zmbc --report  # → out.html
+# In no-concat mode, bare --report writes one <dir>/<input-stem>.html per input.
+zmbc-encoder encode --from-video a.avi b.avi -o outdir/ --no-concat --report  # → outdir/a.html + outdir/b.html
 
-# Concatenate multiple inputs (all must share same format)
-zmbc-encoder pack --from-video clip1.avi --from-video clip2.avi -o merged.zmbc
+# Force concat of all inputs (one .zmbc, named after the first input)
+zmbc-encoder encode --from-video clip1.avi --from-video clip2.avi -o merged.zmbc --concat
 
 # Loose concat — re-encode mismatched inputs to first input's spec
-zmbc-encoder pack --from-video a.mkv --from-video b.avi -o combined.zmbc --loose-concat
+zmbc-encoder encode --from-video a.mkv --from-video b.avi -o combined.zmbc --concat --loose-concat
 
 # Multi-resolution concat — keep each input's native resolution
-zmbc-encoder pack --from-video a.mkv --from-video b.mkv -o combined.zmbc --multi-res
+zmbc-encoder encode --from-video a.mkv --from-video b.mkv -o combined.zmbc --concat --multi-res
 
 # External audio track replacement
-zmbc-encoder pack --from-video video.avi -o out.zmbc \
+zmbc-encoder encode --from-video video.avi -o out.zmbc \
     --external-audio soundtrack.flac
 
 # Opus audio at 96 kbps
-zmbc-encoder pack --from-video capture.avi -o out.zmbc \
+zmbc-encoder encode --from-video capture.avi -o out.zmbc \
     --audio-codec opus --opus-bitrate 96
 
 # Force pal8 quantization (lossy — use only for real 8-bit captures)
-zmbc-encoder pack --from-video capture.avi -o out.zmbc --force-pal8
+zmbc-encoder encode --from-video capture.avi -o out.zmbc --force-pal8
 ```
 
 ### `--input` — Encode from flat binary (advanced)
@@ -122,20 +144,22 @@ Encode pre-demuxed size-prefixed frame chunks. Used by unit tests and
 advanced workflows where ffmpeg is not available or desirable.
 
 ```bash
-zmbc-encoder pack --input frames.bin -o out.zmbc \
+zmbc-encoder encode --input frames.bin -o out.zmbc \
     --width 320 --height 200 \
     --framerate 30000/1001 \
     --pixel-format xrgb8888
 ```
 
-### Common `pack` flags
+### Common `encode` flags
 
 These flags work with all three input modes (`--from-video`,
 `--from-zmbc`, `--input`) unless noted:
 
 | Flag | Default | Description |
 |---|---|---|
-| `-o, --output <PATH>` | _(required)_ | Output `.zmbc` path |
+| `-o, --output <PATH>` | _(required)_ | Output `.zmbc` path or directory |
+| `--concat` | _(off)_ | Force concat of all `--from-video` inputs into one `.zmbc` |
+| `--no-concat` | _(off)_ | Force one `<dir>/<input-stem>.zmbc` per `--from-video` input |
 | `--mode <MODE>` | `zstd` | Compression: `zlib` or `zstd` |
 | `--keyframe-interval <N>` | `0` (auto ≈10s) | Every Nth frame is a keyframe |
 | `--audio-codec <CODEC>` | `flac` | Audio codec: `flac` or `opus` |
@@ -152,7 +176,6 @@ These flags work with all three input modes (`--from-video`,
 | `--force-integer-zoom` | _(off)_ | Force integer-zoom PAR detection (`--from-video`) |
 | `--loose-concat` | _(off)_ | Allow mismatched concat inputs (`--from-video`) |
 | `--multi-res` | _(off)_ | Preserve per-input resolution in concat (`--from-video`) |
-| `--batch` | _(off)_ | One output per `--from-video` input in the output dir (`--from-video`) |
 | `-w, --width <N>` | _(auto)_ | Width in pixels (`--input` only) |
 | `-H, --height <N>` | _(auto)_ | Height in pixels (`--input` only) |
 | `--framerate <NUM/DEN>` | _(auto)_ | Exact rational framerate (`--input` only) |
@@ -264,9 +287,9 @@ Non-zero otherwise (the first failing line names the corrupted chunk).
 ## Quick reference table
 
 ```
-zmbc-encoder pack --from-video <AVI…>  -o <OUT> [FLAGS]   # Encode from source
-zmbc-encoder pack --from-zmbc <ZMBC>   -o <OUT> [FLAGS]   # Re-encode existing
-zmbc-encoder pack --input <BIN>        -o <OUT> [FLAGS]   # Encode from flat binary
+zmbc-encoder encode --from-video <AVI…>  -o <OUT> [FLAGS]   # Encode from source
+zmbc-encoder encode --from-zmbc <ZMBC>   -o <OUT> [FLAGS]   # Re-encode existing
+zmbc-encoder encode --input <BIN>        -o <OUT> [FLAGS]   # Encode from flat binary
 zmbc-encoder info    -i <ZMBC> [FLAGS]                       # Show header info
 zmbc-encoder tags    show  -i <ZMBC>                         # Show metadata
 zmbc-encoder tags    set   -i <ZMBC> --meta K=V [--meta …]  # Set metadata
@@ -279,13 +302,13 @@ zmbc-encoder verify  -i <ZMBC> [FLAGS]                       # Integrity check
 
 ```bash
 # 1. Encode a DOSBox capture from AVI to .zmbc
-zmbc-encoder pack --from-video dosbox.avi -o capture.zmbc
+zmbc-encoder encode --from-video dosbox.avi -o capture.zmbc
 
 # 2. Recompress an existing .zmbc from zlib to zstd
-zmbc-encoder pack --from-zmbc old.zmbc -o new.zmbc --mode zstd
+zmbc-encoder encode --from-zmbc old.zmbc -o new.zmbc --mode zstd
 
 # 3. Convert audio from FLAC to Opus in an existing .zmbc
-zmbc-encoder pack --from-zmbc capture.zmbc -o smaller.zmbc \
+zmbc-encoder encode --from-zmbc capture.zmbc -o smaller.zmbc \
     --audio-codec opus --opus-bitrate 96
 
 # 4. Verify a .zmbc file is healthy
@@ -300,10 +323,10 @@ zmbc-encoder tags set -i capture.zmbc \
     --meta platform="MS-DOS" \
     --meta type="64k intro"
 
-# 7. Concatenate two captures into one .zmbc
-zmbc-encoder pack --from-video part1.avi part2.avi -o merged.zmbc
+# 7. Batch-encode a folder of captures into one .zmbc each
+zmbc-encoder encode --from-video ./*.avi -o avi-zmbc/ --no-concat
 
 # 8. Replace the audio track of a video
-zmbc-encoder pack --from-video video.avi -o out.zmbc \
+zmbc-encoder encode --from-video video.avi -o out.zmbc \
     --external-audio replacement.flac
 ```

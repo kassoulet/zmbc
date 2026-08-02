@@ -151,7 +151,7 @@ fn run_encoder_pack_opus(fixture: &Path, out: &Path, mode: u8, opus_bitrate: u32
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
-        .args(["pack", "--from-video"])
+        .args(["encode", "--from-video"])
         .arg(fixture)
         .args(["-o"])
         .arg(out);
@@ -165,7 +165,7 @@ fn run_encoder_pack_opus(fixture: &Path, out: &Path, mode: u8, opus_bitrate: u32
     let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");
     assert!(
         status.success(),
-        "zmbc-encoder pack {} -> {} (mode={mode}, opus @ {opus_bitrate}k) failed",
+        "zmbc-encoder encode {} -> {} (mode={mode}, opus @ {opus_bitrate}k) failed",
         fixture.display(),
         out.display()
     );

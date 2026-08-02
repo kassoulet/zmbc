@@ -41,31 +41,39 @@ pub(crate) enum TagAction {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Commands {
-    /// Pack source captures into a.zmbc file.
-    Pack {
+    /// Encode source captures into `.zmbc` files.
+    Encode {
         /// Origin video file (mp4 / mkv / avi /...). When set, the CLI
         /// spawns `ffmpeg` and `ffprobe` and auto-detects
         /// width / height / framerate / pixel format / audio.
         /// Audio is encoded in-process via `flacenc`.
         ///
-        /// Repeatable: pass multiple files to concatenate them into one
-        /// `.zmbc` output (--concat equivalent). Each input starts a new
-        /// GOP with a forced keyframe. By default, all inputs must
-        /// share the same framerate, audio params, and pixel format —
-        /// the encoder probes every input up front and hard-rejects
-        /// mismatches. Pass `--loose-concat` to relax that check; the
-        /// first input's spec is then used as the canonical target and
-        /// every subsequent input is re-encoded to match (per-input
-        /// pix_fmt conversion + nearest-neighbour scale + ffmpeg
-        /// framerate coercion). Audio is normalized to the first
-        /// input's sample_rate / channels / codec; inputs without
-        /// audio produce silence.
+        /// Multiple files after a single flag are accepted
+        /// (`--from-video a b c`, e.g. a shell-expanded glob); both
+        /// forms are equivalent.
+        ///
+        /// **Sequence auto-detection (default).** Files sharing a
+        /// `prefix_NNN.ext` pattern in the same directory (e.g.
+        /// `astral_001.avi … astral_006.avi`) are detected
+        /// automatically and treated as one sequence: they concatenate
+        /// into a single `<prefix>.zmbc` by default, and `--no-concat`
+        /// encodes each member separately. Files without the numeric
+        /// suffix pattern are unrelated and encode individually.
+        ///
+        /// **Concat (--concat).** Forces every input (related or not)
+        /// into one `.zmbc` output — the pre-auto-detect behaviour.
+        /// Each input starts a new GOP with a forced keyframe. By
+        /// default, all inputs must share the same framerate, audio
+        /// params, and pixel format — the encoder probes every input
+        /// up front and hard-rejects mismatches. Pass `--loose-concat`
+        /// to relax that check; the first input's spec is then used as
+        /// the canonical target and every subsequent input is
+        /// re-encoded to match (per-input pix_fmt conversion +
+        /// nearest-neighbour scale + ffmpeg framerate coercion). Audio
+        /// is normalized to the first input's sample_rate / channels /
+        /// codec; inputs without audio produce silence.
         ///
         /// Mutually exclusive with --from-zmbc and --input.
-        ///
-        /// Multiple files after a single flag are also accepted
-        /// (`--from-video a b c`, e.g. a shell-expanded glob); both
-        /// forms are equivalent and concatenate in order.
         #[arg(
             short = 'V',
             long = "from-video",
@@ -75,13 +83,21 @@ pub(crate) enum Commands {
         )]
         from_video: Vec<String>,
 
-        /// Encode each --from-video input into its own output file
-        /// inside the --output directory (`<dir>/<input-stem>.zmbc`
-        /// each) instead of concatenating them into one file. Requires
-        /// --output to be a directory. Bare `--report` then writes one
-        /// `<dir>/<input-stem>.html` per input.
-        #[arg(long)]
-        batch: bool,
+        /// Force concat mode: encode every --from-video input into ONE
+        /// `.zmbc` output (unrelated files included), named after the
+        /// first input. Mutually exclusive with --no-concat.
+        #[arg(long, conflicts_with = "no_concat")]
+        concat: bool,
+
+        /// Force no-concat mode: encode every --from-video input into
+        /// its own output file inside the --output directory
+        /// (`<dir>/<input-stem>.zmbc` each), even detected sequences
+        /// (`prefix_NNN.avi`) whose members would otherwise concat.
+        /// Requires --output to be a directory. Bare `--report` then
+        /// writes one `<dir>/<input-stem>.html` per input. Mutually
+        /// exclusive with --concat.
+        #[arg(long, conflicts_with = "concat")]
+        no_concat: bool,
 
         /// Re-encode an existing .zmbc file, optionally with different
         /// compression or audio codec. Mutually exclusive with
