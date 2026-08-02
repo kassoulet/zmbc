@@ -268,8 +268,27 @@ async function fetchRange(url: string, start: number, end?: number): Promise<Uin
   if (!resp.ok && resp.status !== 206) {
     throw new Error(`Range request failed: HTTP ${resp.status}`);
   }
-  const buf = await resp.arrayBuffer();
-  return new Uint8Array(buf);
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  // Defensive: a compliant server answers a bounded Range request with
+  // HTTP 206 and exactly the requested byte count. HTTP 200 means the
+  // server ignored the Range header and sent the WHOLE file — accepting
+  // that would silently misalign every block slice computed from this
+  // response. Streaming is gated on `supportsRange` at load (the initial
+  // `bytes=0-N` probe throws here and flips it to false), so this is
+  // unlikely to fire, but it makes the misbehaviour loud instead of
+  // producing corrupt decode (OPUS-REVIEW finding 9e).
+  //
+  // NOTE: only BOUNDED ranges (`end` set) are checked. The open-ended
+  // `bytes=start-` tail-scan fetches below can't verify length without the
+  // total file size, so a 200 full-body on those would still slip through
+  // — acceptable, since they only run behind the `supportsRange` gate.
+  if (resp.status !== 206 && end !== undefined && buf.length > end - start + 1) {
+    throw new Error(
+      `Range request failed: server ignored the Range header ` +
+      `(HTTP ${resp.status}, got ${buf.length}B for ${end - start + 1}B)`,
+    );
+  }
+  return buf;
 }
 
 // ── Remote file: range-request streaming ────────────────────────────────────
@@ -978,6 +997,12 @@ export class Decoder {
     await this.initWasm();
     this._streaming = true;
     this.resetStreamingState();
+    // Reset the background-decode diagnostics — they count "since load", so
+    // reusing a decoder for a second URL must not carry the old counts over
+    // (latent today because each view constructs its own decoder;
+    // OPUS-REVIEW finding 9g).
+    this._bgDecodesLaunched = 0;
+    this._bgDecodesSkipped = 0;
 
     this.remote = await ZmbcRemoteFile.open(url);
 

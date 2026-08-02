@@ -182,8 +182,8 @@ export class PouetSearch {
       </div>
       <div class="pouet-candidate-details">
         by ${escapeHtml(pc.meta.author || "?")}
-        ${pc.meta.release_date ? `(${pc.meta.release_date.slice(0, 10)})` : ""}
-        · <span class="type-badge type-${pc.meta.type || "unknown"}">${escapeHtml(pc.meta.type || "?")}</span>
+        ${pc.meta.release_date ? `(${escapeHtml(pc.meta.release_date.slice(0, 10))})` : ""}
+        · <span class="type-badge type-${typeClass(pc.meta.type)}">${escapeHtml(pc.meta.type || "?")}</span>
         ${pc.meta.vote_avg ? `· ★ ${pc.meta.vote_avg.toFixed(1)} / 10` : ""}
       </div>
       ${pc.meta.groups?.length ? `<div class="pouet-candidate-meta">Group: ${escapeHtml(pc.meta.groups.join(", "))}</div>` : ""}
@@ -286,6 +286,26 @@ export function levenshtein(s1: string, s2: string): number {
     prev = curr;
   }
   return prev[prev.length - 1];
+}
+
+/**
+ * Coerce a Pouët API type string into a CSS-safe class suffix.
+ *
+ * `pc.meta.type` crosses a trust boundary (it comes straight off the
+ * pouët.net API with no vocabulary validation), and it is interpolated
+ * into an HTML `class` attribute. HTML-escaping it is NOT enough for an
+ * attribute that is also a class — the value must be inert as a CSS
+ * identifier. Anything outside [a-z0-9] collapses to "-" so the result
+ * can never break out of the attribute; unknown types just lose their
+ * badge colour (the `.type-unknown` CSS class is never applied).
+ * See OPUS-REVIEW finding 1.
+ */
+function typeClass(type: string): string {
+  const cleaned = type
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || "unknown";
 }
 
 /**

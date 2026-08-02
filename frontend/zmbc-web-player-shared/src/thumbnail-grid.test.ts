@@ -175,7 +175,7 @@ describe("getGridCell", () => {
     expect(cell!.y).toBe(120); // 1 × 120
   });
 
-  it("returns null when frame is far from any thumbnail", () => {
+  it("maps a frame near the end to the nearest thumbnail (never null for a non-empty grid)", () => {
     const sparse: ThumbnailGrid = {
       ...grid,
       frameIndices: [0, 50, 99],

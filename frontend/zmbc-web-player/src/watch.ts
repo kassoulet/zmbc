@@ -423,14 +423,27 @@ class WatchApp {
     this.playing = !this.playing;
     this.updatePlayButton();
     if (this.playing) {
+      // Resume audio from wherever pause() suspended it (mid-GOP
+      // pause/resume stays in sync with the frame).
+      this.audio.resume();
       this.lastFrameTime = performance.now();
       this.loop();
+    } else {
+      // Space / Play button is the PRIMARY pause path — suspend the
+      // AudioContext here too, or the current GOP's audio keeps playing out
+      // (see OPUS-REVIEW finding 3). `pause()` also covers the arrow-key /
+      // prev / next / scrubber paths.
+      this.audio.pause();
     }
   }
 
   private pause(): void {
     this.playing = false;
     this.updatePlayButton();
+    // Suspend the AudioContext — otherwise the current GOP's audio keeps
+    // playing out (up to a full GOP, ~10 s at the default 500-frame GOP)
+    // after the video pauses. See OPUS-REVIEW finding 3.
+    this.audio.pause();
   }
 
   private updatePlayButton(): void {
@@ -467,7 +480,7 @@ class WatchApp {
       }
       this.currentFrame++;
       this.lastFrameTime = now - ((now - this.lastFrameTime) % interval);
-      this.showFrame(this.currentFrame).catch((e) => setStatus(`Decode error: ${e.message}`));
+      this.showFrame(this.currentFrame, true).catch((e) => setStatus(`Decode error: ${e.message}`));
     }
 
     this.animId = requestAnimationFrame(() => this.loop());
@@ -789,18 +802,25 @@ class WatchApp {
   destroy(): void {
     this.playing = false;
     cancelAnimationFrame(this.animId);
+    // Detach the window/document listeners FIRST so no handler can fire
+    // mid-teardown while the renderer and decoder are being disposed.
+    window.removeEventListener("resize", this._onResize);
+    document.removeEventListener("keydown", this._onKeydown);
     if (this._perfPlotTimer !== null) {
       clearInterval(this._perfPlotTimer);
       this._perfPlotTimer = null;
     }
     this.audio.close();
+    // Release the WebGL context — wasm-bindgen objects aren't the only
+    // thing that isn't GC'd: browsers cap live WebGL contexts and force-lose
+    // the oldest past the limit, so every watch visit that skips this leaks
+    // a context and its GPU memory. See OPUS-REVIEW finding 2.
+    this.renderer.dispose();
     this._thumbGrid = null;
     if (this._previewTimer) {
       clearTimeout(this._previewTimer);
       this._previewTimer = null;
     }
-    window.removeEventListener("resize", this._onResize);
-    document.removeEventListener("keydown", this._onKeydown);
     // Cancel thumbnail-grid generation (its dedicated decoder is freed by
     // the generator's own `finally`).
     this._thumbGridAbort?.abort();
@@ -811,7 +831,11 @@ class WatchApp {
     this.decoder.free();
   }
 
-  private async showFrame(index: number): Promise<void> {
+  /** @param sequential True only when the playback loop is advancing to the
+   *   next frame. Lets `AudioPlayer` keep the running source instead of
+   *   inferring "sequential vs seek" from wall-clock spacing, which
+   *   misfires once frames take longer than 50 ms (CPU throttling). */
+  private async showFrame(index: number, sequential = false): Promise<void> {
     if (!this.header) return;
     this._decodingFrame = true;
     try {
@@ -838,11 +862,14 @@ class WatchApp {
         this.updateDetailsOverlay();
       }
 
+      // Only start audio while playing. Frame-stepping / scrubbing while
+      // paused must stay silent — starting a new source per step would
+      // audibly play every GOP crossed (see OPUS-REVIEW finding 3).
       const audio = this.decoder.lastAudio;
-      if (audio && audio.length > 0) {
+      if (this.playing && audio && audio.length > 0) {
         const gopStart = this.decoder.lastAudioStartFrame;
         const offset = gopAudioOffset(index, gopStart, this.header!);
-        this.audio.play(audio, offset);
+        this.audio.play(audio, offset, { sequential });
       }
       // Refresh the prefetch pipeline during playback to ensure the
       // next GOP block's fetch+decode starts well before the current

@@ -8,8 +8,19 @@ export class Renderer {
   private mainProgram: WebGLProgram;
   /** CRT programs keyed by preset name. */
   private crtPrograms: Map<string, WebGLProgram> = new Map();
+  /** Cached `u_texture` uniform location for the main program. Fetching
+   *  it on every `draw()` (i.e. every rendered frame) is wasted work —
+   *  the location is program-invariant. ROADMAP audit (finding 9c). */
+  private mainTexLoc: WebGLUniformLocation;
+  /** Cached `u_texture` uniform locations for the CRT programs, keyed by
+   *  preset name. Symmetric with [`Renderer.mainTexLoc`]. */
+  private crtTexLocs: Map<string, WebGLUniformLocation> = new Map();
   private texture: WebGLTexture;
   private vao: WebGLVertexArrayObject;
+  /** Fullscreen-quad position buffer. Retained so `dispose()` can release it. */
+  private _posBuf: WebGLBuffer;
+  /** Fullscreen-quad texcoord buffer. Retained so `dispose()` can release it. */
+  private _texBuf: WebGLBuffer;
   private canvas: HTMLCanvasElement;
   private videoW = 0;
   private videoH = 0;
@@ -40,6 +51,12 @@ export class Renderer {
       }
     }
 
+    // Cache `u_texture` uniform locations once per program (not per frame).
+    this.mainTexLoc = gl.getUniformLocation(this.mainProgram, "u_texture")!;
+    for (const [preset, prog] of this.crtPrograms) {
+      this.crtTexLocs.set(preset, gl.getUniformLocation(prog, "u_texture")!);
+    }
+
     // VAO for fullscreen quad
     this.vao = gl.createVertexArray()!;
     gl.bindVertexArray(this.vao);
@@ -50,6 +67,7 @@ export class Renderer {
       -1, -1,  1, -1,  1,  1,
       -1, -1,  1,  1, -1,  1,
     ]), gl.STATIC_DRAW);
+    this._posBuf = posBuf;
 
     // Position attribute for both programs — a_pos at location 0 for all shaders.
 
@@ -63,6 +81,7 @@ export class Renderer {
       0, 1,  1, 1,  1, 0,
       0, 1,  1, 0,  0, 0,
     ]), gl.STATIC_DRAW);
+    this._texBuf = texBuf;
 
     // Enable texcoord attribute — it's only used by mainProgram but having it
     // enabled doesn't hurt the CRT program (it just ignores it).
@@ -162,23 +181,46 @@ export class Renderer {
 
   /** Resize canvas to fit parent while preserving integer scale. */
   resize(): void {
-    if (this.videoW === 0 || this.videoH === 0) return;
-
-    const parent = this.canvas.parentElement!;
-    const maxW = parent.clientWidth;
-    const maxH = Math.min(parent.clientHeight, window.innerHeight * 0.75);
-    let scale = Math.floor(Math.min(maxW / this.videoW, maxH / this.videoH));
-    if (scale < 1) scale = 1;
-
-    this.canvas.width = this.videoW * scale;
-    this.canvas.height = this.videoH * scale;
-    this.canvas.style.width = `${this.canvas.width}px`;
-    this.canvas.style.height = `${this.canvas.height}px`;
-
+    this._reconcileCanvasSize();
     this.draw();
   }
 
+  /** Compute the integer-scaled canvas size that fits the parent element.
+   *  Shared by [`Renderer.resize`] and [`Renderer.draw`] so the scale math
+   *  lives in exactly one place. Returns the target (w, h). */
+  private _fitSize(): { w: number; h: number } {
+    const parent = this.canvas.parentElement;
+    const maxW = parent ? parent.clientWidth : 0;
+    const maxH = parent ? Math.min(parent.clientHeight, window.innerHeight * 0.75) : 0;
+    let scale = Math.floor(Math.min(maxW / this.videoW, maxH / this.videoH));
+    if (scale < 1) scale = 1;
+    return { w: this.videoW * scale, h: this.videoH * scale };
+  }
+
+  /** Reconcile the canvas backing store with the parent's current size,
+   *  resizing (and clearing) it when the integer scale changed.
+   *
+   *  IMPORTANT: this must run BEFORE any GL draw calls. Assigning
+   *  `canvas.width`/`canvas.height` clears the drawing buffer, so doing it
+   *  after `drawArrays` wipes the frame that was just rendered — the canvas
+   *  stays blank until the next draw (invisible during playback, persistent
+   *  while paused). ROADMAP audit (finding 7). */
+  private _reconcileCanvasSize(): void {
+    if (this.videoW === 0 || this.videoH === 0) return;
+    const { w, h } = this._fitSize();
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+      this.canvas.style.width = `${w}px`;
+      this.canvas.style.height = `${h}px`;
+    }
+  }
+
   private draw(): void {
+    // Reconcile the canvas size first — resizing clears the drawing buffer,
+    // so it must never happen after the frame is rendered (see
+    // `_reconcileCanvasSize`).
+    this._reconcileCanvasSize();
     const gl = this.gl;
     const cw = this.canvas.width;
     const ch = this.canvas.height;
@@ -192,29 +234,38 @@ export class Renderer {
     const crtProg = this.crtPrograms.get(this.crtPreset);
     if (crtProg) {
       gl.useProgram(crtProg);
-      gl.uniform1i(gl.getUniformLocation(crtProg, "u_texture")!, 0);
+      gl.uniform1i(this.crtTexLocs.get(this.crtPreset)!, 0);
     } else {
       gl.useProgram(this.mainProgram);
-      gl.uniform1i(gl.getUniformLocation(this.mainProgram, "u_texture")!, 0);
+      gl.uniform1i(this.mainTexLoc, 0);
     }
 
     gl.drawArrays(gl.TRIANGLES, 0, 6);
     gl.bindVertexArray(null);
+  }
 
-    // Auto-resize canvas for integer scaling
-    const parent = this.canvas.parentElement!;
-    const maxW = parent.clientWidth;
-    const maxH = Math.min(parent.clientHeight, window.innerHeight * 0.75);
-    let scale = Math.floor(Math.min(maxW / this.videoW, maxH / this.videoH));
-    if (scale < 1) scale = 1;
-    const w = this.videoW * scale;
-    const h = this.videoH * scale;
-    if (cw !== w || ch !== h) {
-      this.canvas.width = w;
-      this.canvas.height = h;
-      this.canvas.style.width = `${w}px`;
-      this.canvas.style.height = `${h}px`;
+  /** Release all WebGL resources held by this renderer and force-lose the
+   *  context.
+   *
+   *  Browsers cap the number of live WebGL contexts (Chrome ≈ 16) and
+   *  force-lose the oldest past the limit, so every watch-page visit that
+   *  constructs a `Renderer` without disposing it eventually starts dropping
+   *  contexts and holds GPU memory until non-deterministic GC. Call this
+   *  from view teardown (`destroy()`), alongside `decoder.free()`.
+   *  Safe to call multiple times. ROADMAP audit (finding 2). */
+  dispose(): void {
+    const gl = this.gl;
+    gl.deleteProgram(this.mainProgram);
+    for (const prog of this.crtPrograms.values()) {
+      gl.deleteProgram(prog);
     }
+    this.crtPrograms.clear();
+    this.crtTexLocs.clear();
+    gl.deleteBuffer(this._posBuf);
+    gl.deleteBuffer(this._texBuf);
+    gl.deleteVertexArray(this.vao);
+    gl.deleteTexture(this.texture);
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 }
 
@@ -225,6 +276,10 @@ function compileProgram(gl: WebGL2RenderingContext, vs: string, fs: string): Web
   gl.attachShader(prog, vShader);
   gl.attachShader(prog, fShader);
   gl.linkProgram(prog);
+  // Shaders are no longer referenced after linking — release them, otherwise
+  // every compiled program leaks two shader objects until context loss.
+  gl.deleteShader(vShader);
+  gl.deleteShader(fShader);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
     throw new Error(`Program link error: ${gl.getProgramInfoLog(prog)}`);
   }

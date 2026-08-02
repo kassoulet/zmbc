@@ -4,6 +4,7 @@
  */
 
 import { Decoder } from "zmbc-web-player-shared/decoder";
+import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { components as verComponents, versionNotes } from "virtual:zmbc-versions";
 
 // ── Demo state ──────────────────────────────────────────────────────────
@@ -373,6 +374,4 @@ function renderVersions(): void {
   `;
 }
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
+

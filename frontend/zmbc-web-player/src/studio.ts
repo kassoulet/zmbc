@@ -566,6 +566,13 @@ function renderVideoInfo(): void {
  */
 let _previewDecodeChain: Promise<void> = Promise.resolve();
 
+/** 40ms debounce timer for scrubber `input` events (see the scrubber
+ *  handler in `bindEvents`). Rapid drags otherwise fire a `showPreviewFrame`
+ *  per event — each queues a chained decode, so the chain grows unbounded
+ *  and the preview falls behind the pointer. Mirrors watch.ts's
+ *  `_previewTimer` pattern. */
+let _previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
 /** Show a decoded frame on the live preview canvas. */
 async function showPreviewFrame(frameIndex: number): Promise<void> {
   const decoder = state.decoder;
@@ -867,7 +874,15 @@ function bindEvents(): void {
   if (scrubber) {
     scrubber.addEventListener("input", () => {
       const frame = parseInt(scrubber.value, 10);
-      showPreviewFrame(frame);
+      // Debounce: `input` fires far faster than a WASM decode completes.
+      // Without this, every drag tick queues a chained decode onto
+      // `_previewDecodeChain` and the preview lags behind the pointer.
+      // 40ms — same cadence as watch.ts's preview debounce.
+      if (_previewDebounceTimer) clearTimeout(_previewDebounceTimer);
+      _previewDebounceTimer = setTimeout(() => {
+        _previewDebounceTimer = null;
+        showPreviewFrame(frame);
+      }, 40);
     });
   }
 
@@ -932,6 +947,12 @@ function cleanupDecoder(): void {
   if (_autoSearchTimer) {
     clearTimeout(_autoSearchTimer);
     _autoSearchTimer = null;
+  }
+  // Cancel any pending debounced scrubber preview — it must not fire on
+  // detached DOM after teardown.
+  if (_previewDebounceTimer) {
+    clearTimeout(_previewDebounceTimer);
+    _previewDebounceTimer = null;
   }
   // Drop any queued preview decodes — the decoder below is freed, so stale
   // chained decodes would only fail harmlessly; resetting the chain also

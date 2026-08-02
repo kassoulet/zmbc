@@ -9,6 +9,7 @@
 
 import { loadManifest } from "./manifest";
 import { Decoder, DecodedFrameAt, HeaderInfo } from "zmbc-web-player-shared/decoder";
+import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -434,10 +435,6 @@ function updateAggregateStats(state: StressState): void {
 function setStressStatus(msg: string): void {
   const el = document.getElementById("stress-load-status");
   if (el) el.textContent = msg;
-}
-
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /** Derive a CSS-safe ID fragment from a URL. */

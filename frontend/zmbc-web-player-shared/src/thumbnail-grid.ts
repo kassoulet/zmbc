@@ -170,8 +170,9 @@ export async function generateThumbnailGrid(
  * the CSS `background-position` / `background-size` needed to display
  * that cell.
  *
- * Returns null when the frame is outside the thumbnail grid's range
- * (no thumbnail was generated for that region).
+ * Maps the frame to the NEAREST generated thumbnail (so every hover
+ * position in the video gets a preview — YouTube-style). Returns null
+ * only when the grid has no thumbnails at all.
  */
 export function getGridCell(
   grid: ThumbnailGrid,

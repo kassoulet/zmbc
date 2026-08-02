@@ -47,17 +47,21 @@ function createMockGL() {
     getShaderParameter: vi.fn(() => true),
     getShaderInfoLog: vi.fn(() => ""),
     createProgram: vi.fn(() => ({})),
-    attachShader: vi.fn(),
-    linkProgram: vi.fn(),
+    attachShader: vi.fn(), linkProgram: vi.fn(),
     getProgramParameter: vi.fn(() => true),
     getProgramInfoLog: vi.fn(() => ""),
+    deleteShader: vi.fn(),
+    deleteProgram: vi.fn(),
 
     // ── Buffer / VAO methods ──
     createVertexArray: vi.fn(() => ({})),
     bindVertexArray: vi.fn(),
     createBuffer: vi.fn(() => ({})),
-    bindBuffer: vi.fn(),
-    bufferData: vi.fn(),
+    bindBuffer: vi.fn(), bufferData: vi.fn(),
+    deleteBuffer: vi.fn(),
+    deleteVertexArray: vi.fn(),
+    deleteTexture: vi.fn(),
+    getExtension: vi.fn(() => ({ loseContext: vi.fn() })),
     enableVertexAttribArray: vi.fn(),
     vertexAttribPointer: vi.fn(),
     getAttribLocation: vi.fn(() => 0),
@@ -365,4 +369,42 @@ describe("Renderer", () => {
     expect(mockGL.texParameteri).toHaveBeenCalled();
   });
 
+  it("caches u_texture uniform locations once at construction (not per draw)", () => {
+    const renderer = new Renderer(canvas);
+    // Constructor: main program + 4 CRT presets = 5 getUniformLocation calls.
+    expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(5);
+    renderer.setViewport(320, 200);
+    // A subsequent draw must not re-fetch uniform locations.
+    renderer.uploadFrame(makePixels(320, 200), 320, 200);
+    expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(5);
+  });
+
+  // ── dispose ────────────────────────────────────────────────────────
+
+  it("dispose() deletes all GL resources and loses the context", () => {
+    const renderer = new Renderer(canvas);
+    renderer.dispose();
+
+    // 1 main + 4 CRT programs.
+    expect(mockGL.deleteProgram).toHaveBeenCalledTimes(5);
+    expect(mockGL.deleteBuffer).toHaveBeenCalledTimes(2); // pos + tex
+    expect(mockGL.deleteVertexArray).toHaveBeenCalledTimes(1);
+    expect(mockGL.deleteTexture).toHaveBeenCalledTimes(1);
+    expect(mockGL.getExtension).toHaveBeenCalledWith("WEBGL_lose_context");
+  });
+
+  it("dispose() is idempotent (safe to call twice)", () => {
+    const renderer = new Renderer(canvas);
+    expect(() => {
+      renderer.dispose();
+      renderer.dispose();
+    }).not.toThrow();
+  });
+
+  it("compileProgram releases shaders after linking", () => {
+    const renderer = new Renderer(canvas);
+    expect(renderer).toBeInstanceOf(Renderer);
+    // 10 shaders: 2 per program × 5 programs (main + 4 CRT).
+    expect(mockGL.deleteShader).toHaveBeenCalledTimes(10);
+  });
 });

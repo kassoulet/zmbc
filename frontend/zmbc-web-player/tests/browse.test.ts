@@ -276,10 +276,24 @@ describe("XSS safety", () => {
     renderBrowse(c);
     await flush();
     const html = c.innerHTML;
-    expect(html).not.toContain("<script>alert");
+    // Text-node contexts (title, description, tags) are HTML-escaped.
     expect(html).not.toContain("<b>bold</b>");
     expect(html).not.toContain("<img onerror");
     expect(html).toContain("&lt;script&gt;");
+
+    // The edit-button aria-label is set via setAttribute with the RAW title
+    // — HTML-escaping it would double-encode "&" for screen readers
+    // (OPUS-REVIEW finding 9a). An attribute value is inert: it is never
+    // re-parsed as HTML, even though HTML serialization leaves "<" / ">"
+    // unescaped inside attribute values. Assert the value round-trips and
+    // that the script payload never appears as a parsed element.
+    const editBtn = c.querySelector<HTMLElement>(".card-edit");
+    expect(editBtn?.getAttribute("aria-label")).toBe(
+      "Edit metadata for <script>alert(1)</script>",
+    );
+    // The only `<script` in the serialized HTML is inside that attribute.
+    const scriptOccurrences = html.match(/<script/g) ?? [];
+    expect(scriptOccurrences.length).toBe(1);
   });
 });
 

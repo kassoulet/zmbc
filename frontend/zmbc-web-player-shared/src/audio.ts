@@ -98,7 +98,11 @@ export class AudioPlayer {
    *
    *  Caches the decoded AudioBuffer so re-plays of the same GOP are O(1).
    *  Returns immediately; audio plays asynchronously. */
-  play(flacBytes: Uint8Array, offsetSeconds: number = 0): void {
+  play(
+    flacBytes: Uint8Array,
+    offsetSeconds: number = 0,
+    opts?: { sequential?: boolean },
+  ): void {
     const ctx = this.ensureCtx();
     if (ctx.state === "suspended") {
       ctx.resume(); // fire-and-forget; AudioContext resumes asynchronously
@@ -119,7 +123,22 @@ export class AudioPlayer {
     //
     // For seeks within the same GOP (time gap >= 50 ms), we fall through
     // and restart from the new offset.
-    if (this._playingKey === key && this._src !== null && timeSinceLastPlay < 50) {
+    //
+    // `opts.sequential` is the caller stating outright that this is the
+    // playback loop advancing, not a seek. The 50 ms gap is only ever a
+    // *proxy* for that, and it breaks down the moment frames get slow: under
+    // heavy CPU throttling every frame takes longer than 50 ms, so every
+    // frame was misread as a seek and tore the source down (80 ms fade-out)
+    // to start a new one (20 ms fade-in) — one restart per frame, which is
+    // what made throttled playback sound broken. When the caller tells us,
+    // believe it; the timing heuristic stays as the fallback for callers
+    // that don't.
+    const sequential = opts?.sequential === true;
+    if (
+      this._playingKey === key &&
+      this._src !== null &&
+      (sequential || timeSinceLastPlay < 50)
+    ) {
       return;
     }
 
@@ -221,6 +240,24 @@ export class AudioPlayer {
    *  Represents the length of the most recently decoded GOP's FLAC audio. */
   get cachedBufferDuration(): number {
     return this._cachedBuffer?.duration ?? 0;
+  }
+
+  /** Pause audio playback by suspending the AudioContext.
+   *
+   *  The running `AudioBufferSourceNode` is left in place and the context
+   *  keeps its current position, so [`AudioPlayer.resume`] continues from
+   *  exactly where playback paused — a mid-GOP pause/resume stays in sync
+   *  with the video frame. Without this, pausing the video leaves up to a
+   *  full GOP (~10 s at the default 500-frame GOP) of audio playing out.
+   *  No-op when the context has never been created (audio never started). */
+  pause(): void {
+    this.ctx?.suspend();
+  }
+
+  /** Resume audio after [`AudioPlayer.pause`]. No-op when there is no
+   *  AudioContext. */
+  resume(): void {
+    this.ctx?.resume();
   }
 
   close(): void {

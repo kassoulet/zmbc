@@ -15,6 +15,8 @@
  * generate mock tokens or expose auth UI.
  */
 
+import { escapeHtml } from "zmbc-web-player-shared/dom";
+
 // ── Constants ──────────────────────────────────────────────────────────
 
 /** Dev-only secret key for HMAC-SHA256 JWT signing. Never used in prod. */
@@ -285,6 +287,24 @@ export async function showMockLoginModal(
   container: HTMLElement,
 ): Promise<MockIdentity | null> {
   return new Promise((resolve) => {
+    let settled = false;
+    let keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+    let teardownObserver: MutationObserver | null = null;
+
+    const cleanup = () => {
+      backdrop.remove();
+      if (keydownHandler) document.removeEventListener("keydown", keydownHandler);
+      teardownObserver?.disconnect();
+    };
+
+    /** Settle the promise exactly once, releasing the modal either way. */
+    const settle = (identity: MockIdentity | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(identity);
+    };
+
     // Create modal backdrop
     const backdrop = document.createElement("div");
     backdrop.className = "auth-modal-backdrop";
@@ -328,7 +348,29 @@ export async function showMockLoginModal(
 
     container.appendChild(backdrop);
 
-    const cleanup = () => backdrop.remove();
+    // Escape closes the modal (was missing entirely).
+    keydownHandler = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        settle(null);
+      }
+    };
+    document.addEventListener("keydown", keydownHandler);
+
+    // If the container is torn down (route change) while the modal is open,
+    // the promise must still settle — otherwise every awaiting caller hangs
+    // forever. A MutationObserver on the container catches the removal.
+    teardownObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const node of m.removedNodes) {
+          if (node === backdrop || (node instanceof Element && node.contains(backdrop))) {
+            settle(null);
+            return;
+          }
+        }
+      }
+    });
+    teardownObserver.observe(container, { childList: true, subtree: true });
 
     // Predefined user cards
     backdrop.querySelectorAll(".auth-user-card").forEach((el) => {
@@ -337,15 +379,15 @@ export async function showMockLoginModal(
         const identity = MOCK_USERS[idx];
         const token = await generateMockToken(identity);
         setSession(token);
-        cleanup();
-        resolve(identity);
+        settle(identity);
       });
     });
 
-    // Custom identity
-    const customName = document.getElementById("auth-custom-name") as HTMLInputElement;
-    const customUsername = document.getElementById("auth-custom-username") as HTMLInputElement;
-    const customConfirm = document.getElementById("auth-custom-confirm")!;
+    // Custom identity. Queried within the backdrop (not document-wide) so
+    // two open modals can never cross-talk through shared IDs.
+    const customName = backdrop.querySelector("#auth-custom-name") as HTMLInputElement;
+    const customUsername = backdrop.querySelector("#auth-custom-username") as HTMLInputElement;
+    const customConfirm = backdrop.querySelector("#auth-custom-confirm")!;
 
     customConfirm.addEventListener("click", async () => {
       const name = customName.value.trim() || "Custom User";
@@ -359,22 +401,36 @@ export async function showMockLoginModal(
       };
       const token = await generateMockToken(identity);
       setSession(token);
-      cleanup();
-      resolve(identity);
+      settle(identity);
     });
 
     // Cancel
-    const cancelBtn = document.getElementById("auth-modal-cancel")!;
-    cancelBtn.addEventListener("click", () => {
-      cleanup();
-      resolve(null);
-    });
+    const cancelBtn = backdrop.querySelector("#auth-modal-cancel")!;
+    cancelBtn.addEventListener("click", () => settle(null));
 
     // Close on backdrop click
     backdrop.addEventListener("click", (e) => {
-      if (e.target === backdrop) {
-        cleanup();
-        resolve(null);
+      if (e.target === backdrop) settle(null);
+    });
+
+    // Minimal focus management: move focus into the modal on open and trap
+    // Tab within it, so keyboard users aren't stranded behind the backdrop.
+    const focusables = Array.from(
+      backdrop.querySelectorAll<HTMLElement>(
+        "button, input, [tabindex]:not([tabindex=\"-1\"])",
+      ),
+    );
+    focusables[0]?.focus();
+    backdrop.addEventListener("keydown", (e) => {
+      if (e.key !== "Tab" || focusables.length === 0) return;
+      const active = document.activeElement as HTMLElement;
+      const isInside = active && backdrop.contains(active);
+      if (e.shiftKey && (!isInside || active === focusables[0])) {
+        e.preventDefault();
+        focusables[focusables.length - 1].focus();
+      } else if (!e.shiftKey && (!isInside || active === focusables[focusables.length - 1])) {
+        e.preventDefault();
+        focusables[0].focus();
       }
     });
   });
@@ -386,13 +442,23 @@ export async function showMockLoginModal(
  * Auth gate callback. Call this from route handlers that require auth.
  * If not authenticated, shows a prompt and returns false.
  * If authenticated, returns true.
+ *
+ * ⚠️ **Phase-0 caveat:** when mock auth is disabled — i.e. on any real
+ * deployment, where `isMockAuthEnabled()` is false — this function is a
+ * deliberate no-op that returns `true` without prompting. Client-side auth
+ * is not yet implemented, so anything gated behind `requireAuth` is NOT
+ * protected in production. Real authorisation must live server-side (in
+ * the presign and metadata endpoints); this gate only applies in dev/mock
+ * mode. Surfaced explicitly per OPUS-REVIEW finding 5 — do not add new
+ * protected behavior behind this call without also enforcing it server-side.
  */
 export async function requireAuth(
   container: HTMLElement,
   action: string,
 ): Promise<boolean> {
   if (!isMockAuthEnabled()) {
-    // In production (no mock auth), auth is not yet implemented — let users through
+    // In production (no mock auth), auth is not yet implemented — let users
+    // through. See the docstring above: this is a known Phase-0 no-op.
     return true;
   }
 
@@ -552,9 +618,4 @@ export function renderAuthButton(headerEl: HTMLElement): void {
   window.addEventListener("zmbc-auth-changed", () => updateButton());
 }
 
-/** Simple HTML escape helper. */
-function escapeHtml(s: string): string {
-  const div = document.createElement("div");
-  div.appendChild(document.createTextNode(s));
-  return div.innerHTML;
-}
+

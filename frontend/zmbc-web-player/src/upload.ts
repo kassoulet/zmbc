@@ -970,13 +970,21 @@ function renderGopTable(stats: GopStatsResult): void {
     const pfChanged = prevPf !== null && prevPf !== pf;
     const dimChanged = (prevW !== null && (prevW !== g.width || prevH !== g.height));
     const changed = pfChanged || dimChanged;
+
+    // Capture the PREVIOUS values into locals BEFORE the prev* reassignment
+    // below — otherwise both sides of the arrow render the current GOP's
+    // values ("fmt: PAL8 → PAL8"). Change detection above reads the real
+    // prev values, so only the message was wrong (OPUS-REVIEW finding 4).
+    const prevPfLabel = prevPf !== null ? gopPixelLabel(prevPf) : null;
+    const prevDims = prevW !== null && prevH !== null ? `${prevW}×${prevH}` : null;
+
     prevPf = pf;
     prevW = g.width;
     prevH = g.height;
 
     const notes: string[] = [];
-    if (pfChanged) notes.push(`fmt: ${gopPixelLabel(prevPf!)} → ${gopPixelLabel(pf)}`);
-    if (dimChanged) notes.push(`${prevW}×${prevH} → ${g.width}×${g.height}`);
+    if (pfChanged && prevPfLabel !== null) notes.push(`fmt: ${prevPfLabel} → ${gopPixelLabel(pf)}`);
+    if (dimChanged && prevDims !== null) notes.push(`${prevDims} → ${g.width}×${g.height}`);
     if (g.framerateNum != null) notes.push(`${g.framerateNum}/${g.framerateDen} fps`);
     if (g.audioCodec != null && g.audioCodec !== 0) notes.push(`audio chg`);
 

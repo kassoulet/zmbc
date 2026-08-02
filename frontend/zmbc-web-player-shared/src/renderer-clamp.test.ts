@@ -40,6 +40,8 @@ function createMockGL() {
     attachShader: vi.fn(), linkProgram: vi.fn(),
     getProgramParameter: vi.fn(() => true),
     getProgramInfoLog: vi.fn(() => ""),
+    deleteShader: vi.fn(),
+    deleteProgram: vi.fn(),
     createVertexArray: vi.fn(() => ({})),
     bindVertexArray: vi.fn(),
     createBuffer: vi.fn(() => ({})),

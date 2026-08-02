@@ -77,7 +77,8 @@ class MockAudioContext {
     (_buf: ArrayBuffer): Promise<AudioBuffer> =>
       Promise.resolve(new MockAudioBuffer() as unknown as AudioBuffer),
   );
-  resume = vi.fn();
+  resume = vi.fn(() => { this.state = "running"; });
+  suspend = vi.fn(() => { this.state = "suspended"; });
   close = vi.fn();
 }
 
@@ -334,6 +335,61 @@ describe("AudioContext suspended", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
+// pause / resume (OPUS-REVIEW finding 3 — pausing the video must stop audio)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("pause / resume", () => {
+  it("pause() suspends the AudioContext", async () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+    p.play(bytes);
+    await flushMicrotasks();
+
+    p.pause();
+    expect(audioCtx.suspend).toHaveBeenCalledTimes(1);
+    // The running source is left in place for a synced resume.
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+  });
+
+  it("pause() before audio ever started is a no-op", () => {
+    const p = new AudioPlayer();
+    expect(() => p.pause()).not.toThrow();
+    expect(audioCtx.suspend).not.toHaveBeenCalled();
+    expect(audioCtx.resume).not.toHaveBeenCalled();
+  });
+
+  it("resume() resumes a suspended context", async () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+    p.play(bytes);
+    await flushMicrotasks();
+
+    p.pause();
+    expect(audioCtx.suspend).toHaveBeenCalledTimes(1);
+    p.resume();
+    expect(audioCtx.resume).toHaveBeenCalledTimes(1);
+  });
+
+  it("resume() before audio ever started is a no-op", () => {
+    const p = new AudioPlayer();
+    expect(() => p.resume()).not.toThrow();
+    expect(audioCtx.resume).not.toHaveBeenCalled();
+  });
+
+  it("play() after pause() still auto-resumes the context", async () => {
+    const p = new AudioPlayer();
+    const bytes = new Uint8Array(10);
+    p.play(bytes);
+    await flushMicrotasks();
+
+    p.pause();
+    expect(audioCtx.suspend).toHaveBeenCalledTimes(1);
+    p.play(bytes);
+    expect(audioCtx.resume).toHaveBeenCalled();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
 // Edge cases
 // ═══════════════════════════════════════════════════════════════════════
 
@@ -367,5 +423,61 @@ describe("edge cases", () => {
     const p = new AudioPlayer();
     const empty = new Uint8Array(0);
     expect(() => p.play(empty)).not.toThrow();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Throttled playback — slow frame loop must not thrash the audio source
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("throttled playback", () => {
+  it("does not restart the source once per frame when frames are slow", async () => {
+    const player = new AudioPlayer();
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+
+    // 20x CPU throttle: the frame loop delivers a frame every ~120 ms, well
+    // past the 50 ms sequential-playback window. Every call is then
+    // misclassified as a seek and tears down / restarts the source.
+    for (let frame = 0; frame < 10; frame++) {
+      player.play(bytes, frame * 0.02, { sequential: true });
+      await flushMicrotasks();
+      vi.advanceTimersByTime(120);
+    }
+
+    expect(createdSources.length).toBe(1);
+  });
+
+  it("still switches source at a GOP boundary while sequential", async () => {
+    const player = new AudioPlayer();
+    const gop0 = new Uint8Array([1, 2, 3, 4]);
+    const gop1 = new Uint8Array([5, 6, 7, 8, 9]);
+
+    player.play(gop0, 0, { sequential: true });
+    await flushMicrotasks();
+    vi.advanceTimersByTime(120);
+
+    // New GOP: different bytes must start a new source even though the
+    // caller says it is playing sequentially.
+    player.play(gop1, 0, { sequential: true });
+    await flushMicrotasks();
+
+    expect(createdSources.length).toBe(2);
+  });
+
+  it("still restarts on a seek, which does not set sequential", async () => {
+    const player = new AudioPlayer();
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+
+    player.play(bytes, 0, { sequential: true });
+    await flushMicrotasks();
+    vi.advanceTimersByTime(120);
+
+    // seekTo() leaves `sequential` at its default, so the 50 ms fallback
+    // applies and the source restarts at the new offset.
+    player.play(bytes, 5.0);
+    await flushMicrotasks();
+
+    expect(createdSources.length).toBe(2);
+    expect(createdSources[1].start).toHaveBeenCalledWith(expect.any(Number), 5.0);
   });
 });

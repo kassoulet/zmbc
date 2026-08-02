@@ -127,8 +127,7 @@ export class Player {
   private bindEvents(): void {
     this.btnPlay.addEventListener("click", () => this.togglePlay());
     this.btnPrev.addEventListener("click", () => {
-      this.playing = false;
-      this.updatePlayButton();
+      this.pause();
       if (this.playlist.length > 1) {
         this.prevTrack();
       } else {
@@ -136,8 +135,7 @@ export class Player {
       }
     });
     this.btnNext.addEventListener("click", () => {
-      this.playing = false;
-      this.updatePlayButton();
+      this.pause();
       if (this.playlist.length > 1) {
         this.nextTrack();
       } else {
@@ -225,8 +223,7 @@ export class Player {
 
   private async loadFromFile(file: File): Promise<void> {
     this.setStatus(`Loading ${file.name}...`);
-    this.playing = false;
-    this.updatePlayButton();
+    this.pause();
 
     try {
       await this.decoder.initWasm();
@@ -240,8 +237,7 @@ export class Player {
 
   private async loadFromURL(url: string): Promise<void> {
     this.setStatus("Loading...");
-    this.playing = false;
-    this.updatePlayButton();
+    this.pause();
 
     try {
       await this.decoder.initWasm();
@@ -398,8 +394,7 @@ export class Player {
       // Click to play this track.
       item.addEventListener("click", () => {
         if (i !== this.currentTrackIdx) {
-          this.playing = false;
-          this.updatePlayButton();
+          this.pause();
           this.playTrack(i).catch((e) => {
             this.setStatus(`Error loading track: ${e.message}`);
           });
@@ -438,9 +433,25 @@ export class Player {
     this.playing = !this.playing;
     this.updatePlayButton();
     if (this.playing) {
+      // Resume audio from wherever it was suspended (mid-GOP pause/resume
+      // stays in sync with the frame).
+      this.audio.resume();
       this.lastFrameTime = performance.now();
       this.playLoop();
+    } else {
+      // Suspend the AudioContext so a paused video doesn't keep playing out
+      // up to a full GOP of audio. See OPUS-REVIEW finding 3.
+      this.audio.pause();
     }
+  }
+
+  /** Stop playback and suspend audio. Centralises the `playing=false`
+   *  transition so every pause path (transport buttons, keyboard arrows,
+   *  scrubber, track switch, export) also stops the audio. */
+  private pause(): void {
+    this.playing = false;
+    this.updatePlayButton();
+    this.audio.pause();
   }
 
   private updatePlayButton(): void {
@@ -477,7 +488,7 @@ export class Player {
       }
       this.lastFrameTime = now - (elapsed % intervalMs);
       this.pendingShowFrame = this.pendingShowFrame.then(() =>
-        this.showFrame(this.currentFrame).catch((e) => {
+        this.showFrame(this.currentFrame, true).catch((e) => {
           this.setStatus(`Decode error: ${e.message}`);
         })
       );
@@ -498,7 +509,11 @@ export class Player {
     );
   }
 
-  private async showFrame(index: number): Promise<void> {
+  /** @param sequential True only when the playback loop is advancing to the
+   *   next frame. Lets `AudioPlayer` keep the running source instead of
+   *   inferring "sequential vs seek" from wall-clock spacing, which
+   *   misfires once frames take longer than 50 ms (CPU throttling). */
+  private async showFrame(index: number, sequential = false): Promise<void> {
     if (!this.header) return;
 
     try {
@@ -526,13 +541,14 @@ export class Player {
         this.updateDetailsOverlay();
       }
 
-      // Play audio from the most recent GOP block at the
-      // correct per-frame offset for A/V sync.
+      // Only start audio while playing. Scrubbing / frame-stepping while
+      // paused must stay silent — starting a new source per step would
+      // audibly play every GOP crossed (see OPUS-REVIEW finding 3).
       const audio = this.decoder.lastAudio;
-      if (audio && audio.length > 0) {
+      if (this.playing && audio && audio.length > 0) {
         const gopStart = this.decoder.lastAudioStartFrame;
         const offset = gopAudioOffset(index, gopStart, this.header!);
-        this.audio.play(audio, offset);
+        this.audio.play(audio, offset, { sequential });
       }
     } catch (e: any) {
       this.setStatus(`Decode error: ${e.message}`);
@@ -620,8 +636,7 @@ export class Player {
     // Decoding while `playLoop()` is mid-`showFrame` corrupts it (same bug
     // class as the watch.ts thumbnail-grid race, 2026-08-01). Export gets
     // exclusive decoder access.
-    this.playing = false;
-    this.updatePlayButton();
+    this.pause();
 
     const fc = this.decoder.frameCount;
     const w = this.header.width;
@@ -712,8 +727,8 @@ export class Player {
       const max = this.decoder.frameCount;
       switch (e.key) {
         case " ": e.preventDefault(); this.togglePlay(); break;
-        case "ArrowRight": this.playing = false; this.updatePlayButton(); this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1)); break;
-        case "ArrowLeft": this.playing = false; this.updatePlayButton(); this.seekTo(Math.max(0, this.currentFrame - 1)); break;
+        case "ArrowRight": this.pause(); this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1)); break;
+        case "ArrowLeft": this.pause(); this.seekTo(Math.max(0, this.currentFrame - 1)); break;
         case "F1": e.preventDefault(); this.toggleDetails(); break;
       }
     };
@@ -726,10 +741,16 @@ export class Player {
   destroy(): void {
     this.playing = false;
     cancelAnimationFrame(this.animId);
-    this.audio.close();
-    this._decodeTimes = [];
+    // Detach the window/document listeners FIRST so no handler can fire
+    // mid-teardown while the renderer and decoder are being disposed.
     document.removeEventListener("keydown", this.boundKeydown);
     window.removeEventListener("resize", this._onResize);
+    this.audio.close();
+    // Release the WebGL context — browsers cap live contexts and force-lose
+    // the oldest past the limit, so every /player visit that skips this
+    // leaks a context and its GPU memory. See OPUS-REVIEW finding 2.
+    this.renderer.dispose();
+    this._decodeTimes = [];
     if (this._dragDropCleanup) {
       this._dragDropCleanup();
       this._dragDropCleanup = null;

@@ -326,7 +326,12 @@ if (isMockAuthEnabled()) {
   renderAuthOnRoute();
 }
 
-// Re-render auth button on route changes
+// Render the auth button ONCE at startup into a body-level container.
+// This is deliberately NOT wired to route changes: the container lives
+// outside #app so it survives navigation, and renderAuthButton adds a
+// window "zmbc-auth-changed" listener that would accumulate if this were
+// re-invoked per route. Re-renders happen via that event instead.
+// (OPUS-REVIEW finding 9b.)
 function renderAuthOnRoute(): void {
   // Remove any existing auth button container
   const existing = document.getElementById("auth-header-root");

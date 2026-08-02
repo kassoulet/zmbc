@@ -735,7 +735,13 @@ function renderChips(): void {
         const menuId = `filter-${category}-menu`;
         const menu = document.getElementById(menuId);
         if (menu) {
-          const cb = menu.querySelector(`input[value="${escapeHtml(value)}"]`) as HTMLInputElement;
+          // NOTE: the checkbox is written into innerHTML as
+          // `value="${escapeHtml(item)}"`, so the live DOM attribute holds
+          // the RAW value (the browser decodes entities on parse). Matching
+          // it therefore needs CSS.escape — HTML-escaping here would look for
+          // the encoded form and silently miss any value containing & < > " '
+          // (see OPUS-REVIEW finding 6).
+          const cb = menu.querySelector(`input[value="${CSS.escape(value)}"]`) as HTMLInputElement;
           if (cb) cb.checked = false;
           // If no filters left, check the "All" radio.
           const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
@@ -798,7 +804,11 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
   const editBtn = document.createElement("button");
   editBtn.className = "card-edit";
   editBtn.title = "Edit metadata";
-  editBtn.setAttribute("aria-label", `Edit metadata for ${escapeHtml(entry.title)}`);
+  // setAttribute takes a raw string — HTML-escaping here would double-encode
+  // (a title with & would be announced as "amp semicolon" by screen
+  // readers). No escaping needed for attribute assignment (see OPUS-REVIEW
+  // finding 9).
+  editBtn.setAttribute("aria-label", `Edit metadata for ${entry.title}`);
   editBtn.textContent = "✏️";
   editBtn.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -837,9 +847,12 @@ function cardInnerHtml(
 
   const badgesHtml = badges.length ? `<div class="card-badges">${badges.join("")}</div>` : "";
 
-  // Visibility badge
+  // Visibility badge. The value is interpolated into a class attribute, so
+  // it must be validated against the known vocabulary — a `!== "public"`
+  // check alone would let an arbitrary manifest value into the attribute
+  // (see OPUS-REVIEW finding 1).
   const visibility = (entry as any).visibility;
-  const visBadgeHtml = (visibility && visibility !== "public")
+  const visBadgeHtml = (visibility === "unlisted" || visibility === "private")
     ? `<span class="card-visibility-badge vis-${visibility}">${
         visibility === "unlisted" ? "🔗 Unlisted" : "🔒 Private"
       }</span>`
