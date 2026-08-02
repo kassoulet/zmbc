@@ -912,6 +912,66 @@ fn e2e_auto_mode_detects_sequence_and_encodes_solos() {
     );
 }
 
+/// The `pack` subcommand was renamed `encode` with NO hidden alias — this
+/// regression fence asserts `pack` is hard-rejected (clap exits non-zero
+/// with "unrecognized subcommand") and the top-level help lists `encode`
+/// as the encode entry point. Catches a future accidental alias or
+/// re-registration.
+#[test]
+fn e2e_encode_rename_pack_is_rejected_and_help_lists_encode() {
+    // Pure CLI-surface test: spawn the compiled test binary directly
+    // (no ffmpeg/ffprobe/cargo needed — nothing is encoded here).
+    let bin = env!("CARGO_BIN_EXE_zmbc-encoder");
+
+    // 1. `pack` must be rejected with a clear error.
+    let pack = Command::new(bin)
+        .arg("pack")
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn zmbc-encoder pack --help");
+    assert!(
+        !pack.status.success(),
+        "pack must be rejected, but the binary exited 0"
+    );
+    let pack_stderr = String::from_utf8_lossy(&pack.stderr);
+    assert!(
+        pack_stderr.contains("unrecognized subcommand") && pack_stderr.contains("pack"),
+        "pack rejection should name the subcommand; got: {pack_stderr}"
+    );
+
+    // 2. Top-level help must list `encode` (and not list `pack` as a
+    //    subcommand — the rename must not leave a visible alias).
+    let help = Command::new(bin)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn zmbc-encoder --help");
+    assert!(help.status.success(), "zmbc-encoder --help should exit 0");
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_stdout.contains("encode"),
+        "top-level help should list the encode subcommand; got:\n{help_stdout}"
+    );
+    // `pack` may legitimately appear in prose (e.g. "deep-pack"), so
+    // scope the no-alias check to the Commands block.
+    let commands_block = help_stdout
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("Commands:"))
+        .take_while(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !commands_block.contains("pack"),
+        "pack must not appear as a subcommand; Commands block:\n{commands_block}"
+    );
+
+    eprintln!(
+        "[e2e-encode-rename] PASS: `pack` rejected ({:?}), help lists `encode`",
+        pack_stderr.lines().next().unwrap_or(""),
+    );
+}
+
 // ── Streaming-decoder byte-parity across the concat GOP boundary ────────
 //
 // Audit follow-up to the streaming GOP decoder coverage matrix: the

@@ -125,6 +125,7 @@ counts; the post-audit-followup matrix is enumerated below.
 | `e2e_pack_bare_report_into_folder_output` | `e2e_concat_multi_input.rs` | ~8 s | `encode -o <dir>/ --report` (bare) writes `<dir>/<input-stem>.zmbc` and derives `<dir>/<input-stem>.html` — the folder-output + report-capture path end-to-end (report capture decodes via `seek_to_frame`, exercising the per-GOP PAL8 fix) |
 | `e2e_no_concat_bare_list_one_output_per_input` | `e2e_concat_multi_input.rs` | ~5 s | Bare-list `encode --from-video a b -o <dir>/ --no-concat` (single flag, multiple values — the shell-expanded-glob form) writes one `.zmbc` per input with each input's own frame count; mismatched specs encode independently (no concat uniformity check) |
 | `e2e_auto_mode_detects_sequence_and_encodes_solos` | `e2e_concat_multi_input.rs` | ~5 s | Default auto mode: a bare glob of `astral_001..003.avi` + `solo.avi` with no concat flag detects the `prefix_NNN` sequence, concatenates it into `<dir>/astral.zmbc` (summed frame count), and encodes the unrelated solo independently into `<dir>/solo.zmbc` |
+| `e2e_encode_rename_pack_is_rejected_and_help_lists_encode` | `e2e_concat_multi_input.rs` | ~0 s | Pure CLI-surface fence (no ffmpeg needed): `pack` exits non-zero with "unrecognized subcommand" and `--help` lists `encode` without `pack` — catches a future accidental alias |
 
 Both e2e tests are gated by `ffmpeg_available()` / `ffprobe_available()`
 and require fixture MKVs in `test-fixtures/`. Run with
