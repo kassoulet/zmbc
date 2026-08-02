@@ -190,8 +190,11 @@ pub(crate) enum Commands {
         opus_bitrate: u32,
 
         /// Generate a self-contained HTML report (input probe, output stats,
-        /// conversion stats, embedded PNG captures) to `<path>` after packing.
-        #[arg(long, value_name = "PATH")]
+        /// conversion stats, embedded PNG captures) after packing. `--report
+        /// PATH` writes it to `PATH`; a bare `--report` (no path) derives
+        /// the path from the output — `<output-stem>.html` (in a folder
+        /// output, `<dir>/<input-stem>.html`).
+        #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
         report: Option<String>,
 
         /// Number of frames captured in the encode-report HTML's Captures section.

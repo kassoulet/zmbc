@@ -12,7 +12,7 @@ use crate::decode::{DecodedFrame, ZmbzDecoder};
 use crate::error::ZmbzError;
 use crate::footer::ZmbcIndex;
 use crate::gop_block::{read_gop_block, GopTimeAudio};
-use crate::header::{ZmbcHeader, FIRST_GOP_OFFSET, HEADER_SIZE};
+use crate::header::{PixelFormat, ZmbcHeader, FIRST_GOP_OFFSET, HEADER_SIZE};
 
 /// Serialize any `ContainerBlock` back to its canonical wire bytes.
 #[allow(dead_code)]
@@ -252,11 +252,18 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             .saturating_sub(gop_start_frame)
             .min(k.saturating_sub(1));
 
-        let mut decoder = ZmbzDecoder::new(
-            gop.gop_width,
-            gop.gop_height,
-            self.header.pixel_format.bpp(),
-        );
+        // the encoder's per-GOP PAL8 auto-detection writes GOPs in a
+        // different pixel format than the header (e.g. an RGB565 header with
+        // pal8 GOPs for low-colour captures). Decode with the GOP's own
+        // pixel format, falling back to the header — same rule `verify`
+        // applies. Decoding with the header's bpp truncated the frame and
+        // broke `seek_to_frame` (and `--report` captures) on such files.
+        let gop_pf = if let Some(fmt_byte) = gop.gop_pixel_format {
+            PixelFormat::try_from(fmt_byte).unwrap_or(self.header.pixel_format)
+        } else {
+            self.header.pixel_format
+        };
+        let mut decoder = ZmbzDecoder::new_with_pixel_format(gop.gop_width, gop.gop_height, gop_pf);
 
         let frames = decoder.decode_gop_atomic(
             &gop.video.gop_video_payload,
@@ -562,6 +569,85 @@ mod tests {
         zidx_content.extend_from_slice(&ZIDX_SENTINEL);
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
         buf
+    }
+
+    /// Chunked file whose header claims RGB565 while the single GOP is
+    /// actually pal8 (per-GOP pixel format — what the encoder's PAL8
+    /// auto-detection writes for low-colour captures). Proves
+    /// `seek_to_frame` decodes with the GOP's own pixel format rather than
+    /// the header's, which previously truncated the frame ("expected N
+    /// bytes, got N − w×h") and broke `--report` captures.
+    fn write_zmbc_gop_chunked_pal8_gop() -> Vec<u8> {
+        use crate::chunk::write_chunk;
+        use crate::encode::ZmbzEncoder;
+        use crate::footer::ZIDX_SENTINEL;
+        use crate::gop_block::{GopAudioStream, GopBlock};
+
+        let width: u16 = 8;
+        let height: u16 = 8;
+        let compression = CompressionType::Zlib;
+
+        let mut header = make_header(width, height, 2);
+        header.flags = HeaderFlags::FOOTER_PRESENT
+            .with_index_frame_counts(true)
+            .with_per_gop_pixel_format(true);
+        let mut header_buf = Vec::new();
+        header.write(&mut header_buf).unwrap();
+        let header_content = header_buf[4..].to_vec();
+
+        let mut buf = Vec::new();
+        write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
+
+        // Grayscale palette (index i → (i, i, i)); two pal8 frames.
+        let mut palette = [0u8; 768];
+        for i in 0..256 {
+            palette[i * 3] = i as u8;
+            palette[i * 3 + 1] = i as u8;
+            palette[i * 3 + 2] = i as u8;
+        }
+        let mut encoder = ZmbzEncoder::new(width, height, PixelFormat::Pal8, compression);
+        let n = width as usize * height as usize;
+        let frame_a = vec![0u8; n];
+        let mut frame_b = vec![0u8; n];
+        frame_b[0] = 1;
+        let slices: Vec<&[u8]> = vec![frame_a.as_slice(), frame_b.as_slice()];
+        let video = encoder
+            .encode_gop_atomic_video(&slices, Some(&palette))
+            .unwrap();
+        let block = GopBlock::with_audio(2, video, GopAudioStream::default(), width, height, 0xFF)
+            .with_per_gop_pixel_format(Some(PixelFormat::Pal8.into()));
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).unwrap();
+        let chunk_size = (CHUNK_HEADER_SIZE + block_bytes.len()) as u32;
+        write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
+
+        // ZIDX chunk: one 8-byte entry (size | frame_count | reserved).
+        let mut zidx_content = Vec::new();
+        zidx_content.extend_from_slice(&chunk_size.to_le_bytes());
+        zidx_content.extend_from_slice(&2u16.to_le_bytes());
+        zidx_content.extend_from_slice(&0u16.to_le_bytes());
+        zidx_content.extend_from_slice(&ZIDX_SENTINEL);
+        write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+        buf
+    }
+
+    #[test]
+    fn seek_to_frame_honors_per_gop_pixel_format() {
+        let buf = write_zmbc_gop_chunked_pal8_gop();
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
+
+        let frame0 = reader.seek_to_frame(0).unwrap();
+        assert_eq!(frame0.width, 8);
+        assert_eq!(frame0.height, 8);
+        // Pal8 decodes to RGBA (4 bytes/pixel).
+        assert_eq!(frame0.pixels.len(), 8 * 8 * 4);
+        // All-zero frame → black; the grayscale palette maps index i → (i,i,i).
+        assert_eq!(&frame0.pixels[0..3], &[0, 0, 0]);
+
+        let frame1 = reader.seek_to_frame(1).unwrap();
+        assert_eq!(frame1.pixels.len(), 8 * 8 * 4);
+        // Frame B's first pixel is palette index 1 → (1, 1, 1).
+        assert_eq!(&frame1.pixels[0..3], &[1, 1, 1]);
     }
 
     #[test]

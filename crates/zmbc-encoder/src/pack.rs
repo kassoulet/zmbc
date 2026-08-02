@@ -197,6 +197,13 @@ pub(crate) fn run_encode_dispatch(
         return Err("must supply --from-video, --from-zmbc, or --input".into());
     }
     let output = resolve_output_path(output, from_video, from_zmbc, input)?;
+    // Bare `--report` (no path) derives the report path from the resolved
+    // output: `<output-stem>.html` — in a folder output that's
+    // `<dir>/<input-stem>.html`, one report per encoded input.
+    let report_path: Option<String> = match report_path {
+        Some("") => Some(derive_report_path(&output)),
+        other => other.map(str::to_owned),
+    };
 
     if let Some(zmbc_path) = from_zmbc {
         run_encode_from_zmbc(
@@ -241,7 +248,7 @@ pub(crate) fn run_encode_dispatch(
             zlib_level,
             audio_codec,
             opus_bitrate,
-            report_path,
+            report_path.as_deref(),
             report_frames,
             per_gop_time_audio,
             loose_concat,
@@ -250,11 +257,13 @@ pub(crate) fn run_encode_dispatch(
             meta_pairs,
         )
     } else if let Some(input_path) = input {
-        if let Some(rp) = report_path {
-            eprintln!(
-                "[zmbc-encoder] note: --report currently only supports --from-video; \
-                 ignoring --report {rp}"
-            );
+        if let Some(rp) = report_path.as_deref() {
+            if !rp.is_empty() {
+                eprintln!(
+                    "[zmbc-encoder] note: --report currently only supports --from-video; \
+                     ignoring --report {rp}"
+                );
+            }
         }
         let width = width
             .ok_or("--width is required when --input is used (auto-detected with --from-video)")?;
@@ -364,6 +373,17 @@ fn resolve_output_path(
         .join(format!("{stem}.zmbc"))
         .to_string_lossy()
         .into_owned())
+}
+
+/// Derive the HTML report path from a resolved `.zmbc` output by swapping
+/// the extension: `outdir/capture.zmbc` → `outdir/capture.html`. Used by
+/// the bare `--report` form (no explicit path given), so a folder output
+/// produces one report per input next to its `.zmbc`.
+fn derive_report_path(zmbc_output: &str) -> String {
+    Path::new(zmbc_output)
+        .with_extension("html")
+        .to_string_lossy()
+        .into_owned()
 }
 
 // ── private helpers ───────────────────────────────────────────────────────
@@ -1063,7 +1083,7 @@ fn write_zmbc_reencode(
 
 #[cfg(test)]
 mod tests {
-    use super::{output_is_directory, resolve_output_path};
+    use super::{derive_report_path, output_is_directory, resolve_output_path};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1158,5 +1178,18 @@ mod tests {
         let dir = unique_dir("noinput");
         assert!(resolve_output_path(&format!("{}/", dir.display()), &[], None, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derive_report_path_swaps_extension() {
+        // Folder output: report next to the derived .zmbc, per input.
+        assert_eq!(
+            derive_report_path("outdir/capture.zmbc"),
+            "outdir/capture.html"
+        );
+        // Plain file output.
+        assert_eq!(derive_report_path("capture.zmbc"), "capture.html");
+        // Extension-less output gains .html.
+        assert_eq!(derive_report_path("outdir/nodot"), "outdir/nodot.html");
     }
 }

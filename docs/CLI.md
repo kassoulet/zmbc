@@ -83,6 +83,10 @@ zmbc-encoder pack --from-video capture.avi -o outdir/
 # Multi-input concat into a directory — named after the first input
 zmbc-encoder pack --from-video clip1.avi --from-video clip2.avi -o outdir/  # → outdir/clip1.zmbc
 
+# Report next to the output — bare --report derives <output-stem>.html
+zmbc-encoder pack --from-video capture.avi -o outdir/ --report   # → outdir/capture.html
+zmbc-encoder pack --from-video capture.avi -o out.zmbc --report  # → out.html
+
 # Concatenate multiple inputs (all must share same format)
 zmbc-encoder pack --from-video clip1.avi --from-video clip2.avi -o merged.zmbc
 
