@@ -189,12 +189,43 @@ pub(crate) fn run_encode_dispatch(
     force_integer_zoom: bool,
     per_gop_pal8_detect: bool,
     meta_pairs: &[(String, String)],
+    batch: bool,
 ) -> Result<(), String> {
     let audio_codec = parse_audio_codec(audio_codec_name)?;
     let emit_footer = !no_footer_index;
 
     if from_video.is_empty() && from_zmbc.is_none() && input.is_none() {
         return Err("must supply --from-video, --from-zmbc, or --input".into());
+    }
+    // --batch: encode each --from-video input into its own output file
+    // inside the --output directory instead of concatenating them.
+    if batch {
+        if loose_concat || multi_res {
+            eprintln!(
+                "[zmbc-encoder] note: --loose-concat/--multi-res have no effect with --batch \
+                 (each input encodes independently)"
+            );
+        }
+        return run_encode_batch_from_video(
+            from_video,
+            external_audio,
+            output,
+            compression,
+            no_audio,
+            emit_footer,
+            keyframe_interval,
+            force_pal8,
+            force_integer_zoom,
+            zstd_level,
+            zlib_level,
+            audio_codec,
+            opus_bitrate,
+            report_path,
+            report_frames,
+            per_gop_time_audio,
+            per_gop_pal8_detect,
+            meta_pairs,
+        );
     }
     let output = resolve_output_path(output, from_video, from_zmbc, input)?;
     // Bare `--report` (no path) derives the report path from the resolved
@@ -316,6 +347,101 @@ pub(crate) fn run_encode_dispatch(
         // function. Kept as a defensive fallback.
         Err("must supply --from-video, --from-zmbc, or --input".into())
     }
+}
+
+// ── `--batch` (one output per input) ───────────────────────────────────────
+
+/// Encode every `--from-video` input into its own output file inside the
+/// `--output` directory (`<dir>/<input-stem>.zmbc` each), instead of
+/// concatenating them into one file. This is the batch mode requested for
+/// `pack --from-video 'dir/*.avi' -o out/ --batch`: each input is a
+/// single-input encode, so a mixed-resolution/framerate set encodes
+/// independently (no concat uniformity checks apply).
+///
+/// A bare `--report` (no path) derives `<dir>/<input-stem>.html` per
+/// input; an explicit `--report PATH` is rejected because a single path
+/// cannot hold N reports.
+#[allow(clippy::too_many_arguments)]
+fn run_encode_batch_from_video(
+    from_video: &[String],
+    external_audio: Option<&str>,
+    output: &str,
+    compression: CompressionType,
+    no_audio: bool,
+    emit_footer: bool,
+    keyframe_interval: usize,
+    force_pal8: bool,
+    force_integer_zoom: bool,
+    zstd_level: i32,
+    zlib_level: i32,
+    audio_codec: AudioCodec,
+    opus_bitrate: u32,
+    report_path: Option<&str>,
+    report_frames: usize,
+    per_gop_time_audio: bool,
+    per_gop_pal8_detect: bool,
+    meta_pairs: &[(String, String)],
+) -> Result<(), String> {
+    if from_video.is_empty() {
+        // The dispatch's no-input check fires only when ALL sources are
+        // empty, so a `--batch --from-zmbc x` / `--batch --input x` would
+        // otherwise reach here with an empty list and silently do nothing.
+        return Err("--batch requires --from-video inputs".into());
+    }
+    if !output_is_directory(output) {
+        return Err(format!(
+            "--batch requires --output to be a directory (existing directory or trailing '/'); \
+             got '{output}'"
+        ));
+    }
+    if let Some(rp) = report_path {
+        if !rp.is_empty() {
+            return Err(format!(
+                "--batch with --report {rp}: an explicit report path cannot hold N reports; \
+                 use bare --report to write one <dir>/<input-stem>.html per input"
+            ));
+        }
+    }
+    std::fs::create_dir_all(output)
+        .map_err(|e| format!("cannot create output directory '{output}': {e}"))?;
+
+    if let Some(ea) = external_audio {
+        eprintln!(
+            "[zmbc-encoder] --external-audio {} will replace all per-video audio tracks",
+            ea
+        );
+    }
+
+    for input in from_video {
+        let single: &[String] = std::slice::from_ref(input);
+        let out_path =
+            resolve_output_path(output, single, None, None).map_err(|e| format!("{input}: {e}"))?;
+        let report = report_path.map(|_| derive_report_path(&out_path));
+        streaming::run_encode_from_video(
+            single,
+            external_audio,
+            &out_path,
+            compression,
+            no_audio,
+            emit_footer,
+            keyframe_interval,
+            force_pal8,
+            force_integer_zoom,
+            zstd_level,
+            zlib_level,
+            audio_codec,
+            opus_bitrate,
+            report.as_deref(),
+            report_frames,
+            per_gop_time_audio,
+            false, // loose_concat: irrelevant for single-input encodes
+            false, // multi_res: irrelevant for single-input encodes
+            per_gop_pal8_detect,
+            meta_pairs,
+        )
+        .map_err(|e| format!("{input}: {e}"))?;
+    }
+    Ok(())
 }
 
 // ── `--output` directory resolution ────────────────────────────────────────
@@ -1191,5 +1317,107 @@ mod tests {
         assert_eq!(derive_report_path("capture.zmbc"), "capture.html");
         // Extension-less output gains .html.
         assert_eq!(derive_report_path("outdir/nodot"), "outdir/nodot.html");
+    }
+
+    // ── --batch mode ───────────────────────────────────────────────────
+
+    use super::run_encode_batch_from_video;
+    use zmbc_core::{AudioCodec, CompressionType};
+
+    /// --batch requires the --output to be a directory — a plain-file
+    /// output cannot hold N per-input outputs.
+    #[test]
+    fn batch_requires_directory_output() {
+        let err = run_encode_batch_from_video(
+            &["a.avi".to_string()],
+            None,
+            "out.zmbc", // plain file → must error before any encode
+            CompressionType::Zstd,
+            false,
+            true,
+            0,
+            false,
+            false,
+            19,
+            6,
+            AudioCodec::None,
+            160,
+            None,
+            3,
+            false,
+            true,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("--batch requires --output to be a directory"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// --batch with no --from-video inputs must error — a
+    /// `--batch --from-zmbc x` / `--batch --input x` combo would
+    /// otherwise reach the batch branch with an empty list and
+    /// silently encode nothing.
+    #[test]
+    fn batch_without_from_video_inputs_errors() {
+        let err = run_encode_batch_from_video(
+            &[],
+            None,
+            "outdir/",
+            CompressionType::Zstd,
+            false,
+            true,
+            0,
+            false,
+            false,
+            19,
+            6,
+            AudioCodec::None,
+            160,
+            None,
+            3,
+            false,
+            true,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("--batch requires --from-video inputs"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// --batch with an explicit --report PATH is rejected (one path
+    /// cannot hold N reports); only bare --report is allowed.
+    #[test]
+    fn batch_rejects_explicit_report_path() {
+        let dir = unique_dir("batch_report");
+        let err = run_encode_batch_from_video(
+            &["a.avi".to_string()],
+            None,
+            &format!("{}/", dir.display()),
+            CompressionType::Zstd,
+            false,
+            true,
+            0,
+            false,
+            false,
+            19,
+            6,
+            AudioCodec::None,
+            160,
+            Some("out.html"), // explicit path → must error
+            3,
+            false,
+            true,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("explicit report path cannot hold N reports"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

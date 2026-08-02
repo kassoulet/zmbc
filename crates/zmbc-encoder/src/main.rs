@@ -132,6 +132,7 @@ fn main() {
             multi_res,
             force_integer_zoom,
             no_per_gop_pal8_detect,
+            batch,
             meta,
         } => match crate::pack::run_encode_dispatch(
             &from_video,
@@ -171,6 +172,7 @@ fn main() {
                     std::process::exit(1);
                 }
             },
+            batch,
         ) {
             Ok(()) => {}
             Err(e) => {

@@ -62,13 +62,26 @@ pub(crate) enum Commands {
         /// audio produce silence.
         ///
         /// Mutually exclusive with --from-zmbc and --input.
+        ///
+        /// Multiple files after a single flag are also accepted
+        /// (`--from-video a b c`, e.g. a shell-expanded glob); both
+        /// forms are equivalent and concatenate in order.
         #[arg(
             short = 'V',
             long = "from-video",
             value_name = "VIDEO",
+            num_args = 1..,
             conflicts_with = "input"
         )]
         from_video: Vec<String>,
+
+        /// Encode each --from-video input into its own output file
+        /// inside the --output directory (`<dir>/<input-stem>.zmbc`
+        /// each) instead of concatenating them into one file. Requires
+        /// --output to be a directory. Bare `--report` then writes one
+        /// `<dir>/<input-stem>.html` per input.
+        #[arg(long)]
+        batch: bool,
 
         /// Re-encode an existing .zmbc file, optionally with different
         /// compression or audio codec. Mutually exclusive with

@@ -83,9 +83,17 @@ zmbc-encoder pack --from-video capture.avi -o outdir/
 # Multi-input concat into a directory — named after the first input
 zmbc-encoder pack --from-video clip1.avi --from-video clip2.avi -o outdir/  # → outdir/clip1.zmbc
 
+# Batch: one output per input in the directory (no concat — each input
+# encodes independently, so mixed formats/resolutions/framerates are fine).
+# A bare-list --from-video also works (shell-expanded glob form).
+zmbc-encoder pack --from-video a.avi b.avi c.avi -o outdir/ --batch  # → outdir/a.zmbc + outdir/b.zmbc + outdir/c.zmbc
+zmbc-encoder pack --from-video ./*.avi -o outdir/ --batch            # shell-expanded glob, one .zmbc per .avi
+
 # Report next to the output — bare --report derives <output-stem>.html
 zmbc-encoder pack --from-video capture.avi -o outdir/ --report   # → outdir/capture.html
 zmbc-encoder pack --from-video capture.avi -o out.zmbc --report  # → out.html
+# In batch mode, bare --report writes one <dir>/<input-stem>.html per input.
+zmbc-encoder pack --from-video a.avi b.avi -o outdir/ --batch --report  # → outdir/a.html + outdir/b.html
 
 # Concatenate multiple inputs (all must share same format)
 zmbc-encoder pack --from-video clip1.avi --from-video clip2.avi -o merged.zmbc
@@ -144,6 +152,7 @@ These flags work with all three input modes (`--from-video`,
 | `--force-integer-zoom` | _(off)_ | Force integer-zoom PAR detection (`--from-video`) |
 | `--loose-concat` | _(off)_ | Allow mismatched concat inputs (`--from-video`) |
 | `--multi-res` | _(off)_ | Preserve per-input resolution in concat (`--from-video`) |
+| `--batch` | _(off)_ | One output per `--from-video` input in the output dir (`--from-video`) |
 | `-w, --width <N>` | _(auto)_ | Width in pixels (`--input` only) |
 | `-H, --height <N>` | _(auto)_ | Height in pixels (`--input` only) |
 | `--framerate <NUM/DEN>` | _(auto)_ | Exact rational framerate (`--input` only) |

@@ -716,6 +716,102 @@ fn e2e_pack_bare_report_into_folder_output() {
     );
 }
 
+/// `--batch` mode with a bare-list `--from-video a b` (single flag,
+/// multiple values — the shell-expanded-glob form) writes **one output
+/// per input** inside the `--output` directory instead of concatenating:
+/// `-o <dir>/ --from-video a b --batch` → `<dir>/a.zmbc` + `<dir>/b.zmbc`,
+/// each carrying its own source frame count (not the sum).
+///
+/// Exercises two things at once:
+///   1. The `num_args = 1..` `--from-video` form, so a shell-expanded
+///      glob (`pack --from-video *.avi …`) parses without an
+///      "unexpected argument" error.
+///   2. The `--batch` dispatch branch: each input is a single-input
+///      encode (no concat uniformity checks), so mismatched inputs
+///      encode independently.
+#[test]
+fn e2e_batch_mode_bare_list_one_output_per_input() {
+    if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
+        eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
+        return;
+    }
+
+    let tmp = TestTempDir::new("e2e_batch_list");
+    let clip_a = tmp.path().join("alpha.mkv");
+    let clip_b = tmp.path().join("beta.mkv");
+    let out_dir = tmp.path().join("encoded");
+    let out_dir_slash = format!("{}/", out_dir.display());
+
+    // Deliberately mismatched specs (different resolution + framerate):
+    // batch must encode them independently, no concat uniformity reject.
+    generate_test_clip(&clip_a, 64, 48, 30, 1, "rgb24", 1.0);
+    generate_test_clip(&clip_b, 96, 72, 60, 1, "rgb24", 1.0);
+
+    let n_a = clip_frame_count(&clip_a);
+    let n_b = clip_frame_count(&clip_b);
+    assert!(n_a > 0 && n_b > 0, "ffmpeg produced empty source clips");
+
+    // Bare-list form: ONE --from-video flag carrying both values.
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .arg("pack")
+        .arg("--from-video")
+        .arg(&clip_a)
+        .arg(&clip_b)
+        .arg("-o")
+        .arg(&out_dir_slash)
+        .arg("--mode")
+        .arg("zlib")
+        .arg("--no-audio")
+        .arg("--batch");
+    cmd.stdin(std::process::Stdio::null());
+    let output = cmd.output().expect("spawn cargo run --bin zmbc-encoder");
+    assert!(
+        output.status.success(),
+        "zmbc-encoder pack --from-video a b -o <dir>/ --batch failed (status={}):\nStderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    // One .zmbc per input, each with its own (not summed) frame count.
+    let zmbc_a = out_dir.join("alpha.zmbc");
+    let zmbc_b = out_dir.join("beta.zmbc");
+    assert!(
+        zmbc_a.exists(),
+        "batch output for alpha missing: {}",
+        zmbc_a.display()
+    );
+    assert!(
+        zmbc_b.exists(),
+        "batch output for beta missing: {}",
+        zmbc_b.display()
+    );
+    assert_eq!(
+        zmbc_frame_count(&zmbc_a),
+        n_a,
+        "batch alpha.zmbc frame_count should equal alpha's own source ({n_a}), \
+         not the concat sum {}",
+        n_a + n_b
+    );
+    assert_eq!(
+        zmbc_frame_count(&zmbc_b),
+        n_b,
+        "batch beta.zmbc frame_count should equal beta's own source ({n_b}), \
+         not the concat sum {}",
+        n_a + n_b
+    );
+
+    eprintln!(
+        "[e2e-batch-list] PASS: {n_a}-frame alpha.mkv + {n_b}-frame beta.mkv \
+         → {} ({} fr) + {} ({} fr), no concat",
+        zmbc_a.display(),
+        n_a,
+        zmbc_b.display(),
+        n_b,
+    );
+}
+
 // ── Streaming-decoder byte-parity across the concat GOP boundary ────────
 //
 // Audit follow-up to the streaming GOP decoder coverage matrix: the
