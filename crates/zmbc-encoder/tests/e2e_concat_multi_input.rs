@@ -912,6 +912,138 @@ fn e2e_auto_mode_detects_sequence_and_encodes_solos() {
     );
 }
 
+/// per-GOP variants: auto mode must concat a heterogeneous
+/// `prefix_NNN` sequence (different dimensions + pixel formats) into ONE
+/// `.zmbc` where each GOP keeps its own resolution + pixel format — instead
+/// of hard-rejecting on the spec mismatch like explicit `--concat` does
+/// (the user's real-world `astral_001..006.avi` capture set).
+///
+/// Asserts end-to-end through the real binary:
+///   1. `seq_001.avi` (64×48 rgb24) + `seq_002.avi` (96×72 rgb555le) under
+///      the same `seq_` prefix encode into `<dir>/seq.zmbc` with the summed
+///      frame count.
+///   2. The header's global pixel format is the greedy maximum (rgb24 /
+///      Rgb888) and FLAG_PER_GOP_PIXEL_FORMAT is set.
+///   3. Seeking to input 2's first frame decodes at 96×72 (its own per-GOP
+///      dims + bpp), proving the per-GOP pixel-format decode path works
+///      (SeekableZmbcReader honors `gop_pixel_format`).
+///   4. `verify` decodes every GOP cleanly (it recreates the inner decoder
+///      with each GOP's own pixel format).
+#[test]
+fn e2e_auto_mode_concats_heterogeneous_sequence_per_gop_variants() {
+    if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
+        eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
+        return;
+    }
+
+    let tmp = TestTempDir::new("e2e_auto_variants");
+    let out_dir = tmp.path().join("encoded");
+    let out_dir_slash = format!("{}/", out_dir.display());
+    let clip_a = tmp.path().join("seq_001.avi");
+    let clip_b = tmp.path().join("seq_002.avi");
+
+    // Deliberately heterogeneous sequence: different dims AND pixel formats.
+    generate_test_clip(&clip_a, 64, 48, 30, 1, "rgb24", 1.0);
+    generate_test_clip(&clip_b, 96, 72, 30, 1, "rgb555le", 1.0);
+    let n_a = clip_frame_count(&clip_a);
+    let n_b = clip_frame_count(&clip_b);
+    assert!(n_a > 0 && n_b > 0, "ffmpeg produced empty clips");
+
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .arg("encode")
+        .arg("--from-video")
+        .arg(&clip_a)
+        .arg(&clip_b)
+        .arg("-o")
+        .arg(&out_dir_slash)
+        .arg("--mode")
+        .arg("zlib")
+        .arg("--no-audio")
+        // Deterministic: disable the per-GOP PAL8 auto-detect so the
+        // only per-GOP pixel-format stamps come from the variants path.
+        .arg("--no-per-gop-pal8-detect");
+    cmd.stdin(std::process::Stdio::null());
+    let output = cmd.output().expect("spawn cargo run --bin zmbc-encoder");
+    assert!(
+        output.status.success(),
+        "zmbc-encoder encode auto heterogeneous failed (status={}):\nStderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let zmbc = out_dir.join("seq.zmbc");
+    assert!(
+        zmbc.exists(),
+        "heterogeneous sequence should concat into seq.zmbc: {}",
+        zmbc.display()
+    );
+
+    // Header: greedy-max pixel format + per-GOP pixel-format flag + summed
+    // frame count, then per-GOP dims/pf decode on both inputs' GOPs.
+    use zmbc_core::SeekableZmbcReader;
+    let mut reader = SeekableZmbcReader::new(std::fs::File::open(&zmbc).expect("open seq.zmbc"))
+        .unwrap_or_else(|e| panic!("parse seq.zmbc header: {e}"));
+    let header = reader.header();
+    assert_eq!(
+        header.frame_count,
+        n_a + n_b,
+        "seq.zmbc frame_count should sum both inputs ({n_a}+{n_b})"
+    );
+    assert_eq!(
+        header.pixel_format,
+        zmbc_core::PixelFormat::Rgb888,
+        "header pixel format must be the greedy max (rgb24 bpp=3 > rgb555 bpp=2)"
+    );
+    assert!(
+        header.flags.has_per_gop_pixel_format(),
+        "FLAG_PER_GOP_PIXEL_FORMAT must be set for a heterogeneous sequence"
+    );
+
+    let frame_a = reader.seek_to_frame(0).unwrap();
+    assert_eq!(
+        (frame_a.width, frame_a.height),
+        (64, 48),
+        "input 1's GOP keeps its own dims"
+    );
+    assert_eq!(frame_a.pixels.len(), 64 * 48 * 4);
+    let frame_b = reader.seek_to_frame(n_a as u64).unwrap();
+    assert_eq!(
+        (frame_b.width, frame_b.height),
+        (96, 72),
+        "input 2's GOP keeps its own dims (per-GOP variants)"
+    );
+    assert_eq!(
+        frame_b.pixels.len(),
+        96 * 72 * 4,
+        "input 2 decodes at its own bpp (Rgb555, not the header's Rgb888)"
+    );
+    drop(reader);
+
+    // `verify` decodes every GOP with its own pixel format.
+    let verify = Command::new(env!("CARGO"))
+        .current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .arg("verify")
+        .arg("--input")
+        .arg(&zmbc)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn zmbc-encoder verify");
+    assert!(
+        verify.status.success(),
+        "verify failed on heterogeneous variants file (status={}):\nStderr:\n{}",
+        verify.status,
+        String::from_utf8_lossy(&verify.stderr),
+    );
+
+    eprintln!(
+        "[e2e-auto-variants] PASS: {n_a}+{n_b} frames, header pf = greedy max, \
+         per-GOP dims/pf decode + verify clean"
+    );
+}
+
 /// The `pack` subcommand was renamed `encode` with NO hidden alias — this
 /// regression fence asserts `pack` is hard-rejected (clap exits non-zero
 /// with "unrecognized subcommand") and the top-level help lists `encode`

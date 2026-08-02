@@ -304,11 +304,20 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
             let audio_compressed =
                 u32::from_le_bytes([lead_in[0x0F], lead_in[0x10], lead_in[0x11], lead_in[0x12]]);
             let frame_count = u16::from_le_bytes([lead_in[0x0D], lead_in[0x0E]]);
+            // the GOP's own dims sit at lead-in offsets 0x17/0x19
+            // (per-GOP variants: each input keeps its native resolution).
+            let gop_width = u16::from_le_bytes([lead_in[0x17], lead_in[0x18]]);
+            let gop_height = u16::from_le_bytes([lead_in[0x19], lead_in[0x1A]]);
 
-            // skip the gop_pixel_format byte when the flag is set,
-            // so GopTimeAudio::read starts at the right offset.
+            // /capture the per-GOP pixel-format byte (1 byte
+            // right after the 28-byte lead-in) when the flag is set, instead
+            // of just skipping it, so the resolved effective format can be
+            // reported. Falls back to the header's global format otherwise.
+            let mut gop_pixel_format = self.header.pixel_format as u8;
             if expect_pixel_format {
-                self.source.seek(SeekFrom::Current(1))?;
+                let mut b = [0u8; 1];
+                self.source.read_exact(&mut b)?;
+                gop_pixel_format = b[0];
             }
 
             let (gop_framerate_num, gop_framerate_den, gop_audio_sample_rate) = if expect_time_audio
@@ -327,10 +336,13 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
                 )
             };
 
-            stats.push(GopStat::new_with_time_audio(
+            stats.push(GopStat::new_with_variants(
                 frame_count,
                 video_compressed,
                 audio_compressed,
+                gop_width,
+                gop_height,
+                gop_pixel_format,
                 gop_framerate_num,
                 gop_framerate_den,
                 gop_audio_sample_rate,
@@ -659,9 +671,27 @@ mod tests {
         for s in &stats {
             assert_eq!(s.gop_framerate_num, 60);
             assert_eq!(s.gop_framerate_den, 1);
+            // No per-GOP pixel-format flag: resolved format = header's.
+            assert_eq!(s.gop_pixel_format, PixelFormat::Rgb565 as u8);
         }
         assert_eq!(stats[0].frame_count, 3);
         assert_eq!(stats[1].frame_count, 5);
+    }
+
+    /// /`gop_stats` surfaces each GOP's own resolution + pixel
+    /// format from the lead-in — the per-GOP variants / per-GOP PAL8 case
+    /// the encode report's Per-GOP detail table renders.
+    #[test]
+    fn gop_stats_reports_per_gop_dims_and_pixel_format() {
+        let buf = write_zmbc_gop_chunked_pal8_gop();
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
+        let stats = reader.gop_stats().unwrap();
+        assert_eq!(stats.len(), 1);
+        // The pal8 fixture's GOP is 8×8 and stamps Pal8 under an RGB565
+        // header — the resolved per-GOP values must win over the header.
+        assert_eq!(stats[0].gop_width, 8);
+        assert_eq!(stats[0].gop_height, 8);
+        assert_eq!(stats[0].gop_pixel_format, PixelFormat::Pal8 as u8);
     }
 
     #[test]

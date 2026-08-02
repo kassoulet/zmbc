@@ -619,15 +619,29 @@ pub struct GopStat {
     /// §6.35 resolved per-GOP audio sample rate (Hz) — same
     /// resolved-or-header-fallback contract as the framerate fields.
     pub gop_audio_sample_rate: u32,
+    /// resolved per-GOP video dimensions — the GOP lead-in's
+    /// `gop_width`/`gop_height` (each input keeps its own resolution in
+    /// per-GOP variants concat; equal to the header for uniform files).
+    /// `(0, 0)` for synthetic/legacy stats that never populated them.
+    pub gop_width: u16,
+    pub gop_height: u16,
+    /// /resolved per-GOP pixel format byte — the lead-in's
+    /// `gop_pixel_format` when `FLAG_PER_GOP_PIXEL_FORMAT` is set, else the
+    /// header's global `pixel_format`. `0` (not a valid `PixelFormat`) for
+    /// synthetic/legacy stats that never populated it.
+    pub gop_pixel_format: u8,
 }
 
 impl GopStat {
     /// Construct from raw lead-in fields. `frame_count` MUST be > 0 for the derived `avg_frame_size_bytes` to be meaningful; this constructor guards against the degenerate case.
     pub fn new(frame_count: u16, video_compressed_bytes: u32, audio_compressed_bytes: u32) -> Self {
-        Self::new_with_time_audio(
+        Self::new_with_variants(
             frame_count,
             video_compressed_bytes,
             audio_compressed_bytes,
+            0,
+            0,
+            0,
             0,
             0,
             0,
@@ -647,6 +661,36 @@ impl GopStat {
         gop_framerate_den: u32,
         gop_audio_sample_rate: u32,
     ) -> Self {
+        Self::new_with_variants(
+            frame_count,
+            video_compressed_bytes,
+            audio_compressed_bytes,
+            0,
+            0,
+            0,
+            gop_framerate_num,
+            gop_framerate_den,
+            gop_audio_sample_rate,
+        )
+    }
+
+    /// Full constructor including per-GOP dimensions + pixel format.
+    /// `gop_pixel_format` is the *resolved* effective format (per-GOP byte
+    /// when `FLAG_PER_GOP_PIXEL_FORMAT` is set, else the header's global
+    /// pixel format) — pass `0` when unknown. `gop_width`/`gop_height` are
+    /// the GOP lead-in's own dims; pass `(0, 0)` when unknown.
+    #[allow(clippy::too_many_arguments)] // house style: multi-arg ctors in this repo
+    pub fn new_with_variants(
+        frame_count: u16,
+        video_compressed_bytes: u32,
+        audio_compressed_bytes: u32,
+        gop_width: u16,
+        gop_height: u16,
+        gop_pixel_format: u8,
+        gop_framerate_num: u32,
+        gop_framerate_den: u32,
+        gop_audio_sample_rate: u32,
+    ) -> Self {
         let avg_frame_size_bytes = if frame_count > 0 {
             video_compressed_bytes as f64 / frame_count as f64
         } else {
@@ -660,6 +704,9 @@ impl GopStat {
             gop_framerate_num,
             gop_framerate_den,
             gop_audio_sample_rate,
+            gop_width,
+            gop_height,
+            gop_pixel_format,
         }
     }
 }

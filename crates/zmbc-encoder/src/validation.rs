@@ -558,12 +558,14 @@ pub(crate) fn validate_concat_inputs(
     input_paths: &[String],
     loose_concat: bool,
     multi_res: bool,
+    per_gop_variants: bool,
 ) -> Result<(), String> {
     validate_concat_inputs_with_writer(
         probes,
         input_paths,
         loose_concat,
         multi_res,
+        per_gop_variants,
         &mut std::io::stderr(),
     )
 }
@@ -573,6 +575,7 @@ pub(crate) fn validate_concat_inputs_with_writer<W: Write>(
     input_paths: &[String],
     loose_concat: bool,
     multi_res: bool,
+    per_gop_variants: bool,
     warn: &mut W,
 ) -> Result<(), String> {
     if probes.len() != input_paths.len() {
@@ -644,46 +647,82 @@ pub(crate) fn validate_concat_inputs_with_writer<W: Write>(
     let first = &probes[0];
     let first_path = &input_paths[0];
     for (idx, (p, path)) in probes.iter().zip(input_paths.iter()).enumerate().skip(1) {
+        // per-GOP variants: resolution, pixel format, and framerate
+        // mismatches are all representable inside a single file — per-GOP
+        // `gop_width`/`gop_height` (--multi-res), the per-GOP
+        // `gop_pixel_format` byte (FLAG_PER_GOP_PIXEL_FORMAT), and
+        // framerate coercion to the first input's rate via ffmpeg `-r`.
+        // Auto mode therefore relaxes those three to a single stderr
+        // warning instead of hard-rejecting. Audio stays strict in both
+        // modes: the container carries ONE audio stream (sample rate /
+        // channels / codec) for the whole file, so audio specs must still
+        // match across all inputs.
+        let mut relaxed: Vec<&str> = Vec::new();
         if !multi_res && (p.width != first.width || p.height != first.height) {
-            return Err(format!(
-                "--from-video concat: input {} ({}) is {}x{}, \
-                 but input 1 ({}) is {}x{}; dimensions must match across all inputs \
-                 (use --multi-res to keep each input's native resolution, or \
-                 --loose-concat to re-encode to the first input's spec)",
-                idx + 1,
-                path,
-                p.width,
-                p.height,
-                first_path,
-                first.width,
-                first.height,
-            ));
+            if per_gop_variants {
+                relaxed.push("resolution");
+            } else {
+                return Err(format!(
+                    "--from-video concat: input {} ({}) is {}x{}, \
+                     but input 1 ({}) is {}x{}; dimensions must match across all inputs \
+                     (use --multi-res to keep each input's native resolution, or \
+                     --loose-concat to re-encode to the first input's spec)",
+                    idx + 1,
+                    path,
+                    p.width,
+                    p.height,
+                    first_path,
+                    first.width,
+                    first.height,
+                ));
+            }
         }
         if p.pixel_format != first.pixel_format {
-            return Err(format!(
-                "--from-video concat: input {} ({}) has pixel format {:?}, \
-                 but input 1 ({}) is {:?}; pixel format must match across all inputs \
-                 (cross-format transcode is a follow-up)",
-                idx + 1,
-                path,
-                p.pixel_format,
-                first_path,
-                first.pixel_format,
-            ));
+            if per_gop_variants {
+                relaxed.push("pixel_format");
+            } else {
+                return Err(format!(
+                    "--from-video concat: input {} ({}) has pixel format {:?}, \
+                     but input 1 ({}) is {:?}; pixel format must match across all inputs \
+                     (cross-format transcode is a follow-up)",
+                    idx + 1,
+                    path,
+                    p.pixel_format,
+                    first_path,
+                    first.pixel_format,
+                ));
+            }
         }
         if p.framerate.num != first.framerate.num || p.framerate.den != first.framerate.den {
-            return Err(format!(
-                "--from-video concat: input {} ({}) has framerate {}/{}, \
-                 but input 1 ({}) is {}/{}; framerate must match exactly \
-                 (rational num AND den, not float-equal)",
+            if per_gop_variants {
+                relaxed.push("framerate");
+            } else {
+                return Err(format!(
+                    "--from-video concat: input {} ({}) has framerate {}/{}, \
+                     but input 1 ({}) is {}/{}; framerate must match exactly \
+                     (rational num AND den, not float-equal)",
+                    idx + 1,
+                    path,
+                    p.framerate.num,
+                    p.framerate.den,
+                    first_path,
+                    first.framerate.num,
+                    first.framerate.den,
+                ));
+            }
+        }
+        if per_gop_variants && !relaxed.is_empty() {
+            writeln!(
+                warn,
+                "[zmbc-encoder] per-GOP variants: input {} ({}) differs from input 1 ({}): \
+                 {} — each GOP keeps its own resolution + pixel format; mismatched framerates \
+                 are coerced to input 1's rate",
                 idx + 1,
                 path,
-                p.framerate.num,
-                p.framerate.den,
                 first_path,
-                first.framerate.num,
-                first.framerate.den,
-            ));
+                relaxed.join(", "),
+            )
+            .map_err(|e| format!("write per-GOP variants warning: {e}"))?;
         }
         if p.has_audio != first.has_audio {
             return Err(format!(
@@ -836,7 +875,7 @@ mod validate_concat_tests {
     #[test]
     fn empty_slice_passes() {
         assert!(
-            validate_concat_inputs(&[], &[], false, false).is_ok(),
+            validate_concat_inputs(&[], &[], false, false, false).is_ok(),
             "empty slice is a no-op"
         );
     }
@@ -845,7 +884,7 @@ mod validate_concat_tests {
     fn single_element_passes() {
         let probe = default_probe();
         assert!(
-            validate_concat_inputs(&[probe], &[path("only.avi")], false, false).is_ok(),
+            validate_concat_inputs(&[probe], &[path("only.avi")], false, false, false).is_ok(),
             "single-element slice is byte-identical to the single-file path"
         );
     }
@@ -855,7 +894,7 @@ mod validate_concat_tests {
         let probe = default_probe();
         let probes = vec![probe.clone(), probe];
         let paths = vec![path("a.avi"), path("b.avi")];
-        assert!(validate_concat_inputs(&probes, &paths, false, false).is_ok());
+        assert!(validate_concat_inputs(&probes, &paths, false, false, false).is_ok());
     }
 
     #[test]
@@ -882,8 +921,14 @@ mod validate_concat_tests {
             0,
             None,
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
-            .unwrap_err();
+        let err = validate_concat_inputs(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("pixel format"), "err names parameter: {err}");
         assert!(
             err.contains("b.avi") && err.contains("a.avi"),
@@ -915,8 +960,14 @@ mod validate_concat_tests {
             0,
             None,
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
-            .unwrap_err();
+        let err = validate_concat_inputs(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("framerate"), "err: {err}");
         assert!(
             err.contains("5012") && err.contains("5000"),
@@ -948,8 +999,14 @@ mod validate_concat_tests {
             0,
             None,
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
-            .unwrap_err();
+        let err = validate_concat_inputs(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.contains("framerate"),
             "exact-rational mismatch must be rejected even when floats round equal: {err}"
@@ -985,6 +1042,7 @@ mod validate_concat_tests {
             &[path("silent.avi"), path("loud.avi")],
             false,
             false,
+            false,
         )
         .unwrap_err();
         assert!(err.contains("has_audio"), "err: {err}");
@@ -1018,8 +1076,14 @@ mod validate_concat_tests {
             2,
             Some("aac"),
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
-            .unwrap_err();
+        let err = validate_concat_inputs(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("sample rate"), "err: {err}");
     }
 
@@ -1047,8 +1111,14 @@ mod validate_concat_tests {
             1,
             Some("aac"),
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
-            .unwrap_err();
+        let err = validate_concat_inputs(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("channel"), "err: {err}");
     }
 
@@ -1076,8 +1146,14 @@ mod validate_concat_tests {
             2,
             Some("mp3"),
         );
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
-            .unwrap_err();
+        let err = validate_concat_inputs(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("codec"), "err: {err}");
     }
 
@@ -1086,8 +1162,14 @@ mod validate_concat_tests {
         let a = default_probe();
         let mut b = default_probe();
         b.width = 768; // default_probe has width=384
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
-            .unwrap_err();
+        let err = validate_concat_inputs(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.contains("384") && err.contains("768"),
             "err names both widths so the user can spot the diff: {err}"
@@ -1108,8 +1190,14 @@ mod validate_concat_tests {
         let a = default_probe();
         let mut b = default_probe();
         b.height = 480; // default_probe has height=272
-        let err = validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false)
-            .unwrap_err();
+        let err = validate_concat_inputs(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(
             err.contains("272") && err.contains("480"),
             "err names both heights: {err}"
@@ -1147,6 +1235,7 @@ mod validate_concat_tests {
             &[path("a.avi"), path("b.avi"), path("c.avi")],
             false,
             false,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -1161,8 +1250,8 @@ mod validate_concat_tests {
     #[test]
     fn mismatched_slice_lengths_returns_invariant_error() {
         let probe = default_probe();
-        let err =
-            validate_concat_inputs(&[probe], &[path("a"), path("b")], false, false).unwrap_err();
+        let err = validate_concat_inputs(&[probe], &[path("a"), path("b")], false, false, false)
+            .unwrap_err();
         assert!(err.contains("invariant"), "err: {err}");
     }
 
@@ -1182,6 +1271,7 @@ mod validate_concat_tests {
             &[path("a.avi"), path("b.avi")],
             true,
             false,
+            false,
             &mut buf,
         );
         assert!(result.is_ok(), "loose mode must accept mismatched inputs");
@@ -1194,6 +1284,99 @@ mod validate_concat_tests {
             warning.contains("resolution"),
             "warning must name the coerced field: {warning}"
         );
+    }
+
+    /// per-GOP variants: a pixel-format mismatch that would hard-reject
+    /// in strict mode must pass with a stderr warning naming the relaxed
+    /// field (each GOP carries its own `gop_pixel_format` byte under
+    /// FLAG_PER_GOP_PIXEL_FORMAT).
+    #[test]
+    fn per_gop_variants_pixel_format_mismatch_passes_and_warns() {
+        let a = default_probe();
+        let mut b = default_probe();
+        b.pixel_format = PixelFormat::Rgb555;
+        let mut buf = Vec::new();
+        let result = validate_concat_inputs_with_writer(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            false,
+            false,
+            true,
+            &mut buf,
+        );
+        assert!(
+            result.is_ok(),
+            "variants mode must accept a pixel-format mismatch"
+        );
+        let warning = String::from_utf8(buf).expect("warning is valid UTF-8");
+        assert!(
+            warning.contains("pixel_format"),
+            "warning must name the relaxed field: {warning}"
+        );
+    }
+
+    /// per-GOP variants: framerate mismatch passes (coerced to the
+    /// first input's rate via ffmpeg `-r`), with a warning — unlike strict
+    /// mode which hard-rejects on the exact rational.
+    #[test]
+    fn per_gop_variants_framerate_mismatch_passes_and_warns() {
+        let a = default_probe();
+        let mut b = default_probe();
+        b.framerate = Framerate {
+            num: 6000,
+            den: 100,
+        };
+        let mut buf = Vec::new();
+        let result = validate_concat_inputs_with_writer(
+            &[a, b],
+            &[path("a.avi"), path("b.avi")],
+            false,
+            false,
+            true,
+            &mut buf,
+        );
+        assert!(
+            result.is_ok(),
+            "variants mode must accept a framerate mismatch"
+        );
+        let warning = String::from_utf8(buf).expect("warning is valid UTF-8");
+        assert!(
+            warning.contains("framerate"),
+            "warning must name the relaxed field: {warning}"
+        );
+    }
+
+    /// per-GOP variants: audio specs stay strict even in variants mode
+    /// — the container carries ONE audio stream for the whole file, so a
+    /// sample-rate mismatch must still hard-reject.
+    #[test]
+    fn per_gop_variants_audio_mismatch_still_rejects() {
+        let a = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            true,
+            48000,
+            2,
+            Some("aac"),
+        );
+        let b = mk_probe(
+            Framerate {
+                num: 5012,
+                den: 100,
+            },
+            PixelFormat::Rgb888,
+            true,
+            44100,
+            2,
+            Some("aac"),
+        );
+        let err =
+            validate_concat_inputs(&[a, b], &[path("a.avi"), path("b.avi")], false, false, true)
+                .unwrap_err();
+        assert!(err.contains("sample rate"), "err: {err}");
     }
 }
 

@@ -397,10 +397,48 @@ fn render_per_gop_section_emits_when_present_and_suppresses_when_empty() {
     // Detail table header + all 3 GOPs present.
     assert!(html.contains("GOP #"));
     assert!(html.contains("Avg frame size"));
+    // resolution + pixel format columns are part of the header.
+    assert!(html.contains("Resolution"));
+    assert!(html.contains("Pix fmt"));
     // Total frames = 600 + 600 + 123 = 1323.
     assert!(html.contains("1323"), "total frames in aggregates");
     // Total video bytes = 30000 + 45000 + 9000 = 84000.
     assert!(html.contains("84000"), "total video bytes in aggregates");
+}
+
+/// the Per-GOP detail table renders each GOP's own resolution +
+/// pixel format (from `GopStat::gop_width`/`gop_height`/`gop_pixel_format`)
+/// — the per-GOP variants case where heterogeneous inputs vary per GOP.
+/// Synthetic stats with unknown dims show an em-dash for both.
+#[test]
+fn per_gop_table_renders_resolution_and_pixel_format() {
+    let mut ctx = make_full_layout_ctx();
+    use zmbc_core::GopStat;
+    ctx.output.per_gop_stats = vec![
+        GopStat::new_with_variants(
+            10,
+            1_000,
+            500,
+            320,
+            200,
+            PixelFormat::Rgb888 as u8,
+            60,
+            1,
+            0,
+        ),
+        GopStat::new_with_variants(10, 2_000, 500, 96, 72, PixelFormat::Rgb555 as u8, 60, 1, 0),
+    ];
+    let html = render_report_html(&ctx);
+    // Per-GOP rows carry their own resolution + format.
+    assert!(html.contains("320×200"), "row 0 resolution");
+    assert!(html.contains("96×72"), "row 1 resolution (variants concat)");
+    assert!(html.contains("RGB888"), "row 0 pixel format");
+    assert!(html.contains("RGB555"), "row 1 pixel format");
+    // A synthetic stat with unknown dims renders an em-dash, not 0x0.
+    let mut ctx2 = make_full_layout_ctx();
+    ctx2.output.per_gop_stats = vec![GopStat::new(10, 1_000, 500)]; // no dims/pf populated
+    let html2 = render_report_html(&ctx2);
+    assert!(!html2.contains("0×0"), "unknown dims must not render 0×0");
 }
 
 /// With the cap dropped, the detail table renders ALL GOPs (no

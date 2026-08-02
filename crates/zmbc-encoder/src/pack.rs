@@ -363,6 +363,17 @@ fn run_encode_from_video_dispatch(
     per_gop_pal8_detect: bool,
     meta_pairs: &[(String, String)],
 ) -> Result<(), String> {
+    // per-GOP variants: auto mode is allowed to concat heterogeneous
+    // `prefix_NNN` sequences by keeping each GOP's native resolution +
+    // pixel format (per-GOP `gop_width`/`gop_height` + FLAG_PER_GOP_PIXEL_FORMAT)
+    // instead of hard-rejecting on spec mismatches. Explicit `--concat`
+    // stays strict; `--no-concat` encodes each input independently.
+    // Note: streaming.rs neutralizes variants when `loose_concat` is set
+    // (`per_input_pf` uses `!loose_concat`), so `--loose-concat` + auto mode
+    // behaves as loose (everything coerced to the first input's spec).
+    let per_gop_variants = matches!(mode, ConcatMode::Auto);
+    let effective_multi_res = multi_res || per_gop_variants;
+
     match mode {
         ConcatMode::NoConcat => run_encode_no_concat(
             from_video,
@@ -417,6 +428,7 @@ fn run_encode_from_video_dispatch(
                 per_gop_time_audio,
                 loose_concat,
                 multi_res,
+                false, // explicit --concat stays strict
                 per_gop_pal8_detect,
                 meta_pairs,
             )
@@ -459,7 +471,8 @@ fn run_encode_from_video_dispatch(
                     report_frames,
                     per_gop_time_audio,
                     loose_concat,
-                    multi_res,
+                    effective_multi_res,
+                    per_gop_variants,
                     per_gop_pal8_detect,
                     meta_pairs,
                 )
@@ -484,7 +497,8 @@ fn run_encode_from_video_dispatch(
                     report_frames,
                     per_gop_time_audio,
                     loose_concat,
-                    multi_res,
+                    effective_multi_res,
+                    per_gop_variants,
                     per_gop_pal8_detect,
                     meta_pairs,
                 )
@@ -578,6 +592,7 @@ fn run_encode_no_concat(
             per_gop_time_audio,
             false, // loose_concat: irrelevant for single-input encodes
             false, // multi_res: irrelevant for single-input encodes
+            false, // per_gop_variants: single-input encodes have one format
             per_gop_pal8_detect,
             meta_pairs,
         )
@@ -609,6 +624,7 @@ fn run_encode_auto_groups(
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
+    per_gop_variants: bool,
     per_gop_pal8_detect: bool,
     meta_pairs: &[(String, String)],
 ) -> Result<(), String> {
@@ -661,7 +677,8 @@ fn run_encode_auto_groups(
             report_frames,
             per_gop_time_audio,
             loose_concat,
-            multi_res,
+            multi_res || per_gop_variants,
+            per_gop_variants,
             per_gop_pal8_detect,
             meta_pairs,
         )

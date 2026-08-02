@@ -110,6 +110,14 @@ zmbc-encoder encode --from-video ./*.avi -o outdir/ --no-concat            # she
 # Auto-detection: a prefix_NNN sequence is concatenated by default
 zmbc-encoder encode --from-video astral_001.avi astral_002.avi astral_003.avi -o outdir/
 #   → outdir/astral.zmbc (all three concatenated, numerically sorted)
+#
+# Heterogeneous sequences (different resolution / pixel format per member)
+# are handled with per-GOP variants: each GOP keeps its own native resolution
+# + pixel format (FLAG_PER_GOP_PIXEL_FORMAT + per-GOP dims), mismatched
+# framerates are coerced to the first input's rate, and the header's pixel
+# format becomes the greedy maximum across inputs. Audio specs must still
+# match (one audio stream per file). Explicit --concat stays strict.
+zmbc-encoder encode --from-video astral_001.avi astral_004.avi -o outdir/   # 720x400 bgr0 + 800x600 rgb565le → one astral.zmbc
 
 # Report next to the output — bare --report derives <output-stem>.html
 zmbc-encoder encode --from-video capture.avi -o outdir/ --report   # → outdir/capture.html

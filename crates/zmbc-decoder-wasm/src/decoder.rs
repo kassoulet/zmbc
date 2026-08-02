@@ -10,7 +10,9 @@ use std::io::{Cursor, Read};
 
 use js_sys::{Array, Object, Uint8Array};
 use wasm_bindgen::prelude::*;
-use zmbc_core::{read_chunk, read_chunk_header, read_chunk_payload, read_metadata, ZmbzDecoder};
+use zmbc_core::{
+    read_chunk, read_chunk_header, read_chunk_payload, read_metadata, PixelFormat, ZmbzDecoder,
+};
 
 // ── Public types ────────────────────────────────────────────────────────────
 
@@ -398,7 +400,16 @@ impl ZmbcWasmDecoder {
                 // safe and the right thing — a stale `prev_frame` sized
                 // for a previous GOP's dims would corrupt any smaller
                 // (or larger) current GOP's RGBA output.
-                self.decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, self.bpp)
+                // also honor the GOP's own pixel format when it
+                // stamps one (native-format variants concat); the header
+                // bpp is the greedy-max fallback.
+                let gop_bpp = match g.gop_pixel_format {
+                    Some(fmt) => PixelFormat::try_from(fmt)
+                        .map(|p| p.bpp())
+                        .unwrap_or(self.bpp),
+                    None => self.bpp,
+                };
+                self.decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, gop_bpp)
                     .ok_or_else(|| "failed to create decoder for streaming GOP".to_string())?;
                 let n_minus_one = (g.frame_count as u32).saturating_sub(1);
                 let decompressed = zmbc_core::decompress(
@@ -606,8 +617,16 @@ impl ZmbcWasmDecoder {
                 // resolve to per-GOP-sized RGBA outputs. Each
                 // GOP block starts with a keyframe that fully
                 // overwrites prev_frame, so recreating per GOP
-                // is safe and correct.
-                self.decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, self.bpp)
+                // is safe and correct. honor the GOP's
+                // own pixel format when stamped (header bpp is
+                // the greedy-max fallback).
+                let gop_bpp = match g.gop_pixel_format {
+                    Some(fmt) => PixelFormat::try_from(fmt)
+                        .map(|p| p.bpp())
+                        .unwrap_or(self.bpp),
+                    None => self.bpp,
+                };
+                self.decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, gop_bpp)
                     .ok_or_else(|| "failed to create decoder for seek GOP".to_string())?;
                 let n_minus_one = (g.frame_count as u32).saturating_sub(1);
                 let is_target_gop =

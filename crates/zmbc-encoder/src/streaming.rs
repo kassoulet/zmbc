@@ -139,6 +139,7 @@ pub(crate) fn run_encode_from_video(
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
+    per_gop_variants: bool,
     per_gop_pal8_detect: bool,
     meta_pairs: &[(String, String)],
 ) -> Result<(), String> {
@@ -211,7 +212,13 @@ pub(crate) fn run_encode_from_video(
     // Validate uniformity across inputs (fail fast on strict mode;
     // relaxed to a stderr warning on `--loose-concat` so per-input
     // re-encoding to the first input's spec can proceed).
-    validate_concat_inputs(&probes, video_paths, loose_concat, multi_res)?;
+    validate_concat_inputs(
+        &probes,
+        video_paths,
+        loose_concat,
+        multi_res,
+        per_gop_variants,
+    )?;
     let probe = &probes[0];
 
     // --force-integer-zoom flag — pass through to detect_zoom.
@@ -219,28 +226,83 @@ pub(crate) fn run_encode_from_video(
     let force_zoom = force_integer_zoom;
 
     // ── 2. Resolve target pixel format + per-input dimensions ─────────
-    let target_pf = if force_pal8 {
-        if probe.pixel_format != PixelFormat::Pal8 {
-            eprintln!(
-                "[zmbc-encoder] --force-pal8: source pix_fmt={:?} → pal8 \
-                 (LOSSY 256-color quantization)",
-                probe.pixel_format
-            );
-        }
-        PixelFormat::Pal8
+    // ── per-GOP variants pixel-format resolution ──────────────────
+    // In variants mode every input keeps its NATIVE pixel format and each
+    // GOP carries its own `gop_pixel_format` byte (FLAG_PER_GOP_PIXEL_FORMAT),
+    // so the header's global pixel_format becomes the greedy maximum
+    // (largest bpp) across all inputs. GOPs whose format equals the header
+    // don't stamp; decoders fall back to the header bpp for them.
+    // `--force-pal8` and `--loose-concat` (explicit coercion) win over
+    // variants: all inputs share one format there.
+    let per_input_pf: Vec<PixelFormat> = if per_gop_variants && !loose_concat && !force_pal8 {
+        probes.iter().map(|p| p.pixel_format).collect()
     } else {
-        probe.pixel_format
+        let uniform = if force_pal8 {
+            PixelFormat::Pal8
+        } else {
+            probe.pixel_format
+        };
+        vec![uniform; probes.len()]
     };
+    if force_pal8 && probe.pixel_format != PixelFormat::Pal8 {
+        eprintln!(
+            "[zmbc-encoder] --force-pal8: source pix_fmt={:?} → pal8 \
+             (LOSSY 256-color quantization)",
+            probe.pixel_format
+        );
+    }
+    let target_pf = if per_gop_variants && !loose_concat && !force_pal8 {
+        per_input_pf
+            .iter()
+            .copied()
+            .max_by_key(|pf| pf.bpp())
+            .unwrap_or(probe.pixel_format)
+    } else {
+        per_input_pf[0]
+    };
+    // A native pal8 input inside a variants concat has no shared palette to
+    // decode against (only force-pal8/all-pal8 files extract one); coerce it
+    // to the greedy-max format via the ffmpeg pipe instead.
+    let per_input_pf: Vec<PixelFormat> = per_input_pf
+        .into_iter()
+        .map(|pf| {
+            if pf == PixelFormat::Pal8 {
+                target_pf
+            } else {
+                pf
+            }
+        })
+        .collect();
+    let variants_heterogeneous = per_gop_variants && per_input_pf.iter().any(|pf| *pf != target_pf);
+    if variants_heterogeneous {
+        eprintln!(
+            "[zmbc-encoder] per-GOP variants: {} input(s) keep their native pixel format; \
+             header pixel format = {:?} (greedy max across inputs)",
+            probes.len(),
+            target_pf
+        );
+    }
+    // /wire contract: when FLAG_PER_GOP_PIXEL_FORMAT is set,
+    // readers unconditionally expect the 1-byte `gop_pixel_format` field in
+    // EVERY GOP lead-in. The flag must therefore be decided UPFRONT and
+    // every GOP force-stamped — a file half-stamped (only the differing
+    // GOPs) is mis-parsed (lead-in byte-count off by one per unstamped GOP).
+    // Force-stamp when the flag will be set: variants mode with
+    // heterogeneous inputs, or the per-GOP PAL8 auto-detect (it may convert
+    // any GOP, so the field must be present everywhere).
+    let force_stamp_per_gop_pf = per_gop_pal8_detect || variants_heterogeneous;
 
     // Per-input dimension negotiation. Each probe is mapped through
     // the same `detect_zoom` + `clip_to_block_aligned` chain used for
     // single-input encodes. In `--multi-res` mode every input keeps
     // its own negotiated resolution; in `--loose-concat` mode every
     // input is forced to the first input's resolution; in strict mode
-    // all inputs already share the same resolution.
-    let (bw, bh) = zmbc_core::block_dims_for_bpp(target_pf.bpp());
+    // all inputs already share the same resolution. The codec block
+    // dims are per-input: in variants mode each input's block grid
+    // follows its own pixel format's bpp (8×8 for pal8, 4×4 otherwise).
     let mut per_input_dims: Vec<(u16, u16)> = Vec::with_capacity(probes.len());
     for (input_idx, p) in probes.iter().enumerate() {
+        let (bw, bh) = zmbc_core::block_dims_for_bpp(per_input_pf[input_idx].bpp());
         let mut w = p.width;
         let mut h = p.height;
         // 1) dimension-only zoom detection (cheap)
@@ -335,9 +397,11 @@ pub(crate) fn run_encode_from_video(
         (per_input_dims[0].0, per_input_dims[0].1)
     };
 
-    // Defensive post-clip guard for every negotiated resolution.
-    for (w, h) in &per_input_dims {
-        validate_reencode_target(target_pf, *w, *h)?;
+    // Defensive post-clip guard for every negotiated resolution. In
+    // variants mode each dimension pair is validated against its own
+    // input's pixel format (pal8 needs 8×8-block multiples, etc.).
+    for (idx, (w, h)) in per_input_dims.iter().enumerate() {
+        validate_reencode_target(per_input_pf[idx], *w, *h)?;
     }
 
     // ── 3. Audio codec ────────────────────────────────────────────────
@@ -466,7 +530,7 @@ pub(crate) fn run_encode_from_video(
         per_gop_time_audio,
         per_gop_time_audio,
         multi_res,
-        false, // per-GOP pixel format flag — back-patched after encoding when any GOP uses PAL8
+        force_stamp_per_gop_pf, // /every GOP carries a pf byte when this is set
     );
     // Footer-index entries carry per-GOP frame counts (8-byte entries,
     // FLAG_INDEX_FRAME_COUNTS) whenever a footer is emitted, so backward
@@ -536,16 +600,25 @@ pub(crate) fn run_encode_from_video(
         .max(1);
     eprintln!("[zmbc-encoder] using {} encode worker(s)", num_workers);
 
-    // Channel from main → workers: (seq, gop_width, gop_height, frames, audio)
+    // Channel from main → workers: (seq, gop_width, gop_height, pixel_format,
+    // frames, audio) — the per-GOP pixel format rides along so each
+    // worker encodes with the right raw layout and stamps the block.
     let (gop_tx, gop_rx) =
-        mpsc::sync_channel::<(usize, u16, u16, Vec<Vec<u8>>, Vec<Vec<u8>>)>(num_workers);
+        mpsc::sync_channel::<(usize, u16, u16, PixelFormat, Vec<Vec<u8>>, Vec<Vec<u8>>)>(
+            num_workers,
+        );
     let gop_rx = std::sync::Arc::new(std::sync::Mutex::new(gop_rx));
     // Channel from workers → main: (seq, result, frame_count)
     let (result_tx, result_rx) =
         mpsc::sync_channel::<(usize, Result<GopBlock, String>, usize)>(num_workers);
 
-    // Capture encoding params for workers (all Copy).
-    let w_pf = target_pf;
+    // Capture encoding params for workers (all Copy). `w_header_pf` is the
+    // header's global (greedy-max) pixel format; per-GOP formats arrive in
+    // the task tuple and get stamped when they differ (encode_one_gop).
+    // `w_force_stamp` forces the pf byte onto EVERY GOP (wire contract when
+    // the file-level flag is set).
+    let w_header_pf = target_pf;
+    let w_force_stamp = force_stamp_per_gop_pf;
     let w_zstd = zstd_level;
     let w_zlib = zlib_level;
     let w_palette = palette_for_encoder;
@@ -566,12 +639,13 @@ pub(crate) fn run_encode_from_video(
                 lock.recv()
             };
             match task {
-                Ok((seq, gop_width, gop_height, frames, audio)) => {
+                Ok((seq, gop_width, gop_height, gop_pf, frames, audio)) => {
                     let frame_count = frames.len();
                     let result = encode_one_gop(
                         gop_width,
                         gop_height,
-                        w_pf,
+                        gop_pf,
+                        w_header_pf,
                         compression,
                         w_zstd,
                         w_zlib,
@@ -584,6 +658,7 @@ pub(crate) fn run_encode_from_video(
                         w_opus_bitrate,
                         w_time_audio,
                         w_per_gop_pal8_detect,
+                        w_force_stamp,
                     );
                     if tx.send((seq, result, frame_count)).is_err() {
                         break; // main thread dropped receiver
@@ -609,9 +684,10 @@ pub(crate) fn run_encode_from_video(
     let mut abs_frame: usize = 0;
     let mut total_frames: usize = 0;
     let mut gop_count: usize = 0;
-    // track whether any GOP was auto-detected as PAL8.
-    // If true, the header's per-GOP pixel format flag is back-patched.
-    let mut has_any_per_gop_pal8 = false;
+    // /track whether any GOP stamped a per-GOP pixel format
+    // (PAL8 auto-detect or native-format variants). If true, the header's
+    // FLAG_PER_GOP_PIXEL_FORMAT is back-patched after encoding.
+    let mut has_any_per_gop_pf = false;
 
     let mut next_seq_to_encode: usize = 0;
     let mut next_seq_to_write: usize = 0;
@@ -650,7 +726,14 @@ pub(crate) fn run_encode_from_video(
                 let audio = std::mem::take(&mut gop_audio);
                 let (prev_w, prev_h) = per_input_dims[vi - 1];
                 gop_tx
-                    .send((next_seq_to_encode, prev_w, prev_h, frames, audio))
+                    .send((
+                        next_seq_to_encode,
+                        prev_w,
+                        prev_h,
+                        per_input_pf[vi - 1],
+                        frames,
+                        audio,
+                    ))
                     .map_err(|_| "encode worker thread died".to_string())?;
                 next_seq_to_encode += 1;
                 gop_frames = Vec::with_capacity(interval_frames);
@@ -660,13 +743,16 @@ pub(crate) fn run_encode_from_video(
 
         let p_in = &probes[vi];
         let scale_target = per_input_scale[vi];
+        let input_pf = per_input_pf[vi];
         // Output dimensions for this input: the scale target, or the
         // source dimensions if no rescale is needed.
         let (clip_w, clip_h) = scale_target.unwrap_or((p_in.width, p_in.height));
-        // In `--loose-concat` mode every input is coerced to the first
-        // input's framerate; otherwise all inputs already share the same
-        // framerate, so per-input framerate is safe.
-        let target_framerate = if loose_concat {
+        // In `--loose-concat` / per-GOP-variants mode every input's frames
+        // are coerced to the first input's framerate (variants: the header
+        // carries one framerate, so a differing input is `-r`-coerced);
+        // otherwise all inputs already share the same framerate, so
+        // per-input framerate is safe.
+        let target_framerate = if loose_concat || per_gop_variants {
             (probes[0].framerate.num, probes[0].framerate.den)
         } else {
             (p_in.framerate.num, p_in.framerate.den)
@@ -674,7 +760,7 @@ pub(crate) fn run_encode_from_video(
 
         let actual_frame_size = detect_raw_frame_layout(
             video_path,
-            target_pf,
+            input_pf,
             &staging,
             p_in.width,
             p_in.height,
@@ -682,14 +768,16 @@ pub(crate) fn run_encode_from_video(
         )?;
 
         let reader_frame_size = actual_frame_size;
-        let reader_pixel_bytes = clip_w as usize * clip_h as usize * target_pf.bpp_bytes();
+        let reader_pixel_bytes = clip_w as usize * clip_h as usize * input_pf.bpp_bytes();
         let reader_pal8_remap = pal8_remap;
 
-        // Spawn ffmpeg pipe + reader thread for this input.
+        // Spawn ffmpeg pipe + reader thread for this input. the pipe
+        // converts each input to its OWN native pixel format (variants mode),
+        // so per-GOP raw layouts differ across inputs.
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
         let mut ffmpeg_child = spawn_ffmpeg_video_pipe(
             video_path,
-            target_pf,
+            input_pf,
             scale_target,
             palette_png_path.as_deref(),
             Some(target_framerate),
@@ -721,7 +809,7 @@ pub(crate) fn run_encode_from_video(
                         gop_audio = Vec::with_capacity(interval_frames);
 
                         gop_tx
-                            .send((next_seq_to_encode, clip_w, clip_h, frames, audio))
+                            .send((next_seq_to_encode, clip_w, clip_h, input_pf, frames, audio))
                             .map_err(|_| "encode worker thread died".to_string())?;
                         next_seq_to_encode += 1;
 
@@ -734,8 +822,8 @@ pub(crate) fn run_encode_from_video(
                         while let Some((res, f_count)) = pending_results.remove(&next_seq_to_write)
                         {
                             let block = res?;
-                            // track per-GOP pixel format for header back-patch.
-                            has_any_per_gop_pal8 |= block.gop_pixel_format.is_some();
+                            // /track per-GOP pixel format for header back-patch.
+                            has_any_per_gop_pf |= block.gop_pixel_format.is_some();
                             footer
                                 .record_gop_block(&block)
                                 .map_err(|e| format!("footer record: {e}"))?;
@@ -804,7 +892,14 @@ pub(crate) fn run_encode_from_video(
         let (last_w, last_h) =
             per_input_scale[last_idx].unwrap_or((probes[last_idx].width, probes[last_idx].height));
         gop_tx
-            .send((next_seq_to_encode, last_w, last_h, gop_frames, gop_audio))
+            .send((
+                next_seq_to_encode,
+                last_w,
+                last_h,
+                per_input_pf[last_idx],
+                gop_frames,
+                gop_audio,
+            ))
             .map_err(|_| "encode worker thread died".to_string())?;
         next_seq_to_encode += 1;
     } else {
@@ -824,7 +919,7 @@ pub(crate) fn run_encode_from_video(
         while let Some((res, f_count)) = pending_results.remove(&next_seq_to_write) {
             let block = res?;
             // track per-GOP pixel format for header back-patch.
-            has_any_per_gop_pal8 |= block.gop_pixel_format.is_some();
+            has_any_per_gop_pf |= block.gop_pixel_format.is_some();
             footer
                 .record_gop_block(&block)
                 .map_err(|e| format!("footer record: {e}"))?;
@@ -907,7 +1002,7 @@ pub(crate) fn run_encode_from_video(
         &mut writer,
         &mut footer,
         0,
-        has_any_per_gop_pal8, // back-patch per-GOP pixel format flag when any GOP uses PAL8
+        has_any_per_gop_pf, // /back-patch per-GOP pixel format flag when any GOP stamped
     )?;
     debug_assert_eq!(actual_count as usize, total_frames);
 

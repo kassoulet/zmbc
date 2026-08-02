@@ -42,7 +42,7 @@ is unchanged (historical record).
 
 | Date | ID | Summary |
 |---|---|---|
-| 2026-08-02 | — | **`encode` UX redesign — `pack` renamed to `encode`, automatic `prefix_NNN` sequence detection, `--concat`/`--no-concat` replace `--batch`.** The `pack` subcommand is renamed `encode` (removed entirely, no hidden alias — `pack` now errors). `--from-video` keeps its bare-list form (`num_args 1..`). The default **auto** mode detects numbered sequences: files sharing a `prefix_NNN.ext` pattern (numerically sorted, e.g. `astral_001..006.avi`) are concatenated into `<dir>/<prefix>.zmbc` per detected group, and every unrelated file encodes independently into `<dir>/<stem>.zmbc` — so a bare glob `encode --from-video *.avi -o dir/` does exactly what the demoscene capture workflow wants. `--concat` forces all inputs into one output (named after the first input); `--no-concat` forces one output per input (folded from the previous `--batch`, with the same directory-output requirement, per-input error context and bare-`--report` per-input derivation). Concat-only flags (`--loose-concat`/`--multi-res`) with `--no-concat` print an ignore note; `--concat` with a detected-sequence name derives `<prefix>.zmbc`. Implementation: `cli.rs` (`Encode` subcommand, `concat`/`no_concat` conflict flags), `pack.rs` (`ConcatMode` enum, `detect_sequences`/`split_sequence_name`/`unit_output_stem`, dispatch rework), `main.rs` wiring. Tests: sequence-detection + mode-resolution unit tests, and the `--batch` e2e rewritten as `e2e_no_concat_bare_list_one_output_per_input`; all concat e2es now pass explicit `--concat`. `scripts/zmbc-concat.sh`/`zmbc-encode.sh` invoke `encode --concat` for multi-input buckets; `docs/CLI.md` rewritten for the new surface. |
+| 2026-08-02 | — | **`encode` UX redesign — `pack` renamed to `encode`, automatic `prefix_NNN` sequence detection, `--concat`/`--no-concat` replace `--batch`.** The `pack` subcommand is renamed `encode` (removed entirely, no hidden alias — `pack` now errors). `--from-video` keeps its bare-list form (`num_args 1..`). The default **auto** mode detects numbered sequences: files sharing a `prefix_NNN.ext` pattern (numerically sorted, e.g. `astral_001..006.avi`) are concatenated into `<dir>/<prefix>.zmbc` per detected group, and every unrelated file encodes independently into `<dir>/<stem>.zmbc` — so a bare glob `encode --from-video *.avi -o dir/` does exactly what the demoscene capture workflow wants. `--concat` forces all inputs into one output (named after the first input); `--no-concat` forces one output per input (folded from the previous `--batch`, with the same directory-output requirement, per-input error context and bare-`--report` per-input derivation). Concat-only flags (`--loose-concat`/`--multi-res`) with `--no-concat` print an ignore note; `--concat` with a detected-sequence name derives `<prefix>.zmbc`. Implementation: `cli.rs` (`Encode` subcommand, `concat`/`no_concat` conflict flags), `pack.rs` (`ConcatMode` enum, `detect_sequences`/`split_sequence_name`/`unit_output_stem`, dispatch rework), `main.rs` wiring. Tests: sequence-detection + mode-resolution unit tests, and the `--batch` e2e rewritten as `e2e_no_concat_bare_list_one_output_per_input`; all concat e2es now pass explicit `--concat`; a regression-fence e2e (`e2e_encode_rename_pack_is_rejected_and_help_lists_encode`) spawns the real binary to assert `pack` is hard-rejected (`unrecognized subcommand 'pack'`) and `--help` lists `encode` in the Commands block but not `pack` there, guarding against a future accidental alias or re-registration of the removed subcommand. `scripts/zmbc-concat.sh`/`zmbc-encode.sh` invoke `encode --concat` for multi-input buckets; `docs/CLI.md` rewritten for the new surface. |
 | 2026-08-02 | — | **`pack` gains `--batch` — one `.zmbc` per input in the output directory, plus bare-list `--from-video a b c`.** A shell-expanded glob (`pack --from-video '*.avi' -o dir/ --batch`) previously failed with clap's "unexpected argument" error because `--from-video` only accepted repeated flags (the §6.32 concat form); now a single flag accepts multiple values (`num_args = 1..`) and a new `--batch` flag encodes each input **independently** into `<dir>/<input-stem>.zmbc` (each input its own single-input encode — no concat uniformity checks, so mixed resolutions/framerates/pixel formats are fine). Concat semantics are unchanged when `--batch` is absent. Bare `--report` derives one `<dir>/<input-stem>.html` per input; explicit `--report PATH` with `--batch` is rejected (one path cannot hold N reports). Implementation: `cli.rs` (`num_args 1..` + `batch` flag), `pack.rs` (`run_encode_batch_from_video` branch in `run_encode_dispatch`, created before the single-output resolution), `main.rs` wiring. Review fixes: `--batch` errors when no `--from-video` inputs are given (a `--batch --from-zmbc x` combo would otherwise silently encode nothing), per-input errors are wrapped with the failing input's path, and `--loose-concat`/`--multi-res` with `--batch` print an ignore note. Tests: 3 unit tests (batch requires a directory output; batch without `--from-video` errors; explicit report path rejected) + ffmpeg-gated e2e `e2e_batch_mode_bare_list_one_output_per_input` (mismatched 64×48@30 + 96×72@60 inputs → `alpha.zmbc` 30 fr + `beta.zmbc` 60 fr, no concat). `docs/CLI.md` documents both forms; TESTS.md table row added. |
 | 2026-08-02 | — | **Workspace clippy runs clean — 5 pre-existing warnings from the frame-counts commit fixed.** `cargo clippy --workspace --all-targets` now passes with **zero warnings**, clearing the pre-push gate (`.pre-commit-config.yaml` runs `clippy --workspace --all-targets -- -D warnings` at pre-push, so this was needed before the next push). The warnings came from the frame-counts commit (`846cd68`): `zmbc-core/src/footer.rs` `ZmbcIndex::has_frame_counts` `map_or(false, …)` → `is_some_and(|e| e.frame_count > 0)`; `zmbc-core/src/seekable.rs` dropped two redundant `kf_idx as usize` casts (chunked + flat branches of `seek_to_frame`, where `kf_idx` is already `usize`) and the `global_fi as u16` cast in the `write_zmbc_gop_chunked_frame_counts` test helper; `zmbc-encoder/src/footer_tracker.rs` dropped a no-op `.min(u16::MAX)` after `saturating_add(1)` on a `u16` (can never exceed `u16::MAX`). All mechanical and behavior-preserving; 184 zmbc-core lib + 100 encoder bin tests pass. The same commit also added the ffmpeg-gated e2e `e2e_pack_bare_report_into_folder_output` (see the bare-`--report` entry above) and a `docs/TESTS.md` row. |
 | 2026-08-02 | — | **Bare `--report` derives its path from the output — one report per input in folder mode.** `pack --report` now accepts a bare form (no path): the HTML report path is derived from the resolved output by swapping the extension, so `-o outdir/ --report` writes `<outdir>/<input-stem>.html` next to each encoded input's `.zmbc`, and `-o out.zmbc --report` writes `out.html`. Explicit `--report PATH` is unchanged (the user-supplied path wins). The CLI `--report` arg becomes `num_args 0..=1` with `default_missing_value ""`; `pack.rs` gains `derive_report_path` and resolves the bare form in `run_encode_dispatch` (the `--input` ignore-note skips the empty derived form). Unit test for the derivation plus an ffmpeg-gated e2e (`e2e_concat_multi_input::e2e_pack_bare_report_into_folder_output`) that runs `pack --from-video <clip> -o <dir>/ --mode zlib --no-audio --report` through the real release binary and asserts the folder-mode `<dir>/capture.zmbc` (with the source frame count) and the bare-report-derived `<dir>/capture.html` (complete, self-contained, > 4 KB); the clip's low colour count can trigger per-GOP PAL8 auto-detection, so the report capture also exercises the `seek_to_frame` per-GOP pixel-format fix below. `docs/CLI.md` documents the bare form. Along the way this surfaced a pre-existing `seek_to_frame` bug (present before the frame-counts commit — reproduced at `848b9fa`): the reader decoded every GOP with the **header's** pixel format, so files written by the per-GOP PAL8 auto-detection failed with "truncated frame: expected N bytes, got N − w×h", which broke all `--report` generation for such inputs. `zmbc-core/src/seekable.rs` `seek_to_frame` now decodes with the GOP's own `gop_pixel_format` (falling back to the header), the same rule `verify` applies; regression test `seek_to_frame_honors_per_gop_pixel_format` added in `zmbc-core/src/seekable.rs::tests`. |
@@ -117,7 +117,7 @@ is unchanged (historical record).
 
 ## §A — Active in-repo work
 
-**Status:** 4 active open + 1 deferred post-1.0
+**Status:** 5 active open + 1 deferred post-1.0
 . shipped 2026-07-31; closed 2026-07-31 (commit
 `4805dbd`). **Infra split (2026-08-01):** , , , , ,
 , , , , , moved to
@@ -775,6 +775,77 @@ audiopus_sys / browser AudioDecoder parse natively.
 
 **Cross-references:** §3.3 (per-GOP audio), `ffmpeg.rs:encode_pcm_to_opus()`
 + `strip_opus_tags()`, `audio.rs:GopAudioStream`.
+
+---
+
+### Native DOSBox AVI (ZMBV + PCM) transcode — no ffmpeg for DOSBox captures
+
+**Status:** [ ] open — Priority: High (primary capture path)
+
+**Goal:** DOSBox emits AVI captures with the **ZMBV** video codec and
+**PCM** audio — the primary source format for the demoscene workflow.
+Transcoding those files should be fully coded locally: parse the AVI
+container, decode ZMBV + PCM natively in-process, and feed the frames
+straight into the streaming encode pipeline. **Do not use ffmpeg (or
+ffprobe) for these inputs.** All other source formats (h264/mp4/mkv/…) keep
+the existing ffmpeg path.
+
+**Motivation:** today `encode --from-video` shells out to ffmpeg + ffprobe
+for every input (demux → ZMBV decode → pix_fmt convert → rawvideo pipe).
+For the exact codec the capture workflow produces, that is a heavyweight
+dependency + a lossy intermediate round-trip (ffmpeg re-emits raw frames at
+an arbitrary pix_fmt, then we re-encode to ZMBV's sibling formats). The
+decode side already exists in this repo.
+
+**Building blocks already shipped:**
+
+- `crates/zmbv-decoder` — native ZMBV chunk decoder (`Decoder::new` /
+  `decode` / `peek_is_keyframe` / `palette_ref` / `bpp` /
+  `fmt_to_pixel_format` / `raw_to_rgba`). This is the decoder for the
+  exact codec DOSBox writes; it is the natural foundation.
+- Audio encode is already in-process (`flacenc`, `audiopus` for
+  FLAC/Opus) — only the **PCM decode** step is missing.
+- `zmbc-encoder-wasm` already *writes* ZMBV-in-AVI (its fixtures pin the
+  ZMBV chunk + AVI container layouts), so the wire formats are known.
+
+**Components to write:**
+
+1. **AVI/RIFF demuxer in Rust** (riff parsing or a hand-rolled RIFF
+   walker): `RIFF AVI ` → `hdrl` (`avih`, `strh`/`strf` for video +
+   audio) + `LIST movi` (`00dc`/`00db` chunks) + `idx1` index; yield
+   per-frame ZMBV chunks + PCM audio chunks + exact stream params.
+2. **Native probe** replacing ffprobe for ZMBV AVIs: width/height,
+   framerate (from `micro_sec_per_frame`), ZMBV fmt byte →
+   `PixelFormat`, audio sample rate / channels / bit depth (from
+   WAVEFORMATEX).
+3. **PCM decoder** (8/16-bit, mono/stereo, DOSBox rates) → per-frame
+   FLAC slices, reusing the existing per-frame audio slicing + FLAC/Opus
+   splice path.
+4. **Feed into the streaming pipeline:** keep the per-GOP worker pool
+   (`encode_one_gop`), the per-GOP variants machinery (/wire
+   contract — flag decided upfront, every GOP stamped), and the footer
+   tracker; replace only the ffmpeg-pipe source
+   (`spawn_ffmpeg_video_pipe` / `stream_read_frames` /
+   `detect_raw_frame_layout`) with a native frame source for ZMBV
+   inputs.
+5. **Auto-route at probe time:** when the file is ZMBV + PCM, take the
+   native path; otherwise fall back to ffmpeg unchanged.
+
+**Definition of done / tests:**
+
+- `encode --from-video dosbox.avi -o out.zmbc` succeeds with **no
+  `ffmpeg`/`ffprobe` on PATH** (e2e asserts no subprocess spawn for
+  these files).
+- e2e with a hand-built ZMBV AVI fixture (native AVI writer in the test
+  or reused fixture) covering pal8/rgb555/rgb565 + 16-bit PCM.
+- Parity check: native decode vs ffmpeg decode of the same capture are
+  frame-identical after the same zoom/clip chain.
+- ffmpeg e2es for non-ZMBV formats stay green (ffmpeg path untouched).
+
+**Cross-references:** `crates/zmbv-decoder`, `ffmpeg.rs` (the path to
+bypass), `streaming.rs::run_encode_from_video`, /(per-GOP
+pixel format), `zmbc-encoder-wasm` (ZMBV-in-AVI writer), `docs/DEPS.md`
+(ffmpeg currently a hard runtime dependency).
 
 ---
 

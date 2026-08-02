@@ -185,6 +185,7 @@ pub(crate) fn encode_one_gop(
     width: u16,
     height: u16,
     pixel_format: PixelFormat,
+    header_pixel_format: PixelFormat,
     compression: CompressionType,
     zstd_level: i32,
     zlib_level: i32,
@@ -197,6 +198,7 @@ pub(crate) fn encode_one_gop(
     opus_bitrate: u32,
     time_audio: Option<GopTimeAudio>,
     per_gop_pal8_detect: bool,
+    force_per_gop_pixel_format: bool,
 ) -> Result<GopBlock, String> {
     let mut enc;
     let video_stream;
@@ -253,6 +255,25 @@ pub(crate) fn encode_one_gop(
     };
 
     // ── Combine ───────────────────────────────────────────────────────
+    // /per-GOP pixel format stamping. When the file-level
+    // FLAG_PER_GOP_PIXEL_FORMAT is set, readers unconditionally expect the
+    // 1-byte field in EVERY GOP lead-in — so when `force_per_gop_pixel_format`
+    // is true (variants heterogeneous inputs, or per-GOP PAL8 detect
+    // enabled), always stamp the GOP's own format. When false, stamp only if
+    // this GOP's format differs from the header's global (greedy-max) format.
+    // The PAL8 auto-detect above already set `gop_pixel_format` — never
+    // clobber it.
+    if gop_pixel_format.is_none()
+        && (force_per_gop_pixel_format || pixel_format != header_pixel_format)
+    {
+        gop_pixel_format = Some(pixel_format as u8);
+        if pixel_format != header_pixel_format {
+            eprintln!(
+                "[zmbc-encoder] GOP stamped per-GOP pixel format {:?} (header {:?})",
+                pixel_format, header_pixel_format
+            );
+        }
+    }
     let frame_count = u16::try_from(frames.len())
         .map_err(|_| format!("GOP frame count {} exceeds u16 max", frames.len()))?;
     Ok(
