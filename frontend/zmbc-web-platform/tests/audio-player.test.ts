@@ -73,6 +73,15 @@ class MockAudioContext {
     createdGains.push(g);
     return g as unknown as GainNode;
   });
+  createBuffer = vi.fn(
+    (numberOfChannels: number, length: number, sampleRate: number): AudioBuffer => {
+      const buffer = new MockAudioBuffer();
+      buffer.numberOfChannels = numberOfChannels;
+      buffer.sampleRate = sampleRate;
+      buffer.duration = length / sampleRate;
+      return buffer as unknown as AudioBuffer;
+    },
+  );
   decodeAudioData = vi.fn(
     (_buf: ArrayBuffer): Promise<AudioBuffer> =>
       Promise.resolve(new MockAudioBuffer() as unknown as AudioBuffer),
@@ -322,6 +331,41 @@ describe("GOP change (different audio bytes)", () => {
 // ═══════════════════════════════════════════════════════════════════════
 // AudioContext suspended
 // ═══════════════════════════════════════════════════════════════════════
+
+describe("direct PCM playback", () => {
+  it("creates an AudioBuffer directly without calling decodeAudioData", async () => {
+    const p = new AudioPlayer();
+    const samples = new Float32Array([0.1, -0.1, 0.2, -0.2]);
+    p.play(new Uint8Array(samples.buffer), 0, {
+      pcm: { sampleRate: 48_000, channels: 2 },
+    });
+    await flushMicrotasks();
+
+    expect(audioCtx.createBuffer).toHaveBeenCalledWith(2, 2, 48_000);
+    expect(audioCtx.decodeAudioData).not.toHaveBeenCalled();
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts PCM buffers at a GOP boundary without browser container repair", async () => {
+    const p = new AudioPlayer();
+    const gop0 = new Float32Array([0, 0, 0.1, 0.1]);
+    const gop1 = new Float32Array([0.2, 0.2, 0.3, 0.3]);
+
+    p.play(new Uint8Array(gop0.buffer), 0, {
+      sequential: true,
+      pcm: { sampleRate: 48_000, channels: 2 },
+    });
+    await flushMicrotasks();
+    p.play(new Uint8Array(gop1.buffer), 0, {
+      sequential: true,
+      pcm: { sampleRate: 48_000, channels: 2 },
+    });
+    await flushMicrotasks();
+
+    expect(audioCtx.decodeAudioData).not.toHaveBeenCalled();
+    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe("AudioContext suspended", () => {
   it("calls resume() when context is suspended before early-return check", async () => {

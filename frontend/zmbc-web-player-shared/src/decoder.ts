@@ -72,7 +72,9 @@ export interface FooterIndexEntry {
  *  `width`/`height` are the GOP's own dims (equal to
  *  `header.width`/`header.height` for single-res files; tracks each
  *  GOP's own dims for multi-res files). `audio` is
- *  `null` when the current GOP carries no FLAC payload; `audioStartFrame`
+ *  `null` when the current GOP carries no audio payload; direct Opus GOPs
+ *  expose interleaved f32 PCM through `audio` and the `audioPcm` metadata;
+ *  `audioStartFrame`
  *  is the absolute (0-indexed) frame number of the GOP's first frame,
  *  used by the player for A/V offset derivation. */
 export interface DecodedFrameAt {
@@ -80,6 +82,9 @@ export interface DecodedFrameAt {
   width: number;
   height: number;
   audio: Uint8Array | null;
+  audioPcm?: boolean;
+  audioSampleRate?: number;
+  audioChannels?: number;
   audioStartFrame: number;
 }
 
@@ -97,8 +102,14 @@ interface ZmbcWasmDecoder {
   decode_frame_block(blockBytes: Uint8Array): Uint8Array;
   /** Metadata JSON string (title, author, tags, etc.), or null. */
   readonly metadata_json: string | null;
-  /** Raw FLAC audio bytes from the most recent GOP block. */
+  /** Audio bytes from the most recent GOP: compressed FLAC or direct PCM. */
   readonly last_audio: Uint8Array;
+  /** True when last_audio contains interleaved little-endian f32 PCM. */
+  readonly last_audio_pcm?: boolean;
+  /** Sample rate of direct PCM audio, or 0 for compressed/no audio. */
+  readonly last_audio_sample_rate?: number;
+  /** Channel count of direct PCM audio, or 0 for compressed/no audio. */
+  readonly last_audio_channels?: number;
   /** Frame number of the first frame of the GOP that produced last_audio. */
   readonly last_audio_start_frame: number;
   /** Width (px) of the most recently decoded GOP block's frames; equal to
@@ -812,6 +823,9 @@ export class Decoder {
     footerIndex: FooterIndexEntry[];
     metadataJson: string | null;
     lastAudio: Uint8Array | null;
+    lastAudioPcm: boolean;
+    lastAudioSampleRate: number;
+    lastAudioChannels: number;
     lastAudioStartFrame: number;
     lastGopWidth: number;
     lastGopHeight: number;
@@ -837,14 +851,29 @@ export class Decoder {
   private _currentBlockIndex: number = -1;
   /** Total frames decoded up to and including the current queue. */
   private _cumulativeFrameCount: number = 0;
-  /** Raw FLAC audio bytes from the most recent GOP block (null if no audio). */
+  /** Audio bytes from the most recent GOP block (null if no audio). */
   private _lastAudio: Uint8Array | null = null;
+  /** True when `_lastAudio` contains direct interleaved f32 PCM. */
+  private _lastAudioPcm = false;
+  /** Sample rate of direct PCM audio. */
+  private _lastAudioSampleRate = 0;
+  /** Channel count of direct PCM audio. */
+  private _lastAudioChannels = 0;
   /** Absolute frame number of the GOP that produced `_lastAudio`. Used by
    *  the free-function fallback path in `decodeFrameAt` to provide
    *  `audioStartFrame` when the stateful WASM decoder isn't available.
    *  ROADMAP . Initialised to 0; updated alongside `_lastAudio` in
    *  the stateful full-file / streaming GOP-block decode paths. */
   private _lastAudioStartFrame: number = 0;
+  /** Complete audio metadata captured with the last frame cache entry. */
+  private _cachedFrameAudio: Uint8Array | null = null;
+  private _cachedFrameAudioPcm = false;
+  private _cachedFrameAudioSampleRate = 0;
+  private _cachedFrameAudioChannels = 0;
+  private _cachedFrameAudioStartFrame = 0;
+  /** Cached direct audio metadata from the last decoded GOP. */
+  // Metadata is held in the primary fields above; this comment documents
+  // the values consumed by decodeFrameAt cache hits.
   /** Cached Uint8Array from the last `decodeFrameAt` call, keyed by
    *  frame index. Avoids re-entering WASM (and re-creating the Uint8Array)
    *  when the player requests the same frame repeatedly (pause, scrubber
@@ -943,6 +972,11 @@ export class Decoder {
   private _nextQueueStartFrame: number = -1;
   /** Audio bytes from the next GOP block. */
   private _nextQueueAudio: Uint8Array | null = null;
+  private _nextQueueAudioPcm = false;
+  private _nextQueueAudioSampleRate = 0;
+  private _nextQueueAudioChannels = 0;
+  /** Absolute frame number of the next queue's GOP start. */
+  private _nextQueueAudioStartFrame = 0;
   /** GOP width for the next queue (multi-res). */
   private _nextQueueGopWidth: number = 0;
   /** GOP height for the next queue (multi-res). */
@@ -1200,6 +1234,9 @@ export class Decoder {
         footerIndex: resp.footerIndex ?? [],
         metadataJson: resp.metadataJson ?? null,
         lastAudio: null,
+        lastAudioPcm: false,
+        lastAudioSampleRate: 0,
+        lastAudioChannels: 0,
         lastAudioStartFrame: 0,
         lastGopWidth: this._header!.width,
         lastGopHeight: this._header!.height,
@@ -1253,9 +1290,15 @@ export class Decoder {
     if (this._worker && this._workerState && !this.stateful) {
       const resp = await this._callWorker("decodeFrame", { index });
       this._lastAudio = resp.lastAudio ?? null;
+      this._lastAudioPcm = resp.lastAudioPcm === true;
+      this._lastAudioSampleRate = resp.lastAudioSampleRate ?? 0;
+      this._lastAudioChannels = resp.lastAudioChannels ?? 0;
       this._lastAudioStartFrame = resp.lastAudioStartFrame;
       if (this._workerState) {
         this._workerState.lastAudio = resp.lastAudio ?? null;
+        this._workerState.lastAudioPcm = resp.lastAudioPcm === true;
+        this._workerState.lastAudioSampleRate = resp.lastAudioSampleRate ?? 0;
+        this._workerState.lastAudioChannels = resp.lastAudioChannels ?? 0;
         this._workerState.lastAudioStartFrame = resp.lastAudioStartFrame;
         this._workerState.lastGopWidth = resp.lastGopWidth;
         this._workerState.lastGopHeight = resp.lastGopHeight;
@@ -1279,6 +1322,9 @@ export class Decoder {
       } else {
         this._lastAudio = null;
       }
+      this._lastAudioPcm = this.stateful.last_audio_pcm === true;
+      this._lastAudioSampleRate = this.stateful.last_audio_sample_rate as number;
+      this._lastAudioChannels = this.stateful.last_audio_channels as number;
       this._currentFrame = index;
       return result;
     }
@@ -1313,6 +1359,9 @@ export class Decoder {
   ): Promise<{
     allPixels: Uint8Array;
     lastAudio: Uint8Array | null;
+    lastAudioPcm: boolean;
+    lastAudioSampleRate: number;
+    lastAudioChannels: number;
     lastGopWidth: number;
     lastGopHeight: number;
   }> {
@@ -1333,6 +1382,9 @@ export class Decoder {
       return {
         allPixels: resp.allPixels,
         lastAudio: resp.lastAudio ?? null,
+        lastAudioPcm: resp.lastAudioPcm === true,
+        lastAudioSampleRate: resp.lastAudioSampleRate ?? 0,
+        lastAudioChannels: resp.lastAudioChannels ?? 0,
         lastGopWidth: resp.lastGopWidth,
         lastGopHeight: resp.lastGopHeight,
       };
@@ -1343,6 +1395,9 @@ export class Decoder {
     return {
       allPixels,
       lastAudio: lastAudio?.length > 0 ? new Uint8Array(lastAudio) : null,
+      lastAudioPcm: this.stateful!.last_audio_pcm === true,
+      lastAudioSampleRate: this.stateful!.last_audio_sample_rate as number,
+      lastAudioChannels: this.stateful!.last_audio_channels as number,
       lastGopWidth: this.stateful!.last_gop_width as number,
       lastGopHeight: this.stateful!.last_gop_height as number,
     };
@@ -1428,7 +1483,15 @@ export class Decoder {
       const blockBytes = await this._getBlockBytes(this._currentBlockIndex);
 
       const result = await this._decodeBlock(blockBytes);
-      this.pushBlockFrames(result.allPixels, result.lastAudio, result.lastGopWidth, result.lastGopHeight);
+      this.pushBlockFrames(
+        result.allPixels,
+        result.lastAudio,
+        result.lastAudioPcm,
+        result.lastAudioSampleRate,
+        result.lastAudioChannels,
+        result.lastGopWidth,
+        result.lastGopHeight,
+      );
 
       // Kick off pre-fetch + background decode for the next block.
       this._ensurePrefetchPipeline();
@@ -1671,7 +1734,12 @@ export class Decoder {
     this._frameQueue = this._nextQueue;
     this._queueStartFrame = this._nextQueueStartFrame;
     this._lastAudio = this._nextQueueAudio;
+    this._lastAudioPcm = this._nextQueueAudioPcm;
+    this._lastAudioSampleRate = this._nextQueueAudioSampleRate;
+    this._lastAudioChannels = this._nextQueueAudioChannels;
+    this._lastAudioStartFrame = this._nextQueueAudioStartFrame;
     this._currentGopWidth = this._nextQueueGopWidth;
+
     this._currentGopHeight = this._nextQueueGopHeight;
     this._cumulativeFrameCount = this._queueStartFrame + this._frameQueue.length;
     this._currentGopDecodedBytes = this._frameQueue.length > 0
@@ -1680,6 +1748,10 @@ export class Decoder {
     this._nextQueue = [];
     this._nextQueueStartFrame = -1;
     this._nextQueueAudio = null;
+    this._nextQueueAudioPcm = false;
+    this._nextQueueAudioSampleRate = 0;
+    this._nextQueueAudioChannels = 0;
+    this._nextQueueAudioStartFrame = 0;
     this._nextQueueGopWidth = 0;
     this._nextQueueGopHeight = 0;
   }
@@ -1729,6 +1801,10 @@ export class Decoder {
 
       const audioLen = view.getUint32(4, true);
       this._nextQueueAudio = result.lastAudio;
+      this._nextQueueAudioPcm = result.lastAudioPcm;
+      this._nextQueueAudioSampleRate = result.lastAudioSampleRate;
+      this._nextQueueAudioChannels = result.lastAudioChannels;
+      this._nextQueueAudioStartFrame = this._cumulativeFrameCount;
       this._nextQueueGopWidth = result.lastGopWidth;
       this._nextQueueGopHeight = result.lastGopHeight;
 
@@ -1756,6 +1832,9 @@ export class Decoder {
       this._nextQueue = [];
       this._nextQueueStartFrame = -1;
       this._nextQueueAudio = null;
+      this._nextQueueAudioPcm = false;
+      this._nextQueueAudioSampleRate = 0;
+      this._nextQueueAudioChannels = 0;
       this._nextQueueGopWidth = 0;
       this._nextQueueGopHeight = 0;
     }
@@ -1840,6 +1919,9 @@ export class Decoder {
   private pushBlockFrames(
     allPixels: Uint8Array,
     lastAudio?: Uint8Array | null,
+    lastAudioPcm = false,
+    lastAudioSampleRate = 0,
+    lastAudioChannels = 0,
     lastGopWidth?: number,
     lastGopHeight?: number,
   ): void {
@@ -1849,13 +1931,27 @@ export class Decoder {
       throw new Error("GOP block decoded to zero frames");
     }
     const audioLen = view.getUint32(4, true);
-    // Audio bytes are at offset 8..8+audioLen
+    // Audio bytes are at offset 8..8+audioLen. Direct Opus PCM is carried
+    // through the same packed region as a raw f32 payload; the metadata
+    // arguments below tell AudioPlayer not to route it through decodeAudioData.
     if (audioLen > 0) {
       const audioBytes = allPixels.subarray(8, 8 + audioLen);
       this._lastAudio = new Uint8Array(audioBytes);
     } else {
-      this._lastAudio = null;
+      // The Rust side-channel carries direct Opus PCM outside the packed
+      // payload, but an empty payload still means this GOP has no audio.
+      // Always clear the prior GOP's bytes before publishing the new flags.
+      this._lastAudio = lastAudioPcm && lastAudio && lastAudio.length > 0
+        ? new Uint8Array(lastAudio)
+        : null;
     }
+
+    // The packed block carries compressed FLAC for legacy paths. Direct
+    // Opus PCM is delivered through the WASM side-channel metadata.
+    this._lastAudioPcm = lastAudioPcm;
+    this._lastAudioSampleRate = lastAudioSampleRate;
+    this._lastAudioChannels = lastAudioChannels;
+    this._lastAudioStartFrame = this._cumulativeFrameCount;
     // Pixels start after the 8-byte header + audio bytes.
     const pixelOffset = 8 + audioLen;
     const payload = allPixels.subarray(pixelOffset);
@@ -1926,6 +2022,17 @@ export class Decoder {
     this._cumulativeFrameCount = 0;
     this._currentFrame = -1;
     this._lastAudio = null;
+    this._lastAudioPcm = false;
+    this._lastAudioSampleRate = 0;
+    this._lastAudioChannels = 0;
+    this._lastAudioStartFrame = 0;
+    this._cachedFrameIndex = -1;
+    this._cachedFramePixels = null;
+    this._cachedFrameAudio = null;
+    this._cachedFrameAudioPcm = false;
+    this._cachedFrameAudioSampleRate = 0;
+    this._cachedFrameAudioChannels = 0;
+    this._cachedFrameAudioStartFrame = 0;
     this._currentGopWidth = 0;
     this._currentGopHeight = 0;
     this._currentGopDecodedBytes = 0;
@@ -1948,6 +2055,10 @@ export class Decoder {
     this._nextQueue = [];
     this._nextQueueStartFrame = -1;
     this._nextQueueAudio = null;
+    this._nextQueueAudioPcm = false;
+    this._nextQueueAudioSampleRate = 0;
+    this._nextQueueAudioChannels = 0;
+    this._nextQueueAudioStartFrame = 0;
     this._nextQueueGopWidth = 0;
     this._nextQueueGopHeight = 0;
     if (this._worker && this.remote) {
@@ -1995,8 +2106,28 @@ export class Decoder {
   get lastAudioStartFrame(): number {
     if (this._worker && this._workerState) return this._workerState.lastAudioStartFrame;
     if (this.stateful) return this.stateful.last_audio_start_frame as number;
-    // In streaming mode the queue start frame is the GOP's first frame.
-    return this._queueStartFrame >= 0 ? this._queueStartFrame : 0;
+    return this._lastAudioStartFrame || (this._queueStartFrame >= 0 ? this._queueStartFrame : 0);
+  }
+
+  /** True when the current audio payload is direct f32 PCM from WASM. */
+  get lastAudioPcm(): boolean {
+    if (this._worker && this._workerState) return this._workerState.lastAudioPcm;
+    if (this.stateful) return this.stateful.last_audio_pcm === true;
+    return this._lastAudioPcm;
+  }
+
+  /** Sample rate of direct PCM audio, or 0 for compressed/no audio. */
+  get lastAudioSampleRate(): number {
+    if (this._worker && this._workerState) return this._workerState.lastAudioSampleRate;
+    if (this.stateful) return this.stateful.last_audio_sample_rate as number;
+    return this._lastAudioSampleRate;
+  }
+
+  /** Channel count of direct PCM audio, or 0 for compressed/no audio. */
+  get lastAudioChannels(): number {
+    if (this._worker && this._workerState) return this._workerState.lastAudioChannels;
+    if (this.stateful) return this.stateful.last_audio_channels as number;
+    return this._lastAudioChannels;
   }
 
   /** Metadata JSON string from the .zmbc file's embedded metadata block,
@@ -2232,9 +2363,16 @@ export class Decoder {
       const cachedHeight = this._cachedFrameHeight > 0
         ? this._cachedFrameHeight
         : (this._header ? this._header.height : 0);
-      const cachedAudio = this._lastAudio;
-      const cachedAudioStart = this._lastAudioStartFrame;
-      return { pixels: this._cachedFramePixels, width: cachedWidth, height: cachedHeight, audio: cachedAudio, audioStartFrame: cachedAudioStart };
+      return {
+        pixels: this._cachedFramePixels,
+        width: cachedWidth,
+        height: cachedHeight,
+        audio: this._cachedFrameAudio,
+        audioPcm: this._cachedFrameAudioPcm,
+        audioSampleRate: this._cachedFrameAudioSampleRate,
+        audioChannels: this._cachedFrameAudioChannels,
+        audioStartFrame: this._cachedFrameAudioStartFrame,
+      };
     }
 
     const pixels = await this.decodeFrame(index);
@@ -2243,21 +2381,35 @@ export class Decoder {
     // holds a stable copy independent of future WASM memory operations.
     this._cachedFrameIndex = index;
     this._cachedFramePixels = new Uint8Array(pixels);
+    this._cachedFrameAudio = this._lastAudio;
+    this._cachedFrameAudioPcm = this.lastAudioPcm;
+    this._cachedFrameAudioSampleRate = this.lastAudioSampleRate;
+    this._cachedFrameAudioChannels = this.lastAudioChannels;
+    this._cachedFrameAudioStartFrame = this.lastAudioStartFrame;
 
     let width: number;
     let height: number;
     let audio: Uint8Array | null;
+    let audioPcm: boolean;
+    let audioSampleRate: number;
+    let audioChannels: number;
     let audioStartFrame: number;
     if (this._worker && this._workerState) {
       width = this._workerState.lastGopWidth;
       height = this._workerState.lastGopHeight;
       audio = this._workerState.lastAudio;
+      audioPcm = this._workerState.lastAudioPcm;
+      audioSampleRate = this._workerState.lastAudioSampleRate;
+      audioChannels = this._workerState.lastAudioChannels;
       audioStartFrame = this._workerState.lastAudioStartFrame;
     } else if (this.stateful) {
       width = this.stateful.last_gop_width as number;
       height = this.stateful.last_gop_height as number;
       const a = this.stateful.last_audio as Uint8Array;
       audio = a && a.length > 0 ? new Uint8Array(a) : null;
+      audioPcm = this.stateful.last_audio_pcm === true;
+      audioSampleRate = this.stateful.last_audio_sample_rate as number;
+      audioChannels = this.stateful.last_audio_channels as number;
       audioStartFrame = this.stateful.last_audio_start_frame as number;
     } else if (this._streaming) {
       // Streaming mode (worker or direct WASM): the GETTERS
@@ -2268,6 +2420,9 @@ export class Decoder {
       width = this.lastGopWidth;
       height = this.lastGopHeight;
       audio = this._lastAudio;
+      audioPcm = this._lastAudioPcm;
+      audioSampleRate = this._lastAudioSampleRate;
+      audioChannels = this._lastAudioChannels;
       audioStartFrame = this.lastAudioStartFrame;
 
     } else {
@@ -2276,13 +2431,25 @@ export class Decoder {
       width = this._header ? this._header.width : 0;
       height = this._header ? this._header.height : 0;
       audio = this._lastAudio;
+      audioPcm = this._lastAudioPcm;
+      audioSampleRate = this._lastAudioSampleRate;
+      audioChannels = this._lastAudioChannels;
       audioStartFrame = this._lastAudioStartFrame;
     }
     // Store GOP dims alongside the cached pixel buffer so the cache hit
     // path returns correct dimensions even after a streaming reset.
     this._cachedFrameWidth = width;
     this._cachedFrameHeight = height;
-    return { pixels, width, height, audio, audioStartFrame };
+    return {
+      pixels,
+      width,
+      height,
+      audio,
+      audioPcm,
+      audioSampleRate,
+      audioChannels,
+      audioStartFrame,
+    };
   }
 }
 

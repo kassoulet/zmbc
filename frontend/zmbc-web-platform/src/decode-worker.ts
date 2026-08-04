@@ -15,8 +15,8 @@
  *     { id, type: "initialized" }
  *     { id, type: "loaded",              header, bpp, frameCount, metadataJson, footerIndex }
  *     { id, type: "streamingLoaded" }
- *     { id, type: "frameDecoded",        pixels: Uint8Array, lastAudio, lastAudioStartFrame, lastGopWidth, lastGopHeight }
- *     { id, type: "blockDecoded",        allPixels: Uint8Array, lastAudio, lastAudioStartFrame, lastGopWidth, lastGopHeight }
+ *     { id, type: "frameDecoded",        pixels: Uint8Array, lastAudio, lastAudioPcm, lastAudioSampleRate, lastAudioChannels, lastAudioStartFrame, lastGopWidth, lastGopHeight }
+ *     { id, type: "blockDecoded",        allPixels: Uint8Array, lastAudio, lastAudioPcm, lastAudioSampleRate, lastAudioChannels, lastAudioStartFrame, lastGopWidth, lastGopHeight }
  *     { id, type: "stateReset" }
  *     { id, type: "error",              message }
  *
@@ -102,6 +102,9 @@ self.onmessage = async (e: MessageEvent) => {
             type: "frameDecoded",
             pixels: copy,
             lastAudio: audioCopy,
+            lastAudioPcm: stateful.last_audio_pcm,
+            lastAudioSampleRate: stateful.last_audio_sample_rate,
+            lastAudioChannels: stateful.last_audio_channels,
             lastAudioStartFrame: stateful.last_audio_start_frame,
             lastGopWidth: stateful.last_gop_width,
             lastGopHeight: stateful.last_gop_height,
@@ -126,6 +129,9 @@ self.onmessage = async (e: MessageEvent) => {
             type: "blockDecoded",
             allPixels: allCopy,
             lastAudio: audioCopy,
+            lastAudioPcm: stateful.last_audio_pcm,
+            lastAudioSampleRate: stateful.last_audio_sample_rate,
+            lastAudioChannels: stateful.last_audio_channels,
             lastAudioStartFrame: stateful.last_audio_start_frame,
             lastGopWidth: stateful.last_gop_width,
             lastGopHeight: stateful.last_gop_height,

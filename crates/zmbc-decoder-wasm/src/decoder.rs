@@ -9,10 +9,157 @@
 use std::io::{Cursor, Read};
 
 use js_sys::{Array, Object, Uint8Array};
+use opus_decoder::OpusDecoder;
 use wasm_bindgen::prelude::*;
 use zmbc_core::{
     read_chunk, read_chunk_header, read_chunk_payload, read_metadata, PixelFormat, ZmbzDecoder,
 };
+
+// ── Audio constants/helpers ─────────────────────────────────────────────────
+
+/// Opus is encoded at the canonical 48 kHz rate by the native encoder.
+const OPUS_PCM_SAMPLE_RATE: u32 = 48_000;
+
+/// Return the exact number of audio samples for a GOP, accounting for its
+/// absolute position in a possibly fractional-rate video timeline.
+fn gop_audio_sample_count(
+    gop_start_frame: u32,
+    frame_count: u16,
+    framerate: zmbc_core::Framerate,
+    sample_rate: u32,
+) -> usize {
+    let start = zmbc_core::cumulative_samples(gop_start_frame as usize, framerate, sample_rate);
+    let end = zmbc_core::cumulative_samples(
+        gop_start_frame as usize + frame_count as usize,
+        framerate,
+        sample_rate,
+    );
+    end.saturating_sub(start)
+}
+
+/// Decode one decompressed Ogg Opus GOP stream to interleaved little-endian
+/// f32 PCM. The decoder is kept alive for every packet in this GOP, preserving
+/// Opus prediction/overlap state across Ogg pages. Each GOP is intentionally
+/// an independent Ogg stream in the ZMBC wire format, so the state is reset at
+/// a GOP boundary (the same reset a seek would require).
+fn decode_ogg_opus_pcm(
+    ogg_data: &[u8],
+    channels: u8,
+    target_samples_per_channel: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    if channels != 1 && channels != 2 {
+        return Err(format!("unsupported Opus channel count: {channels}"));
+    }
+
+    let mut decoder = OpusDecoder::new(OPUS_PCM_SAMPLE_RATE, channels as usize)
+        .map_err(|e| format!("decoder init: {e}"))?;
+    let mut packet = Vec::new();
+    let mut pcm = vec![0.0f32; OpusDecoder::MAX_FRAME_SIZE_48K * channels as usize];
+    let mut output = Vec::new();
+    let mut packet_count = 0usize;
+    // Opus pre-skip is a stream-level count, not necessarily smaller than
+    // the first decoded packet. Keep the remainder across packets so a
+    // short initial packet cannot leave residual encoder delay in the PCM.
+    let mut remaining_pre_skip = 0usize;
+    let mut pos = 0usize;
+
+    while pos + 27 <= ogg_data.len() {
+        if &ogg_data[pos..pos + 4] != b"OggS" {
+            return Err(format!("invalid Ogg page at byte {pos}"));
+        }
+        if ogg_data[pos + 4] != 0 {
+            return Err("unsupported Ogg bitstream version".to_string());
+        }
+        let segment_count = ogg_data[pos + 26] as usize;
+        let table_start = pos + 27;
+        let payload_start = table_start + segment_count;
+        if payload_start > ogg_data.len() {
+            return Err("truncated Ogg segment table".to_string());
+        }
+        let mut payload_len = 0usize;
+        for &segment_len in &ogg_data[table_start..payload_start] {
+            payload_len += segment_len as usize;
+        }
+        let page_end = payload_start
+            .checked_add(payload_len)
+            .ok_or_else(|| "Ogg page length overflow".to_string())?;
+        if page_end > ogg_data.len() {
+            return Err("truncated Ogg page payload".to_string());
+        }
+
+        let mut segment_offset = 0usize;
+        for &segment_len_byte in &ogg_data[table_start..payload_start] {
+            let segment_len = segment_len_byte as usize;
+            let segment_end = segment_offset + segment_len;
+            packet.extend_from_slice(
+                &ogg_data[payload_start + segment_offset..payload_start + segment_end],
+            );
+            segment_offset = segment_end;
+            // A 255-byte lacing segment continues the packet on the next
+            // segment/page; any shorter segment terminates it.
+            if segment_len_byte != 255 {
+                packet_count += 1;
+                if packet.starts_with(b"OpusHead") {
+                    if packet.len() < 12 {
+                        return Err("truncated OpusHead packet".to_string());
+                    }
+                    let stream_channels = packet[9];
+                    if stream_channels != channels {
+                        return Err(format!(
+                            "OpusHead channel count {stream_channels} differs from header {channels}"
+                        ));
+                    }
+                    remaining_pre_skip = u16::from_le_bytes([packet[10], packet[11]]) as usize;
+                } else if packet.starts_with(b"OpusTags") {
+                    // Encoder-stripped streams omit this packet; when it is
+                    // present it is metadata only and never reaches Opus.
+                } else if !packet.is_empty() {
+                    let decoded = decoder
+                        .decode_float(&packet, &mut pcm, false)
+                        .map_err(|e| format!("packet {packet_count}: {e}"))?;
+                    let skip = remaining_pre_skip.min(decoded);
+                    remaining_pre_skip -= skip;
+                    let start = skip * channels as usize;
+                    let end = decoded * channels as usize;
+                    for sample in &pcm[start..end] {
+                        output.extend_from_slice(&sample.to_le_bytes());
+                    }
+                }
+                packet.clear();
+            }
+        }
+        pos = page_end;
+    }
+
+    if packet_count == 0 {
+        return Err("no Ogg pages found".to_string());
+    }
+    if !packet.is_empty() {
+        return Err("unterminated Ogg packet".to_string());
+    }
+    if output.is_empty() {
+        return Err("no Opus audio packets decoded".to_string());
+    }
+
+    // Each GOP is encoded as a fresh Ogg Opus stream, so libopus adds its
+    // encoder delay/padding independently at every boundary. The ZMBC
+    // timeline is authoritative: trim or zero-pad to the exact number of
+    // samples implied by this GOP's rational video/audio cadence. This
+    // prevents a per-GOP Opus padding remainder from becoming an audible
+    // short gap at the next boundary.
+    if let Some(target) = target_samples_per_channel {
+        let target_bytes = target
+            .checked_mul(channels as usize)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| "Opus target sample count overflows PCM buffer".to_string())?;
+        if output.len() > target_bytes {
+            output.truncate(target_bytes);
+        } else if output.len() < target_bytes {
+            output.resize(target_bytes, 0);
+        }
+    }
+    Ok(output)
+}
 
 // ── Public types ────────────────────────────────────────────────────────────
 
@@ -70,9 +217,17 @@ pub struct ZmbcWasmDecoder {
     current_frame: Option<u32>,
     /// Parsed metadata as a JSON string (cached at construction time).
     metadata_json: Option<String>,
-    /// Raw FLAC audio bytes from the most recently decoded GOP block.
-    /// Empty when the current block has no audio.
+    /// Audio bytes from the most recently decoded GOP block. FLAC remains
+    /// compressed for the browser's existing decodeAudioData path; Opus is
+    /// decoded here to interleaved little-endian f32 PCM.
     last_audio: Vec<u8>,
+    /// True when `last_audio` contains interleaved f32 PCM rather than a
+    /// compressed codec stream.
+    last_audio_pcm: bool,
+    /// Sample rate of PCM `last_audio` (0 for compressed/no audio).
+    last_audio_sample_rate: u32,
+    /// Channel count of PCM `last_audio` (0 for compressed/no audio).
+    last_audio_channels: u8,
     /// The absolute frame number of the first frame in the GOP that
     /// produced `last_audio`. Used by the JS player to compute per-frame
     /// audio start offsets for correct A/V sync within a GOP.
@@ -96,6 +251,14 @@ pub struct ZmbcWasmDecoder {
     cached_seq: u32,
     /// The cached RGBA pixel data.
     cached_pixels: Vec<u8>,
+    /// Audio metadata belonging to `cached_pixels`' target GOP. Restored on
+    /// a Rust-side cache hit so pixel and audio state cannot come from
+    /// different GOPs.
+    cached_audio: Vec<u8>,
+    cached_audio_pcm: bool,
+    cached_audio_sample_rate: u32,
+    cached_audio_channels: u8,
+    cached_audio_start_frame: u32,
     /// Epoch counter: incremented on every `decode_frame_block` /
     /// `seek_and_replay` call. Cache hits require `cache_seq == cached_seq`.
     cache_seq: u32,
@@ -240,9 +403,9 @@ impl ZmbcWasmDecoder {
         self.metadata_json.clone()
     }
 
-    /// Raw FLAC audio bytes from the most recently decoded GOP block.
-    /// Returns an empty `Uint8Array` when no audio is available (silent
-    /// file, per-frame audio, or no GOP decoded yet).
+    /// Audio bytes from the most recently decoded GOP block. FLAC is
+    /// compressed; Opus is interleaved little-endian f32 PCM decoded in WASM.
+    /// Returns an empty `Uint8Array` when no audio is available.
     #[wasm_bindgen(getter)]
     pub fn last_audio(&self) -> Uint8Array {
         let out = Uint8Array::new_with_length(self.last_audio.len() as u32);
@@ -256,6 +419,25 @@ impl ZmbcWasmDecoder {
     #[wasm_bindgen(getter)]
     pub fn last_audio_start_frame(&self) -> u32 {
         self.last_audio_start_frame
+    }
+
+    /// True when `last_audio` is interleaved little-endian f32 PCM produced
+    /// by the direct WASM Opus decoder; false for compressed FLAC/no audio.
+    #[wasm_bindgen(getter)]
+    pub fn last_audio_pcm(&self) -> bool {
+        self.last_audio_pcm
+    }
+
+    /// Sample rate of PCM `last_audio`, or 0 when it is compressed/no audio.
+    #[wasm_bindgen(getter)]
+    pub fn last_audio_sample_rate(&self) -> u32 {
+        self.last_audio_sample_rate
+    }
+
+    /// Channel count of PCM `last_audio`, or 0 when it is compressed/no audio.
+    #[wasm_bindgen(getter)]
+    pub fn last_audio_channels(&self) -> u8 {
+        self.last_audio_channels
     }
 
     /// Total frame count. The header's `frame_count` field is authoritative.
@@ -350,6 +532,11 @@ impl ZmbcWasmDecoder {
             // (the Vec is immutably borrowed for the view, and the caller
             // consumes the frame synchronously before the next decode
             // call that might modify cached_pixels), the view is valid.
+            self.last_audio = self.cached_audio.clone();
+            self.last_audio_pcm = self.cached_audio_pcm;
+            self.last_audio_sample_rate = self.cached_audio_sample_rate;
+            self.last_audio_channels = self.cached_audio_channels;
+            self.last_audio_start_frame = self.cached_audio_start_frame;
             return Ok(unsafe { Uint8Array::view(&self.cached_pixels) });
         }
 
@@ -391,7 +578,7 @@ impl ZmbcWasmDecoder {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "decodeFrameBlock: empty payload".to_string())?;
 
-        let (frame_count, audio_flac, pixels) = match block {
+        let (frame_count, audio_payload, pixels) = match block {
             zmbc_core::ContainerBlock::Gop(g) => {
                 // ROADMAP / §6.34: size the inner ZmbzDecoder to
                 // the current GOP's gop_width × gop_height so multi-res
@@ -470,7 +657,7 @@ impl ZmbcWasmDecoder {
                 // lead-in's uncompressed size. Falls back to the header
                 // bound only when the lead-in value is 0 (defensive).
                 self.last_audio_start_frame = next_frame;
-                let audio_flac = if !g.audio.gop_audio_payload.is_empty() {
+                let audio_payload = if !g.audio.gop_audio_payload.is_empty() {
                     let cap = if g.audio.gop_audio_uncompressed > 0 {
                         g.audio.gop_audio_uncompressed as usize
                     } else {
@@ -482,30 +669,88 @@ impl ZmbcWasmDecoder {
                         cap,
                     ) {
                         Ok(d) => {
-                            self.last_audio = d.clone();
-                            d
+                            if self.header.audio_codec == zmbc_core::AudioCodec::Opus {
+                                let (codec, channels, sample_rate, framerate) = g
+                                    .time_audio
+                                    .map(|ta| {
+                                        (
+                                            ta.gop_audio_codec,
+                                            ta.gop_audio_channels,
+                                            ta.gop_audio_sample_rate,
+                                            zmbc_core::Framerate {
+                                                num: ta.gop_framerate_num,
+                                                den: ta.gop_framerate_den,
+                                            },
+                                        )
+                                    })
+                                    .unwrap_or((
+                                        u8::from(self.header.audio_codec),
+                                        self.header.audio_channels,
+                                        self.header.audio_sample_rate,
+                                        self.header.framerate,
+                                    ));
+                                if codec != u8::from(zmbc_core::AudioCodec::Opus) {
+                                    return Err("GOP audio codec is not Opus".into());
+                                }
+                                if sample_rate != OPUS_PCM_SAMPLE_RATE {
+                                    return Err(format!(
+                                        "unsupported Opus sample rate: {sample_rate} Hz"
+                                    )
+                                    .into());
+                                }
+                                let target_samples = gop_audio_sample_count(
+                                    next_frame,
+                                    g.frame_count,
+                                    framerate,
+                                    sample_rate,
+                                );
+                                let pcm = decode_ogg_opus_pcm(&d, channels, Some(target_samples))
+                                    .map_err(|e| format!("Opus decode: {e}"))?;
+                                self.last_audio = pcm;
+                                self.last_audio_pcm = true;
+                                self.last_audio_sample_rate = sample_rate;
+                                self.last_audio_channels = channels;
+                                self.last_audio.clone()
+                            } else {
+                                self.last_audio = d.clone();
+                                self.last_audio_pcm = false;
+                                self.last_audio_sample_rate = 0;
+                                self.last_audio_channels = 0;
+                                d
+                            }
                         }
                         Err(e) => {
                             self.last_audio.clear();
+                            self.last_audio_pcm = false;
+                            self.last_audio_sample_rate = 0;
+                            self.last_audio_channels = 0;
                             return Err(format!("audio decompress: {e}").into());
                         }
                     }
                 } else {
                     self.last_audio.clear();
+                    self.last_audio_pcm = false;
+                    self.last_audio_sample_rate = 0;
+                    self.last_audio_channels = 0;
                     Vec::new()
                 };
 
-                (frame_count, audio_flac, pixels)
+                self.cached_audio = self.last_audio.clone();
+                self.cached_audio_pcm = self.last_audio_pcm;
+                self.cached_audio_sample_rate = self.last_audio_sample_rate;
+                self.cached_audio_channels = self.last_audio_channels;
+                self.cached_audio_start_frame = self.last_audio_start_frame;
+                (frame_count, audio_payload, pixels)
             }
         };
 
         self.current_frame = Some(next_frame + frame_count.saturating_sub(1));
 
-        let audio_len = audio_flac.len() as u32;
-        let mut result = Vec::with_capacity(4 + 4 + audio_flac.len() + pixels.len());
+        let audio_len = audio_payload.len() as u32;
+        let mut result = Vec::with_capacity(4 + 4 + audio_payload.len() + pixels.len());
         result.extend_from_slice(&frame_count.to_le_bytes());
         result.extend_from_slice(&audio_len.to_le_bytes());
-        result.extend_from_slice(&audio_flac);
+        result.extend_from_slice(&audio_payload);
         result.extend_from_slice(&pixels);
 
         let out = Uint8Array::new_with_length(result.len() as u32);
@@ -579,12 +824,20 @@ impl ZmbcWasmDecoder {
             current_frame: None,
             metadata_json,
             last_audio: Vec::new(),
+            last_audio_pcm: false,
+            last_audio_sample_rate: 0,
+            last_audio_channels: 0,
             last_audio_start_frame: 0,
             last_gop_width: initial_gop_w,
             last_gop_height: initial_gop_h,
             cached_target: 0,
             cached_seq: 0,
             cached_pixels: Vec::new(),
+            cached_audio: Vec::new(),
+            cached_audio_pcm: false,
+            cached_audio_sample_rate: 0,
+            cached_audio_channels: 0,
+            cached_audio_start_frame: 0,
             cache_seq: 0,
         })
     }
@@ -663,14 +916,86 @@ impl ZmbcWasmDecoder {
                             self.header.compression,
                             cap,
                         ) {
-                            Ok(d) => self.last_audio = d,
+                            Ok(d) => {
+                                if self.header.audio_codec == zmbc_core::AudioCodec::Opus {
+                                    let (codec, channels, sample_rate, framerate) = g
+                                        .time_audio
+                                        .map(|ta| {
+                                            (
+                                                ta.gop_audio_codec,
+                                                ta.gop_audio_channels,
+                                                ta.gop_audio_sample_rate,
+                                                zmbc_core::Framerate {
+                                                    num: ta.gop_framerate_num,
+                                                    den: ta.gop_framerate_den,
+                                                },
+                                            )
+                                        })
+                                        .unwrap_or((
+                                            u8::from(self.header.audio_codec),
+                                            self.header.audio_channels,
+                                            self.header.audio_sample_rate,
+                                            self.header.framerate,
+                                        ));
+                                    if codec != u8::from(zmbc_core::AudioCodec::Opus)
+                                        || sample_rate != OPUS_PCM_SAMPLE_RATE
+                                    {
+                                        eprintln!(
+                                            "unsupported GOP Opus parameters: codec={codec}, rate={sample_rate} Hz"
+                                        );
+                                        self.last_audio.clear();
+                                        self.last_audio_pcm = false;
+                                        self.last_audio_sample_rate = 0;
+                                        self.last_audio_channels = 0;
+                                    } else {
+                                        let target_samples = gop_audio_sample_count(
+                                            current_frame,
+                                            g.frame_count,
+                                            framerate,
+                                            sample_rate,
+                                        );
+                                        match decode_ogg_opus_pcm(
+                                            &d,
+                                            channels,
+                                            Some(target_samples),
+                                        ) {
+                                            Ok(pcm) => {
+                                                self.last_audio = pcm;
+                                                self.last_audio_pcm = true;
+                                                self.last_audio_sample_rate = sample_rate;
+                                                self.last_audio_channels = channels;
+                                            }
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "Opus decode error at frame {current_frame}: {e}"
+                                                );
+                                                self.last_audio.clear();
+                                                self.last_audio_pcm = false;
+                                                self.last_audio_sample_rate = 0;
+                                                self.last_audio_channels = 0;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    self.last_audio = d;
+                                    self.last_audio_pcm = false;
+                                    self.last_audio_sample_rate = 0;
+                                    self.last_audio_channels = 0;
+                                }
+                            }
                             Err(e) => {
                                 eprintln!("audio decompress error at frame {current_frame}: {e}");
                                 self.last_audio.clear();
+                                self.last_audio_pcm = false;
+                                self.last_audio_sample_rate = 0;
+                                self.last_audio_channels = 0;
                             }
                         }
                     } else {
                         self.last_audio.clear();
+                        self.last_audio_pcm = false;
+                        self.last_audio_sample_rate = 0;
+                        self.last_audio_channels = 0;
                     }
                 }
                 let decompressed = zmbc_core::decompress(
@@ -722,6 +1047,11 @@ impl ZmbcWasmDecoder {
         self.cached_target = target;
         self.cached_seq = self.cache_seq;
         self.cached_pixels = rgba;
+        self.cached_audio = self.last_audio.clone();
+        self.cached_audio_pcm = self.last_audio_pcm;
+        self.cached_audio_sample_rate = self.last_audio_sample_rate;
+        self.cached_audio_channels = self.last_audio_channels;
+        self.cached_audio_start_frame = self.last_audio_start_frame;
         // SAFETY: Same contract as the cache-hit path above.
         // self.cached_pixels was just assigned (owned by the decoder)
         // and the JS caller is expected to consume the frame
@@ -814,6 +1144,47 @@ impl ZmbcWasmDecoder {
         let out = Uint8Array::new_with_length(rgba.len() as u32);
         out.copy_from(&rgba);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod opus_tests {
+    use super::{decode_ogg_opus_pcm, gop_audio_sample_count};
+
+    #[test]
+    fn decodes_stripped_ogg_opus_fixture_to_interleaved_f32_pcm() {
+        let ogg = include_bytes!(
+            "../../../frontend/zmbc-web-player-shared/src/test-fixtures/stripped-opus.bin"
+        );
+        let pcm =
+            decode_ogg_opus_pcm(ogg, 2, None).expect("fixture should decode without OpusTags");
+        assert!(!pcm.is_empty());
+        assert_eq!(pcm.len() % (2 * std::mem::size_of::<f32>()), 0);
+        // The fixture is intentionally synthetic and may decode to digital
+        // silence; successful packet decoding and a correctly sized PCM
+        // stream are the regression contract here.
+    }
+
+    #[test]
+    fn fractional_rate_gop_sample_count_uses_absolute_start_frame() {
+        let framerate = zmbc_core::Framerate {
+            num: 30_000,
+            den: 1001,
+        };
+        let first_gop = gop_audio_sample_count(0, 2, framerate, 48_000);
+        let later_gop = gop_audio_sample_count(2, 2, framerate, 48_000);
+        assert_eq!(first_gop, 3203);
+        assert_eq!(later_gop, 3203);
+        assert_eq!(
+            first_gop + later_gop,
+            zmbc_core::cumulative_samples(4, framerate, 48_000)
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_opus_channels() {
+        let error = decode_ogg_opus_pcm(b"", 3, None).expect_err("three channels are unsupported");
+        assert!(error.contains("channel count"));
     }
 }
 

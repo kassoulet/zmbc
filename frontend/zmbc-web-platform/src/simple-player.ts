@@ -553,7 +553,17 @@ export class Player {
       if (this.playing && audio && audio.length > 0) {
         const gopStart = this.decoder.lastAudioStartFrame;
         const offset = gopAudioOffset(index, gopStart, this.header!);
-        this.audio.play(audio, offset, { sequential });
+        this.audio.play(
+          audio,
+          offset,
+          dec.audioPcm
+            ? {
+                sequential,
+                pcm: { sampleRate: dec.audioSampleRate ?? this.header!.audio_sample_rate, channels: dec.audioChannels ?? this.header!.audio_channels },
+                audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:pcm`,
+              }
+            : { sequential, audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:compressed` },
+        );
       }
     } catch (e: any) {
       this.setStatus(`Decode error: ${e.message}`);

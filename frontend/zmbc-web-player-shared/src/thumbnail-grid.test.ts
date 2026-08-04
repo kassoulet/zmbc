@@ -102,6 +102,9 @@ function makeFrame(
     width,
     height,
     audio: null,
+    audioPcm: false,
+    audioSampleRate: 0,
+    audioChannels: 0,
     audioStartFrame: 0,
   };
 }

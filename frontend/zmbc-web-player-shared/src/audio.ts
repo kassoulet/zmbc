@@ -1,10 +1,12 @@
 /**
- * AudioPlayer — decodes and plays raw FLAC / Ogg Opus bytes via the Web
- * Audio API.
+ * AudioPlayer — plays direct PCM from WASM and decodes legacy FLAC bytes via
+ * the Web Audio API. Opus is decoded in Rust/WASM, so GOP transitions never
+ * wait for the browser's per-GOP container decoder.
  *
- * The decoder produces one codec blob per GOP block (continuous FLAC or
- * Ogg Opus stream per the container layout — see docs/FORMAT.md §3). We
- * cache the decoded AudioBuffer keyed by (byteOffset, byteLength) so
+ * Legacy files produce one compressed FLAC blob per GOP block. Opus GOPs
+ * are decoded to interleaved f32 PCM in Rust/WASM before reaching this
+ * class, so this class never invokes the browser decoder for Opus. We
+ * cache the resulting AudioBuffer keyed by the payload identity so
  * re-plays of the same GOP are O(1).
  *
  * **GOP-boundary crossfade:** When transitioning between GOP blocks, the
@@ -35,6 +37,10 @@ export class AudioPlayer {
   private _volume: number = 1.0;
   private _cachedBuffer: AudioBuffer | null = null;
   private _cachedKey: string | null = null;
+  /** Identity-based keys prevent two independent GOP buffers with the same
+   *  byte offset/length from colliding in the decode cache. */
+  private _audioIds = new WeakMap<Uint8Array, number>();
+  private _nextAudioId = 1;
   /** Key of the audio data currently being played (for sequential-playback
    *  optimization — see `play()` docstring). */
   private _playingKey: string | null = null;
@@ -80,7 +86,8 @@ export class AudioPlayer {
     }
   }
 
-  /** Decode and play raw FLAC / Ogg Opus bytes at the given offset (seconds).
+  /** Decode and play raw FLAC bytes, or play interleaved f32 PCM from WASM,
+   * at the given offset (seconds).
    *
    *  **Sequential-playback optimization:** During frame-by-frame playback
    *  `play()` is called every frame (50-60 fps for typical captures). Each
@@ -102,7 +109,13 @@ export class AudioPlayer {
   play(
     audioBytes: Uint8Array,
     offsetSeconds: number = 0,
-    opts?: { sequential?: boolean },
+    opts?: {
+      sequential?: boolean;
+      pcm?: { sampleRate: number; channels: number };
+      /** Stable GOP identity supplied by Decoder; avoids cache misses when
+       *  a WASM getter returns a fresh Uint8Array wrapper. */
+      audioKey?: string;
+    },
   ): void {
     const ctx = this.ensureCtx();
     if (ctx.state === "suspended") {
@@ -110,7 +123,15 @@ export class AudioPlayer {
     }
 
     // Use the byte offset+length as a cheap cache key for this GOP buffer.
-    const key = `${audioBytes.byteOffset}:${audioBytes.byteLength}`;
+    const pcm = opts?.pcm;
+    let audioId = this._audioIds.get(audioBytes);
+    if (audioId === undefined) {
+      audioId = this._nextAudioId++;
+      this._audioIds.set(audioBytes, audioId);
+    }
+    const key = opts?.audioKey ?? (pcm
+      ? `pcm:${audioId}:${audioBytes.byteLength}:${pcm.sampleRate}:${pcm.channels}`
+      : `compressed:${audioId}:${audioBytes.byteLength}`);
     const useCached = this._cachedKey === key && this._cachedBuffer !== null;
     const now = performance.now();
     const timeSinceLastPlay = now - this._lastPlayTime;
@@ -196,6 +217,34 @@ export class AudioPlayer {
 
     if (useCached) {
       playBuffer(this._cachedBuffer!);
+      return;
+    }
+
+    if (pcm) {
+      if (
+        pcm.channels < 1 || pcm.channels > 2 ||
+        pcm.sampleRate <= 0 || !Number.isFinite(pcm.sampleRate) ||
+        audioBytes.byteLength % 4 !== 0
+      ) {
+        return;
+      }
+      const samples = new Float32Array(
+        audioBytes.buffer,
+        audioBytes.byteOffset,
+        audioBytes.byteLength / 4,
+      );
+      const frames = Math.floor(samples.length / pcm.channels);
+      if (frames === 0) return;
+      const ab = ctx.createBuffer(pcm.channels, frames, pcm.sampleRate);
+      for (let channel = 0; channel < pcm.channels; channel++) {
+        const channelData = ab.getChannelData(channel);
+        for (let frame = 0; frame < frames; frame++) {
+          channelData[frame] = samples[frame * pcm.channels + channel];
+        }
+      }
+      this._cachedBuffer = ab;
+      this._cachedKey = key;
+      playBuffer(ab);
       return;
     }
 
@@ -287,6 +336,8 @@ export class AudioPlayer {
     this._cachedBuffer = null;
     this._cachedKey = null;
     this._playingKey = null;
+    this._audioIds = new WeakMap();
+    this._nextAudioId = 1;
     this.ctx?.close();
     this.ctx = null;
   }
