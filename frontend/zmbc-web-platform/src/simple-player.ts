@@ -38,11 +38,24 @@ export class Player {
    * browser suspends Web Audio in the background, resume it when focus or
    * visibility returns while the user still intends to play. */
   private readonly _onWindowFocus = (): void => {
+    this._stopBackgroundAudio();
     if (this.playing) this.audio.resume();
   };
+  /** Window blur is a softer signal than tab hide, but on some platforms
+   * it still throttles rAF — keep the audio pipeline fed either way. */
+  private readonly _onWindowBlur = (): void => {
+    if (this.playing) this._startBackgroundAudio();
+  };
   private readonly _onVisibilityChange = (): void => {
-    if (document.visibilityState === "visible" && this.playing) {
-      this.audio.resume();
+    if (document.visibilityState === "visible") {
+      this._stopBackgroundAudio();
+      if (this.playing) this.audio.resume();
+    } else if (this.playing) {
+      // Hidden tabs suspend requestAnimationFrame, so the play loop — and
+      // with it the decoder's decode-ahead chain feeding scheduleGop —
+      // stops. Without a keep-alive the Web Audio queue drains and the
+      // audio goes silent until the tab is shown again.
+      this._startBackgroundAudio();
     }
   };
 
@@ -57,9 +70,31 @@ export class Player {
   /** Prevents overlapping showFrame calls during seeks (streaming mode). */
   private pendingShowFrame: Promise<void> = Promise.resolve();
 
+  /** While true, the play loop is held back until the current GOP's audio
+   *  is scheduled (startup audio gate — see `_currentGopAudioAvailable`).
+   *  Without this, a slow first-GOP decode lets the video run ahead of the
+   *  sound and the timeline anchor silently skips the beginning of the file. */
+  private _waitingForAudio = false;
+  /** Timeout that force-releases the startup audio gate so a file with no
+   *  (or undecodable) audio can never freeze playback. */
+  private _audioGateTimer: number | null = null;
+
+  /** How long to wait for the first GOP's audio before starting playback
+   *  without it (a no-audio track or a failed decode must not stall video). */
+  private static readonly AUDIO_START_GATE_MS = 4000;
+
+  /** Hidden-tab audio keep-alive interval (ms). Browsers clamp background-
+   *  tab timers to ~1/s regardless, which is plenty: one tick re-crosses a
+   *  whole GOP block (seconds of audio) through the decoder. */
+  private static readonly BG_AUDIO_KEEPALIVE_MS = 500;
+
   // ── Audio ──────────────────────────────────────────────────────────
 
   private audio = new AudioPlayer();
+  /** Timer id of the hidden-tab audio keep-alive (null when not running).
+   *  While the tab is hidden, rAF is suspended so the play loop cannot
+   *  advance; this timer keeps the Web Audio queue fed instead. */
+  private _bgAudioTimer: number | null = null;
   /** PCM GOPs decoded while paused, drained when playback starts. */
   private _audioGeneration = -1;
   private _pendingPcmAudio = new Map<number, {
@@ -143,7 +178,11 @@ export class Player {
       if (audio.generation !== this.decoder.audioGeneration) return;
       this._audioGeneration = audio.generation;
       this._pendingPcmAudio.set(audio.startFrame, audio);
-      if (this.playing) this.drainPendingPcmAudio();
+      if (this.playing) {
+        this.drainPendingPcmAudio();
+        // Release the startup gate once the current GOP's audio is in place.
+        this.tryStartPlayLoop();
+      }
     });
 
     // Volume slider
@@ -158,6 +197,7 @@ export class Player {
     this.bindEvents();
     window.addEventListener("resize", this._onResize);
     window.addEventListener("focus", this._onWindowFocus);
+    window.addEventListener("blur", this._onWindowBlur);
     document.addEventListener("visibilitychange", this._onVisibilityChange);
     this.bindDragDrop();
     this.renderPlaylist();
@@ -454,6 +494,12 @@ export class Player {
     }
   }
 
+  /** Load and play a capture from a URL (public entry point — used by the
+   *   landing page's embedded player to auto-load the bundled demo). */
+  loadUrl(url: string): void {
+    this.addUrlToPlaylist(url);
+  }
+
   /** Advance to the next track in the playlist. */
   private async nextTrack(): Promise<void> {
     if (this.playlist.length === 0) return;
@@ -488,13 +534,142 @@ export class Player {
       this.audio.resume();
       this.scheduleCurrentPcmAudio();
       this.drainPendingPcmAudio();
-      this.lastFrameTime = performance.now();
-      this.playLoop();
+      // The current GOP's audio may still be decoding (typical right after a
+      // load or seek on large GOPs). If so, gate frame advancement until it
+      // lands (playLoop idles, the audio-ready callback releases via
+      // tryStartPlayLoop, and a timeout is the fallback for files whose
+      // audio never arrives). Without the gate the video runs ahead of the
+      // sound and the timeline anchor silently skips the beginning.
+      if (!this._currentGopAudioAvailable()) {
+        this._waitingForAudio = true;
+        this._audioGateTimer = window.setTimeout(() => this.forceReleaseAudioGate(), Player.AUDIO_START_GATE_MS);
+      }
+      this.startPlayLoop();
     } else {
       // Suspend the AudioContext so a paused video doesn't keep playing out
       // up to a full GOP of audio. See OPUS-REVIEW finding 3.
+      this._stopBackgroundAudio();
       this.audio.pause();
+      this._waitingForAudio = false;
+      if (this._audioGateTimer !== null) {
+        clearTimeout(this._audioGateTimer);
+        this._audioGateTimer = null;
+      }
     }
+  }
+
+  /** True when the audio covering the current frame has been decoded and is
+   *  available to schedule (or the file has no audio track at all). */
+  private _currentGopAudioAvailable(): boolean {
+    if (!this.header || this.header.audio_codec === 0) return true;
+    if (
+      this.decoder.lastAudioPcm &&
+      this.decoder.lastAudio &&
+      this.decoder.lastAudio.length > 0 &&
+      this.decoder.lastAudioStartFrame <= this.currentFrame
+    ) {
+      return true;
+    }
+    // A future decode-ahead result may have replaced lastAudio before the
+    // current GOP's own audio; the pending map still holds it.
+    for (const a of this._pendingPcmAudio.values()) {
+      if (a.startFrame <= this.currentFrame) return true;
+    }
+    return false;
+  }
+
+  /** Start (or restart) the play loop. Does NOT clear the audio gate — the
+   *  loop idles while `_waitingForAudio` is set, so callers must release the
+   *  gate explicitly (via `tryStartPlayLoop` or `forceReleaseAudioGate`). */
+  private startPlayLoop(): void {
+    this.lastFrameTime = performance.now();
+    this.playLoop();
+  }
+
+  // ── Hidden-tab audio keep-alive ─────────────────────────────────────
+  //
+  // Browsers suspend requestAnimationFrame in hidden tabs, so the play
+  // loop — and with it `showFrame` → `decoder.refreshPrefetch()` and the
+  // whole decode-ahead chain — stops advancing. The Web Audio clock keeps
+  // running, so the already-scheduled GOPs play out and then the queue
+  // runs dry: silence until the tab is shown again. The keep-alive timer
+  // advances the video position to wherever the audio clock already is
+  // (AudioPlayer.mediaPosition), re-crossing GOP blocks through
+  // decodeFrameAt — each crossing fires the audio-ready callback, which
+  // schedules that GOP's PCM on the timeline — so audio keeps flowing in
+  // the background and the picture is already at the right spot when the
+  // user returns.
+
+  private _startBackgroundAudio(): void {
+    if (this._bgAudioTimer !== null || !this.header) return;
+    this._bgAudioTimer = window.setInterval(
+      () => this._backgroundAudioTick(),
+      Player.BG_AUDIO_KEEPALIVE_MS,
+    );
+  }
+
+  private _stopBackgroundAudio(): void {
+    if (this._bgAudioTimer !== null) {
+      clearInterval(this._bgAudioTimer);
+      this._bgAudioTimer = null;
+    }
+  }
+
+  private _backgroundAudioTick(): void {
+    if (!this.playing || !this.header) {
+      this._stopBackgroundAudio();
+      return;
+    }
+    const pos = this.audio.mediaPosition;
+    const max = this.decoder.frameCount;
+    if (pos !== null && max > 0) {
+      const fps = this.header.framerate_num / this.header.framerate_den;
+      const target = Math.min(max - 1, Math.max(0, Math.floor(pos * fps)));
+      if (target > this.currentFrame) {
+        this.currentFrame = target;
+        this.pendingShowFrame = this.pendingShowFrame.then(() =>
+          this.showFrame(target, true).catch((e) => {
+            this.setStatus(`Decode error: ${e.message}`);
+          })
+        );
+      }
+      // EOF reached while hidden: no more GOPs to decode or schedule — stop
+      // the keep-alive (the play loop handles end-of-file when the tab
+      // becomes visible again; nothing to keep feeding here).
+      if (this.currentFrame >= max - 1 && pos * fps >= max - 1) {
+        this._stopBackgroundAudio();
+        return;
+      }
+    }
+    // Keep the fetch + decode-ahead chain warm even when the audio clock
+    // is behind (e.g. a stalled first-GOP decode) or absent (no audio).
+    if (this.decoder.streaming) this.decoder.refreshPrefetch();
+    this.drainPendingPcmAudio();
+    this.scheduleCurrentPcmAudio();
+  }
+
+  /** Clear the audio gate + its timeout. */
+  private releaseAudioGate(): void {
+    this._waitingForAudio = false;
+    if (this._audioGateTimer !== null) {
+      clearTimeout(this._audioGateTimer);
+      this._audioGateTimer = null;
+    }
+  }
+
+  /** Force-release the gate (timeout fallback) and resume the loop. */
+  private forceReleaseAudioGate(): void {
+    this.releaseAudioGate();
+    this.startPlayLoop();
+  }
+
+  /** Called from the audio-ready callback: release the startup audio gate
+   *  once the current GOP's audio has been scheduled. */
+  private tryStartPlayLoop(): void {
+    if (!this.playing || !this._waitingForAudio) return;
+    if (!this._currentGopAudioAvailable()) return;
+    this.releaseAudioGate();
+    this.startPlayLoop();
   }
 
   /** Stop playback and suspend audio. Centralises the `playing=false`
@@ -503,7 +678,13 @@ export class Player {
   private pause(): void {
     this.playing = false;
     this.updatePlayButton();
+    this._stopBackgroundAudio();
     this.audio.pause();
+    this._waitingForAudio = false;
+    if (this._audioGateTimer !== null) {
+      clearTimeout(this._audioGateTimer);
+      this._audioGateTimer = null;
+    }
   }
 
   private updatePlayButton(): void {
@@ -521,6 +702,16 @@ export class Player {
     const now = performance.now();
     const elapsed = now - this.lastFrameTime;
 
+    // While the audio gate is up (startup, loop restart, or a seek made
+    // while playing), hold the CURRENT frame: advancing the video ahead of
+    // the sound would make the timeline anchor skip the beginning of the
+    // new position. The chain stays alive; the audio-ready callback (or the
+    // gate timeout) calls startPlayLoop() to resume advancing.
+    if (this._waitingForAudio) {
+      this.animId = requestAnimationFrame(() => this.playLoop());
+      return;
+    }
+
     if (elapsed >= intervalMs) {
       const max = this.decoder.frameCount;
       const next = this.currentFrame + 1;
@@ -531,12 +722,29 @@ export class Player {
           await this.nextTrack();
           this.playing = true;
           this.updatePlayButton();
+          // Gate frame advancement until the new track's first GOP audio is
+          // scheduled (same startup anchor-skip problem across tracks).
+          if (!this._currentGopAudioAvailable()) {
+            this._waitingForAudio = true;
+            this._audioGateTimer = window.setTimeout(() => this.forceReleaseAudioGate(), Player.AUDIO_START_GATE_MS);
+          }
           this.lastFrameTime = performance.now();
           this.animId = requestAnimationFrame(() => this.playLoop());
           return;
         }
-        // No playlist: loop to start.
+        // No playlist: loop to start. A loop restart is a hard seek back to
+        // frame 0: re-anchor the audio timeline so the re-scheduled GOPs
+        // land on a fresh epoch instead of colliding with the stale one
+        // (which produced overlapping/doubled audio at every loop point).
+        this.audio.resetTimeline();
+        this._pendingPcmAudio.clear();
         this.currentFrame = 0;
+        // The re-decode of GOP 0 takes a moment on large files — hold frame
+        // advancement until its audio is scheduled so the restart is seamless.
+        if (!this._currentGopAudioAvailable()) {
+          this._waitingForAudio = true;
+          this._audioGateTimer = window.setTimeout(() => this.forceReleaseAudioGate(), Player.AUDIO_START_GATE_MS);
+        }
       } else {
         this.currentFrame = next;
       }
@@ -558,6 +766,12 @@ export class Player {
     this.audio.resetTimeline();
     this._pendingPcmAudio.clear();
     this.currentFrame = frame;
+    // A seek made while playing must not let the video run ahead of the
+    // seek target's audio (same anchor-skip problem as startup).
+    if (this.playing && !this._currentGopAudioAvailable()) {
+      this._waitingForAudio = true;
+      this._audioGateTimer = window.setTimeout(() => this.forceReleaseAudioGate(), Player.AUDIO_START_GATE_MS);
+    }
     this.pendingShowFrame = this.pendingShowFrame.then(() =>
       this.showFrame(frame).catch((e) => {
         this.setStatus(`Decode error: ${e.message}`);
@@ -835,12 +1049,19 @@ export class Player {
   destroy(): void {
     this.playing = false;
     this._pendingPcmAudio.clear();
+    this._waitingForAudio = false;
+    if (this._audioGateTimer !== null) {
+      clearTimeout(this._audioGateTimer);
+      this._audioGateTimer = null;
+    }
     cancelAnimationFrame(this.animId);
+    this._stopBackgroundAudio();
     // Detach the window/document listeners FIRST so no handler can fire
     // mid-teardown while the renderer and decoder are being disposed.
     document.removeEventListener("keydown", this.boundKeydown);
     window.removeEventListener("resize", this._onResize);
     window.removeEventListener("focus", this._onWindowFocus);
+    window.removeEventListener("blur", this._onWindowBlur);
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
     this.audio.close();
     // Release the WebGL context — browsers cap live contexts and force-lose

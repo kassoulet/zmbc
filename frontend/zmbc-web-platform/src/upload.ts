@@ -453,7 +453,7 @@ const TEMPLATE = `
                 <div class="studio-row">
                   <div class="studio-field">
                     <label for="meta-group" class="studio-label">Group / Author</label>
-                    <input type="text" id="meta-group" class="studio-input" placeholder="Production group" />
+                    <input type="text" id="meta-group" class="studio-input" placeholder="e.g. Fairlight, TRSI" />
                   </div>
                   <div class="studio-field">
                     <label for="meta-platform" class="studio-label">Platform</label>
@@ -1589,8 +1589,9 @@ function applyUploadPouet(candidate: PouetCandidate): void {
 
   setVal("meta-title", m.title || getVal("meta-title"));
   setVal("meta-type", m.type || getVal("meta-type"));
-  setVal("meta-group", m.author || (m.groups?.[0]) || getVal("meta-group"));
-  setVal("meta-platform", m.platforms?.[0] || getVal("meta-platform"));
+  setVal("meta-group", m.groups?.join(", ") || m.author || getVal("meta-group"));
+  // A production can run on multiple platforms — prefill all of them.
+  setVal("meta-platform", m.platforms?.join(", ") || getVal("meta-platform"));
   setVal("meta-release-date", m.release_date || getVal("meta-release-date"));
   setVal("meta-release-party", m.release_party || getVal("meta-release-party"));
   setVal("meta-compo", m.compo || getVal("meta-compo"));
@@ -1639,10 +1640,22 @@ function buildMetaPayload(): Record<string, unknown> {
   };
 
   const group = getVal("meta-group");
-  if (group) payload.group = group;
+  if (group) {
+    // Comma-separated in the UI; keep the legacy single `group` in sync
+    // with the first entry for older consumers.
+    const groups = group.split(",").map((g) => g.trim()).filter(Boolean);
+    payload.groups = groups;
+    payload.group = groups[0];
+  }
 
   const platform = getVal("meta-platform");
-  if (platform) payload.platform = platform;
+  if (platform) {
+    // Comma-separated in the UI; keep the legacy single `platform` in sync
+    // with the first entry for older consumers.
+    const platforms = platform.split(",").map((p) => p.trim()).filter(Boolean);
+    payload.platforms = platforms;
+    payload.platform = platforms[0];
+  }
 
   const type = getVal("meta-type");
   if (type) payload.type = type;

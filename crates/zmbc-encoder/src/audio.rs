@@ -13,9 +13,11 @@ use flacenc::config::Encoder;
 use flacenc::error::Verify;
 use flacenc::source::MemSource;
 
+use opus::{Application as OpusApplication, Bitrate as OpusBitrate, Channels as OpusChannels};
+
 use zmbc_core::{
     compute_pcm_frame_offsets, cumulative_samples, AudioCodec, CompressionType, Framerate,
-    GopAudioStream,
+    GopAudioStream, GopOpusPackets,
 };
 
 use crate::ffmpeg::spawn_ffmpeg_to_pcm;
@@ -28,10 +30,33 @@ pub(crate) const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 
 /// Canonical Opus encode/decode sample rate. The `opus` crate's
 /// `Decoder::new()` only accepts 8000/12000/16000/24000/48000 Hz;
-/// ffmpeg's libopus auto-resamples source audio to the nearest
-/// supported rate, so the encoder should store 48000 Hz in the
-/// header so decoders know the actual PCM rate.
+/// in-process encoding resamples source audio to 48000 Hz, so the
+/// encoder stores 48000 Hz in the header and decoders know the
+/// actual PCM rate.
 pub(crate) const OPUS_SAMPLE_RATE: u32 = 48000;
+
+/// Valid Opus frame durations at the canonical 48 kHz rate, in samples
+/// per channel: 2.5 / 5 / 10 / 20 / 40 / 60 / 120 ms. libopus rejects
+/// any other frame size, so each video frame's PCM is zero-padded to
+/// the next valid size before encoding (decoders trim back to the
+/// exact R.8 per-frame sample count).
+const OPUS_FRAME_SIZES_48K: [usize; 7] = [120, 240, 480, 960, 1920, 2880, 5760];
+
+/// Smallest valid Opus frame size (2.5 ms) at 48 kHz.
+const OPUS_MIN_FRAME_48K: usize = 120;
+
+/// Largest valid Opus frame size (120 ms) at 48 kHz — a single packet
+/// can carry at most one video frame's audio.
+const OPUS_MAX_FRAME_48K: usize = 5760;
+
+/// Next valid Opus frame size ≥ `samples` at 48 kHz (padding target).
+fn next_opus_frame_size(samples: usize) -> usize {
+    OPUS_FRAME_SIZES_48K
+        .iter()
+        .copied()
+        .find(|&s| s >= samples)
+        .unwrap_or(OPUS_MAX_FRAME_48K)
+}
 
 #[allow(dead_code)]
 pub(crate) fn samples_per_video_frame(fr: Framerate, sample_rate: u32) -> usize {
@@ -225,16 +250,20 @@ fn compress_zlib_or_zstd(
 /// 1. Decode each per-frame audio slice to PCM (via claxon for FLAC slices;
 ///    Opus slices pass through as pre-decoded PCM).
 /// 2. Concatenate the PCM buffers (per-frame boundaries are NOT preserved
-///    on disk — the decoder re-derives them from the header's rational
-///    framerate + `audio_sample_rate` via R.8's floor math).
-/// 3. Re-encode as ONE audio stream (FLAC via flacenc, or Opus via ffmpeg's
-///    libopus at the requested bitrate).
+///    on disk for FLAC — the decoder re-derives them from the header's
+///    rational framerate + `audio_sample_rate` via R.8's floor math).
+/// 3. Re-encode: FLAC as ONE continuous stream (via flacenc), or Opus as
+///    one raw packet per video frame (via the in-process `opus` crate —
+///    no ffmpeg, no Ogg container). For Opus the returned
+///    [`GopOpusPackets`] carries the per-frame packet lengths + pre-skip
+///    so decoders can slice raw packets and trim to exact R.8 counts.
 /// 4. Compress the audio stream with zlib or zstd (same [`CompressionType`]
 ///    the GOP video stream uses).
 ///
-/// Returns a [`GopAudioStream`] ready to be combined with a [`GopVideoStream`]
-/// via [`GopBlock::with_audio`]. Empty input → empty `GopAudioStream`
-/// (caller-side `AudioCodec = None` flow bypasses audio entirely).
+/// Returns the compressed [`GopAudioStream`] plus, for Opus, the §6.35
+/// packet table to stamp on the [`GopBlock`]. Empty input → empty
+/// `GopAudioStream` + `None` (caller-side `AudioCodec = None` flow
+/// bypasses audio entirely).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn splice_gop_atomic_audio(
     per_frame_flac_slices: &[Vec<u8>],
@@ -246,7 +275,7 @@ pub(crate) fn splice_gop_atomic_audio(
     zlib_level: i32,
     audio_codec: AudioCodec,
     opus_bitrate: u32,
-) -> Result<GopAudioStream, String> {
+) -> Result<(GopAudioStream, Option<GopOpusPackets>), String> {
     // O.9b hardcodes 16-bit s16le audio (the WASM-friendly smallest
     // PCM width that is still lossless for the projects float-derived
     // decoding) and rejects other widths with a clear error rather
@@ -261,50 +290,234 @@ pub(crate) fn splice_gop_atomic_audio(
         ));
     }
     if per_frame_flac_slices.is_empty() {
-        return Ok(GopAudioStream::default());
+        return Ok((GopAudioStream::default(), None));
     }
-    let mut all_pcm: Vec<i32> = Vec::new();
-    for slice in per_frame_flac_slices {
-        if slice.is_empty() {
-            continue; // video-only frame contributes 0 PCM samples
-        }
-        let pcm = decode_flac_to_pcm(slice)?;
-        all_pcm.extend_from_slice(&pcm);
-    }
-    if all_pcm.is_empty() {
-        return Ok(GopAudioStream::default());
-    }
-    let gop_audio_uncompressed = (all_pcm.len() * 2) as u32;
-    // Convert to little-endian i16 bytes to match the encoder input contract.
-    let pcm_le: Vec<u8> = all_pcm
-        .iter()
-        .flat_map(|s| (*s as i16).to_le_bytes())
-        .collect();
 
-    // Encode PCM to the selected audio codec.
-    let audio_stream = match audio_codec {
+    match audio_codec {
         AudioCodec::Flac => {
+            let mut all_pcm: Vec<i32> = Vec::new();
+            for slice in per_frame_flac_slices {
+                if slice.is_empty() {
+                    continue; // video-only frame contributes 0 PCM samples
+                }
+                let pcm = decode_flac_to_pcm(slice)?;
+                all_pcm.extend_from_slice(&pcm);
+            }
+            if all_pcm.is_empty() {
+                return Ok((GopAudioStream::default(), None));
+            }
+            let gop_audio_uncompressed = (all_pcm.len() * 2) as u32;
+            let pcm_le: Vec<u8> = all_pcm
+                .iter()
+                .flat_map(|s| (*s as i16).to_le_bytes())
+                .collect();
             let flac = encode_pcm_to_flac(&pcm_le, sample_rate, channels)?;
-            compress_zlib_or_zstd(&flac, compression, zstd_level, zlib_level)?
+            let compressed = compress_zlib_or_zstd(&flac, compression, zstd_level, zlib_level)?;
+            Ok((
+                GopAudioStream {
+                    gop_audio_compressed: compressed.len() as u32,
+                    gop_audio_uncompressed,
+                    gop_audio_payload: compressed,
+                },
+                None,
+            ))
         }
-        AudioCodec::Opus => {
-            let opus =
-                crate::ffmpeg::encode_pcm_to_opus(&pcm_le, sample_rate, channels, opus_bitrate)?;
-            compress_zlib_or_zstd(&opus, compression, zstd_level, zlib_level)?
-        }
+        AudioCodec::Opus => encode_gop_opus_raw(
+            per_frame_flac_slices,
+            sample_rate,
+            channels,
+            compression,
+            zstd_level,
+            zlib_level,
+            opus_bitrate,
+        ),
+        other => Err(format!(
+            "unsupported audio codec for splice_gop_atomic_audio: {other:?} \
+             (only Flac and Opus are supported)"
+        )),
+    }
+}
+
+/// Encode one GOP's per-frame PCM slices as raw Opus — one packet per
+/// video frame, no Ogg container (no OpusHead / OpusTags). Returns the
+/// compressed `GopAudioStream` and the §6.35 [`GopOpusPackets`] table
+/// (pre_skip + one packet byte-length per frame) for the caller to
+/// stamp on the [`GopBlock`].
+///
+/// Pipeline per GOP:
+/// 1. Decode each per-frame FLAC slice to PCM (kept per-frame).
+/// 2. Resample to the canonical 48000 Hz when the source rate differs
+///    (in-process linear interpolation, phase carried across frames).
+/// 3. Zero-pad each frame to the next valid Opus frame duration and
+///    encode one packet per frame with a single `opus::Encoder` kept
+///    alive across the GOP (libopus prediction state spans packets,
+///    exactly like the per-GOP Ogg streams it replaces).
+/// 4. Concatenate the raw packets; compress with zlib/zstd.
+///
+/// Encoder pre-skip (lookahead) is captured via `get_lookahead()` and
+/// stored in the packet table; decoders discard it from the first
+/// packet's output before per-frame trimming.
+#[allow(clippy::too_many_arguments)]
+fn encode_gop_opus_raw(
+    per_frame_flac_slices: &[Vec<u8>],
+    source_rate: u32,
+    channels: u8,
+    compression: CompressionType,
+    zstd_level: i32,
+    zlib_level: i32,
+    opus_bitrate: u32,
+) -> Result<(GopAudioStream, Option<GopOpusPackets>), String> {
+    let ch = match channels {
+        1 => OpusChannels::Mono,
+        2 => OpusChannels::Stereo,
         other => {
             return Err(format!(
-                "unsupported audio codec for splice_gop_atomic_audio: {other:?} \
-                 (only Flac and Opus are supported)"
+                "unsupported Opus channel count {other} (only 1 or 2)"
             ));
         }
     };
-    let gop_audio_compressed = audio_stream.len() as u32;
-    Ok(GopAudioStream {
-        gop_audio_compressed,
-        gop_audio_uncompressed,
-        gop_audio_payload: audio_stream,
-    })
+    let mut enc = opus::Encoder::new(OPUS_SAMPLE_RATE, ch, OpusApplication::Audio)
+        .map_err(|e| format!("opus encoder init: {e}"))?;
+    if opus_bitrate > 0 {
+        enc.set_bitrate(OpusBitrate::Bits(opus_bitrate as i32 * 1000))
+            .map_err(|e| format!("opus set_bitrate: {e}"))?;
+    }
+    let pre_skip = enc
+        .get_lookahead()
+        .map_err(|e| format!("opus get_lookahead: {e}"))?
+        .max(0) as u16;
+
+    let mut resampler = Resampler::new(source_rate, OPUS_SAMPLE_RATE, channels);
+    let mut raw_packets: Vec<u8> = Vec::new();
+    let mut packet_lens: Vec<u16> = Vec::with_capacity(per_frame_flac_slices.len());
+    let mut total_uncompressed: usize = 0;
+
+    for (i, slice) in per_frame_flac_slices.iter().enumerate() {
+        let mut pcm_i32: Vec<i32> = if slice.is_empty() {
+            Vec::new()
+        } else {
+            decode_flac_to_pcm(slice).map_err(|e| format!("frame {i} FLAC decode: {e}"))?
+        };
+        if pcm_i32.is_empty() {
+            // Video-only frame contributes 0 samples → encode a silent
+            // minimal packet so the one-packet-per-frame contract holds.
+            packet_lens.push(encode_silent_opus_packet(
+                &mut enc,
+                channels,
+                &mut raw_packets,
+            )?);
+            continue;
+        }
+        total_uncompressed += pcm_i32.len() * 2;
+        let frame_pcm: Vec<i16> = if source_rate == OPUS_SAMPLE_RATE {
+            pcm_i32.iter().map(|&s| s as i16).collect()
+        } else {
+            // Decode to i16 then resample (resampler consumes i16).
+            let pcm16: Vec<i16> = pcm_i32.iter().map(|&s| s as i16).collect();
+            resampler.process(&pcm16)
+        };
+
+        let frame_samples = frame_pcm.len() / channels as usize;
+        if frame_samples > OPUS_MAX_FRAME_48K {
+            return Err(format!(
+                "frame {i}: {frame_samples} samples/channel exceeds the 120 ms Opus \
+                 packet limit ({OPUS_MAX_FRAME_48K} @ 48 kHz); reduce the video \
+                 framerate or increase it above {} fps",
+                OPUS_SAMPLE_RATE as f64 / OPUS_MAX_FRAME_48K as f64
+            ));
+        }
+        let padded = next_opus_frame_size(frame_samples.max(1));
+        let mut frame_in = vec![0i16; padded * channels as usize];
+        frame_in[..frame_pcm.len()].copy_from_slice(&frame_pcm);
+
+        let mut out = vec![0u8; 4000];
+        let n = enc
+            .encode(&frame_in, &mut out)
+            .map_err(|e| format!("opus encode frame {i}: {e}"))?;
+        out.truncate(n);
+        let len = n as u16;
+        packet_lens.push(len);
+        raw_packets.extend_from_slice(&out);
+    }
+
+    if raw_packets.is_empty() {
+        return Ok((GopAudioStream::default(), None));
+    }
+    let compressed = compress_zlib_or_zstd(&raw_packets, compression, zstd_level, zlib_level)?;
+    Ok((
+        GopAudioStream {
+            gop_audio_compressed: compressed.len() as u32,
+            gop_audio_uncompressed: total_uncompressed as u32,
+            gop_audio_payload: compressed,
+        },
+        Some(GopOpusPackets {
+            pre_skip,
+            packet_lens,
+        }),
+    ))
+}
+
+/// Encode a single silent minimal Opus packet (for video-only frames)
+/// and append it to `raw_packets`. Returns the packet byte length.
+fn encode_silent_opus_packet(
+    enc: &mut opus::Encoder,
+    channels: u8,
+    raw_packets: &mut Vec<u8>,
+) -> Result<u16, String> {
+    let mut silence = vec![0i16; OPUS_MIN_FRAME_48K * channels as usize];
+    let mut out = vec![0u8; 4000];
+    let n = enc
+        .encode(&mut silence, &mut out)
+        .map_err(|e| format!("opus encode silent frame: {e}"))?;
+    out.truncate(n);
+    let len = n as u16;
+    raw_packets.extend_from_slice(&out);
+    Ok(len)
+}
+
+/// Stateful linear-interpolation resampler for interleaved s16le PCM.
+/// Carries the fractional phase across calls so per-frame processing
+/// keeps the total output count exactly proportional to the input
+/// (no per-frame floor drift) — mirrors the player's device-rate
+/// resampler.
+struct Resampler {
+    channels: usize,
+    ratio: f64, // src_rate / dst_rate
+    phase: f64,
+}
+
+impl Resampler {
+    fn new(src_rate: u32, dst_rate: u32, channels: u8) -> Self {
+        Self {
+            channels: channels as usize,
+            ratio: src_rate as f64 / dst_rate as f64,
+            phase: 0.0,
+        }
+    }
+
+    fn process(&mut self, input: &[i16]) -> Vec<i16> {
+        let src_frames = input.len() / self.channels;
+        if src_frames == 0 {
+            return Vec::new();
+        }
+        let ch = self.channels;
+        let est = src_frames.saturating_mul(ch);
+        let mut output = Vec::with_capacity(est);
+        while (self.phase as usize) < src_frames {
+            let floor = self.phase as usize;
+            let frac = self.phase - floor as f64;
+            let ceil = (floor + 1).min(src_frames - 1);
+            for c in 0..ch {
+                let a = input[floor * ch + c] as f64;
+                let b = input[ceil * ch + c] as f64;
+                output.push((a + (b - a) * frac).round() as i16);
+            }
+            self.phase += self.ratio;
+        }
+        self.phase -= src_frames as f64;
+        self.phase = self.phase.max(0.0);
+        output
+    }
 }
 
 pub(crate) fn probe_flac_streaminfo(flac_slice: &[u8]) -> Option<(u32, u8, u8)> {

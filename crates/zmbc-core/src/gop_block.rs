@@ -41,11 +41,20 @@
 //! Reachable lead-in sizes: **28** (neither), **29** (pixel format only),
 //! **43** (time-audio only), **44** (both).
 //!
+//! When the §6.35 block's `gop_audio_codec` is `Opus` (`0x03`), a
+//! [`GopOpusPackets`] table follows it: `u16 LE pre_skip` + one
+//! `u16 LE` raw-packet byte-length per frame (`frame_count` entries).
+//! The GOP's audio payload is then the concatenated raw Opus packets,
+//! one per frame — **no Ogg container, no OpusHead/OpusTags**. The
+//! encoder always emits the §6.35 block (and sets the corresponding
+//! header flags) for Opus files so decoders can locate the table.
+//!
 //! Followed by `gop_video_compressed` bytes (one zlib/zstd stream
 //! spanning the GOP's keyframe + deltas concatenated uncompressed-
 //! byte-for-byte), then `gop_audio_compressed` bytes (one zlib/zstd
-//! stream wrapping a single continuous FLAC stream that carries
-//! `frame_count` per-frame PCM slices).
+//! stream wrapping a single continuous FLAC stream (codec `Flac`) or
+//! the concatenated raw Opus packets (codec `Opus`) that carry
+//! `frame_count` per-frame audio slices.
 //!
 //! **Integrity:** The `"GOP\0"` fourcc chunk wrapper provides CRC-32C
 //! over the entire serialized GOP content (lead-in + time-audio
@@ -153,6 +162,34 @@ pub struct GopAudioStream {
     pub gop_audio_payload: Vec<u8>,
 }
 
+// ── GopOpusPackets (§6.35 Opus extension) ───────────────────────────────────
+
+/// Per-frame raw Opus packet table (§6.35 Opus extension).
+///
+/// Present on a [`GopBlock`] iff its §6.35 [`GopTimeAudio`] block
+/// declares `gop_audio_codec = Opus`. Written immediately after that
+/// block's 15 fixed bytes:
+///
+/// | Offset | Size | Field |
+/// |--------|------|-------|
+/// | `0x00` | 2 | `pre_skip` (u16 LE) — Opus encoder delay in samples at the audio sample rate (canonical 48000 Hz); decoders discard this many samples from the first packet's output |
+/// | `0x02` | 2×N | `packet_lens[0..N]` (u16 LE) — one raw Opus packet byte-length per frame, `N = frame_count` |
+///
+/// The GOP audio payload (decompressed) is the concatenation of the
+/// `N` raw Opus packets, exactly one per video frame. Packet `i`
+/// carries frame `i`'s audio (padded at encode to a valid Opus frame
+/// duration when the R.8 sample count is not a libopus-supported
+/// size; decoders trim each packet's output to the exact R.8 count).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GopOpusPackets {
+    /// Opus encoder delay (pre-skip) in samples at the audio sample
+    /// rate (canonical 48000 Hz). Decoders discard this many samples
+    /// from the first packet's decoded output.
+    pub pre_skip: u16,
+    /// One raw Opus packet byte-length per frame. `len == frame_count`.
+    pub packet_lens: Vec<u16>,
+}
+
 // ── GopTimeAudio (§6.35) ────────────────────────────────────────────────────
 
 /// Per-GOP framerate + audio parameters (§6.35). Present on a
@@ -252,6 +289,10 @@ pub struct GopBlock {
     /// file has neither `HeaderFlags::PER_GOP_FRAMERATE` nor
     /// `PER_GOP_AUDIO` set — see [`GopTimeAudio`].
     pub time_audio: Option<GopTimeAudio>,
+    /// §6.35 Opus extension: per-frame raw-packet table. `Some` iff
+    /// `time_audio`'s `gop_audio_codec` is `Opus`. Written (and read)
+    /// immediately after the 15-byte block.
+    pub opus_packets: Option<GopOpusPackets>,
     /// per-GOP pixel format. `None` = inherit from the header's
     /// global `PixelFormat` (the byte is absent on disk). When the
     /// owning file's `HeaderFlags::has_per_gop_pixel_format()` is true,
@@ -292,6 +333,7 @@ impl GopBlock {
             gop_height,
             gop_par,
             time_audio: None,
+            opus_packets: None,
             gop_pixel_format: None,
         }
     }
@@ -310,6 +352,14 @@ impl GopBlock {
     /// on disk.
     pub fn with_per_gop_pixel_format(mut self, gop_pixel_format: Option<u8>) -> Self {
         self.gop_pixel_format = gop_pixel_format;
+        self
+    }
+
+    /// Attach the §6.35 Opus per-frame packet table (builder-style).
+    /// `Some` only when the audio codec is Opus. Must be paired with
+    /// [`Self::with_time_audio`] carrying `gop_audio_codec = Opus`.
+    pub fn with_opus_packets(mut self, opus_packets: Option<GopOpusPackets>) -> Self {
+        self.opus_packets = opus_packets;
         self
     }
 
@@ -342,6 +392,13 @@ impl GopBlock {
         if let Some(ta) = &self.time_audio {
             ta.write(&mut writer)?;
         }
+        // §6.35 Opus extension: pre_skip + one packet length per frame.
+        if let Some(op) = &self.opus_packets {
+            writer.write_u16::<LittleEndian>(op.pre_skip)?;
+            for len in &op.packet_lens {
+                writer.write_u16::<LittleEndian>(*len)?;
+            }
+        }
         writer.write_all(&self.video.gop_video_payload)?;
         writer.write_all(&self.audio.gop_audio_payload)?;
         Ok(())
@@ -355,6 +412,10 @@ impl GopBlock {
         GOP_LEADIN_SIZE
             + self.gop_pixel_format.map_or(0, |_| 1)
             + self.time_audio.map_or(0, |_| GopTimeAudio::WIRE_LEN)
+            + self
+                .opus_packets
+                .as_ref()
+                .map_or(0, |op| 2 + 2 * op.packet_lens.len())
             + self.video.gop_video_payload.len()
             + self.audio.gop_audio_payload.len()
     }
@@ -440,6 +501,29 @@ pub fn read_gop_block<R: Read + Seek>(
         None
     };
 
+    // 2d. §6.35 Opus extension: when the block declares Opus, read the
+    // per-frame raw-packet table (`u16 pre_skip` + `frame_count` ×
+    // `u16` packet lengths). frame_count was read from the lead-in
+    // above, so the table size is fully determined.
+    let opus_packets = match &time_audio {
+        Some(ta) if ta.gop_audio_codec == u8::from(crate::AudioCodec::Opus) => {
+            let mut hdr = [0u8; 2];
+            reader.read_exact(&mut hdr)?;
+            let pre_skip = u16::from_le_bytes(hdr);
+            let mut lens = Vec::with_capacity(frame_count_u16 as usize);
+            let mut lbuf = [0u8; 2];
+            for _ in 0..frame_count_u16 {
+                reader.read_exact(&mut lbuf)?;
+                lens.push(u16::from_le_bytes(lbuf));
+            }
+            Some(GopOpusPackets {
+                pre_skip,
+                packet_lens: lens,
+            })
+        }
+        _ => None,
+    };
+
     // §3.2 / parser-safety sanity: frame_count MUST be > 0 (an empty
     // GOP is malformed).
     if frame_count_u16 == 0 {
@@ -503,6 +587,7 @@ pub fn read_gop_block<R: Read + Seek>(
         gop_height,
         gop_par,
         time_audio,
+        opus_packets,
         gop_pixel_format,
     }))
 }
@@ -785,6 +870,66 @@ mod tests {
             .expect("non-empty");
         assert_eq!(parsed, block);
         assert_eq!(parsed.time_audio, Some(sample_time_audio()));
+        assert_eq!(parsed.opus_packets, None);
+    }
+
+    #[test]
+    fn gop_block_round_trips_with_opus_packets_table() {
+        // §6.35 Opus extension: a time-audio block declaring codec Opus
+        // must carry pre_skip + one u16 packet length per frame, and
+        // read_gop_block must round-trip them (with expect_time_audio).
+        let (video, k) = build_synthetic_gop_video();
+        let mut ta = sample_time_audio();
+        ta.gop_audio_codec = u8::from(crate::AudioCodec::Opus);
+        ta.gop_audio_sample_rate = 48_000;
+        let opus = GopOpusPackets {
+            pre_skip: 312,
+            packet_lens: vec![123, 45, 67],
+        };
+        assert_eq!(opus.packet_lens.len(), k as usize, "lens per frame");
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF)
+            .with_time_audio(Some(ta))
+            .with_opus_packets(Some(opus.clone()));
+
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        assert_eq!(buf.len(), block.on_wire_len());
+        // 28 lead-in + 15 time-audio + (2 pre_skip + 2×3 lens):
+        assert_eq!(
+            buf.len(),
+            GOP_LEADIN_SIZE
+                + GopTimeAudio::WIRE_LEN
+                + 2
+                + 2 * opus.packet_lens.len()
+                + block.video.gop_video_payload.len()
+        );
+
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false, true)
+            .unwrap()
+            .expect("non-empty");
+        assert_eq!(parsed.time_audio, Some(ta));
+        assert_eq!(parsed.opus_packets, Some(opus));
+    }
+
+    #[test]
+    fn gop_block_flac_time_audio_has_no_opus_table() {
+        // A non-Opus §6.35 block must NOT trigger the table read — the
+        // payload bytes after the 15-byte block belong to video/audio.
+        let (video, k) = build_synthetic_gop_video();
+        let mut audio = GopAudioStream::default();
+        audio.gop_audio_compressed = 4;
+        audio.gop_audio_payload = vec![0xAA; 4];
+        let block = GopBlock::with_audio(k, video, audio, 8, 8, 0xFF)
+            .with_time_audio(Some(sample_time_audio())); // codec Flac (1)
+
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        let parsed = read_gop_block(Cursor::new(&buf), 0, false, true)
+            .unwrap()
+            .expect("non-empty");
+        assert_eq!(parsed.time_audio, Some(sample_time_audio()));
+        assert_eq!(parsed.opus_packets, None);
+        assert_eq!(parsed.audio.gop_audio_payload, vec![0xAA; 4]);
     }
 
     #[test]

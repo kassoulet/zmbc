@@ -67,10 +67,10 @@ pub(crate) fn render_per_gop_terminal_summary(per_gop_stats: &[zmbc_core::GopSta
     if per_gop_stats.is_empty() {
         return String::new();
     }
-    let mut out = String::from("Per-GOP detail (resolution + pixel format):\n");
+    let mut out = String::from("Per-GOP detail (resolution + aspect + pixel format):\n");
     out.push_str(&format!(
-        "  {:<8} {:<8} {:<12} {}\n",
-        "GOP #", "Frames", "Resolution", "Pix fmt"
+        "  {:<8} {:<8} {:<12} {:<10} {}\n",
+        "GOP #", "Frames", "Resolution", "Aspect", "Pix fmt"
     ));
     for (idx, g) in per_gop_stats.iter().enumerate() {
         let resolution = if g.gop_width == 0 && g.gop_height == 0 {
@@ -78,16 +78,38 @@ pub(crate) fn render_per_gop_terminal_summary(per_gop_stats: &[zmbc_core::GopSta
         } else {
             format!("{}×{}", g.gop_width, g.gop_height)
         };
+        let aspect = gop_aspect_ratio(g.gop_width, g.gop_height);
         let pf_name = match PixelFormat::try_from(g.gop_pixel_format) {
             Ok(pf) => crate::info::pixel_format_name(pf).to_string(),
             Err(_) => "—".to_string(),
         };
         out.push_str(&format!(
-            "  {:<8} {:<8} {:<12} {}\n",
-            idx, g.frame_count, resolution, pf_name
+            "  {:<8} {:<8} {:<12} {:<10} {}\n",
+            idx, g.frame_count, resolution, aspect, pf_name
         ));
     }
     out
+}
+
+/// Reduced pixel aspect ratio for the given dimensions — e.g. `320×200`
+/// → `8:5`, `96×72` → `4:3`. Rendered as an em-dash when the dims were
+/// never populated (synthetic/legacy stats) so the report never shows a
+/// bogus `0:0`.
+pub(crate) fn gop_aspect_ratio(width: u16, height: u16) -> String {
+    if width == 0 || height == 0 {
+        return "—".to_string();
+    }
+    let gcd = gcd_u64(width as u64, height as u64);
+    format!("{}:{}", width as u64 / gcd, height as u64 / gcd)
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a.max(1)
 }
 
 // Test-only re-exports — needed by the #[cfg(test)] test module via use super::*;

@@ -141,6 +141,29 @@ class WatchApp {
    *  When set, `loop()` skips the frame and tries again next cycle. */
   private _decodingFrame = false;
 
+  /** While true, the play loop is held back until the current GOP's audio
+   *  is scheduled (startup audio gate — see `_currentGopAudioAvailable`).
+   *  Without this, a slow first-GOP decode lets the video run ahead of the
+   *  sound and the timeline anchor silently skips the beginning of the file. */
+  private _waitingForAudio = false;
+  /** Timeout that force-releases the startup audio gate so a file with no
+   *  (or undecodable) audio can never freeze playback. */
+  private _audioGateTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** How long to wait for the first GOP's audio before starting playback
+   *  without it (a no-audio track or a failed decode must not stall video). */
+  private static readonly AUDIO_START_GATE_MS = 4000;
+
+  /** Hidden-tab audio keep-alive interval (ms). Browsers clamp background-
+   *  tab timers to ~1/s regardless, which is plenty: one tick re-crosses a
+   *  whole GOP block (seconds of audio) through the decoder. */
+  private static readonly BG_AUDIO_KEEPALIVE_MS = 500;
+
+  /** Timer id of the hidden-tab audio keep-alive (null when not running).
+   *  While the tab is hidden, rAF is suspended so the play loop cannot
+   *  advance; this timer keeps the Web Audio queue fed instead. */
+  private _bgAudioTimer: ReturnType<typeof setInterval> | null = null;
+
   /** Pre-generated 160×120 AVIF thumbnail grid for instant scrubber previews. */
   private _thumbGrid: ThumbnailGrid | null = null;
 
@@ -162,11 +185,24 @@ class WatchApp {
    * the player on blur/hidden; resume the context when the page is usable
    * again so losing window focus cannot become an implicit pause command. */
   private readonly _onWindowFocus = (): void => {
+    this._stopBackgroundAudio();
     if (this.playing) this.audio.resume();
   };
+  /** Window blur is a softer signal than tab hide, but on some platforms
+   * it still throttles rAF — keep the audio pipeline fed either way. */
+  private readonly _onWindowBlur = (): void => {
+    if (this.playing) this._startBackgroundAudio();
+  };
   private readonly _onVisibilityChange = (): void => {
-    if (document.visibilityState === "visible" && this.playing) {
-      this.audio.resume();
+    if (document.visibilityState === "visible") {
+      this._stopBackgroundAudio();
+      if (this.playing) this.audio.resume();
+    } else if (this.playing) {
+      // Hidden tabs suspend requestAnimationFrame, so the play loop — and
+      // with it the decoder's decode-ahead chain feeding scheduleGop —
+      // stops. Without a keep-alive the Web Audio queue drains and the
+      // audio goes silent until the tab is shown again.
+      this._startBackgroundAudio();
     }
   };
   private readonly _onKeydown = (e: KeyboardEvent): void => {
@@ -225,12 +261,21 @@ class WatchApp {
       if (audio.generation !== this.decoder.audioGeneration) return;
       this._audioGeneration = audio.generation;
       this._pendingPcmAudio.set(audio.startFrame, audio);
-      if (this.playing) this.drainPendingPcmAudio();
+      if (this.playing) {
+        this.drainPendingPcmAudio();
+        // Release the startup gate once the current GOP's audio is in place.
+        this.tryStartPlayLoop();
+      }
     });
   }
 
   /** Details overlay visible? */
   private detailsVisible = false;
+
+  /** Metadata resolved from the .meta.json sidecar / catalog: the full
+   *  platform list is shown as chips in the details overlay (the subtitle
+   *  only joins them inline). Null until the sidecar loads. */
+  private _sidecarMeta: { platforms: string[] } | null = null;
 
   async init(): Promise<void> {
     await this.decoder.initWasm();
@@ -326,8 +371,22 @@ class WatchApp {
       if (!subtitleEl) return;
 
       const parts: string[] = [];
-      if (meta.group && typeof meta.group === "string") parts.push(meta.group);
-      if (meta.platform && typeof meta.platform === "string") parts.push(meta.platform);
+      // A production can be credited to several groups — the catalog/sidecar
+      // carries a `groups` array; fall back to the legacy `group`.
+      const groups = Array.isArray(meta.groups)
+        ? meta.groups.filter((g): g is string => typeof g === "string")
+        : meta.group && typeof meta.group === "string"
+          ? [meta.group]
+          : [];
+      if (groups.length > 0) parts.push(groups.join(", "));
+      // A production can run on multiple platforms — the catalog/sidecar
+      // carries a `platforms` array; fall back to the legacy `platform`.
+      const platforms = Array.isArray(meta.platforms)
+        ? meta.platforms.filter((p): p is string => typeof p === "string")
+        : meta.platform && typeof meta.platform === "string"
+          ? [meta.platform]
+          : [];
+      if (platforms.length > 0) parts.push(platforms.join(", "));
       if (meta.type && typeof meta.type === "string") parts.push(meta.type);
       // Competition + rank are the useful Pouët fields (description was
       // dropped — it only duplicated `type`).
@@ -335,6 +394,13 @@ class WatchApp {
       if (meta.ranked != null && /^\d+$/.test(String(meta.ranked))) {
         parts.push(`rank #${meta.ranked}`);
       }
+
+      // Keep the full platform list for the details overlay — the subtitle
+      // joins them inline, the F1 overlay shows every platform as its own
+      // chip. Rebuild the overlay so an open panel picks the platforms up
+      // as soon as the sidecar arrives.
+      this._sidecarMeta = { platforms };
+      this.updateDetailsOverlay();
 
       if (parts.length > 0) {
         subtitleEl.textContent = parts.join(" · ");
@@ -507,6 +573,7 @@ class WatchApp {
 
     document.addEventListener("keydown", this._onKeydown);
     window.addEventListener("focus", this._onWindowFocus);
+    window.addEventListener("blur", this._onWindowBlur);
     document.addEventListener("visibilitychange", this._onVisibilityChange);
   }
 
@@ -521,24 +588,159 @@ class WatchApp {
       this.audio.resume();
       this.scheduleCurrentPcmAudio();
       this.drainPendingPcmAudio();
-      this.lastFrameTime = performance.now();
-      this.loop();
+      // The current GOP's audio may still be decoding (typical right after a
+      // load or seek on large GOPs). If so, gate frame advancement until it
+      // lands (loop() idles, the audio-ready callback releases via
+      // tryStartPlayLoop(), and a timeout is the fallback for files whose
+      // audio never arrives). Without the gate the video runs ahead of the
+      // sound and the timeline anchor silently skips the beginning.
+      if (!this._currentGopAudioAvailable()) {
+        this._waitingForAudio = true;
+        this._audioGateTimer = setTimeout(() => this.forceReleaseAudioGate(), WatchApp.AUDIO_START_GATE_MS);
+      }
+      this.startPlayLoop();
     } else {
       // Space / Play button is the PRIMARY pause path — suspend the
       // AudioContext here too, or the current GOP's audio keeps playing out
       // (see OPUS-REVIEW finding 3). `pause()` also covers the arrow-key /
       // prev / next / scrubber paths.
+      this._stopBackgroundAudio();
       this.audio.pause();
+      this._waitingForAudio = false;
+      if (this._audioGateTimer !== null) {
+        clearTimeout(this._audioGateTimer);
+        this._audioGateTimer = null;
+      }
     }
+  }
+
+  /** True when the audio covering the current frame has been decoded and is
+   *  available to schedule (or the file has no audio track at all). */
+  private _currentGopAudioAvailable(): boolean {
+    if (!this.header || this.header.audio_codec === 0) return true;
+    if (
+      this.decoder.lastAudioPcm &&
+      this.decoder.lastAudio &&
+      this.decoder.lastAudio.length > 0 &&
+      this.decoder.lastAudioStartFrame <= this.currentFrame
+    ) {
+      return true;
+    }
+    // A future decode-ahead result may have replaced lastAudio before the
+    // current GOP's own audio; the pending map still holds it.
+    for (const a of this._pendingPcmAudio.values()) {
+      if (a.startFrame <= this.currentFrame) return true;
+    }
+    return false;
+  }
+
+  /** Start (or restart) the play loop. Does NOT clear the audio gate — the
+   *  loop idles while `_waitingForAudio` is set, so callers must release the
+   *  gate explicitly (via `tryStartPlayLoop` or `forceReleaseAudioGate`). */
+  private startPlayLoop(): void {
+    this.lastFrameTime = performance.now();
+    this.loop();
+  }
+
+  // ── Hidden-tab audio keep-alive ─────────────────────────────────────
+  //
+  // Browsers suspend requestAnimationFrame in hidden tabs, so the play
+  // loop — and with it `showFrame` → `decoder.refreshPrefetch()` and the
+  // whole decode-ahead chain — stops advancing. The Web Audio clock keeps
+  // running, so the already-scheduled GOPs play out and then the queue
+  // runs dry: silence until the tab is shown again. The keep-alive timer
+  // advances the video position to wherever the audio clock already is
+  // (AudioPlayer.mediaPosition), re-crossing GOP blocks through
+  // decodeFrameAt — each crossing fires the audio-ready callback, which
+  // schedules that GOP's PCM on the timeline — so audio keeps flowing in
+  // the background and the picture is already at the right spot when the
+  // user returns.
+
+  private _startBackgroundAudio(): void {
+    if (this._bgAudioTimer !== null || !this.header) return;
+    this._bgAudioTimer = setInterval(
+      () => this._backgroundAudioTick(),
+      WatchApp.BG_AUDIO_KEEPALIVE_MS,
+    );
+  }
+
+  private _stopBackgroundAudio(): void {
+    if (this._bgAudioTimer !== null) {
+      clearInterval(this._bgAudioTimer);
+      this._bgAudioTimer = null;
+    }
+  }
+
+  private _backgroundAudioTick(): void {
+    if (!this.playing || !this.header) {
+      this._stopBackgroundAudio();
+      return;
+    }
+    // A far-target decode is not re-entrant with an in-flight showFrame
+    // (same race the `_decodingFrame` guard protects in loop()); skip and
+    // try again next tick.
+    if (this._decodingFrame) return;
+    const pos = this.audio.mediaPosition;
+    const max = this.decoder.frameCount;
+    if (pos !== null && max > 0) {
+      const fps = this.header.framerate_num / this.header.framerate_den;
+      const target = Math.min(max - 1, Math.max(0, Math.floor(pos * fps)));
+      if (target > this.currentFrame) {
+        this.currentFrame = target;
+        this.showFrame(target, true).catch((e) => setStatus(`Decode error: ${e.message}`));
+      }
+      // EOF reached while hidden: no more GOPs to decode or schedule — stop
+      // the keep-alive (loop() pauses at end-of-file when the tab becomes
+      // visible again; nothing to keep feeding here).
+      if (this.currentFrame >= max - 1 && pos * fps >= max - 1) {
+        this._stopBackgroundAudio();
+        return;
+      }
+    }
+    // Keep the fetch + decode-ahead chain warm even when the audio clock
+    // is behind (e.g. a stalled first-GOP decode) or absent (no audio).
+    if (this.decoder.streaming) this.decoder.refreshPrefetch();
+    this.drainPendingPcmAudio();
+    this.scheduleCurrentPcmAudio();
+  }
+
+  /** Clear the audio gate + its timeout. */
+  private releaseAudioGate(): void {
+    this._waitingForAudio = false;
+    if (this._audioGateTimer !== null) {
+      clearTimeout(this._audioGateTimer);
+      this._audioGateTimer = null;
+    }
+  }
+
+  /** Force-release the gate (timeout fallback) and resume the loop. */
+  private forceReleaseAudioGate(): void {
+    this.releaseAudioGate();
+    this.startPlayLoop();
+  }
+
+  /** Called from the audio-ready callback: release the startup audio gate
+   *  once the current GOP's audio has been scheduled. */
+  private tryStartPlayLoop(): void {
+    if (!this.playing || !this._waitingForAudio) return;
+    if (!this._currentGopAudioAvailable()) return;
+    this.releaseAudioGate();
+    this.startPlayLoop();
   }
 
   private pause(): void {
     this.playing = false;
     this.updatePlayButton();
+    this._stopBackgroundAudio();
     // Suspend the AudioContext — otherwise the current GOP's audio keeps
     // playing out (up to a full GOP, ~10 s at the default 500-frame GOP)
     // after the video pauses. See OPUS-REVIEW finding 3.
     this.audio.pause();
+    this._waitingForAudio = false;
+    if (this._audioGateTimer !== null) {
+      clearTimeout(this._audioGateTimer);
+      this._audioGateTimer = null;
+    }
   }
 
   private updatePlayButton(): void {
@@ -562,6 +764,16 @@ class WatchApp {
     // during a single async `showFrame` (which awaits range-request + WASM
     // decode), causing concurrent mutations of the Decoder's streaming state.
     if (this._decodingFrame) {
+      this.animId = requestAnimationFrame(() => this.loop());
+      return;
+    }
+
+    // While the audio gate is up (startup or a seek made while playing),
+    // hold the CURRENT frame: advancing the video ahead of the sound would
+    // make the timeline anchor skip the beginning of the new position. The
+    // chain stays alive; the audio-ready callback (or the gate timeout)
+    // calls startPlayLoop() to resume advancing.
+    if (this._waitingForAudio) {
       this.animId = requestAnimationFrame(() => this.loop());
       return;
     }
@@ -590,6 +802,12 @@ class WatchApp {
     this.audio.resetTimeline();
     this._pendingPcmAudio.clear();
     this.currentFrame = frame;
+    // A seek made while playing must not let the video run ahead of the
+    // seek target's audio (same anchor-skip problem as startup).
+    if (this.playing && !this._currentGopAudioAvailable()) {
+      this._waitingForAudio = true;
+      this._audioGateTimer = setTimeout(() => this.forceReleaseAudioGate(), WatchApp.AUDIO_START_GATE_MS);
+    }
     this.showFrame(frame).catch((e) => setStatus(`Decode error: ${e.message}`));
   }
 
@@ -656,6 +874,7 @@ class WatchApp {
 
     el.innerHTML = buildDetailsOverlayHTML({
       header: h,
+      platforms: this._sidecarMeta?.platforms ?? [],
       dimW,
       dimH,
       frameCount: this.decoder.frameCount,
@@ -929,11 +1148,18 @@ class WatchApp {
   destroy(): void {
     this.playing = false;
     this._pendingPcmAudio.clear();
+    this._waitingForAudio = false;
+    if (this._audioGateTimer !== null) {
+      clearTimeout(this._audioGateTimer);
+      this._audioGateTimer = null;
+    }
     cancelAnimationFrame(this.animId);
+    this._stopBackgroundAudio();
     // Detach the window/document listeners FIRST so no handler can fire
     // mid-teardown while the renderer and decoder are being disposed.
     window.removeEventListener("resize", this._onResize);
     window.removeEventListener("focus", this._onWindowFocus);
+    window.removeEventListener("blur", this._onWindowBlur);
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
     document.removeEventListener("keydown", this._onKeydown);
     if (this._perfPlotTimer !== null) {

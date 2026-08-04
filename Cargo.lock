@@ -5542,6 +5542,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zmbc-avi"
+version = "0.1.0"
+dependencies = [
+ "byteorder",
+ "flate2",
+ "zmbc-core",
+]
+
+[[package]]
 name = "zmbc-core"
 version = "0.1.0"
 dependencies = [
@@ -5587,7 +5596,9 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "zmbc-avi",
  "zmbc-core",
+ "zmbv-decoder",
  "zstd",
 ]
 

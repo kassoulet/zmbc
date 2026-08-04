@@ -9,7 +9,7 @@ object store via `put_object` with SigV4.
 | Method | Path      | Purpose                                                                 |
 |--------|-----------|-------------------------------------------------------------------------|
 | `POST` | `/`       | Return `{ url, fields, bucket, objectKey }` — the upload portal calls this to "negotiate" upload credentials |
-| `POST` | `/upload` | Receive the actual multipart file upload, validate it, relay to S3      |
+| `POST` | `/upload` | Receive the actual multipart file upload, validate it, relay to S3, and stamp `.meta.json` metadata into the sibling `.zmbc` |
 | `GET`  | `/health` | Health-check / liveness probe                                          |
 
 ## Environment variables
@@ -27,6 +27,9 @@ object store via `put_object` with SigV4.
 | `UPLOAD_MANIFEST`      | `1`                     | `0` disables the post-upload manifest update           |
 | `ZMBC_INSPECT_BIN`     | `zmbc-inspect`          | Path to the `zmbc-inspect` binary used for validation  |
 | `VALIDATE_UPLOADS`     | `1`                     | `0` disables server-side `.zmbc` validation (dev escape hatch) |
+| `ZMBC_ENCODER_BIN`     | `zmbc-encoder`          | Path to the `zmbc-encoder` binary used to stamp META chunks (`tags set`) |
+| `STAMP_META`           | `1`                     | `0` disables stamping `.meta.json` metadata into the sibling `.zmbc` |
+| `STAMP_TIMEOUT_S`      | `60`                    | Per-file META-stamp timeout (seconds)                 |
 | `GENERATE_THUMBGRID`   | `1`                     | `0` skips thumbnail grid generation                    |
 | `THUMBGRID_MAX_GOPS` / `THUMBGRID_COLS` / `THUMBGRID_CELL_W` / `THUMBGRID_CELL_H` / `THUMBGRID_TIMEOUT_S` | 96 / 8 / 160 / 120 / 120 | Thumbgrid shape and timeout knobs |
 
@@ -62,6 +65,23 @@ On startup the relay runs a self-check and logs:
   /manifest.json (<expected>) — the web player would not see the catalog.` —
   when it does not. Heed this warning at deploy time; the symptom (empty
   catalog) only shows up later in the browser.
+
+## Metadata stamping into `.zmbc`
+
+Metadata edits (studio save, upload-portal meta editor) land as
+`<stem>.meta.json` sidecar uploads. When the relay receives one, it rewrites
+the sibling `<stem>.zmbc`'s META chunk via `zmbc-encoder tags set` so the
+metadata (title, author, type, platform, pouet_id, release_date,
+release_party, compo, ranked, popularity) lives **inside the .zmbc file
+itself** — not only in the sidecar — and travels with every copy of the
+file. This mirrors what the encode farm does at encode time.
+
+- The sibling `.zmbc` is fetched from the bucket, stamped on a temp file,
+  and re-uploaded to the **same key** (best-effort: a stamp failure logs an
+error and never fails the sidecar upload — the sidecar stays the
+authoritative source for display).
+- Set `STAMP_META=0` to disable stamping; `ZMBC_ENCODER_BIN` points at the
+  `zmbc-encoder` binary (dev `up.sh` builds/resolves it automatically).
 
 ## Usage
 

@@ -333,8 +333,8 @@ Report tests (in `zmbc-encoder/src/report/tests.rs`):
 
 | Test | What it covers |
 |------|---------------|
-| `per_gop_table_renders_resolution_and_pixel_format` | HTML Per-GOP detail table renders each GOP's own resolution + pixel format from `GopStat::gop_width`/`gop_height`/`gop_pixel_format`; synthetic stats with unknown dims render an em-dash, never `0×0` |
-| `render_per_gop_terminal_summary_lists_resolution_and_pixel_format` | Terminal (non-HTML) per-GOP summary mirrors the HTML table — a plain-text `GOP # / Frames / Resolution / Pix fmt` block with each GOP's dims + format from its lead-in, em-dash for unknown values, empty string when there are no stats (no footer index) |
+| `per_gop_table_renders_resolution_and_pixel_format` | HTML Per-GOP detail table renders each GOP's own resolution + **aspect ratio** + pixel format from `GopStat::gop_width`/`gop_height`/`gop_pixel_format`; aspect is gcd-reduced (`320×200` → `8:5`, `96×72` → `4:3`); synthetic stats with unknown dims render an em-dash for all three, never `0×0`/`0:0` |
+| `render_per_gop_terminal_summary_lists_resolution_and_pixel_format` | Terminal (non-HTML) per-GOP summary mirrors the HTML table — a plain-text `GOP # / Frames / Resolution / Aspect / Pix fmt` block with each GOP's dims + gcd-reduced aspect + format from its lead-in, em-dash for unknown values, empty string when there are no stats (no footer index) |
 
 **Data:** Synthetic for inline tests (deterministic RGB565/RGB888/pal8 frames). External fixture MKVs for e2e tests (see [test fixtures](#zmbc-encoder--test-fixtures)).
 

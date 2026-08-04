@@ -435,11 +435,23 @@ fn per_gop_table_renders_resolution_and_pixel_format() {
     assert!(html.contains("96×72"), "row 1 resolution (variants concat)");
     assert!(html.contains("RGB888"), "row 0 pixel format");
     assert!(html.contains("RGB555"), "row 1 pixel format");
+    // Aspect ratio column mirrors each GOP's dims (gcd-reduced).
+    assert!(html.contains("<th>Aspect</th>"), "Aspect column header");
+    assert!(html.contains("8:5"), "row 0 aspect 320×200 → 8:5");
+    assert!(html.contains("4:3"), "row 1 aspect 96×72 → 4:3");
     // A synthetic stat with unknown dims renders an em-dash, not 0x0.
     let mut ctx2 = make_full_layout_ctx();
     ctx2.output.per_gop_stats = vec![GopStat::new(10, 1_000, 500)]; // no dims/pf populated
     let html2 = render_report_html(&ctx2);
     assert!(!html2.contains("0×0"), "unknown dims must not render 0×0");
+    // The unknown-dims row shows em-dashes for resolution + aspect + pix
+    // fmt. Asserted at the row level, not a whole-document scan: the
+    // report's generated timestamp (12:00:00Z) legitimately contains
+    // "0:0" and would otherwise false-positive.
+    assert!(
+        html2.contains("<td>—</td><td>—</td><td>—</td>"),
+        "unknown dims render em-dash resolution, aspect AND pix fmt"
+    );
 }
 
 /// the terminal (non-HTML) per-GOP summary mirrors the HTML
@@ -469,9 +481,12 @@ fn render_per_gop_terminal_summary_lists_resolution_and_pixel_format() {
     assert!(s.contains("Per-GOP detail"), "section heading");
     assert!(s.contains("GOP #"), "column header");
     assert!(s.contains("Resolution"), "column header");
+    assert!(s.contains("Aspect"), "column header");
     assert!(s.contains("Pix fmt"), "column header");
     assert!(s.contains("320×200"), "row 0 resolution");
     assert!(s.contains("96×72"), "row 1 resolution (variants concat)");
+    assert!(s.contains("8:5"), "row 0 aspect 320×200 → 8:5");
+    assert!(s.contains("4:3"), "row 1 aspect 96×72 → 4:3");
     assert!(s.contains("RGB888"), "row 0 pixel format");
     assert!(s.contains("RGB555"), "row 1 pixel format");
     assert!(
@@ -483,6 +498,10 @@ fn render_per_gop_terminal_summary_lists_resolution_and_pixel_format() {
     // never 0×0 / a bogus pf number.
     let s2 = render_per_gop_terminal_summary(&[GopStat::new(10, 1_000, 500)]);
     assert!(!s2.contains("0×0"), "unknown dims must not render 0×0");
+    assert!(
+        !s2.contains("0:0"),
+        "unknown dims must not render aspect 0:0"
+    );
     assert!(s2.contains("—"), "unknown dims/pf render an em-dash");
 
     // Empty stats (no footer index) → empty string.

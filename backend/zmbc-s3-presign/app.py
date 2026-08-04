@@ -79,6 +79,25 @@ PORT = int(os.environ.get("PORT", "8001"))
 #   THUMBGRID_COLS / THUMBGRID_CELL_W / THUMBGRID_CELL_H — grid shape.
 #   THUMBGRID_TIMEOUT_S — per-file thumbgrid timeout (default: 120s).
 ZMBC_INSPECT_BIN = os.environ.get("ZMBC_INSPECT_BIN", "zmbc-inspect")
+
+# ── stamp .meta.json metadata into the sibling .zmbc's META chunk ──
+# When a `.meta.json` sidecar is uploaded (the studio and upload portal both
+# save metadata this way), the relay rewrites the sibling `<stem>.zmbc`'s
+# META chunk so the metadata lives inside the .zmbc file itself — not only
+# in the sidecar. Uses `zmbc-encoder tags set`, the same mechanism the
+# encode farm uses at encode time. Best-effort: a stamp failure is
+# logged and never fails the sidecar upload (the sidecar stays the
+# authoritative source for display).
+ZMBC_ENCODER_BIN = os.environ.get("ZMBC_ENCODER_BIN", "zmbc-encoder")
+STAMP_META = os.environ.get("STAMP_META", "1") == "1"
+try:
+    STAMP_TIMEOUT_S = float(os.environ.get("STAMP_TIMEOUT_S", "60"))
+except ValueError:
+    log.warning("STAMP_TIMEOUT_S=%r is not numeric — using 60",
+                os.environ.get("STAMP_TIMEOUT_S"))
+    STAMP_TIMEOUT_S = 60.0
+STAMP_TIMEOUT_S = max(STAMP_TIMEOUT_S, 1.0)
+
 VALIDATE_UPLOADS = os.environ.get("VALIDATE_UPLOADS", "1") == "1"
 try:
     VALIDATE_TIMEOUT_S = float(os.environ.get("VALIDATE_TIMEOUT_S", "60"))
@@ -266,6 +285,94 @@ def generate_thumbgrid(src_path: str) -> tuple[bytes, bytes] | None:
                     os.unlink(p)
                 except OSError:
                     pass
+
+
+# ── stamp sidecar metadata into the .zmbc META chunk ──────────────
+
+
+def _sidecar_const_fields(sidecar: dict) -> list[tuple[str, str]]:
+    """Map a `.meta.json` sidecar to the constant META-chunk fields.
+
+    Mirrors the encode farm's `_stamp_zmbc_meta_chunk` key selection
+    (title, author, type, platform, pouet_id, release_date, release_party,
+    compo, ranked, popularity). Values become strings — the META chunk is a
+    string→string map. Empty values are dropped (removal semantics belong
+    to `tags set`; the sidecar never asks to delete a key).
+    """
+    fields: list[tuple[str, str]] = []
+    if not isinstance(sidecar, dict):
+        return fields
+
+    def add(key: str, value: object) -> None:
+        if value is None:
+            return
+        s = str(value).strip()
+        if s:
+            fields.append((key, s))
+
+    add("title", sidecar.get("title"))
+    # `author` is the META-chunk convention; the sidecar stores it as
+    # `group` (or the first entry of `groups`, like the farm does).
+    add("author", sidecar.get("group") or (sidecar.get("groups") or [None])[0])
+    # Prefer the full `platforms` list; fall back to the legacy single
+    # `platform` field (META stores the primary platform).
+    platforms = sidecar.get("platforms") or ([sidecar["platform"]] if sidecar.get("platform") else [])
+    add("platform", (platforms or [None])[0])
+    add("type", sidecar.get("type"))
+    add("pouet_id", sidecar.get("pouet_id"))
+    add("release_date", sidecar.get("releaseDate"))
+    add("release_party", sidecar.get("releaseParty"))
+    add("compo", sidecar.get("compo"))
+    add("ranked", sidecar.get("ranked"))
+    add("popularity", sidecar.get("popularity"))
+    return fields
+
+
+def stamp_meta_into_zmbc(data: bytes, fields: list[tuple[str, str]]) -> bytes | None:
+    """Rewrite the META chunk of a `.zmbc` byte buffer in place.
+
+    Writes the payload to a temp file, runs `zmbc-encoder tags set` on it
+    (the same mechanism the farm uses at encode time), and returns the
+    rewritten bytes. Best-effort: returns ``None`` on any failure (logged);
+    the caller must never fail the upload because of a stamp error.
+    """
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="zmbc-stamp-", suffix=".zmbc", delete=False
+        ) as tf:
+            tf.write(data)
+            tmp_path = tf.name
+
+        cmd = [ZMBC_ENCODER_BIN, "tags", "set", "--input", tmp_path]
+        for k, v in fields:
+            cmd.extend(["--meta", f"{k}={v}"])
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=STAMP_TIMEOUT_S
+        )
+        if proc.returncode != 0:
+            reason = (proc.stderr or proc.stdout or "").strip()
+            log.error("META stamp failed (exit=%d): %s", proc.returncode,
+                      reason.splitlines()[0] if reason else "(no output)")
+            return None
+        with open(tmp_path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        log.error("zmbc-encoder binary '%s' not found — skipping META stamp "
+                  "(set ZMBC_ENCODER_BIN or STAMP_META=0)", ZMBC_ENCODER_BIN)
+        return None
+    except subprocess.TimeoutExpired:
+        log.error("META stamp timed out after %.0fs — skipping", STAMP_TIMEOUT_S)
+        return None
+    except OSError as exc:
+        log.error("META stamp I/O error: %s — skipping", exc)
+        return None
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # ── Manifest update (post-upload catalog) ──────────────────────────────────
@@ -544,6 +651,59 @@ async def upload_file(
         except Exception as exc:
             log.error("S3 put_object failed: key=%s error=%s", key, exc)
             raise HTTPException(status_code=500, detail=f"S3 upload failed: {exc}")
+
+        # ── stamp .meta.json metadata into the sibling .zmbc ──
+        # Metadata edits land as `.meta.json` sidecars. When one arrives,
+        # rewrite the sibling `<stem>.zmbc`'s META chunk so the metadata
+        # lives inside the file itself, not only in the sidecar. Best-
+        # effort: a stamp failure never fails the sidecar upload.
+        if STAMP_META and key.lower().endswith(".meta.json") and body:
+            try:
+                sidecar = json_lib.loads(body.decode("utf-8", "replace"))
+            except (ValueError, UnicodeDecodeError):
+                sidecar = {}
+            fields = _sidecar_const_fields(sidecar)
+            if fields:
+                zmbc_key = key[: -len(".meta.json")] + ".zmbc"
+                try:
+                    zmbc_resp = await asyncio.to_thread(
+                        client.get_object,
+                        Bucket=UPLOAD_BUCKET,
+                        Key=zmbc_key,
+                    )
+                    zmbc_bytes = await asyncio.to_thread(zmbc_resp["Body"].read)
+                    stamped = await asyncio.to_thread(
+                        stamp_meta_into_zmbc, zmbc_bytes, fields
+                    )
+                    if stamped is not None and stamped != zmbc_bytes:
+                        await asyncio.to_thread(
+                            client.put_object,
+                            Bucket=UPLOAD_BUCKET,
+                            Key=zmbc_key,
+                            Body=stamped,
+                            ContentType="application/octet-stream",
+                            # The content changed (metadata embedded), so a
+                            # year-long immutable cache header would serve
+                            # the pre-stamp bytes to every client — use the
+                            # sidecar's shorter TTL so the embedded metadata
+                            # propagates instead of being masked by stale
+                            # CDN/browser copies.
+                            CacheControl="public, max-age=86400, stale-while-revalidate=3600",
+                        )
+                        log.info(
+                            "META chunk stamped on %s: %d field(s) from sidecar %s",
+                            zmbc_key, len(fields), key,
+                        )
+                    elif stamped is None:
+                        log.warning("META stamp skipped for %s (see stamp error above)", zmbc_key)
+                except Exception as exc:
+                    # A missing sibling (e.g. sidecar for a file never
+                    # uploaded here) is the common case — log it distinctly
+                    # from genuine stamp failures.
+                    if "NoSuchKey" in str(exc):
+                        log.warning("META stamp skipped: no sibling .zmbc for %s", zmbc_key)
+                    else:
+                        log.error("META stamp failed (non-fatal): key=%s error=%s", zmbc_key, exc)
 
         # ── server-side thumbgrid alongside the .zmbc ─────────
         # Best-effort: the .zmbc is already in the bucket; a thumbgrid

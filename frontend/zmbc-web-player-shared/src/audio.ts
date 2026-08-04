@@ -453,6 +453,18 @@ export class AudioPlayer {
     this.ctx?.resume();
   }
 
+  /** Media time (seconds) on the Web Audio clock relative to the timeline
+   *  anchor, or null when the timeline has never been anchored (no audio
+   *  scheduled yet — e.g. a no-audio file). Players use this to keep the
+   *  video position in sync with the audio clock while the tab is hidden:
+   *  rAF (which normally advances the video) is suspended for hidden tabs,
+   *  but the Web Audio clock keeps running, so the player advances the
+   *  video to wherever the audio already is. */
+  get mediaPosition(): number | null {
+    if (!this.ctx || this._audioEpochTime === null) return null;
+    return this.ctx.currentTime - this._audioEpochTime;
+  }
+
   close(): void {
     // Disconnect and release the gain node before nulling the source.
     // This prevents a brief pop from a partially-faded source when the

@@ -555,7 +555,10 @@ class AppState:
             "group": pouet_meta.get("author") or (pouet_meta.get("groups") or [None])[0],
             "groups": pouet_meta.get("groups") or [],
             "pouet_id": pouet_meta.get("pouet_id"),
+            # Keep the legacy primary `platform` field and the complete
+            # Pouët platform list so the web card can show every platform.
             "platform": (pouet_meta.get("platforms") or [None])[0],
+            "platforms": pouet_meta.get("platforms") or [],
             "type": pouet_meta.get("type"),
             "releaseDate": pouet_meta.get("release_date"),
             "releaseParty": pouet_meta.get("release_party"),
@@ -2733,6 +2736,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                     entry["tags"] = pouet_meta["groups"]
                 if pouet_meta.get("platforms"):
                     entry["platform"] = pouet_meta["platforms"][0]
+                    entry["platforms"] = pouet_meta["platforms"]
                 if pouet_meta.get("type"):
                     entry["type"] = pouet_meta["type"]
                 if pouet_meta.get("release_date"):

@@ -522,6 +522,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zmbc-avi"
+version = "0.1.0"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "zmbc-core"
 version = "0.1.0"
 dependencies = [
@@ -541,6 +548,7 @@ dependencies = [
  "js-sys",
  "serde_json",
  "wasm-bindgen",
+ "zmbc-avi",
  "zmbc-core",
  "zmbv-decoder",
  "zstd",

@@ -19,7 +19,7 @@ import { formatSize } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel } from "zmbc-web-player-shared/format-helpers";
 import { navigate } from "./router";
-import { isMockAuthEnabled, requireAuth } from "./auth";
+import { autoLoginStudioEditor, configuredStudioEditor, isMockAuthEnabled, requireAuth } from "./auth";
 import { uploadEndpoint } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 
@@ -30,7 +30,12 @@ interface VideoMeta {
   title: string;
   tags?: string[];
   group?: string;
+  /** All credited groups (e.g. ["Fairlight", "TRSI"]). */
+  groups?: string[];
+  /** Legacy single platform (first of `platforms`). */
   platform?: string;
+  /** All target platforms (e.g. ["MS-DOS", "Amiga"]). */
+  platforms?: string[];
   type?: string;
   releaseDate?: string;
   releaseParty?: string;
@@ -44,6 +49,9 @@ interface VideoMeta {
   visibility?: "public" | "private" | "unlisted";
   /** Pouët ID for provenance. */
   pouet_id?: number;
+  /** Editor attribution — SceneID user who saved this sidecar (studio
+   *  install only, from the build-time ZMBC_STUDIO_EDITOR config). */
+  edited_by?: { provider: "sceneid"; id: string; name?: string; username?: string };
   /** Any extra fields from manifest (width, height, etc.) are read-only. */
   [key: string]: unknown;
 }
@@ -83,6 +91,12 @@ let state: StudioState = {
 export async function renderStudio(container: HTMLElement, url: string): Promise<void> {
   state.url = url;
   state.saved = false;
+
+  // Studio install auto-login: when a build-time editor identity is
+  // configured (deploy/studio ZMBC_STUDIO_EDITOR), mint its mock session so
+  // the auth gate below passes without the sign-in modal and saves carry
+  // the editor's identity. No-op on every other deployment.
+  await autoLoginStudioEditor();
 
   // Auth gate: require sign-in before editing metadata
   if (isMockAuthEnabled()) {
@@ -279,7 +293,7 @@ const TEMPLATE = `
             <div class="studio-row">
               <div class="studio-field">
                 <label for="meta-group" class="studio-label">Group / Author</label>
-                <input type="text" id="meta-group" class="studio-input" placeholder="Production group" />
+                <input type="text" id="meta-group" class="studio-input" placeholder="e.g. Fairlight, TRSI" />
               </div>
               <div class="studio-field">
                 <label for="meta-platform" class="studio-label">Platform</label>
@@ -491,8 +505,8 @@ function populateForm(): void {
 
   setVal("meta-title", m.title || "");
   setVal("meta-type", m.type || "");
-  setVal("meta-group", m.group || "");
-  setVal("meta-platform", m.platform || "");
+  setVal("meta-group", m.groups?.join(", ") || m.group || "");
+  setVal("meta-platform", m.platforms?.join(", ") || m.platform || "");
   setVisibility(m.visibility || "public");
   setVal("meta-release-date", m.releaseDate || "");
   setVal("meta-release-party", m.releaseParty || "");
@@ -507,8 +521,22 @@ function readForm(): VideoMeta {
   const m = state.meta;
   m.title = getVal("meta-title") || m.title;
   m.type = getVal("meta-type") || undefined;
-  m.group = getVal("meta-group") || undefined;
-  m.platform = getVal("meta-platform") || undefined;
+  // The group field is comma-separated in the UI; keep the legacy single
+  // `group` in sync with the first entry for older consumers.
+  const groups = getVal("meta-group")
+    .split(",")
+    .map((g) => g.trim())
+    .filter(Boolean);
+  m.groups = groups.length > 0 ? groups : undefined;
+  m.group = m.groups?.[0] || undefined;
+  // The platform field is comma-separated in the UI; keep the legacy single
+  // `platform` in sync with the first entry for older consumers.
+  const platforms = getVal("meta-platform")
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  m.platforms = platforms.length > 0 ? platforms : undefined;
+  m.platform = m.platforms?.[0] || undefined;
   m.visibility = getVisibility();
   m.releaseDate = getVal("meta-release-date") || undefined;
   m.releaseParty = getVal("meta-release-party") || undefined;
@@ -686,8 +714,12 @@ function applyPouetCandidate(candidate: PouetCandidate): void {
   const meta = state.meta || { title: "" };
   meta.title = m.title || meta.title;
   meta.type = m.type || meta.type;
-  meta.group = m.author || (m.groups?.[0]) || meta.group;
-  meta.platform = m.platforms?.[0] || meta.platform;
+  // A production can be credited to several groups — keep all of them.
+  meta.groups = m.groups && m.groups.length > 0 ? m.groups : meta.groups;
+  meta.group = meta.groups?.[0] || m.author || meta.group;
+  // A production can run on multiple platforms — keep all of them.
+  meta.platforms = m.platforms && m.platforms.length > 0 ? m.platforms : meta.platforms;
+  meta.platform = meta.platforms?.[0] || meta.platform;
   meta.releaseDate = m.release_date || meta.releaseDate;
   meta.releaseParty = m.release_party || meta.releaseParty;
   meta.compo = m.compo || meta.compo;
@@ -728,6 +760,19 @@ function buildMetaPayload(): VideoMeta {
   // Set thumbnail keyframe
   if (state.selectedThumbnailFrame !== null) {
     payload.thumbnail_keyframe = state.selectedThumbnailFrame;
+  }
+
+  // Studio install attribution: stamp the configured editor (SceneID user
+  // from the build-time ZMBC_STUDIO_EDITOR config) on every saved sidecar,
+  // so who edited the metadata is recorded. Unset on other deployments.
+  const editor = configuredStudioEditor();
+  if (editor) {
+    payload.edited_by = {
+      provider: "sceneid",
+      id: editor.id,
+      name: editor.name,
+      username: editor.username,
+    };
   }
 
   return payload;

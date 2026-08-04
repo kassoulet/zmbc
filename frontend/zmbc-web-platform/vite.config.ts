@@ -141,6 +141,13 @@ export default defineConfig({
       JSON.stringify(process.env.ZMBC_TRANSCODE_DEFAULTS || ""),
     __ZMBC_TRANSCODE_FORCED__:
       JSON.stringify(process.env.ZMBC_TRANSCODE_FORCED || ""),
+    // Studio install editor identity (JSON), read through src/auth.ts
+    // (configuredStudioEditor). Set ONLY in the studio deployment
+    // (deploy/studio ZMBC_STUDIO_EDITOR): auto-logs the studio in as that
+    // SceneID user and stamps edited_by on saved .meta.json sidecars.
+    // Empty everywhere else = existing sign-in flow, no attribution.
+    __ZMBC_STUDIO_EDITOR__:
+      JSON.stringify(process.env.ZMBC_STUDIO_EDITOR || ""),
     // Feature flags, read through src/features.ts. Each is an opt-OUT:
     // set the env var to a truthy value ("1"/"true"/"yes"/"on") to
     // disable the feature; unset keeps it enabled. Runtime overrides via
@@ -151,6 +158,11 @@ export default defineConfig({
       JSON.stringify(process.env.ZMBC_DISABLE_UPLOAD || ""),
     __ZMBC_DISABLE_STUDIO__:
       JSON.stringify(process.env.ZMBC_DISABLE_STUDIO || ""),
+    // Landing mode (opt-IN): set to a truthy value to make the default `#/`
+    // route render the ZMBC presentation page instead of the browse gallery
+    // (GitHub Pages site). Read through src/features.ts isLandingMode().
+    __ZMBC_LANDING__:
+      JSON.stringify(process.env.ZMBC_LANDING || ""),
   },
   plugins: [versionsPlugin()],
   base: "./",

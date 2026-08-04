@@ -3,9 +3,9 @@
 //! Takes raw AVI bytes, demuxes video + audio chunks, decodes ZMBV frames,
 //! re-encodes as .zmbc with GOP-atomic video + per-frame FLAC audio.
 
-use crate::avi::{self, AviReader};
-use crate::zoom::detect_zoom_content_from_rgba_frames;
 use std::io::{Cursor, Write};
+use zmbc_avi::avi::{self, AviReader};
+use zmbc_avi::zoom::detect_zoom_content_from_rgba_frames;
 use zmbv_decoder::Decoder;
 
 /// Known DOS display resolutions used to validate detected zoom bases.

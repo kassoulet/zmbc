@@ -4,9 +4,9 @@
 //! function that takes raw AVI bytes (from a file picker or drag-drop) and
 //! returns the .zmbc bytes ready for download.
 
-mod avi;
 mod encoder;
-mod zoom;
+
+use zmbc_avi::avi;
 
 use wasm_bindgen::prelude::*;
 
@@ -150,8 +150,8 @@ fn encode_avi_impl(
 /// and the video stream uses the ZMBV fourcc.
 #[wasm_bindgen]
 pub fn probe_avi(avi_bytes: &[u8]) -> Result<bool, JsValue> {
-    use crate::avi::AviReader;
     use std::io::Cursor;
+    use zmbc_avi::avi::AviReader;
 
     match AviReader::open(Cursor::new(avi_bytes)) {
         Ok((_, info, _)) => Ok(avi::is_zmbv_fourcc(&info.codec_fourcc)),
@@ -178,8 +178,8 @@ pub struct AviMetadata {
 /// Returns null if the file can't be parsed as AVI.
 #[wasm_bindgen]
 pub fn probe_avi_details(avi_bytes: &[u8]) -> Result<Option<AviMetadata>, JsValue> {
-    use crate::avi::AviReader;
     use std::io::Cursor;
+    use zmbc_avi::avi::AviReader;
 
     // Parse header
     let (mut reader, info, audio) =
@@ -214,9 +214,9 @@ pub fn probe_avi_details(avi_bytes: &[u8]) -> Result<Option<AviMetadata>, JsValu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::avi::AviReader;
     use flate2::{Compress, Compression, FlushCompress};
     use std::io::Cursor;
+    use zmbc_avi::avi::AviReader;
 
     /// Build a minimal valid ZMBV-in-AVI with one keyframe (pal8, 4x1).
     fn build_minimal_avi() -> Vec<u8> {

@@ -62,6 +62,42 @@ function makeData(overrides?: Partial<DetailsOverlayData>): DetailsOverlayData {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
+// Section: Platforms (optional — only rendered when platforms provided)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("Platforms section", () => {
+  it("shows every platform as its own chip", () => {
+    const html = buildDetailsOverlayHTML(makeData({ platforms: ["MS-DOS", "Amiga"] }));
+    expect(html).toContain("Platforms");
+    expect(html).toContain("MS-DOS");
+    expect(html).toContain("Amiga");
+    expect(html.match(/<span class="details-platform-chip">/g)!.length).toBe(2);
+  });
+
+  it("dedupes duplicate platforms", () => {
+    const html = buildDetailsOverlayHTML(makeData({ platforms: ["Amiga", "Amiga", "MS-DOS"] }));
+    expect(html.match(/<span class="details-platform-chip">/g)!.length).toBe(2);
+  });
+
+  it("escapes platform names", () => {
+    const html = buildDetailsOverlayHTML(makeData({ platforms: ["<script>alert(1)</script>"] }));
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).not.toContain("<script>alert(1)</script>");
+  });
+
+  it("omits the Platforms section when no platforms are provided", () => {
+    const html = buildDetailsOverlayHTML(makeData());
+    expect(html).not.toContain("Platforms");
+    expect(html).not.toContain("details-platform-chip");
+  });
+
+  it("omits the Platforms section when platforms is empty", () => {
+    const html = buildDetailsOverlayHTML(makeData({ platforms: [] }));
+    expect(html).not.toContain("Platforms");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
 // Section: Video
 // ═══════════════════════════════════════════════════════════════════════
 

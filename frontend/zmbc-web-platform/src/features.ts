@@ -21,6 +21,13 @@
  *                          card ✏️ edit button and the watch-header Edit
  *                          link are all hidden.
  *
+ *   ZMBC_LANDING          — opt-IN landing mode: the default `#/` route
+ *                          renders the ZMBC presentation page (hero +
+ *                          embedded web player + in-browser encoder)
+ *                          instead of the browse gallery. Used by the
+ *                          GitHub Pages site (`.github/workflows/pages.yml`).
+ *                          No gallery or playlist is shown in this mode.
+ *
  * ## How configuration reaches the browser
  *
  * Identical to `media-base.ts`:
@@ -43,6 +50,7 @@ declare global {
     ZMBC_DISABLE_CRT?: string;
     ZMBC_DISABLE_UPLOAD?: string;
     ZMBC_DISABLE_STUDIO?: string;
+    ZMBC_LANDING?: string;
   }
 }
 
@@ -53,6 +61,7 @@ declare global {
 declare const __ZMBC_DISABLE_CRT__: string;
 declare const __ZMBC_DISABLE_UPLOAD__: string;
 declare const __ZMBC_DISABLE_STUDIO__: string;
+declare const __ZMBC_LANDING__: string;
 
 /** Runtime `window` value if set, otherwise the build-time default. */
 function setting(runtime: string | undefined, buildTime: string): string {
@@ -83,4 +92,13 @@ export function isStudioEnabled(): boolean {
   const buildTime =
     typeof __ZMBC_DISABLE_STUDIO__ === "string" ? __ZMBC_DISABLE_STUDIO__ : "";
   return !isTruthy(setting(window.ZMBC_DISABLE_STUDIO, buildTime));
+}
+
+/** Whether the ZMBC landing mode is active (GitHub Pages presentation
+ *  site). Opt-IN: the default `#/` route renders the landing page instead
+ *  of the browse gallery. */
+export function isLandingMode(): boolean {
+  const buildTime =
+    typeof __ZMBC_LANDING__ === "string" ? __ZMBC_LANDING__ : "";
+  return isTruthy(setting(window.ZMBC_LANDING, buildTime));
 }

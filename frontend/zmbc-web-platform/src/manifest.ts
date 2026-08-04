@@ -65,8 +65,13 @@ export interface ManifestEntry {
   groups?: string[];
   /** Pouët production ID, when this capture is linked to a production. */
   pouet_id?: number;
-  /** Target platform (e.g. "MS-DOS", "Amiga", "C64"). */
+  /** Target platform (e.g. "MS-DOS", "Amiga", "C64"). Legacy single
+   *  value kept for backward compatibility — prefer `platforms`. */
   platform?: string;
+  /** All target platforms the production runs on (e.g. ["MS-DOS", "Amiga"]).
+   *  A production can run on multiple machines; the single `platform` field
+   *  only carried the first one. */
+  platforms?: string[];
   /** Production type (e.g. "demo", "64k", "intro"). */
   type?: string;
   /** Release date from Pouët. */
@@ -99,6 +104,29 @@ export interface Manifest {
   baseUrl?: string;
   /** Available captures. */
   entries: ManifestEntry[];
+}
+
+/**
+ * All platform names for an entry, preferring the multi-value `platforms`
+ * array and falling back to the legacy single `platform` field. Manifest
+ * entries written before `platforms` existed only carry `platform`.
+ */
+export function entryPlatforms(entry: ManifestEntry): string[] {
+  if (entry.platforms && entry.platforms.length > 0) return entry.platforms;
+  return entry.platform ? [entry.platform] : [];
+}
+
+/**
+ * All credited group names for an entry, preferring the multi-value
+ * `groups` array and falling back to the legacy single `group` field.
+ * Manifest entries written before `groups` existed only carry `group`.
+ */
+export function entryGroups(entry: ManifestEntry): string[] {
+  const groups = (entry.groups ?? [])
+    .filter((g): g is string => typeof g === "string" && g.trim().length > 0)
+    .map((g) => g.trim());
+  if (groups.length > 0) return groups;
+  return entry.group && entry.group.trim().length > 0 ? [entry.group.trim()] : [];
 }
 
 /**

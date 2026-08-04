@@ -9,10 +9,16 @@
 
 import type { HeaderInfo } from "./decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel, aspectRatioLabel } from "./format-helpers";
+import { escapeHtml } from "./dom";
 
 /** All the data needed to render the details overlay HTML. */
 export interface DetailsOverlayData {
   header: HeaderInfo;
+  /** All target platforms the production runs on (e.g. ["MS-DOS", "Amiga"]),
+   *  rendered as chips in their own section above the technical ones.
+   *  Optional — only the watch page populates it from the .meta.json
+   *  sidecar / catalog. */
+  platforms?: string[];
   dimW: number;
   dimH: number;
   frameCount: number;
@@ -81,6 +87,14 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
     : "idle";
 
   return `
+    ${data.platforms && data.platforms.length > 0 ? `
+    <div class="details-section">
+      <div class="details-section-title">Platforms</div>
+      <div class="details-platform-chips">
+        ${[...new Set(data.platforms)].map((p) => `<span class="details-platform-chip">${escapeHtml(p)}</span>`).join("")}
+      </div>
+    </div>
+    ` : ""}
     <div class="details-section">
       <div class="details-section-title">Video</div>
       <div class="details-row">

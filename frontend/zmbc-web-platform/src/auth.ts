@@ -28,6 +28,77 @@ const SESSION_KEY = "zmbc-auth-token";
 /** TTL for mock tokens: 24 hours in seconds. */
 const MOCK_TOKEN_TTL_SEC = 86400;
 
+/** Build-time studio editor identity JSON — injected by Vite's `define`
+ *  from `ZMBC_STUDIO_EDITOR` (studio install only). Absent in plain
+ *  vitest and in every non-studio deployment. */
+declare const __ZMBC_STUDIO_EDITOR__: string;
+
+/**
+ * The studio install's configured editor identity — the SceneID user that
+ * the studio auto-logs in as and stamps on saved `.meta.json` edits.
+ *
+ * Read from the build-time `ZMBC_STUDIO_EDITOR` JSON (deploy/studio sets it
+ * in `.env`); returns `null` when unset, so every other deployment keeps the
+ * existing sign-in flow and no editor attribution.
+ */
+export function configuredStudioEditor(): MockIdentity | null {
+  const raw =
+    typeof __ZMBC_STUDIO_EDITOR__ === "string" ? __ZMBC_STUDIO_EDITOR__ : "";
+  return parseStudioEditor(raw);
+}
+
+/**
+ * Parse a `ZMBC_STUDIO_EDITOR` JSON blob into a `MockIdentity`. Returns
+ * `null` for empty/invalid input or a missing `id`. The numeric SceneID
+ * id is the only required field; name/username/avatar fall back to
+ * generic values when omitted, e.g. `{"id":"29"}` → SceneID user 29.
+ */
+export function parseStudioEditor(raw: string): MockIdentity | null {
+  if (!raw) return null;
+  try {
+    const o = JSON.parse(raw);
+    if (!o || !o.id) return null;
+    const id = String(o.id);
+    return {
+      id,
+      name: o.name || `SceneID user ${id}`,
+      username: o.username || id,
+      email: o.email || "",
+      avatar: o.avatar || "🎮",
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Auto-login the configured studio editor (studio install only).
+ *
+ * Mints a mock session token for the build-time `ZMBC_STUDIO_EDITOR`
+ * identity so the studio's auth gate passes without the sign-in modal and
+ * saves carry the editor's identity. No-op (`false`) when no editor is
+ * configured — every deployment except the studio install.
+ *
+ * Deliberately failure-tolerant: `generateMockToken` needs the Web Crypto
+ * `crypto.subtle`, which only exists in secure contexts (HTTPS or
+ * localhost). A studio install served over plain HTTP on a LAN host would
+ * otherwise throw here and break studio load — so any minting error is
+ * swallowed and treated as "no auto-login" (the auth gate itself is a
+ * no-op on non-mock deployments anyway, and `edited_by` stamping reads
+ * `configuredStudioEditor()` directly, independent of this session).
+ */
+export async function autoLoginStudioEditor(): Promise<boolean> {
+  const identity = configuredStudioEditor();
+  if (!identity) return false;
+  try {
+    const token = await generateMockToken(identity);
+    setSession(token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ── Types ──────────────────────────────────────────────────────────────
 
 /** User object returned by getCurrentUser(). */

@@ -44,6 +44,21 @@ const DEFAULT_BROWSE: BrowsePreferences = {
   visibility: "public",
 };
 
+/** Deep copy of browse preferences. The nested arrays must never be shared
+ *  with the module-level `DEFAULT_BROWSE` (or with a caller's live state):
+ *  browse.ts's filter handlers push into the arrays they read from
+ *  `getBrowsePreferences()`, so a shallow `{ ...DEFAULT_BROWSE }` would
+ *  permanently pollute the default on the first filter click and make
+ *  `resetBrowsePreferences()` a no-op for the mutated categories. */
+function cloneBrowse(b: BrowsePreferences): BrowsePreferences {
+  return {
+    ...b,
+    platforms: [...b.platforms],
+    types: [...b.types],
+    groups: [...b.groups],
+  };
+}
+
 export interface UserPreferences {
   version: number;
   /** Ordered array of video URLs the user has watched (most recent first). */
@@ -97,7 +112,7 @@ function ensurePrefs(): UserPreferences {
     _prefs = loadFromStorage() ?? {
       version: CURRENT_VERSION,
       watchHistory: [],
-      browse: { ...DEFAULT_BROWSE },
+      browse: cloneBrowse(DEFAULT_BROWSE),
     };
   }
   return _prefs;
@@ -164,6 +179,6 @@ export function saveBrowsePreferences(prefs: BrowsePreferences): void {
 
 /** Reset browse preferences to defaults. */
 export function resetBrowsePreferences(): void {
-  ensurePrefs().browse = { ...DEFAULT_BROWSE };
+  ensurePrefs().browse = cloneBrowse(DEFAULT_BROWSE);
   saveToStorage();
 }

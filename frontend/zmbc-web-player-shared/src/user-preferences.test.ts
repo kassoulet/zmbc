@@ -285,6 +285,24 @@ describe("browse preferences", () => {
     expect(stored.platforms).toEqual([]);
     expect(stored.visibility).toBe("public");
   });
+
+  it("reset restores clean defaults even after the live arrays were mutated", () => {
+    // browse.ts's filter handlers push into the arrays returned by
+    // getBrowsePreferences() (then save). Regression: a shallow
+    // `{ ...DEFAULT_BROWSE }` in reset shared the nested arrays with the
+    // module default, so the first filter click permanently polluted it
+    // and every later reset returned the stale platform/groups list.
+    mod!.getBrowsePreferences().platforms.push("Amiga");
+    mod!.getBrowsePreferences().groups.push("Fairlight");
+    mod!.resetBrowsePreferences();
+    const stored = mod!.getBrowsePreferences();
+    expect(stored.platforms).toEqual([]);
+    expect(stored.groups).toEqual([]);
+    // And a second reset stays clean — nothing leaked into the default.
+    mod!.getBrowsePreferences().platforms.push("C64");
+    mod!.resetBrowsePreferences();
+    expect(mod!.getBrowsePreferences().platforms).toEqual([]);
+  });
 });
 
 // ── Version migration ──────────────────────────────────────────────────

@@ -1,0 +1,13 @@
+[package]
+name = "zmbc-avi"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2021"
+description = "In-process AVI demuxer + content zoom detection shared by the native and WASM ZMBC encoders"
+
+[dependencies]
+byteorder = "1.5"
+
+[dev-dependencies]
+flate2 = "1"
+zmbc-core = { path = "../zmbc-core" }

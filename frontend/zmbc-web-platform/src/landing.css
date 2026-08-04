@@ -1,0 +1,279 @@
+/* ZMBC landing page (GitHub Pages presentation site). */
+
+.landing {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 0 1.2rem 3rem;
+  font-family: system-ui, sans-serif;
+}
+
+/* ── Hero ─────────────────────────────────────────────────────────── */
+
+.landing-hero {
+  text-align: center;
+  padding: 4rem 0 3rem;
+}
+
+.landing-hero-badge {
+  display: inline-block;
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.3rem 0.9rem;
+  margin-bottom: 1.2rem;
+}
+
+.landing-logo {
+  font-family: "Silkscreen", "Courier New", monospace;
+  font-size: clamp(3.5rem, 10vw, 6rem);
+  margin: 0 0 0.6rem;
+  letter-spacing: 0.12em;
+  background: linear-gradient(135deg, var(--accent), #c86ad0);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 0 rgba(0, 0, 0, 0.35));
+}
+
+.landing-tagline {
+  max-width: 640px;
+  margin: 0 auto 1.8rem;
+  font-size: 1.08rem;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+.landing-cta {
+  display: flex;
+  gap: 0.8rem;
+  justify-content: center;
+  flex-wrap: wrap;
+  margin-bottom: 1.6rem;
+}
+
+.landing-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.7rem 1.4rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-bright);
+  text-decoration: none;
+  font-weight: 600;
+  font-size: 0.95rem;
+  transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
+}
+
+.landing-btn:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+}
+
+.landing-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #111;
+}
+
+.landing-hero-links {
+  display: flex;
+  gap: 1.2rem;
+  justify-content: center;
+  flex-wrap: wrap;
+  font-size: 0.85rem;
+}
+
+.landing-hero-links a {
+  color: var(--text-muted);
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+}
+
+.landing-hero-links a:hover {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+/* ── Sections ─────────────────────────────────────────────────────── */
+
+.landing-section-title {
+  font-size: 1.4rem;
+  margin: 2.6rem 0 1.2rem;
+  text-align: center;
+}
+
+/* ── Demo iframes ─────────────────────────────────────────────────── */
+
+.landing-demo-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1.4rem;
+}
+
+@media (max-width: 860px) {
+  .landing-demo-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.landing-demo-card {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+}
+
+.landing-demo-header {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.8rem 1rem;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-elevated);
+}
+
+.landing-demo-icon {
+  font-size: 1.2rem;
+  width: 2rem;
+  height: 2rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.landing-demo-title {
+  font-weight: 700;
+  font-size: 0.98rem;
+}
+
+.landing-demo-sub {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  margin-top: 0.1rem;
+}
+
+.landing-frame {
+  width: 100%;
+  border: 0;
+  display: block;
+  background: #000;
+}
+
+.landing-frame-player {
+  height: 430px;
+}
+
+.landing-frame-encode {
+  height: 430px;
+}
+
+/* ── Features grid ────────────────────────────────────────────────── */
+
+.landing-feature-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 1rem;
+}
+
+@media (max-width: 860px) {
+  .landing-feature-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 560px) {
+  .landing-feature-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.landing-feature {
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  padding: 1.1rem 1.1rem 1.2rem;
+  background: var(--bg-card);
+  transition: border-color 0.12s ease, transform 0.12s ease;
+}
+
+.landing-feature:hover {
+  border-color: var(--accent);
+  transform: translateY(-2px);
+}
+
+.landing-feature-icon {
+  font-size: 1.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.landing-feature-title {
+  font-weight: 700;
+  margin-bottom: 0.35rem;
+  font-size: 0.98rem;
+}
+
+.landing-feature-body {
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+/* ── CLI section ──────────────────────────────────────────────────── */
+
+.landing-cli-intro {
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 0.92rem;
+  margin-bottom: 1rem;
+}
+
+.landing-code {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 1rem 1.2rem;
+  border-radius: 10px;
+  background: #0d0d0d;
+  color: #c8e6c9;
+  border: 1px solid var(--border);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.85rem;
+  line-height: 1.7;
+  overflow-x: auto;
+  text-align: left;
+}
+
+/* ── Footer ───────────────────────────────────────────────────────── */
+
+.landing-footer {
+  margin-top: 3rem;
+  padding-top: 1.4rem;
+  border-top: 1px solid var(--border-soft);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.landing-footer-links a {
+  color: var(--text-muted);
+  text-decoration: none;
+  margin: 0 0.3rem;
+}
+
+.landing-footer-links a:hover {
+  color: var(--accent);
+}

@@ -238,7 +238,9 @@ pub(crate) fn encode_one_gop(
             .map_err(|e| format!("encode_gop_atomic_video: {e}"))?;
     }
     // ── Audio: splice_gop_atomic_audio ────────────────────────────────
-    let audio_stream = if audio_codec_has_audio(audio_codec) {
+    // §6.35 Opus: raw per-frame packets — the splice returns the packet
+    // table (pre_skip + per-frame lengths) to stamp on the block.
+    let (audio_stream, opus_packets) = if audio_codec_has_audio(audio_codec) {
         splice_gop_atomic_audio(
             audio_slices,
             audio_sample_rate,
@@ -251,7 +253,7 @@ pub(crate) fn encode_one_gop(
             opus_bitrate,
         )?
     } else {
-        GopAudioStream::default()
+        (GopAudioStream::default(), None)
     };
 
     // ── Combine ───────────────────────────────────────────────────────
@@ -279,6 +281,7 @@ pub(crate) fn encode_one_gop(
     Ok(
         GopBlock::with_audio(frame_count, video_stream, audio_stream, width, height, 0xFF)
             .with_time_audio(time_audio)
+            .with_opus_packets(opus_packets)
             .with_per_gop_pixel_format(gop_pixel_format),
     )
 }

@@ -422,6 +422,55 @@ describe("timeline PCM scheduling", () => {
     expect(createdSources[2].start).toHaveBeenCalledWith(2.25, 0);
   });
 
+  it("mediaPosition is null before the timeline is anchored", () => {
+    const p = new AudioPlayer();
+    expect(p.mediaPosition).toBeNull();
+    // Even after a context exists (play() creates it), no epoch means no
+    // position — files without audio never anchor the timeline.
+    const bytes = new Uint8Array([0x66, 0x4C, 0x61, 0x43]); // "fLaC"
+    p.play(bytes);
+    expect(p.mediaPosition).toBeNull();
+  });
+
+  it("mediaPosition tracks the audio clock once the timeline is anchored", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 48_000); // 1s stereo
+    p.scheduleGop(new Uint8Array(gop.buffer), 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    // Anchored at ctx.currentTime (0) for media time 0.
+    expect(p.mediaPosition).toBe(0);
+    audioCtx.currentTime = 5;
+    expect(p.mediaPosition).toBe(5);
+  });
+
+  it("mediaPosition survives epoch shifts from late GOPs (stall-adjusted)", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 96_000); // 2s stereo
+    const bytes = new Uint8Array(gop.buffer);
+    p.scheduleGop(bytes, 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    audioCtx.currentTime = 1.25; // GOP at media 1s arrives 250ms late
+    p.scheduleGop(bytes, 30, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-1",
+    });
+    // Epoch was shifted forward by the stall (0.25s), so media position
+    // tracks the *content* timeline, not the raw ctx clock: when GOP-1's
+    // content (media 1.0) starts at ctx 1.25, the video must be at frame
+    // 30 — mediaPosition 1.0, not 1.25. This is exactly what the hidden-tab
+    // keep-alive uses to park the video on the frame the audio is playing.
+    expect(p.mediaPosition).toBe(1.0);
+    audioCtx.currentTime = 2.5;
+    expect(p.mediaPosition).toBe(2.25);
+  });
+
   it("anchors a mid-GOP start at the playback frame without double-advancing", () => {
     const p = new AudioPlayer();
     // One GOP covers 30 frames = 1s of stereo audio at 48kHz.

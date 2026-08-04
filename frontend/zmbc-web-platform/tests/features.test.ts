@@ -15,6 +15,7 @@ import { describe, it, expect, afterEach } from "vitest";
 
 import {
   isCrtEnabled,
+  isLandingMode,
   isStudioEnabled,
   isUploadEnabled,
 } from "../src/features";
@@ -24,6 +25,7 @@ afterEach(() => {
   delete window.ZMBC_DISABLE_CRT;
   delete window.ZMBC_DISABLE_UPLOAD;
   delete window.ZMBC_DISABLE_STUDIO;
+  delete window.ZMBC_LANDING;
 });
 
 // ═══════════════════════════════════════════════════════════════════
@@ -82,6 +84,39 @@ describe("ZMBC_DISABLE_STUDIO (studio editor)", () => {
     window.ZMBC_DISABLE_STUDIO = "1";
     expect(isCrtEnabled()).toBe(true);
     expect(isUploadEnabled()).toBe(true);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════
+describe("ZMBC_LANDING (landing mode — GitHub Pages)", () => {
+  it("is OFF by default (normal deployments show the browse gallery)", () => {
+    expect(isLandingMode()).toBe(false);
+  });
+
+  it("turns ON for a truthy runtime value", () => {
+    window.ZMBC_LANDING = "1";
+    expect(isLandingMode()).toBe(true);
+  });
+
+  it("accepts the full truthy vocabulary", () => {
+    for (const v of ["1", "true", "TRUE", "yes", "on", " true "]) {
+      window.ZMBC_LANDING = v;
+      expect(isLandingMode()).toBe(true);
+    }
+  });
+
+  it("stays OFF for falsy or unknown values", () => {
+    for (const v of ["", "0", "false", "maybe", "off"]) {
+      window.ZMBC_LANDING = v;
+      expect(isLandingMode()).toBe(false);
+    }
+  });
+
+  it("does not affect the opt-out feature flags", () => {
+    window.ZMBC_LANDING = "1";
+    expect(isCrtEnabled()).toBe(true);
+    expect(isUploadEnabled()).toBe(true);
+    expect(isStudioEnabled()).toBe(true);
   });
 });
 

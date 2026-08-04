@@ -1398,6 +1398,9 @@ fn write_zmbc_reencode(
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
 
+    // §6.35 Opus: raw per-frame packets live in the per-GOP time-audio
+    // block, so Opus files ALWAYS carry it (regardless of the CLI flag).
+    let emit_time_audio = per_gop_time_audio || audio_codec == AudioCodec::Opus;
     let mut header = build_header(
         width,
         height,
@@ -1409,8 +1412,8 @@ fn write_zmbc_reencode(
         framerate,
         raw_frames.len() as u32,
         emit_footer,
-        per_gop_time_audio,
-        per_gop_time_audio,
+        emit_time_audio,
+        emit_time_audio,
     );
     // Footer-index entries carry per-GOP frame counts (8-byte entries,
     // FLAG_INDEX_FRAME_COUNTS) whenever a footer is emitted, so backward
@@ -1429,7 +1432,7 @@ fn write_zmbc_reencode(
     write_chunk(&mut writer, b"ZMBC", header_content)
         .map_err(|e| format!("write header chunk: {e}"))?;
 
-    let time_audio: Option<GopTimeAudio> = per_gop_time_audio.then(|| GopTimeAudio {
+    let time_audio: Option<GopTimeAudio> = emit_time_audio.then(|| GopTimeAudio {
         gop_framerate_num: header.framerate.num,
         gop_framerate_den: header.framerate.den,
         gop_audio_codec: u8::from(header.audio_codec),
@@ -1515,7 +1518,7 @@ fn write_zmbc_reencode(
                         .encode_gop_atomic_video(&frame_refs, palette_copy.as_ref())
                         .map_err(|e| format!("GOP {gop_idx}: encode_gop_atomic_video: {e}"))?;
 
-                    let audio_stream = if has_audio {
+                    let (audio_stream, opus_packets) = if has_audio {
                         splice_gop_atomic_audio(
                             audio_data,
                             audio_sample_rate,
@@ -1529,7 +1532,7 @@ fn write_zmbc_reencode(
                         )
                         .map_err(|e| format!("GOP {gop_idx}: splice_gop_atomic_audio: {e}"))?
                     } else {
-                        GopAudioStream::default()
+                        (GopAudioStream::default(), None)
                     };
 
                     blocks.push((
@@ -1542,7 +1545,8 @@ fn write_zmbc_reencode(
                             height,
                             0xFF,
                         )
-                        .with_time_audio(time_audio),
+                        .with_time_audio(time_audio)
+                        .with_opus_packets(opus_packets),
                     ));
                 }
                 Ok(blocks)

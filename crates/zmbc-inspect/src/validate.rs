@@ -92,14 +92,23 @@ pub(crate) fn run_validate(input: &str, verbose: bool) -> Result<(), String> {
     reader
         .seek(SeekFrom::Start(FIRST_GOP_OFFSET))
         .map_err(|e| format!("seek to first GOP: {e}"))?;
-    let (first_name, first_payload) =
-        read_chunk(&mut reader).map_err(|e| format!("first GOP chunk: {e}"))?;
-    if &first_name != b"GOP\0" {
-        return Err(format!(
-            "first content chunk is '{}', expected 'GOP\\0'",
-            String::from_utf8_lossy(&first_name)
-        ));
-    }
+    // The META chunk may precede the first GOP — the encoder
+    // writes it right after the header when metadata is supplied, and
+    // `tags set` rewrites it in place. Skip META (and any future
+    // metadata-like chunks) until the first `GOP\0` is found; a ZIDX before
+    // any GOP means the file has no video data at all.
+    let first_payload = loop {
+        let (name, payload) =
+            read_chunk(&mut reader).map_err(|e| format!("first GOP chunk: {e}"))?;
+        if &name == b"GOP\0" {
+            break payload;
+        }
+        if name == *b"ZIDX" {
+            return Err("reached ZIDX before any GOP chunk".to_string());
+        }
+        // Skip META (and unknown leading chunks — resilient to future
+        // metadata-like chunks before the first GOP).
+    };
     // `read_chunk` above already verified the stored CRC-32C against the
     // payload (it returns ChunkCrcMismatch on corruption), so the first-GOP
     // spot-check is complete at this point — no separate CRC pass needed.
@@ -241,6 +250,31 @@ mod tests {
 
         let result = run_validate(&path, true);
         assert!(result.is_ok(), "valid file must pass: {result:?}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn validate_accepts_meta_chunk_before_first_gop() {
+        // /the encoder writes a META chunk right after the
+        // header when metadata is supplied (and `tags set` rewrites it in
+        // place), so the first content chunk is META, not GOP\0. The
+        // validator must skip it and spot-check the first GOP.
+        let (mut bytes, _) = build_chunked_fixture(2, 4);
+        // Insert a META chunk between the ZMBC chunk and the first GOP
+        // chunk. The ZMBC chunk occupies the first 44 bytes.
+        let meta = zmbc_core::Metadata::single("title", "Test");
+        let meta_content = zmbc_core::write_metadata(&meta);
+        let mut with_meta = Vec::new();
+        with_meta.extend_from_slice(&bytes[..44]);
+        write_chunk(&mut with_meta, b"META", &meta_content).unwrap();
+        with_meta.extend_from_slice(&bytes[44..]);
+
+        let path = std::env::temp_dir().join("zmbc-validate-meta.zmbc");
+        let path = path.to_str().unwrap().to_string();
+        write_fixture_to(&path, &with_meta);
+
+        let result = run_validate(&path, false);
+        assert!(result.is_ok(), "META before GOP must pass: {result:?}");
         std::fs::remove_file(&path).ok();
     }
 

@@ -45,7 +45,8 @@ pub use footer::{
     ZIDX_SENTINEL,
 };
 pub use gop_block::{
-    read_gop_block, GopAudioStream, GopBlock, GopTimeAudio, GopVideoStream, GOP_LEADIN_SIZE,
+    read_gop_block, GopAudioStream, GopBlock, GopOpusPackets, GopTimeAudio, GopVideoStream,
+    GOP_LEADIN_SIZE,
 };
 pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbcHeader, FIRST_GOP_OFFSET,

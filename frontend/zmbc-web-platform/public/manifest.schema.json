@@ -101,6 +101,42 @@
             "type": "integer",
             "minimum": 1,
             "description": "Pouët production ID."
+          },
+          "platform": {
+            "type": "string",
+            "description": "Primary target platform (e.g. MS-DOS, Amiga, C64). Legacy single value; prefer the `platforms` array."
+          },
+          "platforms": {
+            "type": "array",
+            "description": "All target platforms the production runs on (e.g. [MS-DOS, Amiga]).",
+            "items": { "type": "string" }
+          },
+          "type": {
+            "type": "string",
+            "description": "Production type (e.g. demo, 64k, intro)."
+          },
+          "releaseDate": {
+            "type": "string",
+            "description": "Release date from Pouët."
+          },
+          "releaseParty": {
+            "type": "string",
+            "description": "Release party where the production was first shown."
+          },
+          "compo": {
+            "type": "string",
+            "description": "Competition name (if released at a party compo)."
+          },
+          "ranked": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Ranking in the competition."
+          },
+          "popularity": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10,
+            "description": "Popularity score (Pouët vote average, 0-10)."
           }
         }
       }

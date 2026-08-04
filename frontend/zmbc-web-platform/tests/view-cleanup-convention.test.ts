@@ -52,6 +52,7 @@ describe("view-teardown convention (lint)", () => {
       "About",
       "Browse",
       "Encode",
+      "Landing",
       "Stress",
       "Studio",
       "Upload",

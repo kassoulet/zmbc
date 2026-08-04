@@ -18,7 +18,10 @@ const { navigate, loadManifest } = vi.hoisted(() => ({
 }));
 
 vi.mock("../src/router", () => ({ navigate }));
-vi.mock("../src/manifest", () => ({ loadManifest }));
+vi.mock("../src/manifest", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("../src/manifest")>();
+  return { ...mod, loadManifest };
+});
 
 const { MockDecoder, resetDecoderProto } = vi.hoisted(() => {
   class _MockDecoder {
@@ -73,6 +76,7 @@ vi.mock("zmbc-web-player-shared/decoder", () => ({
 // ── Imports ────────────────────────────────────────────────────────
 
 import { renderBrowse } from "../src/browse";
+import { resetBrowsePreferences } from "zmbc-web-player-shared/user-preferences";
 
 // ── Helpers ────────────────────────────────────────────────────────
 
@@ -92,6 +96,11 @@ beforeEach(() => {
   resetDecoderProto();
   navigate.mockReset();
   loadManifest.mockReset();
+  // Filter preferences persist via saveBrowsePreferences (module-cached
+  // `ensurePrefs` + localStorage); reset them so a filter clicked in one
+  // test (e.g. the multi-platform suite) cannot leak into the next test's
+  // restore + applyFilters pass.
+  resetBrowsePreferences();
 });
 
 afterEach(() => {
@@ -261,6 +270,158 @@ describe("card rendering — manifest entries", () => {
     await flush();
     expect(c.querySelector("h1")?.textContent).toBe("My Archive");
     expect(c.querySelector(".tagline")?.textContent).toBe("Best captures");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════
+describe("multi-platform filtering", () => {
+  it("lists every platform in the filter menu, including legacy platform", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "A", platforms: ["MS-DOS", "Amiga"] },
+        { url: "b.zmbc", title: "B", platforms: ["C64"] },
+        { url: "c.zmbc", title: "C", platform: "Amiga" },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const menu = c.querySelector("#filter-platform-menu");
+    const labels = [...menu!.querySelectorAll(".filter-option span")].map((s) => s.textContent);
+    expect(labels).toEqual(expect.arrayContaining(["MS-DOS", "Amiga", "C64"]));
+  });
+
+  it("keeps a card visible when any of its platforms matches the filter", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "multi.zmbc", title: "Multi", platforms: ["MS-DOS", "Amiga"] },
+        { url: "c64.zmbc", title: "C64 Only", platforms: ["C64"] },
+        { url: "legacy.zmbc", title: "Legacy", platform: "Amiga" },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    // Click the "Amiga" checkbox in the platform filter menu.
+    const amiga = [...c.querySelectorAll("#filter-platform-menu .filter-option")].find(
+      (l) => l.querySelector("span")?.textContent === "Amiga",
+    );
+    (amiga!.querySelector(".filter-check") as HTMLInputElement).click();
+    await flush();
+    const cards = [...c.querySelectorAll(".card")];
+    const visibleTitles = cards
+      .filter((card) => !card.classList.contains("filter-hidden"))
+      .map((card) => card.querySelector(".card-title")?.textContent);
+    // Multi matches Amiga directly, Legacy matches via the legacy field,
+    // C64 Only does not.
+    expect(visibleTitles).toEqual(["Multi", "Legacy"]);
+  });
+
+  it("renders a badge per platform and dedupes repeats", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "A", platforms: ["Amiga", "Amiga", "MS-DOS"] },
+        { url: "b.zmbc", title: "B", platform: "C64" },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const badges = [...c.querySelectorAll(".card")].map(
+      (card) => [...card.querySelectorAll(".card-badge.platform")].map((b) => b.textContent),
+    );
+    expect(badges).toEqual([[ "Amiga", "MS-DOS" ], ["C64"]]);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════
+describe("multi-group support", () => {
+  it("lists every group in the filter menu, including legacy group", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "A", groups: ["Fairlight", "TRSI"] },
+        { url: "b.zmbc", title: "B", groups: ["Crusaders"] },
+        { url: "c.zmbc", title: "C", group: "Fairlight" },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const menu = c.querySelector("#filter-group-menu");
+    const labels = [...menu!.querySelectorAll(".filter-option span")].map((s) => s.textContent);
+    expect(labels).toEqual(expect.arrayContaining(["Fairlight", "TRSI", "Crusaders"]));
+  });
+
+  it("keeps a card visible when any of its groups matches the filter", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "multi.zmbc", title: "Multi", groups: ["Fairlight", "TRSI"] },
+        { url: "crusaders.zmbc", title: "Crusaders Only", groups: ["Crusaders"] },
+        { url: "legacy.zmbc", title: "Legacy", group: "Fairlight" },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    // Click the "Fairlight" checkbox in the group filter menu.
+    const fairlight = [...c.querySelectorAll("#filter-group-menu .filter-option")].find(
+      (l) => l.querySelector("span")?.textContent === "Fairlight",
+    );
+    (fairlight!.querySelector(".filter-check") as HTMLInputElement).click();
+    await flush();
+    const cards = [...c.querySelectorAll(".card")];
+    const visibleTitles = cards
+      .filter((card) => !card.classList.contains("filter-hidden"))
+      .map((card) => card.querySelector(".card-title")?.textContent);
+    // Multi matches Fairlight directly, Legacy matches via the legacy field,
+    // Crusaders Only does not.
+    expect(visibleTitles).toEqual(["Multi", "Legacy"]);
+  });
+
+  it("matches text search against any credited group", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [{ url: "a.zmbc", title: "A", groups: ["Fairlight", "TRSI"] }],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const input = c.querySelector("#filter-search-input") as HTMLInputElement;
+    input.value = "TRSI";
+    input.dispatchEvent(new Event("input"));
+    await flush();
+    const cards = [...c.querySelectorAll(".card")];
+    const visibleTitles = cards
+      .filter((card) => !card.classList.contains("filter-hidden"))
+      .map((card) => card.querySelector(".card-title")?.textContent);
+    expect(visibleTitles).toEqual(["A"]);
+  });
+
+  it("renders a featured badge per credited group and dedupes repeats", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        {
+          url: "feat.zmbc",
+          title: "Featured",
+          featured: true,
+          groups: ["Fairlight", "TRSI", "Fairlight"],
+        },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const badges = [...c.querySelectorAll(".featured-badges span")].map((b) => b.textContent);
+    expect(badges).toContain("Fairlight");
+    expect(badges).toContain("TRSI");
+    // Only one Fairlight badge despite the duplicate entry.
+    expect(badges.filter((b) => b === "Fairlight")).toHaveLength(1);
   });
 });
 

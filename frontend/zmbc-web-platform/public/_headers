@@ -7,7 +7,10 @@
 
 /*
   Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
-  X-Frame-Options: DENY
+  # SAMEORIGIN (not DENY): the ZMBC landing page (GitHub Pages site, ZMBC_LANDING
+  # mode) embeds the web player + encoder as same-origin iframes — DENY would
+  # block them on hosts that honour _headers (Cloudflare Pages, Netlify).
+  X-Frame-Options: SAMEORIGIN
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/zmbv-decoder",
+    "crates/zmbc-avi",
     "crates/zmbc-core",
     "crates/zmbc-encoder",
     "crates/zmbc-player",

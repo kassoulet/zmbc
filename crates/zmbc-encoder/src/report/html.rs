@@ -10,6 +10,7 @@
 use crate::estimate::MemoryReport;
 use zmbc_core::{CompressionType, PixelFormat};
 
+use super::gop_aspect_ratio;
 use super::types::*;
 
 /// Render the full HTML report as a single `String`.
@@ -552,7 +553,7 @@ fn render_per_gop_section(
     // below is for audit readers who want exact per-cell byte counts.
     out.push_str("<h3>Per-GOP detail</h3>\n");
     out.push_str("<table class=\"gop-table\">\n");
-    out.push_str("<thead><tr><th>GOP #</th><th>Frames</th><th>Resolution</th><th>Pix fmt</th><th>Video bytes</th><th>Audio bytes</th><th>Avg frame size</th></tr></thead>\n");
+    out.push_str("<thead><tr><th>GOP #</th><th>Frames</th><th>Resolution</th><th>Aspect</th><th>Pix fmt</th><th>Video bytes</th><th>Audio bytes</th><th>Avg frame size</th></tr></thead>\n");
     out.push_str("<tbody>\n");
     for (idx, g) in per_gop_stats.iter().enumerate() {
         // resolution + pixel format come from each GOP's own lead-in
@@ -563,15 +564,17 @@ fn render_per_gop_section(
         } else {
             format!("{}×{}", g.gop_width, g.gop_height)
         };
+        let aspect = gop_aspect_ratio(g.gop_width, g.gop_height);
         let pf_name = match PixelFormat::try_from(g.gop_pixel_format) {
             Ok(pf) => crate::info::pixel_format_name(pf).to_string(),
             Err(_) => "—".to_string(),
         };
         out.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td></tr>\n",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td></tr>\n",
             idx,
             g.frame_count,
             resolution,
+            aspect,
             pf_name,
             g.video_compressed_bytes,
             g.audio_compressed_bytes,
@@ -581,7 +584,7 @@ fn render_per_gop_section(
     out.push_str("</tbody>\n");
     out.push_str("</table>\n");
     out.push_str(&format!(
-        "<p class=\"legend\">All {n} GOPs shown above — Resolution/Pix fmt come from each GOP's own lead-in (per-GOP variants: heterogeneous concats can vary per GOP); the last column is each GOP's per-frame average compressed-video size.</p>\n"
+        "<p class=\"legend\">All {n} GOPs shown above — Resolution/Aspect/Pix fmt come from each GOP's own lead-in (per-GOP variants: heterogeneous concats can vary per GOP); the last column is each GOP's per-frame average compressed-video size.</p>\n"
     ));
 
     out

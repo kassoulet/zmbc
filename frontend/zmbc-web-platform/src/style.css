@@ -1589,6 +1589,23 @@ html.colour-rainbow {
   margin-bottom: 4px;
 }
 
+/* ── Platform chips (inside details overlay) ────────────────────── */
+.details-platform-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.details-platform-chip {
+  background: rgba(212, 148, 58, 0.12);
+  border: 1px solid rgba(212, 148, 58, 0.35);
+  border-radius: 3px;
+  padding: 1px 7px;
+  font-size: 10px;
+  color: #d4943a;
+  white-space: nowrap;
+}
+
 /* ── Performance plot canvas (inside details overlay) ──────────── */
 .perf-plot-canvas {
   display: block;

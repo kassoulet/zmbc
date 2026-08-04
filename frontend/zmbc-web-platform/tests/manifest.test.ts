@@ -11,7 +11,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
-import { loadManifest } from "../src/manifest";
+import { loadManifest, entryPlatforms, entryGroups } from "../src/manifest";
 
 // ── fetch stub ───────────────────────────────────────────────────────
 
@@ -133,5 +133,60 @@ describe("loadManifest default URL", () => {
     expect(manifest.entries[0].thumbnail).toBe(
       "https://media.example.org/lowres-stream/a.avif",
     );
+  });
+});
+
+describe("entryPlatforms", () => {
+  it("prefers the multi-value platforms array", () => {
+    expect(entryPlatforms({ url: "a.zmbc", title: "A", platforms: ["MS-DOS", "Amiga"] })).toEqual([
+      "MS-DOS",
+      "Amiga",
+    ]);
+  });
+
+  it("falls back to the legacy single platform field", () => {
+    expect(entryPlatforms({ url: "b.zmbc", title: "B", platform: "C64" })).toEqual(["C64"]);
+  });
+
+  it("returns an empty list when neither field is present", () => {
+    expect(entryPlatforms({ url: "c.zmbc", title: "C" })).toEqual([]);
+  });
+
+  it("ignores an empty platforms array and uses platform instead", () => {
+    expect(entryPlatforms({ url: "d.zmbc", title: "D", platforms: [], platform: "DOS" })).toEqual(["DOS"]);
+  });
+});
+
+describe("entryGroups", () => {
+  it("prefers the multi-value groups array", () => {
+    expect(entryGroups({ url: "a.zmbc", title: "A", groups: ["Fairlight", "TRSI"] })).toEqual([
+      "Fairlight",
+      "TRSI",
+    ]);
+  });
+
+  it("falls back to the legacy single group field", () => {
+    expect(entryGroups({ url: "b.zmbc", title: "B", group: "Crusaders" })).toEqual(["Crusaders"]);
+  });
+
+  it("returns an empty list when neither field is present", () => {
+    expect(entryGroups({ url: "c.zmbc", title: "C" })).toEqual([]);
+  });
+
+  it("ignores an empty groups array and uses group instead", () => {
+    expect(entryGroups({ url: "d.zmbc", title: "D", groups: [], group: "Razor" })).toEqual(["Razor"]);
+  });
+
+  it("filters empty/whitespace entries and trims the rest", () => {
+    expect(entryGroups({ url: "e.zmbc", title: "E", groups: ["", "  ", " Fairlight ", "TRSI"] })).toEqual([
+      "Fairlight",
+      "TRSI",
+    ]);
+  });
+
+  it("falls back to group when groups contains only blanks", () => {
+    expect(entryGroups({ url: "f.zmbc", title: "F", groups: [" ", ""], group: "Razor" })).toEqual([
+      "Razor",
+    ]);
   });
 });

@@ -518,6 +518,14 @@ pub(crate) fn run_encode_from_video(
         File::create(output_path).map_err(|e| format!("cannot create '{output_path}': {e}"))?;
     let mut writer = BufWriter::new(out_file);
 
+    // §6.35 Opus: raw per-frame packets live in the per-GOP time-audio
+    // block, so Opus files ALWAYS carry the block (and the header flags
+    // that gate it) regardless of the `--per-gop-time-audio` CLI flag.
+    let time_audio_forced = audio_codec == AudioCodec::Opus;
+    let emit_time_audio = per_gop_time_audio || time_audio_forced;
+    if time_audio_forced {
+        eprintln!("[zmbc-encoder] Opus audio: forcing per-GOP time-audio block (raw packet table)");
+    }
     let mut header = zmbc_encoder::header_factory::build_header(
         header_width,
         header_height,
@@ -529,8 +537,8 @@ pub(crate) fn run_encode_from_video(
         probe.framerate,
         0,
         emit_footer,
-        per_gop_time_audio,
-        per_gop_time_audio,
+        emit_time_audio,
+        emit_time_audio,
         multi_res,
         force_stamp_per_gop_pf, // /every GOP carries a pf byte when this is set
     );
@@ -546,8 +554,9 @@ pub(crate) fn run_encode_from_video(
     // verbatim copy of the header's own framerate/audio params — the
     // encoder is CFR / single-rate only today, so there is nothing
     // else to copy from. `None` when the flag is off (no block).
+    // Opus forces the block (see `time_audio_forced` above).
     let time_audio: Option<zmbc_core::GopTimeAudio> =
-        per_gop_time_audio.then(|| zmbc_core::GopTimeAudio {
+        emit_time_audio.then(|| zmbc_core::GopTimeAudio {
             gop_framerate_num: header.framerate.num,
             gop_framerate_den: header.framerate.den,
             gop_audio_codec: u8::from(header.audio_codec),

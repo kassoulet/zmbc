@@ -8,7 +8,7 @@
  */
 
 import { navigate } from "./router";
-import { loadManifest, ManifestEntry } from "./manifest";
+import { loadManifest, entryPlatforms, entryGroups, type ManifestEntry } from "./manifest";
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
 import { isStudioEnabled, isUploadEnabled } from "./features";
 import { TIMEOUT_CATALOG, TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
@@ -526,9 +526,9 @@ function renderFeaturedSection(
       ? `background-image: url("${encodeURI(entry.thumbnail)}");`
       : "";
     const badges: string[] = [];
-    if (entry.platform) badges.push(entry.platform);
+    badges.push(...new Set(entryPlatforms(entry)));
+    badges.push(...new Set(entryGroups(entry)));
     if (entry.type) badges.push(entry.type);
-    if (entry.group) badges.push(entry.group);
     const badgesHtml = badges.length
       ? `<div class="featured-badges">${badges.map((b) => `<span>${escapeHtml(b)}</span>`).join("")}</div>`
       : "";
@@ -647,9 +647,9 @@ function buildFilterOptions(entries: ManifestEntry[]): void {
   const groups = new Set<string>();
 
   for (const e of entries) {
-    if (e.platform) platforms.add(e.platform);
+    for (const p of entryPlatforms(e)) platforms.add(p);
     if (e.type) types.add(e.type);
-    if (e.group) groups.add(e.group);
+    for (const g of entryGroups(e)) groups.add(g);
   }
 
   const sorted = (set: Set<string>) => Array.from(set).sort((a, b) => a.localeCompare(b));
@@ -803,8 +803,8 @@ function applyFilters(grid: HTMLElement): void {
   for (const { card, entry } of allEntries) {
     const title = (entry.title || "").toLowerCase();
     const desc = ((entry as ManifestEntry).description || "").toLowerCase();
-    const group = ((entry as ManifestEntry).group || "").toLowerCase();
-    const platform = ((entry as ManifestEntry).platform || "").toLowerCase();
+    const group = entryGroups(entry).join(" ").toLowerCase();
+    const platform = entryPlatforms(entry).join(" ").toLowerCase();
     const type = ((entry as ManifestEntry).type || "").toLowerCase();
 
     // Text search
@@ -820,7 +820,9 @@ function applyFilters(grid: HTMLElement): void {
 
     // Platform filter
     if (visible && platforms.length > 0) {
-      visible = platforms.some((p) => platform === p.toLowerCase());
+      visible = platforms.some((p) =>
+        entryPlatforms(entry).some((ep) => ep.toLowerCase() === p.toLowerCase()),
+      );
     }
 
     // Type filter
@@ -828,9 +830,11 @@ function applyFilters(grid: HTMLElement): void {
       visible = types.some((t) => type === t.toLowerCase());
     }
 
-    // Group filter
+    // Group filter — any of the entry's credited groups can match.
     if (visible && groups.length > 0) {
-      visible = groups.some((g) => group === g.toLowerCase());
+      visible = groups.some((g) =>
+        entryGroups(entry).some((eg) => eg.toLowerCase() === g.toLowerCase()),
+      );
     }
 
     // Visibility filter
@@ -1057,7 +1061,11 @@ function cardInnerHtml(
 
   // Additional metadata badges for richer cards.
   const badges: string[] = [];
-  if (me.platform) badges.push(`<span class="card-badge platform">${escapeHtml(me.platform)}</span>`);
+  // Dedupe platforms (a production can list the same machine twice) — same
+  // treatment as the `groups` badge right below.
+  for (const p of new Set(entryPlatforms(me))) {
+    badges.push(`<span class="card-badge platform">${escapeHtml(p)}</span>`);
+  }
   if (me.type) badges.push(`<span class="card-badge type">${escapeHtml(me.type)}</span>`);
 
   const badgesHtml = badges.length ? `<div class="card-badges">${badges.join("")}</div>` : "";
@@ -1073,13 +1081,9 @@ function cardInnerHtml(
       }</span>`
     : "";
 
-  // Group attribution. New catalogs may provide every credited group in
-  // `groups`; retain the legacy singular `group` fallback for older manifests.
-  const groups = Array.from(new Set(
-    (me.groups?.length ? me.groups : me.group ? [me.group] : [])
-      .filter((group): group is string => typeof group === "string" && group.trim().length > 0)
-      .map((group) => group.trim()),
-  ));
+  // Group attribution. `entryGroups` prefers the multi-value `groups`
+  // array (filtered + trimmed) and falls back to the legacy `group`.
+  const groups = Array.from(new Set(entryGroups(me)));
   const groupHtml = groups.length
     ? `<span class="card-group">by ${groups.map((group) => escapeHtml(group)).join(", ")}</span>`
     : "";

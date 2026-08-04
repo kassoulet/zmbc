@@ -16,10 +16,11 @@ import { renderUpload } from "./upload";
 import { Player } from "./simple-player";
 import { renderStress } from "./stress";
 import { renderAbout } from "./about";
+import { renderLanding } from "./landing";
 import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
 import { isMockAuthEnabled, renderAuthButton } from "./auth";
-import { isCrtEnabled, isUploadEnabled, isStudioEnabled } from "./features";
+import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
 
 /** Track the active simple-player instance for cleanup on route change. */
 let activeSimplePlayer: Player | null = null;
@@ -95,12 +96,20 @@ function renderFeatureDisabled(
   `;
 }
 
-/** Render the standalone simple-player view (playlist, drag-drop, PNG export). */
-function renderSimplePlayer(): void {
+/** Render the standalone simple-player view (playlist, drag-drop, PNG export).
+ *  Accepts an optional `?url=` query to auto-load a capture on startup
+ *  (used by the landing page's embedded player demo). */
+function renderSimplePlayer(query: URLSearchParams): void {
   root.innerHTML = SIMPLE_PLAYER_HTML;
   root.className = "simple-player";
   // The Player constructor grabs DOM elements by ID from the template above.
   activeSimplePlayer = new Player();
+  const url = query.get("url");
+  if (url) {
+    // Auto-load the requested capture (bundled demo for the landing page;
+    // any URL works). Loading happens after the decoder worker spawns.
+    activeSimplePlayer.loadUrl(url);
+  }
 }
 
 /** Clean up the active simple-player instance before navigating away. */
@@ -122,6 +131,7 @@ router.onRoute((path, query) => {
   if ((root as any).__watchCleanup) (root as any).__watchCleanup();
   if ((root as any).__aboutCleanup) (root as any).__aboutCleanup();
   if ((root as any).__stressCleanup) (root as any).__stressCleanup();
+  if ((root as any).__landingCleanup) (root as any).__landingCleanup();
   root.innerHTML = "";
   root.className = "";
   if (path === "/watch") {
@@ -171,7 +181,12 @@ router.onRoute((path, query) => {
     root.classList.add("about");
     renderAbout(root);
   } else if (path === "/player") {
-    renderSimplePlayer();
+    renderSimplePlayer(query);
+  } else if (isLandingMode()) {
+    // Landing mode (GitHub Pages): the default route presents ZMBC with
+    // embedded player + encoder. No gallery/playlist in this deployment.
+    root.classList.add("landing-page");
+    renderLanding(root);
   } else {
     root.classList.add("browse");
     renderBrowse(root);
