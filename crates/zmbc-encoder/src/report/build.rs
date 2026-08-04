@@ -12,12 +12,26 @@
 //! [`types`](super::types) module defines the data structures.
 
 use crate::estimate::estimate_peak_memory;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::path::Path;
 use std::time::Duration;
-use zmbc_core::SeekableZmbcReader;
+use zmbc_core::{
+    decompress_prefix, ContainerBlock, GopStreamDecoder, PixelFormat, SeekableZmbcReader,
+    ZmbzDecoder,
+};
 
+use super::png::encode_avif_bytes;
 use super::png::encode_png_base64;
 use super::types::*;
+
+/// Thumbgrid layout constants (mirror the farm's `zmbc-inspect thumbgrid`
+/// defaults so cells pixel-match the browse-card grids).
+const GRID_COLS: u32 = 8;
+const CELL_W: u32 = 160;
+const CELL_H: u32 = 120;
+/// Cap on GOP keyframes rendered into the embedded grid — bounds grid
+/// size + AVIF encode cost for long captures (mirrors THUMBGRID_MAX_GOPS).
+const MAX_THUMB_GOPS: usize = 96;
 
 /// Build a full [`ReportContext`] from probe-provided
 /// [`InputStats`] and the just-written `.zmbc` file.
@@ -177,6 +191,16 @@ pub fn build_context(
     );
     let snapshots = capture_frames(zmbc_path, &capture_points)?;
 
+    // Best-effort per-GOP thumbnail sheet for chart hovers. A failure
+    // degrades the report to size-only tooltips, never fails the build.
+    let thumbgrid = match build_thumbgrid(zmbc_path) {
+        Ok(tg) => tg,
+        Err(e) => {
+            eprintln!("[report] per-GOP thumbgrid skipped: {e}");
+            None
+        }
+    };
+
     let conversion = ConversionStats {
         frames: header.frame_count,
         raw_bytes,
@@ -192,8 +216,141 @@ pub fn build_context(
         output,
         conversion,
         snapshots,
+        thumbgrid,
         generated_at: Some(format_rfc3339_now()),
     })
+}
+
+/// Build the embedded per-GOP thumbnail sheet: decode one keyframe per
+/// GOP (capped at [`MAX_THUMB_GOPS`]), stretch it to the fixed 4:3 cell,
+/// pack all cells into one grid, encode as AVIF, and base64-embed as a
+/// `data:image/avif;base64,...` URL.
+///
+/// Uses the keyframe early-stop (`decompress_prefix` of
+/// `[0..keyframe_decompressed]` — no delta decoding) so each cell is the
+/// GOP's keyframe at full quality, exactly like `zmbc-inspect thumbgrid`.
+/// Returns `Ok(None)` for files with no GOPs; `Err` on real failures so
+/// the caller can degrade gracefully.
+pub fn build_thumbgrid(zmbc_path: &Path) -> Result<Option<ReportThumbGrid>, String> {
+    use std::fs::File;
+
+    let file = File::open(zmbc_path).map_err(|e| format!("open {}: {e}", zmbc_path.display()))?;
+    let mut reader = SeekableZmbcReader::new(file)
+        .map_err(|e| format!("invalid .zmbc ({}): {e}", zmbc_path.display()))?;
+    let header = reader.header().clone();
+    let total_gops = reader.index().map(|idx| idx.gop_count()).unwrap_or(0);
+
+    let mut cells: Vec<Vec<u8>> = Vec::new();
+    let mut placements: Vec<ThumbGridCell> = Vec::new();
+
+    let mut gop_index: usize = 0;
+    while let Some(block) = reader
+        .next_frame()
+        .map_err(|e| format!("read GOP #{gop_index}: {e}"))?
+    {
+        if gop_index >= MAX_THUMB_GOPS {
+            break;
+        }
+        let ContainerBlock::Gop(g) = block;
+
+        // keyframe early-stop: decompress only [0..keyframe_decompressed].
+        let prefix = decompress_prefix(
+            &g.video.gop_video_payload,
+            header.compression,
+            g.video.keyframe_decompressed as usize,
+        )
+        .map_err(|e| format!("keyframe early-stop GOP #{gop_index}: {e}"))?;
+        if prefix.len() < g.video.keyframe_decompressed as usize {
+            return Err(format!(
+                "GOP #{gop_index}: keyframe stream shorter than declared \
+                 keyframe_decompressed={} (got {})",
+                g.video.keyframe_decompressed,
+                prefix.len()
+            ));
+        }
+
+        // Decode exactly the keyframe (n_minus_one = 0 → one frame).
+        let gop_pf = g
+            .gop_pixel_format
+            .and_then(|raw| PixelFormat::try_from(raw).ok())
+            .unwrap_or(header.pixel_format);
+        let mut decoder = ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, gop_pf);
+        let mut stream = GopStreamDecoder::new(&mut decoder, &prefix, prefix.len() as u32, 0);
+        let df = stream
+            .try_next()
+            .map_err(|e| format!("decode keyframe GOP #{gop_index}: {e}"))?
+            .ok_or_else(|| format!("GOP #{gop_index}: empty keyframe"))?;
+
+        let cell = stretch_to_cell(
+            &df.pixels,
+            df.width as u32,
+            df.height as u32,
+            CELL_W,
+            CELL_H,
+        );
+        cells.push(cell);
+        placements.push(ThumbGridCell {
+            gop_index,
+            col: (gop_index as u32) % GRID_COLS,
+            row: (gop_index as u32) / GRID_COLS,
+        });
+        gop_index += 1;
+    }
+
+    if cells.is_empty() {
+        return Ok(None);
+    }
+
+    // Compose the contact-sheet grid.
+    let rows = (cells.len() as u32).div_ceil(GRID_COLS);
+    let grid_w = GRID_COLS * CELL_W;
+    let grid_h = rows * CELL_H;
+    let mut grid = vec![0u8; (grid_w * grid_h * 4) as usize];
+    for (i, cell) in cells.iter().enumerate() {
+        let col = (i as u32) % GRID_COLS;
+        let row = (i as u32) / GRID_COLS;
+        for y in 0..CELL_H {
+            let src = &cell[(y * CELL_W * 4) as usize..((y + 1) * CELL_W * 4) as usize];
+            let dst_off = ((row * CELL_H + y) * grid_w + col * CELL_W) as usize * 4;
+            grid[dst_off..dst_off + src.len()].copy_from_slice(src);
+        }
+    }
+
+    let avif =
+        encode_avif_bytes(&grid, grid_w, grid_h).map_err(|e| format!("AVIF grid encode: {e}"))?;
+    let data_url = format!("data:image/avif;base64,{}", STANDARD.encode(&avif));
+
+    Ok(Some(ReportThumbGrid {
+        data_url,
+        cols: GRID_COLS,
+        rows,
+        cell_w: CELL_W,
+        cell_h: CELL_H,
+        total_gops,
+        cells: placements,
+    }))
+}
+
+/// Stretch a flat RGBA buffer to `(cell_w, cell_h)` with nearest-
+/// neighbour sampling (pixel-art safe), matching the browse-card grids.
+fn stretch_to_cell(rgba: &[u8], width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u8> {
+    if cell_w == width && cell_h == height {
+        return rgba.to_vec();
+    }
+    if cell_w == 0 || cell_h == 0 || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; cell_w as usize * cell_h as usize * 4];
+    for y in 0..cell_h {
+        let src_y = (y * height) / cell_h;
+        for x in 0..cell_w {
+            let src_x = (x * width) / cell_w;
+            let src_idx = (src_y * width + src_x) as usize * 4;
+            let dst_idx = (y * cell_w + x) as usize * 4;
+            out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+        }
+    }
+    out
 }
 
 /// Decode `capture_points` (pre-formatted caption + frame index)

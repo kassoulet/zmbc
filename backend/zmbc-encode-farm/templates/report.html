@@ -1,5 +1,40 @@
 {% extends "base.html" %}
 {% block content %}
+{% macro gop_plot(sizes, frame_counts, thumbgrid, pixel_formats) -%}
+{%- if sizes -%}
+{%-   set max_sz = sizes|max -%}
+{%-   set tg_json = (thumbgrid or {})|tojson -%}
+{%-   set pfs = pixel_formats or [] -%}
+{%-   set PF_COLORS = {8: '#4a78c8', 15: '#c86ad0', 16: '#c8a04a', 24: '#4ac8c8', 32: '#9a6ae8'} -%}
+{%-   set PF_NAMES = {8: 'Pal8', 15: 'RGB555', 16: 'RGB565', 24: 'RGB888', 32: 'XRGB8888'} -%}
+{%-   set distinct_pfs = [] -%}
+{%-   for pf in pfs if pf not in distinct_pfs -%}{%- set _ = distinct_pfs.append(pf) -%}{%- endfor -%}
+<div class="gop-plot"
+     data-gop-sizes="{{ sizes|tojson|forceescape }}"
+     data-gop-frames="{{ (frame_counts or [])|tojson|forceescape }}"
+     data-thumbgrid="{{ tg_json|forceescape }}"
+     data-base-url="/lowres-stream/">
+  <div class="gop-bars">
+    {%- for sz in sizes %}
+    {%-   set pf = pfs[loop.index0] if loop.index0 < pfs|length else 0 -%}
+    <div class="gop-bar" data-gop="{{ loop.index0 }}" data-pf-name="{{ PF_NAMES.get(pf, 'pf 0x%02x' % pf) }}"
+         style="height: {{ (sz / max_sz * 100)|round(1) if max_sz else 2 }}%; background: {{ PF_COLORS.get(pf, '#4a78c8') }};"></div>
+    {%- endfor %}
+  </div>
+  {%- if distinct_pfs %}
+  <div class="gop-legend">
+    {%- for pf in distinct_pfs %}
+    <span class="gop-swatch" style="background: {{ PF_COLORS.get(pf, '#4a78c8') }};"></span>{{ PF_NAMES.get(pf, 'pf 0x%02x' % pf) }}
+    {%- endfor %}
+  </div>
+  {%- endif %}
+  <div class="gop-tooltip">
+    <div class="gop-thumb"></div>
+    <div class="gop-tip-label"></div>
+  </div>
+</div>
+{%- endif %}
+{%- endmacro %}
 <div id="main-content">
   <nav aria-label="breadcrumb" class="mb-3">
     <ol class="breadcrumb">
@@ -197,6 +232,16 @@
         </div>
       </div>
       {% endif %}
+
+      {% if g.gop_sizes %}
+      <div class="border-top px-3 py-2">
+        <div class="d-flex align-items-center gap-2 mb-1">
+          <span class="fw-semibold text-muted small">Per-GOP Size</span>
+          <span class="text-muted small">&#x1F441;&#xFE0F; hover a bar for its frame thumbnail</span>
+        </div>
+        {{ gop_plot(g.gop_sizes, g.gop_frame_counts, g.thumbgrid, g.gop_pixel_formats) }}
+      </div>
+      {% endif %}
     </div>
   </div>
   {% endfor %}
@@ -245,6 +290,7 @@
               <th>ZMBC</th>
               <th>&times;&darr;</th>
               <th>Time</th>
+              <th>GOP</th>
               <th>Status</th>
             </tr>
           </thead>
@@ -306,6 +352,13 @@
                   <small class="text-muted">{{ "%.1f"|format(f.zmbc_time_s) }}s</small>
                 {% else %}&mdash;{% endif %}
               </td>
+              <td style="min-width: 140px;">
+                {% if f.gop_sizes and not f.concat_group %}
+                  {{ gop_plot(f.gop_sizes, f.gop_frame_counts, f.thumbgrid, f.gop_pixel_formats) }}
+                {% elif f.concat_group %}
+                  <span class="text-info small">grouped</span>
+                {% else %}&mdash;{% endif %}
+              </td>
               <td>
                 {% if f.concat_group %}
                   {% if f.concat_group.zmbc_state == "completed" %}
@@ -317,7 +370,7 @@
                   {% else %}
                     <span class="badge bg-secondary">Concat</span>
                   {% endif %}
-                {% elif f.mkv_state == "completed" and f.zmbc_state == "completed" %}
+                {% elif f.zmbc_state == "completed" %}
                   <span class="badge bg-success">Done</span>
                 {% elif f.mkv_state == "failed" or f.zmbc_state == "failed" %}
                   <span class="badge bg-danger">Failed</span>
@@ -343,4 +396,118 @@
     <a href="/api/report" class="btn btn-outline-primary" target="_blank">View Raw JSON</a>
   </div>
 </div>
+
+<style>
+.gop-plot { position: relative; }
+.gop-bars {
+  display: flex; align-items: flex-end; gap: 1px;
+  height: 56px; overflow-x: auto; overflow-y: hidden;
+  padding-bottom: 1px;
+}
+.gop-bar {
+  flex: 1 1 0; min-width: 2px;
+  background: #4a78c8; /* palette blue = default/uniform, overridden per bar */
+  border-radius: 1px 1px 0 0;
+  cursor: pointer; transition: filter .12s ease;
+}
+.gop-bar:hover { filter: brightness(1.35); }
+.gop-legend {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px;
+  margin-top: 4px; font-size: .68rem; color: #666;
+  font-family: var(--bs-font-monospace);
+}
+.gop-swatch {
+  display: inline-block; width: 9px; height: 9px;
+  border-radius: 2px; margin-right: 3px;
+  border: 1px solid rgba(0,0,0,.15); vertical-align: baseline;
+}
+.gop-tooltip {
+  display: none; position: absolute; z-index: 60;
+  width: 184px; padding: 6px;
+  background: #212529; color: #fff;
+  border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.4);
+  pointer-events: none;
+}
+.gop-thumb {
+  margin: 0 auto; background-color: #000;
+  background-repeat: no-repeat;
+}
+.gop-tip-label {
+  margin-top: 4px; font-size: .72rem; text-align: center;
+  font-family: var(--bs-font-monospace);
+}
+</style>
+
+<script>
+(function () {
+  "use strict";
+  function fmtBytes(b) {
+    if (b >= 1048576) return (b / 1048576).toFixed(1) + " MB";
+    if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
+    return b + " B";
+  }
+  function initGopPlot(plot) {
+    var sizes, frames, tg, baseUrl;
+    try { sizes = JSON.parse(plot.dataset.gopSizes || "[]"); } catch (e) { sizes = []; }
+    try { frames = JSON.parse(plot.dataset.gopFrames || "[]"); } catch (e) { frames = []; }
+    try { tg = JSON.parse(plot.dataset.thumbgrid || "{}"); } catch (e) { tg = {}; }
+    baseUrl = plot.dataset.baseUrl || "";
+    if (!sizes.length) return;
+    var cellMap = {};
+    (tg.cells || []).forEach(function (c) {
+      if (c && c.gop_index !== undefined) cellMap[c.gop_index] = c;
+    });
+    var tooltip = plot.querySelector(".gop-tooltip");
+    var thumbEl = tooltip.querySelector(".gop-thumb");
+    var labelEl = tooltip.querySelector(".gop-tip-label");
+    // Embedded base64 grid (self-contained page) or external file fallback
+    // (legacy data). Note: ternary binds tighter than &&, so the fallback
+    // requires BOTH tg.url and baseUrl to build an external URL.
+    var gridUrl = tg.dataUrl || (tg.url && baseUrl ? baseUrl + tg.url : "");
+    var hasGrid = !!gridUrl && !!(tg.cols && tg.rows && tg.cellW && tg.cellH);
+    Array.prototype.forEach.call(plot.querySelectorAll(".gop-bar"), function (bar) {
+      bar.addEventListener("mouseenter", function () {
+        var i = parseInt(bar.dataset.gop, 10);
+        var parts = ["GOP " + i];
+        if (frames[i]) parts.push(frames[i] + " frames");
+        if (sizes[i] !== undefined) parts.push(fmtBytes(sizes[i]));
+        if (bar.dataset.pfName && bar.dataset.pfName !== "?") parts.push(bar.dataset.pfName);
+        labelEl.textContent = parts.join(" \u00b7 ");
+        var cell = cellMap[i];
+        if (hasGrid && cell && cell.col !== undefined && cell.row !== undefined) {
+          thumbEl.style.display = "block";
+          thumbEl.style.width = tg.cellW + "px";
+          thumbEl.style.height = tg.cellH + "px";
+          thumbEl.style.backgroundImage = "url('" + gridUrl + "')";
+          thumbEl.style.backgroundSize =
+            (tg.cols * tg.cellW) + "px " + (tg.rows * tg.cellH) + "px";
+          thumbEl.style.backgroundPosition =
+            (-cell.col * tg.cellW) + "px " + (-cell.row * tg.cellH) + "px";
+        } else {
+          thumbEl.style.display = "none";
+        }
+        tooltip.style.display = "block";
+        var r = bar.getBoundingClientRect();
+        var pr = plot.getBoundingClientRect();
+        var x = r.left - pr.left + r.width / 2 - tooltip.offsetWidth / 2;
+        var y = r.top - pr.top - tooltip.offsetHeight - 6;
+        if (y < 0) y = r.bottom - pr.top + 6;
+        tooltip.style.left = x + "px";
+        tooltip.style.top = y + "px";
+      });
+      bar.addEventListener("mouseleave", function () {
+        tooltip.style.display = "none";
+      });
+    });
+  }
+  function initAll() {
+    Array.prototype.forEach.call(document.querySelectorAll(".gop-plot"), initGopPlot);
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initAll);
+  } else {
+    initAll();
+  }
+})();
+</script>
 {% endblock %}

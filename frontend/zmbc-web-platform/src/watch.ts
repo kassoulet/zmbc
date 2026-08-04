@@ -329,8 +329,11 @@ class WatchApp {
       if (meta.group && typeof meta.group === "string") parts.push(meta.group);
       if (meta.platform && typeof meta.platform === "string") parts.push(meta.platform);
       if (meta.type && typeof meta.type === "string") parts.push(meta.type);
-      if (meta.description && typeof meta.description === "string") {
-        parts.push(meta.description);
+      // Competition + rank are the useful Pouët fields (description was
+      // dropped — it only duplicated `type`).
+      if (meta.compo && typeof meta.compo === "string") parts.push(meta.compo);
+      if (meta.ranked != null && /^\d+$/.test(String(meta.ranked))) {
+        parts.push(`rank #${meta.ranked}`);
       }
 
       if (parts.length > 0) {
@@ -599,6 +602,7 @@ class WatchApp {
         sampleRate: audio.sampleRate,
         channels: audio.channels,
         audioKey: `${audio.startFrame}:${audio.bytes.byteLength}:pcm`,
+        playbackFrame: this.currentFrame,
       });
     }
   }
@@ -612,6 +616,7 @@ class WatchApp {
       sampleRate: this.decoder.lastAudioSampleRate,
       channels: this.decoder.lastAudioChannels,
       audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:pcm`,
+      playbackFrame: this.currentFrame,
     });
   }
 

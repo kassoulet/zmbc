@@ -1,8 +1,12 @@
 import asyncio
+import base64
 import json as json_lib
 import os
 import re
+import shutil
 import signal
+import subprocess
+import tempfile
 import time
 import typing as t
 import urllib.parse
@@ -129,6 +133,11 @@ class Job:
             "duration_seconds": self.mkv_meta.get("duration_seconds") or self.zmbc_meta.get("duration_seconds"),
             "video_codec": self.mkv_meta.get("video_codec") or self.zmbc_meta.get("video_codec"),
             "audio_codec": self.mkv_meta.get("audio_codec") or self.zmbc_meta.get("audio_codec"),
+            # Per-GOP sizes + thumbgrid AVIF for the report plot
+            "gop_sizes": self.zmbc_meta.get("gop_sizes"),
+            "gop_frame_counts": self.zmbc_meta.get("gop_frame_counts"),
+            "gop_pixel_formats": self.zmbc_meta.get("gop_pixel_formats"),
+            "thumbgrid": self.zmbc_meta.get("thumbgrid"),
         }
 
 
@@ -150,6 +159,7 @@ class ConcatGroup:
     zmbc_output: Optional[str] = None
     zmbc_start_time: Optional[float] = None
     zmbc_finish_time: Optional[float] = None
+    zmbc_meta: dict = field(default_factory=dict)  # merged concat output meta (incl. gop/thumbgrid)
 
 
 @dataclass
@@ -173,6 +183,12 @@ class AppState:
         self.concat_groups: dict[str, ConcatGroup] = {}
         self.concat_queue: asyncio.Queue[str] = asyncio.Queue()
         self.concat_queued: set[str] = set()
+        # Outputs already run through the per-GOP report-data backfill
+        # (success or failure) — avoids hammering zmbc-inspect every pass.
+        self.gop_backfill_attempted: set[str] = set()
+        # Outputs currently being processed by either the encode-completion
+        # hook or the backfill loop — prevents duplicate zmbc-inspect runs.
+        self.gop_backfill_inflight: set[str] = set()
         self.mkv_queued: set[str] = set()
         self.zmbc_queued: set[str] = set()
         self.metadata_queued: set[str] = set()
@@ -347,12 +363,15 @@ class AppState:
             return "native"
         return None
 
-    def build_report(self, data_dir: str = "") -> dict:
+    def build_report(self, data_dir: str = "", for_api: bool = False) -> dict:
         """Build the full processing report from all jobs.
 
         Args:
             data_dir: Optional data directory path for extracting zoom info
                        from encoder log files.
+            for_api:  When True, drop the base64 `thumbgrid.dataUrl` payloads
+                       (they can be hundreds of KB each) so the raw JSON
+                       endpoint stays lean; the HTML page keeps them.
         """
         rows = []
         totals: dict = {
@@ -389,6 +408,12 @@ class AppState:
                         "zmbc_state": g.zmbc_state,
                         "member_count": len(g.member_files),
                     }
+                    # Member rows share the concat output's GOP/thumbgrid
+                    # data; the plot lives on the group card instead.
+                    row.pop("gop_sizes", None)
+                    row.pop("gop_frame_counts", None)
+                    row.pop("gop_pixel_formats", None)
+                    row.pop("thumbgrid", None)
                     break
             rows.append(row)
             if row["input_size"]:
@@ -427,6 +452,12 @@ class AppState:
                 job = self.jobs.get(m)
                 if job:
                     row = job.mixdown_meta()
+                    # Member files share the concat output's GOP/thumbgrid data;
+                    # that plot belongs on the group card, not per member.
+                    row.pop("gop_sizes", None)
+                    row.pop("gop_frame_counts", None)
+                    row.pop("gop_pixel_formats", None)
+                    row.pop("thumbgrid", None)
                     # Try to extract zoom info from ZMBC log
                     if data_dir:
                         zoom = self._extract_zoom_info(m, "zmbc", data_dir)
@@ -439,6 +470,16 @@ class AppState:
 
             output_size = None
             output_header = None
+            # Concat groups are rebuilt from the scan on restart, which does
+            # not restore zmbc_meta — fall back to a member job's shared
+            # concat meta so the per-GOP plot survives restarts.
+            group_meta = group.zmbc_meta
+            if not group_meta:
+                for _m in sorted(group.member_files):
+                    _mj = self.jobs.get(_m)
+                    if _mj and _mj.zmbc_meta:
+                        group_meta = _mj.zmbc_meta
+                        break
             if group.zmbc_output:
                 try:
                     output_size = Path(group.zmbc_output).stat().st_size
@@ -459,10 +500,15 @@ class AppState:
                 "compression_ratio": round(output_size / total_input, 4) if output_size and total_input else None,
                 "members": members,
                 "output_header": output_header or {},
+                # Per-GOP sizes + thumbgrid AVIF for the report plot
+                "gop_sizes": group_meta.get("gop_sizes"),
+                "gop_frame_counts": group_meta.get("gop_frame_counts"),
+                "gop_pixel_formats": group_meta.get("gop_pixel_formats"),
+                "thumbgrid": group_meta.get("thumbgrid"),
             }
             concat_sections.append(section)
 
-        return {
+        report = {
             "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "summary": self.get_summary(),
             "totals": {
@@ -473,6 +519,19 @@ class AppState:
             "files": rows,
             "concat_groups": concat_sections,
         }
+        if for_api:
+            # Replace (don't mutate) — the thumbgrid dicts are shared with
+            # the jobs' zmbc_meta, so an in-place pop would strip the base64
+            # from the HTML report rendered afterwards.
+            for _row in report.get("files") or []:
+                _tg = _row.get("thumbgrid")
+                if isinstance(_tg, dict):
+                    _row["thumbgrid"] = {k: v for k, v in _tg.items() if k != "dataUrl"}
+            for _g in report.get("concat_groups") or []:
+                _tg = _g.get("thumbgrid")
+                if isinstance(_tg, dict):
+                    _g["thumbgrid"] = {k: v for k, v in _tg.items() if k != "dataUrl"}
+        return report
 
     def _build_manifest_entry(self, url: str, title: str,
                                  header_info: dict, pouet_meta: dict,
@@ -482,7 +541,6 @@ class AppState:
         entry: dict = {
             "url": url,
             "title": title,
-            "description": pouet_meta.get("type", ""),
             "tags": [],
             "width": header_info.get("width"),
             "height": header_info.get("height"),
@@ -910,6 +968,151 @@ async def _stamp_zmbc_meta_chunk(zmbc_path: str, pouet_meta: dict) -> None:
         print(f"[farm] tags set skipped for {os.path.basename(zmbc_path)}: {exc}")
 
 
+def _aggregate_gop_sizes(records: list) -> tuple[list[int], list[int], list[int]]:
+    """Aggregate per-frame compressed sizes into per-GOP totals.
+
+    Each `is_keyframe` record starts a new GOP (index 0 is always a
+    keyframe). Returns parallel lists: per-GOP compressed bytes, per-GOP
+    frame counts, and per-GOP pixel-format byte (all records in a GOP
+    share the same `gop_pixel_format`; the last seen wins).
+    """
+    gop_sizes: list[int] = []
+    gop_frames: list[int] = []
+    gop_pfs: list[int] = []
+    cur_size = 0
+    cur_frames = 0
+    cur_pf = 0
+    for rec in records:
+        size = rec.get("compressed_size", 0)
+        if rec.get("is_keyframe") and cur_frames > 0:
+            # Boundary: flush the completed GOP (whose pixel format is the
+            # accumulated one, NOT the new keyframe's) before starting fresh.
+            gop_sizes.append(cur_size)
+            gop_frames.append(cur_frames)
+            gop_pfs.append(cur_pf)
+            cur_size = 0
+            cur_frames = 0
+        pf = rec.get("gop_pixel_format")
+        if pf is not None:
+            cur_pf = pf
+        cur_size += size
+        cur_frames += 1
+    if cur_frames > 0:
+        gop_sizes.append(cur_size)
+        gop_frames.append(cur_frames)
+        gop_pfs.append(cur_pf)
+    return gop_sizes, gop_frames, gop_pfs
+
+
+def _resolve_inspect_binary() -> str:
+    """Resolve the `zmbc-inspect` binary for the per-GOP report data.
+
+    Priority: `ZMBC_INSPECT` env override, then PATH lookup, then the
+    local release build dir (dev convenience). Falls back to the bare
+    command name so a failure surfaces gracefully in the caller.
+    """
+    exe = os.environ.get("ZMBC_INSPECT") or shutil.which("zmbc-inspect")
+    if exe:
+        return exe
+    dev_bin = Path.home() / "target" / "release" / "zmbc-inspect"
+    if dev_bin.is_file():
+        return str(dev_bin)
+    return "zmbc-inspect"
+
+
+def _collect_gop_report_data(zmbc_path: str) -> dict:
+    """Best-effort per-GOP stats + thumbgrid for a completed .zmbc output.
+
+    Runs `zmbc-inspect thumbgrid` to write `<stem>-thumbgrid.avif` +
+    `<stem>-thumbgrid.avif.layout.json` next to the output (the report
+    hover thumbnails), and `zmbc-inspect zmbc --json` to aggregate
+    per-GOP compressed sizes for the report plot.
+
+    Returns a dict with `gop_sizes`, `gop_frame_counts` and `thumbgrid`
+    (url + layout) — or `{}` on any failure so the report simply omits
+    the plot.
+    """
+    out = Path(zmbc_path)
+    result: dict = {}
+    try:
+        inspect_bin = _resolve_inspect_binary()
+        grid_avif = out.with_name(f"{out.stem}-thumbgrid.avif")
+
+        # ── b: render the thumbgrid AVIF + layout.json ────────
+        proc = subprocess.run(
+            [inspect_bin, "thumbgrid", zmbc_path,
+             "--output", str(grid_avif)],
+            capture_output=True, text=True, timeout=120,
+        )
+        layout_path = Path(str(grid_avif) + ".layout.json")
+        if proc.returncode == 0 and grid_avif.is_file() and layout_path.is_file():
+            try:
+                layout = json_lib.loads(layout_path.read_text())
+            except (json_lib.JSONDecodeError, OSError):
+                layout = {}
+            cells = []
+            for c in layout.get("cells") or []:
+                cells.append({
+                    "gop_index": c.get("gop_index"),
+                    "col": c.get("col"),
+                    "row": c.get("row"),
+                })
+            # b: embed the grid as base64 so the report page is
+            # self-contained (no /lowres-stream/ fetch needed for hovers).
+            # Sniff the magic bytes so the data-URL MIME stays correct even
+            # if the generator ever falls back to PNG output.
+            data_url = None
+            try:
+                raw = grid_avif.read_bytes()
+                if raw[:8] == b"\x89PNG\r\n\x1a\n":
+                    mime = "image/png"
+                else:
+                    mime = "image/avif"  # AVIF is a BMFF box (ftyp) — default
+                b64 = base64.b64encode(raw).decode("ascii")
+                data_url = f"data:{mime};base64,{b64}"
+            except OSError:
+                pass
+            result["thumbgrid"] = {
+                "url": f"{out.stem}-thumbgrid.avif",
+                "dataUrl": data_url,
+                "cols": layout.get("cols"),
+                "rows": layout.get("rows"),
+                "cellW": layout.get("cell_width"),
+                "cellH": layout.get("cell_height"),
+                "cells": cells,
+            }
+        else:
+            print(f"[farm] thumbgrid skipped for {out.name} (exit {proc.returncode})")
+
+        # ── Per-GOP sizes from the frame-size JSON report ──────────
+        tmp_report = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="zmbc-gop-", suffix=".json", delete=False
+            ) as tf:
+                tmp_report = tf.name
+            proc2 = subprocess.run(
+                [inspect_bin, "zmbc", zmbc_path, "--json", "-n", "0",
+                 "--output", tmp_report],
+                capture_output=True, text=True, timeout=120,
+            )
+            if proc2.returncode == 0 and os.path.getsize(tmp_report) > 0:
+                data = json_lib.loads(open(tmp_report).read())
+                sizes, frames, pfs = _aggregate_gop_sizes(data.get("records") or [])
+                result["gop_sizes"] = sizes
+                result["gop_frame_counts"] = frames
+                result["gop_pixel_formats"] = pfs
+        finally:
+            if tmp_report:
+                try:
+                    os.unlink(tmp_report)
+                except OSError:
+                    pass
+    except Exception as exc:
+        print(f"[farm] per-GOP report data skipped for {Path(zmbc_path).name}: {exc}")
+    return result
+
+
 def _parse_meta_basename(filename: str) -> tuple[Optional[str], Optional[str]]:
     """Given a meta filename like 'astral_001.meta.mkv.json', return ("astral_001.avi", "mkv")."""
     for stage in ("mkv", "zmbc"):
@@ -918,6 +1121,54 @@ def _parse_meta_basename(filename: str) -> tuple[Optional[str], Optional[str]]:
             stem = filename[: -len(suffix)]
             return (f"{stem}.avi", stage)
     return (None, None)
+
+
+async def gop_backfill_loop(state: AppState, config: dict) -> None:
+    """Best-effort backfill of per-GOP report data for completed ZMBC
+    outputs that predate the feature (or were imported later).
+
+    Runs `zmbc-inspect` (thumbgrid AVIF + per-GOP sizes) for at most one
+    file per pass so a cold-start backfill stays cheap, and marks outputs
+    as attempted so failures don't retry every pass.
+
+    This task is intentionally independent of the worker tasks managed by
+    the /api/restart handler (like scanner_loop): it is created once in
+    main() and must NOT be recreated by restart_workers.
+    """
+    while True:
+        outputs_dir = Path(config["data_dir"]) / "outputs" / "lowres-stream"
+        picked = None  # (kind, target, output_path)
+        for job in state.jobs.values():
+            if job.zmbc_state != "completed" or job.zmbc_meta.get("gop_sizes"):
+                continue
+            out = outputs_dir / job.filename.replace(".avi", ".zmbc")
+            if (out.is_file() and str(out) not in state.gop_backfill_attempted
+                    and str(out) not in state.gop_backfill_inflight):
+                picked = (job, out)
+                break
+        if picked is None:
+            for group in state.concat_groups.values():
+                if (group.zmbc_state == "completed"
+                        and not group.zmbc_meta.get("gop_sizes")
+                        and group.zmbc_output
+                        and str(group.zmbc_output) not in state.gop_backfill_attempted
+                        and str(group.zmbc_output) not in state.gop_backfill_inflight):
+                    picked = (group, Path(group.zmbc_output))
+                    break
+        if picked is None:
+            await asyncio.sleep(3)
+            continue
+        target, out = picked
+        state.gop_backfill_attempted.add(str(out))
+        state.gop_backfill_inflight.add(str(out))
+        try:
+            gop_data = await asyncio.to_thread(_collect_gop_report_data, str(out))
+        finally:
+            state.gop_backfill_inflight.discard(str(out))
+        if gop_data:
+            target.zmbc_meta.update(gop_data)
+            print(f"[farm] backfilled per-GOP report data for {out.name}")
+        await asyncio.sleep(1)
 
 
 async def scanner_loop(state: AppState, config: dict) -> None:
@@ -1206,6 +1457,19 @@ async def worker_loop(state: AppState, config: dict, worker_id: str, task_type: 
                                 # stamp Pouët const fields into the .zmbc META chunk.
                                 if job.meta_confirmed:
                                     await _stamp_zmbc_meta_chunk(str(out_path), job.meta_confirmed)
+                                # b: per-GOP sizes + thumbgrid AVIF for the report plot.
+                                # Guard with the shared in-flight set so the background
+                                # backfill loop doesn't duplicate this work.
+                                state.gop_backfill_inflight.add(str(out_path))
+                                try:
+                                    gop_data = await asyncio.to_thread(
+                                        _collect_gop_report_data, str(out_path)
+                                    )
+                                finally:
+                                    state.gop_backfill_inflight.discard(str(out_path))
+                                if gop_data:
+                                    meta.update(gop_data)
+                                    setattr(job, meta_attr, meta)
                                 break
                         except OSError:
                             pass
@@ -1420,6 +1684,24 @@ def _simplify_production(prod: dict) -> dict:
     except (ValueError, TypeError):
         vote_avg = 0
 
+    # Competition placement lives in `placings[]` (one entry per party where
+    # the production competed: party + compo_name + ranking). Top-level
+    # `rank` is the site-wide popularity rank, NOT the compo rank — reading
+    # it here is why compo/ranked were never filled.
+    placings = prod.get("placings") or []
+    placing = placings[0] if placings else {}
+    placing_party = placing.get("party") if isinstance(placing.get("party"), dict) else None
+    party_obj = placing_party if isinstance(placing_party, dict) else (
+        prod.get("party") if isinstance(prod.get("party"), dict) else None
+    )
+    placing_rank = placing.get("ranking")
+    if placing_rank is None:
+        placing_rank = prod.get("party_place")
+    try:
+        ranked = int(str(placing_rank)) if placing_rank is not None else None
+    except (ValueError, TypeError):
+        ranked = None
+
     return {
         "title": prod.get("name", ""),
         "pouet_id": int(prod["id"]) if str(prod.get("id", "0")).isdigit() else 0,
@@ -1432,9 +1714,9 @@ def _simplify_production(prod: dict) -> dict:
         "download": prod.get("download", ""),
         "vote_avg": vote_avg,
         "popularity": vote_avg,
-        "release_party": prod.get("party", {}).get("name") if isinstance(prod.get("party"), dict) else None,
-        "compo": prod.get("compo", {}).get("name") if isinstance(prod.get("compo"), dict) else None,
-        "ranked": prod.get("rank", None),
+        "release_party": party_obj.get("name") if party_obj else None,
+        "compo": placing.get("compo_name") or (prod.get("compo", {}).get("name") if isinstance(prod.get("compo"), dict) else None),
+        "ranked": ranked,
     }
 
 
@@ -1697,6 +1979,20 @@ async def concat_worker_loop(
                 if concat_meta.get("output_size") and total_input:
                     concat_meta["compression_ratio"] = round(concat_meta["output_size"] / total_input, 4)
 
+                # b: per-GOP sizes + thumbgrid AVIF for the report plot.
+                # Guard with the shared in-flight set so the background
+                # backfill loop doesn't duplicate this work.
+                state.gop_backfill_inflight.add(str(output_path))
+                try:
+                    gop_data = await asyncio.to_thread(
+                        _collect_gop_report_data, str(output_path)
+                    )
+                finally:
+                    state.gop_backfill_inflight.discard(str(output_path))
+                if gop_data:
+                    concat_meta.update(gop_data)
+                group.zmbc_meta = dict(concat_meta)
+
                 # Mark all member jobs as completed with metadata so dashboard/report show
                 # correct progress (individual ZMBC was skipped for them)
                 for m in group.member_files:
@@ -1882,7 +2178,9 @@ def create_app(state: AppState, config: dict) -> FastAPI:
 
     @app.get("/api/report")
     async def api_report():
-        return JSONResponse(state.build_report(data_dir=config["data_dir"]))
+        # for_api=True drops the embedded base64 thumbgrids (hundreds of KB
+        # each) — the HTML report page is where the hovers live.
+        return JSONResponse(state.build_report(data_dir=config["data_dir"], for_api=True))
 
     @app.get("/failed", response_class=HTMLResponse)
     async def failed_page(request: Request):
@@ -2499,6 +2797,7 @@ async def main():
     state = AppState()
 
     asyncio.create_task(scanner_loop(state, config))
+    asyncio.create_task(gop_backfill_loop(state, config))
     if config.get("mkv_enabled", True):
         for i in range(config["mkv_workers"]):
             wid = f"MKV-{i + 1}"

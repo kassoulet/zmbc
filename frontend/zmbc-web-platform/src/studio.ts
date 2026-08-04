@@ -28,7 +28,6 @@ import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
 /** Shape of a .meta.json sidecar file (subset of ManifestEntry + extras). */
 interface VideoMeta {
   title: string;
-  description?: string;
   tags?: string[];
   group?: string;
   platform?: string;
@@ -262,10 +261,6 @@ const TEMPLATE = `
             </div>
             <div class="studio-row">
               <div class="studio-field">
-                <label for="meta-description" class="studio-label">Description / Type</label>
-                <input type="text" id="meta-description" class="studio-input" placeholder="e.g. demo, 64k, intro" />
-              </div>
-              <div class="studio-field">
                 <label for="meta-type" class="studio-label">Category</label>
                 <select id="meta-type" class="studio-select">
                   <option value="">—</option>
@@ -495,7 +490,6 @@ function populateForm(): void {
   if (!m) return;
 
   setVal("meta-title", m.title || "");
-  setVal("meta-description", m.description || "");
   setVal("meta-type", m.type || "");
   setVal("meta-group", m.group || "");
   setVal("meta-platform", m.platform || "");
@@ -512,7 +506,6 @@ function readForm(): VideoMeta {
   if (!state.meta) state.meta = { title: "" };
   const m = state.meta;
   m.title = getVal("meta-title") || m.title;
-  m.description = getVal("meta-description") || undefined;
   m.type = getVal("meta-type") || undefined;
   m.group = getVal("meta-group") || undefined;
   m.platform = getVal("meta-platform") || undefined;
@@ -692,7 +685,6 @@ function applyPouetCandidate(candidate: PouetCandidate): void {
 
   const meta = state.meta || { title: "" };
   meta.title = m.title || meta.title;
-  meta.description = m.type || meta.description;
   meta.type = m.type || meta.type;
   meta.group = m.author || (m.groups?.[0]) || meta.group;
   meta.platform = m.platforms?.[0] || meta.platform;
@@ -719,6 +711,9 @@ function buildMetaPayload(): VideoMeta {
 
   // Merge with original header-derived fields (preserve read-only values from original)
   const payload: VideoMeta = { ...m };
+  // `description` was dropped from the schema — it only duplicated `type`.
+  // Strip any legacy value carried over from an old sidecar.
+  delete payload.description;
 
   // Carry over technical read-only fields from original sidecar
   if (state.originalMeta) {

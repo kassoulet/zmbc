@@ -574,6 +574,7 @@ export class Player {
         sampleRate: audio.sampleRate,
         channels: audio.channels,
         audioKey: `${audio.startFrame}:${audio.bytes.byteLength}:pcm`,
+        playbackFrame: this.currentFrame,
       });
     }
   }
@@ -587,6 +588,7 @@ export class Player {
       sampleRate: this.decoder.lastAudioSampleRate,
       channels: this.decoder.lastAudioChannels,
       audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:pcm`,
+      playbackFrame: this.currentFrame,
     });
   }
 

@@ -372,7 +372,7 @@ describe("timeline PCM scheduling", () => {
     expect(createdSources[1].start).toHaveBeenCalledWith(1, 0);
   });
 
-  it("starts a late GOP immediately with the elapsed PCM offset", () => {
+  it("starts a late GOP immediately without skipping content", () => {
     const p = new AudioPlayer();
     const gop = new Float32Array(2 * 96_000); // 2 seconds, stereo
     p.scheduleGop(new Uint8Array(gop.buffer), 0, timelineHeader, {
@@ -388,7 +388,66 @@ describe("timeline PCM scheduling", () => {
       audioKey: "gop-1",
     });
 
-    expect(createdSources[1].start).toHaveBeenCalledWith(1.25, 0.25);
+    // Starts at `now` (not in the past) with NO offset — the stalled content
+    // is not skipped; the epoch shift (below) keeps subsequent GOPs
+    // contiguous instead of cascading one gap per boundary.
+    expect(createdSources[1].start).toHaveBeenCalledWith(1.25, 0);
+  });
+
+  it("shifts the timeline epoch by the stall so the next GOP stays contiguous", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 96_000); // 2 seconds, stereo
+    const bytes = new Uint8Array(gop.buffer);
+    p.scheduleGop(bytes, 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    // GOP at media 1s arrives 250ms late → epoch advances by 0.25s.
+    audioCtx.currentTime = 1.25;
+    p.scheduleGop(bytes, 30, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-1",
+    });
+    // GOP at media 2s: without the epoch shift it would be scheduled at
+    // 2.0 (in the past relative to gop-1's 1.25 start) → another gap.
+    p.scheduleGop(bytes, 60, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-2",
+    });
+
+    // 2.25 = gop-1's 1.25 start + one GOP media span, not the raw 2.0.
+    expect(createdSources[2].start).toHaveBeenCalledWith(2.25, 0);
+  });
+
+  it("anchors a mid-GOP start at the playback frame without double-advancing", () => {
+    const p = new AudioPlayer();
+    // One GOP covers 30 frames = 1s of stereo audio at 48kHz.
+    const gop = new Float32Array(2 * 48_000);
+    const bytes = new Uint8Array(gop.buffer);
+    // Seek to frame 10: the buffer must start at the in-GOP offset (10/30s)
+    // with the timeline anchored to that frame's media time.
+    p.scheduleGop(bytes, 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+      playbackFrame: 10,
+    });
+    // Next GOP at frame 30 (media 1s): must land exactly where the current
+    // buffer ends — 0.6667s (1s span − 0.3333s offset), NOT 1.0s (which a
+    // double-advanced epoch would produce, leaving a 0.3333s gap).
+    p.scheduleGop(bytes, 30, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-1",
+    });
+
+    expect(createdSources[0].start.mock.calls[0][0]).toBe(0);
+    expect(createdSources[0].start.mock.calls[0][1]).toBeCloseTo(10 / 30, 4);
+    expect(createdSources[1].start.mock.calls[0][0]).toBeCloseTo(2 / 3, 4);
+    expect(createdSources[1].start.mock.calls[0][1]).toBe(0);
   });
 
   it("does not schedule a GOP twice and resets the timeline on seek", () => {

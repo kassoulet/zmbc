@@ -62,6 +62,7 @@ fn render_report_html_full_layout_round_trips() {
             caption: "0:00 (frame 0)".to_string(),
             png_base64: encode_png_base64(&[0u8; 4 * 4 * 4], 4, 4).unwrap(),
         }],
+        thumbgrid: None,
         generated_at: Some("2026-07-11T12:00:00Z".to_string()),
     };
 
@@ -547,7 +548,7 @@ fn render_per_gop_chart_svg_skips_zero_byte_gops() {
         zmbc_core::GopStat::new(10, 0, 0), // zero-byte → skipped
         zmbc_core::GopStat::new(10, 3_000, 500),
     ];
-    let svg = render_per_gop_chart_svg(&stats);
+    let svg = render_per_gop_chart_svg(&stats, None);
     let bar_count = svg.matches("class=\"chart-bar\"").count();
     assert_eq!(bar_count, 3, "only 3 actual bars, zero-byte GOPs skipped");
     assert!(svg.contains("<title>GOP 0 video:"), "first bar tooltip");
@@ -576,7 +577,7 @@ fn render_per_gop_chart_svg_skips_zero_byte_gops() {
 /// empty so it's safe to call unconditionally.
 #[test]
 fn render_per_gop_chart_svg_empty_when_no_gops() {
-    let svg = render_per_gop_chart_svg(&[]);
+    let svg = render_per_gop_chart_svg(&[], None);
     assert_eq!(svg, "");
 }
 
@@ -587,7 +588,7 @@ fn render_per_gop_chart_svg_empty_when_no_gops() {
 #[test]
 fn render_per_gop_chart_svg_handles_single_gop() {
     let stats = vec![zmbc_core::GopStat::new(100, 12_345, 2_500)];
-    let svg = render_per_gop_chart_svg(&stats);
+    let svg = render_per_gop_chart_svg(&stats, None);
     assert!(svg.contains("<svg"), "SVG wrapper");
     assert_eq!(svg.matches("class=\"chart-bar\"").count(), 1, "one bar");
     assert!(
@@ -612,7 +613,7 @@ fn render_per_gop_chart_svg_colors_bars_by_pixel_format_when_mixed() {
     stats[0].gop_pixel_format = PixelFormat::Pal8 as u8;
     stats[1].gop_pixel_format = PixelFormat::Rgb565 as u8;
     stats[2].gop_pixel_format = PixelFormat::Xrgb8888 as u8;
-    let svg = render_per_gop_chart_svg(&stats);
+    let svg = render_per_gop_chart_svg(&stats, None);
     // Per-format bar classes present.
     assert!(
         svg.contains("class=\"chart-bar chart-bar-pf-pal8\""),
@@ -659,7 +660,7 @@ fn render_per_gop_chart_svg_single_color_when_uniform_format() {
     let mut stats = vec![GopStat::new(10, 1_000, 500), GopStat::new(10, 2_000, 500)];
     stats[0].gop_pixel_format = PixelFormat::Rgb565 as u8;
     stats[1].gop_pixel_format = PixelFormat::Rgb565 as u8;
-    let svg = render_per_gop_chart_svg(&stats);
+    let svg = render_per_gop_chart_svg(&stats, None);
     assert_eq!(
         svg.matches("class=\"chart-bar\"").count(),
         2,
@@ -675,7 +676,7 @@ fn render_per_gop_chart_svg_single_color_when_uniform_format() {
     );
     // Unknown formats (0) are treated as uniform too.
     let unknown = vec![GopStat::new(10, 1_000, 500)];
-    let svg2 = render_per_gop_chart_svg(&unknown);
+    let svg2 = render_per_gop_chart_svg(&unknown, None);
     assert_eq!(svg2.matches("class=\"chart-bar\"").count(), 1);
     assert!(
         !svg2.contains("chart-bar-pf-"),
@@ -697,7 +698,7 @@ fn render_per_gop_chart_svg_unknown_gop_in_multi_pf_stays_single_class() {
     // GOP 0 carries a format; GOP 1 is unknown (0) → multi-pf is true
     // (one distinct format), but the unknown bar must keep one class.
     stats[0].gop_pixel_format = PixelFormat::Rgb565 as u8;
-    let svg = render_per_gop_chart_svg(&stats);
+    let svg = render_per_gop_chart_svg(&stats, None);
     assert!(
         svg.contains("class=\"chart-bar\""),
         "plain class present for unknown-format GOP"
@@ -731,7 +732,7 @@ fn render_per_gop_chart_svg_colors_bars_by_resolution_when_multi_res() {
     stats[1].gop_height = 400;
     stats[2].gop_width = 320; // same as GOP 0 → same class
     stats[2].gop_height = 200;
-    let svg = render_per_gop_chart_svg(&stats);
+    let svg = render_per_gop_chart_svg(&stats, None);
     // Per-resolution bar classes, indexed by first-seen order.
     assert!(
         svg.contains("class=\"chart-bar chart-bar-res-0\""),
@@ -789,7 +790,7 @@ fn render_per_gop_chart_svg_colors_bars_by_variant_when_multi_res_and_multi_pf()
     stats[2].gop_pixel_format = PixelFormat::Rgb565 as u8;
     stats[2].gop_width = 320;
     stats[2].gop_height = 200;
-    let svg = render_per_gop_chart_svg(&stats);
+    let svg = render_per_gop_chart_svg(&stats, None);
     // Per-variant classes, first-seen order: (Pal8,320x200)=var-0,
     // (Pal8,640x400)=var-1, (Rgb565,320x200)=var-2.
     assert!(
@@ -840,7 +841,7 @@ fn render_per_gop_chart_svg_single_color_when_uniform_resolution() {
     stats[0].gop_height = 200;
     stats[1].gop_width = 320;
     stats[1].gop_height = 200;
-    let svg = render_per_gop_chart_svg(&stats);
+    let svg = render_per_gop_chart_svg(&stats, None);
     assert_eq!(
         svg.matches("class=\"chart-bar\"").count(),
         2,
@@ -856,7 +857,7 @@ fn render_per_gop_chart_svg_single_color_when_uniform_resolution() {
     );
     // Unknown dims (0×0, synthetic stats) are treated as uniform too.
     let unknown = vec![GopStat::new(10, 1_000, 500)];
-    let svg2 = render_per_gop_chart_svg(&unknown);
+    let svg2 = render_per_gop_chart_svg(&unknown, None);
     assert_eq!(svg2.matches("class=\"chart-bar\"").count(), 1);
     assert!(
         !svg2.contains("chart-bar-res-"),
@@ -887,7 +888,7 @@ fn render_per_gop_chart_svg_unknown_gop_in_multi_res_stays_single_class() {
     stats[1].gop_width = 640;
     stats[1].gop_height = 400;
     // GOP 2 keeps (0,0) — unknown dims.
-    let svg = render_per_gop_chart_svg(&stats);
+    let svg = render_per_gop_chart_svg(&stats, None);
     // Known-dims GOPs get resolution classes…
     assert!(
         svg.contains("class=\"chart-bar chart-bar-res-0\""),
@@ -928,7 +929,7 @@ fn render_per_gop_chart_svg_cycles_palette_beyond_eight_resolutions() {
         g.gop_height = 100;
         stats.push(g);
     }
-    let svg = render_per_gop_chart_svg(&stats);
+    let svg = render_per_gop_chart_svg(&stats, None);
     // The 9th bar (index 8) cycles back to the first palette color's class.
     assert!(
         svg.contains("class=\"chart-bar chart-bar-res-0\""),
@@ -1370,6 +1371,224 @@ fn make_full_layout_ctx() -> ReportContext {
             mean_gop_bytes: 28_000,
         },
         snapshots: vec![],
+        thumbgrid: None,
         generated_at: Some("2026-07-11T12:00:00Z".to_string()),
     }
+}
+// ── b thumbgrid tests ──────────────────────────────────────────────
+
+/// Build a real 2-GOP chunked .zmbc fixture (vertical gradient keyframes
+/// so the downscale path is exercised), mirroring the inspect-side fixture.
+fn build_two_gop_fixture() -> Vec<u8> {
+    use zmbc_core::{
+        chunk::write_chunk, Framerate, GopAudioStream, GopBlock, HeaderFlags, ZmbzEncoder,
+        ZIDX_SENTINEL,
+    };
+    let width: u16 = 16;
+    let height: u16 = 16;
+    let pixel_format = PixelFormat::Rgb565;
+    let compression = CompressionType::Zlib;
+    let frames_per_gop: u16 = 4;
+
+    let header = zmbc_core::ZmbcHeader {
+        width,
+        height,
+        pixel_format,
+        compression,
+        audio_codec: zmbc_core::AudioCodec::None,
+        audio_channels: 0,
+        audio_sample_rate: 0,
+        audio_bits_per_sample: 0,
+        framerate: Framerate { num: 60, den: 1 },
+        frame_count: 2 * frames_per_gop as u32,
+        flags: HeaderFlags::FOOTER_PRESENT,
+        display_aspect_ratio: zmbc_core::PAR_SQUARE,
+    };
+
+    let mut header_buf = Vec::new();
+    header.write(&mut header_buf).unwrap();
+    let header_content = header_buf[4..].to_vec();
+
+    let mut buf = Vec::new();
+    write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
+
+    let mut encoder = ZmbzEncoder::new(width, height, pixel_format, compression);
+    let mut gop_sizes: Vec<u32> = Vec::new();
+    for gop_idx in 0..2u8 {
+        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(frames_per_gop as usize);
+        for _ in 0..frames_per_gop {
+            let mut frame = Vec::with_capacity(width as usize * height as usize * 2);
+            for y in 0..height {
+                let c: u16 = (y << 11) | ((gop_idx as u16) << 5) | 0x1F;
+                let bytes = c.to_le_bytes();
+                for _ in 0..width {
+                    frame.extend_from_slice(&bytes);
+                }
+            }
+            frames.push(frame);
+        }
+        let slices: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
+        let video = encoder.encode_gop_atomic_video(&slices, None).unwrap();
+        let block = GopBlock::with_audio(
+            frames_per_gop,
+            video,
+            GopAudioStream::default(),
+            width,
+            height,
+            0xFF,
+        );
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).unwrap();
+        let chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + block_bytes.len()) as u32;
+        write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
+        gop_sizes.push(chunk_size);
+    }
+
+    let mut zidx_content = Vec::new();
+    for &size in &gop_sizes {
+        zidx_content.extend_from_slice(&size.to_le_bytes());
+    }
+    zidx_content.extend_from_slice(&ZIDX_SENTINEL);
+    write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+    buf
+}
+
+#[test]
+fn build_thumbgrid_produces_avif_grid_with_cell_layout() {
+    let bytes = build_two_gop_fixture();
+    let dir = std::env::temp_dir();
+    let src = dir.join("zmbc-report-thumbgrid-src.zmbc");
+    std::fs::write(&src, &bytes).unwrap();
+
+    let tg = super::build::build_thumbgrid(&src)
+        .expect("thumbgrid build should succeed")
+        .expect("2-GOP fixture must produce a grid");
+    assert!(
+        tg.data_url.starts_with("data:image/avif;base64,"),
+        "{}",
+        &tg.data_url[..40.min(tg.data_url.len())]
+    );
+    // Base64 payload decodes to a real AVIF (ftyp).
+    let b64 = tg.data_url.split(',').nth(1).unwrap();
+    let raw = STANDARD.decode(b64).unwrap();
+    assert!(
+        raw.windows(4).any(|w| w == b"avif"),
+        "output should be AVIF"
+    );
+    assert_eq!(tg.total_gops, 2);
+    assert_eq!(tg.cells.len(), 2);
+    assert_eq!(tg.cells[0].gop_index, 0);
+    assert_eq!(tg.cells[1].gop_index, 1);
+    assert_eq!((tg.cells[0].col, tg.cells[0].row), (0, 0));
+    assert_eq!((tg.cells[1].col, tg.cells[1].row), (1, 0));
+    assert!(tg.cols >= 2 && tg.rows >= 1);
+    assert!(tg.cell_w > 0 && tg.cell_h > 0);
+
+    std::fs::remove_file(&src).ok();
+}
+
+#[test]
+fn build_thumbgrid_returns_none_for_gopless_file() {
+    // Header-only file: no GOP blocks → Ok(None).
+    use zmbc_core::{chunk::write_chunk, Framerate, HeaderFlags, ZmbcHeader, ZIDX_SENTINEL};
+    let header = ZmbcHeader {
+        width: 16,
+        height: 16,
+        pixel_format: PixelFormat::Rgb565,
+        compression: CompressionType::Zlib,
+        audio_codec: zmbc_core::AudioCodec::None,
+        audio_channels: 0,
+        audio_sample_rate: 0,
+        audio_bits_per_sample: 0,
+        framerate: Framerate { num: 60, den: 1 },
+        frame_count: 0,
+        flags: HeaderFlags::FOOTER_PRESENT,
+        display_aspect_ratio: zmbc_core::PAR_SQUARE,
+    };
+    let mut header_buf = Vec::new();
+    header.write(&mut header_buf).unwrap();
+    let mut buf = Vec::new();
+    write_chunk(&mut buf, b"ZMBC", &header_buf[4..]).unwrap();
+    write_chunk(&mut buf, b"ZIDX", &ZIDX_SENTINEL).unwrap();
+
+    let dir = std::env::temp_dir();
+    let src = dir.join("zmbc-report-thumbgrid-empty.zmbc");
+    std::fs::write(&src, &buf).unwrap();
+
+    let tg = super::build::build_thumbgrid(&src).unwrap();
+    assert!(tg.is_none(), "gopless file must yield Ok(None)");
+
+    std::fs::remove_file(&src).ok();
+}
+
+#[test]
+fn chart_embeds_thumbgrid_hover_dom() {
+    // A chart rendered WITH a thumbgrid must carry data-gop attrs, the
+    // JSON layout script, and the tooltip DOM; without one it must not.
+    let stats = vec![
+        zmbc_core::GopStat {
+            frame_count: 4,
+            video_compressed_bytes: 100,
+            audio_compressed_bytes: 0,
+            avg_frame_size_bytes: 25.0,
+            gop_framerate_num: 60,
+            gop_framerate_den: 1,
+            gop_audio_sample_rate: 0,
+            gop_width: 16,
+            gop_height: 16,
+            gop_pixel_format: 0x10,
+        },
+        zmbc_core::GopStat {
+            frame_count: 4,
+            video_compressed_bytes: 200,
+            audio_compressed_bytes: 0,
+            avg_frame_size_bytes: 50.0,
+            gop_framerate_num: 60,
+            gop_framerate_den: 1,
+            gop_audio_sample_rate: 0,
+            gop_width: 16,
+            gop_height: 16,
+            gop_pixel_format: 0x10,
+        },
+    ];
+    let tg = super::types::ReportThumbGrid {
+        data_url: "data:image/avif;base64,QUJD".to_string(),
+        cols: 8,
+        rows: 1,
+        cell_w: 160,
+        cell_h: 120,
+        total_gops: 2,
+        cells: vec![
+            super::types::ThumbGridCell {
+                gop_index: 0,
+                col: 0,
+                row: 0,
+            },
+            super::types::ThumbGridCell {
+                gop_index: 1,
+                col: 1,
+                row: 0,
+            },
+        ],
+    };
+
+    let with = render_per_gop_chart_svg(&stats, Some(&tg));
+    assert!(with.contains("data-gop=\"0\""), "bars must carry data-gop");
+    assert!(
+        with.contains("gop-thumbgrid-json"),
+        "JSON layout must be embedded"
+    );
+    assert!(with.contains("QUJD"), "base64 data URL must be embedded");
+    assert!(with.contains("gop-thumb-tooltip"), "tooltip DOM must exist");
+    assert!(with.contains("gop-chart-wrap"), "chart wrapper must exist");
+
+    let without = render_per_gop_chart_svg(&stats, None);
+    assert!(
+        !without.contains("gop-thumbgrid-json"),
+        "no JSON without thumbgrid"
+    );
+    assert!(
+        !without.contains("gop-thumb-tooltip"),
+        "no tooltip without thumbgrid"
+    );
 }

@@ -57,13 +57,17 @@ pub fn render_report_html(ctx: &ReportContext) -> String {
     out.push_str(&render_input_section(&ctx.input));
     out.push_str(&render_output_section(&ctx.output));
     if !ctx.output.per_gop_stats.is_empty() {
-        out.push_str(&render_per_gop_section(&ctx.output.per_gop_stats));
+        out.push_str(&render_per_gop_section(
+            &ctx.output.per_gop_stats,
+            ctx.thumbgrid.as_ref(),
+        ));
     }
     out.push_str(&render_conversion_section(&ctx.conversion));
     if !ctx.snapshots.is_empty() {
         out.push_str(&render_captures_section(&ctx.snapshots));
     }
 
+    out.push_str(GOP_HOVER_JS);
     out.push_str("</body></html>\n");
     out
 }
@@ -407,7 +411,10 @@ fn render_space_breakdown(
 /// audio bytes, mean/min/max/stddev frame size), the inline SVG
 /// stacked-bar chart ([`render_per_gop_chart_svg`]), and a full
 /// per-GOP detail table (no cap on number of rows).
-fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
+fn render_per_gop_section(
+    per_gop_stats: &[zmbc_core::GopStat],
+    thumbgrid: Option<&ReportThumbGrid>,
+) -> String {
     let mut out = String::new();
     out.push_str("<h2 id=\"per-gop\">Per-GOP size</h2>\n");
     out.push_str("<p class=\"legend\">Per-GOP video size divided by the GOP's frame count, derived from each GopBlock lead-in. The trailing GOP often has a different frame count than the rest, so the per-GOP lead-in read is used (NOT the wrong ceiling-div derivation <code>declared_frames / entries.len()</code>).</p>\n");
@@ -515,10 +522,26 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
         ChartColoring::Variant => "▊ video (bar color = GOP variant — pixel format × resolution)",
         ChartColoring::Uniform => "▊ video",
     };
+    // b: hover-thumbnail note — the embedded thumbgrid shows the
+    // GOP's keyframe over its bar when present.
+    let hover_note = if let Some(tg) = thumbgrid {
+        let capped = if tg.cells.len() < tg.total_gops {
+            format!(
+                " (grid capped at {} of {} GOPs)",
+                tg.cells.len(),
+                tg.total_gops
+            )
+        } else {
+            String::new()
+        };
+        format!("; hover a video bar for its GOP keyframe thumbnail{capped}")
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "<p class=\"legend\">Stacked columns: <span style=\"color:#4a78c8\">{video_legend}</span> + <span style=\"color:#3d9e6a\">▊ audio</span> = GOP payload total (Y-axis auto-scaled in B/KiB/MiB). Dashed red line = mean of total across all GOPs. Hover a segment for exact byte counts.</p>\n"
+        "<p class=\"legend\">Stacked columns: <span style=\"color:#4a78c8\">{video_legend}</span> + <span style=\"color:#3d9e6a\">▊ audio</span> = GOP payload total (Y-axis auto-scaled in B/KiB/MiB). Dashed red line = mean of total across all GOPs. Hover a segment for exact byte counts{hover_note}.</p>\n"
     ));
-    out.push_str(&render_per_gop_chart_svg(per_gop_stats));
+    out.push_str(&render_per_gop_chart_svg(per_gop_stats, thumbgrid));
 
     // ── Per-GOP detail table: ALL GOPs visible (no 50-row cap) ────────────
     // The 50-row cap was dropped because the encode-time invariants we
@@ -594,7 +617,10 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
 /// or `audio_compressed_bytes == 0`) are skipped — they're invisible
 /// anyway, and emitting them would clutter the SVG with zero-height
 /// rectangles that confuse the hover-tooltip cursor state.
-pub(crate) fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> String {
+pub(crate) fn render_per_gop_chart_svg(
+    per_gop_stats: &[zmbc_core::GopStat],
+    thumbgrid: Option<&ReportThumbGrid>,
+) -> String {
     let n = per_gop_stats.len();
     if n == 0 {
         return String::new();
@@ -642,6 +668,9 @@ pub(crate) fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> 
     let inner_offset = (bar_w - inner_w) / 2.0;
 
     let mut out = String::new();
+    // b: wrap the chart so the JS hover-tooltip (keyframe thumbnail
+    // from the embedded thumbgrid) can position itself relative to it.
+    out.push_str("<div class=\"gop-chart-wrap\">\n");
     out.push_str(&format!(
         "<svg viewBox=\"0 0 {VW} {VH}\" xmlns=\"http://www.w3.org/2000/svg\" \
          class=\"gop-chart\" preserveAspectRatio=\"xMidYMid meet\" \
@@ -693,7 +722,7 @@ pub(crate) fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> 
                 chart_bar_class_and_tag(coloring, g, &distinct_res, &distinct_variants);
             out.push_str(&format!(
                 "<rect x=\"{bar_x:.2}\" y=\"{v_y:.2}\" width=\"{inner_w:.2}\" \
-                 height=\"{v_h:.2}\" class=\"{bar_class}\">\
+                 height=\"{v_h:.2}\" class=\"{bar_class}\" data-gop=\"{i}\">\
                  <title>GOP {i} video{variant_tag}: {v} ({v_human})</title></rect>\n",
                 v_human = format_bytes_short(v)
             ));
@@ -753,6 +782,43 @@ pub(crate) fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> 
     }
 
     out.push_str("</svg>\n");
+
+    // b: embed the thumbgrid layout (incl. base64 AVIF data URL) as
+    // JSON for the hover JS, plus the tooltip DOM it drives. Base64 and
+    // JSON never contain `</script`, so the script block is safe.
+    match thumbgrid {
+        Some(tg) => {
+            let cells: Vec<serde_json::Value> = tg
+                .cells
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "gop_index": c.gop_index,
+                        "col": c.col,
+                        "row": c.row,
+                    })
+                })
+                .collect();
+            let layout = serde_json::json!({
+                "dataUrl": tg.data_url,
+                "cols": tg.cols,
+                "rows": tg.rows,
+                "cellW": tg.cell_w,
+                "cellH": tg.cell_h,
+                "cells": cells,
+            });
+            out.push_str(&format!(
+                "<script type=\"application/json\" class=\"gop-thumbgrid-json\">{}</script>\n",
+                layout
+            ));
+            out.push_str(
+                "<div class=\"gop-thumb-tooltip\"><div class=\"gop-thumb-cell\"></div>\n  \
+                 <div class=\"gop-thumb-label\"></div></div>\n",
+            );
+        }
+        None => {}
+    }
+    out.push_str("</div>\n");
 
     // /§6.34: variant legend — only emitted when the file actually
     // mixes formats and/or resolutions (uniform/unknown files keep the
@@ -1209,6 +1275,68 @@ pub(crate) fn display_dimensions(width: u16, height: u16, par: u8) -> (u32, u32,
 
 // ── CSS (inline so the report is fully self-contained) ─────────────────────
 
+/// b: inline JS wiring the per-GOP chart hovers to the embedded
+/// thumbgrid (self-contained — no external scripts). Each `.gop-chart-wrap`
+/// carries a `<script type="application/json" class="gop-thumbgrid-json">`
+/// with the grid layout + base64 AVIF data URL; hovering a video bar shows
+/// its GOP keyframe cell via CSS background-position.
+const GOP_HOVER_JS: &str = r#"<script>
+(function () {
+  "use strict";
+  function initChart(wrap) {
+    var jsonEl = wrap.querySelector(".gop-thumbgrid-json");
+    var tooltip = wrap.querySelector(".gop-thumb-tooltip");
+    if (!jsonEl || !tooltip) return;
+    var tg;
+    try { tg = JSON.parse(jsonEl.textContent); } catch (e) { return; }
+    var cellMap = {};
+    (tg.cells || []).forEach(function (c) { cellMap[c.gop_index] = c; });
+    var thumb = tooltip.querySelector(".gop-thumb-cell");
+    var label = tooltip.querySelector(".gop-thumb-label");
+    var hasGrid = !!(tg.dataUrl && tg.cols && tg.rows && tg.cellW && tg.cellH);
+    Array.prototype.forEach.call(wrap.querySelectorAll("rect[data-gop]"), function (rect) {
+      rect.addEventListener("mouseenter", function () {
+        var i = parseInt(rect.getAttribute("data-gop"), 10);
+        label.textContent = "GOP " + i;
+        var cell = cellMap[i];
+        if (hasGrid && cell && cell.col !== undefined && cell.row !== undefined) {
+          thumb.style.display = "block";
+          thumb.style.width = tg.cellW + "px";
+          thumb.style.height = tg.cellH + "px";
+          thumb.style.backgroundImage = "url('" + tg.dataUrl + "')";
+          thumb.style.backgroundSize =
+            (tg.cols * tg.cellW) + "px " + (tg.rows * tg.cellH) + "px";
+          thumb.style.backgroundPosition =
+            (-cell.col * tg.cellW) + "px " + (-cell.row * tg.cellH) + "px";
+        } else {
+          thumb.style.display = "none";
+        }
+        tooltip.style.display = "block";
+        var r = rect.getBoundingClientRect();
+        var p = wrap.getBoundingClientRect();
+        var x = r.left - p.left + r.width / 2 - tooltip.offsetWidth / 2;
+        var y = r.top - p.top - tooltip.offsetHeight - 6;
+        if (y < 0) y = r.bottom - p.top + 6;
+        tooltip.style.left = x + "px";
+        tooltip.style.top = y + "px";
+      });
+      rect.addEventListener("mouseleave", function () {
+        tooltip.style.display = "none";
+      });
+    });
+  }
+  function initAll() {
+    Array.prototype.forEach.call(document.querySelectorAll(".gop-chart-wrap"), initChart);
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initAll);
+  } else {
+    initAll();
+  }
+})();
+</script>
+"#;
+
 const STYLE: &str = r#"<style>
 :root { color-scheme: light dark; }
 body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1160px; padding: 0 1rem;
@@ -1293,6 +1421,25 @@ code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; font-fam
 .chart-mean { stroke: #d44; }
 .chart-mean-label { font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
                     font-size: 10px; fill: #d44; }
+/* b: hover-thumbnail tooltip over the per-GOP chart. */
+.gop-chart-wrap { position: relative; }
+.gop-thumb-tooltip {
+  display: none; position: absolute; z-index: 50;
+  padding: 6px; background: #16181d; color: #fff;
+  border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.4);
+  pointer-events: none; min-width: 120px;
+}
+.gop-thumb-cell {
+  margin: 0 auto; background-color: #000;
+  background-repeat: no-repeat;
+}
+.gop-thumb-label {
+  margin-top: 4px; font-size: .75rem; text-align: center;
+  font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: light) {
+  .gop-thumb-tooltip { background: #2b3038; }
+}
 @media (prefers-color-scheme: dark) {
   body { background: #16181d; color: #e8e8e8; }
   table.gop-table th { color: #aaa; background: #2224; }

@@ -338,6 +338,13 @@ export function simplifyProduction(prod: any, id: number): PouetCandidateMeta {
   const rawVote = prod.voteavg ?? 0;
   const voteAvg = typeof rawVote === "number" ? rawVote : parseFloat(rawVote) || 0;
 
+  // Competition placement lives in `placings[]` (one entry per party where
+  // the production competed: party + compo_name + ranking). Top-level `rank`
+  // is the site-wide popularity rank, NOT the compo rank — reading it here
+  // is why compo/ranked were never filled.
+  const placings = Array.isArray(prod.placings) ? prod.placings : [];
+  const placing = placings[0] ?? {};
+
   return {
     title: prod.name || "",
     pouet_id: id,
@@ -346,10 +353,21 @@ export function simplifyProduction(prod: any, id: number): PouetCandidateMeta {
     groups,
     author: groups[0] || null,
     platforms,
-    release_party: prod?.party?.name || null,
-    compo: prod?.compo?.name || null,
-    ranked: prod?.rank ?? null,
+    release_party: placing?.party?.name ?? prod?.party?.name ?? null,
+    compo: placing?.compo_name ?? prod?.compo?.name ?? prod?.compo_name ?? null,
+    ranked: toRank(placing?.ranking ?? prod?.party_place),
     vote_avg: voteAvg,
     popularity: voteAvg,
   };
+}
+
+/** Coerce a Pouët compo rank (string or number, e.g. "3" or 3) to a
+ *  number, or null when absent/invalid. Never falls back to the top-level
+ *  popularity `rank`. */
+function toRank(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    return parseInt(value, 10);
+  }
+  return null;
 }

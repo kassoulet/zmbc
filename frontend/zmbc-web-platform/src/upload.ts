@@ -435,10 +435,6 @@ const TEMPLATE = `
                 </div>
                 <div class="studio-row">
                   <div class="studio-field">
-                    <label for="meta-description" class="studio-label">Description / Type</label>
-                    <input type="text" id="meta-description" class="studio-input" placeholder="e.g. demo, 64k, intro" />
-                  </div>
-                  <div class="studio-field">
                     <label for="meta-type" class="studio-label">Category</label>
                     <select id="meta-type" class="studio-select">
                       <option value="">—</option>
@@ -1592,7 +1588,6 @@ function applyUploadPouet(candidate: PouetCandidate): void {
   };
 
   setVal("meta-title", m.title || getVal("meta-title"));
-  setVal("meta-description", m.type || getVal("meta-description"));
   setVal("meta-type", m.type || getVal("meta-type"));
   setVal("meta-group", m.author || (m.groups?.[0]) || getVal("meta-group"));
   setVal("meta-platform", m.platforms?.[0] || getVal("meta-platform"));
@@ -1642,9 +1637,6 @@ function buildMetaPayload(): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     title: getVal("meta-title") || state.file?.name?.replace(/\.(zmbc|avi)$/i, "") || "Untitled",
   };
-
-  const desc = getVal("meta-description");
-  if (desc) payload.description = desc;
 
   const group = getVal("meta-group");
   if (group) payload.group = group;

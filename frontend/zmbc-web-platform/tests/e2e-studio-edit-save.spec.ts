@@ -254,9 +254,6 @@ test.describe("studio → edit → save E2E", () => {
     // Title
     await titleInput.fill("My Edited Production");
 
-    // Description / Type
-    await page.locator("#meta-description").fill("demo");
-
     // Category dropdown
     await page.locator("#meta-type").selectOption("demo");
 

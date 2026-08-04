@@ -21,7 +21,7 @@
  * duplicated byte-for-byte in zmbc-web-platform/src/player.ts and
  * zmbc-web-platform/src/watch.ts).
  */
-import { audioTimelineSeconds } from "./audio-sync";
+import { audioTimelineSeconds, gopAudioOffset } from "./audio-sync";
 import type { HeaderInfo } from "./decoder";
 
 export class AudioPlayer {
@@ -282,16 +282,29 @@ export class AudioPlayer {
    * Unlike `play()`, this never waits until the GOP becomes the active video
    * queue. The caller may provide the GOP as soon as decode-ahead finishes;
    * adjacent GOPs then use the exact rational media timestamp and can start
-   * sample-contiguously. If a buffer arrives late, it starts immediately at
-   * the corresponding PCM offset rather than creating an additional silence
-   * interval. This path is intentionally PCM-only: legacy compressed audio
-   * retains the asynchronous browser-decoder fallback in `play()`.
+   * sample-contiguously. If a buffer arrives late (fetch/decode stall), it
+   * starts immediately at the current playback position — no content is
+   * skipped — and the timeline epoch is advanced by the stall so subsequent
+   * GOPs remain sample-contiguous after it (the video is equally stalled at
+   * the GOP boundary, so A/V alignment is preserved and the gap is a single
+   * stall rather than one at every boundary). This path is intentionally
+   * PCM-only: legacy compressed audio retains the asynchronous browser-
+   * decoder fallback in `play()`.
    */
   scheduleGop(
     audioBytes: Uint8Array,
     startFrame: number,
     header: HeaderInfo,
-    opts: { sampleRate: number; channels: number; audioKey?: string },
+    opts: {
+      sampleRate: number;
+      channels: number;
+      audioKey?: string;
+      /** Frame playback should resume from. Only consulted when anchoring
+       *  the timeline (first schedule after load/seek) so a mid-GOP start
+       *  plays from the current frame's offset inside the GOP instead of
+       *  the GOP's first sample. Ignored for already-anchored GOPs. */
+      playbackFrame?: number;
+    },
   ): void {
     if (audioBytes.length === 0 || opts.channels < 1 || opts.channels > 2 ||
         opts.sampleRate <= 0 || !Number.isFinite(opts.sampleRate) ||
@@ -319,16 +332,36 @@ export class AudioPlayer {
     }
 
     const mediaStart = audioTimelineSeconds(startFrame, header);
+    // Anchor the timeline on the first schedule after load/seek. When the
+    // caller starts mid-GOP (e.g. a seek), align the buffer to the current
+    // frame's offset inside the GOP instead of the GOP's first sample. A seek
+    // near the end of a GOP can push the anchor offset past this buffer's
+    // end — return without touching the epoch so the next (containing) GOP
+    // anchors the timeline instead.
+    let offset = 0;
     if (this._audioEpochTime === null) {
-      this._audioEpochTime = ctx.currentTime - mediaStart;
+      let anchorMedia = mediaStart;
+      if (opts.playbackFrame !== undefined && opts.playbackFrame > startFrame) {
+        offset = gopAudioOffset(opts.playbackFrame, startFrame, header);
+        anchorMedia = audioTimelineSeconds(opts.playbackFrame, header);
+      }
+      if (offset >= buffer.duration) return;
+      this._audioEpochTime = ctx.currentTime - anchorMedia;
     }
     const scheduledAt = this._audioEpochTime + mediaStart;
     const lateBy = Math.max(0, ctx.currentTime - scheduledAt);
-    // A late callback must not try to start in the past. Starting now with
-    // the elapsed media offset preserves continuity without inserting a gap.
+    // A late callback must not try to start in the past, and must not skip
+    // content or leave a silent hole: start now at the playback offset and
+    // shift the epoch forward by the stall so the timeline stays continuous
+    // (the video is equally stalled at the GOP boundary, so alignment holds).
+    // When the anchor started mid-GOP (offset > 0) the buffer deliberately
+    // begins at `now` and the next GOP must land where the current buffer
+    // ends — shifting the epoch here would double-advance the timeline and
+    // leave a gap of `offset` seconds before the next GOP.
     const when = Math.max(ctx.currentTime, scheduledAt);
-    const offset = Math.min(lateBy, buffer.duration);
-    if (offset >= buffer.duration) return;
+    if (lateBy > 0 && offset === 0) {
+      this._audioEpochTime += lateBy;
+    }
 
     const src = ctx.createBufferSource();
     src.buffer = buffer;

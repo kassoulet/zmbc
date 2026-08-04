@@ -150,6 +150,36 @@ pub struct Snapshot {
     pub png_base64: String,
 }
 
+/// Placement of one GOP's thumbnail cell inside the grid.
+#[derive(Debug, Clone)]
+pub struct ThumbGridCell {
+    /// GOP index (0-based, in file order) this cell shows.
+    pub gop_index: usize,
+    /// Column (0-based) in the grid.
+    pub col: u32,
+    /// Row (0-based) in the grid.
+    pub row: u32,
+}
+
+/// Per-GOP thumbnail sheet embedded in the report (hover thumbnails for
+/// the per-GOP chart). One keyframe per GOP, stretched to a fixed cell,
+/// packed into a single AVIF grid, base64-embedded as a data URL so the
+/// report stays self-contained. `None` in the report when generation
+/// fails or the file has no GOPs.
+#[derive(Debug, Clone)]
+pub struct ReportThumbGrid {
+    /// `data:image/avif;base64,...` of the full contact-sheet grid.
+    pub data_url: String,
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_w: u32,
+    pub cell_h: u32,
+    /// Total GOP count in the source — lets the report say when the
+    /// grid is a capped preview rather than the full set.
+    pub total_gops: usize,
+    pub cells: Vec<ThumbGridCell>,
+}
+
 /// Full report context assembled by the encoder pipeline.
 #[derive(Debug, Clone)]
 pub struct ReportContext {
@@ -157,6 +187,9 @@ pub struct ReportContext {
     pub output: OutputStats,
     pub conversion: ConversionStats,
     pub snapshots: Vec<Snapshot>,
+    /// Per-GOP thumbnail sheet for chart hovers. `None` when the grid
+    /// couldn't be produced (report still renders, hover shows sizes only).
+    pub thumbgrid: Option<ReportThumbGrid>,
     /// Wall-clock time the report was generated, formatted as
     /// RFC 3339 (`chrono` not used to keep the dependency footprint
     /// minimal). `None` when the host's clock can't be read.
