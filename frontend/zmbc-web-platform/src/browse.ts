@@ -496,8 +496,11 @@ export function renderBrowse(container: HTMLElement): void {
       bindFilters(grid);
       applyFilters(grid);
     })
-    .catch((err) => {
-      grid.innerHTML = renderError(err);
+    .catch(() => {
+      // The catalog manifest (and thus every card) is unreachable — take
+      // over the whole view with a friendly offline page instead of a
+      // cryptic inline error. Retry re-runs renderBrowse.
+      renderOfflinePage(container);
     });
 }
 
@@ -1184,11 +1187,49 @@ function renderEmpty(): string {
   `;
 }
 
-function renderError(err: Error): string {
-  return `
-    <div class="empty error">
-      <p>Could not load collection.</p>
-      <p class="error-detail">${escapeHtml(err.message)}</p>
+/**
+ * Full-page "catalog offline" state — shown when the catalog manifest
+ * can't be reached. Mirrors the about page's big 3D logo treatment
+ * (`.about-logo-3d` + glow ring), a friendly "we will be back soon"
+ * message, and a retry button that re-runs renderBrowse. The browse
+ * header nav stays available so the user can still roam the app.
+ */
+function renderOfflinePage(container: HTMLElement): void {
+  container.innerHTML = `
+    <div class="offline-page">
+      <header class="browse-header">
+        <div class="browse-header-top">
+          <h1>
+            <span class="logo-3d">lowres</span>
+            <span class="logo-sub">.stream</span>
+          </h1>
+          <nav class="browse-nav">
+            <a href="#/player" class="nav-link">▶ Player</a>
+            <a href="#/encode" class="nav-link">⚡ Encode</a>
+            ${isStudioEnabled() ? `<a href="#/studio" class="nav-link">✏️ Studio</a>` : ""}
+            ${isUploadEnabled() ? `<a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>` : ""}
+            <a href="#/about" class="nav-link">ℹ️ About</a>
+          </nav>
+        </div>
+      </header>
+
+      <div class="offline-hero">
+        <div class="about-logo-wrapper">
+          <div class="about-logo-glow"></div>
+          <span class="about-logo-3d">lowres</span>
+        </div>
+        <p class="offline-title">Catalog offline</p>
+        <p class="offline-subtitle">
+          We will be back soon — the catalog couldn't be reached.
+          Please try again in a moment.
+        </p>
+        <button id="offline-retry" class="about-btn-primary offline-retry"
+                aria-label="Retry loading the catalog">↻ Retry</button>
+      </div>
     </div>
   `;
+
+  container.querySelector("#offline-retry")?.addEventListener("click", () => {
+    renderBrowse(container);
+  });
 }

@@ -4,7 +4,8 @@
 //! 1. `<out>-thumbgrid.avif` — per-GOP keyframe AVIF contact sheet
 //! 2. `<out>-thumbgrid.avif.layout.json` — grid layout + per-cell GOP
 //!    provenance + the source framerate (the slider contract)
-//! 3. `<out>.thumb.avif` — card thumbnail (first keyframe)
+//! 3. `<out>.thumb.avif` — card thumbnail (first keyframe, fixed
+//!    4:3 poster — asserted to decode at exactly 320×240)
 //! 4. `thumbnail_frame=0` stamped into the `.zmbc` META chunk
 //!
 //! Skips cleanly when `ffmpeg` / `ffprobe` are not on PATH.
@@ -130,6 +131,54 @@ fn assert_avif(path: &Path) {
     );
 }
 
+/// Probe the decoded dimensions of an image file (AVIF/PNG/…) via
+/// `ffprobe -show_entries stream=width,height`. Returns `None` when
+/// ffprobe cannot decode it (bad file / unsupported codec).
+fn probe_image_dims(path: &Path) -> Option<(u32, u32)> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.trim().split(',');
+    let w: u32 = parts.next()?.trim().parse().ok()?;
+    let h: u32 = parts.next()?.trim().parse().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// the card poster is a fixed 4:3 320×240 stretch (not the old
+/// aspect-preserving max-edge downscale), so it always fills the
+/// browse-card box. Assert the `<stem>.thumb.avif` decodes at exactly
+/// 320×240.
+fn assert_card_poster_is_320x240(path: &Path) {
+    assert_avif(path);
+    let Some((w, h)) = probe_image_dims(path) else {
+        panic!("ffprobe could not decode card poster: {}", path.display());
+    };
+    assert_eq!(
+        (w, h),
+        (320, 240),
+        "card poster {} must be exactly 320×240; got {w}x{h}",
+        path.display()
+    );
+}
+
 /// Encode a clip with `--thumbgrid` through the real binary and assert
 /// every mandatory artifact lands next to the `.zmbc`.
 #[test]
@@ -209,8 +258,8 @@ fn e2e_thumbgrid_generates_all_artifacts() {
     assert_eq!(layout["cell_width"], 160);
     assert_eq!(layout["cell_height"], 120);
 
-    // 3. Card thumbnail.
-    assert_avif(&card);
+    // 3. Card thumbnail — fixed 4:3 poster, exactly 320×240.
+    assert_card_poster_is_320x240(&card);
 
     // 4. thumbnail_frame=0 stamped into the META chunk.
     let tags = Command::new(bin)
@@ -278,7 +327,9 @@ fn e2e_thumbgrid_folder_output_derives_per_input_grid() {
     assert!(out_dir
         .join("folder_clip-thumbgrid.avif.layout.json")
         .is_file());
-    assert_avif(&out_dir.join("folder_clip.thumb.avif"));
+    // the card poster is a fixed 4:3 320×240 stretch in folder
+    // mode too.
+    assert_card_poster_is_320x240(&out_dir.join("folder_clip.thumb.avif"));
 
     eprintln!(
         "[e2e-thumbgrid] PASS: folder output derived per-input grid + layout + card in {}",

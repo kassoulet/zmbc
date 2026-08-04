@@ -5181,6 +5181,59 @@ html.colour-rainbow {
   box-shadow: 0 4px 16px rgba(212, 148, 58, 0.2);
 }
 
+/* ── Catalog offline page ────────────────────────────────────────────
+   Full-page takeover shown when the catalog manifest can't be reached.
+   Reuses the about page's big 3D logo (.about-logo-3d / glow wrapper)
+   so the offline state feels like part of the brand, not a crash. */
+
+.offline-page {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.offline-hero {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 48px 24px 96px;
+  text-align: center;
+}
+
+.offline-title {
+  margin-top: 40px;
+  font-family: var(--font-pixel);
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: 3px;
+  color: #f5f5f5;
+  text-transform: uppercase;
+  position: relative;
+  z-index: 1;
+}
+
+.offline-subtitle {
+  margin-top: 14px;
+  font-size: 14px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  letter-spacing: 1px;
+  line-height: 1.6;
+  max-width: 420px;
+  position: relative;
+  z-index: 1;
+}
+
+.offline-retry {
+  margin-top: 36px;
+  border: none;
+  cursor: pointer;
+  position: relative;
+  z-index: 1;
+}
+
 .about-footer {
   text-align: center;
   font-size: 11px;

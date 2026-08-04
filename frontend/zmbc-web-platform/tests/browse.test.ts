@@ -131,12 +131,32 @@ describe("empty state", () => {
     expect(c.querySelector(".card")).toBeNull();
   });
 
-  it("falls back to empty state when loadManifest rejects", async () => {
+  it("shows the catalog offline page when loadManifest rejects", async () => {
     loadManifest.mockRejectedValue(new Error("Network error"));
     const c = makeContainer();
     renderBrowse(c);
     await flush();
-    expect(c.querySelector("#grid")!.querySelector(".empty")).not.toBeNull();
+    const page = c.querySelector(".offline-page");
+    expect(page).not.toBeNull();
+    // Big about-style logo + friendly message + retry button.
+    expect(page!.querySelector(".about-logo-3d")?.textContent).toBe("lowres");
+    expect(page!.querySelector(".offline-title")?.textContent).toContain("Catalog offline");
+    expect(page!.querySelector("#offline-retry")).not.toBeNull();
+  });
+
+  it("re-renders the browse view when the retry button is clicked", async () => {
+    loadManifest.mockRejectedValueOnce(new Error("Network error"));
+    loadManifest.mockResolvedValueOnce({ version: 1, entries: [] });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    expect(c.querySelector(".offline-page")).not.toBeNull();
+
+    (c.querySelector("#offline-retry") as HTMLButtonElement).click();
+    await flush(4);
+    expect(c.querySelector(".offline-page")).toBeNull();
+    expect(c.querySelector("#grid")).not.toBeNull();
+    expect(c.querySelector("#grid")!.textContent).toContain("Your collection is empty");
   });
 });
 
