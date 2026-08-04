@@ -10,6 +10,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { AudioPlayer } from "zmbc-web-player-shared/audio";
+import type { HeaderInfo } from "zmbc-web-player-shared/decoder";
 
 // ── Mock Web Audio API types ───────────────────────────────────────────
 
@@ -331,6 +332,77 @@ describe("GOP change (different audio bytes)", () => {
 // ═══════════════════════════════════════════════════════════════════════
 // AudioContext suspended
 // ═══════════════════════════════════════════════════════════════════════
+
+const timelineHeader: HeaderInfo = {
+  width: 320,
+  height: 200,
+  framerate_num: 30,
+  framerate_den: 1,
+  pixel_format: 0x20,
+  compression: 1,
+  audio_codec: 3,
+  audio_channels: 2,
+  audio_sample_rate: 48_000,
+  audio_bits_per_sample: 0,
+  flags: 0,
+  frame_count: 120,
+  display_aspect_ratio: 0,
+};
+
+describe("timeline PCM scheduling", () => {
+  it("schedules adjacent GOPs at one absolute media timeline", () => {
+    const p = new AudioPlayer();
+    const gop0 = new Float32Array(2 * 48); // 1 ms, stereo
+    const gop1 = new Float32Array(2 * 48);
+
+    p.scheduleGop(new Uint8Array(gop0.buffer), 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    p.scheduleGop(new Uint8Array(gop1.buffer), 30, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-1",
+    });
+
+    expect(createdSources).toHaveLength(2);
+    expect(createdSources[0].start).toHaveBeenCalledWith(0, 0);
+    // 30 video frames at 30fps = exactly one second on the media timeline.
+    expect(createdSources[1].start).toHaveBeenCalledWith(1, 0);
+  });
+
+  it("starts a late GOP immediately with the elapsed PCM offset", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 96_000); // 2 seconds, stereo
+    p.scheduleGop(new Uint8Array(gop.buffer), 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    // The GOP's media start is 1s; make the callback arrive 250ms late.
+    audioCtx.currentTime = 1.25;
+    p.scheduleGop(new Uint8Array(gop.buffer), 30, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-1",
+    });
+
+    expect(createdSources[1].start).toHaveBeenCalledWith(1.25, 0.25);
+  });
+
+  it("does not schedule a GOP twice and resets the timeline on seek", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 48);
+    const bytes = new Uint8Array(gop.buffer);
+    p.scheduleGop(bytes, 0, timelineHeader, { sampleRate: 48_000, channels: 2, audioKey: "gop" });
+    p.scheduleGop(bytes, 0, timelineHeader, { sampleRate: 48_000, channels: 2, audioKey: "gop" });
+    expect(createdSources).toHaveLength(1);
+    p.resetTimeline();
+    p.scheduleGop(bytes, 0, timelineHeader, { sampleRate: 48_000, channels: 2, audioKey: "gop-after-seek" });
+    expect(createdSources).toHaveLength(2);
+  });
+});
 
 describe("direct PCM playback", () => {
   it("creates an AudioBuffer directly without calling decodeAudioData", async () => {

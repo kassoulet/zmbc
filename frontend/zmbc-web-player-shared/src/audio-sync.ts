@@ -12,6 +12,19 @@
  */
 import type { HeaderInfo } from "./decoder";
 
+/** Absolute media-time position, in seconds, of a video frame boundary.
+ *
+ * This is the same floor-based rational timing used by the Rust encoder and
+ * decoder. Keeping it here lets Web Audio schedule GOP sources against one
+ * shared clock instead of accumulating rounded per-GOP durations. */
+export function audioTimelineSeconds(frame: number, header: HeaderInfo): number {
+  if (header.audio_sample_rate === 0 || header.framerate_num === 0) return 0;
+  const samples = Math.floor(
+    (header.audio_sample_rate * header.framerate_den * frame) / header.framerate_num,
+  );
+  return samples / header.audio_sample_rate;
+}
+
 export function gopAudioOffset(
   frame: number,
   gopStart: number,

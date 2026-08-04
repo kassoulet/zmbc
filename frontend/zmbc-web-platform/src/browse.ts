@@ -1073,9 +1073,15 @@ function cardInnerHtml(
       }</span>`
     : "";
 
-  // Group attribution.
-  const groupHtml = me.group
-    ? `<span class="card-group">by ${escapeHtml(me.group)}</span>`
+  // Group attribution. New catalogs may provide every credited group in
+  // `groups`; retain the legacy singular `group` fallback for older manifests.
+  const groups = Array.from(new Set(
+    (me.groups?.length ? me.groups : me.group ? [me.group] : [])
+      .filter((group): group is string => typeof group === "string" && group.trim().length > 0)
+      .map((group) => group.trim()),
+  ));
+  const groupHtml = groups.length
+    ? `<span class="card-group">by ${groups.map((group) => escapeHtml(group)).join(", ")}</span>`
     : "";
 
   return `

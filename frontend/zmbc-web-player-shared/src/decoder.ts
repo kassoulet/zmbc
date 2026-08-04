@@ -816,6 +816,19 @@ export class Decoder {
     number,
     { resolve: (v: any) => void; reject: (e: Error) => void }
   >();
+  /** Monotonic decode-generation fence. A seek/load increments it so a
+   * straggling background decode cannot publish audio into the new timeline. */
+  private _audioGeneration = 0;
+  /** Called as soon as a decoded direct-PCM GOP is available, including
+   * background decode-ahead results. Players use this to place audio on the
+   * Web Audio timeline before the GOP becomes the active video queue. */
+  private _onAudioReady: ((audio: {
+    bytes: Uint8Array;
+    startFrame: number;
+    sampleRate: number;
+    channels: number;
+    generation: number;
+  }) => void) | null = null;
   /** Cached values from the worker (replaces direct `stateful.*` reads). */
   private _workerState: {
     bpp: number;
@@ -1034,6 +1047,44 @@ export class Decoder {
     }
   }
 
+  /** Register a callback for direct-PCM GOPs as soon as decoding makes them
+   * available. The callback is intentionally limited to WASM-decoded PCM;
+   * compressed legacy audio still follows the existing `play()` path. */
+  /** Current decode generation. Player callbacks can compare their
+   * generation token with this value to reject stale pre-seek results. */
+  get audioGeneration(): number {
+    return this._audioGeneration;
+  }
+
+  setAudioReadyCallback(
+    callback: ((audio: {
+      bytes: Uint8Array;
+      startFrame: number;
+      sampleRate: number;
+      channels: number;
+      generation: number;
+    }) => void) | null,
+  ): void {
+    this._onAudioReady = callback;
+  }
+
+  private _notifyAudioReady(
+    bytes: Uint8Array | null,
+    startFrame: number,
+    isPcm: boolean,
+    sampleRate: number,
+    channels: number,
+  ): void {
+    if (!isPcm || !bytes || bytes.length === 0 || !this._onAudioReady) return;
+    this._onAudioReady({
+      bytes: new Uint8Array(bytes),
+      startFrame,
+      sampleRate,
+      channels,
+      generation: this._audioGeneration,
+    });
+  }
+
   /**
    * Release WASM-side resources held by this decoder.
    *
@@ -1070,6 +1121,7 @@ export class Decoder {
     this._backgroundDecodePromise?.catch(() => {});
     this._backgroundDecodePromise = null;
     this._backgroundDecodeIndex = -1;
+    this._onAudioReady = null;
   }
 
   /**
@@ -1220,6 +1272,7 @@ export class Decoder {
 
   /** Load from an ArrayBuffer (e.g., FileReader). */
   async loadFromArrayBuffer(buf: ArrayBuffer): Promise<HeaderInfo> {
+    this._audioGeneration++;
     this.buffer = buf;
     this._currentFrame = -1;
     this._totalDecodedBlocks = 0;
@@ -1303,6 +1356,13 @@ export class Decoder {
         this._workerState.lastGopWidth = resp.lastGopWidth;
         this._workerState.lastGopHeight = resp.lastGopHeight;
       }
+      this._notifyAudioReady(
+        this._lastAudio,
+        this._lastAudioStartFrame,
+        this._lastAudioPcm,
+        this._lastAudioSampleRate,
+        this._lastAudioChannels,
+      );
       this._currentFrame = index;
       return resp.pixels;
     }
@@ -1325,6 +1385,13 @@ export class Decoder {
       this._lastAudioPcm = this.stateful.last_audio_pcm === true;
       this._lastAudioSampleRate = this.stateful.last_audio_sample_rate as number;
       this._lastAudioChannels = this.stateful.last_audio_channels as number;
+      this._notifyAudioReady(
+        this._lastAudio,
+        this.stateful.last_audio_start_frame as number,
+        this._lastAudioPcm,
+        this._lastAudioSampleRate,
+        this._lastAudioChannels,
+      );
       this._currentFrame = index;
       return result;
     }
@@ -1764,6 +1831,7 @@ export class Decoder {
    *  Uses `_prefetchBlockIndex` (not `_currentBlockIndex`) because the
    *  pre-fetch is for the NEXT block, one ahead of the current one. */
   private async _decodeNextBlockInBackground(): Promise<void> {
+    const generation = this._audioGeneration;
     const targetIdx = this._prefetchBlockIndex;
     if (targetIdx < 0 || targetIdx >= this.remote!.indexEntries.length) return;
 
@@ -1791,7 +1859,7 @@ export class Decoder {
       // The decode itself is async (worker round-trip / WASM decode), and
       // `_ensurePrefetchPipeline` may have launched a newer background decode
       // without awaiting this one — so re-check once more before installing.
-      if (!this._isImmediateNextBlock(targetIdx)) return;
+      if (!this._isImmediateNextBlock(targetIdx) || generation !== this._audioGeneration) return;
 
       const allPixels = result.allPixels;
 
@@ -1805,6 +1873,14 @@ export class Decoder {
       this._nextQueueAudioSampleRate = result.lastAudioSampleRate;
       this._nextQueueAudioChannels = result.lastAudioChannels;
       this._nextQueueAudioStartFrame = this._cumulativeFrameCount;
+      if (generation !== this._audioGeneration) return;
+      this._notifyAudioReady(
+        result.lastAudio,
+        this._nextQueueAudioStartFrame,
+        result.lastAudioPcm,
+        result.lastAudioSampleRate,
+        result.lastAudioChannels,
+      );
       this._nextQueueGopWidth = result.lastGopWidth;
       this._nextQueueGopHeight = result.lastGopHeight;
 
@@ -1952,6 +2028,13 @@ export class Decoder {
     this._lastAudioSampleRate = lastAudioSampleRate;
     this._lastAudioChannels = lastAudioChannels;
     this._lastAudioStartFrame = this._cumulativeFrameCount;
+    this._notifyAudioReady(
+      this._lastAudio,
+      this._lastAudioStartFrame,
+      lastAudioPcm,
+      lastAudioSampleRate,
+      lastAudioChannels,
+    );
     // Pixels start after the 8-byte header + audio bytes.
     const pixelOffset = 8 + audioLen;
     const payload = allPixels.subarray(pixelOffset);
@@ -2016,6 +2099,7 @@ export class Decoder {
   }
 
   private resetStreamingState(): void {
+    this._audioGeneration++;
     this._frameQueue = [];
     this._queueStartFrame = -1;
     this._currentBlockIndex = -1;

@@ -87,6 +87,20 @@
           "audioCodec": {
             "type": "integer",
             "description": "Audio codec byte as stored in the ZMBC header."
+          },
+          "group": {
+            "type": "string",
+            "description": "Primary Demoscene group / production team."
+          },
+          "groups": {
+            "type": "array",
+            "description": "All Demoscene groups credited on the production.",
+            "items": { "type": "string" }
+          },
+          "pouet_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Pouët production ID."
           }
         }
       }

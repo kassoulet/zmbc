@@ -14,6 +14,7 @@ import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
 import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
+import { loadManifest } from "./manifest";
 import { generateThumbnailGrid, getGridCell, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
 import { markWatched } from "zmbc-web-player-shared/user-preferences";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
@@ -21,6 +22,16 @@ import { isCrtEnabled, isStudioEnabled } from "./features";
 
 /** How many decode-time samples to keep for the rolling FPS estimate. */
 const TIMING_WINDOW = 120;
+
+/** Accept the numeric/string forms used by sidecars and catalog JSON. */
+function normalizePouetId(value: unknown): number {
+  const id = typeof value === "number"
+    ? value
+    : typeof value === "string" && /^\d+$/.test(value)
+      ? Number(value)
+      : 0;
+  return Number.isSafeInteger(id) && id > 0 ? id : 0;
+}
 
 export function renderWatch(container: HTMLElement, url: string): void {
   const rawName = url.split("/").pop() || url;
@@ -39,11 +50,12 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
         <span class="watch-title" id="watch-title" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
         <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
+        <a id="watch-pouet" class="pouet-link-header" href="#" target="_blank" rel="noopener noreferrer" hidden title="Open this production on Pouët">📝 Pouët</a>
         ${isStudioEnabled() ? `<a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata">✏️ Edit</a>` : ""}
         <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
       </header>
-      <div class="viewport" id="viewport">
-        <canvas id="canvas"></canvas>
+      <div class="viewport" id="viewport">          <canvas id="canvas" tabindex="0" role="button" aria-label="Play video"></canvas>
+
       </div>
       <div class="controls">
         <button id="play" class="control-btn" title="Play/Pause (Space)" aria-label="Play video">▶ Play</button>
@@ -112,6 +124,15 @@ class WatchApp {
   private animId = 0;
   private header: HeaderInfo | null = null;
   private audio = new AudioPlayer();
+  /** PCM GOPs decoded while paused. They are retained until playback starts
+   * so decode-ahead cannot silently discard the next boundary's audio. */
+  private _audioGeneration = -1;
+  private _pendingPcmAudio = new Map<number, {
+    bytes: Uint8Array;
+    startFrame: number;
+    sampleRate: number;
+    channels: number;
+  }>();
   /** Guards against concurrent `showFrame` calls during playback.
    *  Since `showFrame` awaits network + WASM decode, multiple
    *  `requestAnimationFrame` callbacks can fire during a single
@@ -137,6 +158,17 @@ class WatchApp {
 
   /** Bound handlers so `destroy()` can detach the window/document listeners. */
   private readonly _onResize = (): void => this.renderer.resize();
+  /** Browsers may suspend Web Audio while a tab is backgrounded. Never pause
+   * the player on blur/hidden; resume the context when the page is usable
+   * again so losing window focus cannot become an implicit pause command. */
+  private readonly _onWindowFocus = (): void => {
+    if (this.playing) this.audio.resume();
+  };
+  private readonly _onVisibilityChange = (): void => {
+    if (document.visibilityState === "visible" && this.playing) {
+      this.audio.resume();
+    }
+  };
   private readonly _onKeydown = (e: KeyboardEvent): void => {
     switch (e.key) {
       case " ":
@@ -189,6 +221,12 @@ class WatchApp {
   ) {
     this.hasWorker = hasWorker ?? false;
     this.container = container;
+    this.decoder.setAudioReadyCallback((audio) => {
+      if (audio.generation !== this.decoder.audioGeneration) return;
+      this._audioGeneration = audio.generation;
+      this._pendingPcmAudio.set(audio.startFrame, audio);
+      if (this.playing) this.drainPendingPcmAudio();
+    });
   }
 
   /** Details overlay visible? */
@@ -197,6 +235,7 @@ class WatchApp {
   async init(): Promise<void> {
     await this.decoder.initWasm();
     this.header = await this.decoder.loadStreaming(this.url);
+    this._audioGeneration = this.decoder.audioGeneration;
     // Pin viewport to the header's max dimensions so multi-res files
     // don't cause the canvas to resize between GOPs of different sizes.
     this.renderer.setViewport(this.header.width, this.header.height);
@@ -229,22 +268,57 @@ class WatchApp {
   /** Fetch the .meta.json sidecar and update the header with metadata. */
   private async _loadSidecar(): Promise<void> {
     try {
-      // Derive .meta.json URL from the .zmbc URL
+      // Derive .meta.json URL from the .zmbc URL when possible. Direct
+      // watch URLs without the conventional suffix can still resolve their
+      // Pouët metadata from the catalog.
       const metaUrl = this.url.replace(/\.zmbc(?:\?.*)?$/, ".meta.json");
-      if (metaUrl === this.url) return; // URL didn't end in .zmbc
 
-      const resp = await fetch(metaUrl, {
-        signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR),
-      });
-      if (!resp.ok) return;
-
-      const meta: Record<string, unknown> = await resp.json();
+      // Sidecars are the preferred source, but the catalog also carries
+      // Pouët metadata. Fall back to it so a missing sidecar cannot hide the
+      // production link on a direct watch page.
+      let meta: Record<string, unknown> = {};
+      try {
+        if (metaUrl !== this.url) {
+          const resp = await fetch(metaUrl, {
+            signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR),
+          });
+          if (resp.ok) meta = await resp.json() as Record<string, unknown>;
+        }
+      } catch {
+        // Continue with the catalog fallback below.
+      }
+      const sidecarPouetId = normalizePouetId(meta.pouet_id);
+      if (sidecarPouetId === 0) {
+        try {
+          const manifest = await loadManifest();
+          const currentUrl = new URL(this.url, window.location.href).href;
+          const entry = manifest.entries.find((candidate) => {
+            try {
+              return new URL(candidate.url, window.location.href).href === currentUrl;
+            } catch {
+              return candidate.url === this.url;
+            }
+          });
+          if (entry) meta = { ...entry, ...meta };
+        } catch {
+          // Catalog fallback is best-effort; the player does not depend on it.
+        }
+      }
 
       // Update header title
       const titleEl = document.getElementById("watch-title");
       if (titleEl && meta.title && typeof meta.title === "string") {
         titleEl.textContent = meta.title;
         titleEl.title = meta.title;
+      }
+
+      // Show a direct link to the matching Pouët production when the
+      // catalog/sidecar carries its stable production ID.
+      const pouetId = normalizePouetId(meta.pouet_id);
+      const pouetLink = document.getElementById("watch-pouet") as HTMLAnchorElement | null;
+      if (pouetLink && pouetId > 0) {
+        pouetLink.href = `https://www.pouet.net/prod.php?which=${pouetId}`;
+        pouetLink.hidden = false;
       }
 
       // Show subtitle with group/platform description
@@ -271,6 +345,17 @@ class WatchApp {
   private bindEvents(): void {
     const playBtn = getEl<HTMLButtonElement>("play");
     playBtn.addEventListener("click", () => this.togglePlay());
+    // Treat the rendered video surface like a native video element: clicking
+    // the canvas toggles playback without requiring the transport button.
+    const videoSurface = getEl<HTMLCanvasElement>("canvas");
+    videoSurface.addEventListener("click", () => this.togglePlay());
+    videoSurface.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.togglePlay();
+      }
+    });
 
     getEl<HTMLButtonElement>("prev").addEventListener("click", () => {
       this.pause();
@@ -418,6 +503,8 @@ class WatchApp {
     }
 
     document.addEventListener("keydown", this._onKeydown);
+    window.addEventListener("focus", this._onWindowFocus);
+    document.addEventListener("visibilitychange", this._onVisibilityChange);
   }
 
   private togglePlay(): void {
@@ -425,8 +512,12 @@ class WatchApp {
     this.updatePlayButton();
     if (this.playing) {
       // Resume audio from wherever pause() suspended it (mid-GOP
-      // pause/resume stays in sync with the frame).
+      // pause/resume stays in sync with the frame). If this is the first
+      // play after loading, schedule the active GOP immediately; later GOPs
+      // arrive through the decoder's audio-ready callback.
       this.audio.resume();
+      this.scheduleCurrentPcmAudio();
+      this.drainPendingPcmAudio();
       this.lastFrameTime = performance.now();
       this.loop();
     } else {
@@ -452,9 +543,11 @@ class WatchApp {
     if (this.playing) {
       playBtn.textContent = "⏸ Pause";
       playBtn.setAttribute("aria-label", "Pause video");
+      getEl<HTMLCanvasElement>("canvas").setAttribute("aria-label", "Pause video");
     } else {
       playBtn.textContent = "▶ Play";
       playBtn.setAttribute("aria-label", "Play video");
+      getEl<HTMLCanvasElement>("canvas").setAttribute("aria-label", "Play video");
     }
   }
 
@@ -491,8 +584,35 @@ class WatchApp {
     const max = this.decoder.frameCount;
     frame = Math.max(0, Math.min(max > 0 ? max - 1 : 0, frame));
     if (frame === this.currentFrame) return;
+    this.audio.resetTimeline();
+    this._pendingPcmAudio.clear();
     this.currentFrame = frame;
     this.showFrame(frame).catch((e) => setStatus(`Decode error: ${e.message}`));
+  }
+
+  private drainPendingPcmAudio(): void {
+    if (!this.header) return;
+    const pending = [...this._pendingPcmAudio.values()].sort((a, b) => a.startFrame - b.startFrame);
+    this._pendingPcmAudio.clear();
+    for (const audio of pending) {
+      this.audio.scheduleGop(audio.bytes, audio.startFrame, this.header, {
+        sampleRate: audio.sampleRate,
+        channels: audio.channels,
+        audioKey: `${audio.startFrame}:${audio.bytes.byteLength}:pcm`,
+      });
+    }
+  }
+
+  /** Schedule the PCM belonging to the currently decoded GOP when playback
+   * starts after an initial paused load. */
+  private scheduleCurrentPcmAudio(): void {
+    const audio = this.decoder.lastAudio;
+    if (!this.header || !this.decoder.lastAudioPcm || !audio || audio.length === 0) return;
+    this.audio.scheduleGop(audio, this.decoder.lastAudioStartFrame, this.header, {
+      sampleRate: this.decoder.lastAudioSampleRate,
+      channels: this.decoder.lastAudioChannels,
+      audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:pcm`,
+    });
   }
 
   /** Toggle the video details overlay. */
@@ -803,15 +923,19 @@ class WatchApp {
   /** Clean up the WatchApp — cancel animation and release audio. */
   destroy(): void {
     this.playing = false;
+    this._pendingPcmAudio.clear();
     cancelAnimationFrame(this.animId);
     // Detach the window/document listeners FIRST so no handler can fire
     // mid-teardown while the renderer and decoder are being disposed.
     window.removeEventListener("resize", this._onResize);
+    window.removeEventListener("focus", this._onWindowFocus);
+    document.removeEventListener("visibilitychange", this._onVisibilityChange);
     document.removeEventListener("keydown", this._onKeydown);
     if (this._perfPlotTimer !== null) {
       clearInterval(this._perfPlotTimer);
       this._perfPlotTimer = null;
     }
+    this._pendingPcmAudio.clear();
     this.audio.close();
     // Release the WebGL context — wasm-bindgen objects aren't the only
     // thing that isn't GC'd: browsers cap live WebGL contexts and force-lose
@@ -868,7 +992,7 @@ class WatchApp {
       // paused must stay silent — starting a new source per step would
       // audibly play every GOP crossed (see OPUS-REVIEW finding 3).
       const audio = this.decoder.lastAudio;
-      if (this.playing && audio && audio.length > 0) {
+      if (this.playing && !dec.audioPcm && audio && audio.length > 0) {
         const gopStart = this.decoder.lastAudioStartFrame;
         const offset = gopAudioOffset(index, gopStart, this.header!);
         this.audio.play(

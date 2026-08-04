@@ -21,6 +21,9 @@
  * duplicated byte-for-byte in zmbc-web-platform/src/player.ts and
  * zmbc-web-platform/src/watch.ts).
  */
+import { audioTimelineSeconds } from "./audio-sync";
+import type { HeaderInfo } from "./decoder";
+
 export class AudioPlayer {
   private ctx: AudioContext | null = null;
   private _src: AudioBufferSourceNode | null = null;
@@ -47,6 +50,11 @@ export class AudioPlayer {
   /** `performance.now()` timestamp of the most recent `play()` call. Used
    *  to distinguish sequential playback from seeks within the same GOP. */
   private _lastPlayTime: number = 0;
+  /** Web Audio start time corresponding to media time zero. Set when the
+   * first GOP is scheduled and cleared on seek/reset. */
+  private _audioEpochTime: number | null = null;
+  /** Sources already placed on the Web Audio timeline, keyed by GOP. */
+  private _scheduledSources = new Map<string, AudioBufferSourceNode>();
 
   /** Duration (seconds) of the crossfade ramp when transitioning between
    *  GOP blocks. The old source is faded out over this duration while the
@@ -268,6 +276,101 @@ export class AudioPlayer {
       .catch(() => { /* ignore decode errors */ });
   }
 
+  /**
+   * Schedule a direct-PCM GOP on the shared Web Audio timeline.
+   *
+   * Unlike `play()`, this never waits until the GOP becomes the active video
+   * queue. The caller may provide the GOP as soon as decode-ahead finishes;
+   * adjacent GOPs then use the exact rational media timestamp and can start
+   * sample-contiguously. If a buffer arrives late, it starts immediately at
+   * the corresponding PCM offset rather than creating an additional silence
+   * interval. This path is intentionally PCM-only: legacy compressed audio
+   * retains the asynchronous browser-decoder fallback in `play()`.
+   */
+  scheduleGop(
+    audioBytes: Uint8Array,
+    startFrame: number,
+    header: HeaderInfo,
+    opts: { sampleRate: number; channels: number; audioKey?: string },
+  ): void {
+    if (audioBytes.length === 0 || opts.channels < 1 || opts.channels > 2 ||
+        opts.sampleRate <= 0 || !Number.isFinite(opts.sampleRate) ||
+        audioBytes.byteLength % 4 !== 0) return;
+
+    const ctx = this.ensureCtx();
+    if (ctx.state === "suspended") ctx.resume();
+
+    const key = opts.audioKey ?? `timeline:${startFrame}:${audioBytes.byteLength}`;
+    if (this._scheduledSources.has(key)) return;
+
+    const samples = new Float32Array(
+      audioBytes.buffer,
+      audioBytes.byteOffset,
+      audioBytes.byteLength / 4,
+    );
+    const frames = Math.floor(samples.length / opts.channels);
+    if (frames === 0) return;
+    const buffer = ctx.createBuffer(opts.channels, frames, opts.sampleRate);
+    for (let channel = 0; channel < opts.channels; channel++) {
+      const channelData = buffer.getChannelData(channel);
+      for (let frame = 0; frame < frames; frame++) {
+        channelData[frame] = samples[frame * opts.channels + channel];
+      }
+    }
+
+    const mediaStart = audioTimelineSeconds(startFrame, header);
+    if (this._audioEpochTime === null) {
+      this._audioEpochTime = ctx.currentTime - mediaStart;
+    }
+    const scheduledAt = this._audioEpochTime + mediaStart;
+    const lateBy = Math.max(0, ctx.currentTime - scheduledAt);
+    // A late callback must not try to start in the past. Starting now with
+    // the elapsed media offset preserves continuity without inserting a gap.
+    const when = Math.max(ctx.currentTime, scheduledAt);
+    const offset = Math.min(lateBy, buffer.duration);
+    if (offset >= buffer.duration) return;
+
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const gain = ctx.createGain();
+    gain.gain.value = 1;
+    src.connect(gain);
+    const volGain = this.ensureVolumeGain();
+    if (volGain) gain.connect(volGain);
+    else gain.connect(ctx.destination);
+    this._scheduledSources.set(key, src);
+    src.onended = () => {
+      if (this._scheduledSources.get(key) === src) this._scheduledSources.delete(key);
+      if (this._src === src) {
+        this._src = null;
+        this._gain = null;
+      }
+    };
+    this._src = src;
+    this._gain = gain;
+    src.start(when, offset);
+  }
+
+  /** Discard timeline sources after a seek. Pause/resume deliberately does
+   * not call this: suspending the context preserves the current position. */
+  resetTimeline(): void {
+    const now = this.ctx?.currentTime ?? 0;
+    const scheduled = new Set(this._scheduledSources.values());
+    for (const src of this._scheduledSources.values()) {
+      try { src.stop(now); } catch { /* already ended */ }
+    }
+    // `play()` sources are not in `_scheduledSources`; stop the active one
+    // too so a seek or track change cannot resume stale compressed audio.
+    if (this._src && !scheduled.has(this._src)) {
+      try { this._src.stop(now); } catch { /* already ended */ }
+    }
+    this._scheduledSources.clear();
+    this._audioEpochTime = null;
+    this._src = null;
+    this._gain = null;
+    this._playingKey = null;
+  }
+
   // ── Cache/state introspection (displayed in player details overlay) ──
 
   /** Whether the AudioContext has been created (i.e. audio has been played). */
@@ -336,6 +439,8 @@ export class AudioPlayer {
     this._cachedBuffer = null;
     this._cachedKey = null;
     this._playingKey = null;
+    this._scheduledSources.clear();
+    this._audioEpochTime = null;
     this._audioIds = new WeakMap();
     this._nextAudioId = 1;
     this.ctx?.close();

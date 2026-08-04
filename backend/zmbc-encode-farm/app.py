@@ -492,7 +492,11 @@ class AppState:
             "pixelFormat": header_info.get("pixel_format"),
             "compression": header_info.get("compression"),
             "audioCodec": header_info.get("audio_codec"),
+            # Keep both the legacy primary `group` field and the complete
+            # Pouët credit list so the web card can show every group.
             "group": pouet_meta.get("author") or (pouet_meta.get("groups") or [None])[0],
+            "groups": pouet_meta.get("groups") or [],
+            "pouet_id": pouet_meta.get("pouet_id"),
             "platform": (pouet_meta.get("platforms") or [None])[0],
             "type": pouet_meta.get("type"),
             "releaseDate": pouet_meta.get("release_date"),

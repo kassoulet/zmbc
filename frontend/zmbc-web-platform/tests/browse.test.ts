@@ -183,6 +183,33 @@ describe("card rendering — manifest entries", () => {
     expect(card.querySelectorAll(".tag")).toHaveLength(2);
   });
 
+  it("renders every credited group name on the card", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [{
+        url: "groups.zmbc",
+        title: "Group Demo",
+        group: "Primary",
+        groups: ["Primary", "Co-Op", "Primary"],
+      }],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    expect(c.querySelector(".card-group")?.textContent).toBe("by Primary, Co-Op");
+  });
+
+  it("falls back to the legacy group field when groups are absent", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [{ url: "legacy.zmbc", title: "Legacy Demo", group: "Old Group" }],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    expect(c.querySelector(".card-group")?.textContent).toBe("by Old Group");
+  });
+
   it("renders multiple cards", async () => {
     loadManifest.mockResolvedValue({
       version: 1,

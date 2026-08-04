@@ -59,8 +59,12 @@ export interface ManifestEntry {
   pixelFormat?: number;
   compression?: number;
   audioCodec?: number;
-  /** Demoscene group / production team. */
+  /** Demoscene group / production team (primary group, for compatibility). */
   group?: string;
+  /** All Demoscene groups credited on the production. */
+  groups?: string[];
+  /** Pouët production ID, when this capture is linked to a production. */
+  pouet_id?: number;
   /** Target platform (e.g. "MS-DOS", "Amiga", "C64"). */
   platform?: string;
   /** Production type (e.g. "demo", "64k", "intro"). */

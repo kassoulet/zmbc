@@ -34,6 +34,17 @@ export class Player {
 
   /** Bound resize handler so `destroy()` can detach it. */
   private readonly _onResize = (): void => this.renderer.resize();
+  /** Losing window focus must not be an implicit pause command. If the
+   * browser suspends Web Audio in the background, resume it when focus or
+   * visibility returns while the user still intends to play. */
+  private readonly _onWindowFocus = (): void => {
+    if (this.playing) this.audio.resume();
+  };
+  private readonly _onVisibilityChange = (): void => {
+    if (document.visibilityState === "visible" && this.playing) {
+      this.audio.resume();
+    }
+  };
 
   /** Cleanup for the document.body drop zone (detached in destroy()). */
   private _dragDropCleanup: (() => void) | null = null;
@@ -49,6 +60,14 @@ export class Player {
   // ── Audio ──────────────────────────────────────────────────────────
 
   private audio = new AudioPlayer();
+  /** PCM GOPs decoded while paused, drained when playback starts. */
+  private _audioGeneration = -1;
+  private _pendingPcmAudio = new Map<number, {
+    bytes: Uint8Array;
+    startFrame: number;
+    sampleRate: number;
+    channels: number;
+  }>();
 
   // ── Playlist state ──────────────────────────────────────────────────
 
@@ -89,6 +108,17 @@ export class Player {
     );
     this.decoder = new Decoder(decodeWorker);
     const canvas = document.getElementById("canvas") as HTMLCanvasElement;
+    canvas.tabIndex = 0;
+    canvas.setAttribute("role", "button");
+    canvas.setAttribute("aria-label", "Play video");
+    canvas.addEventListener("click", () => this.togglePlay());
+    canvas.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.togglePlay();
+      }
+    });
     this.renderer = new Renderer(canvas);
 
     // Grab DOM refs
@@ -109,6 +139,12 @@ export class Player {
     this.btnClearPlaylist = document.getElementById("btn-clear-playlist") as HTMLButtonElement;
     this.btnExportPng = document.getElementById("btn-export-png") as HTMLButtonElement;
     this.boundKeydown = this.makeKeydownHandler();
+    this.decoder.setAudioReadyCallback((audio) => {
+      if (audio.generation !== this.decoder.audioGeneration) return;
+      this._audioGeneration = audio.generation;
+      this._pendingPcmAudio.set(audio.startFrame, audio);
+      if (this.playing) this.drainPendingPcmAudio();
+    });
 
     // Volume slider
     const volSlider = document.getElementById("s-volume") as HTMLInputElement;
@@ -121,6 +157,8 @@ export class Player {
 
     this.bindEvents();
     window.addEventListener("resize", this._onResize);
+    window.addEventListener("focus", this._onWindowFocus);
+    document.addEventListener("visibilitychange", this._onVisibilityChange);
     this.bindDragDrop();
     this.renderPlaylist();
   }
@@ -229,11 +267,14 @@ export class Player {
   private async loadFromFile(file: File): Promise<void> {
     this.setStatus(`Loading ${file.name}...`);
     this.pause();
+    this.audio.resetTimeline();
+    this._pendingPcmAudio.clear();
 
     try {
       await this.decoder.initWasm();
       const buf = await file.arrayBuffer();
       this.header = await this.decoder.loadFromArrayBuffer(buf);
+      this._audioGeneration = this.decoder.audioGeneration;
       await this.onLoaded();
     } catch (e: any) {
       this.setStatus(`Error: ${e.message}`);
@@ -243,10 +284,13 @@ export class Player {
   private async loadFromURL(url: string): Promise<void> {
     this.setStatus("Loading...");
     this.pause();
+    this.audio.resetTimeline();
+    this._pendingPcmAudio.clear();
 
     try {
       await this.decoder.initWasm();
       this.header = await this.decoder.loadStreaming(url);
+      this._audioGeneration = this.decoder.audioGeneration;
       await this.onLoaded();
       this.setStatus(
         this.decoder.streaming ? "Streaming (range-request)" : "Loaded"
@@ -439,8 +483,11 @@ export class Player {
     this.updatePlayButton();
     if (this.playing) {
       // Resume audio from wherever it was suspended (mid-GOP pause/resume
-      // stays in sync with the frame).
+      // stays in sync with the frame). Schedule the active PCM GOP now;
+      // future GOPs are scheduled by the decoder callback.
       this.audio.resume();
+      this.scheduleCurrentPcmAudio();
+      this.drainPendingPcmAudio();
       this.lastFrameTime = performance.now();
       this.playLoop();
     } else {
@@ -461,6 +508,8 @@ export class Player {
 
   private updatePlayButton(): void {
     this.btnPlay.textContent = this.playing ? "⏸ Pause" : "▶ Play";
+    const canvas = document.getElementById("canvas");
+    canvas?.setAttribute("aria-label", this.playing ? "Pause video" : "Play video");
   }
 
   private async playLoop(): Promise<void> {
@@ -506,12 +555,39 @@ export class Player {
     const max = this.decoder.frameCount;
     frame = Math.max(0, Math.min(max > 0 ? max - 1 : 0, frame));
     if (frame === this.currentFrame) return;
+    this.audio.resetTimeline();
+    this._pendingPcmAudio.clear();
     this.currentFrame = frame;
     this.pendingShowFrame = this.pendingShowFrame.then(() =>
       this.showFrame(frame).catch((e) => {
         this.setStatus(`Decode error: ${e.message}`);
       })
     );
+  }
+
+  private drainPendingPcmAudio(): void {
+    if (!this.header) return;
+    const pending = [...this._pendingPcmAudio.values()].sort((a, b) => a.startFrame - b.startFrame);
+    this._pendingPcmAudio.clear();
+    for (const audio of pending) {
+      this.audio.scheduleGop(audio.bytes, audio.startFrame, this.header, {
+        sampleRate: audio.sampleRate,
+        channels: audio.channels,
+        audioKey: `${audio.startFrame}:${audio.bytes.byteLength}:pcm`,
+      });
+    }
+  }
+
+  /** Schedule the PCM belonging to the currently decoded GOP when playback
+   * starts after an initial paused load. */
+  private scheduleCurrentPcmAudio(): void {
+    const audio = this.decoder.lastAudio;
+    if (!this.header || !this.decoder.lastAudioPcm || !audio || audio.length === 0) return;
+    this.audio.scheduleGop(audio, this.decoder.lastAudioStartFrame, this.header, {
+      sampleRate: this.decoder.lastAudioSampleRate,
+      channels: this.decoder.lastAudioChannels,
+      audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:pcm`,
+    });
   }
 
   /** @param sequential True only when the playback loop is advancing to the
@@ -550,7 +626,7 @@ export class Player {
       // paused must stay silent — starting a new source per step would
       // audibly play every GOP crossed (see OPUS-REVIEW finding 3).
       const audio = this.decoder.lastAudio;
-      if (this.playing && audio && audio.length > 0) {
+      if (this.playing && !dec.audioPcm && audio && audio.length > 0) {
         const gopStart = this.decoder.lastAudioStartFrame;
         const offset = gopAudioOffset(index, gopStart, this.header!);
         this.audio.play(
@@ -756,11 +832,14 @@ export class Player {
    */
   destroy(): void {
     this.playing = false;
+    this._pendingPcmAudio.clear();
     cancelAnimationFrame(this.animId);
     // Detach the window/document listeners FIRST so no handler can fire
     // mid-teardown while the renderer and decoder are being disposed.
     document.removeEventListener("keydown", this.boundKeydown);
     window.removeEventListener("resize", this._onResize);
+    window.removeEventListener("focus", this._onWindowFocus);
+    document.removeEventListener("visibilitychange", this._onVisibilityChange);
     this.audio.close();
     // Release the WebGL context — browsers cap live contexts and force-lose
     // the oldest past the limit, so every /player visit that skips this

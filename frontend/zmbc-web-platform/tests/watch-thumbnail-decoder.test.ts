@@ -63,6 +63,20 @@ function methodBody(signaturePattern: RegExp): string {
   return methodBodyIn(watchSrc, "watch.ts", signaturePattern);
 }
 
+describe("watch Pouët metadata link (lint)", () => {
+  it("renders a hidden Pouët link that the sidecar loader can reveal", () => {
+    expect(watchSrc).toMatch(/id="watch-pouet"[^>]*target="_blank"/);
+    expect(watchSrc).toMatch(/pouetLink\.href = `https:\/\/www\.pouet\.net\/prod\.php\?which=\$\{pouetId\}`/);
+    expect(watchSrc).toMatch(/pouetLink\.hidden = false/);
+    expect(watchSrc).toMatch(/const manifest = await loadManifest\(\)/);
+  });
+
+  it("only enables the link for a positive integer Pouët ID", () => {
+    expect(watchSrc).toMatch(/function normalizePouetId\(value: unknown\)/);
+    expect(watchSrc).toMatch(/typeof value === "string"/);
+  });
+});
+
 describe("watch thumbnail-grid decoder isolation (lint)", () => {
   const gridBody = methodBody(/private async _generateThumbnailGrid\(\)/);
   const destroyBody = methodBody(/destroy\(\): void/);
