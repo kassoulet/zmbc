@@ -459,9 +459,23 @@ impl ZmbcWasmDecoder {
 
                 // Decompress audio payload (zlib/zstd-compressed FLAC)
                 // to raw FLAC bytes for Web Audio API decoding.
+                //
+                // The cap is the GOP's own recorded uncompressed audio
+                // size, not `max_audio_payload_bytes()`: that header-derived
+                // bound is one second of PCM (channels × bytes × rate, e.g.
+                // 192 KiB at 48 kHz stereo), which multi-second GOPs exceed
+                // (256 frames @ 70 fps ≈ 3.65 s ≈ 701 KiB of FLAC — the
+                // exact value the encoder records in the lead-in). Mirrors
+                // the video path, which sizes its decompression from the
+                // lead-in's uncompressed size. Falls back to the header
+                // bound only when the lead-in value is 0 (defensive).
                 self.last_audio_start_frame = next_frame;
                 let audio_flac = if !g.audio.gop_audio_payload.is_empty() {
-                    let cap = self.header.max_audio_payload_bytes();
+                    let cap = if g.audio.gop_audio_uncompressed > 0 {
+                        g.audio.gop_audio_uncompressed as usize
+                    } else {
+                        self.header.max_audio_payload_bytes()
+                    };
                     match zmbc_core::decompress(
                         &g.audio.gop_audio_payload,
                         self.header.compression,
@@ -635,7 +649,15 @@ impl ZmbcWasmDecoder {
                     // Prepare audio for the target GOP.
                     self.last_audio_start_frame = current_frame;
                     if !g.audio.gop_audio_payload.is_empty() {
-                        let cap = self.header.max_audio_payload_bytes();
+                        // Cap from the lead-in's recorded uncompressed size
+                        // (see decode_frame_block) — the header-derived
+                        // one-second bound is too small for multi-second
+                        // GOPs (256 frames @ 70 fps ≈ 701 KiB FLAC).
+                        let cap = if g.audio.gop_audio_uncompressed > 0 {
+                            g.audio.gop_audio_uncompressed as usize
+                        } else {
+                            self.header.max_audio_payload_bytes()
+                        };
                         match zmbc_core::decompress(
                             &g.audio.gop_audio_payload,
                             self.header.compression,

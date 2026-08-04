@@ -597,6 +597,440 @@ fn render_per_gop_chart_svg_handles_single_gop() {
     assert!(svg.contains("class=\"chart-mean\""), "mean line present");
 }
 
+/// per-GOP pixel formats: when a heterogeneous concat mixes
+/// formats (≥2 distinct `gop_pixel_format` bytes), each bar's video
+/// segment gets a per-format CSS class + a format tag in its tooltip,
+/// and a format legend is emitted below the SVG.
+#[test]
+fn render_per_gop_chart_svg_colors_bars_by_pixel_format_when_mixed() {
+    use zmbc_core::GopStat;
+    let mut stats = vec![
+        GopStat::new(10, 1_000, 500),
+        GopStat::new(10, 2_000, 500),
+        GopStat::new(10, 3_000, 500),
+    ];
+    stats[0].gop_pixel_format = PixelFormat::Pal8 as u8;
+    stats[1].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    stats[2].gop_pixel_format = PixelFormat::Xrgb8888 as u8;
+    let svg = render_per_gop_chart_svg(&stats);
+    // Per-format bar classes present.
+    assert!(
+        svg.contains("class=\"chart-bar chart-bar-pf-pal8\""),
+        "pal8 bar class"
+    );
+    assert!(
+        svg.contains("class=\"chart-bar chart-bar-pf-rgb565\""),
+        "rgb565 bar class"
+    );
+    assert!(
+        svg.contains("class=\"chart-bar chart-bar-pf-xrgb8888\""),
+        "xrgb8888 bar class"
+    );
+    // Tooltips carry the format name.
+    assert!(
+        svg.contains("<title>GOP 0 video (Pal8): 1000"),
+        "pal8 tooltip"
+    );
+    assert!(
+        svg.contains("<title>GOP 2 video (XRGB8888): 3000"),
+        "xrgb8888 tooltip"
+    );
+    // Legend emitted, listing every distinct format.
+    assert!(
+        svg.contains("Video bars colored by GOP pixel format"),
+        "format legend present"
+    );
+    assert!(svg.contains("</span>Pal8"), "legend names pal8");
+    assert!(svg.contains("</span>RGB565"), "legend names rgb565");
+    assert!(svg.contains("</span>XRGB8888"), "legend names xrgb8888");
+    // Swatch colors match the per-format fills.
+    assert!(svg.contains("background:#4a78c8"), "pal8 swatch color");
+    assert!(svg.contains("background:#c8a04a"), "rgb565 swatch color");
+    assert!(svg.contains("background:#9a6ae8"), "xrgb8888 swatch color");
+}
+
+/// Uniform pixel format (all GOPs share one format, or the stats never
+/// populated the field — `0`) keeps the classic single-blue chart:
+/// plain `chart-bar` classes, no per-format classes, no legend.
+#[test]
+fn render_per_gop_chart_svg_single_color_when_uniform_format() {
+    use zmbc_core::GopStat;
+    // All GOPs share the same format → no per-format coloring.
+    let mut stats = vec![GopStat::new(10, 1_000, 500), GopStat::new(10, 2_000, 500)];
+    stats[0].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    stats[1].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    let svg = render_per_gop_chart_svg(&stats);
+    assert_eq!(
+        svg.matches("class=\"chart-bar\"").count(),
+        2,
+        "two plain bars"
+    );
+    assert!(
+        !svg.contains("chart-bar-pf-"),
+        "no per-format classes when uniform"
+    );
+    assert!(
+        !svg.contains("Video bars colored by GOP pixel format"),
+        "no legend when uniform"
+    );
+    // Unknown formats (0) are treated as uniform too.
+    let unknown = vec![GopStat::new(10, 1_000, 500)];
+    let svg2 = render_per_gop_chart_svg(&unknown);
+    assert_eq!(svg2.matches("class=\"chart-bar\"").count(), 1);
+    assert!(
+        !svg2.contains("chart-bar-pf-"),
+        "unknown pf stays single-color"
+    );
+    assert!(
+        !svg2.contains("Video bars colored by GOP pixel format"),
+        "unknown pf: no legend"
+    );
+}
+
+/// in multi-format files, a GOP whose pixel format is unknown (0,
+/// synthetic/legacy stats) must NOT produce a duplicate `chart-bar
+/// chart-bar` class — it falls back to the plain single class.
+#[test]
+fn render_per_gop_chart_svg_unknown_gop_in_multi_pf_stays_single_class() {
+    use zmbc_core::GopStat;
+    let mut stats = vec![GopStat::new(10, 1_000, 500), GopStat::new(10, 2_000, 500)];
+    // GOP 0 carries a format; GOP 1 is unknown (0) → multi-pf is true
+    // (one distinct format), but the unknown bar must keep one class.
+    stats[0].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    let svg = render_per_gop_chart_svg(&stats);
+    assert!(
+        svg.contains("class=\"chart-bar\""),
+        "plain class present for unknown-format GOP"
+    );
+    assert!(
+        !svg.contains("chart-bar chart-bar"),
+        "no duplicate chart-bar class"
+    );
+}
+
+/// §6.34: when a multi-res concat varies per-GOP dimensions (≥2 distinct
+/// non-zero `gop_width`×`gop_height` pairs at a uniform pixel format),
+/// each bar's video segment gets a per-resolution CSS class + a
+/// `WxH` tag in its tooltip, and a resolution legend is emitted below
+/// the SVG.
+#[test]
+fn render_per_gop_chart_svg_colors_bars_by_resolution_when_multi_res() {
+    use zmbc_core::GopStat;
+    let mut stats = vec![
+        GopStat::new(10, 1_000, 500),
+        GopStat::new(10, 2_000, 500),
+        GopStat::new(10, 3_000, 500),
+    ];
+    // Same pixel format on every GOP (uniform) — only the dims vary.
+    stats[0].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    stats[1].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    stats[2].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    stats[0].gop_width = 320;
+    stats[0].gop_height = 200;
+    stats[1].gop_width = 640;
+    stats[1].gop_height = 400;
+    stats[2].gop_width = 320; // same as GOP 0 → same class
+    stats[2].gop_height = 200;
+    let svg = render_per_gop_chart_svg(&stats);
+    // Per-resolution bar classes, indexed by first-seen order.
+    assert!(
+        svg.contains("class=\"chart-bar chart-bar-res-0\""),
+        "first-seen 320x200 → res-0"
+    );
+    assert!(
+        svg.contains("class=\"chart-bar chart-bar-res-1\""),
+        "second-seen 640x400 → res-1"
+    );
+    // Same resolution reuses the same class (2 bars share res-0).
+    assert_eq!(
+        svg.matches("chart-bar-res-0").count(),
+        2,
+        "two 320x200 bars share the res-0 class"
+    );
+    // Tooltips carry the resolution tag.
+    assert!(
+        svg.contains("<title>GOP 0 video (320×200): 1000"),
+        "GOP 0 tooltip with resolution"
+    );
+    assert!(
+        svg.contains("<title>GOP 1 video (640×400): 2000"),
+        "GOP 1 tooltip with resolution"
+    );
+    // Resolution legend emitted, listing every distinct dims pair.
+    assert!(
+        svg.contains("Video bars colored by GOP resolution"),
+        "resolution legend present"
+    );
+    assert!(svg.contains("</span>320×200"), "legend names 320x200");
+    assert!(svg.contains("</span>640×400"), "legend names 640x400");
+    // Swatch color matches the first palette entry (must equal the CSS fill).
+    assert!(svg.contains("background:#d85a4a"), "first swatch color");
+}
+
+/// + §6.34 combined: when a heterogeneous concat varies BOTH per-GOP
+/// pixel formats AND per-GOP resolutions, bars are colored by the combined
+/// (format × resolution) variant. Tooltips and the legend carry the
+/// combined label (e.g. `Pal8 320×200`).
+#[test]
+fn render_per_gop_chart_svg_colors_bars_by_variant_when_multi_res_and_multi_pf() {
+    use zmbc_core::GopStat;
+    let mut stats = vec![
+        GopStat::new(10, 1_000, 500),
+        GopStat::new(10, 2_000, 500),
+        GopStat::new(10, 3_000, 500),
+    ];
+    // Two formats × two dims — a genuinely heterogeneous concat.
+    stats[0].gop_pixel_format = PixelFormat::Pal8 as u8;
+    stats[0].gop_width = 320;
+    stats[0].gop_height = 200;
+    stats[1].gop_pixel_format = PixelFormat::Pal8 as u8;
+    stats[1].gop_width = 640;
+    stats[1].gop_height = 400;
+    stats[2].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    stats[2].gop_width = 320;
+    stats[2].gop_height = 200;
+    let svg = render_per_gop_chart_svg(&stats);
+    // Per-variant classes, first-seen order: (Pal8,320x200)=var-0,
+    // (Pal8,640x400)=var-1, (Rgb565,320x200)=var-2.
+    assert!(
+        svg.contains("class=\"chart-bar chart-bar-var-0\""),
+        "(Pal8,320x200) → var-0"
+    );
+    assert!(
+        svg.contains("class=\"chart-bar chart-bar-var-1\""),
+        "(Pal8,640x400) → var-1"
+    );
+    assert!(
+        svg.contains("class=\"chart-bar chart-bar-var-2\""),
+        "(Rgb565,320x200) → var-2"
+    );
+    // Tooltips carry the combined (format × resolution) tag.
+    assert!(
+        svg.contains("<title>GOP 0 video (Pal8 320×200): 1000"),
+        "GOP 0 combined tooltip"
+    );
+    assert!(
+        svg.contains("<title>GOP 2 video (RGB565 320×200): 3000"),
+        "GOP 2 combined tooltip"
+    );
+    // Combined legend text + labels.
+    assert!(
+        svg.contains("Video bars colored by GOP variant (pixel format × resolution)"),
+        "combined legend present"
+    );
+    assert!(
+        svg.contains("</span>Pal8 320×200"),
+        "legend labels Pal8 320x200"
+    );
+    assert!(
+        svg.contains("</span>RGB565 320×200"),
+        "legend labels RGB565 320x200"
+    );
+}
+
+/// A multi-res file whose GOPs all share one resolution (or the stats
+/// never populated dims — `0×0`) keeps the classic single-blue chart:
+/// plain `chart-bar` classes, no resolution classes, no legend.
+#[test]
+fn render_per_gop_chart_svg_single_color_when_uniform_resolution() {
+    use zmbc_core::GopStat;
+    // All GOPs share one resolution → no resolution coloring.
+    let mut stats = vec![GopStat::new(10, 1_000, 500), GopStat::new(10, 2_000, 500)];
+    stats[0].gop_width = 320;
+    stats[0].gop_height = 200;
+    stats[1].gop_width = 320;
+    stats[1].gop_height = 200;
+    let svg = render_per_gop_chart_svg(&stats);
+    assert_eq!(
+        svg.matches("class=\"chart-bar\"").count(),
+        2,
+        "two plain bars"
+    );
+    assert!(
+        !svg.contains("chart-bar-res-"),
+        "no resolution classes when uniform"
+    );
+    assert!(
+        !svg.contains("Video bars colored by GOP resolution"),
+        "no resolution legend when uniform"
+    );
+    // Unknown dims (0×0, synthetic stats) are treated as uniform too.
+    let unknown = vec![GopStat::new(10, 1_000, 500)];
+    let svg2 = render_per_gop_chart_svg(&unknown);
+    assert_eq!(svg2.matches("class=\"chart-bar\"").count(), 1);
+    assert!(
+        !svg2.contains("chart-bar-res-"),
+        "unknown dims stays single-color"
+    );
+    assert!(
+        !svg2.contains("Video bars colored by GOP resolution"),
+        "unknown dims: no resolution legend"
+    );
+}
+
+/// In a genuinely multi-res file (≥2 distinct dims pairs), a GOP whose
+/// dims are unknown (0×0, synthetic / legacy stats) must NOT produce a
+/// duplicate `chart-bar chart-bar` class — it falls back to the plain
+/// single class while the known-dims GOPs still get `chart-bar-res-*`
+/// (same guard as the multi-format unknown-GOP case).
+#[test]
+fn render_per_gop_chart_svg_unknown_gop_in_multi_res_stays_single_class() {
+    use zmbc_core::GopStat;
+    let mut stats = vec![
+        GopStat::new(10, 1_000, 500),
+        GopStat::new(10, 2_000, 500),
+        GopStat::new(10, 3_000, 500),
+    ];
+    // Two distinct dims pairs (multi-res is TRUE) + one unknown-dims GOP.
+    stats[0].gop_width = 320;
+    stats[0].gop_height = 200;
+    stats[1].gop_width = 640;
+    stats[1].gop_height = 400;
+    // GOP 2 keeps (0,0) — unknown dims.
+    let svg = render_per_gop_chart_svg(&stats);
+    // Known-dims GOPs get resolution classes…
+    assert!(
+        svg.contains("class=\"chart-bar chart-bar-res-0\""),
+        "known-dims GOP gets a resolution class"
+    );
+    assert!(
+        svg.contains("chart-bar-res-1"),
+        "second resolution class present"
+    );
+    // …and the unknown-dims GOP keeps exactly ONE class (no duplicate).
+    // NB: the known-dims bars legitimately contain the substring
+    // `chart-bar chart-bar` (e.g. `chart-bar chart-bar-res-0`), so the
+    // duplicate guard must match the exact `class="chart-bar chart-bar"`.
+    assert!(
+        svg.contains("class=\"chart-bar\""),
+        "plain class present for unknown-dims GOP"
+    );
+    assert!(
+        !svg.contains("class=\"chart-bar chart-bar\""),
+        "no duplicate chart-bar class"
+    );
+}
+
+/// Files with more distinct resolutions than palette entries (8) must keep
+/// bars and legend swatches in sync: the bar class index and the legend
+/// swatch color both cycle by the same count (`RES_VARIANT_COUNT`). A
+/// 9th distinct resolution must reuse the palette's first color in BOTH
+/// places — never a bar that falls back to default blue while its legend
+/// swatch shows the cycled color.
+#[test]
+fn render_per_gop_chart_svg_cycles_palette_beyond_eight_resolutions() {
+    use zmbc_core::GopStat;
+    // 9 GOPs, each a distinct resolution → 9 palette cycles (0..8 → 8 = 0).
+    let mut stats: Vec<zmbc_core::GopStat> = Vec::new();
+    for i in 0..9usize {
+        let mut g = GopStat::new(10, (i as u32 + 1) * 1_000, 500);
+        g.gop_width = 100 + i as u16;
+        g.gop_height = 100;
+        stats.push(g);
+    }
+    let svg = render_per_gop_chart_svg(&stats);
+    // The 9th bar (index 8) cycles back to the first palette color's class.
+    assert!(
+        svg.contains("class=\"chart-bar chart-bar-res-0\""),
+        "9th resolution reuses the first class (palette cycles)"
+    );
+    // Legend lists all 9 resolutions; the first and 9th share a swatch color.
+    let first_swatch = "background:#d85a4a"; // palette[0]
+    assert_eq!(
+        svg.matches(first_swatch).count(),
+        2,
+        "first + 9th resolution share the palette[0] swatch"
+    );
+}
+
+/// The Per-GOP *section* legend flips to the resolution / variant wording
+/// when the file varies per-GOP dims, and stays with the classic
+/// "▊ video" wording for uniform-res files.
+#[test]
+fn render_per_gop_section_legend_mentions_resolution_coloring_when_multi_res() {
+    use zmbc_core::GopStat;
+    let mut ctx = make_full_layout_ctx();
+
+    // Resolution-only variation → "bar color = GOP resolution".
+    let mut res = vec![GopStat::new(10, 1_000, 500), GopStat::new(10, 2_000, 500)];
+    res[0].gop_pixel_format = PixelFormat::Pal8 as u8;
+    res[1].gop_pixel_format = PixelFormat::Pal8 as u8;
+    res[0].gop_width = 320;
+    res[0].gop_height = 200;
+    res[1].gop_width = 640;
+    res[1].gop_height = 400;
+    ctx.output.per_gop_stats = res;
+    let html = render_report_html(&ctx);
+    assert!(
+        html.contains("bar color = GOP resolution"),
+        "multi-res: section legend mentions per-resolution coloring"
+    );
+
+    // Format + resolution both vary → combined variant wording.
+    let mut both = vec![GopStat::new(10, 1_000, 500), GopStat::new(10, 2_000, 500)];
+    both[0].gop_pixel_format = PixelFormat::Pal8 as u8;
+    both[0].gop_width = 320;
+    both[0].gop_height = 200;
+    both[1].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    both[1].gop_width = 640;
+    both[1].gop_height = 400;
+    ctx.output.per_gop_stats = both;
+    let html2 = render_report_html(&ctx);
+    assert!(
+        html2.contains("bar color = GOP variant — pixel format × resolution"),
+        "both vary: section legend mentions combined variant coloring"
+    );
+
+    // Uniform resolution (even with varying formats) → classic wording
+    // without the resolution mention.
+    let mut pf_only = vec![GopStat::new(10, 1_000, 500), GopStat::new(10, 2_000, 500)];
+    pf_only[0].gop_pixel_format = PixelFormat::Pal8 as u8;
+    pf_only[1].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    // dims left (0,0) — unknown, treated as uniform-res.
+    ctx.output.per_gop_stats = pf_only;
+    let html3 = render_report_html(&ctx);
+    assert!(
+        html3.contains("bar color = GOP pixel format"),
+        "pf-only: section legend mentions per-format coloring"
+    );
+    assert!(
+        !html3.contains("bar color = GOP resolution"),
+        "pf-only: no resolution mention"
+    );
+}
+
+/// The Per-GOP *section* legend flips to the "bar color = GOP pixel
+/// format" wording when the file mixes formats, and stays with the
+/// classic "▊ video" wording for uniform files.
+#[test]
+fn render_per_gop_section_legend_mentions_pixel_format_coloring_when_mixed() {
+    use zmbc_core::GopStat;
+    let mut ctx = make_full_layout_ctx();
+
+    // Mixed formats → section legend calls out per-format coloring.
+    let mut mixed = vec![GopStat::new(10, 1_000, 500), GopStat::new(10, 2_000, 500)];
+    mixed[0].gop_pixel_format = PixelFormat::Pal8 as u8;
+    mixed[1].gop_pixel_format = PixelFormat::Rgb565 as u8;
+    ctx.output.per_gop_stats = mixed;
+    let html = render_report_html(&ctx);
+    assert!(
+        html.contains("bar color = GOP pixel format"),
+        "mixed: section legend mentions per-format coloring"
+    );
+
+    // Uniform format → classic wording, no per-format mention.
+    let mut uniform = vec![GopStat::new(10, 1_000, 500), GopStat::new(10, 2_000, 500)];
+    uniform[0].gop_pixel_format = PixelFormat::Pal8 as u8;
+    uniform[1].gop_pixel_format = PixelFormat::Pal8 as u8;
+    ctx.output.per_gop_stats = uniform;
+    let html2 = render_report_html(&ctx);
+    assert!(html2.contains("▊ video"), "uniform: classic video legend");
+    assert!(
+        !html2.contains("bar color = GOP pixel format"),
+        "uniform: no per-format mention"
+    );
+}
+
 /// `format_bytes_short` picks the largest unit that keeps the
 /// value >= 1, falling back to raw bytes for tiny values. Used
 /// for Y-axis tick labels, tooltips, and the mean label — getting

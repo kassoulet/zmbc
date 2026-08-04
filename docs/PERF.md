@@ -3,7 +3,7 @@
 > **Last updated:** 2026-07-26
 
 This document describes the performance architecture of the ZMBC web player
-(`zmbc-web-player/`). Three layered optimisations ensure smooth playback even
+(`zmbc-web-platform/`). Three layered optimisations ensure smooth playback even
 for large multi-GOP files served over HTTP range requests.
 
 ---
@@ -112,7 +112,7 @@ each GOP is hidden behind the player's rendering of the previous GOP.
 ## 3. Web Worker decoder
 
 **Files:**
-- `zmbc-web-player/src/decode-worker.ts` — Worker entry point
+- `zmbc-web-platform/src/decode-worker.ts` — Worker entry point
 - `zmbc-web-player-shared/src/decoder.ts` — Decoder class with worker proxy
 
 ### Problem
@@ -234,7 +234,7 @@ const decoder = new Decoder();  // no worker → direct WASM
 
 ## 4. WASM build strategy
 
-**File:** `zmbc-web-player/package.json` — `build:wasm` script
+**File:** `zmbc-web-platform/package.json` — `build:wasm` script
 
 ### The V8 funcref table bug
 
@@ -268,7 +268,7 @@ triggering the bug is:
 
 ```json
 {
-  "build:wasm": "cd .. && npx wasm-pack build zmbc-decoder-wasm --release --no-opt --target web --out-dir $PWD/zmbc-web-player/pkg"
+  "build:wasm": "cd .. && npx wasm-pack build zmbc-decoder-wasm --release --no-opt --target web --out-dir $PWD/zmbc-web-platform/pkg"
 }
 ```
 

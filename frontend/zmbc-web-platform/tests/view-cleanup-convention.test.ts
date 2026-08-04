@@ -1,5 +1,5 @@
 /**
- * Lint-style convention test: every routed view in `zmbc-web-player/src`
+ * Lint-style convention test: every routed view in `zmbc-web-platform/src`
  * must register a `__<view>Cleanup` on its root container, and `main.ts`
  * must invoke it on route change (see `docs/KANBAN.md` → "Frontend
  * conventions — view teardown").
@@ -19,14 +19,19 @@ import { fileURLToPath } from "node:url";
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
 const MAIN_FILE = path.join(SRC_DIR, "main.ts");
 
-/** Derive the routed views from main.ts's route handler: `render<View>(root…`. */
+/** Derive the routed views from main.ts's route handler: `render<View>(root…`.
+ *  Only names with a matching module file count — inline render helpers that
+ *  take the root container (e.g. `renderFeatureDisabled` for feature-gated
+ *  routes) are NOT routed views and must not appear here. */
 function routedViews(): string[] {
   const mainSrc = readFileSync(MAIN_FILE, "utf-8");
   const views = new Set<string>();
   for (const m of mainSrc.matchAll(/render([A-Z][A-Za-z0-9]*)\(\s*root/g)) {
     views.add(m[1]);
   }
-  return [...views].sort();
+  return [...views]
+    .filter((view) => existsSync(path.join(SRC_DIR, `${cleanupKey(view)}.ts`)))
+    .sort();
 }
 
 /** "Browse" → "browse" — every current view is a single lowercase word, so the

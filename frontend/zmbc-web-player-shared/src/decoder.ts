@@ -613,9 +613,18 @@ export class ZmbcRemoteFile {
     if (entriesLen % entrySize !== 0) return;
     const entryCount = entriesLen / entrySize;
 
-    // Parse entries from tail bytes.
+    // Compute the absolute offset of the FIRST GOP chunk and use it as the
+    // base for cumulative-offset reconstruction. The ZIDX entries store only
+    // per-GOP sizes; hardcoding FIRST_GOP_OFFSET as the base breaks any file
+    // with a leading non-GOP chunk (places a META chunk immediately
+    // after the header — e.g. --thumbgrid thumbnail metadata). With the base
+    // off by the META chunk's wrapped length, every fetched GOP slice starts
+    // mid-chunk and read_container_block misparses the first GOP's lead-in
+    // (garbage keyframe_decompressed → "GOP inner byte range invalid").
+    // Mirrors the Rust ZmbcIndex::parse_zidx_chunk gop_base walk.
+    const gopBase = await this._findGopBase();
     this.indexEntries = [];
-    let cumulativeOffset = FIRST_GOP_OFFSET;
+    let cumulativeOffset = gopBase;
     for (let e = 0; e < entryCount; e++) {
       const off = zidxLocal + CHUNK_HEADER_SIZE + e * entrySize;
       const ed = new DataView(tailBytes.buffer, tailBytes.byteOffset + off, entrySize);
@@ -630,6 +639,69 @@ export class ZmbcRemoteFile {
     }
     // Save where the ZIDX chunk starts (= end of last GOP).
     this._frameRegionEnd = zidxOff;
+  }
+
+  /**
+   * Absolute offset of the first GOP/FRAM chunk in the file.
+   *
+   * Walks fourcc chunks forward from `FIRST_GOP_OFFSET`, skipping
+   * non-GOP chunks (the META chunk, forward-compat unknowns) until
+   * the first GOP chunk header is found, then returns its file-absolute
+   * offset. Falls back to `FIRST_GOP_OFFSET` when the walk is
+   * inconclusive (no footer index, oversized leading chunks, fetch
+   * failure) — the base is only used to reconstruct index offsets for
+   * files that DO have a ZIDX footer, where a leading META chunk is the
+   * only realistic offset shifter.
+   */
+  private async _findGopBase(): Promise<number> {
+    // Walk fourcc chunks from FIRST_GOP_OFFSET until the first GOP/FRAM
+    // chunk header is found. Leading non-GOP chunks are the META
+    // chunk and any forward-compat unknowns. Chunks are skipped by their
+    // parsed lengths (never a raw byte scan, so a "GOP\0" byte sequence
+    // inside a payload can't false-positive). When a leading chunk
+    // extends past the fetched window, the window is doubled (bounded to
+    // 1 MiB of leading non-GOP data, after which the walk is abandoned)
+    // and the walk resumes at that chunk's start. Falls back to
+    // FIRST_GOP_OFFSET on fetch failure or malformed input — the base is
+    // only used to reconstruct index offsets for files that DO have a
+    // ZIDX footer, where a leading META chunk is the only realistic
+    // offset shifter.
+    const INITIAL_WINDOW = 64 * 1024;
+    const MAX_LEADING_BYTES = 1024 * 1024;
+    let pos = FIRST_GOP_OFFSET;
+    let windowLen = INITIAL_WINDOW;
+    while (pos < this.fileSize) {
+      const end = Math.min(pos + windowLen - 1, this.fileSize - 1);
+      let win: Uint8Array;
+      try {
+        win = await fetchRange(this.url, pos, end);
+      } catch {
+        return FIRST_GOP_OFFSET;
+      }
+      const dv = new DataView(win.buffer, win.byteOffset, win.byteLength);
+      let i = 0;
+      while (i + CHUNK_HEADER_SIZE <= win.length) {
+        const name = String.fromCharCode(win[i], win[i + 1], win[i + 2], win[i + 3]);
+        const len = dv.getUint32(i + 4, true);
+        if (name === "GOP\u0000" || name === "FRAM") {
+          return pos + i;
+        }
+        // A zero-length chunk is well-formed and skippable (advance its
+        // 12-byte header); it is NOT a reason to abandon the walk — bailing
+        // here would silently reintroduce the broken FIRST_GOP_OFFSET base
+        // for files whose leading META has empty content.
+        if (i + CHUNK_HEADER_SIZE + len > win.length) break;
+        i += CHUNK_HEADER_SIZE + len;
+      }
+      // `i` is the offset of the chunk that overflowed the window (or a
+      // partial next-chunk header). Widen and resume there; when i === 0
+      // (the first chunk itself overflows) pos is unchanged and the loop
+      // keeps widening, bounded by MAX_LEADING_BYTES below.
+      pos += i;
+      windowLen *= 2;
+      if (windowLen > MAX_LEADING_BYTES) return FIRST_GOP_OFFSET;
+    }
+    return FIRST_GOP_OFFSET;
   }
 
   /** Flat format: 16-byte trailer at EOF (backward compat). */

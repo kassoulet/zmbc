@@ -35,6 +35,8 @@ dependencies are transitive to all consumers unless otherwise noted.
 | [`signal-hook`](https://crates.io/crates/signal-hook) | 0.3 | Graceful shutdown on SIGINT/SIGTERM during long encodes. |
 | [`png`](https://crates.io/crates/png) | 0.17 | PNG encoding for embedded capture snapshots in `--report` HTML. |
 | [`base64`](https://crates.io/crates/base64) | 0.22 | Base64-encode PNG snapshots for inline `data:image/png;base64,...` URIs in reports. |
+| [`serde`](https://crates.io/crates/serde) | 1 (derive) | `Serialize` for the thumbgrid `layout.json` descriptor (grid → GOP → frame mapping). |
+| [`serde_json`](https://crates.io/crates/serde_json) | 1 | Writing the thumbgrid `layout.json` sidecar (parity with `zmbc-inspect thumbgrid`). |
 | [`indicatif`](https://crates.io/crates/indicatif) | 0.17 | Progress bar during encode (frames processed / GOPs written). |
 
 ### zmbc-player
@@ -110,7 +112,7 @@ These are not linked in release builds.
 | `zstd` | 0.13 | zmbc-core (dev) | Zstd compress for test fixture synthesis. |
 | `opus` | 0.3 | zmbc-encoder (dev) | Opus decode in e2e audio pipeline test. |
 | [`wasm-bindgen-test`](https://crates.io/crates/wasm-bindgen-test) | 0.3 | zmbc-decoder-wasm (dev) | Running Rust tests under a Node.js wasm runtime. |
-| [`jszip`](https://crates.io/crates/jszip) | 3.10.1 | zmbc-web-player (npm dev) | Used in vitest tests for binary fixture handling. |
+| [`jszip`](https://crates.io/crates/jszip) | 3.10.1 | zmbc-web-platform (npm dev) | Used in vitest tests for binary fixture handling. |
 
 ---
 
@@ -138,7 +140,7 @@ ffprobe -version >/dev/null                  # must exit 0
 | **Rust toolchain** | All crates | `1.97.0` (pinned in [`rust-toolchain.toml`](../rust-toolchain.toml)) | Compiles all Rust crates. Managed via `rustup`. |
 | **Cargo** | All crates | Shipped with Rust toolchain | Build system for all Rust code. |
 | **`wasm-pack`** | zmbc-decoder-wasm (wasm) | ≥ 0.12 | Builds zmbc-decoder-wasm to `wasm32-unknown-unknown` for the web player. |
-| **Node.js** | zmbc-web-player, zmbc-web-player | ≥ 18 | Runs the Vite dev server and builds the TypeScript web shells. |
+| **Node.js** | zmbc-web-platform, zmbc-web-platform | ≥ 18 | Runs the Vite dev server and builds the TypeScript web shells. |
 | **npm** | Web players | Shipped with Node.js | Installs npm dependencies for the web shells. |
 
 ---
@@ -151,7 +153,7 @@ These are internal workspace packages (not third-party):
 
 | Package | Location | Type |
 |---|---|---|
-| `zmbc-decoder-wasm` | `zmbc-web-player/pkg` | Compiled wasm + JS bindings |
+| `zmbc-decoder-wasm` | `zmbc-web-platform/pkg` | Compiled wasm + JS bindings |
 | `zmbc-web-player-shared` | `zmbc-web-player-shared/` | Shared TypeScript modules (decoder, renderer, shaders, audio, theme, dom) |
 
 ### Dev / build tools
@@ -163,7 +165,7 @@ These are internal workspace packages (not third-party):
 | [`vitest`](https://www.npmjs.com/package/vitest) | ^4.1 | Web players | Unit test runner for TypeScript modules. |
 | [`@types/node`](https://www.npmjs.com/package/@types/node) | ^26.1 | Web players | TypeScript type definitions for Node.js APIs (used in vitest environment). |
 | [`jsdom`](https://www.npmjs.com/package/jsdom) | ^29.1 | zmbc-web-player-shared | DOM environment for vitest (needed by `theme.test.ts`). |
-| [`jszip`](https://www.npmjs.com/package/jszip) | ^3.10 | zmbc-web-player | Binary fixture handling in vitest tests. |
+| [`jszip`](https://www.npmjs.com/package/jszip) | ^3.10 | zmbc-web-platform | Binary fixture handling in vitest tests. |
 
 ---
 
@@ -232,7 +234,7 @@ No copyleft (GPL/LGPL/AGPL) dependencies are admitted. This is enforced by
 
 ## J. Browser API dependencies (web-player orchestration)
 
-The web player (`zmbc-web-player/`) and its shared library
+The web player (`zmbc-web-platform/`) and its shared library
 (`zmbc-web-player-shared/`) rely on browser APIs that are **not** Rust
 crates or npm packages — they are platform capabilities required at
 runtime. See [ARCHITECTURE.md §2.4](ARCHITECTURE.md#24-codec-vs-orchestration--what-decoderts-actually-is)

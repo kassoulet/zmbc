@@ -369,13 +369,13 @@ mod tests {
         (buf, vec![gop_32_offset, gop_16_offset])
     }
 
-    /// Generate the multi-res 2-GOP fixture used by zmbc-web-player tests.
+    /// Generate the multi-res 2-GOP fixture used by zmbc-web-platform tests.
     #[test]
     #[ignore]
     fn generate_multi_res_fixture() {
         let (data, _offsets) = build_test_zmbc_multi_res_2gops_chunked();
-        let path = "../zmbc-web-player/tests/fixtures/multi_res_2gops.zmbc";
-        std::fs::create_dir_all("../zmbc-web-player/tests/fixtures").unwrap();
+        let path = "../zmbc-web-platform/tests/fixtures/multi_res_2gops.zmbc";
+        std::fs::create_dir_all("../zmbc-web-platform/tests/fixtures").unwrap();
         std::fs::write(path, &data).unwrap();
     }
 
@@ -521,13 +521,13 @@ mod tests {
         assert!(u64::from(entries[1].keyframe_block_size) <= data.len() as u64);
     }
 
-    /// Generate a GOP-encoded fixture for the zmbc-web-player test suite.
+    /// Generate a GOP-encoded fixture for the zmbc-web-platform test suite.
     #[test]
     #[ignore]
     fn generate_gop_fixture() {
         let (data, _offsets) = build_test_zmbc_gop_with_footer_chunked();
-        let path = "../zmbc-web-player/tests/fixtures/gop_3frames.zmbc";
-        std::fs::create_dir_all("../zmbc-web-player/tests/fixtures").unwrap();
+        let path = "../zmbc-web-platform/tests/fixtures/gop_3frames.zmbc";
+        std::fs::create_dir_all("../zmbc-web-platform/tests/fixtures").unwrap();
         std::fs::write(path, &data).unwrap();
     }
 }

@@ -26,7 +26,7 @@ cd my-zmbc-site
 
 # 3. Install dependencies
 cargo build --release --workspace    # Rust tools (~3 min first build)
-cd frontend/zmbc-web-player && npm install   # Web player (~30 s)
+cd frontend/zmbc-web-platform && npm install   # Web player (~30 s)
 cd ..
 ```
 
@@ -98,10 +98,14 @@ cp backend/deploy/staging/.env.example .env
 | `ZMBC_S3_UPLOAD_BUCKET` | Bucket name shown in the upload UI (cosmetic) |
 | `ZMBC_TRANSCODE_DEFAULTS` | Optional JSON blob of default transcode settings, e.g. `{"compression":"zstd","zstdLevel":19,"gopSize":256}`. Pre-fills the `#/encode` and upload-portal transcode options; unset fields keep the built-in defaults. |
 | `ZMBC_TRANSCODE_FORCED` | Optional JSON blob of forced transcode settings (same shape). When ANY forced field is set, the transcode settings UI is hidden and the forced values are always used. |
+| `ZMBC_DISABLE_CRT` | Opt-OUT feature flag. Set to a truthy value (`1`/`true`/`yes`/`on`) to hide the CRT-effect selector in both players. Rendering is always nearest-neighbour; no CRT shader runs. Unset = CRT selector shown. |
+| `ZMBC_DISABLE_UPLOAD` | Opt-OUT feature flag. Set to a truthy value to disable the upload portal: the `#/upload` route renders a "not available" notice, and the Upload nav link + empty-state CTA are hidden. Unset = upload portal enabled. |
+| `ZMBC_DISABLE_STUDIO` | Opt-OUT feature flag. Set to a truthy value to disable the studio editor: the `#/studio` route renders a notice, and the Studio nav link, the card ✏️ edit button, and the watch-header Edit link are all hidden. Unset = studio enabled. |
 
 These reach the browser two ways, resolved by the accessors in
-`frontend/zmbc-web-player/src/media-base.ts` (URLs) and
-`frontend/zmbc-web-player/src/transcode-config.ts` (transcode settings):
+`frontend/zmbc-web-platform/src/media-base.ts` (URLs),
+`frontend/zmbc-web-platform/src/transcode-config.ts` (transcode settings) and
+`frontend/zmbc-web-platform/src/features.ts` (feature flags):
 
 **1. Build time (recommended)** — set the env var before `npm run build` and
 Vite bakes it into the bundle:
@@ -124,15 +128,18 @@ environments:
   window.ZMBC_S3_UPLOAD_BUCKET = "upload.my-site.example";
   window.ZMBC_TRANSCODE_DEFAULTS = { "compression": "zstd", "zstdLevel": 19, "gopSize": 256 };
   window.ZMBC_TRANSCODE_FORCED = { "compression": "zstd" }; // hides the transcode settings UI
+  // Read-only deployment: hide the upload portal and studio editor.
+  window.ZMBC_DISABLE_UPLOAD = "1";
+  window.ZMBC_DISABLE_STUDIO = "1";
 </script>
 ```
 
-> **Read these through the accessors in `media-base.ts` / `transcode-config.ts`,
-> never as `window.ZMBC_FOO` directly.** Vite's `define` performs a text substitution:
-> a direct read gets replaced with the build-time literal at compile time, so
-> the runtime global is never consulted and mechanism 2 silently does nothing.
-> The accessors exist to check `window.*` first and fall back to the baked-in
-> value.
+> **Read these through the accessors in `media-base.ts` / `transcode-config.ts` /
+> `features.ts`, never as `window.ZMBC_FOO` directly.** Vite's `define` performs
+> a text substitution: a direct read gets replaced with the build-time literal at
+> compile time, so the runtime global is never consulted and mechanism 2
+> silently does nothing. The accessors exist to check `window.*` first and fall
+> back to the baked-in value.
 
 For the Docker/nginx path, pass them through the `environment` block in
 `backend/deploy/staging/compose.yaml` so they are present for the build stage:
@@ -210,8 +217,8 @@ These need manual editing — they're not covered by `VITE_SITE_TITLE`:
 
 | File | Field | Example |
 |---|---|---|
-| `frontend/zmbc-web-player/public/manifest.json` | PWA manifest `title`, `short_name` | `"lowres.stream Archive"` |
-| `frontend/zmbc-web-player/public/manifest.schema.json` | Schema `$id` URI | `"https://lowres.stream/..."` |
+| `frontend/zmbc-web-platform/public/manifest.json` | PWA manifest `title`, `short_name` | `"lowres.stream Archive"` |
+| `frontend/zmbc-web-platform/public/manifest.schema.json` | Schema `$id` URI | `"https://lowres.stream/..."` |
 | `backend/zmbc-encode-farm/templates/index.html` | Farm dashboard link | `lowres.stream/studio` |
 | `README.md` | Project description | Links to `lowres.stream` |
 | `docs/ARCHITECTURE.md` | Deployment examples | `lowres.stream` hostnames |
@@ -226,7 +233,7 @@ These internal doc comments mention the domain but don't affect functionality:
 
 - `frontend/zmbc-web-player-shared/src/theme.ts` — `Theme management for the lowres.stream web players`
 - `frontend/zmbc-web-player-shared/src/shaders.ts` — `WebGL fragment shaders for the lowres.stream player`
-- `frontend/zmbc-web-player/src/simple-player.ts` — `ZMBC web player — state machine...`
+- `frontend/zmbc-web-platform/src/simple-player.ts` — `ZMBC web player — state machine...`
 
 ### 3.3 Encode Farm Template (internal dashboard)
 
@@ -379,13 +386,13 @@ you want to run a server.
 | You operate | a server, TLS certs, the proxy config | nothing |
 
 The SPA itself is identical in both cases — the only difference is whether
-`ZMBC_MEDIA_BASE_URL` is set. See `frontend/zmbc-web-player/src/media-base.ts`.
+`ZMBC_MEDIA_BASE_URL` is set. See `frontend/zmbc-web-platform/src/media-base.ts`.
 
 ### 5.1 Docker Compose (Production)
 
 ```bash
 # 1. Build the web player
-cd frontend/zmbc-web-player && npm run build && cd ..
+cd frontend/zmbc-web-platform && npm run build && cd ..
 
 # 2. Copy and fill in your .env
 cp backend/deploy/staging/.env.example .env
@@ -427,7 +434,7 @@ export ZMBC_MEDIA_BASE_URL=https://media.my-site.example
 export ZMBC_S3_UPLOAD_URL=https://api.my-site.example/presign
 
 # 3. Build
-cd frontend/zmbc-web-player
+cd frontend/zmbc-web-platform
 npm run build:wasm && npm run build:wasm-encoder
 npm run build            # outputs to dist/
 
@@ -446,21 +453,21 @@ Prerequisites on the bucket:
   means attaching a custom domain to the bucket.
 
 > ⚠️ **Set `ZMBC_MEDIA_BASE_URL`, or the site will look fine and serve the wrong
-> content.** `frontend/zmbc-web-player/public/manifest.json` is a placeholder
+> content.** `frontend/zmbc-web-platform/public/manifest.json` is a placeholder
 > that ships in `dist/`. With no media base configured the SPA falls back to
 > same-origin paths, loads that placeholder from the static host, and shows an
 > empty or stale catalog with no error. The deploy workflow in
-> `.github/workflows/deploy-web-player.yml` fails the build rather than let this
+> `.github/workflows/deploy-web-platform.yml` fails the build rather than let this
 > ship.
 
 Routing needs no configuration: the app uses hash routes (`#/watch?url=…`), so
 there are no server-side rewrite rules to add. Security headers come from
-`frontend/zmbc-web-player/public/_headers` on hosts that read that file
+`frontend/zmbc-web-platform/public/_headers` on hosts that read that file
 (Pages, Netlify); configure the equivalent elsewhere.
 
 #### Continuous deployment
 
-`.github/workflows/deploy-web-player.yml` builds the WASM decoder + encoder,
+`.github/workflows/deploy-web-platform.yml` builds the WASM decoder + encoder,
 builds the bundle, and publishes it. It is skipped unless the repository
 defines a `PAGES_PROJECT` variable, so forks never deploy by accident. The
 workflow header lists the variables and secrets it expects. Only its final
@@ -472,7 +479,7 @@ To serve the bundle and the media from one origin without containers, leave
 `ZMBC_MEDIA_BASE_URL` unset and put a proxy in front:
 
 ```bash
-cd frontend/zmbc-web-player
+cd frontend/zmbc-web-platform
 npm run build       # outputs to dist/
 npx serve dist/ -l 8080
 ```
@@ -539,7 +546,7 @@ via the upload portal.
 
 The browse grid reads from `catalog.json` at the root of the media bucket.
 The authoritative schema is defined in
-[`frontend/zmbc-web-player/public/manifest.schema.json`](../frontend/zmbc-web-player/public/manifest.schema.json).
+[`frontend/zmbc-web-platform/public/manifest.schema.json`](../frontend/zmbc-web-platform/public/manifest.schema.json).
 
 Example entry:
 

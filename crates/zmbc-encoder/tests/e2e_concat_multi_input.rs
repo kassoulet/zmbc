@@ -306,12 +306,14 @@ fn e2e_concat_two_compatible_inputs_sums_frames() {
     );
 }
 
-/// Framerate mismatch across inputs is hard-rejected by
-/// `validate_concat_inputs` before any ffmpeg pipe is spawned —
-/// the binary exits non-zero and stderr names the framerate as the
-/// offending field.
+/// per-GOP variants: a framerate mismatch under explicit `--concat`
+/// is no longer rejected — each input keeps its own frame cadence (
+/// removed the old ffmpeg `-r` coercion) while the header states the first
+/// input's rate. The binary exits 0, the total frame count is the exact
+/// sum of both inputs (no drop/duplication), and the header framerate is
+/// input 1's 30/1.
 #[test]
-fn e2e_concat_framerate_mismatch_is_rejected() {
+fn e2e_concat_framerate_mismatch_keeps_per_gop_cadence() {
     if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
         eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
         return;
@@ -323,12 +325,38 @@ fn e2e_concat_framerate_mismatch_is_rejected() {
     let out = tmp.path().join("concat.zmbc");
 
     // 30/1 vs 60/1 — same dimensions + pix_fmt, only the framerate
-    // numerator differs (the validator compares both num AND den).
+    // numerator differs. Variants tolerates the mismatch.
     generate_test_clip(&clip_a, 64, 48, 30, 1, "rgb24", 1.0);
     generate_test_clip(&clip_b, 64, 48, 60, 1, "rgb24", 1.0);
+    let n_a = clip_frame_count(&clip_a);
+    let n_b = clip_frame_count(&clip_b);
+    assert!(n_a > 0 && n_b > 0, "ffmpeg produced empty source clips");
 
-    run_encoder_concat(&[&clip_a, &clip_b], &out, Some("framerate"));
-    eprintln!("[e2e-concat] framerate-mismatch reject PASS");
+    run_encoder_concat(&[&clip_a, &clip_b], &out, None);
+
+    use zmbc_core::SeekableZmbcReader;
+    let reader = SeekableZmbcReader::new(std::fs::File::open(&out).expect("open .zmbc"))
+        .unwrap_or_else(|e| panic!("parse concat header: {e}"));
+    let header = reader.header().clone();
+    assert_eq!(
+        header.framerate.num, 30,
+        "header framerate must be input 1's rate (30/1), got {}/{}",
+        header.framerate.num, header.framerate.den
+    );
+    assert_eq!(
+        header.framerate.den, 1,
+        "header framerate denominator must be 1"
+    );
+    drop(reader);
+
+    let n_out = zmbc_frame_count(&out);
+    assert_eq!(
+        n_out,
+        n_a + n_b,
+        "mixed-framerate concat frame_count={n_out} != {n_a}+{n_b}; variants must pass \
+         both inputs through at their native cadence"
+    );
+    eprintln!("[e2e-concat] framerate-mismatch variants PASS: {n_a}+{n_b} frames, header 30/1");
 }
 
 /// `--loose-concat` accepts resolution mismatches and rescales every
@@ -526,9 +554,10 @@ fn e2e_concat_multi_res_and_loose_concat_together() {
     let out = tmp.path().join("multi_res_loose.zmbc");
 
     // 64×48 rgb24 and 96×72 rgb565le — different resolution AND pixel
-    // format. Without these flags the encoder rejects both mismatches;
-    // with both flags it should keep native resolutions and re-encode
-    // the second input to the first input's pixel format.
+    // format. `--loose-concat` wins over per-GOP variants (streaming.rs
+    // neutralizes variants when loose is set): the output keeps native
+    // resolutions via `--multi-res` and re-encodes input 2's pixel format
+    // to the first input's spec.
     generate_test_clip(&clip_a, 64, 48, 30, 1, "rgb24", 1.0);
     generate_test_clip(&clip_b, 96, 72, 30, 1, "rgb565le", 1.0);
 
@@ -612,11 +641,14 @@ fn e2e_concat_multi_res_and_loose_concat_together() {
     );
 }
 
-/// Pixel-format mismatch across inputs is hard-rejected. Same shape
-/// as the framerate-mismatch test — ffmpeg never gets a second pipe
-/// started because the upfront probe loop catches the diff.
+/// per-GOP variants: a pixel-format mismatch under explicit `--concat`
+/// is now supported — input 2 keeps its native Rgb555 while the header
+/// becomes the greedy-max Rgb888, FLAG_PER_GOP_PIXEL_FORMAT is set, and
+/// every GOP carries a `gop_pixel_format` stamp. `--no-per-gop-pal8-detect`
+/// keeps the only per-GOP pf stamps coming from the variants path (the
+/// small testsrc clips would otherwise be pal8 auto-detected).
 #[test]
-fn e2e_concat_pixel_format_mismatch_is_rejected() {
+fn e2e_concat_pixel_format_mismatch_uses_per_gop_variants() {
     if !ffmpeg_available() || !ffprobe_available() || !cargo_available() {
         eprintln!("SKIPPING: ffmpeg/ffprobe/cargo not on PATH.");
         return;
@@ -627,12 +659,100 @@ fn e2e_concat_pixel_format_mismatch_is_rejected() {
     let clip_b = tmp.path().join("b.mkv");
     let out = tmp.path().join("concat.zmbc");
 
-    // 30/1 vs 30/1 — same framerate, different pix_fmt.
+    // 30/1 vs 30/1 — same framerate + dims, different pix_fmt.
     generate_test_clip(&clip_a, 64, 48, 30, 1, "rgb24", 1.0);
     generate_test_clip(&clip_b, 64, 48, 30, 1, "rgb555le", 1.0);
+    let n_a = clip_frame_count(&clip_a);
+    let n_b = clip_frame_count(&clip_b);
+    assert!(n_a > 0 && n_b > 0, "ffmpeg produced empty source clips");
 
-    run_encoder_concat(&[&clip_a, &clip_b], &out, Some("pixel format"));
-    eprintln!("[e2e-concat] pixel-format-mismatch reject PASS");
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .arg("encode")
+        .arg("--concat")
+        .arg("--from-video")
+        .arg(&clip_a)
+        .arg("--from-video")
+        .arg(&clip_b)
+        .arg("-o")
+        .arg(&out)
+        .arg("--mode")
+        .arg("zlib")
+        .arg("--no-audio")
+        .arg("--no-per-gop-pal8-detect");
+    cmd.stdin(std::process::Stdio::null());
+    let output = cmd.output().expect("spawn cargo run --bin zmbc-encoder");
+    assert!(
+        output.status.success(),
+        "explicit --concat with mixed pixel formats failed (status={}):\nStderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    use zmbc_core::{ContainerBlock, SeekableZmbcReader};
+    let mut reader = SeekableZmbcReader::new(std::fs::File::open(&out).expect("open .zmbc"))
+        .unwrap_or_else(|e| panic!("parse concat header: {e}"));
+    let header = reader.header().clone();
+    assert_eq!(
+        header.pixel_format,
+        zmbc_core::PixelFormat::Rgb888,
+        "header pixel format must be the greedy max (rgb24 bpp=3 > rgb555le bpp=2)"
+    );
+    assert!(
+        header.flags.has_per_gop_pixel_format(),
+        "FLAG_PER_GOP_PIXEL_FORMAT must be set for a mixed-pixel-format explicit concat"
+    );
+
+    // Walk GOPs: input 1 (Rgb888) and input 2 (Rgb555) each stamp their
+    // own `gop_pixel_format` byte (input 1's stamp equals the header
+    // format; input 2's must be Rgb555).
+    let mut gop_idx = 0usize;
+    let mut saw_rgb555 = false;
+    while let Some(block) = reader.next_frame().expect("next_frame") {
+        let ContainerBlock::Gop(gb) = &block;
+        let pf = gb
+            .gop_pixel_format
+            .and_then(|raw| zmbc_core::PixelFormat::try_from(raw).ok());
+        eprintln!("[e2e-concat-pf] GOP #{gop_idx}: gop_pixel_format={:?}", pf);
+        if gop_idx == 1 {
+            saw_rgb555 = pf == Some(zmbc_core::PixelFormat::Rgb555);
+        }
+        gop_idx += 1;
+    }
+    assert!(gop_idx >= 2, "expected ≥2 GOPs for 2 inputs, got {gop_idx}");
+    assert!(
+        saw_rgb555,
+        "input 2's GOP must stamp Rgb555 (per-GOP pixel format byte)"
+    );
+    drop(reader);
+
+    assert_eq!(
+        zmbc_frame_count(&out),
+        n_a + n_b,
+        "mixed-pixel-format concat frame_count must sum inputs"
+    );
+
+    // `verify` decodes every GOP with its own pixel format.
+    let verify = Command::new(env!("CARGO"))
+        .current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .arg("verify")
+        .arg("--input")
+        .arg(&out)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn zmbc-encoder verify");
+    assert!(
+        verify.status.success(),
+        "verify failed on mixed-pixel-format explicit concat (status={}):\nStderr:\n{}",
+        verify.status,
+        String::from_utf8_lossy(&verify.stderr),
+    );
+
+    eprintln!(
+        "[e2e-concat-pf] PASS: {n_a}+{n_b} frames, greedy-max header, per-GOP pf stamps, verify clean"
+    );
 }
 
 /// Bare `--report` into a folder output: `-o <dir>/ --report` must write

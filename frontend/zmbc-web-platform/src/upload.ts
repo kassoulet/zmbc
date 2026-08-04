@@ -567,6 +567,28 @@ const TEMPLATE = `
       <div class="upload-progress-detail" id="upload-progress-detail"></div>
     </div>
 
+    <!-- ── Transcode Result (AVI → .zmbc) ── -->
+    <div id="upload-transcode-result" class="upload-transcode-result" hidden>
+      <div class="upload-result-card success">
+        <div class="upload-result-icon success">✓</div>
+        <div class="upload-result-body">
+          <span class="upload-result-title">Transcode complete!</span>
+          <span class="upload-result-detail" id="upload-transcode-detail"></span>
+        </div>
+      </div>
+      <div class="upload-transcode-info" id="upload-transcode-info"></div>
+      <div class="upload-transcode-actions">
+        <button id="upload-download-btn" class="upload-btn upload-btn-primary">
+          <span class="upload-btn-icon">💾</span>
+          <span class="upload-btn-text">Download .zmbc</span>
+        </button>
+        <button id="upload-download-meta-btn" class="upload-btn upload-btn-secondary">
+          <span class="upload-btn-icon">📦</span>
+          <span class="upload-btn-text">Download .zmbc + .meta.json</span>
+        </button>
+      </div>
+    </div>
+
     <!-- ── Result ── -->
     <div id="upload-result-section" class="upload-result-section" hidden>
       <div class="upload-result-card" id="upload-result-card">

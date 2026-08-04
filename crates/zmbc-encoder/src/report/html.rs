@@ -506,7 +506,18 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     // count so a 720-GOP video still reads cleanly. Chart renders ALL
     // GOPs — there is no companion cap matching the dropped table cap.
     out.push_str("<h3>Per-GOP video size</h3>\n");
-    out.push_str("<p class=\"legend\">Stacked columns: <span style=\"color:#4a78c8\">▊ video</span> + <span style=\"color:#3d9e6a\">▊ audio</span> = GOP payload total (Y-axis auto-scaled in B/KiB/MiB). Dashed red line = mean of total across all GOPs. Hover a segment for exact byte counts.</p>\n");
+    // /§6.34: when the file mixes per-GOP pixel formats and/or
+    // resolutions, the chart colors each video bar by its GOP's variant —
+    // say so in the legend.
+    let video_legend = match chart_coloring(per_gop_stats) {
+        ChartColoring::PixelFormat => "▊ video (bar color = GOP pixel format)",
+        ChartColoring::Resolution => "▊ video (bar color = GOP resolution)",
+        ChartColoring::Variant => "▊ video (bar color = GOP variant — pixel format × resolution)",
+        ChartColoring::Uniform => "▊ video",
+    };
+    out.push_str(&format!(
+        "<p class=\"legend\">Stacked columns: <span style=\"color:#4a78c8\">{video_legend}</span> + <span style=\"color:#3d9e6a\">▊ audio</span> = GOP payload total (Y-axis auto-scaled in B/KiB/MiB). Dashed red line = mean of total across all GOPs. Hover a segment for exact byte counts.</p>\n"
+    ));
     out.push_str(&render_per_gop_chart_svg(per_gop_stats));
 
     // ── Per-GOP detail table: ALL GOPs visible (no 50-row cap) ────────────
@@ -554,8 +565,11 @@ fn render_per_gop_section(per_gop_stats: &[zmbc_core::GopStat]) -> String {
 }
 
 /// Render an inline SVG stacked-bar chart of GOP video + audio bytes
-/// across all GOPs. Video is the bottom segment (blue), audio is the
-/// top segment (green/teal), stacked so the bar height shows their sum.
+/// across all GOPs. Video is the bottom segment (blue, or colored by
+/// the GOP's variant when the file is heterogeneous: pixel format only
+///, resolution only (§6.34 multi-res concat), or
+/// both combined — see [`ChartColoring`]), audio is the top segment
+/// (green/teal), stacked so the bar height shows their sum.
 ///
 /// Self-contained: no JS, no external deps. Each bar segment is a
 /// `<rect>` with a `<title>` child providing a hover tooltip with the
@@ -585,6 +599,18 @@ pub(crate) fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> 
     if n == 0 {
         return String::new();
     }
+
+    // /§6.34 coloring: a heterogeneous concat may vary per-GOP
+    // pixel formats and/or per-GOP resolutions (each input keeps its own
+    // dimensions in multi-res variants). Detect which dimension(s) vary:
+    //   PixelFormat — only formats vary → per-format colors
+    //   Resolution  — only resolutions vary → per-resolution colors
+    //   Variant     — both vary → per-(format × resolution) colors
+    // Uniform/unknown files keep the single blue.
+    let coloring = chart_coloring(per_gop_stats);
+    let distinct_pfs = distinct_gop_pixel_formats(per_gop_stats);
+    let distinct_res = distinct_gop_resolutions(per_gop_stats);
+    let distinct_variants = distinct_gop_variants(per_gop_stats);
 
     // ── viewBox layout ────────────────────────────────────────────────────
     const VW: f64 = 1000.0;
@@ -658,14 +684,17 @@ pub(crate) fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> 
         let t = v + a;
         let bar_x = PLOT_X + i as f64 * bar_w + inner_offset;
 
-        // Video segment (bottom, blue). Always drawn when v > 0.
+        // Video segment (bottom, blue, or colored by the GOP's variant
+        // when the file mixes formats/resolutions). Always drawn when v>0.
         if v > 0 {
             let v_h = (v as f64 / y_max) * PLOT_H;
             let v_y = PLOT_Y + PLOT_H - v_h;
+            let (bar_class, variant_tag) =
+                chart_bar_class_and_tag(coloring, g, &distinct_res, &distinct_variants);
             out.push_str(&format!(
                 "<rect x=\"{bar_x:.2}\" y=\"{v_y:.2}\" width=\"{inner_w:.2}\" \
-                 height=\"{v_h:.2}\" class=\"chart-bar\">\
-                 <title>GOP {i} video: {v} ({v_human})</title></rect>\n",
+                 height=\"{v_h:.2}\" class=\"{bar_class}\">\
+                 <title>GOP {i} video{variant_tag}: {v} ({v_human})</title></rect>\n",
                 v_human = format_bytes_short(v)
             ));
         } // Audio segment (top, green/teal). Always drawn when a > 0.
@@ -724,6 +753,52 @@ pub(crate) fn render_per_gop_chart_svg(per_gop_stats: &[zmbc_core::GopStat]) -> 
     }
 
     out.push_str("</svg>\n");
+
+    // /§6.34: variant legend — only emitted when the file actually
+    // mixes formats and/or resolutions (uniform/unknown files keep the
+    // single-color chart). The label explains what the bar color means.
+    match coloring {
+        ChartColoring::Uniform => {}
+        ChartColoring::PixelFormat => {
+            out.push_str("<p class=\"legend\">Video bars colored by GOP pixel format:");
+            for pf in &distinct_pfs {
+                let name = match PixelFormat::try_from(*pf) {
+                    Ok(p) => pixel_format_name(p),
+                    Err(_) => "unknown",
+                };
+                out.push_str(&format!(
+                    " <span class=\"swatch\" style=\"background:{}\"></span>{}",
+                    pixel_format_color(*pf),
+                    name
+                ));
+            }
+            out.push_str("</p>\n");
+        }
+        ChartColoring::Resolution => {
+            out.push_str("<p class=\"legend\">Video bars colored by GOP resolution:");
+            for (i, &(w, h)) in distinct_res.iter().enumerate() {
+                out.push_str(&format!(
+                    " <span class=\"swatch\" style=\"background:{}\"></span>{}×{}",
+                    variant_color(i),
+                    w,
+                    h
+                ));
+            }
+            out.push_str("</p>\n");
+        }
+        ChartColoring::Variant => {
+            out.push_str("<p class=\"legend\">Video bars colored by GOP variant (pixel format × resolution):");
+            for (i, &(pf, w, h)) in distinct_variants.iter().enumerate() {
+                out.push_str(&format!(
+                    " <span class=\"swatch\" style=\"background:{}\"></span>{}",
+                    variant_color(i),
+                    variant_label(pf, w, h)
+                ));
+            }
+            out.push_str("</p>\n");
+        }
+    }
+
     out
 }
 
@@ -873,6 +948,219 @@ fn pixel_format_name(p: PixelFormat) -> &'static str {
     }
 }
 
+/// Distinct non-zero per-GOP pixel-format bytes present in the stats, in
+/// first-seen order. `0` (unknown / synthetic stats) is skipped. Returns
+/// an empty vec when the file is uniform or the stats never populated the
+/// field — callers keep the single-color chart in that case.
+fn distinct_gop_pixel_formats(per_gop_stats: &[zmbc_core::GopStat]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for g in per_gop_stats {
+        let pf = g.gop_pixel_format;
+        if pf != 0 && !out.contains(&pf) {
+            out.push(pf);
+        }
+    }
+    out
+}
+
+/// How the per-GOP chart colors its video bars when the file is
+/// heterogeneous.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChartColoring {
+    /// Single pixel format + single resolution (or never populated) —
+    /// classic single-blue chart.
+    Uniform,
+    /// ≥2 distinct per-GOP pixel formats at a uniform resolution.
+    PixelFormat,
+    /// ≥2 distinct per-GOP resolutions at a uniform pixel format.
+    Resolution,
+    /// Both formats AND resolutions vary per GOP — color by the combined
+    /// (pixel format × resolution) variant.
+    Variant,
+}
+
+/// Classify how the per-GOP chart should color its video bars. Resolution
+/// is considered only when the per-GOP dims were populated (`gop_width` /
+/// `gop_height` non-zero); a multi-res file whose stats never populated
+/// the dims behaves like a uniform-res file (wins — the older,
+/// more widely exercised feature).
+fn chart_coloring(per_gop_stats: &[zmbc_core::GopStat]) -> ChartColoring {
+    let multi_pf = distinct_gop_pixel_formats(per_gop_stats).len() > 1;
+    let multi_res = distinct_gop_resolutions(per_gop_stats).len() > 1;
+    match (multi_pf, multi_res) {
+        (true, true) => ChartColoring::Variant,
+        (true, false) => ChartColoring::PixelFormat,
+        (false, true) => ChartColoring::Resolution,
+        (false, false) => ChartColoring::Uniform,
+    }
+}
+
+/// Distinct non-zero per-GOP `(width, height)` pairs, in first-seen order.
+/// `(0, 0)` (unknown / synthetic stats) is skipped. Returns an empty vec
+/// when every GOP has unknown dims — callers keep uniform coloring.
+fn distinct_gop_resolutions(per_gop_stats: &[zmbc_core::GopStat]) -> Vec<(u16, u16)> {
+    let mut out: Vec<(u16, u16)> = Vec::new();
+    for g in per_gop_stats {
+        let res = (g.gop_width, g.gop_height);
+        if res != (0, 0) && !out.contains(&res) {
+            out.push(res);
+        }
+    }
+    out
+}
+
+/// Distinct non-zero per-GOP `(pixel_format, width, height)` triples, in
+/// first-seen order. Triples with pf `0` AND dims `(0, 0)` (fully
+/// unknown / synthetic) are skipped; a triple with either populated is
+/// kept (partial info is still colorable).
+fn distinct_gop_variants(per_gop_stats: &[zmbc_core::GopStat]) -> Vec<(u8, u16, u16)> {
+    let mut out: Vec<(u8, u16, u16)> = Vec::new();
+    for g in per_gop_stats {
+        let v = (g.gop_pixel_format, g.gop_width, g.gop_height);
+        if v != (0, 0, 0) && !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Compute the CSS class + tooltip tag for one GOP's video bar segment
+/// under the active [`ChartColoring`] mode. Returns `(class, tag)` where
+/// `tag` is the parenthesised variant label (empty when the GOP's data is
+/// unknown or the mode is Uniform). Unknown per-GOP data falls back to the
+/// default `chart-bar` class — never a duplicate `chart-bar chart-bar`.
+fn chart_bar_class_and_tag(
+    coloring: ChartColoring,
+    g: &zmbc_core::GopStat,
+    distinct_res: &[(u16, u16)],
+    distinct_variants: &[(u8, u16, u16)],
+) -> (String, String) {
+    match coloring {
+        ChartColoring::Uniform => ("chart-bar".to_string(), String::new()),
+        ChartColoring::PixelFormat => {
+            let pf_cls = pixel_format_bar_class(g.gop_pixel_format);
+            // Guard: unknown formats fall back to the default class —
+            // don't emit a duplicate `chart-bar chart-bar`.
+            let bar_class = if pf_cls == "chart-bar" {
+                "chart-bar".to_string()
+            } else {
+                format!("chart-bar {pf_cls}")
+            };
+            let tag = match PixelFormat::try_from(g.gop_pixel_format) {
+                Ok(pf) => format!(" ({})", pixel_format_name(pf)),
+                Err(_) => String::new(),
+            };
+            (bar_class, tag)
+        }
+        ChartColoring::Resolution => {
+            let res = (g.gop_width, g.gop_height);
+            match distinct_res.iter().position(|&r| r == res) {
+                Some(i) => (
+                    // Cycle the class index through the palette exactly like
+                    // `variant_color` does, so bars and legend swatches stay
+                    // in sync for files with more distinct values than CSS
+                    // classes exist (the class rule set is fixed in STYLE).
+                    format!("chart-bar chart-bar-res-{}", i % RES_VARIANT_COUNT),
+                    format!(" ({}×{})", res.0, res.1),
+                ),
+                // Unknown dims within a multi-res file: keep one class.
+                None => ("chart-bar".to_string(), String::new()),
+            }
+        }
+        ChartColoring::Variant => {
+            let v = (g.gop_pixel_format, g.gop_width, g.gop_height);
+            match distinct_variants.iter().position(|&x| x == v) {
+                Some(i) => (
+                    format!("chart-bar chart-bar-var-{}", i % RES_VARIANT_COUNT),
+                    format!(" ({})", variant_label(v.0, v.1, v.2)),
+                ),
+                // Fully-unknown variant within a mixed file: one class.
+                None => ("chart-bar".to_string(), String::new()),
+            }
+        }
+    }
+}
+
+/// Combined human-readable label for a per-GOP variant: `Pal8 320×200`
+/// (format + resolution). Drops whichever part is unknown — a GOP with
+/// dims but no format reads `320×200`, one with a format but no dims
+/// reads `Pal8`.
+fn variant_label(pf: u8, w: u16, h: u16) -> String {
+    let pf_part = match PixelFormat::try_from(pf) {
+        Ok(p) => pixel_format_name(p).to_string(),
+        Err(_) => String::new(),
+    };
+    let res_part = if w != 0 && h != 0 {
+        format!("{w}×{h}")
+    } else {
+        String::new()
+    };
+    match (pf_part.is_empty(), res_part.is_empty()) {
+        (false, false) => format!("{pf_part} {res_part}"),
+        (false, true) => pf_part,
+        (true, false) => res_part,
+        (true, true) => String::new(),
+    }
+}
+
+/// Chart bar CSS class for a per-GOP pixel-format byte.
+/// Unknown formats fall back to the default `chart-bar` class.
+fn pixel_format_bar_class(pf: u8) -> &'static str {
+    match PixelFormat::try_from(pf) {
+        Ok(PixelFormat::Pal8) => "chart-bar-pf-pal8",
+        Ok(PixelFormat::Rgb555) => "chart-bar-pf-rgb555",
+        Ok(PixelFormat::Rgb565) => "chart-bar-pf-rgb565",
+        Ok(PixelFormat::Rgb888) => "chart-bar-pf-rgb888",
+        Ok(PixelFormat::Xrgb8888) => "chart-bar-pf-xrgb8888",
+        Err(_) => "chart-bar",
+    }
+}
+
+/// Fill color for a per-GOP pixel-format byte, used for legend swatches
+/// (must match the `chart-bar-pf-*` CSS fills).
+fn pixel_format_color(pf: u8) -> &'static str {
+    match PixelFormat::try_from(pf) {
+        Ok(PixelFormat::Pal8) => "#4a78c8",
+        Ok(PixelFormat::Rgb555) => "#c86ad0",
+        Ok(PixelFormat::Rgb565) => "#c8a04a",
+        Ok(PixelFormat::Rgb888) => "#4ac8c8",
+        Ok(PixelFormat::Xrgb8888) => "#9a6ae8",
+        Err(_) => "#4a78c8",
+    }
+}
+
+/// Legend-swatch fill for the resolution/variant at first-seen index `i`
+/// (must match the `chart-bar-res-*` / `chart-bar-var-*` CSS fills).
+/// Cycles through the palette for files with more distinct values than
+/// there are palette entries — `chart_bar_class_and_tag` cycles its class
+/// index by the same count so bars and legend swatches never desync.
+///
+/// Note: the palette is only used in Resolution/Variant modes, which are
+/// mutually exclusive with the pixel-format mode within one chart,
+/// so entries may overlap pixel-format fills (e.g. amber below is the
+/// same as `chart-bar-pf-rgb565`).
+fn variant_color(i: usize) -> &'static str {
+    RES_VARIANT_COLORS[i % RES_VARIANT_COUNT]
+}
+
+/// Number of [`RES_VARIANT_COLORS`] palette entries — the CSS in [`STYLE`]
+/// defines exactly this many `.chart-bar-res-*` / `.chart-bar-var-*`
+/// rules, and both the bar-class and legend-swatch indexes cycle by it.
+const RES_VARIANT_COUNT: usize = 8;
+
+/// Fill palette for per-resolution / per-variant bar coloring
+/// (Resolution and Variant [`ChartColoring`] modes).
+const RES_VARIANT_COLORS: [&str; RES_VARIANT_COUNT] = [
+    "#d85a4a", // red
+    "#c8a04a", // amber
+    "#5a9ec8", // slate blue
+    "#8a6ac8", // violet
+    "#4ac8a0", // teal-green
+    "#c88a4a", // orange
+    "#6ac85a", // green
+    "#c85ac8", // magenta
+];
+
 /// Map a [`CompressionType`] variant to its human-readable label
 /// (as displayed in the report's Output section).
 fn compression_name(c: CompressionType) -> &'static str {
@@ -957,6 +1245,51 @@ code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; font-fam
 .chart-bar:hover { fill: #6a98e8; stroke: #4a78c8; stroke-width: 0.3; }
 .chart-audio-bar { fill: #3d9e6a; transition: fill 0.15s linear; }
 .chart-audio-bar:hover { fill: #5dbe8a; stroke: #3d9e6a; stroke-width: 0.3; }
+.chart-bar-pf-pal8 { fill: #4a78c8; }
+.chart-bar-pf-pal8:hover { fill: #6a98e8; }
+.chart-bar-pf-rgb555 { fill: #c86ad0; }
+.chart-bar-pf-rgb555:hover { fill: #e88af0; }
+.chart-bar-pf-rgb565 { fill: #c8a04a; }
+.chart-bar-pf-rgb565:hover { fill: #e8c06a; }
+.chart-bar-pf-rgb888 { fill: #4ac8c8; }
+.chart-bar-pf-rgb888:hover { fill: #6ae8e8; }
+.chart-bar-pf-xrgb8888 { fill: #9a6ae8; }
+.chart-bar-pf-xrgb8888:hover { fill: #ba8af8; }
+/* §6.34 per-GOP resolutions: bars colored by first-seen resolution.
+   Palette entries must match variant_color() in Rust. */
+.chart-bar-res-0 { fill: #d85a4a; }
+.chart-bar-res-0:hover { fill: #f87a6a; }
+.chart-bar-res-1 { fill: #c8a04a; }
+.chart-bar-res-1:hover { fill: #e8c06a; }
+.chart-bar-res-2 { fill: #5a9ec8; }
+.chart-bar-res-2:hover { fill: #7abee8; }
+.chart-bar-res-3 { fill: #8a6ac8; }
+.chart-bar-res-3:hover { fill: #aa8ae8; }
+.chart-bar-res-4 { fill: #4ac8a0; }
+.chart-bar-res-4:hover { fill: #6ae8c0; }
+.chart-bar-res-5 { fill: #c88a4a; }
+.chart-bar-res-5:hover { fill: #e8aa6a; }
+.chart-bar-res-6 { fill: #6ac85a; }
+.chart-bar-res-6:hover { fill: #8ae87a; }
+.chart-bar-res-7 { fill: #c85ac8; }
+.chart-bar-res-7:hover { fill: #e87ae8; }
+/* + §6.34 combined: bars colored by first-seen (format × res) variant. */
+.chart-bar-var-0 { fill: #d85a4a; }
+.chart-bar-var-0:hover { fill: #f87a6a; }
+.chart-bar-var-1 { fill: #c8a04a; }
+.chart-bar-var-1:hover { fill: #e8c06a; }
+.chart-bar-var-2 { fill: #5a9ec8; }
+.chart-bar-var-2:hover { fill: #7abee8; }
+.chart-bar-var-3 { fill: #8a6ac8; }
+.chart-bar-var-3:hover { fill: #aa8ae8; }
+.chart-bar-var-4 { fill: #4ac8a0; }
+.chart-bar-var-4:hover { fill: #6ae8c0; }
+.chart-bar-var-5 { fill: #c88a4a; }
+.chart-bar-var-5:hover { fill: #e8aa6a; }
+.chart-bar-var-6 { fill: #6ac85a; }
+.chart-bar-var-6:hover { fill: #8ae87a; }
+.chart-bar-var-7 { fill: #c85ac8; }
+.chart-bar-var-7:hover { fill: #e87ae8; }
 .chart-mean { stroke: #d44; }
 .chart-mean-label { font-family: ui-monospace, "JetBrains Mono", Consolas, monospace;
                     font-size: 10px; fill: #d44; }
@@ -967,6 +1300,48 @@ code { background: #8882; padding: 0.05rem 0.25rem; border-radius: 2px; font-fam
   .chart-bar:hover { fill: #8ab8ff; stroke: #6a98e8; }
   .chart-audio-bar { fill: #4db87a; }
   .chart-audio-bar:hover { fill: #6dd89a; stroke: #4db87a; }
+  .chart-bar-pf-pal8 { fill: #6a98e8; }
+  .chart-bar-pf-pal8:hover { fill: #8ab8ff; }
+  .chart-bar-pf-rgb555 { fill: #e88af0; }
+  .chart-bar-pf-rgb555:hover { fill: #f8aaff; }
+  .chart-bar-pf-rgb565 { fill: #e8c06a; }
+  .chart-bar-pf-rgb565:hover { fill: #f8d08a; }
+  .chart-bar-pf-rgb888 { fill: #6ae8e8; }
+  .chart-bar-pf-rgb888:hover { fill: #8affff; }
+  .chart-bar-pf-xrgb8888 { fill: #ba8af8; }
+  .chart-bar-pf-xrgb8888:hover { fill: #caaaff; }
+  .chart-bar-res-0 { fill: #f87a6a; }
+  .chart-bar-res-0:hover { fill: #ff9a8a; }
+  .chart-bar-res-1 { fill: #e8c06a; }
+  .chart-bar-res-1:hover { fill: #ffd88a; }
+  .chart-bar-res-2 { fill: #7abee8; }
+  .chart-bar-res-2:hover { fill: #9ad8ff; }
+  .chart-bar-res-3 { fill: #aa8ae8; }
+  .chart-bar-res-3:hover { fill: #caaaff; }
+  .chart-bar-res-4 { fill: #6ae8c0; }
+  .chart-bar-res-4:hover { fill: #8affd8; }
+  .chart-bar-res-5 { fill: #e8aa6a; }
+  .chart-bar-res-5:hover { fill: #ffc88a; }
+  .chart-bar-res-6 { fill: #8ae87a; }
+  .chart-bar-res-6:hover { fill: #aaff9a; }
+  .chart-bar-res-7 { fill: #e87ae8; }
+  .chart-bar-res-7:hover { fill: #ff9aff; }
+  .chart-bar-var-0 { fill: #f87a6a; }
+  .chart-bar-var-0:hover { fill: #ff9a8a; }
+  .chart-bar-var-1 { fill: #e8c06a; }
+  .chart-bar-var-1:hover { fill: #ffd88a; }
+  .chart-bar-var-2 { fill: #7abee8; }
+  .chart-bar-var-2:hover { fill: #9ad8ff; }
+  .chart-bar-var-3 { fill: #aa8ae8; }
+  .chart-bar-var-3:hover { fill: #caaaff; }
+  .chart-bar-var-4 { fill: #6ae8c0; }
+  .chart-bar-var-4:hover { fill: #8affd8; }
+  .chart-bar-var-5 { fill: #e8aa6a; }
+  .chart-bar-var-5:hover { fill: #ffc88a; }
+  .chart-bar-var-6 { fill: #8ae87a; }
+  .chart-bar-var-6:hover { fill: #aaff9a; }
+  .chart-bar-var-7 { fill: #e87ae8; }
+  .chart-bar-var-7:hover { fill: #ff9aff; }
   .chart-label { fill: #aaa; }
   .chart-mean-label { fill: #f88; }
   .gop-chart { background: #ffffff08; }

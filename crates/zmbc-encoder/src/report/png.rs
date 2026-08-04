@@ -39,16 +39,17 @@ pub fn encode_png_base64(rgba: &[u8], width: u32, height: u32) -> Result<String,
     Ok(STANDARD.encode(&out))
 }
 
-/// Encode a flat RGBA buffer through [`ravif`] (AVIF) → base64 → `String`
-/// for `<img src="data:image/avif;base64,...">` embedding.
+/// Encode a flat RGBA buffer through [`ravif`] (AVIF) → raw file bytes.
 ///
-/// AVIF provides ~50% smaller files than PNG at 0.85 quality for
-/// demoscene captures (solid colours, sharp edges, limited palette).
+/// This is the file-writing variant (thumbnail sheets, card images);
+/// [`encode_avif_base64`] wraps it for
+/// `<img src="data:image/avif;base64,...">` embedding. AVIF provides
+/// ~50% smaller files than PNG at 0.85 quality for demoscene captures
+/// (solid colours, sharp edges, limited palette).
 ///
 /// Falls back cleanly: returns `Err` if encoding fails so callers can
 /// fall back to [`encode_png_base64`].
-#[allow(dead_code)]
-pub fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, String> {
+pub fn encode_avif_bytes(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     use ravif::{Encoder, Img};
     use rgb::FromSlice;
 
@@ -56,7 +57,7 @@ pub fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String
     let expected = (width as usize) * (height as usize) * 4;
     if rgba.len() != expected {
         return Err(format!(
-            "encode_avif_base64: rgba.len()={} != width*height*4={}",
+            "encode_avif_bytes: rgba.len()={} != width*height*4={}",
             rgba.len(),
             expected
         ));
@@ -69,5 +70,19 @@ pub fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String
         .encode_rgba(img)
         .map_err(|e| format!("AVIF encode: {e}"))?;
 
-    Ok(STANDARD.encode(&encoded.avif_file))
+    Ok(encoded.avif_file)
+}
+
+/// Encode a flat RGBA buffer through [`ravif`] (AVIF) → base64 → `String`
+/// for `<img src="data:image/avif;base64,...">` embedding.
+///
+/// AVIF provides ~50% smaller files than PNG at 0.85 quality for
+/// demoscene captures (solid colours, sharp edges, limited palette).
+///
+/// Falls back cleanly: returns `Err` if encoding fails so callers can
+/// fall back to [`encode_png_base64`].
+#[allow(dead_code)]
+pub fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, String> {
+    let bytes = encode_avif_bytes(rgba, width, height)?;
+    Ok(STANDARD.encode(&bytes))
 }

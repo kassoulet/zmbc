@@ -112,13 +112,13 @@ done < <(find . \( -type d -name .git \) -prune \
                           -o -name .pytest_cache -o -name .mypy_cache \
                           -o -name .ruff_cache -o -name .vite \
                           -o -name playwright-report -o -name coverage \
-                          -o -path './frontend/zmbc-web-player/pkg*' \
-                          -o -path './frontend/zmbc-web-player/dist' \
+                          -o -path './frontend/zmbc-web-platform/pkg*' \
+                          -o -path './frontend/zmbc-web-platform/dist' \
                           -o -path './frontend/zmbc-web-player-shared/dist' \) \
              -print -prune 2>/dev/null)
 
 # dev.log is a file — the pass above matches dirs only
-add_dir "dev.log" "frontend/zmbc-web-player/dev.log"
+add_dir "dev.log" "frontend/zmbc-web-platform/dev.log"
 
 # ── --data: farm runtime data, benchmarks, reports (all gitignored) ────────
 if [ "$CLEAN_DATA" = true ]; then
@@ -200,5 +200,5 @@ fi
 
 echo ""
 ok "Cleared $removed item(s). Fresh build cycle ready:"
-info "  cargo build --workspace && (cd frontend/zmbc-web-player && npm install)"
+info "  cargo build --workspace && (cd frontend/zmbc-web-platform && npm install)"
 echo ""

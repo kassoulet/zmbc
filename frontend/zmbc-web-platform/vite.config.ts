@@ -82,7 +82,7 @@ function versionsPlugin(): Plugin {
         { name: "zmbc-player (desktop)", version: playerVer, size: "—" },
         { name: "zmbc-encoder (CLI)", version: encoderVer, size: "—" },
         { name: "zmbc-web-player-shared", version: sharedVer, size: "—" },
-        { name: "zmbc-web-player (build)", version: webVer, size: "—" },
+        { name: "zmbc-web-platform (build)", version: webVer, size: "—" },
       ];
 
       // Build note string for WASM binaries
@@ -141,6 +141,16 @@ export default defineConfig({
       JSON.stringify(process.env.ZMBC_TRANSCODE_DEFAULTS || ""),
     __ZMBC_TRANSCODE_FORCED__:
       JSON.stringify(process.env.ZMBC_TRANSCODE_FORCED || ""),
+    // Feature flags, read through src/features.ts. Each is an opt-OUT:
+    // set the env var to a truthy value ("1"/"true"/"yes"/"on") to
+    // disable the feature; unset keeps it enabled. Runtime overrides via
+    // window.ZMBC_DISABLE_* (see features.ts).
+    __ZMBC_DISABLE_CRT__:
+      JSON.stringify(process.env.ZMBC_DISABLE_CRT || ""),
+    __ZMBC_DISABLE_UPLOAD__:
+      JSON.stringify(process.env.ZMBC_DISABLE_UPLOAD || ""),
+    __ZMBC_DISABLE_STUDIO__:
+      JSON.stringify(process.env.ZMBC_DISABLE_STUDIO || ""),
   },
   plugins: [versionsPlugin()],
   base: "./",

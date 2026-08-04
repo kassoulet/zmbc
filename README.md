@@ -3,6 +3,7 @@
 [![CI](https://github.com/kassoulet/zmbv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kassoulet/zmbv/actions)
 [![Rust](https://img.shields.io/badge/MSRV-1.97.0-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue)](LICENSE-MIT)
+[![Built with DeepSeek](https://vibecoded.fyi/badges/terminal/llms/deepseek.svg)](https://vibecoded.fyi/)
 
 > **⚠️ Pre-1.0.** The wire format is still evolving in place. No backward-compatibility shims.
 > Pin to a commit if you need stability.
@@ -119,7 +120,7 @@ Nearest-neighbor rendering, keyboard-driven. No CLI args needed — everything t
 
 ### Web player
 
-`frontend/zmbc-web-player/` — a Vite + TypeScript browser shell that streams `.zmbc` files over HTTP `Content-Range` (trailer → index → keyframe → forward decode). No full download. Includes:
+`frontend/zmbc-web-platform/` — a Vite + TypeScript browser shell that streams `.zmbc` files over HTTP `Content-Range` (trailer → index → keyframe → forward decode). No full download. Includes:
 
 - **Browse grid** — reads `manifest.json` / `catalog.json` from a media server
 - **Watch page** — WASM decoder + WebGL renderer, range-request streaming
@@ -168,7 +169,7 @@ All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPR
 | `zmbc-inspect` | `crates/zmbc-inspect` | Multiformat analyzer for `.zmbc` |
 | `zmbc-decoder-wasm` | `crates/zmbc-decoder-wasm` | `wasm-bindgen` browser decoder |
 | `zmbc-encoder-wasm` | `crates/zmbc-encoder-wasm` | `wasm-bindgen` browser encoder |
-| `zmbc-web-player` | `frontend/zmbc-web-player` | Browse-and-watch web app (Vite + TypeScript) |
+| `zmbc-web-platform` | `frontend/zmbc-web-platform` | Browse-and-watch web app (Vite + TypeScript) |
 | `zmbc-web-player-shared` | `frontend/zmbc-web-player-shared` | Shared TS decoder/renderer/shaders |
 | `zmbc-encode-farm` | `backend/zmbc-encode-farm` | Python FastAPI batch encode pipeline |
 | `backend/deploy` | `backend/deploy` | Docker Compose + nginx + Containerfile |

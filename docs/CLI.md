@@ -111,12 +111,13 @@ zmbc-encoder encode --from-video ./*.avi -o outdir/ --no-concat            # she
 zmbc-encoder encode --from-video astral_001.avi astral_002.avi astral_003.avi -o outdir/
 #   → outdir/astral.zmbc (all three concatenated, numerically sorted)
 #
-# Heterogeneous sequences (different resolution / pixel format per member)
-# are handled with per-GOP variants: each GOP keeps its own native resolution
+# Heterogeneous inputs (different resolution / pixel format per member) are
+# handled with per-GOP variants in both concat modes — auto-detected
+# sequences AND explicit --concat: each GOP keeps its own native resolution
 # + pixel format (FLAG_PER_GOP_PIXEL_FORMAT + per-GOP dims), mismatched
-# framerates are coerced to the first input's rate, and the header's pixel
-# format becomes the greedy maximum across inputs. Audio specs must still
-# match (one audio stream per file). Explicit --concat stays strict.
+# framerates keep their own cadence (header states the first input's rate),
+# and the header's pixel format becomes the greedy maximum across inputs.
+# Audio specs must still match (one audio stream per file).
 zmbc-encoder encode --from-video astral_001.avi astral_004.avi -o outdir/   # 720x400 bgr0 + 800x600 rgb565le → one astral.zmbc
 
 # Report next to the output — bare --report derives <output-stem>.html
@@ -124,6 +125,30 @@ zmbc-encoder encode --from-video capture.avi -o outdir/ --report   # → outdir/
 zmbc-encoder encode --from-video capture.avi -o out.zmbc --report  # → out.html
 # In no-concat mode, bare --report writes one <dir>/<input-stem>.html per input.
 zmbc-encoder encode --from-video a.avi b.avi -o outdir/ --no-concat --report  # → outdir/a.html + outdir/b.html
+
+# Thumbnails next to the output — bare --thumbgrid derives <output-stem>-thumbgrid.avif
+zmbc-encoder encode --from-video capture.avi -o out.zmbc --thumbgrid
+#   → out-thumbgrid.avif           (per-GOP AVIF contact sheet)
+#   → out-thumbgrid.avif.layout.json (grid→GOP→frame mapping, incl. framerate)
+#   → out.thumb.avif               (card thumbnail for browse/studio)
+#
+# 4:3 cell rendering: each grid cell is the GOP keyframe stretched to the
+# fixed 4:3 cell (160×120) so every cell always fills the browse-card box,
+# regardless of the source's aspect ratio — non-4:3 content appears slightly
+# stretched (matching the 4:3 display convention), never letterboxed.
+# layout.json still reports the source max dims as source_width/source_height
+# (e.g. 800x600, aspect_ratio 1.3333) while each cell carries its own
+# gop_width / gop_height / frame_count. zmbc-encoder and zmbc-inspect
+# thumbgrid render identical grids (mirroring stretch_to_cell
+# implementations). The separate card thumbnail (`<stem>.thumb.avif`, the
+# first-keyframe poster) is likewise stretched to the fixed 4:3 poster
+# (320×240) — cells and poster always fill the browse-card box.
+#
+# In no-concat mode, bare --thumbgrid writes one grid + card per input.
+zmbc-encoder encode --from-video a.avi b.avi -o outdir/ --no-concat --thumbgrid
+#   → outdir/a-thumbgrid.avif + outdir/a.thumb.avif + … (per input)
+# --thumbgrid also stamps thumbnail_frame=<N> into the file's META chunk
+# (the first GOP keyframe by default), and --thumbgrid-max-gops caps the grid.
 
 # Force concat of all inputs (one .zmbc, named after the first input)
 zmbc-encoder encode --from-video clip1.avi --from-video clip2.avi -o merged.zmbc --concat
@@ -178,6 +203,8 @@ These flags work with all three input modes (`--from-video`,
 | `--per-gop-time-audio` | _(off)_ | Emit per-GOP framerate/audio block |
 | `--report <PATH>` | _(off)_ | Generate HTML encode report (`--from-video` only) |
 | `--report-frames <N>` | _(auto)_ | Captures in HTML report |
+| `--thumbgrid` | _(off)_ | Generate per-GOP AVIF grid + `layout.json` + card thumbnail, and stamp `thumbnail_frame` META (`--from-video`). Cells render each GOP keyframe **stretched to the fixed 4:3 cell** (160×120), and the card poster is a fixed 4:3 320×240 stretch — both always fill the browse-card box |
+| `--thumbgrid-max-gops <N>` | `96` | Cap GOP keyframes rendered into the grid (keep < 100) |
 | `--no-audio` | _(off)_ | Suppress audio extraction (`--from-video`) |
 | `--external-audio <FILE>` | _(off)_ | Replace audio track (`--from-video`) |
 | `--force-pal8` | _(off)_ | Force 8-bit palettised encode (`--from-video`) |

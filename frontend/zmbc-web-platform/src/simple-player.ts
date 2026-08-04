@@ -12,6 +12,7 @@ import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
 import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay";
 import JSZip from "jszip";
 import { canvasToBlob, isAvifSupported } from "zmbc-web-player-shared/image-format";
+import { isCrtEnabled } from "./features";
 
 /** How many decode-time samples to keep for the rolling FPS estimate. */
 const TIMING_WINDOW = 120;
@@ -65,7 +66,7 @@ export class Player {
   private fileInput: HTMLInputElement;
   private urlInput: HTMLInputElement;
   private btnLoadUrl: HTMLButtonElement;
-  private selCrt: HTMLSelectElement;
+  private selCrt: HTMLSelectElement | null;
   private playlistEl: HTMLElement;
   private btnClearPlaylist: HTMLButtonElement;
   private btnExportPng: HTMLButtonElement;
@@ -101,7 +102,9 @@ export class Player {
     this.fileInput = document.getElementById("file-input") as HTMLInputElement;
     this.urlInput = document.getElementById("url-input") as HTMLInputElement;
     this.btnLoadUrl = document.getElementById("btn-load-url") as HTMLButtonElement;
-    this.selCrt = document.getElementById("sel-crt") as HTMLSelectElement;
+    this.selCrt = isCrtEnabled()
+      ? (document.getElementById("sel-crt") as HTMLSelectElement | null)
+      : null;
     this.playlistEl = document.getElementById("playlist-items") as HTMLElement;
     this.btnClearPlaylist = document.getElementById("btn-clear-playlist") as HTMLButtonElement;
     this.btnExportPng = document.getElementById("btn-export-png") as HTMLButtonElement;
@@ -186,10 +189,12 @@ export class Player {
       this.exportPngSequence();
     });
 
-    this.selCrt.addEventListener("change", () => {
-      this.renderer.crtPreset = this.selCrt.value as CRTPreset;
-      this.showFrame(this.currentFrame);
-    });
+    if (this.selCrt) {
+      this.selCrt.addEventListener("change", () => {
+        this.renderer.crtPreset = this.selCrt!.value as CRTPreset;
+        this.showFrame(this.currentFrame);
+      });
+    }
 
     // Keyboard shortcuts
     document.addEventListener("keydown", this.boundKeydown);

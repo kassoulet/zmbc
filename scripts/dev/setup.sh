@@ -239,8 +239,8 @@ install_wasm() {
     fi
 
     # ── 3b. zmbc-decoder-wasm ──────────────────────────────────────────────
-    local decoder_out="$PROJECT_ROOT/frontend/zmbc-web-player/pkg"
-    local dev_decoder_out="$PROJECT_ROOT/frontend/zmbc-web-player/pkg-dev"
+    local decoder_out="$PROJECT_ROOT/frontend/zmbc-web-platform/pkg"
+    local dev_decoder_out="$PROJECT_ROOT/frontend/zmbc-web-platform/pkg-dev"
     # ── 3b. zmbc-decoder-wasm ──────────────────────────────────────────────
     # Build release variant only when --release is active; otherwise dev.
     # wasm-pack's default profile is --dev, so we always pass a profile flag.
@@ -264,8 +264,8 @@ install_wasm() {
     fi
 
     # ── 3c. zmbc-encoder-wasm (not in workspace — wasm32-only) ────────────
-    local encoder_out="$PROJECT_ROOT/frontend/zmbc-web-player/pkg-encoder"
-    local dev_encoder_out="$PROJECT_ROOT/frontend/zmbc-web-player/pkg-encoder-dev"
+    local encoder_out="$PROJECT_ROOT/frontend/zmbc-web-platform/pkg-encoder"
+    local dev_encoder_out="$PROJECT_ROOT/frontend/zmbc-web-platform/pkg-encoder-dev"
     info "Building zmbc-encoder-wasm ($WASM_RELEASE_FLAG) → $encoder_out"
     if $MODE_CHECK; then
         info "Would run: wasm-pack build crates/zmbc-encoder-wasm $WASM_RELEASE_FLAG --no-opt --target web --out-dir $encoder_out"
@@ -363,22 +363,22 @@ install_web() {
         ok "zmbc-web-player-shared deps installed."
     fi
 
-    # ── 5b. zmbc-web-player (the main Vite SPA) ───────────────────────────
-    info "Installing zmbc-web-player deps…"
+    # ── 5b. zmbc-web-platform (the main Vite SPA) ───────────────────────────
+    info "Installing zmbc-web-platform deps…"
     if $MODE_CHECK; then
-        info "Would run: cd frontend/zmbc-web-player && npm install"
+        info "Would run: cd frontend/zmbc-web-platform && npm install"
     else
-        (cd "$PROJECT_ROOT/frontend/zmbc-web-player" && run npm install)
-        ok "zmbc-web-player deps installed."
+        (cd "$PROJECT_ROOT/frontend/zmbc-web-platform" && run npm install)
+        ok "zmbc-web-platform deps installed."
     fi
 
     # ── 5c. Vite production build ──────────────────────────────────────────
     info "Building frontend (tsc + vite build)…"
     if $MODE_CHECK; then
-        info "Would run: cd frontend/zmbc-web-player && npm run build"
+        info "Would run: cd frontend/zmbc-web-platform && npm run build"
     else
-        (cd "$PROJECT_ROOT/frontend/zmbc-web-player" && run npm run build)
-        ok "Frontend built → frontend/zmbc-web-player/dist/"
+        (cd "$PROJECT_ROOT/frontend/zmbc-web-platform" && run npm run build)
+        ok "Frontend built → frontend/zmbc-web-platform/dist/"
     fi
 
     echo ""
@@ -434,7 +434,7 @@ echo "    zmbc-encoder --help"
 echo "    zmbc-player --help"
 echo ""
 echo "    # Frontend:"
-echo "    cd frontend/zmbc-web-player && npm run dev"
+echo "    cd frontend/zmbc-web-platform && npm run dev"
 echo ""
 echo "    # Python backends:"
 echo "    source backend/.venv/bin/activate"

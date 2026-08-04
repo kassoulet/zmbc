@@ -313,7 +313,7 @@ Per-crate one-liner, in build-dependency order:
 | `zmbc-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
 | `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (160 kbps). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
-| `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `frontend/zmbc-web-player/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
+| `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `frontend/zmbc-web-platform/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
 | `zmbc-encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | Encoder crate: AVI (ZMBV)→.zmbc conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, and `encode_avi_with_progress()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build zmbc-encoder-wasm`. |
 | `zmbc-inspect` | native CLI binary | Multiformat analyzer for `.zmbc` files. Supports `zmbc` subcommand → `SeekableZmbcReader` + `ZmbzDecoder` + snapshot HTML. The legacy `avi` and `compare` subcommands (with `zmbv::Decoder` and `AviReader`) were removed in the cleanup. |
 
@@ -344,7 +344,7 @@ The **media** service is an object store, not an application, and the player
 talks to it in one of two ways. Both are supported; the SPA bundle is identical
 either way, and the choice is expressed entirely by whether
 `ZMBC_MEDIA_BASE_URL` is set (see
-`frontend/zmbc-web-player/src/media-base.ts`).
+`frontend/zmbc-web-platform/src/media-base.ts`).
 
 1. **Reverse proxy** — nginx or Caddy serves the SPA and proxies
    `/manifest.json` and `/lowres-stream/*` to the store. Media is same-origin,
@@ -492,7 +492,7 @@ worker. The farm writes `.meta.json` sidecar files and a global
 
 ### 4.2 Web player — browse, watch, encode, studio
 
-The web player (`frontend/zmbc-web-player/`) is a Vite + TypeScript shell that
+The web player (`frontend/zmbc-web-platform/`) is a Vite + TypeScript shell that
 consumes the `.wasm` decoder. In the `lowres.stream` deployment it serves
 from `https://lowres.stream`; downstream operators can deploy it at any
 domain. Routes:
@@ -769,16 +769,20 @@ Key facts:
  disk is always the project's own, never a verbatim DOSBox bitstream.
 - Audio frames are sliced per VFR step exactly (`floor((n+1)·R) − floor(n·R)`
  per `` R.8) — never the header's sample rate.
-- **Multi-input concat (§6.32):** `--from-video` is repeatable. Strict
- mode (default) hard-rejects any mismatch in (width, height,
- pixel_format, framerate, audio). `--loose-concat` re-encodes to the
- first input's spec (per-input ffmpeg invocation with `-r` framerate
- coercion + pix_fmt + scale). `--multi-res` keeps each input's native
- resolution — header stores `max(w)/max(h)`, each GOP carries its own
- `gop_width`/`gop_height`; the encoder flushes the pending GOP at each
- input boundary so input N+1 starts a fresh keyframe. The worker
- channel carries `(seq, gop_width, gop_height, frames, audio)` per
- GOP.
+- **Multi-input concat (§6.32 / ):** `--from-video` is repeatable.
+ Both concat modes (auto-detected sequences AND explicit `--concat`)
+ use per-GOP variants: mismatched (width, height, pixel_format,
+ framerate) are tolerated — each GOP keeps its own native resolution +
+ pixel format (header stores max dims + greedy-max pixel format; per-GOP
+ `gop_width`/`gop_height` + `gop_pixel_format` byte), and mismatched
+ framerates keep each GOP's own cadence (header states the first input's
+ rate; removed the old `-r` coercion). Audio must still match (one
+ audio stream per file). `--loose-concat` re-encodes every input to the
+ first input's spec (per-input ffmpeg invocation with pix_fmt + scale,
+ header keeps the first input's dims). The encoder flushes the pending
+ GOP at each input boundary so input N+1 starts a fresh keyframe. The
+ worker channel carries
+ `(seq, gop_width, gop_height, pixel_format, frames, audio)` per GOP.
 
 ### 6.2 Desktop playback: `.zmbc` → screen
 
@@ -860,6 +864,50 @@ PNG), and CRC verification. The legacy `avi` and `compare` subcommands
 were removed; for historical AVI comparison, use the archived
 `zmbc-inspect` binary from before commit `a321b94`.
 
+### 6.5 Thumbnail grids — 4:3 cell rendering
+
+Thumbnail contact sheets are generated in three places, all sharing one
+rendering rule so the studio slider, browse cards, and moderation view
+agree on what a GOP looks like:
+
+- **Encode-time** (`zmbc-encoder encode --thumbgrid`, ) — the
+  `<stem>-thumbgrid.avif` contact sheet, `<stem>-thumbgrid.avif.layout.json`
+  descriptor, and `<stem>.thumb.avif` card (fixed 4:3 320×240 stretch) are written
+  next to the output, and `thumbnail_frame=<N>` is stamped into the file's
+  META chunk.
+- **Inspection** (`zmbc-inspect thumbgrid`) — the same AVIF + layout.json
+  for any existing `.zmbc` (the upload-moderation path).
+- **In the player** (`zmbc-web-player-shared` `generateThumbnailGrid`) —
+  the scrubber builds its own in-memory grid (50 evenly-spaced frames in a
+  5-column sprite) for instant CSS-clip hover previews, avoiding a per-
+  hover WASM decode.
+
+#### The 4:3 cell rule
+
+Every cell renders the **GOP keyframe stretched to the fixed 4:3 cell**
+(160×120), so cells always fill the browse-card box regardless of the
+source's aspect ratio:
+
+- Non-4:3 content appears slightly stretched (the 4:3 display
+  convention), matching how the browse cards display the cells — never
+  letterboxed, no black bars.
+- For the AVIF grids (`zmbc-encoder --thumbgrid`, `zmbc-inspect
+  thumbgrid`), only the keyframe is decoded per GOP — the keyframe
+  early-stop (`decompress_prefix` of `[0..keyframe_decompressed]`, no
+  delta decoding). The browser grid decodes 50 evenly-spaced frames
+  instead (via `decodeFrameAt`), applying the same stretch-to-fill
+  geometry.
+- `zmbc-encoder`, `zmbc-inspect`, and the browser's
+  `generateThumbnailGrid` all stretch cells the same way, so the studio
+  slider, browse cards, and scrubber agree on what a GOP looks like.
+
+`layout.json` records the source's max dimensions as `source_width` /
+`source_height` / `aspect_ratio` (e.g. `800 × 600` / `1.3333` for the
+astral concat) plus the rational `framerate_num` / `framerate_den`, while
+each cell carries its GOP's own `gop_width` / `gop_height` / `frame_count`
+/ `gop_index` — consumers know both the canvas they are looking at and
+what is actually inside each cell, without re-probing the `.zmbc` footer.
+
 ---
 
 ## 7. Build pipeline
@@ -886,7 +934,7 @@ flowchart TB
     BUILD --> ENC_WASM["wasm-pack build crates/zmbc-encoder-wasm"]
     ENC_WASM --> ENC_WASM_OUT["zmbc_web_encoder_bg.wasm"]
 
-    WASM_OUT --> BROWSER["frontend/zmbc-web-player/
+    WASM_OUT --> BROWSER["frontend/zmbc-web-platform/
 (Vite + TS)
 browse / watch / player / encode"]
 

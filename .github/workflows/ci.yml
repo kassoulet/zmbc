@@ -213,11 +213,11 @@ jobs:
             -- --ignored --nocapture
 
   web:
-    name: zmbc-web-player (tsc + build + wasm-encoder test)
+    name: zmbc-web-platform (tsc + build + wasm-encoder test)
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: frontend/zmbc-web-player
+        working-directory: frontend/zmbc-web-platform
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -246,9 +246,9 @@ jobs:
           rustup target add wasm32-unknown-unknown
 
       - name: Build WASM encoder
-        working-directory: frontend/zmbc-web-player
+        working-directory: frontend/zmbc-web-platform
         run: npm run build:wasm-encoder
 
       - name: Test all pixel formats through WASM encoder
         working-directory: .
-        run: node frontend/zmbc-web-player/test-all-formats.mjs
+        run: node frontend/zmbc-web-platform/test-all-formats.mjs

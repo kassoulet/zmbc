@@ -42,6 +42,10 @@ is unchanged (historical record).
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-08-04 | | **GOP slider thumbnails shipped + the 4:3 thumbnail rule.** `zmbc-encoder encode --thumbgrid` writes `<stem>-thumbgrid.avif` (per-GOP keyframe AVIF contact sheet via the keyframe early-stop) + `<stem>-thumbgrid.avif.layout.json` (grid shape, per-cell GOP index / frame count / dims, source dims + `aspect_ratio` + framerate) + `<stem>.thumb.avif` card poster, and stamps `thumbnail_frame=<N>` META; `zmbc-inspect thumbgrid` mirrors it for upload moderation. **4:3 cell rule:** all three grid generators (encoder, inspect, browser `generateThumbnailGrid` scrubber sprite) now stretch each keyframe to fill the fixed 4:3 cell (160×120) — never letterboxed — and the card poster is a fixed 4:3 320×240 stretch, so browse cards, the scrubber, and the studio slider agree on what a GOP looks like. Browse cards show the single configured `thumbnail_keyframe` cell in a 4:3 `aspect-ratio` box (hover cycles cells by horizontal position). Catalog thumbgrids regenerated (`astral` heterogeneous concat now full-bleed; homogeneous files byte-identical). Implementation: `crates/zmbc-encoder/src/thumbgrid.rs` (new), `crates/zmbc-inspect/src/{render,thumbgrid}.rs`, `zmbc-web-player-shared/src/thumbnail-grid.ts` (+ `ImageData` polyfill in tests), `browse.ts`, `style.css`. Tests: 16 encoder-bin (incl. stretch/full-bleed), 2 e2e_thumbgrid, 26 TS grid; clippy clean. |
+| 2026-08-04 | | **Web-player audio repaired — browsers reject Opus streams missing the OpusTags page.** 's per-GOP OpusTags stripping (commit `0ae29b8`) broke `decodeAudioData`: browser demuxers (FFmpeg-based) refuse stripped Opus and the player was silent. `audio.ts` now runs `ensureOggOpusTags()` immediately before `decodeAudioData` — it parses the leading Ogg pages and, when page 2 isn't `OpusTags`, splices a minimal valid OpusTags page (empty vendor, 0 comments) with a correct Ogg CRC-32 and the OpusHead serial (restoring the contiguous 0,1,2,… page sequence) between OpusHead and the first audio page. FLAC / PCM / non-Ogg / already-tagged streams pass through unchanged; the sequential-playback decode cache is keyed on the original bytes so per-frame repair costs nothing. Proven byte-identical against an independent Python reference and browser-verified in real Chrome. Tests: `audio-ogg.test.ts` (8) using a real stripped-Opus fixture (`test-fixtures/stripped-opus.bin`) + golden CRCs; full shared suite 303 green. |
+| 2026-08-04 | | **Feature flags + platform rename + studio-enabled deploy.** New `zmbc-web-platform/src/features.ts` — opt-OUT deployment flags (`ZMBC_DISABLE_CRT` / `_UPLOAD` / `_STUDIO`) mirroring `media-base.ts`, so one bundle can ship read-only or studio-enabled builds. `frontend/zmbc-web-player/` renamed to `frontend/zmbc-web-platform/` (workflow `deploy-web-player.yml` → `deploy-web-platform.yml`); dev media bucket switched to `lowres-media-dev`. New `backend/deploy/studio/` (nginx + `Containerfile.web`) for the studio-enabled image; prod/staging `Containerfile.web` moved to the npm-based build (removed pnpm lockfiles). The `lowres-platform/deploy/studio` docker-compose + `deploy/static/build.sh` (builds dist-public + dist-studio) are tracked in the lowres-platform repo. |
+| 2026-08-03 | — | **Explicit `--concat` now supports mixed pixel formats via per-GOP variants.** Previously only auto-detected `prefix_NNN` sequences could concat heterogeneous inputs; explicit `--concat` hard-rejected resolution/pixel-format/framerate mismatches ("pixel format must match across all inputs"). Both concat entry points now use per-GOP variants: each GOP keeps its native resolution + pixel format (per-GOP `gop_width`/`gop_height` + `gop_pixel_format` byte under FLAG_PER_GOP_PIXEL_FORMAT), mismatched framerates keep each GOP's own cadence (header states the first input's rate — removed the old `-r` coercion), and the header pixel format becomes the greedy max. Audio stays strict (one audio stream per file). `--loose-concat` still wins (re-encodes every input to the first input's spec; header keeps the first input's dims — fixed a latent auto+loose header-dims inconsistency where the header used max dims instead). Implementation: `pack.rs` (`per_gop_variants = matches!(mode, Auto | Concat)`; Concat branch passes `effective_multi_res` + `per_gop_variants`, with `effective_multi_res = multi_res || (per_gop_variants && !loose_concat)`), `validation.rs` (docstring + warning text), `cli.rs` help, `docs/{CLI,ARCHITECTURE}.md`. Tests: `e2e_concat_pixel_format_mismatch_is_rejected` rewritten as `e2e_concat_pixel_format_mismatch_uses_per_gop_variants` (64×48 rgb24 + 64×48 rgb555le → greedy-max Rgb888 header, FLAG_PER_GOP_PIXEL_FORMAT, input-2 GOP stamps Rgb555, verify clean) and `e2e_concat_framerate_mismatch_is_rejected` rewritten as `e2e_concat_framerate_mismatch_keeps_per_gop_cadence` (30/1 + 60/1 → 90 frames, header 30/1); loose-concat header-dims test still green. Full workspace: 484 tests, clippy clean. |
 | 2026-08-02 | — | **Encode report shows per-GOP resolution + pixel format — HTML Per-GOP detail columns and a terminal mirror.** The report's Per-GOP detail section (previously frames + bytes only) now displays each GOP's own **resolution** and **pixel format** alongside its frame count, so heterogeneous per-GOP variants concat is verifiable at a glance. `zmbc-core` `GopStat` gains `gop_width`/`gop_height`/`gop_pixel_format` (with a full `new_with_variants` constructor; `new`/`new_with_time_audio` delegate to it), populated by `SeekableZmbcReader::gop_stats` from each GOP's own lead-in — per-GOP dims when the per-GOP variants flag is set, header fallback otherwise, `0`/em-dash for synthetic/legacy stats. The HTML detail table (`render_per_gop_section`) adds Resolution + Pix fmt columns; the terminal now mirrors it via `render_per_gop_terminal_summary` (plain-text `GOP # / Frames / Resolution / Pix fmt` block printed after the `Wrote … (HTML report …)` line — empty when the file has no footer index, so no spurious output for footer-less files). Implementation: `zmbc-core/src/{footer,seekable}.rs`, `zmbc-encoder/src/report/{mod,html,tests}.rs`, `streaming.rs`. Tests: `gop_stats_reports_per_gop_dims_and_pixel_format` (seekable), `per_gop_table_renders_resolution_and_pixel_format` + `render_per_gop_terminal_summary_lists_resolution_and_pixel_format` (report); verified end-to-end on a 64×48 rgb24 + 96×72 rgb555le variants concat (terminal prints `GOP 0 … 64×48 RGB888 / GOP 1 … 96×72 RGB555`). `docs/TESTS.md` report-test table updated. |
 | 2026-08-02 | — | **`encode` UX redesign — `pack` renamed to `encode`, automatic `prefix_NNN` sequence detection, `--concat`/`--no-concat` replace `--batch`.** The `pack` subcommand is renamed `encode` (removed entirely, no hidden alias — `pack` now errors). `--from-video` keeps its bare-list form (`num_args 1..`). The default **auto** mode detects numbered sequences: files sharing a `prefix_NNN.ext` pattern (numerically sorted, e.g. `astral_001..006.avi`) are concatenated into `<dir>/<prefix>.zmbc` per detected group, and every unrelated file encodes independently into `<dir>/<stem>.zmbc` — so a bare glob `encode --from-video *.avi -o dir/` does exactly what the demoscene capture workflow wants. `--concat` forces all inputs into one output (named after the first input); `--no-concat` forces one output per input (folded from the previous `--batch`, with the same directory-output requirement, per-input error context and bare-`--report` per-input derivation). Concat-only flags (`--loose-concat`/`--multi-res`) with `--no-concat` print an ignore note; `--concat` with a detected-sequence name derives `<prefix>.zmbc`. Implementation: `cli.rs` (`Encode` subcommand, `concat`/`no_concat` conflict flags), `pack.rs` (`ConcatMode` enum, `detect_sequences`/`split_sequence_name`/`unit_output_stem`, dispatch rework), `main.rs` wiring. Tests: sequence-detection + mode-resolution unit tests, and the `--batch` e2e rewritten as `e2e_no_concat_bare_list_one_output_per_input`; all concat e2es now pass explicit `--concat`; a regression-fence e2e (`e2e_encode_rename_pack_is_rejected_and_help_lists_encode`) spawns the real binary to assert `pack` is hard-rejected (`unrecognized subcommand 'pack'`) and `--help` lists `encode` in the Commands block but not `pack` there, guarding against a future accidental alias or re-registration of the removed subcommand. `scripts/zmbc-concat.sh`/`zmbc-encode.sh` invoke `encode --concat` for multi-input buckets; `docs/CLI.md` rewritten for the new surface. |
 | 2026-08-02 | — | **`pack` gains `--batch` — one `.zmbc` per input in the output directory, plus bare-list `--from-video a b c`.** A shell-expanded glob (`pack --from-video '*.avi' -o dir/ --batch`) previously failed with clap's "unexpected argument" error because `--from-video` only accepted repeated flags (the §6.32 concat form); now a single flag accepts multiple values (`num_args = 1..`) and a new `--batch` flag encodes each input **independently** into `<dir>/<input-stem>.zmbc` (each input its own single-input encode — no concat uniformity checks, so mixed resolutions/framerates/pixel formats are fine). Concat semantics are unchanged when `--batch` is absent. Bare `--report` derives one `<dir>/<input-stem>.html` per input; explicit `--report PATH` with `--batch` is rejected (one path cannot hold N reports). Implementation: `cli.rs` (`num_args 1..` + `batch` flag), `pack.rs` (`run_encode_batch_from_video` branch in `run_encode_dispatch`, created before the single-output resolution), `main.rs` wiring. Review fixes: `--batch` errors when no `--from-video` inputs are given (a `--batch --from-zmbc x` combo would otherwise silently encode nothing), per-input errors are wrapped with the failing input's path, and `--loose-concat`/`--multi-res` with `--batch` print an ignore note. Tests: 3 unit tests (batch requires a directory output; batch without `--from-video` errors; explicit report path rejected) + ffmpeg-gated e2e `e2e_batch_mode_bare_list_one_output_per_input` (mismatched 64×48@30 + 96×72@60 inputs → `alpha.zmbc` 30 fr + `beta.zmbc` 60 fr, no concat). `docs/CLI.md` documents both forms; TESTS.md table row added. |
@@ -515,7 +519,7 @@ WASM), ~4-6h for farm stamping, ~4-6h for upload read-prefill + tests.
 
 ### GOP slider thumbnails — one AVIF grid per file for easy thumbnail picking
 
-**Status:** [ ] open — Priority: Medium
+**Status:** [x] closed (2026-08-04) — Priority: Medium
 
 After import/transcoding, generate **one slider thumbnail per GOP** and
 compose them into a **single AVIF grid image** (contact sheet / sprite
@@ -654,16 +658,16 @@ absolute base URL instead, so the same bundle runs behind a proxy *or* on a
 static host reading straight from the object store.
 
 **Shipped:**
-1. `frontend/zmbc-web-player/src/media-base.ts` — single accessor for the four
+1. `frontend/zmbc-web-platform/src/media-base.ts` — single accessor for the four
    deployment globals. Runtime `window.ZMBC_*` wins; the build-time env var
    baked in by Vite's `define` is the fallback. Empty media base = same-origin,
    so the proxy topology is unchanged.
 2. `loadManifest()` resolves its default URL against the media base; the upload
    portal and studio build links through the same helper.
-3. `.github/workflows/deploy-web-player.yml` — opt-in static-host deploy
+3. `.github/workflows/deploy-web-platform.yml` — opt-in static-host deploy
    (skipped unless the repo sets `PAGES_PROJECT`), fails the build when
    `ZMBC_MEDIA_BASE_URL` is empty.
-4. `frontend/zmbc-web-player/public/_headers` — security headers for hosts that
+4. `frontend/zmbc-web-platform/public/_headers` — security headers for hosts that
    read that file, mirroring `backend/deploy/prod/nginx.conf`.
 5. Docs: `DOWNSTREAM.md` §2.2, §4.2, §4.5, §5.3; `ARCHITECTURE.md` §4.
 
@@ -735,7 +739,7 @@ tab; the first is heavy for what it buys.
   whole-GOP buffer, and hold a bounded frame *window* rather than a full GOP
   in `_frameQueue` / `_nextQueue`.
 - This is a real API change across `decoder.rs`, `decoder.ts` and
-  `zmbc-web-player/src/decode-worker.ts` (the worker transfers the pixel
+  `zmbc-web-platform/src/decode-worker.ts` (the worker transfers the pixel
   buffer across the postMessage boundary), so it wants its own design pass
   rather than an incremental patch — hence deferred rather than folded into
   the audit fixes.
@@ -771,8 +775,13 @@ identical across all GOPs.
 **Shipped approach: strip OpusTags, keep OpusHead + Ogg framing.**
 `strip_opus_tags()` walks Ogg pages, removes only the page whose data
 starts with `"OpusTags"`. The OpusHead page (codec config, ~19 bytes)
-and all audio data pages are preserved. At decode time no injection is
-needed — OpusHead is already at the start of every GOP stream.
+and all audio data pages are preserved. Native decoders play the
+stripped stream fine, but **browsers' FFmpeg-based demuxers reject it**
+— `decodeAudioData` fails without the OpusTags page. The web player now
+re-injects a minimal valid OpusTags page before decoding
+(`ensureOggOpusTags` in `zmbc-web-player-shared/src/audio.ts`, correct
+Ogg CRC, contiguous page sequence; verified 2026-08-04 — see Recently
+Landed).
 
 - `ffmpeg.rs`: `strip_opus_tags()` (51 lines) + `encode_pcm_to_opus()`
   calls it, logging `N → M bytes (90 saved)`.
@@ -932,7 +941,7 @@ format is shared (`DocumentMetadata` null-separated name=value block before the 
    author, capture date). Storage as null-separated name=value before footer. Trade-off:
    extra bytes per file vs discoverability.
 2. **Store keyframe number to use as screenshot:** So that downstream
-   tools (`zmbc-web-player` thumbnails, `zmbc-inspect`'s default
+   tools (`zmbc-web-platform` thumbnails, `zmbc-inspect`'s default
    snapshot) agree on which frame represents the capture without
    scanning.
 
@@ -948,7 +957,7 @@ schema cost; if not, both items drop together.
 
 **Status:** [x] closed — Priority: Low (shipped 2026-07-29)
 
-Implementation in `frontend/zmbc-web-player/src/browse.ts`:
+Implementation in `frontend/zmbc-web-platform/src/browse.ts`:
 - `ANIM_PREVIEW_FRAMES = 8` frames decoded per card
 - `__animFrames` array stored on card element
 - `mouseenter` starts `setInterval` cycling at `ANIM_FRAME_MS = 150ms`

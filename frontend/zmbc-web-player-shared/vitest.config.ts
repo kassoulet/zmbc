@@ -15,7 +15,7 @@ export default defineConfig({
       "zmbc-decoder-wasm": path.resolve(
         __dirname,
         "..",
-        "zmbc-web-player",
+        "zmbc-web-platform",
         "pkg",
         "zmbc_decoder_wasm.js",
       ),

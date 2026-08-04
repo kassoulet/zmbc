@@ -183,6 +183,8 @@ pub(crate) fn run_encode_dispatch(
     opus_bitrate: u32,
     report_path: Option<&str>,
     report_frames: usize,
+    thumbgrid_path: Option<&str>,
+    thumbgrid_max_gops: u32,
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
@@ -224,6 +226,8 @@ pub(crate) fn run_encode_dispatch(
             opus_bitrate,
             report_path,
             report_frames,
+            thumbgrid_path,
+            thumbgrid_max_gops,
             per_gop_time_audio,
             loose_concat,
             multi_res,
@@ -239,6 +243,12 @@ pub(crate) fn run_encode_dispatch(
         Some("") => Some(derive_report_path(&output)),
         other => other.map(str::to_owned),
     };
+    // Bare `--thumbgrid` (no path) derives the grid path from the resolved
+    // output: `<output-stem>-thumbgrid.avif`.
+    let thumbgrid_path: Option<String> = match thumbgrid_path {
+        Some("") => Some(derive_thumbgrid_path(&output)),
+        other => other.map(str::to_owned),
+    };
 
     if let Some(zmbc_path) = from_zmbc {
         run_encode_from_zmbc(
@@ -252,6 +262,8 @@ pub(crate) fn run_encode_dispatch(
             zstd_level,
             zlib_level,
             per_gop_time_audio,
+            thumbgrid_path.as_deref(),
+            thumbgrid_max_gops,
         )
         .map(|n| {
             eprintln!(
@@ -298,6 +310,8 @@ pub(crate) fn run_encode_dispatch(
             zstd_level,
             zlib_level,
             per_gop_time_audio,
+            thumbgrid_path.as_deref(),
+            thumbgrid_max_gops,
         )
         .map(|n| {
             let kf_note = if keyframe_interval > 0 {
@@ -357,22 +371,28 @@ fn run_encode_from_video_dispatch(
     opus_bitrate: u32,
     report_path: Option<&str>,
     report_frames: usize,
+    thumbgrid_path: Option<&str>,
+    thumbgrid_max_gops: u32,
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
     per_gop_pal8_detect: bool,
     meta_pairs: &[(String, String)],
 ) -> Result<(), String> {
-    // per-GOP variants: auto mode is allowed to concat heterogeneous
-    // `prefix_NNN` sequences by keeping each GOP's native resolution +
+    // per-GOP variants: BOTH concat entry points — auto-detected
+    // `prefix_NNN` sequences AND explicit `--concat` — may concat
+    // heterogeneous inputs by keeping each GOP's native resolution +
     // pixel format (per-GOP `gop_width`/`gop_height` + FLAG_PER_GOP_PIXEL_FORMAT)
-    // instead of hard-rejecting on spec mismatches. Explicit `--concat`
-    // stays strict; `--no-concat` encodes each input independently.
+    // instead of hard-rejecting on spec mismatches. `--no-concat` encodes
+    // each input independently.
     // Note: streaming.rs neutralizes variants when `loose_concat` is set
-    // (`per_input_pf` uses `!loose_concat`), so `--loose-concat` + auto mode
+    // (`per_input_pf` uses `!loose_concat`), so `--loose-concat` + concat
     // behaves as loose (everything coerced to the first input's spec).
-    let per_gop_variants = matches!(mode, ConcatMode::Auto);
-    let effective_multi_res = multi_res || per_gop_variants;
+    let per_gop_variants = matches!(mode, ConcatMode::Auto | ConcatMode::Concat);
+    // `--loose-concat` neutralizes variants AND multi-res: every input is
+    // re-encoded to the first input's spec, so the header must carry the
+    // first input's dims (not the max across inputs).
+    let effective_multi_res = multi_res || (per_gop_variants && !loose_concat);
 
     match mode {
         ConcatMode::NoConcat => run_encode_no_concat(
@@ -391,6 +411,8 @@ fn run_encode_from_video_dispatch(
             opus_bitrate,
             report_path,
             report_frames,
+            thumbgrid_path,
+            thumbgrid_max_gops,
             per_gop_time_audio,
             per_gop_pal8_detect,
             meta_pairs,
@@ -401,6 +423,10 @@ fn run_encode_from_video_dispatch(
             let output = resolve_output_path(output, from_video, None, None)?;
             let report_path = match report_path {
                 Some("") => Some(derive_report_path(&output)),
+                other => other.map(str::to_owned),
+            };
+            let thumbgrid_path = match thumbgrid_path {
+                Some("") => Some(derive_thumbgrid_path(&output)),
                 other => other.map(str::to_owned),
             };
             if let Some(ea) = external_audio {
@@ -425,10 +451,12 @@ fn run_encode_from_video_dispatch(
                 opus_bitrate,
                 report_path.as_deref(),
                 report_frames,
+                thumbgrid_path.as_deref(),
+                thumbgrid_max_gops,
                 per_gop_time_audio,
                 loose_concat,
-                multi_res,
-                false, // explicit --concat stays strict
+                effective_multi_res,
+                per_gop_variants, // explicit --concat uses per-GOP variants too
                 per_gop_pal8_detect,
                 meta_pairs,
             )
@@ -445,6 +473,10 @@ fn run_encode_from_video_dispatch(
                 let output = resolve_output_path_with_stem(output, &stem)?;
                 let report_path = match report_path {
                     Some("") => Some(derive_report_path(&output)),
+                    other => other.map(str::to_owned),
+                };
+                let thumbgrid_path = match thumbgrid_path {
+                    Some("") => Some(derive_thumbgrid_path(&output)),
                     other => other.map(str::to_owned),
                 };
                 if let Some(ea) = external_audio {
@@ -469,6 +501,8 @@ fn run_encode_from_video_dispatch(
                     opus_bitrate,
                     report_path.as_deref(),
                     report_frames,
+                    thumbgrid_path.as_deref(),
+                    thumbgrid_max_gops,
                     per_gop_time_audio,
                     loose_concat,
                     effective_multi_res,
@@ -495,6 +529,8 @@ fn run_encode_from_video_dispatch(
                     opus_bitrate,
                     report_path,
                     report_frames,
+                    thumbgrid_path,
+                    thumbgrid_max_gops,
                     per_gop_time_audio,
                     loose_concat,
                     effective_multi_res,
@@ -533,6 +569,8 @@ fn run_encode_no_concat(
     opus_bitrate: u32,
     report_path: Option<&str>,
     report_frames: usize,
+    thumbgrid_path: Option<&str>,
+    thumbgrid_max_gops: u32,
     per_gop_time_audio: bool,
     per_gop_pal8_detect: bool,
     meta_pairs: &[(String, String)],
@@ -558,6 +596,14 @@ fn run_encode_no_concat(
             ));
         }
     }
+    if let Some(tg) = thumbgrid_path {
+        if !tg.is_empty() {
+            return Err(format!(
+                "--no-concat with --thumbgrid {tg}: an explicit thumbgrid path cannot hold N grids; \
+                 use bare --thumbgrid to write one <dir>/<input-stem>-thumbgrid.avif per input"
+            ));
+        }
+    }
     std::fs::create_dir_all(output)
         .map_err(|e| format!("cannot create output directory '{output}': {e}"))?;
 
@@ -573,6 +619,7 @@ fn run_encode_no_concat(
         let out_path =
             resolve_output_path(output, single, None, None).map_err(|e| format!("{input}: {e}"))?;
         let report = report_path.map(|_| derive_report_path(&out_path));
+        let thumbgrid = thumbgrid_path.map(|_| derive_thumbgrid_path(&out_path));
         streaming::run_encode_from_video(
             single,
             external_audio,
@@ -589,6 +636,8 @@ fn run_encode_no_concat(
             opus_bitrate,
             report.as_deref(),
             report_frames,
+            thumbgrid.as_deref(),
+            thumbgrid_max_gops,
             per_gop_time_audio,
             false, // loose_concat: irrelevant for single-input encodes
             false, // multi_res: irrelevant for single-input encodes
@@ -621,6 +670,8 @@ fn run_encode_auto_groups(
     opus_bitrate: u32,
     report_path: Option<&str>,
     report_frames: usize,
+    thumbgrid_path: Option<&str>,
+    thumbgrid_max_gops: u32,
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
@@ -644,6 +695,15 @@ fn run_encode_auto_groups(
             ));
         }
     }
+    if let Some(tg) = thumbgrid_path {
+        if !tg.is_empty() {
+            return Err(format!(
+                "explicit --thumbgrid path cannot hold N grids for {group_count} outputs; \
+                 use bare --thumbgrid to write one <dir>/<stem>-thumbgrid.avif per output",
+                group_count = groups.len(),
+            ));
+        }
+    }
     std::fs::create_dir_all(output)
         .map_err(|e| format!("cannot create output directory '{output}': {e}"))?;
 
@@ -659,6 +719,7 @@ fn run_encode_auto_groups(
         let out_path =
             resolve_output_path_with_stem(output, &stem).map_err(|e| format!("{stem}: {e}"))?;
         let report = report_path.map(|_| derive_report_path(&out_path));
+        let thumbgrid = thumbgrid_path.map(|_| derive_thumbgrid_path(&out_path));
         streaming::run_encode_from_video(
             unit,
             external_audio,
@@ -675,6 +736,8 @@ fn run_encode_auto_groups(
             opus_bitrate,
             report.as_deref(),
             report_frames,
+            thumbgrid.as_deref(),
+            thumbgrid_max_gops,
             per_gop_time_audio,
             loose_concat,
             multi_res || per_gop_variants,
@@ -843,6 +906,29 @@ fn derive_report_path(zmbc_output: &str) -> String {
         .into_owned()
 }
 
+/// Derive the thumbnail-grid AVIF path from a resolved `.zmbc` output:
+/// `outdir/capture.zmbc` → `outdir/capture-thumbgrid.avif` (
+/// naming). Used by the bare `--thumbgrid` form (no explicit path), so a
+/// folder output produces one grid per input next to its `.zmbc`.
+pub(crate) fn derive_thumbgrid_path(zmbc_output: &str) -> String {
+    let p = Path::new(zmbc_output);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+    p.with_file_name(format!("{stem}-thumbgrid.avif"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Derive the card-thumbnail path from a resolved `.zmbc` output:
+/// `outdir/capture.zmbc` → `outdir/capture.thumb.avif` (the farm's
+/// `{stem}.thumb.avif` convention).
+pub(crate) fn derive_card_thumbnail_path(zmbc_output: &str) -> String {
+    let p = Path::new(zmbc_output);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+    p.with_file_name(format!("{stem}.thumb.avif"))
+        .to_string_lossy()
+        .into_owned()
+}
+
 // ── private helpers ───────────────────────────────────────────────────────
 
 /// Keyframe interval in frames for the re-encode path. `explicit == 0`
@@ -958,6 +1044,8 @@ fn run_encode_from_flat(
     zstd_level: i32,
     zlib_level: i32,
     per_gop_time_audio: bool,
+    thumbgrid_path: Option<&str>,
+    thumbgrid_max_gops: u32,
 ) -> Result<u64, String> {
     let video_frames = read_prefixed_frames(video_path).map_err(|e| format!("video input: {e}"))?;
     if video_frames.is_empty() {
@@ -1016,7 +1104,7 @@ fn run_encode_from_flat(
         raw_frames.push(decoder.raw_pixels().to_vec());
     }
     let interval = keyframe_interval_frames(keyframe_interval, framerate);
-    write_zmbc_reencode(
+    let n = write_zmbc_reencode(
         output_path,
         &raw_frames,
         width,
@@ -1043,7 +1131,11 @@ fn run_encode_from_flat(
         zlib_level,
         per_gop_time_audio,
         160, // opus_bitrate: FLAC-only path, value is unused
-    )
+    )?;
+    // thumbnails (per-GOP grid + layout.json + card) from the output.
+    let card_path = derive_card_thumbnail_path(output_path);
+    crate::thumbgrid::emit_thumbnails(output_path, thumbgrid_path, &card_path, thumbgrid_max_gops)?;
+    Ok(n)
 }
 
 // ── `run_encode_from_zmbc` (the `--from-zmbc` dispatch) ────────────────────
@@ -1062,6 +1154,8 @@ fn run_encode_from_zmbc(
     zstd_level: i32,
     zlib_level: i32,
     per_gop_time_audio: bool,
+    thumbgrid_path: Option<&str>,
+    thumbgrid_max_gops: u32,
 ) -> Result<u64, String> {
     let file = File::open(input_path).map_err(|e| format!("cannot open '{input_path}': {e}"))?;
     let mut reader = SeekableZmbcReader::new(BufReader::new(file))
@@ -1216,7 +1310,7 @@ fn run_encode_from_zmbc(
 
     let interval = keyframe_interval_frames(keyframe_interval, framerate);
     let has_audio = audio_codec_has_audio(audio_codec) && src_audio_has_audio;
-    write_zmbc_reencode(
+    let n = write_zmbc_reencode(
         output_path,
         &raw_frames,
         width,
@@ -1243,7 +1337,11 @@ fn run_encode_from_zmbc(
         zlib_level,
         per_gop_time_audio,
         opus_bitrate,
-    )
+    )?;
+    // thumbnails (per-GOP grid + layout.json + card) from the output.
+    let card_path = derive_card_thumbnail_path(output_path);
+    crate::thumbgrid::emit_thumbnails(output_path, thumbgrid_path, &card_path, thumbgrid_max_gops)?;
+    Ok(n)
 }
 
 /// Human-readable name for an [`AudioCodec`].
@@ -1541,7 +1639,8 @@ fn write_zmbc_reencode(
 #[cfg(test)]
 mod tests {
     use super::{
-        derive_report_path, output_is_directory, resolve_output_path, resolve_output_path_with_stem,
+        derive_card_thumbnail_path, derive_report_path, derive_thumbgrid_path, output_is_directory,
+        resolve_output_path, resolve_output_path_with_stem,
     };
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1652,6 +1751,28 @@ mod tests {
         assert_eq!(derive_report_path("outdir/nodot"), "outdir/nodot.html");
     }
 
+    #[test]
+    fn derive_thumbgrid_path_and_card_path() {
+        // grid naming: <stem>-thumbgrid.avif next to the .zmbc.
+        assert_eq!(
+            derive_thumbgrid_path("outdir/capture.zmbc"),
+            "outdir/capture-thumbgrid.avif"
+        );
+        assert_eq!(
+            derive_thumbgrid_path("capture.zmbc"),
+            "capture-thumbgrid.avif"
+        );
+        // Farm-style card thumbnail: <stem>.thumb.avif next to the .zmbc.
+        assert_eq!(
+            derive_card_thumbnail_path("outdir/capture.zmbc"),
+            "outdir/capture.thumb.avif"
+        );
+        assert_eq!(
+            derive_card_thumbnail_path("capture.zmbc"),
+            "capture.thumb.avif"
+        );
+    }
+
     // ── --no-concat mode ───────────────────────────────────────────────
 
     use super::{detect_sequences, run_encode_no_concat, split_sequence_name, unit_output_stem};
@@ -1677,6 +1798,8 @@ mod tests {
             160,
             None,
             3,
+            None, // thumbgrid_path: no thumbnails in these dispatch tests
+            0,    // thumbgrid_max_gops
             false,
             true,
             &[],
@@ -1710,6 +1833,8 @@ mod tests {
             160,
             None,
             3,
+            None, // thumbgrid_path: no thumbnails in these dispatch tests
+            0,    // thumbgrid_max_gops
             false,
             true,
             &[],
@@ -1742,6 +1867,8 @@ mod tests {
             160,
             Some("out.html"), // explicit path → must error
             3,
+            None, // thumbgrid_path: no thumbnails in these dispatch tests
+            0,    // thumbgrid_max_gops
             false,
             true,
             &[],
@@ -1749,6 +1876,41 @@ mod tests {
         .unwrap_err();
         assert!(
             err.contains("explicit report path cannot hold N reports"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// --no-concat with an explicit --thumbgrid PATH is rejected (one path
+    /// cannot hold N grids); only bare --thumbgrid is allowed.
+    #[test]
+    fn no_concat_rejects_explicit_thumbgrid_path() {
+        let dir = unique_dir("no_concat_thumbgrid");
+        let err = run_encode_no_concat(
+            &["a.avi".to_string()],
+            None,
+            &format!("{}/", dir.display()),
+            CompressionType::Zstd,
+            false,
+            true,
+            0,
+            false,
+            false,
+            19,
+            6,
+            AudioCodec::None,
+            160,
+            None,
+            3,
+            Some("out-thumbgrid.avif"), // explicit path → must error
+            0,
+            false,
+            true,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("explicit thumbgrid path cannot hold N grids"),
             "unexpected error: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);

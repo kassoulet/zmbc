@@ -4,7 +4,7 @@ import { fileURLToPath } from "url";
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
 /**
- * Playwright configuration for zmbc-web-player browser E2E tests.
+ * Playwright configuration for zmbc-web-platform browser E2E tests.
  *
  * Playwright manages the Vite dev server lifecycle via `webServer`.
  * Run with: `npx playwright test`

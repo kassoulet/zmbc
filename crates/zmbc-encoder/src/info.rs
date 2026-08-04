@@ -64,17 +64,6 @@ pub(crate) use emit;
 // and to make its `writeln!`-with-`?` shorthand nature visually obvious
 // in call sites.
 
-/// Compute the cumulative byte offset of GOP entry `idx` in the current GOP-atomic
-/// per-GOP index. Each entry stores the on-disk size of one GOP unit;
-/// the absolute offset is `HEADER_SIZE + sum of preceding entry sizes`.
-fn gop_offset(entries: &[IndexEntry], idx: usize) -> u64 {
-    zmbc_core::header::FIRST_GOP_OFFSET
-        + entries[..idx]
-            .iter()
-            .map(|e| e.keyframe_block_size as u64)
-            .sum::<u64>()
-}
-
 // ── Info subcommand ────────────────────────────────────────────────────────
 
 pub(crate) fn run_info(
@@ -290,7 +279,10 @@ fn run_info_footer_details<W: Write>(
         index.entries.len()
     );
     for (i, entry) in entries.iter() {
-        let offset = gop_offset(&index.entries, *i);
+        // META: a leading META chunk shifts the GOP stream, so use
+        // the parsed index's `gop_base`-aware offset rather than assuming
+        // GOPs start exactly at FIRST_GOP_OFFSET.
+        let offset = index.gop_offset(*i).expect("i in range of entries.len()");
         emit!(
             w,
             "  #{i:<3} K   @  {offset}  (size {})",

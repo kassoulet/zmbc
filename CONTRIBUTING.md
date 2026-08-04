@@ -45,7 +45,7 @@ wasm-pack build zmbc-decoder-wasm
 ```
 
 Builds the `zmbc-decoder-wasm` crate as a `.wasm` binary consumed by the Vite +
-TypeScript web players in `zmbc-web-player/` and `zmbc-web-player/`.
+TypeScript web players in `zmbc-web-platform/` and `zmbc-web-player-shared/`.
 
 ### Pre-commit hooks
 

@@ -1,10 +1,11 @@
 /**
- * AudioPlayer — decodes and plays raw FLAC bytes via the Web Audio API.
+ * AudioPlayer — decodes and plays raw FLAC / Ogg Opus bytes via the Web
+ * Audio API.
  *
- * The decoder produces one FLAC blob per GOP block (continuous FLAC
- * stream per the container layout — see docs/FORMAT.md §3). We cache the
- * decoded AudioBuffer keyed by (byteOffset, byteLength) so re-plays of the
- * same GOP are O(1).
+ * The decoder produces one codec blob per GOP block (continuous FLAC or
+ * Ogg Opus stream per the container layout — see docs/FORMAT.md §3). We
+ * cache the decoded AudioBuffer keyed by (byteOffset, byteLength) so
+ * re-plays of the same GOP are O(1).
  *
  * **GOP-boundary crossfade:** When transitioning between GOP blocks, the
  * old source is faded out over 80 ms while the new source fades in over
@@ -15,8 +16,8 @@
  *
  * Lives in zmbc-web-player-shared so the simple and browse-and-watch
  * players share a single implementation (§6.11 dedup — was previously
- * duplicated byte-for-byte in zmbc-web-player/src/player.ts and
- * zmbc-web-player/src/watch.ts).
+ * duplicated byte-for-byte in zmbc-web-platform/src/player.ts and
+ * zmbc-web-platform/src/watch.ts).
  */
 export class AudioPlayer {
   private ctx: AudioContext | null = null;
@@ -79,7 +80,7 @@ export class AudioPlayer {
     }
   }
 
-  /** Decode and play raw FLAC bytes at the given offset (seconds).
+  /** Decode and play raw FLAC / Ogg Opus bytes at the given offset (seconds).
    *
    *  **Sequential-playback optimization:** During frame-by-frame playback
    *  `play()` is called every frame (50-60 fps for typical captures). Each
@@ -99,7 +100,7 @@ export class AudioPlayer {
    *  Caches the decoded AudioBuffer so re-plays of the same GOP are O(1).
    *  Returns immediately; audio plays asynchronously. */
   play(
-    flacBytes: Uint8Array,
+    audioBytes: Uint8Array,
     offsetSeconds: number = 0,
     opts?: { sequential?: boolean },
   ): void {
@@ -109,7 +110,7 @@ export class AudioPlayer {
     }
 
     // Use the byte offset+length as a cheap cache key for this GOP buffer.
-    const key = `${flacBytes.byteOffset}:${flacBytes.byteLength}`;
+    const key = `${audioBytes.byteOffset}:${audioBytes.byteLength}`;
     const useCached = this._cachedKey === key && this._cachedBuffer !== null;
     const now = performance.now();
     const timeSinceLastPlay = now - this._lastPlayTime;
@@ -198,9 +199,16 @@ export class AudioPlayer {
       return;
     }
 
-    const buf = flacBytes.buffer.slice(
-      flacBytes.byteOffset,
-      flacBytes.byteOffset + flacBytes.byteLength,
+    // the encoder strips the OpusTags Ogg page from every GOP's
+    // Opus stream (~50–200 B saved per GOP). Browsers' Ogg demuxers
+    // (FFmpeg-based) refuse to decode Opus without the OpusTags comment
+    // page — decodeAudioData rejects the stripped stream and the player
+    // is silent. Re-insert a minimal OpusTags page before decoding
+    // (identity for FLAC/PCM and already-tagged streams).
+    const decodeBytes = ensureOggOpusTags(audioBytes);
+    const buf = decodeBytes.buffer.slice(
+      decodeBytes.byteOffset,
+      decodeBytes.byteOffset + decodeBytes.byteLength,
     ) as ArrayBuffer;
     ctx.decodeAudioData(buf)
       .then((ab) => {
@@ -282,4 +290,172 @@ export class AudioPlayer {
     this.ctx?.close();
     this.ctx = null;
   }
+}
+
+// ── Ogg Opus OpusTags repair (the encoder strips this page, ) ────
+//
+// The container stores one Ogg Opus stream per GOP, produced by
+// `encode_pcm_to_opus` → `strip_opus_tags`. The strip drops the redundant
+// OpusTags comment page to save ~50–200 B/GOP. Native decoders (Rust
+// verify/e2e) tolerate the omission, but browsers' demuxers do not:
+// FFmpeg's Ogg Opus demuxer errors with "Broken file, missing OpusTags"
+// when an audio packet arrives before the OpusTags page, so
+// `decodeAudioData` rejects the stream and the web player is silent.
+// `ensureOggOpusTags` rebuilds a minimal valid OpusTags page (empty
+// vendor string + zero comments) and splices it between the OpusHead
+// page and the first audio page, restoring what the browser expects
+// without giving back the saved bytes in the container.
+
+/**
+ * Ogg CRC-32 — polynomial `0x04C11DB7`, init 0, non-reflected, no final
+ * XOR. This is the checksum Ogg pages carry in header bytes 22..26
+ * (computed with the CRC field zeroed). Exported for unit tests (the
+ * golden values were produced by an independent reference implementation
+ * and match the CRCs ffmpeg writes).
+ */
+export function oggCrc32(data: Uint8Array): number {
+  let crc = 0;
+  for (let i = 0; i < data.length; i++) {
+    crc ^= data[i] << 24;
+    for (let j = 0; j < 8; j++) {
+      // `crc & 0x80000000` is truthy for negative (high-bit-set) int32.
+      crc = crc & 0x80000000 ? ((crc << 1) ^ 0x04c11db7) : (crc << 1);
+      crc >>>= 0; // keep the running value an unsigned 32-bit int
+    }
+  }
+  return crc >>> 0;
+}
+
+interface OggPageInfo {
+  /** Byte offset one past the page end (start of the next page). */
+  end: number;
+  /** Ogg bitstream serial number. */
+  serial: number;
+  /** Page sequence number. */
+  seqno: number;
+  /** Page payload (concatenated lacing segments). */
+  payload: Uint8Array;
+}
+
+/** Parse the leading Ogg pages of `bytes`; stops at the first byte that
+ *  isn't a page start. Returns an empty array when `bytes` isn't Ogg. */
+function parseOggPages(bytes: Uint8Array): OggPageInfo[] {
+  const pages: OggPageInfo[] = [];
+  let pos = 0;
+  while (
+    pos + 27 <= bytes.length &&
+    bytes[pos] === 0x4f &&
+    bytes[pos + 1] === 0x67 &&
+    bytes[pos + 2] === 0x67 &&
+    bytes[pos + 3] === 0x53 // "OggS"
+  ) {
+    const nseg = bytes[pos + 26];
+    const segTableStart = pos + 27;
+    if (segTableStart + nseg > bytes.length) break;
+    let payloadLen = 0;
+    for (let i = 0; i < nseg; i++) payloadLen += bytes[segTableStart + i];
+    const payloadStart = segTableStart + nseg;
+    const end = payloadStart + payloadLen;
+    if (end > bytes.length) break;
+    pages.push({
+      end,
+      serial:
+        (bytes[pos + 14] |
+          (bytes[pos + 15] << 8) |
+          (bytes[pos + 16] << 16) |
+          (bytes[pos + 17] << 24)) >>>
+        0,
+      seqno:
+        (bytes[pos + 18] |
+          (bytes[pos + 19] << 8) |
+          (bytes[pos + 20] << 16) |
+          (bytes[pos + 21] << 24)) >>>
+        0,
+      payload: bytes.subarray(payloadStart, end),
+    });
+    pos = end;
+  }
+  return pages;
+}
+
+function startsWith(bytes: Uint8Array, off: number, magic: number[]): boolean {
+  if (off + magic.length > bytes.length) return false;
+  for (let i = 0; i < magic.length; i++) {
+    if (bytes[off + i] !== magic[i]) return false;
+  }
+  return true;
+}
+
+/** Build a single Ogg page carrying `payload` (with a valid CRC). */
+function buildOggPage(serial: number, seqno: number, payload: Uint8Array): Uint8Array {
+  // Lacing table: split the payload into ≤ 255-byte segments.
+  const lacing: number[] = [];
+  if (payload.length === 0) {
+    lacing.push(0);
+  } else {
+    for (let rem = payload.length; rem > 0; ) {
+      const chunk = Math.min(255, rem);
+      lacing.push(chunk);
+      rem -= chunk;
+    }
+  }
+  const page = new Uint8Array(27 + lacing.length + payload.length);
+  page[0] = 0x4f;
+  page[1] = 0x67;
+  page[2] = 0x67;
+  page[3] = 0x53; // "OggS"
+  // bytes 4 (version 0), 5 (header type 0 — not BOS/EOS) and the 8-byte
+  // granule position (6..13) stay zero: a header page carries no audio.
+  page[14] = serial & 0xff;
+  page[15] = (serial >>> 8) & 0xff;
+  page[16] = (serial >>> 16) & 0xff;
+  page[17] = (serial >>> 24) & 0xff;
+  page[18] = seqno & 0xff;
+  page[19] = (seqno >>> 8) & 0xff;
+  page[20] = (seqno >>> 16) & 0xff;
+  page[21] = (seqno >>> 24) & 0xff;
+  // CRC (22..25) is zero while computing, patched below.
+  page[26] = lacing.length;
+  for (let i = 0; i < lacing.length; i++) page[27 + i] = lacing[i];
+  page.set(payload, 27 + lacing.length);
+  const crc = oggCrc32(page);
+  page[22] = crc & 0xff;
+  page[23] = (crc >>> 8) & 0xff;
+  page[24] = (crc >>> 16) & 0xff;
+  page[25] = (crc >>> 24) & 0xff;
+  return page;
+}
+
+/**
+ * Re-insert the OpusTags Ogg page into a per-GOP Ogg Opus stream that
+ * lacks it (the encoder strips it — ). Browsers refuse to decode
+ * Opus without the comment header, so without this the web player has no
+ * sound. Returns a NEW buffer when a repair was needed; returns the input
+ * unchanged (same reference) for FLAC/PCM, non-Ogg data, and Opus streams
+ * that already carry OpusTags.
+ */
+export function ensureOggOpusTags(bytes: Uint8Array): Uint8Array {
+  const pages = parseOggPages(bytes);
+  if (pages.length < 2) return bytes;
+  const head = pages[0];
+  const headMagic = [0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64]; // "OpusHead"
+  if (!startsWith(head.payload, 0, headMagic)) return bytes; // not Opus
+  const tagsMagic = [0x4f, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73]; // "OpusTags"
+  if (startsWith(pages[1].payload, 0, tagsMagic)) return bytes; // already present
+
+  // Minimal OpusTags payload: magic + vendor-string length (0) + comment
+  // count (0). The trailer bytes are already zero.
+  const tags = new Uint8Array(16);
+  tags.set([0x4f, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73]);
+
+  // The stripped stream's audio pages keep their original sequence
+  // numbers (OpusHead=0, then 2, 3, … after the removed page 1), so a
+  // freshly-numbered seqno = head.seqno + 1 makes the sequence contiguous
+  // again. Granule position 0 matches a header page (RFC 7845 §3).
+  const tagsPage = buildOggPage(head.serial, head.seqno + 1, tags);
+  const out = new Uint8Array(bytes.length + tagsPage.length);
+  out.set(bytes.subarray(0, head.end), 0);
+  out.set(tagsPage, head.end);
+  out.set(bytes.subarray(head.end), head.end + tagsPage.length);
+  return out;
 }

@@ -10,6 +10,8 @@
 import { navigate } from "./router";
 import { loadManifest, ManifestEntry } from "./manifest";
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
+import { isStudioEnabled, isUploadEnabled } from "./features";
+import { TIMEOUT_CATALOG, TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
 
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { canvasToDataURL } from "zmbc-web-player-shared/image-format";
@@ -140,6 +142,191 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
   }
 }
 
+// ── Thumbgrid card display ─────────────────────────────────────────────
+//
+// The manifest `thumbnail` points at a server-generated thumbgrid AVIF
+// (a contact sheet with one cell per GOP keyframe) plus a companion
+// `<thumb>.layout.json` describing the grid (cols/rows/cell dims + per-cell
+// GOP frame counts). Instead of showing the whole sheet squished into the
+// card, we display a SINGLE cell — the configured `thumbnail_keyframe` from
+// the `.meta.json` sidecar, or the first cell — and scrub through cells
+// with the horizontal mouse position (mirroring the watch scrubber).
+
+/** Shape of the server-generated `<thumb>.layout.json` file. */
+interface ThumbgridLayout {
+  cols: number;
+  rows: number;
+  cellW: number;
+  cellH: number;
+  /** Per-cell (gop order): first frame index + col/row in the sheet. */
+  cells: { frameStart: number; frameEnd: number; col: number; row: number }[];
+  /** Total number of frames covered by the grid (last cell's frameEnd). */
+  totalFrames: number;
+}
+
+/** Cache parsed layouts per thumbnail URL (manifest can list many cards). */
+const _thumbgridLayoutCache = new Map<string, Promise<ThumbgridLayout | null>>();
+
+/**
+ * Fetch + parse the thumbgrid layout JSON for a thumbnail URL.
+ * Returns null when the thumbnail is not a thumbgrid (no layout sidecar).
+ */
+async function loadThumbgridLayout(thumbUrl: string): Promise<ThumbgridLayout | null> {
+  let cached = _thumbgridLayoutCache.get(thumbUrl);
+  if (!cached) {
+    cached = (async () => {
+      const layoutUrl = `${thumbUrl}.layout.json`;
+      try {
+        const resp = await fetch(layoutUrl, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
+        if (!resp.ok) return null;
+        const raw = (await resp.json()) as {
+          cols?: number;
+          rows?: number;
+          cell_width?: number;
+          cell_height?: number;
+          cells?: { gop_index?: number; frame_count?: number; col?: number; row?: number }[];
+        };
+        const cellsRaw = raw.cells ?? [];
+        if (!Array.isArray(cellsRaw) || cellsRaw.length === 0) return null;
+
+        const cols = raw.cols ?? 5;
+        const rows = raw.rows ?? Math.ceil(cellsRaw.length / cols);
+        const cellW = raw.cell_width ?? 160;
+        const cellH = raw.cell_height ?? 120;
+
+        // Cells are listed in GOP order (gop_index) — accumulate frame ranges.
+        let frameStart = 0;
+        const cells = cellsRaw
+          .slice()
+          .sort((a, b) => (a.gop_index ?? 0) - (b.gop_index ?? 0))
+          .map((c) => {
+            const count = c.frame_count ?? 0;
+            const cell = {
+              frameStart,
+              frameEnd: frameStart + count,
+              col: c.col ?? 0,
+              row: c.row ?? 0,
+            };
+            frameStart += count;
+            return cell;
+          });
+
+        return { cols, rows, cellW, cellH, cells, totalFrames: frameStart };
+      } catch {
+        return null;
+      }
+    })();
+    _thumbgridLayoutCache.set(thumbUrl, cached);
+  }
+  return cached;
+}
+
+/** Map an absolute frame index to the cell whose GOP contains it. */
+function cellForFrame(layout: ThumbgridLayout, frame: number) {
+  const cells = layout.cells;
+  // Degenerate layout (all frame_counts 0): every frame maps to cell 0.
+  if (layout.totalFrames < 1) return cells[0];
+  // Frames at or beyond the last GOP belong to the last cell.
+  if (frame >= layout.totalFrames) return cells[cells.length - 1];
+  let idx = cells.length - 1;
+  for (let i = 0; i < cells.length; i++) {
+    if (frame < cells[i].frameEnd) {
+      idx = i;
+      break;
+    }
+  }
+  return cells[Math.max(0, idx)];
+}
+
+/** CSS `background-size` (percent) so each cell fills the element exactly. */
+function thumbgridBackgroundSize(layout: ThumbgridLayout): string {
+  return `${layout.cols * 100}% ${layout.rows * 100}%`;
+}
+
+/** CSS `background-position` (percent) for a given cell. */
+function thumbgridCellPosition(layout: ThumbgridLayout, cell: { col: number; row: number }): string {
+  const x = layout.cols > 1 ? (cell.col / (layout.cols - 1)) * 100 : 0;
+  const y = layout.rows > 1 ? (cell.row / (layout.rows - 1)) * 100 : 0;
+  return `${x}% ${y}%`;
+}
+
+/**
+ * Upgrade a card's thumbnail element to show a single thumbgrid cell and
+ * scrub cells on horizontal hover (YouTube-style, like the watch scrubber).
+ * Falls back to the plain image (whole sheet) when no layout exists.
+ */
+async function setupThumbgridCard(
+  card: HTMLElement,
+  thumbEl: HTMLElement,
+  thumbUrl: string,
+  entry: ManifestEntry,
+): Promise<void> {
+  const layout = await loadThumbgridLayout(thumbUrl);
+  if (!layout || layout.cells.length === 0) return; // keep whole-image fallback
+
+  // Background must repeat off — the sheet is sized to a multi-cell % and
+  // positioned so only one cell shows inside the element box. The URL is
+  // encodeURI'd like the inline style: a raw manifest value containing `"`
+  // or `)` would break the CSS url() string and kill the background.
+  thumbEl.style.backgroundImage = `url("${encodeURI(thumbUrl)}")`;
+  thumbEl.style.backgroundSize = thumbgridBackgroundSize(layout);
+  thumbEl.style.backgroundRepeat = "no-repeat";
+
+  // Default cell: the one containing the configured thumbnail_keyframe
+  // (from the .meta.json sidecar, best-effort) or the first cell.
+  const keyframe = await loadThumbnailKeyframe(entry);
+  const defaultCell =
+    keyframe !== null
+      ? cellForFrame(layout, Math.max(0, Math.min(keyframe, layout.totalFrames - 1)))
+      : layout.cells[0];
+
+  thumbEl.style.backgroundPosition = thumbgridCellPosition(layout, defaultCell);
+
+  // Hover: horizontal position across the card maps to a frame → cell.
+  const onMove = (e: MouseEvent) => {
+    if (layout.totalFrames < 1) return;
+    const rect = card.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const fraction = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const frame = Math.round(fraction * (layout.totalFrames - 1));
+    const cell = cellForFrame(layout, frame);
+    thumbEl.style.backgroundPosition = thumbgridCellPosition(layout, cell);
+  };
+  const onLeave = () => {
+    thumbEl.style.backgroundPosition = thumbgridCellPosition(layout, defaultCell);
+  };
+  card.addEventListener("mousemove", onMove);
+  card.addEventListener("mouseleave", onLeave);
+}
+
+/** Best-effort fetch of `.meta.json` thumbnail_keyframe (the configured
+ *  frame). Returns null when absent/unavailable. */
+/** Memoize parsed keyframes per .meta.json URL (many cards share the same
+ *  video). Store the promise so concurrent cards dedupe to one fetch. */
+const _keyframeCache = new Map<string, Promise<number | null>>();
+
+/** Best-effort fetch of `.meta.json` thumbnail_keyframe (the configured
+ *  frame). Returns null when absent/unavailable. */
+async function loadThumbnailKeyframe(entry: ManifestEntry): Promise<number | null> {
+  const metaUrl = entry.url.replace(/\.zmbc(?:\?.*)?$/, ".meta.json");
+  if (metaUrl === entry.url) return null;
+  let cached = _keyframeCache.get(metaUrl);
+  if (!cached) {
+    cached = (async () => {
+      try {
+        const resp = await fetch(metaUrl, { signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR) });
+        if (!resp.ok) return null;
+        const meta = (await resp.json()) as { thumbnail_keyframe?: unknown };
+        return typeof meta.thumbnail_keyframe === "number" ? meta.thumbnail_keyframe : null;
+      } catch {
+        return null;
+      }
+    })();
+    _keyframeCache.set(metaUrl, cached);
+  }
+  return cached;
+}
+
 // ── Filter state ───────────────────────────────────────────────────────
 
 interface FilterState {
@@ -205,8 +392,8 @@ export function renderBrowse(container: HTMLElement): void {
           <nav class="browse-nav">
             <a href="#/player" class="nav-link">▶ Player</a>
             <a href="#/encode" class="nav-link">⚡ Encode</a>
-            <a href="#/studio" class="nav-link">✏️ Studio</a>
-            <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
+            ${isStudioEnabled() ? `<a href="#/studio" class="nav-link">✏️ Studio</a>` : ""}
+            ${isUploadEnabled() ? `<a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>` : ""}
             <a href="#/about" class="nav-link">ℹ️ About</a>
           </nav>
         </div>
@@ -809,33 +996,43 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
   const seen = hasWatched(entry.url);
   if (seen) card.classList.add("seen");
 
+  // Manifest `thumbnail` is a thumbgrid AVIF contact sheet: show a single
+  // cell (configured keyframe or first) instead of the whole sheet, and
+  // scrub cells on horizontal hover (see setupThumbgridCard). The layout
+  // sidecar may be missing (plain image) — the div then falls back to the
+  // whole image via `background-size: cover` in CSS.
   const thumbHtml = entry.thumbnail
-    ? `<img class="card-thumb" src="${encodeURI(entry.thumbnail)}" alt="" loading="lazy">`
+    ? `<div class="card-thumb thumbgrid" role="img" aria-label="${escapeHtml(entry.title)}" style="background-image:url(&quot;${encodeURI(entry.thumbnail)}&quot;)"></div>`
     : `<div class="card-thumb placeholder">▶</div>`;
 
   card.innerHTML = cardInnerHtml(entry, thumbHtml);
 
-  // Edit button overlay
-  const editBtn = document.createElement("button");
-  editBtn.className = "card-edit";
-  editBtn.title = "Edit metadata";
-  // setAttribute takes a raw string — HTML-escaping here would double-encode
-  // (a title with & would be announced as "amp semicolon" by screen
-  // readers). No escaping needed for attribute assignment (see OPUS-REVIEW
-  // finding 9).
-  editBtn.setAttribute("aria-label", `Edit metadata for ${entry.title}`);
-  editBtn.textContent = "✏️";
-  editBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    navigate(`/studio?url=${encodeURIComponent(entry.url)}`);
-  });
-  card.appendChild(editBtn);
+  // Edit button overlay — only when the studio editor is enabled.
+  if (isStudioEnabled()) {
+    const editBtn = document.createElement("button");
+    editBtn.className = "card-edit";
+    editBtn.title = "Edit metadata";
+    // setAttribute takes a raw string — HTML-escaping here would double-encode
+    // (a title with & would be announced as "amp semicolon" by screen
+    // readers). No escaping needed for attribute assignment (see OPUS-REVIEW
+    // finding 9).
+    editBtn.setAttribute("aria-label", `Edit metadata for ${entry.title}`);
+    editBtn.textContent = "✏️";
+    editBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      navigate(`/studio?url=${encodeURIComponent(entry.url)}`);
+    });
+    card.appendChild(editBtn);
+  }
 
   const imgEl = card.querySelector(".card-thumb") as HTMLImageElement | null;
   if (imgEl && imgEl.classList.contains("placeholder")) {
     loadThumbnail(entry.url, imgEl).then((meta) => {
       if (meta) enhanceCardWithMetadata(card, meta, entry);
     });
+  } else if (imgEl && entry.thumbnail) {
+    // Fire-and-forget: upgrade to single-cell thumbgrid + hover scrub.
+    setupThumbgridCard(card, imgEl, entry.thumbnail, entry);
   }
 
   const open = () => navigate(`/watch?url=${encodeURIComponent(entry.url)}`);
@@ -976,10 +1173,13 @@ function applyHeader(title?: string, description?: string): void {
 }
 
 function renderEmpty(): string {
+  const uploadCta = isUploadEnabled()
+    ? ` or <a href="#/upload">upload a <code>.zmbc</code> file</a>`
+    : "";
   return `
     <div class="empty">
       <p>Your collection is empty.</p>
-      <p><a href="#/encode">Encode an AVI</a> or <a href="#/upload">upload a <code>.zmbc</code> file</a> to get started.</p>
+      <p><a href="#/encode">Encode an AVI</a>${uploadCta} to get started.</p>
     </div>
   `;
 }

@@ -1,0 +1,86 @@
+/**
+ * Deployment configuration — feature flags (CRT effect, upload portal,
+ * studio editor).
+ *
+ * Each flag is an opt-OUT: the feature is ON by default and a deployment
+ * disables it by setting the matching variable to a truthy value ("1",
+ * "true", "yes", "on"). This keeps existing deployments and the dev
+ * server unchanged while letting operators ship read-only or restricted
+ * builds.
+ *
+ * Supported flags:
+ *
+ *   ZMBC_DISABLE_CRT     — hide the CRT-effect selector in every player
+ *                          (watch page + simple player). Rendering is
+ *                          always nearest-neighbour; no CRT shader runs.
+ *   ZMBC_DISABLE_UPLOAD  — hide the upload portal: the `#/upload` route
+ *                          renders a "not available" notice, the Upload
+ *                          nav link and empty-state CTA are hidden.
+ *   ZMBC_DISABLE_STUDIO  — hide the studio editor: the `#/studio` route
+ *                          renders a notice, the Studio nav link, the
+ *                          card ✏️ edit button and the watch-header Edit
+ *                          link are all hidden.
+ *
+ * ## How configuration reaches the browser
+ *
+ * Identical to `media-base.ts`:
+ *
+ *   1. **Runtime** — `window.ZMBC_DISABLE_*`, set by a `<script>` block or
+ *      a `config.js` injected at serve time. Wins when present, so one
+ *      build artifact can be promoted across environments.
+ *   2. **Build time** — the matching `ZMBC_DISABLE_*` env var, baked in by
+ *      Vite's `define` (see `vite.config.ts`).
+ *
+ * These must be read through the accessors below. Reading
+ * `window.ZMBC_DISABLE_CRT` directly does *not* work: Vite's `define`
+ * text-substitutes that exact expression with the build-time literal, so
+ * the runtime value is never consulted and mechanism 1 silently does
+ * nothing.
+ */
+
+declare global {
+  interface Window {
+    ZMBC_DISABLE_CRT?: string;
+    ZMBC_DISABLE_UPLOAD?: string;
+    ZMBC_DISABLE_STUDIO?: string;
+  }
+}
+
+// Build-time values injected by Vite's `define`. Declared, never imported —
+// they are replaced with string literals during the build. The `typeof`
+// guards keep the module usable in plain test environments where the
+// substitution has not run.
+declare const __ZMBC_DISABLE_CRT__: string;
+declare const __ZMBC_DISABLE_UPLOAD__: string;
+declare const __ZMBC_DISABLE_STUDIO__: string;
+
+/** Runtime `window` value if set, otherwise the build-time default. */
+function setting(runtime: string | undefined, buildTime: string): string {
+  return runtime || buildTime || "";
+}
+
+/** True for "1" / "true" / "yes" / "on" (case-insensitive, trimmed). */
+function isTruthy(raw: string): boolean {
+  return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
+}
+
+/** Whether the CRT-effect selector is enabled in the players. */
+export function isCrtEnabled(): boolean {
+  const buildTime =
+    typeof __ZMBC_DISABLE_CRT__ === "string" ? __ZMBC_DISABLE_CRT__ : "";
+  return !isTruthy(setting(window.ZMBC_DISABLE_CRT, buildTime));
+}
+
+/** Whether the upload portal (`#/upload`) is enabled. */
+export function isUploadEnabled(): boolean {
+  const buildTime =
+    typeof __ZMBC_DISABLE_UPLOAD__ === "string" ? __ZMBC_DISABLE_UPLOAD__ : "";
+  return !isTruthy(setting(window.ZMBC_DISABLE_UPLOAD, buildTime));
+}
+
+/** Whether the studio editor (`#/studio`) is enabled. */
+export function isStudioEnabled(): boolean {
+  const buildTime =
+    typeof __ZMBC_DISABLE_STUDIO__ === "string" ? __ZMBC_DISABLE_STUDIO__ : "";
+  return !isTruthy(setting(window.ZMBC_DISABLE_STUDIO, buildTime));
+}

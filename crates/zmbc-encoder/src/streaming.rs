@@ -136,6 +136,8 @@ pub(crate) fn run_encode_from_video(
     opus_bitrate: u32,
     report_path: Option<&str>,
     report_frames: usize,
+    thumbgrid_path: Option<&str>,
+    thumbgrid_max_gops: u32,
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
@@ -564,8 +566,19 @@ pub(crate) fn run_encode_from_video(
         .map_err(|e| format!("write header chunk: {e}"))?;
 
     // ── write META chunk after header if metadata was provided ──
-    if !meta_pairs.is_empty() {
-        let meta = zmbc_core::Metadata::from_pairs(meta_pairs);
+    // When thumbnails are requested, stamp `thumbnail_frame=0` — the card
+    // thumbnail is the first keyframe — unless the user already supplied
+    // the key via `--meta` (the user's explicit value wins).
+    let mut effective_meta: Vec<(String, String)> = meta_pairs.to_vec();
+    if thumbgrid_path.is_some()
+        && !effective_meta
+            .iter()
+            .any(|(k, _)| k == zmbc_core::TAG_THUMBNAIL)
+    {
+        effective_meta.push((zmbc_core::TAG_THUMBNAIL.to_string(), "0".to_string()));
+    }
+    if !effective_meta.is_empty() {
+        let meta = zmbc_core::Metadata::from_pairs(&effective_meta);
         let meta_content = zmbc_core::write_metadata(&meta);
         if !meta_content.is_empty() {
             write_chunk(&mut writer, b"META", &meta_content)
@@ -1080,6 +1093,17 @@ pub(crate) fn run_encode_from_video(
         if !per_gop_summary.is_empty() {
             eprintln!("{per_gop_summary}");
         }
+    }
+
+    // ── 17. Thumbnails (optional, all --from-video modes) ────────────
+    // per-GOP AVIF grid + layout.json + card thumbnail, generated
+    // from the just-written `.zmbc` so the encode step produces all
+    // mandatory data. `thumbgrid_path` is already resolved to a concrete
+    // path by the dispatch (bare form derives
+    // `<output-stem>-thumbgrid.avif`; folder outputs derive per-input).
+    if let Some(tg) = thumbgrid_path {
+        let card_path = crate::pack::derive_card_thumbnail_path(output_path);
+        crate::thumbgrid::emit_thumbnails(output_path, Some(tg), &card_path, thumbgrid_max_gops)?;
     }
 
     Ok(())

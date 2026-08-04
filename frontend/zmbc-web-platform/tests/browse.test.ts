@@ -188,7 +188,7 @@ describe("card rendering — manifest entries", () => {
     expect(navigate).toHaveBeenCalledWith(`/watch?url=${encodeURIComponent(url)}`);
   });
 
-  it("thumbnail <img> when provided, placeholder div otherwise", async () => {
+  it("thumbnail is a thumbgrid div when provided, placeholder div otherwise", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
       entries: [
@@ -200,7 +200,7 @@ describe("card rendering — manifest entries", () => {
     renderBrowse(c);
     await flush();
     const cards = c.querySelectorAll(".card");
-    expect(cards[0].querySelector(".card-thumb")!.tagName).toBe("IMG");
+    expect(cards[0].querySelector(".card-thumb")!.classList.contains("thumbgrid")).toBe(true);
     expect(cards[1].querySelector(".card-thumb")!.classList.contains("placeholder")).toBe(true);
   });
 
@@ -214,6 +214,113 @@ describe("card rendering — manifest entries", () => {
     await flush();
     expect(c.querySelector("h1")?.textContent).toBe("My Archive");
     expect(c.querySelector(".tagline")?.textContent).toBe("Best captures");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════
+describe("thumbgrid card display", () => {
+  const LAYOUT = {
+    cols: 5,
+    rows: 2,
+    cell_width: 160,
+    cell_height: 120,
+    cells: [
+      { gop_index: 0, frame_count: 100, col: 0, row: 0 },
+      { gop_index: 1, frame_count: 100, col: 1, row: 0 },
+      { gop_index: 2, frame_count: 100, col: 2, row: 0 },
+      { gop_index: 3, frame_count: 100, col: 3, row: 0 },
+      { gop_index: 4, frame_count: 100, col: 4, row: 0 },
+      { gop_index: 5, frame_count: 100, col: 0, row: 1 },
+      { gop_index: 6, frame_count: 100, col: 1, row: 1 },
+      { gop_index: 7, frame_count: 100, col: 2, row: 1 },
+      { gop_index: 8, frame_count: 100, col: 3, row: 1 },
+      { gop_index: 9, frame_count: 100, col: 4, row: 1 },
+    ],
+  };
+
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    fetchMock = vi.fn(async (url: string) => {
+      if (url.includes(".layout.json")) {
+        return { ok: true, json: async () => LAYOUT };
+      }
+      if (url.includes(".meta.json")) {
+        return { ok: false };
+      }
+      return { ok: false };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // Each test uses a DISTINCT video URL: the thumbgrid layout + keyframe
+  // lookups are memoized per-URL module-level caches, so sharing a URL across
+  // tests with different fetch mocks would serve a stale cached promise.
+  async function renderThumbgridCard(thumbnail: string, url = "https://x.com/v1.zmbc") {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [{ url, title: "V", thumbnail }],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(6);
+    return c;
+  }
+
+  it("shows the FIRST cell by default (no keyframe configured)", async () => {
+    const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v1.zmbc");
+    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
+    expect(thumb).not.toBeNull();
+    // 10 cells → 500 × 240 sheet; first cell at 0% 0%.
+    expect(thumb.style.backgroundSize).toBe("500% 200%");
+    expect(thumb.style.backgroundPosition).toBe("0% 0%");
+  });
+
+  it("shows the cell for the configured thumbnail_keyframe", async () => {
+    // GOP 3 covers frames 300-399 → cell col 3, row 0 → 75% 0%.
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes(".layout.json")) {
+        return { ok: true, json: async () => LAYOUT };
+      }
+      if (url.includes(".meta.json")) {
+        return { ok: true, json: async () => ({ thumbnail_keyframe: 350 }) };
+      }
+      return { ok: false };
+    });
+    const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v2.zmbc");
+    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
+    expect(thumb.style.backgroundPosition).toBe("75% 0%");
+  });
+
+  it("scrubs to a cell matching the horizontal hover position", async () => {
+    const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v3.zmbc");
+    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
+    const card = c.querySelector(".card") as HTMLElement;
+
+    // 1000 total frames. Hover at 65% width → frame 650 → GOP 6
+    // (frames 600-699) → col 1, row 1 → 25% 100%.
+    card.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100 } as DOMRect);
+    card.dispatchEvent(new MouseEvent("mousemove", { clientX: 130, clientY: 10 }));
+    expect(thumb.style.backgroundPosition).toBe("25% 100%");
+
+    // mouseleave restores the default (first) cell.
+    card.dispatchEvent(new MouseEvent("mouseleave"));
+    expect(thumb.style.backgroundPosition).toBe("0% 0%");
+  });
+
+  it("falls back to whole-image cover when no layout sidecar exists", async () => {
+    fetchMock.mockImplementation(async () => ({ ok: false }));
+    const c = await renderThumbgridCard("https://x.com/plain.png", "https://x.com/plain.zmbc");
+    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
+    // No layout: element keeps the CSS default (cover of whole image) and
+    // no cell sizing is applied.
+    expect(thumb.style.backgroundSize).toBe("");
+    expect(thumb.style.backgroundPosition).toBe("");
   });
 });
 

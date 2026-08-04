@@ -2,9 +2,10 @@
 //!
 //! For each GOP in the file, extract **only the keyframe** via the
 //! keyframe early-stop (`decompress_prefix` of
-//! `[0..keyframe_decompressed]` — no delta decoding), downscale it to a
-//! fixed cell size, compose all cells into a contact-sheet grid, and
-//! encode the grid as a single AVIF file.
+//! `[0..keyframe_decompressed]` — no delta decoding), stretch it to the
+//! fixed 4:3 cell (160×120) so every cell fills the browse-card box
+//! regardless of source aspect, compose all cells into a contact-sheet
+//! grid, and encode the grid as a single AVIF file.
 //!
 //! Outputs:
 //! - `<output>.avif` — the grid image (contact sheet)
@@ -21,7 +22,8 @@ use std::path::Path;
 
 use serde::Serialize;
 use zmbc_core::{
-    decompress_prefix, ContainerBlock, GopStreamDecoder, SeekableZmbcReader, ZmbzDecoder,
+    decompress_prefix, ContainerBlock, GopStreamDecoder, PixelFormat, SeekableZmbcReader,
+    ZmbzDecoder,
 };
 
 /// Default grid columns.
@@ -77,6 +79,15 @@ struct GridLayout {
     /// re-probing the `.zmbc` header.
     #[serde(default)]
     aspect_ratio: f64,
+    /// slider mapping: the exact rational source framerate, so a
+    /// consumer can map a grid cell → GOP → absolute frame → timestamp
+    /// without parsing the `.zmbc` footer. `#[serde(default)]` keeps old
+    /// layout.json artifacts (generated before these fields existed)
+    /// deserializable.
+    #[serde(default)]
+    framerate_num: u32,
+    #[serde(default)]
+    framerate_den: u32,
     source: String,
     cells: Vec<CellDescriptor>,
 }
@@ -141,15 +152,22 @@ pub(crate) fn run_thumbgrid(
         }
 
         // Decode exactly the keyframe (n_minus_one = 0 → one frame).
-        let mut decoder =
-            ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, header.pixel_format);
+        // /honor the GOP's own pixel format when the file
+        // carries per-GOP formats (the header holds the greedy max).
+        let gop_pf = g
+            .gop_pixel_format
+            .and_then(|raw| PixelFormat::try_from(raw).ok())
+            .unwrap_or(header.pixel_format);
+        let mut decoder = ZmbzDecoder::new_with_pixel_format(g.gop_width, g.gop_height, gop_pf);
         let mut stream = GopStreamDecoder::new(&mut decoder, &prefix, prefix.len() as u32, 0);
         let df = stream
             .try_next()
             .map_err(|e| format!("decode keyframe GOP #{gop_index}: {e}"))?
             .ok_or_else(|| format!("GOP #{gop_index}: empty keyframe"))?;
 
-        let cell = crate::render::downscale_nn(
+        // stretch the keyframe to the fixed cell (default 160×120
+        // = 4:3) so cells always fill the browse-card box — see render.rs.
+        let cell = crate::render::stretch_to_cell(
             &df.pixels,
             df.width as u32,
             df.height as u32,
@@ -218,6 +236,8 @@ pub(crate) fn run_thumbgrid(
         source_width: header.width as u32,
         source_height: header.height as u32,
         aspect_ratio: aspect_ratio(header.width, header.height),
+        framerate_num: header.framerate.num,
+        framerate_den: header.framerate.den,
         source: Path::new(input)
             .file_name()
             .and_then(|s| s.to_str())
@@ -379,6 +399,9 @@ mod tests {
         assert_eq!(layout.source_width, 16);
         assert_eq!(layout.source_height, 16);
         assert_eq!(layout.aspect_ratio, 1.0);
+        // the layout must carry the source framerate.
+        assert_eq!(layout.framerate_num, 60);
+        assert_eq!(layout.framerate_den, 1);
         assert_eq!(layout.cells.len(), 2);
         assert_eq!(layout.cells[0].gop_index, 0);
         assert_eq!(layout.cells[1].gop_index, 1);
@@ -420,6 +443,8 @@ mod tests {
         assert_eq!(layout.source_width, 16);
         assert_eq!(layout.source_height, 16);
         assert_eq!(layout.aspect_ratio, 1.0);
+        assert_eq!(layout.framerate_num, 60);
+        assert_eq!(layout.framerate_den, 1);
         assert_eq!(layout.cells.len(), 1);
         assert_eq!(layout.cells[0].gop_index, 0);
         assert_eq!(layout.cells[0].gop_width, 16);
@@ -453,6 +478,8 @@ mod tests {
         assert_eq!(layout.source_width, 0);
         assert_eq!(layout.source_height, 0);
         assert_eq!(layout.aspect_ratio, 0.0);
+        assert_eq!(layout.framerate_num, 0);
+        assert_eq!(layout.framerate_den, 0);
         assert_eq!(layout.cells[0].gop_width, 0);
         assert_eq!(layout.cells[0].gop_height, 0);
         assert_eq!(layout.cells[0].gop_index, 0);

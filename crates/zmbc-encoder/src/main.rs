@@ -17,6 +17,7 @@ mod report;
 mod streaming;
 mod tags;
 mod temp;
+mod thumbgrid;
 mod validation;
 mod verify;
 
@@ -127,6 +128,8 @@ fn main() {
             opus_bitrate,
             report,
             report_frames,
+            thumbgrid,
+            thumbgrid_max_gops,
             per_gop_time_audio,
             loose_concat,
             multi_res,
@@ -161,6 +164,8 @@ fn main() {
             opus_bitrate,
             report.as_deref(),
             report_frames,
+            thumbgrid.as_deref(),
+            thumbgrid_max_gops,
             per_gop_time_audio,
             loose_concat,
             multi_res,

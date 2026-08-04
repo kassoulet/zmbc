@@ -1,4 +1,4 @@
-# zmbc-web-player
+# zmbc-web-platform
 
 Browser-based `.zmbc` player — Vite + TypeScript shell that streams `.zmbc` files over range requests.
 
@@ -12,11 +12,11 @@ Browser-based `.zmbc` player — Vite + TypeScript shell that streams `.zmbc` fi
 ## Quick start
 
 ```bash
-cd zmbc-web-player
-pnpm install
-pnpm build:wasm        # build the decoder wasm module
-pnpm build:wasm-encoder # build the encoder wasm module
-pnpm dev               # start dev server
+cd zmbc-web-platform
+npm ci
+npm run build:wasm         # build the decoder wasm module
+npm run build:wasm-encoder # build the encoder wasm module
+npm run dev                # start dev server
 ```
 
 ## Routes
@@ -31,5 +31,5 @@ pnpm dev               # start dev server
 ## Test
 
 ```bash
-pnpm test
+npm test
 ```

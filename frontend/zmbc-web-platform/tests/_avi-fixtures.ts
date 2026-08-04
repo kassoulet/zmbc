@@ -1,5 +1,5 @@
 /**
- * Shared AVI fixture builders for zmbc-web-player tests.
+ * Shared AVI fixture builders for zmbc-web-platform tests.
  *
  * Builds valid AVI byte arrays containing ZMBV video streams so encoder
  * tests can exercise the wasm `encode_avi` / `probe_avi_details` API

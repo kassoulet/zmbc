@@ -1,12 +1,28 @@
-/node_modules
+**/node_modules
 /target
 /data
 /.git
-*.avi
-*.mkv
+**/.venv
+frontend/zmbc-web-platform/dist
+frontend/zmbc-web-platform/pkg
+frontend/zmbc-web-platform/pkg-encoder
+frontend/zmbc-web-platform/pkg-dev
+frontend/zmbc-web-platform/pkg-encoder-dev
+# Media fixtures are nested (backend/zmbc-encode-farm/incoming/, avi-raw/,
+# incoming/, crates/zmbc-encoder/test-fixtures/generated/). Docker's `*` does
+# NOT cross `/`, so these MUST use `**/` prefixes to match recursively.
+# `.zmbc` is deliberately left root-only: the public/ fixtures (astral.zmbc
+# etc.) ship in the image for the bundled demo catalog.
+**/*.avi
+**/*.mkv
+**/*.mp4
+**/*.webm
 *.zmbc
-*.mp4
-*.webm
+# Large non-build dirs never referenced by any Containerfile.
+/pouet
+/benchmark
+/benchmark-output
+/reports
 /test-results
 /scripts
 /docs

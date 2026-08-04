@@ -452,7 +452,7 @@ describe("ZmbcRemoteFile.parseHeader security validation", () => {
 
 // ── multi-resolution .zmbc playback regression test ─────────────
 //
-// zmbc-web-player silently mis-renders variable-resolution
+// zmbc-web-platform silently mis-renders variable-resolution
 // .zmbc files because the player + decoder + renderer all hard-code
 // `header.width × header.height`. Per-GOP dimensions are present in
 // the wire format (ROADMAP §6.34: gop_width / gop_height in the

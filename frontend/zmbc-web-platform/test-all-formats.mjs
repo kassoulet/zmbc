@@ -7,11 +7,11 @@
  * plus probes real AVI files from an optional input directory.
  *
  * Usage:
- *   node zmbc-web-player/test-all-formats.mjs [options]
+ *   node zmbc-web-platform/test-all-formats.mjs [options]
  *
  * Options:
  *   --wasm-dir <path>  Path to the WASM encoder package directory
- *                      (default: zmbc-web-player/pkg-encoder)
+ *                      (default: zmbc-web-platform/pkg-encoder)
  *   --input-dir <path> Optional directory of real .avi files for probe tests
  *                      (default: none — synthetic fixtures only)
  *
@@ -37,11 +37,11 @@ function hasFlag(flag) {
 }
 
 if (hasFlag("--help") || hasFlag("-h")) {
-  console.log(`Usage: node zmbc-web-player/test-all-formats.mjs [options]
+  console.log(`Usage: node zmbc-web-platform/test-all-formats.mjs [options]
 
 Options:
   --wasm-dir <path>   WASM encoder package directory
-                      (default: zmbc-web-player/pkg-encoder)
+                      (default: zmbc-web-platform/pkg-encoder)
   --input-dir <path>  Directory with real .avi files for extra probe tests
                       (default: none)
   --help, -h          Show this help
@@ -49,7 +49,7 @@ Options:
   process.exit(0);
 }
 
-const WASM_DIR = path.resolve(REPO_ROOT, getArg("--wasm-dir", "zmbc-web-player/pkg-encoder"));
+const WASM_DIR = path.resolve(REPO_ROOT, getArg("--wasm-dir", "zmbc-web-platform/pkg-encoder"));
 const INPUT_DIR = hasFlag("--input-dir")
   ? path.resolve(REPO_ROOT, getArg("--input-dir", ""))
   : null;

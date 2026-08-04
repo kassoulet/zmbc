@@ -19,6 +19,7 @@ import { renderAbout } from "./about";
 import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
 import { isMockAuthEnabled, renderAuthButton } from "./auth";
+import { isCrtEnabled, isUploadEnabled, isStudioEnabled } from "./features";
 
 /** Track the active simple-player instance for cleanup on route change. */
 let activeSimplePlayer: Player | null = null;
@@ -51,14 +52,14 @@ const SIMPLE_PLAYER_HTML = `
       <button id="btn-export-png" title="Export all frames as ZIP of PNGs">📦 Export PNGs</button>
       <label for="s-volume" class="volume-label" id="s-volume-label" title="Volume">🔊</label>
       <input type="range" id="s-volume" class="volume-slider" min="0" max="1" step="0.05" value="1" title="Volume">
-      <label class="crt-label" for="sel-crt">CRT:</label>
+      ${isCrtEnabled() ? `<label class="crt-label" for="sel-crt">CRT:</label>
       <select id="sel-crt">
         <option value="off">Off</option>
         <option value="scanline">Scanlines</option>
         <option value="shadow-mask">Shadow Mask</option>
         <option value="aperture-grille">Aperture Grille</option>
         <option value="phosphor-rgb">Phosphor RGB</option>
-      </select>
+      </select>` : ""}
     </div>
   </div>
   <div id="playlist">
@@ -77,6 +78,22 @@ if (!app) {
 }
 // Non-null root for use in closures where TS can't narrow.
 const root = app;
+
+/** Render a friendly "not available" notice for a disabled feature route. */
+function renderFeatureDisabled(
+  container: HTMLElement,
+  feature: string,
+  message: string,
+): void {
+  container.innerHTML = `
+    <div class="browse">
+      <div class="empty">
+        <p>${message}</p>
+        <p><a href="#/">← Back to the catalog</a></p>
+      </div>
+    </div>
+  `;
+}
 
 /** Render the standalone simple-player view (playlist, drag-drop, PNG export). */
 function renderSimplePlayer(): void {
@@ -121,6 +138,11 @@ router.onRoute((path, query) => {
       root.innerHTML = `<div class="encode-page"><div class="encode-status error">Error: ${e.message}</div></div>`;
     });
   } else if (path === "/studio") {
+    if (!isStudioEnabled()) {
+      root.classList.add("browse");
+      renderFeatureDisabled(root, "studio", "The studio editor is not available in this deployment.");
+      return;
+    }
     const url = query.get("url");
     if (!url) {
       renderBrowse(root);
@@ -131,6 +153,11 @@ router.onRoute((path, query) => {
       root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${e.message}</div></div>`;
     });
   } else if (path === "/upload") {
+    if (!isUploadEnabled()) {
+      root.classList.add("browse");
+      renderFeatureDisabled(root, "upload", "The upload portal is not available in this deployment.");
+      return;
+    }
     root.classList.add("upload-page");
     renderUpload(root).catch((e) => {
       root.innerHTML = `<div class="upload-page"><div class="upload-status error">Error: ${e.message}</div></div>`;

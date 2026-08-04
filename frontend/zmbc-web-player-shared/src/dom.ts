@@ -5,7 +5,7 @@
  * titles, descriptions, error messages, tag lists) into innerHTML strings.
  * Always pipe user-controlled content through escapeHtml first to avoid
  * injection (§6.11 dedup target — was duplicated byte-for-byte in
- * zmbc-web-player/src/watch.ts and zmbc-web-player/src/browse.ts).
+ * zmbc-web-platform/src/watch.ts and zmbc-web-platform/src/browse.ts).
  */
 export function escapeHtml(s: string): string {
   return s

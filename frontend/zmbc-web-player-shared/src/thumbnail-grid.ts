@@ -98,6 +98,9 @@ export async function generateThumbnailGrid(
   gridCanvas.width = gridW;
   gridCanvas.height = gridH;
   const ctx = gridCanvas.getContext("2d")!;
+  // Nearest-neighbour to match the AVIF grids (the Rust encoder/inspect
+  // cells are downscale_nn), so scrubber cells pixel-match the cards.
+  ctx.imageSmoothingEnabled = false;
 
   // Fill background with a dark colour so empty cells aren't white.
   ctx.fillStyle = "#000";
@@ -131,14 +134,11 @@ export async function generateThumbnailGrid(
       );
       tempCtx.putImageData(imgData, 0, 0);
 
-      // Draw scaled into the grid cell, maintaining aspect ratio.
-      const scale = Math.min(CELL_W / dec.width, CELL_H / dec.height);
-      const drawW = Math.round(dec.width * scale);
-      const drawH = Math.round(dec.height * scale);
-      const ox = Math.round((CELL_W - drawW) / 2);
-      const oy = Math.round((CELL_H - drawH) / 2);
-
-      ctx.drawImage(tempC, dx + ox, dy + oy, drawW, drawH);
+      // Draw the frame stretched to fill the whole cell (4:3), matching
+      // the browse cards — the card box and every thumbgrid cell are
+      // 4:3, so non-4:3 content is slightly stretched (the 4:3 display
+      // convention), never letterboxed.
+      ctx.drawImage(tempC, dx, dy, CELL_W, CELL_H);
     } catch {
       // Skip frames that fail to decode — leave the cell black.
       continue;

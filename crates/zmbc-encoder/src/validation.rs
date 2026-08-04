@@ -527,21 +527,26 @@ pub(crate) fn validate_reencode_target(
 //
 // Reject `--from-video` batches whose inputs disagree on the wire-relevant
 // header fields. Per ROADMAP §6.32 "Hard validation (fail fast, no silent
-// coercion)":
+// coercion)". per-GOP variants — enabled by BOTH concat entry points
+// (auto-detected `prefix_NNN` sequences and explicit `--concat`) — relaxes
+// the three video-side checks below (resolution / pixel format / framerate)
+// to a stderr warning, because heterogeneous values are representable inside
+// ONE file. Audio stays strict in every mode: the container carries ONE
+// audio stream for the whole file.
 //
-// - Width / height — by default every input must probe to the same
-//   dimensions. The 36-byte header stores a single width/height for
-//   the whole `.zmbc`. Pass `--multi-res` to keep each input's native
-//   resolution (header becomes the max dimensions, per-GOP
-//   `gop_width`/`gop_height` carry each GOP's own dimensions). Pass
-//   `--loose-concat` to re-encode subsequent inputs to the first input's
-//   dimensions.
-// - Framerate — exact rational match on (`Framerate.num`, `Framerate.den`).
-//   `5012/100` and `50/1` are NOT equal under this check (they round to the
-//   same `f64` but the header is `u32` × `u32`).
-// - Pixel format — every input must probe the same [`PixelFormat`].
-//   Format upgrade/downgrade across a concat batch would have to re-encode
-//   some inputs, which is an explicit non-goal for the first cut.
+// - Width / height — in variants mode every input keeps its native
+//   dimensions (header becomes the max, per-GOP `gop_width`/`gop_height`
+//   carry each GOP's own); otherwise all inputs must probe to the same
+//   dimensions, or pass `--loose-concat` to re-encode subsequent inputs to
+//   the first input's dimensions.
+// - Framerate — in variants mode mismatched rates are tolerated (each GOP
+//   keeps its own frame cadence; the header states the first input's rate).
+//   Otherwise an exact rational match on (`Framerate.num`, `Framerate.den`)
+//   is required: `5012/100` and `50/1` are NOT equal under this check (they
+//   round to the same `f64` but the header is `u32` × `u32`).
+// - Pixel format — in variants mode each GOP keeps its native
+//   [`PixelFormat`] (FLAG_PER_GOP_PIXEL_FORMAT + per-GOP `gop_pixel_format`
+//   byte); otherwise every input must probe the same format.
 // - Audio presence — every input has audio, or none do (a mixed batch is
 //   rejected, the user can either add the missing track or `--no-audio`
 //   to strip across the whole batch).
@@ -651,12 +656,13 @@ pub(crate) fn validate_concat_inputs_with_writer<W: Write>(
         // mismatches are all representable inside a single file — per-GOP
         // `gop_width`/`gop_height` (--multi-res), the per-GOP
         // `gop_pixel_format` byte (FLAG_PER_GOP_PIXEL_FORMAT), and
-        // framerate coercion to the first input's rate via ffmpeg `-r`.
-        // Auto mode therefore relaxes those three to a single stderr
-        // warning instead of hard-rejecting. Audio stays strict in both
-        // modes: the container carries ONE audio stream (sample rate /
-        // channels / codec) for the whole file, so audio specs must still
-        // match across all inputs.
+        // per-GOP frame cadence (the header states the first input's rate;
+        // removed the old ffmpeg `-r` coercion). Both concat entry
+        // points (auto sequences AND explicit `--concat`) therefore relax
+        // those three to a single stderr warning instead of hard-rejecting.
+        // Audio stays strict in all modes: the container carries ONE audio
+        // stream (sample rate / channels / codec) for the whole file, so
+        // audio specs must still match across all inputs.
         let mut relaxed: Vec<&str> = Vec::new();
         if !multi_res && (p.width != first.width || p.height != first.height) {
             if per_gop_variants {
@@ -684,7 +690,7 @@ pub(crate) fn validate_concat_inputs_with_writer<W: Write>(
                 return Err(format!(
                     "--from-video concat: input {} ({}) has pixel format {:?}, \
                      but input 1 ({}) is {:?}; pixel format must match across all inputs \
-                     (cross-format transcode is a follow-up)",
+                     (only reachable with per_gop_variants=false — concat modes relax this via )",
                     idx + 1,
                     path,
                     p.pixel_format,
@@ -716,7 +722,7 @@ pub(crate) fn validate_concat_inputs_with_writer<W: Write>(
                 warn,
                 "[zmbc-encoder] per-GOP variants: input {} ({}) differs from input 1 ({}): \
                  {} — each GOP keeps its own resolution + pixel format; mismatched framerates \
-                 are coerced to input 1's rate",
+                 keep each GOP's own cadence (header states input 1's rate)",
                 idx + 1,
                 path,
                 first_path,

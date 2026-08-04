@@ -32,6 +32,6 @@ wasm-pack build --target web zmbc-encoder-wasm
 ## Test
 
 ```bash
-cd zmbc-web-player && pnpm pretest  # builds wasm
-pnpm test                            # vitest + node wasm tests
+cd zmbc-web-platform && npm run pretest  # builds wasm
+npm test                               # vitest + node wasm tests
 ```

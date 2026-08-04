@@ -1797,7 +1797,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         app.mount("/youtube-upload", StaticFiles(directory=str(youtube_outputs_dir)), name="youtube-upload")
 
     # ── Web player static files ───────────────────────────────────────
-    web_player_dist = Path(__file__).parent.parent / "zmbc-web-player" / "dist"
+    web_player_dist = Path(__file__).parent.parent / "zmbc-web-platform" / "dist"
     if web_player_dist.exists():
         app.mount("/player", StaticFiles(directory=str(web_player_dist), html=True), name="web-player")
 
@@ -2344,7 +2344,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
         """Generate a web-player-compatible manifest.json listing all
         available .zmbc outputs from the farm's lowres-stream directory.
 
-        Compatible with zmbc-web-player's Manifest schema (version 1).
+        Compatible with zmbc-web-platform's Manifest schema (version 1).
         Each entry includes video metadata extracted via zmbc-encoder info.
         """
         data_dir_path = Path(config["data_dir"])

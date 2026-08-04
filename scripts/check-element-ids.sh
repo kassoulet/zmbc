@@ -34,7 +34,7 @@ cd "$(dirname "$0")/.."
 
 # ── Configuration ──────────────────────────────────────────────────────────
 SRC_DIRS=(
-    "frontend/zmbc-web-player/src"
+    "frontend/zmbc-web-platform/src"
     "frontend/zmbc-web-player-shared/src"
 )
 

@@ -11,8 +11,7 @@
   --accent-hover: #e0a84c;
   --error: #cc4444;
   --font-mono: 'Courier New', Courier, monospace;
-  /*--font-pixel: 'Alfa Slab One', 'Silkscreen', 'Courier New', monospace;*/
-  --font-pixel: 'Bitcount Grid Double', 'Jersey 10', 'Alfa Slab One', 'Silkscreen', 'Courier New', monospace;
+  --font-pixel: 'Bitcount Grid Double', 'Courier New', monospace;
 }
 
 /* ── Dark theme ──────────────────────────────────────────────────────────── */
@@ -490,7 +489,7 @@ html.colour-rainbow {
 
 .card-thumb {
   width: 100%;
-  aspect-ratio: 16 / 10;
+  aspect-ratio: 4 / 3;
   background: var(--bg-elevated);
   display: flex;
   align-items: center;
@@ -498,6 +497,16 @@ html.colour-rainbow {
   color: var(--text-muted);
   font-size: 32px;
   object-fit: cover;
+}
+
+/* Thumbgrid thumbnails: the manifest thumbnail is a contact sheet, and
+   setupThumbgridCard shows a single cell via background-position. While
+   the layout loads (or when the thumbnail is a plain image), fall back to
+   a cover of the whole image. */
+.card-thumb.thumbgrid {
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
 }
 
 
@@ -6110,4 +6119,3 @@ html.colour-rainbow {
 [data-theme="dark"] .gop-info-table tbody tr:hover {
   background: rgba(212, 148, 58, 0.06);
 }
-

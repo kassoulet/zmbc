@@ -17,6 +17,7 @@ import { navigate } from "./router";
 import { generateThumbnailGrid, getGridCell, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
 import { markWatched } from "zmbc-web-player-shared/user-preferences";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
+import { isCrtEnabled, isStudioEnabled } from "./features";
 
 /** How many decode-time samples to keep for the rolling FPS estimate. */
 const TIMING_WINDOW = 120;
@@ -38,7 +39,7 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
         <span class="watch-title" id="watch-title" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
         <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
-        <a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata">✏️ Edit</a>
+        ${isStudioEnabled() ? `<a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata">✏️ Edit</a>` : ""}
         <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
       </header>
       <div class="viewport" id="viewport">
@@ -63,13 +64,13 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <input type="range" id="volume" class="volume-slider" min="0" max="1" step="0.05" value="1" title="Volume">
         <button id="btn-info" class="control-btn" title="Video details (F1)" aria-label="Show video details">ℹ️</button>
         <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
-        <select id="crt" class="control-select">
+        ${isCrtEnabled() ? `<select id="crt" class="control-select">
           <option value="off">No CRT</option>
           <option value="scanline">Scanline</option>
           <option value="shadow-mask">Shadow Mask</option>
           <option value="aperture-grille">Aperture Grille</option>
           <option value="phosphor-rgb">Phosphor RGB</option>
-        </select>
+        </select>` : ""}
       </div>
       <div class="kbd-hints">
         <span>Space: Play/Pause</span>

@@ -32,9 +32,9 @@ updates:
           - "claxon"
           - "flacenc"
 
-  # ── npm (zmbc-web-player) ─────────────────────────────────────────────
+  # ── npm (zmbc-web-platform) ─────────────────────────────────────────────
   - package-ecosystem: npm
-    directory: /zmbc-web-player
+    directory: /zmbc-web-platform
     schedule:
       interval: weekly
       day: monday
@@ -43,9 +43,9 @@ updates:
     # Limit open PRs to avoid overwhelming the web-player CI.
     open-pull-requests-limit: 5
 
-  # ── npm (zmbc-web-player) ────────────────────────────────────────────────────
+  # ── npm (zmbc-web-platform) ────────────────────────────────────────────────────
   - package-ecosystem: npm
-    directory: /zmbc-web-player
+    directory: /zmbc-web-platform
     schedule:
       interval: weekly
       day: monday

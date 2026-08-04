@@ -62,16 +62,18 @@ pub(crate) enum Commands {
         ///
         /// **Concat (--concat).** Forces every input (related or not)
         /// into one `.zmbc` output — the pre-auto-detect behaviour.
-        /// Each input starts a new GOP with a forced keyframe. By
-        /// default, all inputs must share the same framerate, audio
-        /// params, and pixel format — the encoder probes every input
-        /// up front and hard-rejects mismatches. Pass `--loose-concat`
-        /// to relax that check; the first input's spec is then used as
-        /// the canonical target and every subsequent input is
-        /// re-encoded to match (per-input pix_fmt conversion +
-        /// nearest-neighbour scale + ffmpeg framerate coercion). Audio
-        /// is normalized to the first input's sample_rate / channels /
-        /// codec; inputs without audio produce silence.
+        /// Each input starts a new GOP with a forced keyframe.
+        /// Heterogeneous inputs (mixed resolution, pixel format, or
+        /// framerate) are supported via per-GOP variants: each GOP
+        /// keeps its own native dimensions + pixel format, and
+        /// mismatched framerates keep their own cadence (the header
+        /// states the first input's rate). Audio params must still
+        /// match across inputs (one audio stream per file). Pass
+        /// `--loose-concat` to re-encode every input to the first
+        /// input's spec instead — per-input pix_fmt conversion +
+        /// nearest-neighbour scale, audio normalized to the first
+        /// input's sample_rate / channels / codec; inputs without
+        /// audio produce silence.
         ///
         /// Mutually exclusive with --from-zmbc and --input.
         #[arg(
@@ -230,6 +232,25 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "N",
               default_value_t = crate::report::MAX_CAPTURE_POINTS)]
         report_frames: usize,
+
+        /// Generate thumbnails alongside the `.zmbc`: a per-GOP
+        /// AVIF contact sheet (`<output-stem>-thumbgrid.avif`) with its
+        /// `layout.json` descriptor, a card thumbnail
+        /// (`<output-stem>.thumb.avif`, first keyframe), and a
+        /// `thumbnail_frame=0` META-chunk stamp (unless the user already
+        /// supplied one via `--meta`). `--thumbgrid PATH` writes the grid
+        /// to `PATH`; a bare `--thumbgrid` derives it from the output —
+        /// `<output-stem>-thumbgrid.avif` (in a folder output,
+        /// `<dir>/<input-stem>-thumbgrid.avif`).
+        #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
+        thumbgrid: Option<String>,
+
+        /// Cap the number of GOP keyframes rendered into the thumbnail
+        /// grid (0 = all). Bounds grid size + AVIF encode cost on very
+        /// long captures; the `layout.json` records `total_gops` so
+        /// consumers can tell a capped preview from the full set.
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        thumbgrid_max_gops: u32,
 
         /// Emit the §6.35 per-GOP framerate/audio metadata block on every GOP.
         #[arg(long)]

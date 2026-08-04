@@ -94,6 +94,14 @@ test.describe("upload AVI transcode progress", () => {
     );
     const timeToCompleteMs = Date.now() - t0;
 
+    // Regression fence: the download result card must appear once the
+    // transcode finishes. `showTranscodeResult()` early-returns when
+    // #upload-transcode-result is missing from the DOM, silently leaving
+    // the progress section on screen forever with no way to download or
+    // continue — this assertion catches that exact regression.
+    await expect(page.locator("#upload-transcode-result")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator("#upload-download-btn")).toBeVisible();
+
     // The result must report the correct frame count (end-to-end sanity).
     // The frame count is shown in the progress detail area.
     await expect(page.locator("#upload-progress-detail")).toContainText(String(FRAME_COUNT));

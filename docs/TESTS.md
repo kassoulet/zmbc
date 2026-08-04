@@ -74,7 +74,7 @@ Each source file in `zmbc-core/src/` has a `#[cfg(test)] mod tests` block.
 | `decode.rs` | 19 | `ZmbzDecoder::decode_gop_atomic` for all pixel formats, `decode` for per-frame blocks, `peek_frame_type`, `frame_diff` helpers, pixel-format dispatch |
 | `gop_block.rs` | 8 | GOP lead-in serialise, CRC-32C computation/verification, `read_gop_block`, `GopBlock::write` + `on_wire_len` |
 | `footer.rs` | 14 | Footer index parse-from-end, IndexEntry serialise, Trailer write/read, per-GOP offset derivation, `index_start` invariant, whole-stream CRC |
-| `seekable.rs` | 10 | `SeekableZmbcReader::seek_to_frame` at first/middle/last boundaries, cross-GOP seek, `next_frame` walk, GOP cache hit/miss, header clone safety |
+| `seekable.rs` | 11 | `SeekableZmbcReader::seek_to_frame` at first/middle/last boundaries, cross-GOP seek, `next_frame` walk, GOP cache hit/miss, header clone safety; **META-before-GOPs regression**: a leading META chunk must not break the footer-index parse, the `next_frame` walk, or `seek_to_frame` offsets |
 | `reader.rs` | 6 | `ZmbcReader` streaming path, `next_frame` GopBlock dispatch, zero-length file, truncated header |
 | `container_block.rs` | 4 | `ContainerBlock` enum (GopBlock only), `#[non_exhaustive]` forward-compat |
 | `metadata.rs` | 16 | Metadata block encoding/decoding, UTF-8 validation, key-value round-trip, empty and oversize metadata rejection |
@@ -352,8 +352,8 @@ byte-parity across the concat GOP boundary.
 | Test | What it covers |
 |------|---------------|
 | `e2e_concat_two_compatible_inputs_sums_frames` | Happy path: two compatible testsrc clips → header `frame_count` = sum of inputs |
-| `e2e_concat_framerate_mismatch_is_rejected` | Strict mode hard-rejects framerate mismatch; stderr contains "framerate" |
-| `e2e_concat_pixel_format_mismatch_is_rejected` | Strict mode hard-rejects pix_fmt mismatch; stderr contains "pixel format" |
+| `e2e_concat_framerate_mismatch_keeps_per_gop_cadence` | Per-GOP variants: 30/1 + 60/1 concat succeeds, header states 30/1, frame count = exact sum (no drop/dup) |
+| `e2e_concat_pixel_format_mismatch_uses_per_gop_variants` | Per-GOP variants: rgb24 + rgb555le concat succeeds; greedy-max Rgb888 header, FLAG_PER_GOP_PIXEL_FORMAT, input-2 GOP stamps Rgb555, verify clean |
 | `e2e_concat_loose_concat_rescales_to_first_input_dimensions` | `--loose-concat` accepts resolution mismatch; header + all GOPs = first input's dims |
 | `e2e_concat_multi_res_keeps_per_input_dimensions` | `--multi-res` keeps native resolutions; header = max dims; each GOP carries its own dims |
 | `e2e_concat_multi_res_and_loose_concat_together` | Both flags combine: native resolutions + pix_fmt/framerate normalized to first input |
@@ -361,6 +361,19 @@ byte-parity across the concat GOP boundary.
 
 **Data:** `ffmpeg lavfi testsrc` clips at 64×48 / 96×72, 30/1 fps, rgb24 /
 rgb565le. Gated by `ffmpeg_available()` / `ffprobe_available()` / `cargo_available()`.
+
+#### `e2e_thumbgrid.rs`
+**What it tests:** `--thumbgrid` emits all mandatory thumbnail artifacts during
+`encode` — the per-GOP AVIF contact sheet + `layout.json` (with exact rational
+framerate, ), the card thumbnail, and the `thumbnail_frame` META stamp —
+plus the bare-flag folder-output derivation per input.
+
+| Test | What it covers |
+|------|---------------|
+| `e2e_thumbgrid_generates_all_artifacts` | 60-frame testsrc @ 25/1, kf 20 → 3 GOPs: grid AVIF parses as AVIF, `layout.json` has 3 cells with `framerate_num/den` = 25/1 and per-cell `frame_count` = 20, card AVIF written, `tags show` reports `thumbnail_frame: 0`, `verify` still passes on the META-stamped file |
+| `e2e_thumbgrid_folder_output_derives_per_input_grid` | Bare `--thumbgrid` with `-o <dir>/` derives `<dir>/<input-stem>-thumbgrid.avif` + card per input, mirroring bare `--report` |
+
+**Data:** `ffmpeg lavfi testsrc` at 64×48, 25/1 fps, rgb24. Gated by `ffmpeg_available()`.
 
 #### `e2e_verify_opus_codec.rs`
 **What it tests:** Opus-encoded `.zmbc` files pass `verify -i` cleanly — the
@@ -556,12 +569,12 @@ cargo test -p zmbc-decoder-wasm
 
 ### TypeScript tests
 
-#### `zmbc-web-player/src/decoder.test.ts`
+#### `zmbc-web-platform/src/decoder.test.ts`
 Unit tests for the `Decoder` TypeScript class. Tests the streaming decoder path (push GOP blocks, pull decoded frames).
 
 **Run:**
 ```bash
-cd zmbc-web-player && npx vitest run
+cd zmbc-web-platform && npx vitest run
 ```
 
 **Data:** Uses `tests/fixtures/gop_3frames.zmbc` — a small 3-frame test fixture.
@@ -609,7 +622,7 @@ help printing via `sed '$d'`.
 | `zmbc-encoder/test-fixtures/xtal_004_fixture.mkv` | Source MKV | Small | Short source clip |
 | `zmbc-encoder/test-fixtures/squeezed_007_fixture.mkv` | Source MKV | Small | Short source clip |
 | `zmbc-encoder/test-fixtures/dope_003_fixture.mkv` | Source MKV | Small | Short source clip |
-| `zmbc-web-player/tests/fixtures/gop_3frames.zmbc` | Test .zmbc | Small | 3-frame GOP for TypeScript decoder tests |
+| `zmbc-web-platform/tests/fixtures/gop_3frames.zmbc` | Test .zmbc | Small | 3-frame GOP for TypeScript decoder tests |
 | `zmbc-core/fuzz/corpus/*/` | Fuzz corpus | Varies | Seed inputs for fuzz targets |
 
 ### Gitignored fixtures (generated)
@@ -671,7 +684,7 @@ cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_gop_block
 cd zmbc-core/fuzz && cargo +nightly fuzz run fuzz_seekable_reader
 
 # ── TypeScript ──────────────────────────────────────────────
-cd zmbc-web-player && npx vitest run
+cd zmbc-web-platform && npx vitest run
 ```
 
 ---

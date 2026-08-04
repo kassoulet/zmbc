@@ -1,6 +1,6 @@
 # zmbc-web-player-shared
 
-Shared TypeScript library consumed by `zmbc-web-player`. Provides the decoder wrapper, WebGL renderer, audio sync, and UI components.
+Shared TypeScript library consumed by `zmbc-web-platform`. Provides the decoder wrapper, WebGL renderer, audio sync, and UI components.
 
 ## Modules
 
@@ -18,4 +18,4 @@ All format fields (bpp, dimensions, framerate) are derived from the `.zmbc` head
 
 ## Build
 
-This package is consumed directly by `zmbc-web-player` via workspace `file:` dependency. No separate build step needed.
+This package is consumed directly by `zmbc-web-platform` via workspace `file:` dependency. No separate build step needed.

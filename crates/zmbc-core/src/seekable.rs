@@ -150,22 +150,33 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         let idx = self.next_block_index;
 
         if self.chunked {
-            let (name, payload) = match crate::chunk::read_chunk(&mut self.source) {
-                Ok(c) => c,
-                Err(_) => return Ok(None),
-            };
-            if &name != b"GOP\0" {
-                return Ok(None);
+            // Skip non-GOP chunks (the codebase's META convention
+            // places the META chunk immediately after the header, before
+            // the GOP stream; forward-compat unknown fourccs may also
+            // precede or interleave GOPs). Iteration continues until the
+            // footer index region is reached. Mirrors
+            // `ZmbcReader::next_chunked_frame`.
+            loop {
+                if self.source.stream_position()? >= self.stream_end {
+                    return Ok(None);
+                }
+                let (name, payload) = match crate::chunk::read_chunk(&mut self.source) {
+                    Ok(c) => c,
+                    Err(_) => return Ok(None),
+                };
+                if &name != b"GOP\0" {
+                    continue;
+                }
+                let gop = read_gop_block(
+                    &mut std::io::Cursor::new(&payload),
+                    idx,
+                    self.header.flags.has_per_gop_pixel_format(),
+                    self.header.flags.has_per_gop_time_audio_block(),
+                )?
+                .ok_or(ZmbzError::EmptyFrame)?;
+                self.next_block_index += 1;
+                return Ok(Some(ContainerBlock::Gop(gop)));
             }
-            let gop = read_gop_block(
-                &mut std::io::Cursor::new(&payload),
-                idx,
-                self.header.flags.has_per_gop_pixel_format(),
-                self.header.flags.has_per_gop_time_audio_block(),
-            )?
-            .ok_or(ZmbzError::EmptyFrame)?;
-            self.next_block_index += 1;
-            return Ok(Some(ContainerBlock::Gop(gop)));
         }
 
         // Flat format GOP path.
@@ -517,7 +528,11 @@ mod tests {
     /// decoded frame's red channel uniquely identifies which frame was
     /// returned — used to prove `seek_to_frame` lands on the exact frame
     /// even with varying GOP sizes (short trailing GOPs).
-    fn write_zmbc_gop_chunked_frame_counts(gops: &[u16]) -> Vec<u8> {
+    ///
+    /// `insert_meta` writes a leading `META` chunk right after the header
+    /// (the codebase's convention) so tests can exercise the
+    /// META-before-GOPs layout the `thumbnail_frame` stamp produces.
+    fn write_zmbc_gop_chunked_frame_counts(gops: &[u16], insert_meta: bool) -> Vec<u8> {
         use crate::chunk::write_chunk;
         use crate::encode::ZmbzEncoder;
         use crate::footer::ZIDX_SENTINEL;
@@ -537,6 +552,12 @@ mod tests {
 
         let mut buf = Vec::new();
         write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
+
+        if insert_meta {
+            // META chunk placed immediately after the header — this
+            // shifts the GOP stream by the META chunk's wrapped length.
+            write_chunk(&mut buf, b"META", b"thumbnail_frame=0").unwrap();
+        }
 
         let mut encoder = ZmbzEncoder::new(width, height, pixel_format, compression);
         let mut gop_entries: Vec<(u32, u16)> = Vec::new();
@@ -757,7 +778,7 @@ mod tests {
         // 5-8 in GOP 2. The short trailing GOPs prove `gop_start_frame`
         // (cumulative frame counts) + `offset_in_gop` land on the exact
         // frame, not the uniform-estimate offset.
-        let buf = write_zmbc_gop_chunked_frame_counts(&[3, 2, 4]);
+        let buf = write_zmbc_gop_chunked_frame_counts(&[3, 2, 4], false);
         let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
         assert!(reader.index().unwrap().has_frame_counts());
 
@@ -780,5 +801,48 @@ mod tests {
         let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
         let err = reader.seek_to_frame(99).err().unwrap();
         assert!(matches!(err, ZmbzError::FrameOutOfRange { target: 99, .. }));
+    }
+
+    /// regression: the codebase's META convention places the META
+    /// chunk immediately after the header, **before** the GOP stream. This
+    /// used to silently kill the seekable reader — the footer was reported
+    /// ABSENT and the `next_frame()` walk bailed on the first non-`GOP\0`
+    /// chunk, breaking `--from-zmbc` re-encodes and `--thumbgrid` on any
+    /// metadata-stamped file. The footer index must still parse, the walk
+    /// must skip the META chunk, and `seek_to_frame` must land on exact
+    /// frames despite the shifted GOP base.
+    #[test]
+    fn meta_before_gops_does_not_break_index_walk_or_seek() {
+        let buf = write_zmbc_gop_chunked_frame_counts(&[2, 3], true);
+        let mut reader = SeekableZmbcReader::new(Cursor::new(buf)).unwrap();
+
+        // Footer index parses (it used to be silently ABSENT).
+        let index = reader
+            .index()
+            .expect("footer index must parse with leading META");
+        assert!(index.has_frame_counts());
+        assert_eq!(index.entries.len(), 2);
+        // gop_base accounts for the leading META chunk's wrapped length.
+        assert!(index.gop_base > crate::header::FIRST_GOP_OFFSET);
+
+        // Sequential walk skips the META chunk and yields every GOP.
+        let mut walked = 0usize;
+        while let Some(ContainerBlock::Gop(gop)) = reader.next_frame().unwrap() {
+            walked += 1;
+            assert!(gop.frame_count > 0);
+        }
+        assert_eq!(walked, 2, "next_frame must skip the leading META chunk");
+
+        // Random access lands on the exact frames (red_5 = fi + 1).
+        for fi in 0..5u16 {
+            let frame = reader.seek_to_frame(fi as u64).unwrap();
+            assert_eq!(frame.pixels.len(), 8 * 8 * 4);
+            let red_5 = fi + 1;
+            let expected_r = (((red_5 << 3) | (red_5 >> 2)) & 0xFF) as u8;
+            assert_eq!(
+                frame.pixels[0], expected_r,
+                "seek to frame {fi} wrong with leading META (wrong GOP offset)"
+            );
+        }
     }
 }

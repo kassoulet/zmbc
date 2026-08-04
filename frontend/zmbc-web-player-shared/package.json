@@ -21,7 +21,7 @@
     "./gop-stats": "./src/gop-stats.ts"
   },
   "dependencies": {
-    "zmbc-decoder-wasm": "file:../zmbc-web-player/pkg"
+    "zmbc-decoder-wasm": "file:../zmbc-web-platform/pkg"
   },
   "devDependencies": {
     "jsdom": "^29.1.1",

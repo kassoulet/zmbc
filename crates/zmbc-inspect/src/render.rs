@@ -126,6 +126,17 @@ pub fn downscale_nn(rgba: &[u8], width: u32, height: u32, out_w: u32, out_h: u32
     out
 }
 
+/// Stretch a frame into a thumbnail grid cell.
+///
+/// Every cell is the frame stretched to the fixed cell size (default
+/// 160×120 = 4:3), so cells always fill the browse-card box regardless of
+/// the source's aspect ratio — non-4:3 content appears slightly stretched
+/// (the 4:3 display convention), never letterboxed. Mirrors
+/// `zmbc-encoder`'s `stretch_to_cell`.
+pub fn stretch_to_cell(rgba: &[u8], width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u8> {
+    downscale_nn(rgba, width, height, cell_w, cell_h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

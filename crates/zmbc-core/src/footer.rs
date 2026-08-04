@@ -177,6 +177,14 @@ pub struct ZmbcIndex {
     /// True if parsed from a ZIDX fourcc chunk (chunk-wrapped entries).
     /// False for flat Trailer format (backward compat).
     pub chunked: bool,
+    /// Byte offset of the **first GOP chunk** (chunked format only; `0` for
+    /// flat). For files with a leading non-GOP chunk (the codebase's 
+    /// META convention places the META chunk immediately after the header),
+    /// this is `FIRST_GOP_OFFSET + <leading META size>`; otherwise
+    /// `FIRST_GOP_OFFSET`. `gop_offset` adds the cumulative index sums to
+    /// this base, so GOP mapping stays exact even when a META chunk shifts
+    /// the GOP stream.
+    pub gop_base: u64,
 }
 
 impl ZmbcIndex {
@@ -335,10 +343,40 @@ impl ZmbcIndex {
             });
         }
 
-        // Partition validation: sum of chunk sizes must equal
-        // (index_start - FIRST_GOP_OFFSET).
-        let frame_region = index_start.saturating_sub(FIRST_GOP_OFFSET);
-        if cumulative != frame_region {
+        // Partition validation: walk the region between FIRST_GOP_OFFSET
+        // and the ZIDX chunk start, summing GOP\0 chunk lengths (must equal
+        // the entries' cumulative size) and skipping non-GOP chunks (the
+        // codebase's META convention places the META chunk right
+        // after the header; forward-compat unknown fourccs may also appear).
+        // The walk must land exactly on `index_start`. The offset of the
+        // first GOP chunk is recorded as `gop_base` so `gop_offset` maps
+        // GOP index → file offset even when a leading META shifts the GOPs.
+        source.seek(SeekFrom::Start(FIRST_GOP_OFFSET))?;
+        let mut walk_pos = FIRST_GOP_OFFSET;
+        let mut walk_gop_sum: u64 = 0;
+        let mut gop_base = FIRST_GOP_OFFSET;
+        let mut gop_seen = false;
+        while walk_pos < index_start {
+            source.seek(SeekFrom::Start(walk_pos))?;
+            let hdr = read_chunk_header(&mut *source)?;
+            let chunk_len = CHUNK_HEADER_SIZE as u64 + hdr.length as u64;
+            if walk_pos + chunk_len > index_start {
+                // A chunk crossing the ZIDX boundary — corrupt index.
+                return Err(ZmbzError::FooterIndexOutOfBounds {
+                    offset: walk_pos,
+                    index_start,
+                });
+            }
+            if &hdr.name == b"GOP\0" {
+                walk_gop_sum = walk_gop_sum.saturating_add(chunk_len);
+                if !gop_seen {
+                    gop_base = walk_pos;
+                    gop_seen = true;
+                }
+            }
+            walk_pos += chunk_len;
+        }
+        if !gop_seen || walk_pos != index_start || walk_gop_sum != cumulative {
             return Err(ZmbzError::FooterIndexOutOfBounds {
                 offset: index_start,
                 index_start,
@@ -350,6 +388,7 @@ impl ZmbcIndex {
             entries,
             declared_frames: declared_count,
             chunked: true,
+            gop_base,
         })
     }
 
@@ -430,7 +469,7 @@ impl ZmbcIndex {
             return None;
         }
         let base = if self.chunked {
-            crate::header::FIRST_GOP_OFFSET
+            self.gop_base
         } else {
             crate::header::HEADER_SIZE as u64
         };
@@ -578,6 +617,7 @@ impl ZmbcIndex {
             entries,
             declared_frames: declared_count,
             chunked: false,
+            gop_base: 0, // flat format has no chunk wrappers; gop_offset uses HEADER_SIZE
         })
     }
 
@@ -927,6 +967,7 @@ mod tests {
             ],
             declared_frames: 9,
             chunked: true,
+            gop_base: crate::header::FIRST_GOP_OFFSET,
         };
         assert!(idx.has_frame_counts());
         assert_eq!(idx.nearest_prior_keyframe(0), Some(0));
@@ -1079,6 +1120,7 @@ mod tests {
             entries: vec![],
             declared_frames: 0,
             chunked: false,
+            gop_base: 0,
         };
         let _ = empty;
 
@@ -1090,6 +1132,7 @@ mod tests {
             }],
             declared_frames: 1,
             chunked: false,
+            gop_base: 0,
         };
         assert_eq!(single.prefix_sum(0), 42);
     }
