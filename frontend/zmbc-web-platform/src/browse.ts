@@ -216,9 +216,11 @@ async function setupThumbgridCard(
   // (from the .meta.json sidecar, best-effort) or the first cell.
   // getGridCell clamps past-the-end frames to the last cell itself.
   const keyframe = await loadThumbnailKeyframe(entry);
+  // getGridCell only returns null when thumbCount < 1 — the early return
+  // above already guarantees a non-empty grid, so the result is non-null.
   const defaultCell =
     keyframe !== null
-      ? getGridCell(grid, Math.max(0, keyframe)) ?? { col: 0, row: 0 }
+      ? getGridCell(grid, Math.max(0, keyframe))!
       : { col: 0, row: 0 };
 
   thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, defaultCell);
@@ -230,8 +232,7 @@ async function setupThumbgridCard(
     if (rect.width <= 0) return;
     const fraction = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const frame = Math.round(fraction * (grid.frameCount - 1));
-    const cell = getGridCell(grid, frame) ?? { col: 0, row: 0 };
-    thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, cell);
+    thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, getGridCell(grid, frame)!);
   };
   const onLeave = () => {
     thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, defaultCell);
