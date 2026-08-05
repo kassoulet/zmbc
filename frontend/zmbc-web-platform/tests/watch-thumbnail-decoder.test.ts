@@ -1,32 +1,20 @@
 /**
- * Lint-style regression guard for the "click Play and nothing happens" bug
- * (2026-08-01, see docs/KANBAN.md → watch playback stall).
+ * Lint-style regression guards for the watch player's thumbnail slider.
  *
- * Root cause: `WatchApp.init()` fire-and-forgets `_generateThumbnailGrid()`,
- * which used to decode its ~51 far-flung frames on the SAME streaming
- * `Decoder` instance used by playback. The streaming state machine
- * (`decodeFrameStreaming`: `_currentBlockIndex`, `_frameQueue`, `_nextQueue`,
- * prefetch pipeline) is NOT re-entrant — the grid's far seeks reset the
- * playback decoder's state mid-`showFrame`, so `await decodeFrameAt(1)` never
- * resolves, `_decodingFrame` stays true, and the rAF loop skips forever.
+ * The watch scrubber preview must use the **server-generated thumbgrid**
+ * (AVIF contact sheet + layout.json) and MUST NOT decode video frames —
+ * neither by building a grid in-browser (the old `_generateThumbnailGrid`
+ * decoded ~51 frames on a dedicated decoder) nor by per-hover `decodeFrameAt`
+ * on the shared streaming decoder (the pre-2026-08-01 "click Play and
+ * nothing happens" bug: the streaming state machine is not re-entrant, a
+ * far seek mid-`showFrame` left `_decodingFrame` set and the rAF loop
+ * skipped forever).
  *
- * The fix gives the grid its OWN `Decoder` + worker (freed in `finally`, and
- * aborted on `destroy()`). The same audit found two more views sharing a
- * decoder concurrently:
- *   - studio.ts: the scrubber's `input` handler fires `showPreviewFrame()`
- *     per event; rapid drags issued overlapping `decodeFrameAt` calls on the
- *     single shared streaming decoder. Fix: every preview decode is chained
- *     onto a module-level `_previewDecodeChain` promise, and `cleanupDecoder`
- *     resets the chain before freeing.
- *   - simple-player.ts: `exportPngSequence()` decoded EVERY frame via
- *     `decodeFrame(i)` on the shared decoder while `playLoop()` could still
- *     be mid-decode. Fix: export pauses playback first, then serializes each
- *     frame decode through the existing `pendingShowFrame` chain (kept
- *     `Promise<void>` and rejection-neutralized so a failed export can't
- *     poison the playback chain).
- *
- * This test statically scans all three views (no DOM / WASM) and fails if
- * someone "simplifies" any of them back onto an unserialized shared decoder.
+ * The studio + simple-player guards below cover the same bug class in the
+ * other two views (preview-decode serialization, export-decode
+ * serialization). This test statically scans all three views (no DOM /
+ * WASM) and fails if anyone reintroduces a video-decode path into the
+ * scrubber.
  *
  * @vitest-environment node
  */
@@ -77,49 +65,37 @@ describe("watch Pouët metadata link (lint)", () => {
   });
 });
 
-describe("watch thumbnail-grid decoder isolation (lint)", () => {
-  const gridBody = methodBody(/private async _generateThumbnailGrid\(\)/);
-  const destroyBody = methodBody(/destroy\(\): void/);
+describe("watch scrubber uses the server thumbgrid (lint)", () => {
+  const gridBody = methodBody(/private async _loadServerThumbgrid\(\)/);
 
-  it("_generateThumbnailGrid creates its own Decoder instance", () => {
-    expect(gridBody, "grid generator must construct a new Decoder").toMatch(/new Decoder\(/);
+  it("loads the pre-built server thumbgrid", () => {
+    expect(gridBody, "must call loadServerThumbgrid").toMatch(/loadServerThumbgrid\(/);
   });
 
-  it("_generateThumbnailGrid creates its own decode worker", () => {
-    expect(gridBody, "grid decoder must be backed by its own worker").toMatch(/new Worker\(/);
+  it("never constructs a decoder, worker, or decode for the grid", () => {
+    expect(gridBody, "server grid needs no Decoder").not.toMatch(/new Decoder\(/);
+    expect(gridBody, "server grid needs no Worker").not.toMatch(/new Worker\(/);
+    expect(gridBody, "server grid must not decode video frames").not.toMatch(/decodeFrameAt\(/);
   });
 
-  it("_generateThumbnailGrid passes the DEDICATED decoder to generateThumbnailGrid", () => {
-    // The instance it constructs (e.g. `gridDecoder`) must be the one handed
-    // to generateThumbnailGrid — not a second, unrelated decoder.
-    const constructed = gridBody.match(/const\s+([a-zA-Z][a-zA-Z0-9_]*)\s*=\s*new\s+Decoder\(/);
-    expect(constructed, "grid generator must construct a named dedicated decoder").not.toBeNull();
-    const name = constructed![1];
-    expect(gridBody, "dedicated decoder must be passed to generateThumbnailGrid").toMatch(
-      new RegExp(`generateThumbnailGrid\\(\\s*${name}\\s*,`),
-    );
+  it("watch imports loadServerThumbgrid, not the in-browser grid builder", () => {
+    expect(watchSrc).toMatch(/loadServerThumbgrid/);
+    expect(watchSrc).not.toMatch(/generateThumbnailGrid/);
   });
 
-  it("_generateThumbnailGrid does NOT reuse the playback decoder (the regression)", () => {
-    expect(
-      gridBody,
-      "grid generator must NOT pass `this.decoder` — the shared streaming decoder is not re-entrant and sharing it stalls playback",
-    ).not.toMatch(/generateThumbnailGrid\(\s*this\.decoder/);
-    expect(
-      gridBody,
-      "grid generator must not call loadStreaming on the playback decoder for the grid",
-    ).not.toMatch(/this\.decoder\.loadStreaming/);
+  it("scrubber hover never decodes a video frame (grid only)", () => {
+    const moveStart = watchSrc.indexOf('scrubberWrapper.addEventListener("mousemove"');
+    const leaveStart = watchSrc.indexOf('scrubberWrapper.addEventListener("mouseleave"');
+    expect(moveStart, "mousemove handler must exist").toBeGreaterThanOrEqual(0);
+    expect(leaveStart, "mouseleave must follow mousemove").toBeGreaterThan(moveStart);
+    const moveBody = watchSrc.slice(moveStart, leaveStart);
+    expect(moveBody, "hover preview must not decode video").not.toMatch(/decodeFrameAt\(/);
+    expect(moveBody, "hover preview must not debounce a decode").not.toMatch(/setTimeout/);
   });
 
-  it("_generateThumbnailGrid frees the dedicated decoder on every path", () => {
-    expect(gridBody, "grid decoder must be freed in a finally block").toMatch(/finally/);
-    expect(gridBody, "grid decoder must call free()").toMatch(/\.free\(\)/);
-  });
-
-  it("destroy() aborts in-flight grid generation", () => {
-    expect(destroyBody, "destroy() must abort the grid AbortController").toMatch(
-      /_thumbGridAbort\?\.abort\(\)/,
-    );
+  it("watch template has no scrubber preview canvas (grid div only)", () => {
+    expect(watchSrc).toMatch(/id="scrubber-preview-grid"/);
+    expect(watchSrc).not.toMatch(/id="scrubber-preview-canvas"/);
   });
 });
 

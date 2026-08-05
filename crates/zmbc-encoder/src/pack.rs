@@ -33,9 +33,9 @@ use indicatif::ProgressStyle;
 
 use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
-    compute_pcm_frame_offsets, decompress, AudioCodec, CompressionType, ContainerBlock, Framerate,
-    GopAudioStream, GopBlock, GopTimeAudio, PixelFormat, SeekableZmbcReader, ZmbzDecoder,
-    HEADER_SIZE,
+    compute_pcm_frame_offsets, cumulative_samples, decompress, AudioCodec, CompressionType,
+    ContainerBlock, Framerate, GopAudioStream, GopBlock, GopOpusPackets, GopTimeAudio, PixelFormat,
+    SeekableZmbcReader, ZmbzDecoder, HEADER_SIZE,
 };
 
 /// Quantize RGBA pixels (from `DecodedFrame.pixels`) back to pal8 indexed
@@ -1185,16 +1185,24 @@ fn run_encode_from_zmbc(
     // Walk all GOPs, decode frames + audio.
     let mut raw_frames: Vec<Vec<u8>> = Vec::new();
     let mut audio_slices: Vec<Vec<u8>> = Vec::new();
-    let mut decoder = ZmbzDecoder::new_with_pixel_format(width, height, pixel_format);
 
     // For pal8 sources, capture the palette from the decoder after the
     // first keyframe. write_zmbc_reencode emits this palette at every
     // keyframe boundary. For multi-palette sources, only the first
     // palette is used — this is a known limitation.
     let mut palette_for_encoder: Option<[u8; 768]> = None;
-    let is_pal8 = pixel_format == PixelFormat::Pal8;
+
+    // / §6.34: the re-encode output carries ONE header pixel format.
+    // Source files may stamp a per-GOP format (farm concat with per-GOP
+    // PAL8 auto-detect): each GOP is decoded with its OWN format (fresh
+    // decoder sized to `gop_width` × `gop_height`, exactly like the wasm
+    // streaming decoder), then every frame is converted to the re-encode
+    // target — the first GOP's effective format (the farm's common case:
+    // all GOPs share it), falling back to the header format.
+    let mut target_pf: Option<PixelFormat> = None;
 
     let mut gop_idx: usize = 0;
+    let mut abs_frame: u32 = 0;
     loop {
         let block = match reader.next_frame() {
             Ok(Some(b)) => b,
@@ -1204,54 +1212,78 @@ fn run_encode_from_zmbc(
         let ContainerBlock::Gop(g) = &block;
         let k = g.frame_count as u32;
 
-        if is_pal8 {
-            // Pal8: decode via decode_gop_atomic (returns RGBA), then
-            // quantize each RGBA pixel back to a palette index using
-            // the palette captured from the decoder.
-            let decoded = decoder
-                .decode_gop_atomic(
-                    &g.video.gop_video_payload,
-                    src_compression,
-                    g.video.gop_video_uncompressed,
-                    g.video.keyframe_decompressed,
-                    k.saturating_sub(1),
-                )
-                .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
-
-            // Capture palette after processing the GOP (decoder state
-            // includes the palette from the last keyframe in this GOP).
-            if palette_for_encoder.is_none() {
-                palette_for_encoder = Some(*decoder.palette());
-            }
-
-            // Quantize RGBA → indexed using the captured palette.
-            // Must use the same palette for all frames within a GOP.
-            let pal = palette_for_encoder.as_ref().unwrap();
-            for frame in decoded {
-                let indexed = quantize_rgba_to_pal8(&frame.pixels, pal)
-                    .map_err(|e| format!("quantize GOP #{gop_idx}: {e}"))?;
-                raw_frames.push(indexed);
-            }
-        } else {
-            // Non-pal8: decode via decode_gop_atomic (returns RGBA)
-            // and convert to native pixel format.
-            let decoded = decoder
-                .decode_gop_atomic(
-                    &g.video.gop_video_payload,
-                    src_compression,
-                    g.video.gop_video_uncompressed,
-                    g.video.keyframe_decompressed,
-                    k.saturating_sub(1),
-                )
-                .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
-            for frame in decoded {
-                let native = rgba_to_native(&frame.pixels, pixel_format)
-                    .map_err(|e| format!("convert frame GOP #{gop_idx}: {e}"))?;
-                raw_frames.push(native);
-            }
+        // Effective pixel format for THIS GOP's payload: its own stamp
+        // wins (files with HeaderFlags::PER_GOP_PIXEL_FORMAT), else the
+        // header's global format.
+        let gop_pf = match g.gop_pixel_format {
+            Some(fmt) => PixelFormat::try_from(fmt).map_err(|_| {
+                format!("GOP #{gop_idx}: invalid per-GOP pixel format byte 0x{fmt:02X}")
+            })?,
+            None => pixel_format,
+        };
+        if target_pf.is_none() {
+            target_pf = Some(gop_pf);
         }
 
-        // Decode audio: decompress GOP audio → decode FLAC → split into
+        // §6.34: per-GOP dimension variants (multi-res concat) are not
+        // re-encodable by this path — every frame re-encodes to the
+        // header's single width/height. Reject clearly rather than
+        // producing a corrupt output.
+        if g.gop_width != width || g.gop_height != height {
+            return Err(format!(
+                "GOP #{gop_idx}: per-GOP dimensions {}x{} differ from the header's \
+                 {}x{} (multi-res concat variants are not re-encodable); re-encode \
+                 the original source instead",
+                g.gop_width, g.gop_height, width, height,
+            ));
+        }
+
+        // decode with a decoder matching this GOP's format + dims.
+        // Each GOP block is self-contained (starts with a keyframe), so a
+        // fresh decoder is safe — and required when formats vary.
+        let mut gop_decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, gop_pf.bpp())
+            .ok_or_else(|| {
+                format!(
+                    "GOP #{gop_idx}: unsupported pixel format bpp {}",
+                    gop_pf.bpp()
+                )
+            })?;
+        let decoded = gop_decoder
+            .decode_gop_atomic(
+                &g.video.gop_video_payload,
+                src_compression,
+                g.video.gop_video_uncompressed,
+                g.video.keyframe_decompressed,
+                k.saturating_sub(1),
+            )
+            .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
+
+        // Capture palette after processing the GOP (decoder state
+        // includes the palette from the last keyframe in this GOP).
+        if palette_for_encoder.is_none() && gop_pf == PixelFormat::Pal8 {
+            palette_for_encoder = Some(*gop_decoder.palette());
+        }
+
+        // Convert every frame's RGBA to the re-encode target format.
+        // pal8 targets quantize against the captured palette; all other
+        // targets use the native byte-order conversion.
+        let target = target_pf.expect("target_pf set after first GOP");
+        for frame in decoded {
+            let native = if target == PixelFormat::Pal8 {
+                let pal = palette_for_encoder.as_ref().ok_or_else(|| {
+                    format!("GOP #{gop_idx}: pal8 target but no palette captured")
+                })?;
+                quantize_rgba_to_pal8(&frame.pixels, pal)
+                    .map_err(|e| format!("quantize GOP #{gop_idx}: {e}"))?
+            } else {
+                rgba_to_native(&frame.pixels, target)
+                    .map_err(|e| format!("convert frame GOP #{gop_idx}: {e}"))?
+            };
+            raw_frames.push(native);
+        }
+
+        // Decode audio: decompress GOP audio → decode by SOURCE codec
+        // (FLAC via claxon, Opus via raw §6.35 packets) → split into
         // per-frame PCM segments → re-encode each as per-frame FLAC.
         if src_audio_has_audio && !g.audio.gop_audio_payload.is_empty() {
             let decompressed = decompress(
@@ -1261,35 +1293,102 @@ fn run_encode_from_zmbc(
             )
             .map_err(|e| format!("decompress audio GOP #{gop_idx}: {e}"))?;
 
-            // Decode FLAC → PCM.
-            let pcm = crate::audio::decode_flac_to_pcm(&decompressed)
-                .map_err(|e| format!("decode audio GOP #{gop_idx}: {e}"))?;
+            match header.audio_codec {
+                AudioCodec::Flac => {
+                    // Decode FLAC → PCM.
+                    let pcm = crate::audio::decode_flac_to_pcm(&decompressed)
+                        .map_err(|e| format!("decode audio GOP #{gop_idx}: {e}"))?;
 
-            // Split into per-frame PCM segments using R.8 floor math.
-            let total_samples = pcm.len(); // number of i32 interleaved samples
-            let offsets = compute_pcm_frame_offsets(
-                total_samples / src_channels as usize,
-                framerate,
-                src_sample_rate,
-            );
+                    // Split into per-frame PCM segments using R.8 floor math.
+                    let total_samples = pcm.len(); // number of i32 interleaved samples
+                    let offsets = compute_pcm_frame_offsets(
+                        total_samples / src_channels as usize,
+                        framerate,
+                        src_sample_rate,
+                    );
 
-            let mut frame_start = 0usize;
-            for _ in 0..k as usize {
-                if frame_start < offsets.len() {
-                    let (s, e) = offsets[frame_start];
-                    frame_start += 1;
-                    let sample_count = e - s;
-                    let pcm_bytes: Vec<u8> = pcm[s * src_channels as usize..]
-                        .iter()
-                        .take(sample_count * src_channels as usize)
-                        .flat_map(|&s| (s as i16).to_le_bytes())
-                        .collect();
-                    let flac =
-                        crate::audio::encode_pcm_to_flac(&pcm_bytes, src_sample_rate, src_channels)
+                    let mut frame_start = 0usize;
+                    for _ in 0..k as usize {
+                        if frame_start < offsets.len() {
+                            let (s, e) = offsets[frame_start];
+                            frame_start += 1;
+                            let sample_count = e - s;
+                            let pcm_bytes: Vec<u8> = pcm[s * src_channels as usize..]
+                                .iter()
+                                .take(sample_count * src_channels as usize)
+                                .flat_map(|&s| (s as i16).to_le_bytes())
+                                .collect();
+                            let flac = crate::audio::encode_pcm_to_flac(
+                                &pcm_bytes,
+                                src_sample_rate,
+                                src_channels,
+                            )
                             .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
-                    audio_slices.push(flac);
-                } else {
-                    audio_slices.push(Vec::new());
+                            audio_slices.push(flac);
+                        } else {
+                            audio_slices.push(Vec::new());
+                        }
+                    }
+                }
+                AudioCodec::Opus => {
+                    // Decode raw §6.35 packets via the stream-accumulate
+                    // model (drop pre_skip once, then carve each frame's
+                    // exact R.8 count advancing by the packet's padded
+                    // length) — the same model the player and wasm
+                    // decoders use, so a re-encode of an Opus-source file
+                    // aligns exactly with playback. Files encoded before
+                    // the raw-packet switch carry a per-GOP Ogg stream
+                    // instead (no packet table); decode that and slice by
+                    // R.8 to match.
+                    let frames = match &g.opus_packets {
+                        Some(op) => decode_opus_gop_frames(
+                            &decompressed,
+                            op,
+                            src_channels,
+                            src_sample_rate,
+                            abs_frame,
+                            g.frame_count,
+                            framerate,
+                        )
+                        .map_err(|e| format!("decode audio GOP #{gop_idx}: {e}"))?,
+                        None => decode_ogg_opus_gop_frames(
+                            &decompressed,
+                            src_channels,
+                            src_sample_rate,
+                            framerate,
+                            g.frame_count,
+                        )
+                        .map_err(|e| format!("decode audio GOP #{gop_idx}: {e}"))?,
+                    };
+                    for frame in frames {
+                        if frame.is_empty() {
+                            audio_slices.push(Vec::new());
+                            continue;
+                        }
+                        let pcm_bytes: Vec<u8> =
+                            frame.iter().flat_map(|&s| s.to_le_bytes()).collect();
+                        let flac = crate::audio::encode_pcm_to_flac(
+                            &pcm_bytes,
+                            src_sample_rate,
+                            src_channels,
+                        )
+                        .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
+                        audio_slices.push(flac);
+                    }
+                }
+                other => {
+                    // AudioCodec::None / Pcm: not encodable by this path.
+                    // Pcm is never produced by this encoder (only read by
+                    // legacy decoders), so treat it as no audio rather
+                    // than failing the re-encode.
+                    eprintln!(
+                        "[zmbc-encoder] warning: source audio codec {:?} is not \
+                         re-encodable — dropping audio for GOP #{gop_idx}",
+                        other
+                    );
+                    for _ in 0..k {
+                        audio_slices.push(Vec::new());
+                    }
                 }
             }
         } else {
@@ -1298,6 +1397,7 @@ fn run_encode_from_zmbc(
             }
         }
 
+        abs_frame += k;
         gop_idx += 1;
     }
 
@@ -1310,13 +1410,19 @@ fn run_encode_from_zmbc(
 
     let interval = keyframe_interval_frames(keyframe_interval, framerate);
     let has_audio = audio_codec_has_audio(audio_codec) && src_audio_has_audio;
+    // Output format: the first GOP's effective format when the source
+    // carried per-GOP formats (farm files), else the header format. When
+    // the source GOPs are all pal8 under an Xrgb8888 header (farm 
+    // concat), this keeps the tighter format — re-compression must never
+    // balloon a pal8 capture to 32 bpp.
+    let out_pixel_format = target_pf.unwrap_or(pixel_format);
     let n = write_zmbc_reencode(
         output_path,
         &raw_frames,
         width,
         height,
         framerate,
-        pixel_format,
+        out_pixel_format,
         compression,
         if has_audio {
             audio_codec
@@ -1342,6 +1448,230 @@ fn run_encode_from_zmbc(
     let card_path = derive_card_thumbnail_path(output_path);
     crate::thumbgrid::emit_thumbnails(output_path, thumbgrid_path, &card_path, thumbgrid_max_gops)?;
     Ok(n)
+}
+
+/// Decode one GOP's raw Opus packet stream (§6.35, `GopOpusPackets`)
+/// into per-frame interleaved i16 PCM.
+///
+/// Uses the stream-accumulate model shared with the wasm decoder and
+/// desktop player: decode every packet into one continuous stream, drop
+/// the encoder lookahead (`pre_skip`) once from the stream head, then
+/// carve each frame's exact R.8 sample count advancing by the packet's
+/// decoded (padded) length. Short tails (trailing video-only frames) are
+/// zero-padded; a zero-length packet is a malformed payload and errors.
+fn decode_opus_gop_frames(
+    payload: &[u8],
+    op: &GopOpusPackets,
+    channels: u8,
+    sample_rate: u32,
+    gop_start_frame: u32,
+    frame_count: u16,
+    framerate: Framerate,
+) -> Result<Vec<Vec<i16>>, String> {
+    let ch = match channels {
+        1 => opus::Channels::Mono,
+        2 => opus::Channels::Stereo,
+        other => {
+            return Err(format!(
+                "unsupported Opus channel count {other} (only 1 or 2)"
+            ));
+        }
+    };
+    if op.packet_lens.len() != frame_count as usize {
+        return Err(format!(
+            "raw Opus packet table length {} != frame count {frame_count}",
+            op.packet_lens.len()
+        ));
+    }
+
+    // Exact per-frame R.8 sample counts at the GOP's absolute start
+    // frame — the same math the encoder uses to slice source audio and
+    // the player/wasm decoders use to trim packets.
+    let counts: Vec<usize> = (0..frame_count as usize)
+        .map(|f| {
+            cumulative_samples(gop_start_frame as usize + f + 1, framerate, sample_rate)
+                .saturating_sub(cumulative_samples(
+                    gop_start_frame as usize + f,
+                    framerate,
+                    sample_rate,
+                ))
+        })
+        .collect();
+
+    let mut decoder =
+        opus::Decoder::new(sample_rate, ch).map_err(|e| format!("opus decoder init: {e}"))?;
+    // Maximum Opus frame is 120 ms.
+    let max_frame_samples = (sample_rate as usize) * 120 / 1000;
+    let mut out_buf = vec![0i16; max_frame_samples * channels as usize];
+
+    let mut stream: Vec<i16> = Vec::new();
+    let mut decoded_counts: Vec<usize> = Vec::with_capacity(op.packet_lens.len());
+    let mut pos = 0usize;
+    for (i, &len) in op.packet_lens.iter().enumerate() {
+        let end = pos + len as usize;
+        if end > payload.len() {
+            return Err(format!(
+                "raw Opus packet table overruns payload at frame {i} ({end} > {})",
+                payload.len()
+            ));
+        }
+        let packet = &payload[pos..end];
+        pos = end;
+        if packet.is_empty() {
+            return Err(format!(
+                "raw Opus packet table: zero-length packet at frame {i}"
+            ));
+        }
+        let decoded = decoder
+            .decode(packet, &mut out_buf, false)
+            .map_err(|e| format!("opus packet {i}: {e}"))?;
+        decoded_counts.push(decoded);
+        stream.extend_from_slice(&out_buf[..decoded * channels as usize]);
+    }
+    if pos != payload.len() {
+        return Err(format!(
+            "raw Opus packet table under-reads payload: {pos} of {} bytes",
+            payload.len()
+        ));
+    }
+    if stream.is_empty() {
+        return Err("no Opus audio packets decoded".to_string());
+    }
+
+    // Drop the encoder lookahead once from the accumulated stream.
+    let drop = (op.pre_skip as usize)
+        .saturating_mul(channels as usize)
+        .min(stream.len());
+    let stream = &stream[drop..];
+
+    // Carve each frame's exact R.8 count, advancing by the packet's
+    // decoded (padded) length so inter-frame padding is skipped.
+    let mut frames: Vec<Vec<i16>> = Vec::with_capacity(frame_count as usize);
+    let mut offset = 0usize;
+    for (&want, &decoded) in counts.iter().zip(decoded_counts.iter()) {
+        let want_ch = want * channels as usize;
+        let avail = stream.len().saturating_sub(offset).min(want_ch);
+        let mut frame: Vec<i16> = if avail > 0 {
+            stream[offset..offset + avail].to_vec()
+        } else {
+            Vec::new()
+        };
+        // Pad short frames to the frame's exact R.8 count (short GOP
+        // tail, e.g. trailing video-only frames).
+        frame.resize(want_ch, 0);
+        frames.push(frame);
+        offset = offset.saturating_add(decoded * channels as usize);
+    }
+    if frames.iter().all(|f| f.is_empty()) {
+        return Err("no Opus audio packets decoded".to_string());
+    }
+    Ok(frames)
+}
+
+/// Decode one legacy per-GOP Ogg Opus stream into per-frame interleaved
+/// i16 PCM slices (files encoded before the §6.35 raw-packet switch).
+///
+/// Ogg pages are walked directly (OpusHead + OpusTags skipped, the
+/// remaining audio packets decoded through a single `opus::Decoder` kept
+/// alive across the GOP), then the continuous PCM is sliced per frame by
+/// R.8 floor math — the same model the FLAC path uses, so both source
+/// codecs produce identical per-frame slices for the re-encode.
+fn decode_ogg_opus_gop_frames(
+    ogg_data: &[u8],
+    channels: u8,
+    sample_rate: u32,
+    framerate: Framerate,
+    frame_count: u16,
+) -> Result<Vec<Vec<i16>>, String> {
+    let ch = match channels {
+        1 => opus::Channels::Mono,
+        2 => opus::Channels::Stereo,
+        other => {
+            return Err(format!(
+                "unsupported Opus channel count {other} (only 1 or 2)"
+            ));
+        }
+    };
+    let mut decoder =
+        opus::Decoder::new(sample_rate, ch).map_err(|e| format!("opus decoder init: {e}"))?;
+    let max_frame_samples = (sample_rate as usize) * 120 / 1000;
+    let mut out_buf = vec![0i16; max_frame_samples * channels as usize];
+    let ch_usize = channels as usize;
+
+    let mut all_pcm: Vec<i16> = Vec::new();
+    let mut pos = 0usize;
+    let mut packet_count = 0usize;
+    while pos + 27 <= ogg_data.len() {
+        if &ogg_data[pos..pos + 4] != b"OggS" {
+            if pos > 0 {
+                break;
+            }
+            pos += 1;
+            continue;
+        }
+        let page_segments = ogg_data[pos + 26] as usize;
+        let seg_table_start = pos + 27;
+        let data_start = seg_table_start + page_segments;
+        if data_start > ogg_data.len() {
+            break;
+        }
+        let mut total_data = 0usize;
+        for i in 0..page_segments {
+            total_data += ogg_data[seg_table_start + i] as usize;
+        }
+        let data_end = data_start + total_data;
+        if data_end > ogg_data.len() {
+            break;
+        }
+        let mut seg_offset = 0usize;
+        let mut pkt_start = data_start;
+        for i in 0..page_segments {
+            let seg_size = ogg_data[seg_table_start + i] as usize;
+            seg_offset += seg_size;
+            if seg_size < 255 || i == page_segments - 1 {
+                let packet = &ogg_data[pkt_start..data_start + seg_offset];
+                pkt_start = data_start + seg_offset;
+                packet_count += 1;
+                // Skip OpusHead + OpusTags.
+                if packet_count <= 2 {
+                    continue;
+                }
+                if !packet.is_empty() {
+                    if let Ok(n) = decoder.decode(packet, &mut out_buf, false) {
+                        all_pcm.extend_from_slice(&out_buf[..n * ch_usize]);
+                    }
+                }
+            }
+        }
+        pos = data_end;
+    }
+    if all_pcm.is_empty() {
+        return Err("no Opus audio packets decoded".to_string());
+    }
+
+    // Slice the continuous PCM per frame using R.8 floor math (same as
+    // the FLAC path).
+    let total_per_channel = all_pcm.len() / ch_usize;
+    let offsets = compute_pcm_frame_offsets(total_per_channel, framerate, sample_rate);
+    let mut frames: Vec<Vec<i16>> = Vec::with_capacity(frame_count as usize);
+    for f in 0..frame_count as usize {
+        if let Some(&(s, e)) = offsets.get(f) {
+            let start = s * ch_usize;
+            let end = (e * ch_usize).min(all_pcm.len());
+            let mut frame: Vec<i16> = if end > start {
+                all_pcm[start..end].to_vec()
+            } else {
+                Vec::new()
+            };
+            // Zero-pad a short tail to the frame's R.8 count.
+            let want = (e - s) * ch_usize;
+            frame.resize(want, 0);
+            frames.push(frame);
+        } else {
+            frames.push(Vec::new());
+        }
+    }
+    Ok(frames)
 }
 
 /// Human-readable name for an [`AudioCodec`].

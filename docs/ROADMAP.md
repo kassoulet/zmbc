@@ -236,6 +236,12 @@ Decoder side stays for files.
 
 **Status:** [x] closed — Priority: Medium — Format changes + encoder auto-detection shipped 2026-07-31 (commit `9405f10`). See Recently Landed.
 
+**Re-encode path (2026-08-05):** `zmbc-encoder encode --from-zmbc` now
+honors per-GOP pixel formats + dimensions and decodes Opus audio (raw §6.35
+packets + legacy per-GOP Ogg fallback), so files re-encode correctly
+and `.zmbc → .zmbc` re-compression works for Opus/PAL8 sources (used by
+lowres-platform's catalog-sync). See CHANGELOG.
+
 When encoding a GOP, automatically choose the optimal pixel format per GOP
 based on color complexity. Two approaches, implementable independently:
 

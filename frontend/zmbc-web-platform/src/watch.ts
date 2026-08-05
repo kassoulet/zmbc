@@ -15,7 +15,7 @@ import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay"
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
 import { loadManifest } from "./manifest";
-import { generateThumbnailGrid, getGridCell, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
+import { getGridCell, loadServerThumbgrid, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
 import { markWatched, getPlayerScaling, savePlayerScaling } from "zmbc-web-player-shared/user-preferences";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
 import { isCrtEnabled, isStudioEnabled } from "./features";
@@ -65,7 +65,6 @@ export function renderWatch(container: HTMLElement, url: string): void {
           <input type="range" id="scrubber" min="0" max="0" value="0" class="scrubber">
           <div class="scrubber-preview" id="scrubber-preview" style="display:none">
             <div class="scrubber-preview-cell" id="scrubber-preview-cell">
-              <canvas id="scrubber-preview-canvas"></canvas>
               <div id="scrubber-preview-grid" class="scrubber-preview-grid"></div>
             </div>
             <span id="scrubber-preview-label" class="scrubber-preview-label">Frame 0</span>
@@ -168,16 +167,10 @@ class WatchApp {
    *  advance; this timer keeps the Web Audio queue fed instead. */
   private _bgAudioTimer: ReturnType<typeof setInterval> | null = null;
 
-  /** Pre-generated 160×120 AVIF thumbnail grid for instant scrubber previews. */
+  /** Server-generated thumbgrid (AVIF contact sheet + layout.json) for
+   *  instant CSS-clipped scrubber previews. Loaded once per watch page —
+   *  the scrubber never decodes video frames. */
   private _thumbGrid: ThumbnailGrid | null = null;
-
-  /** Abort controller for the in-flight thumbnail-grid generation, so
-   *  `destroy()` can cancel it (its dedicated decoder is freed by
-   *  `_generateThumbnailGrid`'s own `finally`). */
-  private _thumbGridAbort: AbortController | null = null;
-
-  /** Debounce timer for scrubber preview decode. */
-  private _previewTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Whether the decoder is backed by a Web Worker. */
   private hasWorker: boolean;
@@ -315,8 +308,8 @@ class WatchApp {
     // Load .meta.json sidecar in the background (fire-and-forget).
     this._loadSidecar();
 
-    // Generate thumbnail grid in the background (fire-and-forget).
-    this._generateThumbnailGrid();
+    // Load the server thumbgrid in the background (fire-and-forget).
+    this._loadServerThumbgrid();
   }
 
   /** Fetch the .meta.json sidecar and update the header with metadata. */
@@ -496,14 +489,12 @@ class WatchApp {
       });
     }
 
-    // Scrubber preview — YouTube-style thumbnail on hover
+    // Scrubber preview — thumbnail clipped from the server thumbgrid
     const scrubberWrapper = document.getElementById("scrubber-wrapper");
     if (scrubberWrapper) {
       const preview = document.getElementById("scrubber-preview") as HTMLElement;
-      const previewCanvas = document.getElementById("scrubber-preview-canvas") as HTMLCanvasElement;
       const previewGrid = document.getElementById("scrubber-preview-grid") as HTMLElement;
       const previewLabel = document.getElementById("scrubber-preview-label") as HTMLElement;
-      const pctx = previewCanvas.getContext("2d");
 
       scrubberWrapper.addEventListener("mouseenter", () => {
         preview.style.display = "block";
@@ -519,14 +510,17 @@ class WatchApp {
         preview.style.left = `${fraction * 100}%`;
         previewLabel.textContent = `Frame ${frame + 1}`;
 
-        // ── Grid path: instant CSS clip from pre-built AVIF grid ──────────
+        // Grid path: instant CSS clip from the server AVIF sheet. No video
+        // decode — if no thumbgrid is available (sidecar missing, still
+        // loading, or failed) the preview shows the frame label only.
         const grid = this._thumbGrid;
         if (grid) {
           const cell = getGridCell(grid, frame);
           if (cell) {
             previewGrid.style.display = "block";
-            previewCanvas.style.display = "none";
-            previewGrid.style.backgroundImage = `url("${grid.dataUrl}")`;
+            // encodeURI matches browse.ts — a filename containing `"` or `)`
+            // would otherwise break the CSS url() string.
+            previewGrid.style.backgroundImage = `url("${encodeURI(grid.dataUrl)}")`;
             previewGrid.style.backgroundPosition = `-${cell.x}px -${cell.y}px`;
             previewGrid.style.backgroundSize = `${grid.cols * grid.cellW}px ${grid.rows * grid.cellH}px`;
             previewGrid.style.width = `${grid.cellW}px`;
@@ -534,63 +528,11 @@ class WatchApp {
             return;
           }
         }
-
-        // ── Fallback path: per-hover WASM decode ───────────────────────────
         previewGrid.style.display = "none";
-        previewCanvas.style.display = "block";
-
-        if (this._previewTimer) clearTimeout(this._previewTimer);
-        this._previewTimer = setTimeout(async () => {
-          if (!this.header || !pctx) return;
-          // The streaming decoder's state machine is NOT re-entrant, and this
-          // fallback shares `this.decoder` with playback/seek (`showFrame`).
-          // Two guards close BOTH directions of the race:
-          //   1. If a playback/seek decode is already in flight, skip the
-          //      hover preview — the next `mousemove` re-arms the timer.
-          //   2. Claim `_decodingFrame` for the duration of this preview
-          //      decode (cleared in `finally`) so the play loop's own
-          //      `_decodingFrame` guard also skips — otherwise a rAF tick
-          //      inside this (long, streaming far-seek) decode would start a
-          //      concurrent showFrame on the same decoder. Same bug class as
-          //      the thumbnail-grid race; the grid path above is the primary
-          //      one, this fallback only runs while the grid is still
-          //      generating or failed.
-          if (this._decodingFrame) return;
-          this._decodingFrame = true;
-          try {
-            const dec = await this.decoder.decodeFrameAt(frame);
-            if (!this._previewTimer) return;
-
-            const previewW = 160;
-            const previewH = Math.round(dec.height * (previewW / dec.width));
-            previewCanvas.width = previewW;
-            previewCanvas.height = previewH;
-
-            const tempC = document.createElement("canvas");
-            tempC.width = dec.width;
-            tempC.height = dec.height;
-            const tempCtx = tempC.getContext("2d")!;
-            const imgData = new ImageData(
-              new Uint8ClampedArray(dec.pixels),
-              dec.width,
-              dec.height,
-            );
-            tempCtx.putImageData(imgData, 0, 0);
-            pctx.drawImage(tempC, 0, 0, previewW, previewH);
-          } catch {
-            // Ignore decode errors.
-          } finally {
-            this._decodingFrame = false;
-          }
-        }, 40);
       });
 
       scrubberWrapper.addEventListener("mouseleave", () => {
         preview.style.display = "none";
-        if (this._previewTimer) {
-          clearTimeout(this._previewTimer);
-          this._previewTimer = null;
-        }
       });
     }
 
@@ -1126,44 +1068,47 @@ class WatchApp {
     ctx.fillText(`dec:${maxDecode.toFixed(0)}ms`, 2, h - 2);
   }
 
-  /** Generate the thumbnail grid in the background.
+  /** Load the pre-built server thumbgrid (AVIF contact sheet + layout.json)
+   *  for instant scrubber previews.
    *
-   *  Uses a DEDICATED `Decoder` instance (own worker + own streaming state)
-   *  rather than `this.decoder`. The streaming state machine
-   *  (`decodeFrameStreaming`: `_currentBlockIndex`, `_frameQueue`,
-   *  `_nextQueue`, prefetch pipeline) is NOT re-entrant — the grid decodes
-   *  ~51 far-flung frames across the whole file, and interleaving those with
-   *  playback's sequential `showFrame()` calls corrupts the shared state. A
-   *  mid-flight reset from a far seek leaves `_decodingFrame` set and the
-   *  rAF loop spinning forever — the "click Play and nothing happens" bug.
-   *  A separate instance keeps playback and thumbnail generation fully
-   *  independent. browse.ts uses the same per-card dedicated decoder.
+   *  The grid is generated server-side (encoder / `zmbc-inspect thumbgrid`,
+   *  mirrored by catalog-sync) and served next to the `.zmbc` as
+   *  `<stem>-thumbgrid.avif` + `<stem>-thumbgrid.avif.layout.json`. The
+   *  scrubber clips cells from this sheet with pure CSS — it never decodes
+   *  video frames. Prefer the catalog manifest's `thumbnail` URL (the exact
+   *  served location); fall back to the `<stem>-thumbgrid.avif` convention
+   *  for direct watch URLs that don't match a manifest entry.
    */
-  private async _generateThumbnailGrid(): Promise<void> {
-    this._thumbGridAbort?.abort();
-    const abort = new AbortController();
-    this._thumbGridAbort = abort;
-
-    const gridWorker = new Worker(
-      new URL("./decode-worker.ts", import.meta.url),
-      { type: "module" },
-    );
-    const gridDecoder = new Decoder(gridWorker);
+  private async _loadServerThumbgrid(): Promise<void> {
+    let thumbUrl: string | null = null;
     try {
-      await gridDecoder.initWasm();
-      await gridDecoder.loadStreaming(this.url);
-      this._thumbGrid = await generateThumbnailGrid(gridDecoder, abort.signal);
-      // Status badge: show grid stats when done.
-      const grid = this._thumbGrid;
+      const manifest = await loadManifest();
+      const current = new URL(this.url, window.location.href).href;
+      const entry = manifest.entries.find((candidate) => {
+        try {
+          return new URL(candidate.url, window.location.href).href === current;
+        } catch {
+          return candidate.url === this.url;
+        }
+      });
+      if (entry?.thumbnail) thumbUrl = entry.thumbnail;
+    } catch {
+      // Manifest unreachable — fall through to the convention URL.
+    }
+    if (!thumbUrl) {
+      const derived = this.url.replace(/\.zmbc(?:[?#].*)?$/, "-thumbgrid.avif");
+      if (derived !== this.url) thumbUrl = derived;
+    }
+    if (!thumbUrl) return;
+
+    try {
+      const grid = await loadServerThumbgrid(thumbUrl);
+      this._thumbGrid = grid;
       if (grid) {
         setStatus(`${this.decoder.streaming ? "Streaming (range-request)" : "Loaded"} · ${grid.thumbCount} thumbnails`);
       }
     } catch {
-      // Grid generation failed silently — scrubber falls back to per-frame decode.
-    } finally {
-      // Free the dedicated decoder's WASM and terminate its worker.
-      gridDecoder.free();
-      if (this._thumbGridAbort === abort) this._thumbGridAbort = null;
+      // No grid — the scrubber shows the frame label only.
     }
   }
 
@@ -1197,14 +1142,6 @@ class WatchApp {
     // a context and its GPU memory. See OPUS-REVIEW finding 2.
     this.renderer.dispose();
     this._thumbGrid = null;
-    if (this._previewTimer) {
-      clearTimeout(this._previewTimer);
-      this._previewTimer = null;
-    }
-    // Cancel thumbnail-grid generation (its dedicated decoder is freed by
-    // the generator's own `finally`).
-    this._thumbGridAbort?.abort();
-    this._thumbGridAbort = null;
     // Free the WASM decoder (and its decode worker) — wasm-bindgen objects
     // aren't GC'd by JS, so without this every watch visit leaks the
     // decoder's full-file buffer clone and decode state.

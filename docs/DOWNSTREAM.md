@@ -489,6 +489,32 @@ Range support — a reverse proxy configured per
 `backend/deploy/staging/nginx.conf`, or a CDN that forwards Range requests
 (CloudFront, bunny.net, etc.).
 
+### 5.5 Local Operator Service — catalog-sync
+
+Optional local tooling for keeping the bucket's catalog healthy and the
+operator informed. Shipped in the platform repo at
+`lowres-platform/catalog-sync/` (Python FastAPI + the zmbc CLI tools), it:
+
+- **Polls the public media bucket** and diffs against a local `state.json` in a
+  shared folder (new / changed / removed videos).
+- **Makes local thumbnails** — downloads each new video, runs
+  `zmbc-inspect validate`, and renders a per-GOP AVIF thumbgrid + layout.json.
+- **Optionally re-compresses** `.zmbc → .zmbc` (`zmbc-encoder encode
+  --from-zmbc`, zstd 19 + Opus) above a size threshold, replacing the bucket
+  object only when strictly smaller.
+- **Sends a daily status digest** by SMTP (log-only fallback when
+  unconfigured) with embedded thumbnails.
+- **Serves a status page** at `/` and writes `data_dir/status.html` for
+  static hosting.
+- **Edits the catalog securely** — a token-protected `POST /api/videos/remove`
+  deletes the video + sidecars from S3 and regenerates `manifest.json`; the
+  backend owns the S3 credentials, the browser never touches them.
+
+Run it with Docker (multi-stage image builds the zmbc tools + the service,
+`docker-compose up -d --build`) or natively (`pip install -r requirements.txt`,
+`python app.py`). See the
+[catalog-sync README](../../lowres-platform/catalog-sync/README.md).
+
 ---
 
 ## 6. Adding Content

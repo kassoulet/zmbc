@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   generateThumbnailGrid,
   getGridCell,
+  loadServerThumbgrid,
   type ThumbnailGrid,
 } from "./thumbnail-grid";
 import type { Decoder, DecodedFrameAt } from "./decoder";
@@ -80,6 +81,15 @@ if (typeof HTMLCanvasElement !== "undefined") {
 vi.mock("./image-format", () => ({
   canvasToDataURL: vi.fn(() => "data:image/avif;base64,mocked"),
 }));
+
+// ── AbortSignal.timeout polyfill (jsdom lacks it) ─────────────────────
+if (typeof AbortSignal.timeout !== "function") {
+  (AbortSignal as { timeout?: (ms: number) => AbortSignal }).timeout = (ms: number) => {
+    const ctrl = new AbortController();
+    setTimeout(() => ctrl.abort(), ms);
+    return ctrl.signal;
+  };
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────
 
@@ -397,6 +407,139 @@ describe("abort signal", () => {
 
     const result = await genPromise;
     expect(result).toBeNull();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// loadServerThumbgrid
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("loadServerThumbgrid", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** Stub global fetch to return the given JSON payload (or a 404). */
+  function stubFetch(payload: unknown, ok = true) {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify(payload), { status: ok ? 200 : 404 }),
+      ),
+    );
+  }
+
+  const layout = {
+    cols: 3,
+    rows: 2,
+    cell_width: 160,
+    cell_height: 120,
+    cells: [
+      { gop_index: 0, frame_count: 100, col: 0, row: 0 },
+      { gop_index: 1, frame_count: 100, col: 1, row: 0 },
+      { gop_index: 2, frame_count: 50, col: 2, row: 0 },
+    ],
+  };
+
+  it("fetches the layout sidecar and builds a grid from the cells", async () => {
+    stubFetch(layout);
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif");
+    expect(grid).not.toBeNull();
+    expect(grid!.dataUrl).toBe("https://x.example/v-thumbgrid.avif");
+    expect(grid!.cols).toBe(3);
+    expect(grid!.rows).toBe(2);
+    expect(grid!.cellW).toBe(160);
+    expect(grid!.cellH).toBe(120);
+    expect(grid!.thumbCount).toBe(3);
+    expect(grid!.frameCount).toBe(250);
+    expect(grid!.frameIndices).toEqual([0, 100, 200]);
+    expect(grid!.frameCounts).toEqual([100, 100, 50]);
+    // The fetch target must be the .layout.json sidecar.
+    const fetchMock = vi.mocked(globalThis.fetch);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://x.example/v-thumbgrid.avif.layout.json",
+      expect.anything(),
+    );
+  });
+
+  it("sorts cells by gop_index before accumulating frame ranges", async () => {
+    stubFetch({
+      cols: 5,
+      cells: [
+        { gop_index: 2, frame_count: 50 },
+        { gop_index: 0, frame_count: 100 },
+        { gop_index: 1, frame_count: 100 },
+      ],
+    });
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif");
+    expect(grid).not.toBeNull();
+    expect(grid!.frameIndices).toEqual([0, 100, 200]);
+    expect(grid!.frameCounts).toEqual([100, 100, 50]);
+  });
+
+  it("returns null when the layout sidecar is missing (404)", async () => {
+    stubFetch(null, false);
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif");
+    expect(grid).toBeNull();
+  });
+
+  it("returns null when the layout lists no cells", async () => {
+    stubFetch({ cols: 5, cells: [] });
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif");
+    expect(grid).toBeNull();
+  });
+
+  it("returns null when fetch rejects (network failure)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("network"); }));
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif");
+    expect(grid).toBeNull();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// getGridCell with server-grid frameCounts (containing-cell mapping)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("getGridCell with frameCounts (server grids)", () => {
+  const grid: ThumbnailGrid = {
+    dataUrl: "https://x.example/v-thumbgrid.avif",
+    cols: 3,
+    rows: 1,
+    cellW: 160,
+    cellH: 120,
+    thumbCount: 3,
+    frameCount: 250,
+    frameIndices: [0, 100, 200],
+    frameCounts: [100, 100, 50],
+  };
+
+  it("maps a frame to its containing cell (not the nearest boundary)", () => {
+    // Frame 199 belongs to cell 1 ([100,200)) — the nearest-start heuristic
+    // would pick cell 2 (200, dist 1). Containing-cell must pick cell 1.
+    const cell = getGridCell(grid, 199);
+    expect(cell).not.toBeNull();
+    expect(cell!.col).toBe(1);
+    expect(cell!.x).toBe(160);
+  });
+
+  it("maps the first frame of a cell to that cell", () => {
+    const cell = getGridCell(grid, 100);
+    expect(cell!.col).toBe(1);
+  });
+
+  it("clamps frames past the last GOP to the last cell", () => {
+    const cell = getGridCell(grid, 5000);
+    expect(cell).not.toBeNull();
+    expect(cell!.col).toBe(2);
+  });
+
+  it("maps every frame to cell 0 for a degenerate all-zero layout", () => {
+    const degenerate: ThumbnailGrid = {
+      ...grid,
+      frameCounts: [0, 0, 0],
+      frameCount: 0,
+    };
+    expect(getGridCell(degenerate, 42)!.col).toBe(0);
   });
 });
 

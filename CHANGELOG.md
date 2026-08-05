@@ -28,8 +28,20 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   overflow panic in debug builds on transient-heavy packets. Legacy
   per-GOP Ogg Opus files still decode via the retained
   `decode_ogg_opus_pcm` fallback. Tests: bit-exact round-trip,
-  no-padding-hole alignment, trailing short-packet carve, no-panic
+  no-padding-hole  alignment, trailing short-packet carve, no-panic
   regression; e2e Opus pipeline RMS ratio 0.9992 vs source.
+
+- **`zmbc-encoder encode --from-zmbc` re-encode fixes (2026-08-05):** the
+  `.zmbc → .zmbc` re-encode path now branches audio decode on the source
+  codec: **Opus** files decode via the accumulated `pre_skip` + per-frame
+  carve model for raw §6.35 packets, with a legacy per-GOP Ogg Opus
+  fallback (previously every file was decoded as FLAC, so Opus-audio files
+  failed). It also honors **per-GOP pixel formats** and
+  per-GOP dimensions instead of decoding every GOP with the header's
+  format, so mixed-format and PAL8 files re-encode correctly. Unblocks
+  `.zmbc → .zmbc` re-compression for the lowres-platform catalog-sync
+  service. Verified: FLAC→Opus and Opus→Opus re-encodes pass
+  `zmbc-inspect validate`; encoder test suite green.
 
 - **Web-player viewport scaling modes (commit `1c4e80b`, 2026-08-05):**
   the player (watch page + simple player) offers three

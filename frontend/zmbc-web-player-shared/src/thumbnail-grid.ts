@@ -1,11 +1,21 @@
 /**
- * Thumbnail grid generator — builds a sprite-sheet of 160×120 AVIF
- * thumbnails for instant scrubber previews.
+ * Thumbnail grid — instant scrubber previews from a sprite-sheet of
+ * 160×120 AVIF thumbnails.
  *
- * After the initial generation (decode ~50 frames + pack + AVIF export),
- * the consumer gets a single data URL + metadata. Scrubber hovers become
- * a cheap CSS `background-position` lookup instead of a per-hover WASM
- * decode (+ range request).
+ * Two grid kinds are supported:
+ *
+ * 1. **Server-generated grids** ([`loadServerThumbgrid`]) — an AVIF contact
+ *    sheet with one cell per GOP keyframe plus a `<thumb>.layout.json`
+ *    sidecar (produced by `zmbc-inspect thumbgrid` / the encoder, served
+ *    next to the `.zmbc`). Consumers clip cells with pure CSS — **no video
+ *    decode at all**. This is the preferred source (the watch scrubber
+ *    uses it exclusively).
+ * 2. **In-browser generated grids** ([`generateThumbnailGrid`]) — a
+ *    dedicated decoder decodes ~50 frames, packs them into a canvas and
+ *    exports AVIF. Kept for local files / fallback consumers.
+ *
+ * Either way, scrubber hovers become a cheap CSS `background-position`
+ * lookup instead of a per-hover WASM decode (+ range request).
  *
  * Grid layout: 5 columns × N rows, each cell 160×120.
  * Grid size:    800 × (N · 120) pixels.
@@ -13,6 +23,7 @@
 
 import { Decoder } from "./decoder";
 import { canvasToDataURL } from "./image-format";
+import { TIMEOUT_CATALOG } from "./timeouts";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -30,7 +41,8 @@ const GRID_QUALITY = 0.85;
 // ── Types ──────────────────────────────────────────────────────────────
 
 export interface ThumbnailGrid {
-  /** Data URL of the grid image (AVIF or PNG fallback). */
+  /** Data URL of the grid image (AVIF or PNG fallback), or the remote AVIF
+   *  URL for server-generated grids (used directly as a CSS background). */
   dataUrl: string;
   /** Number of columns in the grid. */
   cols: number;
@@ -46,9 +58,83 @@ export interface ThumbnailGrid {
   frameCount: number;
   /** Index of the first frame of each thumbnail slot. */
   frameIndices: number[];
+  /** Per-cell frame counts (server-generated grids only — each cell maps to
+   *  a GOP range, so hover frames resolve to the CONTAINING cell rather than
+   *  the nearest thumbnail). Absent for in-browser generated grids. */
+  frameCounts?: number[];
 }
 
-// ── Generator ──────────────────────────────────────────────────────────
+// ── Server-generated grid loader ───────────────────────────────────────
+
+/**
+ * Load a server-generated thumbgrid: an AVIF contact sheet (one cell per
+ * GOP keyframe) plus a companion `<thumb>.layout.json` describing the grid
+ * (cols/rows/cell dims + per-cell GOP frame counts).
+ *
+ * Returns a {@link ThumbnailGrid} whose `dataUrl` is the remote AVIF URL
+ * (used directly as a CSS background — no video decode, no data-URL
+ * conversion). Returns `null` when the layout sidecar is missing,
+ * unparseable, or lists no cells.
+ */
+export async function loadServerThumbgrid(avifUrl: string): Promise<ThumbnailGrid | null> {
+  const layoutUrl = `${avifUrl}.layout.json`;
+  let resp: Response;
+  try {
+    resp = await fetch(layoutUrl, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
+    if (!resp.ok) return null;
+  } catch {
+    return null;
+  }
+
+  let raw: {
+    cols?: number;
+    rows?: number;
+    cell_width?: number;
+    cell_height?: number;
+    cells?: { gop_index?: number; frame_count?: number; col?: number; row?: number }[];
+  };
+  try {
+    raw = (await resp.json()) as typeof raw;
+  } catch {
+    return null;
+  }
+  const cellsRaw = raw.cells ?? [];
+  if (!Array.isArray(cellsRaw) || cellsRaw.length === 0) return null;
+
+  const cols = raw.cols ?? 5;
+  const rows = raw.rows ?? Math.ceil(cellsRaw.length / cols);
+  const cellW = raw.cell_width ?? 160;
+  const cellH = raw.cell_height ?? 120;
+
+  // Cells are listed in GOP order (gop_index) — accumulate frame ranges so
+  // `getGridCell` can map any frame to its containing GOP's cell.
+  const frameIndices: number[] = [];
+  const frameCounts: number[] = [];
+  let frameStart = 0;
+  const sorted = cellsRaw
+    .slice()
+    .sort((a, b) => (a.gop_index ?? 0) - (b.gop_index ?? 0));
+  for (const c of sorted) {
+    const count = c.frame_count ?? 0;
+    frameIndices.push(frameStart);
+    frameCounts.push(count);
+    frameStart += count;
+  }
+
+  return {
+    dataUrl: avifUrl,
+    cols,
+    rows,
+    cellW,
+    cellH,
+    thumbCount: frameIndices.length,
+    frameCount: frameStart,
+    frameIndices,
+    frameCounts,
+  };
+}
+
+// ── Generator (in-browser) ─────────────────────────────────────────────
 
 /**
  * Generate a thumbnail grid from a loaded Decoder.
@@ -180,14 +266,34 @@ export function getGridCell(
 ): { col: number; row: number; x: number; y: number; w: number; h: number } | null {
   if (grid.thumbCount < 1) return null;
 
-  // Find the nearest thumbnail index.
   let thumbIdx = -1;
-  let minDist = Infinity;
-  for (let i = 0; i < grid.frameIndices.length; i++) {
-    const dist = Math.abs(grid.frameIndices[i] - frameIndex);
-    if (dist < minDist) {
-      minDist = dist;
-      thumbIdx = i;
+  if (grid.frameCounts && grid.frameCounts.length === grid.thumbCount) {
+    // Server grids: cells map to GOP ranges — map to the CONTAINING cell
+    // (mirrors the browse-card hover mapping). Degenerate all-zero counts
+    // resolve to the first cell; frames past the last GOP clamp to it.
+    const total = grid.frameCounts.reduce((a, b) => a + b, 0);
+    if (total < 1) {
+      thumbIdx = 0;
+    } else {
+      let acc = 0;
+      for (let i = 0; i < grid.frameCounts.length; i++) {
+        acc += grid.frameCounts[i];
+        if (frameIndex < acc) {
+          thumbIdx = i;
+          break;
+        }
+      }
+      if (thumbIdx < 0) thumbIdx = grid.thumbCount - 1;
+    }
+  } else {
+    // In-browser grids: find the nearest thumbnail index.
+    let minDist = Infinity;
+    for (let i = 0; i < grid.frameIndices.length; i++) {
+      const dist = Math.abs(grid.frameIndices[i] - frameIndex);
+      if (dist < minDist) {
+        minDist = dist;
+        thumbIdx = i;
+      }
     }
   }
   if (thumbIdx < 0) return null;
