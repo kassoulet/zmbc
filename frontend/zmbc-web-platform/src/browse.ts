@@ -11,11 +11,16 @@ import { navigate } from "./router";
 import { loadManifest, entryPlatforms, entryGroups, type ManifestEntry } from "./manifest";
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
 import { isStudioEnabled, isUploadEnabled } from "./features";
-import { TIMEOUT_CATALOG, TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
+import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
 
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { canvasToDataURL } from "zmbc-web-player-shared/image-format";
 import { pixelFormatShortLabel } from "zmbc-web-player-shared/format-helpers";
+import {
+  loadServerThumbgrid,
+  getGridCell,
+  type ThumbnailGrid,
+} from "zmbc-web-player-shared/thumbnail-grid";
 import {
   getBrowsePreferences,
   saveBrowsePreferences,
@@ -151,102 +156,37 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
 // card, we display a SINGLE cell — the configured `thumbnail_keyframe` from
 // the `.meta.json` sidecar, or the first cell — and scrub through cells
 // with the horizontal mouse position (mirroring the watch scrubber).
+//
+// Layout parsing + frame→cell mapping live in the shared
+// `zmbc-web-player-shared/thumbnail-grid` module (`loadServerThumbgrid` +
+// `getGridCell`) — the same code the watch scrubber uses. Browse only adds
+// per-URL memoization and the percent-based CSS positioning.
 
-/** Shape of the server-generated `<thumb>.layout.json` file. */
-interface ThumbgridLayout {
-  cols: number;
-  rows: number;
-  cellW: number;
-  cellH: number;
-  /** Per-cell (gop order): first frame index + col/row in the sheet. */
-  cells: { frameStart: number; frameEnd: number; col: number; row: number }[];
-  /** Total number of frames covered by the grid (last cell's frameEnd). */
-  totalFrames: number;
-}
-
-/** Cache parsed layouts per thumbnail URL (manifest can list many cards). */
-const _thumbgridLayoutCache = new Map<string, Promise<ThumbgridLayout | null>>();
+/** Cache parsed grids per thumbnail URL (manifest can list many cards). */
+const _thumbgridCache = new Map<string, Promise<ThumbnailGrid | null>>();
 
 /**
- * Fetch + parse the thumbgrid layout JSON for a thumbnail URL.
+ * Fetch + parse the thumbgrid for a thumbnail URL (memoized per URL).
  * Returns null when the thumbnail is not a thumbgrid (no layout sidecar).
  */
-async function loadThumbgridLayout(thumbUrl: string): Promise<ThumbgridLayout | null> {
-  let cached = _thumbgridLayoutCache.get(thumbUrl);
+async function loadThumbgrid(thumbUrl: string): Promise<ThumbnailGrid | null> {
+  let cached = _thumbgridCache.get(thumbUrl);
   if (!cached) {
-    cached = (async () => {
-      const layoutUrl = `${thumbUrl}.layout.json`;
-      try {
-        const resp = await fetch(layoutUrl, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
-        if (!resp.ok) return null;
-        const raw = (await resp.json()) as {
-          cols?: number;
-          rows?: number;
-          cell_width?: number;
-          cell_height?: number;
-          cells?: { gop_index?: number; frame_count?: number; col?: number; row?: number }[];
-        };
-        const cellsRaw = raw.cells ?? [];
-        if (!Array.isArray(cellsRaw) || cellsRaw.length === 0) return null;
-
-        const cols = raw.cols ?? 5;
-        const rows = raw.rows ?? Math.ceil(cellsRaw.length / cols);
-        const cellW = raw.cell_width ?? 160;
-        const cellH = raw.cell_height ?? 120;
-
-        // Cells are listed in GOP order (gop_index) — accumulate frame ranges.
-        let frameStart = 0;
-        const cells = cellsRaw
-          .slice()
-          .sort((a, b) => (a.gop_index ?? 0) - (b.gop_index ?? 0))
-          .map((c) => {
-            const count = c.frame_count ?? 0;
-            const cell = {
-              frameStart,
-              frameEnd: frameStart + count,
-              col: c.col ?? 0,
-              row: c.row ?? 0,
-            };
-            frameStart += count;
-            return cell;
-          });
-
-        return { cols, rows, cellW, cellH, cells, totalFrames: frameStart };
-      } catch {
-        return null;
-      }
-    })();
-    _thumbgridLayoutCache.set(thumbUrl, cached);
+    cached = loadServerThumbgrid(thumbUrl);
+    _thumbgridCache.set(thumbUrl, cached);
   }
   return cached;
 }
 
-/** Map an absolute frame index to the cell whose GOP contains it. */
-function cellForFrame(layout: ThumbgridLayout, frame: number) {
-  const cells = layout.cells;
-  // Degenerate layout (all frame_counts 0): every frame maps to cell 0.
-  if (layout.totalFrames < 1) return cells[0];
-  // Frames at or beyond the last GOP belong to the last cell.
-  if (frame >= layout.totalFrames) return cells[cells.length - 1];
-  let idx = cells.length - 1;
-  for (let i = 0; i < cells.length; i++) {
-    if (frame < cells[i].frameEnd) {
-      idx = i;
-      break;
-    }
-  }
-  return cells[Math.max(0, idx)];
-}
-
 /** CSS `background-size` (percent) so each cell fills the element exactly. */
-function thumbgridBackgroundSize(layout: ThumbgridLayout): string {
-  return `${layout.cols * 100}% ${layout.rows * 100}%`;
+function thumbgridBackgroundSize(grid: ThumbnailGrid): string {
+  return `${grid.cols * 100}% ${grid.rows * 100}%`;
 }
 
 /** CSS `background-position` (percent) for a given cell. */
-function thumbgridCellPosition(layout: ThumbgridLayout, cell: { col: number; row: number }): string {
-  const x = layout.cols > 1 ? (cell.col / (layout.cols - 1)) * 100 : 0;
-  const y = layout.rows > 1 ? (cell.row / (layout.rows - 1)) * 100 : 0;
+function thumbgridCellPosition(grid: ThumbnailGrid, cell: { col: number; row: number }): string {
+  const x = grid.cols > 1 ? (cell.col / (grid.cols - 1)) * 100 : 0;
+  const y = grid.rows > 1 ? (cell.row / (grid.rows - 1)) * 100 : 0;
   return `${x}% ${y}%`;
 }
 
@@ -261,39 +201,40 @@ async function setupThumbgridCard(
   thumbUrl: string,
   entry: ManifestEntry,
 ): Promise<void> {
-  const layout = await loadThumbgridLayout(thumbUrl);
-  if (!layout || layout.cells.length === 0) return; // keep whole-image fallback
+  const grid = await loadThumbgrid(thumbUrl);
+  if (!grid || grid.thumbCount < 1) return; // keep whole-image fallback
 
   // Background must repeat off — the sheet is sized to a multi-cell % and
   // positioned so only one cell shows inside the element box. The URL is
   // encodeURI'd like the inline style: a raw manifest value containing `"`
   // or `)` would break the CSS url() string and kill the background.
   thumbEl.style.backgroundImage = `url("${encodeURI(thumbUrl)}")`;
-  thumbEl.style.backgroundSize = thumbgridBackgroundSize(layout);
+  thumbEl.style.backgroundSize = thumbgridBackgroundSize(grid);
   thumbEl.style.backgroundRepeat = "no-repeat";
 
   // Default cell: the one containing the configured thumbnail_keyframe
   // (from the .meta.json sidecar, best-effort) or the first cell.
+  // getGridCell clamps past-the-end frames to the last cell itself.
   const keyframe = await loadThumbnailKeyframe(entry);
   const defaultCell =
     keyframe !== null
-      ? cellForFrame(layout, Math.max(0, Math.min(keyframe, layout.totalFrames - 1)))
-      : layout.cells[0];
+      ? getGridCell(grid, Math.max(0, keyframe)) ?? { col: 0, row: 0 }
+      : { col: 0, row: 0 };
 
-  thumbEl.style.backgroundPosition = thumbgridCellPosition(layout, defaultCell);
+  thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, defaultCell);
 
   // Hover: horizontal position across the card maps to a frame → cell.
   const onMove = (e: MouseEvent) => {
-    if (layout.totalFrames < 1) return;
+    if (grid.frameCount < 1) return;
     const rect = card.getBoundingClientRect();
     if (rect.width <= 0) return;
     const fraction = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const frame = Math.round(fraction * (layout.totalFrames - 1));
-    const cell = cellForFrame(layout, frame);
-    thumbEl.style.backgroundPosition = thumbgridCellPosition(layout, cell);
+    const frame = Math.round(fraction * (grid.frameCount - 1));
+    const cell = getGridCell(grid, frame) ?? { col: 0, row: 0 };
+    thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, cell);
   };
   const onLeave = () => {
-    thumbEl.style.backgroundPosition = thumbgridCellPosition(layout, defaultCell);
+    thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, defaultCell);
   };
   card.addEventListener("mousemove", onMove);
   card.addEventListener("mouseleave", onLeave);
