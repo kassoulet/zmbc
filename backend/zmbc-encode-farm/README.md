@@ -86,7 +86,7 @@ concat_workers: 1
 
 # Audio codec for concat encodes: flac (default) or opus
 concat_audio_codec: flac
-concat_opus_bitrate: 96
+concat_opus_bitrate: 128
 
 # Multi-resolution support — keep each input's native resolution
 multi_res: true

@@ -39,7 +39,7 @@ DEFAULT_CONFIG = {
     "extract_thumbnails": True,
     "thumb_interval": 1,
     "concat_audio_codec": "opus",
-    "concat_opus_bitrate": 96,
+    "concat_opus_bitrate": 128,
     "mkv_command": os.path.join(os.path.dirname(os.path.abspath(__file__)), "avi-to-mkv.sh {input}"),
     "zmbc_command": os.path.join(os.path.dirname(os.path.abspath(__file__)), "avi-to-zmbc.sh {input}"),
     "data_dir": "./data",
@@ -1895,7 +1895,7 @@ async def concat_worker_loop(
 
         # Build encoder command with audio codec from config
         audio_codec = config.get("concat_audio_codec", "opus")
-        opus_bitrate = config.get("concat_opus_bitrate", 96)
+        opus_bitrate = config.get("concat_opus_bitrate", 128)
         cmd = ["zmbc-encoder", "pack"]
         for inp in input_paths:
             cmd.extend(["--from-video", inp])
@@ -2420,7 +2420,7 @@ def create_app(state: AppState, config: dict) -> FastAPI:
             "force_integer_zoom": config.get("force_integer_zoom", False),
             "zstd_level": config.get("zstd_level", 19),
             "audio_codec": config.get("concat_audio_codec", "opus"),
-            "opus_bitrate": config.get("concat_opus_bitrate", 96),
+            "opus_bitrate": config.get("concat_opus_bitrate", 128),
             "mkv_enabled": config.get("mkv_enabled", True),
             "zmbc_enabled": config.get("zmbc_enabled", True),
         }

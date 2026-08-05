@@ -143,7 +143,7 @@ echo "avi-to-zmbc: $input → $output" >&2
 zmbc-encoder pack \
     --from-video "$input" \
     --output "$output" \
-    --audio-codec opus --opus-bitrate 96 \
+    --audio-codec opus --opus-bitrate 128 \
     "${extra_args[@]}"
 
 # ── Report result ─────────────────────────────────────────────────────────

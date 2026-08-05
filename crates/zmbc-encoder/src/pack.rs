@@ -1130,7 +1130,7 @@ fn run_encode_from_flat(
         zstd_level,
         zlib_level,
         per_gop_time_audio,
-        160, // opus_bitrate: FLAC-only path, value is unused
+        128, // opus_bitrate: FLAC-only path, value is unused
     )?;
     // thumbnails (per-GOP grid + layout.json + card) from the output.
     let card_path = derive_card_thumbnail_path(output_path);
@@ -1799,7 +1799,7 @@ mod tests {
             19,
             6,
             AudioCodec::None,
-            160,
+            128,
             None,
             3,
             None, // thumbgrid_path: no thumbnails in these dispatch tests
@@ -1834,7 +1834,7 @@ mod tests {
             19,
             6,
             AudioCodec::None,
-            160,
+            128,
             None,
             3,
             None, // thumbgrid_path: no thumbnails in these dispatch tests
@@ -1868,7 +1868,7 @@ mod tests {
             19,
             6,
             AudioCodec::None,
-            160,
+            128,
             Some("out.html"), // explicit path → must error
             3,
             None, // thumbgrid_path: no thumbnails in these dispatch tests
@@ -1903,7 +1903,7 @@ mod tests {
             19,
             6,
             AudioCodec::None,
-            160,
+            128,
             None,
             3,
             Some("out-thumbgrid.avif"), // explicit path → must error
