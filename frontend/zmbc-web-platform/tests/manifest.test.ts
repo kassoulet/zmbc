@@ -11,7 +11,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
-import { loadManifest, entryPlatforms, entryGroups } from "../src/manifest";
+import { loadManifest, resetManifestCache, entryPlatforms, entryGroups } from "../src/manifest";
 
 // ── fetch stub ───────────────────────────────────────────────────────
 
@@ -25,6 +25,10 @@ function stubFetch(body: unknown): void {
 
 beforeEach(() => {
   vi.unstubAllGlobals();
+  // loadManifest memoizes per resolved URL — many tests reuse
+  // "/manifest.json" with different fetch bodies, so drop the cache between
+  // tests or a stale entry would be served.
+  resetManifestCache();
 });
 
 afterEach(() => {
@@ -81,6 +85,49 @@ describe("loadManifest", () => {
     await expect(loadManifest("/manifest.json")).rejects.toThrow(
       /missing the 'entries' array/,
     );
+  });
+
+  it("memoizes per resolved URL — a second call reuses the first fetch", async () => {
+    stubFetch({ version: 1, entries: [] });
+
+    const first = await loadManifest("/manifest.json");
+    const second = await loadManifest("/manifest.json");
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(second).toBe(first);
+  });
+
+  it("dedupes concurrent calls to the same URL into one fetch", async () => {
+    // watch.ts fires _loadSidecar + _loadServerThumbgrid back-to-back at
+    // init — both call loadManifest() before either resolves. The in-flight
+    // promise must be shared, not started twice.
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true, status: 200, json: async () => ({ version: 1, entries: [] }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const [a, b] = await Promise.all([
+      loadManifest("/manifest.json"),
+      loadManifest("/manifest.json"),
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(a).toBe(b);
+  });
+
+  it("does not cache failures — the next call retries the fetch", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 500 })
+      .mockResolvedValueOnce({
+        ok: true, status: 200, json: async () => ({ version: 1, entries: [] }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(loadManifest("/manifest.json")).rejects.toThrow(/HTTP 500/);
+    const manifest = await loadManifest("/manifest.json");
+
+    expect(manifest.entries).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 

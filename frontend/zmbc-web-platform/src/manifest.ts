@@ -130,81 +130,129 @@ export function entryGroups(entry: ManifestEntry): string[] {
 }
 
 /**
+ * Resolve the URL a manifest call fetches when none is passed: the media
+ * base (static host + object store), the server root for /player/
+ * deployments, or `./manifest.json` for same-origin. Kept separate from
+ * `loadManifest` so the memoization cache can key on the resolved URL and
+ * every default-URL caller shares a single entry.
+ */
+function resolveManifestUrl(url?: string): string {
+  if (url !== undefined) return url;
+  const base = mediaBase();
+  if (base) {
+    // Media lives on another origin (static host + object store): the
+    // manifest comes from there, never from the bundled public/ copy.
+    return `${base}/manifest.json`;
+  }
+  // When served from a subdirectory (e.g., /player/), resolve manifest from
+  // the server root so the farm's /manifest.json endpoint is always found.
+  const fromRoot = new URL("/manifest.json", window.location.origin);
+  // If we're at /player/something, use root; otherwise use relative.
+  const isSubdir = window.location.pathname.startsWith("/player");
+  return isSubdir ? fromRoot.href : "./manifest.json";
+}
+
+/**
+ * Manifest fetches keyed by resolved URL — the in-flight promise is cached
+ * so concurrent callers (watch.ts fires _loadSidecar and
+ * _loadServerThumbgrid back-to-back at init, browse→watch navigation
+ * follows) share ONE catalog fetch per page. Rejections delete their entry
+ * so a transient network error retries on the next call (the browse offline
+ * page's Retry button re-runs loadManifest).
+ */
+const _manifestCache = new Map<string, Promise<Manifest>>();
+
+/** Drop the memoized fetches. Exported for tests. */
+export function resetManifestCache(): void {
+  _manifestCache.clear();
+}
+
+/**
  * Load a manifest JSON file.
+ *
+ * Memoized per resolved URL for the page lifetime: concurrent and sequential
+ * callers on the same page all share the first fetch (or its result).
  *
  * @param url Manifest URL. Defaults to the media base (see `./media-base`) —
  *            i.e. `./manifest.json` for same-origin deployments.
  * @throws If the manifest cannot be fetched or its version is unsupported.
  */
 export async function loadManifest(url?: string): Promise<Manifest> {
-  if (url === undefined) {
-    const base = mediaBase();
-    if (base) {
-      // Media lives on another origin (static host + object store): the
-      // manifest comes from there, never from the bundled public/ copy.
-      url = `${base}/manifest.json`;
-    } else {
-      // When served from a subdirectory (e.g., /player/), resolve manifest from
-      // the server root so the farm's /manifest.json endpoint is always found.
-      const fromRoot = new URL("/manifest.json", window.location.origin);
-      // If we're at /player/something, use root; otherwise use relative.
-      const isSubdir = window.location.pathname.startsWith("/player");
-      url = isSubdir ? fromRoot.href : "./manifest.json";
+  const resolved = resolveManifestUrl(url);
+  const cached = _manifestCache.get(resolved);
+  if (cached) return cached;
+
+  const pending = fetchManifest(resolved);
+  // Store the promise BEFORE awaiting so a second concurrent call shares
+  // this in-flight fetch instead of starting its own.
+  _manifestCache.set(resolved, pending);
+  return pending;
+}
+
+/** Fetch + parse + validate a manifest, evicting the cache entry on failure
+ *  so the next call retries. */
+async function fetchManifest(resolved: string): Promise<Manifest> {
+  try {
+    const resp = await fetch(resolved, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
+    if (!resp.ok) {
+      throw new Error(`Failed to load manifest: HTTP ${resp.status}`);
     }
-  }
-  const resp = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
-  if (!resp.ok) {
-    throw new Error(`Failed to load manifest: HTTP ${resp.status}`);
-  }
 
-  const data = (await resp.json()) as Partial<Manifest>;
+    const data = (await resp.json()) as Partial<Manifest>;
 
-  if (data.version !== MANIFEST_VERSION) {
-    throw new Error(
-      `Unsupported manifest version: ${data.version}. Expected ${MANIFEST_VERSION}.`
-    );
-  }
+    if (data.version !== MANIFEST_VERSION) {
+      throw new Error(
+        `Unsupported manifest version: ${data.version}. Expected ${MANIFEST_VERSION}.`
+      );
+    }
 
-  if (!Array.isArray(data.entries)) {
-    throw new Error("Manifest is missing the 'entries' array.");
-  }
+    if (!Array.isArray(data.entries)) {
+      throw new Error("Manifest is missing the 'entries' array.");
+    }
 
-  const manifestUrl = new URL(url, window.location.href).href;
-  const base = data.baseUrl
-    ? new URL(data.baseUrl, manifestUrl).href
-    : manifestUrl;
+    const manifestUrl = new URL(resolved, window.location.href).href;
+    const base = data.baseUrl
+      ? new URL(data.baseUrl, manifestUrl).href
+      : manifestUrl;
 
-  /** Strip the origin for same-origin URLs so hash parameters stay clean. */
-  function toRelative(url: string): string {
-    try {
-      const parsed = new URL(url);
-      if (parsed.origin === window.location.origin) {
-        return parsed.pathname + parsed.search + parsed.hash;
+    /** Strip the origin for same-origin URLs so hash parameters stay clean. */
+    function toRelative(url: string): string {
+      try {
+        const parsed = new URL(url);
+        if (parsed.origin === window.location.origin) {
+          return parsed.pathname + parsed.search + parsed.hash;
+        }
+      } catch { /* keep as-is */ }
+      return url;
+    }
+
+    const entries = data.entries.map((entry, idx) => {
+      if (!entry || typeof entry.url !== "string" || typeof entry.title !== "string") {
+        throw new Error(`Manifest entry ${idx} is missing required fields (url, title).`);
       }
-    } catch { /* keep as-is */ }
-    return url;
-  }
+      return {
+        ...entry,
+        url: toRelative(new URL(entry.url, base).href),
+        thumbnail: entry.thumbnail ? toRelative(new URL(entry.thumbnail, base).href) : undefined,
+      };
+    });
 
-  const entries = data.entries.map((entry, idx) => {
-    if (!entry || typeof entry.url !== "string" || typeof entry.title !== "string") {
-      throw new Error(`Manifest entry ${idx} is missing required fields (url, title).`);
-    }
-    return {
-      ...entry,
-      url: toRelative(new URL(entry.url, base).href),
-      thumbnail: entry.thumbnail ? toRelative(new URL(entry.thumbnail, base).href) : undefined,
+    // Propagate title/description so browse.ts applyHeader() can override the
+    // styled h1 logo / tagline when a fork supplies them (manifest.schema.json
+    // documents them as "Optional title/description shown on the browse landing
+    // page"). Previously these were dropped here, making the override impossible.
+    const manifest: Manifest = {
+      version: MANIFEST_VERSION,
+      baseUrl: base,
+      entries,
+      title: data.title,
+      description: data.description,
     };
-  });
-
-  // Propagate title/description so browse.ts applyHeader() can override the
-  // styled h1 logo / tagline when a fork supplies them (manifest.schema.json
-  // documents them as "Optional title/description shown on the browse landing
-  // page"). Previously these were dropped here, making the override impossible.
-  return {
-    version: MANIFEST_VERSION,
-    baseUrl: base,
-    entries,
-    title: data.title,
-    description: data.description,
-  };
+    return manifest;
+  } catch (err) {
+    // Failures must not stick — the next call retries (browse's offline
+    // page Retry button depends on this).
+    _manifestCache.delete(resolved);
+    throw err;
+  }
 }
