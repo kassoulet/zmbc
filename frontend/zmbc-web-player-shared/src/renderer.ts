@@ -127,7 +127,8 @@ export class Renderer {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-    // Texcoord buffer (only used by main program)
+    // Texcoord buffer — used by mainProgram and the direct scaling draw
+    // (both NEAREST_VERTEX variants forward a_tex into the v_uv varying).
     const texBuf = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, texBuf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
@@ -257,9 +258,15 @@ export class Renderer {
       if (scale < 1) scale = 1;
       return { w: this.videoW * scale, h: this.videoH * scale };
     }
-    // Fill modes use the whole viewport area — no 0.75 cap.
-    const maxH = parent ? parent.clientHeight : 0;
-    const scale = Math.min(maxW / this.videoW, maxH / this.videoH);
+    // Fill modes use the whole viewport area — no 0.75 cap. As defense in
+    // depth, never size beyond the window itself: a content-driven parent
+    // (flex column with no definite height) would otherwise feed the canvas
+    // size back into `clientHeight` and grow unboundedly on every draw.
+    const maxH = parent
+      ? Math.min(parent.clientHeight, window.innerHeight)
+      : window.innerHeight;
+    const maxWCapped = Math.min(maxW, window.innerWidth);
+    const scale = Math.min(maxWCapped / this.videoW, maxH / this.videoH);
     if (!Number.isFinite(scale) || scale <= 0) {
       return { w: this.videoW, h: this.videoH };
     }

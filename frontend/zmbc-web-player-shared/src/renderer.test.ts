@@ -152,9 +152,11 @@ describe("Renderer", () => {
     // Default parent: 1920×1080 viewport
     stubParent(canvas, 1920, 1080);
 
-    // jsdom default innerHeight is 768; override to a known value so
-    // resize() math is deterministic: 1080 × 0.75 = 810 > 768 × 0.75 = 576
-    // We'll just rely on parent.clientHeight for the main cases.
+    // jsdom defaults (1024×768) are smaller than the mocked parent; the
+    // renderer caps fill-mode sizes at the window as defense-in-depth, so
+    // stub BOTH dimensions to match the 1920×1080 parent (as in a real
+    // layout, where a parent element can never exceed the window).
+    vi.stubGlobal("innerWidth", 1920);
     vi.stubGlobal("innerHeight", 1080);
   });
 
@@ -223,6 +225,21 @@ describe("Renderer", () => {
     // min(640/320, 480/240) = 2 → 640×480.
     expect(canvas.width).toBe(640);
     expect(canvas.height).toBe(480);
+  });
+
+  it("fill modes are capped by the window when the parent exceeds it", () => {
+    // Defense in depth against a content-driven parent: a parent whose
+    // client size is larger than the window must never grow the canvas
+    // beyond the viewport (that was the feedback-loop bug).
+    vi.stubGlobal("innerWidth", 800);
+    vi.stubGlobal("innerHeight", 600);
+    stubParent(canvas, 1920, 1080); // parent larger than the window
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "subpixel";
+    renderer.setViewport(320, 240);
+    // min(min(1920,800)/320, min(1080,600)/240) = min(2.5, 2.5) = 2.5 → 800×600.
+    expect(canvas.width).toBe(800);
+    expect(canvas.height).toBe(600);
   });
 
   it("scaling draw uploads the size uniforms and uses the scaling program", () => {

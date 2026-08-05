@@ -971,7 +971,13 @@ html.colour-rainbow {
 .watch {
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  /* Definite height (not min-height): the viewport flex item then gets a
+     fixed, content-independent `clientHeight`, so the canvas fit math in
+     Renderer._fitSize can't feed back into the layout (canvas → parent
+     grows → next draw sizes the canvas even bigger → runaway overflow that
+     pushed the controls off-screen in the fill scaling modes). */
+  height: 100vh;
+  min-height: 0;
 }
 
 .watch-header {
@@ -1015,12 +1021,15 @@ html.colour-rainbow {
 
 .viewport {
   flex: 1;
+  min-height: 0; /* let the flex item shrink below its content height */
   display: flex;
   align-items: center;
   justify-content: center;
   background: #000000;
   padding: 16px;
-  overflow: auto;
+  /* Hidden (not auto): with a definite parent height the canvas fits the
+     viewport exactly; `auto` would flash a 1px scrollbar on rounding. */
+  overflow: hidden;
 }
 
 .viewport canvas {

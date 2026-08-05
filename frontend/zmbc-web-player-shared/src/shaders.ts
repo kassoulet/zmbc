@@ -2,24 +2,29 @@
  * WebGL fragment shaders for the ZMBC player.
  */
 
-/** Nearest-neighbor texture sampling — no interpolation, pure pixel edges. */
+/** Nearest-neighbor texture sampling — no interpolation, pure pixel edges.
+ *  Forwards the texcoord attribute into `v_uv`, the varying every fragment
+ *  shader in this module reads (CRT, scaling, and nearest alike). The
+ *  renderer also pairs this vertex with the scaling fragment shaders for
+ *  the direct (no-CRT) scaling draw — the varying name MUST stay `v_uv`
+ *  or the program fails to link (GLSL ES 3.00 interface matching). */
 export const NEAREST_VERTEX = `#version 300 es
 in vec2 a_pos;
 in vec2 a_tex;
-out vec2 v_tex;
+out vec2 v_uv;
 void main() {
   gl_Position = vec4(a_pos, 0.0, 1.0);
-  v_tex = a_tex;
+  v_uv = a_tex;
 }
 `;
 
 export const NEAREST_FRAGMENT = `#version 300 es
 precision highp float;
-in vec2 v_tex;
+in vec2 v_uv;
 out vec4 outColor;
 uniform sampler2D u_texture;
 void main() {
-  outColor = texture(u_texture, v_tex);
+  outColor = texture(u_texture, v_uv);
 }
 `;
 

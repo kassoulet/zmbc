@@ -1,16 +1,27 @@
 /* Simple player styles (self-contained, uses IDs unique to #app.simple-player). */
 
-
-
-
+/* Definite full-height column so #viewport gets a fixed, content-independent
+   height — otherwise the canvas fit math in Renderer._fitSize feeds back into
+   the layout (canvas → parent grows → next draw sizes the canvas even bigger)
+   and the fill scaling modes overflow the window and push #controls off-screen.
+   Inside the landing-page iframe the 100vh resolves to the iframe's own height. */
+#app.simple-player {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
 
 #viewport {
+  flex: 1;
+  min-height: 0;             /* shrink below content so #controls stay visible */
   width: 100%;
   display: flex;
   justify-content: center;
+  align-items: center;
   background: #000;          /* pitch-black canvas backdrop regardless of theme */
   image-rendering: pixelated;
   position: relative;
+  overflow: hidden;
 }
 
   #app.simple-player canvas {
