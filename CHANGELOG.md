@@ -43,6 +43,18 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   service. Verified: FLAC→Opus and Opus→Opus re-encodes pass
   `zmbc-inspect validate`; encoder test suite green.
 
+- **Catalog manifest memoized per page load (2026-08-05):** `loadManifest`
+  caches the in-flight fetch keyed by the resolved manifest URL, so the
+  watch page's back-to-back calls (`_loadSidecar` + `_loadServerThumbgrid`)
+  and browse→watch navigation share ONE catalog fetch per page. Failures
+  are deliberately not cached, so a transient network error retries (the
+  browse offline page's Retry button still re-runs `loadManifest`).
+  **Operational note:** the manifest is cached for the page lifetime —
+  catalog edits (new uploads, visibility/thumbnail changes, removals) only
+  appear after a full page reload, not on route changes within the same
+  page session. +3 tests (sequential memoization, concurrent dedup,
+  failure retry).
+
 - **Web-player viewport scaling modes (commit `1c4e80b`, 2026-08-05):**
   the player (watch page + simple player) offers three
   fill-the-viewport scaling modes, persisted in user preferences:
