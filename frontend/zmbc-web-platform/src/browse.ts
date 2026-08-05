@@ -8,7 +8,7 @@
  */
 
 import { navigate } from "./router";
-import { loadManifest, entryPlatforms, entryGroups, type ManifestEntry } from "./manifest";
+import { loadManifest, entryPlatforms, entryGroups, entryId, type ManifestEntry } from "./manifest";
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
 import { isStudioEnabled, isUploadEnabled } from "./features";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
@@ -477,7 +477,7 @@ function renderFeaturedSection(
     const ratingHtml = entry.popularity
       ? `<span class="featured-rating">★ ${entry.popularity.toFixed(1)}</span>`
       : "";
-    return `<div class="featured-slide" data-url="${escapeHtml(entry.url)}" data-index="${idx}" role="button" tabindex="0">
+    return `<div class="featured-slide" data-id="${escapeHtml(entryId(entry))}" data-index="${idx}" role="button" tabindex="0">
       <div class="featured-slide-bg" style="${thumbStyle}"></div>
       <div class="featured-slide-overlay">
         <div class="featured-slide-content">
@@ -532,17 +532,17 @@ function renderFeaturedSection(
     dots.forEach((d, i) => d.classList.toggle("active", i === currentIndex));
   }
 
-  // Click slide to watch.
+  // Click slide to watch — routed by the stable video id.
   slides.forEach((slide) => {
-    const url = (slide as HTMLElement).dataset.url;
+    const id = (slide as HTMLElement).dataset.id;
     slide.addEventListener("click", () => {
-      if (url) navigate(`/watch?url=${encodeURIComponent(url)}`);
+      if (id) navigate(`/watch?id=${encodeURIComponent(id)}`);
     });
     slide.addEventListener("keydown", (e: Event) => {
       const ke = e as KeyboardEvent;
       if (ke.key === "Enter" || ke.key === " ") {
         ke.preventDefault();
-        if (url) navigate(`/watch?url=${encodeURIComponent(url)}`);
+        if (id) navigate(`/watch?id=${encodeURIComponent(id)}`);
       }
     });
   });
@@ -969,7 +969,7 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
     editBtn.textContent = "✏️";
     editBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      navigate(`/studio?url=${encodeURIComponent(entry.url)}`);
+      navigate(`/studio?id=${encodeURIComponent(entryId(entry))}`);
     });
     card.appendChild(editBtn);
   }
@@ -984,7 +984,7 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
     setupThumbgridCard(card, imgEl, entry.thumbnail, entry);
   }
 
-  const open = () => navigate(`/watch?url=${encodeURIComponent(entry.url)}`);
+  const open = () => navigate(`/watch?id=${encodeURIComponent(entryId(entry))}`);
   bindCardClick(card, open);
   return card;
 }

@@ -11,7 +11,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
-import { loadManifest, resetManifestCache, entryPlatforms, entryGroups } from "../src/manifest";
+import { loadManifest, resetManifestCache, entryPlatforms, entryGroups, entryId, titleSlug, loadEntryById } from "../src/manifest";
 
 // ── fetch stub ───────────────────────────────────────────────────────
 
@@ -201,6 +201,68 @@ describe("entryPlatforms", () => {
 
   it("ignores an empty platforms array and uses platform instead", () => {
     expect(entryPlatforms({ url: "d.zmbc", title: "D", platforms: [], platform: "DOS" })).toEqual(["DOS"]);
+  });
+});
+
+describe("titleSlug", () => {
+  it("lowercases and collapses runs of non-alphanumerics to dashes", () => {
+    expect(titleSlug("  Astral_Blur 2: The  Return!  ")).toBe("astral-blur-2-the-return");
+  });
+
+  it("caps at 48 chars and falls back to 'video' for empty slugs", () => {
+    expect(titleSlug("x".repeat(100))).toHaveLength(48);
+    expect(titleSlug("!!!")).toBe("video");
+  });
+});
+
+describe("entryId", () => {
+  it("returns the persisted id when present", () => {
+    expect(entryId({ url: "a.zmbc", title: "A", id: "my-vid-ab12" })).toBe("my-vid-ab12");
+  });
+
+  it("derives a deterministic slug+hash id for entries without one", () => {
+    const entry = { url: "lowres-stream/astral_001.zmbc", title: "Astral Blur" };
+    expect(entryId(entry)).toMatch(/^astral-blur-[0-9a-f]{4}$/);
+    // Deterministic: the same entry always yields the same id.
+    expect(entryId(entry)).toBe(entryId({ ...entry }));
+  });
+
+  it("matches the backend make_media_id for the same title+url", () => {
+    // Reference value computed with the Python FNV-1a algorithm shared by
+    // zmbc-s3-presign, zmbc-encode-farm and catalog-sync.
+    expect(entryId({ url: "lowres-stream/astral_001.zmbc", title: "Astral Blur" })).toBe(
+      "astral-blur-d6fe",
+    );
+  });
+
+  it("produces distinct ids for distinct urls with the same title", () => {
+    const a = entryId({ url: "lowres-stream/a.zmbc", title: "Demo" });
+    const b = entryId({ url: "lowres-stream/b.zmbc", title: "Demo" });
+    expect(a).not.toBe(b);
+    expect(a).toMatch(/^demo-[0-9a-f]{4}$/);
+    expect(b).toMatch(/^demo-[0-9a-f]{4}$/);
+  });
+});
+
+describe("loadEntryById", () => {
+  it("finds an entry by its persisted id", async () => {
+    stubFetch({ version: 1, entries: [{ url: "https://media.example.org/a.zmbc", title: "A", id: "vid-a" }] });
+    const entry = await loadEntryById("vid-a");
+    expect(entry?.url).toBe("https://media.example.org/a.zmbc");
+  });
+
+  it("finds an entry via the deterministic fallback id (legacy manifest)", async () => {
+    // Absolute URL: the loader keeps cross-origin URLs unchanged, so the
+    // fallback id derives from the same url the lookup is computed against.
+    const entry = { url: "https://media.example.org/lowres-stream/demo.zmbc", title: "My Demo" };
+    stubFetch({ version: 1, entries: [entry] });
+    const found = await loadEntryById(entryId(entry));
+    expect(found?.title).toBe("My Demo");
+  });
+
+  it("returns undefined for an unknown id", async () => {
+    stubFetch({ version: 1, entries: [{ url: "a.zmbc", title: "A", id: "vid-a" }] });
+    expect(await loadEntryById("nope-0000")).toBeUndefined();
   });
 });
 

@@ -28,6 +28,7 @@ Usage:
 import os
 import asyncio
 import json as json_lib
+import re
 import struct
 import subprocess
 import tempfile
@@ -417,6 +418,35 @@ def _check_manifest_key_alignment() -> None:
 _check_manifest_key_alignment()
 
 
+# ── Stable video ids (title slug + short hash) ────────────────────────────
+# Every catalog entry gets a stable `id` — `"<title-slug>-<4-hex>"` — used
+# as the web player's `#/watch?id=...` route key so links survive file
+# renames. The algorithm is shared with the web player (`entryId()` in
+# manifest.ts), the encode farm, and catalog-sync: FNV-1a 32-bit over the
+# object key / url (low 16 bits) for uniqueness, plus a slug of the title
+# for readability. Deterministic per (title, url), so regenerating a
+# manifest keeps ids stable — and a writer that preserves existing entries
+# keeps their ids across title edits.
+
+
+def slugify_title(text: str, max_len: int = 48) -> str:
+    """Deterministic URL slug for a video title: lowercase, runs of non
+    alphanumerics collapsed to `-`, trimmed, capped at `max_len`. Mirrors
+    the web player's `titleSlug()`."""
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    slug = slug[:max_len].rstrip("-")
+    return slug or "video"
+
+
+def make_media_id(title: str, url: str) -> str:
+    """`<title-slug>-<4-hex>` unique video id for a manifest entry."""
+    h = 0x811C9DC5
+    for b in url.encode("utf-8"):
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return f"{slugify_title(title)}-{h & 0xFFFF:04x}"
+
+
 def parse_zmbc_header_from_bytes(data: bytes) -> dict | None:
     """Parse ZMBC header info from raw bytes (in-memory, no subprocess).
 
@@ -506,13 +536,17 @@ async def update_manifest_in_s3(
             entry["thumbnail"] = thumbgrid_key
 
         # 4. Upsert: replace existing entry with the same url, or append.
+        #    Preserve the entry's stable id across re-uploads (a title edit
+        #    must not break `#/watch?id=` links); assign one for new videos.
         found = False
         for i, existing in enumerate(entries):
             if existing.get("url") == object_key:
+                entry["id"] = existing.get("id") or make_media_id(title, object_key)
                 entries[i] = entry
                 found = True
                 break
         if not found:
+            entry["id"] = make_media_id(title, object_key)
             entries.append(entry)
 
         manifest["entries"] = entries

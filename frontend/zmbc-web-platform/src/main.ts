@@ -3,11 +3,13 @@
  *
  * The app uses a tiny hash router. The default route renders the browse
  * grid from `manifest.json`; `#/watch?url=...` opens the player for a
- * single capture.
+ * single capture. `#/watch?id=...` (or `#/studio?id=...`) opens by the
+ * entry's stable video id, resolving through the catalog manifest.
  */
 
 import "./style.css";
 import { router, navigate } from "./router";
+import { loadEntryById } from "./manifest";
 import { renderBrowse } from "./browse";
 import { renderWatch } from "./watch";
 import { renderEncode } from "./encode";
@@ -146,12 +148,34 @@ router.onRoute((path, query) => {
   root.className = "";
   if (path === "/watch") {
     const url = query.get("url");
-    if (!url) {
+    const id = query.get("id");
+    if (!url && !id) {
       renderBrowse(root);
       return;
     }
     root.classList.add("watch");
-    renderWatch(root, url);
+    if (url) {
+      renderWatch(root, url);
+    } else {
+      // Route by stable video id: resolve through the catalog manifest.
+      loadEntryById(id!)
+        .then((entry) => {
+          if (!root.classList.contains("watch")) return; // route changed meanwhile
+          if (entry) {
+            renderWatch(root, entry.url);
+          } else {
+            root.innerHTML = "";
+            root.className = "";
+            renderBrowse(root);
+          }
+        })
+        .catch(() => {
+          if (!root.classList.contains("watch")) return;
+          root.innerHTML = "";
+          root.className = "";
+          renderBrowse(root);
+        });
+    }
   } else if (path === "/encode") {
     root.classList.add("encode-page");
     renderEncode(root).catch((e) => {
@@ -164,14 +188,38 @@ router.onRoute((path, query) => {
       return;
     }
     const url = query.get("url");
-    if (!url) {
+    const id = query.get("id");
+    if (!url && !id) {
       renderBrowse(root);
       return;
     }
     root.classList.add("studio-page");
-    renderStudio(root, url).catch((e) => {
-      root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${e.message}</div></div>`;
-    });
+    if (url) {
+      renderStudio(root, url).catch((e) => {
+        root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${e.message}</div></div>`;
+      });
+    } else {
+      // Route by stable video id: resolve through the catalog manifest.
+      loadEntryById(id!)
+        .then((entry) => {
+          if (!root.classList.contains("studio-page")) return;
+          if (entry) {
+            renderStudio(root, entry.url).catch((e) => {
+              root.innerHTML = `<div class="studio-page"><div class="studio-status error">Error: ${e.message}</div></div>`;
+            });
+          } else {
+            root.innerHTML = "";
+            root.className = "";
+            renderBrowse(root);
+          }
+        })
+        .catch(() => {
+          if (!root.classList.contains("studio-page")) return;
+          root.innerHTML = "";
+          root.className = "";
+          renderBrowse(root);
+        });
+    }
   } else if (path === "/upload") {
     if (!isUploadEnabled()) {
       root.classList.add("browse");

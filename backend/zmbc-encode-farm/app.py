@@ -26,6 +26,34 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 
+# ── Stable video ids (title slug + short hash) ─────────────────────────────
+# Every catalog entry gets a stable `id` — `"<title-slug>-<4-hex>"` — used
+# as the web player's `#/watch?id=...` route key so links survive file
+# renames. The algorithm is shared with the web player (`entryId()` in
+# manifest.ts), zmbc-s3-presign, and catalog-sync: FNV-1a 32-bit over the
+# url (low 16 bits) for uniqueness, plus a slug of the title for
+# readability. Deterministic per (title, url), so the stateless
+# /manifest.json rebuild keeps ids stable across regenerations.
+
+
+def slugify_title(text: str, max_len: int = 48) -> str:
+    """Deterministic URL slug for a video title: lowercase, runs of non
+    alphanumerics collapsed to `-`, trimmed, capped at `max_len`. Mirrors
+    the web player's `titleSlug()`."""
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    slug = slug[:max_len].rstrip("-")
+    return slug or "video"
+
+
+def make_media_id(title: str, url: str) -> str:
+    """`<title-slug>-<4-hex>` unique video id for a manifest entry."""
+    h = 0x811C9DC5
+    for b in url.encode("utf-8"):
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return f"{slugify_title(title)}-{h & 0xFFFF:04x}"
+
+
 DEFAULT_CONFIG = {
     "scan_interval": 10,
     "mkv_enabled": True,
@@ -541,6 +569,9 @@ class AppState:
         entry: dict = {
             "url": url,
             "title": title,
+            # Stable id for the `#/watch?id=` route key. Deterministic from
+            # the (final) title + url so a rebuild keeps ids stable.
+            "id": make_media_id(title, url),
             "tags": [],
             "width": header_info.get("width"),
             "height": header_info.get("height"),
@@ -2751,6 +2782,11 @@ def create_app(state: AppState, config: dict) -> FastAPI:
                     entry["compo"] = pouet_meta["compo"]
                 if pouet_meta.get("ranked") is not None:
                     entry["ranked"] = pouet_meta["ranked"]
+
+            # Stable id for the `#/watch?id=` route key, derived from the
+            # FINAL title (pouet overrides applied above) so a later metadata
+            # confirmation doesn't churn the id.
+            entry["id"] = make_media_id(entry.get("title") or title, url)
 
             # Look for a thumbnail: try lowres-stream directory first, then youtube-upload
             thumb_rel = state._find_thumbnail(f)

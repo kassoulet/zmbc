@@ -42,6 +42,11 @@ export const MANIFEST_VERSION = 1;
 export interface ManifestEntry {
   /** Direct URL (or relative path) to the .zmbc file. */
   url: string;
+  /** Stable unique video id: `"<title-slug>-<4-hex-hash>"`. Assigned once
+   *  by the catalog writers and preserved across regenerations, so links
+   *  (`#/watch?id=...`) survive file renames. When absent (legacy or
+   *  locally-built manifests) `entryId()` derives a deterministic id. */
+  id?: string;
   /** Display title. */
   title: string;
   /** Optional short description. */
@@ -127,6 +132,56 @@ export function entryGroups(entry: ManifestEntry): string[] {
     .map((g) => g.trim());
   if (groups.length > 0) return groups;
   return entry.group && entry.group.trim().length > 0 ? [entry.group.trim()] : [];
+}
+
+/**
+ * Deterministic URL slug for a video title: lowercase, runs of non
+ * alphanumerics collapsed to `-`, trimmed, capped at 48 chars. The Python
+ * catalog writers (zmbc-s3-presign, zmbc-encode-farm, catalog-sync) share
+ * this exact algorithm so the browser fallback produces the same id the
+ * backends assign.
+ */
+export function titleSlug(title: string, maxLen = 48): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug.slice(0, maxLen).replace(/-+$/g, "") || "video";
+}
+
+/** FNV-1a 32-bit over the UTF-8 bytes; low 16 bits as 4 lowercase hex. */
+function fnv1a16(input: string): string {
+  let h = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(input)) {
+    h ^= byte;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return (h & 0xffff).toString(16).padStart(4, "0");
+}
+
+/**
+ * Stable id for an entry: the persisted `id` when the catalog carries one,
+ * otherwise a deterministic derivation `"<slug>-<4hex>"` from the title
+ * and url. Deterministic means legacy manifests (and locally-built ones
+ * like the landing demo) still produce stable, shareable ids.
+ */
+export function entryId(entry: ManifestEntry): string {
+  if (entry.id && entry.id.trim().length > 0) return entry.id;
+  return `${titleSlug(entry.title)}-${fnv1a16(entry.url)}`;
+}
+
+/**
+ * Find a catalog entry by its video id, loading the (memoized) manifest.
+ * Matches the persisted `id` or the deterministic `entryId()` derivation,
+ * so `#/watch?id=` resolves even against legacy manifests without ids.
+ *
+ * @throws If the manifest cannot be fetched (same as `loadManifest`).
+ */
+export async function loadEntryById(
+  id: string,
+): Promise<ManifestEntry | undefined> {
+  const manifest = await loadManifest();
+  return manifest.entries.find((e) => entryId(e) === id);
 }
 
 /**
