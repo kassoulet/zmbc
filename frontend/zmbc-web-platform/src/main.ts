@@ -42,6 +42,15 @@ const SIMPLE_PLAYER_HTML = `
       <input type="range" id="scrubber" min="0" max="100" value="0" />
       <span id="frame-info">Frame 0 / 0</span>
       <span id="res-info"></span>
+      <!-- Prominent scale-method selector in the transport row (moved out
+           of the load section below): how the low-res frame is upscaled
+           to fill the viewport. -->
+      <div class="scale-method" title="How the low-res frame is upscaled to the viewport">
+        <label for="sel-scale" class="scale-method-label">Scale method</label>
+        <select id="sel-scale" class="control-select">
+          ${SCALING_MODES.map((m) => `<option value="${m}">${scalingModeLabel(m)}</option>`).join("")}
+        </select>
+      </div>
     </div>
     <div id="status">
       <span id="status-text">Drop a .zmbc file or load via URL</span>
@@ -62,10 +71,6 @@ const SIMPLE_PLAYER_HTML = `
         <option value="aperture-grille">Aperture Grille</option>
         <option value="phosphor-rgb">Phosphor RGB</option>
       </select>` : ""}
-      <label class="crt-label" for="sel-scale">Scale:</label>
-      <select id="sel-scale">
-        ${SCALING_MODES.map((m) => `<option value="${m}">${scalingModeLabel(m)}</option>`).join("")}
-      </select>
     </div>
   </div>
   <div id="playlist">

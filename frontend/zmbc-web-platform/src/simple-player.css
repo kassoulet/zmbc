@@ -30,6 +30,9 @@
   align-items: center;
   gap: 8px;
   margin-bottom: 6px;
+  /* The prominent scale-method cluster moved into the transport row can
+     overflow narrow viewports — let the row wrap instead of clipping. */
+  flex-wrap: wrap;
 }
 
   #app.simple-player button {

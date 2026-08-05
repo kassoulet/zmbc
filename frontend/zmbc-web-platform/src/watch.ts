@@ -61,6 +61,15 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <button id="play" class="control-btn" title="Play/Pause (Space)" aria-label="Play video">▶ Play</button>
         <button id="prev" class="control-btn" title="Previous frame (Left Arrow)" aria-label="Previous frame">◀</button>
         <button id="next" class="control-btn" title="Next frame (Right Arrow)" aria-label="Next frame">▶</button>
+        <!-- Prominent scale-method selector: how the low-res frame is
+             upscaled to fill the viewport (the shader modes). Framed and
+             labelled so it reads at a glance in the transport row. -->
+        <div class="scale-method" title="How the low-res frame is upscaled to the viewport">
+          <label for="scale" class="scale-method-label">Scale method</label>
+          <select id="scale" class="control-select">
+            ${SCALING_MODES.map((m) => `<option value="${m}">${scalingModeLabel(m)}</option>`).join("")}
+          </select>
+        </div>
         <div class="scrubber-wrapper" id="scrubber-wrapper">
           <input type="range" id="scrubber" min="0" max="0" value="0" class="scrubber">
           <div class="scrubber-preview" id="scrubber-preview" style="display:none">
@@ -82,10 +91,6 @@ export function renderWatch(container: HTMLElement, url: string): void {
           <option value="aperture-grille">Aperture Grille</option>
           <option value="phosphor-rgb">Phosphor RGB</option>
         </select>` : ""}
-        <label for="scale" class="scale-label" title="How the low-res frame is scaled to the viewport">Scale</label>
-        <select id="scale" class="control-select" title="Scaling mode">
-          ${SCALING_MODES.map((m) => `<option value="${m}">${scalingModeLabel(m)}</option>`).join("")}
-        </select>
       </div>
       <div class="kbd-hints">
         <span>Space: Play/Pause</span>

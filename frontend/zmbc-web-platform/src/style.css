@@ -1166,12 +1166,38 @@ html.colour-rainbow {
   outline-offset: 2px;
 }
 
-/* ── Scaling-mode selector label (watch page) ─────────────────────── */
+/* ── Scale-method selector (prominent, framed cluster) ──────────────── */
 
-.scale-label {
+.scale-method {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease;
+}
+
+.scale-method:hover {
+  border-color: var(--accent);
+}
+
+.scale-method-label {
   font-size: 11px;
-  color: var(--text-dim, #888);
-  margin-right: -4px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--text-bright, #eee);
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
+}
+
+.scale-method .control-select {
+  padding: 4px 8px;
+  border-radius: 4px;
 }
 
 /* ── Volume slider ─────────────────────────────────────────────────── */
