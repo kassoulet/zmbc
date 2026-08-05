@@ -6,7 +6,8 @@ import "./simple-player.css";
 import { setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { Renderer } from "zmbc-web-player-shared/renderer";
-import { CRTPreset } from "zmbc-web-player-shared/shaders";
+import { CRTPreset, ScalingMode } from "zmbc-web-player-shared/shaders";
+import { getPlayerScaling, savePlayerScaling } from "zmbc-web-player-shared/user-preferences";
 import { AudioPlayer } from "zmbc-web-player-shared/audio";
 import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
 import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay";
@@ -121,6 +122,7 @@ export class Player {
   private urlInput: HTMLInputElement;
   private btnLoadUrl: HTMLButtonElement;
   private selCrt: HTMLSelectElement | null;
+  private selScale: HTMLSelectElement | null;
   private playlistEl: HTMLElement;
   private btnClearPlaylist: HTMLButtonElement;
   private btnExportPng: HTMLButtonElement;
@@ -170,6 +172,10 @@ export class Player {
     this.selCrt = isCrtEnabled()
       ? (document.getElementById("sel-crt") as HTMLSelectElement | null)
       : null;
+    this.selScale = document.getElementById("sel-scale") as HTMLSelectElement | null;
+    // Restore the persisted scaling mode (the canvas re-fits on resize).
+    this.renderer.scalingMode = getPlayerScaling() as ScalingMode;
+    if (this.selScale) this.selScale.value = this.renderer.scalingMode;
     this.playlistEl = document.getElementById("playlist-items") as HTMLElement;
     this.btnClearPlaylist = document.getElementById("btn-clear-playlist") as HTMLButtonElement;
     this.btnExportPng = document.getElementById("btn-export-png") as HTMLButtonElement;
@@ -270,6 +276,19 @@ export class Player {
     if (this.selCrt) {
       this.selCrt.addEventListener("change", () => {
         this.renderer.crtPreset = this.selCrt!.value as CRTPreset;
+        this.showFrame(this.currentFrame);
+      });
+    }
+
+    // Scaling mode selector — re-fits the canvas and redraws the current
+    // frame with the new shader, then persists the choice.
+    if (this.selScale) {
+      this.selScale.addEventListener("change", () => {
+        const mode = this.selScale!.value as ScalingMode;
+        if (mode === this.renderer.scalingMode) return;
+        this.renderer.scalingMode = mode;
+        savePlayerScaling(mode);
+        this.renderer.resize();
         this.showFrame(this.currentFrame);
       });
     }

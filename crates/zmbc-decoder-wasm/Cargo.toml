@@ -21,6 +21,9 @@ opus-decoder = "0.1.1"
 [dev-dependencies]
 flate2 = "1"
 wasm-bindgen-test = "0.3"
+# Pure-Rust Opus ENCODER, used only by tests to synthesise raw §6.35
+# packet payloads (pre_skip + per-frame lengths) for the decoder tests.
+opus = "0.3"
 # zmbc-encoder is the canonical home of the `build_header` factory in
 # `src/header_factory.rs` (REFACTOR.md Task #3 closeout, 2026-07-20).
 # The wasm decoder test fixtures in this crate route through the

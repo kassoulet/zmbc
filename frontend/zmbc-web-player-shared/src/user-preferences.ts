@@ -65,6 +65,29 @@ export interface UserPreferences {
   watchHistory: string[];
   /** Browse page filter/sort preferences. */
   browse: BrowsePreferences;
+  /** Player viewport scaling mode ("padding" | "two-pass" | "subpixel").
+   *  Absent in older persisted data — falls back to the default. */
+  playerScaling?: string;
+}
+
+// ── Player preferences ─────────────────────────────────────────────────
+
+/** Valid viewport scaling modes (mirrors `SCALING_MODES` in shaders.ts;
+ *  kept as a plain list to avoid a shader-module dependency here). */
+const VALID_SCALING_MODES = ["padding", "two-pass", "subpixel"];
+const DEFAULT_SCALING_MODE = "padding";
+
+/** Get the persisted player scaling mode (always a valid mode). */
+export function getPlayerScaling(): string {
+  const v = ensurePrefs().playerScaling;
+  return VALID_SCALING_MODES.includes(v as string) ? (v as string) : DEFAULT_SCALING_MODE;
+}
+
+/** Persist the player scaling mode. Invalid values are ignored. */
+export function savePlayerScaling(mode: string): void {
+  if (!VALID_SCALING_MODES.includes(mode)) return;
+  ensurePrefs().playerScaling = mode;
+  saveToStorage();
 }
 
 // ── In-memory cache ───────────────────────────────────────────────────

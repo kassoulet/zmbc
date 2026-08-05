@@ -1166,6 +1166,14 @@ html.colour-rainbow {
   outline-offset: 2px;
 }
 
+/* ── Scaling-mode selector label (watch page) ─────────────────────── */
+
+.scale-label {
+  font-size: 11px;
+  color: var(--text-dim, #888);
+  margin-right: -4px;
+}
+
 /* ── Volume slider ─────────────────────────────────────────────────── */
 
 .volume-label {

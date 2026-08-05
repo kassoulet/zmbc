@@ -2,11 +2,14 @@
 //!
 //! Encodes a fixture with `--audio-codec opus`, then opens the `.zmbc` via
 //! `SeekableZmbcReader`, walks every GopBlock, and decodes the Opus audio
-//! through the same Ogg page parser + `opus::Decoder` path the player uses.
+//! through the same raw-packet (§6.35) decode path the player and wasm
+//! decoder use — `pre_skip` discarded once from the accumulated decoded
+//! stream, then per-frame R.8 sample counts carved out (Opus is
+//! stream-delayed, so frames bleed across packet boundaries).
 //! Decoded PCM is compared against an ffmpeg source-PCM reference at the
-//! canonical Opus decode rate (48000 Hz): sample counts are verified (decoded
-//! may be slightly longer due to Opus frame padding), and RMS energy is
-//! compared between decoded and source PCM (within 1% for test-tones).
+//! canonical Opus decode rate (48000 Hz): sample counts are verified and
+//! RMS energy is compared between decoded and source PCM (within 1% for
+//! test-tones).
 //!
 //! **Sample rate note:** The `opus` crate's `Decoder::new()` only accepts
 //! 8000/12000/16000/24000/48000 Hz. ffmpeg's libopus auto-resamples the
@@ -238,88 +241,91 @@ fn run_encoder_pack_opus(fixture: &Path, out: &Path, mode: u8, opus_bitrate: u32
     );
 }
 
-// ── Decode Ogg Opus from a GOP payload ──────────────────────────────────
+// ── Decode raw Opus packets from a GOP payload ─────────────────────────
 
-/// Mirror of `decode_ogg_opus` in `zmbc-player/src/audio.rs`.
+/// Mirror of `decode_raw_opus` in `zmbc-player/src/audio.rs`.
 ///
-/// Parses Ogg pages manually from the decompressed payload, skips
-/// OpusHead/OpusTags packets, and decodes remaining audio packets
-/// via the `opus` crate. This is the same decode path the desktop
-/// player uses, tested here in isolation so a regression in the Ogg
-/// parser or the `opus` crate integration surfaces at CI time.
-fn decode_ogg_opus(
-    ogg_data: &[u8],
+/// §6.35 raw format: `packet_lens` holds one packet byte-length per video
+/// frame and `pre_skip` the Opus encoder delay. All packets are decoded
+/// into one stream, the encoder lookahead is discarded once from the
+/// stream, then each frame's exact R.8 sample count is carved out — this
+/// is the same decode path the desktop player and wasm decoder use,
+/// tested here in isolation.
+fn decode_raw_opus(
+    payload: &[u8],
+    pre_skip: usize,
+    packet_lens: &[u16],
+    counts: &[usize],
     sample_rate: u32,
     ch: OpusChannels,
     channels: u8,
 ) -> Result<Vec<i16>, String> {
+    if packet_lens.len() != counts.len() {
+        return Err(format!(
+            "raw Opus packet table length {} != frame count {}",
+            packet_lens.len(),
+            counts.len()
+        ));
+    }
     let mut decoder =
         OpusDecoder::new(sample_rate, ch).map_err(|e| format!("opus decoder init: {e}"))?;
-
     let max_frame_samples = (sample_rate as usize) * 120 / 1000; // 120 ms max Opus frame
     let mut all_pcm: Vec<i16> = Vec::new();
-    let mut pos = 0usize;
-    let mut packet_count = 0usize;
     let mut out_buf = vec![0i16; max_frame_samples * channels as usize];
-
-    while pos + 27 <= ogg_data.len() {
-        if &ogg_data[pos..pos + 4] != b"OggS" {
-            if pos > 0 {
-                break;
-            }
-            pos += 1;
-            continue;
+    // Accumulate the decoded stream, drop the encoder lookahead once, then
+    // carve per-frame R.8 counts. Opus is stream-delayed: frame content
+    // bleeds across packet boundaries, so per-packet trimming would
+    // misalign every frame after the first.
+    let mut stream: Vec<i16> = Vec::new();
+    let mut decoded_counts: Vec<usize> = Vec::with_capacity(packet_lens.len());
+    let mut pos = 0usize;
+    for (i, &len) in packet_lens.iter().enumerate() {
+        let end = pos + len as usize;
+        if end > payload.len() {
+            return Err(format!(
+                "raw Opus packet table overruns payload at frame {i}"
+            ));
         }
-        let page_segments = ogg_data[pos + 26] as usize;
-        let seg_table_start = pos + 27;
-        let data_start = seg_table_start + page_segments;
-        if data_start > ogg_data.len() {
-            break;
+        let packet = &payload[pos..end];
+        pos = end;
+        if packet.is_empty() {
+            // The encoder contract is one non-empty packet per frame (it
+            // writes a minimal silent packet for video-only frames), so a
+            // zero-length packet is a malformed payload — erroring is
+            // safer than silently misaligning the frame carve.
+            return Err(format!(
+                "raw Opus packet table: zero-length packet at frame {i}"
+            ));
         }
-        let mut total_data = 0usize;
-        for i in 0..page_segments {
-            total_data += ogg_data[seg_table_start + i] as usize;
-        }
-        let data_end = data_start + total_data;
-        if data_end > ogg_data.len() {
-            break;
-        }
-        let mut seg_offset = 0usize;
-        let mut pkt_start = data_start;
-        for i in 0..page_segments {
-            let seg_size = ogg_data[seg_table_start + i] as usize;
-            seg_offset += seg_size;
-            if seg_size < 255 || i == page_segments - 1 {
-                let packet = &ogg_data[pkt_start..data_start + seg_offset];
-                pkt_start = data_start + seg_offset;
-                packet_count += 1;
-                // Check packet magic to identify header pages — don't rely on
-                // fixed index (OpusTags may have been stripped per ).
-                if packet.len() >= 8 {
-                    let magic = &packet[..8];
-                    if magic == b"OpusHead" || magic == b"OpusTags" {
-                        continue;
-                    }
-                }
-                if !packet.is_empty() {
-                    match decoder.decode(packet, &mut out_buf, false) {
-                        Ok(n) => {
-                            all_pcm.extend_from_slice(&out_buf[..n * channels as usize]);
-                        }
-                        Err(e) => {
-                            return Err(format!("opus packet {packet_count} decode error: {e}"));
-                        }
-                    }
-                }
-            }
-        }
-        pos = data_end;
+        let decoded = decoder
+            .decode(packet, &mut out_buf, false)
+            .map_err(|e| format!("opus packet {i} decode error: {e}"))?;
+        decoded_counts.push(decoded);
+        stream.extend_from_slice(&out_buf[..decoded * channels as usize]);
     }
-    if packet_count == 0 {
-        return Err("no Ogg pages found in Opus stream".into());
+    if pos != payload.len() {
+        return Err(format!(
+            "raw Opus packet table under-reads payload: {pos} of {} bytes",
+            payload.len()
+        ));
     }
-    if all_pcm.is_empty() {
+    if stream.is_empty() {
         return Err("no Opus audio packets decoded".into());
+    }
+    let drop = pre_skip.saturating_mul(channels as usize).min(stream.len());
+    let stream = &stream[drop..];
+    let mut offset = 0usize;
+    for (&want, &decoded) in counts.iter().zip(decoded_counts.iter()) {
+        let want_ch = want * channels as usize;
+        let avail = stream.len().saturating_sub(offset).min(want_ch);
+        // `offset` may run past `stream.len()` by the last packet (e.g. a
+        // trailing video-only frame decodes fewer samples than pre_skip):
+        // that is not an error, the remainder of the frame is silence.
+        if avail > 0 {
+            all_pcm.extend_from_slice(&stream[offset..offset + avail]);
+        }
+        all_pcm.resize(all_pcm.len() + want_ch - avail, 0);
+        offset = offset.saturating_add(decoded * channels as usize);
     }
     Ok(all_pcm)
 }
@@ -356,14 +362,28 @@ fn extract_source_pcm(fixture: &Path, sample_rate: u32) -> Result<Vec<i16>, Stri
         return Err("ffmpeg pcm extract failed".into());
     }
     let wav_bytes = std::fs::read(&wav_path).map_err(|e| format!("read wav: {e}"))?;
-    // Skip 44-byte WAV header.
-    if wav_bytes.len() < 44 {
-        return Err("WAV file too short".into());
+    // Walk RIFF chunks to find `data` — ffmpeg writes a LIST chunk before
+    // `data` (e.g. INFO tags), so a fixed 44-byte header offset is wrong
+    // and would read chunk metadata as PCM.
+    let mut data: Option<&[u8]> = None;
+    let mut pos = 12usize; // skip "RIFF" + size
+    while pos + 8 <= wav_bytes.len() {
+        let chunk = &wav_bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            wav_bytes[pos + 4],
+            wav_bytes[pos + 5],
+            wav_bytes[pos + 6],
+            wav_bytes[pos + 7],
+        ]) as usize;
+        if chunk == b"data" {
+            data = wav_bytes
+                .get(pos + 8..pos + 8 + size)
+                .map(|d| &d[..d.len() - (d.len() % 2)]);
+            break;
+        }
+        pos += 8 + size + (size % 2); // chunks are word-aligned
     }
-    let data = &wav_bytes[44..];
-    if data.len() % 2 != 0 {
-        return Err("odd WAV data length".into());
-    }
+    let data = data.ok_or_else(|| "WAV has no data chunk".to_string())?;
     let samples: Vec<i16> = data
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]))
@@ -481,6 +501,7 @@ fn e2e_opus_audio_encode_decode_round_trip() {
     let mut gop_count: usize = 0;
     let mut audio_block_count: usize = 0;
     let mut all_decoded: Vec<i16> = Vec::new();
+    let mut gop_start_frame: usize = 0;
 
     while let Some(block) = reader
         .next_frame()
@@ -499,29 +520,56 @@ fn e2e_opus_audio_encode_decode_round_trip() {
                 panic!("GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}")
             });
 
-        // Verify it's an Ogg Opus stream.
-        let magic = &decompressed[..4.min(decompressed.len())];
-        assert!(
-            magic == b"OggS",
-            "GOP {gop_count}: decompressed payload must start with 'OggS'; \
-             got {:02X?}",
-            magic
-        );
+        // §6.35: every Opus GOP must carry the raw packet table
+        // (pre_skip + one packet length per frame).
+        let op = g
+            .opus_packets
+            .as_ref()
+            .unwrap_or_else(|| panic!("GOP {gop_count}: Opus audio without §6.35 packet table"));
+        assert_eq!(op.packet_lens.len(), g.frame_count as usize);
+
+        // Exact R.8 per-frame sample counts at this GOP's absolute start
+        // frame (same floor math the encoder used to slice the source).
+        let (fr, sr) = match g.time_audio {
+            Some(ta) if ta.gop_framerate_num != 0 => (
+                zmbc_core::Framerate {
+                    num: ta.gop_framerate_num,
+                    den: ta.gop_framerate_den,
+                },
+                ta.gop_audio_sample_rate,
+            ),
+            _ => (header.framerate, header.audio_sample_rate),
+        };
+        let counts: Vec<usize> = (0..g.frame_count as usize)
+            .map(|f| {
+                zmbc_core::cumulative_samples(gop_start_frame + f + 1, fr, sr)
+                    .saturating_sub(zmbc_core::cumulative_samples(gop_start_frame + f, fr, sr))
+            })
+            .collect();
 
         // Decode at the canonical Opus rate (48000 Hz).
-        let samples = decode_ogg_opus(&decompressed, OPUS_DECODE_RATE, ch_cfg, channels)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "GOP {gop_count}: decode_ogg_opus failed on {} B: {e}",
-                    decompressed.len()
-                )
-            });
+        let samples = decode_raw_opus(
+            &decompressed,
+            op.pre_skip as usize,
+            &op.packet_lens,
+            &counts,
+            OPUS_DECODE_RATE,
+            ch_cfg,
+            channels,
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "GOP {gop_count}: decode_raw_opus failed on {} B: {e}",
+                decompressed.len()
+            )
+        });
 
         assert!(
             !samples.is_empty(),
             "GOP {gop_count}: decoded Opus PCM must be non-empty"
         );
         all_decoded.extend_from_slice(&samples);
+        gop_start_frame += g.frame_count as usize;
     }
 
     assert!(gop_count > 0, "must contain at least one GopBlock");
@@ -537,22 +585,22 @@ fn e2e_opus_audio_encode_decode_round_trip() {
         extract_source_pcm(&clipped_path, OPUS_DECODE_RATE).expect("extract source PCM");
     let src_len = source_pcm.len();
 
-    // Sample counts: Opus encodes in fixed-size frames (e.g. 20 ms =
-    // 960 samples at 48 kHz). If the source duration isn't an exact
-    // multiple of the Opus frame size, the encoder pads the last
-    // frame. Assert decoded count is >= source, and within one Opus
-    // frame's worth of padding (960 samples per channel).
-    let max_pad = 960 * channels as usize;
-    assert!(
-        total_decoded_samples >= src_len,
-        "decoded PCM ({total_decoded_samples}) must be >= source ({src_len})"
-    );
-    assert!(
-        total_decoded_samples - src_len <= max_pad,
-        "decoded PCM ({total_decoded_samples}) exceeds source ({src_len}) \
-         by more than one Opus frame ({max_pad} samples); \
-         actual excess: {}",
-        total_decoded_samples - src_len
+    // Sample counts: the decoded GOP PCM must fill the EXACT R.8 video
+    // window — `ENCODE_WINDOW_FRAMES` frames at the header framerate,
+    // `floor((n+1)·R) − floor(n·R)` per frame at the canonical 48 kHz
+    // Opus rate. Every frame gets its precise audio slot (pre_skip
+    // discarded, per-packet padding trimmed), so the total is exact and
+    // never floats with Opus frame padding or a shorter source track.
+    let expected_samples = zmbc_core::cumulative_samples(
+        ENCODE_WINDOW_FRAMES as usize,
+        header.framerate,
+        OPUS_DECODE_RATE,
+    ) * channels as usize;
+    assert_eq!(
+        total_decoded_samples, expected_samples,
+        "decoded PCM must fill the exact R.8 window: {total_decoded_samples} vs \
+         expected {expected_samples} ({} frames @ {}) ",
+        ENCODE_WINDOW_FRAMES, header.framerate
     );
 
     // RMS energy: compare decoded PCM against source PCM over the

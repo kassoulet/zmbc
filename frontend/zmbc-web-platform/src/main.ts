@@ -21,6 +21,7 @@ import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
 import { isMockAuthEnabled, renderAuthButton } from "./auth";
 import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
+import { SCALING_MODES, scalingModeLabel } from "zmbc-web-player-shared/shaders";
 
 /** Track the active simple-player instance for cleanup on route change. */
 let activeSimplePlayer: Player | null = null;
@@ -61,6 +62,10 @@ const SIMPLE_PLAYER_HTML = `
         <option value="aperture-grille">Aperture Grille</option>
         <option value="phosphor-rgb">Phosphor RGB</option>
       </select>` : ""}
+      <label class="crt-label" for="sel-scale">Scale:</label>
+      <select id="sel-scale">
+        ${SCALING_MODES.map((m) => `<option value="${m}">${scalingModeLabel(m)}</option>`).join("")}
+      </select>
     </div>
   </div>
   <div id="playlist">

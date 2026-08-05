@@ -3128,8 +3128,6 @@ dependencies = [
 [[package]]
 name = "opus-decoder"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15ae32c275dabb0cd2c863460bf349e9abc3568ba2abf0f9eb7b7d2edeeed07e"
 dependencies = [
  "thiserror 2.0.18",
 ]
@@ -5570,6 +5568,7 @@ dependencies = [
  "console_error_panic_hook",
  "flate2",
  "js-sys",
+ "opus",
  "opus-decoder",
  "wasm-bindgen",
  "wasm-bindgen-test",

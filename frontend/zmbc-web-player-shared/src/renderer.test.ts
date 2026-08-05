@@ -38,6 +38,8 @@ function createMockGL() {
     FLOAT: 0x1406,
     TRIANGLES: 0x0004,
     FRAMEBUFFER: 0x8D40,
+    COLOR_ATTACHMENT0: 0x8CE0,
+    FRAMEBUFFER_COMPLETE: 0x8CD5,
     TEXTURE0: 0x84C0,
 
     // ── Shader / program methods ──
@@ -74,6 +76,13 @@ function createMockGL() {
     activeTexture: vi.fn(),
     texImage2D: vi.fn(),
     uniform1i: vi.fn(),
+    uniform2f: vi.fn(),
+
+    // ── Framebuffer methods (scaling + CRT intermediate pass) ──
+    createFramebuffer: vi.fn(() => ({})),
+    deleteFramebuffer: vi.fn(),
+    framebufferTexture2D: vi.fn(),
+    checkFramebufferStatus: vi.fn(() => 0x8CD5 /* FRAMEBUFFER_COMPLETE */),
 
     // ── Draw methods ──
     useProgram: vi.fn(),
@@ -180,6 +189,66 @@ describe("Renderer", () => {
     renderer.setViewport(320, 240);
     expect(canvas.width).toBe(960);
     expect(canvas.height).toBe(720);
+  });
+
+  // ── Scaling modes ──────────────────────────────────────────────────
+
+  it("two-pass scaling fills the viewport fractionally (no integer floor)", () => {
+    const renderer = new Renderer(canvas);
+    // 320×240 in a 1920×1080 parent. Fill modes use the WHOLE parent area
+    // (no 0.75 cap — that's a padding-mode convention), so maxH = 1080.
+    // padding scale = floor(min(6, min(1080,810)/240)) = floor(min(6, 3.375)) = 3 → 960×720.
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(320, 240);
+    // Fractional aspect-fit: min(1920/320, 1080/240) = 4.5 → 1440×1080.
+    expect(canvas.width).toBe(1440);
+    expect(canvas.height).toBe(1080);
+  });
+
+  it("subpixel scaling fills the viewport like two-pass", () => {
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "subpixel";
+    renderer.setViewport(320, 240);
+    expect(canvas.width).toBe(1440);
+    expect(canvas.height).toBe(1080);
+  });
+
+  it("fill modes are capped by the parent when smaller than the viewport", () => {
+    const renderer = new Renderer(canvas);
+    // A compact parent should cap the fill even though the 0.75 viewport
+    // cap is lifted: maxH = min(480, 1080) = 480.
+    stubParent(canvas, 640, 480);
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(320, 240);
+    // min(640/320, 480/240) = 2 → 640×480.
+    expect(canvas.width).toBe(640);
+    expect(canvas.height).toBe(480);
+  });
+
+  it("scaling draw uploads the size uniforms and uses the scaling program", () => {
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(320, 240);
+    mockGL.uniform2f.mockClear();
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    // Two uniform2f calls: u_videoSize + u_canvasSize.
+    expect(mockGL.uniform2f).toHaveBeenCalledTimes(2);
+    expect(mockGL.uniform2f).toHaveBeenCalledWith(expect.anything(), 320, 240);
+    expect(mockGL.uniform2f).toHaveBeenCalledWith(expect.anything(), canvas.width, canvas.height);
+  });
+
+  it("fractional + CRT renders through the intermediate framebuffer", () => {
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.crtPreset = "scanline";
+    renderer.setViewport(320, 240);
+    // setViewport → resize() → draw() already renders (scaling → FBO, CRT →
+    // canvas), so clear the spy before the upload we want to assert on.
+    mockGL.drawArrays.mockClear();
+    renderer.uploadFrame(makePixels(320, 240), 320, 240);
+    // Scaling pass → FBO, then CRT pass → canvas: two draws.
+    expect(mockGL.drawArrays).toHaveBeenCalledTimes(2);
+    expect(mockGL.framebufferTexture2D).toHaveBeenCalled();
   });
 
   // ── uploadFrame with setViewport ───────────────────────────────────
@@ -371,12 +440,14 @@ describe("Renderer", () => {
 
   it("caches u_texture uniform locations once at construction (not per draw)", () => {
     const renderer = new Renderer(canvas);
-    // Constructor: main program + 4 CRT presets = 5 getUniformLocation calls.
-    expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(5);
+    // Constructor: main program + 4 CRT presets + 4 scaling programs
+    // (2 modes × direct/fbo), each scaling program fetching u_texture,
+    // u_videoSize and u_canvasSize = 1 + 4 + 4×3 = 17 calls.
+    expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(17);
     renderer.setViewport(320, 200);
     // A subsequent draw must not re-fetch uniform locations.
     renderer.uploadFrame(makePixels(320, 200), 320, 200);
-    expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(5);
+    expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(17);
   });
 
   // ── dispose ────────────────────────────────────────────────────────
@@ -385,8 +456,8 @@ describe("Renderer", () => {
     const renderer = new Renderer(canvas);
     renderer.dispose();
 
-    // 1 main + 4 CRT programs.
-    expect(mockGL.deleteProgram).toHaveBeenCalledTimes(5);
+    // 1 main + 4 CRT + 4 scaling programs.
+    expect(mockGL.deleteProgram).toHaveBeenCalledTimes(9);
     expect(mockGL.deleteBuffer).toHaveBeenCalledTimes(2); // pos + tex
     expect(mockGL.deleteVertexArray).toHaveBeenCalledTimes(1);
     expect(mockGL.deleteTexture).toHaveBeenCalledTimes(1);
@@ -404,7 +475,7 @@ describe("Renderer", () => {
   it("compileProgram releases shaders after linking", () => {
     const renderer = new Renderer(canvas);
     expect(renderer).toBeInstanceOf(Renderer);
-    // 10 shaders: 2 per program × 5 programs (main + 4 CRT).
-    expect(mockGL.deleteShader).toHaveBeenCalledTimes(10);
+    // 18 shaders: 2 per program × 9 programs (main + 4 CRT + 4 scaling).
+    expect(mockGL.deleteShader).toHaveBeenCalledTimes(18);
   });
 });

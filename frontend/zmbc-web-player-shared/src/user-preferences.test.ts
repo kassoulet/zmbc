@@ -305,6 +305,48 @@ describe("browse preferences", () => {
   });
 });
 
+// ── Player scaling mode ───────────────────────────────────────────────
+
+describe("player scaling mode", () => {
+  it("defaults to padding when nothing is stored", () => {
+    expect(mod!.getPlayerScaling()).toBe("padding");
+  });
+
+  it("round-trips a saved mode", () => {
+    mod!.savePlayerScaling("two-pass");
+    expect(mod!.getPlayerScaling()).toBe("two-pass");
+    mod!.savePlayerScaling("subpixel");
+    expect(mod!.getPlayerScaling()).toBe("subpixel");
+  });
+
+  it("ignores invalid modes and keeps the previous value", () => {
+    mod!.savePlayerScaling("two-pass");
+    mod!.savePlayerScaling("crispy-4k" as any);
+    expect(mod!.getPlayerScaling()).toBe("two-pass");
+  });
+
+  it("falls back to padding when persisted data carries an unknown mode", async () => {
+    seedPrefs({
+      version: 1,
+      watchHistory: [],
+      browse: { query: "", platforms: [], types: [], groups: [], visibility: "public" },
+      playerScaling: "teleport",
+    });
+    await reset();
+    expect(mod!.getPlayerScaling()).toBe("padding");
+  });
+
+  it("tolerates legacy persisted data without the field", async () => {
+    seedPrefs({
+      version: 1,
+      watchHistory: [],
+      browse: { query: "", platforms: [], types: [], groups: [], visibility: "public" },
+    });
+    await reset();
+    expect(mod!.getPlayerScaling()).toBe("padding");
+  });
+});
+
 // ── Version migration ──────────────────────────────────────────────────
 
 describe("version migration", () => {

@@ -19,3 +19,11 @@ exclude = [
     "crates/zmbc-worker",
 ]
 resolver = "2"
+
+# Vendored copy of the pure-Rust `opus-decoder` crate with a one-line
+# overflow fix (extract_collapse_mask clamps blocks to 8, matching
+# libopus's `Nbytes = IMIN(b, 8)`). The upstream crate panic-overflows
+# in debug builds (and produces a wrong collapse mask in release) on
+# transient-heavy packets with b > 8 blocks.
+[patch.crates-io]
+opus-decoder = { path = "vendor/opus-decoder" }

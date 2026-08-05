@@ -8,7 +8,7 @@
 
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { Renderer } from "zmbc-web-player-shared/renderer";
-import { CRTPreset } from "zmbc-web-player-shared/shaders";
+import { CRTPreset, ScalingMode, SCALING_MODES, scalingModeLabel } from "zmbc-web-player-shared/shaders";
 import { AudioPlayer } from "zmbc-web-player-shared/audio";
 import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
 import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay";
@@ -16,7 +16,7 @@ import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
 import { loadManifest } from "./manifest";
 import { generateThumbnailGrid, getGridCell, type ThumbnailGrid } from "zmbc-web-player-shared/thumbnail-grid";
-import { markWatched } from "zmbc-web-player-shared/user-preferences";
+import { markWatched, getPlayerScaling, savePlayerScaling } from "zmbc-web-player-shared/user-preferences";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
 import { isCrtEnabled, isStudioEnabled } from "./features";
 
@@ -83,6 +83,10 @@ export function renderWatch(container: HTMLElement, url: string): void {
           <option value="aperture-grille">Aperture Grille</option>
           <option value="phosphor-rgb">Phosphor RGB</option>
         </select>` : ""}
+        <label for="scale" class="scale-label" title="How the low-res frame is scaled to the viewport">Scale</label>
+        <select id="scale" class="control-select" title="Scaling mode">
+          ${SCALING_MODES.map((m) => `<option value="${m}">${scalingModeLabel(m)}</option>`).join("")}
+        </select>
       </div>
       <div class="kbd-hints">
         <span>Space: Play/Pause</span>
@@ -284,6 +288,11 @@ class WatchApp {
     // Pin viewport to the header's max dimensions so multi-res files
     // don't cause the canvas to resize between GOPs of different sizes.
     this.renderer.setViewport(this.header.width, this.header.height);
+    // Restore the user's persisted scaling mode (the canvas re-fits on the
+    // next draw — the select defaults to the current renderer mode).
+    this.renderer.scalingMode = getPlayerScaling() as ScalingMode;
+    const selScale = document.getElementById("scale") as HTMLSelectElement | null;
+    if (selScale) selScale.value = this.renderer.scalingMode;
     const fc = this.decoder.frameCount;
     const scrubber = getEl<HTMLInputElement>("scrubber");
     scrubber.max = String(fc > 0 ? fc - 1 : 0);
@@ -472,6 +481,20 @@ class WatchApp {
     // Details overlay toggle (button + F1)
     const btnInfo = getEl<HTMLButtonElement>("btn-info");
     btnInfo.addEventListener("click", () => this.toggleDetails());
+
+    // Scaling mode selector — re-fits the canvas and redraws the current
+    // frame with the new shader, then persists the choice.
+    const selScale = document.getElementById("scale") as HTMLSelectElement | null;
+    if (selScale) {
+      selScale.addEventListener("change", () => {
+        const mode = selScale.value as ScalingMode;
+        if (mode === this.renderer.scalingMode) return;
+        this.renderer.scalingMode = mode;
+        savePlayerScaling(mode);
+        this.renderer.resize();
+        this.showFrame(this.currentFrame).catch((e) => setStatus(`Decode error: ${e.message}`));
+      });
+    }
 
     // Scrubber preview — YouTube-style thumbnail on hover
     const scrubberWrapper = document.getElementById("scrubber-wrapper");
