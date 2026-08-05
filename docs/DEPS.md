@@ -57,6 +57,7 @@ dependencies are transitive to all consumers unless otherwise noted.
 | `zmbc-core` | — | (internal path dep) Container parsing + codec decode, compiled for `wasm32-unknown-unknown`. |
 | [`wasm-bindgen`](https://crates.io/crates/wasm-bindgen) | 0.2 | JS ↔ Rust bindings. Exposes `ZmbcWasmDecoder` as a JavaScript class. |
 | [`js-sys`](https://crates.io/crates/js-sys) | 0.3 | Low-level JS interop for typed array buffers. |
+| [`opus-decoder`](https://crates.io/crates/opus-decoder) | 0.1.1 (**vendored**) | Pure-Rust Opus packet decode for the raw §6.35 packet path. **Vendored** at `vendor/opus-decoder` via `[patch.crates-io]` (see the root `Cargo.toml`) with a one-line CELT collapse-mask clamp (`blocks ≤ 8`, matching libopus `IMIN(b, 8)`); upstream overflow-panics in debug builds on transient-heavy packets. See `vendor/opus-decoder/README.patch.md`. |
 
 ### zmbc-inspect
 

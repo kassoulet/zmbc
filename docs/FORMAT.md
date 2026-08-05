@@ -310,7 +310,7 @@ After the lead-in, in declared order:
 | Size | Field | Notes |
 |-------------------------------|----------------------|-------|
 | `gop_video_compressed` | `gop_video_payload` | One zlib or zstd stream spanning `keyframe ++ delta_1 ++... ++ delta_{frame_count - 1}` concatenated uncompressed-byte-for-byte. |
-| `gop_audio_compressed` | `gop_audio_payload` | One zlib or zstd stream wrapping **one continuous FLAC stream** spanning the GOP's audio. The total uncompressed PCM is exactly the sum of `floor((n+1) * R) - floor(n * R)` samples for `n in 0..frame_count - 1` (with `R = audio_sample_rate * denominator / numerator` from the header rational framerate — see R.8 / ). Per-frame audio boundaries are recovered at decode time from that math; **they are not stored on disk.** |**CRC domain — the `"GOP\0"` chunk's CRC-32C covers the entire chunk content:**
+| `gop_audio_compressed` | `gop_audio_payload` | One zlib or zstd stream wrapping **one continuous FLAC stream** spanning the GOP's audio (or, for `AudioCodec = Opus`, one stream of raw §6.35 Opus packets — see the Opus section below). The total uncompressed PCM is exactly the sum of `floor((n+1) * R) - floor(n * R)` samples for `n in 0..frame_count - 1` (with `R = audio_sample_rate * denominator / numerator` from the header rational framerate — see R.8 / ). Per-frame audio boundaries are recovered at decode time from that math; **they are not stored on disk.** |**CRC domain — the `"GOP\0"` chunk's CRC-32C covers the entire chunk content:**
 lead-in + optional §6.35 `GopTimeAudio` block + `gop_video_payload` +
 `gop_audio_payload`. The chunk wrapper's CRC is verified at parse time as
 a hard error — see [`ChunkCrcMismatch`][./zmbc-core/src/error.rs].
@@ -524,6 +524,66 @@ keyframes-only video frames. The header enforces audio_channels /
 audio_sample_rate / audio_bits_per_sample = 0 — readers treat empty
 audio fields uniformly via `InvalidAudioParams` rejection at open time
 (`zmbc-core/src/header.rs::ZmbcHeader::read`).
+
+### Audio-Slice Semantics (Opus — Raw §6.35 Packets, Per-GOP)
+
+When the header's `AudioCodec = Opus` (`0x03`), `gop_audio_payload` is
+**one zlib/zstd stream of raw Opus packets** — no Ogg container, no
+OpusHead / OpusTags pages. The decompressed payload is `frame_count`
+packets back-to-back (one per video frame), and a **packet table**
+(`GopOpusPackets` on the `GopBlock`, §6.35) carries the sync metadata:
+
+| Field | Type | Notes |
+|---|---|---|
+| `pre_skip` | `u16` LE | Opus encoder lookahead / delay in samples at the audio sample rate (canonical 48000 Hz). |
+| `packet_lens[f]` | `u16` LE × `frame_count` | Byte length of frame `f`'s packet; the decompressed payload is exactly `Σ packet_lens[f]` bytes. |
+
+**Writer contract.** The encoder uses **one persistent `opus::Encoder`
+per GOP** (`encode_gop_opus_raw`): each video frame's PCM is resampled
+to 48 kHz, zero-padded to the next valid Opus frame duration (one of
+120 / 240 / 480 / 960 / 1920 / 2880 / 5760 samples), and encoded into
+one packet. Video-only frames (no audio samples) still produce a
+minimal silent packet so the one-packet-per-frame contract holds.
+`pre_skip` is the encoder's `get_lookahead()` (312 samples at 48 kHz
+with default settings).
+
+**Decoder contract — sample-accurate A/V sync.** Opus is
+**stream-delayed**: the concatenated decoded output starts with the
+`pre_skip` encoder delay, and per-frame content bleeds across packet
+boundaries. Decoders MUST:
+
+1. Decode **all** packets of the GOP with one persistent decoder into a
+   single interleaved stream, recording each packet's decoded sample
+   count.
+2. Drop `pre_skip` samples **once** from the stream head — NOT per
+   packet. Per-packet trimming misaligns every frame after the first by
+   the inter-frame padding, leaving periodic silent holes.
+3. Carve each frame's exact R.8 sample count
+   (`floor((n+1)·R) − floor(n·R)` at the GOP's absolute start frame,
+   `R = audio_sample_rate × denominator / numerator`) out of the stream,
+   advancing the read offset by each packet's **actual decoded length**
+   so inter-frame padding (e.g. 960 − 800) is skipped. Frames shorter
+   than their R.8 count (short GOP tail) are zero-padded to it.
+
+This decode model is implemented in `zmbc-decoder-wasm`
+(`decode_raw_opus_pcm`, f32) and `zmbc-player` (`decode_raw_opus`, i16),
+with a mirror in `zmbc-encoder`'s `e2e_opus_audio_pipeline.rs`.
+
+**Legacy Ogg Opus (files encoded before the raw-packet switch).** Such
+files carry one per-GOP Ogg Opus stream instead;
+`decode_opus_gop_pcm` dispatches on the presence of the `GopOpusPackets`
+table. The legacy Ogg path keeps its historical per-packet pre_skip
+handling and GOP-level trimming — retained for backwards compatibility
+only.
+
+**Pure-Rust decode dependency.** `zmbc-decoder-wasm` decodes via the
+pure-Rust `opus-decoder` crate, vendored at `vendor/opus-decoder`
+(`[patch.crates-io]` in the workspace root) with a one-line clamp of
+the CELT collapse-mask block count to 8 (`b.min(8)`, matching libopus
+`Nbytes = IMIN(b, 8)`); upstream overflow-panics in debug builds on
+transient-heavy packets. The desktop player decodes with `opus` 0.3
+(libopus) instead.
+
 ### Footer — `"ZIDX"` index chunk
 
 Written after encoding, once every GOP's size is known. The footer is a

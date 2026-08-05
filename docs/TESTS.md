@@ -552,11 +552,21 @@ cargo test -p zmbc-player
 
 ### zmbc-decoder-wasm (WASM)
 
-~4 unit tests in `zmbc-decoder-wasm/src/lib.rs` (behind `#[cfg(test)]`). Cover:
+Unit tests in `zmbc-decoder-wasm/src/decoder.rs` + `src/lib.rs` (behind
+`#[cfg(test)]`). Cover:
 - `ZmbcWasmDecoder` construction with valid header bytes
 - `decode_frame` error on missing block data
 - `metadata_json` getter
 - Streaming decoder sequential step without buffer
+- **Raw Opus decode (`opus_tests` module, 11 tests):** bit-exact
+  round-trip of a sine GOP through `decode_raw_opus_pcm` vs an
+  independent accumulate → drop `pre_skip` → carve reference; alignment
+  assertion that frame 0's tail (samples 648..800) carries real sine
+  (no padding hole); `pre_skip` discarded once, not per packet; trailing
+  short (video-only) packet carves as silence without panicking; the
+  vendored `opus-decoder` never panics on impulses + realistic content;
+  per-frame sample counts sum to the GOP total; truncated payload and
+  table/length mismatches error cleanly
 
 **Run:**
 ```bash

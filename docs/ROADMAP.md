@@ -42,6 +42,8 @@ is unchanged (historical record).
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-08-05 | — | **Sample-accurate Opus decode — `pre_skip` + per-frame carve (commit `1c4e80b`, branch `feat/wasm-direct-opus`).** The raw §6.35 Opus-packet decoders (wasm `decode_raw_opus_pcm`, desktop `decode_raw_opus`, e2e mirror) now **accumulate** all decoded packets into one stream, drop the encoder lookahead (`pre_skip`) **once**, then **carve** each frame's exact R.8 sample count advancing by each packet's decoded (padded) length. The old per-packet trim was misaligned by Opus's stream delay — content bleeds across packet boundaries — leaving 152-sample silent holes at every frame boundary (the long-standing audible "gaps in audio"). Empirically confirmed via an impulse-alignment probe (impulse at input 0 lands at decoded ~312 = `pre_skip`). **Vendored `opus-decoder` 0.1.1** at `vendor/opus-decoder` (`[patch.crates-io]`) with a one-line clamp of the CELT collapse-mask block count to 8 (`b.min(8)`, libopus `IMIN(b, 8)`) — upstream overflow-panics (`1u8 << i` for i ≥ 8) in debug builds on transient-heavy packets; realistic-content + impulse regression test added. Legacy per-GOP Ogg Opus files keep the historical decode path (documented as legacy-only). Tests: bit-exact round-trip (accumulate reference), no-padding-hole tail-RMS alignment assertion, trailing-short-packet carve, decoder no-panic regression; e2e Opus pipeline decodes with the same model, **RMS ratio 0.9992** vs source; 11 wasm + 37 desktop tests, dev+release wasm builds, fmt/clippy clean. |
+| 2026-08-05 | — | **Web-player viewport scaling modes (commit `1c4e80b`).** Three fill-the-viewport scaling modes, persisted in preferences: **Padding (crisp)** (integer-scaled, letterboxed — previous behaviour), **Integer + Smooth** (integer nearest pass then bilinear blend to fill the viewport; single-pass shader mapping output pixels into the integer grid), and **Subpixel Grid AA (Sharp Bilinear)** (same grid, R/B channels sample ⅓ texel either side of green for ClearType-style horizontal resolution). Selectable on the watch page and the simple player; both selectors share `SCALING_MODES` / `scalingModeLabel` (simple player no longer hardcodes option strings). CRT presets combined with a fill mode render through an FBO so scanlines/masks land on output pixels. Implementation: `zmbc-web-player-shared/src/{shaders,renderer,user-preferences}.ts`, `watch.ts`, `simple-player.ts`, `main.ts`. Tests: 19 renderer tests (integer-grid fidelity, subpixel shifts, FBO CRT path), 228 platform tests, tsc clean. |
 | 2026-08-04 | | **GOP slider thumbnails shipped + the 4:3 thumbnail rule.** `zmbc-encoder encode --thumbgrid` writes `<stem>-thumbgrid.avif` (per-GOP keyframe AVIF contact sheet via the keyframe early-stop) + `<stem>-thumbgrid.avif.layout.json` (grid shape, per-cell GOP index / frame count / dims, source dims + `aspect_ratio` + framerate) + `<stem>.thumb.avif` card poster, and stamps `thumbnail_frame=<N>` META; `zmbc-inspect thumbgrid` mirrors it for upload moderation. **4:3 cell rule:** all three grid generators (encoder, inspect, browser `generateThumbnailGrid` scrubber sprite) now stretch each keyframe to fill the fixed 4:3 cell (160×120) — never letterboxed — and the card poster is a fixed 4:3 320×240 stretch, so browse cards, the scrubber, and the studio slider agree on what a GOP looks like. Browse cards show the single configured `thumbnail_keyframe` cell in a 4:3 `aspect-ratio` box (hover cycles cells by horizontal position). Catalog thumbgrids regenerated (`astral` heterogeneous concat now full-bleed; homogeneous files byte-identical). Implementation: `crates/zmbc-encoder/src/thumbgrid.rs` (new), `crates/zmbc-inspect/src/{render,thumbgrid}.rs`, `zmbc-web-player-shared/src/thumbnail-grid.ts` (+ `ImageData` polyfill in tests), `browse.ts`, `style.css`. Tests: 16 encoder-bin (incl. stretch/full-bleed), 2 e2e_thumbgrid, 26 TS grid; clippy clean. |
 | 2026-08-04 | | **Web-player audio repaired — browsers reject Opus streams missing the OpusTags page.** 's per-GOP OpusTags stripping (commit `0ae29b8`) broke `decodeAudioData`: browser demuxers (FFmpeg-based) refuse stripped Opus and the player was silent. `audio.ts` now runs `ensureOggOpusTags()` immediately before `decodeAudioData` — it parses the leading Ogg pages and, when page 2 isn't `OpusTags`, splices a minimal valid OpusTags page (empty vendor, 0 comments) with a correct Ogg CRC-32 and the OpusHead serial (restoring the contiguous 0,1,2,… page sequence) between OpusHead and the first audio page. FLAC / PCM / non-Ogg / already-tagged streams pass through unchanged; the sequential-playback decode cache is keyed on the original bytes so per-frame repair costs nothing. Proven byte-identical against an independent Python reference and browser-verified in real Chrome. Tests: `audio-ogg.test.ts` (8) using a real stripped-Opus fixture (`test-fixtures/stripped-opus.bin`) + golden CRCs; full shared suite 303 green. |
 | 2026-08-04 | | **Feature flags + platform rename + studio-enabled deploy.** New `zmbc-web-platform/src/features.ts` — opt-OUT deployment flags (`ZMBC_DISABLE_CRT` / `_UPLOAD` / `_STUDIO`) mirroring `media-base.ts`, so one bundle can ship read-only or studio-enabled builds. `frontend/zmbc-web-player/` renamed to `frontend/zmbc-web-platform/` (workflow `deploy-web-player.yml` → `deploy-web-platform.yml`); dev media bucket switched to `lowres-media-dev`. New `backend/deploy/studio/` (nginx + `Containerfile.web`) for the studio-enabled image; prod/staging `Containerfile.web` moved to the npm-based build (removed pnpm lockfiles). The `lowres-platform/deploy/studio` docker-compose + `deploy/static/build.sh` (builds dist-public + dist-studio) are tracked in the lowres-platform repo. |
@@ -766,6 +768,17 @@ budget (24 MB of *compressed* bytes) and is not the concern here.
 
 **Status:** [x] closed (2026-07-31, commit `4805dbd`) — Priority: Medium
 
+> **Superseded (2026-08-05, commit `1c4e80b`).** The encoder no longer
+> produces Ogg at all: `encode_gop_opus_raw` emits **raw §6.35 Opus
+> packets** (one per video frame, `pre_skip` + per-frame packet lengths
+> in the `GopOpusPackets` table — no OpusHead / OpusTags, no Ogg page
+> framing), and the wasm/desktop decoders decode packets directly with
+> the accumulate → drop `pre_skip` → per-frame carve model (see
+> [`FORMAT.md`](./FORMAT.md) "Audio-Slice Semantics (Opus)"). This
+> section now applies to **legacy Ogg-era files only**; the
+> `ensureOggOpusTags()` re-injection below remains the fix for those
+> files' browser playback.
+
 The Opus encoding path (`ffmpeg.rs:encode_pcm_to_opus()`) shells out to
 `ffmpeg -c:a libopus -f ogg`, which wraps each GOP's audio in an Ogg
 container. Every GOP gets a duplicate OpusTags page (vendor/comment string,
@@ -798,11 +811,14 @@ Landed).
   player plays back** (headless screenshot written), **E2E Opus audio
   round-trip test passes**.
 
-**Deferred:** decode-time OpusHead injection for decoders that require
-self-contained streams (current decoders are fine — OpusHead is the
-first page of every GOP). Raw-Opus (`-f opus`) approach rejected
-because Ogg page framing provides unambiguous packet boundaries that
-audiopus_sys / browser AudioDecoder parse natively.
+**Deferred (Ogg era):** decode-time OpusHead injection for decoders that
+require self-contained streams (current decoders were fine — OpusHead
+was the first page of every GOP). The ffmpeg Raw-Opus (`-f opus`)
+muxing approach was rejected because Ogg page framing provides
+unambiguous packet boundaries that audiopus_sys / browser AudioDecoder
+parse natively — but the §6.35 **raw-packet framing** landed anyway
+(2026-08-05) because the ZMBC wasm decoder decodes Opus packets itself
+with its own pure-Rust decoder, so no browser demuxer is involved.
 
 **Cross-references:** §3.3 (per-GOP audio), `ffmpeg.rs:encode_pcm_to_opus()`
 + `strip_opus_tags()`, `audio.rs:GopAudioStream`.

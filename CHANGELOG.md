@@ -15,6 +15,32 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **Sample-accurate Opus decode — `pre_skip` + per-frame carve
+  (commit `1c4e80b`, 2026-08-05, branch `feat/wasm-direct-opus`):**
+  the raw §6.35 Opus-packet decoders (wasm + desktop + e2e mirror) now
+  accumulate the decoded packet stream, drop the encoder lookahead
+  (`pre_skip`) **once** from the stream head, then carve each frame's
+  exact R.8 sample count advancing by each packet's decoded length. The
+  previous per-packet trim was misaligned by Opus's stream delay and
+  left periodic silent holes at frame boundaries. `opus-decoder` 0.1.1
+  is vendored under `vendor/opus-decoder` (`[patch.crates-io]`) with a
+  CELT collapse-mask block clamp to 8 (libopus `IMIN(b, 8)`) fixing an
+  overflow panic in debug builds on transient-heavy packets. Legacy
+  per-GOP Ogg Opus files still decode via the retained
+  `decode_ogg_opus_pcm` fallback. Tests: bit-exact round-trip,
+  no-padding-hole alignment, trailing short-packet carve, no-panic
+  regression; e2e Opus pipeline RMS ratio 0.9992 vs source.
+
+- **Web-player viewport scaling modes (commit `1c4e80b`, 2026-08-05):**
+  the player (watch page + simple player) offers three
+  fill-the-viewport scaling modes, persisted in user preferences:
+  **Padding (crisp)** (integer-scaled, letterboxed — previous
+  behaviour), **Integer + Smooth** (integer nearest pass then bilinear
+  blend to fill the viewport), and **Subpixel Grid AA (Sharp
+  Bilinear)** (integer grid with R/B channels sampling ⅓ texel either
+  side of green, ClearType-style). Both selectors share
+  `SCALING_MODES` / `scalingModeLabel`.
+
 - **Deferred backward-seek optimization — per-GOP frame counts in the
   footer index** (2026-08-02): the `"ZIDX"` footer index entries grow
   from 4 to 8 bytes (`u32 keyframe_block_size | u16 frame_count | u16
