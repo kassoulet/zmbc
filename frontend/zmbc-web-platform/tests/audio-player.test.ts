@@ -59,11 +59,24 @@ class MockAudioBuffer {
 let createdSources: MockAudioBufferSourceNode[] = [];
 /** All gain nodes created by the mock AudioContext. */
 let createdGains: MockGainNode[] = [];
+/** Output-device rate the mock falls back to when no rate is requested. */
+let deviceRate = 44_100;
+/** Options each `new AudioContext(...)` was constructed with. */
+let ctxOptions: (AudioContextOptions | undefined)[] = [];
+/** When true, `new AudioContext({sampleRate})` throws — models the older
+ *  Safari/Firefox behaviour the fallback in `createContext` exists for. */
+let rejectExplicitRate = false;
 
 class MockAudioContext {
   state: AudioContextState = "running";
   currentTime = 0;
   destination = {};
+  /** Rate the context actually runs at. Real engines clamp/ignore the
+   *  requested rate; `deviceRate` below models an engine that does. */
+  sampleRate: number;
+  constructor(options?: AudioContextOptions) {
+    this.sampleRate = options?.sampleRate ?? deviceRate;
+  }
   createBufferSource = vi.fn(() => {
     const src = new MockAudioBufferSourceNode();
     createdSources.push(src);
@@ -98,10 +111,23 @@ beforeEach(() => {
   vi.useFakeTimers();
   createdSources = [];
   createdGains = [];
-  audioCtx = new MockAudioContext();
+  ctxOptions = [];
+  deviceRate = 44_100;
+  rejectExplicitRate = false;
+  audioCtx = new MockAudioContext({ sampleRate: 48_000 });
   // Use a regular function (not arrow) so `new AudioContext()` works —
   // arrow functions are not constructors in JavaScript.
-  vi.stubGlobal("AudioContext", vi.fn(function () { return audioCtx as unknown as AudioContext; }));
+  vi.stubGlobal(
+    "AudioContext",
+    vi.fn(function (options?: AudioContextOptions) {
+      ctxOptions.push(options);
+      if (rejectExplicitRate && options?.sampleRate !== undefined) {
+        throw new Error("sampleRate not supported");
+      }
+      audioCtx.sampleRate = options?.sampleRate ?? deviceRate;
+      return audioCtx as unknown as AudioContext;
+    }),
+  );
 });
 
 afterEach(() => {
@@ -509,6 +535,150 @@ describe("timeline PCM scheduling", () => {
     p.resetTimeline();
     p.scheduleGop(bytes, 0, timelineHeader, { sampleRate: 48_000, channels: 2, audioKey: "gop-after-seek" });
     expect(createdSources).toHaveLength(2);
+  });
+
+  // ── Regressions: the dedup guard must outlive the source ──────────────
+  //
+  // `onended` deletes the key from `_scheduledSources`, so the guard above
+  // only holds while the source is still playing. The players re-offer the
+  // *current* GOP on every play press and on every 500 ms hidden-tab tick,
+  // so a GOP whose source has already finished gets scheduled a second
+  // time — with a media start far in the past.
+
+  it("ignores a GOP re-offered after its source has ended", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 48_000); // 1s stereo
+    const bytes = new Uint8Array(gop.buffer);
+    p.scheduleGop(bytes, 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    // GOP 0 spans media 0..1s. Let it play out and end.
+    audioCtx.currentTime = 1.0;
+    (createdSources[0] as unknown as { onended?: () => void }).onended?.();
+    // A play press / keep-alive tick re-offers the same, already-played GOP.
+    p.scheduleGop(bytes, 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    expect(createdSources).toHaveLength(1);
+  });
+
+  it("a GOP re-offered after its source has ended does not move the epoch", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 48_000); // 1s stereo
+    const bytes = new Uint8Array(gop.buffer);
+    p.scheduleGop(bytes, 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    audioCtx.currentTime = 1.0;
+    (createdSources[0] as unknown as { onended?: () => void }).onended?.();
+    p.scheduleGop(bytes, 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    // Epoch is still 0, so the audio clock still reads media 1.0 at ctx 1.0.
+    // A stale re-schedule that slid the epoch by its 1s lateness would make
+    // mediaPosition read 0 here, and would push GOP 1 a full second late.
+    expect(p.mediaPosition).toBe(1.0);
+    p.scheduleGop(bytes, 30, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-1",
+    });
+    expect(createdSources[createdSources.length - 1].start).toHaveBeenCalledWith(1.0, 0);
+  });
+
+  it("requests a context at the content's PCM rate so buffers are not resampled", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 48);
+    p.scheduleGop(new Uint8Array(gop.buffer), 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    expect(ctxOptions[0]).toEqual({ sampleRate: 48_000 });
+    expect(p.timelineDiagnostics.rateMismatch).toBe(false);
+  });
+
+  it("falls back to the device rate when the engine rejects an explicit rate", () => {
+    rejectExplicitRate = true;
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 48);
+    // Must still schedule (and still play) on an engine that has no
+    // constructor option — just without the sample-exact guarantee.
+    p.scheduleGop(new Uint8Array(gop.buffer), 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
+    });
+    expect(createdSources).toHaveLength(1);
+    const d = p.timelineDiagnostics;
+    expect(d.ctxSampleRate).toBe(44_100);
+    expect(d.rateMismatch).toBe(true);
+  });
+
+  it("reports a zero boundary residual when GOP lengths tile the timeline", () => {
+    const p = new AudioPlayer();
+    // 30 fps, 48 kHz → exactly 1600 samples per frame; a 30-frame GOP is 1s.
+    const gop = new Float32Array(2 * 48_000);
+    const bytes = new Uint8Array(gop.buffer);
+    for (let k = 0; k < 3; k++) {
+      p.scheduleGop(bytes, k * 30, timelineHeader, {
+        sampleRate: 48_000,
+        channels: 2,
+        audioKey: `gop-${k}`,
+      });
+    }
+    const d = p.timelineDiagnostics;
+    expect(d.scheduled).toBe(3);
+    expect(d.worstBoundaryResidual).toBeCloseTo(0, 9);
+    expect(d.epochShiftTotal).toBe(0);
+    expect(d.pastDrops).toBe(0);
+  });
+
+  it("counts a duplicate offer without scheduling or shifting the epoch", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 48_000);
+    const bytes = new Uint8Array(gop.buffer);
+    p.scheduleGop(bytes, 0, timelineHeader, {
+      sampleRate: 48_000, channels: 2, audioKey: "gop-0",
+    });
+    audioCtx.currentTime = 0.5;
+    p.scheduleGop(bytes, 0, timelineHeader, {
+      sampleRate: 48_000, channels: 2, audioKey: "gop-0",
+    });
+    const d = p.timelineDiagnostics;
+    expect(d.duplicateDrops).toBe(1);
+    expect(d.scheduled).toBe(1);
+    expect(d.epochShiftTotal).toBe(0);
+  });
+
+  it("anchoring on a GOP that starts after the playback frame keeps it in the future", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 48_000); // 1s stereo
+    const bytes = new Uint8Array(gop.buffer);
+    // The video is at frame 10, but the only audio available is the NEXT
+    // GOP (frame 30) — its own GOP's decode failed or was already consumed.
+    // Anchoring on the future GOP would start it immediately and silence
+    // frames 10..30; it must instead land where the video will reach it.
+    p.scheduleGop(bytes, 30, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-1",
+      playbackFrame: 10,
+    });
+    expect(createdSources).toHaveLength(1);
+    // frame 30 − frame 10 = 20 frames at 30 fps = 2/3 s from now.
+    expect(createdSources[0].start.mock.calls[0][0]).toBeCloseTo(2 / 3, 4);
+    expect(createdSources[0].start.mock.calls[0][1]).toBe(0);
+    // And the audio clock must report the video's position, not the GOP's.
+    expect(p.mediaPosition).toBeCloseTo(10 / 30, 4);
   });
 });
 

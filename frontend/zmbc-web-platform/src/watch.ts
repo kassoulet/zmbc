@@ -9,8 +9,8 @@
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset, ScalingMode, SCALING_MODES, scalingModeLabel } from "zmbc-web-player-shared/shaders";
-import { AudioPlayer } from "zmbc-web-player-shared/audio";
-import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
+import { AudioPlayer, installAudioTraceHook } from "zmbc-web-player-shared/audio";
+import { gopAudioOffset, resyncFrame } from "zmbc-web-player-shared/audio-sync";
 import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
@@ -132,6 +132,8 @@ class WatchApp {
   private animId = 0;
   private header: HeaderInfo | null = null;
   private audio = new AudioPlayer();
+  /** Removes the `__zmbcAudioTrace()` console hook on destroy. */
+  private _audioTraceCleanup: (() => void) | null = installAudioTraceHook(this.audio);
   /** PCM GOPs decoded while paused. They are retained until playback starts
    * so decode-ahead cannot silently discard the next boundary's audio. */
   private _audioGeneration = -1;
@@ -753,11 +755,21 @@ class WatchApp {
 
     if (now - this.lastFrameTime >= interval) {
       const max = this.decoder.frameCount;
-      if (this.currentFrame + 1 >= max) {
+      // Reconcile against the audio clock before advancing. Inert while A/V
+      // agree within MAX_AV_DRIFT_FRAMES; past that the audio clock wins, so a
+      // late GOP's epoch shift cannot become permanent drift. See resyncFrame.
+      const target = resyncFrame({
+        currentFrame: this.currentFrame,
+        wallTarget: this.currentFrame + 1,
+        audioPosition: this.audio.mediaPosition,
+        framerateNum: this.header.framerate_num,
+        framerateDen: this.header.framerate_den,
+      });
+      if (target >= max) {
         this.pause();
         return;
       }
-      this.currentFrame++;
+      this.currentFrame = target;
       this.lastFrameTime = now - ((now - this.lastFrameTime) % interval);
       this.showFrame(this.currentFrame, true).catch((e) => setStatus(`Decode error: ${e.message}`));
     }
@@ -864,6 +876,7 @@ class WatchApp {
       cachedAudioDuration: this.audio.cachedBufferDuration,
       audioContextState: this.audio.contextState,
       audioSourceActive: this.audio.hasActiveSource,
+      audioTimeline: this.audio.timelineDiagnostics,
       gopCacheSize: this.decoder.gopCacheSize,
       gopCacheBytes: this.decoder.gopCacheBytes,
       prefetchQueueLen: this.decoder.prefetchQueueLength,
@@ -1140,6 +1153,10 @@ class WatchApp {
       this._perfPlotTimer = null;
     }
     this._pendingPcmAudio.clear();
+    if (this._audioTraceCleanup) {
+      this._audioTraceCleanup();
+      this._audioTraceCleanup = null;
+    }
     this.audio.close();
     // Release the WebGL context — wasm-bindgen objects aren't the only
     // thing that isn't GC'd: browsers cap live WebGL contexts and force-lose

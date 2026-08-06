@@ -24,6 +24,128 @@
 import { audioTimelineSeconds, gopAudioOffset } from "./audio-sync";
 import type { HeaderInfo } from "./decoder";
 
+/** One `scheduleGop` decision, recorded for gap attribution.
+ *
+ *  Audio gaps have two independent causes and they need different fixes, so
+ *  the trace is built to separate them:
+ *   - **correctness** — the buffer does not fill its slot on the media
+ *     timeline. Shows up as a non-zero `residual` between consecutive GOPs
+ *     (`bufferDuration` vs the next GOP's `mediaStart` step).
+ *   - **latency** — the buffer arrived after its slot had begun. Shows up as
+ *     a non-zero `lateBy`, and as `epochAfter != epochBefore`.
+ *  A mismatch between `ctxSampleRate` and `bufferSampleRate` means every
+ *  buffer is being resampled, and `dropped` records GOPs that were refused. */
+export interface AudioScheduleTrace {
+  key: string;
+  startFrame: number;
+  /** Absolute media time this GOP's first sample belongs at (seconds). */
+  mediaStart: number;
+  /** Length of the decoded buffer (seconds), at `bufferSampleRate`. */
+  bufferDuration: number;
+  /** Web Audio clock time the buffer was aimed at. */
+  scheduledAt: number;
+  ctxNow: number;
+  /** `ctxNow − scheduledAt` when positive: how far behind its slot it was. */
+  lateBy: number;
+  epochBefore: number | null;
+  epochAfter: number | null;
+  ctxSampleRate: number;
+  bufferSampleRate: number;
+  /** Why this GOP was refused, or null when it was scheduled. */
+  dropped: "past" | null;
+}
+
+/** Rolled-up timeline health, for the player details overlay. */
+export interface AudioTimelineDiagnostics {
+  ctxSampleRate: number | null;
+  bufferSampleRate: number | null;
+  /** True when buffers are being resampled by the output path. */
+  rateMismatch: boolean;
+  /** Total seconds the epoch has been slid forward by late GOPs. */
+  epochShiftTotal: number;
+  lastLateBy: number;
+  /** Largest |bufferDuration − media-timeline slot| over the trace window.
+   *  Non-zero means the decoded GOP lengths and the timeline disagree. */
+  worstBoundaryResidual: number;
+  scheduled: number;
+  duplicateDrops: number;
+  pastDrops: number;
+  anchorPastEndDrops: number;
+}
+
+declare global {
+  interface Window {
+    /** Debug hook installed by the players: prints the audio schedule trace
+     *  and the rolled-up timeline diagnostics. Type `__zmbcAudioTrace()` in
+     *  the console while a gap is audible. Documented in OPUS.md. */
+    __zmbcAudioTrace?: () => void;
+  }
+}
+
+/** Install the `__zmbcAudioTrace()` console hook for `player`. Returns a
+ *  disposer the caller detaches in `destroy()` so a route change cannot leave
+ *  the hook pointing at a closed AudioPlayer. */
+export function installAudioTraceHook(player: AudioPlayer): () => void {
+  const previous = window.__zmbcAudioTrace;
+  window.__zmbcAudioTrace = () => {
+    // eslint-disable-next-line no-console
+    console.log(
+      formatAudioTimelineTrace(player.timelineTrace),
+      "\n\n",
+      player.timelineDiagnostics,
+    );
+  };
+  return () => {
+    window.__zmbcAudioTrace = previous;
+  };
+}
+
+/** Render a schedule trace as a fixed-width table for console inspection.
+ *
+ *  `resid` is `bufferDuration − (next mediaStart − this mediaStart)` in ms, the
+ *  correctness signal; `late` is the latency signal. Both zero everywhere means
+ *  the scheduler is doing its job and a remaining gap is elsewhere (output
+ *  path, decoder, or the encoder). See OPUS.md for the decision tree. */
+export function formatAudioTimelineTrace(
+  trace: readonly AudioScheduleTrace[],
+): string {
+  if (trace.length === 0) return "(no GOPs scheduled yet)";
+  const scheduled = trace.filter((t) => t.dropped === null);
+  const slotOf = new Map<string, number>();
+  const ordered = [...scheduled].sort((a, b) => a.startFrame - b.startFrame);
+  for (let i = 0; i + 1 < ordered.length; i++) {
+    slotOf.set(ordered[i].key, ordered[i + 1].mediaStart - ordered[i].mediaStart);
+  }
+  const ms = (v: number) => (v * 1000).toFixed(1);
+  const head =
+    "frame      media    bufDur   sched     now      late   resid  epochΔ  rate     state";
+  const rows = trace.map((t) => {
+    const slot = slotOf.get(t.key);
+    const resid = slot !== undefined ? ms(t.bufferDuration - slot) : "—";
+    const epochD =
+      t.epochBefore !== null && t.epochAfter !== null
+        ? ms(t.epochAfter - t.epochBefore)
+        : "anchor";
+    const rate =
+      t.ctxSampleRate === t.bufferSampleRate
+        ? String(t.ctxSampleRate)
+        : `${t.bufferSampleRate}→${t.ctxSampleRate}`;
+    return [
+      String(t.startFrame).padStart(6),
+      t.mediaStart.toFixed(3).padStart(9),
+      t.bufferDuration.toFixed(3).padStart(9),
+      t.scheduledAt.toFixed(3).padStart(8),
+      t.ctxNow.toFixed(3).padStart(8),
+      ms(t.lateBy).padStart(9),
+      String(resid).padStart(7),
+      String(epochD).padStart(7),
+      rate.padStart(8),
+      (t.dropped ?? "ok").padStart(6),
+    ].join(" ");
+  });
+  return [head, ...rows].join("\n");
+}
+
 export class AudioPlayer {
   private ctx: AudioContext | null = null;
   private _src: AudioBufferSourceNode | null = null;
@@ -55,16 +177,68 @@ export class AudioPlayer {
   private _audioEpochTime: number | null = null;
   /** Sources already placed on the Web Audio timeline, keyed by GOP. */
   private _scheduledSources = new Map<string, AudioBufferSourceNode>();
+  /** Every GOP key placed on the CURRENT epoch, whether or not its source is
+   *  still alive. `_scheduledSources` cannot serve as the dedup guard on its
+   *  own: `onended` removes finished sources, and the players re-offer the
+   *  current GOP on every play press and every hidden-tab keep-alive tick.
+   *  Once a GOP's source had ended, the stale re-offer was scheduled again at
+   *  `ctx.currentTime` (replaying it over live audio) and its "lateness" —
+   *  a whole GOP — was added to the epoch, pushing every later GOP a full GOP
+   *  duration into the future. Cleared only by `resetTimeline()`. */
+  private _epochScheduledKeys = new Set<string>();
+
+  // ── Gap diagnostics (see AudioScheduleTrace) ────────────────────────
+  /** Ring of recent scheduling decisions, newest last. */
+  private _trace: AudioScheduleTrace[] = [];
+  private static readonly TRACE_CAPACITY = 256;
+  private _epochShiftTotal = 0;
+  private _lastLateBy = 0;
+  private _duplicateDrops = 0;
+  private _pastDrops = 0;
+  private _anchorPastEndDrops = 0;
+
+  private _recordTrace(entry: AudioScheduleTrace): void {
+    this._trace.push(entry);
+    if (this._trace.length > AudioPlayer.TRACE_CAPACITY) this._trace.shift();
+  }
 
   /** Duration (seconds) of the crossfade ramp when transitioning between
    *  GOP blocks. The old source is faded out over this duration while the
    *  new source fades in — the overlap masks the decode-latency gap. */
   private static readonly CROSSFADE_MS = 0.08;
 
-  /** Get or create the AudioContext + master volume gain node. */
-  private ensureCtx(): AudioContext {
+  /** Construct an AudioContext running at `rate` when the engine allows it.
+   *
+   *  Container PCM is always 48 kHz (the WASM decoder rejects anything else),
+   *  but a default-constructed AudioContext adopts the *output device's* rate.
+   *  Matching the two keeps every `AudioBuffer` on the sample-exact path
+   *  instead of being resampled per source node, which is what
+   *  `scheduleGop`'s butt-splice arithmetic assumes. Measured cost of the
+   *  mismatch in Chromium is about −78 dB of broadband resampling error with
+   *  no discontinuity at the splice, so this is correctness hygiene rather
+   *  than a fix for audible gaps — see OPUS.md.
+   *
+   *  Engines that reject an explicit rate (older Safari/Firefox) fall back to
+   *  the device rate, which still plays correctly. */
+  private static createContext(rate?: number): AudioContext {
+    if (rate !== undefined && Number.isFinite(rate) && rate > 0) {
+      try {
+        return new AudioContext({ sampleRate: rate });
+      } catch {
+        /* engine rejected the explicit rate — use the device default */
+      }
+    }
+    return new AudioContext();
+  }
+
+  /** Get or create the AudioContext + master volume gain node.
+   *
+   *  @param preferredRate PCM sample rate of the content, when known. Only
+   *   honoured on the call that actually creates the context.
+   */
+  private ensureCtx(preferredRate?: number): AudioContext {
     if (!this.ctx) {
-      this.ctx = new AudioContext();
+      this.ctx = AudioPlayer.createContext(preferredRate);
       this._volumeGain = this.ctx.createGain();
       this._volumeGain.gain.value = this._volume;
       this._volumeGain.connect(this.ctx.destination);
@@ -125,7 +299,7 @@ export class AudioPlayer {
       audioKey?: string;
     },
   ): void {
-    const ctx = this.ensureCtx();
+    const ctx = this.ensureCtx(opts?.pcm?.sampleRate);
     if (ctx.state === "suspended") {
       ctx.resume(); // fire-and-forget; AudioContext resumes asynchronously
     }
@@ -310,11 +484,15 @@ export class AudioPlayer {
         opts.sampleRate <= 0 || !Number.isFinite(opts.sampleRate) ||
         audioBytes.byteLength % 4 !== 0) return;
 
-    const ctx = this.ensureCtx();
+    const ctx = this.ensureCtx(opts.sampleRate);
     if (ctx.state === "suspended") ctx.resume();
 
     const key = opts.audioKey ?? `timeline:${startFrame}:${audioBytes.byteLength}`;
-    if (this._scheduledSources.has(key)) return;
+    // Scheduled at most once per epoch — see `_epochScheduledKeys`.
+    if (this._epochScheduledKeys.has(key)) {
+      this._duplicateDrops++;
+      return;
+    }
 
     const samples = new Float32Array(
       audioBytes.buffer,
@@ -323,6 +501,62 @@ export class AudioPlayer {
     );
     const frames = Math.floor(samples.length / opts.channels);
     if (frames === 0) return;
+    // Duration is known without building the buffer, so a GOP that turns out
+    // to be undue can be dropped before paying for the de-interleave below.
+    const bufferDuration = frames / opts.sampleRate;
+
+    const mediaStart = audioTimelineSeconds(startFrame, header);
+    const epochBefore = this._audioEpochTime;
+
+    // Anchor the timeline on the first schedule after load/seek, always on
+    // the *playback* frame when the caller supplied one. Two directions:
+    //  - playback is inside this GOP (seek mid-GOP): also start the buffer at
+    //    the corresponding in-GOP offset so the anchor doesn't replay audio
+    //    the video has passed. A seek near a GOP's end can push that offset
+    //    past this buffer — return without touching the epoch so the next
+    //    (containing) GOP anchors instead.
+    //  - this GOP starts AFTER the playback frame (its own GOP's audio never
+    //    arrived, or the startup gate timed out): it must land where the video
+    //    will reach it, not immediately. Anchoring on the GOP's own media time
+    //    started it at once, silencing everything up to it and leaving audio
+    //    permanently ahead of the picture.
+    let offset = 0;
+    if (this._audioEpochTime === null) {
+      const anchorFrame = opts.playbackFrame ?? startFrame;
+      if (anchorFrame > startFrame) {
+        offset = gopAudioOffset(anchorFrame, startFrame, header);
+        if (offset >= bufferDuration) {
+          this._anchorPastEndDrops++;
+          return;
+        }
+      }
+      this._audioEpochTime = ctx.currentTime - audioTimelineSeconds(anchorFrame, header);
+    }
+    const scheduledAt = this._audioEpochTime + mediaStart;
+
+    // Wholly in the past: every sample of this GOP was already due. Playing it
+    // now would lay stale audio over whatever is live, and treating its age as
+    // "lateness" below would drag the epoch forward by up to a full GOP.
+    // Dropping it is the only correct option — the content is gone either way.
+    if (scheduledAt + bufferDuration <= ctx.currentTime) {
+      this._pastDrops++;
+      this._recordTrace({
+        key,
+        startFrame,
+        mediaStart,
+        bufferDuration,
+        scheduledAt,
+        ctxNow: ctx.currentTime,
+        lateBy: ctx.currentTime - scheduledAt,
+        epochBefore,
+        epochAfter: this._audioEpochTime,
+        ctxSampleRate: ctx.sampleRate,
+        bufferSampleRate: opts.sampleRate,
+        dropped: "past",
+      });
+      return;
+    }
+
     const buffer = ctx.createBuffer(opts.channels, frames, opts.sampleRate);
     for (let channel = 0; channel < opts.channels; channel++) {
       const channelData = buffer.getChannelData(channel);
@@ -331,37 +565,37 @@ export class AudioPlayer {
       }
     }
 
-    const mediaStart = audioTimelineSeconds(startFrame, header);
-    // Anchor the timeline on the first schedule after load/seek. When the
-    // caller starts mid-GOP (e.g. a seek), align the buffer to the current
-    // frame's offset inside the GOP instead of the GOP's first sample. A seek
-    // near the end of a GOP can push the anchor offset past this buffer's
-    // end — return without touching the epoch so the next (containing) GOP
-    // anchors the timeline instead.
-    let offset = 0;
-    if (this._audioEpochTime === null) {
-      let anchorMedia = mediaStart;
-      if (opts.playbackFrame !== undefined && opts.playbackFrame > startFrame) {
-        offset = gopAudioOffset(opts.playbackFrame, startFrame, header);
-        anchorMedia = audioTimelineSeconds(opts.playbackFrame, header);
-      }
-      if (offset >= buffer.duration) return;
-      this._audioEpochTime = ctx.currentTime - anchorMedia;
-    }
-    const scheduledAt = this._audioEpochTime + mediaStart;
     const lateBy = Math.max(0, ctx.currentTime - scheduledAt);
     // A late callback must not try to start in the past, and must not skip
     // content or leave a silent hole: start now at the playback offset and
-    // shift the epoch forward by the stall so the timeline stays continuous
-    // (the video is equally stalled at the GOP boundary, so alignment holds).
-    // When the anchor started mid-GOP (offset > 0) the buffer deliberately
-    // begins at `now` and the next GOP must land where the current buffer
-    // ends — shifting the epoch here would double-advance the timeline and
-    // leave a gap of `offset` seconds before the next GOP.
+    // shift the epoch forward by the stall so the timeline stays continuous.
+    // The epoch shift keeps *audio* contiguous but moves the audio clock
+    // relative to the video clock, so the players follow `mediaPosition`
+    // rather than the wall clock — otherwise each stall becomes permanent
+    // A/V drift. When the anchor started mid-GOP (offset > 0) the buffer
+    // deliberately begins at `now` and the next GOP must land where the
+    // current buffer ends — shifting the epoch here would double-advance the
+    // timeline and leave a gap of `offset` seconds before the next GOP.
     const when = Math.max(ctx.currentTime, scheduledAt);
     if (lateBy > 0 && offset === 0) {
       this._audioEpochTime += lateBy;
+      this._epochShiftTotal += lateBy;
     }
+    this._lastLateBy = lateBy;
+    this._recordTrace({
+      key,
+      startFrame,
+      mediaStart,
+      bufferDuration,
+      scheduledAt,
+      ctxNow: ctx.currentTime,
+      lateBy,
+      epochBefore,
+      epochAfter: this._audioEpochTime,
+      ctxSampleRate: ctx.sampleRate,
+      bufferSampleRate: opts.sampleRate,
+      dropped: null,
+    });
 
     const src = ctx.createBufferSource();
     src.buffer = buffer;
@@ -372,6 +606,7 @@ export class AudioPlayer {
     if (volGain) gain.connect(volGain);
     else gain.connect(ctx.destination);
     this._scheduledSources.set(key, src);
+    this._epochScheduledKeys.add(key);
     src.onended = () => {
       if (this._scheduledSources.get(key) === src) this._scheduledSources.delete(key);
       if (this._src === src) {
@@ -398,10 +633,55 @@ export class AudioPlayer {
       try { this._src.stop(now); } catch { /* already ended */ }
     }
     this._scheduledSources.clear();
+    // The dedup set is per-epoch: a seek re-anchors, so the same GOP legitimately
+    // needs scheduling again against the new epoch.
+    this._epochScheduledKeys.clear();
     this._audioEpochTime = null;
     this._src = null;
     this._gain = null;
     this._playingKey = null;
+  }
+
+  // ── Gap diagnostics ─────────────────────────────────────────────────
+
+  /** Recent scheduling decisions, oldest first. Dump this when investigating
+   *  audio gaps — the field docs on [`AudioScheduleTrace`] say which cause
+   *  each field discriminates. */
+  get timelineTrace(): readonly AudioScheduleTrace[] {
+    return this._trace;
+  }
+
+  /** Rolled-up timeline health for the details overlay.
+   *
+   *  `worstBoundaryResidual` pairs consecutive *scheduled* GOPs by start frame
+   *  and compares each buffer's length against the step to the next GOP's
+   *  media start. Zero means decoded GOP lengths tile the timeline exactly, so
+   *  any remaining gap is a latency or scheduling problem, not a sample-count
+   *  problem. */
+  get timelineDiagnostics(): AudioTimelineDiagnostics {
+    const scheduled = this._trace.filter((t) => t.dropped === null);
+    const ordered = [...scheduled].sort((a, b) => a.startFrame - b.startFrame);
+    let worst = 0;
+    for (let i = 0; i + 1 < ordered.length; i++) {
+      const slot = ordered[i + 1].mediaStart - ordered[i].mediaStart;
+      // Adjacent GOPs only: a gap in the sequence (seek, drop) is not a residual.
+      if (slot <= 0) continue;
+      const residual = Math.abs(ordered[i].bufferDuration - slot);
+      if (residual > worst && residual < slot) worst = residual;
+    }
+    const last = this._trace[this._trace.length - 1];
+    return {
+      ctxSampleRate: this.ctx?.sampleRate ?? null,
+      bufferSampleRate: last?.bufferSampleRate ?? null,
+      rateMismatch: last !== undefined && last.ctxSampleRate !== last.bufferSampleRate,
+      epochShiftTotal: this._epochShiftTotal,
+      lastLateBy: this._lastLateBy,
+      worstBoundaryResidual: worst,
+      scheduled: scheduled.length,
+      duplicateDrops: this._duplicateDrops,
+      pastDrops: this._pastDrops,
+      anchorPastEndDrops: this._anchorPastEndDrops,
+    };
   }
 
   // ── Cache/state introspection (displayed in player details overlay) ──
@@ -485,9 +765,16 @@ export class AudioPlayer {
     this._cachedKey = null;
     this._playingKey = null;
     this._scheduledSources.clear();
+    this._epochScheduledKeys.clear();
     this._audioEpochTime = null;
     this._audioIds = new WeakMap();
     this._nextAudioId = 1;
+    this._trace = [];
+    this._epochShiftTotal = 0;
+    this._lastLateBy = 0;
+    this._duplicateDrops = 0;
+    this._pastDrops = 0;
+    this._anchorPastEndDrops = 0;
     this.ctx?.close();
     this.ctx = null;
   }

@@ -8,8 +8,8 @@ import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset, ScalingMode } from "zmbc-web-player-shared/shaders";
 import { getPlayerScaling, savePlayerScaling } from "zmbc-web-player-shared/user-preferences";
-import { AudioPlayer } from "zmbc-web-player-shared/audio";
-import { gopAudioOffset } from "zmbc-web-player-shared/audio-sync";
+import { AudioPlayer, installAudioTraceHook } from "zmbc-web-player-shared/audio";
+import { gopAudioOffset, resyncFrame } from "zmbc-web-player-shared/audio-sync";
 import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay";
 import JSZip from "jszip";
 import { canvasToBlob, isAvifSupported } from "zmbc-web-player-shared/image-format";
@@ -62,6 +62,8 @@ export class Player {
 
   /** Cleanup for the document.body drop zone (detached in destroy()). */
   private _dragDropCleanup: (() => void) | null = null;
+  /** Removes the `__zmbcAudioTrace()` console hook on destroy. */
+  private _audioTraceCleanup: (() => void) | null = null;
 
   private playing = false;
   private currentFrame = 0;
@@ -201,6 +203,7 @@ export class Player {
     });
 
     this.bindEvents();
+    this._audioTraceCleanup = installAudioTraceHook(this.audio);
     window.addEventListener("resize", this._onResize);
     window.addEventListener("focus", this._onWindowFocus);
     window.addEventListener("blur", this._onWindowBlur);
@@ -733,7 +736,16 @@ export class Player {
 
     if (elapsed >= intervalMs) {
       const max = this.decoder.frameCount;
-      const next = this.currentFrame + 1;
+      // Reconcile against the audio clock before advancing. Inert while A/V
+      // agree within MAX_AV_DRIFT_FRAMES; past that the audio clock wins, so a
+      // late GOP's epoch shift cannot become permanent drift. See resyncFrame.
+      const next = resyncFrame({
+        currentFrame: this.currentFrame,
+        wallTarget: this.currentFrame + 1,
+        audioPosition: this.audio.mediaPosition,
+        framerateNum: fNum,
+        framerateDen: fDen,
+      });
       if (next >= max) {
         // End of file reached.
         if (this.playlist.length > 1) {
@@ -938,6 +950,7 @@ export class Player {
       cachedAudioDuration: this.audio.cachedBufferDuration,
       audioContextState: this.audio.contextState,
       audioSourceActive: this.audio.hasActiveSource,
+      audioTimeline: this.audio.timelineDiagnostics,
       gopCacheSize: this.decoder.gopCacheSize,
       gopCacheBytes: this.decoder.gopCacheBytes,
       prefetchQueueLen: this.decoder.prefetchQueueLength,
@@ -1082,6 +1095,10 @@ export class Player {
     window.removeEventListener("focus", this._onWindowFocus);
     window.removeEventListener("blur", this._onWindowBlur);
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
+    if (this._audioTraceCleanup) {
+      this._audioTraceCleanup();
+      this._audioTraceCleanup = null;
+    }
     this.audio.close();
     // Release the WebGL context — browsers cap live contexts and force-lose
     // the oldest past the limit, so every /player visit that skips this

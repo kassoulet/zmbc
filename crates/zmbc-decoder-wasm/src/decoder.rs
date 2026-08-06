@@ -1689,6 +1689,162 @@ mod opus_tests {
         let error = decode_ogg_opus_pcm(b"", 3, None).expect_err("three channels are unsupported");
         assert!(error.contains("channel count"));
     }
+
+    // ── Audio-gap regressions (OPUS.md) ─────────────────────────────────
+    //
+    // The encoder emits one Opus packet per *video* frame, zero-padding each
+    // frame's PCM up to a libopus-legal frame size (`next_opus_frame_size`).
+    // Only exact divisors of 48000 escape: at 70.086 fps the padding is 28.6%
+    // of every packet, at 49.851 fps it is 49.8%. Since libopus is stateful
+    // across a GOP, that looked like a prime suspect for audible per-frame
+    // gating — it is not, and these tests pin down why so the hypothesis is
+    // not re-litigated:
+    //
+    //   * `per_frame_opus_padding_is_transparent` — padding costs nothing
+    //     measurable; the heavily-padded case is no worse than the unpadded
+    //     control.
+    //   * `pre_skip_alignment_is_exact` — no residual sample offset.
+    //   * `misaligned_carve_is_detectable` — the instrument used by the two
+    //     above genuinely detects a real misalignment, so their flat results
+    //     mean something. Without this, "we measured nothing" is unfalsifiable.
+    //
+    // They also guard the `1c4e80b` fix: advancing the carve by the R.8 count
+    // instead of each packet's decoded length regresses the third test.
+
+    /// Total reconstruction error, in dB relative to signal power, of a decoded
+    /// GOP against the ideal continuous 440 Hz tone that was encoded — with an
+    /// overall gain fitted out and the reference shifted by `delay` samples.
+    ///
+    /// A 440 Hz tone has a 109-sample period at 48 kHz, so a 1-sample
+    /// misalignment alone costs about -24 dB. Sweeping `delay` therefore
+    /// separates a constant sync offset from genuine codec distortion.
+    fn tone_error_db(pcm_f: &[f32], delay: i64) -> f64 {
+        const RATE: f64 = 48_000.0;
+        let n = pcm_f.len() / 2;
+        let lo = 16usize; // skip encoder warm-up
+        let ideal_at = |i: usize| -> f64 {
+            let t = i as i64 + delay;
+            (2.0 * std::f64::consts::PI * 440.0 * t as f64 / RATE).sin()
+        };
+        let (mut num, mut den) = (0f64, 0f64);
+        for i in lo..n {
+            let ideal = ideal_at(i);
+            num += ideal * pcm_f[i * 2] as f64;
+            den += ideal * ideal;
+        }
+        let scale = if den > 0.0 { num / den } else { 0.0 };
+        let (mut err, mut sig) = (0f64, 0f64);
+        for i in lo..n {
+            let ideal = scale * ideal_at(i);
+            let got = pcm_f[i * 2] as f64;
+            err += (got - ideal) * (got - ideal);
+            sig += ideal * ideal;
+        }
+        10.0 * (err / sig).log10()
+    }
+
+    /// Decode a raw-Opus GOP to interleaved f32, the way the player does.
+    fn decode_to_f32(payload: &[u8], pre_skip: u16, lens: &[u16], counts: &[usize]) -> Vec<f32> {
+        let pcm = decode_raw_opus_pcm(payload, pre_skip as usize, lens, counts, 2, None)
+            .expect("raw decode");
+        pcm.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// Zero-padding each video frame to a legal Opus duration does not distort
+    /// the decoded audio, at any framerate in the corpus.
+    #[test]
+    fn per_frame_opus_padding_is_transparent() {
+        let frames = 200usize;
+        // (label, samples/frame, padding share of each packet)
+        let cases = [
+            ("70.086 fps", 685usize, "28.6%"),
+            ("59.940 fps", 801usize, "16.6%"),
+            ("50.125 fps", 958usize, "0.2%"),
+            ("50.000 fps", 960usize, "0% (control)"),
+        ];
+        let mut measured = Vec::new();
+        for (label, per_frame, pad) in cases {
+            let (payload, pre_skip, lens) = encode_sine_raw_opus(frames, per_frame);
+            let pcm_f = decode_to_f32(&payload, pre_skip, &lens, &vec![per_frame; frames]);
+            let db = tone_error_db(&pcm_f, 0);
+            assert!(
+                db < -20.0,
+                "{label} ({pad} padding): reconstruction error {db:.1} dB is too high; \
+                 per-frame padding is distorting the audio"
+            );
+            measured.push((label, pad, db));
+        }
+        // The heavily-padded case must be no worse than the unpadded control.
+        // If padding ever does start costing something, this is what catches it.
+        let padded = measured[0].2;
+        let control = measured[3].2;
+        assert!(
+            padded <= control + 3.0,
+            "28.6%-padded ({padded:.1} dB) is materially worse than the unpadded \
+             control ({control:.1} dB) — padding has become audible"
+        );
+    }
+
+    /// `pre_skip` is discarded exactly, leaving no residual sample offset
+    /// between the decoded audio and the timeline the player schedules against.
+    #[test]
+    fn pre_skip_alignment_is_exact() {
+        let frames = 200usize;
+        for (label, per_frame) in [("70.086 fps", 685usize), ("50.000 fps", 960usize)] {
+            let (payload, pre_skip, lens) = encode_sine_raw_opus(frames, per_frame);
+            let pcm_f = decode_to_f32(&payload, pre_skip, &lens, &vec![per_frame; frames]);
+            let mut best = (0i64, f64::INFINITY);
+            for d in -8i64..=8 {
+                let db = tone_error_db(&pcm_f, d);
+                if db < best.1 {
+                    best = (d, db);
+                }
+            }
+            assert_eq!(
+                best.0, 0,
+                "{label}: decoded audio aligns best at a {} sample offset, so \
+                 pre_skip handling leaves a residual delay",
+                best.0
+            );
+        }
+    }
+
+    /// Instrument check for the two tests above: reintroducing the pre-`1c4e80b`
+    /// misaligned carve (advance by the R.8 count, not each packet's decoded
+    /// length) must be loudly detectable. If this ever stops failing, the
+    /// transparency assertions above are measuring nothing.
+    #[test]
+    fn misaligned_carve_is_detectable() {
+        use opus_decoder::OpusDecoder;
+        let frames = 200usize;
+        let per_frame = 685usize; // 28.6% padding — the misalignment source
+        let (payload, pre_skip, lens) = encode_sine_raw_opus(frames, per_frame);
+
+        let mut dec = OpusDecoder::new(48_000, 2).expect("decoder");
+        let mut buf = vec![0f32; OpusDecoder::MAX_FRAME_SIZE_48K * 2];
+        let mut stream: Vec<f32> = Vec::new();
+        let mut pos = 0usize;
+        for &len in lens.iter() {
+            let n = dec
+                .decode_float(&payload[pos..pos + len as usize], &mut buf, false)
+                .expect("decode");
+            pos += len as usize;
+            stream.extend_from_slice(&buf[..n * 2]);
+        }
+        let drop = (pre_skip as usize * 2).min(stream.len());
+        // The bug: take frames back-to-back from the padded stream, so every
+        // frame after the first is offset by the accumulated padding.
+        let bad = stream[drop..][..per_frame * frames * 2].to_vec();
+
+        let db = tone_error_db(&bad, 0);
+        assert!(
+            db > 20.0,
+            "a deliberately misaligned carve only measured {db:.1} dB of error — \
+             the transparency tests above cannot be trusted"
+        );
+    }
 }
 
 /// Parse JS `[{offset, is_keyframe},...]` into Rust `Vec<IndexEntry>`.
