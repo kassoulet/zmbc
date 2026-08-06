@@ -63,11 +63,12 @@ thing. The `.zmbc` index is a single fourcc-wrapped `"ZIDX"` chunk placed
 download the header + index in one read and know every GOP's byte offset,
 size, and frame count before fetching a single frame block. When encoding,
 the encoder reserves the fixed-size ZIDX chunk right after the header and
-rewrites it in place once all GOPs are written (a wrong CRC on the chunk
-means the index is bogus — mid-write or corrupted — and readers fall back to
-sequential scanning). Readers compute the GOP stream end from the Σ of the
-entry sizes, which lets appended chunks (e.g. `"META"`) live after the GOPs
-without disturbing any offset. Matroska's Cues element serves a similar
+rewrites it in place once all GOPs are written — at its **exact** size,
+compacting the tail so no zero padding survives in or after the chunk (a
+wrong CRC on the chunk means the index is bogus — mid-write or corrupted —
+and readers fall back to sequential scanning). Readers compute the GOP
+stream end from the Σ of the entry sizes, which lets appended chunks (e.g.
+`"META"`) live after the GOPs without disturbing any offset. Matroska's Cues element serves a similar
 purpose but requires parsing EBML to find it. The at-start placement is
 unconditional — the `"ZIDX"` chunk always follows the `"ZMBC"` header chunk
 (no header flag selects it).
@@ -125,7 +126,7 @@ content before the header is written.
 | `"ZMBC"` | Header | 32 bytes: `VERSION` through `reserved`. The 4-byte `"ZMBC"` fourcc itself serves as file magic. | One-time write |
 | `"GOP\0"` | GOP block | 28-byte lead-in (`GOP_LEADIN_SIZE` in `zmbc-core/src/gop_block.rs`) + optional 15-byte §6.35 `GopTimeAudio` + `gop_video_payload` + `gop_audio_payload` | CRC-32C over the entire content (lead-in + time-audio + video + audio). |
 | `"META"` | Metadata | Null-separated `name=value` pairs (e.g. `title=My Capture\0author=Alice\0`). No internal magic — the fourcc suffices. | **Re-computed** whenever metadata is updated |
-| "ZIDX" | Index | §E.7: located **immediately after the `"ZMBC"` header chunk** (always — no header flag selects the placement); content is `u32 LE entry_count` followed by per-GOP 5-byte entries (`u32 LE keyframe_block_size | u8 frame_count`) with **no sentinel**. The chunk is reserved at encode time and rewritten in place once the GOP stream is written; a CRC mismatch on this chunk means the index is bogus (readers fall back to sequential scanning). GOP count is capped at 255 frames/GOP (the `u8 frame_count`). | CRC-32C over the entire content |
+| "ZIDX" | Index | §E.7: located **immediately after the `"ZMBC"` header chunk** (always — no header flag selects the placement); content is exactly `u32 LE entry_count` + per-GOP 5-byte entries (`u32 LE keyframe_block_size | u8 frame_count`) with **no sentinel** and **no zero padding** (the reservation is compacted at finalize). A CRC mismatch on this chunk means the index is bogus (readers fall back to sequential scanning). GOP count is capped at 255 frames/GOP (the `u8 frame_count`). | CRC-32C over the entire content |
 
 ### Metadata Format — null-separated `name=value`
 
@@ -623,12 +624,15 @@ The encoder reserves a fixed-size `"ZIDX"` chunk right after the header
 chunk and rewrites it in place at the end of encoding — so the first GOP
 chunk never moves, and the file can be read with one read (header + index).
 
-**`"ZIDX"` chunk content:** `4 + M × 5` bytes — a `u32 LE entry_count`
-prefix followed by `M` per-GOP 5-byte entries:
+**`"ZIDX"` chunk content:** exactly `4 + M × 5` bytes — a `u32 LE
+entry_count` prefix followed by `M` per-GOP 5-byte entries:
 `u32 LE keyframe_block_size | u8 frame_count`. **No sentinel.** The chunk's
-CRC-32C covers the entire content. The reserved chunk may be larger than
-`4 + M × 5` (padding zeros after the last entry) — readers derive the
-entry count from the prefix, not the chunk length.
+CRC-32C covers the entire content. The reservation is an upper bound, so
+when the actual index is smaller the encoder rewrites the chunk at its
+exact size and compacts the GOP stream forward (truncating the file) —
+there is **no zero padding in or after the ZIDX chunk**, and the first GOP
+chunk always starts immediately at the ZIDX chunk's end. Readers derive
+the entry count from the prefix; the chunk header length is exact.
 
 **GOP frame-count cap:** `u8 frame_count` limits GOPs to 255 frames. The
 encoder's default keyframe interval is 255 frames; longer runs produce

@@ -26,7 +26,11 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   against the index's entry count to detect stale indexes). Encoders
   reserve the fixed-size chunk at encode time and rewrite it in place at
   finalize (a CRC mismatch means the index is bogus — readers fall back
-  to sequential scanning). Readers compute the GOP stream end from the Σ
+  to sequential scanning). The rewrite is **exact-size — no zero
+  padding in or after the ZIDX chunk**: when the reservation exceeds
+  the actual index, the encoder compacts the GOP stream forward and
+  truncates the file, so the first GOP chunk always starts immediately
+  at the ZIDX chunk's end. Readers compute the GOP stream end from the Σ
   of entry sizes, so the `"META"` chunk is now **appended after the
   GOPs**. Touched: `zmbc-core` (footer/seekable/reader), desktop + wasm
   encoders, wasm decoder, TS streaming decoder, `verify`, `validate`,

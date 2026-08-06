@@ -585,7 +585,7 @@ pub(crate) fn run_encode_from_video(
     header
         .write(std::io::Cursor::new(&mut header_seed[..]))
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
-    let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
+    let mut footer = FooterIndexTracker::new(header_seed, emit_footer, output_path);
     if emit_footer {
         let est_frames: u64 = probes
             .iter()

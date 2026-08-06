@@ -1875,7 +1875,7 @@ fn write_zmbc_reencode(
     header
         .write(std::io::Cursor::new(&mut header_seed[..]))
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
-    let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
+    let mut footer = FooterIndexTracker::new(header_seed, emit_footer, output_path);
     // §E.7: reserve the ZIDX chunk. Worst case = one 1-frame GOP per frame;
     // the actual count is ceil(total/interval) but reservation only needs to
     // be an upper bound.

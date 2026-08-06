@@ -1,5 +1,5 @@
-use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 
 use crc32c::crc32c_append;
 use zmbc_core::chunk::{compute_chunk_crc, write_chunk, ChunkHeader, CHUNK_HEADER_SIZE};
@@ -108,9 +108,13 @@ pub(crate) fn reconcile_written_frame_count(
 ///
 /// §E.7: the `"ZIDX"` chunk is **reserved right after the ZMBC header** at
 /// a fixed size (`u32 entry_count` prefix + 5-byte entries, no ZMBC
-/// sentinel), then rewritten in place by [`Self::finalize`] once all GOPs
-/// are on disk. The reserved length stays in the chunk header so the first
-/// GOP never moves; extra reserved bytes are zero padding.
+/// sentinel) so the GOP stream can be written without knowing its own
+/// length, then rewritten by [`Self::finalize`] once all GOPs are on disk.
+/// `finalize` writes the chunk at its **exact** size (no zero padding) and,
+/// when the reservation was larger than needed, compacts the file tail
+/// (moves the GOPs forward and truncates) so there are no padding bytes in
+/// or after the ZIDX chunk — the first GOP always starts immediately at the
+/// ZIDX chunk's end.
 ///
 /// Two-way coupling with the BufWriter is unavoidable here: BufWriter
 /// doesn't expose its cursor, so we read the file size from the
@@ -120,6 +124,10 @@ pub(crate) struct FooterIndexTracker {
     pub(crate) entries: Vec<IndexEntry>,
     /// True if the user passed `--no-footer-index`.
     emit: bool,
+    /// §E.7: output file path — reopened read+write by [`Self::finalize`]
+    /// to compact the tail when the ZIDX reservation is larger than the
+    /// actual index.
+    output_path: String,
     /// §E.7: number of reserved entries (chunk content = 4 + 5 × this).
     reserved_entries: u32,
     /// §E.7: file-absolute offset of the reserved ZIDX chunk's content
@@ -148,12 +156,17 @@ pub(crate) struct FooterIndexTracker {
 }
 
 impl FooterIndexTracker {
-    pub(crate) fn new(header_bytes: [u8; zmbc_core::HEADER_SIZE], emit: bool) -> Self {
+    pub(crate) fn new(
+        header_bytes: [u8; zmbc_core::HEADER_SIZE],
+        emit: bool,
+        output_path: &str,
+    ) -> Self {
         let mut header_content = [0u8; 32];
         header_content.copy_from_slice(&header_bytes[4..]); // strip MAGIC
         Self {
             entries: Vec::new(),
             emit,
+            output_path: output_path.to_string(),
             reserved_entries: 0,
             zidx_content_offset: 0,
             current_gop_size: 0,
@@ -169,10 +182,10 @@ impl FooterIndexTracker {
     /// Writes a placeholder chunk header (length = `4 + 5 × reserved_entries`,
     /// CRC placeholder) followed by that many zero bytes. The caller must
     /// invoke this immediately after writing the ZMBC header chunk, before
-    /// any GOP chunks. `finalize` later seeks back and rewrites the content
-    /// (real entry count + 5-byte entries) and the header CRC in place;
-    /// the chunk length stays at the reserved size so GOP offsets are
-    /// unaffected.
+    /// any GOP chunks. The reservation is an upper bound: GOPs are written
+    /// right after it, and `finalize` later seeks back, rewrites the chunk
+    /// at its **exact** size and compacts the tail to remove the unused
+    /// reservation — so the final file has no padding in or after ZIDX.
     pub(crate) fn reserve_index_at_start(
         &mut self,
         buf: &mut BufWriter<File>,
@@ -267,17 +280,21 @@ impl FooterIndexTracker {
         Ok(())
     }
 
-    /// Write the final index array and back-patch the header's GOP count.
+    /// Write the final index array, compact the tail, and back-patch the
+    /// header's GOP count.
     ///
     /// §E.7: seeks back to the reserved ZIDX chunk and rewrites the content
-    /// (`u32 entry_count` + 5-byte entries, zero-padded to the reserved
-    /// size) and the chunk-header CRC in place, then back-patches the
+    /// (`u32 entry_count` + 5-byte entries — **exactly** `4 + 5 × actual
+    /// entries` bytes, no zero padding) and the chunk-header CRC in place.
+    /// When the reservation was larger than the actual index, the file tail
+    /// (GOP stream) is compacted forward and the file truncated, so the
+    /// first GOP always starts immediately at the ZIDX chunk's end — no
+    /// padding bytes in or after the ZIDX chunk. Then back-patches the
     /// ZMBC header's `gop_count` u24 field (content offset 0x1D, file
     /// offset 0x29) with the actual GOP count — the header was written
     /// with 0 before the GOP count was known — plus its chunk CRC. Seeks
     /// back to EOF afterwards so appended chunks (META after the GOPs)
-    /// land after the GOP stream. The ZIDX chunk length field is left at
-    /// the reserved size so the first GOP never moves.
+    /// land after the GOP stream.
     pub(crate) fn finalize(&mut self, buf: &mut BufWriter<File>) -> Result<(), String> {
         if !self.emit {
             return Ok(());
@@ -294,9 +311,11 @@ impl FooterIndexTracker {
                 self.reserved_entries
             ));
         }
-        // Build content: u32 entry_count + 5-byte entries, zero-padded
-        // to the reserved size.
-        let mut content = vec![0u8; reserved_len];
+        // Build the exact content: u32 entry_count + 5-byte entries — no
+        // padding to the reserved size.
+        let actual_len =
+            ZIDX_AT_START_COUNT_SIZE + self.entries.len() * zmbc_core::INDEX_ENTRY_SIZE_AT_START;
+        let mut content = vec![0u8; actual_len];
         content[..4].copy_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for (i, entry) in self.entries.iter().enumerate() {
             let off = ZIDX_AT_START_COUNT_SIZE + i * zmbc_core::INDEX_ENTRY_SIZE_AT_START;
@@ -306,7 +325,7 @@ impl FooterIndexTracker {
         let crc = compute_chunk_crc(&content);
         let header = ChunkHeader {
             name: *b"ZIDX",
-            length: reserved_len as u32,
+            length: actual_len as u32,
             crc32c: crc,
         };
         buf.flush()
@@ -323,6 +342,50 @@ impl FooterIndexTracker {
             .map_err(|e| format!("write index content: {e}"))?;
         buf.flush()
             .map_err(|e| format!("flush after index rewrite: {e}"))?;
+
+        // ── Compact the tail when the reservation was larger ─────────
+        // The GOPs were written right after the (oversized) reservation.
+        // Move them forward by `gap` and truncate, so no zero padding sits
+        // in or after the ZIDX chunk. The move is forward-ordered (dst <
+        // src), so it never overwrites unread data. The BufWriter is
+        // flushed and idle; a second read+write handle on the same path
+        // does the copy, then the BufWriter re-seeks below.
+        let gap = reserved_len.saturating_sub(actual_len);
+        if gap > 0 {
+            let src = self.zidx_content_offset + reserved_len as u64;
+            let dst = self.zidx_content_offset + actual_len as u64;
+            let mut io = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.output_path)
+                .map_err(|e| format!("open {} for ZIDX compaction: {e}", self.output_path))?;
+            let file_len = io
+                .metadata()
+                .map_err(|e| format!("stat {} for ZIDX compaction: {e}", self.output_path))?
+                .len();
+            let mut pos = src;
+            let mut chunk = vec![0u8; 1 << 20];
+            while pos < file_len {
+                let n = ((file_len - pos) as usize).min(chunk.len());
+                io.seek(SeekFrom::Start(pos))
+                    .map_err(|e| format!("ZIDX compaction seek (read {pos}): {e}"))?;
+                io.read_exact(&mut chunk[..n])
+                    .map_err(|e| format!("ZIDX compaction read @ {pos}: {e}"))?;
+                io.seek(SeekFrom::Start(pos - gap as u64)).map_err(|e| {
+                    format!("ZIDX compaction seek (write {}): {e}", pos - gap as u64)
+                })?;
+                io.write_all(&chunk[..n])
+                    .map_err(|e| format!("ZIDX compaction write @ {}: {e}", pos - gap as u64))?;
+                pos += n as u64;
+            }
+            io.set_len(file_len - gap as u64)
+                .map_err(|e| format!("ZIDX compaction truncate: {e}"))?;
+            eprintln!(
+                "[zmbc-encoder] ZIDX: wrote {} entries ({} bytes), compacted {gap} padding byte(s)",
+                self.entries.len(),
+                actual_len
+            );
+        }
 
         // ── Back-patch the ZMBC header's gop_count u24 field ──────────
         // Header content offset 0x1D (file offset 0x29 = 12 + 0x1D), then
@@ -351,5 +414,188 @@ impl FooterIndexTracker {
         buf.seek(SeekFrom::End(0))
             .map_err(|e| format!("seek to EOF after index rewrite: {e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::BufWriter;
+    use zmbc_core::chunk::{write_chunk, CHUNK_HEADER_SIZE};
+    use zmbc_core::{IndexEntry, ZIDX_AT_START_COUNT_SIZE};
+
+    /// ZMBC header chunk end: 12-byte chunk header + (36-byte header − 4
+    /// MAGIC bytes) = the fixed FIRST_GOP_OFFSET.
+    fn first_gop_offset() -> u64 {
+        (CHUNK_HEADER_SIZE + zmbc_core::HEADER_SIZE - 4) as u64
+    }
+
+    /// §E.7: an oversized ZIDX reservation must be rewritten at its exact
+    /// size and the tail compacted — no zero padding in or after ZIDX.
+    #[test]
+    fn finalize_writes_exact_zidx_and_compacts_padding() {
+        let dir = std::env::temp_dir().join("zmbc-footer-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("compact.zmbc");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let file = File::create(&path).unwrap();
+        let mut writer = BufWriter::new(file);
+        // Fake ZMBC header chunk (32-byte content).
+        write_chunk(&mut writer, b"ZMBC", &vec![0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
+
+        let header_seed = [0u8; zmbc_core::HEADER_SIZE];
+        let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
+        // Reserve 10 entries — far more than the 3 GOPs we will write.
+        footer.reserve_index_at_start(&mut writer, 10).unwrap();
+        assert_eq!(
+            footer.zidx_content_offset,
+            first_gop_offset() + CHUNK_HEADER_SIZE as u64
+        );
+
+        // Write 3 GOP chunks of 30 content bytes each (0xAA filler),
+        // with matching index entries (chunk-wrapped sizes).
+        let gop_chunk_size = CHUNK_HEADER_SIZE as u32 + 30;
+        for _ in 0..3u8 {
+            footer.entries.push(IndexEntry {
+                keyframe_block_size: gop_chunk_size,
+                frame_count: 5,
+            });
+            footer.recorded_frame_count += 5;
+            write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
+        }
+        footer.finalize(&mut writer).unwrap();
+        writer.flush().unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        let first_gop = first_gop_offset() as usize;
+
+        // ZIDX chunk at FIRST_GOP_OFFSET, EXACT length (4 + 3×5 = 19).
+        assert_eq!(&data[first_gop..first_gop + 4], b"ZIDX");
+        let zidx_len = u32::from_le_bytes(data[first_gop + 4..first_gop + 8].try_into().unwrap());
+        assert_eq!(zidx_len, 19, "ZIDX chunk must be exact size, no padding");
+
+        // Content: count=3 + 3 entries, and the tail of the content is a
+        // real entry (non-zero frame count) — not zero padding.
+        let content = &data[first_gop + 12..first_gop + 12 + 19];
+        let count = u32::from_le_bytes(content[0..4].try_into().unwrap());
+        assert_eq!(count, 3);
+        assert_ne!(content[18], 0, "last ZIDX byte is entry data, not padding");
+
+        // First GOP must start IMMEDIATELY after the ZIDX chunk.
+        let gop_start = first_gop + 12 + 19;
+        assert_eq!(&data[gop_start..gop_start + 4], b"GOP\0");
+        // File must end exactly at the last GOP's end (truncated — the 35
+        // unused reservation bytes are gone).
+        let expected_end = gop_start + 3 * (CHUNK_HEADER_SIZE + 30);
+        assert_eq!(
+            data.len(),
+            expected_end,
+            "file truncated to GOP stream end, no trailing padding"
+        );
+
+        // The GOP chunks must tile the file with no gaps: walk chunk
+        // headers from gop_start and land exactly on EOF. Any leftover
+        // zero padding between ZIDX and the GOP stream would break the
+        // walk (the first chunk would not be at gop_start).
+        let mut pos = gop_start;
+        let mut seen = 0;
+        while pos < expected_end {
+            assert_eq!(&data[pos..pos + 4], b"GOP\0", "chunk @ {pos} is GOP");
+            let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+            pos += CHUNK_HEADER_SIZE as usize + len as usize;
+            seen += 1;
+        }
+        assert_eq!(pos, expected_end, "chunk walk lands exactly on EOF");
+        assert_eq!(seen, 3);
+
+        // Round-trip: parse_from_start sees 3 entries and gop_base exactly
+        // at the first GOP chunk.
+        let mut cursor = std::io::Cursor::new(&data);
+        let idx =
+            zmbc_core::ZmbcIndex::parse_from_start(&mut cursor, 0, 0, data.len() as u64).unwrap();
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.gop_base, gop_start as u64);
+        assert_eq!(idx.stream_end(), expected_end as u64);
+    }
+
+    /// A chunk appended AFTER finalize (e.g. `"META"`) must land at the
+    /// post-compaction EOF — `finalize` seeks back to End(0), not to the
+    /// old (oversized) reservation end.
+    #[test]
+    fn append_after_finalize_lands_at_compacted_eof() {
+        let dir = std::env::temp_dir().join("zmbc-footer-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("append-meta.zmbc");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let file = File::create(&path).unwrap();
+        let mut writer = BufWriter::new(file);
+        write_chunk(&mut writer, b"ZMBC", &vec![0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
+
+        let header_seed = [0u8; zmbc_core::HEADER_SIZE];
+        let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
+        footer.reserve_index_at_start(&mut writer, 10).unwrap(); // oversized
+        let gop_chunk_size = CHUNK_HEADER_SIZE as u32 + 30;
+        for _ in 0..3u8 {
+            footer.entries.push(IndexEntry {
+                keyframe_block_size: gop_chunk_size,
+                frame_count: 5,
+            });
+            footer.recorded_frame_count += 5;
+            write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
+        }
+        footer.finalize(&mut writer).unwrap();
+        // META appended after finalize.
+        write_chunk(&mut writer, b"META", b"title=Hi\0").unwrap();
+        writer.flush().unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        let first_gop = first_gop_offset() as usize;
+        let zidx_len = u32::from_le_bytes(data[first_gop + 4..first_gop + 8].try_into().unwrap());
+        assert_eq!(zidx_len, 19); // exact — compaction ran
+        let gop_end = first_gop + 12 + zidx_len as usize + 3 * (CHUNK_HEADER_SIZE + 30);
+        // META must start exactly at the GOP stream end — no padding
+        // between the last GOP and META.
+        assert_eq!(&data[gop_end..gop_end + 4], b"META");
+        assert_eq!(data.len(), gop_end + CHUNK_HEADER_SIZE + 9);
+    }
+
+    /// No-compaction path: when the reservation is exact, the file layout
+    /// is unchanged (no compaction runs, no truncation needed).
+    #[test]
+    fn finalize_exact_reservation_has_no_gap() {
+        let dir = std::env::temp_dir().join("zmbc-footer-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("exact.zmbc");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let file = File::create(&path).unwrap();
+        let mut writer = BufWriter::new(file);
+        write_chunk(&mut writer, b"ZMBC", &vec![0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
+
+        let header_seed = [0u8; zmbc_core::HEADER_SIZE];
+        let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
+        footer.reserve_index_at_start(&mut writer, 3).unwrap();
+        for i in 0..3u8 {
+            footer.entries.push(IndexEntry {
+                keyframe_block_size: CHUNK_HEADER_SIZE as u32 + 30 + i as u32,
+                frame_count: 5,
+            });
+            footer.recorded_frame_count += 5;
+            write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
+        }
+        footer.finalize(&mut writer).unwrap();
+        writer.flush().unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        let first_gop = first_gop_offset() as usize;
+        assert_eq!(&data[first_gop..first_gop + 4], b"ZIDX");
+        let zidx_len = u32::from_le_bytes(data[first_gop + 4..first_gop + 8].try_into().unwrap());
+        assert_eq!(zidx_len, (ZIDX_AT_START_COUNT_SIZE + 3 * 5) as u32);
+        let gop_start = first_gop + 12 + zidx_len as usize;
+        assert_eq!(&data[gop_start..gop_start + 4], b"GOP\0");
+        assert_eq!(data.len(), gop_start + 3 * (CHUNK_HEADER_SIZE + 30));
     }
 }
