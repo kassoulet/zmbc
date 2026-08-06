@@ -364,6 +364,44 @@ describe("_ensurePrefetchPipeline", () => {
 // Background decode swap (_swapInNextQueue)
 // ═══════════════════════════════════════════════════════════════════════
 
+describe("GopAudio tuple integrity (OPUS-REVIEW R2a)", () => {
+  it("swapInNextQueue moves bytes, rate, channels and start frame together", () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._nextQueue = [new Uint8Array(4), new Uint8Array(4)];
+    decoder._nextQueueStartFrame = 8;
+    decoder._nextQueueAudio = {
+      bytes: new Uint8Array([1, 2, 3, 4]),
+      isPcm: true,
+      sampleRate: 48_000,
+      channels: 2,
+      startFrame: 8,
+    };
+
+    decoder._swapInNextQueue();
+
+    // The whole tuple must arrive. Before R2a this was five separate
+    // assignments, and a missed line published bytes with a stale rate or
+    // channel count — the desync class behind the OPUS.md audio gaps.
+    expect(decoder.lastAudio).toEqual(new Uint8Array([1, 2, 3, 4]));
+    expect(decoder.lastAudioPcm).toBe(true);
+    expect(decoder.lastAudioSampleRate).toBe(48_000);
+    expect(decoder.lastAudioChannels).toBe(2);
+    expect(decoder.lastAudioStartFrame).toBe(8);
+    // And the source is cleared, so a later swap cannot replay it.
+    expect(decoder._nextQueueAudio).toBeNull();
+  });
+
+  it("reports a consistent all-zero view when there is no audio", () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._lastAudio = null;
+    expect(decoder.lastAudio).toBeNull();
+    expect(decoder.lastAudioPcm).toBe(false);
+    expect(decoder.lastAudioSampleRate).toBe(0);
+    expect(decoder.lastAudioChannels).toBe(0);
+  });
+
+});
+
 describe("_swapInNextQueue", () => {
   beforeEach(() => {
     vi.clearAllMocks();

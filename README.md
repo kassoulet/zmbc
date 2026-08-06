@@ -28,7 +28,7 @@ zmbc-encoder pack --from-video capture.avi -o archive.zmbc
 |---|---|---|
 | Size | 2.1 GB | ~330 MB |
 | Video | zlib-3 (stateful) | zstd-19 (planar + SUB pre-filter) |
-| Audio | uncompressed PCM | Opus 160 kbps |
+| Audio | uncompressed PCM | Opus 128 kbps |
 | Container | AVI (per-frame idx1 index) | GOP-atomic + footer seek index |
 | Integrity | none | CRC-32C per GOP + whole-stream CRC |
 | Streaming | full download | range-request one GOP at a time |
@@ -103,7 +103,7 @@ zmbc-encoder pack --from-video video.avi -o output.zmbc [FLAGS]
 
 | Flag | Effect |
 |---|---|
-| `--audio-codec opus --opus-bitrate 160` | Opus audio (default: FLAC) |
+| `--audio-codec opus --opus-bitrate 128` | Opus audio (default: FLAC) |
 | `--keyframe-interval 256` | GOP size (default: 256) |
 | `--report report.html` | Self-contained HTML report with per-GOP stats |
 | `--multi-res` | Keep each input's native resolution per GOP |
@@ -181,7 +181,7 @@ npx serve dist   # or: python3 -m http.server -d dist
 Running 18 demoscene captures through both compression types (`--keyframe-interval 256`):
 
 - **Zstd vs Zlib:** ~25% smaller by weighted average. Gains are largest on high-motion XRGB8888 content. Zstd is the default; use `--mode zlib` for zlib compatibility.
-- **Opus vs FLAC:** audio shrinks 72–86% at 160 kbps — transparent quality with lossless video.
+- **Opus vs FLAC:** audio shrinks 72–86% at 128 kbps — transparent quality with lossless video.
 - **vs raw DOSBox AVI:** total size drops from 2.1 GB → ~330 MB (zstd + Opus).
 
 All files are lossless — bit-identical to source. Full breakdown: [`docs/COMPRESSION_BENCHMARK.md`](docs/COMPRESSION_BENCHMARK.md).
