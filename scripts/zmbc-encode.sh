@@ -65,6 +65,10 @@
 #                      CPU cores). Each zmbc-encoder also internally uses
 #                      $(nproc)-2 worker threads, so lower values reduce
 #                      system overload. Try -j 1 on memory-constrained hosts.
+#   --no-progress      Disable the batch progress bar. It is shown by default
+#                      when stdout is a terminal (piped output hides it
+#                      automatically): a live `encode [##------] 5/12` bar
+#                      tracking the whole batch, updated as each output finishes.
 #   -h, --help         Show this help
 
 set -euo pipefail
@@ -240,6 +244,7 @@ GENERATE_THUMBGRID=1     # default ON; --no-thumbnails sets this to 0
 GENERATE_SUMMARY_REPORT=1  # default ON; --no-summary-report sets this to 0
 SUMMARY_REPORT_PATH=""     # empty = $OUTPUT_DIR/index.html; set = custom path
 MAX_JOBS=""               # empty = auto (nproc); --max-jobs / -j overrides
+SHOW_PROGRESS=1            # batch progress bar on tty; --no-progress disables
 USER_INPUTS=()
 GENERATED_ZMBCS=()         # populated by the main loop; consumed by write_summary_report
 
@@ -261,6 +266,7 @@ while [[ $# -gt 0 ]]; do
         --max-jobs) MAX_JOBS="$2"; shift 2 ;;
         -j) MAX_JOBS="$2"; shift 2 ;;
         -j[0-9]*) MAX_JOBS="${1#-j}"; shift ;;
+        --no-progress) SHOW_PROGRESS=0; shift ;;
         --opus-bitrate) OPUS_BITRATE="--opus-bitrate $2"; shift 2 ;;
         --zstd-level) ZSTD_LEVEL="--zstd-level $2"; shift 2 ;;
         --zlib-level) ZLIB_LEVEL="--zlib-level $2"; shift 2 ;;
@@ -319,6 +325,8 @@ Options:
                           CPU cores). Each zmbc-encoder also internally uses
                           $(nproc)-2 worker threads, so lower values reduce
                           system overload. Try -j 1 on memory-constrained hosts.
+  --no-progress           Disable the batch progress bar (default: shown when
+                          stdout is a terminal)
   -h, --help              Show this help
 
 Requirements: zmbc-encoder on PATH or under target/release/ or target/debug/.
@@ -462,6 +470,38 @@ if [[ -n "$MAX_JOBS" ]]; then
 else
     max_jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 fi
+
+# ── Batch progress bar ──────────────────────────────────────────────────────
+# Live `encode [####------] 5/12 (42%)` bar updated as each background
+# encode finishes. Shown only when stdout is a terminal (piped output
+# auto-hides it) and --no-progress was not given. TOTAL_JOBS counts every
+# planned output: one per (group × mode), plus the --kfN variants.
+DONE=0
+n_modes=1; [[ $ZLIB_MODE -eq 1 ]] && n_modes=2
+n_kf=0; [[ $ENCODE_KF -eq 1 ]] && n_kf=$(( ${#KF_SIZES[@]} * n_modes ))
+TOTAL_JOBS=$(( ${#INPUT_GROUPS[@]} * ( n_modes + n_kf ) ))
+
+render_progress() {
+    local done=$1 total=$2
+    local pct=0 filled=0
+    if (( total > 0 )); then
+        pct=$(( done * 100 / total ))
+        filled=$(( done * 24 / total ))
+    fi
+    local bar
+    bar=$(printf '%*s' "$filled" "" | tr ' ' '#')
+    bar+=$(printf '%*s' "$(( 24 - filled ))" "" | tr ' ' '-')
+    printf '\r  encode [%s] %d/%d (%3d%%)' "$bar" "$done" "$total" "$pct"
+}
+
+# Wait for one background encode to finish, then advance the batch bar.
+wait_a_job() {
+    wait -n || true
+    DONE=$((DONE + 1))
+    if (( SHOW_PROGRESS )) && [[ -t 1 ]]; then
+        render_progress "$DONE" "$TOTAL_JOBS"
+    fi
+}
 
 # HTML-escape a string for safe embedding in element text. The four
 # characters that matter: & < > " (apostrophe omitted — we don't use
@@ -796,7 +836,7 @@ for group in "${INPUT_GROUPS[@]}"; do
 
         # Throttle: wait for a slot when at capacity.
         while (( $(jobs -r | wc -l) >= max_jobs )); do
-            wait -n
+            wait_a_job
         done
     done
 
@@ -811,14 +851,21 @@ for group in "${INPUT_GROUPS[@]}"; do
                 GENERATED_ZMBCS+=("$output")
                 encode_group "$mode" "$output" "--keyframe-interval $kf_size" "${files[@]}" &
                 while (( $(jobs -r | wc -l) >= max_jobs )); do
-                    wait -n
+                    wait_a_job
                 done
             done
         done
     fi
 done
 
-wait
+# Drain the remaining background encodes, updating the batch bar.
+while (( $(jobs -r | wc -l) > 0 )); do
+    wait_a_job
+done
+if (( SHOW_PROGRESS )) && [[ -t 1 ]]; then
+    render_progress "$DONE" "$TOTAL_JOBS"
+    printf '\n'
+fi
 
 # ── Batch summary report ────────────────────────────────────────────────────
 # Iterate over the .zmbc files we just generated, run `zmbc-encoder info`

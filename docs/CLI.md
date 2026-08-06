@@ -114,6 +114,12 @@ zmbc-encoder encode --from-video capture.avi -o outdir/
 # A bare-list --from-video also works (shell-expanded glob form).
 zmbc-encoder encode --from-video a.avi b.avi c.avi -o outdir/ --no-concat  # → outdir/a.zmbc + outdir/b.zmbc + outdir/c.zmbc
 zmbc-encoder encode --from-video ./*.avi -o outdir/ --no-concat            # shell-expanded glob, one .zmbc per .avi
+#
+# When the run produces several independent outputs (--no-concat with N
+# inputs, or auto mode with N detected units), a batch progress bar
+# `[1/N] name` is shown above each file's spinner (hidden when not a
+# tty). `scripts/zmbc-encode.sh` mirrors this with its own batch bar
+# (--no-progress disables it).
 
 # Auto-detection: a prefix_NNN sequence is concatenated by default
 zmbc-encoder encode --from-video astral_001.avi astral_002.avi astral_003.avi -o outdir/

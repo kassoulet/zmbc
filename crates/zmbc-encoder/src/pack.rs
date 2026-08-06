@@ -363,7 +363,6 @@ pub(crate) enum ConcatMode {
 /// cooperatively on the same terminal instead of fighting over the
 /// cursor line. Bars are hidden automatically when the terminal is not
 /// a tty, keeping piped/non-interactive output clean.
-#[allow(dead_code)] // constructed conditionally (batch of >1 unit)
 pub(crate) struct BatchProgress {
     /// Multi-line host — each file's spinner is added to this so the
     /// batch bar stays on its own row.
@@ -689,7 +688,7 @@ fn run_encode_no_concat(
                 .unwrap_or(input);
             b.start_file(i, name);
         }
-        streaming::run_encode_from_video(
+        let res = streaming::run_encode_from_video(
             single,
             external_audio,
             &out_path,
@@ -715,10 +714,22 @@ fn run_encode_no_concat(
             per_gop_pal8_detect,
             meta_pairs,
             batch.as_ref(),
-        )
-        .map_err(|e| format!("{input}: {e}"))?;
-        if let Some(b) = &batch {
-            b.finish_file();
+        );
+        match res {
+            Ok(()) => {
+                if let Some(b) = &batch {
+                    b.finish_file();
+                }
+            }
+            Err(e) => {
+                // Don't leave a stale batch bar on the terminal when a
+                // unit aborts the batch (streaming.rs already cleared
+                // its own spinner).
+                if let Some(b) = &batch {
+                    b.finish();
+                }
+                return Err(format!("{input}: {e}"));
+            }
         }
     }
     if let Some(b) = &batch {
@@ -805,7 +816,7 @@ fn run_encode_auto_groups(
         if let Some(b) = &batch {
             b.start_file(i, &stem);
         }
-        streaming::run_encode_from_video(
+        let res = streaming::run_encode_from_video(
             unit,
             external_audio,
             &out_path,
@@ -831,10 +842,22 @@ fn run_encode_auto_groups(
             per_gop_pal8_detect,
             meta_pairs,
             batch.as_ref(),
-        )
-        .map_err(|e| format!("{}: {e}", unit.first().map(String::as_str).unwrap_or("?")))?;
-        if let Some(b) = &batch {
-            b.finish_file();
+        );
+        match res {
+            Ok(()) => {
+                if let Some(b) = &batch {
+                    b.finish_file();
+                }
+            }
+            Err(e) => {
+                if let Some(b) = &batch {
+                    b.finish();
+                }
+                return Err(format!(
+                    "{}: {e}",
+                    unit.first().map(String::as_str).unwrap_or("?")
+                ));
+            }
         }
     }
     if let Some(b) = &batch {
