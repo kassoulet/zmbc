@@ -364,14 +364,15 @@ rgb565le. Gated by `ffmpeg_available()` / `ffprobe_available()` / `cargo_availab
 
 #### `e2e_thumbgrid.rs`
 **What it tests:** `--thumbgrid` emits all mandatory thumbnail artifacts during
-`encode` — the per-GOP AVIF contact sheet + `layout.json` (with exact rational
-framerate, ), the card thumbnail, and the `thumbnail_frame` META stamp —
-plus the bare-flag folder-output derivation per input.
+`encode` — the per-GOP AVIF contact sheet (fixed 8-col × 160×120 geometry,
+every GOP, no `layout.json` sidecar), the card thumbnail, and the
+`thumbnail_frame` META stamp — plus the bare-flag folder-output derivation
+per input.
 
 | Test | What it covers |
 |------|---------------|
-| `e2e_thumbgrid_generates_all_artifacts` | 60-frame testsrc @ 25/1, kf 20 → 3 GOPs: grid AVIF parses as AVIF, `layout.json` has 3 cells with `framerate_num/den` = 25/1 and per-cell `frame_count` = 20, card AVIF written, `tags show` reports `thumbnail_frame: 0`, `verify` still passes on the META-stamped file |
-| `e2e_thumbgrid_folder_output_derives_per_input_grid` | Bare `--thumbgrid` with `-o <dir>/` derives `<dir>/<input-stem>-thumbgrid.avif` + card per input, mirroring bare `--report` |
+| `e2e_thumbgrid_generates_all_artifacts` | 60-frame testsrc @ 25/1, kf 20 → 3 GOPs: grid AVIF parses as AVIF and decodes at exactly 1280×120 (8 cols × 1 row), no `layout.json` written, card AVIF written, `tags show` reports `thumbnail_frame: 0`, `verify` still passes on the META-stamped file |
+| `e2e_thumbgrid_folder_output_derives_per_input_grid` | Bare `--thumbgrid` with `-o <dir>/` derives `<dir>/<input-stem>-thumbgrid.avif` (fixed 8-col geometry, no layout.json) + card per input, mirroring bare `--report` |
 
 **Data:** `ffmpeg lavfi testsrc` at 64×48, 25/1 fps, rgb24. Gated by `ffmpeg_available()`.
 

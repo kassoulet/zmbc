@@ -467,7 +467,9 @@ class WatchApp {
 
     const scrubber = getEl<HTMLInputElement>("scrubber");
     scrubber.addEventListener("input", () => {
-      this.pause();
+      // Scrub while playing keeps playing (native-video behaviour): seekTo()
+      // opens the audio gate when playing, so the play loop holds the frame
+      // until the target GOP's audio lands and then resumes advancing.
       this.seekTo(parseInt(scrubber.value, 10));
     });
 

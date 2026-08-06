@@ -35,8 +35,7 @@ dependencies are transitive to all consumers unless otherwise noted.
 | [`signal-hook`](https://crates.io/crates/signal-hook) | 0.3 | Graceful shutdown on SIGINT/SIGTERM during long encodes. |
 | [`png`](https://crates.io/crates/png) | 0.17 | PNG encoding for embedded capture snapshots in `--report` HTML. |
 | [`base64`](https://crates.io/crates/base64) | 0.22 | Base64-encode PNG snapshots for inline `data:image/png;base64,...` URIs in reports. |
-| [`serde`](https://crates.io/crates/serde) | 1 (derive) | `Serialize` for the thumbgrid `layout.json` descriptor (grid → GOP → frame mapping). |
-| [`serde_json`](https://crates.io/crates/serde_json) | 1 | Writing the thumbgrid `layout.json` sidecar (parity with `zmbc-inspect thumbgrid`). |
+| [`serde_json`](https://crates.io/crates/serde_json) | 1 | Building the embedded thumbgrid JSON (base64 AVIF data URL + fixed grid geometry) for the `--report` HTML plot. |
 | [`indicatif`](https://crates.io/crates/indicatif) | 0.17 | Progress bar during encode (frames processed / GOPs written). |
 
 ### zmbc-player

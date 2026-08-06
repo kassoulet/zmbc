@@ -5592,7 +5592,6 @@ dependencies = [
  "png",
  "ravif",
  "rgb",
- "serde",
  "serde_json",
  "signal-hook",
  "zmbc-avi",

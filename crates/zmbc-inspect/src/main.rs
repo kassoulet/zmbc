@@ -62,9 +62,10 @@ enum Commands {
         verbose: bool,
     },
 
-    /// Per-GOP keyframe thumbnails as one AVIF grid,
-    /// plus a `layout.json` descriptor. Uses the keyframe early-stop
-    /// (decompress only `[0..keyframe_decompressed]` per GOP).
+    /// Per-GOP keyframe thumbnails as one AVIF grid: fixed
+    /// 8-column geometry of 160×120 cells, every GOP, no layout.json
+    /// sidecar. Uses the keyframe early-stop (decompress only
+    /// `[0..keyframe_decompressed]` per GOP).
     Thumbgrid {
         /// Input `.zmbc` file.
         input: String,

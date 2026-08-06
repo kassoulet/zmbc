@@ -141,38 +141,9 @@ Multiformat analyzer for `.zmbc` files — frame-size charts, decoded snapshots,
 | Deployment | Description | Source |
 |---|---|---|
 | **`lowres.stream`** | Online demoscene capture gallery | This repo (example config in `backend/deploy/`) |
-| **GitHub Pages** | ZMBC presentation site: hero + embedded web player + in-browser encoder | [`.github/workflows/pages.yml`](.github/workflows/pages.yml) |
 | **Your site** | Fork this repo, configure env vars, drop in your `.zmbc` files | [`docs/DOWNSTREAM.md`](docs/DOWNSTREAM.md) |
 
 This repo is the **platform** — `lowres.stream` is one deployment of it. You can fork this repo, set your own S3 buckets, brand name, and auth provider, and run your own `.zmbc` site. See the [downstream onboarding guide](docs/DOWNSTREAM.md) for details.
-
-### GitHub Pages presentation site
-
-The repo ships a **GitHub Pages site** that presents ZMBC with a working web player and an in-browser encoder — no gallery or playlist. The workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml) builds the WASM decoder + encoder and the Vite bundle in **landing mode** (`ZMBC_LANDING=1`), then deploys `dist/` to Pages.
-
-To enable:
-
-1. **Repo → Settings → Pages → Source: "GitHub Actions"**.
-2. Push to `main` (or run the workflow manually via *Actions → Deploy ZMBC Pages → Run workflow*).
-
-The site is served at `https://<owner>.github.io/<repo>/`. The bundle uses relative asset paths (`vite` `base: "./"`), so no base-path configuration is needed.
-
-What the landing page contains:
-
-- **Hero + features** — what ZMBC is and why it exists.
-- **Embedded web player** — auto-plays the bundled demo capture (`public/data/demo.zmbc`, generated from `public/data/test_demo.avi`); drop your own `.zmbc` or load a URL inside the player.
-- **Embedded encoder** — the in-browser AVI → `.zmbc` transcoder; try it with the bundled `test_demo.avi`.
-
-To build locally:
-
-```bash
-cd frontend/zmbc-web-platform
-npm ci
-npm run build:wasm
-npm run build:wasm-encoder
-ZMBC_LANDING=1 VITE_SITE_TITLE=ZMBC npm run build
-npx serve dist   # or: python3 -m http.server -d dist
-```
 
 ---
 

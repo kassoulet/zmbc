@@ -499,7 +499,8 @@ operator informed. Shipped in the platform repo at
 - **Polls the public media bucket** and diffs against a local `state.json` in a
   shared folder (new / changed / removed videos).
 - **Makes local thumbnails** — downloads each new video, runs
-  `zmbc-inspect validate`, and renders a per-GOP AVIF thumbgrid + layout.json.
+  `zmbc-inspect validate`, and renders a per-GOP AVIF thumbgrid (fixed
+  8-col × 160×120 geometry, every GOP — no layout.json sidecar).
 - **Optionally re-compresses** `.zmbc → .zmbc` (`zmbc-encoder encode
   --from-zmbc`, zstd 19 + Opus) above a size threshold, replacing the bucket
   object only when strictly smaller.

@@ -587,19 +587,16 @@ gop_size configurable), not per detected scene — that slides smoothly.
      Both already exist on disk: the §E.7 at-start `"ZIDX"` index carries
      per-GOP frame counts (5-byte entries — landed 2026-08-06) and the
      header carries `framerate_num`/`framerate_den`.
-     Two supported sources, consumers must handle both:
-     - **From the `.zmbc` itself** (no sidecar): read the footer index's
+     Sources for the counts (the `layout.json` sidecar was removed
+     2026-08-06 — grid geometry is fixed: 8 columns × N rows of
+     160×120 cells, cell count = the header's `gop_count`):
+     - **From the `.zmbc` itself**: the §E.7 at-start ZIDX index's
        per-GOP frame counts + header framerate; the slider derives the
        per-cell cumulative frame start in the same cumulative-sum walk
        `ZmbcIndex::gop_start_frame` already does.
-     - **From the thumbnails JSON sidecar** (cheap, no footer parse):
-       the `layout.json` must carry the framerate
-       (`framerate_num`/`framerate_den`) at the top level, plus a
-       cumulative `frame_start` per cell (or the per-cell `frame_count`
-       needed to derive it — already present on `CellDescriptor`).
-       `zmbc-inspect thumbgrid` currently writes `frame_count` per cell
-       but NOT the framerate — adding `framerate_num`/`framerate_den`
-       (with `#[serde(default)]` for old artifacts) is in scope.
+     - **From the catalog manifest** (cheap, no file parse): the probed
+       `gopCount` + `frameCount` on the manifest entry, with
+       `frameCount` distributed evenly across GOPs.
      This matters because the slider shows a *time* position; without
      framerate the grid is just a filmstrip with no time axis.
 

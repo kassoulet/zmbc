@@ -882,12 +882,13 @@ rendering rule so the studio slider, browse cards, and moderation view
 agree on what a GOP looks like:
 
 - **Encode-time** (`zmbc-encoder encode --thumbgrid`, ) — the
-  `<stem>-thumbgrid.avif` contact sheet, `<stem>-thumbgrid.avif.layout.json`
-  descriptor, and `<stem>.thumb.avif` card (fixed 4:3 320×240 stretch) are written
+  `<stem>-thumbgrid.avif` contact sheet (fixed geometry: 8 columns × N
+  rows of 160×120 cells, every GOP — no `layout.json`) and the
+  `<stem>.thumb.avif` card (fixed 4:3 320×240 stretch) are written
   next to the output, and `thumbnail_frame=<N>` is stamped into the file's
   META chunk.
-- **Inspection** (`zmbc-inspect thumbgrid`) — the same AVIF + layout.json
-  for any existing `.zmbc` (the upload-moderation path).
+- **Inspection** (`zmbc-inspect thumbgrid`) — the same fixed-geometry
+  AVIF for any existing `.zmbc` (the upload-moderation path).
 - **In the player** (`zmbc-web-player-shared` `generateThumbnailGrid`) —
   the scrubber builds its own in-memory grid (50 evenly-spaced frames in a
   5-column sprite) for instant CSS-clip hover previews, avoiding a per-
@@ -912,12 +913,11 @@ source's aspect ratio:
   `generateThumbnailGrid` all stretch cells the same way, so the studio
   slider, browse cards, and scrubber agree on what a GOP looks like.
 
-`layout.json` records the source's max dimensions as `source_width` /
-`source_height` / `aspect_ratio` (e.g. `800 × 600` / `1.3333` for the
-astral concat) plus the rational `framerate_num` / `framerate_den`, while
-each cell carries its GOP's own `gop_width` / `gop_height` / `frame_count`
-/ `gop_index` — consumers know both the canvas they are looking at and
-what is actually inside each cell, without re-probing the `.zmbc` footer.
+There is **no `layout.json` sidecar**: the grid geometry is fixed (8
+columns × N rows of 160×120 cells) and the cell count equals the file's
+GOP count (the `.zmbc` header's `gop_count`, carried in the catalog
+manifest as `gopCount`), so consumers place cells with pure CSS. Frame
+counts come from the manifest's `frameCount` / the decoder's ZIDX index.
 
 ---
 

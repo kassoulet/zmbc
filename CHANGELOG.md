@@ -15,6 +15,20 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **Thumbgrid `layout.json` dropped — fixed 8-column geometry, every GOP
+  (2026-08-06):** both generators (`zmbc-encoder encode --thumbgrid`,
+  `zmbc-inspect thumbgrid`) now emit only the AVIF contact sheet — always
+  8 columns × N rows of 160×120 cells, **no cap** (`--thumbgrid-max-gops` /
+  `--max-gops` / `--cols` / `--cell-w` / `--cell-h` removed), no
+  `layout.json` sidecar. Consumers derive the grid shape from the `.zmbc`
+  header `gop_count` (probed by catalog-sync into the catalog DB, carried
+  in the manifest as `gopCount`/`frameCount`); `loadServerThumbgrid`
+  (zmbc-web-player-shared) takes `{gopCount, frameCount}` and HEAD-probes
+  the sheet — no sidecar fetch. presign relay, encode-farm report,
+  catalog-sync (upload/delete/manifest), dev up.sh env knobs and the
+  manifest schema updated; `serde` dropped from zmbc-encoder (report embeds
+  the grid JSON via `serde_json` only).
+
 - **First-deployment read-only site + Cloudflare Pages CI:** the deploy
   workflow (`.github/workflows/deploy-web-platform.yml`) is re-enabled and
   now builds the public site with `ZMBC_DISABLE_UPLOAD=1` and
