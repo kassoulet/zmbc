@@ -15,6 +15,15 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **First-deployment read-only site + Cloudflare Pages CI:** the deploy
+  workflow (`.github/workflows/deploy-web-platform.yml`) is re-enabled and
+  now builds the public site with `ZMBC_DISABLE_UPLOAD=1` and
+  `ZMBC_DISABLE_STUDIO=1` — the catalog is viewing-only, and the mock
+  SceneID auth stays dormant (it only activates on localhost or
+  `VITE_MOCK_AUTH=true`). Catalog editing happens only through the local
+  catalog-admin webapp (lowres-platform repo), which owns the S3
+  credentials.
+
 - **`--force-rgb888` encode flag:** force 24-bit RGB888 for the whole
   encode regardless of the source's native format — every frame is
   converted on the ffmpeg pipe (native ZMBV sources fall back to ffmpeg
