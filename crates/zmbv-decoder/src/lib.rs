@@ -231,28 +231,23 @@ impl Decoder {
             self.palette.copy_from_slice(&data[offset..end]);
             offset = end;
         } else if has_deltapal && self.bpp == 8 {
-            if data.is_empty() {
+            // A delta palette is a full 768-byte XOR mask over the current
+            // palette — not a `[count][start][rgb…]` run of replacements.
+            // DOSBox sets this flag on essentially every 8 bpp delta frame and
+            // writes the mask even when it is all zeros, so consuming the
+            // wrong number of bytes here shifts the motion-vector table and
+            // every XOR diff after it, corrupting the whole frame.
+            let end = offset + 768;
+            if data.len() < end {
                 return Err(Error::Truncated {
-                    expected: 1,
-                    got: 0,
+                    expected: end,
+                    got: data.len(),
                 });
             }
-            let count = data[offset] as usize;
-            offset += 1;
-            if count > 0 {
-                let start = data[offset] as usize;
-                offset += 1;
-                let end = offset + count * 3;
-                if data.len() < end {
-                    return Err(Error::Truncated {
-                        expected: end,
-                        got: data.len(),
-                    });
-                }
-                let pal = &mut self.palette[start * 3..start * 3 + count * 3];
-                pal.copy_from_slice(&data[offset..end]);
-                offset = end;
+            for (p, x) in self.palette.iter_mut().zip(&data[offset..end]) {
+                *p ^= *x;
             }
+            offset = end;
         }
 
         if is_keyframe {
@@ -558,18 +553,30 @@ mod tests {
         chunk
     }
 
-    #[allow(dead_code)]
+    /// Build a delta chunk in the real DOSBox/FFmpeg wire layout: when the
+    /// DELTAPAL flag is set, an 8 bpp frame carries a full **768-byte XOR
+    /// mask** for the palette, then the (4-byte-aligned) motion-vector table,
+    /// then the XOR diffs. `pal_xor` of `None` with `has_deltapal` writes the
+    /// all-zero mask DOSBox emits on the vast majority of frames — which is
+    /// exactly the case that used to misalign the block data.
     fn delta_chunk(
         enc: &mut TestEncoder,
         has_deltapal: bool,
+        pal_xor: Option<&[u8; 768]>,
         mvec: &[u8],
         diffs: &[u8],
     ) -> Vec<u8> {
         let mut logical = Vec::new();
         if has_deltapal {
-            logical.push(0); // count = 0 (no palette changes)
+            match pal_xor {
+                Some(p) => logical.extend_from_slice(p),
+                None => logical.extend_from_slice(&[0u8; 768]),
+            }
         }
+        // The motion-vector table is padded to a 4-byte boundary (the decoder
+        // pads `vec_bytes`, so pad on the table's own length, not `logical`'s).
         logical.extend_from_slice(mvec);
+        logical.resize(logical.len() + (mvec.len().wrapping_neg() & 3), 0);
         logical.extend_from_slice(diffs);
         let compressed = enc.compress_sync(&logical);
 
@@ -579,7 +586,6 @@ mod tests {
         chunk
     }
 
-    #[allow(dead_code)]
     fn vec_pair(dx: i8, dy: i8, has_diff: bool) -> [u8; 2] {
         let v0 = ((dx as i32) << 1) as u8 | (has_diff as u8);
         let v1 = ((dy as i32) << 1) as u8;
@@ -604,6 +610,112 @@ mod tests {
         // raw_frame_ref should return the palette indices
         let raw = dec.raw_frame_ref().unwrap();
         assert_eq!(raw, &[0, 1, 1, 0]);
+    }
+
+    /// An 8×1 pal8 keyframe of all-index-0 pixels, palette 0 = black,
+    /// 1 = green. Returns the decoder primed with it.
+    fn primed_8x1(enc: &mut TestEncoder) -> Decoder {
+        let mut palette = [0u8; 768];
+        palette[0..3].copy_from_slice(&[0, 0, 0]);
+        palette[3..6].copy_from_slice(&[0, 255, 0]);
+        let chunk = keyframe_chunk(enc, 8, 8, Some(&palette), &[0u8; 8]);
+        let mut dec = Decoder::new(8, 1);
+        dec.decode(&chunk).unwrap();
+        dec
+    }
+
+    /// DOSBox sets DELTAPAL on **every** 8 bpp delta frame and writes a full
+    /// 768-byte XOR mask, almost always all zeros. Consuming the wrong number
+    /// of palette bytes shifts the motion-vector table and every XOR diff that
+    /// follows it, so the whole frame decodes from the wrong offsets. This
+    /// pins the byte count via the pixels, which is where the damage shows.
+    #[test]
+    fn deltapal_frame_decodes_blocks_at_the_right_offset() {
+        let mut enc = TestEncoder::new();
+        let mut dec = primed_8x1(&mut enc);
+
+        // One 8×1 block, no motion, carrying a diff that flips the left half
+        // of the row from palette index 0 to index 1.
+        let mvec = vec_pair(0, 0, true);
+        let diffs = [1u8, 1, 1, 1, 0, 0, 0, 0];
+        let chunk = delta_chunk(&mut enc, true, None, &mvec, &diffs);
+
+        let frame = dec.decode(&chunk).unwrap();
+        assert!(!frame.is_keyframe);
+        assert_eq!(
+            dec.raw_frame_ref().unwrap(),
+            &[1, 1, 1, 1, 0, 0, 0, 0],
+            "diff applied at the wrong offset — palette byte count is wrong"
+        );
+        assert_eq!(&frame.rgba[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&frame.rgba[16..20], &[0, 0, 0, 255]);
+    }
+
+    /// The delta palette is an XOR mask over the *current* palette, not a
+    /// `[count][start][rgb…]` run of replacement entries.
+    #[test]
+    fn deltapal_xors_the_existing_palette() {
+        let mut enc = TestEncoder::new();
+        let mut dec = primed_8x1(&mut enc);
+
+        // Turn entry 1 from green (0,255,0) into blue (0,0,255).
+        let mut pal_xor = [0u8; 768];
+        pal_xor[3..6].copy_from_slice(&[0, 255, 255]);
+
+        let mvec = vec_pair(0, 0, true);
+        let diffs = [1u8, 0, 0, 0, 0, 0, 0, 0];
+        let chunk = delta_chunk(&mut enc, true, Some(&pal_xor), &mvec, &diffs);
+
+        let frame = dec.decode(&chunk).unwrap();
+        assert_eq!(&dec.palette_ref()[3..6], &[0, 0, 255], "palette not XORed");
+        // Pixel 0 now indexes the recoloured entry.
+        assert_eq!(&frame.rgba[0..4], &[0, 0, 255, 255]);
+        // Untouched entries survive the XOR.
+        assert_eq!(&dec.palette_ref()[0..3], &[0, 0, 0]);
+    }
+
+    /// A delta frame without DELTAPAL carries no palette bytes at all, so the
+    /// motion-vector table starts immediately. Guards the other direction of
+    /// the same offset decision.
+    #[test]
+    fn delta_frame_without_deltapal_has_no_palette_bytes() {
+        let mut enc = TestEncoder::new();
+        let mut dec = primed_8x1(&mut enc);
+
+        let mvec = vec_pair(0, 0, true);
+        let diffs = [0u8, 1, 0, 1, 0, 1, 0, 1];
+        let chunk = delta_chunk(&mut enc, false, None, &mvec, &diffs);
+
+        dec.decode(&chunk).unwrap();
+        assert_eq!(dec.raw_frame_ref().unwrap(), &[0, 1, 0, 1, 0, 1, 0, 1]);
+        // The palette is left exactly as the keyframe set it.
+        assert_eq!(&dec.palette_ref()[3..6], &[0, 255, 0]);
+    }
+
+    /// Motion vectors displace the block from the previous frame; the sign
+    /// convention is `src = dst + d`.
+    #[test]
+    fn delta_frame_applies_motion_vectors() {
+        let mut enc = TestEncoder::new();
+        let mut palette = [0u8; 768];
+        palette[3..6].copy_from_slice(&[0, 255, 0]);
+        // 4×1 frame, 2×2 blocks → two blocks of 2×1. Right block is index 1.
+        let chunk = keyframe_chunk(&mut enc, 2, 2, Some(&palette), &[0u8, 0, 1, 1]);
+        let mut dec = Decoder::new(4, 1);
+        dec.decode(&chunk).unwrap();
+
+        // Pull the left block's source 2 px to the right (dx = +2), so the
+        // green pair slides left; leave the right block in place.
+        let mut mvec = Vec::new();
+        mvec.extend_from_slice(&vec_pair(2, 0, false));
+        mvec.extend_from_slice(&vec_pair(0, 0, false));
+        let chunk = delta_chunk(&mut enc, true, None, &mvec, &[]);
+
+        let frame = dec.decode(&chunk).unwrap();
+        assert_eq!(dec.raw_frame_ref().unwrap(), &[1, 1, 1, 1]);
+        assert_eq!(frame.blocks.len(), 2);
+        assert_eq!((frame.blocks[0].dx, frame.blocks[0].dy), (2, 0));
+        assert!(!frame.blocks[0].has_diff);
     }
 
     #[test]
