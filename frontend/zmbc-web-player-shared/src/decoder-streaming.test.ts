@@ -122,6 +122,10 @@ function createStreamingDecoder(): {
 function makeBlockResult(
   frameCount: number,
   frameSize: number = 320 * 200 * 4,
+  /** Fills every pixel byte, so two results are distinguishable by content.
+   *  Without this, a stale decode clobbering a valid one is invisible: both
+   *  produce the same frame count under the same label. */
+  fill = 0,
 ) {
   const audioLen = 0;
   const pixelsLen = frameCount * frameSize;
@@ -130,6 +134,7 @@ function makeBlockResult(
   const view = new DataView(allPixels.buffer);
   view.setUint32(0, frameCount, true);  // frame count
   view.setUint32(4, audioLen, true);    // audio length
+  if (fill !== 0) allPixels.fill(fill, 8);
   return {
     allPixels,
     lastAudio: null as Uint8Array | null,
@@ -922,19 +927,23 @@ describe("prefetch accounting", () => {
     expect(remote.fetchFrameBlock).not.toHaveBeenCalledWith(7);
   });
 
-  it("background decode refuses to run on any block but the immediate next one", async () => {
+  it("does not launch a background decode when the prefetch pointer is stale", async () => {
     const { decoder } = createStreamingDecoder();
     decoder._currentBlockIndex = 6;
+    decoder._cumulativeFrameCount = 8;
 
-    // Point the pipeline at a stale (already-played) block.
+    // Point the pipeline at a stale (already-played) block. Launching here
+    // would decode block 6's bytes and label them as block 7 — the "second GOP
+    // plays in a loop" defect. The launch site refuses instead.
     decoder._prefetchBlockIndex = 6;
     decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
     const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
 
-    await decoder._decodeNextBlockInBackground();
+    decoder._maybeStartBackgroundDecode();
+    await flush();
 
-    // The fence must short-circuit before decoding anything.
     expect(decodeSpy).not.toHaveBeenCalled();
+    expect(decoder._backgroundDecodeLease).toBeNull();
     expect(decoder._nextQueue).toEqual([]);
     expect(decoder._nextQueueStartFrame).toBe(-1);
   });
@@ -982,7 +991,9 @@ describe("_decodeNextBlockInBackground fence race (GOP loop)", () => {
     decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
     const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
 
-    const bgPromise = decoder._decodeNextBlockInBackground();
+    const bgPromise = decoder._decodeNextBlockInBackground(
+      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
+    );
 
     // The sync path catches up while the fetch is still pending.
     decoder._currentBlockIndex = 6;
@@ -1013,7 +1024,9 @@ describe("_decodeNextBlockInBackground fence race (GOP loop)", () => {
       pendingDecode as any,
     );
 
-    const bgPromise = decoder._decodeNextBlockInBackground();
+    const bgPromise = decoder._decodeNextBlockInBackground(
+      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
+    );
 
     // Flush microtasks: the fetch resolves, the post-fetch fence passes
     // (block 6 is still the immediate next), and the decode starts — hanging
@@ -1052,7 +1065,9 @@ describe("_decodeNextBlockInBackground fence race (GOP loop)", () => {
       Promise.resolve(makeBlockResult(8)) as any,
     );
 
-    await decoder._decodeNextBlockInBackground();
+    await decoder._decodeNextBlockInBackground(
+      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
+    );
 
     // Sync path untouched — the result is valid and must be installed,
     // labeled with the current cumulative count (the start of block 6).
@@ -1075,8 +1090,12 @@ describe("_decodeNextBlockInBackground fence race (GOP loop)", () => {
     });
     const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
     decodeSpy.mockReturnValueOnce(oldPending as any);
+    // Block 6's pixels are 0xAA, block 7's are 0xBB, so the assertions below
+    // can tell which decode's data ended up installed.
 
-    const oldBg = decoder._decodeNextBlockInBackground();
+    const oldBg = decoder._decodeNextBlockInBackground(
+      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
+    );
     // Flush: the old decode passes the post-fetch fence and starts decoding
     // (see the sibling test for why one microtask flush is deterministic).
     await Promise.resolve();
@@ -1088,20 +1107,29 @@ describe("_decodeNextBlockInBackground fence race (GOP loop)", () => {
     decoder._cumulativeFrameCount = 16;
     decoder._prefetchBlockIndex = 7;
     decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([7]));
-    decodeSpy.mockReturnValueOnce(Promise.resolve(makeBlockResult(8)) as any);
-    await decoder._decodeNextBlockInBackground();
+    decodeSpy.mockReturnValueOnce(
+      Promise.resolve(makeBlockResult(8, 320 * 200 * 4, 0xbb)) as any,
+    );
+    await decoder._decodeNextBlockInBackground(
+      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
+    );
 
     // Newer result is correctly installed, labeled at frame 16.
     expect(decoder._nextQueue.length).toBe(8);
     expect(decoder._nextQueueStartFrame).toBe(16);
+    expect(decoder._nextQueue[0][0]).toBe(0xbb);
 
     // The stale older decode finally completes — it must not clobber the
     // newer queue with block-6 pixels labeled as frame 16.
-    resolveOld(makeBlockResult(8));
+    resolveOld(makeBlockResult(8, 320 * 200 * 4, 0xaa));
     await oldBg;
 
     expect(decoder._nextQueue.length).toBe(8);
     expect(decoder._nextQueueStartFrame).toBe(16);
+    // The decisive assertion: still block 7's pixels, not block 6's. Frame
+    // count and label alone cannot distinguish these, so without checking
+    // content this test passed even when the stale decode won.
+    expect(decoder._nextQueue[0][0]).toBe(0xbb);
   });
 });
 
@@ -1227,7 +1255,9 @@ describe("background-decode deduplication", () => {
     });
     vi.spyOn(decoder, "_decodeBlock").mockReturnValueOnce(oldPending as any);
 
-    const oldBg = decoder._decodeNextBlockInBackground();
+    const oldBg = decoder._decodeNextBlockInBackground(
+      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
+    );
     await Promise.resolve();
 
     // The sync path advances past block 6 and the pipeline re-points at
@@ -1530,7 +1560,9 @@ describe("decoded-GOP memory", () => {
       const result = makeBlockResult(4, 16);
       vi.spyOn(decoder, "_decodeBlock").mockResolvedValue(result as any);
 
-      await decoder._decodeNextBlockInBackground();
+      await decoder._decodeNextBlockInBackground(
+      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
+    );
 
       expect(decoder._nextQueue).toHaveLength(4);
       for (const frame of decoder._nextQueue) {
