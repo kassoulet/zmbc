@@ -15,7 +15,7 @@
 //! an oracle that shares code with the implementation cannot disagree with it.
 //! See `OPUS-REVIEW.md` R3.
 
-use crate::gop_block::{GopOpusPackets, OPUS_PACKET_SAMPLES_48K};
+use crate::gop_block::GopOpusPackets;
 use crate::header::Framerate;
 
 /// Exact number of audio samples per channel a GOP's frames span, from the R.8
@@ -88,6 +88,38 @@ pub fn split_opus_packets<'a>(
         ));
     }
     Ok(out)
+}
+
+/// Per-frame slice offsets within a GOP's continuous PCM, in **interleaved**
+/// sample units (already × channels).
+///
+/// Packets carry no frame-boundary information — they are a fixed 20 ms each,
+/// unrelated to the video framerate — so per-frame boundaries are R.8 floor math
+/// over the decoded stream, exactly as they are for FLAC. Offsets advance by
+/// each frame's *own* count.
+///
+/// That last point is the whole of it: advancing by the packet's decoded length
+/// instead was correct only while packets *were* frames. At 70.086 fps a frame
+/// spans ~685 samples against a 960-sample packet, so doing it per packet reads
+/// every frame progressively later and truncates the output to the packet count.
+///
+/// Spans are exact and unclamped; the caller decides its own tail policy (pad a
+/// short final frame with silence, or let the last frame absorb a residual).
+pub fn gop_frame_spans(
+    gop_start_frame: u64,
+    frame_count: u16,
+    fr: Framerate,
+    sample_rate: u32,
+    channels: usize,
+) -> Vec<(usize, usize)> {
+    let base = crate::cumulative_samples(gop_start_frame as usize, fr, sample_rate);
+    (0..frame_count as usize)
+        .map(|f| {
+            let s = crate::cumulative_samples(gop_start_frame as usize + f, fr, sample_rate);
+            let e = crate::cumulative_samples(gop_start_frame as usize + f + 1, fr, sample_rate);
+            ((s - base) * channels, (e - base) * channels)
+        })
+        .collect()
 }
 
 /// Where a GOP's real audio sits inside the concatenated decoded stream.
@@ -220,6 +252,43 @@ mod tests {
     }
 
     #[test]
+    fn frame_spans_tile_the_gop_contiguously() {
+        // 70.086 fps at 48 kHz: ~685 samples/frame, deliberately not a packet
+        // multiple.
+        let fr = Framerate {
+            num: 1_095_103,
+            den: 15_625,
+        };
+        let spans = gop_frame_spans(0, 10, fr, 48_000, 2);
+        assert_eq!(spans.len(), 10);
+        assert_eq!(spans[0].0, 0);
+        // Contiguous: each frame starts where the previous ended.
+        for w in spans.windows(2) {
+            assert_eq!(w[0].1, w[1].0);
+        }
+        // And they tile the GOP's whole span exactly.
+        assert_eq!(spans[9].1, gop_sample_span(0, 10, fr, 48_000) * 2);
+        // Consecutive frames really do differ in length — the reason the
+        // cumulative form is required.
+        assert_ne!(spans[0].1 - spans[0].0, spans[1].1 - spans[1].0);
+    }
+
+    #[test]
+    fn frame_spans_respect_the_absolute_start_frame() {
+        let fr = Framerate {
+            num: 30_000,
+            den: 1001,
+        };
+        let a = gop_frame_spans(0, 2, fr, 48_000, 1);
+        let b = gop_frame_spans(1, 2, fr, 48_000, 1);
+        // Both start at 0 (GOP-relative) but carry different lengths, because
+        // the floor lands differently at each absolute position.
+        assert_eq!(a[0].0, 0);
+        assert_eq!(b[0].0, 0);
+        assert_ne!(a[0].1, b[0].1);
+    }
+
+    #[test]
     fn sample_count_check_accepts_the_r8_span_and_rejects_anything_else() {
         let fr = Framerate { num: 30, den: 1 };
         // 30 fps at 48 kHz = 1600 samples/frame, so 3 frames = 4800.
@@ -234,11 +303,11 @@ mod tests {
         assert_eq!(GopOpusPackets::packets_for_samples(0), 0);
         assert_eq!(GopOpusPackets::packets_for_samples(1), 1);
         assert_eq!(
-            GopOpusPackets::packets_for_samples(OPUS_PACKET_SAMPLES_48K),
+            GopOpusPackets::packets_for_samples(crate::OPUS_PACKET_SAMPLES_48K),
             1
         );
         assert_eq!(
-            GopOpusPackets::packets_for_samples(OPUS_PACKET_SAMPLES_48K + 1),
+            GopOpusPackets::packets_for_samples(crate::OPUS_PACKET_SAMPLES_48K + 1),
             2
         );
     }
