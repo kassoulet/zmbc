@@ -293,27 +293,23 @@ export class AudioPlayer {
     offsetSeconds: number = 0,
     opts?: {
       sequential?: boolean;
-      pcm?: { sampleRate: number; channels: number };
       /** Stable GOP identity supplied by Decoder; avoids cache misses when
        *  a WASM getter returns a fresh Uint8Array wrapper. */
       audioKey?: string;
     },
   ): void {
-    const ctx = this.ensureCtx(opts?.pcm?.sampleRate);
+    const ctx = this.ensureCtx();
     if (ctx.state === "suspended") {
       ctx.resume(); // fire-and-forget; AudioContext resumes asynchronously
     }
 
     // Use the byte offset+length as a cheap cache key for this GOP buffer.
-    const pcm = opts?.pcm;
     let audioId = this._audioIds.get(audioBytes);
     if (audioId === undefined) {
       audioId = this._nextAudioId++;
       this._audioIds.set(audioBytes, audioId);
     }
-    const key = opts?.audioKey ?? (pcm
-      ? `pcm:${audioId}:${audioBytes.byteLength}:${pcm.sampleRate}:${pcm.channels}`
-      : `compressed:${audioId}:${audioBytes.byteLength}`);
+    const key = opts?.audioKey ?? `compressed:${audioId}:${audioBytes.byteLength}`;
     const useCached = this._cachedKey === key && this._cachedBuffer !== null;
     const now = performance.now();
     const timeSinceLastPlay = now - this._lastPlayTime;
@@ -402,34 +398,6 @@ export class AudioPlayer {
       return;
     }
 
-    if (pcm) {
-      if (
-        pcm.channels < 1 || pcm.channels > 2 ||
-        pcm.sampleRate <= 0 || !Number.isFinite(pcm.sampleRate) ||
-        audioBytes.byteLength % 4 !== 0
-      ) {
-        return;
-      }
-      const samples = new Float32Array(
-        audioBytes.buffer,
-        audioBytes.byteOffset,
-        audioBytes.byteLength / 4,
-      );
-      const frames = Math.floor(samples.length / pcm.channels);
-      if (frames === 0) return;
-      const ab = ctx.createBuffer(pcm.channels, frames, pcm.sampleRate);
-      for (let channel = 0; channel < pcm.channels; channel++) {
-        const channelData = ab.getChannelData(channel);
-        for (let frame = 0; frame < frames; frame++) {
-          channelData[frame] = samples[frame * pcm.channels + channel];
-        }
-      }
-      this._cachedBuffer = ab;
-      this._cachedKey = key;
-      playBuffer(ab);
-      return;
-    }
-
     const buf = audioBytes.buffer.slice(
       audioBytes.byteOffset,
       audioBytes.byteOffset + audioBytes.byteLength,
@@ -487,8 +455,10 @@ export class AudioPlayer {
       return;
     }
 
+    // `as ArrayBuffer` narrows away SharedArrayBuffer so the resulting view is
+    // assignable to `copyToChannel`; WASM audio is never shared memory here.
     const samples = new Float32Array(
-      audioBytes.buffer,
+      audioBytes.buffer as ArrayBuffer,
       audioBytes.byteOffset,
       audioBytes.byteLength / 4,
     );
@@ -550,12 +520,14 @@ export class AudioPlayer {
       return;
     }
 
+    // The WASM decoder emits PLANAR f32 (channel 0 in full, then channel 1), so
+    // each channel is one contiguous run that `copyToChannel` takes as a memcpy.
+    // This used to be an interleaved buffer de-interleaved here in a JS double
+    // loop — ~1.9 M iterations for a 20 s stereo GOP, on the main thread, at the
+    // moment the audio had to start, adding straight to `lateBy`.
     const buffer = ctx.createBuffer(opts.channels, frames, opts.sampleRate);
     for (let channel = 0; channel < opts.channels; channel++) {
-      const channelData = buffer.getChannelData(channel);
-      for (let frame = 0; frame < frames; frame++) {
-        channelData[frame] = samples[frame * opts.channels + channel];
-      }
+      buffer.copyToChannel(samples.subarray(channel * frames, (channel + 1) * frames), channel);
     }
 
     const lateBy = Math.max(0, ctx.currentTime - scheduledAt);

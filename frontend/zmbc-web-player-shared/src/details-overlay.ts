@@ -23,7 +23,10 @@ import { escapeHtml } from "./dom";
  *  - **Residual** — decoded GOP lengths do not tile the media timeline.
  *  - **Dropped** — GOPs refused as duplicates or as wholly past.
  */
-export function audioTimelineRows(d: AudioTimelineDiagnostics | undefined): string {
+export function audioTimelineRows(
+  d: AudioTimelineDiagnostics | undefined,
+  audioOnly?: number,
+): string {
   if (!d) return "";
   const rows: string[] = [];
   const warn = (s: string) => `<span style="color:#ddaa44">${s}</span>`;
@@ -44,6 +47,10 @@ export function audioTimelineRows(d: AudioTimelineDiagnostics | undefined): stri
   }
   if (d.worstBoundaryResidual > 0) {
     rows.push(row("Residual", warn(`${(d.worstBoundaryResidual * 1000).toFixed(1)} ms`)));
+  }
+  if (audioOnly !== undefined && audioOnly > 0) {
+    // Not a warning: this is the F6 fix doing its job above the pixel ceiling.
+    rows.push(row("Audio prefetch", `${audioOnly} solo`));
   }
   const drops = d.duplicateDrops + d.pastDrops + d.anchorPastEndDrops;
   if (drops > 0) {
@@ -101,6 +108,9 @@ export interface DetailsOverlayData {
   bgDecodesLaunched: number;
   /** Pre-decode requests suppressed by the dedup guard / byte ceiling. */
   bgDecodesSkipped: number;
+  /** Audio-only pre-decodes that landed because the pixel ceiling had disabled
+   *  the full pre-decode (OPUS.md F6). Optional so non-player callers can omit it. */
+  audioOnlyPreDecodes?: number;
   /** Total GOP blocks decoded (sync + background) since load. */
   totalDecodedBlocks: number;
   /** Estimated network bandwidth (KB/s) from recent fetches. */
@@ -283,7 +293,7 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
         <span class="details-label">Audio src</span>
         <span class="details-value">${srcState}</span>
       </div>
-${audioTimelineRows(data.audioTimeline)}    </div>
+${audioTimelineRows(data.audioTimeline, data.audioOnlyPreDecodes)}    </div>
     <div class="details-section">
       <div class="details-section-title">Performance Plot</div>
       <canvas id="perf-plot-canvas" class="perf-plot-canvas" width="280" height="100"></canvas>

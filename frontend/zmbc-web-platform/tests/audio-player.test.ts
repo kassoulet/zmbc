@@ -50,8 +50,25 @@ class MockAudioBuffer {
   duration = 1;
   numberOfChannels = 2;
   sampleRate = 44100;
-  getChannelData() {
-    return new Float32Array(0);
+  length = 0;
+  /** Per-channel storage, so tests can assert what actually landed where. */
+  channels: Float32Array[] = [];
+  getChannelData(channel = 0) {
+    return this.channels[channel] ?? new Float32Array(0);
+  }
+  /** Real `copyToChannel` semantics: the source must be one contiguous run of
+   *  that channel's samples. The player relies on this to avoid de-interleaving
+   *  on the main thread, so the mock enforces the length contract. */
+  copyToChannel(source: Float32Array, channel: number, startInChannel = 0) {
+    if (!this.channels[channel]) {
+      this.channels[channel] = new Float32Array(this.length);
+    }
+    if (startInChannel + source.length > this.length) {
+      throw new Error(
+        `copyToChannel overflow: ${source.length} samples at ${startInChannel} into ${this.length}`,
+      );
+    }
+    this.channels[channel].set(source, startInChannel);
   }
 }
 
@@ -59,6 +76,8 @@ class MockAudioBuffer {
 let createdSources: MockAudioBufferSourceNode[] = [];
 /** All gain nodes created by the mock AudioContext. */
 let createdGains: MockGainNode[] = [];
+/** Every AudioBuffer created, so tests can inspect the samples written. */
+let createdBuffers: MockAudioBuffer[] = [];
 /** Output-device rate the mock falls back to when no rate is requested. */
 let deviceRate = 44_100;
 /** Options each `new AudioContext(...)` was constructed with. */
@@ -92,7 +111,13 @@ class MockAudioContext {
       const buffer = new MockAudioBuffer();
       buffer.numberOfChannels = numberOfChannels;
       buffer.sampleRate = sampleRate;
+      buffer.length = length;
       buffer.duration = length / sampleRate;
+      buffer.channels = Array.from(
+        { length: numberOfChannels },
+        () => new Float32Array(length),
+      );
+      createdBuffers.push(buffer);
       return buffer as unknown as AudioBuffer;
     },
   );
@@ -111,6 +136,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   createdSources = [];
   createdGains = [];
+  createdBuffers = [];
   ctxOptions = [];
   deviceRate = 44_100;
   rejectExplicitRate = false;
@@ -137,6 +163,25 @@ afterEach(() => {
 
 /** Flush the microtask queue. Use this after calling `play()` to let the
  *  async `decodeAudioData().then(...)` callback fire. */
+expect.extend({
+  toBeCloseToArray(received: ArrayLike<number>, expected: number[]) {
+    const got = Array.from(received);
+    const pass =
+      got.length === expected.length &&
+      got.every((v, i) => Math.abs(v - expected[i]) < 1e-6);
+    return {
+      pass,
+      message: () => `expected [${got}] to be close to [${expected}]`,
+    };
+  },
+});
+
+declare module "vitest" {
+  interface Assertion<T = any> {
+    toBeCloseToArray(expected: number[]): T;
+  }
+}
+
 async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
@@ -682,36 +727,50 @@ describe("timeline PCM scheduling", () => {
   });
 });
 
-describe("direct PCM playback", () => {
-  it("creates an AudioBuffer directly without calling decodeAudioData", async () => {
+describe("planar PCM from WASM", () => {
+  it("copies each channel as one contiguous run, no de-interleaving", () => {
     const p = new AudioPlayer();
-    const samples = new Float32Array([0.1, -0.1, 0.2, -0.2]);
-    p.play(new Uint8Array(samples.buffer), 0, {
-      pcm: { sampleRate: 48_000, channels: 2 },
+    // PLANAR layout: channel 0's three samples, then channel 1's three.
+    const planar = new Float32Array([0.1, 0.2, 0.3, -0.1, -0.2, -0.3]);
+    p.scheduleGop(new Uint8Array(planar.buffer), 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 2,
+      audioKey: "gop-0",
     });
-    await flushMicrotasks();
 
-    expect(audioCtx.createBuffer).toHaveBeenCalledWith(2, 2, 48_000);
+    expect(audioCtx.createBuffer).toHaveBeenCalledWith(2, 3, 48_000);
     expect(audioCtx.decodeAudioData).not.toHaveBeenCalled();
-    expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(1);
+    const buf = createdBuffers[createdBuffers.length - 1];
+    // Each channel must receive its own plane verbatim. If the layout were
+    // still interleaved, channel 0 would read [0.1, 0.3, -0.2].
+    expect(buf.getChannelData(0)).toBeCloseToArray([0.1, 0.2, 0.3]);
+    expect(buf.getChannelData(1)).toBeCloseToArray([-0.1, -0.2, -0.3]);
   });
 
-  it("accepts PCM buffers at a GOP boundary without browser container repair", async () => {
+  it("handles mono without treating the single plane as interleaved", () => {
     const p = new AudioPlayer();
-    const gop0 = new Float32Array([0, 0, 0.1, 0.1]);
-    const gop1 = new Float32Array([0.2, 0.2, 0.3, 0.3]);
-
-    p.play(new Uint8Array(gop0.buffer), 0, {
-      sequential: true,
-      pcm: { sampleRate: 48_000, channels: 2 },
+    const planar = new Float32Array([0.5, 0.25, -0.25, -0.5]);
+    p.scheduleGop(new Uint8Array(planar.buffer), 0, timelineHeader, {
+      sampleRate: 48_000,
+      channels: 1,
+      audioKey: "mono",
     });
-    await flushMicrotasks();
-    p.play(new Uint8Array(gop1.buffer), 0, {
-      sequential: true,
-      pcm: { sampleRate: 48_000, channels: 2 },
-    });
-    await flushMicrotasks();
+    expect(audioCtx.createBuffer).toHaveBeenCalledWith(1, 4, 48_000);
+    const buf = createdBuffers[createdBuffers.length - 1];
+    // Exactly representable in f32, so equality is safe here.
+    expect(Array.from(buf.getChannelData(0))).toEqual([0.5, 0.25, -0.25, -0.5]);
+  });
 
+  it("never routes PCM through the browser container decoder", () => {
+    const p = new AudioPlayer();
+    const gop = new Float32Array(2 * 48);
+    for (let k = 0; k < 2; k++) {
+      p.scheduleGop(new Uint8Array(gop.buffer), k * 30, timelineHeader, {
+        sampleRate: 48_000,
+        channels: 2,
+        audioKey: `gop-${k}`,
+      });
+    }
     expect(audioCtx.decodeAudioData).not.toHaveBeenCalled();
     expect(audioCtx.createBufferSource).toHaveBeenCalledTimes(2);
   });

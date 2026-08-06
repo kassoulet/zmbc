@@ -803,6 +803,14 @@ export class Decoder {
   private _bgDecodesLaunched: number = 0;
   /** @see _bgDecodesLaunched */
   private _bgDecodesSkipped: number = 0;
+  /** Block index of the in-flight audio-only pre-decode, or -1. Separate from
+   *  `_backgroundDecodeIndex` because the two run independently: the pixel
+   *  ceiling can disable the full pre-decode while audio still prefetches
+   *  (OPUS.md F6). */
+  private _audioOnlyIndex: number = -1;
+  private _audioOnlyPromise: Promise<void> | null = null;
+  /** Audio-only pre-decodes that landed. Surfaced for diagnostics. */
+  private _audioOnlyDecodes: number = 0;
   /** Total GOP blocks decoded (sync + background) since load. Incremented
    *  at the single `_decodeBlock` chokepoint. With per-GOP frame counts in
    *  the footer index, a far backward seek decodes only the target block
@@ -1043,6 +1051,7 @@ export class Decoder {
     // OPUS-REVIEW finding 9g).
     this._bgDecodesLaunched = 0;
     this._bgDecodesSkipped = 0;
+    this._audioOnlyDecodes = 0;
     this._totalDecodedBlocks = 0;
 
     this.remote = await ZmbcRemoteFile.open(url);
@@ -1514,11 +1523,18 @@ export class Decoder {
       this._bgDecodesSkipped++;
       return;
     }
-    // Too big to double-buffer: skip the decode-ahead entirely and let the
-    // GOP boundary fall back to a synchronous decode (ROADMAP ). The
+    // Too big to double-buffer the PIXELS: skip the full decode-ahead and let
+    // the GOP boundary fall back to a synchronous decode (ROADMAP ). The
     // fetch pipeline above still runs, so the bytes are warm when it does.
+    //
+    // Audio is prefetched anyway. The ceiling bounds decoded RGBA — 192 MB,
+    // exceeded from 640×400 upwards at the default 500-frame GOP — and a GOP's
+    // PCM is ~2 MB against 614 MB of pixels, so taking audio down with the
+    // pixels was collateral damage that put the next GOP's audio decode on the
+    // critical path at every boundary (OPUS.md F6).
     if (this._currentGopDecodedBytes > Decoder.DECODED_LOOKAHEAD_MAX_BYTES) {
       this._bgDecodesSkipped++;
+      this._maybeStartAudioOnlyPreDecode(nextIdx);
       return;
     }
 
@@ -1531,6 +1547,49 @@ export class Decoder {
       // flight; freeing its slot would let a duplicate through.
       if (this._backgroundDecodeToken === token) this._backgroundDecodeIndex = -1;
     });
+  }
+
+  /** Pre-decode just the next GOP's audio when the pixel ceiling has disabled
+   *  the full pre-decode (OPUS.md F6).
+   *
+   *  Only available in worker mode — the in-process path shares one decoder
+   *  instance with playback, and although `decode_gop_audio_only` does not
+   *  mutate streaming state, running it inline would block the main thread for
+   *  the very latency this is meant to remove. */
+  private _maybeStartAudioOnlyPreDecode(nextIdx: number): void {
+    if (!this._worker || !this.remote) return;
+    if (this._audioOnlyIndex === nextIdx) return; // already in flight
+    if (nextIdx >= this.remote.indexEntries.length) return;
+    // Nothing to do for files whose audio the browser decodes itself.
+    if (!this._header || this._header.audio_codec === 0) return;
+
+    const generation = this._audioGeneration;
+    const startFrame = this._prefixFrameCount(nextIdx);
+    this._audioOnlyIndex = nextIdx;
+    this._audioOnlyPromise = (async () => {
+      try {
+        const bytes = await this._getBlockBytes(nextIdx);
+        // The fence: playback may have moved on, or a seek bumped the
+        // generation, while the fetch was in flight.
+        if (nextIdx !== this._currentBlockIndex + 1) return;
+        if (generation !== this._audioGeneration) return;
+        const copy = bytes.slice(0);
+        const res = await this._callWorker(
+          "decodeGopAudioOnly",
+          { blockBytes: copy.buffer, gopStartFrame: startFrame },
+          [copy.buffer],
+        );
+        if (generation !== this._audioGeneration) return;
+        if (!res.pcm || res.pcm.length === 0) return;
+        this._audioOnlyDecodes++;
+        this._notifyAudioReady(res.pcm, startFrame, true, res.sampleRate, res.channels);
+      } catch {
+        // Audio prefetch is an optimisation: on failure the boundary just falls
+        // back to decoding audio with the block, as it did before.
+      } finally {
+        if (this._audioOnlyIndex === nextIdx) this._audioOnlyIndex = -1;
+      }
+    })();
   }
 
   /** Fetch raw bytes for a GOP block, checking caches first then
@@ -1931,6 +1990,10 @@ export class Decoder {
   }
 
   private resetStreamingState(): void {
+    // A seek invalidates any in-flight audio-only pre-decode: its result would
+    // belong to the old timeline. The generation bump below is what actually
+    // discards it; clearing the fence lets the successor start immediately.
+    this._audioOnlyIndex = -1;
     this._audioGeneration++;
     this._frameQueue = [];
     this._queueStartFrame = -1;
@@ -2166,6 +2229,13 @@ export class Decoder {
 
   /** Pre-decode requests suppressed by the dedup guard or the byte ceiling.
    *  @see backgroundDecodesLaunched */
+  /** Audio-only pre-decodes that completed and published PCM. Non-zero means
+   *  the pixel ceiling disabled the full pre-decode but audio still arrived
+   *  ahead of its GOP boundary — see OPUS.md F6. */
+  get audioOnlyPreDecodes(): number {
+    return this._audioOnlyDecodes;
+  }
+
   get backgroundDecodesSkipped(): number {
     return this._bgDecodesSkipped;
   }

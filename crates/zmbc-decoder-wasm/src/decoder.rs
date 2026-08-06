@@ -108,8 +108,8 @@ fn resolve_opus_gop_params(
     })
 }
 
-/// Decode a GOP's Opus audio, cross-checking the table's declared sample count
-/// against the R.8 expectation for this GOP's frame span.
+/// Decode a GOP's Opus audio to planar f32, cross-checking the table's declared
+/// sample count against the R.8 expectation for this GOP's frame span.
 ///
 /// `gop_audio_samples` is authoritative for *decoding*, so the decoder needs no
 /// framerate math — but the player schedules this buffer into a slot sized by
@@ -146,7 +146,8 @@ fn decode_opus_gop_checked(
     decode_opus_gop_pcm(payload, table, params.channels)
 }
 
-/// Decode one GOP's raw Opus packets to interleaved little-endian f32 PCM.
+/// Decode one GOP's raw Opus packets to **planar** little-endian f32 PCM
+/// (channel 0 in full, then channel 1) — the layout `copyToChannel` wants.
 ///
 /// §6.35 wire format: `payload` is `table.packet_lens.len()` raw Opus packets
 /// back to back, each carrying a fixed [`OPUS_PACKET_SAMPLES`] samples per
@@ -220,13 +221,25 @@ fn decode_opus_gop_pcm(
 
     // The table's sample count is authoritative: truncate a padded tail, or
     // pad with silence if the stream came up short (a truncated final packet).
-    let want = table.gop_audio_samples as usize * chan;
-    let mut out = Vec::with_capacity(want * std::mem::size_of::<f32>());
-    for s in body.iter().take(want) {
-        out.extend_from_slice(&s.to_le_bytes());
-    }
-    if body.len() < want {
-        out.resize(want * std::mem::size_of::<f32>(), 0);
+    //
+    // Output is **planar** — channel 0's samples in full, then channel 1's —
+    // because that is what `AudioBuffer.copyToChannel` consumes directly. An
+    // interleaved layout forced the player to de-interleave in a JS double loop
+    // on the main thread (~1.9 M iterations for a 20 s stereo GOP) at the exact
+    // moment the audio had to start, adding directly to `lateBy`. De-interleaving
+    // here costs the same work in wasm, off the critical path.
+    let frames = table.gop_audio_samples as usize;
+    let mut out = vec![0u8; frames * chan * std::mem::size_of::<f32>()];
+    for c in 0..chan {
+        let plane = c * frames;
+        for f in 0..frames {
+            let src = f * chan + c;
+            if src >= body.len() {
+                break; // short stream — remainder stays silent
+            }
+            let at = (plane + f) * std::mem::size_of::<f32>();
+            out[at..at + 4].copy_from_slice(&body[src].to_le_bytes());
+        }
     }
     Ok(out)
 }
@@ -295,9 +308,9 @@ pub struct ZmbcWasmDecoder {
     metadata_json: Option<String>,
     /// Audio bytes from the most recently decoded GOP block. FLAC remains
     /// compressed for the browser's existing decodeAudioData path; Opus is
-    /// decoded here to interleaved little-endian f32 PCM.
+    /// decoded here to planar little-endian f32 PCM (channel 0, then channel 1).
     last_audio: Vec<u8>,
-    /// True when `last_audio` contains interleaved f32 PCM rather than a
+    /// True when `last_audio` contains planar f32 PCM rather than a
     /// compressed codec stream.
     last_audio_pcm: bool,
     /// Sample rate of PCM `last_audio` (0 for compressed/no audio).
@@ -487,7 +500,7 @@ impl ZmbcWasmDecoder {
     }
 
     /// Audio bytes from the most recently decoded GOP block. FLAC is
-    /// compressed; Opus is interleaved little-endian f32 PCM decoded in WASM.
+    /// compressed; Opus is planar little-endian f32 PCM decoded in WASM.
     /// Returns an empty `Uint8Array` when no audio is available.
     #[wasm_bindgen(getter)]
     pub fn last_audio(&self) -> Uint8Array {
@@ -504,7 +517,7 @@ impl ZmbcWasmDecoder {
         self.last_audio_start_frame
     }
 
-    /// True when `last_audio` is interleaved little-endian f32 PCM produced
+    /// True when `last_audio` is planar little-endian f32 PCM produced
     /// by the direct WASM Opus decoder; false for compressed FLAC/no audio.
     #[wasm_bindgen(getter)]
     pub fn last_audio_pcm(&self) -> bool {
@@ -645,6 +658,90 @@ impl ZmbcWasmDecoder {
     /// For a `GopBlock` the count is the
     /// number of frames in the GOP, allowing the caller to buffer and step
     /// through individual frames without fetching a new block on every tick.
+    /// Decode **only** a GOP block's audio, skipping its video entirely.
+    ///
+    /// Returns `{ pcm, sampleRate, channels }` where `pcm` is planar
+    /// little-endian f32, or `null` when the GOP carries no audio.
+    ///
+    /// The player's decode-ahead is bounded by decoded-*pixel* memory
+    /// (`DECODED_LOOKAHEAD_MAX_BYTES`, 192 MB of RGBA — ROADMAP ), which
+    /// at the default 500-frame GOP is exceeded from 640×400 upwards. Above
+    /// that ceiling the whole pre-decode was skipped, so audio prefetch died as
+    /// collateral damage and every GOP boundary became a synchronous whole-GOP
+    /// fetch + decode with the audio on the critical path (`OPUS.md` F6). A
+    /// GOP's PCM is ~2 MB against 614 MB of pixels, so it can always be decoded
+    /// ahead; this entry point is how.
+    ///
+    /// `&self`, deliberately: this touches none of the streaming state
+    /// (`self.decoder`, `last_*`, the frame cache), so it is safe to call for a
+    /// future block while sequential playback continues undisturbed.
+    #[wasm_bindgen]
+    pub fn decode_gop_audio_only(
+        &self,
+        block_bytes: &[u8],
+        gop_start_frame: u32,
+    ) -> Result<JsValue, JsValue> {
+        let expect_time_audio = self.header.flags.has_per_gop_time_audio_block();
+        let block = zmbc_core::read_container_block(
+            Cursor::new(block_bytes),
+            block_bytes.len() as u64,
+            self.header.flags.has_per_gop_pixel_format(),
+            expect_time_audio,
+        )
+        .map_err(|e| JsValue::from_str(&format!("read GOP block: {e}")))?
+        .ok_or_else(|| JsValue::from_str("empty GOP block"))?;
+        let zmbc_core::ContainerBlock::Gop(g) = block;
+
+        if g.audio.gop_audio_payload.is_empty() {
+            return Ok(JsValue::NULL);
+        }
+        if self.header.audio_codec != zmbc_core::AudioCodec::Opus {
+            // FLAC keeps the compressed-blob path through the browser decoder;
+            // there is nothing cheap to pre-decode here.
+            return Ok(JsValue::NULL);
+        }
+
+        let cap = if g.audio.gop_audio_uncompressed > 0 {
+            g.audio.gop_audio_uncompressed as usize
+        } else {
+            self.header.max_audio_payload_bytes()
+        };
+        let payload = zmbc_core::decompress_audio(
+            &g.audio.gop_audio_payload,
+            self.header.compression,
+            self.header.flags.has_audio_payload_raw(),
+            cap,
+        )
+        .map_err(|e| JsValue::from_str(&format!("audio decompress: {e}")))?;
+
+        let params = resolve_opus_gop_params(
+            &g,
+            self.header.audio_codec,
+            self.header.audio_channels,
+            self.header.audio_sample_rate,
+            self.header.framerate,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
+        let pcm = decode_opus_gop_checked(&payload, &g, gop_start_frame, &params)
+            .map_err(|e| JsValue::from_str(&format!("Opus decode: {e}")))?;
+
+        let out = Uint8Array::new_with_length(pcm.len() as u32);
+        out.copy_from(&pcm);
+        let obj = Object::new();
+        js_sys::Reflect::set(&obj, &JsValue::from_str("pcm"), &out)?;
+        js_sys::Reflect::set(
+            &obj,
+            &JsValue::from_str("sampleRate"),
+            &JsValue::from_f64(params.sample_rate as f64),
+        )?;
+        js_sys::Reflect::set(
+            &obj,
+            &JsValue::from_str("channels"),
+            &JsValue::from_f64(params.channels as f64),
+        )?;
+        Ok(obj.into())
+    }
+
     #[wasm_bindgen]
     pub fn decode_frame_block(&mut self, block_bytes: &[u8]) -> Result<Uint8Array, JsValue> {
         let next_frame = self.current_frame.map_or(0, |c| c + 1);
@@ -1320,11 +1417,17 @@ mod opus_tests {
             stream.extend_from_slice(&buf[..n * 2]);
         }
         assert_eq!(pos, payload.len(), "all packet bytes consumed");
-        let expected: Vec<f32> = stream[(table.pre_skip as usize * 2)..]
-            .iter()
-            .copied()
-            .take(2500 * 2)
-            .collect();
+        // De-interleave the reference the same way the decoder does: channel 0
+        // in full, then channel 1. Comparing against the interleaved stream
+        // would pass on an interleaved implementation and fail on the planar
+        // one `copyToChannel` requires.
+        let body = &stream[(table.pre_skip as usize * 2)..];
+        let mut expected: Vec<f32> = Vec::with_capacity(2500 * 2);
+        for c in 0..2usize {
+            for f in 0..2500usize {
+                expected.push(body.get(f * 2 + c).copied().unwrap_or(0.0));
+            }
+        }
 
         let got: Vec<f32> = pcm
             .chunks_exact(4)
@@ -1388,6 +1491,7 @@ mod opus_tests {
     /// 1-sample offset alone costs about -24 dB — sweeping `delay` separates a
     /// sync offset from genuine distortion.
     fn tone_error_db(pcm_f: &[f32], delay: i64) -> f64 {
+        // PLANAR stereo: channel 0 is the first half, contiguous.
         let n = pcm_f.len() / 2;
         let lo = 16usize; // skip encoder warm-up
         let ideal_at = |i: usize| -> f64 {
@@ -1397,14 +1501,14 @@ mod opus_tests {
         let (mut num, mut den) = (0f64, 0f64);
         for i in lo..n {
             let ideal = ideal_at(i);
-            num += ideal * pcm_f[i * 2] as f64;
+            num += ideal * pcm_f[i] as f64;
             den += ideal * ideal;
         }
         let scale = if den > 0.0 { num / den } else { 0.0 };
         let (mut err, mut sig) = (0f64, 0f64);
         for i in lo..n {
             let ideal = scale * ideal_at(i);
-            let got = pcm_f[i * 2] as f64;
+            let got = pcm_f[i] as f64;
             err += (got - ideal) * (got - ideal);
             sig += ideal * ideal;
         }

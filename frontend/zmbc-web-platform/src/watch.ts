@@ -877,6 +877,7 @@ class WatchApp {
       audioContextState: this.audio.contextState,
       audioSourceActive: this.audio.hasActiveSource,
       audioTimeline: this.audio.timelineDiagnostics,
+      audioOnlyPreDecodes: this.decoder.audioOnlyPreDecodes,
       gopCacheSize: this.decoder.gopCacheSize,
       gopCacheBytes: this.decoder.gopCacheBytes,
       prefetchQueueLen: this.decoder.prefetchQueueLength,
@@ -1208,17 +1209,12 @@ class WatchApp {
       if (this.playing && !dec.audioPcm && audio && audio.length > 0) {
         const gopStart = this.decoder.lastAudioStartFrame;
         const offset = gopAudioOffset(index, gopStart, this.header!);
-        this.audio.play(
-          audio,
-          offset,
-          dec.audioPcm
-            ? {
-                sequential,
-                pcm: { sampleRate: dec.audioSampleRate ?? this.header!.audio_sample_rate, channels: dec.audioChannels ?? this.header!.audio_channels },
-                audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:pcm`,
-              }
-            : { sequential, audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:compressed` },
-        );
+        // Legacy FLAC only: the guard above excludes PCM, which goes through
+        // scheduleGop on the shared timeline instead.
+        this.audio.play(audio, offset, {
+          sequential,
+          audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:compressed`,
+        });
       }
       // Refresh the prefetch pipeline during playback to ensure the
       // next GOP block's fetch+decode starts well before the current

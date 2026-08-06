@@ -1366,6 +1366,107 @@ describe("decoded-GOP memory", () => {
     });
   });
 
+  // ── OPUS.md F6: audio prefetch survives the pixel ceiling ───────────
+  describe("audio-only pre-decode above the decoded-pixel ceiling", () => {
+    /** Streaming decoder with an Opus header and a stub worker RPC. */
+    function opusDecoder() {
+      const { decoder } = createStreamingDecoder();
+      decoder._header.audio_codec = 0x03; // Opus
+      decoder._header.audio_channels = 2;
+      decoder._header.audio_sample_rate = 48_000;
+      decoder._worker = {} as any; // presence is all `_maybeStartAudioOnlyPreDecode` checks
+      return decoder;
+    }
+
+    it("prefetches audio when the pixel ceiling has disabled the full decode", async () => {
+      const decoder = opusDecoder();
+      decoder._currentBlockIndex = 0;
+      decoder._cumulativeFrameCount = 8;
+      // Over the 192 MB RGBA ceiling → the full pre-decode is skipped.
+      decoder._currentGopDecodedBytes = 600 * 1024 * 1024;
+      vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+      const pcm = new Uint8Array(64);
+      const call = vi
+        .spyOn(decoder, "_callWorker")
+        .mockResolvedValue({ pcm, sampleRate: 48_000, channels: 2 } as any);
+      const ready = vi.fn();
+      decoder.setAudioReadyCallback(ready);
+
+      decoder.refreshPrefetch();
+      await flush();
+      await decoder._audioOnlyPromise;
+
+      // The full decode was still skipped...
+      expect(decoder.backgroundDecodesLaunched).toBe(0);
+      expect(decoder.backgroundDecodesSkipped).toBeGreaterThan(0);
+      // ...but the audio arrived anyway.
+      expect(call).toHaveBeenCalledWith(
+        "decodeGopAudioOnly",
+        expect.objectContaining({ gopStartFrame: expect.any(Number) }),
+        expect.any(Array),
+      );
+      expect(decoder.audioOnlyPreDecodes).toBe(1);
+      expect(ready).toHaveBeenCalledTimes(1);
+      expect(ready.mock.calls[0][0]).toMatchObject({
+        sampleRate: 48_000,
+        channels: 2,
+        startFrame: expect.any(Number),
+      });
+    });
+
+    it("does not run when the full pre-decode is available", async () => {
+      const decoder = opusDecoder();
+      decoder._currentBlockIndex = 0;
+      decoder._cumulativeFrameCount = 8;
+      decoder._currentGopDecodedBytes = 1024; // well under the ceiling
+      const call = vi.spyOn(decoder, "_callWorker").mockResolvedValue({} as any);
+      vi.spyOn(decoder, "_decodeBlock").mockReturnValue(new Promise(() => {}) as any);
+
+      decoder.refreshPrefetch();
+      await flush();
+
+      expect(decoder.backgroundDecodesLaunched).toBe(1);
+      expect(call).not.toHaveBeenCalled();
+    });
+
+    it("skips files with no audio track", async () => {
+      const decoder = opusDecoder();
+      decoder._header.audio_codec = 0x00;
+      decoder._currentBlockIndex = 0;
+      decoder._cumulativeFrameCount = 8;
+      decoder._currentGopDecodedBytes = 600 * 1024 * 1024;
+      const call = vi.spyOn(decoder, "_callWorker").mockResolvedValue({} as any);
+
+      decoder.refreshPrefetch();
+      await flush();
+
+      expect(call).not.toHaveBeenCalled();
+    });
+
+    it("discards a result whose generation was superseded by a seek", async () => {
+      const decoder = opusDecoder();
+      decoder._currentBlockIndex = 0;
+      decoder._cumulativeFrameCount = 8;
+      decoder._currentGopDecodedBytes = 600 * 1024 * 1024;
+      vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+      vi.spyOn(decoder, "_callWorker").mockImplementation(async () => {
+        // A seek lands while the decode is in flight.
+        decoder._audioGeneration++;
+        return { pcm: new Uint8Array(64), sampleRate: 48_000, channels: 2 } as any;
+      });
+      const ready = vi.fn();
+      decoder.setAudioReadyCallback(ready);
+
+      decoder.refreshPrefetch();
+      await flush();
+      await decoder._audioOnlyPromise;
+
+      // Publishing it would place stale audio on the new timeline.
+      expect(ready).not.toHaveBeenCalled();
+      expect(decoder.audioOnlyPreDecodes).toBe(0);
+    });
+  });
+
   describe("payload retention", () => {
     it("pushBlockFrames does not copy the pixel payload", () => {
       const { decoder } = createStreamingDecoder();
