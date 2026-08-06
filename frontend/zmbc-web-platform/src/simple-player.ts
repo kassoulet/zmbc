@@ -759,6 +759,18 @@ export class Player {
           audioKey: `${this.decoder.lastAudioStartFrame}:${audio.byteLength}:compressed`,
         });
       }
+
+      // Keep the fetch + decode-ahead pipeline warm. `Decoder` primes it once
+      // per GOP-boundary crossing on its own, but that single attempt can be
+      // skipped (bytes not landed yet, the decoded-pixel ceiling, an in-flight
+      // duplicate) and without a retry the skip is permanent for that GOP —
+      // its boundary then falls back to a synchronous decode. `refreshPrefetch`
+      // is documented as "call periodically during playback" and watch.ts has
+      // always done so from here; this view did not, which is the kind of
+      // divergence duplicated code accumulates (OPUS-REVIEW.md R1).
+      if (this.decoder.streaming) {
+        this.decoder.refreshPrefetch();
+      }
     } catch (e: any) {
       this.setStatus(`Decode error: ${e.message}`);
     }
