@@ -9,8 +9,6 @@
 #![allow(clippy::doc_lazy_continuation)]
 #![allow(dead_code)]
 
-use std::io::Write;
-
 use flacenc::bitsink::ByteSink;
 use flacenc::component::BitRepr;
 use flacenc::config::Encoder;
@@ -77,10 +75,11 @@ pub fn generate_gop_pcm(
 }
 
 /// Build a `GopAudioStream` for one GOP by encoding the PCM to FLAC and
-/// compressing the result with the requested compression codec.
+/// storing the FLAC stream **raw** (no zlib/zstd wrapper — §R.9, matching
+/// the modern encoder; the caller sets `FLAG_AUDIO_PAYLOAD_RAW` in the
+/// synthetic file's header).
 pub fn build_gop_audio(
     pcm_le: &[u8],
-    compression: CompressionType,
     sample_rate: u32,
     channels: u8,
     bits_per_sample: u8,
@@ -88,19 +87,10 @@ pub fn build_gop_audio(
     let flac_stream = encode_pcm_to_flac(pcm_le, sample_rate, channels, bits_per_sample);
     let uncompressed = flac_stream.len() as u32;
 
-    let payload = match compression {
-        CompressionType::Zlib => {
-            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            e.write_all(&flac_stream).unwrap();
-            e.finish().unwrap()
-        }
-        CompressionType::Zstd => zstd::encode_all(&*flac_stream, 3).expect("zstd encode GOP audio"),
-    };
-
     GopAudioStream {
-        gop_audio_compressed: payload.len() as u32,
+        gop_audio_compressed: flac_stream.len() as u32,
         gop_audio_uncompressed: uncompressed,
-        gop_audio_payload: payload,
+        gop_audio_payload: flac_stream,
     }
 }
 
@@ -168,7 +158,7 @@ pub fn build_synthetic_zmbc(
             .encode_gop_atomic_video(&refs, None)
             .expect("encode GOP video");
         let pcm_le = generate_gop_pcm(frames_per_gop, framerate, sample_rate, channels);
-        let audio = build_gop_audio(&pcm_le, compression, sample_rate, channels, bits_per_sample);
+        let audio = build_gop_audio(&pcm_le, sample_rate, channels, bits_per_sample);
 
         gop_blocks.push(GopBlock::with_audio(
             frames_per_gop,
@@ -193,7 +183,9 @@ pub fn build_synthetic_zmbc(
         audio_bits_per_sample: bits_per_sample,
         framerate,
         frame_count: total_frames as u32,
-        flags: HeaderFlags::FOOTER_PRESENT,
+        // §R.9: synthetic fixture mirrors the modern encoder — raw FLAC
+        // audio payloads (no zlib/zstd wrapper).
+        flags: HeaderFlags::FOOTER_PRESENT.with_audio_payload_raw(true),
         display_aspect_ratio: zmbc_core::PAR_SQUARE,
     };
     header.write(&mut buf).unwrap();

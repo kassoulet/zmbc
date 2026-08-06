@@ -246,9 +246,6 @@ pub(crate) fn encode_one_gop(
             audio_sample_rate,
             audio_channels,
             AUDIO_BITS_PER_SAMPLE,
-            compression,
-            zstd_level,
-            zlib_level,
             audio_codec,
             opus_bitrate,
         )?

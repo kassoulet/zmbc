@@ -497,9 +497,11 @@ consumes the `.wasm` decoder. In the `lowres.stream` deployment it serves
 from `https://lowres.stream`; downstream operators can deploy it at any
 domain. Routes:
 - `#/` — browse grid, reads `catalog.json` from the media server
-- `#/watch?url=...` — playback page with WASM decoder + WebGL renderer
+- `#/watch?url=...` or `#/watch?id=...` — playback page with WASM decoder
+  + WebGL renderer (id is the stable catalog id from `manifest.json`;
+  `?url=` remains for direct links)
 - `#/encode` — in-browser AVI→ZMBC encoder (Web Worker)
-- `#/studio?url=...` — metadata editing (see §4.3)
+- `#/studio?url=...` or `#/studio?id=...` — metadata editing (see §4.3)
 - `#/player` — standalone player for direct `.zmbc` URL input
 
 **Key characteristics:**

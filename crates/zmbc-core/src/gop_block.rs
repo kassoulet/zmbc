@@ -15,7 +15,7 @@
 //! | `0x05` | 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; also the §3.2 bomb cap |
 //! | `0x09` | 4 | `keyframe_decompressed` | u32 LE — within `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body |
 //! | `0x0D` | 2 | `frame_count` | u16 LE — number of video frames in this GOP (typically `K`, may vary for the trailing GOP). u16 caps at 65,535 frames per GOP — far above the practical maximum (~600). |
-//! | `0x0F` | 4 | `gop_audio_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP audio FLAC stream (`0` if `AudioCodec = None`) |
+//! | `0x0F` | 4 | `gop_audio_compressed` | u32 LE — bytes of the GOP audio payload (raw codec stream since §R.9, or zlib/zstd-wrapped for legacy; `0` if `AudioCodec = None`) |
 //! | `0x13` | 4 | `gop_audio_uncompressed` | u32 LE — bytes of the decoded PCM (per-frame boundary computed at decode time via the header's rational framerate + `audio_sample_rate`; `0` if `AudioCodec = None`) |
 //! | `0x17` | 2 | `gop_width` | u16 LE — actual width of this GOP's frames. MUST be ≤ header `width`. |
 //! | `0x19` | 2 | `gop_height` | u16 LE — actual height of this GOP's frames. MUST be ≤ header `height`. |
@@ -148,7 +148,8 @@ pub struct GopVideoStream {
 /// core library has no FLAC dependency.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GopAudioStream {
-    /// Bytes of the zlib/zstd-compressed GOP audio stream. `0` if
+    /// Bytes of the GOP audio payload (the codec stream raw since §R.9,
+    /// or the zlib/zstd-wrapped stream for legacy files). `0` if
     /// `AudioCodec = None`.
     pub gop_audio_compressed: u32,
     /// Bytes of the decoded PCM (per-frame boundaries are NOT stored
@@ -156,8 +157,11 @@ pub struct GopAudioStream {
     /// rational framerate + `audio_sample_rate` via R.8's
     /// `floor((n+1)·R) − floor(n·R)` math). `0` if `AudioCodec = None`.
     pub gop_audio_uncompressed: u32,
-    /// One zlib or zstd stream wrapping one continuous FLAC stream
-    /// spanning the GOP's `frame_count` per-frame PCM slices.
+    /// The GOP's audio payload. For §R.9 raw-audio files
+    /// (`FLAG_AUDIO_PAYLOAD_RAW` set) this is the codec's native stream
+    /// verbatim — one continuous FLAC stream, or the concatenated raw
+    /// §6.35 Opus packets. For legacy files it is one zlib or zstd
+    /// stream wrapping that same content.
     /// Empty if `AudioCodec = None`.
     pub gop_audio_payload: Vec<u8>,
 }

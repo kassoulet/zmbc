@@ -51,10 +51,13 @@ fn run_single_gop_audio_round_trip(compression: CompressionType) {
 
     let ContainerBlock::Gop(g) = block;
 
-    // Decompress the GOP's continuous FLAC stream.
-    let decompressed = zmbc_core::decompress(
+    // Decompress the GOP's continuous FLAC stream. §R.9: the synthetic
+    // fixture stores the FLAC stream raw (FLAG_AUDIO_PAYLOAD_RAW set), so
+    // `decompress_audio` passes it through; legacy files decompress.
+    let decompressed = zmbc_core::decompress_audio(
         &g.audio.gop_audio_payload,
         header.compression,
+        header.flags.has_audio_payload_raw(),
         g.audio.gop_audio_uncompressed as usize,
     )
     .expect("decompress GOP audio");

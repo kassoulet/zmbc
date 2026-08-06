@@ -515,10 +515,18 @@ fn e2e_opus_audio_encode_decode_round_trip() {
         audio_block_count += 1;
 
         let cap = g.audio.gop_audio_uncompressed as usize;
-        let decompressed = zmbc_core::decompress(&g.audio.gop_audio_payload, compression, cap)
-            .unwrap_or_else(|e| {
-                panic!("GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}")
-            });
+        // §R.9: encoder output stores the raw packets verbatim
+        // (FLAG_AUDIO_PAYLOAD_RAW set) — `decompress_audio` passes them
+        // through; legacy files decompress.
+        let decompressed = zmbc_core::decompress_audio(
+            &g.audio.gop_audio_payload,
+            compression,
+            header.flags.has_audio_payload_raw(),
+            cap,
+        )
+        .unwrap_or_else(|e| {
+            panic!("GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}")
+        });
 
         // §6.35: every Opus GOP must carry the raw packet table
         // (pre_skip + one packet length per frame).

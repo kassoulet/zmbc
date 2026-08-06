@@ -19,7 +19,7 @@ use std::io::{BufReader, Cursor, Write};
 
 use zmbc_core::{
     chunk::{read_chunk, read_chunk_header, read_chunk_payload, verify_chunk_crc},
-    decompress, read_container_block, AudioCodec, ContainerBlock, PixelFormat, ZmbcHeader,
+    decompress_audio, read_container_block, AudioCodec, ContainerBlock, PixelFormat, ZmbcHeader,
     ZmbzDecoder, ZmbzError,
 };
 
@@ -255,11 +255,15 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     Err(_) => false,
                 };
 
-                // Audio sanity check (per codec).
+                // Audio sanity check (per codec). §R.9: raw-audio files
+                // (FLAG_AUDIO_PAYLOAD_RAW) carry the native FLAC/Opus
+                // stream verbatim — no zlib/zstd decompress; legacy files
+                // decompress as before.
                 let audio_ok = !audio_present
-                    || match decompress(
+                    || match decompress_audio(
                         &g.audio.gop_audio_payload,
                         header.compression,
+                        header.flags.has_audio_payload_raw(),
                         g.audio.gop_audio_uncompressed as usize,
                     ) {
                         Ok(buf) => match header.audio_codec {

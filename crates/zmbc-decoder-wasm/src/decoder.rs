@@ -860,9 +860,13 @@ impl ZmbcWasmDecoder {
                     } else {
                         self.header.max_audio_payload_bytes()
                     };
-                    match zmbc_core::decompress(
+                    // §R.9: raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry
+                    // the native FLAC/Opus stream verbatim — no zlib/zstd
+                    // decompress. Legacy files decompress as before.
+                    match zmbc_core::decompress_audio(
                         &g.audio.gop_audio_payload,
                         self.header.compression,
+                        self.header.flags.has_audio_payload_raw(),
                         cap,
                     ) {
                         Ok(d) => {
@@ -1116,9 +1120,12 @@ impl ZmbcWasmDecoder {
                         } else {
                             self.header.max_audio_payload_bytes()
                         };
-                        match zmbc_core::decompress(
+                        // §R.9: raw-audio files carry the native FLAC/Opus
+                        // stream verbatim; legacy files are zlib/zstd-wrapped.
+                        match zmbc_core::decompress_audio(
                             &g.audio.gop_audio_payload,
                             self.header.compression,
+                            self.header.flags.has_audio_payload_raw(),
                             cap,
                         ) {
                             Ok(d) => {

@@ -2,9 +2,9 @@
 //!
 //! Handles the full audio pipeline: PCM extraction via ffmpeg,
 //! per-frame FLAC encoding, FLAC decode back to PCM, continuous
-//! GOP-wide FLAC re-encode, and compression with zlib/zstd.
+//! GOP-wide FLAC re-encode, and raw codec-stream storage (§R.9 — the
+//! FLAC/Opus payload is written verbatim, no zlib/zstd wrapper).
 
-use std::io::Write;
 use std::path::Path;
 
 use flacenc::bitsink::ByteSink;
@@ -16,8 +16,8 @@ use flacenc::source::MemSource;
 use opus::{Application as OpusApplication, Bitrate as OpusBitrate, Channels as OpusChannels};
 
 use zmbc_core::{
-    compute_pcm_frame_offsets, cumulative_samples, AudioCodec, CompressionType, Framerate,
-    GopAudioStream, GopOpusPackets,
+    compute_pcm_frame_offsets, cumulative_samples, AudioCodec, Framerate, GopAudioStream,
+    GopOpusPackets,
 };
 
 use crate::ffmpeg::spawn_ffmpeg_to_pcm;
@@ -212,36 +212,6 @@ pub(crate) fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String>
     Ok(samples)
 }
 
-/// Compress `raw` with the project's zlib or zstd container (same
-/// [`CompressionType`] the GOP video stream uses). `zstd_level == 0` is
-/// mapped to `19` per the encoder's ordinary convention so plain
-/// zstd actually compresses tighter than libzstd's default level.
-/// `zlib_level == 0` is mapped to `6` (flate2's default).
-fn compress_zlib_or_zstd(
-    raw: &[u8],
-    compression: CompressionType,
-    zstd_level: i32,
-    zlib_level: i32,
-) -> Result<Vec<u8>, String> {
-    match compression {
-        CompressionType::Zlib => {
-            let lvl = if zlib_level == 0 {
-                6
-            } else {
-                zlib_level as u32
-            };
-            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(lvl));
-            e.write_all(raw)
-                .map_err(|e| format!("zlib write_all: {e}"))?;
-            e.finish().map_err(|e| format!("zlib finish: {e}"))
-        }
-        CompressionType::Zstd => {
-            let lvl = if zstd_level == 0 { 19 } else { zstd_level };
-            zstd::encode_all(raw, lvl).map_err(|e| format!("zstd encode: {e}"))
-        }
-    }
-}
-
 /// Splice the per-frame audio slices of one GOP into ONE continuous
 /// audio stream per the GOP-atomic spec (see `docs/FORMAT.md` Audio-Slice
 /// Semantics). Supports both FLAC and Opus output codecs.
@@ -257,10 +227,13 @@ fn compress_zlib_or_zstd(
 ///    no ffmpeg, no Ogg container). For Opus the returned
 ///    [`GopOpusPackets`] carries the per-frame packet lengths + pre-skip
 ///    so decoders can slice raw packets and trim to exact R.8 counts.
-/// 4. Compress the audio stream with zlib or zstd (same [`CompressionType`]
-///    the GOP video stream uses).
+/// 4. Store the codec stream **raw** — no zlib/zstd wrapper (§R.9).
+///    FLAC and Opus are already entropy-coded, so the container
+///    compression bought ~1% or less while costing a decode pass; the
+///    encoder sets `FLAG_AUDIO_PAYLOAD_RAW` in the header so decoders
+///    skip decompression.
 ///
-/// Returns the compressed [`GopAudioStream`] plus, for Opus, the §6.35
+/// Returns the raw [`GopAudioStream`] plus, for Opus, the §6.35
 /// packet table to stamp on the [`GopBlock`]. Empty input → empty
 /// `GopAudioStream` + `None` (caller-side `AudioCodec = None` flow
 /// bypasses audio entirely).
@@ -270,9 +243,6 @@ pub(crate) fn splice_gop_atomic_audio(
     sample_rate: u32,
     channels: u8,
     bits_per_sample: u8,
-    compression: CompressionType,
-    zstd_level: i32,
-    zlib_level: i32,
     audio_codec: AudioCodec,
     opus_bitrate: u32,
 ) -> Result<(GopAudioStream, Option<GopOpusPackets>), String> {
@@ -312,25 +282,19 @@ pub(crate) fn splice_gop_atomic_audio(
                 .flat_map(|s| (*s as i16).to_le_bytes())
                 .collect();
             let flac = encode_pcm_to_flac(&pcm_le, sample_rate, channels)?;
-            let compressed = compress_zlib_or_zstd(&flac, compression, zstd_level, zlib_level)?;
+            // §R.9: store the FLAC stream raw — no zlib/zstd wrapper.
             Ok((
                 GopAudioStream {
-                    gop_audio_compressed: compressed.len() as u32,
+                    gop_audio_compressed: flac.len() as u32,
                     gop_audio_uncompressed,
-                    gop_audio_payload: compressed,
+                    gop_audio_payload: flac,
                 },
                 None,
             ))
         }
-        AudioCodec::Opus => encode_gop_opus_raw(
-            per_frame_flac_slices,
-            sample_rate,
-            channels,
-            compression,
-            zstd_level,
-            zlib_level,
-            opus_bitrate,
-        ),
+        AudioCodec::Opus => {
+            encode_gop_opus_raw(per_frame_flac_slices, sample_rate, channels, opus_bitrate)
+        }
         other => Err(format!(
             "unsupported audio codec for splice_gop_atomic_audio: {other:?} \
              (only Flac and Opus are supported)"
@@ -352,7 +316,9 @@ pub(crate) fn splice_gop_atomic_audio(
 ///    encode one packet per frame with a single `opus::Encoder` kept
 ///    alive across the GOP (libopus prediction state spans packets,
 ///    exactly like the per-GOP Ogg streams it replaces).
-/// 4. Concatenate the raw packets; compress with zlib/zstd.
+/// 4. Concatenate the raw packets — stored **raw** (§R.9), no zlib/zstd
+///    wrapper; the encoder sets `FLAG_AUDIO_PAYLOAD_RAW` so decoders
+///    skip decompression.
 ///
 /// Encoder pre-skip (lookahead) is captured via `get_lookahead()` and
 /// stored in the packet table; decoders discard it from the first
@@ -362,9 +328,6 @@ fn encode_gop_opus_raw(
     per_frame_flac_slices: &[Vec<u8>],
     source_rate: u32,
     channels: u8,
-    compression: CompressionType,
-    zstd_level: i32,
-    zlib_level: i32,
     opus_bitrate: u32,
 ) -> Result<(GopAudioStream, Option<GopOpusPackets>), String> {
     let ch = match channels {
@@ -443,12 +406,12 @@ fn encode_gop_opus_raw(
     if raw_packets.is_empty() {
         return Ok((GopAudioStream::default(), None));
     }
-    let compressed = compress_zlib_or_zstd(&raw_packets, compression, zstd_level, zlib_level)?;
+    // §R.9: store the concatenated raw packets — no zlib/zstd wrapper.
     Ok((
         GopAudioStream {
-            gop_audio_compressed: compressed.len() as u32,
+            gop_audio_compressed: raw_packets.len() as u32,
             gop_audio_uncompressed: total_uncompressed as u32,
-            gop_audio_payload: compressed,
+            gop_audio_payload: raw_packets,
         },
         Some(GopOpusPackets {
             pre_skip,

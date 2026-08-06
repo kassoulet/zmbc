@@ -3,7 +3,7 @@
 //! Takes raw AVI bytes, demuxes video + audio chunks, decodes ZMBV frames,
 //! re-encodes as .zmbc with GOP-atomic video + per-frame FLAC audio.
 
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 use zmbc_avi::avi::{self, AviReader};
 use zmbc_avi::zoom::detect_zoom_content_from_rgba_frames;
 use zmbv_decoder::Decoder;
@@ -259,9 +259,14 @@ pub fn encode_avi(
     // Footer-index entries carry per-GOP frame counts (8-byte entries,
     // FLAG_INDEX_FRAME_COUNTS) so backward seeks can jump straight to the
     // containing GOP instead of decoding from block 0.
-    let header_flags = HeaderFlags::EMPTY
+    // §R.9: FLAC audio payloads are stored raw (no zlib/zstd wrapper), so
+    // set FLAG_AUDIO_PAYLOAD_RAW whenever the file carries audio.
+    let mut header_flags = HeaderFlags::EMPTY
         .with_footer_index(true)
         .with_index_frame_counts(true);
+    if audio_codec != AudioCodec::None {
+        header_flags = header_flags.with_audio_payload_raw(true);
+    }
     let header = zmbc_core::ZmbcHeader {
         width: header_w,
         height: header_h,
@@ -656,7 +661,7 @@ fn encode_gop_audio(
     per_frame_pcm: &[Vec<u8>],
     sample_rate: u32,
     channels: u8,
-    options: &EncodeOptions,
+    _options: &EncodeOptions,
 ) -> Result<GopAudioStream, String> {
     use flacenc::bitsink::ByteSink;
     use flacenc::component::BitRepr;
@@ -718,35 +723,15 @@ fn encode_gop_audio(
 
     let flac_bytes = sink.into_inner();
 
-    // Compress the FLAC stream with zlib or zstd
-    let compressed = match options.compression {
-        CompressionType::Zlib => {
-            let level = if options.zlib_level == 0 {
-                6
-            } else {
-                options.zlib_level as u32
-            };
-            let mut e =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
-            e.write_all(&flac_bytes)
-                .map_err(|e| format!("zlib audio: {e}"))?;
-            e.finish().map_err(|e| format!("zlib finish: {e}"))?
-        }
-        CompressionType::Zstd => {
-            let level = if options.zstd_level == 0 {
-                19
-            } else {
-                options.zstd_level
-            };
-            zstd::encode_all(&flac_bytes as &[u8], level).map_err(|e| format!("zstd audio: {e}"))?
-        }
-    };
-
-    let gop_audio_compressed = compressed.len() as u32;
+    // §R.9: store the FLAC stream raw — no zlib/zstd wrapper. FLAC is
+    // already entropy-coded, so the container compression bought ~1% or
+    // less while costing a decode pass; the header's
+    // FLAG_AUDIO_PAYLOAD_RAW flag tells decoders to skip decompression.
+    let gop_audio_compressed = flac_bytes.len() as u32;
 
     Ok(GopAudioStream {
         gop_audio_compressed,
         gop_audio_uncompressed,
-        gop_audio_payload: compressed,
+        gop_audio_payload: flac_bytes,
     })
 }

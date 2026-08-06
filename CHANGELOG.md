@@ -15,6 +15,54 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **GOP audio payloads stored raw — no zlib/zstd wrapper
+  (`FLAG_AUDIO_PAYLOAD_RAW`):** `gop_audio_payload` no longer wraps the
+  FLAC/Opus stream in a second zlib/zstd container (it bought ≤1% on
+  already-entropy-coded audio at the cost of a decompress pass per GOP).
+  Modern encoders (wasm + desktop + `--from-zmbc` re-encode) write the
+  raw FLAC stream / raw §6.35 Opus packets and set header flag bit6
+  (`0x40`); readers sniff the payload magic (`28 B5 2F FD` zstd / `78 xx`
+  zlib) and only decompress legacy files (bit6 clear), so old files play
+  unchanged. `zmbc_core::decompress_audio` centralizes the flag-aware
+  decode across the wasm decoder, desktop player, `pack.rs` and
+  `verify.rs`. FORMAT.md updated (flag table, GOP field docs, Opus
+  section, E2 bit map). ~1% size cost only for the rare `Pcm` codec case;
+  decode CPU reduced.
+
+- **Stable video id in the URL (commit `3c55768`, 2026-08-05):**
+  catalog manifest entries gain a persisted `id` (title-slug + 4-hex
+  FNV-1a hash, e.g. `astral-blur-d6fe`) so links survive file renames
+  and re-encodes — routing is no longer URL-as-identity. The watch and
+  studio routes accept `#/watch?id=...` / `#/studio?id=...`, resolving
+  through the (memoized) manifest with `?url=` kept as a fallback;
+  browse cards, featured slides and the studio edit button navigate by
+  id. The slug+hash algorithm is byte-identical in the TS frontend and
+  the three Python manifest writers (`zmbc-s3-presign`, `zmbc-encode-farm`,
+  `catalog-sync`), so legacy manifests without ids resolve to the same
+  ids the backends assign — old links keep working. `manifest.schema.json`
+  documents the field. +9 platform tests incl. id preservation.
+
+- **WebGL renderer fixes (commit `288b857`, 2026-08-05):** two fixes
+  that made the scaling modes crash or overflow. **(1) Shader varying
+  mismatch:** the `direct` scaling variant paired `NEAREST_VERTEX`
+  (varying `v_tex`) with the scaling fragment shaders (reading `v_uv`),
+  so every scaling program failed GLSL interface matching and
+  `new Renderer()` threw `"FRAGMENT varying v_uv does not match any
+  VERTEX varying"` — crashing the watch and simple players on load in
+  every browser. The varying is renamed `v_uv` (unifying all vertex
+  shaders); a new `shaders.test.ts` statically checks every VS/FS
+  pairing the renderer compiles declares matching varyings. **(2)
+  Viewport overflow feedback loop:** the fill scaling modes
+  (`two-pass`/`subpixel`) sized the canvas to `parent.clientHeight`,
+  but the flex parent's height was content-driven by the canvas
+  itself — a loop that grew the canvas past the window, pushed the
+  transport controls off-screen, and made the two fill modes disagree.
+  `_fitSize` now caps `maxW`/`maxH` at the window size, and the player
+  pages get a definite `100vh` column (`style.css` `.watch`,
+  `simple-player.css` `#app.simple-player`) with `min-height: 0`
+  viewports so the fit converges and controls stay visible. +1 window-cap
+  renderer test.
+
 - **Sample-accurate Opus decode — `pre_skip` + per-frame carve
   (commit `1c4e80b`, 2026-08-05, branch `feat/wasm-direct-opus`):**
   the raw §6.35 Opus-packet decoders (wasm + desktop + e2e mirror) now

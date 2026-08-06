@@ -1199,6 +1199,42 @@ pub fn decompress(
     }
 }
 
+/// Decompress a GOP audio payload, honoring the §R.9 raw-storage flag.
+///
+/// When `raw` is true (files with `FLAG_AUDIO_PAYLOAD_RAW` set) the
+/// payload is the codec's native stream (continuous FLAC, raw §6.35
+/// Opus packets, or s16le PCM) and is returned verbatim — the modern
+/// encoder stores audio raw because FLAC/Opus are already entropy-coded
+/// and the zlib/zstd wrapper bought ~1% or less. When `raw` is false
+/// (legacy files written before §R.9) the payload is zlib/zstd-wrapped
+/// and is decompressed with the file's [`CompressionType`], exactly like
+/// the pre-§R.9 format.
+///
+/// `max_output` keeps the same §3.2 decompression-bomb meaning as
+/// [`decompress`]: for raw payloads it bounds the passthrough length
+/// (the payload is already on disk, so this is defense in depth against
+/// a crafted lead-in `gop_audio_compressed`); pass `0` to disable.
+pub fn decompress_audio(
+    payload: &[u8],
+    compression: CompressionType,
+    raw: bool,
+    max_output: usize,
+) -> Result<Vec<u8>, ZmbzError> {
+    if raw {
+        if max_output > 0 && payload.len() > max_output {
+            return Err(ZmbzError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "raw audio payload exceeds {max_output} byte limit ({})",
+                    payload.len()
+                ),
+            )));
+        }
+        return Ok(payload.to_vec());
+    }
+    decompress(payload, compression, max_output)
+}
+
 /// Streaming-decompress only the **first `limit` bytes** of a `.zmbc`
 /// payload (zlib or zstd), then stop — the **keyframe early-stop**.
 ///

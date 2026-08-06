@@ -884,7 +884,15 @@ fn decode_zmbc_audio_pcm(zmbc_path: &Path, bits_per_sample: u8) -> Vec<u8> {
         if !g.audio.gop_audio_payload.is_empty() {
             audio_gop_count += 1;
             let cap = g.audio.gop_audio_uncompressed as usize;
-            match zmbc_core::decompress(&g.audio.gop_audio_payload, compression, cap) {
+            // §R.9: encoder output stores FLAC raw (FLAG_AUDIO_PAYLOAD_RAW
+            // set) — `decompress_audio` passes it through; legacy files
+            // decompress.
+            match zmbc_core::decompress_audio(
+                &g.audio.gop_audio_payload,
+                compression,
+                header_and_blocks.0.flags.has_audio_payload_raw(),
+                cap,
+            ) {
                 Ok(decompressed) => match FlacReader::new(Cursor::new(&decompressed)) {
                     Ok(mut flac_reader) => {
                         let _info = flac_reader.streaminfo();

@@ -137,16 +137,18 @@ impl AudioEngine {
         compression: CompressionType,
         audio_sample_rate: u32,
         audio_channels: u16,
+        raw_audio: bool,
         verbose: bool,
     ) -> Option<Self> {
         match audio_codec {
-            AudioCodec::Flac => Self::new_flac(frames, framerate, compression, verbose),
+            AudioCodec::Flac => Self::new_flac(frames, framerate, compression, raw_audio, verbose),
             AudioCodec::Opus => Self::new_opus(
                 frames,
                 framerate,
                 compression,
                 audio_sample_rate,
                 audio_channels,
+                raw_audio,
                 verbose,
             ),
             AudioCodec::Pcm => Self::new_pcm(
@@ -267,6 +269,7 @@ impl AudioEngine {
         compression: CompressionType,
         audio_sample_rate: u32,
         audio_channels: u16,
+        raw_audio: bool,
         verbose: bool,
     ) -> Option<Self> {
         let ch_cfg = match audio_channels {
@@ -306,7 +309,9 @@ impl AudioEngine {
             // residue drifting between frames.
             let decode_result: Result<(Vec<Vec<i16>>, u32, u16), String> = {
                 let cap = opus_gop.audio.gop_audio_uncompressed as usize;
-                match zmbc_core::decompress(payload, compression, cap) {
+                // §R.9: raw-audio files carry the raw packets / Ogg stream
+                // verbatim; legacy files are zlib/zstd-wrapped.
+                match zmbc_core::decompress_audio(payload, compression, raw_audio, cap) {
                     Ok(d) => match &opus_gop.opus_packets {
                         Some(op) => decode_raw_opus(
                             &d,
@@ -403,10 +408,12 @@ impl AudioEngine {
     /// FLAC payload: per-GOP continuous FLAC stream. Decode each FLAC
     /// stream independently and split into K per-frame audio slices.
     ///
-    /// The GOP audio payload (`gop_audio_payload`) is the
-    /// **zlib/zstd-compressed** continuous FLAC stream — the encoder
-    /// wraps it in the same compression as video. We must decompress
-    /// before handing to `claxon::FlacReader`, or FlacReader sees
+    /// The GOP audio payload (`gop_audio_payload`) is the continuous
+    /// FLAC stream. Since §R.9 the encoder stores it **raw** (no
+    /// zlib/zstd wrapper — the header's `FLAG_AUDIO_PAYLOAD_RAW` bit is
+    /// set), so it is handed straight to `claxon::FlacReader`.
+    /// Legacy files (flag clear) still carry the zlib/zstd-wrapped
+    /// stream and are decompressed first — otherwise FlacReader sees
     /// zlib/zstd magic bytes (0x78 0x9C or 0x28 0xB5 0x2F 0xFD)
     /// instead of `fLaC` and surfaces "Ill-formed FLAC stream:
     /// invalid stream header" (the original bug, fixed here).
@@ -414,6 +421,7 @@ impl AudioEngine {
         frames: &[zmbc_core::ContainerBlock],
         framerate: zmbc_core::Framerate,
         compression: CompressionType,
+        raw_audio: bool,
         verbose: bool,
     ) -> Option<Self> {
         let mut frame_audio: Vec<Vec<i16>> = Vec::new();
@@ -442,7 +450,9 @@ impl AudioEngine {
             let decode_result: Result<(Vec<i16>, u32, u16), String> = {
                 let zmbc_core::ContainerBlock::Gop(g) = block;
                 let cap = g.audio.gop_audio_uncompressed as usize;
-                match zmbc_core::decompress(payload, compression, cap) {
+                // §R.9: raw-audio files carry the FLAC stream verbatim;
+                // legacy files are zlib/zstd-wrapped.
+                match zmbc_core::decompress_audio(payload, compression, raw_audio, cap) {
                     Ok(d) => decode_flac_slice(&d),
                     Err(e) => Err(format!("decompress ({compression:?}): {e}")),
                 }

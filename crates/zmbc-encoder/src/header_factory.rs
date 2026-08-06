@@ -55,7 +55,9 @@ pub const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 /// (per [`audio_codec_has_audio`]). `flags` carry `FOOTER_PRESENT` or
 /// `EMPTY` from `emit_footer`, plus independent per-GOP framerate /
 /// audio set per `per_gop_framerate` / `per_gop_audio`, plus the
-/// per-GOP-variants meta-bit when `has_per_gop_variants` is true.
+/// per-GOP-variants meta-bit when `has_per_gop_variants` is true,
+/// plus the §R.9 raw-audio bit whenever the file carries audio (this
+/// encoder writes FLAC/Opus payloads raw, without a zlib/zstd wrapper).
 /// `display_aspect_ratio` is automatically detected from `(width, height)`
 /// via [`auto_detect_par`].
 ///
@@ -108,6 +110,12 @@ pub fn build_header(
     }
     if has_per_gop_pixel_format {
         flags = flags.with_per_gop_pixel_format(true);
+    }
+    // §R.9: this encoder always stores audio payloads raw (FLAC/Opus
+    // streams verbatim, no zlib/zstd wrapper) — flag it so decoders
+    // skip decompression.
+    if has_audio {
+        flags = flags.with_audio_payload_raw(true);
     }
     ZmbcHeader {
         width,

@@ -123,7 +123,7 @@ Nearest-neighbor rendering, keyboard-driven. No CLI args needed — everything t
 `frontend/zmbc-web-platform/` — a Vite + TypeScript browser shell that streams `.zmbc` files over HTTP `Content-Range` (trailer → index → keyframe → forward decode). No full download. Includes:
 
 - **Browse grid** — reads `manifest.json` / `catalog.json` from a media server
-- **Watch page** — WASM decoder + WebGL renderer, range-request streaming, with three viewport scaling modes (Padding / Integer + Smooth / Subpixel Grid AA)
+- **Watch page** — WASM decoder + WebGL renderer, range-request streaming, with three viewport scaling modes (Padding / Integer + Smooth / Subpixel Grid AA) and stable video ids (`#/watch?id=…`) that survive file renames
 - **In-browser encoder** — AVI → ZMBC conversion via Web Worker
 - **Upload portal** — drag-and-drop `.zmbc` upload via presigned POST to S3
 - **Studio** — Pouët metadata search, thumbnail picker, `.meta.json` editor

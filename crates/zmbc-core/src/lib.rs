@@ -35,8 +35,8 @@ pub use chunk::{
 pub use container_block::{read_container_block, ContainerBlock};
 pub use decode::{
     apply_xor_record, block_dims_for_bpp, block_pixel_index, bpp_bytes, copy_block_raw,
-    copy_motion_block, decompress, decompress_prefix, raw_to_rgba, raw_to_rgba_into, DecodedFrame,
-    FrameType, GopStreamDecoder, ZmbzDecoder,
+    copy_motion_block, decompress, decompress_audio, decompress_prefix, raw_to_rgba,
+    raw_to_rgba_into, DecodedFrame, FrameType, GopStreamDecoder, ZmbzDecoder,
 };
 pub use encode::ZmbzEncoder;
 pub use error::ZmbzError;
@@ -50,9 +50,9 @@ pub use gop_block::{
 };
 pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbcHeader, FIRST_GOP_OFFSET,
-    FLAG_FOOTER_INDEX_PRESENT, FLAG_HAS_PER_GOP_VARIANTS, FLAG_PER_GOP_AUDIO,
-    FLAG_PER_GOP_FRAMERATE, FLAG_PER_GOP_PIXEL_FORMAT, HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3,
-    PAR_SQUARE, VERSION,
+    FLAG_AUDIO_PAYLOAD_RAW, FLAG_FOOTER_INDEX_PRESENT, FLAG_HAS_PER_GOP_VARIANTS,
+    FLAG_PER_GOP_AUDIO, FLAG_PER_GOP_FRAMERATE, FLAG_PER_GOP_PIXEL_FORMAT, HEADER_SIZE, MAGIC,
+    MAX_DIMENSION, PAR_4_3, PAR_SQUARE, VERSION,
 };
 pub use metadata::{
     read_metadata, write_metadata, Metadata, TAG_AUTHOR, TAG_DATE, TAG_DESCRIPTION, TAG_TAGS,

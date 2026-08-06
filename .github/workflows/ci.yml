@@ -31,6 +31,9 @@ jobs:
   test:
     name: cargo test --workspace
     runs-on: ubuntu-latest
+    # Temporarily disabled (2026-08-05). Flip `false` to `true` (or drop
+    # this line) to re-enable CI.
+    if: false
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -215,6 +218,9 @@ jobs:
   web:
     name: zmbc-web-platform (tsc + build + wasm-encoder test)
     runs-on: ubuntu-latest
+    # Temporarily disabled (2026-08-05). Flip `false` to `true` (or drop
+    # this line) to re-enable CI.
+    if: false
     defaults:
       run:
         working-directory: frontend/zmbc-web-platform

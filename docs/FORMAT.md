@@ -228,7 +228,7 @@ fourcc, not part of the header content):
 | `0x0F` | 4 | Framerate Numerator | u32 LE (e.g. `30000`) |
 | `0x13` | 4 | Framerate Denominator | u32 LE (e.g. `1001`) — **exact rational, no drift** |
 | `0x17` | 4 | Frame Count | u32 LE; `0` = unknown / still streaming |
-| `0x1B` | 1 | Flags | bit0 = footer index present · bit1 = index entries carry per-GOP frame counts (8-byte `"ZIDX"` entries; legacy 4-byte when clear — see the Footer section below) |
+| `0x1B` | 1 | Flags | bit0 = footer index present · bit1 = index entries carry per-GOP frame counts (8-byte `"ZIDX"` entries; legacy 4-byte when clear — see the Footer section below) · bit6 (`FLAG_AUDIO_PAYLOAD_RAW`) = `gop_audio_payload` is stored **raw** (FLAC/Opus bytes with no zlib/zstd wrapper — set by all modern encoders) |
 | `0x1C` | 1 | **Display Aspect Ratio** | `0x00` `PAR_SQUARE` (1:1 pixels, default) · `0x01` `PAR_4_3` (non-square pixels — DOS 320×200 / 640×400; see [Display Aspect Ratio (PAR)](#display-aspect-ratio-par) below) |
 | `0x1D` | 3 | **Reserved** | MUST be `0x00`; readers ignore (see E6 below) |
 
@@ -299,7 +299,7 @@ packet-beta
 | 4 | `gop_video_uncompressed` | u32 LE — pre-compression video size; required by Zstd, also caps the 8192 max pixel dimension; decompressed output for the §3.2 bomb check |
 | 4 | `keyframe_decompressed` | u32 LE — within the decompressed `gop_video_uncompressed` bytes, the prefix consumed by the keyframe body. Tells the decoder where delta 1's opcode stream starts. |
 | 2 | `frame_count` | u16 LE — number of video frames in this GOP. Typically `K` (= `--keyframe-interval`), but the **last** GOP in the file may carry `frame_count <= K` for a non-multiple-of-`K` total frame count. u16 caps at 65,535 — far above the practical max (~500 at 10s GOP, 60 fps). |
-| 4 | `gop_audio_compressed` | u32 LE — bytes of the zlib/zstd-compressed GOP audio stream. **`0` if `AudioCodec = None`.** |
+| 4 | `gop_audio_compressed` | u32 LE — bytes of the GOP audio payload. When `HeaderFlags::AUDIO_PAYLOAD_RAW` (bit6) is set this is the **raw** FLAC/Opus byte count; legacy files store a zlib/zstd-compressed stream here. **`0` if `AudioCodec = None`.** |
 | 4 | `gop_audio_uncompressed` | u32 LE — PCM bytes of the decoded GOP audio stream. **`0` if `AudioCodec = None`.** Caps the post-decompression PCM size for the bomb check. |
 | 2 | `gop_width` | u16 LE — actual width of this GOP's frames. MUST be ≤ header `width`. |
 | 2 | `gop_height` | u16 LE — actual height of this GOP's frames. MUST be ≤ header `height`. |
@@ -310,7 +310,7 @@ After the lead-in, in declared order:
 | Size | Field | Notes |
 |-------------------------------|----------------------|-------|
 | `gop_video_compressed` | `gop_video_payload` | One zlib or zstd stream spanning `keyframe ++ delta_1 ++... ++ delta_{frame_count - 1}` concatenated uncompressed-byte-for-byte. |
-| `gop_audio_compressed` | `gop_audio_payload` | One zlib or zstd stream wrapping **one continuous FLAC stream** spanning the GOP's audio (or, for `AudioCodec = Opus`, one stream of raw §6.35 Opus packets — see the Opus section below). The total uncompressed PCM is exactly the sum of `floor((n+1) * R) - floor(n * R)` samples for `n in 0..frame_count - 1` (with `R = audio_sample_rate * denominator / numerator` from the header rational framerate — see R.8 / ). Per-frame audio boundaries are recovered at decode time from that math; **they are not stored on disk.** |**CRC domain — the `"GOP\0"` chunk's CRC-32C covers the entire chunk content:**
+| `gop_audio_compressed` | `gop_audio_payload` | When `HeaderFlags::AUDIO_PAYLOAD_RAW` (bit6) is set: the **raw payload** — one continuous FLAC stream spanning the GOP's audio (for `AudioCodec = Flac`) or one stream of raw §6.35 Opus packets (for `AudioCodec = Opus`, see the Opus section below). Legacy files (bit6 clear) wrap the same bytes in one zlib or zstd stream; readers sniff the magic (`28 B5 2F FD` zstd / `78 xx` zlib) and decompress only when needed. The total uncompressed PCM is exactly the sum of `floor((n+1) * R) - floor(n * R)` samples for `n in 0..frame_count - 1` (with `R = audio_sample_rate * denominator / numerator` from the header rational framerate — see R.8 / ). Per-frame audio boundaries are recovered at decode time from that math; **they are not stored on disk.** |**CRC domain — the `"GOP\0"` chunk's CRC-32C covers the entire chunk content:**
 lead-in + optional §6.35 `GopTimeAudio` block + `gop_video_payload` +
 `gop_audio_payload`. The chunk wrapper's CRC is verified at parse time as
 a hard error — see [`ChunkCrcMismatch`][./zmbc-core/src/error.rs].
@@ -528,9 +528,11 @@ audio fields uniformly via `InvalidAudioParams` rejection at open time
 ### Audio-Slice Semantics (Opus — Raw §6.35 Packets, Per-GOP)
 
 When the header's `AudioCodec = Opus` (`0x03`), `gop_audio_payload` is
-**one zlib/zstd stream of raw Opus packets** — no Ogg container, no
-OpusHead / OpusTags pages. The decompressed payload is `frame_count`
-packets back-to-back (one per video frame), and a **packet table**
+`frame_count` raw Opus packets back-to-back (one per video frame) — no
+Ogg container, no OpusHead / OpusTags pages, and (modern encoders with
+`FLAG_AUDIO_PAYLOAD_RAW` set) no zlib/zstd wrapper. Legacy files (flag
+clear) wrap the packet stream in one zlib/zstd stream; readers sniff the
+magic and decompress only when needed. A **packet table**
 (`GopOpusPackets` on the `GopBlock`, §6.35) carries the sync metadata:
 
 | Field | Type | Notes |
@@ -1005,7 +1007,9 @@ tightening the validation is a follow-up hardening task.
 | 2 (`0x04`) | — | reserved / unallocated (originally proposed for §6.34's per-GOP dimensions; never implemented as a flag — see the §6.34 historical note above) |
 | 3 (`0x08`) | `FLAG_PER_GOP_FRAMERATE` | §6.35 |
 | 4 (`0x10`) | `FLAG_PER_GOP_AUDIO` | §6.35 |
-| 5–7 | — | reserved |
+| 5 (`0x20`) | `FLAG_PER_GOP_PIXEL_FORMAT` | taken |
+| 6 (`0x40`) | `FLAG_AUDIO_PAYLOAD_RAW` | taken — `gop_audio_payload` is stored **raw** (no zlib/zstd wrapper); legacy files clear it |
+| 7 | — | reserved |
 
 **E3 — FLAC per-GOP framing overhead (current GOP-atomic).** Each GOPBlock's
 `gop_audio_payload` carries exactly one FLAC stream (see the Audio-Slice

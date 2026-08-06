@@ -23,9 +23,11 @@
 //! container block, and for each GopBlock exercises the full
 //! pipeline:
 //!
-//! 1. Decompress `gop_audio_payload` using
-//! `gop_audio_uncompressed` as the §3.2 bomb cap.
-//! 2. Feed the decompressed bytes to `claxon::FlacReader::new`.
+//! 1. Resolve `gop_audio_payload` via `decompress_audio` — §R.9
+//!    raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry the FLAC stream
+//!    verbatim; legacy files decompress with `gop_audio_uncompressed`
+//!    as the §3.2 bomb cap.
+//! 2. Feed the FLAC bytes to `claxon::FlacReader::new`.
 //! 3. Iterate all samples and assert non-empty PCM.
 //! 4. Assert no error surfaces.
 //!
@@ -117,24 +119,31 @@ fn flac_audio_pipeline_round_trip_on_real_fixture() {
         let zmbc_core::ContainerBlock::Gop(g) = block;
         gop_count += 1;
         let cap = g.audio.gop_audio_uncompressed as usize;
-        // Step 1: decompress using the lead-in's declared
-        // `gop_audio_uncompressed` as the §3.2 bomb cap.
+        // Step 1: resolve the FLAC stream with `decompress_audio`.
+        // §R.9 raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry the FLAC
+        // stream verbatim; legacy files decompress using the lead-in's
+        // declared `gop_audio_uncompressed` as the §3.2 bomb cap.
         //
         // **Semantics note:** `gop_audio_uncompressed` is the
         // size of the *decoded PCM* (per the wire format),
-        // not the size of the *decompressed FLAC stream*.
+        // not the size of the *FLAC stream* (raw or decompressed).
         // FLAC is always ≤ its decoded PCM in size (it's a
         // lossless audio codec that compresses bytes, not
         // samples), so `gop_audio_uncompressed` is a valid
-        // **upper bound** for the FLAC-stream decompress
+        // **upper bound** for the FLAC-stream resolve
         // even though the two values are not equal. The cap
         // exists to reject a malicious .zmbc that crafts a
-        // tiny `gop_audio_payload` decompressing to
+        // tiny `gop_audio_payload` expanding to
         // gigabytes — not to assert equality.
-        let decompressed = zmbc_core::decompress(&g.audio.gop_audio_payload, compression, cap)
-            .unwrap_or_else(|e| {
-                panic!("GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}")
-            });
+        let decompressed = zmbc_core::decompress_audio(
+            &g.audio.gop_audio_payload,
+            compression,
+            header.flags.has_audio_payload_raw(),
+            cap,
+        )
+        .unwrap_or_else(|e| {
+            panic!("GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}")
+        });
         assert!(
             decompressed.len() <= cap,
             "GOP {gop_count}: decompressed FLAC stream size \

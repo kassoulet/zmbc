@@ -212,6 +212,9 @@ impl PlayerApp {
             header.compression,
             header.audio_sample_rate,
             header.audio_channels.into(),
+            // §R.9: raw-audio files carry FLAC/Opus payloads verbatim
+            // (no zlib/zstd wrapper) — see `FLAG_AUDIO_PAYLOAD_RAW`.
+            header.flags.has_audio_payload_raw(),
             verbose,
         );
 

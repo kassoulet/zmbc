@@ -33,7 +33,7 @@ use indicatif::ProgressStyle;
 
 use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
-    compute_pcm_frame_offsets, cumulative_samples, decompress, AudioCodec, CompressionType,
+    compute_pcm_frame_offsets, cumulative_samples, decompress_audio, AudioCodec, CompressionType,
     ContainerBlock, Framerate, GopAudioStream, GopBlock, GopOpusPackets, GopTimeAudio, PixelFormat,
     SeekableZmbcReader, ZmbzDecoder, HEADER_SIZE,
 };
@@ -1285,10 +1285,13 @@ fn run_encode_from_zmbc(
         // Decode audio: decompress GOP audio → decode by SOURCE codec
         // (FLAC via claxon, Opus via raw §6.35 packets) → split into
         // per-frame PCM segments → re-encode each as per-frame FLAC.
+        // §R.9: raw-audio sources (FLAG_AUDIO_PAYLOAD_RAW) carry the
+        // native FLAC/Opus stream verbatim; legacy sources decompress.
         if src_audio_has_audio && !g.audio.gop_audio_payload.is_empty() {
-            let decompressed = decompress(
+            let decompressed = decompress_audio(
                 &g.audio.gop_audio_payload,
                 src_compression,
+                header.flags.has_audio_payload_raw(),
                 g.audio.gop_audio_uncompressed as usize,
             )
             .map_err(|e| format!("decompress audio GOP #{gop_idx}: {e}"))?;
@@ -1854,9 +1857,6 @@ fn write_zmbc_reencode(
                             audio_sample_rate,
                             audio_channels,
                             AUDIO_BITS_PER_SAMPLE,
-                            compression,
-                            zstd_level,
-                            w_zlib,
                             audio_codec,
                             opus_bitrate,
                         )

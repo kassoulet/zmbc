@@ -94,6 +94,23 @@ pub const FLAG_PER_GOP_AUDIO: u8 = 0x10;
 /// GOPs use the header's global `pixel_format`.
 pub const FLAG_PER_GOP_PIXEL_FORMAT: u8 = 0x20;
 
+/// Header flag bit 6 — §R.9: GOP audio payloads are stored **raw**.
+///
+/// When set, every GOP's `gop_audio_payload` is the codec's native
+/// stream verbatim: one continuous FLAC stream for `AudioCodec::Flac`
+/// or the concatenated raw §6.35 Opus packets for `AudioCodec::Opus`
+/// (and raw s16le PCM for `AudioCodec::Pcm`). No zlib/zstd wrapper is
+/// applied — FLAC/Opus are already entropy-coded, so the container
+/// compression buys ~1% or less on them while costing a decode pass.
+///
+/// When clear (legacy files, and all files written before §R.9), the
+/// payload is wrapped in the container's zlib/zstd [`CompressionType`]
+/// exactly like the GOP video stream — decoders must decompress first.
+/// Decoders that predate §R.9 cannot read raw-audio files, so the flag
+/// is the format's backward-compat gate: writers set it, readers branch
+/// on it, and old files keep working unchanged.
+pub const FLAG_AUDIO_PAYLOAD_RAW: u8 = 0x40;
+
 /// Display aspect ratio: square 1:1 pixels (default).
 pub const PAR_SQUARE: u8 = 0x00;
 /// Display aspect ratio: 4:3 stretched (non-square pixels, e.g. DOS 320×200).
@@ -392,6 +409,21 @@ impl HeaderFlags {
             Self(self.0 | FLAG_PER_GOP_PIXEL_FORMAT)
         } else {
             Self(self.0 & !FLAG_PER_GOP_PIXEL_FORMAT)
+        }
+    }
+
+    /// §R.9: GOP audio payloads are stored raw (native FLAC/Opus/PCM
+    /// stream, no zlib/zstd wrapper). See [`FLAG_AUDIO_PAYLOAD_RAW`].
+    pub fn has_audio_payload_raw(self) -> bool {
+        (self.0 & FLAG_AUDIO_PAYLOAD_RAW) != 0
+    }
+
+    /// Set or clear the §R.9 raw-audio-payload flag.
+    pub fn with_audio_payload_raw(self, on: bool) -> Self {
+        if on {
+            Self(self.0 | FLAG_AUDIO_PAYLOAD_RAW)
+        } else {
+            Self(self.0 & !FLAG_AUDIO_PAYLOAD_RAW)
         }
     }
 }

@@ -460,7 +460,8 @@ Prerequisites on the bucket:
 > `.github/workflows/deploy-web-platform.yml` fails the build rather than let this
 > ship.
 
-Routing needs no configuration: the app uses hash routes (`#/watch?url=…`), so
+Routing needs no configuration: the app uses hash routes
+(`#/watch?url=…` or `#/watch?id=…` with the catalog's stable video id), so
 there are no server-side rewrite rules to add. Security headers come from
 `frontend/zmbc-web-platform/public/_headers` on hosts that read that file
 (Pages, Netlify); configure the equivalent elsewhere.

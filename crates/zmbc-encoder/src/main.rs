@@ -70,6 +70,10 @@ pub(crate) fn build_header(
     if per_gop_audio {
         flags = flags.with_per_gop_audio(true);
     }
+    // §R.9: this encoder stores audio payloads raw (no zlib/zstd wrapper).
+    if has_audio {
+        flags = flags.with_audio_payload_raw(true);
+    }
     ZmbcHeader {
         width,
         height,
