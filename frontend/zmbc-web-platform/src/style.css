@@ -1010,13 +1010,34 @@ html.colour-rainbow {
   outline-offset: 2px;
 }
 
+/* Flex spacer that pushes the title + metadata cluster (and the header
+   links) to the right side of the watch header. */
+.watch-header-spacer {
+  flex: 1;
+}
+
 .watch-title {
   font-size: 13px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  flex: 1;
+  /* No longer the header's flex filler: the title leads the metadata
+     cluster on the right (before the group/party/rank line), so it sizes
+     to content and caps at 30vw — a very long title ellipsizes instead of
+     pushing the metadata off the header. */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 30vw;
+}
+
+/* The watch-page title leads the metadata cluster — same colour/face as
+   the rest of the line, set off in bold. (upload.ts's "Upload Portal"
+   header keeps the muted look via .watch-title above.) */
+#watch-title {
+  font-size: 14px;
+  color: var(--text);
+  font-weight: bold;
 }
 
 .viewport {

@@ -34,6 +34,15 @@ function normalizePouetId(value: unknown): number {
   return Number.isSafeInteger(id) && id > 0 ? id : 0;
 }
 
+/** Pull a 4-digit year from a release date ("1997-03-15" → "1997"). The
+ *  separator anchor keeps day-first strings ("15-03-1997") from yielding a
+ *  bogus "15" — release dates are written YYYY-MM-DD or as a bare year. */
+function extractYear(value: unknown): string | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const match = String(value).match(/^\s*(\d{4})(?:[-/. ]|$)/);
+  return match ? match[1] : null;
+}
+
 export function renderWatch(container: HTMLElement, url: string): void {
   const rawName = url.split("/").pop() || url;
   let name: string;
@@ -49,6 +58,7 @@ export function renderWatch(container: HTMLElement, url: string): void {
         <button id="back" class="back-btn">← Back</button>
         <span class="logo-3d">lowres</span>
         <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
+        <span class="watch-header-spacer" aria-hidden="true"></span>
         <span class="watch-title" id="watch-title" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
         <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
         <a id="watch-pouet" class="pouet-link-header" href="#" target="_blank" rel="noopener noreferrer" hidden title="Open this production on Pouët">📝 Pouët</a>
@@ -303,6 +313,16 @@ class WatchApp {
   private _sidecarMeta: { platforms: string[] } | null = null;
 
   async init(): Promise<void> {
+    // Kick off the metadata reads (sidecar + catalog manifest) IMMEDIATELY,
+    // in parallel with WASM init and the video header stream below. The
+    // header cluster (title / group / party / year / rank, Pouët link) is
+    // small JSON — it must not queue behind the decoder's wasm download +
+    // range-request, which can take seconds on slow connections. Both
+    // methods are safe before the decoder is ready: the details overlay
+    // early-returns without a header, and the thumbgrid falls back to the
+    // manifest's gopCount when `this.header` is still null.
+    this._loadSidecar();
+    this._loadServerThumbgrid();
     await this.decoder.initWasm();
     this.header = await this.decoder.loadStreaming(this.url);
     // Pin viewport to the header's max dimensions so multi-res files
@@ -332,11 +352,12 @@ class WatchApp {
     // Mark this video as watched in user preferences.
     markWatched(this.url);
 
-    // Load .meta.json sidecar in the background (fire-and-forget).
-    this._loadSidecar();
-
-    // Load the server thumbgrid in the background (fire-and-forget).
-    this._loadServerThumbgrid();
+    // Re-entry fallback for the thumbgrid only: if the early call (above)
+    // ran before the header existed AND the manifest entry had no gopCount
+    // (direct watch URLs, legacy manifests), the geometry was unknown and
+    // the grid was skipped. Now that the decoder header is present, retry
+    // once. No-op when the early call already loaded a grid.
+    if (!this._thumbGrid) this._loadServerThumbgrid();
   }
 
   /** Fetch the .meta.json sidecar and update the header with metadata. */
@@ -417,9 +438,14 @@ class WatchApp {
           : [];
       if (platforms.length > 0) parts.push(platforms.join(", "));
       if (meta.type && typeof meta.type === "string") parts.push(meta.type);
-      // Competition + rank are the useful Pouët fields (description was
-      // dropped — it only duplicated `type`).
-      if (meta.compo && typeof meta.compo === "string") parts.push(meta.compo);
+      // Release context (Pouët): the party the production first showed at,
+      // and its release year.
+      if (meta.releaseParty && typeof meta.releaseParty === "string") {
+        const party = meta.releaseParty.trim();
+        if (party) parts.push(party);
+      }
+      const releaseYear = extractYear(meta.releaseDate);
+      if (releaseYear) parts.push(releaseYear);
       if (meta.ranked != null && /^\d+$/.test(String(meta.ranked))) {
         parts.push(`rank #${meta.ranked}`);
       }
