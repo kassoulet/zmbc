@@ -885,12 +885,19 @@ async function setupThumbgridStrip(): Promise<void> {
 
   host.style.display = "block";
   host.innerHTML = `
-    <div class="studio-thumb-grid-wrap" id="studio-thumb-grid-wrap">
-      <img class="studio-thumb-grid-img" src="${encodeURI(url)}" alt="" loading="lazy" />
-      <div class="studio-thumb-grid-hover" id="studio-thumb-grid-hover"></div>
-      <div class="studio-thumb-grid-sel" id="studio-thumb-grid-sel"></div>
+    <!-- Compact scroll strip: the grid is many rows tall (one per GOP), so
+         the wrap lives inside a max-height scroll container and the
+         selection outline auto-scrolls into view. Clicks/hover map with
+         clientX/clientY against the wrap's rect, which is unaffected by the
+         container's scroll position. -->
+    <div class="studio-thumb-grid-scroll" id="studio-thumb-grid-scroll">
+      <div class="studio-thumb-grid-wrap" id="studio-thumb-grid-wrap">
+        <img class="studio-thumb-grid-img" src="${encodeURI(url)}" alt="" loading="lazy" />
+        <div class="studio-thumb-grid-hover" id="studio-thumb-grid-hover"></div>
+        <div class="studio-thumb-grid-sel" id="studio-thumb-grid-sel"></div>
+      </div>
     </div>
-    <span class="studio-thumb-grid-hint">Click a cell to pick its GOP</span>
+    <span class="studio-thumb-grid-hint">Click a cell to pick its GOP · scroll for more</span>
   `;
 
   const wrap = host.querySelector(".studio-thumb-grid-wrap") as HTMLElement;
@@ -919,13 +926,25 @@ async function setupThumbgridStrip(): Promise<void> {
     const gop = gopFromEvent(e);
     selectThumbnailGop(gop);
     showPreviewGop(gop);
+    revealStripSelection(host);
   });
 
-  // Initial selection highlight (defaults to the restored GOP).
+  // Initial selection highlight (defaults to the restored GOP), revealed
+  // inside the scroll container.
   positionCellOverlay(sel, grid, state.selectedThumbnailGop ?? state.previewGop, true);
+  revealStripSelection(host);
 }
 
-/** Move the grid-strip selection highlight to a GOP (no-op without a strip). */
+/** Scroll the compact strip's scroll container so the selection outline is
+ *  visible (minimal motion — `nearest` only scrolls when out of view). */
+function revealStripSelection(host: HTMLElement): void {
+  host
+    .querySelector(".studio-thumb-grid-sel")
+    ?.scrollIntoView({ block: "nearest" });
+}
+
+/** Move the grid-strip selection highlight to a GOP (no-op without a strip).
+ *  Also keeps the outline visible inside the compact scroll strip. */
 function updateGridStripHighlight(gop: number): void {
   const host = document.getElementById("studio-thumb-grid");
   if (!host) return;
@@ -933,6 +952,7 @@ function updateGridStripHighlight(gop: number): void {
   const grid = _thumbGrid;
   if (!sel || !grid || grid.thumbCount < 1) return;
   positionCellOverlay(sel, grid, gop, true);
+  revealStripSelection(host);
 }
 
 // ── Pouët apply (studio-specific) ─────────────────────────────────────
