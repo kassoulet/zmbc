@@ -27,3 +27,14 @@ resolver = "2"
 # transient-heavy packets with b > 8 blocks.
 [patch.crates-io]
 opus-decoder = { path = "vendor/opus-decoder" }
+
+# rav1e (the AV1 encoder behind ravif) is ~70× slower when built without
+# optimization: `zmbc-inspect thumbgrid` / report AVIF snapshots took ~35s
+# in dev builds vs ~1s in release for a single GOP grid. Keep the heavy
+# codec crates optimized even in debug builds (our own crates stay
+# unoptimized for fast builds + full debug info).
+[profile.dev.package.rav1e]
+opt-level = 3
+
+[profile.dev.package.ravif]
+opt-level = 3

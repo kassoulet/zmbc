@@ -60,6 +60,77 @@ fn gop_per_frame_sample_counts(
         .collect()
 }
 
+/// Per-GOP Opus parameters, validated against the header.
+#[derive(Debug)]
+struct OpusGopParams {
+    channels: u8,
+    sample_rate: u32,
+    /// Framerate to use for ALL timeline-facing sample math. Always the
+    /// header's — see [`resolve_opus_gop_params`].
+    framerate: zmbc_core::Framerate,
+}
+
+/// Resolve and validate one GOP's Opus parameters.
+///
+/// **The header framerate is authoritative for sample math, not the per-GOP
+/// §6.35 `GopTimeAudio` framerate.** The JS player places every GOP on the
+/// shared Web Audio timeline with `audioTimelineSeconds`, which is defined in
+/// terms of `header.framerate`. If the decoder sized a GOP's PCM from a
+/// *different* framerate, the decoded buffer would not fill the slot the
+/// player scheduled for it, leaving a silent hole or an overlap at every GOP
+/// boundary (OPUS.md F5). Previously this read the per-GOP rate when present
+/// and applied it to the *absolute* frame index, which is wrong twice over:
+/// it disagreed with the player, and it assumed the whole preceding timeline
+/// ran at this GOP's rate.
+///
+/// Both encoder paths (`pack.rs`, `streaming.rs`) write
+/// `gop_framerate_* = header.framerate.*` verbatim, so a disagreement is not
+/// something the encoder can emit — it means a hand-built or corrupt file.
+/// Rejecting it is better than mis-timing every boundary, and the desktop
+/// player's divergent handling of the same field is tracked in OPUS-REVIEW.md
+/// (R3).
+fn resolve_opus_gop_params(
+    g: &zmbc_core::GopBlock,
+    header_codec: zmbc_core::AudioCodec,
+    header_channels: u8,
+    header_sample_rate: u32,
+    header_framerate: zmbc_core::Framerate,
+) -> Result<OpusGopParams, String> {
+    let (codec, channels, sample_rate) = match g.time_audio {
+        Some(ta) => {
+            if ta.gop_framerate_num != header_framerate.num
+                || ta.gop_framerate_den != header_framerate.den
+            {
+                return Err(format!(
+                    "GOP framerate {}/{} disagrees with the header's {}/{}; the audio \
+                     timeline is header-defined, so this file cannot be timed correctly",
+                    ta.gop_framerate_num,
+                    ta.gop_framerate_den,
+                    header_framerate.num,
+                    header_framerate.den
+                ));
+            }
+            (
+                ta.gop_audio_codec,
+                ta.gop_audio_channels,
+                ta.gop_audio_sample_rate,
+            )
+        }
+        None => (u8::from(header_codec), header_channels, header_sample_rate),
+    };
+    if codec != u8::from(zmbc_core::AudioCodec::Opus) {
+        return Err("GOP audio codec is not Opus".to_string());
+    }
+    if sample_rate != OPUS_PCM_SAMPLE_RATE {
+        return Err(format!("unsupported Opus sample rate: {sample_rate} Hz"));
+    }
+    Ok(OpusGopParams {
+        channels,
+        sample_rate,
+        framerate: header_framerate,
+    })
+}
+
 /// Decode one decompressed raw Opus packet GOP payload to interleaved
 /// little-endian f32 PCM.
 ///
@@ -886,34 +957,18 @@ impl ZmbcWasmDecoder {
                     ) {
                         Ok(d) => {
                             if self.header.audio_codec == zmbc_core::AudioCodec::Opus {
-                                let (codec, channels, sample_rate, framerate) = g
-                                    .time_audio
-                                    .map(|ta| {
-                                        (
-                                            ta.gop_audio_codec,
-                                            ta.gop_audio_channels,
-                                            ta.gop_audio_sample_rate,
-                                            zmbc_core::Framerate {
-                                                num: ta.gop_framerate_num,
-                                                den: ta.gop_framerate_den,
-                                            },
-                                        )
-                                    })
-                                    .unwrap_or((
-                                        u8::from(self.header.audio_codec),
-                                        self.header.audio_channels,
-                                        self.header.audio_sample_rate,
-                                        self.header.framerate,
-                                    ));
-                                if codec != u8::from(zmbc_core::AudioCodec::Opus) {
-                                    return Err("GOP audio codec is not Opus".into());
-                                }
-                                if sample_rate != OPUS_PCM_SAMPLE_RATE {
-                                    return Err(format!(
-                                        "unsupported Opus sample rate: {sample_rate} Hz"
-                                    )
-                                    .into());
-                                }
+                                let params = resolve_opus_gop_params(
+                                    &g,
+                                    self.header.audio_codec,
+                                    self.header.audio_channels,
+                                    self.header.audio_sample_rate,
+                                    self.header.framerate,
+                                )?;
+                                let OpusGopParams {
+                                    channels,
+                                    sample_rate,
+                                    framerate,
+                                } = params;
                                 let target_samples = gop_audio_sample_count(
                                     next_frame,
                                     g.frame_count,
@@ -1155,36 +1210,28 @@ impl ZmbcWasmDecoder {
                         ) {
                             Ok(d) => {
                                 if self.header.audio_codec == zmbc_core::AudioCodec::Opus {
-                                    let (codec, channels, sample_rate, framerate) = g
-                                        .time_audio
-                                        .map(|ta| {
-                                            (
-                                                ta.gop_audio_codec,
-                                                ta.gop_audio_channels,
-                                                ta.gop_audio_sample_rate,
-                                                zmbc_core::Framerate {
-                                                    num: ta.gop_framerate_num,
-                                                    den: ta.gop_framerate_den,
-                                                },
-                                            )
-                                        })
-                                        .unwrap_or((
-                                            u8::from(self.header.audio_codec),
-                                            self.header.audio_channels,
-                                            self.header.audio_sample_rate,
-                                            self.header.framerate,
-                                        ));
-                                    if codec != u8::from(zmbc_core::AudioCodec::Opus)
-                                        || sample_rate != OPUS_PCM_SAMPLE_RATE
-                                    {
-                                        eprintln!(
-                                            "unsupported GOP Opus parameters: codec={codec}, rate={sample_rate} Hz"
-                                        );
+                                    let resolved = resolve_opus_gop_params(
+                                        &g,
+                                        self.header.audio_codec,
+                                        self.header.audio_channels,
+                                        self.header.audio_sample_rate,
+                                        self.header.framerate,
+                                    );
+                                    if let Err(e) = &resolved {
+                                        // Sequential path: degrade to silence rather than
+                                        // aborting the whole walk (the video is still good).
+                                        eprintln!("unsupported GOP Opus parameters: {e}");
                                         self.last_audio.clear();
                                         self.last_audio_pcm = false;
                                         self.last_audio_sample_rate = 0;
                                         self.last_audio_channels = 0;
-                                    } else {
+                                    }
+                                    if let Ok(params) = resolved {
+                                        let OpusGopParams {
+                                            channels,
+                                            sample_rate,
+                                            framerate,
+                                        } = params;
                                         let target_samples = gop_audio_sample_count(
                                             current_frame,
                                             g.frame_count,
@@ -1395,7 +1442,7 @@ impl ZmbcWasmDecoder {
 mod opus_tests {
     use super::{
         decode_ogg_opus_pcm, decode_raw_opus_pcm, gop_audio_sample_count,
-        gop_per_frame_sample_counts,
+        gop_per_frame_sample_counts, resolve_opus_gop_params,
     };
 
     /// Encode `frames` of `samples_per_frame` i16 samples (48 kHz stereo)
@@ -1710,6 +1757,85 @@ mod opus_tests {
     //
     // They also guard the `1c4e80b` fix: advancing the carve by the R.8 count
     // instead of each packet's decoded length regresses the third test.
+
+    // ── F5: one framerate source for timeline-facing sample math ────────
+
+    /// Build a bare GOP block, optionally carrying §6.35 per-GOP metadata.
+    fn gop_with_time_audio(ta: Option<zmbc_core::GopTimeAudio>) -> zmbc_core::GopBlock {
+        let g = zmbc_core::GopBlock::with_audio(
+            3,
+            zmbc_core::GopVideoStream {
+                gop_video_compressed: 0,
+                gop_video_uncompressed: 0,
+                keyframe_decompressed: 0,
+                gop_video_payload: Vec::new(),
+            },
+            zmbc_core::GopAudioStream::default(),
+            16,
+            16,
+            0,
+        );
+        match ta {
+            Some(ta) => g.with_time_audio(Some(ta)),
+            None => g,
+        }
+    }
+
+    fn opus_time_audio(num: u32, den: u32) -> zmbc_core::GopTimeAudio {
+        zmbc_core::GopTimeAudio {
+            gop_framerate_num: num,
+            gop_framerate_den: den,
+            gop_audio_codec: u8::from(zmbc_core::AudioCodec::Opus),
+            gop_audio_channels: 2,
+            gop_audio_sample_rate: 48_000,
+            gop_audio_bits_per_sample: 16,
+        }
+    }
+
+    #[test]
+    fn opus_gop_params_use_the_header_framerate_not_the_per_gop_one() {
+        let header_fr = zmbc_core::Framerate {
+            num: 30_000,
+            den: 1001,
+        };
+        // Matching per-GOP block: accepted, and the resolved framerate is the
+        // header's, so the decoded length matches the slot the JS player
+        // schedules with audioTimelineSeconds(header).
+        let g = gop_with_time_audio(Some(opus_time_audio(30_000, 1001)));
+        let p = resolve_opus_gop_params(&g, zmbc_core::AudioCodec::Opus, 2, 48_000, header_fr)
+            .expect("matching framerates resolve");
+        assert_eq!(p.framerate, header_fr);
+        assert_eq!(p.sample_rate, 48_000);
+        assert_eq!(p.channels, 2);
+
+        // Absent per-GOP block: falls back to the header, same answer.
+        let bare = gop_with_time_audio(None);
+        let p = resolve_opus_gop_params(&bare, zmbc_core::AudioCodec::Opus, 2, 48_000, header_fr)
+            .expect("header-only resolves");
+        assert_eq!(p.framerate, header_fr);
+    }
+
+    #[test]
+    fn opus_gop_params_reject_a_framerate_that_disagrees_with_the_header() {
+        // A divergent per-GOP framerate used to be applied to the ABSOLUTE
+        // frame index while the JS timeline stayed on the header rate, so the
+        // decoded buffer silently missed its slot at every GOP boundary
+        // (OPUS.md F5). Neither encoder path can emit this, so rejecting is
+        // strictly better than mis-timing.
+        let g = gop_with_time_audio(Some(opus_time_audio(25, 1)));
+        let err = resolve_opus_gop_params(
+            &g,
+            zmbc_core::AudioCodec::Opus,
+            2,
+            48_000,
+            zmbc_core::Framerate {
+                num: 30_000,
+                den: 1001,
+            },
+        )
+        .expect_err("divergent framerate must be rejected");
+        assert!(err.contains("disagrees with the header"), "got: {err}");
+    }
 
     /// Total reconstruction error, in dB relative to signal power, of a decoded
     /// GOP against the ideal continuous 440 Hz tone that was encoded — with an
