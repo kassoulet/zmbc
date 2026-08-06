@@ -38,6 +38,93 @@ use zmbc_core::{
     SeekableZmbcReader, ZmbzDecoder, HEADER_SIZE,
 };
 
+/// Which pal8 palette each re-encoded frame belongs to.
+///
+/// A ZMBC keyframe carries the palette that every delta frame after it
+/// decodes against, so a palette is a property of a GOP, not of the file.
+/// A `--from-zmbc` re-encode re-chunks frames into output GOPs on its own
+/// keyframe interval, which need not line up with the source's, so the
+/// writer needs per-frame palette identity to know both which palette to
+/// emit and where an output GOP *must* end.
+///
+/// Palettes are deduplicated: the common case (one palette for the whole
+/// file) collapses to a single table entry and the writer's GOP layout is
+/// then identical to a plain interval chunking.
+#[derive(Default)]
+struct Pal8PaletteMap {
+    /// Distinct palettes, in first-seen order.
+    table: Vec<[u8; 768]>,
+    /// One entry per frame: index into `table`.
+    per_frame: Vec<usize>,
+}
+
+impl Pal8PaletteMap {
+    /// Record one frame as using `palette`, interning it.
+    fn push_frame(&mut self, palette: &[u8; 768]) {
+        let idx = match self.table.iter().position(|p| p == palette) {
+            Some(i) => i,
+            None => {
+                self.table.push(*palette);
+                self.table.len() - 1
+            }
+        };
+        self.per_frame.push(idx);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+
+    /// Number of distinct palettes seen.
+    fn distinct(&self) -> usize {
+        self.table.len()
+    }
+
+    /// The palette for frame `i`, or `None` when no palettes were recorded
+    /// (a non-pal8 re-encode).
+    fn for_frame(&self, i: usize) -> Option<&[u8; 768]> {
+        self.per_frame.get(i).map(|&t| &self.table[t])
+    }
+
+    /// True when frames `a` and `b` must not share an output GOP because
+    /// they decode against different palettes. Frames with no recorded
+    /// palette never force a split.
+    fn splits_between(&self, a: usize, b: usize) -> bool {
+        match (self.per_frame.get(a), self.per_frame.get(b)) {
+            (Some(x), Some(y)) => x != y,
+            _ => false,
+        }
+    }
+}
+
+/// Output GOP boundaries as `[start, end)` frame ranges: a cut every
+/// `interval` frames, plus a cut wherever the pal8 palette changes.
+///
+/// A GOP's palette lives in its opening keyframe and governs every delta
+/// frame in it, so a GOP must not straddle a palette change — frames after
+/// the change would decode against the wrong palette. With one palette (or
+/// none, i.e. any non-pal8 target) this returns exactly the ranges of
+/// `frames.chunks(interval)`, so nothing about existing output moves.
+fn pal8_aware_gop_bounds(
+    total_frames: usize,
+    interval: usize,
+    palettes: &Pal8PaletteMap,
+) -> Vec<(usize, usize)> {
+    let interval = interval.max(1);
+    let mut bounds = Vec::new();
+    let mut start = 0usize;
+    for i in 1..total_frames {
+        if i - start == interval || palettes.splits_between(i - 1, i) {
+            bounds.push((start, i));
+            start = i;
+        }
+    }
+    if start < total_frames {
+        bounds.push((start, total_frames));
+    }
+    bounds
+}
+
 /// Quantize RGBA pixels (from `DecodedFrame.pixels`) back to pal8 indexed
 /// format (1 byte per pixel) using a linear scan of the 256-entry palette.
 ///
@@ -1241,7 +1328,7 @@ fn run_encode_from_flat(
         } else {
             0
         },
-        /* palette */ None,
+        /* palettes */ &Pal8PaletteMap::default(),
         zstd_level,
         zlib_level,
         per_gop_time_audio,
@@ -1300,11 +1387,14 @@ fn run_encode_from_zmbc(
     let mut raw_frames: Vec<Vec<u8>> = Vec::new();
     let mut audio_slices: Vec<Vec<u8>> = Vec::new();
 
-    // For pal8 sources, capture the palette from the decoder after the
-    // first keyframe. write_zmbc_reencode emits this palette at every
-    // keyframe boundary. For multi-palette sources, only the first
-    // palette is used — this is a known limitation.
-    let mut palette_for_encoder: Option<[u8; 768]> = None;
+    // For pal8 sources, capture each source GOP's palette. A ZMBC GOP
+    // carries its palette in its opening keyframe and every delta frame in
+    // the GOP decodes against it, so the palette is constant within a GOP
+    // but may change between them (farm concat, or a capture whose palette
+    // animates across keyframes). Each frame is therefore quantized against
+    // its OWN GOP's palette, and `Pal8PaletteMap` carries the per-frame
+    // mapping into the writer so output GOPs split at palette changes.
+    let mut palettes = Pal8PaletteMap::default();
 
     // / §6.34: the re-encode output carries ONE header pixel format.
     // Source files may stamp a per-GOP format (farm concat with per-GOP
@@ -1372,23 +1462,29 @@ fn run_encode_from_zmbc(
             )
             .map_err(|e| format!("decode GOP #{gop_idx}: {e}"))?;
 
-        // Capture palette after processing the GOP (decoder state
-        // includes the palette from the last keyframe in this GOP).
-        if palette_for_encoder.is_none() && gop_pf == PixelFormat::Pal8 {
-            palette_for_encoder = Some(*gop_decoder.palette());
-        }
+        // This GOP's palette (decoder state carries the palette from the
+        // keyframe that opened the GOP).
+        let gop_palette = (gop_pf == PixelFormat::Pal8).then(|| *gop_decoder.palette());
 
         // Convert every frame's RGBA to the re-encode target format.
-        // pal8 targets quantize against the captured palette; all other
-        // targets use the native byte-order conversion.
+        // pal8 targets quantize against THIS GOP's palette — the RGBA came
+        // out of it, so every pixel is an exact match; quantizing a later
+        // GOP against the first GOP's palette is what used to fail (or
+        // silently remap) on multi-palette sources. All other targets use
+        // the native byte-order conversion.
         let target = target_pf.expect("target_pf set after first GOP");
         for frame in decoded {
             let native = if target == PixelFormat::Pal8 {
-                let pal = palette_for_encoder.as_ref().ok_or_else(|| {
-                    format!("GOP #{gop_idx}: pal8 target but no palette captured")
+                let pal = gop_palette.as_ref().ok_or_else(|| {
+                    format!(
+                        "GOP #{gop_idx}: pal8 re-encode target but this GOP is \
+                         {gop_pf:?}, which carries no palette"
+                    )
                 })?;
-                quantize_rgba_to_pal8(&frame.pixels, pal)
-                    .map_err(|e| format!("quantize GOP #{gop_idx}: {e}"))?
+                let quantized = quantize_rgba_to_pal8(&frame.pixels, pal)
+                    .map_err(|e| format!("quantize GOP #{gop_idx}: {e}"))?;
+                palettes.push_frame(pal);
+                quantized
             } else {
                 rgba_to_native(&frame.pixels, target)
                     .map_err(|e| format!("convert frame GOP #{gop_idx}: {e}"))?
@@ -1546,6 +1642,14 @@ fn run_encode_from_zmbc(
     // concat), this keeps the tighter format — re-compression must never
     // balloon a pal8 capture to 32 bpp.
     let out_pixel_format = target_pf.unwrap_or(pixel_format);
+    if !palettes.is_empty() && palettes.distinct() > 1 {
+        eprintln!(
+            "[zmbc-encoder] pal8 re-encode: {} distinct palettes across {} frame(s) \
+             — output GOPs split at each palette change",
+            palettes.distinct(),
+            raw_frames.len()
+        );
+    }
     let n = write_zmbc_reencode(
         output_path,
         &raw_frames,
@@ -1568,7 +1672,7 @@ fn run_encode_from_zmbc(
             0
         },
         if has_audio { src_channels } else { 0 },
-        palette_for_encoder.as_ref(),
+        &palettes,
         zstd_level,
         zlib_level,
         per_gop_time_audio,
@@ -1809,7 +1913,7 @@ fn write_zmbc_reencode(
     interval_frames: usize,
     audio_sample_rate: u32,
     audio_channels: u8,
-    palette: Option<&[u8; 768]>,
+    palettes: &Pal8PaletteMap,
     zstd_level: i32,
     zlib_level: i32,
     per_gop_time_audio: bool,
@@ -1869,42 +1973,48 @@ fn write_zmbc_reencode(
         .write(std::io::Cursor::new(&mut header_seed[..]))
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer, output_path);
-    // §E.7: reserve the ZIDX chunk. Worst case = one 1-frame GOP per frame;
-    // the actual count is ceil(total/interval) but reservation only needs to
-    // be an upper bound.
     let interval = interval_frames.max(1);
+    let total_frames = raw_frames.len();
+
+    let gop_bounds = pal8_aware_gop_bounds(total_frames, interval, palettes);
+
+    // §E.7: reserve the ZIDX chunk, sized from the layout just computed —
+    // palette splits can push the GOP count above ceil(total/interval), so
+    // deriving the reservation from the interval alone would under-reserve.
     if emit_footer {
-        let max_gops = raw_frames.len().div_ceil(interval) as u32;
         footer
-            .reserve_index_at_start(&mut writer, max_gops)
+            .reserve_index_at_start(&mut writer, gop_bounds.len() as u32)
             .map_err(|e| format!("reserve index: {e}"))?;
     }
 
     let encode_start = Instant::now();
-    let total_frames = raw_frames.len();
 
-    // (frames, audio slices, frame_count, absolute start frame). The start
-    // frame is carried so each GOP can seed the Opus resampler's phase from
-    // its own position — the worker pool below has no sequential thread to
-    // carry a resampler along, so the phase must be derivable per GOP.
-    type GopChunk = (Vec<Vec<u8>>, Vec<Vec<u8>>, usize, usize);
-    let mut abs_frame: usize = 0;
-    let gop_chunks: Vec<GopChunk> = raw_frames
-        .chunks(interval)
-        .map(|chunk_frames| {
-            let gop_start_frame = abs_frame;
-            let frame_count = chunk_frames.len();
-            let frame_refs: Vec<Vec<u8>> = chunk_frames.to_vec();
+    // (frames, audio slices, frame_count, absolute start frame, palette). The
+    // start frame is carried so each GOP can seed the Opus resampler's phase
+    // from its own position — the worker pool below has no sequential thread
+    // to carry a resampler along, so the phase must be derivable per GOP.
+    type GopChunk = (Vec<Vec<u8>>, Vec<Vec<u8>>, usize, usize, Option<[u8; 768]>);
+    let gop_chunks: Vec<GopChunk> = gop_bounds
+        .iter()
+        .map(|&(gop_start_frame, gop_end)| {
+            let frame_count = gop_end - gop_start_frame;
+            let frame_refs: Vec<Vec<u8>> = raw_frames[gop_start_frame..gop_end].to_vec();
             let chunk_audio: Vec<Vec<u8>> = {
-                let start = abs_frame.min(audio_slices.len());
-                let end = (abs_frame + frame_count).min(audio_slices.len());
+                let start = gop_start_frame.min(audio_slices.len());
+                let end = gop_end.min(audio_slices.len());
                 let mut chunk: Vec<Vec<u8>> = audio_slices[start..end].to_vec();
                 chunk.resize(frame_count, Vec::new());
                 chunk
             };
-            let chunk = (frame_refs, chunk_audio, frame_count, gop_start_frame);
-            abs_frame += frame_count;
-            chunk
+            // Every frame in the GOP shares a palette by construction above.
+            let gop_palette = palettes.for_frame(gop_start_frame).copied();
+            (
+                frame_refs,
+                chunk_audio,
+                frame_count,
+                gop_start_frame,
+                gop_palette,
+            )
         })
         .collect();
 
@@ -1929,16 +2039,22 @@ fn write_zmbc_reencode(
                 break;
             }
 
-            type WorkerChunk = (usize, Vec<Vec<u8>>, Vec<Vec<u8>>, usize, usize);
+            type WorkerChunk = (
+                usize,
+                Vec<Vec<u8>>,
+                Vec<Vec<u8>>,
+                usize,
+                usize,
+                Option<[u8; 768]>,
+            );
             let worker_chunks: Vec<WorkerChunk> = (start..end)
                 .map(|i| {
-                    let (ref r, ref a, fc, sf) = gop_chunks[i];
-                    (i, r.clone(), a.clone(), fc, sf)
+                    let (ref r, ref a, fc, sf, pal) = gop_chunks[i];
+                    (i, r.clone(), a.clone(), fc, sf, pal)
                 })
                 .collect();
 
             let has_audio = audio_codec_has_audio(audio_codec);
-            let palette_copy = palette.copied();
             let w_zlib = zlib_level;
 
             handles.push(scope.spawn(move || -> GopWorkerResult {
@@ -1947,13 +2063,13 @@ fn write_zmbc_reencode(
                 enc.set_zlib_level(w_zlib);
 
                 let mut blocks = Vec::with_capacity(worker_chunks.len());
-                for (gop_idx, frame_data, audio_data, frame_count, gop_start_frame) in
+                for (gop_idx, frame_data, audio_data, frame_count, gop_start_frame, gop_palette) in
                     &worker_chunks
                 {
                     let frame_refs: Vec<&[u8]> = frame_data.iter().map(|v| v.as_slice()).collect();
 
                     let video_stream = enc
-                        .encode_gop_atomic_video(&frame_refs, palette_copy.as_ref())
+                        .encode_gop_atomic_video(&frame_refs, gop_palette.as_ref())
                         .map_err(|e| format!("GOP {gop_idx}: encode_gop_atomic_video: {e}"))?;
 
                     let (audio_stream, opus_packets) = if has_audio {
@@ -2461,6 +2577,258 @@ mod tests {
             resolve_output_path_with_stem(&format!("{}/", dir.display()), "astral").unwrap();
         assert_eq!(Path::new(&resolved), dir.join("astral.zmbc"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ── pal8 palettes across a `--from-zmbc` re-encode ──────────────────────
+//
+// A pal8 palette belongs to a GOP, not to a file: it is emitted in the GOP's
+// opening keyframe and every delta frame in that GOP decodes against it. The
+// re-encode path re-chunks frames onto its own keyframe interval, which need
+// not line up with the source's GOPs, so it has to carry palette identity
+// per frame and cut output GOPs at palette changes. It used to capture only
+// the FIRST GOP's palette and quantize every later frame against it, which
+// either failed outright ("RGBA pixel not found in 256-color palette") or
+// silently remapped colours that happened to exist in both.
+#[cfg(test)]
+mod pal8_palette_tests {
+    use super::*;
+    use zmbc_core::{ContainerBlock, SeekableZmbcReader, ZmbzDecoder};
+
+    /// A 768-byte palette whose entry `i` is `(i, base, 255 - i)` — `base`
+    /// makes two palettes disjoint in their green channel, so a frame
+    /// quantized against the wrong one cannot silently succeed.
+    fn palette(base: u8) -> [u8; 768] {
+        let mut p = [0u8; 768];
+        for i in 0..256 {
+            p[i * 3] = i as u8;
+            p[i * 3 + 1] = base;
+            p[i * 3 + 2] = 255 - i as u8;
+        }
+        p
+    }
+
+    fn map_for(runs: &[(usize, u8)]) -> Pal8PaletteMap {
+        let mut m = Pal8PaletteMap::default();
+        for &(count, base) in runs {
+            let p = palette(base);
+            for _ in 0..count {
+                m.push_frame(&p);
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn bounds_match_plain_interval_chunking_when_one_palette() {
+        // The overwhelmingly common case must be bit-identical to the old
+        // `frames.chunks(interval)` layout.
+        let one = map_for(&[(10, 7)]);
+        assert_eq!(one.distinct(), 1);
+        assert_eq!(
+            pal8_aware_gop_bounds(10, 4, &one),
+            vec![(0, 4), (4, 8), (8, 10)]
+        );
+        // And with no palettes at all (any non-pal8 target).
+        let none = Pal8PaletteMap::default();
+        assert!(none.is_empty());
+        assert_eq!(
+            pal8_aware_gop_bounds(10, 4, &none),
+            vec![(0, 4), (4, 8), (8, 10)]
+        );
+    }
+
+    #[test]
+    fn bounds_cut_at_a_palette_change_mid_interval() {
+        // Palette changes at frame 5, interval 4: the second GOP must be cut
+        // short at 5 rather than running 4..8 across the change.
+        let m = map_for(&[(5, 1), (5, 2)]);
+        assert_eq!(
+            pal8_aware_gop_bounds(10, 4, &m),
+            vec![(0, 4), (4, 5), (5, 9), (9, 10)]
+        );
+        // Every resulting GOP is palette-uniform.
+        for (s, e) in pal8_aware_gop_bounds(10, 4, &m) {
+            for f in s..e {
+                assert!(
+                    !m.splits_between(s, f),
+                    "GOP [{s},{e}) straddles a palette change at {f}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn palettes_are_interned_so_an_alternating_source_stays_cheap() {
+        let m = map_for(&[(2, 1), (2, 2), (2, 1)]);
+        assert_eq!(
+            m.distinct(),
+            2,
+            "identical palettes must share a table slot"
+        );
+        assert!(m.splits_between(1, 2));
+        assert!(m.splits_between(3, 4));
+        assert!(!m.splits_between(0, 1));
+        // Frame 4 must resolve back to the FIRST palette, not the second.
+        assert_eq!(m.for_frame(4), Some(&palette(1)));
+    }
+
+    /// Frames of solid colour whose palette index is `idx`, rendered as the
+    /// RGBA that palette `base` maps that index to.
+    fn solid_frames(base: u8, indices: &[u8], w: usize, h: usize) -> Vec<Vec<u8>> {
+        let p = palette(base);
+        indices
+            .iter()
+            .map(|&idx| {
+                let i = idx as usize * 3;
+                [p[i], p[i + 1], p[i + 2], 255].repeat(w * h)
+            })
+            .collect()
+    }
+
+    /// Build a pal8 `.zmbc` whose GOPs carry *different* palettes, then
+    /// re-encode it through the real `--from-zmbc` path on a keyframe
+    /// interval deliberately misaligned with the source's GOPs, and require
+    /// every frame to survive byte-exact.
+    ///
+    /// This is the case that used to be broken: with 2 source GOPs and one
+    /// captured palette, the second GOP's pixels were quantized against the
+    /// first GOP's palette.
+    #[test]
+    fn reencode_preserves_a_palette_change_between_gops() {
+        let (w, h) = (16usize, 16usize);
+        // Source: 4 frames on palette 1, then 4 on palette 2.
+        let a_rgba = solid_frames(1, &[10, 20, 30, 40], w, h);
+        let b_rgba = solid_frames(2, &[50, 60, 70, 80], w, h);
+
+        let pal_a = palette(1);
+        let pal_b = palette(2);
+        let mut raw: Vec<Vec<u8>> = Vec::new();
+        let mut palettes = Pal8PaletteMap::default();
+        for f in &a_rgba {
+            raw.push(quantize_rgba_to_pal8(f, &pal_a).expect("quantize A"));
+            palettes.push_frame(&pal_a);
+        }
+        for f in &b_rgba {
+            raw.push(quantize_rgba_to_pal8(f, &pal_b).expect("quantize B"));
+            palettes.push_frame(&pal_b);
+        }
+        assert_eq!(palettes.distinct(), 2);
+
+        let dir = std::env::temp_dir().join(format!("zmbc_pal8_reenc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.zmbc");
+        let dst = dir.join("out.zmbc");
+        let fr = Framerate { num: 30, den: 1 };
+
+        // Source GOPs of 4 frames each, aligned with the palette runs.
+        write_zmbc_reencode(
+            src.to_str().unwrap(),
+            &raw,
+            w as u16,
+            h as u16,
+            fr,
+            PixelFormat::Pal8,
+            CompressionType::Zstd,
+            AudioCodec::None,
+            &[],
+            true,
+            4,
+            0,
+            0,
+            &palettes,
+            3,
+            6,
+            false,
+            128_000,
+        )
+        .expect("write multi-palette source");
+
+        // Sanity: the source itself round-trips, so a later failure is the
+        // re-encode's and not this fixture's.
+        let src_frames = decode_rgba(&src);
+        assert_eq!(src_frames.len(), 8);
+        for (i, expect) in a_rgba.iter().chain(b_rgba.iter()).enumerate() {
+            // Compare via a boolean: these frames are 1 KiB each and the
+            // first pixel already identifies which palette was applied.
+            assert!(
+                src_frames[i] == *expect,
+                "source frame {i} is already wrong: first pixel {:?}, expected {:?}",
+                &src_frames[i][..4],
+                &expect[..4]
+            );
+        }
+
+        // Re-encode with interval 3 — deliberately NOT a divisor of the
+        // source's 4-frame GOPs, so an output GOP would span the palette
+        // change unless the writer cuts at it.
+        run_encode_from_zmbc(
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            CompressionType::Zstd,
+            true,
+            3,
+            AudioCodec::None,
+            128_000,
+            3,
+            6,
+            false,
+            None,
+        )
+        .expect("re-encode multi-palette .zmbc");
+
+        let out_frames = decode_rgba(&dst);
+        assert_eq!(out_frames.len(), 8, "frame count changed across re-encode");
+        for (i, expect) in a_rgba.iter().chain(b_rgba.iter()).enumerate() {
+            assert!(
+                out_frames[i] == *expect,
+                "re-encoded frame {i} lost its palette: first pixel {:?}, \
+                 expected {:?} (frames 4..8 use the second palette; \
+                 quantizing them against the first is the bug)",
+                &out_frames[i][..4],
+                &expect[..4]
+            );
+        }
+
+        // The layout really did cut at the palette change: interval 3 over 8
+        // frames would give 3 GOPs, the palette split at frame 4 gives 4.
+        assert_eq!(gop_frame_counts(&dst), vec![3, 1, 3, 1]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn decode_rgba(path: &std::path::Path) -> Vec<Vec<u8>> {
+        let f = File::open(path).expect("open .zmbc");
+        let mut reader = SeekableZmbcReader::new(f).expect("parse header");
+        let header = reader.header().clone();
+        let mut dec =
+            ZmbzDecoder::new_with_pixel_format(header.width, header.height, header.pixel_format);
+        let mut out = Vec::new();
+        while let Some(block) = reader.next_frame().expect("next_frame") {
+            let ContainerBlock::Gop(g) = &block;
+            let frames = dec
+                .decode_gop_atomic(
+                    &g.video.gop_video_payload,
+                    header.compression,
+                    g.video.gop_video_uncompressed,
+                    g.video.keyframe_decompressed,
+                    (g.frame_count as u32).saturating_sub(1),
+                )
+                .expect("decode GOP");
+            out.extend(frames.into_iter().map(|f| f.pixels));
+        }
+        out
+    }
+
+    fn gop_frame_counts(path: &std::path::Path) -> Vec<usize> {
+        let f = File::open(path).expect("open .zmbc");
+        let mut reader = SeekableZmbcReader::new(f).expect("parse header");
+        let mut counts = Vec::new();
+        while let Some(block) = reader.next_frame().expect("next_frame") {
+            let ContainerBlock::Gop(g) = &block;
+            counts.push(g.frame_count as usize);
+        }
+        counts
     }
 }
 
