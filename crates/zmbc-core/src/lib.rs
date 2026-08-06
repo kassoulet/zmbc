@@ -46,7 +46,7 @@ pub use footer::{
 };
 pub use gop_block::{
     read_gop_block, GopAudioStream, GopBlock, GopOpusPackets, GopTimeAudio, GopVideoStream,
-    GOP_LEADIN_SIZE,
+    GOP_LEADIN_SIZE, OPUS_PACKET_SAMPLES_48K,
 };
 pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbcHeader, FIRST_GOP_OFFSET,

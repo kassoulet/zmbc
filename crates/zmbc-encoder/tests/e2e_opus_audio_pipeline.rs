@@ -243,91 +243,55 @@ fn run_encoder_pack_opus(fixture: &Path, out: &Path, mode: u8, opus_bitrate: u32
 
 // ── Decode raw Opus packets from a GOP payload ─────────────────────────
 
-/// Mirror of `decode_raw_opus` in `zmbc-player/src/audio.rs`.
+/// Reference Opus GOP decode, written independently of the shipping decoders
+/// on purpose: an oracle that shares their code cannot disagree with them.
 ///
-/// §6.35 raw format: `packet_lens` holds one packet byte-length per video
-/// frame and `pre_skip` the Opus encoder delay. All packets are decoded
-/// into one stream, the encoder lookahead is discarded once from the
-/// stream, then each frame's exact R.8 sample count is carved out — this
-/// is the same decode path the desktop player and wasm decoder use,
-/// tested here in isolation.
+/// §6.35 fixed-packet layout: concatenate every packet's output with one
+/// decoder, drop `pre_skip` **once** from the stream head (Opus is
+/// stream-delayed), then truncate to the table's `gop_audio_samples`.
 fn decode_raw_opus(
     payload: &[u8],
-    pre_skip: usize,
-    packet_lens: &[u16],
-    counts: &[usize],
+    table: &zmbc_core::GopOpusPackets,
     sample_rate: u32,
-    ch: OpusChannels,
+    ch_cfg: OpusChannels,
     channels: u8,
 ) -> Result<Vec<i16>, String> {
-    if packet_lens.len() != counts.len() {
+    let expected = zmbc_core::GopOpusPackets::packets_for_samples(table.gop_audio_samples as usize);
+    if table.packet_lens.len() != expected {
         return Err(format!(
-            "raw Opus packet table length {} != frame count {}",
-            packet_lens.len(),
-            counts.len()
+            "packet table: {} packets for {} samples (expected {expected})",
+            table.packet_lens.len(),
+            table.gop_audio_samples
         ));
     }
-    let mut decoder =
-        OpusDecoder::new(sample_rate, ch).map_err(|e| format!("opus decoder init: {e}"))?;
-    let max_frame_samples = (sample_rate as usize) * 120 / 1000; // 120 ms max Opus frame
-    let mut all_pcm: Vec<i16> = Vec::new();
-    let mut out_buf = vec![0i16; max_frame_samples * channels as usize];
-    // Accumulate the decoded stream, drop the encoder lookahead once, then
-    // carve per-frame R.8 counts. Opus is stream-delayed: frame content
-    // bleeds across packet boundaries, so per-packet trimming would
-    // misalign every frame after the first.
+    let chan = channels as usize;
+    let mut dec =
+        OpusDecoder::new(sample_rate, ch_cfg).map_err(|e| format!("opus decoder init: {e}"))?;
+    let max_frame = (sample_rate as usize) * 120 / 1000;
+    let mut scratch = vec![0i16; max_frame * chan];
     let mut stream: Vec<i16> = Vec::new();
-    let mut decoded_counts: Vec<usize> = Vec::with_capacity(packet_lens.len());
     let mut pos = 0usize;
-    for (i, &len) in packet_lens.iter().enumerate() {
+    for (i, &len) in table.packet_lens.iter().enumerate() {
         let end = pos + len as usize;
         if end > payload.len() {
             return Err(format!(
-                "raw Opus packet table overruns payload at frame {i}"
+                "packet {i} overruns payload ({end} > {})",
+                payload.len()
             ));
         }
-        let packet = &payload[pos..end];
+        let n = dec
+            .decode(&payload[pos..end], &mut scratch, false)
+            .map_err(|e| format!("opus decode packet {i}: {e}"))?;
         pos = end;
-        if packet.is_empty() {
-            // The encoder contract is one non-empty packet per frame (it
-            // writes a minimal silent packet for video-only frames), so a
-            // zero-length packet is a malformed payload — erroring is
-            // safer than silently misaligning the frame carve.
-            return Err(format!(
-                "raw Opus packet table: zero-length packet at frame {i}"
-            ));
-        }
-        let decoded = decoder
-            .decode(packet, &mut out_buf, false)
-            .map_err(|e| format!("opus packet {i} decode error: {e}"))?;
-        decoded_counts.push(decoded);
-        stream.extend_from_slice(&out_buf[..decoded * channels as usize]);
+        stream.extend_from_slice(&scratch[..n * chan]);
     }
     if pos != payload.len() {
-        return Err(format!(
-            "raw Opus packet table under-reads payload: {pos} of {} bytes",
-            payload.len()
-        ));
+        return Err(format!("under-read: {pos} of {} bytes", payload.len()));
     }
-    if stream.is_empty() {
-        return Err("no Opus audio packets decoded".into());
-    }
-    let drop = pre_skip.saturating_mul(channels as usize).min(stream.len());
-    let stream = &stream[drop..];
-    let mut offset = 0usize;
-    for (&want, &decoded) in counts.iter().zip(decoded_counts.iter()) {
-        let want_ch = want * channels as usize;
-        let avail = stream.len().saturating_sub(offset).min(want_ch);
-        // `offset` may run past `stream.len()` by the last packet (e.g. a
-        // trailing video-only frame decodes fewer samples than pre_skip):
-        // that is not an error, the remainder of the frame is silence.
-        if avail > 0 {
-            all_pcm.extend_from_slice(&stream[offset..offset + avail]);
-        }
-        all_pcm.resize(all_pcm.len() + want_ch - avail, 0);
-        offset = offset.saturating_add(decoded * channels as usize);
-    }
-    Ok(all_pcm)
+    let drop = (table.pre_skip as usize * chan).min(stream.len());
+    stream.drain(..drop);
+    stream.resize(table.gop_audio_samples as usize * chan, 0);
+    Ok(stream)
 }
 
 /// Calculate RMS (root-mean-square) of interleaved PCM samples.
@@ -528,49 +492,45 @@ fn e2e_opus_audio_encode_decode_round_trip() {
             panic!("GOP {gop_count}: decompress failed ({compression:?}, cap={cap}): {e}")
         });
 
-        // §6.35: every Opus GOP must carry the raw packet table
-        // (pre_skip + one packet length per frame).
+        // §6.35: every Opus GOP must carry the packet table.
         let op = g
             .opus_packets
             .as_ref()
             .unwrap_or_else(|| panic!("GOP {gop_count}: Opus audio without §6.35 packet table"));
-        assert_eq!(op.packet_lens.len(), g.frame_count as usize);
-
-        // Exact R.8 per-frame sample counts at this GOP's absolute start
-        // frame (same floor math the encoder used to slice the source).
-        let (fr, sr) = match g.time_audio {
-            Some(ta) if ta.gop_framerate_num != 0 => (
-                zmbc_core::Framerate {
-                    num: ta.gop_framerate_num,
-                    den: ta.gop_framerate_den,
-                },
-                ta.gop_audio_sample_rate,
-            ),
-            _ => (header.framerate, header.audio_sample_rate),
-        };
-        let counts: Vec<usize> = (0..g.frame_count as usize)
-            .map(|f| {
-                zmbc_core::cumulative_samples(gop_start_frame + f + 1, fr, sr)
-                    .saturating_sub(zmbc_core::cumulative_samples(gop_start_frame + f, fr, sr))
-            })
-            .collect();
+        // Packets are a fixed 20 ms, so the count follows from the sample count
+        // and is deliberately unrelated to frame_count.
+        assert_eq!(
+            op.packet_lens.len(),
+            zmbc_core::GopOpusPackets::packets_for_samples(op.gop_audio_samples as usize),
+            "GOP {gop_count}: packet count must match the declared sample count"
+        );
+        // The declared span must be the R.8 window for this GOP's frames at the
+        // header framerate — that is the slot the player schedules for it, so a
+        // mismatch is a gap or overlap at this boundary.
+        let expected_span = zmbc_core::cumulative_samples(
+            gop_start_frame + g.frame_count as usize,
+            header.framerate,
+            OPUS_DECODE_RATE,
+        )
+        .saturating_sub(zmbc_core::cumulative_samples(
+            gop_start_frame,
+            header.framerate,
+            OPUS_DECODE_RATE,
+        ));
+        assert_eq!(
+            op.gop_audio_samples as usize, expected_span,
+            "GOP {gop_count}: declared {} samples but its frame span is {expected_span}",
+            op.gop_audio_samples
+        );
 
         // Decode at the canonical Opus rate (48000 Hz).
-        let samples = decode_raw_opus(
-            &decompressed,
-            op.pre_skip as usize,
-            &op.packet_lens,
-            &counts,
-            OPUS_DECODE_RATE,
-            ch_cfg,
-            channels,
-        )
-        .unwrap_or_else(|e| {
-            panic!(
-                "GOP {gop_count}: decode_raw_opus failed on {} B: {e}",
-                decompressed.len()
-            )
-        });
+        let samples = decode_raw_opus(&decompressed, op, OPUS_DECODE_RATE, ch_cfg, channels)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "GOP {gop_count}: decode_raw_opus failed on {} B: {e}",
+                    decompressed.len()
+                )
+            });
 
         assert!(
             !samples.is_empty(),

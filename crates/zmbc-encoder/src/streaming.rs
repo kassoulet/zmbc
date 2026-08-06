@@ -96,16 +96,20 @@ use std::thread;
 use std::time::Instant;
 
 use zmbc_core::chunk::write_chunk;
-use zmbc_core::{AudioCodec, CompressionType, GopBlock, PixelFormat, HEADER_SIZE};
+use zmbc_core::{
+    cumulative_samples, AudioCodec, CompressionType, GopBlock, PixelFormat, HEADER_SIZE,
+};
 
-use crate::audio::{extract_per_frame_audio_from_file, extract_per_frame_flac};
+use crate::audio::{
+    extract_per_frame_audio_from_file, extract_per_frame_flac, OpusGopTiming, OPUS_SAMPLE_RATE,
+};
 use crate::encode_one_gop::encode_one_gop;
 use crate::ffmpeg::{
     detect_raw_frame_layout, extract_pal8_palette_raw, ffprobe_video,
     pixel_format_to_ffmpeg_pix_arg, probe_external_audio,
 };
 use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
-use crate::pack::{effective_audio_sample_rate, keyframe_interval_frames};
+use crate::pack::{effective_audio_sample_rate, keyframe_interval_frames, BatchProgress};
 use crate::temp::TempDir;
 use crate::validation::{
     detect_zoom, detect_zoom_content_video, is_dos_resolution, validate_concat_inputs,
@@ -144,6 +148,7 @@ pub(crate) fn run_encode_from_video(
     per_gop_variants: bool,
     per_gop_pal8_detect: bool,
     meta_pairs: &[(String, String)],
+    batch: Option<&BatchProgress>,
 ) -> Result<(), String> {
     let encode_start = Instant::now();
 
@@ -644,12 +649,22 @@ pub(crate) fn run_encode_from_video(
     eprintln!("[zmbc-encoder] using {} encode worker(s)", num_workers);
 
     // Channel from main → workers: (seq, gop_width, gop_height, pixel_format,
-    // frames, audio) — the per-GOP pixel format rides along so each
-    // worker encodes with the right raw layout and stamps the block.
-    let (gop_tx, gop_rx) =
-        mpsc::sync_channel::<(usize, u16, u16, PixelFormat, Vec<Vec<u8>>, Vec<Vec<u8>>)>(
-            num_workers,
-        );
+    // frames, audio, source_frames_before) — the per-GOP pixel format
+    // rides along so each worker encodes with the right raw layout and stamps
+    // the block. `source_frames_before` is the source-rate audio sample offset
+    // of this GOP, computed on the sender (where `abs_frame` and the framerate
+    // both live) so workers need not carry either; it seeds the Opus
+    // resampler's phase — see `audio::Resampler`.
+    #[allow(clippy::type_complexity)]
+    let (gop_tx, gop_rx) = mpsc::sync_channel::<(
+        usize,
+        u16,
+        u16,
+        PixelFormat,
+        Vec<Vec<u8>>,
+        Vec<Vec<u8>>,
+        OpusGopTiming,
+    )>(num_workers);
     let gop_rx = std::sync::Arc::new(std::sync::Mutex::new(gop_rx));
     // Channel from workers → main: (seq, result, frame_count)
     let (result_tx, result_rx) =
@@ -672,6 +687,28 @@ pub(crate) fn run_encode_from_video(
     let w_time_audio = time_audio;
     let w_per_gop_pal8_detect = per_gop_pal8_detect;
 
+    // Source-rate audio samples (per channel) preceding a GOP that starts at
+    // video frame `gop_start`. Seeds the Opus resampler so each GOP resamples
+    // on the phase a single file-spanning pass would have reached — the worker
+    // pool has no sequential thread to carry a resampler along.
+    let phase_rate = probe.audio_sample_rate;
+    let phase_framerate = header.framerate;
+    // Timeline placement for a GOP of `k` frames starting at `gop_start`:
+    // the resampler-phase seed plus the R.8 sample span the encoded audio must
+    // fill. Computed here because the workers carry neither `abs_frame` nor the
+    // framerate. See `audio::OpusGopTiming`.
+    let opus_timing_for = move |gop_start: usize, k: usize| -> OpusGopTiming {
+        OpusGopTiming {
+            source_frames_before: cumulative_samples(gop_start, phase_framerate, phase_rate) as u64,
+            target_samples: cumulative_samples(gop_start + k, phase_framerate, OPUS_SAMPLE_RATE)
+                .saturating_sub(cumulative_samples(
+                    gop_start,
+                    phase_framerate,
+                    OPUS_SAMPLE_RATE,
+                )),
+        }
+    };
+
     let mut workers = Vec::with_capacity(num_workers);
     for _ in 0..num_workers {
         let rx = gop_rx.clone();
@@ -682,7 +719,7 @@ pub(crate) fn run_encode_from_video(
                 lock.recv()
             };
             match task {
-                Ok((seq, gop_width, gop_height, gop_pf, frames, audio)) => {
+                Ok((seq, gop_width, gop_height, gop_pf, frames, audio, opus_timing)) => {
                     let frame_count = frames.len();
                     let result = encode_one_gop(
                         gop_width,
@@ -702,6 +739,7 @@ pub(crate) fn run_encode_from_video(
                         w_time_audio,
                         w_per_gop_pal8_detect,
                         w_force_stamp,
+                        opus_timing,
                     );
                     if tx.send((seq, result, frame_count)).is_err() {
                         break; // main thread dropped receiver
@@ -715,7 +753,13 @@ pub(crate) fn run_encode_from_video(
     // worker clones are dropped (not while workers are still running).
     drop(result_tx);
 
-    let pb = indicatif::ProgressBar::new_spinner();
+    // Adopt the batch bar's MultiProgress when this file is one unit of a
+    // larger batch, so the spinner draws on its own row beneath the batch
+    // bar (which row `start_file` announced) instead of fighting it.
+    let pb = match batch {
+        Some(b) => b.mp.add(indicatif::ProgressBar::new_spinner()),
+        None => indicatif::ProgressBar::new_spinner(),
+    };
     pb.set_style(
         indicatif::ProgressStyle::default_spinner()
             .template("{spinner} encoding {pos} frames ({elapsed_precise})")
@@ -768,6 +812,8 @@ pub(crate) fn run_encode_from_video(
                 let frames = std::mem::take(&mut gop_frames);
                 let audio = std::mem::take(&mut gop_audio);
                 let (prev_w, prev_h) = per_input_dims[vi - 1];
+                let k = frames.len();
+                let gop_start = abs_frame.saturating_sub(k);
                 gop_tx
                     .send((
                         next_seq_to_encode,
@@ -776,6 +822,7 @@ pub(crate) fn run_encode_from_video(
                         per_input_pf[vi - 1],
                         frames,
                         audio,
+                        opus_timing_for(gop_start, k),
                     ))
                     .map_err(|_| "encode worker thread died".to_string())?;
                 next_seq_to_encode += 1;
@@ -851,8 +898,18 @@ pub(crate) fn run_encode_from_video(
                         gop_frames = Vec::with_capacity(interval_frames);
                         gop_audio = Vec::with_capacity(interval_frames);
 
+                        let k = frames.len();
+                        let gop_start = abs_frame.saturating_sub(k);
                         gop_tx
-                            .send((next_seq_to_encode, clip_w, clip_h, input_pf, frames, audio))
+                            .send((
+                                next_seq_to_encode,
+                                clip_w,
+                                clip_h,
+                                input_pf,
+                                frames,
+                                audio,
+                                opus_timing_for(gop_start, k),
+                            ))
                             .map_err(|_| "encode worker thread died".to_string())?;
                         next_seq_to_encode += 1;
 
@@ -934,6 +991,8 @@ pub(crate) fn run_encode_from_video(
         let last_idx = probes.len() - 1;
         let (last_w, last_h) =
             per_input_scale[last_idx].unwrap_or((probes[last_idx].width, probes[last_idx].height));
+        let k = gop_frames.len();
+        let gop_start = abs_frame.saturating_sub(k);
         gop_tx
             .send((
                 next_seq_to_encode,
@@ -942,6 +1001,7 @@ pub(crate) fn run_encode_from_video(
                 per_input_pf[last_idx],
                 gop_frames,
                 gop_audio,
+                opus_timing_for(gop_start, k),
             ))
             .map_err(|_| "encode worker thread died".to_string())?;
         next_seq_to_encode += 1;

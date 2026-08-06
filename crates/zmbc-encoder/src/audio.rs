@@ -35,27 +35,35 @@ pub(crate) const AUDIO_BITS_PER_SAMPLE: u8 = 16;
 /// actual PCM rate.
 pub(crate) const OPUS_SAMPLE_RATE: u32 = 48000;
 
-/// Valid Opus frame durations at the canonical 48 kHz rate, in samples
-/// per channel: 2.5 / 5 / 10 / 20 / 40 / 60 / 120 ms. libopus rejects
-/// any other frame size, so each video frame's PCM is zero-padded to
-/// the next valid size before encoding (decoders trim back to the
-/// exact R.8 per-frame sample count).
-const OPUS_FRAME_SIZES_48K: [usize; 7] = [120, 240, 480, 960, 1920, 2880, 5760];
+/// Samples per channel in every Opus packet: 20 ms at 48 kHz.
+///
+/// Packet framing is deliberately decoupled from the video framerate.
+/// Encoding one packet per *video frame* meant zero-padding each frame's
+/// PCM up to a libopus-legal duration, which wasted 17–50 % of the audio
+/// bitrate at real capture framerates (28.6 % at 70.086 fps, 49.8 % at
+/// 49.851 fps — only exact divisors of 48000 escaped). With a fixed 20 ms
+/// packet the only padding in a GOP is in its final packet.
+pub(crate) const OPUS_PACKET_SAMPLES: usize = zmbc_core::OPUS_PACKET_SAMPLES_48K;
 
-/// Smallest valid Opus frame size (2.5 ms) at 48 kHz.
-const OPUS_MIN_FRAME_48K: usize = 120;
-
-/// Largest valid Opus frame size (120 ms) at 48 kHz — a single packet
-/// can carry at most one video frame's audio.
-const OPUS_MAX_FRAME_48K: usize = 5760;
-
-/// Next valid Opus frame size ≥ `samples` at 48 kHz (padding target).
-fn next_opus_frame_size(samples: usize) -> usize {
-    OPUS_FRAME_SIZES_48K
-        .iter()
-        .copied()
-        .find(|&s| s >= samples)
-        .unwrap_or(OPUS_MAX_FRAME_48K)
+/// Where a GOP sits on the audio timeline, supplied by the caller because only
+/// it knows the GOP's absolute start frame and the file's framerate.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OpusGopTiming {
+    /// Source-rate audio frames (per channel) preceding this GOP. Seeds the
+    /// resampler's phase so a GOP encoded in isolation matches a single
+    /// file-spanning pass — see [`Resampler`].
+    pub source_frames_before: u64,
+    /// Samples per channel this GOP **must** carry at 48 kHz: the R.8 span of
+    /// its frames. The encoded audio is padded with silence (or truncated) to
+    /// exactly this.
+    ///
+    /// This is deliberately the frame span, not the length of the audio that
+    /// happened to be available. A source whose audio is shorter than its video
+    /// (trailing video-only frames are common) would otherwise produce a GOP
+    /// that does not fill its slot on the player's timeline, which is a silent
+    /// hole at the *next* GOP boundary — the defect class `OPUS.md`
+    /// investigated. The timeline is authoritative; the audio is padded to it.
+    pub target_samples: usize,
 }
 
 #[allow(dead_code)]
@@ -237,6 +245,9 @@ pub(crate) fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String>
 /// packet table to stamp on the [`GopBlock`]. Empty input → empty
 /// `GopAudioStream` + `None` (caller-side `AudioCodec = None` flow
 /// bypasses audio entirely).
+///
+/// `opus_timing` places this GOP on the audio timeline — see
+/// [`OpusGopTiming`]. Ignored for FLAC.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn splice_gop_atomic_audio(
     per_frame_flac_slices: &[Vec<u8>],
@@ -245,6 +256,7 @@ pub(crate) fn splice_gop_atomic_audio(
     bits_per_sample: u8,
     audio_codec: AudioCodec,
     opus_bitrate: u32,
+    opus_timing: OpusGopTiming,
 ) -> Result<(GopAudioStream, Option<GopOpusPackets>), String> {
     // O.9b hardcodes 16-bit s16le audio (the WASM-friendly smallest
     // PCM width that is still lossless for the projects float-derived
@@ -292,9 +304,13 @@ pub(crate) fn splice_gop_atomic_audio(
                 None,
             ))
         }
-        AudioCodec::Opus => {
-            encode_gop_opus_raw(per_frame_flac_slices, sample_rate, channels, opus_bitrate)
-        }
+        AudioCodec::Opus => encode_gop_opus_raw(
+            per_frame_flac_slices,
+            sample_rate,
+            channels,
+            opus_bitrate,
+            opus_timing,
+        ),
         other => Err(format!(
             "unsupported audio codec for splice_gop_atomic_audio: {other:?} \
              (only Flac and Opus are supported)"
@@ -302,33 +318,35 @@ pub(crate) fn splice_gop_atomic_audio(
     }
 }
 
-/// Encode one GOP's per-frame PCM slices as raw Opus — one packet per
-/// video frame, no Ogg container (no OpusHead / OpusTags). Returns the
-/// compressed `GopAudioStream` and the §6.35 [`GopOpusPackets`] table
-/// (pre_skip + one packet byte-length per frame) for the caller to
-/// stamp on the [`GopBlock`].
+/// Encode one GOP's audio as raw Opus — fixed 20 ms packets over the
+/// GOP's continuous PCM, no Ogg container (no OpusHead / OpusTags).
+/// Returns the `GopAudioStream` plus the §6.35 [`GopOpusPackets`] table
+/// for the caller to stamp on the [`GopBlock`].
 ///
 /// Pipeline per GOP:
-/// 1. Decode each per-frame FLAC slice to PCM (kept per-frame).
-/// 2. Resample to the canonical 48000 Hz when the source rate differs
-///    (in-process linear interpolation, phase carried across frames).
-/// 3. Zero-pad each frame to the next valid Opus frame duration and
-///    encode one packet per frame with a single `opus::Encoder` kept
-///    alive across the GOP (libopus prediction state spans packets,
-///    exactly like the per-GOP Ogg streams it replaces).
-/// 4. Concatenate the raw packets — stored **raw** (§R.9), no zlib/zstd
-///    wrapper; the encoder sets `FLAG_AUDIO_PAYLOAD_RAW` so decoders
-///    skip decompression.
+/// 1. Decode every per-frame FLAC slice to PCM and **concatenate** it.
+///    Per-frame boundaries are not preserved on disk — decoders recover
+///    them from the R.8 floor math over the continuous stream, exactly as
+///    they already do for FLAC.
+/// 2. Resample to the canonical 48000 Hz when the source rate differs,
+///    seeding the resampler from this GOP's absolute position
+///    (`source_frames_before`) so the phase matches what a single
+///    file-spanning pass would have produced — see [`Resampler`].
+/// 3. Encode `ceil(samples / OPUS_PACKET_SAMPLES)` packets with one
+///    `opus::Encoder` kept alive across the GOP (libopus prediction state
+///    spans packets). Only the final packet is zero-padded.
+/// 4. Store the concatenated raw packets **raw** (§R.9) — no zlib/zstd
+///    wrapper; the encoder sets `FLAG_AUDIO_PAYLOAD_RAW`.
 ///
 /// Encoder pre-skip (lookahead) is captured via `get_lookahead()` and
-/// stored in the packet table; decoders discard it from the first
-/// packet's output before per-frame trimming.
-#[allow(clippy::too_many_arguments)]
+/// stored in the table; decoders discard it once from the head of the
+/// accumulated stream, then truncate to `gop_audio_samples`.
 fn encode_gop_opus_raw(
     per_frame_flac_slices: &[Vec<u8>],
     source_rate: u32,
     channels: u8,
     opus_bitrate: u32,
+    timing: OpusGopTiming,
 ) -> Result<(GopAudioStream, Option<GopOpusPackets>), String> {
     let ch = match channels {
         1 => OpusChannels::Mono,
@@ -339,6 +357,47 @@ fn encode_gop_opus_raw(
             ));
         }
     };
+
+    // ── 1. Concatenate the GOP's PCM ────────────────────────────────
+    let mut pcm: Vec<i16> = Vec::new();
+    for (i, slice) in per_frame_flac_slices.iter().enumerate() {
+        if slice.is_empty() {
+            continue; // video-only frame contributes no samples
+        }
+        let decoded =
+            decode_flac_to_pcm(slice).map_err(|e| format!("frame {i} FLAC decode: {e}"))?;
+        pcm.extend(decoded.iter().map(|&s| s as i16));
+    }
+    if pcm.is_empty() {
+        return Ok((GopAudioStream::default(), None));
+    }
+    let total_uncompressed = pcm.len() * 2;
+
+    // ── 2. Resample to 48 kHz, phase-correct for this GOP's position ──
+    let mut pcm = if source_rate == OPUS_SAMPLE_RATE {
+        pcm
+    } else {
+        Resampler::at_input_offset(
+            source_rate,
+            OPUS_SAMPLE_RATE,
+            channels,
+            timing.source_frames_before,
+        )
+        .process(&pcm)
+    };
+    let chan = channels as usize;
+
+    // The GOP's timeline slot is authoritative: pad with silence when the
+    // source ran short of its video, truncate when it overshoots. Without this
+    // a GOP would not fill its slot and the next GOP would start late — see
+    // `OpusGopTiming::target_samples`.
+    let samples = timing.target_samples;
+    if samples == 0 {
+        return Ok((GopAudioStream::default(), None));
+    }
+    pcm.resize(samples * chan, 0);
+
+    // ── 3. Fixed 20 ms packets ──────────────────────────────────────
     let mut enc = opus::Encoder::new(OPUS_SAMPLE_RATE, ch, OpusApplication::Audio)
         .map_err(|e| format!("opus encoder init: {e}"))?;
     if opus_bitrate > 0 {
@@ -350,62 +409,25 @@ fn encode_gop_opus_raw(
         .map_err(|e| format!("opus get_lookahead: {e}"))?
         .max(0) as u16;
 
-    let mut resampler = Resampler::new(source_rate, OPUS_SAMPLE_RATE, channels);
+    let packet_count = GopOpusPackets::packets_for_samples(samples);
     let mut raw_packets: Vec<u8> = Vec::new();
-    let mut packet_lens: Vec<u16> = Vec::with_capacity(per_frame_flac_slices.len());
-    let mut total_uncompressed: usize = 0;
-
-    for (i, slice) in per_frame_flac_slices.iter().enumerate() {
-        let mut pcm_i32: Vec<i32> = if slice.is_empty() {
-            Vec::new()
-        } else {
-            decode_flac_to_pcm(slice).map_err(|e| format!("frame {i} FLAC decode: {e}"))?
-        };
-        if pcm_i32.is_empty() {
-            // Video-only frame contributes 0 samples → encode a silent
-            // minimal packet so the one-packet-per-frame contract holds.
-            packet_lens.push(encode_silent_opus_packet(
-                &mut enc,
-                channels,
-                &mut raw_packets,
-            )?);
-            continue;
-        }
-        total_uncompressed += pcm_i32.len() * 2;
-        let frame_pcm: Vec<i16> = if source_rate == OPUS_SAMPLE_RATE {
-            pcm_i32.iter().map(|&s| s as i16).collect()
-        } else {
-            // Decode to i16 then resample (resampler consumes i16).
-            let pcm16: Vec<i16> = pcm_i32.iter().map(|&s| s as i16).collect();
-            resampler.process(&pcm16)
-        };
-
-        let frame_samples = frame_pcm.len() / channels as usize;
-        if frame_samples > OPUS_MAX_FRAME_48K {
-            return Err(format!(
-                "frame {i}: {frame_samples} samples/channel exceeds the 120 ms Opus \
-                 packet limit ({OPUS_MAX_FRAME_48K} @ 48 kHz); reduce the video \
-                 framerate or increase it above {} fps",
-                OPUS_SAMPLE_RATE as f64 / OPUS_MAX_FRAME_48K as f64
-            ));
-        }
-        let padded = next_opus_frame_size(frame_samples.max(1));
-        let mut frame_in = vec![0i16; padded * channels as usize];
-        frame_in[..frame_pcm.len()].copy_from_slice(&frame_pcm);
-
-        let mut out = vec![0u8; 4000];
+    let mut packet_lens: Vec<u16> = Vec::with_capacity(packet_count);
+    // Reused across packets: only the tail packet needs the zero-fill.
+    let mut frame_in = vec![0i16; OPUS_PACKET_SAMPLES * chan];
+    let mut out = vec![0u8; 4000];
+    for p in 0..packet_count {
+        let start = p * OPUS_PACKET_SAMPLES * chan;
+        let avail = (pcm.len() - start).min(OPUS_PACKET_SAMPLES * chan);
+        frame_in[..avail].copy_from_slice(&pcm[start..start + avail]);
+        // Tail packet: zero the unused remainder (the only padding in a GOP).
+        frame_in[avail..].fill(0);
         let n = enc
             .encode(&frame_in, &mut out)
-            .map_err(|e| format!("opus encode frame {i}: {e}"))?;
-        out.truncate(n);
-        let len = n as u16;
-        packet_lens.push(len);
-        raw_packets.extend_from_slice(&out);
+            .map_err(|e| format!("opus encode packet {p}: {e}"))?;
+        packet_lens.push(n as u16);
+        raw_packets.extend_from_slice(&out[..n]);
     }
 
-    if raw_packets.is_empty() {
-        return Ok((GopAudioStream::default(), None));
-    }
     // §R.9: store the concatenated raw packets — no zlib/zstd wrapper.
     Ok((
         GopAudioStream {
@@ -415,34 +437,30 @@ fn encode_gop_opus_raw(
         },
         Some(GopOpusPackets {
             pre_skip,
+            gop_audio_samples: samples as u32,
             packet_lens,
         }),
     ))
 }
 
-/// Encode a single silent minimal Opus packet (for video-only frames)
-/// and append it to `raw_packets`. Returns the packet byte length.
-fn encode_silent_opus_packet(
-    enc: &mut opus::Encoder,
-    channels: u8,
-    raw_packets: &mut Vec<u8>,
-) -> Result<u16, String> {
-    let mut silence = vec![0i16; OPUS_MIN_FRAME_48K * channels as usize];
-    let mut out = vec![0u8; 4000];
-    let n = enc
-        .encode(&mut silence, &mut out)
-        .map_err(|e| format!("opus encode silent frame: {e}"))?;
-    out.truncate(n);
-    let len = n as u16;
-    raw_packets.extend_from_slice(&out);
-    Ok(len)
-}
-
 /// Stateful linear-interpolation resampler for interleaved s16le PCM.
-/// Carries the fractional phase across calls so per-frame processing
-/// keeps the total output count exactly proportional to the input
-/// (no per-frame floor drift) — mirrors the player's device-rate
-/// resampler.
+/// Carries the fractional phase across calls so chunked processing keeps
+/// the total output count exactly proportional to the input (no per-chunk
+/// floor drift) — mirrors the player's device-rate resampler.
+///
+/// **Phase is a pure function of absolute input position**, which is what
+/// makes per-GOP resampling correct *and* parallel-safe. Output sample `j`
+/// is drawn from input position `j·ratio`, so a chunk starting at input
+/// frame `I` begins at output `j0 = ceil(I / ratio)` with phase
+/// `j0·ratio − I`. [`Resampler::at_input_offset`] seeds exactly that, so a
+/// GOP encoded in isolation lands on the same phase a single file-spanning
+/// pass would have produced. Constructing with phase 0 per GOP (as this
+/// did before) reset the fractional phase at every GOP boundary, putting a
+/// phase step there for any non-48 kHz source.
+///
+/// Threading one resampler sequentially across GOPs would have been the
+/// obvious fix and is *not* viable: `write_zmbc_reencode` encodes GOPs in a
+/// worker pool, so there is no sequential thread to carry.
 struct Resampler {
     channels: usize,
     ratio: f64, // src_rate / dst_rate
@@ -450,11 +468,33 @@ struct Resampler {
 }
 
 impl Resampler {
+    #[cfg(test)]
     fn new(src_rate: u32, dst_rate: u32, channels: u8) -> Self {
+        Self::at_input_offset(src_rate, dst_rate, channels, 0)
+    }
+
+    /// Seed the phase for a chunk beginning `input_frames_before` input
+    /// frames (per channel) into the stream. See the type docs.
+    fn at_input_offset(
+        src_rate: u32,
+        dst_rate: u32,
+        channels: u8,
+        input_frames_before: u64,
+    ) -> Self {
+        let ratio = src_rate as f64 / dst_rate as f64;
+        let phase = if input_frames_before == 0 || ratio <= 0.0 {
+            0.0
+        } else {
+            let i = input_frames_before as f64;
+            // First output index at or past this chunk's start, then the
+            // sub-sample remainder within the chunk.
+            let j0 = (i / ratio).ceil();
+            (j0 * ratio - i).max(0.0)
+        };
         Self {
             channels: channels as usize,
-            ratio: src_rate as f64 / dst_rate as f64,
-            phase: 0.0,
+            ratio,
+            phase,
         }
     }
 
@@ -466,19 +506,32 @@ impl Resampler {
         let ch = self.channels;
         let est = src_frames.saturating_mul(ch);
         let mut output = Vec::with_capacity(est);
-        while (self.phase as usize) < src_frames {
-            let floor = self.phase as usize;
-            let frac = self.phase - floor as f64;
+        // Output `j`'s read position is computed as `phase + j·ratio`, not by
+        // accumulating `phase += ratio`. `ratio` is generally not exactly
+        // representable (44100/48000 = 147/160), so accumulation drifts: over
+        // ~48 000 iterations the error grew enough to emit one spurious extra
+        // sample per pass, and the drift differed between one long pass and the
+        // same input processed per GOP — which would have made the phase
+        // seeding in `at_input_offset` unverifiable. A single multiply keeps the
+        // error at one rounding regardless of length.
+        let mut j = 0usize;
+        loop {
+            let pos = self.phase + j as f64 * self.ratio;
+            if pos >= src_frames as f64 {
+                break;
+            }
+            let floor = pos as usize;
+            let frac = pos - floor as f64;
             let ceil = (floor + 1).min(src_frames - 1);
             for c in 0..ch {
                 let a = input[floor * ch + c] as f64;
                 let b = input[ceil * ch + c] as f64;
                 output.push((a + (b - a) * frac).round() as i16);
             }
-            self.phase += self.ratio;
+            j += 1;
         }
-        self.phase -= src_frames as f64;
-        self.phase = self.phase.max(0.0);
+        // Carry the sub-frame remainder into the next chunk.
+        self.phase = (self.phase + j as f64 * self.ratio - src_frames as f64).max(0.0);
         output
     }
 }
@@ -518,4 +571,95 @@ pub(crate) fn probe_flac_streaminfo(flac_slice: &[u8]) -> Option<(u32, u8, u8)> 
         return None;
     }
     Some((sr_hi, ch, bps))
+}
+
+#[cfg(test)]
+mod resampler_tests {
+    use super::{Resampler, OPUS_PACKET_SAMPLES, OPUS_SAMPLE_RATE};
+
+    /// Interleaved stereo ramp, distinct per sample so a phase slip shows up.
+    fn ramp(frames: usize, offset: usize) -> Vec<i16> {
+        (0..frames)
+            .flat_map(|f| {
+                let v = (((offset + f) % 4000) as i16) - 2000;
+                [v, v]
+            })
+            .collect()
+    }
+
+    /// F8: resampling a GOP in isolation must land on the same phase a single
+    /// file-spanning pass would have reached.
+    ///
+    /// This is what makes per-GOP resampling correct despite the encoder's
+    /// worker pool — there is no sequential thread to carry a resampler along,
+    /// so the phase has to be derivable from the GOP's absolute position.
+    /// Before this, every GOP restarted at phase 0, putting a phase
+    /// discontinuity at each boundary for any non-48 kHz source.
+    #[test]
+    fn chunked_resampling_matches_a_single_sequential_pass() {
+        const SRC: u32 = 44_100; // the encoder's extraction rate
+        let total = 44_100usize; // one second of source
+        let chunk = 4_410usize; // ten "GOPs"
+
+        // One pass over the whole stream.
+        let mut whole = Resampler::new(SRC, OPUS_SAMPLE_RATE, 2);
+        let full = whole.process(&ramp(total, 0));
+
+        // Independently seeded per-chunk passes, concatenated.
+        let mut pieced: Vec<i16> = Vec::with_capacity(full.len());
+        let mut consumed = 0usize;
+        while consumed < total {
+            let n = chunk.min(total - consumed);
+            let mut r = Resampler::at_input_offset(SRC, OPUS_SAMPLE_RATE, 2, consumed as u64);
+            pieced.extend(r.process(&ramp(n, consumed)));
+            consumed += n;
+        }
+
+        // Lengths must match EXACTLY: the seeded phase reproduces the
+        // sequential carry, so no chunk gains or loses a sample. (This only
+        // holds because `process` computes positions analytically — with the
+        // old `phase += ratio` accumulation the two diverged by 18 samples.)
+        assert_eq!(
+            pieced.len(),
+            full.len(),
+            "chunked output length must equal the single-pass length"
+        );
+        // And a whole second of 44.1 kHz must yield exactly a second at 48 kHz.
+        assert_eq!(full.len(), OPUS_SAMPLE_RATE as usize * 2);
+
+        // And the samples themselves must track. Interpolation at a chunk's
+        // final sample clamps against the chunk end rather than the true next
+        // input sample, so allow a small deviation there while requiring the
+        // bulk to match exactly.
+        let n = full.len().min(pieced.len());
+        let mismatches = (0..n).filter(|&i| full[i] != pieced[i]).count();
+        assert!(
+            mismatches * 200 < n,
+            "{mismatches} of {n} samples diverged — phase seeding is wrong, \
+             not just a chunk-edge interpolation artifact"
+        );
+    }
+
+    /// A GOP starting at a whole number of output packets keeps phase 0, and
+    /// the seed is always inside one input frame.
+    #[test]
+    fn seeded_phase_stays_within_one_input_frame() {
+        for offset in [0u64, 1, 7, 4409, 44_100, 1_234_567] {
+            let r = Resampler::at_input_offset(44_100, OPUS_SAMPLE_RATE, 2, offset);
+            assert!(
+                r.phase >= 0.0 && r.phase < 1.0,
+                "offset {offset}: phase {} out of range",
+                r.phase
+            );
+        }
+        // Identity ratio: no resampling, phase must be exactly 0.
+        let r = Resampler::at_input_offset(OPUS_SAMPLE_RATE, OPUS_SAMPLE_RATE, 2, 12_345);
+        assert_eq!(r.phase, 0.0);
+    }
+
+    #[test]
+    fn packet_size_is_twenty_milliseconds() {
+        assert_eq!(OPUS_PACKET_SAMPLES, 960);
+        assert_eq!(OPUS_PACKET_SAMPLES * 50, OPUS_SAMPLE_RATE as usize);
+    }
 }

@@ -42,12 +42,15 @@
 //! **43** (time-audio only), **44** (both).
 //!
 //! When the §6.35 block's `gop_audio_codec` is `Opus` (`0x03`), a
-//! [`GopOpusPackets`] table follows it: `u16 LE pre_skip` + one
-//! `u16 LE` raw-packet byte-length per frame (`frame_count` entries).
-//! The GOP's audio payload is then the concatenated raw Opus packets,
-//! one per frame — **no Ogg container, no OpusHead/OpusTags**. The
-//! encoder always emits the §6.35 block (and sets the corresponding
-//! header flags) for Opus files so decoders can locate the table.
+//! [`GopOpusPackets`] table follows it: `u16 LE pre_skip` +
+//! `u32 LE gop_audio_samples` + `u16 LE packet_count` + that many
+//! `u16 LE` packet byte-lengths. The GOP's audio payload is then the
+//! concatenated raw Opus packets — **no Ogg container, no
+//! OpusHead/OpusTags**. Every packet carries a fixed
+//! [`OPUS_PACKET_SAMPLES_48K`] samples (20 ms), independent of the video
+//! framerate; only the GOP's last packet may be padded. The encoder
+//! always emits the §6.35 block (and sets the corresponding header
+//! flags) for Opus files so decoders can locate the table.
 //!
 //! Followed by `gop_video_compressed` bytes (one zlib/zstd stream
 //! spanning the GOP's keyframe + deltas concatenated uncompressed-
@@ -168,7 +171,7 @@ pub struct GopAudioStream {
 
 // ── GopOpusPackets (§6.35 Opus extension) ───────────────────────────────────
 
-/// Per-frame raw Opus packet table (§6.35 Opus extension).
+/// Fixed-duration raw Opus packet table (§6.35 Opus extension).
 ///
 /// Present on a [`GopBlock`] iff its §6.35 [`GopTimeAudio`] block
 /// declares `gop_audio_codec = Opus`. Written immediately after that
@@ -176,22 +179,67 @@ pub struct GopAudioStream {
 ///
 /// | Offset | Size | Field |
 /// |--------|------|-------|
-/// | `0x00` | 2 | `pre_skip` (u16 LE) — Opus encoder delay in samples at the audio sample rate (canonical 48000 Hz); decoders discard this many samples from the first packet's output |
-/// | `0x02` | 2×N | `packet_lens[0..N]` (u16 LE) — one raw Opus packet byte-length per frame, `N = frame_count` |
+/// | `0x00` | 2 | `pre_skip` (u16 LE) — Opus encoder delay in samples at the audio sample rate (canonical 48000 Hz); decoders discard this many samples once from the head of the accumulated stream |
+/// | `0x02` | 4 | `gop_audio_samples` (u32 LE) — samples **per channel** this GOP carries; authoritative for the decoded length |
+/// | `0x06` | 2 | `packet_count` (u16 LE) — number of Opus packets, `N` |
+/// | `0x08` | 2×N | `packet_lens[0..N]` (u16 LE) — one raw Opus packet byte-length each |
 ///
-/// The GOP audio payload (decompressed) is the concatenation of the
-/// `N` raw Opus packets, exactly one per video frame. Packet `i`
-/// carries frame `i`'s audio (padded at encode to a valid Opus frame
-/// duration when the R.8 sample count is not a libopus-supported
-/// size; decoders trim each packet's output to the exact R.8 count).
+/// The GOP audio payload (decompressed) is the concatenation of the `N`
+/// raw Opus packets. Every packet carries [`OPUS_PACKET_SAMPLES_48K`]
+/// samples per channel (20 ms at 48 kHz); only the GOP's final packet
+/// may be zero-padded, to reach a whole packet. Decoders concatenate all
+/// packets, drop `pre_skip` once from the stream head, then truncate to
+/// `gop_audio_samples`.
+///
+/// **Packets are not aligned to video frames.** Per-frame audio
+/// boundaries are recovered from the R.8 floor math
+/// (`crate::cumulative_samples`) over the GOP's continuous PCM, exactly
+/// as they already are for FLAC — packet framing is a codec detail with
+/// no relationship to frame framing.
+///
+/// This replaced a one-packet-per-*video*-frame layout, where each frame's
+/// PCM was zero-padded up to a libopus-legal size. That wasted 17–50 % of
+/// the audio bitrate at the framerates this project actually encodes
+/// (28.6 % at 70.086 fps, 49.8 % at 49.851 fps — only exact divisors of
+/// 48000 escaped). It was measured as *acoustically* transparent, so this
+/// is a compression change, not an audio-quality one; see `OPUS.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GopOpusPackets {
     /// Opus encoder delay (pre-skip) in samples at the audio sample
     /// rate (canonical 48000 Hz). Decoders discard this many samples
-    /// from the first packet's decoded output.
+    /// once from the head of the accumulated decoded stream — never
+    /// per packet, since Opus is stream-delayed.
     pub pre_skip: u16,
-    /// One raw Opus packet byte-length per frame. `len == frame_count`.
+    /// Samples **per channel** this GOP's audio decodes to, after
+    /// pre-skip removal. Authoritative: decoders truncate (or zero-pad)
+    /// to exactly this, so no framerate math is needed to size a GOP.
+    pub gop_audio_samples: u32,
+    /// One raw Opus packet byte-length each. Length is the packet count,
+    /// which is independent of `frame_count`.
     pub packet_lens: Vec<u16>,
+}
+
+/// Samples per channel in every Opus packet: 20 ms at 48 kHz.
+///
+/// One of libopus's legal frame durations, and the standard choice for
+/// streamed Opus. Fixing it decouples packet framing from the video
+/// framerate, so no packet needs interior padding.
+pub const OPUS_PACKET_SAMPLES_48K: usize = 960;
+
+impl GopOpusPackets {
+    /// Fixed-size prefix before `packet_lens`: `pre_skip` + `gop_audio_samples`
+    /// + `packet_count`.
+    pub const HEADER_LEN: usize = 8;
+
+    /// On-wire byte length of the whole table.
+    pub fn wire_len(&self) -> usize {
+        Self::HEADER_LEN + 2 * self.packet_lens.len()
+    }
+
+    /// Number of packets needed to carry `samples` samples per channel.
+    pub fn packets_for_samples(samples: usize) -> usize {
+        samples.div_ceil(OPUS_PACKET_SAMPLES_48K)
+    }
 }
 
 // ── GopTimeAudio (§6.35) ────────────────────────────────────────────────────
@@ -396,9 +444,11 @@ impl GopBlock {
         if let Some(ta) = &self.time_audio {
             ta.write(&mut writer)?;
         }
-        // §6.35 Opus extension: pre_skip + one packet length per frame.
+        // §6.35 Opus extension: pre_skip + sample count + packet table.
         if let Some(op) = &self.opus_packets {
             writer.write_u16::<LittleEndian>(op.pre_skip)?;
+            writer.write_u32::<LittleEndian>(op.gop_audio_samples)?;
+            writer.write_u16::<LittleEndian>(op.packet_lens.len() as u16)?;
             for len in &op.packet_lens {
                 writer.write_u16::<LittleEndian>(*len)?;
             }
@@ -416,10 +466,7 @@ impl GopBlock {
         GOP_LEADIN_SIZE
             + self.gop_pixel_format.map_or(0, |_| 1)
             + self.time_audio.map_or(0, |_| GopTimeAudio::WIRE_LEN)
-            + self
-                .opus_packets
-                .as_ref()
-                .map_or(0, |op| 2 + 2 * op.packet_lens.len())
+            + self.opus_packets.as_ref().map_or(0, |op| op.wire_len())
             + self.video.gop_video_payload.len()
             + self.audio.gop_audio_payload.len()
     }
@@ -506,22 +553,36 @@ pub fn read_gop_block<R: Read + Seek>(
     };
 
     // 2d. §6.35 Opus extension: when the block declares Opus, read the
-    // per-frame raw-packet table (`u16 pre_skip` + `frame_count` ×
-    // `u16` packet lengths). frame_count was read from the lead-in
-    // above, so the table size is fully determined.
+    // packet table (`u16 pre_skip` + `u32 gop_audio_samples` +
+    // `u16 packet_count` + that many `u16` lengths). The count is on the
+    // wire because packet framing is independent of `frame_count` —
+    // packets are a fixed 20 ms each, not one per video frame.
     let opus_packets = match &time_audio {
         Some(ta) if ta.gop_audio_codec == u8::from(crate::AudioCodec::Opus) => {
-            let mut hdr = [0u8; 2];
+            let mut hdr = [0u8; GopOpusPackets::HEADER_LEN];
             reader.read_exact(&mut hdr)?;
-            let pre_skip = u16::from_le_bytes(hdr);
-            let mut lens = Vec::with_capacity(frame_count_u16 as usize);
+            let pre_skip = u16::from_le_bytes([hdr[0], hdr[1]]);
+            let gop_audio_samples = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
+            let packet_count = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+            // Bound the table against the declared sample count before
+            // allocating: a corrupt count must not drive a large reserve.
+            let expected = GopOpusPackets::packets_for_samples(gop_audio_samples as usize);
+            if packet_count != expected {
+                return Err(ZmbzError::GopOpusPacketCountMismatch {
+                    gop_audio_samples,
+                    declared: packet_count as u32,
+                    expected: expected as u32,
+                });
+            }
+            let mut lens = Vec::with_capacity(packet_count);
             let mut lbuf = [0u8; 2];
-            for _ in 0..frame_count_u16 {
+            for _ in 0..packet_count {
                 reader.read_exact(&mut lbuf)?;
                 lens.push(u16::from_le_bytes(lbuf));
             }
             Some(GopOpusPackets {
                 pre_skip,
+                gop_audio_samples,
                 packet_lens: lens,
             })
         }
@@ -880,17 +941,27 @@ mod tests {
     #[test]
     fn gop_block_round_trips_with_opus_packets_table() {
         // §6.35 Opus extension: a time-audio block declaring codec Opus
-        // must carry pre_skip + one u16 packet length per frame, and
-        // read_gop_block must round-trip them (with expect_time_audio).
+        // must carry pre_skip + gop_audio_samples + packet_count + that
+        // many lengths, and read_gop_block must round-trip them.
+        //
+        // Note the packet count is deliberately unrelated to frame_count:
+        // packets are a fixed 20 ms, so 2500 samples needs 3 of them
+        // whatever the framerate. That decoupling is the point of the
+        // layout — see GopOpusPackets.
         let (video, k) = build_synthetic_gop_video();
         let mut ta = sample_time_audio();
         ta.gop_audio_codec = u8::from(crate::AudioCodec::Opus);
         ta.gop_audio_sample_rate = 48_000;
         let opus = GopOpusPackets {
             pre_skip: 312,
+            gop_audio_samples: 2500,
             packet_lens: vec![123, 45, 67],
         };
-        assert_eq!(opus.packet_lens.len(), k as usize, "lens per frame");
+        assert_eq!(
+            opus.packet_lens.len(),
+            GopOpusPackets::packets_for_samples(2500),
+            "2500 samples span ceil(2500/960) = 3 packets"
+        );
         let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF)
             .with_time_audio(Some(ta))
             .with_opus_packets(Some(opus.clone()));
@@ -898,12 +969,12 @@ mod tests {
         let mut buf = Vec::new();
         block.write(&mut buf).unwrap();
         assert_eq!(buf.len(), block.on_wire_len());
-        // 28 lead-in + 15 time-audio + (2 pre_skip + 2×3 lens):
+        // 28 lead-in + 15 time-audio + (8-byte table header + 2×3 lens):
         assert_eq!(
             buf.len(),
             GOP_LEADIN_SIZE
                 + GopTimeAudio::WIRE_LEN
-                + 2
+                + GopOpusPackets::HEADER_LEN
                 + 2 * opus.packet_lens.len()
                 + block.video.gop_video_payload.len()
         );
@@ -913,6 +984,35 @@ mod tests {
             .expect("non-empty");
         assert_eq!(parsed.time_audio, Some(ta));
         assert_eq!(parsed.opus_packets, Some(opus));
+    }
+
+    #[test]
+    fn gop_block_rejects_opus_packet_count_that_contradicts_sample_count() {
+        // A corrupt packet_count must be caught before the length array is
+        // allocated: the count is fully determined by gop_audio_samples.
+        let (video, k) = build_synthetic_gop_video();
+        let mut ta = sample_time_audio();
+        ta.gop_audio_codec = u8::from(crate::AudioCodec::Opus);
+        ta.gop_audio_sample_rate = 48_000;
+        let block = GopBlock::with_audio(k, video, GopAudioStream::default(), 8, 8, 0xFF)
+            .with_time_audio(Some(ta))
+            .with_opus_packets(Some(GopOpusPackets {
+                pre_skip: 312,
+                gop_audio_samples: 2500,
+                packet_lens: vec![123, 45, 67],
+            }));
+        let mut buf = Vec::new();
+        block.write(&mut buf).unwrap();
+        // Corrupt packet_count in place (the u16 at table offset 0x06).
+        let count_at = GOP_LEADIN_SIZE + GopTimeAudio::WIRE_LEN + 6;
+        buf[count_at] = 0xFF;
+        buf[count_at + 1] = 0x00;
+        let err = read_gop_block(Cursor::new(&buf), 0, false, true)
+            .expect_err("contradictory packet count must be rejected");
+        assert!(
+            matches!(err, ZmbzError::GopOpusPacketCountMismatch { .. }),
+            "got {err:?}"
+        );
     }
 
     #[test]

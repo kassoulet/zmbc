@@ -97,6 +97,16 @@ pub enum ZmbzError {
         keyframe_decompressed: u32,
         gop_video_uncompressed: u32,
     },
+    /// The §6.35 Opus packet table's `packet_count` disagrees with the
+    /// count implied by `gop_audio_samples`. Packets are a fixed 20 ms
+    /// each, so the count is fully determined by the sample count —
+    /// a mismatch means a corrupt or hand-built table, and is rejected
+    /// before the length array is allocated.
+    GopOpusPacketCountMismatch {
+        gop_audio_samples: u32,
+        declared: u32,
+        expected: u32,
+    },
 
     // ── Container block evolution ────────────────────────────────────
     /// The stream contained a [`crate::ContainerBlock`] variant that
@@ -237,6 +247,14 @@ impl std::fmt::Display for ZmbzError {
                 f,
                 "GOP inner byte range invalid: keyframe_decompressed={keyframe_decompressed} > gop_video_uncompressed={gop_video_uncompressed}"
             ),
+            Self::GopOpusPacketCountMismatch {
+                gop_audio_samples,
+                declared,
+                expected,
+            } => write!(
+                f,
+                "GOP Opus packet table declares {declared} packets but {gop_audio_samples} samples need {expected}"
+            ),
 
             // ── Container evolution ──
             Self::UnknownContainerVariant(byte) => write!(
@@ -362,6 +380,11 @@ mod tests {
             ZmbzError::GopInnerByteRangeInvalid {
                 keyframe_decompressed: 8000,
                 gop_video_uncompressed: 1000,
+            },
+            ZmbzError::GopOpusPacketCountMismatch {
+                gop_audio_samples: 4800,
+                declared: 3,
+                expected: 5,
             },
             ZmbzError::UnknownContainerVariant(0x08),
             // Metadata

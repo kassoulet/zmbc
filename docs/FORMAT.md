@@ -533,58 +533,75 @@ audio_sample_rate / audio_bits_per_sample = 0 — readers treat empty
 audio fields uniformly via `InvalidAudioParams` rejection at open time
 (`zmbc-core/src/header.rs::ZmbcHeader::read`).
 
-### Audio-Slice Semantics (Opus — Raw §6.35 Packets, Per-GOP)
+### Audio-Slice Semantics (Opus — Fixed-Duration §6.35 Packets, Per-GOP)
 
-When the header's `AudioCodec = Opus` (`0x03`), `gop_audio_payload` is
-`frame_count` raw Opus packets back-to-back (one per video frame) — no
-Ogg container, no OpusHead / OpusTags pages, and (modern encoders with
-`FLAG_AUDIO_PAYLOAD_RAW` set) no zlib/zstd wrapper. Legacy files (flag
-clear) wrap the packet stream in one zlib/zstd stream; readers sniff the
-magic and decompress only when needed. A **packet table**
-(`GopOpusPackets` on the `GopBlock`, §6.35) carries the sync metadata:
+When the header's `AudioCodec = Opus` (`0x03`), `gop_audio_payload` is the
+GOP's raw Opus packets back-to-back — no Ogg container, no OpusHead /
+OpusTags pages, and (with `FLAG_AUDIO_PAYLOAD_RAW` set) no zlib/zstd
+wrapper. Legacy files with the flag clear wrap the packet stream in one
+zlib/zstd stream; readers sniff the magic and decompress only when needed.
+A **packet table** (`GopOpusPackets` on the `GopBlock`, §6.35) carries the
+sync metadata:
 
 | Field | Type | Notes |
 |---|---|---|
 | `pre_skip` | `u16` LE | Opus encoder lookahead / delay in samples at the audio sample rate (canonical 48000 Hz). |
-| `packet_lens[f]` | `u16` LE × `frame_count` | Byte length of frame `f`'s packet; the decompressed payload is exactly `Σ packet_lens[f]` bytes. |
+| `gop_audio_samples` | `u32` LE | Samples **per channel** this GOP carries. Authoritative for the decoded length. |
+| `packet_count` | `u16` LE | Number of packets, `N`. Always `ceil(gop_audio_samples / 960)`; readers reject a table that disagrees. |
+| `packet_lens[i]` | `u16` LE × `N` | Byte length of packet `i`; the decompressed payload is exactly `Σ packet_lens[i]` bytes. |
 
-**Writer contract.** The encoder uses **one persistent `opus::Encoder`
-per GOP** (`encode_gop_opus_raw`): each video frame's PCM is resampled
-to 48 kHz, zero-padded to the next valid Opus frame duration (one of
-120 / 240 / 480 / 960 / 1920 / 2880 / 5760 samples), and encoded into
-one packet. Video-only frames (no audio samples) still produce a
-minimal silent packet so the one-packet-per-frame contract holds.
-`pre_skip` is the encoder's `get_lookahead()` (312 samples at 48 kHz
-with default settings).
+**Packets are a fixed 960 samples (20 ms at 48 kHz) and are NOT aligned to
+video frames.** Only the GOP's final packet is zero-padded, to round the
+tail up to a whole packet. `packet_count` is therefore independent of
+`frame_count`.
+
+**Writer contract.** The encoder concatenates the GOP's PCM, resamples it to
+48 kHz seeded from the GOP's absolute position (so a GOP encoded on any
+worker matches a single file-spanning pass), pads or truncates it to the
+GOP's exact R.8 frame span, then encodes `ceil(span / 960)` packets with
+**one persistent `opus::Encoder` per GOP**. Padding to the frame span is
+mandatory: a source whose audio is shorter than its video (trailing
+video-only frames are common) must still fill its slot on the playback
+timeline, or the next GOP starts late. `pre_skip` is the encoder's
+`get_lookahead()` (312 samples at 48 kHz with default settings).
 
 **Decoder contract — sample-accurate A/V sync.** Opus is
 **stream-delayed**: the concatenated decoded output starts with the
-`pre_skip` encoder delay, and per-frame content bleeds across packet
-boundaries. Decoders MUST:
+`pre_skip` encoder delay and content bleeds across packet boundaries.
+Decoders MUST:
 
 1. Decode **all** packets of the GOP with one persistent decoder into a
-   single interleaved stream, recording each packet's decoded sample
-   count.
-2. Drop `pre_skip` samples **once** from the stream head — NOT per
-   packet. Per-packet trimming misaligns every frame after the first by
-   the inter-frame padding, leaving periodic silent holes.
-3. Carve each frame's exact R.8 sample count
-   (`floor((n+1)·R) − floor(n·R)` at the GOP's absolute start frame,
-   `R = audio_sample_rate × denominator / numerator`) out of the stream,
-   advancing the read offset by each packet's **actual decoded length**
-   so inter-frame padding (e.g. 960 − 800) is skipped. Frames shorter
-   than their R.8 count (short GOP tail) are zero-padded to it.
+   single interleaved stream.
+2. Drop `pre_skip` samples **once** from the stream head — NOT per packet.
+   Per-packet trimming misaligns everything after the first packet.
+3. Truncate (or zero-pad) to `gop_audio_samples`. No framerate math is
+   needed to size a GOP; the file states its length.
+
+Per-frame audio boundaries are **not** recovered by the decoder. They are
+R.8 floor math (`floor((n+1)·R) − floor(n·R)` at the GOP's absolute start
+frame, `R = audio_sample_rate × denominator / numerator`) applied to the
+GOP's continuous PCM — exactly the treatment FLAC gets. Packet framing
+carries no frame-boundary information.
+
+`R` uses the **header** framerate. A per-GOP §6.35 `gop_framerate_*` that
+disagrees is rejected: the playback timeline is header-defined, so sizing a
+GOP from a different rate would leave a hole or overlap at its boundary.
+Both encoder paths write `gop_framerate_* = header.framerate.*` verbatim, so
+a disagreement cannot be produced by this encoder.
 
 This decode model is implemented in `zmbc-decoder-wasm`
-(`decode_raw_opus_pcm`, f32) and `zmbc-player` (`decode_raw_opus`, i16),
-with a mirror in `zmbc-encoder`'s `e2e_opus_audio_pipeline.rs`.
+(`decode_opus_gop_pcm`, f32) and `zmbc-player` (`decode_raw_opus`, i16),
+with a deliberately independent mirror in `zmbc-encoder`'s
+`e2e_opus_audio_pipeline.rs`.
 
-**Legacy Ogg Opus (files encoded before the raw-packet switch).** Such
-files carry one per-GOP Ogg Opus stream instead;
-`decode_opus_gop_pcm` dispatches on the presence of the `GopOpusPackets`
-table. The legacy Ogg path keeps its historical per-packet pre_skip
-handling and GOP-level trimming — retained for backwards compatibility
-only.
+**Retired: one packet per video frame.** Earlier files padded *each video
+frame's* PCM up to a libopus-legal duration and emitted one packet per
+frame. Only exact divisors of 48000 escaped padding, so at real capture
+framerates 17–50 % of every packet was zeros (28.6 % at 70.086 fps, 49.8 %
+at 49.851 fps). That layout and the older per-GOP Ogg Opus layout
+are both **no longer readable** — `.zmbc` files carrying Opus from before
+this change must be re-encoded. The padding was measured as acoustically
+transparent, so this change is purely about bitrate; see `OPUS.md`.
 
 **Pure-Rust decode dependency.** `zmbc-decoder-wasm` decodes via the
 pure-Rust `opus-decoder` crate, vendored at `vendor/opus-decoder`
