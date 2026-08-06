@@ -62,6 +62,16 @@ export interface GopStatsResult {
   totalGops: number;
   totalFrames: number;
   totalSize: number;
+  /**
+   * How many of `gops` had their 28-byte lead-in inside the supplied buffer.
+   *
+   * The ZIDX at the file's head describes every GOP, but a GOP's lead-in lives
+   * with the GOP itself, spread through the file. Callers that pass only a head
+   * slice (see [`parseGopStats`]) therefore get authoritative sizes and counts
+   * for all GOPs but per-GOP dimensions/format only for the first
+   * `leadinsRead`; the rest inherit the header's values.
+   */
+  leadinsRead: number;
 }
 
 // ── Pixel format labels ─────────────────────────────────────────────────────
@@ -83,31 +93,31 @@ export function pixelFormatLabel(b: number): string {
 /**
  * Extract per-GOP statistics from a .zmbc byte buffer.
  *
- * Walks the ZIDX chunk at end-of-file to get per-GOP compressed sizes,
- * then walks each GOP chunk's 28-byte lead-in (plus optional 
- * pixel format byte and §6.35 time-audio block) to extract per-GOP
- * configuration.
+ * Reads the §E.7 at-start ZIDX chunk for per-GOP compressed sizes and frame
+ * counts, then walks each GOP chunk's 28-byte lead-in (plus optional 
+ * pixel format byte and §6.35 time-audio block) for per-GOP configuration.
+ *
+ * **`bytes` may be only the head of the file.** Everything authoritative —
+ * the header and the complete ZIDX — lives at the front, so a few MB of prefix
+ * is enough to report every GOP's size and frame count. Pass the real
+ * `fileSize` in that case: `totalSize` reports it, and `leadinsRead` says how
+ * many GOPs got their per-GOP lead-in detail (the rest inherit the header's
+ * dimensions and format). This is what lets the upload page inspect a
+ * multi-gigabyte file without reading it into memory.
  */
-export function parseGopStats(bytes: Uint8Array): GopStatsResult | null {
+export function parseGopStats(bytes: Uint8Array, fileSize?: number): GopStatsResult | null {
   if (bytes.length < 12 + 32) return null;
 
   // 1. Parse header (36-byte chunk envelope: 4B fourcc + 4B len + 4B CRC + 32B content).
   const header = parseHeaderFromBytes(bytes);
   if (!header) return null;
 
-  // §E.7: the ZIDX chunk always sits right after the ZMBC header (before
-  // any GOP).
-
-  // 2. Find the first GOP chunk (scan forward from after the header chunk —
-  //    the §E.7 ZIDX chunk may sit before it).
-  const firstGopOffset = findFirstGop(bytes);
-  if (firstGopOffset === null) return null;
-
   const hasPerGopPf = (header.flags & FLAG_PER_GOP_PIXEL_FORMAT) !== 0;
   const hasPerGopTimeAudio = (header.flags & FLAG_PER_GOP_FRAMERATE) !== 0
                           || (header.flags & FLAG_PER_GOP_AUDIO) !== 0;
 
-  // 3. Find and parse the ZIDX chunk (at-start only).
+  // 2. Find and parse the ZIDX chunk. §E.7: it sits right after the ZMBC
+  //    header, before any GOP — so it is present in a head slice.
   const zidx = findZidx(bytes);
   if (!zidx) return null;
 
@@ -127,18 +137,51 @@ export function parseGopStats(bytes: Uint8Array): GopStatsResult | null {
     );
     gopFrameCounts.push(bytes[off + 4]);
   }
-  if (entryCount === 0) return { gops: [], header, totalGops: 0, totalFrames: 0, totalSize: bytes.length };
+  const reportedSize = fileSize ?? bytes.length;
+  if (entryCount === 0) {
+    return { gops: [], header, totalGops: 0, totalFrames: 0, totalSize: reportedSize, leadinsRead: 0 };
+  }
 
-  // 4. Walk each GOP chunk to extract lead-in metadata.
+  // 3. Locate the first GOP chunk, which anchors the per-GOP offsets the ZIDX
+  //    sizes accumulate from. Only needed once the index says GOPs exist.
+  const firstGopOffset = findFirstGop(bytes);
+  if (firstGopOffset === null) return null;
+
+  // 4. Walk each GOP chunk to extract lead-in metadata. A GOP's lead-in sits
+  //    with the GOP, so it is only available for GOPs inside `bytes` — which
+  //    is the whole file for a full buffer and the first few for a head slice.
+  //    GOPs past the end still get their ZIDX size/frame count, and inherit the
+  //    header's dimensions and format (`pixelFormat: null` = inherit, exactly
+  //    as a file without per-GOP formats reports).
   const gops: GopStat[] = [];
   let cumulativeOffset = firstGopOffset;
+  let leadinsRead = 0;
 
   for (let i = 0; i < gopSizes.length; i++) {
     const chunkStart = cumulativeOffset;
     const chunkSize = gopSizes[i];
     const contentStart = chunkStart + CHUNK_HEADER_SIZE;
 
-    if (contentStart + GOP_LEADIN_SIZE > bytes.length) break;
+    if (contentStart + GOP_LEADIN_SIZE > bytes.length) {
+      gops.push({
+        index: i,
+        offset: chunkStart,
+        chunkSize,
+        frameCount: gopFrameCounts[i],
+        width: header.width,
+        height: header.height,
+        par: 0xff,
+        pixelFormat: null,
+        framerateNum: null,
+        framerateDen: null,
+        audioCodec: null,
+        audioChannels: null,
+        audioSampleRate: null,
+      });
+      cumulativeOffset += chunkSize;
+      continue;
+    }
+    leadinsRead++;
 
     // Parse 28-byte lead-in.
     // Offset 0x01: frame count is at bytes 13-14 (0x0D from lead-in start).
@@ -194,16 +237,34 @@ export function parseGopStats(bytes: Uint8Array): GopStatsResult | null {
     cumulativeOffset += chunkSize;
   }
 
+  // Totals come from the head, never from how far the lead-in walk got: the
+  // ZIDX entry count covers every GOP, and the header's frame_count is the
+  // file's authoritative total. Deriving them from `gops` would silently
+  // under-report on a head slice (and on a truncated file).
+  const zidxFrames = gopFrameCounts.reduce((sum, n) => sum + n, 0);
   return {
     gops,
     header,
-    totalGops: gops.length,
-    totalFrames: gops.reduce((sum, g) => sum + g.frameCount, 0),
-    totalSize: bytes.length,
+    totalGops: entryCount,
+    totalFrames: header.frame_count || zidxFrames,
+    totalSize: reportedSize,
+    leadinsRead,
   };
 }
 
 // ── Internal helpers ────────────────────────────────────────────────────────
+
+/**
+ * Parse a `.zmbc` header from the first 44 bytes of a file.
+ *
+ * Pure TypeScript, so callers that only want the header do not have to
+ * instantiate the wasm decoder — which copies the entire file into wasm linear
+ * memory and is therefore unusable for large files. Returns `null` when the
+ * buffer is too short, the `ZMBC` magic is missing, or the version is unknown.
+ */
+export function parseZmbcHeader(bytes: Uint8Array): HeaderInfo | null {
+  return parseHeaderFromBytes(bytes);
+}
 
 function parseHeaderFromBytes(bytes: Uint8Array): HeaderInfo | null {
   if (bytes.length < 4) return null;
