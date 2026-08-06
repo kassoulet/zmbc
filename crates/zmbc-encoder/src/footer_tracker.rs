@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 
 use crc32c::crc32c_append;
-use zmbc_core::chunk::{compute_chunk_crc, write_chunk, ChunkHeader, CHUNK_HEADER_SIZE};
+use zmbc_core::chunk::{compute_chunk_crc, ChunkHeader, CHUNK_HEADER_SIZE};
 use zmbc_core::{GopBlock, IndexEntry, ZIDX_AT_START_COUNT_SIZE};
 
 // ── Frame-count reconciliation (R.11) ────────────────────────────────────
@@ -353,7 +353,6 @@ impl FooterIndexTracker {
         let gap = reserved_len.saturating_sub(actual_len);
         if gap > 0 {
             let src = self.zidx_content_offset + reserved_len as u64;
-            let dst = self.zidx_content_offset + actual_len as u64;
             let mut io = OpenOptions::new()
                 .read(true)
                 .write(true)
