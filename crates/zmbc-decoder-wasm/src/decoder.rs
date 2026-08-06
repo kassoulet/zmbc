@@ -20,21 +20,15 @@ use zmbc_core::{
 /// Opus is encoded at the canonical 48 kHz rate by the native encoder.
 const OPUS_PCM_SAMPLE_RATE: u32 = 48_000;
 
-/// Return the exact number of audio samples for a GOP, accounting for its
-/// absolute position in a possibly fractional-rate video timeline.
+/// Exact audio sample count for a GOP at its absolute timeline position.
+/// Thin alias over the shared implementation — see `zmbc_core::opus`.
 fn gop_audio_sample_count(
     gop_start_frame: u32,
     frame_count: u16,
     framerate: zmbc_core::Framerate,
     sample_rate: u32,
 ) -> usize {
-    let start = zmbc_core::cumulative_samples(gop_start_frame as usize, framerate, sample_rate);
-    let end = zmbc_core::cumulative_samples(
-        gop_start_frame as usize + frame_count as usize,
-        framerate,
-        sample_rate,
-    );
-    end.saturating_sub(start)
+    zmbc_core::gop_sample_span(gop_start_frame as u64, frame_count, framerate, sample_rate)
 }
 
 /// Per-GOP Opus parameters, validated against the header.
@@ -128,21 +122,13 @@ fn decode_opus_gop_checked(
         .opus_packets
         .as_ref()
         .ok_or_else(|| "Opus GOP is missing its §6.35 packet table".to_string())?;
-    let expected = gop_audio_sample_count(
-        gop_start_frame,
+    zmbc_core::check_gop_sample_count(
+        table,
+        gop_start_frame as u64,
         g.frame_count,
         params.framerate,
         params.sample_rate,
-    );
-    if table.gop_audio_samples as usize != expected {
-        return Err(format!(
-            "GOP audio sample count {} disagrees with the R.8 expectation {expected} for \
-             frames {}..{}",
-            table.gop_audio_samples,
-            gop_start_frame,
-            gop_start_frame as usize + g.frame_count as usize
-        ));
-    }
+    )?;
     decode_opus_gop_pcm(payload, table, params.channels)
 }
 
@@ -173,15 +159,11 @@ fn decode_opus_gop_pcm(
         return Err(format!("unsupported Opus channel count: {channels}"));
     }
     let chan = channels as usize;
-    let expected_packets =
-        zmbc_core::GopOpusPackets::packets_for_samples(table.gop_audio_samples as usize);
-    if table.packet_lens.len() != expected_packets {
-        return Err(format!(
-            "Opus packet table: {} packets for {} samples (expected {expected_packets})",
-            table.packet_lens.len(),
-            table.gop_audio_samples
-        ));
-    }
+    // Table validation and the trim arithmetic are shared with the desktop
+    // decoder (`zmbc_core::opus`); only the codec call below differs, because
+    // this build cannot link libopus.
+    let packets = zmbc_core::split_opus_packets(payload, table)?;
+    let trim = zmbc_core::opus_trim(table, chan);
 
     let mut decoder =
         OpusDecoder::new(OPUS_PCM_SAMPLE_RATE, chan).map_err(|e| format!("decoder init: {e}"))?;
@@ -189,35 +171,15 @@ fn decode_opus_gop_pcm(
     let mut stream: Vec<f32> =
         Vec::with_capacity((table.gop_audio_samples as usize + table.pre_skip as usize) * chan);
 
-    let mut pos = 0usize;
-    for (i, &len) in table.packet_lens.iter().enumerate() {
-        let end = pos + len as usize;
-        if end > payload.len() {
-            return Err(format!(
-                "Opus packet table overruns payload at packet {i} ({end} > {})",
-                payload.len()
-            ));
-        }
-        let packet = &payload[pos..end];
-        pos = end;
-        if packet.is_empty() {
-            return Err(format!("Opus packet table: zero-length packet at {i}"));
-        }
+    for (i, packet) in packets.iter().enumerate() {
         let decoded = decoder
             .decode_float(packet, &mut scratch, false)
             .map_err(|e| format!("packet {i}: {e}"))?;
         stream.extend_from_slice(&scratch[..decoded * chan]);
     }
-    if pos != payload.len() {
-        return Err(format!(
-            "Opus packet table under-reads payload: {pos} of {} bytes",
-            payload.len()
-        ));
-    }
 
     // Drop the encoder lookahead once from the stream head.
-    let drop = (table.pre_skip as usize * chan).min(stream.len());
-    let body = &stream[drop..];
+    let body = &stream[trim.drop.min(stream.len())..];
 
     // The table's sample count is authoritative: truncate a padded tail, or
     // pad with silence if the stream came up short (a truncated final packet).
@@ -228,7 +190,7 @@ fn decode_opus_gop_pcm(
     // on the main thread (~1.9 M iterations for a 20 s stereo GOP) at the exact
     // moment the audio had to start, adding directly to `lateBy`. De-interleaving
     // here costs the same work in wasm, off the critical path.
-    let frames = table.gop_audio_samples as usize;
+    let frames = trim.want / chan;
     let mut out = vec![0u8; frames * chan * std::mem::size_of::<f32>()];
     for c in 0..chan {
         let plane = c * frames;

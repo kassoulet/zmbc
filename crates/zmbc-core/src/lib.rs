@@ -25,6 +25,7 @@ pub mod footer;
 pub mod gop_block;
 pub mod header;
 pub mod metadata;
+pub mod opus;
 pub mod reader;
 pub mod seekable;
 
@@ -57,6 +58,7 @@ pub use metadata::{
     read_metadata, write_metadata, Metadata, TAG_AUTHOR, TAG_DATE, TAG_DESCRIPTION, TAG_TAGS,
     TAG_THUMBNAIL, TAG_TITLE,
 };
+pub use opus::{check_gop_sample_count, gop_sample_span, opus_trim, split_opus_packets, OpusTrim};
 pub use reader::ZmbcReader;
 pub use seekable::SeekableZmbcReader;
 

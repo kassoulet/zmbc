@@ -805,14 +805,11 @@ fn decode_raw_opus(
         OpusChannels::Mono => 1usize,
         OpusChannels::Stereo => 2usize,
     };
-    let expected = zmbc_core::GopOpusPackets::packets_for_samples(table.gop_audio_samples as usize);
-    if table.packet_lens.len() != expected {
-        return Err(format!(
-            "Opus packet table: {} packets for {} samples (expected {expected})",
-            table.packet_lens.len(),
-            table.gop_audio_samples
-        ));
-    }
+    // Table validation and the trim arithmetic are shared with the browser
+    // decoder (`zmbc_core::opus`); only the codec call below differs, because
+    // that build cannot link libopus.
+    let packets = zmbc_core::split_opus_packets(payload, table)?;
+    let trim = zmbc_core::opus_trim(table, chan);
 
     let mut dec =
         OpusDecoder::new(OPUS_DECODE_RATE, ch).map_err(|e| format!("opus decoder init: {e}"))?;
@@ -821,38 +818,17 @@ fn decode_raw_opus(
     let mut stream: Vec<i16> =
         Vec::with_capacity((table.gop_audio_samples as usize + table.pre_skip as usize) * chan);
 
-    let mut pos = 0usize;
-    for (i, &len) in table.packet_lens.iter().enumerate() {
-        let end = pos + len as usize;
-        if end > payload.len() {
-            return Err(format!(
-                "Opus packet table overruns payload at packet {i} ({end} > {})",
-                payload.len()
-            ));
-        }
-        let packet = &payload[pos..end];
-        pos = end;
-        if packet.is_empty() {
-            return Err(format!("Opus packet table: zero-length packet at {i}"));
-        }
+    for (i, packet) in packets.iter().enumerate() {
         let decoded = dec
             .decode(packet, &mut scratch, false)
             .map_err(|e| format!("opus decode packet {i}: {e}"))?;
         stream.extend_from_slice(&scratch[..decoded * chan]);
     }
-    if pos != payload.len() {
-        return Err(format!(
-            "Opus packet table under-reads payload: {pos} of {} bytes",
-            payload.len()
-        ));
-    }
 
-    // Drop the encoder lookahead once from the stream head.
-    let drop = (table.pre_skip as usize * chan).min(stream.len());
-    stream.drain(..drop);
-    // The table's count is authoritative: truncate padding, pad a short tail.
-    let want = table.gop_audio_samples as usize * chan;
-    stream.resize(want, 0);
+    // Drop the encoder lookahead once from the stream head, then let the
+    // table's count decide the length: truncate padding, pad a short tail.
+    stream.drain(..trim.drop.min(stream.len()));
+    stream.resize(trim.want, 0);
     if verbose {
         eprintln!(
             "[audio] Opus GOP: {} packets -> {} samples/ch",

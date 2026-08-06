@@ -374,23 +374,6 @@ impl<R: Read + Seek> SeekableZmbcReader<R> {
         }
         Ok(stats)
     }
-
-    /// Cumulative PCM-sample offsets at each GOP boundary.
-    pub fn gop_pcm_offsets(&mut self) -> Result<Vec<u64>, ZmbzError> {
-        let stats = self.gop_stats()?;
-        let mut offsets = Vec::with_capacity(stats.len() + 1);
-        let mut cum: u64 = 0;
-        offsets.push(0);
-        for s in &stats {
-            let num = s.gop_framerate_num.max(1) as u128;
-            cum += ((s.frame_count as u128
-                * s.gop_audio_sample_rate as u128
-                * s.gop_framerate_den as u128)
-                / num) as u64;
-            offsets.push(cum);
-        }
-        Ok(offsets)
-    }
 }
 
 #[cfg(test)]
