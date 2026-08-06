@@ -7,7 +7,8 @@
  *   - Load a .zmbc file + existing .meta.json sidecar
  *   - Edit title, description, group, platform, type, release details, popularity
  *   - Pouët API search widget (find and apply production metadata)
- *   - Thumbnail selector using the WASM decoder (16 evenly-spaced frames)
+ *   - Thumbnail selector: pick one GOP (a thumbgrid cell) — the preview
+ *     shows the GOP's keyframe, exactly the image the browse card shows
  *   - Download updated .meta.json sidecar
  *   - (Future: POST to media server to persist the sidecar)
  *
@@ -22,6 +23,10 @@ import { navigate } from "./router";
 import { autoLoginStudioEditor, configuredStudioEditor, isMockAuthEnabled, requireAuth } from "./auth";
 import { uploadEndpoint } from "./media-base";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
+import {
+  loadServerThumbgrid,
+  type ThumbnailGrid,
+} from "zmbc-web-player-shared/thumbnail-grid";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -45,6 +50,10 @@ interface VideoMeta {
   thumbnail?: string;
   /** Keyframe index used for thumbnail (optional, for regeneration). */
   thumbnail_keyframe?: number;
+  /** GOP (thumbgrid cell) used for the thumbnail — the selector now picks
+   *  a GOP, not an exact frame; `thumbnail_keyframe` is kept in sync with
+   *  the GOP's first frame for older consumers. */
+  thumbnail_gop?: number;
   /** Visibility: "public" (default), "private", or "unlisted". */
   visibility?: "public" | "private" | "unlisted";
   /** Pouët ID for provenance. */
@@ -64,7 +73,13 @@ interface StudioState {
   decoder: Decoder | null;
   originalMeta: VideoMeta | null;   // as loaded from .meta.json
   meta: VideoMeta | null;           // current edited values
+  /** Selected GOP (thumbgrid cell). Derives the thumbnail frame. */
+  selectedThumbnailGop: number | null;
+  /** Frame index of the selected GOP's keyframe (kept in sync with
+   *  `selectedThumbnailGop` so legacy consumers stay correct). */
   selectedThumbnailFrame: number | null;
+  /** Current GOP shown in the live preview canvas. */
+  previewGop: number;
   /** Current frame displayed in the live preview canvas. */
   previewFrame: number;
   /** Shared Pouët search instance. */
@@ -79,12 +94,96 @@ let state: StudioState = {
   decoder: null,
   originalMeta: null,
   meta: null,
+  selectedThumbnailGop: null,
   selectedThumbnailFrame: null,
+  previewGop: 0,
   previewFrame: 0,
   pouet: new PouetSearch(applyPouetCandidate),
   saving: false,
   saved: false,
 };
+
+// ── GOP layout (thumbgrid geometry) ────────────────────────────────────
+
+/** Per-GOP layout of the source, derived from the ZIDX index / header.
+ *  The thumbgrid has exactly one cell per GOP, so selecting a GOP is
+ *  selecting a thumbgrid cell. */
+interface GopLayout {
+  gopCount: number;
+  /** Frames in each GOP (real ZIDX counts, or even distribution). */
+  counts: number[];
+  /** Absolute first-frame index of each GOP (its keyframe). */
+  startFrames: number[];
+}
+
+/** Current GOP layout, computed once the decoder is loaded. */
+let _gopLayout: GopLayout | null = null;
+
+/** Loaded server thumbgrid (optional grid-strip picker). */
+let _thumbGrid: ThumbnailGrid | null = null;
+
+/**
+ * Compute the per-GOP layout from the decoder's ZIDX index (most faithful:
+ * real per-GOP frame counts) with the header's `gop_count` as the count
+ * fallback, then even distribution of `frameCount` as a last resort.
+ */
+function computeGopLayout(
+  decoder: Decoder,
+  header: HeaderInfo,
+  frameCount: number,
+): GopLayout {
+  const idxCounts = decoder.footerIndex.map((e) => e.frame_count ?? 0);
+  const allKnown =
+    idxCounts.length > 0 && idxCounts.every((c) => c > 0);
+  // The ZIDX index is authoritative: it enumerates exactly the GOPs on
+  // disk. The header's `gop_count` is only a back-patched copy and can be
+  // bogus on legacy flat files (the 3 reserved bytes pre-date the field),
+  // so it is a fallback — and must at least be sane (a GOP cannot hold
+  // zero frames, so gop_count > frameCount is impossible).
+  let gopCount: number;
+  if (idxCounts.length > 0) {
+    gopCount = idxCounts.length;
+  } else {
+    const hc = header.gop_count;
+    gopCount = hc > 0 && hc <= frameCount ? hc : 0;
+  }
+  let counts: number[];
+  if (allKnown && idxCounts.reduce((a, b) => a + b, 0) === frameCount) {
+    counts = idxCounts;
+  } else {
+    if (gopCount < 1) gopCount = Math.max(1, Math.ceil(frameCount / 256));
+    const base = Math.floor(frameCount / gopCount);
+    const rem = frameCount % gopCount;
+    counts = [];
+    for (let i = 0; i < gopCount; i++) {
+      counts.push(base + (i < rem ? 1 : 0));
+    }
+  }
+  const startFrames: number[] = [];
+  let acc = 0;
+  for (const c of counts) {
+    startFrames.push(acc);
+    acc += c;
+  }
+  return { gopCount, counts, startFrames };
+}
+
+/** Absolute frame of a GOP's keyframe (first frame of the GOP). */
+function gopStartFrame(gop: number): number {
+  if (!_gopLayout) return 0;
+  const g = Math.max(0, Math.min(_gopLayout.gopCount - 1, Math.round(gop)));
+  return _gopLayout.startFrames[g] ?? 0;
+}
+
+/** Index of the GOP containing `frame`. */
+function gopForFrame(frame: number): number {
+  if (!_gopLayout) return 0;
+  const { gopCount, counts, startFrames } = _gopLayout;
+  for (let i = 0; i < gopCount; i++) {
+    if (frame < startFrames[i] + counts[i]) return i;
+  }
+  return gopCount - 1;
+}
 
 // ── Render entry point ─────────────────────────────────────────────────
 
@@ -416,26 +515,32 @@ const TEMPLATE = `
           <div class="studio-card-header">
             <span>🖼️</span>
             <span class="fw-semibold">Thumbnail</span>
-            <span class="studio-badge-readonly">pick any frame</span>
+            <span class="studio-badge-readonly">pick one GOP (grid cell)</span>
           </div>
           <div class="studio-card-body">
-            <!-- Live preview canvas -->
+            <!-- Live preview canvas: the selected GOP's keyframe (identical
+                 to the thumbgrid cell shown on the browse card) -->
             <div class="studio-thumb-preview">
               <canvas id="studio-thumb-canvas" class="studio-thumb-canvas"></canvas>
             </div>
 
-            <!-- Frame scrubber + nav -->
+            <!-- GOP scrubber + nav -->
             <div class="studio-thumb-nav">
-              <button id="studio-thumb-prev" class="studio-btn studio-btn-small" title="Previous frame">◀</button>
-              <span id="studio-thumb-frame-label" class="studio-thumb-frame-label">Frame 0 / 0</span>
-              <button id="studio-thumb-next" class="studio-btn studio-btn-small" title="Next frame">▶</button>
+              <button id="studio-thumb-prev" class="studio-btn studio-btn-small" title="Previous GOP">◀</button>
+              <span id="studio-thumb-frame-label" class="studio-thumb-frame-label">GOP 0 / 0</span>
+              <button id="studio-thumb-next" class="studio-btn studio-btn-small" title="Next GOP">▶</button>
             </div>
             <input type="range" id="studio-thumb-scrubber" class="studio-thumb-scrubber"
-                   min="0" max="0" value="0" />
+                   min="0" max="0" value="0" step="1" />
+
+            <!-- Thumbgrid strip picker: click a cell to select its GOP.
+                 Hidden until the grid loads (or when unavailable). -->
+            <div class="studio-thumb-grid" id="studio-thumb-grid" style="display:none"
+                 title="Click a cell to choose that GOP as the thumbnail"></div>
 
             <!-- Select button -->
             <button id="studio-thumb-select-btn" class="studio-btn studio-btn-primary studio-btn-full">
-              📷 Select Current Frame as Thumbnail
+              📷 Select Current GOP as Thumbnail
             </button>
 
             <!-- Current selected thumbnail preview -->
@@ -594,16 +699,23 @@ let _previewDecodeChain: Promise<void> = Promise.resolve();
  *  `_previewTimer` pattern. */
 let _previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** Show a decoded frame on the live preview canvas. */
-async function showPreviewFrame(frameIndex: number): Promise<void> {
+/** Show one GOP's keyframe on the live preview canvas.
+ *
+ *  The GOP's keyframe is its first frame — byte-identical to the thumbgrid
+ *  cell for that GOP, so the preview is exactly what the browse card shows.
+ */
+async function showPreviewGop(gop: number): Promise<void> {
   const decoder = state.decoder;
   const canvas = document.getElementById("studio-thumb-canvas") as HTMLCanvasElement | null;
-  if (!decoder || !canvas) return;
+  if (!decoder || !canvas || !_gopLayout) return;
 
+  const gopCount = _gopLayout.gopCount;
+  if (gopCount < 1) return;
+
+  const g = Math.max(0, Math.min(gopCount - 1, Math.round(gop)));
+  const idx = gopStartFrame(g);
   const fc = decoder.frameCount;
-  if (fc === 0) return;
-
-  const idx = Math.max(0, Math.min(fc - 1, frameIndex));
+  state.previewGop = g;
   state.previewFrame = idx;
 
   // Queue the decode after any in-flight one. If the decoder was freed by
@@ -624,11 +736,17 @@ async function showPreviewFrame(frameIndex: number): Promise<void> {
 
       // Update label
       const label = document.getElementById("studio-thumb-frame-label");
-      if (label) label.textContent = `Frame ${idx + 1} / ${fc}`;
+      if (label) {
+        label.textContent =
+          fc > 0 ? `GOP ${g + 1} / ${gopCount} · Frame ${idx + 1} / ${fc}` : `GOP ${g + 1} / ${gopCount}`;
+      }
 
       // Update scrubber
       const scrubber = document.getElementById("studio-thumb-scrubber") as HTMLInputElement | null;
-      if (scrubber) scrubber.value = String(idx);
+      if (scrubber) scrubber.value = String(g);
+
+      // Sync the grid-strip selection highlight
+      updateGridStripHighlight(g);
     } catch {
       // Ignore decode errors
     }
@@ -636,7 +754,7 @@ async function showPreviewFrame(frameIndex: number): Promise<void> {
   return _previewDecodeChain;
 }
 
-// ── Live preview setup (no auto-generated candidates) ──────────────────────
+// ── Live preview setup ─────────────────────────────────────────────────
 
 async function setupLivePreview(): Promise<void> {
   const decoder = state.decoder;
@@ -649,21 +767,30 @@ async function setupLivePreview(): Promise<void> {
   const frameCount = decoder.frameCount;
   if (frameCount === 0) return;
 
-  // Restore saved keyframe selection, or start at frame 0
-  const existingKeyframe = state.meta?.thumbnail_keyframe ?? null;
-  const initialFrame = existingKeyframe ?? 0;
-  state.previewFrame = initialFrame;
-  if (existingKeyframe !== null) {
-    state.selectedThumbnailFrame = existingKeyframe;
-  } else {
-    state.selectedThumbnailFrame = 0;
-  }
+  _gopLayout = computeGopLayout(decoder, header, frameCount);
+  const gopCount = _gopLayout.gopCount;
 
-  // Configure the scrubber
+  // Restore the saved selection — GOP preferred (it maps 1:1 to a thumbgrid
+  // cell); legacy `thumbnail_keyframe` resolves to its containing GOP.
+  let initialGop = 0;
+  const metaGop = state.meta?.thumbnail_gop;
+  if (typeof metaGop === "number" && metaGop >= 0 && Number.isFinite(metaGop)) {
+    initialGop = Math.min(Math.round(metaGop), gopCount - 1);
+  } else {
+    const metaFrame = state.meta?.thumbnail_keyframe;
+    if (typeof metaFrame === "number" && metaFrame >= 0 && Number.isFinite(metaFrame)) {
+      initialGop = gopForFrame(metaFrame);
+    }
+  }
+  state.previewGop = initialGop;
+  state.selectedThumbnailGop = initialGop;
+  state.selectedThumbnailFrame = gopStartFrame(initialGop);
+
+  // Configure the GOP scrubber
   const scrubber = document.getElementById("studio-thumb-scrubber") as HTMLInputElement;
   if (scrubber) {
-    scrubber.max = String(frameCount - 1);
-    scrubber.value = String(initialFrame);
+    scrubber.max = String(gopCount - 1);
+    scrubber.value = String(initialGop);
   }
 
   // Set display size so the canvas fills the card nicely
@@ -673,15 +800,20 @@ async function setupLivePreview(): Promise<void> {
   canvEl.style.width = `${Math.round(header.width * scale)}px`;
   canvEl.style.height = `${Math.round(header.height * scale)}px`;
 
-  // Show initial frame and update selected-thumbnail display
-  await showPreviewFrame(initialFrame);
+  // Show initial GOP and update selected-thumbnail display
+  await showPreviewGop(initialGop);
   updateSelectedThumbnailDisplay();
+  setupThumbgridStrip();
 }
 
-/** Mark a frame as the selected thumbnail and update the display. */
-function selectThumbnailFrame(frame: number): void {
-  state.selectedThumbnailFrame = frame;
+/** Mark a GOP as the selected thumbnail and update the display. */
+function selectThumbnailGop(gop: number): void {
+  if (!_gopLayout) return;
+  const g = Math.max(0, Math.min(_gopLayout.gopCount - 1, Math.round(gop)));
+  state.selectedThumbnailGop = g;
+  state.selectedThumbnailFrame = gopStartFrame(g);
   updateSelectedThumbnailDisplay();
+  updateGridStripHighlight(g);
 }
 
 /** Refresh the "selected thumbnail" display badge. */
@@ -689,20 +821,118 @@ function updateSelectedThumbnailDisplay(): void {
   const currentEl = document.getElementById("thumbnail-current");
   if (!currentEl) return;
 
+  const selectedGop = state.selectedThumbnailGop;
   const selectedFrame = state.selectedThumbnailFrame;
 
-  if (selectedFrame !== null) {
+  if (selectedGop !== null) {
     currentEl.style.display = "block";
     currentEl.innerHTML = `
       <div class="thumbnail-current-header">
-        <span class="thumbnail-current-badge">Selected: Frame #${selectedFrame}</span>
+        <span class="thumbnail-current-badge">Selected: GOP #${selectedGop}</span>
       </div>
-      <div class="thumbnail-current-placeholder">✓ Frame ${selectedFrame} picked</div>
+      <div class="thumbnail-current-placeholder">✓ GOP ${selectedGop}${selectedFrame != null ? ` (frame ${selectedFrame})` : ""} picked</div>
     `;
   } else {
     currentEl.style.display = "none";
     currentEl.innerHTML = `<div class="thumbnail-placeholder">No thumbnail selected</div>`;
   }
+}
+
+// ── Thumbgrid strip picker ────────────────────────────────────────────
+
+/** The thumbgrid URL: the sidecar `thumbnail`, else the conventional
+ *  `<stem>-thumbgrid.avif` next to the video. Null when unknown. */
+function deriveThumbgridUrl(): string | null {
+  if (typeof state.meta?.thumbnail === "string" && state.meta.thumbnail) {
+    return state.meta.thumbnail;
+  }
+  const derived = state.url.replace(/\.zmbc(?:[?#].*)?$/, "-thumbgrid.avif");
+  return derived !== state.url ? derived : null;
+}
+
+/** Position a strip overlay (hover / selection) over one cell of the grid.
+ *  Shared by the strip's click/hover handling and the highlight sync. */
+function positionCellOverlay(
+  el: HTMLElement,
+  grid: ThumbnailGrid,
+  gop: number,
+  visible: boolean,
+): void {
+  const g = Math.max(0, Math.min(grid.thumbCount - 1, Math.round(gop)));
+  const col = g % grid.cols;
+  const row = Math.floor(g / grid.cols);
+  el.style.display = visible ? "block" : "none";
+  el.style.width = `calc(100% / ${grid.cols})`;
+  el.style.height = `calc(100% / ${grid.rows})`;
+  el.style.left = `calc(${col} * 100% / ${grid.cols})`;
+  el.style.top = `calc(${row} * 100% / ${grid.rows})`;
+}
+
+/** Build the clickable thumbgrid strip (one cell per GOP, exactly the
+ *  image the browse cards clip). Hidden entirely when the grid is missing. */
+async function setupThumbgridStrip(): Promise<void> {
+  const host = document.getElementById("studio-thumb-grid");
+  if (!host || !_gopLayout) return;
+  const url = deriveThumbgridUrl();
+  if (!url) return;
+
+  const grid = await loadServerThumbgrid(url, {
+    gopCount: _gopLayout.gopCount,
+    frameCount: state.decoder?.frameCount,
+  });
+  if (!grid || grid.thumbCount < 1) return;
+  _thumbGrid = grid;
+
+  host.style.display = "block";
+  host.innerHTML = `
+    <div class="studio-thumb-grid-wrap" id="studio-thumb-grid-wrap">
+      <img class="studio-thumb-grid-img" src="${encodeURI(url)}" alt="" loading="lazy" />
+      <div class="studio-thumb-grid-hover" id="studio-thumb-grid-hover"></div>
+      <div class="studio-thumb-grid-sel" id="studio-thumb-grid-sel"></div>
+    </div>
+    <span class="studio-thumb-grid-hint">Click a cell to pick its GOP</span>
+  `;
+
+  const wrap = host.querySelector(".studio-thumb-grid-wrap") as HTMLElement;
+  const hover = host.querySelector(".studio-thumb-grid-hover") as HTMLElement;
+  const sel = host.querySelector(".studio-thumb-grid-sel") as HTMLElement;
+
+  // Reserve the grid's aspect ratio up front so the strip has height (and
+  // click targets work) before the lazy <img> loads.
+  wrap.style.aspectRatio = `${grid.cols * grid.cellW} / ${grid.rows * grid.cellH}`;
+
+  const gopFromEvent = (e: MouseEvent): number => {
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return 0;
+    const col = Math.floor(((e.clientX - rect.left) / rect.width) * grid.cols);
+    const row = Math.floor(((e.clientY - rect.top) / rect.height) * grid.rows);
+    return Math.max(0, Math.min(grid.thumbCount - 1, row * grid.cols + col));
+  };
+
+  wrap.addEventListener("mousemove", (e) => {
+    positionCellOverlay(hover, grid, gopFromEvent(e), true);
+  });
+  wrap.addEventListener("mouseleave", () => {
+    hover.style.display = "none";
+  });
+  wrap.addEventListener("click", (e) => {
+    const gop = gopFromEvent(e);
+    selectThumbnailGop(gop);
+    showPreviewGop(gop);
+  });
+
+  // Initial selection highlight (defaults to the restored GOP).
+  positionCellOverlay(sel, grid, state.selectedThumbnailGop ?? state.previewGop, true);
+}
+
+/** Move the grid-strip selection highlight to a GOP (no-op without a strip). */
+function updateGridStripHighlight(gop: number): void {
+  const host = document.getElementById("studio-thumb-grid");
+  if (!host) return;
+  const sel = host.querySelector(".studio-thumb-grid-sel") as HTMLElement | null;
+  const grid = _thumbGrid;
+  if (!sel || !grid || grid.thumbCount < 1) return;
+  positionCellOverlay(sel, grid, gop, true);
 }
 
 // ── Pouët apply (studio-specific) ─────────────────────────────────────
@@ -757,9 +987,12 @@ function buildMetaPayload(): VideoMeta {
     }
   }
 
-  // Set thumbnail keyframe
-  if (state.selectedThumbnailFrame !== null) {
-    payload.thumbnail_keyframe = state.selectedThumbnailFrame;
+  // Set the thumbnail GOP (thumbgrid cell). `thumbnail_keyframe` stays in
+  // sync with the GOP's keyframe for older consumers (browse cards decode
+  // the frame, and the card's default cell can be derived from either).
+  if (state.selectedThumbnailGop !== null) {
+    payload.thumbnail_gop = state.selectedThumbnailGop;
+    payload.thumbnail_keyframe = gopStartFrame(state.selectedThumbnailGop);
   }
 
   // Studio install attribution: stamp the configured editor (SceneID user
@@ -897,23 +1130,21 @@ function bindEvents(): void {
 
   if (prevBtn) {
     prevBtn.addEventListener("click", () => {
-      const fc = state.decoder?.frameCount ?? 0;
-      const prev = Math.max(0, state.previewFrame - 1);
-      if (prev !== state.previewFrame) showPreviewFrame(prev);
+      const prev = Math.max(0, state.previewGop - 1);
+      if (prev !== state.previewGop) showPreviewGop(prev);
     });
   }
 
   if (nextBtn) {
     nextBtn.addEventListener("click", () => {
-      const fc = state.decoder?.frameCount ?? 0;
-      const next = Math.min(fc - 1, state.previewFrame + 1);
-      if (next !== state.previewFrame) showPreviewFrame(next);
+      const next = Math.min((_gopLayout?.gopCount ?? 1) - 1, state.previewGop + 1);
+      if (next !== state.previewGop) showPreviewGop(next);
     });
   }
 
   if (scrubber) {
     scrubber.addEventListener("input", () => {
-      const frame = parseInt(scrubber.value, 10);
+      const gop = parseInt(scrubber.value, 10);
       // Debounce: `input` fires far faster than a WASM decode completes.
       // Without this, every drag tick queues a chained decode onto
       // `_previewDecodeChain` and the preview lags behind the pointer.
@@ -921,19 +1152,19 @@ function bindEvents(): void {
       if (_previewDebounceTimer) clearTimeout(_previewDebounceTimer);
       _previewDebounceTimer = setTimeout(() => {
         _previewDebounceTimer = null;
-        showPreviewFrame(frame);
+        showPreviewGop(gop);
       }, 40);
     });
   }
 
   if (selectBtn) {
     selectBtn.addEventListener("click", () => {
-      const frame = state.previewFrame;
-      selectThumbnailFrame(frame);
+      const gop = state.previewGop;
+      selectThumbnailGop(gop);
       // Update status to confirm selection.
       const statusEl = document.getElementById("studio-save-status");
       if (statusEl) {
-        statusEl.textContent = `🖼️ Thumbnail set to frame ${frame}`;
+        statusEl.textContent = `🖼️ Thumbnail set to GOP ${gop}`;
         statusEl.className = "studio-save-status success";
       }
     });
@@ -982,6 +1213,10 @@ function bindEvents(): void {
 // ── Cleanup ────────────────────────────────────────────────────────────
 
 function cleanupDecoder(): void {
+  // Drop the derived GOP layout / thumbgrid so a re-render cannot see a
+  // stale strip highlight or stale scrubber range.
+  _gopLayout = null;
+  _thumbGrid = null;
   // Cancel the deferred auto-search (it may be pending if a later init step
   // threw, and must not fire on detached DOM after teardown).
   if (_autoSearchTimer) {

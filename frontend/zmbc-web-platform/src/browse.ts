@@ -154,9 +154,10 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
 // 8 columns × N rows of 160×120 cells, no layout.json sidecar; the cell
 // count = the source's `gopCount` from the manifest). Instead of showing
 // the whole sheet squished into the card, we display a SINGLE cell — the
-// configured `thumbnail_keyframe` from the `.meta.json` sidecar, or the
-// first cell — and scrub through cells with the horizontal mouse position
-// (mirroring the watch scrubber).
+// configured `thumbnail_gop` (a thumbgrid cell, preferred) or legacy
+// `thumbnail_keyframe` (a frame, resolved to its containing cell) from the
+// `.meta.json` sidecar, or the first cell — and scrub through cells with
+// the horizontal mouse position (mirroring the watch scrubber).
 //
 // Layout parsing + frame→cell mapping live in the shared
 // `zmbc-web-player-shared/thumbnail-grid` module (`loadServerThumbgrid` +
@@ -220,16 +221,21 @@ async function setupThumbgridCard(
   thumbEl.style.backgroundSize = thumbgridBackgroundSize(grid);
   thumbEl.style.backgroundRepeat = "no-repeat";
 
-  // Default cell: the one containing the configured thumbnail_keyframe
-  // (from the .meta.json sidecar, best-effort) or the first cell.
-  // getGridCell clamps past-the-end frames to the last cell itself.
-  const keyframe = await loadThumbnailKeyframe(entry);
-  // getGridCell only returns null when thumbCount < 1 — the early return
-  // above already guarantees a non-empty grid, so the result is non-null.
-  const defaultCell =
-    keyframe !== null
-      ? getGridCell(grid, Math.max(0, keyframe))!
-      : { col: 0, row: 0 };
+  // Default cell: the configured thumbnail selection (from the .meta.json
+  // sidecar, best-effort) or the first cell. `thumbnail_gop` maps 1:1 to a
+  // cell (no frame distribution needed); legacy `thumbnail_keyframe`
+  // resolves via getGridCell, which clamps past-the-end frames to the last
+  // cell itself.
+  const sel = await loadThumbnailSelection(entry);
+  let defaultCell: { col: number; row: number };
+  if (sel?.gop != null) {
+    const g = Math.min(sel.gop, grid.thumbCount - 1);
+    defaultCell = { col: g % grid.cols, row: Math.floor(g / grid.cols) };
+  } else if (sel?.frame != null) {
+    defaultCell = getGridCell(grid, Math.max(0, sel.frame)) ?? { col: 0, row: 0 };
+  } else {
+    defaultCell = { col: 0, row: 0 };
+  }
 
   thumbEl.style.backgroundPosition = thumbgridCellPosition(grid, defaultCell);
 
@@ -249,30 +255,51 @@ async function setupThumbgridCard(
   card.addEventListener("mouseleave", onLeave);
 }
 
-/** Best-effort fetch of `.meta.json` thumbnail_keyframe (the configured
- *  frame). Returns null when absent/unavailable. */
-/** Memoize parsed keyframes per .meta.json URL (many cards share the same
- *  video). Store the promise so concurrent cards dedupe to one fetch. */
-const _keyframeCache = new Map<string, Promise<number | null>>();
+/** Memoize parsed thumbnail selections per .meta.json URL (many cards share
+ *  the same video). Store the promise so concurrent cards dedupe to one
+ *  fetch. */
+const _thumbnailSelectionCache = new Map<string, Promise<{ gop?: number; frame?: number } | null>>();
 
-/** Best-effort fetch of `.meta.json` thumbnail_keyframe (the configured
- *  frame). Returns null when absent/unavailable. */
-async function loadThumbnailKeyframe(entry: ManifestEntry): Promise<number | null> {
+/** Best-effort fetch of `.meta.json` thumbnail selection: `thumbnail_gop`
+ *  (a thumbgrid cell — preferred, it maps 1:1 to a cell) or the legacy
+ *  `thumbnail_keyframe` (a frame, resolved to its containing cell). Returns
+ *  null when absent/unavailable. */
+async function loadThumbnailSelection(
+  entry: ManifestEntry,
+): Promise<{ gop?: number; frame?: number } | null> {
   const metaUrl = entry.url.replace(/\.zmbc(?:\?.*)?$/, ".meta.json");
   if (metaUrl === entry.url) return null;
-  let cached = _keyframeCache.get(metaUrl);
+  let cached = _thumbnailSelectionCache.get(metaUrl);
   if (!cached) {
     cached = (async () => {
       try {
         const resp = await fetch(metaUrl, { signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR) });
         if (!resp.ok) return null;
-        const meta = (await resp.json()) as { thumbnail_keyframe?: unknown };
-        return typeof meta.thumbnail_keyframe === "number" ? meta.thumbnail_keyframe : null;
+        const meta = (await resp.json()) as {
+          thumbnail_gop?: unknown;
+          thumbnail_keyframe?: unknown;
+        };
+        const out: { gop?: number; frame?: number } = {};
+        if (
+          typeof meta.thumbnail_gop === "number" &&
+          Number.isFinite(meta.thumbnail_gop) &&
+          meta.thumbnail_gop >= 0
+        ) {
+          out.gop = Math.floor(meta.thumbnail_gop);
+        }
+        if (
+          typeof meta.thumbnail_keyframe === "number" &&
+          Number.isFinite(meta.thumbnail_keyframe) &&
+          meta.thumbnail_keyframe >= 0
+        ) {
+          out.frame = Math.floor(meta.thumbnail_keyframe);
+        }
+        return out.gop !== undefined || out.frame !== undefined ? out : null;
       } catch {
         return null;
       }
     })();
-    _keyframeCache.set(metaUrl, cached);
+    _thumbnailSelectionCache.set(metaUrl, cached);
   }
   return cached;
 }

@@ -502,6 +502,23 @@ describe("thumbgrid card display", () => {
     expect(thumb.style.backgroundPosition).toBe(`${(3 / 7) * 100}% 0%`);
   });
 
+  it("shows the cell for the configured thumbnail_gop (preferred over keyframe)", async () => {
+    // `thumbnail_gop` maps 1:1 to a cell — GOP 5 → col 5, row 0 → 5/7 →
+    // 71.43% 0% — and wins over a legacy `thumbnail_keyframe`.
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "HEAD") {
+        return { ok: true };
+      }
+      if (url.includes(".meta.json")) {
+        return { ok: true, json: async () => ({ thumbnail_gop: 5, thumbnail_keyframe: 999 }) };
+      }
+      return { ok: false };
+    });
+    const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v4.zmbc");
+    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
+    expect(thumb.style.backgroundPosition).toBe(`${(5 / 7) * 100}% 0%`);
+  });
+
   it("scrubs to a cell matching the horizontal hover position", async () => {
     const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v3.zmbc");
     const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;

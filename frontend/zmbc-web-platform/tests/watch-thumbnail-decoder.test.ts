@@ -104,26 +104,26 @@ describe("studio preview-decode serialization (lint)", () => {
   const previewBody = methodBodyIn(
     studioSrc,
     "studio.ts",
-    /async function showPreviewFrame\(frameIndex: number\)/,
+    /async function showPreviewGop\(gop: number\)/,
   );
   const cleanupBody = methodBodyIn(studioSrc, "studio.ts", /function cleanupDecoder\(\)/);
 
-  it("showPreviewFrame chains every decode onto the module-level _previewDecodeChain", () => {
+  it("showPreviewGop chains every decode onto the module-level _previewDecodeChain", () => {
     expect(
       previewBody,
       "preview decodes must be serialized through the shared promise chain",
     ).toMatch(/_previewDecodeChain = _previewDecodeChain\.then\(async \(\) =>/);
   });
 
-  it("showPreviewFrame's decodeFrameAt call sits INSIDE the chain", () => {
+  it("showPreviewGop's decodeFrameAt call sits INSIDE the chain", () => {
     // Ordering proves the decode is queued onto the chain, not fired directly.
     const chainAt = previewBody.indexOf("_previewDecodeChain.then");
     const decodeAt = previewBody.indexOf("decodeFrameAt(");
     expect(chainAt, "chain assignment must precede the decode call").toBeGreaterThanOrEqual(0);
-    expect(decodeAt, "decodeFrameAt must be present in showPreviewFrame").toBeGreaterThan(chainAt);
+    expect(decodeAt, "decodeFrameAt must be present in showPreviewGop").toBeGreaterThan(chainAt);
   });
 
-  it("showPreviewFrame swallows decode errors so a stale chained decode can't reject the chain", () => {
+  it("showPreviewGop swallows decode errors so a stale chained decode can't reject the chain", () => {
     expect(previewBody, "decode errors must be caught inside the chain").toMatch(
       /await decoder\.decodeFrameAt\(idx\);[\s\S]*?catch/,
     );
