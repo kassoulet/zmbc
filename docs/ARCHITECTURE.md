@@ -883,7 +883,9 @@ agree on what a GOP looks like:
 
 - **Encode-time** (`zmbc-encoder encode --thumbgrid`, ) — the
   `<stem>-thumbgrid.avif` contact sheet (fixed geometry: 8 columns × N
-  rows of 160×120 cells, every GOP — no `layout.json`) and the
+  rows of 160×120 cells, at most 64 cells — every GOP up to 64, else
+  every Nth keyframe (stride = ceil(gop_count/64), ending on the final
+  GOP's keyframe); no `layout.json`) and the
   `<stem>.thumb.avif` card (fixed 4:3 320×240 stretch) are written
   next to the output, and `thumbnail_frame=<N>` is stamped into the file's
   META chunk.

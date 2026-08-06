@@ -106,8 +106,9 @@ let state: StudioState = {
 // ── GOP layout (thumbgrid geometry) ────────────────────────────────────
 
 /** Per-GOP layout of the source, derived from the ZIDX index / header.
- *  The thumbgrid has exactly one cell per GOP, so selecting a GOP is
- *  selecting a thumbgrid cell. */
+ *  The thumbgrid holds one cell per SAMPLED GOP (≤ 64 cells; beyond 64
+ *  GOPs every Nth keyframe is kept — see `ThumbnailGrid.gopStride`), so
+ *  selecting a GOP maps to the cell that shows its sampled keyframe. */
 interface GopLayout {
   gopCount: number;
   /** Frames in each GOP (real ZIDX counts, or even distribution). */
@@ -850,7 +851,23 @@ function deriveThumbgridUrl(): string | null {
   return derived !== state.url ? derived : null;
 }
 
-/** Position a strip overlay (hover / selection) over one cell of the grid.
+/** Cell index whose sampled keyframe represents `gop` (GOP → cell: the
+ *  stride-sampled cell is floor(gop/stride), clamped to the sheet). */
+function cellForGop(grid: ThumbnailGrid, gop: number): number {
+  const stride = grid.gopStride ?? 1;
+  return Math.max(0, Math.min(grid.thumbCount - 1, Math.floor(gop / stride)));
+}
+
+/** GOP shown by `cell` of the grid (cell → GOP: cell·stride, clamped to
+ *  the last GOP — the final cell always shows the last GOP's keyframe). */
+function gopForCell(grid: ThumbnailGrid, cell: number): number {
+  const stride = grid.gopStride ?? 1;
+  const c = Math.max(0, Math.min(grid.thumbCount - 1, Math.floor(cell)));
+  const lastGop = _gopLayout ? _gopLayout.gopCount - 1 : Number.MAX_SAFE_INTEGER;
+  return Math.min(c * stride, lastGop);
+}
+
+/** Position a strip overlay (hover / selection) over the cell of `gop`.
  *  Shared by the strip's click/hover handling and the highlight sync. */
 function positionCellOverlay(
   el: HTMLElement,
@@ -858,7 +875,7 @@ function positionCellOverlay(
   gop: number,
   visible: boolean,
 ): void {
-  const g = Math.max(0, Math.min(grid.thumbCount - 1, Math.round(gop)));
+  const g = cellForGop(grid, gop);
   const col = g % grid.cols;
   const row = Math.floor(g / grid.cols);
   el.style.display = visible ? "block" : "none";
@@ -913,7 +930,10 @@ async function setupThumbgridStrip(): Promise<void> {
     if (rect.width <= 0 || rect.height <= 0) return 0;
     const col = Math.floor(((e.clientX - rect.left) / rect.width) * grid.cols);
     const row = Math.floor(((e.clientY - rect.top) / rect.height) * grid.rows);
-    return Math.max(0, Math.min(grid.thumbCount - 1, row * grid.cols + col));
+    const cell = Math.max(0, Math.min(grid.thumbCount - 1, row * grid.cols + col));
+    // The clicked cell shows a SAMPLED GOP (cell k → GOP k·stride) — the
+    // preview decodes exactly the keyframe the cell displays.
+    return gopForCell(grid, cell);
   };
 
   wrap.addEventListener("mousemove", (e) => {
@@ -944,7 +964,12 @@ function revealStripSelection(host: HTMLElement): void {
 }
 
 /** Move the grid-strip selection highlight to a GOP (no-op without a strip).
- *  Also keeps the outline visible inside the compact scroll strip. */
+ *  Also keeps the outline visible inside the compact scroll strip.
+ *
+ *  On stride-sampled grids (gopStride > 1) the highlight lands on the
+ *  cell representing the GOP's bucket (e.g. GOP 3 → the cell showing GOP
+ *  2's keyframe), matching the player's containing-cell semantics — the
+ *  cell's image may differ from the preview canvas for non-sampled GOPs. */
 function updateGridStripHighlight(gop: number): void {
   const host = document.getElementById("studio-thumb-grid");
   if (!host) return;

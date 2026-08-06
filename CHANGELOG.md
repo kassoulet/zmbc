@@ -15,6 +15,15 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **Thumbgrid capped at 64 cells (2026-08-06):** both generators
+  (`zmbc-encoder encode --thumbgrid`, `zmbc-inspect thumbgrid`) keep at
+  most **64 cells** in the AVIF contact sheet — every GOP up to 64, else
+  every Nth keyframe (stride = ceil(gop_count/64): 65–128 GOPs keep
+  exactly “one of every two pictures”), always ending on the final GOP's
+  keyframe. The web player derives the same stride from the manifest
+  `gopCount` (`loadServerThumbgrid` exposes `gopStride` and aggregates
+  per-cell frame counts; browse cards and the studio GOP picker map
+  GOP↔cell through it), so the geometry stays implied — still no sidecar.
 - **Thumbgrid `layout.json` dropped — fixed 8-column geometry, every GOP
   (2026-08-06):** both generators (`zmbc-encoder encode --thumbgrid`,
   `zmbc-inspect thumbgrid`) now emit only the AVIF contact sheet — always

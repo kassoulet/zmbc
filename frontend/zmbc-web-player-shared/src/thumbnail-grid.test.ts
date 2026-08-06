@@ -485,6 +485,94 @@ describe("loadServerThumbgrid", () => {
     expect(grid!.rows).toBe(3); // ceil(17/8)
   });
 
+  it("caps the sheet at 64 cells — 100 GOPs sample every 2nd (stride 2)", async () => {
+    stubGridPresent();
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 100,
+      frameCount: 500,
+    });
+    expect(grid).not.toBeNull();
+    expect(grid!.gopStride).toBe(2);
+    expect(grid!.thumbCount).toBe(50); // ceil(100/2)
+    expect(grid!.rows).toBe(7); // ceil(50/8)
+    expect(grid!.cols).toBe(8);
+    // Per-GOP even distribution (5 frames each) aggregates into buckets of
+    // 2 GOPs → 10 frames per cell.
+    expect(grid!.frameCounts).toHaveLength(50);
+    expect(grid!.frameCounts![0]).toBe(10);
+    expect(grid!.frameCounts![49]).toBe(10);
+    expect(grid!.frameCount).toBe(500);
+    expect(grid!.frameIndices[0]).toBe(0);
+    expect(grid!.frameIndices[1]).toBe(10);
+    expect(grid!.frameIndices[49]).toBe(490);
+  });
+
+  it("caps at 64 cells exactly for 128 GOPs (stride 2)", async () => {
+    stubGridPresent();
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 128,
+      frameCount: 256,
+    });
+    expect(grid).not.toBeNull();
+    expect(grid!.gopStride).toBe(2);
+    expect(grid!.thumbCount).toBe(64);
+    expect(grid!.rows).toBe(8);
+  });
+
+  it("uses stride 3 beyond 128 GOPs so the sheet never exceeds 64 cells", async () => {
+    stubGridPresent();
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 129,
+      frameCount: 258,
+    });
+    expect(grid).not.toBeNull();
+    expect(grid!.gopStride).toBe(3);
+    expect(grid!.thumbCount).toBe(43); // ceil(129/3)
+  });
+
+  it("aggregates caller per-GOP counts into stride buckets", async () => {
+    stubGridPresent();
+    // 100 GOPs of 1 frame each → stride 2 → 50 cells of 2 frames.
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 100,
+      frameCount: 100,
+      gopFrameCounts: Array.from({ length: 100 }, () => 1),
+    });
+    expect(grid).not.toBeNull();
+    expect(grid!.gopStride).toBe(2);
+    expect(grid!.thumbCount).toBe(50);
+    expect(grid!.frameCounts).toHaveLength(50);
+    expect(grid!.frameCounts!.every((c) => c === 2)).toBe(true);
+    expect(grid!.frameIndices[0]).toBe(0);
+    expect(grid!.frameIndices[49]).toBe(98);
+  });
+
+  it("nearest-thumbnail fallback samples GOP indices by stride", async () => {
+    stubGridPresent();
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 100,
+    });
+    expect(grid).not.toBeNull();
+    expect(grid!.gopStride).toBe(2);
+    expect(grid!.thumbCount).toBe(50);
+    expect(grid!.frameCounts).toBeUndefined();
+    expect(grid!.frameIndices[0]).toBe(0);
+    expect(grid!.frameIndices[1]).toBe(2);
+    expect(grid!.frameIndices[49]).toBe(98);
+  });
+
+  it("keeps stride 1 (no cap) for 64 GOPs or fewer", async () => {
+    stubGridPresent();
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 64,
+      frameCount: 128,
+    });
+    expect(grid).not.toBeNull();
+    expect(grid!.gopStride).toBe(1);
+    expect(grid!.thumbCount).toBe(64);
+    expect(grid!.rows).toBe(8);
+  });
+
   it("falls back to nearest-thumbnail mapping when totals are unknown", async () => {
     stubGridPresent();
     const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {

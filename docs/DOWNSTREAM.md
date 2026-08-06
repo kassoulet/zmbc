@@ -500,7 +500,8 @@ operator informed. Shipped in the platform repo at
   shared folder (new / changed / removed videos).
 - **Makes local thumbnails** — downloads each new video, runs
   `zmbc-inspect validate`, and renders a per-GOP AVIF thumbgrid (fixed
-  8-col × 160×120 geometry, every GOP — no layout.json sidecar).
+  8-col × 160×120 geometry, at most 64 cells — every GOP up to 64, else
+  every Nth keyframe — no layout.json sidecar).
 - **Optionally re-compresses** `.zmbc → .zmbc` (`zmbc-encoder encode
   --from-zmbc`, zstd 19 + Opus) above a size threshold, replacing the bucket
   object only when strictly smaller.

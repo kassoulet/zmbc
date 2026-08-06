@@ -143,16 +143,19 @@ zmbc-encoder encode --from-video a.avi b.avi -o outdir/ --no-concat --report  # 
 # Thumbnails next to the output — bare --thumbgrid derives <output-stem>-thumbgrid.avif
 zmbc-encoder encode --from-video capture.avi -o out.zmbc --thumbgrid
 #   → out-thumbgrid.avif           (per-GOP AVIF contact sheet — 8 columns × N rows
-#                                    of 160×120 cells, every GOP, no layout.json)
+#                                    of 160×120 cells, ≤ 64 cells, no layout.json)
 #   → out.thumb.avif               (card thumbnail for browse/studio)
 #
 # 4:3 cell rendering: each grid cell is the GOP keyframe stretched to the
 # fixed 4:3 cell (160×120) so every cell always fills the browse-card box,
 # regardless of the source's aspect ratio — non-4:3 content appears slightly
 # stretched (matching the 4:3 display convention), never letterboxed. The
-# grid geometry is fixed (8 cols, 160×120 cells) — the cell count equals the
-# file's GOP count (`.zmbc` header `gop_count` / manifest `gopCount`), so no
-# layout.json sidecar is needed. zmbc-encoder and zmbc-inspect thumbgrid
+# grid geometry is fixed (8 cols, 160×120 cells) — the cell count derives
+# from the file's GOP count (`.zmbc` header `gop_count` / manifest
+# `gopCount`): at most 64 cells, every GOP up to 64, else every Nth keyframe
+# (stride = ceil(gop_count/64) — 65–128 GOPs keep exactly "one of every two
+# pictures"), always ending on the final GOP's keyframe, so no layout.json
+# sidecar is needed. zmbc-encoder and zmbc-inspect thumbgrid
 # render identical grids (mirroring stretch_to_cell implementations). The
 # separate card thumbnail (`<stem>.thumb.avif`, the first-keyframe poster) is
 # likewise stretched to the fixed 4:3 poster (320×240) — cells and poster
@@ -217,7 +220,7 @@ These flags work with all three input modes (`--from-video`,
 | `--per-gop-time-audio` | _(off)_ | Emit per-GOP framerate/audio block |
 | `--report <PATH>` | _(off)_ | Generate HTML encode report (`--from-video` only) |
 | `--report-frames <N>` | _(auto)_ | Captures in HTML report |
-| `--thumbgrid` | _(off)_ | Generate per-GOP AVIF grid + card thumbnail, and stamp `thumbnail_frame` META (`--from-video`). The grid is fixed-geometry: **8 columns × N rows of 160×120 cells, every GOP rendered — no cap, no `layout.json`** (the cell count = the file's `gop_count`). Cells render each GOP keyframe **stretched to the fixed 4:3 cell** (160×120), and the card poster is a fixed 4:3 320×240 stretch — both always fill the browse-card box |
+| `--thumbgrid` | _(off)_ | Generate per-GOP AVIF grid + card thumbnail, and stamp `thumbnail_frame` META (`--from-video`). The grid is fixed-geometry: **8 columns × N rows of 160×120 cells, at most 64 cells, no `layout.json`** — every GOP up to 64, else every Nth keyframe (stride = ceil(gop_count/64): 65–128 GOPs keep exactly "one of every two pictures"), always ending on the final GOP's keyframe. Cells render each GOP keyframe **stretched to the fixed 4:3 cell** (160×120), and the card poster is a fixed 4:3 320×240 stretch — both always fill the browse-card box |
 | `--no-audio` | _(off)_ | Suppress audio extraction (`--from-video`) |
 | `--external-audio <FILE>` | _(off)_ | Replace audio track (`--from-video`) |
 | `--force-pal8` | _(off)_ | Force 8-bit palettised encode (`--from-video`) |

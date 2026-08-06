@@ -365,9 +365,10 @@ rgb565le. Gated by `ffmpeg_available()` / `ffprobe_available()` / `cargo_availab
 #### `e2e_thumbgrid.rs`
 **What it tests:** `--thumbgrid` emits all mandatory thumbnail artifacts during
 `encode` — the per-GOP AVIF contact sheet (fixed 8-col × 160×120 geometry,
-every GOP, no `layout.json` sidecar), the card thumbnail, and the
+at most 64 cells, no `layout.json` sidecar), the card thumbnail, and the
 `thumbnail_frame` META stamp — plus the bare-flag folder-output derivation
-per input.
+per input. (The ≤ 64-cell stride sampling is covered by the unit tests in
+both `thumbgrid.rs` files; the e2e fixtures stay under 64 GOPs.)
 
 | Test | What it covers |
 |------|---------------|
@@ -519,6 +520,7 @@ Unit tests in `zmbc-inspect/src/`:
 | `render.rs` | 2 | PNG/HTML frame rendering |
 | `stats.rs` | 9 | Frame statistics, compression ratio, per-frame breakdown |
 | `report.rs` | ~20 | Report generation (HTML/text), header dump, per-frame stats table |
+| `thumbgrid.rs` | 5 | Grid AVIF output (no layout.json), 64-cell cap (stride sampling: 66 GOPs → 33 cells → 1280×600, stride/cell-count math ≤ 64), empty-input rejection |
 | `main.rs` | — | CLI argument parsing (no unit tests) |
 
 **Run:**

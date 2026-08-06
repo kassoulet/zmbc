@@ -150,11 +150,12 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
 // ── Thumbgrid card display ─────────────────────────────────────────────
 //
 // The manifest `thumbnail` points at a server-generated thumbgrid AVIF
-// (a contact sheet with one cell per GOP keyframe; fixed geometry —
-// 8 columns × N rows of 160×120 cells, no layout.json sidecar; the cell
-// count = the source's `gopCount` from the manifest). Instead of showing
-// the whole sheet squished into the card, we display a SINGLE cell — the
-// configured `thumbnail_gop` (a thumbgrid cell, preferred) or legacy
+// (a contact sheet with one cell per sampled GOP keyframe — at most 64
+// cells, fixed geometry: 8 columns × N rows of 160×120 cells, no
+// layout.json sidecar; the cell count derives from the source's `gopCount`
+// from the manifest). Instead of showing the whole sheet squished into the
+// card, we display a SINGLE cell — the configured `thumbnail_gop` (a GOP,
+// mapped to its sampled cell via `gopStride`, preferred) or legacy
 // `thumbnail_keyframe` (a frame, resolved to its containing cell) from the
 // `.meta.json` sidecar, or the first cell — and scrub through cells with
 // the horizontal mouse position (mirroring the watch scrubber).
@@ -222,14 +223,16 @@ async function setupThumbgridCard(
   thumbEl.style.backgroundRepeat = "no-repeat";
 
   // Default cell: the configured thumbnail selection (from the .meta.json
-  // sidecar, best-effort) or the first cell. `thumbnail_gop` maps 1:1 to a
-  // cell (no frame distribution needed); legacy `thumbnail_keyframe`
-  // resolves via getGridCell, which clamps past-the-end frames to the last
-  // cell itself.
+  // sidecar, best-effort) or the first cell. `thumbnail_gop` maps to the
+  // stride-sampled cell that shows that GOP's keyframe (floor(gop/stride)
+  // — cells beyond the sheet clamp to the last one); legacy
+  // `thumbnail_keyframe` resolves via getGridCell, which clamps
+  // past-the-end frames to the last cell itself.
   const sel = await loadThumbnailSelection(entry);
   let defaultCell: { col: number; row: number };
   if (sel?.gop != null) {
-    const g = Math.min(sel.gop, grid.thumbCount - 1);
+    const stride = grid.gopStride ?? 1;
+    const g = Math.min(Math.floor(sel.gop / stride), grid.thumbCount - 1);
     defaultCell = { col: g % grid.cols, row: Math.floor(g / grid.cols) };
   } else if (sel?.frame != null) {
     defaultCell = getGridCell(grid, Math.max(0, sel.frame)) ?? { col: 0, row: 0 };
@@ -261,9 +264,9 @@ async function setupThumbgridCard(
 const _thumbnailSelectionCache = new Map<string, Promise<{ gop?: number; frame?: number } | null>>();
 
 /** Best-effort fetch of `.meta.json` thumbnail selection: `thumbnail_gop`
- *  (a thumbgrid cell — preferred, it maps 1:1 to a cell) or the legacy
- *  `thumbnail_keyframe` (a frame, resolved to its containing cell). Returns
- *  null when absent/unavailable. */
+ *  (a GOP — preferred; mapped to its sampled thumbgrid cell via
+ *  `gopStride`) or the legacy `thumbnail_keyframe` (a frame, resolved to
+ *  its containing cell). Returns null when absent/unavailable. */
 async function loadThumbnailSelection(
   entry: ManifestEntry,
 ): Promise<{ gop?: number; frame?: number } | null> {

@@ -238,14 +238,14 @@ fn e2e_thumbgrid_generates_all_artifacts() {
     // 2. Per-GOP AVIF grid — fixed 8-col geometry, NO layout.json sidecar.
     assert_avif(&grid);
     // The sheet is always 8 columns of 160×120 cells; 60 frames @ kf-20 →
-    // 3 GOPs → 3 cells → 1 row → 1280×120.
+    // 3 GOPs (under the 64-cell cap) → 3 cells → 1 row → 1280×120.
     let Some((gw, gh)) = probe_image_dims(&grid) else {
         panic!("ffprobe could not decode thumbgrid: {}", grid.display());
     };
     assert_eq!(
         (gw, gh),
         (1280, 120),
-        "grid must be 8×160 wide and 1 row of 120px (3 GOPs, no cap)"
+        "grid must be 8×160 wide and 1 row of 120px (3 GOPs, under the cap)"
     );
     // No layout.json sidecar may exist — the fixed geometry is implied.
     assert!(
