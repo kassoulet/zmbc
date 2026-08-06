@@ -143,6 +143,25 @@ const E2E_FIXTURES: &[FixtureSpec] = &[
         source_root: FixtureRoot::Generated,
         per_gop_time_audio: false,
     },
+    // Real-world pal8 ZMBV **in AVI** — the only fixture that reaches the
+    // native ZMBV decode path (`native_avi.rs`), which is what the encoder
+    // uses by default for DOSBox captures. Every other pal8 fixture is an
+    // .mkv and therefore routes through ffmpeg, so the native path had no
+    // end-to-end losslessness coverage at all; a delta-palette misparse
+    // there corrupted every delta frame while all 19 .mkv cases stayed
+    // green. Cut by `scripts/zmbv-cut-avi.py` from a deliberately
+    // high-motion window whose 29 delta frames all carry DELTAPAL — where
+    // the source is static, a broken delta decode copies blocks through
+    // unchanged and still lands on the right pixels.
+    FixtureSpec {
+        name: "pal8_zmbv_native_fixture.avi",
+        pix_fmt: "pal8",
+        pixel_format: zmbc_core::PixelFormat::Pal8,
+        modes: &[0, 1],
+        keyframe_interval: 0,
+        source_root: FixtureRoot::Generated,
+        per_gop_time_audio: false,
+    },
     // Real-world pal8 capture (exercises palette extraction on actual
     // content with varied color distributions).
     FixtureSpec {
@@ -381,9 +400,21 @@ impl FixtureSpec {
         }
     }
 
+    /// True when this fixture must be handed to the encoder as-is instead of
+    /// being stream-copy clipped.
+    ///
+    /// ffmpeg's AVI muxer refuses ZMBV pal8 ("PAL8 with 24 bps is not
+    /// allowed"), so [`clip_first_n_frames`] cannot produce a short `.avi`;
+    /// clipping to `.mkv` instead would send the encoder down the ffmpeg
+    /// decode path and defeat the point of the fixture. These are committed
+    /// pre-trimmed to exactly [`ENCODE_WINDOW_FRAMES`] frames.
+    fn use_verbatim(&self) -> bool {
+        self.name.ends_with(".avi")
+    }
+
     /// Unique key for this spec + mode combination for labelling.
     fn mode_label(&self, mode: u8) -> String {
-        let stem = self.name.trim_end_matches(".mkv");
+        let stem = self.name.trim_end_matches(".mkv").trim_end_matches(".avi");
         let kf = if self.keyframe_interval == 0 {
             String::new()
         } else {
@@ -1462,8 +1493,19 @@ fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
                 dims.width, dims.height, spec.pix_fmt, kf_label
             );
 
-            let clipped_path = tmp.path().join(format!("clipped_{label}.mkv"));
-            clip_first_n_frames(fixture_path, ENCODE_WINDOW_FRAMES, &clipped_path);
+            let clipped_path = if spec.use_verbatim() {
+                assert_eq!(
+                    *total_frames, ENCODE_WINDOW_FRAMES,
+                    "{label}: verbatim fixture must be pre-trimmed to exactly \
+                     {ENCODE_WINDOW_FRAMES} frames, has {total_frames} \
+                     (regenerate with scripts/zmbv-cut-avi.py)"
+                );
+                fixture_path.clone()
+            } else {
+                let p = tmp.path().join(format!("clipped_{label}.mkv"));
+                clip_first_n_frames(fixture_path, ENCODE_WINDOW_FRAMES, &p);
+                p
+            };
             let zmbc_path = tmp.path().join(format!("out_{label}.zmbc"));
             run_encoder_pack(
                 &clipped_path,
@@ -2060,10 +2102,14 @@ fn e2e_streaming_decoder_byte_parity_for_matrix() {
     for (spec, fixture_path, _fixture_frames, _dims) in &per_spec_state {
         for &mode in spec.modes {
             let label = spec.mode_label(mode);
-            let clipped = temp_dir.path().join(format!("{label}_in.mkv"));
             let packed = temp_dir.path().join(format!("{label}.zmbc"));
-
-            clip_first_n_frames(fixture_path, ENCODE_WINDOW_FRAMES, &clipped);
+            let clipped = if spec.use_verbatim() {
+                fixture_path.clone()
+            } else {
+                let p = temp_dir.path().join(format!("{label}_in.mkv"));
+                clip_first_n_frames(fixture_path, ENCODE_WINDOW_FRAMES, &p);
+                p
+            };
             run_encoder_pack(
                 &clipped,
                 &packed,
