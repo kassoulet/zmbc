@@ -1361,10 +1361,15 @@ async function uploadToS3(): Promise<void> {
     throw e;
   }
 
-  updateProgress(0.1, "Uploading to media server…");
+  updateProgress(0.05, "Uploading .zmbc…");
   console.log("[upload] Starting XHR upload…");
 
   // 2. Upload via XMLHttpRequest for progress tracking
+  //
+  // Progress bands (out of 100%):
+  //   .zmbc upload      0–50%  (XHR body upload — real, byte-driven)
+  //   AVIF generation  50–90%  (server-side thumbgrid render, see below)
+  //   metadata upload  90–100% (the .meta.json sidecar)
   const formData = new FormData();
 
   // Add presigned fields (the server includes the policy, signature, etc.)
@@ -1388,24 +1393,65 @@ async function uploadToS3(): Promise<void> {
     xhr.open("POST", presignedUrl, true);
 
     let lastLoggedPct = -1;
+    let avifRampTimer: ReturnType<typeof setInterval> | null = null;
+    // True once the request settles (load/error/timeout) — guards the ramp
+    // against the (browser-dependent) event-ordering case where the response
+    // settles before `upload.onload` fires, which would otherwise leak a
+    // timer nothing ever clears.
+    let settled = false;
 
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) {
-        const pct = 0.1 + (e.loaded / e.total) * 0.85; // 10%–95%
-        updateProgress(pct, `Uploading… ${Math.round(pct * 100)}%`);
-        // Log at 25%, 50%, 75%, 95% milestones
+        // The .zmbc body upload occupies the 0–50% band.
+        const pct = 0.05 + (e.loaded / e.total) * 0.45; // 5%–50%
+        updateProgress(pct, `Uploading .zmbc… ${Math.round(pct * 100)}%`);
+        // Log at ~12% / 24% / 36% / 48% milestones
         const milestone = Math.round(pct * 100);
-        if (milestone >= lastLoggedPct + 25) {
-          lastLoggedPct = milestone - (milestone % 25);
+        if (milestone >= lastLoggedPct + 12) {
+          lastLoggedPct = milestone - (milestone % 12);
           console.log(`[upload] Upload progress: ${lastLoggedPct}% (${(e.loaded / 1024 / 1024).toFixed(1)} MB / ${(e.total / 1024 / 1024).toFixed(1)} MB)`);
         }
       }
     };
 
+    // Once the body is fully sent, the relay validates + uploads the .zmbc
+    // to S3 and renders the thumbgrid AVIF (`zmbc-inspect thumbgrid`)
+    // BEFORE responding — so the 50–90% band is that server-side work, which
+    // the client cannot observe byte-for-byte. Fill it with an ease-out ramp
+    // (typical render time ~15 s) capped at 90% until the response arrives.
+    const startAvifRamp = () => {
+      if (settled || avifRampTimer) return;
+      const t0 = performance.now();
+      const AVIF_BAND_MS = 15_000;
+      avifRampTimer = setInterval(() => {
+        // Self-terminate if the page was torn down (route change) while the
+        // response was pending — the progress section's elements are gone
+        // and updateProgress would throw on its non-null assertions.
+        if (!document.getElementById("upload-progress-fill")) {
+          clearInterval(avifRampTimer!);
+          avifRampTimer = null;
+          return;
+        }
+        const f = Math.min(1, (performance.now() - t0) / AVIF_BAND_MS);
+        const eased = 1 - Math.pow(1 - f, 2); // ease-out
+        const pct = 0.5 + 0.4 * eased; // 50%–90%
+        updateProgress(pct, `Generating thumbnails (AVIF)… ${Math.round(pct * 100)}%`);
+      }, 200);
+    };
+    xhr.upload.onload = startAvifRamp;
+
     xhr.onload = () => {
+      settled = true;
+      if (avifRampTimer) {
+        clearInterval(avifRampTimer);
+        avifRampTimer = null;
+      }
       if (xhr.status >= 200 && xhr.status < 300) {
-        console.log("[upload] XHR upload complete");
-        updateProgress(1.0, "Upload complete!");
+        // Response received ⇒ the relay finished validation + S3 + thumbgrid
+        // + manifest — snap the AVIF band to its end (90%) and hand over to
+        // the metadata step.
+        console.log("[upload] XHR upload complete (thumbgrid generated server-side)");
+        updateProgress(0.9, "Upload complete — uploading metadata…");
         resolve();
       } else {
         let msg = `Upload failed (HTTP ${xhr.status})`;
@@ -1419,10 +1465,20 @@ async function uploadToS3(): Promise<void> {
     };
 
     xhr.onerror = () => {
+      settled = true;
+      if (avifRampTimer) {
+        clearInterval(avifRampTimer);
+        avifRampTimer = null;
+      }
       console.error("[upload] XHR network error");
       reject(new Error("Network error during upload"));
     };
     xhr.ontimeout = () => {
+      settled = true;
+      if (avifRampTimer) {
+        clearInterval(avifRampTimer);
+        avifRampTimer = null;
+      }
       console.error("[upload] XHR upload timed out");
       reject(new Error("Upload timed out"));
     };
@@ -1431,16 +1487,14 @@ async function uploadToS3(): Promise<void> {
     xhr.send(formData);
   });
 
-  updateProgress(1.0, "Upload complete!");
-
   // Compute the media URL from the backend's returned objectKey
   // (single source of truth — backend sanitizes the filename for S3)
   const objectKey = presignedFields["key"] || `lowres-stream/${sanitizeFilename(state.file!.name)}`;
   state.mediaUrl = resolveLinkUrl(`/${objectKey}`);
   console.log("[upload] Media URL:", state.mediaUrl);
 
-  // Upload .meta.json after the .zmbc succeeds
-  updateProgress(0.96, "Uploading metadata…");
+  // Upload .meta.json after the .zmbc succeeds — the 90–100% band.
+  updateProgress(0.92, "Uploading metadata…");
   try {
     await uploadMetaSidecar();
     console.log("[upload] .meta.json uploaded");
@@ -1448,7 +1502,7 @@ async function uploadToS3(): Promise<void> {
     console.warn("[upload] .meta.json upload failed (non-fatal):", metaErr.message);
   }
 
-  updateProgress(1.0, "All done!");
+  updateProgress(1.0, "Done!");
 
   // Show a temporary toast notification
   showNotification(`✅ Uploaded — ${state.file!.name} sent to media server`);
