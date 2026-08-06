@@ -1,0 +1,201 @@
+/**
+ * Memory behaviour of the upload page's file-drop flow.
+ *
+ * A multi-gigabyte `.zmbc` used to crash the tab: `handleFile` called
+ * `file.arrayBuffer()`, materialising the whole file as one contiguous
+ * ArrayBuffer and then holding it in `state.bytes` for the life of the page.
+ * Nothing on this page needs that — the header and the §E.7 at-start ZIDX are
+ * at the front, and the upload body streams straight off the `File`.
+ *
+ * These tests pin the property that keeps it fixed: **the whole file is never
+ * read**. They assert on which `File` methods were called, because that is the
+ * thing that actually determines whether the tab survives — a test that only
+ * checked the rendered summary would pass just as happily with a full read.
+ *
+ * @vitest-environment jsdom
+ */
+
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+
+vi.mock("zmbc-web-encoder", () => ({
+  default: vi.fn(async () => {}),
+  probe_avi_details: vi.fn(() => null),
+}));
+
+import { renderUpload } from "../src/upload";
+
+const HEADER_CHUNK = 44;
+const GOP_LEADIN = 28;
+
+/** A structurally valid `.zmbc` head: header chunk, at-start ZIDX, one GOP. */
+function zmbcHead(gops: { frames: number; chunkSize: number }[]): Uint8Array {
+  const totalFrames = gops.reduce((s, g) => s + g.frames, 0);
+  const zidxContent = 4 + gops.length * 5;
+  // Only the FIRST GOP's bytes are present — that is what a head slice of a
+  // huge file looks like.
+  const buf = new Uint8Array(HEADER_CHUNK + 12 + zidxContent + 12 + GOP_LEADIN);
+  const dv = new DataView(buf.buffer);
+
+  buf.set([0x5a, 0x4d, 0x42, 0x43], 0); // "ZMBC"
+  dv.setUint32(4, 32, true);
+  dv.setUint16(12, 1, true); // version
+  dv.setUint16(12 + 2, 320, true); // width
+  dv.setUint16(12 + 4, 200, true); // height
+  buf[12 + 6] = 0x10; // RGB565
+  buf[12 + 7] = 1; // zlib
+  dv.setUint32(12 + 23, totalFrames, true);
+
+  let p = HEADER_CHUNK;
+  buf.set([0x5a, 0x49, 0x44, 0x58], p); // "ZIDX"
+  dv.setUint32(p + 4, zidxContent, true);
+  const zc = p + 12;
+  dv.setUint32(zc, gops.length, true);
+  gops.forEach((g, i) => {
+    dv.setUint32(zc + 4 + i * 5, g.chunkSize, true);
+    buf[zc + 4 + i * 5 + 4] = g.frames;
+  });
+
+  p = zc + zidxContent;
+  buf.set([0x47, 0x4f, 0x50, 0x00], p); // "GOP\0"
+  dv.setUint32(p + 4, gops[0].chunkSize - 12, true);
+  dv.setUint16(p + 12 + 13, gops[0].frames, true);
+  dv.setUint16(p + 12 + 23, 320, true);
+  dv.setUint16(p + 12 + 25, 200, true);
+  buf[p + 12 + 27] = 0xff;
+  return buf;
+}
+
+/**
+ * A `File` that *reports* `size` but only actually carries `content`, standing
+ * in for a file far too large to hold in a test (or in a tab).
+ */
+function hugeFile(name: string, content: Uint8Array, size: number): File {
+  const f = new File([content as BlobPart], name);
+  Object.defineProperty(f, "size", { value: size });
+  return f;
+}
+
+async function drop(container: HTMLElement, file: File): Promise<void> {
+  const zone = container.querySelector("#upload-drop-zone")!;
+  const ev = new Event("drop", { bubbles: true, cancelable: true });
+  Object.defineProperty(ev, "dataTransfer", { value: { files: [file] } });
+  zone.dispatchEvent(ev);
+  // handleFile is async and not awaited by the listener; let it settle.
+  await new Promise((r) => setTimeout(r, 0));
+}
+
+let container: HTMLElement;
+
+beforeEach(async () => {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  await renderUpload(container);
+});
+
+afterEach(() => {
+  document.body.innerHTML = "";
+  vi.restoreAllMocks();
+});
+
+const THREE_GB = 3 * 1024 * 1024 * 1024;
+
+describe("dropping a very large .zmbc", () => {
+  const GOPS = [
+    { frames: 200, chunkSize: 12 + GOP_LEADIN + 1000 },
+    { frames: 200, chunkSize: 12 + GOP_LEADIN + 1000 },
+    { frames: 100, chunkSize: 12 + GOP_LEADIN + 500 },
+  ];
+
+  it("never reads the whole file, only a bounded head slice", async () => {
+    const file = hugeFile("huge.zmbc", zmbcHead(GOPS), THREE_GB);
+    const arrayBuffer = vi.spyOn(file, "arrayBuffer");
+    const slice = vi.spyOn(file, "slice");
+
+    await drop(container, file);
+
+    // The crash: reading 3 GB into one ArrayBuffer.
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(slice).toHaveBeenCalledTimes(1);
+    const [start, end] = slice.mock.calls[0];
+    expect(start).toBe(0);
+    expect(end).toBeLessThanOrEqual(16 * 1024 * 1024);
+  });
+
+  it("still parses the header from the head slice", async () => {
+    await drop(container, hugeFile("huge.zmbc", zmbcHead(GOPS), THREE_GB));
+    const status = container.querySelector("#upload-status")!;
+    expect(status.textContent).toContain("Ready to upload");
+    expect(status.className).toContain("ready");
+  });
+
+  it("reports totals for GOPs whose bytes were never read", async () => {
+    // The ZIDX at the head describes all three GOPs even though only the first
+    // one's body is in the slice. Deriving totals from the lead-in walk — as
+    // this once did — would under-report them as 1 GOP / 200 frames.
+    await drop(container, hugeFile("huge.zmbc", zmbcHead(GOPS), THREE_GB));
+    const summary = container.querySelector("#upload-gop-toggle-summary")!;
+    expect(summary.textContent).toBe("3 GOPs · 500 frames");
+  });
+
+  it("shows the real file size, not the slice length", async () => {
+    await drop(container, hugeFile("huge.zmbc", zmbcHead(GOPS), THREE_GB));
+    const info = container.querySelector("#upload-file-info")!;
+    // `formatSize` tops out at MB by design (pinned in dom-helpers.test.ts).
+    expect(info.textContent).toContain("3072.00 MB");
+    // The head slice is a few hundred bytes; reporting that would mean the
+    // size came from the buffer instead of the File.
+    expect(info.textContent).not.toContain(" B\n");
+  });
+
+  it("enables the upload button — the payload is the File, not a buffer", async () => {
+    await drop(container, hugeFile("huge.zmbc", zmbcHead(GOPS), THREE_GB));
+    const start = container.querySelector("#upload-start-btn") as HTMLButtonElement;
+    // Gating on an in-memory buffer would leave this dead for a large file.
+    expect(start.disabled).toBe(false);
+  });
+});
+
+describe("dropping an oversized .avi", () => {
+  it("refuses before reading anything, and says what to do instead", async () => {
+    const file = hugeFile("huge.avi", new Uint8Array([0x52, 0x49, 0x46, 0x46]), THREE_GB);
+    const arrayBuffer = vi.spyOn(file, "arrayBuffer");
+
+    await drop(container, file);
+
+    // The read is the thing that kills the tab, so the refusal must precede it.
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    const status = container.querySelector("#upload-status")!;
+    expect(status.className).toContain("error");
+    expect(status.textContent).toContain("limited to");
+    expect(status.textContent).toContain("zmbc-encoder");
+  });
+
+  it("accepts an .avi under the cap (it reaches the probe)", async () => {
+    const file = hugeFile("small.avi", new Uint8Array([0x52, 0x49, 0x46, 0x46]), 10 * 1024 * 1024);
+    const arrayBuffer = vi.spyOn(file, "arrayBuffer");
+
+    await drop(container, file);
+
+    expect(arrayBuffer).toHaveBeenCalled();
+    // The mocked probe returns null, so it fails as "not parseable" — proving
+    // it got past the size gate rather than being refused by it.
+    const status = container.querySelector("#upload-status")!;
+    expect(status.textContent).not.toContain("limited to");
+  });
+});
+
+describe("unsupported types", () => {
+  it("rejects a non-zmbc/avi extension without reading it", async () => {
+    const file = hugeFile("clip.mkv", new Uint8Array([0]), THREE_GB);
+    const arrayBuffer = vi.spyOn(file, "arrayBuffer");
+    const slice = vi.spyOn(file, "slice");
+
+    await drop(container, file);
+
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(slice).not.toHaveBeenCalled();
+    expect(container.querySelector("#upload-status")!.textContent).toContain(
+      "Unsupported file type",
+    );
+  });
+});

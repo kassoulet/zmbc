@@ -103,20 +103,31 @@ function syncSettingsControls(container: HTMLElement): void {
  * Uses a worst-case 4 Bpp assumption (XRGB8888) so the estimate is
  * conservative — the actual usage for pal8 / rgb565 files will be lower.
  * The estimate covers:
- *   - Raw AVI bytes (the full file buffer)
- *   - Decoded raw frames (all frames in source format, worst-case 4 Bpp)
- *   - Overhead for encoder scratch, audio ring, output buffer (×1.2)
+ *   - Raw AVI bytes: `encode_avi` parses the file in place
+ *     (`AviReader::open(Cursor::new(avi_bytes))`), so the whole thing is
+ *     resident for the duration
+ *   - Decoded raw frames for **one GOP**, worst-case 4 Bpp
+ *   - The output `.zmbc`, which accumulates in the same wasm address space and
+ *     is modelled at the input's size (recompressing ZMBV lands in that order
+ *     of magnitude)
+ *   - Overhead for encoder scratch and the audio chunk list (×1.2)
+ *
+ * The raw-frame term is deliberately **per GOP, not per file**: the encoder
+ * allocates `gop_frames` at the GOP size and reuses it
+ * (`zmbc-encoder-wasm/src/encoder.rs`), so it never holds every decoded frame.
+ * Modelling it as `frameCount` — as this once did — overstated peak by orders
+ * of magnitude on long captures and warned on files that encode comfortably.
  */
 export function estimatePeakMemory(
   aviBytes: number,
   width: number,
   height: number,
-  frameCount: number,
+  gopSize: number,
 ): number {
-  // Raw decoded frames in worst-case source format (4 Bpp).
-  const rawFrames = frameCount * width * height * WORST_CASE_BPP;
-  // Total: AVI bytes + raw frames, with overhead.
-  return Math.round((aviBytes + rawFrames) * MEM_OVERHEAD);
+  // Decoded frames held at once: one GOP, in worst-case source format (4 Bpp).
+  const rawFrames = Math.max(0, gopSize) * width * height * WORST_CASE_BPP;
+  // Input stays resident, output accumulates alongside it.
+  return Math.round((aviBytes * 2 + rawFrames) * MEM_OVERHEAD);
 }
 
 // ── Render ─────────────────────────────────────────────────────────────
@@ -521,7 +532,9 @@ function checkMemoryWarning(): void {
   const meta = state.metadata;
   if (!meta || !state.aviBytes) return;
 
-  const estimate = estimatePeakMemory(state.aviBytes.length, meta.width, meta.height, meta.frame_count);
+  // `gopSize` 0 means auto — the encoder's default, mirrored by CODE_DEFAULTS.
+  const gopSize = state.gopSize || CODE_DEFAULTS.gopSize;
+  const estimate = estimatePeakMemory(state.aviBytes.length, meta.width, meta.height, gopSize);
   const warningEl = document.getElementById("memory-warning")!;
   const textEl = document.getElementById("memory-warning-text")!;
 

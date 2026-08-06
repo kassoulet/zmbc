@@ -28,7 +28,35 @@ import {
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-web-encoder";
 import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
-import { parseGopStats, type GopStatsResult, pixelFormatLabel as gopPixelLabel } from "zmbc-web-player-shared/gop-stats";
+import {
+  parseGopStats,
+  parseZmbcHeader,
+  type GopStatsResult,
+  pixelFormatLabel as gopPixelLabel,
+} from "zmbc-web-player-shared/gop-stats";
+
+/**
+ * How much of a `.zmbc` to read for inspection.
+ *
+ * Covers the 44-byte header plus the §E.7 at-start ZIDX, whose entries are
+ * 5 bytes each — 8 MiB holds well over a million GOPs, far past anything real,
+ * while staying a rounding error against a multi-gigabyte file. The rest of the
+ * file is never read: the upload body streams from the `File` itself.
+ */
+const ZMBC_HEAD_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Largest `.avi` the browser will attempt to transcode.
+ *
+ * Unlike a `.zmbc` upload — which streams and has no size limit — transcoding
+ * needs the whole AVI in one `ArrayBuffer` *and* resident in wasm32 linear
+ * memory: `AviReader::open(Cursor::new(avi_bytes))` parses it in place, and the
+ * encoded output accumulates in the same 32-bit address space. V8 also caps a
+ * single `ArrayBuffer` at 2 GiB on the builds this has to work on, so above
+ * this the read itself cannot reliably succeed. Refuse with a pointer to the
+ * CLI rather than letting the tab die mid-read.
+ */
+const AVI_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -611,6 +639,20 @@ const TEMPLATE = `
 </div>
 `;
 
+/**
+ * The `.zmbc` payload to upload or download, as a `Blob`.
+ *
+ * Always `state.file`: for a file picked from disk that is the original `File`,
+ * which `FormData`/`XMLHttpRequest` streams from disk with no JS-heap cost, and
+ * after an AVI transcode `finishAviTranscode` has already replaced `state.file`
+ * with a `File` built from the encoded bytes. Building a `Blob` from
+ * `state.bytes` instead — as this page used to — forced the whole file to be
+ * resident just to hand it to the uploader.
+ */
+function uploadBody(): Blob | null {
+  return state.file;
+}
+
 // ── File Handling ──────────────────────────────────────────────────────
 
 async function handleFile(file: File): Promise<void> {
@@ -639,28 +681,24 @@ async function handleFile(file: File): Promise<void> {
 
   statusEl.textContent = "Reading file…";
 
-  const decoder = new Decoder();
   try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    state.bytes = bytes;
+    // Read only the head. Everything this page needs from a `.zmbc` — the
+    // 44-byte header and the complete §E.7 at-start ZIDX — lives at the front,
+    // and the upload body streams straight off `state.file`. Reading the whole
+    // file here used to crash the tab on multi-gigabyte uploads: it materialises
+    // one contiguous multi-GB ArrayBuffer (over V8's per-buffer cap) and then
+    // held it in `state.bytes` for the life of the page.
+    const head = new Uint8Array(await file.slice(0, ZMBC_HEAD_BYTES).arrayBuffer());
+    // No full-file buffer on this path — see `uploadBody()`.
+    state.bytes = null;
 
-    // Parse header via WASM decoder.
-    // Use loadFromArrayBuffer() because the file is already fully in memory —
-    // loadStreaming() would attempt Range requests on a blob:// URL which
-    // browsers (especially Chrome) do not support, causing the ZIDX doubling
-    // tail scan to fetch the full file repeatedly (appears as a hang).
-    await decoder.initWasm();
-
-    let header: HeaderInfo | null = null;
-    try {
-      header = await decoder.loadFromArrayBuffer(bytes.buffer);
-    } catch {
-      // Fallback: try to read header directly
-    }
+    // Pure-TS header parse: the wasm decoder's loadFromArrayBuffer() clones the
+    // whole file into wasm memory, which is exactly what must not happen here.
+    const header = parseZmbcHeader(head);
 
     if (header) {
       state.header = header;
-      state.frameCount = decoder.frameCount;
+      state.frameCount = header.frame_count;
       statusEl.textContent = `Ready to upload: ${file.name}`;
       statusEl.className = "upload-status ready";
     } else {
@@ -671,7 +709,7 @@ async function handleFile(file: File): Promise<void> {
     }
 
     updateFileInfo();
-    showGopPanel(bytes);
+    showGopPanel(head, file.size);
     updateAviSettings(false);
     updateUI();
     showMetaSection();
@@ -683,9 +721,6 @@ async function handleFile(file: File): Promise<void> {
   } catch (e: any) {
     statusEl.textContent = `Error reading file: ${e.message}`;
     statusEl.className = "upload-status error";
-  } finally {
-    // Free the WASM decoder (full-file buffer clone) on every path.
-    decoder.free();
   }
 }
 
@@ -698,17 +733,31 @@ async function handleAviFile(file: File): Promise<void> {
   state.encodeProgress = 0;
 
   const statusEl = document.getElementById("upload-status")!;
+
+  // Check the size BEFORE reading: past this the read is what kills the tab, so
+  // a refusal has to come first to be of any use.
+  if (file.size > AVI_MAX_BYTES) {
+    statusEl.textContent =
+      `This .avi is ${formatSize(file.size)} — browser transcoding is limited to 2 GB. ` +
+      `Encode it with the zmbc-encoder CLI and upload the resulting .zmbc instead ` +
+      `(.zmbc uploads have no size limit).`;
+    statusEl.className = "upload-status error";
+    state.bytes = null;
+    updateUI();
+    return;
+  }
+
+  if (!state.encoderWasmReady) {
+    statusEl.textContent = "Encoder WASM not available. Cannot transcode .avi files.";
+    statusEl.className = "upload-status error";
+    return;
+  }
+
   statusEl.textContent = "Probing AVI file…";
 
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
     state.bytes = bytes;
-
-    if (!state.encoderWasmReady) {
-      statusEl.textContent = "Encoder WASM not available. Cannot transcode .avi files.";
-      statusEl.className = "upload-status error";
-      return;
-    }
 
     let meta: AviMetadata | null = null;
     try {
@@ -732,6 +781,13 @@ async function handleAviFile(file: File): Promise<void> {
     // Free any previous AviMetadata wrapper before replacing it.
     state.aviMeta?.free?.();
     state.aviMeta = meta;
+
+    // Probing is done: release the AVI buffer. The user may spend minutes on
+    // the metadata form before clicking Transcode, and holding several hundred
+    // MB (or several GB) across that wait is what turns a large file into a
+    // dead tab. `doTranscode` re-reads from `state.file` on demand — which also
+    // means a failed transcode can simply be retried.
+    state.bytes = null;
 
     // Show file info + settings + transcode button — wait for user click
     updateAviInfo(meta);
@@ -852,14 +908,14 @@ function updateCompressionUI(): void {
 
 // ── Advanced GOP Info Panel ───────────────────────────────────────────
 
-function showGopPanel(bytes: Uint8Array): void {
+function showGopPanel(bytes: Uint8Array, fileSize?: number): void {
   const panel = document.getElementById("upload-gop-panel");
   const toggle = document.getElementById("upload-gop-toggle");
   const body = document.getElementById("upload-gop-body");
   const summary = document.getElementById("upload-gop-toggle-summary");
   if (!panel || !toggle || !body || !summary) return;
 
-  const stats = parseGopStats(bytes);
+  const stats = parseGopStats(bytes, fileSize);
   if (!stats || stats.gops.length <= 1) return;
 
   panel.hidden = false;
@@ -1065,12 +1121,12 @@ function updateFileInfo(): void {
 // ── AVI Transcode (Web Worker) ────────────────────────────────────────
 
 function startAviTranscode(): void {
-  if (!state.bytes || !state.aviMeta || state.encoding || state.uploading) return;
-  doTranscode();
+  if (!state.file || !state.aviMeta || state.encoding || state.uploading) return;
+  void doTranscode();
 }
 
-function doTranscode(): void {
-  if (!state.bytes || !state.aviMeta || state.encoding || state.uploading) return;
+async function doTranscode(): Promise<void> {
+  if (!state.file || !state.aviMeta || state.encoding || state.uploading) return;
 
   const meta = state.aviMeta;
   const startTime = performance.now();
@@ -1175,15 +1231,31 @@ function doTranscode(): void {
 
   progressText.textContent = "Encoding…";
 
-  console.log(`[upload] [${t()}s] Posting message to worker (aviBytes=${(state.bytes?.length || 0).toLocaleString()} bytes, compressionMode=${state.compressionMode}, zstdLevel=${state.zstdLevel}, gopSize=${state.gopSize})`);
+  // Read the AVI now, straight into the buffer that is handed to the worker.
+  let aviBytes: Uint8Array;
+  try {
+    aviBytes = new Uint8Array(await state.file!.arrayBuffer());
+  } catch (e: any) {
+    console.error("[upload] Could not read the AVI for transcode:", e?.message ?? e);
+    failAviTranscode(`Could not read ${state.file?.name ?? "the file"}: ${e?.message ?? e}`);
+    return;
+  }
+  console.log(`[upload] [${t()}s] Posting message to worker (aviBytes=${aviBytes.length.toLocaleString()} bytes, compressionMode=${state.compressionMode}, zstdLevel=${state.zstdLevel}, gopSize=${state.gopSize})`);
 
-  worker.postMessage({
-    type: "encode",
-    aviBytes: state.bytes,
-    compressionMode: state.compressionMode,
-    zstdLevel: state.zstdLevel,
-    gopSize: state.gopSize,
-  });
+  // Transfer the buffer instead of letting postMessage structured-clone it: a
+  // clone doubles a multi-hundred-MB AVI on the heap for no reason, since the
+  // main thread has no further use for these bytes. The result already comes
+  // back transferred; this makes the input match.
+  worker.postMessage(
+    {
+      type: "encode",
+      aviBytes,
+      compressionMode: state.compressionMode,
+      zstdLevel: state.zstdLevel,
+      gopSize: state.gopSize,
+    },
+    { transfer: [aviBytes.buffer as ArrayBuffer] },
+  );
 
   console.log(`[upload] [${t()}s] Worker posted — waiting for response…`);
 }
@@ -1276,7 +1348,7 @@ function failAviTranscode(message: string): void {
 // ── Upload ─────────────────────────────────────────────────────────────
 
 async function startUpload(): Promise<void> {
-  if (!state.bytes || !state.file || state.uploading) return;
+  if (!state.file || state.uploading) return;
   state.uploading = true;
   state.progress = 0;
   state.result = "idle";
@@ -1384,9 +1456,10 @@ async function uploadToS3(): Promise<void> {
   formData.append("Content-Type", contentType);
   formData.append("Cache-Control", cacheControl);
 
-  // The file must be the last field for S3-compatible presigned POST
-  const blob = new Blob([state.bytes!.buffer as ArrayBuffer], { type: contentType });
-  formData.append("file", blob, fileName);
+  // The file must be the last field for S3-compatible presigned POST.
+  // `uploadBody()` is the `File` itself, so XHR streams it from disk — a
+  // multi-gigabyte upload never becomes a multi-gigabyte allocation.
+  formData.append("file", uploadBody()!, fileName);
 
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -1603,7 +1676,7 @@ function updateUI(): void {
   const transcodeBtn = document.getElementById("upload-transcode-btn") as HTMLButtonElement;
   const dropZone = document.getElementById("upload-drop-zone")!;
 
-  const hasFile = state.bytes !== null;
+  const hasFile = state.file !== null;
   fileInfo.hidden = !hasFile;
   dropZone.classList.toggle("has-file", hasFile);
 
@@ -1889,9 +1962,9 @@ function showTranscodeResult(
 
 /** Download just the .zmbc file. */
 function downloadZmbc(): void {
-  if (!state.bytes) return;
+  const blob = uploadBody();
+  if (!blob) return;
   const fileName = state.file?.name || "transcoded.zmbc";
-  const blob = new Blob([state.bytes.buffer as ArrayBuffer], { type: "application/octet-stream" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -1910,7 +1983,7 @@ function downloadZmbc(): void {
  * button again triggers just the .meta.json (the .zmbc is already saved).
  */
 function downloadZmbcWithMeta(): void {
-  if (!state.bytes) return;
+  if (!state.file) return;
 
   const baseName = (state.file?.name || "transcoded").replace(/\.zmbc$/i, "");
   const metaFileName = `${baseName}.meta.json`;
@@ -1953,10 +2026,10 @@ function revealMetaEditor(): void {
 // ── Save As (Download) ────────────────────────────────────────────────
 
 function saveAs(): void {
-  if (!state.bytes) return;
+  const blob = uploadBody();
+  if (!blob) return;
 
   const fileName = state.file?.name || "untitled.zmbc";
-  const blob = new Blob([state.bytes.buffer as ArrayBuffer], { type: "application/octet-stream" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

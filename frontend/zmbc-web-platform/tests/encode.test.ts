@@ -115,34 +115,53 @@ describe("estimatePeakMemory", () => {
     expect(estimatePeakMemory(0, 0, 0, 0)).toBe(0);
   });
 
-  it("estimates memory for a small file below the warning threshold", async () => {
+  it("stays well under the warning threshold for a typical DOSBox capture", async () => {
     const { estimatePeakMemory } = await import("../src/encode");
-    const est = estimatePeakMemory(5_000_000, 320, 200, 1000);
-    expect(est).toBeLessThan(400 * 1024 * 1024);
-    expect(est).toBeGreaterThan(250 * 1024 * 1024);
+    // 5 MB AVI, 320x200, default 256-frame GOP: input + output + one GOP of
+    // decoded frames ≈ 12 MB + 65 MB.
+    const est = estimatePeakMemory(5_000_000, 320, 200, 256);
+    expect(est).toBeLessThan(100 * 1024 * 1024);
   });
 
-  it("exceeds warning threshold for large 1080p content", async () => {
+  it("is bounded by the GOP, not by how long the capture is", async () => {
+    // The regression this guards: the frame term used to be `frameCount`,
+    // implying the encoder holds every decoded frame. It holds one GOP. A
+    // 50 MB / 50 000-frame 320x200 capture used to estimate ~12 GB and trip the
+    // danger threshold; the real peak is a fraction of that. Asserting the
+    // absolute bound is the point — the frame count is no longer even an input.
     const { estimatePeakMemory } = await import("../src/encode");
-    const est = estimatePeakMemory(200_000_000, 1920, 1080, 5000);
-    expect(est).toBeGreaterThan(800 * 1024 * 1024);
-    expect(est).toBeGreaterThan(1.5 * 1024 * 1024 * 1024);
+    const est = estimatePeakMemory(50_000_000, 320, 200, 256);
+    expect(est).toBeLessThan(200 * 1024 * 1024);
+    const oldModel = Math.round((50_000_000 + 50_000 * 320 * 200 * 4) * 1.2);
+    expect(oldModel).toBeGreaterThan(1.5 * 1024 * 1024 * 1024);
   });
 
-  it("grows linearly with frame count", async () => {
+  it("grows linearly with GOP size", async () => {
     const { estimatePeakMemory } = await import("../src/encode");
     const a = estimatePeakMemory(0, 100, 100, 100);
     const b = estimatePeakMemory(0, 100, 100, 200);
-    const ratio = b / a;
-    expect(ratio).toBe(2.0);
+    expect(b / a).toBe(2.0);
   });
 
-  it("includes the AVI file size in the estimate", async () => {
+  it("exceeds the warning threshold for a large 1080p source", async () => {
+    const { estimatePeakMemory } = await import("../src/encode");
+    // A 1 GB 1080p AVI: input + output alone is 2 GB before frames.
+    const est = estimatePeakMemory(1024 * 1024 * 1024, 1920, 1080, 256);
+    expect(est).toBeGreaterThan(1.5 * 1024 * 1024 * 1024);
+  });
+
+  it("counts the AVI twice — it stays resident while the output accumulates", async () => {
     const { estimatePeakMemory } = await import("../src/encode");
     const withoutFile = estimatePeakMemory(0, 10, 10, 10);
     const withFile = estimatePeakMemory(1_000_000, 10, 10, 10);
-    const diff = withFile - withoutFile;
-    expect(diff).toBe(1_200_000);
+    // 2 x 1 MB x 1.2 overhead.
+    expect(withFile - withoutFile).toBe(2_400_000);
+  });
+
+  it("treats an auto (0) GOP size as no frame buffer rather than NaN", async () => {
+    const { estimatePeakMemory } = await import("../src/encode");
+    // Callers resolve 0 -> the default before calling; be robust regardless.
+    expect(estimatePeakMemory(1_000_000, 320, 200, 0)).toBe(2_400_000);
   });
 });
 
