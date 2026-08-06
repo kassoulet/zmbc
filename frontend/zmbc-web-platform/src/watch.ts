@@ -11,8 +11,8 @@ import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset, ScalingMode, SCALING_MODES, scalingModeLabel } from "zmbc-web-player-shared/shaders";
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
 import { AudioTimeline, type AudioTimelineHost } from "zmbc-web-player-shared/audio-timeline";
+import { DetailsOverlayController } from "zmbc-web-player-shared/details-overlay-controller";
 import { gopAudioOffset, resyncFrame } from "zmbc-web-player-shared/audio-sync";
-import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { navigate } from "./router";
 import { loadManifest } from "./manifest";
@@ -246,7 +246,7 @@ class WatchApp {
         break;
       case "F1":
         e.preventDefault();
-        this.toggleDetails();
+        this.overlay.toggle();
         break;
     }
   };
@@ -270,15 +270,31 @@ class WatchApp {
     container: HTMLElement,
     hasWorker?: boolean,
   ) {
+    const app = this;
     this.hasWorker = hasWorker ?? false;
     this.container = container;
     this.timeline = new AudioTimeline(this._audioHost());
+    this.overlay = new DetailsOverlayController({
+      decoder: this.decoder,
+      audio: this.timeline.audio,
+      decodeTimes: this._decodeTimes,
+      get platforms() {
+        return app._sidecarMeta?.platforms ?? [];
+      },
+      get decoderLabel() {
+        return app.hasWorker ? "Web Worker" : "Main thread";
+      },
+      // The watch page's perf plot is redrawn with the overlay.
+      afterRender: () => app._drawPerfPlot(),
+    });
     this._audioTraceCleanup = installAudioTraceHook(this.timeline.audio);
     this.decoder.setAudioReadyCallback(this.timeline.onAudioReady);
   }
 
   /** Details overlay visible? */
-  private detailsVisible = false;
+  /** F1 overlay — visibility + data plumbing live in the shared controller
+   *  (OPUS-REVIEW.md R1, presentation half). */
+  private overlay!: DetailsOverlayController;
 
   /** Metadata resolved from the .meta.json sidecar / catalog: the full
    *  platform list is shown as chips in the details overlay (the subtitle
@@ -307,7 +323,7 @@ class WatchApp {
     setStatus(
       this.decoder.streaming ? "Streaming (range-request)" : "Loaded"
     );
-    this.updateDetailsOverlay();
+    this.overlay.render();
 
     // Start periodic performance monitoring (cached scrubber, plot).
     this._startPerfMonitoring();
@@ -412,7 +428,7 @@ class WatchApp {
       // chip. Rebuild the overlay so an open panel picks the platforms up
       // as soon as the sidecar arrives.
       this._sidecarMeta = { platforms };
-      this.updateDetailsOverlay();
+      this.overlay.render();
 
       if (parts.length > 0) {
         subtitleEl.textContent = parts.join(" · ");
@@ -483,7 +499,7 @@ class WatchApp {
 
     // Details overlay toggle (button + F1)
     const btnInfo = getEl<HTMLButtonElement>("btn-info");
-    btnInfo.addEventListener("click", () => this.toggleDetails());
+    btnInfo.addEventListener("click", () => this.overlay.toggle());
 
     // Scaling mode selector — re-fits the canvas and redraws the current
     // frame with the new shader, then persists the choice.
@@ -699,76 +715,9 @@ class WatchApp {
 
 
   /** Toggle the video details overlay. */
-  private toggleDetails(): void {
-    this.detailsVisible = !this.detailsVisible;
-    const el = document.getElementById("details-overlay");
-    if (el) {
-      el.style.display = this.detailsVisible ? "block" : "none";
-    }
-    if (this.detailsVisible) {
-      this.updateDetailsOverlay();
-    }
-  }
 
   /** Rebuild the details overlay content from current decoder state + live stats. */
-  private updateDetailsOverlay(): void {
-    try {
-      this._updateDetailsOverlayImpl();
-    } catch (e: any) {
-      console.warn("Details overlay render error:", e);
-    }
-  }
 
-  private _updateDetailsOverlayImpl(): void {
-    const el = document.getElementById("details-overlay");
-    if (!el || !this.header) return;
-
-    const h = this.header;
-    const dimW = this.decoder.lastGopWidth || h.width;
-    const dimH = this.decoder.lastGopHeight || h.height;
-
-    const viewport = document.getElementById("viewport");
-    const viewportRect = viewport?.getBoundingClientRect();
-    const vpW = viewportRect ? Math.round(viewportRect.width) : 0;
-    const vpH = viewportRect ? Math.round(viewportRect.height) : 0;
-
-    el.innerHTML = buildDetailsOverlayHTML({
-      header: h,
-      platforms: this._sidecarMeta?.platforms ?? [],
-      dimW,
-      dimH,
-      frameCount: this.decoder.frameCount,
-      streaming: this.decoder.streaming,
-      decoderLabel: this.hasWorker ? "Web Worker" : "Main thread",
-      vpW,
-      vpH,
-      totalGopBlocks: this.decoder.totalGopBlocks,
-      currentGopBlock: this.decoder.currentGopBlock,
-      currentGopStartFrame: this.decoder.currentGopStartFrame,
-      currentGopFrameCount: this.decoder.currentGopFrameCount,
-      decodeTimes: this._decodeTimes,
-      frameQueueLen: this.decoder.frameQueueLength,
-      nextQueueLen: this.decoder.nextQueueLength,
-      cacheHit: this.decoder.lastFrameCacheHit,
-      hasCachedAudio: this.audio.hasCachedBuffer,
-      cachedAudioDuration: this.audio.cachedBufferDuration,
-      audioContextState: this.audio.contextState,
-      audioSourceActive: this.audio.hasActiveSource,
-      audioTimeline: this.audio.timelineDiagnostics,
-      audioOnlyPreDecodes: this.decoder.audioOnlyPreDecodes,
-      gopCacheSize: this.decoder.gopCacheSize,
-      gopCacheBytes: this.decoder.gopCacheBytes,
-      prefetchQueueLen: this.decoder.prefetchQueueLength,
-      decodedQueueBytes: this.decoder.decodedQueueBytes,
-      bgDecodesLaunched: this.decoder.backgroundDecodesLaunched,
-      bgDecodesSkipped: this.decoder.backgroundDecodesSkipped,
-      totalDecodedBlocks: this.decoder.totalDecodedBlocks,
-      bandwidthEstimate: this.decoder.bandwidthEstimate,
-    });
-
-    // Redraw the performance plot whenever the overlay is rebuilt.
-    this._drawPerfPlot();
-  }
 
   /** Start periodic performance monitoring: collect plot samples, draw
    *  cached scrubber regions, and redraw the performance plot canvas.
@@ -1072,9 +1021,7 @@ class WatchApp {
       }
 
       // Keep the details overlay live during playback.
-      if (this.detailsVisible) {
-        this.updateDetailsOverlay();
-      }
+      this.overlay.render();
 
       // Only start audio while playing. Frame-stepping / scrubbing while
       // paused must stay silent — starting a new source per step would

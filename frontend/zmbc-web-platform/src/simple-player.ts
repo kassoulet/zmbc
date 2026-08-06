@@ -10,8 +10,8 @@ import { CRTPreset, ScalingMode } from "zmbc-web-player-shared/shaders";
 import { getPlayerScaling, savePlayerScaling } from "zmbc-web-player-shared/user-preferences";
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
 import { AudioTimeline, type AudioTimelineHost } from "zmbc-web-player-shared/audio-timeline";
+import { DetailsOverlayController } from "zmbc-web-player-shared/details-overlay-controller";
 import { gopAudioOffset, resyncFrame } from "zmbc-web-player-shared/audio-sync";
-import { buildDetailsOverlayHTML } from "zmbc-web-player-shared/details-overlay";
 import JSZip from "jszip";
 import { canvasToBlob, isAvifSupported } from "zmbc-web-player-shared/image-format";
 import { isCrtEnabled } from "./features";
@@ -152,7 +152,9 @@ export class Player {
   private _decodeTimes: number[] = [];
 
   /** Whether the details overlay is visible. */
-  private _detailsVisible = false;
+  /** F1 overlay — visibility + data plumbing live in the shared controller
+   *  (OPUS-REVIEW.md R1, presentation half). */
+  private overlay!: DetailsOverlayController;
 
   constructor() {
     const decodeWorker = new Worker(
@@ -161,6 +163,12 @@ export class Player {
     );
     this.decoder = new Decoder(decodeWorker);
     this.timeline = new AudioTimeline(this._audioHost());
+    this.overlay = new DetailsOverlayController({
+      decoder: this.decoder,
+      audio: this.timeline.audio,
+      decodeTimes: this._decodeTimes,
+      decoderLabel: "Web Worker",
+    });
     const canvas = document.getElementById("canvas") as HTMLCanvasElement;
     canvas.tabIndex = 0;
     canvas.setAttribute("role", "button");
@@ -735,9 +743,7 @@ export class Player {
       }
 
       // Keep the details overlay live during playback.
-      if (this._detailsVisible) {
-        this.updateDetailsOverlay();
-      }
+      this.overlay.render();
 
       // Only start audio while playing. Scrubbing / frame-stepping while
       // paused must stay silent — starting a new source per step would
@@ -761,72 +767,9 @@ export class Player {
   // ── Details overlay (merged video info + performance + cache) ────
 
   /** Toggle the details overlay. */
-  private toggleDetails(): void {
-    this._detailsVisible = !this._detailsVisible;
-    const el = document.getElementById("details-overlay");
-    if (el) {
-      el.style.display = this._detailsVisible ? "block" : "none";
-    }
-    if (this._detailsVisible) {
-      this.updateDetailsOverlay();
-    }
-  }
 
   /** Rebuild the details overlay content. */
-  private updateDetailsOverlay(): void {
-    try {
-      this._updateDetailsOverlayImpl();
-    } catch (e: any) {
-      console.warn("Details overlay render error:", e);
-    }
-  }
 
-  private _updateDetailsOverlayImpl(): void {
-    const el = document.getElementById("details-overlay");
-    if (!el || !this.header) return;
-
-    const h = this.header;
-    const dimW = this.decoder.lastGopWidth || h.width;
-    const dimH = this.decoder.lastGopHeight || h.height;
-
-    const viewport = document.getElementById("viewport");
-    const viewportRect = viewport?.getBoundingClientRect();
-    const vpW = viewportRect ? Math.round(viewportRect.width) : 0;
-    const vpH = viewportRect ? Math.round(viewportRect.height) : 0;
-
-    el.innerHTML = buildDetailsOverlayHTML({
-      header: h,
-      dimW,
-      dimH,
-      frameCount: this.decoder.frameCount,
-      streaming: this.decoder.streaming,
-      decoderLabel: "Web Worker",
-      vpW,
-      vpH,
-      totalGopBlocks: this.decoder.totalGopBlocks,
-      currentGopBlock: this.decoder.currentGopBlock,
-      currentGopStartFrame: this.decoder.currentGopStartFrame,
-      currentGopFrameCount: this.decoder.currentGopFrameCount,
-      decodeTimes: this._decodeTimes,
-      frameQueueLen: this.decoder.frameQueueLength,
-      nextQueueLen: this.decoder.nextQueueLength,
-      cacheHit: this.decoder.lastFrameCacheHit,
-      hasCachedAudio: this.audio.hasCachedBuffer,
-      cachedAudioDuration: this.audio.cachedBufferDuration,
-      audioContextState: this.audio.contextState,
-      audioSourceActive: this.audio.hasActiveSource,
-      audioTimeline: this.audio.timelineDiagnostics,
-      audioOnlyPreDecodes: this.decoder.audioOnlyPreDecodes,
-      gopCacheSize: this.decoder.gopCacheSize,
-      gopCacheBytes: this.decoder.gopCacheBytes,
-      prefetchQueueLen: this.decoder.prefetchQueueLength,
-      decodedQueueBytes: this.decoder.decodedQueueBytes,
-      bgDecodesLaunched: this.decoder.backgroundDecodesLaunched,
-      bgDecodesSkipped: this.decoder.backgroundDecodesSkipped,
-      totalDecodedBlocks: this.decoder.totalDecodedBlocks,
-      bandwidthEstimate: 0,
-    });
-  }
 
   // ── PNG export ──────────────────────────────────────────────────────
 
@@ -935,7 +878,7 @@ export class Player {
         case " ": e.preventDefault(); this.togglePlay(); break;
         case "ArrowRight": this.pause(); this.seekTo(Math.min(max > 0 ? max - 1 : 0, this.currentFrame + 1)); break;
         case "ArrowLeft": this.pause(); this.seekTo(Math.max(0, this.currentFrame - 1)); break;
-        case "F1": e.preventDefault(); this.toggleDetails(); break;
+        case "F1": e.preventDefault(); this.overlay.toggle(); break;
       }
     };
   }
