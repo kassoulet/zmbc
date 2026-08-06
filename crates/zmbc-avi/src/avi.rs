@@ -176,6 +176,39 @@ impl<R: Read + Seek> AviReader<R> {
             }
         }
     }
+
+    /// Read the next chunk's fourcc + size and skip its payload (and
+    /// padding) without buffering it. Used by cheap probe passes that only
+    /// need counts/durations — a full `next_chunk` would transiently copy
+    /// the whole `movi` payload for no reason.
+    pub fn next_chunk_skip(&mut self) -> Result<Option<([u8; 4], u64)>, String> {
+        if self.movi_remaining == 0 {
+            return Ok(None);
+        }
+
+        let mut tag = [0u8; 4];
+        match self.inner.read_exact(&mut tag) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(format!("AVI: read chunk tag: {e}")),
+        }
+        let size = self
+            .inner
+            .read_u32::<LittleEndian>()
+            .map_err(|e| format!("AVI: read chunk size: {e}"))?;
+        if size as usize > MAX_CHUNK_BYTES {
+            return Err(format!(
+                "AVI: chunk size {size} exceeds {MAX_CHUNK_BYTES}-byte safety cap (likely malformed)"
+            ));
+        }
+        let padded = size as u64 + (size as u64 & 1);
+        self.inner
+            .seek(SeekFrom::Current(padded as i64))
+            .map_err(|e| format!("AVI: skip chunk payload: {e}"))?;
+        self.movi_remaining = self.movi_remaining.saturating_sub(8 + padded);
+
+        Ok(Some((tag, size as u64)))
+    }
 }
 
 /// Check if a chunk fourcc is an audio chunk.

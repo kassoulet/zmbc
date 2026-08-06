@@ -34,6 +34,13 @@
 //! ffmpeg's stdout write blocks, then ffmpeg stalls. The system
 //! self-throttles to whatever rate the main thread can keep up with.
 //!
+//! **§native:** ZMBV+PCM AVI inputs skip ffmpeg entirely. `probe_native`
+//! (first-keyframe decode via `zmbv-decoder`) replaces `ffprobe_video`,
+//! a native reader thread (same `sync_channel(1)` contract) replaces the
+//! pipe + `stream_read_frames`, the AVI's own `01wb` PCM chunks feed the
+//! same `flac_slices_from_pcm` audio pipeline, and pal8 uses the stream's
+//! own palette. See `crate::native_avi`.
+//!
 //! 4. **Pipeline-parallel per-GOP encode + write.** When GOP(N) fills
 //! up, the frame buffer is handed to a background worker thread that
 //! calls [`crate::encode_one_gop`]. While the worker encodes GOP(N),
@@ -112,8 +119,8 @@ use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
 use crate::pack::{effective_audio_sample_rate, keyframe_interval_frames, BatchProgress};
 use crate::temp::TempDir;
 use crate::validation::{
-    detect_zoom, detect_zoom_content_video, is_dos_resolution, validate_concat_inputs,
-    validate_reencode_target,
+    detect_zoom, detect_zoom_content_from_rgba_frames, detect_zoom_content_video,
+    is_dos_resolution, validate_concat_inputs, validate_reencode_target,
 };
 
 /// `--from-video` entry point.
@@ -154,11 +161,21 @@ pub(crate) fn run_encode_from_video(
 
     // ── 1. Probe all inputs upfront ─────────────────────────────────
     let mut probes: Vec<crate::ffmpeg::VideoProbe> = Vec::with_capacity(video_paths.len());
+    // §native: ZMBV+PCM AVI inputs are probed (and later decoded) entirely
+    // in-process via zmbc-avi + zmbv-decoder — no ffmpeg — while every other
+    // input keeps the ffprobe path. `native_inputs[vi]` is `Some` only when
+    // input vi is a native ZMBV AVI (see `crate::native_avi::probe_native`).
+    let mut native_inputs: Vec<Option<crate::native_avi::NativeInput>> =
+        Vec::with_capacity(video_paths.len());
     for video_path in video_paths {
         eprintln!("[zmbc-encoder] probing video: {video_path}");
-        let probe = ffprobe_video(video_path)?;
+        let native = crate::native_avi::probe_native(video_path)?;
+        let probe = match &native {
+            Some(n) => n.probe.clone(),
+            None => ffprobe_video(video_path)?,
+        };
         eprintln!(
-            "[zmbc-encoder] detected: {}x{} pix_fmt={:?} framerate={}/{} audio={}{}",
+            "[zmbc-encoder] detected: {}x{} pix_fmt={:?} framerate={}/{} audio={}{}{}",
             probe.width,
             probe.height,
             probe.pixel_format,
@@ -172,9 +189,15 @@ pub(crate) fn run_encode_from_video(
                 )
             } else {
                 String::new()
+            },
+            if native.is_some() {
+                " [native ZMBV decode, no ffmpeg]"
+            } else {
+                ""
             }
         );
         probes.push(probe);
+        native_inputs.push(native);
     }
 
     // ── 1.5 External audio probe (before concat validation) ────────
@@ -329,9 +352,23 @@ pub(crate) fn run_encode_from_video(
             );
             // 2) ambiguous native DOS resolution (e.g. 640×400 could be
             //    native or a 2× scaled 320×200). Probe decoded pixels to
-            //    decide.
+            //    decide. Native ZMBV inputs decode a small in-process RGBA
+            //    sample; everything else shells out to ffmpeg.
             let video_path = &video_paths[input_idx];
-            match detect_zoom_content_video(video_path, p.width, p.height, p.duration_secs) {
+            let result = if native_inputs[input_idx].is_some() {
+                match crate::native_avi::native_rgba_sample(video_path, p.width, p.height, 8) {
+                    Ok(frames) => Ok(detect_zoom_content_from_rgba_frames(
+                        &frames,
+                        p.width as usize,
+                        p.height as usize,
+                    )
+                    .map(|z| (p.width / z as u16, p.height / z as u16))),
+                    Err(e) => Err(e),
+                }
+            } else {
+                detect_zoom_content_video(video_path, p.width, p.height, p.duration_secs)
+            };
+            match result {
                 Ok(Some((native_w, native_h))) => {
                     w = native_w;
                     h = native_h;
@@ -428,6 +465,24 @@ pub(crate) fn run_encode_from_video(
 
     // (1-frame probe is now done per-video in the loop below)
 
+    // §native: per-input frame-source decision. A native ZMBV input's frames
+    // can only be produced in-process when they need NO conversion: the
+    // stream's own pixel format equals the negotiated one (no force-pal8, no
+    // variants coercion), and when the file is pal8 the palette is shared
+    // across every input — only safe when the whole batch is native (a mixed
+    // native/ffmpeg pal8 concat falls back to ffmpeg so all pal8 frames share
+    // the palettegen palette).
+    let all_native = native_inputs.iter().all(|n| n.is_some());
+    let native_source_ok: Vec<bool> = probes
+        .iter()
+        .enumerate()
+        .map(|(vi, p)| {
+            native_inputs[vi].is_some()
+                && p.pixel_format == target_pf
+                && (target_pf != PixelFormat::Pal8 || all_native)
+        })
+        .collect();
+
     // ── 6. pal8: extract palette (1 ffmpeg call) + luma-sort + remap ─
     // The remap map is sent to the reader thread so each raw 8-bit
     // frame is remapped to the sorted palette as it arrives, not in a
@@ -435,19 +490,36 @@ pub(crate) fn run_encode_from_video(
     // streaming equivalent of the reference path's
     // `for frame in raw_frames.iter_mut() { remap_pal8_indices_in_place(...); }`
     // loop.
+    //
+    // §native: an all-native pal8 batch skips ffmpeg entirely — the palette
+    // comes straight from the ZMBV stream's first keyframe and the frames'
+    // 8-bit indices already reference it (no palettegen, no luma-sort remap;
+    // the colors are the DOSBox video-mode palette, exactly as captured).
     let mut palette_for_encoder: Option<[u8; 768]> = None;
     let mut pal8_remap: Option<[u8; 256]> = None;
     let mut palette_png_path: Option<std::path::PathBuf> = None;
     if target_pf == PixelFormat::Pal8 {
-        let palette_png = staging.path().join("palette.png");
-        let palette_raw = staging.path().join("palette.rgb24");
-        let pal = extract_pal8_palette_raw(&video_paths[0], &palette_png, &palette_raw)?;
-        eprintln!("[zmbc-encoder] pal8 palette extracted (768 bytes)");
-        let (sorted_palette, old_to_new) = zmbc_core::encode::sort_palette_by_luma_with_map(&pal);
-        eprintln!("[zmbc-encoder] pal8 palette sorted by luma");
-        palette_for_encoder = Some(sorted_palette);
-        pal8_remap = Some(old_to_new);
-        palette_png_path = Some(palette_png);
+        if all_native && native_source_ok.iter().all(|ok| *ok) {
+            let pal = native_inputs[0]
+                .as_ref()
+                .and_then(|n| n.palette)
+                .ok_or_else(|| "native pal8 source has no palette".to_string())?;
+            eprintln!("[zmbc-encoder] pal8 palette from native ZMBV stream (768 bytes, unsorted)");
+            palette_for_encoder = Some(pal);
+            pal8_remap = None;
+            palette_png_path = None;
+        } else {
+            let palette_png = staging.path().join("palette.png");
+            let palette_raw = staging.path().join("palette.rgb24");
+            let pal = extract_pal8_palette_raw(&video_paths[0], &palette_png, &palette_raw)?;
+            eprintln!("[zmbc-encoder] pal8 palette extracted (768 bytes)");
+            let (sorted_palette, old_to_new) =
+                zmbc_core::encode::sort_palette_by_luma_with_map(&pal);
+            eprintln!("[zmbc-encoder] pal8 palette sorted by luma");
+            palette_for_encoder = Some(sorted_palette);
+            pal8_remap = Some(old_to_new);
+            palette_png_path = Some(palette_png);
+        }
     }
 
     // ── 7. Audio extraction (upfront, concatenated across all inputs) ─
@@ -476,14 +548,26 @@ pub(crate) fn run_encode_from_video(
     } else if crate::audio_codec_has_audio(audio_codec) {
         eprintln!("[zmbc-encoder] extracting per-frame FLAC audio");
         let mut all_slices = Vec::new();
-        for video_path in video_paths {
-            let slices = extract_per_frame_flac(
-                video_path,
-                probe.framerate,
-                staging.path(),
-                probe.audio_sample_rate,
-                probe.audio_channels,
-            )?;
+        for (vi, video_path) in video_paths.iter().enumerate() {
+            // §native: ZMBV+PCM AVIs slice their own audio chunks in-process
+            // (per-input params; ffmpeg inputs keep the first probe's params,
+            // unchanged from the prior behaviour).
+            let slices = if let Some(native) = &native_inputs[vi] {
+                crate::native_avi::native_audio_slices(
+                    video_path,
+                    native.probe.framerate,
+                    native.probe.audio_sample_rate,
+                    native.probe.audio_channels,
+                )?
+            } else {
+                extract_per_frame_flac(
+                    video_path,
+                    probe.framerate,
+                    staging.path(),
+                    probe.audio_sample_rate,
+                    probe.audio_channels,
+                )?
+            };
             all_slices.extend(slices);
         }
         eprintln!(
@@ -848,41 +932,63 @@ pub(crate) fn run_encode_from_video(
             (p_in.framerate.num, p_in.framerate.den)
         };
 
-        let actual_frame_size = detect_raw_frame_layout(
-            video_path,
-            input_pf,
-            &staging,
-            p_in.width,
-            p_in.height,
-            scale_target,
-        )?;
-
-        let reader_frame_size = actual_frame_size;
+        let native_src = native_source_ok[vi];
         let reader_pixel_bytes = clip_w as usize * clip_h as usize * input_pf.bpp_bytes();
+        let reader_frame_size = if native_src {
+            // §native: ZMBV frames are exactly pixel_bytes — no ffmpeg suffix.
+            reader_pixel_bytes
+        } else {
+            detect_raw_frame_layout(
+                video_path,
+                input_pf,
+                &staging,
+                p_in.width,
+                p_in.height,
+                scale_target,
+            )?
+        };
         let reader_pal8_remap = pal8_remap;
 
-        // Spawn ffmpeg pipe + reader thread for this input. the pipe
-        // converts each input to its OWN native pixel format (variants mode),
-        // so per-GOP raw layouts differ across inputs.
+        // Spawn the frame source + reader thread for this input. §native:
+        // ZMBV+PCM AVIs are decoded fully in-process (zmbc-avi +
+        // zmbv-decoder); everything else keeps the ffmpeg rawvideo pipe.
+        // the pipe converts each input to its OWN native pixel format
+        // (variants mode), so per-GOP raw layouts differ across inputs.
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
-        let mut ffmpeg_child = spawn_ffmpeg_video_pipe(
-            video_path,
-            input_pf,
-            scale_target,
-            palette_png_path.as_deref(),
-            Some(target_framerate),
-        )?;
-        let stdout = ffmpeg_child
-            .stdout
-            .take()
-            .ok_or_else(|| "ffmpeg stdout was not piped".to_string())?;
+        let mut ffmpeg_child: Option<Child> = None;
+        let reader_thread = if native_src {
+            eprintln!("[zmbc-encoder] native ZMBV decode: {video_path}");
+            let src_w = p_in.width;
+            let src_h = p_in.height;
+            let path = video_path.clone();
+            let fsize = reader_frame_size;
+            thread::spawn(move || {
+                crate::native_avi::read_frames_native(
+                    &path, src_w, src_h, clip_w, clip_h, fsize, frame_tx,
+                );
+            })
+        } else {
+            let mut child = spawn_ffmpeg_video_pipe(
+                video_path,
+                input_pf,
+                scale_target,
+                palette_png_path.as_deref(),
+                Some(target_framerate),
+            )?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "ffmpeg stdout was not piped".to_string())?;
 
-        let rf_size = reader_frame_size;
-        let rp_bytes = reader_pixel_bytes;
-        let rp_remap = reader_pal8_remap;
-        let reader_thread = thread::spawn(move || {
-            stream_read_frames(stdout, rf_size, rp_bytes, rp_remap, frame_tx);
-        });
+            let rf_size = reader_frame_size;
+            let rp_bytes = reader_pixel_bytes;
+            let rp_remap = reader_pal8_remap;
+            let t = thread::spawn(move || {
+                stream_read_frames(stdout, rf_size, rp_bytes, rp_remap, frame_tx);
+            });
+            ffmpeg_child = Some(child);
+            t
+        };
 
         // Receive frames from this video's pipe.
         loop {
@@ -950,32 +1056,35 @@ pub(crate) fn run_encode_from_video(
                         let _ = w.join();
                     }
                     let _ = reader_thread.join();
-                    let _ = ffmpeg_child.kill();
-                    let _ = ffmpeg_child.wait();
+                    if let Some(mut child) = ffmpeg_child {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     return Err(e);
                 }
                 Err(_) => break, // pipe drained for this video
             }
         }
 
-        // Wait for ffmpeg + reader thread for this video.
+        // Wait for the frame source + reader thread for this video. A native
+        // source has no child process; an ffmpeg source must exit cleanly.
         let _ = reader_thread.join();
-        let status = ffmpeg_child
-            .wait()
-            .map_err(|e| format!("ffmpeg wait: {e}"))?;
-        if !status.success() {
-            pb.finish_and_clear();
-            drop(gop_tx);
-            for w in workers {
-                let _ = w.join();
+        if let Some(mut child) = ffmpeg_child {
+            let status = child.wait().map_err(|e| format!("ffmpeg wait: {e}"))?;
+            if !status.success() {
+                pb.finish_and_clear();
+                drop(gop_tx);
+                for w in workers {
+                    let _ = w.join();
+                }
+                return Err(format!(
+                    "ffmpeg exited with non-zero status: {status} \
+                     (input {}/{}, after {} frames encoded)",
+                    vi + 1,
+                    video_paths.len(),
+                    total_frames
+                ));
             }
-            return Err(format!(
-                "ffmpeg exited with non-zero status: {status} \
-                 (input {}/{}, after {} frames encoded)",
-                vi + 1,
-                video_paths.len(),
-                total_frames
-            ));
         }
     }
 

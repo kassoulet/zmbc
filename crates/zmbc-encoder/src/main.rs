@@ -12,6 +12,7 @@ mod estimate;
 mod ffmpeg;
 mod footer_tracker;
 mod info;
+mod native_avi;
 mod pack;
 mod report;
 mod streaming;

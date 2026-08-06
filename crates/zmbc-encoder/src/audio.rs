@@ -1,9 +1,10 @@
 //! Per-frame FLAC audio extraction, decode, and per-GOP atomic splice.
 //!
-//! Handles the full audio pipeline: PCM extraction via ffmpeg,
-//! per-frame FLAC encoding, FLAC decode back to PCM, continuous
-//! GOP-wide FLAC re-encode, and raw codec-stream storage (§R.9 — the
-//! FLAC/Opus payload is written verbatim, no zlib/zstd wrapper).
+//! Handles the full audio pipeline: PCM extraction (via ffmpeg for
+//! arbitrary containers, or natively from ZMBV+PCM AVI chunks), per-frame
+//! FLAC encoding, FLAC decode back to PCM, continuous GOP-wide FLAC
+//! re-encode, and raw codec-stream storage (§R.9 — the FLAC/Opus payload
+//! is written verbatim, no zlib/zstd wrapper).
 
 use std::path::Path;
 
@@ -131,6 +132,19 @@ pub(crate) fn extract_per_frame_flac(
 
     let pcm_bytes =
         std::fs::read(&pcm_path).map_err(|e| format!("read pcm {}: {e}", pcm_path.display()))?;
+    flac_slices_from_pcm(&pcm_bytes, fr, sample_rate, channels)
+}
+
+/// Slice raw interleaved 16-bit little-endian PCM into one FLAC stream per
+/// video frame and encode them (in parallel). Shared by the ffmpeg PCM
+/// extraction path ([`extract_per_frame_flac`]) and the native ZMBV+PCM
+/// AVI path ([`crate::native_avi::native_audio_slices`]).
+pub(crate) fn flac_slices_from_pcm(
+    pcm_bytes: &[u8],
+    fr: Framerate,
+    sample_rate: u32,
+    channels: u8,
+) -> Result<Vec<Vec<u8>>, String> {
     let bytes_per_pair = (channels as usize) * 2;
     if pcm_bytes.len() % bytes_per_pair != 0 {
         return Err(format!(

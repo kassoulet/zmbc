@@ -22,7 +22,7 @@ The `encode` subcommand has three mutually exclusive input sources:
 
 | Input flag | Source type | Auto-detects |
 |---|---|---|
-| `--from-video <FILE>…` | Source video (AVI, MKV, MP4…) via ffmpeg | Resolution, framerate, pixel format, audio |
+| `--from-video <FILE>…` | Source video (AVI, MKV, MP4…) — ZMBV+PCM AVIs are decoded natively in-process; other containers use ffmpeg | Resolution, framerate, pixel format, audio |
 | `--from-zmbc <FILE>` | Existing `.zmbc` file for re-encode | All params from source header |
 | `--input <FILE>` | Flat size-prefixed binary (advanced/testing) | Nothing — all params required |
 
@@ -89,8 +89,16 @@ palette preservation — first GOP's palette is used for all keyframes).
 
 ### `--from-video` — Encode from source video
 
-Encode a video file (AVI, MKV, MP4, etc.) by piping raw frames through
-ffmpeg. Supports concatenation of multiple input files.
+Encode a video file (AVI, MKV, MP4, etc.). Supports concatenation of
+multiple input files.
+
+**ZMBV+PCM AVIs are decoded natively** — DOSBox-style captures (codec
+fourcc `ZMBV` + uncompressed PCM audio) are demuxed with `zmbc-avi` and
+frame-decoded with `zmbv-decoder` entirely in-process, with no ffmpeg
+spawned at all (probe, zoom detection, audio extraction and frame decode
+all run in Rust). The output is byte-identical to the ffmpeg path.
+Non-ZMBV containers (MKV, MP4, …) keep the ffmpeg pipe; pal8 captures
+use the stream's own palette (no palettegen).
 
 ```bash
 # Single input

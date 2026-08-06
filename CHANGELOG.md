@@ -15,6 +15,23 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **Native ZMBV+PCM AVI input — no ffmpeg for DOSBox captures:**
+  `encode --from-video` now demuxes ZMBV-encoded AVIs (`zmbc-avi`
+  `AviReader`) and decodes frames (`zmbv-decoder`) entirely in-process:
+  probe (real stream pixel format from the first keyframe, not the often
+  wrong BITMAPINFO), content-based zoom detection (native RGBA sample),
+  per-frame FLAC audio slicing straight from the `01wb` PCM chunks, and
+  the streaming frame reader all run in Rust with **zero ffmpeg
+  spawns** — verified byte-identical output to the ffmpeg path on
+  Xrgb8888 (with/without PCM audio) and pal8 captures. Pal8 sources use
+  the stream's own 768-byte palette (no palettegen/luma-sort remap);
+  DOSBox "screen unchanged" empty chunks are skipped like ffmpeg's
+  demuxer. Non-ZMBV containers keep the ffmpeg pipe unchanged; inputs
+  needing palette conversion (force-pal8, heterogeneous variants concat)
+  fall back to ffmpeg per input. New `native_avi.rs` module + unit tests
+  (synthetic ZMBV AVI builder); `zmbc-avi` gains `next_chunk_skip()` for
+  header-only probe passes. Touched: `zmbc-encoder` (streaming,
+  audio, native_avi), `zmbc-avi`.
 - **ZIDX index moved to the start of the file (§E.7) + per-GOP frame
   counts as one byte:** the `"ZIDX"` chunk now always sits immediately
   after the `"ZMBC"` header chunk (no header flag selects the
