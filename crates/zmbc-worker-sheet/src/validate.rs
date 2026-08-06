@@ -6,9 +6,10 @@
 //! 1. **Header chunk** — first fourcc must be `"ZMBC"`, content long enough to
 //!    cover `HEADER_SIZE - 4`, and `ZmbcHeader::read` hard-rejects unknown
 //!    magic/version/enums and reserved flag bits.
-//! 2. **ZIDX walk** — `ZmbcIndex::parse_from_end` validates the sentinel,
-//!    per-entry CRC-32C, entry-count sanity, zero-size entries, and the
-//!    partition. A missing / corrupt footer index is itself a reject.
+//! 2. **ZIDX walk** — `ZmbcIndex::parse_from_start` reads the §E.7
+//!    at-start ZIDX chunk right after the header and verifies its CRC-32C,
+//!    entry-count sanity, and zero-size entries. A missing / corrupt
+//!    index is itself a reject.
 //! 3. **First-GOP CRC spot-check** — `read_chunk` verifies the stored CRC-32C
 //!    against the first `"GOP\0"` chunk's payload.
 //!
@@ -17,9 +18,7 @@
 
 use std::io::Cursor;
 
-use zmbc_core::{
-    chunk::read_chunk, footer::ZmbcIndex, header::FIRST_GOP_OFFSET, ZmbcHeader, HEADER_SIZE,
-};
+use zmbc_core::{chunk::read_chunk, footer::ZmbcIndex, ZmbcHeader, HEADER_SIZE};
 
 /// Result of a successful validation.
 #[derive(Debug, Clone)]
@@ -60,16 +59,14 @@ pub fn validate_zmbc(bytes: &[u8]) -> Result<ValidateOutcome, String> {
     let header =
         ZmbcHeader::read(&mut Cursor::new(&full_hdr)).map_err(|e| format!("bad header: {e}"))?;
 
-    // ── 2. ZIDX walk at EOF ──────────────────────────────────────────
-    // Passing 0 declared_frames selects parse_from_end's auto-derive mode;
-    // the real frame_count is cross-checked against it below.
-    let mut index = ZmbcIndex::parse_from_end(
-        &mut cur,
-        0,
-        file_size,
-        header.flags.has_index_frame_counts(),
-    )
-    .map_err(|e| format!("footer index: {e}"))?;
+    // ── 2. ZIDX walk ─────────────────────────────────────────────────
+    // §E.7: the index always sits right after the ZMBC header chunk.
+    // Passing 0 declared_frames selects the auto-derive mode;
+    // the real frame_count is cross-checked against it below. The
+    // header's u24 gop_count is passed as `declared_gops` so a stale
+    // index (mid-write / wrong reservation) is rejected.
+    let mut index = ZmbcIndex::parse_from_start(&mut cur, 0, header.gop_count, file_size)
+        .map_err(|e| format!("at-start index: {e}"))?;
     index.declared_frames = header.frame_count;
 
     if header.frame_count == 0 {
@@ -84,7 +81,9 @@ pub fn validate_zmbc(bytes: &[u8]) -> Result<ValidateOutcome, String> {
     }
 
     // ── 3. First-GOP CRC spot-check ──────────────────────────────────
-    cur.set_position(FIRST_GOP_OFFSET);
+    // §E.7 at-start files place the ZIDX chunk right after the header, so
+    // the walk starts at the index's gop_base.
+    cur.set_position(index.gop_base);
     let (first_name, first_payload) =
         read_chunk(&mut cur).map_err(|e| format!("first GOP chunk: {e}"))?;
     if &first_name != b"GOP\0" {
@@ -109,9 +108,11 @@ mod tests {
     use super::*;
     use zmbc_core::{
         chunk::write_chunk, CompressionType, Framerate, GopAudioStream, GopBlock, HeaderFlags,
-        PixelFormat, ZmbzEncoder, ZIDX_SENTINEL,
+        PixelFormat, ZmbzEncoder, INDEX_ENTRY_SIZE_AT_START, ZIDX_AT_START_COUNT_SIZE,
     };
 
+    /// §E.7 at-start fixture: ZMBC header chunk | ZIDX (u32 count +
+    /// 5-byte entries) | GOP chunks.
     fn build_chunked_fixture(n_gops: usize, frames_per_gop: u16) -> Vec<u8> {
         let width: u16 = 8;
         let height: u16 = 8;
@@ -119,7 +120,7 @@ mod tests {
         let compression = CompressionType::Zlib;
         let total_frames = (n_gops as u32) * (frames_per_gop as u32);
 
-        let mut header = zmbc_core::ZmbcHeader {
+        let header = zmbc_core::ZmbcHeader {
             width,
             height,
             pixel_format,
@@ -130,19 +131,18 @@ mod tests {
             audio_bits_per_sample: 0,
             framerate: Framerate { num: 60, den: 1 },
             frame_count: total_frames,
-            flags: HeaderFlags::FOOTER_PRESENT,
+            flags: HeaderFlags::EMPTY,
             display_aspect_ratio: zmbc_core::PAR_SQUARE,
+            gop_count: n_gops as u32,
         };
-        header.flags = HeaderFlags::FOOTER_PRESENT;
 
         let mut header_buf = Vec::new();
         header.write(&mut header_buf).unwrap();
         let header_content = header_buf[4..].to_vec();
 
-        let mut buf = Vec::new();
-        write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
-
+        // Encode GOP blocks first — sizes are needed before the ZIDX.
         let mut encoder = ZmbzEncoder::new(width, height, pixel_format, compression);
+        let mut gop_chunks: Vec<Vec<u8>> = Vec::new();
         let mut gop_sizes: Vec<u32> = Vec::new();
         for gop_idx in 0..n_gops {
             let mut frames: Vec<Vec<u8>> = Vec::with_capacity(frames_per_gop as usize);
@@ -162,16 +162,27 @@ mod tests {
             );
             let mut block_bytes = Vec::new();
             block.write(&mut block_bytes).unwrap();
-            write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
-            gop_sizes.push((zmbc_core::chunk::CHUNK_HEADER_SIZE + block_bytes.len()) as u32);
+            let chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + block_bytes.len()) as u32;
+            gop_chunks.push(block_bytes);
+            gop_sizes.push(chunk_size);
         }
 
-        let mut zidx_content = Vec::new();
+        let mut buf = Vec::new();
+        write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
+
+        // §E.7 at-start ZIDX: u32 count + 5-byte entries.
+        let mut zidx_content =
+            Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + n_gops * INDEX_ENTRY_SIZE_AT_START);
+        zidx_content.extend_from_slice(&(n_gops as u32).to_le_bytes());
         for &size in &gop_sizes {
             zidx_content.extend_from_slice(&size.to_le_bytes());
+            zidx_content.push(frames_per_gop.min(u8::MAX as u16) as u8);
         }
-        zidx_content.extend_from_slice(&ZIDX_SENTINEL);
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+
+        for block_bytes in &gop_chunks {
+            write_chunk(&mut buf, b"GOP\0", block_bytes).unwrap();
+        }
         buf
     }
 
@@ -187,7 +198,9 @@ mod tests {
     #[test]
     fn rejects_corrupted_first_gop_crc() {
         let mut bytes = build_chunked_fixture(2, 4);
-        let gop_start = 44 + 12; // first GOP chunk header
+        // First GOP chunk starts after header chunk (44) + ZIDX chunk
+        // (12 + 4 + 2×5 = 26) = offset 70.
+        let gop_start = 44 + 12 + 4 + 2 * INDEX_ENTRY_SIZE_AT_START;
         bytes[gop_start + 20] ^= 0xFF;
         let err = validate_zmbc(&bytes).unwrap_err();
         assert!(err.contains("first GOP") || err.contains("CRC"), "{err}");
@@ -201,11 +214,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_sentinel() {
+    fn rejects_bogus_index_crc() {
+        // §E.7: no sentinel anymore — a corrupt ZIDX chunk (bad CRC) must
+        // be rejected as a bogus index.
         let mut bytes = build_chunked_fixture(1, 4);
-        bytes.truncate(bytes.len() - 4);
+        let zidx_content_start = 44 + 12; // chunk header of the ZIDX
+        let zidx_content_len = ZIDX_AT_START_COUNT_SIZE + 1 * INDEX_ENTRY_SIZE_AT_START;
+        bytes[zidx_content_start + 6] ^= 0xFF;
         let err = validate_zmbc(&bytes).unwrap_err();
-        assert!(err.contains("footer index"), "{err}");
+        assert!(
+            err.contains("index") || err.contains("CRC") || err.contains("ZIDX"),
+            "{err}"
+        );
+        let _ = zidx_content_len;
     }
 
     #[test]

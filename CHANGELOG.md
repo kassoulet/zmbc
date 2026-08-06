@@ -15,6 +15,22 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **ZIDX index moved to the start of the file (§E.7) + per-GOP frame
+  counts as one byte:** the `"ZIDX"` chunk now always sits immediately
+  after the `"ZMBC"` header chunk (no header flag selects the
+  placement — the at-start layout is the only format), so a reader can
+  fetch header + index in one read. Content is `u32 entry_count` +
+  `M × 5` bytes (`u32 size | u8 frame_count`, no sentinel); GOPs are
+  capped at 255 frames and the encoder's default keyframe interval is
+  now 255. The header also gains a u24 `gop_count` (cross-checked
+  against the index's entry count to detect stale indexes). Encoders
+  reserve the fixed-size chunk at encode time and rewrite it in place at
+  finalize (a CRC mismatch means the index is bogus — readers fall back
+  to sequential scanning). Readers compute the GOP stream end from the Σ
+  of entry sizes, so the `"META"` chunk is now **appended after the
+  GOPs**. Touched: `zmbc-core` (footer/seekable/reader), desktop + wasm
+  encoders, wasm decoder, TS streaming decoder, `verify`, `validate`,
+  `tags`, `gop-stats`, FORMAT.md.
 - **GOP audio payloads stored raw — no zlib/zstd wrapper
   (`FLAG_AUDIO_PAYLOAD_RAW`):** `gop_audio_payload` no longer wraps the
   FLAC/Opus stream in a second zlib/zstd container (it bought ≤1% on

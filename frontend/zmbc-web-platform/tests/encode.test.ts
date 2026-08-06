@@ -84,8 +84,12 @@ function assertValidZmbcHeader(zmbc: Uint8Array, opts: {
   expect(dv.getUint32(19, true)).toBe(opts.fpsNum ?? 60);  // framerate_num
   expect(dv.getUint32(23, true)).toBe(opts.fpsDen ?? 1);   // framerate_den
   expect(dv.getUint32(27, true)).toBe(opts.frameCount);    // frame_count
-  // Flags byte (offset 31): should have footer_index bit set (0x01).
-  expect(dv.getUint8(31) & 0x01).toBe(1);                  // has_footer_index
+  // Flags byte (offset 31): the at-start ZIDX (§E.7) needs no index-layout
+  // flag, so a no-audio encode sets nothing.
+  expect(dv.getUint8(31)).toBe(0);                         // flags
+  // §E.7: u24 LE GOP count at offset 33..35 — back-patched by the encoder.
+  const gopCount = dv.getUint8(33) | (dv.getUint8(34) << 8) | (dv.getUint8(35) << 16);
+  expect(gopCount).toBeGreaterThan(0);                     // gop_count
 }
 
 // ── estimatePeakMemory unit tests ───────────────────────────────────────

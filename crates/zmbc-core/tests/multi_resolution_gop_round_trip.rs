@@ -15,10 +15,10 @@
 
 use std::io::Cursor;
 use zmbc_core::{
-    footer::{IndexEntry, Trailer},
     header::{AudioCodec, Framerate, HeaderFlags, ZmbcHeader},
-    CompressionType, ContainerBlock, GopAudioStream, GopBlock, GopVideoStream, PixelFormat,
-    SeekableZmbcReader, ZmbzDecoder, ZmbzEncoder,
+    write_chunk, CompressionType, ContainerBlock, GopAudioStream, GopBlock, GopVideoStream,
+    PixelFormat, SeekableZmbcReader, ZmbzDecoder, ZmbzEncoder, INDEX_ENTRY_SIZE_AT_START,
+    ZIDX_AT_START_COUNT_SIZE,
 };
 
 mod common;
@@ -41,7 +41,35 @@ fn encode_gop_video(w: u16, h: u16, frame_count: u16) -> GopVideoStream {
 fn build_multi_resolution_zmbc() -> Vec<u8> {
     let mut buf = Vec::new();
 
-    // Header: largest dimensions present in the stream.
+    // ── 1. Encode GOP blocks (sizes needed before the ZIDX is written) ──
+    // GOP 0: 8x8, 3 frames. GOP 1: 16x16, 3 frames.
+    let block_8x8 = GopBlock::with_audio(
+        3,
+        encode_gop_video(8, 8, 3),
+        GopAudioStream::default(),
+        8,
+        8,
+        0xFF,
+    );
+    let block_16x16 = GopBlock::with_audio(
+        3,
+        encode_gop_video(16, 16, 3),
+        GopAudioStream::default(),
+        16,
+        16,
+        0xFF,
+    );
+
+    let mut gop_bytes: Vec<Vec<u8>> = Vec::new();
+    let mut gop_chunk_sizes: Vec<u32> = Vec::new();
+    for block in [&block_8x8, &block_16x16] {
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).unwrap();
+        gop_chunk_sizes.push((zmbc_core::chunk::CHUNK_HEADER_SIZE + block_bytes.len()) as u32);
+        gop_bytes.push(block_bytes);
+    }
+
+    // ── 2. ZMBC header chunk (largest dimensions present in the stream) ──
     let header = ZmbcHeader {
         width: 16,
         height: 16,
@@ -53,40 +81,28 @@ fn build_multi_resolution_zmbc() -> Vec<u8> {
         audio_bits_per_sample: 0,
         framerate: Framerate { num: 60, den: 1 },
         frame_count: 6,
-        flags: HeaderFlags::FOOTER_PRESENT,
+        flags: HeaderFlags::EMPTY,
         display_aspect_ratio: zmbc_core::PAR_SQUARE,
+        gop_count: 2,
     };
-    header.write(&mut buf).unwrap();
+    let mut header_bytes = Vec::new();
+    header.write(&mut header_bytes).unwrap();
+    write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-    let mut gop_block_sizes: Vec<u32> = Vec::new();
-
-    // GOP 0: 8x8, 3 frames.
-    let video_8x8 = encode_gop_video(8, 8, 3);
-    let block_8x8 = GopBlock::with_audio(3, video_8x8, GopAudioStream::default(), 8, 8, 0xFF);
-    let block_start = buf.len() as u64;
-    block_8x8.write(&mut buf).unwrap();
-    gop_block_sizes.push((buf.len() as u64 - block_start) as u32);
-
-    // GOP 1: 16x16, 3 frames.
-    let video_16x16 = encode_gop_video(16, 16, 3);
-    let block_16x16 = GopBlock::with_audio(3, video_16x16, GopAudioStream::default(), 16, 16, 0xFF);
-    let block_start = buf.len() as u64;
-    block_16x16.write(&mut buf).unwrap();
-    gop_block_sizes.push((buf.len() as u64 - block_start) as u32);
-
-    // Footer index + trailer.
-    let index_start = buf.len() as u64;
-    let crc = crc32c::crc32c(&buf[..index_start as usize]);
-    // Flat trailer: legacy 4-byte entries (no frame-counts flag set).
-    for &size in &gop_block_sizes {
-        IndexEntry {
-            keyframe_block_size: size,
-            frame_count: 0,
-        }
-        .write_legacy(&mut buf)
-        .unwrap();
+    // ── 3. ZIDX at start: u32 count + 5-byte entries ──
+    let mut zidx_content =
+        Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + 2 * INDEX_ENTRY_SIZE_AT_START);
+    zidx_content.extend_from_slice(&2u32.to_le_bytes());
+    for (chunk_size, block) in gop_chunk_sizes.iter().zip(gop_bytes.iter()) {
+        zidx_content.extend_from_slice(&chunk_size.to_le_bytes());
+        zidx_content.push(3u8); // 3 frames per GOP.
     }
-    Trailer::new(index_start, crc).write(&mut buf).unwrap();
+    write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+
+    // ── 4. GopBlock chunks ──
+    for block_bytes in &gop_bytes {
+        write_chunk(&mut buf, b"GOP\0", block_bytes).unwrap();
+    }
 
     buf
 }

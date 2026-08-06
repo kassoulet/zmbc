@@ -271,7 +271,7 @@ pub(crate) fn run_encode_dispatch(
                 output,
                 zmbc_path,
                 n,
-                if emit_footer { ", footer index" } else { "" },
+                if emit_footer { ", at-start index" } else { "" },
             );
         })
     } else if let Some(input_path) = input {
@@ -327,7 +327,7 @@ pub(crate) fn run_encode_dispatch(
                 fr,
                 fr.hz(),
                 n,
-                if emit_footer { ", footer index" } else { "" },
+                if emit_footer { ", at-start index" } else { "" },
                 kf_note,
             );
         })
@@ -932,12 +932,25 @@ pub(crate) fn derive_card_thumbnail_path(zmbc_output: &str) -> String {
 // ── private helpers ───────────────────────────────────────────────────────
 
 /// Keyframe interval in frames for the re-encode path. `explicit == 0`
-/// selects the default of 256 frames (1 keyframe + 255 deltas).
+/// selects the default of 255 frames (1 keyframe + 254 deltas).
+///
+/// §E.7 caps GOP size at 255 frames because the at-start index entry stores
+/// the per-GOP frame count as a single byte. Explicit values above 255 are
+/// clamped (with a warning) rather than rejected, keeping existing CLI
+/// invocations with larger intervals working.
 pub(crate) fn keyframe_interval_frames(explicit: usize, _framerate: Framerate) -> usize {
     if explicit > 0 {
+        if explicit > u8::MAX as usize {
+            eprintln!(
+                "[zmbc-encoder] warning: keyframe interval {explicit} exceeds the §E.7 max of \
+                 {max} frames per GOP — clamping to {max}",
+                max = u8::MAX
+            );
+            return u8::MAX as usize;
+        }
         return explicit;
     }
-    256
+    u8::MAX as usize
 }
 
 /// Return the effective audio sample rate to store in the header.
@@ -1748,12 +1761,14 @@ fn write_zmbc_reencode(
         emit_time_audio,
         emit_time_audio,
     );
-    // Footer-index entries carry per-GOP frame counts (8-byte entries,
-    // FLAG_INDEX_FRAME_COUNTS) whenever a footer is emitted, so backward
-    // seeks can jump straight to the containing GOP instead of decoding
-    // from block 0. See `FooterIndexTracker::finalize`.
+    // Footer-index entries carry per-GOP frame counts. §E.7: the ZIDX
+    // chunk is reserved right after the header and rewritten in place once
+    // all GOPs are written. The entry count prefix + 5-byte entries (u32
+    // size | u8 frame_count) make the index readable from the file start;
+    // the GOP stream end is computed from the Σ of entry sizes. The header
+    // `gop_count` u24 is back-patched at finalize.
     if emit_footer {
-        header.flags = header.flags.with_index_frame_counts(true);
+        // gop_count is unknown until finalize (back-patched then).
     }
     // wrap header content (36 bytes = 40-byte header minus 4-byte MAGIC)
     // in a ZMBC chunk. The MAGIC is now the chunk fourcc at byte 0.
@@ -1779,8 +1794,16 @@ fn write_zmbc_reencode(
         .write(std::io::Cursor::new(&mut header_seed[..]))
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
-
+    // §E.7: reserve the ZIDX chunk. Worst case = one 1-frame GOP per frame;
+    // the actual count is ceil(total/interval) but reservation only needs to
+    // be an upper bound.
     let interval = interval_frames.max(1);
+    if emit_footer {
+        let max_gops = raw_frames.len().div_ceil(interval) as u32;
+        footer
+            .reserve_index_at_start(&mut writer, max_gops)
+            .map_err(|e| format!("reserve index: {e}"))?;
+    }
 
     let encode_start = Instant::now();
     let total_frames = raw_frames.len();

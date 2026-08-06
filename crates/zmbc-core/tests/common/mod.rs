@@ -16,9 +16,10 @@ use flacenc::error::Verify;
 use flacenc::source::MemSource;
 
 use zmbc_core::{
-    footer::{IndexEntry, Trailer},
+    footer::IndexEntry,
     header::{AudioCodec, Framerate, HeaderFlags, ZmbcHeader},
     CompressionType, GopAudioStream, GopBlock, GopVideoStream, PixelFormat, ZmbzEncoder,
+    INDEX_ENTRY_SIZE_AT_START, ZIDX_AT_START_COUNT_SIZE,
 };
 
 /// Default audio parameters used by the existing multi-GOP tests.
@@ -170,7 +171,20 @@ pub fn build_synthetic_zmbc(
         ));
     }
 
-    // Serialize header + GOP blocks + footer index.
+    // Serialize §E.7 at-start layout: ZMBC header chunk | ZIDX chunk
+    // (u32 count + 5-byte entries, no sentinel) | GOP chunks.
+    // GOP block sizes must be known before the ZIDX is written, so the
+    // blocks are serialized once here.
+    let mut gop_bytes: Vec<Vec<u8>> = Vec::with_capacity(gop_count);
+    let mut gop_block_sizes = Vec::with_capacity(gop_count);
+    for block in &gop_blocks {
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).unwrap();
+        gop_block_sizes
+            .push((zmbc_core::chunk::CHUNK_HEADER_SIZE as u32 + block_bytes.len() as u32) as u32);
+        gop_bytes.push(block_bytes);
+    }
+
     let mut buf = Vec::new();
     let header = ZmbcHeader {
         width,
@@ -185,29 +199,27 @@ pub fn build_synthetic_zmbc(
         frame_count: total_frames as u32,
         // §R.9: synthetic fixture mirrors the modern encoder — raw FLAC
         // audio payloads (no zlib/zstd wrapper).
-        flags: HeaderFlags::FOOTER_PRESENT.with_audio_payload_raw(true),
+        flags: HeaderFlags::EMPTY.with_audio_payload_raw(true),
         display_aspect_ratio: zmbc_core::PAR_SQUARE,
+        gop_count: gop_count as u32,
     };
-    header.write(&mut buf).unwrap();
+    let mut header_bytes = Vec::new();
+    header.write(&mut header_bytes).unwrap();
+    zmbc_core::write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-    for block in &gop_blocks {
-        let block_start = buf.len() as u64;
-        block.write(&mut buf).unwrap();
-        gop_block_sizes.push((buf.len() as u64 - block_start) as u32);
+    // ZIDX at start: u32 count + 5-byte entries.
+    let mut zidx_content =
+        Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + gop_count * INDEX_ENTRY_SIZE_AT_START);
+    zidx_content.extend_from_slice(&(gop_count as u32).to_le_bytes());
+    for (block, size) in gop_blocks.iter().zip(&gop_block_sizes) {
+        zidx_content.extend_from_slice(&size.to_le_bytes());
+        zidx_content.push(block.frame_count.min(u8::MAX as u16) as u8);
     }
+    zmbc_core::write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
 
-    let index_start = buf.len() as u64;
-    let crc = crc32c::crc32c(&buf[..index_start as usize]);
-    // Flat trailer: legacy 4-byte entries (no frame-counts flag set).
-    for &size in &gop_block_sizes {
-        IndexEntry {
-            keyframe_block_size: size,
-            frame_count: 0,
-        }
-        .write_legacy(&mut buf)
-        .unwrap();
+    for block_bytes in &gop_bytes {
+        zmbc_core::write_chunk(&mut buf, b"GOP\0", block_bytes).unwrap();
     }
-    Trailer::new(index_start, crc).write(&mut buf).unwrap();
 
     (buf, all_frames)
 }

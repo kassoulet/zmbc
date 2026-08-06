@@ -146,8 +146,8 @@ fn render_format_table(fmt: FormatKind<'_>) -> String {
                 format!(
                     "0x{:02X}{}",
                     header.flags.as_byte(),
-                    if header.flags.has_footer_index() {
-                        " (footer index present)"
+                    if header.gop_count > 0 {
+                        " (ZIDX index present)"
                     } else {
                         ""
                     }

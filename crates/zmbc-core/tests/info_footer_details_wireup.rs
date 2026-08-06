@@ -4,16 +4,16 @@
 //! removed the global stream CRC in favor of per-block (chunk)
 //! CRCs. This file tests structural footer index invariants that remain
 //! valid: index entry counts, per-GOP size round-trips, partition
-//! invariant (sum of GOP sizes == frame region bytes), and GOP offset
+//! invariant (sum of GOP sizes == GOP stream bytes), and GOP offset
 //! computation via prefix-sum.
 //!
-//! 1. Build a footered `.zmbc` in-process — header + N GOPs + index + trailer.
+//! 1. Build a §E.7 at-start `.zmbc` in-process — ZMBC header chunk +
+//!    ZIDX chunk (u32 count + 5-byte entries, no sentinel) + N GOP chunks.
 //! 2. The footer index is **per-GOP** (current GOP-atomic/9b). Each index entry
-//! is a `u32 LE keyframe_block_size`. Reader computes each GOP's
-//! absolute offset via cumulative-sum of preceding sizes.
+//! is a `u32 LE keyframe_block_size` + `u8 frame_count`. Reader computes
+//! each GOP's absolute offset via cumulative-sum of preceding sizes.
 //! 3. Open the file via `SeekableZmbcReader::new`. Assert:
-//! - Partition invariant: Σ `keyframe_block_size` values
-//! == `(index_start - HEADER_SIZE)`.
+//! - Partition invariant: Σ `keyframe_block_size` values == `stream_end - gop_base`.
 //! - Per-GOP relationship: `entries.len() × K == header.frame_count`
 //! holds **when GOPs are evenly sized** (the test fixture is).
 //! The current GOP-atomic format permits a trailing GOP of size < K, so
@@ -35,11 +35,10 @@
 
 use std::io::Cursor;
 
-use crc32c::crc32c_append;
-use zmbc_core::footer::{IndexEntry, Trailer};
 use zmbc_core::{
-    AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, HeaderFlags, PixelFormat,
-    SeekableZmbcReader, ZmbcHeader, ZmbzEncoder, HEADER_SIZE, PAR_SQUARE,
+    chunk::write_chunk, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
+    HeaderFlags, PixelFormat, SeekableZmbcReader, ZmbcHeader, ZmbzEncoder, FIRST_GOP_OFFSET,
+    PAR_SQUARE,
 };
 
 // ── Helpers ─────────────────────────────────────────────────────────────
@@ -71,10 +70,11 @@ fn rgb565_frame_with_id(w: u16, h: u16, frame_id: u8, gop_id: u8) -> Vec<u8> {
     raw
 }
 
-/// Construct a `.zmbc` byte buffer by hand with N GOPs of K frames
-/// each. Returns the assembled bytes (header + GOPs + index + trailer)
-/// and the per-GOP block-size vector — the same vector a writer's
-/// footer tracker would accumulate.
+/// Construct a §E.7 at-start `.zmbc` byte buffer by hand with N GOPs of
+/// K frames each. Layout: ZMBC header chunk | ZIDX chunk (`u32 count` +
+/// 5-byte entries, no sentinel) | GOP chunks. Returns the assembled
+/// bytes and the per-GOP chunk-wrapped block-size vector — the same
+/// vector a writer's footer tracker would accumulate.
 fn build_in_process_zmbc(num_gops: usize, frames_per_gop: usize) -> (Vec<u8>, Vec<u32>) {
     let w = 16u16;
     let h = 16u16;
@@ -92,16 +92,16 @@ fn build_in_process_zmbc(num_gops: usize, frames_per_gop: usize) -> (Vec<u8>, Ve
         audio_sample_rate: 0,
         framerate: Framerate { num: 60, den: 1 },
         frame_count,
-        flags: HeaderFlags::FOOTER_PRESENT,
+        flags: HeaderFlags::EMPTY,
         audio_bits_per_sample: 0,
         display_aspect_ratio: PAR_SQUARE,
+        gop_count: num_gops as u32,
     };
-    let mut buf: Vec<u8> = Vec::new();
-    header.write(&mut buf).expect("write header");
+    let mut header_bytes = Vec::new();
+    header.write(&mut header_bytes).expect("write header");
+    let header_content = header_bytes[4..].to_vec(); // strip MAGIC
 
-    // CRC seed against header bytes (mirrors FooterIndexTracker in zmbc-encoder).
-    let mut crc = crc32c::crc32c(&buf);
-
+    let mut gop_bytes: Vec<Vec<u8>> = Vec::with_capacity(num_gops);
     let mut gop_sizes: Vec<u32> = Vec::with_capacity(num_gops);
     for gop_idx in 0..num_gops {
         let gop_id = (gop_idx + 1) as u8;
@@ -125,31 +125,31 @@ fn build_in_process_zmbc(num_gops: usize, frames_per_gop: usize) -> (Vec<u8>, Ve
             0xFF,
         );
 
-        // Update whole-stream CRC over what we are about to write, then
-        // append the block's wire bytes. (Same domain as the writer's
-        // FooterIndexTracker.)
         let mut block_bytes = Vec::new();
         block
             .write(&mut block_bytes)
             .expect("GopBlock::write must succeed");
-        crc = crc32c_append(crc, &block_bytes);
-        gop_sizes.push(block_bytes.len() as u32);
-        buf.extend_from_slice(&block_bytes);
+        gop_sizes
+            .push((zmbc_core::chunk::CHUNK_HEADER_SIZE as u32 + block_bytes.len() as u32) as u32);
+        gop_bytes.push(block_bytes);
     }
 
-    // Index Array (legacy 4-byte entries) + Trailer (16 bytes).
-    let index_start = buf.len() as u64;
-    for sz in &gop_sizes {
-        IndexEntry {
-            keyframe_block_size: *sz,
-            frame_count: 0,
-        }
-        .write_legacy(&mut buf)
-        .expect("IndexEntry::write_legacy must succeed");
+    // Assemble: ZMBC chunk | ZIDX chunk | GOP chunks.
+    let mut buf: Vec<u8> = Vec::new();
+    write_chunk(&mut buf, b"ZMBC", &header_content).expect("write ZMBC chunk");
+
+    let mut zidx_content = Vec::new();
+    zidx_content.extend_from_slice(&(num_gops as u32).to_le_bytes());
+    for (i, size) in gop_sizes.iter().enumerate() {
+        zidx_content.extend_from_slice(&size.to_le_bytes());
+        zidx_content.push(frames_per_gop.min(u8::MAX as usize) as u8);
+        let _ = i;
     }
-    Trailer::new(index_start, crc)
-        .write(&mut buf)
-        .expect("Trailer::write must succeed");
+    write_chunk(&mut buf, b"ZIDX", &zidx_content).expect("write ZIDX chunk");
+
+    for block_bytes in &gop_bytes {
+        write_chunk(&mut buf, b"GOP\0", block_bytes).expect("write GOP chunk");
+    }
 
     (buf, gop_sizes)
 }
@@ -157,39 +157,34 @@ fn build_in_process_zmbc(num_gops: usize, frames_per_gop: usize) -> (Vec<u8>, Ve
 // ── Tests ──────────────────────────────────────────────────────────────
 
 /// Every seal on the wire-up:
-/// - Cached CRC is exposed.
-/// - Cached CRC equals trailer-stored CRC (the constructor verified it).
-/// - Sum of GOP sizes equals the on-disk frame region bytes
-/// (the partition validation `ZmbcIndex::parse_from_end` enforces).
+/// - Sum of GOP sizes equals the on-disk GOP stream bytes
+///   (`stream_end - gop_base`).
 /// - GOP count × implied K matches `header.frame_count` for evenly-
-/// divisible inputs.
+///   divisible inputs.
 #[test]
 fn footer_index_structural_invariants_for_uniform_gops() {
     let num_gops = 5usize;
     let frames_per_gop = 4usize;
     let (bytes, expected_gop_sizes) = build_in_process_zmbc(num_gops, frames_per_gop);
 
-    // ── 1. Open via SeekableZmbcReader (parks the constructor's CRC walk). ─
+    // ── 1. Open via SeekableZmbcReader (parses the at-start ZIDX). ──
     let reader = SeekableZmbcReader::new(Cursor::new(bytes.clone()))
-        .expect("SeekableZmbcReader::new must succeed on a freshly assembled footered .zmbc");
+        .expect("SeekableZmbcReader::new must succeed on a freshly assembled at-start .zmbc");
 
     let header = reader.header().clone();
     assert_eq!(header.frame_count, (num_gops * frames_per_gop) as u32);
-    assert!(
-        header.flags.has_footer_index(),
-        "test fixture's footer flag must be set"
-    );
+    assert_eq!(header.gop_count, num_gops as u32);
 
     // ── 2. Footer index structural checks ───────────────────────────
     let index = reader
         .index()
-        .expect("footer present per header flag and explicitly assembled");
+        .expect("at-start ZIDX present in the assembled fixture");
 
     // ── 3. Per-entry byte-exact round-trip
     assert_eq!(
         index.entries.len(),
         num_gops,
-        "footer has one entry per GOP (per O.9a per-GOP index)"
+        "index has one entry per GOP (per O.9a per-GOP index)"
     );
     for (i, entry) in index.entries.iter().enumerate() {
         assert_eq!(
@@ -198,17 +193,16 @@ fn footer_index_structural_invariants_for_uniform_gops() {
         );
     }
 
-    // ── 4. Partition invariant: Σ GOP sizes == frame region bytes. ─────
-    let frame_region = index.index_start() - HEADER_SIZE as u64;
+    // ── 4. Partition invariant: Σ GOP sizes == GOP stream bytes. ────
     let cumulative: u64 = index
         .entries
         .iter()
         .map(|e| e.keyframe_block_size as u64)
         .sum();
     assert_eq!(
-        cumulative, frame_region,
-        "sum of per-GOP block sizes must equal index_start - HEADER_SIZE \
-         (the partition validation `ZmbcIndex::parse_from_end` rejects files that violate this)"
+        cumulative,
+        index.stream_end() - index.gop_base,
+        "sum of per-GOP block sizes must equal the GOP stream byte count"
     );
 
     // ── 5. Per-GOP relationship: M × K == header.frame_count. ──────────
@@ -216,16 +210,6 @@ fn footer_index_structural_invariants_for_uniform_gops() {
     // The post-O.9a footer index is per-GOP (one entry per GOP), so
     // `entries.len()` is the GOP count and `header.frame_count` is
     // total frames. The implied GOP size is `K = frame_count / M`.
-    //
-    // We deliberately compute K inline from `header.frame_count`
-    // rather than calling `index.gop_frame_count()`. The reader
-    // constructor (`SeekableZmbcReader::new`) parses the footer
-    // with `declared_count = 0` to support the streaming
-    // `next_frame()` path that doesn't carry a frame count — that
-    // zero `declared_frames` value makes `index.gop_frame_count()`
-    // always return 0, so it can't be used for this assertion.
-    // Using `header.frame_count / entries.len()` is exact here
-    // because the test fixture is evenly divided.
     let k: usize = (header.frame_count as usize) / index.entries.len();
     assert!(k > 0, "implied GOP size must be positive");
     assert_eq!(
@@ -237,9 +221,8 @@ fn footer_index_structural_invariants_for_uniform_gops() {
 
 /// Property: each index entry's derived GOP offset lines up with
 /// where a `next_frame()` walk would position itself for that GOP.
-/// Verifies that `gop_offset(idx) == HEADER_SIZE + prefix_sum(idx-1)`
-/// — the only invariant the current GOP-atomic reader actually uses for
-/// random-access, since per-frame offsets are no longer on disk.
+/// Verifies that `gop_offset(idx) == gop_base + prefix_sum(idx-1)`
+/// — the invariant the GOP-atomic reader uses for random access.
 #[test]
 fn footer_index_gop_offset_matches_prefix_sum() {
     let (num_gops, frames_per_gop) = (3usize, 6usize);
@@ -247,32 +230,30 @@ fn footer_index_gop_offset_matches_prefix_sum() {
 
     let reader =
         SeekableZmbcReader::new(Cursor::new(bytes)).expect("SeekableZmbcReader::new must succeed");
-    let index = reader.index().expect("footer present");
+    let index = reader.index().expect("at-start ZIDX present");
 
     let mut running: u64 = 0;
     for (i, &gop_size) in gop_sizes.iter().enumerate() {
-        let expected_offset = HEADER_SIZE as u64 + running;
+        let expected_offset = index.gop_base + running;
         let actual_offset = index
             .gop_offset(i)
             .expect("gop_offset must return Some for in-range index");
         assert_eq!(
             actual_offset, expected_offset,
-            "GOP {i} derived offset must equal HEADER_SIZE + cumulative previous block sizes"
+            "GOP {i} derived offset must equal gop_base + cumulative previous block sizes"
         );
         running += gop_size as u64;
     }
-    // After the loop, `running` is exactly `index_start - HEADER_SIZE`
-    // (the partition invariant); re-reading it directly:
+    // After the loop, `running` is exactly the GOP stream byte count.
     assert_eq!(
         running,
-        index.index_start() - HEADER_SIZE as u64,
-        "cumulative walk covers the whole frame region"
+        index.stream_end() - index.gop_base,
+        "cumulative walk covers the whole GOP stream"
     );
 }
 
-/// removed the global stream CRC — per-block (chunk) CRCs
-/// provide integrity checking. This test verifies that two independent
-/// opens of the same bytes produce consistent header and index results.
+/// Two independent opens of the same bytes produce consistent header
+/// and index results.
 #[test]
 fn computed_stream_crc_is_deterministic_across_reopens() {
     let (bytes, _gop_sizes) = build_in_process_zmbc(4, 8);
@@ -282,9 +263,26 @@ fn computed_stream_crc_is_deterministic_across_reopens() {
     assert_eq!(reader_a.header().frame_count, reader_b.header().frame_count);
     assert_eq!(reader_a.header().width, reader_b.header().width);
     assert_eq!(reader_a.header().height, reader_b.header().height);
+    assert_eq!(reader_a.header().gop_count, reader_b.header().gop_count);
     // Both readers must have the same number of index entries.
-    let idx_a = reader_a.index().expect("footer index on #1");
-    let idx_b = reader_b.index().expect("footer index on #2");
+    let idx_a = reader_a.index().expect("at-start ZIDX on #1");
+    let idx_b = reader_b.index().expect("at-start ZIDX on #2");
     assert_eq!(idx_a.entries.len(), idx_b.entries.len());
     assert_eq!(idx_a.entries.len(), 4, "4 GOPs expected");
+}
+
+/// The at-start ZIDX chunk must sit immediately after the ZMBC header
+/// chunk (one-read bootstrap), and the first GOP must follow it.
+#[test]
+fn at_start_layout_one_read_bootstrap() {
+    let (bytes, _gop_sizes) = build_in_process_zmbc(2, 4);
+    // Byte 44 (FIRST_GOP_OFFSET) is the ZIDX chunk fourcc.
+    assert_eq!(
+        &bytes[FIRST_GOP_OFFSET as usize..FIRST_GOP_OFFSET as usize + 4],
+        b"ZIDX"
+    );
+    // The ZIDX chunk's content is u32 count + 5-byte entries.
+    let content_start = FIRST_GOP_OFFSET as usize + 12;
+    let count = u32::from_le_bytes(bytes[content_start..content_start + 4].try_into().unwrap());
+    assert_eq!(count, 2);
 }

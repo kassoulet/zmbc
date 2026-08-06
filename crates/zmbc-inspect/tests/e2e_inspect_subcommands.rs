@@ -21,8 +21,8 @@ use serde::Deserialize;
 
 use zmbc_core::{
     chunk::CHUNK_HEADER_SIZE, write_chunk, AudioCodec, CompressionType, Framerate, GopAudioStream,
-    GopBlock, HeaderFlags, IndexEntry, PixelFormat, Trailer, ZmbcHeader, ZmbzEncoder, PAR_SQUARE,
-    ZIDX_SENTINEL,
+    GopBlock, HeaderFlags, PixelFormat, ZmbcHeader, ZmbzEncoder, INDEX_ENTRY_SIZE_AT_START,
+    PAR_SQUARE, ZIDX_AT_START_COUNT_SIZE,
 };
 
 // Expected first-pixel RGBA for the .zmbc RGB565 fixture.
@@ -98,7 +98,8 @@ fn rgb565_frame(frame_id: u8, gop_id: u8) -> Vec<u8> {
     raw
 }
 
-fn build_chunked_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
+/// Build the §E.7 at-start chunked `.zmbc` bytes for a GOP schedule.
+fn build_chunked_zmbc_bytes(frames_per_gop: &[usize]) -> Vec<u8> {
     let width = 16u16;
     let height = 16u16;
     let pixel_format = PixelFormat::Rgb565;
@@ -115,127 +116,79 @@ fn build_chunked_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
         audio_sample_rate: 0,
         framerate: Framerate { num: 60, den: 1 },
         frame_count: total_frames,
-        flags: HeaderFlags::FOOTER_PRESENT,
+        flags: HeaderFlags::EMPTY,
         audio_bits_per_sample: 0,
         display_aspect_ratio: PAR_SQUARE,
+        gop_count: frames_per_gop.len() as u32,
     };
+
+    // Encode GOP blocks first — sizes are needed before the ZIDX.
+    let mut gop_chunks: Vec<Vec<u8>> = Vec::with_capacity(frames_per_gop.len());
+    let mut gop_chunk_sizes: Vec<u32> = Vec::with_capacity(frames_per_gop.len());
+    let mut gop_frame_counts: Vec<u8> = Vec::with_capacity(frames_per_gop.len());
+    for (gop_idx, &gop_frame_count) in frames_per_gop.iter().enumerate() {
+        let gop_id = (gop_idx + 1) as u8;
+        let mut frame_refs: Vec<Vec<u8>> = Vec::with_capacity(gop_frame_count);
+        for frame_idx in 0..gop_frame_count {
+            frame_refs.push(rgb565_frame(frame_idx as u8, gop_id));
+        }
+        let frame_slices: Vec<&[u8]> = frame_refs.iter().map(|v| v.as_slice()).collect();
+
+        let mut encoder = ZmbzEncoder::new(width, height, pixel_format, compression);
+        let video_stream = encoder
+            .encode_gop_atomic_video(&frame_slices, None)
+            .expect("encode GOP video");
+
+        let block = GopBlock::with_audio(
+            gop_frame_count as u16,
+            video_stream,
+            GopAudioStream::default(),
+            width,
+            height,
+            0xFF,
+        );
+
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).unwrap();
+        gop_chunk_sizes.push((CHUNK_HEADER_SIZE + block_bytes.len()) as u32);
+        gop_frame_counts.push(gop_frame_count.min(u8::MAX as usize) as u8);
+        gop_chunks.push(block_bytes);
+    }
 
     let mut buf = Vec::new();
     let mut header_bytes = Vec::new();
     header.write(&mut header_bytes).unwrap();
     write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-    let mut gop_chunk_sizes: Vec<u32> = Vec::with_capacity(frames_per_gop.len());
-    for (gop_idx, &gop_frame_count) in frames_per_gop.iter().enumerate() {
-        let gop_id = (gop_idx + 1) as u8;
-        let mut frame_refs: Vec<Vec<u8>> = Vec::with_capacity(gop_frame_count);
-        for frame_idx in 0..gop_frame_count {
-            frame_refs.push(rgb565_frame(frame_idx as u8, gop_id));
-        }
-        let frame_slices: Vec<&[u8]> = frame_refs.iter().map(|v| v.as_slice()).collect();
-
-        let mut encoder = ZmbzEncoder::new(width, height, pixel_format, compression);
-        let video_stream = encoder
-            .encode_gop_atomic_video(&frame_slices, None)
-            .expect("encode GOP video");
-
-        let block = GopBlock::with_audio(
-            gop_frame_count as u16,
-            video_stream,
-            GopAudioStream::default(),
-            width,
-            height,
-            0xFF,
-        );
-
-        let mut block_bytes = Vec::new();
-        block.write(&mut block_bytes).unwrap();
-
-        write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
-        gop_chunk_sizes.push((CHUNK_HEADER_SIZE + block_bytes.len()) as u32);
-    }
-
-    let mut zidx_content = Vec::new();
-    for size in &gop_chunk_sizes {
+    // §E.7 at-start ZIDX: u32 count + 5-byte entries, no sentinel.
+    let mut zidx_content = Vec::with_capacity(
+        ZIDX_AT_START_COUNT_SIZE + frames_per_gop.len() * INDEX_ENTRY_SIZE_AT_START,
+    );
+    zidx_content.extend_from_slice(&(frames_per_gop.len() as u32).to_le_bytes());
+    for (size, fc) in gop_chunk_sizes.iter().zip(gop_frame_counts.iter()) {
         zidx_content.extend_from_slice(&size.to_le_bytes());
+        zidx_content.push(*fc);
     }
-    zidx_content.extend_from_slice(&ZIDX_SENTINEL);
     write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
 
+    for block_bytes in &gop_chunks {
+        write_chunk(&mut buf, b"GOP\0", block_bytes).unwrap();
+    }
+    buf
+}
+
+fn build_chunked_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
     let path = dir.join("inspect_test.zmbc");
-    std::fs::write(&path, &buf).expect("write .zmbc");
+    std::fs::write(&path, build_chunked_zmbc_bytes(frames_per_gop)).expect("write .zmbc");
     path
 }
 
-/// Build a flat `.zmbc` (pre-) with the same GOP
-/// payload layout but no fourcc-chunked envelope.
+/// Build a §E.7 at-start chunked `.zmbc` (same content as
+/// `build_chunked_zmbc` but written under the `inspect_test_flat` stem).
 fn build_flat_zmbc(dir: &Path, frames_per_gop: &[usize]) -> PathBuf {
-    let width = 16u16;
-    let height = 16u16;
-    let pixel_format = PixelFormat::Rgb565;
-    let compression = CompressionType::Zlib;
-    let total_frames: u32 = frames_per_gop.iter().map(|&n| n as u32).sum();
-
-    let header = ZmbcHeader {
-        width,
-        height,
-        pixel_format,
-        compression,
-        audio_codec: AudioCodec::None,
-        audio_channels: 0,
-        audio_sample_rate: 0,
-        framerate: Framerate { num: 60, den: 1 },
-        frame_count: total_frames,
-        flags: HeaderFlags::FOOTER_PRESENT,
-        audio_bits_per_sample: 0,
-        display_aspect_ratio: PAR_SQUARE,
-    };
-
-    let mut buf = Vec::new();
-    header.write(&mut buf).unwrap();
-
-    let mut gop_sizes: Vec<u32> = Vec::with_capacity(frames_per_gop.len());
-    for (gop_idx, &gop_frame_count) in frames_per_gop.iter().enumerate() {
-        let gop_id = (gop_idx + 1) as u8;
-        let mut frame_refs: Vec<Vec<u8>> = Vec::with_capacity(gop_frame_count);
-        for frame_idx in 0..gop_frame_count {
-            frame_refs.push(rgb565_frame(frame_idx as u8, gop_id));
-        }
-        let frame_slices: Vec<&[u8]> = frame_refs.iter().map(|v| v.as_slice()).collect();
-
-        let mut encoder = ZmbzEncoder::new(width, height, pixel_format, compression);
-        let video_stream = encoder
-            .encode_gop_atomic_video(&frame_slices, None)
-            .expect("encode GOP video");
-
-        let block = GopBlock::with_audio(
-            gop_frame_count as u16,
-            video_stream,
-            GopAudioStream::default(),
-            width,
-            height,
-            0xFF,
-        );
-
-        let mut block_bytes = Vec::new();
-        block.write(&mut block_bytes).unwrap();
-        gop_sizes.push(block_bytes.len() as u32);
-        buf.extend_from_slice(&block_bytes);
-    }
-
-    let index_start = buf.len() as u64;
-    for size in &gop_sizes {
-        IndexEntry {
-            keyframe_block_size: *size,
-            frame_count: 0,
-        }
-        .write_legacy(&mut buf)
-        .unwrap();
-    }
-    Trailer::new(index_start, 0).write(&mut buf).unwrap();
-
+    let bytes = build_chunked_zmbc_bytes(frames_per_gop);
     let path = dir.join("inspect_test_flat.zmbc");
-    std::fs::write(&path, &buf).expect("write flat .zmbc");
+    std::fs::write(&path, &bytes).expect("write flat .zmbc");
     path
 }
 

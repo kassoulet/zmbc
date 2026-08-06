@@ -20,6 +20,10 @@ const TIME_AUDIO_SIZE = 15;
 const FLAG_PER_GOP_PIXEL_FORMAT = 0x20; // bit 5
 const FLAG_PER_GOP_FRAMERATE = 0x08; // bit 3
 const FLAG_PER_GOP_AUDIO = 0x10; // bit 4
+/** §E.7 at-start entry: `u32 size | u8 frame_count` = 5 bytes. */
+const AT_START_ENTRY_SIZE = 5;
+/** §E.7 at-start count prefix size. */
+const AT_START_COUNT_SIZE = 4;
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -91,8 +95,11 @@ export function parseGopStats(bytes: Uint8Array): GopStatsResult | null {
   const header = parseHeaderFromBytes(bytes);
   if (!header) return null;
 
+  // §E.7: the ZIDX chunk always sits right after the ZMBC header (before
+  // any GOP).
+
   // 2. Find the first GOP chunk (scan forward from after the header chunk —
-  //    a META chunk may sit between the ZMBC header and the first GOP).
+  //    the §E.7 ZIDX chunk may sit before it).
   const firstGopOffset = findFirstGop(bytes);
   if (firstGopOffset === null) return null;
 
@@ -100,21 +107,27 @@ export function parseGopStats(bytes: Uint8Array): GopStatsResult | null {
   const hasPerGopTimeAudio = (header.flags & FLAG_PER_GOP_FRAMERATE) !== 0
                           || (header.flags & FLAG_PER_GOP_AUDIO) !== 0;
 
-  // 3. Find and parse the ZIDX chunk (tail scan).
+  // 3. Find and parse the ZIDX chunk (at-start only).
   const zidx = findZidx(bytes);
   if (!zidx) return null;
 
-  const entryCount = (zidx.contentLen - 4) / 4; // minus ZMBC sentinel
-  if (entryCount === 0) return { gops: [], header, totalGops: 0, totalFrames: 0, totalSize: bytes.length };
-
-  // Parse per-GOP u32 LE sizes from ZIDX content.
+  // §E.7 at-start: `u32 entry_count` + 5-byte entries, no sentinel.
+  if (zidx.contentLen < AT_START_COUNT_SIZE) return null;
+  const entryCount = (bytes[zidx.contentStart]
+    | (bytes[zidx.contentStart + 1] << 8)
+    | (bytes[zidx.contentStart + 2] << 16)
+    | (bytes[zidx.contentStart + 3] << 24)) >>> 0;
+  if (AT_START_COUNT_SIZE + entryCount * AT_START_ENTRY_SIZE > zidx.contentLen) return null;
   const gopSizes: number[] = [];
+  const gopFrameCounts: number[] = [];
   for (let i = 0; i < entryCount; i++) {
-    const off = zidx.contentStart + i * 4;
+    const off = zidx.contentStart + AT_START_COUNT_SIZE + i * AT_START_ENTRY_SIZE;
     gopSizes.push(
       (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0,
     );
+    gopFrameCounts.push(bytes[off + 4]);
   }
+  if (entryCount === 0) return { gops: [], header, totalGops: 0, totalFrames: 0, totalSize: bytes.length };
 
   // 4. Walk each GOP chunk to extract lead-in metadata.
   const gops: GopStat[] = [];
@@ -129,7 +142,10 @@ export function parseGopStats(bytes: Uint8Array): GopStatsResult | null {
 
     // Parse 28-byte lead-in.
     // Offset 0x01: frame count is at bytes 13-14 (0x0D from lead-in start).
-    const frameCount = (bytes[contentStart + 13] | (bytes[contentStart + 14] << 8));
+    // §E.7 at-start entries also carry an authoritative u8 frame count;
+    // prefer it when non-zero (matches the encoder's per-GOP count).
+    const leadinFrameCount = (bytes[contentStart + 13] | (bytes[contentStart + 14] << 8));
+    const frameCount = gopFrameCounts[i] > 0 ? gopFrameCounts[i] : leadinFrameCount;
     const width = (bytes[contentStart + 23] | (bytes[contentStart + 24] << 8));
     const height = (bytes[contentStart + 25] | (bytes[contentStart + 26] << 8));
     const par = bytes[contentStart + 27];
@@ -216,6 +232,8 @@ function parseHeaderFromBytes(bytes: Uint8Array): HeaderInfo | null {
     frame_count: dv.getUint32(23, true),
     flags: dv.getUint8(27),
     display_aspect_ratio: dv.getUint8(28),
+    // §E.7: u24 LE GOP count at content offset 29..31 (0 = unknown).
+    gop_count: dv.getUint8(29) | (dv.getUint8(30) << 8) | (dv.getUint8(31) << 16),
   };
 }
 
@@ -240,30 +258,18 @@ function findFirstGop(bytes: Uint8Array): number | null {
   return null;
 }
 
-/** Find the ZIDX chunk at end of file via tail scan. */
+/**
+ * Find the ZIDX chunk. §E.7: it always sits immediately after the ZMBC
+ * header chunk (before the first GOP).
+ */
 function findZidx(bytes: Uint8Array): ZidxInfo | null {
-  const minTail = 256;
-  const maxTail = bytes.length - 12; // need at least enough for one chunk after header
-  let tailSize = minTail;
-
-  while (tailSize <= maxTail) {
-    const tailStart = bytes.length - tailSize;
-    // Scan for "ZIDX" fourcc.
-    for (let i = 0; i <= tailSize - 12; i++) {
-      const pos = tailStart + i;
-      if (bytes[pos] === 0x5A && bytes[pos + 1] === 0x49 &&
-          bytes[pos + 2] === 0x44 && bytes[pos + 3] === 0x58) {
-        // Found ZIDX chunk header.
-        const contentLen = (bytes[pos + 4] | (bytes[pos + 5] << 8) |
-                            (bytes[pos + 6] << 16) | (bytes[pos + 7] << 24)) >>> 0;
-        const contentStart = pos + CHUNK_HEADER_SIZE;
-        if (contentStart + contentLen <= bytes.length && contentLen >= 4) {
-          return { contentStart, contentLen };
-        }
-        return null;
-      }
-    }
-    tailSize *= 2;
-  }
-  return null;
+  const pos = CHUNK_HEADER_SIZE + HEADER_CONTENT_SIZE;
+  if (pos + CHUNK_HEADER_SIZE > bytes.length) return null;
+  if (bytes[pos] !== 0x5A || bytes[pos + 1] !== 0x49 ||
+      bytes[pos + 2] !== 0x44 || bytes[pos + 3] !== 0x58) return null;
+  const contentLen = (bytes[pos + 4] | (bytes[pos + 5] << 8) |
+                      (bytes[pos + 6] << 16) | (bytes[pos + 7] << 24)) >>> 0;
+  const contentStart = pos + CHUNK_HEADER_SIZE;
+  if (contentStart + contentLen > bytes.length || contentLen < 4) return null;
+  return { contentStart, contentLen };
 }

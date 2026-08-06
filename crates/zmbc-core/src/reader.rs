@@ -13,9 +13,10 @@ use crate::header::{ZmbcHeader, FIRST_GOP_OFFSET, HEADER_SIZE, MAGIC};
 /// Wraps a buffered byte source, parses the header on construction, and
 /// provides an iterator-like interface for reading successive [`ContainerBlock`]s.
 ///
-/// **Footer-aware:** if the header's `FLAG_FOOTER_INDEX_PRESENT` bit is
-/// set, the reader stops at the start of the Index Array and never reads
-/// the Trailer bytes as a frame block.
+/// **Index-aware:** the §E.7 at-start ZIDX chunk (detected by the `ZIDX`
+/// fourcc at [`FIRST_GOP_OFFSET`]) marks where the GOP stream ends; the
+/// reader stops there and never reads appended chunks (e.g. `META`) as
+/// frame blocks.
 pub struct ZmbcReader<R: Read + Seek> {
     header: ZmbcHeader,
     source: BufReader<R>,
@@ -63,22 +64,45 @@ impl<R: Read + Seek> ZmbcReader<R> {
             HEADER_SIZE as u64
         };
 
-        let stream_end = if header.flags.has_footer_index() {
-            match ZmbcIndex::parse_from_end(
-                &mut buf_reader,
-                0,
-                file_size,
-                header.flags.has_index_frame_counts(),
-            ) {
-                Ok(idx) => {
-                    let end = idx.index_start();
-                    buf_reader.seek(SeekFrom::Start(base_offset))?;
-                    Some(end)
+        // §E.7: the ZIDX index chunk always sits right after the ZMBC
+        // header (the only layout). Detection is a fourcc peek at
+        // FIRST_GOP_OFFSET: "ZIDX" → parse the index (the sequential walk
+        // starts at gop_base and ends at gop_base + Σ entry sizes, so
+        // appended chunks like META are never walked as frames); any other
+        // fourcc → no index (e.g. `--no-footer-index`) and the walk scans
+        // to EOF. A bogus ZIDX CRC falls back to scanning to EOF, still
+        // trusting only the chunk header's length to skip the ZIDX chunk.
+        let mut start_offset = base_offset;
+        let stream_end = if chunked {
+            buf_reader.seek(SeekFrom::Start(FIRST_GOP_OFFSET))?;
+            let fourcc = match crate::chunk::read_chunk_header(&mut buf_reader) {
+                Ok(h) => h.name,
+                Err(_) => [0u8; 4],
+            };
+            if &fourcc == b"ZIDX" {
+                match ZmbcIndex::parse_from_start(&mut buf_reader, 0, header.gop_count, file_size) {
+                    Ok(idx) => {
+                        start_offset = idx.gop_base;
+                        let end = idx.stream_end();
+                        buf_reader.seek(SeekFrom::Start(start_offset))?;
+                        Some(end)
+                    }
+                    Err(_) => {
+                        buf_reader.seek(SeekFrom::Start(FIRST_GOP_OFFSET))?;
+                        let gop_base = match crate::chunk::read_chunk_header(&mut buf_reader) {
+                            Ok(h) if &h.name == b"ZIDX" => {
+                                FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE as u64 + h.length as u64
+                            }
+                            _ => FIRST_GOP_OFFSET,
+                        };
+                        start_offset = gop_base;
+                        buf_reader.seek(SeekFrom::Start(start_offset))?;
+                        None
+                    }
                 }
-                Err(_) => {
-                    buf_reader.seek(SeekFrom::Start(base_offset))?;
-                    None
-                }
+            } else {
+                buf_reader.seek(SeekFrom::Start(base_offset))?;
+                None
             }
         } else {
             buf_reader.seek(SeekFrom::Start(base_offset))?;
@@ -89,7 +113,7 @@ impl<R: Read + Seek> ZmbcReader<R> {
             header,
             source: buf_reader,
             frame_index: 0,
-            bytes_read: base_offset,
+            bytes_read: start_offset,
             stream_end,
             chunked,
         })
@@ -188,9 +212,8 @@ mod tests {
     use super::*;
     use crate::chunk::write_chunk;
     use crate::encode::ZmbzEncoder;
-    use crate::footer::ZIDX_SENTINEL;
     use crate::gop_block::{GopAudioStream, GopBlock};
-    use crate::header::{AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat};
+    use crate::header::{AudioCodec, CompressionType, Framerate, PixelFormat};
     use std::io::Cursor;
 
     fn sample_header() -> ZmbcHeader {
@@ -210,6 +233,7 @@ mod tests {
             flags: crate::header::HeaderFlags::EMPTY,
             audio_bits_per_sample: 16,
             display_aspect_ratio: crate::header::PAR_SQUARE,
+            gop_count: 0,
         }
     }
 
@@ -287,6 +311,7 @@ mod tests {
             flags: crate::header::HeaderFlags::EMPTY,
             audio_bits_per_sample: 0,
             display_aspect_ratio: crate::header::PAR_SQUARE,
+            gop_count: 0,
         };
         h.write(&mut buf).unwrap();
         let mut reader = ZmbcReader::new(Cursor::new(buf)).unwrap();
@@ -320,45 +345,54 @@ mod tests {
         assert!(reader.next_frame().unwrap().is_none());
     }
 
+    /// §E.7 at-start helper: wrap GOP blocks as chunks and prepend a ZIDX
+    /// chunk (u32 count + 5-byte entries) right after the ZMBC header chunk.
+    fn build_at_start_zmbc(header: &ZmbcHeader, gop_blocks: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut header_bytes = Vec::new();
+        header.write(&mut header_bytes).unwrap();
+        write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
+
+        let mut gop_chunk_sizes: Vec<u32> = Vec::with_capacity(gop_blocks.len());
+        let mut gop_chunks: Vec<Vec<u8>> = Vec::with_capacity(gop_blocks.len());
+        for (frame_count, block_bytes) in gop_blocks {
+            gop_chunk_sizes.push((crate::chunk::CHUNK_HEADER_SIZE + block_bytes.len()) as u32);
+            let _ = frame_count;
+            gop_chunks.push(block_bytes.clone());
+        }
+
+        let mut zidx_content = Vec::new();
+        zidx_content.extend_from_slice(&(gop_blocks.len() as u32).to_le_bytes());
+        for (chunk_size, (frame_count, _)) in gop_chunk_sizes.iter().zip(gop_blocks.iter()) {
+            zidx_content.extend_from_slice(&chunk_size.to_le_bytes());
+            zidx_content.push((*frame_count).min(u8::MAX as u16) as u8);
+        }
+        write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+
+        for block_bytes in &gop_chunks {
+            write_chunk(&mut buf, b"GOP\0", block_bytes).unwrap();
+        }
+        buf
+    }
+
     #[test]
     fn footer_aware_reader_stops_at_index_array_boundary() {
-        use crate::footer::{IndexEntry, Trailer};
-        use crate::header::HeaderFlags;
-
-        let mut buf = Vec::new();
         let mut header = sample_header();
         header.frame_count = 2;
-        header.flags = HeaderFlags::FOOTER_PRESENT;
-        header.write(&mut buf).unwrap();
+        header.gop_count = 2;
 
         let mut enc = ZmbzEncoder::new(320, 200, PixelFormat::Rgb565, CompressionType::Zlib);
         let gop1 = build_gop_block(&mut enc, 1, 0);
-        let block1_start = buf.len() as u64;
-        gop1.write(&mut buf).unwrap();
-        let block2_start = buf.len() as u64;
+        let mut gop1_bytes = Vec::new();
+        gop1.write(&mut gop1_bytes).unwrap();
         let gop2 = build_gop_block(&mut enc, 1, 1);
-        gop2.write(&mut buf).unwrap();
+        let mut gop2_bytes = Vec::new();
+        gop2.write(&mut gop2_bytes).unwrap();
 
-        let gop0_size = (block2_start - block1_start) as u32;
-        let gop1_size = (buf.len() as u64 - block2_start) as u32;
-        let index_start = buf.len() as u64;
-        // Legacy 4-byte entries (flat trailer, no frame-counts flag).
-        IndexEntry {
-            keyframe_block_size: gop0_size,
-            frame_count: 0,
-        }
-        .write_legacy(&mut buf)
-        .unwrap();
-        IndexEntry {
-            keyframe_block_size: gop1_size,
-            frame_count: 0,
-        }
-        .write_legacy(&mut buf)
-        .unwrap();
-        Trailer::new(index_start, 0).write(&mut buf).unwrap();
+        let buf = build_at_start_zmbc(&header, &[(1, gop1_bytes), (1, gop2_bytes)]);
 
         let mut reader = ZmbcReader::new(Cursor::new(buf)).unwrap();
-        assert!(reader.header().flags.has_footer_index());
+        assert_eq!(reader.header().gop_count, 2);
 
         let fr1 = reader.next_frame().unwrap().unwrap();
         match &fr1 {
@@ -376,16 +410,18 @@ mod tests {
 
     #[test]
     fn footer_aware_reader_handles_empty_frame_list_with_footer_only() {
-        use crate::footer::Trailer;
-        use crate::header::HeaderFlags;
-
-        let mut buf = Vec::new();
         let mut header = sample_header();
         header.frame_count = 0;
-        header.flags = HeaderFlags::FOOTER_PRESENT;
-        header.write(&mut buf).unwrap();
-        let index_start = buf.len() as u64;
-        Trailer::new(index_start, 0).write(&mut buf).unwrap();
+        header.gop_count = 0;
+
+        // At-start ZIDX with zero entries (u32 count = 0, no entry bytes).
+        let mut buf = Vec::new();
+        let mut header_bytes = Vec::new();
+        header.write(&mut header_bytes).unwrap();
+        write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
+        let mut zidx_content = Vec::new();
+        zidx_content.extend_from_slice(&0u32.to_le_bytes());
+        write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
 
         let mut reader = ZmbcReader::new(Cursor::new(buf)).unwrap();
         assert!(reader.next_frame().unwrap().is_none());
@@ -404,20 +440,14 @@ mod tests {
         header.pixel_format = pixel_format;
         header.compression = compression;
         header.audio_codec = AudioCodec::None;
-        header.audio_codec = AudioCodec::None;
         header.audio_channels = 0;
         header.audio_sample_rate = 0;
         header.audio_bits_per_sample = 0;
-        header.flags = HeaderFlags::FOOTER_PRESENT;
         let frames_per_gop: &[usize] = &[3, 3];
         header.frame_count = frames_per_gop.iter().map(|&n| n as u32).sum();
+        header.gop_count = frames_per_gop.len() as u32;
 
-        let mut buf = Vec::new();
-        let mut header_bytes = Vec::new();
-        header.write(&mut header_bytes).unwrap();
-        write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
-
-        let mut gop_chunk_sizes: Vec<u32> = Vec::with_capacity(frames_per_gop.len());
+        let mut gop_blocks: Vec<(u16, Vec<u8>)> = Vec::new();
         let mut enc = ZmbzEncoder::new(width, height, pixel_format, compression);
         for (gop_idx, &gop_frame_count) in frames_per_gop.iter().enumerate() {
             let mut frames: Vec<Vec<u8>> = Vec::with_capacity(gop_frame_count);
@@ -442,16 +472,10 @@ mod tests {
             );
             let mut block_bytes = Vec::new();
             block.write(&mut block_bytes).unwrap();
-            write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
-            gop_chunk_sizes.push((crate::chunk::CHUNK_HEADER_SIZE + block_bytes.len()) as u32);
+            gop_blocks.push((gop_frame_count as u16, block_bytes));
         }
 
-        let mut zidx_content = Vec::new();
-        for size in &gop_chunk_sizes {
-            zidx_content.extend_from_slice(&size.to_le_bytes());
-        }
-        zidx_content.extend_from_slice(&ZIDX_SENTINEL);
-        write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+        let buf = build_at_start_zmbc(&header, &gop_blocks);
 
         let mut reader = ZmbcReader::new(Cursor::new(buf)).unwrap();
         let mut total_frames = 0usize;

@@ -6,10 +6,10 @@
 //! 1. **Header chunk** — first fourcc chunk must be `"ZMBC"`, content
 //!    length must cover `HEADER_SIZE - 4`, and `ZmbcHeader::read`
 //!    hard-rejects unknown magic/version/enums and reserved flag bits.
-//! 2. **ZIDX walk** — `ZmbcIndex::parse_from_end` validates the sentinel,
-//!    per-entry CRC-32C, entry-count sanity, zero-size entries, and the
-//!    partition (sum of GOP sizes == frame region). A missing / corrupt
-//!    footer index is itself a reject case.
+//! 2. **ZIDX walk** — `ZmbcIndex::parse_from_start` reads the §E.7
+//!    at-start ZIDX chunk right after the header and verifies its CRC-32C,
+//!    entry-count sanity (vs. header `gop_count`), and zero-size entries.
+//!    A missing / corrupt index is itself a reject case.
 //! 3. **First-GOP CRC spot-check** — seek to the first `"GOP\0"` chunk and
 //!    verify its CRC-32C via `read_chunk`. This costs one full GOP read,
 //!    so the strict sub-second path can defer deeper per-GOP CRCs to a
@@ -23,9 +23,7 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Seek, SeekFrom};
 use std::time::Instant;
 
-use zmbc_core::{
-    chunk::read_chunk, footer::ZmbcIndex, header::FIRST_GOP_OFFSET, ZmbcHeader, HEADER_SIZE,
-};
+use zmbc_core::{chunk::read_chunk, footer::ZmbcIndex, ZmbcHeader, HEADER_SIZE};
 
 /// Run the fast validation checks and print a verdict.
 ///
@@ -60,21 +58,17 @@ pub(crate) fn run_validate(input: &str, verbose: bool) -> Result<(), String> {
     let header =
         ZmbcHeader::read(&mut Cursor::new(&full_hdr)).map_err(|e| format!("bad header: {e}"))?;
 
-    // ── 2. ZIDX walk at EOF ──────────────────────────────────────────
-    // parse_from_end locates the ZIDX chunk (or flat trailer), verifies
-    // the sentinel + chunk CRC, and rejects zero-size / mismatched-
-    // partition entries. A missing index is a reject case. Passing 0 as
-    // declared_frames intentionally selects parse_from_end's
+    // ── 2. ZIDX walk ─────────────────────────────────────────────────
+    // §E.7: the index always sits right after the ZMBC header chunk. The
+    // parse verifies the chunk CRC and rejects zero-size /
+    // mismatched-partition entries. A missing index is a reject case.
+    // Passing 0 as declared_frames intentionally selects the
     // auto-derive mode (entry count is derived from the partition,
-    // not compared against a declared value); the real frame_count is
-    // cross-checked against it below.
-    let mut index = ZmbcIndex::parse_from_end(
-        &mut reader,
-        0,
-        file_size,
-        header.flags.has_index_frame_counts(),
-    )
-    .map_err(|e| format!("footer index: {e}"))?;
+    // not compared against a declared value); the header's u24 gop_count
+    // is passed as `declared_gops` so a stale index is rejected. The real
+    // frame_count is cross-checked against it below.
+    let mut index = ZmbcIndex::parse_from_start(&mut reader, 0, header.gop_count, file_size)
+        .map_err(|e| format!("at-start index: {e}"))?;
     index.declared_frames = header.frame_count;
 
     if header.frame_count == 0 {
@@ -89,25 +83,21 @@ pub(crate) fn run_validate(input: &str, verbose: bool) -> Result<(), String> {
     }
 
     // ── 3. First-GOP CRC spot-check ──────────────────────────────────
+    // §E.7 at-start files place the ZIDX chunk right after the header, so
+    // the walk starts at the index's gop_base; legacy files may have a
+    // leading META chunk. Skip non-GOP chunks until the
+    // first `GOP\0` is found.
     reader
-        .seek(SeekFrom::Start(FIRST_GOP_OFFSET))
+        .seek(SeekFrom::Start(index.gop_base))
         .map_err(|e| format!("seek to first GOP: {e}"))?;
-    // The META chunk may precede the first GOP — the encoder
-    // writes it right after the header when metadata is supplied, and
-    // `tags set` rewrites it in place. Skip META (and any future
-    // metadata-like chunks) until the first `GOP\0` is found; a ZIDX before
-    // any GOP means the file has no video data at all.
     let first_payload = loop {
         let (name, payload) =
             read_chunk(&mut reader).map_err(|e| format!("first GOP chunk: {e}"))?;
         if &name == b"GOP\0" {
             break payload;
         }
-        if name == *b"ZIDX" {
-            return Err("reached ZIDX before any GOP chunk".to_string());
-        }
-        // Skip META (and unknown leading chunks — resilient to future
-        // metadata-like chunks before the first GOP).
+        // Skip META / ZIDX / unknown leading chunks — resilient to the
+        // §E.7 at-start index and future metadata-like chunks.
     };
     // `read_chunk` above already verified the stored CRC-32C against the
     // payload (it returns ChunkCrcMismatch on corruption), so the first-GOP
@@ -152,7 +142,7 @@ mod tests {
     use super::*;
     use zmbc_core::{
         chunk::write_chunk, CompressionType, Framerate, GopAudioStream, GopBlock, HeaderFlags,
-        PixelFormat, ZmbzEncoder, ZIDX_SENTINEL,
+        PixelFormat, ZmbzEncoder, INDEX_ENTRY_SIZE_AT_START, ZIDX_AT_START_COUNT_SIZE,
     };
 
     /// Build a tiny chunked `.zmbc` fixture with `n_gops` GOP chunks,
@@ -177,7 +167,7 @@ mod tests {
         let compression = CompressionType::Zlib;
         let total_frames = (n_gops as u32) * (frames_per_gop as u32);
 
-        let mut header = zmbc_core::ZmbcHeader {
+        let header = zmbc_core::ZmbcHeader {
             width,
             height,
             pixel_format,
@@ -190,17 +180,16 @@ mod tests {
             frame_count: frame_count_override.unwrap_or(total_frames),
             flags: HeaderFlags::EMPTY,
             display_aspect_ratio: zmbc_core::PAR_SQUARE,
+            gop_count: n_gops as u32,
         };
-        header.flags = HeaderFlags::FOOTER_PRESENT;
 
         let mut header_buf = Vec::new();
         header.write(&mut header_buf).unwrap();
         let header_content = header_buf[4..].to_vec();
 
-        let mut buf = Vec::new();
-        write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
-
+        // Encode GOP blocks first — sizes are needed before the ZIDX.
         let mut encoder = ZmbzEncoder::new(width, height, pixel_format, compression);
+        let mut gop_chunks: Vec<Vec<u8>> = Vec::new();
         let mut gop_sizes: Vec<u32> = Vec::new();
         for gop_idx in 0..n_gops {
             let mut frames: Vec<Vec<u8>> = Vec::with_capacity(frames_per_gop as usize);
@@ -221,16 +210,26 @@ mod tests {
             let mut block_bytes = Vec::new();
             block.write(&mut block_bytes).unwrap();
             let chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + block_bytes.len()) as u32;
-            write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
+            gop_chunks.push(block_bytes);
             gop_sizes.push(chunk_size);
         }
 
-        let mut zidx_content = Vec::new();
+        let mut buf = Vec::new();
+        write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
+
+        // §E.7 at-start ZIDX: u32 count + 5-byte entries.
+        let mut zidx_content =
+            Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + n_gops * INDEX_ENTRY_SIZE_AT_START);
+        zidx_content.extend_from_slice(&(n_gops as u32).to_le_bytes());
         for &size in &gop_sizes {
             zidx_content.extend_from_slice(&size.to_le_bytes());
+            zidx_content.push(frames_per_gop.min(u8::MAX as u16) as u8);
         }
-        zidx_content.extend_from_slice(&ZIDX_SENTINEL);
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+
+        for block_bytes in &gop_chunks {
+            write_chunk(&mut buf, b"GOP\0", block_bytes).unwrap();
+        }
 
         (buf, total_frames)
     }
@@ -254,27 +253,24 @@ mod tests {
     }
 
     #[test]
-    fn validate_accepts_meta_chunk_before_first_gop() {
-        // /the encoder writes a META chunk right after the
-        // header when metadata is supplied (and `tags set` rewrites it in
-        // place), so the first content chunk is META, not GOP\0. The
-        // validator must skip it and spot-check the first GOP.
-        let (mut bytes, _) = build_chunked_fixture(2, 4);
-        // Insert a META chunk between the ZMBC chunk and the first GOP
-        // chunk. The ZMBC chunk occupies the first 44 bytes.
+    fn validate_accepts_meta_chunk_after_gops() {
+        // §E.7: the META chunk is **appended after the GOP stream** (the
+        // at-start ZIDX gives the GOP stream end from the Σ of entry
+        // sizes), so the validator must accept a trailing META chunk and
+        // still spot-check the first GOP.
+        let (bytes, _) = build_chunked_fixture(2, 4);
         let meta = zmbc_core::Metadata::single("title", "Test");
         let meta_content = zmbc_core::write_metadata(&meta);
         let mut with_meta = Vec::new();
-        with_meta.extend_from_slice(&bytes[..44]);
+        with_meta.extend_from_slice(&bytes);
         write_chunk(&mut with_meta, b"META", &meta_content).unwrap();
-        with_meta.extend_from_slice(&bytes[44..]);
 
         let path = std::env::temp_dir().join("zmbc-validate-meta.zmbc");
         let path = path.to_str().unwrap().to_string();
         write_fixture_to(&path, &with_meta);
 
         let result = run_validate(&path, false);
-        assert!(result.is_ok(), "META before GOP must pass: {result:?}");
+        assert!(result.is_ok(), "META after GOPs must pass: {result:?}");
         std::fs::remove_file(&path).ok();
     }
 
@@ -315,8 +311,9 @@ mod tests {
     #[test]
     fn validate_rejects_missing_sentinel() {
         let (mut bytes, _) = build_chunked_fixture(1, 4);
-        // Truncate the trailing 4 sentinel bytes → parse_from_end fails,
-        // which is the reject-on-missing-footer-index path.
+        // Truncate the final 4 bytes of the last GOP chunk: the GOP stream
+        // no longer matches the index's Σ-of-sizes, so the validation
+        // walk rejects the file.
         bytes.truncate(bytes.len() - 4);
         let path = std::env::temp_dir().join("zmbc-validate-badsentinel.zmbc");
         let path = path.to_str().unwrap().to_string();
@@ -325,7 +322,7 @@ mod tests {
         let result = run_validate(&path, false);
         assert!(
             result.is_err(),
-            "missing sentinel must fail (footer index reject)"
+            "truncated GOP stream must fail (index walk reject)"
         );
         std::fs::remove_file(&path).ok();
     }

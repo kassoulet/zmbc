@@ -28,6 +28,7 @@ function makeData(overrides?: Partial<DetailsOverlayData>): DetailsOverlayData {
       audio_bits_per_sample: 16,
       flags: 0,
       frame_count: 1000,
+      gop_count: 40,
       display_aspect_ratio: 0, // square
     },
     dimW: 640,

@@ -254,7 +254,7 @@ in Rust. Here's the quantified split:
 | HTTP Range-request I/O (`fetchRange`, `probeFileSize`, constructor) | ~50 | **No** — WASM can't make HTTP requests |
 | Remote-file streaming init (`ZmbcRemoteFile.open`) | ~50 | **No** — browser `fetch()` API |
 | Header validation (`parseHeader`) — duplicated from Rust | ~100 | **No** — used before WASM module loads (streaming path validates header bytes to give early errors without requiring WASM) |
-| Footer-index discovery — doubling tail scan over HTTP Range (`fetchZidxFooter`, `fetchPreviousTrailerFooter`) | ~120 | **No** — the doubling scan is HTTP-driven without the full buffer |
+| Index discovery — single Range read of the §E.7 at-start `ZIDX` chunk right after the header (`fetchFooterIndex`) | ~30 | **No** — the read is HTTP-driven without the full buffer |
 | On-demand GOP fetching (`fetchFrameBlock`, `fetchFrameRange`) | ~50 | **No** — `fetch()` + `Content-Range` |
 | **Subtotal: I/O (cannot move)** | **~370** | |
 | Streaming state machine (`decodeFrameStreaming` — frame queue, prefetch, background decode, queue swap) | ~220 | **No** — async orchestration of browser primitives (fetch, postMessage, AnimationFrame) |
@@ -580,17 +580,26 @@ gop_audio_uncompressed"]
 
     More["... M GOPBlocks total ..."]
 
-    block["Footer Index (optional)"]
+    block["ZIDX Index (§E.7, at start)"]
         columns 1
-        FooterContent["M entries × 4 bytes
-u32 LE keyframe-block size"]
+        IndexContent["u32 LE entry_count + M × 5-byte entries
+u32 size | u8 frame_count"]
     end
 
-    block["Trailer (16 bytes)"]
-        columns 3
-        IndexStart("u64 LE index_start") StreamCRC("u32 LE CRC-32C") TrailerMagic("ZIDX")
+    block["META (optional, appended after GOPs)"]
+        columns 1
+        MetaContent["null-separated name=value pairs"]
     end
 end
+```
+
+> **§E.7 (2026-08-06):** the index chunk now sits immediately after the
+> `"ZMBC"` header chunk (reserved at encode time, rewritten in place at
+> finalize) so header + index arrive in one read; the legacy at-EOF
+> `"ZIDX"` layout (8/4-byte entries + `"ZMBC"` sentinel) is still
+> supported for backward compatibility. GOP frame counts are one byte per
+> entry (GOPs cap at 255 frames); the GOP stream end is derived from the Σ
+> of entry sizes, and the `"META"` chunk is appended after the GOPs.
 ```
 
 Two things are worth flagging that don't show in the diagram:
@@ -1107,5 +1116,5 @@ seekable,error}.rs` modules for the implementation.
 ## Format constants (reference)
 
 The .zmbc container (Version 1) uses a 36-byte header with magic bytes ZMBC,
-max dimension 8192, GOP default of 256 frames, and fixture guard threshold
+max dimension 8192, GOP default of 255 frames, and fixture guard threshold
 of 50 MiB.

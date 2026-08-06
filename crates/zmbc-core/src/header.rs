@@ -37,9 +37,9 @@ pub const VERSION: u16 = 1;
 /// | `0x13` | 4 | Framerate.num (LE u32) |
 /// | `0x17` | 4 | Framerate.den (LE u32) |
 /// | `0x1B` | 4 | FrameCount (LE u32; 0=streaming) |
-/// | `0x1F` | 1 | HeaderFlags (bit0=footer) |
+/// | `0x1F` | 1 | HeaderFlags (see flag consts below) |
 /// | `0x20` | 1 | DisplayAspectRatio (0=square,1=4:3)|
-/// | `0x21` | 3 | Reserved (ignored on read) |
+/// | `0x21` | 3 | GopCount (u24 LE; 0=unknown, back-patched at finalize) |
 pub const HEADER_SIZE: usize = 36;
 
 /// File-absolute byte offset where the first GOP chunk starts.
@@ -49,23 +49,6 @@ pub const HEADER_SIZE: usize = 36;
 /// `CHUNK_HEADER_SIZE + (HEADER_SIZE - MAGIC.len()) = 12 + 32 = 44`.
 pub const FIRST_GOP_OFFSET: u64 =
     (crate::chunk::CHUNK_HEADER_SIZE as u64) + (HEADER_SIZE as u64 - MAGIC.len() as u64);
-
-/// Header flag bit 0 — emit a footer index at EOF.
-pub const FLAG_FOOTER_INDEX_PRESENT: u8 = 0x01;
-
-/// Header flag bit 1 — the footer index ZIDX entries carry per-GOP frame
-/// counts (8-byte entries: `u32 keyframe_block_size | u16 frame_count |
-/// u16 reserved`). When clear, entries are the legacy 4-byte `u32
-/// keyframe_block_size` form and per-GOP frame counts are unknown (readers
-/// fall back to deriving a uniform GOP size from `frame_count / gop_count`).
-///
-/// Backward-seek optimization: with per-GOP frame counts a reader can map a
-/// target frame to its containing GOP in O(1) via cumulative frame-count
-/// prefix sums, instead of decoding GOPs linearly from block 0 to learn
-/// where each GOP starts. See [`docs/FORMAT.md`](docs/FORMAT.md) §Footer
-/// index. Metadata presence is still determined by walking chunks for a
-/// `"META"` fourcc, not by a header flag bit.
-pub const FLAG_INDEX_FRAME_COUNTS: u8 = 0x02;
 
 /// Header flag bit 2 — per-GOP variant data is present in this file
 /// (e.g. multi-resolution via `--multi-res`, per-GOP framerate/audio via
@@ -94,6 +77,27 @@ pub const FLAG_PER_GOP_AUDIO: u8 = 0x10;
 /// GOPs use the header's global `pixel_format`.
 pub const FLAG_PER_GOP_PIXEL_FORMAT: u8 = 0x20;
 
+/// §E.7 canonical layout: the ZIDX index chunk sits **immediately after the
+/// ZMBC header chunk** (at file offset [`FIRST_GOP_OFFSET`]). This is the
+/// only layout — there is no at-EOF legacy and no flag selects it.
+///
+/// ```text
+/// ZMBC header chunk | ZIDX chunk | GOP\0 chunks... | [META chunk appended]
+/// ```
+///
+/// The ZIDX content is `u32 entry_count (LE)` followed by `entry_count`
+/// 5-byte entries (`u32 keyframe_block_size | u8 frame_count`) — **no ZMBC
+/// sentinel**. The encoder reserves a fixed-size ZIDX chunk right after the
+/// header and rewrites it in place when encoding finishes; a reader that
+/// hits a CRC mismatch on the ZIDX chunk treats the index as bogus and
+/// falls back to sequential scanning (the chunk header length is still
+/// trusted to locate the first GOP). The reader computes the GOP stream
+/// end as `ZIDX chunk end + Σ entry sizes`, so appended chunks (META) can
+/// be found after the GOPs without walking them.
+///
+/// Readers detect the layout by peeking the chunk fourcc at
+/// [`FIRST_GOP_OFFSET`]: `"ZIDX"` → index present; `"GOP\0"` (or any other
+/// fourcc) → no index (e.g. files encoded with `--no-footer-index`).
 /// Header flag bit 6 — §R.9: GOP audio payloads are stored **raw**.
 ///
 /// When set, every GOP's `gop_audio_payload` is the codec's native
@@ -310,7 +314,6 @@ pub struct HeaderFlags(u8);
 
 impl HeaderFlags {
     pub const EMPTY: Self = Self(0);
-    pub const FOOTER_PRESENT: Self = Self(FLAG_FOOTER_INDEX_PRESENT);
 
     pub fn from_byte(b: u8) -> Self {
         Self(b)
@@ -318,32 +321,9 @@ impl HeaderFlags {
     pub fn as_byte(self) -> u8 {
         self.0
     }
-    pub fn has_footer_index(self) -> bool {
-        (self.0 & FLAG_FOOTER_INDEX_PRESENT) != 0
-    }
-    pub fn with_footer_index(self, on: bool) -> Self {
-        if on {
-            Self(self.0 | FLAG_FOOTER_INDEX_PRESENT)
-        } else {
-            Self(self.0 & !FLAG_FOOTER_INDEX_PRESENT)
-        }
-    }
-    /// True when the footer index entries carry per-GOP frame counts
-    /// (`FLAG_INDEX_FRAME_COUNTS`, 8-byte entries). Clear → legacy
-    /// 4-byte size-only entries.
-    pub fn has_index_frame_counts(self) -> bool {
-        (self.0 & FLAG_INDEX_FRAME_COUNTS) != 0
-    }
-    /// Set or clear the per-GOP frame-counts index flag.
-    pub fn with_index_frame_counts(self, on: bool) -> Self {
-        if on {
-            Self(self.0 | FLAG_INDEX_FRAME_COUNTS)
-        } else {
-            Self(self.0 & !FLAG_INDEX_FRAME_COUNTS)
-        }
-    }
-    /// Metadata presence is determined by walking fourcc chunks for a
-    /// `"META"` chunk, not by a header flag bit.
+    /// The ZIDX index chunk is detected by peeking the chunk fourcc at
+    /// [`FIRST_GOP_OFFSET`] — the index is always at-start (§E.7), so there
+    /// is no footer-presence flag.
     pub fn has_per_gop_framerate(self) -> bool {
         (self.0 & FLAG_PER_GOP_FRAMERATE) != 0
     }
@@ -418,6 +398,10 @@ impl HeaderFlags {
         (self.0 & FLAG_AUDIO_PAYLOAD_RAW) != 0
     }
 
+    /// §E.7 at-start ZIDX is the only layout — there is no index-location
+    /// flag. Readers peek the chunk fourcc at [`FIRST_GOP_OFFSET`] to
+    /// detect index presence.
+
     /// Set or clear the §R.9 raw-audio-payload flag.
     pub fn with_audio_payload_raw(self, on: bool) -> Self {
         if on {
@@ -449,6 +433,13 @@ pub struct ZmbcHeader {
     /// Metadata is self-describing via the `"META"` fourcc chunk wrapper
     /// (no `metadata_size` or `FLAG_METADATA_PRESENT` in the header).
     pub display_aspect_ratio: u8,
+    /// §E.7: total number of GOPs in the file, as a u24 LE at content
+    /// offset 0x1D (file offset 0x29). `0` = unknown / not yet
+    /// back-patched (streaming encodes, files without an index, or files
+    /// written before the field existed). Encoders back-patch this along
+    /// with `frame_count` at finalize; readers use it to validate the
+    /// ZIDX entry count (a mismatch means the index is stale/bogus).
+    pub gop_count: u32,
 }
 
 impl ZmbcHeader {
@@ -499,19 +490,15 @@ impl ZmbcHeader {
 
         let display_aspect_ratio = reader.read_u8()?;
 
-        // Skip 3 reserved bytes (offset 0x21..0x23).
-        let mut reserved = [0u8; 3];
-        reader.read_exact(&mut reserved)?;
-
-        if let Some(first_nonzero) = reserved.iter().position(|&b| b != 0) {
-            let offset = 0x21 + first_nonzero;
-            eprintln!(
-                "[zmbc-core] warning: non-zero reserved byte in .zmbc header at offset 0x{offset:02X} \
-                 (value: 0x{:02X}); the file is either corrupted or encoded by a future format \
-                 version. The 33 documented bytes are still valid.",
-                reserved[first_nonzero]
-            );
-        }
+        // §E.7: 3-byte GOP count (u24 LE) at content offset 0x1D.
+        // 0 = unknown (not yet back-patched).
+        let gop_b0 = reader.read_u8()?;
+        let gop_b1 = reader.read_u8()?;
+        let gop_b2 = reader.read_u8()?;
+        let gop_count = (gop_b0 as u32) | ((gop_b1 as u32) << 8) | ((gop_b2 as u32) << 16);
+        let _ = gop_b0;
+        let _ = gop_b1;
+        let _ = gop_b2;
 
         // ── §3.2 validation: reject zero dimensions, bad framerate, and
         //    mismatched audio params before returning the header.
@@ -593,6 +580,7 @@ impl ZmbcHeader {
             flags,
             audio_bits_per_sample,
             display_aspect_ratio,
+            gop_count,
         })
     }
 
@@ -695,7 +683,12 @@ impl ZmbcHeader {
         writer.write_u32::<LittleEndian>(self.frame_count)?;
         writer.write_u8(self.flags.as_byte())?;
         writer.write_u8(self.display_aspect_ratio)?;
-        writer.write_all(&[0u8; 3])?; // reserved
+        // §E.7: u24 LE GOP count (low 24 bits; 0 = unknown).
+        writer.write_all(&[
+            (self.gop_count & 0xFF) as u8,
+            ((self.gop_count >> 8) & 0xFF) as u8,
+            ((self.gop_count >> 16) & 0xFF) as u8,
+        ])?;
         Ok(())
     }
 }
@@ -724,6 +717,7 @@ mod tests {
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 16,
             display_aspect_ratio: PAR_SQUARE,
+            gop_count: 0,
         }
     }
 
@@ -732,7 +726,6 @@ mod tests {
         assert_eq!(HEADER_SIZE, 36);
         assert_eq!(MAGIC, *b"ZMBC");
         assert_eq!(VERSION, 1);
-        assert_eq!(FLAG_FOOTER_INDEX_PRESENT, 0x01);
     }
 
     #[test]
@@ -775,6 +768,7 @@ mod tests {
             flags: HeaderFlags::EMPTY,
             audio_bits_per_sample: 16,
             display_aspect_ratio: PAR_SQUARE,
+            gop_count: 0,
         };
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
@@ -818,7 +812,7 @@ mod tests {
         assert_eq!(buf[31], 0x00);
         // 0x20 display_aspect_ratio = 0 (square)
         assert_eq!(buf[32], PAR_SQUARE);
-        // 0x21..0x24 reserved = 3 zero bytes
+        // 0x21..0x24 gop_count = 0 (unknown)
         assert_eq!(&buf[33..36], &[0u8; 3]);
     }
 
@@ -950,15 +944,25 @@ mod tests {
     }
 
     #[test]
-    fn header_footer_flag_round_trips() {
+    fn header_gop_count_round_trips() {
         let mut h = sample();
-        h.flags = HeaderFlags::EMPTY.with_footer_index(true);
+        h.gop_count = 0xABCDEF;
         let mut buf = Vec::new();
         h.write(&mut buf).unwrap();
-        assert_eq!(buf[31], FLAG_FOOTER_INDEX_PRESENT);
+        // u24 LE at bytes 33..36.
+        assert_eq!(&buf[33..36], &[0xEF, 0xCD, 0xAB]);
         let parsed = ZmbcHeader::read(Cursor::new(&buf)).unwrap();
-        assert!(parsed.flags.has_footer_index());
-        assert_eq!(parsed.flags, HeaderFlags::FOOTER_PRESENT);
+        assert_eq!(parsed.gop_count, 0xABCDEF);
+    }
+
+    #[test]
+    fn header_gop_count_zero_means_unknown() {
+        let mut h = sample();
+        h.gop_count = 0;
+        let mut buf = Vec::new();
+        h.write(&mut buf).unwrap();
+        let parsed = ZmbcHeader::read(Cursor::new(&buf)).unwrap();
+        assert_eq!(parsed.gop_count, 0);
     }
 
     #[test]
@@ -1001,15 +1005,17 @@ mod tests {
             .with_per_gop_framerate(true)
             .with_per_gop_audio(true)
             .has_per_gop_time_audio_block());
-        // Independent of unrelated bits (footer untouched).
-        let f = HeaderFlags::FOOTER_PRESENT.with_per_gop_framerate(true);
-        assert!(f.has_footer_index());
+        // Independent of unrelated bits (raw-audio flag untouched).
+        let f = HeaderFlags::EMPTY
+            .with_audio_payload_raw(true)
+            .with_per_gop_framerate(true);
+        assert!(f.has_audio_payload_raw());
         assert!(f.has_per_gop_time_audio_block());
     }
 
     /// Build a minimal-valid 36-byte header buffer with the given
     /// width/height/PAR/reserved override.
-    fn make_header_buf(width: u16, height: u16, par: u8, reserved: [u8; 3]) -> Vec<u8> {
+    fn make_header_buf(width: u16, height: u16, par: u8, gop_count: [u8; 3]) -> Vec<u8> {
         let mut buf = vec![0u8; HEADER_SIZE];
         buf[..4].copy_from_slice(&MAGIC);
         buf[4..6].copy_from_slice(&VERSION.to_le_bytes());
@@ -1027,8 +1033,8 @@ mod tests {
         // bytes 27..31 = frame_count (0 = streaming sentinel)
         // bytes 31..32 = flags + display_aspect_ratio placeholder
         buf[32] = par;
-        // reserved = 3 zero bytes at 0x21..0x23
-        buf[33..36].copy_from_slice(&reserved);
+        // gop_count = 3 bytes at 0x21..0x23
+        buf[33..36].copy_from_slice(&gop_count);
         buf
     }
 
@@ -1077,41 +1083,22 @@ mod tests {
     }
 
     #[test]
-    fn header_nonzero_reserved_bytes_accepted_with_warning() {
-        // E6 follow-up: a non-zero reserved byte is NOT a hard error.
-        // The read proceeds and a warning is emitted to stderr (we
-        // can't easily capture stderr in a unit test, so we just
-        // verify the read succeeds and the known bytes are
-        // otherwise valid).
-        let mut reserved = [0u8; 3];
-        for (i, b) in reserved.iter_mut().enumerate() {
-            *b = 0xA0 + i as u8;
-        }
-        let buf = make_header_buf(320, 200, PAR_SQUARE, reserved);
-        let parsed = ZmbcHeader::read(Cursor::new(&buf))
-            .expect("non-zero reserved bytes should NOT be a hard error");
+    fn header_gop_count_bytes_round_trip() {
+        // §E.7: the 3 reserved bytes now carry the u24 GOP count.
+        let buf = make_header_buf(320, 200, PAR_SQUARE, [0x34, 0x12, 0x00]);
+        let parsed = ZmbcHeader::read(Cursor::new(&buf)).unwrap();
+        assert_eq!(parsed.gop_count, 0x1234);
         assert_eq!(parsed.width, 320);
         assert_eq!(parsed.height, 200);
-        assert_eq!(parsed.display_aspect_ratio, PAR_SQUARE);
-        assert_eq!(parsed.pixel_format, PixelFormat::Rgb565);
 
-        // A single non-zero reserved byte is also accepted.
-        let buf = make_header_buf(320, 200, PAR_SQUARE, {
-            let mut r = [0u8; 3];
-            r[0] = 0x01;
-            r
-        });
-        let parsed2 = ZmbcHeader::read(Cursor::new(&buf))
-            .expect("single non-zero reserved byte should NOT be a hard error");
-        assert_eq!(parsed2.width, 320);
-        assert_eq!(parsed2.height, 200);
+        let buf = make_header_buf(320, 200, PAR_SQUARE, [0xFF, 0xFF, 0xFF]);
+        let parsed = ZmbcHeader::read(Cursor::new(&buf)).unwrap();
+        assert_eq!(parsed.gop_count, 0xFF_FFFF);
 
-        // All-zero reserved bytes produce no warning.
+        // All-zero → 0 (unknown).
         let buf = make_header_buf(320, 200, PAR_SQUARE, [0u8; 3]);
-        let parsed3 =
-            ZmbcHeader::read(Cursor::new(&buf)).expect("zero reserved bytes should parse cleanly");
-        assert_eq!(parsed3.width, 320);
-        assert_eq!(parsed3.height, 200);
+        let parsed = ZmbcHeader::read(Cursor::new(&buf)).unwrap();
+        assert_eq!(parsed.gop_count, 0);
     }
 
     #[test]
@@ -1238,14 +1225,12 @@ mod tests {
     #[test]
     fn header_flags_helper_methods() {
         let f = HeaderFlags::EMPTY;
-        assert!(!f.has_footer_index());
-        let f = f.with_footer_index(true);
-        assert!(f.has_footer_index());
-        assert_eq!(f.as_byte(), FLAG_FOOTER_INDEX_PRESENT);
-        let f = f.with_footer_index(false);
-        assert!(!f.has_footer_index());
-        let f = HeaderFlags::FOOTER_PRESENT;
-        assert!(f.has_footer_index());
+        assert_eq!(f.as_byte(), 0);
+        let f = f.with_audio_payload_raw(true);
+        assert!(f.has_audio_payload_raw());
+        assert_eq!(f.as_byte(), FLAG_AUDIO_PAYLOAD_RAW);
+        let f = f.with_audio_payload_raw(false);
+        assert!(!f.has_audio_payload_raw());
     }
 
     // ── per-GOP variants flag ────────────────────────────────────
@@ -1279,19 +1264,19 @@ mod tests {
         assert!(f.has_per_gop_variants());
         // The explicit bit also works independently.
         let f = HeaderFlags::EMPTY
-            .with_footer_index(true)
+            .with_audio_payload_raw(true)
             .with_per_gop_variants(true);
         assert!(f.has_per_gop_variants());
-        assert!(f.has_footer_index());
+        assert!(f.has_audio_payload_raw());
     }
 
     #[test]
     fn flag_has_per_gop_variants_unrelated_bits_do_not_trigger() {
-        // Footer alone should NOT trigger.
-        let f = HeaderFlags::FOOTER_PRESENT;
+        // Raw-audio alone should NOT trigger.
+        let f = HeaderFlags::EMPTY.with_audio_payload_raw(true);
         assert!(!f.has_per_gop_variants());
-        // Bit 1 is reserved — metadata presence is determined by
-        // walking fourcc chunks for a "META" chunk.
+        // Metadata presence is determined by walking fourcc chunks for a
+        // "META" chunk.
     }
 
     // ── per-GOP pixel format flag ───────────────────────────────
@@ -1314,15 +1299,17 @@ mod tests {
     }
 
     #[test]
-    fn flag_per_gop_pixel_format_with_footer() {
-        let f = HeaderFlags::FOOTER_PRESENT.with_per_gop_pixel_format(true);
-        assert!(f.has_footer_index());
+    fn flag_per_gop_pixel_format_with_raw_audio() {
+        let f = HeaderFlags::EMPTY
+            .with_audio_payload_raw(true)
+            .with_per_gop_pixel_format(true);
+        assert!(f.has_audio_payload_raw());
         assert!(f.has_per_gop_pixel_format());
         assert!(f.has_per_gop_variants());
-        // Footer preserved, pixel format set.
+        // Raw audio preserved, pixel format set.
         assert_eq!(
             f.as_byte(),
-            FLAG_FOOTER_INDEX_PRESENT | FLAG_PER_GOP_PIXEL_FORMAT
+            FLAG_AUDIO_PAYLOAD_RAW | FLAG_PER_GOP_PIXEL_FORMAT
         );
     }
 }

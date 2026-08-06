@@ -47,9 +47,10 @@ fn write_test_zmbc(path: &std::path::Path, width: u16, height: u16, gops: &[GopB
         audio_sample_rate: 0,
         framerate: Framerate { num: 60, den: 1 },
         frame_count: total_frames,
-        flags: HeaderFlags::FOOTER_PRESENT,
+        flags: HeaderFlags::EMPTY,
         audio_bits_per_sample: 0,
         display_aspect_ratio: 0x00,
+        gop_count: gops.len() as u32,
     };
 
     let mut buf = Vec::new();
@@ -67,18 +68,20 @@ fn write_test_zmbc(path: &std::path::Path, width: u16, height: u16, gops: &[GopB
         g.write(&mut gb).unwrap();
         gop_bytes.push(gb);
     }
+
+    // §E.7 at-start ZIDX: u32 count + 5-byte entries, no sentinel.
+    let mut index_content = Vec::new();
+    index_content.extend_from_slice(&(gops.len() as u32).to_le_bytes());
+    for (gb, g) in gop_bytes.iter().zip(gops.iter()) {
+        let size = (CHUNK_HEADER_SIZE + gb.len()) as u32;
+        index_content.extend_from_slice(&size.to_le_bytes());
+        index_content.push(g.frame_count.min(u8::MAX as u16) as u8);
+    }
+    write_chunk(&mut buf, b"ZIDX", &index_content).unwrap();
+
     for gb in &gop_bytes {
         write_chunk(&mut buf, b"GOP\0", gb).unwrap();
     }
-
-    // ZIDX chunk: per-GOP on-disk sizes + sentinel.
-    let mut index_content = Vec::new();
-    for gb in &gop_bytes {
-        let size = (CHUNK_HEADER_SIZE + gb.len()) as u32;
-        index_content.extend_from_slice(&size.to_le_bytes());
-    }
-    index_content.extend_from_slice(b"ZMBC");
-    write_chunk(&mut buf, b"ZIDX", &index_content).unwrap();
 
     std::fs::write(path, &buf).unwrap();
 }

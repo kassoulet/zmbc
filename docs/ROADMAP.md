@@ -42,6 +42,7 @@ is unchanged (historical record).
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-08-06 | §E.7 | **ZIDX index moved to the start of the file + 1-byte per-GOP frame counts.** The `"ZIDX"` chunk now sits immediately after the `"ZMBC"` header chunk, so a reader fetches header + index in one read (§E.7; the at-start placement is unconditional — no header flag). Content: `u32 LE entry_count` + `M × 5` bytes (`u32 size | u8 frame_count`), **no sentinel**; GOPs cap at 255 frames and the default keyframe interval is now 255. Encoders reserve the fixed-size chunk at encode time and rewrite it in place at finalize — the first GOP never moves, and a ZIDX CRC mismatch means the index is bogus (readers fall back to sequential scanning, skipping the chunk by header length). Readers derive the GOP stream end as `gop_base + Σ sizes`, so `"META"` is now **appended after the GOPs** (both `encode` paths + `tags set`; the header gains a u24 `gop_count` cross-checked against the index entry count). Touched: `zmbc-core` (footer `parse_from_start`/`stream_end`/`zidx_gop_base_from_buffer`, seekable, reader), desktop + wasm encoders, wasm decoder (`gop_base` field, flag-aware parse + metadata walk), TS `decoder.ts` (start-located ZIDX fetch) + `gop-stats.ts` (5-byte entries), `verify`/`validate`/`tags`. Tests: new at-start fixture unit tests in `footer.rs`, concat e2e + wasm ZIDX test updated; core 192 + encoder suite + wasm + 346 shared + 239 platform vitest green; end-to-end wasm smoke (encode → parse → decode → META) verified. |
 | 2026-08-05 | — | **GOP audio payloads stored raw — no zlib/zstd wrapper.** `gop_audio_payload` drops its second compression container (FLAC/Opus are already entropy-coded; the wrapper bought ≤1% at the cost of a decompress pass per GOP). Modern encoders (wasm + desktop + `--from-zmbc`) write raw FLAC / raw §6.35 Opus packets and set new header flag bit6 (`FLAG_AUDIO_PAYLOAD_RAW`, `0x40`); readers sniff the payload magic (`28 B5 2F FD` zstd / `78 xx` zlib) and only decompress legacy files (flag clear), so old files play unchanged. `zmbc_core::decompress_audio` centralizes flag-aware decode across wasm decoder, desktop player, `pack.rs`, `verify.rs`. FORMAT.md updated. All crates green: core 188, encoder e2e, player, wasm+inspect+worker-sheet; wasm32 check clean; doc-drift ok. |
 | 2026-08-05 | — | **Stable video id in the URL (commit `3c55768`).** Catalog manifest entries gain a persisted `id` (title-slug + 4-hex FNV-1a hash, e.g. `astral-blur-d6fe`) so links survive file renames and re-encodes — routing is no longer URL-as-identity. Watch/studio routes accept `?id=` (resolved through the memoized manifest, `?url=` fallback); browse cards, featured slides and the studio edit button navigate by id. The slug+hash algorithm is byte-identical across the TS frontend and the three Python manifest writers (`zmbc-s3-presign`, `zmbc-encode-farm`, `catalog-sync`), so legacy manifests resolve to the same ids the backends assign — old links keep working. Implementation: `manifest.ts` (`id`, `titleSlug`, `fnv1a16`, `entryId`, `loadEntryById`), `main.ts` routing, `browse.ts` links, `manifest.schema.json`, backend `app.py` writers; tests in `manifest.test.ts`, `browse.test.ts`, `test_sync.py`. Platform 239 + shared 336 + catalog-sync tests green, tsc clean. |
 | 2026-08-05 | — | **WebGL renderer fixes (commit `288b857`).** Two fixes that made the scaling modes crash or overflow. **(1) Shader varying mismatch:** the `direct` scaling variant paired `NEAREST_VERTEX` (varying `v_tex`) with the scaling fragment shaders (reading `v_uv`) — every scaling program failed GLSL interface matching and `new Renderer()` threw `"FRAGMENT varying v_uv does not match any VERTEX varying"`, crashing the watch and simple players on load in every browser. `v_tex` renamed `v_uv` (unifying all vertex shaders); new `shaders.test.ts` statically checks every VS/FS pairing the renderer compiles declares matching varyings (fails on the old naming). **(2) Viewport overflow feedback loop:** the fill scaling modes (`two-pass`/`subpixel`) sized the canvas to `parent.clientHeight`, but the flex parent's height was content-driven by the canvas itself — a loop that grew the canvas past the window, pushed the transport controls off-screen, and made the two fill modes end up at different sizes (identical fit math). `_fitSize` caps `maxW`/`maxH` at the window size; the player pages get a definite `100vh` column (`style.css` `.watch`, `simple-player.css` `#app.simple-player`) with `min-height: 0` viewports, so the fit converges and controls stay visible. Verified in real Chrome (SwiftShader): all three modes stable, `two-pass`/`subpixel` identical, controls visible, zero console errors. Tests: renderer window-cap + test `innerWidth` stub, shader pairing guard. Shared 346 + platform 239 green, tsc clean. |
@@ -118,7 +119,7 @@ is unchanged (historical record).
 | — | §6.37 | Benchmark archive + historical trend — `--archive` flag, per-run reports, trend.md. |
 | — | O.9b | GOP-block consolidation: one `GopBlock` per GOP, continuous FLAC per GOP. |
 | — | T.8/T.7 | Display Aspect Ratio (PAR 4:3) byte + auto-rescale for zoomed DOS captures. |
-| — | — | Default GOP size changed to 256 frames (was `round(10 × fps)`). |
+| — | — | Default GOP size changed to 255 frames (was `round(10 × fps)`). |
 | — | — | `--zlib-level` plumbing, dead-encoder fix, batch-script parallelism, `--kf50` variants, Opus audio. |
 | — | `7e7a41a` | Historic-comment cleanup: `pre-O.9b` → `per-frame`, clippy silence. |
 | — | `a321b94` | Docs & Workspace consolidation: dropped `web/`, deleted `TASKS.md`, introduced `knowledge.md`. |
@@ -544,7 +545,7 @@ shows a single live preview driven by a frame scrubber + `decodeFrameAt`
 capture (e.g. `stuff-concat-opus160.zmbc`) that's slow and jumpy, and
 nothing visual tells the user what each GOP region contains. A pre-
 generated grid of GOP thumbnails gives a filmstrip overview — one cell
-per GOP, i.e. one cell per fixed-size time slice (default 256 frames,
+per GOP, i.e. one cell per fixed-size time slice (default 255 frames,
 gop_size configurable), not per detected scene — that slides smoothly.
 
 **Design:**
@@ -576,9 +577,9 @@ gop_size configurable), not per detected scene — that slides smoothly.
    - **Slider mapping metadata — REQUIRED for the slider to work.** To
      map a slider position → cell → GOP → absolute frame → timestamp,
      the consumer needs per-GOP frame counts **and** the framerate.
-     Both already exist on disk: the footer index carries per-GOP frame
-     counts (`FLAG_INDEX_FRAME_COUNTS`, 8-byte `"ZIDX"` entries — landed
-     2026-08-02) and the header carries `framerate_num`/`framerate_den`.
+     Both already exist on disk: the §E.7 at-start `"ZIDX"` index carries
+     per-GOP frame counts (5-byte entries — landed 2026-08-06) and the
+     header carries `framerate_num`/`framerate_den`.
      Two supported sources, consumers must handle both:
      - **From the `.zmbc` itself** (no sidecar): read the footer index's
        per-GOP frame counts + header framerate; the slider derives the

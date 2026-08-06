@@ -79,6 +79,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
 
     // ── 2. Header summary ────────────────────────────────────────────
     let file_size = reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0);
+    let at_start_index = true; // §E.7: at-start ZIDX is the only layout
 
     emit!(w, "=== VERIFY: {path} ===");
     emit!(w, "Magic:                ZMBC (fourcc-chunked)");
@@ -138,7 +139,10 @@ pub(crate) fn run_verify_with_writer<W: Write>(
             header.frame_count.to_string()
         }
     );
-    emit!(w, "Footer:               fourcc-chunked (ZIDX at EOF)");
+    emit!(
+        w,
+        "Footer:               fourcc-chunked (ZIDX at start §E.7)"
+    );
     emit!(
         w,
         "Integrity:            per-chunk CRC-32C (no global stream CRC)"
@@ -373,31 +377,61 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                     failed_blocks += 1;
                 }
 
-                // Verify sentinel.
-                if idx_content.len() < 4 {
-                    emit!(
-                        w,
-                        "  [FAIL] IDX   index content too short ({} bytes)",
-                        idx_content.len()
-                    );
-                    failed_blocks += 1;
-                } else {
-                    let sentinel = &idx_content[idx_content.len() - 4..];
-                    let m = (idx_content.len() - 4) / 4;
-                    if sentinel == b"ZMBC" {
-                        emit!(w, "  [OK]   IDX   {m} entries + ZMBC sentinel");
-                        ok_blocks += 1;
-                    } else {
+                if at_start_index {
+                    // §E.7: `u32 entry_count` + 5-byte entries, no sentinel.
+                    if idx_content.len() < 4 {
                         emit!(
                             w,
-                            "  [FAIL] IDX   bad sentinel: {:02X?} (expected ZMBC)",
-                            sentinel
+                            "  [FAIL] IDX   index content too short ({} bytes)",
+                            idx_content.len()
                         );
                         failed_blocks += 1;
+                    } else {
+                        let count =
+                            u32::from_le_bytes(idx_content[0..4].try_into().unwrap()) as usize;
+                        let expected = 4 + count * 5;
+                        if expected <= idx_content.len() {
+                            emit!(w, "  [OK]   IDX   {count} entries (5-byte §E.7 at-start)");
+                            ok_blocks += 1;
+                        } else {
+                            emit!(
+                                w,
+                                "  [FAIL] IDX   {count} entries × 5B need {expected} bytes, have {}",
+                                idx_content.len()
+                            );
+                            failed_blocks += 1;
+                        }
                     }
                     total_blocks += 1;
+                    // §E.7: ZIDX sits at the START — GOPs and META follow.
+                    continue;
+                } else {
+                    // Legacy at-EOF ZIDX with ZMBC sentinel.
+                    if idx_content.len() < 4 {
+                        emit!(
+                            w,
+                            "  [FAIL] IDX   index content too short ({} bytes)",
+                            idx_content.len()
+                        );
+                        failed_blocks += 1;
+                    } else {
+                        let sentinel = &idx_content[idx_content.len() - 4..];
+                        let m = (idx_content.len() - 4) / 4;
+                        if sentinel == b"ZMBC" {
+                            emit!(w, "  [OK]   IDX   {m} entries + ZMBC sentinel");
+                            ok_blocks += 1;
+                        } else {
+                            emit!(
+                                w,
+                                "  [FAIL] IDX   bad sentinel: {:02X?} (expected ZMBC)",
+                                sentinel
+                            );
+                            failed_blocks += 1;
+                        }
+                        total_blocks += 1;
+                    }
+                    break; // legacy ZIDX is always last
                 }
-                break; // ZIDX is always last
             }
             b"META" => {
                 // Metadata chunk: verify CRC, skip content.

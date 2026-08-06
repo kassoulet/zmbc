@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zmbc_core::{
     chunk::CHUNK_HEADER_SIZE, write_chunk, AudioCodec, CompressionType, Framerate, GopAudioStream,
-    GopBlock, HeaderFlags, PixelFormat, ZmbcHeader, ZmbzEncoder, PAR_SQUARE, ZIDX_SENTINEL,
+    GopBlock, HeaderFlags, PixelFormat, ZmbcHeader, ZmbzEncoder, INDEX_ENTRY_SIZE_AT_START,
+    PAR_SQUARE, ZIDX_AT_START_COUNT_SIZE,
 };
 
 // ── Per-test-process temp dir ───────────────────────────────────────────
@@ -116,19 +117,16 @@ fn build_chunked_zmbc(dir: &Path, frames_per_gop: &[usize]) -> (PathBuf, u32) {
         audio_sample_rate: 0,
         framerate: Framerate { num: 60, den: 1 },
         frame_count: total_frames,
-        flags: HeaderFlags::FOOTER_PRESENT,
+        flags: HeaderFlags::EMPTY,
         audio_bits_per_sample: 0,
         display_aspect_ratio: PAR_SQUARE,
+        gop_count: frames_per_gop.len() as u32,
     };
 
-    let mut buf = Vec::new();
-
-    // ZMBC chunk: header content is the -byte header minus the 4-byte magic.
-    let mut header_bytes = Vec::new();
-    header.write(&mut header_bytes).unwrap();
-    write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
-
+    // Encode GOP blocks first — sizes are needed before the ZIDX.
+    let mut gop_chunks: Vec<Vec<u8>> = Vec::with_capacity(frames_per_gop.len());
     let mut gop_chunk_sizes: Vec<u32> = Vec::with_capacity(frames_per_gop.len());
+    let mut gop_frame_counts: Vec<u8> = Vec::with_capacity(frames_per_gop.len());
     for (gop_idx, &gop_frame_count) in frames_per_gop.iter().enumerate() {
         let gop_id = (gop_idx + 1) as u8;
         let mut frame_refs: Vec<Vec<u8>> = Vec::with_capacity(gop_frame_count);
@@ -153,18 +151,32 @@ fn build_chunked_zmbc(dir: &Path, frames_per_gop: &[usize]) -> (PathBuf, u32) {
 
         let mut block_bytes = Vec::new();
         block.write(&mut block_bytes).unwrap();
-
-        write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
         gop_chunk_sizes.push((CHUNK_HEADER_SIZE + block_bytes.len()) as u32);
+        gop_frame_counts.push(gop_frame_count.min(u8::MAX as usize) as u8);
+        gop_chunks.push(block_bytes);
     }
 
-    // ZIDX chunk: per-GOP sizes + sentinel.
-    let mut zidx_content = Vec::new();
-    for size in &gop_chunk_sizes {
+    let mut buf = Vec::new();
+
+    // ZMBC chunk: header content is the 36-byte header minus the 4-byte magic.
+    let mut header_bytes = Vec::new();
+    header.write(&mut header_bytes).unwrap();
+    write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
+
+    // §E.7 at-start ZIDX: u32 count + 5-byte entries, no sentinel.
+    let mut zidx_content = Vec::with_capacity(
+        ZIDX_AT_START_COUNT_SIZE + frames_per_gop.len() * INDEX_ENTRY_SIZE_AT_START,
+    );
+    zidx_content.extend_from_slice(&(frames_per_gop.len() as u32).to_le_bytes());
+    for (size, fc) in gop_chunk_sizes.iter().zip(gop_frame_counts.iter()) {
         zidx_content.extend_from_slice(&size.to_le_bytes());
+        zidx_content.push(*fc);
     }
-    zidx_content.extend_from_slice(&ZIDX_SENTINEL);
     write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+
+    for block_bytes in &gop_chunks {
+        write_chunk(&mut buf, b"GOP\0", block_bytes).unwrap();
+    }
 
     let path = dir.join("info_test.zmbc");
     std::fs::write(&path, &buf).expect("write .zmbc");

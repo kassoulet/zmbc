@@ -54,10 +54,17 @@ grep -qE '§6\.35 extended lead-in \(43 bytes total\)' crates/zmbc-core/src/gop_
 GOP_LEAD_IN_WITH_TIME_AUDIO=43
 GOP_LEAD_IN_WITH_TIME_AUDIO_SOURCE='crates/zmbc-core/src/gop_block.rs: `§6.35 extended lead-in (43 bytes total)` anchor'
 
-# TRAILER_SIZE — crates/zmbc-core/src/footer.rs
-TRAILER_SIZE=$(grep -oE 'pub const TRAILER_SIZE: usize = [0-9]+' crates/zmbc-core/src/footer.rs \
+# ZIDX_AT_START_COUNT_SIZE — crates/zmbc-core/src/footer.rs (§E.7 at-start
+# ZIDX `u32 entry_count` prefix; the 16-byte trailer no longer exists).
+ZIDX_COUNT_SIZE=$(grep -oE 'pub const ZIDX_AT_START_COUNT_SIZE: usize = [0-9]+' crates/zmbc-core/src/footer.rs \
     | grep -oE '[0-9]+' | head -1)
-[[ -n "$TRAILER_SIZE" ]] || { echo "ERROR: TRAILER_SIZE not extractable from crates/zmbc-core/src/footer.rs" >&2; exit 2; }
+[[ -n "$ZIDX_COUNT_SIZE" ]] || { echo "ERROR: ZIDX_AT_START_COUNT_SIZE not extractable from crates/zmbc-core/src/footer.rs" >&2; exit 2; }
+
+# INDEX_ENTRY_SIZE_AT_START — crates/zmbc-core/src/footer.rs (§E.7 at-start
+# 5-byte per-GOP entry `u32 size | u8 frame_count`).
+INDEX_ENTRY_SIZE=$(grep -oE 'pub const INDEX_ENTRY_SIZE_AT_START: usize = [0-9]+' crates/zmbc-core/src/footer.rs \
+    | grep -oE '[0-9]+' | head -1)
+[[ -n "$INDEX_ENTRY_SIZE" ]] || { echo "ERROR: INDEX_ENTRY_SIZE_AT_START not extractable from crates/zmbc-core/src/footer.rs" >&2; exit 2; }
 
 # MAGIC bytes — crates/zmbc-core/src/header.rs (the literal b"ZMBZ" appears in code
 # and the three docs without the `b"..."` quoting).
@@ -79,8 +86,9 @@ VERSION=$(grep -oE 'pub const VERSION: u16 = [0-9]+' crates/zmbc-core/src/header
 # declaration in crates/zmbc-encoder/src/pack.rs (extracted from main.rs during
 grep -qE 'fn keyframe_interval_frames' crates/zmbc-encoder/src/pack.rs \
     || { echo "ERROR: 'fn keyframe_interval_frames' anchor not found in crates/zmbc-encoder/src/pack.rs" >&2; exit 2; }
-KF_DEFAULT=256
-KF_DEFAULT_SOURCE='zmbc-encoder/src/pack.rs: `fn keyframe_interval_frames` `selects the default of 256 frames`'
+# §E.7 caps GOPs at 255 frames; the default keyframe interval is u8::MAX.
+KF_DEFAULT=255
+KF_DEFAULT_SOURCE='zmbc-encoder/src/pack.rs: `fn keyframe_interval_frames` returns `u8::MAX` (255) by default'
 
 # ====== Drift assertions ======================================================
 # Each constant: positive assertions (expected present in EVERY doc) +
@@ -125,7 +133,8 @@ printf "  HEADER_SIZE   = %s   src=zmbc-core/src/header.rs\n" "$HEADER_SIZE"
 printf "  MAX_DIMENSION = %s   src=zmbc-core/src/header.rs\n" "$MAX_DIMENSION"
 printf "  GOP_LEAD_IN   = %s   src=%s\n" "$GOP_LEAD_IN" "$GOP_LEAD_IN_SOURCE"
 printf "  GOP_LEAD_IN_WITH_TIME_AUDIO = %s   src=%s\n" "$GOP_LEAD_IN_WITH_TIME_AUDIO" "$GOP_LEAD_IN_WITH_TIME_AUDIO_SOURCE"
-printf "  TRAILER_SIZE  = %s   src=zmbc-core/src/footer.rs\n" "$TRAILER_SIZE"
+printf "  ZIDX_COUNT_SIZE  = %s   src=zmbc-core/src/footer.rs\n" "$ZIDX_COUNT_SIZE"
+printf "  INDEX_ENTRY_SIZE = %s   src=zmbc-core/src/footer.rs\n" "$INDEX_ENTRY_SIZE"
 printf "  MAGIC         = %s   src=zmbc-core/src/header.rs\n" "$MAGIC_BYTES_DISPLAY"
 printf "  MAX_FIXTURE   = %s MiB  src=zmbc-encoder/tests/large_fixture_guard.rs\n" "$MAX_FIXTURE_MB"
 printf "  VERSION       = %s   src=zmbc-core/src/header.rs\n" "$VERSION"
@@ -138,7 +147,8 @@ for doc in "${DOCS[@]}"; do
     assert_has "MAX_DIMENSION=$MAX_DIMENSION" "$doc" "$MAX_DIMENSION"
     assert_has "GOP_LEAD_IN=$GOP_LEAD_IN" "$doc"    "${GOP_LEAD_IN}-byte"
     assert_has "GOP_LEAD_IN_WITH_TIME_AUDIO=$GOP_LEAD_IN_WITH_TIME_AUDIO" "$doc" "${GOP_LEAD_IN_WITH_TIME_AUDIO}-byte"
-    assert_has "TRAILER_SIZE=$TRAILER_SIZE" "$doc"  "${TRAILER_SIZE}-byte"
+    assert_has "ZIDX_COUNT_SIZE=$ZIDX_COUNT_SIZE" "$doc" "entry_count"
+    assert_has "INDEX_ENTRY_SIZE=$INDEX_ENTRY_SIZE" "$doc" "5-byte"
     assert_has "MAGIC=$MAGIC_BYTES_DISPLAY" "$doc"  "$MAGIC_BYTES_DISPLAY"
     assert_has "MAX_FIXTURE=$MAX_FIXTURE_MB MiB" "$doc" "${MAX_FIXTURE_MB} MiB"
     assert_has "VERSION=$VERSION" "$doc"            "Version ${VERSION}"
@@ -165,11 +175,12 @@ for doc in "${DOCS[@]}"; do
     # isn't — see docs/FORMAT.md's §6.34 historical note) — must never
     # reappear as a real reachable lead-in size.
     assert_lacks "GOP_LEAD_IN_WITH_TIME_AUDIO" "$doc" "42-byte lead-in"
-    # TRAILER_SIZE: anything other than 16 should not appear as the trailer size.
-    assert_lacks "TRAILER_SIZE" "$doc" "8-byte trailer"
-    assert_lacks "TRAILER_SIZE" "$doc" "32-byte trailer"
-    # KF_DEFAULT: 600-frame boundary value (the pre-§6.0 cliffside value)
-    # should not appear as a current default.
+    # INDEX_ENTRY_SIZE: the legacy at-EOF entry sizes must not reappear.
+    assert_lacks "INDEX_ENTRY_SIZE" "$doc" "8-byte entry"
+    assert_lacks "INDEX_ENTRY_SIZE" "$doc" "4-byte entry"
+    # KF_DEFAULT: the pre-§E.7 256-frame default and the pre-§6.0 600-frame
+    # boundary value must not appear as the current default.
+    assert_lacks "KF_DEFAULT" "$doc" "256 frames"
     assert_lacks "KF_DEFAULT" "$doc" "600 frames"
 done
 

@@ -321,9 +321,7 @@ fn render_space_breakdown(
     per_gop_stats: &[zmbc_core::GopStat],
     _metadata_size: u32,
 ) -> String {
-    use zmbc_core::HEADER_SIZE;
-    use zmbc_core::INDEX_ENTRY_SIZE;
-    use zmbc_core::TRAILER_SIZE;
+    use zmbc_core::{HEADER_SIZE, INDEX_ENTRY_SIZE_AT_START, ZIDX_AT_START_COUNT_SIZE};
 
     const GOP_LEAD_IN: u64 = 27;
 
@@ -333,14 +331,12 @@ fn render_space_breakdown(
         .map(|g| g.video_compressed_bytes as u64)
         .sum();
 
-    // Container structure: header + per-GOP lead-ins + footer index entries + trailer + metadata
+    // Container structure (§E.7): header chunk + at-start ZIDX chunk
+    // (u32 count prefix + 5-byte entries) + per-GOP chunks + metadata.
     let lead_in_total = gops * GOP_LEAD_IN;
-    let index_total = gops * INDEX_ENTRY_SIZE as u64;
-    let container_overhead = HEADER_SIZE as u64
-        + lead_in_total
-        + index_total
-        + TRAILER_SIZE as u64
-        + _metadata_size as u64;
+    let index_total = ZIDX_AT_START_COUNT_SIZE as u64 + gops * INDEX_ENTRY_SIZE_AT_START as u64;
+    let container_overhead =
+        HEADER_SIZE as u64 + lead_in_total + index_total + _metadata_size as u64;
 
     // Audio payload = what's left after removing container overhead + video
     let known_total = container_overhead + total_video;

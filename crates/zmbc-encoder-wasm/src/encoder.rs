@@ -256,14 +256,14 @@ pub fn encode_avi(
     let audio_sample_rate = audio_info.as_ref().map(|a| a.sample_rate).unwrap_or(0);
     let audio_bps = audio_info.as_ref().map(|a| a.bits_per_sample).unwrap_or(0);
 
-    // Footer-index entries carry per-GOP frame counts (8-byte entries,
-    // FLAG_INDEX_FRAME_COUNTS) so backward seeks can jump straight to the
-    // containing GOP instead of decoding from block 0.
+    // Footer-index entries carry per-GOP frame counts. §E.7: the ZIDX
+    // chunk is reserved right after the header and rewritten in place once
+    // all GOPs are written (readers find the GOP stream end from the Σ of
+    // entry sizes; META is appended after the GOPs). The header `gop_count`
+    // u24 is back-patched after the ZIDX rewrite.
     // §R.9: FLAC audio payloads are stored raw (no zlib/zstd wrapper), so
     // set FLAG_AUDIO_PAYLOAD_RAW whenever the file carries audio.
-    let mut header_flags = HeaderFlags::EMPTY
-        .with_footer_index(true)
-        .with_index_frame_counts(true);
+    let mut header_flags = HeaderFlags::EMPTY;
     if audio_codec != AudioCodec::None {
         header_flags = header_flags.with_audio_payload_raw(true);
     }
@@ -280,6 +280,7 @@ pub fn encode_avi(
         flags: header_flags,
         audio_bits_per_sample: audio_bps,
         display_aspect_ratio: zmbc_core::header::PAR_SQUARE,
+        gop_count: 0, // back-patched after the ZIDX rewrite
     };
 
     // wrap header content (32 bytes = 36-byte header minus 4-byte MAGIC)
@@ -293,15 +294,37 @@ pub fn encode_avi(
     write_chunk(&mut out, b"ZMBC", header_content)
         .map_err(|e| format!("write header chunk: {e}"))?;
 
-    // write META chunk after header if metadata was provided.
-    if !options.metadata.is_empty() {
-        let meta = zmbc_core::Metadata::from_pairs(&options.metadata);
-        let meta_content = zmbc_core::write_metadata(&meta);
-        if !meta_content.is_empty() {
-            write_chunk(&mut out, b"META", &meta_content)
-                .map_err(|e| format!("write META chunk: {e}"))?;
-        }
+    // §E.7: reserve the ZIDX chunk right after the header (fixed size,
+    // rewritten in place at the end). Worst case = one 1-frame GOP per
+    // frame; actual = ceil(total_frames / gop_size).
+    let zidx_content_len =
+        4 + (total_frames as usize).div_ceil(gop_size_usize) * zmbc_core::INDEX_ENTRY_SIZE_AT_START;
+    let zidx_content_offset = out.len() + zmbc_core::chunk::CHUNK_HEADER_SIZE;
+    {
+        let header = zmbc_core::chunk::ChunkHeader {
+            name: *b"ZIDX",
+            length: zidx_content_len as u32,
+            crc32c: 0, // placeholder — rewritten below
+        };
+        header
+            .write(&mut out)
+            .map_err(|e| format!("write ZIDX placeholder header: {e}"))?;
+        out.resize(out.len() + zidx_content_len, 0);
     }
+
+    // metadata is written AFTER the GOPs (appended), so §E.7
+    // readers can find it past the GOP stream end computed from the index.
+    let meta_content: Option<Vec<u8>> = if !options.metadata.is_empty() {
+        let meta = zmbc_core::Metadata::from_pairs(&options.metadata);
+        let content = zmbc_core::write_metadata(&meta);
+        if content.is_empty() {
+            None
+        } else {
+            Some(content)
+        }
+    } else {
+        None
+    };
 
     // Re-open reader for the streaming decode+encode pass.
     let (mut reader, _, _) = AviReader::open(Cursor::new(avi_bytes))?;
@@ -484,12 +507,14 @@ pub fn encode_avi(
             .map_err(|e| format!("write trailing GOP chunk: {e}"))?;
     }
 
-    // ── 6. Footer index as ZIDX fourcc chunk ────────────────────
-    // Entries are the current 8-byte form (`u32 size | u16 frame_count |
-    // u16 reserved`) matching the FLAG_INDEX_FRAME_COUNTS header bit set
-    // above.
+    // ── 6. Rewrite the reserved §E.7 ZIDX chunk in place ───────────────
+    // Content: `u32 entry_count` + count × 5-byte entries (`u32 size | u8
+    // frame_count`), zero-padded to the reserved size. No ZMBC sentinel.
+    // The chunk header length stays at the reserved size so the first GOP
+    // never moves.
     let end_offset = out.len() as u32;
-    let mut index_content = Vec::with_capacity(gop_offsets.len() * 8 + 4);
+    let mut index_content = vec![0u8; zidx_content_len];
+    index_content[..4].copy_from_slice(&(gop_offsets.len() as u32).to_le_bytes());
     for i in 0..gop_offsets.len() {
         let gop_size = if i + 1 < gop_offsets.len() {
             gop_offsets[i + 1] - gop_offsets[i]
@@ -497,15 +522,52 @@ pub fn encode_avi(
             end_offset - gop_offsets[i]
         };
         let frame_count = gop_frame_counts.get(i).copied().unwrap_or(0);
-        index_content.extend_from_slice(&gop_size.to_le_bytes());
-        index_content.extend_from_slice(&frame_count.to_le_bytes());
-        index_content.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        let off = 4 + i * zmbc_core::INDEX_ENTRY_SIZE_AT_START;
+        index_content[off..off + 4].copy_from_slice(&gop_size.to_le_bytes());
+        index_content[off + 4] = frame_count.min(u8::MAX as u16) as u8;
     }
-    index_content.extend_from_slice(b"ZMBC"); // sentinel
-    write_chunk(&mut out, b"ZIDX", &index_content)
-        .map_err(|e| format!("write index chunk: {e}"))?;
+    let crc = zmbc_core::chunk::compute_chunk_crc(&index_content);
+    let header = zmbc_core::chunk::ChunkHeader {
+        name: *b"ZIDX",
+        length: zidx_content_len as u32,
+        crc32c: crc,
+    };
+    let hdr_start = zidx_content_offset - zmbc_core::chunk::CHUNK_HEADER_SIZE;
+    out[hdr_start..hdr_start + 12].copy_from_slice(&serialize_chunk_header(header)?);
+    out[zidx_content_offset..zidx_content_offset + zidx_content_len]
+        .copy_from_slice(&index_content);
+
+    // ── 6b. Back-patch the ZMBC header's gop_count u24 ────────────────
+    // Header content offset 0x1D (file offset 0x29 = 12 + 0x1D); recompute
+    // the ZMBC chunk CRC (bytes 8..12) from the patched header content.
+    let gop_count = gop_offsets.len() as u32;
+    let mut hc = header_content.to_vec();
+    hc[0x1D..0x20].copy_from_slice(&[
+        (gop_count & 0xFF) as u8,
+        ((gop_count >> 8) & 0xFF) as u8,
+        ((gop_count >> 16) & 0xFF) as u8,
+    ]);
+    let header_crc = zmbc_core::chunk::compute_chunk_crc(&hc);
+    out[0x29..0x2C].copy_from_slice(&hc[0x1D..0x20]);
+    out[8..12].copy_from_slice(&header_crc.to_le_bytes());
+
+    // ── 7. Append META after the GOP stream (§E.7) ─────────────────────
+    if let Some(mc) = meta_content {
+        if !mc.is_empty() {
+            write_chunk(&mut out, b"META", &mc).map_err(|e| format!("write META chunk: {e}"))?;
+        }
+    }
 
     Ok(out)
+}
+
+/// Serialize a [`ChunkHeader`] to its 12 canonical bytes.
+fn serialize_chunk_header(h: zmbc_core::chunk::ChunkHeader) -> Result<[u8; 12], String> {
+    let mut buf = [0u8; 12];
+    buf[..4].copy_from_slice(&h.name);
+    buf[4..8].copy_from_slice(&h.length.to_le_bytes());
+    buf[8..12].copy_from_slice(&h.crc32c.to_le_bytes());
+    Ok(buf)
 }
 
 /// Detect integer zoom by sampling decoded RGBA frames from the AVI.

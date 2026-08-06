@@ -192,6 +192,10 @@ pub(crate) enum Commands {
         /// selects ~10 seconds (`round(10 × fps)`); `N > 0` makes every Nth
         /// frame a keyframe. For the `--input` path this overrides the
         /// container keyframe flag with the same GOP pattern.
+        ///
+        /// §E.7: the at-start index entry stores the per-GOP frame count as
+        /// one byte, so GOPs are capped at 255 frames. Values above 255 are
+        /// clamped (with a warning) rather than rejected.
         #[arg(long, value_name = "N", default_value = "0")]
         keyframe_interval: usize,
 

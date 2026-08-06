@@ -14,7 +14,7 @@
  * The Decoder is cast to `any` to access private streaming helpers.
  */
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { Decoder, FooterIndexEntry, ZmbcRemoteFile } from "./decoder";
+import { Decoder, FooterIndexEntry, ZmbcRemoteFile, crc32c } from "./decoder";
 
 // ── Mock factory ─────────────────────────────────────────────────────────
 //
@@ -1477,15 +1477,14 @@ describe("decoded-GOP memory", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// Per-GOP frame counts — backward-seek jump (8-byte index entries)
+// Per-GOP frame counts — backward-seek jump (at-start 5-byte entries)
 // ═══════════════════════════════════════════════════════════════════════
 //
-// The footer index now carries per-GOP frame counts (current 8-byte
-// entries, header FLAG_INDEX_FRAME_COUNTS). A seek maps its target frame
-// to the containing GOP via cumulative counts and jumps straight there
-// instead of decoding every GOP linearly from block 0 (the deferred
-// backward-seek optimization). Legacy 4-byte indexes (no counts) keep the
-// old reset-to-block-0 behaviour.
+// The §E.7 at-start ZIDX entries always carry per-GOP frame counts
+// (`u32 size | u8 frame_count`). A seek maps its target frame to the
+// containing GOP via cumulative counts and jumps straight there instead
+// of decoding every GOP linearly from block 0 (the deferred backward-seek
+// optimization).
 
 describe("per-GOP frame counts (backward-seek jump)", () => {
   const FRAMES_PER_GOP = 8;
@@ -1674,20 +1673,19 @@ describe("per-GOP frame counts (backward-seek jump)", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// ZmbcRemoteFile footer-index GOP base — leading META chunk
+// ZmbcRemoteFile at-start ZIDX (§E.7)
 // ═══════════════════════════════════════════════════════════════════════
 //
-// The ZIDX footer stores only per-GOP chunk sizes; absolute offsets are
-// reconstructed from a base that must equal the FIRST GOP chunk's actual
-// offset. The convention places a META chunk immediately after the
-// header (e.g. --thumbgrid thumbnail metadata), shifting the GOP stream. The
-// base used to be hardcoded to FIRST_GOP_OFFSET (44), so every fetched GOP
-// slice started mid-chunk and `read_container_block` misparsed the first
-// GOP's lead-in (garbage keyframe_decompressed → "GOP inner byte range
-// invalid"). `_findGopBase` walks chunks from the header and returns the
-// real base.
+// The ZIDX chunk always sits immediately after the ZMBC header chunk
+// (FIRST_GOP_OFFSET = 44). Content: `u32 entry_count` then 5-byte entries
+// (`u32 keyframe_block_size | u8 frame_count`), no sentinel. The GOP stream
+// starts right after the ZIDX chunk (gop_base = 44 + 12 + chunk_length);
+// META is appended after the GOPs. A wrong CRC-32C on the ZIDX chunk marks
+// the index as bogus: the entries are dropped and decoding falls back to
+// sequential mode, but gop_base still comes from the chunk's declared
+// length.
 
-describe("ZmbcRemoteFile footer-index GOP base with leading META chunk", () => {
+describe("ZmbcRemoteFile at-start ZIDX", () => {
   /** u32 LE bytes. */
   function u32le(n: number): Uint8Array {
     const b = new Uint8Array(4);
@@ -1696,23 +1694,23 @@ describe("ZmbcRemoteFile footer-index GOP base with leading META chunk", () => {
   }
 
   /** Fourcc chunk: name(4) + len(4) + crc(4) + content. */
-  function chunk(name: string, content: Uint8Array): Uint8Array {
+  function chunk(name: string, content: Uint8Array, realCrc = false): Uint8Array {
     const out = new Uint8Array(12 + content.length);
     out.set([name.charCodeAt(0), name.charCodeAt(1), name.charCodeAt(2), name.charCodeAt(3)], 0);
     out.set(u32le(content.length), 4);
-    out.set(u32le(0), 8); // fake CRC
+    out.set(u32le(realCrc ? crc32c(content) : 0), 8);
     out.set(content, 12);
     return out;
   }
 
-  /** Build a chunked .zmbc: ZMBC header + optional META + GOPs + ZIDX. */
+  /** Build a §E.7 at-start chunked .zmbc: ZMBC | ZIDX | GOPs [| META]. */
   function buildChunkedFile(
-    insertMeta: boolean,
     gopSizes: number[],
-    metaContentLen: number = 17,
+    opts: { withZidx?: boolean; zidxCrcOk?: boolean; metaContentLen?: number } = {},
   ): Uint8Array {
-    // Flat 36-byte header. Flags byte (offset 31) = footer present (0x01)
-    // | index frame counts (0x02).
+    const withZidx = opts.withZidx ?? true;
+    const zidxCrcOk = opts.zidxCrcOk ?? true;
+    // Flat 36-byte header.
     const flat = new Uint8Array(36);
     flat.set([0x5a, 0x4d, 0x42, 0x43], 0); // "ZMBC"
     const dv = new DataView(flat.buffer);
@@ -1722,26 +1720,27 @@ describe("ZmbcRemoteFile footer-index GOP base with leading META chunk", () => {
     flat[10] = 0x10; // pixel format RGB565
     dv.setUint32(19, 25, true); // framerate_num
     dv.setUint32(23, 1, true); // framerate_den
-    dv.setUint32(27, gopSizes.reduce((a, b) => a + b, 0), true); // frame_count
-    flat[31] = 0x03; // flags
+    dv.setUint32(27, gopSizes.length, true); // gop_count
     const parts: Uint8Array[] = [chunk("ZMBC", flat.subarray(4))];
-    if (insertMeta) {
-      // Metadata content (like a thumbnail_keyframe entry); sized for the
-      // test so the oversized case exceeds the 64 KiB base window.
-      parts.push(chunk("META", new Uint8Array(metaContentLen).fill(0xab)));
+
+    // §E.7 at-start ZIDX: u32 count + 5-byte entries, no sentinel.
+    if (withZidx) {
+      const zidx = new Uint8Array(4 + gopSizes.length * 5);
+      const zdv = new DataView(zidx.buffer);
+      zdv.setUint32(0, gopSizes.length, true);
+      gopSizes.forEach((size, i) => {
+        zdv.setUint32(4 + i * 5, 12 + size, true); // chunk-wrapped size
+        zidx[4 + i * 5 + 4] = 1; // frame_count
+      });
+      parts.push(chunk("ZIDX", zidx, zidxCrcOk));
     }
     for (const size of gopSizes) {
       parts.push(chunk("GOP\u0000", new Uint8Array(size).fill(0x42)));
     }
-    // ZIDX: 8-byte entries (size | frame_count | reserved) + ZMBC sentinel.
-    const zidx = new Uint8Array(gopSizes.length * 8 + 4);
-    const zdv = new DataView(zidx.buffer);
-    gopSizes.forEach((size, i) => {
-      zdv.setUint32(i * 8, 12 + size, true); // chunk-wrapped size
-      zdv.setUint16(i * 8 + 4, 1, true); // frame_count
-    });
-    zidx.set([0x5a, 0x4d, 0x42, 0x43], zidx.length - 4); // "ZMBC" sentinel
-    parts.push(chunk("ZIDX", zidx));
+    // META is appended after the GOPs in the at-start layout.
+    if (opts.metaContentLen) {
+      parts.push(chunk("META", new Uint8Array(opts.metaContentLen).fill(0xab)));
+    }
     const total = parts.reduce((a, p) => a + p.length, 0);
     const out = new Uint8Array(total);
     let pos = 0;
@@ -1778,46 +1777,61 @@ describe("ZmbcRemoteFile footer-index GOP base with leading META chunk", () => {
     });
   }
 
-  it("bases GOP offsets on the actual first GOP chunk when a META chunk precedes the stream", async () => {
-    const bytes = buildChunkedFile(true, [100, 200]);
+  it("parses the at-start ZIDX chunk and bases GOP offsets on its declared length", async () => {
+    // ZIDX chunk: 12 (header) + 4 (count) + 2×5 (entries) = 26 bytes;
+    // gop_base = 44 + 26 = 70.
+    const bytes = buildChunkedFile([100, 200]);
+    const fetchMock = serveFile(bytes);
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const rf = await ZmbcRemoteFile.open("mock://atstart.zmbc");
+      expect(rf.indexEntries).toHaveLength(2);
+      expect(rf.indexEntries[0].offset).toBe(44 + 12 + 14);
+      expect(rf.indexEntries[1].offset).toBe(44 + 12 + 14 + 12 + 100);
+      expect(rf._frameRegionEnd).toBe(44 + 12 + 14 + 112 + 212);
+      expect(rf.indexEntries[0].frame_count).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("appends META after the GOPs without shifting GOP offsets", async () => {
+    const bytes = buildChunkedFile([100], { metaContentLen: 17 });
     const fetchMock = serveFile(bytes);
     vi.stubGlobal("fetch", fetchMock);
     try {
       const rf = await ZmbcRemoteFile.open("mock://meta.zmbc");
-      // META chunk = 12 (header) + 17 (content) = 29 bytes → first GOP at 73.
-      expect(rf.indexEntries[0].offset).toBe(44 + 12 + 17);
-      expect(rf.indexEntries[1].offset).toBe(44 + 12 + 17 + 12 + 100);
-      expect(rf._frameRegionEnd).toBeGreaterThan(rf.indexEntries[1].offset);
+      expect(rf.indexEntries[0].offset).toBe(44 + 12 + 4 + 5);
+      // META sits beyond the last GOP (the frame region end).
+      expect(rf._frameRegionEnd).toBe(44 + 12 + 9 + 112);
+      expect(rf._frameRegionEnd).toBeLessThan(bytes.length);
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("keeps FIRST_GOP_OFFSET as the base when no META chunk precedes the GOPs", async () => {
-    const bytes = buildChunkedFile(false, [100, 200]);
+  it("falls back to an empty index when no ZIDX chunk follows the header", async () => {
+    const bytes = buildChunkedFile([100], { withZidx: false });
     const fetchMock = serveFile(bytes);
     vi.stubGlobal("fetch", fetchMock);
     try {
-      const rf = await ZmbcRemoteFile.open("mock://plain.zmbc");
-      expect(rf.indexEntries[0].offset).toBe(44);
-      expect(rf.indexEntries[1].offset).toBe(44 + 12 + 100);
+      const rf = await ZmbcRemoteFile.open("mock://nozidx.zmbc");
+      expect(rf.indexEntries).toHaveLength(0);
+      expect(rf._frameRegionEnd).toBe(0);
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("widens the walk window for a META chunk larger than the initial 64 KiB window", async () => {
-    // 100 KiB of metadata dwarfs the 64 KiB base window: _findGopBase must
-    // double its window and resume at the oversized chunk, not give up and
-    // fall back to the broken FIRST_GOP_OFFSET base.
-    const metaLen = 100 * 1024;
-    const bytes = buildChunkedFile(true, [100, 200], metaLen);
+  it("drops the index when the ZIDX chunk CRC is wrong (bogus index)", async () => {
+    const bytes = buildChunkedFile([100], { zidxCrcOk: false });
     const fetchMock = serveFile(bytes);
     vi.stubGlobal("fetch", fetchMock);
     try {
-      const rf = await ZmbcRemoteFile.open("mock://bigmeta.zmbc");
-      expect(rf.indexEntries[0].offset).toBe(44 + 12 + metaLen);
-      expect(rf.indexEntries[1].offset).toBe(44 + 12 + metaLen + 12 + 100);
+      const rf = await ZmbcRemoteFile.open("mock://bogus.zmbc");
+      // Wrong CRC ⇒ index marked bogus: no entries, sequential decode fallback.
+      expect(rf.indexEntries).toHaveLength(0);
+      expect(rf._frameRegionEnd).toBe(0);
     } finally {
       vi.unstubAllGlobals();
     }

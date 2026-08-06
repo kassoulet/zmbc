@@ -218,11 +218,12 @@ pub(crate) mod tests {
     use super::*;
     use zmbc_core::{
         chunk::write_chunk, CompressionType, Framerate, GopAudioStream, GopBlock, HeaderFlags,
-        PixelFormat, ZmbzEncoder, ZIDX_SENTINEL,
+        PixelFormat, ZmbzEncoder, INDEX_ENTRY_SIZE_AT_START, ZIDX_AT_START_COUNT_SIZE,
     };
 
-    /// 2-GOP chunked fixture, each GOP's frames a deterministic vertical
-    /// gradient so keyframe pixels are meaningful and downscale is exercised.
+    /// 2-GOP chunked fixture (ZMBC header | at-start ZIDX | GOP chunks),
+    /// each GOP's frames a deterministic vertical gradient so keyframe
+    /// pixels are meaningful and downscale is exercised.
     pub(crate) fn build_two_gop_fixture() -> Vec<u8> {
         let width: u16 = 16;
         let height: u16 = 16;
@@ -241,19 +242,19 @@ pub(crate) mod tests {
             audio_bits_per_sample: 0,
             framerate: Framerate { num: 60, den: 1 },
             frame_count: 2 * frames_per_gop as u32,
-            flags: HeaderFlags::FOOTER_PRESENT,
+            flags: HeaderFlags::EMPTY,
             display_aspect_ratio: zmbc_core::PAR_SQUARE,
+            gop_count: 2,
         };
 
         let mut header_buf = Vec::new();
         header.write(&mut header_buf).unwrap();
         let header_content = header_buf[4..].to_vec();
 
-        let mut buf = Vec::new();
-        write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
-
+        // Encode GOP blocks first — sizes are needed before the ZIDX.
         let mut encoder = ZmbzEncoder::new(width, height, pixel_format, compression);
-        let mut gop_sizes: Vec<u32> = Vec::new();
+        let mut gop_chunks: Vec<Vec<u8>> = Vec::new();
+        let mut gop_chunk_sizes: Vec<u32> = Vec::new();
         for gop_idx in 0..2u8 {
             let mut frames: Vec<Vec<u8>> = Vec::with_capacity(frames_per_gop as usize);
             for _ in 0..frames_per_gop {
@@ -280,16 +281,26 @@ pub(crate) mod tests {
             let mut block_bytes = Vec::new();
             block.write(&mut block_bytes).unwrap();
             let chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + block_bytes.len()) as u32;
-            write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
-            gop_sizes.push(chunk_size);
+            gop_chunk_sizes.push(chunk_size);
+            gop_chunks.push(block_bytes);
         }
 
-        let mut zidx_content = Vec::new();
-        for &size in &gop_sizes {
+        let mut buf = Vec::new();
+        write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
+
+        // §E.7 at-start ZIDX: u32 count + 5-byte entries.
+        let mut zidx_content =
+            Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + 2 * INDEX_ENTRY_SIZE_AT_START);
+        zidx_content.extend_from_slice(&2u32.to_le_bytes());
+        for &size in &gop_chunk_sizes {
             zidx_content.extend_from_slice(&size.to_le_bytes());
+            zidx_content.push(frames_per_gop.min(u8::MAX as u16) as u8);
         }
-        zidx_content.extend_from_slice(&ZIDX_SENTINEL);
         write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+
+        for block_bytes in &gop_chunks {
+            write_chunk(&mut buf, b"GOP\0", block_bytes).unwrap();
+        }
         buf
     }
 

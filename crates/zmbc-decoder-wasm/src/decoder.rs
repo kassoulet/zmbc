@@ -405,6 +405,12 @@ pub struct ZmbcWasmDecoder {
     header: zmbc_core::ZmbcHeader,
     /// Footer index entries (empty vec when no footer present).
     index_entries: Vec<zmbc_core::IndexEntry>,
+    /// File-absolute byte offset of the **first GOP chunk**. §E.7 at-start
+    /// files place the ZIDX chunk right after the ZMBC header, so this is
+    /// `FIRST_GOP_OFFSET + 12 + ZIDX content length`; legacy files use the
+    /// end-of-file ZIDX chunk's `gop_base` (the META-leading walk).
+    /// `gop_offset` adds cumulative index sums to this base.
+    gop_base: u64,
     /// Bits-per-pixel derived from header's pixel format.
     bpp: u8,
     /// Persistent decoder — after `decode_frame(n)`, this is positioned at
@@ -535,13 +541,16 @@ impl ZmbcWasmDecoder {
         // auto-detect chunked format and read header accordingly.
         let header = read_header_from_buffer(buffer)?;
         let bpp = header.pixel_format.bpp();
-        let index_entries = parse_index_entries(buffer, header.flags.has_index_frame_counts());
+        // §E.7: the ZIDX chunk always sits right after the ZMBC header
+        // (one read); a bogus index CRC falls back to sequential scanning.
+        let (index_entries, gop_base) = parse_index_entries(buffer);
         // metadata is discovered via fourcc chunk walk, not header field.
         let metadata_json = parse_metadata_json(buffer);
         Self::build(
             header,
             bpp,
             index_entries,
+            gop_base,
             Some(buffer.to_vec()),
             metadata_json,
         )
@@ -569,7 +578,11 @@ impl ZmbcWasmDecoder {
         let index_entries = parse_index_entries_from_js(index_entries_js)
             .map_err(|e| format!("bad index entries: {e}"))?;
 
-        Self::build(header, bpp, index_entries, None, None)
+        // Streaming mode: the JS side passes file-absolute offsets in the
+        // entries, so the wasm `footer_index` getter mirrors them verbatim
+        // (gop_base only shifts cumulative sums, which streaming does not
+        // recompute).
+        Self::build(header, bpp, index_entries, 0, None, None)
     }
 
     /// Return header metadata for canvas sizing and playback timing.
@@ -675,7 +688,9 @@ impl ZmbcWasmDecoder {
             js_sys::Reflect::set(
                 &obj,
                 &JsValue::from_str("offset"),
-                &JsValue::from_f64(gop_offset(&self.index_entries, i) as f64),
+                &JsValue::from_f64(
+                    gop_offset_from_base(&self.index_entries, i, self.gop_base) as f64
+                ),
             )
             .ok();
             js_sys::Reflect::set(
@@ -978,9 +993,14 @@ impl ZmbcWasmDecoder {
 // ── Internal helpers ────────────────────────────────────────────────────────
 
 /// Compute the file-absolute byte offset of GOP entry `idx` via cumulative sum
-/// of preceding `keyframe_block_size` values, plus `FIRST_GOP_OFFSET`.
-pub(crate) fn gop_offset(entries: &[zmbc_core::IndexEntry], idx: usize) -> u64 {
-    zmbc_core::FIRST_GOP_OFFSET
+/// of preceding `keyframe_block_size` values, plus the decoder's `gop_base`
+/// (§E.7 at-start: after the ZIDX chunk; legacy: first GOP chunk).
+pub(crate) fn gop_offset_from_base(
+    entries: &[zmbc_core::IndexEntry],
+    idx: usize,
+    gop_base: u64,
+) -> u64 {
+    gop_base
         + entries[..idx]
             .iter()
             .map(|e| e.keyframe_block_size as u64)
@@ -1010,6 +1030,7 @@ impl ZmbcWasmDecoder {
         header: zmbc_core::ZmbcHeader,
         bpp: u8,
         index_entries: Vec<zmbc_core::IndexEntry>,
+        gop_base: u64,
         buffer: Option<Vec<u8>>,
         metadata_json: Option<String>,
     ) -> Result<Self, JsValue> {
@@ -1028,6 +1049,7 @@ impl ZmbcWasmDecoder {
             buffer,
             header,
             index_entries,
+            gop_base,
             bpp,
             decoder,
             current_frame: None,
@@ -1064,7 +1086,10 @@ impl ZmbcWasmDecoder {
 
         let is_chunked = buffer_is_chunked(buffer);
         let base_offset = if is_chunked {
-            zmbc_core::FIRST_GOP_OFFSET as usize
+            // §E.7: at-start files begin their GOP stream after the ZIDX
+            // chunk; legacy files start at FIRST_GOP_OFFSET (or after a
+            // leading META chunk, captured in gop_base).
+            self.gop_base as usize
         } else {
             zmbc_core::HEADER_SIZE
         };
@@ -1291,7 +1316,10 @@ impl ZmbcWasmDecoder {
         // header-only dims, which would corrupt multi-res file playback.
 
         let base_offset = if buffer_is_chunked(buffer) {
-            zmbc_core::FIRST_GOP_OFFSET as usize
+            // §E.7: at-start files begin their GOP stream after the ZIDX
+            // chunk; legacy files start at FIRST_GOP_OFFSET (or after a
+            // leading META chunk, captured in gop_base).
+            self.gop_base as usize
         } else {
             zmbc_core::HEADER_SIZE
         };
@@ -1694,32 +1722,33 @@ pub(crate) fn parse_index_entries_from_js(
     Ok(entries)
 }
 
-/// Free-function fallback for parsing footer index entries from a full buffer.
+/// Free-function fallback for parsing the §E.7 at-start index entries from
+/// a full buffer.
 ///
-/// `has_frame_counts` selects the entry stride and must come from the
-/// buffer's header (`HeaderFlags::has_index_frame_counts()`): true →
-/// current 8-byte entries, false → legacy 4-byte entries.
-pub(crate) fn parse_index_entries(
-    buffer: &[u8],
-    has_frame_counts: bool,
-) -> Vec<zmbc_core::IndexEntry> {
-    if buffer.len() < zmbc_core::FIRST_GOP_OFFSET as usize + zmbc_core::TRAILER_SIZE {
-        return Vec::new();
-    }
+/// Returns `(entries, gop_base)`: the parsed entries and the file-absolute
+/// offset of the first GOP chunk (the ZIDX chunk's end). A bogus index
+/// (CRC mismatch) yields empty entries with the gop_base recovered from the
+/// ZIDX chunk header, so the caller can still skip the index and walk the
+/// GOPs sequentially.
+pub(crate) fn parse_index_entries(buffer: &[u8]) -> (Vec<zmbc_core::IndexEntry>, u64) {
     if buffer.len() < 0x20 {
-        return Vec::new();
+        return (Vec::new(), zmbc_core::FIRST_GOP_OFFSET);
     }
-    // parse the ZIDX chunk via ZmbcIndex::parse_from_end.
-    // This handles both fourcc-chunked and flat Trailer formats.
     let mut cursor = std::io::Cursor::new(buffer);
-    match zmbc_core::ZmbcIndex::parse_from_end(
-        &mut cursor,
-        0,
-        buffer.len() as u64,
-        has_frame_counts,
-    ) {
-        Ok(idx) => idx.entries,
-        Err(_) => Vec::new(),
+    // §E.7: the ZIDX chunk sits right after the ZMBC header chunk.
+    match zmbc_core::ZmbcIndex::parse_from_start(&mut cursor, 0, 0, buffer.len() as u64) {
+        Ok(idx) => {
+            let gop_base = idx.gop_base;
+            (idx.entries, gop_base)
+        }
+        Err(_) => {
+            // Bogus index (CRC mismatch) — sequential-scan fallback.
+            // The caller should still skip the ZIDX chunk; recover its
+            // content length from the chunk header at FIRST_GOP_OFFSET.
+            let gop_base =
+                zmbc_core::zidx_gop_base_from_buffer(buffer).unwrap_or(zmbc_core::FIRST_GOP_OFFSET);
+            (Vec::new(), gop_base)
+        }
     }
 }
 
@@ -1746,7 +1775,10 @@ pub fn parse_metadata_json(buffer: &[u8]) -> Option<String> {
         return None;
     }
 
-    // Walk chunks looking for META.
+    // Walk chunks looking for META. The ZIDX chunk may sit at the START
+    // (§E.7 at-start layout) or the END (legacy); either way it is just
+    // another chunk to skip — META now lives after the GOPs, so returning
+    // None at ZIDX would miss it.
     loop {
         let hdr = read_chunk_header(&mut cursor).ok()?;
         match &hdr.name {
@@ -1755,9 +1787,8 @@ pub fn parse_metadata_json(buffer: &[u8]) -> Option<String> {
                 let meta = read_metadata(&content).ok()?;
                 return Some(metadata_to_json(&meta));
             }
-            b"ZIDX" => return None, // end of chunks, no META found
             _ => {
-                // Skip unknown/GOP chunks.
+                // Skip unknown/GOP/ZIDX chunks.
                 let _ = read_chunk_payload(&mut cursor, hdr.length);
             }
         }

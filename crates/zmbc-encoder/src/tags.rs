@@ -134,9 +134,10 @@ fn find_and_parse_metadata(data: &[u8]) -> Result<Option<Metadata>, String> {
                 let meta = read_metadata(&content).map_err(|e| format!("parse metadata: {e}"))?;
                 return Ok(Some(meta));
             }
-            b"ZIDX" => break, // end of chunks
             _ => {
-                // Skip unknown/GOP chunks.
+                // Skip unknown/GOP/ZIDX chunks. The ZIDX chunk may sit at
+                // the START (§E.7 at-start layout) or END (legacy); META
+                // now lives after the GOPs, so breaking at ZIDX would miss it.
                 let _ = read_chunk_payload(&mut cursor, hdr.length);
             }
         }
@@ -146,7 +147,11 @@ fn find_and_parse_metadata(data: &[u8]) -> Result<Option<Metadata>, String> {
 }
 
 /// Rebuild the file with a new or removed META chunk.
-/// The META chunk is inserted after the ZMBC header and before the first GOP.
+///
+/// The ZIDX chunk sits right after the ZMBC header and the META chunk is
+/// **appended after the GOPs** — the index's stream end comes from Σ of
+/// entry sizes, so appending never shifts GOP offsets (the at-start ZIDX
+/// is copied verbatim and the new META chunk is appended after the GOPs).
 fn rewrite_with_metadata(data: &[u8], new_meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
     let mut cursor = Cursor::new(data);
 
@@ -160,16 +165,8 @@ fn rewrite_with_metadata(data: &[u8], new_meta: Option<&Metadata>) -> Result<Vec
     let mut out = Vec::with_capacity(data.len() + 256);
     write_chunk(&mut out, b"ZMBC", &hdr_content).map_err(|e| format!("write ZMBC: {e}"))?;
 
-    // Write new META chunk right after the header (if provided).
-    if let Some(meta) = new_meta {
-        let meta_content = write_metadata(meta);
-        if !meta_content.is_empty() {
-            write_chunk(&mut out, b"META", &meta_content)
-                .map_err(|e| format!("write META: {e}"))?;
-        }
-    }
-
-    // Skip any existing META chunk in the original, then copy the rest.
+    // Copy all non-META chunks in order (ZIDX at start, then GOPs),
+    // skipping any existing META chunk.
     loop {
         let pos_before = cursor.position();
         let hdr = match read_chunk_header(&mut cursor) {
@@ -194,6 +191,15 @@ fn rewrite_with_metadata(data: &[u8], new_meta: Option<&Metadata>) -> Result<Vec
                 // Advance cursor past the copied bytes.
                 cursor.set_position(end);
             }
+        }
+    }
+
+    // §E.7: append the new META chunk after the GOPs.
+    if let Some(meta) = new_meta {
+        let meta_content = write_metadata(meta);
+        if !meta_content.is_empty() {
+            write_chunk(&mut out, b"META", &meta_content)
+                .map_err(|e| format!("write META: {e}"))?;
         }
     }
 

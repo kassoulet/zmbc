@@ -1,9 +1,9 @@
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 
 use crc32c::crc32c_append;
-use zmbc_core::chunk::{write_chunk, CHUNK_HEADER_SIZE};
-use zmbc_core::{GopBlock, IndexEntry};
+use zmbc_core::chunk::{compute_chunk_crc, write_chunk, ChunkHeader, CHUNK_HEADER_SIZE};
+use zmbc_core::{GopBlock, IndexEntry, ZIDX_AT_START_COUNT_SIZE};
 
 // ── Frame-count reconciliation (R.11) ────────────────────────────────────
 
@@ -89,6 +89,11 @@ pub(crate) fn reconcile_written_frame_count(
         .flush()
         .map_err(|e| format!("flush after CRC back-patch: {e}"))?;
 
+    // Persist the patched content so `FooterIndexTracker::finalize` can
+    // recompute the ZMBC chunk CRC after its own gop_count back-patch
+    // against the same (patched) header bytes.
+    footer.header_content = content;
+
     // Seek back to EOF for the footer append that follows.
     writer
         .seek(std::io::SeekFrom::End(0))
@@ -99,10 +104,13 @@ pub(crate) fn reconcile_written_frame_count(
 
 // ── Footer index tracker (writer-side) ─────────────────────────────────────
 
-/// Tracks per-GOP byte offsets for the seek index. Appends a fourcc-wrapped
-/// `"ZIDX"` chunk to the file once the caller has finished writing all GOPs
-///. The chunk content is `M` u32 LE entries + a 4-byte `"ZMBC"`
-/// sentinel.
+/// Tracks per-GOP byte offsets for the seek index.
+///
+/// §E.7: the `"ZIDX"` chunk is **reserved right after the ZMBC header** at
+/// a fixed size (`u32 entry_count` prefix + 5-byte entries, no ZMBC
+/// sentinel), then rewritten in place by [`Self::finalize`] once all GOPs
+/// are on disk. The reserved length stays in the chunk header so the first
+/// GOP never moves; extra reserved bytes are zero padding.
 ///
 /// Two-way coupling with the BufWriter is unavoidable here: BufWriter
 /// doesn't expose its cursor, so we read the file size from the
@@ -112,6 +120,11 @@ pub(crate) struct FooterIndexTracker {
     pub(crate) entries: Vec<IndexEntry>,
     /// True if the user passed `--no-footer-index`.
     emit: bool,
+    /// §E.7: number of reserved entries (chunk content = 4 + 5 × this).
+    reserved_entries: u32,
+    /// §E.7: file-absolute offset of the reserved ZIDX chunk's content
+    /// (chunk header at `zidx_content_offset - 12`).
+    zidx_content_offset: u64,
     /// Accumulated `keyframe_block_size` for the current GOP (in bytes).
     /// Pushed into `entries` when the next GOP begins.
     current_gop_size: u32,
@@ -141,12 +154,55 @@ impl FooterIndexTracker {
         Self {
             entries: Vec::new(),
             emit,
+            reserved_entries: 0,
+            zidx_content_offset: 0,
             current_gop_size: 0,
             current_gop_frame_count: 0,
             has_pending: false,
             recorded_frame_count: 0,
             header_content,
         }
+    }
+
+    /// §E.7: reserve a fixed-size ZIDX chunk right after the ZMBC header.
+    ///
+    /// Writes a placeholder chunk header (length = `4 + 5 × reserved_entries`,
+    /// CRC placeholder) followed by that many zero bytes. The caller must
+    /// invoke this immediately after writing the ZMBC header chunk, before
+    /// any GOP chunks. `finalize` later seeks back and rewrites the content
+    /// (real entry count + 5-byte entries) and the header CRC in place;
+    /// the chunk length stays at the reserved size so GOP offsets are
+    /// unaffected.
+    pub(crate) fn reserve_index_at_start(
+        &mut self,
+        buf: &mut BufWriter<File>,
+        reserved_entries: u32,
+    ) -> Result<(), String> {
+        if !self.emit {
+            return Ok(());
+        }
+        let content_len = ZIDX_AT_START_COUNT_SIZE
+            + (reserved_entries as usize) * zmbc_core::INDEX_ENTRY_SIZE_AT_START;
+        // Flush + record the absolute content offset (header is 12 bytes).
+        buf.flush()
+            .map_err(|e| format!("flush before ZIDX reserve: {e}"))?;
+        self.zidx_content_offset = buf
+            .stream_position()
+            .map_err(|e| format!("ZIDX reserve position: {e}"))?
+            + CHUNK_HEADER_SIZE as u64;
+        let header = ChunkHeader {
+            name: *b"ZIDX",
+            length: content_len as u32,
+            crc32c: 0, // placeholder — recomputed in finalize
+        };
+        header
+            .write(&mut *buf)
+            .map_err(|e| format!("write ZIDX placeholder header: {e}"))?;
+        let zeros = vec![0u8; content_len];
+        buf.write_all(&zeros)
+            .map_err(|e| format!("write ZIDX placeholder content: {e}"))?;
+        self.reserved_entries = reserved_entries;
+        Ok(())
     }
 
     /// Push the in-flight GOP accumulation into `self.entries` (if any).
@@ -211,34 +267,89 @@ impl FooterIndexTracker {
         Ok(())
     }
 
-    /// Append a fourcc-wrapped `"ZIDX"` chunk containing the index array
-    /// and a 4-byte `"ZMBC"` sentinel. The chunk's CRC-32C covers
-    /// the entire content (index entries + sentinel).
+    /// Write the final index array and back-patch the header's GOP count.
     ///
-    /// The header's `FLAG_FOOTER_INDEX_PRESENT` bit is already set in the
-    /// on-disk header from the start of the write — no post-write seek-back
-    /// is needed.
+    /// §E.7: seeks back to the reserved ZIDX chunk and rewrites the content
+    /// (`u32 entry_count` + 5-byte entries, zero-padded to the reserved
+    /// size) and the chunk-header CRC in place, then back-patches the
+    /// ZMBC header's `gop_count` u24 field (content offset 0x1D, file
+    /// offset 0x29) with the actual GOP count — the header was written
+    /// with 0 before the GOP count was known — plus its chunk CRC. Seeks
+    /// back to EOF afterwards so appended chunks (META after the GOPs)
+    /// land after the GOP stream. The ZIDX chunk length field is left at
+    /// the reserved size so the first GOP never moves.
     pub(crate) fn finalize(&mut self, buf: &mut BufWriter<File>) -> Result<(), String> {
         if !self.emit {
             return Ok(());
         }
         self.flush_pending_gop();
 
-        // Build index content: M × 8-byte entries (`u32 size | u16
-        // frame_count | u16 reserved`) + 4-byte ZMBC sentinel. The
-        // header's FLAG_INDEX_FRAME_COUNTS bit is set by the encoder
-        // (build_header/emit_footer call sites) so readers parse with
-        // the 8-byte stride.
-        let content_len = self.entries.len() * 8 + 4;
-        let mut content = Vec::with_capacity(content_len);
-        for entry in &self.entries {
-            content.extend_from_slice(&entry.keyframe_block_size.to_le_bytes());
-            content.extend_from_slice(&entry.frame_count.to_le_bytes());
-            content.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        let reserved_len = ZIDX_AT_START_COUNT_SIZE
+            + self.reserved_entries as usize * zmbc_core::INDEX_ENTRY_SIZE_AT_START;
+        if self.entries.len() > self.reserved_entries as usize {
+            return Err(format!(
+                "index reservation exceeded: {} GOP entries > reserved {} \
+                 (re-encode with a smaller --keyframe-interval)",
+                self.entries.len(),
+                self.reserved_entries
+            ));
         }
-        content.extend_from_slice(b"ZMBC"); // sentinel
+        // Build content: u32 entry_count + 5-byte entries, zero-padded
+        // to the reserved size.
+        let mut content = vec![0u8; reserved_len];
+        content[..4].copy_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for (i, entry) in self.entries.iter().enumerate() {
+            let off = ZIDX_AT_START_COUNT_SIZE + i * zmbc_core::INDEX_ENTRY_SIZE_AT_START;
+            content[off..off + 4].copy_from_slice(&entry.keyframe_block_size.to_le_bytes());
+            content[off + 4] = entry.frame_count.min(u8::MAX as u16) as u8;
+        }
+        let crc = compute_chunk_crc(&content);
+        let header = ChunkHeader {
+            name: *b"ZIDX",
+            length: reserved_len as u32,
+            crc32c: crc,
+        };
+        buf.flush()
+            .map_err(|e| format!("flush before index rewrite: {e}"))?;
+        buf.seek(SeekFrom::Start(
+            self.zidx_content_offset
+                .saturating_sub(CHUNK_HEADER_SIZE as u64),
+        ))
+        .map_err(|e| format!("seek to reserved ZIDX chunk: {e}"))?;
+        header
+            .write(&mut *buf)
+            .map_err(|e| format!("write index chunk header: {e}"))?;
+        buf.write_all(&content)
+            .map_err(|e| format!("write index content: {e}"))?;
+        buf.flush()
+            .map_err(|e| format!("flush after index rewrite: {e}"))?;
 
-        write_chunk(buf, b"ZIDX", &content).map_err(|e| format!("write index chunk: {e}"))?;
+        // ── Back-patch the ZMBC header's gop_count u24 field ──────────
+        // Header content offset 0x1D (file offset 0x29 = 12 + 0x1D), then
+        // recompute the ZMBC chunk CRC from the patched header content.
+        let gop_count = self.entries.len() as u32;
+        let mut header_content = self.header_content;
+        header_content[0x1D..0x20].copy_from_slice(&[
+            (gop_count & 0xFF) as u8,
+            ((gop_count >> 8) & 0xFF) as u8,
+            ((gop_count >> 16) & 0xFF) as u8,
+        ]);
+        let header_crc = crc32c_append(0, &header_content);
+        buf.seek(SeekFrom::Start(0x29))
+            .map_err(|e| format!("seek to header gop_count: {e}"))?;
+        buf.write_all(&header_content[0x1D..0x20])
+            .map_err(|e| format!("write header gop_count: {e}"))?;
+        buf.seek(SeekFrom::Start(8))
+            .map_err(|e| format!("seek to ZMBC chunk CRC: {e}"))?;
+        buf.write_all(&header_crc.to_le_bytes())
+            .map_err(|e| format!("write header CRC: {e}"))?;
+        buf.flush()
+            .map_err(|e| format!("flush after header back-patch: {e}"))?;
+
+        // Back to EOF so any appended chunks (e.g. META after the GOPs)
+        // land after the GOP stream.
+        buf.seek(SeekFrom::End(0))
+            .map_err(|e| format!("seek to EOF after index rewrite: {e}"))?;
         Ok(())
     }
 }

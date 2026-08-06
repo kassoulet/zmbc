@@ -37,7 +37,7 @@ use std::path::Path;
 
 use crc32c::crc32c_append;
 use zmbc_core::container_block::ContainerBlock;
-use zmbc_core::footer::{IndexEntry, Trailer};
+use zmbc_core::{write_chunk, INDEX_ENTRY_SIZE_AT_START, ZIDX_AT_START_COUNT_SIZE};
 use zmbc_core::{
     AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock, HeaderFlags, PixelFormat,
     SeekableZmbcReader, ZmbcHeader, ZmbzDecoder, ZmbzEncoder, PAR_SQUARE,
@@ -248,19 +248,16 @@ fn build_zmbc_vector(fmt: &VectorFormat, all_frames: &[Vec<u8>]) -> (Vec<u8>, Ve
         audio_sample_rate: 0,
         framerate: Framerate { num: 60, den: 1 },
         frame_count,
-        flags: HeaderFlags::FOOTER_PRESENT,
+        flags: HeaderFlags::EMPTY,
         audio_bits_per_sample: 0,
         display_aspect_ratio: PAR_SQUARE,
+        gop_count: num_gops as u32,
     };
 
-    // Serialise header and seed CRC.
-    let mut buf = Vec::new();
-    header.write(&mut buf).expect("write header");
-    let mut crc = crc32c::crc32c(&buf);
-
-    let mut gop_sizes: Vec<u32> = Vec::with_capacity(num_gops);
-
-    // Encode GOPs.
+    // ── 1. Encode GOP blocks (sizes needed before the ZIDX is written) ──
+    let mut gop_bytes: Vec<Vec<u8>> = Vec::with_capacity(num_gops);
+    let mut gop_chunk_sizes: Vec<u32> = Vec::with_capacity(num_gops);
+    let mut gop_frame_counts: Vec<u8> = Vec::with_capacity(num_gops);
     for gop_idx in 0..num_gops {
         let start = gop_idx * fmt.frames_per_gop as usize;
         let end = (start + fmt.frames_per_gop as usize).min(all_frames.len());
@@ -283,27 +280,33 @@ fn build_zmbc_vector(fmt: &VectorFormat, all_frames: &[Vec<u8>]) -> (Vec<u8>, Ve
 
         let mut block_bytes = Vec::new();
         block.write(&mut block_bytes).expect("GopBlock::write");
-        crc = crc32c_append(crc, &block_bytes);
-        gop_sizes.push(block_bytes.len() as u32);
-        buf.extend_from_slice(&block_bytes);
+        gop_chunk_sizes.push((zmbc_core::chunk::CHUNK_HEADER_SIZE + block_bytes.len()) as u32);
+        gop_frame_counts.push(gop_frames.len().min(u8::MAX as usize) as u8);
+        gop_bytes.push(block_bytes);
     }
 
-    // Footer index + trailer.
-    let index_start = buf.len() as u64;
-    for &sz in &gop_sizes {
-        let entry = IndexEntry {
-            keyframe_block_size: sz,
-            frame_count: 0,
-        };
-        entry
-            .write_legacy(&mut buf)
-            .expect("IndexEntry::write_legacy");
-    }
-    Trailer::new(index_start, crc)
-        .write(&mut buf)
-        .expect("Trailer::write");
+    // ── 2. ZMBC header chunk ──
+    let mut buf = Vec::new();
+    let mut header_bytes = Vec::new();
+    header.write(&mut header_bytes).expect("write header");
+    write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).expect("write ZMBC chunk");
 
-    (buf, gop_sizes)
+    // ── 3. ZIDX at start: u32 count + 5-byte entries ──
+    let mut zidx_content =
+        Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + num_gops * INDEX_ENTRY_SIZE_AT_START);
+    zidx_content.extend_from_slice(&(num_gops as u32).to_le_bytes());
+    for (chunk_size, frame_count) in gop_chunk_sizes.iter().zip(gop_frame_counts.iter()) {
+        zidx_content.extend_from_slice(&chunk_size.to_le_bytes());
+        zidx_content.push(*frame_count);
+    }
+    write_chunk(&mut buf, b"ZIDX", &zidx_content).expect("write ZIDX chunk");
+
+    // ── 4. GopBlock chunks ──
+    for block_bytes in &gop_bytes {
+        write_chunk(&mut buf, b"GOP\0", block_bytes).expect("write GOP chunk");
+    }
+
+    (buf, gop_chunk_sizes)
 }
 
 /// Compute the expected RGBA for a frame at index `frame_idx` within
@@ -390,7 +393,8 @@ fn decode_frame0_from_zmbc(fmt: &VectorFormat, zmbc_bytes: &[u8]) -> Vec<u8> {
     assert_eq!(h.height, fmt.height, "height mismatch");
     assert_eq!(h.pixel_format, fmt.pixel_format, "pixel_format mismatch");
     assert_eq!(h.frame_count, fmt.frames as u32, "frame_count mismatch");
-    assert!(h.flags.has_footer_index(), "footer index must be present");
+    let expected_gops = (fmt.frames as u32).div_ceil(fmt.frames_per_gop as u32);
+    assert_eq!(h.gop_count, expected_gops, "gop_count mismatch");
 
     // whole-stream CRC was removed in favor of per-block (chunk)
     // CRCs. The SeekableZmbcReader constructor still verifies integrity

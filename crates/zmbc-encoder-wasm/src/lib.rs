@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(header.height, 1);
         assert_eq!(header.pixel_format, zmbc_core::PixelFormat::Pal8);
         assert_eq!(header.frame_count, 1);
-        assert!(header.flags.has_footer_index());
+        assert_eq!(header.gop_count, 1);
     }
 
     #[test]
@@ -674,7 +674,8 @@ mod tests {
         assert_eq!(header.height, 1);
     }
 
-    /// Verify each GOP block is wrapped in a "GOP\0" fourcc chunk.
+    /// Verify each GOP block is wrapped in a "GOP\0" fourcc chunk (§E.7:
+    /// the ZIDX chunk sits right after the header, GOPs follow it).
     #[test]
     fn test_encode_avi_gop_chunk_fourcc() {
         use crate::encoder::EncodeOptions;
@@ -687,11 +688,24 @@ mod tests {
         };
         let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
 
-        // The first GOP chunk starts right after the ZMBC header chunk.
-        let gop_start = zmbc_core::FIRST_GOP_OFFSET as usize;
+        // The first GOP chunk starts right after the at-start ZIDX chunk:
+        // gop_base = FIRST_GOP_OFFSET + 12 (chunk header) + declared len.
+        let zidx_pos = zmbc_core::FIRST_GOP_OFFSET as usize;
+        assert_eq!(
+            &zmbc[zidx_pos..zidx_pos + 4],
+            b"ZIDX",
+            "ZIDX chunk must follow the header chunk"
+        );
+        let zidx_len = u32::from_le_bytes([
+            zmbc[zidx_pos + 4],
+            zmbc[zidx_pos + 5],
+            zmbc[zidx_pos + 6],
+            zmbc[zidx_pos + 7],
+        ]);
+        let gop_start = zidx_pos + 12 + zidx_len as usize;
         assert!(
             zmbc.len() > gop_start + 16,
-            "file must have room for a GOP chunk after the header"
+            "file must have room for a GOP chunk after the index"
         );
         assert_eq!(
             &zmbc[gop_start..gop_start + 4],
@@ -713,8 +727,8 @@ mod tests {
         );
     }
 
-    /// Verify the ZIDX chunk contains per-GOP u32 LE size entries and a
-    /// "ZMBC" sentinel, and that the CRC-32C in the chunk header is valid.
+    /// Verify the at-start ZIDX chunk: u32 count prefix + 5-byte per-GOP
+    /// entries, no sentinel, and a valid CRC-32C in the chunk header.
     #[test]
     fn test_encode_avi_zidx_chunk_structure() {
         use crate::encoder::EncodeOptions;
@@ -727,15 +741,13 @@ mod tests {
         };
         let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
 
-        // Scan backwards from the end to find the ZIDX fourcc.
-        // The last 4 bytes are the CRC-32C, then content, then chunk header.
-        // Look for b"ZIDX" in the last 1024 bytes.
-        let tail_start = zmbc.len().saturating_sub(1024);
-        let zidx_pos = zmbc[tail_start..]
-            .windows(4)
-            .position(|w| w == b"ZIDX")
-            .map(|p| tail_start + p)
-            .expect("ZIDX fourcc not found in tail of file");
+        // §E.7: the ZIDX chunk always sits right after the ZMBC header chunk.
+        let zidx_pos = zmbc_core::FIRST_GOP_OFFSET as usize;
+        assert_eq!(
+            &zmbc[zidx_pos..zidx_pos + 4],
+            b"ZIDX",
+            "ZIDX fourcc must follow the header chunk"
+        );
 
         // Read chunk header: fourcc(4) + length(4) + crc(4)
         let chunk_len = u32::from_le_bytes([
@@ -746,11 +758,7 @@ mod tests {
         ]);
         assert!(
             chunk_len >= 4,
-            "ZIDX content must have at least the sentinel"
-        );
-        assert!(
-            chunk_len % 4 == 0,
-            "ZIDX content length must be a multiple of 4 (entries + sentinel)"
+            "ZIDX content must have at least the u32 entry-count prefix"
         );
 
         let content_start = zidx_pos + 12;
@@ -760,12 +768,23 @@ mod tests {
             "ZIDX content must fit within file"
         );
 
-        // Last 4 bytes of content must be the ZMBC sentinel.
-        let sentinel_start = content_end - 4;
-        assert_eq!(
-            &zmbc[sentinel_start..content_end],
+        // Content = u32 LE count + M × 5-byte entries (u32 size | u8 count).
+        let entry_count = u32::from_le_bytes([
+            zmbc[content_start],
+            zmbc[content_start + 1],
+            zmbc[content_start + 2],
+            zmbc[content_start + 3],
+        ]);
+        assert!(entry_count >= 1, "at least one GOP entry");
+        assert!(
+            chunk_len as usize >= 4 + entry_count as usize * 5,
+            "content must hold the count prefix + 5-byte entries (no sentinel)"
+        );
+        // No trailing ZMBC sentinel in the at-start layout.
+        assert_ne!(
+            &zmbc[content_end - 4..content_end],
             b"ZMBC",
-            "ZIDX content must end with ZMBC sentinel"
+            "at-start ZIDX content must NOT end with a ZMBC sentinel"
         );
 
         // Verify CRC-32C by re-reading the chunk through read_chunk,

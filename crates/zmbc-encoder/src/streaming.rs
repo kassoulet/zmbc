@@ -542,13 +542,11 @@ pub(crate) fn run_encode_from_video(
         multi_res,
         force_stamp_per_gop_pf, // /every GOP carries a pf byte when this is set
     );
-    // Footer-index entries carry per-GOP frame counts (8-byte entries,
-    // FLAG_INDEX_FRAME_COUNTS) whenever a footer is emitted, so backward
-    // seeks can jump straight to the containing GOP instead of decoding
-    // from block 0. See `FooterIndexTracker::finalize`.
-    if emit_footer {
-        header.flags = header.flags.with_index_frame_counts(true);
-    }
+    // Footer-index entries carry per-GOP frame counts. §E.7: the ZIDX chunk
+    // is reserved right after the header and rewritten in place once all
+    // GOPs are written; readers find the GOP stream end from the Σ of entry
+    // sizes, so the META chunk is appended after the GOPs. The header
+    // `gop_count` u24 is back-patched at finalize.
 
     // §6.35 milestone-1 writer contract: every GOP's block is a
     // verbatim copy of the header's own framerate/audio params — the
@@ -574,10 +572,36 @@ pub(crate) fn run_encode_from_video(
     write_chunk(&mut writer, b"ZMBC", header_content)
         .map_err(|e| format!("write header chunk: {e}"))?;
 
-    // ── write META chunk after header if metadata was provided ──
-    // When thumbnails are requested, stamp `thumbnail_frame=0` — the card
-    // thumbnail is the first keyframe — unless the user already supplied
-    // the key via `--meta` (the user's explicit value wins).
+    // ── §E.7: reserve the ZIDX chunk right after the header ───────────
+    // The chunk is fixed-size and rewritten in place at finalize. The
+    // reservation must be an upper bound on GOP count: worst case one
+    // 1-frame GOP per frame, estimated from each probe's duration × fps.
+    let mut header_seed = [0u8; HEADER_SIZE];
+    header
+        .write(std::io::Cursor::new(&mut header_seed[..]))
+        .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
+    let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
+    if emit_footer {
+        let est_frames: u64 = probes
+            .iter()
+            .map(|p| {
+                let hz = p.framerate.num as f64 / p.framerate.den.max(1) as f64;
+                (p.duration_secs * hz).ceil() as u64
+            })
+            .sum();
+        // +2 headroom for concat input-boundary keyframes; floor at 1.
+        let reserved = (est_frames + 2).max(1) as u32;
+        footer
+            .reserve_index_at_start(&mut writer, reserved)
+            .map_err(|e| format!("reserve index: {e}"))?;
+    }
+
+    // ── metadata is written AFTER the GOPs (appended) ──────────
+    // §E.7 readers compute the GOP stream end from the ZIDX entry sums, so
+    // the META chunk lands just past the last GOP. When thumbnails are
+    // requested, stamp `thumbnail_frame=0` — the card thumbnail is the
+    // first keyframe — unless the user already supplied the key via
+    // `--meta` (the user's explicit value wins).
     let mut effective_meta: Vec<(String, String)> = meta_pairs.to_vec();
     if thumbgrid_path.is_some()
         && !effective_meta
@@ -586,20 +610,17 @@ pub(crate) fn run_encode_from_video(
     {
         effective_meta.push((zmbc_core::TAG_THUMBNAIL.to_string(), "0".to_string()));
     }
-    if !effective_meta.is_empty() {
+    let meta_content: Option<Vec<u8>> = if !effective_meta.is_empty() {
         let meta = zmbc_core::Metadata::from_pairs(&effective_meta);
-        let meta_content = zmbc_core::write_metadata(&meta);
-        if !meta_content.is_empty() {
-            write_chunk(&mut writer, b"META", &meta_content)
-                .map_err(|e| format!("write META chunk: {e}"))?;
+        let content = zmbc_core::write_metadata(&meta);
+        if content.is_empty() {
+            None
+        } else {
+            Some(content)
         }
-    }
-
-    let mut header_seed = [0u8; HEADER_SIZE];
-    header
-        .write(std::io::Cursor::new(&mut header_seed[..]))
-        .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
-    let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
+    } else {
+        None
+    };
 
     // ── 11. Multi-video + multi-worker pipeline-parallel encoding loop ──
     //
@@ -1028,10 +1049,22 @@ pub(crate) fn run_encode_from_video(
     )?;
     debug_assert_eq!(actual_count as usize, total_frames);
 
-    // ── 15. Finalize footer (writes Index Array + 16-byte trailer) ───
+    // ── 15. Finalize footer (rewrites the reserved §E.7 ZIDX chunk, or
+    //          appends the legacy index at EOF) ────────────────────────
     footer
         .finalize(&mut writer)
         .map_err(|e| format!("footer finalize: {e}"))?;
+
+    // ── 15b. Append META after the GOP stream (§E.7) ─────────────────
+    // Readers compute the GOP stream end from the ZIDX entry sums, so the
+    // META chunk lands just past the last GOP and is discoverable without
+    // walking the GOPs. (Legacy files kept META right after the header; the
+    // readers that locate META handle both placements.)
+    if let Some(mc) = meta_content {
+        if !mc.is_empty() {
+            write_chunk(&mut writer, b"META", &mc).map_err(|e| format!("write META chunk: {e}"))?;
+        }
+    }
     writer.flush().map_err(|e| format!("flush output: {e}"))?;
 
     eprintln!(
@@ -1042,7 +1075,7 @@ pub(crate) fn run_encode_from_video(
         probe.framerate,
         probe.framerate.hz(),
         actual_count,
-        if emit_footer { ", footer index" } else { "" }
+        if emit_footer { ", at-start index" } else { "" }
     );
 
     // ── 16. HTML report (optional, --from-video only) ────────────────

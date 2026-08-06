@@ -59,11 +59,8 @@ pub(crate) fn build_header(
     per_gop_audio: bool,
 ) -> ZmbcHeader {
     let has_audio = audio_codec_has_audio(audio_codec);
-    let mut flags = if emit_footer {
-        HeaderFlags::FOOTER_PRESENT
-    } else {
-        HeaderFlags::EMPTY
-    };
+    // §E.7: at-start ZIDX is the only index layout — no header flag.
+    let mut flags = HeaderFlags::EMPTY;
     if per_gop_framerate {
         flags = flags.with_per_gop_framerate(true);
     }
@@ -87,6 +84,7 @@ pub(crate) fn build_header(
         flags,
         audio_bits_per_sample: if has_audio { AUDIO_BITS_PER_SAMPLE } else { 0 },
         display_aspect_ratio: auto_detect_par(width, height),
+        gop_count: 0, // back-patched by the footer tracker at finalize
     }
 }
 

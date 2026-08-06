@@ -87,18 +87,17 @@ pub fn build_header(
     audio_sample_rate: u32,
     framerate: Framerate,
     frame_count: u32,
-    emit_footer: bool,
+    _emit_footer: bool,
     per_gop_framerate: bool,
     per_gop_audio: bool,
     has_per_gop_variants: bool,
     has_per_gop_pixel_format: bool,
 ) -> ZmbcHeader {
     let has_audio = audio_codec_has_audio(audio_codec);
-    let mut flags = if emit_footer {
-        HeaderFlags::FOOTER_PRESENT
-    } else {
-        HeaderFlags::EMPTY
-    };
+    // §E.7: at-start ZIDX is the only index layout; there is no header
+    // flag for it. `_emit_footer` only controls whether the ZIDX chunk is
+    // written at all (--no-footer-index); the header itself is unchanged.
+    let mut flags = HeaderFlags::EMPTY;
     if per_gop_framerate {
         flags = flags.with_per_gop_framerate(true);
     }
@@ -130,6 +129,7 @@ pub fn build_header(
         flags,
         audio_bits_per_sample: if has_audio { AUDIO_BITS_PER_SAMPLE } else { 0 },
         display_aspect_ratio: auto_detect_par(width, height),
+        gop_count: 0, // back-patched by the footer tracker at finalize
     }
 }
 

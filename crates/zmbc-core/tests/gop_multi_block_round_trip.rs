@@ -82,36 +82,20 @@ fn build_all_frames() -> Vec<Vec<u8>> {
     all
 }
 
-/// Build a synthetic .zmbc file (header + GopBlocks + footer index) from
-/// the supplied source frames. Each GOP of K frames is encoded via
-/// `encode_gop_atomic_video`.
+/// Build a synthetic .zmbc file (ZMBC header chunk + at-start ZIDX index
+/// chunk + GopBlock chunks) from the supplied source frames. Each GOP of
+/// K frames is encoded via `encode_gop_atomic_video`. The ZIDX entries
+/// store the full chunk size (12-byte chunk header + block bytes) and the
+/// per-GOP frame count, per §E.7.
 fn build_synthetic_zmbc(all_frames: &[Vec<u8>]) -> Vec<u8> {
     use zmbc_core::{
-        footer::{IndexEntry, Trailer},
         header::{AudioCodec, Framerate, HeaderFlags, ZmbcHeader},
+        write_chunk, INDEX_ENTRY_SIZE_AT_START, ZIDX_AT_START_COUNT_SIZE,
     };
 
-    let mut buf = Vec::new();
-
-    // ── 1. Header ──
-    let header = ZmbcHeader {
-        width: W,
-        height: H,
-        pixel_format: PixelFormat::Rgb565,
-        compression: COMPRESSION,
-        audio_codec: AudioCodec::None,
-        audio_channels: 0,
-        audio_sample_rate: 0,
-        audio_bits_per_sample: 0,
-        framerate: Framerate { num: 60, den: 1 },
-        frame_count: TOTAL_FRAMES as u32,
-        flags: HeaderFlags::FOOTER_PRESENT,
-        display_aspect_ratio: zmbc_core::PAR_SQUARE,
-    };
-    header.write(&mut buf).unwrap();
-
-    // ── 2. GopBlocks ──
-    let mut gop_block_sizes: Vec<u32> = Vec::with_capacity(GOP_COUNT);
+    // ── 1. Encode GopBlocks (sizes needed before the ZIDX is written) ──
+    let mut gop_bytes: Vec<Vec<u8>> = Vec::with_capacity(GOP_COUNT);
+    let mut gop_chunk_sizes: Vec<u32> = Vec::with_capacity(GOP_COUNT);
     for gop_idx in 0..GOP_COUNT {
         let start = gop_idx * K as usize;
         let end = start + K as usize;
@@ -124,27 +108,48 @@ fn build_synthetic_zmbc(all_frames: &[Vec<u8>]) -> Vec<u8> {
             .expect("encode GOP video");
 
         let block = GopBlock::with_audio(K, video, GopAudioStream::default(), W, H, 0xFF);
-        let block_start = buf.len() as u64;
-        block.write(&mut buf).unwrap();
-        gop_block_sizes.push((buf.len() as u64 - block_start) as u32);
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).unwrap();
+        gop_chunk_sizes.push((zmbc_core::chunk::CHUNK_HEADER_SIZE + block_bytes.len()) as u32);
+        gop_bytes.push(block_bytes);
     }
 
-    // ── 3. Stream CRC (over header + all GopBlock bytes, NOT the
-    // index entries or trailer — the reader verifies only the span
-    // from byte 0 to `index_start`). ──
-    let index_start = buf.len() as u64;
-    let crc = crc32c::crc32c(&buf[..index_start as usize]);
+    // ── 2. ZMBC header chunk ──
+    let header = ZmbcHeader {
+        width: W,
+        height: H,
+        pixel_format: PixelFormat::Rgb565,
+        compression: COMPRESSION,
+        audio_codec: AudioCodec::None,
+        audio_channels: 0,
+        audio_sample_rate: 0,
+        audio_bits_per_sample: 0,
+        framerate: Framerate { num: 60, den: 1 },
+        frame_count: TOTAL_FRAMES as u32,
+        flags: HeaderFlags::EMPTY,
+        display_aspect_ratio: zmbc_core::PAR_SQUARE,
+        gop_count: GOP_COUNT as u32,
+    };
+    let mut header_bytes = Vec::new();
+    header.write(&mut header_bytes).unwrap();
+    let mut buf = Vec::new();
+    write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-    // ── 4. Footer index (flat trailer, legacy 4-byte entries) ──
-    for &size in &gop_block_sizes {
-        IndexEntry {
-            keyframe_block_size: size,
-            frame_count: 0,
-        }
-        .write_legacy(&mut buf)
-        .unwrap();
+    // ── 3. ZIDX at start: u32 count + 5-byte entries ──
+    let mut zidx_content =
+        Vec::with_capacity(ZIDX_AT_START_COUNT_SIZE + GOP_COUNT * INDEX_ENTRY_SIZE_AT_START);
+    zidx_content.extend_from_slice(&(GOP_COUNT as u32).to_le_bytes());
+    for (chunk_size, block) in gop_chunk_sizes.iter().zip(gop_bytes.iter()) {
+        zidx_content.extend_from_slice(&chunk_size.to_le_bytes());
+        // 3 frames per GOP (K), well under the 255 cap.
+        zidx_content.push(K.min(u8::MAX as u16) as u8);
     }
-    Trailer::new(index_start, crc).write(&mut buf).unwrap();
+    write_chunk(&mut buf, b"ZIDX", &zidx_content).unwrap();
+
+    // ── 4. GopBlock chunks ──
+    for block_bytes in &gop_bytes {
+        write_chunk(&mut buf, b"GOP\0", block_bytes).unwrap();
+    }
 
     buf
 }

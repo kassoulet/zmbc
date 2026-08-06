@@ -161,8 +161,8 @@ pub(crate) fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), Stri
         w,
         "Flags:                0x{:02X}{}{}",
         header.flags.as_byte(),
-        if header.flags.has_footer_index() {
-            " (footer index present)"
+        if seekable.index().is_some() {
+            " (ZIDX index present)"
         } else {
             ""
         },
@@ -232,11 +232,8 @@ fn run_info_footer_details<W: Write>(
     emit!(w, "=== FOOTER INDEX ===");
     emit!(w, "Path:                {path}");
 
-    if !header.flags.has_footer_index() || seekable.index().is_none() {
-        emit!(
-            w,
-            "Footer:              ABSENT (header FLAG_FOOTER_INDEX_PRESENT is clear)"
-        );
+    if seekable.index().is_none() {
+        emit!(w, "Footer:              ABSENT (no ZIDX chunk at start)");
         emit!(
             w,
             "  Use a freshly written .zmbc or re-run `pack` without `--no-footer-index`."

@@ -41,6 +41,8 @@ export interface HeaderInfo {
   audio_bits_per_sample: number;
   flags: number;
   frame_count: number;
+  /** §E.7: GOP count (u24 LE; 0 = unknown, e.g. not yet back-patched). */
+  gop_count: number;
   /** Display aspect ratio: 0x00 = square, 0x01 = 4:3. */
   display_aspect_ratio: number;
 }
@@ -60,9 +62,8 @@ export interface ZmbcMetadata {
 export interface FooterIndexEntry {
   offset: number;
   is_keyframe: boolean;
-  /** Number of video frames in this GOP (current 8-byte index entries
-   *  only). Absent or 0 for legacy 4-byte entries, where readers fall
-   *  back to a uniform GOP size derived from `frame_count / gop_count`.
+  /** Number of video frames in this GOP (always present in the §E.7
+   *  at-start 5-byte entries). 0 means "use the GOP lead-in's count".
    *  Per-GOP counts let far seeks map a target frame to its containing
    *  GOP without decoding GOPs linearly from block 0. */
   frame_count?: number;
@@ -161,22 +162,34 @@ const HEADER_SIZE = 36;
 /** File-absolute byte offset where the first GOP chunk starts.
  *  CHUNK_HEADER_SIZE + (HEADER_SIZE - 4) = 12 + 32 = 44. */
 const FIRST_GOP_OFFSET = CHUNK_HEADER_SIZE + (HEADER_SIZE - 4);
-/** Old 16-byte trailer (flat format). Kept for fallback only. */
-const TRAILER_SIZE = 16;
-const FOOTER_FLAG_OFFSET = 0x1F;
-const FOOTER_FLAG_MASK = 0x01;
-/** Header flag bit 1 — index entries carry per-GOP frame counts
- *  (8-byte entries: `u32 size | u16 frame_count | u16 reserved`).
- *  Mirrors `zmbc_core::FLAG_INDEX_FRAME_COUNTS` in `crates/zmbc-core/src/header.rs`. */
-const FLAG_INDEX_FRAME_COUNTS_MASK = 0x02;
+/** §E.7 at-start ZIDX chunk: `u32 entry_count` prefix size. */
+const ZIDX_AT_START_COUNT_SIZE = 4;
+/** §E.7 at-start ZIDX entry size: `u32 keyframe_block_size | u8 frame_count`
+ *  (one entry per GOP block). */
+const ZIDX_AT_START_ENTRY_SIZE = 5;
 
-/** Per-GOP footer index entry size (current 8-byte format: u32 size |
- *  u16 frame_count | u16 reserved). The index is per-GOP (one entry per
- *  GOP block), NOT per-frame. */
-const INDEX_ENTRY_SIZE = 8;
-/** Legacy 4-byte entry (u32 size only), used when the header's
- *  `FLAG_INDEX_FRAME_COUNTS` bit is clear. */
-const LEGACY_INDEX_ENTRY_SIZE = 4;
+/** CRC-32C (Castagnoli) — the chunk-header checksum used across the format
+ *  (`crc32c` crate on the Rust side). A mismatch on the ZIDX chunk marks
+ *  the index as bogus. */
+const CRC32C_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+export function crc32c(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) {
+    crc = CRC32C_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
 
 /** Minimum byte range to fetch in a single Range request (256 KB).
  *  Smaller GOP blocks are batched together to amortize HTTP request
@@ -337,14 +350,11 @@ export class ZmbcRemoteFile {
   supportsRange: boolean = true;
   /** True when the file uses fourcc-chunked format. */
   private _isChunked: boolean = false;
-  /** Byte offset where the ZIDX chunk (or flat index) starts.
-   *  Used by fetchFrameBlock/fetchFrameRange as the end bound for the
-   *  last GOP instead of the hardcoded TRAILER_SIZE. */
+  /** Byte offset where the GOP stream ends (= end of the last GOP chunk).
+   *  Derived from the §E.7 at-start ZIDX Σ of entry sizes; META is
+   *  appended beyond it. Used by fetchFrameBlock/fetchFrameRange as the
+   *  end bound for the last GOP. */
   private _frameRegionEnd: number = 0;
-  /** True when the footer index entries carry per-GOP frame counts
-   *  (header `FLAG_INDEX_FRAME_COUNTS` bit set). Selects the 8-byte vs
-   *  legacy 4-byte entry stride during ZIDX / flat-trailer parsing. */
-  private _indexHasFrameCounts: boolean = false;
 
   private constructor(url: string) {
     this.url = url;
@@ -501,6 +511,8 @@ export class ZmbcRemoteFile {
 
     const flags = dv.getUint8(31);
     const display_aspect_ratio = dv.getUint8(32);
+    // §E.7: u24 LE GOP count in the header's 3 trailing bytes (0 = unknown).
+    const gop_count = dv.getUint8(33) | (dv.getUint8(34) << 8) | (dv.getUint8(35) << 16);
     if (display_aspect_ratio !== 0x00 && display_aspect_ratio !== 0x01) {
       throw new Error(`unknown display aspect ratio: 0x${display_aspect_ratio.toString(16).toUpperCase()} (expected PAR_SQUARE=0x00 or PAR_4_3=0x01)`);
     }
@@ -520,127 +532,60 @@ export class ZmbcRemoteFile {
       audio_bits_per_sample,
       flags,
       frame_count: dv.getUint32(27, true),
+      gop_count,
       display_aspect_ratio,
     };
   }
 
-  /** Detect and parse the footer index (ZIDX chunk or flat Trailer).
+  /** Locate and parse the §E.7 at-start ZIDX chunk that sits immediately
+   *  after the ZMBC header chunk (at FIRST_GOP_OFFSET).
    *
-   *  First checks the header flags byte for `FLAG_FOOTER_INDEX_PRESENT`.
-   *  If set, parses the footer index eagerly. If not set, still attempts
-   *  a fallback tail scan for a ZIDX fourcc. */
+   *  Content: `u32 entry_count` then `entry_count` × 5-byte entries
+   *  (`u32 keyframe_block_size | u8 frame_count`), no sentinel. The GOP
+   *  stream starts right after this chunk (reserved size); META is
+   *  appended after the GOPs. A wrong CRC-32C on the chunk means the
+   *  index is bogus (e.g. a file caught mid-encode): the entries are
+   *  dropped so decoding falls back to sequential mode, but the chunk's
+   *  declared length still locates the first GOP. */
   private async fetchFooterIndex(): Promise<void> {
-    const minFileSize = this._isChunked
-      ? FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE + 4  // ZMBC chunk + ZIDX chunk header + sentinel
-      : HEADER_SIZE + TRAILER_SIZE;
-    if (this.fileSize < minFileSize) return;
+    if (this.fileSize < FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE) return;
+    // Read the 12-byte chunk header at FIRST_GOP_OFFSET: name + length + CRC.
+    const hdr = await fetchRange(
+      this.url,
+      FIRST_GOP_OFFSET,
+      FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE - 1,
+    ).catch(() => null);
+    if (!hdr || hdr.length < CHUNK_HEADER_SIZE) return;
+    if (String.fromCharCode(hdr[0], hdr[1], hdr[2], hdr[3]) !== "ZIDX") return;
+    const hdv = new DataView(hdr.buffer, hdr.byteOffset, CHUNK_HEADER_SIZE);
+    const chunkLen = hdv.getUint32(4, true);
+    const expectedCrc = hdv.getUint32(8, true);
+    const content = await fetchRange(
+      this.url,
+      FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE,
+      FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE + chunkLen - 1,
+    ).catch(() => null);
+    if (!content || content.length < chunkLen) return;
 
-    // Check the header flags byte for footer index presence.
-    // For the fourcc-chunked format the 32-byte ZMBC chunk content is the
-    // flat header MINUS the 4-byte magic (the chunk name serves as the
-    // magic), so the flags byte sits 4 bytes earlier than in a flat header
-    // (content offset 0x1B, not 0x1F). Reading at the wrong offset landed in
-    // the reserved region and silently reported no footer index.
-    const flagsOff = this._isChunked
-      ? CHUNK_HEADER_SIZE + FOOTER_FLAG_OFFSET - 4
-      : FOOTER_FLAG_OFFSET;
-    const flags = this.headerBytes![flagsOff];
-    this._indexHasFrameCounts = (flags & FLAG_INDEX_FRAME_COUNTS_MASK) !== 0;
-    if (flags & FOOTER_FLAG_MASK) {
-      // Try ZIDX chunk format first, then flat Trailer fallback.
-      if (this._isChunked) {
-        await this.fetchZidxFooter();
-      } else {
-        await this.fetchTrailerFooter();
-      }
+    // The first GOP always sits right after the ZIDX chunk.
+    const gopBase = FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE + chunkLen;
+    if (crc32c(content.subarray(0, chunkLen)) !== expectedCrc) {
+      // Bogus index (wrong CRC) — drop entries, keep sequential decoding.
       return;
     }
-
-    // Fallback: header flag not set, but try a tail scan for ZIDX anyway.
-    // Some files have a ZIDX chunk at EOF despite the flag being 0.
-    // This is a best-effort scan — if it fails, the file falls back to
-    // full-file mode (no streaming, but still decodable).
-    if (this._isChunked && this.fileSize >= FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE + 4) {
-      await this.fetchZidxFooter();
-    } else if (!this._isChunked && this.fileSize >= HEADER_SIZE + TRAILER_SIZE) {
-      await this.fetchTrailerFooter();
-    }
-  }
-
-  /** Parse the ZIDX fourcc chunk at end of file.
-   *
-   *  Uses a doubling tail scan to find the "ZIDX" fourcc: starts reading
-   *  the last 256 bytes, doubling the window until the ZIDX chunk header
-   *  is found or we've scanned the entire framestream region. */
-  private async fetchZidxFooter(): Promise<void> {
-    // Read last 4 bytes to check for ZMBC sentinel.
-    const sentinelBytes = await fetchRange(this.url, this.fileSize - 4).catch(() => null);
-    if (!sentinelBytes || sentinelBytes.length < 4) return;
-    // Direct byte check for "ZMBC" — immune to buffer/offset issues.
-    if (sentinelBytes[0] !== 0x5A || sentinelBytes[1] !== 0x4D ||
-        sentinelBytes[2] !== 0x42 || sentinelBytes[3] !== 0x43) return;
-
-    // Doubling tail scan: read increasingly large tails until we find
-    // the "ZIDX" fourcc or exhaust the framestream region. The initial
-    // window is 256 bytes, clamped to the framestream region so tiny
-    // files (e.g. a 3-frame 8×8 fixture under 300 bytes) still get one
-    // scan pass instead of silently reporting no footer.
-    const maxTail = this.fileSize - FIRST_GOP_OFFSET;
-    if (maxTail <= 0) return;
-    let tailSize = Math.min(256, maxTail);
-    let zidxOff = -1;
-    let tailStart = 0;
-    let tailBytes: Uint8Array | null = null;
-
-    while (tailSize <= maxTail) {
-      tailStart = this.fileSize - tailSize;
-      tailBytes = await fetchRange(this.url, tailStart).catch(() => null);
-      if (!tailBytes) return;
-
-      // Scan for "ZIDX" fourcc in the tail.
-      for (let i = 0; i <= tailBytes.length - 12; i++) {
-        if (tailBytes[i] === 0x5A && tailBytes[i+1] === 0x49 &&
-            tailBytes[i+2] === 0x44 && tailBytes[i+3] === 0x58) { // "ZIDX"
-          zidxOff = tailStart + i;
-          break;
-        }
-      }
-      if (zidxOff >= 0) break;
-
-      // Double the tail window for the next attempt, cap at maxTail.
-      tailSize = Math.min(tailSize * 2, maxTail);
+    if (chunkLen < ZIDX_AT_START_COUNT_SIZE) return;
+    const cdv = new DataView(content.buffer, content.byteOffset, chunkLen);
+    const entryCount = cdv.getUint32(0, true);
+    if (ZIDX_AT_START_COUNT_SIZE + entryCount * ZIDX_AT_START_ENTRY_SIZE > chunkLen) {
+      return; // truncated index
     }
 
-    if (zidxOff < 0 || !tailBytes) return;
-
-    // Parse the ZIDX chunk: 12-byte header + entries + 4-byte sentinel.
-    const zidxLocal = zidxOff - tailStart;
-    const td = new DataView(tailBytes.buffer, tailBytes.byteOffset + zidxLocal, 12);
-    const chunkLen = td.getUint32(4, true);
-    const entriesLen = chunkLen - 4; // exclude sentinel
-    // Entry stride is 8 bytes when the header's FLAG_INDEX_FRAME_COUNTS bit
-    // is set (current format), else legacy 4-byte size-only entries.
-    const entrySize = this._indexHasFrameCounts ? INDEX_ENTRY_SIZE : LEGACY_INDEX_ENTRY_SIZE;
-    if (entriesLen % entrySize !== 0) return;
-    const entryCount = entriesLen / entrySize;
-
-    // Compute the absolute offset of the FIRST GOP chunk and use it as the
-    // base for cumulative-offset reconstruction. The ZIDX entries store only
-    // per-GOP sizes; hardcoding FIRST_GOP_OFFSET as the base breaks any file
-    // with a leading non-GOP chunk (places a META chunk immediately
-    // after the header — e.g. --thumbgrid thumbnail metadata). With the base
-    // off by the META chunk's wrapped length, every fetched GOP slice starts
-    // mid-chunk and read_container_block misparses the first GOP's lead-in
-    // (garbage keyframe_decompressed → "GOP inner byte range invalid").
-    // Mirrors the Rust ZmbcIndex::parse_zidx_chunk gop_base walk.
-    const gopBase = await this._findGopBase();
     this.indexEntries = [];
     let cumulativeOffset = gopBase;
     for (let e = 0; e < entryCount; e++) {
-      const off = zidxLocal + CHUNK_HEADER_SIZE + e * entrySize;
-      const ed = new DataView(tailBytes.buffer, tailBytes.byteOffset + off, entrySize);
-      const blockSize = ed.getUint32(0, true);
-      const frameCount = this._indexHasFrameCounts ? ed.getUint16(4, true) : 0;
+      const off = ZIDX_AT_START_COUNT_SIZE + e * ZIDX_AT_START_ENTRY_SIZE;
+      const blockSize = cdv.getUint32(off, true);
+      const frameCount = cdv.getUint8(off + ZIDX_AT_START_COUNT_SIZE);
       this.indexEntries.push({
         offset: cumulativeOffset,
         is_keyframe: true,
@@ -648,120 +593,9 @@ export class ZmbcRemoteFile {
       });
       cumulativeOffset += blockSize;
     }
-    // Save where the ZIDX chunk starts (= end of last GOP).
-    this._frameRegionEnd = zidxOff;
+    // End of the GOP stream = gopBase + Σ(sizes) (META sits beyond).
+    this._frameRegionEnd = cumulativeOffset;
   }
-
-  /**
-   * Absolute offset of the first GOP/FRAM chunk in the file.
-   *
-   * Walks fourcc chunks forward from `FIRST_GOP_OFFSET`, skipping
-   * non-GOP chunks (the META chunk, forward-compat unknowns) until
-   * the first GOP chunk header is found, then returns its file-absolute
-   * offset. Falls back to `FIRST_GOP_OFFSET` when the walk is
-   * inconclusive (no footer index, oversized leading chunks, fetch
-   * failure) — the base is only used to reconstruct index offsets for
-   * files that DO have a ZIDX footer, where a leading META chunk is the
-   * only realistic offset shifter.
-   */
-  private async _findGopBase(): Promise<number> {
-    // Walk fourcc chunks from FIRST_GOP_OFFSET until the first GOP/FRAM
-    // chunk header is found. Leading non-GOP chunks are the META
-    // chunk and any forward-compat unknowns. Chunks are skipped by their
-    // parsed lengths (never a raw byte scan, so a "GOP\0" byte sequence
-    // inside a payload can't false-positive). When a leading chunk
-    // extends past the fetched window, the window is doubled (bounded to
-    // 1 MiB of leading non-GOP data, after which the walk is abandoned)
-    // and the walk resumes at that chunk's start. Falls back to
-    // FIRST_GOP_OFFSET on fetch failure or malformed input — the base is
-    // only used to reconstruct index offsets for files that DO have a
-    // ZIDX footer, where a leading META chunk is the only realistic
-    // offset shifter.
-    const INITIAL_WINDOW = 64 * 1024;
-    const MAX_LEADING_BYTES = 1024 * 1024;
-    let pos = FIRST_GOP_OFFSET;
-    let windowLen = INITIAL_WINDOW;
-    while (pos < this.fileSize) {
-      const end = Math.min(pos + windowLen - 1, this.fileSize - 1);
-      let win: Uint8Array;
-      try {
-        win = await fetchRange(this.url, pos, end);
-      } catch {
-        return FIRST_GOP_OFFSET;
-      }
-      const dv = new DataView(win.buffer, win.byteOffset, win.byteLength);
-      let i = 0;
-      while (i + CHUNK_HEADER_SIZE <= win.length) {
-        const name = String.fromCharCode(win[i], win[i + 1], win[i + 2], win[i + 3]);
-        const len = dv.getUint32(i + 4, true);
-        if (name === "GOP\u0000" || name === "FRAM") {
-          return pos + i;
-        }
-        // A zero-length chunk is well-formed and skippable (advance its
-        // 12-byte header); it is NOT a reason to abandon the walk — bailing
-        // here would silently reintroduce the broken FIRST_GOP_OFFSET base
-        // for files whose leading META has empty content.
-        if (i + CHUNK_HEADER_SIZE + len > win.length) break;
-        i += CHUNK_HEADER_SIZE + len;
-      }
-      // `i` is the offset of the chunk that overflowed the window (or a
-      // partial next-chunk header). Widen and resume there; when i === 0
-      // (the first chunk itself overflows) pos is unchanged and the loop
-      // keeps widening, bounded by MAX_LEADING_BYTES below.
-      pos += i;
-      windowLen *= 2;
-      if (windowLen > MAX_LEADING_BYTES) return FIRST_GOP_OFFSET;
-    }
-    return FIRST_GOP_OFFSET;
-  }
-
-  /** Flat format: 16-byte trailer at EOF (backward compat). */
-  private async fetchTrailerFooter(): Promise<void> {
-    // Fetch trailer (last TRAILER_SIZE bytes).
-    let trailerBytes: Uint8Array;
-    try {
-      trailerBytes = await fetchRange(this.url, this.fileSize - TRAILER_SIZE);
-    } catch {
-      return;
-    }
-
-    // Parse trailer to get index_start.
-    const tdv = new DataView(trailerBytes.buffer, trailerBytes.byteOffset, trailerBytes.byteLength);
-    const indexStart = tdv.getBigUint64(0, true);
-    if (indexStart < BigInt(HEADER_SIZE) || indexStart >= BigInt(this.fileSize - TRAILER_SIZE)) return;
-
-    const indexEnd = this.fileSize - TRAILER_SIZE;
-    const indexSize = indexEnd - Number(indexStart);
-
-    // Fetch the index entries.
-    let indexBytes: Uint8Array;
-    try {
-      indexBytes = await fetchRange(this.url, Number(indexStart), indexEnd - 1);
-    } catch {
-      return;
-    }
-
-    // Parse per-GOP index entries. Entry stride is 8 bytes when the
-    // header's FLAG_INDEX_FRAME_COUNTS bit is set (current format), else
-    // legacy 4-byte size-only entries.
-    const entrySize = this._indexHasFrameCounts ? INDEX_ENTRY_SIZE : LEGACY_INDEX_ENTRY_SIZE;
-    this.indexEntries = [];
-    let cumulativeOffset = HEADER_SIZE;
-    for (let pos = 0; pos + entrySize <= indexSize; pos += entrySize) {
-      const idv = new DataView(indexBytes.buffer, indexBytes.byteOffset + pos, entrySize);
-      const blockSize = idv.getUint32(0, true);
-      const frameCount = this._indexHasFrameCounts ? idv.getUint16(4, true) : 0;
-      this.indexEntries.push({
-        offset: cumulativeOffset,
-        is_keyframe: true,
-        frame_count: frameCount > 0 ? frameCount : undefined,
-      });
-      cumulativeOffset += blockSize;
-    }
-    // Save where the index starts (= end of last frame/GOP).
-    this._frameRegionEnd = Number(indexStart);
-  }
-
   /**
    * Fetch the raw frame-block bytes for frame `index`.
    *
@@ -773,12 +607,11 @@ export class ZmbcRemoteFile {
       throw new Error(`frame ${index} out of range (${this.indexEntries.length} frames)`);
     }
     const start = this.indexEntries[index].offset;
-    // For the last entry, use the frame region end (ZIDX chunk start or
-    // index_start) as the upper bound, falling back to TRAILER_SIZE
-    // estimate if unknown.
+    // For the last entry, use the frame region end (Σ of ZIDX sizes) as
+    // the upper bound, falling back to EOF if unknown.
     const regionEnd = this._frameRegionEnd > 0
       ? this._frameRegionEnd
-      : (this.fileSize > TRAILER_SIZE ? this.fileSize - TRAILER_SIZE : 0);
+      : this.fileSize - 1;
     const end = index + 1 < this.indexEntries.length
       ? this.indexEntries[index + 1].offset - 1
       : regionEnd > start ? regionEnd - 1 : this.fileSize - 1;
@@ -796,7 +629,7 @@ export class ZmbcRemoteFile {
     const start = this.indexEntries[startIdx].offset;
     const regionEnd = this._frameRegionEnd > 0
       ? this._frameRegionEnd
-      : (this.fileSize > TRAILER_SIZE ? this.fileSize - TRAILER_SIZE : 0);
+      : this.fileSize - 1;
     const end = endIdx + 1 < this.indexEntries.length
       ? this.indexEntries[endIdx + 1].offset - 1
       : regionEnd > start ? regionEnd - 1 : this.fileSize - 1;
@@ -1930,17 +1763,16 @@ export class Decoder {
     return targetIdx === this._currentBlockIndex + 1;
   }
 
-  /** True when the footer index carries per-GOP frame counts (current
-   *  8-byte entries). False for legacy 4-byte indexes, where every
-   *  entry's frame count is unknown (0/undefined). */
+  /** True when the at-start ZIDX index carries per-GOP frame counts
+   *  (5-byte entries always do; false only for an empty index). */
   private _indexHasFrameCounts(): boolean {
     const entries = this.remote?.indexEntries;
     return entries ? entries.length > 0 && (entries[0].frame_count ?? 0) > 0 : false;
   }
 
-  /** Uniform frames-per-GOP estimate for legacy indexes (per-GOP frame
-   *  counts unknown): `frame_count / gop_count` rounded up. Returns 0
-   *  when the header frame count or GOP count is unavailable. */
+  /** Uniform frames-per-GOP estimate used only as a defensive fallback
+   *  (the §E.7 at-start 5-byte entries always carry per-GOP counts):
+   *  `frame_count / entry_count` rounded up, or 0 when unavailable. */
   private _legacyFramesPerGop(): number {
     const entries = this.remote?.indexEntries ?? [];
     const total = this._header?.frame_count ?? 0;

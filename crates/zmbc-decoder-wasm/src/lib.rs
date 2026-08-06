@@ -150,16 +150,18 @@ mod tests {
         header.write(&mut header_bytes).unwrap();
         write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-        let gop_offset = buf.len() as u64;
+        // §E.7 at-start ZIDX: u32 count + 5-byte entry (size | frame_count).
         let mut gop_bytes = Vec::new();
         gop.write(&mut gop_bytes).unwrap();
-        write_chunk(&mut buf, b"GOP\0", &gop_bytes).unwrap();
-
-        let gop_chunk_size = (buf.len() as u64 - gop_offset) as u32;
+        let gop_chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + gop_bytes.len()) as u32;
         let mut index_content = Vec::new();
+        index_content.extend_from_slice(&1u32.to_le_bytes());
         index_content.extend_from_slice(&gop_chunk_size.to_le_bytes());
-        index_content.extend_from_slice(b"ZMBC");
+        index_content.push(3u8); // frames per GOP
         write_chunk(&mut buf, b"ZIDX", &index_content).unwrap();
+
+        let gop_offset = buf.len() as u64;
+        write_chunk(&mut buf, b"GOP\0", &gop_bytes).unwrap();
 
         (buf, vec![gop_offset])
     }
@@ -218,16 +220,18 @@ mod tests {
         header.write(&mut header_bytes).unwrap();
         write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-        let gop_offset = buf.len() as u64;
+        // §E.7 at-start ZIDX: u32 count + 5-byte entry (size | frame_count).
         let mut gop_bytes = Vec::new();
         gop.write(&mut gop_bytes).unwrap();
-        write_chunk(&mut buf, b"GOP\0", &gop_bytes).unwrap();
-
-        let gop_chunk_size = (buf.len() as u64 - gop_offset) as u32;
+        let gop_chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + gop_bytes.len()) as u32;
         let mut index_content = Vec::new();
+        index_content.extend_from_slice(&1u32.to_le_bytes());
         index_content.extend_from_slice(&gop_chunk_size.to_le_bytes());
-        index_content.extend_from_slice(b"ZMBC");
+        index_content.push(3u8); // frames per GOP
         write_chunk(&mut buf, b"ZIDX", &index_content).unwrap();
+
+        let gop_offset = buf.len() as u64;
+        write_chunk(&mut buf, b"GOP\0", &gop_bytes).unwrap();
 
         (buf, vec![gop_offset])
     }
@@ -323,7 +327,7 @@ mod tests {
         let video_16 = enc_16.encode_gop_atomic_video(&refs_16, None).unwrap();
         let gop_16 = GopBlock::with_audio(1, video_16, GopAudioStream::default(), 16, 16, 0xFF);
 
-        let mut buf = Vec::new();
+        let mut buf: Vec<u8> = Vec::new();
         let header = build_header(
             32,
             32,
@@ -344,27 +348,32 @@ mod tests {
             false,
         );
 
+        // Serialize GOP chunks first — sizes are needed before the ZIDX.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut gop_32_bytes = Vec::new();
+        gop_32.write(&mut gop_32_bytes).unwrap();
+        let gop_32_chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + gop_32_bytes.len()) as u32;
+        let mut gop_16_bytes = Vec::new();
+        gop_16.write(&mut gop_16_bytes).unwrap();
+        let gop_16_chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + gop_16_bytes.len()) as u32;
+
         let mut header_bytes = Vec::new();
         header.write(&mut header_bytes).unwrap();
         write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-        let gop_32_offset = buf.len() as u64;
-        let mut gop_32_bytes = Vec::new();
-        gop_32.write(&mut gop_32_bytes).unwrap();
-        write_chunk(&mut buf, b"GOP\0", &gop_32_bytes).unwrap();
-
-        let gop_16_offset = buf.len() as u64;
-        let mut gop_16_bytes = Vec::new();
-        gop_16.write(&mut gop_16_bytes).unwrap();
-        write_chunk(&mut buf, b"GOP\0", &gop_16_bytes).unwrap();
-
-        let gop_32_chunk_size = (gop_16_offset - gop_32_offset) as u32;
-        let gop_16_chunk_size = (buf.len() as u64 - gop_16_offset) as u32;
+        // §E.7 at-start ZIDX: u32 count + 5-byte entries (size | frame_count).
         let mut index_content = Vec::new();
+        index_content.extend_from_slice(&2u32.to_le_bytes());
         index_content.extend_from_slice(&gop_32_chunk_size.to_le_bytes());
+        index_content.push(1u8);
         index_content.extend_from_slice(&gop_16_chunk_size.to_le_bytes());
-        index_content.extend_from_slice(b"ZMBC");
+        index_content.push(1u8);
         write_chunk(&mut buf, b"ZIDX", &index_content).unwrap();
+
+        let gop_32_offset = buf.len() as u64;
+        write_chunk(&mut buf, b"GOP\0", &gop_32_bytes).unwrap();
+        let gop_16_offset = buf.len() as u64;
+        write_chunk(&mut buf, b"GOP\0", &gop_16_bytes).unwrap();
 
         (buf, vec![gop_32_offset, gop_16_offset])
     }
@@ -415,7 +424,7 @@ mod tests {
         let video_b = enc_b.encode_gop_atomic_video(&refs_b, None).unwrap();
         let gop_b = GopBlock::with_audio(3, video_b, GopAudioStream::default(), 8, 8, 0xFF);
 
-        let mut buf = Vec::new();
+        let mut buf: Vec<u8> = Vec::new();
         let header = build_header(
             w,
             h,
@@ -436,27 +445,32 @@ mod tests {
             false,
         );
 
+        // Serialize GOP chunks first — sizes are needed before the ZIDX.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut gop_a_bytes = Vec::new();
+        gop_a.write(&mut gop_a_bytes).unwrap();
+        let gop_a_chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + gop_a_bytes.len()) as u32;
+        let mut gop_b_bytes = Vec::new();
+        gop_b.write(&mut gop_b_bytes).unwrap();
+        let gop_b_chunk_size = (zmbc_core::chunk::CHUNK_HEADER_SIZE + gop_b_bytes.len()) as u32;
+
         let mut header_bytes = Vec::new();
         header.write(&mut header_bytes).unwrap();
         write_chunk(&mut buf, b"ZMBC", &header_bytes[4..]).unwrap();
 
-        let gop_a_offset = buf.len() as u64;
-        let mut gop_a_bytes = Vec::new();
-        gop_a.write(&mut gop_a_bytes).unwrap();
-        write_chunk(&mut buf, b"GOP\0", &gop_a_bytes).unwrap();
-
-        let gop_b_offset = buf.len() as u64;
-        let mut gop_b_bytes = Vec::new();
-        gop_b.write(&mut gop_b_bytes).unwrap();
-        write_chunk(&mut buf, b"GOP\0", &gop_b_bytes).unwrap();
-
-        let gop_a_chunk_size = (gop_b_offset - gop_a_offset) as u32;
-        let gop_b_chunk_size = (buf.len() as u64 - gop_b_offset) as u32;
+        // §E.7 at-start ZIDX: u32 count + 5-byte entries (size | frame_count).
         let mut index_content = Vec::new();
+        index_content.extend_from_slice(&2u32.to_le_bytes());
         index_content.extend_from_slice(&gop_a_chunk_size.to_le_bytes());
+        index_content.push(3u8);
         index_content.extend_from_slice(&gop_b_chunk_size.to_le_bytes());
-        index_content.extend_from_slice(b"ZMBC");
+        index_content.push(3u8);
         write_chunk(&mut buf, b"ZIDX", &index_content).unwrap();
+
+        let gop_a_offset = buf.len() as u64;
+        write_chunk(&mut buf, b"GOP\0", &gop_a_bytes).unwrap();
+        let gop_b_offset = buf.len() as u64;
+        write_chunk(&mut buf, b"GOP\0", &gop_b_bytes).unwrap();
 
         (buf, vec![gop_a_offset, gop_b_offset])
     }
@@ -490,12 +504,15 @@ mod tests {
         assert_eq!(u8::from(header.pixel_format), 0x10);
         assert_eq!(header.framerate.num, 6000);
         assert_eq!(header.framerate.den, 100);
-        // Verify footer index entries (one per GOP). The fixture header has
-        // no FLAG_INDEX_FRAME_COUNTS, so entries parse as legacy 4-byte.
-        let entries = crate::decoder::parse_index_entries(&data, false);
+        // Verify footer index entries (one per GOP) — §E.7 5-byte at-start
+        // entries always carry the per-GOP frame count.
+        let (entries, _gop_base) = crate::decoder::parse_index_entries(&data);
         assert_eq!(entries.len(), 1, "one per-GOP index entry");
         assert!(u64::from(entries[0].keyframe_block_size) > 0);
-        assert_eq!(entries[0].frame_count, 0, "legacy entry has no frame count");
+        assert_eq!(
+            entries[0].frame_count, 3,
+            "at-start entry carries frame count"
+        );
     }
 
     #[test]
@@ -508,8 +525,8 @@ mod tests {
         );
         let header = zmbc_core::ZmbcHeader::read_auto(&data).unwrap();
         assert_eq!(header.frame_count, 6);
-        // Legacy 4-byte entries (fixture header has no frame-counts flag).
-        let entries = crate::decoder::parse_index_entries(&data, false);
+        // §E.7 5-byte at-start entries (fixture carries per-GOP counts).
+        let (entries, _gop_base) = crate::decoder::parse_index_entries(&data);
         assert_eq!(entries.len(), 2, "two per-GOP footer index entries");
         assert!(
             header.frame_count as usize > entries.len(),

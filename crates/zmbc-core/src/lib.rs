@@ -41,8 +41,8 @@ pub use decode::{
 pub use encode::ZmbzEncoder;
 pub use error::ZmbzError;
 pub use footer::{
-    GopStat, IndexEntry, Trailer, ZmbcIndex, FOOTER_MAGIC, INDEX_ENTRY_SIZE, TRAILER_SIZE,
-    ZIDX_SENTINEL,
+    zidx_gop_base_from_buffer, GopStat, IndexEntry, ZmbcIndex, FOOTER_MAGIC,
+    INDEX_ENTRY_SIZE_AT_START, ZIDX_AT_START_COUNT_SIZE,
 };
 pub use gop_block::{
     read_gop_block, GopAudioStream, GopBlock, GopOpusPackets, GopTimeAudio, GopVideoStream,
@@ -50,9 +50,8 @@ pub use gop_block::{
 };
 pub use header::{
     AudioCodec, CompressionType, Framerate, HeaderFlags, PixelFormat, ZmbcHeader, FIRST_GOP_OFFSET,
-    FLAG_AUDIO_PAYLOAD_RAW, FLAG_FOOTER_INDEX_PRESENT, FLAG_HAS_PER_GOP_VARIANTS,
-    FLAG_PER_GOP_AUDIO, FLAG_PER_GOP_FRAMERATE, FLAG_PER_GOP_PIXEL_FORMAT, HEADER_SIZE, MAGIC,
-    MAX_DIMENSION, PAR_4_3, PAR_SQUARE, VERSION,
+    FLAG_AUDIO_PAYLOAD_RAW, FLAG_HAS_PER_GOP_VARIANTS, FLAG_PER_GOP_AUDIO, FLAG_PER_GOP_FRAMERATE,
+    FLAG_PER_GOP_PIXEL_FORMAT, HEADER_SIZE, MAGIC, MAX_DIMENSION, PAR_4_3, PAR_SQUARE, VERSION,
 };
 pub use metadata::{
     read_metadata, write_metadata, Metadata, TAG_AUTHOR, TAG_DATE, TAG_DESCRIPTION, TAG_TAGS,
