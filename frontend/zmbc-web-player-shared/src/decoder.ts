@@ -52,6 +52,27 @@ import { bppFromPixelFormat } from "./format-helpers";
  *  `_backgroundDecodeToken` existed to do. See `OPUS-REVIEW.md` R2b. */
 /** What one GOP block's decode produces. Named because `_decodeBlock` and
  *  `_installPreDecode` now share it; it was an inline literal on the former. */
+/** The last decode's published state, normalised across execution modes.
+ *
+ *  `Decoder` runs either worker-backed or in-process, and every accessor used to
+ *  re-derive its answer by asking which — `if (worker && workerState) … if
+ *  (stateful) … else fallback`, about thirty times over, each repeating the
+ *  precedence by hand. The two backends already published the same values, just
+ *  under different names (`workerState.lastAudioPcm` vs
+ *  `stateful.last_audio_pcm`), so normalising them once lets the accessors read
+ *  one field. See `OPUS-REVIEW.md` R2c.
+ *
+ *  Established when a backend loads, so reading it allocates nothing. */
+interface DecoderStateView {
+  readonly bpp: number;
+  readonly frameCount: number;
+  readonly footerIndex: FooterIndexEntry[];
+  readonly metadataJson: string | null;
+  /** 0 when this backend has not reported per-GOP dimensions yet. */
+  readonly lastGopWidth: number;
+  readonly lastGopHeight: number;
+}
+
 interface BlockDecodeResult {
   allPixels: Uint8Array;
   lastAudio: Uint8Array | null;
@@ -724,19 +745,46 @@ export class Decoder {
     generation: number;
   }) => void) | null = null;
   /** Cached values from the worker (replaces direct `stateful.*` reads). */
+  /** Mutable state published by the worker backend. Assigned to `_state` on
+   *  load, so the accessors read it through the normalised view. */
   private _workerState: {
     bpp: number;
     frameCount: number;
     footerIndex: FooterIndexEntry[];
     metadataJson: string | null;
-    lastAudio: Uint8Array | null;
-    lastAudioPcm: boolean;
-    lastAudioSampleRate: number;
-    lastAudioChannels: number;
-    lastAudioStartFrame: number;
     lastGopWidth: number;
     lastGopHeight: number;
   } | null = null;
+
+  /** Normalised view of whichever backend is live — see [`DecoderStateView`].
+   *  Null before a file is loaded, or in the free-function fallback mode. */
+  private _state: DecoderStateView | null = null;
+
+  /** View over the in-process `stateful` decoder. Getters, so it reflects the
+   *  decoder's current values rather than a snapshot. */
+  private _statefulStateView(): DecoderStateView {
+    const self = this;
+    return {
+      get bpp() {
+        return self.stateful!.bpp;
+      },
+      get frameCount() {
+        return self.stateful!.frame_count;
+      },
+      get footerIndex() {
+        return self.stateful!.footer_index ?? [];
+      },
+      get metadataJson() {
+        return self.stateful!.metadata_json;
+      },
+      get lastGopWidth() {
+        return self.stateful!.last_gop_width as number;
+      },
+      get lastGopHeight() {
+        return self.stateful!.last_gop_height as number;
+      },
+    };
+  }
 
   private wasm: WasmAPI | null = null;
   /** Stateful decoder (Phase 3.1). Null if using fallback. */
@@ -970,6 +1018,7 @@ export class Decoder {
     if (this.stateful) {
       this.stateful.free();
       this.stateful = null;
+      this._state = null;
     }
     if (this._worker) {
       this._worker.terminate();
@@ -980,6 +1029,7 @@ export class Decoder {
       }
       this._workerPending.clear();
       this._workerState = null;
+      this._state = null;
     }
     this.remote = null;
     this.buffer = null;
@@ -1132,6 +1182,7 @@ export class Decoder {
           this.remote.headerBytes!,
           this.remote.indexEntries,
         );
+        this._state = this._statefulStateView();
       } catch (e) {
         throw new Error(
           `Streaming decoder initialisation failed: ${e instanceof Error ? e.message : e}`
@@ -1158,14 +1209,10 @@ export class Decoder {
         frameCount: resp.frameCount,
         footerIndex: resp.footerIndex ?? [],
         metadataJson: resp.metadataJson ?? null,
-        lastAudio: null,
-        lastAudioPcm: false,
-        lastAudioSampleRate: 0,
-        lastAudioChannels: 0,
-        lastAudioStartFrame: 0,
         lastGopWidth: this._header!.width,
         lastGopHeight: this._header!.height,
       };
+      this._state = this._workerState;
       return this._header!;
     }
 
@@ -1174,11 +1221,13 @@ export class Decoder {
     // Try stateful decoder first (Phase 3.1).
     try {
       this.stateful = new this.wasm.ZmbcWasmDecoder(new Uint8Array(buf));
+      this._state = this._statefulStateView();
       this._header = this.stateful.header;
       return this._header!;
     } catch {
       // Fall back to free-function API.
       this.stateful = null;
+      this._state = null;
       this._header = this.wasm.init(new Uint8Array(buf));
       return this._header!;
     }
@@ -1186,8 +1235,7 @@ export class Decoder {
 
   /** BPP derived from header at construction time. */
   get bpp(): number {
-    if (this._worker && this._workerState) return this._workerState.bpp;
-    if (this.stateful) return this.stateful.bpp;
+    if (this._state) return this._state.bpp;
     return this._header ? bppFromPixelFormat(this._header.pixel_format) : 32;
   }
 
@@ -1224,11 +1272,6 @@ export class Decoder {
           }
         : null;
       if (this._workerState) {
-        this._workerState.lastAudio = resp.lastAudio ?? null;
-        this._workerState.lastAudioPcm = resp.lastAudioPcm === true;
-        this._workerState.lastAudioSampleRate = resp.lastAudioSampleRate ?? 0;
-        this._workerState.lastAudioChannels = resp.lastAudioChannels ?? 0;
-        this._workerState.lastAudioStartFrame = resp.lastAudioStartFrame;
         this._workerState.lastGopWidth = resp.lastGopWidth;
         this._workerState.lastGopHeight = resp.lastGopHeight;
       }
@@ -2064,6 +2107,7 @@ export class Decoder {
         this.remote.headerBytes!,
         this.remote.indexEntries,
       );
+      this._state = this._statefulStateView();
     }
   }
 
@@ -2072,15 +2116,13 @@ export class Decoder {
   }
 
   get frameCount(): number {
-    if (this._worker && this._workerState) return this._workerState.frameCount;
-    if (this.stateful) return this.stateful.frame_count;
+    if (this._state) return this._state.frameCount;
     if (this._header) return this._header.frame_count;
     return 0;
   }
 
   get footerIndex(): FooterIndexEntry[] {
-    if (this._worker && this._workerState) return this._workerState.footerIndex;
-    if (this.stateful) return this.stateful.footer_index ?? [];
+    if (this._state) return this._state.footerIndex;
     if (this.remote) return this.remote.indexEntries;
     if (!this.wasm || !this.buffer) return [];
     return this.wasm.parse_footer_index(new Uint8Array(this.buffer)) ?? [];
@@ -2096,8 +2138,6 @@ export class Decoder {
 
   /** Frame number of the first frame of the GOP that produced lastAudio. */
   get lastAudioStartFrame(): number {
-    if (this._worker && this._workerState) return this._workerState.lastAudioStartFrame;
-    if (this.stateful) return this.stateful.last_audio_start_frame as number;
     return (
       this._lastAudio?.startFrame || (this._queueStartFrame >= 0 ? this._queueStartFrame : 0)
     );
@@ -2105,31 +2145,23 @@ export class Decoder {
 
   /** True when the current audio payload is direct f32 PCM from WASM. */
   get lastAudioPcm(): boolean {
-    if (this._worker && this._workerState) return this._workerState.lastAudioPcm;
-    if (this.stateful) return this.stateful.last_audio_pcm === true;
     return this._lastAudio?.isPcm ?? false;
   }
 
   /** Sample rate of direct PCM audio, or 0 for compressed/no audio. */
   get lastAudioSampleRate(): number {
-    if (this._worker && this._workerState) return this._workerState.lastAudioSampleRate;
-    if (this.stateful) return this.stateful.last_audio_sample_rate as number;
     return this._lastAudio?.sampleRate ?? 0;
   }
 
   /** Channel count of direct PCM audio, or 0 for compressed/no audio. */
   get lastAudioChannels(): number {
-    if (this._worker && this._workerState) return this._workerState.lastAudioChannels;
-    if (this.stateful) return this.stateful.last_audio_channels as number;
     return this._lastAudio?.channels ?? 0;
   }
 
   /** Metadata JSON string from the .zmbc file's embedded metadata block,
    *  or null if none present. */
   get metadata_json(): string | null {
-    if (this._worker && this._workerState) return this._workerState.metadataJson;
-    if (this.stateful) return this.stateful.metadata_json;
-    return null;
+    return this._state?.metadataJson ?? null;
   }
 
   /** Width (px) of the most recently decoded GOP block's frames. Equal to
@@ -2141,10 +2173,8 @@ export class Decoder {
    *  still serving frames from the current GOP. */
   get lastGopWidth(): number {
     if (this._currentGopWidth > 0) return this._currentGopWidth;
-    if (this._worker && this._workerState && this._workerState.lastGopWidth > 0) return this._workerState.lastGopWidth;
-    if (this.stateful) return this.stateful.last_gop_width as number;
-    const fallback = this._header ? this._header.width : 0;
-    return fallback;
+    if (this._state && this._state.lastGopWidth > 0) return this._state.lastGopWidth;
+    return this._header ? this._header.width : 0;
   }
 
   /** Height (px) of the most recently decoded GOP block's frames. Symmetric
@@ -2155,10 +2185,8 @@ export class Decoder {
    *  still serving frames from the current GOP. */
   get lastGopHeight(): number {
     if (this._currentGopHeight > 0) return this._currentGopHeight;
-    if (this._worker && this._workerState && this._workerState.lastGopHeight > 0) return this._workerState.lastGopHeight;
-    if (this.stateful) return this.stateful.last_gop_height as number;
-    const fallback = this._header ? this._header.height : 0;
-    return fallback;
+    if (this._state && this._state.lastGopHeight > 0) return this._state.lastGopHeight;
+    return this._header ? this._header.height : 0;
   }
 
   /** Index (0-based) of the currently playing GOP block in streaming mode.
@@ -2392,23 +2420,17 @@ export class Decoder {
     let audioSampleRate: number;
     let audioChannels: number;
     let audioStartFrame: number;
-    if (this._worker && this._workerState) {
-      width = this._workerState.lastGopWidth;
-      height = this._workerState.lastGopHeight;
-      audio = this._workerState.lastAudio;
-      audioPcm = this._workerState.lastAudioPcm;
-      audioSampleRate = this._workerState.lastAudioSampleRate;
-      audioChannels = this._workerState.lastAudioChannels;
-      audioStartFrame = this._workerState.lastAudioStartFrame;
-    } else if (this.stateful) {
-      width = this.stateful.last_gop_width as number;
-      height = this.stateful.last_gop_height as number;
-      const a = this.stateful.last_audio as Uint8Array;
-      audio = a && a.length > 0 ? new Uint8Array(a) : null;
-      audioPcm = this.stateful.last_audio_pcm === true;
-      audioSampleRate = this.stateful.last_audio_sample_rate as number;
-      audioChannels = this.stateful.last_audio_channels as number;
-      audioStartFrame = this.stateful.last_audio_start_frame as number;
+    if (this._state) {
+      // One branch for both backends: the normalised view answers the
+      // backend-specific questions, and audio has a single home (`_lastAudio`).
+      const a = this._lastAudio;
+      width = this._state.lastGopWidth;
+      height = this._state.lastGopHeight;
+      audio = a?.bytes ?? null;
+      audioPcm = a?.isPcm ?? false;
+      audioSampleRate = a?.sampleRate ?? 0;
+      audioChannels = a?.channels ?? 0;
+      audioStartFrame = a?.startFrame ?? 0;
     } else if (this._streaming) {
       // Streaming mode (worker or direct WASM): the GETTERS
       // `lastGopWidth`/`lastGopHeight` check `_currentGopWidth` first

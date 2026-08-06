@@ -369,6 +369,62 @@ describe("_ensurePrefetchPipeline", () => {
 // Background decode swap (_swapInNextQueue)
 // ═══════════════════════════════════════════════════════════════════════
 
+describe("normalised backend state (OPUS-REVIEW R2c)", () => {
+  it("answers accessors from the view, whichever backend is live", () => {
+    const { decoder } = createStreamingDecoder();
+    // Stand in for a loaded backend: the accessors must not care which one.
+    decoder._state = {
+      bpp: 16,
+      frameCount: 123,
+      footerIndex: [{ offset: 0, is_keyframe: true }],
+      metadataJson: '{"title":"x"}',
+      lastGopWidth: 640,
+      lastGopHeight: 480,
+    };
+    expect(decoder.frameCount).toBe(123);
+    expect(decoder.metadata_json).toBe('{"title":"x"}');
+    expect(decoder.footerIndex).toHaveLength(1);
+    // Per-GOP dims still prefer the stashed current-GOP values, so a
+    // background decode of the NEXT GOP cannot move the getter under a player
+    // still serving frames from the current one.
+    decoder._currentGopWidth = 320;
+    decoder._currentGopHeight = 200;
+    expect(decoder.lastGopWidth).toBe(320);
+    expect(decoder.lastGopHeight).toBe(200);
+    decoder._currentGopWidth = 0;
+    decoder._currentGopHeight = 0;
+    expect(decoder.lastGopWidth).toBe(640);
+    expect(decoder.lastGopHeight).toBe(480);
+  });
+
+  it("falls back to the header when no backend has published state", () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._state = null;
+    // Worker + streaming mode never publishes a view; the header answers.
+    expect(decoder.frameCount).toBe(decoder._header.frame_count);
+    expect(decoder.metadata_json).toBeNull();
+    expect(decoder.lastGopWidth).toBe(decoder._header.width);
+  });
+
+  it("reads audio from its single home, not the backend view", () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._state = null; // no backend view at all
+    decoder._lastAudio = {
+      bytes: new Uint8Array([1, 2]),
+      isPcm: true,
+      sampleRate: 48_000,
+      channels: 2,
+      startFrame: 42,
+    };
+    // R2a gave audio one home; R2c must not reintroduce a second copy in the
+    // backend view for these to disagree with.
+    expect(decoder.lastAudioPcm).toBe(true);
+    expect(decoder.lastAudioSampleRate).toBe(48_000);
+    expect(decoder.lastAudioChannels).toBe(2);
+    expect(decoder.lastAudioStartFrame).toBe(42);
+  });
+});
+
 describe("GopAudio tuple integrity (OPUS-REVIEW R2a)", () => {
   it("swapInNextQueue moves bytes, rate, channels and start frame together", () => {
     const { decoder } = createStreamingDecoder();
