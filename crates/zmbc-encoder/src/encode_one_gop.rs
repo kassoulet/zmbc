@@ -52,7 +52,7 @@ use std::collections::HashSet;
 
 use zmbc_core::{AudioCodec, CompressionType, GopAudioStream, GopBlock, GopTimeAudio, PixelFormat};
 
-use crate::audio::{splice_gop_atomic_audio, AUDIO_BITS_PER_SAMPLE};
+use crate::audio::{splice_gop_atomic_audio, OpusGopTiming, AUDIO_BITS_PER_SAMPLE};
 use zmbc_encoder::header_factory::audio_codec_has_audio;
 
 /// Extract 8-bit RGB components from a pixel key (derived from native
@@ -199,7 +199,11 @@ pub(crate) fn encode_one_gop(
     time_audio: Option<GopTimeAudio>,
     per_gop_pal8_detect: bool,
     force_per_gop_pixel_format: bool,
+    opus_timing: OpusGopTiming,
 ) -> Result<GopBlock, String> {
+    // `opus_timing` places this GOP on the audio timeline: the resampler-phase
+    // seed and the R.8 sample span the encoded audio must fill. See
+    // `audio::OpusGopTiming`.
     let mut enc;
     let video_stream;
     let mut gop_pixel_format: Option<u8> = None;
@@ -238,8 +242,9 @@ pub(crate) fn encode_one_gop(
             .map_err(|e| format!("encode_gop_atomic_video: {e}"))?;
     }
     // ── Audio: splice_gop_atomic_audio ────────────────────────────────
-    // §6.35 Opus: raw per-frame packets — the splice returns the packet
-    // table (pre_skip + per-frame lengths) to stamp on the block.
+    // §6.35 Opus: fixed 20 ms raw packets over the GOP's continuous PCM —
+    // the splice returns the packet table (pre_skip + sample count +
+    // packet lengths) to stamp on the block.
     let (audio_stream, opus_packets) = if audio_codec_has_audio(audio_codec) {
         splice_gop_atomic_audio(
             audio_slices,
@@ -248,6 +253,7 @@ pub(crate) fn encode_one_gop(
             AUDIO_BITS_PER_SAMPLE,
             audio_codec,
             opus_bitrate,
+            opus_timing,
         )?
     } else {
         (GopAudioStream::default(), None)

@@ -509,9 +509,12 @@ pub fn encode_avi(
 
     // ── 6. Rewrite the reserved §E.7 ZIDX chunk in place ───────────────
     // Content: `u32 entry_count` + count × 5-byte entries (`u32 size | u8
-    // frame_count`), zero-padded to the reserved size. No ZMBC sentinel.
-    // The chunk header length stays at the reserved size so the first GOP
-    // never moves.
+    // frame_count`). No ZMBC sentinel. The reservation above is exactly
+    // ceil(total_frames / gop_size) and GOPs are flushed only when full or
+    // on the last frame, so the actual entry count always equals the
+    // reserved one — the chunk is written at its exact size with **no zero
+    // padding** in or after it (verified e2e), and the first GOP starts
+    // immediately at the chunk's end.
     let end_offset = out.len() as u32;
     let mut index_content = vec![0u8; zidx_content_len];
     index_content[..4].copy_from_slice(&(gop_offsets.len() as u32).to_le_bytes());

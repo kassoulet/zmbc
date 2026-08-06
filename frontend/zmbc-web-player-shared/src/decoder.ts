@@ -28,6 +28,88 @@ import { bppFromPixelFormat } from "./format-helpers";
  * URL-based loading MUST use `loadStreaming()`.
  */
 
+/** One GOP's decoded audio, carried as a single immutable value.
+ *
+ *  This used to be five loose fields, repeated in three parallel families
+ *  (`_lastAudio*`, `_nextQueueAudio*`, `_cachedFrameAudio*`) plus the worker's
+ *  mirror — 20 fields hand-copied between each other at 14 sites. A partial
+ *  copy (setting `sampleRate` but forgetting `channels`) was silent and not
+ *  expressible as a type error, and both audio-gap bugs fixed in `OPUS.md`
+ *  were state-desync bugs of exactly that shape. Passing one value makes the
+ *  tuple indivisible. See `OPUS-REVIEW.md` R2a. */
+/** A claim on pre-decoding one GOP block.
+ *
+ *  Validity is the conjunction of both fences that matter: the block is still
+ *  the *immediate next* one (playback has not advanced past it and a seek has
+ *  not repointed the pipeline), and no seek has bumped the audio generation.
+ *
+ *  This replaced four hand-placed re-checks of `_isImmediateNextBlock` — before
+ *  the fetch, after the fetch, after the decode, and in the catch — whose
+ *  completeness depended on remembering to add a fifth alongside any new
+ *  `await`. The invariant now lives at the point of mutation, so the number of
+ *  awaits stops mattering. Identity also distinguishes two decodes for the same
+ *  block index across a seek, which is what the old monotonic
+ *  `_backgroundDecodeToken` existed to do. See `OPUS-REVIEW.md` R2b. */
+/** What one GOP block's decode produces. Named because `_decodeBlock` and
+ *  `_installPreDecode` now share it; it was an inline literal on the former. */
+/** The last decode's published state, normalised across execution modes.
+ *
+ *  `Decoder` runs either worker-backed or in-process, and every accessor used to
+ *  re-derive its answer by asking which — `if (worker && workerState) … if
+ *  (stateful) … else fallback`, about thirty times over, each repeating the
+ *  precedence by hand. The two backends already published the same values, just
+ *  under different names (`workerState.lastAudioPcm` vs
+ *  `stateful.last_audio_pcm`), so normalising them once lets the accessors read
+ *  one field. See `OPUS-REVIEW.md` R2c.
+ *
+ *  Established when a backend loads, so reading it allocates nothing. */
+interface DecoderStateView {
+  readonly bpp: number;
+  readonly frameCount: number;
+  readonly footerIndex: FooterIndexEntry[];
+  readonly metadataJson: string | null;
+  /** 0 when this backend has not reported per-GOP dimensions yet. */
+  readonly lastGopWidth: number;
+  readonly lastGopHeight: number;
+}
+
+interface BlockDecodeResult {
+  allPixels: Uint8Array;
+  lastAudio: Uint8Array | null;
+  lastAudioPcm: boolean;
+  lastAudioSampleRate: number;
+  lastAudioChannels: number;
+  lastGopWidth: number;
+  lastGopHeight: number;
+}
+
+interface PreDecodeLease {
+  readonly blockIndex: number;
+  readonly generation: number;
+  /** The block's bytes, captured **with** the index rather than read from
+   *  `_prefetchBlockBytes` later.
+   *
+   *  This binding is load-bearing. The pointer and the bytes are two fields
+   *  that `_ensurePrefetchPipeline` updates together; reading the index at
+   *  launch and the bytes at decode time leaves a window where they describe
+   *  different blocks, and decoding one block's bytes under another's label is
+   *  precisely the "second GOP plays in a loop" defect. Capturing both at once
+   *  makes that divergence unrepresentable. */
+  readonly bytes: Promise<Uint8Array>;
+}
+
+export interface GopAudio {
+  /** Planar f32 PCM when `isPcm`, otherwise the codec's compressed bytes. */
+  readonly bytes: Uint8Array;
+  readonly isPcm: boolean;
+  /** Sample rate of PCM audio; 0 for compressed. */
+  readonly sampleRate: number;
+  /** Channel count of PCM audio; 0 for compressed. */
+  readonly channels: number;
+  /** Absolute frame number of the GOP this audio belongs to. */
+  readonly startFrame: number;
+}
+
 export interface HeaderInfo {
   width: number;
   height: number;
@@ -663,19 +745,46 @@ export class Decoder {
     generation: number;
   }) => void) | null = null;
   /** Cached values from the worker (replaces direct `stateful.*` reads). */
+  /** Mutable state published by the worker backend. Assigned to `_state` on
+   *  load, so the accessors read it through the normalised view. */
   private _workerState: {
     bpp: number;
     frameCount: number;
     footerIndex: FooterIndexEntry[];
     metadataJson: string | null;
-    lastAudio: Uint8Array | null;
-    lastAudioPcm: boolean;
-    lastAudioSampleRate: number;
-    lastAudioChannels: number;
-    lastAudioStartFrame: number;
     lastGopWidth: number;
     lastGopHeight: number;
   } | null = null;
+
+  /** Normalised view of whichever backend is live — see [`DecoderStateView`].
+   *  Null before a file is loaded, or in the free-function fallback mode. */
+  private _state: DecoderStateView | null = null;
+
+  /** View over the in-process `stateful` decoder. Getters, so it reflects the
+   *  decoder's current values rather than a snapshot. */
+  private _statefulStateView(): DecoderStateView {
+    const self = this;
+    return {
+      get bpp() {
+        return self.stateful!.bpp;
+      },
+      get frameCount() {
+        return self.stateful!.frame_count;
+      },
+      get footerIndex() {
+        return self.stateful!.footer_index ?? [];
+      },
+      get metadataJson() {
+        return self.stateful!.metadata_json;
+      },
+      get lastGopWidth() {
+        return self.stateful!.last_gop_width as number;
+      },
+      get lastGopHeight() {
+        return self.stateful!.last_gop_height as number;
+      },
+    };
+  }
 
   private wasm: WasmAPI | null = null;
   /** Stateful decoder (Phase 3.1). Null if using fallback. */
@@ -697,29 +806,12 @@ export class Decoder {
   private _currentBlockIndex: number = -1;
   /** Total frames decoded up to and including the current queue. */
   private _cumulativeFrameCount: number = 0;
-  /** Audio bytes from the most recent GOP block (null if no audio). */
-  private _lastAudio: Uint8Array | null = null;
-  /** True when `_lastAudio` contains direct interleaved f32 PCM. */
-  private _lastAudioPcm = false;
-  /** Sample rate of direct PCM audio. */
-  private _lastAudioSampleRate = 0;
-  /** Channel count of direct PCM audio. */
-  private _lastAudioChannels = 0;
-  /** Absolute frame number of the GOP that produced `_lastAudio`. Used by
-   *  the free-function fallback path in `decodeFrameAt` to provide
-   *  `audioStartFrame` when the stateful WASM decoder isn't available.
-   *  ROADMAP . Initialised to 0; updated alongside `_lastAudio` in
-   *  the stateful full-file / streaming GOP-block decode paths. */
-  private _lastAudioStartFrame: number = 0;
-  /** Complete audio metadata captured with the last frame cache entry. */
-  private _cachedFrameAudio: Uint8Array | null = null;
-  private _cachedFrameAudioPcm = false;
-  private _cachedFrameAudioSampleRate = 0;
-  private _cachedFrameAudioChannels = 0;
-  private _cachedFrameAudioStartFrame = 0;
-  /** Cached direct audio metadata from the last decoded GOP. */
-  // Metadata is held in the primary fields above; this comment documents
-  // the values consumed by decodeFrameAt cache hits.
+  /** Audio of the most recent GOP block, or null when it carried none.
+   *
+   *  One value, not five loose fields — see [`GopAudio`]. */
+  private _lastAudio: GopAudio | null = null;
+  /** Audio captured alongside the last `decodeFrameAt` cache entry. */
+  private _cachedFrameAudio: GopAudio | null = null;
   /** Cached Uint8Array from the last `decodeFrameAt` call, keyed by
    *  frame index. Avoids re-entering WASM (and re-creating the Uint8Array)
    *  when the player requests the same frame repeatedly (pause, scrubber
@@ -788,14 +880,11 @@ export class Decoder {
   /** Fire-and-forget promise that decodes the next GOP block in the
    *  background while the player renders frames from the current queue. */
   private _backgroundDecodePromise: Promise<void> | null = null;
-  /** Block index the in-flight background decode is working on, or -1 when
-   *  idle. Guards `_maybeStartBackgroundDecode` against launching a second
-   *  decode for a block that is already being decoded. */
-  private _backgroundDecodeIndex: number = -1;
-  /** Monotonic token identifying the most recently launched background
-   *  decode. Only that decode may release `_backgroundDecodeIndex`, so a
-   *  straggler settling after a seek cannot free a slot its successor owns. */
-  private _backgroundDecodeToken: number = 0;
+  /** Lease held by the in-flight background decode, or null when idle. Guards
+   *  against launching a second decode for a block already being decoded, and
+   *  its identity ensures a straggler settling after a seek cannot free the
+   *  slot its successor owns. */
+  private _backgroundDecodeLease: PreDecodeLease | null = null;
   /** Diagnostic counters for the decode-ahead pipeline. `_ensurePrefetchPipeline`
    *  runs once per rendered frame, so a launch count that tracks the frame
    *  count (rather than the GOP count) is the signature of the unbounded
@@ -803,6 +892,14 @@ export class Decoder {
   private _bgDecodesLaunched: number = 0;
   /** @see _bgDecodesLaunched */
   private _bgDecodesSkipped: number = 0;
+  /** Lease held by the in-flight audio-only pre-decode, or null. Separate from
+   *  `_backgroundDecodeLease` because the two run independently: the pixel
+   *  ceiling can disable the full pre-decode while audio still prefetches
+   *  (OPUS.md F6). */
+  private _audioOnlyLease: PreDecodeLease | null = null;
+  private _audioOnlyPromise: Promise<void> | null = null;
+  /** Audio-only pre-decodes that landed. Surfaced for diagnostics. */
+  private _audioOnlyDecodes: number = 0;
   /** Total GOP blocks decoded (sync + background) since load. Incremented
    *  at the single `_decodeBlock` chokepoint. With per-GOP frame counts in
    *  the footer index, a far backward seek decodes only the target block
@@ -816,13 +913,8 @@ export class Decoder {
   private _nextQueue: Uint8Array[] = [];
   /** First frame number of `_nextQueue`. */
   private _nextQueueStartFrame: number = -1;
-  /** Audio bytes from the next GOP block. */
-  private _nextQueueAudio: Uint8Array | null = null;
-  private _nextQueueAudioPcm = false;
-  private _nextQueueAudioSampleRate = 0;
-  private _nextQueueAudioChannels = 0;
-  /** Absolute frame number of the next queue's GOP start. */
-  private _nextQueueAudioStartFrame = 0;
+  /** Audio of the next (pre-decoded) GOP block. */
+  private _nextQueueAudio: GopAudio | null = null;
   /** GOP width for the next queue (multi-res). */
   private _nextQueueGopWidth: number = 0;
   /** GOP height for the next queue (multi-res). */
@@ -901,19 +993,13 @@ export class Decoder {
     this._onAudioReady = callback;
   }
 
-  private _notifyAudioReady(
-    bytes: Uint8Array | null,
-    startFrame: number,
-    isPcm: boolean,
-    sampleRate: number,
-    channels: number,
-  ): void {
-    if (!isPcm || !bytes || bytes.length === 0 || !this._onAudioReady) return;
+  private _notifyAudioReady(audio: GopAudio | null): void {
+    if (!audio || !audio.isPcm || audio.bytes.length === 0 || !this._onAudioReady) return;
     this._onAudioReady({
-      bytes: new Uint8Array(bytes),
-      startFrame,
-      sampleRate,
-      channels,
+      bytes: new Uint8Array(audio.bytes),
+      startFrame: audio.startFrame,
+      sampleRate: audio.sampleRate,
+      channels: audio.channels,
       generation: this._audioGeneration,
     });
   }
@@ -932,6 +1018,7 @@ export class Decoder {
     if (this.stateful) {
       this.stateful.free();
       this.stateful = null;
+      this._state = null;
     }
     if (this._worker) {
       this._worker.terminate();
@@ -942,6 +1029,7 @@ export class Decoder {
       }
       this._workerPending.clear();
       this._workerState = null;
+      this._state = null;
     }
     this.remote = null;
     this.buffer = null;
@@ -953,7 +1041,7 @@ export class Decoder {
     // decode — it may resume after free() and touch the now-freed decoder.
     this._backgroundDecodePromise?.catch(() => {});
     this._backgroundDecodePromise = null;
-    this._backgroundDecodeIndex = -1;
+    this._backgroundDecodeLease = null;
     this._onAudioReady = null;
   }
 
@@ -1043,6 +1131,7 @@ export class Decoder {
     // OPUS-REVIEW finding 9g).
     this._bgDecodesLaunched = 0;
     this._bgDecodesSkipped = 0;
+    this._audioOnlyDecodes = 0;
     this._totalDecodedBlocks = 0;
 
     this.remote = await ZmbcRemoteFile.open(url);
@@ -1093,6 +1182,7 @@ export class Decoder {
           this.remote.headerBytes!,
           this.remote.indexEntries,
         );
+        this._state = this._statefulStateView();
       } catch (e) {
         throw new Error(
           `Streaming decoder initialisation failed: ${e instanceof Error ? e.message : e}`
@@ -1119,14 +1209,10 @@ export class Decoder {
         frameCount: resp.frameCount,
         footerIndex: resp.footerIndex ?? [],
         metadataJson: resp.metadataJson ?? null,
-        lastAudio: null,
-        lastAudioPcm: false,
-        lastAudioSampleRate: 0,
-        lastAudioChannels: 0,
-        lastAudioStartFrame: 0,
         lastGopWidth: this._header!.width,
         lastGopHeight: this._header!.height,
       };
+      this._state = this._workerState;
       return this._header!;
     }
 
@@ -1135,11 +1221,13 @@ export class Decoder {
     // Try stateful decoder first (Phase 3.1).
     try {
       this.stateful = new this.wasm.ZmbcWasmDecoder(new Uint8Array(buf));
+      this._state = this._statefulStateView();
       this._header = this.stateful.header;
       return this._header!;
     } catch {
       // Fall back to free-function API.
       this.stateful = null;
+      this._state = null;
       this._header = this.wasm.init(new Uint8Array(buf));
       return this._header!;
     }
@@ -1147,8 +1235,7 @@ export class Decoder {
 
   /** BPP derived from header at construction time. */
   get bpp(): number {
-    if (this._worker && this._workerState) return this._workerState.bpp;
-    if (this.stateful) return this.stateful.bpp;
+    if (this._state) return this._state.bpp;
     return this._header ? bppFromPixelFormat(this._header.pixel_format) : 32;
   }
 
@@ -1175,27 +1262,20 @@ export class Decoder {
     // ── Worker mode (full-file) ──────────────────────────────────────
     if (this._worker && this._workerState && !this.stateful) {
       const resp = await this._callWorker("decodeFrame", { index });
-      this._lastAudio = resp.lastAudio ?? null;
-      this._lastAudioPcm = resp.lastAudioPcm === true;
-      this._lastAudioSampleRate = resp.lastAudioSampleRate ?? 0;
-      this._lastAudioChannels = resp.lastAudioChannels ?? 0;
-      this._lastAudioStartFrame = resp.lastAudioStartFrame;
+      this._lastAudio = resp.lastAudio
+        ? {
+            bytes: resp.lastAudio,
+            isPcm: resp.lastAudioPcm === true,
+            sampleRate: resp.lastAudioSampleRate ?? 0,
+            channels: resp.lastAudioChannels ?? 0,
+            startFrame: resp.lastAudioStartFrame,
+          }
+        : null;
       if (this._workerState) {
-        this._workerState.lastAudio = resp.lastAudio ?? null;
-        this._workerState.lastAudioPcm = resp.lastAudioPcm === true;
-        this._workerState.lastAudioSampleRate = resp.lastAudioSampleRate ?? 0;
-        this._workerState.lastAudioChannels = resp.lastAudioChannels ?? 0;
-        this._workerState.lastAudioStartFrame = resp.lastAudioStartFrame;
         this._workerState.lastGopWidth = resp.lastGopWidth;
         this._workerState.lastGopHeight = resp.lastGopHeight;
       }
-      this._notifyAudioReady(
-        this._lastAudio,
-        this._lastAudioStartFrame,
-        this._lastAudioPcm,
-        this._lastAudioSampleRate,
-        this._lastAudioChannels,
-      );
+      this._notifyAudioReady(this._lastAudio);
       this._currentFrame = index;
       return resp.pixels;
     }
@@ -1210,21 +1290,16 @@ export class Decoder {
       const result = this.stateful.decode_frame(index);
       // Check for cached audio from the most recent GOP block decode.
       const audio = this.stateful.last_audio as Uint8Array;
-      if (audio && audio.length > 0) {
-        this._lastAudio = new Uint8Array(audio);
-      } else {
-        this._lastAudio = null;
-      }
-      this._lastAudioPcm = this.stateful.last_audio_pcm === true;
-      this._lastAudioSampleRate = this.stateful.last_audio_sample_rate as number;
-      this._lastAudioChannels = this.stateful.last_audio_channels as number;
-      this._notifyAudioReady(
-        this._lastAudio,
-        this.stateful.last_audio_start_frame as number,
-        this._lastAudioPcm,
-        this._lastAudioSampleRate,
-        this._lastAudioChannels,
-      );
+      this._lastAudio = audio && audio.length > 0
+        ? {
+            bytes: new Uint8Array(audio),
+            isPcm: this.stateful.last_audio_pcm === true,
+            sampleRate: this.stateful.last_audio_sample_rate as number,
+            channels: this.stateful.last_audio_channels as number,
+            startFrame: this.stateful.last_audio_start_frame as number,
+          }
+        : null;
+      this._notifyAudioReady(this._lastAudio);
       this._currentFrame = index;
       return result;
     }
@@ -1254,17 +1329,7 @@ export class Decoder {
    */
   /** Decode a GOP block's raw bytes and return the full result bundle.
    *  Calls the worker when available, otherwise direct WASM. */
-  private async _decodeBlock(
-    blockBytes: Uint8Array,
-  ): Promise<{
-    allPixels: Uint8Array;
-    lastAudio: Uint8Array | null;
-    lastAudioPcm: boolean;
-    lastAudioSampleRate: number;
-    lastAudioChannels: number;
-    lastGopWidth: number;
-    lastGopHeight: number;
-  }> {
+  private async _decodeBlock(blockBytes: Uint8Array): Promise<BlockDecodeResult> {
     this._totalDecodedBlocks++;
     if (this._worker) {
       // Transfer a *copy* of the compressed block, not the caller's buffer.
@@ -1510,27 +1575,92 @@ export class Decoder {
       return;
     }
     // Already being decoded — do not queue a duplicate.
-    if (this._backgroundDecodeIndex === nextIdx) {
+    if (this._backgroundDecodeLease?.blockIndex === nextIdx) {
       this._bgDecodesSkipped++;
       return;
     }
-    // Too big to double-buffer: skip the decode-ahead entirely and let the
-    // GOP boundary fall back to a synchronous decode (ROADMAP ). The
+    // Too big to double-buffer the PIXELS: skip the full decode-ahead and let
+    // the GOP boundary fall back to a synchronous decode (ROADMAP ). The
     // fetch pipeline above still runs, so the bytes are warm when it does.
+    //
+    // Audio is prefetched anyway. The ceiling bounds decoded RGBA — 192 MB,
+    // exceeded from 640×400 upwards at the default 500-frame GOP — and a GOP's
+    // PCM is ~2 MB against 614 MB of pixels, so taking audio down with the
+    // pixels was collateral damage that put the next GOP's audio decode on the
+    // critical path at every boundary (OPUS.md F6).
     if (this._currentGopDecodedBytes > Decoder.DECODED_LOOKAHEAD_MAX_BYTES) {
+      this._bgDecodesSkipped++;
+      this._maybeStartAudioOnlyPreDecode(nextIdx);
+      return;
+    }
+
+    // The prefetch pointer must already be on the immediate next block. When it
+    // is not, the pipeline has not caught up yet and launching would decode
+    // some other block's bytes under this one's label — the old code caught
+    // this with a fence inside the decode; it belongs here, at the launch.
+    if (this._prefetchBlockIndex !== nextIdx || !this._prefetchBlockBytes) {
       this._bgDecodesSkipped++;
       return;
     }
 
     this._bgDecodesLaunched++;
-    const token = ++this._backgroundDecodeToken;
-    this._backgroundDecodeIndex = nextIdx;
-    this._backgroundDecodePromise = this._decodeNextBlockInBackground().finally(() => {
-      // Release the slot only if this is still the newest decode. A seek may
-      // have reset the pipeline and launched a successor while we were in
-      // flight; freeing its slot would let a duplicate through.
-      if (this._backgroundDecodeToken === token) this._backgroundDecodeIndex = -1;
+    const lease = this._beginPreDecode(nextIdx, this._prefetchBlockBytes);
+    this._backgroundDecodeLease = lease;
+    this._backgroundDecodePromise = this._decodeNextBlockInBackground(lease).finally(() => {
+      // Release the slot only if this decode still holds it. Lease identity is
+      // what distinguishes two decodes of the same block across a seek — a
+      // straggler must not free the slot its successor owns.
+      if (this._backgroundDecodeLease === lease) this._backgroundDecodeLease = null;
     });
+  }
+
+  /** Pre-decode just the next GOP's audio when the pixel ceiling has disabled
+   *  the full pre-decode (OPUS.md F6).
+   *
+   *  Only available in worker mode — the in-process path shares one decoder
+   *  instance with playback, and although `decode_gop_audio_only` does not
+   *  mutate streaming state, running it inline would block the main thread for
+   *  the very latency this is meant to remove. */
+  private _maybeStartAudioOnlyPreDecode(nextIdx: number): void {
+    if (!this._worker || !this.remote) return;
+    if (this._audioOnlyLease?.blockIndex === nextIdx) return; // already in flight
+    if (nextIdx >= this.remote.indexEntries.length) return;
+    // Nothing to do for files whose audio the browser decodes itself.
+    if (!this._header || this._header.audio_codec === 0) return;
+
+    const startFrame = this._prefixFrameCount(nextIdx);
+    const fetch = this._getBlockBytes(nextIdx);
+    const lease = this._beginPreDecode(nextIdx, fetch);
+    this._audioOnlyLease = lease;
+    this._audioOnlyPromise = (async () => {
+      try {
+        const bytes = await lease.bytes;
+        // Playback may have moved on, or a seek bumped the generation, while
+        // the fetch was in flight.
+        if (!this._leaseValid(lease)) return;
+        const copy = bytes.slice(0);
+        const res = await this._callWorker(
+          "decodeGopAudioOnly",
+          { blockBytes: copy.buffer, gopStartFrame: startFrame },
+          [copy.buffer],
+        );
+        if (!this._leaseValid(lease)) return;
+        if (!res.pcm || res.pcm.length === 0) return;
+        this._audioOnlyDecodes++;
+        this._notifyAudioReady({
+          bytes: res.pcm,
+          isPcm: true,
+          sampleRate: res.sampleRate,
+          channels: res.channels,
+          startFrame,
+        });
+      } catch {
+        // Audio prefetch is an optimisation: on failure the boundary just falls
+        // back to decoding audio with the block, as it did before.
+      } finally {
+        if (this._audioOnlyLease === lease) this._audioOnlyLease = null;
+      }
+    })();
   }
 
   /** Fetch raw bytes for a GOP block, checking caches first then
@@ -1633,13 +1763,10 @@ export class Decoder {
   private _swapInNextQueue(): void {
     this._frameQueue = this._nextQueue;
     this._queueStartFrame = this._nextQueueStartFrame;
+    // One assignment carries bytes + rate + channels + start frame together;
+    // this used to be five, and a missed line desynchronised the tuple.
     this._lastAudio = this._nextQueueAudio;
-    this._lastAudioPcm = this._nextQueueAudioPcm;
-    this._lastAudioSampleRate = this._nextQueueAudioSampleRate;
-    this._lastAudioChannels = this._nextQueueAudioChannels;
-    this._lastAudioStartFrame = this._nextQueueAudioStartFrame;
     this._currentGopWidth = this._nextQueueGopWidth;
-
     this._currentGopHeight = this._nextQueueGopHeight;
     this._cumulativeFrameCount = this._queueStartFrame + this._frameQueue.length;
     this._currentGopDecodedBytes = this._frameQueue.length > 0
@@ -1648,10 +1775,6 @@ export class Decoder {
     this._nextQueue = [];
     this._nextQueueStartFrame = -1;
     this._nextQueueAudio = null;
-    this._nextQueueAudioPcm = false;
-    this._nextQueueAudioSampleRate = 0;
-    this._nextQueueAudioChannels = 0;
-    this._nextQueueAudioStartFrame = 0;
     this._nextQueueGopWidth = 0;
     this._nextQueueGopHeight = 0;
   }
@@ -1663,90 +1786,79 @@ export class Decoder {
    *
    *  Uses `_prefetchBlockIndex` (not `_currentBlockIndex`) because the
    *  pre-fetch is for the NEXT block, one ahead of the current one. */
-  private async _decodeNextBlockInBackground(): Promise<void> {
-    const generation = this._audioGeneration;
-    const targetIdx = this._prefetchBlockIndex;
+  private async _decodeNextBlockInBackground(lease: PreDecodeLease): Promise<void> {
+    const targetIdx = lease.blockIndex;
     if (targetIdx < 0 || targetIdx >= this.remote!.indexEntries.length) return;
 
-    // Fence: only ever pre-decode the block immediately after the current one
-    // (see `_isImmediateNextBlock` for the invariant). Cheap guard against
-    // `_prefetchBlockIndex` drifting out of sync with playback.
-    if (!this._isImmediateNextBlock(targetIdx)) return;
-
-    const promise = this._prefetchBlockBytes;
-    if (!promise) return;
-
     try {
-      const blockBytes = await promise;
-
-      // Re-check the fence AFTER the fetch: the sync path (`decodeFrameStreaming`)
-      // may have already advanced past `targetIdx` while the fetch was in flight.
-      // Labeling these frames with the *current* `_cumulativeFrameCount` would
-      // then serve an already-played block as the upcoming GOP — the "second
-      // GOP plays in a loop" bug, where the swap path replays the same pixels
-      // under shifted frame numbers.
-      if (!this._isImmediateNextBlock(targetIdx)) return;
-
+      const blockBytes = await lease.bytes;
+      // Optimisation, not correctness: the sync path may have advanced past
+      // this block while the fetch was in flight, so skip a decode whose result
+      // `_installPreDecode` would refuse anyway.
+      if (!this._leaseValid(lease)) return;
       const result = await this._decodeBlock(blockBytes);
-
-      // The decode itself is async (worker round-trip / WASM decode), and
-      // `_ensurePrefetchPipeline` may have launched a newer background decode
-      // without awaiting this one — so re-check once more before installing.
-      if (!this._isImmediateNextBlock(targetIdx) || generation !== this._audioGeneration) return;
-
-      const allPixels = result.allPixels;
-
-      const view = new DataView(allPixels.buffer, allPixels.byteOffset, allPixels.byteLength);
-      const count = view.getUint32(0, true);
-      if (count === 0) return;
-
-      const audioLen = view.getUint32(4, true);
-      this._nextQueueAudio = result.lastAudio;
-      this._nextQueueAudioPcm = result.lastAudioPcm;
-      this._nextQueueAudioSampleRate = result.lastAudioSampleRate;
-      this._nextQueueAudioChannels = result.lastAudioChannels;
-      this._nextQueueAudioStartFrame = this._cumulativeFrameCount;
-      if (generation !== this._audioGeneration) return;
-      this._notifyAudioReady(
-        result.lastAudio,
-        this._nextQueueAudioStartFrame,
-        result.lastAudioPcm,
-        result.lastAudioSampleRate,
-        result.lastAudioChannels,
-      );
-      this._nextQueueGopWidth = result.lastGopWidth;
-      this._nextQueueGopHeight = result.lastGopHeight;
-
-      const pixelOffset = 8 + audioLen;
-      const payload = allPixels.subarray(pixelOffset);
-      const frameSize = Math.floor(payload.length / count);
-
-      this._nextQueue = [];
-      this._nextQueueStartFrame = this._cumulativeFrameCount;
-      for (let i = 0; i < count; i++) {
-        // Views, not copies — see the matching note in `pushBlockFrames`.
-        this._nextQueue.push(payload.subarray(i * frameSize, (i + 1) * frameSize));
-      }
-    } catch (e) {
-      // Only clean up if we are still the decode that owns this state. A
-      // straggler failing after the sync path (or a seek) moved on would
-      // otherwise wipe the *successor's* prefetch pointer and next queue,
-      // forcing a redundant synchronous fetch + decode.
-      if (!this._isImmediateNextBlock(targetIdx)) return;
-      // Background decode failed — swap path falls through to sync fetch.
-      // Clear the pre-fetch state so the sync fallback doesn't try to
-      // re-use the already-transferred (detached) ArrayBuffer.
+      this._installPreDecode(lease, result);
+    } catch {
+      // Only clean up if this decode still owns the state. A straggler failing
+      // after the sync path (or a seek) moved on would otherwise wipe the
+      // *successor's* prefetch pointer and next queue, forcing a redundant
+      // synchronous fetch + decode.
+      if (!this._leaseValid(lease)) return;
+      // Background decode failed — the swap path falls through to a sync fetch.
+      // Clear the pre-fetch state so that fallback cannot re-use the
+      // already-transferred (detached) ArrayBuffer.
       this._prefetchBlockBytes = null;
       this._prefetchBlockIndex = -1;
       this._nextQueue = [];
       this._nextQueueStartFrame = -1;
       this._nextQueueAudio = null;
-      this._nextQueueAudioPcm = false;
-      this._nextQueueAudioSampleRate = 0;
-      this._nextQueueAudioChannels = 0;
       this._nextQueueGopWidth = 0;
       this._nextQueueGopHeight = 0;
     }
+  }
+
+  /**
+   * Install a completed pre-decode as the upcoming GOP, or refuse it.
+   *
+   * **This is the single correctness check for the whole pre-decode path.**
+   * Everything that mutates `_nextQueue*` lives after the lease test, so a
+   * stale result cannot be labelled with the current `_cumulativeFrameCount` —
+   * which is what served an already-played block as the upcoming GOP in the
+   * "second GOP plays in a loop" bug.
+   *
+   * @returns whether the result was installed.
+   */
+  private _installPreDecode(lease: PreDecodeLease, result: BlockDecodeResult): boolean {
+    if (!this._leaseValid(lease)) return false;
+
+    const allPixels = result.allPixels;
+    const view = new DataView(allPixels.buffer, allPixels.byteOffset, allPixels.byteLength);
+    const count = view.getUint32(0, true);
+    if (count === 0) return false;
+    const audioLen = view.getUint32(4, true);
+
+    this._nextQueueAudio = result.lastAudio
+      ? {
+          bytes: result.lastAudio,
+          isPcm: result.lastAudioPcm,
+          sampleRate: result.lastAudioSampleRate,
+          channels: result.lastAudioChannels,
+          startFrame: this._cumulativeFrameCount,
+        }
+      : null;
+    this._notifyAudioReady(this._nextQueueAudio);
+    this._nextQueueGopWidth = result.lastGopWidth;
+    this._nextQueueGopHeight = result.lastGopHeight;
+
+    const payload = allPixels.subarray(8 + audioLen);
+    const frameSize = Math.floor(payload.length / count);
+    this._nextQueue = [];
+    this._nextQueueStartFrame = this._cumulativeFrameCount;
+    for (let i = 0; i < count; i++) {
+      // Views, not copies — see the matching note in `pushBlockFrames`.
+      this._nextQueue.push(payload.subarray(i * frameSize, (i + 1) * frameSize));
+    }
+    return true;
   }
 
   /** True when `targetIdx` is the GOP block immediately after the one
@@ -1761,6 +1873,24 @@ export class Decoder {
    *  loop" bug). */
   private _isImmediateNextBlock(targetIdx: number): boolean {
     return targetIdx === this._currentBlockIndex + 1;
+  }
+
+  /** Claim a pre-decode of `blockIndex` against the current fences, binding the
+   *  bytes to the index — see [`PreDecodeLease.bytes`]. */
+  private _beginPreDecode(blockIndex: number, bytes: Promise<Uint8Array>): PreDecodeLease {
+    return { blockIndex, generation: this._audioGeneration, bytes };
+  }
+
+  /** Whether a lease still describes work the decoder wants installed.
+   *
+   *  Callers may check this early to abandon a decode that is already doomed —
+   *  that is an optimisation. The check that matters for *correctness* is the
+   *  one inside `_installPreDecode`, at the point of mutation. */
+  private _leaseValid(lease: PreDecodeLease): boolean {
+    return (
+      this._isImmediateNextBlock(lease.blockIndex) &&
+      lease.generation === this._audioGeneration
+    );
   }
 
   /** True when the at-start ZIDX index carries per-GOP frame counts
@@ -1842,31 +1972,25 @@ export class Decoder {
     // Audio bytes are at offset 8..8+audioLen. Direct Opus PCM is carried
     // through the same packed region as a raw f32 payload; the metadata
     // arguments below tell AudioPlayer not to route it through decodeAudioData.
-    if (audioLen > 0) {
-      const audioBytes = allPixels.subarray(8, 8 + audioLen);
-      this._lastAudio = new Uint8Array(audioBytes);
-    } else {
-      // The Rust side-channel carries direct Opus PCM outside the packed
-      // payload, but an empty payload still means this GOP has no audio.
-      // Always clear the prior GOP's bytes before publishing the new flags.
-      this._lastAudio = lastAudioPcm && lastAudio && lastAudio.length > 0
+    // The packed block carries compressed audio for legacy paths; direct Opus
+    // PCM arrives through the WASM side-channel instead. Either way the whole
+    // tuple is built in one place, so the bytes can never be published with a
+    // stale rate or channel count attached.
+    const bytes = audioLen > 0
+      ? new Uint8Array(allPixels.subarray(8, 8 + audioLen))
+      : lastAudioPcm && lastAudio && lastAudio.length > 0
         ? new Uint8Array(lastAudio)
         : null;
-    }
-
-    // The packed block carries compressed FLAC for legacy paths. Direct
-    // Opus PCM is delivered through the WASM side-channel metadata.
-    this._lastAudioPcm = lastAudioPcm;
-    this._lastAudioSampleRate = lastAudioSampleRate;
-    this._lastAudioChannels = lastAudioChannels;
-    this._lastAudioStartFrame = this._cumulativeFrameCount;
-    this._notifyAudioReady(
-      this._lastAudio,
-      this._lastAudioStartFrame,
-      lastAudioPcm,
-      lastAudioSampleRate,
-      lastAudioChannels,
-    );
+    this._lastAudio = bytes
+      ? {
+          bytes,
+          isPcm: lastAudioPcm,
+          sampleRate: lastAudioSampleRate,
+          channels: lastAudioChannels,
+          startFrame: this._cumulativeFrameCount,
+        }
+      : null;
+    this._notifyAudioReady(this._lastAudio);
     // Pixels start after the 8-byte header + audio bytes.
     const pixelOffset = 8 + audioLen;
     const payload = allPixels.subarray(pixelOffset);
@@ -1931,6 +2055,10 @@ export class Decoder {
   }
 
   private resetStreamingState(): void {
+    // A seek invalidates any in-flight audio-only pre-decode: its result would
+    // belong to the old timeline. The generation bump below is what actually
+    // discards it; clearing the fence lets the successor start immediately.
+    this._audioOnlyLease = null;
     this._audioGeneration++;
     this._frameQueue = [];
     this._queueStartFrame = -1;
@@ -1938,17 +2066,11 @@ export class Decoder {
     this._cumulativeFrameCount = 0;
     this._currentFrame = -1;
     this._lastAudio = null;
-    this._lastAudioPcm = false;
-    this._lastAudioSampleRate = 0;
-    this._lastAudioChannels = 0;
-    this._lastAudioStartFrame = 0;
+
     this._cachedFrameIndex = -1;
     this._cachedFramePixels = null;
     this._cachedFrameAudio = null;
-    this._cachedFrameAudioPcm = false;
-    this._cachedFrameAudioSampleRate = 0;
-    this._cachedFrameAudioChannels = 0;
-    this._cachedFrameAudioStartFrame = 0;
+
     this._currentGopWidth = 0;
     this._currentGopHeight = 0;
     this._currentGopDecodedBytes = 0;
@@ -1967,14 +2089,11 @@ export class Decoder {
     // the slot lets the pipeline restart immediately; the pre-seek decode's
     // `.finally` cannot re-clear it, because the next launch bumps the token.
     this._backgroundDecodePromise = null;
-    this._backgroundDecodeIndex = -1;
+    this._backgroundDecodeLease = null;
     this._nextQueue = [];
     this._nextQueueStartFrame = -1;
     this._nextQueueAudio = null;
-    this._nextQueueAudioPcm = false;
-    this._nextQueueAudioSampleRate = 0;
-    this._nextQueueAudioChannels = 0;
-    this._nextQueueAudioStartFrame = 0;
+
     this._nextQueueGopWidth = 0;
     this._nextQueueGopHeight = 0;
     if (this._worker && this.remote) {
@@ -1988,6 +2107,7 @@ export class Decoder {
         this.remote.headerBytes!,
         this.remote.indexEntries,
       );
+      this._state = this._statefulStateView();
     }
   }
 
@@ -1996,15 +2116,13 @@ export class Decoder {
   }
 
   get frameCount(): number {
-    if (this._worker && this._workerState) return this._workerState.frameCount;
-    if (this.stateful) return this.stateful.frame_count;
+    if (this._state) return this._state.frameCount;
     if (this._header) return this._header.frame_count;
     return 0;
   }
 
   get footerIndex(): FooterIndexEntry[] {
-    if (this._worker && this._workerState) return this._workerState.footerIndex;
-    if (this.stateful) return this.stateful.footer_index ?? [];
+    if (this._state) return this._state.footerIndex;
     if (this.remote) return this.remote.indexEntries;
     if (!this.wasm || !this.buffer) return [];
     return this.wasm.parse_footer_index(new Uint8Array(this.buffer)) ?? [];
@@ -2015,43 +2133,35 @@ export class Decoder {
     return this._streaming;
   }    /** Raw FLAC audio bytes from the most recent GOP block, or null. */
   get lastAudio(): Uint8Array | null {
-    return this._lastAudio;
+    return this._lastAudio?.bytes ?? null;
   }
 
   /** Frame number of the first frame of the GOP that produced lastAudio. */
   get lastAudioStartFrame(): number {
-    if (this._worker && this._workerState) return this._workerState.lastAudioStartFrame;
-    if (this.stateful) return this.stateful.last_audio_start_frame as number;
-    return this._lastAudioStartFrame || (this._queueStartFrame >= 0 ? this._queueStartFrame : 0);
+    return (
+      this._lastAudio?.startFrame || (this._queueStartFrame >= 0 ? this._queueStartFrame : 0)
+    );
   }
 
   /** True when the current audio payload is direct f32 PCM from WASM. */
   get lastAudioPcm(): boolean {
-    if (this._worker && this._workerState) return this._workerState.lastAudioPcm;
-    if (this.stateful) return this.stateful.last_audio_pcm === true;
-    return this._lastAudioPcm;
+    return this._lastAudio?.isPcm ?? false;
   }
 
   /** Sample rate of direct PCM audio, or 0 for compressed/no audio. */
   get lastAudioSampleRate(): number {
-    if (this._worker && this._workerState) return this._workerState.lastAudioSampleRate;
-    if (this.stateful) return this.stateful.last_audio_sample_rate as number;
-    return this._lastAudioSampleRate;
+    return this._lastAudio?.sampleRate ?? 0;
   }
 
   /** Channel count of direct PCM audio, or 0 for compressed/no audio. */
   get lastAudioChannels(): number {
-    if (this._worker && this._workerState) return this._workerState.lastAudioChannels;
-    if (this.stateful) return this.stateful.last_audio_channels as number;
-    return this._lastAudioChannels;
+    return this._lastAudio?.channels ?? 0;
   }
 
   /** Metadata JSON string from the .zmbc file's embedded metadata block,
    *  or null if none present. */
   get metadata_json(): string | null {
-    if (this._worker && this._workerState) return this._workerState.metadataJson;
-    if (this.stateful) return this.stateful.metadata_json;
-    return null;
+    return this._state?.metadataJson ?? null;
   }
 
   /** Width (px) of the most recently decoded GOP block's frames. Equal to
@@ -2063,10 +2173,8 @@ export class Decoder {
    *  still serving frames from the current GOP. */
   get lastGopWidth(): number {
     if (this._currentGopWidth > 0) return this._currentGopWidth;
-    if (this._worker && this._workerState && this._workerState.lastGopWidth > 0) return this._workerState.lastGopWidth;
-    if (this.stateful) return this.stateful.last_gop_width as number;
-    const fallback = this._header ? this._header.width : 0;
-    return fallback;
+    if (this._state && this._state.lastGopWidth > 0) return this._state.lastGopWidth;
+    return this._header ? this._header.width : 0;
   }
 
   /** Height (px) of the most recently decoded GOP block's frames. Symmetric
@@ -2077,10 +2185,8 @@ export class Decoder {
    *  still serving frames from the current GOP. */
   get lastGopHeight(): number {
     if (this._currentGopHeight > 0) return this._currentGopHeight;
-    if (this._worker && this._workerState && this._workerState.lastGopHeight > 0) return this._workerState.lastGopHeight;
-    if (this.stateful) return this.stateful.last_gop_height as number;
-    const fallback = this._header ? this._header.height : 0;
-    return fallback;
+    if (this._state && this._state.lastGopHeight > 0) return this._state.lastGopHeight;
+    return this._header ? this._header.height : 0;
   }
 
   /** Index (0-based) of the currently playing GOP block in streaming mode.
@@ -2166,6 +2272,13 @@ export class Decoder {
 
   /** Pre-decode requests suppressed by the dedup guard or the byte ceiling.
    *  @see backgroundDecodesLaunched */
+  /** Audio-only pre-decodes that completed and published PCM. Non-zero means
+   *  the pixel ceiling disabled the full pre-decode but audio still arrived
+   *  ahead of its GOP boundary — see OPUS.md F6. */
+  get audioOnlyPreDecodes(): number {
+    return this._audioOnlyDecodes;
+  }
+
   get backgroundDecodesSkipped(): number {
     return this._bgDecodesSkipped;
   }
@@ -2283,11 +2396,11 @@ export class Decoder {
         pixels: this._cachedFramePixels,
         width: cachedWidth,
         height: cachedHeight,
-        audio: this._cachedFrameAudio,
-        audioPcm: this._cachedFrameAudioPcm,
-        audioSampleRate: this._cachedFrameAudioSampleRate,
-        audioChannels: this._cachedFrameAudioChannels,
-        audioStartFrame: this._cachedFrameAudioStartFrame,
+        audio: this._cachedFrameAudio?.bytes ?? null,
+        audioPcm: this._cachedFrameAudio?.isPcm ?? false,
+        audioSampleRate: this._cachedFrameAudio?.sampleRate ?? 0,
+        audioChannels: this._cachedFrameAudio?.channels ?? 0,
+        audioStartFrame: this._cachedFrameAudio?.startFrame ?? 0,
       };
     }
 
@@ -2297,11 +2410,8 @@ export class Decoder {
     // holds a stable copy independent of future WASM memory operations.
     this._cachedFrameIndex = index;
     this._cachedFramePixels = new Uint8Array(pixels);
+    // One assignment: the tuple cannot be partially captured.
     this._cachedFrameAudio = this._lastAudio;
-    this._cachedFrameAudioPcm = this.lastAudioPcm;
-    this._cachedFrameAudioSampleRate = this.lastAudioSampleRate;
-    this._cachedFrameAudioChannels = this.lastAudioChannels;
-    this._cachedFrameAudioStartFrame = this.lastAudioStartFrame;
 
     let width: number;
     let height: number;
@@ -2310,23 +2420,17 @@ export class Decoder {
     let audioSampleRate: number;
     let audioChannels: number;
     let audioStartFrame: number;
-    if (this._worker && this._workerState) {
-      width = this._workerState.lastGopWidth;
-      height = this._workerState.lastGopHeight;
-      audio = this._workerState.lastAudio;
-      audioPcm = this._workerState.lastAudioPcm;
-      audioSampleRate = this._workerState.lastAudioSampleRate;
-      audioChannels = this._workerState.lastAudioChannels;
-      audioStartFrame = this._workerState.lastAudioStartFrame;
-    } else if (this.stateful) {
-      width = this.stateful.last_gop_width as number;
-      height = this.stateful.last_gop_height as number;
-      const a = this.stateful.last_audio as Uint8Array;
-      audio = a && a.length > 0 ? new Uint8Array(a) : null;
-      audioPcm = this.stateful.last_audio_pcm === true;
-      audioSampleRate = this.stateful.last_audio_sample_rate as number;
-      audioChannels = this.stateful.last_audio_channels as number;
-      audioStartFrame = this.stateful.last_audio_start_frame as number;
+    if (this._state) {
+      // One branch for both backends: the normalised view answers the
+      // backend-specific questions, and audio has a single home (`_lastAudio`).
+      const a = this._lastAudio;
+      width = this._state.lastGopWidth;
+      height = this._state.lastGopHeight;
+      audio = a?.bytes ?? null;
+      audioPcm = a?.isPcm ?? false;
+      audioSampleRate = a?.sampleRate ?? 0;
+      audioChannels = a?.channels ?? 0;
+      audioStartFrame = a?.startFrame ?? 0;
     } else if (this._streaming) {
       // Streaming mode (worker or direct WASM): the GETTERS
       // `lastGopWidth`/`lastGopHeight` check `_currentGopWidth` first
@@ -2335,10 +2439,10 @@ export class Decoder {
       // for multi-res files instead of falling through to `_header.width`.
       width = this.lastGopWidth;
       height = this.lastGopHeight;
-      audio = this._lastAudio;
-      audioPcm = this._lastAudioPcm;
-      audioSampleRate = this._lastAudioSampleRate;
-      audioChannels = this._lastAudioChannels;
+      audio = this._lastAudio?.bytes ?? null;
+      audioPcm = this.lastAudioPcm;
+      audioSampleRate = this.lastAudioSampleRate;
+      audioChannels = this.lastAudioChannels;
       audioStartFrame = this.lastAudioStartFrame;
 
     } else {
@@ -2346,11 +2450,11 @@ export class Decoder {
       // back to header dims (multi-res unsupported in flat mode).
       width = this._header ? this._header.width : 0;
       height = this._header ? this._header.height : 0;
-      audio = this._lastAudio;
-      audioPcm = this._lastAudioPcm;
-      audioSampleRate = this._lastAudioSampleRate;
-      audioChannels = this._lastAudioChannels;
-      audioStartFrame = this._lastAudioStartFrame;
+      audio = this._lastAudio?.bytes ?? null;
+      audioPcm = this._lastAudio?.isPcm ?? false;
+      audioSampleRate = this._lastAudio?.sampleRate ?? 0;
+      audioChannels = this._lastAudio?.channels ?? 0;
+      audioStartFrame = this._lastAudio?.startFrame ?? 0;
     }
     // Store GOP dims alongside the cached pixel buffer so the cache hit
     // path returns correct dimensions even after a streaming reset.

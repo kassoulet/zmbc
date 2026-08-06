@@ -9,7 +9,12 @@
  * needed.
  */
 import { describe, expect, it } from "vitest";
-import { buildDetailsOverlayHTML, type DetailsOverlayData } from "./details-overlay";
+import {
+  audioTimelineRows,
+  buildDetailsOverlayHTML,
+  type DetailsOverlayData,
+} from "./details-overlay";
+import type { AudioTimelineDiagnostics } from "./audio";
 
 /** Factory for default DetailsOverlayData — tests override only the
  *  fields they care about. */
@@ -387,5 +392,78 @@ describe("Layout", () => {
     // No GOP section is rendered (only when totalGopBlocks > 1)
     expect(html).not.toContain("class=\"details-section-title\">GOP");
     expect(html.match(/details-section-title/g)!.length).toBe(5);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Audio timeline diagnostics rows (audio-gap attribution — see OPUS.md)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("audioTimelineRows", () => {
+  /** A perfectly healthy timeline: nothing late, nothing dropped, rates match. */
+  function healthy(
+    overrides?: Partial<AudioTimelineDiagnostics>,
+  ): AudioTimelineDiagnostics {
+    return {
+      ctxSampleRate: 48_000,
+      bufferSampleRate: 48_000,
+      rateMismatch: false,
+      epochShiftTotal: 0,
+      lastLateBy: 0,
+      worstBoundaryResidual: 0,
+      scheduled: 12,
+      duplicateDrops: 0,
+      pastDrops: 0,
+      anchorPastEndDrops: 0,
+      ...overrides,
+    };
+  }
+
+  it("renders nothing when there is no diagnostics data", () => {
+    expect(audioTimelineRows(undefined)).toBe("");
+  });
+
+  it("stays silent on a healthy timeline so the overlay does not grow", () => {
+    expect(audioTimelineRows(healthy())).toBe("");
+  });
+
+  it("reports a sample-rate mismatch with both rates", () => {
+    const html = audioTimelineRows(
+      healthy({ ctxSampleRate: 44_100, rateMismatch: true }),
+    );
+    expect(html).toContain("A/V rate");
+    expect(html).toContain("48000 → 44100 Hz");
+  });
+
+  it("reports lateness, epoch drift and residual in milliseconds", () => {
+    const html = audioTimelineRows(
+      healthy({ lastLateBy: 0.042, epochShiftTotal: 0.315, worstBoundaryResidual: 0.0021 }),
+    );
+    expect(html).toContain("Audio late");
+    expect(html).toContain("42 ms");
+    expect(html).toContain("Epoch drift");
+    expect(html).toContain("315 ms");
+    expect(html).toContain("Residual");
+    expect(html).toContain("2.1 ms");
+  });
+
+  it("breaks dropped GOPs down by reason", () => {
+    const html = audioTimelineRows(
+      healthy({ duplicateDrops: 3, pastDrops: 1, anchorPastEndDrops: 2 }),
+    );
+    expect(html).toContain("GOPs dropped");
+    expect(html).toContain("3 dup");
+    expect(html).toContain("2 anchor");
+    // `pastDrops` is the actionable one, so it is highlighted rather than
+    // rendered as plain text alongside the others.
+    expect(html).toMatch(/>1<\/span> past/);
+  });
+
+  it("is embedded in the overlay's Cache section when unhealthy", () => {
+    const html = buildDetailsOverlayHTML(
+      makeData({ audioTimeline: healthy({ epochShiftTotal: 0.5 }) }),
+    );
+    expect(html).toContain("Epoch drift");
+    expect(html).toContain("500 ms");
   });
 });

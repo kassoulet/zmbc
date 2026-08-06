@@ -22,7 +22,7 @@ The `encode` subcommand has three mutually exclusive input sources:
 
 | Input flag | Source type | Auto-detects |
 |---|---|---|
-| `--from-video <FILE>…` | Source video (AVI, MKV, MP4…) via ffmpeg | Resolution, framerate, pixel format, audio |
+| `--from-video <FILE>…` | Source video (AVI, MKV, MP4…) — ZMBV+PCM AVIs are decoded natively in-process; other containers use ffmpeg | Resolution, framerate, pixel format, audio |
 | `--from-zmbc <FILE>` | Existing `.zmbc` file for re-encode | All params from source header |
 | `--input <FILE>` | Flat size-prefixed binary (advanced/testing) | Nothing — all params required |
 
@@ -89,8 +89,16 @@ palette preservation — first GOP's palette is used for all keyframes).
 
 ### `--from-video` — Encode from source video
 
-Encode a video file (AVI, MKV, MP4, etc.) by piping raw frames through
-ffmpeg. Supports concatenation of multiple input files.
+Encode a video file (AVI, MKV, MP4, etc.). Supports concatenation of
+multiple input files.
+
+**ZMBV+PCM AVIs are decoded natively** — DOSBox-style captures (codec
+fourcc `ZMBV` + uncompressed PCM audio) are demuxed with `zmbc-avi` and
+frame-decoded with `zmbv-decoder` entirely in-process, with no ffmpeg
+spawned at all (probe, zoom detection, audio extraction and frame decode
+all run in Rust). The output is byte-identical to the ffmpeg path.
+Non-ZMBV containers (MKV, MP4, …) keep the ffmpeg pipe; pal8 captures
+use the stream's own palette (no palettegen).
 
 ```bash
 # Single input
@@ -106,6 +114,12 @@ zmbc-encoder encode --from-video capture.avi -o outdir/
 # A bare-list --from-video also works (shell-expanded glob form).
 zmbc-encoder encode --from-video a.avi b.avi c.avi -o outdir/ --no-concat  # → outdir/a.zmbc + outdir/b.zmbc + outdir/c.zmbc
 zmbc-encoder encode --from-video ./*.avi -o outdir/ --no-concat            # shell-expanded glob, one .zmbc per .avi
+#
+# When the run produces several independent outputs (--no-concat with N
+# inputs, or auto mode with N detected units), a batch progress bar
+# `[1/N] name` is shown above each file's spinner (hidden when not a
+# tty). `scripts/zmbc-encode.sh` mirrors this with its own batch bar
+# (--no-progress disables it).
 
 # Auto-detection: a prefix_NNN sequence is concatenated by default
 zmbc-encoder encode --from-video astral_001.avi astral_002.avi astral_003.avi -o outdir/
@@ -208,6 +222,7 @@ These flags work with all three input modes (`--from-video`,
 | `--no-audio` | _(off)_ | Suppress audio extraction (`--from-video`) |
 | `--external-audio <FILE>` | _(off)_ | Replace audio track (`--from-video`) |
 | `--force-pal8` | _(off)_ | Force 8-bit palettised encode (`--from-video`) |
+| `--force-rgb888` | _(off)_ | Force 24-bit RGB888 for the whole encode — every frame is converted on the ffmpeg pipe (native ZMBV sources fall back to ffmpeg for the conversion), the header declares RGB888, and per-GOP PAL8 auto-detection is disabled. Size impact vs source format: see `FORCE_RGB888.md` (`--from-video`) |
 | `--force-integer-zoom` | _(off)_ | Force integer-zoom PAR detection (`--from-video`) |
 | `--loose-concat` | _(off)_ | Allow mismatched concat inputs (`--from-video`) |
 | `--multi-res` | _(off)_ | Preserve per-input resolution in concat (`--from-video`) |

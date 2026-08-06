@@ -12,6 +12,7 @@ mod estimate;
 mod ffmpeg;
 mod footer_tracker;
 mod info;
+mod native_avi;
 mod pack;
 mod report;
 mod streaming;
@@ -124,6 +125,7 @@ fn main() {
             keyframe_interval,
             pixel_format,
             force_pal8,
+            force_rgb888,
             zstd_level,
             zlib_level,
             audio_codec,
@@ -160,6 +162,7 @@ fn main() {
             no_footer_index,
             keyframe_interval,
             force_pal8,
+            force_rgb888,
             zstd_level,
             zlib_level,
             &audio_codec,

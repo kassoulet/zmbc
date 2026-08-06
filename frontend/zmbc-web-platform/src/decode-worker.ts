@@ -9,6 +9,7 @@
  *     { id, type: "loadStreaming",       headerBytes: Uint8Array, indexEntries: FooterIndexEntry[] }
  *     { id, type: "decodeFrame",         index: number }
  *     { id, type: "decodeFrameBlock",    blockBytes: ArrayBuffer }   ← transferred
+ *     { id, type: "decodeGopAudioOnly",  blockBytes: ArrayBuffer, gopStartFrame } ← transferred
  *     { id, type: "resetState",          headerBytes: Uint8Array, indexEntries: FooterIndexEntry[] }
  *
  *   Worker → Main:
@@ -17,6 +18,7 @@
  *     { id, type: "streamingLoaded" }
  *     { id, type: "frameDecoded",        pixels: Uint8Array, lastAudio, lastAudioPcm, lastAudioSampleRate, lastAudioChannels, lastAudioStartFrame, lastGopWidth, lastGopHeight }
  *     { id, type: "blockDecoded",        allPixels: Uint8Array, lastAudio, lastAudioPcm, lastAudioSampleRate, lastAudioChannels, lastAudioStartFrame, lastGopWidth, lastGopHeight }
+ *     { id, type: "gopAudioDecoded",    pcm, sampleRate, channels, startFrame }
  *     { id, type: "stateReset" }
  *     { id, type: "error",              message }
  *
@@ -137,6 +139,30 @@ self.onmessage = async (e: MessageEvent) => {
             lastGopHeight: stateful.last_gop_height,
           } as any,
           transfers2 as any,
+        );
+        break;
+      }
+
+      // ── Audio-only pre-decode (OPUS.md F6) ──────────────────────────
+      //
+      // Decodes a GOP's audio without touching its video or the decoder's
+      // streaming state, so audio can be prefetched even when the decoded-pixel
+      // ceiling has disabled the full pre-decode.
+      case "decodeGopAudioOnly": {
+        const blockBytes = new Uint8Array(data.blockBytes);
+        const res = stateful.decode_gop_audio_only(blockBytes, data.gopStartFrame);
+        const pcm: Uint8Array | null = res ? res.pcm : null;
+        const copy = pcm && pcm.length > 0 ? pcm.slice(0) : null;
+        self.postMessage(
+          {
+            id,
+            type: "gopAudioDecoded",
+            pcm: copy,
+            sampleRate: res ? res.sampleRate : 0,
+            channels: res ? res.channels : 0,
+            startFrame: data.gopStartFrame,
+          } as any,
+          (copy ? [copy.buffer] : []) as any,
         );
         break;
       }

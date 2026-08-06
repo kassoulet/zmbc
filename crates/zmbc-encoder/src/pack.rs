@@ -138,8 +138,8 @@ fn rgba_to_native(rgba: &[u8], pf: PixelFormat) -> Result<Vec<u8>, String> {
 }
 
 use crate::audio::{
-    probe_flac_streaminfo, splice_gop_atomic_audio, AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS,
-    AUDIO_SAMPLE_RATE, OPUS_SAMPLE_RATE,
+    probe_flac_streaminfo, splice_gop_atomic_audio, OpusGopTiming, AUDIO_BITS_PER_SAMPLE,
+    AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, OPUS_SAMPLE_RATE,
 };
 use crate::audio_codec_has_audio;
 use crate::build_header;
@@ -177,6 +177,7 @@ pub(crate) fn run_encode_dispatch(
     no_footer_index: bool,
     keyframe_interval: usize,
     force_pal8: bool,
+    force_rgb888: bool,
     zstd_level: i32,
     zlib_level: i32,
     audio_codec_name: &str,
@@ -219,6 +220,7 @@ pub(crate) fn run_encode_dispatch(
             emit_footer,
             keyframe_interval,
             force_pal8,
+            force_rgb888,
             force_integer_zoom,
             zstd_level,
             zlib_level,
@@ -352,6 +354,53 @@ pub(crate) enum ConcatMode {
     NoConcat,
 }
 
+/// Batch progress bar shown above the per-file encode bars when the
+/// `encode` subcommand processes several independent outputs in one run
+/// (`--no-concat` with N inputs, or auto mode with N detected units).
+///
+/// A [`indicatif::MultiProgress`] hosts the batch bar and adopts each
+/// file's own spinner (created in `streaming.rs`), so every bar draws
+/// cooperatively on the same terminal instead of fighting over the
+/// cursor line. Bars are hidden automatically when the terminal is not
+/// a tty, keeping piped/non-interactive output clean.
+pub(crate) struct BatchProgress {
+    /// Multi-line host — each file's spinner is added to this so the
+    /// batch bar stays on its own row.
+    pub(crate) mp: indicatif::MultiProgress,
+    bar: indicatif::ProgressBar,
+}
+
+impl BatchProgress {
+    pub(crate) fn new(total: usize) -> Self {
+        let mp = indicatif::MultiProgress::new();
+        let bar = mp.add(indicatif::ProgressBar::new(total as u64));
+        bar.set_style(
+            ProgressStyle::default_bar()
+                .template("[{elapsed_precise}] {bar:28.cyan/blue} [{pos}/{len}] {msg}")
+                .expect("invalid indicatif template")
+                .progress_chars("##-"),
+        );
+        Self { mp, bar }
+    }
+
+    /// Announce the output file currently being encoded (`index` 0-based).
+    pub(crate) fn start_file(&self, index: usize, name: &str) {
+        let total = self.bar.length().unwrap_or(0);
+        self.bar
+            .set_message(format!("{}/{} {name}", index + 1, total));
+    }
+
+    pub(crate) fn finish_file(&self) {
+        self.bar.inc(1);
+    }
+
+    /// Clear the batch bar and wipe the shared multi-bar display.
+    pub(crate) fn finish(&self) {
+        self.bar.finish_and_clear();
+        let _ = self.mp.clear();
+    }
+}
+
 /// Route a `--from-video` encode by [`ConcatMode`].
 #[allow(clippy::too_many_arguments)]
 fn run_encode_from_video_dispatch(
@@ -364,6 +413,7 @@ fn run_encode_from_video_dispatch(
     emit_footer: bool,
     keyframe_interval: usize,
     force_pal8: bool,
+    force_rgb888: bool,
     force_integer_zoom: bool,
     zstd_level: i32,
     zlib_level: i32,
@@ -404,6 +454,7 @@ fn run_encode_from_video_dispatch(
             emit_footer,
             keyframe_interval,
             force_pal8,
+            force_rgb888,
             force_integer_zoom,
             zstd_level,
             zlib_level,
@@ -444,6 +495,7 @@ fn run_encode_from_video_dispatch(
                 emit_footer,
                 keyframe_interval,
                 force_pal8,
+                force_rgb888,
                 force_integer_zoom,
                 zstd_level,
                 zlib_level,
@@ -459,6 +511,7 @@ fn run_encode_from_video_dispatch(
                 per_gop_variants, // explicit --concat uses per-GOP variants too
                 per_gop_pal8_detect,
                 meta_pairs,
+                None, // single output — no batch bar
             )
         }
         ConcatMode::Auto => {
@@ -494,6 +547,7 @@ fn run_encode_from_video_dispatch(
                     emit_footer,
                     keyframe_interval,
                     force_pal8,
+                    force_rgb888,
                     force_integer_zoom,
                     zstd_level,
                     zlib_level,
@@ -509,6 +563,7 @@ fn run_encode_from_video_dispatch(
                     per_gop_variants,
                     per_gop_pal8_detect,
                     meta_pairs,
+                    None, // single output — no batch bar
                 )
             } else {
                 // Multiple independent units: one <dir>/<stem>.zmbc per
@@ -522,6 +577,7 @@ fn run_encode_from_video_dispatch(
                     emit_footer,
                     keyframe_interval,
                     force_pal8,
+                    force_rgb888,
                     force_integer_zoom,
                     zstd_level,
                     zlib_level,
@@ -562,6 +618,7 @@ fn run_encode_no_concat(
     emit_footer: bool,
     keyframe_interval: usize,
     force_pal8: bool,
+    force_rgb888: bool,
     force_integer_zoom: bool,
     zstd_level: i32,
     zlib_level: i32,
@@ -614,13 +671,24 @@ fn run_encode_no_concat(
         );
     }
 
-    for input in from_video {
+    // Batch progress bar above the per-file spinners (hidden for a
+    // single input — one bar is enough then).
+    let batch = (from_video.len() > 1).then(|| BatchProgress::new(from_video.len()));
+
+    for (i, input) in from_video.iter().enumerate() {
         let single: &[String] = std::slice::from_ref(input);
         let out_path =
             resolve_output_path(output, single, None, None).map_err(|e| format!("{input}: {e}"))?;
         let report = report_path.map(|_| derive_report_path(&out_path));
         let thumbgrid = thumbgrid_path.map(|_| derive_thumbgrid_path(&out_path));
-        streaming::run_encode_from_video(
+        if let Some(b) = &batch {
+            let name = Path::new(input)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(input);
+            b.start_file(i, name);
+        }
+        let res = streaming::run_encode_from_video(
             single,
             external_audio,
             &out_path,
@@ -629,6 +697,7 @@ fn run_encode_no_concat(
             emit_footer,
             keyframe_interval,
             force_pal8,
+            force_rgb888,
             force_integer_zoom,
             zstd_level,
             zlib_level,
@@ -644,8 +713,27 @@ fn run_encode_no_concat(
             false, // per_gop_variants: single-input encodes have one format
             per_gop_pal8_detect,
             meta_pairs,
-        )
-        .map_err(|e| format!("{input}: {e}"))?;
+            batch.as_ref(),
+        );
+        match res {
+            Ok(()) => {
+                if let Some(b) = &batch {
+                    b.finish_file();
+                }
+            }
+            Err(e) => {
+                // Don't leave a stale batch bar on the terminal when a
+                // unit aborts the batch (streaming.rs already cleared
+                // its own spinner).
+                if let Some(b) = &batch {
+                    b.finish();
+                }
+                return Err(format!("{input}: {e}"));
+            }
+        }
+    }
+    if let Some(b) = &batch {
+        b.finish();
     }
     Ok(())
 }
@@ -663,6 +751,7 @@ fn run_encode_auto_groups(
     emit_footer: bool,
     keyframe_interval: usize,
     force_pal8: bool,
+    force_rgb888: bool,
     force_integer_zoom: bool,
     zstd_level: i32,
     zlib_level: i32,
@@ -714,13 +803,20 @@ fn run_encode_auto_groups(
         );
     }
 
-    for unit in groups {
+    // Batch progress bar above the per-file spinners (only when the
+    // auto-detection produced more than one output unit).
+    let batch = (groups.len() > 1).then(|| BatchProgress::new(groups.len()));
+
+    for (i, unit) in groups.iter().enumerate() {
         let stem = unit_output_stem(unit);
         let out_path =
             resolve_output_path_with_stem(output, &stem).map_err(|e| format!("{stem}: {e}"))?;
         let report = report_path.map(|_| derive_report_path(&out_path));
         let thumbgrid = thumbgrid_path.map(|_| derive_thumbgrid_path(&out_path));
-        streaming::run_encode_from_video(
+        if let Some(b) = &batch {
+            b.start_file(i, &stem);
+        }
+        let res = streaming::run_encode_from_video(
             unit,
             external_audio,
             &out_path,
@@ -729,6 +825,7 @@ fn run_encode_auto_groups(
             emit_footer,
             keyframe_interval,
             force_pal8,
+            force_rgb888,
             force_integer_zoom,
             zstd_level,
             zlib_level,
@@ -744,8 +841,27 @@ fn run_encode_auto_groups(
             per_gop_variants,
             per_gop_pal8_detect,
             meta_pairs,
-        )
-        .map_err(|e| format!("{}: {e}", unit.first().map(String::as_str).unwrap_or("?")))?;
+            batch.as_ref(),
+        );
+        match res {
+            Ok(()) => {
+                if let Some(b) = &batch {
+                    b.finish_file();
+                }
+            }
+            Err(e) => {
+                if let Some(b) = &batch {
+                    b.finish();
+                }
+                return Err(format!(
+                    "{}: {e}",
+                    unit.first().map(String::as_str).unwrap_or("?")
+                ));
+            }
+        }
+    }
+    if let Some(b) = &batch {
+        b.finish();
     }
     Ok(())
 }
@@ -1334,13 +1450,20 @@ fn run_encode_from_zmbc(
                                 .take(sample_count * src_channels as usize)
                                 .flat_map(|&s| (s as i16).to_le_bytes())
                                 .collect();
-                            let flac = crate::audio::encode_pcm_to_flac(
-                                &pcm_bytes,
-                                src_sample_rate,
-                                src_channels,
-                            )
-                            .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
-                            audio_slices.push(flac);
+                            // §opus-slices: an Opus target keeps raw s16le
+                            // PCM slices (the splice encodes them directly —
+                            // no FLAC intermediate round trip).
+                            if audio_codec == AudioCodec::Opus {
+                                audio_slices.push(pcm_bytes);
+                            } else {
+                                let flac = crate::audio::encode_pcm_to_flac(
+                                    &pcm_bytes,
+                                    src_sample_rate,
+                                    src_channels,
+                                )
+                                .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
+                                audio_slices.push(flac);
+                            }
                         } else {
                             audio_slices.push(Vec::new());
                         }
@@ -1383,13 +1506,19 @@ fn run_encode_from_zmbc(
                         }
                         let pcm_bytes: Vec<u8> =
                             frame.iter().flat_map(|&s| s.to_le_bytes()).collect();
-                        let flac = crate::audio::encode_pcm_to_flac(
-                            &pcm_bytes,
-                            src_sample_rate,
-                            src_channels,
-                        )
-                        .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
-                        audio_slices.push(flac);
+                        // §opus-slices: an Opus target keeps raw s16le PCM
+                        // slices (no FLAC intermediate round trip).
+                        if audio_codec == AudioCodec::Opus {
+                            audio_slices.push(pcm_bytes);
+                        } else {
+                            let flac = crate::audio::encode_pcm_to_flac(
+                                &pcm_bytes,
+                                src_sample_rate,
+                                src_channels,
+                            )
+                            .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
+                            audio_slices.push(flac);
+                        }
                     }
                 }
                 other => {
@@ -1493,10 +1622,15 @@ fn decode_opus_gop_frames(
             ));
         }
     };
-    if op.packet_lens.len() != frame_count as usize {
+    // Packets are a fixed 20 ms each (§6.35), independent of the video
+    // `frame_count` — validate against the declared audio sample count
+    // instead (the core parser already enforces this same bound at read
+    // time, so this is a cheap defense in depth).
+    if op.packet_lens.len() != GopOpusPackets::packets_for_samples(op.gop_audio_samples as usize) {
         return Err(format!(
-            "raw Opus packet table length {} != frame count {frame_count}",
-            op.packet_lens.len()
+            "raw Opus packet table length {} != packet count for {} audio samples",
+            op.packet_lens.len(),
+            op.gop_audio_samples
         ));
     }
 
@@ -1793,7 +1927,7 @@ fn write_zmbc_reencode(
     header
         .write(std::io::Cursor::new(&mut header_seed[..]))
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
-    let mut footer = FooterIndexTracker::new(header_seed, emit_footer);
+    let mut footer = FooterIndexTracker::new(header_seed, emit_footer, output_path);
     // §E.7: reserve the ZIDX chunk. Worst case = one 1-frame GOP per frame;
     // the actual count is ceil(total/interval) but reservation only needs to
     // be an upper bound.
@@ -1808,11 +1942,16 @@ fn write_zmbc_reencode(
     let encode_start = Instant::now();
     let total_frames = raw_frames.len();
 
-    type GopChunk = (Vec<Vec<u8>>, Vec<Vec<u8>>, usize);
+    // (frames, audio slices, frame_count, absolute start frame). The start
+    // frame is carried so each GOP can seed the Opus resampler's phase from
+    // its own position — the worker pool below has no sequential thread to
+    // carry a resampler along, so the phase must be derivable per GOP.
+    type GopChunk = (Vec<Vec<u8>>, Vec<Vec<u8>>, usize, usize);
     let mut abs_frame: usize = 0;
     let gop_chunks: Vec<GopChunk> = raw_frames
         .chunks(interval)
         .map(|chunk_frames| {
+            let gop_start_frame = abs_frame;
             let frame_count = chunk_frames.len();
             let frame_refs: Vec<Vec<u8>> = chunk_frames.to_vec();
             let chunk_audio: Vec<Vec<u8>> = {
@@ -1822,7 +1961,7 @@ fn write_zmbc_reencode(
                 chunk.resize(frame_count, Vec::new());
                 chunk
             };
-            let chunk = (frame_refs, chunk_audio, frame_count);
+            let chunk = (frame_refs, chunk_audio, frame_count, gop_start_frame);
             abs_frame += frame_count;
             chunk
         })
@@ -1849,11 +1988,11 @@ fn write_zmbc_reencode(
                 break;
             }
 
-            type WorkerChunk = (usize, Vec<Vec<u8>>, Vec<Vec<u8>>, usize);
+            type WorkerChunk = (usize, Vec<Vec<u8>>, Vec<Vec<u8>>, usize, usize);
             let worker_chunks: Vec<WorkerChunk> = (start..end)
                 .map(|i| {
-                    let (ref r, ref a, fc) = gop_chunks[i];
-                    (i, r.clone(), a.clone(), fc)
+                    let (ref r, ref a, fc, sf) = gop_chunks[i];
+                    (i, r.clone(), a.clone(), fc, sf)
                 })
                 .collect();
 
@@ -1867,7 +2006,9 @@ fn write_zmbc_reencode(
                 enc.set_zlib_level(w_zlib);
 
                 let mut blocks = Vec::with_capacity(worker_chunks.len());
-                for (gop_idx, frame_data, audio_data, frame_count) in &worker_chunks {
+                for (gop_idx, frame_data, audio_data, frame_count, gop_start_frame) in
+                    &worker_chunks
+                {
                     let frame_refs: Vec<&[u8]> = frame_data.iter().map(|v| v.as_slice()).collect();
 
                     let video_stream = enc
@@ -1875,6 +2016,28 @@ fn write_zmbc_reencode(
                         .map_err(|e| format!("GOP {gop_idx}: encode_gop_atomic_video: {e}"))?;
 
                     let (audio_stream, opus_packets) = if has_audio {
+                        // Source-rate samples preceding this GOP: seeds the Opus
+                        // resampler so a GOP encoded on any worker matches a
+                        // single file-spanning pass.
+                        let opus_timing = OpusGopTiming {
+                            source_frames_before: cumulative_samples(
+                                *gop_start_frame,
+                                framerate,
+                                audio_sample_rate,
+                            ) as u64,
+                            // R.8 span of this GOP's frames at 48 kHz — the
+                            // slot the player will schedule for it.
+                            target_samples: cumulative_samples(
+                                *gop_start_frame + *frame_count,
+                                framerate,
+                                OPUS_SAMPLE_RATE,
+                            )
+                            .saturating_sub(cumulative_samples(
+                                *gop_start_frame,
+                                framerate,
+                                OPUS_SAMPLE_RATE,
+                            )),
+                        };
                         splice_gop_atomic_audio(
                             audio_data,
                             audio_sample_rate,
@@ -1882,6 +2045,7 @@ fn write_zmbc_reencode(
                             AUDIO_BITS_PER_SAMPLE,
                             audio_codec,
                             opus_bitrate,
+                            opus_timing,
                         )
                         .map_err(|e| format!("GOP {gop_idx}: splice_gop_atomic_audio: {e}"))?
                     } else {
@@ -2149,6 +2313,7 @@ mod tests {
             0,
             false,
             false,
+            false,
             19,
             6,
             AudioCodec::None,
@@ -2182,6 +2347,7 @@ mod tests {
             false,
             true,
             0,
+            false,
             false,
             false,
             19,
@@ -2218,6 +2384,7 @@ mod tests {
             0,
             false,
             false,
+            false,
             19,
             6,
             AudioCodec::None,
@@ -2251,6 +2418,7 @@ mod tests {
             false,
             true,
             0,
+            false,
             false,
             false,
             19,

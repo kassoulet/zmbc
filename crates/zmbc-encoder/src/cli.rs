@@ -171,6 +171,21 @@ pub(crate) enum Commands {
         #[arg(long, conflicts_with_all = ["input", "pixel_format"], requires = "from_video")]
         force_pal8: bool,
 
+        /// Force the RGB888 (24-bit) pixel format for the whole encode,
+        /// regardless of the source's native format. Every frame is
+        /// converted to 24-bit RGB on the ffmpeg pipe (pal8 / rgb565 /
+        /// bgr0 sources included), the header declares RGB888, and the
+        /// per-GOP PAL8 auto-detection is disabled so no GOP is
+        /// re-palettised behind the flag's back. Useful for comparing
+        /// compressed sizes across pixel formats (see FORCE_RGB888.md).
+        /// Implies `--from-video`.
+        #[arg(
+            long,
+            conflicts_with_all = ["input", "pixel_format", "force_pal8"],
+            requires = "from_video"
+        )]
+        force_rgb888: bool,
+
         /// Compression mode: `zstd` (default) or `zlib`.
         /// zstd is recommended — ~25% smaller output at level 19 and
         /// supports wasm. Use `zlib` only when you need maximum

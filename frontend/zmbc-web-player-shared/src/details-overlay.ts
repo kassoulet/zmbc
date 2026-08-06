@@ -7,9 +7,62 @@
  * players by accepting all required data as a plain object.
  */
 
+import type { AudioTimelineDiagnostics } from "./audio";
 import type { HeaderInfo } from "./decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel, aspectRatioLabel } from "./format-helpers";
 import { escapeHtml } from "./dom";
+
+/** Rows attributing audio gaps, appended to the Cache section.
+ *
+ * Only rendered when there is something to say — a healthy timeline adds no
+ * rows, so the overlay stays as short as it is today during normal playback.
+ * Each row maps to one cause in OPUS.md:
+ *  - **A/V rate** — buffers are being resampled (context rate ≠ PCM rate).
+ *  - **Late** / **Epoch drift** — GOPs arriving after their slot; the audio
+ *    clock has been slid forward and the video must follow it.
+ *  - **Residual** — decoded GOP lengths do not tile the media timeline.
+ *  - **Dropped** — GOPs refused as duplicates or as wholly past.
+ */
+export function audioTimelineRows(
+  d: AudioTimelineDiagnostics | undefined,
+  audioOnly?: number,
+): string {
+  if (!d) return "";
+  const rows: string[] = [];
+  const warn = (s: string) => `<span style="color:#ddaa44">${s}</span>`;
+  const row = (label: string, value: string) =>
+    `      <div class="details-row">\n` +
+    `        <span class="details-label">${label}</span>\n` +
+    `        <span class="details-value">${value}</span>\n` +
+    `      </div>\n`;
+
+  if (d.rateMismatch && d.ctxSampleRate !== null && d.bufferSampleRate !== null) {
+    rows.push(row("A/V rate", warn(`${d.bufferSampleRate} → ${d.ctxSampleRate} Hz`)));
+  }
+  if (d.lastLateBy > 0) {
+    rows.push(row("Audio late", warn(`${(d.lastLateBy * 1000).toFixed(0)} ms`)));
+  }
+  if (d.epochShiftTotal > 0) {
+    rows.push(row("Epoch drift", warn(`${(d.epochShiftTotal * 1000).toFixed(0)} ms`)));
+  }
+  if (d.worstBoundaryResidual > 0) {
+    rows.push(row("Residual", warn(`${(d.worstBoundaryResidual * 1000).toFixed(1)} ms`)));
+  }
+  if (audioOnly !== undefined && audioOnly > 0) {
+    // Not a warning: this is the F6 fix doing its job above the pixel ceiling.
+    rows.push(row("Audio prefetch", `${audioOnly} solo`));
+  }
+  const drops = d.duplicateDrops + d.pastDrops + d.anchorPastEndDrops;
+  if (drops > 0) {
+    rows.push(
+      row(
+        "GOPs dropped",
+        `${d.duplicateDrops} dup / ${warn(String(d.pastDrops))} past / ${d.anchorPastEndDrops} anchor`,
+      ),
+    );
+  }
+  return rows.join("");
+}
 
 /** All the data needed to render the details overlay HTML. */
 export interface DetailsOverlayData {
@@ -38,6 +91,10 @@ export interface DetailsOverlayData {
   cachedAudioDuration: number;
   audioContextState: AudioContextState | null;
   audioSourceActive: boolean;
+  /** Timeline health from `AudioPlayer.timelineDiagnostics`. Omitted by
+   *  callers that have no AudioPlayer (thumbnail/browse views). Used to
+   *  attribute audio gaps — see OPUS.md for the decision tree. */
+  audioTimeline?: AudioTimelineDiagnostics;
   /** Number of GOP blocks cached in raw-byte buffer. */
   gopCacheSize: number;
   /** Total bytes of compressed GOP data in buffer. */
@@ -51,6 +108,9 @@ export interface DetailsOverlayData {
   bgDecodesLaunched: number;
   /** Pre-decode requests suppressed by the dedup guard / byte ceiling. */
   bgDecodesSkipped: number;
+  /** Audio-only pre-decodes that landed because the pixel ceiling had disabled
+   *  the full pre-decode (OPUS.md F6). Optional so non-player callers can omit it. */
+  audioOnlyPreDecodes?: number;
   /** Total GOP blocks decoded (sync + background) since load. */
   totalDecodedBlocks: number;
   /** Estimated network bandwidth (KB/s) from recent fetches. */
@@ -233,7 +293,7 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
         <span class="details-label">Audio src</span>
         <span class="details-value">${srcState}</span>
       </div>
-    </div>
+${audioTimelineRows(data.audioTimeline, data.audioOnlyPreDecodes)}    </div>
     <div class="details-section">
       <div class="details-section-title">Performance Plot</div>
       <canvas id="perf-plot-canvas" class="perf-plot-canvas" width="280" height="100"></canvas>

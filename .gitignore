@@ -62,3 +62,5 @@ zmbc-inspect/inspect_test*.html
 backend/zmbc-encode-farm/data/logs/
 backend/zmbc-encode-farm/data/outputs/
 backend/zmbc-encode-farm/data/report.json
+# Local-only farm config (README: cp config.yaml)
+backend/zmbc-encode-farm/config.local.yaml
