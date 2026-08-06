@@ -150,12 +150,13 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
 // ── Thumbgrid card display ─────────────────────────────────────────────
 //
 // The manifest `thumbnail` points at a server-generated thumbgrid AVIF
-// (a contact sheet with one cell per GOP keyframe) plus a companion
-// `<thumb>.layout.json` describing the grid (cols/rows/cell dims + per-cell
-// GOP frame counts). Instead of showing the whole sheet squished into the
-// card, we display a SINGLE cell — the configured `thumbnail_keyframe` from
-// the `.meta.json` sidecar, or the first cell — and scrub through cells
-// with the horizontal mouse position (mirroring the watch scrubber).
+// (a contact sheet with one cell per GOP keyframe; fixed geometry —
+// 8 columns × N rows of 160×120 cells, no layout.json sidecar; the cell
+// count = the source's `gopCount` from the manifest). Instead of showing
+// the whole sheet squished into the card, we display a SINGLE cell — the
+// configured `thumbnail_keyframe` from the `.meta.json` sidecar, or the
+// first cell — and scrub through cells with the horizontal mouse position
+// (mirroring the watch scrubber).
 //
 // Layout parsing + frame→cell mapping live in the shared
 // `zmbc-web-player-shared/thumbnail-grid` module (`loadServerThumbgrid` +
@@ -166,13 +167,20 @@ async function loadThumbnail(url: string, imgEl: HTMLImageElement): Promise<Zmbc
 const _thumbgridCache = new Map<string, Promise<ThumbnailGrid | null>>();
 
 /**
- * Fetch + parse the thumbgrid for a thumbnail URL (memoized per URL).
- * Returns null when the thumbnail is not a thumbgrid (no layout sidecar).
+ * Fetch + size the thumbgrid for a thumbnail URL (memoized per URL).
+ * Returns null when the thumbnail is not a thumbgrid (no grid file, or
+ * the entry carries no `gopCount` to size the fixed 8-col geometry).
  */
-async function loadThumbgrid(thumbUrl: string): Promise<ThumbnailGrid | null> {
+async function loadThumbgrid(
+  thumbUrl: string,
+  entry: ManifestEntry,
+): Promise<ThumbnailGrid | null> {
   let cached = _thumbgridCache.get(thumbUrl);
   if (!cached) {
-    cached = loadServerThumbgrid(thumbUrl);
+    cached = loadServerThumbgrid(thumbUrl, {
+      gopCount: entry.gopCount,
+      frameCount: entry.frameCount,
+    });
     _thumbgridCache.set(thumbUrl, cached);
   }
   return cached;
@@ -201,7 +209,7 @@ async function setupThumbgridCard(
   thumbUrl: string,
   entry: ManifestEntry,
 ): Promise<void> {
-  const grid = await loadThumbgrid(thumbUrl);
+  const grid = await loadThumbgrid(thumbUrl, entry);
   if (!grid || grid.thumbCount < 1) return; // keep whole-image fallback
 
   // Background must repeat off — the sheet is sized to a multi-cell % and

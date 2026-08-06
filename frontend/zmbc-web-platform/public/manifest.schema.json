@@ -70,6 +70,11 @@
             "minimum": 0,
             "description": "Total number of frames."
           },
+          "gopCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of GOPs in the file — equals the number of cells in the fixed 8-column thumbgrid (its `thumbnail`)."
+          },
           "framerateNum": {
             "type": "integer",
             "minimum": 1,

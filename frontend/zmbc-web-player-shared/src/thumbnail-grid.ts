@@ -5,11 +5,14 @@
  * Two grid kinds are supported:
  *
  * 1. **Server-generated grids** ([`loadServerThumbgrid`]) — an AVIF contact
- *    sheet with one cell per GOP keyframe plus a `<thumb>.layout.json`
- *    sidecar (produced by `zmbc-inspect thumbgrid` / the encoder, served
- *    next to the `.zmbc`). Consumers clip cells with pure CSS — **no video
- *    decode at all**. This is the preferred source (the watch scrubber
- *    uses it exclusively).
+ *    sheet with **one cell per GOP keyframe**, fixed geometry: **8
+ *    columns × N rows of 160×120 cells, every GOP rendered — no
+ *    `layout.json` sidecar** (produced by `zmbc-inspect thumbgrid` / the
+ *    encoder, served next to the `.zmbc`). Consumers clip cells with pure
+ *    CSS — **no video decode at all**. The cell count comes from the
+ *    `.zmbc` header's `gop_count` (carried in the catalog manifest as
+ *    `gopCount`, or read from the loaded decoder); this is the preferred
+ *    source (the watch scrubber uses it exclusively).
  * 2. **In-browser generated grids** ([`generateThumbnailGrid`]) — a
  *    dedicated decoder decodes ~50 frames, packs them into a canvas and
  *    exports AVIF. Kept for local files / fallback consumers.
@@ -17,8 +20,8 @@
  * Either way, scrubber hovers become a cheap CSS `background-position`
  * lookup instead of a per-hover WASM decode (+ range request).
  *
- * Grid layout: 5 columns × N rows, each cell 160×120.
- * Grid size:    800 × (N · 120) pixels.
+ * Grid layout: 8 columns × N rows, each cell 160×120.
+ * Grid size:    1280 × (N · 120) pixels.
  */
 
 import { Decoder } from "./decoder";
@@ -27,8 +30,9 @@ import { TIMEOUT_CATALOG } from "./timeouts";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
-/** Number of columns in the thumbnail grid. */
-const GRID_COLS = 5;
+/** Number of columns in the thumbnail grid (fixed — server-generated
+ *  grids always use 8 columns). */
+const GRID_COLS = 8;
 /** Width of each thumbnail cell (px). */
 const CELL_W = 160;
 /** Height of each thumbnail cell (px). */
@@ -66,69 +70,98 @@ export interface ThumbnailGrid {
 
 // ── Server-generated grid loader ───────────────────────────────────────
 
+/** Optional metadata for a server-generated grid. */
+export interface ServerThumbgridOptions {
+  /** Number of GOPs in the source — the grid has exactly this many cells
+   *  (the `.zmbc` header's `gop_count`; carried in the catalog manifest as
+   *  `gopCount` or read from the loaded decoder). Required — without it
+   *  the fixed-geometry grid cannot be sized. */
+  gopCount?: number;
+  /** Total frame count of the source (manifest `frameCount` / decoder
+   *  `frameCount`) — lets `getGridCell` map a frame to its containing
+   *  cell by distributing frames across the GOPs. */
+  frameCount?: number;
+  /** Optional per-GOP frame counts (e.g. straight from the decoder's
+   *  ZIDX index) — the most faithful frame→cell mapping. When absent,
+   *  `frameCount` is distributed evenly across the GOPs. */
+  gopFrameCounts?: number[];
+}
+
 /**
- * Load a server-generated thumbgrid: an AVIF contact sheet (one cell per
- * GOP keyframe) plus a companion `<thumb>.layout.json` describing the grid
- * (cols/rows/cell dims + per-cell GOP frame counts).
+ * Load a server-generated thumbgrid: an AVIF contact sheet with one cell
+ * per GOP keyframe. The geometry is fixed — **8 columns × N rows of
+ * 160×120 cells** — and the cell count equals the source's GOP count
+ * (passed in via {@link ServerThumbgridOptions}); there is **no
+ * `layout.json` sidecar** to fetch.
  *
  * Returns a {@link ThumbnailGrid} whose `dataUrl` is the remote AVIF URL
  * (used directly as a CSS background — no video decode, no data-URL
- * conversion). Returns `null` when the layout sidecar is missing,
- * unparseable, or lists no cells.
+ * conversion). Returns `null` when the grid file is missing or the GOP
+ * count is unknown (callers then fall back to label-only previews).
  */
-export async function loadServerThumbgrid(avifUrl: string): Promise<ThumbnailGrid | null> {
-  const layoutUrl = `${avifUrl}.layout.json`;
-  let resp: Response;
+export async function loadServerThumbgrid(
+  avifUrl: string,
+  opts?: ServerThumbgridOptions,
+): Promise<ThumbnailGrid | null> {
+  const gopCount = opts?.gopCount ?? 0;
+  if (gopCount < 1) return null;
+
+  // Probe that the grid actually exists (a missing/404 grid must fall
+  // back to label-only previews, exactly like the old layout.json fetch).
   try {
-    resp = await fetch(layoutUrl, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
+    const resp = await fetch(avifUrl, {
+      method: "HEAD",
+      signal: AbortSignal.timeout(TIMEOUT_CATALOG),
+    });
     if (!resp.ok) return null;
   } catch {
     return null;
   }
 
-  let raw: {
-    cols?: number;
-    rows?: number;
-    cell_width?: number;
-    cell_height?: number;
-    cells?: { gop_index?: number; frame_count?: number; col?: number; row?: number }[];
-  };
-  try {
-    raw = (await resp.json()) as typeof raw;
-  } catch {
-    return null;
-  }
-  const cellsRaw = raw.cells ?? [];
-  if (!Array.isArray(cellsRaw) || cellsRaw.length === 0) return null;
+  const cols = GRID_COLS;
+  const rows = Math.ceil(gopCount / cols);
+  const totalFrames = opts?.frameCount ?? 0;
 
-  const cols = raw.cols ?? 5;
-  const rows = raw.rows ?? Math.ceil(cellsRaw.length / cols);
-  const cellW = raw.cell_width ?? 160;
-  const cellH = raw.cell_height ?? 120;
-
-  // Cells are listed in GOP order (gop_index) — accumulate frame ranges so
-  // `getGridCell` can map any frame to its containing GOP's cell.
-  const frameIndices: number[] = [];
-  const frameCounts: number[] = [];
-  let frameStart = 0;
-  const sorted = cellsRaw
-    .slice()
-    .sort((a, b) => (a.gop_index ?? 0) - (b.gop_index ?? 0));
-  for (const c of sorted) {
-    const count = c.frame_count ?? 0;
-    frameIndices.push(frameStart);
-    frameCounts.push(count);
-    frameStart += count;
+  // Frame→cell mapping: prefer the caller's per-GOP counts; else
+  // distribute the total frame count evenly across the GOPs (the
+  // containing-cell approximation); else fall back to the nearest-
+  // thumbnail mapping in getGridCell (no frameCounts).
+  let frameCounts: number[] | undefined;
+  let frameIndices: number[] = [];
+  if (opts?.gopFrameCounts && opts.gopFrameCounts.length === gopCount) {
+    frameCounts = opts.gopFrameCounts;
+    let acc = 0;
+    frameIndices = frameCounts.map((c) => {
+      const start = acc;
+      acc += c;
+      return start;
+    });
+  } else if (totalFrames > 0) {
+    const base = Math.floor(totalFrames / gopCount);
+    const rem = totalFrames % gopCount;
+    const counts: number[] = [];
+    let acc = 0;
+    for (let i = 0; i < gopCount; i++) {
+      const c = base + (i < rem ? 1 : 0);
+      counts.push(c);
+      frameIndices.push(acc);
+      acc += c;
+    }
+    frameCounts = counts;
+  } else {
+    // Unknown totals: nominal one-frame cells so the nearest-thumbnail
+    // mapping still works per GOP index.
+    frameIndices = Array.from({ length: gopCount }, (_, i) => i);
   }
 
   return {
     dataUrl: avifUrl,
     cols,
     rows,
-    cellW,
-    cellH,
-    thumbCount: frameIndices.length,
-    frameCount: frameStart,
+    cellW: CELL_W,
+    cellH: CELL_H,
+    thumbCount: gopCount,
+    frameCount: frameCounts ? frameCounts.reduce((a, b) => a + b, 0) : totalFrames || gopCount,
     frameIndices,
     frameCounts,
   };

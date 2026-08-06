@@ -62,8 +62,10 @@ PORT = int(os.environ.get("PORT", "8001"))
 #
 # After validation passes, the relay also renders the per-GOP keyframe
 # thumbnails (`zmbc-inspect thumbgrid`) and stores the AVIF contact
-# sheet + layout.json alongside the `.zmbc` — the canonical server-side
-# grid that moderation email and PDQ screening consume.
+# sheet alongside the `.zmbc` — the canonical server-side grid that
+# moderation email and PDQ screening consume. The grid is
+# always 8 columns × N rows of 160×120 cells (fixed geometry — no
+# layout.json sidecar) and every GOP is rendered (no cap).
 #
 #   ZMBC_INSPECT_BIN  — path to the `zmbc-inspect` binary (default:
 #                       `zmbc-inspect` on PATH).
@@ -74,10 +76,6 @@ PORT = int(os.environ.get("PORT", "8001"))
 #                       enabled). Best-effort: a thumbgrid failure logs
 #                       an error but does NOT reject the (already
 #                       validated) `.zmbc` upload.
-#   THUMBGRID_MAX_GOPS— caps GOP keyframes rendered into one grid so the
-#                       AVIF encode stays bounded on long captures
-#                       (default: 96 ≈ 12 rows @ 8 cols). 0 = all.
-#   THUMBGRID_COLS / THUMBGRID_CELL_W / THUMBGRID_CELL_H — grid shape.
 #   THUMBGRID_TIMEOUT_S — per-file thumbgrid timeout (default: 120s).
 ZMBC_INSPECT_BIN = os.environ.get("ZMBC_INSPECT_BIN", "zmbc-inspect")
 
@@ -111,17 +109,10 @@ VALIDATE_TIMEOUT_S = max(VALIDATE_TIMEOUT_S, 1.0)
 
 GENERATE_THUMBGRID = os.environ.get("GENERATE_THUMBGRID", "1") == "1"
 try:
-    THUMBGRID_MAX_GOPS = int(os.environ.get("THUMBGRID_MAX_GOPS", "96"))
-    THUMBGRID_COLS = int(os.environ.get("THUMBGRID_COLS", "8"))
-    THUMBGRID_CELL_W = int(os.environ.get("THUMBGRID_CELL_W", "160"))
-    THUMBGRID_CELL_H = int(os.environ.get("THUMBGRID_CELL_H", "120"))
     THUMBGRID_TIMEOUT_S = float(os.environ.get("THUMBGRID_TIMEOUT_S", "120"))
 except ValueError:
-    log.warning("thumbgrid env config not numeric — using defaults")
-    THUMBGRID_MAX_GOPS = 96
-    THUMBGRID_COLS = 8
-    THUMBGRID_CELL_W = 160
-    THUMBGRID_CELL_H = 120
+    log.warning("THUMBGRID_TIMEOUT_S=%r is not numeric — using 120",
+                os.environ.get("THUMBGRID_TIMEOUT_S"))
     THUMBGRID_TIMEOUT_S = 120.0
 THUMBGRID_TIMEOUT_S = max(THUMBGRID_TIMEOUT_S, 1.0)
 
@@ -221,12 +212,13 @@ def validate_zmbc(path: str) -> tuple[bool, str]:
         raise HTTPException(status_code=503, detail="upload validator timed out")
 
 
-def generate_thumbgrid(src_path: str) -> tuple[bytes, bytes] | None:
+def generate_thumbgrid(src_path: str) -> bytes | None:
     """Render the per-GOP keyframe grid for the validated temp `.zmbc`.
 
     Runs ``zmbc-inspect thumbgrid`` on the given temp file (reused from
-    validation — the body is never written to disk twice) and returns
-    ``(avif_bytes, layout_json_bytes)``. Best-effort: returns ``None``
+    validation — the body is never written to disk twice) and returns the
+    AVIF grid bytes (8 columns × N rows of 160×120 cells, every GOP
+    rendered — no layout.json sidecar). Best-effort: returns ``None``
     (with a logged error) on any failure — the caller has already
     validated the file, so thumbnails are supplementary and must never
     block the upload.
@@ -237,14 +229,7 @@ def generate_thumbgrid(src_path: str) -> tuple[bytes, bytes] | None:
             prefix="zmbc-thumbgrid-", suffix=".avif", delete=False
         ) as tf:
             out_path = tf.name
-        cmd = [
-            ZMBC_INSPECT_BIN, "thumbgrid", src_path,
-            "--output", out_path,
-            "--max-gops", str(THUMBGRID_MAX_GOPS),
-            "--cols", str(THUMBGRID_COLS),
-            "--cell-w", str(THUMBGRID_CELL_W),
-            "--cell-h", str(THUMBGRID_CELL_H),
-        ]
+        cmd = [ZMBC_INSPECT_BIN, "thumbgrid", src_path, "--output", out_path]
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -258,17 +243,8 @@ def generate_thumbgrid(src_path: str) -> tuple[bytes, bytes] | None:
             return None
 
         avif = open(out_path, "rb").read()
-        layout = open(out_path + ".layout.json", "rb").read()
-        # Report the ACTUAL rendered GOP count from the layout descriptor
-        # (the cap may exceed the file's real GOP count).
-        try:
-            import json as _json
-            rendered = _json.loads(layout.decode("utf-8", "replace")).get("gop_count")
-        except Exception:
-            rendered = None
-        log.info("thumbgrid rendered: %s GOPs → %d-byte AVIF + %d-byte layout",
-                 rendered if rendered is not None else "?", len(avif), len(layout))
-        return avif, layout
+        log.info("thumbgrid rendered → %d-byte AVIF", len(avif))
+        return avif
     except FileNotFoundError:
         log.error("zmbc-inspect binary '%s' not found — skipping thumbgrid",
                   ZMBC_INSPECT_BIN)
@@ -280,12 +256,11 @@ def generate_thumbgrid(src_path: str) -> tuple[bytes, bytes] | None:
         log.error("thumbgrid I/O error: %s — skipping", exc)
         return None
     finally:
-        for p in (src_path, out_path, out_path + ".layout.json" if out_path else None):
-            if p:
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
+        if out_path:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
 
 
 # ── stamp sidecar metadata into the .zmbc META chunk ──────────────
@@ -476,11 +451,16 @@ def parse_zmbc_header_from_bytes(data: bytes) -> dict | None:
     framerate_num, framerate_den, frame_count, flags, dar = struct.unpack_from(
         "<IIIBB", content, 15
     )
+    # u24 gop_count in the 3 bytes right after `dar` (offset 29..32).
+    gop_count = (
+        content[29] | (content[30] << 8) | (content[31] << 16)
+    ) if len(content) >= 32 else 0
 
     return {
         "width": width,
         "height": height,
         "frameCount": frame_count,
+        "gopCount": gop_count,
         "framerateNum": framerate_num,
         "framerateDen": framerate_den,
         "pixelFormat": pixel_format,
@@ -742,18 +722,17 @@ async def upload_file(
         # ── server-side thumbgrid alongside the .zmbc ─────────
         # Best-effort: the .zmbc is already in the bucket; a thumbgrid
         # failure must never fail the upload (logged above/below). Grid
-        # key follows the CLI naming: `<stem>-thumbgrid.avif` + layout.
+        # key follows the CLI naming: `<stem>-thumbgrid.avif` (fixed
+        # 8-col geometry, no layout.json).
         if GENERATE_THUMBGRID and VALIDATE_UPLOADS and is_zmbc:
             # tmp_path is guaranteed set here — the thumbgrid block
             # shares the exact gate (`VALIDATE_UPLOADS and is_zmbc`)
             # that creates it above.
             assert tmp_path is not None
-            result = await asyncio.to_thread(generate_thumbgrid, tmp_path)
-            if result is not None:
-                avif_bytes, layout_bytes = result
+            avif_bytes = await asyncio.to_thread(generate_thumbgrid, tmp_path)
+            if avif_bytes is not None:
                 stem = key[: -len(".zmbc")]
                 thumb_key = f"{stem}-thumbgrid.avif"
-                layout_key = f"{thumb_key}.layout.json"
                 try:
                     await asyncio.to_thread(
                         client.put_object,
@@ -763,15 +742,7 @@ async def upload_file(
                         ContentType="image/avif",
                         CacheControl="public, max-age=31536000, immutable",
                     )
-                    await asyncio.to_thread(
-                        client.put_object,
-                        Bucket=UPLOAD_BUCKET,
-                        Key=layout_key,
-                        Body=layout_bytes,
-                        ContentType="application/json",
-                        CacheControl="public, max-age=31536000, immutable",
-                    )
-                    log.info("Thumbgrid stored: %s + %s", thumb_key, layout_key)
+                    log.info("Thumbgrid stored: %s", thumb_key)
                 except Exception as exc:
                     log.error("Thumbgrid S3 put failed (non-fatal): key=%s error=%s",
                               thumb_key, exc)

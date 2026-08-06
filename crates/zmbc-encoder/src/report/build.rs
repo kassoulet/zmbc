@@ -29,9 +29,6 @@ use super::types::*;
 const GRID_COLS: u32 = 8;
 const CELL_W: u32 = 160;
 const CELL_H: u32 = 120;
-/// Cap on GOP keyframes rendered into the embedded grid — bounds grid
-/// size + AVIF encode cost for long captures (mirrors THUMBGRID_MAX_GOPS).
-const MAX_THUMB_GOPS: usize = 96;
 
 /// Build a full [`ReportContext`] from probe-provided
 /// [`InputStats`] and the just-written `.zmbc` file.
@@ -222,8 +219,8 @@ pub fn build_context(
 }
 
 /// Build the embedded per-GOP thumbnail sheet: decode one keyframe per
-/// GOP (capped at [`MAX_THUMB_GOPS`]), stretch it to the fixed 4:3 cell,
-/// pack all cells into one grid, encode as AVIF, and base64-embed as a
+/// GOP (every GOP — no cap), stretch it to the fixed 4:3 cell, pack all
+/// cells into one grid, encode as AVIF, and base64-embed as a
 /// `data:image/avif;base64,...` URL.
 ///
 /// Uses the keyframe early-stop (`decompress_prefix` of
@@ -248,9 +245,6 @@ pub fn build_thumbgrid(zmbc_path: &Path) -> Result<Option<ReportThumbGrid>, Stri
         .next_frame()
         .map_err(|e| format!("read GOP #{gop_index}: {e}"))?
     {
-        if gop_index >= MAX_THUMB_GOPS {
-            break;
-        }
         let ContainerBlock::Gop(g) = block;
 
         // keyframe early-stop: decompress only [0..keyframe_decompressed].

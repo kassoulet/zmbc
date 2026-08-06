@@ -1,12 +1,12 @@
 //! End-to-end integration test for `encode --thumbgrid` — the
 //! encode step must generate ALL mandatory data alongside the `.zmbc`:
 //!
-//! 1. `<out>-thumbgrid.avif` — per-GOP keyframe AVIF contact sheet
-//! 2. `<out>-thumbgrid.avif.layout.json` — grid layout + per-cell GOP
-//!    provenance + the source framerate (the slider contract)
-//! 3. `<out>.thumb.avif` — card thumbnail (first keyframe, fixed
+//! 1. `<out>-thumbgrid.avif` — per-GOP keyframe AVIF contact sheet,
+//!    always 8 columns × N rows of 160×120 cells (fixed geometry — no
+//!    layout.json sidecar; the cell count = the header's GOP count)
+//! 2. `<out>.thumb.avif` — card thumbnail (first keyframe, fixed
 //!    4:3 poster — asserted to decode at exactly 320×240)
-//! 4. `thumbnail_frame=0` stamped into the `.zmbc` META chunk
+//! 3. `thumbnail_frame=0` stamped into the `.zmbc` META chunk
 //!
 //! Skips cleanly when `ffmpeg` / `ffprobe` are not on PATH.
 //!
@@ -235,28 +235,24 @@ fn e2e_thumbgrid_generates_all_artifacts() {
         String::from_utf8_lossy(&verify.stderr)
     );
 
-    // 2. Per-GOP AVIF grid + layout.json.
+    // 2. Per-GOP AVIF grid — fixed 8-col geometry, NO layout.json sidecar.
     assert_avif(&grid);
-    let layout_json =
-        std::fs::read_to_string(&layout).unwrap_or_else(|e| panic!("read layout.json: {e}"));
-    let layout: serde_json::Value =
-        serde_json::from_str(&layout_json).unwrap_or_else(|e| panic!("parse layout.json: {e}"));
-    assert_eq!(layout["source"], "thumb.zmbc");
-    // layout must carry the exact rational framerate.
-    assert_eq!(layout["framerate_num"], 25);
-    assert_eq!(layout["framerate_den"], 1);
-    // 60 frames / kf-20 → 3 GOPs → 3 cells (capped grids report total_gops).
-    let cells = layout["cells"].as_array().expect("cells array");
-    assert_eq!(cells.len(), 3, "one cell per GOP (60 frames @ kf 20)");
-    assert_eq!(layout["total_gops"], 3);
-    assert_eq!(cells[0]["frame_count"], 20);
-    assert_eq!(cells[0]["col"], 0);
-    assert_eq!(cells[0]["row"], 0);
-    // Grid dims: 8 cols default → 3 cells = 1 row of 160×120 cells.
-    assert_eq!(layout["cols"], 8);
-    assert_eq!(layout["rows"], 1);
-    assert_eq!(layout["cell_width"], 160);
-    assert_eq!(layout["cell_height"], 120);
+    // The sheet is always 8 columns of 160×120 cells; 60 frames @ kf-20 →
+    // 3 GOPs → 3 cells → 1 row → 1280×120.
+    let Some((gw, gh)) = probe_image_dims(&grid) else {
+        panic!("ffprobe could not decode thumbgrid: {}", grid.display());
+    };
+    assert_eq!(
+        (gw, gh),
+        (1280, 120),
+        "grid must be 8×160 wide and 1 row of 120px (3 GOPs, no cap)"
+    );
+    // No layout.json sidecar may exist — the fixed geometry is implied.
+    assert!(
+        !layout.exists(),
+        "layout.json must not be written: {}",
+        layout.display()
+    );
 
     // 3. Card thumbnail — fixed 4:3 poster, exactly 320×240.
     assert_card_poster_is_320x240(&card);
@@ -275,10 +271,8 @@ fn e2e_thumbgrid_generates_all_artifacts() {
     );
 
     eprintln!(
-        "[e2e-thumbgrid] PASS: grid {} ({} cells), layout {}, card {}, thumbnail_frame=0",
+        "[e2e-thumbgrid] PASS: grid {} (3 cells, 8 cols), card {}, thumbnail_frame=0",
         grid.display(),
-        cells.len(),
-        layout["framerate_num"],
         card.display(),
     );
 }
@@ -323,16 +317,29 @@ fn e2e_thumbgrid_folder_output_derives_per_input_grid() {
     );
 
     assert!(out_dir.join("folder_clip.zmbc").is_file());
-    assert_avif(&out_dir.join("folder_clip-thumbgrid.avif"));
-    assert!(out_dir
+    let grid = out_dir.join("folder_clip-thumbgrid.avif");
+    assert_avif(&grid);
+    // Fixed 8-col geometry with no layout.json sidecar in folder mode too.
+    let Some((gw, gh)) = probe_image_dims(&grid) else {
+        panic!(
+            "ffprobe could not decode folder-mode grid: {}",
+            grid.display()
+        );
+    };
+    assert_eq!(
+        (gw, gh),
+        (1280, 120),
+        "folder-mode grid must be 8×160 wide × 120px (single row)"
+    );
+    assert!(!out_dir
         .join("folder_clip-thumbgrid.avif.layout.json")
-        .is_file());
+        .exists());
     // the card poster is a fixed 4:3 320×240 stretch in folder
     // mode too.
     assert_card_poster_is_320x240(&out_dir.join("folder_clip.thumb.avif"));
 
     eprintln!(
-        "[e2e-thumbgrid] PASS: folder output derived per-input grid + layout + card in {}",
+        "[e2e-thumbgrid] PASS: folder output derived per-input grid + card in {}",
         out_dir.display()
     );
 }

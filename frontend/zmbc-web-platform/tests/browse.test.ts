@@ -430,31 +430,19 @@ describe("multi-group support", () => {
 
 // ═══════════════════════════════════════════════════════════════════
 describe("thumbgrid card display", () => {
-  const LAYOUT = {
-    cols: 5,
-    rows: 2,
-    cell_width: 160,
-    cell_height: 120,
-    cells: [
-      { gop_index: 0, frame_count: 100, col: 0, row: 0 },
-      { gop_index: 1, frame_count: 100, col: 1, row: 0 },
-      { gop_index: 2, frame_count: 100, col: 2, row: 0 },
-      { gop_index: 3, frame_count: 100, col: 3, row: 0 },
-      { gop_index: 4, frame_count: 100, col: 4, row: 0 },
-      { gop_index: 5, frame_count: 100, col: 0, row: 1 },
-      { gop_index: 6, frame_count: 100, col: 1, row: 1 },
-      { gop_index: 7, frame_count: 100, col: 2, row: 1 },
-      { gop_index: 8, frame_count: 100, col: 3, row: 1 },
-      { gop_index: 9, frame_count: 100, col: 4, row: 1 },
-    ],
-  };
+  // Fixed 8-col grid: 10 GOPs of 100 frames each (1000 total) — the cell
+  // count equals the manifest `gopCount`; no layout.json sidecar exists.
+  const GOP_COUNT = 10;
+  const FRAME_COUNT = 1000;
 
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    fetchMock = vi.fn(async (url: string) => {
-      if (url.includes(".layout.json")) {
-        return { ok: true, json: async () => LAYOUT };
+    // The loader only HEAD-probes the grid AVIF (fixed geometry); no
+    // .layout.json is ever fetched.
+    fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "HEAD") {
+        return { ok: true };
       }
       if (url.includes(".meta.json")) {
         return { ok: false };
@@ -468,13 +456,20 @@ describe("thumbgrid card display", () => {
     vi.unstubAllGlobals();
   });
 
-  // Each test uses a DISTINCT video URL: the thumbgrid layout + keyframe
-  // lookups are memoized per-URL module-level caches, so sharing a URL across
-  // tests with different fetch mocks would serve a stale cached promise.
-  async function renderThumbgridCard(thumbnail: string, url = "https://x.com/v1.zmbc") {
+  // Each test uses a DISTINCT video URL: the thumbgrid + keyframe lookups
+  // are memoized per-URL module-level caches, so sharing a URL across tests
+  // with different fetch mocks would serve a stale cached promise.
+  async function renderThumbgridCard(
+    thumbnail: string,
+    url = "https://x.com/v1.zmbc",
+    extra: Record<string, unknown> = {},
+  ) {
     loadManifest.mockResolvedValue({
       version: 1,
-      entries: [{ url, title: "V", thumbnail }],
+      entries: [{
+        url, title: "V", thumbnail,
+        gopCount: GOP_COUNT, frameCount: FRAME_COUNT, ...extra,
+      }],
     });
     const c = makeContainer();
     renderBrowse(c);
@@ -486,16 +481,16 @@ describe("thumbgrid card display", () => {
     const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v1.zmbc");
     const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
     expect(thumb).not.toBeNull();
-    // 10 cells → 500 × 240 sheet; first cell at 0% 0%.
-    expect(thumb.style.backgroundSize).toBe("500% 200%");
+    // 10 cells → 8 cols × 2 rows → 800% × 200% sheet; first cell at 0% 0%.
+    expect(thumb.style.backgroundSize).toBe("800% 200%");
     expect(thumb.style.backgroundPosition).toBe("0% 0%");
   });
 
   it("shows the cell for the configured thumbnail_keyframe", async () => {
-    // GOP 3 covers frames 300-399 → cell col 3, row 0 → 75% 0%.
-    fetchMock.mockImplementation(async (url: string) => {
-      if (url.includes(".layout.json")) {
-        return { ok: true, json: async () => LAYOUT };
+    // GOP 3 covers frames 300-399 → cell col 3, row 0 → 3/7 → 42.857% 0%.
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "HEAD") {
+        return { ok: true };
       }
       if (url.includes(".meta.json")) {
         return { ok: true, json: async () => ({ thumbnail_keyframe: 350 }) };
@@ -504,7 +499,7 @@ describe("thumbgrid card display", () => {
     });
     const c = await renderThumbgridCard("https://x.com/v-thumbgrid.avif", "https://x.com/v2.zmbc");
     const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
-    expect(thumb.style.backgroundPosition).toBe("75% 0%");
+    expect(thumb.style.backgroundPosition).toBe(`${(3 / 7) * 100}% 0%`);
   });
 
   it("scrubs to a cell matching the horizontal hover position", async () => {
@@ -512,26 +507,38 @@ describe("thumbgrid card display", () => {
     const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
     const card = c.querySelector(".card") as HTMLElement;
 
-    // 1000 total frames. Hover at 65% width → frame 650 → GOP 6
-    // (frames 600-699) → col 1, row 1 → 25% 100%.
+    // 1000 total frames, 100 per GOP. Hover at 65% width → frame 649 →
+    // GOP 6 (frames 600-699) → col 6, row 0 → 6/7 → 85.714% 0%.
     card.getBoundingClientRect = () =>
       ({ left: 0, top: 0, width: 200, height: 100, right: 200, bottom: 100 } as DOMRect);
     card.dispatchEvent(new MouseEvent("mousemove", { clientX: 130, clientY: 10 }));
-    expect(thumb.style.backgroundPosition).toBe("25% 100%");
+    expect(thumb.style.backgroundPosition).toBe(`${(6 / 7) * 100}% 0%`);
 
     // mouseleave restores the default (first) cell.
     card.dispatchEvent(new MouseEvent("mouseleave"));
     expect(thumb.style.backgroundPosition).toBe("0% 0%");
   });
 
-  it("falls back to whole-image cover when no layout sidecar exists", async () => {
+  it("falls back to whole-image cover when the grid is missing (404)", async () => {
     fetchMock.mockImplementation(async () => ({ ok: false }));
     const c = await renderThumbgridCard("https://x.com/plain.png", "https://x.com/plain.zmbc");
     const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
-    // No layout: element keeps the CSS default (cover of whole image) and
+    // No grid: element keeps the CSS default (cover of whole image) and
     // no cell sizing is applied.
     expect(thumb.style.backgroundSize).toBe("");
     expect(thumb.style.backgroundPosition).toBe("");
+  });
+
+  it("falls back to whole-image cover when the entry has no gopCount", async () => {
+    // Distinct thumbnail URL (the per-URL grid cache would otherwise
+    // serve the grid built by an earlier test).
+    const c = await renderThumbgridCard(
+      "https://x.com/nogop-thumbgrid.avif",
+      "https://x.com/nogop.zmbc",
+      { gopCount: undefined },
+    );
+    const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
+    expect(thumb.style.backgroundSize).toBe("");
   });
 });
 

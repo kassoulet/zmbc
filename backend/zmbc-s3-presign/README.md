@@ -31,7 +31,7 @@ object store via `put_object` with SigV4.
 | `STAMP_META`           | `1`                     | `0` disables stamping `.meta.json` metadata into the sibling `.zmbc` |
 | `STAMP_TIMEOUT_S`      | `60`                    | Per-file META-stamp timeout (seconds)                 |
 | `GENERATE_THUMBGRID`   | `1`                     | `0` skips thumbnail grid generation                    |
-| `THUMBGRID_MAX_GOPS` / `THUMBGRID_COLS` / `THUMBGRID_CELL_W` / `THUMBGRID_CELL_H` / `THUMBGRID_TIMEOUT_S` | 96 / 8 / 160 / 120 / 120 | Thumbgrid shape and timeout knobs |
+| `THUMBGRID_TIMEOUT_S` | 120 | Per-file thumbgrid timeout (grid is always 8 cols × N rows of 160×120 cells, every GOP — no cap) |
 
 ## Catalog manifest location
 

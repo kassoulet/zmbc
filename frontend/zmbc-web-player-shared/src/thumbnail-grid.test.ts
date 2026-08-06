@@ -250,7 +250,7 @@ describe("generateThumbnailGrid", () => {
     expect(result).not.toBeNull();
     expect(result!.thumbCount).toBe(1);
     expect(result!.frameIndices).toEqual([0]);
-    expect(result!.cols).toBe(5);
+    expect(result!.cols).toBe(8);
     expect(result!.rows).toBe(1);
     expect(result!.cellW).toBe(160);
     expect(result!.cellH).toBe(120);
@@ -299,12 +299,12 @@ describe("generateThumbnailGrid", () => {
   });
 
   it("computes correct grid dimensions", async () => {
-    // 17 thumbnails → 4 rows (ceil(17/5) = 4), grid = 800 × 480
+    // 17 thumbnails → 3 rows (ceil(17/8) = 3), grid = 1280 × 360
     const dec = mockDecoder(17);
     const result = await generateThumbnailGrid(dec);
     expect(result).not.toBeNull();
-    expect(result!.cols).toBe(5);
-    expect(result!.rows).toBe(4); // ceil(17 / 5)
+    expect(result!.cols).toBe(8);
+    expect(result!.rows).toBe(3); // ceil(17 / 8)
     expect(result!.cellW).toBe(160);
     expect(result!.cellH).toBe(120);
   });
@@ -419,79 +419,102 @@ describe("loadServerThumbgrid", () => {
     vi.unstubAllGlobals();
   });
 
-  /** Stub global fetch to return the given JSON payload (or a 404). */
-  function stubFetch(payload: unknown, ok = true) {
+  /** Stub global fetch: HEAD probe → 200 (or 404). Any other method/URL
+   *  (e.g. a .layout.json fetch) would surface as a test failure. */
+  function stubGridPresent(ok = true) {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(JSON.stringify(payload), { status: ok ? 200 : 404 }),
-      ),
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        if (init?.method === "HEAD") {
+          return new Response(null, { status: ok ? 200 : 404 });
+        }
+        return new Response(null, { status: 405 });
+      }),
     );
   }
 
-  const layout = {
-    cols: 3,
-    rows: 2,
-    cell_width: 160,
-    cell_height: 120,
-    cells: [
-      { gop_index: 0, frame_count: 100, col: 0, row: 0 },
-      { gop_index: 1, frame_count: 100, col: 1, row: 0 },
-      { gop_index: 2, frame_count: 50, col: 2, row: 0 },
-    ],
-  };
-
-  it("fetches the layout sidecar and builds a grid from the cells", async () => {
-    stubFetch(layout);
-    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif");
+  it("builds a fixed 8-col grid from gopCount (no layout.json fetch)", async () => {
+    stubGridPresent();
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 3,
+      frameCount: 250,
+    });
     expect(grid).not.toBeNull();
     expect(grid!.dataUrl).toBe("https://x.example/v-thumbgrid.avif");
-    expect(grid!.cols).toBe(3);
-    expect(grid!.rows).toBe(2);
+    expect(grid!.cols).toBe(8);
+    expect(grid!.rows).toBe(1); // ceil(3/8)
     expect(grid!.cellW).toBe(160);
     expect(grid!.cellH).toBe(120);
     expect(grid!.thumbCount).toBe(3);
     expect(grid!.frameCount).toBe(250);
-    expect(grid!.frameIndices).toEqual([0, 100, 200]);
-    expect(grid!.frameCounts).toEqual([100, 100, 50]);
-    // The fetch target must be the .layout.json sidecar.
+    // 250 frames distributed evenly across 3 GOPs: 84, 83, 83.
+    expect(grid!.frameCounts).toEqual([84, 83, 83]);
+    expect(grid!.frameIndices).toEqual([0, 84, 167]);
+    // Only the HEAD probe fires — never a .layout.json sidecar.
     const fetchMock = vi.mocked(globalThis.fetch);
     expect(fetchMock).toHaveBeenCalledWith(
-      "https://x.example/v-thumbgrid.avif.layout.json",
-      expect.anything(),
+      "https://x.example/v-thumbgrid.avif",
+      expect.objectContaining({ method: "HEAD" }),
     );
+    for (const [url] of vi.mocked(fetchMock).mock.calls) {
+      expect(String(url)).not.toContain(".layout.json");
+    }
   });
 
-  it("sorts cells by gop_index before accumulating frame ranges", async () => {
-    stubFetch({
-      cols: 5,
-      cells: [
-        { gop_index: 2, frame_count: 50 },
-        { gop_index: 0, frame_count: 100 },
-        { gop_index: 1, frame_count: 100 },
-      ],
+  it("uses the caller's per-GOP frame counts when provided", async () => {
+    stubGridPresent();
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 3,
+      frameCount: 250,
+      gopFrameCounts: [100, 100, 50],
     });
-    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif");
     expect(grid).not.toBeNull();
-    expect(grid!.frameIndices).toEqual([0, 100, 200]);
     expect(grid!.frameCounts).toEqual([100, 100, 50]);
+    expect(grid!.frameIndices).toEqual([0, 100, 200]);
+    expect(grid!.frameCount).toBe(250);
   });
 
-  it("returns null when the layout sidecar is missing (404)", async () => {
-    stubFetch(null, false);
+  it("computes multiple rows for more than 8 GOPs", async () => {
+    stubGridPresent();
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 17,
+      frameCount: 340,
+    });
+    expect(grid).not.toBeNull();
+    expect(grid!.cols).toBe(8);
+    expect(grid!.rows).toBe(3); // ceil(17/8)
+  });
+
+  it("falls back to nearest-thumbnail mapping when totals are unknown", async () => {
+    stubGridPresent();
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 3,
+    });
+    expect(grid).not.toBeNull();
+    expect(grid!.thumbCount).toBe(3);
+    expect(grid!.frameCounts).toBeUndefined();
+    expect(grid!.frameIndices).toEqual([0, 1, 2]);
+  });
+
+  it("returns null when the grid file is missing (404 HEAD)", async () => {
+    stubGridPresent(false);
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 3,
+    });
+    expect(grid).toBeNull();
+  });
+
+  it("returns null without a gopCount", async () => {
+    stubGridPresent();
     const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif");
     expect(grid).toBeNull();
   });
 
-  it("returns null when the layout lists no cells", async () => {
-    stubFetch({ cols: 5, cells: [] });
-    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif");
-    expect(grid).toBeNull();
-  });
-
-  it("returns null when fetch rejects (network failure)", async () => {
+  it("returns null when the HEAD fetch rejects (network failure)", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("network"); }));
-    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif");
+    const grid = await loadServerThumbgrid("https://x.example/v-thumbgrid.avif", {
+      gopCount: 3,
+    });
     expect(grid).toBeNull();
   });
 });
@@ -582,10 +605,10 @@ describe("edge cases", () => {
   });
 
   it("right number of rows for fractional thumbnails", async () => {
-    // 12 thumbnails → ceil(12 / 5) = 3 rows, grid = 800 × 360
+    // 12 thumbnails → ceil(12 / 8) = 2 rows, grid = 1280 × 240
     const dec = mockDecoder(12);
     const result = await generateThumbnailGrid(dec);
     expect(result).not.toBeNull();
-    expect(result!.rows).toBe(3);
+    expect(result!.rows).toBe(2);
   });
 });

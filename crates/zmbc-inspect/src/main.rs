@@ -71,20 +71,6 @@ enum Commands {
         /// Output AVIF grid path. Defaults to `<input-stem>-thumbgrid.avif`.
         #[arg(short, long)]
         output: Option<String>,
-        /// Grid columns.
-        #[arg(long, default_value_t = thumbgrid::DEFAULT_COLS)]
-        cols: u32,
-        /// Cell width in pixels.
-        #[arg(long, default_value_t = thumbgrid::DEFAULT_CELL_W)]
-        cell_w: u32,
-        /// Cell height in pixels.
-        #[arg(long, default_value_t = thumbgrid::DEFAULT_CELL_H)]
-        cell_h: u32,
-        /// Max GOP keyframes to render (0 = all). The CLI default is 0
-        /// (full grid — used by the studio slider); server-side
-        /// callers (presign relay) pass an explicit cap via env config.
-        #[arg(long, default_value_t = 0)]
-        max_gops: u32,
     },
 }
 
@@ -113,14 +99,7 @@ fn run(cli: &Cli) -> Result<(), String> {
             }
         }
         Commands::Validate { input, verbose } => validate::run_validate(input, *verbose),
-        Commands::Thumbgrid {
-            input,
-            output,
-            cols,
-            cell_w,
-            cell_h,
-            max_gops,
-        } => thumbgrid::run_thumbgrid(input, output.as_deref(), *cols, *cell_w, *cell_h, *max_gops),
+        Commands::Thumbgrid { input, output } => thumbgrid::run_thumbgrid(input, output.as_deref()),
     }
 }
 

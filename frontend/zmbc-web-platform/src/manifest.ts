@@ -22,6 +22,7 @@
  *       "width": 320,
  *       "height": 200,
  *       "frameCount": 1234,
+ *       "gopCount": 32,
  *       "framerateNum": 5012,
  *       "framerateDen": 100,
  *       "pixelFormat": 32,
@@ -59,6 +60,11 @@ export interface ManifestEntry {
   width?: number;
   height?: number;
   frameCount?: number;
+  /** Number of GOPs in the file — equals the number of cells in the
+   *  fixed 8-column thumbgrid (the grid's `thumbnail`), so browse cards
+   *  and the watch scrubber can size/place cells without a layout.json
+   *  sidecar. From the `.zmbc` header's `gop_count`. */
+  gopCount?: number;
   framerateNum?: number;
   framerateDen?: number;
   pixelFormat?: number;

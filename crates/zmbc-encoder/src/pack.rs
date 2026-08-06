@@ -185,7 +185,6 @@ pub(crate) fn run_encode_dispatch(
     report_path: Option<&str>,
     report_frames: usize,
     thumbgrid_path: Option<&str>,
-    thumbgrid_max_gops: u32,
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
@@ -229,7 +228,6 @@ pub(crate) fn run_encode_dispatch(
             report_path,
             report_frames,
             thumbgrid_path,
-            thumbgrid_max_gops,
             per_gop_time_audio,
             loose_concat,
             multi_res,
@@ -265,7 +263,6 @@ pub(crate) fn run_encode_dispatch(
             zlib_level,
             per_gop_time_audio,
             thumbgrid_path.as_deref(),
-            thumbgrid_max_gops,
         )
         .map(|n| {
             eprintln!(
@@ -313,7 +310,6 @@ pub(crate) fn run_encode_dispatch(
             zlib_level,
             per_gop_time_audio,
             thumbgrid_path.as_deref(),
-            thumbgrid_max_gops,
         )
         .map(|n| {
             let kf_note = if keyframe_interval > 0 {
@@ -422,7 +418,6 @@ fn run_encode_from_video_dispatch(
     report_path: Option<&str>,
     report_frames: usize,
     thumbgrid_path: Option<&str>,
-    thumbgrid_max_gops: u32,
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
@@ -463,7 +458,6 @@ fn run_encode_from_video_dispatch(
             report_path,
             report_frames,
             thumbgrid_path,
-            thumbgrid_max_gops,
             per_gop_time_audio,
             per_gop_pal8_detect,
             meta_pairs,
@@ -504,7 +498,6 @@ fn run_encode_from_video_dispatch(
                 report_path.as_deref(),
                 report_frames,
                 thumbgrid_path.as_deref(),
-                thumbgrid_max_gops,
                 per_gop_time_audio,
                 loose_concat,
                 effective_multi_res,
@@ -556,7 +549,6 @@ fn run_encode_from_video_dispatch(
                     report_path.as_deref(),
                     report_frames,
                     thumbgrid_path.as_deref(),
-                    thumbgrid_max_gops,
                     per_gop_time_audio,
                     loose_concat,
                     effective_multi_res,
@@ -586,7 +578,6 @@ fn run_encode_from_video_dispatch(
                     report_path,
                     report_frames,
                     thumbgrid_path,
-                    thumbgrid_max_gops,
                     per_gop_time_audio,
                     loose_concat,
                     effective_multi_res,
@@ -627,7 +618,6 @@ fn run_encode_no_concat(
     report_path: Option<&str>,
     report_frames: usize,
     thumbgrid_path: Option<&str>,
-    thumbgrid_max_gops: u32,
     per_gop_time_audio: bool,
     per_gop_pal8_detect: bool,
     meta_pairs: &[(String, String)],
@@ -706,7 +696,6 @@ fn run_encode_no_concat(
             report.as_deref(),
             report_frames,
             thumbgrid.as_deref(),
-            thumbgrid_max_gops,
             per_gop_time_audio,
             false, // loose_concat: irrelevant for single-input encodes
             false, // multi_res: irrelevant for single-input encodes
@@ -760,7 +749,6 @@ fn run_encode_auto_groups(
     report_path: Option<&str>,
     report_frames: usize,
     thumbgrid_path: Option<&str>,
-    thumbgrid_max_gops: u32,
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
@@ -834,7 +822,6 @@ fn run_encode_auto_groups(
             report.as_deref(),
             report_frames,
             thumbgrid.as_deref(),
-            thumbgrid_max_gops,
             per_gop_time_audio,
             loose_concat,
             multi_res || per_gop_variants,
@@ -1174,7 +1161,6 @@ fn run_encode_from_flat(
     zlib_level: i32,
     per_gop_time_audio: bool,
     thumbgrid_path: Option<&str>,
-    thumbgrid_max_gops: u32,
 ) -> Result<u64, String> {
     let video_frames = read_prefixed_frames(video_path).map_err(|e| format!("video input: {e}"))?;
     if video_frames.is_empty() {
@@ -1263,7 +1249,7 @@ fn run_encode_from_flat(
     )?;
     // thumbnails (per-GOP grid + layout.json + card) from the output.
     let card_path = derive_card_thumbnail_path(output_path);
-    crate::thumbgrid::emit_thumbnails(output_path, thumbgrid_path, &card_path, thumbgrid_max_gops)?;
+    crate::thumbgrid::emit_thumbnails(output_path, thumbgrid_path, &card_path)?;
     Ok(n)
 }
 
@@ -1284,7 +1270,6 @@ fn run_encode_from_zmbc(
     zlib_level: i32,
     per_gop_time_audio: bool,
     thumbgrid_path: Option<&str>,
-    thumbgrid_max_gops: u32,
 ) -> Result<u64, String> {
     let file = File::open(input_path).map_err(|e| format!("cannot open '{input_path}': {e}"))?;
     let mut reader = SeekableZmbcReader::new(BufReader::new(file))
@@ -1591,19 +1576,17 @@ fn run_encode_from_zmbc(
     )?;
     // thumbnails (per-GOP grid + layout.json + card) from the output.
     let card_path = derive_card_thumbnail_path(output_path);
-    crate::thumbgrid::emit_thumbnails(output_path, thumbgrid_path, &card_path, thumbgrid_max_gops)?;
+    crate::thumbgrid::emit_thumbnails(output_path, thumbgrid_path, &card_path)?;
     Ok(n)
 }
 
-/// Decode one GOP's raw Opus packet stream (§6.35, `GopOpusPackets`)
-/// into per-frame interleaved i16 PCM.
+/// Decode one GOP's §6.35 Opus packet stream into per-frame interleaved i16 PCM.
 ///
-/// Uses the stream-accumulate model shared with the wasm decoder and
-/// desktop player: decode every packet into one continuous stream, drop
-/// the encoder lookahead (`pre_skip`) once from the stream head, then
-/// carve each frame's exact R.8 sample count advancing by the packet's
-/// decoded (padded) length. Short tails (trailing video-only frames) are
-/// zero-padded; a zero-length packet is a malformed payload and errors.
+/// Table validation and the pre-skip/trim arithmetic come from
+/// `zmbc_core::opus`, shared with the browser and desktop decoders; only the
+/// libopus call is local. Per-frame boundaries are `gop_frame_spans` — R.8 floor
+/// math over the continuous stream — because packets are a fixed 20 ms and carry
+/// no frame-boundary information.
 fn decode_opus_gop_frames(
     payload: &[u8],
     op: &GopOpusPackets,
@@ -1622,98 +1605,56 @@ fn decode_opus_gop_frames(
             ));
         }
     };
-    // Packets are a fixed 20 ms each (§6.35), independent of the video
-    // `frame_count` — validate against the declared audio sample count
-    // instead (the core parser already enforces this same bound at read
-    // time, so this is a cheap defense in depth).
-    if op.packet_lens.len() != GopOpusPackets::packets_for_samples(op.gop_audio_samples as usize) {
-        return Err(format!(
-            "raw Opus packet table length {} != packet count for {} audio samples",
-            op.packet_lens.len(),
-            op.gop_audio_samples
-        ));
-    }
-
-    // Exact per-frame R.8 sample counts at the GOP's absolute start
-    // frame — the same math the encoder uses to slice source audio and
-    // the player/wasm decoders use to trim packets.
-    let counts: Vec<usize> = (0..frame_count as usize)
-        .map(|f| {
-            cumulative_samples(gop_start_frame as usize + f + 1, framerate, sample_rate)
-                .saturating_sub(cumulative_samples(
-                    gop_start_frame as usize + f,
-                    framerate,
-                    sample_rate,
-                ))
-        })
-        .collect();
+    let chan = channels as usize;
+    let packets = zmbc_core::split_opus_packets(payload, op)?;
+    let trim = zmbc_core::opus_trim(op, chan);
 
     let mut decoder =
         opus::Decoder::new(sample_rate, ch).map_err(|e| format!("opus decoder init: {e}"))?;
     // Maximum Opus frame is 120 ms.
-    let max_frame_samples = (sample_rate as usize) * 120 / 1000;
-    let mut out_buf = vec![0i16; max_frame_samples * channels as usize];
-
-    let mut stream: Vec<i16> = Vec::new();
-    let mut decoded_counts: Vec<usize> = Vec::with_capacity(op.packet_lens.len());
-    let mut pos = 0usize;
-    for (i, &len) in op.packet_lens.iter().enumerate() {
-        let end = pos + len as usize;
-        if end > payload.len() {
-            return Err(format!(
-                "raw Opus packet table overruns payload at frame {i} ({end} > {})",
-                payload.len()
-            ));
-        }
-        let packet = &payload[pos..end];
-        pos = end;
-        if packet.is_empty() {
-            return Err(format!(
-                "raw Opus packet table: zero-length packet at frame {i}"
-            ));
-        }
+    let mut out_buf = vec![0i16; (sample_rate as usize) * 120 / 1000 * chan];
+    let mut stream: Vec<i16> = Vec::with_capacity(trim.want + trim.drop);
+    for (i, packet) in packets.iter().enumerate() {
         let decoded = decoder
             .decode(packet, &mut out_buf, false)
             .map_err(|e| format!("opus packet {i}: {e}"))?;
-        decoded_counts.push(decoded);
-        stream.extend_from_slice(&out_buf[..decoded * channels as usize]);
-    }
-    if pos != payload.len() {
-        return Err(format!(
-            "raw Opus packet table under-reads payload: {pos} of {} bytes",
-            payload.len()
-        ));
+        stream.extend_from_slice(&out_buf[..decoded * chan]);
     }
     if stream.is_empty() {
         return Err("no Opus audio packets decoded".to_string());
     }
 
-    // Drop the encoder lookahead once from the accumulated stream.
-    let drop = (op.pre_skip as usize)
-        .saturating_mul(channels as usize)
-        .min(stream.len());
-    let stream = &stream[drop..];
+    // Drop the encoder lookahead once, then let the table's count fix the length.
+    stream.drain(..trim.drop.min(stream.len()));
+    stream.resize(trim.want, 0);
 
-    // Carve each frame's exact R.8 count, advancing by the packet's
-    // decoded (padded) length so inter-frame padding is skipped.
+    // Slice per video frame by R.8 offsets over the continuous stream.
+    //
+    // The offset advances by each FRAME's own count. Advancing by the packet's
+    // decoded length was correct only while packets were frames: at 70.086 fps a
+    // frame spans ~685 samples against a 960-sample packet, so doing it per
+    // packet read every frame progressively later AND truncated the result to
+    // the packet count, silently dropping the tail frames' audio. Regression
+    // tests: `opus_reencode_tests`.
+    let spans = zmbc_core::gop_frame_spans(
+        gop_start_frame as u64,
+        frame_count,
+        framerate,
+        sample_rate,
+        chan,
+    );
     let mut frames: Vec<Vec<i16>> = Vec::with_capacity(frame_count as usize);
-    let mut offset = 0usize;
-    for (&want, &decoded) in counts.iter().zip(decoded_counts.iter()) {
-        let want_ch = want * channels as usize;
-        let avail = stream.len().saturating_sub(offset).min(want_ch);
+    for (lo, hi) in spans {
+        let avail = stream.len().saturating_sub(lo).min(hi - lo);
         let mut frame: Vec<i16> = if avail > 0 {
-            stream[offset..offset + avail].to_vec()
+            stream[lo..lo + avail].to_vec()
         } else {
             Vec::new()
         };
-        // Pad short frames to the frame's exact R.8 count (short GOP
-        // tail, e.g. trailing video-only frames).
-        frame.resize(want_ch, 0);
+        // Pad a short tail (trailing video-only frames) to the frame's exact
+        // R.8 count, so every frame still fills its slot.
+        frame.resize(hi - lo, 0);
         frames.push(frame);
-        offset = offset.saturating_add(decoded * channels as usize);
-    }
-    if frames.iter().all(|f| f.is_empty()) {
-        return Err("no Opus audio packets decoded".to_string());
     }
     Ok(frames)
 }
@@ -2321,7 +2262,6 @@ mod tests {
             None,
             3,
             None, // thumbgrid_path: no thumbnails in these dispatch tests
-            0,    // thumbgrid_max_gops
             false,
             true,
             &[],
@@ -2357,7 +2297,6 @@ mod tests {
             None,
             3,
             None, // thumbgrid_path: no thumbnails in these dispatch tests
-            0,    // thumbgrid_max_gops
             false,
             true,
             &[],
@@ -2392,7 +2331,6 @@ mod tests {
             Some("out.html"), // explicit path → must error
             3,
             None, // thumbgrid_path: no thumbnails in these dispatch tests
-            0,    // thumbgrid_max_gops
             false,
             true,
             &[],
@@ -2428,7 +2366,6 @@ mod tests {
             None,
             3,
             Some("out-thumbgrid.avif"), // explicit path → must error
-            0,
             false,
             true,
             &[],
@@ -2524,5 +2461,200 @@ mod tests {
             resolve_output_path_with_stem(&format!("{}/", dir.display()), "astral").unwrap();
         assert_eq!(Path::new(&resolved), dir.join("astral.zmbc"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ── §6.35 re-encode decode (--from-zmbc) ────────────────────────────────
+#[cfg(test)]
+mod opus_reencode_tests {
+    use super::decode_opus_gop_frames;
+    use zmbc_core::{Framerate, GopOpusPackets, OPUS_PACKET_SAMPLES_48K};
+
+    /// Encode a continuous ramp as fixed 20 ms packets, the way
+    /// `encode_gop_opus_raw` does. The ramp makes each sample's origin
+    /// identifiable, so a misaligned slice is visible rather than merely
+    /// plausible.
+    fn encode_ramp(total_samples: usize, channels: u8) -> (Vec<u8>, GopOpusPackets) {
+        let ch = match channels {
+            1 => opus::Channels::Mono,
+            _ => opus::Channels::Stereo,
+        };
+        let mut enc = opus::Encoder::new(48_000, ch, opus::Application::Audio).expect("enc");
+        let pre_skip = enc.get_lookahead().expect("lookahead").max(0) as u16;
+        let chan = channels as usize;
+        let mut pcm = vec![0i16; total_samples * chan];
+        for n in 0..total_samples {
+            // A slow ramp: sample value tracks absolute position.
+            let v = ((n % 8000) as i16) - 4000;
+            for c in 0..chan {
+                pcm[n * chan + c] = v;
+            }
+        }
+        let n_packets = GopOpusPackets::packets_for_samples(total_samples);
+        let mut payload = Vec::new();
+        let mut lens = Vec::with_capacity(n_packets);
+        let mut frame_in = vec![0i16; OPUS_PACKET_SAMPLES_48K * chan];
+        let mut out = vec![0u8; 4000];
+        for p in 0..n_packets {
+            let start = p * OPUS_PACKET_SAMPLES_48K * chan;
+            let avail = (pcm.len() - start).min(OPUS_PACKET_SAMPLES_48K * chan);
+            frame_in[..avail].copy_from_slice(&pcm[start..start + avail]);
+            frame_in[avail..].fill(0);
+            let n = enc.encode(&frame_in, &mut out).expect("encode");
+            lens.push(n as u16);
+            payload.extend_from_slice(&out[..n]);
+        }
+        (
+            payload,
+            GopOpusPackets {
+                pre_skip,
+                gop_audio_samples: total_samples as u32,
+                packet_lens: lens,
+            },
+        )
+    }
+
+    /// Every video frame must get a slice, and each slice must be its exact R.8
+    /// length — even though packets are 960 samples and frames are not.
+    ///
+    /// Regression for the N1 fallout: this path still carved per frame while
+    /// advancing the read offset by each *packet's* decoded length, which was
+    /// only correct while packets WERE frames. At 70.086 fps a frame is ~685
+    /// samples against a 960-sample packet, so every frame read 275 samples too
+    /// late and the error compounded; worse, zipping the per-frame counts against
+    /// the per-packet counts truncated the output to the packet count, silently
+    /// dropping the tail frames' audio entirely.
+    #[test]
+    fn per_frame_slices_follow_r8_not_packet_boundaries() {
+        // 70.086 fps at 48 kHz ≈ 685 samples/frame — deliberately not a packet
+        // multiple, and not a divisor of 960.
+        let framerate = Framerate {
+            num: 1_095_103,
+            den: 15_625,
+        };
+        let channels = 2u8;
+        let frame_count = 40u16;
+        let span = |a: usize, b: usize| {
+            zmbc_core::cumulative_samples(b, framerate, 48_000)
+                - zmbc_core::cumulative_samples(a, framerate, 48_000)
+        };
+        let total = span(0, frame_count as usize);
+        let (payload, table) = encode_ramp(total, channels);
+        // The premise: packets and frames genuinely disagree in count.
+        assert_ne!(
+            table.packet_lens.len(),
+            frame_count as usize,
+            "test is only meaningful when packet count != frame count"
+        );
+
+        let frames = decode_opus_gop_frames(
+            &payload,
+            &table,
+            channels,
+            48_000,
+            0,
+            frame_count,
+            framerate,
+        )
+        .expect("decode");
+
+        assert_eq!(
+            frames.len(),
+            frame_count as usize,
+            "every video frame must get a slice"
+        );
+        for (f, slice) in frames.iter().enumerate() {
+            assert_eq!(
+                slice.len(),
+                span(f, f + 1) * channels as usize,
+                "frame {f} slice must be its exact R.8 length"
+            );
+        }
+        // Total audio equals the GOP's span: no gaps, no overlap.
+        let got: usize = frames.iter().map(|f| f.len()).sum();
+        assert_eq!(got, total * channels as usize);
+    }
+
+    /// The slices must be contiguous in *content*, not merely correctly sized —
+    /// a uniform offset error would satisfy the length assertions above.
+    ///
+    /// Measured against the ideal tone rather than by sample-to-sample steps: a
+    /// ramp is a sawtooth, and Opus rings hard around its discontinuity, so a
+    /// step metric picks up codec overshoot instead of misalignment. A low
+    /// continuous tone has no such edge.
+    #[test]
+    fn per_frame_slices_are_contiguous_in_the_decoded_stream() {
+        const RATE: f64 = 48_000.0;
+        const FREQ: f64 = 220.0;
+        let framerate = Framerate {
+            num: 1_095_103,
+            den: 15_625,
+        };
+        let channels = 1u8;
+        let frame_count = 30u16;
+        let total = zmbc_core::cumulative_samples(frame_count as usize, framerate, 48_000);
+
+        // Continuous tone across the whole GOP.
+        let mut enc = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Audio)
+            .expect("enc");
+        let pre_skip = enc.get_lookahead().expect("lookahead").max(0) as u16;
+        let pcm: Vec<i16> = (0..total)
+            .map(|n| ((2.0 * std::f64::consts::PI * FREQ * n as f64 / RATE).sin() * 12000.0) as i16)
+            .collect();
+        let n_packets = GopOpusPackets::packets_for_samples(total);
+        let mut payload = Vec::new();
+        let mut lens = Vec::with_capacity(n_packets);
+        let mut frame_in = vec![0i16; OPUS_PACKET_SAMPLES_48K];
+        let mut out = vec![0u8; 4000];
+        for p in 0..n_packets {
+            let start = p * OPUS_PACKET_SAMPLES_48K;
+            let avail = (pcm.len() - start).min(OPUS_PACKET_SAMPLES_48K);
+            frame_in[..avail].copy_from_slice(&pcm[start..start + avail]);
+            frame_in[avail..].fill(0);
+            let n = enc.encode(&frame_in, &mut out).expect("encode");
+            lens.push(n as u16);
+            payload.extend_from_slice(&out[..n]);
+        }
+        let table = GopOpusPackets {
+            pre_skip,
+            gop_audio_samples: total as u32,
+            packet_lens: lens,
+        };
+
+        let frames = decode_opus_gop_frames(
+            &payload,
+            &table,
+            channels,
+            48_000,
+            0,
+            frame_count,
+            framerate,
+        )
+        .expect("decode");
+        let flat: Vec<i16> = frames.iter().flatten().copied().collect();
+        assert_eq!(flat.len(), total);
+
+        // Error against the ideal tone, gain fitted out. A per-packet carve
+        // misaligns each frame progressively, which wrecks this; a correct carve
+        // leaves only Opus quantisation noise.
+        let lo = 480usize; // skip encoder warm-up
+        let ideal = |n: usize| (2.0 * std::f64::consts::PI * FREQ * n as f64 / RATE).sin();
+        let (mut num, mut den) = (0f64, 0f64);
+        for n in lo..total {
+            num += ideal(n) * flat[n] as f64;
+            den += ideal(n) * ideal(n);
+        }
+        let scale = num / den;
+        let (mut err, mut sig) = (0f64, 0f64);
+        for n in lo..total {
+            let want = scale * ideal(n);
+            err += (flat[n] as f64 - want).powi(2);
+            sig += want * want;
+        }
+        let db = 10.0 * (err / sig).log10();
+        assert!(
+            db < -18.0,
+            "reconstruction error {db:.1} dB — slices are not contiguous"
+        );
     }
 }

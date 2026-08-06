@@ -1057,14 +1057,14 @@ def _resolve_inspect_binary() -> str:
 def _collect_gop_report_data(zmbc_path: str) -> dict:
     """Best-effort per-GOP stats + thumbgrid for a completed .zmbc output.
 
-    Runs `zmbc-inspect thumbgrid` to write `<stem>-thumbgrid.avif` +
-    `<stem>-thumbgrid.avif.layout.json` next to the output (the report
-    hover thumbnails), and `zmbc-inspect zmbc --json` to aggregate
+    Runs `zmbc-inspect thumbgrid` to write `<stem>-thumbgrid.avif` next
+    to the output (the report hover thumbnails; fixed 8-col geometry —
+    no layout.json sidecar), and `zmbc-inspect zmbc --json` to aggregate
     per-GOP compressed sizes for the report plot.
 
     Returns a dict with `gop_sizes`, `gop_frame_counts` and `thumbgrid`
-    (url + layout) — or `{}` on any failure so the report simply omits
-    the plot.
+    (url + fixed-geometry placement) — or `{}` on any failure so the
+    report simply omits the plot.
     """
     out = Path(zmbc_path)
     result: dict = {}
@@ -1072,25 +1072,12 @@ def _collect_gop_report_data(zmbc_path: str) -> dict:
         inspect_bin = _resolve_inspect_binary()
         grid_avif = out.with_name(f"{out.stem}-thumbgrid.avif")
 
-        # ── b: render the thumbgrid AVIF + layout.json ────────
+        # ── b: render the thumbgrid AVIF (fixed 8-col geometry) ──
         proc = subprocess.run(
-            [inspect_bin, "thumbgrid", zmbc_path,
-             "--output", str(grid_avif)],
+            [inspect_bin, "thumbgrid", zmbc_path, "--output", str(grid_avif)],
             capture_output=True, text=True, timeout=120,
         )
-        layout_path = Path(str(grid_avif) + ".layout.json")
-        if proc.returncode == 0 and grid_avif.is_file() and layout_path.is_file():
-            try:
-                layout = json_lib.loads(layout_path.read_text())
-            except (json_lib.JSONDecodeError, OSError):
-                layout = {}
-            cells = []
-            for c in layout.get("cells") or []:
-                cells.append({
-                    "gop_index": c.get("gop_index"),
-                    "col": c.get("col"),
-                    "row": c.get("row"),
-                })
+        if proc.returncode == 0 and grid_avif.is_file():
             # b: embed the grid as base64 so the report page is
             # self-contained (no /lowres-stream/ fetch needed for hovers).
             # Sniff the magic bytes so the data-URL MIME stays correct even
@@ -1106,14 +1093,17 @@ def _collect_gop_report_data(zmbc_path: str) -> dict:
                 data_url = f"data:{mime};base64,{b64}"
             except OSError:
                 pass
+            # Grid shape is fixed (8 cols × N rows of 160×120 cells);
+            # rows/cells are filled from the GOP count once the JSON
+            # report is parsed below — no layout.json sidecar.
             result["thumbgrid"] = {
                 "url": f"{out.stem}-thumbgrid.avif",
                 "dataUrl": data_url,
-                "cols": layout.get("cols"),
-                "rows": layout.get("rows"),
-                "cellW": layout.get("cell_width"),
-                "cellH": layout.get("cell_height"),
-                "cells": cells,
+                "cols": 8,
+                "rows": 0,
+                "cellW": 160,
+                "cellH": 120,
+                "cells": [],
             }
         else:
             print(f"[farm] thumbgrid skipped for {out.name} (exit {proc.returncode})")
@@ -1136,6 +1126,16 @@ def _collect_gop_report_data(zmbc_path: str) -> dict:
                 result["gop_sizes"] = sizes
                 result["gop_frame_counts"] = frames
                 result["gop_pixel_formats"] = pfs
+                # Fixed 8-col geometry: rows + per-GOP cell placement from
+                # the GOP count (no layout.json).
+                tg = result.get("thumbgrid")
+                if tg:
+                    n = len(frames)
+                    tg["rows"] = (n + 7) // 8
+                    tg["cells"] = [
+                        {"gop_index": i, "col": i % 8, "row": i // 8}
+                        for i in range(n)
+                    ]
         finally:
             if tmp_report:
                 try:

@@ -2,7 +2,8 @@
  * Lint-style regression guards for the watch player's thumbnail slider.
  *
  * The watch scrubber preview must use the **server-generated thumbgrid**
- * (AVIF contact sheet + layout.json) and MUST NOT decode video frames —
+ * (AVIF contact sheet, fixed 8-col geometry — no layout.json) and MUST
+ * NOT decode video frames —
  * neither by building a grid in-browser (the old `_generateThumbnailGrid`
  * decoded ~51 frames on a dedicated decoder) nor by per-hover `decodeFrameAt`
  * on the shared streaming decoder (the pre-2026-08-01 "click Play and

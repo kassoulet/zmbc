@@ -185,9 +185,10 @@ class WatchApp {
   private _decodingFrame = false;
 
 
-  /** Server-generated thumbgrid (AVIF contact sheet + layout.json) for
-   *  instant CSS-clipped scrubber previews. Loaded once per watch page —
-   *  the scrubber never decodes video frames. */
+  /** Server-generated thumbgrid (AVIF contact sheet, fixed 8-col
+   *  geometry — no layout.json) for instant CSS-clipped scrubber
+   *  previews. Loaded once per watch page — the scrubber never decodes
+   *  video frames. */
   private _thumbGrid: ThumbnailGrid | null = null;
 
   /** Whether the decoder is backed by a Web Worker. */
@@ -914,19 +915,23 @@ class WatchApp {
     ctx.fillText(`dec:${maxDecode.toFixed(0)}ms`, 2, h - 2);
   }
 
-  /** Load the pre-built server thumbgrid (AVIF contact sheet + layout.json)
-   *  for instant scrubber previews.
+  /** Load the pre-built server thumbgrid (AVIF contact sheet, fixed 8-col
+   *  geometry — no layout.json) for instant scrubber previews.
    *
    *  The grid is generated server-side (encoder / `zmbc-inspect thumbgrid`,
    *  mirrored by catalog-sync) and served next to the `.zmbc` as
-   *  `<stem>-thumbgrid.avif` + `<stem>-thumbgrid.avif.layout.json`. The
-   *  scrubber clips cells from this sheet with pure CSS — it never decodes
-   *  video frames. Prefer the catalog manifest's `thumbnail` URL (the exact
-   *  served location); fall back to the `<stem>-thumbgrid.avif` convention
-   *  for direct watch URLs that don't match a manifest entry.
+   *  `<stem>-thumbgrid.avif`: one 160×120 cell per GOP, 8 columns, every
+   *  GOP rendered. The scrubber clips cells from this sheet with pure CSS —
+   *  it never decodes video frames. Prefer the catalog manifest's
+   *  `thumbnail` URL (the exact served location); fall back to the
+   *  `<stem>-thumbgrid.avif` convention for direct watch URLs that don't
+   *  match a manifest entry. The cell count = the source's GOP count
+   *  (manifest `gopCount` or the loaded decoder's header).
    */
   private async _loadServerThumbgrid(): Promise<void> {
     let thumbUrl: string | null = null;
+    let gopCount: number | undefined;
+    let frameCount: number | undefined;
     try {
       const manifest = await loadManifest();
       const current = new URL(this.url, window.location.href).href;
@@ -938,6 +943,10 @@ class WatchApp {
         }
       });
       if (entry?.thumbnail) thumbUrl = entry.thumbnail;
+      if (entry) {
+        gopCount = entry.gopCount;
+        frameCount = entry.frameCount;
+      }
     } catch {
       // Manifest unreachable — fall through to the convention URL.
     }
@@ -948,7 +957,13 @@ class WatchApp {
     if (!thumbUrl) return;
 
     try {
-      const grid = await loadServerThumbgrid(thumbUrl);
+      const grid = await loadServerThumbgrid(thumbUrl, {
+        // Grid cell count = the source's GOP count. Prefer the catalog
+        // entry; fall back to the loaded decoder's header for direct-URL
+        // watch pages.
+        gopCount: gopCount ?? this.header?.gop_count,
+        frameCount: frameCount ?? this.decoder.frameCount,
+      });
       this._thumbGrid = grid;
       if (grid) {
         setStatus(`${this.decoder.streaming ? "Streaming (range-request)" : "Loaded"} · ${grid.thumbCount} thumbnails`);

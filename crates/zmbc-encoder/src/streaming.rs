@@ -149,7 +149,6 @@ pub(crate) fn run_encode_from_video(
     report_path: Option<&str>,
     report_frames: usize,
     thumbgrid_path: Option<&str>,
-    thumbgrid_max_gops: u32,
     per_gop_time_audio: bool,
     loose_concat: bool,
     multi_res: bool,
@@ -1354,7 +1353,7 @@ pub(crate) fn run_encode_from_video(
     // `<output-stem>-thumbgrid.avif`; folder outputs derive per-input).
     if let Some(tg) = thumbgrid_path {
         let card_path = crate::pack::derive_card_thumbnail_path(output_path);
-        crate::thumbgrid::emit_thumbnails(output_path, Some(tg), &card_path, thumbgrid_max_gops)?;
+        crate::thumbgrid::emit_thumbnails(output_path, Some(tg), &card_path)?;
     }
 
     Ok(())
