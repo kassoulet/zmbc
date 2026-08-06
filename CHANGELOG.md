@@ -23,6 +23,69 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   back. Useful for comparing compressed sizes across pixel formats —
   measured on real captures: rgb565→rgb888 costs ~4–7 %, pal8→rgb888
   costs ~4–55 % depending on content (see `FORCE_RGB888.md`).
+- **FLAC intermediate skipped for Opus targets (commit `26771fd`,
+  2026-08-06):** extraction slices the source PCM once per video frame and
+  keeps **raw interleaved s16le PCM slices** when the target codec is Opus
+  (per-frame FLAC streams for FLAC targets, unchanged) — the old path
+  encoded per-frame FLAC only to decode it back during the GOP splice, a
+  pure encode+decode round trip that bought nothing. `audio.rs` gains
+  `extract_per_frame_audio` / `slices_from_pcm` / `pcm_slices_from_pcm`
+  (codec-aware dispatch); `native_avi.rs` `native_audio_slices` and the
+  `--from-zmbc` path pass the target codec through. Invariant "Opus target ⇒
+  PCM slices" is derived from `audio_codec` by every consumer
+  (`splice_gop_atomic_audio`).
+- **Batch progress bar for multi-output runs (commit `5c5617d`,
+  2026-08-06):** when a run produces several independent outputs
+  (`--no-concat` with N inputs, or auto mode with N detected units), a
+  `[1/N] name` bar is drawn above each file spinner (hidden when not a
+  tty). `pack.rs` `run_encode_no_concat`/`run_encode_auto_groups` wrap each
+  unit in result handling that clears the bar (`b.finish()`) when a unit
+  aborts, and `BatchProgress` drops its now-unused `#[allow(dead_code)]`.
+  `scripts/zmbc-encode.sh` mirrors it (precomputed `TOTAL_JOBS`,
+  `wait_a_job()`, `render_progress()`; `--no-progress` disables).
+- **Shared Opus packet-table handling in `zmbc-core` (commits `52e95a5` +
+  `109de8f`, 2026-08-06):** the two shipping decoders duplicated the §6.35
+  packet-table validation and `pre_skip` trim arithmetic — exactly where
+  format bugs have lived (per-packet `pre_skip` drop; the two sides
+  disagreeing about which framerate sizes a GOP). New
+  `zmbc-core/src/opus.rs` owns `split_opus_packets` (count/overrun/
+  under-read/zero-length checks), `opus_trim`, `gop_sample_span` (R.8 span
+  at a GOP's **absolute** start frame) and `check_gop_sample_count`; both
+  decoders keep only their codec loop and output layout (planar f32
+  browser vs interleaved i16 desktop). `seekable.rs` drops the now-unused
+  `gop_pcm_offsets`. The `zmbc-encoder` e2e oracle deliberately keeps its
+  own independent copy — shared code cannot disagree with itself
+  (OPUS-REVIEW R3). 10 new `zmbc-core` unit tests.
+- **Planar PCM off the main thread + audio prefetch above the pixel
+  ceiling (commit `8b0046c`, 2026-08-06, ):** the wasm decoder
+  now emits **planar f32** (channel 0 in full, then channel 1) instead of
+  interleaved, so each channel is one contiguous run that
+  `AudioBuffer.copyToChannel` takes as a memcpy — `scheduleGop` no longer
+  de-interleaves ~1.9M samples in a JS double loop on the main thread at
+  the moment audio must start (a direct `lateBy` contributor); GOPs that
+  will be dropped skip it entirely. Audio decode-ahead is now bounded
+  independently of the decoded-RGBA pixel ceiling, so a long GOP's audio
+  is still prefetched even when its RGBA exceeds
+  `DECODED_LOOKAHEAD_MAX_BYTES`. Retires the dead `pcm` option on
+  `AudioPlayer.play()` and the unreachable `dec.audioPcm` ternary
+  (OPUS-REVIEW C2).
+- **One `GopAudio` value replaces three parallel field families (commit
+  `3904b6c`, 2026-08-06, OPUS-REVIEW R2a):** the audio tuple (bytes,
+  isPcm, sampleRate, channels, startFrame) previously lived as loose
+  fields in three parallel families plus the worker's mirror, hand-copied
+  at 14 sites (~70 assignments) — a partial copy (sampleRate set, channels
+  forgotten) was silent and not expressible as a type error, and both
+  OPUS.md audio-gap bugs (F1, F3) were state-desync bugs of exactly that
+  shape. `GopAudio` is now one exported immutable value: 15 tuple fields →
+  3, 14 clustered-assignment sites → 2 (the two object literals where the
+  tuple is built).
+- **Shared `AudioTimeline` extracted from both player views (commit
+  `8a6fdec`, 2026-08-06, OPUS-REVIEW R1):** watch.ts and simple-player.ts
+  duplicated the whole audio-playback layer — 8 methods byte-identical,
+  18 of 20 shared method names >55% similar, 335 lines — so every audio
+  fix landed twice. `zmbc-web-player-shared/src/audio-timeline.ts` now
+  owns the Web Audio timeline, the pending-PCM queue, the startup audio
+  gate and the hidden-tab keep-alive.
 - **Native ZMBV+PCM AVI input — no ffmpeg for DOSBox captures:**
   `encode --from-video` now demuxes ZMBV-encoded AVIs (`zmbc-avi`
   `AviReader`) and decodes frames (`zmbv-decoder`) entirely in-process:
