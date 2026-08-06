@@ -140,6 +140,7 @@ pub(crate) fn run_encode_from_video(
     emit_footer: bool,
     keyframe_interval: usize,
     force_pal8: bool,
+    force_rgb888: bool,
     force_integer_zoom: bool,
     zstd_level: i32,
     zlib_level: i32,
@@ -158,6 +159,11 @@ pub(crate) fn run_encode_from_video(
     batch: Option<&BatchProgress>,
 ) -> Result<(), String> {
     let encode_start = Instant::now();
+    // §FORCE_RGB888: --force-rgb888 forces the whole file to 24-bit RGB.
+    // Disable the per-GOP PAL8 auto-detection so no low-colour GOP
+    // is re-palettised behind the flag's back — the user asked for RGB888
+    // end to end, and the compressed-size comparison is the point.
+    let per_gop_pal8_detect = per_gop_pal8_detect && !force_rgb888;
 
     // ── 1. Probe all inputs upfront ─────────────────────────────────
     let mut probes: Vec<crate::ffmpeg::VideoProbe> = Vec::with_capacity(video_paths.len());
@@ -264,16 +270,19 @@ pub(crate) fn run_encode_from_video(
     // don't stamp; decoders fall back to the header bpp for them.
     // `--force-pal8` and `--loose-concat` (explicit coercion) win over
     // variants: all inputs share one format there.
-    let per_input_pf: Vec<PixelFormat> = if per_gop_variants && !loose_concat && !force_pal8 {
-        probes.iter().map(|p| p.pixel_format).collect()
-    } else {
-        let uniform = if force_pal8 {
-            PixelFormat::Pal8
+    let per_input_pf: Vec<PixelFormat> =
+        if per_gop_variants && !loose_concat && !force_pal8 && !force_rgb888 {
+            probes.iter().map(|p| p.pixel_format).collect()
         } else {
-            probe.pixel_format
+            let uniform = if force_pal8 {
+                PixelFormat::Pal8
+            } else if force_rgb888 {
+                PixelFormat::Rgb888
+            } else {
+                probe.pixel_format
+            };
+            vec![uniform; probes.len()]
         };
-        vec![uniform; probes.len()]
-    };
     if force_pal8 && probe.pixel_format != PixelFormat::Pal8 {
         eprintln!(
             "[zmbc-encoder] --force-pal8: source pix_fmt={:?} → pal8 \
@@ -281,7 +290,14 @@ pub(crate) fn run_encode_from_video(
             probe.pixel_format
         );
     }
-    let target_pf = if per_gop_variants && !loose_concat && !force_pal8 {
+    if force_rgb888 && probe.pixel_format != PixelFormat::Rgb888 {
+        eprintln!(
+            "[zmbc-encoder] --force-rgb888: source pix_fmt={:?} → rgb888 \
+             (24-bit, no per-GOP pal8 re-palettisation)",
+            probe.pixel_format
+        );
+    }
+    let target_pf = if per_gop_variants && !loose_concat && !force_pal8 && !force_rgb888 {
         per_input_pf
             .iter()
             .copied()
@@ -477,7 +493,13 @@ pub(crate) fn run_encode_from_video(
         .iter()
         .enumerate()
         .map(|(vi, p)| {
+            // §FORCE_RGB888: the in-process ZMBV reader can only emit the
+            // stream's OWN pixel format — it cannot convert. When the target
+            // is forced away from the source's native format, fall back to
+            // the ffmpeg pipe (which converts to bgr24); the native audio
+            // path stays (it is independent of the video conversion).
             native_inputs[vi].is_some()
+                && !force_rgb888
                 && p.pixel_format == target_pf
                 && (target_pf != PixelFormat::Pal8 || all_native)
         })
@@ -917,7 +939,15 @@ pub(crate) fn run_encode_from_video(
 
         let p_in = &probes[vi];
         let scale_target = per_input_scale[vi];
-        let input_pf = per_input_pf[vi];
+        // The ffmpeg pipe's OUTPUT pixel format. Uniform mode (incl.
+        // --force-rgb888) emits the target format for every input — the
+        // conversion source is irrelevant to the pipe, ffmpeg converts.
+        // Variants mode keeps each input's native format instead.
+        let input_pf = if per_gop_variants && !force_pal8 && !force_rgb888 {
+            per_input_pf[vi]
+        } else {
+            target_pf
+        };
         // Output dimensions for this input: the scale target, or the
         // source dimensions if no rescale is needed.
         let (clip_w, clip_h) = scale_target.unwrap_or((p_in.width, p_in.height));

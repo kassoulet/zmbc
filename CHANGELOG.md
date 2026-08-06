@@ -15,6 +15,14 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **`--force-rgb888` encode flag:** force 24-bit RGB888 for the whole
+  encode regardless of the source's native format — every frame is
+  converted on the ffmpeg pipe (native ZMBV sources fall back to ffmpeg
+  for the conversion), the header declares RGB888, and per-GOP PAL8
+  auto-detection is disabled so no GOP is re-palettised behind the flag's
+  back. Useful for comparing compressed sizes across pixel formats —
+  measured on real captures: rgb565→rgb888 costs ~4–7 %, pal8→rgb888
+  costs ~4–55 % depending on content (see `FORCE_RGB888.md`).
 - **Native ZMBV+PCM AVI input — no ffmpeg for DOSBox captures:**
   `encode --from-video` now demuxes ZMBV-encoded AVIs (`zmbc-avi`
   `AviReader`) and decodes frames (`zmbv-decoder`) entirely in-process:

@@ -216,6 +216,7 @@ These flags work with all three input modes (`--from-video`,
 | `--no-audio` | _(off)_ | Suppress audio extraction (`--from-video`) |
 | `--external-audio <FILE>` | _(off)_ | Replace audio track (`--from-video`) |
 | `--force-pal8` | _(off)_ | Force 8-bit palettised encode (`--from-video`) |
+| `--force-rgb888` | _(off)_ | Force 24-bit RGB888 for the whole encode — every frame is converted on the ffmpeg pipe (native ZMBV sources fall back to ffmpeg for the conversion), the header declares RGB888, and per-GOP PAL8 auto-detection is disabled. Size impact vs source format: see `FORCE_RGB888.md` (`--from-video`) |
 | `--force-integer-zoom` | _(off)_ | Force integer-zoom PAR detection (`--from-video`) |
 | `--loose-concat` | _(off)_ | Allow mismatched concat inputs (`--from-video`) |
 | `--multi-res` | _(off)_ | Preserve per-input resolution in concat (`--from-video`) |
