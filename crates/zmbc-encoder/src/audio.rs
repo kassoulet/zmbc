@@ -478,7 +478,6 @@ fn encode_gop_opus_raw(
     if pcm.is_empty() {
         return Ok((GopAudioStream::default(), None));
     }
-    let total_uncompressed = pcm.len() * 2;
 
     // ── 2. Resample to 48 kHz, phase-correct for this GOP's position ──
     let mut pcm = if source_rate == OPUS_SAMPLE_RATE {
@@ -503,6 +502,11 @@ fn encode_gop_opus_raw(
         return Ok((GopAudioStream::default(), None));
     }
     pcm.resize(samples * chan, 0);
+    // `gop_audio_uncompressed` is documented as the DECODED PCM byte count, so
+    // measure it after the resample. Taking it before meant a 44.1 kHz source —
+    // the extraction default — recorded a figure ~8.8 % under the PCM a decoder
+    // actually produces, disagreeing with both FORMAT.md and the FLAC path.
+    let total_uncompressed = samples * chan * 2;
 
     // ── 3. Fixed 20 ms packets ──────────────────────────────────────
     let mut enc = opus::Encoder::new(OPUS_SAMPLE_RATE, ch, OpusApplication::Audio)
@@ -517,6 +521,16 @@ fn encode_gop_opus_raw(
         .max(0) as u16;
 
     let packet_count = GopOpusPackets::packets_for_samples(samples);
+    // `packet_count` goes on the wire as a u16. A GOP long enough to overflow it
+    // (~21.8 min of audio) would write a wrapped count that readers then reject,
+    // so refuse here rather than emit a file that cannot be read back.
+    if packet_count > u16::MAX as usize {
+        return Err(format!(
+            "GOP carries {samples} audio samples ({packet_count} Opus packets), \
+             exceeding the {} the packet table can address; reduce --keyframe-interval",
+            u16::MAX
+        ));
+    }
     let mut raw_packets: Vec<u8> = Vec::new();
     let mut packet_lens: Vec<u16> = Vec::with_capacity(packet_count);
     // Reused across packets: only the tail packet needs the zero-fill.

@@ -64,3 +64,8 @@ backend/zmbc-encode-farm/data/outputs/
 backend/zmbc-encode-farm/data/report.json
 # Local-only farm config (README: cp config.yaml)
 backend/zmbc-encode-farm/config.local.yaml
+
+# ── Local dev stack environment (per-machine secrets/overrides) ────────────
+# Template: backend/deploy/dev/.env.example — copied to .env and sourced by
+# up.sh / down.sh.
+backend/deploy/dev/.env

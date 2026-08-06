@@ -218,7 +218,17 @@ const OPUS_DECODE_RATE: u32 = 48000;
 
 // ── Encode the fixture ──────────────────────────────────────────────────
 
-fn run_encoder_pack_opus(fixture: &Path, out: &Path, mode: u8, opus_bitrate: u32) {
+/// `keyframe_interval` forces several GOPs out of a short clip. That matters:
+/// with one GOP every `gop_start_frame` is 0, so the R.8 math is only ever
+/// evaluated at the origin and a decoder using GOP-*relative* frame indices
+/// instead of absolute ones would pass. Multiple GOPs put real offsets in play.
+fn run_encoder_pack_opus(
+    fixture: &Path,
+    out: &Path,
+    mode: u8,
+    opus_bitrate: u32,
+    keyframe_interval: Option<u32>,
+) {
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root())
         .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
@@ -231,6 +241,9 @@ fn run_encoder_pack_opus(fixture: &Path, out: &Path, mode: u8, opus_bitrate: u32
     }
     cmd.args(["--audio-codec", "opus"])
         .args(["--opus-bitrate", &opus_bitrate.to_string()]);
+    if let Some(k) = keyframe_interval {
+        cmd.args(["--keyframe-interval", &k.to_string()]);
+    }
     cmd.stdin(std::process::Stdio::null());
     let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");
     assert!(
@@ -239,6 +252,65 @@ fn run_encoder_pack_opus(fixture: &Path, out: &Path, mode: u8, opus_bitrate: u32
         fixture.display(),
         out.display()
     );
+}
+
+/// Re-encode an existing `.zmbc` through the `--from-zmbc` path with an Opus
+/// target. That path decodes the source's Opus GOPs back to per-frame PCM before
+/// re-encoding, which is a *different* decoder from the one the oracle below
+/// implements — `pack.rs::decode_opus_gop_frames`.
+fn run_encoder_reencode_opus(input: &Path, out: &Path, opus_bitrate: u32) {
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root())
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .args(["encode", "--from-zmbc"])
+        .arg(input)
+        .args(["-o"])
+        .arg(out)
+        .args(["--audio-codec", "opus"])
+        .args(["--opus-bitrate", &opus_bitrate.to_string()])
+        .stdin(std::process::Stdio::null());
+    let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");
+    assert!(
+        status.success(),
+        "zmbc-encoder encode --from-zmbc {} -> {} failed",
+        input.display(),
+        out.display()
+    );
+}
+
+/// Decode every Opus GOP of a `.zmbc` to one interleaved PCM buffer, using the
+/// independent oracle.
+fn decode_all_opus_audio(path: &Path, channels: u8, ch_cfg: OpusChannels) -> Vec<i16> {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut reader = SeekableZmbcReader::new(Cursor::new(bytes))
+        .unwrap_or_else(|e| panic!("invalid .zmbc {}: {e}", path.display()));
+    let header = reader.header().clone();
+    let compression = header.compression;
+    let raw_audio = header.flags.has_audio_payload_raw();
+    let mut out: Vec<i16> = Vec::new();
+    while let Some(block) = reader.next_frame().expect("next_frame") {
+        let ContainerBlock::Gop(g) = block;
+        if g.audio.gop_audio_payload.is_empty() {
+            continue;
+        }
+        let cap = if g.audio.gop_audio_uncompressed > 0 {
+            g.audio.gop_audio_uncompressed as usize
+        } else {
+            header.max_audio_payload_bytes()
+        };
+        let d =
+            zmbc_core::decompress_audio(&g.audio.gop_audio_payload, compression, raw_audio, cap)
+                .unwrap_or_else(|e| panic!("decompress: {e}"));
+        let op = g
+            .opus_packets
+            .as_ref()
+            .expect("Opus GOP must carry its §6.35 table");
+        out.extend(
+            decode_raw_opus(&d, op, OPUS_DECODE_RATE, ch_cfg, channels)
+                .unwrap_or_else(|e| panic!("oracle decode: {e}")),
+        );
+    }
+    out
 }
 
 // ── Decode raw Opus packets from a GOP payload ─────────────────────────
@@ -357,8 +429,26 @@ fn extract_source_pcm(fixture: &Path, sample_rate: u32) -> Result<Vec<i16>, Stri
 
 // ── The test ────────────────────────────────────────────────────────────
 
+/// The fixture is 50 fps, where 48000/50 = 960 samples per frame — exactly one
+/// Opus packet. Packets then align 1:1 with video frames, which makes this test
+/// **blind** to the entire misalignment class: advancing a carve per packet and
+/// per frame are indistinguishable, and `packet_count == frame_count` so a
+/// count mismatch cannot show up either.
+///
+/// That blindness is not theoretical. It is why the `pack.rs` `--from-zmbc`
+/// carve stayed broken through the fixed-packet switch: every assertion here
+/// passed while a 40-frame GOP came back with 29 slices at a real capture
+/// framerate. So the round trip runs at two rates — the fixture's own, and one
+/// deliberately coprime to the packet size.
 #[test]
 fn e2e_opus_audio_encode_decode_round_trip() {
+    // 70.086 fps: ~684.9 samples/frame against a 960-sample packet, so frame
+    // and packet boundaries never coincide.
+    round_trip_at(None);
+    round_trip_at(Some("1095103/15625"));
+}
+
+fn round_trip_at(force_framerate: Option<&str>) {
     if !ffmpeg_available() {
         eprintln!("SKIPPING: ffmpeg not on PATH.");
         return;
@@ -409,22 +499,33 @@ fn e2e_opus_audio_encode_decode_round_trip() {
     // Step 1: clip the first ENCODE_WINDOW_FRAMES frames.
     eprintln!("[e2e-opus] clipping first {ENCODE_WINDOW_FRAMES} frames…");
     let clipped_path = tmp.path().join("clipped_opus.mkv");
-    let status = Command::new("ffmpeg")
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-nostats"])
+    let mut clip = Command::new("ffmpeg");
+    clip.args(["-y", "-hide_banner", "-loglevel", "error", "-nostats"])
         .args(["-i"])
         .arg(&fixture)
         .args(["-frames:v"])
-        .arg(ENCODE_WINDOW_FRAMES.to_string())
-        .args(["-c", "copy"])
-        .arg(&clipped_path)
-        .status()
-        .expect("ffmpeg clip spawn");
+        .arg(ENCODE_WINDOW_FRAMES.to_string());
+    // Scale off the fixture's 320×200. That is a DOS resolution, which turns on
+    // per-GOP PAL8 auto-detection; the `--from-zmbc` leg below then picks a
+    // Pal8 target and quantises every GOP against the palette captured from the
+    // first one. The writer takes a single global palette, so a multi-GOP source
+    // whose palettes differ fails — correctly, but it would block this test on a
+    // limitation that has nothing to do with audio. 640×480 keeps the source
+    // XRGB8888 end to end.
+    clip.args(["-vf", "scale=640:480"]);
+    // Re-time the clip when asked: `-r` on the output changes the container
+    // framerate, so the R.8 samples-per-frame stops being a whole packet.
+    if let Some(rate) = force_framerate {
+        clip.args(["-r", rate]);
+    }
+    clip.args(["-c:v", "ffv1", "-c:a", "copy"]);
+    let status = clip.arg(&clipped_path).status().expect("ffmpeg clip spawn");
     assert!(status.success(), "ffmpeg clip failed");
 
     // Step 2: encode with Opus audio.
     eprintln!("[e2e-opus] encoding with --audio-codec opus --opus-bitrate 160…");
     let zmbc_path = tmp.path().join("out_opus_m1.zmbc");
-    run_encoder_pack_opus(&clipped_path, &zmbc_path, 1, 160);
+    run_encoder_pack_opus(&clipped_path, &zmbc_path, 1, 160, Some(11));
 
     // Step 3: verify header.
     let bytes =
@@ -540,7 +641,11 @@ fn e2e_opus_audio_encode_decode_round_trip() {
         gop_start_frame += g.frame_count as usize;
     }
 
-    assert!(gop_count > 0, "must contain at least one GopBlock");
+    assert!(
+        gop_count > 1,
+        "the clip must split into several GOPs ({gop_count} found) — with one GOP \
+         every gop_start_frame is 0 and the absolute-frame R.8 math is untested"
+    );
     assert!(audio_block_count > 0, "at least one GOP must carry audio");
     let total_decoded_samples = all_decoded.len();
     eprintln!(
@@ -591,8 +696,42 @@ fn e2e_opus_audio_encode_decode_round_trip() {
          expected 0.97–1.03 (Opus @ 160 kbps should be near-transparent)"
     );
 
+    // Step 6: re-encode through `--from-zmbc` and check the audio survives.
+    //
+    // That path decodes the source's Opus GOPs with `pack.rs`'s own decoder,
+    // which the oracle above does not touch. It carved per video frame while
+    // advancing the read offset by each PACKET's decoded length — invisible at
+    // 50 fps, where the two are the same step, and at a real capture framerate a
+    // 40-frame GOP came back with 29 slices. Comparing the re-encode's audio
+    // against the original's catches that regardless of framerate.
+    eprintln!("[e2e-opus] re-encoding via --from-zmbc…");
+    let reencoded_path = tmp.path().join("out_opus_reencode.zmbc");
+    run_encoder_reencode_opus(&zmbc_path, &reencoded_path, 160);
+
+    let original_audio = decode_all_opus_audio(&zmbc_path, channels, ch_cfg);
+    let reencoded_audio = decode_all_opus_audio(&reencoded_path, channels, ch_cfg);
+    assert_eq!(
+        reencoded_audio.len(),
+        original_audio.len(),
+        "re-encode must preserve the sample count: a per-packet carve truncates \
+         the output to the packet count and drops the GOP's tail audio"
+    );
+    let re_rms = rms_i16(&reencoded_audio);
+    let orig_rms = rms_i16(&original_audio);
+    let re_ratio = if orig_rms > 0.0 {
+        re_rms / orig_rms
+    } else {
+        1.0
+    };
+    assert!(
+        re_ratio > 0.95 && re_ratio < 1.05,
+        "re-encoded RMS ({re_rms:.1}) / original ({orig_rms:.1}) = {re_ratio:.3}; \
+         a misaligned carve reads each frame from the wrong offset"
+    );
+
     eprintln!(
-        "[e2e-opus] PASS: {gop_count} GOP(s), {total_decoded_samples} samples, \
-         RMS ratio = {ratio:.4} (source={source_rms:.1} decoded={decoded_rms:.1})"
+        "[e2e-opus] PASS @ {}/{}: {gop_count} GOP(s), {total_decoded_samples} samples, \
+         RMS ratio = {ratio:.4}, re-encode ratio = {re_ratio:.4}",
+        header.framerate.num, header.framerate.den
     );
 }
