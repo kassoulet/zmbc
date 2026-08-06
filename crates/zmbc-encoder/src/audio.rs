@@ -1,10 +1,19 @@
-//! Per-frame FLAC audio extraction, decode, and per-GOP atomic splice.
+//! Per-frame audio extraction, decode, and per-GOP atomic splice.
 //!
 //! Handles the full audio pipeline: PCM extraction (via ffmpeg for
 //! arbitrary containers, or natively from ZMBV+PCM AVI chunks), per-frame
-//! FLAC encoding, FLAC decode back to PCM, continuous GOP-wide FLAC
-//! re-encode, and raw codec-stream storage (§R.9 — the FLAC/Opus payload
-//! is written verbatim, no zlib/zstd wrapper).
+//! slicing, continuous GOP-wide re-encode, and raw codec-stream storage
+//! (§R.9 — the FLAC/Opus payload is written verbatim, no zlib/zstd
+//! wrapper).
+//!
+//! **Per-frame intermediate format by target codec.** The extraction
+//! stage slices the source PCM once per video frame. For a **FLAC**
+//! target the slices are per-frame FLAC streams; for an **Opus** target
+//! they are raw interleaved s16le PCM. The Opus path deliberately skips
+//! the FLAC intermediate — encoding per-frame FLAC only to decode it
+//! back in the GOP splice is a pure encode+decode round trip that buys
+//! nothing. The invariant "Opus target ⇒ PCM slices" is derived from
+//! `audio_codec` by every consumer ([`splice_gop_atomic_audio`]).
 
 use std::path::Path;
 
@@ -21,6 +30,7 @@ use zmbc_core::{
     GopOpusPackets,
 };
 
+use crate::audio_codec_has_audio;
 use crate::ffmpeg::spawn_ffmpeg_to_pcm;
 
 pub(crate) const AUDIO_SAMPLE_RATE: u32 = 44_100;
@@ -104,35 +114,69 @@ pub(crate) fn encode_pcm_to_flac(
     Ok(sink.into_inner())
 }
 
-/// Extract per-frame FLAC audio slices from an external audio file.
+/// Extract per-frame audio slices from an external audio file.
 ///
-/// This is a thin wrapper around [`extract_per_frame_flac`] that accepts an
-/// audio file path (any format ffmpeg can decode) instead of a video path.
-/// The underlying ffmpeg invocation uses `-vn` (no video) so audio-only
-/// inputs work identically.
+/// This is a thin wrapper around [`extract_per_frame_audio`] that accepts
+/// an audio file path (any format ffmpeg can decode) instead of a video
+/// path. The underlying ffmpeg invocation uses `-vn` (no video) so
+/// audio-only inputs work identically.
 pub(crate) fn extract_per_frame_audio_from_file(
     audio_path: &str,
     fr: Framerate,
     out_dir: &Path,
     sample_rate: u32,
     channels: u8,
+    target_codec: AudioCodec,
 ) -> Result<Vec<Vec<u8>>, String> {
-    extract_per_frame_flac(audio_path, fr, out_dir, sample_rate, channels)
+    extract_per_frame_audio(audio_path, fr, out_dir, sample_rate, channels, target_codec)
 }
 
-pub(crate) fn extract_per_frame_flac(
+/// Extract per-frame audio slices from a video file.
+///
+/// The per-frame intermediate follows the target codec (see the module
+/// docs): FLAC streams for a FLAC target, raw interleaved s16le PCM for
+/// an Opus target — the Opus path skips the pointless FLAC round trip.
+pub(crate) fn extract_per_frame_audio(
     video_path: &str,
     fr: Framerate,
     out_dir: &Path,
     sample_rate: u32,
     channels: u8,
+    target_codec: AudioCodec,
 ) -> Result<Vec<Vec<u8>>, String> {
     let pcm_path = out_dir.join("audio.pcm");
     spawn_ffmpeg_to_pcm(video_path, &pcm_path, sample_rate, channels)?;
 
     let pcm_bytes =
         std::fs::read(&pcm_path).map_err(|e| format!("read pcm {}: {e}", pcm_path.display()))?;
-    flac_slices_from_pcm(&pcm_bytes, fr, sample_rate, channels)
+    slices_from_pcm(&pcm_bytes, fr, sample_rate, channels, target_codec)
+}
+
+/// Slice raw interleaved 16-bit little-endian PCM into one per-frame
+/// slice and encode them (in parallel). The intermediate follows the
+/// target codec: per-frame FLAC streams for a FLAC target, raw s16le PCM
+/// slices for an Opus target (which skips the FLAC encode+decode round
+/// trip). See the module docs. Dispatches to [`flac_slices_from_pcm`] /
+/// [`pcm_slices_from_pcm`]; a `None` target (no audio) returns an empty
+/// vec.
+pub(crate) fn slices_from_pcm(
+    pcm_bytes: &[u8],
+    fr: Framerate,
+    sample_rate: u32,
+    channels: u8,
+    target_codec: AudioCodec,
+) -> Result<Vec<Vec<u8>>, String> {
+    if !audio_codec_has_audio(target_codec) {
+        return Ok(Vec::new());
+    }
+    match target_codec {
+        AudioCodec::Flac => flac_slices_from_pcm(pcm_bytes, fr, sample_rate, channels),
+        AudioCodec::Opus => pcm_slices_from_pcm(pcm_bytes, fr, sample_rate, channels),
+        other => Err(format!(
+            "unsupported audio codec for per-frame slicing: {other:?} \
+             (only Flac and Opus are supported)"
+        )),
+    }
 }
 
 /// Slice raw interleaved 16-bit little-endian PCM into one FLAC stream per
@@ -215,6 +259,43 @@ pub(crate) fn flac_slices_from_pcm(
     Ok(slices)
 }
 
+/// Slice raw interleaved 16-bit little-endian PCM into one raw s16le
+/// slice per video frame (no FLAC encoding). The Opus-target per-frame
+/// intermediate: the GOP splice concatenates these directly, skipping the
+/// FLAC encode+decode round trip that the FLAC-target path pays.
+///
+/// Byte-perfect counterpart of [`flac_slices_from_pcm`]'s slicing (same
+/// R.8 floor-math offsets), so a FLAC-target encode and an Opus-target
+/// encode see identical per-frame sample spans.
+pub(crate) fn pcm_slices_from_pcm(
+    pcm_bytes: &[u8],
+    fr: Framerate,
+    sample_rate: u32,
+    channels: u8,
+) -> Result<Vec<Vec<u8>>, String> {
+    let bytes_per_pair = (channels as usize) * 2;
+    if pcm_bytes.len() % bytes_per_pair != 0 {
+        return Err(format!(
+            "pcm size {} not multiple of {} (16-bit × {channels} channels)",
+            pcm_bytes.len(),
+            bytes_per_pair
+        ));
+    }
+    let total_pairs = pcm_bytes.len() / bytes_per_pair;
+    let offsets = compute_pcm_frame_offsets(total_pairs, fr, sample_rate);
+
+    // Slicing is trivial (no encode work) — no worker pool needed.
+    let mut slices = Vec::with_capacity(offsets.len());
+    for (start, end) in offsets {
+        slices.push(pcm_bytes[start * bytes_per_pair..end * bytes_per_pair].to_vec());
+    }
+    eprintln!(
+        "[zmbc-encoder] sliced {} PCM frames into raw per-frame slices",
+        slices.len()
+    );
+    Ok(slices)
+}
+
 /// Decode one standalone FLAC stream to a PCM `Vec<i32>` sample buffer.
 ///
 /// Uses claxon 0.4 — the reader's `samples()` method is the
@@ -238,22 +319,29 @@ pub(crate) fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String>
 /// audio stream per the GOP-atomic spec (see `docs/FORMAT.md` Audio-Slice
 /// Semantics). Supports both FLAC and Opus output codecs.
 ///
-/// Algorithm:
-/// 1. Decode each per-frame audio slice to PCM (via claxon for FLAC slices;
-///    Opus slices pass through as pre-decoded PCM).
+/// The per-frame intermediate follows the target codec (module docs):
+/// FLAC slices for a FLAC target (decoded here via claxon), raw s16le PCM
+/// slices for an Opus target (concatenated directly — the FLAC round trip
+/// is skipped entirely).
+///
+/// Algorithm (FLAC target):
+/// 1. Decode each per-frame FLAC slice to PCM (via claxon).
 /// 2. Concatenate the PCM buffers (per-frame boundaries are NOT preserved
 ///    on disk for FLAC — the decoder re-derives them from the header's
 ///    rational framerate + `audio_sample_rate` via R.8's floor math).
-/// 3. Re-encode: FLAC as ONE continuous stream (via flacenc), or Opus as
-///    one raw packet per video frame (via the in-process `opus` crate —
-///    no ffmpeg, no Ogg container). For Opus the returned
-///    [`GopOpusPackets`] carries the per-frame packet lengths + pre-skip
-///    so decoders can slice raw packets and trim to exact R.8 counts.
-/// 4. Store the codec stream **raw** — no zlib/zstd wrapper (§R.9).
-///    FLAC and Opus are already entropy-coded, so the container
-///    compression bought ~1% or less while costing a decode pass; the
-///    encoder sets `FLAG_AUDIO_PAYLOAD_RAW` in the header so decoders
-///    skip decompression.
+/// 3. Re-encode as ONE continuous FLAC stream (via flacenc).
+///
+/// Algorithm (Opus target): the per-frame slices are ALREADY raw PCM —
+/// concatenate them and encode one raw Opus packet per 20 ms via the
+/// in-process `opus` crate (no ffmpeg, no Ogg container). The returned
+/// [`GopOpusPackets`] carries the packet lengths + pre-skip so decoders
+/// can slice raw packets and trim to exact R.8 counts.
+///
+/// In both cases the codec stream is stored **raw** — no zlib/zstd
+/// wrapper (§R.9). FLAC and Opus are already entropy-coded, so the
+/// container compression bought ~1% or less while costing a decode pass;
+/// the encoder sets `FLAG_AUDIO_PAYLOAD_RAW` in the header so decoders
+/// skip decompression.
 ///
 /// Returns the raw [`GopAudioStream`] plus, for Opus, the §6.35
 /// packet table to stamp on the [`GopBlock`]. Empty input → empty
@@ -264,7 +352,7 @@ pub(crate) fn decode_flac_to_pcm(flac_stream: &[u8]) -> Result<Vec<i32>, String>
 /// [`OpusGopTiming`]. Ignored for FLAC.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn splice_gop_atomic_audio(
-    per_frame_flac_slices: &[Vec<u8>],
+    per_frame_slices: &[Vec<u8>],
     sample_rate: u32,
     channels: u8,
     bits_per_sample: u8,
@@ -285,14 +373,14 @@ pub(crate) fn splice_gop_atomic_audio(
                  truncation is worse than a clear reject)"
         ));
     }
-    if per_frame_flac_slices.is_empty() {
+    if per_frame_slices.is_empty() {
         return Ok((GopAudioStream::default(), None));
     }
 
     match audio_codec {
         AudioCodec::Flac => {
             let mut all_pcm: Vec<i32> = Vec::new();
-            for slice in per_frame_flac_slices {
+            for slice in per_frame_slices {
                 if slice.is_empty() {
                     continue; // video-only frame contributes 0 PCM samples
                 }
@@ -319,7 +407,7 @@ pub(crate) fn splice_gop_atomic_audio(
             ))
         }
         AudioCodec::Opus => encode_gop_opus_raw(
-            per_frame_flac_slices,
+            per_frame_slices,
             sample_rate,
             channels,
             opus_bitrate,
@@ -338,10 +426,11 @@ pub(crate) fn splice_gop_atomic_audio(
 /// for the caller to stamp on the [`GopBlock`].
 ///
 /// Pipeline per GOP:
-/// 1. Decode every per-frame FLAC slice to PCM and **concatenate** it.
-///    Per-frame boundaries are not preserved on disk — decoders recover
-///    them from the R.8 floor math over the continuous stream, exactly as
-///    they already do for FLAC.
+/// 1. **Concatenate the per-frame slices** — for an Opus target these are
+///    raw interleaved s16le PCM (the extraction stage skips the FLAC
+///    intermediate), so no decode is needed. Per-frame boundaries are not
+///    preserved on disk — decoders recover them from the R.8 floor math
+///    over the continuous stream, exactly as they already do for FLAC.
 /// 2. Resample to the canonical 48000 Hz when the source rate differs,
 ///    seeding the resampler from this GOP's absolute position
 ///    (`source_frames_before`) so the phase matches what a single
@@ -356,7 +445,7 @@ pub(crate) fn splice_gop_atomic_audio(
 /// stored in the table; decoders discard it once from the head of the
 /// accumulated stream, then truncate to `gop_audio_samples`.
 fn encode_gop_opus_raw(
-    per_frame_flac_slices: &[Vec<u8>],
+    per_frame_slices: &[Vec<u8>],
     source_rate: u32,
     channels: u8,
     opus_bitrate: u32,
@@ -373,14 +462,18 @@ fn encode_gop_opus_raw(
     };
 
     // ── 1. Concatenate the GOP's PCM ────────────────────────────────
+    // Per-frame slices for an Opus target are raw s16le PCM — no FLAC
+    // decode. (The FLAC-target path keeps its own decode+re-encode.)
     let mut pcm: Vec<i16> = Vec::new();
-    for (i, slice) in per_frame_flac_slices.iter().enumerate() {
+    for slice in per_frame_slices {
         if slice.is_empty() {
             continue; // video-only frame contributes no samples
         }
-        let decoded =
-            decode_flac_to_pcm(slice).map_err(|e| format!("frame {i} FLAC decode: {e}"))?;
-        pcm.extend(decoded.iter().map(|&s| s as i16));
+        pcm.extend(
+            slice
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]])),
+        );
     }
     if pcm.is_empty() {
         return Ok((GopAudioStream::default(), None));

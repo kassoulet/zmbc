@@ -23,9 +23,9 @@ use std::sync::mpsc;
 use zmbc_avi::avi::{self, AviReader};
 use zmbv_decoder::Decoder;
 
-use zmbc_core::{Framerate, PixelFormat};
+use zmbc_core::{AudioCodec, Framerate, PixelFormat};
 
-use crate::audio::flac_slices_from_pcm;
+use crate::audio::slices_from_pcm;
 use crate::ffmpeg::VideoProbe;
 
 /// A probed native ZMBV input: a [`VideoProbe`] indistinguishable from
@@ -212,15 +212,18 @@ pub(crate) fn read_frames_native(
     }
 }
 
-/// Per-frame FLAC slices extracted natively from the AVI's PCM audio chunks
-/// (`01wb`/`01bd`). Mirrors `extract_per_frame_flac`'s output so the GOP
-/// audio splice is identical regardless of source. Empty when the AVI has
-/// no audio chunks.
+/// Per-frame audio slices extracted natively from the AVI's PCM audio
+/// chunks (`01wb`/`01bd`). The intermediate follows the target codec
+/// (FLAC slices for a FLAC target, raw s16le PCM for an Opus target —
+/// see `audio` module docs), mirroring `extract_per_frame_audio` so the
+/// GOP audio splice is identical regardless of source. Empty when the
+/// AVI has no audio chunks.
 pub(crate) fn native_audio_slices(
     path: &str,
     fr: Framerate,
     sample_rate: u32,
     channels: u8,
+    target_codec: AudioCodec,
 ) -> Result<Vec<Vec<u8>>, String> {
     let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     let (mut reader, _info, _audio) = AviReader::open(file)?;
@@ -239,7 +242,7 @@ pub(crate) fn native_audio_slices(
         sample_rate,
         channels
     );
-    flac_slices_from_pcm(&pcm, fr, sample_rate, channels)
+    slices_from_pcm(&pcm, fr, sample_rate, channels, target_codec)
 }
 
 /// Decode up to `n` non-empty frames from a native ZMBV input and return
@@ -525,6 +528,7 @@ mod tests {
             true,
         );
         let path = write_tmp(&avi, "audio-slices.avi");
+        // FLAC target → per-frame FLAC streams.
         let slices = native_audio_slices(
             &path,
             Framerate {
@@ -533,6 +537,7 @@ mod tests {
             },
             44100,
             2,
+            AudioCodec::Flac,
         )
         .unwrap();
         // 3 chunks of 2204 bytes = 3 frames of ~1102 samples each
@@ -540,6 +545,29 @@ mod tests {
         for s in &slices {
             assert!(s.len() > 30, "per-frame FLAC should be a real FLAC stream");
             assert_eq!(&s[0..4], b"fLaC");
+        }
+
+        // Opus target → raw s16le PCM slices (no FLAC intermediate).
+        let slices = native_audio_slices(
+            &path,
+            Framerate {
+                num: 4000,
+                den: 100,
+            },
+            44100,
+            2,
+            AudioCodec::Opus,
+        )
+        .unwrap();
+        assert_eq!(slices.len(), 3);
+        for s in &slices {
+            assert!(!s.is_empty());
+            assert_ne!(
+                &s[0..4],
+                b"fLaC",
+                "Opus target must skip the FLAC intermediate"
+            );
+            assert_eq!(s.len() % 4, 0, "stereo 16-bit slices are 4-byte aligned");
         }
     }
 

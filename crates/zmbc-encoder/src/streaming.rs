@@ -108,7 +108,7 @@ use zmbc_core::{
 };
 
 use crate::audio::{
-    extract_per_frame_audio_from_file, extract_per_frame_flac, OpusGopTiming, OPUS_SAMPLE_RATE,
+    extract_per_frame_audio, extract_per_frame_audio_from_file, OpusGopTiming, OPUS_SAMPLE_RATE,
 };
 use crate::encode_one_gop::encode_one_gop;
 use crate::ffmpeg::{
@@ -557,18 +557,26 @@ pub(crate) fn run_encode_from_video(
         // into per-frame slices), but the audio params (sample_rate /
         // channels) come from the external file.
         let (sr, ch, _) = external_audio_params.unwrap();
+        eprintln!("[zmbc-encoder] extracting per-frame audio from external file: {audio_path}");
+        let slices = extract_per_frame_audio_from_file(
+            audio_path,
+            probe.framerate,
+            staging.path(),
+            sr,
+            ch,
+            audio_codec,
+        )?;
         eprintln!(
-            "[zmbc-encoder] extracting per-frame FLAC audio from external file: {audio_path}"
-        );
-        let slices =
-            extract_per_frame_audio_from_file(audio_path, probe.framerate, staging.path(), sr, ch)?;
-        eprintln!(
-            "[zmbc-encoder] audio: {} FLAC slices encoded from external file",
+            "[zmbc-encoder] audio: {} per-frame slices from external file",
             slices.len()
         );
         slices
     } else if crate::audio_codec_has_audio(audio_codec) {
-        eprintln!("[zmbc-encoder] extracting per-frame FLAC audio");
+        let intermediate = match audio_codec {
+            AudioCodec::Opus => "raw PCM",
+            _ => "FLAC",
+        };
+        eprintln!("[zmbc-encoder] extracting per-frame audio ({intermediate} intermediate)");
         let mut all_slices = Vec::new();
         for (vi, video_path) in video_paths.iter().enumerate() {
             // §native: ZMBV+PCM AVIs slice their own audio chunks in-process
@@ -580,20 +588,22 @@ pub(crate) fn run_encode_from_video(
                     native.probe.framerate,
                     native.probe.audio_sample_rate,
                     native.probe.audio_channels,
+                    audio_codec,
                 )?
             } else {
-                extract_per_frame_flac(
+                extract_per_frame_audio(
                     video_path,
                     probe.framerate,
                     staging.path(),
                     probe.audio_sample_rate,
                     probe.audio_channels,
+                    audio_codec,
                 )?
             };
             all_slices.extend(slices);
         }
         eprintln!(
-            "[zmbc-encoder] audio: {} FLAC slices encoded (across {} input(s))",
+            "[zmbc-encoder] audio: {} per-frame slices (across {} input(s))",
             all_slices.len(),
             video_paths.len()
         );
@@ -605,7 +615,7 @@ pub(crate) fn run_encode_from_video(
 
     if crate::audio_codec_has_audio(audio_codec) && audio_slices.is_empty() {
         eprintln!(
-            "[zmbc-encoder] warning: audio codec is set but no FLAC slices were \
+            "[zmbc-encoder] warning: audio codec is set but no audio slices were \
              produced; check the source has an audio track"
         );
     }

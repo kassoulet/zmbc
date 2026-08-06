@@ -1427,13 +1427,20 @@ fn run_encode_from_zmbc(
                                 .take(sample_count * src_channels as usize)
                                 .flat_map(|&s| (s as i16).to_le_bytes())
                                 .collect();
-                            let flac = crate::audio::encode_pcm_to_flac(
-                                &pcm_bytes,
-                                src_sample_rate,
-                                src_channels,
-                            )
-                            .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
-                            audio_slices.push(flac);
+                            // §opus-slices: an Opus target keeps raw s16le
+                            // PCM slices (the splice encodes them directly —
+                            // no FLAC intermediate round trip).
+                            if audio_codec == AudioCodec::Opus {
+                                audio_slices.push(pcm_bytes);
+                            } else {
+                                let flac = crate::audio::encode_pcm_to_flac(
+                                    &pcm_bytes,
+                                    src_sample_rate,
+                                    src_channels,
+                                )
+                                .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
+                                audio_slices.push(flac);
+                            }
                         } else {
                             audio_slices.push(Vec::new());
                         }
@@ -1476,13 +1483,19 @@ fn run_encode_from_zmbc(
                         }
                         let pcm_bytes: Vec<u8> =
                             frame.iter().flat_map(|&s| s.to_le_bytes()).collect();
-                        let flac = crate::audio::encode_pcm_to_flac(
-                            &pcm_bytes,
-                            src_sample_rate,
-                            src_channels,
-                        )
-                        .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
-                        audio_slices.push(flac);
+                        // §opus-slices: an Opus target keeps raw s16le PCM
+                        // slices (no FLAC intermediate round trip).
+                        if audio_codec == AudioCodec::Opus {
+                            audio_slices.push(pcm_bytes);
+                        } else {
+                            let flac = crate::audio::encode_pcm_to_flac(
+                                &pcm_bytes,
+                                src_sample_rate,
+                                src_channels,
+                            )
+                            .map_err(|e| format!("FLAC encode audio GOP #{gop_idx}: {e}"))?;
+                            audio_slices.push(flac);
+                        }
                     }
                 }
                 other => {
@@ -1586,10 +1599,15 @@ fn decode_opus_gop_frames(
             ));
         }
     };
-    if op.packet_lens.len() != frame_count as usize {
+    // Packets are a fixed 20 ms each (§6.35), independent of the video
+    // `frame_count` — validate against the declared audio sample count
+    // instead (the core parser already enforces this same bound at read
+    // time, so this is a cheap defense in depth).
+    if op.packet_lens.len() != GopOpusPackets::packets_for_samples(op.gop_audio_samples as usize) {
         return Err(format!(
-            "raw Opus packet table length {} != frame count {frame_count}",
-            op.packet_lens.len()
+            "raw Opus packet table length {} != packet count for {} audio samples",
+            op.packet_lens.len(),
+            op.gop_audio_samples
         ));
     }
 
