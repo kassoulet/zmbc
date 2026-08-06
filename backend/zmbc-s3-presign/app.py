@@ -27,12 +27,15 @@ Usage:
 
 import os
 import asyncio
+import hashlib
 import json as json_lib
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
 import logging
+from typing import BinaryIO
 
 import boto3
 from botocore.config import Config
@@ -97,6 +100,10 @@ except ValueError:
     STAMP_TIMEOUT_S = 60.0
 STAMP_TIMEOUT_S = max(STAMP_TIMEOUT_S, 1.0)
 
+# Copy size when spooling an upload to disk. Bounds the relay's memory to this
+# regardless of payload size — see `spool_temp_zmbc`.
+SPOOL_CHUNK_BYTES = 4 * 1024 * 1024
+
 VALIDATE_UPLOADS = os.environ.get("VALIDATE_UPLOADS", "1") == "1"
 try:
     VALIDATE_TIMEOUT_S = float(os.environ.get("VALIDATE_TIMEOUT_S", "60"))
@@ -157,18 +164,41 @@ def get_s3_client():
 # ── upload validation + thumbnails ──────────────────────────────────────
 
 
-def write_temp_zmbc(data: bytes) -> str:
-    """Write the upload body to one temp `.zmbc` file.
+def _new_temp_zmbc_path() -> str:
+    """Reserve an empty temp `.zmbc` path for something else to write into."""
+    with tempfile.NamedTemporaryFile(
+        prefix="zmbc-stamp-", suffix=".zmbc", delete=False
+    ) as tf:
+        return tf.name
 
-    The same temp file is reused for both validation and thumbgrid
-    rendering so the upload body is only written to disk once (up to
-    500 MB per the presign policy).
+
+def _unlink_quietly(path: str | None) -> None:
+    """Delete `path` if set, ignoring a missing file or permission error."""
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def spool_temp_zmbc(src: BinaryIO) -> tuple[str, int]:
+    """Stream an upload to one temp `.zmbc` file, returning ``(path, size)``.
+
+    Never holds the payload in memory. `await file.read()` would, and a
+    multi-gigabyte `.zmbc` — which the upload page can now produce, since it
+    streams the file straight off disk instead of reading it into a buffer —
+    would take the service down with it.
+
+    The temp file is what validation, thumbgrid rendering and the S3 transfer
+    all read from, so the payload touches disk exactly once.
     """
+    src.seek(0)
     with tempfile.NamedTemporaryFile(
         prefix="zmbc-upload-", suffix=".zmbc", delete=False
     ) as tf:
-        tf.write(data)
-        return tf.name
+        shutil.copyfileobj(src, tf, length=SPOOL_CHUNK_BYTES)
+        return tf.name, tf.tell()
 
 
 def validate_zmbc(path: str) -> tuple[bool, str]:
@@ -304,23 +334,31 @@ def _sidecar_const_fields(sidecar: dict) -> list[tuple[str, str]]:
     return fields
 
 
-def stamp_meta_into_zmbc(data: bytes, fields: list[tuple[str, str]]) -> bytes | None:
-    """Rewrite the META chunk of a `.zmbc` byte buffer in place.
+def file_digest(path: str) -> str:
+    """SHA-256 of a file, read in chunks so size does not matter."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(SPOOL_CHUNK_BYTES), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
-    Writes the payload to a temp file, runs `zmbc-encoder tags set` on it
-    (the same mechanism the farm uses at encode time), and returns the
-    rewritten bytes. Best-effort: returns ``None`` on any failure (logged);
+
+def stamp_meta_in_file(path: str, fields: list[tuple[str, str]]) -> bool | None:
+    """Rewrite the META chunk of the `.zmbc` at `path`, in place.
+
+    Runs `zmbc-encoder tags set` on the file (the same mechanism the farm uses
+    at encode time). Returns ``True`` when the file's contents changed,
+    ``False`` when the stamp was a no-op, and ``None`` on failure (logged) —
     the caller must never fail the upload because of a stamp error.
-    """
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            prefix="zmbc-stamp-", suffix=".zmbc", delete=False
-        ) as tf:
-            tf.write(data)
-            tmp_path = tf.name
 
-        cmd = [ZMBC_ENCODER_BIN, "tags", "set", "--input", tmp_path]
+    Takes a path rather than bytes: the sibling `.zmbc` can be gigabytes, and
+    the CLI needs a file anyway, so passing bytes meant holding the whole file
+    in memory three times over (the download, this function's temp copy, and
+    the re-upload body) for a metadata edit that touches a few hundred bytes.
+    """
+    try:
+        before = file_digest(path)
+        cmd = [ZMBC_ENCODER_BIN, "tags", "set", "--input", path]
         for k, v in fields:
             cmd.extend(["--meta", f"{k}={v}"])
         proc = subprocess.run(
@@ -331,8 +369,7 @@ def stamp_meta_into_zmbc(data: bytes, fields: list[tuple[str, str]]) -> bytes | 
             log.error("META stamp failed (exit=%d): %s", proc.returncode,
                       reason.splitlines()[0] if reason else "(no output)")
             return None
-        with open(tmp_path, "rb") as f:
-            return f.read()
+        return file_digest(path) != before
     except FileNotFoundError:
         log.error("zmbc-encoder binary '%s' not found — skipping META stamp "
                   "(set ZMBC_ENCODER_BIN or STAMP_META=0)", ZMBC_ENCODER_BIN)
@@ -343,12 +380,6 @@ def stamp_meta_into_zmbc(data: bytes, fields: list[tuple[str, str]]) -> bytes | 
     except OSError as exc:
         log.error("META stamp I/O error: %s — skipping", exc)
         return None
-    finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
 
 
 # ── Manifest update (post-upload catalog) ──────────────────────────────────
@@ -420,6 +451,23 @@ def make_media_id(title: str, url: str) -> str:
         h ^= b
         h = (h * 0x01000193) & 0xFFFFFFFF
     return f"{slugify_title(title)}-{h & 0xFFFF:04x}"
+
+
+def _read_zmbc_header_from_path(path: str | None) -> dict | None:
+    """Parse a `.zmbc` header by reading only the first 44 bytes of a file.
+
+    The manifest update needs the header, not the payload — reading the whole
+    file for it would reintroduce exactly the memory problem that spooling to
+    disk removes.
+    """
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            return parse_zmbc_header_from_bytes(f.read(44))
+    except OSError as exc:
+        log.warning("Cannot read .zmbc header from %s: %s", path, exc)
+        return None
 
 
 def parse_zmbc_header_from_bytes(data: bytes) -> dict | None:
@@ -617,8 +665,6 @@ async def upload_file(
 ):
     """Receive a multipart file upload from the browser and relay it to S3."""
     client = get_s3_client()
-    body = await file.read()
-    size_kb = len(body) / 1024
 
     # Normalize the object key: the presign negotiation always builds
     # `{OBJECT_KEY_PREFIX}{filename}`, so a bare-filename key (missing
@@ -628,22 +674,35 @@ async def upload_file(
         log.warning("Key '%s' missing prefix — prepending '%s'", key, OBJECT_KEY_PREFIX)
         key = f"{OBJECT_KEY_PREFIX}{key}"
 
-    log.info("Relay upload: key=%s filename=%s content-type=%s size=%.1f KB",
-             key, file.filename or "?", content_type, size_kb)
-
     is_zmbc = key.lower().endswith(".zmbc")
-    if is_zmbc and not body:
-        raise HTTPException(status_code=422, detail="empty upload")
+
+    # `.zmbc` payloads are spooled to disk and never held in memory: they are the
+    # large ones (the upload page streams multi-gigabyte files straight off disk),
+    # and validation, thumbgrid and the S3 transfer all want a path anyway.
+    # Sidecars (`.meta.json`, thumbnails) are small and are still read into
+    # memory — the META-stamp step below parses the JSON.
     tmp_path = None
+    body = b""
+    if is_zmbc:
+        tmp_path, size = await asyncio.to_thread(spool_temp_zmbc, file.file)
+    else:
+        body = await file.read()
+        size = len(body)
+
+    log.info("Relay upload: key=%s filename=%s content-type=%s size=%.1f KB",
+             key, file.filename or "?", content_type, size / 1024)
+
+    if is_zmbc and size == 0:
+        _unlink_quietly(tmp_path)
+        raise HTTPException(status_code=422, detail="empty upload")
     thumb_key: str | None = None
     try:
         # ── server-side validation before the object hits S3 ──
         # Only `.zmbc` payloads are validated; sidecars (.meta.json,
-        # thumbnails) pass through as before. The upload body is written
-        # to ONE temp file, reused by validation AND thumbgrid, so a
-        # 500 MB upload is never written to disk twice.
+        # thumbnails) pass through as before. The temp file spooled above is
+        # reused by validation AND thumbgrid, so the payload is only written to
+        # disk once.
         if VALIDATE_UPLOADS and is_zmbc:
-            tmp_path = await asyncio.to_thread(write_temp_zmbc, body)
             ok, detail = await asyncio.to_thread(validate_zmbc, tmp_path)
             if not ok:
                 log.warning("Upload rejected by validator: key=%s reason=%s", key, detail)
@@ -651,19 +710,35 @@ async def upload_file(
             log.info("Upload validated: key=%s — %s", key,
                      detail.splitlines()[0] if detail else "OK")
 
-        # Run the sync boto3 put in a worker thread — it must not stall
+        # Run the sync boto3 transfer in a worker thread — it must not stall
         # the event loop (same reasoning as validate/thumbgrid).
+        #
+        # `.zmbc` goes through `upload_file`, which streams from the path and
+        # switches to multipart on its own for large objects. `put_object` would
+        # have to hold the whole body in memory and is capped at 5 GB per object.
         try:
-            await asyncio.to_thread(
-                client.put_object,
-                Bucket=UPLOAD_BUCKET,
-                Key=key,
-                Body=body,
-                ContentType=content_type,
-                CacheControl=cache_control,
-            )
+            if is_zmbc:
+                await asyncio.to_thread(
+                    client.upload_file,
+                    tmp_path,
+                    UPLOAD_BUCKET,
+                    key,
+                    ExtraArgs={
+                        "ContentType": content_type,
+                        "CacheControl": cache_control,
+                    },
+                )
+            else:
+                await asyncio.to_thread(
+                    client.put_object,
+                    Bucket=UPLOAD_BUCKET,
+                    Key=key,
+                    Body=body,
+                    ContentType=content_type,
+                    CacheControl=cache_control,
+                )
         except Exception as exc:
-            log.error("S3 put_object failed: key=%s error=%s", key, exc)
+            log.error("S3 upload failed: key=%s error=%s", key, exc)
             raise HTTPException(status_code=500, detail=f"S3 upload failed: {exc}")
 
         # ── stamp .meta.json metadata into the sibling .zmbc ──
@@ -679,45 +754,51 @@ async def upload_file(
             fields = _sidecar_const_fields(sidecar)
             if fields:
                 zmbc_key = key[: -len(".meta.json")] + ".zmbc"
+                stamp_tmp = None
                 try:
-                    zmbc_resp = await asyncio.to_thread(
-                        client.get_object,
-                        Bucket=UPLOAD_BUCKET,
-                        Key=zmbc_key,
+                    # Round-trip the sibling through disk, never memory: it can
+                    # be gigabytes, and `download_file`/`upload_file` stream
+                    # (the latter also switching to multipart on its own).
+                    stamp_tmp = await asyncio.to_thread(_new_temp_zmbc_path)
+                    await asyncio.to_thread(
+                        client.download_file, UPLOAD_BUCKET, zmbc_key, stamp_tmp
                     )
-                    zmbc_bytes = await asyncio.to_thread(zmbc_resp["Body"].read)
-                    stamped = await asyncio.to_thread(
-                        stamp_meta_into_zmbc, zmbc_bytes, fields
+                    changed = await asyncio.to_thread(
+                        stamp_meta_in_file, stamp_tmp, fields
                     )
-                    if stamped is not None and stamped != zmbc_bytes:
+                    if changed:
                         await asyncio.to_thread(
-                            client.put_object,
-                            Bucket=UPLOAD_BUCKET,
-                            Key=zmbc_key,
-                            Body=stamped,
-                            ContentType="application/octet-stream",
-                            # The content changed (metadata embedded), so a
-                            # year-long immutable cache header would serve
-                            # the pre-stamp bytes to every client — use the
-                            # sidecar's shorter TTL so the embedded metadata
-                            # propagates instead of being masked by stale
-                            # CDN/browser copies.
-                            CacheControl="public, max-age=86400, stale-while-revalidate=3600",
+                            client.upload_file,
+                            stamp_tmp,
+                            UPLOAD_BUCKET,
+                            zmbc_key,
+                            ExtraArgs={
+                                "ContentType": "application/octet-stream",
+                                # The content changed (metadata embedded), so a
+                                # year-long immutable cache header would serve
+                                # the pre-stamp bytes to every client — use the
+                                # sidecar's shorter TTL so the embedded metadata
+                                # propagates instead of being masked by stale
+                                # CDN/browser copies.
+                                "CacheControl": "public, max-age=86400, stale-while-revalidate=3600",
+                            },
                         )
                         log.info(
                             "META chunk stamped on %s: %d field(s) from sidecar %s",
                             zmbc_key, len(fields), key,
                         )
-                    elif stamped is None:
+                    elif changed is None:
                         log.warning("META stamp skipped for %s (see stamp error above)", zmbc_key)
                 except Exception as exc:
                     # A missing sibling (e.g. sidecar for a file never
                     # uploaded here) is the common case — log it distinctly
                     # from genuine stamp failures.
-                    if "NoSuchKey" in str(exc):
+                    if "NoSuchKey" in str(exc) or "404" in str(exc):
                         log.warning("META stamp skipped: no sibling .zmbc for %s", zmbc_key)
                     else:
                         log.error("META stamp failed (non-fatal): key=%s error=%s", zmbc_key, exc)
+                finally:
+                    _unlink_quietly(stamp_tmp)
 
         # ── server-side thumbgrid alongside the .zmbc ─────────
         # Best-effort: the .zmbc is already in the bucket; a thumbgrid
@@ -725,9 +806,8 @@ async def upload_file(
         # key follows the CLI naming: `<stem>-thumbgrid.avif` (fixed
         # 8-col geometry, no layout.json).
         if GENERATE_THUMBGRID and VALIDATE_UPLOADS and is_zmbc:
-            # tmp_path is guaranteed set here — the thumbgrid block
-            # shares the exact gate (`VALIDATE_UPLOADS and is_zmbc`)
-            # that creates it above.
+            # tmp_path is guaranteed set here: every `.zmbc` upload is
+            # spooled to it, independently of this block's gate.
             assert tmp_path is not None
             avif_bytes = await asyncio.to_thread(generate_thumbgrid, tmp_path)
             if avif_bytes is not None:
@@ -749,7 +829,10 @@ async def upload_file(
 
         # ── Update manifest.json so the web player sees the new video ──
         if UPLOAD_MANIFEST and is_zmbc:
-            header_info = parse_zmbc_header_from_bytes(body)
+            # Read just the header off the spooled file. `body` is empty for a
+            # `.zmbc` now that the payload is streamed to disk instead of held
+            # in memory, and the header is the first 44 bytes anyway.
+            header_info = await asyncio.to_thread(_read_zmbc_header_from_path, tmp_path)
             if header_info:
                 await update_manifest_in_s3(
                     client, UPLOAD_BUCKET, key, header_info, thumb_key
@@ -759,14 +842,10 @@ async def upload_file(
                     "Cannot parse ZMBC header for manifest update: key=%s", key
                 )
     finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        _unlink_quietly(tmp_path)
 
-    log.info("S3 upload complete: key=%s size=%.1f KB", key, size_kb)
-    return {"status": "ok", "key": key, "size": len(body)}
+    log.info("S3 upload complete: key=%s size=%.1f KB", key, size / 1024)
+    return {"status": "ok", "key": key, "size": size}
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
