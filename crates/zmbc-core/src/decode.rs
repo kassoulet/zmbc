@@ -178,7 +178,7 @@ impl FrameType {
     /// which decompressed up to 64 KiB and errored if the decompressed
     /// stream exceeded that cap. Large delta frames inflating past 64 KiB
     /// returned `Err`, and the encoder's fallback classified those as
-    /// keyframes, corrupting the footer index (GLM.md issue #2 / ROADMAP O.1).
+    /// keyframes, corrupting the seek index.
     pub fn peek_frame_type(
         compressed: &[u8],
         compression: CompressionType,
