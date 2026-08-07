@@ -70,8 +70,8 @@ workspace release cycle.
 ## 4. Pre-1.0 Milestone Track
 
 Current version: **`0.1.0`** — initial implementation. Next milestone:
-**`0.2.0`** (in progress — everything accumulated under `[Unreleased]` in
-`CHANGELOG.md` ships as 0.2.0).
+**`0.2.0`** (in progress — its home is the `[0.2.0] — Unreleased` section at
+the top of `CHANGELOG.md`).
 
 | Version | Milestone | Status |
 |---------|-----------|--------|

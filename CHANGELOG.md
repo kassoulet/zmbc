@@ -11,7 +11,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ---
 
-## [Unreleased] — 0.1.0-dev
+## [0.2.0] — Unreleased
 
 ### Added
 
@@ -603,6 +603,10 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 - **rust-toolchain.toml** — simplified to `channel = "1.97.0"` with MSRV
   grace note.
 
+### Deprecated
+
+### Removed
+
 ### Security
 
 - **dd61fa3** — Cap GOP-block allocation against remaining stream length to
@@ -728,7 +732,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 <!--
    Templates for future entries:
 
-## [0.2.0] — 2026-XX-XX
+## [0.3.0] — 2026-XX-XX
 
 ### Added
 ### Changed
@@ -739,4 +743,5 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 -->
 
 [Unreleased]: https://github.com/kassoulet/zmbv/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/kassoulet/zmbv/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/kassoulet/zmbv/releases/tag/v0.1.0
