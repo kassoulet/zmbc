@@ -846,7 +846,7 @@ with its own pure-Rust decoder, so no browser demuxer is involved.
 
 ### Native DOSBox AVI (ZMBV + PCM) transcode — no ffmpeg for DOSBox captures
 
-**Status:** [x] shipped (2026-08-06, commits `87e5917` + `26771fd`) — Priority: High (primary capture path). Remaining hardening (not blocking): an explicit e2e assertion that no ffmpeg subprocess spawns for native inputs; native unit fixtures for 15/16-bpp streams (currently covered by the shared `zmbv-decoder` codec paths + the pal8 fixture); 8-bit PCM audio tracks still route to ffmpeg (the per-GOP audio splice is 16-bit s16le).
+**Status:** [x] shipped (2026-08-06, commits `87e5917` + `26771fd`) — Priority: High (primary capture path). Remaining hardening (not blocking): native unit fixtures for 15/16-bpp streams (currently covered by the shared `zmbv-decoder` codec paths + the pal8 fixture); 8-bit PCM audio tracks still route to ffmpeg (the per-GOP audio splice is 16-bit s16le). DoD gap 1 closed (2026-08-07): the lossless e2e's `native_zmbv_avi_never_spawns_ffmpeg_or_ffprobe` runs the native fixture with fake `ffmpeg`/`ffprobe` shims prepended to PATH and asserts the encode succeeds with zero spawns recorded.
 
 **Goal:** DOSBox emits AVI captures with the **ZMBV** video codec and
 **PCM** audio — the primary source format for the demoscene workflow.
@@ -899,9 +899,10 @@ decode side already exists in this repo.
 
 **Definition of done / tests:**
 
-- `encode --from-video dosbox.avi -o out.zmbc` succeeds with **no
+- [x] `encode --from-video dosbox.avi -o out.zmbc` succeeds with **no
   `ffmpeg`/`ffprobe` on PATH** (e2e asserts no subprocess spawn for
-  these files).
+  these files — `native_zmbv_avi_never_spawns_ffmpeg_or_ffprobe` in
+  `tests/e2e_lossless_round_trip.rs`).
 - e2e with a hand-built ZMBV AVI fixture (native AVI writer in the test
   or reused fixture) covering pal8/rgb555/rgb565 + 16-bit PCM.
 - Parity check: native decode vs ffmpeg decode of the same capture are

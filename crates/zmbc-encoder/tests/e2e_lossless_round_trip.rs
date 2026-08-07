@@ -1387,6 +1387,108 @@ code { background: #8882; padding: 0.05rem 0.3rem; border-radius: 0.3rem; }
 
 // ── The test ─────────────────────────────────────────────────────────────
 
+/// DoD gap 1 — the native ZMBV AVI path must never shell out to
+/// ffmpeg/ffprobe. Runs the full `encode --from-video` pipeline on the
+/// pal8 ZMBV-in-AVI fixture (the only fixture that reaches `native_avi.rs`)
+/// with fake `ffmpeg`/`ffprobe` shims prepended to PATH: the shims record
+/// every invocation to a log and exit non-zero, so any genuine subprocess
+/// use would both be recorded and abort the encode. The encode must succeed
+/// and the log must stay empty; the packed output is then decoded fully
+/// in-process (no ffmpeg involved) to prove it is a complete 30-frame pal8
+/// file. Stronger than the DoD's bare "no ffmpeg on PATH": a missing binary
+/// only fails when actually used, while the shim deterministically detects
+/// (and fails on) any attempted spawn.
+///
+/// `#[cfg(unix)]`: the shim mechanism relies on executable `#!/bin/sh`
+/// scripts (0o755 via `PermissionsExt`) — the file's first unix-only API.
+#[cfg(unix)]
+#[test]
+fn native_zmbv_avi_never_spawns_ffmpeg_or_ffprobe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !cargo_available() {
+        eprintln!(
+            "SKIPPING: cargo not on PATH at CARGO={CARGO:?}. The test spawns \
+             `cargo run --bin zmbc-encoder`; cargo must be present.",
+            CARGO = env!("CARGO")
+        );
+        return;
+    }
+    let fixture = fixtures_root().join("pal8_zmbv_native_fixture.avi");
+    if !fixture.exists() {
+        eprintln!(
+            "SKIPPING: pal8_zmbv_native_fixture.avi missing — regenerate via \
+             `scripts/zmbv-gen-fixtures.sh` / `scripts/zmbv-cut-avi.py`."
+        );
+        return;
+    }
+
+    // Fake ffmpeg/ffprobe: append every invocation to $ZMBC_E2E_SPAWN_LOG,
+    // then exit 1 so any real subprocess use aborts the encode loudly.
+    let tmp = TestTempDir::new("e2e_no_ffmpeg");
+    let shim_dir = tmp.path().join("shim");
+    std::fs::create_dir_all(&shim_dir).expect("create shim dir");
+    let spawn_log = tmp.path().join("spawns.log");
+    for tool in ["ffmpeg", "ffprobe"] {
+        let shim = shim_dir.join(tool);
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> \"$ZMBC_E2E_SPAWN_LOG\"\nexit 1\n"
+            ),
+        )
+        .expect("write shim");
+        let mut perms = std::fs::metadata(&shim)
+            .expect("shim metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms).expect("chmod shim");
+    }
+
+    let out = tmp.path().join("out_native_noffmpeg.zmbc");
+    let shimmed_path = format!(
+        "{}:{}",
+        shim_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(workspace_root())
+        .env("PATH", &shimmed_path)
+        .env("ZMBC_E2E_SPAWN_LOG", &spawn_log)
+        .args(["run", "--release", "--quiet", "--bin", "zmbc-encoder", "--"])
+        .args(["encode", "--from-video"])
+        .arg(&fixture)
+        .args(["-o"])
+        .arg(&out)
+        .args(["--mode", "zlib"])
+        // Same flags as the round-trip runner; mode 0 of the fixture's
+        // modes (the decode path is shared, so one mode suffices).
+        .arg("--no-per-gop-pal8-detect")
+        .stdin(std::process::Stdio::null());
+    let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");
+    assert!(
+        status.success(),
+        "native ZMBV AVI encode FAILED with fake ffmpeg/ffprobe on PATH — \
+         the native path likely needs one of them (see spawn log: {})",
+        spawn_log.display()
+    );
+
+    // The DoD assertion: not a single ffmpeg/ffprobe spawn.
+    let log = std::fs::read_to_string(&spawn_log).unwrap_or_default();
+    assert!(
+        log.is_empty(),
+        "native ZMBV AVI encode spawned ffmpeg/ffprobe ({} line(s)):\n{log}",
+        log.lines().count()
+    );
+
+    // Light in-process validation (no ffmpeg): the encode produced a real,
+    // complete pal8 file with all ENCODE_WINDOW_FRAMES frames.
+    let (header, frames) = decode_all_frames(&out);
+    assert_eq!(header.frame_count, ENCODE_WINDOW_FRAMES);
+    assert_eq!(header.pixel_format, zmbc_core::PixelFormat::Pal8);
+    assert_eq!(frames.len(), ENCODE_WINDOW_FRAMES as usize);
+}
+
 #[test]
 fn e2e_lossless_rgb_round_trip_for_multiple_fixtures() {
     if !ffmpeg_available() {
