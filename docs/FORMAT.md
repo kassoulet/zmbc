@@ -601,7 +601,8 @@ framerates 17–50 % of every packet was zeros (28.6 % at 70.086 fps, 49.8 %
 at 49.851 fps). That layout and the older per-GOP Ogg Opus layout
 are both **no longer readable** — `.zmbc` files carrying Opus from before
 this change must be re-encoded. The padding was measured as acoustically
-transparent, so this change is purely about bitrate; see `OPUS.md`.
+transparent, so this change is purely about bitrate (see the ROADMAP
+2026-08-05 sample-accurate-Opus entry).
 
 **Pure-Rust decode dependency.** `zmbc-decoder-wasm` decodes via the
 pure-Rust `opus-decoder` crate, vendored at `vendor/opus-decoder`

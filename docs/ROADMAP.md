@@ -1130,6 +1130,30 @@ becomes a goal: new wasm API + chunk-boundary handling + streaming output
 
 ---
 
+### §C.9 Web-player decoder backend interface + `pack.rs` refactor (OPUS-REVIEW R2c/R4)
+
+**Status:** [ ] open — Priority: Low (structural cost, no active defects)
+
+**Target milestone:** TBD (see [`VERSIONING.md`](../VERSIONING.md) §4).
+
+Two structural items were left open when `OPUS-REVIEW.md` was removed
+(commit `b174cfb`, 2026-08-06 — every actionable finding R1/R2a/R2b/R3/C1/C2
+had landed before deletion; this ticket preserves the two that were
+consciously not done):
+
+- **R2c (second half):** the accessor mode-forks are normalised (commit
+  `a743276`), but the eight operation forks remain — `Decoder` still runs
+  worker-backed or in-process with mode branches inside the decode
+  operations. The audit's proposed `DecodeBackend` interface (one object
+  implementing the operations per mode) was never built.
+- **R4:** `zmbc-encoder/src/pack.rs` is ~3000 lines carrying multiple
+  responsibilities; the audit proposed moving codec logic out of it.
+
+Both were measured as Medium–High structural cost but no active defects.
+Close this ticket if the refactors are judged not worth the churn.
+
+---
+
 ## §B — Blocked (external resources)
 
 **Status:** 1 blocked item. Cannot make progress without external input.
