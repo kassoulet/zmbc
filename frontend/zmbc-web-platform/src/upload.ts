@@ -34,6 +34,7 @@ import {
   type GopStatsResult,
   pixelFormatLabel as gopPixelLabel,
 } from "zmbc-web-player-shared/gop-stats";
+import { metaEntriesFromPayload, withMetaChunk } from "zmbc-web-player-shared/meta-stamp";
 
 /**
  * How much of a `.zmbc` to read for inspection.
@@ -1390,8 +1391,16 @@ async function uploadToS3(): Promise<void> {
     throw new Error("S3 upload URL not configured (ZMBC_S3_UPLOAD_URL)");
   }
 
+  // Stamp the "META" chunk from the metadata form into the .zmbc body.
+  // `withMetaChunk` is lazy Blob composition (head parse + tail scan + Blob
+  // slice) — a multi-GB file is never materialised, so the streaming upload
+  // guarantee holds. With an empty form (no entries) the original bytes go
+  // up unchanged; the .meta.json sidecar is still uploaded afterwards for
+  // sidecar consumers (uploadMetaSidecar below).
+  const body = await withMetaChunk(state.file!, metaEntriesFromPayload(buildMetaPayload()));
+
   const fileName = state.file!.name;
-  const fileSize = state.file!.size;
+  const fileSize = body.size;
   const fileSizeMB = (fileSize / 1024 / 1024).toFixed(1);
   console.log(`[upload] S3 upload: "${fileName}" (${fileSizeMB} MB) to ${uploadUrl}`);
 
@@ -1457,9 +1466,10 @@ async function uploadToS3(): Promise<void> {
   formData.append("Cache-Control", cacheControl);
 
   // The file must be the last field for S3-compatible presigned POST.
-  // `uploadBody()` is the `File` itself, so XHR streams it from disk — a
-  // multi-gigabyte upload never becomes a multi-gigabyte allocation.
-  formData.append("file", uploadBody()!, fileName);
+  // `body` is the original File (or a lazy Blob composition with the META
+  // chunk appended), so XHR streams it from disk — a multi-gigabyte upload
+  // never becomes a multi-gigabyte allocation.
+  formData.append("file", body, fileName);
 
   await new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
