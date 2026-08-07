@@ -1,0 +1,255 @@
+//! end-to-end: per-GOP integer-zoom detection.
+//!
+//! An ambiguous DOS resolution (640×400 — native, or a 2× capture of
+//! 320×200?) cannot be decided from a probe-time sample: the capture may
+//! open with a solid intro and only later reveal scaled content, and the
+//! answer can differ per GOP. The encoder now examines EVERY frame of
+//! EVERY GOP at seal time and decides per GOP — solid-intro GOPs keep
+//! source dims, scaled-content GOPs are downscaled to the DOS base, and
+//! the per-GOP `gop_width`/`gop_height` lead-in carries each GOP's own
+//! dims (header = source/max dims + `FLAG_HAS_PER_GOP_VARIANTS`).
+//!
+//! These tests drive the REAL `zmbc-encoder encode` binary. Fixtures are
+//! DETERMINISTIC rawvideo bgra frames (wrapped into AVI by ffmpeg) so the
+//! per-frame zoom votes are guaranteed:
+//!
+//! - native 640×400 per-pixel noise → every 2×2 block non-uniform → all
+//!   GOPs stay 640×400;
+//! - a 320×200 noise base upscaled 2× (each base pixel → 2×2 block) →
+//!   every 2×2 block uniform → all GOPs drop to 320×200;
+//! - a concat of a solid-black intro + scaled content → GOP 0 keeps
+//!   640×400 (solid frames abstain), GOP 1 drops to 320×200.
+//!
+//! Skipped (with an explanation) when ffmpeg is unavailable, matching the
+//! other e2e suites.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "zmbc-e2e-per-gop-zoom-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        TestDir(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn encoder_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_zmbc-encoder"))
+}
+
+/// A per-pixel pattern where every 2×2 block is guaranteed non-uniform:
+/// each channel changes by > 4 (the detector tolerance) between any two
+/// neighbouring pixels, so native content can never vote for a zoom.
+fn native_pixel(x: u32, y: u32) -> [u8; 4] {
+    [
+        ((x * 17 + y * 13) % 256) as u8,
+        ((x * 19 + y * 29) % 256) as u8,
+        ((x * 31 + y * 7) % 256) as u8,
+        255,
+    ]
+}
+
+/// Generate a bgra rawvideo AVI of `frames` deterministic frames (pixel
+/// function evaluated per pixel; `w`×`h`), wrapped by ffmpeg.
+fn make_pixel_video(
+    dir: &Path,
+    name: &str,
+    w: u32,
+    h: u32,
+    frames: u32,
+    pixel: impl Fn(u32, u32) -> [u8; 4],
+) -> PathBuf {
+    let raw_path = dir.join(format!("{name}.raw"));
+    let mut raw = Vec::with_capacity((w * h * 4) as usize * frames as usize);
+    for _ in 0..frames {
+        for y in 0..h {
+            for x in 0..w {
+                raw.extend_from_slice(&pixel(x, y));
+            }
+        }
+    }
+    std::fs::write(&raw_path, &raw).expect("write raw frames");
+    let out = dir.join(name);
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error"])
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-s",
+            &format!("{w}x{h}"),
+            "-r",
+            "30",
+            "-i",
+        ])
+        .arg(&raw_path)
+        .args([
+            "-frames:v",
+            &frames.to_string(),
+            "-c:v",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+        ])
+        .arg(&out)
+        .status()
+        .expect("spawn ffmpeg");
+    let _ = std::fs::remove_file(&raw_path);
+    assert!(status.success(), "ffmpeg rawvideo wrap failed for {name}");
+    out
+}
+
+/// Run `zmbc-encoder encode` over the given inputs into one output.
+fn encode(inputs: &[&Path], out: &Path, keyframe_interval: usize, concat: bool) {
+    let mut cmd = Command::new(encoder_bin());
+    cmd.arg("encode").arg("--from-video");
+    for i in inputs {
+        cmd.arg(i);
+    }
+    if concat {
+        cmd.arg("--concat");
+    }
+    cmd.args(["-o"])
+        .arg(out)
+        .args(["--keyframe-interval", &keyframe_interval.to_string()])
+        .arg("--no-audio")
+        .arg("--no-per-gop-pal8-detect");
+    let status = cmd.status().expect("spawn zmbc-encoder");
+    assert!(
+        status.success(),
+        "encode failed: {} -> {}",
+        inputs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" + "),
+        out.display()
+    );
+}
+
+/// Read back the header dims + per-GOP dims from the .zmbc.
+fn gop_dims(zmbc: &Path) -> (u16, u16, Vec<(u16, u16)>) {
+    use zmbc_core::SeekableZmbcReader;
+    let f = std::fs::File::open(zmbc).expect("open .zmbc");
+    let mut reader = SeekableZmbcReader::new(f).expect("parse .zmbc header");
+    let header = reader.header().clone();
+    let stats = reader.gop_stats().expect("read per-GOP stats");
+    let dims: Vec<(u16, u16)> = stats.iter().map(|s| (s.gop_width, s.gop_height)).collect();
+    (header.width, header.height, dims)
+}
+
+/// Genuinely-native 640×400 content (per-pixel noise: every 2×2 block
+/// non-uniform) must stay 640×400 in every GOP.
+#[test]
+fn per_gop_zoom_keeps_native_content_at_source_resolution() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
+    let dir = TestDir::new("native");
+    let src = make_pixel_video(dir.path(), "native.avi", 640, 400, 60, native_pixel);
+    let out = dir.path().join("native.zmbc");
+    encode(&[&src], &out, 30, false);
+
+    let (w, h, dims) = gop_dims(&out);
+    assert_eq!((w, h), (640, 400), "header keeps source dims");
+    assert_eq!(dims.len(), 2, "60 frames @ interval 30 → 2 GOPs");
+    assert!(
+        dims.iter().all(|&d| d == (640, 400)),
+        "native content must not be downscaled: {dims:?}"
+    );
+}
+
+/// A nearest-neighbour 2× upscale of 320×200 content (every 2×2 block
+/// uniform) must be downscaled to 320×200 in every GOP.
+#[test]
+fn per_gop_zoom_downscales_scaled_content() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
+    let dir = TestDir::new("scaled");
+    let src = make_pixel_video(dir.path(), "scaled.avi", 640, 400, 60, |x, y| {
+        native_pixel(x / 2, y / 2)
+    });
+    let out = dir.path().join("scaled.zmbc");
+    encode(&[&src], &out, 30, false);
+
+    let (w, h, dims) = gop_dims(&out);
+    assert_eq!((w, h), (640, 400), "header keeps the source/max dims");
+    assert_eq!(dims.len(), 2, "60 frames @ interval 30 → 2 GOPs");
+    assert!(
+        dims.iter().all(|&d| d == (320, 200)),
+        "scaled content must be downscaled per GOP: {dims:?}"
+    );
+}
+
+/// The xtal_004 profile: a concat of a solid-black intro (30 frames) and
+/// 2×-scaled content (30 frames) must yield a MIXED file — GOP 0 keeps
+/// 640×400 (solid → abstains), GOP 1 drops to 320×200.
+#[test]
+fn per_gop_zoom_mixed_solid_intro_and_scaled_content() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
+    let dir = TestDir::new("mixed");
+    let intro = make_pixel_video(dir.path(), "intro.avi", 640, 400, 30, |_, _| [0, 0, 0, 255]);
+    let content = make_pixel_video(dir.path(), "content.avi", 640, 400, 30, |x, y| {
+        native_pixel(x / 2, y / 2)
+    });
+    let out = dir.path().join("mixed.zmbc");
+    encode(&[&intro, &content], &out, 30, true);
+
+    let (w, h, dims) = gop_dims(&out);
+    assert_eq!((w, h), (640, 400), "header keeps the source/max dims");
+    assert_eq!(dims, vec![(640, 400), (320, 200)]);
+    // The header must advertise per-GOP variants (dimensions may differ
+    // from the header), or `verify`'s audit would flag the
+    // mixed-dim file. Belt-and-suspenders: run the real verify binary.
+    use zmbc_core::SeekableZmbcReader;
+    let f = std::fs::File::open(&out).expect("open .zmbc");
+    let reader = SeekableZmbcReader::new(f).expect("parse .zmbc header");
+    assert!(
+        reader.header().flags.has_per_gop_variants(),
+        "mixed per-GOP dims require FLAG_HAS_PER_GOP_VARIANTS"
+    );
+    let status = Command::new(encoder_bin())
+        .arg("verify")
+        .args(["--input"])
+        .arg(&out)
+        .status()
+        .expect("spawn zmbc-encoder verify");
+    assert!(
+        status.success(),
+        "verify must pass on a per-GOP-zoom file with mixed dims"
+    );
+}

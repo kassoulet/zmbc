@@ -138,6 +138,7 @@ fn main() {
             multi_res,
             force_integer_zoom,
             no_per_gop_pal8_detect,
+            no_per_gop_zoom,
             concat,
             no_concat,
             meta,
@@ -174,6 +175,7 @@ fn main() {
             multi_res,
             force_integer_zoom,
             !no_per_gop_pal8_detect, // auto-detection enabled by default
+            !no_per_gop_zoom,        // per-GOP integer-zoom detection enabled by default
             &match parse_meta_pairs(&meta) {
                 Ok(pairs) => pairs,
                 Err(e) => {

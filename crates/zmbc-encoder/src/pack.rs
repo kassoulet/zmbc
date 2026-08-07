@@ -277,6 +277,7 @@ pub(crate) fn run_encode_dispatch(
     multi_res: bool,
     force_integer_zoom: bool,
     per_gop_pal8_detect: bool,
+    per_gop_zoom: bool,
     meta_pairs: &[(String, String)],
     concat: bool,
     no_concat: bool,
@@ -319,6 +320,7 @@ pub(crate) fn run_encode_dispatch(
             loose_concat,
             multi_res,
             per_gop_pal8_detect,
+            per_gop_zoom,
             meta_pairs,
         );
     }
@@ -509,6 +511,7 @@ fn run_encode_from_video_dispatch(
     loose_concat: bool,
     multi_res: bool,
     per_gop_pal8_detect: bool,
+    per_gop_zoom: bool,
     meta_pairs: &[(String, String)],
 ) -> Result<(), String> {
     // per-GOP variants: BOTH concat entry points — auto-detected
@@ -547,6 +550,7 @@ fn run_encode_from_video_dispatch(
             thumbgrid_path,
             per_gop_time_audio,
             per_gop_pal8_detect,
+            per_gop_zoom,
             meta_pairs,
         ),
         ConcatMode::Concat => {
@@ -590,6 +594,7 @@ fn run_encode_from_video_dispatch(
                 effective_multi_res,
                 per_gop_variants, // explicit --concat uses per-GOP variants too
                 per_gop_pal8_detect,
+                per_gop_zoom,
                 meta_pairs,
                 None, // single output — no batch bar
             )
@@ -641,6 +646,7 @@ fn run_encode_from_video_dispatch(
                     effective_multi_res,
                     per_gop_variants,
                     per_gop_pal8_detect,
+                    per_gop_zoom,
                     meta_pairs,
                     None, // single output — no batch bar
                 )
@@ -670,6 +676,7 @@ fn run_encode_from_video_dispatch(
                     effective_multi_res,
                     per_gop_variants,
                     per_gop_pal8_detect,
+                    per_gop_zoom,
                     meta_pairs,
                 )
             }
@@ -707,6 +714,7 @@ fn run_encode_no_concat(
     thumbgrid_path: Option<&str>,
     per_gop_time_audio: bool,
     per_gop_pal8_detect: bool,
+    per_gop_zoom: bool,
     meta_pairs: &[(String, String)],
 ) -> Result<(), String> {
     if from_video.is_empty() {
@@ -788,6 +796,7 @@ fn run_encode_no_concat(
             false, // multi_res: irrelevant for single-input encodes
             false, // per_gop_variants: single-input encodes have one format
             per_gop_pal8_detect,
+            per_gop_zoom,
             meta_pairs,
             batch.as_ref(),
         );
@@ -841,6 +850,7 @@ fn run_encode_auto_groups(
     multi_res: bool,
     per_gop_variants: bool,
     per_gop_pal8_detect: bool,
+    per_gop_zoom: bool,
     meta_pairs: &[(String, String)],
 ) -> Result<(), String> {
     if !output_is_directory(output) {
@@ -914,6 +924,7 @@ fn run_encode_auto_groups(
             multi_res || per_gop_variants,
             per_gop_variants,
             per_gop_pal8_detect,
+            per_gop_zoom,
             meta_pairs,
             batch.as_ref(),
         );
@@ -2380,6 +2391,7 @@ mod tests {
             None, // thumbgrid_path: no thumbnails in these dispatch tests
             false,
             true,
+            true,
             &[],
         )
         .unwrap_err();
@@ -2415,6 +2427,7 @@ mod tests {
             None, // thumbgrid_path: no thumbnails in these dispatch tests
             false,
             true,
+            true,
             &[],
         )
         .unwrap_err();
@@ -2448,6 +2461,7 @@ mod tests {
             3,
             None, // thumbgrid_path: no thumbnails in these dispatch tests
             false,
+            true,
             true,
             &[],
         )
@@ -2483,6 +2497,7 @@ mod tests {
             3,
             Some("out-thumbgrid.avif"), // explicit path → must error
             false,
+            true,
             true,
             &[],
         )

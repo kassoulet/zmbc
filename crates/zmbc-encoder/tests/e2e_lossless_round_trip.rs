@@ -709,6 +709,10 @@ fn run_encoder_pack(
     // tests — auto-detection would re-encode low-colour GOPs as PAL8,
     // breaking the byte-exact comparison against the source pixel format.
     cmd.arg("--no-per-gop-pal8-detect");
+    // disable per-GOP integer-zoom for lossless round-trip tests —
+    // a 640×400 fixture like xtal_004 would otherwise be downscaled to
+    // 320×200 per GOP, breaking the byte-exact comparison at source dims.
+    cmd.arg("--no-per-gop-zoom");
     cmd.stdin(std::process::Stdio::null());
     let status = cmd.status().expect("spawn cargo run --bin zmbc-encoder");
     assert!(

@@ -289,6 +289,15 @@ pub(crate) enum Commands {
         #[arg(long)]
         no_per_gop_pal8_detect: bool,
 
+        /// disable per-GOP integer-zoom detection. Ambiguous DOS
+        /// resolutions (e.g. 640×400 = 2×320×200) are normally examined
+        /// frame-by-frame per GOP and downscaled when a GOP's frames
+        /// confirm an integer zoom. Pass this flag to keep every GOP at
+        /// the source resolution (probe-time sampling is gone — this is
+        /// the only way to keep uniform output dims for such sources).
+        #[arg(long)]
+        no_per_gop_zoom: bool,
+
         /// Write metadata into the .zmbc META chunk. Repeatable.
         /// Format: `--meta key=value`. Example: `--meta title="My Demo"
         /// --meta author=Alice --meta pouet_id=62`.

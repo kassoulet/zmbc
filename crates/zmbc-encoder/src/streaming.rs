@@ -119,8 +119,8 @@ use crate::footer_tracker::{reconcile_written_frame_count, FooterIndexTracker};
 use crate::pack::{effective_audio_sample_rate, keyframe_interval_frames, BatchProgress};
 use crate::temp::TempDir;
 use crate::validation::{
-    detect_zoom, detect_zoom_content_from_rgba_frames, detect_zoom_content_video,
-    is_dos_resolution, validate_concat_inputs, validate_reencode_target,
+    detect_zoom, gop_integer_zoom_factor, is_dos_resolution, validate_concat_inputs,
+    validate_reencode_target,
 };
 
 /// `--from-video` entry point.
@@ -154,6 +154,7 @@ pub(crate) fn run_encode_from_video(
     multi_res: bool,
     per_gop_variants: bool,
     per_gop_pal8_detect: bool,
+    per_gop_zoom: bool,
     meta_pairs: &[(String, String)],
     batch: Option<&BatchProgress>,
 ) -> Result<(), String> {
@@ -345,12 +346,49 @@ pub(crate) fn run_encode_from_video(
     // all inputs already share the same resolution. The codec block
     // dims are per-input: in variants mode each input's block grid
     // follows its own pixel format's bpp (8×8 for pal8, 4×4 otherwise).
+    //
+    // per-GOP integer-zoom candidates are resolved BEFORE this
+    // loop: an ambiguous DOS resolution (e.g. 640×400 — native, or a 2×
+    // capture of 320×200?) cannot be decided at probe time from a sample
+    // — the capture may open with a solid intro and only later reveal
+    // scaled content, and the answer can differ per GOP. So a candidate
+    // (an exact DOS res that is also an integer multiple ≥ 2 of a smaller
+    // DOS base) is NOT pre-scaled here: the frame pipe / native reader
+    // emits source resolution, and every GOP votes from ALL of its own
+    // frames at seal time (see [`seal_gop_zoom`]). Solid-intro GOPs keep
+    // source dims; scaled-content GOPs are downscaled nearest-neighbour
+    // to the base. `--force-integer-zoom` keeps its deterministic global
+    // semantics and disables this; `--loose-concat` without `--multi-res`
+    // coerces every input to the first input's dims, so per-GOP zoom is
+    // disabled there too.
+    let mut per_gop_zoom_base: Vec<Option<(u16, u16)>> = Vec::with_capacity(probes.len());
+    for p in &probes {
+        let base = detect_zoom(p.width, p.height, true);
+        let candidate = per_gop_zoom
+            && !force_zoom
+            && !(loose_concat && !multi_res)
+            && is_dos_resolution(p.width, p.height)
+            && base.is_some();
+        per_gop_zoom_base.push(base.filter(|_| candidate));
+    }
+    let per_gop_zoom_active = per_gop_zoom_base.iter().any(Option::is_some);
+    if per_gop_zoom_active {
+        eprintln!(
+            "[zmbc-encoder] per-GOP integer-zoom: ambiguous DOS-res input(s) examined \
+             frame-by-frame per GOP (no probe-time sample; --no-per-gop-zoom disables)"
+        );
+    }
+
     let mut per_input_dims: Vec<(u16, u16)> = Vec::with_capacity(probes.len());
     for (input_idx, p) in probes.iter().enumerate() {
         let (bw, bh) = zmbc_core::block_dims_for_bpp(per_input_pf[input_idx].bpp());
         let mut w = p.width;
         let mut h = p.height;
-        // 1) dimension-only zoom detection (cheap)
+        // 1) dimension-only zoom detection (cheap). Fires for non-DOS
+        // multiples (e.g. 1280×800 → 640×400) and for
+        // `--force-integer-zoom`; exact DOS resolutions (640×400,
+        // 640×480) return `None` here and are left to the per-GOP
+        // detection above.
         if let Some((native_w, native_h)) = detect_zoom(p.width, p.height, force_zoom) {
             w = native_w;
             h = native_h;
@@ -360,59 +398,6 @@ pub(crate) fn run_encode_from_video(
                 p.height,
                 p.width / native_w
             );
-        } else if is_dos_resolution(p.width, p.height) && p.duration_secs > 0.0 {
-            eprintln!(
-                "[zoom-debug] ambiguous DOS res {}x{}, attempting content detection",
-                p.width, p.height
-            );
-            // 2) ambiguous native DOS resolution (e.g. 640×400 could be
-            //    native or a 2× scaled 320×200). Probe decoded pixels to
-            //    decide. Native ZMBV inputs decode a small in-process RGBA
-            //    sample; everything else shells out to ffmpeg.
-            let video_path = &video_paths[input_idx];
-            let result = if native_inputs[input_idx].is_some() {
-                match crate::native_avi::native_rgba_sample(video_path, p.width, p.height, 8) {
-                    Ok(frames) => Ok(detect_zoom_content_from_rgba_frames(
-                        &frames,
-                        p.width as usize,
-                        p.height as usize,
-                    )
-                    .and_then(|z| {
-                        let base_w = p.width / z as u16;
-                        let base_h = p.height / z as u16;
-                        // Mirror `detect_zoom_content_video`'s gate: only
-                        // accept a zoom whose base dims are a known DOS
-                        // resolution. Without this, a 4× vote on flat
-                        // 640×400 content (xtal_004's panels) would
-                        // rescale to 160×100 — a size no capture uses.
-                        if crate::validation::is_dos_resolution(base_w, base_h) {
-                            Some((base_w, base_h))
-                        } else {
-                            None
-                        }
-                    })),
-                    Err(e) => Err(e),
-                }
-            } else {
-                detect_zoom_content_video(video_path, p.width, p.height, p.duration_secs)
-            };
-            match result {
-                Ok(Some((native_w, native_h))) => {
-                    w = native_w;
-                    h = native_h;
-                    eprintln!(
-                        "[zmbc-encoder] content-detect rescale: {}x{} → {native_w}x{native_h} \
-                         ({}× zoom, nearest-neighbour)",
-                        p.width,
-                        p.height,
-                        p.width / native_w
-                    );
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("[zmbc-encoder] content zoom probe failed, ignoring: {e}");
-                }
-            }
         }
         let (clipped_w, clipped_h) = crate::validation::clip_to_block_aligned(w, h, bw, bh);
         if clipped_w != w || clipped_h != h {
@@ -672,7 +657,7 @@ pub(crate) fn run_encode_from_video(
         emit_footer,
         emit_time_audio,
         emit_time_audio,
-        multi_res,
+        multi_res || per_gop_zoom_active, // per-GOP dims may vary
         force_stamp_per_gop_pf, // /every GOP carries a pf byte when this is set
     );
     // ZIDX index entries carry per-GOP frame counts. §E.7: the ZIDX chunk
@@ -807,6 +792,11 @@ pub(crate) fn run_encode_from_video(
     let w_force_stamp = force_stamp_per_gop_pf;
     let w_zstd = zstd_level;
     let w_zlib = zlib_level;
+    // the main thread's per-GOP zoom vote needs the palette (pal8
+    // frames vote through their palette→RGBA expansion) — copy it out
+    // before `palette_for_encoder` is moved into the worker closures.
+    // ([u8; 768] is Copy; the worker gets its own owned copy.)
+    let zoom_palette: Option<[u8; 768]> = palette_for_encoder;
     let w_palette = palette_for_encoder;
     let w_audio_codec = audio_codec;
     let w_audio_rate = probe.audio_sample_rate;
@@ -942,13 +932,27 @@ pub(crate) fn run_encode_from_video(
                 let (prev_w, prev_h) = per_input_dims[vi - 1];
                 let k = frames.len();
                 let gop_start = abs_frame.saturating_sub(k);
+                // per-GOP integer-zoom on the previous input's
+                // frames (its own source dims / pixel layout / base)
+                // before sealing the boundary GOP.
+                let (gop_w, gop_h, scaled_frames) = seal_gop_zoom(
+                    frames,
+                    probes[vi - 1].width,
+                    probes[vi - 1].height,
+                    per_input_pf[vi - 1].bpp(),
+                    per_input_pf[vi - 1].bpp_bytes(),
+                    zoom_palette,
+                    per_gop_zoom_base[vi - 1],
+                    prev_w,
+                    prev_h,
+                );
                 gop_tx
                     .send((
                         next_seq_to_encode,
-                        prev_w,
-                        prev_h,
+                        gop_w,
+                        gop_h,
                         per_input_pf[vi - 1],
-                        frames,
+                        scaled_frames,
                         audio,
                         opus_timing_for(gop_start, k),
                     ))
@@ -973,6 +977,14 @@ pub(crate) fn run_encode_from_video(
         // Output dimensions for this input: the scale target, or the
         // source dimensions if no rescale is needed.
         let (clip_w, clip_h) = scale_target.unwrap_or((p_in.width, p_in.height));
+        // per-GOP zoom inputs are NOT pre-scaled (the pipe / native
+        // reader emits source resolution); these carry the source dims,
+        // the pixel layout for the per-GOP vote, and the candidate base.
+        let src_w = p_in.width;
+        let src_h = p_in.height;
+        let vote_bpp = input_pf.bpp();
+        let vote_bpp_bytes = input_pf.bpp_bytes();
+        let input_zoom = per_gop_zoom_base[vi];
         // In `--loose-concat` / per-GOP-variants mode every input's frames
         // are coerced to the first input's framerate (variants: the header
         // carries one framerate, so a differing input is `-r`-coerced);
@@ -1058,13 +1070,26 @@ pub(crate) fn run_encode_from_video(
 
                         let k = frames.len();
                         let gop_start = abs_frame.saturating_sub(k);
+                        // per-GOP integer-zoom on THIS input's
+                        // frames (all of them — no sampling) before sealing.
+                        let (gop_w, gop_h, gop_frames) = seal_gop_zoom(
+                            frames,
+                            src_w,
+                            src_h,
+                            vote_bpp,
+                            vote_bpp_bytes,
+                            zoom_palette,
+                            input_zoom,
+                            clip_w,
+                            clip_h,
+                        );
                         gop_tx
                             .send((
                                 next_seq_to_encode,
-                                clip_w,
-                                clip_h,
+                                gop_w,
+                                gop_h,
                                 input_pf,
-                                frames,
+                                gop_frames,
                                 audio,
                                 opus_timing_for(gop_start, k),
                             ))
@@ -1154,11 +1179,23 @@ pub(crate) fn run_encode_from_video(
             per_input_scale[last_idx].unwrap_or((probes[last_idx].width, probes[last_idx].height));
         let k = gop_frames.len();
         let gop_start = abs_frame.saturating_sub(k);
+        // per-GOP integer-zoom on the final input's trailing GOP.
+        let (gop_w, gop_h, gop_frames) = seal_gop_zoom(
+            gop_frames,
+            probes[last_idx].width,
+            probes[last_idx].height,
+            per_input_pf[last_idx].bpp(),
+            per_input_pf[last_idx].bpp_bytes(),
+            zoom_palette,
+            per_gop_zoom_base[last_idx],
+            last_w,
+            last_h,
+        );
         gop_tx
             .send((
                 next_seq_to_encode,
-                last_w,
-                last_h,
+                gop_w,
+                gop_h,
                 per_input_pf[last_idx],
                 gop_frames,
                 gop_audio,
@@ -1569,4 +1606,71 @@ fn stream_read_frames(
             }
         }
     }
+}
+
+/// per-GOP integer-zoom decision at GOP seal time.
+///
+/// When `zoom_base` is `Some` (this input is an ambiguous DOS
+/// resolution — e.g. 640×400 — that is also an integer multiple of a
+/// smaller DOS base), EVERY frame of the GOP is examined via
+/// [`gop_integer_zoom_factor`] — no sampling — and if a strict majority
+/// of the non-solid frames confirm an integer zoom factor whose base
+/// dims equal the DOS candidate, the whole GOP is downscaled
+/// nearest-neighbour to that base. Solid-intro GOPs abstain and keep
+/// `default_w × default_h`; native-content GOPs keep them too. The
+/// caller then encodes the returned frames at the returned dims, which
+/// the unconditional per-GOP `gop_width`/`gop_height` lead-in stamps on
+/// the block (the header carries the source/max dims, and the
+/// FLAG_HAS_PER_GOP_VARIANTS meta-bit is set so verify/decoders know
+/// dims may vary).
+///
+/// `frames` are raw pixels in the stream's own layout (`bpp` bytes per
+/// pixel, `palette` for pal8); both the ffmpeg pipe and the native ZMBV
+/// reader produce this contract, so the two paths share the decision.
+#[allow(clippy::too_many_arguments)]
+fn seal_gop_zoom(
+    frames: Vec<Vec<u8>>,
+    src_w: u16,
+    src_h: u16,
+    bpp: u8,
+    bpp_bytes: usize,
+    palette: Option<[u8; 768]>,
+    zoom_base: Option<(u16, u16)>,
+    default_w: u16,
+    default_h: u16,
+) -> (u16, u16, Vec<Vec<u8>>) {
+    let Some((base_w, base_h)) = zoom_base else {
+        return (default_w, default_h, frames);
+    };
+    let Some(n) = gop_integer_zoom_factor(
+        &frames,
+        src_w as usize,
+        src_h as usize,
+        bpp,
+        palette.as_ref(),
+    ) else {
+        return (default_w, default_h, frames);
+    };
+    let n = n as u16;
+    // Only accept a zoom whose base dims are the DOS candidate (and a
+    // known DOS resolution) — a 4× vote on flat 640×400 content would
+    // otherwise rescale to 160×100, a size no capture uses.
+    if n < 2 || src_w % n != 0 || src_h % n != 0 {
+        return (default_w, default_h, frames);
+    }
+    let (bw, bh) = (src_w / n, src_h / n);
+    if (bw, bh) != (base_w, base_h) || !is_dos_resolution(bw, bh) {
+        return (default_w, default_h, frames);
+    }
+    eprintln!(
+        "[zmbc-encoder] GOP zoom ({n}×): {src_w}x{src_h} → {bw}x{bh} (nearest-neighbour, {} frame(s))",
+        frames.len()
+    );
+    let scaled: Vec<Vec<u8>> = frames
+        .into_iter()
+        .map(|f| {
+            crate::native_avi::nearest_neighbor_resize_raw(&f, src_w, src_h, bpp_bytes, bw, bh)
+        })
+        .collect();
+    (bw, bh, scaled)
 }

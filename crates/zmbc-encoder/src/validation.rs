@@ -17,7 +17,6 @@ use std::io::Write;
 use zmbc_core::PixelFormat;
 
 use crate::ffmpeg::VideoProbe;
-use crate::temp::TempDir;
 
 /// Known DOS display resolutions. Used by `detect_zoom` and the
 /// content-based zoom detection to decide whether a source is already
@@ -105,8 +104,6 @@ pub(crate) fn detect_zoom(width: u16, height: u16, force_zoom: bool) -> Option<(
 // in `validation.rs` so both the desktop encoder and any future crate
 // can share it.
 
-/// Number of frames to sample for content-based zoom detection.
-const ZOOM_SAMPLE_COUNT: usize = 5;
 /// RGB channel difference that still counts as "the same" pixel. This
 /// absorbs mild re-compression artifacts while keeping the false-
 /// positive rate low for native high-resolution content.
@@ -118,103 +115,67 @@ const ZOOM_UNIFORM_THRESHOLD: f64 = 0.95;
 /// agree on the same zoom factor for the vote to be accepted.
 const ZOOM_VOTE_THRESHOLD: f64 = 0.50;
 
-/// Try to detect an integer zoom by sampling several frames from the
-/// video with `ffmpeg` and analyzing their pixel content.
+/// Per-GOP integer-zoom vote over ALL of a GOP's raw frames.
 ///
-/// Returns `Some((base_w, base_h))` when the sampled frames consistently
-/// contain N×N repeating pixel blocks, otherwise `None`.
-pub(crate) fn detect_zoom_content_video(
-    video_path: &str,
-    width: u16,
-    height: u16,
-    duration_secs: f64,
-) -> Result<Option<(u16, u16)>, String> {
-    if width == 0 || height == 0 || duration_secs <= 0.0 {
-        return Ok(None);
+/// The streaming encoder cannot decide an ambiguous DOS resolution
+/// (e.g. 640×400 — native, or a 2× capture of 320×200?) from a probe-time
+/// sample: the capture may open with a solid intro and only later reveal
+/// scaled content, and the answer can legitimately differ per GOP. So
+/// when the encode loop seals a GOP, EVERY frame of that GOP is examined:
+/// each non-solid frame is converted to RGBA and votes for its largest
+/// uniform N×N block factor (see [`detect_zoom_content_frame`]); the
+/// vote is resolved exactly like the batch sampler
+/// ([`detect_zoom_content_from_rgba_frames`]) — a factor wins only with a
+/// strict majority of the valid votes, ties toward the smaller factor.
+///
+/// `frames` are raw pixels in the stream's own layout (`bpp` bytes per
+/// pixel per [`zmbc_core::PixelFormat::bpp`]); `palette` is only read for
+/// 8bpp (pal8) frames. Solid frames abstain; an all-solid GOP (a long
+/// intro/credits run) therefore votes `None` and keeps its source
+/// resolution. The caller gates the result through
+/// [`is_dos_resolution`] on the base dims and downscales when it holds.
+pub(crate) fn gop_integer_zoom_factor(
+    frames: &[Vec<u8>],
+    width: usize,
+    height: usize,
+    bpp: u8,
+    palette: Option<&[u8; 768]>,
+) -> Option<usize> {
+    let bppb = match bpp {
+        8 => 1,
+        15 | 16 => 2,
+        24 => 3,
+        _ => 4,
+    };
+    let frame_bytes = width * height * bppb;
+    if frame_bytes == 0 {
+        return None;
     }
-
-    let frames = sample_video_frames_rgba(video_path, width, height, duration_secs)?;
-    if frames.is_empty() {
-        return Ok(None);
-    }
-
-    eprintln!(
-        "[zoom-debug] sampled {} frames for {width}x{height}",
-        frames.len()
-    );
-    let zoom = detect_zoom_content_from_rgba_frames(&frames, width as usize, height as usize);
-    eprintln!("[zoom-debug] detect_zoom_content_from_rgba_frames -> {zoom:?}");
-    Ok(zoom.and_then(|n| {
-        let base_w = width / (n as u16);
-        let base_h = height / (n as u16);
-        // Only accept a zoom whose base dimensions are a known DOS
-        // resolution. This prevents accidental downscaling to weird
-        // arbitrary sizes.
-        if is_dos_resolution(base_w, base_h) {
-            Some((base_w, base_h))
-        } else {
-            None
-        }
-    }))
-}
-
-/// Sample up to `ZOOM_SAMPLE_COUNT` raw RGBA frames from the video
-/// using `ffmpeg` fast-seek. Frames are spread evenly across the
-/// duration, avoiding the very first and last frames where seek may
-/// be unreliable.
-fn sample_video_frames_rgba(
-    video_path: &str,
-    width: u16,
-    height: u16,
-    duration_secs: f64,
-) -> Result<Vec<Vec<u8>>, String> {
-    use std::process::{Command, Stdio};
-
-    let staging = TempDir::new("zmbc-zoom-probe");
-    let mut frames = Vec::with_capacity(ZOOM_SAMPLE_COUNT);
-    let expected_bytes = width as usize * height as usize * 4;
-
-    for i in 1..=ZOOM_SAMPLE_COUNT {
-        let fraction = i as f64 / (ZOOM_SAMPLE_COUNT as f64 + 1.0);
-        let seek_secs = duration_secs * fraction;
-        let out_path = staging.path().join(format!("frame_{i}.raw"));
-
-        let status = Command::new("ffmpeg")
-            .arg("-y")
-            .args(["-hide_banner", "-loglevel", "error", "-nostats"])
-            // Place `-ss` AFTER `-i` so ffmpeg decodes up to the seek
-            // point from a keyframe rather than fast-seeking, which can
-            // land on non-keyframes and produce blank/corrupt probe
-            // frames. Slower, but accuracy matters more than speed here.
-            .args(["-i", video_path])
-            .arg("-ss")
-            .arg(seek_secs.to_string())
-            .args(["-an", "-frames:v", "1"])
-            .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
-            .arg(&out_path)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("failed to spawn ffmpeg for zoom probe: {e}"))?
-            .status;
-
-        if !status.success() {
+    let palette = palette.unwrap_or(&[0u8; 768]);
+    // Memory: the non-solid RGBA frames are all held simultaneously (up
+    // to ~255 MiB at 640×400 × 255 frames) — within the pipeline's
+    // documented ~2-GOP budget, and bounded by the GOP size. A future
+    // streaming aggregation with a reused `raw_to_rgba_into` scratch
+    // could bound this to one frame, at the cost of duplicating the
+    // vote-resolution logic here.
+    let mut rgba_frames: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
+    for frame in frames {
+        if frame.len() < frame_bytes {
             continue;
         }
-
-        let raw = match std::fs::read(&out_path) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-
-        // Guard against short reads (e.g. failed seek produced a partial
-        // frame).
-        if raw.len() < expected_bytes {
+        // Cheap raw pre-check: a frame that is uniform at the raw byte
+        // level is certainly solid in RGBA too, and solid frames abstain
+        // from the vote anyway — skip the conversion + full-frame scan
+        // for intro/credits frames before the encoder is even asked.
+        if raw_is_solid(frame, frame_bytes, bppb) {
             continue;
         }
-        frames.push(raw);
+        rgba_frames.push(zmbc_core::raw_to_rgba(frame, bpp, palette));
     }
-
-    Ok(frames)
+    if rgba_frames.is_empty() {
+        return None;
+    }
+    detect_zoom_content_from_rgba_frames(&rgba_frames, width, height)
 }
 
 /// Vote across several RGBA frames to determine an integer zoom factor.
@@ -358,6 +319,36 @@ fn is_solid_frame(pixels: &[u8], _width: usize, _height: usize) -> bool {
             || (chunk[1].max(first[1]) - chunk[1].min(first[1])) as usize > tolerance
             || (chunk[2].max(first[2]) - chunk[2].min(first[2])) as usize > tolerance
         {
+            return false;
+        }
+    }
+    true
+}
+
+/// Cheap "is this raw frame solid" pre-check over up to 32
+/// sampled pixels in the frame's own byte layout, mirroring
+/// [`is_solid_frame`]'s spread. Used to skip the RGBA conversion + full
+/// block scan for obviously-solid frames (intros, credits, empty
+/// screens) before the per-GOP zoom vote.
+///
+/// The comparison is BYTE-EXACT (tolerance 0): only a frame whose raw
+/// bytes are identical across all samples is skipped, and byte-identical
+/// raw pixels are certainly solid in RGBA, so skipping is exactly
+/// equivalent to the RGBA solid-abstention. A tolerance on raw bytes
+/// would NOT be equivalent — for rgb565 a 5-bit channel diff of 4
+/// expands via bit-replication to an RGBA diff of ~32 (over the RGBA
+/// check's tolerance), and for pal8 index diffs say nothing about
+/// palette-colour distance — so tolerance-0 keeps the RGBA
+/// [`is_solid_frame`] as the sole arbiter of near-solid frames.
+fn raw_is_solid(raw: &[u8], frame_bytes: usize, bppb: usize) -> bool {
+    let pixel_count = frame_bytes / bppb;
+    if pixel_count == 0 {
+        return true;
+    }
+    let first = &raw[..bppb];
+    let step = (pixel_count / 32).max(1);
+    for i in (0..pixel_count).step_by(step) {
+        if &raw[i * bppb..i * bppb + bppb] != first {
             return false;
         }
     }
@@ -513,6 +504,129 @@ mod zoom_content_tests {
             detect_zoom_content_from_rgba_frames(&frames, 16, 16),
             Some(4)
         );
+    }
+}
+
+// ── per-GOP integer-zoom unit tests ────────────────────────────────
+//
+// `gop_integer_zoom_factor` votes over ALL frames of a GOP (raw byte
+// layout, `bpp` bytes per pixel) instead of a probe-time sample. The
+// builders below emit rgb565 (bpp 16) and pal8 (bpp 8) raw frames; the
+// 640×400 dims mirror the xtal_004-style ambiguous DOS resolution.
+#[cfg(test)]
+mod gop_zoom_tests {
+    use super::gop_integer_zoom_factor;
+
+    const W: usize = 640;
+    const H: usize = 400;
+
+    /// rgb565 640×400 raw frame. When `scale` is 2, the frame is a
+    /// nearest-neighbour 2× upscale of a 320×200 base pattern — every
+    /// 2×2 block uniform (votes 2), 4×4 blocks non-uniform (gradient).
+    /// When `scale` is 1 the pattern is native (nothing uniform).
+    fn raw565(scale: usize) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(W * H * 2);
+        for y in 0..H {
+            for x in 0..W {
+                let bx = x / scale;
+                let by = y / scale;
+                let r = ((bx * 19 + by * 23) % 32) as u16;
+                let g = ((bx * 7 + by * 11) % 64) as u16;
+                let b = ((bx * 13 + by * 17) % 32) as u16;
+                let w = (r << 11) | (g << 5) | b;
+                raw.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        raw
+    }
+
+    fn solid565() -> Vec<u8> {
+        vec![0u8; W * H * 2]
+    }
+
+    /// pal8 640×400 raw index frame. `scale` 2 upscales a 320×200 base
+    /// index pattern (the palette is applied by `gop_integer_zoom_factor`).
+    fn raw_pal8(scale: usize) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(W * H);
+        for y in 0..H {
+            for x in 0..W {
+                let bx = x / scale;
+                let by = y / scale;
+                raw.push(((bx * 31 + by * 17) % 256) as u8);
+            }
+        }
+        raw
+    }
+
+    fn gray_palette() -> [u8; 768] {
+        let mut p = [0u8; 768];
+        for i in 0..256u16 {
+            p[i as usize * 3] = i as u8;
+            p[i as usize * 3 + 1] = i as u8;
+            p[i as usize * 3 + 2] = i as u8;
+        }
+        p
+    }
+
+    /// An all-solid GOP (a long black intro) must abstain and vote None
+    /// — the caller then keeps the source resolution.
+    #[test]
+    fn all_solid_gop_votes_none() {
+        let frames = vec![solid565(), solid565(), solid565()];
+        assert_eq!(gop_integer_zoom_factor(&frames, W, H, 16, None), None);
+    }
+
+    /// A GOP of genuinely-native 640×400 content must not be downscaled.
+    #[test]
+    fn native_content_gop_votes_none() {
+        let frames = vec![raw565(1), raw565(1)];
+        assert_eq!(gop_integer_zoom_factor(&frames, W, H, 16, None), None);
+    }
+
+    /// A GOP whose frames are all 2×-scaled content votes 2.
+    #[test]
+    fn scaled_content_gop_votes_2() {
+        let frames = vec![raw565(2), raw565(2), raw565(2)];
+        assert_eq!(gop_integer_zoom_factor(&frames, W, H, 16, None), Some(2));
+    }
+
+    /// The xtal_004 profile: a GOP that opens with solid black intro
+    /// frames then reveals 2×-scaled content — the solid frames abstain
+    /// and the content frames still carry a 2× majority.
+    #[test]
+    fn solid_intro_then_scaled_content_votes_2() {
+        let mut frames: Vec<Vec<u8>> = vec![solid565(), solid565()];
+        frames.extend([raw565(2), raw565(2), raw565(2)]);
+        assert_eq!(gop_integer_zoom_factor(&frames, W, H, 16, None), Some(2));
+    }
+
+    /// A minority of native-content frames must not flip a scaled GOP.
+    #[test]
+    fn scaled_majority_beats_native_minority() {
+        let mut frames = vec![raw565(1)];
+        frames.extend([raw565(2), raw565(2), raw565(2)]);
+        assert_eq!(gop_integer_zoom_factor(&frames, W, H, 16, None), Some(2));
+    }
+
+    /// pal8 frames vote through their palette (bpp 8 path): a 2×-scaled
+    /// index pattern must still resolve to 2×.
+    #[test]
+    fn pal8_scaled_gop_votes_2_through_palette() {
+        let palette = gray_palette();
+        let frames = vec![raw_pal8(2), raw_pal8(2)];
+        assert_eq!(
+            gop_integer_zoom_factor(&frames, W, H, 8, Some(&palette)),
+            Some(2)
+        );
+    }
+
+    /// A frame that is solid at the raw byte level is skipped before the
+    /// RGBA conversion — mixed with content frames the vote still lands.
+    #[test]
+    fn solid_frame_skipped_before_conversion() {
+        let mut frames = vec![solid565(), raw565(1)];
+        frames.extend([raw565(2), raw565(2)]);
+        assert_eq!(gop_integer_zoom_factor(&frames, W, H, 16, None), Some(2));
     }
 }
 

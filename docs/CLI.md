@@ -226,6 +226,7 @@ These flags work with all three input modes (`--from-video`,
 | `--force-pal8` | _(off)_ | Force 8-bit palettised encode (`--from-video`) |
 | `--force-rgb888` | _(off)_ | Force 24-bit RGB888 for the whole encode — every frame is converted on the ffmpeg pipe (native ZMBV sources fall back to ffmpeg for the conversion), the header declares RGB888, and per-GOP PAL8 auto-detection is disabled. Measured size impact vs source format: rgb565→rgb888 ~+4–7 %, pal8→rgb888 ~+4–55 % depending on content (`--from-video`) |
 | `--force-integer-zoom` | _(off)_ | Force integer-zoom PAR detection (`--from-video`) |
+| `--no-per-gop-zoom` | _(off)_ | disable per-GOP integer-zoom detection. Ambiguous DOS resolutions (e.g. 640×400 = 2×320×200) are normally examined frame-by-frame per GOP and downscaled when a GOP's frames confirm an integer zoom; pass this flag to keep every GOP at the source resolution (`--from-video`) |
 | `--loose-concat` | _(off)_ | Allow mismatched concat inputs (`--from-video`) |
 | `--multi-res` | _(off)_ | Preserve per-input resolution in concat (`--from-video`) |
 | `-w, --width <N>` | _(auto)_ | Width in pixels (`--input` only) |
