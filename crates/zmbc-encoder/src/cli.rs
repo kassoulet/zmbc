@@ -177,8 +177,9 @@ pub(crate) enum Commands {
         /// bgr0 sources included), the header declares RGB888, and the
         /// per-GOP PAL8 auto-detection is disabled so no GOP is
         /// re-palettised behind the flag's back. Useful for comparing
-        /// compressed sizes across pixel formats (see FORCE_RGB888.md).
-        /// Implies `--from-video`.
+        /// compressed sizes across pixel formats (measured impact:
+        /// rgb565→rgb888 ~+4–7 %, pal8→rgb888 ~+4–55 % depending on
+        /// content). Implies `--from-video`.
         #[arg(
             long,
             conflicts_with_all = ["input", "pixel_format", "force_pal8"],
