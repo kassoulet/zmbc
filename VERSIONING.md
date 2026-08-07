@@ -48,7 +48,7 @@ would be a breaking change requiring a MAJOR crate version bump.
 
 ## 3. Workspace Lockstep Versioning
 
-All five crates in the workspace **share the same version number** and are
+All ten crates in the workspace **share the same version number** and are
 released together:
 
 - `zmbc-core`
@@ -56,6 +56,11 @@ released together:
 - `zmbc-player`
 - `zmbc-inspect`
 - `zmbc-decoder-wasm`
+- `zmbc-encoder-wasm`
+- `zmbc-avi`
+- `zmbv-decoder`
+- `zmbc-worker`
+- `zmbc-worker-sheet`
 
 Rationale: the crates are tightly coupled — `zmbc-core` defines the wire
 format that all others consume. Releasing them independently would cause
@@ -86,7 +91,9 @@ the top of `CHANGELOG.md`).
 
 ## 5. Release Process
 
-1. **Bump versions** — update all 5 `Cargo.toml` files to the new version number.
+1. **Bump versions** — update all workspace crate `Cargo.toml` files to the
+   new version number (10 crates; the concrete 0.2.0 checklist is in
+   [`docs/RELEASE-0.2.0.md`](./docs/RELEASE-0.2.0.md)).
 2. **Update `CHANGELOG.md`** — move `[Unreleased]` entries to a dated release
    section.
 3. **Tag** — `git tag vX.Y.Z && git push --tags`.
