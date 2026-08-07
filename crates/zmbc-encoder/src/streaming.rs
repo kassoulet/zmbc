@@ -662,7 +662,7 @@ pub(crate) fn run_encode_from_video(
         multi_res,
         force_stamp_per_gop_pf, // /every GOP carries a pf byte when this is set
     );
-    // Footer-index entries carry per-GOP frame counts. §E.7: the ZIDX chunk
+    // ZIDX index entries carry per-GOP frame counts. §E.7: the ZIDX chunk
     // is reserved right after the header and rewritten in place once all
     // GOPs are written; readers find the GOP stream end from the Σ of entry
     // sizes, so the META chunk is appended after the GOPs. The header
@@ -1257,8 +1257,7 @@ pub(crate) fn run_encode_from_video(
     )?;
     debug_assert_eq!(actual_count as usize, total_frames);
 
-    // ── 15. Finalize footer (rewrites the reserved §E.7 ZIDX chunk, or
-    //          appends the legacy index at EOF) ────────────────────────
+    // ── 15. Finalize the reserved §E.7 ZIDX chunk (rewritten in place) ──
     footer
         .finalize(&mut writer)
         .map_err(|e| format!("footer finalize: {e}"))?;

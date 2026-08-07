@@ -241,7 +241,7 @@ fn render_output_section(output: &OutputStats) -> String {
         output
             .gop_count
             .map(|n| n.to_string())
-            .unwrap_or_else(|| "— (no footer index)".to_string()),
+            .unwrap_or_else(|| "— (no seek index)".to_string()),
     ));
     out.push_str(&row(
         "Mean GOP block size",
@@ -265,7 +265,7 @@ fn render_output_section(output: &OutputStats) -> String {
         },
     ));
     out.push_str(&row(
-        "Footer stream CRC-32C",
+        "Stream CRC-32C",
         match output.stream_crc32c {
             Some(c) => format!(
                 "0x{:08X}{}",
@@ -273,10 +273,10 @@ fn render_output_section(output: &OutputStats) -> String {
                 if output.stream_crc_verified {
                     " (verified)"
                 } else {
-                    " (footer corrupt, unverified)"
+                    " (corrupt, unverified)"
                 }
             ),
-            None => "— (no footer)".to_string(),
+            None => "— (no index)".to_string(),
         },
     ));
     // ── Space breakdown ────────────────────────────────────────────────────
@@ -301,8 +301,8 @@ fn render_output_section(output: &OutputStats) -> String {
 }
 
 /// Compute and render a space-usage breakdown: how the total file size
-/// is split between container overhead (header, GOP lead-ins, footer
-/// index, trailer, metadata), compressed video payload, and compressed
+/// is split between container overhead (header, GOP lead-ins, at-start
+/// ZIDX index, metadata), compressed video payload, and compressed
 /// audio payload — in absolute bytes and as a percentage of total.
 ///
 /// Layout used for the calculation:
@@ -311,9 +311,8 @@ fn render_output_section(output: &OutputStats) -> String {
 /// [GOPBlock 0: 27 B lead-in + video_0 + audio_0]
 /// ...
 /// [GOPBlock M-1: lead-in + video_M-1 + audio_M-1]
-/// [Footer Index: M × 4 B]
+/// [ZIDX Index: M × 5 B]
 /// [Metadata: metadata_size B]
-/// [Trailer: 16 B]
 /// ```
 fn render_space_breakdown(
     file_size_bytes: u64,
@@ -361,7 +360,7 @@ fn render_space_breakdown(
     out.push_str(&row(
         "Container overhead",
         format!(
-            "{} bytes ({:.2} MiB, {:.1}%) — header + {} GOP lead-ins + {} index entries + trailer + metadata",
+            "{} bytes ({:.2} MiB, {:.1}%) — header + {} GOP lead-ins + {} ZIDX index entries + metadata",
             container_overhead,
             container_overhead as f64 / (1024.0 * 1024.0),
             pct(container_overhead),

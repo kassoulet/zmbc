@@ -8,8 +8,9 @@
 //! 15-byte §6.35 per-GOP framerate/audio block) + payloads
 //! (one continuous zlib/zstd video stream per GOP + one continuous FLAC
 //! audio stream per GOP) with per-block CRC-32C integrity.
-//! 3. **Footer seek index** ([`footer`]) — optional index + trailer at EOF
-//! for `seek_to_frame` random-access.
+//! 3. **Seek index** ([`footer`]) — §E.7 at-start `"ZIDX"` index (reserved
+//! right after the header, rewritten in place) for `seek_to_frame`
+//! random-access.
 //! 4. **Inner ZMBZ codec** ([`decode`] / [`encode`]) — keyframe +
 //! motion-vector / per-pixel XOR-delta / raw-block encoding with
 //! FFmpeg-style bw×bh block walks for bpp 8 / 15 / 16 / 32.

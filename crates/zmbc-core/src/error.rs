@@ -56,21 +56,21 @@ pub enum ZmbzError {
     /// Inner-ZMBV delta opcode stream ran out of bytes mid-block.
     TruncatedDeltaOpcode,
 
-    // ── Footer / seek index ─────────────────────────────────────────────
-    /// No footer index is present on this file (header bit clear).
+    // ── Seek index (ZIDX) ────────────────────────────────────────────────
+    /// No seek index is present on this file (no at-start `"ZIDX"` chunk).
     NoFooterIndex,
-    /// Footer trailer's magic bytes do not match `b"ZIDX"`.
+    /// The chunk right after the header is not a `"ZIDX"` index (magic mismatch).
     BadFooterMagic([u8; 4]),
-    /// Footer file ended before a full trailer/index block could be read.
+    /// File ended before a full ZIDX index block could be read.
     FooterIndexTruncated {
         expected_bytes: usize,
         got_bytes: usize,
     },
-    /// Footer index points outside `[HEADER_SIZE, index_start)` (corruption).
+    /// Seek index points outside the file (corruption).
     FooterIndexOutOfBounds { offset: u64, index_start: u64 },
-    /// Footer index entries are not strictly monotonically increasing.
+    /// Seek index entries are not strictly monotonically increasing.
     FooterIndexNotMonotonic { prev: u64, next: u64, frame: usize },
-    /// Footer index entry-count disagrees with header's `frame_count`.
+    /// Seek index entry-count disagrees with the header's `frame_count`.
     FooterIndexWrongCount {
         header_count: u32,
         trailer_count: usize,
@@ -195,33 +195,33 @@ impl std::fmt::Display for ZmbzError {
             ),
             Self::TruncatedDeltaOpcode => write!(f, "delta frame ran out of bytes mid-block"),
 
-            // ── Footer ──
-            Self::NoFooterIndex => write!(f, "file has no footer index"),
-            Self::BadFooterMagic(b) => write!(f, "bad footer magic: {b:02X?} (expected ZIDX)"),
+            // ── Seek index ──
+            Self::NoFooterIndex => write!(f, "file has no seek index"),
+            Self::BadFooterMagic(b) => write!(f, "bad ZIDX magic: {b:02X?} (expected ZIDX)"),
             Self::FooterIndexTruncated {
                 expected_bytes,
                 got_bytes,
             } => write!(
                 f,
-                "footer truncated: expected {expected_bytes} index-entry bytes, got {got_bytes}"
+                "ZIDX index truncated: expected {expected_bytes} index-entry bytes, got {got_bytes}"
             ),
             Self::FooterIndexOutOfBounds {
                 offset,
                 index_start,
             } => write!(
                 f,
-                "footer index offset {offset} out of bounds [HEADER_SIZE, {index_start})"
+                "seek index offset {offset} out of bounds [HEADER_SIZE, {index_start})"
             ),
             Self::FooterIndexNotMonotonic { prev, next, frame } => write!(
                 f,
-                "footer index non-monotonic at frame {frame}: prev {prev} >= next {next}"
+                "seek index non-monotonic at frame {frame}: prev {prev} >= next {next}"
             ),
             Self::FooterIndexWrongCount {
                 header_count,
                 trailer_count,
             } => write!(
                 f,
-                "footer index count {trailer_count} disagrees with header count {header_count}"
+                "seek index count {trailer_count} disagrees with header count {header_count}"
             ),
             Self::FrameOutOfRange { target, count } => {
                 write!(

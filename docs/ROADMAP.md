@@ -402,7 +402,7 @@ get one `.zmbc` file back.
    - Option A (simpler): Transcode each AVI independently in sequence,
      concatenating the resulting `.zmbc` byte streams on the JS side.
      The WASM encoder's `encode_avi()` is called N times; the JS side
-     concatenates the GOP blocks and rebuilds the header/ZIDX footer.
+     concatenates the GOP blocks and rebuilds the header/ZIDX index.
    - Option B (cleaner): Add a new WASM encoder entry point
      `encode_avis(aviBytesArray, ...)` that handles multi-input internally.
      Shares the same streaming GOP pipeline, flushing a GOP at each input
@@ -973,10 +973,10 @@ auth account info, playback prefs).
 **Status:** [ ] open — Priority: Low
 
 Two small per-captain UX additions, grouped together since the store
-format is shared (`DocumentMetadata` null-separated name=value block before the footer):
+format is shared (`DocumentMetadata` null-separated name=value block appended after the GOP stream, §E.7):
 
 1. **Metadata tags:** Decide whether to add a small tags block (title,
-   author, capture date). Storage as null-separated name=value before footer. Trade-off:
+   author, capture date). Storage as null-separated name=value appended after the GOPs. Trade-off:
    extra bytes per file vs discoverability.
 2. **Store keyframe number to use as screenshot:** So that downstream
    tools (`zmbc-web-platform` thumbnails, `zmbc-inspect`'s default

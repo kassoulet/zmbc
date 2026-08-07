@@ -6,7 +6,7 @@ import { bppFromPixelFormat } from "./format-helpers";
  * Wasm decoder wrapper — loads .zmbc and decodes frames via stateful API.
  *
  * The web player MUST use **streaming mode** (`loadStreaming()`) for all
- * HTTP-backed loads: fetches the 36-byte header and footer index first,
+ * HTTP-backed loads: fetches the header and the at-start ZIDX index first,
  * then fetches individual GOP frame blocks on demand via HTTP `Range` /
  * `Content-Range` headers.
  *
@@ -417,7 +417,7 @@ async function fetchRange(url: string, start: number, end?: number): Promise<Uin
 
 /**
  * Manages lazy, on-demand loading of a `.zmbc` file from a URL via HTTP
- * Range requests. Fetches the header and footer index eagerly, then
+ * Range requests. Fetches the header and the at-start ZIDX index eagerly, then
  * individual frame blocks as needed.
  */
 export class ZmbcRemoteFile {
@@ -428,7 +428,7 @@ export class ZmbcRemoteFile {
   header: HeaderInfo | null = null;
   /** Raw header bytes (44 for chunked, 36 for flat). */
   headerBytes: Uint8Array | null = null;
-  /** Footer index entries (empty if no footer present). */
+  /** Seek index entries (empty if no index present). */
   indexEntries: FooterIndexEntry[] = [];
   /** Whether the server supports Range requests. */
   supportsRange: boolean = true;
@@ -460,7 +460,7 @@ export class ZmbcRemoteFile {
     this.url = url;
   }
 
-  /** Create and initialise: fetch header + footer index.
+  /** Create and initialise: fetch header + at-start ZIDX index.
    *
    *  One initial request reads the first `MIN_BATCH_FETCH_SIZE` bytes. That
    *  single response doubles as the Range-support probe, reports the total
@@ -1072,7 +1072,7 @@ export class Decoder {
   private _audioOnlyDecodes: number = 0;
   /** Total GOP blocks decoded (sync + background) since load. Incremented
    *  at the single `_decodeBlock` chokepoint. With per-GOP frame counts in
-   *  the footer index, a far backward seek decodes only the target block
+   *  the seek index, a far backward seek decodes only the target block
    *  (+ one prefetch), so this counter stays flat regardless of seek
    *  distance — the deferred backward-seek optimization's observable
    *  signature. Surfaced in the details overlay. */
@@ -1280,16 +1280,16 @@ export class Decoder {
   /**
    * Load a .zmbc from a URL using range-request streaming.
    *
-   * Fetches only the header and footer index eagerly (one initial range
+   * Fetches only the header and the at-start ZIDX index eagerly (one initial range
    * request); individual GOP frame blocks are fetched on demand via HTTP
    * Range requests, batched into aligned chunks of at least 1 MiB.
    *
    * **This is the only supported loading mode for URL-based playback.**
    * If the server does not support Range requests, or the file lacks a
-   * footer index, loading fails with an error — there is no fallback to
+   * seek index, loading fails with an error — there is no fallback to
    * full-file fetch. Use `loadFromArrayBuffer()` for in-memory files.
    *
-   * @throws Error if Range requests are not supported or no footer index.
+   * @throws Error if Range requests are not supported or no seek index.
    */
   async loadStreaming(url: string): Promise<HeaderInfo> {
     await this.initWasm();
@@ -1316,9 +1316,9 @@ export class Decoder {
     }
     if (this.remote.indexEntries.length === 0) {
       throw new Error(
-        "No footer index found in the .zmbc file. " +
-        "Streaming playback requires a footer seek index. " +
-        "Re-encode the file with `--footer-index` (default)."
+        "No seek index found in the .zmbc file. " +
+        "Streaming playback requires the at-start ZIDX seek index. " +
+        "Re-encode the file without `--no-footer-index` (the index is on by default)."
       );
     }
 
@@ -1492,7 +1492,7 @@ export class Decoder {
   /**
    * Decode a frame in streaming mode.
    *
-   * The footer index is per-GOP, not per-frame, so we fetch whole GOP
+   * The seek index is per-GOP, not per-frame, so we fetch whole GOP
    * blocks, decode them atomically, and queue the individual frames.
    * Sequential playback reuses the queued frames; seeks reset the queue
    * and walk forward from the first GOP.
@@ -1545,12 +1545,11 @@ export class Decoder {
     }
 
     // ── Backward / far-forward seek ──────────────────────────────────
-    // With per-GOP frame counts in the footer index (current 8-byte
-    // format), map the target frame to its containing GOP and jump
+    // With per-GOP frame counts in the §E.7 at-start ZIDX index (5-byte
+    // entries), map the target frame to its containing GOP and jump
     // straight there — no linear decode of every GOP from block 0 (the
-    // deferred backward-seek optimization). Falls back to a full reset
-    // (decode from the first GOP) for legacy 4-byte indexes, whose
-    // per-GOP frame counts are unknown.
+    // backward-seek optimization). Falls back to a full reset (decode
+    // from the first GOP) when the index carries no per-GOP counts.
     if (this._indexHasFrameCounts()) {
       const targetBlock = this._blockIndexForFrame(index);
       const isBackward = index < this._queueStartFrame;
@@ -2392,7 +2391,7 @@ export class Decoder {
     return Math.max(0, this._currentBlockIndex);
   }
 
-  /** Total number of GOP blocks in the file (from the footer index).
+  /** Total number of GOP blocks in the file (from the seek index).
    *  Returns 0 in full-file mode or when no index is available. */
   get totalGopBlocks(): number {
     if (this.remote) return this.remote.indexEntries.length;

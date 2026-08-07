@@ -334,7 +334,7 @@ fn block_payload_from_bytes(bytes: &[u8]) -> &[u8] {
 /// For flat files this delegates to [`zmbc_core::read_container_block`].
 /// For chunked files it walks chunks, skips metadata/unknown chunks, and
 /// returns the first GOP/Frame chunk payload as a [`ContainerBlock`].
-/// Returns `None` at EOF or when the `ZIDX` footer chunk is reached.
+/// Returns `None` at EOF or when the `ZIDX` chunk is reached.
 fn read_next_data_block<R: Read + std::io::Seek>(
     cursor: &mut R,
     current_frame: u32,

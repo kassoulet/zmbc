@@ -291,7 +291,7 @@ fn e2e_info_footer_details_shows_index() {
 
     // Footer banner and high-level fields.
     assert!(
-        stdout.contains("=== FOOTER INDEX ==="),
+        stdout.contains("=== SEEK INDEX ==="),
         "stdout should open footer section\n{stdout}"
     );
     assert!(

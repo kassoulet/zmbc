@@ -631,7 +631,7 @@ script using `s3 ls --recursive`.
 | Browse grid shows stale or placeholder content on a static host | `ZMBC_MEDIA_BASE_URL` unset, so the bundled `public/manifest.json` placeholder is served instead of the real catalog | Set it at build time (§5.3) |
 | `window.ZMBC_*` set in a `<script>` has no effect | Reading the global directly instead of via `media-base.ts` — Vite's `define` folded the read to the build-time literal | Use the `media-base.ts` accessors (§2.2) |
 | Upload fails with 403 | Presigned URL expired or S3 credentials wrong | Check `S3_ACCESS_KEY`/`S3_SECRET_KEY`; reduce clock skew |
-| "No footer index found" | `.zmbc` file encoded without `--footer-index` (default off?) | Re-encode with `--footer-index` (it's the default) |
+| "No seek index found" | `.zmbc` file encoded with `--no-footer-index` | Re-encode without `--no-footer-index` (the seek index is on by default) |
 | Browse grid empty | `catalog.json` missing or wrong URL | Verify `MEDIA_BASE_URL` + bucket has `catalog.json` |
 | Encoder WASM fails to load | WASM binary not built | `cd crates/zmbc-encoder-wasm && wasm-pack build` |
 | CORS error in console | S3 bucket CORS not configured | See §4.2 |

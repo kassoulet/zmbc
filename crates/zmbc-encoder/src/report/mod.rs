@@ -7,7 +7,7 @@
 //! 1. **Input** — ffprobe-derived stats (resolution / framerate / pixel
 //! format / audio params / duration / bitrate / container) sampled
 //! before encode.
-//! 2. **Output** — `.zmbc` header + footer-derived stats (file size,
+//! 2. **Output** — `.zmbc` header + seek-index-derived stats (file size,
 //! GOP count, stream CRC-32C verification, mean GOP size) sampled
 //! from the just-written file via `SeekableZmbcReader`.
 //! 3. **Conversion** — encode-time measurements the encoder captures
@@ -62,7 +62,7 @@ pub use types::InputStats;
 /// resolution + pixel format from the GOP's own lead-in (heterogeneous
 /// variants concat: inputs can vary per GOP). Unknown dims/pf render as
 /// an em-dash. Returns an empty string when there are no stats (e.g. a
-/// file written without a footer index).
+/// file written without a seek index).
 pub(crate) fn render_per_gop_terminal_summary(per_gop_stats: &[zmbc_core::GopStat]) -> String {
     if per_gop_stats.is_empty() {
         return String::new();

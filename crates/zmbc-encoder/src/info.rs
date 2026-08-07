@@ -1,4 +1,4 @@
-//! `info` subcommand — header inspection + footer-index diagnostics.
+//! `info` subcommand — header + seek-index inspection.
 //!
 //! Extracted from `main.rs` as part of REFACTOR.md task #4 (continue
 //! the `main.rs` split). This module owns:
@@ -100,8 +100,8 @@ pub(crate) fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), Stri
     // `emit!(w, w, ...)` is the module-scope macro; see top of file.
 
     // Use SeekableZmbcReader so we can get the frame count from the
-    // footer index without walking the whole stream. Falls back to
-    // the streaming ZmbcReader path when the footer is absent.
+    // seek index without walking the whole stream. Falls back to
+    // the streaming ZmbcReader path when the index is absent.
     let file = File::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
     let mut seekable = SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
 
@@ -178,17 +178,17 @@ pub(crate) fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), Stri
         emit!(w, "Frame Count:          {}", header.frame_count);
     }
 
-    // Use the footer index when present — no need to walk the stream.
+    // Use the seek index when present — no need to walk the stream.
     let indexed = seekable.index().map(|idx| idx.len());
     let reported = match indexed {
         Some(n) => {
-            // The footer index stores one entry per GOP, not per frame,
+            // The seek index stores one entry per GOP, not per frame,
             // so `n` is the GOP count. Comparing it directly to the
             // header frame_count is misleading for multi-GOP files.
             n as u64
         }
         None => {
-            // No footer index — walk the stream to count frames.
+            // No seek index — walk the stream to count frames.
             let mut walked_frames: u64 = 0;
             while seekable
                 .next_frame()
@@ -211,14 +211,10 @@ pub(crate) fn run_info_basic<W: Write>(path: &str, w: &mut W) -> Result<(), Stri
     Ok(())
 }
 
-/// Print the parsed footer index and verify the trailer's stream CRC-32C
-/// against a fresh header+frame walk. The `--footer-details` path of the
-/// `info` subcommand surfaces every reader-reachable artifact (index,
-/// keyframes, byte offsets, trailer CRC) for inspector-side validation.
-/// The CRC re-derivation re-walks `header || frame_blocks` and compares
-/// against the trailer-stored value, so one-shot corruption invisible to
-/// the per-frame CRC (or to the header alone) shows up as a clear
-/// `[MISMATCH]` line instead of a silent acceptance.
+/// Print the parsed §E.7 at-start ZIDX seek index. The `--footer-details`
+/// path of the `info` subcommand surfaces every reader-reachable artifact
+/// (index chunk offset, entry count, keyframe indices, per-GOP offsets)
+/// for inspector-side validation.
 fn run_info_footer_details<W: Write>(
     path: &str,
     frames: usize,
@@ -229,11 +225,11 @@ fn run_info_footer_details<W: Write>(
     let seekable = SeekableZmbcReader::new(file).map_err(|e| format!("invalid .zmbc: {e}"))?;
     let header = seekable.header();
 
-    emit!(w, "=== FOOTER INDEX ===");
+    emit!(w, "=== SEEK INDEX ===");
     emit!(w, "Path:                {path}");
 
     if seekable.index().is_none() {
-        emit!(w, "Footer:              ABSENT (no ZIDX chunk at start)");
+        emit!(w, "Index:               ABSENT (no ZIDX chunk at start)");
         emit!(
             w,
             "  Use a freshly written .zmbc or re-run `pack` without `--no-footer-index`."
@@ -242,7 +238,7 @@ fn run_info_footer_details<W: Write>(
         return Ok(());
     }
 
-    let index = seekable.index().expect("footer present per check above");
+    let index = seekable.index().expect("index present per check above");
     let file_size = seekable.file_size();
 
     // the ZIDX chunk replaces the old flat trailer.

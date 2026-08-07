@@ -256,7 +256,7 @@ pub fn encode_avi(
     let audio_sample_rate = audio_info.as_ref().map(|a| a.sample_rate).unwrap_or(0);
     let audio_bps = audio_info.as_ref().map(|a| a.bits_per_sample).unwrap_or(0);
 
-    // Footer-index entries carry per-GOP frame counts. §E.7: the ZIDX
+    // ZIDX index entries carry per-GOP frame counts. §E.7: the ZIDX
     // chunk is reserved right after the header and rewritten in place once
     // all GOPs are written (readers find the GOP stream end from the Σ of
     // entry sizes; META is appended after the GOPs). The header `gop_count`

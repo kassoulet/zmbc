@@ -350,7 +350,7 @@ mod tests {
     /// Build an N-GOP chunked fixture where each GOP's frames have a
     /// deterministic vertical colour gradient (so keyframe pixels are
     /// meaningful and downscale is exercised). `with_footer` writes the
-    /// §E.7 at-start ZIDX chunk; `false` produces a footer-less file
+    /// §E.7 at-start ZIDX chunk; `false` produces an index-less file
     /// (the `--no-footer-index` layout) for the card fallback test.
     fn build_gop_fixture(gop_count: u8, with_footer: bool) -> Vec<u8> {
         let width: u16 = 16;

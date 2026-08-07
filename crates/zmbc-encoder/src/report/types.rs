@@ -81,21 +81,22 @@ pub struct OutputStats {
     pub frame_count: u32,
     /// File size in bytes (post-write).
     pub file_size_bytes: u64,
-    /// Number of GOPs in the per-GOP footer index. `None` when the
-    /// file was written without a footer (the encoder's `--no-footer-index`
+    /// Number of GOPs in the per-GOP seek index. `None` when the
+    /// file was written without an index (the encoder's `--no-footer-index`
     /// opt-out path).
     pub gop_count: Option<usize>,
-    /// CRC-32C value stamped in the trailer; `None` for footer-less writes.
+    /// CRC-32C value from the legacy trailer (always 0 for chunked
+    /// writes); `None` for index-less writes.
     pub stream_crc32c: Option<u32>,
     /// `true` when the constructor verified the stamped CRC against
     /// a fresh `header + every_container_block` walk. `false` only
     /// when the constructor had to degrade to streaming-only because
-    /// the footer was corrupt at open time — the report prints a
+    /// the index was corrupt at open time — the report prints a
     /// warning in that case so audit readers see why the CRC isn't
     /// authoritative.
     pub stream_crc_verified: bool,
     /// Mean GOP block size in bytes (sum of `IndexEntry::keyframe_block_size`
-    /// / `gop_count`). `None` when no footer was written.
+    /// / `gop_count`). `None` when no seek index was written.
     pub mean_gop_size_bytes: Option<u64>,
     /// Mean keyframe body size in bytes. The current current GOP-atomic
     /// format aggregates K frames per GOP and re-compresses with one
@@ -108,7 +109,7 @@ pub struct OutputStats {
     /// Per-GOP video stats: one entry per GopBlock, derived from the
     /// on-disk lead-in (frame_count + gop_video_compressed). Empty
     /// when the encoder was run with `--no-footer-index` or when
-    /// the file was written without a footer.
+    /// the file was written without a seek index.
     pub per_gop_stats: Vec<zmbc_core::GopStat>,
     /// Display aspect ratio (PAR) stamped into the.zmbc header at
     /// write time (T.8 — closed enum: 0x00 = square 1:1, 0x01 = 4:3
@@ -119,7 +120,7 @@ pub struct OutputStats {
     /// Size of the metadata block in bytes (0 = no metadata). Used to
     /// compute the container-overhead portion of the space breakdown.
     /// Estimated peak decode memory (§6.31). `None` when per-GOP stats or
-    /// gop_count are unavailable (e.g. no footer index was written).
+    /// gop_count are unavailable (e.g. no seek index was written).
     pub memory_estimate: Option<MemoryReport>,
 }
 
@@ -138,7 +139,7 @@ pub struct ConversionStats {
     /// Mean GOP size from the write-side `FooterIndexTracker` —
     /// same value as `OutputStats::mean_gop_size_bytes` when both are
     /// available; included here so the report reflects the in-flight
-    /// number even if (in principle) the footer wasn't written.
+    /// number even if (in principle) the seek index wasn't written.
     pub mean_gop_bytes: u64,
 }
 

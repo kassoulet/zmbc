@@ -29,7 +29,7 @@ zmbc-encoder pack --from-video capture.avi -o archive.zmbc
 | Size | 2.1 GB | ~330 MB |
 | Video | zlib-3 (stateful) | zstd-19 (planar + SUB pre-filter) |
 | Audio | uncompressed PCM | Opus 128 kbps |
-| Container | AVI (per-frame idx1 index) | GOP-atomic + footer seek index |
+| Container | AVI (per-frame idx1 index) | GOP-atomic + at-start seek index |
 | Integrity | none | CRC-32C per GOP + whole-stream CRC |
 | Streaming | full download | range-request one GOP at a time |
 
@@ -54,7 +54,7 @@ No existing container meets every requirement simultaneously — Matroska/MP4 ne
 
 - **Zero-dependency Wasm decode** — no tree walking, no chunk IDs, no padding. A few `read_u32_le` calls.
 - **Multi-file, multi-resolution** — a single `.zmbc` can hold captures at different resolutions concatenated via `--multi-res`.
-- **Streamable & Seekable** — per-GOP footer seek index lets a browser fetch exactly one GOP at a time via `Content-Range`. No full download.
+- **Streamable & Seekable** — per-GOP at-start seek index lets a browser fetch exactly one GOP at a time via `Content-Range`. No full download.
 - **Parallelized Encoding** — multiple GOP blocks are encoded in parallel.
 
 Full rationale in [`docs/FORMAT.md`](docs/FORMAT.md).

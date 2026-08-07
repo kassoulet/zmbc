@@ -15,7 +15,7 @@ dependencies are transitive to all consumers unless otherwise noted.
 
 | Crate | Version | Purpose |
 |---|---|---|
-| [`byteorder`](https://crates.io/crates/byteorder) | 1 | Little-endian read/write for the flat binary container (header, GOP lead-in, footer index, trailer). |
+| [`byteorder`](https://crates.io/crates/byteorder) | 1 | Little-endian read/write for the fourcc-chunked container (header, GOP lead-in, at-start ZIDX index). |
 | [`crc32c`](https://crates.io/crates/crc32c) | 0.6 | Per-GOP CRC-32C (GopBlock lead-in) + whole-stream CRC-32C (trailer). Hardware-accelerated when available. |
 | [`flate2`](https://crates.io/crates/flate2) | 1 | zlib decompression for `CompressionType::Zlib` payloads (keyframes + delta frames + audio). **Encoder-side `flate2` is deprecated** (ROADMAP Phase 1) — `--mode zlib` emits a stderr warning; zstd is the default and recommended path. Decoder-side support is permanent for `.zmbc` files. |
 | [`zstd`](https://crates.io/crates/zstd) | 0.13 | Zstd decompression for `CompressionType::Zstd` payloads. Compiles for `wasm32-unknown-unknown` via the `wasm` feature. |
@@ -25,7 +25,7 @@ dependencies are transitive to all consumers unless otherwise noted.
 | Crate | Version | Purpose |
 |---|---|---|
 | `zmbc-core` | — | (internal path dep) Container types + codec for re-encode. |
-| `byteorder` | 1 | Writing header / GOP lead-in / footer in little-endian. |
+| `byteorder` | 1 | Writing header / GOP lead-in / at-start ZIDX index in little-endian. |
 | `crc32c` | 0.6 | Computing the trailer CRC-32C after writing all GopBlocks. |
 | [`clap`](https://crates.io/crates/clap) | 4 (derive) | CLI argument parsing (`pack`, `info`, `verify` subcommands). |
 | [`claxon`](https://crates.io/crates/claxon) | 0.4 | FLAC decoder — used by the `verify` subcommand to validate per-GOP audio payloads. *Also a dev-dep of zmbc-core.* |

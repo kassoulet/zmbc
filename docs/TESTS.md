@@ -73,8 +73,8 @@ Each source file in `zmbc-core/src/` has a `#[cfg(test)] mod tests` block.
 | `encode.rs` | 22 | All five pixel formats (pal8/RGB555/RGB565/RGB888/XRGB8888) through `encode_gop_atomic_video`, keyframe + delta frames, skip-blocks, empty-frames error paths, K=1 single-frame GOP, Zlib + Zstd compression |
 | `decode.rs` | 19 | `ZmbzDecoder::decode_gop_atomic` for all pixel formats, `decode` for per-frame blocks, `peek_frame_type`, `frame_diff` helpers, pixel-format dispatch |
 | `gop_block.rs` | 8 | GOP lead-in serialise, CRC-32C computation/verification, `read_gop_block`, `GopBlock::write` + `on_wire_len` |
-| `footer.rs` | 14 | Footer index parse-from-end, IndexEntry serialise, Trailer write/read, per-GOP offset derivation, `index_start` invariant, whole-stream CRC |
-| `seekable.rs` | 11 | `SeekableZmbcReader::seek_to_frame` at first/middle/last boundaries, cross-GOP seek, `next_frame` walk, GOP cache hit/miss, header clone safety; **META-before-GOPs regression**: a leading META chunk must not break the footer-index parse, the `next_frame` walk, or `seek_to_frame` offsets |
+| `footer.rs` | 11 | §E.7 at-start ZIDX parse-from-start (round-trip with per-GOP sizes/counts; bogus-CRC / wrong-count / zero-size / bad-magic rejection), 5-byte entry round-trip, per-GOP offset derivation, `nearest_prior_keyframe`, `zidx_gop_base_from_buffer` |
+| `seekable.rs` | 11 | `SeekableZmbcReader::seek_to_frame` at first/middle/last boundaries, cross-GOP seek, `next_frame` walk, GOP cache hit/miss, header clone safety; **META-before-GOPs regression**: a leading META chunk must not break the seek-index parse, the `next_frame` walk, or `seek_to_frame` offsets |
 | `reader.rs` | 6 | `ZmbcReader` streaming path, `next_frame` GopBlock dispatch, zero-length file, truncated header |
 | `container_block.rs` | 4 | `ContainerBlock` enum (GopBlock only), `#[non_exhaustive]` forward-compat |
 | `metadata.rs` | 16 | Metadata block encoding/decoding, UTF-8 validation, key-value round-trip, empty and oversize metadata rejection |
@@ -151,7 +151,7 @@ Located in `zmbc-core/tests/`. Each file is a separate test binary.
 **Data:** Deterministic 8×8 and 16×16 RGB565 frames (gradient + single-pixel mutations), synthetic 42-byte `fLaC` audio stub.
 
 #### `gop_multi_block_round_trip.rs`
-**What it tests:** Multi-GOP .zmbc file with footer index — sequential walk + random-access seek.
+**What it tests:** Multi-GOP .zmbc file with a seek index — sequential walk + random-access seek.
 
 | Test | What it covers |
 |------|---------------|
@@ -334,7 +334,7 @@ Report tests (in `zmbc-encoder/src/report/tests.rs`):
 | Test | What it covers |
 |------|---------------|
 | `per_gop_table_renders_resolution_and_pixel_format` | HTML Per-GOP detail table renders each GOP's own resolution + **aspect ratio** + pixel format from `GopStat::gop_width`/`gop_height`/`gop_pixel_format`; aspect is gcd-reduced (`320×200` → `8:5`, `96×72` → `4:3`); synthetic stats with unknown dims render an em-dash for all three, never `0×0`/`0:0` |
-| `render_per_gop_terminal_summary_lists_resolution_and_pixel_format` | Terminal (non-HTML) per-GOP summary mirrors the HTML table — a plain-text `GOP # / Frames / Resolution / Aspect / Pix fmt` block with each GOP's dims + gcd-reduced aspect + format from its lead-in, em-dash for unknown values, empty string when there are no stats (no footer index) |
+| `render_per_gop_terminal_summary_lists_resolution_and_pixel_format` | Terminal (non-HTML) per-GOP summary mirrors the HTML table — a plain-text `GOP # / Frames / Resolution / Aspect / Pix fmt` block with each GOP's dims + gcd-reduced aspect + format from its lead-in, em-dash for unknown values, empty string when there are no stats (no seek index) |
 
 **Data:** Synthetic for inline tests (deterministic RGB565/RGB888/pal8 frames). External fixture MKVs for e2e tests (see [test fixtures](#zmbc-encoder--test-fixtures)).
 

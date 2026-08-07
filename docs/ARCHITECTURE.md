@@ -170,7 +170,7 @@ The architecture is intentionally narrow:
 | An exact rational framerate (`num`/`den`, never decimal) | Quantize `5012/100` to `50.000` and cause cumulative drift |
 | A per-GOP continuous FLAC/Opus audio stream inline in the GOPBlock | Store audio and video in independent tracks and rely on the consumer to interpolate |
 | A per-chunk CRC-32C (fourcc-chunked container, ) | Trust TCP / TLS / external `.sha256` sidecars for integrity |
-| A seekable footer index for range-request streaming | Charge consumers a full-file download |
+| A seekable at-start index for range-request streaming | Charge consumers a full-file download |
 | Range-request streaming in the browser player | Run a server at point of decode |
 | Encode-time concatenation of multi-file captures into one `.zmbc` (per-GOP dimensions absorb resolution switches; `--loose-concat` re-encodes mismatched inputs, `--multi-res` keeps native resolutions per GOP) | Chain separate files at playback time or require playlist sidecars for multi-part captures |
 | Native Rust + `wasm-bindgen` for the web player | Ship a Matroska / EBML parser to Wasm |
@@ -286,7 +286,7 @@ in `crates/zmbc-core/src/decode.rs` (3,696 lines) + `crates/zmbc-core/src/encode
 ```mermaid
 graph BT
     subgraph CORE["zmbc-core"]
-        H["Header / GOPBlock / Footer index"]
+        H["Header / GOPBlock / ZIDX index"]
         CODEC["ZmbzDecoder / ZmbzEncoder
 (planar+zstd codec)"]
         READER["SeekableZmbcReader
@@ -311,7 +311,7 @@ Per-crate one-liner, in build-dependency order:
 | Crate | Outputs | Purpose |
 |---|---|---|
 | `zmbc-core` | (library) | The only crate both web and native binaries depend on. Owns the `.zmbc` container header / frame / footer / index types, the ZmbzDecoder + ZmbzEncoder (new planar+zstd codec), and a `SeekableZmbcReader` for index-based random access. The `zstd` dep gets the `wasm` feature on so this crate compiles unmodified for `wasm32-unknown-unknown`. |
-| `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + footer dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (128 kbps). |
+| `zmbc-encoder` | native CLI binary | `pack` (source video → `.zmbc`) + `info` (header + frame count + seek-index dump + integrity check). Shells out to `ffmpeg` / `ffprobe` for source demux / probe / decode; does the new-codec re-encode + per-GOP FLAC/Opus encoding in-process (no external audio binaries required). Opus compresses to between a third and half of FLAC's file size at transparent-quality encoding (128 kbps). |
 | `zmbc-player` | native `egui` / `eframe` binary | Desktop viewer. 1:1 nearest-neighbor texture blitter, hot-keys M / O / B / T / P, ±10 page-step, `ZMBC_PLAYER_SCREENSHOT=1` headless backdoor. Drives `SeekableZmbcReader` for fast seek; cpal for PCM output; claxon for FLAC decode; `opus` crate for Opus decode. |
 | `zmbc-decoder-wasm` | `.wasm` (via `wasm-pack`) | `wasm-bindgen` bindings exposing a stateful `ZmbcWasmDecoder` (keeps `ZmbzDecoder` warm across calls). Consumers (the Vite + TypeScript web shell in `frontend/zmbc-web-platform/`) range-request the trailer + index + per-frame blocks and feed them to the decoder. |
 | `zmbc-encoder-wasm` | `.wasm` (via `wasm-pack`, wasm32 only) | Encoder crate: AVI (ZMBV)→.zmbc conversion in the browser. Exposes `probe_avi()`, `probe_avi_details()`, `encode_avi()`, and `encode_avi_with_progress()`. Lives outside the workspace (`Cargo.toml` has it in `exclude`); build via `wasm-pack build zmbc-encoder-wasm`. |
@@ -543,11 +543,14 @@ deployment, or any S3-compatible bucket) hosts `.zmbc` files,
 
 ## 5. The `.zmbc` container at the architecture level
 
-A `.zmbc` file is a **flat-binary stream**: header, then a
-sequence of `GOPBlock`s (one per GOP, each carrying keyframe + N − 1
-deltas inside a single 28-byte-lead-in container with one continuous
-FLAC audio stream), then an optional per-GOP footer seek index. No
-chunks, no boxes, no matryoshka layers. The full byte layout is in
+A `.zmbc` file is a **fourcc-chunked stream**: a `"ZMBC"`
+header chunk, then the §E.7 at-start `"ZIDX"` seek-index chunk, then
+a sequence of `"GOP\0"` chunks (one per GOP, each carrying keyframe +
+N − 1 deltas inside a single 28-byte-lead-in container with one
+continuous FLAC audio stream), with an optional `"META"` chunk
+appended after the GOPs. No boxes, no matryoshka layers — each chunk
+is a 12-byte envelope (`fourcc | length | CRC-32C`) with skip-by-length
+forward compatibility. The full byte layout is in
 [`docs/FORMAT.md`](FORMAT.md) under **GOP Block Layout — exactly
 one `GOPBlock` per GOP**; at the architecture level only the
 **boundaries** matter:
@@ -688,7 +691,7 @@ worst-case pre-flight budget for callers that need it).
 | **GOP cache back** | `W × H × 4 × K` | Same size when double-buffer prefetch is active (the player's background decode path). Zero when prefetch is disabled. |
 | **Audio ring buffer** | `rate × ch × 2 × 10` | `audio_sample_rate` × `audio_channels` × 2 (s16le) × 10 seconds. Bounded by cpal's negotiated output rate; always allocated when audio is present (`AudioCodec ≠ None`). When `ROADMAP.md` §6.35 (Recently Landed entry)'s optional 47-byte-lead-in per-GOP audio block is active, `rate`/`ch` are strictly the max over all GOPs' `gop_audio_sample_rate`/`gop_audio_channels` — equal to the header's uniform value for a conformant writer (milestone-1 writer always emits uniform values; `verify`'s audit is what catches a non-conformant one). |
 | **Decoder scratch** | `max(keyframe_decompressed)` | Largest `keyframe_decompressed` field across all GOP lead-ins — the decompressed keyframe body (planar + optional palette). Small relative to the GOP cache — typically a single frame's worth of raw pixels plus 769 bytes of overhead. |
-| **Footer index** | `num_gops × 4` | 4 bytes per GOP entry (u32 LE block size). Negligible — even 100,000 GOPs ≈ 390 KiB. |
+| **Seek index (ZIDX)** | `4 + num_gops × 5` | At-start chunk: 4-byte count prefix + 5 bytes per GOP entry (u32 size + u8 frame_count). Negligible — even 100,000 GOPs ≈ 490 KiB. |
 | **Wasm heap (web only)** | `≈ 2 MiB` overhead | The compiled `zmbc-core` Wasm binary. Not derivable from the header; add as a constant when targeting the browser player. |
 
 **Total (desktop, single-buffer):**
@@ -717,7 +720,7 @@ gop_cache_front  = 640 × 400 × 4 × 256   = 262,144,000 B  ≈ 250.0 MiB
 gop_cache_back   = 640 × 400 × 4 × 256   = 262,144,000 B  ≈ 250.0 MiB
 audio_ring       = 48000 × 1 × 2 × 10    =   960,000 B    ≈   0.9 MiB
 keyframe_scratch = 640 × 400 × 1 + 769   =   256,769 B    ≈   0.2 MiB
-footer_index     = 100 × 4               =       400 B    ≈   0.0 MiB
+zidx_index       = 4 + 100 × 5           =       504 B    ≈   0.0 MiB
 ──────────────────────────────────────────────────────────────────
 peak ≈                                               ≈ 502 MiB
 ```
@@ -765,12 +768,11 @@ flowchart LR
     ZMBZ --> WRITER["ZmbcWriter"]
     WRITER --> HEADER["Header"]
     WRITER --> BLOCKS["[GOPBlocks ...]"]
-    WRITER --> FOOTER["[Footer Index] (opt)"]
-    WRITER --> TRAILER["[Trailer + CRC]"]
+    WRITER --> ZIDX["[ZIDX Index] (reserved at start,
+rewritten in place)"]
     HEADER --> OUTPUT["demo.zmbc"]
     BLOCKS --> OUTPUT
-    FOOTER --> OUTPUT
-    TRAILER --> OUTPUT
+    ZIDX --> OUTPUT
 ```
 
 Key facts:
@@ -815,7 +817,7 @@ TextureHandle
 (claxon/opus → FLAC/Opus → PCM)"]
 ```
 
-Hot-keys (M / O / B / T / P / ±10 / Screenshot env) livein `crates/zmbc-player/src/main.rs`. The seekable path uses the footer index to
+Hot-keys (M / O / B / T / P / ±10 / Screenshot env) livein `crates/zmbc-player/src/main.rs`. The seekable path uses the seek index to
 jump to the nearest prior keyframe, then decodes forward — never from
 frame 0, never based on `frame_count` alone.
 
@@ -1079,7 +1081,7 @@ suggestion and the per-class action list.
 The untracked conflict file was dropped per O.8 (the rewrite was
 factually mixed — fabricated identifiers, wrong §7.5 claim, stale
 naming). The tracked `docs/FORMAT.md` is now the single source of
-truth, synced with the GOP-atomic GopBlock layout, per-GOP footer index,
+truth, synced with the GOP-atomic GopBlock layout, per-GOP seek index,
 and Pixel Sample Layout (O.2a) + Spec Notes E2–E5 (O.7a).
 
 ### 9.6 S3-compatible object storage (media bucket)

@@ -236,16 +236,16 @@ These flags work with all three input modes (`--from-video`,
 
 ---
 
-## `info` — Display `.zmbc` header and footer
+## `info` — Display `.zmbc` header and seek index
 
 Read and display the header of a `.zmbc` file, and
-optionally the per-GOP seek index from the footer.
+optionally the per-GOP seek index (at start, §E.7).
 
 ```bash
 # Basic header info
 zmbc-encoder info -i capture.zmbc
 
-# With footer index details
+# With seek-index details
 zmbc-encoder info -i capture.zmbc --footer-details
 
 # Show only the 3 largest GOPs
@@ -267,7 +267,7 @@ and keyframe indices.
 | `-i, --input <PATH>` | _(required)_ | Path to `.zmbc` file |
 | `-n, --frames <N>` | `0` (all) | Number of GOP entries to display |
 | `--select <MODE>` | `spaced` | GOP selection: `largest` or `spaced` |
-| `--footer-details` | _(off)_ | Print parsed footer index |
+| `--footer-details` | _(off)_ | Print parsed seek index (ZIDX chunk) |
 
 ---
 

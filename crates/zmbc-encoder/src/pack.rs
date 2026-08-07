@@ -1940,7 +1940,7 @@ fn write_zmbc_reencode(
         emit_time_audio,
         emit_time_audio,
     );
-    // Footer-index entries carry per-GOP frame counts. §E.7: the ZIDX
+    // ZIDX index entries carry per-GOP frame counts. §E.7: the ZIDX
     // chunk is reserved right after the header and rewritten in place once
     // all GOPs are written. The entry count prefix + 5-byte entries (u32
     // size | u8 frame_count) make the index readable from the file start;

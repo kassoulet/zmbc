@@ -41,7 +41,7 @@ pub struct SeekableZmbcReader<R: Read + Seek> {
 }
 
 impl<R: Read + Seek> SeekableZmbcReader<R> {
-    /// Read the header and (if the header advertises one) the footer index.
+    /// Read the header and the §E.7 at-start ZIDX seek index.
     pub fn new(mut source: R) -> Result<Self, ZmbzError> {
         let file_size = source.seek(std::io::SeekFrom::End(0))?;
         source.seek(std::io::SeekFrom::Start(0))?;

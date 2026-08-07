@@ -81,7 +81,7 @@ unconditional — the `"ZIDX"` chunk always follows the `"ZMBC"` header chunk
 | Flat-binary, zero-dependency Wasm parse | No | Partial | No | ✓ |
 | Lockstep A/V (drift-proof) | No | No | No | ✓ |
 | Per-chunk CRC-32C integrity | No | No | No | ✓ |
-| Footer index at fixed EOF offset | Cues (EBML parse) | No | Moov (at start) | ✓ |
+| Seek index, no full-file scan | Cues (EBML parse) | No | Moov (at start) | ✓ (§E.7 at start) |
 | Web range-request friendly | Partial | No | Partial | ✓ |
 
 ---
@@ -361,9 +361,9 @@ in-RAM model but with the FLAC overhead now paid once per GOP instead of
 `frame_count` times.
 
 Exposing `flags & 0x01 = 1` on every GOPBlock still lets the reader and
-the footer index classify a GOP's beginning **without decompressing its
-payload** — the basis for fast seeking — even though `DeltaFrameBlock`s
-are gone.
+the at-start seek index classify a GOP's beginning **without
+decompressing its payload** — the basis for fast seeking — even though
+`DeltaFrameBlock`s are gone.
 
 #### §6.34 per-GOP dimensions — historical note on flag-gating
 
@@ -611,7 +611,7 @@ the CELT collapse-mask block count to 8 (`b.min(8)`, matching libopus
 transient-heavy packets. The desktop player decodes with `opus` 0.3
 (libopus) instead.
 
-### Footer — `"ZIDX"` index chunk
+### Seek index — `"ZIDX"` chunk (§E.7, at start)
 
 The index is written once every GOP's size is known. Every encoder places
 it **immediately after the `"ZMBC"` header chunk** (§E.7) — the placement
@@ -697,9 +697,8 @@ uploads), so readers **must not trust size fields blindly**:
  `0x00` in the header, `gop_audio_compressed` and `gop_audio_uncompressed`
  MUST both be `0` in every GOPBlock, and `gop_audio_payload` is absent.
  Never `read_to_end` into an unbounded buffer (guards against decompression
- bombs).
-* Validate footer index offsets are in-bounds and monotonically increasing before
- trusting them.* A per-chunk CRC-32C mismatch is a hard read error (corruption / bitrot
+ bombs).* Validate seek-index (ZIDX) offsets are in-bounds and monotonically increasing before
+trusting them.* A per-chunk CRC-32C mismatch is a hard read error (corruption / bitrot
   detected), not a warning. Each chunk wrapper carries its own CRC-32C
   over its content bytes — see [`ChunkCrcMismatch`][./zmbc-core/src/error.rs].
   The polynomial is **CRC-32C (Castagnoli)** — same 4-byte footprint as
@@ -1113,7 +1112,7 @@ both verified in `zmbc-core/src/footer.rs::parse_from_start`:
  header's u24 `gop_count` is likewise cross-checked against the index's
  entry count to reject a stale index.
 
-**Authority rule:** the footer-index count is authoritative; the header
+**Authority rule:** the seek-index (ZIDX) count is authoritative; the header
 field is informational (covers the case where the writer back-patched
 the header after dropping frames). **Writer guidance:** if your actual
 frame count is at or near `u32::MAX`, use the streaming sentinel `0`

@@ -33,7 +33,7 @@ const CELL_H: u32 = 120;
 /// Build a full [`ReportContext`] from probe-provided
 /// [`InputStats`] and the just-written `.zmbc` file.
 ///
-/// Opens the file, reads the header + footer index via
+/// Opens the file, reads the header + seek index via
 /// [`SeekableZmbcReader`], computes output stats (file size,
 /// GOP count, stream CRC, compression ratio, memory estimate),
 /// selects evenly-spaced capture points, decodes the selected
@@ -60,9 +60,9 @@ pub fn build_context(
     let header = reader.header().clone();
     let file_size = reader.file_size();
 
-    // Footer-derived stats. All `Option` because the encoder may have
-    // been invoked with `--no-footer-index`; in that case the report
-    // shows "—" for these rows rather than fabricating values.
+    // Seek-index-derived stats. All `Option` because the encoder may
+    // have been invoked with `--no-footer-index`; in that case the
+    // report shows "—" for these rows rather than fabricating values.
     let gop_count = reader.index().map(|idx| idx.len());
     let stream_crc32c = reader.index().map(|idx| idx.stream_crc32c());
     let stream_crc_verified = reader.computed_stream_crc().is_some();

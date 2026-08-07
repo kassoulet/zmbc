@@ -141,7 +141,7 @@ pub(crate) fn run_verify_with_writer<W: Write>(
     );
     emit!(
         w,
-        "Footer:               fourcc-chunked (ZIDX at start §E.7)"
+        "Index:                fourcc-chunked (ZIDX at start §E.7)"
     );
     emit!(
         w,

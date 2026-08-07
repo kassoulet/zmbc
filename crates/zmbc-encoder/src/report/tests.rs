@@ -97,8 +97,8 @@ fn render_report_html_full_layout_round_trips() {
     // `x` to `X` and never matched the render output.)
     assert!(html.contains("0xDEADBEEF"), "rendered stream CRC magic");
     assert!(html.contains("(verified)"), "stream CRC verified marker");
-    // Footer-absent path should NOT appear in this report (it has a footer).
-    assert!(!html.contains("(no footer index)"));
+    // Index-absent path should NOT appear in this report (it has an index).
+    assert!(!html.contains("(no seek index)"));
     // Mean KF/DF N/A wording is correct because the aggregate format
     // doesn't store per-KF/per-DF split on disk.
     assert!(html.contains("N/A (per-GOP aggregate"));
@@ -504,7 +504,7 @@ fn render_per_gop_terminal_summary_lists_resolution_and_pixel_format() {
     );
     assert!(s2.contains("—"), "unknown dims/pf render an em-dash");
 
-    // Empty stats (no footer index) → empty string.
+    // Empty stats (no seek index) → empty string.
     assert_eq!(render_per_gop_terminal_summary(&[]), "");
 }
 

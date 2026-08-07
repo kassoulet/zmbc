@@ -237,7 +237,7 @@ mod tests {
     }
 
     /// Chunked-format fixture: 2 RGB565 frames (4×1), single GOP, no
-    /// footer (ZIDX chunk omitted). Exercises the streaming/no-index path.
+    /// index (ZIDX chunk omitted). Exercises the streaming/no-index path.
     /// Same 4×1 cap caveat as `build_test_zmbc_with_footer_chunked`.
     #[allow(dead_code)]
     pub(super) fn build_test_zmbc_chunked() -> Vec<u8> {
