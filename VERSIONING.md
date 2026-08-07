@@ -69,14 +69,17 @@ workspace release cycle.
 
 ## 4. Pre-1.0 Milestone Track
 
-Current version: **`0.1.0`** — initial implementation.
+Current version: **`0.1.0`** — initial implementation. Next milestone:
+**`0.2.0`** (in progress — everything accumulated under `[Unreleased]` in
+`CHANGELOG.md` ships as 0.2.0).
 
 | Version | Milestone | Status |
 |---------|-----------|--------|
 | `0.1.0` | GOP-atomic `.zmbc` format, encoder, desktop player, web player, inspection CLI | ✅ Shipped |
-| `0.2.0` | `--mode zlib\|zstd` CLI redesign, encode-farm metadata integration, web encoder streaming GOP pipeline, repo reorg | ✅ Shipped |
-| `0.3.0` | Structured logging, CI hardening, performance optimisations, benchmark baseline | 🔄 Planned |
-| `0.4.0` | Fuzz integration, security audit, zlib encode-path removal (Phase 2b) | 🗓️ Future |
+| `0.2.0` | `--mode zlib\|zstd` CLI redesign, encode-farm metadata integration, web encoder streaming GOP pipeline, native ZMBV AVI decode (no ffmpeg), META-chunk tag stamping, repo reorg | 🔄 In progress (next release) |
+| `0.3.0` | Better CRT shaders | 🔄 Planned |
+| `0.4.0` | Desktop player with ffmpeg (general player, ) | 🗓️ Future |
+| `0.5.0` | Parallel web encoder (§C.7) | 🗓️ Future |
 | `1.0.0` | Stable wire format, first public release | 🗓️ TBD |
 
 ---

@@ -154,6 +154,8 @@ record. Pick up any time.
 
 **Status:** [ ] open — Priority: Medium
 
+**Target milestone:** `0.4.0` (see [`VERSIONING.md`](../VERSIONING.md) §4).
+
 **Two-phase plan:**
 
 1. **Rename current `zmbc-player/` → `zmbc-player-minimal/`** — the
@@ -1029,6 +1031,8 @@ preset palette would let users personalise the look.
 ### §C.7 Parallelize the web encoder — feasibility
 
 **Status:** [ ] open — Priority: Low
+
+**Target milestone:** `0.5.0` (see [`VERSIONING.md`](../VERSIONING.md) §4).
 
 Can the in-browser AVI→ZMBC encoder (`encode_avi` in `zmbc-encoder-wasm`)
 be parallelized to speed up large transcodes?
