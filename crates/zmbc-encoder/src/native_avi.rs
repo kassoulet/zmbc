@@ -245,31 +245,80 @@ pub(crate) fn native_audio_slices(
     slices_from_pcm(&pcm, fr, sample_rate, channels, target_codec)
 }
 
-/// Decode up to `n` non-empty frames from a native ZMBV input and return
-/// them as RGBA8888, for content-based zoom detection.
+/// Decode up to `n` frames from a native ZMBV input and return them as
+/// RGBA8888, for content-based zoom detection.
+///
+/// Frames are sampled at positions spread evenly across the whole stream
+/// (fractions `i/(n+1)` of the frame count, mirroring the ffmpeg zoom
+/// probe's spread strategy) rather than from the start of the file. A
+/// capture that opens with a long solid intro (black title card, boot
+/// sequence) would otherwise feed the detector nothing but solid frames,
+/// starving it of votes — e.g. `xtal_004.avi`'s first 8 frames are all
+/// black. The very first and last frames are avoided (capture artifacts
+/// are most likely there).
+///
+/// ZMBV deltas depend on their keyframe chain, so every frame is decoded
+/// sequentially to advance decoder state; only the sampled indices are
+/// converted to RGBA and kept. This is a single decode pass — cheaper
+/// than the ffmpeg path, which decodes up to each of its seek points.
 pub(crate) fn native_rgba_sample(
     path: &str,
     src_w: u16,
     src_h: u16,
     n: usize,
 ) -> Result<Vec<Vec<u8>>, String> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let (mut reader, _info, _audio) = AviReader::open(file)?;
+
+    // Pass 1: header-only count of non-empty video chunks. Empty chunks
+    // (DOSBox "screen unchanged" markers) are dropped by the decode pass
+    // below, so they must not count as frames here either.
+    let mut video_count: u64 = 0;
+    while let Some((tag, size)) = reader.next_chunk_skip()? {
+        if (&tag == b"00dc" || &tag == b"00db") && size > 0 {
+            video_count += 1;
+        }
+    }
+    if video_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Target indices spread across the stream: i/(n+1) fractions. When
+    // n >= video_count the fractions collapse onto every frame index.
+    let mut targets: Vec<u64> = (1..=n)
+        .map(|i| (video_count * i as u64) / (n as u64 + 1))
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+
+    // Pass 2: reopen and decode sequentially, keeping only targeted frames.
     let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     let (mut reader, _info, _audio) = AviReader::open(file)?;
     let mut dec = Decoder::new(src_w, src_h);
-    let mut frames = Vec::new();
+    let mut frames = Vec::with_capacity(targets.len());
+    let mut idx: u64 = 0;
+    let mut ti = 0usize;
     while let Some((tag, payload)) = reader.next_chunk()? {
         if (&tag != b"00dc" && &tag != b"00db") || payload.is_empty() {
             continue;
         }
+        let targeted = ti < targets.len() && idx == targets[ti];
         dec.decode(&payload)
             .map_err(|e| format!("native zoom probe decode: {e}"))?;
-        let raw = dec
-            .raw_frame_ref()
-            .ok_or("native zoom probe: no frame after decode")?;
-        frames.push(zmbc_core::raw_to_rgba(raw, dec.bpp(), dec.palette_ref()));
-        if frames.len() >= n {
-            break;
+        if targeted {
+            let raw = dec
+                .raw_frame_ref()
+                .ok_or("native zoom probe: no frame after decode")?;
+            frames.push(zmbc_core::raw_to_rgba(raw, dec.bpp(), dec.palette_ref()));
+            ti += 1;
+            if ti == targets.len() {
+                break;
+            }
         }
+        idx += 1;
     }
     Ok(frames)
 }
@@ -637,6 +686,70 @@ mod tests {
         let rgba = native_rgba_sample(&path, 320, 200, 1).unwrap();
         assert_eq!(&rgba[0][0..4], &[255, 0, 0, 255], "pixel 0 red");
         assert_eq!(&rgba[0][4..8], &[0, 255, 0, 255], "pixel 1 green");
+    }
+
+    /// spread-sampling regression-lock: a capture whose opening
+    /// frames are solid (xtal_004's first 8 frames are black intro) must
+    /// still yield content frames — the sampler spreads its targets across
+    /// the whole stream (i/(n+1) fractions) instead of taking the first N
+    /// frames, which would starve the zoom detector of votes.
+    #[test]
+    fn native_rgba_sample_spreads_across_solid_intro() {
+        let n = 320usize * 200;
+        let solid = |word: u16| -> Vec<u8> {
+            let mut px = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                px.extend_from_slice(&word.to_le_bytes());
+            }
+            px
+        };
+        // 10 frames: 0..7 solid black (intro), 8 = solid red, 9 = solid
+        // green. n=8 targets are 10*i/9 for i in 1..=8 → indices 1..8,
+        // so the LAST returned frame is index 8 (red) — the old
+        // first-8-frames sampler would have returned indices 0..7 (all
+        // black) and missed it entirely.
+        let mut chunks = Vec::new();
+        for _ in 0..8 {
+            chunks.push(zmbv_raw_keyframe(320, 200, 6, &solid(0x0000)));
+        }
+        chunks.push(zmbv_raw_keyframe(320, 200, 6, &solid(0xF800))); // red
+        chunks.push(zmbv_raw_keyframe(320, 200, 6, &solid(0x07E0))); // green
+        let avi = build_avi_with_bitcount(&chunks, false, 16);
+        let path = write_tmp(&avi, "sample-spread-intro.avi");
+
+        let rgba = native_rgba_sample(&path, 320, 200, 8).unwrap();
+        assert_eq!(rgba.len(), 8, "8 spread targets over 10 frames");
+        // Sampled indices are 1..8 → last frame is the red content frame.
+        assert_eq!(&rgba[7][0..3], &[255, 0, 0], "last sample = frame 8 (red)");
+        // At least one non-black frame made it past the solid intro.
+        assert!(
+            rgba.iter().any(|f| f[..3] != [0, 0, 0]),
+            "sampler must reach content past the solid intro"
+        );
+    }
+
+    /// n >= frame count: targets collapse onto every frame index, so a
+    /// short stream returns all its frames (no index is skipped).
+    #[test]
+    fn native_rgba_sample_n_larger_than_frame_count_returns_all() {
+        let n = 320usize * 200;
+        let solid = |word: u16| -> Vec<u8> {
+            let mut px = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                px.extend_from_slice(&word.to_le_bytes());
+            }
+            px
+        };
+        let chunks = vec![
+            zmbv_raw_keyframe(320, 200, 6, &solid(0x0000)),
+            zmbv_raw_keyframe(320, 200, 6, &solid(0xF800)),
+        ];
+        let avi = build_avi_with_bitcount(&chunks, false, 16);
+        let path = write_tmp(&avi, "sample-all.avi");
+        let rgba = native_rgba_sample(&path, 320, 200, 8).unwrap();
+        assert_eq!(rgba.len(), 2, "both frames returned when n >= count");
+        assert_eq!(&rgba[0][0..3], &[0, 0, 0]);
+        assert_eq!(&rgba[1][0..3], &[255, 0, 0]);
     }
 
     #[test]

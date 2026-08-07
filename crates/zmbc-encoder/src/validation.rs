@@ -260,9 +260,16 @@ pub(crate) fn detect_zoom_content_from_rgba_frames(
     }
 
     // Require a strict majority of all valid votes for a zoom factor.
+    // Ties break toward the SMALLER zoom factor: the flat regions of a 2×
+    // capture also look uniform at 4× (xtal_004's panels vote 4× but the
+    // true zoom is 2×), so the smaller factor is the truthful reading.
+    // Sorting by (count desc, factor asc) also makes the winner
+    // deterministic — the previous `sort_by_key(Reverse(count))` left
+    // ties to HashMap iteration order, which is nondeterministic across
+    // runs and would flip the rescale decision for equally-voted inputs.
     let threshold = (valid as f64 * ZOOM_VOTE_THRESHOLD).ceil() as usize;
     let mut candidates: Vec<_> = zoom_votes.into_iter().collect();
-    candidates.sort_by_key(|b| std::cmp::Reverse(b.1));
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     if let Some((n, count)) = candidates.first() {
         if *count >= threshold {
             return Some(*n);
@@ -459,6 +466,53 @@ mod zoom_content_tests {
             native,
         ];
         assert_eq!(detect_zoom_content_from_rgba_frames(&frames, 8, 8), Some(2));
+    }
+
+    /// tie-break regression-lock: equal 2× and 4× vote counts must
+    /// resolve deterministically toward the SMALLER factor. The flat
+    /// regions of a 2× capture also look uniform at 4× (xtal_004's panels
+    /// vote 4× while the true zoom is 2×), so 2 is the truthful reading.
+    /// This pins the `sort_by(count desc, factor asc)` ordering — the old
+    /// HashMap-iteration-order tie-break was nondeterministic and could
+    /// flip the rescale decision run to run.
+    #[test]
+    fn equal_2x_and_4x_votes_break_toward_smaller_factor() {
+        // Both frames are 16×16: the 2× frame is a scaled 8×8 base (2×2
+        // blocks uniform → votes 2), the 4× frame a scaled 4×4 base
+        // (4×4 blocks uniform → votes 4). Equal counts must break toward
+        // the smaller factor — the truthful reading for a 2× capture
+        // whose flat regions also look uniform at 4×.
+        let scaled2 = make_scaled_rgba(8, 8, 2); // 16×16
+        let scaled4 = make_scaled_rgba(4, 4, 4); // 16×16
+        let frames = vec![
+            scaled4.clone(),
+            scaled2.clone(),
+            scaled4.clone(),
+            scaled2.clone(),
+        ];
+        assert_eq!(
+            detect_zoom_content_from_rgba_frames(&frames, 16, 16),
+            Some(2)
+        );
+    }
+
+    /// a majority of 4× votes still wins as 4× — the tie-break
+    /// only applies to equal counts, so genuinely-4×-scaled sources keep
+    /// their true factor.
+    #[test]
+    fn majority_4x_votes_win_as_4x() {
+        let scaled2 = make_scaled_rgba(8, 8, 2); // 16×16, votes 2
+        let scaled4 = make_scaled_rgba(4, 4, 4); // 16×16, votes 4
+        let frames = vec![
+            scaled4.clone(),
+            scaled4.clone(),
+            scaled4.clone(),
+            scaled2.clone(),
+        ];
+        assert_eq!(
+            detect_zoom_content_from_rgba_frames(&frames, 16, 16),
+            Some(4)
+        );
     }
 }
 

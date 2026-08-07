@@ -377,7 +377,20 @@ pub(crate) fn run_encode_from_video(
                         p.width as usize,
                         p.height as usize,
                     )
-                    .map(|z| (p.width / z as u16, p.height / z as u16))),
+                    .and_then(|z| {
+                        let base_w = p.width / z as u16;
+                        let base_h = p.height / z as u16;
+                        // Mirror `detect_zoom_content_video`'s gate: only
+                        // accept a zoom whose base dims are a known DOS
+                        // resolution. Without this, a 4× vote on flat
+                        // 640×400 content (xtal_004's panels) would
+                        // rescale to 160×100 — a size no capture uses.
+                        if crate::validation::is_dos_resolution(base_w, base_h) {
+                            Some((base_w, base_h))
+                        } else {
+                            None
+                        }
+                    })),
                     Err(e) => Err(e),
                 }
             } else {
