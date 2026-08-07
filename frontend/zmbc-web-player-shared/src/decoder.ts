@@ -10,15 +10,15 @@ import { bppFromPixelFormat } from "./format-helpers";
  * then fetches individual GOP frame blocks on demand via HTTP `Range` /
  * `Content-Range` headers.
  *
- * Two fetch paths exist, and they batch differently:
- *   - the **prefetch pipeline** (`_ensurePrefetchPipeline`, the steady-state
- *     path) issues one Range request per GOP block, no batching. At the
- *     default GOP sizes a single block is already ~0.5-1 MB, so it clears
- *     `MIN_BATCH_FETCH_SIZE` on its own;
- *   - the **cold-start / seek-miss path** (`_fetchBlockBatch`) coalesces
- *     consecutive blocks until it has at least `MIN_BATCH_FETCH_SIZE`, which
- *     is what keeps small-GOP files (e.g. the `--kfN` 64-frame variants,
- *     ~140 KB/block) from issuing a request per block.
+ * All HTTP reads are batched into aligned chunks of at least
+ * `MIN_BATCH_FETCH_SIZE` (1 MiB), served through a small LRU byte-chunk
+ * cache on the remote file: `ZmbcRemoteFile.open()` pulls the header, the
+ * §E.7 at-start index and the first GOP blocks in ONE request, and every
+ * GOP block read (prefetch, cold-start, seek) fetches whole aligned
+ * chunks — never a range smaller than 1 MiB — with subsequent reads
+ * inside the same chunk served from cache. The decoder additionally
+ * coalesces consecutive cold-start / seek-miss blocks (`_fetchBlockBatch`)
+ * so a run of small blocks issues a single range request.
  *
  * Fetched blocks are retained in a byte-bounded LRU (`_gopBuffer`) so seeking
  * back into a recently-played block costs no HTTP request.
@@ -273,12 +273,14 @@ export function crc32c(data: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-/** Minimum byte range to fetch in a single Range request (256 KB).
- *  Smaller GOP blocks are batched together to amortize HTTP request
- *  overhead and improve connection utilization.
- *  The web player MUST fetch chunks of at least this size to ensure
- *  efficient streaming. */
-const MIN_BATCH_FETCH_SIZE = 256 * 1024;
+/** Minimum byte range to fetch in a single Range request (1 MiB).
+ *  The remote file rounds every read up to a whole aligned chunk of at
+ *  least this size and caches the surplus, so no request below 1 MiB ever
+ *  hits the network — a run of small GOP blocks costs one request, and
+ *  tiny control-plane reads (header, index) ride along in the first
+ *  chunk. 1 MiB matches typical GOP-block sizes (~0.5-1 MB at the default
+ *  500-frame GOP), so it does not meaningfully over-fetch. */
+const MIN_BATCH_FETCH_SIZE = 1024 * 1024;
 
 // ── Inner-ZMBV chunk flag byte (per-delta short-circuit, §6.15) ────────────
 
@@ -437,29 +439,73 @@ export class ZmbcRemoteFile {
    *  appended beyond it. Used by fetchFrameBlock/fetchFrameRange as the
    *  end bound for the last GOP. */
   private _frameRegionEnd: number = 0;
+  /** LRU cache of fetched byte chunks, keyed by chunk start offset
+   *  (aligned to `MIN_BATCH_FETCH_SIZE`). Every network read goes through
+   *  whole aligned chunks of at least 1 MiB; reads inside an already-fetched
+   *  chunk are served here without a request. Seeded by `open()`'s initial
+   *  read, so the first GOP blocks cost nothing extra. */
+  private readonly _chunkCache = new Map<number, Uint8Array>();
+  /** Recency list for `_chunkCache` (least-recently-used first). */
+  private readonly _chunkOrder: number[] = [];
+  /** In-flight chunk fetches keyed by chunk start offset. Concurrent readers
+   *  of the same chunk (the prefetch pipeline and the cold-start batch path
+   *  can both want the next 1 MiB) share ONE request instead of duplicating
+   *  it. Cleared when the fetch settles so a failure is retried later. */
+  private readonly _chunkInflight = new Map<number, Promise<Uint8Array>>();
+  /** Byte ceiling for `_chunkCache`. Six 1 MiB chunks covers the prefetch
+   *  depth plus headroom; long-term retention is the decoder's `_gopBuffer`. */
+  private static readonly CHUNK_CACHE_MAX_BYTES = 6 * 1024 * 1024;
 
   private constructor(url: string) {
     this.url = url;
   }
 
-  /** Create and initialise: fetch header + footer index. */
+  /** Create and initialise: fetch header + footer index.
+   *
+   *  One initial request reads the first `MIN_BATCH_FETCH_SIZE` bytes. That
+   *  single response doubles as the Range-support probe, reports the total
+   *  file size (Content-Range), and — because the header, the §E.7 at-start
+   *  index and the first GOP blocks all sit at the front of the file —
+   *  provides the header bytes and the index too. The old sequence of four
+   *  small reads (44-byte header, 1-byte probe, 12-byte chunk header, index
+   *  content) is one request; the surplus is seeded into the chunk cache so
+   *  the first frame decodes without any further fetch. */
   static async open(url: string): Promise<ZmbcRemoteFile> {
     const rf = new ZmbcRemoteFile(url);
 
-    // Fetch FIRST_GOP_OFFSET bytes to cover both chunked (44)
-    // and flat (36) header formats.
+    let initial: Uint8Array;
     try {
-      rf.headerBytes = await fetchRange(url, 0, FIRST_GOP_OFFSET - 1);
-      rf.supportsRange = true;
+      const resp = await fetch(url, {
+        headers: { Range: `bytes=0-${MIN_BATCH_FETCH_SIZE - 1}` },
+      });
+      if (!resp.ok && resp.status !== 206) {
+        throw new Error(`Range request failed: HTTP ${resp.status}`);
+      }
+      initial = new Uint8Array(await resp.arrayBuffer());
+      // Same defensive guard as fetchRange: a 200 means the server ignored
+      // the Range header and sent the whole file — refusing keeps every
+      // block slice computed from this buffer aligned. A file smaller than
+      // the request still arrives whole and is fine.
+      if (resp.status !== 206 && initial.length > MIN_BATCH_FETCH_SIZE) {
+        throw new Error(
+          `Range request failed: server ignored the Range header ` +
+          `(HTTP ${resp.status}, got ${initial.length}B)`,
+        );
+      }
+      // Total file size comes from Content-Range on the same response —
+      // no separate probe request.
+      const cr = resp.headers.get("Content-Range");
+      const m = cr ? cr.match(/bytes \d+-\d+\/(\d+)/) : null;
+      if (m) rf.fileSize = parseInt(m[1], 10);
     } catch {
       // Server does not support Range requests — streaming is not possible.
       // The caller (Decoder.loadStreaming) checks supportsRange and throws.
       rf.supportsRange = false;
       return rf;
     }
-
-    // Determine file size.
-    rf.fileSize = await rf.probeFileSize();
+    rf.supportsRange = true;
+    rf.headerBytes = initial.subarray(0, FIRST_GOP_OFFSET);
+    if (rf.fileSize === 0) rf.fileSize = await rf.probeFileSize();
 
     // Detect chunked format from header bytes.
     rf._isChunked = ZmbcRemoteFile.isChunked(rf.headerBytes);
@@ -469,8 +515,10 @@ export class ZmbcRemoteFile {
     // the duplicated ~100-line parseHeader() reimplementation from decoder.ts.
     // The TS parseHeader() is kept as a public method for test backward compat.
 
-    // Try to fetch the footer index.
-    await rf.fetchFooterIndex();
+    // Seed the chunk cache with the initial read (first GOP blocks included),
+    // then parse the §E.7 index from the same buffer when it fits.
+    rf._storeChunk(0, initial);
+    await rf.fetchFooterIndex(initial);
     return rf;
   }
 
@@ -629,24 +677,50 @@ export class ZmbcRemoteFile {
    *  index is bogus (e.g. a file caught mid-encode): the entries are
    *  dropped so decoding falls back to sequential mode, but the chunk's
    *  declared length still locates the first GOP. */
-  private async fetchFooterIndex(): Promise<void> {
+  private async fetchFooterIndex(initial?: Uint8Array): Promise<void> {
     if (this.fileSize < FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE) return;
-    // Read the 12-byte chunk header at FIRST_GOP_OFFSET: name + length + CRC.
-    const hdr = await fetchRange(
-      this.url,
-      FIRST_GOP_OFFSET,
-      FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE - 1,
-    ).catch(() => null);
+    const contentStart = FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE;
+    // The index lives immediately after the header, so the 1 MiB initial
+    // read almost always covers it — parse from that buffer and skip both
+    // fetch calls entirely. Fall back to the old two-request path only for
+    // pathological index sizes beyond the initial read.
+    let hdr: Uint8Array | null = null;
+    let content: Uint8Array | null = null;
+    if (initial && initial.length >= contentStart) {
+      const hdrSlice = initial.subarray(FIRST_GOP_OFFSET, contentStart);
+      if (hdrSlice.length >= CHUNK_HEADER_SIZE) {
+        const name = String.fromCharCode(hdrSlice[0], hdrSlice[1], hdrSlice[2], hdrSlice[3]);
+        // No at-start index (e.g. legacy flat-format files): the bytes are
+        // already in hand — bail without fetching anything.
+        if (name !== "ZIDX") return;
+        const hdv = new DataView(hdrSlice.buffer, hdrSlice.byteOffset, CHUNK_HEADER_SIZE);
+        const chunkLen = hdv.getUint32(4, true);
+        if (contentStart + chunkLen <= initial.length) {
+          hdr = hdrSlice;
+          content = initial.subarray(contentStart, contentStart + chunkLen);
+        }
+      }
+    }
+    if (!hdr) {
+      // Read the 12-byte chunk header at FIRST_GOP_OFFSET: name + length + CRC.
+      hdr = await fetchRange(
+        this.url,
+        FIRST_GOP_OFFSET,
+        FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE - 1,
+      ).catch(() => null);
+    }
     if (!hdr || hdr.length < CHUNK_HEADER_SIZE) return;
     if (String.fromCharCode(hdr[0], hdr[1], hdr[2], hdr[3]) !== "ZIDX") return;
     const hdv = new DataView(hdr.buffer, hdr.byteOffset, CHUNK_HEADER_SIZE);
     const chunkLen = hdv.getUint32(4, true);
     const expectedCrc = hdv.getUint32(8, true);
-    const content = await fetchRange(
-      this.url,
-      FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE,
-      FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE + chunkLen - 1,
-    ).catch(() => null);
+    if (!content) {
+      content = await fetchRange(
+        this.url,
+        contentStart,
+        contentStart + chunkLen - 1,
+      ).catch(() => null);
+    }
     if (!content || content.length < chunkLen) return;
 
     // The first GOP always sits right after the ZIDX chunk.
@@ -697,7 +771,7 @@ export class ZmbcRemoteFile {
     const end = index + 1 < this.indexEntries.length
       ? this.indexEntries[index + 1].offset - 1
       : regionEnd > start ? regionEnd - 1 : this.fileSize - 1;
-    return fetchRange(this.url, start, end);
+    return this._readBatched(start, end);
   }
 
   /**
@@ -715,7 +789,103 @@ export class ZmbcRemoteFile {
     const end = endIdx + 1 < this.indexEntries.length
       ? this.indexEntries[endIdx + 1].offset - 1
       : regionEnd > start ? regionEnd - 1 : this.fileSize - 1;
-    return fetchRange(this.url, start, end);
+    return this._readBatched(start, end);
+  }
+
+  /** Read the byte span [start, end] (inclusive), batching the underlying
+   *  HTTP requests into whole aligned chunks of at least `MIN_BATCH_FETCH_SIZE`
+   *  served through the chunk cache. A read inside an already-fetched chunk
+   *  (the overwhelmingly common case during playback, where the decoder
+   *  reads consecutive blocks) costs no request. Returns a fresh Uint8Array
+   *  of exactly `end - start + 1` bytes. */
+  private async _readBatched(start: number, end: number): Promise<Uint8Array> {
+    if (end < start) {
+      throw new Error(`Invalid byte range ${start}-${end}`);
+    }
+    if (this.fileSize <= 0) {
+      // File size unknown (size probe failed) — fall back to a direct read
+      // so the caller still gets its bytes.
+      return fetchRange(this.url, start, end);
+    }
+    const align = MIN_BATCH_FETCH_SIZE;
+    const firstChunk = Math.floor(start / align) * align;
+    const lastChunk = Math.floor(end / align) * align;
+
+    const parts: { start: number; data: Uint8Array }[] = [];
+    for (let chunkStart = firstChunk; chunkStart <= lastChunk; chunkStart += align) {
+      const cached = this._chunkCache.get(chunkStart);
+      if (cached) {
+        this._touchChunk(chunkStart);
+        parts.push({ start: chunkStart, data: cached });
+        continue;
+      }
+      // Share one request among concurrent readers of the same chunk.
+      let inFlight = this._chunkInflight.get(chunkStart);
+      if (!inFlight) {
+        const chunkEnd = Math.min(chunkStart + align - 1, this.fileSize - 1);
+        inFlight = fetchRange(this.url, chunkStart, chunkEnd).then((chunk) => {
+          this._storeChunk(chunkStart, chunk);
+          return chunk;
+        });
+        this._chunkInflight.set(chunkStart, inFlight);
+        // Clear the marker once the fetch settles — a failure must be
+        // retried by the next reader, not stuck in the map. Both handlers
+        // resolve the derived promise, so this never surfaces as an
+        // unhandled rejection (awaiters observe the original's fate).
+        inFlight.then(
+          () => {
+            if (this._chunkInflight.get(chunkStart) === inFlight) this._chunkInflight.delete(chunkStart);
+          },
+          () => {
+            if (this._chunkInflight.get(chunkStart) === inFlight) this._chunkInflight.delete(chunkStart);
+          },
+        );
+      }
+      const chunk = await inFlight;
+      parts.push({ start: chunkStart, data: chunk });
+    }
+
+    // Slice [start, end] out of the fetched chunk(s) — a block spanning a
+    // chunk boundary is assembled from two adjacent chunks.
+    const out = new Uint8Array(end - start + 1);
+    let outPos = 0;
+    for (const part of parts) {
+      const from = Math.max(part.start, start);
+      const to = Math.min(part.start + part.data.length - 1, end);
+      if (from <= to) {
+        out.set(part.data.subarray(from - part.start, to - part.start + 1), outPos);
+        outPos += to - from + 1;
+      }
+    }
+    return out;
+  }
+
+  /** Insert `bytes` (a whole aligned chunk starting at `chunkStart`) into the
+   *  chunk cache, evicting least-recently-used chunks past the byte ceiling. */
+  private _storeChunk(chunkStart: number, bytes: Uint8Array): void {
+    if (this._chunkCache.has(chunkStart)) {
+      this._touchChunk(chunkStart);
+      return;
+    }
+    this._chunkCache.set(chunkStart, bytes);
+    this._chunkOrder.push(chunkStart);
+    let total = 0;
+    for (const c of this._chunkCache.values()) total += c.length;
+    while (total > ZmbcRemoteFile.CHUNK_CACHE_MAX_BYTES && this._chunkOrder.length > 1) {
+      const lru = this._chunkOrder.shift();
+      if (lru === undefined) break;
+      const victim = this._chunkCache.get(lru);
+      if (victim === undefined) continue;
+      total -= victim.length;
+      this._chunkCache.delete(lru);
+    }
+  }
+
+  /** Mark `chunkStart` most-recently-used in the chunk recency list. */
+  private _touchChunk(chunkStart: number): void {
+    const at = this._chunkOrder.indexOf(chunkStart);
+    if (at >= 0) this._chunkOrder.splice(at, 1);
+    this._chunkOrder.push(chunkStart);
   }
 }
 
@@ -1110,9 +1280,9 @@ export class Decoder {
   /**
    * Load a .zmbc from a URL using range-request streaming.
    *
-   * Fetches only the 36-byte header and footer index eagerly; individual
-   * GOP frame blocks are fetched on demand via HTTP Range requests,
-   * batched in chunks of at least 256 KB.
+   * Fetches only the header and footer index eagerly (one initial range
+   * request); individual GOP frame blocks are fetched on demand via HTTP
+   * Range requests, batched into aligned chunks of at least 1 MiB.
    *
    * **This is the only supported loading mode for URL-based playback.**
    * If the server does not support Range requests, or the file lacks a
