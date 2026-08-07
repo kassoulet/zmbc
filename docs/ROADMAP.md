@@ -1132,9 +1132,10 @@ becomes a goal: new wasm API + chunk-boundary handling + streaming output
 
 ### §C.9 Web-player decoder backend interface + `pack.rs` refactor (OPUS-REVIEW R2c/R4)
 
-**Status:** [ ] open — Priority: Low (structural cost, no active defects)
+**Status:** [x] closed (2026-08-07) — not worth the churn; reopen only if a
+second decode backend is ever planned.
 
-**Target milestone:** TBD (see [`VERSIONING.md`](../VERSIONING.md) §4).
+**Priority was:** Low (structural cost, no active defects).
 
 Two structural items were left open when `OPUS-REVIEW.md` was removed
 (commit `b174cfb`, 2026-08-06 — every actionable finding R1/R2a/R2b/R3/C1/C2
@@ -1150,7 +1151,21 @@ consciously not done):
   responsibilities; the audit proposed moving codec logic out of it.
 
 Both were measured as Medium–High structural cost but no active defects.
-Close this ticket if the refactors are judged not worth the churn.
+
+**Closure rationale (2026-08-07):** R4's actionable part already landed
+*during* the audit itself — `decode_opus_gop_frames` /
+`decode_ogg_opus_gop_frames` now route through `zmbc_core`'s
+`split_opus_packets` / `opus_trim` / `gop_frame_spans`, so the carve copy
+that hid the N1 tail-drop bug is gone; what remains is a large but cohesive
+CLI dispatch module, and `write_zmbc_reencode`'s re-inline is a documented
+worker-pool constraint that has been actively maintained since (`5e8f008`
+per-GOP pal8, `d947e74` Opus re-encode carve). R2c's accessor half landed in
+`a743276` (93→54 mode references, zero accessor forks); the remaining eight
+operation forks are bounded (28 `_worker` references), defect-free and
+heavily tested — extracting a `DecodeBackend` interface would be pure churn
+with regression risk on the most user-visible component during 0.2.0
+release prep. **Reopen if a second decode backend (hardware decoder,
+SharedArrayBuffer path, etc.) is ever planned.**
 
 ---
 
