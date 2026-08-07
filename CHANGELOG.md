@@ -535,6 +535,17 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 - **§6.28** — README polish (license, contributing, security sections, MSRV +
   OpenSSF badges, early-dev warning banner).
 - **§6.29** — `rust-version = "1.97.0"` added to all 5 workspace crates.
+- **Web-player streaming reads batched into ≥1 MiB aligned chunks with an LRU
+  chunk cache (commit `513f875`, 2026-08-07):** `ZmbcRemoteFile.open()` now
+  issues ONE initial Range request that covers the header, the §E.7 at-start
+  index and the first GOP blocks (previously four small reads); the same
+  response doubles as the Range-support probe and reports the total file size
+  via Content-Range. Every block read goes through whole aligned chunks of at
+  least 1 MiB served by a byte-bounded LRU chunk cache, so reads inside an
+  already-fetched chunk cost no request and concurrent readers share one
+  in-flight fetch. New `decoder-remote.test.ts` (8 tests) covers request
+  counts, exact slices, chunk-boundary assembly and the whole-file-200
+  refusal.
 
 ### Changed
 
@@ -578,6 +589,13 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   prevent oversized allocation from malicious/corrupt inputs.
 - **CI** — Added `cargo-audit` (known-vulnerability scan) and `cargo-deny`
   (license + advisory check) to CI pipeline.
+
+### Fixed
+
+- **Watch header subtitle starts with a separator (commit `46003f6`,
+  2026-08-07):** the metadata cluster (group · platform · party · year) now
+  leads with a “·” so it visually separates from the bold title span — the
+  header reads `name · group · platform · …`.
 
 ---
 
