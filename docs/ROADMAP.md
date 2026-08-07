@@ -846,7 +846,7 @@ with its own pure-Rust decoder, so no browser demuxer is involved.
 
 ### Native DOSBox AVI (ZMBV + PCM) transcode — no ffmpeg for DOSBox captures
 
-**Status:** [x] shipped (2026-08-06, commits `87e5917` + `26771fd`) — Priority: High (primary capture path). Remaining hardening (not blocking): native unit fixtures for 15/16-bpp streams (currently covered by the shared `zmbv-decoder` codec paths + the pal8 fixture); 8-bit PCM audio tracks still route to ffmpeg (the per-GOP audio splice is 16-bit s16le). DoD gap 1 closed (2026-08-07): the lossless e2e's `native_zmbv_avi_never_spawns_ffmpeg_or_ffprobe` runs the native fixture with fake `ffmpeg`/`ffprobe` shims prepended to PATH and asserts the encode succeeds with zero spawns recorded.
+**Status:** [x] shipped (2026-08-06, commits `87e5917` + `26771fd`) — Priority: High (primary capture path). Remaining hardening (not blocking): 8-bit PCM audio tracks still route to ffmpeg (the per-GOP audio splice is 16-bit s16le). DoD gap 1 closed (2026-08-07): the lossless e2e's `native_zmbv_avi_never_spawns_ffmpeg_or_ffprobe` runs the native fixture with fake `ffmpeg`/`ffprobe` shims prepended to PATH and asserts the encode succeeds with zero spawns recorded. DoD gap 2 closed (2026-08-07): `native_avi.rs` unit fixtures now cover rgb555/rgb565 — probe (including the DOSBox-realistic wrong 32-bpp BITMAPINFO override, learned from the first keyframe), the 2-byte/pixel frame reader, `native_rgba_sample` RGBA conversion and bpp-2 resize.
 
 **Goal:** DOSBox emits AVI captures with the **ZMBV** video codec and
 **PCM** audio — the primary source format for the demoscene workflow.

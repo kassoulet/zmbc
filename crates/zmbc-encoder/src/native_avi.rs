@@ -328,6 +328,17 @@ mod tests {
         chunk(b"LIST", &payload)
     }
 
+    /// zlib-compress `raw` (zlib format, not gzip) — the same codec the
+    /// real DOSBox encoder uses for `comp=1` frames.
+    fn zlib_compress(raw: &[u8]) -> Vec<u8> {
+        use flate2::{Compress, Compression, FlushCompress};
+        let mut comp = Compress::new(Compression::default(), true);
+        let mut z = Vec::with_capacity(raw.len() + 64);
+        comp.compress_vec(raw, &mut z, FlushCompress::Finish)
+            .unwrap();
+        z
+    }
+
     /// Build a ZMBV keyframe payload in the real DOSBox layout:
     /// `[flags][pad][comp][fmt][bw][bh]` (block size is one byte each) then
     /// the zlib-compressed stream whose FIRST 768 inflated bytes are the
@@ -348,17 +359,45 @@ mod tests {
         let n = width as usize * height as usize;
         let mut raw = palette;
         raw.extend(std::iter::repeat(128u8).take(n));
-        // zlib-compress the whole payload
-        use flate2::{Compress, Compression, FlushCompress};
-        let mut comp = Compress::new(Compression::default(), true);
-        let mut z = Vec::with_capacity(raw.len() + 64);
-        comp.compress_vec(&raw, &mut z, FlushCompress::Finish)
-            .unwrap();
-        out.extend_from_slice(&z);
+        out.extend_from_slice(&zlib_compress(&raw));
+        out
+    }
+
+    /// Build a non-pal8 ZMBV keyframe (15/16/24/32 bpp): same DOSBox header
+    /// but the zlib-compressed stream is raw pixels only (the decoder only
+    /// consumes a palette prefix for 8 bpp). `fmt` is the ZMBV fmt byte:
+    /// 5 = rgb555, 6 = rgb565 (see `Decoder::fmt_to_pixel_format`).
+    fn zmbv_raw_keyframe(width: u16, height: u16, fmt: u8, pixels: &[u8]) -> Vec<u8> {
+        assert_eq!(
+            pixels.len(),
+            width as usize * height as usize * 2,
+            "raw keyframe must be width*height*2 bytes (LE pixel words)"
+        );
+        let mut out = Vec::new();
+        out.push(0x01); // flags: keyframe
+        out.push(0x00); // pad byte (not interpreted)
+        out.push(1); // comp: zlib
+        out.push(1); // format version byte (v0.1)
+        out.push(fmt); // fmt: 5 = 15bpp rgb555, 6 = 16bpp rgb565
+        out.push(8); // block width
+        out.push(8); // block height
+        out.extend_from_slice(&zlib_compress(pixels));
         out
     }
 
     fn build_avi(video_chunks: &[Vec<u8>], with_audio: bool) -> Vec<u8> {
+        build_avi_with_bitcount(video_chunks, with_audio, 8)
+    }
+
+    /// Like [`build_avi`] but with a custom strf `biBitCount`. Set it to 32
+    /// to mimic DOSBox, which writes 32 bpp into the BITMAPINFO regardless
+    /// of the stream's real format — the native probe must learn the truth
+    /// from the first keyframe's fmt byte.
+    fn build_avi_with_bitcount(
+        video_chunks: &[Vec<u8>],
+        with_audio: bool,
+        bit_count: u16,
+    ) -> Vec<u8> {
         const W: i32 = 320;
         const H: i32 = 200;
         let mut avih = vec![0u8; 56];
@@ -374,7 +413,7 @@ mod tests {
         v_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
         v_strf[4..8].copy_from_slice(&W.to_le_bytes());
         v_strf[8..12].copy_from_slice(&H.to_le_bytes());
-        v_strf[14..16].copy_from_slice(&8u16.to_le_bytes());
+        v_strf[14..16].copy_from_slice(&bit_count.to_le_bytes());
         v_strf[16..20].copy_from_slice(b"ZMBV");
 
         let v_strl = list(
@@ -502,6 +541,104 @@ mod tests {
         assert!(probe_native(&path).unwrap().is_none());
     }
 
+    /// DoD gap 2 — the native probe must handle 15/16-bpp streams.
+    /// Uses a DOSBox-realistic wrong BITMAPINFO (biBitCount=32) so the
+    /// asserted format can only come from decoding the first keyframe.
+    #[test]
+    fn probe_detects_15_and_16_bpp_streams() {
+        let pattern: Vec<u8> = (0..(320usize * 200))
+            .flat_map(|i| (if i % 2 == 0 { 0x7FFFu16 } else { 0x0000 }).to_le_bytes())
+            .collect();
+        for (fmt, expected) in [(5u8, PixelFormat::Rgb555), (6, PixelFormat::Rgb565)] {
+            let avi =
+                build_avi_with_bitcount(&[zmbv_raw_keyframe(320, 200, fmt, &pattern)], false, 32);
+            let path = write_tmp(&avi, &format!("probe-{expected:?}.avi"));
+            let native = probe_native(&path).unwrap().expect("native ZMBV probe");
+            assert_eq!(native.probe.width, 320);
+            assert_eq!(native.probe.height, 200);
+            assert_eq!(native.probe.pixel_format, expected);
+            assert!(!native.probe.has_audio);
+            assert!(
+                native.palette.is_none(),
+                "{expected:?} streams carry no palette"
+            );
+        }
+    }
+
+    /// DoD gap 2 — the native frame reader must emit 2-byte-per-pixel
+    /// raw frames for 16-bpp streams (pal8 is 1 byte/pixel, so a bpp
+    /// confusion would show up as a wrong frame size or shifted pixels).
+    #[test]
+    fn frame_reader_handles_16bpp_raw_frames() {
+        let n = 320usize * 200;
+        let mut pattern = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let w = if i % 2 == 0 { 0xF800u16 } else { 0x07E0 }; // red/green
+            pattern.extend_from_slice(&w.to_le_bytes());
+        }
+        let avi = build_avi_with_bitcount(
+            &[
+                zmbv_raw_keyframe(320, 200, 6, &pattern),
+                zmbv_raw_keyframe(320, 200, 6, &pattern),
+            ],
+            false,
+            16,
+        );
+        let path = write_tmp(&avi, "frames-16bpp.avi");
+        let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(4);
+        let handle = std::thread::spawn(move || {
+            read_frames_native(&path, 320, 200, 320, 200, n * 2, tx);
+        });
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.recv() {
+            frames.push(frame.expect("frame decode ok"));
+        }
+        handle.join().unwrap();
+        assert_eq!(
+            frames.len(),
+            2,
+            "both keyframes decode, empty marker skipped"
+        );
+        assert_eq!(frames[0].len(), n * 2, "16bpp frames are 2 bytes/pixel");
+        assert_eq!(&frames[0][0..2], &[0x00, 0xF8], "first pixel red (LE)");
+        assert_eq!(&frames[0][2..4], &[0xE0, 0x07], "second pixel green (LE)");
+        assert_eq!(frames[1], frames[0]);
+    }
+
+    /// DoD gap 2 — content-zoom sampling converts 15/16-bpp raw frames
+    /// to RGBA with the right channel expansion (5-5-5 / 5-6-5 bit
+    /// replication), so zoom detection sees correct colours for these
+    /// streams instead of channel-swapped garbage.
+    #[test]
+    fn native_rgba_sample_converts_15_and_16_bpp() {
+        let n = 320usize * 200;
+
+        // rgb555 (fmt 5): alternating black / white — 0x7FFF expands each
+        // 5-bit channel to 0xFF via bit replication.
+        let mut rgb555 = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let w = if i % 2 == 0 { 0x0000u16 } else { 0x7FFF };
+            rgb555.extend_from_slice(&w.to_le_bytes());
+        }
+        let avi = build_avi_with_bitcount(&[zmbv_raw_keyframe(320, 200, 5, &rgb555)], false, 32);
+        let path = write_tmp(&avi, "sample-15bpp.avi");
+        let rgba = native_rgba_sample(&path, 320, 200, 1).unwrap();
+        assert_eq!(&rgba[0][0..4], &[0, 0, 0, 255], "pixel 0 black");
+        assert_eq!(&rgba[0][4..8], &[255, 255, 255, 255], "pixel 1 white");
+
+        // rgb565 (fmt 6): red (0xF800) / green (0x07E0) — 5-6-5 packing.
+        let mut rgb565 = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let w = if i % 2 == 0 { 0xF800u16 } else { 0x07E0 };
+            rgb565.extend_from_slice(&w.to_le_bytes());
+        }
+        let avi = build_avi_with_bitcount(&[zmbv_raw_keyframe(320, 200, 6, &rgb565)], false, 32);
+        let path = write_tmp(&avi, "sample-16bpp.avi");
+        let rgba = native_rgba_sample(&path, 320, 200, 1).unwrap();
+        assert_eq!(&rgba[0][0..4], &[255, 0, 0, 255], "pixel 0 red");
+        assert_eq!(&rgba[0][4..8], &[0, 255, 0, 255], "pixel 1 green");
+    }
+
     #[test]
     fn resize_preserves_corner_pixels_and_size() {
         // 4x2 grayscale 1bpp raw
@@ -514,6 +651,20 @@ mod tests {
                                 // identity
         let out = nearest_neighbor_resize_raw(&raw, 4, 2, 1, 4, 2);
         assert_eq!(out, raw);
+
+        // 16bpp (2 bytes/pixel, LE words): 4x2 → 2x1 keeps whole words 0
+        // and 2 (nearest-neighbour maps x→sx = x*4/2, so sx=0 and sx=2).
+        let words: [u16; 8] = [
+            0xFFFF, 0x0000, 0x1234, 0xABCD, 0x5555, 0xAAAA, 0x1111, 0x2222,
+        ];
+        let mut raw16 = Vec::with_capacity(16);
+        for w in words {
+            raw16.extend_from_slice(&w.to_le_bytes());
+        }
+        let out = nearest_neighbor_resize_raw(&raw16, 4, 2, 2, 2, 1);
+        assert_eq!(out.len(), 4);
+        assert_eq!(&out[0..2], &[0xFF, 0xFF]);
+        assert_eq!(&out[2..4], &[0x34, 0x12]);
     }
 
     #[test]

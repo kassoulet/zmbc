@@ -545,6 +545,16 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   path unchanged. Real-world pal8 ZMBV-in-AVI fixture
   (`pal8_zmbv_native_fixture.avi`) in the lossless round-trip e2e + 12
   unit tests.
+- **DoD gap 2 — native AVI unit fixtures for 15/16-bpp streams
+  (2026-08-07):** the `native_avi.rs` test builder now emits ZMBV
+  keyframes at any fmt byte (shared `zlib_compress` helper, raw-pixels
+  payload for non-pal8) and the AVI strf `biBitCount` is a builder
+  parameter. New unit tests cover rgb555/rgb565 through `probe_native`
+  (including the DOSBox-realistic wrong 32-bpp BITMAPINFO override, where
+  the real format is learned from the first keyframe), `read_frames_native`
+  (2-byte-per-pixel raw frames, LE word spot-checks),
+  `native_rgba_sample` (5-5-5 / 5-6-5 channel-expansion spot-checks) and
+  `nearest_neighbor_resize_raw` at 2 bytes/pixel.
 - **Web-player streaming reads batched into ≥1 MiB aligned chunks with an LRU
   chunk cache (commit `513f875`, 2026-08-07):** `ZmbcRemoteFile.open()` now
   issues ONE initial Range request that covers the header, the §E.7 at-start
