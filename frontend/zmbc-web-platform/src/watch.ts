@@ -458,7 +458,9 @@ class WatchApp {
       this.overlay.render();
 
       if (parts.length > 0) {
-        subtitleEl.textContent = parts.join(" · ");
+        // The leading "·" separates the bold title span (name) from the
+        // metadata cluster — the line reads `name · group · platform · …`.
+        subtitleEl.textContent = `· ${parts.join(" · ")}`;
         subtitleEl.style.display = "";
       }
     } catch {
