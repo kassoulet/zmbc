@@ -7,7 +7,7 @@ description = "In-process AVI demuxer + content zoom detection shared by the nat
 
 [dependencies]
 byteorder = "1.5"
+zmbc-core = { path = "../zmbc-core" }
 
 [dev-dependencies]
 flate2 = "1"
-zmbc-core = { path = "../zmbc-core" }

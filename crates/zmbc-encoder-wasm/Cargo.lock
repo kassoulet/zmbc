@@ -526,6 +526,7 @@ name = "zmbc-avi"
 version = "0.1.0"
 dependencies = [
  "byteorder",
+ "zmbc-core",
 ]
 
 [[package]]

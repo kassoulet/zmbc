@@ -373,6 +373,74 @@ mod tests {
         out
     }
 
+    /// Build a ZMBV-in-AVI with N pal8 keyframes at (w, h). Each frame is
+    /// a full keyframe chunk: `[flags=0x01][ver_h=0][ver_l=1][comp=zlib]
+    /// [fmt=4 (8bpp)][bw=4][bh=4] + zlib(palette + w×h index pixels)`.
+    /// Used by the per-GOP zoom tests with 640×400 DOS-resolution
+    /// fixtures (deterministic content, no external files).
+    fn build_pal8_multi_keyframe_avi(
+        width: u16,
+        height: u16,
+        palette: &[u8; 768],
+        frames: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut movi_content = Vec::new();
+        for pixels in frames {
+            let mut logical = Vec::with_capacity(768 + pixels.len());
+            logical.extend_from_slice(palette);
+            logical.extend_from_slice(pixels);
+            let compressed = compress_zlib(&logical);
+            let mut zmbv = vec![0x01u8, 0, 1, 1, 4, 4, 4];
+            zmbv.extend_from_slice(&compressed);
+            movi_content.extend_from_slice(&chunk(b"00dc", &zmbv));
+        }
+
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&25_000u32.to_le_bytes());
+
+        let mut strh = vec![0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"ZMBV");
+        strh[20..24].copy_from_slice(&100u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&6000u32.to_le_bytes());
+
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&(width as i32).to_le_bytes());
+        strf[8..12].copy_from_slice(&(height as i32).to_le_bytes());
+        strf[14..16].copy_from_slice(&8u16.to_le_bytes()); // biBitCount=8 (pal8)
+        strf[16..20].copy_from_slice(b"ZMBV");
+
+        let strl = list(
+            b"strl",
+            &[chunk(b"strh", &strh), chunk(b"strf", &strf)].concat(),
+        );
+        let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), strl].concat());
+        let movi = list(b"movi", &movi_content);
+
+        let mut form = Vec::new();
+        form.extend_from_slice(b"AVI ");
+        form.extend_from_slice(&hdrl);
+        form.extend_from_slice(&movi);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(form.len() as u32).to_le_bytes());
+        out.extend_from_slice(&form);
+        out
+    }
+
+    /// Gray ramp palette (index i → RGB (i, i, i)).
+    fn gray_palette() -> [u8; 768] {
+        let mut p = [0u8; 768];
+        for i in 0..256u16 {
+            p[i as usize * 3] = i as u8;
+            p[i as usize * 3 + 1] = i as u8;
+            p[i as usize * 3 + 2] = i as u8;
+        }
+        p
+    }
+
     fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(tag);
@@ -882,6 +950,157 @@ mod tests {
         assert_eq!(header.width, 4);
         assert_eq!(header.height, 1);
         assert_eq!(header.pixel_format, zmbc_core::PixelFormat::Pal8);
+    }
+
+    // ── per-GOP integer-zoom (WASM parity) ──────────────────────
+    // The web encoder must decide an ambiguous DOS resolution (640×400 —
+    // native, or a 2× capture of 320×200?) PER GOP from ALL of that GOP's
+    // frames at encode time — NOT from a probe-time sample of ~5/6 of the
+    // stream (the old behaviour: a frozen progress bar on large files, and
+    // a solid intro could starve the sample). The 640×400 pal8 fixtures
+    // below mirror the desktop `e2e_per_gop_zoom.rs` shapes in-process.
+
+    /// Scaled-content GOPs (every 2×2 block uniform → 2× vote) must be
+    /// downscaled to the 320×200 DOS base, the header keeps the source
+    /// dims, and FLAG_HAS_PER_GOP_VARIANTS is set.
+    #[test]
+    fn test_encode_avi_per_gop_zoom_downscales_scaled_content() {
+        use crate::encoder::EncodeOptions;
+        use std::io::Cursor;
+        use zmbc_core::SeekableZmbcReader;
+
+        const W: u16 = 640;
+        const H: u16 = 400;
+
+        let palette = gray_palette();
+        // 2× nearest-neighbour upscale of a 320×200 gradient: every 2×2
+        // block uniform (votes 2), 4×4 blocks non-uniform (gradient).
+        let mut frame = Vec::with_capacity((W as usize) * (H as usize));
+        for y in 0..H {
+            for x in 0..W {
+                let bx = x / 2;
+                let by = y / 2;
+                frame.push(((bx * 31 + by * 17) % 256) as u8);
+            }
+        }
+        let avi = build_pal8_multi_keyframe_avi(
+            W,
+            H,
+            &palette,
+            &[frame.clone(), frame.clone(), frame.clone()],
+        );
+
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 3,
+            ..Default::default()
+        };
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
+
+        let mut reader = SeekableZmbcReader::new(Cursor::new(zmbc.clone())).unwrap();
+        let (hw, hh, flags) = {
+            let h = reader.header();
+            (h.width, h.height, h.flags)
+        };
+        assert_eq!((hw, hh), (W, H), "header keeps the source (max) dims");
+        assert!(
+            flags.has_per_gop_variants(),
+            "downscaled GOPs must set FLAG_HAS_PER_GOP_VARIANTS"
+        );
+        let stats = reader.gop_stats().unwrap();
+        let dims: Vec<(u16, u16)> = stats.iter().map(|s| (s.gop_width, s.gop_height)).collect();
+        assert_eq!(
+            dims,
+            vec![(320, 200)],
+            "scaled-content GOP must be downscaled to the DOS base"
+        );
+    }
+
+    /// Genuinely-native 640×400 content (per-pixel gradient, nothing
+    /// uniform at any block size) must stay 640×400 with no variants flag.
+    #[test]
+    fn test_encode_avi_per_gop_zoom_keeps_native_content() {
+        use crate::encoder::EncodeOptions;
+        use std::io::Cursor;
+        use zmbc_core::SeekableZmbcReader;
+
+        const W: u16 = 640;
+        const H: u16 = 400;
+
+        let palette = gray_palette();
+        let mut frame = Vec::with_capacity((W as usize) * (H as usize));
+        for y in 0..H {
+            for x in 0..W {
+                frame.push(((x * 31 + y * 17) % 256) as u8);
+            }
+        }
+        let avi = build_pal8_multi_keyframe_avi(W, H, &palette, &[frame.clone(), frame.clone()]);
+
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 2,
+            ..Default::default()
+        };
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
+
+        let mut reader = SeekableZmbcReader::new(Cursor::new(zmbc.clone())).unwrap();
+        let (hw, hh, flags) = {
+            let h = reader.header();
+            (h.width, h.height, h.flags)
+        };
+        assert_eq!((hw, hh), (W, H));
+        assert!(
+            !flags.has_per_gop_variants(),
+            "native-content GOPs must NOT set FLAG_HAS_PER_GOP_VARIANTS"
+        );
+        let stats = reader.gop_stats().unwrap();
+        let dims: Vec<(u16, u16)> = stats.iter().map(|s| (s.gop_width, s.gop_height)).collect();
+        assert_eq!(dims, vec![(W, H)], "native content stays at source dims");
+    }
+
+    /// The xtal_004 profile in one GOP: solid black intro frames abstain
+    /// and the 2×-scaled content frames still carry the 2× majority.
+    #[test]
+    fn test_encode_avi_per_gop_zoom_solid_intro_then_scaled() {
+        use crate::encoder::EncodeOptions;
+        use std::io::Cursor;
+        use zmbc_core::SeekableZmbcReader;
+
+        const W: u16 = 640;
+        const H: u16 = 400;
+
+        let palette = gray_palette();
+        let mut scaled = Vec::with_capacity((W as usize) * (H as usize));
+        for y in 0..H {
+            for x in 0..W {
+                let bx = x / 2;
+                let by = y / 2;
+                scaled.push(((bx * 31 + by * 17) % 256) as u8);
+            }
+        }
+        let solid = vec![0u8; (W as usize) * (H as usize)];
+        let avi = build_pal8_multi_keyframe_avi(
+            W,
+            H,
+            &palette,
+            &[solid.clone(), solid, scaled.clone(), scaled.clone(), scaled],
+        );
+
+        let opts = EncodeOptions {
+            compression: zmbc_core::CompressionType::Zlib,
+            gop_size: 5,
+            ..Default::default()
+        };
+        let zmbc = crate::encoder::encode_avi(&avi, &opts, None).unwrap();
+
+        let mut reader = SeekableZmbcReader::new(Cursor::new(zmbc.clone())).unwrap();
+        let stats = reader.gop_stats().unwrap();
+        let dims: Vec<(u16, u16)> = stats.iter().map(|s| (s.gop_width, s.gop_height)).collect();
+        assert_eq!(
+            dims,
+            vec![(320, 200)],
+            "solid intro abstains; scaled content carries the 2× majority"
+        );
     }
 
     /// Full round-trip: encode an AVI, then decode the resulting .zmbc

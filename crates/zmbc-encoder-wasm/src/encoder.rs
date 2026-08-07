@@ -5,43 +5,13 @@
 
 use std::io::Cursor;
 use zmbc_avi::avi::{self, AviReader};
-use zmbc_avi::zoom::detect_zoom_content_from_rgba_frames;
-use zmbv_decoder::Decoder;
-
-/// Known DOS display resolutions used to validate detected zoom bases.
-const DOS_RESOLUTIONS: [(u16, u16); 6] = [
-    (320, 200),
-    (320, 240),
-    (320, 400),
-    (360, 240),
-    (640, 400),
-    (640, 480),
-];
-
-/// Number of frames to sample for content-based zoom detection.
-const ZOOM_SAMPLE_COUNT: usize = 5;
-
-/// Progress-reporting phase windows (fractions of total work).
-///
-/// The encoder runs three sequential phases before the first progress
-/// callback would otherwise fire:
-///   1. First pass — cheap chunk count + audio collect (no decode).
-///   2. Zoom probe — decodes up to ~5/6 of the stream to detect
-///      pre-scaled captures. This is the long silent stretch that made
-///      large files look hung (e.g. 3+ minutes on the-wild-bunch.avi).
-///   3. Streaming GOP encode — the actual re-encode pass.
-///
-/// Progress is reported inside each phase so the bar moves continuously:
-///   [0.00, START)         initial tick (first pass)
-///   [START,  PROBE_END)   zoom probe
-///   [PROBE_END, 1.00)     streaming GOP encode
-const PROGRESS_PROBE_START: f64 = 0.02;
-const PROGRESS_PROBE_END: f64 = 0.42;
+use zmbc_avi::zoom::{detect_zoom, gop_integer_zoom_factor, is_dos_resolution};
 use zmbc_core::chunk::write_chunk;
 use zmbc_core::{
     compute_pcm_frame_offsets, AudioCodec, CompressionType, Framerate, GopAudioStream, GopBlock,
     GopVideoStream, HeaderFlags, PixelFormat, ZmbzEncoder,
 };
+use zmbv_decoder::Decoder;
 
 /// Options for the AVI → .zmbc conversion.
 pub struct EncodeOptions {
@@ -82,7 +52,7 @@ pub fn encode_avi(
 ) -> Result<Vec<u8>, String> {
     // Initial tick so the bar leaves 0% immediately, before the first pass.
     if let Some(ref mut cb) = progress_callback {
-        cb(PROGRESS_PROBE_START * 0.5);
+        cb(0.01);
     }
 
     // ── 1. Parse AVI header ─────────────────────────────────────────────
@@ -163,43 +133,26 @@ pub fn encode_avi(
             .ok_or_else(|| format!("unsupported ZMBV pixel format from stream: {actual_fmt}"))?;
     }
 
-    // ── 4. Content-based integer-zoom detection ─────────────────────────
+    // ── 4. Per-GOP integer-zoom candidate ───────────────────────
     // The AVI header dimensions may be a pre-scaled capture (e.g. 640×400
-    // that is actually a 2× scaled 320×200 source). Sample decoded RGBA
-    // frames and look for N×N repeating pixel blocks to decide.
-    //
-    // The probe decodes most of the stream, so progress is forwarded into
-    // the [PROGRESS_PROBE_START, PROGRESS_PROBE_END) window — otherwise
-    // large files show a frozen bar for minutes before the first GOP.
-    let (header_w, header_h, zoom_factor) = {
-        let mut map_probe = |f: f64| {
-            if let Some(ref mut cb) = progress_callback {
-                let clamped = f.clamp(0.0, 1.0);
-                cb(PROGRESS_PROBE_START + (PROGRESS_PROBE_END - PROGRESS_PROBE_START) * clamped);
-            }
-        };
-        match detect_zoom_from_avi(avi_bytes, w, h, total_frames, Some(&mut map_probe)) {
-            Ok(Some((base_w, base_h))) => {
-                eprintln!(
-                    "[encoder-wasm] content-detect rescale: {}x{} → {}x{} ({}× zoom)",
-                    w,
-                    h,
-                    base_w,
-                    base_h,
-                    w / base_w
-                );
-                (base_w, base_h, (w / base_w) as usize)
-            }
-            _ => (w, h, 1usize),
-        }
+    // that is actually a 2× scaled 320×200 source). The zoom decision is
+    // NOT made from a probe-time sample — the old approach decoded ~5/6 of
+    // the stream before the first GOP (a frozen progress bar on large
+    // files), and a solid intro could starve the sample entirely. Instead,
+    // when each GOP is sealed during the encode pass, EVERY frame of that
+    // GOP votes (see `seal_gop_zoom`): solid frames abstain, the rest look
+    // for N×N uniform blocks, and the GOP is downscaled nearest-neighbour
+    // to the DOS candidate base only if its content confirms it. Candidate
+    // sources are exact DOS resolutions that are also an integer multiple
+    // ≥ 2 of a smaller DOS base (e.g. 640×400 → 320×200); non-candidates
+    // (native VESA like 800×600) are never downscaled.
+    let src_w = w;
+    let src_h = h;
+    let zoom_base: Option<(u16, u16)> = if is_dos_resolution(src_w, src_h) {
+        detect_zoom(src_w, src_h, true)
+    } else {
+        None
     };
-
-    // Probe phase finished — park the bar at the probe-window ceiling so the
-    // GOP phase continues from here (keeps the bar strictly monotonic even
-    // though the probe only decodes ~5/6 of the stream).
-    if let Some(ref mut cb) = progress_callback {
-        cb(PROGRESS_PROBE_END);
-    }
 
     // ── 5. Audio processing (if present) ────────────────────────────────
     // Use the audio chunks collected in the first pass (small, ~5 MB for
@@ -268,8 +221,8 @@ pub fn encode_avi(
         header_flags = header_flags.with_audio_payload_raw(true);
     }
     let header = zmbc_core::ZmbcHeader {
-        width: header_w,
-        height: header_h,
+        width: src_w,
+        height: src_h,
         pixel_format,
         compression: options.compression,
         audio_codec,
@@ -328,6 +281,8 @@ pub fn encode_avi(
 
     // Re-open reader for the streaming decode+encode pass.
     let (mut reader, _, _) = AviReader::open(Cursor::new(avi_bytes))?;
+    // set true when any GOP is downscaled → FLAG_HAS_PER_GOP_VARIANTS.
+    let mut any_downscaled = false;
     let mut zmbv_decoder = Decoder::new(w, h);
     let mut gop_frames: Vec<Vec<u8>> = Vec::with_capacity(gop_size_usize);
     let mut gop_offsets: Vec<u32> = Vec::new();
@@ -357,19 +312,6 @@ pub fn encode_avi(
                 format!("frame {global_frame_idx}: no raw frame after decode (no keyframe yet)")
             })?
             .to_vec();
-        let bpp_bytes = bytes_per_pixel_for_bpp(zmbv_decoder.bpp());
-        let raw = if zoom_factor > 1 {
-            nearest_neighbor_downscale_raw(
-                &raw,
-                w as usize,
-                h as usize,
-                bpp_bytes,
-                header_w as usize,
-                header_h as usize,
-            )
-        } else {
-            raw
-        };
         gop_frames.push(raw);
         global_frame_idx += 1;
 
@@ -388,10 +330,32 @@ pub fn encode_avi(
             } else {
                 None
             };
+            let palette_owned: Option<[u8; 768]> = palette_ref.map(|p| *p);
+
+            // per-GOP integer-zoom decision — vote over ALL frames
+            // of this GOP (raw layout, `bpp` bytes per pixel) and downscale
+            // nearest-neighbour when the content confirms the DOS base.
+            let (gop_w, gop_h, sealed_frames) = seal_gop_zoom(
+                std::mem::take(&mut gop_frames),
+                src_w,
+                src_h,
+                zmbv_decoder.bpp(),
+                bytes_per_pixel_for_bpp(zmbv_decoder.bpp()),
+                palette_owned,
+                zoom_base,
+            );
+            gop_frames = sealed_frames;
+            if gop_w != src_w || gop_h != src_h {
+                any_downscaled = true;
+                eprintln!(
+                    "[encoder-wasm] GOP {gop_idx} content-detect rescale: {src_w}x{src_h} \
+                     → {gop_w}x{gop_h} ({}× zoom)",
+                    src_w / gop_w
+                );
+            }
 
             // Encode video
-            let mut encoder =
-                ZmbzEncoder::new(header_w, header_h, pixel_format, options.compression);
+            let mut encoder = ZmbzEncoder::new(gop_w, gop_h, pixel_format, options.compression);
             if options.compression == CompressionType::Zstd {
                 encoder.set_zstd_level(options.zstd_level);
             } else {
@@ -426,8 +390,8 @@ pub fn encode_avi(
                 gop_frame_count,
                 gop_video_stream,
                 gop_audio_stream,
-                header_w,
-                header_h,
+                gop_w,
+                gop_h,
                 zmbc_core::header::PAR_SQUARE,
             );
             // wrap GOP in a GOP\0 chunk.
@@ -439,15 +403,14 @@ pub fn encode_avi(
             write_chunk(&mut out, b"GOP\0", &gop_bytes)
                 .map_err(|e| format!("write GOP chunk at {frame_start}: {e}"))?;
 
-            // Reset for next GOP
-            gop_frames.clear();
+            // Reset for next GOP (seal_gop_zoom consumed the old buffer)
+            gop_frames = Vec::with_capacity(gop_size_usize);
 
             gop_idx += 1;
             if let Some(ref mut cb) = progress_callback {
-                let gop_frac = gop_idx as f64 / total_gops as f64;
-                // Map GOP progress into the [PROGRESS_PROBE_END, 1.0) window
-                // so the overall bar stays monotonic with the probe phase.
-                cb(PROGRESS_PROBE_END + (1.0 - PROGRESS_PROBE_END) * gop_frac);
+                // No probe phase anymore: per-GOP progress spans the whole
+                // bar, ending at exactly 1.0 on the last GOP.
+                cb(gop_idx as f64 / total_gops as f64);
             }
         }
     }
@@ -464,8 +427,29 @@ pub fn encode_avi(
         } else {
             None
         };
+        let palette_owned: Option<[u8; 768]> = palette_ref.map(|p| *p);
 
-        let mut encoder = ZmbzEncoder::new(header_w, header_h, pixel_format, options.compression);
+        // per-GOP integer-zoom decision (same as the main loop).
+        let (gop_w, gop_h, sealed_frames) = seal_gop_zoom(
+            std::mem::take(&mut gop_frames),
+            src_w,
+            src_h,
+            zmbv_decoder.bpp(),
+            bytes_per_pixel_for_bpp(zmbv_decoder.bpp()),
+            palette_owned,
+            zoom_base,
+        );
+        gop_frames = sealed_frames;
+        if gop_w != src_w || gop_h != src_h {
+            any_downscaled = true;
+            eprintln!(
+                "[encoder-wasm] GOP {gop_idx} content-detect rescale: {src_w}x{src_h} \
+                 → {gop_w}x{gop_h} ({}× zoom)",
+                src_w / gop_w
+            );
+        }
+
+        let mut encoder = ZmbzEncoder::new(gop_w, gop_h, pixel_format, options.compression);
         if options.compression == CompressionType::Zstd {
             encoder.set_zstd_level(options.zstd_level);
         } else {
@@ -493,8 +477,8 @@ pub fn encode_avi(
             gop_frame_count,
             gop_video_stream,
             gop_audio_stream,
-            header_w,
-            header_h,
+            gop_w,
+            gop_h,
             zmbc_core::header::PAR_SQUARE,
         );
         // wrap GOP in a GOP\0 chunk.
@@ -545,6 +529,12 @@ pub fn encode_avi(
     // the ZMBC chunk CRC (bytes 8..12) from the patched header content.
     let gop_count = gop_offsets.len() as u32;
     let mut hc = header_content.to_vec();
+    // back-patch the header flags byte (content offset 0x1B = flat
+    // offset 31) with FLAG_HAS_PER_GOP_VARIANTS when any GOP was
+    // downscaled — the header chunk is written before the GOPs, so this is
+    // patched here alongside the gop_count u24.
+    let final_flags = header_flags.with_per_gop_variants(any_downscaled);
+    hc[27] = final_flags.as_byte();
     hc[0x1D..0x20].copy_from_slice(&[
         (gop_count & 0xFF) as u8,
         ((gop_count >> 8) & 0xFF) as u8,
@@ -552,6 +542,7 @@ pub fn encode_avi(
     ]);
     let header_crc = zmbc_core::chunk::compute_chunk_crc(&hc);
     out[0x29..0x2C].copy_from_slice(&hc[0x1D..0x20]);
+    out[0x27] = hc[27]; // flags byte
     out[8..12].copy_from_slice(&header_crc.to_le_bytes());
 
     // ── 7. Append META after the GOP stream (§E.7) ─────────────────────
@@ -571,86 +562,6 @@ fn serialize_chunk_header(h: zmbc_core::chunk::ChunkHeader) -> Result<[u8; 12], 
     buf[4..8].copy_from_slice(&h.length.to_le_bytes());
     buf[8..12].copy_from_slice(&h.crc32c.to_le_bytes());
     Ok(buf)
-}
-
-/// Detect integer zoom by sampling decoded RGBA frames from the AVI.
-/// Returns the base (downscaled) dimensions if a consistent zoom factor
-/// is found, otherwise `None`.
-fn detect_zoom_from_avi(
-    avi_bytes: &[u8],
-    width: u16,
-    height: u16,
-    total_frames: u32,
-    mut progress: Option<&mut dyn FnMut(f64)>,
-) -> Result<Option<(u16, u16)>, String> {
-    if total_frames == 0 || width == 0 || height == 0 {
-        return Ok(None);
-    }
-
-    // Sample positions spread across the stream, avoiding the very
-    // first/last frames.
-    let mut sample_indices: Vec<usize> = (1..=ZOOM_SAMPLE_COUNT)
-        .map(|i| {
-            let fraction = i as f64 / (ZOOM_SAMPLE_COUNT as f64 + 1.0);
-            ((total_frames as f64 * fraction) as usize).min(total_frames as usize - 1)
-        })
-        .collect();
-    sample_indices.sort();
-    sample_indices.dedup();
-
-    let (mut reader, _, _) = AviReader::open(Cursor::new(avi_bytes))?;
-    let mut decoder = Decoder::new(width, height);
-    let mut samples: Vec<Vec<u8>> = Vec::new();
-    let mut frame_idx: usize = 0;
-
-    // Throttle probe progress callbacks: ~100 ticks total regardless of file
-    // size, so large files don't flood postMessage with a per-frame message.
-    let total = total_frames.max(1) as usize;
-    let progress_step = (total / 100).max(1);
-
-    while let Some((tag, payload)) = reader.next_chunk()? {
-        if &tag != b"00dc" && &tag != b"00db" {
-            continue;
-        }
-        // Skip DOSBox "screen unchanged" zero-length markers.
-        if payload.is_empty() {
-            continue;
-        }
-
-        let frame = decoder
-            .decode(&payload)
-            .map_err(|e| format!("zoom probe decode error at frame {frame_idx}: {e}"))?;
-
-        if sample_indices.contains(&frame_idx) {
-            samples.push(frame.rgba);
-        }
-
-        frame_idx += 1;
-        if let Some(ref mut cb) = progress {
-            // Emit only on step boundaries (plus the final frame of the probe
-            // window) to keep the progress stream smooth but bounded.
-            if frame_idx % progress_step == 0 || frame_idx >= total.saturating_sub(1) {
-                cb(frame_idx as f64 / total as f64);
-            }
-        }
-        if frame_idx > sample_indices.last().copied().unwrap_or(0) {
-            break;
-        }
-    }
-
-    let zoom = detect_zoom_content_from_rgba_frames(&samples, width as usize, height as usize);
-    Ok(zoom.and_then(|n| {
-        let base_w = width / (n as u16);
-        let base_h = height / (n as u16);
-        if DOS_RESOLUTIONS
-            .iter()
-            .any(|&(w, h)| w == base_w && h == base_h)
-        {
-            Some((base_w, base_h))
-        } else {
-            None
-        }
-    }))
 }
 
 /// Bytes per pixel for the ZMBV decoder's `bpp` value.
@@ -688,6 +599,60 @@ fn nearest_neighbor_downscale_raw(
         }
     }
     dst
+}
+
+/// per-GOP integer-zoom decision, shared by both GOP-seal sites.
+///
+/// Votes over ALL raw frames of the GOP (solid frames abstain) via the
+/// shared detector in `zmbc-avi`; when a strict majority confirms the DOS
+/// candidate base, every frame is downscaled nearest-neighbour to
+/// (base_w, base_h). Returns the GOP dims + the (possibly downscaled)
+/// frames. A 4× vote on flat 640×400 content can't rescale to a nonsense
+/// 160×100 because the factor must land exactly on the candidate base.
+#[allow(clippy::too_many_arguments)]
+fn seal_gop_zoom(
+    frames: Vec<Vec<u8>>,
+    src_w: u16,
+    src_h: u16,
+    bpp: u8,
+    bpp_bytes: usize,
+    palette: Option<[u8; 768]>,
+    zoom_base: Option<(u16, u16)>,
+) -> (u16, u16, Vec<Vec<u8>>) {
+    let Some((base_w, base_h)) = zoom_base else {
+        return (src_w, src_h, frames);
+    };
+    let Some(n) = gop_integer_zoom_factor(
+        &frames,
+        src_w as usize,
+        src_h as usize,
+        bpp,
+        palette.as_ref(),
+    ) else {
+        return (src_w, src_h, frames);
+    };
+    let n = n as u16;
+    if n < 2 || src_w % n != 0 || src_h % n != 0 {
+        return (src_w, src_h, frames);
+    }
+    let (bw, bh) = (src_w / n, src_h / n);
+    if (bw, bh) != (base_w, base_h) || !is_dos_resolution(bw, bh) {
+        return (src_w, src_h, frames);
+    }
+    let scaled = frames
+        .into_iter()
+        .map(|f| {
+            nearest_neighbor_downscale_raw(
+                &f,
+                src_w as usize,
+                src_h as usize,
+                bpp_bytes,
+                bw as usize,
+                bh as usize,
+            )
+        })
+        .collect();
+    (bw, bh, scaled)
 }
 
 /// Slice PCM data into per-frame byte ranges for a specific GOP.

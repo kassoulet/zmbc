@@ -6,8 +6,9 @@
  *   - `probe_avi()`        — quick ZMBV detection
  *   - `probe_avi_details()` — full metadata extraction
  *   - `encode_avi()`         — full AVI → .zmbc conversion
- *   - `encode_avi_with_progress()`  — same, with progress callback that
- *     fires during the zoom-probe phase AND per-GOP (monotonic → 1.0)
+ *   - `encode_avi_with_progress()`  — same, with a per-GOP progress
+ *     callback (monotonic → 1.0; no probe phase — per-GOP zoom
+ *     decides during the encode pass itself)
  *   - DOSBox zero-length `00dc` chunk regression (empty "screen unchanged"
  *     markers are skipped, matching ffmpeg's demuxer)
  *
@@ -258,9 +259,9 @@ describe("zmbc-web-encoder wasm API", () => {
     const progressFn = vi.fn();
     const zmbc = encode_avi_with_progress(aviBytes, 0, 6, 1, progressFn);
 
-    // Progress now fires during the zoom-probe phase (initial tick, probe
-    // ticks, probe-completion park at 0.42) AND on each completed GOP,
-    // ending at exactly 1.0. Must be monotonic non-decreasing.
+    // no probe phase — the zoom decision is made per-GOP during the
+    // encode pass, so progress fires on an initial tick (~0.01) and on each
+    // completed GOP, ending at exactly 1.0. Must be monotonic non-decreasing.
     const values = progressFn.mock.calls.map((c) => c[0] as number);
     expect(values.length).toBeGreaterThanOrEqual(2);
     expect(values[0]).toBeGreaterThan(0);
@@ -286,13 +287,13 @@ describe("zmbc-web-encoder wasm API", () => {
     const progressFn = vi.fn();
     const zmbc = encode_avi_with_progress(multiAvi, 0, 6, 1, progressFn);
 
-    // GOP ticks are mapped into the [0.42, 1.0) window (the probe phase owns
-    // [0.02, 0.42)); the final three ticks must be the per-GOP values
-    // 0.42 + 0.58·(1/3), 0.42 + 0.58·(2/3), 1.0, in order and monotonic.
+    // no probe phase — per-GOP progress spans the whole bar. The
+    // final three ticks must be the direct per-GOP fractions 1/3, 2/3, 1.0,
+    // in order and monotonic.
     const values = progressFn.mock.calls.map((c) => c[0] as number);
     expect(values.length).toBeGreaterThan(3);
-    expect(values[values.length - 3]).toBeCloseTo(0.42 + 0.58 * (1 / 3), 2);
-    expect(values[values.length - 2]).toBeCloseTo(0.42 + 0.58 * (2 / 3), 2);
+    expect(values[values.length - 3]).toBeCloseTo(1 / 3, 2);
+    expect(values[values.length - 2]).toBeCloseTo(2 / 3, 2);
     expect(values[values.length - 1]).toBe(1.0);
     for (let i = 1; i < values.length; i++) {
       expect(values[i]).toBeGreaterThanOrEqual(values[i - 1]);
@@ -306,16 +307,15 @@ describe("zmbc-web-encoder wasm API", () => {
     });
   });
 
-  it("encode_avi_with_progress fires early and monotonically for many-frame AVIs (probe-phase regression)", async () => {
+  it("encode_avi_with_progress fires early and monotonically for many-frame AVIs (no probe phase)", async () => {
     const { default: init, encode_avi_with_progress } = await import("zmbc-web-encoder");
     await init(wasmModule);
 
-    // 320 frames, GOP size 64 → 5 GOPs. The content-zoom probe pass decodes
-    // ~5/6 of the stream BEFORE the first GOP is encoded, so the progress
-    // callback must fire many times during the probe phase — not just once
-    // per GOP. This locks in the probe-phase reporting fix that stopped
-    // large files (e.g. the-wild-bunch.avi) from showing a frozen progress
-    // bar for ~3 minutes before the first tick.
+    // 320 frames, GOP size 64 → 5 GOPs. removed the content-zoom
+    // probe pass entirely: the zoom decision is made per-GOP during the
+    // encode pass, so the progress bar moves immediately and per-GOP — the
+    // old ~5/6-stream probe (a frozen bar for minutes on large files) is
+    // gone. Exactly one tick per GOP, plus the initial ~1% tick.
     const manyAvi = buildMultiFrameAvi(320);
     const gopSize = 64;
     const totalGops = Math.ceil(320 / gopSize);
@@ -325,22 +325,23 @@ describe("zmbc-web-encoder wasm API", () => {
 
     const values = progressFn.mock.calls.map((c) => c[0] as number);
 
-    // Early tick: the first callback is the ~1% initial tick emitted before
-    // the probe phase — not the first GOP completion (~54%).
+    // Early tick: the first callback is the ~1% initial tick, not the
+    // first GOP completion (~20%).
     expect(values[0]).toBeCloseTo(0.01, 2);
 
-    // Probe-phase reporting: far more ticks than the 5 GOP completions
-    // (throttled probe ticks + initial tick + park at 0.42 + GOP ticks).
-    expect(values.length).toBeGreaterThan(totalGops * 2);
+    // At most one per-GOP tick + the initial tick (no probe-phase flood);
+    // >= rather than == so a future trailing-partial-GOP guard that emits
+    // an extra tick can't break the regression lock.
+    expect(values.length).toBeGreaterThanOrEqual(totalGops + 1);
 
-    // Monotonic non-decreasing across all phases.
+    // Monotonic non-decreasing across the whole encode.
     for (let i = 1; i < values.length; i++) {
       expect(values[i]).toBeGreaterThanOrEqual(values[i - 1]);
     }
 
-    // Ends at exactly 1.0 with per-GOP ticks in the [0.42, 1.0) window.
+    // Per-GOP fractions span the whole bar, ending at exactly 1.0.
+    expect(values[values.length - totalGops]).toBeCloseTo(1 / totalGops, 2);
     expect(values[values.length - 1]).toBe(1.0);
-    expect(values[values.length - totalGops]).toBeCloseTo(0.42 + 0.58 * (1 / totalGops), 2);
 
     assertValidZmbcHeader(zmbc, {
       width: 4,

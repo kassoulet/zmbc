@@ -15,6 +15,23 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **WASM encoder: per-GOP integer-zoom detection from ALL frames —
+  probe pass removed (2026-08-07, parity):** the web encoder
+  (`zmbc-encoder-wasm`) previously sampled ~5/6 of the stream at encode
+  time (`detect_zoom_from_avi`) to pick one global zoom for the whole
+  file — a frozen progress bar on large files, and a solid intro could
+  starve the sample. It now mirrors the desktop encoder: ambiguous DOS
+  resolutions (640×400, 640×480) are left at source resolution and each
+  GOP is voted on from ALL of its frames at seal time
+  (`seal_gop_zoom`), downscaling nearest-neighbour per GOP only when the
+  content confirms the DOS base. The detector was consolidated into
+  `crates/zmbc-avi/src/zoom.rs` as the single source of truth for both
+  encoders (zmbc-core promoted to a regular dependency), with
+  `FLAG_HAS_PER_GOP_VARIANTS` back-patched into the header when any GOP
+  is downscaled. Progress is now a single per-GOP phase (no probe
+  windows). 3 new wasm tests with deterministic 640×400 pal8 fixtures
+  (scaled → downscaled + flag, native → unchanged + no flag, solid
+  intro + scaled → downscaled).
 - **Thumbgrid capped at 64 cells (2026-08-06):** both generators
   (`zmbc-encoder encode --thumbgrid`, `zmbc-inspect thumbgrid`) keep at
   most **64 cells** in the AVIF contact sheet — every GOP up to 64, else
