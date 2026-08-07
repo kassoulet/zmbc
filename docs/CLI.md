@@ -139,6 +139,9 @@ zmbc-encoder encode --from-video capture.avi -o outdir/ --report   # → outdir/
 zmbc-encoder encode --from-video capture.avi -o out.zmbc --report  # → out.html
 # In no-concat mode, bare --report writes one <dir>/<input-stem>.html per input.
 zmbc-encoder encode --from-video a.avi b.avi -o outdir/ --no-concat --report  # → outdir/a.html + outdir/b.html
+# the report's Per-GOP detail table has a Zoom column — the
+# encode-time integer-zoom decision per GOP ("2× (640×400 → 320×200)" =
+# downscaled to the DOS base; "—" = kept source resolution).
 
 # Thumbnails next to the output — bare --thumbgrid derives <output-stem>-thumbgrid.avif
 zmbc-encoder encode --from-video capture.avi -o out.zmbc --thumbgrid
@@ -218,7 +221,7 @@ These flags work with all three input modes (`--from-video`,
 | `--zstd-level <N>` | `19` | Zstd level (0–22; 0→19) |
 | `--zlib-level <N>` | `6` | Zlib level (0–9; 0→6) |
 | `--per-gop-time-audio` | _(off)_ | Emit per-GOP framerate/audio block |
-| `--report <PATH>` | _(off)_ | Generate HTML encode report (`--from-video` only) |
+| `--report <PATH>` | _(off)_ | Generate HTML encode report (`--from-video` only). Its Per-GOP table carries a **Zoom** column: per-GOP encode-time integer-zoom decisions ("2× (640×400 → 320×200)" = downscaled to the DOS base, "—" = kept source resolution); the terminal per-GOP summary mirrors it |
 | `--report-frames <N>` | _(auto)_ | Captures in HTML report |
 | `--thumbgrid` | _(off)_ | Generate per-GOP AVIF grid + card thumbnail, and stamp `thumbnail_frame` META (`--from-video`). The grid is fixed-geometry: **8 columns × N rows of 160×120 cells, at most 64 cells, no `layout.json`** — every GOP up to 64, else every Nth keyframe (stride = ceil(gop_count/64): 65–128 GOPs keep exactly "one of every two pictures"), always ending on the final GOP's keyframe. Cells render each GOP keyframe **stretched to the fixed 4:3 cell** (160×120), and the card poster is a fixed 4:3 320×240 stretch — both always fill the browse-card box |
 | `--no-audio` | _(off)_ | Suppress audio extraction (`--from-video`) |

@@ -214,6 +214,11 @@ pub fn build_context(
         conversion,
         snapshots,
         thumbgrid,
+        // encode-time zoom decisions are injected by the encode
+        // paths that ran the per-GOP vote (streaming.rs); a report built
+        // purely from the file cannot reconstruct them, so the Per-GOP
+        // Zoom column shows an em-dash for every row here.
+        per_gop_zoom: Vec::new(),
         generated_at: Some(format_rfc3339_now()),
     })
 }

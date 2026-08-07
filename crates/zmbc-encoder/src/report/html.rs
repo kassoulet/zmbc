@@ -60,6 +60,7 @@ pub fn render_report_html(ctx: &ReportContext) -> String {
     if !ctx.output.per_gop_stats.is_empty() {
         out.push_str(&render_per_gop_section(
             &ctx.output.per_gop_stats,
+            &ctx.per_gop_zoom,
             ctx.thumbgrid.as_ref(),
         ));
     }
@@ -409,6 +410,7 @@ fn render_space_breakdown(
 /// per-GOP detail table (no cap on number of rows).
 fn render_per_gop_section(
     per_gop_stats: &[zmbc_core::GopStat],
+    per_gop_zoom: &[Option<(u16, u16, u16, u16)>],
     thumbgrid: Option<&ReportThumbGrid>,
 ) -> String {
     let mut out = String::new();
@@ -548,7 +550,7 @@ fn render_per_gop_section(
     // below is for audit readers who want exact per-cell byte counts.
     out.push_str("<h3>Per-GOP detail</h3>\n");
     out.push_str("<table class=\"gop-table\">\n");
-    out.push_str("<thead><tr><th>GOP #</th><th>Frames</th><th>Resolution</th><th>Aspect</th><th>Pix fmt</th><th>Video bytes</th><th>Audio bytes</th><th>Avg frame size</th></tr></thead>\n");
+    out.push_str("<thead><tr><th>GOP #</th><th>Frames</th><th>Resolution</th><th>Zoom</th><th>Aspect</th><th>Pix fmt</th><th>Video bytes</th><th>Audio bytes</th><th>Avg frame size</th></tr></thead>\n");
     out.push_str("<tbody>\n");
     for (idx, g) in per_gop_stats.iter().enumerate() {
         // resolution + pixel format come from each GOP's own lead-in
@@ -559,16 +561,25 @@ fn render_per_gop_section(
         } else {
             format!("{}×{}", g.gop_width, g.gop_height)
         };
+        // Zoom column — the encode-time integer-zoom decision for
+        // this GOP (downscaled to which DOS base, from which source dims).
+        // Em-dash when the GOP kept its source resolution or the report was
+        // built without encode-time zoom notes.
+        let zoom = match per_gop_zoom.get(idx) {
+            Some(Some((sw, sh, bw, bh))) => format!("{}× ({sw}×{sh} → {bw}×{bh})", sw / bw),
+            _ => "—".to_string(),
+        };
         let aspect = gop_aspect_ratio(g.gop_width, g.gop_height);
         let pf_name = match PixelFormat::try_from(g.gop_pixel_format) {
             Ok(pf) => crate::info::pixel_format_name(pf).to_string(),
             Err(_) => "—".to_string(),
         };
         out.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td></tr>\n",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td></tr>\n",
             idx,
             g.frame_count,
             resolution,
+            zoom,
             aspect,
             pf_name,
             g.video_compressed_bytes,
@@ -579,7 +590,7 @@ fn render_per_gop_section(
     out.push_str("</tbody>\n");
     out.push_str("</table>\n");
     out.push_str(&format!(
-        "<p class=\"legend\">All {n} GOPs shown above — Resolution/Aspect/Pix fmt come from each GOP's own lead-in (per-GOP variants: heterogeneous concats can vary per GOP); the last column is each GOP's per-frame average compressed-video size.</p>\n"
+        "<p class=\"legend\">All {n} GOPs shown above — Resolution/Aspect/Pix fmt come from each GOP's own lead-in (per-GOP variants: heterogeneous concats can vary per GOP); the Zoom column is the encode-time integer-zoom decision (\"2× (640×400 → 320×200)\" = downscaled to the DOS base, \"—\" = kept source resolution or unknown; with `--force-integer-zoom` the whole file is downscaled to the header resolution, so per-GOP votes are disabled and this column reads \"—\" across the board); the last column is each GOP's per-frame average compressed-video size.</p>\n"
     ));
 
     out

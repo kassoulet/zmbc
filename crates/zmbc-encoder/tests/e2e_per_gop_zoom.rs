@@ -128,7 +128,14 @@ fn make_pixel_video(
 }
 
 /// Run `zmbc-encoder encode` over the given inputs into one output.
-fn encode(inputs: &[&Path], out: &Path, keyframe_interval: usize, concat: bool) {
+/// `report` optionally requests an HTML report (written to that path).
+fn encode(
+    inputs: &[&Path],
+    out: &Path,
+    keyframe_interval: usize,
+    concat: bool,
+    report: Option<&Path>,
+) {
     let mut cmd = Command::new(encoder_bin());
     cmd.arg("encode").arg("--from-video");
     for i in inputs {
@@ -142,6 +149,9 @@ fn encode(inputs: &[&Path], out: &Path, keyframe_interval: usize, concat: bool) 
         .args(["--keyframe-interval", &keyframe_interval.to_string()])
         .arg("--no-audio")
         .arg("--no-per-gop-pal8-detect");
+    if let Some(rp) = report {
+        cmd.args(["--report"]).arg(rp);
+    }
     let status = cmd.status().expect("spawn zmbc-encoder");
     assert!(
         status.success(),
@@ -177,7 +187,7 @@ fn per_gop_zoom_keeps_native_content_at_source_resolution() {
     let dir = TestDir::new("native");
     let src = make_pixel_video(dir.path(), "native.avi", 640, 400, 60, native_pixel);
     let out = dir.path().join("native.zmbc");
-    encode(&[&src], &out, 30, false);
+    encode(&[&src], &out, 30, false, None);
 
     let (w, h, dims) = gop_dims(&out);
     assert_eq!((w, h), (640, 400), "header keeps source dims");
@@ -201,7 +211,7 @@ fn per_gop_zoom_downscales_scaled_content() {
         native_pixel(x / 2, y / 2)
     });
     let out = dir.path().join("scaled.zmbc");
-    encode(&[&src], &out, 30, false);
+    encode(&[&src], &out, 30, false, None);
 
     let (w, h, dims) = gop_dims(&out);
     assert_eq!((w, h), (640, 400), "header keeps the source/max dims");
@@ -209,6 +219,43 @@ fn per_gop_zoom_downscales_scaled_content() {
     assert!(
         dims.iter().all(|&d| d == (320, 200)),
         "scaled content must be downscaled per GOP: {dims:?}"
+    );
+}
+
+/// report surface: `encode --report` writes an HTML report whose
+/// Per-GOP table's Zoom column carries the ENCODE-TIME zoom decisions
+/// (the on-disk stats alone can't distinguish a zoomed GOP from a
+/// natively-smaller one). The scaled fixture's two GOPs must both show
+/// "2× (640×400 → 320×200)"; the terminal per-GOP summary mirrors it.
+#[test]
+fn per_gop_zoom_report_surfaces_zoom_decisions() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
+    let dir = TestDir::new("report");
+    let src = make_pixel_video(dir.path(), "scaled.avi", 640, 400, 60, |x, y| {
+        native_pixel(x / 2, y / 2)
+    });
+    let out = dir.path().join("scaled.zmbc");
+    let report = dir.path().join("scaled-report.html");
+
+    encode(&[&src], &out, 30, false, Some(&report));
+
+    let html = std::fs::read_to_string(&report).expect("report file written");
+    assert!(
+        html.contains("<th>Zoom</th>"),
+        "Per-GOP table has a Zoom column"
+    );
+    assert!(
+        html.contains("2× (640×400 → 320×200)"),
+        "report shows which GOPs were downscaled and to what base"
+    );
+    // Count the row CELLS (the legend also mentions the format once).
+    assert_eq!(
+        html.matches("<td>2× (640×400 → 320×200)</td>").count(),
+        2,
+        "both scaled GOPs carry the zoom note (one per table row)"
     );
 }
 
@@ -227,11 +274,24 @@ fn per_gop_zoom_mixed_solid_intro_and_scaled_content() {
         native_pixel(x / 2, y / 2)
     });
     let out = dir.path().join("mixed.zmbc");
-    encode(&[&intro, &content], &out, 30, true);
+    let report = dir.path().join("mixed-report.html");
+    encode(&[&intro, &content], &out, 30, true, Some(&report));
 
     let (w, h, dims) = gop_dims(&out);
     assert_eq!((w, h), (640, 400), "header keeps the source/max dims");
     assert_eq!(dims, vec![(640, 400), (320, 200)]);
+
+    // report surface: the Zoom column distinguishes the solid GOP
+    // (kept 640×400 → "—") from the scaled GOP (dropped to 320×200 → "2×").
+    let html = std::fs::read_to_string(&report).expect("report file written");
+    assert!(
+        html.contains("<td>—</td><td>8:5</td>"),
+        "GOP 0 (solid intro, kept 640×400) zoom cell is an em-dash"
+    );
+    assert!(
+        html.contains("<td>2× (640×400 → 320×200)</td>"),
+        "GOP 1 (scaled content) shows the downscale note"
+    );
     // The header must advertise per-GOP variants (dimensions may differ
     // from the header), or `verify`'s audit would flag the
     // mixed-dim file. Belt-and-suspenders: run the real verify binary.

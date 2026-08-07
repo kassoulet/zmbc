@@ -15,6 +15,17 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **`--report` Per-GOP table: Zoom column (2026-08-07, ).** The
+  HTML report's Per-GOP detail table (and the terminal per-GOP summary)
+  now surfaces the ENCODE-TIME integer-zoom decisions: "2× (640×400 →
+  320×200)" per GOP when it was downscaled to the DOS base, "—" when it
+  kept its source resolution. The notes are recorded at the GOP-seal
+  sites in `streaming.rs` (the on-disk per-GOP dims alone can't
+distinguish a zoomed GOP from a natively-smaller one, e.g. a 320×200
+  input in a multi-res concat) and injected into the report context;
+  reports built purely from a file (no encode-time vote) show "—".
+  New e2e asserts `encode --report` carries the note for every downscaled
+  GOP.
 - **WASM encoder: per-GOP integer-zoom detection from ALL frames —
   probe pass removed (2026-08-07, parity):** the web encoder
   (`zmbc-encoder-wasm`) previously sampled ~5/6 of the stream at encode

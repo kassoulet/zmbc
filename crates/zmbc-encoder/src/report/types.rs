@@ -191,6 +191,14 @@ pub struct ReportContext {
     /// Per-GOP thumbnail sheet for chart hovers. `None` when the grid
     /// couldn't be produced (report still renders, hover shows sizes only).
     pub thumbgrid: Option<ReportThumbGrid>,
+    /// per-GOP integer-zoom decisions captured at ENCODE time — one
+    /// entry per GOP in file order: `Some((src_w, src_h, base_w, base_h))`
+    /// when that GOP was downscaled nearest-neighbour to the DOS candidate
+    /// base, `None` when it kept its source resolution. Empty when the
+    /// report was built without encoder-side knowledge (paths that never
+    /// ran the zoom vote): the Per-GOP table then shows an em-dash in the
+    /// Zoom column for every row.
+    pub per_gop_zoom: Vec<Option<(u16, u16, u16, u16)>>,
     /// Wall-clock time the report was generated, formatted as
     /// RFC 3339 (`chrono` not used to keep the dependency footprint
     /// minimal). `None` when the host's clock can't be read.

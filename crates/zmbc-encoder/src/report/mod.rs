@@ -60,17 +60,22 @@ pub use types::InputStats;
 ///
 /// Each line shows the GOP index, frame count, and per-GOP
 /// resolution + pixel format from the GOP's own lead-in (heterogeneous
-/// variants concat: inputs can vary per GOP). Unknown dims/pf render as
+/// variants concat: inputs can vary per GOP), plus the encode-time
+/// zoom decision (`per_gop_zoom`: `Some((src_w, src_h, base_w, base_h))`
+/// when the GOP was downscaled to a DOS base). Unknown dims/pf render as
 /// an em-dash. Returns an empty string when there are no stats (e.g. a
 /// file written without a seek index).
-pub(crate) fn render_per_gop_terminal_summary(per_gop_stats: &[zmbc_core::GopStat]) -> String {
+pub(crate) fn render_per_gop_terminal_summary(
+    per_gop_stats: &[zmbc_core::GopStat],
+    per_gop_zoom: &[Option<(u16, u16, u16, u16)>],
+) -> String {
     if per_gop_stats.is_empty() {
         return String::new();
     }
-    let mut out = String::from("Per-GOP detail (resolution + aspect + pixel format):\n");
+    let mut out = String::from("Per-GOP detail (resolution + zoom + aspect + pixel format):\n");
     out.push_str(&format!(
-        "  {:<8} {:<8} {:<12} {:<10} {}\n",
-        "GOP #", "Frames", "Resolution", "Aspect", "Pix fmt"
+        "  {:<8} {:<8} {:<12} {:<24} {:<10} {}\n",
+        "GOP #", "Frames", "Resolution", "Zoom", "Aspect", "Pix fmt"
     ));
     for (idx, g) in per_gop_stats.iter().enumerate() {
         let resolution = if g.gop_width == 0 && g.gop_height == 0 {
@@ -78,14 +83,18 @@ pub(crate) fn render_per_gop_terminal_summary(per_gop_stats: &[zmbc_core::GopSta
         } else {
             format!("{}×{}", g.gop_width, g.gop_height)
         };
+        let zoom = match per_gop_zoom.get(idx) {
+            Some(Some((sw, sh, bw, bh))) => format!("{}× ({sw}×{sh}→{bw}×{bh})", sw / bw),
+            _ => "—".to_string(),
+        };
         let aspect = gop_aspect_ratio(g.gop_width, g.gop_height);
         let pf_name = match PixelFormat::try_from(g.gop_pixel_format) {
             Ok(pf) => crate::info::pixel_format_name(pf).to_string(),
             Err(_) => "—".to_string(),
         };
         out.push_str(&format!(
-            "  {:<8} {:<8} {:<12} {:<10} {}\n",
-            idx, g.frame_count, resolution, aspect, pf_name
+            "  {:<8} {:<8} {:<12} {:<24} {:<10} {}\n",
+            idx, g.frame_count, resolution, zoom, aspect, pf_name
         ));
     }
     out

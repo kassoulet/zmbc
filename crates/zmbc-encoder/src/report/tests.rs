@@ -63,6 +63,7 @@ fn render_report_html_full_layout_round_trips() {
             png_base64: encode_png_base64(&[0u8; 4 * 4 * 4], 4, 4).unwrap(),
         }],
         thumbgrid: None,
+        per_gop_zoom: vec![],
         generated_at: Some("2026-07-11T12:00:00Z".to_string()),
     };
 
@@ -477,10 +478,11 @@ fn render_per_gop_terminal_summary_lists_resolution_and_pixel_format() {
         ),
         GopStat::new_with_variants(10, 2_000, 500, 96, 72, PixelFormat::Rgb555 as u8, 60, 1, 0),
     ];
-    let s = render_per_gop_terminal_summary(&stats);
+    let s = render_per_gop_terminal_summary(&stats, &[None, Some((640, 400, 320, 200))]);
     assert!(s.contains("Per-GOP detail"), "section heading");
     assert!(s.contains("GOP #"), "column header");
     assert!(s.contains("Resolution"), "column header");
+    assert!(s.contains("Zoom"), "zoom column header");
     assert!(s.contains("Aspect"), "column header");
     assert!(s.contains("Pix fmt"), "column header");
     assert!(s.contains("320×200"), "row 0 resolution");
@@ -490,13 +492,17 @@ fn render_per_gop_terminal_summary_lists_resolution_and_pixel_format() {
     assert!(s.contains("RGB888"), "row 0 pixel format");
     assert!(s.contains("RGB555"), "row 1 pixel format");
     assert!(
+        s.contains("2× (640×400→320×200)"),
+        "row 1 zoom note: downscaled to the DOS base"
+    );
+    assert!(
         s.contains("0") && s.contains("10"),
         "GOP index + frame count rows present"
     );
 
     // Unknown dims/pf (synthetic/legacy stats) render an em-dash,
-    // never 0×0 / a bogus pf number.
-    let s2 = render_per_gop_terminal_summary(&[GopStat::new(10, 1_000, 500)]);
+    // never 0×0 / a bogus pf number; empty zoom notes → em-dash too.
+    let s2 = render_per_gop_terminal_summary(&[GopStat::new(10, 1_000, 500)], &[]);
     assert!(!s2.contains("0×0"), "unknown dims must not render 0×0");
     assert!(
         !s2.contains("0:0"),
@@ -505,7 +511,87 @@ fn render_per_gop_terminal_summary_lists_resolution_and_pixel_format() {
     assert!(s2.contains("—"), "unknown dims/pf render an em-dash");
 
     // Empty stats (no seek index) → empty string.
-    assert_eq!(render_per_gop_terminal_summary(&[]), "");
+    assert_eq!(render_per_gop_terminal_summary(&[], &[]), "");
+}
+
+/// the Per-GOP detail table's Zoom column surfaces the encode-time
+/// integer-zoom decisions — "2× (640×400 → 320×200)" for a downscaled GOP,
+/// an em-dash when the GOP kept its source resolution (or no notes exist).
+#[test]
+fn per_gop_table_renders_zoom_notes() {
+    use zmbc_core::GopStat;
+    let mut ctx = make_full_layout_ctx();
+    ctx.output.per_gop_stats = vec![
+        GopStat::new_with_variants(
+            10,
+            1_000,
+            500,
+            640,
+            400,
+            PixelFormat::Rgb888 as u8,
+            60,
+            1,
+            0,
+        ),
+        GopStat::new_with_variants(
+            10,
+            2_000,
+            500,
+            320,
+            200,
+            PixelFormat::Rgb888 as u8,
+            60,
+            1,
+            0,
+        ),
+        GopStat::new_with_variants(
+            10,
+            3_000,
+            500,
+            320,
+            200,
+            PixelFormat::Rgb888 as u8,
+            60,
+            1,
+            0,
+        ),
+    ];
+    ctx.per_gop_zoom = vec![
+        None,                       // GOP 0 kept 640×400 (e.g. solid intro)
+        Some((640, 400, 320, 200)), // GOP 1 downscaled 2× to the DOS base
+        Some((640, 400, 320, 200)), // GOP 2 downscaled 2×
+    ];
+    let html = render_report_html(&ctx);
+    assert!(html.contains("<th>Zoom</th>"), "Zoom column header");
+    assert!(
+        html.contains("2× (640×400 → 320×200)"),
+        "zoomed GOPs show source → base with the ratio"
+    );
+    assert!(
+        html.contains("<td>—</td><td>8:5</td>"),
+        "native GOP's zoom cell renders an em-dash before its aspect"
+    );
+
+    // No encode-time notes (e.g. a report built without the zoom vote):
+    // the column still renders, every cell an em-dash — no panic.
+    let mut ctx2 = make_full_layout_ctx();
+    ctx2.output.per_gop_stats = vec![GopStat::new_with_variants(
+        10,
+        1_000,
+        500,
+        640,
+        400,
+        PixelFormat::Rgb888 as u8,
+        60,
+        1,
+        0,
+    )];
+    let html2 = render_report_html(&ctx2);
+    assert!(html2.contains("<th>Zoom</th>"));
+    assert!(
+        html2.contains("<td>640×400</td><td>—</td>"),
+        "no notes → zoom cell is an em-dash"
+    );
 }
 
 /// With the cap dropped, the detail table renders ALL GOPs (no
@@ -1391,6 +1477,7 @@ fn make_full_layout_ctx() -> ReportContext {
         },
         snapshots: vec![],
         thumbgrid: None,
+        per_gop_zoom: vec![],
         generated_at: Some("2026-07-11T12:00:00Z".to_string()),
     }
 }

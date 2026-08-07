@@ -895,6 +895,13 @@ pub(crate) fn run_encode_from_video(
     let mut has_any_per_gop_pf = false;
 
     let mut next_seq_to_encode: usize = 0;
+    // per-GOP integer-zoom decisions in seal order (== file order):
+    // `Some((src_w, src_h, base_w, base_h))` when the GOP was downscaled to
+    // the DOS base, `None` when it kept its source resolution. Surfaced in
+    // the `--report` HTML Per-GOP table's Zoom column — the on-disk stats
+    // alone can't distinguish a zoomed GOP from a natively-smaller one
+    // (e.g. a 320×200 input in a multi-res concat).
+    let mut gop_zoom_notes: Vec<Option<(u16, u16, u16, u16)>> = Vec::new();
     let mut next_seq_to_write: usize = 0;
     let mut pending_results = std::collections::BTreeMap::new();
 
@@ -946,6 +953,12 @@ pub(crate) fn run_encode_from_video(
                     prev_w,
                     prev_h,
                 );
+                // record the zoom decision for the report.
+                gop_zoom_notes.push(if gop_w != prev_w || gop_h != prev_h {
+                    Some((probes[vi - 1].width, probes[vi - 1].height, gop_w, gop_h))
+                } else {
+                    None
+                });
                 gop_tx
                     .send((
                         next_seq_to_encode,
@@ -1083,6 +1096,12 @@ pub(crate) fn run_encode_from_video(
                             clip_w,
                             clip_h,
                         );
+                        // record the zoom decision for the report.
+                        gop_zoom_notes.push(if gop_w != clip_w || gop_h != clip_h {
+                            Some((src_w, src_h, gop_w, gop_h))
+                        } else {
+                            None
+                        });
                         gop_tx
                             .send((
                                 next_seq_to_encode,
@@ -1191,6 +1210,17 @@ pub(crate) fn run_encode_from_video(
             last_w,
             last_h,
         );
+        // record the zoom decision for the report.
+        gop_zoom_notes.push(if gop_w != last_w || gop_h != last_h {
+            Some((
+                probes[last_idx].width,
+                probes[last_idx].height,
+                gop_w,
+                gop_h,
+            ))
+        } else {
+            None
+        });
         gop_tx
             .send((
                 next_seq_to_encode,
@@ -1369,12 +1399,16 @@ pub(crate) fn run_encode_from_video(
             // upgrade path.
             display_aspect_ratio: None,
         };
-        let ctx = crate::report::build_context(
+        let mut ctx = crate::report::build_context(
             input,
             Path::new(output_path),
             encode_start.elapsed(),
             report_frames,
         )?;
+        // stamp the encode-time zoom decisions onto the report (the
+        // on-disk per-GOP stats can't tell a zoomed GOP from a natively
+        // smaller-res GOP).
+        ctx.per_gop_zoom = gop_zoom_notes;
         let html = crate::report::render_report_html(&ctx);
         std::fs::write(rp, html).map_err(|e| format!("write report {rp}: {e}"))?;
         let bytes = std::fs::metadata(rp).map(|m| m.len()).unwrap_or(0);
@@ -1387,8 +1421,10 @@ pub(crate) fn run_encode_from_video(
         // each GOP's resolution + pixel format (from its own lead-in),
         // useful for heterogeneous variants concat without opening the
         // HTML. Empty when the file has no per-GOP stats.
-        let per_gop_summary =
-            crate::report::render_per_gop_terminal_summary(&ctx.output.per_gop_stats);
+        let per_gop_summary = crate::report::render_per_gop_terminal_summary(
+            &ctx.output.per_gop_stats,
+            &ctx.per_gop_zoom,
+        );
         if !per_gop_summary.is_empty() {
             eprintln!("{per_gop_summary}");
         }
