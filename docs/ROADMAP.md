@@ -1101,6 +1101,35 @@ Option B (wasm threads — least recommended).
 
 ---
 
+### §C.8 Streaming browser AVI transcode — remove the 2 GiB cap (OPUS-MEMORY 3b)
+
+**Status:** [ ] open — Priority: Low (product decision pending)
+
+**Target milestone:** TBD (see [`VERSIONING.md`](../VERSIONING.md) §4).
+
+Browser-side transcoding of multi-GB `.avi` files is capped at 2 GiB
+(`AVI_MAX_BYTES` in `upload.ts`): wasm32's 4 GiB address space is a hard
+ceiling, because `encode_avi(&[u8]) -> Vec<u8>` needs the whole AVI resident
+in wasm linear memory plus the accumulated audio-chunk list and the output
+`.zmbc`. The cap refuses before reading and points at the CLI; `.zmbc`
+uploads are size-independent — the browser-crash symptom is fully fixed.
+This ticket preserves the one deliberately-unimplemented stage (3b) of the
+OPUS-MEMORY diagnosis.
+
+**The real fix (OPUS-MEMORY M4):** a push-based wasm encoder — JS reads the
+`File` via `ReadableStream`/successive `slice()`s and pushes chunks; the
+encoder consumes `movi` chunks incrementally and emits finished GOPs back to
+JS so output does not accumulate in wasm either. Architecturally open:
+`AviReader` parses only RIFF + `hdrl` at the front and walks `movi` forward
+(no `idx1`), and `gop_frames` is already allocated at GOP size.
+
+**Decision needed first:** is multi-GB browser transcode a product goal, or
+is the CLI the intended tool at that size? 3a answered "no" for now. If it
+becomes a goal: new wasm API + chunk-boundary handling + streaming output
+(File System Access API or chunked upload) — treat as its own project.
+
+---
+
 ## §B — Blocked (external resources)
 
 **Status:** 1 blocked item. Cannot make progress without external input.
