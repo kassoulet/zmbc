@@ -42,6 +42,7 @@ is unchanged (historical record).
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-08-06 | | **Native DOSBox AVI (ZMBV + PCM) decode — no ffmpeg for these inputs (commits `87e5917` + `26771fd`).** `encode --from-video` on a ZMBV AVI now demuxes with the new shared `crates/zmbc-avi` RIFF/AVI reader (hdrl stream info + movi chunk streaming + WAVEFORMATEX audio info) and decodes with the existing `zmbv-decoder` entirely in-process — no ffmpeg/ffprobe subprocess, no lossy rawvideo round trip. `native_avi.rs` (encoder) supplies `probe_native` (VideoProbe parity + the REAL stream pixel format decoded from the first keyframe — DOSBox's BITMAPINFO often says 32 bpp regardless — plus the pal8 palette), `read_frames_native` (raw frames in the stream's own bpp layout, nearest-neighbour resized to the scale target like ffmpeg's neighbor scale), `native_audio_slices` (per-frame FLAC or raw s16le PCM slices from `01wb`/`01bd` chunks, codec-aware since `26771fd`) and `native_rgba_sample` (content zoom detection). `streaming.rs` probes natively first and falls back to ffmpeg unchanged for anything non-ZMBV (h264/mkv/mp4…), non-16-bit-PCM audio, or non-AVI. Content-zoom detection, per-GOP variants and the footer tracker are shared with the ffmpeg path. Coverage: 6 `zmbc-avi` + 6 `native_avi` unit tests (probe, fallbacks, resize, audio slicing, empty-chunk skipping) and a real-world pal8 ZMBV-in-AVI fixture (`pal8_zmbv_native_fixture.avi`, cut by `scripts/zmbv-cut-avi.py` from a deliberately high-motion window whose 29 delta frames all carry DELTAPAL) in the lossless round-trip e2e — the only fixture that reaches the native path, closing the previous coverage hole where a delta-palette misparse would corrupt every delta frame while all `.mkv` cases stayed green. |
 | 2026-08-07 | — | **Web-player streaming reads batched into ≥1 MiB aligned chunks with an LRU chunk cache (commit `513f875`).** `ZmbcRemoteFile.open()` now issues ONE initial Range request that covers the header, the §E.7 at-start index and the first GOP blocks (previously four small reads: 44-byte header, 1-byte probe, 12-byte chunk header, index content) — the same response doubles as the Range-support probe and reports the total file size via Content-Range. Every block read (`fetchFrameBlock`/`fetchFrameRange`) goes through whole aligned chunks of at least `MIN_BATCH_FETCH_SIZE` (1 MiB, up from 256 KB) served by a byte-bounded LRU chunk cache (6 MiB), so reads inside an already-fetched chunk cost no request; concurrent readers of the same chunk share one in-flight fetch (`_chunkInflight`), and the cold-start/seek-miss coalescing (`_fetchBlockBatch`) still batches runs of small blocks. A whole-file 200 (server ignored Range) is still refused so block slices stay aligned. New `decoder-remote.test.ts` (8 tests against a mock range server): one-request open, cache-hit reads, ≥1 MiB aligned fetches, chunk-boundary assembly, shared in-flight, whole-file-200 refusal, sub-1 MiB files. Shared suite 430 green, platform tsc clean. |
 | 2026-08-07 | — | **Watch header metadata line leads with a separator (commit `46003f6`).** The subtitle cluster (group · platform · party · year) now starts with a leading “·” so it visually separates from the bold title span rendered above it — the header reads `name · group · platform · …`. |
 | 2026-08-06 | — | **Thumbgrid capped at 64 cells.** Both generators (`zmbc-encoder encode --thumbgrid`, `zmbc-inspect thumbgrid`) keep at most **64 cells** in the AVIF contact sheet: every GOP up to 64, else every Nth keyframe — stride = ceil(gop_count/64), so 65–128 GOPs hold exactly "one of every two pictures" — always ending on the final GOP's keyframe (the actual walked GOP count drives the stride, not the header field, which can be bogus on legacy flat files). The web player derives the same stride from the manifest `gopCount` (`loadServerThumbgrid` in `zmbc-web-player-shared` exposes `gopStride`, aggregates per-cell frame counts so `getGridCell` containing-cell mapping stays exact, and the nearest-thumbnail fallback samples by stride); browse cards map `thumbnail_gop` → cell via `floor(gop/stride)` and the studio GOP picker maps both directions, so cells are never conflated with GOPs on >64-GOP files. Tests: stride/cell-count unit tests + 66-GOP → 33-cell → 1280×600 grid integration tests in both `thumbgrid.rs` files; 7 new TS grid tests (100/128/129 GOP caps, bucket aggregation, stride fallback). Docs updated (CLI, KANBAN, CHANGELOG, knowledge, ARCHITECTURE, DOWNSTREAM, TESTS, presign README). |
@@ -138,10 +139,10 @@ is unchanged (historical record).
 
 ## §A — Active in-repo work
 
-**Status:** 4 active open + 1 deferred post-1.0
+**Status:** 3 active open + 1 deferred post-1.0
 . shipped 2026-07-31; closed 2026-07-31 (commit
-`4805dbd`); shipped 2026-08-04. **Infra split (2026-08-01):** ,
-, , , ,
+`4805dbd`); shipped 2026-08-04; shipped 2026-08-06.
+**Infra split (2026-08-01):** , , , , ,
 , , , , , moved to
 [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) —
 see stubs below. –`[x]` closed entries were stripped from
@@ -845,7 +846,7 @@ with its own pure-Rust decoder, so no browser demuxer is involved.
 
 ### Native DOSBox AVI (ZMBV + PCM) transcode — no ffmpeg for DOSBox captures
 
-**Status:** [ ] open — Priority: High (primary capture path)
+**Status:** [x] shipped (2026-08-06, commits `87e5917` + `26771fd`) — Priority: High (primary capture path). Remaining hardening (not blocking): an explicit e2e assertion that no ffmpeg subprocess spawns for native inputs; native unit fixtures for 15/16-bpp streams (currently covered by the shared `zmbv-decoder` codec paths + the pal8 fixture); 8-bit PCM audio tracks still route to ffmpeg (the per-GOP audio splice is 16-bit s16le).
 
 **Goal:** DOSBox emits AVI captures with the **ZMBV** video codec and
 **PCM** audio — the primary source format for the demoscene workflow.

@@ -535,6 +535,16 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 - **§6.28** — README polish (license, contributing, security sections, MSRV +
   OpenSSF badges, early-dev warning banner).
 - **§6.29** — `rust-version = "1.97.0"` added to all 5 workspace crates.
+- **Native DOSBox AVI (ZMBV + PCM) decode — no ffmpeg for these inputs
+  (commits `87e5917` + `26771fd`, 2026-08-06, ):** `encode
+  --from-video` on a ZMBV AVI demuxes with the new shared `zmbc-avi`
+  RIFF/AVI reader and decodes with `zmbv-decoder` entirely in-process — no
+  ffmpeg/ffprobe subprocess, no lossy rawvideo round trip. Probe, frame
+  reader, per-frame audio slices and zoom sampling live in `native_avi.rs`;
+  non-ZMBV inputs (h264/mkv/mp4…, non-16-bit PCM, non-AVI) keep the ffmpeg
+  path unchanged. Real-world pal8 ZMBV-in-AVI fixture
+  (`pal8_zmbv_native_fixture.avi`) in the lossless round-trip e2e + 12
+  unit tests.
 - **Web-player streaming reads batched into ≥1 MiB aligned chunks with an LRU
   chunk cache (commit `513f875`, 2026-08-07):** `ZmbcRemoteFile.open()` now
   issues ONE initial Range request that covers the header, the §E.7 at-start
