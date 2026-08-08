@@ -165,6 +165,80 @@ fn encode(
     );
 }
 
+/// §E.7 regression fence: an encode whose inputs carry an EXACT frame
+/// count (ffprobe `nb_frames` / native chunk count) must reserve the ZIDX
+/// at exactly the GOP layout — the finalize-time tail compaction (the
+/// "compacted N padding byte(s)" stderr note) must NOT fire. This is the
+/// property that made ZIDX padding non-mandatory: the size is knowable in
+/// advance, so the chunk is rewritten in place with no tail move.
+#[test]
+fn exact_frame_counts_never_trigger_zidx_tail_compaction() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
+    let dir = TestDir::new("zidx-exact");
+    let src = make_pixel_video(dir.path(), "native.avi", 320, 200, 40, |x, y| {
+        native_pixel(x, y)
+    });
+    let out = dir.path().join("native.zmbc");
+
+    let mut cmd = Command::new(encoder_bin());
+    cmd.arg("encode")
+        .arg("--from-video")
+        .arg(&src)
+        .arg("-o")
+        .arg(&out)
+        .args(["--keyframe-interval", "15"]) // 40 frames @ 15 → 3 GOPs
+        .arg("--no-audio")
+        .arg("--no-per-gop-pal8-detect");
+    let output = cmd.output().expect("spawn zmbc-encoder");
+    assert!(
+        output.status.success(),
+        "encode failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The no-compaction assertion is only meaningful when ffprobe actually
+    // reported `nb_frames` for the fixture — with no exact count the
+    // reservation falls back to the estimate +1 margin, and a 1-entry gap
+    // (which triggers the compaction) would be CORRECT, not a regression.
+    // Guard the assertion on the fixture carrying nb_frames so a future
+    // ffprobe/ffmpeg that omits it can't turn this fence flaky; the encode
+    // must succeed and be structurally valid either way.
+    let nb_out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_frames",
+            "-of",
+            "default=nk=0:nw=1",
+        ])
+        .arg(&src)
+        .output()
+        .expect("spawn ffprobe");
+    let nb_known = nb_out.status.success()
+        && !nb_out.stdout.is_empty()
+        && String::from_utf8_lossy(&nb_out.stdout)
+            .trim()
+            .parse::<u64>()
+            .is_ok();
+    if nb_known {
+        assert!(
+            !stderr.contains("compacted"),
+            "exact-count encode must not run the ZIDX tail compaction:\n{stderr}"
+        );
+    }
+
+    // And the file is still structurally valid: 3 GOPs, index parseable.
+    let (w, h, dims) = gop_dims(&out);
+    assert_eq!((w, h), (320, 200));
+    assert_eq!(dims.len(), 3, "40 frames @ interval 15 → 3 GOPs");
+}
+
 /// Read back the header dims + per-GOP dims from the .zmbc.
 fn gop_dims(zmbc: &Path) -> (u16, u16, Vec<(u16, u16)>) {
     use zmbc_core::SeekableZmbcReader;

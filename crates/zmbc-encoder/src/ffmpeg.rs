@@ -19,6 +19,13 @@ pub(crate) struct VideoProbe {
     pub(crate) width: u16,
     pub(crate) height: u16,
     pub(crate) framerate: Framerate,
+    /// Exact video frame count when the source reports one: ffprobe's
+    /// `stream=nb_frames` for the ffmpeg path, the header-only chunk
+    /// count for native ZMBV AVIs. `None` when unavailable — the
+    /// duration×fps estimate is used then. Feeds the §E.7 ZIDX
+    /// reservation, which sizes the index from the GOP layout
+    /// (`div_ceil(frames, interval)`) instead of a per-frame worst case.
+    pub(crate) frame_count: Option<u64>,
     pub(crate) pixel_format: PixelFormat,
     pub(crate) has_audio: bool,
     /// Probed audio sample rate (0 if no audio).
@@ -50,7 +57,7 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,pix_fmt",
+            "stream=width,height,avg_frame_rate,pix_fmt,nb_frames",
             "-show_entries",
             "format=duration,bit_rate,format_name",
             "-of",
@@ -124,6 +131,13 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
     // above. All three are defensive: ffprobe's `-show_entries format=...`
     // returns blank for sources that don't report a value, so we fall
     // back to `None` / `0.0` rather than erroring the whole probe.
+    // §E.7: ffprobe's `stream=nb_frames` (video stream) is the exact frame
+    // count for containers that store it (AVI/MKV); `None` when absent or
+    // `N/A` — the reservation then falls back to the duration×fps estimate.
+    let frame_count = fields
+        .get("nb_frames")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0);
     let duration_secs: f64 = duration_str.parse().unwrap_or(0.0);
     let total_bitrate: Option<u64> = bitrate_str.parse().ok();
     let container: Option<String> = if container_str.is_empty() {
@@ -136,6 +150,7 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
         width: width_u16,
         height: height_u16,
         framerate,
+        frame_count,
         pixel_format,
         has_audio,
         audio_sample_rate,

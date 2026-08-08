@@ -116,6 +116,11 @@ pub(crate) fn reconcile_written_frame_count(
 /// or after the ZIDX chunk — the first GOP always starts immediately at the
 /// ZIDX chunk's end.
 ///
+/// The streaming encoder sizes the reservation EXACTLY from the known GOP
+/// layout (`streaming::reserved_zidx_entries`), so `gap == 0` and no
+/// compaction runs in the common case; the tail move here is the rare
+/// fallback for inputs whose frame count was only estimated.
+///
 /// Two-way coupling with the BufWriter is unavoidable here: BufWriter
 /// doesn't expose its cursor, so we read the file size from the
 /// underlying `File` after each frame write to capture the next frame's
@@ -182,10 +187,14 @@ impl FooterIndexTracker {
     /// Writes a placeholder chunk header (length = `4 + 5 × reserved_entries`,
     /// CRC placeholder) followed by that many zero bytes. The caller must
     /// invoke this immediately after writing the ZMBC header chunk, before
-    /// any GOP chunks. The reservation is an upper bound: GOPs are written
-    /// right after it, and `finalize` later seeks back, rewrites the chunk
-    /// at its **exact** size and compacts the tail to remove the unused
-    /// reservation — so the final file has no padding in or after ZIDX.
+    /// any GOP chunks. Callers SHOULD size `reserved_entries` exactly from
+    /// the known GOP layout (`streaming::reserved_zidx_entries`) so
+    /// `finalize` writes the chunk in place with no tail move; the
+    /// reservation may still be an upper bound — GOPs are written right
+    /// after it, and `finalize` seeks back, rewrites the chunk at its
+    /// **exact** size and compacts the tail to remove any unused
+    /// reservation — so the final file always has no padding in or after
+    /// ZIDX.
     pub(crate) fn reserve_index_at_start(
         &mut self,
         buf: &mut BufWriter<File>,

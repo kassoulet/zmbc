@@ -405,6 +405,7 @@ mod validate_concat_tests {
             width: 384,
             height: 272,
             framerate: fr,
+            frame_count: None,
             pixel_format: pf,
             has_audio,
             audio_sample_rate: rate,

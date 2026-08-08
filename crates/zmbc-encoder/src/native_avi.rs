@@ -113,6 +113,10 @@ pub(crate) fn probe_native(path: &str) -> Result<Option<NativeInput>, String> {
         width: info.width,
         height: info.height,
         framerate,
+        // §E.7: the header-only chunk count IS the exact frame count (the
+        // encode loop skips empty chunks identically), so the ZIDX
+        // reservation can be sized exactly rather than per-frame worst case.
+        frame_count: Some(video_count),
         pixel_format,
         has_audio,
         audio_sample_rate: audio.as_ref().map(|a| a.sample_rate).unwrap_or(0),

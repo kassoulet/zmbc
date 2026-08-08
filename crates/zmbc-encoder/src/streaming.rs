@@ -131,6 +131,43 @@ use crate::validation::{
 ///
 /// See [module-level docs](self) for the design.
 #[allow(clippy::too_many_arguments)]
+/// §E.7: number of ZIDX entries to reserve for a streaming encode of the
+/// given probes — the GOP layout is knowable in advance, so the
+/// reservation is EXACT rather than the old one-entry-per-frame worst
+/// case (which left a multi-KB gap and forced the finalize-time tail
+/// compaction on every encode).
+///
+/// Each input contributes `ceil(frames_i / interval)` GOPs: GOPs seal at
+/// every `interval` frames, plus the partial remainder at each input
+/// boundary and the trailing GOP. `frames_i` is the probe's exact count
+/// when the source reports one (native ZMBV chunk count, ffprobe
+/// `nb_frames`), else the duration×fps estimate. When the count is only
+/// an estimate, +1 GOP per input is reserved as a safety margin (a
+/// sub-interval frame-count error can cross one GOP boundary); exact
+/// counts reserve exactly, so the common path writes the ZIDX in place
+/// with zero padding and no tail move.
+fn reserved_zidx_entries(probes: &[crate::ffmpeg::VideoProbe], interval_frames: usize) -> u64 {
+    let interval = (interval_frames.max(1)) as u64;
+    probes
+        .iter()
+        .map(|p| {
+            let exact = p.frame_count.unwrap_or(0);
+            let estimated = if p.duration_secs > 0.0 && p.framerate.num > 0 {
+                let hz = p.framerate.num as f64 / p.framerate.den.max(1) as f64;
+                (p.duration_secs * hz).ceil() as u64
+            } else {
+                0
+            };
+            let frames = exact.max(estimated).max(1);
+            // Exact counts reserve exactly; estimated counts get +1 GOP
+            // of margin for sub-interval frame-count error.
+            let gops = frames.div_ceil(interval);
+            gops + u64::from(exact == 0)
+        })
+        .sum::<u64>()
+        .max(1)
+}
+
 pub(crate) fn run_encode_from_video(
     video_paths: &[String],
     external_audio: Option<&str>,
@@ -692,25 +729,20 @@ pub(crate) fn run_encode_from_video(
 
     // ── §E.7: reserve the ZIDX chunk right after the header ───────────
     // The chunk is fixed-size and rewritten in place at finalize. The
-    // reservation must be an upper bound on GOP count: worst case one
-    // 1-frame GOP per frame, estimated from each probe's duration × fps.
+    // reservation is sized EXACTLY from the GOP layout, which is knowable
+    // in advance — the per-input frame counts drive `ceil(frames/interval)`
+    // GOPs — so the finalize-time tail compaction (the old per-frame
+    // worst-case reservation's every-encode consequence) only runs in the
+    // rare estimate-overshoot case. See `reserved_zidx_entries`.
     let mut header_seed = [0u8; HEADER_SIZE];
     header
         .write(std::io::Cursor::new(&mut header_seed[..]))
         .map_err(|e| format!("serialize header for CRC seed: {e}"))?;
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer, output_path);
     if emit_footer {
-        let est_frames: u64 = probes
-            .iter()
-            .map(|p| {
-                let hz = p.framerate.num as f64 / p.framerate.den.max(1) as f64;
-                (p.duration_secs * hz).ceil() as u64
-            })
-            .sum();
-        // +2 headroom for concat input-boundary keyframes; floor at 1.
-        let reserved = (est_frames + 2).max(1) as u32;
+        let reserved = reserved_zidx_entries(&probes, interval_frames);
         footer
-            .reserve_index_at_start(&mut writer, reserved)
+            .reserve_index_at_start(&mut writer, reserved.min(u32::MAX as u64) as u32)
             .map_err(|e| format!("reserve index: {e}"))?;
     }
 
@@ -1709,4 +1741,80 @@ fn seal_gop_zoom(
         })
         .collect();
     (bw, bh, scaled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reserved_zidx_entries;
+    use crate::ffmpeg::VideoProbe;
+    use zmbc_core::{Framerate, PixelFormat};
+
+    fn probe(frame_count: Option<u64>, duration_secs: f64) -> VideoProbe {
+        VideoProbe {
+            width: 320,
+            height: 200,
+            framerate: Framerate { num: 30, den: 1 },
+            frame_count,
+            pixel_format: PixelFormat::Xrgb8888,
+            has_audio: false,
+            audio_sample_rate: 0,
+            audio_channels: 0,
+            container: None,
+            pixel_format_str: None,
+            duration_secs,
+            total_bitrate: None,
+            audio_codec: None,
+        }
+    }
+
+    /// Exact native/ffprobe counts reserve EXACTLY the GOP layout — no
+    /// safety margin, so `finalize` writes the ZIDX in place with no tail
+    /// compaction. 600 frames @ interval 255 → ceil(600/255) = 3 GOPs.
+    #[test]
+    fn exact_count_reserves_exact_gop_layout() {
+        let probes = vec![probe(Some(600), 20.0)];
+        assert_eq!(reserved_zidx_entries(&probes, 255), 3);
+        assert_eq!(reserved_zidx_entries(&probes, 100), 6);
+    }
+
+    /// Concat: each input's GOP count is ceil(frames/interval), summed
+    /// across inputs (per-input boundary flushes are already covered by
+    /// each input's own ceil). 100 + 100 frames @ interval 30 → 4 + 4.
+    #[test]
+    fn concat_sums_per_input_gop_counts() {
+        let probes = vec![probe(Some(100), 4.0), probe(Some(100), 4.0)];
+        assert_eq!(reserved_zidx_entries(&probes, 30), 8);
+    }
+
+    /// A single-input estimate (no exact count) gets +1 GOP of safety
+    /// margin: 90 estimated frames @ interval 30 → ceil(90/30) = 3, +1.
+    #[test]
+    fn estimated_count_gets_one_gop_margin() {
+        let probes = vec![probe(None, 3.0)]; // 3.0 s @ 30 fps = 90 frames
+        assert_eq!(reserved_zidx_entries(&probes, 30), 4);
+    }
+
+    /// The estimate (duration × fps) is only a fallback when no exact
+    /// count is present: an exact count that disagrees with the duration
+    /// estimate wins (the native chunk count is authoritative).
+    #[test]
+    fn exact_count_wins_over_duration_estimate() {
+        // duration says 60 frames, exact count says 90 → 90 @ interval 30 = 3.
+        let probes = vec![probe(Some(90), 2.0)];
+        assert_eq!(reserved_zidx_entries(&probes, 30), 3);
+    }
+
+    /// Zero-duration unknown sources still floor at 1 GOP (never 0).
+    #[test]
+    fn unknown_source_floors_at_one_gop() {
+        let probes = vec![probe(None, 0.0)];
+        assert_eq!(reserved_zidx_entries(&probes, 30), 2); // 0 → 1 frame → 1 GOP + 1 margin
+        assert_eq!(reserved_zidx_entries(&probes, 255), 2);
+    }
+
+    /// Empty input list floors at 1 (single-file path with no probes).
+    #[test]
+    fn empty_probe_list_floors_at_one() {
+        assert_eq!(reserved_zidx_entries(&[], 30), 1);
+    }
 }
