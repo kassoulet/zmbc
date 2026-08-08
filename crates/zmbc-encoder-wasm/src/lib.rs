@@ -844,9 +844,22 @@ mod tests {
             zmbc[content_start + 3],
         ]);
         assert!(entry_count >= 1, "at least one GOP entry");
-        assert!(
-            chunk_len as usize >= 4 + entry_count as usize * 5,
-            "content must hold the count prefix + 5-byte entries (no sentinel)"
+        // §E.7: the reservation is EXACT (the encoder counts total_frames in
+        // pass 1, GOPs seal only when full / on the last frame), so the chunk
+        // length must be exactly the count prefix + 5 bytes × entry_count —
+        // no zero padding, no per-frame worst-case slack.
+        assert_eq!(
+            chunk_len as usize,
+            4 + entry_count as usize * 5,
+            "ZIDX chunk must be exact size: 4 + 5×entry_count, no padding"
+        );
+        // And the first GOP must start IMMEDIATELY at the ZIDX chunk's end
+        // (the GOP stream is written right after the reservation).
+        let gop_start = content_end;
+        assert_eq!(
+            &zmbc[gop_start..gop_start + 4],
+            b"GOP\0",
+            "first GOP must start exactly at the ZIDX chunk end"
         );
         // No trailing ZMBC sentinel in the at-start layout.
         assert_ne!(

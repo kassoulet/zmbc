@@ -248,8 +248,11 @@ pub fn encode_avi(
         .map_err(|e| format!("write header chunk: {e}"))?;
 
     // §E.7: reserve the ZIDX chunk right after the header (fixed size,
-    // rewritten in place at the end). Worst case = one 1-frame GOP per
-    // frame; actual = ceil(total_frames / gop_size).
+    // rewritten in place at the end). The size is EXACT and known in
+    // advance: total_frames is counted in the first pass, GOPs seal only
+    // when full or on the last frame, so the entry count is exactly
+    // ceil(total_frames / gop_size) — the reservation is never padded and
+    // the chunk is rewritten in place at its exact size (no tail move).
     let zidx_content_len =
         4 + (total_frames as usize).div_ceil(gop_size_usize) * zmbc_core::INDEX_ENTRY_SIZE_AT_START;
     let zidx_content_offset = out.len() + zmbc_core::chunk::CHUNK_HEADER_SIZE;
