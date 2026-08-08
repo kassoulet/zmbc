@@ -338,12 +338,9 @@ body {
   text-align: center;
   color: #fff;
   background: var(--error);
-  border: 1px solid rgba(0, 0, 0, 0.35);
   border-radius: 0.28em;
   padding: 0.2em 0.3em 0.16em;
-  box-shadow:
-    1px 1px 0 rgba(0, 0, 0, 0.25),
-    0 2px 6px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
   transform: rotate(6deg);
   pointer-events: none;
   user-select: none;
@@ -5092,12 +5089,9 @@ html.colour-rainbow {
   text-align: center;
   color: #fff;
   background: var(--error);
-  border: 1px solid rgba(0, 0, 0, 0.35);
   border-radius: 4px;
   padding: 3px 6px 2px;
-  box-shadow:
-    2px 2px 0 rgba(0, 0, 0, 0.25),
-    0 4px 12px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
   transform: rotate(6deg);
   pointer-events: none;
   user-select: none;
