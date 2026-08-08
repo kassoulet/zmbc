@@ -199,6 +199,15 @@ pub struct ReportContext {
     /// ran the zoom vote): the Per-GOP table then shows an em-dash in the
     /// Zoom column for every row.
     pub per_gop_zoom: Vec<Option<(u16, u16, u16, u16)>>,
+    /// §E.7: number of padding bytes the encode-time ZIDX reservation had
+    /// to be compacted by at finalize (`0` = exact reservation — the
+    /// common case since `reserved_zidx_entries` sizes the index from the
+    /// known GOP layout). `None` when the report was built without
+    /// encoder-side knowledge (paths that never ran the reservation).
+    /// A nonzero value means the input's frame count was estimated (no
+    /// exact `nb_frames`), so the reservation was an upper bound and the
+    /// file tail had to be moved — surfaced as an HTML note.
+    pub zidx_compaction_bytes: Option<u64>,
     /// Wall-clock time the report was generated, formatted as
     /// RFC 3339 (`chrono` not used to keep the dependency footprint
     /// minimal). `None` when the host's clock can't be read.

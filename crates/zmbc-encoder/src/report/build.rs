@@ -219,6 +219,10 @@ pub fn build_context(
         // purely from the file cannot reconstruct them, so the Per-GOP
         // Zoom column shows an em-dash for every row here.
         per_gop_zoom: Vec::new(),
+        // §E.7: encode-time ZIDX compaction is injected by the encode path
+        // that ran the reservation (streaming.rs); a report built purely
+        // from the file cannot know it, so no note is rendered.
+        zidx_compaction_bytes: None,
         generated_at: Some(format_rfc3339_now()),
     })
 }

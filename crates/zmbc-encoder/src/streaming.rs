@@ -1370,7 +1370,11 @@ pub(crate) fn run_encode_from_video(
     debug_assert_eq!(actual_count as usize, total_frames);
 
     // ── 15. Finalize the reserved §E.7 ZIDX chunk (rewritten in place) ──
-    footer
+    // Returns the number of padding bytes the reservation had to be
+    // compacted by (0 = exact reservation). Surfaced in the --report HTML:
+    // a nonzero value means the input's frame count was estimated (no
+    // exact nb_frames), so the reservation was an upper bound, not exact.
+    let zidx_compaction_bytes = footer
         .finalize(&mut writer)
         .map_err(|e| format!("footer finalize: {e}"))?;
 
@@ -1441,6 +1445,9 @@ pub(crate) fn run_encode_from_video(
         // on-disk per-GOP stats can't tell a zoomed GOP from a natively
         // smaller-res GOP).
         ctx.per_gop_zoom = gop_zoom_notes;
+        // §E.7: surface whether the ZIDX reservation had to be compacted
+        // (estimate-only inputs — no exact nb_frames). 0 renders no note.
+        ctx.zidx_compaction_bytes = Some(zidx_compaction_bytes);
         let html = crate::report::render_report_html(&ctx);
         std::fs::write(rp, html).map_err(|e| format!("write report {rp}: {e}"))?;
         let bytes = std::fs::metadata(rp).map(|m| m.len()).unwrap_or(0);

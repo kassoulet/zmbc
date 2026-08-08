@@ -2218,6 +2218,9 @@ fn write_zmbc_reencode(
         false, // no per-GOP pixel format auto-detection in re-encode path
     )?;
 
+    // The return value (compacted padding bytes) is 0 here: the --from-zmbc
+    // path reserves the index from the source layout (gop_bounds), so the
+    // reservation is always exact — no report to surface it in anyway.
     footer
         .finalize(&mut writer)
         .map_err(|e| format!("footer finalize: {e}"))?;

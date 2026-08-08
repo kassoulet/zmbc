@@ -57,6 +57,19 @@ pub fn render_report_html(ctx: &ReportContext) -> String {
 
     out.push_str(&render_input_section(&ctx.input));
     out.push_str(&render_output_section(&ctx.output));
+    // §E.7: encode-time ZIDX reservation note — only when the reservation
+    // had to be compacted (estimate-only input frame count, so the index
+    // was reserved as an upper bound and the tail was moved). Exact
+    // reservations render nothing.
+    if let Some(compacted) = ctx.zidx_compaction_bytes.filter(|&n| n > 0) {
+        out.push_str(&format!(
+            "<p class=\"legend\">ZIDX seek index: reservation compacted by {compacted} \
+             padding byte(s) — the input's frame count was estimated (no exact `nb_frames`), \
+             so the index was reserved as an upper bound and the file tail was moved at \
+             finalize. Exact-count inputs reserve the index at its exact size and skip the \
+             tail move.</p>\n"
+        ));
+    }
     if !ctx.output.per_gop_stats.is_empty() {
         out.push_str(&render_per_gop_section(
             &ctx.output.per_gop_stats,

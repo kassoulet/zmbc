@@ -304,9 +304,17 @@ impl FooterIndexTracker {
     /// with 0 before the GOP count was known — plus its chunk CRC. Seeks
     /// back to EOF afterwards so appended chunks (META after the GOPs)
     /// land after the GOP stream.
-    pub(crate) fn finalize(&mut self, buf: &mut BufWriter<File>) -> Result<(), String> {
+    ///
+    /// Returns the number of padding bytes compacted away from the
+    /// reservation (`0` when the reservation was exact — the common case
+    /// since `streaming::reserved_zidx_entries` sizes it from the known
+    /// GOP layout). The caller can surface this in the `--report` HTML
+    /// as an encode-time note: a nonzero value means the input's frame
+    /// count was estimated (no exact `nb_frames`), so the reservation
+    /// was sized as an upper bound and the tail had to be moved.
+    pub(crate) fn finalize(&mut self, buf: &mut BufWriter<File>) -> Result<u64, String> {
         if !self.emit {
-            return Ok(());
+            return Ok(0);
         }
         self.flush_pending_gop();
 
@@ -394,6 +402,8 @@ impl FooterIndexTracker {
                 actual_len
             );
         }
+        // Exact reservation (the common path) prints nothing — the return
+        // value carries the 0 to the caller for the --report note.
 
         // ── Back-patch the ZMBC header's gop_count u24 field ──────────
         // Header content offset 0x1D (file offset 0x29 = 12 + 0x1D), then
@@ -421,7 +431,7 @@ impl FooterIndexTracker {
         // land after the GOP stream.
         buf.seek(SeekFrom::End(0))
             .map_err(|e| format!("seek to EOF after index rewrite: {e}"))?;
-        Ok(())
+        Ok(gap as u64)
     }
 }
 
@@ -473,8 +483,11 @@ mod tests {
             footer.recorded_frame_count += 5;
             write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
         }
-        footer.finalize(&mut writer).unwrap();
+        // The return value is the number of padding bytes compacted:
+        // reserved 10 entries (4 + 50 = 54) vs 3 actual (4 + 15 = 19) → 35.
+        let compacted = footer.finalize(&mut writer).unwrap();
         writer.flush().unwrap();
+        assert_eq!(compacted, 35, "finalize returns the compacted gap");
 
         let data = std::fs::read(&path).unwrap();
         let first_gop = first_gop_offset() as usize;

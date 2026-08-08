@@ -64,6 +64,7 @@ fn render_report_html_full_layout_round_trips() {
         }],
         thumbgrid: None,
         per_gop_zoom: vec![],
+        zidx_compaction_bytes: None,
         generated_at: Some("2026-07-11T12:00:00Z".to_string()),
     };
 
@@ -1478,8 +1479,43 @@ fn make_full_layout_ctx() -> ReportContext {
         snapshots: vec![],
         thumbgrid: None,
         per_gop_zoom: vec![],
+        zidx_compaction_bytes: None,
         generated_at: Some("2026-07-11T12:00:00Z".to_string()),
     }
+}
+// ── §E.7 ZIDX reservation note tests ─────────────────────────────────────
+
+/// The HTML report surfaces an encode-time ZIDX compaction note only when
+/// the reservation actually had to be compacted (estimate-only input frame
+/// count): `Some(n>0)` renders the legend line, `None` / `Some(0)` render
+/// nothing.
+#[test]
+fn zidx_compaction_note_renders_only_when_compaction_ran() {
+    // None (report built without encoder-side knowledge) → no note.
+    let ctx = make_full_layout_ctx();
+    let html = render_report_html(&ctx);
+    assert!(
+        !html.contains("ZIDX seek index: reservation compacted"),
+        "no compaction knowledge → no note"
+    );
+
+    // Some(0) (exact reservation — the common case) → no note.
+    let mut ctx = make_full_layout_ctx();
+    ctx.zidx_compaction_bytes = Some(0);
+    let html = render_report_html(&ctx);
+    assert!(
+        !html.contains("ZIDX seek index: reservation compacted"),
+        "exact reservation → no note"
+    );
+
+    // Some(n>0) (estimate-only input, reservation compacted) → note with
+    // the byte count.
+    ctx.zidx_compaction_bytes = Some(5);
+    let html = render_report_html(&ctx);
+    assert!(
+        html.contains("ZIDX seek index: reservation compacted by 5 padding byte(s)"),
+        "compacted reservation → note with the byte count"
+    );
 }
 // ── b thumbgrid tests ──────────────────────────────────────────────
 
