@@ -522,12 +522,16 @@ pub fn encode_avi(
     // §E.7 defensive invariant: the reservation above is exactly
     // ceil(total_frames / gop_size) entries and every one of the
     // total_frames frames belongs to exactly one GOP, so the sealed count
-    // MUST equal the reserved one. Fail loudly here instead of silently
-    // writing a wrong-sized (zero-padded or truncated) index that would
-    // only break at decode time.
+    // MUST equal the reserved one. The expected count is derived from the
+    // reserved chunk bytes themselves — self-consistent even if the
+    // reservation formula ever changes (the desktop encoder's +1-GOP
+    // estimate margin is exactly the kind of drift this guards against).
+    // Fail loudly here instead of silently writing a wrong-sized
+    // (zero-padded or truncated) index that would only break at decode time.
+    let reserved_gops = (zidx_content_len - 4) / zmbc_core::INDEX_ENTRY_SIZE_AT_START;
     check_gop_count_invariant(
         gop_offsets.len(),
-        total_gops,
+        reserved_gops as u32,
         total_frames,
         options.gop_size,
     )?;
