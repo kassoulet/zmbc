@@ -36,6 +36,31 @@ impl Default for EncodeOptions {
     }
 }
 
+/// §E.7 defensive invariant: the number of GOPs actually sealed and
+/// written must equal the reserved ZIDX entry count
+/// (`ceil(total_frames / gop_size)`). Every one of the `total_frames`
+/// frames belongs to exactly one GOP (greedy full flushes + the trailing
+/// partial GOP), so a mismatch means the pass-1 count and the GOP seal
+/// sites have drifted apart — a silent wrong-sized index (zero-padded or
+/// truncated) would otherwise be written and only break at decode time.
+/// Extracted as a pure check so it is unit-testable without running the
+/// encode pipeline.
+fn check_gop_count_invariant(
+    written_gops: usize,
+    reserved_gops: u32,
+    total_frames: u32,
+    gop_size: u32,
+) -> Result<(), String> {
+    if written_gops as u32 == reserved_gops {
+        return Ok(());
+    }
+    Err(format!(
+        "ZIDX reservation invariant violated: sealed {written_gops} GOP(s) but reserved \
+         {reserved_gops} for {total_frames} frames @ gop_size {gop_size} — the pass-1 frame \
+         count and the GOP seal sites must agree (encode bug)"
+    ))
+}
+
 /// Convert a complete AVI file buffer (containing a ZMBV video stream) to
 /// a .zmbc buffer.
 ///
@@ -494,6 +519,19 @@ pub fn encode_avi(
             .map_err(|e| format!("write trailing GOP chunk: {e}"))?;
     }
 
+    // §E.7 defensive invariant: the reservation above is exactly
+    // ceil(total_frames / gop_size) entries and every one of the
+    // total_frames frames belongs to exactly one GOP, so the sealed count
+    // MUST equal the reserved one. Fail loudly here instead of silently
+    // writing a wrong-sized (zero-padded or truncated) index that would
+    // only break at decode time.
+    check_gop_count_invariant(
+        gop_offsets.len(),
+        total_gops,
+        total_frames,
+        options.gop_size,
+    )?;
+
     // ── 6. Rewrite the reserved §E.7 ZIDX chunk in place ───────────────
     // Content: `u32 entry_count` + count × 5-byte entries (`u32 size | u8
     // frame_count`). No ZMBC sentinel. The reservation above is exactly
@@ -767,4 +805,35 @@ fn encode_gop_audio(
         gop_audio_uncompressed,
         gop_audio_payload: flac_bytes,
     })
+}
+
+#[cfg(test)]
+mod zidx_invariant_tests {
+    use super::check_gop_count_invariant;
+
+    #[test]
+    fn matching_gop_count_is_accepted() {
+        assert!(check_gop_count_invariant(46, 46, 682, 15).is_ok());
+        // gop_size 1 → every frame its own GOP.
+        assert!(check_gop_count_invariant(682, 682, 682, 1).is_ok());
+        // Empty-ish edge: 0 frames is rejected earlier; exact math still holds.
+        assert!(check_gop_count_invariant(0, 0, 0, 15).is_ok());
+    }
+
+    #[test]
+    fn under_written_gop_count_fails_loudly() {
+        let err = check_gop_count_invariant(45, 46, 682, 15).unwrap_err();
+        assert!(err.contains("ZIDX reservation invariant violated"), "{err}");
+        assert!(err.contains("sealed 45 GOP(s)"), "{err}");
+        assert!(err.contains("reserved 46"), "{err}");
+    }
+
+    #[test]
+    fn over_written_gop_count_also_fails() {
+        // More GOPs than reserved would panic the index write (out of
+        // bounds) — the check must catch it before that.
+        let err = check_gop_count_invariant(47, 46, 682, 15).unwrap_err();
+        assert!(err.contains("sealed 47 GOP(s)"), "{err}");
+        assert!(err.contains("reserved 46"), "{err}");
+    }
 }
