@@ -151,6 +151,12 @@ pub(crate) struct FooterIndexTracker {
     /// Used by `reconcile_written_frame_count` instead of `entries.len()`
     /// because entries are now per-GOP, not per-frame.
     pub(crate) recorded_frame_count: u32,
+    /// §E.7 defensive invariant flag: `true` when the reservation was sized
+    /// EXACTLY from known frame counts (every input reported
+    /// `frame_count`). `finalize` then asserts the written entry count
+    /// equals `reserved_entries` — an under-written index would mean the
+    /// reservation and the GOP seal sites have drifted apart.
+    reservation_exact: bool,
     /// the 32-byte header content (36-byte header minus 4-byte
     /// MAGIC) serialized at write time with frame_count=0. Used by
     /// `reconcile_written_frame_count` to recompute the ZMBC chunk CRC
@@ -178,6 +184,7 @@ impl FooterIndexTracker {
             current_gop_frame_count: 0,
             has_pending: false,
             recorded_frame_count: 0,
+            reservation_exact: false,
             header_content,
         }
     }
@@ -195,10 +202,16 @@ impl FooterIndexTracker {
     /// **exact** size and compacts the tail to remove any unused
     /// reservation — so the final file always has no padding in or after
     /// ZIDX.
+    ///
+    /// `reservation_exact` must be `true` when the reservation was sized
+    /// from known frame counts (no estimate margin): `finalize` then fails
+    /// loudly if the written entry count diverges (defensive invariant,
+    /// mirror of the wasm encoder's `check_gop_count_invariant`).
     pub(crate) fn reserve_index_at_start(
         &mut self,
         buf: &mut BufWriter<File>,
         reserved_entries: u32,
+        reservation_exact: bool,
     ) -> Result<(), String> {
         if !self.emit {
             return Ok(());
@@ -224,6 +237,7 @@ impl FooterIndexTracker {
         buf.write_all(&zeros)
             .map_err(|e| format!("write ZIDX placeholder content: {e}"))?;
         self.reserved_entries = reserved_entries;
+        self.reservation_exact = reservation_exact;
         Ok(())
     }
 
@@ -324,6 +338,23 @@ impl FooterIndexTracker {
             return Err(format!(
                 "index reservation exceeded: {} GOP entries > reserved {} \
                  (re-encode with a smaller --keyframe-interval)",
+                self.entries.len(),
+                self.reserved_entries
+            ));
+        }
+        // §E.7 defensive invariant (mirror of the wasm encoder's
+        // `check_gop_count_invariant`): when every input had an EXACT frame
+        // count, the reservation is the exact GOP layout, so the written
+        // entry count must equal it. An under-written index means the
+        // reservation and the GOP seal sites have drifted apart — fail
+        // loudly instead of silently compacting a tail that was never
+        // supposed to be reserved. (Estimate-only inputs legitimately
+        // reserve a +1-GOP margin and reach the compaction path below.)
+        if self.reservation_exact && self.entries.len() != self.reserved_entries as usize {
+            return Err(format!(
+                "index reservation invariant violated: wrote {} GOP entries but reserved {} \
+                 for exact frame counts — the reservation and the GOP seal sites must agree \
+                 (encode bug)",
                 self.entries.len(),
                 self.reserved_entries
             ));
@@ -466,7 +497,11 @@ mod tests {
         let header_seed = [0u8; zmbc_core::HEADER_SIZE];
         let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
         // Reserve 10 entries — far more than the 3 GOPs we will write.
-        footer.reserve_index_at_start(&mut writer, 10).unwrap();
+        // Simulates an estimate-only input (oversized reservation is the
+        // legitimate compaction path), so reservation_exact = false.
+        footer
+            .reserve_index_at_start(&mut writer, 10, false)
+            .unwrap();
         assert_eq!(
             footer.zidx_content_offset,
             first_gop_offset() + CHUNK_HEADER_SIZE as u64
@@ -557,7 +592,9 @@ mod tests {
 
         let header_seed = [0u8; zmbc_core::HEADER_SIZE];
         let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
-        footer.reserve_index_at_start(&mut writer, 10).unwrap(); // oversized
+        footer
+            .reserve_index_at_start(&mut writer, 10, false)
+            .unwrap(); // oversized, estimate-only
         let gop_chunk_size = CHUNK_HEADER_SIZE as u32 + 30;
         for _ in 0..3u8 {
             footer.entries.push(IndexEntry {
@@ -598,7 +635,8 @@ mod tests {
 
         let header_seed = [0u8; zmbc_core::HEADER_SIZE];
         let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
-        footer.reserve_index_at_start(&mut writer, 3).unwrap();
+        // Exact reservation (3 GOPs for 3 written) — arms the invariant.
+        footer.reserve_index_at_start(&mut writer, 3, true).unwrap();
         for i in 0..3u8 {
             footer.entries.push(IndexEntry {
                 keyframe_block_size: CHUNK_HEADER_SIZE as u32 + 30 + i as u32,
@@ -618,5 +656,71 @@ mod tests {
         let gop_start = first_gop + 12 + zidx_len as usize;
         assert_eq!(&data[gop_start..gop_start + 4], b"GOP\0");
         assert_eq!(data.len(), gop_start + 3 * (CHUNK_HEADER_SIZE + 30));
+    }
+
+    /// §E.7 defensive invariant (mirror of the wasm encoder's
+    /// `check_gop_count_invariant`): an EXACT reservation must find the
+    /// written entry count equal to the reserved one. An under-written
+    /// index means the reservation and the GOP seal sites have drifted
+    /// apart — fail loudly instead of silently compacting a tail that was
+    /// never supposed to be reserved.
+    #[test]
+    fn finalize_exact_reservation_rejects_under_written_entries() {
+        let dir = std::env::temp_dir().join("zmbc-footer-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drift.zmbc");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let file = File::create(&path).unwrap();
+        let mut writer = BufWriter::new(file);
+        write_chunk(&mut writer, b"ZMBC", &vec![0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
+
+        let header_seed = [0u8; zmbc_core::HEADER_SIZE];
+        let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
+        // Exact reservation for 3 GOPs (e.g. 40 frames @ interval 15)…
+        footer.reserve_index_at_start(&mut writer, 3, true).unwrap();
+        // …but only 2 GOPs get sealed — the drift the invariant catches.
+        for _ in 0..2u8 {
+            footer.entries.push(IndexEntry {
+                keyframe_block_size: CHUNK_HEADER_SIZE as u32 + 30,
+                frame_count: 5,
+            });
+            footer.recorded_frame_count += 5;
+            write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
+        }
+        let err = footer.finalize(&mut writer).unwrap_err();
+        assert!(err.contains("invariant"), "{err}");
+        assert!(err.contains("wrote 2 GOP entries but reserved 3"), "{err}");
+    }
+
+    /// An EXACT reservation that OVER-writes must hit the pre-existing
+    /// overflow guard (the actionable "re-encode with a smaller interval"
+    /// message), not the new under-write invariant — pins the guard
+    /// ordering in `finalize`.
+    #[test]
+    fn finalize_exact_reservation_overflow_hits_legacy_guard() {
+        let dir = std::env::temp_dir().join("zmbc-footer-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("overflow-exact.zmbc");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let file = File::create(&path).unwrap();
+        let mut writer = BufWriter::new(file);
+        write_chunk(&mut writer, b"ZMBC", &vec![0u8; zmbc_core::HEADER_SIZE - 4]).unwrap();
+
+        let header_seed = [0u8; zmbc_core::HEADER_SIZE];
+        let mut footer = FooterIndexTracker::new(header_seed, true, &path_str);
+        footer.reserve_index_at_start(&mut writer, 2, true).unwrap();
+        for _ in 0..3u8 {
+            footer.entries.push(IndexEntry {
+                keyframe_block_size: CHUNK_HEADER_SIZE as u32 + 30,
+                frame_count: 5,
+            });
+            footer.recorded_frame_count += 5;
+            write_chunk(&mut writer, b"GOP\0", &vec![0xAAu8; 30]).unwrap();
+        }
+        let err = footer.finalize(&mut writer).unwrap_err();
+        assert!(err.contains("index reservation exceeded"), "{err}");
+        assert!(!err.contains("invariant"), "{err}");
     }
 }

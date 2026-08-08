@@ -741,8 +741,17 @@ pub(crate) fn run_encode_from_video(
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer, output_path);
     if emit_footer {
         let reserved = reserved_zidx_entries(&probes, interval_frames);
+        // All-exact inputs → the reservation is the exact GOP layout; any
+        // input without a stored frame count adds a +1-GOP estimate margin,
+        // so only the compaction path may (legitimately) find a gap at
+        // finalize. The flag arms the finalize invariant below.
+        let reservation_exact = probes.iter().all(|p| p.frame_count.is_some());
         footer
-            .reserve_index_at_start(&mut writer, reserved.min(u32::MAX as u64) as u32)
+            .reserve_index_at_start(
+                &mut writer,
+                reserved.min(u32::MAX as u64) as u32,
+                reservation_exact,
+            )
             .map_err(|e| format!("reserve index: {e}"))?;
     }
 

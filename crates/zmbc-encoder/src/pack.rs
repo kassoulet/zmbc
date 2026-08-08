@@ -1993,8 +1993,11 @@ fn write_zmbc_reencode(
     // palette splits can push the GOP count above ceil(total/interval), so
     // deriving the reservation from the interval alone would under-reserve.
     if emit_footer {
+        // §E.7: from-zmbc always knows the exact GOP layout (`gop_bounds`
+        // was just computed from the parsed file), so the reservation is
+        // exact — `finalize` must find `entries.len() == gop_bounds.len()`.
         footer
-            .reserve_index_at_start(&mut writer, gop_bounds.len() as u32)
+            .reserve_index_at_start(&mut writer, gop_bounds.len() as u32, true)
             .map_err(|e| format!("reserve index: {e}"))?;
     }
 
