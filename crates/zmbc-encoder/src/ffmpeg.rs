@@ -132,12 +132,24 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
     // returns blank for sources that don't report a value, so we fall
     // back to `None` / `0.0` rather than erroring the whole probe.
     // §E.7: ffprobe's `stream=nb_frames` (video stream) is the exact frame
-    // count for containers that store it (AVI/MKV); `None` when absent or
-    // `N/A` — the reservation then falls back to the duration×fps estimate.
-    let frame_count = fields
-        .get("nb_frames")
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n > 0);
+    // count for containers that store it (AVI/MKV). Sources that don't
+    // (MPEG-TS, NUT, cues-less live captures → `N/A`) get a second ffprobe
+    // pass with `-count_frames`, which decodes the stream and reports the
+    // exact count as `stream=nb_read_frames` — so the ZIDX reservation
+    // stays exact and the duration×fps estimate (with its +1-GOP margin
+    // and tail compaction) becomes the rare last resort.
+    let mut frame_count = parse_count_field(&fields, "nb_frames");
+    if frame_count.is_none() {
+        frame_count = ffprobe_count_frames(video_path);
+        match frame_count {
+            Some(n) => eprintln!(
+                "[zmbc-encoder] no stored frame count; counted {n} frames via ffprobe -count_frames (decode pass)"
+            ),
+            None => eprintln!(
+                "[zmbc-encoder] no stored frame count and ffprobe -count_frames failed; using duration×fps estimate"
+            ),
+        }
+    }
     let duration_secs: f64 = duration_str.parse().unwrap_or(0.0);
     let total_bitrate: Option<u64> = bitrate_str.parse().ok();
     let container: Option<String> = if container_str.is_empty() {
@@ -161,6 +173,49 @@ pub(crate) fn ffprobe_video(video_path: &str) -> Result<VideoProbe, String> {
         total_bitrate,
         audio_codec,
     })
+}
+
+/// Force-count video frames via `ffprobe -count_frames` (a decode pass),
+/// reported as `stream=nb_read_frames`. This is the §E.7 fallback for
+/// sources that do not store a frame count (`stream=nb_frames` absent or
+/// `N/A` — MPEG-TS, NUT, cues-less live captures): decoding the whole
+/// video stream yields an exact count, so the ZIDX reservation stays exact
+/// and the estimate margin + tail compaction stay rare. Returns `None`
+/// when ffprobe fails or reports no count — the probe then falls back to
+/// the duration×fps estimate.
+fn ffprobe_count_frames(video_path: &str) -> Option<u64> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-count_frames",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_read_frames",
+            "-of",
+            "default=nk=0:nw=1",
+        ])
+        .arg(video_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_count_field(&parse_ffprobe_key_value(&text), "nb_read_frames")
+}
+
+/// Extract a positive integer count from ffprobe key/value fields.
+/// Shared by the `stream=nb_frames` and `stream=nb_read_frames` reads
+/// ([`ffprobe_video`] / [`ffprobe_count_frames`]): both use the same
+/// defensive parse — a missing, `N/A`, `0` or non-numeric value yields
+/// `None` instead of erroring the whole probe.
+fn parse_count_field(fields: &std::collections::HashMap<String, String>, key: &str) -> Option<u64> {
+    fields
+        .get(key)
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// Parse `ffprobe -of default=nk=1:nw=1` output into a key/value map.
@@ -603,7 +658,7 @@ pub(crate) fn probe_external_audio(audio_path: &str) -> Result<(u32, u8, f64), S
 
 #[cfg(test)]
 mod ffprobe_key_value_tests {
-    use super::parse_ffprobe_key_value;
+    use super::{parse_count_field, parse_ffprobe_key_value};
 
     #[test]
     fn basic_width_height_pix_fmt() {
@@ -638,5 +693,22 @@ mod ffprobe_key_value_tests {
         let input = "some_key=a=b=c";
         let map = parse_ffprobe_key_value(input);
         assert_eq!(map.get("some_key"), Some(&"a=b=c".to_string()));
+    }
+
+    #[test]
+    fn parse_count_field_accepts_positive_count() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("nb_read_frames".to_string(), "50".to_string());
+        assert_eq!(parse_count_field(&map, "nb_read_frames"), Some(50));
+    }
+
+    #[test]
+    fn parse_count_field_rejects_missing_zero_and_na() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("nb_frames".to_string(), "N/A".to_string());
+        assert_eq!(parse_count_field(&map, "nb_frames"), None);
+        map.insert("nb_frames".to_string(), "0".to_string());
+        assert_eq!(parse_count_field(&map, "nb_frames"), None);
+        assert_eq!(parse_count_field(&map, "missing_key"), None);
     }
 }

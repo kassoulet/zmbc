@@ -239,6 +239,108 @@ fn exact_frame_counts_never_trigger_zidx_tail_compaction() {
     assert_eq!(dims.len(), 3, "40 frames @ interval 15 → 3 GOPs");
 }
 
+/// §E.7 regression fence (follow-up): a source that does NOT store a frame
+/// count (`ffprobe stream=nb_frames` = `N/A` — MPEG-TS, NUT, cues-less
+/// live captures) must get an exact count from the `ffprobe -count_frames`
+/// fallback (a decode pass reporting `nb_read_frames`), so the ZIDX
+/// reservation is still exact and the tail compaction — the residual
+/// estimate-only path — stays a rare last resort.
+#[test]
+fn count_frames_fallback_keeps_zidx_exact_for_sources_without_nb_frames() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not available");
+        return;
+    }
+    let dir = TestDir::new("zidx-count-fallback");
+    // NUT + FFV1(bgra): a SUPPORTED pix_fmt (the probe gate accepts bgra)
+    // whose container stores no frame count — `nb_frames=N/A`, but
+    // `-count_frames` recovers the exact count (2 s @ 25 fps = 50 frames).
+    let src = dir.path().join("nocount.nut");
+    let gen = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x200:rate=25",
+            "-t",
+            "2",
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "bgra",
+            "-f",
+            "nut",
+        ])
+        .arg(&src)
+        .output()
+        .expect("spawn ffmpeg");
+    assert!(
+        gen.status.success(),
+        "fixture generation failed: {}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    // Guard: the fixture must actually lack a stored frame count (else the
+    // -count_frames fallback isn't the path being exercised), and ffprobe
+    // must be able to recover it (else the reservation degrades to the
+    // estimate +1 margin and a compaction would be CORRECT, not a bug).
+    let nb = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_frames",
+            "-of",
+            "default=nk=0:nw=1",
+        ])
+        .arg(&src)
+        .output()
+        .expect("spawn ffprobe");
+    let nb_str = String::from_utf8_lossy(&nb.stdout);
+    assert!(
+        !(nb.status.success() && nb_str.trim().parse::<u64>().is_ok()),
+        "fixture unexpectedly reports nb_frames={nb_str}"
+    );
+
+    let out = dir.path().join("nocount.zmbc");
+    let mut cmd = Command::new(encoder_bin());
+    cmd.arg("encode")
+        .arg("--from-video")
+        .arg(&src)
+        .arg("-o")
+        .arg(&out)
+        .args(["--keyframe-interval", "15"]) // 50 frames @ 15 → 4 GOPs
+        .arg("--no-audio")
+        .arg("--no-per-gop-pal8-detect");
+    let output = cmd.output().expect("spawn zmbc-encoder");
+    assert!(
+        output.status.success(),
+        "encode failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // The fallback must have fired (probe note) …
+    assert!(
+        stderr.contains("via ffprobe -count_frames"),
+        "expected the -count_frames fallback probe note:\n{stderr}"
+    );
+    // … and the resulting EXACT reservation must not compact the tail.
+    assert!(
+        !stderr.contains("compacted"),
+        "estimate-only source still triggered the ZIDX tail compaction:\n{stderr}"
+    );
+
+    // Structurally valid: 4 GOPs from the exact 50-frame count.
+    let (w, h, dims) = gop_dims(&out);
+    assert_eq!((w, h), (320, 200));
+    assert_eq!(dims.len(), 4, "50 frames @ interval 15 → 4 GOPs");
+}
+
 /// Read back the header dims + per-GOP dims from the .zmbc.
 fn gop_dims(zmbc: &Path) -> (u16, u16, Vec<(u16, u16)>) {
     use zmbc_core::SeekableZmbcReader;
