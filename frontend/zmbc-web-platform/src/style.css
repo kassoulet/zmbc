@@ -336,6 +336,10 @@ body {
   letter-spacing: 0.1em;
   text-transform: uppercase;
   text-align: center;
+  /* text-shadow is inherited — without this the badge would show the
+     logo's gray extrusion at rest and the rainbow hover gradient on
+     :hover ("beta" would get the same on-over effect as the text). */
+  text-shadow: none;
   color: #fff;
   background: var(--error);
   border-radius: 0.28em;
@@ -5092,6 +5096,8 @@ html.colour-rainbow {
   letter-spacing: 0.1em;
   text-transform: uppercase;
   text-align: center;
+  /* text-shadow is inherited — keep the hero badge flat on hover too. */
+  text-shadow: none;
   color: #fff;
   background: var(--error);
   border-radius: 4px;
