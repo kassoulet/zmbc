@@ -148,10 +148,10 @@ is unchanged (historical record).
 
 ## §A — Active in-repo work
 
-**Status:** 3 active open + 1 deferred post-1.0
-. shipped 2026-07-31; closed 2026-07-31 (commit
-`4805dbd`); shipped 2026-08-04; shipped 2026-08-06; 
-shipped 2026-08-09.
+**Status:** 5 active open + 1 deferred
+post-1.0. shipped 2026-07-31; closed
+2026-07-31 (commit `4805dbd`); shipped 2026-08-04; shipped
+2026-08-06; shipped 2026-08-09.
 **Infra split (2026-08-01):** , , , , ,
 , , , , , moved to
 [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) —
@@ -968,6 +968,96 @@ e2es green (grid dims + 64-cell cap unchanged).
 rule), `zmbc-core/src/resample.rs`, `zmbc-web-player-shared/src/resample.ts`,
 `zmbc-inspect/src/render.rs`, `zmbc-encoder/src/thumbgrid.rs`,
 `zmbc-worker-sheet/src/extract.rs`, `zmbc-web-player-shared/src/thumbnail-grid.ts`.
+
+---
+
+### Remove the pure-Rust Opus decoder — below real-time in wasm
+
+**Status:** [ ] open — Priority: Medium
+
+**Goal:** delete the pure-Rust `opus-decoder` fallback from the wasm
+decoder. The vendored crate cannot decode in real time, so the browser's
+WebCodecs `AudioDecoder` must be the only Opus path.
+
+**Why:** `docs/PERF.md` §6 (2026-08-09) measured `vendor/opus-decoder` at
+~26 ms per 20 ms packet — **0.76× real-time**. Below real-time is a
+structural fact, not a scheduling problem: decode-ahead cannot hide work
+that outlasts the playback it hides behind, so every Opus GOP boundary
+stalled 4–7 s until WebCodecs took over (a native probe puts the same
+crate at 2.9× real-time vs libopus's ~200×). Opus playback already routes
+through `set_opus_passthrough` (WebCodecs `AudioDecoder` in
+`zmbc-web-player-shared/src/opus-webcodecs.ts`); the wasm decoder is now
+only a fallback that PERF §6 explicitly says **not** to optimise.
+
+**What to remove:**
+- Vendored `opus-decoder` 0.1.1: `vendor/opus-decoder/`, the
+  `[patch.crates-io]` entry in the root `Cargo.toml`, and the dep in
+  `crates/zmbc-decoder-wasm/Cargo.toml` (the `opus` crate stays as a
+  test-only encoder).
+- The wasm Opus decode path in `crates/zmbc-decoder-wasm/src/decoder.rs`
+  (`decode_raw_opus_pcm`, the `OpusDecoder` init, its unit tests incl.
+  the no-panic transient test) and the `opus_decode_bench.rs` timing probe.
+- The wasm-fallback half of the passthrough contract: once the fallback is
+  gone, `set_opus_passthrough(false)` has nothing to decode with — decide
+  between erroring on Opus files or flipping the default to passthrough.
+
+**What stays:** the desktop player's libopus bindings (`opus` crate,
+`zmbc-player/src/audio.rs` — native C decoder, ~200× real-time) and the
+codec-agnostic §6.35 packet-table logic in `zmbc-core/src/opus.rs` (shared
+with the TS `opus-webcodecs.ts` trim/pad arithmetic, which must remain
+bit-identical).
+
+**Cross-references:** `docs/PERF.md` §6, `docs/DEPS.md` (opus-decoder
+row), `crates/zmbc-decoder-wasm/`,
+`zmbc-web-player-shared/src/opus-webcodecs.ts`, `zmbc-player/src/audio.rs`,
+`zmbc-core/src/opus.rs`.
+
+### `--from-zmbc --audio-codec opus` skips the resampler — audio plays ~8.8% fast
+
+**Status:** [ ] open — Priority: Medium
+
+**Goal:** resample to 48 kHz when transcoding an existing `.zmbc` whose
+audio is not already at 48 kHz. Today the resampler is silently bypassed
+and the output is wrong.
+
+**Repro:** `zmbc-encoder --from-zmbc <in.zmbc> --audio-codec opus`, where
+`in.zmbc` carries FLAC audio at any rate other than 48 kHz (44.1 kHz is
+the common case). Verified by reading the path, not yet by a test.
+
+**Why it happens:** `effective_audio_sample_rate` (`pack.rs:1160`) is
+documented as *"the effective audio sample rate **to store in the
+header**"* and returns a hardcoded 48000 for Opus, which is correct for
+its stated purpose — on the ffmpeg path libopus really has resampled the
+audio. On the `--from-zmbc` path there is no ffmpeg: `pack.rs:~1520`
+decodes the source FLAC to PCM and slices it at `src_sample_rate`,
+pushing raw s16le at the ORIGINAL rate. But `pack.rs:1681` passes that
+header-intended 48000 down as the *source* rate, and the resampler gate
+at `audio.rs:483` reads `source_rate == OPUS_SAMPLE_RATE` and concludes
+no resampling is needed.
+
+So 44100 Hz PCM is handed to a 48000 Hz Opus encoder as if it were
+already 48 kHz: the audio plays **~8.8% fast** (48000/44100), and because
+each GOP's timeline slot is still sized from the video framerate, the
+short stream is silence-padded to fit — roughly 8.8% silence per GOP,
+i.e. a periodic gap rather than one continuous drift.
+
+**Fix sketch:** the header value and the source rate are two different
+quantities and must stop sharing one call. Pass `src_sample_rate`
+unchanged into the encode path and let `encode_opus_gop` resample from it,
+keeping `effective_audio_sample_rate` for the header field alone. The
+resampler already exists and is phase-correct across GOP boundaries
+(`Resampler::at_input_offset`, §F8), so this is a plumbing fix, not new
+DSP.
+
+**Test:** the bug is invisible to every current test because no fixture
+exercises `--from-zmbc` with non-48 kHz audio into Opus. Add one that
+asserts the GOP's decoded sample count matches its R.8 span — the same
+invariant `verify` already enforces, which would have caught this.
+
+**Cross-references:** `crates/zmbc-encoder/src/pack.rs`
+(`effective_audio_sample_rate`, the `--from-zmbc` audio slice),
+`crates/zmbc-encoder/src/audio.rs` (`encode_opus_gop`, `Resampler`),
+`docs/OPUS.md` (R.8 span arithmetic).
 
 ---
 
