@@ -199,15 +199,14 @@ export type CRTPreset = (typeof CRT_PRESETS)[number];
 // ── Scaling modes ──────────────────────────────────────────────────────
 
 /** Available viewport scaling modes. */
-export const SCALING_MODES = ["padding", "two-pass", "subpixel"] as const;
+export const SCALING_MODES = ["padding", "two-pass"] as const;
 export type ScalingMode = (typeof SCALING_MODES)[number];
 
 /** Human-readable labels for the scaling-mode selector. */
 export function scalingModeLabel(mode: ScalingMode): string {
   switch (mode) {
     case "padding":  return "Padding (crisp)";
-    case "two-pass": return "Integer + Smooth";
-    case "subpixel": return "Subpixel Grid AA (Sharp Bilinear)";
+    case "two-pass": return "Integer + Smooth (Sharp Bilinear)";
   }
 }
 
@@ -225,15 +224,18 @@ void main() {
 }
 `;
 
-// ── Scaling: two-pass (integer scale, then bilinear) ──────────────────
+// ── Scaling: sharp bilinear (integer scale, then bilinear) ────────────
 //
-// Classic emulator "smooth" mode: the source is first integer-scaled with
+// The classic "sharp bilinear" algorithm: the source is integer-scaled with
 // nearest-neighbour sampling (crisp pixel blocks), then that intermediate
-// image is bilinear-scaled to fill the viewport. Inside an integer block
-// the four taps collapse to the same texel (flat colour); across block
-// boundaries the fractional blend smooths the seam. Computed in one pass
-// by mapping each output pixel into the intermediate grid and bilinear-
-// blending its neighbouring source texels.
+// image is bilinear-scaled to fill the viewport. Inside an integer block the
+// four taps collapse to the same texel (flat colour); across block
+// boundaries the fractional blend smooths the seam, which is ~1 output pixel
+// wide. Both steps happen in one pass by mapping each output pixel into the
+// intermediate grid.
+//
+// `scaling.ts` mirrors this in TypeScript and is what the pixel-level tests
+// exercise (a mock GL context cannot evaluate GLSL) — keep the two in step.
 
 export const SCALING_TWOPASS_FRAGMENT = `#version 300 es
 precision highp float;
@@ -242,13 +244,18 @@ out vec4 outColor;
 uniform sampler2D u_texture;
 uniform vec2 u_videoSize;   // source (texture) dimensions
 uniform vec2 u_canvasSize;  // output (canvas) dimensions
-void main() {
-  float s = max(floor(min(u_canvasSize.x / u_videoSize.x, u_canvasSize.y / u_videoSize.y)), 1.0);
-  vec2 intermediate = u_videoSize * s;
-  // Position in intermediate texel space (texel centres at n + 0.5).
-  vec2 ipos = v_uv * intermediate - 0.5;
-  vec2 base = clamp(floor(ipos), vec2(0.0), intermediate - 1.0);
-  vec2 f = fract(ipos);
+
+/** Sharp-bilinear tap at continuous intermediate-space position 'ipos'
+ *  (intermediate texel centres at n + 0.5). */
+vec4 sharpSample(vec2 ipos, vec2 intermediate, float s) {
+  // Clamp the POSITION, then split it — never clamp 'base' while taking the
+  // fraction from the unclamped value. That decoupled the two: 'ipos' is
+  // negative at the first pixel whenever the canvas exceeds the intermediate
+  // image, so the wrapped fract() survived the clamp and the leftmost column
+  // blended ~90% of texel 1 at fill scales in [1,2).
+  vec2 p    = clamp(ipos, vec2(0.0), intermediate - 1.0);
+  vec2 base = floor(p);
+  vec2 f    = p - base;
   // Source texels behind the four intermediate neighbours (nearest within
   // an integer block, i.e. floor(i / s)).
   vec2 b0 = floor(base / s);
@@ -261,63 +268,13 @@ void main() {
   vec4 c10 = texture(u_texture, t10);
   vec4 c01 = texture(u_texture, t01);
   vec4 c11 = texture(u_texture, t11);
-  outColor = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
-}
-`;
-
-// ── Scaling: subpixel grid anti-aliasing ───────────────────────────────
-//
-// Same integer-grid base as the two-pass mode, but the R and B channels
-// sample 1/3 of a SOURCE texel to the left/right of the green channel
-// (LCD-subpixel / ClearType-style rendering). Horizontal detail is
-// resolved at subpixel precision instead of being blurred across the
-// whole pixel, at the cost of faint colour fringing that the eye
-// averages out at a distance.
-
-export const SCALING_SUBPIXEL_FRAGMENT = `#version 300 es
-precision highp float;
-in vec2 v_uv;
-out vec4 outColor;
-uniform sampler2D u_texture;
-uniform vec2 u_videoSize;
-uniform vec2 u_canvasSize;
-
-/** Bilinear blend over the integer-scaled grid at intermediate-space
- *  fraction (fx, fy) around texel-space position 'base'. */
-vec4 gridSample(float fx, float fy, vec2 base, vec2 intermediate, float s) {
-  vec2 b0 = floor(base / s);
-  vec2 b1 = floor(min(base + 1.0, intermediate - 1.0) / s);
-  vec2 t00 = (b0 + 0.5) / u_videoSize;
-  vec2 t10 = (vec2(b1.x, b0.y) + 0.5) / u_videoSize;
-  vec2 t01 = (vec2(b0.x, b1.y) + 0.5) / u_videoSize;
-  vec2 t11 = (b1 + 0.5) / u_videoSize;
-  vec4 c00 = texture(u_texture, t00);
-  vec4 c10 = texture(u_texture, t10);
-  vec4 c01 = texture(u_texture, t01);
-  vec4 c11 = texture(u_texture, t11);
-  return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+  return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
 void main() {
   float s = max(floor(min(u_canvasSize.x / u_videoSize.x, u_canvasSize.y / u_videoSize.y)), 1.0);
   vec2 intermediate = u_videoSize * s;
-  vec2 ipos = v_uv * intermediate - 0.5;
-  vec2 base = clamp(floor(ipos), vec2(0.0), intermediate - 1.0);
-  vec2 f = fract(ipos);
-
-  // 1/3 of a SOURCE texel in intermediate-texel units (1 source texel = s
-  // intermediate texels). Shift the sampled grid position rather than the
-  // blend fraction: inside a block, the R channel then lands on the source
-  // texel one position to the left and B one to the right, giving true
-  // LCD-subpixel sampling of three adjacent source texels at any scale.
-  float third = s / 3.0;
-  vec2 baseR = clamp(base - vec2(third, 0.0), vec2(0.0), intermediate - 1.0);
-  vec2 baseB = clamp(base + vec2(third, 0.0), vec2(0.0), intermediate - 1.0);
-
-  vec4 r = gridSample(f.x, f.y, baseR, intermediate, s);
-  vec4 g = gridSample(f.x, f.y, base, intermediate, s);
-  vec4 b = gridSample(f.x, f.y, baseB, intermediate, s);
-  outColor = vec4(r.r, g.g, b.b, g.a);
+  outColor = sharpSample(v_uv * intermediate - 0.5, intermediate, s);
 }
 `;
 
@@ -325,7 +282,6 @@ void main() {
 export function scalingFragmentShader(mode: ScalingMode): string | null {
   switch (mode) {
     case "two-pass": return SCALING_TWOPASS_FRAGMENT;
-    case "subpixel": return SCALING_SUBPIXEL_FRAGMENT;
     default:         return null; // padding = NEAREST_FRAGMENT
   }
 }

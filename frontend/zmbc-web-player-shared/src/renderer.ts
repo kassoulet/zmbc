@@ -1,6 +1,6 @@
 /**
  * WebGL renderer with nearest-neighbor sampling, viewport scaling modes
- * (padding / integer+smooth / subpixel-grid AA) and CRT preset passthrough.
+ * (padding / integer+smooth) and CRT preset passthrough.
  */
 import {
   CRTPreset,
@@ -67,9 +67,8 @@ export class Renderer {
 
   public crtPreset: CRTPreset = "off";
   /** Viewport scaling mode: `padding` keeps the classic integer-scaled,
-   *  letterboxed canvas; `two-pass` and `subpixel` fill the whole viewport
-   *  with a fractional scale. Changing it re-fits the canvas on the next
-   *  draw. */
+   *  letterboxed canvas; `two-pass` fills the whole viewport with a
+   *  fractional scale. Changing it re-fits the canvas on the next draw. */
   public scalingMode: ScalingMode = "padding";
 
   constructor(canvas: HTMLCanvasElement) {
@@ -90,7 +89,7 @@ export class Renderer {
     }
 
     // Compile the scaling-mode programs (direct + FBO variants).
-    for (const mode of ["two-pass", "subpixel"] as const) {
+    for (const mode of ["two-pass"] as const) {
       const fs = scalingFragmentShader(mode);
       if (!fs) continue;
       for (const variant of ["direct", "fbo"] as const) {
@@ -245,8 +244,8 @@ export class Renderer {
    *
    *  - `padding` mode: integer scale (floor), letterboxed — the classic
    *    crisp look, unchanged.
-   *  - `two-pass` / `subpixel` modes: fractional aspect-fit — the canvas
-   *    fills the whole viewport; the shader handles the smoothing. */
+   *  - `two-pass` mode: fractional aspect-fit — the canvas fills the whole
+   *    viewport; the shader handles the smoothing. */
   private _fitSize(): { w: number; h: number } {
     const parent = this.canvas.parentElement;
     const maxW = parent ? parent.clientWidth : 0;

@@ -313,10 +313,31 @@ describe("player scaling mode", () => {
   });
 
   it("round-trips a saved mode", () => {
+    mod!.savePlayerScaling("padding");
+    expect(mod!.getPlayerScaling()).toBe("padding");
     mod!.savePlayerScaling("two-pass");
     expect(mod!.getPlayerScaling()).toBe("two-pass");
+  });
+
+  it("migrates the retired subpixel mode to two-pass, not to the default", async () => {
+    // `subpixel` was removed once its fringe became display-relative. It must
+    // MAP rather than fall through to DEFAULT_SCALING_MODE: a user who chose
+    // it wanted a fill-the-viewport mode, and the plain fallback would drop
+    // them to letterboxed `padding` — a jarring, unrelated change.
+    seedPrefs({
+      version: 1,
+      watchHistory: [],
+      browse: { query: "", platforms: [], types: [], groups: [], visibility: "public" },
+      playerScaling: "subpixel",
+    });
+    await reset();
+    expect(mod!.getPlayerScaling()).toBe("two-pass");
+  });
+
+  it("no longer accepts subpixel as a new value", () => {
+    mod!.savePlayerScaling("padding");
     mod!.savePlayerScaling("subpixel");
-    expect(mod!.getPlayerScaling()).toBe("subpixel");
+    expect(mod!.getPlayerScaling()).toBe("padding");
   });
 
   it("ignores invalid modes and keeps the previous value", () => {

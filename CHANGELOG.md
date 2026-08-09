@@ -15,30 +15,56 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Fixed
 
-- **A one-sample Opus table divergence no longer kills playback
-  (2026-08-09).** The web player aborted with `Decode error: Opus decode: GOP
-  audio sample count N disagrees with the R.8 expectation N±1 …` on files
-  written before `01572ba` — an encoder that sized a GOP **relative** to its own
-  first frame instead of absolutely. `decode_frame_block` propagated that with
-  `?`, throwing away every *pixel* of a GOP that had decoded perfectly over a
-  ~21 µs audio discrepancy, while the sibling seek path already degraded to
-  silence and the desktop player did not check at all. Both decoders now size a
-  GOP's PCM from its **R.8 span** rather than from `gop_audio_samples`
-  (`zmbc_core::fit_gop_span` / `GopSpanFit::trim`), so the GOP fills its
-  scheduled slot by construction; the divergence is absorbed losslessly (the
-  recovered sample is real decoded audio — after the `pre_skip` drop the stream
-  is `packets × 960 − pre_skip` long, past either count). A legacy off-by-one
-  file now decodes **byte-identically** to a correct one. Only a `Gross`
-  divergence — more than one 20 ms packet, where the table genuinely does not
-  describe the GOP — is still rejected, and the streaming path degrades to
-  silence rather than aborting the block. The `±1` tolerance is derived, not
-  chosen: `floor(x+y) − floor(x) ∈ {floor(y), floor(y)+1}` bounds the entire
-  defect class at one sample (pinned by a test over 3 framerates × 3 GOP lengths
-  × 2000 start positions). This matters most on desktop, which concatenates GOPs
-  into one sequential buffer — there a per-GOP error *accumulated* (~21 ms per
-  1000 GOPs) rather than being re-anchored per GOP as the browser does.
+- **Scaling shaders: wrong leftmost/topmost column at fill scales in [1,2)
+  (2026-08-09).** `ipos = v_uv * intermediate - 0.5` goes negative at the first
+  output pixel whenever the canvas exceeds the intermediate image. Both scaling
+  shaders clamped `base` but took `f` from the *unclamped* position, so the two
+  decoupled and the wrapped fraction survived: on a `[black, white, …]` source
+  at 1.25× fill the leftmost column rendered **0.9 instead of 0.0**. Realistic
+  trigger — a 640×480 capture in a ~800×600 viewport. Hidden at s ≥ 2, where
+  `b0 == b1` collapses the blend. Now the *position* is clamped before being
+  split into integer and fractional parts, which fixes both axes at once. Found
+  by simulating the GLSL against a step edge; the renderer tests run on a mock
+  GL context and can only assert canvas sizing, so the pixel math had no
+  coverage at all. `two-pass` output is unchanged where it was already correct
+  (1-output-pixel seams, flat block interiors), and the "Sharp Bilinear"
+  qualifier moved onto *Integer + Smooth*, which is the mode that implements
+  the algorithm.
+
+### Removed
+
+- **"Subpixel Grid AA" scaling mode (2026-08-09).** Its R/B channels were
+  shifted by ⅓ of a *source* texel (`third = s / 3.0`), making the colour
+  fringe ⅔ of a source pixel — so it **grew with zoom: 3 px at 4×, 5 px at 8×,
+  7 px at 10×, at full saturation (|R−B| = 1.0)**. That was a red/blue edge
+  halo, not the "faint … eye averages it out, ClearType-style" effect the
+  shader documented; an LCD subpixel is ⅓ of a *physical* pixel, a fixed size.
+  Correcting the shift to be display-relative left the mode differing from
+  *Integer + Smooth* on only **1.4–3 % of pixels of realistic content, by
+  ~0.23** — a refinement, not a distinct look. It was removed rather than kept
+  because (a) magnified pixel art has no sub-texel detail for subpixel AA to
+  resolve — the edge position is exactly known, it is the block boundary — and
+  (b) it silently assumed horizontal RGB subpixel order, which a browser cannot
+  detect: on BGR panels the fringe inverts (worse than not having it), and
+  OLED/pentile and rotated displays have no RGB stripe at all. The renderer
+  drops from 9 GL programs / 18 shaders to 7 / 14.
+  **Preference migration:** persisted `playerScaling: "subpixel"` is *mapped* to
+  `"two-pass"`, not dropped — the plain fallback is `"padding"`, which would
+  have bounced those users from a fill-the-viewport mode to a letterboxed one.
 
 ### Added
+
+- **CPU mirror + pixel-level tests for the scaling shaders (2026-08-09).**
+  `zmbc-web-player-shared/src/scaling.ts` is a line-for-line TypeScript port of
+  the scaling GLSL (`integerScale`, `sharpSample`, `scalingSamplePixel`), and
+  `scaling.test.ts` exercises the properties the shader is supposed to have:
+  flat integer blocks, a ~1-output-pixel seam at the block boundary, exact
+  edge columns/rows swept across fill scales in [1,2), 1:1 identity, and
+  `s ≥ 1` when the canvas is smaller than the source. Same mirroring pattern as
+  `resample.ts` ↔ `zmbc-core/src/resample.rs`. Mutation-verified: restoring the
+  clamp-`base`-then-`fract` order fails exactly the edge tests. (The mirror also
+  carried the subpixel-fringe tests that proved the shift had to become
+  display-relative; they retired with the mode.)
 
 - **`zmbc-encoder verify`: §6.35 Opus span audit (2026-08-09).** Per GOP,
   `gop_audio_samples` is checked against the R.8 floor span at that GOP's

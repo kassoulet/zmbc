@@ -207,14 +207,6 @@ describe("Renderer", () => {
     expect(canvas.height).toBe(1080);
   });
 
-  it("subpixel scaling fills the viewport like two-pass", () => {
-    const renderer = new Renderer(canvas);
-    renderer.scalingMode = "subpixel";
-    renderer.setViewport(320, 240);
-    expect(canvas.width).toBe(1440);
-    expect(canvas.height).toBe(1080);
-  });
-
   it("fill modes are capped by the parent when smaller than the viewport", () => {
     const renderer = new Renderer(canvas);
     // A compact parent should cap the fill even though the 0.75 viewport
@@ -235,7 +227,7 @@ describe("Renderer", () => {
     vi.stubGlobal("innerHeight", 600);
     stubParent(canvas, 1920, 1080); // parent larger than the window
     const renderer = new Renderer(canvas);
-    renderer.scalingMode = "subpixel";
+    renderer.scalingMode = "two-pass";
     renderer.setViewport(320, 240);
     // min(min(1920,800)/320, min(1080,600)/240) = min(2.5, 2.5) = 2.5 → 800×600.
     expect(canvas.width).toBe(800);
@@ -457,14 +449,14 @@ describe("Renderer", () => {
 
   it("caches u_texture uniform locations once at construction (not per draw)", () => {
     const renderer = new Renderer(canvas);
-    // Constructor: main program + 4 CRT presets + 4 scaling programs
-    // (2 modes × direct/fbo), each scaling program fetching u_texture,
-    // u_videoSize and u_canvasSize = 1 + 4 + 4×3 = 17 calls.
-    expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(17);
+    // Constructor: main program + 4 CRT presets + 2 scaling programs
+    // (1 mode × direct/fbo), each scaling program fetching u_texture,
+    // u_videoSize and u_canvasSize = 1 + 4 + 2×3 = 11 calls.
+    expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(11);
     renderer.setViewport(320, 200);
     // A subsequent draw must not re-fetch uniform locations.
     renderer.uploadFrame(makePixels(320, 200), 320, 200);
-    expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(17);
+    expect(mockGL.getUniformLocation).toHaveBeenCalledTimes(11);
   });
 
   // ── dispose ────────────────────────────────────────────────────────
@@ -473,8 +465,8 @@ describe("Renderer", () => {
     const renderer = new Renderer(canvas);
     renderer.dispose();
 
-    // 1 main + 4 CRT + 4 scaling programs.
-    expect(mockGL.deleteProgram).toHaveBeenCalledTimes(9);
+    // 1 main + 4 CRT + 2 scaling programs.
+    expect(mockGL.deleteProgram).toHaveBeenCalledTimes(7);
     expect(mockGL.deleteBuffer).toHaveBeenCalledTimes(2); // pos + tex
     expect(mockGL.deleteVertexArray).toHaveBeenCalledTimes(1);
     expect(mockGL.deleteTexture).toHaveBeenCalledTimes(1);
@@ -492,7 +484,7 @@ describe("Renderer", () => {
   it("compileProgram releases shaders after linking", () => {
     const renderer = new Renderer(canvas);
     expect(renderer).toBeInstanceOf(Renderer);
-    // 18 shaders: 2 per program × 9 programs (main + 4 CRT + 4 scaling).
-    expect(mockGL.deleteShader).toHaveBeenCalledTimes(18);
+    // 14 shaders: 2 per program × 7 programs (main + 4 CRT + 2 scaling).
+    expect(mockGL.deleteShader).toHaveBeenCalledTimes(14);
   });
 });

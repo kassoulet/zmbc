@@ -65,8 +65,9 @@ export interface UserPreferences {
   watchHistory: string[];
   /** Browse page filter/sort preferences. */
   browse: BrowsePreferences;
-  /** Player viewport scaling mode ("padding" | "two-pass" | "subpixel").
-   *  Absent in older persisted data — falls back to the default. */
+  /** Player viewport scaling mode ("padding" | "two-pass"). Absent in older
+   *  persisted data — falls back to the default. The retired "subpixel"
+   *  value may still be on disk; see [`RETIRED_SCALING_MODES`]. */
   playerScaling?: string;
 }
 
@@ -74,13 +75,27 @@ export interface UserPreferences {
 
 /** Valid viewport scaling modes (mirrors `SCALING_MODES` in shaders.ts;
  *  kept as a plain list to avoid a shader-module dependency here). */
-const VALID_SCALING_MODES = ["padding", "two-pass", "subpixel"];
+const VALID_SCALING_MODES = ["padding", "two-pass"];
 const DEFAULT_SCALING_MODE = "padding";
+
+/** Retired modes mapped onto their closest surviving equivalent.
+ *
+ *  `subpixel` ("Subpixel Grid AA") was removed once its fringe was corrected
+ *  to be display-relative: it then differed from `two-pass` on ~2 % of pixels
+ *  of realistic content, and it silently assumed horizontal RGB subpixel
+ *  order, which the browser cannot verify (BGR panels invert the fringe).
+ *
+ *  It must be MAPPED, not just dropped from the valid list — the plain
+ *  fallback below is `padding`, so anyone who had chosen `subpixel` would be
+ *  bounced from a fill-the-viewport mode to a letterboxed one, which is a
+ *  jarring and unrelated change. */
+const RETIRED_SCALING_MODES: Record<string, string> = { subpixel: "two-pass" };
 
 /** Get the persisted player scaling mode (always a valid mode). */
 export function getPlayerScaling(): string {
-  const v = ensurePrefs().playerScaling;
-  return VALID_SCALING_MODES.includes(v as string) ? (v as string) : DEFAULT_SCALING_MODE;
+  const v = ensurePrefs().playerScaling as string;
+  const migrated = RETIRED_SCALING_MODES[v] ?? v;
+  return VALID_SCALING_MODES.includes(migrated) ? migrated : DEFAULT_SCALING_MODE;
 }
 
 /** Persist the player scaling mode. Invalid values are ignored. */
