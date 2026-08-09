@@ -30,6 +30,7 @@
 
 import { Decoder } from "./decoder";
 import { canvasToDataURL } from "./image-format";
+import { resampleLanczos3 } from "./resample";
 import { TIMEOUT_CATALOG } from "./timeouts";
 import { traceFetch } from "./fetch-trace";
 
@@ -260,9 +261,6 @@ export async function generateThumbnailGrid(
   gridCanvas.width = gridW;
   gridCanvas.height = gridH;
   const ctx = gridCanvas.getContext("2d")!;
-  // Nearest-neighbour to match the AVIF grids (the Rust encoder/inspect
-  // cells are downscale_nn), so scrubber cells pixel-match the cards.
-  ctx.imageSmoothingEnabled = false;
 
   // Fill background with a dark colour so empty cells aren't white.
   ctx.fillStyle = "#000";
@@ -284,23 +282,21 @@ export async function generateThumbnailGrid(
       const dec = await decoder.decodeFrameAt(frameIdx);
       if (signal?.aborted) return null;
 
-      // Create a temp canvas at the frame's full resolution.
-      const tempC = document.createElement("canvas");
-      tempC.width = dec.width;
-      tempC.height = dec.height;
-      const tempCtx = tempC.getContext("2d")!;
-      const imgData = new ImageData(
+      // Lanczos3-resample the frame to the fixed cell size (4:3) — the
+      // browser mirror of the shared `zmbc-core` resampler, so
+      // in-browser grids pixel-match the server-generated AVIF grids.
+      // The cell is the full frame stretched to fill it, matching the
+      // browse cards — the card box and every thumbgrid cell are 4:3, so
+      // non-4:3 content is slightly stretched (the 4:3 display
+      // convention), never letterboxed.
+      const resized = resampleLanczos3(
         new Uint8ClampedArray(dec.pixels),
         dec.width,
         dec.height,
+        CELL_W,
+        CELL_H,
       );
-      tempCtx.putImageData(imgData, 0, 0);
-
-      // Draw the frame stretched to fill the whole cell (4:3), matching
-      // the browse cards — the card box and every thumbgrid cell are
-      // 4:3, so non-4:3 content is slightly stretched (the 4:3 display
-      // convention), never letterboxed.
-      ctx.drawImage(tempC, dx, dy, CELL_W, CELL_H);
+      ctx.putImageData(new ImageData(resized, CELL_W, CELL_H), dx, dy);
     } catch {
       // Skip frames that fail to decode — leave the cell black.
       continue;

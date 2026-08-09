@@ -108,10 +108,22 @@ fn resolve_opus_gop_params(
 /// `gop_audio_samples` is authoritative for *decoding*, so the decoder needs no
 /// framerate math — but the player schedules this buffer into a slot sized by
 /// `audioTimelineSeconds`, which is R.8 over the header framerate. If the two
-/// disagree the buffer cannot fill its slot, leaving a silent hole or an
-/// overlap at this GOP boundary. That is the class of defect `OPUS.md`
-/// investigated, so it is checked rather than assumed: the "boundary residual
-/// is zero" property becomes an enforced invariant instead of a hope.
+/// disagree, a buffer sized from the file cannot fill its slot, leaving a
+/// silent hole or an overlap at this GOP boundary. That is the class of defect
+/// `OPUS.md` investigated.
+///
+/// So the output is sized from the **timeline**, not from the file: the GOP
+/// fills its slot by construction and the boundary residual is structurally
+/// zero rather than merely checked. An encoder that sized a GOP relative to its
+/// own first frame instead of absolutely is off by at most one sample
+/// (`SPAN_ROUNDING_TOLERANCE`), and that sample is *absorbed* — after the
+/// `pre_skip` drop the decoded stream is `packet_count × 960 − pre_skip`
+/// samples long, comfortably past either count, so fitting to the span copies
+/// one more sample of **real decoded audio** rather than padding silence.
+///
+/// Only a `Gross` divergence — more than one 20 ms packet — is rejected: there
+/// the table genuinely does not describe this GOP, and fitting would pad
+/// seconds of silence or discard real audio.
 fn decode_opus_gop_checked(
     payload: &[u8],
     g: &zmbc_core::GopBlock,
@@ -122,14 +134,26 @@ fn decode_opus_gop_checked(
         .opus_packets
         .as_ref()
         .ok_or_else(|| "Opus GOP is missing its §6.35 packet table".to_string())?;
-    zmbc_core::check_gop_sample_count(
+    let fit = zmbc_core::fit_gop_span(
         table,
         gop_start_frame as u64,
         g.frame_count,
         params.framerate,
         params.sample_rate,
-    )?;
-    decode_opus_gop_pcm(payload, table, params.channels)
+    );
+    if !fit.is_fittable() {
+        return Err(format!(
+            "GOP audio sample count {} disagrees with the R.8 expectation {} for \
+             frames {}..{} by {:+} samples — more than one packet, so the table does \
+             not describe this GOP",
+            fit.declared,
+            fit.expected,
+            gop_start_frame,
+            gop_start_frame as u64 + g.frame_count as u64,
+            fit.delta,
+        ));
+    }
+    decode_opus_gop_pcm(payload, table, params.channels, &fit)
 }
 
 /// Decode one GOP's raw Opus packets to **planar** little-endian f32 PCM
@@ -142,9 +166,14 @@ fn decode_opus_gop_checked(
 /// Opus is **stream-delayed**: content bleeds across packet boundaries and the
 /// concatenated output begins with the encoder's `pre_skip` lookahead. So the
 /// contract is decode-all → drop `pre_skip` **once** from the stream head →
-/// truncate to `table.gop_audio_samples`. Trimming per packet instead
-/// misaligns everything after the first packet, which is the defect
-/// `1c4e80b` fixed and `misaligned_carve_is_detectable` guards.
+/// fit to `fit.expected`. Trimming per packet instead misaligns everything
+/// after the first packet, which is the defect `1c4e80b` fixed and
+/// `misaligned_carve_is_detectable` guards.
+///
+/// `table.gop_audio_samples` stays authoritative for **splitting** — the packet
+/// count derives from it — but the output *length* comes from the R.8 span via
+/// `fit`, so the GOP fills its scheduled slot even when the two disagree. See
+/// [`decode_opus_gop_checked`].
 ///
 /// Per-frame audio boundaries are deliberately *not* recovered here. They are
 /// R.8 floor math over this continuous buffer, which the player already does
@@ -154,6 +183,7 @@ fn decode_opus_gop_pcm(
     payload: &[u8],
     table: &zmbc_core::GopOpusPackets,
     channels: u8,
+    fit: &zmbc_core::GopSpanFit,
 ) -> Result<Vec<u8>, String> {
     if channels != 1 && channels != 2 {
         return Err(format!("unsupported Opus channel count: {channels}"));
@@ -163,7 +193,7 @@ fn decode_opus_gop_pcm(
     // decoder (`zmbc_core::opus`); only the codec call below differs, because
     // this build cannot link libopus.
     let packets = zmbc_core::split_opus_packets(payload, table)?;
-    let trim = zmbc_core::opus_trim(table, chan);
+    let trim = fit.trim(table, chan);
 
     let mut decoder =
         OpusDecoder::new(OPUS_PCM_SAMPLE_RATE, chan).map_err(|e| format!("decoder init: {e}"))?;
@@ -181,7 +211,7 @@ fn decode_opus_gop_pcm(
     // Drop the encoder lookahead once from the stream head.
     let body = &stream[trim.drop.min(stream.len())..];
 
-    // The table's sample count is authoritative: truncate a padded tail, or
+    // The GOP's timeline slot is authoritative: truncate a padded tail, or
     // pad with silence if the stream came up short (a truncated final packet).
     //
     // Output is **planar** — channel 0's samples in full, then channel 1's —
@@ -818,19 +848,39 @@ impl ZmbcWasmDecoder {
                     ) {
                         Ok(d) => {
                             if self.header.audio_codec == zmbc_core::AudioCodec::Opus {
-                                let params = resolve_opus_gop_params(
+                                // Degrade to silence rather than aborting the
+                                // block, exactly as `seek_and_replay` does. A
+                                // `?` here threw away every PIXEL of a GOP that
+                                // decoded perfectly, over an audio defect the
+                                // desktop player does not even notice — which
+                                // is how a one-sample table error surfaced as a
+                                // fatal "Decode error: Opus decode: …".
+                                match resolve_opus_gop_params(
                                     &g,
                                     self.header.audio_codec,
                                     self.header.audio_channels,
                                     self.header.audio_sample_rate,
                                     self.header.framerate,
-                                )?;
-                                let pcm = decode_opus_gop_checked(&d, &g, next_frame, &params)
-                                    .map_err(|e| format!("Opus decode: {e}"))?;
-                                self.last_audio = pcm;
-                                self.last_audio_pcm = true;
-                                self.last_audio_sample_rate = params.sample_rate;
-                                self.last_audio_channels = params.channels;
+                                )
+                                .and_then(|params| {
+                                    decode_opus_gop_checked(&d, &g, next_frame, &params)
+                                        .map_err(|e| format!("Opus decode: {e}"))
+                                        .map(|pcm| (params, pcm))
+                                }) {
+                                    Ok((params, pcm)) => {
+                                        self.last_audio = pcm;
+                                        self.last_audio_pcm = true;
+                                        self.last_audio_sample_rate = params.sample_rate;
+                                        self.last_audio_channels = params.channels;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("Opus decode error at frame {next_frame}: {e}");
+                                        self.last_audio.clear();
+                                        self.last_audio_pcm = false;
+                                        self.last_audio_sample_rate = 0;
+                                        self.last_audio_channels = 0;
+                                    }
+                                }
                                 self.last_audio.clone()
                             } else {
                                 self.last_audio = d.clone();
@@ -1342,8 +1392,33 @@ mod opus_tests {
         total
     }
 
+    /// A fit whose R.8 span equals the table's own count — the exact case, and
+    /// what every decode test below asserts unless it says otherwise.
+    fn exact_fit(table: &GopOpusPackets) -> zmbc_core::GopSpanFit {
+        span_fit(table, table.gop_audio_samples as usize)
+    }
+
+    /// A fit that puts the GOP's timeline slot at `expected` samples while the
+    /// table declares its own count — the shape a legacy off-by-one file has.
+    fn span_fit(table: &GopOpusPackets, expected: usize) -> zmbc_core::GopSpanFit {
+        let declared = table.gop_audio_samples as usize;
+        let delta = declared as i64 - expected as i64;
+        let verdict = match delta.abs() {
+            0 => zmbc_core::SpanVerdict::Exact,
+            d if d <= zmbc_core::SPAN_ROUNDING_TOLERANCE => zmbc_core::SpanVerdict::Rounding,
+            d if d <= 960 => zmbc_core::SpanVerdict::Divergent,
+            _ => zmbc_core::SpanVerdict::Gross,
+        };
+        zmbc_core::GopSpanFit {
+            expected,
+            declared,
+            delta,
+            verdict,
+        }
+    }
+
     fn decode_to_f32(payload: &[u8], table: &GopOpusPackets) -> Vec<f32> {
-        decode_opus_gop_pcm(payload, table, 2)
+        decode_opus_gop_pcm(payload, table, 2, &exact_fit(table))
             .expect("decode")
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -1356,7 +1431,7 @@ mod opus_tests {
         // padding must be truncated away by gop_audio_samples.
         let (payload, table) = encode_fixed_packets(2500);
         assert_eq!(table.packet_lens.len(), 3);
-        let pcm = decode_opus_gop_pcm(&payload, &table, 2).expect("decode");
+        let pcm = decode_opus_gop_pcm(&payload, &table, 2, &exact_fit(&table)).expect("decode");
         assert_eq!(
             pcm.len(),
             2500 * 2 * std::mem::size_of::<f32>(),
@@ -1405,7 +1480,7 @@ mod opus_tests {
     fn exact_multiple_of_the_packet_size_needs_no_padding() {
         let (payload, table) = encode_fixed_packets(OPUS_PACKET_SAMPLES_48K * 4);
         assert_eq!(table.packet_lens.len(), 4);
-        let pcm = decode_opus_gop_pcm(&payload, &table, 2).expect("decode");
+        let pcm = decode_opus_gop_pcm(&payload, &table, 2, &exact_fit(&table)).expect("decode");
         assert_eq!(
             pcm.len(),
             OPUS_PACKET_SAMPLES_48K * 4 * 2 * std::mem::size_of::<f32>()
@@ -1559,11 +1634,13 @@ mod opus_tests {
             "count stays consistent so the short-stream path is what is exercised"
         );
 
-        let pcm = decode_opus_gop_pcm(&payload, &table, 2).expect("short stream must not fail");
+        let fit = exact_fit(&table);
+        let pcm =
+            decode_opus_gop_pcm(&payload, &table, 2, &fit).expect("short stream must not fail");
         assert_eq!(
             pcm.len(),
-            table.gop_audio_samples as usize * 2 * std::mem::size_of::<f32>(),
-            "output is always exactly gop_audio_samples"
+            fit.expected * 2 * std::mem::size_of::<f32>(),
+            "output is always exactly the GOP's R.8 span"
         );
         // The tail beyond what the packets carried is silence.
         assert_eq!(pcm[pcm.len() - 4..], [0, 0, 0, 0]);
@@ -1576,29 +1653,31 @@ mod opus_tests {
         // Packet count inconsistent with the sample count.
         let mut bad = table.clone();
         bad.packet_lens.pop();
-        let e = decode_opus_gop_pcm(&payload, &bad, 2).expect_err("count mismatch");
+        let e =
+            decode_opus_gop_pcm(&payload, &bad, 2, &exact_fit(&bad)).expect_err("count mismatch");
         assert!(e.contains("expected"), "got: {e}");
 
         // Lengths overrunning the payload.
         let mut bad = table.clone();
         *bad.packet_lens.last_mut().unwrap() = u16::MAX;
-        let e = decode_opus_gop_pcm(&payload, &bad, 2).expect_err("overrun");
+        let e = decode_opus_gop_pcm(&payload, &bad, 2, &exact_fit(&bad)).expect_err("overrun");
         assert!(e.contains("overruns"), "got: {e}");
 
         // Lengths under-reading the payload.
         let mut bad = table.clone();
         *bad.packet_lens.last_mut().unwrap() -= 1;
-        let e = decode_opus_gop_pcm(&payload, &bad, 2).expect_err("under-read");
+        let e = decode_opus_gop_pcm(&payload, &bad, 2, &exact_fit(&bad)).expect_err("under-read");
         assert!(e.contains("under-reads"), "got: {e}");
 
         // Zero-length packet.
         let mut bad = table.clone();
         bad.packet_lens[1] = 0;
-        let e = decode_opus_gop_pcm(&payload, &bad, 2).expect_err("zero-length");
+        let e = decode_opus_gop_pcm(&payload, &bad, 2, &exact_fit(&bad)).expect_err("zero-length");
         assert!(e.contains("zero-length"), "got: {e}");
 
         // Unsupported channel count.
-        let e = decode_opus_gop_pcm(&payload, &table, 3).expect_err("3 channels");
+        let e =
+            decode_opus_gop_pcm(&payload, &table, 3, &exact_fit(&table)).expect_err("3 channels");
         assert!(e.contains("channel count"), "got: {e}");
     }
 
@@ -1762,14 +1841,21 @@ mod opus_tests {
         assert!(err.contains("disagrees with the header"), "got: {err}");
     }
 
+    /// A table off by one is the signature of an encoder that sized the GOP
+    /// relative to its own first frame instead of absolutely. It used to be
+    /// fatal; it must now be absorbed, with the output landing on the R.8 span
+    /// so the GOP still fills its scheduled slot.
     #[test]
-    fn checked_decode_rejects_a_sample_count_that_contradicts_r8() {
-        // The table's sample count drives decoding; R.8 drives the slot the
-        // player schedules. If they disagree the buffer cannot fill its slot,
-        // so the mismatch is caught rather than played as a gap.
-        let framerate = zmbc_core::Framerate { num: 30, den: 1 };
-        // 30 fps at 48 kHz = 1600 samples/frame, so 3 frames = 4800.
-        let (payload, mut table) = encode_fixed_packets(4800);
+    fn checked_decode_fits_an_off_by_one_table_to_the_r8_span() {
+        // 29.97 fps at 48 kHz: 3 frames span floor(4804.8) = 4804 samples.
+        // Deliberately NOT a multiple of 960 — real capture rates never are,
+        // and the slack is what lets the fit copy real audio (below).
+        let framerate = zmbc_core::Framerate {
+            num: 30_000,
+            den: 1001,
+        };
+        const SPAN: usize = 4804;
+        let (payload, mut table) = encode_fixed_packets(SPAN);
         let params = OpusGopParams {
             channels: 2,
             sample_rate: 48_000,
@@ -1777,17 +1863,68 @@ mod opus_tests {
         };
 
         let g = gop_with(None, 3, Some(table.clone()));
-        decode_opus_gop_checked(&payload, &g, 0, &params).expect("consistent table decodes");
+        let exact =
+            decode_opus_gop_checked(&payload, &g, 0, &params).expect("consistent table decodes");
+        assert_eq!(exact.len(), SPAN * 2 * std::mem::size_of::<f32>());
 
-        table.gop_audio_samples = 4801;
+        // Declare one sample fewer than the span, keeping the packet count
+        // consistent so it is the SPAN that diverges, not the table's framing.
+        table.gop_audio_samples = (SPAN - 1) as u32;
+        assert_eq!(
+            GopOpusPackets::packets_for_samples(SPAN - 1),
+            table.packet_lens.len(),
+            "the off-by-one must not change the packet count"
+        );
+        let g = gop_with(None, 3, Some(table));
+        let fitted = decode_opus_gop_checked(&payload, &g, 0, &params)
+            .expect("an off-by-one table is absorbed, not rejected");
+
+        // The decisive property: a legacy off-by-one file decodes to PCM that
+        // is byte-identical to what a correct table produces. The recovered
+        // sample is real decoded audio, not padding — after the pre_skip drop
+        // the stream is `packets × 960 − pre_skip` = 5448 samples, past the
+        // 4804-sample span, so the content is simply there to be read.
+        assert_eq!(
+            fitted.len(),
+            SPAN * 2 * std::mem::size_of::<f32>(),
+            "output is sized by the R.8 span, not the declared count"
+        );
+        assert_eq!(
+            fitted, exact,
+            "an off-by-one table must decode identically to a correct one"
+        );
+        // And that recovered tail really is content, not silence.
+        let plane_end = |b: &[u8], c: usize| {
+            let at = ((c + 1) * SPAN - 1) * 4;
+            f32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        };
+        for c in 0..2 {
+            assert_ne!(plane_end(&fitted, c), 0.0, "channel {c} tail is silence");
+        }
+    }
+
+    #[test]
+    fn checked_decode_rejects_a_grossly_wrong_sample_count() {
+        // More than one 20 ms packet out: the table does not describe this GOP,
+        // and fitting would pad silence or discard real audio. That stays an
+        // error — the caller degrades to silence rather than mis-timing.
+        let framerate = zmbc_core::Framerate { num: 30, den: 1 };
+        let (payload, mut table) = encode_fixed_packets(4800);
+        let params = OpusGopParams {
+            channels: 2,
+            sample_rate: 48_000,
+            framerate,
+        };
+
+        table.gop_audio_samples = 4800 + 961;
         table.packet_lens = {
             let mut l = table.packet_lens.clone();
-            l.resize(GopOpusPackets::packets_for_samples(4801), 1);
+            l.resize(GopOpusPackets::packets_for_samples(4800 + 961), 1);
             l
         };
         let g = gop_with(None, 3, Some(table));
         let err = decode_opus_gop_checked(&payload, &g, 0, &params)
-            .expect_err("contradictory sample count must be rejected");
+            .expect_err("a gross sample count must be rejected");
         assert!(err.contains("R.8 expectation"), "got: {err}");
     }
 

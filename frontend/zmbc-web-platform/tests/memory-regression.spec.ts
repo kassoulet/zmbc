@@ -574,10 +574,9 @@ test.describe("concurrent studio + watch page memory", () => {
     await expect(studioPage.locator("#studio-status")).toContainText("Ready", {
       timeout: 30_000,
     });
-    // Wait for thumbnail frame label to show a rendered frame (not all-zeroes).
-    // The studio uses a canvas-based live preview, not <img> elements.
+    // Wait for the GOP label to leave its initial "GOP 0 / 0" placeholder.
     await expect(
-      studioPage.locator("#studio-thumb-frame-label"),
+      studioPage.locator("#studio-thumb-gop-label"),
     ).not.toContainText("0 / 0", { timeout: 30_000 });
 
     // ── Page 2: Watch page with audio-enabled .zmbc ──────────

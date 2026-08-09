@@ -574,8 +574,26 @@ Decoders MUST:
    single interleaved stream.
 2. Drop `pre_skip` samples **once** from the stream head — NOT per packet.
    Per-packet trimming misaligns everything after the first packet.
-3. Truncate (or zero-pad) to `gop_audio_samples`. No framerate math is
-   needed to size a GOP; the file states its length.
+3. Truncate (or zero-pad) to the GOP's **R.8 span** — the slot the playback
+   timeline schedules for it — not to `gop_audio_samples`.
+
+`gop_audio_samples` stays authoritative for *splitting*: the packet count is
+`ceil(gop_audio_samples / 960)`, so the table cannot be read without it. It is
+the output **length** that comes from the timeline, which makes "the boundary
+residual is zero" a structural property rather than a checked hope.
+
+**Tolerance for a divergent count.** A writer that sized a GOP relative to its
+own first frame instead of absolutely is off by at most one sample — for any
+reals `x, y`, `floor(x + y) − floor(x) ∈ {floor(y), floor(y) + 1}`, so the whole
+defect class is `±1`. Decoders MUST absorb a divergence of up to one 20 ms
+packet (960 samples) by fitting to the span, and MUST reject anything wider: past
+that the table does not describe the GOP, and fitting would pad seconds of
+silence or discard real audio. Fitting is lossless in practice — after the
+`pre_skip` drop the decoded stream is `packet_count × 960 − pre_skip` samples,
+past either count, so the recovered samples are real audio, not padding.
+
+`zmbc-encoder verify` reports a divergence as a `[WARN]` (never a `[FAIL]`):
+such a file plays correctly, it is merely stale.
 
 Per-frame audio boundaries are **not** recovered by the decoder. They are
 R.8 floor math (`floor((n+1)·R) − floor(n·R)` at the GOP's absolute start

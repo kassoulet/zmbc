@@ -42,6 +42,8 @@ is unchanged (historical record).
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-08-09 | — | **Opus GOPs are now sized from the R.8 span, not from `gop_audio_samples` — the "disagrees with the R.8 expectation" abort is gone.** Supersedes the 2026-08-08 entry below, which correctly identified the *file* as stale but left the *reaction* disproportionate: `decode_frame_block` (`zmbc-decoder-wasm/src/decoder.rs:828`) propagated the mismatch with `?`, discarding every **pixel** of a GOP that decoded perfectly over a one-sample (~21 µs) audio discrepancy — while the sibling `seek_and_replay` path already degraded to silence ("the video is still good") and the desktop player did not run the check at all, so the same file played on desktop and was fatal on web. New `zmbc_core::fit_gop_span` → `GopSpanFit { expected, declared, delta, verdict }` classifies the divergence (`Exact` / `Rounding` ≤1 / `Divergent` ≤960 / `Gross`), and `GopSpanFit::trim` sizes the output from the **timeline** (`want = expected`), so a GOP fills its scheduled slot **by construction** — `gop_audio_samples` stays authoritative for *splitting* only (the packet count derives from it). The fit is lossless: after the `pre_skip` drop the decoded stream is `packet_count × 960 − pre_skip` samples, past either count, so the recovered sample is real audio — a legacy off-by-one file now decodes **byte-identically** to a correct one (asserted). Both tolerance bounds are derived, not picked: `±1` because `floor(x+y) − floor(x) ∈ {floor(y), floor(y)+1}` bounds the entire relative-vs-absolute defect class at one sample (pinned over 3 framerates × 3 GOP lengths × 2000 start positions), and `960` = one 20 ms packet, which both keeps the seam under the A/V perceptibility floor and structurally bounds the silence padding (packet count is bounded by payload bytes, so a corrupt `frame_count`/framerate pair cannot demand an unbounded wasm buffer). Desktop parity matters *more* than web: `zmbc-player` concatenates GOPs into one sequential buffer (`frame_audio.extend`), so a per-GOP error **accumulated** (~21 ms per 1000 GOPs), whereas the browser re-anchors each GOP at an absolute `audioTimelineSeconds` position and cannot drift. Call site B now degrades to silence like C. `verify` gains a **diagnostic-only** §6.35 span audit — `[WARN]`, never `[FAIL]`, never folded into `audit_failed`, so exit status and the `bit-rot-free` line are unchanged (these files play correctly; re-encoding only clears the warning) — closing the gap where the invariant lived solely inside the wasm decoder with no CLI way to find affected files. Tests: 4 new `zmbc-core` unit tests incl. the tolerance-justification sweep; wasm `checked_decode_fits_an_off_by_one_table_to_the_r8_span` (byte-identical + non-silent tail) and `..._rejects_a_grossly_wrong_sample_count`; player `decode_raw_opus_fits_…`, `..._rejects_a_gross_span_mismatch` and `sequential_gop_concatenation_does_not_accumulate_span_error` (50 off-by-one GOPs tile the timeline exactly); 3 `verify` tests locking warn-without-failing + verbose-only detail. All suites green, fmt/clippy clean. **Still outstanding (ops, no code):** `backend/zmbc-encode-farm/config.yaml` points `zmbc_command` / `mkv_command` / `data_dir` / `incoming_dir` at `/mnt/data/…/zmbv/…`, a path that **no longer exists** — the 2026-08-08 remediation was never applied. |
+| 2026-08-09 | | **Thumbgrid resampling switched from nearest-neighbour to a shared Lanczos3 filter.** A single `zmbc-core/src/resample.rs::resample_lanczos3` (separable two-pass Lanczos3, per-pixel normalized weights so solid colours stay byte-exact and clamped edge taps don't darken borders) replaces the four duplicated `downscale_nn` / `stretch_to_cell` copies: `zmbc-inspect/src/render.rs`, `zmbc-encoder/src/thumbgrid.rs` (cells + 320×240 card poster), `zmbc-encoder/src/report/build.rs` (report thumbgrid), and `zmbc-worker-sheet/src/extract.rs` (Cloudflare Worker — the filter is pure Rust, wasm-safe). The browser generator (`thumbnail-grid.ts` in `zmbc-web-player-shared`) now Lanczos3-resamples each frame into its 160×120 cell with `putImageData` instead of NN canvas `drawImage`, via a TS port at `resample.ts` — so in-browser grids still pixel-match the server AVIF grids. NN dropped 3 of every 4 source pixels on a 4× shrink (moire, dropped scanline rows on fine detail); Lanczos averages instead. Preserved: full-bleed 4:3 stretch geometry (step edges land at the same row NN put them; the boundary tests were made Lanczos-aware rather than asserting the hard cut) and the 64-cell cap / grid dims (e2es green). Tests: 6 `zmbc-core` resample unit tests (solid down/up byte-exact, identity, zero-guards, 2px-stripe mid-grey no-aliasing, boundary position, alpha), updated `cell_stretch_*` / `card_poster_*` boundary assertions, worker-sheet + inspect + encoder suites green, 6 new TS `resample.test.ts` + updated grid tests (455 shared tests green), clippy/fmt clean. |
 | 2026-08-08 | §E.7 | **ffprobe `-count_frames` is now a first-class fallback for sources without a stored frame count — estimate-only ZIDX reservations become rare.** `VideoProbe::frame_count` was `None` for any input whose `stream=nb_frames` is absent or `N/A` (MPEG-TS, NUT, cues-less live captures), falling back to the duration×fps estimate with its +1-GOP margin — the one residual path that could still run the finalize tail compaction. `ffprobe_video` now fires a second ffprobe pass with `-count_frames` when `nb_frames` is missing: it decodes the video stream and reports the exact count as `stream=nb_read_frames` (a shared `parse_count_field` helper reads both keys; a stderr note `no stored frame count; counting via ffprobe -count_frames (decode pass)` marks when the fallback fires). Only sources where even that fails stay estimate-only. Verified empirically: MPEG-TS and NUT+FFV1(bgra) both probe `nb_frames=N/A` and recover the exact count via `-count_frames`. Tests: 2 unit tests on `parse_count_field` (positive / N/A / zero / absent) + e2e `count_frames_fallback_keeps_zidx_exact_for_sources_without_nb_frames` — a NUT+FFV1(bgra) fixture (a SUPPORTED pix_fmt whose container stores no frame count; `-count_frames` recovers exactly 50) encodes with the fallback note on stderr and NO "compacted" (4 GOPs, exact reservation). **Why only this path needs the fallback:** the desktop native path (ZMBV AVIs) and the WASM encoder derive the frame count from a structural scan of the exact bytes they encode — the header-only AVI chunk count / the pass-1 chunk scan, using the same skip rules as the encode pass — so the reservation is exact *by construction* for every input they accept (no metadata layer to go stale, no estimate state). Only the desktop ffmpeg path trusts a container/metadata signal (`stream=nb_frames`) because its decode is a streamed ffmpeg pipe with no up-front byte scan; containers that don't store a count (MPEG-TS, NUT, cues-less MKV/WebM) are the single trust boundary, which the `-count_frames` decode pass closes.
 | 2026-08-08 | §E.7 | **ZIDX reservation sized exactly from the known GOP layout — padding never mandatory, the tail compaction is now the rare fallback.** The encoder previously reserved the at-start ZIDX chunk at a per-FRAME worst case (one 5-byte entry per estimated frame, `Σ ceil(duration×fps) + 2`), so the reservation was ~interval× larger than the actual GOP count and `finalize` had to compact the whole file tail (an O(file-size) rewrite) on EVERY encode just to shed the padding gap. Since the GOP count is knowable in advance — each input contributes `ceil(frames_i / interval)` GOPs (interval-full seals + the per-input boundary flush + the trailing GOP) — the reservation is now exact: `VideoProbe` gains `frame_count: Option<u64>` (native ZMBV: the header-only chunk count, exact; ffprobe: `stream=nb_frames` when the container reports it), and `streaming::reserved_zidx_entries` sums `ceil(frames/interval)` per input with a +1-GOP margin only when the count is an estimate (no exact count). Exact counts reserve exactly, so the common path (native AVIs, AVI/MKV with `nb_frames`) writes the ZIDX in place with zero padding and no tail move; the `footer_tracker` compaction + the `index reservation exceeded` Err guard remain as the fallback for estimate-only inputs. Tests: 6 unit tests on `reserved_zidx_entries` (exact layout, concat sum, estimate margin, exact-wins-over-estimate, floor-at-1) + e2e `exact_frame_counts_never_trigger_zidx_tail_compaction` (40-frame AVI @ interval 15 → 3 GOPs, stderr contains no "compacted" when the fixture carries `nb_frames`). The WASM encoder (`zmbc-encoder-wasm`) was ALREADY exact — it counts `total_frames` in its first pass, so its reservation was always `4 + ceil(total/gop_size)×5` with no per-frame worst case; its ZIDX test now pins the exact-size/no-padding property (`chunk_len == 4 + 5×entry_count` + first GOP at the chunk end); a follow-up adds a DEFENSIVE INVARIANT at finalize — `check_gop_count_invariant` (`crates/zmbc-encoder-wasm`) fails the encode loudly if the sealed GOP count ever diverges from the reservation's entry count, derived from the reserved chunk bytes themselves (`(zidx_content_len − 4) / 5`, self-consistent even if the reservation formula changes), so a future drift between the pass-1 count and the GOP seal sites can't silently write a wrong-sized (zero-padded or truncated) index. Tests: 3 unit tests (match incl. gop_size 1; under-write and over-write fail loudly — the over-write case would otherwise panic the in-place index write). The DESKTOP encoder got the equivalent guard: `FooterIndexTracker` gains a `reservation_exact` flag (set by `reserve_index_at_start`, `true` when every input reported an exact frame count — `streaming.rs` derives it as `all(frame_count.is_some())`; `pack.rs` from-zmbc always passes `true`) and `finalize` errors with `index reservation invariant violated: wrote N GOP entries but reserved M for exact frame counts` when an exact reservation under-writes, placed after the pre-existing overflow guard so estimate-only inputs keep the legitimate compaction path and exact over-writes keep the actionable "re-encode with a smaller interval" hint. Tests: under-write fails loudly (reserve 3 exact, write 2) + a test pinning that exact over-write still hits the legacy overflow guard. The `--report` HTML now surfaces the residual estimate-only case: `footer_tracker::finalize` returns the compacted padding-byte count (0 = exact reservation), injected into `ReportContext::zidx_compaction_bytes`, and the report renders a legend note ("ZIDX seek index: reservation compacted by N padding byte(s)…") only when a tail move actually happened — exact-count inputs render nothing. Tests: report note renders only for `Some(n>0)` (None/Some(0) render nothing) + finalize gap assertion (35 bytes: 10 reserved entries vs 3 actual).
 | 2026-08-08 | — | **Opus decode "GOP audio sample count disagrees with the R.8 expectation" — diagnosed as stale-encoder ceiling math, not a current-code bug.** `check_gop_sample_count` (`zmbc-core/src/opus.rs`) rejects files whose §6.35 Opus packet table declares a `gop_audio_samples` that is not the R.8 floor-math span of the GOP's frames (the exact slot the player's Web Audio timeline schedules — a mismatch would misplace the audio at the GOP boundary). The web player's `245530 vs 245529 for frames 0..255` on a 49.8515-fps file is exactly the ceiling-vs-floor signature of a pre-`01572ba` (2026-08-06) encoder — the current encoder writes floor (`cumulative_samples`) on both sides of the timing closure, and that commit's breaking note already declared older Opus files unreadable. Verified: the formula provably yields 245,529; ~75 on-disk Opus files all delta=0 (zmbc19 re-encodes, farm outputs, catalog-sync media mirror); a live re-encode of `xtal_004.avi` with the current release binary is consistent across all 44 GOPs. The offending file (fr=49851488/1000000, frames 0..255 — matches the error exactly) was farm-encoded by a stale binary: the farm `config.yaml` still pointed at the pre-rename `zmbv` checkout (deleted since). The catalog-sync mirror is already re-encoded (`xtal_004.re.zmbc` / `hplus_003.re.zmbc`). Action if the error persists: re-encode the stale bucket (e.g. prod R2) with a current build + fix the farm config's dead `zmbv` path. No code changed. See knowledge.md audit-trail entry. |
@@ -145,9 +147,10 @@ is unchanged (historical record).
 
 ## §A — Active in-repo work
 
-**Status:** 4 active open + 1 deferred post-1.0
+**Status:** 3 active open + 1 deferred post-1.0
 . shipped 2026-07-31; closed 2026-07-31 (commit
-`4805dbd`); shipped 2026-08-04; shipped 2026-08-06.
+`4805dbd`); shipped 2026-08-04; shipped 2026-08-06; 
+shipped 2026-08-09.
 **Infra split (2026-08-01):** , , , , ,
 , , , , , moved to
 [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) —
@@ -924,9 +927,7 @@ pixel format), `zmbc-encoder-wasm` (ZMBV-in-AVI writer), `docs/DEPS.md`
 
 ### Better resampling for thumbgrid generation
 
-**Status:** [ ] open — Priority: Medium
-
-**Target milestone:** `0.4.0` (see [`VERSIONING.md`](../VERSIONING.md) §4).
+**Status:** [x] shipped 2026-08-09 — Priority: Medium. See Recently Landed.
 
 **Goal:** replace the **nearest-neighbour** downscale used when stretching
 each GOP keyframe into the fixed 4:3 thumbgrid cell (160×120) and card
@@ -934,40 +935,29 @@ poster (320×240) with a higher-quality resampler, so small thumbnails of
 detailed / high-motion content stop aliasing (moire, dropped scanline
 rows, shimmering) and look representative of the frame they sample.
 
-**Current state:** every generator downscales with nearest-neighbour —
-`zmbc-inspect/src/render.rs::downscale_nn` (and its `stretch_to_cell`
-alias), the mirror copies in `zmbc-encoder/src/thumbgrid.rs` and
-`zmbc-worker-sheet/src/extract.rs`, plus the browser-side scrubber
-generator in `zmbc-web-player-shared/src/thumbnail-grid.ts` (canvas
-`drawImage`). NN was a deliberate choice: it keeps palette / flat-colour
-demoscene content crisp and is trivially fast, but it samples only one
-source pixel per output pixel, so a 640×480 → 160×120 shrink (4×) ignores
-3 of every 4 pixels — invisible on solid fills, aliasing on fine detail.
+**What shipped:** a single shared **Lanczos3** resampler
+(`zmbc-core/src/resample.rs::resample_lanczos3`, separable two-pass,
+normalized weights) replaces all four duplicated `downscale_nn` copies —
+`zmbc-inspect/src/render.rs`, `zmbc-encoder/src/thumbgrid.rs`,
+`zmbc-encoder/src/report/build.rs`, `zmbc-worker-sheet/src/extract.rs` —
+plus the browser generator (`thumbnail-grid.ts` now Lanczos3-resamples
+into the cell via `putImageData` instead of NN canvas `drawImage`, via a
+TS port at `zmbc-web-player-shared/src/resample.ts`). Solid / flat-colour
+content stays byte-exact (normalized weights sum to 1), 2px-stripe
+fixtures average to mid-grey instead of dropping rows, and the 
+full-bleed 4:3 geometry is unchanged (step edges land at the same row NN
+put them).
 
-**Implementation sketch:**
-- A single shared **box/area filter** downscaler (exact area averaging,
-  no ringing, cheap) replacing the three duplicated `downscale_nn`
-  copies; bilinear / Lanczos are alternatives if box proves too soft.
-  The browser generator can keep canvas `drawImage` (browser bilinear)
-  or gain a 2× box pre-pass.
-- Preserve the full-bleed 4:3 stretch semantics — only the
-  sampling changes, never the cell geometry.
-- Lossless e2e fixtures stay byte-identical (fixtures are solid-colour
-  gradients where NN == box) or re-pin intentionally changed bytes.
-
-**Definition of done / tests:**
-- [ ] cell + card downscales use the new resampler in all three Rust
-  generators and the browser generator
-- [ ] unit tests: box vs NN on a striped / gradient fixture (no dropped
-  rows, no aliasing); existing `cell_stretch_*` / `card_poster_*`
-  aspect-boundary tests stay green
-- [ ] thumbgrid e2es green (grid dims + 64-cell cap unchanged)
-- [ ] visual spot-check on a real capture with fine detail
+**Tests:** `zmbc-core` resample unit tests (solid colour down/up,
+identity, zero-guards, no-aliasing-on-2px-stripes, boundary position,
+alpha); `cell_stretch_*` / `card_poster_*` updated to Lanczos-aware
+boundary assertions; TS `resample.test.ts` mirrors them; thumbgrid
+e2es green (grid dims + 64-cell cap unchanged).
 
 **Cross-references:** /(thumbgrid feature), (4:3 cell
-rule), `zmbc-inspect/src/render.rs`, `zmbc-encoder/src/thumbgrid.rs`,
-`zmbc-worker-sheet/src/extract.rs`,
-`zmbc-web-player-shared/src/thumbnail-grid.ts`.
+rule), `zmbc-core/src/resample.rs`, `zmbc-web-player-shared/src/resample.ts`,
+`zmbc-inspect/src/render.rs`, `zmbc-encoder/src/thumbgrid.rs`,
+`zmbc-worker-sheet/src/extract.rs`, `zmbc-web-player-shared/src/thumbnail-grid.ts`.
 
 ---
 

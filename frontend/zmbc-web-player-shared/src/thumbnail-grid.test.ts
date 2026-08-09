@@ -22,10 +22,10 @@ import type { Decoder, DecodedFrameAt } from "./decoder";
 // jsdom's canvas stub returns null from getContext('2d'), which breaks
 // generateThumbnailGrid at line 103 (ctx.fillStyle = "#000").
 // We install a mock CanvasRenderingContext2D on the prototype.
-// drawImage records its (dx, dy, dw, dh) args so tests can assert the
-// cell-stretch geometry.
+// putImageData records its (data, x, y) args so tests can assert the
+// cell-stretch geometry (each cell is a Lanczos3-resampled 160×120).
 
-const drawImageCalls: Array<[number, number, number, number]> = [];
+const putImageDataCalls: Array<{ data: ImageData; x: number; y: number }> = [];
 
 // jsdom does not define `ImageData` by default; the generator constructs
 // one per frame (`new ImageData(clamped, w, h)`). Provide a minimal stand-in
@@ -57,17 +57,10 @@ if (typeof HTMLCanvasElement !== "undefined") {
         fillRect(_x: number, _y: number, _w: number, _h: number) {
           // no-op — jsdom has no pixel buffer
         },
-        putImageData(_data: ImageData, _x: number, _y: number) {
-          // no-op — jsdom has no pixel buffer
-        },
-        drawImage(
-          _img: CanvasImageSource,
-          dx: number,
-          dy: number,
-          dw: number,
-          dh: number,
-        ) {
-          drawImageCalls.push([dx, dy, dw, dh]);
+        putImageData(data: ImageData, x: number, y: number) {
+          // Record the call — jsdom has no pixel buffer, but the args
+          // (resized cell dims + grid position) are what tests assert.
+          putImageDataCalls.push({ data, x, y });
         },
       };
       return mockCtx as unknown as CanvasRenderingContext2D;
@@ -335,21 +328,21 @@ describe("generateThumbnailGrid", () => {
     expect(result!.thumbCount).toBe(3);
   });
 
-  it("draws every frame stretched to fill the whole 160×120 cell", async () => {
-    drawImageCalls.length = 0;
+  it("resamples every frame to a full-bleed 160×120 cell", async () => {
+    putImageDataCalls.length = 0;
     // Non-4:3 source (640×240): the old contain-fit would letterbox it
     // (drawW=160, drawH=60, oy=30 → dy not a multiple of 120).
     const dec = mockDecoder(3, 640, 240);
     const result = await generateThumbnailGrid(dec);
     expect(result).not.toBeNull();
-    expect(drawImageCalls.length).toBe(3);
-    for (const [dx, dy, dw, dh] of drawImageCalls) {
-      // Full-bleed 4:3 cell, no letterbox offsets.
-      expect(dw).toBe(160);
-      expect(dh).toBe(120);
+    expect(putImageDataCalls.length).toBe(3);
+    for (const { data, x, y } of putImageDataCalls) {
+      // Full-bleed 4:3 cell (Lanczos3-resampled), no letterbox offsets.
+      expect(data.width).toBe(160);
+      expect(data.height).toBe(120);
       // Each cell starts at a grid position — not shifted by ox/oy.
-      expect(dx % 160).toBe(0);
-      expect(dy % 120).toBe(0);
+      expect(x % 160).toBe(0);
+      expect(y % 120).toBe(0);
     }
   });
 

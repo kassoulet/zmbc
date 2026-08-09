@@ -8,12 +8,14 @@
 //! - decompress only `[0..keyframe_decompressed]` of the video payload via
 //!   [`zmbc_core::decompress_prefix`] (no delta decoding);
 //! - decode exactly the keyframe (`n_minus_one = 0`);
-//! - nearest-neighbour downscale to the fixed cell size.
+//! - Lanczos3-resample to the fixed cell size (shared filter in
+//!   `zmbc-core`).
 
 use std::io::Cursor;
 
 use zmbc_core::{
-    decompress_prefix, ContainerBlock, GopStreamDecoder, SeekableZmbcReader, ZmbzDecoder,
+    decompress_prefix, resample_lanczos3, ContainerBlock, GopStreamDecoder, SeekableZmbcReader,
+    ZmbzDecoder,
 };
 
 /// Default grid columns (matches `zmbc-inspect thumbgrid`).
@@ -28,9 +30,9 @@ pub const DEFAULT_CELL_H: u32 = 120;
 pub struct ExtractOptions {
     /// Grid columns. Defaults to [`DEFAULT_COLS`].
     pub cols: u32,
-    /// Cell width after nearest-neighbour downscale. Defaults to [`DEFAULT_CELL_W`].
+    /// Cell width after Lanczos3 resample. Defaults to [`DEFAULT_CELL_W`].
     pub cell_w: u32,
-    /// Cell height after nearest-neighbour downscale. Defaults to [`DEFAULT_CELL_H`].
+    /// Cell height after Lanczos3 resample. Defaults to [`DEFAULT_CELL_H`].
     pub cell_h: u32,
     /// Maximum number of GOP keyframes to extract (0 = all). This bounds grid
     /// size + encode cost server-side on long captures; consumers can tell a
@@ -138,7 +140,7 @@ pub fn extract_keyframe_cells(
             .map_err(|e| format!("decode keyframe GOP #{gop_index}: {e}"))?
             .ok_or_else(|| format!("GOP #{gop_index}: empty keyframe"))?;
 
-        let rgba = downscale_nn(
+        let rgba = resample_lanczos3(
             &df.pixels,
             df.width as u32,
             df.height as u32,
@@ -177,31 +179,6 @@ pub fn extract_keyframe_cells(
         aspect_ratio: aspect_ratio(header.width, header.height),
         source: source_name.to_string(),
     })
-}
-
-/// Nearest-neighbour **downscale** an RGBA buffer to `out_w` × `out_h`.
-///
-/// Same implementation as `zmbc-inspect/src/render.rs::downscale_nn` — keeps
-/// palette / flat-colour demoscene content crisp and is trivially fast. Kept
-/// here so the Worker path does not need the `zmbc-inspect` binary crate.
-pub fn downscale_nn(rgba: &[u8], width: u32, height: u32, out_w: u32, out_h: u32) -> Vec<u8> {
-    if out_w == width && out_h == height {
-        return rgba.to_vec();
-    }
-    if out_w == 0 || out_h == 0 || width == 0 || height == 0 {
-        return Vec::new();
-    }
-    let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
-    for y in 0..out_h {
-        let src_y = (y * height) / out_h;
-        for x in 0..out_w {
-            let src_x = (x * width) / out_w;
-            let src_idx = (src_y * width + src_x) as usize * 4;
-            let dst_idx = (y * out_w + x) as usize * 4;
-            out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
-        }
-    }
-    out
 }
 
 /// `width / height` rounded to 4 decimal places, or 0.0 when `height == 0`.
@@ -363,16 +340,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn downscale_nn_matches_reference_shapes() {
+    fn resample_lanczos3_matches_reference_shapes() {
         // Identity when sizes match.
         let rgba = vec![0u8; 8 * 8 * 4];
-        let out = downscale_nn(&rgba, 8, 8, 8, 8);
+        let out = resample_lanczos3(&rgba, 8, 8, 8, 8);
         assert_eq!(out.len(), 8 * 8 * 4);
         // Half resolution.
-        let out = downscale_nn(&rgba, 8, 8, 4, 4);
+        let out = resample_lanczos3(&rgba, 8, 8, 4, 4);
         assert_eq!(out.len(), 4 * 4 * 4);
         // Zero-guard.
-        assert!(downscale_nn(&rgba, 8, 8, 0, 4).is_empty());
+        assert!(resample_lanczos3(&rgba, 8, 8, 0, 4).is_empty());
+        // Solid colour survives byte-exact (normalized Lanczos weights).
+        let solid: [u8; 4] = [10, 20, 30, 255];
+        let buf = (0..16 * 16).flat_map(|_| solid).collect::<Vec<_>>();
+        let out = resample_lanczos3(&buf, 16, 16, 32, 32);
+        assert!(out.chunks(4).all(|p| p == &solid[..]));
     }
 
     #[test]

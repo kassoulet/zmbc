@@ -13,8 +13,59 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ## [0.2.0] — Unreleased
 
+### Fixed
+
+- **A one-sample Opus table divergence no longer kills playback
+  (2026-08-09).** The web player aborted with `Decode error: Opus decode: GOP
+  audio sample count N disagrees with the R.8 expectation N±1 …` on files
+  written before `01572ba` — an encoder that sized a GOP **relative** to its own
+  first frame instead of absolutely. `decode_frame_block` propagated that with
+  `?`, throwing away every *pixel* of a GOP that had decoded perfectly over a
+  ~21 µs audio discrepancy, while the sibling seek path already degraded to
+  silence and the desktop player did not check at all. Both decoders now size a
+  GOP's PCM from its **R.8 span** rather than from `gop_audio_samples`
+  (`zmbc_core::fit_gop_span` / `GopSpanFit::trim`), so the GOP fills its
+  scheduled slot by construction; the divergence is absorbed losslessly (the
+  recovered sample is real decoded audio — after the `pre_skip` drop the stream
+  is `packets × 960 − pre_skip` long, past either count). A legacy off-by-one
+  file now decodes **byte-identically** to a correct one. Only a `Gross`
+  divergence — more than one 20 ms packet, where the table genuinely does not
+  describe the GOP — is still rejected, and the streaming path degrades to
+  silence rather than aborting the block. The `±1` tolerance is derived, not
+  chosen: `floor(x+y) − floor(x) ∈ {floor(y), floor(y)+1}` bounds the entire
+  defect class at one sample (pinned by a test over 3 framerates × 3 GOP lengths
+  × 2000 start positions). This matters most on desktop, which concatenates GOPs
+  into one sequential buffer — there a per-GOP error *accumulated* (~21 ms per
+  1000 GOPs) rather than being re-anchored per GOP as the browser does.
+
 ### Added
 
+- **`zmbc-encoder verify`: §6.35 Opus span audit (2026-08-09).** Per GOP,
+  `gop_audio_samples` is checked against the R.8 floor span at that GOP's
+  absolute start frame and reported as
+  `[WARN] Opus span audit: N of M GOP(s) …`, with `--verbose` naming each GOP,
+  its frame range, both counts, the signed delta and the verdict. Strictly
+  additive and **non-fatal** — it never contributes to the audit failure set, so
+  exit status and the `bit-rot-free` summary are unchanged: these files play
+  correctly, so re-encoding merely clears the warning. This closes the gap where
+  the invariant was enforced *only* inside the wasm decoder, with no way to find
+  affected files from the CLI.
+
+- **Thumbgrid resampling switched from nearest-neighbour to Lanczos3
+  (2026-08-09, ).** A shared `zmbc-core/src/resample.rs::resample_lanczos3`
+  (separable two-pass Lanczos3, per-pixel normalized weights — solid colours
+  stay byte-exact, clamped edge taps don't darken borders) replaces the four
+  duplicated `downscale_nn` / `stretch_to_cell` copies in `zmbc-inspect`,
+  `zmbc-encoder` (thumbgrid + report) and `zmbc-worker-sheet`. The browser
+  generator (`thumbnail-grid.ts`) now Lanczos3-resamples each frame into its
+  160×120 cell via `putImageData`, mirroring the filter in
+  `zmbc-web-player-shared/src/resample.ts` — in-browser grids still
+  pixel-match the server AVIF grids. NN dropped 3 of every 4 source pixels
+  on a 4× shrink (moire, dropped scanline rows on fine detail); Lanczos
+  averages instead. full-bleed 4:3 geometry and the 64-cell cap are
+  unchanged. Tests: 6 `zmbc-core` resample unit tests + TS `resample.test.ts`
+  mirrors, updated `cell_stretch_*` / `card_poster_*` boundary assertions,
+  all suites green.
 - **`--report` Per-GOP table: Zoom column (2026-08-07, ).** The
   HTML report's Per-GOP detail table (and the terminal per-GOP summary)
   now surfaces the ENCODE-TIME integer-zoom decisions: "2× (640×400 →

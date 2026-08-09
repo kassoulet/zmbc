@@ -287,39 +287,18 @@ fn decode_keyframe(
         .ok_or_else(|| format!("GOP #{gop_index}: empty keyframe"))
 }
 
-/// Nearest-neighbour **downscale** an RGBA buffer to `out_w` × `out_h`.
-///
-/// Nearest-neighbour keeps palette / flat-colour demoscene content crisp
-/// (matches the codebase's upscale choice) and is trivially fast.
-fn downscale_nn(rgba: &[u8], width: u32, height: u32, out_w: u32, out_h: u32) -> Vec<u8> {
-    if out_w == width && out_h == height {
-        return rgba.to_vec();
-    }
-    if out_w == 0 || out_h == 0 || width == 0 || height == 0 {
-        return Vec::new();
-    }
-    let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
-    for y in 0..out_h {
-        let src_y = (y * height) / out_h;
-        for x in 0..out_w {
-            let src_x = (x * width) / out_w;
-            let src_idx = (src_y * width + src_x) as usize * 4;
-            let dst_idx = (y * out_w + x) as usize * 4;
-            out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
-        }
-    }
-    out
-}
-
 /// Stretch a GOP keyframe into a grid cell.
 ///
 /// (4:3 card matching): every cell is the keyframe stretched to the
 /// fixed cell size (160×120 = 4:3), so cells always fill the browse-card
 /// box regardless of the source's aspect ratio. Non-4:3 content appears
 /// slightly stretched (the 4:3 display convention) and is never
-/// letterboxed. Mirrors `zmbc-inspect`'s `stretch_to_cell`.
+/// letterboxed. Mirrors `zmbc-inspect`'s `stretch_to_cell`. The shared
+/// Lanczos3 resampler replaces the old
+/// nearest-neighbour downscale: it averages instead of dropping source
+/// rows, so fine detail no longer aliases.
 fn stretch_to_cell(rgba: &[u8], width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u8> {
-    downscale_nn(rgba, width, height, cell_w, cell_h)
+    zmbc_core::resample_lanczos3(rgba, width, height, cell_w, cell_h)
 }
 
 /// Stretch a decoded frame into the fixed 4:3 card poster (320×240).
@@ -656,12 +635,15 @@ mod tests {
     }
 
     /// A frame wider than 4:3 is stretched to fill the whole cell — no
-    /// black bars top/bottom, content reaches every row.
+    /// black bars top/bottom, content reaches every row. The red/blue
+    /// boundary (src row 100) lands around dst row 60; Lanczos
+    /// smears it into a blend zone instead of a hard cut, and rows far
+    /// from the boundary stay pure.
     #[test]
     fn cell_stretch_fills_wider_than_4_3_frame() {
         // 320×200 (8:5): stretched 1.2× vertically into the 160×120 cell.
         // Top half (y<100) red, bottom half blue → the boundary lands at
-        // row 60 (src_y = y·200/120 → 100 at y = 60).
+        // row 60 (src_y ≈ y·200/120 → 100 at y ≈ 60).
         let mut frame = vec![0u8; 320 * 200 * 4];
         for y in 0..200 {
             let c: [u8; 4] = if y < 100 {
@@ -676,21 +658,47 @@ mod tests {
         let cell = stretch_to_cell(&frame, 320, 200, 160, 120);
         assert_eq!(cell.len(), 160 * 120 * 4);
         let px = |x: usize, y: usize| cell[(y * 160 + x) * 4..(y * 160 + x) * 4 + 3].to_vec();
-        // No bars: the top row is content (red), not black.
-        assert_eq!(px(80, 0), vec![255, 0, 0]);
-        assert_eq!(px(80, 59), vec![255, 0, 0]);
-        // The stretch mapping: the red/blue boundary lands exactly at row 60.
-        assert_eq!(px(80, 60), vec![0, 0, 255]);
-        assert_eq!(px(80, 119), vec![0, 0, 255]);
+        let red = |p: &[u8]| p[0] > 200 && p[2] < 100;
+        let blue = |p: &[u8]| p[2] > 200 && p[0] < 100;
+        // No bars: the top row is content (red), the bottom row content (blue).
+        assert!(red(&px(80, 0)), "top row must be red, got {:?}", px(80, 0));
+        assert!(
+            blue(&px(80, 119)),
+            "bottom row must be blue, got {:?}",
+            px(80, 119)
+        );
+        // The stretch mapping: pure halves either side of the boundary.
+        assert!(
+            red(&px(80, 40)),
+            "row 40 must still be red, got {:?}",
+            px(80, 40)
+        );
+        assert!(
+            blue(&px(80, 80)),
+            "row 80 must already be blue, got {:?}",
+            px(80, 80)
+        );
+        // Lanczos keeps the step edge at the same row NN put it (geometry
+        // preservation, ) — the anti-aliasing win shows on periodic
+        // content instead (covered in `zmbc-core` resample tests).
+        let first_blue = (0..120)
+            .find(|&y| blue(&px(80, y)))
+            .expect("bottom half must be blue");
+        assert!(
+            (56..=63).contains(&first_blue),
+            "boundary must land near row 60, got {first_blue}"
+        );
     }
 
     /// A frame taller than 4:3 is stretched to fill the whole cell — no
-    /// black bars left/right, content reaches every column.
+    /// black bars left/right, content reaches every column. The red/blue
+    /// boundary (src col 100) lands around dst col 80; Lanczos
+    /// smears it into a blend zone instead of a hard cut.
     #[test]
     fn cell_stretch_fills_taller_than_4_3_frame() {
         // 200×400 (1:2): stretched 0.8× horizontally into the 160×120 cell.
         // Left half (x<100) red, right half blue → the boundary lands at
-        // col 80 (src_x = x·200/160 → 100 at x = 80).
+        // col 80 (src_x ≈ x·200/160 → 100 at x = 80).
         let mut frame = vec![0u8; 200 * 400 * 4];
         for y in 0..400 {
             for x in 0..200 {
@@ -705,11 +713,38 @@ mod tests {
         let cell = stretch_to_cell(&frame, 200, 400, 160, 120);
         assert_eq!(cell.len(), 160 * 120 * 4);
         let px = |x: usize, y: usize| cell[(y * 160 + x) * 4..(y * 160 + x) * 4 + 3].to_vec();
-        // No bars: the left column is content (red), not black.
-        assert_eq!(px(0, 60), vec![255, 0, 0]);
-        assert_eq!(px(79, 60), vec![255, 0, 0]);
-        // The stretch mapping: the red/blue boundary lands exactly at col 80.
-        assert_eq!(px(80, 60), vec![0, 0, 255]);
-        assert_eq!(px(159, 60), vec![0, 0, 255]);
+        let red = |p: &[u8]| p[0] > 200 && p[2] < 100;
+        let blue = |p: &[u8]| p[2] > 200 && p[0] < 100;
+        // No bars: the left column is content (red), the right column content (blue).
+        assert!(
+            red(&px(0, 60)),
+            "left column must be red, got {:?}",
+            px(0, 60)
+        );
+        assert!(
+            blue(&px(159, 60)),
+            "right column must be blue, got {:?}",
+            px(159, 60)
+        );
+        // The stretch mapping: pure halves either side of the boundary.
+        assert!(
+            red(&px(40, 60)),
+            "col 40 must still be red, got {:?}",
+            px(40, 60)
+        );
+        assert!(
+            blue(&px(120, 60)),
+            "col 120 must already be blue, got {:?}",
+            px(120, 60)
+        );
+        // Lanczos keeps the step edge at the same column NN put it
+        // (geometry preservation, ).
+        let first_blue = (0..160)
+            .find(|&x| blue(&px(x, 60)))
+            .expect("right half must be blue");
+        assert!(
+            (76..=83).contains(&first_blue),
+            "boundary must land near col 80, got {first_blue}"
+        );
     }
 }

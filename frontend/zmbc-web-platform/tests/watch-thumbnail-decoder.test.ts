@@ -12,10 +12,9 @@
  * skipped forever).
  *
  * The studio + simple-player guards below cover the same bug class in the
- * other two views (preview-decode serialization, export-decode
- * serialization). This test statically scans all three views (no DOM /
- * WASM) and fails if anyone reintroduces a video-decode path into the
- * scrubber.
+ * other two views (cell-only preview, export-decode serialization). This
+ * test statically scans all three views (no DOM / WASM) and fails if
+ * anyone reintroduces a video-decode path into the scrubber.
  *
  * @vitest-environment node
  */
@@ -100,45 +99,35 @@ describe("watch scrubber uses the server thumbgrid (lint)", () => {
   });
 });
 
-describe("studio preview-decode serialization (lint)", () => {
+describe("studio thumbnail preview is cell-only (lint)", () => {
   const previewBody = methodBodyIn(
     studioSrc,
     "studio.ts",
-    /async function showPreviewGop\(gop: number\)/,
+    /function showPreviewGop\(gop: number\)/,
   );
   const cleanupBody = methodBodyIn(studioSrc, "studio.ts", /function cleanupDecoder\(\)/);
 
-  it("showPreviewGop chains every decode onto the module-level _previewDecodeChain", () => {
-    expect(
-      previewBody,
-      "preview decodes must be serialized through the shared promise chain",
-    ).toMatch(/_previewDecodeChain = _previewDecodeChain\.then\(async \(\) =>/);
-  });
-
-  it("showPreviewGop's decodeFrameAt call sits INSIDE the chain", () => {
-    // Ordering proves the decode is queued onto the chain, not fired directly.
-    const chainAt = previewBody.indexOf("_previewDecodeChain.then");
-    const decodeAt = previewBody.indexOf("decodeFrameAt(");
-    expect(chainAt, "chain assignment must precede the decode call").toBeGreaterThanOrEqual(0);
-    expect(decodeAt, "decodeFrameAt must be present in showPreviewGop").toBeGreaterThan(chainAt);
-  });
-
-  it("showPreviewGop swallows decode errors so a stale chained decode can't reject the chain", () => {
-    expect(previewBody, "decode errors must be caught inside the chain").toMatch(
-      /await decoder\.decodeFrameAt\(idx\);[\s\S]*?catch/,
+  it("showPreviewGop never decodes a video frame (cell crop only)", () => {
+    expect(previewBody, "preview must not decode video frames").not.toMatch(/decodeFrameAt\(/);
+    expect(previewBody, "preview must not read decoder pixels").not.toMatch(/result\.pixels/);
+    expect(previewBody, "preview must position the thumbgrid cell").toMatch(
+      /backgroundPosition/,
     );
   });
 
-  it("cleanupDecoder resets the chain before freeing the decoder", () => {
-    expect(cleanupBody, "cleanupDecoder must reset the preview chain").toMatch(
-      /_previewDecodeChain = Promise\.resolve\(\);/,
-    );
-    const resetAt = cleanupBody.indexOf("_previewDecodeChain = Promise.resolve()");
-    const freeAt = cleanupBody.indexOf("free?.()");
-    expect(
-      resetAt >= 0 && (freeAt < 0 || resetAt < freeAt),
-      "chain reset must happen before (or without) freeing the decoder",
-    ).toBe(true);
+  it("showPreviewGop no longer needs the streaming decoder / chain", () => {
+    expect(previewBody, "no decoder reference in the cell preview").not.toMatch(/decoder\./);
+    expect(previewBody, "no chained decode promise").not.toMatch(/_previewDecodeChain/);
+  });
+
+  it("studio template has a cell display, no frame canvas or scrubber", () => {
+    expect(studioSrc).toMatch(/id="studio-thumb-cell"/);
+    expect(studioSrc, "frame-decode canvas must be gone").not.toMatch(/id="studio-thumb-canvas"/);
+    expect(studioSrc, "GOP scrubber must be gone").not.toMatch(/id="studio-thumb-scrubber"/);
+  });
+
+  it("cleanupDecoder no longer resets a preview decode chain", () => {
+    expect(cleanupBody, "no chain reset in cleanup").not.toMatch(/_previewDecodeChain/);
   });
 });
 

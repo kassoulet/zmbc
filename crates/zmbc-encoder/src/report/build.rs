@@ -334,26 +334,10 @@ pub fn build_thumbgrid(zmbc_path: &Path) -> Result<Option<ReportThumbGrid>, Stri
     }))
 }
 
-/// Stretch a flat RGBA buffer to `(cell_w, cell_h)` with nearest-
-/// neighbour sampling (pixel-art safe), matching the browse-card grids.
+/// Stretch a flat RGBA buffer to `(cell_w, cell_h)` with the shared
+/// Lanczos3 resampler, matching the browse-card grids.
 fn stretch_to_cell(rgba: &[u8], width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u8> {
-    if cell_w == width && cell_h == height {
-        return rgba.to_vec();
-    }
-    if cell_w == 0 || cell_h == 0 || width == 0 || height == 0 {
-        return Vec::new();
-    }
-    let mut out = vec![0u8; cell_w as usize * cell_h as usize * 4];
-    for y in 0..cell_h {
-        let src_y = (y * height) / cell_h;
-        for x in 0..cell_w {
-            let src_x = (x * width) / cell_w;
-            let src_idx = (src_y * width + src_x) as usize * 4;
-            let dst_idx = (y * cell_w + x) as usize * 4;
-            out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
-        }
-    }
-    out
+    zmbc_core::resample_lanczos3(rgba, width, height, cell_w, cell_h)
 }
 
 /// Decode `capture_points` (pre-formatted caption + frame index)

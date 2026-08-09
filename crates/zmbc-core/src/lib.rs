@@ -28,6 +28,7 @@ pub mod header;
 pub mod metadata;
 pub mod opus;
 pub mod reader;
+pub mod resample;
 pub mod seekable;
 
 pub use chunk::{
@@ -60,10 +61,11 @@ pub use metadata::{
     TAG_THUMBNAIL, TAG_TITLE,
 };
 pub use opus::{
-    check_gop_sample_count, gop_frame_spans, gop_sample_span, opus_trim, split_opus_packets,
-    OpusTrim,
+    check_gop_sample_count, fit_gop_span, gop_frame_spans, gop_sample_span, opus_trim,
+    split_opus_packets, GopSpanFit, OpusTrim, SpanVerdict, SPAN_ROUNDING_TOLERANCE,
 };
 pub use reader::ZmbcReader;
+pub use resample::resample_lanczos3;
 pub use seekable::SeekableZmbcReader;
 
 // ── Backward-compat aliases ─────────────────────────────────────────────

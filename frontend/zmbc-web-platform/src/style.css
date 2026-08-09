@@ -3126,7 +3126,7 @@ html.colour-rainbow {
   gap: 6px;
 }
 
-/* ── Studio live preview canvas ──────────────────────────────────────── */
+/* ── Studio thumbnail preview (selected GOP's thumbgrid cell) ────────── */
 
 .studio-thumb-preview {
   display: flex;
@@ -3139,10 +3139,22 @@ html.colour-rainbow {
   overflow: hidden;
 }
 
-.studio-thumb-canvas {
-  display: block;
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
+/* The selected GOP's thumbgrid cell, cropped from the server thumbgrid
+   via inline background-size/position (set by studio.ts showPreviewGop).
+   Flex centering also centers the "Loading…" / "No thumbgrid" placeholders. */
+.studio-thumb-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  background-color: #000;
+  background-repeat: no-repeat;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+  padding: 16px;
+  box-sizing: border-box;
 }
 
 .studio-thumb-nav {
@@ -3153,19 +3165,12 @@ html.colour-rainbow {
   margin-bottom: 6px;
 }
 
-.studio-thumb-frame-label {
+.studio-thumb-gop-label {
   font-size: 12px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   min-width: 110px;
   text-align: center;
-}
-
-.studio-thumb-scrubber {
-  width: 100%;
-  accent-color: var(--accent);
-  cursor: pointer;
-  margin-bottom: 12px;
 }
 
 /* ── Thumbgrid strip picker (click a cell to pick its GOP) ──────────── */

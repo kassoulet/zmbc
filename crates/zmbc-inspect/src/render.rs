@@ -100,41 +100,20 @@ fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, St
     Ok(STANDARD.encode(&bytes))
 }
 
-/// Nearest-neighbour **downscale** an RGBA buffer to `out_w` × `out_h`.
-///
-/// thumbgrid cells: each GOP keyframe is downscaled to a fixed
-/// cell size before grid composition. Nearest-neighbour keeps palette /
-/// flat-colour demoscene content crisp (matches the codebase's
-/// [`upscale_nn`] choice) and is trivially fast.
-pub fn downscale_nn(rgba: &[u8], width: u32, height: u32, out_w: u32, out_h: u32) -> Vec<u8> {
-    if out_w == width && out_h == height {
-        return rgba.to_vec();
-    }
-    if out_w == 0 || out_h == 0 || width == 0 || height == 0 {
-        return Vec::new();
-    }
-    let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
-    for y in 0..out_h {
-        let src_y = (y * height) / out_h;
-        for x in 0..out_w {
-            let src_x = (x * width) / out_w;
-            let src_idx = (src_y * width + src_x) as usize * 4;
-            let dst_idx = (y * out_w + x) as usize * 4;
-            out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
-        }
-    }
-    out
-}
-
-/// Stretch a frame into a thumbnail grid cell.
+/// Stretch a frame into a thumbnail grid cell with the shared
+/// Lanczos3 resampler.
 ///
 /// Every cell is the frame stretched to the fixed cell size (default
 /// 160×120 = 4:3), so cells always fill the browse-card box regardless of
 /// the source's aspect ratio — non-4:3 content appears slightly stretched
-/// (the 4:3 display convention), never letterboxed. Mirrors
-/// `zmbc-encoder`'s `stretch_to_cell`.
+/// (the 4:3 display convention), never letterboxed. The shared filter
+/// replaces the old nearest-neighbour `downscale_nn`: it averages the
+/// source pixels a thumbnailed region covers (no dropped scanline rows,
+/// no moiré on fine detail) while normalized weights keep palette /
+/// flat-colour demoscene content byte-exact. Mirrors `zmbc-encoder`'s
+/// `stretch_to_cell`.
 pub fn stretch_to_cell(rgba: &[u8], width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u8> {
-    downscale_nn(rgba, width, height, cell_w, cell_h)
+    zmbc_core::resample_lanczos3(rgba, width, height, cell_w, cell_h)
 }
 
 #[cfg(test)]

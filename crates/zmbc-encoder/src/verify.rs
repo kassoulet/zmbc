@@ -160,6 +160,12 @@ pub(crate) fn run_verify_with_writer<W: Write>(
     let mut fr_mismatches: Vec<String> = Vec::new();
     let mut audio_mismatches: Vec<String> = Vec::new();
     let mut dim_mismatches: Vec<String> = Vec::new();
+    // §6.35 Opus span audit: DIAGNOSTIC ONLY, deliberately never folded into
+    // `audit_failed`. The decoders now fit a GOP's PCM to its R.8 span, so an
+    // off-by-one table (the relative-vs-absolute encoder defect) plays
+    // correctly — the file is not broken, only stale. This is how you find
+    // that stale bucket from the CLI instead of by playing every file.
+    let mut opus_span_mismatches: Vec<String> = Vec::new();
 
     // Time/audio block expectation from header flags.
     let expect_time_audio = header.flags.has_per_gop_time_audio_block();
@@ -226,6 +232,10 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 };
 
                 let k = g.frame_count;
+                // Captured BEFORE the increment: R.8 spans are computed at a
+                // GOP's absolute start frame, and `floor` is non-linear, so the
+                // position in the file is part of the answer.
+                let gop_start_frame = total_frames;
                 total_frames += k as u32;
                 let video_size = g.video.gop_video_payload.len();
                 let audio_size = g.audio.gop_audio_payload.len();
@@ -365,6 +375,33 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                         );
                     }
                 }
+
+                // §6.35 Opus span audit (diagnostic — see the accumulator).
+                // `gop_audio_samples` must be the R.8 floor span at this GOP's
+                // ABSOLUTE start frame, which is the slot a player schedules
+                // for it. An encoder that sized the GOP relative to its own
+                // first frame is off by one; anything wider is a different bug.
+                if let Some(op) = &g.opus_packets {
+                    let fit = zmbc_core::fit_gop_span(
+                        op,
+                        gop_start_frame as u64,
+                        k,
+                        header.framerate,
+                        header.audio_sample_rate,
+                    );
+                    if fit.verdict != zmbc_core::SpanVerdict::Exact {
+                        opus_span_mismatches.push(format!(
+                            "GOP #{block_idx} (frames {}..{}): gop_audio_samples={} vs \
+                             R.8 span {} ({:+}, {:?})",
+                            gop_start_frame,
+                            gop_start_frame + k as u32,
+                            fit.declared,
+                            fit.expected,
+                            fit.delta,
+                            fit.verdict,
+                        ));
+                    }
+                }
             }
             b"ZIDX" => {
                 // Read index content + verify CRC.
@@ -474,6 +511,25 @@ pub(crate) fn run_verify_with_writer<W: Write>(
         }
     }
 
+    // Diagnostic only. `[WARN]`, never `[FAIL]`, and deliberately NOT folded
+    // into `audit_failed`: the decoders fit these GOPs to their span, so the
+    // file plays correctly and must keep verifying clean. Re-encoding merely
+    // clears the warning.
+    if !opus_span_mismatches.is_empty() {
+        emit!(w, "");
+        emit!(
+            w,
+            "  [WARN] Opus span audit: {} of {total_blocks} GOP(s) declare a §6.35 sample \
+             count that is not the R.8 span (decoders fit to the span; re-encode to clear)",
+            opus_span_mismatches.len()
+        );
+        if verbose {
+            for m in &opus_span_mismatches {
+                emit!(w, "  -> {m}");
+            }
+        }
+    }
+
     emit!(w, "");
     if failed_blocks == 0 && !audit_failed {
         emit!(
@@ -503,5 +559,155 @@ pub(crate) fn run_verify_with_writer<W: Write>(
                 String::new()
             }
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zmbc_core::{
+        chunk::write_chunk, CompressionType, Framerate, GopAudioStream, GopBlock, GopOpusPackets,
+        GopTimeAudio, HeaderFlags, PixelFormat, ZmbzEncoder,
+    };
+
+    /// Build a one-GOP Opus `.zmbc` whose §6.35 table declares
+    /// `declared_samples` for a GOP whose R.8 span is something else.
+    ///
+    /// `verify` never decodes Opus (its audio check is "payload non-empty"),
+    /// so the payload bytes need only be present and consistent with the
+    /// table's packet count — it is the ARITHMETIC under audit here.
+    fn build_opus_zmbc(frame_count: u16, framerate: Framerate, declared_samples: u32) -> Vec<u8> {
+        let (width, height) = (16u16, 16u16);
+        let pixel_format = PixelFormat::Rgb565;
+        let compression = CompressionType::Zstd;
+
+        let header = zmbc_core::ZmbcHeader {
+            width,
+            height,
+            pixel_format,
+            compression,
+            audio_codec: zmbc_core::AudioCodec::Opus,
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            audio_bits_per_sample: 16,
+            framerate,
+            frame_count: frame_count as u32,
+            // PER_GOP_AUDIO is what makes the reader expect the §6.35
+            // time/audio block — and the Opus packet table is only parsed
+            // when that block declares Opus, so it is required here.
+            flags: HeaderFlags::EMPTY
+                .with_audio_payload_raw(true)
+                .with_per_gop_audio(true),
+            display_aspect_ratio: zmbc_core::PAR_SQUARE,
+            gop_count: 0,
+        };
+        let mut header_buf = Vec::new();
+        header.write(&mut header_buf).unwrap();
+        let header_content = header_buf[4..].to_vec();
+
+        let mut encoder = ZmbzEncoder::new(width, height, pixel_format, compression);
+        let frames: Vec<Vec<u8>> = (0..frame_count)
+            .map(|f| {
+                let c: u16 = (f << 5) | 0x1F;
+                c.to_le_bytes()
+                    .iter()
+                    .cycle()
+                    .take(width as usize * height as usize * 2)
+                    .copied()
+                    .collect()
+            })
+            .collect();
+        let slices: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
+        let video = encoder.encode_gop_atomic_video(&slices, None).unwrap();
+
+        // One byte per packet — enough to be non-empty and self-consistent.
+        let packet_count = GopOpusPackets::packets_for_samples(declared_samples as usize);
+        let audio = GopAudioStream {
+            gop_audio_compressed: packet_count as u32,
+            gop_audio_uncompressed: declared_samples * 2 * 2,
+            gop_audio_payload: vec![0xAA; packet_count],
+        };
+        let block = GopBlock::with_audio(frame_count, video, audio, width, height, 0xFF)
+            .with_time_audio(Some(GopTimeAudio {
+                gop_framerate_num: framerate.num,
+                gop_framerate_den: framerate.den,
+                gop_audio_codec: u8::from(zmbc_core::AudioCodec::Opus),
+                gop_audio_channels: 2,
+                gop_audio_sample_rate: 48_000,
+                gop_audio_bits_per_sample: 16,
+            }))
+            .with_opus_packets(Some(GopOpusPackets {
+                pre_skip: 312,
+                gop_audio_samples: declared_samples,
+                packet_lens: vec![1u16; packet_count],
+            }));
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).unwrap();
+
+        let mut buf = Vec::new();
+        write_chunk(&mut buf, b"ZMBC", &header_content).unwrap();
+        write_chunk(&mut buf, b"GOP\0", &block_bytes).unwrap();
+        buf
+    }
+
+    fn verify_to_string(bytes: &[u8], verbose: bool) -> (Result<(), String>, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "zmbc_verify_span_{}_{:p}",
+            std::process::id(),
+            bytes
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.zmbc");
+        std::fs::write(&path, bytes).unwrap();
+        let mut out: Vec<u8> = Vec::new();
+        let r = run_verify_with_writer(path.to_str().unwrap(), verbose, &mut out);
+        let _ = std::fs::remove_dir_all(&dir);
+        (r, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// 30 fps at 48 kHz = 1600 samples/frame, so 3 frames span exactly 4800.
+    const FR30: Framerate = Framerate { num: 30, den: 1 };
+
+    #[test]
+    fn exact_opus_span_produces_no_warning() {
+        let (r, out) = verify_to_string(&build_opus_zmbc(3, FR30, 4800), true);
+        assert!(r.is_ok(), "a consistent file must verify clean: {out}");
+        assert!(!out.contains("Opus span audit"), "got: {out}");
+        assert!(out.contains("bit-rot-free"), "got: {out}");
+    }
+
+    /// The whole point of the diagnostic: a stale off-by-one file is FOUND,
+    /// but still verifies clean — the decoders fit it to its span, so it
+    /// plays correctly and must not be reported as corrupt.
+    #[test]
+    fn off_by_one_opus_span_warns_without_failing() {
+        let (r, out) = verify_to_string(&build_opus_zmbc(3, FR30, 4801), true);
+        assert!(
+            r.is_ok(),
+            "an off-by-one span is a stale-encoder warning, not a failure: {out}"
+        );
+        assert!(out.contains("[WARN] Opus span audit"), "got: {out}");
+        assert!(
+            !out.contains("[FAIL]"),
+            "the span audit must never emit [FAIL]: {out}"
+        );
+        assert!(
+            out.contains("bit-rot-free"),
+            "the clean summary must survive the warning: {out}"
+        );
+        // --verbose names the offending GOP and the exact divergence.
+        assert!(out.contains("frames 0..3"), "got: {out}");
+        assert!(out.contains("4801"), "got: {out}");
+        assert!(out.contains("Rounding"), "got: {out}");
+    }
+
+    #[test]
+    fn span_audit_detail_is_verbose_only() {
+        let (_, quiet) = verify_to_string(&build_opus_zmbc(3, FR30, 4801), false);
+        assert!(quiet.contains("[WARN] Opus span audit"), "got: {quiet}");
+        assert!(
+            !quiet.contains("gop_audio_samples="),
+            "per-GOP detail belongs behind --verbose: {quiet}"
+        );
     }
 }
