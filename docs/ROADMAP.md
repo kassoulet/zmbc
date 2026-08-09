@@ -145,7 +145,7 @@ is unchanged (historical record).
 
 ## §A — Active in-repo work
 
-**Status:** 3 active open + 1 deferred post-1.0
+**Status:** 4 active open + 1 deferred post-1.0
 . shipped 2026-07-31; closed 2026-07-31 (commit
 `4805dbd`); shipped 2026-08-04; shipped 2026-08-06.
 **Infra split (2026-08-01):** , , , , ,
@@ -922,6 +922,53 @@ bypass), `streaming.rs::run_encode_from_video`, /(per-GOP
 pixel format), `zmbc-encoder-wasm` (ZMBV-in-AVI writer), `docs/DEPS.md`
 (ffmpeg currently a hard runtime dependency).
 
+### Better resampling for thumbgrid generation
+
+**Status:** [ ] open — Priority: Medium
+
+**Target milestone:** `0.4.0` (see [`VERSIONING.md`](../VERSIONING.md) §4).
+
+**Goal:** replace the **nearest-neighbour** downscale used when stretching
+each GOP keyframe into the fixed 4:3 thumbgrid cell (160×120) and card
+poster (320×240) with a higher-quality resampler, so small thumbnails of
+detailed / high-motion content stop aliasing (moire, dropped scanline
+rows, shimmering) and look representative of the frame they sample.
+
+**Current state:** every generator downscales with nearest-neighbour —
+`zmbc-inspect/src/render.rs::downscale_nn` (and its `stretch_to_cell`
+alias), the mirror copies in `zmbc-encoder/src/thumbgrid.rs` and
+`zmbc-worker-sheet/src/extract.rs`, plus the browser-side scrubber
+generator in `zmbc-web-player-shared/src/thumbnail-grid.ts` (canvas
+`drawImage`). NN was a deliberate choice: it keeps palette / flat-colour
+demoscene content crisp and is trivially fast, but it samples only one
+source pixel per output pixel, so a 640×480 → 160×120 shrink (4×) ignores
+3 of every 4 pixels — invisible on solid fills, aliasing on fine detail.
+
+**Implementation sketch:**
+- A single shared **box/area filter** downscaler (exact area averaging,
+  no ringing, cheap) replacing the three duplicated `downscale_nn`
+  copies; bilinear / Lanczos are alternatives if box proves too soft.
+  The browser generator can keep canvas `drawImage` (browser bilinear)
+  or gain a 2× box pre-pass.
+- Preserve the full-bleed 4:3 stretch semantics — only the
+  sampling changes, never the cell geometry.
+- Lossless e2e fixtures stay byte-identical (fixtures are solid-colour
+  gradients where NN == box) or re-pin intentionally changed bytes.
+
+**Definition of done / tests:**
+- [ ] cell + card downscales use the new resampler in all three Rust
+  generators and the browser generator
+- [ ] unit tests: box vs NN on a striped / gradient fixture (no dropped
+  rows, no aliasing); existing `cell_stretch_*` / `card_poster_*`
+  aspect-boundary tests stay green
+- [ ] thumbgrid e2es green (grid dims + 64-cell cap unchanged)
+- [ ] visual spot-check on a real capture with fine detail
+
+**Cross-references:** /(thumbgrid feature), (4:3 cell
+rule), `zmbc-inspect/src/render.rs`, `zmbc-encoder/src/thumbgrid.rs`,
+`zmbc-worker-sheet/src/extract.rs`,
+`zmbc-web-player-shared/src/thumbnail-grid.ts`.
+
 ---
 
 ##    §C — Cosmetic / nice-to-have
@@ -992,7 +1039,7 @@ format is shared (`DocumentMetadata` null-separated name=value block appended af
 Re-evaluate once a sentence is taken on whether the UX gain is worth the
 schema cost; if not, both items drop together.
 
-### §C.4 S3 media key prefix — `{platform}/{compo}/{name}` — **moved to infra (2026-08-01)**
+### §C.4 S3 media key prefix + duplicate-name handling — `{pouet}/{platform}/{type}/{group}/{title}` | `{user}/{title}` — **moved to infra (2026-08-01)**
 
 **Status:** [→] moved — infra work, tracked in [`../../lowres-platform/ROADMAP.md`](../../lowres-platform/ROADMAP.md) (§C.4) and [`../../lowres-platform/KANBAN.md`](../../lowres-platform/KANBAN.md).
 
