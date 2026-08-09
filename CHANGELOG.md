@@ -51,6 +51,19 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   the invariant was enforced *only* inside the wasm decoder, with no way to find
   affected files from the CLI.
 
+- **Permanent cross-language Rust/TS byte-parity fixtures for the
+  thumbgrid resampler (2026-08-09, ).** `zmbc-core/tests/resample_parity.rs`
+  + `zmbc-web-player-shared/src/resample-parity.test.ts` build identical
+  deterministic LCG inputs and compare against committed Rust-derived
+  goldens (`zmbc-core/tests/golden/resample-parity/`), so a future
+  `powf`/`Math.pow` (libm/V8) divergence can't silently break the
+  bit-identical browser/server grid claim. The Rust side runs in
+  `cargo test --workspace` (CI); the TS side runs with the shared vitest
+  suite. Regenerate goldens with `RESAMPLE_PARITY_WRITE=1 cargo test -p
+  zmbc-core --test resample_parity` after an intentional two-sided
+  change. Mutation-verified: breaking either side's transfer exponent
+  fails that side's suite.
+
 - **Thumbgrid resampling switched from nearest-neighbour to bilinear
   (2026-08-09, ).** A shared `zmbc-core/src/resample.rs::resample_bilinear`
   (separable two-pass bilinear, per-pixel normalized weights — solid colours

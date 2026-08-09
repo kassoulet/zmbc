@@ -32,9 +32,13 @@
  * linear space, and re-encoded to sRGB before returning — matching the
  * Rust kernel. Alpha is linear and is never transfer-mapped. The
  * transfer functions use `Math.pow` (this file) / `powf` (Rust), which
- * agree to within 1 ULP but are not bit-identical implementations; the
- * rounded u8 output has been verified to match on real captures and
- * worst-case synthetic patterns.
+ *  agree to within 1 ULP but are not bit-identical implementations; the
+ *  rounded u8 output is kept byte-identical by the cross-language parity
+ *  fixtures (`src/resample-parity.test.ts` + `zmbc-core/tests/resample_parity.rs`,
+ *  goldens in `zmbc-core/tests/golden/resample-parity/`), and the
+ *  in-browser generator's gamma behavior is pinned end-to-end in
+ *  `thumbnail-grid.test.ts` (stripes/checker → ~188, solid byte-exact,
+ *  alpha linear).
  */
 
 interface Taps {

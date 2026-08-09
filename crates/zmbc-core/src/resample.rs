@@ -47,7 +47,13 @@
 //! functions use `powf` (Rust) / `Math.pow` (TS), which agree to within
 //! 1 ULP but are not bit-identical implementations; the rounded u8
 //! output has been verified to match on real captures and worst-case
-//! synthetic patterns (dense noise, stripes, gradients).
+//! synthetic patterns (dense noise, stripes, gradients) and is now kept
+//! enforced by the cross-language parity fixtures: `tests/resample_parity.rs`
+//! + `zmbc-web-player-shared/src/resample-parity.test.ts` build identical
+//! deterministic LCG inputs and compare against committed goldens in
+//! `tests/golden/resample-parity/` — regenerate with
+//! `RESAMPLE_PARITY_WRITE=1 cargo test -p zmbc-core --test resample_parity`
+//! when the kernel changes intentionally (both sides).
 //!
 //! Cost: the re-encode pass runs one `powf` per output channel (≈3.7M
 //! `powf` for a full 64-cell grid, ~0.3–0.7 s) — acceptable for

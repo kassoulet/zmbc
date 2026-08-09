@@ -130,6 +130,68 @@ function mockDecoder(
   } as unknown as Decoder;
 }
 
+// ── Pixel builders for the gamma-correct cell-resampling tests ──────────
+// These mirror the Rust `resample` tests (`no_aliasing_on_2px_stripes`, …)
+// and the cross-language parity fixtures: a 50% black/white mix must
+// average to the LINEAR-LIGHT mid-point ≈188, never the gamma-space 128.
+
+/** 2px black / 2px white horizontal stripes (RGBA, alpha 255). */
+function makeStripePixels(width: number, height: number): Uint8Array {
+  const buf = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const c = y % 4 < 2 ? 0 : 255;
+    for (let x = 0; x < width; x++) buf.set([c, c, c, 255], (y * width + x) * 4);
+  }
+  return buf;
+}
+
+/** 2px black / 2px white checkerboard (RGBA, alpha 255). */
+function makeCheckerPixels(width: number, height: number): Uint8Array {
+  const buf = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const on = (y % 4 >= 2) !== (x % 4 >= 2);
+      const c = on ? 255 : 0;
+      buf.set([c, c, c, 255], (y * width + x) * 4);
+    }
+  }
+  return buf;
+}
+
+/** Solid RGBA colour. */
+function makeSolidPixels(
+  width: number,
+  height: number,
+  c: [number, number, number, number],
+): Uint8Array {
+  const buf = new Uint8Array(width * height * 4);
+  for (let i = 0; i < width * height; i++) buf.set(c, i * 4);
+  return buf;
+}
+
+/** Mock decoder whose frames are all built by `pixelsFn` (per-frame
+ *  identical, so a 1-frame grid is enough to inspect a resampled cell). */
+function mockDecoderWithPixels(
+  frameCount: number,
+  frameW: number,
+  frameH: number,
+  pixelsFn: (w: number, h: number) => Uint8Array,
+): Decoder {
+  return {
+    frameCount,
+    decodeFrameAt: vi.fn(async () => ({
+      pixels: pixelsFn(frameW, frameH),
+      width: frameW,
+      height: frameH,
+      audio: null,
+      audioPcm: false,
+      audioSampleRate: 0,
+      audioChannels: 0,
+      audioStartFrame: 0,
+    })),
+  } as unknown as Decoder;
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // getGridCell
 // ═══════════════════════════════════════════════════════════════════════
@@ -343,6 +405,95 @@ describe("generateThumbnailGrid", () => {
       // Each cell starts at a grid position — not shifted by ox/oy.
       expect(x % 160).toBe(0);
       expect(y % 120).toBe(0);
+    }
+  });
+
+  // ── Gamma-correct (linear-light) cell resampling ──────────────────────
+  // The bilinear kernel blends in linear light (IEC 61966-2-1): a 50%
+  // black/white mix must average to ≈188, never the gamma-space 128.
+  // These pin that behavior through the REAL generator path (decode →
+  // cell-stretch resample → putImageData), not a direct kernel call.
+
+  it("resamples a 50% stripe mix to the linear-light mid-point ≈188", async () => {
+    putImageDataCalls.length = 0;
+    // 640×480 → 160×120 is the 4:1 case where the taps straddle the 2px
+    // stripe boundaries (exactly the Rust `no_aliasing_on_2px_stripes`
+    // fixture); at 320×240 the 2:1 taps land in-phase on the stripes and
+    // sample pure black/white instead. The 4:1 case is what server
+    // grids see (640×480 captures → 160×120 cells).
+    const dec = mockDecoderWithPixels(1, 640, 480, makeStripePixels);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    expect(putImageDataCalls.length).toBe(1);
+    const cell = putImageDataCalls[0].data.data; // 160×120 RGBA
+    const vals: number[] = [];
+    for (let i = 0; i < cell.length; i += 4) vals.push(cell[i]);
+    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+    // Linear-light average of black/white ≈ 188 (gamma-space would be 128).
+    expect(mean).toBeGreaterThan(175);
+    expect(mean).toBeLessThan(200);
+    // Every output pixel is the (near-)uniform blend, not a 0/255 pick.
+    const max = Math.max(...vals);
+    const min = Math.min(...vals);
+    expect(max - min).toBeLessThan(8);
+  });
+
+  it("resamples a 50% checkerboard mix to ≈188 (dithering case)", async () => {
+    putImageDataCalls.length = 0;
+    const dec = mockDecoderWithPixels(1, 640, 480, makeCheckerPixels);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    const cell = putImageDataCalls[0].data.data;
+    const vals: number[] = [];
+    for (let i = 0; i < cell.length; i += 4) vals.push(cell[i]);
+    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+    expect(mean).toBeGreaterThan(175);
+    expect(mean).toBeLessThan(200);
+    const max = Math.max(...vals);
+    const min = Math.min(...vals);
+    expect(max - min).toBeLessThan(8);
+  });
+
+  it("keeps solid colours byte-exact through the generator (sRGB round-trip)", async () => {
+    putImageDataCalls.length = 0;
+    const dec = mockDecoderWithPixels(
+      1,
+      640,
+      480,
+      (w, h) => makeSolidPixels(w, h, [200, 90, 30, 255]),
+    );
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    const cell = putImageDataCalls[0].data.data;
+    // Solid fills survive the transfer round-trip exactly.
+    expect(cell[0]).toBe(200);
+    expect(cell[1]).toBe(90);
+    expect(cell[2]).toBe(30);
+    expect(cell[3]).toBe(255); // alpha untouched (never transfer-mapped)
+  });
+
+  it("alpha is blended linearly (never transfer-mapped) — 50% mix → ~127", async () => {
+    putImageDataCalls.length = 0;
+    // Half the stripes are fully transparent black; the rest opaque white.
+    const pixelsFn = (w: number, h: number) => {
+      const buf = new Uint8Array(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        const opaque = y % 4 >= 2;
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          buf.set([0, 0, 0, opaque ? 255 : 0], i);
+        }
+      }
+      return buf;
+    };
+    const dec = mockDecoderWithPixels(1, 640, 480, pixelsFn);
+    const result = await generateThumbnailGrid(dec);
+    expect(result).not.toBeNull();
+    const cell = putImageDataCalls[0].data.data;
+    for (let i = 3; i < cell.length; i += 4) {
+      // Alpha is blended linearly: 50% of 255 → ~128 (average of 255/0).
+      expect(cell[i]).toBeGreaterThan(120);
+      expect(cell[i]).toBeLessThan(135);
     }
   });
 
