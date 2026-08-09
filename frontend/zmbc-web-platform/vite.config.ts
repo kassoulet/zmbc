@@ -107,6 +107,45 @@ export const versionNotes = ${JSON.stringify(versionNotes)};
   };
 }
 
+// ── Dev-only: mirror the production runtime-injection contract ─────────
+// Vite ≥8 does NOT apply `define` to the dev client environment
+// (vite:define's transform skips `consumer === "client"`), so the
+// `__ZMBC_*__` identifiers below stay literal in dev and media-base.ts
+// falls through to `window.ZMBC_*`. That mirrors the production contract
+// exactly — runtime injection (a `<script>` block / config.js at serve
+// time) checked FIRST by the accessors — so emit those window globals
+// from the env vars present when the dev server starts. Only vars that
+// are actually set are injected (ZMBC_MEDIA_BASE_URL stays unset in dev:
+// media is same-origin through the proxy below).
+function devWindowInjection(): Plugin {
+  const assigns: string[] = [];
+  for (const key of [
+    "ZMBC_S3_UPLOAD_URL",
+    "ZMBC_MEDIA_BASE_URL",
+    "ZMBC_CDN_BASE_URL",
+  ] as const) {
+    const value = process.env[key];
+    if (value) assigns.push(`window.${key} = ${JSON.stringify(value)};`);
+  }
+  if (assigns.length === 0) return { name: "zmbc-dev-config" };
+  return {
+    name: "zmbc-dev-config",
+    apply: "serve",
+    transformIndexHtml: {
+      order: "pre",
+      handler() {
+        return [
+          {
+            tag: "script",
+            children: assigns.join("\n"),
+            injectTo: "head-prepend",
+          },
+        ];
+      },
+    },
+  };
+}
+
 export default defineConfig({
   define: {
     "import.meta.env.VITE_SITE_TITLE":
@@ -119,6 +158,9 @@ export default defineConfig({
     // `<script>` block or config.js at serve time) a silent no-op. The
     // accessors in media-base.ts check `window.*` first, then fall back to
     // these.
+    //
+    // NOTE: vite ≥8 does not apply `define` to the dev client — see
+    // devWindowInjection() above for the dev equivalent.
     //
     // ZMBC_MEDIA_BASE_URL is the base for reading media. Empty = same-origin
     // (reverse proxy, or the dev-server proxy configured below). Set it when
@@ -164,7 +206,7 @@ export default defineConfig({
     __ZMBC_LANDING__:
       JSON.stringify(process.env.ZMBC_LANDING || ""),
   },
-  plugins: [versionsPlugin()],
+  plugins: [versionsPlugin(), devWindowInjection()],
   base: "./",
   build: {
     target: "es2022",
