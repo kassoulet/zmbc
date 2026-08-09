@@ -19,7 +19,8 @@
     "./pouet": "./src/pouet.ts",
     "./user-preferences": "./src/user-preferences.ts",
     "./gop-stats": "./src/gop-stats.ts",
-    "./meta-stamp": "./src/meta-stamp.ts"
+    "./meta-stamp": "./src/meta-stamp.ts",
+    "./fetch-trace": "./src/fetch-trace.ts"
   },
   "dependencies": {
     "zmbc-decoder-wasm": "file:../zmbc-web-platform/pkg"

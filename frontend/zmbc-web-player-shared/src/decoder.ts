@@ -1,6 +1,7 @@
 /// <reference path="./zmbc-decoder-wasm-shim.d.ts" />
 
 import { bppFromPixelFormat } from "./format-helpers";
+import { traceFetch, traceReset, traceSummary } from "./fetch-trace";
 
 /**
  * Wasm decoder wrapper — loads .zmbc and decodes frames via stateful API.
@@ -379,7 +380,7 @@ export function classifyInnerChunkFlag(flagByte: number): InnerChunkFlagInfo {
  * Fetches a byte range from a URL via `Range` header.
  * Returns the response body as a `Uint8Array`.
  */
-async function fetchRange(url: string, start: number, end?: number): Promise<Uint8Array> {
+async function fetchRange(url: string, start: number, end?: number, kind = "video-range"): Promise<Uint8Array> {
   const headers: Record<string, string> = {};
   if (end !== undefined) {
     headers["Range"] = `bytes=${start}-${end}`;
@@ -388,9 +389,18 @@ async function fetchRange(url: string, start: number, end?: number): Promise<Uin
   }
   const resp = await fetch(url, { headers });
   if (!resp.ok && resp.status !== 206) {
+    traceFetch({
+      kind,
+      url,
+      rangeStart: start,
+      rangeEnd: end,
+      status: resp.status,
+      error: `HTTP ${resp.status}`,
+    });
     throw new Error(`Range request failed: HTTP ${resp.status}`);
   }
   const buf = new Uint8Array(await resp.arrayBuffer());
+  traceFetch({ kind, url, rangeStart: start, rangeEnd: end, bytes: buf.length, status: resp.status });
   // Defensive: a compliant server answers a bounded Range request with
   // HTTP 206 and exactly the requested byte count. HTTP 200 means the
   // server ignored the Range header and sent the WHOLE file — accepting
@@ -405,6 +415,15 @@ async function fetchRange(url: string, start: number, end?: number): Promise<Uin
   // total file size, so a 200 full-body on those would still slip through
   // — acceptable, since they only run behind the `supportsRange` gate.
   if (resp.status !== 206 && end !== undefined && buf.length > end - start + 1) {
+    traceFetch({
+      kind,
+      url,
+      rangeStart: start,
+      rangeEnd: end,
+      bytes: buf.length,
+      status: resp.status,
+      error: "server ignored the Range header (full-body 200)",
+    });
     throw new Error(
       `Range request failed: server ignored the Range header ` +
       `(HTTP ${resp.status}, got ${buf.length}B for ${end - start + 1}B)`,
@@ -482,6 +501,14 @@ export class ZmbcRemoteFile {
         throw new Error(`Range request failed: HTTP ${resp.status}`);
       }
       initial = new Uint8Array(await resp.arrayBuffer());
+      traceFetch({
+        kind: "initial",
+        url,
+        rangeStart: 0,
+        rangeEnd: MIN_BATCH_FETCH_SIZE - 1,
+        bytes: initial.length,
+        status: resp.status,
+      });
       // Same defensive guard as fetchRange: a 200 means the server ignored
       // the Range header and sent the whole file — refusing keeps every
       // block slice computed from this buffer aligned. A file smaller than
@@ -500,6 +527,13 @@ export class ZmbcRemoteFile {
     } catch {
       // Server does not support Range requests — streaming is not possible.
       // The caller (Decoder.loadStreaming) checks supportsRange and throws.
+      traceFetch({
+        kind: "initial",
+        url,
+        rangeStart: 0,
+        rangeEnd: MIN_BATCH_FETCH_SIZE - 1,
+        error: "Range unsupported (streaming unavailable)",
+      });
       rf.supportsRange = false;
       return rf;
     }
@@ -528,6 +562,7 @@ export class ZmbcRemoteFile {
       const resp = await fetch(this.url, {
         headers: { Range: "bytes=0-0" },
       });
+      traceFetch({ kind: "probe", url: this.url, rangeStart: 0, rangeEnd: 0, status: resp.status });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const cr = resp.headers.get("Content-Range");
       if (cr) {
@@ -536,6 +571,7 @@ export class ZmbcRemoteFile {
       }
       // Fallback: full file fetch to get Content-Length.
       const resp2 = await fetch(this.url, { method: "HEAD" });
+      traceFetch({ kind: "head", url: this.url, status: resp2.status });
       const cl = resp2.headers.get("Content-Length");
       if (cl) return parseInt(cl, 10);
     } catch {
@@ -707,6 +743,7 @@ export class ZmbcRemoteFile {
         this.url,
         FIRST_GOP_OFFSET,
         FIRST_GOP_OFFSET + CHUNK_HEADER_SIZE - 1,
+        "index",
       ).catch(() => null);
     }
     if (!hdr || hdr.length < CHUNK_HEADER_SIZE) return;
@@ -719,6 +756,7 @@ export class ZmbcRemoteFile {
         this.url,
         contentStart,
         contentStart + chunkLen - 1,
+        "index",
       ).catch(() => null);
     }
     if (!content || content.length < chunkLen) return;
@@ -816,6 +854,14 @@ export class ZmbcRemoteFile {
       const cached = this._chunkCache.get(chunkStart);
       if (cached) {
         this._touchChunk(chunkStart);
+        traceFetch({
+          kind: "video-cache",
+          url: this.url,
+          rangeStart: chunkStart,
+          rangeEnd: chunkStart + cached.length - 1,
+          bytes: cached.length,
+          fromCache: true,
+        });
         parts.push({ start: chunkStart, data: cached });
         continue;
       }
@@ -1213,6 +1259,8 @@ export class Decoder {
     this._backgroundDecodePromise = null;
     this._backgroundDecodeLease = null;
     this._onAudioReady = null;
+    // Close the trace session: one SUMMARY line per viewed video.
+    traceSummary();
   }
 
   /**
@@ -1271,9 +1319,13 @@ export class Decoder {
   /** Load a .zmbc from a URL (full-file fetch). */
   async load(url: string): Promise<HeaderInfo> {
     await this.initWasm();
+    // Fresh trace session for the full-file path too, so the free()
+    // summary never inherits a previous session's counters.
+    traceReset(url);
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     this.buffer = await resp.arrayBuffer();
+    traceFetch({ kind: "full", url, bytes: this.buffer.byteLength, status: resp.status });
     return this.loadFromArrayBuffer(this.buffer);
   }
 
@@ -1303,6 +1355,10 @@ export class Decoder {
     this._bgDecodesSkipped = 0;
     this._audioOnlyDecodes = 0;
     this._totalDecodedBlocks = 0;
+
+    // New trace session per load: the summary printed at free() reflects
+    // this video only, and the running totals restart from zero.
+    traceReset(url);
 
     this.remote = await ZmbcRemoteFile.open(url);
 

@@ -35,6 +35,7 @@
  */
 
 import { TIMEOUT_CATALOG } from "zmbc-web-player-shared/timeouts";
+import { traceFetch } from "zmbc-web-player-shared/fetch-trace";
 import { mediaBase } from "./media-base";
 
 /** Current manifest wire version. */
@@ -255,6 +256,7 @@ export async function loadManifest(url?: string): Promise<Manifest> {
 async function fetchManifest(resolved: string): Promise<Manifest> {
   try {
     const resp = await fetch(resolved, { signal: AbortSignal.timeout(TIMEOUT_CATALOG) });
+    traceFetch({ kind: "manifest", url: resolved, status: resp.status });
     if (!resp.ok) {
       throw new Error(`Failed to load manifest: HTTP ${resp.status}`);
     }

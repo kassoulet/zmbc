@@ -12,6 +12,7 @@ import { loadManifest, entryPlatforms, entryGroups, entryId, type ManifestEntry 
 import { Decoder, ZmbcMetadata } from "zmbc-web-player-shared/decoder";
 import { isStudioEnabled, isUploadEnabled } from "./features";
 import { TIMEOUT_META_SIDECAR } from "zmbc-web-player-shared/timeouts";
+import { traceFetch } from "zmbc-web-player-shared/fetch-trace";
 
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { canvasToDataURL } from "zmbc-web-player-shared/image-format";
@@ -277,6 +278,7 @@ async function loadThumbnailSelection(
     cached = (async () => {
       try {
         const resp = await fetch(metaUrl, { signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR) });
+        traceFetch({ kind: "meta", url: metaUrl, status: resp.status });
         if (!resp.ok) return null;
         const meta = (await resp.json()) as {
           thumbnail_gop?: unknown;

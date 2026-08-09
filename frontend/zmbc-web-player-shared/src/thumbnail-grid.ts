@@ -31,6 +31,7 @@
 import { Decoder } from "./decoder";
 import { canvasToDataURL } from "./image-format";
 import { TIMEOUT_CATALOG } from "./timeouts";
+import { traceFetch } from "./fetch-trace";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -130,6 +131,7 @@ export async function loadServerThumbgrid(
       method: "HEAD",
       signal: AbortSignal.timeout(TIMEOUT_CATALOG),
     });
+    traceFetch({ kind: "thumb-probe", url: avifUrl, status: resp.status });
     if (!resp.ok) return null;
   } catch {
     return null;
