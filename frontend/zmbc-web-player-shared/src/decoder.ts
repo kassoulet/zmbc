@@ -2,6 +2,13 @@
 
 import { bppFromPixelFormat } from "./format-helpers";
 import { traceFetch, traceReset, traceSummary } from "./fetch-trace";
+import { traceGop, traceGopReset, traceGopSummary } from "./gop-trace";
+
+/** Monotonic clock for the boundary timings. `performance` is absent in some
+ *  non-browser test environments, where the trace is inert anyway. */
+function nowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
 
 /**
  * Wasm decoder wrapper — loads .zmbc and decodes frames via stateful API.
@@ -1210,6 +1217,21 @@ export class Decoder {
   }
 
   private _notifyAudioReady(audio: GopAudio | null): void {
+    // A GOP that produced no PCM is dropped here silently. That is the state
+    // the wasm decoder lands in when a GOP's Opus decode fails and it degrades
+    // to silence rather than aborting the block — the picture keeps going, the
+    // sound does not, and nothing downstream says so. `currentGopAudioAvailable`
+    // also reads false for such a GOP, which holds the startup gate.
+    if (audio && audio.isPcm && audio.bytes.length === 0) {
+      traceGop({ kind: "audio-silent", frame: audio.startFrame });
+    } else if (audio && audio.isPcm) {
+      traceGop({
+        kind: "audio",
+        frame: audio.startFrame,
+        bytes: audio.bytes.length,
+        detail: `${audio.sampleRate}Hz ×${audio.channels}`,
+      });
+    }
     if (!audio || !audio.isPcm || audio.bytes.length === 0 || !this._onAudioReady) return;
     this._onAudioReady({
       bytes: new Uint8Array(audio.bytes),
@@ -1261,6 +1283,7 @@ export class Decoder {
     this._onAudioReady = null;
     // Close the trace session: one SUMMARY line per viewed video.
     traceSummary();
+    traceGopSummary();
   }
 
   /**
@@ -1322,6 +1345,7 @@ export class Decoder {
     // Fresh trace session for the full-file path too, so the free()
     // summary never inherits a previous session's counters.
     traceReset(url);
+    traceGopReset(url);
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     this.buffer = await resp.arrayBuffer();
@@ -1359,6 +1383,7 @@ export class Decoder {
     // New trace session per load: the summary printed at free() reflects
     // this video only, and the running totals restart from zero.
     traceReset(url);
+    traceGopReset(url);
 
     this.remote = await ZmbcRemoteFile.open(url);
 
@@ -1621,9 +1646,18 @@ export class Decoder {
       this.resetStreamingState();
     }
 
+    // Boundary instrumentation: everything below this point runs only when
+    // the requested frame is NOT already in the resident queue — i.e. this
+    // call is crossing into a new GOP. Timing it is what distinguishes "the
+    // decode-ahead covered the boundary" (a few ms) from "the boundary paid
+    // for a synchronous fetch + whole-GOP decode" (tens to hundreds).
+    const _boundaryStart = nowMs();
+    const _boundaryFromBlock = this._currentBlockIndex;
+
     // ── Try swapping in a pre-decoded next queue (decode-ahead) ────────
     if (this._nextQueue.length > 0 && index >= this._nextQueueStartFrame) {
       this._swapInNextQueue();
+      traceGop({ kind: "swap", block: this._currentBlockIndex, frame: index });
       // Start pre-fetch + background decode for the block after this.
       if (this._currentBlockIndex + 1 < this.remote!.indexEntries.length) {
         this._currentBlockIndex++;
@@ -1632,6 +1666,13 @@ export class Decoder {
 
       if (this.frameInQueue(index)) {
         this._currentFrame = index;
+        traceGop({
+          kind: "boundary",
+          block: this._currentBlockIndex,
+          frame: index,
+          ms: nowMs() - _boundaryStart,
+          detail: "(pre-decoded swap-in)",
+        });
         return this._frameQueue[index - this._queueStartFrame];
       }
     }
@@ -1670,9 +1711,17 @@ export class Decoder {
       // otherwise fetch fresh. The multi-depth queue provides a buffer
       // against network latency spikes — blocks N+1, N+2, N+3 are fetched
       // in parallel while block N plays.
+      const _fetchStart = nowMs();
       const blockBytes = await this._getBlockBytes(this._currentBlockIndex);
+      const _fetchMs = nowMs() - _fetchStart;
 
+      const _decodeStart = nowMs();
       const result = await this._decodeBlock(blockBytes);
+      const _decodeMs = nowMs() - _decodeStart;
+      // `pushBlockFrames` slices the GOP's whole RGBA blob into per-frame
+      // views; measured apart from the decode so a slow codec and a slow
+      // queue build cannot be confused for each other.
+      const _pushStart = nowMs();
       this.pushBlockFrames(
         result.allPixels,
         result.lastAudio,
@@ -1682,12 +1731,32 @@ export class Decoder {
         result.lastGopWidth,
         result.lastGopHeight,
       );
+      traceGop({
+        kind: "sync-decode",
+        block: this._currentBlockIndex,
+        ms: _decodeMs,
+        bytes: blockBytes.length,
+        detail:
+          `fetch ${_fetchMs.toFixed(1)}ms, push ${(nowMs() - _pushStart).toFixed(1)}ms, ` +
+          `${result.lastGopWidth}x${result.lastGopHeight}, ` +
+          `${(result.allPixels.length / 1048576).toFixed(1)} MiB out`,
+      });
 
       // Kick off pre-fetch + background decode for the next block.
       this._ensurePrefetchPipeline();
 
       if (this.frameInQueue(index)) {
         this._currentFrame = index;
+        traceGop({
+          kind: "boundary",
+          block: this._currentBlockIndex,
+          frame: index,
+          ms: nowMs() - _boundaryStart,
+          detail:
+            this._currentBlockIndex - _boundaryFromBlock > 1
+              ? `(synchronous, ${this._currentBlockIndex - _boundaryFromBlock} blocks)`
+              : "(synchronous)",
+        });
         return this._frameQueue[index - this._queueStartFrame];
       }
     }
@@ -1797,11 +1866,13 @@ export class Decoder {
       this._nextQueueStartFrame === this._cumulativeFrameCount
     ) {
       this._bgDecodesSkipped++;
+      traceGop({ kind: "predecode", block: nextIdx, reason: "ready" });
       return;
     }
     // Already being decoded — do not queue a duplicate.
     if (this._backgroundDecodeLease?.blockIndex === nextIdx) {
       this._bgDecodesSkipped++;
+      traceGop({ kind: "predecode", block: nextIdx, reason: "in-flight" });
       return;
     }
     // Too big to double-buffer the PIXELS: skip the full decode-ahead and let
@@ -1815,6 +1886,18 @@ export class Decoder {
     // critical path at every boundary (OPUS.md F6).
     if (this._currentGopDecodedBytes > Decoder.DECODED_LOOKAHEAD_MAX_BYTES) {
       this._bgDecodesSkipped++;
+      // THE reason a boundary goes synchronous. Reported with the actual
+      // figures so the ceiling can be judged against real content instead
+      // of guessed at.
+      traceGop({
+        kind: "predecode",
+        block: nextIdx,
+        reason: "pixel-ceiling",
+        detail:
+          `(GOP decodes to ${(this._currentGopDecodedBytes / (1024 * 1024)).toFixed(0)} MB > ` +
+          `${(Decoder.DECODED_LOOKAHEAD_MAX_BYTES / (1024 * 1024)).toFixed(0)} MB ceiling; ` +
+          `audio-only prefetch still runs)`,
+      });
       this._maybeStartAudioOnlyPreDecode(nextIdx);
       return;
     }
@@ -1825,10 +1908,17 @@ export class Decoder {
     // this with a fence inside the decode; it belongs here, at the launch.
     if (this._prefetchBlockIndex !== nextIdx || !this._prefetchBlockBytes) {
       this._bgDecodesSkipped++;
+      traceGop({
+        kind: "predecode",
+        block: nextIdx,
+        reason: "prefetch-behind",
+        detail: `(prefetch is on blk#${this._prefetchBlockIndex})`,
+      });
       return;
     }
 
     this._bgDecodesLaunched++;
+    traceGop({ kind: "predecode", block: nextIdx, reason: "launched" });
     const lease = this._beginPreDecode(nextIdx, this._prefetchBlockBytes);
     this._backgroundDecodeLease = lease;
     this._backgroundDecodePromise = this._decodeNextBlockInBackground(lease).finally(() => {

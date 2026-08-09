@@ -13,7 +13,44 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ## [0.2.0] — Unreleased
 
+### Changed
+
+- **Opus audio now decodes through the browser's WebCodecs `AudioDecoder`
+  (2026-08-09).** The wasm build's pure-Rust Opus decoder
+  (`vendor/opus-decoder`) was measured at **~26 ms per 20 ms packet**: a
+  255-packet GOP spent **~6690 ms of a 6877 ms `decode_frame_block` call** —
+  97% — decoding 5.1 s of audio. That is **0.76× real-time**, so no scheduling
+  change could hide it; decode-ahead, a larger lookahead and incremental frame
+  delivery each still need 6.7 s of CPU per 5.1 s of playback, and only move
+  where the deficit lands. The same crate manages just 2.9× real-time natively
+  against libopus's ~200×, so wasm is an aggravator, not the cause.
+
+  `ZmbcWasmDecoder::set_opus_passthrough` now hands GOPs over as **raw Opus
+  packets** — §6.35 already stores exactly that — plus `packet_lens[]`,
+  `pre_skip` and the R.8-fitted span, and the decode worker feeds them to
+  `AudioDecoder`. The wasm decoder remains the fallback wherever
+  `AudioDecoder.isConfigSupported` says no, and both paths share
+  `fit_opus_gop`, so a file is accepted or rejected identically regardless of
+  which backend runs.
+
+  This is **not** a revival of the Ogg/`decodeAudioData` path deleted in
+  `01572ba`: `AudioDecoder` consumes raw packets, so none of
+  `ensureOggOpusTags`, the page assembly or the CRC helpers come back. The only
+  header involved is a synthesised 19-byte `OpusHead`, which declares
+  `pre_skip = 0` deliberately — the lookahead drop, truncation and silence
+  padding stay in one place (`fitPlanar`, mirroring `decode_opus_gop_pcm`) so
+  the trim is bit-identical to the wasm fallback and the desktop decoder.
+
+  For the video side, the same instrumentation showed ZMBV decoding 255 frames
+  in 53 ms (0.2 ms/frame) — it was never the bottleneck.
+
 ### Fixed
+
+- **Whole-GOP pixel buffer grew from empty (2026-08-09).** `decode_frame_block`
+  accumulated ~101.6 MiB of RGBA into a `Vec::new()`, reallocating and copying
+  the whole buffer ~27 times per GOP (73 ms). It is now sized once from
+  `gop_width × gop_height × 4 × frame_count` (10–13 ms). Small next to the Opus
+  finding above, but it was on the same critical path.
 
 - **Scaling shaders: wrong leftmost/topmost column at fill scales in [1,2)
   (2026-08-09).** `ipos = v_uv * intermediate - 0.5` goes negative at the first

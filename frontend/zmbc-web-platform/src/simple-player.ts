@@ -10,6 +10,7 @@ import { CRTPreset, ScalingMode } from "zmbc-web-player-shared/shaders";
 import { getPlayerScaling, savePlayerScaling } from "zmbc-web-player-shared/user-preferences";
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
 import { installFetchTraceHook } from "zmbc-web-player-shared/fetch-trace";
+import { installGopTraceHook } from "zmbc-web-player-shared/gop-trace";
 import { AudioTimeline, type AudioTimelineHost } from "zmbc-web-player-shared/audio-timeline";
 import { DetailsOverlayController } from "zmbc-web-player-shared/details-overlay-controller";
 import { gopAudioOffset, resyncFrame } from "zmbc-web-player-shared/audio-sync";
@@ -68,6 +69,7 @@ export class Player {
   private _audioTraceCleanup: (() => void) | null = null;
   /** Removes the `__zmbcFetchTrace()` console hook on destroy. */
   private _fetchTraceCleanup: (() => void) | null = null;
+  private _gopTraceCleanup: (() => void) | null = null;
 
   private playing = false;
   private currentFrame = 0;
@@ -222,6 +224,7 @@ export class Player {
     this.bindEvents();
     this._audioTraceCleanup = installAudioTraceHook(this.audio);
     this._fetchTraceCleanup = installFetchTraceHook();
+    this._gopTraceCleanup = installGopTraceHook();
     window.addEventListener("resize", this._onResize);
     window.addEventListener("focus", this._onWindowFocus);
     window.addEventListener("blur", this._onWindowBlur);
@@ -923,6 +926,10 @@ export class Player {
     if (this._fetchTraceCleanup) {
       this._fetchTraceCleanup();
       this._fetchTraceCleanup = null;
+    }
+    if (this._gopTraceCleanup) {
+      this._gopTraceCleanup();
+      this._gopTraceCleanup = null;
     }
     this.audio.close();
     // Release the WebGL context — browsers cap live contexts and force-lose

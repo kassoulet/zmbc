@@ -6,6 +6,7 @@
   "exports": {
     "./audio": "./src/audio.ts",
     "./audio-sync": "./src/audio-sync.ts",
+    "./opus-webcodecs": "./src/opus-webcodecs.ts",
     "./decoder": "./src/decoder.ts",
     "./details-overlay": "./src/details-overlay.ts",
     "./format-helpers": "./src/format-helpers.ts",

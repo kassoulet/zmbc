@@ -11,6 +11,7 @@ import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset, ScalingMode, SCALING_MODES, scalingModeLabel } from "zmbc-web-player-shared/shaders";
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
 import { installFetchTraceHook, traceFetch } from "zmbc-web-player-shared/fetch-trace";
+import { installGopTraceHook } from "zmbc-web-player-shared/gop-trace";
 import { AudioTimeline, type AudioTimelineHost } from "zmbc-web-player-shared/audio-timeline";
 import { DetailsOverlayController } from "zmbc-web-player-shared/details-overlay-controller";
 import { gopAudioOffset, resyncFrame } from "zmbc-web-player-shared/audio-sync";
@@ -160,6 +161,7 @@ class WatchApp {
   private _audioTraceCleanup: (() => void) | null = null;
   /** Removes the `__zmbcFetchTrace()` console hook on destroy. */
   private _fetchTraceCleanup: (() => void) | null = null;
+  private _gopTraceCleanup: (() => void) | null = null;
 
   /** Live view of this app for `AudioTimeline`. Getters, not values, so the
    *  timeline reads current state rather than a construction-time snapshot. */
@@ -303,6 +305,7 @@ class WatchApp {
     });
     this._audioTraceCleanup = installAudioTraceHook(this.timeline.audio);
     this._fetchTraceCleanup = installFetchTraceHook();
+    this._gopTraceCleanup = installGopTraceHook();
     this.decoder.setAudioReadyCallback(this.timeline.onAudioReady);
   }
 
@@ -1034,6 +1037,10 @@ class WatchApp {
     if (this._fetchTraceCleanup) {
       this._fetchTraceCleanup();
       this._fetchTraceCleanup = null;
+    }
+    if (this._gopTraceCleanup) {
+      this._gopTraceCleanup();
+      this._gopTraceCleanup = null;
     }
     this.audio.close();
     // Release the WebGL context — wasm-bindgen objects aren't the only

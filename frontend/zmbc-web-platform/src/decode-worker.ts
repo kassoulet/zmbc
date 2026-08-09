@@ -26,6 +26,11 @@
  * the thread boundary: blockBytes → worker, allPixels ← worker.
  */
 
+import {
+  WebCodecsOpusDecoder,
+  webCodecsOpusSupported,
+} from "zmbc-web-player-shared/opus-webcodecs";
+
 // ── Types (declared inline — no import from shared package needed for the
 //    worker's separate Vite compilation context) ──────────────────────────
 
@@ -41,6 +46,89 @@ interface FooterIndexEntry {
 
 let wasm: any = null;
 let stateful: any = null;
+
+// ── Opus via WebCodecs ──────────────────────────────────────────────────
+//
+// The wasm build's pure-Rust Opus decoder runs at ~0.76x real-time (a
+// 255-packet GOP costs ~6.7s to decode 5.1s of audio), which no amount of
+// scheduling can hide. When the browser exposes `AudioDecoder` we ask the
+// wasm decoder to hand over raw packets instead and decode them natively
+// here; otherwise `passthrough` stays false and nothing changes.
+let opusDecoder: WebCodecsOpusDecoder | null = null;
+let passthrough = false;
+
+let probed = false;
+
+/**
+ * Probe once, then apply to a freshly constructed decoder instance.
+ *
+ * `probed` is separate from `passthrough` because a *negative* result must
+ * stick: `resetState` builds a new decoder on every seek, and re-probing there
+ * would put an await on the seek path forever on browsers that will never
+ * support it.
+ */
+async function enablePassthrough(dec: any): Promise<void> {
+  if (!probed) {
+    probed = true;
+    if (await webCodecsOpusSupported()) {
+      try {
+        opusDecoder = new WebCodecsOpusDecoder();
+        passthrough = true;
+      } catch {
+        passthrough = false;
+      }
+    }
+  }
+  if (passthrough) dec.set_opus_passthrough(true);
+}
+
+/**
+ * Read the decoder's audio, decoding raw Opus through `AudioDecoder` when the
+ * wasm side passed packets through. Returns bytes in the same planar-f32 shape
+ * the wasm decoder produces, so the message contract is unchanged.
+ *
+ * A WebCodecs failure degrades this GOP to silence rather than failing the
+ * block — the same policy the wasm path applies to a bad Opus table, and for
+ * the same reason: the pixels decoded fine.
+ */
+async function readAudio(dec: any): Promise<{
+  bytes: Uint8Array | null;
+  pcm: boolean;
+  sampleRate: number;
+  channels: number;
+}> {
+  const raw: Uint8Array = dec.last_audio;
+  const bytes = raw?.length > 0 ? raw.slice(0) : null;
+  if (!bytes || !dec.last_audio_raw_opus || !opusDecoder) {
+    return {
+      bytes,
+      pcm: dec.last_audio_pcm,
+      sampleRate: dec.last_audio_sample_rate,
+      channels: dec.last_audio_channels,
+    };
+  }
+  const channels: number = dec.last_audio_channels;
+  const sampleRate: number = dec.last_audio_sample_rate;
+  try {
+    const planar = await opusDecoder.decodeGop({
+      payload: bytes,
+      packetLens: dec.last_audio_packet_lens,
+      preSkip: dec.last_audio_pre_skip,
+      spanSamples: dec.last_audio_span_samples,
+      channels,
+      sampleRate,
+    });
+    return {
+      bytes: new Uint8Array(planar.buffer, planar.byteOffset, planar.byteLength),
+      pcm: true,
+      sampleRate,
+      channels,
+    };
+  } catch (err) {
+    console.warn("[zm-worker] WebCodecs Opus decode failed, GOP plays SILENT —", err);
+    return { bytes: null, pcm: false, sampleRate: 0, channels: 0 };
+  }
+}
 
 // ── Message handler ────────────────────────────────────────────────────
 
@@ -66,6 +154,7 @@ self.onmessage = async (e: MessageEvent) => {
       case "loadFromArrayBuffer": {
         const buf = new Uint8Array(data.buffer);
         stateful = new wasm.ZmbcWasmDecoder(buf);
+        await enablePassthrough(stateful);
         const footerIndex: FooterIndexEntry[] = stateful.footer_index ?? [];
         self.postMessage({
           id,
@@ -84,6 +173,7 @@ self.onmessage = async (e: MessageEvent) => {
         const hb = new Uint8Array(data.headerBytes);
         const entries = data.indexEntries as FooterIndexEntry[];
         stateful = wasm.ZmbcWasmDecoder.newStreaming(hb, entries);
+        await enablePassthrough(stateful);
         self.postMessage({ id, type: "streamingLoaded" });
         break;
       }
@@ -94,8 +184,8 @@ self.onmessage = async (e: MessageEvent) => {
         // Must copy out of WASM linear memory — transferring the WASM
         // memory ArrayBuffer would destroy the instance.
         const copy = pixels.slice(0);
-        const lastAudio: Uint8Array = stateful.last_audio;
-        const audioCopy = lastAudio?.length > 0 ? lastAudio.slice(0) : null;
+        const audio1 = await readAudio(stateful);
+        const audioCopy = audio1.bytes;
         const transfers1: Transferable[] = [copy.buffer];
         if (audioCopy) transfers1.push(audioCopy.buffer);
         self.postMessage(
@@ -104,9 +194,9 @@ self.onmessage = async (e: MessageEvent) => {
             type: "frameDecoded",
             pixels: copy,
             lastAudio: audioCopy,
-            lastAudioPcm: stateful.last_audio_pcm,
-            lastAudioSampleRate: stateful.last_audio_sample_rate,
-            lastAudioChannels: stateful.last_audio_channels,
+            lastAudioPcm: audio1.pcm,
+            lastAudioSampleRate: audio1.sampleRate,
+            lastAudioChannels: audio1.channels,
             lastAudioStartFrame: stateful.last_audio_start_frame,
             lastGopWidth: stateful.last_gop_width,
             lastGopHeight: stateful.last_gop_height,
@@ -119,10 +209,31 @@ self.onmessage = async (e: MessageEvent) => {
       // ── Decode GOP block (streaming mode) ───────────────────────────
       case "decodeFrameBlock": {
         const blockBytes = new Uint8Array(data.blockBytes);
+        // Split the decode cost: the wasm call vs. copying its output out of
+        // the wasm heap. A whole-GOP decode is the single most expensive thing
+        // the player does, and until these were measured separately there was
+        // no way to tell a slow codec from a slow copy.
+        const _t0 = performance.now();
         const allPixels: Uint8Array = stateful.decode_frame_block(blockBytes);
+        const _tDecode = performance.now() - _t0;
+        const _t1 = performance.now();
         const allCopy = allPixels.slice(0);
-        const lastAudio: Uint8Array = stateful.last_audio;
-        const audioCopy = lastAudio?.length > 0 ? lastAudio.slice(0) : null;
+        const _tCopy = performance.now() - _t1;
+        // eslint-disable-next-line no-console
+        console.log(
+          `[zm-worker] decodeFrameBlock: wasm ${_tDecode.toFixed(0)}ms, ` +
+            `copy-out ${_tCopy.toFixed(0)}ms, ${(allCopy.length / 1048576).toFixed(1)} MiB ` +
+            `(${stateful.last_gop_width}x${stateful.last_gop_height})`,
+        );
+        const _t2 = performance.now();
+        const audio2 = await readAudio(stateful);
+        const audioCopy = audio2.bytes;
+        if (stateful.last_audio_raw_opus) {
+          // eslint-disable-next-line no-console
+          console.log(
+            `[zm-worker] WebCodecs Opus: ${(performance.now() - _t2).toFixed(0)}ms`,
+          );
+        }
         const transfers2: Transferable[] = [allCopy.buffer];
         if (audioCopy) transfers2.push(audioCopy.buffer);
         self.postMessage(
@@ -131,9 +242,9 @@ self.onmessage = async (e: MessageEvent) => {
             type: "blockDecoded",
             allPixels: allCopy,
             lastAudio: audioCopy,
-            lastAudioPcm: stateful.last_audio_pcm,
-            lastAudioSampleRate: stateful.last_audio_sample_rate,
-            lastAudioChannels: stateful.last_audio_channels,
+            lastAudioPcm: audio2.pcm,
+            lastAudioSampleRate: audio2.sampleRate,
+            lastAudioChannels: audio2.channels,
             lastAudioStartFrame: stateful.last_audio_start_frame,
             lastGopWidth: stateful.last_gop_width,
             lastGopHeight: stateful.last_gop_height,
@@ -151,7 +262,25 @@ self.onmessage = async (e: MessageEvent) => {
       case "decodeGopAudioOnly": {
         const blockBytes = new Uint8Array(data.blockBytes);
         const res = stateful.decode_gop_audio_only(blockBytes, data.gopStartFrame);
-        const pcm: Uint8Array | null = res ? res.pcm : null;
+        let pcm: Uint8Array | null = res ? res.pcm : null;
+        if (res?.rawOpus && opusDecoder && pcm) {
+          try {
+            const planar = await opusDecoder.decodeGop({
+              payload: pcm,
+              packetLens: res.packetLens,
+              preSkip: res.preSkip,
+              spanSamples: res.spanSamples,
+              channels: res.channels,
+              sampleRate: res.sampleRate,
+            });
+            pcm = new Uint8Array(planar.buffer, planar.byteOffset, planar.byteLength);
+          } catch (err) {
+            // Prefetch is an optimisation; a failure here must not break the
+            // walk. The boundary will decode this GOP's audio itself.
+            console.warn("[zm-worker] WebCodecs Opus prefetch failed —", err);
+            pcm = null;
+          }
+        }
         const copy = pcm && pcm.length > 0 ? pcm.slice(0) : null;
         self.postMessage(
           {
@@ -172,6 +301,7 @@ self.onmessage = async (e: MessageEvent) => {
         const hb = new Uint8Array(data.headerBytes);
         const entries = data.indexEntries as FooterIndexEntry[];
         stateful = wasm.ZmbcWasmDecoder.newStreaming(hb, entries);
+        await enablePassthrough(stateful);
         self.postMessage({ id, type: "stateReset" });
         break;
       }

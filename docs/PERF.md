@@ -287,12 +287,43 @@ than an optimised build but works reliably across Chrome, Edge, and Node.
 | + Decode-ahead (§2) | Direct WASM | Blocked during decode | 0 ms (hidden) | 0 ms (hidden) |
 | + Web Worker (§3) | Worker | **Free** during decode | 0 ms (hidden) | 0 ms (hidden) |
 | + `--release --no-opt` WASM (§4) | Worker | Free | 0 ms | 0 ms |
+| + WebCodecs Opus (§6) | Worker | Free | 0 ms | 0 ms |
 
 With all optimisations enabled:
 - **Network I/O** is fully hidden behind playback (pre-fetch)
 - **Decode compute** is fully hidden behind playback (decode-ahead + worker)
 - **Main thread** is never blocked by decode (worker)
 - **No V8 crash** (`--release --no-opt`)
+
+## 6. Audio decode: the row above was false for Opus (2026-08-09)
+
+The "0 ms, fully hidden" claim held only for **video**. Console instrumentation
+of a 384×272 / 255-frame GOP measured:
+
+| phase | time |
+|---|---|
+| container decompress | 3 ms |
+| ZMBV frame decode | 53 ms (255 frames, **0.2 ms/frame**) |
+| RGBA accumulate | 73 ms → 10 ms once pre-sized |
+| **Opus decode** | **6690 ms** |
+| **total `decode_frame_block`** | **6877 ms** |
+
+Every GOP boundary stalled for 4–7 s, and the cost tracked GOP *duration*, not
+size: a 33 KiB block and a 185 KiB block both cost ~6.7 s, because both carry
+255 packets.
+
+The cause was the pure-Rust `vendor/opus-decoder`, at ~26 ms per 20 ms packet —
+**0.76× real-time**. Below real-time is a structural fact, not a scheduling
+problem: decode-ahead cannot hide work that outlasts the playback it hides
+behind. A native measurement
+(`cargo test --release -p zmbc-decoder-wasm --test opus_decode_bench --
+--ignored --nocapture`) puts the same crate at 2.9× real-time against libopus's
+~200×, so wasm costs ~4× on top of a crate that was already ~70× slow.
+
+Opus now goes to the browser's WebCodecs `AudioDecoder`
+(`set_opus_passthrough`), with the wasm decoder as the fallback. **Do not
+"optimise" this back into wasm**, and note that `--no-opt` in §4 is unrelated:
+it is a deliberate V8 workaround and was never the audio bottleneck.
 
 ---
 
