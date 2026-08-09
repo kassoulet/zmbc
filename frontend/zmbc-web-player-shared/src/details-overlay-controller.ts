@@ -16,6 +16,7 @@
 import type { AudioPlayer } from "./audio";
 import type { Decoder } from "./decoder";
 import { buildDetailsOverlayHTML } from "./details-overlay";
+import { gopTraceStats } from "./gop-trace";
 
 /** What the controller reads from the view that owns it. */
 export interface DetailsOverlaySource {
@@ -27,6 +28,9 @@ export interface DetailsOverlaySource {
   readonly platforms?: string[];
   /** "Web Worker" or "Main thread" — the watch page can run either. */
   readonly decoderLabel: string;
+  /** Frame on screen, for the position readout. Optional: a view that does
+   *  not track one simply omits the "at h:mm:ss" note. */
+  readonly currentFrame?: number;
   /** Run after the HTML is written. The watch page redraws its perf plot here. */
   afterRender?(): void;
 }
@@ -112,6 +116,12 @@ export class DetailsOverlayController {
       // being maintained perfectly well a getter away — a copy-paste omission,
       // not a deliberate difference.
       bandwidthEstimate: decoder.bandwidthEstimate,
+      currentFrame: this.source.currentFrame,
+      audioBackend: decoder.audioBackend,
+      // Boundary health comes from the trace module rather than a second set
+      // of counters, so the overlay and the console cannot disagree.
+      gopStats: gopTraceStats(),
+      fileBytes: decoder.fileBytes,
     });
 
     this.source.afterRender?.();

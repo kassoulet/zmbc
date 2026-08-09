@@ -168,11 +168,15 @@ export class Player {
     );
     this.decoder = new Decoder(decodeWorker);
     this.timeline = new AudioTimeline(this._audioHost());
+    const player = this;
     this.overlay = new DetailsOverlayController({
       decoder: this.decoder,
       audio: this.timeline.audio,
       decodeTimes: this._decodeTimes,
       decoderLabel: "Web Worker",
+      get currentFrame() {
+        return player.currentFrame;
+      },
     });
     const canvas = document.getElementById("canvas") as HTMLCanvasElement;
     canvas.tabIndex = 0;

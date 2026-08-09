@@ -300,6 +300,9 @@ class WatchApp {
       get decoderLabel() {
         return app.hasWorker ? "Web Worker" : "Main thread";
       },
+      get currentFrame() {
+        return app.currentFrame;
+      },
       // The watch page's perf plot is redrawn with the overlay.
       afterRender: () => app._drawPerfPlot(),
     });

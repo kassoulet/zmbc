@@ -160,9 +160,7 @@ describe("Video section", () => {
       header: { ...makeData().header, audio_codec: 0 },
     }));
     expect(html).toContain("None");
-    // The Cache section always has "Audio FLAC" as a label, so we don't
-    // assert absence of "FLAC" — instead verify the audio DETAIL line
-    // (which would show "FLAC · 2ch · 48000 Hz · 16 bit") isn't present.
+    // With no audio the buffer row shows an em-dash rather than a codec.
     expect(html).not.toContain(" · 2ch ·");
     expect(html).not.toContain(" · 48000 Hz");
   });
@@ -198,12 +196,13 @@ describe("Stream section", () => {
     expect(html).toContain("1920 × 1080 px");
   });
 
-  it("shows GOP width and GOP height", () => {
+  it("does not repeat the resolution as GOP Width/Height", () => {
+    // These rows carried the same dimW/dimH already shown as Resolution, so
+    // they were two rows of pure duplication.
     const html = buildDetailsOverlayHTML(makeData({ dimW: 640, dimH: 480 }));
-    expect(html).toContain("GOP Width");
-    expect(html).toContain("640 px");
-    expect(html).toContain("GOP Height");
-    expect(html).toContain("480 px");
+    expect(html).not.toContain("GOP Width");
+    expect(html).not.toContain("GOP Height");
+    expect(html).toContain("640 × 480");
   });
 });
 
@@ -259,14 +258,23 @@ describe("Performance section", () => {
     expect(html).toContain("200.0");
   });
 
-  it("shows '-' for FPS when there are fewer than 2 samples", () => {
+  it("shows '-' for the decode rate when there are fewer than 2 samples", () => {
     const html = buildDetailsOverlayHTML(makeData({ decodeTimes: [] }));
-    expect(html).toContain("<span class=\"details-value\">-</span>"); // FPS row
+    expect(html).toContain("- fps");
   });
 
-  it("shows '-' for FPS when average decode time is 0", () => {
+  it("shows '-' for the decode rate when average decode time is 0", () => {
     const html = buildDetailsOverlayHTML(makeData({ decodeTimes: [0, 0] }));
-    expect(html).toContain("<span class=\"details-value\">-</span>");
+    expect(html).toContain("- fps");
+  });
+
+  it("labels the decode rate as decode throughput, against the rate needed", () => {
+    // It was labelled "FPS (rolling)", which reads as playback framerate; it
+    // is 1000/avg(decodeTimes), a very different and much larger number.
+    const html = buildDetailsOverlayHTML(makeData({ decodeTimes: [5, 5, 5] }));
+    expect(html).not.toContain("FPS (rolling)");
+    expect(html).toContain("Decode rate");
+    expect(html).toContain("needed");
   });
 
   it("shows sample count", () => {
@@ -307,7 +315,7 @@ describe("Cache section", () => {
       makeData({ bgDecodesLaunched: 3, bgDecodesSkipped: 1497 }),
     );
     expect(html).toContain("3 run");
-    expect(html).toContain("1497 deduped");
+    expect(html).toContain("1497 skipped");
   });
 
   it("shows '✓ hit' for frame cache when cacheHit is true", () => {
@@ -320,17 +328,18 @@ describe("Cache section", () => {
     expect(html).toContain("miss");
   });
 
-  it("shows '✓' for audio FLAC when hasCachedAudio is true", () => {
+  it("names the buffered audio's actual codec, not a hardcoded FLAC", () => {
+    // The label was "Audio FLAC" regardless of codec, so an Opus file's
+    // overlay claimed FLAC.
     const html = buildDetailsOverlayHTML(makeData({ hasCachedAudio: true }));
-    // The Audio FLAC row shows a green checkmark.
-    expect(html).toContain("Audio FLAC");
+    expect(html).not.toContain("Audio FLAC");
+    expect(html).toContain("Audio buf.");
     expect(html).toMatch(/#44aa66.*✓/);
   });
 
-  it("shows '—' for audio FLAC when hasCachedAudio is false", () => {
+  it("shows '—' for the audio buffer when nothing is cached", () => {
     const html = buildDetailsOverlayHTML(makeData({ hasCachedAudio: false }));
-    // Check specifically that the Audio FLAC row shows em-dash
-    expect(html).toMatch(/Audio FLAC[\s\S]*—/);
+    expect(html).toMatch(/Audio buf\.[\s\S]*—/);
   });
 
   it("shows buffer duration in seconds when > 0", () => {
@@ -361,7 +370,7 @@ describe("Cache section", () => {
   });
 
   it("shows 'idle' for audio source when not active", () => {
-    // Disable hasCachedAudio too so the Audio FLAC row also doesn't render #44aa66
+    // Disable hasCachedAudio too so the audio-buffer row also skips #44aa66
     const html = buildDetailsOverlayHTML(makeData({ audioSourceActive: false, hasCachedAudio: false, cacheHit: false }));
     expect(html).toContain("idle");
     expect(html).not.toContain("#44aa66");
@@ -465,5 +474,151 @@ describe("audioTimelineRows", () => {
     );
     expect(html).toContain("Epoch drift");
     expect(html).toContain("500 ms");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Rows added 2026-08-09. Each answers a question the overlay could not
+// previously answer at all.
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("Duration, position and bitrate", () => {
+  it("derives duration from frame count and framerate", () => {
+    // 3000 frames at 50 fps = 60 s. Duration was absent entirely.
+    const html = buildDetailsOverlayHTML(
+      makeData({
+        frameCount: 3000,
+        header: { ...makeData().header, framerate_num: 50, framerate_den: 1 },
+      }),
+    );
+    expect(html).toContain("Duration");
+    expect(html).toContain("1:00");
+  });
+
+  it("uses h:mm:ss past an hour", () => {
+    const html = buildDetailsOverlayHTML(
+      makeData({
+        frameCount: 180_000,
+        header: { ...makeData().header, framerate_num: 50, framerate_den: 1 },
+      }),
+    );
+    expect(html).toContain("1:00:00");
+  });
+
+  it("shows the playback position when the view tracks one", () => {
+    const html = buildDetailsOverlayHTML(
+      makeData({
+        frameCount: 3000,
+        currentFrame: 1500,
+        header: { ...makeData().header, framerate_num: 50, framerate_den: 1 },
+      }),
+    );
+    expect(html).toContain("at 0:30");
+  });
+
+  it("omits the position for callers that do not track a frame", () => {
+    const html = buildDetailsOverlayHTML(makeData({ frameCount: 3000 }));
+    expect(html).not.toMatch(/details-note">at /);
+  });
+
+  it("reports size and bitrate only when the file size is known", () => {
+    const known = buildDetailsOverlayHTML(
+      makeData({
+        fileBytes: 7_500_000,
+        frameCount: 3000,
+        header: { ...makeData().header, framerate_num: 50, framerate_den: 1 },
+      }),
+    );
+    expect(known).toContain("7.2 MB");
+    expect(known).toContain("kbps");
+    expect(buildDetailsOverlayHTML(makeData({}))).not.toContain("kbps");
+  });
+});
+
+describe("Audio decode backend", () => {
+  const opus = (over = {}) =>
+    makeData({ header: { ...makeData().header, audio_codec: 2 }, ...over });
+
+  it("flags the wasm fallback, which decodes below real-time", () => {
+    // This is the difference between smooth playback and a multi-second
+    // stall at every GOP boundary (PERF.md §6), so it must be visible.
+    const html = buildDetailsOverlayHTML(opus({ audioBackend: "wasm" }));
+    expect(html).toContain("Audio decode");
+    expect(html).toContain("below real-time");
+  });
+
+  it("reports WebCodecs as healthy", () => {
+    const html = buildDetailsOverlayHTML(opus({ audioBackend: "webcodecs" }));
+    expect(html).toContain("WebCodecs");
+    expect(html).not.toContain("below real-time");
+  });
+
+  it("says nothing about a backend for non-Opus files", () => {
+    const html = buildDetailsOverlayHTML(
+      makeData({ header: { ...makeData().header, audio_codec: 1 }, audioBackend: "wasm" }),
+    );
+    expect(html).not.toContain("Audio decode");
+  });
+});
+
+describe("GOP boundary health", () => {
+  const stats = (over = {}) => ({
+    boundaries: 10,
+    meanMs: 2,
+    p95Ms: 5,
+    maxMs: 9,
+    stalls: 0,
+    swaps: 10,
+    syncDecodes: 0,
+    silentGops: 0,
+    reasons: [] as Array<[any, number]>,
+    ...over,
+  });
+
+  it("is omitted before any boundary has been crossed", () => {
+    expect(buildDetailsOverlayHTML(makeData({}))).not.toContain("GOP boundaries");
+    expect(
+      buildDetailsOverlayHTML(makeData({ gopStats: stats({ boundaries: 0 }) })),
+    ).not.toContain("GOP boundaries");
+  });
+
+  it("reports mean, p95 and max cost", () => {
+    const html = buildDetailsOverlayHTML(makeData({ gopStats: stats() }));
+    expect(html).toContain("GOP boundaries");
+    expect(html).toMatch(/mean 2\.0 ms/);
+    expect(html).toMatch(/p95 5\.0 ms/);
+  });
+
+  it("says 'none' when no boundary stalled", () => {
+    const html = buildDetailsOverlayHTML(makeData({ gopStats: stats() }));
+    expect(html).toContain("none");
+  });
+
+  it("warns when boundaries stalled, and counts synchronous decodes", () => {
+    const html = buildDetailsOverlayHTML(
+      makeData({ gopStats: stats({ stalls: 4, syncDecodes: 4, swaps: 6 }) }),
+    );
+    expect(html).toContain("4 over");
+    expect(html).toContain("4 synchronous");
+    expect(html).toContain("6 pre-decoded");
+  });
+
+  it("breaks decode-ahead outcomes out by reason", () => {
+    // The Cache section's single "skipped" count conflates four causes, two
+    // benign and two meaning the boundary went synchronous.
+    const html = buildDetailsOverlayHTML(
+      makeData({
+        gopStats: stats({ reasons: [["pixel-ceiling", 7], ["ready", 3]] }),
+      }),
+    );
+    expect(html).toContain("pixel-ceiling 7");
+    expect(html).toContain("ready 3");
+  });
+
+  it("surfaces silent GOPs, which are otherwise invisible", () => {
+    const html = buildDetailsOverlayHTML(
+      makeData({ gopStats: stats({ silentGops: 2 }) }),
+    );
+    expect(html).toContain("Silent GOPs");
   });
 });

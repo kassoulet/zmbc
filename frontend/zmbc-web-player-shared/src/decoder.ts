@@ -1123,6 +1123,7 @@ export class Decoder {
   private _audioOnlyPromise: Promise<void> | null = null;
   /** Audio-only pre-decodes that landed. Surfaced for diagnostics. */
   private _audioOnlyDecodes: number = 0;
+  private _audioBackend: "webcodecs" | "wasm" = "wasm";
   /** Total GOP blocks decoded (sync + background) since load. Incremented
    *  at the single `_decodeBlock` chokepoint. With per-GOP frame counts in
    *  the seek index, a far backward seek decodes only the target block
@@ -1423,10 +1424,11 @@ export class Decoder {
 
     if (this._worker) {
       // Worker mode: create streaming decoder inside the worker.
-      await this._callWorker("loadStreaming", {
+      const reply: any = await this._callWorker("loadStreaming", {
         headerBytes: this.remote.headerBytes!,
         indexEntries: this.remote.indexEntries,
       });
+      this._audioBackend = reply?.audioBackend === "webcodecs" ? "webcodecs" : "wasm";
     } else if (this.wasm) {
       try {
         this.stateful = this.wasm.ZmbcWasmDecoder.newStreaming(
@@ -2639,6 +2641,23 @@ export class Decoder {
    *  from a sliding 2-second window of completed Range requests.
    *  Returns 0 until the first fetch completes, or when no data has
    *  been fetched in the last 2 seconds (idle/dead). */
+  /** Total compressed size of the loaded file, or 0 when not yet known.
+   *  Sourced from the range-request probe, so it needs no extra fetch. */
+  get fileBytes(): number {
+    return this.remote?.fileSize ?? 0;
+  }
+
+  /** Which decoder handles Opus audio.
+   *
+   *  `wasm` means the pure-Rust decoder, which runs BELOW real-time (see
+   *  PERF.md §6) — worth surfacing, because it is the difference between
+   *  smooth playback and a multi-second stall at every GOP boundary. Always
+   *  `wasm` without a worker, since the passthrough is negotiated there.
+   */
+  get audioBackend(): "webcodecs" | "wasm" {
+    return this._audioBackend;
+  }
+
   get bandwidthEstimate(): number {
     return this._bandwidthBps;
   }

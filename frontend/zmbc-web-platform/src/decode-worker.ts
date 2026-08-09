@@ -159,6 +159,7 @@ self.onmessage = async (e: MessageEvent) => {
         self.postMessage({
           id,
           type: "loaded",
+          audioBackend: passthrough ? "webcodecs" : "wasm",
           header: stateful.header,
           bpp: stateful.bpp,
           frameCount: stateful.frame_count,
@@ -174,7 +175,14 @@ self.onmessage = async (e: MessageEvent) => {
         const entries = data.indexEntries as FooterIndexEntry[];
         stateful = wasm.ZmbcWasmDecoder.newStreaming(hb, entries);
         await enablePassthrough(stateful);
-        self.postMessage({ id, type: "streamingLoaded" });
+        // Report which audio backend won the probe: on a browser without
+        // WebCodecs the wasm fallback decodes Opus below real-time, and the
+        // F1 overlay is where a user would look to find that out.
+        self.postMessage({
+          id,
+          type: "streamingLoaded",
+          audioBackend: passthrough ? "webcodecs" : "wasm",
+        });
         break;
       }
 

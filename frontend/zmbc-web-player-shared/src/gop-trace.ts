@@ -190,6 +190,47 @@ export function traceGop(entry: GopTraceEntry): void {
   }
 }
 
+/** Aggregate boundary health for the session.
+ *
+ * The console summary is only visible to someone with devtools open; the same
+ * numbers are the most direct answer to "why is playback hitching", so the F1
+ * overlay reads them from here rather than keeping a second set of counters.
+ */
+export interface GopTraceStats {
+  boundaries: number;
+  meanMs: number;
+  p95Ms: number;
+  maxMs: number;
+  /** Boundaries at or above `STALL_WARN_MS` — the ones a viewer perceives. */
+  stalls: number;
+  /** Boundaries served from a pre-decoded queue: the healthy path. */
+  swaps: number;
+  /** Boundaries that had to decode inline because decode-ahead missed. */
+  syncDecodes: number;
+  silentGops: number;
+  /** Predecode outcomes by reason, highest count first. */
+  reasons: Array<[PredecodeReason, number]>;
+}
+
+export function gopTraceStats(): GopTraceStats {
+  const sorted = [..._boundaryMs].sort((a, b) => a - b);
+  const n = sorted.length;
+  return {
+    boundaries: _boundaries,
+    meanMs: n ? sorted.reduce((a, b) => a + b, 0) / n : 0,
+    p95Ms: n ? sorted[Math.min(n - 1, Math.floor(n * 0.95))] : 0,
+    maxMs: n ? sorted[n - 1] : 0,
+    stalls: sorted.filter((v) => v >= STALL_WARN_MS).length,
+    swaps: _swaps,
+    syncDecodes: _syncDecodes,
+    silentGops: _silentGops,
+    reasons: [..._predecode.entries()].sort((a, b) => b[1] - a[1]),
+  };
+}
+
+/** The threshold `gopTraceStats().stalls` counts against. */
+export const GOP_STALL_WARN_MS = STALL_WARN_MS;
+
 /** Print the session summary. Prints once per session. */
 export function traceGopSummary(): void {
   if (!traceEnabled() || _summarized || _boundaries === 0) return;

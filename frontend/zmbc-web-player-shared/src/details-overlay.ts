@@ -8,6 +8,8 @@
  */
 
 import type { AudioTimelineDiagnostics } from "./audio";
+import type { GopTraceStats } from "./gop-trace";
+import { GOP_STALL_WARN_MS } from "./gop-trace";
 import type { HeaderInfo } from "./decoder";
 import { pixelFormatLabel, audioLabel, compressionLabel, aspectRatioLabel } from "./format-helpers";
 import { escapeHtml } from "./dom";
@@ -23,6 +25,16 @@ import { escapeHtml } from "./dom";
  *  - **Residual** — decoded GOP lengths do not tile the media timeline.
  *  - **Dropped** — GOPs refused as duplicates or as wholly past.
  */
+/** One label/value line. Shared so every section emits identical markup. */
+function row(label: string, value: string): string {
+  return (
+    `      <div class="details-row">\n` +
+    `        <span class="details-label">${label}</span>\n` +
+    `        <span class="details-value">${value}</span>\n` +
+    `      </div>\n`
+  );
+}
+
 export function audioTimelineRows(
   d: AudioTimelineDiagnostics | undefined,
   audioOnly?: number,
@@ -30,11 +42,6 @@ export function audioTimelineRows(
   if (!d) return "";
   const rows: string[] = [];
   const warn = (s: string) => `<span style="color:#ddaa44">${s}</span>`;
-  const row = (label: string, value: string) =>
-    `      <div class="details-row">\n` +
-    `        <span class="details-label">${label}</span>\n` +
-    `        <span class="details-value">${value}</span>\n` +
-    `      </div>\n`;
 
   if (d.rateMismatch && d.ctxSampleRate !== null && d.bufferSampleRate !== null) {
     rows.push(row("A/V rate", warn(`${d.bufferSampleRate} → ${d.ctxSampleRate} Hz`)));
@@ -115,6 +122,33 @@ export interface DetailsOverlayData {
   totalDecodedBlocks: number;
   /** Estimated network bandwidth (KB/s) from recent fetches. */
   bandwidthEstimate: number;
+  /** Frame currently on screen, for the position readout. Optional so
+   *  non-player callers can omit it. */
+  currentFrame?: number;
+  /** Which decoder handles Opus. `wasm` runs below real-time (PERF.md §6),
+   *  so it is called out rather than shown as a neutral fact. */
+  audioBackend?: "webcodecs" | "wasm";
+  /** Boundary health from `gopTraceStats()`. */
+  gopStats?: GopTraceStats;
+  /** Total compressed size of the file, when known. */
+  fileBytes?: number;
+}
+
+/** `h:mm:ss` / `m:ss` — seconds alone are unreadable past a minute. */
+function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "—";
+  const s = Math.floor(seconds % 60);
+  const m = Math.floor(seconds / 60) % 60;
+  const h = Math.floor(seconds / 3600);
+  const mm = h > 0 ? String(m).padStart(2, "0") : String(m);
+  return `${h > 0 ? `${h}:` : ""}${mm}:${String(s).padStart(2, "0")}`;
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 
@@ -145,6 +179,72 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
   const srcState = data.audioSourceActive
     ? '<span style="color:#44aa66">active</span>'
     : "idle";
+
+  const ok = (t: string) => `<span style="color:#44aa66">${t}</span>`;
+  const warn = (t: string) => `<span style="color:#ddaa44">${t}</span>`;
+  const bad = (t: string) => `<span style="color:#dd6644">${t}</span>`;
+
+  const fps = h.framerate_num / h.framerate_den;
+  const durationSec = fps > 0 ? data.frameCount / fps : 0;
+  const posSec = fps > 0 && data.currentFrame !== undefined ? data.currentFrame / fps : null;
+
+  // The audio backend is the difference between smooth playback and a
+  // multi-second stall at every GOP boundary, so the slow one is flagged.
+  const audioBackendRow =
+    h.audio_codec === 2 && data.audioBackend
+      ? row(
+          "Audio decode",
+          data.audioBackend === "webcodecs"
+            ? ok("WebCodecs (native)")
+            : bad("wasm — below real-time"),
+        )
+      : "";
+
+  // Overall bitrate, which is what tells you whether a file is oversized for
+  // its content far quicker than a byte count does.
+  const bitrateRow =
+    data.fileBytes && durationSec > 0
+      ? row("Bitrate", `${((data.fileBytes * 8) / durationSec / 1000).toFixed(0)} kbps`)
+      : "";
+  const sizeRow = data.fileBytes ? row("File size", formatBytes(data.fileBytes)) : "";
+
+  const g = data.gopStats;
+  const boundarySection =
+    g && g.boundaries > 0
+      ? `
+    <div class="details-section">
+      <div class="details-section-title">GOP boundaries</div>
+${row("Crossed", `${g.boundaries}`)}${row(
+          "Cost",
+          `mean ${g.meanMs.toFixed(1)} ms · p95 ${g.p95Ms.toFixed(1)} ms · max ${g.maxMs.toFixed(0)} ms`,
+        )}${row(
+          "Stalls",
+          g.stalls > 0
+            ? warn(`${g.stalls} over ${GOP_STALL_WARN_MS} ms`)
+            : ok("none"),
+        )}${row(
+          "Served by",
+          `${ok(`${g.swaps} pre-decoded`)}${
+            g.syncDecodes > 0 ? ` · ${warn(`${g.syncDecodes} synchronous`)}` : ""
+          }`,
+        )}${
+          g.silentGops > 0 ? row("Silent GOPs", bad(String(g.silentGops))) : ""
+        }${
+          g.reasons.length > 0
+            ? row(
+                "Decode-ahead",
+                g.reasons
+                  .map(([r, n]) =>
+                    r === "pixel-ceiling" || r === "prefetch-behind"
+                      ? warn(`${r} ${n}\u00d7`)
+                      : `${r} ${n}\u00d7`,
+                  )
+                  .join(" · "),
+              )
+            : ""
+        }    </div>
+    `
+      : "";
 
   return `
     ${data.platforms && data.platforms.length > 0 ? `
@@ -187,7 +287,15 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
         <span class="details-label">Frames</span>
         <span class="details-value">${data.frameCount}</span>
       </div>
-    </div>
+      <div class="details-row">
+        <span class="details-label">Duration</span>
+        <span class="details-value">${formatDuration(durationSec)}${
+          posSec !== null
+            ? ` <span class="details-note">at ${formatDuration(posSec)}</span>`
+            : ""
+        }</span>
+      </div>
+${sizeRow}${bitrateRow}    </div>
     <div class="details-section">
       <div class="details-section-title">Stream</div>
       <div class="details-row">
@@ -201,14 +309,6 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
       <div class="details-row">
         <span class="details-label">Viewport</span>
         <span class="details-value">${data.vpW} × ${data.vpH} px</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">GOP Width</span>
-        <span class="details-value">${data.dimW} px</span>
-      </div>
-      <div class="details-row">
-        <span class="details-label">GOP Height</span>
-        <span class="details-value">${data.dimH} px</span>
       </div>
     </div>
     ${data.totalGopBlocks > 1 ? `
@@ -224,6 +324,7 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
       </div>
     </div>
     ` : ""}
+    ${boundarySection}
     <div class="details-section">
       <div class="details-section-title">Performance</div>
       <div class="details-row">
@@ -231,8 +332,8 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
         <span class="details-value">${decodeLast.toFixed(1)} ms</span>
       </div>
       <div class="details-row">
-        <span class="details-label">FPS (rolling)</span>
-        <span class="details-value">${fpsEstimate}</span>
+        <span class="details-label">Decode rate</span>
+        <span class="details-value">${fpsEstimate} fps <span class="details-note">vs ${fps.toFixed(2)} needed</span></span>
       </div>
       <div class="details-row">
         <span class="details-label">Samples</span>
@@ -255,7 +356,7 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
       </div>
       <div class="details-row">
         <span class="details-label">Pre-decode jobs</span>
-        <span class="details-value">${data.bgDecodesLaunched} run <span class="details-note">${data.bgDecodesSkipped} deduped</span></span>
+        <span class="details-value">${data.bgDecodesLaunched} run <span class="details-note">${data.bgDecodesSkipped} skipped</span></span>
       </div>
       <div class="details-row">
         <span class="details-label">Blocks decoded</span>
@@ -278,8 +379,14 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
         <span class="details-value">${data.cacheHit ? '<span style="color:#44aa66">✓ hit</span>' : 'miss'}</span>
       </div>
       <div class="details-row">
-        <span class="details-label">Audio FLAC</span>
-        <span class="details-value">${data.hasCachedAudio ? '<span style="color:#44aa66">✓</span>' : '—'}</span>
+        <span class="details-label">Audio buf.</span>
+        <span class="details-value">${
+          h.audio_codec === 0
+            ? "—"
+            : data.hasCachedAudio
+              ? ok(`✓ ${audioLabel(h.audio_codec)}`)
+              : "—"
+        }</span>
       </div>
       <div class="details-row">
         <span class="details-label">Buf dur.</span>
@@ -293,7 +400,7 @@ export function buildDetailsOverlayHTML(data: DetailsOverlayData): string {
         <span class="details-label">Audio src</span>
         <span class="details-value">${srcState}</span>
       </div>
-${audioTimelineRows(data.audioTimeline, data.audioOnlyPreDecodes)}    </div>
+${audioBackendRow}${audioTimelineRows(data.audioTimeline, data.audioOnlyPreDecodes)}    </div>
     <div class="details-section">
       <div class="details-section-title">Performance Plot</div>
       <canvas id="perf-plot-canvas" class="perf-plot-canvas" width="280" height="100"></canvas>

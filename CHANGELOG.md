@@ -15,6 +15,21 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Changed
 
+- **F1 details overlay reworked (2026-08-09).** Removed two rows that
+  duplicated data already on screen (`GOP Width`/`GOP Height` repeated
+  *Resolution* verbatim). Corrected two misleading ones: `FPS (rolling)` is
+  `1000/avg(decodeTimes)` — decode throughput, not playback framerate — and is
+  now `Decode rate`, shown against the rate the file actually needs; `Audio
+  FLAC` was a hardcoded label that claimed FLAC on Opus files, and now names
+  the real codec. Added what was missing: **duration and playback position**
+  (neither was shown at all), file size and bitrate, the **audio decode
+  backend** (WebCodecs vs the below-real-time wasm fallback — see PERF.md §6),
+  and a **GOP boundaries** section reading `gopTraceStats()` for mean/p95/max
+  boundary cost, stalls, pre-decoded vs synchronous service, silent GOPs, and
+  decode-ahead outcomes broken out **by reason**. That last one matters: the
+  Cache section's single "skipped" count conflates four causes, two benign and
+  two meaning the boundary just went synchronous.
+
 - **Opus audio now decodes through the browser's WebCodecs `AudioDecoder`
   (2026-08-09).** The wasm build's pure-Rust Opus decoder
   (`vendor/opus-decoder`) was measured at **~26 ms per 20 ms packet**: a
