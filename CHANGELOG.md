@@ -51,21 +51,34 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   the invariant was enforced *only* inside the wasm decoder, with no way to find
   affected files from the CLI.
 
-- **Thumbgrid resampling switched from nearest-neighbour to Lanczos3
-  (2026-08-09, ).** A shared `zmbc-core/src/resample.rs::resample_lanczos3`
-  (separable two-pass Lanczos3, per-pixel normalized weights — solid colours
+- **Thumbgrid resampling switched from nearest-neighbour to bilinear
+  (2026-08-09, ).** A shared `zmbc-core/src/resample.rs::resample_bilinear`
+  (separable two-pass bilinear, per-pixel normalized weights — solid colours
   stay byte-exact, clamped edge taps don't darken borders) replaces the four
   duplicated `downscale_nn` / `stretch_to_cell` copies in `zmbc-inspect`,
   `zmbc-encoder` (thumbgrid + report) and `zmbc-worker-sheet`. The browser
-  generator (`thumbnail-grid.ts`) now Lanczos3-resamples each frame into its
+  generator (`thumbnail-grid.ts`) now bilinear-resamples each frame into its
   160×120 cell via `putImageData`, mirroring the filter in
   `zmbc-web-player-shared/src/resample.ts` — in-browser grids still
   pixel-match the server AVIF grids. NN dropped 3 of every 4 source pixels
-  on a 4× shrink (moire, dropped scanline rows on fine detail); Lanczos
-  averages instead. full-bleed 4:3 geometry and the 64-cell cap are
-  unchanged. Tests: 6 `zmbc-core` resample unit tests + TS `resample.test.ts`
-  mirrors, updated `cell_stretch_*` / `card_poster_*` boundary assertions,
-  all suites green.
+  on a 4× shrink (moire, dropped scanline rows on fine detail); bilinear
+  blends the two nearest pixels instead. Lanczos3 was the initial pick but
+  its negative sinc lobes ring on hard demoscene pixel edges (halos on
+  sprites/text at 160×120) at ~3× the compute — switched to the monotone
+  2-tap tent pre-release, same day. The blend is gamma-correct
+  (linear-light, IEC 61966-2-1): sRGB→linear decode before the passes and
+  re-encode after (alpha stays linear), so high-contrast fine detail
+  (dithering, text at Nyquist) averages to the true light value instead of
+  under-shooting — a 50% checkerboard averages 188 vs 128, and on a real
+  capture the switch shifts ~5 LSB mean / 73 LSB worst-case. Solid colours
+  stay byte-exact (the sRGB round-trip is exact for all 256 inputs); the
+  2px-stripe test now pins the ~188 linear average. Rust/TS u8 outputs
+  verified byte-identical on a real capture plus worst-case synthetic
+  patterns (the `powf`/`Math.pow` transfer functions agree to 1 ULP but
+  never diverge after rounding). full-bleed 4:3 geometry and the
+  64-cell cap are unchanged. Tests: 6 `zmbc-core` resample unit tests + TS
+  `resample.test.ts` mirrors, updated `cell_stretch_*` / `card_poster_*`
+  boundary assertions, all suites green.
 - **`--report` Per-GOP table: Zoom column (2026-08-07, ).** The
   HTML report's Per-GOP detail table (and the terminal per-GOP summary)
   now surfaces the ENCODE-TIME integer-zoom decisions: "2× (640×400 →

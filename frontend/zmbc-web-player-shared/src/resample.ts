@@ -1,62 +1,72 @@
 /**
- * Lanczos3 RGBA resampling — browser mirror of
+ * Gamma-correct bilinear RGBA resampling — browser mirror of
  * `zmbc-core/src/resample.rs`.
  *
  * The native thumbgrid generators (`zmbc-encoder`, `zmbc-inspect`,
  * `zmbc-worker-sheet`) downscale each GOP keyframe into the fixed 4:3
- * thumbgrid cell with the shared Lanczos3 filter in `zmbc-core`. This
+ * thumbgrid cell with the shared bilinear filter in `zmbc-core`. This
  * module is the exact TS port of that filter, so the in-browser grid
  * generator (local files / fallback consumers) pixel-matches the
  * server-generated grids for the same source frame.
  *
- * Separable two-pass Lanczos-3 (windowed sinc, support radius 3):
- * horizontal pass then vertical pass. Weights are normalized per output
- * pixel, which keeps a constant input byte-exact (solid colours stay
- * solid) and absorbs clamped edge taps so borders don't darken. The
- * mapping is centre-aligned — `src = (dst + 0.5) * src_size / dst_size -
- * 0.5` — and source indices are clamped (replicate edge pixels).
+ * Separable two-pass bilinear (2-tap tent): horizontal pass then vertical
+ * pass. The initial kernel was Lanczos3, but for the fixed 160×120
+ * cells over hard demoscene pixel edges Lanczos's negative sinc lobes
+ * ring — halos on sprites, text and 1-px details — and its 6-tap
+ * footprint costs ~3× the compute for no visible gain at this scale.
+ * Bilinear is monotone (no ringing), cheap, and still fixes the NN
+ * artefacts: every output pixel blends the two nearest source pixels
+ * instead of dropping 3 of every 4 on a 4× shrink. (Honest caveat: with
+ * only 2 taps the anti-aliasing is phase-dependent — detail that sits
+ * exactly on the sampling grid averages out (the 2px-stripe test), while
+ * off-grid high-frequency content can still alias. That is the accepted
+ * trade of a 2-tap kernel at this cell size.) Weights are
+ * normalized per output pixel, which keeps a constant input byte-exact
+ * (solid colours stay solid) and absorbs clamped edge taps so borders
+ * don't darken. The mapping is centre-aligned — `src = (dst + 0.5) *
+ * src_size / dst_size - 0.5` — and source indices are clamped (replicate
+ * edge pixels).
+ *
+ * **Gamma (linear-light) blending.** Pixels are decoded from sRGB
+ * (IEC 61966-2-1) to linear light before the horizontal pass, blended in
+ * linear space, and re-encoded to sRGB before returning — matching the
+ * Rust kernel. Alpha is linear and is never transfer-mapped. The
+ * transfer functions use `Math.pow` (this file) / `powf` (Rust), which
+ * agree to within 1 ULP but are not bit-identical implementations; the
+ * rounded u8 output has been verified to match on real captures and
+ * worst-case synthetic patterns.
  */
-
-const LANCZOS_A = 3;
-
-/** Normalized sinc. */
-function sinc(x: number): number {
-  if (x === 0) return 1;
-  const px = Math.PI * x;
-  return Math.sin(px) / px;
-}
-
-/** Lanczos windowed sinc: `sinc(x) * sinc(x / a)` for `|x| < a`, else 0. */
-function lanczos(x: number): number {
-  if (Math.abs(x) >= LANCZOS_A) return 0;
-  return sinc(x) * sinc(x / LANCZOS_A);
-}
 
 interface Taps {
   offsets: number[];
   weights: number[];
 }
 
-/** Build the normalized tap table for output coordinate `dst` when
- *  resampling `srcSize` → `dstSize` along one axis. Tap weights sum to 1,
- *  so constant regions are preserved exactly and clamped edge taps don't
- *  darken the border. */
+/** Build the tap table for output coordinate `dst` when resampling
+ *  `srcSize` → `dstSize` along one axis. Bilinear picks the two source
+ *  pixels around the mapped centre with weights `1-frac` / `frac`; they
+ *  sum to 1, so constant regions are preserved exactly and clamped edge
+ *  taps don't darken the border. */
 function buildTaps(srcSize: number, dstSize: number, dst: number): Taps {
   const center = ((dst + 0.5) * srcSize) / dstSize - 0.5;
-  const base = Math.floor(center);
-  const offsets: number[] = [];
-  const weights: number[] = [];
-  let wsum = 0;
-  // Support radius `a` → 2a taps: base-(a-1) ..= base+a (6 taps for a=3).
-  for (let k = -(LANCZOS_A - 1); k <= LANCZOS_A; k++) {
-    const srcIdx = base + k;
-    const w = lanczos(center - srcIdx);
-    offsets.push(srcIdx);
-    weights.push(w);
-    wsum += w;
-  }
-  for (let i = 0; i < weights.length; i++) weights[i] /= wsum;
-  return { offsets, weights };
+  const x0 = Math.floor(center);
+  const frac = center - x0;
+  return { offsets: [x0, x0 + 1], weights: [1 - frac, frac] };
+}
+
+/** sRGB (IEC 61966-2-1) encoded [0, 1] → linear-light [0, 1]. */
+function srgbToLinear(e: number): number {
+  return e <= 0.04045 ? e / 12.92 : Math.pow((e + 0.055) / 1.055, 2.4);
+}
+
+/** Linear-light [0, 1] → sRGB-encoded [0, 1]. Inputs are clamped to
+ *  [0, 1] first (negative kernel taps can overshoot below black / above
+ *  white, and `Math.pow` of a negative base is NaN) — below-black → 0,
+ *  above-white → 255, matching the Rust kernel. */
+function linearToSrgb(l: number): number {
+  if (l <= 0) return 0;
+  if (l >= 1) return 1;
+  return l <= 0.0031308 ? l * 12.92 : 1.055 * Math.pow(l, 1 / 2.4) - 0.055;
 }
 
 /** Clamp + round a float channel to a u8.
@@ -73,15 +83,15 @@ function toU8(v: number): number {
 
 /**
  * Resample an RGBA buffer from `width × height` to `outW × outH` with a
- * separable two-pass Lanczos3 filter. Handles both down- and up-scaling
- * (the thumbgrid cell stretch is usually a downscale; the card poster can
- * upscale tiny sources).
+ * separable two-pass bilinear filter in linear light. Handles both down-
+ * and up-scaling (the thumbgrid cell stretch is usually a downscale; the
+ * card poster can upscale tiny sources).
  *
  * Mirrors the old `downscale_nn` contract:
  * - identity (`outW === width && outH === height`) returns a copy;
  * - zero dimensions return an empty buffer.
  */
-export function resampleLanczos3(
+export function resampleBilinear(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
@@ -93,7 +103,13 @@ export function resampleLanczos3(
     return new Uint8ClampedArray(0);
   }
 
+  // Decode LUT: 8-bit sRGB → linear light (256 pows, computed once per
+  // call — the horizontal pass then just indexes it).
+  const linLut = new Float64Array(256);
+  for (let i = 0; i < 256; i++) linLut[i] = srgbToLinear(i / 255);
+
   // ── Horizontal pass: rgba (w × h) → tmp (ow × h), f64 RGBA ────────
+  // RGB channels are stored in LINEAR light; alpha stays raw (linear).
   const tmp = new Float64Array(outW * height * 4);
   const hTaps: Taps[] = [];
   for (let d = 0; d < outW; d++) hTaps.push(buildTaps(width, outW, d));
@@ -111,9 +127,9 @@ export function resampleLanczos3(
         const s = Math.min(Math.max(taps.offsets[t], 0), width - 1);
         const wt = taps.weights[t];
         const p = srcRow + s * 4;
-        r += rgba[p] * wt;
-        g += rgba[p + 1] * wt;
-        b += rgba[p + 2] * wt;
+        r += linLut[rgba[p]] * wt;
+        g += linLut[rgba[p + 1]] * wt;
+        b += linLut[rgba[p + 2]] * wt;
         a += rgba[p + 3] * wt;
       }
       const o = dstRow + x * 4;
@@ -125,6 +141,7 @@ export function resampleLanczos3(
   }
 
   // ── Vertical pass: tmp (ow × h) → out (ow × oh), u8 ───────────────
+  // RGB channels are encoded back to sRGB; alpha stays linear.
   const out = new Uint8ClampedArray(outW * outH * 4);
   const vTaps: Taps[] = [];
   for (let d = 0; d < outH; d++) vTaps.push(buildTaps(height, outH, d));
@@ -146,9 +163,9 @@ export function resampleLanczos3(
         a += tmp[p + 3] * wt;
       }
       const o = (y * outW + x) * 4;
-      out[o] = toU8(r);
-      out[o + 1] = toU8(g);
-      out[o + 2] = toU8(b);
+      out[o] = toU8(linearToSrgb(r) * 255);
+      out[o + 1] = toU8(linearToSrgb(g) * 255);
+      out[o + 2] = toU8(linearToSrgb(b) * 255);
       out[o + 3] = toU8(a);
     }
   }

@@ -11,7 +11,7 @@
 //!
 //! 1. **Extract** — for each GOP, decompress only `[0..keyframe_decompressed]`
 //!    of the video payload ([`zmbc_core::decompress_prefix`] keyframe
-//!    early-stop — no delta decoding), decode the keyframe, Lanczos3-resample
+//!    early-stop — no delta decoding), decode the keyframe, bilinear-resample
 //!    to a fixed cell size (shared filter in `zmbc-core`).
 //! 2. **Shard** — compose cells into sheets of ≤ `max_cells_per_sheet` (64).
 //!    A 64-cell shard is O(1) regardless of input length, keeping the grid

@@ -65,7 +65,7 @@ pub use opus::{
     split_opus_packets, GopSpanFit, OpusTrim, SpanVerdict, SPAN_ROUNDING_TOLERANCE,
 };
 pub use reader::ZmbcReader;
-pub use resample::resample_lanczos3;
+pub use resample::resample_bilinear;
 pub use seekable::SeekableZmbcReader;
 
 // ── Backward-compat aliases ─────────────────────────────────────────────

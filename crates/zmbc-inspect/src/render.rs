@@ -101,19 +101,19 @@ fn encode_avif_base64(rgba: &[u8], width: u32, height: u32) -> Result<String, St
 }
 
 /// Stretch a frame into a thumbnail grid cell with the shared
-/// Lanczos3 resampler.
+/// bilinear resampler.
 ///
 /// Every cell is the frame stretched to the fixed cell size (default
 /// 160×120 = 4:3), so cells always fill the browse-card box regardless of
 /// the source's aspect ratio — non-4:3 content appears slightly stretched
 /// (the 4:3 display convention), never letterboxed. The shared filter
-/// replaces the old nearest-neighbour `downscale_nn`: it averages the
+/// replaces the old nearest-neighbour `downscale_nn`: it blends the
 /// source pixels a thumbnailed region covers (no dropped scanline rows,
 /// no moiré on fine detail) while normalized weights keep palette /
 /// flat-colour demoscene content byte-exact. Mirrors `zmbc-encoder`'s
 /// `stretch_to_cell`.
 pub fn stretch_to_cell(rgba: &[u8], width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u8> {
-    zmbc_core::resample_lanczos3(rgba, width, height, cell_w, cell_h)
+    zmbc_core::resample_bilinear(rgba, width, height, cell_w, cell_h)
 }
 
 #[cfg(test)]

@@ -8,13 +8,13 @@
 //! - decompress only `[0..keyframe_decompressed]` of the video payload via
 //!   [`zmbc_core::decompress_prefix`] (no delta decoding);
 //! - decode exactly the keyframe (`n_minus_one = 0`);
-//! - Lanczos3-resample to the fixed cell size (shared filter in
+//! - bilinear-resample to the fixed cell size (shared filter in
 //!   `zmbc-core`).
 
 use std::io::Cursor;
 
 use zmbc_core::{
-    decompress_prefix, resample_lanczos3, ContainerBlock, GopStreamDecoder, SeekableZmbcReader,
+    decompress_prefix, resample_bilinear, ContainerBlock, GopStreamDecoder, SeekableZmbcReader,
     ZmbzDecoder,
 };
 
@@ -30,9 +30,9 @@ pub const DEFAULT_CELL_H: u32 = 120;
 pub struct ExtractOptions {
     /// Grid columns. Defaults to [`DEFAULT_COLS`].
     pub cols: u32,
-    /// Cell width after Lanczos3 resample. Defaults to [`DEFAULT_CELL_W`].
+    /// Cell width after bilinear resample. Defaults to [`DEFAULT_CELL_W`].
     pub cell_w: u32,
-    /// Cell height after Lanczos3 resample. Defaults to [`DEFAULT_CELL_H`].
+    /// Cell height after bilinear resample. Defaults to [`DEFAULT_CELL_H`].
     pub cell_h: u32,
     /// Maximum number of GOP keyframes to extract (0 = all). This bounds grid
     /// size + encode cost server-side on long captures; consumers can tell a
@@ -140,7 +140,7 @@ pub fn extract_keyframe_cells(
             .map_err(|e| format!("decode keyframe GOP #{gop_index}: {e}"))?
             .ok_or_else(|| format!("GOP #{gop_index}: empty keyframe"))?;
 
-        let rgba = resample_lanczos3(
+        let rgba = resample_bilinear(
             &df.pixels,
             df.width as u32,
             df.height as u32,
@@ -340,20 +340,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn resample_lanczos3_matches_reference_shapes() {
+    fn resample_bilinear_matches_reference_shapes() {
         // Identity when sizes match.
         let rgba = vec![0u8; 8 * 8 * 4];
-        let out = resample_lanczos3(&rgba, 8, 8, 8, 8);
+        let out = resample_bilinear(&rgba, 8, 8, 8, 8);
         assert_eq!(out.len(), 8 * 8 * 4);
         // Half resolution.
-        let out = resample_lanczos3(&rgba, 8, 8, 4, 4);
+        let out = resample_bilinear(&rgba, 8, 8, 4, 4);
         assert_eq!(out.len(), 4 * 4 * 4);
         // Zero-guard.
-        assert!(resample_lanczos3(&rgba, 8, 8, 0, 4).is_empty());
-        // Solid colour survives byte-exact (normalized Lanczos weights).
+        assert!(resample_bilinear(&rgba, 8, 8, 0, 4).is_empty());
+        // Solid colour survives byte-exact (normalized bilinear weights).
         let solid: [u8; 4] = [10, 20, 30, 255];
         let buf = (0..16 * 16).flat_map(|_| solid).collect::<Vec<_>>();
-        let out = resample_lanczos3(&buf, 16, 16, 32, 32);
+        let out = resample_bilinear(&buf, 16, 16, 32, 32);
         assert!(out.chunks(4).all(|p| p == &solid[..]));
     }
 

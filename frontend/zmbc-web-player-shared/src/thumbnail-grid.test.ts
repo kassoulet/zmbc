@@ -23,7 +23,7 @@ import type { Decoder, DecodedFrameAt } from "./decoder";
 // generateThumbnailGrid at line 103 (ctx.fillStyle = "#000").
 // We install a mock CanvasRenderingContext2D on the prototype.
 // putImageData records its (data, x, y) args so tests can assert the
-// cell-stretch geometry (each cell is a Lanczos3-resampled 160×120).
+// cell-stretch geometry (each cell is a bilinear-resampled 160×120).
 
 const putImageDataCalls: Array<{ data: ImageData; x: number; y: number }> = [];
 
@@ -337,7 +337,7 @@ describe("generateThumbnailGrid", () => {
     expect(result).not.toBeNull();
     expect(putImageDataCalls.length).toBe(3);
     for (const { data, x, y } of putImageDataCalls) {
-      // Full-bleed 4:3 cell (Lanczos3-resampled), no letterbox offsets.
+      // Full-bleed 4:3 cell (bilinear-resampled), no letterbox offsets.
       expect(data.width).toBe(160);
       expect(data.height).toBe(120);
       // Each cell starts at a grid position — not shifted by ox/oy.

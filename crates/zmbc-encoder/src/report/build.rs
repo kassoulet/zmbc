@@ -335,9 +335,9 @@ pub fn build_thumbgrid(zmbc_path: &Path) -> Result<Option<ReportThumbGrid>, Stri
 }
 
 /// Stretch a flat RGBA buffer to `(cell_w, cell_h)` with the shared
-/// Lanczos3 resampler, matching the browse-card grids.
+/// bilinear resampler, matching the browse-card grids.
 fn stretch_to_cell(rgba: &[u8], width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u8> {
-    zmbc_core::resample_lanczos3(rgba, width, height, cell_w, cell_h)
+    zmbc_core::resample_bilinear(rgba, width, height, cell_w, cell_h)
 }
 
 /// Decode `capture_points` (pre-formatted caption + frame index)

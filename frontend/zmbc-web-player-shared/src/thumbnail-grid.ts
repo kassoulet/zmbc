@@ -30,7 +30,7 @@
 
 import { Decoder } from "./decoder";
 import { canvasToDataURL } from "./image-format";
-import { resampleLanczos3 } from "./resample";
+import { resampleBilinear } from "./resample";
 import { TIMEOUT_CATALOG } from "./timeouts";
 import { traceFetch } from "./fetch-trace";
 
@@ -282,14 +282,14 @@ export async function generateThumbnailGrid(
       const dec = await decoder.decodeFrameAt(frameIdx);
       if (signal?.aborted) return null;
 
-      // Lanczos3-resample the frame to the fixed cell size (4:3) — the
+      // Bilinear-resample the frame to the fixed cell size (4:3) — the
       // browser mirror of the shared `zmbc-core` resampler, so
       // in-browser grids pixel-match the server-generated AVIF grids.
       // The cell is the full frame stretched to fill it, matching the
       // browse cards — the card box and every thumbgrid cell are 4:3, so
       // non-4:3 content is slightly stretched (the 4:3 display
       // convention), never letterboxed.
-      const resized = resampleLanczos3(
+      const resized = resampleBilinear(
         new Uint8ClampedArray(dec.pixels),
         dec.width,
         dec.height,

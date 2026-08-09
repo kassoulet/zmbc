@@ -294,11 +294,11 @@ fn decode_keyframe(
 /// box regardless of the source's aspect ratio. Non-4:3 content appears
 /// slightly stretched (the 4:3 display convention) and is never
 /// letterboxed. Mirrors `zmbc-inspect`'s `stretch_to_cell`. The shared
-/// Lanczos3 resampler replaces the old
-/// nearest-neighbour downscale: it averages instead of dropping source
+/// bilinear resampler replaces the old
+/// nearest-neighbour downscale: it blends instead of dropping source
 /// rows, so fine detail no longer aliases.
 fn stretch_to_cell(rgba: &[u8], width: u32, height: u32, cell_w: u32, cell_h: u32) -> Vec<u8> {
-    zmbc_core::resample_lanczos3(rgba, width, height, cell_w, cell_h)
+    zmbc_core::resample_bilinear(rgba, width, height, cell_w, cell_h)
 }
 
 /// Stretch a decoded frame into the fixed 4:3 card poster (320×240).
@@ -636,9 +636,10 @@ mod tests {
 
     /// A frame wider than 4:3 is stretched to fill the whole cell — no
     /// black bars top/bottom, content reaches every row. The red/blue
-    /// boundary (src row 100) lands around dst row 60; Lanczos
-    /// smears it into a blend zone instead of a hard cut, and rows far
-    /// from the boundary stay pure.
+    /// boundary (src row 100) lands around dst row 60; bilinear
+    /// blends only the two nearest rows, so the step stays sharp (the
+    /// blend zone is at most one output row wide) and rows far from the
+    /// boundary stay pure.
     #[test]
     fn cell_stretch_fills_wider_than_4_3_frame() {
         // 320×200 (8:5): stretched 1.2× vertically into the 160×120 cell.
@@ -678,7 +679,7 @@ mod tests {
             "row 80 must already be blue, got {:?}",
             px(80, 80)
         );
-        // Lanczos keeps the step edge at the same row NN put it (geometry
+        // Bilinear keeps the step edge at the same row NN put it (geometry
         // preservation, ) — the anti-aliasing win shows on periodic
         // content instead (covered in `zmbc-core` resample tests).
         let first_blue = (0..120)
@@ -692,8 +693,9 @@ mod tests {
 
     /// A frame taller than 4:3 is stretched to fill the whole cell — no
     /// black bars left/right, content reaches every column. The red/blue
-    /// boundary (src col 100) lands around dst col 80; Lanczos
-    /// smears it into a blend zone instead of a hard cut.
+    /// boundary (src col 100) lands around dst col 80; bilinear
+    /// keeps the step edge sharp (blend zone at most one output column
+    /// wide).
     #[test]
     fn cell_stretch_fills_taller_than_4_3_frame() {
         // 200×400 (1:2): stretched 0.8× horizontally into the 160×120 cell.
@@ -737,7 +739,7 @@ mod tests {
             "col 120 must already be blue, got {:?}",
             px(120, 60)
         );
-        // Lanczos keeps the step edge at the same column NN put it
+        // Bilinear keeps the step edge at the same column NN put it
         // (geometry preservation, ).
         let first_blue = (0..160)
             .find(|&x| blue(&px(x, 60)))
