@@ -888,6 +888,50 @@ impl<'a> GopStreamDecoder<'a> {
         }
     }
 
+    /// Reconstruct a stream at a previously saved position.
+    ///
+    /// `new` always starts at the GOP's keyframe. A caller that yields frames
+    /// across several calls (the wasm decoder's batch API) cannot hold this
+    /// borrow between them, so it saves [`Self::position`] and rebuilds here.
+    ///
+    /// `cursor` and `frames_remaining` MUST come from `position()` on a stream
+    /// over the same `decompressed` body; any other pair decodes garbage.
+    pub fn resume(
+        decoder: &'a mut ZmbzDecoder,
+        decompressed: &'a [u8],
+        keyframe_decompressed: u32,
+        cursor: usize,
+        frames_remaining: u32,
+    ) -> Self {
+        GopStreamDecoder {
+            decoder,
+            decompressed,
+            cursor,
+            keyframe_decompressed: keyframe_decompressed as usize,
+            // `try_next` treats `frames_remaining == total_frames` as "still
+            // at the keyframe, decode it". A resumed stream is by
+            // construction never at that starting position again (`new`
+            // already consumed at least the keyframe before anyone could
+            // call `position()`), so `total_frames` must NOT equal the
+            // resumed `frames_remaining` or the keyframe body gets replayed
+            // against `cursor`/`decompressed` values that no longer line up
+            // with it — confirmed by setting this field to plain
+            // `frames_remaining` and watching
+            // `resume_at_a_saved_position_matches_an_uninterrupted_pass` fail
+            // with a `TruncatedFrame` error instead of passing.
+            // `frames_remaining + 1` keeps the two fields permanently
+            // unequal for the rest of this stream's life (frames_remaining
+            // only ever decreases), so the branch can never fire again.
+            total_frames: frames_remaining + 1,
+            frames_remaining,
+        }
+    }
+
+    /// `(cursor, frames_remaining)` — everything [`Self::resume`] needs.
+    pub fn position(&self) -> (usize, u32) {
+        (self.cursor, self.frames_remaining)
+    }
+
     /// Decode the next frame in the GOP.
     ///
     /// Returns `Ok(None)` when all frames have been yielded.
@@ -3824,5 +3868,95 @@ mod tests {
             result2,
             Err(ZmbzError::GopInnerByteRangeInvalid { .. })
         ));
+    }
+
+    /// Shared fixture: a tiny 3-frame RGB565 GOP on an 8×8 canvas, already
+    /// decompressed — the input shape `GopStreamDecoder::new`/`resume`
+    /// expect. Mirrors the fixture inlined in
+    /// `gop_stream_decoder_byte_parity_against_decode_gop_atomic` (same
+    /// frame contents, same encode-then-decompress dance) factored out so
+    /// `resume`'s test doesn't duplicate it.
+    fn tiny_gop_fixture() -> (Vec<u8>, u32, u32, u16, u16, u8) {
+        use crate::ZmbzEncoder;
+
+        let (w, h) = (8u16, 8u16);
+        let bpp: u8 = 16;
+        let n = w as usize * h as usize;
+
+        // f0: solid red. f1: pixel (0,0) → green. f2: pixel (1,0) → blue.
+        let f0: Vec<u8> = (0..n).flat_map(|_| 0xF800u16.to_le_bytes()).collect();
+        let mut f1 = f0.clone();
+        f1[0..2].copy_from_slice(&0x07E0u16.to_le_bytes());
+        let mut f2 = f1.clone();
+        f2[2..4].copy_from_slice(&0x001Fu16.to_le_bytes());
+
+        let mut enc = ZmbzEncoder::new(w, h, PixelFormat::Rgb565, CompressionType::Zlib);
+        let video = enc
+            .encode_gop_atomic_video(&[&f0, &f1, &f2], None)
+            .expect("encode_gop_atomic_video K=3 RGB565");
+        let n_minus_one = 2u32;
+
+        let decompressed = crate::decompress(
+            &video.gop_video_payload,
+            CompressionType::Zlib,
+            video.gop_video_uncompressed as usize,
+        )
+        .expect("decompress to streaming entry-point");
+
+        (
+            decompressed,
+            video.keyframe_decompressed,
+            n_minus_one,
+            w,
+            h,
+            bpp,
+        )
+    }
+
+    /// Splitting a GOP decode across two `GopStreamDecoder` instances must
+    /// produce exactly what one uninterrupted pass produces. This is what lets
+    /// the wasm decoder hand out one batch per call.
+    #[test]
+    fn resume_at_a_saved_position_matches_an_uninterrupted_pass() {
+        let (decompressed, kf_len, n_minus_one, w, h, bpp) = tiny_gop_fixture();
+        let total = n_minus_one + 1;
+
+        // Reference: one pass.
+        let mut dec_a = ZmbzDecoder::try_new(w, h, bpp).expect("decoder");
+        let mut stream_a = GopStreamDecoder::new(&mut dec_a, &decompressed, kf_len, n_minus_one);
+        let mut want: Vec<Vec<u8>> = Vec::new();
+        while let Some(f) = stream_a.try_next().expect("decode") {
+            want.push(f.pixels);
+        }
+        assert_eq!(want.len() as u32, total, "fixture must yield every frame");
+
+        // Split: stop after the first frame, save position, resume.
+        let mut dec_b = ZmbzDecoder::try_new(w, h, bpp).expect("decoder");
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        let saved = {
+            let mut stream_b =
+                GopStreamDecoder::new(&mut dec_b, &decompressed, kf_len, n_minus_one);
+            got.push(
+                stream_b
+                    .try_next()
+                    .expect("decode")
+                    .expect("frame 0")
+                    .pixels,
+            );
+            stream_b.position()
+        };
+        let mut stream_c =
+            GopStreamDecoder::resume(&mut dec_b, &decompressed, kf_len, saved.0, saved.1);
+        while let Some(f) = stream_c.try_next().expect("decode") {
+            got.push(f.pixels);
+        }
+
+        assert_eq!(got.len(), want.len(), "frame count must match");
+        for (i, (a, b)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(
+                a, b,
+                "frame {i} differs between resumed and single-pass decode"
+            );
+        }
     }
 }
