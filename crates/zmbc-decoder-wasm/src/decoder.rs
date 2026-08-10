@@ -1267,6 +1267,22 @@ impl ZmbcWasmDecoder {
         block_bytes: &[u8],
         gop_start_frame: u32,
     ) -> Result<GopStreamInfo, JsValue> {
+        self.open_gop_stream_impl(block_bytes, gop_start_frame)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Logic behind [`Self::open_gop_stream`], kept `String`-erroring and
+    /// free of `JsValue` so it is callable from native `cargo test` — a
+    /// `JsValue` (even just constructing one via `JsValue::from_str` on an
+    /// error path) calls a wasm-bindgen imported function that panics
+    /// ("function not implemented on non-wasm32 targets") outside a real
+    /// wasm host. The `#[wasm_bindgen]` wrapper above is the only place
+    /// that touches `JsValue`.
+    fn open_gop_stream_impl(
+        &mut self,
+        block_bytes: &[u8],
+        gop_start_frame: u32,
+    ) -> Result<GopStreamInfo, String> {
         let block_payload = block_payload_from_bytes(block_bytes);
         let mut cursor = Cursor::new(block_payload);
         let block = zmbc_core::read_container_block(
@@ -1289,6 +1305,20 @@ impl ZmbcWasmDecoder {
         };
         self.decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, gop_bpp)
             .ok_or_else(|| "failed to create decoder for streaming GOP".to_string())?;
+        // `self.decoder` is now replaced, exactly the state
+        // `decode_frame_block`/`seek_and_replay` mutate alongside their own
+        // `cache_seq` bump — so any frame memoised from a previous
+        // (possibly different-resolution) GOP must be invalidated right
+        // here, before any of the `?`s below. Every following step
+        // (decompress, `resolve_block_audio`) is fallible; an early return
+        // from one of them must not leave `self.decoder` replaced while the
+        // memo epoch still reads as fresh — `decode_frame`'s staleness
+        // check (`target == cached_target && cache_seq == cached_seq`)
+        // would then still pass and hand back RGBA decoded by a decoder
+        // that no longer exists. Bumping early is strictly safe: the worst
+        // case is invalidating a memo that would still have been usable,
+        // costing one re-decode.
+        self.cache_seq += 1;
 
         let decompressed = zmbc_core::decompress(
             &g.video.gop_video_payload,
@@ -1297,19 +1327,10 @@ impl ZmbcWasmDecoder {
         )
         .map_err(|e| e.to_string())?;
 
-        self.resolve_block_audio(&g, gop_start_frame)
-            .map_err(|e| JsValue::from_str(&e))?;
+        self.resolve_block_audio(&g, gop_start_frame)?;
 
         self.last_gop_width = g.gop_width;
         self.last_gop_height = g.gop_height;
-        // opening a stream replaces `self.decoder` and the GOP's
-        // dims exactly as `decode_frame_block`/`seek_and_replay` do, so any
-        // frame memoised from a previous (possibly different-resolution)
-        // GOP must be invalidated the same way — otherwise `decode_frame`'s
-        // staleness check (`target == cached_target && cache_seq ==
-        // cached_seq`) would still pass and hand back stale RGBA through a
-        // zero-copy view.
-        self.cache_seq += 1;
         let frame_count = g.frame_count as u32;
         self.open_gop = Some(crate::gop_stream::GopStream::new(
             decompressed,
@@ -2652,6 +2673,29 @@ mod stream_tests_fixture {
         block_bytes
     }
 
+    /// A GOP whose video parses and decompresses fine but whose audio does
+    /// not — `open_gop_stream` gets past `self.decoder = ...` (the point
+    /// the memo must already be invalidated) and only then fails inside
+    /// `resolve_block_audio`. `gop_audio_payload` is non-empty but not a
+    /// valid zlib stream (the test's header uses `CompressionType::Zlib`
+    /// with no raw-audio flag), so `zmbc_core::decompress_audio` errors.
+    pub fn block_with_unparseable_audio() -> Vec<u8> {
+        let frame = vec![0x11u8; (W as usize) * (H as usize) * 4];
+        let mut enc = zmbc_core::ZmbzEncoder::new(W, H, PixelFormat::Xrgb8888, COMPRESSION);
+        let video = enc
+            .encode_gop_atomic_video(&[&frame], None)
+            .expect("encode gop3");
+        let bad_audio = GopAudioStream {
+            gop_audio_compressed: 4,
+            gop_audio_uncompressed: 64,
+            gop_audio_payload: vec![0xDE, 0xAD, 0xBE, 0xEF], // not a valid zlib stream
+        };
+        let block = GopBlock::with_audio(1, video, bad_audio, W, H, 0xFF);
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).expect("write block3");
+        block_bytes
+    }
+
     fn parse(block_bytes: &[u8]) -> GopBlock {
         let mut cursor = Cursor::new(block_bytes);
         let parsed = zmbc_core::read_container_block(&mut cursor, 0, false, false)
@@ -2734,16 +2778,18 @@ mod stream_tests {
     /// `js_sys::Uint8Array`, which panics ("cannot call wasm-bindgen
     /// imported functions on non-wasm targets") outside an actual wasm
     /// runtime — precisely why every other native test in this crate
-    /// avoids calling `decode_frame_block`/`decode_frame` at all. So this
-    /// test sets the private `cache_seq`/`cached_seq`/`cached_pixels`
-    /// fields directly (reachable because this test lives inside
-    /// `decoder`) to the exact state `decode_frame_block` leaves behind
-    /// after memoising a frame — `cache_seq == cached_seq` plus a
-    /// non-empty `cached_pixels`, the two conditions `decode_frame`'s
-    /// cache-hit check requires — then calls the real `open_gop_stream`
-    /// and asserts the invariant that must break the hit.
-    #[test]
-    fn open_gop_stream_invalidates_the_a10_frame_memo_cache() {
+    /// avoids calling `decode_frame_block`/`decode_frame` at all. So these
+    /// tests set the private `cache_seq`/`cached_seq`/`cached_pixels`
+    /// fields directly (reachable because they live inside `decoder`) to
+    /// the exact state `decode_frame_block` leaves behind after memoising a
+    /// frame — `cache_seq == cached_seq` plus a non-empty `cached_pixels`,
+    /// the two conditions `decode_frame`'s cache-hit check requires — then
+    /// call the real `open_gop_stream` and assert the invariant that must
+    /// break the hit.
+    /// A decoder with the memo primed as if `decode_frame_block` had
+    /// just cached GOP 1's last frame (`epoch` used for both `cache_seq`
+    /// and `cached_seq` so they start equal — a live hit).
+    fn decoder_with_primed_memo(epoch: u32) -> super::ZmbcWasmDecoder {
         use zmbc_core::{chunk::write_chunk, AudioCodec, CompressionType, Framerate, PixelFormat};
         use zmbc_encoder::header_factory::build_header;
 
@@ -2769,21 +2815,21 @@ mod stream_tests {
         write_chunk(&mut file_buf, b"ZMBC", &header_bytes[4..]).expect("write ZMBC chunk");
 
         let mut dec = super::ZmbcWasmDecoder::new(&file_buf).expect("construct decoder");
-
-        // Simulate exactly what `decode_frame_block` leaves behind after
-        // memoising GOP 1's last frame: a fresh, matching epoch and a
-        // non-empty cached buffer — the two conditions `decode_frame`'s
-        // `target == cached_target && cache_seq == cached_seq &&
-        // !cached_pixels.is_empty()` check requires for a hit.
-        dec.cache_seq = 7;
-        dec.cached_seq = 7;
+        dec.cache_seq = epoch;
+        dec.cached_seq = epoch;
         dec.cached_target = 20;
         dec.cached_pixels = vec![0xEE; 24 * 12 * 4];
+        dec
+    }
+
+    #[test]
+    fn open_gop_stream_invalidates_the_a10_frame_memo_cache() {
+        let mut dec = decoder_with_primed_memo(7);
 
         // Open a stream on GOP 2 — a different resolution — the same way
         // the JS player would after finishing GOP 1's playback.
         let block2 = super::stream_tests_fixture::block2();
-        dec.open_gop_stream(&block2, 21)
+        dec.open_gop_stream_impl(&block2, 21)
             .expect("open stream on gop 2");
 
         assert_ne!(
@@ -2796,6 +2842,46 @@ mod stream_tests {
         assert_eq!(
             dec.cache_seq, 8,
             "open_gop_stream must bump cache_seq exactly once"
+        );
+    }
+
+    /// The epoch bump must survive a **partial failure**: `open_gop_stream`
+    /// replaces `self.decoder` and only afterwards calls
+    /// `resolve_block_audio`, which is fallible. If the bump sat after that
+    /// call (as it did in an earlier version of this fix), an audio error
+    /// would return `Err` *before* the bump ran, leaving `self.decoder`
+    /// replaced but the memo epoch untouched — `decode_frame` would then
+    /// serve pixels decoded by a decoder that no longer matches the
+    /// previously cached GOP.
+    ///
+    /// `stream_tests_fixture::block_with_unparseable_audio` has a video
+    /// payload that decodes fine but a `gop_audio_payload` that is not a
+    /// valid zlib stream (the fixture header has no raw-audio flag, so it's
+    /// decompressed as zlib) — the cheapest way found to make
+    /// `resolve_block_audio` return `Err` while still getting past the
+    /// `self.decoder = ...` line.
+    #[test]
+    fn open_gop_stream_invalidates_the_memo_even_when_audio_resolution_fails() {
+        let mut dec = decoder_with_primed_memo(3);
+
+        let bad_block = super::stream_tests_fixture::block_with_unparseable_audio();
+        let result = dec.open_gop_stream_impl(&bad_block, 21);
+
+        assert!(
+            result.is_err(),
+            "the fixture's audio payload must actually fail to decompress \
+             for this test to exercise the partial-failure path"
+        );
+        assert_ne!(
+            dec.cache_seq, dec.cached_seq,
+            "open_gop_stream must invalidate the memo cache even when \
+             it returns Err from a later step (resolve_block_audio) — \
+             self.decoder was already replaced by the time that step ran, \
+             so the epoch bump must not be gated behind it"
+        );
+        assert_eq!(
+            dec.cache_seq, 4,
+            "the epoch must have moved exactly once despite the error"
         );
     }
 }
