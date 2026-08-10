@@ -90,6 +90,10 @@ pub(crate) mod diag {
 /// Opus is encoded at the canonical 48 kHz rate by the native encoder.
 const OPUS_PCM_SAMPLE_RATE: u32 = 48_000;
 
+/// Frames per `stream_next_batch` call. Sizes the wasm-side scratch buffer:
+/// 8 x 800 x 600 x 4 = 15.4 MiB, against 467 MiB for a whole 255-frame GOP.
+const STREAM_BATCH_MAX: u32 = 8;
+
 /// Exact audio sample count for a GOP at its absolute timeline position.
 /// Thin alias over the shared implementation — see `zmbc_core::opus`.
 fn gop_audio_sample_count(
@@ -376,6 +380,14 @@ pub struct HeaderInfo {
     pub display_aspect_ratio: u8,
 }
 
+/// What `open_gop_stream` reports about the GOP it just opened.
+#[wasm_bindgen]
+pub struct GopStreamInfo {
+    pub frame_count: u32,
+    pub gop_width: u16,
+    pub gop_height: u16,
+}
+
 // ── Stateful decoder (Phase 3.1 — persistent ZmbzDecoder) ───────────────────
 
 /// Stateful `.zmbc` decoder for sequential (O(1)) and index-based random-access
@@ -466,6 +478,11 @@ pub struct ZmbcWasmDecoder {
     /// Epoch counter: incremented on every `decode_frame_block` /
     /// `seek_and_replay` call. Cache hits require `cache_seq == cached_seq`.
     cache_seq: u32,
+    /// GOP held open for batched frame delivery. `None` unless
+    /// `open_gop_stream` has been called and `close_gop_stream` has not.
+    open_gop: Option<crate::gop_stream::GopStream>,
+    /// Frames produced by the most recent `stream_next_batch`.
+    stream_batch_frames: u32,
 }
 
 /// If `bytes` begins with a fourcc `GOP\0` chunk header, return the raw
@@ -948,6 +965,142 @@ impl ZmbcWasmDecoder {
         Ok(obj.into())
     }
 
+    /// Resolve a GOP block's audio into `last_audio*` + the raw-Opus sidecar.
+    ///
+    /// Shared by `decode_frame_block` and `open_gop_stream` so the two cannot
+    /// disagree about a file — a divergence here would make a GOP play in one
+    /// path and fall silent in the other.
+    fn resolve_block_audio(
+        &mut self,
+        g: &zmbc_core::GopBlock,
+        gop_start_frame: u32,
+    ) -> Result<(), String> {
+        // Decompress audio payload (zlib/zstd-compressed FLAC)
+        // to raw FLAC bytes for Web Audio API decoding.
+        //
+        // The cap is the GOP's own recorded uncompressed audio
+        // size, not `max_audio_payload_bytes()`: that header-derived
+        // bound is one second of PCM (channels × bytes × rate, e.g.
+        // 192 KiB at 48 kHz stereo), which multi-second GOPs exceed
+        // (256 frames @ 70 fps ≈ 3.65 s ≈ 701 KiB of FLAC — the
+        // exact value the encoder records in the lead-in). Mirrors
+        // the video path, which sizes its decompression from the
+        // lead-in's uncompressed size. Falls back to the header
+        // bound only when the lead-in value is 0 (defensive).
+        self.last_audio_start_frame = gop_start_frame;
+        if !g.audio.gop_audio_payload.is_empty() {
+            let cap = if g.audio.gop_audio_uncompressed > 0 {
+                g.audio.gop_audio_uncompressed as usize
+            } else {
+                self.header.max_audio_payload_bytes()
+            };
+            // §R.9: raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry
+            // the native FLAC/Opus stream verbatim — no zlib/zstd
+            // decompress. Legacy files decompress as before.
+            match zmbc_core::decompress_audio(
+                &g.audio.gop_audio_payload,
+                self.header.compression,
+                self.header.flags.has_audio_payload_raw(),
+                cap,
+            ) {
+                Ok(d) => {
+                    if self.header.audio_codec == zmbc_core::AudioCodec::Opus {
+                        // Degrade to silence rather than aborting the
+                        // block, exactly as `seek_and_replay` does. A
+                        // `?` here threw away every PIXEL of a GOP that
+                        // decoded perfectly, over an audio defect the
+                        // desktop player does not even notice — which
+                        // is how a one-sample table error surfaced as a
+                        // fatal "Decode error: Opus decode: …".
+                        // The audio decode sits on the same critical
+                        // path as the video, inside the same call. It is
+                        // timed separately because a GOP's worth of Opus
+                        // is ~255 packets of pure-Rust decode, which is
+                        // not obviously cheaper than the pixels.
+                        let t_audio = diag::now_ms();
+                        let passthrough = self.opus_passthrough;
+                        let outcome = resolve_opus_gop_params(
+                            g,
+                            self.header.audio_codec,
+                            self.header.audio_channels,
+                            self.header.audio_sample_rate,
+                            self.header.framerate,
+                        )
+                        .and_then(|params| {
+                            if passthrough {
+                                // Same acceptance rule as the decoding
+                                // path — only the codec call is skipped.
+                                fit_opus_gop(g, gop_start_frame, &params)
+                                    .map_err(|e| format!("Opus decode: {e}"))
+                                    .map(|(table, fit)| {
+                                        (
+                                            params,
+                                            Vec::new(),
+                                            RawOpusInfo {
+                                                active: true,
+                                                packet_lens: table.packet_lens.clone(),
+                                                pre_skip: table.pre_skip,
+                                                span_samples: fit.expected as u32,
+                                            },
+                                        )
+                                    })
+                            } else {
+                                decode_opus_gop_checked(&d, g, gop_start_frame, &params)
+                                    .map_err(|e| format!("Opus decode: {e}"))
+                                    .map(|pcm| (params, pcm, RawOpusInfo::default()))
+                            }
+                        });
+                        diag::timing(&format!(
+                            "GOP audio: Opus {} {:.0}ms ({} KiB payload)",
+                            if passthrough { "passthrough" } else { "decode" },
+                            diag::now_ms() - t_audio,
+                            d.len() / 1024,
+                        ));
+                        match outcome {
+                            Ok((params, pcm, raw)) => {
+                                self.last_audio_sample_rate = params.sample_rate;
+                                self.last_audio_channels = params.channels;
+                                if raw.active {
+                                    // The packets travel to JS verbatim.
+                                    self.last_audio = d.clone();
+                                    self.last_audio_pcm = false;
+                                } else {
+                                    self.last_audio = pcm;
+                                    self.last_audio_pcm = true;
+                                }
+                                self.last_raw_opus = raw;
+                            }
+                            Err(e) => {
+                                diag::warn(&format!(
+                                    "GOP at frame {gop_start_frame}: Opus decode failed, \
+                                     this GOP plays SILENT — {e}"
+                                ));
+                                self.last_audio.clear();
+                                self.last_audio_pcm = false;
+                                self.last_audio_sample_rate = 0;
+                                self.last_audio_channels = 0;
+                                self.last_raw_opus = RawOpusInfo::default();
+                            }
+                        }
+                    } else {
+                        self.last_audio = d.clone();
+                        self.last_audio_pcm = false;
+                        self.last_audio_sample_rate = 0;
+                        self.last_audio_channels = 0;
+                        self.last_raw_opus = RawOpusInfo::default();
+                    }
+                }
+                Err(e) => {
+                    self.clear_last_audio();
+                    return Err(format!("audio decompress: {e}"));
+                }
+            }
+        } else {
+            self.clear_last_audio();
+        }
+        Ok(())
+    }
+
     #[wasm_bindgen]
     pub fn decode_frame_block(&mut self, block_bytes: &[u8]) -> Result<Uint8Array, JsValue> {
         let next_frame = self.current_frame.map_or(0, |c| c + 1);
@@ -1072,132 +1225,12 @@ impl ZmbcWasmDecoder {
                     self.cached_pixels.clear();
                 }
 
-                // Decompress audio payload (zlib/zstd-compressed FLAC)
-                // to raw FLAC bytes for Web Audio API decoding.
-                //
-                // The cap is the GOP's own recorded uncompressed audio
-                // size, not `max_audio_payload_bytes()`: that header-derived
-                // bound is one second of PCM (channels × bytes × rate, e.g.
-                // 192 KiB at 48 kHz stereo), which multi-second GOPs exceed
-                // (256 frames @ 70 fps ≈ 3.65 s ≈ 701 KiB of FLAC — the
-                // exact value the encoder records in the lead-in). Mirrors
-                // the video path, which sizes its decompression from the
-                // lead-in's uncompressed size. Falls back to the header
-                // bound only when the lead-in value is 0 (defensive).
-                self.last_audio_start_frame = next_frame;
-                let audio_payload = if !g.audio.gop_audio_payload.is_empty() {
-                    let cap = if g.audio.gop_audio_uncompressed > 0 {
-                        g.audio.gop_audio_uncompressed as usize
-                    } else {
-                        self.header.max_audio_payload_bytes()
-                    };
-                    // §R.9: raw-audio files (FLAG_AUDIO_PAYLOAD_RAW) carry
-                    // the native FLAC/Opus stream verbatim — no zlib/zstd
-                    // decompress. Legacy files decompress as before.
-                    match zmbc_core::decompress_audio(
-                        &g.audio.gop_audio_payload,
-                        self.header.compression,
-                        self.header.flags.has_audio_payload_raw(),
-                        cap,
-                    ) {
-                        Ok(d) => {
-                            if self.header.audio_codec == zmbc_core::AudioCodec::Opus {
-                                // Degrade to silence rather than aborting the
-                                // block, exactly as `seek_and_replay` does. A
-                                // `?` here threw away every PIXEL of a GOP that
-                                // decoded perfectly, over an audio defect the
-                                // desktop player does not even notice — which
-                                // is how a one-sample table error surfaced as a
-                                // fatal "Decode error: Opus decode: …".
-                                // The audio decode sits on the same critical
-                                // path as the video, inside the same call. It is
-                                // timed separately because a GOP's worth of Opus
-                                // is ~255 packets of pure-Rust decode, which is
-                                // not obviously cheaper than the pixels.
-                                let t_audio = diag::now_ms();
-                                let passthrough = self.opus_passthrough;
-                                let outcome = resolve_opus_gop_params(
-                                    &g,
-                                    self.header.audio_codec,
-                                    self.header.audio_channels,
-                                    self.header.audio_sample_rate,
-                                    self.header.framerate,
-                                )
-                                .and_then(|params| {
-                                    if passthrough {
-                                        // Same acceptance rule as the decoding
-                                        // path — only the codec call is skipped.
-                                        fit_opus_gop(&g, next_frame, &params)
-                                            .map_err(|e| format!("Opus decode: {e}"))
-                                            .map(|(table, fit)| {
-                                                (
-                                                    params,
-                                                    Vec::new(),
-                                                    RawOpusInfo {
-                                                        active: true,
-                                                        packet_lens: table.packet_lens.clone(),
-                                                        pre_skip: table.pre_skip,
-                                                        span_samples: fit.expected as u32,
-                                                    },
-                                                )
-                                            })
-                                    } else {
-                                        decode_opus_gop_checked(&d, &g, next_frame, &params)
-                                            .map_err(|e| format!("Opus decode: {e}"))
-                                            .map(|pcm| (params, pcm, RawOpusInfo::default()))
-                                    }
-                                });
-                                diag::timing(&format!(
-                                    "GOP audio: Opus {} {:.0}ms ({} KiB payload)",
-                                    if passthrough { "passthrough" } else { "decode" },
-                                    diag::now_ms() - t_audio,
-                                    d.len() / 1024,
-                                ));
-                                match outcome {
-                                    Ok((params, pcm, raw)) => {
-                                        self.last_audio_sample_rate = params.sample_rate;
-                                        self.last_audio_channels = params.channels;
-                                        if raw.active {
-                                            // The packets travel to JS verbatim.
-                                            self.last_audio = d.clone();
-                                            self.last_audio_pcm = false;
-                                        } else {
-                                            self.last_audio = pcm;
-                                            self.last_audio_pcm = true;
-                                        }
-                                        self.last_raw_opus = raw;
-                                    }
-                                    Err(e) => {
-                                        diag::warn(&format!(
-                                            "GOP at frame {next_frame}: Opus decode failed, \
-                                             this GOP plays SILENT — {e}"
-                                        ));
-                                        self.last_audio.clear();
-                                        self.last_audio_pcm = false;
-                                        self.last_audio_sample_rate = 0;
-                                        self.last_audio_channels = 0;
-                                        self.last_raw_opus = RawOpusInfo::default();
-                                    }
-                                }
-                                self.last_audio.clone()
-                            } else {
-                                self.last_audio = d.clone();
-                                self.last_audio_pcm = false;
-                                self.last_audio_sample_rate = 0;
-                                self.last_audio_channels = 0;
-                                self.last_raw_opus = RawOpusInfo::default();
-                                d
-                            }
-                        }
-                        Err(e) => {
-                            self.clear_last_audio();
-                            return Err(format!("audio decompress: {e}").into());
-                        }
-                    }
-                } else {
-                    self.clear_last_audio();
-                    Vec::new()
-                };
+                // Resolve audio (FLAC/Opus) into `last_audio*` + the
+                // raw-Opus sidecar. Shared with `open_gop_stream` — see
+                // `resolve_block_audio`.
+                self.resolve_block_audio(&g, next_frame)
+                    .map_err(|e| JsValue::from_str(&e))?;
+                let audio_payload = self.last_audio.clone();
 
                 self.cached_audio = self.last_audio.clone();
                 self.cached_audio_pcm = self.last_audio_pcm;
@@ -1221,6 +1254,111 @@ impl ZmbcWasmDecoder {
         let out = Uint8Array::new_with_length(result.len() as u32);
         out.copy_from(&result);
         Ok(out)
+    }
+
+    /// Open a GOP for batched frame delivery.
+    ///
+    /// Decompresses the video body and resolves audio, but decodes **no**
+    /// pixels — frames come from `stream_next_batch`. This is what keeps a
+    /// 467 MiB GOP from ever existing as a single buffer.
+    #[wasm_bindgen]
+    pub fn open_gop_stream(
+        &mut self,
+        block_bytes: &[u8],
+        gop_start_frame: u32,
+    ) -> Result<GopStreamInfo, JsValue> {
+        let block_payload = block_payload_from_bytes(block_bytes);
+        let mut cursor = Cursor::new(block_payload);
+        let block = zmbc_core::read_container_block(
+            &mut cursor,
+            gop_start_frame as u64,
+            self.header.flags.has_per_gop_pixel_format(),
+            self.header.flags.has_per_gop_time_audio_block(),
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "openGopStream: empty payload".to_string())?;
+        let g = match block {
+            zmbc_core::ContainerBlock::Gop(g) => g,
+        };
+
+        let gop_bpp = match g.gop_pixel_format {
+            Some(fmt) => PixelFormat::try_from(fmt)
+                .map(|p| p.bpp())
+                .unwrap_or(self.bpp),
+            None => self.bpp,
+        };
+        self.decoder = ZmbzDecoder::try_new(g.gop_width, g.gop_height, gop_bpp)
+            .ok_or_else(|| "failed to create decoder for streaming GOP".to_string())?;
+
+        let decompressed = zmbc_core::decompress(
+            &g.video.gop_video_payload,
+            self.header.compression,
+            g.video.gop_video_uncompressed as usize,
+        )
+        .map_err(|e| e.to_string())?;
+
+        self.resolve_block_audio(&g, gop_start_frame)
+            .map_err(|e| JsValue::from_str(&e))?;
+
+        self.last_gop_width = g.gop_width;
+        self.last_gop_height = g.gop_height;
+        let frame_count = g.frame_count as u32;
+        self.open_gop = Some(crate::gop_stream::GopStream::new(
+            decompressed,
+            g.video.keyframe_decompressed,
+            frame_count,
+            g.gop_width,
+            g.gop_height,
+            STREAM_BATCH_MAX,
+        ));
+        self.stream_batch_frames = 0;
+        self.current_frame = Some(gop_start_frame.saturating_sub(1));
+
+        Ok(GopStreamInfo {
+            frame_count,
+            gop_width: g.gop_width,
+            gop_height: g.gop_height,
+        })
+    }
+
+    /// Decode the next batch. The returned view is valid only until the next
+    /// call — the caller must copy it out before doing anything else.
+    #[wasm_bindgen]
+    pub fn stream_next_batch(&mut self, max_frames: u32) -> Result<Uint8Array, JsValue> {
+        // Disjoint-field borrow: `open_gop.next_batch` needs `&mut
+        // self.decoder` at the same time as `&mut self.open_gop`. The
+        // fields don't overlap, but `self.open_gop.as_mut()` alone makes
+        // the borrow checker see a borrow of all of `self`, which would
+        // conflict with the `&mut self.decoder` argument. Destructuring
+        // the struct up front borrows each field independently instead.
+        let Self {
+            open_gop, decoder, ..
+        } = self;
+        let stream = open_gop
+            .as_mut()
+            .ok_or_else(|| JsValue::from_str("no GOP stream is open"))?;
+        let n = stream
+            .next_batch(decoder, max_frames)
+            .map_err(|e| JsValue::from_str(&e))?;
+        self.stream_batch_frames = n;
+        Ok(unsafe { Uint8Array::view(self.open_gop.as_ref().unwrap().batch_bytes(n)) })
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn stream_batch_frame_count(&self) -> u32 {
+        self.stream_batch_frames
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn stream_frames_remaining(&self) -> u32 {
+        self.open_gop.as_ref().map_or(0, |s| s.frames_remaining())
+    }
+
+    /// Release the open GOP's body and scratch buffer.
+    #[wasm_bindgen]
+    pub fn close_gop_stream(&mut self) {
+        self.open_gop = None;
+        self.stream_batch_frames = 0;
     }
 
     /// BPP derived from header at construction time. Exposed so the JS side
@@ -1314,6 +1452,8 @@ impl ZmbcWasmDecoder {
             last_raw_opus: RawOpusInfo::default(),
             opus_passthrough: false,
             cache_seq: 0,
+            open_gop: None,
+            stream_batch_frames: 0,
         })
     }
 
@@ -2443,4 +2583,113 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Fixture for [`stream_tests`]: a real, parseable `GopBlock` (no chunk
+/// wrapper — [`zmbc_core::read_container_block`] reads its lead-in
+/// directly) so the streamed path is exercised against the same wire
+/// shape `decode_frame_block` and `open_gop_stream` parse.
+#[cfg(test)]
+mod stream_tests_fixture {
+    use std::io::Cursor;
+    use zmbc_core::{CompressionType, GopAudioStream, GopBlock, GopStreamDecoder, PixelFormat};
+
+    pub const W: u16 = 24;
+    pub const H: u16 = 12;
+    pub const BPP: u8 = 32;
+    const COMPRESSION: CompressionType = CompressionType::Zlib;
+
+    /// A 21-frame GOP whose pixels change every frame (so a decode that
+    /// silently repeats or drops a frame cannot pass). No audio — the
+    /// streamed seam under test (`GopStream`) never touches audio.
+    /// Returns `(block_bytes, w, h, bpp, frame_count)`.
+    pub fn block() -> (Vec<u8>, u16, u16, u8, u32) {
+        let n: u32 = 21;
+        let frame_bytes = (W as usize) * (H as usize) * 4;
+        let frames: Vec<Vec<u8>> = (0..n)
+            .map(|f| {
+                (0..frame_bytes)
+                    .map(|i| ((i as u32).wrapping_add(f * 11) % 251) as u8)
+                    .collect()
+            })
+            .collect();
+        let slices: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
+        let mut enc = zmbc_core::ZmbzEncoder::new(W, H, PixelFormat::Xrgb8888, COMPRESSION);
+        let video = enc
+            .encode_gop_atomic_video(&slices, None)
+            .expect("encode gop");
+        let block = GopBlock::with_audio(n as u16, video, GopAudioStream::default(), W, H, 0xFF);
+        let mut block_bytes = Vec::new();
+        block.write(&mut block_bytes).expect("write block");
+        (block_bytes, W, H, BPP, n)
+    }
+
+    fn parse(block_bytes: &[u8]) -> GopBlock {
+        let mut cursor = Cursor::new(block_bytes);
+        let parsed = zmbc_core::read_container_block(&mut cursor, 0, false, false)
+            .expect("read block")
+            .expect("block present");
+        match parsed {
+            zmbc_core::ContainerBlock::Gop(g) => g,
+        }
+    }
+
+    /// Whole-GOP oracle: drive `GopStreamDecoder` to completion,
+    /// concatenating every frame — the same path `decode_frame_block` uses.
+    pub fn decode_whole(block_bytes: &[u8]) -> Vec<u8> {
+        let g = parse(block_bytes);
+        let (decompressed, kf_len) = decompress_body(block_bytes);
+        let mut dec =
+            zmbc_core::ZmbzDecoder::try_new(g.gop_width, g.gop_height, BPP).expect("decoder");
+        let n_minus_one = (g.frame_count as u32).saturating_sub(1);
+        let mut stream = GopStreamDecoder::new(&mut dec, &decompressed, kf_len, n_minus_one);
+        let mut out = Vec::new();
+        while let Some(f) = stream.try_next().expect("decode") {
+            out.extend_from_slice(&f.pixels);
+        }
+        out
+    }
+
+    /// `(decompressed body, keyframe_decompressed)` — what `GopStream::new`
+    /// needs, parsed from the same block.
+    pub fn decompress_body(block_bytes: &[u8]) -> (Vec<u8>, u32) {
+        let g = parse(block_bytes);
+        let decompressed = zmbc_core::decompress(
+            &g.video.gop_video_payload,
+            COMPRESSION,
+            g.video.gop_video_uncompressed as usize,
+        )
+        .expect("decompress");
+        (decompressed, g.video.keyframe_decompressed)
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use crate::gop_stream::GopStream;
+    use zmbc_core::ZmbzDecoder;
+
+    /// The streamed frames of a real GOP block must equal what
+    /// `decode_frame_block` produces for the same block.
+    #[test]
+    fn streaming_a_parsed_block_matches_the_whole_gop_path() {
+        let (block_bytes, w, h, bpp, frame_count) = super::stream_tests_fixture::block();
+
+        // Whole-GOP oracle.
+        let want = super::stream_tests_fixture::decode_whole(&block_bytes);
+
+        // Streamed.
+        let (body, kf_len) = super::stream_tests_fixture::decompress_body(&block_bytes);
+        let mut dec = ZmbzDecoder::try_new(w, h, bpp).expect("decoder");
+        let mut stream = GopStream::new(body, kf_len, frame_count, w, h, 8);
+        let mut got = Vec::new();
+        loop {
+            let n = stream.next_batch(&mut dec, 8).expect("batch");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(stream.batch_bytes(n));
+        }
+        assert_eq!(got, want);
+    }
 }
