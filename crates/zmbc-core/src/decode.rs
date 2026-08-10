@@ -894,8 +894,21 @@ impl<'a> GopStreamDecoder<'a> {
     /// across several calls (the wasm decoder's batch API) cannot hold this
     /// borrow between them, so it saves [`Self::position`] and rebuilds here.
     ///
-    /// `cursor` and `frames_remaining` MUST come from `position()` on a stream
-    /// over the same `decompressed` body; any other pair decodes garbage.
+    /// `cursor` and `frames_remaining` MUST come from `position()` called on
+    /// a stream over the same `decompressed` body, **after that stream's
+    /// `try_next` has been called at least once**. `resume` unconditionally
+    /// assumes the keyframe was already consumed by the original stream and
+    /// sets `total_frames` so its keyframe branch can never fire again (see
+    /// below); calling `position()` before the first `try_next()` — i.e.
+    /// while `frames_remaining == total_frames` still holds — captures a
+    /// "not started yet" position that looks valid but isn't one `resume`
+    /// can reconstruct. Doing so anyway silently drops the keyframe decode:
+    /// the resumed stream walks one delta chunk too many, runs off the end
+    /// of `decompressed`, and fails with `TruncatedFrame`. This crate's only
+    /// caller (`GopStream`, layered on top) satisfies the precondition
+    /// structurally — it calls `new` for the first batch and only reaches
+    /// for `resume` after that stream has yielded at least one frame — so no
+    /// runtime check is added here.
     pub fn resume(
         decoder: &'a mut ZmbzDecoder,
         decompressed: &'a [u8],
@@ -909,11 +922,11 @@ impl<'a> GopStreamDecoder<'a> {
             cursor,
             keyframe_decompressed: keyframe_decompressed as usize,
             // `try_next` treats `frames_remaining == total_frames` as "still
-            // at the keyframe, decode it". A resumed stream is by
-            // construction never at that starting position again (`new`
-            // already consumed at least the keyframe before anyone could
-            // call `position()`), so `total_frames` must NOT equal the
-            // resumed `frames_remaining` or the keyframe body gets replayed
+            // at the keyframe, decode it". Per this fn's doc precondition,
+            // `position()` was taken after at least one `try_next()`, so the
+            // keyframe is already behind us and must stay there — thus
+            // `total_frames` must NOT equal the resumed `frames_remaining`,
+            // or the keyframe body gets replayed
             // against `cursor`/`decompressed` values that no longer line up
             // with it — confirmed by setting this field to plain
             // `frames_remaining` and watching
@@ -3958,5 +3971,65 @@ mod tests {
                 "frame {i} differs between resumed and single-pass decode"
             );
         }
+    }
+
+    /// Boundary case for `resume`'s documented precondition: `position()` is
+    /// saved with exactly one frame left (`frames_remaining == 1`), the
+    /// smallest legal value (per the doc comment, `position()` may only be
+    /// taken after `try_next()` has run at least once, so `frames_remaining
+    /// == total_frames` — the keyframe-not-yet-consumed case the previous
+    /// test does not reach — is out of scope here by construction). The
+    /// resumed stream must yield exactly that last frame and then terminate
+    /// cleanly with `Ok(None)`, not loop, panic, or run off the end of
+    /// `decompressed`.
+    #[test]
+    fn resume_with_one_frame_remaining_terminates_cleanly() {
+        let (decompressed, kf_len, n_minus_one, w, h, bpp) = tiny_gop_fixture();
+        let total = n_minus_one + 1;
+        assert!(
+            total >= 2,
+            "fixture must have at least 2 frames to leave exactly 1 remaining after some progress"
+        );
+
+        // Reference: one pass, keep the last frame's pixels for comparison.
+        let mut dec_a = ZmbzDecoder::try_new(w, h, bpp).expect("decoder");
+        let mut stream_a = GopStreamDecoder::new(&mut dec_a, &decompressed, kf_len, n_minus_one);
+        let mut want: Vec<Vec<u8>> = Vec::new();
+        while let Some(f) = stream_a.try_next().expect("decode") {
+            want.push(f.pixels);
+        }
+        let want_last = want.last().expect("fixture yields at least one frame");
+
+        // Advance a fresh stream until exactly one frame remains, then save.
+        let mut dec_b = ZmbzDecoder::try_new(w, h, bpp).expect("decoder");
+        let saved = {
+            let mut stream_b =
+                GopStreamDecoder::new(&mut dec_b, &decompressed, kf_len, n_minus_one);
+            for _ in 0..(total - 1) {
+                stream_b.try_next().expect("decode").expect("frame");
+            }
+            let (cursor, frames_remaining) = stream_b.position();
+            assert_eq!(
+                frames_remaining, 1,
+                "must have exactly one frame left at the saved position"
+            );
+            (cursor, frames_remaining)
+        };
+
+        // Resume: exactly one more frame, then a clean `Ok(None)`.
+        let mut stream_c =
+            GopStreamDecoder::resume(&mut dec_b, &decompressed, kf_len, saved.0, saved.1);
+        let last = stream_c
+            .try_next()
+            .expect("decode")
+            .expect("the one remaining frame");
+        assert_eq!(
+            &last.pixels, want_last,
+            "resumed last frame must byte-match the single-pass last frame"
+        );
+        assert!(
+            stream_c.try_next().expect("decode").is_none(),
+            "stream must terminate cleanly with Ok(None) once its one frame is yielded"
+        );
     }
 }
