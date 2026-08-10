@@ -11,6 +11,9 @@
  *     { id, type: "decodeFrameBlock",    blockBytes: ArrayBuffer }   ← transferred
  *     { id, type: "decodeGopAudioOnly",  blockBytes: ArrayBuffer, gopStartFrame } ← transferred
  *     { id, type: "resetState",          headerBytes: Uint8Array, indexEntries: FooterIndexEntry[] }
+ *     { id, type: "openGopStream",       blockBytes: ArrayBuffer, gopStartFrame } ← transferred
+ *     { id, type: "nextFrameBatch",      maxFrames: number, recycled: ArrayBuffer[] } ← transferred
+ *     { id, type: "closeGopStream" }
  *
  *   Worker → Main:
  *     { id, type: "initialized" }
@@ -20,6 +23,9 @@
  *     { id, type: "blockDecoded",        allPixels: Uint8Array, lastAudio, lastAudioPcm, lastAudioSampleRate, lastAudioChannels, lastAudioStartFrame, lastGopWidth, lastGopHeight }
  *     { id, type: "gopAudioDecoded",    pcm, sampleRate, channels, startFrame }
  *     { id, type: "stateReset" }
+ *     { id, type: "gopStreamOpened",     frameCount, gopWidth, gopHeight, lastAudio, lastAudioPcm, lastAudioSampleRate, lastAudioChannels, lastAudioStartFrame }
+ *     { id, type: "frameBatch",          frames: Uint8Array[], done: boolean }
+ *     { id, type: "gopStreamClosed" }
  *     { id, type: "error",              message }
  *
  * Transferables are used for large ArrayBuffers to avoid copies across
@@ -330,6 +336,72 @@ async function handleMessage(e: MessageEvent): Promise<void> {
           } as any,
           (copy ? [copy.buffer] : []) as any,
         );
+        break;
+      }
+
+      // ── Streaming GOP decode ────────────────────────────────
+      //
+      // Frames come out a batch at a time so a 467 MiB GOP never exists as
+      // one buffer. `recycled` carries buffers the main thread has finished
+      // with, refilled here instead of allocating ~128 MB/s of garbage.
+      case "openGopStream": {
+        const blockBytes = new Uint8Array(data.blockBytes);
+        const info = stateful.open_gop_stream(blockBytes, data.gopStartFrame);
+        const audio = await readAudio(stateful);
+        const transfers: Transferable[] = [];
+        if (audio.bytes) transfers.push(audio.bytes.buffer);
+        self.postMessage(
+          {
+            id,
+            type: "gopStreamOpened",
+            frameCount: info.frame_count,
+            gopWidth: info.gop_width,
+            gopHeight: info.gop_height,
+            lastAudio: audio.bytes,
+            lastAudioPcm: audio.pcm,
+            lastAudioSampleRate: audio.sampleRate,
+            lastAudioChannels: audio.channels,
+            lastAudioStartFrame: stateful.last_audio_start_frame,
+          } as any,
+          transfers as any,
+        );
+        break;
+      }
+
+      case "nextFrameBatch": {
+        const view: Uint8Array = stateful.stream_next_batch(data.maxFrames);
+        const produced: number = stateful.stream_batch_frame_count;
+        const frameSize = produced > 0 ? view.length / produced : 0;
+        const recycled: ArrayBuffer[] = data.recycled ?? [];
+        const frames: Uint8Array[] = [];
+        const transfers: Transferable[] = [];
+        for (let i = 0; i < produced; i++) {
+          // A recycled buffer is only reusable at the same frame size — a
+          // multi-res file changes dimensions at a GOP boundary.
+          const reuse = recycled.pop();
+          const buf =
+            reuse && reuse.byteLength === frameSize
+              ? new Uint8Array(reuse)
+              : new Uint8Array(frameSize);
+          buf.set(view.subarray(i * frameSize, (i + 1) * frameSize));
+          frames.push(buf);
+          transfers.push(buf.buffer);
+        }
+        self.postMessage(
+          {
+            id,
+            type: "frameBatch",
+            frames,
+            done: stateful.stream_frames_remaining === 0,
+          } as any,
+          transfers as any,
+        );
+        break;
+      }
+
+      case "closeGopStream": {
+        stateful.close_gop_stream();
+        self.postMessage({ id, type: "gopStreamClosed" });
         break;
       }
 
