@@ -435,15 +435,20 @@ pub(crate) fn splice_gop_atomic_audio(
 ///    seeding the resampler from this GOP's absolute position
 ///    (`source_frames_before`) so the phase matches what a single
 ///    file-spanning pass would have produced — see [`Resampler`].
-/// 3. Encode `ceil(samples / OPUS_PACKET_SAMPLES)` packets with one
+/// 3. Encode `packets_for_span(samples, pre_skip)` packets with one
 ///    `opus::Encoder` kept alive across the GOP (libopus prediction state
-///    spans packets). Only the final packet is zero-padded.
+///    spans packets). Only the trailing packets are zero-padded.
 /// 4. Store the concatenated raw packets **raw** (§R.9) — no zlib/zstd
 ///    wrapper; the encoder sets `FLAG_AUDIO_PAYLOAD_RAW`.
 ///
 /// Encoder pre-skip (lookahead) is captured via `get_lookahead()` and
 /// stored in the table; decoders discard it once from the head of the
 /// accumulated stream, then truncate to `gop_audio_samples`.
+///
+/// The packet count carries `pre_skip` on top of the span for exactly that
+/// reason: the drop happens at the *head*, so the stream has to be that much
+/// longer or the GOP's own tail is what goes missing. See
+/// [`GopOpusPackets::packets_for_span`].
 fn encode_gop_opus_raw(
     per_frame_slices: &[Vec<u8>],
     source_rate: u32,
@@ -520,7 +525,13 @@ fn encode_gop_opus_raw(
         .map_err(|e| format!("opus get_lookahead: {e}"))?
         .max(0) as u16;
 
-    let packet_count = GopOpusPackets::packets_for_samples(samples);
+    // Enough packets to push the GOP's own tail out of the encoder. libopus
+    // delays its output by `pre_skip`, so the last sample of `samples` only
+    // emerges once `samples + pre_skip` have been fed in — sizing the table
+    // from `samples` alone left the final `pre_skip − (N×960 − samples)`
+    // samples inside the encoder when it was dropped here, and every decoder
+    // zero-padded the hole into an audible click at the GOP boundary.
+    let packet_count = GopOpusPackets::packets_for_span(samples, pre_skip);
     // `packet_count` goes on the wire as a u16. A GOP long enough to overflow it
     // (~21.8 min of audio) would write a wrapped count that readers then reject,
     // so refuse here rather than emit a file that cannot be read back.
@@ -537,7 +548,10 @@ fn encode_gop_opus_raw(
     let mut frame_in = vec![0i16; OPUS_PACKET_SAMPLES * chan];
     let mut out = vec![0u8; 4000];
     for p in 0..packet_count {
-        let start = p * OPUS_PACKET_SAMPLES * chan;
+        // Clamped to the end: the trailing flush packet(s) begin past the PCM
+        // and carry nothing but zeros — their job is to shift the encoder's
+        // delay line out, not to carry samples.
+        let start = (p * OPUS_PACKET_SAMPLES * chan).min(pcm.len());
         let avail = (pcm.len() - start).min(OPUS_PACKET_SAMPLES * chan);
         frame_in[..avail].copy_from_slice(&pcm[start..start + avail]);
         // Tail packet: zero the unused remainder (the only padding in a GOP).
@@ -692,6 +706,170 @@ pub(crate) fn probe_flac_streaminfo(flac_slice: &[u8]) -> Option<(u32, u8, u8)> 
         return None;
     }
     Some((sr_hi, ch, bps))
+}
+
+#[cfg(test)]
+mod opus_tail_tests {
+    use super::{encode_gop_opus_raw, OpusGopTiming, OPUS_PACKET_SAMPLES, OPUS_SAMPLE_RATE};
+    use zmbc_core::GopOpusPackets;
+
+    /// A GOP span that is an exact multiple of the packet size — the worst
+    /// case, and a common one: the final packet has no room at all, so the
+    /// legacy `ceil(span / 960)` count left the whole `pre_skip` tail inside
+    /// the encoder.
+    const SPAN: usize = 10 * OPUS_PACKET_SAMPLES;
+    const CHAN: usize = 2;
+
+    /// Loud 440 Hz sine, interleaved s16le — one GOP-sized slice.
+    fn sine_slice(frames: usize) -> Vec<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(frames * CHAN * 2);
+        for n in 0..frames {
+            let v = (2.0 * std::f64::consts::PI * 440.0 * n as f64 / OPUS_SAMPLE_RATE as f64).sin();
+            let s = (v * 12000.0) as i16;
+            for _ in 0..CHAN {
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        vec![bytes]
+    }
+
+    /// Decode a GOP the way every decoder does: concatenate all packets, drop
+    /// `pre_skip` once from the head. Returns the interleaved stream *before*
+    /// any fit-to-span padding, so a shortfall is visible instead of hidden.
+    fn decode_after_pre_skip(payload: &[u8], table: &GopOpusPackets) -> Vec<f32> {
+        let packets = zmbc_core::split_opus_packets(payload, table).expect("split");
+        let mut dec = opus::Decoder::new(OPUS_SAMPLE_RATE, opus::Channels::Stereo).expect("dec");
+        let mut scratch = vec![0.0f32; OPUS_PACKET_SAMPLES * CHAN * 6];
+        let mut stream = Vec::new();
+        for p in packets {
+            let n = dec.decode_float(p, &mut scratch, false).expect("decode");
+            stream.extend_from_slice(&scratch[..n * CHAN]);
+        }
+        stream.drain(..(table.pre_skip as usize * CHAN).min(stream.len()));
+        stream
+    }
+
+    /// The GOP-boundary click: the encoder must emit enough packets that its
+    /// own tail has left the delay line by the time the stream ends.
+    ///
+    /// Before the fix this GOP decoded to 9600 − 312 usable samples for a 9600
+    /// sample slot, and the decoders zero-padded the missing 6.5 ms — a silent
+    /// notch spliced in at every boundary.
+    #[test]
+    fn a_gop_decodes_to_at_least_its_whole_span() {
+        let (stream, table) = encode_gop_opus_raw(
+            &sine_slice(SPAN),
+            OPUS_SAMPLE_RATE,
+            CHAN as u8,
+            96,
+            OpusGopTiming {
+                source_frames_before: 0,
+                target_samples: SPAN,
+            },
+        )
+        .expect("encode");
+        let table = table.expect("Opus table");
+
+        let decoded = decode_after_pre_skip(&stream.gop_audio_payload, &table);
+        assert!(
+            decoded.len() >= SPAN * CHAN,
+            "GOP decodes to {} interleaved samples but owes {} — the last {} \
+             would be zero-padded silence at the boundary",
+            decoded.len(),
+            SPAN * CHAN,
+            SPAN * CHAN - decoded.len().min(SPAN * CHAN),
+        );
+    }
+
+    /// Length alone would be satisfied by trailing silence. The tail has to be
+    /// the *signal*, which is what makes the boundary inaudible.
+    #[test]
+    fn the_last_milliseconds_of_a_gop_carry_signal() {
+        let (stream, table) = encode_gop_opus_raw(
+            &sine_slice(SPAN),
+            OPUS_SAMPLE_RATE,
+            CHAN as u8,
+            96,
+            OpusGopTiming {
+                source_frames_before: 0,
+                target_samples: SPAN,
+            },
+        )
+        .expect("encode");
+        let table = table.expect("Opus table");
+
+        let decoded = decode_after_pre_skip(&stream.gop_audio_payload, &table);
+        // The window the legacy count used to lose: the last `pre_skip` frames
+        // of the span.
+        let tail_start = (SPAN - table.pre_skip as usize) * CHAN;
+        let tail = &decoded[tail_start..SPAN * CHAN];
+        let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+        // The source sine is ±12000/32768 ≈ 0.366 peak, so ≈0.26 RMS. Anything
+        // near zero means the tail is padding, not audio.
+        assert!(
+            rms > 0.1,
+            "GOP tail RMS {rms} — the last {} frames are not the \
+                 encoded signal",
+            table.pre_skip
+        );
+    }
+
+    /// Spans whose flush packet starts *past* the end of the PCM, which is
+    /// most of them — only an exact multiple of the packet size lands the
+    /// trailing packet flush on the boundary. Encoding must not index off the
+    /// end to build a packet that is all padding anyway.
+    #[test]
+    fn a_flush_packet_beyond_the_pcm_is_still_encoded() {
+        for span in [SPAN - 100, SPAN - 1, SPAN - 959, SPAN + 1, 1] {
+            let (stream, table) = encode_gop_opus_raw(
+                &sine_slice(span),
+                OPUS_SAMPLE_RATE,
+                CHAN as u8,
+                96,
+                OpusGopTiming {
+                    source_frames_before: 0,
+                    target_samples: span,
+                },
+            )
+            .unwrap_or_else(|e| panic!("span {span}: {e}"));
+            let table = table.expect("Opus table");
+            let decoded = decode_after_pre_skip(&stream.gop_audio_payload, &table);
+            assert!(
+                decoded.len() >= span * CHAN,
+                "span {span}: decoded {} of {} interleaved samples",
+                decoded.len(),
+                span * CHAN,
+            );
+        }
+    }
+
+    /// The packet count is what the readers derive, so it must match what the
+    /// table implies — otherwise a file this encoder writes fails its own
+    /// validation.
+    #[test]
+    fn the_table_declares_the_packets_it_carries() {
+        let (_, table) = encode_gop_opus_raw(
+            &sine_slice(SPAN),
+            OPUS_SAMPLE_RATE,
+            CHAN as u8,
+            96,
+            OpusGopTiming {
+                source_frames_before: 0,
+                target_samples: SPAN,
+            },
+        )
+        .expect("encode");
+        let table = table.expect("Opus table");
+        assert_eq!(
+            table.packet_lens.len(),
+            GopOpusPackets::packets_for_span(SPAN, table.pre_skip),
+        );
+        assert!(GopOpusPackets::accepts_packet_count(
+            table.packet_lens.len(),
+            table.gop_audio_samples as usize,
+            table.pre_skip,
+        ));
+    }
 }
 
 #[cfg(test)]

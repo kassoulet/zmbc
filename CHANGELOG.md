@@ -13,6 +13,46 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ## [0.2.0] — Unreleased
 
+### Fixed
+
+- **Audio clicks at every GOP boundary, plus noise and a ~1 s lag when seeking
+  (2026-08-10).** Two independent defects, both surfaced by the WebCodecs
+  switch below — the first caused by it, the second merely uncovered once the
+  4–7 s boundary stall that had been masking it went away.
+
+  **The decode worker re-entered one shared `AudioDecoder`.** Every worker
+  message handler used to run start to finish without yielding, because
+  decoding Opus was a synchronous wasm call. Making it `await` silently removed
+  that atomicity, and the main thread keeps several requests in flight at once
+  (`_callWorker` resolves by `id`, not in order). So `decodeFrameBlock` would
+  suspend inside its audio read and the audio-only prefetch — which runs at
+  *every* boundary once a GOP's pixels exceed the 192 MB decode-ahead ceiling —
+  would start decoding on the same `WebCodecsOpusDecoder` instance, swapping
+  its collector arrays and reconfiguring the decoder out from under the
+  suspended call. One GOP came back carrying its neighbour's samples, the other
+  came back silent. A `resetState` from a seek landing mid-await was worse
+  still: the resumed handler read `last_audio_start_frame` off the freshly
+  built decoder and posted the audio against the wrong timeline slot.
+  `decodeGop` now serialises and binds each call's collector to that call, and
+  the worker chains its handlers so they cannot interleave — the invariant the
+  synchronous decode used to provide for free.
+
+  **The last ~6.5 ms of every GOP's audio was never encoded.** §6.35 sized the
+  packet table as `ceil(span / 960)`, but libopus delays its output by
+  `pre_skip` (312 samples) and the decoder drops that many from the *head*, so
+  a GOP's final sample only emerges once `span + pre_skip` samples have gone
+  through the encoder. The encoder was dropped without a flush, leaving the last
+  `pre_skip − (N × 960 − span)` samples inside it — positive for roughly a third
+  of all spans, and zero-padded into silence by every decoder. A 9600-sample GOP
+  decoded to 9288 usable samples. The count is now
+  `ceil((span + pre_skip) / 960)`. Every test helper hand-rolled the same wrong
+  loop, which is why round-trips agreed with each other and no test caught it;
+  one even asserted the truncation as correct.
+
+  **Existing files keep the gap** — the samples were never written, so only
+  re-encoding restores them. Readers accept both packet counts, so files encoded
+  before this change still play. See `FORMAT.md` §6.35.
+
 ### Changed
 
 - **F1 details overlay reworked (2026-08-09).** Removed two rows that

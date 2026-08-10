@@ -328,7 +328,12 @@ fn decode_raw_opus(
     ch_cfg: OpusChannels,
     channels: u8,
 ) -> Result<Vec<i16>, String> {
-    let expected = zmbc_core::GopOpusPackets::packets_for_samples(table.gop_audio_samples as usize);
+    // Spelled out rather than calling `packets_for_span`, to keep this oracle
+    // independent of the code it checks: the stream must cover the span *plus*
+    // the pre_skip that is about to be dropped from its head, or the GOP's own
+    // tail is what goes missing.
+    const PKT: usize = 960;
+    let expected = (table.gop_audio_samples as usize + table.pre_skip as usize).div_ceil(PKT);
     if table.packet_lens.len() != expected {
         return Err(format!(
             "packet table: {} packets for {} samples (expected {expected})",
@@ -599,11 +604,14 @@ fn round_trip_at(force_framerate: Option<&str>) {
             .as_ref()
             .unwrap_or_else(|| panic!("GOP {gop_count}: Opus audio without §6.35 packet table"));
         // Packets are a fixed 20 ms, so the count follows from the sample count
-        // and is deliberately unrelated to frame_count.
+        // and the pre_skip the decoder drops — deliberately unrelated to
+        // frame_count. Stated as arithmetic, not as a call to the helper the
+        // encoder used, so this cannot agree with a wrong encoder by sharing
+        // its formula.
         assert_eq!(
             op.packet_lens.len(),
-            zmbc_core::GopOpusPackets::packets_for_samples(op.gop_audio_samples as usize),
-            "GOP {gop_count}: packet count must match the declared sample count"
+            (op.gop_audio_samples as usize + op.pre_skip as usize).div_ceil(960),
+            "GOP {gop_count}: packet count must cover the declared span plus pre_skip"
         );
         // The declared span must be the R.8 window for this GOP's frames at the
         // header framerate — that is the slot the player schedules for it, so a

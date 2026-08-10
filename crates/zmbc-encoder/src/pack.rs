@@ -2879,13 +2879,14 @@ mod opus_reencode_tests {
                 pcm[n * chan + c] = v;
             }
         }
-        let n_packets = GopOpusPackets::packets_for_samples(total_samples);
+        let n_packets = GopOpusPackets::packets_for_span(total_samples, pre_skip);
         let mut payload = Vec::new();
         let mut lens = Vec::with_capacity(n_packets);
         let mut frame_in = vec![0i16; OPUS_PACKET_SAMPLES_48K * chan];
         let mut out = vec![0u8; 4000];
         for p in 0..n_packets {
-            let start = p * OPUS_PACKET_SAMPLES_48K * chan;
+            // Clamped: the trailing flush packet(s) begin past the PCM.
+            let start = (p * OPUS_PACKET_SAMPLES_48K * chan).min(pcm.len());
             let avail = (pcm.len() - start).min(OPUS_PACKET_SAMPLES_48K * chan);
             frame_in[..avail].copy_from_slice(&pcm[start..start + avail]);
             frame_in[avail..].fill(0);
@@ -2990,13 +2991,14 @@ mod opus_reencode_tests {
         let pcm: Vec<i16> = (0..total)
             .map(|n| ((2.0 * std::f64::consts::PI * FREQ * n as f64 / RATE).sin() * 12000.0) as i16)
             .collect();
-        let n_packets = GopOpusPackets::packets_for_samples(total);
+        let n_packets = GopOpusPackets::packets_for_span(total, pre_skip);
         let mut payload = Vec::new();
         let mut lens = Vec::with_capacity(n_packets);
         let mut frame_in = vec![0i16; OPUS_PACKET_SAMPLES_48K];
         let mut out = vec![0u8; 4000];
         for p in 0..n_packets {
-            let start = p * OPUS_PACKET_SAMPLES_48K;
+            // Clamped: the trailing flush packet(s) begin past the PCM.
+            let start = (p * OPUS_PACKET_SAMPLES_48K).min(pcm.len());
             let avail = (pcm.len() - start).min(OPUS_PACKET_SAMPLES_48K);
             frame_in[..avail].copy_from_slice(&pcm[start..start + avail]);
             frame_in[avail..].fill(0);

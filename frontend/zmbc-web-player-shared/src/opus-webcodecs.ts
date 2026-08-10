@@ -142,6 +142,14 @@ export function fitPlanar(
   return out;
 }
 
+/** One in-flight {@link WebCodecsOpusDecoder.decodeGop}: where that call's
+ *  `output` callbacks accumulate, and the first error raised against it. */
+interface DecodeCall {
+  /** `chunks[c]` is channel `c`'s decoded frames, in order. */
+  chunks: Float32Array[][];
+  failure: Error | null;
+}
+
 /** The slice of `AudioDecoder` this module needs, so tests can substitute it. */
 export interface AudioDecoderLike {
   configure(config: unknown): void;
@@ -204,12 +212,31 @@ export async function webCodecsOpusSupported(
  * Each GOP is an independent Opus stream with its own lookahead, so the decoder
  * is reconfigured per GOP rather than carried across a boundary — otherwise the
  * tail of one GOP would bleed into the head of the next.
+ *
+ * ## Overlapping calls
+ *
+ * Callers do **not** await one GOP before starting the next. The decode worker's
+ * message handler stopped being atomic the moment audio decoding became async:
+ * `decodeFrameBlock` suspends inside its audio read, and the audio-only prefetch
+ * (`decodeGopAudioOnly`, which runs at every boundary once a GOP's pixels exceed
+ * the decode-ahead ceiling) starts decoding on this same instance while it is
+ * suspended.
+ *
+ * `AudioDecoder` is one stateful object that cannot decode two streams at once,
+ * so {@link decodeGop} serialises: each call runs to completion before the next
+ * begins, and each owns the collector its `output` callbacks write into. Without
+ * both, a second call reconfigured the decoder and swapped the collector out
+ * from under the first — one GOP returned its neighbour's samples and the other
+ * returned silence, heard as a click at every boundary and noise while seeking.
  */
 export class WebCodecsOpusDecoder {
   private readonly dec: AudioDecoderLike;
   private readonly globals: WebCodecsGlobals;
-  private chunks: Float32Array[][] = [];
-  private failure: Error | null = null;
+  /** The in-flight call's collector, or null between calls. See the class doc:
+   *  bound to one `decodeGop` so a late `output` cannot land in another's. */
+  private active: DecodeCall | null = null;
+  /** Tail of the serialisation chain — the last scheduled call. */
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(globals: WebCodecsGlobals | null = globalWebCodecs()) {
     if (!globals) {
@@ -221,58 +248,83 @@ export class WebCodecsOpusDecoder {
       // Errors surface asynchronously; hold the first and rethrow from
       // `decodeGop` so the caller can fall back for this GOP.
       error: (e: Error) => {
-        this.failure ??= e;
+        if (this.active) this.active.failure ??= e;
       },
     });
   }
 
   private collect(data: any): void {
     try {
+      const call = this.active;
+      if (!call) return; // stray output after a call settled — not ours to keep
       const frames: number = data.numberOfFrames;
       const chans: number = data.numberOfChannels;
-      for (let c = 0; c < chans && c < this.chunks.length; c++) {
+      for (let c = 0; c < chans && c < call.chunks.length; c++) {
         const buf = new Float32Array(frames);
         // `f32-planar` is requested explicitly: WebCodecs converts from
         // whatever the platform decoder produced, so the layout does not
         // vary by browser.
         data.copyTo(buf, { planeIndex: c, format: "f32-planar" });
-        this.chunks[c].push(buf);
+        call.chunks[c].push(buf);
       }
     } finally {
       data.close?.();
     }
   }
 
-  /** Decode one GOP to planar f32. Rejects if the browser decoder errored. */
-  async decodeGop(gop: RawOpusGop): Promise<Float32Array> {
-    const packets = splitOpusPackets(gop.payload, gop.packetLens);
-    this.chunks = Array.from({ length: gop.channels }, () => []);
-    this.failure = null;
+  /**
+   * Decode one GOP to planar f32. Rejects if the browser decoder errored.
+   *
+   * Safe to call without awaiting the previous GOP: calls queue and run one at
+   * a time. A rejected GOP does not wedge the queue.
+   */
+  decodeGop(gop: RawOpusGop): Promise<Float32Array> {
+    const run = this.queue.then(
+      () => this.decodeGopExclusive(gop),
+      () => this.decodeGopExclusive(gop),
+    );
+    this.queue = run.catch(() => {});
+    return run;
+  }
 
-    this.dec.configure({
-      codec: "opus",
-      sampleRate: gop.sampleRate,
-      numberOfChannels: gop.channels,
-      description: opusHeadDescription(gop.channels, gop.sampleRate),
-    });
+  /** One GOP, with exclusive use of the decoder. Never call directly. */
+  private async decodeGopExclusive(gop: RawOpusGop): Promise<Float32Array> {
+    const packets = splitOpusPackets(gop.payload, gop.packetLens);
+    const call: DecodeCall = {
+      chunks: Array.from({ length: gop.channels }, () => []),
+      failure: null,
+    };
+    this.active = call;
 
     const perPacketUs = Math.round((OPUS_PACKET_SAMPLES * 1e6) / gop.sampleRate);
     let timestamp = 0;
-    for (const data of packets) {
-      // Every Opus packet is independently decodable, so all are "key".
-      this.dec.decode(
-        new this.globals.EncodedAudioChunk({
-          type: "key",
-          timestamp,
-          duration: perPacketUs,
-          data,
-        }),
-      );
-      timestamp += perPacketUs;
+    try {
+      this.dec.configure({
+        codec: "opus",
+        sampleRate: gop.sampleRate,
+        numberOfChannels: gop.channels,
+        description: opusHeadDescription(gop.channels, gop.sampleRate),
+      });
+
+      for (const data of packets) {
+        // Every Opus packet is independently decodable, so all are "key".
+        this.dec.decode(
+          new this.globals.EncodedAudioChunk({
+            type: "key",
+            timestamp,
+            duration: perPacketUs,
+            data,
+          }),
+        );
+        timestamp += perPacketUs;
+      }
+      await this.dec.flush();
+      if (call.failure) throw call.failure;
+      return fitPlanar(gop.channels, gop.preSkip, gop.spanSamples, call.chunks);
+    } finally {
+      // Anything the decoder emits from here on belongs to no call.
+      if (this.active === call) this.active = null;
     }
-    await this.dec.flush();
-    if (this.failure) throw this.failure;
-    return fitPlanar(gop.channels, gop.preSkip, gop.spanSamples, this.chunks);
   }
 
   close(): void {

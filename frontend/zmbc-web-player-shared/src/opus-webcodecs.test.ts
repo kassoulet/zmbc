@@ -249,4 +249,96 @@ describe("WebCodecsOpusDecoder", () => {
     expect(seen).toHaveLength(6);
     expect([...b]).toEqual([...a]);
   });
+
+  // ── Overlapping calls ────────────────────────────────────────────────
+  //
+  // The worker does not await one GOP before starting the next. Its message
+  // handler became re-entrant the moment audio decoding stopped being
+  // synchronous: `decodeFrameBlock` suspends inside `readAudio`, and the
+  // audio-only prefetch (`decodeGopAudioOnly`, which runs at every boundary
+  // once a GOP's pixels exceed the decode-ahead ceiling) starts decoding on
+  // the *same* instance while it is suspended.
+  //
+  // `AudioDecoder` is one stateful object and the collector arrays are
+  // per-instance, so the second call reconfigures the decoder and swaps the
+  // arrays out from under the first. The symptoms are a GOP that returns the
+  // neighbouring GOP's samples and a GOP that returns silence — a click at
+  // every boundary and noise while seeking.
+  const tagged = (tag: number, packets = 2) => ({
+    payload: new Uint8Array(packets * 10).fill(tag),
+    packetLens: Array.from({ length: packets }, () => 10),
+    preSkip: 0,
+    spanSamples: packets * OPUS_PACKET_SAMPLES,
+    channels: 1,
+    sampleRate: 48000,
+  });
+
+  /** Like `fakeGlobals`, but `flush()` genuinely yields before emitting, as a
+   *  real `AudioDecoder` does. Every emitted sample carries its packet's tag
+   *  byte, so a GOP's output is traceable to the GOP that submitted it. */
+  function fakeAsyncGlobals(): WebCodecsGlobals {
+    class FakeChunk {
+      constructor(public init: any) {}
+    }
+    class FakeDecoder {
+      private out: (d: any) => void;
+      private queued: number[] = [];
+      private chans = 1;
+      constructor(init: { output: (d: any) => void; error: (e: Error) => void }) {
+        this.out = init.output;
+      }
+      configure(cfg: any) {
+        this.chans = cfg.numberOfChannels;
+        this.queued = [];
+      }
+      decode(chunk: any) {
+        this.queued.push(chunk.init.data[0]);
+      }
+      async flush() {
+        await Promise.resolve();
+        const q = this.queued;
+        this.queued = [];
+        for (const tag of q) {
+          this.out({
+            numberOfFrames: OPUS_PACKET_SAMPLES,
+            numberOfChannels: this.chans,
+            copyTo: (dst: Float32Array) => dst.fill(tag),
+            close: () => {},
+          });
+        }
+      }
+      close() {}
+    }
+    return { AudioDecoder: FakeDecoder as any, EncodedAudioChunk: FakeChunk as any };
+  }
+
+  it("gives each of two overlapping GOPs its own samples", async () => {
+    const dec = new WebCodecsOpusDecoder(fakeAsyncGlobals());
+    // Started without awaiting the first — exactly what the worker does.
+    const [a, b] = await Promise.all([dec.decodeGop(tagged(1)), dec.decodeGop(tagged(2))]);
+    expect([...new Set(a)]).toEqual([1]);
+    expect([...new Set(b)]).toEqual([2]);
+  });
+
+  it("does not let an overlapping GOP silence its neighbour", async () => {
+    const dec = new WebCodecsOpusDecoder(fakeAsyncGlobals());
+    const results = await Promise.all([
+      dec.decodeGop(tagged(1)),
+      dec.decodeGop(tagged(2)),
+      dec.decodeGop(tagged(3)),
+    ]);
+    // A GOP that comes back all-zero is the silent hole heard as a click.
+    for (const pcm of results) {
+      expect(pcm.some((s) => s !== 0)).toBe(true);
+    }
+  });
+
+  it("keeps a failing GOP's error from surfacing on an overlapping one", async () => {
+    // `failure` is per-instance too, so an error raised for one GOP was
+    // rethrown from whichever call happened to check it next.
+    const globals = fakeAsyncGlobals();
+    const dec = new WebCodecsOpusDecoder(globals);
+    const results = await Promise.allSettled([dec.decodeGop(tagged(1)), dec.decodeGop(tagged(2))]);
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+  });
 });

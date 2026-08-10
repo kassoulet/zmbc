@@ -1058,13 +1058,15 @@ mod tests {
             pcm.push(sample);
             pcm.push(sample);
         }
-        let n_packets = zmbc_core::GopOpusPackets::packets_for_samples(total_samples);
+        let n_packets = zmbc_core::GopOpusPackets::packets_for_span(total_samples, pre_skip);
         let mut payload = Vec::new();
         let mut lens = Vec::with_capacity(n_packets);
         let mut frame_in = vec![0i16; PKT * 2];
         let mut out = vec![0u8; 4000];
         for p in 0..n_packets {
-            let start = p * PKT * 2;
+            // Clamped: the trailing flush packet(s) start past the PCM and are
+            // all padding — they exist to empty the encoder's delay line.
+            let start = (p * PKT * 2).min(pcm.len());
             let avail = (pcm.len() - start).min(PKT * 2);
             frame_in[..avail].copy_from_slice(&pcm[start..start + avail]);
             frame_in[avail..].fill(0);
@@ -1194,7 +1196,10 @@ mod tests {
     #[test]
     fn decode_raw_opus_rejects_a_packet_count_inconsistent_with_the_sample_count() {
         let (payload, mut table) = encode_sine_fixed_packets(1920);
-        table.packet_lens.pop();
+        // The mutation has to miss *both* accepted counts. Dropping one packet
+        // would land on the legacy `ceil(span / 960)`, which readers accept on
+        // purpose so files encoded before the tail fix keep playing.
+        table.packet_lens.push(1);
         let err = decode_raw_opus(&payload, &table, OpusChannels::Stereo, false, 1920)
             .expect_err("count mismatch must be rejected");
         assert!(err.contains("expected"), "got: {err}");

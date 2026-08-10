@@ -24,6 +24,24 @@
  *
  * Transferables are used for large ArrayBuffers to avoid copies across
  * the thread boundary: blockBytes → worker, allPixels ← worker.
+ *
+ * ## Handlers must not interleave
+ *
+ * Everything below shares mutable state: the `stateful` wasm decoder, its
+ * `last_*` sidecar registers, and the single `opusDecoder`. The main thread's
+ * RPC keeps several requests in flight at once (`Decoder._callWorker` resolves
+ * by `id`, not in order), so nothing upstream enforces one-at-a-time.
+ *
+ * That was safe only while every handler ran start to finish without yielding.
+ * Decoding Opus through `AudioDecoder` made the audio read `await`, and a
+ * suspended handler lets the next message run *inside* it — a `resetState` from
+ * a seek replaced `stateful` while `decodeFrameBlock` was suspended, so the
+ * `last_audio_start_frame` / `last_gop_*` read after the await came from the
+ * fresh decoder and the GOP's audio was posted against the wrong slot.
+ *
+ * {@link enqueue} restores the invariant by chaining handlers, which is what
+ * the synchronous wasm decode used to provide implicitly. The worker is
+ * single-threaded regardless, so this costs no throughput.
  */
 
 import {
@@ -132,7 +150,18 @@ async function readAudio(dec: any): Promise<{
 
 // ── Message handler ────────────────────────────────────────────────────
 
-self.onmessage = async (e: MessageEvent) => {
+/** Tail of the handler chain — see "Handlers must not interleave" above. */
+let jobs: Promise<void> = Promise.resolve();
+
+self.onmessage = (e: MessageEvent) => {
+  // Runs on both settle paths so one failed job cannot wedge the queue.
+  jobs = jobs.then(
+    () => handleMessage(e),
+    () => handleMessage(e),
+  );
+};
+
+async function handleMessage(e: MessageEvent): Promise<void> {
   const { id, type, ...data } = e.data;
 
   try {
@@ -317,7 +346,7 @@ self.onmessage = async (e: MessageEvent) => {
       default:
         self.postMessage({ id, type: "error", message: `Unknown message type: ${type}` });
     }
-  } catch (e: any) {
-    self.postMessage({ id, type: "error", message: e.message ?? String(e) });
+  } catch (err: any) {
+    self.postMessage({ id, type: "error", message: err.message ?? String(err) });
   }
-};
+}

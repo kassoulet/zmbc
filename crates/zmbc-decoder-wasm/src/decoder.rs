@@ -188,8 +188,16 @@ fn resolve_opus_gop_params(
 /// own first frame instead of absolutely is off by at most one sample
 /// (`SPAN_ROUNDING_TOLERANCE`), and that sample is *absorbed* — after the
 /// `pre_skip` drop the decoded stream is `packet_count × 960 − pre_skip`
-/// samples long, comfortably past either count, so fitting to the span copies
-/// one more sample of **real decoded audio** rather than padding silence.
+/// samples long, past either count, so fitting to the span copies one more
+/// sample of **real decoded audio** rather than padding silence.
+///
+/// "Past either count" holds only because the packet count now covers the span
+/// *plus* `pre_skip` (`GopOpusPackets::packets_for_span`). Files written before
+/// that fix carry `ceil(span / 960)` packets, which leaves the stream up to
+/// `pre_skip` samples short of its own span — those GOPs really do end in
+/// zero-padding here, and the boundary click that produces is a property of the
+/// file, not of this decoder. Re-encoding is the only cure; the samples were
+/// never written.
 ///
 /// Only a `Gross` divergence — more than one 20 ms packet — is rejected: there
 /// the table genuinely does not describe this GOP, and fitting would pad
@@ -1655,21 +1663,22 @@ mod opus_tests {
     }
 
     /// Encode `total_samples` (per channel) as fixed 20 ms Opus packets —
-    /// exactly what `encode_gop_opus_raw` in `zmbc-encoder` produces. Only the
-    /// final packet is zero-padded.
+    /// exactly what `encode_gop_opus_raw` in `zmbc-encoder` produces, including
+    /// the trailing flush packet(s) that carry the GOP's tail out of the
+    /// encoder's `pre_skip` delay line. Only those trailing packets are padded.
     fn encode_fixed_packets(total_samples: usize) -> (Vec<u8>, GopOpusPackets) {
         use opus::{Application, Channels, Encoder};
         let mut enc =
             Encoder::new(OPUS_PCM_SAMPLE_RATE, Channels::Stereo, Application::Audio).expect("enc");
         let pre_skip = enc.get_lookahead().expect("lookahead").max(0) as u16;
         let pcm = sine(total_samples, 0);
-        let n_packets = GopOpusPackets::packets_for_samples(total_samples);
+        let n_packets = GopOpusPackets::packets_for_span(total_samples, pre_skip);
         let mut payload = Vec::new();
         let mut lens = Vec::with_capacity(n_packets);
         let mut frame_in = vec![0i16; OPUS_PACKET_SAMPLES_48K * 2];
         let mut out = vec![0u8; 4000];
         for p in 0..n_packets {
-            let start = p * OPUS_PACKET_SAMPLES_48K * 2;
+            let start = (p * OPUS_PACKET_SAMPLES_48K * 2).min(pcm.len());
             let avail = (pcm.len() - start).min(OPUS_PACKET_SAMPLES_48K * 2);
             frame_in[..avail].copy_from_slice(&pcm[start..start + avail]);
             frame_in[avail..].fill(0);
@@ -1796,12 +1805,33 @@ mod opus_tests {
 
     #[test]
     fn exact_multiple_of_the_packet_size_needs_no_padding() {
-        let (payload, table) = encode_fixed_packets(OPUS_PACKET_SAMPLES_48K * 4);
-        assert_eq!(table.packet_lens.len(), 4);
-        let pcm = decode_opus_gop_pcm(&payload, &table, 2, &exact_fit(&table)).expect("decode");
+        // A span that is an exact multiple leaves the final packet no room at
+        // all, so the encoder's `pre_skip` delay line can only empty into a
+        // further packet: five, not four. Sizing the table from the span alone
+        // is what left the GOP's last 312 samples inside the encoder, and the
+        // zero-pad below then stood in for them — the boundary click.
+        const FRAMES: usize = OPUS_PACKET_SAMPLES_48K * 4;
+        let (payload, table) = encode_fixed_packets(FRAMES);
         assert_eq!(
-            pcm.len(),
-            OPUS_PACKET_SAMPLES_48K * 4 * 2 * std::mem::size_of::<f32>()
+            table.packet_lens.len(),
+            GopOpusPackets::packets_for_span(FRAMES, table.pre_skip),
+        );
+        assert_eq!(table.packet_lens.len(), 5);
+
+        let pcm = decode_opus_gop_pcm(&payload, &table, 2, &exact_fit(&table)).expect("decode");
+        assert_eq!(pcm.len(), FRAMES * 2 * std::mem::size_of::<f32>());
+
+        // The name's claim, actually checked: the tail is decoded signal, not
+        // the silence a short stream would have been padded with.
+        let samples: Vec<f32> = pcm
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let tail = &samples[FRAMES - table.pre_skip as usize..FRAMES];
+        assert!(
+            tail.iter().any(|s| *s != 0.0),
+            "the last {} frames of channel 0 are silent — the GOP tail is padding",
+            table.pre_skip,
         );
     }
 
@@ -1946,10 +1976,17 @@ mod opus_tests {
             gop_audio_samples: (OPUS_PACKET_SAMPLES_48K * 2) as u32,
             packet_lens: lens,
         };
-        assert_eq!(
-            table.packet_lens.len(),
-            GopOpusPackets::packets_for_samples(table.gop_audio_samples as usize),
-            "count stays consistent so the short-stream path is what is exercised"
+        // This is a table in the *legacy* count — what files encoded before the
+        // tail fix carry. Readers accept it (they must, or every existing file
+        // stops playing) and pad the difference, which is precisely the path
+        // under test here.
+        assert!(
+            GopOpusPackets::accepts_packet_count(
+                table.packet_lens.len(),
+                table.gop_audio_samples as usize,
+                table.pre_skip,
+            ),
+            "count stays acceptable so the short-stream path is what is exercised"
         );
 
         let fit = exact_fit(&table);
@@ -1968,9 +2005,12 @@ mod opus_tests {
     fn rejects_malformed_packet_tables() {
         let (payload, table) = encode_fixed_packets(2500);
 
-        // Packet count inconsistent with the sample count.
+        // Packet count inconsistent with the sample count. The mutation has to
+        // miss *both* accepted counts: dropping one packet can land on the
+        // legacy `ceil(span / 960)`, which readers accept on purpose so files
+        // encoded before the tail fix keep playing.
         let mut bad = table.clone();
-        bad.packet_lens.pop();
+        bad.packet_lens.push(1);
         let e =
             decode_opus_gop_pcm(&payload, &bad, 2, &exact_fit(&bad)).expect_err("count mismatch");
         assert!(e.contains("expected"), "got: {e}");

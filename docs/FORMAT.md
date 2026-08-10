@@ -547,23 +547,36 @@ sync metadata:
 |---|---|---|
 | `pre_skip` | `u16` LE | Opus encoder lookahead / delay in samples at the audio sample rate (canonical 48000 Hz). |
 | `gop_audio_samples` | `u32` LE | Samples **per channel** this GOP carries. Authoritative for the decoded length. |
-| `packet_count` | `u16` LE | Number of packets, `N`. Always `ceil(gop_audio_samples / 960)`; readers reject a table that disagrees. |
+| `packet_count` | `u16` LE | Number of packets, `N` = `ceil((gop_audio_samples + pre_skip) / 960)`. Readers also accept the legacy `ceil(gop_audio_samples / 960)` (see below) and reject anything else. |
 | `packet_lens[i]` | `u16` LE × `N` | Byte length of packet `i`; the decompressed payload is exactly `Σ packet_lens[i]` bytes. |
 
 **Packets are a fixed 960 samples (20 ms at 48 kHz) and are NOT aligned to
-video frames.** Only the GOP's final packet is zero-padded, to round the
-tail up to a whole packet. `packet_count` is therefore independent of
-`frame_count`.
+video frames.** Only the GOP's trailing packets are zero-padded, to round the
+tail up to a whole packet and to flush the encoder. `packet_count` is therefore
+independent of `frame_count`.
 
 **Writer contract.** The encoder concatenates the GOP's PCM, resamples it to
 48 kHz seeded from the GOP's absolute position (so a GOP encoded on any
 worker matches a single file-spanning pass), pads or truncates it to the
-GOP's exact R.8 frame span, then encodes `ceil(span / 960)` packets with
-**one persistent `opus::Encoder` per GOP**. Padding to the frame span is
-mandatory: a source whose audio is shorter than its video (trailing
+GOP's exact R.8 frame span, then encodes `ceil((span + pre_skip) / 960)`
+packets with **one persistent `opus::Encoder` per GOP**. Padding to the frame
+span is mandatory: a source whose audio is shorter than its video (trailing
 video-only frames are common) must still fill its slot on the playback
 timeline, or the next GOP starts late. `pre_skip` is the encoder's
 `get_lookahead()` (312 samples at 48 kHz with default settings).
+
+The `pre_skip` term in the packet count is **not** slack. libopus delays its
+output by `pre_skip`, and the decoder drops that many samples from the *head*,
+so a GOP's own last sample only reaches the decoder if `span + pre_skip`
+samples have been pushed through the encoder. Sizing the table from the span
+alone leaves the final `pre_skip − (N × 960 − span)` samples inside the
+encoder when it is dropped — positive whenever the last packet has under
+`pre_skip` samples of room, which is roughly a third of all spans. Decoders
+then zero-pad the hole, putting up to 6.5 ms of silence at the GOP boundary:
+an audible click. Files written before this was corrected carry the legacy
+count and have that gap baked in; readers accept them (rejecting would make
+every existing file unplayable) but the samples are unrecoverable — only
+re-encoding restores them.
 
 **Decoder contract — sample-accurate A/V sync.** Opus is
 **stream-delayed**: the concatenated decoded output starts with the
@@ -577,8 +590,8 @@ Decoders MUST:
 3. Truncate (or zero-pad) to the GOP's **R.8 span** — the slot the playback
    timeline schedules for it — not to `gop_audio_samples`.
 
-`gop_audio_samples` stays authoritative for *splitting*: the packet count is
-`ceil(gop_audio_samples / 960)`, so the table cannot be read without it. It is
+`gop_audio_samples` stays authoritative for *splitting*: with `pre_skip` it
+determines the packet count, so the table cannot be read without it. It is
 the output **length** that comes from the timeline, which makes "the boundary
 residual is zero" a structural property rather than a checked hope.
 
@@ -590,7 +603,9 @@ packet (960 samples) by fitting to the span, and MUST reject anything wider: pas
 that the table does not describe the GOP, and fitting would pad seconds of
 silence or discard real audio. Fitting is lossless in practice — after the
 `pre_skip` drop the decoded stream is `packet_count × 960 − pre_skip` samples,
-past either count, so the recovered samples are real audio, not padding.
+past either count, so the recovered samples are real audio, not padding. (That
+holds for the current packet count; on a legacy-count file the stream can fall
+short of its own span, and the shortfall is padded — see the writer contract.)
 
 `zmbc-encoder verify` reports a divergence as a `[WARN]` (never a `[FAIL]`):
 such a file plays correctly, it is merely stale.

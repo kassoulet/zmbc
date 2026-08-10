@@ -46,8 +46,9 @@ pub fn gop_sample_span(
 /// Every failure mode here is a corrupt or hand-built table, and each one is
 /// rejected rather than allowed to misalign the decode:
 ///
-/// * `packet_count` disagreeing with `ceil(gop_audio_samples / 960)` — the
-///   count is fully determined by the sample count, so a mismatch is bogus.
+/// * `packet_count` matching neither the current count nor the legacy one —
+///   the count is fully determined by `gop_audio_samples` and `pre_skip`
+///   (see [`GopOpusPackets::accepts_packet_count`]), so anything else is bogus.
 /// * a length running past the end of the payload.
 /// * lengths that do not consume the payload exactly (an under-read means the
 ///   table and the payload disagree about how many packets there are).
@@ -57,8 +58,13 @@ pub fn split_opus_packets<'a>(
     payload: &'a [u8],
     table: &GopOpusPackets,
 ) -> Result<Vec<&'a [u8]>, String> {
-    let expected = GopOpusPackets::packets_for_samples(table.gop_audio_samples as usize);
-    if table.packet_lens.len() != expected {
+    let expected =
+        GopOpusPackets::packets_for_span(table.gop_audio_samples as usize, table.pre_skip);
+    if !GopOpusPackets::accepts_packet_count(
+        table.packet_lens.len(),
+        table.gop_audio_samples as usize,
+        table.pre_skip,
+    ) {
         return Err(format!(
             "Opus packet table: {} packets for {} samples (expected {expected})",
             table.packet_lens.len(),
@@ -518,5 +524,59 @@ mod tests {
             GopOpusPackets::packets_for_samples(crate::OPUS_PACKET_SAMPLES_48K + 1),
             2
         );
+    }
+
+    #[test]
+    fn span_packet_count_leaves_room_for_the_pre_skip_drop() {
+        const PKT: usize = crate::OPUS_PACKET_SAMPLES_48K;
+        // The case that produced the boundary click: a span that is an exact
+        // multiple of the packet size leaves the encoder no room at all, so the
+        // legacy count is one packet short of what the drop needs.
+        assert_eq!(GopOpusPackets::packets_for_samples(10 * PKT), 10);
+        assert_eq!(GopOpusPackets::packets_for_span(10 * PKT, 312), 11);
+        // Enough room in the final packet already: the counts agree.
+        assert_eq!(GopOpusPackets::packets_for_span(10 * PKT - 400, 312), 10);
+        // A stream that is dropped in full still needs its packets.
+        assert_eq!(GopOpusPackets::packets_for_span(0, 0), 0);
+        assert_eq!(GopOpusPackets::packets_for_span(1, 0), 1);
+    }
+
+    #[test]
+    fn a_span_count_is_never_below_the_legacy_one() {
+        const PKT: usize = crate::OPUS_PACKET_SAMPLES_48K;
+        for samples in [0, 1, 959, PKT, PKT + 1, 9600, 174_642] {
+            for pre_skip in [0u16, 1, 312, 959] {
+                assert!(
+                    GopOpusPackets::packets_for_span(samples, pre_skip)
+                        >= GopOpusPackets::packets_for_samples(samples),
+                    "{samples} samples, pre_skip {pre_skip}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn both_packet_count_conventions_stay_readable() {
+        const PKT: usize = crate::OPUS_PACKET_SAMPLES_48K;
+        // Files encoded before the tail fix carry the legacy count. Rejecting
+        // them would make every already-encoded file unplayable.
+        assert!(GopOpusPackets::accepts_packet_count(10, 10 * PKT, 312));
+        assert!(GopOpusPackets::accepts_packet_count(11, 10 * PKT, 312));
+        // Anything else is a corrupt table.
+        assert!(!GopOpusPackets::accepts_packet_count(9, 10 * PKT, 312));
+        assert!(!GopOpusPackets::accepts_packet_count(12, 10 * PKT, 312));
+    }
+
+    #[test]
+    fn split_accepts_a_legacy_short_table() {
+        // A pre-fix file: 2 packets for a 2-packet span, one short of the 3 the
+        // pre_skip drop needs. It must still split rather than fail to play.
+        let t = GopOpusPackets {
+            pre_skip: 312,
+            gop_audio_samples: (2 * crate::OPUS_PACKET_SAMPLES_48K) as u32,
+            packet_lens: vec![3, 4],
+        };
+        let payload = vec![0u8; 7];
+        assert_eq!(split_opus_packets(&payload, &t).unwrap().len(), 2);
     }
 }

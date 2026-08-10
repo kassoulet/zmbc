@@ -48,9 +48,11 @@
 //! concatenated raw Opus packets — **no Ogg container, no
 //! OpusHead/OpusTags**. Every packet carries a fixed
 //! [`OPUS_PACKET_SAMPLES_48K`] samples (20 ms), independent of the video
-//! framerate; only the GOP's last packet may be padded. The encoder
-//! always emits the §6.35 block (and sets the corresponding header
-//! flags) for Opus files so decoders can locate the table.
+//! framerate; only the GOP's trailing packets may be padded, since the
+//! count covers the span plus `pre_skip` (see
+//! [`GopOpusPackets::packets_for_span`]). The encoder always emits the
+//! §6.35 block (and sets the corresponding header flags) for Opus files
+//! so decoders can locate the table.
 //!
 //! Followed by `gop_video_compressed` bytes (one zlib/zstd stream
 //! spanning the GOP's keyframe + deltas concatenated uncompressed-
@@ -191,6 +193,14 @@ pub struct GopAudioStream {
 /// packets, drop `pre_skip` once from the stream head, then truncate to
 /// `gop_audio_samples`.
 ///
+/// `N` is [`GopOpusPackets::packets_for_span`] — `ceil((gop_audio_samples +
+/// pre_skip) / 960)`. The `pre_skip` term is what makes the stream long enough
+/// to *survive* the drop: without it the GOP's own tail never leaves the
+/// encoder. Files written before this was fixed carry `ceil(gop_audio_samples /
+/// 960)` instead and are short by up to `pre_skip` samples; readers accept
+/// either count (see [`GopOpusPackets::accepts_packet_count`]) and zero-pad the
+/// difference, so those files still play.
+///
 /// **Packets are not aligned to video frames.** Per-frame audio
 /// boundaries are recovered from the R.8 floor math
 /// (`crate::cumulative_samples`) over the GOP's continuous PCM, exactly
@@ -236,9 +246,46 @@ impl GopOpusPackets {
         Self::HEADER_LEN + 2 * self.packet_lens.len()
     }
 
+    /// Packets needed to carry `samples` per channel **plus** the `pre_skip`
+    /// samples the decoder discards from the head of the stream.
+    ///
+    /// This is the count an encoder must emit. libopus delays its output by
+    /// `pre_skip`, so a GOP's last sample only leaves the encoder once
+    /// `samples + pre_skip` samples have been pushed through it. Sizing the
+    /// table from `samples` alone — see [`Self::packets_for_samples`], which is
+    /// what encoders wrote before this was understood — leaves the final
+    /// `pre_skip − (N×960 − samples)` samples still inside the encoder when it
+    /// is dropped. That shortfall is positive for roughly a third of all spans,
+    /// and every decoder then zero-pads the hole: up to 6.5 ms of silence
+    /// spliced in at the GOP boundary, heard as a click.
+    pub fn packets_for_span(samples: usize, pre_skip: u16) -> usize {
+        (samples + pre_skip as usize).div_ceil(OPUS_PACKET_SAMPLES_48K)
+    }
+
     /// Number of packets needed to carry `samples` samples per channel.
+    ///
+    /// The **legacy** count, kept for reading files written before
+    /// [`Self::packets_for_span`] — see [`Self::accepts_packet_count`]. New
+    /// tables must not be sized with this.
     pub fn packets_for_samples(samples: usize) -> usize {
         samples.div_ceil(OPUS_PACKET_SAMPLES_48K)
+    }
+
+    /// Whether `count` is a packet count this table's `gop_audio_samples` and
+    /// `pre_skip` can explain.
+    ///
+    /// Two conventions are on the wire: files written before the tail fix carry
+    /// [`Self::packets_for_samples`] packets and lose their last few
+    /// milliseconds; newer ones carry [`Self::packets_for_span`] and are whole.
+    /// Both stay readable — splitting is driven by `packet_lens`, so this check
+    /// is only a sanity bound against a corrupt table, and rejecting the older
+    /// convention would unplayably break every file already encoded.
+    ///
+    /// The two coincide when `pre_skip` is 0 or when the span leaves at least
+    /// `pre_skip` samples of room in its final packet.
+    pub fn accepts_packet_count(count: usize, samples: usize, pre_skip: u16) -> bool {
+        count == Self::packets_for_span(samples, pre_skip)
+            || count == Self::packets_for_samples(samples)
     }
 }
 
@@ -566,8 +613,15 @@ pub fn read_gop_block<R: Read + Seek>(
             let packet_count = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
             // Bound the table against the declared sample count before
             // allocating: a corrupt count must not drive a large reserve.
-            let expected = GopOpusPackets::packets_for_samples(gop_audio_samples as usize);
-            if packet_count != expected {
+            // Both the current and the legacy count are accepted, so files
+            // written before the tail fix keep reading — see
+            // `GopOpusPackets::accepts_packet_count`.
+            let expected = GopOpusPackets::packets_for_span(gop_audio_samples as usize, pre_skip);
+            if !GopOpusPackets::accepts_packet_count(
+                packet_count,
+                gop_audio_samples as usize,
+                pre_skip,
+            ) {
                 return Err(ZmbzError::GopOpusPacketCountMismatch {
                     gop_audio_samples,
                     declared: packet_count as u32,
