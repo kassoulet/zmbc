@@ -75,7 +75,13 @@ impl GopStream {
         decoder: &mut ZmbzDecoder,
         max_frames: u32,
     ) -> Result<u32, String> {
-        if self.frames_remaining == 0 {
+        if self.frames_remaining == 0 || max_frames == 0 {
+            // `max_frames == 0` must be a true no-op: building a
+            // `GopStreamDecoder` and reading `position()` without ever
+            // calling `try_next()` on it would capture the "not started"
+            // position (`(keyframe_decompressed, total_frames)`) — exactly
+            // what `GopStreamDecoder::resume`'s documented precondition
+            // forbids. Bail out before touching `at_start`/`cursor` at all.
             return Ok(0);
         }
         let frame_size = self.frame_size();
@@ -201,6 +207,47 @@ mod tests {
         }
         assert_eq!(got.len(), want.len(), "total byte count must match");
         assert_eq!(got, want, "batched decode must equal the whole-GOP decode");
+    }
+
+    /// A `max_frames == 0` call must be a true no-op. Before the fix, the
+    /// first call built a fresh `GopStreamDecoder` but never called
+    /// `try_next()` on it (the `want` loop bound was 0), yet still saved
+    /// `stream.position()` and flipped `at_start` to false — capturing the
+    /// "not started" position `(keyframe_decompressed, total_frames)` and
+    /// handing it to `resume` on the next real call, which then skipped the
+    /// keyframe decode and decoded deltas against an uninitialised reference
+    /// frame. Asserting the zero-batch return value alone would not catch
+    /// this; the real invariant is that a zero-sized batch leaves state
+    /// untouched, so the following real batch must match an uninterrupted
+    /// decode of the same GOP.
+    #[test]
+    fn a_zero_sized_batch_is_a_no_op_and_does_not_corrupt_later_batches() {
+        let (body, kf_len, n_minus_one, w, h, bpp) = super::test_fixture::gop();
+        let want = whole_gop(&body, kf_len, n_minus_one, w, h, bpp);
+
+        let mut dec = ZmbzDecoder::try_new(w, h, bpp).expect("decoder");
+        let mut stream = GopStream::new(body, kf_len, n_minus_one + 1, w, h, 8);
+
+        // A zero-sized batch up front must report 0 frames produced...
+        let n0 = stream.next_batch(&mut dec, 0).expect("zero batch");
+        assert_eq!(n0, 0, "a zero-sized batch produces no frames");
+
+        // ...and must not have disturbed the stream's resume state: the
+        // rest of the GOP, decoded in real batches from here, must be
+        // byte-identical to an uninterrupted whole-GOP decode.
+        let mut got = Vec::new();
+        loop {
+            let n = stream.next_batch(&mut dec, 8).expect("batch");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(stream.batch_bytes(n));
+        }
+        assert_eq!(got.len(), want.len(), "total byte count must match");
+        assert_eq!(
+            got, want,
+            "a leading zero-sized batch must not corrupt subsequent decodes"
+        );
     }
 
     #[test]
