@@ -1046,6 +1046,14 @@ export class Decoder {
    *  instead of issuing a second request. */
   private _batchInFlight: Promise<void> | null = null;
 
+  /** Bumped by `_openStream` and `_closeStream` — i.e. every time the open
+   *  stream's identity changes. `_pullBatch` captures this before awaiting
+   *  the worker and discards its response if the generation has moved on by
+   *  the time it resolves, so a batch answering a GOP that has since been
+   *  closed or replaced cannot land in `_window`/`_windowStartFrame` for
+   *  whatever stream happens to be current when it arrives. */
+  private _streamGeneration: number = 0;
+
   /** Current GOP block index (streaming mode). */
   private _currentBlockIndex: number = -1;
   /** Total frames decoded up to and including the current queue. */
@@ -1653,6 +1661,7 @@ export class Decoder {
    *  GOP stream is currently open first — the worker holds at most one. */
   private async _openStream(blockIndex: number, blockBytes: Uint8Array): Promise<void> {
     await this._closeStream();
+    this._streamGeneration++;
     const startFrame = this._prefixFrameCount(blockIndex);
     const owned = new Uint8Array(blockBytes);
     const resp = await this._callWorker(
@@ -1692,8 +1701,15 @@ export class Decoder {
    *  never assume a buffer handed over comes back 1:1: a resolution change
    *  at a GOP boundary makes the worker discard mismatched buffers, and
    *  buffers sent alongside a zero-frame batch are dropped too. This code
-   *  must stay correct when `_recycled` is empty. */
+   *  must stay correct when `_recycled` is empty.
+   *
+   *  Also guards against a batch that outlives its stream: the generation is
+   *  captured before the (only) await and checked on the way back in, so a
+   *  response for a GOP that has since been closed or replaced (`_openStream`
+   *  / `_closeStream` both bump `_streamGeneration`) is dropped instead of
+   *  being applied to whatever `_window` is current by then. */
   private async _pullBatch(): Promise<void> {
+    const generation = this._streamGeneration;
     const recycled = this._recycled;
     this._recycled = [];
     const resp = await this._callWorker(
@@ -1701,6 +1717,7 @@ export class Decoder {
       { maxFrames: Decoder.BATCH_FRAMES, recycled },
       recycled,
     );
+    if (generation !== this._streamGeneration) return;
     for (const f of resp.frames as Uint8Array[]) {
       this._window.push(f);
       while (this._window.length > Decoder.WINDOW_FRAMES) {
@@ -1720,6 +1737,7 @@ export class Decoder {
    *  A no-op when nothing is open. */
   private async _closeStream(): Promise<void> {
     if (this._openGopFrameCount === 0) return;
+    this._streamGeneration++;
     this._openGopFrameCount = 0;
     this._openGopStartFrame = -1;
     this._window = [];
@@ -1782,13 +1800,23 @@ export class Decoder {
     }
 
     // 2. Forward inside the open GOP: pull until it arrives.
+    //
+    // Progress is measured by the window's forward edge
+    // (`_windowStartFrame + _window.length`), NOT `_window.length` alone.
+    // Once the window is at its `WINDOW_FRAMES` cap, a batch that pushes N
+    // genuinely new frames also evicts N from the front to hold the cap, so
+    // `_window.length` is unchanged even though real progress was made — the
+    // forward edge still advances by N. Checking length alone would falsely
+    // report "no progress" (and throw) on the very first pull after
+    // saturation, well before the target frame is out of range.
     const _boundaryStart = nowMs();
     while (!this._frameInWindow(index)) {
-      const before = this._window.length;
+      const before = this._windowStartFrame + this._window.length;
       await (this._batchInFlight ?? (this._batchInFlight = this._pullBatch().finally(() => {
         this._batchInFlight = null;
       })));
-      if (this._window.length === before) {
+      const after = this._windowStartFrame + this._window.length;
+      if (after === before) {
         throw new Error(`frame ${index} out of range`);
       }
     }
@@ -2747,14 +2775,14 @@ export class Decoder {
    * Additive over [`decodeFrame`] — the existing `Promise<Uint8Array>` API
    * is unchanged for callers that don't need per-frame dim awareness.
    *
-   * **WARNING:** The `pixels` field in the returned `DecodedFrameAt` is a
-   * direct view into WASM linear memory (same zero-copy semantics as
-   * [`decodeFrame`]). It is valid **only until the next decode call**. Copy
-   * it synchronously if you need to retain the buffer:
-   * ```ts
-   * const { pixels } = await decoder.decodeFrameAt(42);
-   * const safe = new Uint8Array(pixels);
-   * ```
+   * Ownership: unlike [`decodeFrame`] (a direct, zero-copy view into WASM
+   * linear memory / the streaming window, valid only until the next decode
+   * call), the `pixels` field here is always a decoder-owned copy — the
+   * same one backing the same-frame cache — so it stays valid for the
+   * lifetime of the object regardless of later decodes, GOP boundaries, or
+   * (in streaming mode) the returned frame being evicted from the bounded
+   * window and its buffer handed back to the worker for reuse. No
+   * caller-side copy is needed to retain it.
    *
    * ROADMAP returns `{ pixels, width, height, audio, audioStartFrame }`
    * so the player can size the WebGL texture per frame for multi-res
@@ -2798,9 +2826,12 @@ export class Decoder {
     const pixels = await this.decodeFrame(index);
 
     // update the JS-side cache. Clone the Uint8Array so the cache
-    // holds a stable copy independent of future WASM memory operations.
+    // holds a stable copy independent of future WASM memory operations —
+    // and, in streaming mode, independent of `_window` eviction/reuse too
+    //. This same copy is what gets returned below.
+    const ownedPixels = new Uint8Array(pixels);
     this._cachedFrameIndex = index;
-    this._cachedFramePixels = new Uint8Array(pixels);
+    this._cachedFramePixels = ownedPixels;
     // One assignment: the tuple cannot be partially captured.
     this._cachedFrameAudio = this._lastAudio;
 
@@ -2851,8 +2882,19 @@ export class Decoder {
     // path returns correct dimensions even after a streaming reset.
     this._cachedFrameWidth = width;
     this._cachedFrameHeight = height;
+    // Return `ownedPixels` (the copy just made above for the JS-side cache),
+    // not the raw `pixels` reference `decodeFrame` returned. Same ownership
+    // contract as the cache-hit branch above: callers always get a
+    // decoder-owned buffer that is never mutated in place, valid for the
+    // lifetime of the object. In streaming mode `pixels` is a live view into
+    // `_window[...]` that can be evicted and handed back to the worker for
+    // reuse — including by this very call's own
+    // proactive refill, which can fire before this function returns — so
+    // returning it directly would be unsafe for a caller that retains it.
+    // The copy costs nothing extra: it already happens unconditionally on
+    // every cache miss, a few lines up.
     return {
-      pixels,
+      pixels: ownedPixels,
       width,
       height,
       audio,

@@ -837,6 +837,122 @@ describe("bounded frame window", () => {
     );
     expect(firstCall[1].recycled).toEqual([]);
   });
+
+  it("pulls multiple batches once the window is saturated, without a false out-of-range error", async () => {
+    // Regression for a broken progress check: the forward-pull loop used to
+    // compare `_window.length` before/after each pull. Once the window is at
+    // its WINDOW_FRAMES cap, a batch that pushes N genuinely new frames also
+    // evicts N from the front to hold the cap, so length is unchanged even
+    // though real progress was made — the old check misread that as "no
+    // progress" and threw "frame N out of range" on the very first pull past
+    // saturation. Frame 39 on a fresh decoder needs 5 pulls (window
+    // saturates on the 3rd, at 16 + 8 pushed - 8 evicted = 16 again), so this
+    // fails immediately on unfixed code and passes once progress is measured
+    // by the window's forward edge instead.
+    const d = makeStreamingDecoder();
+    const target = Decoder.WINDOW_FRAMES + Decoder.BATCH_FRAMES * 3 - 1; // 39
+    const pixels = await d.decodeFrameStreaming(target);
+    expect(pixels[0]).toBe(target % 256);
+    expect((d as any)._frameInWindow(target)).toBe(true);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Stream generation guard — a batch must not outlive its stream
+// ═══════════════════════════════════════════════════════════════════════
+//
+// `_openStream` and `_closeStream` both bump `_streamGeneration`. `_pullBatch`
+// captures it before its one await and discards the response if the
+// generation has moved on by the time the worker answers — otherwise a batch
+// answering a GOP that has since been closed (or replaced by a new one) would
+// land in whatever `_window`/`_windowStartFrame` happens to be current, not
+// the one it actually belongs to.
+
+describe("stream generation guard", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("discards a frame batch that resolves after its stream was closed", async () => {
+    const d = makeStreamingDecoder();
+    await d.decodeFrameStreaming(0); // opens the stream; window is populated
+
+    // Intercept `_callWorker` so the next `nextFrameBatch` response can be
+    // held open indefinitely, independent of `_pullBatch`'s own await.
+    const original = (d as any)._callWorker;
+    let resolveBatch!: (v: any) => void;
+    const pending = new Promise((res) => {
+      resolveBatch = res;
+    });
+    (d as any)._callWorker = vi.fn((type: string, payload: any, transfer?: any) => {
+      if (type === "nextFrameBatch") return pending;
+      return original(type, payload, transfer);
+    });
+
+    // Start a pull bound to the current (pre-close) generation, then close
+    // the stream out from under it — this is the reopen-races-a-pull shape,
+    // minus needing a second GOP to reopen into.
+    const pullPromise = (d as any)._pullBatch();
+    await (d as any)._closeStream();
+    expect((d as any)._window).toEqual([]);
+    expect((d as any)._windowStartFrame).toBe(-1);
+
+    // The stale batch finally lands.
+    resolveBatch({ frames: [new Uint8Array([123])], done: false });
+    await pullPromise;
+
+    // Must still be untouched: the stream it answered is gone.
+    expect((d as any)._window).toEqual([]);
+    expect((d as any)._windowStartFrame).toBe(-1);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// decodeFrameAt pixel ownership
+// ═══════════════════════════════════════════════════════════════════════
+//
+// The cache-hit branch of `decodeFrameAt` has always returned an owned copy
+// (`_cachedFramePixels`). The cache-miss branch used to return the raw
+// `decodeFrame` result directly — in streaming mode, a live view into
+// `_window[...]` that can be evicted and have its backing buffer handed back
+// to the worker for reuse. Both branches must give the caller the same
+// ownership contract.
+
+describe("decodeFrameAt pixel ownership", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("returns an owned copy on a cache miss, not a live view into _window", async () => {
+    const d = makeStreamingDecoder();
+    const result = await d.decodeFrameAt(0);
+    const windowFrame = (d as any)._window[0 - (d as any)._windowStartFrame];
+    expect(result.pixels).not.toBe(windowFrame);
+    expect(result.pixels.buffer).not.toBe(windowFrame.buffer);
+  });
+
+  it("stays correct after its source window frame is evicted and its buffer reused", async () => {
+    const d = makeStreamingDecoder();
+    const result = await d.decodeFrameAt(0);
+    expect(result.pixels[0]).toBe(0);
+
+    // The live window frame backing that decode, captured before eviction —
+    // stands in for what the worker hands back via `_recycled` and later
+    // reuses for new frame data.
+    const sourceFrame = (d as any)._window[0 - (d as any)._windowStartFrame];
+
+    // Advance far enough that frame 0 falls out of the window.
+    for (let f = 1; f < Decoder.WINDOW_FRAMES + Decoder.BATCH_FRAMES; f++) {
+      await d.decodeFrameStreaming(f);
+    }
+    expect((d as any)._frameInWindow(0)).toBe(false);
+
+    // Simulate the worker reusing the recycled buffer for unrelated data —
+    // exactly what a live (uncopied) `pixels` reference would be corrupted by.
+    new Uint8Array(sourceFrame.buffer).fill(0xff);
+
+    expect(result.pixels[0]).toBe(0);
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════
