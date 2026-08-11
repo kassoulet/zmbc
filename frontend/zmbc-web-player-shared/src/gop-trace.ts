@@ -62,7 +62,8 @@ export interface GopTraceEntry {
     | "swap"
     | "sync-decode"
     | "audio"
-    | "audio-silent";
+    | "audio-silent"
+    | "stream-error";
   /** Block (GOP) index the event concerns. */
   block?: number;
   /** Absolute frame index, where the event has one. */
@@ -102,6 +103,9 @@ let _boundaryMs: number[] = [];
 let _syncDecodes = 0;
 let _swaps = 0;
 let _silentGops = 0;
+/** Mid-GOP `nextFrameBatch` failures (truncated/corrupt GOP body). The
+ *  frames already delivered stay valid; the GOP just ends early. */
+let _streamErrors = 0;
 let _summarized = false;
 const _predecode = new Map<PredecodeReason, number>();
 
@@ -127,6 +131,7 @@ export function traceGopReset(label = ""): void {
   _syncDecodes = 0;
   _swaps = 0;
   _silentGops = 0;
+  _streamErrors = 0;
   _summarized = false;
   _predecode.clear();
 }
@@ -186,6 +191,11 @@ export function traceGop(entry: GopTraceEntry): void {
       _silentGops++;
       // eslint-disable-next-line no-console
       console.warn(`[zm-gop] audio${at}${frame} SILENT${detail}`);
+      return;
+    case "stream-error":
+      _streamErrors++;
+      // eslint-disable-next-line no-console
+      console.warn(`[zm-gop] stream-error${at}${detail}`);
       return;
   }
 }

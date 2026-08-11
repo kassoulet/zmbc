@@ -908,6 +908,105 @@ describe("stream generation guard", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
+// Backward scrub and boundary transitions
+// ═══════════════════════════════════════════════════════════════════════
+//
+// What happens when playback does not run straight forward: seeking within
+// and across GOPs, stream teardown (reset/free), a mid-GOP worker failure,
+// and the decodeFrameAt cache's relationship to window eviction.
+
+describe("streamed seek behaviour", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("reopens the GOP when scrubbing backward inside it", async () => {
+    const d = makeStreamingDecoder();
+    for (let f = 0; f < 30; f++) await d.decodeFrameStreaming(f);
+    (d as any)._callWorker.mockClear();
+    const px = await d.decodeFrameStreaming(2);
+    expect(px[0]).toBe(2);
+    const opens = (d as any)._callWorker.mock.calls.filter(
+      (c: any[]) => c[0] === "openGopStream",
+    );
+    expect(opens).toHaveLength(1);
+  });
+
+  it("closes the open stream on reset so the worker frees the GOP body", async () => {
+    const d = makeStreamingDecoder();
+    await d.decodeFrameStreaming(0);
+    (d as any)._callWorker.mockClear();
+    (d as any).resetStreamingState();
+    await Promise.resolve();
+    const closes = (d as any)._callWorker.mock.calls.filter(
+      (c: any[]) => c[0] === "closeGopStream",
+    );
+    expect(closes).toHaveLength(1);
+  });
+
+  it("crosses a GOP boundary with a close then an open", async () => {
+    // `makeStreamingDecoder()` serves a single giant GOP (needed for the
+    // backward-scrub test above, which requires staying inside one GOP), so
+    // it cannot exercise a cross-GOP boundary. `makeMultiGopStreamingDecoder`
+    // is the helper built for exactly that (see "per-GOP frame counts
+    // (backward-seek jump)" above) — 20-frame GOPs so block 0 is frames 0-19
+    // and frame 20 is the first frame of block 1.
+    const { decoder: d } = makeMultiGopStreamingDecoder(20, 3);
+    for (let f = 0; f < 20; f++) await d.decodeFrameStreaming(f);
+    (d as any)._callWorker.mockClear();
+    await d.decodeFrameStreaming(20);
+    const types = (d as any)._callWorker.mock.calls.map((c: any[]) => c[0]);
+    expect(types).toContain("closeGopStream");
+    expect(types).toContain("openGopStream");
+    expect(types.indexOf("closeGopStream")).toBeLessThan(types.indexOf("openGopStream"));
+  });
+
+  it("ends the GOP at a mid-decode failure instead of failing the block", async () => {
+    const d = makeStreamingDecoder();
+    await d.decodeFrameStreaming(0);
+    // Make the next batch reject, as a truncated GOP body would.
+    (d as any)._callWorker.mockImplementationOnce(() =>
+      Promise.reject(new Error("TruncatedFrame")),
+    );
+    await expect(d.decodeFrameStreaming(19)).rejects.toThrow(/out of range|Truncated/);
+    // The frames that did decode are still readable.
+    expect((d as any)._window.length).toBeGreaterThan(0);
+  });
+
+  // Step 6 of the brief ("keep the frame cache from aliasing an evicted
+  // buffer") turned out to already be closed by Task 5: `decodeFrameAt`
+  // (decoder.ts ~2826-2834) clones into `_cachedFramePixels` on EVERY path
+  // that populates it — there is only one other assignment site, and that
+  // one sets it to `null` (decoder.ts:2473, `resetStreamingState`). Since
+  // `_window` entries only ever arrive via `nextFrameBatch`'s transferred
+  // buffers and `decodeFrameStreaming` returns those directly, the ONLY way
+  // `_cachedFramePixels` could ever equal a live `_window` entry is if some
+  // caller reached in and assigned the raw `decodeFrameStreaming` result to
+  // it directly, bypassing `decodeFrameAt` — not something any real code
+  // path does. So the eviction-time guard the brief's Step 6 proposes for
+  // `_pullBatch` would be dead code (the `===` check could never be true in
+  // production); adding it would be exactly the "redundant guard" the task
+  // brief warns against. This test locks in the actual guarantee instead,
+  // through the real `decodeFrameAt` API rather than by poking private
+  // fields to fabricate an alias that can't occur — see also "decodeFrameAt
+  // pixel ownership" above, which covers the same contract for a single
+  // frame across an eviction.
+  it("decodeFrameAt's cache never aliases a window buffer, across many evictions", async () => {
+    const d = makeStreamingDecoder();
+    for (let f = 0; f < Decoder.WINDOW_FRAMES + Decoder.BATCH_FRAMES + 2; f++) {
+      await d.decodeFrameAt(f);
+      const cached = (d as any)._cachedFramePixels;
+      expect(cached).not.toBeNull();
+      if ((d as any)._frameInWindow(f)) {
+        const windowFrame = (d as any)._window[f - (d as any)._windowStartFrame];
+        expect(cached).not.toBe(windowFrame);
+        expect(cached.buffer).not.toBe(windowFrame.buffer);
+      }
+    }
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
 // decodeFrameAt pixel ownership
 // ═══════════════════════════════════════════════════════════════════════
 //

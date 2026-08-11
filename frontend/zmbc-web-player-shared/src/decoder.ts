@@ -1306,6 +1306,14 @@ export class Decoder {
       this._workerState = null;
       this._state = null;
     }
+    // Release the worker's open GOP body/scratch buffer. By this point the
+    // worker (if any) has already been terminated above, so this mostly
+    // just tidies local state — the actual memory was already reclaimed by
+    // `terminate()` — but it keeps the call symmetric with
+    // `resetStreamingState()` and costs nothing (rejects immediately via
+    // `_callWorker`'s "no worker" guard, swallowed below) when there is no
+    // worker to talk to.
+    void this._closeStream().catch(() => {});
     this.remote = null;
     this.buffer = null;
     this._gopBuffer.clear();
@@ -1712,11 +1720,30 @@ export class Decoder {
     const generation = this._streamGeneration;
     const recycled = this._recycled;
     this._recycled = [];
-    const resp = await this._callWorker(
-      "nextFrameBatch",
-      { maxFrames: Decoder.BATCH_FRAMES, recycled },
-      recycled,
-    );
+    let resp;
+    try {
+      resp = await this._callWorker(
+        "nextFrameBatch",
+        { maxFrames: Decoder.BATCH_FRAMES, recycled },
+        recycled,
+      );
+    } catch (err) {
+      // A truncated or corrupt GOP body. Keep what decoded, end the GOP
+      // here, and let the caller move to the next one — the same policy a
+      // bad Opus table gets, and for the same reason: the rest of the file
+      // is still playable. Guarded by the same generation fence as the
+      // success path below: a stream that was closed or reopened while this
+      // request was in flight must not have ITS state clobbered by a
+      // failure that belongs to a GOP nobody is looking at anymore.
+      if (generation !== this._streamGeneration) return;
+      traceGop({
+        kind: "stream-error",
+        block: this._currentBlockIndex,
+        detail: `frame batch failed — ${String(err)}`,
+      });
+      this._openGopFrameCount = this._window.length;
+      return;
+    }
     if (generation !== this._streamGeneration) return;
     for (const f of resp.frames as Uint8Array[]) {
       this._window.push(f);
@@ -2460,10 +2487,11 @@ export class Decoder {
     this._audioGeneration++;
     this._window = [];
     this._windowStartFrame = -1;
-    // NOTE: does not close a GOP stream open in the worker (`_openGopFrameCount`
-    // stays as-is) — this method predates the bounded window and is currently
-    // only reached at initial load, when a fresh decoder has never opened one.
-    // A real seek path landing here (Task 6) must pair this with `_closeStream()`.
+    // Release the worker's open GOP: its decompressed body and scratch
+    // buffer are the largest thing it holds. Fire-and-forget — the state
+    // above is already cleared synchronously, and a rejection here (e.g.
+    // the worker is already gone) has nothing left to corrupt.
+    void this._closeStream().catch(() => {});
     this._currentBlockIndex = -1;
     this._cumulativeFrameCount = 0;
     this._currentFrame = -1;
