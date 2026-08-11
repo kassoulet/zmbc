@@ -42,6 +42,7 @@ is unchanged (historical record).
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-08-11 | | **Player viewport scaling artefacts fixed — two independent canvas-SIZING defects, neither in the shaders: the canvas was sized from `clientWidth` (which includes padding) and `devicePixelRatio` was ignored repo-wide, so a textbook integer 2× canvas reached the screen as 2.5× nearest.** (1) `3a227ae`: `.viewport` has `padding: 16px` but `_fitSize` used `parent.clientWidth`/`clientHeight`, overstating the room by 32 px per axis; the canvas (default `flex-shrink: 1`) was then shrunk to fit, leaving a fractional CSS box over an integer backing store, resampled nearest under `image-rendering: pixelated` — uneven pixel columns + moiré. Fix: `_availableSpace` subtracts padding; `.viewport canvas` gained `flex-shrink: 0` so any future oversizing crops visibly (parent is `overflow: hidden`) instead of silently resampling. (2) `2f91915`: CSS pixels are one step short of the glass — at 125% zoom/display scaling the compositor NEAREST-upscales the canvas by 1.25, so `padding` mode's integer 768×544 landed as 960×680 (2.5×, source rows 3/2/3/2 device rows tall). Fix: `_fitSize` returns DEVICE pixels (available box × DPR, `padding` floors its integer scale there) and `_reconcileCanvasSize` divides back out for the CSS box. Diagnosed purely from screenshot pixel measurements before reading code: content box trimmed to exactly 960×680 = 384×272 × 2.5; the whole frame held exactly 4 colours (zero blends), which ruled out the sharp-bilinear path since at 960×680 the two-pass shader computes `s = floor(2.5) = 2` and blends on ~half the rows; VLC's 768×544 (exact 2×, 0.75/0.25 blends) confirmed no detail was lost; `zmbc-inspect` confirmed single-res 384×272. Trade: at fractional DPR `padding` now renders SMALLER (true 2×, not stretched 2.5×) — and can reclaim resolution elsewhere (320×200 took 2× in CSS px, takes 3× in device px). Tests: content-box + CSS/backing identity + 3 DPR cases asserting `(CSS box × DPR) / source`, each verified failing pre-fix (`backing / source` alone does NOT catch it — the pre-fix backing store was already a clean 384 × 2). Paths 2 (thumbgrid) and 3 remain open; a latent multi-res `padding` stretch is recorded unfixed. |
 | 2026-08-11 | — | **Hybrid GOP layout investigated — forced keyframes at the loop boundaries are FREE on this fixture (the §E.7 interval restarts after every GOP, so sparser-than-interval forced keyframes just re-align the grid: SAME 12 keyframes, file −1.8 % not +43 %) and buy a 10× scene-boundary scrub win (307 → 29–33 ms); worst-case full-GOP scrub (255 frames) and cold start are unchanged.** New repeatable `--force-keyframe <FRAME>` flag on the re-encode paths (`--from-zmbc`/`--input`; `--from-video` rejected with a clear error), threading into `pal8_aware_gop_bounds` as a third cut condition with sort/dedupe + out-of-range-drop normalization and unit tests (free vs paid placements: denser-than-interval forced keyframes DO add GOPs and pay their ~448 KB keyframe cost — verified). Encoded `astral_blur_004_hybrid.zmbc` (interval 255 + forced 715/1430/2145, the 4×-loop boundaries; 12 GOPs, 10.09 MB vs g255's 10.27 MB). The scrub spec gained a third per-fixture scene-boundary case (740→720) plus the hybrid fixture: boundary re-decode 210 frames (307 ms) at gop255 → 5 frames (29–33 ms, open 6–8 ms) at hybrid; within-GOP and full-GOP unchanged (45–53 ms / 346–348 ms). So: uniform shrink (g128) pays +43 % for halved cold start AND halved full-GOP scrub; alignment pays ~0 % for the boundary-adjacent scrubs only. 3/3 fixtures pass; encoder tests 160. See PERF.md §7. |
 | 2026-08-11 | — | **Full-GOP backward scrub halves at 128-frame GOPs — the backward-scrub-latency e2e is now parameterised over both GOP sizes and measures 376–389 ms (255 frames) vs 190–212 ms (128 frames) end-to-end.** The scrub trade-off re-decodes the containing GOP from its keyframe, so the cost scales with GOP length. `backward-scrub-latency.spec.ts` now loops over two fixtures with GOP-appropriate scrub pairs (gop255: within 750→520 / full 770→764; gop128: within 380→268 / full 384→383 — the latter re-decodes all 128 frames of GOP 2) and asserts the same ceilings + fresh `[zm-gop] open blk#` per scrub for both. Measured in the same in-page `performance.now()` harness (3 reps each): within-GOP unchanged (44–58 ms, open 4–9 ms — the ~13-frame re-decode dominates, same as gop255's 44–56 ms); **full-GOP 376–389 ms → 190–212 ms (−45 %)**, tracking the re-decoded frame count almost exactly (212/389 ≈ 0.54 vs the 128/255 = 0.50 ratio; residual = fixed open cost + fewer batch round trips). So the §7 GOP-size trade is now three-way: +43 % file size buys halved cold start AND halved full-GOP scrub. Both fixtures pass (2/2); spec runtime ~9 s. See PERF.md §7. |
 | 2026-08-11 | — | **Implemented the §7 initial-read fix: the initial read is now sized from the fetch policy (max(floor, GOP depth)) — the `?gops=4` cold-start regression is gone at both GOP sizes, verified on the throttled harness (0.3 MiB/s, RTT 25 ms): cold start 2566→33 / 8497→31 / 1281→36 / 5168→31 ms.** `ZmbcRemoteFile.open()` now takes the full policy (not just the floor) and, after parsing the §E.7 at-start index, extends the initial read to the file position where the `minUndecodedGops`-th GOP ends — the exact per-GOP version of `max(floor, depth × mean-GOP-bytes)`, clamped to `[floor, cap]` and never past EOF (whole-file-already-fetched guard). The floor-sized first request is followed by ONE exact tail request when the policy span exceeds it, spliced into `_initialChunk` before `open()` resolves — playback starts with `minUndecodedGops` GOPs resident and blk#0 opens in ~wasm time (~30 ms) instead of waiting for a multi-GOP transfer after playback starts. The GOP-span walk was extracted to a shared `planGopBatchEnd()` (fetch-policy.ts) used by both the initial-read sizing and `_planBlockBatch`, so the two can never disagree. Small-GOP files and fully-read files keep the single-request open. Tests: `decoder-remote.test.ts` updated for the policy signature + new cases (large-GOP extension = 2 exact requests; cap clamp; floor-covers case = still 1 request). Validation: shared vitest 558/558, platform tsc clean (only pre-existing meta-stamp noise), streaming e2es still green (decoded-residency peak 29.3 MiB, backward-scrub, audio-boundary 3/3), throttled probe re-measurement: all four combos cross 7–14 boundaries with 0 stalls, `[zm-fetch]` traces show each byte range downloaded exactly once (the old GOP 255 + gops=4 over-fetch is gone). Trade: loading grows by the extension bytes (covered by the Loading spinner) — the same total wait shifted before playback; `_initialChunk` grows to at most the cap. See PERF.md §7. |
@@ -163,7 +164,7 @@ is unchanged (historical record).
 
 ## §A — Active in-repo work
 
-**Status:** 5 active open + 1 deferred
+**Status:** 6 active open + 1 deferred
 post-1.0. shipped 2026-07-31; closed
 2026-07-31 (commit `4805dbd`); shipped 2026-08-04; shipped
 2026-08-06; shipped 2026-08-09; shipped 2026-08-11.
@@ -1117,6 +1118,105 @@ invariant `verify` already enforces, which would have caught this.
 (`effective_audio_sample_rate`, the `--from-zmbc` audio slice),
 `crates/zmbc-encoder/src/audio.rs` (`encode_opus_gop`, `Resampler`),
 `docs/OPUS.md` (R.8 span arithmetic).
+
+---
+
+### Scaling bug/artefact — investigate (viewport / thumbgrid / per-GOP zoom)
+
+**Status:** [ ] open — Priority: Medium — path 1 (player viewport) closed
+2026-08-11 with two landed fixes (`3a227ae`, `2f91915`); paths 2 and 3
+still unaudited.
+
+**Goal:** find and fix visible scaling artefacts. Audit the three scaling
+paths below, in this order.
+
+**Candidate paths:**
+1. **Player viewport scaling** — ✅ **closed (2026-08-11).** Two
+   independent defects, both in canvas *sizing*, neither in the sampling
+   maths. The shaders were never at fault: `SCALING_TWOPASS_FRAGMENT` is
+   faithfully mirrored by `scaling.ts`, pixel-tested, and correctly fed the
+   real texture size. None of the suspects originally listed here
+   (block-seam rows, halos at fractional fill scales in [1,2), CRT-pass
+   interaction on the FBO path) were involved; the 2026-08-09 leftmost-column
+   clamp-order fix and Subpixel Grid AA retirement (`c01b390`) were real but
+   unrelated.
+   - **`3a227ae` — the canvas was sized from `parent.clientWidth`, which
+     includes padding.** `.viewport` carries `padding: 16px`, so `_fitSize`
+     overstated the available room by 32 px per axis. As a flex item with
+     the default `flex-shrink: 1` the canvas was then shrunk to fit,
+     leaving a fractional CSS box over an integer backing store — resampled
+     nearest under `image-rendering: pixelated`. Fix: `_availableSpace`
+     subtracts the parent's padding; `.viewport canvas` gained
+     `flex-shrink: 0` so a future layout change crops visibly (`.viewport`
+     is `overflow: hidden`) instead of silently resampling the picture.
+   - **`2f91915` — `devicePixelRatio` was ignored repo-wide in the player.**
+     CSS pixels are one step short of the glass: at 125% browser zoom or
+     display scaling the compositor scales the canvas by 1.25 on its way to
+     the screen, and `image-rendering: pixelated` makes that NEAREST, so a
+     textbook integer 2× canvas (768×544) reached the eye as 2.5×. Fix:
+     `_fitSize` returns device pixels — the available box is multiplied by
+     DPR and `padding` floors its integer scale there — and
+     `_reconcileCanvasSize` divides back out for the CSS box (768 device px
+     at DPR 1.25 is 614.4 CSS px, which lands on 768 device px exactly).
+
+   **Repro and evidence** (384×272 capture, `padding` mode, DPR 1.25): the
+   canvas content box trimmed to exactly 960×680 = 384×272 × 2.5, and
+   source rows landed 3, 2, 3, 2 device rows tall. The whole frame held
+   exactly 4 colours — zero blended pixels anywhere — which ruled out the
+   sharp-bilinear path, since at canvas 960×680 the two-pass shader
+   computes `s = floor(2.5) = 2` and blends on every odd `base`, roughly
+   half the rows. The same capture in VLC measured 768×544 (exact 2×, its
+   extra tones being exact 0.75/0.25 blends of the two source colours),
+   confirming the source hatch is 1 px and that no detail was lost.
+   `zmbc-inspect` confirmed the file is single-res 384×272, ruling out the
+   multi-res stretch noted below.
+
+   **Trade recorded:** at fractional DPR `padding` can no longer be both
+   integer-crisp and fill the same area, so it now renders *smaller* — a
+   true 2× rather than a stretched 2.5×. That is what "crisp" promises. It
+   can also go the other way and reclaim resolution: 320×200 in the same
+   box took 2× in CSS pixels and takes 3× in device pixels.
+
+   **Tests:** `renderer.test.ts` — content-box fit, CSS-box/backing-store
+   identity, and three DPR cases that assert the on-screen magnification as
+   `(CSS box × DPR) / source`. Every one was verified to FAIL on the
+   pre-fix renderer. `backing / source` alone does NOT catch the DPR
+   defect: the pre-fix backing store was already a clean 768 = 384 × 2, and
+   the 2.5 appeared only after the compositor.
+
+   **Latent, unfixed, not yet reproduced:** in `padding` mode the canvas is
+   sized from the header's max dims (`setViewport`) while the texture holds
+   each GOP's own size, so the effective magnification is
+   `(videoW × scale) / _texW` — integer only when `_texW` divides it
+   evenly. Single-res files (`_texW == videoW`) and integer-zoom
+   multi-res (`_texW = videoW / z`) are both safe; it would bite a
+   `--concat --multi-res` file whose per-GOP dims are not clean divisors of
+   the header max (e.g. a 384×272 GOP under an 800×600 header = 2.083×).
+   Fixing it means letting the canvas resize at a resolution switch, which
+   is precisely what `setViewport` exists to prevent
+   (`multi-res-viewport.spec.ts` guards it) — a design decision, not a bug
+   fix. Confirm with a real multi-res file before changing anything.
+2. **Thumbgrid / card resampling** — ▢ open (`zmbc-core/src/resample.rs`,
+   `zmbc-web-player-shared/src/resample.ts`, `thumbnail-grid.ts`): bilinear
+   linear-light 160×120 cells + 320×240 card posters. Lanczos already
+   retired (negative lobes ring on hard pixel-art edges). Remaining suspects:
+   moiré on fine repeating patterns, clamp edge-tap darkening, poster
+   upscale blur from tiny sources.
+3. **Per-GOP integer-zoom downscale** — ▢ open (`zmbc-avi/src/zoom.rs`,
+   `seal_gop_zoom` in `zmbc-encoder/src/streaming.rs`): still
+   nearest-neighbour when halving 2× captures to the DOS base — aliasing /
+   dropped rows on scaled content, inconsistent with the shared bilinear
+   kernel.
+
+**Approach:** pin the repro (capture + sizes + mode), simulate exactly (the
+`scaling.ts` CPU mirror and `resample_parity` harness are the precedent),
+fix minimally, add pixel-level tests before/after. Path 1 is the worked
+example: the artefact was diagnosed entirely from screenshot pixel
+measurements (colour count, run lengths, trimmed content box) before any
+code was read, and each fix shipped with a test verified to fail first.
+
+**Cross-references:** /landing notes; `shaders.ts` / `scaling.ts`
+/ `renderer.ts`; `zmbc-core/src/resample.rs`; `zmbc-avi/src/zoom.rs`.
 
 ---
 
