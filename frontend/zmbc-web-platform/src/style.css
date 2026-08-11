@@ -1106,6 +1106,14 @@ html.colour-rainbow {
   display: block;
   image-rendering: pixelated;
   box-shadow: 0 0 24px rgba(0, 0, 0, 0.6);
+  /* Never let the flex layout resize the canvas. The renderer sets the CSS
+     box and the backing store to the same pixel count so the browser has
+     nothing to resample; a flex item shrunk to fit breaks that silently —
+     a fractional CSS box over an integer buffer, resampled nearest (see
+     `image-rendering` above) into uneven pixel columns and moiré.
+     `.viewport` is `overflow: hidden`, so if a future layout change ever
+     oversizes the canvas again it now crops visibly instead. */
+  flex-shrink: 0;
 }
 
 .controls {

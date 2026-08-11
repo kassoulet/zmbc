@@ -246,13 +246,49 @@ export class Renderer {
    *    crisp look, unchanged.
    *  - `two-pass` mode: fractional aspect-fit — the canvas fills the whole
    *    viewport; the shader handles the smoothing. */
+  /** Space actually available to the canvas inside `parent`.
+   *
+   *  `clientWidth`/`clientHeight` are the content box **plus padding**, so
+   *  using them directly overstates the room by the padding on each axis.
+   *  `.viewport` carries `padding: 16px`, which made the canvas up to 32 px
+   *  too large per axis; as a flex item with the default `flex-shrink: 1`
+   *  the browser then shrank it to fit, leaving a fractional CSS box over an
+   *  integer backing store and resampling the whole picture to bridge the
+   *  two. With `image-rendering: pixelated` that resample is nearest at a
+   *  non-integer ratio — uneven pixel columns and moiré on dithered content,
+   *  in every scaling mode (ROADMAP ). */
+  private _availableSpace(parent: Element | null): { w: number; h: number } {
+    if (!parent) return { w: 0, h: 0 };
+    let padX = 0;
+    let padY = 0;
+    try {
+      // Guarded: test fixtures stub `parentElement` as a plain object, and
+      // getComputedStyle rejects anything that is not an Element. Treating
+      // such a parent as unpadded preserves the old arithmetic exactly.
+      const cs = getComputedStyle(parent);
+      const px = (v: string): number => {
+        const n = parseFloat(v);
+        return Number.isFinite(n) ? n : 0;
+      };
+      padX = px(cs.paddingLeft) + px(cs.paddingRight);
+      padY = px(cs.paddingTop) + px(cs.paddingBottom);
+    } catch {
+      /* non-Element parent — no padding information available */
+    }
+    return {
+      w: Math.max(0, parent.clientWidth - padX),
+      h: Math.max(0, parent.clientHeight - padY),
+    };
+  }
+
   private _fitSize(): { w: number; h: number } {
     const parent = this.canvas.parentElement;
-    const maxW = parent ? parent.clientWidth : 0;
+    const avail = this._availableSpace(parent);
+    const maxW = avail.w;
     if (this.scalingMode === "padding") {
       // Padding mode letterboxes an integer-scaled canvas; the 0.75 viewport
       // cap keeps the player controls below visible on full-window layouts.
-      const maxH = parent ? Math.min(parent.clientHeight, window.innerHeight * 0.75) : 0;
+      const maxH = parent ? Math.min(avail.h, window.innerHeight * 0.75) : 0;
       let scale = Math.floor(Math.min(maxW / this.videoW, maxH / this.videoH));
       if (scale < 1) scale = 1;
       return { w: this.videoW * scale, h: this.videoH * scale };
@@ -262,7 +298,7 @@ export class Renderer {
     // (flex column with no definite height) would otherwise feed the canvas
     // size back into `clientHeight` and grow unboundedly on every draw.
     const maxH = parent
-      ? Math.min(parent.clientHeight, window.innerHeight)
+      ? Math.min(avail.h, window.innerHeight)
       : window.innerHeight;
     const maxWCapped = Math.min(maxW, window.innerWidth);
     const scale = Math.min(maxWCapped / this.videoW, maxH / this.videoH);

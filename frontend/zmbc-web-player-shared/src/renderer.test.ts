@@ -134,6 +134,108 @@ function stubParent(
   });
 }
 
+/**
+ * Stub a canvas's parent as a REAL element carrying padding, so
+ * `getComputedStyle` returns it. `stubParent` above uses a plain object,
+ * which `getComputedStyle` rejects — fine for tests that don't care about
+ * padding, useless for the ones that do.
+ *
+ * jsdom performs no layout, so `clientWidth`/`clientHeight` are defined
+ * explicitly. Both INCLUDE padding, exactly as a browser reports them.
+ */
+function stubPaddedParent(
+  canvas: HTMLCanvasElement,
+  clientWidth: number,
+  clientHeight: number,
+  padding: number,
+): void {
+  const parent = document.createElement("div");
+  parent.style.padding = `${padding}px`;
+  Object.defineProperty(parent, "clientWidth", { value: clientWidth, configurable: true });
+  Object.defineProperty(parent, "clientHeight", { value: clientHeight, configurable: true });
+  parent.appendChild(canvas);
+  document.body.appendChild(parent);
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Renderer — canvas must fit its parent's CONTENT box
+// ═══════════════════════════════════════════════════════════════════════
+//
+// The invariant: the renderer sets the CSS box and the backing store to the
+// same pixel count, so the browser never resamples the canvas. That only
+// holds while the canvas actually FITS — a canvas larger than the content
+// box is shrunk by the flex layout, which reintroduces a fractional CSS box
+// over an integer buffer and, under `image-rendering: pixelated`, a
+// non-integer nearest resample: uneven pixel columns and moiré.
+//
+// `clientWidth`/`clientHeight` include padding, so sizing from them
+// overstated the available room by `2 × padding` on each axis.
+
+describe("Renderer canvas fits the parent content box", () => {
+  let canvas: HTMLCanvasElement;
+  let mockGL: any;
+
+  beforeEach(() => {
+    mockGL = createMockGL();
+    installMockGL(mockGL);
+    canvas = document.createElement("canvas");
+    vi.stubGlobal("innerWidth", 1920);
+    vi.stubGlobal("innerHeight", 1080);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    restoreGetContext();
+    document.body.innerHTML = "";
+  });
+
+  it("two-pass never exceeds the content box of a padded parent", () => {
+    // 1920×1080 reported, 16px padding ⇒ content box 1888×1048.
+    stubPaddedParent(canvas, 1920, 1080, 16);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(800, 600);
+
+    // Sizing from clientHeight (1080) gave h = 1080 > 1048 — the flex layout
+    // then shrank it and the browser resampled the whole picture.
+    expect(canvas.height).toBeLessThanOrEqual(1048);
+    expect(canvas.width).toBeLessThanOrEqual(1888);
+  });
+
+  it("padding mode never exceeds the content box of a padded parent", () => {
+    // Width-bound case: 1920/640 = 3.0 exactly, but the content box is only
+    // 1888 wide ⇒ 2.95, so the honest integer scale is 2, not 3.
+    stubPaddedParent(canvas, 1920, 1080, 16);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
+    renderer.setViewport(640, 100);
+
+    expect(canvas.width).toBeLessThanOrEqual(1888);
+    expect(canvas.height).toBeLessThanOrEqual(1048);
+  });
+
+  it("keeps the CSS box and the backing store identical, so nothing resamples", () => {
+    stubPaddedParent(canvas, 1920, 1080, 16);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(800, 600);
+
+    expect(canvas.style.width).toBe(`${canvas.width}px`);
+    expect(canvas.style.height).toBe(`${canvas.height}px`);
+  });
+
+  it("an unpadded parent is unaffected — the fit still uses the full box", () => {
+    stubPaddedParent(canvas, 1600, 1000, 0);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(800, 600);
+
+    // scale = min(1600/800, 1000/600) = 1.666… ⇒ 1333×1000, filling the box.
+    expect(canvas.height).toBe(1000);
+  });
+});
+
 // ═══════════════════════════════════════════════════════════════════════
 // Renderer — setViewport & viewport pinning
 // ═══════════════════════════════════════════════════════════════════════
