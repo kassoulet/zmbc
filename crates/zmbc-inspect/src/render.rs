@@ -84,7 +84,7 @@ pub fn encode_avif(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Stri
 
     let img = Img::new(rgba.as_rgba(), width as usize, height as usize);
     let encoded = Encoder::new()
-        .with_quality(85.0)
+        .with_quality(50.0)
         .with_speed(4)
         .encode_rgba(img)
         .map_err(|e| format!("AVIF encode: {e}"))?;
