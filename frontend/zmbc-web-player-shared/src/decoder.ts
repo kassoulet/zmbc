@@ -1021,10 +1021,31 @@ export class Decoder {
   private _streaming: boolean = false;
   /** Last decoded frame index (tracked for streaming O(1) sequential). */
   private _currentFrame: number = -1;
-  /** Frame queue for the current GOP block (streaming mode). */
-  private _frameQueue: Uint8Array[] = [];
-  /** First frame number currently held in _frameQueue. */
-  private _queueStartFrame: number = -1;
+  /** Decoded frames currently resident, oldest first. Bounded by
+   *  `WINDOW_FRAMES` — this is what makes residency independent of GOP
+   *  length. Was `_frameQueue`, which held the entire GOP. */
+  private _window: Uint8Array[] = [];
+  /** Absolute frame number of `_window[0]`. */
+  private _windowStartFrame: number = -1;
+  /** Buffers evicted from the window, returned to the worker to be refilled
+   *  rather than garbage. Never read after being handed back. */
+  private _recycled: ArrayBuffer[] = [];
+  /** Frame count of the GOP currently open in the worker, or 0. */
+  private _openGopFrameCount: number = 0;
+  /** Absolute frame number of the open GOP's first frame. */
+  private _openGopStartFrame: number = -1;
+
+  /** Decoded frames held at once. 16 x 1.83 MiB = 29 MiB at 800x600,
+   *  against 467 MiB for one whole GOP. */
+  static readonly WINDOW_FRAMES = 16;
+  /** Frames per worker round-trip. Refill fires at half a window. */
+  static readonly BATCH_FRAMES = 8;
+
+  /** In-flight refill, so at most one `nextFrameBatch` request is
+   *  outstanding at a time. Callers that need a batch join this promise
+   *  instead of issuing a second request. */
+  private _batchInFlight: Promise<void> | null = null;
+
   /** Current GOP block index (streaming mode). */
   private _currentBlockIndex: number = -1;
   /** Total frames decoded up to and including the current queue. */
@@ -1078,7 +1099,7 @@ export class Decoder {
    *  `decode_frame_block` returns a whole GOP of RGBA, so one queue costs
    *  `K × W × H × 4` — at the default 500-frame GOP that is ~128 MB at
    *  320×200 but ~614 MB at 640×480, and the player holds *two* queues
-   *  (`_frameQueue` + `_nextQueue`). 1.2 GB is not survivable in a browser
+   *  (`_window` + `_nextQueue`). 1.2 GB is not survivable in a browser
    *  tab. 192 MB admits the sizes real content actually uses (320×200 and
    *  320×240 at K=500) while refusing the double buffer for 640×480, capping
    *  worst-case decoded residency at 2 × 192 MB.
@@ -1087,7 +1108,13 @@ export class Decoder {
    *  a stall, but the bytes are already warm in `_gopBuffer` because the
    *  fetch pipeline keeps running. The real fix is delivering frames
    *  incrementally out of the WASM decoder, which is a cross-language
-   *  API change; this is the bound in the meantime. */
+   *  API change; this is the bound in the meantime.
+   *
+   *  Superseded by the bounded window (Task 5): `decodeFrameStreaming` no
+   *  longer builds `_window` from a whole-GOP `decode_frame_block` result, so
+   *  this ceiling's decode-ahead check no longer gates anything on the
+   *  playback path. The decode-ahead machinery it guards is dead weight
+   *  until Task 7 deletes it. */
   static readonly DECODED_LOOKAHEAD_MAX_BYTES = 192 * 1024 * 1024;
 
   /** Cache of GOP block raw (compressed) bytes.
@@ -1132,8 +1159,9 @@ export class Decoder {
    *  signature. Surfaced in the details overlay. */
   private _totalDecodedBlocks: number = 0;
   /** Pre-decoded frames for the next GOP block (populated by background
-   *  decode). Swapped into `_frameQueue` when the current queue is
-   *  exhausted, eliminating decode stutter at GOP boundaries. */
+   *  decode). Was swapped into `_window` (née `_frameQueue`) when the current
+   *  queue was exhausted; since Task 5's bounded window, nothing consumes
+   *  this anymore — kept until Task 7 deletes the decode-ahead machinery. */
   private _nextQueue: Uint8Array[] = [];
   /** First frame number of `_nextQueue`. */
   private _nextQueueStartFrame: number = -1;
@@ -1148,7 +1176,7 @@ export class Decoder {
   private _currentGopWidth: number = 0;
   /** Stashed height of the current GOP block. */
   private _currentGopHeight: number = 0;
-  /** Decoded RGBA size of the GOP currently in `_frameQueue`, in bytes.
+  /** Decoded RGBA size of the GOP currently in `_window`, in bytes.
    *  Drives the `DECODED_LOOKAHEAD_MAX_BYTES` check — a GOP's decoded size
    *  isn't knowable from the header alone (it depends on the per-GOP frame
    *  count and dimensions), so it is measured on the first block decoded and
@@ -1274,7 +1302,7 @@ export class Decoder {
     this.buffer = null;
     this._gopBuffer.clear();
     this._prefetchQueue = [];
-    this._frameQueue = [];
+    this._window = [];
     this._nextQueue = [];
     // Swallow any rejection from an in-flight fire-and-forget background
     // decode — it may resume after free() and touch the now-freed decoder.
@@ -1621,149 +1649,168 @@ export class Decoder {
     };
   }
 
+  /** Open `blockIndex` in the worker and take its audio. Closes whatever
+   *  GOP stream is currently open first — the worker holds at most one. */
+  private async _openStream(blockIndex: number, blockBytes: Uint8Array): Promise<void> {
+    await this._closeStream();
+    const startFrame = this._prefixFrameCount(blockIndex);
+    const owned = new Uint8Array(blockBytes);
+    const resp = await this._callWorker(
+      "openGopStream",
+      { blockBytes: owned.buffer, gopStartFrame: startFrame },
+      [owned.buffer],
+    );
+    this._openGopFrameCount = resp.frameCount;
+    this._openGopStartFrame = startFrame;
+    this._currentBlockIndex = blockIndex;
+    this._currentGopWidth = resp.gopWidth;
+    this._currentGopHeight = resp.gopHeight;
+    this._window = [];
+    this._windowStartFrame = startFrame;
+    // Estimated whole-GOP RGBA size (frames are delivered incrementally now,
+    // so this is never actually allocated at once) — kept accurate so the
+    // still-running decode-ahead bridge's `DECODED_LOOKAHEAD_MAX_BYTES` check
+    // (`_maybeStartBackgroundDecode`) still gates its whole-GOP pre-decode
+    // correctly until Task 7 deletes that machinery.
+    this._currentGopDecodedBytes = resp.frameCount * resp.gopWidth * resp.gopHeight * 4;
+    this._notifyAudioReady(
+      resp.lastAudio
+        ? {
+            bytes: resp.lastAudio,
+            isPcm: resp.lastAudioPcm,
+            sampleRate: resp.lastAudioSampleRate,
+            channels: resp.lastAudioChannels,
+            startFrame: resp.lastAudioStartFrame,
+          }
+        : null,
+    );
+  }
+
+  /** Pull one batch from the worker and append it to the window, evicting
+   *  from the front past `WINDOW_FRAMES`. Evicted buffers are handed back
+   *  to the worker (via `_recycled`) on the *next* `nextFrameBatch` call —
+   *  never assume a buffer handed over comes back 1:1: a resolution change
+   *  at a GOP boundary makes the worker discard mismatched buffers, and
+   *  buffers sent alongside a zero-frame batch are dropped too. This code
+   *  must stay correct when `_recycled` is empty. */
+  private async _pullBatch(): Promise<void> {
+    const recycled = this._recycled;
+    this._recycled = [];
+    const resp = await this._callWorker(
+      "nextFrameBatch",
+      { maxFrames: Decoder.BATCH_FRAMES, recycled },
+      recycled,
+    );
+    for (const f of resp.frames as Uint8Array[]) {
+      this._window.push(f);
+      while (this._window.length > Decoder.WINDOW_FRAMES) {
+        const evicted = this._window.shift()!;
+        this._windowStartFrame++;
+        // Frames in `_window` always come from `nextFrameBatch`'s worker
+        // response, which is postMessage-transferred plain `ArrayBuffer`s,
+        // never a `SharedArrayBuffer` — narrow the DOM lib's generic
+        // `ArrayBufferLike` back down at this one call site (same root cause
+        // as the two pre-existing `meta-stamp.ts` errors; not fixed there).
+        this._recycled.push(evicted.buffer as ArrayBuffer);
+      }
+    }
+  }
+
+  /** Close whatever GOP stream is open in the worker and clear window state.
+   *  A no-op when nothing is open. */
+  private async _closeStream(): Promise<void> {
+    if (this._openGopFrameCount === 0) return;
+    this._openGopFrameCount = 0;
+    this._openGopStartFrame = -1;
+    this._window = [];
+    this._windowStartFrame = -1;
+    this._recycled = [];
+    this._batchInFlight = null;
+    await this._callWorker("closeGopStream", {});
+  }
+
+  /** Start the next batch once the window is half consumed, so a frame is
+   *  normally already in hand when it is asked for. Fire-and-forget: the
+   *  awaiting path in `decodeFrameStreaming` joins the same promise, so at
+   *  most one `nextFrameBatch` request is ever outstanding. */
+  private _maybeRefill(): void {
+    if (this._batchInFlight) return;
+    if (this._openGopFrameCount === 0) return;
+    const ahead = this._windowStartFrame + this._window.length - this._currentFrame;
+    if (ahead > Decoder.WINDOW_FRAMES / 2) return;
+    this._batchInFlight = this._pullBatch().finally(() => {
+      this._batchInFlight = null;
+    });
+  }
+
+  /**
+   * Decode a frame in streaming mode.
+   *
+   * The seek index is per-GOP, not per-frame. The target frame's GOP is
+   * opened as a resumable stream in the worker (`openGopStream`) and its
+   * frames are pulled in `BATCH_FRAMES`-sized batches (`nextFrameBatch`)
+   * into a `WINDOW_FRAMES`-deep bounded window — residency no longer scales
+   * with GOP length.
+   */
   private async decodeFrameStreaming(index: number): Promise<Uint8Array> {
-    if (this.frameInQueue(index)) {
+    // 1. Already resident.
+    if (this._frameInWindow(index)) {
       this._currentFrame = index;
-      return this._frameQueue[index - this._queueStartFrame];
+      this._maybeRefill();
+      return this._window[index - this._windowStartFrame];
     }
 
-    // ── Backward / far-forward seek ──────────────────────────────────
-    // With per-GOP frame counts in the §E.7 at-start ZIDX index (5-byte
-    // entries), map the target frame to its containing GOP and jump
-    // straight there — no linear decode of every GOP from block 0 (the
-    // backward-seek optimization). Falls back to a full reset (decode
-    // from the first GOP) when the index carries no per-GOP counts.
-    if (this._indexHasFrameCounts()) {
-      const targetBlock = this._blockIndexForFrame(index);
-      const isBackward = index < this._queueStartFrame;
-      const isFresh = this._currentBlockIndex < 0;
-      const isFarForward = targetBlock > this._currentBlockIndex + 1;
-      if (isBackward || isFresh || isFarForward) {
-        this.resetStreamingState();
-        // The sync loop below increments before decoding, so back up one.
-        this._currentBlockIndex = targetBlock - 1;
-        this._cumulativeFrameCount = this._prefixFrameCount(targetBlock);
-      }
-    } else if (index < this._queueStartFrame) {
-      this.resetStreamingState();
-    }
+    const targetBlock = this._indexHasFrameCounts()
+      ? this._blockIndexForFrame(index)
+      : this._currentBlockIndex;
 
-    // Boundary instrumentation: everything below this point runs only when
-    // the requested frame is NOT already in the resident queue — i.e. this
-    // call is crossing into a new GOP. Timing it is what distinguishes "the
-    // decode-ahead covered the boundary" (a few ms) from "the boundary paid
-    // for a synchronous fetch + whole-GOP decode" (tens to hundreds).
-    const _boundaryStart = nowMs();
-    const _boundaryFromBlock = this._currentBlockIndex;
-
-    // ── Try swapping in a pre-decoded next queue (decode-ahead) ────────
-    if (this._nextQueue.length > 0 && index >= this._nextQueueStartFrame) {
-      this._swapInNextQueue();
-      traceGop({ kind: "swap", block: this._currentBlockIndex, frame: index });
-      // Start pre-fetch + background decode for the block after this.
-      if (this._currentBlockIndex + 1 < this.remote!.indexEntries.length) {
-        this._currentBlockIndex++;
-        this._ensurePrefetchPipeline();
-      }
-
-      if (this.frameInQueue(index)) {
-        this._currentFrame = index;
-        traceGop({
-          kind: "boundary",
-          block: this._currentBlockIndex,
-          frame: index,
-          ms: nowMs() - _boundaryStart,
-          detail: "(pre-decoded swap-in)",
-        });
-        return this._frameQueue[index - this._queueStartFrame];
-      }
-    }
-
-    // ── Synchronous path: fetch + decode block by block ──────────────
-    while (this._currentBlockIndex + 1 < this.remote!.indexEntries.length) {
-      this._currentBlockIndex++;
-
-      // Discard stale background-decode result if it decoded the same
-      // block we're about to fetch synchronously (prevents wrong re-swap
-      // after the sync path catches up).
-      if (this._nextQueue.length > 0 && this._nextQueueStartFrame < this._cumulativeFrameCount) {
-        this._nextQueue = [];
-        this._nextQueueStartFrame = -1;
-        this._nextQueueAudio = null;
-        this._nextQueueGopWidth = 0;
-        this._nextQueueGopHeight = 0;
-      }
-
-      // If the background decode has already completed for this block,
-      // swap in its result and skip the synchronous fetch+decode.
-      if (this._nextQueue.length > 0 && this._nextQueueStartFrame === this._cumulativeFrameCount) {
-        this._swapInNextQueue();
-        // Kick off pre-fetch + background decode for the next block.
-        this._ensurePrefetchPipeline();
-
-        if (this.frameInQueue(index)) {
-          this._currentFrame = index;
-          return this._frameQueue[index - this._queueStartFrame];
-        }
-        // Frame not in this block — continue to next block.
-        continue;
-      }
-
-      // Use the prefetch pipeline (up to PREFETCH_DEPTH ahead) if available,
-      // otherwise fetch fresh. The multi-depth queue provides a buffer
-      // against network latency spikes — blocks N+1, N+2, N+3 are fetched
-      // in parallel while block N plays.
-      const _fetchStart = nowMs();
-      const blockBytes = await this._getBlockBytes(this._currentBlockIndex);
-      const _fetchMs = nowMs() - _fetchStart;
-
-      const _decodeStart = nowMs();
-      const result = await this._decodeBlock(blockBytes);
-      const _decodeMs = nowMs() - _decodeStart;
-      // `pushBlockFrames` slices the GOP's whole RGBA blob into per-frame
-      // views; measured apart from the decode so a slow codec and a slow
-      // queue build cannot be confused for each other.
-      const _pushStart = nowMs();
-      this.pushBlockFrames(
-        result.allPixels,
-        result.lastAudio,
-        result.lastAudioPcm,
-        result.lastAudioSampleRate,
-        result.lastAudioChannels,
-        result.lastGopWidth,
-        result.lastGopHeight,
-      );
+    // 4. A different GOP, or 3. backward inside this one — both reopen.
+    const backwardInGop =
+      targetBlock === this._currentBlockIndex && index < this._windowStartFrame;
+    if (targetBlock !== this._currentBlockIndex || backwardInGop || this._openGopFrameCount === 0) {
+      const _boundaryStart = nowMs();
+      const blockBytes = await this._getBlockBytes(targetBlock);
+      await this._openStream(targetBlock, blockBytes);
+      this._ensurePrefetchPipeline();
       traceGop({
         kind: "sync-decode",
         block: this._currentBlockIndex,
-        ms: _decodeMs,
+        ms: nowMs() - _boundaryStart,
         bytes: blockBytes.length,
-        detail:
-          `fetch ${_fetchMs.toFixed(1)}ms, push ${(nowMs() - _pushStart).toFixed(1)}ms, ` +
-          `${result.lastGopWidth}x${result.lastGopHeight}, ` +
-          `${(result.allPixels.length / 1048576).toFixed(1)} MiB out`,
+        detail: `${this._currentGopWidth}x${this._currentGopHeight} (streamed open)`,
       });
-
-      // Kick off pre-fetch + background decode for the next block.
-      this._ensurePrefetchPipeline();
-
-      if (this.frameInQueue(index)) {
-        this._currentFrame = index;
-        traceGop({
-          kind: "boundary",
-          block: this._currentBlockIndex,
-          frame: index,
-          ms: nowMs() - _boundaryStart,
-          detail:
-            this._currentBlockIndex - _boundaryFromBlock > 1
-              ? `(synchronous, ${this._currentBlockIndex - _boundaryFromBlock} blocks)`
-              : "(synchronous)",
-        });
-        return this._frameQueue[index - this._queueStartFrame];
-      }
     }
 
-    throw new Error(`frame ${index} out of range`);
+    // 2. Forward inside the open GOP: pull until it arrives.
+    const _boundaryStart = nowMs();
+    while (!this._frameInWindow(index)) {
+      const before = this._window.length;
+      await (this._batchInFlight ?? (this._batchInFlight = this._pullBatch().finally(() => {
+        this._batchInFlight = null;
+      })));
+      if (this._window.length === before) {
+        throw new Error(`frame ${index} out of range`);
+      }
+    }
+    traceGop({
+      kind: "boundary",
+      block: this._currentBlockIndex,
+      frame: index,
+      ms: nowMs() - _boundaryStart,
+      detail: "(streamed)",
+    });
+    this._currentFrame = index;
+    this._maybeRefill();
+    return this._window[index - this._windowStartFrame];
+  }
+
+  /** True when `index` is resident in the window. */
+  private _frameInWindow(index: number): boolean {
+    return (
+      this._windowStartFrame >= 0 &&
+      index >= this._windowStartFrame &&
+      index < this._windowStartFrame + this._window.length
+    );
   }
 
   /** Fill the prefetch pipeline up to PREFETCH_DEPTH blocks ahead.
@@ -2074,20 +2121,26 @@ export class Decoder {
     return new Uint8Array(batchBytes.subarray(0, firstBlockEnd));
   }
 
-  /** Swap the pre-decoded `_nextQueue` into the active frame queue.
+  /** Swap the pre-decoded `_nextQueue` into the active frame window.
    *  Resets all `_nextQueue*` fields. Callers must verify the next queue
-   *  is populated and targets the correct block before calling this. */
+   *  is populated and targets the correct block before calling this.
+   *
+   *  Unused by `decodeFrameStreaming` since 's bounded window (Task 5):
+   *  the decode-ahead machinery this belongs to still runs (kept as a bridge
+   *  until Task 7 deletes it alongside `_nextQueue`), but its whole-GOP
+   *  result is no longer consumed for playback. Kept working for its
+   *  existing direct test coverage. */
   private _swapInNextQueue(): void {
-    this._frameQueue = this._nextQueue;
-    this._queueStartFrame = this._nextQueueStartFrame;
+    this._window = this._nextQueue;
+    this._windowStartFrame = this._nextQueueStartFrame;
     // One assignment carries bytes + rate + channels + start frame together;
     // this used to be five, and a missed line desynchronised the tuple.
     this._lastAudio = this._nextQueueAudio;
     this._currentGopWidth = this._nextQueueGopWidth;
     this._currentGopHeight = this._nextQueueGopHeight;
-    this._cumulativeFrameCount = this._queueStartFrame + this._frameQueue.length;
-    this._currentGopDecodedBytes = this._frameQueue.length > 0
-      ? this._frameQueue.length * this._frameQueue[0].byteLength
+    this._cumulativeFrameCount = this._windowStartFrame + this._window.length;
+    this._currentGopDecodedBytes = this._window.length > 0
+      ? this._window.length * this._window[0].byteLength
       : 0;
     this._nextQueue = [];
     this._nextQueueStartFrame = -1;
@@ -2263,12 +2316,12 @@ export class Decoder {
     return Math.min(Math.floor(frameIndex / framesPerGop), entries.length - 1);
   }
 
+  /** Equivalent to `_frameInWindow`. Kept as a distinct method — rather than
+   *  inlined or removed — because it (and `pushBlockFrames` below) still has
+   *  direct test coverage of the whole-GOP decode-ahead path; both go away
+   *  in Task 7 with the rest of that machinery. */
   private frameInQueue(index: number): boolean {
-    return (
-      this._frameQueue.length > 0 &&
-      index >= this._queueStartFrame &&
-      index < this._queueStartFrame + this._frameQueue.length
-    );
+    return this._frameInWindow(index);
   }
 
   private pushBlockFrames(
@@ -2312,14 +2365,14 @@ export class Decoder {
     const pixelOffset = 8 + audioLen;
     const payload = allPixels.subarray(pixelOffset);
     const frameSize = Math.floor(payload.length / count);
-    this._queueStartFrame = this._cumulativeFrameCount;
-    this._frameQueue = [];
+    this._windowStartFrame = this._cumulativeFrameCount;
+    this._window = [];
     for (let i = 0; i < count; i++) {
       // Views into `allPixels`, not copies: copying would hold the decoded
       // block AND a full duplicate of every frame at once, doubling peak for
       // a whole GOP of RGBA (ROADMAP ). The views keep `allPixels` alive
       // for exactly as long as the queue needs it.
-      this._frameQueue.push(payload.subarray(i * frameSize, (i + 1) * frameSize));
+      this._window.push(payload.subarray(i * frameSize, (i + 1) * frameSize));
     }
     this._cumulativeFrameCount += count;
     this._currentGopDecodedBytes = count * frameSize;
@@ -2377,8 +2430,12 @@ export class Decoder {
     // discards it; clearing the fence lets the successor start immediately.
     this._audioOnlyLease = null;
     this._audioGeneration++;
-    this._frameQueue = [];
-    this._queueStartFrame = -1;
+    this._window = [];
+    this._windowStartFrame = -1;
+    // NOTE: does not close a GOP stream open in the worker (`_openGopFrameCount`
+    // stays as-is) — this method predates the bounded window and is currently
+    // only reached at initial load, when a fresh decoder has never opened one.
+    // A real seek path landing here (Task 6) must pair this with `_closeStream()`.
     this._currentBlockIndex = -1;
     this._cumulativeFrameCount = 0;
     this._currentFrame = -1;
@@ -2456,7 +2513,7 @@ export class Decoder {
   /** Frame number of the first frame of the GOP that produced lastAudio. */
   get lastAudioStartFrame(): number {
     return (
-      this._lastAudio?.startFrame || (this._queueStartFrame >= 0 ? this._queueStartFrame : 0)
+      this._lastAudio?.startFrame || (this._windowStartFrame >= 0 ? this._windowStartFrame : 0)
     );
   }
 
@@ -2515,7 +2572,7 @@ export class Decoder {
    *  GOP's frame count. Drops to 0 across GOP boundaries until the new
    *  block is fetched and decoded. */
   get frameQueueLength(): number {
-    return this._frameQueue.length;
+    return this._window.length;
   }
 
   /** Number of frames pre-decoded in the background queue (streaming mode).
@@ -2549,13 +2606,13 @@ export class Decoder {
   /** Absolute frame number of the first frame in the currently loaded GOP
    *  block. Returns 0 in full-file mode or before any block is loaded. */
   get currentGopStartFrame(): number {
-    return Math.max(0, this._queueStartFrame);
+    return Math.max(0, this._windowStartFrame);
   }
 
   /** Number of frames in the currently loaded GOP block.
    *  Returns 0 in full-file mode or before any block is loaded. */
   get currentGopFrameCount(): number {
-    return this._frameQueue.length;
+    return this._window.length;
   }
 
   /** Number of GOP blocks cached in the raw-byte GOP buffer (excluding
@@ -2575,7 +2632,7 @@ export class Decoder {
    *  incremental-delivery redesign. */
   get decodedQueueBytes(): number {
     let total = 0;
-    for (const f of this._frameQueue) total += f.byteLength;
+    for (const f of this._window) total += f.byteLength;
     for (const f of this._nextQueue) total += f.byteLength;
     return total;
   }
