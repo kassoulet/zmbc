@@ -215,6 +215,7 @@ These flags work with all three input modes (`--from-video`,
 | `--no-concat` | _(off)_ | Force one `<dir>/<input-stem>.zmbc` per `--from-video` input |
 | `--mode <MODE>` | `zstd` | Compression: `zlib` or `zstd` |
 | `--keyframe-interval <N>` | `0` (auto = 255, the §E.7 GOP max) | Every Nth frame is a keyframe; values above 255 are clamped (GOP frame counts are one byte) |
+| `--force-keyframe <FRAME>` | _(none)_ | Repeatable: force a keyframe at an absolute 0-based frame index, starting a new GOP there (hybrid layouts — large GOPs on static content, short GOPs at scene-change / loop boundaries). `--from-zmbc` / `--input` only; values past the last frame are dropped with a warning. Sparser-than-interval placements re-align the grid without adding keyframes (free); denser ones add GOPs and pay their keyframe cost |
 | `--audio-codec <CODEC>` | `flac` | Audio codec: `flac` or `opus` |
 | `--opus-bitrate <KBPS>` | `160` | Opus encoding bitrate (kbps) |
 | `--no-footer-index` | _(off)_ | Suppress seek-index emission |

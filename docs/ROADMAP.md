@@ -42,6 +42,8 @@ is unchanged (historical record).
 
 | Date | ID | Summary |
 |---|---|---|
+| 2026-08-11 | — | **Hybrid GOP layout investigated — forced keyframes at the loop boundaries are FREE on this fixture (the §E.7 interval restarts after every GOP, so sparser-than-interval forced keyframes just re-align the grid: SAME 12 keyframes, file −1.8 % not +43 %) and buy a 10× scene-boundary scrub win (307 → 29–33 ms); worst-case full-GOP scrub (255 frames) and cold start are unchanged.** New repeatable `--force-keyframe <FRAME>` flag on the re-encode paths (`--from-zmbc`/`--input`; `--from-video` rejected with a clear error), threading into `pal8_aware_gop_bounds` as a third cut condition with sort/dedupe + out-of-range-drop normalization and unit tests (free vs paid placements: denser-than-interval forced keyframes DO add GOPs and pay their ~448 KB keyframe cost — verified). Encoded `astral_blur_004_hybrid.zmbc` (interval 255 + forced 715/1430/2145, the 4×-loop boundaries; 12 GOPs, 10.09 MB vs g255's 10.27 MB). The scrub spec gained a third per-fixture scene-boundary case (740→720) plus the hybrid fixture: boundary re-decode 210 frames (307 ms) at gop255 → 5 frames (29–33 ms, open 6–8 ms) at hybrid; within-GOP and full-GOP unchanged (45–53 ms / 346–348 ms). So: uniform shrink (g128) pays +43 % for halved cold start AND halved full-GOP scrub; alignment pays ~0 % for the boundary-adjacent scrubs only. 3/3 fixtures pass; encoder tests 160. See PERF.md §7. |
+| 2026-08-11 | — | **Full-GOP backward scrub halves at 128-frame GOPs — the backward-scrub-latency e2e is now parameterised over both GOP sizes and measures 376–389 ms (255 frames) vs 190–212 ms (128 frames) end-to-end.** The scrub trade-off re-decodes the containing GOP from its keyframe, so the cost scales with GOP length. `backward-scrub-latency.spec.ts` now loops over two fixtures with GOP-appropriate scrub pairs (gop255: within 750→520 / full 770→764; gop128: within 380→268 / full 384→383 — the latter re-decodes all 128 frames of GOP 2) and asserts the same ceilings + fresh `[zm-gop] open blk#` per scrub for both. Measured in the same in-page `performance.now()` harness (3 reps each): within-GOP unchanged (44–58 ms, open 4–9 ms — the ~13-frame re-decode dominates, same as gop255's 44–56 ms); **full-GOP 376–389 ms → 190–212 ms (−45 %)**, tracking the re-decoded frame count almost exactly (212/389 ≈ 0.54 vs the 128/255 = 0.50 ratio; residual = fixed open cost + fewer batch round trips). So the §7 GOP-size trade is now three-way: +43 % file size buys halved cold start AND halved full-GOP scrub. Both fixtures pass (2/2); spec runtime ~9 s. See PERF.md §7. |
 | 2026-08-11 | — | **PERF.md §7 scrub-latency TODO closed — backward-scrub-within-a-GOP latency measured in a real browser; the design doc's "~quarter second" estimate is essentially right.** New live e2e `tests/backward-scrub-latency.spec.ts` (800×600 fixture) times paused scrubber moves IN-PAGE (`performance.now()` from the `input` dispatch to the `#info` update — the harness's `Date.now()`+`getByText` polling added ~0.4 s of infrastructure overhead to the first figures, so in-page timing is the canonical user-perceived number), cross-checked against the `[zm-gop] open blk#…` reopen line      (asserted fresh per scrub, so a cache-hit fast path can't be mistaken for the reopen): **within-GOP** (750→520, re-decodes 11 frames past the keyframe) **47-60 ms** end-to-end across runs (open ~8-10 ms + decoder-internal 33 ms to target); **full-GOP** (770→764, re-decodes all 255 frames of GOP 2 from its keyframe) **~360-400 ms** end-to-end across runs (open ~7-16 ms + decoder-internal 352-357 ms to target; the remaining ~50 ms is ~32 BATCH_FRAMES batch round trips back to the target). Assertions: < 1 s (within-GOP) / < 2 s (full-GOP). So a deep backward scrub into the previously-played GOP costs ~0.4 s perceived latency at 800×600 vs the design estimate's ~0.25 s; typical within-GOP scrubs ~50 ms. All three PERF.md §7 browser-measurement TODOs are now closed. Spec + docs only. |
 | 2026-08-11 | — | **PERF.md §7 decoded-residency TODO closed — measured in a real browser: 29.3 MiB peak at genuine 800×600, not the 466.9 MiB whole-GOP figure.** New live e2e `tests/decoded-residency.spec.ts` plays a fresh encode of the 800×600 capture (`videos/avi-repack/astral_blur_004.mkv` 4×-looped to ~41 s → encoded to `astral_blur_004.zmbc` in the gitignored media dir; regeneration commands in the spec header + PERF.md §7) and samples the F1 overlay's "Decoded buf." row — the exact surface §7 names — while playing: **peak 29.3 MiB** across 23 samples over 45 s (structural max `WINDOW_FRAMES × frame size` = 16 × 1.83 MiB, a ~15.9× reduction; spec asserts < 60 MiB with a ≥1-boundary guard so a never-refilled window cannot pass vacuously). The overlay row measures only the main-thread window; §7's ~75 MiB structural estimate also counts the worker response in flight, wasm scratch and evicted-buffer hand-back (no single getter covers them — noted in §7). Discovery en route: the pre-existing `astral_blur.zmbc` in the media dir decodes at 320×200 despite its 800×600 header (per-GOP block dims disagree with the header), which would have understated the measurement — the spec uses the fresh encode instead. Spec + docs only; no production code touched. |
 | 2026-08-11 | — | **Audio/video gaps at GOP boundaries are fixed — two root causes, both in the boundary's audio path, proven in a live browser run (0 stalls / 0 prefetch misses over 30 s on a real Opus capture; ~1,100 prefetch misses before the fix).** Cause 1: `decode_gop_audio_only` (the F6 audio-only prefetch) read the block bytes WITHOUT stripping the fourcc `GOP\0` chunk envelope, while `open_gop_stream` / `decode_frame_block` do (via `block_payload_from_bytes`). On every modern chunked file the 12-byte chunk header was handed to `read_container_block` as a block lead-in — the length field read as `video_compressed`, the size check fired with garbage ("frame block size 1952403535 exceeds max allowed payload"), the prefetch missed and retried ~1,100 times over 30 s, so every boundary decoded the GOP's Opus inline. Cause 2 (latent, masked by cause 1): even when the prefetch delivered, the boundary `openGopStream` still decoded the same GOP's audio inline — the worker awaited `readAudio` BEFORE replying `gopStreamOpened`, blocking the video stream open behind a duplicate whole-GOP Opus decode (27–120 ms). Fix: `decode_gop_audio_only` now strips the chunk envelope before parsing; `open_gop_stream` gains a `skip_audio` param (skips `resolve_block_audio`); the worker's `openGopStream` message gains `skipAudio` (skips `readAudio`, passes the flag through); `decoder.ts` `_openStream` captures whether the prefetch delivered this block's PCM (`_audioOnlyCompletedBlock === blockIndex`) before the reset and passes `skipAudio` — when the prefetch hit, the boundary opens with NO audio decode at all; when it missed, behaviour is unchanged (inline decode, safe). Tests: Rust (extended `open_gop_stream_invalidates_the_memo_even_when_audio_resolution_fails` with the skip path — the same unparseable-audio block that errors with `skip_audio=false` opens fine with `true` — plus the chunked-envelope regression: `decode_gop_audio_only` on a `write_chunk`-wrapped block parses instead of failing the size check), TS (`decoder-streaming.test.ts`: "passes skipAudio to openGopStream when the prefetch delivered this block's PCM" / "leaves skipAudio false when the prefetch has not delivered this block"), and a new live e2e `tests/audio-boundary-glitch.spec.ts` that plays a real Opus capture (andropolis, ~19.3k frames, 50 fps) for 30 s and asserts ≥1 boundary crossed with **0 prefetch misses and 0 stalls** (pre-fix: ~1,100 misses). This closes the first PERF.md §7 browser-measurement TODO (GOP-boundary stall). Validation: 550 shared vitest green, platform tsc clean, cargo test 28/28 on zmbc-decoder-wasm, clippy no new warnings, e2e far-backward-seek + multi-res-viewport still green. |
@@ -1109,6 +1111,42 @@ invariant `verify` already enforces, which would have caught this.
 (`effective_audio_sample_rate`, the `--from-zmbc` audio slice),
 `crates/zmbc-encoder/src/audio.rs` (`encode_opus_gop`, `Resampler`),
 `docs/OPUS.md` (R.8 span arithmetic).
+
+---
+
+### Auto scene-change keyframe detection — experiment
+
+**Status:** [ ] open — Priority: Low (experiment)
+
+**Goal:** replace the manual `--force-keyframe` frame list with cheap
+automatic detection, making the free hybrid-GOP alignment a single flag
+instead of an archaeology task. The 2026-08-11 landing showed the payoff:
+keyframes re-aligned to the loop boundaries cost −1.8 % file size (not the
++43 % uniform-shrink bill) and make scene-boundary backward scrubs 10×
+faster (307 → 29–33 ms, PERF.md §7).
+
+**Experiment design** (scope: the re-encode paths, matching
+`--force-keyframe`'s current support):
+1. **Signal:** per-frame sum-of-absolute-differences (SAD) over the raw
+   frames already resident in `write_zmbc_reencode` — one cheap pass, no
+   re-decode. Hard cuts spike (the 714→715 loop restart is a full content
+   jump) while static runs sit near zero.
+2. **Threshold:** adaptive — a multiple of the running mean, with a floor
+   to avoid keyframe-storming on noisy content; skip frames the interval
+   grid already covers so only genuinely-new keyframes are added.
+3. **Test:** `--auto-keyframes` on `astral_blur_004.zmbc` must place
+   keyframes at/near 715/1430/2145 with no manual list, and the scrub
+   spec's hybrid boundary case (740→720, ≤5 frames re-decoded) must pass
+   against the auto-generated file.
+4. **Exit criteria:** if detection needs lookahead the streaming path
+   can't provide, or misfires on captures without hard cuts, record the
+   measurements in PERF.md §7 and keep the manual flag as the supported
+   interface.
+
+**Cross-references:** the 2026-08-11 hybrid landing (`--force-keyframe`,
+`pal8_aware_gop_bounds` grid-restart semantics, PERF.md §7 hybrid table);
+`write_zmbc_reencode` (raw frames in memory);
+`frontend/zmbc-web-platform/tests/backward-scrub-latency.spec.ts`.
 
 ---
 

@@ -13,6 +13,20 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ## [0.2.0] — Unreleased
 
+### Added
+
+- **`zmbc-encoder encode --force-keyframe <FRAME>` (repeatable, 2026-08-11).**
+  Forces a keyframe at an absolute 0-based frame index, starting a new GOP
+  there even before the keyframe interval elapses — the hybrid-GOP building
+  block (large GOPs on static content, short GOPs at scene-change / loop
+  boundaries). Supported on the `--from-zmbc` and `--input` re-encode
+  paths (`--from-video` rejects it with a clear error). Because the §E.7
+  keyframe interval restarts after every GOP, forced keyframes sparser
+  than the interval re-align the existing keyframe grid without adding
+  GOPs (measured free on the 4×-loop fixture: same 12 keyframes, −1.8 %
+  file size, 10× faster scene-boundary backward scrubs); denser
+  placements add GOPs and pay their keyframe cost.
+
 ### Changed
 
 - **PERF.md §7 scrub-latency TODO closed — backward-scrub-within-a-GOP

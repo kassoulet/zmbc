@@ -442,6 +442,56 @@ overlay's "Decoded buf." row against that same fixture:
       line per scrub so a cache-hit fast path cannot be mistaken for the
       real thing.
 
+**GOP size halves the full-GOP scrub, verified (2026-08-11).** The spec is
+now parameterised over BOTH the 255-frame and the 128-frame encode of the
+same content (`astral_blur_004_g128.zmbc`, per-GOP targets: within 380→268
+and full 384→383, re-decoding all 128 frames of GOP 2), so the scrub
+latency is a permanent regression guard at two GOP sizes. Measured in the
+same in-page harness:
+
+| case | gop255 | gop128 |
+|---|---|---|
+| within-GOP (~11–13 frames re-decoded) | 44–56 ms (open 8–9 ms) | 44–58 ms (open 4–9 ms) |
+| **full-GOP re-decode** | **376–389 ms** (255 frames, open 9–18 ms) | **190–212 ms** (128 frames, open 7–18 ms) |
+
+Full-GOP latency tracks the re-decoded frame count almost exactly
+(212/389 ≈ 0.54 vs the 128/255 = 0.50 ratio; the residual is the fixed open
+cost + ~16 vs ~8 batch round trips). So a smaller GOP buys the same
+reduction on every full-GOP backward scrub — the §7 size trade (+43 % file
+size on this keyframe-dominated capture for the halved cold start and
+halved scrub) — while within-GOP scrubs are unchanged.
+
+**Hybrid GOP layout — scene-boundary keyframe alignment is free on this
+fixture (2026-08-11).** The question was whether the +43 % could be traded
+for latency only where it matters: keep large GOPs on static content but
+force keyframes at scene-change / loop boundaries. Added
+`--force-keyframe <FRAME>` (repeatable) to the re-encode paths and
+re-encoded the fixture with `--keyframe-interval 255 --force-keyframe 715
+--force-keyframe 1430 --force-keyframe 2145` (the 4×-loop boundaries) →
+`astral_blur_004_hybrid.zmbc`. **Key discovery: the interval restarts
+after every GOP, so forced keyframes sparser than the interval do not add
+GOPs — they merely displace the natural grid** (715 forces 970 where 765
+used to be). Net: the SAME 12 keyframes re-aligned to the loop boundaries,
+and the file is **10.27 → 10.09 MB (−1.8 %)**, not +43 %. Denser-than-
+interval placements DO pay (unit-test-verified: each added keyframe ≈ the
+mean-KF 448 KB). The scrub spec gained a third per-fixture case, a
+scene-boundary backward scrub (740→720: re-decodes 210 frames at gop255
+from the 510 keyframe, 5 frames at hybrid from the new 715 keyframe):
+
+| case | gop255 | gop128 | hybrid |
+|---|---|---|---|
+| within-GOP | 44–56 ms | 44–58 ms | 45–53 ms (open 5–11 ms) |
+| full-GOP re-decode | 376–389 ms (255 fr) | 190–212 ms (128 fr) | 346–348 ms (255 fr — worst case unchanged) |
+| **scene-boundary re-decode** | **307 ms** (210 fr) | — | **29–33 ms** (5 fr, **10×**) |
+
+Verdict: the hybrid (a) costs nothing on this keyframe-dominated capture
+and (b) buys a 10× latency win for scrubs landing just after a scene
+change, while leaving the worst-case full-GOP scrub (255 frames mid-scene)
+and the ~33 ms cold start (initial-read fix) untouched. The +43 % bill
+only applies to the uniform-shrink strategy (g128); the alignment strategy
+gives most of the boundary benefit for free. Both fixtures kept; the scrub
+spec is now a three-way guard.
+
 **Trade-off.** A backward scrub to a frame behind the window's start can no
 longer resume mid-GOP (there is nothing to resume — the whole-GOP buffer
 that made an arbitrary backward seek free is gone); it re-opens the

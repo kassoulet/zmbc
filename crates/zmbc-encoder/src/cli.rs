@@ -215,6 +215,17 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "N", default_value = "0")]
         keyframe_interval: usize,
 
+        /// Force a keyframe at the given 0-based absolute frame index,
+        /// starting a new GOP there even when the keyframe interval has
+        /// not elapsed. Repeatable (`--force-keyframe 715
+        /// --force-keyframe 1430`). Combined with --keyframe-interval
+        /// this builds hybrid GOP layouts: large GOPs on static content,
+        /// short GOPs cut at scene-change / loop boundaries. Only
+        /// supported with --from-zmbc and --input (the re-encode paths);
+        /// values past the last frame are ignored with a warning.
+        #[arg(long = "force-keyframe", value_name = "FRAME", number_of_values = 1)]
+        force_keyframes: Vec<usize>,
+
         /// Zstd compression level (0–22, default 19). 0 is mapped to 19
         /// inside the encoder so the default actually compresses tighter
         /// than libzstd's default (level 3). Ignored when --mode zlib.

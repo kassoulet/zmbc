@@ -98,23 +98,33 @@ impl Pal8PaletteMap {
 }
 
 /// Output GOP boundaries as `[start, end)` frame ranges: a cut every
-/// `interval` frames, plus a cut wherever the pal8 palette changes.
+/// `interval` frames, plus a cut wherever the pal8 palette changes, plus a
+/// cut at every `--force-keyframe` frame index (the hybrid layout).
 ///
 /// A GOP's palette lives in its opening keyframe and governs every delta
 /// frame in it, so a GOP must not straddle a palette change — frames after
 /// the change would decode against the wrong palette. With one palette (or
-/// none, i.e. any non-pal8 target) this returns exactly the ranges of
-/// `frames.chunks(interval)`, so nothing about existing output moves.
+/// none, i.e. any non-pal8 target) and no forced keyframes this returns
+/// exactly the ranges of `frames.chunks(interval)`, so nothing about
+/// existing output moves.
+///
+/// `forced_keyframes` must be sorted ascending and duplicate-free (the
+/// `binary_search` cut silently misses on unsorted input) — callers should
+/// pass the output of [`normalize_forced_keyframes`].
 fn pal8_aware_gop_bounds(
     total_frames: usize,
     interval: usize,
     palettes: &Pal8PaletteMap,
+    forced_keyframes: &[usize],
 ) -> Vec<(usize, usize)> {
     let interval = interval.max(1);
     let mut bounds = Vec::new();
     let mut start = 0usize;
     for i in 1..total_frames {
-        if i - start == interval || palettes.splits_between(i - 1, i) {
+        if i - start == interval
+            || palettes.splits_between(i - 1, i)
+            || forced_keyframes.binary_search(&i).is_ok()
+        {
             bounds.push((start, i));
             start = i;
         }
@@ -263,6 +273,7 @@ pub(crate) fn run_encode_dispatch(
     compression: CompressionType,
     no_footer_index: bool,
     keyframe_interval: usize,
+    force_keyframes: &[usize],
     force_pal8: bool,
     force_rgb888: bool,
     zstd_level: i32,
@@ -289,6 +300,14 @@ pub(crate) fn run_encode_dispatch(
         return Err("must supply --from-video, --from-zmbc, or --input".into());
     }
     if !from_video.is_empty() {
+        if !force_keyframes.is_empty() {
+            return Err(
+                "--force-keyframe is only supported with --from-zmbc or --input \
+                 (the re-encode paths); --from-video GOPs are cut by \
+                 --keyframe-interval or per-input concat boundaries"
+                    .into(),
+            );
+        }
         // --from-video: concat / no-concat / auto (sequence detection).
         let mode = if no_concat {
             ConcatMode::NoConcat
@@ -346,6 +365,7 @@ pub(crate) fn run_encode_dispatch(
             compression,
             emit_footer,
             keyframe_interval,
+            force_keyframes,
             audio_codec,
             opus_bitrate,
             zstd_level,
@@ -395,6 +415,7 @@ pub(crate) fn run_encode_dispatch(
             compression,
             emit_footer,
             keyframe_interval,
+            force_keyframes,
             zstd_level,
             zlib_level,
             per_gop_time_audio,
@@ -1154,6 +1175,35 @@ pub(crate) fn keyframe_interval_frames(explicit: usize, _framerate: Framerate) -
     u8::MAX as usize
 }
 
+/// Normalize the `--force-keyframe` list: sort + dedupe and drop values at
+/// or past the last frame (those can never start a GOP), with a warning.
+fn normalize_forced_keyframes(forced: &[usize], total_frames: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = forced
+        .iter()
+        .copied()
+        .filter(|&f| {
+            if f == 0 {
+                eprintln!(
+                    "[zmbc-encoder] warning: forced keyframe at frame 0 is a no-op \
+                     (frame 0 is already the first keyframe) — ignored"
+                );
+                false
+            } else if f < total_frames {
+                true
+            } else {
+                eprintln!(
+                    "[zmbc-encoder] warning: forced keyframe at frame {f} is past the end \
+                     ({total_frames} frames) — ignored"
+                );
+                false
+            }
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Return the effective audio sample rate to store in the header.
 /// For Opus, ffmpeg's libopus auto-resamples to the canonical
 /// 48000 Hz rate; for all other codecs the source rate is used.
@@ -1255,6 +1305,7 @@ fn run_encode_from_flat(
     compression: CompressionType,
     emit_footer: bool,
     keyframe_interval: usize,
+    force_keyframes: &[usize],
     zstd_level: i32,
     zlib_level: i32,
     per_gop_time_audio: bool,
@@ -1329,6 +1380,7 @@ fn run_encode_from_flat(
         &audio_frames,
         emit_footer,
         interval,
+        force_keyframes,
         if audio_codec == AudioCodec::Flac {
             audio_sample_rate
         } else {
@@ -1362,6 +1414,7 @@ fn run_encode_from_zmbc(
     compression: CompressionType,
     emit_footer: bool,
     keyframe_interval: usize,
+    force_keyframes: &[usize],
     audio_codec: AudioCodec,
     opus_bitrate: u32,
     zstd_level: i32,
@@ -1677,6 +1730,7 @@ fn run_encode_from_zmbc(
         &audio_slices,
         emit_footer,
         interval,
+        force_keyframes,
         if has_audio {
             effective_audio_sample_rate(audio_codec, src_sample_rate)
         } else {
@@ -1922,6 +1976,7 @@ fn write_zmbc_reencode(
     audio_slices: &[Vec<u8>],
     emit_footer: bool,
     interval_frames: usize,
+    forced_keyframes: &[usize],
     audio_sample_rate: u32,
     audio_channels: u8,
     palettes: &Pal8PaletteMap,
@@ -1986,8 +2041,9 @@ fn write_zmbc_reencode(
     let mut footer = FooterIndexTracker::new(header_seed, emit_footer, output_path);
     let interval = interval_frames.max(1);
     let total_frames = raw_frames.len();
+    let forced = normalize_forced_keyframes(forced_keyframes, total_frames);
 
-    let gop_bounds = pal8_aware_gop_bounds(total_frames, interval, palettes);
+    let gop_bounds = pal8_aware_gop_bounds(total_frames, interval, palettes, &forced);
 
     // §E.7: reserve the ZIDX chunk, sized from the layout just computed —
     // palette splits can push the GOP count above ceil(total/interval), so
@@ -2033,7 +2089,19 @@ fn write_zmbc_reencode(
         .collect();
 
     let gop_count = gop_chunks.len();
-    eprintln!("[zmbc-encoder] encoding {total_frames} frames across {gop_count} GOPs in parallel");
+    let align_note = if forced.is_empty() {
+        String::new()
+    } else {
+        let list = forced
+            .iter()
+            .map(|f| f.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" (keyframes aligned at {list})")
+    };
+    eprintln!(
+        "[zmbc-encoder] encoding {total_frames} frames across {gop_count} GOPs in parallel{align_note}"
+    );
 
     let ncpu = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -2647,14 +2715,14 @@ mod pal8_palette_tests {
         let one = map_for(&[(10, 7)]);
         assert_eq!(one.distinct(), 1);
         assert_eq!(
-            pal8_aware_gop_bounds(10, 4, &one),
+            pal8_aware_gop_bounds(10, 4, &one, &[]),
             vec![(0, 4), (4, 8), (8, 10)]
         );
         // And with no palettes at all (any non-pal8 target).
         let none = Pal8PaletteMap::default();
         assert!(none.is_empty());
         assert_eq!(
-            pal8_aware_gop_bounds(10, 4, &none),
+            pal8_aware_gop_bounds(10, 4, &none, &[]),
             vec![(0, 4), (4, 8), (8, 10)]
         );
     }
@@ -2665,11 +2733,11 @@ mod pal8_palette_tests {
         // short at 5 rather than running 4..8 across the change.
         let m = map_for(&[(5, 1), (5, 2)]);
         assert_eq!(
-            pal8_aware_gop_bounds(10, 4, &m),
+            pal8_aware_gop_bounds(10, 4, &m, &[]),
             vec![(0, 4), (4, 5), (5, 9), (9, 10)]
         );
         // Every resulting GOP is palette-uniform.
-        for (s, e) in pal8_aware_gop_bounds(10, 4, &m) {
+        for (s, e) in pal8_aware_gop_bounds(10, 4, &m, &[]) {
             for f in s..e {
                 assert!(
                     !m.splits_between(s, f),
@@ -2677,6 +2745,73 @@ mod pal8_palette_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bounds_cut_at_forced_keyframes_mid_interval() {
+        // Hybrid layout: interval 8 with forced keyframes at 5 cuts a
+        // shorter GOP (0..5); the interval then restarts from 5, so the
+        // next interval cut lands at 13 (coinciding with the other forced
+        // keyframe) and the layout is otherwise untouched.
+        let none = Pal8PaletteMap::default();
+        assert_eq!(
+            pal8_aware_gop_bounds(20, 8, &none, &[5, 13]),
+            vec![(0, 5), (5, 13), (13, 20)]
+        );
+        // Denser-than-interval forced placements DO add GOPs: forcing 2
+        // and 7 inside an interval-8 grid yields 4 GOPs (2 extra keyframes
+        // paid) — the interval restarts from 7, so the next natural cut is
+        // at 15.
+        assert_eq!(
+            pal8_aware_gop_bounds(20, 8, &none, &[2, 7]),
+            vec![(0, 2), (2, 7), (7, 15), (15, 20)]
+        );
+        // Forced keyframes at natural interval boundaries are no-ops.
+        assert_eq!(
+            pal8_aware_gop_bounds(20, 8, &none, &[8, 16]),
+            vec![(0, 8), (8, 16), (16, 20)]
+        );
+    }
+
+    #[test]
+    fn forced_keyframes_realign_the_interval_grid_without_adding_gops() {
+        // The interval restarts after EVERY cut, so a forced keyframe
+        // sparser than the interval does not add a GOP — it displaces the
+        // next natural cut (715 forces 970 where 765 used to be). Net: the
+        // SAME 12 keyframes, re-aligned to the scene/loop boundaries
+        // (715/1430/2145), i.e. the alignment is free on a keyframe-\n        // dominated capture. Denser-than-interval placements DO add GOPs
+        // (and pay their keyframe cost) — that is the paid variant.
+        let none = Pal8PaletteMap::default();
+        let b = pal8_aware_gop_bounds(2860, 255, &none, &[715, 1430, 2145]);
+        assert_eq!(
+            b,
+            vec![
+                (0, 255),
+                (255, 510),
+                (510, 715),
+                (715, 970),
+                (970, 1225),
+                (1225, 1430),
+                (1430, 1685),
+                (1685, 1940),
+                (1940, 2145),
+                (2145, 2400),
+                (2400, 2655),
+                (2655, 2860),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_forced_keyframes_sorts_dedupes_and_drops_oob() {
+        assert_eq!(normalize_forced_keyframes(&[5, 5, 13, 99], 20), vec![5, 13]);
+        assert_eq!(normalize_forced_keyframes(&[13, 5], 20), vec![5, 13]);
+        assert_eq!(
+            normalize_forced_keyframes(&[20, 21], 20),
+            Vec::<usize>::new()
+        );
+        assert_eq!(normalize_forced_keyframes(&[0], 20), Vec::<usize>::new());
+        assert_eq!(normalize_forced_keyframes(&[], 20), Vec::<usize>::new());
     }
 
     #[test]
@@ -2755,6 +2890,7 @@ mod pal8_palette_tests {
             &[],
             true,
             4,
+            &[],
             0,
             0,
             &palettes,
@@ -2789,6 +2925,7 @@ mod pal8_palette_tests {
             CompressionType::Zstd,
             true,
             3,
+            &[],
             AudioCodec::None,
             128_000,
             3,
