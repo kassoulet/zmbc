@@ -281,14 +281,35 @@ export class Renderer {
     };
   }
 
+  /** Physical device pixels per CSS pixel.
+   *
+   *  Everything else in this class works in CSS pixels, which is one step
+   *  short of the glass: at 125% browser zoom or display scaling the
+   *  compositor blows the canvas up by 1.25 on its way to the screen, and
+   *  `image-rendering: pixelated` makes that a NEAREST resample. A perfect
+   *  integer 2× canvas then reaches the eye as 2.5× — source rows rendered
+   *  3, 2, 3, 2 device rows tall (ROADMAP ). So the scale math below
+   *  runs in device pixels and `_reconcileCanvasSize` divides back out. */
+  private _dpr(): number {
+    const d = typeof window === "undefined" ? 1 : window.devicePixelRatio;
+    return Number.isFinite(d) && d > 0 ? d : 1;
+  }
+
+  /** Returns the target backing-store size in **device** pixels. */
   private _fitSize(): { w: number; h: number } {
     const parent = this.canvas.parentElement;
+    const dpr = this._dpr();
     const avail = this._availableSpace(parent);
-    const maxW = avail.w;
+    const maxW = avail.w * dpr;
     if (this.scalingMode === "padding") {
       // Padding mode letterboxes an integer-scaled canvas; the 0.75 viewport
       // cap keeps the player controls below visible on full-window layouts.
-      const maxH = parent ? Math.min(avail.h, window.innerHeight * 0.75) : 0;
+      // The floor() runs on device pixels, so the scale it picks is the
+      // magnification actually reaching the screen. At fractional DPR that
+      // costs size — 384×272 in a 960×680 device box takes 2×, not 2.5× —
+      // which is the trade "crisp" exists to make.
+      const maxH =
+        (parent ? Math.min(avail.h, window.innerHeight * 0.75) : 0) * dpr;
       let scale = Math.floor(Math.min(maxW / this.videoW, maxH / this.videoH));
       if (scale < 1) scale = 1;
       return { w: this.videoW * scale, h: this.videoH * scale };
@@ -297,10 +318,11 @@ export class Renderer {
     // depth, never size beyond the window itself: a content-driven parent
     // (flex column with no definite height) would otherwise feed the canvas
     // size back into `clientHeight` and grow unboundedly on every draw.
-    const maxH = parent
-      ? Math.min(avail.h, window.innerHeight)
-      : window.innerHeight;
-    const maxWCapped = Math.min(maxW, window.innerWidth);
+    const maxH =
+      (parent
+        ? Math.min(avail.h, window.innerHeight)
+        : window.innerHeight) * dpr;
+    const maxWCapped = Math.min(maxW, window.innerWidth * dpr);
     const scale = Math.min(maxWCapped / this.videoW, maxH / this.videoH);
     if (!Number.isFinite(scale) || scale <= 0) {
       return { w: this.videoW, h: this.videoH };
@@ -321,13 +343,24 @@ export class Renderer {
    *  while paused). ROADMAP audit (finding 7). */
   private _reconcileCanvasSize(): void {
     if (this.videoW === 0 || this.videoH === 0) return;
+    // `_fitSize` is in device pixels — the backing store's own unit. The CSS
+    // box is the same picture measured in CSS pixels, so it divides by DPR
+    // and may legitimately be fractional (768 device px at DPR 1.25 is
+    // 614.4 CSS px, which lands back on 768 device px exactly).
     const { w, h } = this._fitSize();
+    const dpr = this._dpr();
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
-      this.canvas.style.width = `${w}px`;
-      this.canvas.style.height = `${h}px`;
     }
+    // Assigned outside the guard above: a DPR change can leave the device
+    // size untouched while the CSS box must move (zoom 125%→100% at a window
+    // size where both round to the same backing store). Guarded individually
+    // so an unchanged value never dirties style.
+    const cssW = `${w / dpr}px`;
+    const cssH = `${h / dpr}px`;
+    if (this.canvas.style.width !== cssW) this.canvas.style.width = cssW;
+    if (this.canvas.style.height !== cssH) this.canvas.style.height = cssH;
   }
 
   private draw(): void {

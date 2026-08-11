@@ -237,6 +237,96 @@ describe("Renderer canvas fits the parent content box", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
+// Renderer — the integer scale must be integer in DEVICE pixels
+// ═══════════════════════════════════════════════════════════════════════
+//
+// Matching the CSS box to the backing store (above) stops the flex layout
+// resampling the canvas, but CSS pixels are one step short of the glass. At
+// 125% zoom or display scaling the compositor scales the canvas by 1.25 on
+// its way to the screen, and `image-rendering: pixelated` makes that NEAREST.
+//
+// Measured from a real 384×272 file at 125%: the renderer produced a correct
+// integer 2× canvas (768×544) and the screen showed 960×680 — an effective
+// 2.5×, with source rows 3, 2, 3, 2 device rows tall and visible moiré on
+// dithered content. So the fit runs in device pixels and the CSS box is the
+// quotient.
+
+describe("Renderer honours devicePixelRatio", () => {
+  let canvas: HTMLCanvasElement;
+  let mockGL: any;
+
+  beforeEach(() => {
+    mockGL = createMockGL();
+    installMockGL(mockGL);
+    canvas = document.createElement("canvas");
+    vi.stubGlobal("innerWidth", 1920);
+    vi.stubGlobal("innerHeight", 1080);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    restoreGetContext();
+    document.body.innerHTML = "";
+  });
+
+  it("the CSS box times DPR equals the backing store, so nothing resamples", () => {
+    // The reproduced case: 768×544 CSS content box at DPR 1.25 = 960×680
+    // device pixels, showing a 384×272 video.
+    vi.stubGlobal("devicePixelRatio", 1.25);
+    stubPaddedParent(canvas, 768 + 32, 544 + 32, 16);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
+    renderer.setViewport(384, 272);
+
+    expect(parseFloat(canvas.style.width) * 1.25).toBeCloseTo(canvas.width, 6);
+    expect(parseFloat(canvas.style.height) * 1.25).toBeCloseTo(canvas.height, 6);
+  });
+
+  it("padding mode magnifies by a whole number of DEVICE pixels", () => {
+    vi.stubGlobal("devicePixelRatio", 1.25);
+    stubPaddedParent(canvas, 768 + 32, 544 + 32, 16);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
+    renderer.setViewport(384, 272);
+
+    // What the eye actually gets is (CSS box × DPR) / source, NOT
+    // backing/source — the pre-fix backing store was already a clean 768 =
+    // 384×2; the 2.5 appeared only after the compositor scaled the 768px CSS
+    // box by 1.25. Assert the on-screen magnification, or this passes on the
+    // very code it is meant to catch.
+    const onScreenX = (parseFloat(canvas.style.width) * 1.25) / 384;
+    const onScreenY = (parseFloat(canvas.style.height) * 1.25) / 272;
+    expect(onScreenX).toBeCloseTo(Math.round(onScreenX), 6);
+    expect(onScreenY).toBeCloseTo(Math.round(onScreenY), 6);
+  });
+
+  it("device pixels can afford a larger integer scale than CSS pixels", () => {
+    // 768×544 CSS ⇒ floor(min(2.4, 2.72)) = 2. But 960×680 device
+    // ⇒ floor(min(3.0, 3.4)) = 3, a sharper picture in the same physical box.
+    vi.stubGlobal("devicePixelRatio", 1.25);
+    stubPaddedParent(canvas, 768 + 32, 544 + 32, 16);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "padding";
+    renderer.setViewport(320, 200);
+
+    expect(canvas.width).toBe(960);
+    expect(canvas.height).toBe(600);
+  });
+
+  it("at DPR 1 the CSS box still equals the backing store exactly", () => {
+    vi.stubGlobal("devicePixelRatio", 1);
+    stubPaddedParent(canvas, 1920, 1080, 16);
+    const renderer = new Renderer(canvas);
+    renderer.scalingMode = "two-pass";
+    renderer.setViewport(800, 600);
+
+    expect(canvas.style.width).toBe(`${canvas.width}px`);
+    expect(canvas.style.height).toBe(`${canvas.height}px`);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
 // Renderer — setViewport & viewport pinning
 // ═══════════════════════════════════════════════════════════════════════
 
