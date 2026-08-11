@@ -492,6 +492,42 @@ only applies to the uniform-shrink strategy (g128); the alignment strategy
 gives most of the boundary benefit for free. Both fixtures kept; the scrub
 spec is now a three-way guard.
 
+**Fix (implemented): the initial read is now sized from the fetch policy.**
+`ZmbcRemoteFile.open()` takes the full policy instead of just the floor;
+after parsing the §E.7 at-start index it extends the initial read to the
+file position where the `minUndecodedGops`-th GOP ends — the exact,
+per-GOP version of `max(floor, depth × mean-GOP-bytes)` — clamped to
+`[floor, cap]` and never past EOF. The floor-sized first request (header +
+index + first GOPs) is followed by ONE exact tail request when the policy
+span exceeds it, spliced into `_initialChunk` before `open()` resolves, so
+playback starts with `minUndecodedGops` GOPs resident and blk#0 opens in
+~wasm time. The GOP-span walk is shared with the batch planner
+(`planGopBatchEnd` in `fetch-policy.ts`), so the initial read and
+`_planBlockBatch` can never disagree. Small-GOP files (depth × GOP <
+floor) and files already fully read keep their single-request open —
+verified by unit tests (`decoder-remote.test.ts`: large-GOP extension,
+cap clamp, floor-covers case, whole-file-already-fetched guard). Re-measured
+on the same throttled harness (0.3 MiB/s, RTT 25 ms, 28 s per combo):
+
+| combo | cold start (open blk#0) pre → post | loading (post, incl. boot) | boundaries / stalls |
+|---|---|---|---|
+| GOP 255, default | 2566 → **33 ms** | 12.7 s | 7 / 0 |
+| GOP 255, `?gops=4` | 8497 → **31 ms** | 23.7 s | 7 / 0 |
+| GOP 128, default | 1281 → **36 ms** | 9.3 s | 13 / 0 |
+| GOP 128, `?gops=4` | 5168 → **31 ms** | 17.8 s | 14 / 0 |
+
+The gops=4 cold-start regression is **gone at both GOP sizes** — every
+combo's blk#0 opens in ~30 ms because the wait moved into "Loading"
+(covered by the spinner) instead of stalling playback right after it
+starts. `[zm-fetch]` traces confirm each byte range downloads exactly
+once (no over-fetch: e.g. gops=4 fetches `0-1 MiB` + `1 MiB-3.52 MiB` =
+the exact 4-GOP span); the earlier GOP 255 + gops=4 over-fetch (14.6 MiB
+> file) is gone too, since the initial chunk now covers the first batch
+instead of re-downloading its prefix. Trade: loading grows by the
+extension bytes (up to the cap) — the same total wait shifted before
+playback; steady state unchanged. Memory: `_initialChunk` grows to at
+most the cap (8 MiB default).
+
 **Trade-off.** A backward scrub to a frame behind the window's start can no
 longer resume mid-GOP (there is nothing to resume — the whole-GOP buffer
 that made an arbitrary backward seek free is gone); it re-opens the

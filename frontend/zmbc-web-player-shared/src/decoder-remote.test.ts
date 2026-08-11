@@ -19,6 +19,7 @@
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { ZmbcRemoteFile, crc32c } from "./decoder";
+import { DEFAULT_FETCH_POLICY } from "./fetch-policy";
 
 const CHUNK = 1024 * 1024; // MIN_BATCH_FETCH_SIZE
 
@@ -165,14 +166,84 @@ describe("ZmbcRemoteFile read batching", () => {
 
     // A power user dropped the floor to 256 KB: the one up-front request
     // follows it (the decoder passes its configured minBatchFetchSize).
+    // Small GOPs never exceed the floor, so there is no extension request.
     const floor = 256 * 1024;
-    const rf = await ZmbcRemoteFile.open("mock://video.zmbc", floor);
+    const rf = await ZmbcRemoteFile.open("mock://video.zmbc", {
+      ...DEFAULT_FETCH_POLICY,
+      minBatchFetchSize: floor,
+    });
 
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual({ method: "GET", start: 0, end: floor - 1 });
     // The smaller initial read still covers header + index + first GOPs.
     expect(rf.headerBytes!.length).toBe(44);
     expect(rf.indexEntries).toHaveLength(gopCount);
+  });
+
+  it("open() extends the initial read to the policy's GOP depth when large GOPs leave the floor short", async () => {
+    // 2 GOPs = 1.6 MB > the 1 MiB floor: the default depth-2 policy's first
+    // batch spans past the floor, so open() must fetch the exact tail and
+    // append it to the initial chunk BEFORE resolving.
+    const gopCount = 4;
+    const gopSize = 800_000;
+    const file = buildZmbc(gopCount, gopSize);
+    const { fetchMock, calls } = makeRangeServer(file);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const rf = await ZmbcRemoteFile.open("mock://video.zmbc");
+
+    const gopBase = 44 + 12 + (4 + gopCount * 5);
+    expect(calls).toHaveLength(2);
+    // Request 1: the floor read. Request 2: the exact tail through the
+    // end of the 2nd GOP (start of the 3rd).
+    expect(calls[0]).toEqual({ method: "GET", start: 0, end: CHUNK - 1 });
+    expect(calls[1]).toEqual({ method: "GET", start: CHUNK, end: gopBase + 2 * gopSize - 1 });
+    // The initial chunk now spans the full first-batch region.
+    expect(rf["_initialChunk"]!.length).toBe(gopBase + 2 * gopSize);
+    expect(rf.indexEntries).toHaveLength(gopCount);
+  });
+
+  it("open() clamps the initial-read extension to the policy cap", async () => {
+    // depth 4 with 900 KB GOPs: 4 GOPs = 3.6 MB, but the 2 MiB cap stops
+    // the extension at 3 GOPs (2.7 MB) — the same span the batch planner
+    // would cap at.
+    const gopCount = 5;
+    const gopSize = 900_000;
+    const file = buildZmbc(gopCount, gopSize);
+    const { fetchMock, calls } = makeRangeServer(file);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const policy = {
+      ...DEFAULT_FETCH_POLICY,
+      minUndecodedGops: 4,
+      maxBatchFetchBytes: 2 * 1024 * 1024,
+    };
+    const rf = await ZmbcRemoteFile.open("mock://video.zmbc", policy);
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toEqual({ method: "GET", start: 0, end: CHUNK - 1 });
+    expect(calls[1]).toEqual({
+      method: "GET",
+      start: CHUNK,
+      end: policy.maxBatchFetchBytes - 1,
+    });
+    expect(rf["_initialChunk"]!.length).toBe(policy.maxBatchFetchBytes);
+  });
+
+  it("open() does not extend the initial read when the floor already covers the policy depth", async () => {
+    // Small GOPs: 2 GOPs = 8 KB << the 1 MiB floor, so the floor read
+    // already covers far more than the depth-2 policy needs — one request.
+    const gopCount = 300;
+    const gopSize = 4096;
+    const file = buildZmbc(gopCount, gopSize);
+    const { fetchMock, calls } = makeRangeServer(file);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const rf = await ZmbcRemoteFile.open("mock://video.zmbc");
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({ method: "GET", start: 0, end: CHUNK - 1 });
+    expect(rf["_initialChunk"]!.length).toBe(CHUNK);
   });
 
   it("fetchFrameRange fetches the exact GOP-aligned span in one request", async () => {

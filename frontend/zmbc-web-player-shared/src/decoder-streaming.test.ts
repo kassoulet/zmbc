@@ -1888,6 +1888,47 @@ describe("audio-only GOP prefetch (OPUS.md F6)", () => {
     expect(openCall).toBeDefined();
     expect(openCall![1]).toMatchObject({ skipAudio: false });
   });
+
+  // Legacy FLAC: the wasm decoder returns COMPRESSED FLAC (`lastAudioPcm`
+  // false) and `_notifyAudioReady` drops it (PCM-only callback), so the
+  // opened block's audio is delivered to the players exclusively through
+  // `decoder.lastAudio` → their `audio.play()` → `decodeAudioData` branch.
+  // A regression in the audio-prefetch rewrite left `_lastAudio` unset in
+  // `_openStream`, so FLAC files played with no audio and no AudioContext.
+  it("publishes the opened block's compressed FLAC through _lastAudio", async () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._header.audio_codec = 0x01; // FLAC
+    decoder._header.audio_channels = 1;
+    decoder._header.audio_sample_rate = 48_000;
+    decoder._worker = {} as any;
+    const flacBytes = new Uint8Array([0x66, 0x4c, 0x61, 0x43, 1, 2, 3]);
+    vi.spyOn(decoder, "_callWorker").mockImplementation(async (type: string, payload: any) => {
+      if (type === "openGopStream") {
+        return {
+          frameCount: 30,
+          gopWidth: 16,
+          gopHeight: 16,
+          lastAudio: flacBytes,
+          lastAudioPcm: false,
+          lastAudioSampleRate: 0,
+          lastAudioChannels: 0,
+          lastAudioStartFrame: payload.gopStartFrame,
+        } as any;
+      }
+      return {} as any;
+    });
+    const ready = vi.fn();
+    decoder.setAudioReadyCallback(ready);
+
+    await decoder._openStream(0, new Uint8Array([1, 2, 3, 4]));
+
+    // Compressed FLAC lands in `_lastAudio` (players' compressed path reads
+    // it) but is NOT forwarded to the PCM-only audio-ready callback.
+    expect(decoder.lastAudio).not.toBeNull();
+    expect(decoder.lastAudio!.length).toBe(flacBytes.length);
+    expect(decoder.lastAudioPcm).toBe(false);
+    expect(ready).not.toHaveBeenCalled();
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════

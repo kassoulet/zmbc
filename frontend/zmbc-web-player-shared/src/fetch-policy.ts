@@ -114,3 +114,46 @@ export function resolveFetchPolicy(query?: URLSearchParams | null): Required<Dec
   const saved = getFetchPolicy();
   return normalizeFetchPolicy({ ...saved, ...parseFetchPolicyParams(query) });
 }
+
+/**
+ * Walk the GOP index from `startIndex`, accumulating exact block byte sizes,
+ * and return the LAST block index (inclusive) of the batch this policy
+ * spans. The walk stops once the batch is "at floor" — at least
+ * `minUndecodedGops` blocks AND at least `minBatchFetchSize` bytes — or
+ * when `maxBatchFetchBytes` is reached (the hard cap). This is the exact
+ * version of "max(floor, depth × mean-GOP-bytes)": it uses the real per-GOP
+ * sizes from the index and honours the cap.
+ *
+ * Shared by the decoder's batch planner and the remote file's initial-read
+ * sizing so the two can never disagree on what a policy spans. `entries`
+ * carries per-GOP byte offsets; the last GOP's end is bounded by
+ * `frameRegionEnd` (META sits beyond) when known, else `fileSize`.
+ */
+export function planGopBatchEnd(
+  entries: { offset: number }[],
+  frameRegionEnd: number,
+  fileSize: number,
+  policy: Required<DecoderFetchPolicy>,
+  startIndex: number,
+): number {
+  let endIndex = startIndex;
+  let accumulatedBytes = 0;
+  while (endIndex < entries.length) {
+    const blockEnd =
+      endIndex + 1 < entries.length
+        ? entries[endIndex + 1].offset
+        : frameRegionEnd > 0
+          ? frameRegionEnd
+          : fileSize;
+    accumulatedBytes += blockEnd - entries[endIndex].offset;
+    const count = endIndex - startIndex + 1;
+    const atFloor =
+      count >= policy.minUndecodedGops && accumulatedBytes >= policy.minBatchFetchSize;
+    if (atFloor || accumulatedBytes >= policy.maxBatchFetchBytes) break;
+    endIndex++;
+  }
+  // Cap endIndex — if the remaining blocks never reach the floor, endIndex
+  // may have advanced past the last valid entry.
+  if (endIndex >= entries.length) endIndex = entries.length - 1;
+  return endIndex;
+}

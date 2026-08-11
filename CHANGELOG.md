@@ -29,6 +29,21 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Changed
 
+- **Legacy FLAC audio restored in the streaming web player (2026-08-11).**
+  Since the `e9c72d2f` audio-prefetch rewrite, `_openStream` published a
+  block's audio only through `_notifyAudioReady` — which forwards direct
+  PCM (Opus) exclusively — so `decoder.lastAudio` stayed null for FLAC
+  files and the players' compressed-audio branch (`audio.play()` →
+  browser `decodeAudioData`) never fired: FLAC audio was completely
+  silent and the AudioContext was never created. `_openStream` now also
+  publishes `_lastAudio` from the `openGopStream` response (Opus
+  unchanged), and `AudioTimeline.currentGopAudioAvailable()` treats
+  non-empty compressed audio as available so the startup gate opens for
+  FLAC instead of timing out after 4 s. `upload-transcode-progress.spec.ts`
+  aligned with the no-probe encoder contract (`63a2be8` removed the
+  ~5/6-stream probe pass): immediate 1% pre-work tick + per-GOP ticks;
+  the spec now drives a 2048-frame AVI (8 GOPs) and asserts ≥ 9 ticks.
+
 - **PERF.md §7 scrub-latency TODO closed — backward-scrub-within-a-GOP
   latency measured in a real browser (2026-08-11).** The design doc's
   "~quarter second" estimate is essentially right. New live e2e

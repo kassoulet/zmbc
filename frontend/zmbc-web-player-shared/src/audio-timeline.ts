@@ -122,8 +122,12 @@ export class AudioTimeline {
     const header = this.host.header;
     if (!header || header.audio_codec === 0) return true;
     const decoder = this.host.decoder;
+    // Compressed legacy FLAC counts as available too: the players schedule it
+    // through the per-frame `audio.play()` → `decodeAudioData` branch, so a
+    // FLAC file must not sit behind the startup gate until the 4 s timeout.
+    // A failed/silent Opus GOP clears `lastAudio` (empty bytes), so the length
+    // check still holds the gate for exactly that case.
     if (
-      decoder.lastAudioPcm &&
       decoder.lastAudio &&
       decoder.lastAudio.length > 0 &&
       decoder.lastAudioStartFrame <= this.host.currentFrame
