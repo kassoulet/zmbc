@@ -1109,14 +1109,27 @@ export class Decoder {
    *  decode for a block already being decoded (OPUS.md F6). */
   private _audioOnlyLease: PreDecodeLease | null = null;
   private _audioOnlyPromise: Promise<void> | null = null;
+  /** Block index whose audio-only pre-decode most recently *finished*
+   *  (success or failure), or -1. `_audioOnlyLease` only dedups while a
+   *  decode is in flight — the instant it settles, `finally` nulls the
+   *  lease, and `_ensurePrefetchPipeline` (called from `showFrame` on every
+   *  rendered frame) would otherwise relaunch the same block's decode for
+   *  the rest of the GOP. This is cleared on `_openStream` /
+   *  `resetStreamingState` so a fresh block (including a backward reopen)
+   *  gets its own attempt. */
+  private _audioOnlyCompletedBlock: number = -1;
   /** Audio-only pre-decodes that landed. Surfaced for diagnostics. */
   private _audioOnlyDecodes: number = 0;
   private _audioBackend: "webcodecs" | "wasm" = "wasm";
   /** Total GOP blocks opened as a stream since load. Incremented at the
    *  single `_openStream` chokepoint. With per-GOP frame counts in the seek
    *  index, a far backward seek opens only the target block, so this counter
-   *  stays flat regardless of seek distance — the deferred backward-seek
-   *  optimization's observable signature. Surfaced in the details overlay. */
+   *  does not scale with seek distance — the deferred backward-seek
+   *  optimization's observable signature. It is not flat in an absolute
+   *  sense, though: a backward scrub to an earlier point *within* the
+   *  currently open GOP also reopens the stream, so
+   *  this increments on that path too, not only on GOP boundaries. Surfaced
+   *  in the details overlay. */
   private _totalDecodedBlocks: number = 0;
   /** Stashed width of the current GOP block, set by `_openStream`. */
   private _currentGopWidth: number = 0;
@@ -1561,6 +1574,10 @@ export class Decoder {
     await this._closeStream();
     this._streamGeneration++;
     this._totalDecodedBlocks++;
+    // A new open block (including a within-GOP backward reopen) is a fresh
+    // audio-only pre-decode target, even if this block index was already
+    // completed once before the reopen.
+    this._audioOnlyCompletedBlock = -1;
     const startFrame = this._prefixFrameCount(blockIndex);
     const owned = new Uint8Array(blockBytes);
     const resp = await this._callWorker(
@@ -1613,20 +1630,34 @@ export class Decoder {
         recycled,
       );
     } catch (err) {
-      // A truncated or corrupt GOP body. Keep what decoded, end the GOP
-      // here, and let the caller move to the next one — the same policy a
-      // bad Opus table gets, and for the same reason: the rest of the file
-      // is still playable. Guarded by the same generation fence as the
-      // success path below: a stream that was closed or reopened while this
-      // request was in flight must not have ITS state clobbered by a
-      // failure that belongs to a GOP nobody is looking at anymore.
+      // A truncated or corrupt GOP body. Keep what decoded (frames already
+      // in `_window` stay valid) but treat the stream as dead rather than
+      // leaving it open: the wasm side has already poisoned its `GopStream`
+      // for the same reason (a batch can fail after partially mutating the
+      // shared decoder, so its saved cursor may no longer match that
+      // decoder's actual reference frame) — resuming here against a
+      // wasm-side stream that refuses to resume would just keep failing
+      // deterministically on the stale cursor. Closing on both sides is the
+      // real fix, not a cosmetic one: it also makes `_openGopFrameCount`'s
+      // 0 sentinel ("no stream open") correct instead of an accident of
+      // `_window.length` happening to be 0 when the failure lands before
+      // any frame does.
+      //
+      // Playback does NOT auto-advance to the next GOP after this — the
+      // forward-pull loop in `decodeFrameStreaming` will make no further
+      // progress and throw `frame N out of range` for any later in-GOP
+      // frame request, and a seek is required to resume. Guarded by the
+      // same generation fence as the success path below: a stream that was
+      // closed or reopened while this request was in flight must not have
+      // ITS state clobbered by a failure that belongs to a GOP nobody is
+      // looking at anymore.
       if (generation !== this._streamGeneration) return;
       traceGop({
         kind: "stream-error",
         block: this._currentBlockIndex,
         detail: `frame batch failed — ${String(err)}`,
       });
-      this._openGopFrameCount = this._window.length;
+      await this._closeStream();
       return;
     }
     if (generation !== this._streamGeneration) return;
@@ -1807,11 +1838,16 @@ export class Decoder {
   }
 
   /** Pre-decode just the next GOP's audio, ahead of the boundary (OPUS.md F6).
-   *  Called once per GOP from `_ensurePrefetchPipeline` — this used to be
-   *  reached only through the pixel-ceiling branch of the now-deleted
-   *  whole-GOP decode-ahead, which gated it on skipping the full pre-decode.
-   *  The `_audioOnlyLease` dedup guard below makes the repeat calls that
-   *  `_ensurePrefetchPipeline` now makes (once per rendered frame) free.
+   *  Called from `_ensurePrefetchPipeline` — this used to be reached only
+   *  through the pixel-ceiling branch of the now-deleted whole-GOP
+   *  decode-ahead, which gated it on skipping the full pre-decode.
+   *  `_ensurePrefetchPipeline` now runs once per rendered frame
+   *  (`refreshPrefetch` is called from `showFrame`), so two guards below
+   *  keep this a true once-per-block operation: `_audioOnlyLease` dedups
+   *  while a decode is in flight, and `_audioOnlyCompletedBlock` dedups
+   *  after it has finished — without the latter, the instant a decode
+   *  completes and clears its lease, the very next rendered frame would
+   *  relaunch it for the same block, for the rest of the GOP.
    *
    *  Only available in worker mode — the in-process path shares one decoder
    *  instance with playback, and although `decode_gop_audio_only` does not
@@ -1820,6 +1856,7 @@ export class Decoder {
   private _maybeStartAudioOnlyPreDecode(nextIdx: number): void {
     if (!this._worker || !this.remote) return;
     if (this._audioOnlyLease?.blockIndex === nextIdx) return; // already in flight
+    if (this._audioOnlyCompletedBlock === nextIdx) return; // already finished
     if (nextIdx >= this.remote.indexEntries.length) return;
     // Nothing to do for files whose audio the browser decodes itself.
     if (!this._header || this._header.audio_codec === 0) return;
@@ -1855,6 +1892,7 @@ export class Decoder {
         // back to decoding audio with the block, as it did before.
       } finally {
         if (this._audioOnlyLease === lease) this._audioOnlyLease = null;
+        this._audioOnlyCompletedBlock = nextIdx;
       }
     })();
   }
@@ -2077,6 +2115,7 @@ export class Decoder {
     // belong to the old timeline. The generation bump below is what actually
     // discards it; clearing the fence lets the successor start immediately.
     this._audioOnlyLease = null;
+    this._audioOnlyCompletedBlock = -1;
     this._audioGeneration++;
     this._window = [];
     this._windowStartFrame = -1;
@@ -2201,8 +2240,9 @@ export class Decoder {
   // ── Cache/buffer introspection (displayed in player details overlay) ──
 
   /** Number of frames currently buffered in the active GOP frame queue
-   *  (streaming mode). During sequential playback this equals the current
-   *  GOP's frame count. Drops to 0 across GOP boundaries until the new
+   *  (streaming mode). Capped at `WINDOW_FRAMES` (16) by the sliding window
+   *  — it no longer tracks the current GOP's frame count for GOPs
+   *  longer than the window. Drops to 0 across GOP boundaries until the new
    *  block is fetched and decoded. */
   get frameQueueLength(): number {
     return this._window.length;
@@ -2227,16 +2267,25 @@ export class Decoder {
     return 0;
   }
 
-  /** Absolute frame number of the first frame in the currently loaded GOP
-   *  block. Returns 0 in full-file mode or before any block is loaded. */
+  /** Absolute frame number of the first frame of the GOP block currently
+   *  open in the worker. Returns 0 in full-file mode or before any block is
+   *  loaded. Deliberately `_openGopStartFrame`, not `_windowStartFrame`: the
+   *  latter is the sliding window's leading edge, which advances *within*
+   *  the open GOP as frames are decoded and evicted — using it here would
+   *  make the reported GOP start drift forward during playback instead of
+   *  naming the GOP's actual first frame. */
   get currentGopStartFrame(): number {
-    return Math.max(0, this._windowStartFrame);
+    return Math.max(0, this._openGopStartFrame);
   }
 
-  /** Number of frames in the currently loaded GOP block.
-   *  Returns 0 in full-file mode or before any block is loaded. */
+  /** Number of frames in the GOP block currently open in the worker.
+   *  Returns 0 in full-file mode or before any block is loaded. Deliberately
+   *  `_openGopFrameCount`, not `_window.length`: the latter is capped at
+   *  `WINDOW_FRAMES` (16) by the sliding window, so for any GOP
+   *  longer than the window it would report the window size, not the GOP's
+   *  real frame count. */
   get currentGopFrameCount(): number {
-    return this._window.length;
+    return this._openGopFrameCount;
   }
 
   /** Number of GOP blocks cached in the raw-byte GOP buffer (excluding
@@ -2261,7 +2310,9 @@ export class Decoder {
   /** Audio-only pre-decodes that completed and published PCM. Non-zero means
    *  audio for the next GOP arrived ahead of its boundary — see OPUS.md F6.
    *  (Historically gated on a pixel decode-ahead ceiling; Task 7 deleted
-   *  that ceiling, so this now runs unconditionally once per boundary.) */
+   *  that ceiling, so this now runs once per GOP boundary, deduped by
+   *  `_audioOnlyLease`/`_audioOnlyCompletedBlock` against the once-per-
+   *  rendered-frame calls `_ensurePrefetchPipeline` makes.) */
   get audioOnlyPreDecodes(): number {
     return this._audioOnlyDecodes;
   }

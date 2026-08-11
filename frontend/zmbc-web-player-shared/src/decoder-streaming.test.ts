@@ -679,6 +679,52 @@ describe("bounded frame window", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
+// currentGopStartFrame / currentGopFrameCount — the open GOP, not the window
+// ═══════════════════════════════════════════════════════════════════════
+//
+// Both getters used to read `_windowStartFrame`/`_window.length` — the
+// sliding window's own bookkeeping, which is capped at `WINDOW_FRAMES` and
+// drifts forward as frames evict. For a GOP longer than the window (the
+// normal case exists for), that reported "frames 130-145 (16 frames)"
+// for a 255-frame GOP, with the start creeping forward during playback. The
+// correct source is `_openGopStartFrame`/`_openGopFrameCount`, which name
+// the GOP itself and stay fixed for as long as it is open.
+
+describe("currentGopStartFrame / currentGopFrameCount", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("reports the GOP's real frame count, not the window's WINDOW_FRAMES cap", async () => {
+    const d = makeStreamingDecoder(); // single GOP of 1,000,000 frames
+    await d.decodeFrameStreaming(0);
+    expect(d.currentGopFrameCount).toBe(1_000_000);
+    expect(d.currentGopFrameCount).not.toBe(d.frameQueueLength);
+  });
+
+  it("keeps the GOP's start frame fixed as the window slides forward past it", async () => {
+    const d = makeStreamingDecoder();
+    await d.decodeFrameStreaming(0);
+    expect(d.currentGopStartFrame).toBe(0);
+    // Let `decodeFrameStreaming(0)`'s trailing fire-and-forget
+    // `_maybeRefill()` settle before driving more frames — see the
+    // "mid-decode failure" test above for why an in-flight background
+    // refill left dangling here would race the next call.
+    await (d as any)._batchInFlight;
+
+    // Advance far enough that the window has evicted frame 0 and moved its
+    // own leading edge well past the GOP's start. (Same target as "pulls
+    // multiple batches once the window is saturated" above — frame 39 needs
+    // 5 pulls from a fresh decoder and is known to exercise saturation
+    // without tripping the forward-pull loop's progress check.)
+    const target = Decoder.WINDOW_FRAMES + Decoder.BATCH_FRAMES * 3 - 1; // 39
+    await d.decodeFrameStreaming(target);
+    expect((d as any)._windowStartFrame).toBeGreaterThan(0); // the window did move
+    expect(d.currentGopStartFrame).toBe(0); // the GOP's identity did not
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
 // Stream generation guard — a batch must not outlive its stream
 // ═══════════════════════════════════════════════════════════════════════
 //
@@ -782,16 +828,39 @@ describe("streamed seek behaviour", () => {
     expect(types.indexOf("closeGopStream")).toBeLessThan(types.indexOf("openGopStream"));
   });
 
-  it("ends the GOP at a mid-decode failure instead of failing the block", async () => {
+  it("ends the GOP at a mid-decode failure and closes the now-dead stream", async () => {
     const d = makeStreamingDecoder();
     await d.decodeFrameStreaming(0);
-    // Make the next batch reject, as a truncated GOP body would.
-    (d as any)._callWorker.mockImplementationOnce(() =>
-      Promise.reject(new Error("TruncatedFrame")),
-    );
+    // `decodeFrameStreaming` ends with a fire-and-forget `_maybeRefill()`,
+    // which (window at half capacity) kicks off a background `_pullBatch()`
+    // still bound to the healthy mock above. Let it settle before swapping
+    // in the failing mock below, so the failure this test drives is
+    // deterministically the first batch pulled for frame 19, not a race
+    // against that unrelated background refill.
+    await (d as any)._batchInFlight;
+    // Make every subsequent batch reject, as a truncated GOP body would (the
+    // wasm side would keep failing deterministically on the same byte error
+    // if resumed, so every retry from here on fails too). `closeGopStream`
+    // still succeeds — `_closeStream`'s worker round trip must not itself
+    // throw.
+    (d as any)._callWorker.mockImplementation((type: string) => {
+      if (type === "nextFrameBatch") return Promise.reject(new Error("TruncatedFrame"));
+      if (type === "closeGopStream") return Promise.resolve({});
+      return Promise.reject(new Error(`unexpected call: ${type}`));
+    });
     await expect(d.decodeFrameStreaming(19)).rejects.toThrow(/out of range|Truncated/);
-    // The frames that did decode are still readable.
-    expect((d as any)._window.length).toBeGreaterThan(0);
+
+    // The stream must not be left open against a stale cursor: the catch in
+    // `_pullBatch` closes it. This is also what makes `_openGopFrameCount`'s
+    // 0 sentinel ("no stream open") correct here rather than an accident of
+    // `_window.length` happening to be 0.
+    expect((d as any)._openGopFrameCount).toBe(0);
+    expect((d as any)._window).toEqual([]);
+    expect((d as any)._windowStartFrame).toBe(-1);
+    const closes = (d as any)._callWorker.mock.calls.filter(
+      (c: any[]) => c[0] === "closeGopStream",
+    );
+    expect(closes.length).toBeGreaterThan(0);
   });
 
   // Step 6 of the brief ("keep the frame cache from aliasing an evicted
@@ -1397,6 +1466,36 @@ describe("audio-only GOP prefetch (OPUS.md F6)", () => {
     // Publishing it would place stale audio on the new timeline.
     expect(ready).not.toHaveBeenCalled();
     expect(decoder.audioOnlyPreDecodes).toBe(0);
+  });
+
+  // `refreshPrefetch` is called from `showFrame` on every rendered frame
+  // (`watch.ts`, `simple-player.ts`), not once per GOP. Before the fix, the
+  // only dedup was `_audioOnlyLease`, which the `finally` in
+  // `_maybeStartAudioOnlyPreDecode` nulls out the instant a pre-decode
+  // *completes* — so the very next rendered frame relaunched the same
+  // block's decode, repeating a whole GOP's Opus decode for the rest of
+  // the GOP. `_audioOnlyCompletedBlock` must make one completed pre-decode
+  // per block final.
+  it("issues only one decodeGopAudioOnly per block across many rendered frames", async () => {
+    const decoder = opusDecoder();
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+    vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+    const call = vi
+      .spyOn(decoder, "_callWorker")
+      .mockResolvedValue({ pcm: new Uint8Array(64), sampleRate: 48_000, channels: 2 } as any);
+
+    // Simulate many rendered frames within the same GOP, each calling
+    // `refreshPrefetch()` the way `showFrame` does.
+    for (let i = 0; i < 50; i++) {
+      decoder.refreshPrefetch();
+      await flush();
+      await decoder._audioOnlyPromise;
+    }
+
+    const decodeCalls = call.mock.calls.filter((c: any[]) => c[0] === "decodeGopAudioOnly");
+    expect(decodeCalls.length).toBe(1);
+    expect(decoder.audioOnlyPreDecodes).toBe(1);
   });
 });
 

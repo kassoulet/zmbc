@@ -27,6 +27,17 @@ pub(crate) struct GopStream {
     /// Reused across batches. `batch_max x width x height x 4` — the entire
     /// point of this type is that this, not the GOP, bounds memory.
     scratch: Vec<u8>,
+    /// Set once `next_batch` returns an `Err`. A decode failure can happen
+    /// after some frames within the batch already decoded successfully —
+    /// which mutates the shared `ZmbzDecoder`'s reference-frame state —
+    /// before `?` returns early, leaving `self.cursor` /
+    /// `self.frames_remaining` (saved only after a batch fully succeeds)
+    /// stale relative to that mutated decoder. Resuming from that stale
+    /// position would replay deltas against the wrong reference frame, which
+    /// is exactly what `GopStreamDecoder::resume`'s contract forbids. Once
+    /// poisoned, every subsequent `next_batch` call fails fast instead of
+    /// attempting to resume.
+    poisoned: bool,
 }
 
 impl GopStream {
@@ -48,6 +59,7 @@ impl GopStream {
             width,
             height,
             scratch: vec![0u8; frame_size.saturating_mul(batch_max as usize)],
+            poisoned: false,
         }
     }
 
@@ -75,6 +87,14 @@ impl GopStream {
         decoder: &mut ZmbzDecoder,
         max_frames: u32,
     ) -> Result<u32, String> {
+        if self.poisoned {
+            return Err(
+                "GopStream: a previous batch failed after partially mutating the shared \
+                 decoder, leaving position and reference frame out of sync — this stream \
+                 cannot be resumed"
+                    .to_string(),
+            );
+        }
         if self.frames_remaining == 0 || max_frames == 0 {
             // `max_frames == 0` must be a true no-op: building a
             // `GopStreamDecoder` and reading `position()` without ever
@@ -110,13 +130,24 @@ impl GopStream {
 
         let mut produced = 0u32;
         while produced < want {
-            match stream.try_next().map_err(|e| e.to_string())? {
-                Some(f) => {
+            match stream.try_next() {
+                Ok(Some(f)) => {
                     let at = frame_size.saturating_mul(produced as usize);
                     self.scratch[at..at + frame_size].copy_from_slice(&f.pixels);
                     produced += 1;
                 }
-                None => break,
+                Ok(None) => break,
+                Err(e) => {
+                    // `stream` (and the `decoder` it borrows) may already be
+                    // mutated past what `self.cursor`/`self.frames_remaining`
+                    // record — frames before this one in the same batch may
+                    // have decoded successfully. Do not save `stream`'s
+                    // position: poison instead, so a later call cannot
+                    // `resume` from a position that no longer matches the
+                    // decoder's actual reference frame.
+                    self.poisoned = true;
+                    return Err(e.to_string());
+                }
             }
         }
         let (cursor, remaining) = stream.position();
@@ -285,5 +316,49 @@ mod tests {
         assert_eq!(stream.frames_remaining(), 5);
         stream.next_batch(&mut dec, 2).expect("batch");
         assert_eq!(stream.frames_remaining(), 3);
+    }
+
+    /// Reproduces the exact shape of the bug this poisoning fixes: truncate
+    /// `decompressed` to hold only the keyframe. The keyframe decode
+    /// succeeds — mutating `decoder`'s stored reference frame — and then the
+    /// very next frame in the same batch (the first delta) hits
+    /// `TruncatedFrame` because there is nothing left to read. Before the
+    /// fix, `next_batch` would return that error without saving position,
+    /// but a *later* call would still attempt `GopStreamDecoder::resume`
+    /// from the stale `cursor`/`frames_remaining` against a decoder that had
+    /// already advanced past the keyframe — decoding deltas against the
+    /// wrong reference frame instead of failing loudly. The fix must make
+    /// every subsequent call fail fast instead.
+    #[test]
+    fn a_mid_batch_decode_failure_poisons_the_stream() {
+        let (mut body, kf_len, n_minus_one, w, h, bpp) = super::test_fixture::gop_of(21);
+        body.truncate(kf_len as usize);
+
+        let mut dec = ZmbzDecoder::try_new(w, h, bpp).expect("decoder");
+        let mut stream = GopStream::new(body, kf_len, n_minus_one + 1, w, h, 8);
+
+        let err1 = stream
+            .next_batch(&mut dec, 8)
+            .expect_err("truncated delta data must surface as a decode error");
+        assert!(
+            !err1.contains("cannot be resumed"),
+            "the first failure must be the real decode error, not the poison message: {err1}"
+        );
+
+        // A second call must not attempt to resume from the inconsistent
+        // cursor/decoder pair — it must fail fast with the poison error,
+        // not silently decode garbage or produce a different, misleading
+        // error from a bogus resume.
+        let err2 = stream
+            .next_batch(&mut dec, 8)
+            .expect_err("a poisoned stream must never resume");
+        assert!(
+            err2.contains("cannot be resumed"),
+            "expected the terminal poison error on retry, got: {err2}"
+        );
+
+        // And it stays poisoned — not just for the one retry.
+        let err3 = stream.next_batch(&mut dec, 8).expect_err("still poisoned");
+        assert!(err3.contains("cannot be resumed"));
     }
 }

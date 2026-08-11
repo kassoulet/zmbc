@@ -369,13 +369,20 @@ one accumulated buffer. `Decoder` (`decoder.ts`) replaced both whole-GOP
 queues with a single bounded window: `WINDOW_FRAMES = 16` frames resident at
 once, refilled via `BATCH_FRAMES = 8`-frame `nextFrameBatch` round trips
 once the window drops to half. Residency is now **structurally** bounded by
-`WINDOW_FRAMES` × (current GOP's frame size) + one `BATCH_FRAMES`-frame
-worker response + the wasm scratch buffer inside `stream_next_batch` —
-independent of GOP length. At 800×600 that is 16 × ~1.83 MiB ≈ **29 MiB**,
-against the 466.9 MiB measured above; the `DECODED_LOOKAHEAD_MAX_BYTES`
-ceiling and its synchronous-fallback path are deleted, not raised — there is
-no second queue left to bound, so `pixel-ceiling` boundary events can no
-longer occur at all.
+`WINDOW_FRAMES` × (current GOP's frame size), plus a handful of
+`BATCH_FRAMES`-sized transients that all exist for the same batch-at-a-time
+reason: one `BATCH_FRAMES`-frame worker response in flight, the wasm scratch
+buffer inside `stream_next_batch` (also sized `BATCH_FRAMES` frames), and up
+to `BATCH_FRAMES` frames evicted from the window awaiting hand-back to the
+worker in `_recycled` — plus one more frame for `decodeFrameAt`'s single-slot
+cache copy. All of these are fixed multiples of `WINDOW_FRAMES`/`BATCH_FRAMES`,
+so the whole sum is still **independent of GOP length**: `(WINDOW_FRAMES + 3 ×
+BATCH_FRAMES + 1)` frames, or `16 + 24 + 1 = 41` frames. At 800×600 (~1.83
+MiB/frame) that is ≈ **75 MiB**, against the 466.9 MiB measured above — a
+~6.2× reduction, not the ~16× a window-only estimate (29 MiB) would suggest.
+The `DECODED_LOOKAHEAD_MAX_BYTES` ceiling and its synchronous-fallback path
+are deleted, not raised — there is no second queue left to bound, so
+`pixel-ceiling` boundary events can no longer occur at all.
 
 **TODO (human partner, browser run):** the after-figures above are
 structural claims from the code, not measurements — this environment has no
@@ -384,7 +391,7 @@ captured against. Record, from `window.__zmbcGopTrace()` and the F1
 overlay's "Decoded buf." row against that same fixture:
 - [ ] GOP-boundary stall (should be single-digit ms; `pixel-ceiling` lines
       should not appear at all)
-- [ ] decoded-residency figure (should sit near 29-30 MB, not 467 MB)
+- [ ] decoded-residency figure (should sit near 70-80 MB, not 467 MB)
 - [ ] backward-scrub-within-a-GOP latency (designed trade-off: re-opens the
       GOP and re-decodes from its keyframe — expect roughly a quarter
       second, not instant, per the design doc's estimate)
