@@ -59,20 +59,17 @@ describe("gop-trace", () => {
     });
   });
 
-  it("warns only on the predecode reasons that make a boundary synchronous", () => {
+  it("warns only on the predecode reason that makes a boundary synchronous", () => {
     withWindow(() => {
       traceGopReset();
       // Benign — the pipeline is working; must not shout.
-      traceGop({ kind: "predecode", block: 1, reason: "ready" });
       traceGop({ kind: "predecode", block: 2, reason: "in-flight" });
       traceGop({ kind: "predecode", block: 3, reason: "launched" });
       expect(warns).toEqual([]);
-      // These two mean the next boundary pays for a synchronous decode.
-      traceGop({ kind: "predecode", block: 4, reason: "pixel-ceiling" });
+      // This one means the next boundary pays for a synchronous decode.
       traceGop({ kind: "predecode", block: 5, reason: "prefetch-behind" });
-      expect(warns).toHaveLength(2);
-      expect(warns[0]).toContain("pixel-ceiling");
-      expect(warns[1]).toContain("prefetch-behind");
+      expect(warns).toHaveLength(1);
+      expect(warns[0]).toContain("prefetch-behind");
     });
   });
 
@@ -93,7 +90,7 @@ describe("gop-trace", () => {
       traceGop({ kind: "swap", block: 1 });
       traceGop({ kind: "sync-decode", block: 2, ms: 190 });
       traceGop({ kind: "audio-silent", frame: 10 });
-      traceGop({ kind: "predecode", block: 2, reason: "pixel-ceiling" });
+      traceGop({ kind: "predecode", block: 2, reason: "prefetch-behind" });
       traceGopSummary();
 
       const sum = infos.find((l) => l.includes("SUMMARY"));
@@ -104,10 +101,7 @@ describe("gop-trace", () => {
       expect(sum).toContain("1 pre-decoded swap-ins");
       expect(sum).toContain("1 synchronous decodes");
       expect(sum).toContain("1 silent GOPs");
-      expect(sum).toContain("pixel-ceiling 1×");
-      // The ceiling + sync-decode combination gets an explanatory follow-up,
-      // since that pairing IS the "stops at every GOP boundary" diagnosis.
-      expect(infos.some((l) => l.includes("lookahead ceiling"))).toBe(true);
+      expect(sum).toContain("prefetch-behind 1×");
     });
   });
 

@@ -18,16 +18,11 @@
  * ## Reading the output
  *
  * The line that matters is `boundary`: the wall-clock cost of crossing into
- * the next GOP. A healthy boundary is a few ms (the queue was pre-decoded and
- * just swapped in). Tens or hundreds of ms means the decode-ahead did not run
- * — and the `predecode` lines say why:
+ * the next GOP. A healthy boundary is a few ms. Tens or hundreds of ms means
+ * the GOP had to be opened synchronously at the boundary — and the
+ * `predecode` lines say why:
  *
- * - `ready` / `in-flight` — benign, the pipeline is working.
- * - `pixel-ceiling` — the GOP's decoded RGBA exceeds
- *   `DECODED_LOOKAHEAD_MAX_BYTES`, so pixel decode-ahead is DISABLED and every
- *   boundary is a synchronous fetch + whole-GOP decode (ROADMAP ).
- *   Expected on large frames: 640×400 × 255 frames ≈ 261 MB against a 192 MB
- *   ceiling. This is the usual answer to "why does it stop at every GOP".
+ * - `in-flight` / `launched` — benign, the pipeline is working.
  * - `prefetch-behind` — the byte prefetch has not reached the next block, so
  *   the decode could not be launched against it.
  *
@@ -43,13 +38,8 @@
 
 /** Why the pixel decode-ahead did or did not run for the next block. */
 export type PredecodeReason =
-  /** Already decoded and waiting to be swapped in — the healthy steady state. */
-  | "ready"
   /** A decode for this block is already in flight. */
   | "in-flight"
-  /** Decoded RGBA for this GOP exceeds the lookahead ceiling: pixel
-   *  decode-ahead is off and the boundary will be synchronous. */
-  | "pixel-ceiling"
   /** The byte prefetch has not reached this block yet. */
   | "prefetch-behind"
   /** A decode was launched. */
@@ -159,11 +149,11 @@ export function traceGop(entry: GopTraceEntry): void {
       return;
     }
     case "predecode": {
-      const reason = entry.reason ?? "ready";
+      const reason = entry.reason ?? "in-flight";
       _predecode.set(reason, (_predecode.get(reason) ?? 0) + 1);
-      // The two reasons that make a boundary synchronous deserve visibility;
+      // The reason that makes a boundary synchronous deserves visibility;
       // the benign ones are debug-level so the console stays readable.
-      const bad = reason === "pixel-ceiling" || reason === "prefetch-behind";
+      const bad = reason === "prefetch-behind";
       const line = `[zm-gop] predecode${at} ${reason}${detail}`;
       // eslint-disable-next-line no-console
       if (bad) console.warn(line);
@@ -265,14 +255,6 @@ export function traceGopSummary(): void {
       `${_syncDecodes} synchronous decodes · ${_silentGops} silent GOPs` +
       (reasons ? `\n         decode-ahead: ${reasons}` : ""),
   );
-  if (_syncDecodes > 0 && _predecode.get("pixel-ceiling")) {
-    // eslint-disable-next-line no-console
-    console.info(
-      "[zm-gop] The pixel decode-ahead was disabled by the lookahead ceiling " +
-        "(ROADMAP ), so each boundary paid a synchronous whole-GOP decode. " +
-        "Expected for large frames; see DECODED_LOOKAHEAD_MAX_BYTES.",
-    );
-  }
 }
 
 /** Install the `__zmbcGopTrace()` console hook. Returns a disposer. */

@@ -7,7 +7,7 @@
  *   - _fetchBlockBatch batch-fetch caching
  *   - _gopBuffer FIFO eviction (GOP_BUFFER_MAX_SIZE enforcement)
  *   - Prefetch pipeline (_ensurePrefetchPipeline fill/prune)
- *   - Background decode swap (_swapInNextQueue state transfer)
+ *   - Audio-only GOP prefetch (_maybeStartAudioOnlyPreDecode)
  *   - Seek resetStreamingState clears all buffers and queues
  *
  * These tests use synthetic mock data — no WASM, no network, no DOM.
@@ -236,32 +236,6 @@ function makeMultiGopStreamingDecoder(
   return { decoder, remote, openStreamSpy };
 }
 
-/** Synthesise a block-decoder result as returned by `_decodeBlock`.
- *  `frameCount` frames of `frameSize` bytes each. */
-function makeBlockResult(
-  frameCount: number,
-  frameSize: number = 320 * 200 * 4,
-  /** Fills every pixel byte, so two results are distinguishable by content.
-   *  Without this, a stale decode clobbering a valid one is invisible: both
-   *  produce the same frame count under the same label. */
-  fill = 0,
-) {
-  const audioLen = 0;
-  const pixelsLen = frameCount * frameSize;
-  const totalLen = 8 + audioLen + pixelsLen;
-  const allPixels = new Uint8Array(totalLen);
-  const view = new DataView(allPixels.buffer);
-  view.setUint32(0, frameCount, true);  // frame count
-  view.setUint32(4, audioLen, true);    // audio length
-  if (fill !== 0) allPixels.fill(fill, 8);
-  return {
-    allPixels,
-    lastAudio: null as Uint8Array | null,
-    lastGopWidth: 320,
-    lastGopHeight: 200,
-  };
-}
-
 // ═══════════════════════════════════════════════════════════════════════
 // _fetchBlockBatch — batch caching
 // ═══════════════════════════════════════════════════════════════════════
@@ -470,22 +444,10 @@ describe("_ensurePrefetchPipeline", () => {
     expect(inPrefetch).toBe(false);
   });
 
-  it("sets _prefetchBlockBytes to the immediately next block", () => {
-    const { decoder } = createStreamingDecoder();
-    decoder._currentBlockIndex = 10;
-
-    decoder._ensurePrefetchPipeline();
-
-    // _prefetchBlockIndex should point to the immediately next block.
-    if (decoder._prefetchQueue.length > 0) {
-      expect(decoder._prefetchBlockIndex).toBe(11);
-      expect(decoder._prefetchBlockBytes).toBeInstanceOf(Promise);
-    }
-  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// Background decode swap (_swapInNextQueue)
+// Normalised backend state (OPUS-REVIEW R2c)
 // ═══════════════════════════════════════════════════════════════════════
 
 describe("normalised backend state (OPUS-REVIEW R2c)", () => {
@@ -545,32 +507,6 @@ describe("normalised backend state (OPUS-REVIEW R2c)", () => {
 });
 
 describe("GopAudio tuple integrity (OPUS-REVIEW R2a)", () => {
-  it("swapInNextQueue moves bytes, rate, channels and start frame together", () => {
-    const { decoder } = createStreamingDecoder();
-    decoder._nextQueue = [new Uint8Array(4), new Uint8Array(4)];
-    decoder._nextQueueStartFrame = 8;
-    decoder._nextQueueAudio = {
-      bytes: new Uint8Array([1, 2, 3, 4]),
-      isPcm: true,
-      sampleRate: 48_000,
-      channels: 2,
-      startFrame: 8,
-    };
-
-    decoder._swapInNextQueue();
-
-    // The whole tuple must arrive. Before R2a this was five separate
-    // assignments, and a missed line published bytes with a stale rate or
-    // channel count — the desync class behind the OPUS.md audio gaps.
-    expect(decoder.lastAudio).toEqual(new Uint8Array([1, 2, 3, 4]));
-    expect(decoder.lastAudioPcm).toBe(true);
-    expect(decoder.lastAudioSampleRate).toBe(48_000);
-    expect(decoder.lastAudioChannels).toBe(2);
-    expect(decoder.lastAudioStartFrame).toBe(8);
-    // And the source is cleared, so a later swap cannot replay it.
-    expect(decoder._nextQueueAudio).toBeNull();
-  });
-
   it("reports a consistent all-zero view when there is no audio", () => {
     const { decoder } = createStreamingDecoder();
     decoder._lastAudio = null;
@@ -580,51 +516,6 @@ describe("GopAudio tuple integrity (OPUS-REVIEW R2a)", () => {
     expect(decoder.lastAudioChannels).toBe(0);
   });
 
-});
-
-describe("_swapInNextQueue", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it("moves pre-decoded next queue into active frame queue and resets next-queue fields", () => {
-    const { decoder } = createStreamingDecoder();
-
-    // Set up synthetic pre-decoded frames.
-    const frameSize = 320 * 200 * 4;
-    const frameCount = 8;
-    const frames: Uint8Array[] = [];
-    for (let i = 0; i < frameCount; i++) {
-      frames.push(new Uint8Array(frameSize));
-      frames[i][0] = i; // tag with frame index
-    }
-
-    decoder._nextQueue = frames;
-    decoder._nextQueueStartFrame = 16;
-    decoder._nextQueueAudio = new Uint8Array([1, 2, 3]);
-    decoder._nextQueueGopWidth = 160;
-    decoder._nextQueueGopHeight = 120;
-    decoder._cumulativeFrameCount = 8; // previous cumulative count
-
-    decoder._swapInNextQueue();
-
-    // Active queue should now be the next queue.
-    expect(decoder._window).toEqual(frames);
-    expect(decoder._windowStartFrame).toBe(16);
-    expect(decoder._lastAudio).toEqual(new Uint8Array([1, 2, 3]));
-    expect(decoder._currentGopWidth).toBe(160);
-    expect(decoder._currentGopHeight).toBe(120);
-
-    // Cumulative count should be updated.
-    expect(decoder._cumulativeFrameCount).toBe(16 + frameCount);
-
-    // Next queue fields should be reset.
-    expect(decoder._nextQueue).toEqual([]);
-    expect(decoder._nextQueueStartFrame).toBe(-1);
-    expect(decoder._nextQueueAudio).toBeNull();
-    expect(decoder._nextQueueGopWidth).toBe(0);
-    expect(decoder._nextQueueGopHeight).toBe(0);
-  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -648,20 +539,12 @@ describe("resetStreamingState (seek cleanup)", () => {
     decoder._lastAudio = new Uint8Array([1, 2, 3]);
     decoder._currentGopWidth = 160;
     decoder._currentGopHeight = 120;
-    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array(1));
-    decoder._prefetchBlockIndex = 3;
     decoder._prefetchQueue = [
       { index: 3, bytes: Promise.resolve(new Uint8Array(1)) },
       { index: 4, bytes: Promise.resolve(new Uint8Array(1)) },
     ];
     decoder._gopBuffer.set(42, new Uint8Array([42]));
     decoder._gopBufferOrder = [42];
-    decoder._backgroundDecodePromise = Promise.resolve();
-    decoder._nextQueue = [new Uint8Array(10)];
-    decoder._nextQueueStartFrame = 10;
-    decoder._nextQueueAudio = new Uint8Array([4, 5, 6]);
-    decoder._nextQueueGopWidth = 160;
-    decoder._nextQueueGopHeight = 120;
 
     decoder.resetStreamingState();
 
@@ -674,15 +557,7 @@ describe("resetStreamingState (seek cleanup)", () => {
     expect(decoder._lastAudio).toBeNull();
     expect(decoder._currentGopWidth).toBe(0);
     expect(decoder._currentGopHeight).toBe(0);
-    expect(decoder._prefetchBlockBytes).toBeNull();
-    expect(decoder._prefetchBlockIndex).toBe(-1);
     expect(decoder._prefetchQueue).toEqual([]);
-    expect(decoder._backgroundDecodePromise).toBeNull();
-    expect(decoder._nextQueue).toEqual([]);
-    expect(decoder._nextQueueStartFrame).toBe(-1);
-    expect(decoder._nextQueueAudio).toBeNull();
-    expect(decoder._nextQueueGopWidth).toBe(0);
-    expect(decoder._nextQueueGopHeight).toBe(0);
   });
 
   it("preserves the raw-byte GOP cache across a seek", async () => {
@@ -713,60 +588,6 @@ describe("resetStreamingState (seek cleanup)", () => {
 
     // Second call — should not throw.
     expect(() => decoder.resetStreamingState()).not.toThrow();
-  });
-});
-
-// ═══════════════════════════════════════════════════════════════════════
-// Frame queue helpers (frameInQueue, pushBlockFrames)
-// ═══════════════════════════════════════════════════════════════════════
-
-describe("frame queue helpers", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it("frameInQueue returns true when index is within the active queue range", () => {
-    const { decoder } = createStreamingDecoder();
-
-    decoder._window = [new Uint8Array(10), new Uint8Array(10), new Uint8Array(10)];
-    decoder._windowStartFrame = 5;
-
-    expect(decoder.frameInQueue(5)).toBe(true);
-    expect(decoder.frameInQueue(6)).toBe(true);
-    expect(decoder.frameInQueue(7)).toBe(true);
-    expect(decoder.frameInQueue(4)).toBe(false);
-    expect(decoder.frameInQueue(8)).toBe(false);
-  });
-
-  it("frameInQueue returns false for empty queue", () => {
-    const { decoder } = createStreamingDecoder();
-    decoder._window = [];
-    decoder._windowStartFrame = -1;
-
-    expect(decoder.frameInQueue(0)).toBe(false);
-    expect(decoder.frameInQueue(1)).toBe(false);
-  });
-
-  it("pushBlockFrames updates _windowStartFrame and _window", () => {
-    const { decoder } = createStreamingDecoder();
-
-    decoder._cumulativeFrameCount = 0;
-    const result = makeBlockResult(8, 100);
-
-    decoder.pushBlockFrames(result.allPixels, null, 320, 200);
-
-    expect(decoder._windowStartFrame).toBe(0);
-    expect(decoder._window.length).toBe(8);
-    expect(decoder._lastAudio).toBeNull();
-  });
-
-  it("pushBlockFrames throws on zero-frame block", () => {
-    const { decoder } = createStreamingDecoder();
-    const result = makeBlockResult(0, 100);
-
-    expect(() => decoder.pushBlockFrames(result.allPixels)).toThrow(
-      /zero frames/,
-    );
   });
 });
 
@@ -1309,7 +1130,7 @@ describe("prefetch accounting", () => {
     await Promise.allSettled(decoder._prefetchQueue.map((p: any) => p.bytes));
   }
 
-  it("records bandwidth for blocks consumed by the background-decode path", async () => {
+  it("records bandwidth for blocks consumed straight from the prefetch pipeline", async () => {
     const { decoder } = createStreamingDecoder();
     decoder._currentBlockIndex = 5;
 
@@ -1317,10 +1138,10 @@ describe("prefetch accounting", () => {
     await settlePrefetch(decoder);
 
     // Regression: `_recordFetch` used to live only in `_getBlockBytes`, but
-    // steady-state playback consumes prefetched blocks via
-    // `_decodeNextBlockInBackground` → `_swapInNextQueue`, which never enters
-    // `_getBlockBytes`. Those bytes went uncounted, so bandwidthEstimate read
-    // ~0 exactly when playback was healthy.
+    // steady-state playback consumes prefetched blocks without ever entering
+    // `_getBlockBytes` (the old whole-GOP decode-ahead awaited the prefetch
+    // promise directly). Those bytes went uncounted, so bandwidthEstimate
+    // read ~0 exactly when playback was healthy.
     expect(decoder._fetchTimestamps.length).toBeGreaterThan(0);
     expect(decoder.bandwidthEstimate).toBeGreaterThan(0);
   });
@@ -1358,55 +1179,6 @@ describe("prefetch accounting", () => {
     expect(decoder._gopBuffer.has(6)).toBe(true);
   });
 
-  it("advances the next-block pointer when the block is resident but not queued", async () => {
-    const { decoder, remote } = createStreamingDecoder();
-
-    // Reproduce the post-seek shape: a seek clears `_prefetchQueue` but now
-    // retains `_gopBuffer`, so upcoming blocks are resident yet unqueued.
-    // (`_fetchBlockBatch` leaves the same shape — it caches a whole batch
-    // without creating any queue entries.)
-    decoder._storeBlock(7, new Uint8Array([7]));
-    decoder._storeBlock(8, new Uint8Array([8]));
-    decoder._prefetchQueue = [];
-    decoder._currentBlockIndex = 6;
-    decoder._prefetchBlockIndex = 6; // stale: block 6 has already been played
-    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
-
-    decoder._ensurePrefetchPipeline();
-
-    // Regression: the fill loop used to skip resident blocks outright, leaving
-    // _prefetchBlockIndex pointing at already-played block 6 — which
-    // _decodeNextBlockInBackground would decode and mislabel as the upcoming
-    // GOP, serving wrong frames.
-    expect(decoder._prefetchBlockIndex).toBe(7);
-    const pointed = await decoder._prefetchBlockBytes;
-    expect(pointed[0]).toBe(7);
-
-    // And it reused the cached bytes rather than re-fetching them.
-    expect(remote.fetchFrameBlock).not.toHaveBeenCalledWith(7);
-  });
-
-  it("does not launch a background decode when the prefetch pointer is stale", async () => {
-    const { decoder } = createStreamingDecoder();
-    decoder._currentBlockIndex = 6;
-    decoder._cumulativeFrameCount = 8;
-
-    // Point the pipeline at a stale (already-played) block. Launching here
-    // would decode block 6's bytes and label them as block 7 — the "second GOP
-    // plays in a loop" defect. The launch site refuses instead.
-    decoder._prefetchBlockIndex = 6;
-    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
-    const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
-
-    decoder._maybeStartBackgroundDecode();
-    await flush();
-
-    expect(decodeSpy).not.toHaveBeenCalled();
-    expect(decoder._backgroundDecodeLease).toBeNull();
-    expect(decoder._nextQueue).toEqual([]);
-    expect(decoder._nextQueueStartFrame).toBe(-1);
-  });
-
   it("does not re-request a block already resident in the byte cache", async () => {
     const { decoder, remote } = createStreamingDecoder();
     decoder._currentBlockIndex = 5;
@@ -1423,348 +1195,12 @@ describe("prefetch accounting", () => {
   });
 });
 
-// ═══════════════════════════════════════════════════════════════════════
-// Background-decode fence race — the "second GOP plays in a loop" bug
-// ═══════════════════════════════════════════════════════════════════════
-//
-// `_decodeNextBlockInBackground` checks the fence (`targetIdx ===
-// _currentBlockIndex + 1`) BEFORE its awaits, but labels its result with
-// `_cumulativeFrameCount` AFTER them. If the sync path (`decodeFrameStreaming`)
-// advances past the block while the fetch/decode is in flight, the decoded
-// pixels get labeled with the NEXT block's start frame. The swap path then
-// serves the already-played GOP's pixels as the upcoming GOP — the video
-// appears to replay the second GOP in a loop.
-
-describe("_decodeNextBlockInBackground fence race (GOP loop)", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it("does not even decode when the sync path advanced before the fetch resolved", async () => {
-    const { decoder } = createStreamingDecoder();
-
-    // Playback is at block 5; its 8 frames are queued (cumulative = 8).
-    decoder._currentBlockIndex = 5;
-    decoder._cumulativeFrameCount = 8;
-    decoder._prefetchBlockIndex = 6;
-    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
-    const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
-
-    const bgPromise = decoder._decodeNextBlockInBackground(
-      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
-    );
-
-    // The sync path catches up while the fetch is still pending.
-    decoder._currentBlockIndex = 6;
-    decoder._cumulativeFrameCount = 16;
-
-    await bgPromise;
-
-    // The post-fetch fence must short-circuit before decoding anything.
-    expect(decodeSpy).not.toHaveBeenCalled();
-    expect(decoder._nextQueue).toEqual([]);
-    expect(decoder._nextQueueStartFrame).toBe(-1);
-  });
-
-  it("discards a decode that completes after the sync path advanced past its block", async () => {
-    const { decoder } = createStreamingDecoder();
-
-    decoder._currentBlockIndex = 5;
-    decoder._cumulativeFrameCount = 8;
-    decoder._prefetchBlockIndex = 6;
-    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
-
-    // The decode itself hangs until we release it.
-    let resolveDecode!: (v: unknown) => void;
-    const pendingDecode = new Promise((res) => {
-      resolveDecode = res;
-    });
-    const decodeSpy = vi.spyOn(decoder, "_decodeBlock").mockReturnValue(
-      pendingDecode as any,
-    );
-
-    const bgPromise = decoder._decodeNextBlockInBackground(
-      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
-    );
-
-    // Flush microtasks: the fetch resolves, the post-fetch fence passes
-    // (block 6 is still the immediate next), and the decode starts — hanging
-    // on pendingDecode while playback is mid-block-5. (One flush is enough:
-    // the bg decode's resume job is queued before this test's `await`, and
-    // microtasks run FIFO, so the decode is guaranteed to be in-flight now.)
-    await Promise.resolve();
-    expect(decodeSpy).toHaveBeenCalledTimes(1);
-
-    // The sync path catches up DURING the decode: block 6 is fetched+
-    // decoded synchronously, advancing the current block AND cumulative count.
-    decoder._currentBlockIndex = 6;
-    decoder._cumulativeFrameCount = 16;
-
-    // Only NOW does the slow background decode for block 6 complete.
-    resolveDecode(makeBlockResult(8));
-    await bgPromise;
-
-    // The stale result must NOT be installed: labeling block 6's pixels with
-    // the now-advanced `_cumulativeFrameCount` (16) would make the swap path
-    // replay block 6 as if it were block 7 — the GOP-loop symptom.
-    expect(decoder._nextQueue).toEqual([]);
-    expect(decoder._nextQueueStartFrame).toBe(-1);
-    expect(decoder._nextQueueAudio).toBeNull();
-  });
-
-  it("still installs the background decode when the sync path has NOT advanced", async () => {
-    const { decoder } = createStreamingDecoder();
-
-    decoder._currentBlockIndex = 5;
-    decoder._cumulativeFrameCount = 8;
-    decoder._prefetchBlockIndex = 6;
-    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
-
-    vi.spyOn(decoder, "_decodeBlock").mockReturnValue(
-      Promise.resolve(makeBlockResult(8)) as any,
-    );
-
-    await decoder._decodeNextBlockInBackground(
-      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
-    );
-
-    // Sync path untouched — the result is valid and must be installed,
-    // labeled with the current cumulative count (the start of block 6).
-    expect(decoder._nextQueue.length).toBe(8);
-    expect(decoder._nextQueueStartFrame).toBe(8);
-  });
-
-  it("discards a stale older decode instead of clobbering a newer valid one", async () => {
-    const { decoder } = createStreamingDecoder();
-
-    decoder._currentBlockIndex = 5;
-    decoder._cumulativeFrameCount = 8;
-    decoder._prefetchBlockIndex = 6;
-    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
-
-    // Older decode (block 6) hangs...
-    let resolveOld!: (v: unknown) => void;
-    const oldPending = new Promise((res) => {
-      resolveOld = res;
-    });
-    const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
-    decodeSpy.mockReturnValueOnce(oldPending as any);
-    // Block 6's pixels are 0xAA, block 7's are 0xBB, so the assertions below
-    // can tell which decode's data ended up installed.
-
-    const oldBg = decoder._decodeNextBlockInBackground(
-      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
-    );
-    // Flush: the old decode passes the post-fetch fence and starts decoding
-    // (see the sibling test for why one microtask flush is deterministic).
-    await Promise.resolve();
-    expect(decodeSpy).toHaveBeenCalledTimes(1);
-
-    // Sync path advances; the pipeline re-points at block 7 and a NEWER
-    // background decode launches and completes.
-    decoder._currentBlockIndex = 6;
-    decoder._cumulativeFrameCount = 16;
-    decoder._prefetchBlockIndex = 7;
-    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([7]));
-    decodeSpy.mockReturnValueOnce(
-      Promise.resolve(makeBlockResult(8, 320 * 200 * 4, 0xbb)) as any,
-    );
-    await decoder._decodeNextBlockInBackground(
-      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
-    );
-
-    // Newer result is correctly installed, labeled at frame 16.
-    expect(decoder._nextQueue.length).toBe(8);
-    expect(decoder._nextQueueStartFrame).toBe(16);
-    expect(decoder._nextQueue[0][0]).toBe(0xbb);
-
-    // The stale older decode finally completes — it must not clobber the
-    // newer queue with block-6 pixels labeled as frame 16.
-    resolveOld(makeBlockResult(8, 320 * 200 * 4, 0xaa));
-    await oldBg;
-
-    expect(decoder._nextQueue.length).toBe(8);
-    expect(decoder._nextQueueStartFrame).toBe(16);
-    // The decisive assertion: still block 7's pixels, not block 6's. Frame
-    // count and label alone cannot distinguish these, so without checking
-    // content this test passed even when the stale decode won.
-    expect(decoder._nextQueue[0][0]).toBe(0xbb);
-  });
-});
-
-// ═══════════════════════════════════════════════════════════════════════
-// Background-decode deduplication — the root cause of the GOP loop
-// ═══════════════════════════════════════════════════════════════════════
-//
-// `watch.ts::showFrame` calls `refreshPrefetch()` on EVERY rendered frame,
-// and `_ensurePrefetchPipeline` used to end with an unconditional
-// `_decodeNextBlockInBackground()`. The decode worker is single-threaded and
-// `decode_frame_block` is synchronous inside it, so at the default 500-frame
-// GOP one GOP of playback posted ~500 full-GOP decode jobs for the SAME block
-// into a queue that drains a few per second. The worker fell permanently
-// behind, every job allocated a whole GOP of RGBA (128 MB at 320×200), and
-// stale results kept landing — which is what made the second GOP replay.
-
-/** Flush all pending microtasks (and the macrotask queue). The prefetch fill
- *  wraps `fetchFrameBlock` in a `.then`, so the background decode needs more
- *  than a single microtask tick to reach its `_decodeBlock` call. */
+/** Flush all pending microtasks (and the macrotask queue) — lets promise
+ *  chains such as the audio-only prefetch's fetch-then-decode settle before
+ *  assertions run. */
 function flush(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
-
-describe("background-decode deduplication", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it("launches only one decode when refreshPrefetch is called once per frame", async () => {
-    const { decoder } = createStreamingDecoder();
-
-    // Playback sits inside block 0; its 8 frames are queued.
-    decoder._currentBlockIndex = 0;
-    decoder._cumulativeFrameCount = 8;
-
-    // The decode never settles, so every call sees an in-flight decode.
-    const decodeSpy = vi
-      .spyOn(decoder, "_decodeBlock")
-      .mockReturnValue(new Promise(() => {}) as any);
-
-    // One `refreshPrefetch()` per rendered frame, as watch.ts does.
-    for (let i = 0; i < 50; i++) decoder.refreshPrefetch();
-    await flush();
-
-    expect(decodeSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not relaunch a decode when _nextQueue already holds the next block", async () => {
-    const { decoder } = createStreamingDecoder();
-
-    decoder._currentBlockIndex = 0;
-    decoder._cumulativeFrameCount = 8;
-    // Block 1 is already decoded and waiting to be swapped in.
-    decoder._nextQueue = [new Uint8Array(4), new Uint8Array(4)];
-    decoder._nextQueueStartFrame = 8;
-
-    const decodeSpy = vi
-      .spyOn(decoder, "_decodeBlock")
-      .mockReturnValue(new Promise(() => {}) as any);
-
-    decoder.refreshPrefetch();
-    await flush();
-
-    expect(decodeSpy).not.toHaveBeenCalled();
-  });
-
-  it("launches a new decode once the current block advances", async () => {
-    const { decoder } = createStreamingDecoder();
-
-    decoder._currentBlockIndex = 0;
-    decoder._cumulativeFrameCount = 8;
-
-    const decodeSpy = vi
-      .spyOn(decoder, "_decodeBlock")
-      .mockReturnValue(new Promise(() => {}) as any);
-
-    decoder.refreshPrefetch();
-    await flush();
-    expect(decodeSpy).toHaveBeenCalledTimes(1);
-
-    // The sync path advances to block 1 — block 2 is now the one to pre-decode.
-    decoder._currentBlockIndex = 1;
-    decoder._cumulativeFrameCount = 16;
-    decoder.refreshPrefetch();
-    await flush();
-
-    expect(decodeSpy).toHaveBeenCalledTimes(2);
-  });
-
-  it("retries after a failed decode instead of wedging the pipeline", async () => {
-    const { decoder } = createStreamingDecoder();
-
-    decoder._currentBlockIndex = 0;
-    decoder._cumulativeFrameCount = 8;
-
-    const decodeSpy = vi.spyOn(decoder, "_decodeBlock");
-    decodeSpy.mockRejectedValueOnce(new Error("worker died"));
-    decodeSpy.mockReturnValue(new Promise(() => {}) as any);
-
-    decoder.refreshPrefetch();
-    await flush();
-    expect(decodeSpy).toHaveBeenCalledTimes(1);
-
-    // The in-flight marker must have been released by the failure.
-    decoder.refreshPrefetch();
-    await flush();
-
-    expect(decodeSpy).toHaveBeenCalledTimes(2);
-  });
-
-  it("does not let a stale failing decode clear state seeded after it started", async () => {
-    const { decoder } = createStreamingDecoder();
-
-    decoder._currentBlockIndex = 5;
-    decoder._cumulativeFrameCount = 8;
-    decoder._prefetchBlockIndex = 6;
-    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
-
-    // The block-6 decode hangs until we reject it.
-    let rejectOld!: (e: unknown) => void;
-    const oldPending = new Promise((_res, rej) => {
-      rejectOld = rej;
-    });
-    vi.spyOn(decoder, "_decodeBlock").mockReturnValueOnce(oldPending as any);
-
-    const oldBg = decoder._decodeNextBlockInBackground(
-      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
-    );
-    await Promise.resolve();
-
-    // The sync path advances past block 6 and the pipeline re-points at
-    // block 7, whose decode has already landed.
-    decoder._currentBlockIndex = 6;
-    decoder._cumulativeFrameCount = 16;
-    decoder._prefetchBlockIndex = 7;
-    decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([7]));
-    decoder._nextQueue = [new Uint8Array(4), new Uint8Array(4)];
-    decoder._nextQueueStartFrame = 16;
-
-    // The stale block-6 decode now fails. Its cleanup must not touch state
-    // that belongs to block 7 — otherwise the seek/advance path is forced
-    // into a redundant synchronous fetch + decode.
-    rejectOld(new Error("worker died"));
-    await oldBg;
-
-    expect(decoder._nextQueue.length).toBe(2);
-    expect(decoder._nextQueueStartFrame).toBe(16);
-    expect(decoder._prefetchBlockIndex).toBe(7);
-    expect(decoder._prefetchBlockBytes).not.toBeNull();
-  });
-
-  it("clears the in-flight marker on resetStreamingState", async () => {
-    const { decoder } = createStreamingDecoder();
-
-    decoder._currentBlockIndex = 0;
-    decoder._cumulativeFrameCount = 8;
-
-    const decodeSpy = vi
-      .spyOn(decoder, "_decodeBlock")
-      .mockReturnValue(new Promise(() => {}) as any);
-
-    decoder.refreshPrefetch();
-    await flush();
-    expect(decodeSpy).toHaveBeenCalledTimes(1);
-
-    // A seek resets streaming state; the pipeline must be able to restart
-    // even though the pre-seek decode is still in flight.
-    decoder.resetStreamingState();
-    decoder._currentBlockIndex = 0;
-    decoder._cumulativeFrameCount = 8;
-    decoder.refreshPrefetch();
-    await flush();
-
-    expect(decodeSpy).toHaveBeenCalledTimes(2);
-  });
-});
 
 // ═══════════════════════════════════════════════════════════════════════
 // Sequential playback across GOP boundaries — the reported symptom
@@ -1832,261 +1268,109 @@ describe("sequential playback across GOP boundaries", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
-// Decoded-GOP memory (ROADMAP )
+// decodedQueueBytes — decoded RGBA resident in the bounded window
 // ═══════════════════════════════════════════════════════════════════════
 //
-// `decode_frame_block` returns a whole GOP of RGBA, and the player holds two
-// such queues (`_window` + `_nextQueue`). At the default 500-frame GOP
-// that is ~128 MB per queue at 320×200 and ~614 MB at 640×480. Two bounded
-// measures short of 's cross-language redesign: don't copy the payload
-// a second time, and refuse the decode-ahead queue when a GOP is too large.
+// Used to also count a second, whole-GOP decode-ahead queue (`_nextQueue`);
+// Task 7 deleted that queue, so this now reports `_window` alone.
 
-describe("decoded-GOP memory", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+describe("decodedQueueBytes", () => {
+  it("is 0 with no frames queued", () => {
+    const { decoder } = createStreamingDecoder();
+    expect(decoder.decodedQueueBytes).toBe(0);
   });
 
-  describe("decodedQueueBytes", () => {
-    it("is 0 with no frames queued", () => {
-      const { decoder } = createStreamingDecoder();
-      expect(decoder.decodedQueueBytes).toBe(0);
-    });
-
-    it("counts both the active and the decode-ahead queue", () => {
-      const { decoder } = createStreamingDecoder();
-      decoder._window = [new Uint8Array(100), new Uint8Array(100)];
-      decoder._nextQueue = [new Uint8Array(50)];
-      expect(decoder.decodedQueueBytes).toBe(250);
-    });
+  it("counts the active window queue", () => {
+    const { decoder } = createStreamingDecoder();
+    decoder._window = [new Uint8Array(100), new Uint8Array(100)];
+    expect(decoder.decodedQueueBytes).toBe(200);
   });
+});
 
-  describe("background-decode counters", () => {
-    it("reports one launch and the rest skipped across a GOP of frames", async () => {
-      const { decoder } = createStreamingDecoder();
-      decoder._currentBlockIndex = 0;
-      decoder._cumulativeFrameCount = 8;
-      vi.spyOn(decoder, "_decodeBlock").mockReturnValue(new Promise(() => {}) as any);
+// ═══════════════════════════════════════════════════════════════════════
+// Audio-only GOP prefetch (OPUS.md F6)
+// ═══════════════════════════════════════════════════════════════════════
+//
+// `_maybeStartAudioOnlyPreDecode` used to be reached only through the
+// whole-GOP decode-ahead's pixel-ceiling branch; Task 7 deleted that
+// machinery and calls it directly, once per GOP, from
+// `_ensurePrefetchPipeline` — so it now runs unconditionally rather than
+// only when a GOP was too large to double-buffer.
 
-      for (let i = 0; i < 50; i++) decoder.refreshPrefetch();
-      await flush();
+describe("audio-only GOP prefetch (OPUS.md F6)", () => {
+  /** Streaming decoder with an Opus header and a stub worker RPC. */
+  function opusDecoder() {
+    const { decoder } = createStreamingDecoder();
+    decoder._header.audio_codec = 0x03; // Opus
+    decoder._header.audio_channels = 2;
+    decoder._header.audio_sample_rate = 48_000;
+    decoder._worker = {} as any; // presence is all `_maybeStartAudioOnlyPreDecode` checks
+    return decoder;
+  }
 
-      // Diagnostic for the GOP-loop class of bug: on the unfixed code the
-      // launch count climbed once per rendered frame.
-      expect(decoder.backgroundDecodesLaunched).toBe(1);
-      expect(decoder.backgroundDecodesSkipped).toBe(49);
-    });
-  });
+  it("prefetches the next GOP's audio ahead of the boundary", async () => {
+    const decoder = opusDecoder();
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+    vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+    const pcm = new Uint8Array(64);
+    const call = vi
+      .spyOn(decoder, "_callWorker")
+      .mockResolvedValue({ pcm, sampleRate: 48_000, channels: 2 } as any);
+    const ready = vi.fn();
+    decoder.setAudioReadyCallback(ready);
 
-  // ── OPUS.md F6: audio prefetch survives the pixel ceiling ───────────
-  describe("audio-only pre-decode above the decoded-pixel ceiling", () => {
-    /** Streaming decoder with an Opus header and a stub worker RPC. */
-    function opusDecoder() {
-      const { decoder } = createStreamingDecoder();
-      decoder._header.audio_codec = 0x03; // Opus
-      decoder._header.audio_channels = 2;
-      decoder._header.audio_sample_rate = 48_000;
-      decoder._worker = {} as any; // presence is all `_maybeStartAudioOnlyPreDecode` checks
-      return decoder;
-    }
+    decoder.refreshPrefetch();
+    await flush();
+    await decoder._audioOnlyPromise;
 
-    it("prefetches audio when the pixel ceiling has disabled the full decode", async () => {
-      const decoder = opusDecoder();
-      decoder._currentBlockIndex = 0;
-      decoder._cumulativeFrameCount = 8;
-      // Over the 192 MB RGBA ceiling → the full pre-decode is skipped.
-      decoder._currentGopDecodedBytes = 600 * 1024 * 1024;
-      vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
-      const pcm = new Uint8Array(64);
-      const call = vi
-        .spyOn(decoder, "_callWorker")
-        .mockResolvedValue({ pcm, sampleRate: 48_000, channels: 2 } as any);
-      const ready = vi.fn();
-      decoder.setAudioReadyCallback(ready);
-
-      decoder.refreshPrefetch();
-      await flush();
-      await decoder._audioOnlyPromise;
-
-      // The full decode was still skipped...
-      expect(decoder.backgroundDecodesLaunched).toBe(0);
-      expect(decoder.backgroundDecodesSkipped).toBeGreaterThan(0);
-      // ...but the audio arrived anyway.
-      expect(call).toHaveBeenCalledWith(
-        "decodeGopAudioOnly",
-        expect.objectContaining({ gopStartFrame: expect.any(Number) }),
-        expect.any(Array),
-      );
-      expect(decoder.audioOnlyPreDecodes).toBe(1);
-      expect(ready).toHaveBeenCalledTimes(1);
-      expect(ready.mock.calls[0][0]).toMatchObject({
-        sampleRate: 48_000,
-        channels: 2,
-        startFrame: expect.any(Number),
-      });
-    });
-
-    it("does not run when the full pre-decode is available", async () => {
-      const decoder = opusDecoder();
-      decoder._currentBlockIndex = 0;
-      decoder._cumulativeFrameCount = 8;
-      decoder._currentGopDecodedBytes = 1024; // well under the ceiling
-      const call = vi.spyOn(decoder, "_callWorker").mockResolvedValue({} as any);
-      vi.spyOn(decoder, "_decodeBlock").mockReturnValue(new Promise(() => {}) as any);
-
-      decoder.refreshPrefetch();
-      await flush();
-
-      expect(decoder.backgroundDecodesLaunched).toBe(1);
-      expect(call).not.toHaveBeenCalled();
-    });
-
-    it("skips files with no audio track", async () => {
-      const decoder = opusDecoder();
-      decoder._header.audio_codec = 0x00;
-      decoder._currentBlockIndex = 0;
-      decoder._cumulativeFrameCount = 8;
-      decoder._currentGopDecodedBytes = 600 * 1024 * 1024;
-      const call = vi.spyOn(decoder, "_callWorker").mockResolvedValue({} as any);
-
-      decoder.refreshPrefetch();
-      await flush();
-
-      expect(call).not.toHaveBeenCalled();
-    });
-
-    it("discards a result whose generation was superseded by a seek", async () => {
-      const decoder = opusDecoder();
-      decoder._currentBlockIndex = 0;
-      decoder._cumulativeFrameCount = 8;
-      decoder._currentGopDecodedBytes = 600 * 1024 * 1024;
-      vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
-      vi.spyOn(decoder, "_callWorker").mockImplementation(async () => {
-        // A seek lands while the decode is in flight.
-        decoder._audioGeneration++;
-        return { pcm: new Uint8Array(64), sampleRate: 48_000, channels: 2 } as any;
-      });
-      const ready = vi.fn();
-      decoder.setAudioReadyCallback(ready);
-
-      decoder.refreshPrefetch();
-      await flush();
-      await decoder._audioOnlyPromise;
-
-      // Publishing it would place stale audio on the new timeline.
-      expect(ready).not.toHaveBeenCalled();
-      expect(decoder.audioOnlyPreDecodes).toBe(0);
-    });
-  });
-
-  describe("payload retention", () => {
-    it("pushBlockFrames does not copy the pixel payload", () => {
-      const { decoder } = createStreamingDecoder();
-      const result = makeBlockResult(4, 16);
-
-      decoder.pushBlockFrames(result.allPixels, null, 320, 200);
-
-      // Frames must be views into the decoded block, not fresh copies —
-      // copying doubles peak memory for a whole GOP of RGBA.
-      expect(decoder._window).toHaveLength(4);
-      for (const frame of decoder._window) {
-        expect(frame.buffer).toBe(result.allPixels.buffer);
-      }
-    });
-
-    it("the background decode does not copy the pixel payload", async () => {
-      const { decoder } = createStreamingDecoder();
-      decoder._currentBlockIndex = 5;
-      decoder._cumulativeFrameCount = 8;
-      decoder._prefetchBlockIndex = 6;
-      decoder._prefetchBlockBytes = Promise.resolve(new Uint8Array([6]));
-
-      const result = makeBlockResult(4, 16);
-      vi.spyOn(decoder, "_decodeBlock").mockResolvedValue(result as any);
-
-      await decoder._decodeNextBlockInBackground(
-      decoder._beginPreDecode(decoder._prefetchBlockIndex, decoder._prefetchBlockBytes!),
+    expect(call).toHaveBeenCalledWith(
+      "decodeGopAudioOnly",
+      expect.objectContaining({ gopStartFrame: expect.any(Number) }),
+      expect.any(Array),
     );
-
-      expect(decoder._nextQueue).toHaveLength(4);
-      for (const frame of decoder._nextQueue) {
-        expect(frame.buffer).toBe(result.allPixels.buffer);
-      }
-    });
-
-    it("keeps frame pixels intact when read back out of the queue", () => {
-      const { decoder } = createStreamingDecoder();
-      const frameSize = 4;
-      const result = makeBlockResult(3, frameSize);
-      // Tag each frame so a mis-sliced view is visible.
-      const payload = result.allPixels.subarray(8);
-      for (let i = 0; i < 3; i++) payload[i * frameSize] = 0xa0 + i;
-
-      decoder.pushBlockFrames(result.allPixels, null, 320, 200);
-
-      expect(decoder._window[0][0]).toBe(0xa0);
-      expect(decoder._window[1][0]).toBe(0xa1);
-      expect(decoder._window[2][0]).toBe(0xa2);
-      expect(decoder._window[0]).toHaveLength(frameSize);
+    expect(decoder.audioOnlyPreDecodes).toBe(1);
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(ready.mock.calls[0][0]).toMatchObject({
+      sampleRate: 48_000,
+      channels: 2,
+      startFrame: expect.any(Number),
     });
   });
 
-  describe("decode-ahead ceiling", () => {
-    it("skips the decode-ahead queue when a GOP exceeds the byte ceiling", async () => {
-      const { decoder } = createStreamingDecoder();
-      decoder._currentBlockIndex = 0;
-      decoder._cumulativeFrameCount = 8;
-      // A GOP whose decoded size is over the ceiling: holding two of these
-      // is what makes a 640×480/500-frame file unplayable in a tab.
-      decoder._currentGopDecodedBytes = Decoder.DECODED_LOOKAHEAD_MAX_BYTES + 1;
+  it("skips files with no audio track", async () => {
+    const decoder = opusDecoder();
+    decoder._header.audio_codec = 0x00;
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+    const call = vi.spyOn(decoder, "_callWorker").mockResolvedValue({} as any);
 
-      const decodeSpy = vi
-        .spyOn(decoder, "_decodeBlock")
-        .mockReturnValue(new Promise(() => {}) as any);
+    decoder.refreshPrefetch();
+    await flush();
 
-      decoder.refreshPrefetch();
-      await flush();
+    expect(call).not.toHaveBeenCalled();
+  });
 
-      expect(decodeSpy).not.toHaveBeenCalled();
+  it("discards a result whose generation was superseded by a seek", async () => {
+    const decoder = opusDecoder();
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+    vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+    vi.spyOn(decoder, "_callWorker").mockImplementation(async () => {
+      // A seek lands while the decode is in flight.
+      decoder._audioGeneration++;
+      return { pcm: new Uint8Array(64), sampleRate: 48_000, channels: 2 } as any;
     });
+    const ready = vi.fn();
+    decoder.setAudioReadyCallback(ready);
 
-    it("still pre-decodes a GOP within the ceiling", async () => {
-      const { decoder } = createStreamingDecoder();
-      decoder._currentBlockIndex = 0;
-      decoder._cumulativeFrameCount = 8;
-      decoder._currentGopDecodedBytes = 1024;
+    decoder.refreshPrefetch();
+    await flush();
+    await decoder._audioOnlyPromise;
 
-      const decodeSpy = vi
-        .spyOn(decoder, "_decodeBlock")
-        .mockReturnValue(new Promise(() => {}) as any);
-
-      decoder.refreshPrefetch();
-      await flush();
-
-      expect(decodeSpy).toHaveBeenCalledTimes(1);
-    });
-
-    it("records the decoded size of the current GOP", () => {
-      const { decoder } = createStreamingDecoder();
-      const result = makeBlockResult(4, 16);
-
-      decoder.pushBlockFrames(result.allPixels, null, 320, 200);
-
-      expect(decoder._currentGopDecodedBytes).toBe(4 * 16);
-    });
-
-    it("still fetches ahead when the decode-ahead queue is suppressed", async () => {
-      const { decoder, remote } = createStreamingDecoder();
-      decoder._currentBlockIndex = 0;
-      decoder._cumulativeFrameCount = 8;
-      decoder._currentGopDecodedBytes = Decoder.DECODED_LOOKAHEAD_MAX_BYTES + 1;
-
-      decoder.refreshPrefetch();
-      await flush();
-
-      // The byte cache must keep working — only the decode is skipped, so
-      // the sync path at the GOP boundary still hits warm bytes.
-      expect(remote.fetchFrameBlock).toHaveBeenCalled();
-    });
+    // Publishing it would place stale audio on the new timeline.
+    expect(ready).not.toHaveBeenCalled();
+    expect(decoder.audioOnlyPreDecodes).toBe(0);
   });
 });
 

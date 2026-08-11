@@ -235,7 +235,7 @@ ${row("Crossed", `${g.boundaries}`)}${row(
                 "Decode-ahead",
                 g.reasons
                   .map(([r, n]) =>
-                    r === "pixel-ceiling" || r === "prefetch-behind"
+                    r === "prefetch-behind"
                       ? warn(`${r} ${n}\u00d7`)
                       : `${r} ${n}\u00d7`,
                   )
