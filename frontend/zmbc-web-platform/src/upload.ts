@@ -1192,10 +1192,11 @@ async function doTranscode(): Promise<void> {
           console.log(`[upload] [${t()}s] First progress message received from worker: ${Math.round(msg.progress * 100)}%`);
         }
         progressFill.classList.remove("progress-indeterminate");
-        // Floor the first ticks to mitigate the jump from the indeterminate
-        // pulse (which animates ~10–60%) down to the very early probe-phase
-        // ticks (1–5%). The CSS width transition smooths the remaining
-        // shrink — purely cosmetic.
+        // The encoder fires an immediate pre-work tick (cb(0.01) → 1%) before
+        // any encoding, so the bar leaves 0% instantly; the indeterminate
+        // pulse (which animates ~10–60%) then shrinks to that 1% — the CSS
+        // width transition smooths the jump. Subsequent ticks are per sealed
+        // GOP. Clamp at 0 defensively.
         const pct = Math.max(0, Math.round(msg.progress * 100));
         state.encodeProgress = msg.progress;
         progressFill.style.width = `${pct}%`;

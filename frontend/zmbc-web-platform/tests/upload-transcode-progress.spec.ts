@@ -6,19 +6,23 @@
  * BEFORE the first GOP — so the progress bar sat frozen for minutes on
  * large captures (the-wild-bunch.avi: 194 s to the first tick).
  *
- * `encoder.rs` now reports progress during the probe phase (initial tick at
- * ~1%, throttled probe ticks, park at 42%, then per-GOP ticks to 100%).
- * The `#/upload` route consumes that via `encode-worker.ts` (shared with
- * `#/encode`) and floors the displayed percentage at 5% (`upload.ts`) to
- * soften the jump from the indeterminate pulse.
+ * The probe pass was then removed entirely (`63a2be8`: per-GOP integer-zoom
+ * detection from ALL frames), and with it the frozen-bar risk: `encoder.rs`
+ * now fires an immediate initial tick (`cb(0.01)`) before any work, then one
+ * tick per GOP sealing, spanning the whole bar (`cb(gop_idx / total_gops)`
+ * ending at exactly 1.0). The `#/upload` route consumes that via
+ * `encode-worker.ts` (shared with `#/encode`).
  *
- * This spec drives a 320-frame synthetic AVI through the real `#/upload`
- * transcode flow (drop → probe → Transcode → worker) and asserts the
- * progress contract on the upload progress UI:   *   - the first displayed tick is small (≤10%) — proving probe-phase
-     *     reporting (the pre-fix behavior showed the first GOP's 50% as the
-     *     very first tick)
+ * This spec drives a 2048-frame synthetic AVI (8 GOPs at the default
+ * 256-frame GOP size) through the real `#/upload` transcode flow
+ * (drop → probe → Transcode → worker) and asserts the progress contract on
+ * the upload progress UI:
+ *   - the first displayed tick is small (≤10%) — proving the immediate
+ *     pre-work tick (the pre-fix behavior showed the first GOP's 50% as
+ *     the very first tick)
  *   - the displayed percentage sequence is monotonic non-decreasing
- *   - far more than a handful of ticks fire (probe phase, not just per-GOP)
+ *   - at least one tick per GOP plus the initial tick fires (per-GOP
+ *     reporting, not a single lump at the end)
  *   - the bar ends at 100% and the transcode result shows the correct
  *     frame count (end-to-end sanity)
  *
@@ -29,8 +33,12 @@
 import { test, expect } from "@playwright/test";
 import { buildMultiFrameAvi } from "./_avi-fixtures";
 
-/** Frames in the synthetic AVI — enough for a multi-GOP probe phase. */
-const FRAME_COUNT = 320;
+/** Frames in the synthetic AVI — 8 GOPs of 256 at the default GOP size, so
+ *  the per-GOP progress contract yields 1 initial + 8 GOP ticks. */
+const FRAME_COUNT = 2048;
+
+/** Expected ticks: the immediate pre-work tick plus one per sealed GOP. */
+const MIN_TICKS = 1 + Math.ceil(FRAME_COUNT / 256);
 
 /** Synthetic many-frame AVI built at spec-load time (no disk fixture needed). */
 const AVI_BUFFER = Buffer.from(buildMultiFrameAvi(FRAME_COUNT));
@@ -103,8 +111,10 @@ test.describe("upload AVI transcode progress", () => {
     await expect(page.locator("#upload-download-btn")).toBeVisible();
 
     // The result must report the correct frame count (end-to-end sanity).
-    // The frame count is shown in the progress detail area.
-    await expect(page.locator("#upload-progress-detail")).toContainText(String(FRAME_COUNT));
+    // The detail area renders it via `toLocaleString()` (e.g. "2,048").
+    await expect(page.locator("#upload-progress-detail")).toContainText(
+      FRAME_COUNT.toLocaleString(),
+    );
 
     // ── Progress contract assertions ──────────────────────────────────
     const recorded = await page.evaluate(() => (window as any).__recordedProgress ?? []);
@@ -130,15 +140,15 @@ test.describe("upload AVI transcode progress", () => {
       if (obs) obs.disconnect();
     });
 
-    // 1. Early probe-phase reporting: the first displayed tick must be
-    //    small (the probe phase reports the first tick at ~1%).
-    //    The old per-GOP-only behavior showed the first GOP's 50% as the
-    //    first tick — this assertion is the regression fence.
-    expect(values[0], "first tick should be small (probe-phase reporting)").toBeGreaterThanOrEqual(1);
+    // 1. Immediate pre-work reporting: the first displayed tick must be
+    //    small (encoder.rs fires `cb(0.01)` before any work). The old
+    //    behavior showed the first GOP's 50% as the very first tick — this
+    //    assertion is the regression fence.
+    expect(values[0], "first tick should be small (pre-work tick)").toBeGreaterThanOrEqual(1);
     expect(values[0], "first tick should be ≤10%").toBeLessThanOrEqual(10);
 
-    // 2. The encoder guarantees monotonic progress and the 5% floor clamp
-    //    cannot decrease it — the displayed sequence must never regress.
+    // 2. The encoder guarantees monotonic progress — the displayed sequence
+    //    must never regress.
     for (let i = 1; i < values.length; i++) {
       expect(
         values[i],
@@ -146,9 +156,14 @@ test.describe("upload AVI transcode progress", () => {
       ).toBeGreaterThanOrEqual(values[i - 1]);
     }
 
-    // 3. Far more ticks than the 2 GOP completions — the throttled probe
-    //    phase contributes ~80 intermediate ticks.
-    expect(values.length).toBeGreaterThan(5);
+    // 3. One tick per sealed GOP plus the immediate pre-work tick — the
+    //    per-GOP contract (2048 frames ÷ 256-frame GOP = 8 GOPs → ≥ 9
+    //    distinct percentages). A single lump at the end regresses the
+    //    frozen-bar fix this test exists to fence.
+    expect(
+      values.length,
+      `expected ≥ ${MIN_TICKS} progress ticks (per-GOP reporting)`,
+    ).toBeGreaterThanOrEqual(MIN_TICKS);
 
     // 4. Ends at 100%.
     expect(values[values.length - 1]).toBe(100);

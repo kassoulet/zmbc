@@ -29,9 +29,25 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   // Let Playwright start the dev server so it survives across test runs.
+  //
+  // The readiness URL decides whether an existing server may be reused
+  // (`reuseExistingServer`) or must be (re)started — and it is checked ONCE
+  // at startup, so a stale server that passes it is reused blindly for the
+  // whole run. The bare root is NOT a valid probe: Vite serves index.html
+  // with HTTP 200 even when its module-transform pipeline has wedged (seen
+  // 2026-08-11: the app shell stopped mounting while `/` kept answering 200,
+  // and a stale reused server silently ran every spec against a dead page
+  // until manually restarted). Probe the app entry instead — `/src/main.ts`
+  // only answers 200 when Vite's transform pipeline actually works, so a
+  // wedged-but-alive server fails the check (500/hang). Playwright then
+  // starts its own vite, `--strictPort` exits with "port in use", and the
+  // run fails loudly instead of testing a dead page. Recover from that error
+  // by killing the leftover process: `pkill -f 'node_modules/.bin/vite'`
+  // (note: the vite argv carries no port, so a `vite.*5173` pattern misses it)
+  // or `fuser -k 5173/tcp`.
   webServer: {
     command: "npx vite --host 0.0.0.0 --port 5173 --strictPort",
-    url: "http://localhost:5173/",
+    url: "http://localhost:5173/src/main.ts",
     reuseExistingServer: !process.env.CI,
     timeout: 30_000,
     cwd: __dirname,

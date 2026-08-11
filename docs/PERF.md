@@ -492,6 +492,141 @@ only applies to the uniform-shrink strategy (g128); the alignment strategy
 gives most of the boundary benefit for free. Both fixtures kept; the scrub
 spec is now a three-way guard.
 
+**Forward-play boundary cost at 800×600, measured (2026-08-11).** The
+full-GOP reopen figures above are the *backward-scrub* worst case; forward
+play crosses boundaries far cheaper. Playing the 800×600 fixture
+(`astral_blur_004.zmbc`, 70 fps, 255-frame GOPs, ~1 MiB blocks, FLAC) for
+38 s (~9 boundaries) and reading the `[zm-gop]` traces:
+
+- **`open blk#` cost (fetch-wait + worker `openGopStream` + wasm open +
+  audio resolve): 4.4–13.7 ms steady state** (blk#0 cold start 64 ms). The
+  fetch component is ~0 — the prefetch pipeline (≥2 undecoded GOPs cached
+  or in flight, 1 MiB floor, `_gopBuffer` LRU) issued **zero non-cache
+  requests in the whole 38 s run**; the cost is the worker round trip and
+  wasm stream open, not bytes.
+- **`boundary →` pull-to-target: 15–41 ms** (one of nine at 41.3 ms, just
+  over the 40 ms `STALL_WARN_MS`). This is one `nextFrameBatch` round trip
+  (8 frames) after the open — not decode CPU (~0.1 ms/frame) and not
+  network.
+
+**Does deeper GOP-batching help? No.** Replayed under a throttled transport
+(RTT 25 ms; both 0.8 MiB/s and a starved 0.3 MiB/s ≈ the fixture's average
+bitrate), default policy (2 GOPs / 1 MiB floor) and `?gops=4` both showed
+**0 steady-state boundary stalls** — the 2-GOP lead (≈7.2 s of playback)
+already covers even a 6.7 s batch transfer, so the network never lands on
+the critical path. Deeper batching only cut request count (6→4 over 25 s)
+while making the cold start dramatically worse (blk#0 open 2.6 s → 8.5 s at
+0.3 MiB/s, because the first post-initial batch is bigger). Batching depth
+saves RTT overhead, not throughput; a link slower than the file's average
+bitrate stalls regardless of depth.
+
+**Does decode-ahead help? Marginally, at architectural cost.** The residual
+boundary cost (15–41 ms) is worker round trips, not CPU — pre-decoding the
+next GOP's frames would require the worker to hold the next GOP stream open
+while the current one plays, which the single-stream `openGopStream`
+design forbids (the retired whole-GOP decode-ahead was removed precisely
+because it re-introduced GOP-length residency). The payoff would be ~15–30
+ms on pulls that already stay under the 40 ms stall threshold in 8/9
+boundaries, so it is not worth the residency/architecture trade. The
+350+ ms "open" figures attributed to this fixture are the *backward
+full-GOP scrub* reopens documented above (~360–400 ms) — a seek that must
+decode all 255 frames from the keyframe through ~32 batch round trips —
+not forward-play boundary opens.
+
+**What the 4.4–13.7 ms `open blk#` is made of — and why neither a
+persistent handle nor batched opens is worth it (measured 2026-08-11).**
+The open's visible cost splits into a ~0.13 ms `closeGopStream` round trip
+(noise), a sub-ms postMessage RTT, and the worker's `open_gop_stream` call
+(~3.7–6.2 ms steady state at 800×600; 18.3 ms cold). Instrumenting the
+wasm side (temporary `diag::now_ms` phases inside `open_gop_stream_impl`,
+reverted after the run) splits the wasm call itself:
+
+| phase (per open, 800×600) | steady state | share |
+|---|---|---|
+| container-block parse | 0.1 ms | ~2% |
+| decoder alloc (`prev_frame` + `rgba_scratch`, 3.84 MiB zeroed) | 0.1–0.2 ms | ~3% |
+| **whole-GOP zstd decompress** | **2.9–5.7 ms** (≈0.35–0.5 ms per 100 KiB compressed; scales with block size) | **70–85%** |
+| stream scratch alloc (14.65 MiB zeroed) + FLAC audio extract | 0.4–1.9 ms | 10–25% |
+
+So the open is ~75–85% **decompression**, not allocation: V8's
+`memory.fill` fast path makes the ~18.5 MiB of per-open zeroing (decoder
+3.84 MiB + `GopStream` scratch 14.65 MiB) cost only ~0.5–2 ms combined.
+Consequences for the two candidate fixes:
+
+- **Persistent stream handle — barely helps.** Reusing the decoder and
+  scratch across GOPs would save at most ~1–2 ms of the ~6 ms open (the
+  residual value is GC-churn reduction, not latency); the `closeGopStream`
+  round trip it would also merge is already 0.13 ms.
+- **Batching/pre-opening the next GOP — the only lever that removes the
+  decompress from the critical path** (the worker would run it while the
+  current GOP still plays, cutting the boundary open to ~1 ms). Cost: a
+  second resident stream — decompressed GOP buffer + 14.65 MiB scratch +
+  decoder buffers ≈ 20–25 MiB at 800×600 (or ~2–6 MiB if scratch/decoder
+  were shared between the active and pending streams) — plus wasm
+  restructuring around the single `open_gop`/`decoder` fields and
+  `skipAudio`-prefetch race handling.
+
+Recorded as a deliberate non-change: the open is ~6.5 ms of a ~21 ms
+average boundary (the first-batch pull loop is the rest), 8/9 boundaries
+already stay under the 40 ms stall threshold, and both options trade the
+residency direction for single-digit-ms latency.
+
+**GOP size × initial-read interaction — re-encoded the 800×600 fixture at
+128-frame GOPs and re-measured the starved-link cold start (measured
+2026-08-11).** The batching experiment above found a deep-batching
+cold-start regression at 255-frame GOPs (blk#0 open 2.6 s default → 8.5 s
+at `?gops=4`, 0.3 MiB/s, RTT 25 ms) and hypothesised that the fixed 1 MiB
+initial read interacts badly with GOP size. Re-encoded the same content
+(`zmbc-encoder encode --from-zmbc astral_blur_004.zmbc --keyframe-interval
+128` → `astral_blur_004_g128.zmbc`, 23 GOPs of ~592–806 KiB vs ~759–1006
+KiB). Caveat on the fixture: the file **grew 10.3 → 14.7 MB (+43%)** —
+this capture is keyframe-dominated (mean KF ≈ 448 KB, deltas near-zero),
+so the 11 extra GOPs cost 11 extra ~450 KB keyframes. That makes g128's
+average bitrate 0.36 MiB/s — *above* the 0.3 MiB/s throttle, so its
+cold-start wins below are conservative (harder link) and its steady-state
+stall count is a lead-drawdown result, not a sustainable one. Replayed all
+four combos under the same throttle (per-request bandwidth-limited Range
+server; `page.route` fulfill bypasses CDP network emulation):
+
+| combo (0.3 MiB/s, RTT 25 ms, 28 s) | cold start (open blk#0) | requests | bytes | boundaries | stalls |
+|---|---|---|---|---|---|
+| GOP 255, default | 2566 ms | 6 | 8.6 MiB | 7 | 0 |
+| GOP 255, `?gops=4` | 8497 ms | 7 | 14.6 MiB | 4 | 0 |
+| **GOP 128, default** | **1281 ms** | 9 | 9.9 MiB | 13 | 0 |
+| **GOP 128, `?gops=4`** | **5168 ms** | 6 | 12.5 MiB | 14 | 0 |
+
+Findings:
+
+- **GOP 128 halves the cold start in both policies** (2566→1281 ms
+  default; 8497→5168 ms deep batch), even though its file needs 0.36
+  MiB/s on a 0.3 MiB/s link. The fixed 1 MiB initial read now fully
+  covers blk#0 (806 KiB at 128 frames vs a barely-covered 1006 KiB at
+  255), so the first post-initial fetch is only for the *next* block's
+  edge — and that straddling block is smaller. The trade is real,
+  though: on keyframe-dominated content a 128-frame GOP costs ~5 MB
+  (+43%) in file size for the halved cold start.
+- **The deep-batching regression survives — still 4× (1281→5168 ms) at
+  GOP 128.** It is not the initial read itself but the first post-initial
+  *batch*: `?gops=4` fetches a 4-GOP span from the initial-read edge
+  (~2.4 MiB at 128 frames vs ~4 MiB at 255) before playback can open
+  blk#0. Smaller GOPs shrink the span but do not remove the policy's
+  first-batch penalty. (GOP 255 + `?gops=4` also over-fetches — 14.6 MiB
+  > the 10.3 MB file: the initial-read straddle region is downloaded
+  twice by the overlapping 4-GOP batch.)
+- **Steady state: 0 stalls in every combo** — but with opposite margins:
+  g255 (0.25 MiB/s file on a 0.3 MiB/s link) had comfortable headroom;
+  g128 (0.36 MiB/s on 0.3) crossed 13–14 boundaries in 28 s with zero
+  stalls only by drawing down the ~2-GOP prefetch lead — a longer run
+  would eventually stall. The lead hides a deficit of up to ~2 GOPs of
+  playback regardless of GOP size; smaller GOPs just make the lead cover
+  a shorter wall-clock span.
+- **Implication for the §7 trade-off:** if deep batching is ever wanted
+  for request-count reduction, size the *initial read* from the batch
+  policy (`max(floor, depth × mean-GOP-bytes)` or aligned to the first
+  batch span) so the first batch is fully covered before playback starts
+  — that removes the first-batch cold-start penalty without touching
+  steady state. **Implemented 2026-08-11 — see below.**
+
 **Fix (implemented): the initial read is now sized from the fetch policy.**
 `ZmbcRemoteFile.open()` takes the full policy instead of just the floor;
 after parsing the §E.7 at-start index it extends the initial read to the
