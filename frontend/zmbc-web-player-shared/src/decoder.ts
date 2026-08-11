@@ -1094,13 +1094,16 @@ export class Decoder {
    *  `_pruneGopBuffer` when the cache exceeds `GOP_BUFFER_MAX_BYTES`. */
   private _gopBufferOrder: number[] = [];
   private static readonly PREFETCH_DEPTH = 3;
-  /** Diagnostic counters for the decode-ahead pipeline. `_ensurePrefetchPipeline`
-   *  runs once per rendered frame, so a launch count that tracks the frame
-   *  count (rather than the GOP count) is the signature of the unbounded
-   *  fan-out that caused the GOP-loop bug. Surfaced in the details overlay. */
-  private _bgDecodesLaunched: number = 0;
-  /** @see _bgDecodesLaunched */
-  private _bgDecodesSkipped: number = 0;
+  /** Frame batches pulled from the worker since load (`_pullBatch`
+   *  successes). The sliding window's real analogue of the whole-GOP
+   *  decode-ahead's launch/skip counters (Task 7 deleted that pipeline;
+   *  this replaces `_bgDecodesLaunched` / `_bgDecodesSkipped`, which never
+   *  incremented once the pipeline was gone and always read 0). Increments
+   *  roughly once per `BATCH_FRAMES` frames played — a healthy session's
+   *  count tracks frame count / `BATCH_FRAMES`, not GOP count, since a
+   *  batch pull happens continuously through a GOP, not just at its
+   *  boundary. Surfaced in the details overlay. */
+  private _batchesPulled: number = 0;
   /** Lease held by the in-flight audio-only pre-decode, or null when idle.
    *  Guards `_maybeStartAudioOnlyPreDecode` against launching a second
    *  decode for a block already being decoded (OPUS.md F6). */
@@ -1343,8 +1346,7 @@ export class Decoder {
     // reusing a decoder for a second URL must not carry the old counts over
     // (latent today because each view constructs its own decoder;
     // OPUS-REVIEW finding 9g).
-    this._bgDecodesLaunched = 0;
-    this._bgDecodesSkipped = 0;
+    this._batchesPulled = 0;
     this._audioOnlyDecodes = 0;
     this._totalDecodedBlocks = 0;
 
@@ -1463,8 +1465,8 @@ export class Decoder {
    * Decode frame N.
    *
    * **WARNING:** The returned `Uint8Array` is a direct view into WASM linear
-   * memory. It is valid **only until the next call** to `decodeFrame`,
-   * `decodeFrameAt`, or `decodeFrameBlock`. If you need to retain the pixel
+   * memory. It is valid **only until the next call** to `decodeFrame` or
+   * `decodeFrameAt`. If you need to retain the pixel
    * data beyond the current event-loop tick (e.g. store it in a cache,
    * transfer to a Web Worker, or use it after another decode call), you
    * **must** copy it synchronously:
@@ -1628,6 +1630,7 @@ export class Decoder {
       return;
     }
     if (generation !== this._streamGeneration) return;
+    this._batchesPulled++;
     for (const f of resp.frames as Uint8Array[]) {
       this._window.push(f);
       while (this._window.length > Decoder.WINDOW_FRAMES) {
@@ -2205,15 +2208,6 @@ export class Decoder {
     return this._window.length;
   }
 
-  /** Frames pre-decoded in the whole-GOP background queue. Always 0 now:
-   *  Task 7 deleted that decode-ahead queue (the sliding window makes
-   *  opening the next GOP cheap enough that it is no longer needed). Kept
-   *  only because `watch.ts` and the details overlay still read it — Task 8
-   *  removes or rewires those callers. */
-  get nextQueueLength(): number {
-    return 0;
-  }
-
   /** Whether the most recent `decodeFrame` or `decodeFrameAt` call
    *  returned a cached result. This is true when the same frame is
    *  requested twice within the same GOP window (e.g. scrubber pause,
@@ -2252,38 +2246,29 @@ export class Decoder {
     return this._gopBuffer.size;
   }
 
-  /** Total bytes of *decoded* RGBA currently resident in the bounded window
-   *  (`WINDOW_FRAMES` frames — see ). Used to also count a second
-   *  whole-GOP decode-ahead queue; Task 7 deleted that queue, so this now
-   *  reports only `_window`. Task 8 reassesses what this getter should show
-   *  now that residency no longer scales with GOP size.
+  /** Bytes of decoded RGBA currently resident. Was two whole GOPs (up to
+   *  ~934 MiB: the active queue plus a full decode-ahead copy); now the
+   *  bounded sliding window — `WINDOW_FRAMES` frames at the current
+   *  GOP's frame size, independent of GOP length. At 800×600 that is
+   *  16 × 1.83 MiB ≈ 29 MiB.
    *
    *  Distinct from `gopCacheBytes`, which counts compressed bytes and is
    *  bounded at 24 MB. */
   get decodedQueueBytes(): number {
-    let total = 0;
-    for (const f of this._window) total += f.byteLength;
-    return total;
+    return this._window.reduce((n, f) => n + f.byteLength, 0);
   }
 
-  /** Background GOP pre-decodes actually launched since load. Should track
-   *  the number of GOP boundaries crossed — if it tracks the *frame* count,
-   *  the decode-ahead is fanning out unbounded (the GOP-loop bug). */
-  get backgroundDecodesLaunched(): number {
-    return this._bgDecodesLaunched;
-  }
-
-  /** Pre-decode requests suppressed by the dedup guard or the byte ceiling.
-   *  @see backgroundDecodesLaunched */
   /** Audio-only pre-decodes that completed and published PCM. Non-zero means
-   *  the pixel ceiling disabled the full pre-decode but audio still arrived
-   *  ahead of its GOP boundary — see OPUS.md F6. */
+   *  audio for the next GOP arrived ahead of its boundary — see OPUS.md F6.
+   *  (Historically gated on a pixel decode-ahead ceiling; Task 7 deleted
+   *  that ceiling, so this now runs unconditionally once per boundary.) */
   get audioOnlyPreDecodes(): number {
     return this._audioOnlyDecodes;
   }
 
-  get backgroundDecodesSkipped(): number {
-    return this._bgDecodesSkipped;
+  /** Frame batches pulled from the worker since load. @see _batchesPulled */
+  get batchesPulled(): number {
+    return this._batchesPulled;
   }
 
   /** Total GOP blocks decoded (sync + background) since load.

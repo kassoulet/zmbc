@@ -1288,6 +1288,32 @@ describe("decodedQueueBytes", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════
+// batchesPulled — replaces the retired backgroundDecodesLaunched/Skipped
+// ═══════════════════════════════════════════════════════════════════════
+//
+// Task 7 deleted the whole-GOP decode-ahead pipeline those two counters
+// measured; they never incremented afterwards and always read 0. This is
+// the sliding window's real-activity analogue: one worker round trip per
+// `nextFrameBatch` call that actually lands frames.
+
+describe("batchesPulled", () => {
+  it("is 0 before any batch has been pulled", () => {
+    const { decoder } = createStreamingDecoder();
+    expect(decoder.batchesPulled).toBe(0);
+  });
+
+  it("increments once per successful worker round trip", async () => {
+    const decoder = makeStreamingDecoder();
+    await decoder._openStream(0, new Uint8Array(4));
+    expect(decoder.batchesPulled).toBe(0);
+    await decoder._pullBatch();
+    expect(decoder.batchesPulled).toBe(1);
+    await decoder._pullBatch();
+    expect(decoder.batchesPulled).toBe(2);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
 // Audio-only GOP prefetch (OPUS.md F6)
 // ═══════════════════════════════════════════════════════════════════════
 //

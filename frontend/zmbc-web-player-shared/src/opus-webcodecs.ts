@@ -217,10 +217,10 @@ export async function webCodecsOpusSupported(
  *
  * Callers do **not** await one GOP before starting the next. The decode worker's
  * message handler stopped being atomic the moment audio decoding became async:
- * `decodeFrameBlock` suspends inside its audio read, and the audio-only prefetch
- * (`decodeGopAudioOnly`, which runs at every boundary once a GOP's pixels exceed
- * the decode-ahead ceiling) starts decoding on this same instance while it is
- * suspended.
+ * `openGopStream` suspends inside its audio read, and the audio-only prefetch
+ * (`decodeGopAudioOnly`, which now runs at every boundary — Task 7 deleted the
+ * decode-ahead pixel ceiling that used to gate it) starts decoding on this same
+ * instance while it is suspended.
  *
  * `AudioDecoder` is one stateful object that cannot decode two streams at once,
  * so {@link decodeGop} serialises: each call runs to completion before the next

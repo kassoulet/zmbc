@@ -49,7 +49,6 @@ function makeData(overrides?: Partial<DetailsOverlayData>): DetailsOverlayData {
     currentGopFrameCount: 256,
     decodeTimes: [8.5, 7.2, 9.1, 6.8, 8.0],
     frameQueueLen: 12,
-    nextQueueLen: 256,
     cacheHit: true,
     hasCachedAudio: true,
     cachedAudioDuration: 4.3,
@@ -59,8 +58,7 @@ function makeData(overrides?: Partial<DetailsOverlayData>): DetailsOverlayData {
     gopCacheBytes: 0,
     prefetchQueueLen: 0,
     decodedQueueBytes: 0,
-    bgDecodesLaunched: 0,
-    bgDecodesSkipped: 0,
+    batchesPulled: 0,
     totalDecodedBlocks: 0,
     bandwidthEstimate: 0,
     ...overrides,
@@ -293,29 +291,15 @@ describe("Cache section", () => {
     expect(html).toContain("42");
   });
 
-  it("shows pre-decode queue length with 'ready' label when > 0", () => {
-    const html = buildDetailsOverlayHTML(makeData({ nextQueueLen: 256 }));
-    expect(html).toContain("256");
-    expect(html).toContain("ready");
-  });
-
-  it("shows pre-decode queue without 'ready' label when 0", () => {
-    const html = buildDetailsOverlayHTML(makeData({ nextQueueLen: 0 }));
-    expect(html).toContain("0");
-    expect(html).not.toContain("ready");
-  });
-
   it("shows decoded-RGBA residency in MB", () => {
     const html = buildDetailsOverlayHTML(makeData({ decodedQueueBytes: 128 * 1024 * 1024 }));
     expect(html).toContain("128.0 MB");
   });
 
-  it("shows pre-decode job counts", () => {
-    const html = buildDetailsOverlayHTML(
-      makeData({ bgDecodesLaunched: 3, bgDecodesSkipped: 1497 }),
-    );
-    expect(html).toContain("3 run");
-    expect(html).toContain("1497 skipped");
+  it("shows the batch-pull count", () => {
+    const html = buildDetailsOverlayHTML(makeData({ batchesPulled: 37 }));
+    expect(html).toContain("Batches pulled");
+    expect(html).toContain("37");
   });
 
   it("shows '✓ hit' for frame cache when cacheHit is true", () => {
@@ -571,7 +555,7 @@ describe("GOP boundary health", () => {
     swaps: 10,
     syncDecodes: 0,
     silentGops: 0,
-    reasons: [] as Array<[any, number]>,
+    streamErrors: 0,
     ...over,
   });
 
@@ -603,22 +587,23 @@ describe("GOP boundary health", () => {
     expect(html).toContain("6 pre-decoded");
   });
 
-  it("breaks decode-ahead outcomes out by reason", () => {
-    // The Cache section's single "skipped" count conflates four causes, two
-    // benign and two meaning the boundary went synchronous.
-    const html = buildDetailsOverlayHTML(
-      makeData({
-        gopStats: stats({ reasons: [["pixel-ceiling", 7], ["ready", 3]] }),
-      }),
-    );
-    expect(html).toContain("pixel-ceiling 7");
-    expect(html).toContain("ready 3");
-  });
-
   it("surfaces silent GOPs, which are otherwise invisible", () => {
     const html = buildDetailsOverlayHTML(
       makeData({ gopStats: stats({ silentGops: 2 }) }),
     );
     expect(html).toContain("Silent GOPs");
+  });
+
+  it("surfaces mid-GOP stream errors, which are otherwise invisible", () => {
+    const html = buildDetailsOverlayHTML(
+      makeData({ gopStats: stats({ streamErrors: 3 }) }),
+    );
+    expect(html).toContain("Stream errors");
+    expect(html).toContain("3");
+  });
+
+  it("omits the stream-errors row on a healthy session", () => {
+    const html = buildDetailsOverlayHTML(makeData({ gopStats: stats() }));
+    expect(html).not.toContain("Stream errors");
   });
 });

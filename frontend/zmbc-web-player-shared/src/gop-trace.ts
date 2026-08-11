@@ -1,30 +1,23 @@
 /**
  * GOP-boundary telemetry for the web player.
  *
- * Playback is smooth *within* a GOP — the frames are already decoded and
- * sitting in a queue. Everything that can stall the picture happens at the
- * boundary between two GOPs: fetching the next block, decoding it, swapping
- * the queue, and getting that GOP's audio onto the timeline. When a player
- * "stops at every GOP boundary" the cause is one of those four, and until now
- * none of them reported anything: the decode-ahead had a single
- * `_bgDecodesSkipped` counter shared by four *very* different reasons (two
- * benign, two meaning "the boundary just became synchronous"), so a healthy
- * session and a stalling one produced identical numbers.
- *
- * This module records each boundary event with its timing and, crucially, the
- * REASON the decode-ahead did or did not run. Mirrors `fetch-trace.ts` in
- * shape and control surface.
+ * Everything that can stall the picture happens at the boundary between two
+ * GOPs: fetching the next block, opening it as a stream, and getting that
+ * GOP's audio onto the timeline. This module records each boundary event
+ * with its timing so a stalling session can be told apart from a healthy
+ * one. Mirrors `fetch-trace.ts` in shape and control surface.
  *
  * ## Reading the output
  *
  * The line that matters is `boundary`: the wall-clock cost of crossing into
- * the next GOP. A healthy boundary is a few ms. Tens or hundreds of ms means
- * the GOP had to be opened synchronously at the boundary — and the
- * `predecode` lines say why:
- *
- * - `in-flight` / `launched` — benign, the pipeline is working.
- * - `prefetch-behind` — the byte prefetch has not reached the next block, so
- *   the decode could not be launched against it.
+ * the next GOP. A healthy boundary is a few ms; tens or hundreds of ms means
+ * the crossing is visibly hitching. `sync-decode` records the cost of
+ * opening the new GOP block itself — since the sliding window
+ * replaced the whole-GOP decode-ahead, every boundary opens its block this
+ * way, so a `sync-decode` line is expected on every crossing rather than a
+ * sign decode-ahead missed. `stream-error` marks a batch pull that failed
+ * mid-GOP (truncated/corrupt body): the frames already delivered stay
+ * valid and the GOP just ends early.
  *
  * ## Control
  *
@@ -36,19 +29,9 @@
  *   mirror of `__zmbcFetchTrace()` / `__zmbcAudioTrace()`.
  */
 
-/** Why the pixel decode-ahead did or did not run for the next block. */
-export type PredecodeReason =
-  /** A decode for this block is already in flight. */
-  | "in-flight"
-  /** The byte prefetch has not reached this block yet. */
-  | "prefetch-behind"
-  /** A decode was launched. */
-  | "launched";
-
 export interface GopTraceEntry {
   kind:
     | "boundary"
-    | "predecode"
     | "swap"
     | "sync-decode"
     | "audio"
@@ -61,7 +44,6 @@ export interface GopTraceEntry {
   /** Wall-clock duration in ms, for the events that measure one. */
   ms?: number;
   bytes?: number;
-  reason?: PredecodeReason;
   detail?: string;
 }
 
@@ -97,7 +79,6 @@ let _silentGops = 0;
  *  frames already delivered stay valid; the GOP just ends early. */
 let _streamErrors = 0;
 let _summarized = false;
-const _predecode = new Map<PredecodeReason, number>();
 
 /** Boundary costs above this are logged at `warn` rather than `log` — roughly
  *  two frames at 50 fps, i.e. the point a viewer perceives a hitch. */
@@ -123,7 +104,6 @@ export function traceGopReset(label = ""): void {
   _silentGops = 0;
   _streamErrors = 0;
   _summarized = false;
-  _predecode.clear();
 }
 
 /** Record one GOP-boundary event and log it. */
@@ -146,19 +126,6 @@ export function traceGop(entry: GopTraceEntry): void {
       if (slow) console.warn(`${line}  ⟵ STALL`);
       // eslint-disable-next-line no-console
       else console.log(line);
-      return;
-    }
-    case "predecode": {
-      const reason = entry.reason ?? "in-flight";
-      _predecode.set(reason, (_predecode.get(reason) ?? 0) + 1);
-      // The reason that makes a boundary synchronous deserves visibility;
-      // the benign ones are debug-level so the console stays readable.
-      const bad = reason === "prefetch-behind";
-      const line = `[zm-gop] predecode${at} ${reason}${detail}`;
-      // eslint-disable-next-line no-console
-      if (bad) console.warn(line);
-      // eslint-disable-next-line no-console
-      else console.debug(line);
       return;
     }
     case "swap":
@@ -208,8 +175,9 @@ export interface GopTraceStats {
   /** Boundaries that had to decode inline because decode-ahead missed. */
   syncDecodes: number;
   silentGops: number;
-  /** Predecode outcomes by reason, highest count first. */
-  reasons: Array<[PredecodeReason, number]>;
+  /** Mid-GOP `nextFrameBatch` failures (truncated/corrupt GOP body) since
+   *  the trace session began. @see stream-error in `GopTraceEntry`. */
+  streamErrors: number;
 }
 
 export function gopTraceStats(): GopTraceStats {
@@ -224,7 +192,7 @@ export function gopTraceStats(): GopTraceStats {
     swaps: _swaps,
     syncDecodes: _syncDecodes,
     silentGops: _silentGops,
-    reasons: [..._predecode.entries()].sort((a, b) => b[1] - a[1]),
+    streamErrors: _streamErrors,
   };
 }
 
@@ -242,18 +210,13 @@ export function traceGopSummary(): void {
   const max = sorted.length ? sorted[sorted.length - 1] : 0;
   const stalls = sorted.filter((v) => v >= STALL_WARN_MS).length;
 
-  const reasons = [..._predecode.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .map(([r, n]) => `${r} ${n}×`)
-    .join(", ");
-
   // eslint-disable-next-line no-console
   console.info(
     `[zm-gop] SUMMARY ${_label ? `(${_label})` : ""}: ` +
       `${_boundaries} boundaries · mean ${fmtMs(mean)} · p95 ${fmtMs(p95)} · max ${fmtMs(max)} · ` +
       `${stalls} over ${STALL_WARN_MS}ms · ${_swaps} pre-decoded swap-ins · ` +
       `${_syncDecodes} synchronous decodes · ${_silentGops} silent GOPs` +
-      (reasons ? `\n         decode-ahead: ${reasons}` : ""),
+      (_streamErrors > 0 ? ` · ${_streamErrors} stream errors` : ""),
   );
 }
 

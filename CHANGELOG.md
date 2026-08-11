@@ -13,6 +13,64 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ## [0.2.0] — Unreleased
 
+### Changed
+
+- **Streaming web playback decodes a bounded sliding window instead of a
+  whole GOP (2026-08-11, ROADMAP ).** The streaming path used to
+  accumulate an entire GOP block into one RGBA buffer in
+  `decode_frame_block` and hold up to two such buffers at once (the active
+  frame queue plus a whole-GOP decode-ahead copy of the next block) —
+  undoing the point of `GopStreamDecoder`, whose whole purpose is to
+  keep the decoder's own working set off a whole-GOP buffer. A trace
+  captured before this change, at 800×600, measured a **1228 ms**
+  GOP-boundary stall (686 ms wasm decode + 269 ms copy-out + 290 ms of
+  actual per-frame decode) and **466.9 MiB** of accumulated decoded RGBA for
+  one GOP — itself over the 192 MB decode-ahead ceiling a 2026-08-02 stopgap
+  had added.
+
+  `GopStreamDecoder` (`zmbc-core`) gained a resumable `resume()`; the wasm
+  bindings expose it as `open_gop_stream` / `stream_next_batch` /
+  `close_gop_stream`; the decode worker and `Decoder` (`decoder.ts`) speak a
+  matching `openGopStream` / `nextFrameBatch` / `closeGopStream` protocol
+  that delivers frames a batch at a time into a bounded 16-frame window
+  (refilled 8 frames at a time), recycling evicted buffers back into the
+  worker. The whole-GOP decode-ahead queue and its 192 MB pixel ceiling are
+  **deleted**, not raised — residency is now structurally bounded by the
+  window size and the current GOP's frame dimensions, independent of GOP
+  length, rather than by a ceiling that fell back to a synchronous
+  whole-GOP decode whenever a GOP exceeded it. See `docs/PERF.md` §5/§7 for
+  the full before-figures and the after design's structural bound; the
+  after-figures from an equivalent browser trace are recorded there as an
+  explicit TODO rather than invented.
+
+  **Trade-off:** a backward scrub to a frame behind the sliding window can
+  no longer resume mid-GOP — there is no whole-GOP buffer left to seek
+  within. It re-opens the containing GOP and re-decodes forward from that
+  GOP's keyframe to the target frame instead (expected to cost roughly a
+  quarter of a second at the default GOP size, per the design estimate).
+  Forward playback and forward seeks within the currently open GOP are
+  unaffected. `decode_frame_block` / `decode_frame` / `decode_gop_audio_only`
+  / `seek_and_replay` are untouched — the full-file and thumbnail paths stay
+  on the whole-GOP API by design, since neither holds two GOPs resident at
+  once.
+
+  The F1 details overlay's `nextQueueLength` / `backgroundDecodesLaunched`
+  / `backgroundDecodesSkipped` getters — which had compiled but returned a
+  constant 0 since the decode-ahead queue they measured was deleted — are
+  removed, along with the perf-plot series and overlay rows that read them;
+  `decodedQueueBytes` now reports the sliding window directly, and a new
+  `batchesPulled` counter (worker round trips that landed a frame batch)
+  replaces the retired launched/skipped pair as the window's real-activity
+  diagnostic. The decode worker's unreachable `"decodeFrameBlock"` message
+  case is deleted (nothing has sent it since `decodeFrameStreaming` moved
+  onto the stream protocol); the underlying wasm `decode_frame_block`
+  binding is untouched — the full-file and thumbnail paths still call it
+  directly. `gop-trace.ts`'s `predecode` trace kind, which had no live
+  caller left once the decode-ahead pipeline was deleted, is removed; the
+  `stream-error` counter (mid-GOP `nextFrameBatch` failures) is now wired
+  into `GopTraceStats.streamErrors` and shown as a details-overlay row and
+  a summary-line clause, both only when non-zero.
+
 ### Fixed
 
 - **Audio clicks at every GOP boundary, plus noise and a ~1 s lag when seeking

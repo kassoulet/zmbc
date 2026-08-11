@@ -254,10 +254,10 @@ describe("WebCodecsOpusDecoder", () => {
   //
   // The worker does not await one GOP before starting the next. Its message
   // handler became re-entrant the moment audio decoding stopped being
-  // synchronous: `decodeFrameBlock` suspends inside `readAudio`, and the
-  // audio-only prefetch (`decodeGopAudioOnly`, which runs at every boundary
-  // once a GOP's pixels exceed the decode-ahead ceiling) starts decoding on
-  // the *same* instance while it is suspended.
+  // synchronous: `openGopStream` suspends inside `readAudio`, and the
+  // audio-only prefetch (`decodeGopAudioOnly`, which now runs at every
+  // boundary — Task 7 deleted the decode-ahead pixel ceiling that used to
+  // gate it) starts decoding on the *same* instance while it is suspended.
   //
   // `AudioDecoder` is one stateful object and the collector arrays are
   // per-instance, so the second call reconfigures the decoder and swaps the

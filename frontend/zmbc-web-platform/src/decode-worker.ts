@@ -8,7 +8,6 @@
  *     { id, type: "loadFromArrayBuffer", buffer: ArrayBuffer }       ← transferred
  *     { id, type: "loadStreaming",       headerBytes: Uint8Array, indexEntries: FooterIndexEntry[] }
  *     { id, type: "decodeFrame",         index: number }
- *     { id, type: "decodeFrameBlock",    blockBytes: ArrayBuffer }   ← transferred
  *     { id, type: "decodeGopAudioOnly",  blockBytes: ArrayBuffer, gopStartFrame } ← transferred
  *     { id, type: "resetState",          headerBytes: Uint8Array, indexEntries: FooterIndexEntry[] }
  *     { id, type: "openGopStream",       blockBytes: ArrayBuffer, gopStartFrame } ← transferred
@@ -20,7 +19,6 @@
  *     { id, type: "loaded",              header, bpp, frameCount, metadataJson, footerIndex }
  *     { id, type: "streamingLoaded" }
  *     { id, type: "frameDecoded",        pixels: Uint8Array, lastAudio, lastAudioPcm, lastAudioSampleRate, lastAudioChannels, lastAudioStartFrame, lastGopWidth, lastGopHeight }
- *     { id, type: "blockDecoded",        allPixels: Uint8Array, lastAudio, lastAudioPcm, lastAudioSampleRate, lastAudioChannels, lastAudioStartFrame, lastGopWidth, lastGopHeight }
  *     { id, type: "gopAudioDecoded",    pcm, sampleRate, channels, startFrame }
  *     { id, type: "stateReset" }
  *     { id, type: "gopStreamOpened",     frameCount, gopWidth, gopHeight, lastAudio, lastAudioPcm, lastAudioSampleRate, lastAudioChannels, lastAudioStartFrame }
@@ -245,54 +243,6 @@ async function handleMessage(e: MessageEvent): Promise<void> {
             lastGopHeight: stateful.last_gop_height,
           } as any,
           transfers1 as any,
-        );
-        break;
-      }
-
-      // ── Decode GOP block (streaming mode) ───────────────────────────
-      case "decodeFrameBlock": {
-        const blockBytes = new Uint8Array(data.blockBytes);
-        // Split the decode cost: the wasm call vs. copying its output out of
-        // the wasm heap. A whole-GOP decode is the single most expensive thing
-        // the player does, and until these were measured separately there was
-        // no way to tell a slow codec from a slow copy.
-        const _t0 = performance.now();
-        const allPixels: Uint8Array = stateful.decode_frame_block(blockBytes);
-        const _tDecode = performance.now() - _t0;
-        const _t1 = performance.now();
-        const allCopy = allPixels.slice(0);
-        const _tCopy = performance.now() - _t1;
-        // eslint-disable-next-line no-console
-        console.log(
-          `[zm-worker] decodeFrameBlock: wasm ${_tDecode.toFixed(0)}ms, ` +
-            `copy-out ${_tCopy.toFixed(0)}ms, ${(allCopy.length / 1048576).toFixed(1)} MiB ` +
-            `(${stateful.last_gop_width}x${stateful.last_gop_height})`,
-        );
-        const _t2 = performance.now();
-        const audio2 = await readAudio(stateful);
-        const audioCopy = audio2.bytes;
-        if (stateful.last_audio_raw_opus) {
-          // eslint-disable-next-line no-console
-          console.log(
-            `[zm-worker] WebCodecs Opus: ${(performance.now() - _t2).toFixed(0)}ms`,
-          );
-        }
-        const transfers2: Transferable[] = [allCopy.buffer];
-        if (audioCopy) transfers2.push(audioCopy.buffer);
-        self.postMessage(
-          {
-            id,
-            type: "blockDecoded",
-            allPixels: allCopy,
-            lastAudio: audioCopy,
-            lastAudioPcm: audio2.pcm,
-            lastAudioSampleRate: audio2.sampleRate,
-            lastAudioChannels: audio2.channels,
-            lastAudioStartFrame: stateful.last_audio_start_frame,
-            lastGopWidth: stateful.last_gop_width,
-            lastGopHeight: stateful.last_gop_height,
-          } as any,
-          transfers2 as any,
         );
         break;
       }

@@ -271,10 +271,14 @@ class WatchApp {
 
   /** Rolling window of frame decode latencies (ms). */
   private _decodeTimes: number[] = [];
-  /** Plot history: array of [gopCacheSize, bandwidthKBps, decodeMs, frameQueueLen, nextQueueLen].
+  /** Plot history: array of [gopCacheSize, bandwidthKBps, decodeMs, frameQueueLen].
    *  Kept for the performance plot canvas. Max ~300 samples (5 min @ 1 Hz).
    *  Bandwidth comes from `decoder.bandwidthEstimate` (accurate sliding-window
-   *  measurement, not a cache-delta heuristic). */
+   *  measurement, not a cache-delta heuristic). `frameQueueLen` is collected
+   *  but not currently plotted by `_drawPerfPlot` (only indices 0-2 are drawn) —
+   *  retained for a future series rather than dropped, unlike the retired
+   *  `nextQueueLen` slot this array used to also carry, which always read 0
+   *  once Task 7 deleted the whole-GOP decode-ahead queue it measured. */
   private _plotHistory: number[][] = [];
   /** Timer handle for periodic performance plot redraw. */
   private _perfPlotTimer: ReturnType<typeof requestAnimationFrame> | null = null;
@@ -796,7 +800,6 @@ class WatchApp {
       this.decoder.bandwidthEstimate / 1024, // KB/s
       decodeMs,
       this.decoder.frameQueueLength,
-      this.decoder.nextQueueLength,
     ]);
 
     // Keep max ~300 samples (5 min @ 1 Hz, 2.5 min @ 2 Hz).

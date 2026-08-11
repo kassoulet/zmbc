@@ -96,7 +96,6 @@ export class DetailsOverlayController {
       currentGopFrameCount: decoder.currentGopFrameCount,
       decodeTimes: this.source.decodeTimes,
       frameQueueLen: decoder.frameQueueLength,
-      nextQueueLen: decoder.nextQueueLength,
       cacheHit: decoder.lastFrameCacheHit,
       hasCachedAudio: audio.hasCachedBuffer,
       cachedAudioDuration: audio.cachedBufferDuration,
@@ -108,8 +107,7 @@ export class DetailsOverlayController {
       gopCacheBytes: decoder.gopCacheBytes,
       prefetchQueueLen: decoder.prefetchQueueLength,
       decodedQueueBytes: decoder.decodedQueueBytes,
-      bgDecodesLaunched: decoder.backgroundDecodesLaunched,
-      bgDecodesSkipped: decoder.backgroundDecodesSkipped,
+      batchesPulled: decoder.batchesPulled,
       totalDecodedBlocks: decoder.totalDecodedBlocks,
       // Read from the decoder in BOTH views now. `simple-player.ts` hardcoded
       // 0 here, so its overlay reported no bandwidth while the estimate was

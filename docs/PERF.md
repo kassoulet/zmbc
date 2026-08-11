@@ -1,6 +1,6 @@
 # Web Player Performance Architecture
 
-> **Last updated:** 2026-07-26
+> **Last updated:** 2026-08-11
 
 This document describes the performance architecture of the ZMBC web player
 (`zmbc-web-platform/`). Three layered optimisations ensure smooth playback even
@@ -288,12 +288,22 @@ than an optimised build but works reliably across Chrome, Edge, and Node.
 | + Web Worker (§3) | Worker | **Free** during decode | 0 ms (hidden) | 0 ms (hidden) |
 | + `--release --no-opt` WASM (§4) | Worker | Free | 0 ms | 0 ms |
 | + WebCodecs Opus (§6) | Worker | Free | 0 ms | 0 ms |
+| + Streaming sliding window | Worker | Free | see §7 below | 0 ms (hidden) |
 
 With all optimisations enabled:
 - **Network I/O** is fully hidden behind playback (pre-fetch)
 - **Decode compute** is fully hidden behind playback (decode-ahead + worker)
 - **Main thread** is never blocked by decode (worker)
 - **No V8 crash** (`--release --no-opt`)
+
+**Decode-ahead (§2) note, superseded 2026-08-11.** §2 above describes the
+whole-GOP decode-ahead queue as it existed through 2026-08-09. ROADMAP 
+deleted that queue outright (not just the frame *swap* mechanism §2
+describes) in favour of a bounded sliding window — see the new §7 entry
+below for what replaced it and why. The row above is retained for
+historical accuracy about what each optimisation contributed at the time;
+`_nextQueue` / `_frameQueue` / `DECODED_LOOKAHEAD_MAX_BYTES` no longer exist
+in the code §2 was describing.
 
 ## 6. Audio decode: the row above was false for Opus (2026-08-09)
 
@@ -327,22 +337,78 @@ it is a deliberate V8 workaround and was never the audio bottleneck.
 
 ---
 
-## 6. Future opportunities
+## 7. Streaming decode residency: whole-GOP buffer → bounded sliding window
 
-1. **Decode-ahead depth > 1.** Currently only the next GOP is pre-decoded.
-   For very small GOPs or very fast seeks, decoding 2–3 GOPs ahead would
-   provide a larger lookahead buffer.
+**Before.** The streaming web-player path decoded an entire GOP block into
+one `pixels: Vec<u8>` in `decode_frame_block`, handed the whole thing to JS,
+and held up to two such buffers at once (the active queue plus a
+decode-ahead copy of the next GOP) — undoing the point of `GopStreamDecoder`
+, which exists specifically so the *decoder's* working set never holds
+a whole GOP. A browser trace captured before this work, at 800×600 (255
+frames/GOP):
 
-2. **Threaded thumbnail extraction.** The `browse.ts` thumbnail decoder
+| phase | time / size |
+|---|---|
+| wasm decode (`decode_frame_block`) | 686 ms |
+| copy-out of wasm linear memory | 269 ms |
+| per-frame decode cost (255 frames) | 290 ms total (~1.1 ms/frame) |
+| **total GOP-boundary stall** | **1228 ms** |
+| decoded RGBA accumulated for one GOP | **466.9 MiB** |
+
+466.9 MiB is itself over the 192 MB `DECODED_LOOKAHEAD_MAX_BYTES` ceiling
+the 2026-08-02 GOP-loop fix had added as a stopgap (refusing the
+decode-ahead queue above that size, at the cost of falling back to a
+synchronous decode at every boundary for any GOP that large) — the ceiling
+bounded the *decode-ahead* copy but not the active queue, and a boundary
+that fell back to sync decode still paid the full 1228 ms inline.
+
+**After.** `GopStreamDecoder::resume()` (`zmbc-core`) and the wasm
+`open_gop_stream` / `stream_next_batch` / `close_gop_stream` surface
+(`zmbc-decoder-wasm`) deliver a GOP's frames a batch at a time instead of as
+one accumulated buffer. `Decoder` (`decoder.ts`) replaced both whole-GOP
+queues with a single bounded window: `WINDOW_FRAMES = 16` frames resident at
+once, refilled via `BATCH_FRAMES = 8`-frame `nextFrameBatch` round trips
+once the window drops to half. Residency is now **structurally** bounded by
+`WINDOW_FRAMES` × (current GOP's frame size) + one `BATCH_FRAMES`-frame
+worker response + the wasm scratch buffer inside `stream_next_batch` —
+independent of GOP length. At 800×600 that is 16 × ~1.83 MiB ≈ **29 MiB**,
+against the 466.9 MiB measured above; the `DECODED_LOOKAHEAD_MAX_BYTES`
+ceiling and its synchronous-fallback path are deleted, not raised — there is
+no second queue left to bound, so `pixel-ceiling` boundary events can no
+longer occur at all.
+
+**TODO (human partner, browser run):** the after-figures above are
+structural claims from the code, not measurements — this environment has no
+browser and not the specific 800×600 fixture the 1228 ms/466.9 MiB trace was
+captured against. Record, from `window.__zmbcGopTrace()` and the F1
+overlay's "Decoded buf." row against that same fixture:
+- [ ] GOP-boundary stall (should be single-digit ms; `pixel-ceiling` lines
+      should not appear at all)
+- [ ] decoded-residency figure (should sit near 29-30 MB, not 467 MB)
+- [ ] backward-scrub-within-a-GOP latency (designed trade-off: re-opens the
+      GOP and re-decodes from its keyframe — expect roughly a quarter
+      second, not instant, per the design doc's estimate)
+
+**Trade-off.** A backward scrub to a frame behind the window's start can no
+longer resume mid-GOP (there is nothing to resume — the whole-GOP buffer
+that made an arbitrary backward seek free is gone); it re-opens the
+containing GOP and re-decodes forward from that GOP's keyframe to the
+target frame. Forward playback and forward seeks within the currently open
+GOP are unaffected — the window simply keeps refilling from the same open
+stream.
+
+## 8. Future opportunities
+
+1. **Threaded thumbnail extraction.** The `browse.ts` thumbnail decoder
    does not use a worker (it creates a `Decoder` without one). Thumbnails
    are decoded one-shot, so this is acceptable, but a shared worker pool
    could parallelise thumbnail extraction for the browse grid.
 
-3. **WebAudio decode in worker.** The FLAC/Opus audio decode currently
+2. **WebAudio decode in worker.** The FLAC/Opus audio decode currently
    happens inside the WASM decoder (on the worker). The decoded PCM samples
    are sent back to the main thread for `AudioBuffer` playback. A dedicated
    audio-worklet approach could reduce audio latency further.
 
-4. **WASM thread + shared memory (`Atomics`).** If threading support is
+3. **WASM thread + shared memory (`Atomics`).** If threading support is
    added to the WASM decoder, the worker could decode multiple GOPs in
    parallel using `SharedArrayBuffer` for zero-copy output.

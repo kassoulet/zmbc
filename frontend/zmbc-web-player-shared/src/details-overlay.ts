@@ -92,7 +92,6 @@ export interface DetailsOverlayData {
   currentGopFrameCount: number;
   decodeTimes: number[];
   frameQueueLen: number;
-  nextQueueLen: number;
   cacheHit: boolean;
   hasCachedAudio: boolean;
   cachedAudioDuration: number;
@@ -108,13 +107,13 @@ export interface DetailsOverlayData {
   gopCacheBytes: number;
   /** Number of in-flight prefetch requests. */
   prefetchQueueLen: number;
-  /** Resident decoded RGBA (active + decode-ahead queue), in bytes. This is
+  /** Resident decoded RGBA in the bounded sliding window, in bytes. This is
    *  the dominant memory term during playback — ROADMAP . */
   decodedQueueBytes: number;
-  /** Background GOP pre-decodes launched; should track GOP boundaries. */
-  bgDecodesLaunched: number;
-  /** Pre-decode requests suppressed by the dedup guard / byte ceiling. */
-  bgDecodesSkipped: number;
+  /** Frame batches pulled from the worker since load — the sliding
+   *  window's real-activity counter, replacing the retired whole-GOP
+   *  decode-ahead's launched/skipped counts. */
+  batchesPulled: number;
   /** Audio-only pre-decodes that landed because the pixel ceiling had disabled
    *  the full pre-decode (OPUS.md F6). Optional so non-player callers can omit it. */
   audioOnlyPreDecodes?: number;
@@ -230,18 +229,7 @@ ${row("Crossed", `${g.boundaries}`)}${row(
         )}${
           g.silentGops > 0 ? row("Silent GOPs", bad(String(g.silentGops))) : ""
         }${
-          g.reasons.length > 0
-            ? row(
-                "Decode-ahead",
-                g.reasons
-                  .map(([r, n]) =>
-                    r === "prefetch-behind"
-                      ? warn(`${r} ${n}\u00d7`)
-                      : `${r} ${n}\u00d7`,
-                  )
-                  .join(" · "),
-              )
-            : ""
+          g.streamErrors > 0 ? row("Stream errors", bad(String(g.streamErrors))) : ""
         }    </div>
     `
       : "";
@@ -347,16 +335,12 @@ ${sizeRow}${bitrateRow}    </div>
         <span class="details-value">${data.frameQueueLen}</span>
       </div>
       <div class="details-row">
-        <span class="details-label">Pre-decode</span>
-        <span class="details-value">${data.nextQueueLen}${data.nextQueueLen > 0 ? ' <span class="details-note">ready</span>' : ''}</span>
-      </div>
-      <div class="details-row">
         <span class="details-label">Decoded buf.</span>
         <span class="details-value">${(data.decodedQueueBytes / (1024 * 1024)).toFixed(1)} MB</span>
       </div>
       <div class="details-row">
-        <span class="details-label">Pre-decode jobs</span>
-        <span class="details-value">${data.bgDecodesLaunched} run <span class="details-note">${data.bgDecodesSkipped} skipped</span></span>
+        <span class="details-label">Batches pulled</span>
+        <span class="details-value">${data.batchesPulled}</span>
       </div>
       <div class="details-row">
         <span class="details-label">Blocks decoded</span>

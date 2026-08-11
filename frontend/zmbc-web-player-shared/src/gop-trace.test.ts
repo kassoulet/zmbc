@@ -4,6 +4,7 @@ import {
   traceGopReset,
   traceGopSummary,
   installGopTraceHook,
+  gopTraceStats,
 } from "./gop-trace";
 
 /** The module is deliberately inert outside a browser so vitest output stays
@@ -59,17 +60,13 @@ describe("gop-trace", () => {
     });
   });
 
-  it("warns only on the predecode reason that makes a boundary synchronous", () => {
+  it("counts a mid-GOP stream error without disturbing other counters", () => {
     withWindow(() => {
       traceGopReset();
-      // Benign — the pipeline is working; must not shout.
-      traceGop({ kind: "predecode", block: 2, reason: "in-flight" });
-      traceGop({ kind: "predecode", block: 3, reason: "launched" });
-      expect(warns).toEqual([]);
-      // This one means the next boundary pays for a synchronous decode.
-      traceGop({ kind: "predecode", block: 5, reason: "prefetch-behind" });
+      traceGop({ kind: "stream-error", block: 4, detail: "frame batch failed" });
       expect(warns).toHaveLength(1);
-      expect(warns[0]).toContain("prefetch-behind");
+      expect(warns[0]).toContain("stream-error");
+      expect(warns[0]).toContain("blk#4");
     });
   });
 
@@ -90,7 +87,6 @@ describe("gop-trace", () => {
       traceGop({ kind: "swap", block: 1 });
       traceGop({ kind: "sync-decode", block: 2, ms: 190 });
       traceGop({ kind: "audio-silent", frame: 10 });
-      traceGop({ kind: "predecode", block: 2, reason: "prefetch-behind" });
       traceGopSummary();
 
       const sum = infos.find((l) => l.includes("SUMMARY"));
@@ -101,7 +97,31 @@ describe("gop-trace", () => {
       expect(sum).toContain("1 pre-decoded swap-ins");
       expect(sum).toContain("1 synchronous decodes");
       expect(sum).toContain("1 silent GOPs");
-      expect(sum).toContain("prefetch-behind 1×");
+      // No stream errors this session — the clause is omitted, not "0 stream
+      // errors" noise on every healthy summary.
+      expect(sum).not.toContain("stream error");
+    });
+  });
+
+  it("appends the stream-error count to the summary only when non-zero", () => {
+    withWindow(() => {
+      traceGopReset("demo.zmbc");
+      traceGop({ kind: "boundary", block: 1, ms: 4 });
+      traceGop({ kind: "stream-error", block: 1, detail: "truncated body" });
+      traceGop({ kind: "stream-error", block: 3, detail: "truncated body" });
+      traceGopSummary();
+
+      const sum = infos.find((l) => l.includes("SUMMARY"));
+      expect(sum).toContain("2 stream errors");
+    });
+  });
+
+  it("exposes stream errors through gopTraceStats(), wired to the overlay", () => {
+    withWindow(() => {
+      traceGopReset();
+      traceGop({ kind: "boundary", block: 1, ms: 4 });
+      traceGop({ kind: "stream-error", block: 2, detail: "truncated body" });
+      expect(gopTraceStats().streamErrors).toBe(1);
     });
   });
 
