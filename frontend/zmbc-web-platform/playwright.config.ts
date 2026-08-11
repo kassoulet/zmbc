@@ -12,6 +12,13 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
 export default defineConfig({
   testDir: "./tests",
   testMatch: "**/*.spec.ts",
+  // The measurement specs (decoded-residency, backward-scrub-latency,
+  // audio-boundary-glitch) time browser decode/fetch latencies that are
+  // sensitive to machine load — running them in parallel workers polluted
+  // the figures (a marginal 44.8 ms boundary stall appeared only when two
+  // heavy specs shared the machine). One worker keeps measurements
+  // deterministic; the suite is small enough that serial is fine.
+  workers: 1,
   fullyParallel: false,
   retries: 0,
   timeout: 120_000,

@@ -20,23 +20,49 @@ dependencies are transitive to all consumers unless otherwise noted.
 | [`flate2`](https://crates.io/crates/flate2) | 1 | zlib decompression for `CompressionType::Zlib` payloads (keyframes + delta frames + audio). **Encoder-side `flate2` is deprecated** (ROADMAP Phase 1) — `--mode zlib` emits a stderr warning; zstd is the default and recommended path. Decoder-side support is permanent for `.zmbc` files. |
 | [`zstd`](https://crates.io/crates/zstd) | 0.13 | Zstd decompression for `CompressionType::Zstd` payloads. Compiles for `wasm32-unknown-unknown` via the `wasm` feature. |
 
+### zmbc-avi
+
+In-process AVI demuxer + content-zoom detection shared by the native and WASM
+encoders. **This is what lets ZMBV+PCM DOSBox captures encode without ffmpeg.**
+
+| Crate | Version | Purpose |
+|---|---|---|
+| `zmbc-core` | — | (internal path dep) Frame/timing types for the demuxed stream. |
+| `byteorder` | 1.5 | Reading the AVI RIFF structure (fourcc chunks, `movi` list, header-only frame count). |
+
+### zmbv-decoder
+
+Self-contained ZMBV bitstream decoder (keyframes + delta/motion frames) —
+the in-process replacement for shelling out to ffmpeg's `libavcodec` ZMBV
+decoder on DOSBox captures.
+
+| Crate | Version | Purpose |
+|---|---|---|
+| `zmbc-core` | — | (internal path dep) Pixel-format + frame types. |
+| `flate2` | 1 | Decompressing the zlib-compressed ZMBV keyframe/delta payloads. |
+
 ### zmbc-encoder
 
 | Crate | Version | Purpose |
 |---|---|---|
 | `zmbc-core` | — | (internal path dep) Container types + codec for re-encode. |
+| `zmbc-avi` | — | (internal path dep) In-process AVI demux for the native ZMBV ingest path. |
+| `zmbv-decoder` | — | (internal path dep) In-process ZMBV bitstream decode — DOSBox captures skip ffmpeg entirely. |
 | `byteorder` | 1 | Writing header / GOP lead-in / at-start ZIDX index in little-endian. |
 | `crc32c` | 0.6 | Computing the trailer CRC-32C after writing all GopBlocks. |
-| [`clap`](https://crates.io/crates/clap) | 4 (derive) | CLI argument parsing (`pack`, `info`, `verify` subcommands). |
+| [`clap`](https://crates.io/crates/clap) | 4 (derive) | CLI argument parsing (`encode`, `info`, `verify`, `tags` subcommands, plus the META `show`/`set` helpers; the old `pack` name was removed 2026-08-02). |
 | [`claxon`](https://crates.io/crates/claxon) | 0.4 | FLAC decoder — used by the `verify` subcommand to validate per-GOP audio payloads. *Also a dev-dep of zmbc-core.* |
 | `flate2` | 1 | zlib compression for `--mode zlib` re-encode. **Deprecated for new encoding** — ROADMAP Phase 1 emits a stderr warning on `--mode zlib`. Retained (not yet removed) for back-compat with the existing CLI surface. |
 | `zstd` | 0.13 | Zstd compression (default) for re-encode. |
 | [`flacenc`](https://crates.io/crates/flacenc) | 0.5.1 | FLAC encoder — compresses per-GOP PCM audio into the `gop_audio_payload` block. *Also a dev-dep of zmbc-core.* |
-| [`signal-hook`](https://crates.io/crates/signal-hook) | 0.3 | Graceful shutdown on SIGINT/SIGTERM during long encodes. |
-| [`png`](https://crates.io/crates/png) | 0.17 | PNG encoding for embedded capture snapshots in `--report` HTML. |
+| [`opus`](https://crates.io/crates/opus) | 0.3 | In-process Opus **encoding** — raw §6.35 packet framing (no ffmpeg, no Ogg container) for `--audio-codec opus`. *Also a dev-dep of zmbc-decoder-wasm.* |
+| [`signal-hook`](https://crates.io/crates/signal-hook) | 0.4 | Graceful shutdown on SIGINT/SIGTERM during long encodes. |
+| [`png`](https://crates.io/crates/png) | 0.18 | PNG encoding for embedded capture snapshots in `--report` HTML. |
 | [`base64`](https://crates.io/crates/base64) | 0.22 | Base64-encode PNG snapshots for inline `data:image/png;base64,...` URIs in reports. |
+| [`ravif`](https://crates.io/crates/ravif) | 0.13 | AVIF encoding for the `--thumbgrid` contact sheets and report AVIF snapshots (`default-features = false`). |
+| [`rgb`](https://crates.io/crates/rgb) | 0.8 | Pixel-buffer types fed to `ravif` (and re-exported by it). |
 | [`serde_json`](https://crates.io/crates/serde_json) | 1 | Building the embedded thumbgrid JSON (base64 AVIF data URL + fixed grid geometry) for the `--report` HTML plot. |
-| [`indicatif`](https://crates.io/crates/indicatif) | 0.17 | Progress bar during encode (frames processed / GOPs written). |
+| [`indicatif`](https://crates.io/crates/indicatif) | 0.18 | Progress bar during encode (frames processed / GOPs written). |
 
 ### zmbc-player
 
@@ -44,10 +70,14 @@ dependencies are transitive to all consumers unless otherwise noted.
 |---|---|---|
 | `zmbc-core` | — | (internal path dep) Container parsing + codec decode for playback. |
 | `claxon` | 0.4 | FLAC decode — decompresses per-GOP `gop_audio_payload` to PCM for audio output. |
-| [`cpal`](https://crates.io/crates/cpal) | 0.15 | Cross-platform audio output (PCM ring buffer → physical device). |
-| [`eframe`](https://crates.io/crates/eframe) | 0.31 | Desktop window + event loop (wraps egui + winit). Provides the player UI (toolbar, scrubber, OSD, debug dashboard). |
-| [`opus`](https://crates.io/crates/opus) | 0.3 | Opus decode — decompresses per-GOP `gop_audio_payload` to PCM for audio output. *Also a dev-dep of zmbc-encoder.* |
-| `png` | 0.17 | PNG screenshot export (`ZMBC_PLAYER_SCREENSHOT=1`). |
+| [`cpal`](https://crates.io/crates/cpal) | 0.18 | Cross-platform audio output (PCM ring buffer → physical device). |
+| [`eframe`](https://crates.io/crates/eframe) | 0.35 | Desktop window + event loop (wraps egui + winit). Provides the player UI (toolbar, scrubber, OSD, debug dashboard, A/B compare). |
+| [`egui_glow`](https://crates.io/crates/egui_glow) | 0.35 | egui's glow backend — the render backend that matches eframe 0.35. |
+| [`glow`](https://crates.io/crates/glow) | 0.17 | Raw OpenGL ES wrapper used for the CRT shader post-processing pass. |
+| [`opus`](https://crates.io/crates/opus) | 0.3 | Opus decode — decompresses per-GOP `gop_audio_payload` to PCM for audio output. |
+| `png` | 0.18 | PNG screenshot export (`ZMBC_PLAYER_SCREENSHOT=1`). |
+| [`ravif`](https://crates.io/crates/ravif) | 0.13 | AVIF frame export alongside the PNG path (`threading` feature enabled). |
+| [`rgb`](https://crates.io/crates/rgb) | 0.8 | Pixel-buffer types fed to `ravif`. |
 
 ### zmbc-decoder-wasm (wasm)
 
@@ -56,18 +86,41 @@ dependencies are transitive to all consumers unless otherwise noted.
 | `zmbc-core` | — | (internal path dep) Container parsing + codec decode, compiled for `wasm32-unknown-unknown`. |
 | [`wasm-bindgen`](https://crates.io/crates/wasm-bindgen) | 0.2 | JS ↔ Rust bindings. Exposes `ZmbcWasmDecoder` as a JavaScript class. |
 | [`js-sys`](https://crates.io/crates/js-sys) | 0.3 | Low-level JS interop for typed array buffers. |
-| [`opus-decoder`](https://crates.io/crates/opus-decoder) | 0.1.1 (**vendored**) | Pure-Rust Opus packet decode for the raw §6.35 packet path. **Vendored** at `vendor/opus-decoder` via `[patch.crates-io]` (see the root `Cargo.toml`) with a one-line CELT collapse-mask clamp (`blocks ≤ 8`, matching libopus `IMIN(b, 8)`); upstream overflow-panics in debug builds on transient-heavy packets. See `vendor/opus-decoder/README.patch.md`. |
+| [`console_error_panic_hook`](https://crates.io/crates/console_error_panic_hook) | 0.1 | Routes Rust panics to `console.error` with a readable message instead of a wasm abort trap. |
+| [`opus-decoder`](https://crates.io/crates/opus-decoder) | 0.1.1 (**vendored**) | Pure-Rust Opus packet decode for the raw §6.35 packet path (legacy fallback — the browser WebCodecs `AudioDecoder` is the primary path, see §J). **Vendored** at `vendor/opus-decoder` via `[patch.crates-io]` (see the root `Cargo.toml`) with a one-line CELT collapse-mask clamp (`blocks ≤ 8`, matching libopus `IMIN(b, 8)`); upstream overflow-panics in debug builds on transient-heavy packets. See `vendor/opus-decoder/README.patch.md`. |
+
+### zmbc-encoder-wasm (wasm, workspace-EXCLUDED)
+
+Browser AVI (ZMBV) → `.zmbc` encoder. Not a workspace member — built via
+`wasm-pack build crates/zmbc-encoder-wasm --target web` into
+`frontend/zmbc-web-platform/pkg-encoder` (npm package name `zmbc-web-encoder`).
+
+| Crate | Version | Purpose |
+|---|---|---|
+| `zmbc-core` | — | (internal path dep) Container types + codec for in-browser encode. |
+| `zmbc-avi` | — | (internal path dep) In-process AVI demux (header-only frame count + per-frame chunk walk). |
+| `zmbv-decoder` | — | (internal path dep) In-process ZMBV bitstream decode. |
+| `wasm-bindgen` | 0.2 | JS ↔ Rust bindings for the encoder entry points. |
+| `js-sys` | 0.3 | Typed-array interop for the input AVI bytes. |
+| `flacenc` | 0.5.1 | Per-GOP FLAC audio encoding. |
+| `zstd` | 0.13 | Zstd compression of keyframes/deltas (`wasm` feature). |
+| `flate2` | 1 | zlib compression for the legacy `--mode zlib` path. |
+| `byteorder` | 1.5 | RIFF chunk reading / little-endian output writing. |
+| `serde_json` | 1 | Thumbgrid layout JSON in the encode report. |
 
 ### zmbc-inspect
 
 | Crate | Version | Purpose |
 |---|---|---|
 | `zmbc-core` | — | (internal path dep) Container parsing + codec decode for ZMBC files. |
-| `clap` | 4 (derive) | CLI argument parsing (`zmbc` subcommand). |
-| `png` | 0.17 | PNG encoding for snapshot frames in HTML reports. |
+| `clap` | 4 (derive) | CLI argument parsing (`zmbc`, `validate`, `thumbgrid` subcommands). |
+| `png` | 0.18 | PNG encoding for snapshot frames in HTML reports. |
 | `base64` | 0.22 | Base64-encode PNG snapshots for inline `data:` URIs. |
 | `flate2` | 1 | zlib decompression for `CompressionType::Zlib` payloads (inspect reads legacy `.zmbc` files). |
 | `byteorder` | 1.5 | Little-endian read/write for flat binary container parsing. |
+| [`ravif`](https://crates.io/crates/ravif) | 0.13 | AVIF encoding for `thumbgrid` / report AVIF snapshots (`default-features = false`). |
+| [`rgb`](https://crates.io/crates/rgb) | 0.8 | Pixel-buffer types fed to `ravif`. |
+| `serde` / `serde_json` | 1 | JSON report + `validate` output serialization (`--json`). |
 
 ### zmbc-worker-sheet
 
@@ -108,11 +161,13 @@ These are not linked in release builds.
 |---|---|---|---|
 | `claxon` | 0.4 | zmbc-core (dev) | FLAC decode in `flac_audio_pipeline_round_trip.rs` integration test. |
 | `flacenc` | 0.5.1 | zmbc-core (dev) | FLAC encode in `multi_gop_flac_audio_slices.rs` integration test. |
-| `flate2` | 1 | zmbc-core (dev), zmbc-decoder-wasm (dev) | zlib compress for test fixture synthesis. |
+| `flate2` | 1 | zmbc-core (dev), zmbc-avi (dev), zmbc-decoder-wasm (dev) | zlib compress for test fixture synthesis. |
 | `zstd` | 0.13 | zmbc-core (dev) | Zstd compress for test fixture synthesis. |
-| `opus` | 0.3 | zmbc-encoder (dev) | Opus decode in e2e audio pipeline test. |
-| [`wasm-bindgen-test`](https://crates.io/crates/wasm-bindgen-test) | 0.3 | zmbc-decoder-wasm (dev) | Running Rust tests under a Node.js wasm runtime. |
-| [`jszip`](https://crates.io/crates/jszip) | 3.10.1 | zmbc-web-platform (npm dev) | Used in vitest tests for binary fixture handling. |
+| `opus` | 0.3 | zmbc-decoder-wasm (dev) | Opus packet synthesis for the raw §6.35 decoder tests. *(zmbc-encoder's runtime `opus` is listed in §A.)* |
+| [`wasm-bindgen-test`](https://crates.io/crates/wasm-bindgen-test) | 0.3 | zmbc-decoder-wasm (dev) | Running Rust tests under a Node.js wasm runtime (`wasm-pack test --node`). |
+| [`criterion`](https://crates.io/crates/criterion) | 0.8 | zmbc-core (bench) | Codec + per-frame math micro-benchmarks (`cargo bench -p zmbc-core`, `codec_bench`). |
+| [`tempfile`](https://crates.io/crates/tempfile) | 3 | zmbc-player (dev) | Temporary files for player integration tests. |
+| `zmbc-encoder` | — | zmbc-decoder-wasm (dev) | (internal path dep) `build_header` factory used to synthesize test fixtures in lockstep with the encoder. |
 
 ---
 
@@ -122,13 +177,14 @@ These programs must be installed on the **host system** (not managed by Cargo).
 
 | Tool | Required by | Version | Purpose |
 |---|---|---|---|
-| **`ffmpeg`** | zmbc-encoder (pack), zmbc-player (ffmpeg-backed ) | ≥ 4.x with `zmbv` codec compiled in | Source video demux / decode (encoder); future general-playback backend (player). The encoder pipes raw video frames + PCM audio through `ffmpeg`'s `libavcodec` ZMBV decoder in the `--from-video` path. |
-| **`ffprobe`** | zmbc-encoder (pack) | ≥ 4.x (shipped with ffmpeg) | Source video metadata extraction (width, height, pixel format, framerate, audio params, duration, bitrate) via `-show_entries`. |
+| **`ffmpeg`** | zmbc-encoder (non-ZMBV `--from-video` ingest, external audio) | ≥ 4.x | Decodes **non-ZMBV** source formats (MKV, MPEG-TS, NUT, WebM, arbitrary audio files) — the streaming pipe in `streaming.rs::run_encode_from_video` and the PCM extraction in `audio.rs`. **ZMBV+PCM DOSBox captures do NOT need ffmpeg**: they are demuxed/decoded in-process by `zmbc-avi` + `zmbv-decoder` (commit `87e5917`). |
+| **`ffprobe`** | zmbc-encoder (non-ZMBV `--from-video` ingest) | ≥ 4.x (shipped with ffmpeg) | Source video metadata extraction (width, height, pixel format, framerate, audio params, duration) via `-show_entries`; a second `-count_frames` pass recovers the exact frame count for containers that don't store `nb_frames`. The native ZMBV path derives everything from the AVI header instead. |
 
-Check for ffmpeg availability:
+Check for ffmpeg availability (any stock build — the ZMBV codec is *not*
+required, the native path decodes ZMBV in-process):
 ```bash
-ffmpeg -codecs 2>/dev/null | grep -i zmbv   # must return a line
-ffprobe -version >/dev/null                  # must exit 0
+ffmpeg -version >/dev/null   # must exit 0
+ffprobe -version >/dev/null  # must exit 0
 ```
 
 ---
@@ -139,9 +195,14 @@ ffprobe -version >/dev/null                  # must exit 0
 |---|---|---|---|
 | **Rust toolchain** | All crates | `1.97.0` (pinned in [`rust-toolchain.toml`](../rust-toolchain.toml)) | Compiles all Rust crates. Managed via `rustup`. |
 | **Cargo** | All crates | Shipped with Rust toolchain | Build system for all Rust code. |
-| **`wasm-pack`** | zmbc-decoder-wasm (wasm) | ≥ 0.12 | Builds zmbc-decoder-wasm to `wasm32-unknown-unknown` for the web player. |
-| **Node.js** | zmbc-web-platform, zmbc-web-platform | ≥ 18 | Runs the Vite dev server and builds the TypeScript web shells. |
+| **`wasm-pack`** | zmbc-decoder-wasm, zmbc-encoder-wasm | ≥ 0.13 (CI pins 0.13.1) | Builds the wasm crates to `wasm32-unknown-unknown` for the web player (`npm run build:wasm*`). |
+| **Node.js** | zmbc-web-platform, zmbc-web-player-shared | ≥ 20 (Vite 8 / Vitest 4 floor; CI pins Node 22) | Runs the Vite dev server and builds the TypeScript web shells. |
 | **npm** | Web players | Shipped with Node.js | Installs npm dependencies for the web shells. |
+
+**Dev-profile exception:** the root `Cargo.toml` sets `opt-level = 3` for
+`[profile.dev.package.rav1e]` and `[profile.dev.package.ravif]` — rav1e is
+~70× slower unoptimized, which made dev-build thumbgrid/report AVIF snapshots
+take ~35 s per GOP grid instead of ~1 s.
 
 ---
 
@@ -153,7 +214,8 @@ These are internal workspace packages (not third-party):
 
 | Package | Location | Type |
 |---|---|---|
-| `zmbc-decoder-wasm` | `zmbc-web-platform/pkg` | Compiled wasm + JS bindings |
+| `zmbc-decoder-wasm` | `zmbc-web-platform/pkg` | Compiled wasm + JS bindings (decoder) |
+| `zmbc-web-encoder` | `zmbc-web-platform/pkg-encoder` | Compiled wasm + JS bindings (AVI→ZMBC encoder) |
 | `zmbc-web-player-shared` | `zmbc-web-player-shared/` | Shared TypeScript modules (decoder, renderer, shaders, audio, theme, dom) |
 
 ### Dev / build tools
@@ -166,13 +228,15 @@ These are internal workspace packages (not third-party):
 | [`@types/node`](https://www.npmjs.com/package/@types/node) | ^26.1 | Web players | TypeScript type definitions for Node.js APIs (used in vitest environment). |
 | [`jsdom`](https://www.npmjs.com/package/jsdom) | ^29.1 | zmbc-web-player-shared | DOM environment for vitest (needed by `theme.test.ts`). |
 | [`jszip`](https://www.npmjs.com/package/jszip) | ^3.10 | zmbc-web-platform | Binary fixture handling in vitest tests. |
+| [`@playwright/test`](https://www.npmjs.com/package/@playwright/test) | ^1.61 | zmbc-web-platform | End-to-end browser specs (`npm run test:e2e`). |
+| [`pi`](https://www.npmjs.com/package/pi) | ^2.0 | root (stray) | Pi-digits calculator — **unused anywhere** (no imports); added accidentally in the `c2bfa08` docs commit. Candidate for removal from the root `package.json`. |
 
 ---
 
 ## F. Platform-specific system dependencies (Linux only)
 
 Required for compiling the desktop player (`zmbc-player`), which pulls in
-`eframe` (egui → winit → x11/wayland) and `cpal` (→ ALSA).
+`eframe` 0.35 (egui → winit → x11/wayland) and `cpal` (→ ALSA).
 
 Install on Ubuntu/Debian:
 ```bash
@@ -195,7 +259,9 @@ CI installs these via the `apt-get` step in [`.github/workflows/ci.yml`](../.git
 | `libssl-dev` | eframe (networking) | TLS for any network features. |
 | `libgtk-3-dev` | eframe (file dialog) | Native file-open/save dialogs (optional, egui fallback present). |
 | `libasound2-dev` | cpal | ALSA audio backend. |
-| `ffmpeg` | zmbc-encoder | Runtime dependency (see §C above). Also provides the `libavcodec` development headers if needed. |---
+| `ffmpeg` | zmbc-encoder | Runtime dependency for non-ZMBV sources (see §C above). Also provides the `libavcodec` development headers if needed. |
+
+---
 
 ## G. CI-only dependencies
 
@@ -215,8 +281,10 @@ These tools are installed and used only in CI ([`.github/workflows/ci.yml`](../.
 
 | Feature flag | Crate | What it enables |
 |---|---|---|
-| `wasm` | zstd (in zmbc-core) | Compiles zstd for `wasm32-unknown-unknown` (no ASM backends). Always enabled for zmbc-core. |
+| `wasm` | zstd (in zmbc-core, zmbc-encoder-wasm) | Compiles zstd for `wasm32-unknown-unknown` (no ASM backends). Always enabled for zmbc-core. |
 | `derive` | clap (in zmbc-encoder, zmbc-inspect) | Enables `#[derive(Parser)]` / `#[derive(Subcommand)]` derive macros for CLI structs. |
+| `d1` | worker (in zmbc-worker) | D1 database bindings (`D1Database`/`D1Type`) for the catalog row write. |
+| `threading` | ravif (in zmbc-player) | Parallel AVIF encode for player frame export. |
 | `memory-budget-assert` | zmbc-core (optional) | Emits `eprintln!` warning when a GOP's decoded pixel buffer exceeds 1 GiB. Off by default. |
 
 ---
@@ -253,10 +321,11 @@ site.
 | **`fetch()`** | `decoder.ts`, `browse.ts`, `watch.ts`, `studio.ts`, `upload.ts`, `manifest.ts` | HTTP I/O for `.zmbc` file data (with `Range`/`Content-Range` headers), `catalog.json`, `.meta.json` sidecars, and Pouët API queries. The streaming pipeline in `decoder.ts::ZmbcRemoteFile` sends `Range` requests for header bytes followed by per-GOP block fetches — every frame served to the decoder arrives through a `fetch()` call. |
 | **`Web Worker`** (`new Worker()`, `postMessage()`, `onmessage`) | `watch.ts`, `simple-player.ts`, `browse.ts`, `encode.ts`, `upload.ts`, `decode-worker.ts`, `encode-worker.ts` | Off-main-thread WASM decode (watch, browse thumbnails) and AVI→ZMBC encode (encode, upload). The main thread sends raw block bytes via `postMessage()` and receives decoded RGBA frames back — the animation loop never blocks on WASM. |
 | **`requestAnimationFrame()`** | `watch.ts`, `simple-player.ts`, `browse.ts` | Browser-composited animation loop for playback. Each frame reads the next decoded frame from the queue and uploads it to WebGL. Falls back gracefully when the tab is backgrounded (browser throttles to ~1 fps). |
-| **`AudioContext`** / Web Audio API (`decodeAudioData()`, `AudioBufferSourceNode`, `GainNode`, `createBufferSource()`, `AudioBuffer`) | `audio.ts` (shared), `audio-player.test.ts` | Decodes per-GOP FLAC bytes into PCM `AudioBuffer`s, manages GOP-boundary crossfade via `GainNode` gain ramps, and drives physical audio output. Created lazily on first `play()` call; state-managed through `resume()`/`close()`. |
+| **`AudioContext`** / Web Audio API (`decodeAudioData()`, `AudioBufferSourceNode`, `GainNode`, `createBufferSource()`, `AudioBuffer`) | `audio.ts` (shared), `audio-player.test.ts` | Decodes per-GOP **FLAC** bytes into PCM `AudioBuffers`, manages GOP-boundary crossfade via `GainNode` gain ramps, and drives physical audio output. Created lazily on first `play()` call; state-managed through `resume()`/`close()`. |
+| **WebCodecs `AudioDecoder`** | `opus-webcodecs.ts`, `audio.ts` | Decodes raw §6.35 **Opus** GOP packets via the browser's native Opus decoder (since 2026-08-09; replaces the below-real-time pure-Rust wasm path for Opus files). Hands packet payloads to `AudioDecoder` and collects decoded `AudioData` into GOP-aligned PCM buffers. Fails back to the wasm `opus-decoder` path when unavailable. |
 | **`WebGL2RenderingContext`** (`canvas.getContext("webgl2")`, `texImage2D()`, shader compilation) | `renderer.ts`, `shaders.ts` | GPU-accelerated nearest-neighbour texture upload and optional CRT-post-processing fragment shaders. `canvas.getContext("webgl2")` is called once in the constructor; failure throws early and prevents playback. |
 | **`URL.createObjectURL()`** | `studio.ts`, `browse.ts`, `encode.ts`, `simple-player.ts`, `upload.ts`, `storage.ts` | Creates downloadable blob URLs for encoded `.zmbc` files, `.meta.json` sidecars, and IndexedDB-stored videos. Each `createObjectURL()` call is paired with a `revokeObjectURL()` on cleanup or download. |
-| **`localStorage`** | `theme.ts` | Persists the user's light/dark theme preference across sessions. Accessed via `localStorage.getItem()`/`setItem()` with a try/catch guard for private-browsing modes where writes throw. |
+| **`localStorage`** | `theme.ts`, `user-preferences.ts` | Persists the user's light/dark theme and player-scaling preference across sessions. Accessed via `localStorage.getItem()`/`setItem()` with a try/catch guard for private-browsing modes where writes throw. |
 | **`indexedDB`** | `storage.ts`, `upload.ts` | Offline-capable storage for uploaded `.zmbc` files. Used as a fallback when S3 upload is unavailable (local dev) or as the primary store for in-browser encodes. Backs the browse grid's "Local" section. |
 | **`canvas.toBlob()`** | `image-format.ts` | Encodes canvas pixels to PNG or AVIF for thumbnail generation (studio thumbnail picker, browse card captures). Attempts `image/avif` first with a PNG fallback. |
 | **`AbortSignal.timeout()`** | `manifest.ts`, `studio.ts`, `browse.ts` | HTTP request timeout (typically 3–10 s) to prevent hung fetches from blocking the UI indefinitely. Used by `catalog.json` fetch, `.meta.json` fetch, and Pouët API calls. |
@@ -272,9 +341,44 @@ site.
 - The `fetch()` + `Range` header combination is the **only** data transport
  for streaming playback. No WebSocket, no Media Source Extension, no
  custom protocol handler.
-- Audio is routed through `AudioContext.decodeAudioData()` (the browser's
- built-in FLAC decoder for per-GOP FLAC bytes) rather than a custom WASM
- FLAC pipeline — the browser already ships a hardware-accelerated
- decoder.
+- Audio decode is delegated to the browser wherever possible: **FLAC**
+ GOPs route through `AudioContext.decodeAudioData()` (the browser's
+ built-in FLAC decoder) and **Opus** GOPs through the WebCodecs
+ `AudioDecoder` — the pure-Rust wasm `opus-decoder` remains only as the
+ fallback path (it measured 0.76× real-time vs the browser's native
+ decoder; see ROADMAP/PERF).
 - `WebGL2RenderingContext` is **always** the rendering target. There is no
  2D canvas fallback; on systems without WebGL2 the player throws early.
+
+---
+
+## K. Python backend service dependencies
+
+The FastAPI services under [`backend/`](../backend/) are Python 3 services
+(pip-installed via their `requirements.txt`; not managed by Cargo).
+
+### zmbc-encode-farm
+
+Batch-encode orchestrator + web dashboard (AVI → ZMBC/MKV workers, Pouët
+metadata review, concat groups). Shells out to the `zmbc-encoder` binary
+and `ffmpeg` on the host.
+
+| Package | Version | Purpose |
+|---|---|---|
+| [`fastapi`](https://pypi.org/project/fastapi/) | ≥ 0.115 | Web framework for the operator dashboard + API. |
+| [`uvicorn[standard]`](https://pypi.org/project/uvicorn/) | ≥ 0.34 | ASGI server. |
+| [`jinja2`](https://pypi.org/project/Jinja2/) | ≥ 3.1 | HTML templating for the `/metadata` review page. |
+| [`pyyaml`](https://pypi.org/project/PyYAML/) | ≥ 6 | Parsing `config.yaml`. |
+
+### zmbc-s3-presign
+
+Presigned-POST upload relay (:8001) — receives uploads from the web
+player's upload portal and relays them to an S3-compatible store with
+SigV4, stamping `.meta.json` sidecars.
+
+| Package | Version | Purpose |
+|---|---|---|
+| [`fastapi`](https://pypi.org/project/fastapi/) | ≥ 0.115 | Web framework for the `/`, `/upload`, `/health` routes. |
+| [`uvicorn[standard]`](https://pypi.org/project/uvicorn/) | ≥ 0.34 | ASGI server. |
+| [`boto3`](https://pypi.org/project/boto3/) | ≥ 1.28 | S3 client — `put_object` relay with SigV4 signing. |
+| [`python-multipart`](https://pypi.org/project/python-multipart/) | ≥ 0.0.9 | Multipart upload parsing. |

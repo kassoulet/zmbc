@@ -15,6 +15,100 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Changed
 
+- **PERF.md §7 scrub-latency TODO closed — backward-scrub-within-a-GOP
+  latency measured in a real browser (2026-08-11).** The design doc's
+  "~quarter second" estimate is essentially right. New live e2e
+  `tests/backward-scrub-latency.spec.ts` (800×600 fixture) times paused
+  scrubber moves in-page (`performance.now()` from the `input` dispatch to
+  the `#info` update — the harness's `Date.now()`+`getByText` polling
+  added ~0.4 s of infrastructure overhead, so in-page timing is the
+  canonical user-perceived figure), cross-checked against the
+  `[zm-gop] open blk#…` reopen line: within-GOP (11 frames re-decoded)
+  **47-60 ms end-to-end** across runs; full-GOP (all 255 frames re-decoded
+  from the keyframe) **~360-400 ms end-to-end** across runs (open ~7-16
+  ms, decoder-internal
+  352-357 ms to target, the rest ~50 ms of batch round trips). The e2e
+  asserts < 1 s / < 2 s and requires a fresh `open blk#` line per scrub
+  so a cache-hit fast path can't be mistaken for the reopen. Spec + docs
+  only.
+
+- **PERF.md §7 residency TODO closed — decoded-residency measured in a real
+  browser: 29.3 MiB peak at 800×600, not 467 MB (2026-08-11).** New live e2e
+  `tests/decoded-residency.spec.ts` plays a fresh encode of the 800×600
+  capture (`astral_blur_004.mkv` 4×-looped to ~41 s, encoded to the
+  gitignored media dir) and samples the F1 overlay's "Decoded buf." row
+  (the §7-named surface) during playback: **peak 29.3 MiB** over 45 s / 23
+  samples — exactly `WINDOW_FRAMES × frame size` (16 × 1.83 MiB), ~15.9×
+  below the 466.9 MiB whole-GOP figure, asserting < 60 MiB plus a
+  boundaries-crossed guard (window actually refilled). Caveat recorded in
+  §7: the overlay row measures only the main-thread window; the ~75 MiB
+  structural estimate also counts worker/scratch/recycled transients.
+  Notable discovery en route: the pre-existing `astral_blur.zmbc` in the
+  media dir decodes at 320×200 despite its 800×600 header (per-GOP block
+  dims), which would have understated the measurement — the spec uses a
+  fresh encode. Spec + docs only, no production code touched.
+
+- **A/V gaps at GOP boundaries fixed — two root causes in the boundary's
+  audio path, both proven by a live browser run (2026-08-11).** Cause 1:
+  `decode_gop_audio_only` (the F6 audio-only prefetch) parsed the block
+  bytes WITHOUT stripping the fourcc `GOP\0` chunk envelope that
+  `open_gop_stream` / `decode_frame_block` strip via
+  `block_payload_from_bytes` — so on every modern chunked file the
+  prefetch failed ("frame block size … exceeds max allowed payload"),
+  retried ~1,100 times over 30 s, and every GOP boundary fell back to
+  decoding the GOP's Opus inline. Cause 2 (latent): even on a prefetch
+  hit, the worker's `openGopStream` awaited `readAudio` BEFORE replying
+  `gopStreamOpened`, blocking the video stream open behind a duplicate
+  whole-GOP audio decode (27–120 ms). Fix: chunk-envelope strip in
+  `decode_gop_audio_only`; new `skip_audio` param on wasm
+  `open_gop_stream` (skips `resolve_block_audio`); `skipAudio` on the
+  worker's `openGopStream` message (skips `readAudio`); `decoder.ts`
+  `_openStream` passes it when the prefetch delivered this block's PCM
+  (`_audioOnlyCompletedBlock === blockIndex`). When the prefetch hit, the
+  boundary now opens with NO audio decode; on a miss, inline decode is
+  unchanged (safe). Tests: Rust — the skip path (the same
+  unparseable-audio block that errors with `skip_audio=false` opens fine
+  with `true`) and the chunked-envelope regression (`decode_gop_audio_only`
+  on a `write_chunk`-wrapped block parses instead of failing the size
+  check); TS — `decoder-streaming.test.ts` pins `skipAudio` true on
+  prefetch-delivered and false on missed; new live e2e
+  `audio-boundary-glitch.spec.ts` plays a real Opus capture for 30 s and
+  asserts ≥1 boundary crossed with **0 prefetch misses and 0 stalls**
+  (pre-fix: ~1,100 misses). Closes the first PERF.md §7 browser-measurement
+  TODO (GOP-boundary stall). 550 shared tests green; platform tsc clean;
+  cargo test 28/28 on zmbc-decoder-wasm; clippy no new warnings.
+
+- **Fetch-policy editor in the F1 details overlay (2026-08-11).** The
+  tunable GOP depth / request floor / request cap can now be edited in-UI:
+  number inputs (depth, floor in KB, cap in MB) prefilled with the active
+  policy, plus Apply/Reset. Apply persists (`saveFetchPolicy`) and applies
+  live via the new `Decoder.setFetchPolicy()` (normalizes, replaces the
+  instance knobs, refires `refreshPrefetch()` so the very next batch is
+  planned under the new policy); Reset restores the defaults. The overlay
+  rebuilds its HTML every rendered frame, so per-frame rebuilds are skipped
+  while an editor input is focused (no mid-keystroke clobbering) and the
+  buttons are wired via one delegated container listener. Empty fields
+  fall back to that field's default instead of clamping to the minimum.
+  Tests: overlay builder + controller (prefill, apply, reset, empty-field
+  default, focus-guard) and a streaming test pinning that `setFetchPolicy`
+  re-sizes the next batch mid-session. 547 shared tests green.
+
+- **Streaming fetch policy is user-tunable (2026-08-11).** The 1 MiB
+  request floor, the ≥2-GOP cache depth and the 8 MiB request cap are now
+  settable via URL params (`?fetchFloor=…&fetchGops=…&fetchCap=…`) or a
+  persisted preference, so power users can trade bandwidth for latency.
+  New shared `fetch-policy.ts` owns `DecoderFetchPolicy` (defaults
+  identical to the old constants; `normalizeFetchPolicy` clamps every
+  field and raises the cap to the floor when the cap is below it, rather
+  than silently dropping the floor). `Decoder` and `ZmbcRemoteFile.open`
+  take the policy; watch + simple-player resolve URL params first, then
+  the saved preference; the details overlay shows the active policy. URL
+  wins over the stored pref so shareable links work without touching
+  saved settings. Tests: `fetch-policy.test.ts` (12), custom-policy
+  fetch-span cases in `decoder-streaming.test.ts`, a custom-floor
+  initial-read test in `decoder-remote.test.ts`, and preference
+  persistence/clamp tests. 538 shared tests green.
+
 - **Streaming web playback decodes a bounded sliding window instead of a
   whole GOP (2026-08-11, ROADMAP ).** The streaming path used to
   accumulate an entire GOP block into one RGBA buffer in

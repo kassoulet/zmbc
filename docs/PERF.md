@@ -389,12 +389,58 @@ structural claims from the code, not measurements — this environment has no
 browser and not the specific 800×600 fixture the 1228 ms/466.9 MiB trace was
 captured against. Record, from `window.__zmbcGopTrace()` and the F1
 overlay's "Decoded buf." row against that same fixture:
-- [ ] GOP-boundary stall (should be single-digit ms; `pixel-ceiling` lines
-      should not appear at all)
-- [ ] decoded-residency figure (should sit near 70-80 MB, not 467 MB)
-- [ ] backward-scrub-within-a-GOP latency (designed trade-off: re-opens the
-      GOP and re-decodes from its keyframe — expect roughly a quarter
-      second, not instant, per the design doc's estimate)
+- [x] GOP-boundary stall (should be single-digit ms; `pixel-ceiling` lines
+      should not appear at all) — **measured 2026-08-11** via the new live
+      e2e `tests/audio-boundary-glitch.spec.ts` (real Opus capture,
+      andropolis ~19.3k frames @ 50 fps, 30 s of playback): **0 stalls** and
+      **0 audio-prefetch misses** post-fix. The measurement doubled as the
+      bug hunt: pre-fix the run reported **~1,100 prefetch misses**, i.e.
+      every boundary decoded the GOP's Opus inline — the audible gap.
+      Root cause was NOT the window but the boundary's audio path:
+      `decode_gop_audio_only` failed on chunked files (it didn't strip the
+      `GOP\0` envelope) and `openGopStream` re-decoded audio even on a
+      prefetch hit (now skippable via `skipAudio`). See ROADMAP Recently
+      Landed (2026-08-11).
+- [x] decoded-residency figure (should sit near 70-80 MB, not 467 MB) —
+      **measured 2026-08-11**: peak **29.3 MiB** at genuine 800×600. The
+      new live e2e `tests/decoded-residency.spec.ts` plays a fresh encode of
+      the 800×600 capture `videos/avi-repack/astral_blur_004.mkv` (4×-looped
+      to ~41 s; encoded to `astral_blur_004.zmbc`, gitignored media) and
+      reads the F1 overlay's "Decoded buf." row while playing: **peak 29.3
+      MiB** across 23 samples over 45 s — exactly the structural max
+      `WINDOW_FRAMES × frame size` (16 × 1.83 MiB), a **~15.9× reduction**
+      from the 466.9 MiB whole-GOP trace. Caveats: `decodedQueueBytes`
+      surfaces only the main-thread window; the ~75 MiB structural estimate
+      additionally counts the worker response in flight, the wasm scratch
+      buffer and the evicted-buffer hand-back queue (no single getter
+      covers them). Also note the pre-existing `astral_blur.zmbc` in the
+      media dir decodes at 320×200 despite its 800×600 header (per-GOP
+      block dims), so it would have understated the measurement — the spec
+      uses the fresh encode instead.
+- [x] backward-scrub-within-a-GOP latency (designed trade-off: re-opens the
+      GOP and re-decodes from its keyframe) — **measured 2026-08-11**: the
+      design doc's "roughly a quarter second" estimate is essentially
+      right for the worst case, and typical within-GOP scrubs are far
+      cheaper. New live e2e `tests/backward-scrub-latency.spec.ts` (same
+      800×600 fixture as the residency spec) times paused scrubber moves
+      in-page (`performance.now()` from the `input` dispatch to the `#info`
+      update — the harness's `Date.now()`+`getByText` polling added ~0.4 s
+      of infrastructure overhead to the figures, so the in-page timing is
+      the canonical user-perceived number), with the `[zm-gop] open blk#…`
+      line as a reopen cross-check: **within-GOP (750→520, 11 frames
+      re-decoded): 47-60 ms end-to-end across runs** (open ~8-10 ms +
+      decoder-internal 33 ms to target); **full-GOP (770→764, all 255
+      frames re-decoded from the keyframe): ~360-400 ms end-to-end across
+      runs** (open ~7-16 ms + decoder-internal 352-357 ms to target; the
+      remaining ~50 ms is the
+      ~32 `BATCH_FRAMES`-sized batch round trips back to the target). So a
+      deep backward scrub into the previously-played GOP costs ~0.4 s of
+      perceived latency at 800×600 — roughly confirming the design
+      estimate (measured ~1.6× its ~0.25 s); typical within-GOP scrubs are
+      ~50-60 ms. The e2e asserts < 1 s
+      (within-GOP) / < 2 s (full-GOP) and requires a fresh `open blk#`
+      line per scrub so a cache-hit fast path cannot be mistaken for the
+      real thing.
 
 **Trade-off.** A backward scrub to a frame behind the window's start can no
 longer resume mid-GOP (there is nothing to resume — the whole-GOP buffer
