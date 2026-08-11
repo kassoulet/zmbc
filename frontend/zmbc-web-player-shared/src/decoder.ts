@@ -1877,9 +1877,20 @@ export class Decoder {
           { blockBytes: copy.buffer, gopStartFrame: startFrame },
           [copy.buffer],
         );
-        if (!this._leaseValid(lease)) return;
-        if (!res.pcm || res.pcm.length === 0) return;
+        if (!this._leaseValid(lease)) {
+          traceGop({ kind: "audio-prefetch-miss", block: nextIdx, detail: "(superseded)" });
+          return;
+        }
+        if (!res.pcm || res.pcm.length === 0) {
+          traceGop({ kind: "audio-prefetch-miss", block: nextIdx, detail: "(no pcm)" });
+          return;
+        }
         this._audioOnlyDecodes++;
+        // Only a delivered prefetch counts as done. Marking the block complete
+        // on any exit — as this used to, from a `finally` — meant one miss
+        // disabled the prefetch for that block permanently, and the boundary
+        // paid the synchronous audio decode instead.
+        this._audioOnlyCompletedBlock = nextIdx;
         this._notifyAudioReady({
           bytes: res.pcm,
           isPcm: true,
@@ -1887,12 +1898,13 @@ export class Decoder {
           channels: res.channels,
           startFrame,
         });
-      } catch {
+      } catch (err) {
         // Audio prefetch is an optimisation: on failure the boundary just falls
-        // back to decoding audio with the block, as it did before.
+        // back to decoding audio with the block, as it did before. Deliberately
+        // NOT marked complete — the next rendered frame retries.
+        traceGop({ kind: "audio-prefetch-miss", block: nextIdx, detail: `(${String(err)})` });
       } finally {
         if (this._audioOnlyLease === lease) this._audioOnlyLease = null;
-        this._audioOnlyCompletedBlock = nextIdx;
       }
     })();
   }
@@ -1998,7 +2010,16 @@ export class Decoder {
    *  pipeline — otherwise a stale result could publish audio for a GOP that
    *  is no longer next. */
   private _isImmediateNextBlock(targetIdx: number): boolean {
-    return targetIdx === this._currentBlockIndex + 1;
+    // The block that just *became* current still counts. The prefetch for N+1
+    // is launched while N plays and typically completes around the boundary
+    // into N+1 — at which point `_currentBlockIndex` is already N+1 and a
+    // strict `+ 1` test would discard the result at the exact moment its
+    // audio is due, forcing the boundary to decode that audio synchronously
+    // inside `openGopStream` (27-120 ms of dead air). Anything older than
+    // current is genuinely stale and still rejected.
+    return (
+      targetIdx === this._currentBlockIndex + 1 || targetIdx === this._currentBlockIndex
+    );
   }
 
   /** Claim a pre-decode of `blockIndex` against the current fences, binding the

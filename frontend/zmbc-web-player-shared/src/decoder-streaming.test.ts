@@ -1497,6 +1497,64 @@ describe("audio-only GOP prefetch (OPUS.md F6)", () => {
     expect(decodeCalls.length).toBe(1);
     expect(decoder.audioOnlyPreDecodes).toBe(1);
   });
+
+  // The prefetch for N+1 is launched while N plays and typically lands right
+  // around the boundary into N+1 — by which time `_currentBlockIndex` is
+  // already N+1. A strict `=== _currentBlockIndex + 1` fence discarded the
+  // result at the exact moment its audio was due, leaving the boundary to
+  // decode that GOP's Opus inline inside `openGopStream` (27-120 ms of dead
+  // air, heard as a gap).
+  it("still publishes a prefetch that lands as its block becomes current", async () => {
+    const decoder = opusDecoder();
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+    vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+    vi.spyOn(decoder, "_callWorker").mockImplementation(async () => {
+      // Playback crosses into block 1 while its audio decode is in flight.
+      decoder._currentBlockIndex = 1;
+      return { pcm: new Uint8Array(64), sampleRate: 48_000, channels: 2 } as any;
+    });
+    const ready = vi.fn();
+    decoder.setAudioReadyCallback(ready);
+
+    decoder.refreshPrefetch();
+    await flush();
+    await decoder._audioOnlyPromise;
+
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(decoder.audioOnlyPreDecodes).toBe(1);
+  });
+
+  // `_audioOnlyCompletedBlock` used to be set from a `finally`, so a prefetch
+  // that bailed — superseded, empty PCM, or thrown — marked the block done and
+  // was never retried. Every later boundary for that block then paid the
+  // inline audio decode.
+  it("retries a block whose prefetch failed instead of marking it complete", async () => {
+    const decoder = opusDecoder();
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+    vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+    const call = vi
+      .spyOn(decoder, "_callWorker")
+      .mockRejectedValueOnce(new Error("worker blew up"))
+      .mockResolvedValue({ pcm: new Uint8Array(64), sampleRate: 48_000, channels: 2 } as any);
+    const ready = vi.fn();
+    decoder.setAudioReadyCallback(ready);
+
+    decoder.refreshPrefetch();
+    await flush();
+    await decoder._audioOnlyPromise;
+    expect(ready).not.toHaveBeenCalled();
+
+    // A later rendered frame must try again rather than treat the block as done.
+    decoder.refreshPrefetch();
+    await flush();
+    await decoder._audioOnlyPromise;
+
+    const decodeCalls = call.mock.calls.filter((c: any[]) => c[0] === "decodeGopAudioOnly");
+    expect(decodeCalls.length).toBe(2);
+    expect(ready).toHaveBeenCalledTimes(1);
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════

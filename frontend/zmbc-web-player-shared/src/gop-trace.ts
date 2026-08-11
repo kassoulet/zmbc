@@ -36,6 +36,7 @@ export interface GopTraceEntry {
     | "sync-decode"
     | "audio"
     | "audio-silent"
+    | "audio-prefetch-miss"
     | "stream-error";
   /** Block (GOP) index the event concerns. */
   block?: number;
@@ -78,6 +79,10 @@ let _silentGops = 0;
 /** Mid-GOP `nextFrameBatch` failures (truncated/corrupt GOP body). The
  *  frames already delivered stay valid; the GOP just ends early. */
 let _streamErrors = 0;
+/** GOPs whose audio arrived before their boundary. */
+let _audioDelivered = 0;
+/** Prefetches discarded or failed — each one costs a boundary an inline decode. */
+let _audioPrefetchMisses = 0;
 let _summarized = false;
 
 /** Boundary costs above this are logged at `warn` rather than `log` — roughly
@@ -103,6 +108,8 @@ export function traceGopReset(label = ""): void {
   _swaps = 0;
   _silentGops = 0;
   _streamErrors = 0;
+  _audioDelivered = 0;
+  _audioPrefetchMisses = 0;
   _summarized = false;
 }
 
@@ -135,14 +142,25 @@ export function traceGop(entry: GopTraceEntry): void {
       return;
     case "sync-decode":
       _syncDecodes++;
+      // Since the sliding window every boundary opens its block this
+      // way, so this is not a miss — it is the cost of the open itself, which
+      // includes decoding that GOP's audio when the prefetch did not land.
       // eslint-disable-next-line no-console
-      console.warn(
-        `[zm-gop] sync-decode${at}${ms}${bytes} — decode-ahead did not cover this boundary`,
-      );
+      console.log(`[zm-gop] open${at}${ms}${bytes}${detail}`);
       return;
     case "audio":
+      _audioDelivered++;
+      // `console.log`, not `console.debug`: whether a GOP's audio arrived
+      // ahead of its boundary or on it is the first question asked when
+      // playback glitches, and debug level is hidden by default — which cost
+      // one diagnosis already.
       // eslint-disable-next-line no-console
-      console.debug(`[zm-gop] audio${at}${frame}${bytes}${detail}`);
+      console.log(`[zm-gop] audio${at}${frame}${bytes}${detail}`);
+      return;
+    case "audio-prefetch-miss":
+      _audioPrefetchMisses++;
+      // eslint-disable-next-line no-console
+      console.warn(`[zm-gop] audio-prefetch MISS${at}${detail} — boundary will decode inline`);
       return;
     case "audio-silent":
       _silentGops++;
@@ -178,6 +196,11 @@ export interface GopTraceStats {
   /** Mid-GOP `nextFrameBatch` failures (truncated/corrupt GOP body) since
    *  the trace session began. @see stream-error in `GopTraceEntry`. */
   streamErrors: number;
+  /** GOPs whose audio reached the timeline. */
+  audioDelivered: number;
+  /** Audio prefetches discarded or failed. Each one leaves its boundary to
+   *  decode that GOP's Opus inline, which is the shape of an audible gap. */
+  audioPrefetchMisses: number;
 }
 
 export function gopTraceStats(): GopTraceStats {
@@ -193,6 +216,8 @@ export function gopTraceStats(): GopTraceStats {
     syncDecodes: _syncDecodes,
     silentGops: _silentGops,
     streamErrors: _streamErrors,
+    audioDelivered: _audioDelivered,
+    audioPrefetchMisses: _audioPrefetchMisses,
   };
 }
 
