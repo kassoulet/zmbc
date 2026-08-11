@@ -66,6 +66,38 @@ function makeData(overrides?: Partial<DetailsOverlayData>): DetailsOverlayData {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
+// Section: Fetch policy editor (optional — only rendered when fetchPolicy
+// is provided, e.g. by the player views)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("fetch policy editor", () => {
+  it("renders prefilled inputs + Apply/Reset when a policy is supplied", () => {
+    const html = buildDetailsOverlayHTML(
+      makeData({
+        fetchPolicy: {
+          minUndecodedGops: 4,
+          minBatchFetchSize: 512 * 1024,
+          maxBatchFetchBytes: 4 * 1024 * 1024,
+        },
+      }),
+    );
+    expect(html).toContain('id="fetch-policy-editor"');
+    // Prefilled with the active policy (floor in KB, cap in MB).
+    expect(html).toContain('id="fetch-policy-gops" min="1" max="16" step="1" value="4"');
+    expect(html).toContain('id="fetch-policy-floor" min="1" step="1" value="512"');
+    expect(html).toContain('id="fetch-policy-cap" min="1" step="1" value="4"');
+    expect(html).toContain('data-fetch-action="apply"');
+    expect(html).toContain('data-fetch-action="reset"');
+  });
+
+  it("omits the editor when no policy is supplied (non-player callers)", () => {
+    const html = buildDetailsOverlayHTML(makeData());
+    expect(html).not.toContain('id="fetch-policy-editor"');
+    expect(html).not.toContain("Fetch policy");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
 // Section: Platforms (optional — only rendered when platforms provided)
 // ═══════════════════════════════════════════════════════════════════════
 

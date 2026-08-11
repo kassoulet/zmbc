@@ -255,7 +255,7 @@ in Rust. Here's the quantified split:
 | Remote-file streaming init (`ZmbcRemoteFile.open`) | ~50 | **No** — browser `fetch()` API |
 | Header validation (`parseHeader`) — duplicated from Rust | ~100 | **No** — used before WASM module loads (streaming path validates header bytes to give early errors without requiring WASM) |
 | Index discovery — single Range read of the §E.7 at-start `ZIDX` chunk right after the header (`fetchFooterIndex`) | ~30 | **No** — the read is HTTP-driven without the full buffer |
-| On-demand GOP fetching (`fetchFrameBlock`, `fetchFrameRange`) | ~50 | **No** — `fetch()` + `Content-Range` |
+| On-demand GOP fetching (`fetchFrameRange` — GOP-batched exact spans) | ~50 | **No** — `fetch()` + `Content-Range` |
 | **Subtotal: I/O (cannot move)** | **~370** | |
 | Streaming state machine (`decodeFrameStreaming` — frame queue, prefetch, background decode, queue swap) | ~220 | **No** — async orchestration of browser primitives (fetch, postMessage, AnimationFrame) |
 | Decode-ahead scheduling (`_kickOffPrefetchAndBackgroundDecode`, `_decodeNextBlockInBackground`) | ~60 | **No** — fire-and-forget promises, catch-and-discard error handling |
@@ -825,28 +825,42 @@ frame 0, never based on `frame_count` alone.
 
 ```mermaid
 flowchart TD
-    T1["Range: trailer"] --> PARSE["Parse 16-byte EOF trailer"]
-    PARSE --> T2["Range: index"]
-    T2 --> INDEX["Parse IndexArray
-→ nearest prior keyframe"]
-    INDEX --> T3["Range: keyframe"]
-    T3 --> DECODE["ZmbcWasmDecoder
-.decode_into_state"]
-    DECODE --> T4["Range: deltas"]
-    T4 --> BLOCK["ZmbcWasmDecoder
-.decode_block per frame"]
-    BLOCK --> RGBA["RGBA8888
+    OPEN["ZmbcRemoteFile.open
+ONE Range request: header + §E.7 index + first GOP blocks"] --> SIZE["Content-Range → total size
+(response doubles as Range-support probe)"]
+    SIZE --> PIPE["_ensurePrefetchPipeline
+≥2 undecoded GOPs cached or in flight"]
+    PIPE --> FETCH["fetchFrameRange
+ONE exact GOP-aligned span
+≥2 GOPs · 1 MiB floor · 8 MiB cap"]
+    FETCH --> GOP["_gopBuffer
+byte-bounded LRU of fetched blocks"]
+    GOP --> DECODE["Streaming decoder
+per-GOP decode → RGBA8888"]
+    DECODE --> RGBA["RGBA8888
 → Uint8Array"]
     RGBA --> WEBGL["WebGL
 nearest-neighbor sampler"]
     WEBGL --> CANVAS["Canvas"]
 ```
 
-> **Honest scope note.** Currently the web shell *still* full-file-fetches
-> the `.zmbc` and `bpp` is hardcoded to `16` in `frontend/zmbc-web-player-shared/src/decoder.ts`
-> — the seek flow above is the design target, tracked in `` FH.4.
-> Until FH.4 lands, range-request streaming is a state capability that
-> the wasm bindings expose but the web shell hasn't adopted.
+> **Fetch model (streaming — the default path).** Range-request streaming is
+> the web player's normal mode, not a design target. `ZmbcRemoteFile.open()`
+> issues ONE initial `Range` request covering the header, the §E.7 at-start
+> index and the first GOP blocks; the same response doubles as the
+> Range-support probe and reports the total file size via `Content-Range`
+> (its surplus is retained as `_initialChunk`, so the first GOP batch never
+> re-downloads it). Every subsequent read goes through `fetchFrameRange`,
+> which fetches ONE exact GOP-aligned byte span covering at least
+> `MIN_UNDECODED_GOPS` (2) GOPs, grown to the 1 MiB `MIN_BATCH_FETCH_SIZE`
+> floor when two GOPs total less, capped at `MAX_BATCH_FETCH_BYTES` (8 MiB)
+> — no fixed-size grid alignment, so a request is never smaller than 1 MiB
+> and never wastes bytes on alignment padding. The prefetch pipeline
+> (`_ensurePrefetchPipeline`) refills that span whenever fewer than 2
+> undecoded GOPs are cached or in flight, and fetched blocks live in the
+> byte-bounded `_gopBuffer` LRU so seeking back into a recently-played block
+> costs no HTTP request. `bpp` comes from the file header
+> (`bppFromPixelFormat`), not a hardcoded constant.
 
 ### 6.4 Inspection: `.zmbc` and/or `.avi` → HTML report
 
@@ -1055,12 +1069,17 @@ HEAD) processes one GOP at a time via an `ffmpeg` pipe so long captures
 never OOM. The non-streaming `run_encode_from_video` path was removed;
 `--streaming` is now the only `--from-video` path.
 
-### 9.2 Web-player range-request seek (`` FH.4)
+### 9.2 Web-player range-request seek (FH.4) — RESOLVED
 
-The `zmbc-decoder-wasm` wasm bindings expose a stateful `ZmbcWasmDecoder`
-that's designed for the seek flow in §B.2, but the web shells still
-full-file-fetch the `.zmbc` and hardcode `bpp = 16`. The
-wiring is the next deliverable; the bindings are ready.
+Range-request seek is live in the web player: `Decoder.loadStreaming()` +
+`ZmbcRemoteFile` is the default playback path (see §6.3), and seeks repoint
+that pipeline at the target block via `decodeFrameAt` — a seek-miss fetches
+a fresh GOP-aligned span (≥2 GOPs, 1 MiB floor, 8 MiB cap) through
+`_fetchBlockBatch`, while the `_gopBuffer` LRU makes seeks back into
+recently-played blocks cost no HTTP request. `bpp` is read from the file
+header (`bppFromPixelFormat`), not hardcoded. The full-file-fetch fallback
+survives only for `loadFromArrayBuffer()` (a file already in memory, e.g.
+drag-and-drop).
 
 ### 9.3 `peek_frame_type` misclassification (`` O.1) — RESOLVED
 

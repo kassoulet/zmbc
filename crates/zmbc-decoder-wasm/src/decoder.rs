@@ -867,10 +867,20 @@ impl ZmbcWasmDecoder {
         block_bytes: &[u8],
         gop_start_frame: u32,
     ) -> Result<JsValue, JsValue> {
+        // the streaming path may receive either a raw GOP block or a
+        // full fourcc chunk (`GOP\0` header + payload + CRC). Strip the chunk
+        // envelope just like `decode_frame_block` / `open_gop_stream` do —
+        // without it, a chunked file hands the `GOP\0` header to
+        // `read_container_block` as a block lead-in, which reads garbage
+        // sizes and fails ("frame block size … exceeds max allowed payload").
+        // That made the audio-only prefetch miss on every real file and left
+        // every boundary to decode the GOP's Opus inline — the glitch this
+        // prefetch exists to hide.
+        let block_payload = block_payload_from_bytes(block_bytes);
         let expect_time_audio = self.header.flags.has_per_gop_time_audio_block();
         let block = zmbc_core::read_container_block(
-            Cursor::new(block_bytes),
-            block_bytes.len() as u64,
+            Cursor::new(block_payload),
+            block_payload.len() as u64,
             self.header.flags.has_per_gop_pixel_format(),
             expect_time_audio,
         )
@@ -1261,13 +1271,22 @@ impl ZmbcWasmDecoder {
     /// Decompresses the video body and resolves audio, but decodes **no**
     /// pixels — frames come from `stream_next_batch`. This is what keeps a
     /// 467 MiB GOP from ever existing as a single buffer.
+    ///
+    /// `skip_audio` is set when the JS player's audio-only prefetch
+    /// (`decode_gop_audio_only`, OPUS.md F6) already delivered this GOP's
+    /// PCM to its timeline. The inline `resolve_block_audio` is then pure
+    /// duplicate work on the boundary's critical path — in the non-passthrough
+    /// fallback it is a whole-GOP pure-Rust Opus decode (~6.7 s for 5.1 s of
+    /// audio), and even in passthrough mode the browser-side `AudioDecoder`
+    /// pass it feeds is the 27-120 ms stall that makes every boundary hitch.
     #[wasm_bindgen]
     pub fn open_gop_stream(
         &mut self,
         block_bytes: &[u8],
         gop_start_frame: u32,
+        skip_audio: bool,
     ) -> Result<GopStreamInfo, JsValue> {
-        self.open_gop_stream_impl(block_bytes, gop_start_frame)
+        self.open_gop_stream_impl(block_bytes, gop_start_frame, skip_audio)
             .map_err(|e| JsValue::from_str(&e))
     }
 
@@ -1282,6 +1301,7 @@ impl ZmbcWasmDecoder {
         &mut self,
         block_bytes: &[u8],
         gop_start_frame: u32,
+        skip_audio: bool,
     ) -> Result<GopStreamInfo, String> {
         let block_payload = block_payload_from_bytes(block_bytes);
         let mut cursor = Cursor::new(block_payload);
@@ -1327,7 +1347,15 @@ impl ZmbcWasmDecoder {
         )
         .map_err(|e| e.to_string())?;
 
-        self.resolve_block_audio(&g, gop_start_frame)?;
+        // Skip the audio decode when the player already has this GOP's PCM
+        // from the audio-only prefetch (see the doc on [`Self::open_gop_stream`]
+        // for why the duplicate sits on the boundary's critical path). The
+        // wasm sidecar stays stale from the previous GOP, but the JS worker
+        // reports the block's own start frame when audio is skipped, and the
+        // player's `_notifyAudioReady` no-ops on the empty payload.
+        if !skip_audio {
+            self.resolve_block_audio(&g, gop_start_frame)?;
+        }
 
         self.last_gop_width = g.gop_width;
         self.last_gop_height = g.gop_height;
@@ -2829,7 +2857,7 @@ mod stream_tests {
         // Open a stream on GOP 2 — a different resolution — the same way
         // the JS player would after finishing GOP 1's playback.
         let block2 = super::stream_tests_fixture::block2();
-        dec.open_gop_stream_impl(&block2, 21)
+        dec.open_gop_stream_impl(&block2, 21, false)
             .expect("open stream on gop 2");
 
         assert_ne!(
@@ -2865,7 +2893,7 @@ mod stream_tests {
         let mut dec = decoder_with_primed_memo(3);
 
         let bad_block = super::stream_tests_fixture::block_with_unparseable_audio();
-        let result = dec.open_gop_stream_impl(&bad_block, 21);
+        let result = dec.open_gop_stream_impl(&bad_block, 21, false);
 
         assert!(
             result.is_err(),
@@ -2883,5 +2911,62 @@ mod stream_tests {
             dec.cache_seq, 4,
             "the epoch must have moved exactly once despite the error"
         );
+
+        // `skip_audio = true` is the whole point of the flag: the player's
+        // audio-only prefetch already delivered this GOP's PCM, so the open
+        // must NOT touch `resolve_block_audio` at all — which is exactly why
+        // the same block that fails with `false` succeeds with `true`. (The
+        // audio sidecar stays stale from the previous GOP, but the JS worker
+        // reports the block's own start frame when audio is skipped.)
+        let mut dec2 = decoder_with_primed_memo(3);
+        let ok = dec2.open_gop_stream_impl(&bad_block, 21, true);
+        assert!(
+            ok.is_ok(),
+            "skip_audio must skip the failing audio resolution entirely, so \
+             the same block that errors with skip_audio=false opens fine \
+             with skip_audio=true"
+        );
+
+        // ── Chunked-envelope regression ────────────────────────
+        //
+        // The audio-only prefetch (`decode_gop_audio_only`) must strip the
+        // fourcc `GOP\0` chunk envelope exactly like `open_gop_stream` and
+        // `decode_frame_block` do. Without the strip, a chunked file hands
+        // the 12-byte chunk header (name + length + CRC) to
+        // `read_container_block` as a block lead-in: the length field reads
+        // as `video_compressed`, the size check fires with garbage numbers
+        // ("frame block size 1952403535 exceeds max allowed payload"), the
+        // prefetch misses, and every boundary decodes the GOP's Opus inline
+        // — the 27-120 ms glitch. A real chunked capture is what the e2e
+        // spec `audio-boundary-glitch.spec.ts` plays.
+        //
+        // The block with unparseable audio discriminates the two outcomes:
+        //   - without the strip: the chunk header parses as a block lead-in
+        //     and the size check fails → "frame block size … exceeds";
+        //   - with the strip: the block parses and the audio decompress
+        //     fails instead → "audio decompress: …" (a different error).
+        {
+            use zmbc_core::chunk::write_chunk;
+            let raw = super::stream_tests_fixture::block_with_unparseable_audio();
+            let mut chunked = Vec::new();
+            write_chunk(&mut chunked, b"GOP\0", &raw).expect("wrap in GOP chunk");
+
+            // Same decoder family as the sibling tests above — the header
+            // flags match the fixture block (see `block_with_unparseable_audio`
+            // and the existing `open_gop_stream_invalidates_the_memo…` tests).
+            // The primed header declares `AudioCodec::None`, so a successful
+            // parse returns `Ok(NULL)` ("nothing cheap to pre-decode") —
+            // which is exactly the discriminator: pre-fix, the chunk header
+            // was read as a block lead-in and the call failed with
+            // "frame block size … exceeds max allowed payload" instead.
+            let dec = decoder_with_primed_memo(3);
+            let res = dec.decode_gop_audio_only(&chunked, 21);
+            assert!(
+                res.is_ok(),
+                "the GOP\0 chunk envelope must be stripped before parsing — \
+                 the chunk header must not be read as a block lead-in, got: \
+                 {res:?}"
+            );
+        }
     }
 }

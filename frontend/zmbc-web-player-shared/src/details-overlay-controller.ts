@@ -17,6 +17,9 @@ import type { AudioPlayer } from "./audio";
 import type { Decoder } from "./decoder";
 import { buildDetailsOverlayHTML } from "./details-overlay";
 import { gopTraceStats } from "./gop-trace";
+import { DEFAULT_FETCH_POLICY } from "./fetch-policy";
+import type { DecoderFetchPolicy } from "./fetch-policy";
+import { saveFetchPolicy } from "./user-preferences";
 
 /** What the controller reads from the view that owns it. */
 export interface DetailsOverlaySource {
@@ -37,6 +40,11 @@ export interface DetailsOverlaySource {
 
 export class DetailsOverlayController {
   private _visible = false;
+  /** True once the delegated Apply/Reset listener is attached to the overlay
+   *  container. The overlay's innerHTML is rebuilt every rendered frame, so
+   *  direct button listeners would be dropped on the next rebuild; one
+   *  delegated listener on the container survives them. */
+  private _wired = false;
 
   /** @param elementId DOM id of the overlay container; `viewportId` sizes the
    *  reported viewport. Both are the same in either view today, but passing
@@ -70,11 +78,23 @@ export class DetailsOverlayController {
     }
   }
 
+  /** The overlay's innerHTML is rebuilt on every rendered frame. Editing a
+   *  fetch-policy input must not be clobbered mid-keystroke: while an editor
+   *  INPUT has focus, skip the rebuild (stats freeze for the moment — Apply
+   *  re-renders with the normalized values). Buttons are excluded so clicking
+   *  Apply/Reset still triggers the refresh. */
+  private _editorInputFocused(): boolean {
+    const a = document.activeElement;
+    if (!a || a.tagName !== "INPUT") return false;
+    return a.closest("#fetch-policy-editor") !== null;
+  }
+
   private _render(): void {
     if (!this._visible) return;
     const el = document.getElementById(this.elementId);
     const header = this.source.decoder.getHeader();
     if (!el || !header) return;
+    if (this._editorInputFocused()) return;
 
     const decoder = this.source.decoder;
     const audio = this.source.audio;
@@ -106,6 +126,7 @@ export class DetailsOverlayController {
       gopCacheSize: decoder.gopCacheSize,
       gopCacheBytes: decoder.gopCacheBytes,
       prefetchQueueLen: decoder.prefetchQueueLength,
+      fetchPolicy: decoder.fetchPolicy,
       decodedQueueBytes: decoder.decodedQueueBytes,
       batchesPulled: decoder.batchesPulled,
       totalDecodedBlocks: decoder.totalDecodedBlocks,
@@ -122,6 +143,54 @@ export class DetailsOverlayController {
       fileBytes: decoder.fileBytes,
     });
 
+    this._wire(el);
     this.source.afterRender?.();
+  }
+
+  /** Attach the one delegated listener for the fetch-policy editor's
+   *  Apply/Reset buttons, if not already attached. */
+  private _wire(el: HTMLElement): void {
+    if (this._wired) return;
+    this._wired = true;
+    el.addEventListener("click", (e) => {
+      const target = (e.target as HTMLElement).closest("[data-fetch-action]");
+      if (!target) return;
+      const action = target.getAttribute("data-fetch-action");
+      if (action === "apply") {
+        this._applyFetchPolicy();
+      } else if (action === "reset") {
+        this._resetFetchPolicy();
+      }
+    });
+  }
+
+  /** Read the editor inputs, persist + apply the policy, re-render to show
+   *  the normalized values (e.g. a cap raised to the floor). Empty fields
+   *  are OMITTED so `normalizeFetchPolicy` falls back to that field's
+   *  default — the same treatment as garbage input (NaN → default) — rather
+   *  than `Number("") === 0` silently clamping to the minimum. */
+  private _applyFetchPolicy(): void {
+    const el = document.getElementById(this.elementId);
+    if (!el) return;
+    const gops = (el.querySelector("#fetch-policy-gops") as HTMLInputElement | null)?.value;
+    const floorKb = (el.querySelector("#fetch-policy-floor") as HTMLInputElement | null)?.value;
+    const capMb = (el.querySelector("#fetch-policy-cap") as HTMLInputElement | null)?.value;
+    const policy: DecoderFetchPolicy = {};
+    if (gops !== undefined && gops !== "") policy.minUndecodedGops = Number(gops);
+    if (floorKb !== undefined && floorKb !== "") policy.minBatchFetchSize = Number(floorKb) * 1024;
+    if (capMb !== undefined && capMb !== "") policy.maxBatchFetchBytes = Number(capMb) * 1024 * 1024;
+    this._applyPolicy(policy);
+  }
+
+  /** Restore the defaults: persist + apply + re-render. */
+  private _resetFetchPolicy(): void {
+    this._applyPolicy(DEFAULT_FETCH_POLICY);
+  }
+
+  /** Shared persist + apply + re-render step for both editor actions. */
+  private _applyPolicy(policy: DecoderFetchPolicy): void {
+    saveFetchPolicy(policy);
+    this.source.decoder.setFetchPolicy(policy);
+    this.render();
   }
 }

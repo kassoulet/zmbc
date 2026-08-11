@@ -11,6 +11,8 @@
  * stored version doesn't match the current one, preferences are reset
  * to defaults.
  */
+import type { DecoderFetchPolicy } from "./fetch-policy";
+import { normalizeFetchPolicy } from "./fetch-policy";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -69,6 +71,10 @@ export interface UserPreferences {
    *  persisted data — falls back to the default. The retired "subpixel"
    *  value may still be on disk; see [`RETIRED_SCALING_MODES`]. */
   playerScaling?: string;
+  /** Streaming fetch policy (GOP depth / request floor / cap) chosen by the
+   *  user. Absent in older persisted data — falls back to the defaults.
+   *  Stored normalized (all three fields present, in range). */
+  fetchPolicy?: DecoderFetchPolicy;
 }
 
 // ── Player preferences ─────────────────────────────────────────────────
@@ -102,6 +108,22 @@ export function getPlayerScaling(): string {
 export function savePlayerScaling(mode: string): void {
   if (!VALID_SCALING_MODES.includes(mode)) return;
   ensurePrefs().playerScaling = mode;
+  saveToStorage();
+}
+
+// ── Streaming fetch policy preference ──────────────────────────────────
+
+/** Get the persisted streaming fetch policy (normalized; defaults when
+ *  unset). Layered under URL params by `resolveFetchPolicy`. */
+export function getFetchPolicy(): DecoderFetchPolicy {
+  return ensurePrefs().fetchPolicy ?? {};
+}
+
+/** Persist the streaming fetch policy. Values are normalized (clamped into
+ *  range, all fields present) before storage, so a stored policy always
+ *  round-trips to a valid one. */
+export function saveFetchPolicy(policy: DecoderFetchPolicy): void {
+  ensurePrefs().fetchPolicy = normalizeFetchPolicy(policy);
   saveToStorage();
 }
 

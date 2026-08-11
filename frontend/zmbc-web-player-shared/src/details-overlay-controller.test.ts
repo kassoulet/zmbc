@@ -9,12 +9,14 @@
  * wiring that used to be duplicated: toggle behaviour, the render guard, and
  * that the data actually comes from the decoder rather than a hardcoded stub.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   DetailsOverlayController,
   type DetailsOverlaySource,
 } from "./details-overlay-controller";
+import { DEFAULT_FETCH_POLICY } from "./fetch-policy";
 import type { HeaderInfo } from "./decoder";
+import * as userPreferences from "./user-preferences";
 
 const header: HeaderInfo = {
   width: 320,
@@ -53,6 +55,8 @@ function makeSource(over: Partial<DetailsOverlaySource> = {}) {
     batchesPulled: 1,
     totalDecodedBlocks: 1,
     bandwidthEstimate: 4096,
+    fetchPolicy: { ...DEFAULT_FETCH_POLICY },
+    setFetchPolicy: vi.fn(),
   };
   const audio = {
     hasCachedBuffer: false,
@@ -166,6 +170,136 @@ describe("data plumbing", () => {
     expect(afterRender).toHaveBeenCalledTimes(1);
     c.render();
     expect(afterRender).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("fetch policy editor", () => {
+  beforeEach(() => {
+    // The controller persists through user-preferences; isolate tests.
+    vi.spyOn(userPreferences, "saveFetchPolicy").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders the editor prefilled with the decoder's active policy", () => {
+    const c = new DetailsOverlayController(makeSource());
+    c.toggle();
+    const html = document.getElementById("details-overlay")!.innerHTML;
+    expect(html).toContain('id="fetch-policy-editor"');
+    expect(html).toContain('id="fetch-policy-gops" min="1" max="16" step="1" value="2"');
+    expect(html).toContain('id="fetch-policy-floor" min="1" step="1" value="1024"');
+    expect(html).toContain('id="fetch-policy-cap" min="1" step="1" value="8"');
+  });
+
+  it("Apply persists + applies the edited policy and re-renders normalized values", () => {
+    const source = makeSource();
+    const c = new DetailsOverlayController(source);
+    c.toggle();
+    const el = document.getElementById("details-overlay")!;
+    (el.querySelector("#fetch-policy-gops") as HTMLInputElement).value = "4";
+    (el.querySelector("#fetch-policy-floor") as HTMLInputElement).value = "256";
+    (el.querySelector("#fetch-policy-cap") as HTMLInputElement).value = "2";
+
+    (el.querySelector('[data-fetch-action="apply"]') as HTMLButtonElement).click();
+
+    // Persisted: floor 256 KB, cap 2 MB, depth 4.
+    expect(userPreferences.saveFetchPolicy).toHaveBeenCalledWith({
+      minUndecodedGops: 4,
+      minBatchFetchSize: 256 * 1024,
+      maxBatchFetchBytes: 2 * 1024 * 1024,
+    });
+    // Applied live to the decoder.
+    expect(source.decoder.setFetchPolicy).toHaveBeenCalledWith({
+      minUndecodedGops: 4,
+      minBatchFetchSize: 256 * 1024,
+      maxBatchFetchBytes: 2 * 1024 * 1024,
+    });
+  });
+
+  it("Apply re-renders so a cap below the floor is displayed raised to the floor", () => {
+    // The decoder's setFetchPolicy normalizes (cap < floor → cap = floor);
+    // the controller must show the NORMALIZED values after Apply, not the
+    // raw inputs. Mock the decoder to apply that rule like the real one.
+    const source = makeSource();
+    (source.decoder as any).setFetchPolicy = vi.fn((policy: any) => {
+      // Mirror normalizeFetchPolicy's raise-the-cap rule for this test.
+      const floor = Math.max(1024, Math.round(policy.minBatchFetchSize ?? 1024 * 1024));
+      source.decoder.fetchPolicy = {
+        minUndecodedGops: Math.max(1, Math.round(policy.minUndecodedGops ?? 2)),
+        minBatchFetchSize: floor,
+        maxBatchFetchBytes: Math.max(floor, Math.round(policy.maxBatchFetchBytes ?? 8 * 1024 * 1024)),
+      };
+    });
+    const c = new DetailsOverlayController(source);
+    c.toggle();
+    const el = document.getElementById("details-overlay")!;
+    // 4 MB floor with a 1 MB cap: the cap must be RAISED to the floor.
+    (el.querySelector("#fetch-policy-floor") as HTMLInputElement).value = "4096";
+    (el.querySelector("#fetch-policy-cap") as HTMLInputElement).value = "1";
+
+    (el.querySelector('[data-fetch-action="apply"]') as HTMLButtonElement).click();
+
+    // The mock applies floor=4 MB, cap raised to 4 MB; the re-render must
+    // reflect those (not the raw cap=1 MB the user typed). Floor renders in
+    // KB (4096), cap in MB (4).
+    const html = document.getElementById("details-overlay")!.innerHTML;
+    expect(html).toContain('id="fetch-policy-floor" min="1" step="1" value="4096"');
+    expect(html).toContain('id="fetch-policy-cap" min="1" step="1" value="4"');
+  });
+
+  it("Apply with an empty field leaves that field at its default (not the minimum)", () => {
+    const source = makeSource();
+    const c = new DetailsOverlayController(source);
+    c.toggle();
+    const el = document.getElementById("details-overlay")!;
+    // Clear the floor and cap: `Number("") === 0` would clamp to the 1 KB
+    // minimum; the controller must instead OMIT them so normalize falls back
+    // to the 1 MiB floor / 8 MiB cap defaults.
+    (el.querySelector("#fetch-policy-gops") as HTMLInputElement).value = "4";
+    (el.querySelector("#fetch-policy-floor") as HTMLInputElement).value = "";
+    (el.querySelector("#fetch-policy-cap") as HTMLInputElement).value = "";
+
+    (el.querySelector('[data-fetch-action="apply"]') as HTMLButtonElement).click();
+
+    expect(userPreferences.saveFetchPolicy).toHaveBeenCalledWith({
+      minUndecodedGops: 4,
+    });
+    expect(source.decoder.setFetchPolicy).toHaveBeenCalledWith({
+      minUndecodedGops: 4,
+    });
+  });
+
+  it("Reset persists + applies the defaults", () => {
+    const source = makeSource();
+    const c = new DetailsOverlayController(source);
+    c.toggle();
+    const el = document.getElementById("details-overlay")!;
+    (el.querySelector("#fetch-policy-gops") as HTMLInputElement).value = "16";
+
+    (el.querySelector('[data-fetch-action="reset"]') as HTMLButtonElement).click();
+
+    expect(userPreferences.saveFetchPolicy).toHaveBeenCalledWith(DEFAULT_FETCH_POLICY);
+    expect(source.decoder.setFetchPolicy).toHaveBeenCalledWith(DEFAULT_FETCH_POLICY);
+  });
+
+  it("skips the per-frame rebuild while an editor input is focused", () => {
+    const source = makeSource();
+    const c = new DetailsOverlayController(source);
+    c.toggle();
+    const el = document.getElementById("details-overlay")!;
+    const input = el.querySelector("#fetch-policy-gops") as HTMLInputElement;
+    input.value = "9";
+    input.focus();
+
+    // Simulate a playback-frame render while the user is typing.
+    c.render();
+
+    // The typed value must survive the rebuild (no DOM clobber mid-keystroke).
+    expect((el.querySelector("#fetch-policy-gops") as HTMLInputElement).value).toBe("9");
+    expect(document.activeElement).toBe(input);
+    input.blur();
   });
 });
 

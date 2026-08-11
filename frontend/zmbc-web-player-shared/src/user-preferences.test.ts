@@ -368,6 +368,46 @@ describe("player scaling mode", () => {
   });
 });
 
+// ── Streaming fetch policy ─────────────────────────────────────────────
+
+describe("streaming fetch policy", () => {
+  it("defaults to an empty policy (decoder defaults) when nothing is stored", () => {
+    expect(mod!.getFetchPolicy()).toEqual({});
+  });
+
+  it("round-trips a saved policy", () => {
+    mod!.saveFetchPolicy({ minUndecodedGops: 4, minBatchFetchSize: 256 * 1024 });
+    expect(mod!.getFetchPolicy()).toEqual({
+      minUndecodedGops: 4,
+      minBatchFetchSize: 256 * 1024,
+      maxBatchFetchBytes: 8 * 1024 * 1024, // normalized: missing cap filled in
+    });
+  });
+
+  it("persists across a module reload (localStorage round-trip)", async () => {
+    mod!.saveFetchPolicy({ minUndecodedGops: 8 });
+    await reset();
+    expect(mod!.getFetchPolicy().minUndecodedGops).toBe(8);
+  });
+
+  it("clamps out-of-range values on save", () => {
+    mod!.saveFetchPolicy({ minUndecodedGops: 0, minBatchFetchSize: 32 });
+    const p = mod!.getFetchPolicy();
+    expect(p.minUndecodedGops).toBe(1);
+    expect(p.minBatchFetchSize).toBeGreaterThanOrEqual(1024);
+  });
+
+  it("tolerates legacy persisted data without the field", async () => {
+    seedPrefs({
+      version: 1,
+      watchHistory: [],
+      browse: { query: "", platforms: [], types: [], groups: [], visibility: "public" },
+    });
+    await reset();
+    expect(mod!.getFetchPolicy()).toEqual({});
+  });
+});
+
 // ── Version migration ──────────────────────────────────────────────────
 
 describe("version migration", () => {

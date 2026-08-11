@@ -3,6 +3,8 @@
 import { bppFromPixelFormat } from "./format-helpers";
 import { traceFetch, traceReset, traceSummary } from "./fetch-trace";
 import { traceGop, traceGopReset, traceGopSummary } from "./gop-trace";
+import { DEFAULT_FETCH_POLICY, normalizeFetchPolicy } from "./fetch-policy";
+import type { DecoderFetchPolicy } from "./fetch-policy";
 
 /** Monotonic clock for the boundary timings. `performance` is absent in some
  *  non-browser test environments, where the trace is inert anyway. */
@@ -18,15 +20,17 @@ function nowMs(): number {
  * then fetches individual GOP frame blocks on demand via HTTP `Range` /
  * `Content-Range` headers.
  *
- * All HTTP reads are batched into aligned chunks of at least
- * `MIN_BATCH_FETCH_SIZE` (1 MiB), served through a small LRU byte-chunk
- * cache on the remote file: `ZmbcRemoteFile.open()` pulls the header, the
- * §E.7 at-start index and the first GOP blocks in ONE request, and every
- * GOP block read (prefetch, cold-start, seek) fetches whole aligned
- * chunks — never a range smaller than 1 MiB — with subsequent reads
- * inside the same chunk served from cache. The decoder additionally
- * coalesces consecutive cold-start / seek-miss blocks (`_fetchBlockBatch`)
- * so a run of small blocks issues a single range request.
+ * HTTP reads are GOP-batched, never fixed-size chunks:
+ * `ZmbcRemoteFile.open()` pulls the header, the §E.7 at-start index and the
+ * first GOP blocks in ONE request, and every GOP block read (prefetch,
+ * cold-start, seek) fetches a GOP-aligned byte span covering at least
+ * `MIN_UNDECODED_GOPS` (2) GOPs — extended to the 1 MiB
+ * `MIN_BATCH_FETCH_SIZE` floor when two GOPs are smaller than that, capped
+ * by `MAX_BATCH_FETCH_BYTES` — so a request is never smaller than 1 MiB
+ * and never wastes bytes on grid alignment. The decoder coalesces
+ * consecutive cold-start / seek-miss blocks (`_fetchBlockBatch`) and keeps
+ * at least two undecoded GOPs cached or in flight at all times, so a GOP
+ * boundary never waits on a fetch.
  *
  * Fetched blocks are retained in a byte-bounded LRU (`_gopBuffer`) so seeking
  * back into a recently-played block costs no HTTP request.
@@ -272,14 +276,19 @@ export function crc32c(data: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-/** Minimum byte range to fetch in a single Range request (1 MiB).
- *  The remote file rounds every read up to a whole aligned chunk of at
- *  least this size and caches the surplus, so no request below 1 MiB ever
- *  hits the network — a run of small GOP blocks costs one request, and
- *  tiny control-plane reads (header, index) ride along in the first
- *  chunk. 1 MiB matches typical GOP-block sizes (~0.5-1 MB at the default
- *  500-frame GOP), so it does not meaningfully over-fetch. */
-const MIN_BATCH_FETCH_SIZE = 1024 * 1024;
+/** Floor (not target) for a single Range request: 1 MiB by default.
+ *  Requests are sized by GOP content — a batch covers at least
+ *  `MIN_UNDECODED_GOPS` (2) GOPs, and when two GOPs total less than this
+ *  floor the batch is extended with more GOPs until it reaches the floor
+ *  (capped by `MAX_BATCH_FETCH_BYTES`). No request smaller than the floor
+ *  ever hits the network, except the clamped open() probe on a sub-floor
+ *  file. 1 MiB matches typical GOP-block sizes (~0.5-1 MB at the default
+ *  500-frame GOP), so the floor rarely adds a full extra GOP.
+ *
+ *  Both this floor and the GOP depth are tunable per-session via
+ *  `DecoderFetchPolicy` (URL params or saved preference — see
+ *  `fetch-policy.ts`); this constant is the default when no policy is set. */
+const MIN_BATCH_FETCH_SIZE = DEFAULT_FETCH_POLICY.minBatchFetchSize;
 
 // ── Inner-ZMBV chunk flag byte (per-delta short-circuit, §6.15) ────────────
 
@@ -453,25 +462,16 @@ export class ZmbcRemoteFile {
   private _isChunked: boolean = false;
   /** Byte offset where the GOP stream ends (= end of the last GOP chunk).
    *  Derived from the §E.7 at-start ZIDX Σ of entry sizes; META is
-   *  appended beyond it. Used by fetchFrameBlock/fetchFrameRange as the
-   *  end bound for the last GOP. */
+   *  appended beyond it. Used by fetchFrameRange as the end bound for the
+   *  last GOP. */
   private _frameRegionEnd: number = 0;
-  /** LRU cache of fetched byte chunks, keyed by chunk start offset
-   *  (aligned to `MIN_BATCH_FETCH_SIZE`). Every network read goes through
-   *  whole aligned chunks of at least 1 MiB; reads inside an already-fetched
-   *  chunk are served here without a request. Seeded by `open()`'s initial
-   *  read, so the first GOP blocks cost nothing extra. */
-  private readonly _chunkCache = new Map<number, Uint8Array>();
-  /** Recency list for `_chunkCache` (least-recently-used first). */
-  private readonly _chunkOrder: number[] = [];
-  /** In-flight chunk fetches keyed by chunk start offset. Concurrent readers
-   *  of the same chunk (the prefetch pipeline and the cold-start batch path
-   *  can both want the next 1 MiB) share ONE request instead of duplicating
-   *  it. Cleared when the fetch settles so a failure is retried later. */
-  private readonly _chunkInflight = new Map<number, Promise<Uint8Array>>();
-  /** Byte ceiling for `_chunkCache`. Six 1 MiB chunks covers the prefetch
-   *  depth plus headroom; long-term retention is the decoder's `_gopBuffer`. */
-  private static readonly CHUNK_CACHE_MAX_BYTES = 6 * 1024 * 1024;
+  /** The initial Range response (bytes 0..N, clamped at the file size),
+   *  kept for the session. Every GOP batch starts at or before it, so the
+   *  overlapping prefix is served from here instead of being re-downloaded
+   *  — a file smaller than 1 MiB is fully served by it and costs no further
+   *  requests. This is the ONLY byte span cached here: GOP batches fetch
+   *  exact spans and the decoder's `_gopBuffer` retains those bytes. */
+  private _initialChunk: Uint8Array | null = null;
 
   private constructor(url: string) {
     this.url = url;
@@ -479,21 +479,26 @@ export class ZmbcRemoteFile {
 
   /** Create and initialise: fetch header + at-start ZIDX index.
    *
-   *  One initial request reads the first `MIN_BATCH_FETCH_SIZE` bytes. That
-   *  single response doubles as the Range-support probe, reports the total
-   *  file size (Content-Range), and — because the header, the §E.7 at-start
-   *  index and the first GOP blocks all sit at the front of the file —
-   *  provides the header bytes and the index too. The old sequence of four
-   *  small reads (44-byte header, 1-byte probe, 12-byte chunk header, index
-   *  content) is one request; the surplus is seeded into the chunk cache so
-   *  the first frame decodes without any further fetch. */
-  static async open(url: string): Promise<ZmbcRemoteFile> {
+   *  One initial request reads the first `initialReadSize` bytes (default
+   *  the fetch-policy floor). That single response doubles as the
+   *  Range-support probe, reports the total file size (Content-Range), and
+   *  — because the header, the §E.7 at-start index and the first GOP blocks
+   *  all sit at the front of the file — provides the header bytes and the
+   *  index too. The old sequence of four small reads (44-byte header,
+   *  1-byte probe, 12-byte chunk header, index content) is one request; the
+   *  surplus is retained as `_initialChunk` so the first GOP batch — which
+   *  always overlaps it — is served from it without any further fetch.
+   *
+   *  @param initialReadSize How many leading bytes to request up front.
+   *   The decoder passes its configured `minBatchFetchSize` (the request
+   *   floor) so a custom floor also shrinks/grows the initial read. */
+  static async open(url: string, initialReadSize: number = MIN_BATCH_FETCH_SIZE): Promise<ZmbcRemoteFile> {
     const rf = new ZmbcRemoteFile(url);
 
     let initial: Uint8Array;
     try {
       const resp = await fetch(url, {
-        headers: { Range: `bytes=0-${MIN_BATCH_FETCH_SIZE - 1}` },
+        headers: { Range: `bytes=0-${initialReadSize - 1}` },
       });
       if (!resp.ok && resp.status !== 206) {
         throw new Error(`Range request failed: HTTP ${resp.status}`);
@@ -503,7 +508,7 @@ export class ZmbcRemoteFile {
         kind: "initial",
         url,
         rangeStart: 0,
-        rangeEnd: MIN_BATCH_FETCH_SIZE - 1,
+        rangeEnd: initialReadSize - 1,
         bytes: initial.length,
         status: resp.status,
       });
@@ -511,7 +516,7 @@ export class ZmbcRemoteFile {
       // the Range header and sent the whole file — refusing keeps every
       // block slice computed from this buffer aligned. A file smaller than
       // the request still arrives whole and is fine.
-      if (resp.status !== 206 && initial.length > MIN_BATCH_FETCH_SIZE) {
+      if (resp.status !== 206 && initial.length > initialReadSize) {
         throw new Error(
           `Range request failed: server ignored the Range header ` +
           `(HTTP ${resp.status}, got ${initial.length}B)`,
@@ -529,7 +534,7 @@ export class ZmbcRemoteFile {
         kind: "initial",
         url,
         rangeStart: 0,
-        rangeEnd: MIN_BATCH_FETCH_SIZE - 1,
+        rangeEnd: initialReadSize - 1,
         error: "Range unsupported (streaming unavailable)",
       });
       rf.supportsRange = false;
@@ -547,9 +552,10 @@ export class ZmbcRemoteFile {
     // the duplicated ~100-line parseHeader() reimplementation from decoder.ts.
     // The TS parseHeader() is kept as a public method for test backward compat.
 
-    // Seed the chunk cache with the initial read (first GOP blocks included),
-    // then parse the §E.7 index from the same buffer when it fits.
-    rf._storeChunk(0, initial);
+    // Retain the initial read (first GOP blocks included) so the first GOP
+    // batch is served from it, then parse the §E.7 index from the same
+    // buffer when it fits.
+    rf._initialChunk = initial;
     await rf.fetchFooterIndex(initial);
     return rf;
   }
@@ -788,31 +794,22 @@ export class ZmbcRemoteFile {
     // End of the GOP stream = gopBase + Σ(sizes) (META sits beyond).
     this._frameRegionEnd = cumulativeOffset;
   }
-  /**
-   * Fetch the raw frame-block bytes for frame `index`.
-   *
-   * Returns the bytes between `indexEntries[index].offset` and
-   * `indexEntries[index+1].offset` (or EOF for the last frame).
-   */
-  async fetchFrameBlock(index: number): Promise<Uint8Array> {
-    if (index >= this.indexEntries.length) {
-      throw new Error(`frame ${index} out of range (${this.indexEntries.length} frames)`);
-    }
-    const start = this.indexEntries[index].offset;
-    // For the last entry, use the frame region end (Σ of ZIDX sizes) as
-    // the upper bound, falling back to EOF if unknown.
-    const regionEnd = this._frameRegionEnd > 0
-      ? this._frameRegionEnd
-      : this.fileSize - 1;
-    const end = index + 1 < this.indexEntries.length
-      ? this.indexEntries[index + 1].offset - 1
-      : regionEnd > start ? regionEnd - 1 : this.fileSize - 1;
-    return this._readBatched(start, end);
+  /** End of the GOP stream (exclusive) — the META chunk sits beyond it.
+   *  Derived from the §E.7 at-start ZIDX Σ of entry sizes; 0 when unknown.
+   *  Lets callers estimate the last GOP's byte size consistently with what
+   *  `fetchFrameRange` actually fetches. */
+  get frameRegionEnd(): number {
+    return this._frameRegionEnd;
   }
 
   /**
-   * Fetch the range covering frames [startIdx, endIdx] (inclusive).
-   * Useful for seek-and-replay: fetch from the nearest keyframe to the target.
+   * Fetch the range covering frames [startIdx, endIdx] (inclusive) as ONE
+   * exact GOP-aligned byte span — no fixed-size chunking or alignment.
+   * Request sizing is the caller's job: the decoder batches at least
+   * `MIN_UNDECODED_GOPS` GOPs and never issues a span below the
+   * `MIN_BATCH_FETCH_SIZE` (1 MiB) floor (see `_planBlockBatch`). This
+   * exact-span contract is what keeps network requests GOP-shaped instead
+   * of 1 MiB grid-aligned.
    */
   async fetchFrameRange(startIdx: number, endIdx: number): Promise<Uint8Array> {
     if (startIdx >= this.indexEntries.length || endIdx >= this.indexEntries.length) {
@@ -825,111 +822,36 @@ export class ZmbcRemoteFile {
     const end = endIdx + 1 < this.indexEntries.length
       ? this.indexEntries[endIdx + 1].offset - 1
       : regionEnd > start ? regionEnd - 1 : this.fileSize - 1;
-    return this._readBatched(start, end);
-  }
-
-  /** Read the byte span [start, end] (inclusive), batching the underlying
-   *  HTTP requests into whole aligned chunks of at least `MIN_BATCH_FETCH_SIZE`
-   *  served through the chunk cache. A read inside an already-fetched chunk
-   *  (the overwhelmingly common case during playback, where the decoder
-   *  reads consecutive blocks) costs no request. Returns a fresh Uint8Array
-   *  of exactly `end - start + 1` bytes. */
-  private async _readBatched(start: number, end: number): Promise<Uint8Array> {
     if (end < start) {
-      throw new Error(`Invalid byte range ${start}-${end}`);
-    }
-    if (this.fileSize <= 0) {
-      // File size unknown (size probe failed) — fall back to a direct read
-      // so the caller still gets its bytes.
-      return fetchRange(this.url, start, end);
-    }
-    const align = MIN_BATCH_FETCH_SIZE;
-    const firstChunk = Math.floor(start / align) * align;
-    const lastChunk = Math.floor(end / align) * align;
-
-    const parts: { start: number; data: Uint8Array }[] = [];
-    for (let chunkStart = firstChunk; chunkStart <= lastChunk; chunkStart += align) {
-      const cached = this._chunkCache.get(chunkStart);
-      if (cached) {
-        this._touchChunk(chunkStart);
-        traceFetch({
-          kind: "video-cache",
-          url: this.url,
-          rangeStart: chunkStart,
-          rangeEnd: chunkStart + cached.length - 1,
-          bytes: cached.length,
-          fromCache: true,
-        });
-        parts.push({ start: chunkStart, data: cached });
-        continue;
-      }
-      // Share one request among concurrent readers of the same chunk.
-      let inFlight = this._chunkInflight.get(chunkStart);
-      if (!inFlight) {
-        const chunkEnd = Math.min(chunkStart + align - 1, this.fileSize - 1);
-        inFlight = fetchRange(this.url, chunkStart, chunkEnd).then((chunk) => {
-          this._storeChunk(chunkStart, chunk);
-          return chunk;
-        });
-        this._chunkInflight.set(chunkStart, inFlight);
-        // Clear the marker once the fetch settles — a failure must be
-        // retried by the next reader, not stuck in the map. Both handlers
-        // resolve the derived promise, so this never surfaces as an
-        // unhandled rejection (awaiters observe the original's fate).
-        inFlight.then(
-          () => {
-            if (this._chunkInflight.get(chunkStart) === inFlight) this._chunkInflight.delete(chunkStart);
-          },
-          () => {
-            if (this._chunkInflight.get(chunkStart) === inFlight) this._chunkInflight.delete(chunkStart);
-          },
-        );
-      }
-      const chunk = await inFlight;
-      parts.push({ start: chunkStart, data: chunk });
+      throw new Error(`Invalid GOP byte span ${start}-${end}`);
     }
 
-    // Slice [start, end] out of the fetched chunk(s) — a block spanning a
-    // chunk boundary is assembled from two adjacent chunks.
+    // Serve the overlap with the initial read (bytes 0..N from open()) so
+    // the first GOP batch does not re-download the initial chunk — this is
+    // the only cached span, and a seek back into it is free too. The
+    // uncovered suffix — if any — is fetched as ONE exact GOP-aligned
+    // request.
     const out = new Uint8Array(end - start + 1);
-    let outPos = 0;
-    for (const part of parts) {
-      const from = Math.max(part.start, start);
-      const to = Math.min(part.start + part.data.length - 1, end);
-      if (from <= to) {
-        out.set(part.data.subarray(from - part.start, to - part.start + 1), outPos);
-        outPos += to - from + 1;
-      }
+    const initial = this._initialChunk;
+    let pos = start;
+    if (initial && pos < initial.length) {
+      const to = Math.min(initial.length - 1, end);
+      traceFetch({
+        kind: "video-cache",
+        url: this.url,
+        rangeStart: pos,
+        rangeEnd: to,
+        bytes: to - pos + 1,
+        fromCache: true,
+      });
+      out.set(initial.subarray(pos, to + 1), 0);
+      pos = to + 1;
+    }
+    if (pos <= end) {
+      const buf = await fetchRange(this.url, pos, end);
+      out.set(buf, pos - start);
     }
     return out;
-  }
-
-  /** Insert `bytes` (a whole aligned chunk starting at `chunkStart`) into the
-   *  chunk cache, evicting least-recently-used chunks past the byte ceiling. */
-  private _storeChunk(chunkStart: number, bytes: Uint8Array): void {
-    if (this._chunkCache.has(chunkStart)) {
-      this._touchChunk(chunkStart);
-      return;
-    }
-    this._chunkCache.set(chunkStart, bytes);
-    this._chunkOrder.push(chunkStart);
-    let total = 0;
-    for (const c of this._chunkCache.values()) total += c.length;
-    while (total > ZmbcRemoteFile.CHUNK_CACHE_MAX_BYTES && this._chunkOrder.length > 1) {
-      const lru = this._chunkOrder.shift();
-      if (lru === undefined) break;
-      const victim = this._chunkCache.get(lru);
-      if (victim === undefined) continue;
-      total -= victim.length;
-      this._chunkCache.delete(lru);
-    }
-  }
-
-  /** Mark `chunkStart` most-recently-used in the chunk recency list. */
-  private _touchChunk(chunkStart: number): void {
-    const at = this._chunkOrder.indexOf(chunkStart);
-    if (at >= 0) this._chunkOrder.splice(at, 1);
-    this._chunkOrder.push(chunkStart);
   }
 }
 
@@ -1071,17 +993,41 @@ export class Decoder {
   private _cachedFrameWidth: number = 0;
   /** GOP height at the time `_cachedFramePixels` was produced. */
   private _cachedFrameHeight: number = 0;
-  /** Pre-fetched raw bytes for GOP blocks beyond the immediately next one.
-   *  Populated by `_ensurePrefetchPipeline` for blocks up to 3 ahead,
-   *  giving a buffer against network latency spikes. Entries for blocks
-   *  at or before `_currentBlockIndex` are pruned on each pipeline fill. */
-  private _prefetchQueue: Array<{index: number; bytes: Promise<Uint8Array>}> = [];
-  /** How many GOP blocks ahead to pre-fetch. A depth of 3 means blocks
-   *  N+1, N+2, N+3 are fetched in parallel while block N plays. */
+  /** In-flight GOP batch requests (compressed bytes for a run of upcoming
+   *  blocks). Each entry is ONE Range request covering `[index..endIndex]`
+   *  (≥ `MIN_UNDECODED_GOPS` GOPs, grown to the 1 MiB floor); `bytes`
+   *  resolves to the first block's bytes and every block in the batch is
+   *  also stored in `_gopBuffer`. Entries are kept after consumption (they
+   *  still represent coverage) and pruned once playback passes them, or on
+   *  failure. `endIndex` is absent on manually-constructed entries (tests),
+   *  where it defaults to `index`. */
+  private _prefetchQueue: Array<{index: number; endIndex?: number; bytes: Promise<Uint8Array>}> = [];
+  /** How many GOP blocks ahead must always be cached or in flight. The
+   *  prefetch pipeline refires as soon as coverage drops below this, so a
+   *  GOP boundary never waits on a fetch. Instance value: the constructor
+   *  sets it from the session's `DecoderFetchPolicy`; the static is the
+   *  default. */
+  private static readonly MIN_UNDECODED_GOPS = DEFAULT_FETCH_POLICY.minUndecodedGops;
+  /** Hard cap on one batch request's byte size. Bounds memory when GOPs
+   *  are large (a two-GOP batch of ~4 MB GOPs would otherwise be ~8 MB);
+   *  small GOPs stop at the floor long before hitting this. Instance value
+   *  from the session policy; static is the default. */
+  private static readonly MAX_BATCH_FETCH_BYTES = DEFAULT_FETCH_POLICY.maxBatchFetchBytes;
+  /** Effective GOP depth for this decoder: how many undecoded GOPs the
+   *  pipeline keeps cached or in flight. Set from the constructor's
+   *  `fetchPolicy` (default 2). */
+  private _minUndecodedGops = Decoder.MIN_UNDECODED_GOPS;
+  /** Effective request floor (bytes) for this decoder. Set from the
+   *  constructor's `fetchPolicy` (default 1 MiB). */
+  private _minBatchFetchSize = MIN_BATCH_FETCH_SIZE;
+  /** Effective per-request byte cap for this decoder. Set from the
+   *  constructor's `fetchPolicy` (default 8 MiB). */
+  private _maxBatchFetchBytes = Decoder.MAX_BATCH_FETCH_BYTES;
   /** Byte ceiling for `_gopBuffer`. Once exceeded, least-recently-used
    *  blocks are evicted. 24 MB holds ~24 blocks at the default 500-frame
-   *  GOP (~1 MB/block) — enough to cover `PREFETCH_DEPTH` (3) plus real
-   *  headroom for seeking back into recently-played blocks. */
+   *  GOP (~1 MB/block) — comfortably more than the two undecoded GOPs the
+   *  pipeline keeps ahead, plus real headroom for seeking back into
+   *  recently-played blocks. */
   private static readonly GOP_BUFFER_MAX_BYTES = 24 * 1024 * 1024;
 
   /** Cache of GOP block raw (compressed) bytes.
@@ -1093,7 +1039,6 @@ export class Decoder {
    *  by `_touchBlock` on every insert and every read; drained by
    *  `_pruneGopBuffer` when the cache exceeds `GOP_BUFFER_MAX_BYTES`. */
   private _gopBufferOrder: number[] = [];
-  private static readonly PREFETCH_DEPTH = 3;
   /** Frame batches pulled from the worker since load (`_pullBatch`
    *  successes). The sliding window's real analogue of the whole-GOP
    *  decode-ahead's launch/skip counters (Task 7 deleted that pipeline;
@@ -1156,8 +1101,17 @@ export class Decoder {
    * @param worker Optional Web Worker for off-main-thread WASM decode.
    *   When provided, all expensive decode calls are proxied to this worker.
    *   When omitted (e.g. tests), the decoder falls back to direct WASM calls.
+   * @param fetchPolicy Optional tunable streaming fetch policy (GOP depth,
+   *   request floor, cap). Missing fields keep the defaults — see
+   *   `fetch-policy.ts`. Pass the per-session policy resolved from URL
+   *   params / saved preference here; the defaults match what the player
+   *   has shipped with.
    */
-  constructor(worker?: Worker) {
+  constructor(worker?: Worker, fetchPolicy?: DecoderFetchPolicy) {
+    const policy = normalizeFetchPolicy(fetchPolicy);
+    this._minUndecodedGops = policy.minUndecodedGops;
+    this._minBatchFetchSize = policy.minBatchFetchSize;
+    this._maxBatchFetchBytes = policy.maxBatchFetchBytes;
     if (worker) {
       this._worker = worker;
       this._worker.onmessage = (e: MessageEvent) => {
@@ -1368,7 +1322,10 @@ export class Decoder {
     traceReset(url);
     traceGopReset(url);
 
-    this.remote = await ZmbcRemoteFile.open(url);
+    // Open with the session's request floor: the initial read covers
+    // header + index + first GOP blocks, and its size follows the floor so
+    // a custom policy also shrinks/grows the one up-front request.
+    this.remote = await ZmbcRemoteFile.open(url, this._minBatchFetchSize);
 
     // Streaming mode is REQUIRED — no full-file fallback.
     if (!this.remote.supportsRange) {
@@ -1574,6 +1531,13 @@ export class Decoder {
     await this._closeStream();
     this._streamGeneration++;
     this._totalDecodedBlocks++;
+    // Did the audio-only prefetch (OPUS.md F6) already deliver THIS block's
+    // PCM to the player's timeline? If so the worker can skip its duplicate
+    // inline decode: `openGopStream` otherwise waits for a whole-GOP Opus
+    // decode before answering `gopStreamOpened`, which gates the first video
+    // batch of the new GOP — the 27-120 ms boundary stall that survives even
+    // when the prefetch landed. Must be read before the reset below.
+    const audioPrefetched = this._audioOnlyCompletedBlock === blockIndex;
     // A new open block (including a within-GOP backward reopen) is a fresh
     // audio-only pre-decode target, even if this block index was already
     // completed once before the reopen.
@@ -1582,7 +1546,7 @@ export class Decoder {
     const owned = new Uint8Array(blockBytes);
     const resp = await this._callWorker(
       "openGopStream",
-      { blockBytes: owned.buffer, gopStartFrame: startFrame },
+      { blockBytes: owned.buffer, gopStartFrame: startFrame, skipAudio: audioPrefetched },
       [owned.buffer],
     );
     this._openGopFrameCount = resp.frameCount;
@@ -1785,11 +1749,13 @@ export class Decoder {
     );
   }
 
-  /** Fill the prefetch pipeline up to PREFETCH_DEPTH blocks ahead.
-   *  Network I/O for multiple upcoming GOP blocks happens in parallel
-   *  while the current block is playing, providing a buffer against
-   *  network latency spikes. Also kicks off background decode for the
-   *  immediately next block. */
+  /** Fill the prefetch pipeline so at least `MIN_UNDECODED_GOPS` GOPs are
+   *  always cached (or in flight) ahead of the current block. Each fill
+   *  issues ONE Range request covering a GOP-aligned batch (`_planBlockBatch`
+   *  sizes it: ≥2 GOPs, grown to the 1 MiB floor, capped by
+   *  `MAX_BATCH_FETCH_BYTES`), so steady-state playback costs a fraction of
+   *  the requests of per-block fetching. Also kicks off background decode
+   *  for the immediately next block. */
   /** Public-facing prefetch kick: call periodically during playback to
    *  keep the network + decode pipeline populated ahead of the current
    *  GOP block. This mitigates hiccups at GOP boundaries by ensuring
@@ -1800,39 +1766,87 @@ export class Decoder {
     this._ensurePrefetchPipeline();
   }
 
+  /** The effective streaming fetch policy for this decoder (defaults or the
+   *  constructor's `fetchPolicy`). Surfaced in the details overlay so the
+   *  active GOP depth / floor / cap are visible. */
+  get fetchPolicy(): Required<DecoderFetchPolicy> {
+    return {
+      minUndecodedGops: this._minUndecodedGops,
+      minBatchFetchSize: this._minBatchFetchSize,
+      maxBatchFetchBytes: this._maxBatchFetchBytes,
+    };
+  }
+
+  /** Live-update the streaming fetch policy (details-overlay editor).
+   *  Normalizes the input, then applies it to the very next batch plan:
+   *  the instance knobs are replaced and the prefetch pipeline is refired
+   *  immediately, so a stricter depth/floor/cap takes effect without a
+   *  reload (the initial read from `open()` keeps its size — only future
+   *  batch spans are re-planned). */
+  setFetchPolicy(policy: DecoderFetchPolicy): void {
+    const p = normalizeFetchPolicy(policy);
+    this._minUndecodedGops = p.minUndecodedGops;
+    this._minBatchFetchSize = p.minBatchFetchSize;
+    this._maxBatchFetchBytes = p.maxBatchFetchBytes;
+    this.refreshPrefetch();
+  }
+
   private _ensurePrefetchPipeline(): void {
     const remote = this.remote;
     if (!remote) return;
-    const maxTarget = Math.min(
-      this._currentBlockIndex + Decoder.PREFETCH_DEPTH,
-      remote.indexEntries.length - 1,
+
+    // Drop entries playback has already passed. Entries are NOT removed on
+    // consumption — they still represent coverage while the batch is in
+    // flight or freshly resolved.
+    this._prefetchQueue = this._prefetchQueue.filter(
+      p => (p.endIndex ?? p.index) > this._currentBlockIndex,
     );
 
-    // Remove stale entries (blocks at or before current).
-    this._prefetchQueue = this._prefetchQueue.filter(p => p.index > this._currentBlockIndex);
+    // How many consecutive blocks strictly ahead are already resident in
+    // the byte cache. Only the GOP-depth threshold matters, so the walk
+    // stops there (it runs once per rendered frame via refreshPrefetch).
+    const depth = this._minUndecodedGops;
+    let ahead = 0;
+    while (
+      ahead < depth &&
+      this._gopBuffer.has(this._currentBlockIndex + 1 + ahead)
+    ) ahead++;
 
-    // Fill pipeline up to maxTarget. A block that is already queued or
-    // already resident in the byte cache needs no new request.
-    for (let idx = this._currentBlockIndex + 1; idx <= maxTarget; idx++) {
-      const queued = this._prefetchQueue.some(p => p.index === idx);
-      const resident = this._gopBuffer.has(idx);
-      if (queued || resident) continue;
-
-      // Instrument + retain at the point the request is created, so the
-      // accounting is independent of which path later consumes it.
-      const bytes: Promise<Uint8Array> = remote.fetchFrameBlock(idx).then(b => {
-        this._recordFetch(b.length);
-        this._storeBlock(idx, b);
-        return b;
-      });
-      // Mark the promise as handled so a prefetch that is pruned below
-      // (or dropped on seek) without ever being awaited cannot surface as
-      // an unhandled rejection. Awaiters still observe the rejection.
-      bytes.catch(() => {});
-      this._prefetchQueue.push({ index: idx, bytes });
+    // How far ahead the in-flight batches already reach.
+    let inFlight = 0;
+    for (const p of this._prefetchQueue) {
+      inFlight = Math.max(inFlight, (p.endIndex ?? p.index) - this._currentBlockIndex);
     }
 
-    // Audio for the next GOP, decoded ahead of the boundary. Was reached via
+    // Always keep at least the configured GOP depth undecoded ahead: fire
+    // ONE GOP-batched request when coverage drops below the guarantee.
+    if (ahead < depth && inFlight < depth) {
+      const startIdx = this._currentBlockIndex + 1 + Math.max(ahead, inFlight);
+      if (startIdx < remote.indexEntries.length) {
+        // One GOP-batched request covering [startIdx..endIndex]. All blocks
+        // in the batch land in `_gopBuffer` when it resolves.
+        const endIndex = this._planBlockBatch(startIdx);
+        const batch = this._fetchBlockBatch(startIdx);
+        // Mark the promise as handled so a batch pruned on seek without
+        // ever being awaited cannot surface as an unhandled rejection.
+        // Prune the entry on BOTH outcomes: once a batch resolves, its
+        // blocks live in `_gopBuffer` (until LRU eviction) and the entry is
+        // only needed for in-flight coverage — keeping it would let a stale
+        // endIndex mask eviction-driven coverage loss and suppress the next
+        // refill; on failure it must go so the next fill retries. Awaiters
+        // still observe the outcome.
+        const pruneBatch = () => {
+          this._prefetchQueue = this._prefetchQueue.filter(p => p.bytes !== batch);
+        };
+        batch.then(pruneBatch, pruneBatch);
+        this._prefetchQueue.push({ index: startIdx, endIndex, bytes: batch });
+      }
+    }
+
+    // Audio for the next GOP, decoded ahead of the boundary — runs on every
+    // fill (its own lease + completed-block fences make it once-per-block).
+    // It must run AFTER the batch is queued so `_getBlockBytes` joins the
+    // in-flight request instead of issuing a duplicate one. Was reached via
     // the pixel-ceiling branch, which the sliding window retired.
     this._maybeStartAudioOnlyPreDecode(this._currentBlockIndex + 1);
   }
@@ -1910,24 +1924,46 @@ export class Decoder {
   }
 
   /** Fetch raw bytes for a GOP block, checking caches first then
-   *  batch-fetching ≥250 KB of contiguous blocks in one Range request.
+   *  batch-fetching a GOP-aligned range in one Range request.
    *
    *  Priority order:
-   *  1. Prefetch pipeline (in-flight HTTP promise, any depth).
+   *  1. Prefetch pipeline — either an entry whose batch STARTS at this
+   *     block (its promise resolves to this block's bytes) or one whose
+   *     batch CONTAINS it (await the batch, then read from `_gopBuffer`).
    *  2. GOP buffer (already-downloaded bytes from a prior batch-fetch).
-   *  3. Batch fetch: fetches a range covering enough consecutive blocks
-   *     to reach `MIN_BATCH_FETCH_SIZE`, caches the extras for free. */
+   *  3. Batch fetch: fetches a range covering at least `MIN_UNDECODED_GOPS`
+   *     GOPs (extended to the 1 MiB floor when the GOPs are small),
+   *     caches the extras for free. */
   private async _getBlockBytes(blockIndex: number): Promise<Uint8Array> {
-    // 1. Check the prefetch pipeline first (in-flight, any prefetch depth).
-    //    Bytes are recorded and retained by the pipeline's own `.then`
-    //    (see `_ensurePrefetchPipeline`), so nothing is accounted here.
+    // 1. Check the prefetch pipeline first. The entry's promise is the
+    //    whole batch; its first block's bytes are this block's when
+    //    `p.index === blockIndex`. Bytes are recorded and retained by
+    //    `_fetchBlockBatch` itself, so nothing is accounted here.
     const prefetched = this._prefetchQueue.find(p => p.index === blockIndex);
     if (prefetched) {
-      this._prefetchQueue = this._prefetchQueue.filter(p => p.index !== blockIndex);
       try {
         return await prefetched.bytes;
       } catch {
         // Pre-fetch failed — fall through to cached or batch-fetch.
+      }
+    }
+
+    // 1b. The block may sit INSIDE an in-flight batch (the pipeline only
+    //     starts batches at the first block not already covered). Await the
+    //     batch, then read the block from the byte cache it populated.
+    const covering = this._prefetchQueue.find(
+      p => blockIndex > p.index && blockIndex <= (p.endIndex ?? p.index),
+    );
+    if (covering) {
+      try {
+        await covering.bytes;
+        const cached = this._gopBuffer.get(blockIndex);
+        if (cached) {
+          this._touchBlock(blockIndex);
+          return cached;
+        }
+      } catch {
+        // Batch failed — fall through to a fresh batch fetch (retry).
       }
     }
 
@@ -1941,38 +1977,55 @@ export class Decoder {
       return cached;
     }
 
-    // 3. Not cached anywhere — batch-fetch a range of at least MIN_BATCH_FETCH_SIZE.
+    // 3. Not cached anywhere — batch-fetch a GOP-aligned range.
     return this._fetchBlockBatch(blockIndex);
   }
 
-  /** Fetch a range of consecutive GOP blocks whose total (compressed)
-   *  byte size is at least `MIN_BATCH_FETCH_SIZE`. Returns the requested
-   *  block's bytes directly and caches the extra blocks in `_gopBuffer`
+  /** Plan the batch of consecutive GOP blocks starting at `startIndex`:
+   *  always at least the configured GOP depth; if those total less than
+   *  the request floor, keep adding GOPs until the request reaches it;
+   *  hard-capped by `_maxBatchFetchBytes` so a run of very large GOPs
+   *  cannot balloon one request. Returns the inclusive end index
+   *  (≥ `startIndex`). */
+  private _planBlockBatch(startIndex: number): number {
+    const remote = this.remote!;
+    const entries = remote.indexEntries;
+    let endIndex = startIndex;
+    let accumulatedBytes = 0;
+    while (endIndex < entries.length) {
+      // The last GOP's size is bounded by the frame region end (META sits
+      // beyond it) — the same bound fetchFrameRange fetches to, so the
+      // floor/cap decisions match the actual request size.
+      const blockEnd = endIndex + 1 < entries.length
+        ? entries[endIndex + 1].offset
+        : remote.frameRegionEnd > 0 ? remote.frameRegionEnd : remote.fileSize;
+      accumulatedBytes += blockEnd - entries[endIndex].offset;
+      const count = endIndex - startIndex + 1;
+      const atFloor = count >= this._minUndecodedGops
+        && accumulatedBytes >= this._minBatchFetchSize;
+      if (atFloor || accumulatedBytes >= this._maxBatchFetchBytes) break;
+      endIndex++;
+    }
+    // Cap endIndex — if the remaining blocks never reach the floor,
+    // endIndex may have advanced past the last valid entry.
+    if (endIndex >= entries.length) endIndex = entries.length - 1;
+    return endIndex;
+  }
+
+  /** Fetch a range of consecutive GOP blocks covering at least
+   *  `MIN_UNDECODED_GOPS` GOPs (grown to the 1 MiB `MIN_BATCH_FETCH_SIZE`
+   *  floor, capped by `MAX_BATCH_FETCH_BYTES` — see `_planBlockBatch`) as
+   *  ONE exact GOP-aligned Range request. Returns the requested block's
+   *  bytes directly and caches every block in the batch in `_gopBuffer`
    *  so subsequent `_getBlockBytes` calls hit the cache instead of
-   *  issuing separate Range requests. */
+   *  issuing separate requests. */
   private async _fetchBlockBatch(startIndex: number): Promise<Uint8Array> {
     const remote = this.remote!;
     const entries = remote.indexEntries;
 
-    // Scan forward from startIndex until we have at least MIN_BATCH_FETCH_SIZE
-    // bytes of compressed GOP data (or we've reached the last entry).
-    let endIndex = startIndex;
-    let accumulatedBytes = 0;
-    while (endIndex < entries.length) {
-      const blockEnd = endIndex + 1 < entries.length
-        ? entries[endIndex + 1].offset
-        : remote.fileSize;
-      accumulatedBytes += blockEnd - entries[endIndex].offset;
-      if (accumulatedBytes >= MIN_BATCH_FETCH_SIZE) break;
-      endIndex++;
-    }
+    const endIndex = this._planBlockBatch(startIndex);
 
-    // Cap endIndex — if the remaining blocks are smaller than
-    // MIN_BATCH_FETCH_SIZE, endIndex may have advanced past the last
-    // valid entry during the accumulation scan.
-    if (endIndex >= entries.length) endIndex = entries.length - 1;
-
-    // Fetch the entire range in one Range request.
+    // Fetch the exact GOP-aligned span in one Range request.
     const batchBytes = await remote.fetchFrameRange(startIndex, endIndex);
     this._recordFetch(batchBytes.length);
 
@@ -2358,11 +2411,11 @@ export class Decoder {
     return total;
   }
 
-  /** Number of GOP blocks tracked by the prefetch pipeline (up to
-   *  PREFETCH_DEPTH = 3 ahead).
+  /** Number of GOP batch requests tracked by the prefetch pipeline (each
+   *  covering ≥ MIN_UNDECODED_GOPS = 2 GOPs).
    *
    *  NOTE: an entry here is *not* necessarily still in flight — a completed
-   *  prefetch stays queued until consumed or pruned, and on completion its
+   *  batch stays queued until playback passes it, and on completion its
    *  bytes also land in `_gopBuffer`. Use `gopCacheSize` for bytes known to
    *  be resident; treat the two as overlapping, not disjoint. */
   get prefetchQueueLength(): number {

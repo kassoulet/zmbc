@@ -7,6 +7,7 @@
  */
 
 import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
+import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset, ScalingMode, SCALING_MODES, scalingModeLabel } from "zmbc-web-player-shared/shaders";
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
@@ -45,7 +46,7 @@ function extractYear(value: unknown): string | null {
   return match ? match[1] : null;
 }
 
-export function renderWatch(container: HTMLElement, url: string): void {
+export function renderWatch(container: HTMLElement, url: string, query?: URLSearchParams): void {
   const rawName = url.split("/").pop() || url;
   let name: string;
   try {
@@ -132,7 +133,10 @@ export function renderWatch(container: HTMLElement, url: string): void {
     new URL("./decode-worker.ts", import.meta.url),
     { type: "module" },
   );
-  const decoder = new Decoder(decodeWorker);
+  // Session fetch policy: saved preference overlaid with URL params
+  // (`?gops=4&floor=256k&cap=4m`) — lets power users trade bandwidth for
+  // latency per-link.
+  const decoder = new Decoder(decodeWorker, resolveFetchPolicy(query));
   const app = new WatchApp(decoder, renderer, url, container, true);
   (container as any).__watchCleanup = () => app.destroy();
   app.init().catch((e) => setStatus(`Error: ${e.message}`));

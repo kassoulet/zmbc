@@ -165,6 +165,32 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   into `GopTraceStats.streamErrors` and shown as a details-overlay row and
   a summary-line clause, both only when non-zero.
 
+- **Web-player streaming fetches are GOP-batched — 1 MiB is a floor, not a
+  target, and at least 2 undecoded GOPs are always cached ahead
+  (2026-08-11).** The prefetch pipeline previously issued one
+  `fetchFrameBlock` per GOP, each rounded up to a whole 1 MiB-aligned chunk
+  through the LRU chunk cache — small GOPs were over-fetched ~10× and a new
+  request fired the moment coverage thinned. Now every request is sized from
+  the §E.7 index by `_planBlockBatch`: at least `MIN_UNDECODED_GOPS` (2)
+  GOPs per batch, extended with more GOPs when two total under the 1 MiB
+  `MIN_BATCH_FETCH_SIZE` floor, hard-capped at `MAX_BATCH_FETCH_SIZE`
+  (8 MiB). `ZmbcRemoteFile.fetchFrameRange` fetches the exact GOP-aligned
+  span in ONE request (no grid alignment), serving any cached prefix from
+  the 1 MiB seeded at `open()` so the first GOP batch never re-downloads the
+  initial chunk. `_ensurePrefetchPipeline` refills with a single batch
+  request only when fewer than 2 undecoded GOPs are cached or in flight,
+  pruning entries on resolution so LRU eviction can't leave a stale-coverage
+  entry suppressing the next refill; `_getBlockBytes` joins an in-flight
+  batch that contains the requested block instead of duplicating it.
+  `fetchFrameBlock` and `_readBatched` are deleted — nothing on the
+  streaming path called them — and the LRU chunk cache is retired in favour
+  of a single retained initial-read slot that serves the first GOP batch's
+  overlap (same no-re-download-at-open behaviour, a fraction of the
+  machinery). Tests updated: `decoder-remote.test.ts` pins the
+  exact-span request and the cached-prefix/suffix split; `decoder-streaming
+  .test.ts` pins the single-batch fill, refire-only-when-coverage-drops, and
+  no-overlap-while-in-flight.
+
 ### Fixed
 
 - **Audio clicks at every GOP boundary, plus noise and a ~1 s lag when seeking

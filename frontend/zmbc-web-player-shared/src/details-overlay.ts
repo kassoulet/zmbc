@@ -107,6 +107,9 @@ export interface DetailsOverlayData {
   gopCacheBytes: number;
   /** Number of in-flight prefetch requests. */
   prefetchQueueLen: number;
+  /** Active streaming fetch policy (GOP depth / request floor / cap).
+   *  Optional so non-player callers can omit it. */
+  fetchPolicy?: { minUndecodedGops: number; minBatchFetchSize: number; maxBatchFetchBytes: number };
   /** Resident decoded RGBA in the bounded sliding window, in bytes. This is
    *  the dominant memory term during playback — ROADMAP . */
   decodedQueueBytes: number;
@@ -354,6 +357,21 @@ ${sizeRow}${bitrateRow}    </div>
         <span class="details-label">Prefetch</span>
         <span class="details-value">${data.prefetchQueueLen} in-flight</span>
       </div>
+      ${data.fetchPolicy ? `<div class="details-fetch-editor" id="fetch-policy-editor">
+        <div class="details-row">
+          <span class="details-label">Fetch policy</span>
+          <span class="details-value">${data.fetchPolicy.minUndecodedGops} GOPs · ${(data.fetchPolicy.minBatchFetchSize / 1024).toFixed(0)} KB floor · ${(data.fetchPolicy.maxBatchFetchBytes / (1024 * 1024)).toFixed(0)} MB cap</span>
+        </div>
+        <div class="details-fetch-fields">
+          <label class="details-fetch-label">GOPs<input type="number" id="fetch-policy-gops" min="1" max="16" step="1" value="${data.fetchPolicy.minUndecodedGops}"></label>
+          <label class="details-fetch-label">Floor KB<input type="number" id="fetch-policy-floor" min="1" step="1" value="${Math.round(data.fetchPolicy.minBatchFetchSize / 1024)}"></label>
+          <label class="details-fetch-label">Cap MB<input type="number" id="fetch-policy-cap" min="1" step="1" value="${Math.round(data.fetchPolicy.maxBatchFetchBytes / (1024 * 1024))}"></label>
+        </div>
+        <div class="details-fetch-actions">
+          <button type="button" data-fetch-action="apply">Apply</button>
+          <button type="button" data-fetch-action="reset">Reset</button>
+        </div>
+      </div>` : ""}
       <div class="details-row">
         <span class="details-label">Bandwidth</span>
         <span class="details-value">${data.bandwidthEstimate > 0 ? `${(data.bandwidthEstimate / 1024).toFixed(0)} KB/s` : '—'}</span>

@@ -10,7 +10,7 @@
  *     { id, type: "decodeFrame",         index: number }
  *     { id, type: "decodeGopAudioOnly",  blockBytes: ArrayBuffer, gopStartFrame } ← transferred
  *     { id, type: "resetState",          headerBytes: Uint8Array, indexEntries: FooterIndexEntry[] }
- *     { id, type: "openGopStream",       blockBytes: ArrayBuffer, gopStartFrame } ← transferred
+ *     { id, type: "openGopStream",       blockBytes: ArrayBuffer, gopStartFrame, skipAudio? } ← transferred
  *     { id, type: "nextFrameBatch",      maxFrames: number, recycled: ArrayBuffer[] } ← transferred
  *     { id, type: "closeGopStream" }
  *
@@ -296,10 +296,17 @@ async function handleMessage(e: MessageEvent): Promise<void> {
       // with, refilled here instead of allocating ~128 MB/s of garbage.
       case "openGopStream": {
         const blockBytes = new Uint8Array(data.blockBytes);
-        const info = stateful.open_gop_stream(blockBytes, data.gopStartFrame);
-        const audio = await readAudio(stateful);
+        const info = stateful.open_gop_stream(blockBytes, data.gopStartFrame, data.skipAudio === true);
+        // `skipAudio` is set when the main thread's audio-only prefetch
+        // (decodeGopAudioOnly, OPUS.md F6) already delivered this GOP's PCM
+        // to the timeline. Decoding it again here — a whole-GOP AudioDecoder
+        // pass — would delay `gopStreamOpened`, and with it the first video
+        // batch of the new GOP, by the same 27-120 ms the prefetch exists to
+        // hide. The boundary's `_notifyAudioReady` no-ops on a null payload,
+        // so skipping is safe: the audio is already scheduled.
+        const audio = data.skipAudio ? null : await readAudio(stateful);
         const transfers: Transferable[] = [];
-        if (audio.bytes) transfers.push(audio.bytes.buffer);
+        if (audio?.bytes) transfers.push(audio.bytes.buffer);
         self.postMessage(
           {
             id,
@@ -307,11 +314,15 @@ async function handleMessage(e: MessageEvent): Promise<void> {
             frameCount: info.frame_count,
             gopWidth: info.gop_width,
             gopHeight: info.gop_height,
-            lastAudio: audio.bytes,
-            lastAudioPcm: audio.pcm,
-            lastAudioSampleRate: audio.sampleRate,
-            lastAudioChannels: audio.channels,
-            lastAudioStartFrame: stateful.last_audio_start_frame,
+            lastAudio: audio?.bytes ?? null,
+            lastAudioPcm: audio?.pcm ?? false,
+            lastAudioSampleRate: audio?.sampleRate ?? 0,
+            lastAudioChannels: audio?.channels ?? 0,
+            // When audio was skipped the wasm sidecar is stale from the
+            // previous GOP — report the block's own start frame instead.
+            lastAudioStartFrame: audio
+              ? stateful.last_audio_start_frame
+              : data.gopStartFrame,
           } as any,
           transfers as any,
         );

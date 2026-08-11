@@ -8,6 +8,8 @@ import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { Renderer } from "zmbc-web-player-shared/renderer";
 import { CRTPreset, ScalingMode } from "zmbc-web-player-shared/shaders";
 import { getPlayerScaling, savePlayerScaling } from "zmbc-web-player-shared/user-preferences";
+import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
+import type { DecoderFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { installAudioTraceHook } from "zmbc-web-player-shared/audio";
 import { installFetchTraceHook } from "zmbc-web-player-shared/fetch-trace";
 import { installGopTraceHook } from "zmbc-web-player-shared/gop-trace";
@@ -161,12 +163,16 @@ export class Player {
    *  (OPUS-REVIEW.md R1, presentation half). */
   private overlay!: DetailsOverlayController;
 
-  constructor() {
+  /** @param fetchPolicy Optional session streaming fetch policy (GOP depth /
+   *   request floor / cap). Resolved from URL params + saved preference by
+   *   the caller (main.ts passes `resolveFetchPolicy(query)`); defaults when
+   *   omitted (e.g. tests). */
+  constructor(fetchPolicy?: DecoderFetchPolicy) {
     const decodeWorker = new Worker(
       new URL("./decode-worker.ts", import.meta.url),
       { type: "module" },
     );
-    this.decoder = new Decoder(decodeWorker);
+    this.decoder = new Decoder(decodeWorker, fetchPolicy);
     this.timeline = new AudioTimeline(this._audioHost());
     const player = this;
     this.overlay = new DetailsOverlayController({

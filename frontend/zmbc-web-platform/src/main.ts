@@ -20,6 +20,7 @@ import { renderStress } from "./stress";
 import { renderAbout } from "./about";
 import { renderLanding } from "./landing";
 import { toggleTheme, getCurrentTheme } from "zmbc-web-player-shared/theme";
+import { resolveFetchPolicy } from "zmbc-web-player-shared/fetch-policy";
 import { initColour, getCurrentColour, setColour, VALID_PRESETS, PRESET_LABELS, PRESET_SWATCH } from "zmbc-web-player-shared/colour";
 import { isMockAuthEnabled, renderAuthButton } from "./auth";
 import { isCrtEnabled, isUploadEnabled, isStudioEnabled, isLandingMode } from "./features";
@@ -115,7 +116,9 @@ function renderSimplePlayer(query: URLSearchParams): void {
   root.innerHTML = SIMPLE_PLAYER_HTML;
   root.className = "simple-player";
   // The Player constructor grabs DOM elements by ID from the template above.
-  activeSimplePlayer = new Player();
+  // Pass the session fetch policy (URL params + saved preference) so the
+  // embedded player honours `?gops=`/`?floor=` like the watch view does.
+  activeSimplePlayer = new Player(resolveFetchPolicy(query));
   const url = query.get("url");
   if (url) {
     // Auto-load the requested capture (bundled demo for the landing page;
@@ -155,14 +158,14 @@ router.onRoute((path, query) => {
     }
     root.classList.add("watch");
     if (url) {
-      renderWatch(root, url);
+      renderWatch(root, url, query);
     } else {
       // Route by stable video id: resolve through the catalog manifest.
       loadEntryById(id!)
         .then((entry) => {
           if (!root.classList.contains("watch")) return; // route changed meanwhile
           if (entry) {
-            renderWatch(root, entry.url);
+            renderWatch(root, entry.url, query);
           } else {
             root.innerHTML = "";
             root.className = "";

@@ -15,6 +15,7 @@
  */
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { Decoder, FooterIndexEntry, ZmbcRemoteFile, crc32c } from "./decoder";
+import type { DecoderFetchPolicy } from "./fetch-policy";
 
 // ── Mock factory ─────────────────────────────────────────────────────────
 //
@@ -24,21 +25,33 @@ import { Decoder, FooterIndexEntry, ZmbcRemoteFile, crc32c } from "./decoder";
 const GOP_COUNT = 50;
 const GOP_BLOCK_SIZE = 4096; // 4 KB per compressed GOP block
 
-/** Build a footer index with `count` sequential entries. */
-function makeMockIndexEntries(count: number): FooterIndexEntry[] {
+/** Build a footer index with `count` sequential entries of `blockSize`
+ *  bytes each, optionally stamped with a per-GOP `frame_count` (as the §E.7
+ *  at-start 5-byte entries always carry). */
+function makeMockIndexEntries(
+  count: number,
+  blockSize: number = GOP_BLOCK_SIZE,
+  framesPerGop?: number,
+): FooterIndexEntry[] {
   const entries: FooterIndexEntry[] = [];
   let offset = 44; // header chunk size
   for (let i = 0; i < count; i++) {
-    entries.push({ offset, is_keyframe: true });
-    offset += GOP_BLOCK_SIZE;
+    entries.push(
+      framesPerGop
+        ? { offset, is_keyframe: true, frame_count: framesPerGop }
+        : { offset, is_keyframe: true },
+    );
+    offset += blockSize;
   }
   return entries;
 }
 
 /** Create a minimal mock remote file for streaming tests. */
-function makeMockRemote() {
-  const entries = makeMockIndexEntries(GOP_COUNT);
-  const fileSize = entries[entries.length - 1].offset + GOP_BLOCK_SIZE + 64; // + trailer overhead
+function makeMockRemote(opts?: { gopCount?: number; gopBlockSize?: number; framesPerGop?: number }) {
+  const gopCount = opts?.gopCount ?? GOP_COUNT;
+  const gopBlockSize = opts?.gopBlockSize ?? GOP_BLOCK_SIZE;
+  const entries = makeMockIndexEntries(gopCount, gopBlockSize, opts?.framesPerGop);
+  const fileSize = entries[entries.length - 1].offset + gopBlockSize + 64; // + trailer overhead
 
   const mockRemote = {
     url: "mock://test.zmbc",
@@ -49,18 +62,6 @@ function makeMockRemote() {
     supportsRange: true,
     _isChunked: true,
     _frameRegionEnd: fileSize - 64,
-
-    /** Fetch a single block's bytes — returns a fixed-size Uint8Array. */
-    fetchFrameBlock: vi.fn(async (index: number): Promise<Uint8Array> => {
-      const start = entries[index].offset;
-      const end = index + 1 < entries.length
-        ? entries[index + 1].offset - 1
-        : fileSize - 65;
-      const len = end - start + 1;
-      const buf = new Uint8Array(len);
-      buf[0] = index; // tag first byte with block index for test assertions
-      return buf;
-    }),
 
     /** Fetch a range of blocks — concatenated block slices. */
     fetchFrameRange: vi.fn(async (startIdx: number, endIdx: number): Promise<Uint8Array> => {
@@ -85,19 +86,26 @@ function makeMockRemote() {
 /** Create a Decoder and initialise its streaming internals with a mock
  *  remote file. Returns the decoder cast to `any` for accessing private
  *  streaming state-machine methods and fields directly. */
-function createStreamingDecoder(): {
+function createStreamingDecoder(opts?: {
+  gopCount?: number;
+  gopBlockSize?: number;
+  framesPerGop?: number;
+  fetchPolicy?: DecoderFetchPolicy;
+}): {
   decoder: any;
   // `makeMockRemote` returns `{ mockRemote, entries }`; this helper hands back
   // the mock itself, so index into the return type rather than aliasing the
   // whole wrapper (which made every `remote.fetchFrame*` access a type error).
   remote: ReturnType<typeof makeMockRemote>["mockRemote"];
 } {
-  const { mockRemote, entries } = makeMockRemote();
-  const decoder = new Decoder() as any;
+  const { mockRemote, entries } = makeMockRemote(opts);
+  const decoder = new Decoder(undefined, opts?.fetchPolicy) as any;
 
   // Bypass normal initWasm / loadStreaming — set up streaming state directly.
   decoder._streaming = true;
   decoder.remote = mockRemote;
+  const gopCount = opts?.gopCount ?? GOP_COUNT;
+  const framesPerGop = opts?.framesPerGop ?? 0;
   decoder._header = {
     width: 320,
     height: 200,
@@ -110,7 +118,7 @@ function createStreamingDecoder(): {
     audio_sample_rate: 0,
     audio_bits_per_sample: 0,
     flags: 0x01,
-    frame_count: GOP_COUNT,
+    frame_count: framesPerGop > 0 ? gopCount * framesPerGop : GOP_COUNT,
     display_aspect_ratio: 0x00,
   };
 
@@ -385,24 +393,49 @@ describe("_ensurePrefetchPipeline", () => {
     vi.clearAllMocks();
   });
 
-  it("fills the _prefetchQueue up to PREFETCH_DEPTH ahead of the current block", () => {
+  it("issues ONE GOP-batched request covering ≥2 undecoded GOPs ahead", () => {
     const { decoder, remote } = createStreamingDecoder();
-    const PREFETCH_DEPTH = (Decoder as any).PREFETCH_DEPTH;
-    expect(PREFETCH_DEPTH).toBeGreaterThan(0);
+    expect((Decoder as any).MIN_UNDECODED_GOPS).toBeGreaterThanOrEqual(2);
 
     // Set current block to 5.
     decoder._currentBlockIndex = 5;
 
     decoder._ensurePrefetchPipeline();
 
-    // Should have filled prefetchQueue with blocks up to current + DEPTH.
-    expect(decoder._prefetchQueue.length).toBeGreaterThanOrEqual(1);
-    expect(decoder._prefetchQueue.length).toBeLessThanOrEqual(PREFETCH_DEPTH);
+    // A single batch request, not one request per block.
+    expect(decoder._prefetchQueue.length).toBe(1);
+    const [entry] = decoder._prefetchQueue;
+    expect(entry.index).toBe(6); // first block strictly ahead
+    expect(entry.endIndex).toBeGreaterThanOrEqual(entry.index + 1); // ≥ 2 GOPs
 
-    // All entries should be ahead of current block.
-    for (const entry of decoder._prefetchQueue) {
-      expect(entry.index).toBeGreaterThan(5);
-    }
+    // One exact GOP-aligned span request (the 4 KB mock blocks never reach
+    // the 1 MiB floor, so the batch extends to the end of the index); the
+    // old per-block fetch path is gone.
+    expect(remote.fetchFrameRange).toHaveBeenCalledTimes(1);
+    expect(remote.fetchFrameRange).toHaveBeenCalledWith(6, GOP_COUNT - 1);
+  });
+
+  it("refires only when coverage drops below MIN_UNDECODED_GOPS, never overlapping", async () => {
+    const { decoder, remote } = createStreamingDecoder();
+    decoder._currentBlockIndex = 9;
+
+    // Only ONE block resident ahead (below the 2-GOP guarantee) — the
+    // pipeline must top up from the first uncovered block in one request.
+    decoder._storeBlock(10, new Uint8Array(10));
+    decoder._ensurePrefetchPipeline();
+    expect(remote.fetchFrameRange).toHaveBeenCalledTimes(1);
+    expect(remote.fetchFrameRange).toHaveBeenCalledWith(11, GOP_COUNT - 1);
+
+    // While the batch is in flight, coverage is already satisfied — no
+    // overlapping request.
+    decoder._ensurePrefetchPipeline();
+    expect(remote.fetchFrameRange).toHaveBeenCalledTimes(1);
+
+    // Once the batch lands, blocks 11..49 are resident (≥2 ahead) — still
+    // no new request at the same position.
+    await Promise.allSettled(decoder._prefetchQueue.map((p: any) => p.bytes));
+    decoder._ensurePrefetchPipeline();
+    expect(remote.fetchFrameRange).toHaveBeenCalledTimes(1);
   });
 
   it("prunes stale entries (blocks at or before current block)", () => {
@@ -442,6 +475,220 @@ describe("_ensurePrefetchPipeline", () => {
     // Block 6 should not be in the prefetch queue (it's already in gopBuffer).
     const inPrefetch = decoder._prefetchQueue.some((p: any) => p.index === 6);
     expect(inPrefetch).toBe(false);
+  });
+
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// GOP-batched request sizing under real GOP sizes (requests per minute)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("GOP-batched request sizing under real GOP sizes", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  /** Simulate one minute of playback (3600 frames @ 60 fps) on a file whose
+   *  GOPs are `gopCount` × `gopBlockSize` bytes of `framesPerGop` frames
+   *  each (a file exactly one minute long). Advances `_currentBlockIndex`
+   *  across every GOP boundary a minute contains and refills the prefetch
+   *  pipeline at each (the player calls refreshPrefetch per rendered frame;
+   *  the pipeline only acts when coverage thins, which happens at
+   *  boundaries), letting in-flight batches land so the byte cache reflects
+   *  resident coverage — i.e. a network that keeps up with playback.
+   *  Returns the fetchFrameRange spans in issue order and the resolved
+   *  byte length of each. */
+  async function simulateOneMinute(opts: {
+    gopCount: number;
+    gopBlockSize: number;
+    framesPerGop: number;
+    fetchPolicy?: DecoderFetchPolicy;
+  }): Promise<{ decoder: any; spans: Array<[number, number]>; fetchedBytes: number[] }> {
+    const { decoder, remote } = createStreamingDecoder(opts);
+    const gopsPerMinute = Math.ceil((60 * 60) / opts.framesPerGop);
+    for (let block = 0; block < gopsPerMinute; block++) {
+      decoder._currentBlockIndex = block;
+      decoder._ensurePrefetchPipeline();
+      // Let in-flight batches resolve so the next boundary sees resident
+      // coverage (a network faster than playback).
+      await Promise.allSettled(decoder._prefetchQueue.map((p: any) => p.bytes));
+    }
+    const spans = remote.fetchFrameRange.mock.calls.map(
+      (c: [number, number]) => [c[0], c[1]],
+    );
+    const fetchedBytes = await Promise.all(
+      remote.fetchFrameRange.mock.results.map((r: any) => r.value as Promise<Uint8Array>),
+    ).then(bs => bs.map(b => b.length));
+    return { decoder, spans, fetchedBytes };
+  }
+
+  it("140 KB GOPs (short-GOP captures): one ~1.1 MB request per 8 GOPs → 8 requests/minute", async () => {
+    // 140 KB blocks ≈ the `--kfN` 64-frame capture profile; 60 frames/GOP at
+    // 60 fps = 1 s/GOP, so a minute is exactly 60 GOPs. Two GOPs total only
+    // 280 KB < the 1 MiB floor, so each batch is grown to 8 GOPs
+    // (8 × 140 KB = 1.12 MB ≥ 1 MiB) — one request per 8 GOPs.
+    const { spans } = await simulateOneMinute({ gopCount: 60, gopBlockSize: 140 * 1024, framesPerGop: 60 });
+
+    // 7 full 8-GOP batches + 1 EOF-clamped tail of 3 GOPs.
+    expect(spans).toEqual([
+      [1, 8], [9, 16], [17, 24], [25, 32],
+      [33, 40], [41, 48], [49, 56], [57, 59],
+    ]);
+    expect(spans).toHaveLength(8);
+
+    // Every non-tail request is ≥ the 1 MiB floor and ≤ the 8 MiB cap.
+    const bytes = (s: number, e: number) => (e - s + 1) * 140 * 1024;
+    for (const [s, e] of spans.slice(0, -1)) {
+      expect(bytes(s, e)).toBeGreaterThanOrEqual(1024 * 1024);
+      expect(bytes(s, e)).toBeLessThanOrEqual((Decoder as any).MAX_BATCH_FETCH_BYTES);
+    }
+    // The tail is EOF-clamped (3 GOPs = 420 KB) — the only sub-floor request.
+    expect(bytes(57, 59)).toBe(3 * 140 * 1024);
+  });
+
+  it("1 MB GOPs (default ~500-frame profile): one 2 MiB request per 2 GOPs → 3 requests/minute", async () => {
+    // 1 MB blocks ≈ the default 500-frame GOP profile; 600 frames/GOP at
+    // 60 fps = 10 s/GOP, so a minute is exactly 6 GOPs. Two GOPs already
+    // total 2 MiB ≥ the 1 MiB floor, so batches stop at 2 GOPs each — the
+    // pipeline refires the moment coverage drops to one undecoded GOP.
+    const { spans } = await simulateOneMinute({ gopCount: 6, gopBlockSize: 1024 * 1024, framesPerGop: 600 });
+
+    expect(spans).toEqual([[1, 2], [3, 4], [5, 5]]);
+    expect(spans).toHaveLength(3);
+
+    // Every request ≥ the 1 MiB floor (2 MiB, 2 MiB, and a 1 MiB tail).
+    for (const [s, e] of spans) {
+      expect((e - s + 1) * 1024 * 1024).toBeGreaterThanOrEqual(1024 * 1024);
+    }
+  });
+
+  it("4 MB GOPs (large-GOP captures): one 8 MiB request per 2 GOPs (cap-limited) → 1 request/minute", async () => {
+    // 4 MB blocks model very large GOPs (long keyframe intervals); 1200
+    // frames/GOP at 60 fps = 20 s/GOP, so a minute is exactly 3 GOPs. Two
+    // GOPs total 8 MiB — exactly MAX_BATCH_FETCH_BYTES — so the batch is
+    // cap-limited at 2 GOPs and a single request covers the whole minute.
+    const { spans, fetchedBytes } = await simulateOneMinute({
+      gopCount: 3,
+      gopBlockSize: 4 * 1024 * 1024,
+      framesPerGop: 1200,
+    });
+
+    expect(spans).toEqual([[1, 2]]);
+    expect(spans).toHaveLength(1);
+
+    // The one request fetched exactly the 8 MiB cap's worth of bytes.
+    expect(fetchedBytes[0]).toBe((Decoder as any).MAX_BATCH_FETCH_BYTES);
+  });
+
+  it("honors a custom fetch policy: a 256 KB floor with 140 KB GOPs halves the batch depth", async () => {
+    // Power-user setting: drop the 1 MiB floor to 256 KB. Two 140 KB GOPs
+    // total 280 KB ≥ the 256 KB floor, so batches stop at 2 GOPs instead of
+    // growing to 8 — smaller, more frequent requests (lower latency for
+    // small-GOP files, at the cost of more round trips). Same file profile
+    // as the 140 KB default-floor test above.
+    const { decoder, spans } = await simulateOneMinute({
+      gopCount: 60,
+      gopBlockSize: 140 * 1024,
+      framesPerGop: 60,
+      fetchPolicy: { minBatchFetchSize: 256 * 1024 },
+    });
+
+    // 2-GOP batches → 30 requests per minute (vs 8 at the 1 MiB floor).
+    expect(spans).toHaveLength(30);
+    expect(spans[0]).toEqual([1, 2]);
+    expect(spans[1]).toEqual([3, 4]);
+
+    // The decoder's effective policy reflects the override; the floor is
+    // surfaced on the getter for the details overlay.
+    expect(decoder.fetchPolicy.minBatchFetchSize).toBe(256 * 1024);
+    expect(decoder.fetchPolicy.minUndecodedGops).toBe(2);
+  });
+
+  it("honors a custom GOP depth + floor: depth 1 with a 64 KB floor fetches each GOP separately", async () => {
+    // Power-user setting at the "least buffering" extreme: one undecoded
+    // GOP ahead and a tiny 64 KB floor. A single 140 KB GOP already clears
+    // the floor, so every batch is exactly 1 GOP — one request per GOP
+    // boundary, the minimum possible buffering (fastest start, most round
+    // trips).
+    const { decoder, spans } = await simulateOneMinute({
+      gopCount: 60,
+      gopBlockSize: 140 * 1024,
+      framesPerGop: 60,
+      fetchPolicy: { minUndecodedGops: 1, minBatchFetchSize: 64 * 1024 },
+    });
+
+    // 59 single-GOP requests for blocks 1..59 (block 0 is current and was
+    // fetched by the initial read, not the pipeline).
+    expect(spans).toHaveLength(59);
+    expect(spans[0]).toEqual([1, 1]);
+    expect(spans[58]).toEqual([59, 59]);
+
+    // The effective policy reflects both overrides.
+    expect(decoder.fetchPolicy.minUndecodedGops).toBe(1);
+    expect(decoder.fetchPolicy.minBatchFetchSize).toBe(64 * 1024);
+  });
+
+  it("setFetchPolicy applies a mid-session change to the very next batch", async () => {
+    // The details-overlay editor calls setFetchPolicy() live. Verify the new
+    // depth/floor governs the next batch plan without a reload: default
+    // policy batches 2× 1 MB GOPs; after tightening to depth 1 with a tiny
+    // floor, the next refill is single-GOP.
+    const { decoder, remote } = createStreamingDecoder({
+      gopCount: 6,
+      gopBlockSize: 1024 * 1024,
+      framesPerGop: 600,
+    });
+
+    // Default policy: two 1 MB GOPs clear the 1 MiB floor → [1,2].
+    decoder._currentBlockIndex = 0;
+    decoder._ensurePrefetchPipeline();
+    await Promise.allSettled(decoder._prefetchQueue.map((p: any) => p.bytes));
+    expect(remote.fetchFrameRange.mock.calls[0]).toEqual([1, 2]);
+
+    // Tighten mid-session (as if the user hit Apply in the overlay).
+    decoder.setFetchPolicy({ minUndecodedGops: 1, minBatchFetchSize: 64 * 1024 });
+
+    // Advance playback to just past the first batch and refill: the next
+    // batch must now be exactly one GOP, sized by the new floor.
+    decoder._currentBlockIndex = 2;
+    decoder._ensurePrefetchPipeline();
+    await Promise.allSettled(decoder._prefetchQueue.map((p: any) => p.bytes));
+    expect(remote.fetchFrameRange.mock.calls[1]).toEqual([3, 3]);
+
+    // The getter (overlay row) reflects the new policy immediately.
+    expect(decoder.fetchPolicy.minUndecodedGops).toBe(1);
+    expect(decoder.fetchPolicy.minBatchFetchSize).toBe(64 * 1024);
+  });
+
+  it("a cap below the floor is RAISED to the floor, not the floor dropped: cap=1 MB, floor=4 MB → 4 MB batches", async () => {
+    // The raise-not-drop clamp (fetch-policy.ts): a user setting a 1 MB cap
+    // under a 4 MB floor gets cap = 4 MB — the cap is raised to meet the
+    // floor, never the floor clamped down to the cap. This test pins the
+    // observable batch shape, which discriminates all three plausible
+    // behaviors on 1 MiB GOPs:
+    //   - cap honored unclamped (1 MiB)  → 1-GOP batches [1,1] (1 MiB each)
+    //   - floor dropped to the cap (1 MiB) → 2-GOP batches [1,2] (2 MiB each)
+    //   - cap raised to the floor (4 MiB) → 4-GOP batches [1,4] (4 MiB each)
+    const { decoder, spans, fetchedBytes } = await simulateOneMinute({
+      gopCount: 12,
+      gopBlockSize: 1024 * 1024,
+      framesPerGop: 300,
+      fetchPolicy: { minBatchFetchSize: 4 * 1024 * 1024, maxBatchFetchBytes: 1024 * 1024 },
+    });
+
+    // The effective policy shows the RAISED cap, equal to the floor.
+    expect(decoder.fetchPolicy.minBatchFetchSize).toBe(4 * 1024 * 1024);
+    expect(decoder.fetchPolicy.maxBatchFetchBytes).toBe(4 * 1024 * 1024);
+
+    // 4-GOP batches: [1,4], [5,8], then the EOF-clamped 3-GOP tail [9,11]
+    // (remaining blocks never reach the floor).
+    expect(spans).toEqual([[1, 4], [5, 8], [9, 11]]);
+
+    // Each batch fetches exactly 4 MiB = floor = raised cap — the requests
+    // are sized by the floor, never truncated at the user's 1 MiB cap.
+    expect(fetchedBytes[0]).toBe(4 * 1024 * 1024);
+    expect(fetchedBytes[1]).toBe(4 * 1024 * 1024);
+    expect(fetchedBytes[2]).toBe(3 * 1024 * 1024); // tail below floor
   });
 
 });
@@ -577,7 +824,6 @@ describe("resetStreamingState (seek cleanup)", () => {
     const bytes = await decoder._getBlockBytes(42);
     expect(bytes[0]).toBe(42);
     expect(remote.fetchFrameRange).not.toHaveBeenCalled();
-    expect(remote.fetchFrameBlock).not.toHaveBeenCalled();
   });
 
   it("can be called multiple times without error (idempotent)", () => {
@@ -1254,13 +1500,13 @@ describe("prefetch accounting", () => {
 
     decoder._ensurePrefetchPipeline();
     await settlePrefetch(decoder);
-    const callsAfterFirstFill = remote.fetchFrameBlock.mock.calls.length;
+    const callsAfterFirstFill = remote.fetchFrameRange.mock.calls.length;
 
     // Re-filling the pipeline at the same position must skip resident blocks.
     decoder._ensurePrefetchPipeline();
     await settlePrefetch(decoder);
 
-    expect(remote.fetchFrameBlock.mock.calls.length).toBe(callsAfterFirstFill);
+    expect(remote.fetchFrameRange.mock.calls.length).toBe(callsAfterFirstFill);
   });
 });
 
@@ -1554,6 +1800,93 @@ describe("audio-only GOP prefetch (OPUS.md F6)", () => {
     const decodeCalls = call.mock.calls.filter((c: any[]) => c[0] === "decodeGopAudioOnly");
     expect(decodeCalls.length).toBe(2);
     expect(ready).toHaveBeenCalledTimes(1);
+  });
+
+  // The F6 prefetch delivers N+1's PCM to the timeline, but `openGopStream`
+  // used to decode that SAME GOP's audio again before answering
+  // `gopStreamOpened` — a duplicate whole-GOP Opus decode on the video
+  // critical path at every boundary, which is what the 27-120 ms boundary
+  // stall is made of. The main thread knows the prefetch landed
+  // (`_audioOnlyCompletedBlock === blockIndex`) and must tell the worker to
+  // skip it: the boundary's `_notifyAudioReady` no-ops on the empty payload
+  // because the audio is already scheduled.
+  it("passes skipAudio to openGopStream when the prefetch delivered this block's PCM", async () => {
+    const decoder = opusDecoder();
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+    vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+    const call = vi.spyOn(decoder, "_callWorker").mockImplementation(async (type: string, payload: any) => {
+      if (type === "decodeGopAudioOnly") {
+        return { pcm: new Uint8Array(64), sampleRate: 48_000, channels: 2 } as any;
+      }
+      if (type === "openGopStream") {
+        return {
+          frameCount: 8,
+          gopWidth: 320,
+          gopHeight: 200,
+          lastAudio: null,
+          lastAudioPcm: false,
+          lastAudioSampleRate: 0,
+          lastAudioChannels: 0,
+          lastAudioStartFrame: payload.gopStartFrame,
+        } as any;
+      }
+      return {} as any;
+    });
+    const ready = vi.fn();
+    decoder.setAudioReadyCallback(ready);
+
+    // The prefetch for block 1 lands while block 0 plays.
+    decoder.refreshPrefetch();
+    await flush();
+    await decoder._audioOnlyPromise;
+    expect(decoder._audioOnlyCompletedBlock).toBe(1);
+    expect(ready).toHaveBeenCalledTimes(1);
+
+    // Crossing into block 1 must tell the worker to skip the duplicate
+    // inline audio decode.
+    await decoder._openStream(1, new Uint8Array([9, 9, 9, 9]));
+    const openCall = call.mock.calls.find((c: any[]) => c[0] === "openGopStream");
+    expect(openCall).toBeDefined();
+    expect(openCall![1]).toMatchObject({ skipAudio: true });
+  });
+
+  // Mirror image: when the prefetch missed (or was still in flight), the
+  // boundary must NOT claim the audio is already delivered — the worker
+  // decodes inline as the fallback, exactly as before.
+  it("leaves skipAudio false when the prefetch has not delivered this block", async () => {
+    const decoder = opusDecoder();
+    decoder._currentBlockIndex = 0;
+    decoder._cumulativeFrameCount = 8;
+    vi.spyOn(decoder, "_getBlockBytes").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+    const call = vi.spyOn(decoder, "_callWorker").mockImplementation(async (type: string, payload: any) => {
+      if (type === "decodeGopAudioOnly") {
+        return { pcm: null } as any; // miss — no PCM
+      }
+      if (type === "openGopStream") {
+        return {
+          frameCount: 8,
+          gopWidth: 320,
+          gopHeight: 200,
+          lastAudio: null,
+          lastAudioPcm: false,
+          lastAudioSampleRate: 0,
+          lastAudioChannels: 0,
+          lastAudioStartFrame: payload.gopStartFrame,
+        } as any;
+      }
+      return {} as any;
+    });
+
+    decoder.refreshPrefetch();
+    await flush();
+    await decoder._audioOnlyPromise;
+    expect(decoder._audioOnlyCompletedBlock).toBe(-1); // miss stays un-done
+
+    await decoder._openStream(1, new Uint8Array([9, 9, 9, 9]));
+    const openCall = call.mock.calls.find((c: any[]) => c[0] === "openGopStream");
+    expect(openCall).toBeDefined();
+    expect(openCall![1]).toMatchObject({ skipAudio: false });
   });
 });
 

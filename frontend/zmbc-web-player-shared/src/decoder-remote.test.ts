@@ -7,10 +7,12 @@
  * Covers:
  *   - open() issues ONE request (header + file size + §E.7 index + first
  *     GOP blocks), not the old four-request sequence
- *   - GOP block reads inside an already-fetched aligned chunk cost no
- *     request (chunk-cache hits)
- *   - a read beyond the initial chunk fetches one whole aligned chunk of
- *     at least `MIN_BATCH_FETCH_SIZE` (1 MiB), never a small range
+ *   - fetchFrameRange fetches the exact GOP-aligned byte span in ONE
+ *     request — no fixed 1 MiB grid alignment (request sizing is the
+ *     decoder's job: ≥2 GOPs, 1 MiB floor)
+ *   - fetchFrameRange serves the overlap with the initial read from cache
+ *     and fetches only the uncovered suffix (the first GOP batch never
+ *     re-downloads the initial chunk)
  *   - block slices are exact (length + first/last byte)
  *   - a server that ignores Range (whole-file 200) is refused
  *   - files smaller than 1 MiB open with a single clamped request
@@ -154,101 +156,26 @@ describe("ZmbcRemoteFile read batching", () => {
     expect(rf["_frameRegionEnd"]).toBe(44 + 12 + (4 + gopCount * 5) + gopCount * gopSize);
   });
 
-  it("serves blocks inside the initial chunk from cache — no extra request", async () => {
+  it("open() sizes the initial read to the caller's fetch-policy floor", async () => {
+    const gopCount = 300;
     const gopSize = 4096;
-    const file = buildZmbc(60, gopSize); // ~250 KB file, fully inside chunk 0
-    const { fetchMock, calls } = makeRangeServer(file);
-    vi.stubGlobal("fetch", fetchMock);
-
-    const rf = await ZmbcRemoteFile.open("mock://video.zmbc");
-    expect(calls).toHaveLength(1);
-
-    for (let i = 0; i < 5; i++) {
-      const block = await rf.fetchFrameBlock(i);
-      expect(block).toHaveLength(gopSize);
-      expect(block[0]).toBe(i);
-      expect(block[block.length - 1]).toBe(0xee);
-    }
-    // All five blocks came from the seeded chunk — zero new requests.
-    expect(calls).toHaveLength(1);
-  });
-
-  it("a read beyond the initial chunk fetches one aligned >=1 MiB chunk; neighbours are cache hits", async () => {
-    const gopSize = 60000; // ~58.6 KB blocks
-    const gopCount = 40; // ~2.3 MiB file
     const file = buildZmbc(gopCount, gopSize);
     const { fetchMock, calls } = makeRangeServer(file);
     vi.stubGlobal("fetch", fetchMock);
 
-    const rf = await ZmbcRemoteFile.open("mock://video.zmbc");
-    expect(calls).toHaveLength(1); // initial chunk only
+    // A power user dropped the floor to 256 KB: the one up-front request
+    // follows it (the decoder passes its configured minBatchFetchSize).
+    const floor = 256 * 1024;
+    const rf = await ZmbcRemoteFile.open("mock://video.zmbc", floor);
 
-    const gopBase = 44 + 12 + (4 + gopCount * 5);
-    const off20 = gopBase + 20 * gopSize; // 1200260 — past 1 MiB
-    expect(off20).toBeGreaterThan(CHUNK);
-
-    const block20 = await rf.fetchFrameBlock(20);
-    expect(block20).toHaveLength(gopSize);
-    expect(block20[0]).toBe(20);
-
-    // One aligned request: rounded down to the 1 MiB boundary, full chunk.
-    expect(calls).toHaveLength(2);
-    const [chunkCall] = calls.slice(1);
-    expect(chunkCall.start).toBe(Math.floor(off20 / CHUNK) * CHUNK);
-    expect(chunkCall.end - chunkCall.start + 1).toBe(CHUNK); // full 1 MiB
-
-    // Block 21 lives in the same aligned chunk — served from cache.
-    const block21 = await rf.fetchFrameBlock(21);
-    expect(block21[0]).toBe(21);
-    expect(calls).toHaveLength(2);
-  });
-
-  it("assembles a block that spans two aligned chunks", async () => {
-    const gopSize = 60000;
-    const gopCount = 40;
-    const file = buildZmbc(gopCount, gopSize); // ~2.3 MiB
-    const { fetchMock, calls } = makeRangeServer(file);
-    vi.stubGlobal("fetch", fetchMock);
-
-    const rf = await ZmbcRemoteFile.open("mock://video.zmbc");
-
-    const gopBase = 44 + 12 + (4 + gopCount * 5); // 260
-    const start = gopBase + 17 * gopSize; // 1020260 — inside chunk 0
-    const end = gopBase + 18 * gopSize - 1; // 1080259 — inside chunk 1
-    expect(start).toBeLessThan(CHUNK);
-    expect(end).toBeGreaterThanOrEqual(CHUNK); // block crosses the 1 MiB boundary
-
-    const block = await rf.fetchFrameBlock(17);
-
-    // Exact block bytes assembled from the seeded chunk 0 + one new fetch
-    // of chunk 1 (which, being aligned, is a full 1 MiB request).
-    expect(block).toHaveLength(gopSize);
-    expect(block[0]).toBe(17);
-    expect(block[block.length - 1]).toBe(0xee);
-    expect(calls).toHaveLength(2);
-    expect(calls[1].start).toBe(CHUNK);
-    expect(calls[1].end - calls[1].start + 1).toBe(CHUNK);
-  });
-
-  it("shares one request between concurrent readers of the same chunk", async () => {
-    const gopSize = 60000;
-    const gopCount = 40;
-    const file = buildZmbc(gopCount, gopSize);
-    const { fetchMock, calls } = makeRangeServer(file);
-    vi.stubGlobal("fetch", fetchMock);
-
-    const rf = await ZmbcRemoteFile.open("mock://video.zmbc");
     expect(calls).toHaveLength(1);
-
-    // Two blocks in chunk 1 fetched concurrently — one network request.
-    const [a, b] = await Promise.all([rf.fetchFrameBlock(20), rf.fetchFrameBlock(21)]);
-    expect(a[0]).toBe(20);
-    expect(b[0]).toBe(21);
-    expect(calls).toHaveLength(2); // initial chunk + ONE aligned fetch
-    expect(calls[1].start).toBe(CHUNK);
+    expect(calls[0]).toEqual({ method: "GET", start: 0, end: floor - 1 });
+    // The smaller initial read still covers header + index + first GOPs.
+    expect(rf.headerBytes!.length).toBe(44);
+    expect(rf.indexEntries).toHaveLength(gopCount);
   });
 
-  it("fetchFrameRange returns an exact span and shares the chunk cache", async () => {
+  it("fetchFrameRange fetches the exact GOP-aligned span in one request", async () => {
     const gopSize = 60000;
     const gopCount = 40;
     const file = buildZmbc(gopCount, gopSize);
@@ -268,9 +195,37 @@ describe("ZmbcRemoteFile read batching", () => {
     expect(span[0]).toBe(20);
     expect(span[end - start]).toBe(0xee);
 
-    // The underlying request was still a full aligned 1 MiB chunk.
+    // ONE exact request for the span — not a 1 MiB grid-aligned chunk.
+    // (The 180 KB span is below the 1 MiB floor only because this test
+    // drives the raw API; the decoder's `_planBlockBatch` enforces the
+    // floor for real playback requests.)
     expect(calls).toHaveLength(2);
-    expect(calls[1].end - calls[1].start + 1).toBe(CHUNK);
+    expect(calls[1]).toEqual({ method: "GET", start, end });
+  });
+
+  it("fetchFrameRange serves the seeded prefix from cache and fetches only the suffix", async () => {
+    const gopSize = 60000;
+    const gopCount = 40;
+    const file = buildZmbc(gopCount, gopSize); // ~2.3 MiB
+    const { fetchMock, calls } = makeRangeServer(file);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const rf = await ZmbcRemoteFile.open("mock://video.zmbc");
+    expect(calls).toHaveLength(1); // initial 1 MiB chunk only
+
+    const gopBase = 44 + 12 + (4 + gopCount * 5); // 260
+    const end = gopBase + 21 * gopSize - 1;
+    const span = await rf.fetchFrameRange(0, 20);
+
+    // The span's prefix (inside the seeded 1 MiB chunk) is served from
+    // cache; ONE exact request covers only the uncovered suffix — the
+    // first GOP batch must not re-download what open() already fetched.
+    expect(span).toHaveLength(end - gopBase + 1);
+    expect(span[0]).toBe(0);
+    expect(span[end - gopBase]).toBe(0xee);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].start).toBe(CHUNK); // first byte past chunk 0
+    expect(calls[1].end).toBe(end);
   });
 
   it("refuses a server that ignores Range (whole-file 200) when the file is large", async () => {
@@ -297,5 +252,12 @@ describe("ZmbcRemoteFile read batching", () => {
     expect(calls[0].end).toBe(file.length - 1); // server clamps to EOF
     expect(rf.fileSize).toBe(file.length);
     expect(rf.indexEntries).toHaveLength(gopCount);
+
+    // The whole file sits inside the initial read — a full-GOP-stream
+    // fetch costs no additional request.
+    const all = await rf.fetchFrameRange(0, gopCount - 1);
+    expect(all).toHaveLength(gopCount * gopSize);
+    expect(all[0]).toBe(0);
+    expect(calls).toHaveLength(1);
   });
 });
