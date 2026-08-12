@@ -50,7 +50,7 @@ const CHUNK_HEADER_SIZE = 12;
  *  null-separated pairs, insertion order preserved, no trailing null.
  *  Null bytes would corrupt the null-separated pair list, so they are
  *  stripped from both keys and values (the Rust parser splits on `\0`). */
-export function serializeMetaContent(pairs: MetaPair[]): Uint8Array {
+export function serializeMetaContent(pairs: MetaPair[]): Uint8Array<ArrayBuffer> {
   if (pairs.length === 0) return new Uint8Array(0);
   const clean = pairs
     .map(([k, v]) => `${k.replace(/\0/g, "")}=${v.replace(/\0/g, "")}`)
@@ -80,7 +80,7 @@ function mergeMeta(prev: MetaPair[], next: MetaPair[]): MetaPair[] {
 }
 
 /** Build a complete `"META"` chunk: 12-byte envelope + content. */
-export function buildMetaChunk(pairs: MetaPair[]): Uint8Array {
+export function buildMetaChunk(pairs: MetaPair[]): Uint8Array<ArrayBuffer> {
   const content = serializeMetaContent(pairs);
   const out = new Uint8Array(CHUNK_HEADER_SIZE + content.length);
   out.set([0x4d, 0x45, 0x54, 0x41], 0); // "META"
