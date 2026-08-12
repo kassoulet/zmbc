@@ -492,6 +492,27 @@ only applies to the uniform-shrink strategy (g128); the alignment strategy
 gives most of the boundary benefit for free. Both fixtures kept; the scrub
 spec is now a three-way guard.
 
+**Backward-scrub jitter — the gop128 489 ms outlier is an intermittent
+main-thread transient, not warmup and not a reopen-path defect
+(2026-08-11).** One full-suite run logged a gop128 full-GOP rep at
+489.3 ms (vs the usual ~180–200 ms) plus a within-GOP warmup decline
+(112.5 → 82.6 → 55.1 ms). To discriminate, a throwaway probe re-ran the
+exact 384→383 case 15× in fresh page loads, twice (30 reps): **flat
+184–220 ms both runs** (median 196–200, p90 206–211) — zero outliers, no
+warmup curve (rep 0 = 197 ms = median), JS heap flat (0 MB deltas). Every
+rep has an identical trace: exactly one `open blk#2` (3–22 ms, fetch +
+decompress + open) + one `boundary → blk#2 f383 ~176–191 ms` decoder-
+internal pull (the always-flagged `⟵ STALL`, by design) + the
+async audio-prefetch MISS lines — no re-fetches, no cache evictions, no
+double opens. The original outlier's own open was a normal 4.7 ms, so the
+extra ~300 ms was entirely inside the 128-frame re-decode — main-thread
+work, i.e. a host-scheduler/GC/wasm-memory-grow contention event, not
+fetch or decompress pathology. Conclusion: the reopen path is
+deterministic (~200 ms ± 10 % at 128 frames); the within-GOP decline is
+the per-page JIT warmup of the decode path (self-corrects, and the 1 s
+ceiling absorbs it); the spec's ceilings (1 s / 2 s) already give ~10×
+headroom for such transients, so no hardening is warranted. Probe removed.
+
 **Forward-play boundary cost at 800×600, measured (2026-08-11).** The
 full-GOP reopen figures above are the *backward-scrub* worst case; forward
 play crosses boundaries far cheaper. Playing the 800×600 fixture
