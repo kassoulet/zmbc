@@ -15,6 +15,26 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
 
 ### Added
 
+- **Browse grid pages the catalog — only a window of cards is rendered, and
+  the full view state lives in the URL (2026-08-13).** The grid previously
+  materialised every manifest entry as a DOM card, so DOM nodes
+  (~16/card) and decoded-thumbgrid memory grew linearly with the catalog
+  (16.2k nodes / ~1.1 GB renderer RSS at 1,000 entries; JS heap stayed flat
+  at ~6–9 MB — see docs/MEMORY.md "Catalog Scale Stress Test"). It now
+  renders one `BROWSE_PAGE_SIZE` (96) card page at a time with a
+  prev/next + page-number bar (hidden on a single page); filters still
+  apply across the whole catalog and jump back to page 1. The URL carries
+  the state — `#/browse?page=N&q=…&platform=…&type=…&group=…&visibility=…`
+  — with `history.pushState` for page changes (each page is a back/forward
+  entry) and `replaceState` for filter changes (no history spam per
+  keystroke), so shared links and back/forward restore both the filters
+  and the page. Re-measured with the new stress tooling: DOM nodes
+  (~2.45k) and renderer RSS (~720 MB) are FLAT from 250 → 1,000 entries.
+  Also fixed en route: a URL/saved search now populates the search input
+  (it filtered silently with an empty box before). Dev tooling:
+  `scripts/dev/stress-catalog.py` + `measure-browse-memory.mjs` reproduce
+  the catalog-scale sweep.
+
 - **`zmbc-encoder encode --force-keyframe <FRAME>` (repeatable, 2026-08-11).**
   Forces a keyframe at an absolute 0-based frame index, starting a new GOP
   there even before the keyframe interval elapses — the hybrid-GOP building
