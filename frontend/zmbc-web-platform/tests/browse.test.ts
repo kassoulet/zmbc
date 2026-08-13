@@ -76,7 +76,7 @@ vi.mock("zmbc-web-player-shared/decoder", () => ({
 
 // ── Imports ────────────────────────────────────────────────────────
 
-import { renderBrowse } from "../src/browse";
+import { renderBrowse, BROWSE_PAGE_SIZE } from "../src/browse";
 import { resetBrowsePreferences } from "zmbc-web-player-shared/user-preferences";
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -654,5 +654,142 @@ describe("__browseCleanup", () => {
     const f2 = (c as any).__browseCleanup;
     expect(typeof f2).toBe("function");
     expect(() => { f2(); f2(); }).not.toThrow();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════
+describe("browse pagination", () => {
+  const P = BROWSE_PAGE_SIZE;
+
+  function makeMany(n: number) {
+    return Array.from({ length: n }, (_, i) => ({
+      url: `https://x.com/v${i + 1}.zmbc`,
+      title: `Title ${i + 1}`,
+    }));
+  }
+
+  it("renders only the first page of cards, not the whole catalog", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(200) });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(4);
+    expect(c.querySelectorAll(".card")).toHaveLength(P);
+    expect(c.querySelector(".card-title")?.textContent).toBe("Title 1");
+    const pag = c.querySelector("#browse-pagination") as HTMLElement;
+    expect(pag.hidden).toBe(false);
+    expect(pag.querySelector(".page-range")?.textContent).toContain(`1–${P} of 200`);
+  });
+
+  it("page buttons render the following window", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(200) });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(4);
+
+    (c.querySelector('.page-num[data-page="2"]') as HTMLElement).click();
+    await flush(4);
+    expect(c.querySelectorAll(".card")).toHaveLength(P);
+    expect(c.querySelector(".card-title")?.textContent).toBe(`Title ${P + 1}`);
+    expect(c.querySelector(".page-range")?.textContent).toContain(`${P + 1}–${2 * P} of 200`);
+    expect(c.querySelector('.page-num[data-page="2"]')?.classList.contains("active")).toBe(true);
+  });
+
+  it("next button advances to the (short) last page", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(200) });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(4);
+
+    (c.querySelector('.page-btn[data-page="next"]') as HTMLElement).click();
+    await flush(4);
+    (c.querySelector('.page-btn[data-page="next"]') as HTMLElement).click();
+    await flush(4);
+    expect(c.querySelectorAll(".card")).toHaveLength(200 - 2 * P);
+    expect(c.querySelector(".card-title")?.textContent).toBe(`Title ${2 * P + 1}`);
+    expect(c.querySelector(".page-range")?.textContent).toContain(`of 200`);
+    expect((c.querySelector('.page-btn[data-page="next"]') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("hides the pagination bar when everything fits on one page", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(3) });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(4);
+    expect(c.querySelectorAll(".card")).toHaveLength(3);
+    expect((c.querySelector("#browse-pagination") as HTMLElement).hidden).toBe(true);
+  });
+
+  it("filtering resets to page 1 and pages only the matches", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(200) });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(4);
+    // Move off page 1 first.
+    (c.querySelector('.page-btn[data-page="next"]') as HTMLElement).click();
+    await flush(4);
+    expect(c.querySelectorAll(".card")).toHaveLength(P);
+
+    // A search matching a single title resets to page 1 with just that card.
+    const input = c.querySelector("#filter-search-input") as HTMLInputElement;
+    input.value = "Title 199";
+    input.dispatchEvent(new Event("input"));
+    await flush(4);
+    const cards = [...c.querySelectorAll(".card")];
+    expect(cards).toHaveLength(1);
+    expect(cards[0].querySelector(".card-title")?.textContent).toBe("Title 199");
+    expect((c.querySelector("#browse-pagination") as HTMLElement).hidden).toBe(true);
+    expect(c.querySelector("#filter-count")?.textContent).toContain("1 / 200");
+  });
+
+  it("disables prev on the first page", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(200) });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(4);
+    expect((c.querySelector('.page-btn[data-page="prev"]') as HTMLButtonElement).disabled).toBe(true);
+    expect((c.querySelector('.page-btn[data-page="next"]') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("starts on the page requested via the URL", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(200) });
+    const c = makeContainer();
+    renderBrowse(c, { page: 2 });
+    await flush(4);
+    expect(c.querySelectorAll(".card")).toHaveLength(P);
+    expect(c.querySelector(".card-title")?.textContent).toBe(`Title ${P + 1}`);
+    expect(c.querySelector(".page-range")?.textContent).toContain(`${P + 1}–${2 * P} of 200`);
+  });
+
+  it("clamps an out-of-range URL page to the last page", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(200) });
+    const c = makeContainer();
+    renderBrowse(c, { page: 999 });
+    await flush(4);
+    expect(c.querySelectorAll(".card")).toHaveLength(200 - 2 * P);
+    expect(c.querySelector(".card-title")?.textContent).toBe(`Title ${2 * P + 1}`);
+  });
+
+  it("a filter change after a URL page resets to page 1", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(200) });
+    const c = makeContainer();
+    renderBrowse(c, { page: 2 });
+    await flush(4);
+    expect(c.querySelector(".card-title")?.textContent).toBe(`Title ${P + 1}`);
+    const input = c.querySelector("#filter-search-input") as HTMLInputElement;
+    input.value = "Title 199";
+    input.dispatchEvent(new Event("input"));
+    await flush(4);
+    expect(c.querySelectorAll(".card")).toHaveLength(1);
+    expect(c.querySelector(".card-title")?.textContent).toBe("Title 199");
+  });
+
+  it("keeps the page in the URL when navigating pages", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(200) });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(4);
+    (c.querySelector('.page-num[data-page="2"]') as HTMLElement).click();
+    await flush(4);
+    expect(window.location.hash).toBe("#/browse?page=2");
   });
 });

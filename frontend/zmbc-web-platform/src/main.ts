@@ -135,6 +135,18 @@ function destroySimplePlayer(): void {
   }
 }
 
+/** Render the browse grid, honouring ?page=N from the URL (#/browse?page=N
+ *  or #/?page=N). The grid clamps the page to its filtered page count. */
+function renderBrowseRoute(query: URLSearchParams): void {
+  const raw = query.get("page");
+  const parsed = raw === null ? NaN : parseInt(raw, 10);
+  root.classList.add("browse");
+  renderBrowse(
+    root,
+    Number.isFinite(parsed) && parsed >= 1 ? { page: parsed } : undefined,
+  );
+}
+
 router.onRoute((path, query) => {
   destroySimplePlayer();
   // Call cleanup for any view that registered one (browse, encode, studio,
@@ -243,14 +255,18 @@ router.onRoute((path, query) => {
     renderAbout(root);
   } else if (path === "/player") {
     renderSimplePlayer(query);
+  } else if (path === "/browse") {
+    // Explicit browse route — the canonical URL for a shareable page link
+    // (#/browse?page=N keeps the paged grid position).
+    renderBrowseRoute(query);
   } else if (isLandingMode()) {
     // Landing mode (GitHub Pages): the default route presents ZMBC with
     // embedded player + encoder. No gallery/playlist in this deployment.
     root.classList.add("landing-page");
     renderLanding(root);
   } else {
-    root.classList.add("browse");
-    renderBrowse(root);
+    // Default route — the browse grid (also honours #/?page=N).
+    renderBrowseRoute(query);
   }
 });
 

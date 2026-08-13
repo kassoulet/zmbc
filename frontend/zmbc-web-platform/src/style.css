@@ -516,6 +516,71 @@ html.colour-rainbow {
   gap: 16px;
 }
 
+/* ── Browse pagination ──────────────────────────────────────────────
+   The grid renders only one page of cards at a time (browse.ts
+   BROWSE_PAGE_SIZE); the bar below navigates the pages. */
+.browse-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 24px 0 8px;
+}
+
+/* display:flex must not defeat the hidden attribute (same pattern as
+   .memory-warning[hidden] / .upload-btn[hidden]). */
+.browse-pagination[hidden] {
+  display: none;
+}
+
+.page-btn,
+.page-num {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 6px 12px;
+  cursor: pointer;
+  font: inherit;
+  transition:
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.page-btn:hover:not(:disabled),
+.page-num:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.page-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.page-num.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+
+.page-numbers {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.page-ellipsis {
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.page-range {
+  color: var(--text-muted);
+  font-size: 0.9em;
+}
+
 .card {
   background: var(--bg-card);
   border: 1px solid var(--border);

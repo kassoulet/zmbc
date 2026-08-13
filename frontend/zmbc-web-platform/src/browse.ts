@@ -321,13 +321,45 @@ interface FilterState {
 
 let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [], visibility: "public" };
 
+// ── Paging state ────────────────────────────────────────────────────────
+//
+// The browse grid renders only a window of cards at a time — the catalog
+// scale stress test (docs/MEMORY.md) showed that materialising every card
+// grows DOM nodes (~16/card) and decoded-thumbgrid memory linearly with the
+// catalog, reaching ~16k nodes / ~1.1 GB renderer RSS at 1,000 entries.
+// Filters apply across the WHOLE catalog; only the current page of matching
+// entries is built as DOM, so memory stays bounded by the page size.
+
+/** Cards rendered per page — bounds DOM nodes + decoded thumbgrids
+ *  regardless of catalog size. */
+export const BROWSE_PAGE_SIZE = 96;
+
+/** All manifest entries (the full catalog, unfiltered). */
+let _allEntries: ManifestEntry[] = [];
+/** Entries matching the current filters (the set that gets paged). */
+let _filtered: ManifestEntry[] = [];
+/** Current page (1-based). */
+let _page = 1;
+/** One-shot page requested via the URL (#/browse?page=N), consumed by the
+ *  first applyFilters pass — later filter changes reset to page 1. */
+let _pendingInitialPage = 0;
+
+/** Number of pages for the filtered set (at least 1). */
+function pageCount(): number {
+  return Math.max(1, Math.ceil(_filtered.length / BROWSE_PAGE_SIZE));
+}
+
 // ── Render ─────────────────────────────────────────────────────────────
 
 /** The document-level "close dropdown on outside click" handler, tracked so
  *  `__browseCleanup` can detach it when navigating away. */
 let _browseDocClickHandler: ((e: Event) => void) | null = null;
 
-export function renderBrowse(container: HTMLElement): void {
+export function renderBrowse(container: HTMLElement, opts?: { page?: number }): void {
+  // The page from the URL (#/browse?page=N) is applied by the first
+  // applyFilters pass; filter interactions after that reset to page 1.
+  _pendingInitialPage = opts?.page && opts.page >= 1 ? Math.floor(opts.page) : 0;
+
   // Restore saved filter preferences, falling back to defaults.
   const savedPrefs = getBrowsePreferences();
   _filterState = {
@@ -437,6 +469,9 @@ export function renderBrowse(container: HTMLElement): void {
       <div class="browse-grid" id="grid">
         <div class="loading">Loading…</div>
       </div>
+
+      <!-- ── Pagination (rendered by renderPagination; hidden on a single page) ── -->
+      <div class="browse-pagination" id="browse-pagination" hidden></div>
     </div>
   `;
 
@@ -450,13 +485,7 @@ export function renderBrowse(container: HTMLElement): void {
       // Separate featured entries.
       const featuredEntries = manifest.entries.filter((e) => e.featured);
 
-      // Build all cards (visibility filtering happens in applyFilters).
-      const allEntries: { card: HTMLElement; entry: ManifestEntry }[] = [];
-      for (const entry of manifest.entries) {
-        allEntries.push({ card: makeManifestCard(entry), entry });
-      }
-
-      if (allEntries.length === 0) {
+      if (manifest.entries.length === 0) {
         grid.innerHTML = renderEmpty();
         return;
       }
@@ -468,14 +497,17 @@ export function renderBrowse(container: HTMLElement): void {
         featuredContainer.style.display = "none";
       }
 
-      // Store all entries on the grid for filtering.
-      (grid as any).__allEntries = allEntries;
-      grid.innerHTML = "";
-      allEntries.forEach(({ card }) => grid.appendChild(card));
+      // Paging state: the manifest is the full catalog; only the current
+      // page's matching entries are ever materialised as cards (see the
+      // paging-state note above — this is what keeps DOM + decode memory
+      // bounded at catalog scale).
+      _allEntries = manifest.entries;
+      _page = 1;
 
-      // Build filter options from manifest entries.
+      // Filter options come from ALL manifest entries, not just the page.
       buildFilterOptions(manifest.entries);
       bindFilters(grid);
+      // Computes the filtered set, renders page 1 and the pagination bar.
       applyFilters(grid);
     })
     .catch(() => {
@@ -764,9 +796,6 @@ function bindFilters(grid: HTMLElement): void {
 }
 
 function applyFilters(grid: HTMLElement): void {
-  const allEntries: { card: HTMLElement; entry: ManifestEntry }[] =
-    (grid as any).__allEntries || [];
-
   // Persist current filter state to localStorage.
   saveBrowsePreferences({
     query: _filterState.query,
@@ -775,14 +804,16 @@ function applyFilters(grid: HTMLElement): void {
     groups: _filterState.groups,
     visibility: _filterState.visibility as "public" | "unlisted" | "private" | "all",
   });
+
   const query = _filterState.query.toLowerCase();
   const platforms = _filterState.platforms;
   const types = _filterState.types;
   const groups = _filterState.groups;
+  const visFilter = _filterState.visibility;
 
-  let matchCount = 0;
-
-  for (const { card, entry } of allEntries) {
+  // Filtering happens on the DATA (no cards built yet) — only the current
+  // page of matches is materialised as DOM by renderPage().
+  _filtered = _allEntries.filter((entry) => {
     const title = (entry.title || "").toLowerCase();
     const desc = ((entry as ManifestEntry).description || "").toLowerCase();
     const group = entryGroups(entry).join(" ").toLowerCase();
@@ -820,22 +851,122 @@ function applyFilters(grid: HTMLElement): void {
     }
 
     // Visibility filter
-    const visFilter = _filterState.visibility;
     if (visible && visFilter !== "all") {
       const entryVis = (entry as any).visibility;
       const effectiveVis = entryVis || "public";
       visible = effectiveVis === visFilter;
     }
 
-    card.classList.toggle("filter-hidden", !visible);
-    if (visible) matchCount++;
+    return visible;
+  });
+
+  // A filter change always jumps back to the first page — unless this is
+  // the initial render carrying the page requested in the URL.
+  const requested = _pendingInitialPage;
+  _pendingInitialPage = 0;
+  _page = requested
+    ? Math.max(1, Math.min(requested, pageCount()))
+    : 1;
+  renderPage(grid);
+
+  // Update count badge + active filter chips.
+  updateCount(_allEntries.length, _filtered.length);
+  updateActiveChips();
+}
+
+// ── Page rendering ─────────────────────────────────────────────────────
+
+/** Materialise the current page of the filtered set as cards, and refresh
+ *  the pagination bar. Only BROWSE_PAGE_SIZE cards are ever in the DOM. */
+function renderPage(grid: HTMLElement): void {
+  const start = (_page - 1) * BROWSE_PAGE_SIZE;
+  const slice = _filtered.slice(start, start + BROWSE_PAGE_SIZE);
+
+  grid.innerHTML = "";
+  for (const entry of slice) {
+    grid.appendChild(makeManifestCard(entry));
   }
 
-  // Update count badge
-  updateCount(allEntries.length, matchCount);
+  renderPagination(grid);
+}
 
-  // Update active filter chips
-  updateActiveChips();
+/** Navigate to a page (clamped), re-render, push the URL and scroll the
+ *  grid into view. Filters never call this — they reset to page 1 via
+ *  applyFilters(). The URL push uses history.pushState so no hashchange
+ *  fires here (no re-render); back/forward later re-emits through the
+ *  router with the page from the URL. */
+function goToPage(page: number, grid: HTMLElement): void {
+  const next = Math.max(1, Math.min(page, pageCount()));
+  if (next === _page) return;
+  _page = next;
+  renderPage(grid);
+  try {
+    // Fragment-only URL: keeps the app's hash routing (no path change).
+    window.history.pushState(null, "", `#/browse?page=${next}`);
+  } catch {
+    // Restricted contexts (jsdom quirks): URL sync is best-effort.
+  }
+  try {
+    grid.scrollIntoView({ block: "start" });
+  } catch {
+    // scrollIntoView is a no-op in jsdom; ignore.
+  }
+}
+
+/** Rebuild the pagination bar (hidden when everything fits on one page). */
+function renderPagination(grid: HTMLElement): void {
+  const el = document.getElementById("browse-pagination");
+  if (!el) return;
+
+  const pages = pageCount();
+  if (pages <= 1) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  el.hidden = false;
+
+  const start = (_page - 1) * BROWSE_PAGE_SIZE + 1;
+  const end = Math.min(_page * BROWSE_PAGE_SIZE, _filtered.length);
+
+  el.innerHTML = `
+    <button class="page-btn" data-page="prev" ${_page === 1 ? "disabled" : ""} aria-label="Previous page">← Prev</button>
+    <div class="page-numbers">${pageNumberButtons(pages)}</div>
+    <span class="page-range">${start}–${end} of ${_filtered.length}</span>
+    <button class="page-btn" data-page="next" ${_page === pages ? "disabled" : ""} aria-label="Next page">Next →</button>
+  `;
+
+  el.querySelectorAll<HTMLElement>("[data-page]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.page!;
+      if (target === "prev") goToPage(_page - 1, grid);
+      else if (target === "next") goToPage(_page + 1, grid);
+      else goToPage(parseInt(target, 10), grid);
+    });
+  });
+}
+
+/** Page number buttons with ellipses for large page counts. */
+function pageNumberButtons(pages: number): string {
+  const items: (number | "…")[] = [];
+  if (pages <= 7) {
+    for (let i = 1; i <= pages; i++) items.push(i);
+  } else {
+    items.push(1);
+    if (_page > 3) items.push("…");
+    const lo = Math.max(2, _page - 1);
+    const hi = Math.min(pages - 1, _page + 1);
+    for (let i = lo; i <= hi; i++) items.push(i);
+    if (_page < pages - 2) items.push("…");
+    items.push(pages);
+  }
+  return items
+    .map((i) =>
+      i === "…"
+        ? `<span class="page-ellipsis">…</span>`
+        : `<button class="page-num${i === _page ? " active" : ""}" data-page="${i}">${i}</button>`,
+    )
+    .join("");
 }
 
 function updateCount(total: number, match: number): void {
