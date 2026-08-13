@@ -681,49 +681,6 @@ html.colour-rainbow {
   letter-spacing: 0.5px;
 }
 
-/* ── Visibility filter pills ─────────────────────────────────────── */
-
-.filter-visibility {
-  display: flex;
-  gap: 4px;
-  margin-bottom: 12px;
-  flex-wrap: wrap;
-}
-
-.vis-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 10px;
-  font-size: 11px;
-  font-family: inherit;
-  color: var(--text-muted);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  cursor: pointer;
-  transition: all 0.15s ease;
-  line-height: 1.4;
-}
-
-.vis-pill:hover {
-  color: var(--text);
-  border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.04);
-}
-
-.vis-pill.active {
-  color: var(--accent);
-  border-color: var(--accent);
-  background: rgba(212, 148, 58, 0.08);
-}
-
-.vis-pill[data-vis="all"].active {
-  color: var(--text);
-  border-color: var(--text-muted);
-  background: var(--bg-elevated);
-}
-
 /* ── Browse import drop zone ─────────────────────────────────────────── */
 
 .browse-import {
@@ -4866,32 +4823,16 @@ html.colour-rainbow {
   }
 }
 
-/* ── Card visibility badge ──────────────────────────────────────────── */
+/* ── Studio visibility dropdown hint ────────────────────────────────── */
 
-.card-visibility-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 10px;
-  padding: 1px 6px;
-  border-radius: 3px;
-  letter-spacing: 0.3px;
-  margin-bottom: 4px;
+.studio-field-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.3;
+  margin-top: 2px;
 }
 
-.card-visibility-badge.vis-unlisted {
-  color: #888888;
-  background: rgba(136, 136, 136, 0.1);
-  border: 1px solid rgba(136, 136, 136, 0.25);
-}
-
-.card-visibility-badge.vis-private {
-  color: #cc6644;
-  background: rgba(204, 102, 68, 0.08);
-  border: 1px solid rgba(204, 102, 68, 0.2);
-}
-
-/* ── Studio visibility selector (radio card group) ────────────────── */
+/* ── Upload visibility selector (radio card group) ──────────────────── */
 
 .visibility-selector {
   display: flex;

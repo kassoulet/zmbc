@@ -24,7 +24,7 @@ All five workspace crates (`zmbc-core`, `zmbc-encoder`, `zmbc-player`,
   renders one `BROWSE_PAGE_SIZE` (96) card page at a time with a
   prev/next + page-number bar (hidden on a single page); filters still
   apply across the whole catalog and jump back to page 1. The URL carries
-  the state — `#/browse?page=N&q=…&platform=…&type=…&group=…&visibility=…`
+  the state — `#/browse?page=N&q=…&platform=…&type=…&group=…`
   — with `history.pushState` for page changes (each page is a back/forward
   entry) and `replaceState` for filter changes (no history spam per
   keystroke), so shared links and back/forward restore both the filters

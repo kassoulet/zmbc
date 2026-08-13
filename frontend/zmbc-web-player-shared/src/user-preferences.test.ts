@@ -81,7 +81,7 @@ describe("default state", () => {
     expect(prefs.platforms).toEqual([]);
     expect(prefs.types).toEqual([]);
     expect(prefs.groups).toEqual([]);
-    expect(prefs.visibility).toBe("public");
+    expect(prefs.owners).toEqual([]);
   });
 
   it("does not write to localStorage on read-only access", () => {
@@ -240,14 +240,14 @@ describe("browse preferences", () => {
       platforms: ["Amiga"],
       types: ["demo"],
       groups: ["Fairlight"],
-      visibility: "public",
+      owners: ["Admin User"],
     });
     const stored = mod!.getBrowsePreferences();
     expect(stored.query).toBe("amiga demo");
     expect(stored.platforms).toEqual(["Amiga"]);
     expect(stored.types).toEqual(["demo"]);
     expect(stored.groups).toEqual(["Fairlight"]);
-    expect(stored.visibility).toBe("public");
+    expect(stored.owners).toEqual(["Admin User"]);
   });
 
   it("saveBrowsePreferences overwrites previous values", () => {
@@ -256,19 +256,19 @@ describe("browse preferences", () => {
       platforms: [],
       types: [],
       groups: ["GroupA"],
-      visibility: "all",
+      owners: ["OwnerA"],
     });
     mod!.saveBrowsePreferences({
       query: "new",
       platforms: [],
       types: [],
       groups: [],
-      visibility: "public",
+      owners: [],
     });
     const stored = mod!.getBrowsePreferences();
     expect(stored.query).toBe("new");
     expect(stored.groups).toEqual([]);
-    expect(stored.visibility).toBe("public");
+    expect(stored.owners).toEqual([]);
   });
 
   it("resetBrowsePreferences restores defaults", () => {
@@ -277,13 +277,13 @@ describe("browse preferences", () => {
       platforms: ["MS-DOS"],
       types: ["intro"],
       groups: ["Group"],
-      visibility: "private",
+      owners: ["Owner"],
     });
     mod!.resetBrowsePreferences();
     const stored = mod!.getBrowsePreferences();
     expect(stored.query).toBe("");
     expect(stored.platforms).toEqual([]);
-    expect(stored.visibility).toBe("public");
+    expect(stored.owners).toEqual([]);
   });
 
   it("reset restores clean defaults even after the live arrays were mutated", () => {
@@ -294,10 +294,12 @@ describe("browse preferences", () => {
     // and every later reset returned the stale platform/groups list.
     mod!.getBrowsePreferences().platforms.push("Amiga");
     mod!.getBrowsePreferences().groups.push("Fairlight");
+    mod!.getBrowsePreferences().owners.push("Admin User");
     mod!.resetBrowsePreferences();
     const stored = mod!.getBrowsePreferences();
     expect(stored.platforms).toEqual([]);
     expect(stored.groups).toEqual([]);
+    expect(stored.owners).toEqual([]);
     // And a second reset stays clean — nothing leaked into the default.
     mod!.getBrowsePreferences().platforms.push("C64");
     mod!.resetBrowsePreferences();
@@ -471,6 +473,6 @@ describe("defensive validation", () => {
     });
     await reset();
     expect(mod!.getWatchHistory()).toEqual([]);
-    expect(mod!.getBrowsePreferences().visibility).toBe("public");
+    expect(mod!.getBrowsePreferences().query).toBe("");
   });
 });

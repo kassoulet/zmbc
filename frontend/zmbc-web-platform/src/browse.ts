@@ -316,19 +316,19 @@ interface FilterState {
   platforms: string[];
   types: string[];
   groups: string[];
-  visibility: string; // "public" | "unlisted" | "private" | "all"
+  owners: string[];
 }
 
-let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [], visibility: "public" };
+let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [], owners: [] };
 
 /** Filter-state overrides carried in the browse URL (#/browse?q=…&platform=…
- *  &type=…&group=…&visibility=…). Absent fields keep the saved preferences. */
+ *  &type=…&group=…&owner=…). Absent fields keep the saved preferences. */
 export interface BrowseUrlFilters {
   query?: string;
   platforms?: string[];
   types?: string[];
   groups?: string[];
-  visibility?: string;
+  owners?: string[];
 }
 
 // ── Paging state ────────────────────────────────────────────────────────
@@ -380,23 +380,18 @@ export function renderBrowse(
     platforms: savedPrefs.platforms ?? [],
     types: savedPrefs.types ?? [],
     groups: savedPrefs.groups ?? [],
-    visibility: (["public", "unlisted", "private", "all"] as const).includes(savedPrefs.visibility as any)
-      ? savedPrefs.visibility as "public" | "unlisted" | "private" | "all"
-      : "public",
+    owners: savedPrefs.owners ?? [],
   };
 
-  // URL-provided filters (#/browse?q=…&platform=…&group=…) override the
-  // saved preferences — a shared link must show exactly its state.
+  // URL-provided filters (#/browse?q=…&platform=…&group=…&owner=…) override
+  // the saved preferences — a shared link must show exactly its state.
   const urlFilters = opts?.filters;
   if (urlFilters) {
     if (urlFilters.query !== undefined) _filterState.query = urlFilters.query;
     if (urlFilters.platforms !== undefined) _filterState.platforms = urlFilters.platforms;
     if (urlFilters.types !== undefined) _filterState.types = urlFilters.types;
     if (urlFilters.groups !== undefined) _filterState.groups = urlFilters.groups;
-    const vis = urlFilters.visibility;
-    if (vis === "public" || vis === "unlisted" || vis === "private" || vis === "all") {
-      _filterState.visibility = vis;
-    }
+    if (urlFilters.owners !== undefined) _filterState.owners = urlFilters.owners;
   }
 
   // Stash the cleanup function so the router can call it when
@@ -450,16 +445,10 @@ export function renderBrowse(
           <span class="filter-search-icon">🔍</span>
           <input type="text" id="filter-search-input"
                  class="filter-search-input"
-                 placeholder="Search demos by title, group, platform…"
+                 placeholder="Search demos by title, group, platform, owner…"
                  aria-label="Search demos" />
           <button id="filter-clear-search" class="filter-clear-btn" aria-label="Clear search">✕</button>
         </div>
-        <div class="filter-visibility" id="filter-visibility">
-            <button class="vis-pill active" data-vis="public">🌐 Public</button>
-            <button class="vis-pill" data-vis="unlisted">🔗 Unlisted</button>
-            <button class="vis-pill" data-vis="private">🔒 Private</button>
-            <button class="vis-pill" data-vis="all">All</button>
-          </div>
         <div class="filter-categories" id="filter-categories">
           <div class="filter-dropdown-group">
             <label class="filter-dropdown-label">Platform</label>
@@ -486,6 +475,15 @@ export function renderBrowse(
                 All <span class="dropdown-arrow">▾</span>
               </button>
               <div class="filter-dropdown-menu" id="filter-group-menu"></div>
+            </div>
+          </div>
+          <div class="filter-dropdown-group">
+            <label class="filter-dropdown-label">Owner</label>
+            <div class="filter-dropdown" id="filter-owner">
+              <button class="filter-dropdown-toggle" data-target="owner" aria-label="Filter by owner">
+                All <span class="dropdown-arrow">▾</span>
+              </button>
+              <div class="filter-dropdown-menu" id="filter-owner-menu"></div>
             </div>
           </div>
         </div>
@@ -694,11 +692,13 @@ function buildFilterOptions(entries: ManifestEntry[]): void {
   const platforms = new Set<string>();
   const types = new Set<string>();
   const groups = new Set<string>();
+  const owners = new Set<string>();
 
   for (const e of entries) {
     for (const p of entryPlatforms(e)) platforms.add(p);
     if (e.type) types.add(e.type);
     for (const g of entryGroups(e)) groups.add(g);
+    if (e.owner && e.owner.trim()) owners.add(e.owner.trim());
   }
 
   const sorted = (set: Set<string>) => Array.from(set).sort((a, b) => a.localeCompare(b));
@@ -706,6 +706,7 @@ function buildFilterOptions(entries: ManifestEntry[]): void {
   populateMenu("filter-platform-menu", sorted(platforms), "platforms");
   populateMenu("filter-type-menu", sorted(types), "types");
   populateMenu("filter-group-menu", sorted(groups), "groups");
+  populateMenu("filter-owner-menu", sorted(owners), "owners");
 }
 
 function populateMenu(menuId: string, items: string[], stateKey: keyof FilterState): void {
@@ -750,8 +751,8 @@ function populateMenu(menuId: string, items: string[], stateKey: keyof FilterSta
         const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
         if (arr.length === 0 && allRadio) allRadio.checked = true;
       }
-      // Chips must re-render on every selection change — previously only
-      // the visibility pills marked the chip row dirty, so chips never
+      // Chips must re-render on every selection change — previously the
+      // chip row only updated on some filter interactions, so chips never
       // appeared for checkbox selections (the chip row silently desynced
       // from the filter state). Surfaced by the OPUS-REVIEW finding-6 e2e
       // regression test.
@@ -814,20 +815,6 @@ function bindFilters(grid: HTMLElement): void {
       onSearch();
     }
   });
-
-  // Visibility pill buttons
-  document.querySelectorAll(".vis-pill").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      const pill = e.currentTarget as HTMLElement;
-      const vis = pill.dataset.vis || "public";
-      if (vis === _filterState.visibility) return;
-      _filterState.visibility = vis;
-      document.querySelectorAll(".vis-pill").forEach((p) => p.classList.remove("active"));
-      pill.classList.add("active");
-      _chipDirty = true;
-      applyFilters(grid);
-    });
-  });
 }
 
 function applyFilters(grid: HTMLElement): void {
@@ -837,14 +824,14 @@ function applyFilters(grid: HTMLElement): void {
     platforms: _filterState.platforms,
     types: _filterState.types,
     groups: _filterState.groups,
-    visibility: _filterState.visibility as "public" | "unlisted" | "private" | "all",
+    owners: _filterState.owners,
   });
 
   const query = _filterState.query.toLowerCase();
   const platforms = _filterState.platforms;
   const types = _filterState.types;
   const groups = _filterState.groups;
-  const visFilter = _filterState.visibility;
+  const owners = _filterState.owners;
 
   // Filtering happens on the DATA (no cards built yet) — only the current
   // page of matches is materialised as DOM by renderPage().
@@ -854,6 +841,7 @@ function applyFilters(grid: HTMLElement): void {
     const group = entryGroups(entry).join(" ").toLowerCase();
     const platform = entryPlatforms(entry).join(" ").toLowerCase();
     const type = ((entry as ManifestEntry).type || "").toLowerCase();
+    const owner = ((entry as ManifestEntry).owner || "").toLowerCase();
 
     // Text search
     let visible = true;
@@ -863,7 +851,8 @@ function applyFilters(grid: HTMLElement): void {
         desc.includes(query) ||
         group.includes(query) ||
         platform.includes(query) ||
-        type.includes(query);
+        type.includes(query) ||
+        owner.includes(query);
     }
 
     // Platform filter
@@ -885,11 +874,16 @@ function applyFilters(grid: HTMLElement): void {
       );
     }
 
-    // Visibility filter
-    if (visible && visFilter !== "all") {
+    // Owner filter — the uploader/owner display name.
+    if (visible && owners.length > 0) {
+      visible = owners.some((o) => o.toLowerCase() === owner);
+    }
+
+    // Visibility — the browse page lists public entries only (entries
+    // without a visibility field default to public).
+    if (visible) {
       const entryVis = (entry as any).visibility;
-      const effectiveVis = entryVis || "public";
-      visible = effectiveVis === visFilter;
+      visible = (entryVis || "public") === "public";
     }
 
     return visible;
@@ -929,7 +923,7 @@ function renderPage(grid: HTMLElement): void {
 }
 
 /** Serialize the effective filter state + page into browse URL parameters
- *  (#/browse?page=N&q=…&platform=…&type=…&group=…&visibility=…). */
+ *  (#/browse?page=N&q=…&platform=…&type=…&group=…&owner=…). */
 function browseParams(): URLSearchParams {
   const p = new URLSearchParams();
   p.set("page", String(_page));
@@ -937,7 +931,7 @@ function browseParams(): URLSearchParams {
   for (const platform of _filterState.platforms) p.append("platform", platform);
   for (const type of _filterState.types) p.append("type", type);
   for (const group of _filterState.groups) p.append("group", group);
-  p.set("visibility", _filterState.visibility);
+  for (const owner of _filterState.owners) p.append("owner", owner);
   return p;
 }
 
@@ -1062,16 +1056,7 @@ function renderChips(): void {
   for (const p of _filterState.platforms) chips.push({ label: p, category: "platform", value: p });
   for (const t of _filterState.types) chips.push({ label: t, category: "type", value: t });
   for (const g of _filterState.groups) chips.push({ label: g, category: "group", value: g });
-
-  // Visibility chip (show only when not "public", the default)
-  if (_filterState.visibility !== "public") {
-    const visLabel =
-      _filterState.visibility === "all" ? "All visibilities" :
-      _filterState.visibility === "unlisted" ? "🔗 Unlisted" :
-      _filterState.visibility === "private" ? "🔒 Private" :
-      _filterState.visibility;
-    chips.push({ label: visLabel, category: "visibility", value: _filterState.visibility });
-  }
+  for (const o of _filterState.owners) chips.push({ label: o, category: "owner", value: o });
 
   if (chips.length === 0) {
     el.innerHTML = "";
@@ -1094,39 +1079,31 @@ function renderChips(): void {
       const category = chip.dataset.category as keyof FilterState;
       const value = chip.dataset.value || "";
 
-      if (category === "visibility") {
-        // Visibility is a single-value filter, not an array.
-        _filterState.visibility = "public";
-        document.querySelectorAll(".vis-pill").forEach((p) => p.classList.remove("active"));
-        const publicPill = document.querySelector('.vis-pill[data-vis="public"]');
-        if (publicPill) publicPill.classList.add("active");
-      } else {
-        // The chip's data-category is the singular menu name ("platform");
-        // _filterState is keyed by the plural ("platforms"). Mismatching
-        // them made `arr` undefined here and every platform/type/group chip
-        // removal threw TypeError — dead code until the _chipDirty fix made
-        // those chips renderable (surfaced by the finding-6 e2e test).
-        const stateKey = `${category}s` as keyof FilterState;
-        const arr = _filterState[stateKey] as unknown as string[];
-        const idx = arr.indexOf(value);
-        if (idx !== -1) arr.splice(idx, 1);
+      // The chip's data-category is the singular menu name ("platform");
+      // _filterState is keyed by the plural ("platforms"). Mismatching
+      // them made `arr` undefined here and every platform/type/group chip
+      // removal threw TypeError — dead code until the _chipDirty fix made
+      // those chips renderable (surfaced by the finding-6 e2e test).
+      const stateKey = `${category}s` as keyof FilterState;
+      const arr = _filterState[stateKey] as unknown as string[];
+      const idx = arr.indexOf(value);
+      if (idx !== -1) arr.splice(idx, 1);
 
-        // Uncheck the corresponding checkbox in the dropdown.
-        const menuId = `filter-${category}-menu`;
-        const menu = document.getElementById(menuId);
-        if (menu) {
-          // NOTE: the checkbox is written into innerHTML as
-          // `value="${escapeHtml(item)}"`, so the live DOM attribute holds
-          // the RAW value (the browser decodes entities on parse). Matching
-          // it therefore needs CSS.escape — HTML-escaping here would look for
-          // the encoded form and silently miss any value containing & < > " '
-          // (see OPUS-REVIEW finding 6).
-          const cb = menu.querySelector(`input[value="${CSS.escape(value)}"]`) as HTMLInputElement;
-          if (cb) cb.checked = false;
-          // If no filters left, check the "All" radio.
-          const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
-          if (arr.length === 0 && allRadio) allRadio.checked = true;
-        }
+      // Uncheck the corresponding checkbox in the dropdown.
+      const menuId = `filter-${category}-menu`;
+      const menu = document.getElementById(menuId);
+      if (menu) {
+        // NOTE: the checkbox is written into innerHTML as
+        // `value="${escapeHtml(item)}"`, so the live DOM attribute holds
+        // the RAW value (the browser decodes entities on parse). Matching
+        // it therefore needs CSS.escape — HTML-escaping here would look for
+        // the encoded form and silently miss any value containing & < > " '
+        // (see OPUS-REVIEW finding 6).
+        const cb = menu.querySelector(`input[value="${CSS.escape(value)}"]`) as HTMLInputElement;
+        if (cb) cb.checked = false;
+        // If no filters left, check the "All" radio.
+        const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
+        if (arr.length === 0 && allRadio) allRadio.checked = true;
       }
 
       _chipDirty = true;
@@ -1143,7 +1120,7 @@ function renderChips(): void {
       _filterState.platforms = [];
       _filterState.types = [];
       _filterState.groups = [];
-      _filterState.visibility = "public";
+      _filterState.owners = [];
 
       // Uncheck all checkboxes, re-check all radios.
       document.querySelectorAll(".filter-dropdown-menu").forEach((menu) => {
@@ -1151,11 +1128,6 @@ function renderChips(): void {
         const allRadio = menu.querySelector('input[type="radio"]') as HTMLInputElement;
         if (allRadio) allRadio.checked = true;
       });
-
-      // Reset visibility pills.
-      document.querySelectorAll(".vis-pill").forEach((p) => p.classList.remove("active"));
-      const publicPill = document.querySelector('.vis-pill[data-vis="public"]');
-      if (publicPill) publicPill.classList.add("active");
 
       _chipDirty = true;
       applyFilters(document.getElementById("grid")!);
@@ -1243,17 +1215,6 @@ function cardInnerHtml(
 
   const badgesHtml = badges.length ? `<div class="card-badges">${badges.join("")}</div>` : "";
 
-  // Visibility badge. The value is interpolated into a class attribute, so
-  // it must be validated against the known vocabulary — a `!== "public"`
-  // check alone would let an arbitrary manifest value into the attribute
-  // (see OPUS-REVIEW finding 1).
-  const visibility = (entry as any).visibility;
-  const visBadgeHtml = (visibility === "unlisted" || visibility === "private")
-    ? `<span class="card-visibility-badge vis-${visibility}">${
-        visibility === "unlisted" ? "🔗 Unlisted" : "🔒 Private"
-      }</span>`
-    : "";
-
   // Group attribution. `entryGroups` prefers the multi-value `groups`
   // array (filtered + trimmed) and falls back to the legacy `group`.
   const groups = Array.from(new Set(entryGroups(me)));
@@ -1265,7 +1226,6 @@ function cardInnerHtml(
     ${thumbHtml}
     <div class="card-body">
       ${badgesHtml}
-      ${visBadgeHtml}
       <h3 class="card-title">${escapeHtml(me.title)}</h3>
       ${groupHtml}
       <p class="card-desc">${escapeHtml(me.description || "")}</p>

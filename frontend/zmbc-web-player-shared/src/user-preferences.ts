@@ -33,8 +33,8 @@ export interface BrowsePreferences {
   types: string[];
   /** Active group filters. */
   groups: string[];
-  /** Active visibility filter. */
-  visibility: "public" | "unlisted" | "private" | "all";
+  /** Active owner/uploader filters. */
+  owners: string[];
   // Future: sortBy, sortOrder, etc.
 }
 
@@ -43,7 +43,7 @@ const DEFAULT_BROWSE: BrowsePreferences = {
   platforms: [],
   types: [],
   groups: [],
-  visibility: "public",
+  owners: [],
 };
 
 /** Deep copy of browse preferences. The nested arrays must never be shared
@@ -58,6 +58,7 @@ function cloneBrowse(b: BrowsePreferences): BrowsePreferences {
     platforms: [...b.platforms],
     types: [...b.types],
     groups: [...b.groups],
+    owners: [...b.owners],
   };
 }
 

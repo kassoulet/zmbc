@@ -94,6 +94,10 @@ export interface ManifestEntry {
   compo?: string;
   /** Ranking in the competition. */
   ranked?: number;
+  /** Competition-result status when the production did not place
+   *  numerically (pouët codes 97/98/99): "disqualified", "n/a", or
+   *  "not shown". Mutually exclusive with `ranked`. */
+  rankStatus?: "disqualified" | "n/a" | "not shown";
   /** Popularity score (Pouët vote average, 0-10). */
   popularity?: number;
   /** If true, this entry appears in the featured hero section at the top
@@ -103,6 +107,10 @@ export interface ManifestEntry {
   /** Visibility: "public" (default, shown to all), "private" (hidden), or
    *  "unlisted" (accessible via URL, not listed in browse). */
   visibility?: "public" | "private" | "unlisted";
+  /** Display name of the user who uploaded / owns the video — the identity
+   *  "private" visibility gates on. Stamped by the studio editor on save and
+   *  by the upload page when signed in; shown on the watch page. */
+  owner?: string;
 }
 
 export interface Manifest {

@@ -136,8 +136,8 @@ function destroySimplePlayer(): void {
 }
 
 /** Render the browse grid, honouring the URL state (#/browse?page=N&q=…
- *  &platform=…&type=…&group=…&visibility=…, also accepted on #/). The grid
- *  clamps the page and validates the filter values. */
+ *  &platform=…&type=…&group=…, also accepted on #/). The grid clamps the
+ *  page and validates the filter values. */
 function renderBrowseRoute(query: URLSearchParams): void {
   const raw = query.get("page");
   const parsed = raw === null ? NaN : parseInt(raw, 10);
@@ -151,8 +151,8 @@ function renderBrowseRoute(query: URLSearchParams): void {
   if (types.length > 0) filters.types = types;
   const groups = query.getAll("group").filter((s) => s.length > 0);
   if (groups.length > 0) filters.groups = groups;
-  const vis = query.get("visibility");
-  if (vis !== null) filters.visibility = vis;
+  const owners = query.getAll("owner").filter((s) => s.length > 0);
+  if (owners.length > 0) filters.owners = owners;
 
   root.classList.add("browse");
   renderBrowse(root, {

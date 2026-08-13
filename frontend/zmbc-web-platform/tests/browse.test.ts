@@ -405,6 +405,67 @@ describe("multi-group support", () => {
     expect(visibleTitles).toEqual(["A"]);
   });
 
+  it("lists every owner in the filter menu", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "A", owner: "Admin User" },
+        { url: "b.zmbc", title: "B", owner: "Editor User" },
+        { url: "c.zmbc", title: "C" }, // no owner — must not appear
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const menu = c.querySelector("#filter-owner-menu");
+    const labels = [...menu!.querySelectorAll(".filter-option span")].map((s) => s.textContent);
+    expect(labels).toEqual(expect.arrayContaining(["Admin User", "Editor User"]));
+    expect(labels).not.toContain("C");
+  });
+
+  it("keeps a card visible when its owner matches the filter", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "Mine", owner: "Admin User" },
+        { url: "b.zmbc", title: "Theirs", owner: "Editor User" },
+        { url: "c.zmbc", title: "Orphan" }, // no owner — never matches
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const admin = [...c.querySelectorAll("#filter-owner-menu .filter-option")].find(
+      (l) => l.querySelector("span")?.textContent === "Admin User",
+    );
+    (admin!.querySelector(".filter-check") as HTMLInputElement).click();
+    await flush();
+    const cards = [...c.querySelectorAll(".card")];
+    const visibleTitles = cards
+      .filter((card) => !card.classList.contains("filter-hidden"))
+      .map((card) => card.querySelector(".card-title")?.textContent);
+    expect(visibleTitles).toEqual(["Mine"]);
+  });
+
+  it("matches text search against the owner name", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [{ url: "a.zmbc", title: "A", owner: "Editor User" }],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const input = c.querySelector("#filter-search-input") as HTMLInputElement;
+    input.value = "editor";
+    input.dispatchEvent(new Event("input"));
+    await flush();
+    const cards = [...c.querySelectorAll(".card")];
+    const visibleTitles = cards
+      .filter((card) => !card.classList.contains("filter-hidden"))
+      .map((card) => card.querySelector(".card-title")?.textContent);
+    expect(visibleTitles).toEqual(["A"]);
+  });
+
   it("renders a featured badge per credited group and dedupes repeats", async () => {
     loadManifest.mockResolvedValue({
       version: 1,
@@ -790,7 +851,7 @@ describe("browse pagination", () => {
     await flush(4);
     (c.querySelector('.page-num[data-page="2"]') as HTMLElement).click();
     await flush(4);
-    expect(window.location.hash).toBe("#/browse?page=2&visibility=public");
+    expect(window.location.hash).toBe("#/browse?page=2");
   });
 
   it("applies a URL-provided search filter and writes changes back", async () => {
@@ -855,6 +916,42 @@ describe("browse pagination", () => {
       window.location.hash.slice(window.location.hash.indexOf("?") + 1),
     );
     expect(params.getAll("platform")).toEqual(["Amiga"]);
-    expect(params.get("visibility")).toBe("public");
+  });
+
+  it("writes an owner filter to the URL", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "A", owner: "Admin User" },
+        { url: "b.zmbc", title: "B", owner: "Editor User" },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(4);
+    const admin = [...c.querySelectorAll("#filter-owner-menu .filter-option")].find(
+      (l) => l.querySelector("span")?.textContent === "Admin User",
+    );
+    (admin!.querySelector(".filter-check") as HTMLInputElement).click();
+    await flush(4);
+    const params = new URLSearchParams(
+      window.location.hash.slice(window.location.hash.indexOf("?") + 1),
+    );
+    expect(params.getAll("owner")).toEqual(["Admin User"]);
+  });
+
+  it("applies a URL-provided owner filter", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "Mine", owner: "Admin User" },
+        { url: "b.zmbc", title: "Theirs", owner: "Editor User" },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c, { filters: { owners: ["Admin User"] } });
+    await flush(4);
+    const titles = [...c.querySelectorAll(".card-title")].map((el) => el.textContent);
+    expect(titles).toEqual(["Mine"]);
   });
 });
