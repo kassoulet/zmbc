@@ -2471,6 +2471,12 @@ html.colour-rainbow {
   animation: fadeSlideIn 0.3s ease;
 }
 
+/* `display: flex` above would override the hidden attribute (UA rule) and
+   show the banner on every page load — restore hidden for the flex layout. */
+.memory-warning[hidden] {
+  display: none;
+}
+
 .memory-warning.danger {
   background: rgba(204, 68, 68, 0.08);
   border-color: rgba(204, 68, 68, 0.35);
