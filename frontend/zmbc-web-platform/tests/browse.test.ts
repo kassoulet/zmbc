@@ -790,6 +790,71 @@ describe("browse pagination", () => {
     await flush(4);
     (c.querySelector('.page-num[data-page="2"]') as HTMLElement).click();
     await flush(4);
-    expect(window.location.hash).toBe("#/browse?page=2");
+    expect(window.location.hash).toBe("#/browse?page=2&visibility=public");
+  });
+
+  it("applies a URL-provided search filter and writes changes back", async () => {
+    loadManifest.mockResolvedValue({ version: 1, entries: makeMany(200) });
+    const c = makeContainer();
+    renderBrowse(c, { filters: { query: "Title 199" } });
+    await flush(4);
+    expect(c.querySelectorAll(".card")).toHaveLength(1);
+    expect(c.querySelector(".card-title")?.textContent).toBe("Title 199");
+    // The URL query must be reflected in the search input, not just state.
+    expect((c.querySelector("#filter-search-input") as HTMLInputElement).value).toBe("Title 199");
+
+    // Typing a different search updates the URL (q + page reset to 1).
+    const input = c.querySelector("#filter-search-input") as HTMLInputElement;
+    input.value = "Title 5";
+    input.dispatchEvent(new Event("input"));
+    await flush(4);
+    const params = new URLSearchParams(
+      window.location.hash.slice(window.location.hash.indexOf("?") + 1),
+    );
+    // The search state is normalized to lowercase (onSearch), so the URL
+    // carries the normalized query.
+    expect(params.get("q")).toBe("title 5");
+    expect(params.get("page")).toBe("1");
+    // "Title 5" matches Title 5, 50..59 → 11 cards.
+    expect(c.querySelectorAll(".card")).toHaveLength(11);
+  });
+
+  it("applies URL-provided platform filters", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "Amiga Demo", platforms: ["Amiga"] },
+        { url: "b.zmbc", title: "C64 Demo", platforms: ["C64"] },
+        { url: "c.zmbc", title: "Both", platforms: ["Amiga", "C64"] },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c, { filters: { platforms: ["Amiga"] } });
+    await flush(4);
+    const titles = [...c.querySelectorAll(".card-title")].map((el) => el.textContent);
+    expect(titles).toEqual(["Amiga Demo", "Both"]);
+  });
+
+  it("writes multi-value filters to the URL", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "A", platforms: ["Amiga"], groups: ["Fairlight"] },
+        { url: "b.zmbc", title: "B", platforms: ["C64"], groups: ["Crusaders"] },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(4);
+    const amiga = [...c.querySelectorAll("#filter-platform-menu .filter-option")].find(
+      (l) => l.querySelector("span")?.textContent === "Amiga",
+    );
+    (amiga!.querySelector(".filter-check") as HTMLInputElement).click();
+    await flush(4);
+    const params = new URLSearchParams(
+      window.location.hash.slice(window.location.hash.indexOf("?") + 1),
+    );
+    expect(params.getAll("platform")).toEqual(["Amiga"]);
+    expect(params.get("visibility")).toBe("public");
   });
 });

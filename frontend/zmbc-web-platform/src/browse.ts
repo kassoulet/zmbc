@@ -321,6 +321,16 @@ interface FilterState {
 
 let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [], visibility: "public" };
 
+/** Filter-state overrides carried in the browse URL (#/browse?q=…&platform=…
+ *  &type=…&group=…&visibility=…). Absent fields keep the saved preferences. */
+export interface BrowseUrlFilters {
+  query?: string;
+  platforms?: string[];
+  types?: string[];
+  groups?: string[];
+  visibility?: string;
+}
+
 // ── Paging state ────────────────────────────────────────────────────────
 //
 // The browse grid renders only a window of cards at a time — the catalog
@@ -355,7 +365,10 @@ function pageCount(): number {
  *  `__browseCleanup` can detach it when navigating away. */
 let _browseDocClickHandler: ((e: Event) => void) | null = null;
 
-export function renderBrowse(container: HTMLElement, opts?: { page?: number }): void {
+export function renderBrowse(
+  container: HTMLElement,
+  opts?: { page?: number; filters?: BrowseUrlFilters },
+): void {
   // The page from the URL (#/browse?page=N) is applied by the first
   // applyFilters pass; filter interactions after that reset to page 1.
   _pendingInitialPage = opts?.page && opts.page >= 1 ? Math.floor(opts.page) : 0;
@@ -371,6 +384,20 @@ export function renderBrowse(container: HTMLElement, opts?: { page?: number }): 
       ? savedPrefs.visibility as "public" | "unlisted" | "private" | "all"
       : "public",
   };
+
+  // URL-provided filters (#/browse?q=…&platform=…&group=…) override the
+  // saved preferences — a shared link must show exactly its state.
+  const urlFilters = opts?.filters;
+  if (urlFilters) {
+    if (urlFilters.query !== undefined) _filterState.query = urlFilters.query;
+    if (urlFilters.platforms !== undefined) _filterState.platforms = urlFilters.platforms;
+    if (urlFilters.types !== undefined) _filterState.types = urlFilters.types;
+    if (urlFilters.groups !== undefined) _filterState.groups = urlFilters.groups;
+    const vis = urlFilters.visibility;
+    if (vis === "public" || vis === "unlisted" || vis === "private" || vis === "all") {
+      _filterState.visibility = vis;
+    }
+  }
 
   // Stash the cleanup function so the router can call it when
   // navigating away (prevents blob URL leaks, stops featured auto-advance,
@@ -477,6 +504,14 @@ export function renderBrowse(container: HTMLElement, opts?: { page?: number }): 
 
   const grid = document.getElementById("grid")!;
   const featuredContainer = document.getElementById("featured-section");
+
+  // The search box is a static template element — reflect the effective
+  // query (URL-provided or restored from saved preferences) into it so the
+  // input matches the active filter. The clear button mirrors onSearch().
+  const searchEl = container.querySelector<HTMLInputElement>("#filter-search-input");
+  if (searchEl) searchEl.value = _filterState.query;
+  const clearSearchBtn = container.querySelector<HTMLElement>("#filter-clear-search");
+  if (clearSearchBtn) clearSearchBtn.style.display = _filterState.query ? "block" : "none";
 
   loadManifest()
     .then((manifest) => {
@@ -872,6 +907,9 @@ function applyFilters(grid: HTMLElement): void {
   // Update count badge + active filter chips.
   updateCount(_allEntries.length, _filtered.length);
   updateActiveChips();
+
+  // Keep the URL in sync (replaceState — no history entry per keystroke).
+  syncBrowseUrl(false);
 }
 
 // ── Page rendering ─────────────────────────────────────────────────────
@@ -890,6 +928,33 @@ function renderPage(grid: HTMLElement): void {
   renderPagination(grid);
 }
 
+/** Serialize the effective filter state + page into browse URL parameters
+ *  (#/browse?page=N&q=…&platform=…&type=…&group=…&visibility=…). */
+function browseParams(): URLSearchParams {
+  const p = new URLSearchParams();
+  p.set("page", String(_page));
+  if (_filterState.query) p.set("q", _filterState.query);
+  for (const platform of _filterState.platforms) p.append("platform", platform);
+  for (const type of _filterState.types) p.append("type", type);
+  for (const group of _filterState.groups) p.append("group", group);
+  p.set("visibility", _filterState.visibility);
+  return p;
+}
+
+/** Keep the hash URL in sync with the effective filter state + page. Filter
+ *  changes use replaceState (no history entry per keystroke); page
+ *  navigation uses pushState so each page is a back/forward entry. */
+function syncBrowseUrl(push: boolean): void {
+  const hash = `#/browse?${browseParams().toString()}`;
+  if (window.location.hash === hash) return;
+  try {
+    if (push) window.history.pushState(null, "", hash);
+    else window.history.replaceState(null, "", hash);
+  } catch {
+    // Restricted contexts (jsdom quirks): URL sync is best-effort.
+  }
+}
+
 /** Navigate to a page (clamped), re-render, push the URL and scroll the
  *  grid into view. Filters never call this — they reset to page 1 via
  *  applyFilters(). The URL push uses history.pushState so no hashchange
@@ -900,12 +965,7 @@ function goToPage(page: number, grid: HTMLElement): void {
   if (next === _page) return;
   _page = next;
   renderPage(grid);
-  try {
-    // Fragment-only URL: keeps the app's hash routing (no path change).
-    window.history.pushState(null, "", `#/browse?page=${next}`);
-  } catch {
-    // Restricted contexts (jsdom quirks): URL sync is best-effort.
-  }
+  syncBrowseUrl(true);
   try {
     grid.scrollIntoView({ block: "start" });
   } catch {

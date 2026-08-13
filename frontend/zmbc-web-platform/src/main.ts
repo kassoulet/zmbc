@@ -10,7 +10,7 @@
 import "./style.css";
 import { router, navigate } from "./router";
 import { loadEntryById } from "./manifest";
-import { renderBrowse } from "./browse";
+import { renderBrowse, type BrowseUrlFilters } from "./browse";
 import { renderWatch } from "./watch";
 import { renderEncode } from "./encode";
 import { renderStudio } from "./studio";
@@ -135,16 +135,30 @@ function destroySimplePlayer(): void {
   }
 }
 
-/** Render the browse grid, honouring ?page=N from the URL (#/browse?page=N
- *  or #/?page=N). The grid clamps the page to its filtered page count. */
+/** Render the browse grid, honouring the URL state (#/browse?page=N&q=…
+ *  &platform=…&type=…&group=…&visibility=…, also accepted on #/). The grid
+ *  clamps the page and validates the filter values. */
 function renderBrowseRoute(query: URLSearchParams): void {
   const raw = query.get("page");
   const parsed = raw === null ? NaN : parseInt(raw, 10);
+
+  const filters: BrowseUrlFilters = {};
+  const q = query.get("q");
+  if (q !== null) filters.query = q;
+  const platforms = query.getAll("platform").filter((s) => s.length > 0);
+  if (platforms.length > 0) filters.platforms = platforms;
+  const types = query.getAll("type").filter((s) => s.length > 0);
+  if (types.length > 0) filters.types = types;
+  const groups = query.getAll("group").filter((s) => s.length > 0);
+  if (groups.length > 0) filters.groups = groups;
+  const vis = query.get("visibility");
+  if (vis !== null) filters.visibility = vis;
+
   root.classList.add("browse");
-  renderBrowse(
-    root,
-    Number.isFinite(parsed) && parsed >= 1 ? { page: parsed } : undefined,
-  );
+  renderBrowse(root, {
+    page: Number.isFinite(parsed) && parsed >= 1 ? parsed : undefined,
+    filters: Object.keys(filters).length > 0 ? filters : undefined,
+  });
 }
 
 router.onRoute((path, query) => {
