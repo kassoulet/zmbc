@@ -1,5 +1,6 @@
 import fs from    "fs";
 import path from "path";
+import { execSync } from "child_process";
 import { fileURLToPath } from "url";
 import { defineConfig, type Plugin } from "vite";
 
@@ -48,6 +49,51 @@ function fileSizeKB(filePath: string): string | null {
   }
 }
 
+/**
+ * Current git commit hash (short form) of the checked-out tree, or "" when
+ * not available (e.g. building from a source tarball without .git). Baked in
+ * at build time so the About page can show which commit the deployed bundle
+ * was built from.
+ */
+function gitCommitHash(): string {
+  try {
+    const hash = execSync("git rev-parse --short HEAD", {
+      cwd: path.resolve(__dirname, "..", ".."),
+      stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf-8",
+    }).trim();
+    return hash || "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * HTTPS URL of the git remote's repository (e.g. https://github.com/org/repo),
+ * or "" when it cannot be determined. Used to link the About-page commit hash
+ * to its commit page; derived from git so forks build a link to their own
+ * repo. Returns "" for non-github remotes or missing remotes.
+ */
+function gitRepoUrl(): string {
+  try {
+    const remote = execSync("git config --get remote.origin.url", {
+      cwd: path.resolve(__dirname, "..", ".."),
+      stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf-8",
+    }).trim();
+    if (!remote) return "";
+    // scp-like syntax: git@github.com:org/repo.git
+    const scp = remote.match(/^git@([^:]+):(.+?)(?:\.git)?$/);
+    if (scp) return `https://${scp[1]}/${scp[2]}`;
+    // https syntax: https://github.com/org/repo.git
+    const https = remote.match(/^https?:\/\/([^/]+)\/(.+?)(?:\.git)?$/);
+    if (https) return `https://${https[1]}/${https[2]}`;
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 function versionsPlugin(): Plugin {
   return {
     name: "zmbc-versions",
@@ -59,14 +105,9 @@ function versionsPlugin(): Plugin {
 
       const ROOT = path.resolve(__dirname, "..", "..");
 
-      // Read versions
-      const coreVer = readVersion(path.join(ROOT, "crates", "zmbc-core", "Cargo.toml"));
+      // Read versions of the WASM components only.
       const decWasmVer = readVersion(path.join(ROOT, "crates", "zmbc-decoder-wasm", "Cargo.toml"));
       const encWasmVer = readVersion(path.join(ROOT, "crates", "zmbc-encoder-wasm", "Cargo.toml"));
-      const playerVer = readVersion(path.join(ROOT, "crates", "zmbc-player", "Cargo.toml"));
-      const encoderVer = readVersion(path.join(ROOT, "crates", "zmbc-encoder", "Cargo.toml"));
-      const sharedVer = readVersion(path.join(__dirname, "..", "zmbc-web-player-shared", "package.json"));
-      const webVer = readVersion(path.join(__dirname, "package.json"));
 
       // WASM binary sizes
       const decWasmSize = fileSizeKB(path.join(__dirname, "pkg", "zmbc_decoder_wasm_bg.wasm"));
@@ -74,15 +115,13 @@ function versionsPlugin(): Plugin {
       const encWasmSize = fileSizeKB(path.join(__dirname, "pkg-encoder", "zmbc_web_encoder_bg.wasm"));
       const encJsSize = fileSizeKB(path.join(__dirname, "pkg-encoder", "zmbc_web_encoder.js"));
 
-      // Build component rows
+      // Build component rows — only the WASM components shipped in the
+      // bundle (the decoder and encoder). The desktop player, CLI encoder and
+      // other workspace crates are not part of this app; their versions are
+      // tracked by the repo git hash below.
       const rows = [
-        { name: "zmbc-core", version: coreVer, size: "—" },
         { name: "zmbc-decoder-wasm", version: decWasmVer, size: decWasmSize ?? "—" },
         { name: "zmbc-encoder-wasm", version: encWasmVer, size: encWasmSize ?? "—" },
-        { name: "zmbc-player (desktop)", version: playerVer, size: "—" },
-        { name: "zmbc-encoder (CLI)", version: encoderVer, size: "—" },
-        { name: "zmbc-web-player-shared", version: sharedVer, size: "—" },
-        { name: "zmbc-web-platform (build)", version: webVer, size: "—" },
       ];
 
       // Build note string for WASM binaries
@@ -98,10 +137,16 @@ function versionsPlugin(): Plugin {
         notes.push(`Encoder: ${encWasmSize}`);
       }
       const versionNotes = notes.length > 0 ? notes.join(" · ") : "";
+      const gitCommit = gitCommitHash();
+      // Commit page URL, empty when the commit or repo can't be resolved.
+      const gitCommitUrl =
+        gitCommit && gitRepoUrl() ? `${gitRepoUrl()}/commit/${gitCommit}` : "";
 
       return `
 export const components = ${JSON.stringify(rows)};
 export const versionNotes = ${JSON.stringify(versionNotes)};
+export const gitCommit = ${JSON.stringify(gitCommit)};
+export const gitCommitUrl = ${JSON.stringify(gitCommitUrl)};
 `;
     },
   };

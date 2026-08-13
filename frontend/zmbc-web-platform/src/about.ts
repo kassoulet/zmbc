@@ -5,7 +5,12 @@
 
 import { Decoder } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
-import { components as verComponents, versionNotes } from "virtual:zmbc-versions";
+import {
+  components as verComponents,
+  versionNotes,
+  gitCommit,
+  gitCommitUrl,
+} from "virtual:zmbc-versions";
 
 // ── Demo state ──────────────────────────────────────────────────────────
 
@@ -322,11 +327,18 @@ export function renderAbout(container: HTMLElement): void {
 
         <div class="about-links">
           <a href="#/" class="about-btn-primary">← Back to Browse</a>
-          <a href="https://github.com/kassoulet/zmbv" class="about-btn-secondary" target="_blank" rel="noopener">GitHub ↗</a>
+          <a href="https://github.com/kassoulet/zmbc" class="about-btn-secondary" target="_blank" rel="noopener">GitHub ↗</a>
         </div>
 
         <p class="about-footer">
           ${import.meta.env.VITE_SITE_TITLE} · Open Source (MIT / Apache 2.0) · Version 1 WIP
+          ${gitCommit
+            ? ` · commit ${
+                gitCommitUrl
+                  ? `<a class="about-commit" href="${escapeHtml(gitCommitUrl)}" target="_blank" rel="noopener">${escapeHtml(gitCommit)}</a>`
+                  : `<code class="about-commit">${escapeHtml(gitCommit)}</code>`
+              }`
+            : ""}
         </p>
       </div>
     </div>

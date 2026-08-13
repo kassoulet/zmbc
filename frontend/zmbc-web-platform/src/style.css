@@ -5579,6 +5579,19 @@ html.colour-rainbow {
   margin-top: 8px;
 }
 
+.about-commit {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--accent);
+  opacity: 0.8;
+  text-decoration: none;
+  border-bottom: 1px dotted currentColor;
+}
+
+.about-commit:hover {
+  opacity: 1;
+}
+
 /* ── Live demo player ──────────────────────────────────────────────── */
 
 .about-demo {
