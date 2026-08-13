@@ -17,6 +17,7 @@ import { Decoder, HeaderInfo } from "zmbc-web-player-shared/decoder";
 import { escapeHtml } from "zmbc-web-player-shared/dom";
 import { formatSize, setupDropZone } from "zmbc-web-player-shared/dom-helpers";
 import { navigate } from "./router";
+import { getCurrentUser } from "./auth";
 import { resolveLinkUrl, resolveMediaUrl, uploadEndpoint } from "./media-base";
 import {
   compressionMode,
@@ -27,7 +28,7 @@ import {
 } from "./transcode-config";
 import { pixelFormatLabel, audioLabel } from "zmbc-web-player-shared/format-helpers";
 import encoderInit, { probe_avi_details, type AviMetadata } from "zmbc-web-encoder";
-import { PouetSearch, type PouetCandidate } from "zmbc-web-player-shared/pouet";
+import { PouetSearch, type PouetCandidate, type RankStatus } from "zmbc-web-player-shared/pouet";
 import {
   parseGopStats,
   parseZmbcHeader,
@@ -86,6 +87,14 @@ interface UploadState {
   // ── Pouët state ──
   pouet: PouetSearch;
   appliedPouetId: number | null;
+  /** Compo-result status from the applied pouët production ("disqualified" /
+   *  "n/a" / "not shown"), when it did not place numerically. Written to the
+   *  meta payload unless the user types a real rank. */
+  appliedRankStatus: RankStatus;
+  /** Display name of the signed-in user (uploader), snapshot at page load.
+   *  Null when not signed in — the field is simply omitted from the meta
+   *  payload then (the studio stamps the owner on first save). */
+  owner: string | null;
 }
 
 // ── State ──────────────────────────────────────────────────────────────
@@ -123,6 +132,8 @@ const DEFAULT_STATE: UploadState = {
   encoderWasmReady: false,
   pouet: new PouetSearch(applyUploadPouet),
   appliedPouetId: null,
+  appliedRankStatus: null,
+  owner: null,
 };
 
 let state: UploadState = { ...DEFAULT_STATE };
@@ -171,6 +182,11 @@ export async function renderUpload(container: HTMLElement): Promise<void> {
   } catch {
     // Encoder WASM not available — AVI transcode disabled but .zmbc upload still works
   }
+
+  // Snapshot the signed-in user for owner attribution (best-effort — the
+  // upload page is not auth-gated, so this is null for guests).
+  const user = await getCurrentUser();
+  state.owner = user ? (user.name || user.username) : null;
 
   // Back button
   document.getElementById("upload-back")!.addEventListener("click", () => {
@@ -1733,7 +1749,14 @@ function applyUploadPouet(candidate: PouetCandidate): void {
   setVal("meta-release-date", m.release_date || getVal("meta-release-date"));
   setVal("meta-release-party", m.release_party || getVal("meta-release-party"));
   setVal("meta-compo", m.compo || getVal("meta-compo"));
-  if (m.ranked != null) setVal("meta-ranked", String(m.ranked));
+  state.appliedRankStatus = m.rank_status ?? null;
+  // A non-numeric pouët result (disqualified / n/a / not shown) has no rank
+  // — leave the Rank field empty; the status rides in the payload instead.
+  if (m.rank_status) {
+    setVal("meta-ranked", "");
+  } else if (m.ranked != null) {
+    setVal("meta-ranked", String(m.ranked));
+  }
   if (m.popularity != null) setVal("meta-popularity", String(m.popularity));
 
   document.getElementById("meta-title")?.scrollIntoView({ behavior: "smooth" });
@@ -1815,7 +1838,13 @@ function buildMetaPayload(): Record<string, unknown> {
   if (compo) payload.compo = compo;
 
   const ranked = getVal("meta-ranked");
-  if (ranked) payload.ranked = parseInt(ranked, 10);
+  if (ranked) {
+    payload.ranked = parseInt(ranked, 10);
+  } else if (state.appliedRankStatus) {
+    // No numeric rank: carry the pouët compo-result status (disqualified /
+    // n/a / not shown) unless the user typed a real rank above.
+    payload.rankStatus = state.appliedRankStatus;
+  }
 
   const popularity = getVal("meta-popularity");
   if (popularity) payload.popularity = parseFloat(popularity);
@@ -1824,6 +1853,9 @@ function buildMetaPayload(): Record<string, unknown> {
   if (state.appliedPouetId != null) {
     payload.pouet_id = state.appliedPouetId;
   }
+
+  // Owner/uploader attribution: the signed-in user's display name.
+  if (state.owner) payload.owner = state.owner;
 
   return payload;
 }

@@ -26,6 +26,14 @@ const POUET_PROD_URL = "https://api.pouet.net/v1/prod/";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
+/** Competition-result status when the production did not get a numeric
+ *  placement. pouët stores the compo result as a code in `placings[].ranking`
+ *  (and `party_place`): 1–96 are real ranks, 97 = disqualified, 98 = not
+ *  applicable, 99 = not shown. Mirrored from pouët's own source
+ *  (`include_pouet/request-classes-prod.inc.php`: `$ranks[97] = "disqualified"`).
+ *  Null when the production placed numerically. */
+export type RankStatus = "disqualified" | "n/a" | "not shown" | null;
+
 export interface PouetCandidateMeta {
   title: string;
   pouet_id: number;
@@ -37,6 +45,10 @@ export interface PouetCandidateMeta {
   release_party: string | null;
   compo: string | null;
   ranked: number | null;
+  /** Compo-result status code ("disqualified" / "n/a" / "not shown"), when
+   *  the production did not place numerically. Mutually exclusive with
+   *  `ranked`. */
+  rank_status: RankStatus;
   vote_avg: number;
   popularity: number;
 }
@@ -345,6 +357,8 @@ export function simplifyProduction(prod: any, id: number): PouetCandidateMeta {
   const placings = Array.isArray(prod.placings) ? prod.placings : [];
   const placing = placings[0] ?? {};
 
+  const { ranked, rankStatus } = parseRanking(placing?.ranking ?? prod?.party_place);
+
   return {
     title: prod.name || "",
     pouet_id: id,
@@ -355,19 +369,34 @@ export function simplifyProduction(prod: any, id: number): PouetCandidateMeta {
     platforms,
     release_party: placing?.party?.name ?? prod?.party?.name ?? null,
     compo: placing?.compo_name ?? prod?.compo?.name ?? prod?.compo_name ?? null,
-    ranked: toRank(placing?.ranking ?? prod?.party_place),
+    ranked,
+    rank_status: rankStatus,
     vote_avg: voteAvg,
     popularity: voteAvg,
   };
 }
 
-/** Coerce a Pouët compo rank (string or number, e.g. "3" or 3) to a
- *  number, or null when absent/invalid. Never falls back to the top-level
- *  popularity `rank`. */
-function toRank(value: unknown): number | null {
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+/**
+ * Decode a pouët compo ranking value into a numeric rank and/or a result
+ * status. pouët stores the placement as a code: 1–96 are real ranks, 97 =
+ * "disqualified", 98 = "n/a", 99 = "not shown" (see `PouetPlacing::PrintRanking`
+ * and the admin rank picker in pouët's source). Absent/blank values yield
+ * `{ ranked: null, rankStatus: null }`. The site-wide popularity `rank` is
+ * never a placement and is NOT read here.
+ */
+export function parseRanking(value: unknown): { ranked: number | null; rankStatus: RankStatus } {
+  if (typeof value === "number") return parseRankingCode(value);
   if (typeof value === "string" && /^\d+$/.test(value.trim())) {
-    return parseInt(value, 10);
+    return parseRankingCode(parseInt(value.trim(), 10));
   }
-  return null;
+  return { ranked: null, rankStatus: null };
 }
+
+function parseRankingCode(code: number): { ranked: number | null; rankStatus: RankStatus } {
+  if (code === 97) return { ranked: null, rankStatus: "disqualified" };
+  if (code === 98) return { ranked: null, rankStatus: "n/a" };
+  if (code === 99) return { ranked: null, rankStatus: "not shown" };
+  return { ranked: Number.isFinite(code) ? code : null, rankStatus: null };
+}
+
+

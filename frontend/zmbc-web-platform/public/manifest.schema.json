@@ -141,6 +141,11 @@
             "minimum": 1,
             "description": "Ranking in the competition."
           },
+          "rankStatus": {
+            "type": "string",
+            "enum": ["disqualified", "n/a", "not shown"],
+            "description": "Competition-result status when the production did not place numerically (pouet codes 97/98/99). Mutually exclusive with `ranked`."
+          },
           "popularity": {
             "type": "number",
             "minimum": 0,

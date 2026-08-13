@@ -156,6 +156,17 @@ describe("metaEntriesFromPayload", () => {
     ]);
   });
 
+  it("maps a compo result status to the farm's rank_status key", () => {
+    const pairs = metaEntriesFromPayload({
+      compo: "pc demo",
+      rankStatus: "disqualified",
+    });
+    expect(pairs).toEqual([
+      ["compo", "pc demo"],
+      ["rank_status", "disqualified"],
+    ]);
+  });
+
   it("drops empty values and legacy single group/platform fallbacks", () => {
     expect(
       metaEntriesFromPayload({ title: "", group: "Solo", platforms: [] }),

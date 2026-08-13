@@ -47,6 +47,9 @@ interface VideoMeta {
   releaseParty?: string;
   compo?: string;
   ranked?: number;
+  /** Competition-result status (pouët codes 97/98/99): "disqualified",
+   *  "n/a", or "not shown". Mutually exclusive with `ranked`. */
+  rankStatus?: "disqualified" | "n/a" | "not shown";
   popularity?: number;
   thumbnail?: string;
   /** Keyframe index used for thumbnail (optional, for regeneration). */
@@ -62,6 +65,10 @@ interface VideoMeta {
   /** Editor attribution — SceneID user who saved this sidecar (studio
    *  install only, from the build-time ZMBC_STUDIO_EDITOR config). */
   edited_by?: { provider: "sceneid"; id: string; name?: string; username?: string };
+  /** Display name of the user who owns/uploaded the video — the identity
+   *  "private" visibility gates on. Stamped by the studio editor and shown
+   *  on the watch page. */
+  owner?: string;
   /** Any extra fields from manifest (width, height, etc.) are read-only. */
   [key: string]: unknown;
 }
@@ -399,33 +406,13 @@ const TEMPLATE = `
                 <input type="text" id="meta-platform" class="studio-input" placeholder="e.g. MS-DOS, Amiga, C64" />
               </div>
               <div class="studio-field">
-                <label class="studio-label">Visibility</label>
-                <div class="visibility-selector" id="visibility-selector">
-                  <label class="visibility-option" data-value="public">
-                    <input type="radio" name="meta-visibility" value="public" checked />
-                    <span class="vis-icon">🌐</span>
-                    <div class="vis-info">
-                      <span class="vis-label">Public</span>
-                      <span class="vis-desc">Shown to everyone on the browse page</span>
-                    </div>
-                  </label>
-                  <label class="visibility-option" data-value="unlisted">
-                    <input type="radio" name="meta-visibility" value="unlisted" />
-                    <span class="vis-icon">🔗</span>
-                    <div class="vis-info">
-                      <span class="vis-label">Unlisted</span>
-                      <span class="vis-desc">Hidden from browse, accessible via direct link</span>
-                    </div>
-                  </label>
-                  <label class="visibility-option" data-value="private">
-                    <input type="radio" name="meta-visibility" value="private" />
-                    <span class="vis-icon">🔒</span>
-                    <div class="vis-info">
-                      <span class="vis-label">Private</span>
-                      <span class="vis-desc">Hidden everywhere (requires direct URL access)</span>
-                    </div>
-                  </label>
-                </div>
+                <label for="meta-visibility" class="studio-label">Visibility</label>
+                <select id="meta-visibility" class="studio-select">
+                  <option value="public">🌐 Public</option>
+                  <option value="unlisted">🔗 Unlisted</option>
+                  <option value="private">🔒 Private</option>
+                </select>
+                <p class="studio-field-hint" id="visibility-hint">Shown to everyone on the browse page</p>
               </div>
             </div>
           </div>
@@ -457,6 +444,7 @@ const TEMPLATE = `
                 <div class="studio-field">
                   <label for="meta-ranked" class="studio-label">Rank</label>
                   <input type="number" id="meta-ranked" class="studio-input" min="1" placeholder="e.g. 1" />
+                  <p class="studio-field-hint" id="rank-status-hint" hidden></p>
                 </div>
                 <div class="studio-field">
                   <label for="meta-popularity" class="studio-label">Popularity ⭐</label>
@@ -617,8 +605,38 @@ function populateForm(): void {
   setVal("meta-release-date", m.releaseDate || "");
   setVal("meta-release-party", m.releaseParty || "");
   setVal("meta-compo", m.compo || "");
+  // Legacy sidecars stored the pouët result CODE in `ranked` (real pouët
+  // ranks are 1–96; 97/98/99 are the disqualified / n/a / not-shown codes).
+  // Normalize to rankStatus so the form shows the status, never a bogus
+  // "97" — the next save persists the clean form.
+  const rankCode = m.ranked != null ? Number(m.ranked) : NaN;
+  if (rankCode === 97) { m.rankStatus = "disqualified"; m.ranked = undefined; }
+  else if (rankCode === 98) { m.rankStatus = "n/a"; m.ranked = undefined; }
+  else if (rankCode === 99) { m.rankStatus = "not shown"; m.ranked = undefined; }
   if (m.ranked != null) setVal("meta-ranked", String(m.ranked));
   if (m.popularity != null) setVal("meta-popularity", String(m.popularity));
+  updateRankStatusHint();
+}
+
+/** Reflect the pouët compo-result status in the Rank field: show the status
+ *  as a hint line and keep the numeric input empty (a disqualified / not
+ *  shown production has no rank). Hidden once the user types a real rank. */
+function updateRankStatusHint(): void {
+  const hint = document.getElementById("rank-status-hint") as HTMLElement | null;
+  if (!hint) return;
+  const status = state.meta?.rankStatus;
+  if (status === "disqualified") {
+    hint.textContent = "Disqualified from the compo — no rank";
+    hint.hidden = false;
+  } else if (status === "not shown") {
+    hint.textContent = "Not shown at the party — no rank";
+    hint.hidden = false;
+  } else if (status === "n/a") {
+    hint.textContent = "Not applicable — no rank";
+    hint.hidden = false;
+  } else {
+    hint.hidden = true;
+  }
 }
 
 /** Read form values back into state.meta. */
@@ -648,7 +666,14 @@ function readForm(): VideoMeta {
   m.releaseParty = getVal("meta-release-party") || undefined;
   m.compo = getVal("meta-compo") || undefined;
   const ranked = getVal("meta-ranked");
-  m.ranked = ranked ? parseInt(ranked, 10) : undefined;
+  if (ranked) {
+    m.ranked = parseInt(ranked, 10);
+    // A manually-typed rank supersedes a pouët result status (an entry can
+    // be DQ'd at one party yet place at another).
+    delete m.rankStatus;
+  } else {
+    m.ranked = undefined;
+  }
   const popularity = getVal("meta-popularity");
   m.popularity = popularity ? parseFloat(popularity) : undefined;
   return m;
@@ -968,7 +993,14 @@ function applyPouetCandidate(candidate: PouetCandidate): void {
   meta.releaseDate = m.release_date || meta.releaseDate;
   meta.releaseParty = m.release_party || meta.releaseParty;
   meta.compo = m.compo || meta.compo;
-  meta.ranked = m.ranked ?? meta.ranked;
+  if (m.rank_status) {
+    // pouët reports a non-numeric compo result (disqualified / n/a / not
+    // shown — codes 97/98/99): carry the status and drop any numeric rank.
+    meta.rankStatus = m.rank_status;
+    meta.ranked = undefined;
+  } else {
+    meta.ranked = m.ranked ?? meta.ranked;
+  }
   meta.popularity = m.popularity ?? meta.popularity;
   meta.pouet_id = m.pouet_id;
 
@@ -1021,6 +1053,13 @@ function buildMetaPayload(): VideoMeta {
       name: editor.name,
       username: editor.username,
     };
+    // Ownership attribution: the configured editor is the video's owner
+    // (the identity "private" visibility gates on). Preserved on later
+    // edits — an existing owner is never overwritten, so re-saves don't
+    // churn the field and a different editor can't silently take over.
+    if (!payload.owner) {
+      payload.owner = editor.name || editor.username;
+    }
   }
 
   return payload;
@@ -1187,6 +1226,22 @@ function bindEvents(): void {
     statusEl.className = "studio-save-status";
   });
 
+  // Keep the visibility hint line in sync with the dropdown selection.
+  const visSelect = document.getElementById("meta-visibility");
+  visSelect?.addEventListener("change", () => {
+    updateVisibilityHint((visSelect as HTMLSelectElement).value);
+  });
+
+  // Typing a numeric rank clears the pouët result-status hint — a manual
+  // rank supersedes the status (see readForm).
+  const rankInput = document.getElementById("meta-ranked") as HTMLInputElement | null;
+  rankInput?.addEventListener("input", () => {
+    if (rankInput.value) {
+      const hint = document.getElementById("rank-status-hint");
+      if (hint) hint.hidden = true;
+    }
+  });
+
   // Auto-save on form changes (after debounce) — real-time preview updated
   document.querySelectorAll(".studio-input, .studio-select").forEach((el) => {
     el.addEventListener("input", () => {
@@ -1284,20 +1339,33 @@ function setText(id: string, text: string): void {
   if (el) el.textContent = text;
 }
 
-/** Set visibility radio in the form. */
+/** Description shown under the visibility dropdown for each value. */
+const VISIBILITY_HINTS: Record<string, string> = {
+  public: "Shown to everyone on the browse page",
+  unlisted: "Hidden from browse, accessible via direct link",
+  private: "Only the owner can see it",
+};
+
+/** Set the visibility dropdown in the form (and its hint line). */
 function setVisibility(val: string): void {
-  const radio = document.querySelector(
-    `#visibility-selector input[value="${val}"]`
-  ) as HTMLInputElement | null;
-  if (radio) radio.checked = true;
+  const select = document.getElementById("meta-visibility") as HTMLSelectElement | null;
+  if (!select) return;
+  if ([...select.options].some((o) => o.value === val)) select.value = val;
+  updateVisibilityHint(val);
 }
 
-/** Read visibility radio from the form. */
+/** Read the visibility dropdown from the form. */
 function getVisibility(): "public" | "private" | "unlisted" {
-  const checked = document.querySelector(
-    '#visibility-selector input[name="meta-visibility"]:checked'
-  ) as HTMLInputElement | null;
-  return (checked?.value as "public" | "private" | "unlisted") || "public";
+  const select = document.getElementById("meta-visibility") as HTMLSelectElement | null;
+  const val = select?.value;
+  return (val === "public" || val === "private" || val === "unlisted" ? val : "public") as
+    "public" | "private" | "unlisted";
+}
+
+/** Reflect the current visibility value in the hint line below the dropdown. */
+function updateVisibilityHint(val: string): void {
+  const hint = document.getElementById("visibility-hint");
+  if (hint) hint.textContent = VISIBILITY_HINTS[val] ?? VISIBILITY_HINTS.public;
 }
 
 

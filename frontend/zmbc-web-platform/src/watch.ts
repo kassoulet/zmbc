@@ -46,6 +46,64 @@ function extractYear(value: unknown): string | null {
   return match ? match[1] : null;
 }
 
+/** Build the watch-page header subtitle cluster (`· a · b · c`) from the
+ *  sidecar / catalog metadata. The owner/uploader name leads the cluster,
+ *  labelled so it can't be mistaken for a group or platform. Exported for
+ *  unit tests. */
+export function buildWatchSubtitleParts(meta: Record<string, unknown>): string[] {
+  const parts: string[] = [];
+  // Owner / uploader attribution (stamped by the upload page or studio).
+  const owner = meta.owner && typeof meta.owner === "string" ? meta.owner.trim() : "";
+  if (owner) parts.push(`uploaded by ${owner}`);
+  // A production can be credited to several groups — the catalog/sidecar
+  // carries a `groups` array; fall back to the legacy `group`.
+  const groups = Array.isArray(meta.groups)
+    ? meta.groups.filter((g): g is string => typeof g === "string")
+    : meta.group && typeof meta.group === "string"
+      ? [meta.group]
+      : [];
+  if (groups.length > 0) parts.push(groups.join(", "));
+  // A production can run on multiple platforms — the catalog/sidecar
+  // carries a `platforms` array; fall back to the legacy `platform`.
+  const platforms = Array.isArray(meta.platforms)
+    ? meta.platforms.filter((p): p is string => typeof p === "string")
+    : meta.platform && typeof meta.platform === "string"
+      ? [meta.platform]
+      : [];
+  if (platforms.length > 0) parts.push(platforms.join(", "));
+  if (meta.type && typeof meta.type === "string") parts.push(meta.type);
+  // Release context (Pouët): the party the production first showed at,
+  // and its release year.
+  if (meta.releaseParty && typeof meta.releaseParty === "string") {
+    const party = meta.releaseParty.trim();
+    if (party) parts.push(party);
+  }
+  const releaseYear = extractYear(meta.releaseDate);
+  if (releaseYear) parts.push(releaseYear);
+  // Competition result: a numeric rank, or a pouët result status when the
+  // production did not place (codes 97 = disqualified, 98 = n/a, 99 = not
+  // shown). The status wins — a disqualified prod must never read "rank #97".
+  const rankStatus =
+    typeof meta.rankStatus === "string" ? meta.rankStatus.trim() : "";
+  if (
+    rankStatus === "disqualified" ||
+    rankStatus === "not shown" ||
+    rankStatus === "n/a"
+  ) {
+    parts.push(rankStatus);
+  } else if (meta.ranked != null && /^\d+$/.test(String(meta.ranked))) {
+    // Legacy sidecars stored the pouët result CODE in `ranked` (pouët's
+    // real ranks are 1–96; 97/98/99 are the disqualified / n/a / not-shown
+    // codes). Decode it so old data never reads "rank #97" either.
+    const code = parseInt(String(meta.ranked), 10);
+    if (code === 97) parts.push("disqualified");
+    else if (code === 98) parts.push("n/a");
+    else if (code === 99) parts.push("not shown");
+    else parts.push(`rank #${meta.ranked}`);
+  }
+  return parts;
+}
+
 export function renderWatch(container: HTMLElement, url: string, query?: URLSearchParams): void {
   const rawName = url.split("/").pop() || url;
   let name: string;
@@ -439,40 +497,17 @@ class WatchApp {
       const subtitleEl = document.getElementById("watch-subtitle");
       if (!subtitleEl) return;
 
-      const parts: string[] = [];
-      // A production can be credited to several groups — the catalog/sidecar
-      // carries a `groups` array; fall back to the legacy `group`.
-      const groups = Array.isArray(meta.groups)
-        ? meta.groups.filter((g): g is string => typeof g === "string")
-        : meta.group && typeof meta.group === "string"
-          ? [meta.group]
-          : [];
-      if (groups.length > 0) parts.push(groups.join(", "));
-      // A production can run on multiple platforms — the catalog/sidecar
-      // carries a `platforms` array; fall back to the legacy `platform`.
-      const platforms = Array.isArray(meta.platforms)
-        ? meta.platforms.filter((p): p is string => typeof p === "string")
-        : meta.platform && typeof meta.platform === "string"
-          ? [meta.platform]
-          : [];
-      if (platforms.length > 0) parts.push(platforms.join(", "));
-      if (meta.type && typeof meta.type === "string") parts.push(meta.type);
-      // Release context (Pouët): the party the production first showed at,
-      // and its release year.
-      if (meta.releaseParty && typeof meta.releaseParty === "string") {
-        const party = meta.releaseParty.trim();
-        if (party) parts.push(party);
-      }
-      const releaseYear = extractYear(meta.releaseDate);
-      if (releaseYear) parts.push(releaseYear);
-      if (meta.ranked != null && /^\d+$/.test(String(meta.ranked))) {
-        parts.push(`rank #${meta.ranked}`);
-      }
+      const parts = buildWatchSubtitleParts(meta);
 
       // Keep the full platform list for the details overlay — the subtitle
       // joins them inline, the F1 overlay shows every platform as its own
       // chip. Rebuild the overlay so an open panel picks the platforms up
       // as soon as the sidecar arrives.
+      const platforms = Array.isArray(meta.platforms)
+        ? meta.platforms.filter((p): p is string => typeof p === "string")
+        : meta.platform && typeof meta.platform === "string"
+          ? [meta.platform]
+          : [];
       this._sidecarMeta = { platforms };
       this.overlay.render();
 

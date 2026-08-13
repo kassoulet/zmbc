@@ -83,6 +83,46 @@ describe("simplifyProduction", () => {
       62456,
     );
     expect(meta.ranked).toBe(2);
+    expect(meta.rank_status).toBeNull();
+  });
+
+  it("maps ranking code 97 (disqualified) to a status, not rank 97", () => {
+    // pouët stores the compo result as a code in placings[].ranking /
+    // party_place: 97 = disqualified (the site renders "ranked: disqualified").
+    const meta = simplifyProduction(
+      makeProd({
+        placings: [
+          { party: { name: "Assembly" }, compo_name: "pc demo", ranking: "97", year: "1997" },
+        ],
+        party_place: "97",
+      }),
+      296,
+    );
+    expect(meta.compo).toBe("pc demo");
+    expect(meta.ranked).toBeNull();
+    expect(meta.rank_status).toBe("disqualified");
+  });
+
+  it("maps ranking codes 98 and 99 to n/a and not shown", () => {
+    const na = simplifyProduction(
+      makeProd({ placings: [{ party: { name: "P" }, ranking: "98" }] }),
+      1,
+    );
+    expect(na.ranked).toBeNull();
+    expect(na.rank_status).toBe("n/a");
+
+    const notShown = simplifyProduction(
+      makeProd({ placings: [{ party: { name: "P" }, ranking: "99" }] }),
+      2,
+    );
+    expect(notShown.ranked).toBeNull();
+    expect(notShown.rank_status).toBe("not shown");
+  });
+
+  it("reads the ranking code from the top-level party_place fallback", () => {
+    const meta = simplifyProduction(makeProd({ party_place: "97" }), 296);
+    expect(meta.ranked).toBeNull();
+    expect(meta.rank_status).toBe("disqualified");
   });
 });
 

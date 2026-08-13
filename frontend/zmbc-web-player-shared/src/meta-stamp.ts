@@ -119,6 +119,7 @@ export function metaEntriesFromPayload(payload: Record<string, unknown>): MetaPa
   add("release_party", payload.releaseParty);
   add("compo", payload.compo);
   add("ranked", payload.ranked);
+  add("rank_status", payload.rankStatus);
   add("popularity", payload.popularity);
   return out;
 }
