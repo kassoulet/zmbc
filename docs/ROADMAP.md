@@ -166,7 +166,8 @@ is unchanged (historical record).
 
 ## §A — Active in-repo work
 
-**Status:** 6 active open + 1 deferred
+**Status:** 7 active open (, , , , , ,
+) + 1 deferred
 post-1.0. shipped 2026-07-31; closed
 2026-07-31 (commit `4805dbd`); shipped 2026-08-04; shipped
 2026-08-06; shipped 2026-08-09; shipped 2026-08-11.
@@ -1255,6 +1256,42 @@ faster (307 → 29–33 ms, PERF.md §7).
 `pal8_aware_gop_bounds` grid-restart semantics, PERF.md §7 hybrid table);
 `write_zmbc_reencode` (raw frames in memory);
 `frontend/zmbc-web-platform/tests/backward-scrub-latency.spec.ts`.
+
+### Alternate browse page — Netflix/kiosk UX experiment
+
+**Status:** [ ] open — Priority: Low (experiment)
+
+**Goal:** prototype a second browse view alongside the card grid — a
+Netflix-style kiosk UX (full-bleed hero rows, auto-advancing carousels,
+large covers, remote/keyboard-friendly) — and compare it against the paged
+grid (2026-08-13) on discoverability AND memory at catalog scale, so the
+shipped browse view is a measured choice, not a default.
+
+**Experiment design:**
+1. **Route/entry:** a second route (`#/kiosk`) reusing the same manifest +
+   filter/URL-state machinery as the grid, so the two views share one
+   source of truth and filter links from the watch page keep working
+   (page/filter params stay interchangeable).
+2. **Layout:** a featured hero row (largest card, auto-advance on idle,
+   pause on hover/focus) with grouped rows (platform / group / type /
+   owner) below; arrow-key navigation between rows and items;
+   fullscreen-friendly for kiosk displays.
+3. **Memory:** rows materialise only the visible window — reuse the
+   paged-card + server-thumbgrid patterns so decoded thumbgrids stay
+   bounded; re-run `stress-catalog.py --measure` against `#/kiosk` and
+   compare DOM nodes / renderer RSS with the grid's flat ~2.45k nodes /
+   ~720 MB (250 → 1,000 entries).
+4. **Test:** both views render from the same manifest, watch navigation and
+   filter links work identically, and the stress sweep covers the kiosk
+   route.
+5. **Exit criteria:** if the kiosk UX does not beat the grid on
+   discoverability or memory after the sweep, record the measurements and
+   keep the grid as the shipped browse view.
+
+**Cross-references:** the 2026-08-13 paged-grid landing (`BROWSE_PAGE_SIZE`
+96, `#/browse?page=N&q=…&platform=…&type=…&group=…` URL state, docs/MEMORY.md
+"Catalog Scale Stress Test"); `scripts/dev/stress-catalog.py --measure`;
+`frontend/zmbc-web-platform/src/browse.ts`.
 
 ---
 

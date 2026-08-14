@@ -102,9 +102,15 @@ beforeEach(() => {
   // test (e.g. the multi-platform suite) cannot leak into the next test's
   // restore + applyFilters pass.
   resetBrowsePreferences();
+  // Cards fire a best-effort `.meta.json` sidecar fetch to upgrade their
+  // title from the real metadata (upgradeCardTitle). Stub fetch so unit
+  // tests never touch the network; per-describe suites (thumbgrid, title
+  // upgrade) override this stub with their own mock.
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false }));
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   document.body.innerHTML = "";
 });
 
@@ -115,7 +121,6 @@ describe("renderBrowse DOM structure", () => {
     const c = makeContainer();
     renderBrowse(c);
     expect(c.querySelector("h1")?.textContent).toContain("lowres");
-    expect(c.querySelector("h1")?.textContent).toContain(".stream");
     expect(c.querySelector(".browse-nav")?.textContent).toContain("Player");
     expect(c.querySelector(".browse-nav")?.textContent).toContain("Encode");
     expect(c.querySelector("#grid")).not.toBeNull();
@@ -490,6 +495,128 @@ describe("multi-group support", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════
+describe("party and year filtering", () => {
+  it("lists every release party and release year in their filter menus", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "A", releaseParty: "The Gathering", releaseDate: "1997-03-15" },
+        { url: "b.zmbc", title: "B", releaseParty: "Assembly", releaseDate: "2001" },
+        { url: "c.zmbc", title: "C" }, // no release context — must not appear
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const partyMenu = c.querySelector("#filter-party-menu");
+    const partyLabels = [...partyMenu!.querySelectorAll(".filter-option span")].map((s) => s.textContent);
+    expect(partyLabels).toEqual(expect.arrayContaining(["The Gathering", "Assembly"]));
+    expect(partyLabels).not.toContain("C");
+    const yearMenu = c.querySelector("#filter-year-menu");
+    const yearLabels = [...yearMenu!.querySelectorAll(".filter-option span")].map((s) => s.textContent);
+    expect(yearLabels).toEqual(expect.arrayContaining(["1997", "2001"]));
+  });
+
+  it("keeps only cards whose release party matches the filter", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "Party Prod", releaseParty: "The Gathering" },
+        { url: "b.zmbc", title: "Other Party", releaseParty: "Assembly" },
+        { url: "c.zmbc", title: "No Party" },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const gathering = [...c.querySelectorAll("#filter-party-menu .filter-option")].find(
+      (l) => l.querySelector("span")?.textContent === "The Gathering",
+    );
+    (gathering!.querySelector(".filter-check") as HTMLInputElement).click();
+    await flush();
+    const cards = [...c.querySelectorAll(".card")];
+    const visibleTitles = cards
+      .filter((card) => !card.classList.contains("filter-hidden"))
+      .map((card) => card.querySelector(".card-title")?.textContent);
+    expect(visibleTitles).toEqual(["Party Prod"]);
+  });
+
+  it("keeps only cards whose release year matches the filter (extracted from date)", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "Nineties", releaseDate: "1997-03-15" },
+        { url: "b.zmbc", title: "Bare Year", releaseDate: "1997" },
+        { url: "c.zmbc", title: "Newer", releaseDate: "2001-08-20" },
+        { url: "d.zmbc", title: "Dated" },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush();
+    const y1997 = [...c.querySelectorAll("#filter-year-menu .filter-option")].find(
+      (l) => l.querySelector("span")?.textContent === "1997",
+    );
+    (y1997!.querySelector(".filter-check") as HTMLInputElement).click();
+    await flush();
+    const cards = [...c.querySelectorAll(".card")];
+    const visibleTitles = cards
+      .filter((card) => !card.classList.contains("filter-hidden"))
+      .map((card) => card.querySelector(".card-title")?.textContent);
+    expect(visibleTitles).toEqual(["Nineties", "Bare Year"]);
+  });
+
+  it("renders party/year chips and removes them from the dropdown state", async () => {
+    // updateActiveChips defers the chip DOM build to a requestAnimationFrame
+    // callback — jsdom never fires rAF, so run it synchronously for this test.
+    const origRaf = window.requestAnimationFrame.bind(window);
+    // Chip removal looks up the matching checkbox via CSS.escape, which
+    // jsdom doesn't implement — polyfill it as an identity (safe for the
+    // plain values used here).
+    const cssObj = (globalThis as any).CSS;
+    if (!cssObj || typeof cssObj.escape !== "function") {
+      (globalThis as any).CSS = { ...(cssObj || {}), escape: (s: string) => s };
+    }
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    }) as typeof window.requestAnimationFrame;
+    try {
+      loadManifest.mockResolvedValue({
+        version: 1,
+        entries: [
+          { url: "a.zmbc", title: "A", releaseParty: "The Gathering", releaseDate: "1997-03-15" },
+          { url: "b.zmbc", title: "B", releaseParty: "Assembly", releaseDate: "2001" },
+        ],
+      });
+      const c = makeContainer();
+      renderBrowse(c);
+      await flush();
+      const gathering = [...c.querySelectorAll("#filter-party-menu .filter-option")].find(
+        (l) => l.querySelector("span")?.textContent === "The Gathering",
+      );
+      (gathering!.querySelector(".filter-check") as HTMLInputElement).click();
+      await flush();
+      // Party chip appears; removing it restores the "All" radio.
+      const chip = c.querySelector(".filter-chip[data-category=\"party\"]") as HTMLElement;
+      expect(chip).not.toBeNull();
+      (chip.querySelector(".filter-chip-remove") as HTMLButtonElement).click();
+      await flush();
+      const menu = c.querySelector("#filter-party-menu");
+      const allRadio = menu!.querySelector('input[type="radio"]') as HTMLInputElement;
+      expect(allRadio.checked).toBe(true);
+      const cards = [...c.querySelectorAll(".card")];
+      const visibleTitles = cards
+        .filter((card) => !card.classList.contains("filter-hidden"))
+        .map((card) => card.querySelector(".card-title")?.textContent);
+      expect(visibleTitles).toEqual(["A", "B"]);
+    } finally {
+      window.requestAnimationFrame = origRaf;
+    }
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════
 describe("thumbgrid card display", () => {
   // Fixed 8-col grid: 10 GOPs of 100 frames each (1000 total) — the cell
   // count equals the manifest `gopCount`; no layout.json sidecar exists.
@@ -617,6 +744,69 @@ describe("thumbgrid card display", () => {
     );
     const thumb = c.querySelector(".card-thumb.thumbgrid") as HTMLElement;
     expect(thumb.style.backgroundSize).toBe("");
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════
+describe("card title upgrade from the .meta.json sidecar", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    fetchMock = vi.fn(async (url: string) => {
+      if (url.includes(".meta.json")) {
+        return { ok: true, json: async () => ({ title: "The Real Title" }) };
+      }
+      return { ok: false };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // Distinct video URLs per test — the sidecar fetch is memoized per URL.
+  async function renderCard(url: string, title: string) {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [{ url, title }],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    // The upgrade chain (fetch → json → DOM write) spans several microtask
+    // ticks on top of the render flow — flush generously.
+    await flush(20);
+    return c;
+  }
+
+  // Distinct URLs from the thumbgrid suite — the sidecar fetch is memoized
+  // per URL at module level, so reusing one there would serve its cached
+  // null and defeat the title upgrade.
+  it("replaces a filename-derived manifest title with the real sidecar title", async () => {
+    const c = await renderCard("https://x.com/t1.zmbc", "My_File_Name");
+    expect(c.querySelector(".card-title")?.textContent).toBe("The Real Title");
+  });
+
+  it("keeps the manifest title when the sidecar is missing", async () => {
+    fetchMock.mockImplementation(async () => ({ ok: false }));
+    const c = await renderCard("https://x.com/t2.zmbc", "Kept Title");
+    expect(c.querySelector(".card-title")?.textContent).toBe("Kept Title");
+  });
+
+  it("keeps the manifest title when it already matches the sidecar", async () => {
+    const c = await renderCard("https://x.com/t3.zmbc", "The Real Title");
+    expect(c.querySelector(".card-title")?.textContent).toBe("The Real Title");
+  });
+
+  it("ignores a blank sidecar title", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes(".meta.json")) {
+        return { ok: true, json: async () => ({ title: "   " }) };
+      }
+      return { ok: false };
+    });
+    const c = await renderCard("https://x.com/t4.zmbc", "Blank Sidecar");
+    expect(c.querySelector(".card-title")?.textContent).toBe("Blank Sidecar");
   });
 });
 
@@ -953,5 +1143,70 @@ describe("browse pagination", () => {
     await flush(4);
     const titles = [...c.querySelectorAll(".card-title")].map((el) => el.textContent);
     expect(titles).toEqual(["Mine"]);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════
+describe("URL/pref-driven filters restore dropdown UI state", () => {
+  it("checks the party/year boxes and unchecks \"All\" for URL-provided filters", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "A", releaseParty: "The Gathering", releaseDate: "1997-03-15" },
+        { url: "b.zmbc", title: "B", releaseParty: "Assembly", releaseDate: "2001" },
+      ],
+    });
+    const c = makeContainer();
+    renderBrowse(c, { filters: { parties: ["The Gathering"], years: ["1997"] } });
+    await flush(4);
+
+    // The active party is checked, the inactive one is not.
+    const partyCb = c.querySelector('#filter-party-menu input[value="The Gathering"]') as HTMLInputElement;
+    expect(partyCb.checked).toBe(true);
+    const assemblyCb = c.querySelector('#filter-party-menu input[value="Assembly"]') as HTMLInputElement;
+    expect(assemblyCb.checked).toBe(false);
+    // "All" radio is unchecked while a specific filter is active.
+    const partyAll = c.querySelector('#filter-party-menu input[type="radio"]') as HTMLInputElement;
+    expect(partyAll.checked).toBe(false);
+
+    // Same for the year menu.
+    const y1997 = c.querySelector('#filter-year-menu input[value="1997"]') as HTMLInputElement;
+    expect(y1997.checked).toBe(true);
+    const y2001 = c.querySelector('#filter-year-menu input[value="2001"]') as HTMLInputElement;
+    expect(y2001.checked).toBe(false);
+
+    // Both URL filters (party + year) combined leave exactly the one card
+    // matching both — filtering itself is covered elsewhere; the point of
+    // this test is that the dropdown UI state mirrors the URL.
+    const cards = [...c.querySelectorAll(".card")];
+    expect(cards).toHaveLength(1);
+  });
+
+  it("checks boxes for restored saved preferences as well", async () => {
+    loadManifest.mockResolvedValue({
+      version: 1,
+      entries: [
+        { url: "a.zmbc", title: "A", releaseParty: "The Gathering" },
+        { url: "b.zmbc", title: "B", releaseParty: "Assembly" },
+      ],
+    });
+    // Persist a party preference, then render without URL filters — the
+    // dropdown must reflect the restored preference (populateMenu reads the
+    // effective _filterState, which is seeded from getBrowsePreferences).
+    const { saveBrowsePreferences } = await import("zmbc-web-player-shared/user-preferences");
+    saveBrowsePreferences({
+      query: "",
+      platforms: [],
+      types: [],
+      groups: [],
+      owners: [],
+      parties: ["Assembly"],
+      years: [],
+    });
+    const c = makeContainer();
+    renderBrowse(c);
+    await flush(4);
+    const assemblyCb = c.querySelector('#filter-party-menu input[value="Assembly"]') as HTMLInputElement;
+    expect(assemblyCb.checked).toBe(true);
   });
 });

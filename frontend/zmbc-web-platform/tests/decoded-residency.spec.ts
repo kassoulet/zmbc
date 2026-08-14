@@ -75,21 +75,17 @@ test.describe("decoded residency", () => {
     await page.goto("/#/watch?url=/media/astral_blur_004.zmbc");
 
     await page.waitForLoadState("networkidle");
-    await expect(page.locator("#status")).not.toContainText("Loading", {
+    // The status bar is gone (replaced by an on-error popup); the watch
+    // container's `data-state` is the readiness signal instead.
+    await expect(page.locator("#app.watch")).toHaveAttribute("data-state", "streaming", {
       timeout: 60_000,
-    });
-    await expect(page.locator("#status")).not.toContainText("Error", {
-      timeout: 10_000,
-    });
-    await expect(page.locator("#status")).toContainText("Streaming", {
-      timeout: 10_000,
     });
 
     // Start playback first (no overlay up, so nothing covers the transport),
     // then open the F1 overlay — its "Decoded buf." row re-renders every
     // rendered frame, giving a live window-residency readout while playing.
     await page.locator("#play").click();
-    await page.locator("#btn-info").click();
+    await page.keyboard.press("F1");
 
     const row = page
       .locator(".details-row", { hasText: "Decoded buf." })

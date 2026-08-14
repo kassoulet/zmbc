@@ -136,8 +136,8 @@ function destroySimplePlayer(): void {
 }
 
 /** Render the browse grid, honouring the URL state (#/browse?page=N&q=…
- *  &platform=…&type=…&group=…, also accepted on #/). The grid clamps the
- *  page and validates the filter values. */
+ *  &platform=…&type=…&group=…&owner=…&party=…&year=…, also accepted on
+ *  #/). The grid clamps the page and validates the filter values. */
 function renderBrowseRoute(query: URLSearchParams): void {
   const raw = query.get("page");
   const parsed = raw === null ? NaN : parseInt(raw, 10);
@@ -153,6 +153,10 @@ function renderBrowseRoute(query: URLSearchParams): void {
   if (groups.length > 0) filters.groups = groups;
   const owners = query.getAll("owner").filter((s) => s.length > 0);
   if (owners.length > 0) filters.owners = owners;
+  const parties = query.getAll("party").filter((s) => s.length > 0);
+  if (parties.length > 0) filters.parties = parties;
+  const years = query.getAll("year").filter((s) => s.length > 0);
+  if (years.length > 0) filters.years = years;
 
   root.classList.add("browse");
   renderBrowse(root, {
@@ -422,6 +426,19 @@ function renderSettingsPopup(): void {
 
     colourSection.appendChild(swatchRow);
     content.appendChild(colourSection);
+
+    // ── About link ──────────────────────────────────────────────────
+    const aboutSection = document.createElement("div");
+    aboutSection.className = "settings-popup-section";
+
+    const aboutLink = document.createElement("a");
+    aboutLink.className = "settings-popup-about";
+    aboutLink.href = "#/about";
+    aboutLink.textContent = "ℹ️ About lowres";
+    aboutLink.addEventListener("click", closePopup);
+
+    aboutSection.appendChild(aboutLink);
+    content.appendChild(aboutSection);
 
     popup.appendChild(content);
     document.body.appendChild(popup);

@@ -3,8 +3,8 @@
  *
  * Draws from `manifest.json` entries served by the CMS.
  *
- * Features: text search, category filters (platform, type, group),
- * active filter chips, result count.
+ * Features: text search, category filters (platform, type, group, owner,
+ * party, year), active filter chips, result count.
  */
 
 import { navigate } from "./router";
@@ -259,10 +259,34 @@ async function setupThumbgridCard(
   card.addEventListener("mouseleave", onLeave);
 }
 
-/** Memoize parsed thumbnail selections per .meta.json URL (many cards share
- *  the same video). Store the promise so concurrent cards dedupe to one
- *  fetch. */
-const _thumbnailSelectionCache = new Map<string, Promise<{ gop?: number; frame?: number } | null>>();
+/** Memoize parsed `.meta.json` sidecars per URL — many cards share the same
+ *  video, and concurrent cards dedupe to one fetch. Store the promise so the
+ *  title upgrade and the thumbnail selection share a single request. */
+const _sidecarMetaCache = new Map<string, Promise<Record<string, unknown> | null>>();
+
+/** Best-effort fetch of the `.meta.json` sidecar for an entry (parsed as
+ *  JSON). Returns null when absent/unavailable. */
+async function loadSidecarMeta(
+  entry: ManifestEntry,
+): Promise<Record<string, unknown> | null> {
+  const metaUrl = entry.url.replace(/\.zmbc(?:\?.*)?$/, ".meta.json");
+  if (metaUrl === entry.url) return null;
+  let cached = _sidecarMetaCache.get(metaUrl);
+  if (!cached) {
+    cached = (async () => {
+      try {
+        const resp = await fetch(metaUrl, { signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR) });
+        traceFetch({ kind: "meta", url: metaUrl, status: resp.status });
+        if (!resp.ok) return null;
+        return (await resp.json()) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    })();
+    _sidecarMetaCache.set(metaUrl, cached);
+  }
+  return cached;
+}
 
 /** Best-effort fetch of `.meta.json` thumbnail selection: `thumbnail_gop`
  *  (a GOP — preferred; mapped to its sampled thumbgrid cell via
@@ -271,42 +295,18 @@ const _thumbnailSelectionCache = new Map<string, Promise<{ gop?: number; frame?:
 async function loadThumbnailSelection(
   entry: ManifestEntry,
 ): Promise<{ gop?: number; frame?: number } | null> {
-  const metaUrl = entry.url.replace(/\.zmbc(?:\?.*)?$/, ".meta.json");
-  if (metaUrl === entry.url) return null;
-  let cached = _thumbnailSelectionCache.get(metaUrl);
-  if (!cached) {
-    cached = (async () => {
-      try {
-        const resp = await fetch(metaUrl, { signal: AbortSignal.timeout(TIMEOUT_META_SIDECAR) });
-        traceFetch({ kind: "meta", url: metaUrl, status: resp.status });
-        if (!resp.ok) return null;
-        const meta = (await resp.json()) as {
-          thumbnail_gop?: unknown;
-          thumbnail_keyframe?: unknown;
-        };
-        const out: { gop?: number; frame?: number } = {};
-        if (
-          typeof meta.thumbnail_gop === "number" &&
-          Number.isFinite(meta.thumbnail_gop) &&
-          meta.thumbnail_gop >= 0
-        ) {
-          out.gop = Math.floor(meta.thumbnail_gop);
-        }
-        if (
-          typeof meta.thumbnail_keyframe === "number" &&
-          Number.isFinite(meta.thumbnail_keyframe) &&
-          meta.thumbnail_keyframe >= 0
-        ) {
-          out.frame = Math.floor(meta.thumbnail_keyframe);
-        }
-        return out.gop !== undefined || out.frame !== undefined ? out : null;
-      } catch {
-        return null;
-      }
-    })();
-    _thumbnailSelectionCache.set(metaUrl, cached);
+  const meta = await loadSidecarMeta(entry);
+  if (!meta) return null;
+  const out: { gop?: number; frame?: number } = {};
+  const gop = meta.thumbnail_gop;
+  if (typeof gop === "number" && Number.isFinite(gop) && gop >= 0) {
+    out.gop = Math.floor(gop);
   }
-  return cached;
+  const frame = meta.thumbnail_keyframe;
+  if (typeof frame === "number" && Number.isFinite(frame) && frame >= 0) {
+    out.frame = Math.floor(frame);
+  }
+  return out.gop !== undefined || out.frame !== undefined ? out : null;
 }
 
 // ── Filter state ───────────────────────────────────────────────────────
@@ -317,18 +317,31 @@ interface FilterState {
   types: string[];
   groups: string[];
   owners: string[];
+  parties: string[];
+  years: string[];
 }
 
-let _filterState: FilterState = { query: "", platforms: [], types: [], groups: [], owners: [] };
+let _filterState: FilterState = {
+  query: "",
+  platforms: [],
+  types: [],
+  groups: [],
+  owners: [],
+  parties: [],
+  years: [],
+};
 
 /** Filter-state overrides carried in the browse URL (#/browse?q=…&platform=…
- *  &type=…&group=…&owner=…). Absent fields keep the saved preferences. */
+ *  &type=…&group=…&owner=…&party=…&year=…). Absent fields keep the saved
+ *  preferences. */
 export interface BrowseUrlFilters {
   query?: string;
   platforms?: string[];
   types?: string[];
   groups?: string[];
   owners?: string[];
+  parties?: string[];
+  years?: string[];
 }
 
 // ── Paging state ────────────────────────────────────────────────────────
@@ -381,10 +394,13 @@ export function renderBrowse(
     types: savedPrefs.types ?? [],
     groups: savedPrefs.groups ?? [],
     owners: savedPrefs.owners ?? [],
+    parties: savedPrefs.parties ?? [],
+    years: savedPrefs.years ?? [],
   };
 
-  // URL-provided filters (#/browse?q=…&platform=…&group=…&owner=…) override
-  // the saved preferences — a shared link must show exactly its state.
+  // URL-provided filters (#/browse?q=…&platform=…&group=…&owner=…&party=…
+  // &year=…) override the saved preferences — a shared link must show
+  // exactly its state.
   const urlFilters = opts?.filters;
   if (urlFilters) {
     if (urlFilters.query !== undefined) _filterState.query = urlFilters.query;
@@ -392,6 +408,8 @@ export function renderBrowse(
     if (urlFilters.types !== undefined) _filterState.types = urlFilters.types;
     if (urlFilters.groups !== undefined) _filterState.groups = urlFilters.groups;
     if (urlFilters.owners !== undefined) _filterState.owners = urlFilters.owners;
+    if (urlFilters.parties !== undefined) _filterState.parties = urlFilters.parties;
+    if (urlFilters.years !== undefined) _filterState.years = urlFilters.years;
   }
 
   // Stash the cleanup function so the router can call it when
@@ -423,14 +441,13 @@ export function renderBrowse(
         <div class="browse-header-top">
           <h1>
             <span class="logo-3d">lowres</span>
-            <span class="logo-sub">.stream</span>
           </h1>
           <nav class="browse-nav">
             <a href="#/player" class="nav-link">▶ Player</a>
             <a href="#/encode" class="nav-link">⚡ Encode</a>
             ${isStudioEnabled() ? `<a href="#/studio" class="nav-link">✏️ Studio</a>` : ""}
             ${isUploadEnabled() ? `<a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>` : ""}
-            <a href="#/about" class="nav-link">ℹ️ About</a>
+            <a href="#/about" class="nav-link">ℹ️ About lowres</a>
           </nav>
         </div>
         <p class="tagline">Pixel-perfect demoscene captures</p>
@@ -484,6 +501,24 @@ export function renderBrowse(
                 All <span class="dropdown-arrow">▾</span>
               </button>
               <div class="filter-dropdown-menu" id="filter-owner-menu"></div>
+            </div>
+          </div>
+          <div class="filter-dropdown-group">
+            <label class="filter-dropdown-label">Party</label>
+            <div class="filter-dropdown" id="filter-party">
+              <button class="filter-dropdown-toggle" data-target="party" aria-label="Filter by release party">
+                All <span class="dropdown-arrow">▾</span>
+              </button>
+              <div class="filter-dropdown-menu" id="filter-party-menu"></div>
+            </div>
+          </div>
+          <div class="filter-dropdown-group">
+            <label class="filter-dropdown-label">Year</label>
+            <div class="filter-dropdown" id="filter-year">
+              <button class="filter-dropdown-toggle" data-target="year" aria-label="Filter by release year">
+                All <span class="dropdown-arrow">▾</span>
+              </button>
+              <div class="filter-dropdown-menu" id="filter-year-menu"></div>
             </div>
           </div>
         </div>
@@ -693,12 +728,17 @@ function buildFilterOptions(entries: ManifestEntry[]): void {
   const types = new Set<string>();
   const groups = new Set<string>();
   const owners = new Set<string>();
+  const parties = new Set<string>();
+  const years = new Set<string>();
 
   for (const e of entries) {
     for (const p of entryPlatforms(e)) platforms.add(p);
     if (e.type) types.add(e.type);
     for (const g of entryGroups(e)) groups.add(g);
     if (e.owner && e.owner.trim()) owners.add(e.owner.trim());
+    if (e.releaseParty && e.releaseParty.trim()) parties.add(e.releaseParty.trim());
+    const year = entryYear(e);
+    if (year) years.add(year);
   }
 
   const sorted = (set: Set<string>) => Array.from(set).sort((a, b) => a.localeCompare(b));
@@ -707,11 +747,30 @@ function buildFilterOptions(entries: ManifestEntry[]): void {
   populateMenu("filter-type-menu", sorted(types), "types");
   populateMenu("filter-group-menu", sorted(groups), "groups");
   populateMenu("filter-owner-menu", sorted(owners), "owners");
+  populateMenu("filter-party-menu", sorted(parties), "parties");
+  populateMenu("filter-year-menu", sorted(years), "years");
+}
+
+/** Pull the 4-digit release year from an entry's release date
+ *  ("1997-03-15" → "1997"); null when absent/unparseable. The separator
+ *  anchor keeps day-first strings from yielding a bogus year. */
+function entryYear(entry: ManifestEntry): string | null {
+  const value = entry.releaseDate;
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const match = String(value).match(/^\s*(\d{4})(?:[-/. ]|$)/);
+  return match ? match[1] : null;
 }
 
 function populateMenu(menuId: string, items: string[], stateKey: keyof FilterState): void {
   const menu = document.getElementById(menuId);
   if (!menu) return;
+
+  // The menus are (re)built on every renderBrowse, AFTER URL/pref filters
+  // have been folded into _filterState — reflect that effective state so a
+  // link like #/browse?party=The+Gathering (or a restored preference) shows
+  // its checkboxes checked instead of a misleading "All" (previously the
+  // dropdown always rendered blank, so URL-driven filters looked dead).
+  const active = _filterState[stateKey] as string[];
 
   const allLabel = document.createElement("label");
   allLabel.className = "filter-option";
@@ -719,7 +778,7 @@ function populateMenu(menuId: string, items: string[], stateKey: keyof FilterSta
   allRadio.type = "radio";
   allRadio.name = menuId;
   allRadio.value = "";
-  allRadio.checked = true;
+  allRadio.checked = active.length === 0;
   allRadio.className = "filter-radio";
   allRadio.addEventListener("change", () => {
     (_filterState as any)[stateKey] = [];
@@ -737,6 +796,7 @@ function populateMenu(menuId: string, items: string[], stateKey: keyof FilterSta
     label.className = "filter-option";
     label.innerHTML = `<input type="checkbox" value="${escapeHtml(item)}" class="filter-check" /> <span>${escapeHtml(item)}</span>`;
     const cb = label.querySelector(".filter-check") as HTMLInputElement;
+    cb.checked = active.includes(item);
     cb.addEventListener("change", () => {
       const arr = (_filterState as any)[stateKey] as string[];
       if (cb.checked) {
@@ -825,6 +885,8 @@ function applyFilters(grid: HTMLElement): void {
     types: _filterState.types,
     groups: _filterState.groups,
     owners: _filterState.owners,
+    parties: _filterState.parties,
+    years: _filterState.years,
   });
 
   const query = _filterState.query.toLowerCase();
@@ -832,6 +894,8 @@ function applyFilters(grid: HTMLElement): void {
   const types = _filterState.types;
   const groups = _filterState.groups;
   const owners = _filterState.owners;
+  const parties = _filterState.parties;
+  const years = _filterState.years;
 
   // Filtering happens on the DATA (no cards built yet) — only the current
   // page of matches is materialised as DOM by renderPage().
@@ -877,6 +941,18 @@ function applyFilters(grid: HTMLElement): void {
     // Owner filter — the uploader/owner display name.
     if (visible && owners.length > 0) {
       visible = owners.some((o) => o.toLowerCase() === owner);
+    }
+
+    // Party filter — the release party the production first showed at.
+    if (visible && parties.length > 0) {
+      const party = (entry.releaseParty || "").trim().toLowerCase();
+      visible = party !== "" && parties.some((p) => p.toLowerCase() === party);
+    }
+
+    // Year filter — the 4-digit release year of the production.
+    if (visible && years.length > 0) {
+      const year = entryYear(entry);
+      visible = year !== null && years.includes(year);
     }
 
     // Visibility — the browse page lists public entries only (entries
@@ -932,6 +1008,8 @@ function browseParams(): URLSearchParams {
   for (const type of _filterState.types) p.append("type", type);
   for (const group of _filterState.groups) p.append("group", group);
   for (const owner of _filterState.owners) p.append("owner", owner);
+  for (const party of _filterState.parties) p.append("party", party);
+  for (const year of _filterState.years) p.append("year", year);
   return p;
 }
 
@@ -1039,6 +1117,18 @@ function updateCount(total: number, match: number): void {
 
 let _chipDirty = true;
 
+/** Map a chip's singular category (the menu id suffix, e.g. "platform") to
+ *  its plural `_filterState` key. Most are `${category}s`, but "party" is
+ *  "parties" — derive it here instead of string-concatenating. */
+const CHIP_STATE_KEY: Record<string, keyof FilterState> = {
+  platform: "platforms",
+  type: "types",
+  group: "groups",
+  owner: "owners",
+  party: "parties",
+  year: "years",
+};
+
 function updateActiveChips(): void {
   if (!_chipDirty) return;
   requestAnimationFrame(() => {
@@ -1057,6 +1147,8 @@ function renderChips(): void {
   for (const t of _filterState.types) chips.push({ label: t, category: "type", value: t });
   for (const g of _filterState.groups) chips.push({ label: g, category: "group", value: g });
   for (const o of _filterState.owners) chips.push({ label: o, category: "owner", value: o });
+  for (const party of _filterState.parties) chips.push({ label: party, category: "party", value: party });
+  for (const year of _filterState.years) chips.push({ label: year, category: "year", value: year });
 
   if (chips.length === 0) {
     el.innerHTML = "";
@@ -1084,7 +1176,7 @@ function renderChips(): void {
       // them made `arr` undefined here and every platform/type/group chip
       // removal threw TypeError — dead code until the _chipDirty fix made
       // those chips renderable (surfaced by the finding-6 e2e test).
-      const stateKey = `${category}s` as keyof FilterState;
+      const stateKey = CHIP_STATE_KEY[category] ?? (`${category}s` as keyof FilterState);
       const arr = _filterState[stateKey] as unknown as string[];
       const idx = arr.indexOf(value);
       if (idx !== -1) arr.splice(idx, 1);
@@ -1121,6 +1213,8 @@ function renderChips(): void {
       _filterState.types = [];
       _filterState.groups = [];
       _filterState.owners = [];
+      _filterState.parties = [];
+      _filterState.years = [];
 
       // Uncheck all checkboxes, re-check all radios.
       document.querySelectorAll(".filter-dropdown-menu").forEach((menu) => {
@@ -1187,6 +1281,11 @@ function makeManifestCard(entry: ManifestEntry): HTMLElement {
     setupThumbgridCard(card, imgEl, entry.thumbnail, entry);
   }
 
+  // Real titles live in the `.meta.json` sidecar (the relay-written
+  // manifest keeps a filename-derived one until the metadata merge). Upgrade
+  // the card title when they differ — the same source the watch page prefers.
+  upgradeCardTitle(card, entry);
+
   const open = () => navigate(`/watch?id=${encodeURIComponent(entryId(entry))}`);
   bindCardClick(card, open);
   return card;
@@ -1244,6 +1343,24 @@ function bindCardClick(card: HTMLElement, handler: () => void): void {
       handler();
     }
   });
+}
+
+/** Best-effort: swap the card's manifest title for the real one from the
+ *  `.meta.json` sidecar when they differ. Relay-written manifests keep a
+ *  filename-derived title until the sidecar metadata is merged into the
+ *  entry; the watch page already prefers the sidecar title — the cards
+ *  should too. Fire-and-forget; the fetch is memoized per URL. */
+async function upgradeCardTitle(card: HTMLElement, entry: ManifestEntry): Promise<void> {
+  const meta = await loadSidecarMeta(entry);
+  if (!meta) return;
+  const real = meta.title;
+  if (typeof real !== "string" || !real.trim()) return;
+  const trimmed = real.trim();
+  if (trimmed === entry.title) return;
+  const titleEl = card.querySelector<HTMLElement>(".card-title");
+  if (!titleEl) return;
+  titleEl.textContent = trimmed;
+  titleEl.title = trimmed;
 }
 
 // ── Metadata enhancement ───────────────────────────────────────────────
@@ -1344,14 +1461,13 @@ function renderOfflinePage(container: HTMLElement): void {
         <div class="browse-header-top">
           <h1>
             <span class="logo-3d">lowres</span>
-            <span class="logo-sub">.stream</span>
           </h1>
           <nav class="browse-nav">
             <a href="#/player" class="nav-link">▶ Player</a>
             <a href="#/encode" class="nav-link">⚡ Encode</a>
             ${isStudioEnabled() ? `<a href="#/studio" class="nav-link">✏️ Studio</a>` : ""}
             ${isUploadEnabled() ? `<a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>` : ""}
-            <a href="#/about" class="nav-link">ℹ️ About</a>
+            <a href="#/about" class="nav-link">ℹ️ About lowres</a>
           </nav>
         </div>
       </header>

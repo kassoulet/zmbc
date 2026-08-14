@@ -87,19 +87,17 @@ async function serveZmbcWithRangeSupport(
 
 /** Seek the player to a specific frame via the scrubber.
  *
- *  The frame counter element has different IDs on different pages:
- *    - Player page: `#frame-info`
- *    - Watch page:  `#info`
- *  Instead of coupling to a selector, we match by visible text content
- *  which works on both pages since both display `"Frame X / Y"`.
+ *  The frame counter element differs per page:
+ *    - Player page: `#frame-info` still shows "Frame X / Y" text.
+ *    - Watch page:  `#info` shows time (M:SS) and carries the exact
+ *      position in `data-frame`.
+ *  Detect which page we're on and assert accordingly.
  */
 async function seekToFrame(
   page: import("@playwright/test").Page,
   frame: number,
   totalFrames: number,
 ): Promise<void> {
-  const expectedText = `Frame ${frame + 1} / ${totalFrames}`;
-
   await page.evaluate((f) => {
     const s = document.getElementById("scrubber") as HTMLInputElement | null;
     if (!s) throw new Error("scrubber not found");
@@ -107,10 +105,19 @@ async function seekToFrame(
     s.dispatchEvent(new Event("input", { bubbles: true }));
   }, frame);
 
-  // Match by visible text — works for both #frame-info (player) and #info (watch)
-  await expect(page.getByText(expectedText).first()).toBeVisible({
-    timeout: 15_000,
-  });
+  // The watch page's `#info` shows time, not frames — assert the exact
+  // position via `data-frame`.
+  const isWatch = (await page.locator("#info").count()) > 0;
+  if (isWatch) {
+    await expect(page.locator(`#info[data-frame="${frame}"]`)).toBeVisible({
+      timeout: 15_000,
+    });
+  } else {
+    const expectedText = `Frame ${frame + 1} / ${totalFrames}`;
+    await expect(page.getByText(expectedText).first()).toBeVisible({
+      timeout: 15_000,
+    });
+  }
   // Allow a brief settling period after seek + decode.
   await page.waitForTimeout(1000);
 }
@@ -207,15 +214,11 @@ test.describe("multi-resolution viewport", () => {
     await page.goto("/#/watch?url=/fixtures/multi_res_2gops.zmbc");
     await page.waitForLoadState("networkidle");
 
-    // Wait for the video to finish loading.
-    await expect(page.locator("#status")).not.toContainText("Loading", {
+    // Wait for the video to finish loading. The status bar is gone
+    // (replaced by an on-error popup) — the watch container's `data-state`
+    // is the readiness signal instead.
+    await expect(page.locator("#app.watch")).toHaveAttribute("data-state", "streaming", {
       timeout: 20_000,
-    });
-    await expect(page.locator("#status")).not.toContainText("Error", {
-      timeout: 10_000,
-    });
-    await expect(page.locator("#status")).toContainText("Streaming", {
-      timeout: 5_000,
     });
     await expect(page.locator("#info")).toBeVisible({
       timeout: 10_000,

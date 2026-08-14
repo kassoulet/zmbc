@@ -372,12 +372,10 @@ test.describe("watch page memory", () => {
     await page.goto(`/#/watch?url=/fixtures/${fixtureName}`);
     await page.waitForLoadState("networkidle");
 
-    // Wait for video to finish loading — status goes from "Loading…" to
-    // "Streaming (range-request)" when the streaming decoder path is used.
-    await expect(page.locator("#status")).not.toContainText("Loading", { timeout: 20_000 });
-    await expect(page.locator("#status")).not.toContainText("Error", { timeout: 10_000 });
-    // Verify the streaming decoder path was actually used (range-request mode).
-    await expect(page.locator("#status")).toContainText("Streaming", { timeout: 5_000 });
+    // Wait for video to finish loading — the status bar is gone (replaced
+    // by an on-error popup), so the watch container's `data-state` is the
+    // readiness signal ("streaming" when the range-request path is used).
+    await expect(page.locator("#app.watch")).toHaveAttribute("data-state", "streaming", { timeout: 20_000 });
     // Wait for frame info to appear (rendered after init + showFrame(0)).
     await expect(page.locator("#info")).toBeVisible({ timeout: 10_000 });
     await page.waitForTimeout(3000);
@@ -450,9 +448,7 @@ test.describe("concurrent page memory", () => {
     await watchPage.goto("/#/watch?url=/fixtures/tiny_audio.zmbc");
     await watchPage.waitForLoadState("networkidle");
 
-    await expect(watchPage.locator("#status")).not.toContainText("Loading", { timeout: 20_000 });
-    await expect(watchPage.locator("#status")).not.toContainText("Error", { timeout: 10_000 });
-    await expect(watchPage.locator("#status")).toContainText("Streaming", { timeout: 5_000 });
+    await expect(watchPage.locator("#app.watch")).toHaveAttribute("data-state", "streaming", { timeout: 20_000 });
     await expect(watchPage.locator("#info")).toBeVisible({ timeout: 10_000 });
     await watchPage.waitForTimeout(3000);
 
@@ -586,9 +582,7 @@ test.describe("concurrent studio + watch page memory", () => {
     await watchPage.goto("/#/watch?url=/fixtures/tiny_audio.zmbc");
     await watchPage.waitForLoadState("networkidle");
 
-    await expect(watchPage.locator("#status")).not.toContainText("Loading", { timeout: 20_000 });
-    await expect(watchPage.locator("#status")).not.toContainText("Error", { timeout: 10_000 });
-    await expect(watchPage.locator("#status")).toContainText("Streaming", { timeout: 5_000 });
+    await expect(watchPage.locator("#app.watch")).toHaveAttribute("data-state", "streaming", { timeout: 20_000 });
     await expect(watchPage.locator("#info")).toBeVisible({ timeout: 10_000 });
     // Let the watch page settle after initial decode and audio setup.
     await watchPage.waitForTimeout(3000);

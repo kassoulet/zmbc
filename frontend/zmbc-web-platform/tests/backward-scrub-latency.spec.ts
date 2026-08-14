@@ -14,11 +14,13 @@
  * only the containing GOP's frames are re-decoded).
  *
  * Measurement: while PAUSED, position the scrubber at `from`, then scrub
- * backward to `to` and time the `input` event → `#info` update ("Frame N /
- * 2860"), which `showFrame` writes only after `decodeFrameAt` — the full
- * reopen + re-decode — has completed. The timing runs inside the page with
- * `performance.now()` + a rAF poll on `#info`, so the recorded figures are
- * free of the test harness's polling granularity. Two cases per fixture:
+ * backward to `to` and time the `input` event → `#info` update. `#info`
+ * shows time (M:SS) now, so the exact position is read from its
+ * `data-frame` attribute — written by `showFrame` only after
+ * `decodeFrameAt` — the full reopen + re-decode — has completed. The
+ * timing runs inside the page with `performance.now()` + a rAF poll on
+ * `#info`, so the recorded figures are free of the test harness's polling
+ * granularity. Two cases per fixture:
  *
  *   1. **Within-GOP (typical):** same GOP, ~13 frames re-decoded past the
  *      keyframe. Expect tens of ms.
@@ -157,8 +159,10 @@ async function measureBackwardScrub(
   await seekToFrame(page, from, TOTAL_FRAMES);
 
   const linesBefore = gopLines.length;
-  const expected = `Frame ${to + 1} / ${TOTAL_FRAMES}`;
+  const expected = String(to);
 
+  // `#info` shows time (M:SS), so the poll watches the exact position in
+  // `data-frame` instead of the displayed text.
   const totalMs = await page.evaluate(async ({ to, expected }) => {
     const t0 = performance.now();
     const s = document.getElementById("scrubber") as HTMLInputElement | null;
@@ -171,11 +175,11 @@ async function measureBackwardScrub(
       let done = false;
       const watchdog = setTimeout(() => {
         done = true;
-        reject(new Error(`#info never showed "${expected}" — decode hung?`));
+        reject(new Error(`#info never reached frame "${expected}" — decode hung?`));
       }, 15_000);
       const check = () => {
         if (done) return; // watchdog already rejected — stop polling
-        if (info?.textContent === expected) {
+        if (info?.dataset.frame === expected) {
           done = true;
           clearTimeout(watchdog);
           resolve(performance.now() - t0);
@@ -223,18 +227,15 @@ for (const fx of FIXTURES) {
       await page.goto(`/#/watch?url=${fx.url}`);
 
       await page.waitForLoadState("networkidle");
-      await expect(page.locator("#status")).not.toContainText("Loading", {
+      // The status bar is gone (replaced by an on-error popup); the watch
+      // container's `data-state` is the readiness signal instead.
+      await expect(page.locator("#app.watch")).toHaveAttribute("data-state", "streaming", {
         timeout: 60_000,
       });
-      await expect(page.locator("#status")).not.toContainText("Error", {
-        timeout: 10_000,
-      });
-      await expect(page.locator("#status")).toContainText("Streaming", {
-        timeout: 10_000,
-      });
       // Fixture sanity: the hardcoded GOP layout / frame count below assumes
-      // the exact fixture — fail fast if a regenerated one differs.
-      await expect(page.locator("#info")).toContainText(`Frame 1 / ${TOTAL_FRAMES}`, {
+      // the exact fixture — fail fast if a regenerated one differs. `#info`
+      // shows time, so assert the exact position via `data-frame` (0).
+      await expect(page.locator("#info[data-frame=\"0\"]")).toBeVisible({
         timeout: 10_000,
       });
 

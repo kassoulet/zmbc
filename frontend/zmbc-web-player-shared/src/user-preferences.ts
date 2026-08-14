@@ -35,6 +35,10 @@ export interface BrowsePreferences {
   groups: string[];
   /** Active owner/uploader filters. */
   owners: string[];
+  /** Active release-party filters. */
+  parties: string[];
+  /** Active release-year filters. */
+  years: string[];
   // Future: sortBy, sortOrder, etc.
 }
 
@@ -44,6 +48,8 @@ const DEFAULT_BROWSE: BrowsePreferences = {
   types: [],
   groups: [],
   owners: [],
+  parties: [],
+  years: [],
 };
 
 /** Deep copy of browse preferences. The nested arrays must never be shared
@@ -59,6 +65,8 @@ function cloneBrowse(b: BrowsePreferences): BrowsePreferences {
     types: [...b.types],
     groups: [...b.groups],
     owners: [...b.owners],
+    parties: [...b.parties],
+    years: [...b.years],
   };
 }
 

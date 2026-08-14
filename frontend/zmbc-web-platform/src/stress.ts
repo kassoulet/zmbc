@@ -65,9 +65,8 @@ export async function renderStress(container: HTMLElement): Promise<void> {
   container.innerHTML = `
     <div class="stress">
       <header class="stress-header">
-        <button id="stress-back" class="back-btn">← Back</button>
+        <button id="stress-back" class="back-btn" aria-label="Back">←</button>
         <span class="logo-3d">lowres</span>
-        <span class="logo-sub">stress test</span>
         <span id="stress-title" class="stress-title">Stress Test — All Videos Simultaneously</span>
       </header>
       <div class="stress-controls">

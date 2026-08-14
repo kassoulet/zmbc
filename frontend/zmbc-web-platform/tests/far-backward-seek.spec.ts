@@ -86,14 +86,10 @@ async function waitForWatchLoaded(
   page: import("@playwright/test").Page,
 ): Promise<void> {
   await page.waitForLoadState("networkidle");
-  await expect(page.locator("#status")).not.toContainText("Loading", {
+  // The status bar is gone (replaced by an on-error popup); the watch
+  // container's `data-state` is the readiness signal instead.
+  await expect(page.locator("#app.watch")).toHaveAttribute("data-state", "streaming", {
     timeout: 20_000,
-  });
-  await expect(page.locator("#status")).not.toContainText("Error", {
-    timeout: 10_000,
-  });
-  await expect(page.locator("#status")).toContainText("Streaming", {
-    timeout: 5_000,
   });
   await expect(page.locator("#info")).toBeVisible({ timeout: 10_000 });
 }
@@ -103,8 +99,6 @@ async function seekToFrame(
   page: import("@playwright/test").Page,
   frame: number,
 ): Promise<void> {
-  const expectedText = `Frame ${frame + 1} / ${TOTAL_FRAMES}`;
-
   await page.evaluate((f) => {
     const s = document.getElementById("scrubber") as HTMLInputElement | null;
     if (!s) throw new Error("scrubber not found");
@@ -112,7 +106,9 @@ async function seekToFrame(
     s.dispatchEvent(new Event("input", { bubbles: true }));
   }, frame);
 
-  await expect(page.getByText(expectedText).first()).toBeVisible({
+  // The watch page shows time (M:SS), not frame numbers — `#info` carries
+  // the exact position in `data-frame` for assertions.
+  await expect(page.locator(`#info[data-frame="${frame}"]`)).toBeVisible({
     timeout: 15_000,
   });
 }
@@ -161,7 +157,7 @@ test.describe("far backward seek", () => {
     await waitForWatchLoaded(page);
 
     // Open the details overlay so the live decode-block counter renders.
-    await page.locator("#btn-info").click();
+    await page.keyboard.press("F1");
     await expect(page.locator("#stat-blocks-decoded")).toBeVisible({
       timeout: 10_000,
     });

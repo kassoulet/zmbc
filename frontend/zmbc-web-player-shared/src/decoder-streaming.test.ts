@@ -1994,6 +1994,31 @@ describe("per-GOP frame counts (backward-seek jump)", () => {
     expect(decoder._prefixFrameCount(10)).toBe(80);
   });
 
+  it("gopStartFrameOf returns the containing GOP's first frame", () => {
+    const { decoder } = createFrameCountDecoder();
+    // Uniform 8-frame GOPs: frames 0-7, 8-15, 16-23, …
+    expect(decoder.gopStartFrameOf(0)).toBe(0);
+    expect(decoder.gopStartFrameOf(7)).toBe(0);
+    expect(decoder.gopStartFrameOf(8)).toBe(8);
+    expect(decoder.gopStartFrameOf(60)).toBe(56); // block 7 (56 ≤ 60 < 64)
+    expect(decoder.gopStartFrameOf(999)).toBe(72); // clamped to last block
+  });
+
+  it("gopStartFrameOf honours variable GOP sizes exactly", () => {
+    const { decoder } = createStreamingDecoder();
+    // GOP sizes [3, 2, 4] → frames 0-2, 3-4, 5-8.
+    decoder.remote.indexEntries = [
+      { offset: 44, is_keyframe: true, frame_count: 3 },
+      { offset: 144, is_keyframe: true, frame_count: 2 },
+      { offset: 244, is_keyframe: true, frame_count: 4 },
+    ];
+    decoder._header.frame_count = 9;
+    expect(decoder.gopStartFrameOf(0)).toBe(0);
+    expect(decoder.gopStartFrameOf(3)).toBe(3);
+    expect(decoder.gopStartFrameOf(5)).toBe(5);
+    expect(decoder.gopStartFrameOf(8)).toBe(5);
+  });
+
   it("handles variable GOP sizes exactly", () => {
     const { decoder } = createStreamingDecoder();
     // GOP sizes [3, 2, 4] → frames 0-2, 3-4, 5-8.

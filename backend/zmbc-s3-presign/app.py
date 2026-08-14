@@ -598,6 +598,100 @@ async def update_manifest_in_s3(
                   object_key, exc)
 
 
+# ── Manifest metadata merge (.meta.json sidecar → manifest entry) ─────────────
+# The `.zmbc` upsert above only carries the header + a filename-derived title.
+# The metadata the upload portal / studio collect (platforms, type, groups,
+# owner, release party, year, …) arrives in the `.meta.json` sidecar that
+# follows — and the browse page builds its filter categories (platform / type /
+# group / owner / party / year) from manifest entries only. Without this merge
+# relay-written catalogs render every filter menu empty even though the watch
+# page shows the tags (it reads the sidecar directly). Mirror the field set the
+# catalog-sync regenerator preserves; `owner` and `rankStatus` are frontend-only
+# (the META chunk has no slot for them).
+
+_SIDECAR_MANIFEST_FIELDS = (
+    "title", "description", "tags", "group", "groups", "pouet_id",
+    "platform", "platforms", "type", "releaseDate", "releaseParty",
+    "compo", "ranked", "rankStatus", "popularity", "visibility", "owner",
+)
+
+
+def _sidecar_manifest_fields(sidecar: dict) -> dict:
+    """Whitelist the sidecar keys that belong in a manifest entry.
+
+    Empty values are dropped (absent field). Lists keep their full contents
+    — the entry's `groups` / `platforms` arrays are what the browse filter
+    menus are built from.
+    """
+    out: dict = {}
+    for field in _SIDECAR_MANIFEST_FIELDS:
+        value = sidecar.get(field)
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        out[field] = value
+    return out
+
+
+async def update_manifest_metadata_in_s3(
+    client, bucket: str, zmbc_key: str, metadata: dict
+) -> None:
+    """Merge `.meta.json` sidecar metadata into the manifest entry for a
+    `.zmbc` key.
+
+    The `.zmbc` upload upserts the entry with header info + a derived title;
+    the metadata form values arrive in the `.meta.json` sidecar that follows
+    the `.zmbc` in the upload flow. This merge makes a freshly-uploaded (or
+    studio-edited) video immediately filterable on the browse page. Best-
+    effort: failures are logged but never fail the sidecar upload.
+    """
+    try:
+        manifest: dict
+        try:
+            resp = await asyncio.to_thread(
+                client.get_object, Bucket=bucket, Key=MANIFEST_KEY
+            )
+            body = await asyncio.to_thread(resp["Body"].read)
+            manifest = json_lib.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            # No manifest yet — nothing to merge into (the .zmbc upsert is
+            # the only place that creates entries).
+            return
+        entries = manifest.get("entries", [])
+        found = None
+        for i, existing in enumerate(entries):
+            if existing.get("url") == zmbc_key:
+                found = i
+                break
+        if found is None:
+            # The .zmbc upsert creates entries; a missing one means the video
+            # never landed here (or its header failed to parse) — leave the
+            # catalog alone rather than inventing a half-baked entry.
+            log.debug("Manifest metadata merge skipped: no entry for %s", zmbc_key)
+            return
+        merged = {**entries[found], **metadata}
+        if merged == entries[found]:
+            return
+        entries[found] = merged
+        manifest["entries"] = entries
+        await asyncio.to_thread(
+            client.put_object,
+            Bucket=bucket,
+            Key=MANIFEST_KEY,
+            Body=json_lib.dumps(manifest, indent=2).encode("utf-8"),
+            ContentType="application/json",
+            CacheControl="no-cache",
+        )
+        log.info(
+            "Manifest metadata merged: %s — %d field(s)",
+            zmbc_key, len(metadata),
+        )
+    except Exception as exc:
+        log.error("Manifest metadata merge failed (non-fatal): key=%s error=%s",
+                  zmbc_key, exc)
+
+
 # ── Request / response schemas ────────────────────────────────────────────────
 
 
@@ -799,6 +893,27 @@ async def upload_file(
                         log.error("META stamp failed (non-fatal): key=%s error=%s", zmbc_key, exc)
                 finally:
                     _unlink_quietly(stamp_tmp)
+
+        # ── Manifest metadata merge: .meta.json sidecar → manifest entry ──
+        # The browse page builds its filter categories (platform / type /
+        # group / owner / party / year) from manifest entries, and the relay's
+        # .zmbc upsert above only carries the header + a derived title — the
+        # metadata the upload form filled in arrives in this sidecar. Merge it
+        # into the matching manifest entry so a freshly-uploaded video is
+        # immediately filterable on browse (the watch page reads the sidecar
+        # directly and was already showing these tags). Best-effort like the
+        # META stamp: independent of STAMP_META and never fails the upload.
+        if UPLOAD_MANIFEST and key.lower().endswith(".meta.json") and body:
+            try:
+                sidecar = json_lib.loads(body.decode("utf-8", "replace"))
+            except (ValueError, UnicodeDecodeError):
+                sidecar = {}
+            meta_fields = _sidecar_manifest_fields(sidecar)
+            if meta_fields:
+                zmbc_key = key[: -len(".meta.json")] + ".zmbc"
+                await update_manifest_metadata_in_s3(
+                    client, UPLOAD_BUCKET, zmbc_key, meta_fields
+                )
 
         # ── server-side thumbgrid alongside the .zmbc ─────────
         # Best-effort: the .zmbc is already in the bucket; a thumbgrid

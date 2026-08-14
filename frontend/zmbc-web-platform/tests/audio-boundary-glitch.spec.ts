@@ -57,14 +57,10 @@ test.describe("audio boundary glitch", () => {
     await page.goto("/#/watch?url=/media/andropolis.zmbc");
 
     await page.waitForLoadState("networkidle");
-    await expect(page.locator("#status")).not.toContainText("Loading", {
+    // The status bar is gone (replaced by an on-error popup); the watch
+    // container's `data-state` is the readiness signal instead.
+    await expect(page.locator("#app.watch")).toHaveAttribute("data-state", "streaming", {
       timeout: 30_000,
-    });
-    await expect(page.locator("#status")).not.toContainText("Error", {
-      timeout: 10_000,
-    });
-    await expect(page.locator("#status")).toContainText("Streaming", {
-      timeout: 10_000,
     });
 
     // Start playback and let it run across several GOP boundaries.

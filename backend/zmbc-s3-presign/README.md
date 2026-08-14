@@ -83,6 +83,18 @@ authoritative source for display).
 - Set `STAMP_META=0` to disable stamping; `ZMBC_ENCODER_BIN` points at the
   `zmbc-encoder` binary (dev `up.sh` builds/resolves it automatically).
 
+### Manifest metadata merge (sidecar → catalog entry)
+
+The `.zmbc` upsert only carries the file header + a filename-derived title.
+When a `<stem>.meta.json` sidecar arrives, the relay ALSO merges its metadata
+(title, groups, platforms, type, releaseDate, releaseParty, compo, ranked,
+popularity, owner, …) into the matching manifest entry. The browse page
+builds its filter categories (platform / type / group / owner / party /
+year) from manifest entries only, so without this merge relay-written
+catalogs render every filter menu empty even though the watch page shows the
+tags (it reads the sidecar directly). Best-effort like the META stamp: a
+merge failure logs an error and never fails the sidecar upload.
+
 ## Usage
 
 ```bash

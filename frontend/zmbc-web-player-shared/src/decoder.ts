@@ -2425,6 +2425,14 @@ export class Decoder {
     return this._openGopFrameCount;
   }
 
+  /** Absolute frame number of the first frame of the GOP block containing
+   *  `frameIndex` (clamped to the last block). Exact with per-GOP frame
+   *  counts; a uniform estimate for legacy indexes. Public so the watch
+   *  page can step by GOP (← / → keys). */
+  gopStartFrameOf(frameIndex: number): number {
+    return this._prefixFrameCount(this._blockIndexForFrame(frameIndex));
+  }
+
   /** Number of GOP blocks cached in the raw-byte GOP buffer (excluding
    *  the currently-active block). These are blocks that have been
    *  fetched via batch Range requests and cache-hit on next access. */

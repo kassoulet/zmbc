@@ -202,11 +202,12 @@ export type CRTPreset = (typeof CRT_PRESETS)[number];
 export const SCALING_MODES = ["padding", "two-pass"] as const;
 export type ScalingMode = (typeof SCALING_MODES)[number];
 
-/** Human-readable labels for the scaling-mode selector. */
+/** Short labels for the scaling-mode toggle — the watch player displays
+ *  ONLY the selected method in brackets, e.g. `[Integer Scaling]`. */
 export function scalingModeLabel(mode: ScalingMode): string {
   switch (mode) {
-    case "padding":  return "Padding (crisp)";
-    case "two-pass": return "Integer + Smooth (Sharp Bilinear)";
+    case "padding":  return "Integer Scaling";
+    case "two-pass": return "Sharp Bilinear";
   }
 }
 

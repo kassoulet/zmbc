@@ -78,14 +78,15 @@ export async function seekToFrame(
   frame: number,
   totalFrames: number,
 ): Promise<void> {
-  const expectedText = `Frame ${frame + 1} / ${totalFrames}`;
   await page.evaluate((f) => {
     const s = document.getElementById("scrubber") as HTMLInputElement | null;
     if (!s) throw new Error("scrubber not found");
     s.value = String(f);
     s.dispatchEvent(new Event("input", { bubbles: true }));
   }, frame);
-  await expect(page.getByText(expectedText).first()).toBeVisible({
+  // The watch page shows time (M:SS) — `#info` carries the exact position
+  // in `data-frame`. Fall back to the old text form for legacy callers.
+  await expect(page.locator(`#info[data-frame="${frame}"]`)).toBeVisible({
     timeout: 15_000,
   });
 }

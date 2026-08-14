@@ -2,7 +2,7 @@
  * Watch view — single-capture player with basic transport controls.
  *
  * Details overlay: shows video metadata AND live performance stats
- * (decode time, FPS) in a single panel toggled by ℹ️ / F1. The separate
+ * (decode time, FPS) in a single panel toggled by F1. The separate
  * "Stats for nerds" overlay has been absorbed into details.
  */
 
@@ -46,23 +46,44 @@ function extractYear(value: unknown): string | null {
   return match ? match[1] : null;
 }
 
-/** Build the watch-page header subtitle cluster (`· a · b · c`) from the
- *  sidecar / catalog metadata. The owner/uploader name leads the cluster,
- *  labelled so it can't be mistaken for a group or platform. Exported for
- *  unit tests. */
-export function buildWatchSubtitleParts(meta: Record<string, unknown>): string[] {
-  const parts: string[] = [];
+/** A single metadata chip for the watch header's metadata line. When the
+ *  field maps to a browse filter, `href` links the tag to the filtered
+ *  browse view (e.g. a group name → `#/browse?group=Fairlight`) so a click
+ *  on the group opens every other production from that group. Only the
+ *  competition-result parts (rank, disqualified / n/a / not shown) carry
+ *  no href. */
+export interface SubtitleTag {
+  text: string;
+  /** Browse URL carrying this tag's filter (#/browse?key=value). */
+  href?: string;
+}
+
+/** Browse URL for one filter param — #/browse?key=value. The filter keys
+ *  match the browse URL scheme (q / platform / type / group / owner /
+ *  party / year). */
+function browseFilterUrl(key: string, value: string): string {
+  return `#/browse?${new URLSearchParams({ [key]: value }).toString()}`;
+}
+
+/** Build the watch-page header metadata tags (owner · groups · platforms ·
+ *  type · party · year · rank) from the sidecar / catalog metadata. Fields
+ *  with a browse filter (owner, groups, platforms, type, party, year)
+ *  become links into the filtered browse view; competition-result parts
+ *  (rank, status) stay plain text. Exported for unit tests. */
+export function buildWatchSubtitleTags(meta: Record<string, unknown>): SubtitleTag[] {
+  const tags: SubtitleTag[] = [];
   // Owner / uploader attribution (stamped by the upload page or studio).
   const owner = meta.owner && typeof meta.owner === "string" ? meta.owner.trim() : "";
-  if (owner) parts.push(`uploaded by ${owner}`);
+  if (owner) tags.push({ text: `uploaded by ${owner}`, href: browseFilterUrl("owner", owner) });
   // A production can be credited to several groups — the catalog/sidecar
-  // carries a `groups` array; fall back to the legacy `group`.
+  // carries a `groups` array; fall back to the legacy `group`. Each group
+  // is its own tag so it links to the group's filtered browse view.
   const groups = Array.isArray(meta.groups)
     ? meta.groups.filter((g): g is string => typeof g === "string")
     : meta.group && typeof meta.group === "string"
       ? [meta.group]
       : [];
-  if (groups.length > 0) parts.push(groups.join(", "));
+  for (const group of groups) tags.push({ text: group, href: browseFilterUrl("group", group) });
   // A production can run on multiple platforms — the catalog/sidecar
   // carries a `platforms` array; fall back to the legacy `platform`.
   const platforms = Array.isArray(meta.platforms)
@@ -70,16 +91,16 @@ export function buildWatchSubtitleParts(meta: Record<string, unknown>): string[]
     : meta.platform && typeof meta.platform === "string"
       ? [meta.platform]
       : [];
-  if (platforms.length > 0) parts.push(platforms.join(", "));
-  if (meta.type && typeof meta.type === "string") parts.push(meta.type);
-  // Release context (Pouët): the party the production first showed at,
-  // and its release year.
+  for (const platform of platforms) tags.push({ text: platform, href: browseFilterUrl("platform", platform) });
+  if (meta.type && typeof meta.type === "string") tags.push({ text: meta.type, href: browseFilterUrl("type", meta.type) });
+  // Release context (Pouët): the party the production first showed at and
+  // its release year — both link to the filtered browse view.
   if (meta.releaseParty && typeof meta.releaseParty === "string") {
     const party = meta.releaseParty.trim();
-    if (party) parts.push(party);
+    if (party) tags.push({ text: party, href: browseFilterUrl("party", party) });
   }
   const releaseYear = extractYear(meta.releaseDate);
-  if (releaseYear) parts.push(releaseYear);
+  if (releaseYear) tags.push({ text: releaseYear, href: browseFilterUrl("year", releaseYear) });
   // Competition result: a numeric rank, or a pouët result status when the
   // production did not place (codes 97 = disqualified, 98 = n/a, 99 = not
   // shown). The status wins — a disqualified prod must never read "rank #97".
@@ -90,18 +111,38 @@ export function buildWatchSubtitleParts(meta: Record<string, unknown>): string[]
     rankStatus === "not shown" ||
     rankStatus === "n/a"
   ) {
-    parts.push(rankStatus);
+    tags.push({ text: rankStatus });
   } else if (meta.ranked != null && /^\d+$/.test(String(meta.ranked))) {
     // Legacy sidecars stored the pouët result CODE in `ranked` (pouët's
     // real ranks are 1–96; 97/98/99 are the disqualified / n/a / not-shown
     // codes). Decode it so old data never reads "rank #97" either.
     const code = parseInt(String(meta.ranked), 10);
-    if (code === 97) parts.push("disqualified");
-    else if (code === 98) parts.push("n/a");
-    else if (code === 99) parts.push("not shown");
-    else parts.push(`rank #${meta.ranked}`);
+    if (code === 97) tags.push({ text: "disqualified" });
+    else if (code === 98) tags.push({ text: "n/a" });
+    else if (code === 99) tags.push({ text: "not shown" });
+    else tags.push({ text: `rank #${meta.ranked}` });
   }
-  return parts;
+  return tags;
+}
+
+/** Back-compat: the metadata cluster as plain strings (each tag's text —
+ *  groups and platforms are one string per item). Exported for unit tests;
+ *  the live header renders tags via buildWatchSubtitleTags. */
+export function buildWatchSubtitleParts(meta: Record<string, unknown>): string[] {
+  return buildWatchSubtitleTags(meta).map((tag) => tag.text);
+}
+
+/** Fullscreen the WHOLE watch app (header + controls + video) instead of
+ *  just the viewport, so the labels/controls are available in fullscreen —
+ *  they float over the video and auto-hide on idle (see the `:fullscreen`
+ *  chrome CSS + `.chrome-hidden`). */
+function toggleWatchFullscreen(): void {
+  const target = document.getElementById("watch-app");
+  if (document.fullscreenElement) {
+    document.exitFullscreen();
+  } else if (target) {
+    target.requestFullscreen();
+  }
 }
 
 export function renderWatch(container: HTMLElement, url: string, query?: URLSearchParams): void {
@@ -114,48 +155,50 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
   }
 
   container.innerHTML = `
-    <div class="watch">
+    <div class="watch" id="watch-app">
       <header class="watch-header">
-        <button id="back" class="back-btn">← Back</button>
+        <button id="back" class="back-btn" aria-label="Back">←</button>
         <span class="logo-3d">lowres</span>
-        <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
+        <div class="watch-headline">
+          <span class="watch-title" id="watch-title" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+          <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
+        </div>
         <span class="watch-header-spacer" aria-hidden="true"></span>
-        <span class="watch-title" id="watch-title" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
-        <span id="watch-subtitle" class="watch-subtitle" style="display:none"></span>
-        <a id="watch-pouet" class="pouet-link-header" href="#" target="_blank" rel="noopener noreferrer" hidden title="Open this production on Pouët">📝 Pouët</a>
-        ${isStudioEnabled() ? `<a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata">✏️ Edit</a>` : ""}
-        <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
+        <a id="watch-pouet" class="pouet-link-header" href="#" target="_blank" rel="noopener noreferrer" hidden title="Comment on this production on Pouët" aria-label="Comment on Pouët">💬</a>
+        ${isStudioEnabled() ? `<a href="#/studio?url=${encodeURIComponent(url)}" class="studio-btn-header" title="Edit video metadata" aria-label="Edit video metadata">✏️</a>` : ""}
       </header>
-      <div class="viewport" id="viewport">          <canvas id="canvas" tabindex="0" role="button" aria-label="Play video"></canvas>
-
+      <div class="viewport" id="viewport">
+        <canvas id="canvas" tabindex="0" role="button" aria-label="Play video"></canvas>
+        <!-- Keyboard hints float over the video and fade out when the mouse
+             goes idle (see the auto-hide logic in bindEvents). -->
+        <div class="kbd-hints" id="kbd-hints">
+          <span>Space: Play/Pause</span>
+          <span>← →: GOP</span>
+          <span>F: Fullscreen</span>
+          <span>F1: Details</span>
+        </div>
+        <!-- Error popup: replaces the old status bar — only visible on failure. -->
+        <div id="error-popup" class="error-popup" hidden></div>
       </div>
       <div class="controls">
         <button id="play" class="control-btn" title="Play/Pause (Space)" aria-label="Play video">▶ Play</button>
-        <button id="prev" class="control-btn" title="Previous frame (Left Arrow)" aria-label="Previous frame">◀</button>
-        <button id="next" class="control-btn" title="Next frame (Right Arrow)" aria-label="Next frame">▶</button>
-        <!-- Prominent scale-method selector: how the low-res frame is
-             upscaled to fill the viewport (the shader modes). Framed and
-             labelled so it reads at a glance in the transport row. -->
-        <div class="scale-method" title="How the low-res frame is upscaled to the viewport">
-          <label for="scale" class="scale-method-label">Scale method</label>
-          <select id="scale" class="control-select">
-            ${SCALING_MODES.map((m) => `<option value="${m}">${scalingModeLabel(m)}</option>`).join("")}
-          </select>
-        </div>
         <div class="scrubber-wrapper" id="scrubber-wrapper">
           <input type="range" id="scrubber" min="0" max="0" value="0" class="scrubber">
           <div class="scrubber-preview" id="scrubber-preview" style="display:none">
             <div class="scrubber-preview-cell" id="scrubber-preview-cell">
               <div id="scrubber-preview-grid" class="scrubber-preview-grid"></div>
             </div>
-            <span id="scrubber-preview-label" class="scrubber-preview-label">Frame 0</span>
+            <span id="scrubber-preview-label" class="scrubber-preview-label">0:00</span>
           </div>
         </div>
-        <span id="info" class="frame-info">Frame 0 / 0</span>
+        <span id="info" class="frame-info">0:00 / 0:00</span>
         <label for="volume" class="volume-label" id="volume-label" title="Volume">🔊</label>
         <input type="range" id="volume" class="volume-slider" min="0" max="1" step="0.05" value="1" title="Volume">
-        <button id="btn-info" class="control-btn" title="Video details (F1)" aria-label="Show video details">ℹ️</button>
-        <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
+        <!-- Scale method sits right before the CRT options (display-affect
+             settings grouped together), then fullscreen at the far right. -->
+        <select id="scale" class="control-select" title="How the low-res frame is upscaled to the viewport">
+          ${SCALING_MODES.map((m) => `<option value="${m}">${scalingModeLabel(m)}</option>`).join("")}
+        </select>
         ${isCrtEnabled() ? `<select id="crt" class="control-select">
           <option value="off">No CRT</option>
           <option value="scanline">Scanline</option>
@@ -163,14 +206,8 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
           <option value="aperture-grille">Aperture Grille</option>
           <option value="phosphor-rgb">Phosphor RGB</option>
         </select>` : ""}
+        <button id="fullscreen" class="control-btn" title="Toggle Fullscreen (F)" aria-label="Toggle Fullscreen">⛶</button>
       </div>
-      <div class="kbd-hints">
-        <span>Space: Play/Pause</span>
-        <span>← →: Step</span>
-        <span>F: Fullscreen</span>
-        <span>F1: Details</span>
-      </div>
-      <div id="status" class="status">Loading…</div>
       <div id="details-overlay" class="details-overlay" style="display:none"></div>
     </div>
   `;
@@ -197,7 +234,7 @@ export function renderWatch(container: HTMLElement, url: string, query?: URLSear
   const decoder = new Decoder(decodeWorker, resolveFetchPolicy(query));
   const app = new WatchApp(decoder, renderer, url, container, true);
   (container as any).__watchCleanup = () => app.destroy();
-  app.init().catch((e) => setStatus(`Error: ${e.message}`));
+  app.init().catch((e) => showError(`Error: ${e.message}`));
 }
 
 class WatchApp {
@@ -249,7 +286,7 @@ class WatchApp {
       requestFrame: (frame: number) => {
         if (view._decodingFrame) return;
         view.currentFrame = frame;
-        view.showFrame(frame, true).catch((e) => setStatus(`Decode error: ${e.message}`));
+        view.showFrame(frame, true).catch((e) => showError(`Decode error: ${e.message}`));
       },
     };
   }
@@ -272,8 +309,25 @@ class WatchApp {
   private hasWorker: boolean;
   private container: HTMLElement;
 
+  /** Bound handler that re-shows the floating kbd-hints overlay (attached
+   *  in `bindEvents`, detached in `destroy`). The idle timer it manages is
+   *  cancelled via `_hintsIdleTimer`. */
+  private _hintsShow: (() => void) | null = null;
+  /** Cancels the kbd-hints idle timer (called from `destroy`). */
+  private _hintsIdleTimer: (() => void) | null = null;
+
   /** Bound handlers so `destroy()` can detach the window/document listeners. */
   private readonly _onResize = (): void => this.renderer.resize();
+  /** Fullscreen chrome lifecycle: entering fullscreen reveals the overlaid
+   *  header + controls (and restarts the idle countdown); leaving fullscreen
+   *  clears `.chrome-hidden` so the normal page layout is always visible. */
+  private readonly _onFullscreenChange = (): void => {
+    const app = document.getElementById("watch-app");
+    app?.classList.remove("chrome-hidden");
+    const hints = document.getElementById("kbd-hints");
+    hints?.classList.remove("hidden");
+    if (document.fullscreenElement && this._hintsShow) this._hintsShow();
+  };
   /** Browsers may suspend Web Audio while a tab is backgrounded. Never pause
    * the player on blur/hidden; resume the context when the page is usable
    * again so losing window focus cannot become an implicit pause command. */
@@ -305,22 +359,26 @@ class WatchApp {
         this.togglePlay();
         break;
       case "ArrowLeft":
+        // Step to the start of the previous GOP (no prev button — keyboard only).
         e.preventDefault();
         this.pause();
-        this.seekTo(this.currentFrame - 1);
+        const gopStart = this.decoder.currentGopStartFrame;
+        this.seekTo(
+          gopStart > 0 ? this.decoder.gopStartFrameOf(gopStart - 1) : 0
+        );
         break;
       case "ArrowRight":
+        // Step to the start of the next GOP (no next button — keyboard only).
         e.preventDefault();
         this.pause();
-        this.seekTo(this.currentFrame + 1);
+        const nextGop = this.decoder.currentGopStartFrame + this.decoder.currentGopFrameCount;
+        this.seekTo(
+          nextGop < this.decoder.frameCount ? nextGop : this.decoder.frameCount - 1
+        );
         break;
       case "f":
       case "F":
-        if (!e.ctrlKey && document.fullscreenElement) {
-          document.exitFullscreen();
-        } else if (!e.ctrlKey) {
-          document.getElementById("viewport")?.requestFullscreen();
-        }
+        if (!e.ctrlKey) toggleWatchFullscreen();
         break;
       case "F1":
         e.preventDefault();
@@ -417,9 +475,10 @@ class WatchApp {
     window.addEventListener("resize", this._onResize);
     await this.showFrame(0);
     this.renderer.resize();
-    setStatus(
-      this.decoder.streaming ? "Streaming (range-request)" : "Loaded"
-    );
+    // Readiness signal for the e2e specs: the old status bar is gone, so
+    // the watch container carries `data-state` instead ("streaming" when the
+    // range-request decoder path was used, "loaded" for full-file mode).
+    setWatchState(this.decoder.streaming ? "streaming" : "loaded");
     this.overlay.render();
 
     // Start periodic performance monitoring (cached scrubber, plot).
@@ -497,7 +556,7 @@ class WatchApp {
       const subtitleEl = document.getElementById("watch-subtitle");
       if (!subtitleEl) return;
 
-      const parts = buildWatchSubtitleParts(meta);
+      const tags = buildWatchSubtitleTags(meta);
 
       // Keep the full platform list for the details overlay — the subtitle
       // joins them inline, the F1 overlay shows every platform as its own
@@ -511,11 +570,20 @@ class WatchApp {
       this._sidecarMeta = { platforms };
       this.overlay.render();
 
-      if (parts.length > 0) {
-        // The leading "·" separates the bold title span (name) from the
-        // metadata cluster — the line reads `name · group · platform · …`.
-        subtitleEl.textContent = `· ${parts.join(" · ")}`;
-        subtitleEl.style.display = "";
+      if (tags.length > 0) {
+        // Second line: one pill tag per metadata item. Tags for fields with
+        // a browse filter (owner, groups, platforms, type) are links into
+        // the filtered browse view; context parts stay plain text.
+        subtitleEl.textContent = "";
+        for (const tag of tags) {
+          const el = document.createElement(tag.href ? "a" : "span");
+          el.className = tag.href ? "watch-tag watch-tag-link" : "watch-tag";
+          if (tag.href) (el as HTMLAnchorElement).href = tag.href;
+          el.textContent = tag.text;
+          el.title = tag.text;
+          subtitleEl.appendChild(el);
+        }
+        subtitleEl.style.display = "flex";
       }
     } catch {
       // Sidecar not available — fine, header stays as filename
@@ -537,16 +605,6 @@ class WatchApp {
       }
     });
 
-    getEl<HTMLButtonElement>("prev").addEventListener("click", () => {
-      this.pause();
-      this.seekTo(this.currentFrame - 1);
-    });
-
-    getEl<HTMLButtonElement>("next").addEventListener("click", () => {
-      this.pause();
-      this.seekTo(this.currentFrame + 1);
-    });
-
     const scrubber = getEl<HTMLInputElement>("scrubber");
     scrubber.addEventListener("input", () => {
       // Scrub while playing keeps playing (native-video behaviour): seekTo()
@@ -564,14 +622,9 @@ class WatchApp {
       });
     }
 
-    // Fullscreen toggle
-    getEl<HTMLButtonElement>("fullscreen").addEventListener("click", () => {
-      if (document.fullscreenElement) {
-        document.exitFullscreen();
-      } else {
-        document.getElementById("viewport")?.requestFullscreen();
-      }
-    });
+    // Fullscreen toggle — enters fullscreen on the whole app so the header
+    // + controls are available, floating over the video with auto-hide.
+    getEl<HTMLButtonElement>("fullscreen").addEventListener("click", toggleWatchFullscreen);
 
     // Volume slider
     const volumeSlider = getEl<HTMLInputElement>("volume");
@@ -582,21 +635,16 @@ class WatchApp {
       volumeLabel.textContent = v < 0.01 ? "🔇" : v < 0.4 ? "🔉" : "🔊";
     });
 
-    // Details overlay toggle (button + F1)
-    const btnInfo = getEl<HTMLButtonElement>("btn-info");
-    btnInfo.addEventListener("click", () => this.overlay.toggle());
-
-    // Scaling mode selector — re-fits the canvas and redraws the current
-    // frame with the new shader, then persists the choice.
+    // Scaling mode select — same dropdown as the CRT selector; changing the
+    // mode re-fits the canvas, redraws the current frame and persists the
+    // choice.
     const selScale = document.getElementById("scale") as HTMLSelectElement | null;
     if (selScale) {
       selScale.addEventListener("change", () => {
-        const mode = selScale.value as ScalingMode;
-        if (mode === this.renderer.scalingMode) return;
-        this.renderer.scalingMode = mode;
-        savePlayerScaling(mode);
+        this.renderer.scalingMode = selScale.value as ScalingMode;
+        savePlayerScaling(selScale.value as ScalingMode);
         this.renderer.resize();
-        this.showFrame(this.currentFrame).catch((e) => setStatus(`Decode error: ${e.message}`));
+        this.showFrame(this.currentFrame).catch((e) => showError(`Decode error: ${e.message}`));
       });
     }
 
@@ -619,7 +667,9 @@ class WatchApp {
 
         // Position the preview centred above the cursor.
         preview.style.left = `${fraction * 100}%`;
-        previewLabel.textContent = `Frame ${frame + 1}`;
+        previewLabel.textContent = this.header
+          ? formatTimecode(frame, this.header)
+          : `Frame ${frame + 1}`;
 
         // Grid path: instant CSS clip from the server AVIF sheet. No video
         // decode — if no thumbgrid is available (sidecar missing, still
@@ -647,6 +697,30 @@ class WatchApp {
       });
     }
 
+    // Keyboard hints float over the video: visible while the mouse moves,
+    // fade out after a short idle period. Also hidden by `.kbd-hints` when
+    // the page is not focused (destroy re-shows on the next mousemove).
+    // In fullscreen the same idle timer hides the overlaid header + controls
+    // via `.chrome-hidden` on the app root (CSS scoped to `:fullscreen`).
+    const hints = getEl<HTMLElement>("kbd-hints");
+    const appRoot = getEl<HTMLElement>("watch-app");
+    let hintsIdleTimer: ReturnType<typeof setTimeout> | null = null;
+    const showHints = (): void => {
+      hints.classList.remove("hidden");
+      appRoot.classList.remove("chrome-hidden");
+      if (hintsIdleTimer !== null) clearTimeout(hintsIdleTimer);
+      hintsIdleTimer = setTimeout(() => {
+        hints.classList.add("hidden");
+        appRoot.classList.add("chrome-hidden");
+      }, 2500);
+    };
+    showHints();
+    document.addEventListener("mousemove", showHints);
+    document.addEventListener("fullscreenchange", this._onFullscreenChange);
+    this._hintsShow = showHints;
+    this._hintsIdleTimer = () => {
+      if (hintsIdleTimer !== null) clearTimeout(hintsIdleTimer);
+    };
     document.addEventListener("keydown", this._onKeydown);
     window.addEventListener("focus", this._onWindowFocus);
     window.addEventListener("blur", this._onWindowBlur);
@@ -779,7 +853,7 @@ class WatchApp {
       }
       this.currentFrame = target;
       this.lastFrameTime = now - ((now - this.lastFrameTime) % interval);
-      this.showFrame(this.currentFrame, true).catch((e) => setStatus(`Decode error: ${e.message}`));
+      this.showFrame(this.currentFrame, true).catch((e) => showError(`Decode error: ${e.message}`));
     }
 
     this.animId = requestAnimationFrame(() => this.loop());
@@ -794,7 +868,7 @@ class WatchApp {
     // A seek made while playing must not let the video run ahead of the
     // seek target's audio (same anchor-skip problem as startup).
     if (this.playing) this.timeline.openGate();
-    this.showFrame(frame).catch((e) => setStatus(`Decode error: ${e.message}`));
+    this.showFrame(frame).catch((e) => showError(`Decode error: ${e.message}`));
   }
 
 
@@ -1049,7 +1123,7 @@ class WatchApp {
       });
       this._thumbGrid = grid;
       if (grid) {
-        setStatus(`${this.decoder.streaming ? "Streaming (range-request)" : "Loaded"} · ${grid.thumbCount} thumbnails`);
+        setWatchState(this.decoder.streaming ? "streaming" : "loaded");
       }
     } catch {
       // No grid — the scrubber shows the frame label only.
@@ -1070,6 +1144,9 @@ class WatchApp {
     window.removeEventListener("blur", this._onWindowBlur);
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
     document.removeEventListener("keydown", this._onKeydown);
+    document.removeEventListener("fullscreenchange", this._onFullscreenChange);
+    if (this._hintsShow) document.removeEventListener("mousemove", this._hintsShow);
+    if (this._hintsIdleTimer) this._hintsIdleTimer();
     if (this._perfPlotTimer !== null) {
       clearInterval(this._perfPlotTimer);
       this._perfPlotTimer = null;
@@ -1118,7 +1195,11 @@ class WatchApp {
       const decodeMs = performance.now() - t0;
       this.renderer.uploadFrame(dec.pixels, dec.width, dec.height);
       getEl<HTMLInputElement>("scrubber").value = String(index);
-      getEl<HTMLSpanElement>("info").textContent = `Frame ${index + 1} / ${this.decoder.frameCount}`;
+      // Time display (M:SS), not frame numbers. `data-frame` keeps the exact
+      // position available for tests and the details overlay.
+      const infoEl = getEl<HTMLSpanElement>("info");
+      infoEl.dataset.frame = String(index);
+      infoEl.textContent = `${formatTimecode(index, this.header)} / ${formatTimecode(this.decoder.frameCount - 1, this.header)}`;
 
       // Track decode timing for live stats in details overlay.
       this._decodeTimes.push(decodeMs);
@@ -1155,9 +1236,30 @@ class WatchApp {
   }
 }
 
-function setStatus(msg: string): void {
-  const el = document.getElementById("status");
-  if (el) el.textContent = msg;
+/** Readiness signal for the watch page: the old status bar is replaced by
+ *  an on-error popup, so the container carries `data-state` instead
+ *  ("loading" / "streaming" / "loaded" / "error"). */
+function setWatchState(state: string): void {
+  const container = document.querySelector(".watch");
+  if (container) container.setAttribute("data-state", state);
+}
+
+/** Show the error popup over the viewport (the status bar's replacement). */
+function showError(msg: string): void {
+  const popup = document.getElementById("error-popup");
+  if (popup) {
+    popup.textContent = msg;
+    popup.hidden = false;
+  }
+  setWatchState("error");
+}
+
+/** Format a 0-based frame index as M:SS at the header's framerate. */
+export function formatTimecode(frame: number, header: HeaderInfo): string {
+  const seconds = Math.floor((frame * header.framerate_den) / header.framerate_num);
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
 }
 
 function getEl<T extends HTMLElement>(id: string): T {

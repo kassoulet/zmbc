@@ -67,8 +67,9 @@ export class Renderer {
 
   public crtPreset: CRTPreset = "off";
   /** Viewport scaling mode: `padding` keeps the classic integer-scaled,
-   *  letterboxed canvas; `two-pass` fills the whole viewport with a
-   *  fractional scale. Changing it re-fits the canvas on the next draw. */
+   *  letterboxed canvas; `two-pass` stretches the video across the WHOLE
+   *  viewport (both axes — no letterboxing). Changing it re-fits the
+   *  canvas on the next draw. */
   public scalingMode: ScalingMode = "padding";
 
   constructor(canvas: HTMLCanvasElement) {
@@ -244,8 +245,9 @@ export class Renderer {
    *
    *  - `padding` mode: integer scale (floor), letterboxed — the classic
    *    crisp look, unchanged.
-   *  - `two-pass` mode: fractional aspect-fit — the canvas fills the whole
-   *    viewport; the shader handles the smoothing. */
+   *  - `two-pass` mode: the canvas covers the WHOLE viewport area (both
+   *    axes) — the video is stretched to fill it, no letterboxing; the
+   *    shader handles the smoothing. */
   /** Space actually available to the canvas inside `parent`.
    *
    *  `clientWidth`/`clientHeight` are the content box **plus padding**, so
@@ -318,19 +320,20 @@ export class Renderer {
     // depth, never size beyond the window itself: a content-driven parent
     // (flex column with no definite height) would otherwise feed the canvas
     // size back into `clientHeight` and grow unboundedly on every draw.
+    //
+    // Sharp bilinear stretches the source across the ENTIRE available area
+    // (both axes), not just an aspect-fit: the user asked for the video to
+    // scale to the whole viewport size, bars included. The scaling shader
+    // maps the full texture across the canvas, so the picture covers it.
     const maxH =
       (parent
         ? Math.min(avail.h, window.innerHeight)
         : window.innerHeight) * dpr;
     const maxWCapped = Math.min(maxW, window.innerWidth * dpr);
-    const scale = Math.min(maxWCapped / this.videoW, maxH / this.videoH);
-    if (!Number.isFinite(scale) || scale <= 0) {
+    if (maxWCapped <= 0 || maxH <= 0) {
       return { w: this.videoW, h: this.videoH };
     }
-    return {
-      w: Math.max(1, Math.round(this.videoW * scale)),
-      h: Math.max(1, Math.round(this.videoH * scale)),
-    };
+    return { w: maxWCapped, h: maxH };
   }
 
   /** Reconcile the canvas backing store with the parent's current size,

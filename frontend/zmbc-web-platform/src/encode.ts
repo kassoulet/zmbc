@@ -205,10 +205,9 @@ export async function renderEncode(container: HTMLElement): Promise<void> {
 const TEMPLATE = `
 <div class="encode-page">
   <header class="watch-header">
-    <button id="encode-back" class="back-btn">← Back</button>
+    <button id="encode-back" class="back-btn" aria-label="Back">←</button>
     <span class="logo-3d">lowres</span>
-    <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
-    <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About</a>
+    <a href="#/about" class="nav-link" style="margin-left:auto">ℹ️ About lowres</a>
   </header>
 
   <div class="encode-content">

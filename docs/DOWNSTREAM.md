@@ -194,7 +194,6 @@ a single `VITE_SITE_TITLE` environment variable:
 | What it controls | Where |
 |---|---|
 | Browser tab title | `index.html` `<title>` |
-| Page header subtitle | `watch.ts`, `upload.ts`, `studio.ts` logo-sub |
 | About page footer | `about.ts` credit line |
 
 **Set it once** in your `.env` file:

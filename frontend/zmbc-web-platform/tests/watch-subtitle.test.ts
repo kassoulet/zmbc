@@ -7,7 +7,34 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { buildWatchSubtitleParts } from "../src/watch";
+import { buildWatchSubtitleParts, buildWatchSubtitleTags, formatTimecode } from "../src/watch";
+
+describe("formatTimecode (M:SS at the header framerate)", () => {
+  const header = { framerate_num: 25, framerate_den: 1 } as const;
+
+  it("formats frames as M:SS", () => {
+    expect(formatTimecode(0, header)).toBe("0:00");
+    expect(formatTimecode(25, header)).toBe("0:01");
+    expect(formatTimecode(25 * 60, header)).toBe("1:00");
+    expect(formatTimecode(25 * 60 * 12 + 25 * 7, header)).toBe("12:07");
+  });
+
+  it("respects fractional framerates (70.17 fps fixture)", () => {
+    // framerate_num/den = 4210/60 ≈ 70.17 fps: frame 2860 ≈ 40.76 s.
+    const h = { framerate_num: 4210, framerate_den: 60 } as const;
+    expect(formatTimecode(0, h)).toBe("0:00");
+    expect(formatTimecode(2860, h)).toBe("0:40");
+  });
+
+  it("zero-pads the seconds and rolls over at 60 s", () => {
+    // 1 fps makes the frame ↔ second mapping trivial.
+    const h = { framerate_num: 1, framerate_den: 1 } as const;
+    expect(formatTimecode(0, h)).toBe("0:00");
+    expect(formatTimecode(7, h)).toBe("0:07");
+    expect(formatTimecode(59, h)).toBe("0:59");
+    expect(formatTimecode(60, h)).toBe("1:00");
+  });
+});
 
 describe("buildWatchSubtitleParts", () => {
   it("leads the cluster with the labelled owner name", () => {
@@ -30,7 +57,7 @@ describe("buildWatchSubtitleParts", () => {
     expect(buildWatchSubtitleParts({ owner: 42 })).toEqual([]);
   });
 
-  it("builds the full cluster in order: owner · groups · platforms · type · party · year · rank", () => {
+  it("builds the full cluster in order: owner · groups · platforms · type · party · year · rank (one string per item)", () => {
     const parts = buildWatchSubtitleParts({
       owner: "Admin User",
       groups: ["Fairlight", "TRSI"],
@@ -42,8 +69,10 @@ describe("buildWatchSubtitleParts", () => {
     });
     expect(parts).toEqual([
       "uploaded by Admin User",
-      "Fairlight, TRSI",
-      "MS-DOS, Amiga",
+      "Fairlight",
+      "TRSI",
+      "MS-DOS",
+      "Amiga",
       "demo",
       "The Gathering",
       "1997",
@@ -72,7 +101,8 @@ describe("buildWatchSubtitleParts", () => {
       rankStatus: "disqualified",
     });
     expect(parts).toEqual([
-      "Halcyon, Da Jormas",
+      "Halcyon",
+      "Da Jormas",
       "MS-Dos",
       "demo",
       "Assembly",
@@ -114,5 +144,62 @@ describe("buildWatchSubtitleParts", () => {
 
   it("returns an empty cluster for empty metadata", () => {
     expect(buildWatchSubtitleParts({})).toEqual([]);
+  });
+});
+
+describe("buildWatchSubtitleTags (link tags per prod info)", () => {
+  it("links fields with a browse filter: owner, groups, platforms, type, party, year", () => {
+    const tags = buildWatchSubtitleTags({
+      owner: "Admin User",
+      groups: ["Fairlight", "TRSI"],
+      platforms: ["MS-DOS"],
+      type: "demo",
+      releaseParty: "The Gathering",
+      releaseDate: "1997-03-15",
+    });
+    expect(tags).toEqual([
+      { text: "uploaded by Admin User", href: "#/browse?owner=Admin+User" },
+      { text: "Fairlight", href: "#/browse?group=Fairlight" },
+      { text: "TRSI", href: "#/browse?group=TRSI" },
+      { text: "MS-DOS", href: "#/browse?platform=MS-DOS" },
+      { text: "demo", href: "#/browse?type=demo" },
+      { text: "The Gathering", href: "#/browse?party=The+Gathering" },
+      { text: "1997", href: "#/browse?year=1997" },
+    ]);
+  });
+
+  it("URL-encodes special characters in the filter value", () => {
+    const tags = buildWatchSubtitleTags({ group: "Razor 1911 & Friends" });
+    expect(tags[0].href).toBe("#/browse?group=Razor+1911+%26+Friends");
+    const partyTags = buildWatchSubtitleTags({ releaseParty: "C & D" });
+    expect(partyTags[0].href).toBe("#/browse?party=C+%26+D");
+  });
+
+  it("keeps only competition-result parts (rank/status) as plain text tags", () => {
+    const tags = buildWatchSubtitleTags({
+      releaseParty: "The Gathering",
+      releaseDate: "1997-03-15",
+      rankStatus: "disqualified",
+    });
+    expect(tags).toEqual([
+      { text: "The Gathering", href: "#/browse?party=The+Gathering" },
+      { text: "1997", href: "#/browse?year=1997" },
+      { text: "disqualified" },
+    ]);
+  });
+
+  it("legacy single group/platform fallbacks become link tags", () => {
+    const tags = buildWatchSubtitleTags({ group: "Solo", platform: "C64" });
+    expect(tags).toEqual([
+      { text: "Solo", href: "#/browse?group=Solo" },
+      { text: "C64", href: "#/browse?platform=C64" },
+    ]);
+  });
+
+  it("parts derive from tags (same order, texts only)", () => {
+    const meta = { owner: "O", group: "G", platform: "P", type: "t", ranked: 5 };
+    expect(buildWatchSubtitleParts(meta)).toEqual(
+      buildWatchSubtitleTags(meta).map((tag) => tag.text),
+    );
   });
 });

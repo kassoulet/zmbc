@@ -298,14 +298,13 @@ export async function renderStudio(container: HTMLElement, url: string): Promise
 const GUEST_TEMPLATE = `
 <div class="studio">
   <header class="studio-header">
-    <button id="studio-guest-back" class="back-btn">← Back</button>
+    <button id="studio-guest-back" class="back-btn" aria-label="Back">←</button>
     <span class="logo-3d">lowres</span>
-    <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
     <span class="studio-title">Studio</span>
     <span class="studio-status">Sign in required</span>
     <nav class="studio-nav">
       <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
-      <a href="#/about" class="nav-link">ℹ️ About</a>
+      <a href="#/about" class="nav-link">ℹ️ About lowres</a>
     </nav>
   </header>
   <div class="studio-content">
@@ -324,14 +323,13 @@ const GUEST_TEMPLATE = `
 const TEMPLATE = `
 <div class="studio">
   <header class="studio-header">
-    <button id="studio-back" class="back-btn">← Back</button>
+    <button id="studio-back" class="back-btn" aria-label="Back">←</button>
     <span class="logo-3d">lowres</span>
-    <span class="logo-sub">${import.meta.env.VITE_SITE_TITLE}</span>
     <span class="studio-title">Studio</span>
     <span id="studio-status" class="studio-status">Loading…</span>
     <nav class="studio-nav">
       <a href="#/upload" class="nav-link nav-link-accent">⬆ Upload</a>
-      <a href="#/about" class="nav-link">ℹ️ About</a>
+      <a href="#/about" class="nav-link">ℹ️ About lowres</a>
     </nav>
   </header>
 

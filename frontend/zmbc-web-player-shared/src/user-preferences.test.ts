@@ -241,6 +241,8 @@ describe("browse preferences", () => {
       types: ["demo"],
       groups: ["Fairlight"],
       owners: ["Admin User"],
+      parties: ["The Gathering"],
+      years: ["1997"],
     });
     const stored = mod!.getBrowsePreferences();
     expect(stored.query).toBe("amiga demo");
@@ -248,6 +250,8 @@ describe("browse preferences", () => {
     expect(stored.types).toEqual(["demo"]);
     expect(stored.groups).toEqual(["Fairlight"]);
     expect(stored.owners).toEqual(["Admin User"]);
+    expect(stored.parties).toEqual(["The Gathering"]);
+    expect(stored.years).toEqual(["1997"]);
   });
 
   it("saveBrowsePreferences overwrites previous values", () => {
@@ -257,6 +261,8 @@ describe("browse preferences", () => {
       types: [],
       groups: ["GroupA"],
       owners: ["OwnerA"],
+      parties: ["Assembly"],
+      years: ["2001"],
     });
     mod!.saveBrowsePreferences({
       query: "new",
@@ -264,6 +270,8 @@ describe("browse preferences", () => {
       types: [],
       groups: [],
       owners: [],
+      parties: [],
+      years: [],
     });
     const stored = mod!.getBrowsePreferences();
     expect(stored.query).toBe("new");
@@ -278,6 +286,8 @@ describe("browse preferences", () => {
       types: ["intro"],
       groups: ["Group"],
       owners: ["Owner"],
+      parties: ["Assembly"],
+      years: ["2001"],
     });
     mod!.resetBrowsePreferences();
     const stored = mod!.getBrowsePreferences();
